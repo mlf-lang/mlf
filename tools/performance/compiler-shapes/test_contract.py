@@ -97,6 +97,19 @@ def edit(folder, mutate):
 
 
 class BindingShapeTests(unittest.TestCase):
+    def test_constructor_alias_spine_uses_every_declaration(self):
+        family = 'constructor_alias_spine'
+        for n in (0, 7, 32, 128):
+            source = generate.program(family, n)
+            self.assertIn('SeedPair left right -> addInt (measure left) (measure right)', source)
+            self.assertIn('seedStep 2 (SeedValue x)', source)
+            self.assertIn(f'entry x = alias{n} x;', source)
+            for i in range(1, n + 1):
+                prefix = f'alias{i} = alias{i-1};' if i % 7 else f'alias{i} x = let {{ saved = alias{i-1};'
+                self.assertIn(prefix, source)
+            for x in (-1, 0, 7):
+                self.assertEqual(generate.expected(family, n, x), x + 2 + 2 * (n // 7))
+
     def test_closures_capture_runtime_values_and_escape_before_application(self):
         for n in (1, 8, 32, 128):
             with self.subTest(n=n):

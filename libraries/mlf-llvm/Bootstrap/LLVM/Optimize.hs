@@ -542,8 +542,92 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> constructorIdentities known expression
   };
+  -- Copies made while eliminating aliases on a declaration spine overlap.
+  -- Reserve each copy's original fresh interval. A surrounding copy replaces
+  -- its local names, so only the lexically composed substitution survives.
+  data AliasSpine = AliasSpine Int AliasNode;
+  data AliasNode = AliasTerm XErased | AliasLet XName XErased AliasSpine
+    | AliasRec ([] ((,) XName XErased)) AliasSpine | AliasCopy Int XName XName AliasSpine;
+  spineWidth :: AliasSpine -> Int;
+  spineWidth (AliasSpine width _) = width;
+  termBinders :: XErased -> Int;
+  termBinders expr = case expr of {
+    XEAbs _ b -> 1 + termBinders b;
+    XEApp f a -> termBinders f + termBinders a;
+    XELet _ a b -> 1 + termBinders a + termBinders b;
+    XELetRec ds b -> L.foldl (\total p -> total + 1 + termBinders (L.snd p)) (termBinders b) ds;
+    XECase a bs -> L.foldl (\total (XErasedAlternative pat rhs) ->
+      total + L.length (X.patternNames pat) + termBinders rhs) (termBinders a) bs;
+    _ -> 0
+  };
+  aliasTerm :: XErased -> AliasSpine;
+  aliasTerm expr = AliasSpine (termBinders expr) (AliasTerm expr);
+  planConstructorSpine :: Map XName UnaryConstructorUse -> XErased -> Fresh AliasSpine;
+  planConstructorSpine known expression = case expression of {
+    XELet name value body -> do {
+      rhs <- constructorApplications known value;
+      rest <- planConstructorSpine known body;
+      case rest of {
+        AliasSpine _ (AliasTerm (XEVar returned)) ->
+          freshPure (aliasTerm (if eqName name returned then rhs else XEVar returned));
+        _ -> case rhs of {
+          XEVar target -> let { width = spineWidth rest } in Fresh (\seed ->
+            (,) (AliasSpine width (AliasCopy seed name target rest)) (L.advanceIdentity seed width));
+          _ -> freshPure (AliasSpine (1 + termBinders rhs + spineWidth rest) (AliasLet name rhs rest))
+        }
+      }
+    };
+    XELetRec bindings body -> do {
+      values <- traverseFresh (\((,) name value) -> do {
+        rhs <- constructorApplications known value; freshPure ((,) name rhs)
+      }) bindings;
+      rest <- planConstructorSpine known body;
+      let { width = L.foldl (\total p -> total + 1 + termBinders (L.snd p)) (spineWidth rest) values };
+      freshPure (AliasSpine width (AliasRec values rest))
+    };
+    _ -> do { result <- constructorApplications known expression; freshPure (aliasTerm result) }
+  };
+  copySpine :: Map XName XErased -> AliasSpine -> Fresh XErased;
+  copySpine env (AliasSpine _ node) = case node of {
+    AliasTerm expr -> copy env expr;
+    AliasLet name value rest -> do {
+      next <- freshName; rhs <- copy env value;
+      body <- copySpine (M.insert compareName name (XEVar next) env) rest;
+      freshPure (XELet next rhs body)
+    };
+    AliasRec bindings rest -> do {
+      names <- traverseFresh (\_ -> freshName) bindings;
+      let { local = M.union compareName (M.fromList compareName
+        (L.zipWith (\p n -> (,) (L.fst p) (XEVar n)) bindings names)) env };
+      values <- traverseFresh (copyRecursive local) (L.zip names bindings);
+      body <- copySpine local rest;
+      freshPure (XELetRec values body)
+    };
+    AliasCopy _ name target rest -> let { value = M.findWithDefault compareName (XEVar target) target env } in
+      copySpine (M.insert compareName name value env) rest
+  };
+  finishSpine :: AliasSpine -> XErased;
+  finishSpine (AliasSpine _ node) = case node of {
+    AliasTerm expr -> expr;
+    AliasLet name value rest -> XELet name value (finishSpine rest);
+    AliasRec bindings rest -> XELetRec bindings (finishSpine rest);
+    AliasCopy seed name target rest -> L.fst (runFresh (copySpine (M.singleton name (XEVar target)) rest) seed)
+  };
+  longConstructorSpine :: Int -> XErased -> Bool;
+  longConstructorSpine count expr = if count == 0 then True else case expr of {
+    XELet _ _ rest -> longConstructorSpine (count - 1) rest;
+    XELetRec _ rest -> longConstructorSpine (count - 1) rest;
+    _ -> False
+  };
+  ownedConstructorApplications :: Map XName UnaryConstructorUse -> XErased -> Fresh XErased;
+  ownedConstructorApplications known expr =
+    if longConstructorSpine 64 expr then Fresh (\seed ->
+      if seed > maxIdentity expr then case runFresh (planConstructorSpine known expr) seed of {
+        (,) spine after -> (,) (finishSpine spine) after
+      } else runFresh (constructorApplications known expr) seed)
+    else constructorApplications known expr;
   constructorIdentities known expression = if M.null known
-    then identitiesWith reduceCheckedIdentity expression else constructorApplications known expression;
+    then identitiesWith reduceCheckedIdentity expression else ownedConstructorApplications known expression;
   -- Inspect only partial applications built from checked composition roles
   -- and variables. Their ordinary child pass preserves the input syntax and
   -- seed. Callback roles are needed only when the erased result is demanded.

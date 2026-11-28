@@ -2481,6 +2481,42 @@ sharedFunctionDiamondChecks = do
         T.Right value -> check "shared function branch result" expected value
         T.Left why -> fail (H.unpack why)
 
+deferredAliasSpineChecks :: IO ()
+deferredAliasSpineChecks = do
+  let name i = T.XName i "binding"
+      other i = T.XName i "shadowed"
+      var = T.XEVar . name
+      roles = M.singleton (name 3) (Optimize.TranslatesBy 1)
+      leaf = T.XECase (var 4)
+        [T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (other 3),T.Nothing])
+           (T.XEApp (var 3) (var 4))]
+      wrap i rest = case i `mod` 4 of
+        0 -> T.XELet (name 4) (var 3) rest
+        1 -> T.XELetRec [(name 3,leaf),(other 3,var 4)] rest
+        2 -> T.XELet (other 3) (T.XEAbs (name 4) (T.XEApp (var 3) (var 4))) rest
+        _ -> T.XELet (name 4) (var 5) rest
+      source width end = foldr wrap end [1..width]
+      run old = Optimize.runFresh . (if old then Optimize.constructorApplications
+                                       else Optimize.ownedConstructorApplications) roles
+  forM_ [63,64,97 :: Int] $ \width -> forM_ [var 4,leaf] $ \end ->
+    forM_ [0,13,1000] $ \seed -> do
+      let term = source width end
+          (expected, after) = run True term seed
+          (actual, actualAfter) = run False term seed
+      check "alias spine retains the fresh supply" after actualAfter
+      check "alias spine retains binder hints, scopes and free variables" True
+        (Optimize.sameStableInput expected actual)
+  let term = source (96 :: Int) leaf
+      used = snd (run True term 1000) - 1000
+  forM_ [True,False] $ \old -> do
+    check "alias spine reaches final legal identity" maxBound
+      (snd (run old term (maxBound - used)))
+    exhausted <- try (evaluate (snd (run old term (maxBound - used + 1))))
+    case exhausted of
+      Left (H.HostError message) -> check "alias spine preserves exhaustion" "identity supply exhausted" message
+      Right _ -> fail "expected identity exhaustion"
+
+
 -- The checked fold uses the field order in the function's body. A field
 -- absent from that body may fail if demanded, including on a nested branch.
 checkedFallthroughSharingChecks = do
@@ -4411,6 +4447,7 @@ main = do
   signedDataChecks
   signedLocalChecks
   knownConstructorFoldChecks
+  deferredAliasSpineChecks
   checkedFallthroughSharingChecks
   sharedFunctionDiamondChecks
   continuationPipelineChecks

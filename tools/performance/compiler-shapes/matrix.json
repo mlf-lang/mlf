@@ -10,6 +10,7 @@
     "captured_parameter_uses": {"label": "Captured parameter used as an integer", "default": false, "work": "n inferred functions each capture an outer parameter in a local binding and use its value in integer addition"},
     "overlapping_string_rows": {"label": "Overlapping two-field string-list rows", "default": false, "work": "n ordered two-literal list patterns can fail on either field; use small sizes to measure the parent compiler's rapidly growing inference graph"},
     "nested_string_fallthrough": {"label": "Shared fallthrough in nested string patterns", "default": false, "work": "a two-field list row retries n ordered string rows when either field fails"},
+    "constructor_alias_spine": {"label": "Aliases following a recursive constructor fold", "default": false, "matched_zero": true, "work": "a fixed binary-tree fold and recursive producer precede n dependent functions; six aliases alternate with a capturing wrapper at every seventh definition"},
     "flat_functions": {"label": "Independent annotated functions", "default": true, "work": "n annotated top-level functions summed in a balanced tree"},
     "inferred_functions": {"label": "Independent inferred functions", "default": true, "work": "the flat_functions family with no signatures on the n generated functions"},
     "inferred_poly_functions": {"label": "Independent inferred polymorphic functions", "default": true, "work": "n unsigned independent identity/constant/application/composition functions, each used at Int and Bool with runtime-dependent branches"},

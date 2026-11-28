@@ -78,6 +78,25 @@ def program(family, n):
     """Generate one shared module with a runtime input at its IO entry."""
     if family == 'baseline':
         declarations, expression = '', 'x'
+    elif family == 'constructor_alias_spine':
+        declarations = '''data Box = Box Int;
+data Seed = SeedValue Int | SeedPair Seed Seed;
+open (Box x) = x;
+measure tree = case tree of {
+  SeedValue value -> value;
+  SeedPair left right -> addInt (measure left) (measure right)
+};
+seedStep n tree = if ltInt n 1 then measure tree
+  else seedStep (subInt n 1) (SeedPair (SeedValue 1) tree);
+alias0 x = seedStep 2 (SeedValue x);
+'''
+        for i in range(1, n + 1):
+            if i % 7:
+                declarations += f'alias{i} = alias{i-1};\n'
+            else:
+                declarations += (f'alias{i} x = let {{ saved = alias{i-1}; '
+                                 'wrap x = Box (saved x) } in open (wrap (addInt x 2));\n')
+        expression = f'alias{n} x'
     elif family == 'overlapping_string_rows':
         rows = ''.join(f'  ["option{i}", "value{i}"] -> {i + 1};\n' for i in range(n))
         declarations = ('pick :: [String] -> Int;\npick args = case args of {\n'
@@ -1159,6 +1178,8 @@ run x (More (Job worker) rest) = let { saved = worker x (addInt x 1) } in
 
 def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
+    if family == 'constructor_alias_spine':
+        return (x + 2 + 2 * (n // 7) + 2**63) % 2**64 - 2**63
     if family == 'overlapping_string_rows':
         return 23 if x < 0 or not n else x % n + 1
     if family == 'nested_string_fallthrough':
