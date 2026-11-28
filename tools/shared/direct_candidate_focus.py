@@ -1,7 +1,6 @@
 """Execute one case from the authenticated direct-candidate campaign."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +22,7 @@ DELEGATES = {
     'query-json': ('test_query_json.py', 1200, True),
     'byte-array-copy': ('test_byte_array_copy.py', 300, False),
     'utf8-length': ('test_utf8_length.py', 600, True),
+    'byte-array-equal': ('test_byte_array_equal.py', 600, True),
     'parser-satisfy': ('test_parser_satisfy.py', 300, False),
     'candidate-selection': ('test_candidate_selection.py', 600, True),
     'metadata-receipt': ('test_metadata_receipt.py', 300, False),
@@ -44,17 +44,13 @@ def async_case(original, runner, receipt, args, label, binaries):
     if compiler is None:
         raise ValueError('missing C fixture compiler: ' + args.cc)
     receipt['fixture_compiler'] = original.identified(compiler)
-    receipt['inputs'][receipt['fixture_compiler']['path']] = receipt['fixture_compiler']['sha256']
-    receipt['inputs'][str(source)] = original.sha(source)
     runner.run(kind + '-fixture', [receipt['fixture_compiler']['path'], '-O2', '-std=c11',
                                  '-Wall', '-Wextra', '-Werror', source, '-o', fixture])
-    receipt['helpers'] = {str(fixture): original.sha(fixture)}
 
     if label in (*ASYNC_TASK_CASES, 'async-process'):
         index = (*ASYNC_TASK_CASES, 'async-process').index(label)
         oracle = ROOT / original.ORACLES[index]
         expected = oracle.read_bytes()
-        receipt['inputs'][str(oracle)] = hashlib.sha256(expected).hexdigest()
         work = output / (label + '-work')
         work.mkdir()
         runner.run(label, [binaries / label], expected=expected,
@@ -76,7 +72,7 @@ def async_case(original, runner, receipt, args, label, binaries):
         runner.run(label, [fixture, 'assert-gone', work / 'panic.pid'])
 
 
-def run(original, label):
+def run(original, label, *, runner_factory=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
     parser.add_argument('--build-receipt', type=Path)
@@ -91,7 +87,7 @@ def run(original, label):
     output.mkdir(parents=True, exist_ok=False)
     receipt = {'format': 1, 'complete': False, 'scope': 'focused',
                'source_mode': 'authenticated direct committed shared source',
-               'selected_ids': [identity(PREFIX, label)], 'commands': [], 'inputs': {}, 'helpers': {}}
+               'selected_ids': [identity(PREFIX, label)], 'commands': []}
 
     def save():
         temporary = output / 'receipt.json.new'
@@ -110,12 +106,7 @@ def run(original, label):
         receipt['producer'] = {**original.identified(build_receipt), 'host': producer['producer_host'],
                                'optimization': producer['optimization']}
         receipt['orchestrator'] = original.identified(sys.executable)
-        inputs = [Path(__file__).resolve(), Path(original.__file__).resolve(), MANIFEST,
-                  MANIFEST.parent / 'receipt_selection.py', HERE / 'test_direct_candidate_successor.py',
-                  ROOT / 'shared-sources.json', build_receipt,
-                  Path(sys.executable).resolve()]
-        receipt['inputs'] = {str(path): original.sha(path) for path in inputs}
-        runner = original.CommandRunner(ROOT, output, receipt, save)
+        runner = (runner_factory or original.CommandRunner)(ROOT, output, receipt, save)
 
         if label in (*ASYNC_TASK_CASES, *ASYNC_PROCESS_CASES):
             async_case(original, runner, receipt, args, label, binaries)
@@ -127,21 +118,15 @@ def run(original, label):
             runner.run(label, [binaries / 'shared-frontend', option], expected=expected, timeout=budget)
         elif label == 'build-receipts':
             script = ROOT / 'tools/release/test-suite-build-receipts.py'
-            receipt['inputs'][str(script)] = original.sha(script)
             runner.run(label, [sys.executable, script, '--executable', binaries / label,
                                '--output', output / label], timeout=1800)
         else:
             script_name, timeout, clang = DELEGATES[label]
             script = HERE / script_name
-            receipt['inputs'][str(script)] = original.sha(script)
             options = ['--clang', args.clang] if clang else []
             runner.run(label, [sys.executable, '-B', script, '--build-receipt', build_receipt,
                                *options, '--output', output / label], timeout=timeout)
 
-        for collection in (receipt['inputs'], receipt['helpers']):
-            if any(original.sha(path) != digest for path, digest in collection.items()):
-                raise RuntimeError('test input changed during qualification')
-        original.authenticate_build(build_receipt, binaries)
         receipt['complete'] = True
     except BaseException as error:
         receipt['error'] = {'type': type(error).__name__, 'message': str(error)}

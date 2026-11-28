@@ -221,10 +221,10 @@ graphChecks root = do
  assert "actual dictionary changes identity with fixed compiler" (Old.sourceFormatFor actualBuiltinChange/=Old.sourceQueryFormat)
  let poison=G.QueryNode (G.key "Q" "poison") (error "later dependency forced after red edge") [] T.Nothing
      old=M.fromList P.compareString [(G.key "Q" "caller",G.QueryNode (G.key "Q" "caller") "hash" [(G.nodeKey changed,"different"),(G.key "Q" "poison","poison")] T.Nothing),(G.key "Q" "poison",poison)]
-     selected=G.Session path config "" old (M.fromList P.compareString [(G.nodeKey changed,changed)]) M.empty
+     selected=G.Session G.MemoryStore config "" old (M.fromList P.compareString [(G.nodeKey changed,changed)]) M.empty
  assert "old read order short-circuits after first changed edge" (case fst (G.validate (G.key "Q" "caller") selected) of T.Nothing->True;_->False)
  let cyclic=M.fromList P.compareString [(G.key "Q" "a",G.QueryNode (G.key "Q" "a") "h" [(G.key "Q" "b","h")] T.Nothing),(G.key "Q" "b",G.QueryNode (G.key "Q" "b") "h" [(G.key "Q" "a","h")] T.Nothing)]
- assert "query cycle rejected" (case fst(G.validate (G.key "Q" "a") (G.Session path config "" cyclic M.empty M.empty)) of T.Nothing->True;_->False)
+ assert "query cycle rejected" (case fst(G.validate (G.key "Q" "a") (G.Session G.MemoryStore config "" cyclic M.empty M.empty)) of T.Nothing->True;_->False)
  putStrLn "PASS graph read order, red/green propagation, compiler/builtin namespace, and cycle handling"
 
 formalChecks file = do
@@ -243,11 +243,11 @@ formalChecks file = do
    digest<-P.fileDigest path
    pure(Libraries.LibrarySource name path source digest (Modules.sourceSyntax parsed))) names
  identity<-P.fileDigest(B.literal file)
- raw<-expect "prepared library open-object admission" (Libraries.prepareFresh identity T.ImplicitPrelude sources objects)
- _<-expect "prepared native literal compatibility" (Libraries.nativeLibrary raw)
- let (declarations,expression)=Literal.rawLibraryPieces raw
+ raw<-Libraries.prepareFresh identity T.ImplicitPrelude sources objects >>= expect "prepared library open-object admission"
+ _<-Libraries.admitLibrary raw >>= expect "prepared open-object admission"
+ (declarations,expression)<-Literal.rawLibraryPieces raw >>=expect "prepared literal object encoding"
  assert "prepared literal rendered" (P.stringLength declarations>0 && P.stringLength expression>0)
- putStrLn "PASS cross-executable formal loading and legacy prepared-native literal compatibility"
+ putStrLn "PASS cross-executable formal loading and prepared open-object literal compatibility"
 
 loweredChecks root = do
  let members=[("copy",T.Nothing,T.SSourceDefinition(T.SIntLit 42)),
@@ -322,5 +322,5 @@ main = do
  when (wanted "actual Session same-process failure/retry, lock release, whole-crate publication and retained generation") (sessionTransactionChecks directory)
  case tail arguments of
   [] -> pure ()
-  [file] -> when (wanted "cross-executable formal loading and legacy prepared-native literal compatibility") (formalChecks file)
+  [file] -> when (wanted "cross-executable formal loading and prepared open-object literal compatibility") (formalChecks file)
   _ -> error "expected directory [formal-interface]"

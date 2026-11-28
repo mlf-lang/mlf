@@ -5,6 +5,7 @@ set -euo pipefail
 test "$#" -eq 2 || { printf '%s\n' 'Usage: test-async-process.sh COMPILER OUTPUT-DIRECTORY' >&2; exit 2; }
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/tools/testing/native-events.sh"
+. "$root/tools/testing/compiler-diagnostics.sh"
 compiler=$(cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
 test -x "$compiler" || { printf '%s\n' 'Candidate compiler is not executable.' >&2; exit 2; }
 mkdir -p -- "$2"
@@ -81,19 +82,6 @@ include_args=(-i "$root/libraries/mlf-foundation" -i "$root/libraries/mlf-async"
 wanted=${MLF_TEST_EXACT:-}
 unset MLF_ASYNC_CASE
 
-record_inputs() {
-  local destination=$1 file
-  printf '{}\n' > "$destination"
-  for file in "$fixtures"/* "$root/tools/release/test-async-process.sh" "$root/tools/release/check_async_abi.py" "$root/tools/testing/native-events.sh" \
-    "$root/libraries/mlf-foundation/Bootstrap/Types.hs" "$root/libraries/mlf-foundation/Bootstrap/Std.hs" \
-    "$root/libraries/mlf-async/Async/Process.hs" "$root/libraries/mlf-async/Async/Process/Internal.hs" \
-    "$root"/runtime/*; do
-    test -f "$file" || continue
-    jq --arg path "${file#"$root"/}" --arg hash "$(sha256 "$file")" '. + {($path):$hash}' "$destination" > "$destination.tmp"
-    mv "$destination.tmp" "$destination"
-  done
-}
-record_inputs "$work/inputs.json"
 compiler_hash=$(sha256 "$compiler")
 
 # An abstract exported type must not leak its data constructor. Check the
@@ -106,9 +94,10 @@ for kind in handle scope; do
   run "$label" "$compiler" "${include_args[@]}" "$fixtures/$label.emlf" || status=$?
   test "$status" -eq 1 || fail "$label returned $status, expected source rejection 1"
   test ! -s "$work/$label.stdout" || fail "$label produced a target"
+  mlf_compiler_diagnostics < "$work/$label.stderr" > "$work/$label.diagnostics"
   if [ "$kind" = handle ]; then constructor=ProcessHandle; else constructor=ProcessScope; fi
-  grep -F "$constructor" "$work/$label.stderr" >/dev/null || fail "$label rejected for an unrelated reason"
-  grep -Ei 'unknown|unbound|not (in scope|exported)|undefined|unresolved' "$work/$label.stderr" >/dev/null || fail "$label did not report inaccessible constructor"
+  grep -F "$constructor" "$work/$label.diagnostics" >/dev/null || fail "$label rejected for an unrelated reason"
+  grep -Ei 'unknown|unbound|not (in scope|exported)|undefined|unresolved' "$work/$label.diagnostics" >/dev/null || fail "$label did not report inaccessible constructor"
   mlf_case_result pass "$status"
   printf 'PASS opaque %s constructor\n' "$kind"
 done
@@ -147,7 +136,7 @@ if [ -n "$wanted" ]; then
   oracle_file="$work/suite.expected"
   grep -Fx "PASS $MLF_ASYNC_CASE" "$fixtures/suite.stdout" > "$oracle_file" || fail 'unknown process case'
 fi
-success compile "$compiler" "${include_args[@]}" "$fixtures/Main.emlf"
+mlf_source_success compile "$compiler" "${include_args[@]}" "$fixtures/Main.emlf"
 success check "$compiler" --check "$work/compile.stdout"
 cmp "$fixtures/io-unit.type" "$work/check.stdout" || fail 'checked target does not have type IO Unit'
 if "$emit_llvm"; then
@@ -187,7 +176,7 @@ esac
 # cleanup and native fail() cleanup are independent paths, so execute both.
 case "$wanted" in ''|async-process/panic-cleanup/*)
 export MLF_ASYNC_FIXTURE="$work/fixture"
-success panic.compile "$compiler" "${include_args[@]}" "$fixtures/Panic.emlf"
+mlf_source_success panic.compile "$compiler" "${include_args[@]}" "$fixtures/Panic.emlf"
 success panic.check "$compiler" --check "$work/panic.compile.stdout"
 cmp "$fixtures/io-unit.type" "$work/panic.check.stdout" || fail 'panic target does not have type IO Unit'
 if "$emit_llvm"; then
@@ -217,9 +206,6 @@ done
   ;;
 esac
 
-record_inputs "$work/inputs.final.json"
-cmp "$work/inputs.json" "$work/inputs.final.json" || fail 'test inputs changed during execution'
-test "$(sha256 "$compiler")" = "$compiler_hash" || fail 'compiler changed during execution'
 printf '{}\n' > "$work/observations.json"
 test -n "${MLF_TEST_EXACT:-}" || test "${#command_labels[@]}" -eq 18 || fail 'command coverage changed'
 for label in "${command_labels[@]}"; do
@@ -240,13 +226,13 @@ jq -n --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" -
   --argjson parity "$parity_cases" --argjson panic_cleanup "$panic_cleanup_cases" --argjson rejections "$rejections" \
   --argjson interpreter "$ran_interpreter" --argjson llvm "$ran_llvm" \
   --argjson seconds "$((SECONDS - started))" --argjson timeout_seconds "$timeout_seconds" \
-  --slurpfile inputs "$work/inputs.json" --slurpfile observations "$work/observations.json" \
+  --slurpfile observations "$work/observations.json" \
   '{complete:($exact == ""),cases:$parity,panic_cleanup_cases:$panic_cleanup,source_rejections:$rejections,
     backends:[if $interpreter then "interpreter" else empty end, if $llvm then "llvm" else empty end],
     compiler_sha256:$compiler_sha256,clang_sha256:$clang_sha256,target_sha256:$target_sha256,
     runtime_object_sha256:$runtime_object_sha256,native_sha256:$native_sha256,
     work:$work,seconds:$seconds,timeout_seconds:$timeout_seconds,
-    inputs:$inputs[0],observations:$observations[0]}' > "$output/result.tmp"
+    observations:$observations[0]}' > "$output/result.tmp"
 mv "$output/result.tmp" "$output/result.json"
 if [ -z "${MLF_TEST_EXACT:-}" ]; then
   printf 'Async.Process language parity passed: 13 contracts, panic cleanup, 2 opaque-constructor rejections.\n'

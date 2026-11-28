@@ -276,6 +276,19 @@
     },
     "exact": true
   },
+  "native-install-verification": {
+    "kind": "exit",
+    "ids": [
+      "native-install-verification/provider-integrity"
+    ],
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_native_install.py",
+      "--disposable-idle-sources",
+      ".mlf-build/stdlib-default/sources"
+    ]
+  },
   "native-library": {
     "command": [
       "python3",
@@ -470,26 +483,6 @@
       "--framework-list"
     ]
   },
-  "python-artifact-binary-adapter-successor": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/artifact-binary/test_adapter_successor.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-artifact-binary-adapter-successor/",
-    "exact": true
-  },
-  "python-artifact-binary-p2-writer-bridge": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/artifact-binary/test_p2_writer_bridge.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-artifact-binary-p2-writer-bridge/",
-    "exact": true
-  },
   "python-c3-delayed-index-private-owner-headers": {
     "command": [
       "python3",
@@ -510,6 +503,16 @@
     "prefix": "python-crate-query-graph-verify/",
     "exact": true
   },
+  "python-frozen-query": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/source-key-builtins/test_frozen_query.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-frozen-query/",
+    "exact": true
+  },
   "python-full-compiler-contract": {
     "command": [
       "python3",
@@ -518,16 +521,6 @@
     ],
     "kind": "unittest",
     "prefix": "python-full-compiler-contract/",
-    "exact": true
-  },
-  "python-llvm-memory-contract": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/llvm-memory/test_contract.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-llvm-memory-contract/",
     "exact": true
   },
   "python-map-policy-prepare-map-policy": {
@@ -544,7 +537,7 @@
     "command": [
       "python3",
       "-B",
-      "tools/release/test_phase2_patricia_adapters.py"
+      "tools/performance/patricia/test_runtime_adapters.py"
     ],
     "kind": "unittest",
     "prefix": "python-patricia-adapters/",
@@ -558,6 +551,16 @@
     ],
     "kind": "unittest",
     "prefix": "python-patricia-design-controls/",
+    "exact": true
+  },
+  "python-patricia-file-cases": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/patricia/test_file_cases.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-patricia-file-cases/",
     "exact": true
   },
   "python-patricia-fingerprint-core": {
@@ -598,6 +601,16 @@
     ],
     "kind": "unittest",
     "prefix": "python-patricia-open-file-controls/",
+    "exact": true
+  },
+  "python-process-spawn-runtime-protocol": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/process-spawn/test_runtime_protocol.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-process-spawn-runtime-protocol/",
     "exact": true
   },
   "python-release-ghc-install-cleanup": {
@@ -650,16 +663,6 @@
     "prefix": "python-shared-crc-process-supervisor/",
     "exact": true
   },
-  "python-shared-crc-successor-entry": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_crc_successor_entry.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-shared-crc-successor-entry/",
-    "exact": true
-  },
   "python-shared-darwin-toolchain": {
     "command": [
       "python3",
@@ -670,25 +673,14 @@
     "prefix": "python-shared-darwin-toolchain/",
     "exact": true
   },
-  "python-shared-direct-bounded-entry": {
+  "python-shared-direct-managed": {
     "command": [
       "python3",
       "-B",
-      "tools/shared/test_direct_bounded_entry.py"
+      "tools/shared/test_direct_managed.py"
     ],
     "kind": "unittest",
-    "prefix": "python-shared-direct-bounded-entry/",
-    "exact": true,
-    "allow_skip": true
-  },
-  "python-shared-direct-candidate-entry": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_direct_candidate_entry.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-shared-direct-candidate-entry/",
+    "prefix": "python-shared-direct-managed/",
     "exact": true,
     "allow_skip": true
   },
@@ -746,7 +738,7 @@
     "command": [
       "python3",
       "-B",
-      "tools/shared/test_query_index.py"
+      "tools/shared/test_query_columns.py"
     ],
     "kind": "unittest",
     "prefix": "python-shared-query-index/",
@@ -800,22 +792,6 @@
     ],
     "kind": "unittest",
     "prefix": "python-testing-manifest-snapshot/",
-    "exact": true
-  },
-  "python-validation-reuse": {
-    "command": [
-      "python3",
-      "-B",
-      "-m",
-      "unittest",
-      "discover",
-      "-s",
-      "tools/performance/validation-reuse",
-      "-p",
-      "test_*.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-validation-reuse/",
     "exact": true
   },
   "query-graph-acceptance": {

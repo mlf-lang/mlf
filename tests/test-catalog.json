@@ -2110,6 +2110,36 @@
       }
     },
     {
+      "id": "harness/test-compilation-cache",
+      "unit": "harness",
+      "name": "Shared test compilation products and fresh runtime observations",
+      "group": "packages-build",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "transformed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract",
+        "metamorphic"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_unified_test_compilation_cache"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
       "id": "harness/release-evidence",
       "unit": "harness",
       "name": "Complete, fresh and measured release evidence",
@@ -2197,6 +2227,54 @@
           "test_incomplete_or_changed_packages_are_not_installable",
           "test_installation_is_relocatable_and_does_not_replace_unrelated_files"
         ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
+      "id": "harness/runner-modes-preserve-limits-and-reject-invalid-options",
+      "unit": "harness",
+      "name": "runner modes preserve limits and reject invalid options",
+      "group": "test-infrastructure",
+      "level": "component",
+      "inputs": ["fixed", "fault-injected"],
+      "oracles": ["fixed-expected", "contract"],
+      "purposes": ["regression", "conformance", "robustness"],
+      "evidence": {
+        "kind": "coverage",
+        "executions": ["test_runner_modes_preserve_limits_and_reject_invalid_options"],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
+      "id": "harness/runner-optional-package-maps-preserve-dependency-pins",
+      "unit": "harness",
+      "name": "runner optional package maps preserve dependency pins",
+      "group": "test-infrastructure",
+      "level": "component",
+      "inputs": ["fixed", "fault-injected"],
+      "oracles": ["fixed-expected", "contract"],
+      "purposes": ["regression", "conformance", "robustness"],
+      "evidence": {
+        "kind": "coverage",
+        "executions": ["test_runner_optional_package_maps_preserve_dependency_pins"],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
+      "id": "harness/runner-reports-distinguish-correctness-from-performance",
+      "unit": "harness",
+      "name": "runner reports distinguish correctness from performance",
+      "group": "test-infrastructure",
+      "level": "component",
+      "inputs": ["fixed", "fault-injected"],
+      "oracles": ["fixed-expected", "contract"],
+      "purposes": ["regression", "conformance", "robustness"],
+      "evidence": {
+        "kind": "coverage",
+        "executions": ["test_runner_reports_distinguish_correctness_from_performance"],
         "aliases": {},
         "metrics": {}
       }

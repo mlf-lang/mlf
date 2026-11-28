@@ -78,6 +78,7 @@
         "MLF.PreparedCompiler": "bootstrap/MLF/PreparedCompiler.hs",
         "MLF.PreparedLibraryData": "bootstrap/MLF/PreparedLibraryData.hs",
         "MLF.PreparedNativeData": "bootstrap/MLF/PreparedNativeData.hs",
+        "MLF.CrateNativeCommand": "bootstrap/MLF/CrateNativeCommand.hs",
         "MLF.NativeBuild": "bootstrap/MLF/NativeBuild.hs"
       }
     },
@@ -98,6 +99,7 @@
         "Tests.CorePartitions": "tests/Tests/CorePartitions.hs",
         "Tests.Coverage": "tests/Tests/Coverage.hs",
         "Tests.TestDrivers": "tests/Tests/TestDrivers.hs",
+        "Tests.TestCompilation": "tests/Tests/TestCompilation.hs",
         "Tests.TestSources": "tests/Tests/TestSources.hs",
         "Tests.Catalog": "tests/Tests/Catalog.hs",
         "Tests.ReportJournal": "tests/Tests/ReportJournal.hs",
@@ -134,7 +136,8 @@
     },
     "tuple-list-native": {
       "requires": [
-        "emlf"
+        "emlf",
+        "compiler-tests"
       ],
       "command": [
         "python3",

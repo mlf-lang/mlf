@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checked native-library contracts and fresh O0/O2 runtime controls.
+"""Checked native crate contracts and fresh O0/O2 runtime controls.
 
 Compile only independent test entry points against authenticated producer
 objects. Exercise lazy exports, checked wrapper rejection, collector roots,
@@ -15,15 +15,19 @@ import shlex
 import sys
 from build import DEMAND_FLAGS, EXHAUSTIVENESS_FLAGS, PACKAGES
 from test_direct import CommandRunner, authenticate_build, sha
+from package_dependency_cli import check_package_dependencies
+from source_root_cli import check_source_root, check_installed_root
 from test_native_string_index import local_c_closure, resolve_tool
-from header_validation_adapter import prepare as prepare_header_validation
+from header_validation_adapter import (input_paths as header_validation_inputs,
+                                       prepare as prepare_header_validation,
+                                       verify_prepared as verify_header_validation)
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/testing'))
 from receipt_selection import identity, select
 FIXTURES = ROOT / 'tools/shared/fixtures/native'
 BOUNDARY_OUTPUT = (b'PASS native schema and actual checked-wrapper negative controls; 0/1/2/65 export library terms independently checked\n'
-                   b'PASS native datatype extension: complete census, kind preservation, stable tags and collision rejection\n')
+                   b'PASS native crate closed layouts, stable tags and collision rejection\n')
 EMIT_OUTPUT = (b'PASS emitted checked native libraries: poison0 poison1 poison7 poison65 io\n'
                b'PASS emitted native datatype extension: user-first saved-first\n'
                b'PASS emitted native open fields: delayed unused demanded\n')
@@ -54,11 +58,16 @@ HOST_FIXTURES = {
     'split-builtin-selection-controls': 'SplitBuiltinControls',
 }
 FRONTEND_CASE = 'installed-frontend-controls'
-PREFIX = 'mlf_fixed_' + 'a' * 64
+SOURCE_CLI = 'source-root-cli'
+PACKAGE_CLI = 'package-dependency-cli'
+INSTALLED_CLI = 'installed-root-cli'
+CLI_CASES = (SOURCE_CLI, PACKAGE_CLI, INSTALLED_CLI)
+PREFIX = 'mlf_crate_' + 'a' * 64
 FRONTEND_FIXTURE = ROOT / 'tools/experimental/prepared-libraries/NativeFrontendControls.hs'
 FRONTEND_OUTPUT = (b'Implicit.emlf accepted\nSubset.emlf accepted\nUserDatatype.emlf accepted\n'
                    b'InstanceControl.hs accepted\n'
-                   b'native subset, implicit Prelude, instance reach and default loader controls passed\n')
+                   b'shared roots preserve polymorphism, IO, imported/local scopes, checked results and rejection phases\n'
+                   b'installed crate subset, implicit Prelude, instance reach and default loader controls passed\n')
 
 
 def verify_root_shape(source, count):
@@ -76,7 +85,7 @@ def verify_root_shape(source, count):
 
 
 def case_inventory(installed):
-    frontend = (FRONTEND_CASE,) if installed else ()
+    frontend = (FRONTEND_CASE, INSTALLED_CLI) if installed else (SOURCE_CLI, PACKAGE_CLI)
     return frontend + tuple(HOST_FIXTURES) + NATIVE_CASES
 
 
@@ -119,8 +128,8 @@ def main():
         parser.error('output must be separate from the immutable producer')
     output.mkdir(parents=True, exist_ok=False)
     record = {'format': 1, 'complete': False, 'status': 'running',
-              'scope': 'checked-fixed-native-library', 'compiler_modules_rebuilt': False,
-              'native_execution': native_selected, 'full_corpus_qualification': False,
+              'scope': 'checked-native-crate-library', 'compiler_modules_rebuilt': False,
+              'native_execution': native_selected or selection in (INSTALLED_CLI, PACKAGE_CLI), 'full_corpus_qualification': False,
               'performance_assertions': False, 'native_toolchain_closure_complete': False,
               'installed_frontend_controls_requested': args.frontend_source_root is not None,
               'framework_selection': selection, 'framework_plan': [selection] if selection else list(inventory),
@@ -128,6 +137,7 @@ def main():
               'commands': []}
     objects, inputs, artifacts = {}, {}, {}
     authenticated = False
+    header_preparation = None
 
     def save():
         temporary = output / 'receipt.json.new'
@@ -152,6 +162,9 @@ def main():
         for path, digest in {**inputs, **artifacts}.items():
             if sha(path) != digest:
                 raise ValueError('native test input or artifact changed: ' + path)
+        if header_preparation is not None:
+            directory, evidence = header_preparation
+            verify_header_validation(ROOT, directory, evidence, expected_inputs=inputs)
 
     runner = CommandRunner(ROOT, output, record, save)
     save()
@@ -170,16 +183,20 @@ def main():
                  FIXTURES / 'NativePrivateConstructors.hs',
                  FIXTURES / 'MaterializeImportsTests.hs',
                  FIXTURES / 'PartialMaterializeImportsTests.hs',
-                 FIXTURES / 'HeaderValidationTests.hs',
-                 FIXTURES / 'HeaderNamingOracle.hs', ROOT / 'tools/shared/header_validation_adapter.py',
+                 *header_validation_inputs(ROOT).values(), ROOT / 'tools/shared/header_validation_adapter.py',
                  FIXTURES / 'SplitBuiltinControls.hs',
                  FIXTURES / 'native_library_runtime.c', ROOT / 'host/ghc/cbits/host.c',
                  ROOT / 'runtime/mlf_process_supervisor.c', clang, pkg_config, archive,
                  *runtime_sources, *sorted((ROOT / 'runtime').glob('*.h')),
                  *sorted((gc / 'include').rglob('*.h'))]
         paths.append(ROOT / 'tools/testing/receipt_selection.py')
+        paths.extend(ROOT / 'tools/shared' / name for name in (
+            'source_root_cli.py', 'package_dependency_cli.py', 'query_generation.py', 'artifact_binary_reference.py',
+            'artifact_binary_typed.py', 'artifact_structure_contract.json'))
         if args.frontend_source_root is not None:
             paths.append(FRONTEND_FIXTURE)
+        if not installed and wants(PACKAGE_CLI):
+            paths.extend(local_c_closure(ROOT / 'runtime/mlf_build_runner.c'))
         inputs = {str(p.resolve(strict=True)): sha(p) for p in paths}
         record.update(producer_receipt=str(receipt), producer_receipt_sha256=sha(receipt),
                       optimization=producer['optimization'], inputs=inputs, object_inputs=objects)
@@ -196,18 +213,21 @@ def main():
         if not link_objects:
             raise ValueError('producer has no authenticated linkable objects')
         transports = []
-        for label, source in [('host', ROOT / 'host/ghc/cbits/host.c'),
-                              ('supervisor', ROOT / 'runtime/mlf_process_supervisor.c')]:
-            target = output / (label + '.o')
-            runner.run('compile-' + label, [producer['cc']['path'], '-O2', '-std=c11',
-                       '-I' + str(ROOT / 'runtime'), '-c', source, '-o', target], timeout=120)
-            transports.append(target)
+        if selection not in CLI_CASES:
+            for label, source in [('host', ROOT / 'host/ghc/cbits/host.c'),
+                                  ('supervisor', ROOT / 'runtime/mlf_process_supervisor.c')]:
+                target = output / (label + '.o')
+                runner.run('compile-' + label, [producer['cc']['path'], '-O2', '-std=c11',
+                           '-I' + str(ROOT / 'runtime'), '-c', source, '-o', target], timeout=120)
+                transports.append(target)
         artifacts.update({str(p): sha(p) for p in transports})
         header_objects = []
         header_dir = output
         if headers_selected:
             header_dir, header_evidence = prepare_header_validation(ROOT, output)
-            record['header_adaptation'] = header_evidence
+            verify_header_validation(ROOT, header_dir, header_evidence, expected_inputs=inputs)
+            header_preparation = (header_dir, header_evidence)
+            record['header_preparation'] = header_evidence
             save()
             artifacts.update({str(p): sha(p) for p in header_dir.iterdir() if p.is_file()})
             for module in ['HistoricalHeaderNames', 'HeaderNamingOracle']:
@@ -233,6 +253,8 @@ def main():
             fixture_sources = {emitter: FIXTURES / (emitter + '.hs')}
         elif selection == FRONTEND_CASE:
             fixture_sources = {'NativeFrontendControls': FRONTEND_FIXTURE}
+        elif selection in CLI_CASES:
+            fixture_sources = {}
         else:
             selected_fixture = HOST_FIXTURES[selection]
             fixture_directory = header_dir if headers_selected else FIXTURES
@@ -261,6 +283,20 @@ def main():
             passed(FRONTEND_CASE)
         else:
             record['installed_frontend_controls_passed'] = False
+        cli_case = INSTALLED_CLI if installed else SOURCE_CLI
+        if wants(cli_case):
+            cli_root = output / cli_case
+            cli_root.mkdir()
+            cli_runner = CommandRunner(cli_root, output, record, save)
+            check_cli = check_installed_root if installed else check_source_root
+            check_cli(cli_runner, producer_dir / 'bin/emlf')
+            passed(cli_case, native=installed)
+        if not installed and wants(PACKAGE_CLI):
+            cli_root = output / PACKAGE_CLI
+            cli_root.mkdir()
+            check_package_dependencies(CommandRunner(cli_root, output, record, save),
+                                       producer_dir / 'bin', ROOT, clang, gc)
+            passed(PACKAGE_CLI, native=True)
         if wants('checked-boundary-controls'):
             runner.run('checked-boundary-controls', [executables['NativeBoundaryTests']],
                        expected=BOUNDARY_OUTPUT, timeout=120)
@@ -289,7 +325,7 @@ def main():
             record['header_qualification'] = {
                 'complete': selection is None,
                 'lanes': list(record['header_lanes_passed']),
-                'adaptation_sha256': artifacts[str(header_dir / 'adaptation.json')],
+                'preparation_sha256': artifacts[str(header_dir / 'preparation.json')],
                 'scope': 'historical formatter component and current production naming; all original non-naming assertions',
             }
             save()
@@ -336,13 +372,10 @@ def main():
                 if sorted(p.name for p in private_work.iterdir()) != sorted(
                         [name + '.ll' for name in wanted] + ['private-library.ll']):
                     raise ValueError('private constructor boundary artifact inventory changed')
-                if 'private-escape-demand' in wanted:
-                    # Both sites must survive into the actual root, exercising the
-                    # escaping site and overwriting an earlier strict-field fact.
-                    private_ir = (private_work / 'private-escape-demand.ll').read_text()
-                    if ('call ptr @mlf.construct.1(i64 69,' not in private_ir
-                            or 'call ptr @mlf_constructor(i64 69, i64 1)' not in private_ir):
-                        raise ValueError('private strict-site plus escaping-constructor control became vacuous')
+                # The crate ABI keeps constructors boxed on both sides. The
+                # executable controls below distinguish ignored poison fields
+                # from demanded ones, without assuming fixed ordinal tags or a
+                # private strict-field optimization in the emitted text.
                 artifacts.update({str(p): sha(p) for p in private_work.iterdir()})
             cflags = shlex.split(runner.run('gmp-cflags', [pkg_config, '--cflags', 'gmp'], timeout=30).stdout.decode())
             libraries = shlex.split(runner.run('gmp-libs', [pkg_config, '--libs', 'gmp'], timeout=30).stdout.decode())

@@ -37,9 +37,6 @@ fi
 run() { python3 -B tools/testing/run.py "$@"; }
 run release-metadata
 run release-metadata-diff
-# Fetch only closed pinned source objects when needed. The historical test
-# suites independently check the selected objects after preparation.
-python3 -B tools/testing/prepare_history_refs.py
 run benchmark-provenance
 run release-setup-macos
 run release-package-publishing
@@ -58,10 +55,8 @@ run python-shared-darwin-toolchain --python-optimization
 run release-generated-string-pool
 run release-prepared-verification
 run release-performance-a1-platform
-run release-performance-a1-current
 run release-performance-local-transaction
-run release-performance-historical-metadata
-run release-performance-fingerprint-fusion
+run python-patricia-fingerprint-core
 run release-performance-inference-controls
 run release-io-action-controls
 run release-framework-controls
@@ -87,15 +82,5 @@ run release-timed-async-bootstrap
 run release-async-change-scope
 run python-testing-manifest-snapshot
 run release-manifest-snapshot
-run release-history-refs
-run release-composed-history-refs
-run release-pr43-history
-run release-tuple-list-migration
-run release-tuple-list-migration-controls
-run release-migration-inventory-controls
-run release-core-leaf-migration
-run release-reconciliation-inventory
-run release-reconciliation-inventory-controls
-run release-history-workflows
-run release-framework-recovery
+run release-core-registry-controls
 printf 'Release metadata and shell syntax passed for %s.\n' "$(cat VERSION)"

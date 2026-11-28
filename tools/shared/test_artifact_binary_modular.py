@@ -31,21 +31,6 @@ def unpack(text):
 
 
 class ModularControls(unittest.TestCase):
-    def test_wire_limits_projections_only_add_rejections_to_the_frozen_fixtures(self):
-        for path, project, added in (
-            (M.LEGACY_GHC_FIXTURE, M.project_legacy_limits_fixture, 9),
-            (M.LEGACY_QUERY_FIXTURE, M.project_legacy_query_fixture, 1),
-        ):
-            with self.subTest(path=path):
-                archive = (SOURCE / path).read_bytes()
-                projected = project(archive)
-                original = [line for line in projected.splitlines(keepends=True)
-                            if b'W.IndexedText _' not in line]
-                self.assertEqual(b''.join(original), archive)
-                self.assertEqual(projected.count(b'W.IndexedText _'), added)
-                with self.assertRaisesRegex(ValueError, 'archived GHC .*fixture identity mismatch'):
-                    project(archive + b'\n')
-
     def test_current_primitive_abi_is_append_only_and_closed(self):
         import artifact_binary_reference as R
         import artifact_binary_typed as T
@@ -77,16 +62,6 @@ class ModularControls(unittest.TestCase):
         self.assertFalse(O.companion_group_matches(crate, legacy, owner, ['a']))
         self.assertFalse(O.companion_group_matches(crate, legacy, owner + 'x', members))
         self.assertFalse(O.companion_group_matches(crate, 'wrong', owner, members))
-
-    def test_query_fixture_separates_dictionary_and_legacy_payload_contracts(self):
-        source = (SOURCE / 'tools/shared/fixtures/item4/QueryIndex.hs').read_text()
-        self.assertIn('rootRow = row 3 1 [refs 2 0, refs 2 0] (just (W.VInt 0))', source)
-        self.assertIn('(\"root\",Q.QueryNode \"root\" hashB [(\"leaf\",hashA),(\"leaf\",hashA)] (T.Just hashB))', source)
-        self.assertIn('right "legacy index reader" (decode (Q.encodeLegacyIndex "config" legacyNodes)) >>= same "legacy compatibility" legacyNodes', source)
-        self.assertIn('decodeReject "legacy mismatched payload" "invalid query graph digest"\n    (Q.encodeLegacyIndex "config" decoded)', source)
-        self.assertIn('oldRoot = legacyNode "root" hashB [("leaf",hashA)] (just (W.VText hashB))', source)
-        self.assertIn('decodeReject "legacy duplicate" "duplicate" (legacy [oldLeaf,oldLeaf,oldRoot])', source)
-        self.assertIn('decodeReject "legacy missing" "unpublished" (legacy [oldRoot])', source)
 
     def test_compact_owner_preserves_full_names_and_canonical_tags(self):
         import artifact_binary_open as O

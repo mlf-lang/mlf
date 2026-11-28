@@ -73,7 +73,8 @@ def installation(path):
         "an authenticated optimized public installation is required",
     )
     native = json.loads((path / "native/receipt.json").read_text())
-    require(native["complete"], "native library regeneration did not succeed")
+    require(native["format"] == "MLF-NATIVE-INSTALL-2" and native["complete"],
+            "native crate installation regeneration did not succeed")
     compiler = path / "bin/emlf"
     identity = subprocess.check_output([compiler, "--implementation-identity"], text=True).strip()
     require(identity == build["implementation_identity"], "compiler identity differs from receipt")
@@ -166,10 +167,10 @@ def leaf_edit(case):
     }
 
 
-def measured(argv, cwd, directory, runner):
+def measured(argv, cwd, directory, runner, env_overrides):
     started = time.time_ns()
     try:
-        row = runner.run(argv, cwd, directory, timed=True)
+        row = runner.run(argv, cwd, directory, timed=True, env_overrides=env_overrides)
     except RuntimeError:
         if not (directory / "command.json").exists():
             raise
@@ -303,6 +304,7 @@ def main():
         "ghc_host_package": sha(out / "host/libHSmlf-shape-primitives-0.1.a"),
         "setup": setup_commands,
         "os_cache": "not flushed",
+        "source_query_cache": "isolated per workload, round and MLF producer; shared with its warm or edited build",
         "limits": LIMITS,
         "producers": producers,
         "cases": cases,
@@ -351,6 +353,7 @@ def main():
                 )
             else:
                 require(not program.exists(), "fresh output exists")
+            env_overrides = {}
             if lane == "ghc":
                 command = [
                     ghc,
@@ -380,6 +383,11 @@ def main():
                     program,
                 ]
             else:
+                source_queries = dest / "source-queries"
+                if state == "fresh":
+                    require(not source_queries.exists(), "fresh source query cache exists")
+                env_overrides["MLF_SOURCE_CACHE_DIR"] = str(source_queries)
+                sample["source_query_cache"] = str(source_queries)
                 build = dest / (state + "-build")
                 require(not build.exists(), "user build directory exists")
                 command = [
@@ -392,7 +400,7 @@ def main():
                     "--build-dir",
                     build,
                 ]
-            sample.update(measured(command, src, dest / state, runner))
+            sample.update(measured(command, src, dest / state, runner, env_overrides))
             require(
                 sample["exit"] == 0 and not sample["guard"],
                 sample["guard"] or (dest / state / "stderr").read_text()[-1400:],
@@ -400,15 +408,34 @@ def main():
             if lane != "ghc":
                 receipt = json.loads((build / "receipt.json").read_text())
                 require(
-                    receipt["complete"]
+                    receipt["format"] == "MLF-NATIVE-PROGRAM-BUILD-3"
+                    and receipt["complete"]
                     and receipt["fresh_user_compilation"]
-                    and receipt["fixed_runtime_reused"]
+                    and receipt["runtime_reused"]
                     and receipt["source_sha256"] == case["sources"]["Main.hs"]
                     and receipt["output_sha256"] == sha(program)
                     and [c["phase"] for c in receipt["commands"]] == ["llvm", "link"]
                     and receipt["compiler"] == producers[lane]["binary"],
                     "incomplete or mismatched installed receipt",
                 )
+                providers = receipt["native_providers"]
+                owners = [row["dependency"] for row in providers]
+                selected = [row["dependency"] for row in receipt["dependency_modes"]
+                            if row["mode"] == "native" and row["dependency"] != "runtime"]
+                installed = {row["contract"]["crate_id"]: row
+                             for row in receipt["installation"]["providers"]}
+                objects = [{"path": row["path"], "sha256": row["sha256"]} for row in providers]
+                expected = [*objects, receipt["installation"]["runtime"]]
+                require(len(owners) == len(set(owners)) and sorted(owners) == sorted(selected)
+                        and receipt["link_objects"] == expected
+                        and any(row["dependency"] == "runtime" and row["mode"] == "native"
+                                for row in receipt["dependency_modes"])
+                        and all(installed[row["dependency"]]["object"] == objects[index]
+                                and installed[row["dependency"]]["contract"]["export_abi"] == "mlf-crate-boxed/1"
+                                for index, row in enumerate(providers))
+                        and all(sha(row["path"]) == row["sha256"]
+                                and receipt["commands"][1]["command"].count(row["path"]) == 1
+                                for row in expected), "native dependency selection differs from actual link inputs")
                 for key, digest in case["sources"].items():
                     if key != "Main.hs":
                         require(
@@ -421,9 +448,10 @@ def main():
                 sample["installed"] = {
                     k: receipt[k]
                     for k in (
-                        "stdlib_path",
-                        "native_export_count",
-                        "builtin_inline_count",
+                        "native_providers",
+                        "dependency_modes",
+                        "link_objects",
+                        "runtime_reused",
                         "llvm_sha256",
                         "user_object_sha256",
                         "commands",

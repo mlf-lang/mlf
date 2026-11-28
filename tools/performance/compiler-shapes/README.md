@@ -42,8 +42,13 @@ absolute times must not be presented as the installed compiler's performance.
 
 The separate `emlf-source-v1` runner compares two authenticated public
 installations with GHC. It measures the installed `emlf SOURCE -o OUTPUT`
-command and verifies the executable for every leg. Run it on POSIX from the
-repository root, with fresh installation and output directories.
+command and verifies the executable for every leg. Its
+`MLF-NATIVE-PROGRAM-BUILD-3` receipts retain `native_providers`,
+`dependency_modes`, `link_objects`, and `runtime_reused`. The runner checks
+selected provider identities against their installed crate contracts, verifies
+every native input digest, and confirms that the actual link command uses those
+objects and the runtime. Run it on POSIX from the repository root, with fresh
+installation and output directories.
 
 ```sh
 # In each of the before and after worktrees
@@ -59,9 +64,13 @@ produces a GHC-hosted compiler with an installed native standard library. The
 paired runner uses a separate schema and analyzer. Five workloads cover a
 chain, wide fan-out, a recursive SCC, a four-module diamond and the compiler's
 Unicode classifier. The latter uses its production source with a renamed module
-so both compilers compile it as user code. Each sample starts with empty target
-outputs or is a no-edit repeat of that lane's preceding build. GHC can reuse
-user objects on the repeat. The installed MLF command recompiles user code. Pass `--diamond-edit` with a fresh output directory for a separate cohort that changes the shared leaf and checks the new result through both branches of the diamond.
+so both compilers compile it as user code. Each workload, round and compiler
+starts with fresh target outputs. Each MLF installation gets its own empty
+source query cache. Its repeat uses the same cache, so the compiler can reuse
+checked declaration groups while compiling the user object and linking the
+executable again. GHC can reuse user objects on the repeat. Pass
+`--diamond-edit` with a fresh output directory to measure an edit to the shared
+leaf and check the new result through both branches of the diamond.
 The installed runner records sampled peak build RSS medians, MLF/GHC ratios,
 and memory checks for its before and after builds. It records one size per
 workload, so its growth verdict is `incomplete`.
@@ -388,14 +397,13 @@ repository does not contain them: `.mlf-build/` is ignored.
 
 ### Query storage evidence
 
-Legacy cohorts retain the original one-`.mlfq`-per-fresh-group check and footprint
-calculation. With `query-graph-v1`, group counts still come from the compiler's
-actual `.queries` report, never from the number of result files. Binding,
-Datatype and other graph nodes add results, and equal payloads share an address.
+Each candidate leg writes `query-graph-v3`. The compiler's `.queries` report
+records the group count. Inference and evidence nodes can both retain results,
+and equal payloads share an address.
 
-After timing, before the existing query-cache cleanup, the runner retains a
-`query-graph-evidence.json` sidecar containing the exact UTF-8 query report and
-base64 copies of the actual CURRENT and generation-index bytes. The ordinary
+After timing, the runner saves the exact UTF-8 query report in
+`query-graph-evidence.json`. For the candidate, the sidecar also retains
+base64 copies of CURRENT and the generation index before the cache is deleted. The ordinary
 inventory records every result's measured SHA-256 and byte count. The analyzer
 checks CURRENT's selected index, content addresses, graph closure and cycles,
 the measured crate/compiler configuration, and the exact correspondence between
@@ -404,12 +412,12 @@ each fresh group's reported identity, sorted members,
 missing or corrupt result inventories, and changes across repetitions. Existing
 raw checked-output comparisons and executable oracles remain required.
 
-`query_storage` labels the footprint: `legacy-mlfq` counts only `.mlfq` files;
-`query-graph-v1` counts CURRENT, its generation index and all unique persisted
-`.mlfqr` results, including initial or superseded-node results. Neither is a
-group count or a measurement of cumulative disk traffic. Historical measurements
-are not relabelled. Graph cohorts recorded before this sidecar cannot establish
-the index mapping or closure and must be re-measured, not retroactively filled in.
+`query_storage` records the graph directory name. The footprint counts CURRENT,
+its generation index and all unique persisted `.mlfqr` results, including
+superseded-node results. The Git baseline uses its own runtime and cache format.
+The analyzer checks its cold group report and counts all files and bytes in
+its private cache under `reference-inventory`. To reproduce an archived
+analysis, use the harness revision recorded with that cohort.
 
 ## CI
 

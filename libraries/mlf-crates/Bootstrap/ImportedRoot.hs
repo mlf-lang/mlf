@@ -3,7 +3,7 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.ImportedRoot
-  (Compilation, finishCompilation, finishSelected, fileImports, finishFileImports, finishFileImportsIn, checkedWrapper, inferredType, sourceType,
+  (Compilation, fromCheckedWrapper, finishCompilation, finishSelected, fileImports, finishFileImports, finishFileImportsIn, checkedWrapper, inferredType, sourceType,
    remove, finishLinked, materializeImports, materializeLinked, usedImportSignatures) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -36,6 +36,22 @@ module Bootstrap.ImportedRoot
   checkedWrapper (Compilation checked _ _) = checked;
   inferredType (Compilation _ ty _) = ty;
   sourceType (Compilation _ _ rendered) = rendered;
+  -- A grouped crate already carries checked declaration bodies. Its user
+  -- type is the codomain after exactly the authenticated external binders.
+  fromCheckedWrapper :: Map String XType -> Checked.CheckedTerm -> Either String Compilation;
+  fromCheckedWrapper signatures checked = do {
+    let { expression = case Checked.term checked of { XWithData _ body -> body; body -> body };
+          consume ty row = case ty of {
+            XArrow argument answer -> do {
+              ensure (T.alphaEq argument (snd row)) "checked crate import arrow type mismatch";
+              Right answer
+            };
+            _ -> Left "checked crate import arrow missing"
+          } };
+    _ <- takeParameters (M.toList signatures) expression;
+    answer <- foldEither consume (Checked.typeOf checked) (M.toList signatures);
+    Right (Compilation checked answer (Classes.prettyQualified M.empty answer))
+  };
   -- The composition constructor accepts actual checked terms only. Requested
   -- imports select a verified prefix; they never supply a claimed result type.
   finishLinked linked signatures compiled = do {
@@ -304,19 +320,8 @@ module Bootstrap.ImportedRoot
       });
       let { datatypes = if null kinds then E.graphDatatypes graph else
         D.withKinds (append kinds (mapMaybe E.nodeConstructorKind (IM.elems (G.nodes graph)))) };
-      evidence <- Core.atPhase Resolution (E.resolveWithinIn types datatypes M.empty (C.skeleton constraints));
-      body <- Core.atPhase Elaboration (E.elaborateWithinIn types datatypes evidence solved M.empty (C.skeleton constraints));
-      let { userType = E.schemeTypeIn types (C.generalization (C.skeleton constraints));
-            wrapped = foldr (\((,) name ty) rest -> XAbs name ty rest) body parameters;
-            term = if null declarations then wrapped else XWithData declarations wrapped;
-            expected = foldr (\((,) _ ty) rest -> XArrow ty rest) userType parameters;
-            erased = foldr (\((,) name _) rest -> XEAbs name rest)
-              (C.eraseSourceWith evidence (C.skeleton constraints)) parameters };
-      checked <- Core.atPhase Verification (check term);
-      Core.atPhase Verification (ensure (T.alphaEq (Checked.typeOf checked) expected)
-        "direct import elaboration changed the inferred type");
-      Core.atPhase Verification (ensure (X.equalErased (X.erase term) erased)
-        "direct import elaboration changed source erasure");
+      (,) checked userType <- Core.finishCheckedRoot types datatypes constraints solved declarations parameters check
+        "direct import elaboration changed the inferred type" "direct import elaboration changed source erasure";
       Right (Compilation checked userType (Classes.prettyQualified names userType))
     }
   };

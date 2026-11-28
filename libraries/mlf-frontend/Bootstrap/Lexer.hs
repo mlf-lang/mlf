@@ -1029,5 +1029,7 @@ module Bootstrap.Lexer where {
   frontendSemanticVersion :: String;
   frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/9";
   builtinInterfaceVersion :: String;
-  builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/18"
+  builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/18";
+  primitiveAbi :: String;
+  primitiveAbi = "mlf-primitive-138-v13"
 }

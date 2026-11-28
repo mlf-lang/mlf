@@ -14,6 +14,7 @@ module Bootstrap.Separate where {
   import qualified Bootstrap.IndexVec as V;
   import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Module as Modules;
+  import qualified Bootstrap.NameEncoding as NameEncoding;
   import qualified Bootstrap.Classes as Classes;
   import qualified Bootstrap.Parser as Parser;
   import qualified Bootstrap.Primitive as Primitive;
@@ -77,28 +78,7 @@ module Bootstrap.Separate where {
   } in concatStringList (fields start);
   encodedChunks text i = if i >= stringLength text then []
     else (:) (showInt (stringCodeAt text i)) ((:) "_" (encodedChunks text (i + 1)));
-  -- Versioned, injective identifier components. The result has only ASCII
-  -- letters/digits; underscore separates whole components. z introduces a
-  -- lowercase scalar hex escape terminated by z; a literal z is doubled.
-  compactNameCode code =
-    (code >= 48 && code <= 57) || (code >= 65 && code <= 90) ||
-    (code >= 97 && code < 122);
-  compactNameHex code = if code < 16 then stringFromCode
-    (if code < 10 then 48 + code else 87 + code)
-    else compactNameHex (unsignedShiftRInt code 4) ++ compactNameHex (andInt code 15);
-  compactNameChunks text start position =
-    if position == stringLength text then [stringSlice text start (position - start)]
-    -- Produce a list cell after a bounded ASCII run. Native O0 evaluation
-    -- need not tail-call the scan; never traverse an arbitrary name before
-    -- giving the consuming concat loop its next finite fragment.
-    else if position - start == 256 then
-      (:) (stringSlice text start 256) (compactNameChunks text position position)
-    else let { code = stringCodeAt text position } in
-      if compactNameCode code then compactNameChunks text start (position + 1)
-      else (:) (stringSlice text start (position - start))
-        ((:) (if code == 122 then "zz" else if code == 58 then "z3az" else "z" ++ compactNameHex code ++ "z")
-          (compactNameChunks text (position + 1) (position + 1)));
-  compactName text = concatStringList (compactNameChunks text 0 0);
+  compactName text = NameEncoding.compactName text;
   queryGroupName crateId members = "Query_" ++ encoded crateId ++ "z_" ++ encoded (head members);
   -- Open-fragment owners are wire text, not generated source identifiers.
   -- Frame the full canonical ownership set once instead of escaping its
@@ -183,7 +163,11 @@ module Bootstrap.Separate where {
                freshPure ((,) n new)
              })
           names;
-      freshPure (M.union compareString (M.fromList compareString pairs) env)
+      -- Infix markers and prefix uses must name the same lexical binder
+      -- after freshening, so resolution can enforce the canonical operator.
+      let { markers = map (\((,) n fresh) -> (,) ("$MLF.Infix." ++ n) ("$MLF.Infix." ++ fresh))
+              (filter (\pair -> Set.member compareString (fst pair) Lexer.sharedValueOperatorSet) pairs) };
+      freshPure (M.union compareString (M.fromList compareString (append pairs markers)) env)
     };
   hygieneRef env ref = case ref of {
     LexicalRef n -> LexicalRef (hygieneName env n);
@@ -829,12 +813,12 @@ module Bootstrap.Separate where {
   -- Entries remain lazy. A name lookup is not an identity proof: lowering may
   -- change a layout, so reuse requires equality of the actual full declaration.
   data DatatypeEncoding =
-    DatatypeEncoding DataDecl String Int ((,,,) Int Int Int Int);
+    DatatypeEncoding DataDecl String ((,,,) Int Int Int Int);
   data DatatypeEncodings = DatatypeEncodings (Map String ([] DatatypeEncoding));
   datatypeEncoding :: DataDecl -> DatatypeEncoding;
   datatypeEncoding declaration =
     let { text = D.prettyDeclaration declaration ++ "\n" } in
-    DatatypeEncoding declaration text (stringLength text) (fingerprintPart text);
+    DatatypeEncoding declaration text (fingerprintPart text);
   prepareDatatypeEncodings :: [] DataDecl -> DatatypeEncodings;
   prepareDatatypeEncodings declarations =
     DatatypeEncodings (M.fromListWith compareString append
@@ -843,7 +827,7 @@ module Bootstrap.Separate where {
   findDatatypeEncoding declaration entries = case entries of {
     [] -> datatypeEncoding declaration;
     (:) entry rest -> case entry of {
-      DatatypeEncoding original _ _ _ ->
+      DatatypeEncoding original _ _ ->
         if SourceEquality.eqDataDecl declaration original then entry
         else findDatatypeEncoding declaration rest
     }
@@ -852,26 +836,15 @@ module Bootstrap.Separate where {
   lookupDatatypeEncoding (DatatypeEncodings entries) declaration =
     findDatatypeEncoding declaration
       (M.findWithDefault compareString [] (D.datatypeName declaration) entries);
-  datatypeEncodingText :: DatatypeEncoding -> String;
-  datatypeEncodingText (DatatypeEncoding _ text _ _) = text;
-  datatypeEncodingLength :: DatatypeEncoding -> Int;
-  datatypeEncodingLength (DatatypeEncoding _ _ count _) = count;
   appendDatatypeEncoding :: (,) Int Int -> DatatypeEncoding -> (,) Int Int;
   -- Internal callers reach canonical residues. Other signed Int64 seeds need
   -- the original recurrence: a negative seed can cross zero, and a large
   -- positive seed can wrap before the first remainder. Composing the summary
   -- is exact only when both seeds are already within their residue ranges.
-  appendDatatypeEncoding state (DatatypeEncoding _ text _ part) = case state of {
+  appendDatatypeEncoding state (DatatypeEncoding _ text part) = case state of {
     (,) a b -> if (a < 0 || a >= 2147483647 || b < 0 || b >= 2147483629)
       then fingerprintStateFrom text 0 a b
       else fingerprintAppend state part
-  };
-  prettyTermWithDatatypes :: DatatypeEncodings -> XTerm -> String;
-  prettyTermWithDatatypes pool term = case term of {
-    XWithData declarations body ->
-      concatMapString (\d -> datatypeEncodingText (lookupDatatypeEncoding pool d)) declarations
-        ++ Pretty.prettyTerm body;
-    _ -> Pretty.prettyTerm term
   };
   fingerprintTermWithDatatypes :: DatatypeEncodings -> XTerm -> String;
   fingerprintTermWithDatatypes pool term = case term of {
@@ -882,37 +855,6 @@ module Bootstrap.Separate where {
         (Pretty.prettyTerm body);
     _ -> fingerprint (Pretty.prettyTerm term)
   };
-  -- The interface checksum is NOT the payload checksum. Compose the exact
-  -- scalar-length-framed seven fields, sharing only actual datatype text parts.
-  -- Header and payload declarations are looked up separately by encodeUnit.
-  encodeInterfaceWithDatatypes :: DatatypeEncodings -> UnitInterface -> (,) String String;
-  encodeInterfaceWithDatatypes pool iface =
-    let { encodings = map (lookupDatatypeEncoding pool) (unitData iface) } in
-    let { suffix = unlines (append (map prettyClass (unitClasses iface))
-          (map (\p -> prettyInstance (snd p)) (unitInstances iface))) } in
-    let { metadata = concatMapString datatypeEncodingText encodings ++ suffix } in
-    let { metadataLength = foldlStrict (\n entry -> n + datatypeEncodingLength entry)
-          (stringLength suffix) encodings } in
-    let { before = (:) "MLFI-4" ((:) (unitName iface)
-          ((:) (pack (map pairEncoding (unitDependencies iface)))
-            ((:) (pack (map entityEncoding (unitExports iface))) []))) } in
-    let { after = (:) (pack (map fst (unitInstances iface)))
-          ((:) (pack (map (\((,) n t) -> pairEncoding ((,) n (Pretty.prettyType (normalType t))))
-            (unitBindings iface))) []) } in
-    let { fields = append before ((:) metadata after) } in
-    let { state = foldlStrict appendDatatypeEncoding
-          (fingerprintStateFrom (pack before ++ showInt metadataLength ++ ":") 0 0 1)
-          encodings } in
-    (,) (pack (snoc fields (unitObjectFingerprint iface)))
-      (fingerprintAfter state (suffix ++ pack after));
-  encodeUnitWithDatatypes :: DatatypeEncodings -> UnitObject -> (,) String String;
-  encodeUnitWithDatatypes pool object =
-    let { iface = objectInterface object } in
-    let { interfaceEncoding = encodeInterfaceWithDatatypes pool iface } in
-    (,) (fst interfaceEncoding)
-      (pack ((:) "MLFO-1" ((:) (unitName iface)
-        ((:) (snd interfaceEncoding)
-          ((:) (prettyTermWithDatatypes pool (objectTerm object)) [])))));
   entityEncoding (Modules.Entity owner name role) =
     let {
       result :: (String, String);
@@ -1261,13 +1203,6 @@ module Bootstrap.Separate where {
       header = withInterfaceData (objectInterface object) [] (fingerprint body)
     } in
     pack ((:) "MLFF-2" ((:) (encodeInterface header) ((:) body [])));
-  decodeContextualObject :: [] DataDecl -> [] DataDecl -> String -> Either String UnitObject;
-  decodeContextualObject headerData bodyData input =
-    decodeContextualObjectAfter
-      (fingerprintStateFrom (unlines (map D.prettyDeclaration bodyData)) 0 0 1)
-      headerData
-      bodyData
-      input;
   decodeContextualObjectAfter :: (,) Int Int ->
                                  [] DataDecl ->
                                  [] DataDecl -> String -> Either String UnitObject;

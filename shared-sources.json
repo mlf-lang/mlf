@@ -85,7 +85,12 @@
     },
     {
       "module": "Bootstrap.Compiler",
-      "path": "libraries/mlf-inference/Bootstrap/Compiler.hs",
+      "path": "libraries/mlf-crates/Bootstrap/Compiler.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.SourceFrontend",
+      "path": "libraries/mlf-inference/Bootstrap/SourceFrontend.hs",
       "role": "implementation"
     },
     {
@@ -339,6 +344,16 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.NameEncoding",
+      "path": "libraries/mlf-foundation/Bootstrap/NameEncoding.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.NativeCrate",
+      "path": "libraries/mlf-crates/Bootstrap/NativeCrate.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.OpenFragment",
       "path": "libraries/mlf-crates/Bootstrap/OpenFragment.hs",
       "role": "implementation"
@@ -406,6 +421,11 @@
     {
       "module": "Bootstrap.Set",
       "path": "libraries/mlf-foundation/Bootstrap/Set.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.SourceCrate",
+      "path": "libraries/mlf-crates/Bootstrap/SourceCrate.hs",
       "role": "implementation"
     },
     {
@@ -524,6 +544,11 @@
       "role": "implementation"
     },
     {
+      "module": "MLF.CrateNativeCommand",
+      "path": "bootstrap/MLF/CrateNativeCommand.hs",
+      "role": "implementation"
+    },
+    {
       "module": "MLF.NativeBuild",
       "path": "bootstrap/MLF/NativeBuild.hs",
       "role": "implementation"
@@ -604,6 +629,11 @@
       "role": "implementation"
     },
     {
+      "module": "Package.DependencyMode",
+      "path": "libraries/mlf-package-core/Package/DependencyMode.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Package.Distribution",
       "path": "libraries/mlf-package-core/Package/Distribution.hs",
       "role": "implementation"
@@ -616,6 +646,11 @@
     {
       "module": "Package.Manifest",
       "path": "libraries/mlf-package-core/Package/Manifest.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Package.NativeArtifact",
+      "path": "libraries/mlf-package-core/Package/NativeArtifact.hs",
       "role": "implementation"
     },
     {
@@ -721,6 +756,11 @@
     {
       "module": "Tests.Selection",
       "path": "tests/Tests/Selection.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Tests.TestCompilation",
+      "path": "tests/Tests/TestCompilation.hs",
       "role": "implementation"
     },
     {

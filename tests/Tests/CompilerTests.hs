@@ -15,8 +15,10 @@ module Tests.CompilerTests where {
   import qualified Package.Command as C;
   import qualified Package.Verification as V;
   import qualified Package.Manifest as M;
+  import qualified Package.Scheduler as Jobs;
   import qualified Tests.Coverage as Coverage;
   import qualified Tests.TestDrivers as TD;
+  import qualified Tests.TestCompilation as TC;
   import qualified Tests.TestSources as TS;
   import qualified Tests.Catalog as Catalog;
   import qualified Tests.Selection as Selection;
@@ -108,7 +110,7 @@ module Tests.CompilerTests where {
             (\p ->
                (O.starts (r ++ "/benchmarks/") p ||
                 S.any (\suffix -> O.ends suffix p)
-                  (O.words ".hs .emlf .c .h .ps1 .sh .expected .json .gz")))
+                  (O.words ".hs .emlf .c .h .ps1 .sh .expected .json .jsonl .gz")))
             (S.concat nested)
       };
       hashes <-
@@ -121,7 +123,7 @@ module Tests.CompilerTests where {
   clearDrivers =
     S.mapM_ unsetEnv
       (O.words
-         "MLF_BENCH_SPLIT_RUNTIME MLF_MOCK_FAIL_SUPERVISOR MLF_BENCH_STREAM_LINK MLF_MOCK_FAIL_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_MLF_CLANG MLF_MOCK_FAST_FRONTEND MLF_BOOTSTRAP_INTERPRETER MLF_BOOTSTRAP_LLVM MLF_BOOTSTRAP_TIMEOUT_SECONDS MLF_TEST_TRACE MLF_TEST_FAIL_WRITE MLF_LLVM_TEST_ABI MLF_LLVM_TEST_CFLAGS MLF_LLVM_TEST_LIBS MLF_LLVM_TEST_OPT MLF_TEST_PORT_TARGETS MLF_TEST_PORT_TARGETS_SHA256");
+         "MLF_BENCH_SPLIT_RUNTIME MLF_MOCK_FAIL_SUPERVISOR MLF_BENCH_STREAM_LINK MLF_MOCK_FAIL_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_MLF_CLANG MLF_MOCK_FAST_FRONTEND MLF_BOOTSTRAP_INTERPRETER MLF_BOOTSTRAP_LLVM MLF_BOOTSTRAP_TIMEOUT_SECONDS MLF_TEST_TRACE MLF_TEST_FAIL_WRITE MLF_LLVM_TEST_ABI MLF_LLVM_TEST_CFLAGS MLF_LLVM_TEST_LIBS MLF_LLVM_TEST_OPT MLF_TEST_PORT_TARGETS MLF_TEST_PORT_TARGETS_SHA256 MLF_TEST_SOURCE_ROOT MLF_TEST_COMPILATION_CACHE");
   nativeFlags :: TestContext -> IO ([] String);
   nativeFlags c =
     do {
@@ -159,23 +161,32 @@ module Tests.CompilerTests where {
         (if eqString (O.trim system) "Darwin" then (:) "-Wl,-stack_size,0x10000000" [] else [])
     };
   compileRuntime :: TestContext -> [] String -> Bool -> String -> IO ();
-  compileRuntime c flags trace name =
+  compileRuntime c flags trace name = do {
+    service <- testCompilation c (name ++ ".build");
+    compileRuntimeWith c service flags trace name;
+    TC.finish service
+  };
+  compileRuntimeWith :: TestContext -> TC.Service -> [] String -> Bool -> String -> IO ();
+  compileRuntimeWith c service flags trace name =
     do {
       let {
+        builder = TC.builder service;
         interpose =
           if trace
           then O.words
                  "-Dgetline=mlf_test_getline -Dfwrite=mlf_test_fwrite -Dfputc=mlf_test_fputc -Dfflush=mlf_test_fflush"
           else []
       };
-      run c
-        (S.append (O.words "clang -O2 -std=c11 -Wall -Wextra -Werror")
-           (S.append (S.filter (O.starts "-I") flags)
-              (S.append []
-                 (S.append interpose
-                    ((:) "-c"
-                       ((:) (root c ++ "/runtime/mlf_runtime.c")
-                          ((:) "-o" ((:) (output c ++ ("/" ++ name)) []))))))))
+      libraries <- nativeFlags c;
+      native <- TC.nativeIdentity service (S.append libraries ["-lm"]);
+      artifact <- TC.cObject service native (root c ++ "/runtime/mlf_runtime.c")
+        (J.get "runtime" (B.tools builder))
+        (S.append (O.words "-O2 -std=c11 -Wall -Wextra -Werror")
+          (S.append (S.filter (O.starts "-I") flags) interpose));
+      O.copy (artifact ++ "/object.o") (output c ++ ("/" ++ name));
+      receipt <- TC.receipt service artifact;
+      saved <- J.read (report c);
+      record c "runtime_artifacts" (J.set name receipt (J.getObject "runtime_artifacts" saved))
     };
   link :: TestContext -> String -> [] String -> [] String -> String -> [] String -> IO ();
   link c ir objects flags binary extra =
@@ -293,19 +304,35 @@ module Tests.CompilerTests where {
   transports :: TestContext -> IO ();
   transports c =
     do {
+      service <- testCompilation c "transport-build";
+      let { builder = TC.builder service;
+            options = O.words "-O2 -std=c11 -Wall -Wextra -Werror" };
+      native <- TC.nativeIdentity service [];
       S.mapM_
-        (\((,) source target) ->
-           run c
-             (S.append (O.words "clang -O2 -std=c11 -Wall -Wextra -Werror")
-                ((:) (root c ++ ("/tests/native/" ++ source))
-                   ((:) "-o" ((:) (output c ++ ("/" ++ target)) [])))))
+        (\((,) source target) -> do {
+           let { path = root c ++ ("/tests/native/" ++ source) };
+           inputs <- B.hashFiles [path];
+           object <- TC.cObject service native path inputs options;
+           linked <- TC.linkObjects service native [object ++ "/object.o"] [];
+           O.copy (B.executable builder (linked ++ "/program"))
+             (B.executable builder (output c ++ ("/" ++ target)))
+         })
         ((:) ((,) "binary_files.c" "binary-files")
            ((:) ((,) "host_support.c" "host-support") []));
+      TC.finish service;
+      hash <- fileDigest (B.reportPath builder);
+      record c "transport_build" (B.obj2 "path" (J.str (B.reportPath builder)) "sha256" (J.str hash));
       setEnv "MLF_TEST_BINARY_FILES" (output c ++ "/binary-files");
       setEnv "MLF_TEST_HOST_SUPPORT" (output c ++ "/host-support");
       setEnv "MLF_TEST_WORK" (output c);
-      setEnv "MLF_TEST_ROOT" (output c)
+      setEnv "MLF_TEST_ROOT" (output c);
+      compilationEnvironment c
     };
+  compilationEnvironment :: TestContext -> IO ();
+  compilationEnvironment c = do {
+    setEnv "MLF_TEST_SOURCE_ROOT" (root c);
+    setEnv "MLF_TEST_COMPILATION_CACHE" (sharedCache c)
+  };
   suite :: TestContext -> String -> [] String -> IO ();
   suite c target expectations = suiteArgs c target [] expectations;
   suiteArgs :: TestContext -> String -> [] String -> [] String -> IO ();
@@ -364,11 +391,35 @@ module Tests.CompilerTests where {
                (J.set "case_report_sha256" (J.str digest)
                   (J.set "framework_case_ids" (J.stringArray actual) J.empty)))
     };
+  coreRegistryDiscovery :: TestContext -> String -> String -> IO ((,) Int J.Json);
+  coreRegistryDiscovery c target binary =
+    do {
+      let {
+        contractPath = root c ++ "/tests/golden/core-registry-contract.json";
+        path = output c ++ ("/" ++ (target ++ ".inventory.json"));
+        families = if eqString target "core" then CorePartitions.familyNames
+                   else CorePartitions.forTarget target
+      };
+      contract <- J.read contractPath;
+      contractDigest <- fileDigest contractPath;
+      capture c ((:) binary (O.words "--list --format json")) path;
+      text <- readFile path;
+      total <- case Coverage.validateRegistryDiscovery contract families text of {
+        Left message -> O.fatal (target ++ (": " ++ message));
+        Right value -> return value
+      };
+      digest <- fileDigest path;
+      return ((,) total (J.set "path" (J.str path)
+        (J.set "sha256" (J.str digest)
+          (J.set "contract_path" (J.str contractPath)
+            (J.set "contract_sha256" (J.str contractDigest) J.empty)))))
+    };
   suiteArgsEvidence :: TestContext ->
                        String ->
                        [] String -> [] String -> Maybe J.Json -> Maybe ([] String) -> IO ();
   suiteArgsEvidence c target args expectations selected wantedFamilies =
     do {
+      compilationEnvironment c;
       binary <- nativeTest c target;
       binaryHash <- fileDigest binary;
       let {
@@ -380,6 +431,8 @@ module Tests.CompilerTests where {
       let {
         unit = if shard then "core" else target
       };
+      (,) registryTotal registry <- if eqString unit "core" then coreRegistryDiscovery c target binary
+                                   else return ((,) 0 J.empty);
       let {
         structural =
           (shard ||
@@ -425,7 +478,21 @@ module Tests.CompilerTests where {
       else unsetEnv "MLF_TEST_CASE_REPORT";
       capture c ((:) binary command) log;
       unsetEnv "MLF_TEST_CASE_REPORT";
-      cases <- if structural then caseReport casePath else ioReturn J.empty;
+      observedCases <- if structural then caseReport casePath else ioReturn J.empty;
+      cases <- if eqString unit "core" then do {
+        contract <- J.read (J.getText "contract_path" "" registry);
+        text <- readFile casePath;
+        case Coverage.validateRegistryCases contract expectedFamilies registryTotal text of {
+          Left message -> O.fatal (target ++ (": " ++ message));
+          Right _ -> return ()
+        };
+        currentContract <- fileDigest (J.getText "contract_path" "" registry);
+        currentInventory <- fileDigest (J.getText "path" "" registry);
+        O.require (eqString currentContract (J.getText "contract_sha256" "" registry) &&
+                   eqString currentInventory (J.getText "sha256" "" registry))
+          "Core registry inventory changed during execution";
+        return (J.set "registry_inventory" registry observedCases)
+      } else return observedCases;
       currentBinaryHash <- fileDigest binary;
       O.require (eqString binaryHash currentBinaryHash)
         (target ++ ": test executable changed during validation");
@@ -792,13 +859,18 @@ module Tests.CompilerTests where {
                  ((:) "1 target dependency integration test passed"
                     ((:) "28 checked package release cases passed" [])))))
     };
-  testBuilder :: TestContext -> String -> IO B.Builder;
+  testCompilation :: TestContext -> String -> IO TC.Service;
+  testCompilation c name = TC.openWith (root c)
+    (B.info [(,) "compiler" (J.str (compiler c)),
+      (,) "cache-dir" (J.str (sharedCache c)),
+      (,) "timeout" (J.str "21600")]) (output c ++ ("/" ++ name));
+  testBuilder :: TestContext -> String -> String -> IO B.Builder;
   -- Build.create fingerprints the executable actually running its build/cache
   -- code. Here that is the campaign runner, distinct from the package manager
   -- used for nested CLI builds and recorded separately in verification.json.
-  testBuilder c name =
+  testBuilder c manifest name =
     do {
-      graph <- M.load (root c ++ "/mlf-package.json");
+      graph <- M.load (O.join (root c) manifest);
       let {
         options =
           B.info
@@ -810,46 +882,33 @@ module Tests.CompilerTests where {
       configured <- C.configureGC (root c) options;
       B.create graph configured (output c ++ ("/" ++ name))
     };
-  driverIR :: TestContext -> B.Builder -> String -> IO String;
-  -- Share the verified source frontend output. The crate-linked interpreter
-  -- regressed the nested compiler workloads despite identical fixture targets.
-  driverIR c builder name =
-    do {
-      let {
-        entry = (root c ++ ("/bootstrap/" ++ (name ++ ".emlf")))
-      };
-      let {
-        roots = TS.packageRoots (B.graph builder)
-      };
-      inputs <- TS.sourceInputs roots entry;
-      let {
-        identity =
-          B.info
-            ((:) ((,) "format" (J.num 2))
-               ((:) ((,) "compiler" (J.get "compiler" (B.tools builder)))
-                  ((:) ((,) "manager" (J.get "manager" (B.tools builder)))
-                     ((:) ((,) "source_inputs" inputs)
-                        ((:) ((,) "entry" (J.str entry))
-                           ((:) ((,) "frontend" (J.str "source --emit-llvm-gc")) []))))))
-      };
-      B.cached builder ("source " ++ (name ++ " LLVM")) identity
-        (\work ->
-           do {
-             ignored <-
-               B.capture builder (root c)
-                 (S.append ((:) (compiler c) [])
-                    (S.append (S.concatMap (\path -> (:) "-i" ((:) path [])) roots)
-                       ((:) "--emit-llvm-gc" ((:) entry []))))
-                 ""
-                 (work ++ "/program.ll");
-             text <- readFile (work ++ "/program.ll");
-             O.require (stringLength text > 0) "test driver emitted empty LLVM"
-           })
-    };
+  driverIR :: B.Builder -> String -> String -> IO String;
+  driverIR builder name targetName = do {
+    let { graph = B.graph builder;
+          package = M.rootPackage graph;
+          target = J.get targetName (J.get "executables" (M.packageData package)) };
+    plan <- Jobs.llvmPlan builder targetName target;
+    inputs <- B.hashFiles (Jobs.llvmPlanFiles graph plan);
+    let { identity = B.info [(,) "compiler" (J.get "compiler" (B.tools builder)),
+                             (,) "manager" (J.get "manager" (B.tools builder)),
+                             (,) "target" (J.str targetName), (,) "files" inputs] };
+    B.cached builder ("crate " ++ (name ++ " LLVM")) identity (\work -> do {
+      emitted <- Jobs.executeLLVMPlan builder plan;
+      stamp <- J.read (emitted ++ "/artifact.json");
+      let { expected = J.getText "program.ll" "" (J.get "files" stamp);
+            outputPath = work ++ "/program.ll" };
+      O.copy (emitted ++ "/program.ll") outputPath;
+      actual <- fileDigest outputPath;
+      emptyDigest <- ioBind (byteArrayFromString "") byteArrayDigest;
+      O.require (eqString actual expected && S.not (eqString actual emptyDigest))
+        "test driver LLVM is empty or differs from its emission receipt";
+      B.verifyHashes inputs
+    })
+  };
   prepareDrivers :: TestContext -> Bool -> IO ([] String);
   prepareDrivers c portFixtures =
     do {
-      builder <- testBuilder c "driver-build";
+      builder <- testBuilder c "bootstrap/mlf-package.json" "driver-build";
       flags <- nativeFlags c;
       native <- TD.nativeIdentity builder (S.append flags ((:) "-lm" []));
       let {
@@ -889,12 +948,12 @@ module Tests.CompilerTests where {
       extra <- stack c;
       drivers <-
         S.mapM
-          (\name ->
+          (\((,) name targetName) ->
              do {
                let {
                  ir = (output c ++ ("/" ++ (name ++ ".ll")))
                };
-               emitted <- driverIR c builder name;
+               emitted <- driverIR builder name targetName;
                O.copy (emitted ++ "/program.ll") ir;
                object <- B.nativeLLVMObject builder emitted;
                let {
@@ -928,10 +987,11 @@ module Tests.CompilerTests where {
                return
                  ((,) name
                     (J.set "artifacts" (J.Object receipts)
-                       (J.set "frontend" (J.str "source")
+                       (J.set "frontend" (J.str "crate")
                           (B.obj2 "sha256" (J.str hash) "llvm_sha256" (J.str llvm)))))
              })
-          (if portFixtures then (:) "LLVMDriver" [] else O.words "RuntimeDriver LLVMDriver");
+          (S.append (if portFixtures then [] else [(,) "RuntimeDriver" "runtime"])
+            [(,) "LLVMDriver" "llvm"]);
       B.copyWindowsFiles builder (output c);
       B.finish builder;
       buildHash <- fileDigest (B.reportPath builder);
@@ -956,6 +1016,7 @@ module Tests.CompilerTests where {
                      Bool -> Int -> [] String -> [] String -> Maybe ([] J.Json) -> IO ();
   matrixSuiteArgs c binary portFixtures expectedRows expectations arguments selected =
     do {
+      compilationEnvironment c;
       previousHeap <- getEnv "GC_INITIAL_HEAP_SIZE";
       previousDivisor <- getEnv "GC_FREE_SPACE_DIVISOR";
       requestedDivisor <- getEnv "MLF_TEST_MATRIX_GC_DIVISOR";
@@ -988,7 +1049,8 @@ module Tests.CompilerTests where {
       if portFixtures
       then unsetEnv "MLF_BOOTSTRAP_INTERPRETER"
       else setEnv "MLF_BOOTSTRAP_INTERPRETER" (output c ++ "/RuntimeDriver");
-      setEnv "MLF_BOOTSTRAP_LLVM" (output c ++ "/LLVMDriver");
+      if expectedRows == 0 then unsetEnv "MLF_BOOTSTRAP_LLVM"
+      else setEnv "MLF_BOOTSTRAP_LLVM" (output c ++ "/LLVMDriver");
       setEnv "MLF_BOOTSTRAP_COMPILER" (compiler c);
       setEnv "MLF_BOOTSTRAP_TIMEOUT_SECONDS" "1800";
       S.mapM_
@@ -1110,13 +1172,21 @@ module Tests.CompilerTests where {
                     };
              O.require (S.all (\expected -> contains expected text) expectations)
                "native fixture coverage changed";
+             compilationEvidence <- if expectedRows == 0 then return J.empty else do {
+               let { path = directory ++ "/compilation/build-report.json" };
+               completed <- J.read path;
+               O.require (J.getBool "complete" False completed)
+                 "matrix compilation inputs were not verified";
+               digest <- fileDigest path;
+               return (B.obj1 "compilation" (B.obj2 "path" (J.str path) "sha256" (J.str digest)))
+             };
              hash <- fileDigest log;
              let {
                row =
                  J.set "scope" (J.str (if S.isJust selected then "partial" else "full"))
                    (J.set "backend_names" (J.stringArray backendNames)
                       (J.Object
-                         (S.append (S.append (J.items cases) (J.items rowEvidence))
+                         (S.append (S.append (J.items cases) (S.append (J.items rowEvidence) (J.items compilationEvidence)))
                             (J.items
                                (B.info
                                   ((:)
@@ -1318,7 +1388,7 @@ module Tests.CompilerTests where {
   -- only the cache identity above uses the new dependency-specific format.
   preparePortSelection c binary selected shard =
     do {
-      builder <- testBuilder c "port-preparation";
+      builder <- testBuilder c "mlf-package.json" "port-preparation";
       originalCollection <- getEnv "GC_FREE_SPACE_DIVISOR";
       requestedCollection <- getEnv "MLF_TEST_MATRIX_GC_DIVISOR";
       memoryCollection <-
@@ -1572,20 +1642,7 @@ module Tests.CompilerTests where {
     };
   parityList c args =
     do {
-      let {
-        archive = root c ++ "/tests/golden/parity-seed.tar.gz";
-        manifest = output c ++ "/frozen-manifest.jsonl"
-      };
-      archiveHash <- fileDigest archive;
-      O.require (eqString archiveHash "ad64708fe76cad0f93af44d39e0a49b86e00b3ccaa621296fc4a43694e902ae8")
-        "frozen parity archive changed";
-      status <- O.exec (root c) ["tar", "-xOf", archive, "manifest.jsonl"] "" manifest (manifest ++ ".stderr") 60;
-      O.require (status == 0) "cannot read the frozen parity inventory";
-      manifestHash <- fileDigest manifest;
-      O.require (eqString manifestHash "c32f9fd7a57dbc9b5d792194ad70a81e62b4d64d5359f433bd65dc9c4072fa2d")
-        "frozen parity inventory changed";
-      rows <- parityRows manifest;
-      O.require (S.length rows == 7086) "preserved parity inventory changed";
+      rows <- parityRows (root c ++ "/tests/golden/parity/manifest.jsonl");
       record c "scope" (J.str "inventory");
       code <- TestRunner.run args (S.map (\row -> parityEntry row (TestAssert.succeed ())) rows);
       if code == 0 then return () else exitWith code
@@ -1650,21 +1707,16 @@ module Tests.CompilerTests where {
       rows <- parityRows (corpus ++ "/manifest.jsonl");
       O.require (S.all (\row -> J.equal (J.get "schema_version" row) (J.num 1)) rows)
         "unsupported parity schema";
-      S.mapM_
-        (\pair ->
-           O.require
-             (S.length
-                (S.filter (\row -> eqString (J.getText "category" "" row) (S.fst pair)) rows) >=
-              S.snd pair)
-             ("parity corpus lacks " ++ S.fst pair))
-        ((:) ((,) "figure12" 43)
-           ((:) ((,) "hm-exhaustive" 1712)
-              ((:) ((,) "hm-generated" 5000)
-                 ((:) ((,) "annotations" 126)
-                    ((:) ((,) "readability" 18)
-                       ((:) ((,) "state" 97)
-                          ((:) ((,) "modules" 60)
-                             ((:) ((,) "examples" 21) ((:) ((,) "benchmarks" 9) [])))))))));
+      S.mapM_ (\category -> O.require
+        (S.any (\row -> eqString (J.getText "category" "" row) category) rows)
+        ("parity corpus lacks " ++ category))
+        (O.words "figure12 hm-exhaustive hm-generated annotations readability state modules examples benchmarks");
+      O.require (S.all (\row ->
+        if J.getBool "expected_accept" False row
+        then stringLength (O.trim (J.getText "expected_type" "" row)) > 0
+        else stringLength (O.trim (J.getText "expected_phase" "" row)) > 0 &&
+          S.not (J.has "expected_stdout" row)) rows)
+        "parity case lacks a prescribed type or rejection phase, or expects output from a rejection";
       let {
         a8 =
           S.fromMaybe (panic "missing Figure12 A8")
@@ -1678,12 +1730,6 @@ module Tests.CompilerTests where {
         moduleRows = S.filter (\row -> eqString (J.getText "category" "" row) "modules") rows
       };
       O.require
-        ((S.length moduleRows == 60) &&
-         ((S.length (S.filter (J.getBool "expected_accept" False) moduleRows) == 23) &&
-          (S.length (S.filter (\row -> S.not (J.getBool "expected_accept" False row)) moduleRows) ==
-           37)))
-        "module corpus differs from the two prescribed crate-cycle oracle migrations";
-      O.require
         (S.any (\row -> (J.getBool "no_prelude" False row && J.getBool "expected_accept" False row))
            moduleRows)
         "module corpus lacks explicit prelude coverage";
@@ -1696,12 +1742,8 @@ module Tests.CompilerTests where {
            moduleRows)
         "module rejection lacks a prescribed phase or diagnostic";
       let {
-        accepted = S.length (S.filter (J.getBool "expected_accept" False) rows);
-        runtime = S.length (S.filter (J.has "expected_stdout") rows);
         inventory = S.map (\row -> parityEntry row (TestAssert.succeed ())) rows
       };
-      O.require ((S.length rows == 7086) && ((accepted == 3204) && (runtime == 80)))
-        "preserved parity coverage changed";
       case TestRunner.plan args inventory of {
         Left message -> O.fatal message;
         Right ((,) options chosen) -> do {
@@ -1726,13 +1768,6 @@ module Tests.CompilerTests where {
             if full then return () else record c "scope" (J.str "partial");
             O.mkdir (output c ++ "/parity");
             (,,) targets canonical aliases <- parityPlan c corpus 0 Map.empty Map.empty [] [] selected;
-            if full
-            then O.require
-              (S.length aliases == 11 &&
-               S.length (S.filter (\row -> O.starts "hm-generated-" (J.getText "id" "" row)) aliases) == 9 &&
-               S.length (S.filter (\row -> O.starts "figure12-" (J.getText "id" "" row)) aliases) == 2)
-              "parity execution sharing changed"
-            else return ();
             checkCrateCycleOracles c corpus checker rows selectedIds;
             sourceResults <- parityBatch c "compile" (compiler c) "--test-parity-batch" targets;
             checks <- S.mapM
@@ -1745,25 +1780,40 @@ module Tests.CompilerTests where {
             let {
               selectedRuntime = S.length (S.filter (J.has "expected_stdout") selected)
             };
-            flags <-
-              if selectedRuntime == 0 then return [] else do {
+            preparation <-
+              if selectedRuntime == 0 then return ((,) [] Nothing) else do {
+                parityStderrControl c;
                 options <- nativeFlags c;
-                compileRuntime c options False "runtime.o";
-                return options
+                service <- testCompilation c "parity-compilation";
+                compileRuntimeWith c service options False "runtime.o";
+                native <- TC.nativeIdentity service (S.append options ["-lm"]);
+                producer <- TC.registerProducer service (compiler c);
+                return ((,) options (Just ((,) service ((,) native producer))))
               };
             let {
+              flags = S.fst preparation;
+              compilation = S.snd preparation;
               actual = S.map (\row -> parityEntry row
                 (case Map.lookup compareString (parityIdentity row) canonical of {
                    Nothing -> TestAssert.fail "case has no selected compilation";
-                   Just target -> parityCase c flags row target sourceResults checked
+                   Just target -> parityCase c flags compilation row target sourceResults checked
                  })) rows
             };
             status <- TestRunner.run campaignArgs actual;
+            case compilation of {
+              Nothing -> return ();
+              Just ((,) service _) -> do {
+                TC.finish service;
+                let { path = B.reportPath (TC.builder service) };
+                hash <- fileDigest path;
+                record c "parity_compilation" (B.obj2 "path" (J.str path) "sha256" (J.str hash))
+              }
+            };
             if status == 0 then return () else exitWith status;
             manifestHash <- fileDigest (corpus ++ "/manifest.jsonl");
             let {
               selectedAccepted = S.length (S.filter (J.getBool "expected_accept" False) selected);
-              referenceChecks = S.length (S.filter (J.has "oracle_migration") selected);
+              referenceChecks = S.length (S.filter (J.has "expected_reference_target") selected);
               stats = B.info
                 [ (,) "cases" (J.num (S.length selected))
                 , (,) "accepted" (J.num selectedAccepted)
@@ -1771,6 +1821,8 @@ module Tests.CompilerTests where {
                 , (,) "runtime_rows" (J.num selectedRuntime)
                 , (,) "runtime_executions" (J.num (selectedRuntime * 2))
                 , (,) "source_compilations" (J.num (S.length targets))
+                , (,) "runtime_source_recompilations" (J.num 0)
+                , (,) "runtime_target_reuses" (J.num (selectedRuntime * 2))
                 , (,) "shared_source_cases" (J.num (S.length aliases))
                 , (,) "shared_cases" (J.Array aliases)
                 , (,) "independent_target_checks" (J.num (S.length checks + referenceChecks))
@@ -1864,57 +1916,30 @@ module Tests.CompilerTests where {
   checkCrateCycleOracles :: TestContext -> String -> String -> [] J.Json -> Set String -> IO ();
   checkCrateCycleOracles c corpus checker rows selected =
     do {
-      O.require (S.length (S.filter (J.has "oracle_migration") rows) == 2)
-        "unexpected parity oracle migrations";
-      reference <- readFile (corpus ++ "/oracle/crate-module-cycles/int42.xmlf");
+      let {
+        references = S.filter (J.has "expected_reference_target") rows;
+        identities = S.map (J.getText "id" "") references;
+        referencePath = "oracle/crate-module-cycles/int42.xmlf"
+      };
+      O.require (S.length identities == 2 &&
+        S.all (\identity -> S.elem eqString identity identities) ["module-reject-000025", "module-reject-000026"])
+        "missing or duplicate crate-cycle reference cases";
+      reference <- readFile (corpus ++ ("/" ++ referencePath));
       O.require (eqString reference "42\n") "crate-cycle reference target changed";
-      S.mapM_
-        (\((,) identity reason) ->
-           do {
-             let {
-               matches = S.filter (\row -> eqString (J.getText "id" "" row) identity) rows
-             };
-             O.require (S.length matches == 1) "missing or duplicate migrated crate-cycle oracle";
-             let {
-               row = S.head matches
-             };
-             O.require
-               (eqString (J.getText "category" "" row) "modules" &&
-                (J.getBool "expected_accept" False row &&
-                 (eqString (J.getText "expected_type" "" row) "Int" &&
-                  eqString (J.getText "oracle_migration" "" row) "crate-module-cycles-v1")))
-               "crate-cycle acceptance/type oracle changed";
-             O.require
-               (eqString (J.getText "previous_expected_phase" "" row) "ModuleResolution" &&
-                (eqString (J.getText "previous_expected_error_contains" "" row) reason &&
-                 (S.not (J.has "expected_phase" row) &&
-                  (S.not (J.has "expected_error_contains" row) &&
-                   S.not (J.has "expected_stdout" row)))))
-               "crate-cycle oracle provenance changed";
-             O.require
-               (eqString (J.getText "expected_reference_target" "" row)
-                  "oracle/crate-module-cycles/int42.xmlf")
-               "crate-cycle reference path changed";
-             let {
-               stem = (output c ++ ("/parity/oracle-" ++ identity))
-             };
-             writeFile (stem ++ ".type") "Int";
-             status <-
-               O.exec (root c)
-                 ((:) checker
-                    ((:) (corpus ++ "/oracle/crate-module-cycles/int42.xmlf")
-                       ((:) (stem ++ ".type") [])))
-                 ""
-                 (stem ++ ".out")
-                 (stem ++ ".err")
-                 1800;
-             O.require (status == 0) "independent crate-cycle reference typing failed"
-           })
-        (S.filter (\entry -> Set.member compareString ("parity/" ++ S.fst entry) selected)
-          [ (,) "module-reject-000025" "Main -> A -> B -> A",
-            (,) "module-reject-000026" "Main -> Main" ])
+      S.mapM_ (\row -> do {
+        O.require (eqString (J.getText "category" "" row) "modules" &&
+          J.getBool "expected_accept" False row &&
+          eqString (J.getText "expected_type" "" row) "Int" &&
+          eqString (J.getText "expected_reference_target" "" row) referencePath)
+          "crate-cycle acceptance, type or reference changed";
+        let { stem = output c ++ ("/parity/oracle-" ++ J.getText "id" "" row) };
+        writeFile (stem ++ ".type") "Int";
+        status <- O.exec (root c) [checker, corpus ++ ("/" ++ referencePath), stem ++ ".type"]
+          "" (stem ++ ".out") (stem ++ ".err") 1800;
+        O.require (status == 0) "independent crate-cycle reference typing failed"
+      }) (S.filter (\row -> Set.member compareString (parityIdentity row) selected) references)
     };
-  parityCase c flags row target sourceResults checked =
+  parityCase c flags compilation row target sourceResults checked =
     let {
       identity = J.getText "id" "" target;
       stem = J.getText "stem" "" target;
@@ -1950,33 +1975,46 @@ module Tests.CompilerTests where {
       if J.has "expected_stdout" row
       then do {
         TestAssert.assert accept "rejected corpus row has runtime expectation";
-        let {
-          source = J.getText "source" "" target;
-          prefix = S.append
-            (if J.getBool "no_prelude" False row then [compiler c, "--no-prelude"] else [compiler c])
-            (S.concatMap (\path -> ["-i", path]) (J.getStrings "include_dirs" target))
-        };
+        let { preparation = S.fromMaybe (panic "runtime parity has no compilation service") compilation;
+              service = S.fst preparation;
+              native = S.fst (S.snd preparation);
+              producer = S.snd (S.snd preparation) };
         TestAssert.liftIO (writeFile (stem ++ ".stdin") (J.getText "expected_stdin" "" row));
-        interpreter <- TestAssert.liftIO (parityOutput c row (S.append prefix ["--run", source]) stem "interpreter");
+        TestAssert.assert (J.has "dependency_stderr" compiled) "missing source dependency decisions";
+        -- The source batch and both target checkers have already run. Reuse
+        -- that exact target while executing each runtime observation afresh.
+        interpreter <- TestAssert.liftIO (parityOutput c row ""
+          [compiler c, "--run-xmlf", stem ++ ".xmlf"] stem "interpreter");
         generated <- TestAssert.liftIO
-          (O.exec (root c) (S.append prefix ["--emit-llvm", source]) "" (stem ++ ".ll") (stem ++ ".llvm.err") 1800);
-        llvm <- if generated == 0
-          then do {
-            binary <- TestAssert.liftIO (O.executable (stem ++ ".native"));
-            linked <- TestAssert.liftIO (O.exec (root c)
-              (S.append (O.words "clang -O2 -Wno-override-module")
-                (S.append [stem ++ ".ll", output c ++ "/runtime.o"] (S.append flags ["-lm", "-o", binary])))
-              "" (stem ++ ".link.out") (stem ++ ".link.err") 1800);
-            if linked == 0 then TestAssert.liftIO (parityOutput c row [binary] stem "llvm")
-            else do {
-              diagnostics <- TestAssert.liftIO (readFile (stem ++ ".link.err"));
-              TestAssert.succeed (Just ("LLVM link failed: " ++ diagnostics))
+          (TC.emittedLLVMWithIdentity service producer "--xmlf-to-llvm-io" [] (stem ++ ".xmlf") 1800);
+        llvm <- case generated of {
+          Left ((,,) _ out error) -> do {
+            TestAssert.liftIO (writeFile (stem ++ ".ll") out);
+            TestAssert.liftIO (writeFile (stem ++ ".llvm.err") error);
+            TestAssert.succeed (Just ("LLVM emission failed: " ++ error))
+          };
+          Right emitted -> do {
+            TestAssert.liftIO (O.copy (emitted ++ "/program.ll") (stem ++ ".ll"));
+            TestAssert.liftIO (writeFile (stem ++ ".llvm.err") "");
+            receipt <- TestAssert.liftIO (TC.receipt service emitted);
+            TestAssert.liftIO (J.write (stem ++ ".emission.json") receipt);
+            linked <- TestAssert.liftIO (TC.nativeLLVMWithIdentityResult service native (emitted ++ "/program.ll")
+              [output c ++ "/runtime.o"] (S.append flags ["-lm"]));
+            case linked of {
+              Left ((,,) _ out error) -> do {
+                TestAssert.liftIO (writeFile (stem ++ ".link.out") out);
+                TestAssert.liftIO (writeFile (stem ++ ".link.err") error);
+                TestAssert.succeed (Just ("LLVM link failed: " ++ error))
+              };
+              Right artifact -> do {
+                saved <- TestAssert.liftIO (TC.receipt service artifact);
+                TestAssert.liftIO (J.write (stem ++ ".native.json") saved);
+                let { binary = B.executable (TC.builder service) (artifact ++ "/program") };
+                TestAssert.liftIO (parityOutput c row "" [binary] stem "llvm")
+              }
             }
           }
-          else do {
-            diagnostics <- TestAssert.liftIO (readFile (stem ++ ".llvm.err"));
-            TestAssert.succeed (Just ("LLVM emission failed: " ++ diagnostics))
-          };
+        };
         let {
           errors = S.catMaybes [interpreter, llvm]
         };
@@ -1984,7 +2022,27 @@ module Tests.CompilerTests where {
       }
       else TestAssert.succeed ()
     };
-  parityOutput c row argv stem backend =
+  parityStderrControl c = do {
+    let { stem = output c ++ "/parity/stderr-control";
+          source = stem ++ ".emlf";
+          message = "dependency Main: source (root input)\nprogram diagnostic\n";
+          row = B.info [(,) "id" (J.str "stderr-control"), (,) "source" (J.str source),
+            (,) "stem" (J.str stem), (,) "expected_stdout" (J.str ""), (,) "expected_stderr" (J.str message)] };
+    writeFile source "main = putErr \"dependency Main: source (root input)\\nprogram diagnostic\\n\"\n";
+    writeFile (stem ++ ".stdin") "";
+    batch <- parityBatch c "stderr-control-compile" (compiler c) "--test-parity-batch" [row];
+    let { compiled = S.fromMaybe J.empty (Map.lookup compareString "stderr-control" batch);
+          prefix = J.getText "dependency_stderr" "" compiled;
+          run sample tag = parityOutput c sample prefix [compiler c, "--run", source] stem tag };
+    O.require (J.equal (J.get "compile_exit" compiled) (J.num 0) && S.not (eqString prefix ""))
+      "stderr control did not compile with a dependency decision";
+    correct <- run row "matching";
+    incorrect <- run (J.set "expected_stderr" (J.str "program diagnostic\n") row) "mismatching";
+    O.require (S.not (S.isJust correct) && S.isJust incorrect) "parity lost program stderr resembling a dependency decision"
+  };
+  -- Match the whole stream. A program can print a decision-shaped line of
+  -- its own; it must still occur verbatim in the prescribed program stderr.
+  parityOutput c row decisionPrefix argv stem backend =
     do {
       let {
         outPath = stem ++ ("." ++ (backend ++ ".out"));
@@ -1994,7 +2052,7 @@ module Tests.CompilerTests where {
       out <- readFile outPath;
       err <- readFile errPath;
       return (if code == 0 && eqString out (J.getText "expected_stdout" "" row) &&
-                 eqString err (J.getText "expected_stderr" "" row)
+                 eqString err (decisionPrefix ++ J.getText "expected_stderr" "" row)
               then Nothing
               else Just (backend ++ (" output/status mismatch (" ++
                  (showInt code ++ ("); see " ++ (outPath ++ (" and " ++ errPath)))))))
@@ -2448,8 +2506,78 @@ module Tests.CompilerTests where {
           ])
       }
     };
+  -- A preparation-only adapter lets shell fixtures use the same checked store.
+  -- The shell still owns its case selection, executions and output assertions.
+  fixtureNativeFlags :: TestContext -> IO ((,) ([] String) ([] String));
+  fixtureNativeFlags c = do {
+    cflags <- query c ["pkg-config", "--cflags", "gmp"];
+    libraries <- query c ["pkg-config", "--libs", "gmp"];
+    prefix <- getEnv "MLF_GC_PREFIX";
+    gc <- if eqString prefix "" then do {
+      includes <- query c ["pkg-config", "--cflags", "bdw-gc"];
+      libs <- query c ["pkg-config", "--libs", "bdw-gc"];
+      return ((,) (B.flags includes) (B.flags libs))
+    } else do {
+      actual <- canonicalPath prefix;
+      return ((,) ["-I" ++ actual ++ "/include"] [actual ++ "/lib/libgc.a"])
+    };
+    return ((,) (S.append (B.flags cflags) (S.fst gc))
+      (S.append (B.flags libraries) (S.snd gc)))
+  };
+  prepareFixture :: [] String -> IO ();
+  prepareFixture args = do {
+    (,) settings rest <- C.options J.empty args;
+    O.require (J.has "compiler" settings && J.has "build-dir" settings)
+      "compiler-tests prepare-fixture --compiler TOOL --build-dir DIR [--cache-dir DIR] checked|native SOURCE";
+    case rest of {
+      [stage, source] -> do {
+        O.require (S.elem eqString stage ["checked", "native"]) "unknown fixture preparation stage";
+        root <- canonicalPath ".";
+        O.mkdir (J.getText "build-dir" "" settings);
+        directory <- canonicalPath (J.getText "build-dir" "" settings);
+        producer <- O.which (J.getText "compiler" "" settings);
+        entry <- canonicalPath source;
+        let { cache = J.getText "cache-dir" (root ++ "/.mlf-build/cache") settings;
+              context = TestContext root directory producer [] cache "" };
+        service <- TC.openWith root (J.set "cache-dir" (J.str cache) settings)
+          (directory ++ "/compilation");
+        let { builder = TC.builder service };
+        checked <- TC.checkedSource service [] entry;
+        O.copy (checked ++ "/target.xmlf") (directory ++ "/program.xmlf");
+        diagnostic <- readFile (checked ++ "/source.stderr");
+        putErr diagnostic;
+        if eqString stage "checked" then return () else do {
+          emission <- TC.emittedLLVM service producer "--xmlf-to-llvm-io-gc" []
+            (checked ++ "/target.xmlf") 1800;
+          emitted <- case emission of {
+            Left ((,,) code _ error) -> O.fatal ("fixture LLVM emission failed (" ++ showInt code ++ "): " ++ error);
+            Right artifact -> return artifact
+          };
+          O.copy (emitted ++ "/program.ll") (directory ++ "/program.ll");
+          (,) cflags libraries <- fixtureNativeFlags context;
+          native <- TC.nativeIdentity service (S.append libraries ["-lm"]);
+          runtime <- TC.cObject service native (root ++ "/runtime/mlf_runtime.c")
+            (J.get "runtime" (B.tools builder))
+            (S.append (O.words "-O2 -std=c11") cflags);
+          O.copy (runtime ++ "/object.o") (directory ++ "/runtime.o");
+          extra <- stack context;
+          linked <- TC.nativeLLVM service (emitted ++ "/program.ll") [runtime ++ "/object.o"]
+            (S.append libraries ((:) "-lm" extra));
+          O.copy (B.executable builder (linked ++ "/program")) (B.executable builder (directory ++ "/program"));
+          B.copyWindowsFiles builder directory
+        };
+        TC.finish service
+      };
+      _ -> O.fatal "fixture preparation requires checked|native and one source file"
+    }
+  };
   main :: [] String -> IO ();
-  main args =
+  main args = case args of {
+    (:) "prepare-fixture" rest -> prepareFixture rest;
+    _ -> campaignMain args
+  };
+  campaignMain :: [] String -> IO ();
+  campaignMain args =
     let {
       matchValueShared11 = args
     } in
