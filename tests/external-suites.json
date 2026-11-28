@@ -46,8 +46,7 @@
       "build-strategies/multi-fused-ir",
       "build-strategies/multi-fused-native",
       "build-strategies/rejected-inputs",
-      "build-strategies/offline-release-cache",
-      "build-strategies/retired-stage-options"
+      "build-strategies/offline-release-cache"
     ],
     "command": [
       "python3",

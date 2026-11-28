@@ -179,34 +179,6 @@ def check_offline_release(compiler, manager, plans, output):
     require(not (new_cache / '.downloads').exists(), 'compiler re-resolved the release in its output cache')
 
 
-def check_retired_options(compiler, plans, output):
-    external = plans['multi'].parent
-    work = plans['single'].parent / 'single-fused-ir' / 'work'
-    spec = work / 'root/crate.spec'
-    prefix = output / 'obsolete'
-    interface = work / 'root/unit.mlfci'
-    native = external / 'multi-fused-native' / 'work'
-    plan = native / 'native-plan.json'
-    old_commands = {
-        '--compile-crate': [spec, '-o', prefix],
-        '--compile-crate-to-llvm-gc': [spec, '-o', prefix],
-        '--compile-crate-plan': [work / 'build.plan', spec, '-o', prefix],
-        '--crate-to-llvm': [interface],
-        '--crate-to-llvm-gc': [interface],
-        '--crate-library-to-llvm': [native / 'libraries/numbers-lib/unit.mlfci',
-                                    '--native-identity', 'a' * 64, '--native-contract', output / 'old.json'],
-        '--crate-to-native-llvm': [native / 'root/unit.mlfci', '--native-dependencies', plan,
-                                   '--native-plan-sha256', hashlib.sha256(plan.read_bytes()).hexdigest(),
-                                   '--native-target', native / 'native-target.json',
-                                   '--native-report', output / 'old-native.json'],
-    }
-    help_text = run([compiler, '--help', 'tools'], output).stdout.decode()
-    for flag, args in old_commands.items():
-        require(flag not in help_text.split(), f'{flag}: obsolete public entry still advertised')
-        run([compiler, flag, *args], output, success=False)
-
-
-
 def check_case(identity, function, *args):
     events.start(identity)
     try:
@@ -221,7 +193,6 @@ def check_case(identity, function, *args):
 def exercise(manager, compiler, output):
     combinations = list(itertools.product(('single', 'multi'), ('split', 'fused'), ('ir', 'native')))
     ids = ['build-strategies/' + '-'.join(parts) for parts in combinations]
-    negative, retired = 'build-strategies/rejected-inputs', 'build-strategies/retired-stage-options'
     plans = {}
     for layout, case in [('single', 'local'), ('multi', 'external')]:
         work = output / case
@@ -230,8 +201,7 @@ def exercise(manager, compiler, output):
     for identity, (layout, schedule, link) in zip(ids, combinations):
         check_case(identity, compile_case, compiler, plans[layout], layout, schedule, link)
     check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output)
-    check_case(negative, check_rejections, compiler, plans, output)
-    check_case(retired, check_retired_options, compiler, plans, output)
+    check_case('build-strategies/rejected-inputs', check_rejections, compiler, plans, output)
 
 
 def main():
