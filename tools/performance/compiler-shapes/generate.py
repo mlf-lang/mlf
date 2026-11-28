@@ -78,6 +78,15 @@ def program(family, n):
     """Generate one shared module with a runtime input at its IO entry."""
     if family == 'baseline':
         declarations, expression = '', 'x'
+    elif family == 'nested_string_fallthrough':
+        # Once the second list field fails, both failure paths have exactly
+        # the same remaining rows. Only the suffix grows with n.
+        suffix = ''.join(f'  ("option{i}":_) -> {i};\n' for i in range(n))
+        declarations = ('pick :: [String] -> Int;\npick args = case args of {\n'
+                        '  ["select", "strict"] -> 17;\n' + suffix + '  _ -> 23\n};\n')
+        key = f'concatString "option" (showInt (remInt x {n}))' if n else '"unknown"'
+        expression = ('if ltInt x 0 then pick ["select", "other"] else '
+                      f'if eqInt x 0 then pick ["select", "strict"] else pick [{key}, "other"]')
     elif family == 'recursive_checker_alternatives' and n:
         constructors = ''.join(f' | Form{i} Term Term' for i in range(n))
         arms = ';\n'.join(
@@ -1099,6 +1108,8 @@ run x (More (Job worker) rest) = let { saved = worker x (addInt x 1) } in
 
 def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
+    if family == 'nested_string_fallthrough':
+        return 23 if x < 0 else 17 if x == 0 else x % n if n else 23
     if family == 'demand_forwarding_chain':
         return (2*x + 2**63) % 2**64 - 2**63
     if family == 'independent_wide_recursive_groups':

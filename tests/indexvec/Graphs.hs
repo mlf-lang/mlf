@@ -2483,6 +2483,44 @@ sharedFunctionDiamondChecks = do
 
 -- The checked fold uses the field order in the function's body. A field
 -- absent from that body may fail if demanded, including on a nested branch.
+checkedFallthroughSharingChecks = do
+  let name i = T.XName i "local"
+      var i = T.XEVar (name i)
+      prim op = foldl T.XEApp (T.XEPrimitive op)
+      choose t y n = prim T.PIfThenElse [t, y, n]
+      bomb = prim T.PPanic [T.XEString "unselected continuation"]
+      addOne v = prim T.PAddInt [v, T.XEInt 1]
+      pad v = iterate addOne v !! 12
+      fallback binder arg =
+        T.XECase (T.XEInt 5) [T.XErasedAlternative (T.XDefaultPattern (T.Just (name binder)))
+          (prim T.PAddInt [var binder, pad arg])]
+      split outer inner first second = choose outer (choose inner (T.XEInt 42) first) second
+      rewrite term = fst (Optimize.runFresh (Optimize.shareFallthrough term) 1000)
+      shared term = case rewrite term of
+        T.XELet worker (T.XEAbs _ _)
+          (T.XEApp (T.XEApp (T.XEApp (T.XEPrimitive T.PIfThenElse) _)
+            (T.XEApp (T.XEApp (T.XEApp (T.XEPrimitive T.PIfThenElse) _) _) nested)) outer) ->
+          let saturated = T.XEApp (T.XEVar worker) (T.XEInt 0)
+          in X.equalErased nested saturated && X.equalErased outer saturated
+        _ -> False
+      asInt e = case Runtime.integer (Runtime.evaluate Data.emptyDataEnv (Runtime.REnv M.empty) e) of
+        T.Right number -> Right number
+        T.Left message -> Left (H.unpack message)
+      yes = T.XEBool True
+      no = T.XEBool False
+      same = split yes no (fallback 1 (var 7)) (fallback 2 (var 7))
+      different = split yes no (fallback 1 (var 7)) (fallback 2 (var 8))
+  check "alpha-equivalent case binders share their failure body" True (shared same)
+  check "distinct free variables retain distinct continuations" False (shared different)
+  check "signed zero constants retain their bit identity" False
+    (shared (split yes no (fallback 1 (prim T.PDoubleToBits [T.XEDouble 0.0]))
+                          (fallback 2 (prim T.PDoubleToBits [T.XEDouble (-0.0)]))))
+  forM_ [(yes, yes, bomb, 42), (yes, no, T.XEInt 25, 42), (no, bomb, T.XEInt 6, 23)]
+    $ \(outer, inner, arg, expected) -> do
+      let before = split outer inner (fallback 3 arg) (fallback 4 arg)
+      forM_ [before, rewrite before] $ \expr ->
+        check "fallthrough preserves first result and demand" (Right expected) (asInt expr)
+
 knownConstructorFoldChecks = do
   let n i = T.XName i "same spelling"
       v i = T.XEVar (n i)
@@ -4373,6 +4411,7 @@ main = do
   signedDataChecks
   signedLocalChecks
   knownConstructorFoldChecks
+  checkedFallthroughSharingChecks
   sharedFunctionDiamondChecks
   continuationPipelineChecks
   singleActionChecks

@@ -2224,13 +2224,80 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> (,) expression (free expression)
   };
+  -- In a checked conditional, following a nested pattern failure may produce
+  -- the same continuation as taking the outer false arm. Share its code by
+  -- binding a local function called only on those failure paths. A lazy value
+  -- binding would allocate a thunk and capture its environment on early hits.
+  -- Compare after lexical freshening, so matching free names refer to the
+  -- same bindings even under different case alternatives.
+  shareFallthrough :: XErased -> Fresh XErased;
+  shareFallthrough expr = case expr of {
+    XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) condition) yes) no ->
+      if fallthroughArms yes && fallthroughArms no && remainingSize 24 no < 0 then do {
+        seed <- freshSeed;
+        let {
+          normalize value = L.fst (runFresh (copy M.empty value) seed);
+          reference = normalize no;
+          same value = fallthroughArms value && sameStableInput reference (normalize value);
+          fallback = XEApp (XEVar (L.fst (runFresh freshName seed))) (XEInt 0)
+        };
+        case replaceFailure 4 same fallback yes of {
+          Nothing -> children shareFallthrough expr;
+          Just branch -> do {
+            fresh <- freshName;
+            ignored <- freshName;
+            body <- shareFallthrough no;
+            test <- shareFallthrough condition;
+            selected <- shareFallthrough branch;
+            freshPure (XELet fresh (XEAbs ignored body)
+              (XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) test) selected) fallback))
+          }
+        }
+      } else children shareFallthrough expr;
+    _ -> children shareFallthrough expr
+  };
+  fallthroughArms :: XErased -> Bool;
+  fallthroughArms value = case value of {
+    XECase _ _ -> True;
+    XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) _) _) _ -> True;
+    _ -> False
+  };
+  -- Inspect only result positions; an unselected arm must never demand a
+  -- scrutinee, enter a lambda, or execute an IO description.
+  replaceFailure :: Int -> (XErased -> Bool) -> XErased -> XErased -> Maybe XErased;
+  replaceFailure fuel same fallback value =
+    if same value then Just fallback else if fuel <= 0 then Nothing else
+    let { child = replaceFailure (fuel - 1) same fallback } in case value of {
+      XECase subject arms -> case replaceFailureArms child arms of {
+        Nothing -> Nothing;
+        Just changed -> Just (XECase subject changed)
+      };
+      XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) test) yes) no ->
+        case (,) (child yes) (child no) of {
+          (,) Nothing Nothing -> Nothing;
+          (,) a b -> Just (XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) test)
+            (L.fromMaybe yes a)) (L.fromMaybe no b))
+        };
+      _ -> Nothing
+    };
+  replaceFailureArms :: (XErased -> Maybe XErased) -> [] XErasedAlternative -> Maybe ([] XErasedAlternative);
+  replaceFailureArms child arms = case arms of {
+    [] -> Nothing;
+    (:) (XErasedAlternative p rhs) rest ->
+      case (,) (child rhs) (replaceFailureArms child rest) of {
+        (,) Nothing Nothing -> Nothing;
+        (,) a b -> Just ((:) (XErasedAlternative p (L.fromMaybe rhs a)) (L.fromMaybe rest b))
+      }
+  };
+
   optimizeOwnedWork :: XErased -> Fresh XErased;
   optimizeOwnedWork = optimizeOwnedUsing identities;
   optimizeOwnedUsing = optimizeLetSharing False;
   optimizeLetSharing checked cleanInput expression =
     do {
       unique <- copy M.empty (if checked then L.fst (liveDeclarationSpine expression) else expression);
-      clean <- cleanInput unique;
+      shared <- if checked then shareFallthrough unique else freshPure unique;
+      clean <- cleanInput shared;
       recursive <- fixedPoints clean;
       let {
         arities = constructorArities recursive
