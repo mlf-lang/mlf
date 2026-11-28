@@ -171,30 +171,50 @@ module MLF.Entry.Emlf where {
         (CrateSession.compiledInterfaces compiled) (CrateSession.compiledObject compiled)) printChunks
     }
   };
-  buildCommand mode paths arguments = case arguments of {
-    (:) "--emit" ((:) "checked" rest) -> compileCrateCommand False rest;
-    (:) "--emit" ((:) "llvm" ((:) "--steps" ((:) plan rest))) -> compileCratePlanCommand plan rest;
-    ["--emit", "llvm", "--interface", file, "--native-request", request] -> do {
+  emitInterfaceStage arguments = case arguments of {
+    [file, "--native-request", request] -> do {
       (,) plan report <- NativeCommand.programRequest request;
       ioBind (NativeCommand.emitFile plan report file) printChunks
     };
-    (:) "--emit" ((:) "llvm" ((:) "--interface" rest)) -> emitCheckedCrate rest;
-    (:) "--emit" ((:) "llvm" rest) -> compileCrateLLVMCommand False rest;
-    ["--emit", "library-llvm", file, "--native-request", request] -> do {
+    _ -> emitCheckedCrate arguments
+  };
+  emitLLVMStage arguments = case arguments of {
+    (:) "--steps" ((:) plan rest) -> compileCratePlanCommand plan rest;
+    (:) "--interface" rest -> emitInterfaceStage rest;
+    _ -> compileCrateLLVMCommand False arguments
+  };
+  emitLibraryStage arguments = case arguments of {
+    [file, "--native-request", request] -> do {
       (,) identity contract <- NativeCommand.libraryRequest request;
       ioBind (NativeCommand.emitLibrary file identity contract) printChunks
     };
+    _ -> fatal crateUsage
+  };
+  emitStage kind arguments = case kind of {
+    "checked" -> compileCrateCommand False arguments;
+    "llvm" -> emitLLVMStage arguments;
+    "library-llvm" -> emitLibraryStage arguments;
+    _ -> fatal crateUsage
+  };
+  buildCommand mode paths arguments = case arguments of {
+    (:) "--emit" ((:) kind rest) -> emitStage kind rest;
     _ -> if L.elem eqString "--plan" arguments then PlanBuild.run emitExecutable arguments
       else NativeBuild.run mode paths arguments
   };
+  verifiedBuild arguments = case arguments of {
+    (:) "build" ((:) "--emit" ((:) kind rest)) ->
+      if eqString kind "checked" then compileCrateCommand True rest
+      else if eqString kind "llvm" then compileCrateLLVMCommand True rest else fatal crateUsage;
+    _ -> fatal crateUsage
+  };
   runArgs :: PreludeMode -> [] String -> [] String -> IO ();
   runArgs mode paths arguments = case arguments of {
-    ["--test-parity-batch", request] -> testParityBatch request;
     (:) "build" rest -> buildCommand mode paths rest;
-    (:) "-Zincremental-verify-ich" ((:) "build" ((:) "--emit" ((:) "checked" rest))) ->
-      compileCrateCommand True rest;
-    (:) "-Zincremental-verify-ich" ((:) "build" ((:) "--emit" ((:) "llvm" rest))) ->
-      compileCrateLLVMCommand True rest;
+    (:) "-Zincremental-verify-ich" rest -> verifiedBuild rest;
+    _ -> runToolArgs mode paths arguments
+  };
+  runToolArgs mode paths arguments = case arguments of {
+    ["--test-parity-batch", request] -> testParityBatch request;
     (:) "--compile" rest -> NativeBuild.run mode paths rest;
     ["--native-target-flags", triple] -> putStrLn (J.render (J.stringArray (O.nativeTargetFlags triple)));
     ["--native-install-info"] -> do {

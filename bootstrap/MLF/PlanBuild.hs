@@ -212,7 +212,8 @@ module MLF.PlanBuild (run) where {
       _ -> ioReturn ()
     }
   };
-  run emit arguments = do {
+  data Request = Request J.Json String String String (Maybe String);
+  readRequest arguments = do {
     args <- options J.empty arguments;
     O.require (J.has "-o" args && J.has "--plan" args) "emlf build requires --plan PLAN and -o OUTPUT";
     O.setupWindows;
@@ -237,13 +238,15 @@ module MLF.PlanBuild (run) where {
       Just report -> invalidatePrior report (reportClaim path destination report);
       Nothing -> ioReturn ()
     };
+    ioReturn (Request args path destination compiler explicit)
+  };
+  loadPlan path = do {
     value <- J.read path;
     let { plan = J.getOr "build_plan" value value };
     O.require (eqString (J.getText "format" "" plan) "mlf-build-plan-v1") "unsupported emlf build plan";
     let { savedGraph = J.get "graph" plan; selectedRoot = J.getText "root" "" savedGraph;
           owners = S.filter (\row -> eqString selectedRoot (J.getText "name" "" (J.get "data" row)))
-            (J.values (J.get "packages" savedGraph)); settings = J.getObject "options" plan;
-          option key fallback = J.getText ("--" ++ key) (J.getText key fallback settings) args };
+            (J.values (J.get "packages" savedGraph)); settings = J.getObject "options" plan };
     manifest <- case owners of {
       [owner] -> ioReturn (J.getText "path" "" owner); _ -> O.fatal "invalid package graph root"
     };
@@ -254,28 +257,41 @@ module MLF.PlanBuild (run) where {
     graph <- M.loadWith manifest (J.set "offline" (J.Boolean True)
       (J.set "cache-dir" (J.str resolver) settings));
     O.require (J.equal savedGraph (Scheduler.graphJson graph)) "build plan package graph differs from manifests";
+    ioReturn ((,) plan graph)
+  };
+  option args settings key fallback = J.getText ("--" ++ key) (J.getText key fallback settings) args;
+  targetFor args graph = do {
     let { pkg = M.rootPackage graph; targets = J.getObject "executables" (M.packageData pkg) };
     name <- if J.has "--target" args then ioReturn (J.getText "--target" "" args)
       else case M.keys targets of { [only] -> ioReturn only; _ -> O.fatal "select an executable with --target" };
     O.require (J.has name targets) ("unknown executable target: " ++ name);
-    layout <- choose "crate-layout" ["single","multi"] (option "crate-layout" "multi");
-    schedule <- choose "schedule" ["split","fused"] (option "schedule" "fused");
-    linking <- choose "link-mode" ["ir","native"] (option "link-mode" "ir");
+    ioReturn ((,) name (J.get name targets))
+  };
+  strategyFor args settings = do {
+    layout <- choose "crate-layout" ["single","multi"] (option args settings "crate-layout" "multi");
+    schedule <- choose "schedule" ["split","fused"] (option args settings "schedule" "fused");
+    linking <- choose "link-mode" ["ir","native"] (option args settings "link-mode" "ir");
+    ioReturn (J.object [layout,schedule,linking])
+  };
+  protectInputs (Request _ path destination compiler explicit) graph settings = do {
     configured <- O.which (J.getText "compiler" compiler settings);
     toolPaths <- S.mapM O.which [J.getText "clang" "clang" settings, J.getText "pkg-config" "pkg-config" settings];
     sources <- S.mapM M.sourceFiles (M.packages graph);
-    let { strategy = J.object [layout,schedule,linking];
+    let { pkg = M.rootPackage graph;
           specified = S.filter (\v -> S.not (eqString v "")) (S.map (\k -> J.getText k "" settings) ["runtime","pgo-use"]);
           inputs = S.concat [[compiler,configured,path,M.packageRoot pkg ++ "/mlf.lock"],toolPaths,specified,
             S.map M.packagePath (M.packages graph),S.concat sources] };
     Output.protect destination inputs;
     case explicit of { Just report -> Output.protect report inputs; Nothing -> ioReturn () };
+    ioReturn ((,) configured inputs)
+  };
+  workingPaths (Request args _ destination _ explicit) settings = do {
     O.mkdir (O.parent destination);
     requested <- if J.has "--build-dir" args then Output.destinationPath (J.getText "--build-dir" "" args)
       else Output.allocateDirectory (privatePrefix (O.join (O.parent destination) ".emlf-build-")
-        [destination,S.fromMaybe "" explicit,option "cache-dir" ""]) 0;
+        [destination,S.fromMaybe "" explicit,option args settings "cache-dir" ""]) 0;
     let { internal = O.join requested "build-report.json"; report = S.fromMaybe internal explicit };
-    cache <- Output.destinationPath (option "cache-dir" (O.join requested "cache"));
+    cache <- Output.destinationPath (option args settings "cache-dir" (O.join requested "cache"));
     O.require (S.not (within requested destination || within destination requested)) "executable output overlaps private work directory";
     O.require (eqString report internal || S.not (within requested report || within report requested)) "build report overlaps private work directory";
     O.require (S.not (within cache requested || within cache destination || within cache report ||
@@ -284,29 +300,50 @@ module MLF.PlanBuild (run) where {
     cacheFile <- fileExists cache;
     O.require (S.not cacheFile) "cache path is a file";
     if J.has "--build-dir" args then Output.freshDirectory requested else ioReturn ();
-    let { config = J.set "cache-dir" (J.str cache) (J.set "compiler" (J.str configured) settings);
-          annotate r = J.set "strategy" strategy (J.set "target" (J.str name)
-            (S.foldl (\v row -> J.set (S.fst row) (S.snd row) v) r (J.items (reportClaim path destination report)))) };
-    b <- B.create graph config requested;
-    let { tools = B.tools b; gmp = J.get "gmp" tools;
-          protected = S.concat [inputs,S.map S.fst (J.items (J.get "runtime" tools)),
-            S.map S.fst (J.items (J.get "libraries" gmp)),S.map S.fst (J.items (J.get "headers" gmp))] };
+    ioReturn ((,,) requested cache report)
+  };
+  protectedToolInputs b inputs = let { tools = B.tools b; gmp = J.get "gmp" tools } in
+    S.concat [inputs,S.map S.fst (J.items (J.get "runtime" tools)),
+      S.map S.fst (J.items (J.get "libraries" gmp)),S.map S.fst (J.items (J.get "headers" gmp))];
+  writeReports internal report value = do {
+    J.write internal value;
+    if eqString report internal then ioReturn () else publishReport report value
+  };
+  startBuild b name strategy claim inputs = do {
+    let { destination = J.getText "output" "" claim; report = J.getText "report" "" claim;
+          internal = O.join (B.directory b) "build-report.json"; protected = protectedToolInputs b inputs };
     Output.protect destination protected;
     Output.protect report protected;
     before <- J.read internal;
-    let { started = annotate before };
-    J.write internal started;
-    if eqString report internal then ioReturn () else publishReport report started;
-    O.require (J.equal (B.initial b) (J.get "snapshot" plan)) "stale package snapshot in build plan";
-    result <- compileTarget emit b pkg name (J.get name targets) strategy;
+    let { started = J.set "strategy" strategy (J.set "target" (J.str name)
+            (S.foldl (\v row -> J.set (S.fst row) (S.snd row) v) before (J.items claim))) };
+    writeReports internal report started;
+    ioReturn protected
+  };
+  finishBuild b name destination report protected result = do {
     B.verifyInputs b;
     valid <- B.validActionResult result;
     O.require valid "compiled target artifact failed validation";
-    publishResult b pkg name destination result ((:) report protected);
+    publishResult b (M.rootPackage (B.graph b)) name destination result ((:) report protected);
+    let { internal = O.join (B.directory b) "build-report.json" };
     receipt <- J.read internal;
     let { complete = J.set "complete" (J.Boolean True) (J.set "artifact" (J.str (B.artifactPath result)) (J.set "result" result receipt)) };
-    J.write internal complete;
-    if eqString report internal then ioReturn () else publishReport report complete;
+    writeReports internal report complete;
     putStrLn report
+  };
+  run emit arguments = do {
+    request@(Request args path destination _ _) <- readRequest arguments;
+    (,) plan graph <- loadPlan path;
+    let { settings = J.getObject "options" plan };
+    (,) name target <- targetFor args graph;
+    strategy <- strategyFor args settings;
+    (,) configured inputs <- protectInputs request graph settings;
+    (,,) work cache report <- workingPaths request settings;
+    let { config = J.set "cache-dir" (J.str cache) (J.set "compiler" (J.str configured) settings) };
+    b <- B.create graph config work;
+    protected <- startBuild b name strategy (reportClaim path destination report) inputs;
+    O.require (J.equal (B.initial b) (J.get "snapshot" plan)) "stale package snapshot in build plan";
+    result <- compileTarget emit b (M.rootPackage graph) name target strategy;
+    finishBuild b name destination report protected result
   }
 }
