@@ -4,7 +4,9 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import platform
 import shutil
 import statistics
 import subprocess
@@ -14,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools/testing'))
 sys.path.insert(0, str(ROOT / 'tools/performance/full-compiler'))
 import events
+import fused_plan
 from qualify import DEFAULT_WALL_SECONDS
 
 CASE_ID = 'full-compiler/native-comparison'
@@ -74,11 +77,22 @@ def compare(args):
               ROOT / 'tools/performance/process-spawn/with_scope.py',
               *(Path(setup['builtin'] + suffix) for suffix in ('.mlfci', '.mlfco')),
               *(path for path in args.setup.parent.rglob('*') if path.is_file())]
+    drivers = [qualifier, worker, oracle, Path(__file__)]
+    if args.fused_plan:
+        require(hasattr(os, 'sched_getaffinity'), 'fused comparisons require Linux CPU affinity')
+        require(setup['endpoint'] == 'crate-plan-v1', 'prepare fixed dependencies for crate-plan-v1')
+        require(args.reference_prefix is None, 'a staged raw reference does not match multiple package crates')
+        entry = next(row for row in workload['modules'] if row['module'] == workload['entry'])
+        frozen = Path(entry['source']).resolve().parents[3]
+        _, manifests = fused_plan.partition(frozen, workload)
+        drivers.append(qualifier.with_name('fused_plan.py'))
+        inputs.extend([*manifests, drivers[-1], frozen/'shared-sources.json', frozen/'host/ghc/app/emlf/Main.hs',
+                       Path(setup['ghc']).resolve()])
     if args.reference_prefix:
         inputs.extend(Path(str(args.reference_prefix) + suffix)
                       for suffix in ('.mlfci', '.mlfco', '.queries'))
     pins = {**workload['input_files'], **{str(path.resolve()): sha(path) for path in inputs}}
-    for path in (qualifier, worker, oracle, Path(__file__)):
+    for path in drivers:
         shutil.copy2(path, out / path.name)
     plan = {
         'order': ORDER,
@@ -94,6 +108,9 @@ def compare(args):
         'wall_seconds_per_endpoint': args.wall_seconds,
         'inputs': pins,
     }
+    if args.fused_plan:
+        plan.update(endpoint='crate-plan-v1', cpu=min(os.sched_getaffinity(0)),
+                    platform=platform.platform(), machine=platform.machine(), host=platform.node())
     save(out / 'plan.json', plan)
     receipt = out / 'receipt.json'
     record = {'complete': False, 'plan_sha256': sha(out / 'plan.json'), 'runs': [], 'oracles': []}
@@ -108,6 +125,8 @@ def compare(args):
                '--wall-seconds', str(args.wall_seconds)]
         if lane == 'mlf-native' and args.reference_prefix:
             cmd.extend(('--reference-prefix', args.reference_prefix.resolve()))
+        if args.fused_plan:
+            cmd.append('--fused-plan')
         result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
         (out / f'{position}.stdout').write_bytes(result.stdout)
         (out / f'{position}.stderr').write_bytes(result.stderr)
@@ -127,18 +146,29 @@ def compare(args):
         require(qualified['complete'], f'incomplete endpoint: {dest}')
         row.update(wall_seconds=qualified['endpoint_wall_seconds'], stages=qualified['stages'],
                    peak_rss_bytes=qualified['commands'][0]['sampled_process_tree_peak_rss_bytes'])
+        if args.fused_plan:
+            require(qualified['endpoint'] == plan['endpoint'] and qualified['cpu'] == plan['cpu'],
+                    'every fused comparison leg must run on the planned CPU')
+            row.update(cpu=qualified['cpu'],
+                       max_individual_process_rss_bytes=qualified['commands'][0]['max_individual_child_rss_bytes'])
         if lane == 'mlf-native':
-            checked = tuple(qualified['checked_artifacts'][str(dest / ('unit' + suffix))]
-                            for suffix in ('.mlfci', '.mlfco'))
-            fingerprint = (checked, qualified['groups'])
+            if args.fused_plan:
+                # Split metadata embeds fresh, run-specific dependency paths.
+                fingerprint = (qualified['llvm_sha256'], qualified['groups'])
+            else:
+                checked = tuple(qualified['checked_artifacts'][str(dest / ('unit' + suffix))]
+                                for suffix in ('.mlfci', '.mlfco'))
+                fingerprint = (checked, qualified['groups'])
             if first_mlf is None:
                 first_mlf = fingerprint
             else:
-                require(fingerprint == first_mlf, 'fresh MLF runs produced different checked artifacts or groups')
+                require(fingerprint == first_mlf, 'fresh MLF runs produced different artifacts or groups')
             row.update(fresh_groups=qualified['fresh'], reused_groups=qualified['reused'])
         else:
             row.update(fresh_shared_modules=qualified['fresh_shared_modules'],
                        fresh_host_wrappers=qualified['fresh_host_wrapper'])
+            if args.fused_plan:
+                row['ghc_reported_phase_ms'] = qualified['ghc_reported_phase_ms']
         save(receipt, record)
         print(f'PASS {position} {lane} {row["wall_seconds"]:.3f}s', flush=True)
 
@@ -176,6 +206,8 @@ def main():
                         help='checkout used to build the ordinary GHC-hosted producer')
     parser.add_argument('--reference-prefix', type=Path,
                         help='independent checked artifacts and group inventory for the exact workload')
+    parser.add_argument('--fused-plan', action='store_true',
+                        help='Compare the multi-crate fused plan and GHC, each on the same single Linux CPU.')
     parser.add_argument('--wall-seconds', type=int, default=DEFAULT_WALL_SECONDS,
                         help='Wall-time limit per endpoint (default: %(default)s seconds).')
     args = parser.parse_args()

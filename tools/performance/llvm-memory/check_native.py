@@ -5,6 +5,8 @@ import argparse
 import types
 
 ROOT = Path(__file__).resolve().parents[3]
+SCRIPT_PROVENANCE = (b'dependency mlf:builtin-shared-haskell-v1:15: ir (checked dependency)\n'
+                     b'dependency Main: source (root input)\n')
 
 
 def main():
@@ -46,19 +48,27 @@ main = do { printInt (unbox (Box (identity 42))); putStrLn (identity "éλ中�
         observations = {}
         for side, compiler in [('mlf', args.mlf.resolve()), ('ghc', args.ghc.resolve())]:
             typed = run(side + '-type', [compiler, '--type', source])
+            # Earlier frozen compilers were silent. The production script root
+            # now reports both dependency choices. Keep all other diagnostics
+            # visible and require identical reporting by both generated tools.
+            provenance = typed[1]
+            H.require(typed[0] == b'IO ()\n' and provenance in (b'', SCRIPT_PROVENANCE),
+                      'authored script type and dependency diagnostics')
             interpreted = run(side + '-run', [compiler, '--run', source])
-            H.require(interpreted[0] == expected and not interpreted[1], 'authored interpreted output')
+            H.require(interpreted == (expected, provenance), 'authored interpreted output')
             emitted = run(side + '-emit', [compiler, '--emit-llvm-gc', source])
             ir = out / (side + '.ll')
             ir.write_bytes(emitted[0])
-            H.require(ir.stat().st_size > 0 and not emitted[1], 'LLVM emitted')
+            H.require(ir.stat().st_size > 0 and emitted[1] == provenance, 'LLVM emitted')
             program = out / (side + '-program')
             run(side + '-clang', [setup['clang'], '-O2', '-Wno-override-module', ir,
                                  setup['runtime'], *setup['libs'], '-lm', '-lpthread', '-ldl', '-o', program])
             native = run(side + '-native', [program])
             H.require(native[0] == expected and not native[1], 'authored native output')
             rejected = run(side + '-reject', [compiler, '--type', '--expr', 'stringLength 1'], status=1)
-            H.require(bool(rejected[1]), 'nonempty type error')
+            rejection = rejected[1].removeprefix(b'dependency Main: source (root input)\n')
+            H.require(not rejected[0] and bool(rejection.strip()) and not rejection.startswith(b'dependency '),
+                      'nonempty type error')
             observations[side] = (typed, emitted, rejected)
         H.require(observations['mlf'] == observations['ghc'], 'same raw type, LLVM, and error output')
         H.check_pins(pins)
