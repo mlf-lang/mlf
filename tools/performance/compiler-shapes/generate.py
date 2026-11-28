@@ -78,6 +78,15 @@ def program(family, n):
     """Generate one shared module with a runtime input at its IO entry."""
     if family == 'baseline':
         declarations, expression = '', 'x'
+    elif family == 'overlapping_string_rows':
+        rows = ''.join(f'  ["option{i}", "value{i}"] -> {i + 1};\n' for i in range(n))
+        declarations = ('pick :: [String] -> Int;\npick args = case args of {\n'
+                        + rows + '  _ -> 23\n};\n')
+        expression = 'pick ["missing", "value0"]'
+        if n:
+            expression = ('if ltInt x 0 then pick ["option0", "wrong"] else let { '
+                          f'i = remInt x {n}; suffix = showInt i '
+                          '} in pick [concatString "option" suffix, concatString "value" suffix]')
     elif family == 'nested_string_fallthrough':
         # Once the second list field fails, both failure paths have exactly
         # the same remaining rows. Only the suffix grows with n.
@@ -1125,6 +1134,8 @@ run x (More (Job worker) rest) = let { saved = worker x (addInt x 1) } in
 
 def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
+    if family == 'overlapping_string_rows':
+        return 23 if x < 0 or not n else x % n + 1
     if family == 'nested_string_fallthrough':
         return 23 if x < 0 else 17 if x == 0 else x % n if n else 23
     if family == 'demand_forwarding_chain':

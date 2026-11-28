@@ -1119,7 +1119,7 @@ module Bootstrap.CrateGraph where {
   runGroupsWithOwner = runGroupsUsing Q.requiredDataIn;
   runGroupsUsing = runGroupsReading (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False);
   runGroupsReading = runCheckedGroups Nothing False;
-  data CheckedRoute = OrdinaryCheck | SharedArgumentCheck | GroupedRootCheck;
+  data CheckedRoute = OrdinaryCheck | SharedArgumentCheck | GroupedRootCheck | GroundDispatchCheck;
   data CheckedStep = ReplayOrdinary | CheckedStep ((,) (Maybe RebuiltHash) (Maybe RebuiltHash)) State;
   -- Rejection is a source/evidence decision. Cache, hash, input and publication
   -- errors remain errors on both paths. A rejected step never returns its
@@ -1130,42 +1130,50 @@ module Bootstrap.CrateGraph where {
     (:) ((,) owners prepare) rest -> case state of {
       State _ contracts _ _ _ _ _ _ -> let {
         readGroup input = bindEither (prepare input) (Source.slotPreparedWith (occurrences False) contracts owners);
-        step = runOneCheckedGroup scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state
-      } in case readGroup contracts of {
-        Left e -> ioReturn (Left e); Right ordinary@((,) slots prepared) -> do {
-          let { original = step OrdinaryCheck ordinary;
+        step = runOneCheckedGroup scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state;
+        try route candidate fallback = do {
+          result <- step route candidate;
+          case result of { Right ReplayOrdinary -> fallback; _ -> ioReturn result }
+        };
+        canonical = case readGroup contracts of {
+          Left e -> ioReturn (Left e);
+          Right preparedGroup@((,) slots prepared) -> let {
+            ordinary = step OrdinaryCheck preparedGroup;
             indexed = owned && Source.usesIndexedTerms (Source.slotScope slots);
-            tryStep route admitted alternate fallback = case alternate of {
-              Right actual -> if admitted (snd actual) then do {
-                tried <- step route actual;
-                case tried of { Right ReplayOrdinary -> fallback; _ -> ioReturn tried }
-              } else fallback;
-              Left _ -> fallback
-            };
-            shareArguments = if indexed && Source.sharedArgumentCandidate contracts slots prepared
-              then tryStep SharedArgumentCheck (Source.sharedArgumentReduction prepared)
-                (readGroup (Source.TrialChecked contracts)) original
-              else original
-          };
-          selected <- if indexed then case Source.groupedPreparedRoot prepared of {
-            Just compact -> do {
-              tried <- step GroupedRootCheck ((,) slots compact);
-              case tried of { Right ReplayOrdinary -> shareArguments; _ -> ioReturn tried }
-            };
-            Nothing -> shareArguments
-          } else shareArguments;
-          case selected of {
-            Left e -> ioReturn (Left e);
-            Right ReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay");
-            Right (CheckedStep hashes next) -> runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
-          }
+            arguments = if indexed && Source.sharedArgumentCandidate contracts slots prepared
+              then case readGroup (Source.TrialChecked contracts) of {
+                Right actual -> if Source.sharedArgumentReduction prepared (snd actual)
+                  then try SharedArgumentCheck actual ordinary else ordinary;
+                Left _ -> ordinary
+              } else ordinary
+          } in if indexed then case Source.groupedPreparedRoot prepared of {
+            Just compact -> try GroupedRootCheck ((,) slots compact) arguments;
+            Nothing -> arguments
+          } else arguments
+        };
+        -- Ordinary lowering can expand a row into many copies before inference.
+        -- Keep it delayed until a candidate misses or its checked transaction
+        -- asks to replay the original source and report its first diagnostic.
+        indexedSingleton = owned && Source.usesIndexedTerms (Source.checkedScope contracts) && length owners == 1;
+        selected = if indexedSingleton then case readGroup (Source.GroundDispatchChecked contracts) of {
+          Right candidate -> try GroundDispatchCheck candidate canonical;
+          Left _ -> canonical
+        } else canonical
+      } in do {
+        result <- selected;
+        case result of {
+          Left e -> ioReturn (Left e);
+          Right ReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay");
+          Right (CheckedStep hashes next) -> runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
         }
       }
     }
   };
+
   runOneCheckedGroup scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route ((,) slots prepared) =
     let { trial = case route of { OrdinaryCheck -> False; _ -> True };
-          grouped = case route of { GroupedRootCheck -> True; _ -> False }
+          grouped = case route of { GroupedRootCheck -> True; _ -> False };
+          argumentTrial = case route of { SharedArgumentCheck -> True; _ -> False }
     } in case state of {
       State session contracts (InferenceCaches contexts templates payloads contractHash preparedCache evidenceMemo) objects inferred reused reports statistics ->
         let { scope = Source.checkedScope contracts; names = map (Source.declName scope) owners } in do {
@@ -1284,7 +1292,7 @@ module Bootstrap.CrateGraph where {
                                 case evidence of { Left e -> ioReturn (Left e); Right ((,,,) answers evidenceReads afterEvidence nextEvidenceMemo) ->
                                 case Source.completeOpenFinish contracts finish answers of {
                                 Left e -> rejectedStep trial e;
-                                Right completed@(Source.OpenFinalGroup body delta) -> if trial && not grouped && not (Source.fullyDischarged completed)
+                                Right completed@(Source.OpenFinalGroup body delta) -> if argumentTrial && not (Source.fullyDischarged completed)
                                   then ioReturn (Right ReplayOrdinary) else do {
                                 let { final = Source.openFinalObject fragment body };
                                 demanded <- case Source.finalParameterIds slots contracts final of {

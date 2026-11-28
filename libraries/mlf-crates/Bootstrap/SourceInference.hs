@@ -1429,17 +1429,22 @@ module Bootstrap.SourceInference where {
   -- the reservation of the individual group that uses them.
   data CheckedContracts = CheckedContracts DeclScope
     (Map (V.Index Declaration) SourceContract) (Map String SourceContract) (Maybe (Set String)) |
-    TrialChecked CheckedContracts;
+    TrialChecked CheckedContracts | GroundDispatchChecked CheckedContracts;
   checkedScope (TrialChecked c) = checkedScope c;
+  checkedScope (GroundDispatchChecked c) = checkedScope c;
   checkedScope (CheckedContracts scope _ _ _) = scope;
   checkedNamed (TrialChecked c) = checkedNamed c;
+  checkedNamed (GroundDispatchChecked c) = checkedNamed c;
   checkedNamed (CheckedContracts _ _ contracts _) = contracts;
   checkedIndexed (TrialChecked c) = checkedIndexed c;
+  checkedIndexed (GroundDispatchChecked c) = checkedIndexed c;
   checkedIndexed (CheckedContracts _ contracts _ _) = contracts;
   checkedReservation (TrialChecked c) = checkedReservation c;
+  checkedReservation (GroundDispatchChecked c) = checkedReservation c;
   checkedReservation (CheckedContracts _ _ _ reserved) = reserved;
   contractSymbols = compose declSymbols checkedScope;
   checkedBinding (TrialChecked c) i = checkedBinding c i;
+  checkedBinding (GroundDispatchChecked c) i = checkedBinding c i;
   checkedBinding (CheckedContracts scope byId _ _) i = case M.lookup compareDecl i byId of {
     Just value -> Right value;
     Nothing -> Left ("query dependency is not available: " ++ Dependency.symbolDisplay (declSymbols scope) i)
@@ -1452,6 +1457,7 @@ module Bootstrap.SourceInference where {
       (mapOptional (reserveContractKeys named) reserved))
   };
   publishContracts (TrialChecked c) entries = publishContracts c entries;
+  publishContracts (GroundDispatchChecked c) entries = publishContracts c entries;
   publishContracts (CheckedContracts scope byId named reserved) entries = let {
     decoded = map (\((,) i c) -> (,) (declName scope i) c) entries;
     reserve = \initial -> foldlStrict
@@ -1950,11 +1956,24 @@ module Bootstrap.SourceInference where {
   prepareCheckedReading references supplied memberOrder selectBindings reserved knownOwner eligible (SourcePlan base graph count used _ _ _ supportProtection)
     contracts names original support overloads protected = do {
     let { trial = case supplied of { Just (TrialChecked _) -> True; _ -> False };
-          checked = case supplied of { Just (TrialChecked accepted) -> Just accepted; _ -> supplied };
+          ground = case supplied of { Just (GroundDispatchChecked _) -> True; _ -> False };
+          checked = case supplied of {
+            Just (TrialChecked accepted) -> Just accepted;
+            Just (GroundDispatchChecked accepted) -> Just accepted;
+            _ -> supplied
+          };
           inventory = case checked of {
       Just current -> Classes.withCheckedClassContracts (checkedFacts current) base;
       Nothing -> Classes.withNamedClassContracts overloads protected base
     } };
+    selected <- if ground then case original of {
+      [((,,) name (Just signature) rhs)] -> if Surface.groundDispatchSignature signature then
+        case inventory of { Classes.ClassInventory _ env _ _ _ _ _ _ _ -> do {
+          body <- Surface.groundDispatchBody env signature rhs;
+          Right [((,,) name (Just signature) body)]
+        } } else Left "source group has no closed string-list signature";
+      _ -> Left "source group has no singleton string dispatch"
+    } else Right original;
     ensure (length original + length support == length names) "source SCC ownership mismatch";
     traverseEither (\name -> case checked of {
       Just current -> do {
@@ -1994,7 +2013,7 @@ module Bootstrap.SourceInference where {
       Right (makePreparedUsing selectBindings support support registry specs Nothing contracts)
     } else do {
       outcome <- runFreshState
-        (if eligibleMember original then case original of {
+        (if eligibleMember original then case selected of {
           (:) ((,,) name Nothing rhs) [] -> do {
             let { lower = case checked of {
               Nothing -> Classes.lowerUnsignedRootReading;
@@ -2064,7 +2083,7 @@ module Bootstrap.SourceInference where {
             Nothing -> \_ _ env suffix -> Classes.sourceEnvironmentNames env suffix;
             Just _ -> Classes.sourceOwnedEnvironmentNames
           } };
-          lowered <- Classes.lowerSourceGroupUsingSlots environmentNames memberOrder inventory overloads protected original;
+          lowered <- Classes.lowerSourceGroupUsingSlots environmentNames memberOrder inventory overloads protected selected;
           case lowered of { (,) body specs -> do {
             values <- freshLift (Inference.extractLoweredDeclarations body);
             freshPure (makePreparedUsing selectBindings original values registry specs Nothing contracts)

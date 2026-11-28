@@ -22,11 +22,30 @@ def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = Non
         ("source location", "main = (1 + ) +\n", f"Parsing: {main}:2:13: unexpected ); expected False\n".encode()),
     ]
     results = {}
-    for label, source, expected in cases:
-        main.write_text("module Test where\n" + source)
+    def expect(path, label, expected):
         for exe in [compiler] if reference is None else [reference, compiler]:
-            result = subprocess.run([exe, "--no-prelude", "--type", main], capture_output=True, timeout=360)
+            result = subprocess.run([exe, "--no-prelude", "--type", path], capture_output=True, timeout=360)
             if result.returncode != 1 or result.stdout or dependency_diagnostics(result.stderr)[1] != expected:
                 raise ValueError(f"{exe}: {label}: {result.returncode}, {result.stdout!r}, {result.stderr!r}")
         results[label] = expected.decode().rstrip()
+
+    for label, source, expected in cases:
+        main.write_text("module Test where\n" + source)
+        expect(main, label, expected)
+
+    # The type fixed by the signature and the type found in the first bad
+    # source arm must appear in their ordinary order, with original graph IDs.
+    shared = folder / "GroundDispatch.hs"
+    header = ("-- mlf:syntax shared-haskell-v1\n"
+              "{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
+              "module GroundDispatch where { import MLF.Primitive;\n"
+              "pick :: [] String -> Int; pick xs = case xs of {\n"
+              '["a","first"] -> 1; ["b","second"] -> False; _ -> ')
+    for label, fallback, expected in [
+        ("ground pattern first mismatch", "False", mismatch),
+        ("ground pattern original graph IDs", r"\x -> x",
+         b'Inference: type constructor mismatch: Arr 4 4 versus Con "Bool" []\n'),
+    ]:
+        shared.write_text(header + fallback + " }; main = pick }\n")
+        expect(shared, label, expected)
     (folder / "diagnostics.json").write_text(json.dumps(results, indent=2) + "\n")

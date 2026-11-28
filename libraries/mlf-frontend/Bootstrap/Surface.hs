@@ -447,9 +447,103 @@ module Bootstrap.Surface where {
       SDo _ _ -> lower env (Desugar.desugarDo expression);
       _ -> freshPure expression
     };
+  -- A singleton declaration's complete, unqualified monotype fixes the
+  -- scrutinee and the result of each terminal alternative. Other expression
+  -- positions continue through ordinary lowering.
+  groundDispatchSignature :: SAnnotation -> Bool;
+  groundDispatchSignature annotation = let {
+    closed ty = case ty of {
+      SArrow a b -> closed a && closed b;
+      SCon _ args -> all closed args;
+      STypeApp a b -> closed a && closed b;
+      _ -> False
+    };
+    hasInput ty = case ty of {
+      SArrow a b -> stringListInput a || hasInput b;
+      _ -> False
+    }
+  } in case annotation of {
+    SAnnotation [] ty -> closed ty && hasInput ty;
+    _ -> False
+  };
+  stringListInput :: SType -> Bool;
+  stringListInput ty = case ty of {
+    SCon a [SCon b []] -> eqString a "[]" && eqString b "String";
+    STypeApp (SCon a []) (SCon b []) -> eqString a "[]" && eqString b "String";
+    _ -> False
+  };
+  groundDispatchBody :: DataEnv -> SAnnotation -> SExpr -> Either String SExpr;
+  groundDispatchBody env annotation original = let {
+    wrap f action = case action of {
+      Just changed -> Just (fmap f changed);
+      Nothing -> Nothing
+    };
+    add scope n ty = M.insert compareString n ty scope;
+    consume scope ty patterns = case patterns of {
+      [] -> Just ((,) scope ty);
+      (:) (SDefaultPattern (Just n)) rest -> case ty of {
+        SArrow arg result -> consume (add scope n arg) result rest;
+        _ -> Nothing
+      };
+      _ -> Nothing
+    };
+    reference subject = case subject of {
+      SVar n -> Just n;
+      SCallSite _ _ b -> reference b;
+      _ -> Nothing
+    };
+    overloaded pat = case pat of {
+      SOverloadedStringPattern _ _ _ -> True;
+      SIndexedStringPattern _ _ _ -> True;
+      SNestedPattern _ ps -> any overloaded ps;
+      _ -> False
+    };
+    visit scope ty value = case value of {
+      SLam n Nothing body -> case ty of {
+        SArrow arg result -> wrap (SLam n Nothing) (visit (add scope n arg) result body);
+        _ -> Nothing
+      };
+      SSourceDefinition b -> wrap SSourceDefinition (visit scope ty b);
+      SDeclScope ids b -> wrap (SDeclScope ids) (visit scope ty b);
+      SCallSite n location b -> wrap (SCallSite n location) (visit scope ty b);
+      SEquations [((,) patterns b)] -> case consume scope ty patterns of {
+        Just ((,) local result) -> wrap (\v -> SEquations [((,) patterns v)]) (visit local result b);
+        Nothing -> Nothing
+      };
+      SLet n rhs b -> wrap (SLet n rhs) (visit (M.delete compareString n scope) ty b);
+      SLetRec defs b -> let {
+        local = foldl (\s ((,,) n _ _) -> M.delete compareString n s) scope defs
+      } in wrap (SLetRec defs) (visit local ty b);
+      SCase subject branches -> case reference subject >>= (\n -> M.lookup compareString n scope) of {
+        Just arg -> if stringListInput arg && any (\(SAlternative p _) -> overloaded p) branches
+          then Just (do {
+            tmp <- freshName "matchValue";
+            body <- matchingFor (Just ty) env [SVar tmp]
+              (map (\(SAlternative pat rhs) -> (,) [pat] rhs) branches);
+            freshPure (SLet tmp subject body)
+          }) else Nothing;
+        _ -> Nothing
+      };
+      _ -> Nothing
+    }
+  } in case annotation of {
+    SAnnotation [] ty -> case visit M.empty ty original of {
+      Nothing -> Left "no grounded string dispatch";
+      Just _ -> do {
+        shared <- Desugar.lowerSharedDo env original;
+        case visit M.empty ty shared of {
+          Just rewrite -> runFresh (Desugar.allNames shared) rewrite;
+          Nothing -> Left "no grounded string dispatch"
+        }
+      }
+    };
+    _ -> Left "qualified string dispatch"
+  };
+
   data MatchRow = MatchRow ([] SPattern) SExpr Int;
   matching :: DataEnv -> [] SExpr -> [] ((,) ([] SPattern) SExpr) -> Fresh SExpr;
-  matching env values equations =
+  matching = matchingFor Nothing;
+  matchingFor mode env values equations =
     if any
          (\((,) patterns _) ->
             let {
@@ -467,7 +561,7 @@ module Bootstrap.Surface where {
                     freshPure (MatchRow ps body i)
                   })
                (zip (range 0 (length equations - 1)) equations);
-           boundValueShared1 <- matrix env values rows;
+           boundValueShared1 <- matrix mode env values rows;
            case boundValueShared1 of {
              (,) body used ->
                do {
@@ -505,11 +599,11 @@ module Bootstrap.Surface where {
     append (take column values) (append fields (drop (column + 1) values));
   rowPatterns :: MatchRow -> [] SPattern;
   rowPatterns (MatchRow ps _ _) = ps;
-  matrix :: DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  matrix env values rows = let {
+  matrix :: Maybe SType -> DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
+  matrix mode env values rows = let {
     ordinary = do {
       normalized <- mapM (normalizeRow env values) rows;
-      matrixReady env values normalized
+      matrixReady mode env values normalized
     };
     bareTail (MatchRow patterns body index) = case patterns of {
       (:) (SDefaultPattern Nothing) rest -> Just (MatchRow rest body index);
@@ -519,7 +613,7 @@ module Bootstrap.Surface where {
     (,) ((:) _ rest) ((:) _ _) -> case mapM bareTail rows of {
       -- Every row ignores this column. Source binders, generated constructor
       -- fields, row order and fresh names remain owned by their original arms.
-      Just shorter -> matrix env rest shorter;
+      Just shorter -> matrix mode env rest shorter;
       Nothing -> ordinary
     };
     _ -> ordinary
@@ -574,8 +668,8 @@ module Bootstrap.Surface where {
     freshPure (SCase value ((:)
       (SAlternative (SConstructorPattern "(,)" ((:) (Just first) ((:) (Just rest) []))) selected) []))
   };
-  matrixReady :: DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  matrixReady env values rows =
+  matrixReady :: Maybe SType -> DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
+  matrixReady mode env values rows =
     case rows of {
       [] -> freshFail "non-exhaustive patterns";
       (:) (MatchRow firstPatterns firstBody firstIndex) _ ->
@@ -613,20 +707,20 @@ module Bootstrap.Surface where {
                   } in
                   case head patterns of {
                     SConstructorPattern _ _ ->
-                      constructorsMatrix env column value values rows patterns defaults;
+                      constructorsMatrix mode env column value values rows patterns defaults;
                     SNestedPattern _ _ ->
-                      constructorsMatrix env column value values rows patterns defaults;
+                      constructorsMatrix mode env column value values rows patterns defaults;
                     SBoolPattern _ ->
                       if not (all isBool patterns)
                       then freshFail "mixed literal pattern types"
                       else do {
                              boundValueShared3 <-
-                               literalBranch env column values rows (SBoolPattern True);
+                               literalBranch mode env column values rows (SBoolPattern True);
                              case boundValueShared3 of {
                                (,) yes usedYes ->
                                  do {
                                    boundValueShared2 <-
-                                     literalBranch env column values rows (SBoolPattern False);
+                                     literalBranch mode env column values rows (SBoolPattern False);
                                    case boundValueShared2 of {
                                      (,) no usedNo ->
                                        do {
@@ -638,17 +732,17 @@ module Bootstrap.Surface where {
                              }
                            };
                     SIntPattern _ ->
-                      literalMatrix env column values rows defaults patterns isInt (SPrimitive PEqInt)
+                      literalMatrix mode env column values rows defaults patterns isInt (SPrimitive PEqInt)
                         (\p ->
                            case p of {
                              SIntPattern n -> SIntLit n;
                              _ -> value
                            });
-                    SIndexedStringPattern _ _ _ -> overloadedStringMatrix env column values rows;
+                    SIndexedStringPattern _ _ _ -> overloadedStringMatrix mode env column values rows;
                     SOverloadedStringPattern _ _ _ ->
-                      overloadedStringMatrix env column values rows;
+                      overloadedStringMatrix mode env column values rows;
                     SStringPattern _ ->
-                      literalMatrix env column values rows defaults patterns isString (SPrimitive PEqString)
+                      literalMatrix mode env column values rows defaults patterns isString (SPrimitive PEqString)
                         (\p ->
                            case p of {
                              SStringPattern s -> SStringLit s;
@@ -670,12 +764,12 @@ module Bootstrap.Surface where {
         }) names
     }
   };
-  constructorsMatrix :: DataEnv -> Int ->
+  constructorsMatrix :: Maybe SType -> DataEnv -> Int ->
                         SExpr ->
                         [] SExpr ->
                         [] MatchRow ->
                         [] SPattern -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  constructorsMatrix env column value values rows patterns defaults =
+  constructorsMatrix mode env column value values rows patterns defaults =
     if not
          (all
             (\p ->
@@ -697,12 +791,12 @@ module Bootstrap.Surface where {
                        })
                     patterns)
            };
-           branches <- mapM (constructorBranch env column value values rows patterns) names;
+           branches <- mapM (constructorBranch mode env column value values rows patterns) names;
            fallback <-
              if (null defaults || completeConstructorFamily env names)
              then freshPure []
              else do {
-                    boundValueShared4 <- matrix env (replace column [] values) defaults;
+                    boundValueShared4 <- matrix mode env (replace column [] values) defaults;
                     case boundValueShared4 of {
                       (,) body used ->
                         do {
@@ -716,12 +810,12 @@ module Bootstrap.Surface where {
            };
            freshPure ((,) (SCase value (map fst alternatives)) (concatMap snd alternatives))
          };
-  constructorBranch :: DataEnv -> Int ->
+  constructorBranch :: Maybe SType -> DataEnv -> Int ->
                        SExpr ->
                        [] SExpr ->
                        [] MatchRow ->
                        [] SPattern -> String -> Fresh ((,) SAlternative ([] Int));
-  constructorBranch env column value values rows patterns name =
+  constructorBranch mode env column value values rows patterns name =
     let {
       arities =
         concatMap
@@ -742,7 +836,7 @@ module Bootstrap.Surface where {
                let {
                  specialized = concatMap (specializeRow column value name arity) rows
                };
-               boundValueShared5 <- matrix env (replace column (map SVar names) values) specialized;
+               boundValueShared5 <- matrix mode env (replace column (map SVar names) values) specialized;
                case boundValueShared5 of {
                  (,) body used ->
                    do {
@@ -802,25 +896,33 @@ module Bootstrap.Surface where {
     ScalarString x -> case b of { ScalarString y -> eqString x y; _ -> False };
     CharString x -> case b of { CharString y -> eqList eqInt x y; _ -> False }
   };
-  overloadedStringMatrix :: DataEnv -> Int -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  overloadedStringMatrix env column values rows =
+  overloadedStringMatrix :: Maybe SType -> DataEnv -> Int -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
+  overloadedStringMatrix mode env column values rows =
     case rows of {
       [] -> freshFail "non-exhaustive patterns";
       (:) (MatchRow patterns body rowIndex) rest ->
         let { compareLiteral text equality conversion = do {
-            fallbackResult <- matrix env values rest;
+            fallbackResult <- matrix mode env values rest;
             case fallbackResult of {
               (,) fallback usedRest -> do {
-                matchedResult <- matrix env values
-                  ((:) (MatchRow (replace column ((:) wild []) patterns) body rowIndex)
-                    ((:) (MatchRow (replicate (length values) wild) fallback (-1)) []));
+                let { remaining = replace column [wild] patterns };
+                binding <- case mode of {
+                  Just result -> if all isVariable remaining then freshPure Nothing else do {
+                    n <- freshName "matchFallback"; ignored <- freshName "matchUnused";
+                    freshPure (Just ((,,) n ignored result)) };
+                  Nothing -> freshPure Nothing };
+                let { later = case binding of { Just ((,,) n _ _) -> SApp (SVar n) (SConstructor "()"); Nothing -> fallback } };
+                matchedResult <- matrix mode env values
+                  [MatchRow remaining body rowIndex, MatchRow (replicate (length values) wild) later (-1)];
                 case matchedResult of {
                   (,) matched usedMatch ->
-                    freshPure ((,)
-                      (choose (SApp (SApp equality (index values column))
-                                (SApp conversion (sourceStringExpression text)))
-                         matched fallback)
-                      (append (filter (\i -> i /= (-1)) usedMatch) usedRest))
+                    let { choice = choose (SApp (SApp equality (index values column))
+                              (SApp conversion (sourceStringExpression text))) matched later;
+                          result = case binding of {
+                            Nothing -> choice; Just ((,,) n ignored ty) ->
+                              SApp (SLam n (Just (SAnnotation [] (SArrow (SCon "()" []) ty))) choice)
+                                (SLam ignored Nothing fallback) } }
+                    in freshPure ((,) result (append (filter (\i -> i /= (-1)) usedMatch) usedRest))
                 }
               }
             }
@@ -867,12 +969,12 @@ module Bootstrap.Surface where {
         };
       _ -> False
     };
-  literalBranch :: DataEnv -> Int -> [] SExpr -> [] MatchRow -> SPattern -> Fresh ((,) SExpr ([] Int));
-  literalBranch env column values rows literal =
+  literalBranch :: Maybe SType -> DataEnv -> Int -> [] SExpr -> [] MatchRow -> SPattern -> Fresh ((,) SExpr ([] Int));
+  literalBranch mode env column values rows literal =
     let {
       value = index values column
     } in
-    matrix env (replace column [] values)
+    matrix mode env (replace column [] values)
       (concatMap
          (\(MatchRow ps b i) ->
             let {
@@ -882,22 +984,22 @@ module Bootstrap.Surface where {
             then (:) (MatchRow (replace column [] ps) (bindPattern value p b) i) []
             else [])
          rows);
-  literalMatrix :: DataEnv -> Int ->
+  literalMatrix :: Maybe SType -> DataEnv -> Int ->
                    [] SExpr ->
                    [] MatchRow ->
                    [] MatchRow ->
                    [] SPattern ->
                    (SPattern -> Bool) ->
                    SExpr -> (SPattern -> SExpr) -> Fresh ((,) SExpr ([] Int));
-  literalMatrix env column values rows defaults patterns predicate equality literalValue =
+  literalMatrix mode env column values rows defaults patterns predicate equality literalValue =
     if not (all predicate patterns)
     then freshFail "mixed literal pattern types"
     else do {
-           fallback <- matrix env (replace column [] values) defaults;
+           fallback <- matrix mode env (replace column [] values) defaults;
            foldM
              (\((,) rest used) pattern ->
                 do {
-                  boundValueShared6 <- literalBranch env column values rows pattern;
+                  boundValueShared6 <- literalBranch mode env column values rows pattern;
                   case boundValueShared6 of {
                     (,) body nextUsed ->
                       do {
