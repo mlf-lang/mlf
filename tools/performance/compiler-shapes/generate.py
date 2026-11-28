@@ -97,7 +97,7 @@ alias0 x = seedStep 2 (SeedValue x);
                 declarations += (f'alias{i} x = let {{ saved = alias{i-1}; '
                                  'wrap x = Box (saved x) } in open (wrap (addInt x 2));\n')
         expression = f'alias{n} x'
-    elif family == 'overlapping_string_rows':
+    elif family == 'distinct_string_rows':
         rows = ''.join(f'  ["option{i}", "value{i}"] -> {i + 1};\n' for i in range(n))
         declarations = ('pick :: [String] -> Int;\npick args = case args of {\n'
                         + rows + '  _ -> 23\n};\n')
@@ -115,6 +115,66 @@ alias0 x = seedStep 2 (SeedValue x);
         key = f'concatString "option" (showInt (remInt x {n}))' if n else '"unknown"'
         expression = ('if ltInt x 0 then pick ["select", "other"] else '
                       f'if eqInt x 0 then pick ["select", "strict"] else pick [{key}, "other"]')
+    elif family == 'local_worker_demand_chain':
+        # Only step0 tests its argument. The back edge keeps the local workers
+        # mutually recursive while the demanded argument propagates up the chain.
+        workers = [f'step0 v = if ltInt v 0 then step{n} 0 else addInt v 1']
+        workers.extend(f'step{i} v = addInt (step{i-1} v) {i}' for i in range(1, n+1))
+        declarations = ''
+        expression = 'let { ' + ';\n'.join(workers) + f' }} in step{n} x'
+    elif family == 'managed_signature_spans':
+        declarations = '''hasSignatureFrame :: String -> Bool;
+hasSignatureFrame text = let {
+  marker = "an expression type signature,";
+  width = stringLength marker;
+  limit = subInt (stringLength text) width;
+  search i = if ltInt limit i then False else if eqString (stringSlice text i width) marker
+    then True else search (addInt i 1)
+} in search 0;
+observed :: HasCallStack => Int -> Int;
+observed v = if hasSignatureFrame (textFromChars (prettyCallStack callStack))
+  then v else panic "missing expression signature frame";
+'''
+        # Each successful result witnesses the managed signature's own frame.
+        sites = [f'(observed :: HasCallStack => Int -> Int) (addInt x {i})'
+                 for i in range(1, n+1)]
+        expression = balanced(sites, lambda a, b: f'addInt ({a}) ({b})') if sites else 'x'
+    elif family == 'ordered_worker_demands':
+        if not n:
+            declarations, expression = '', 'x'
+        else:
+            arguments = [f'a{i}' for i in range(1, n+1)]
+            body = arguments[0]
+            for argument in arguments[1:]:
+                body = f'addInt ({body}) {argument}'
+            signature = ' -> '.join(['Int'] * (n+1))
+            declarations = f'sumMany :: {signature};\nsumMany {" ".join(arguments)} = {body};\n'
+            before = ' '.join(f'(addInt x {i})' for i in range(1, n+1))
+            after = ' '.join(f'(subInt x {i})' for i in range(1, n+1))
+            expression = f'if ltInt x 0 then sumMany {before} else sumMany {after}'
+    elif family == 'parenthesized_operator_sites':
+        # Prefix operator references retain exact token spans; later source
+        # suffixes grow with n. Every operand is also observed at runtime.
+        declarations = 'f0 :: Int -> Int;\nf0 x = x;\n'
+        declarations += ''.join(f'f{i} :: Int -> Int;\nf{i} x = (+) (f{i-1} x) 1;\n'
+                                for i in range(1, n + 1))
+        expression = f'f{n} x'
+    elif family == 'wide_pattern_rows':
+        # A wildcard and as-pattern prefix must retain left-to-right Fresh
+        # allocation, while the final Bool column selects between two rows.
+        if not n:
+            declarations, expression = '', 'x'
+        else:
+            patterns = [f'v{i}@_' if i % 2 == 0 else '_' for i in range(n)]
+            values = [f'(addInt x {i+1})' for i in range(n)]
+            observed = [f'mulInt v{i} {i+1}' for i in range(n) if i % 2 == 0]
+            total = balanced(observed, lambda a, b: f'addInt ({a}) ({b})')
+            signature = ' -> '.join(['Int'] * n + ['Bool', 'Int'])
+            prefix = ' '.join(patterns)
+            declarations = (f'row :: {signature};\n'
+                            f'row {prefix} True = {total};\n'
+                            f'row {prefix} False = subInt 0 ({total});\n')
+            expression = f'row {" ".join(values)} (ltInt x 0)'
     elif family == 'recursive_checker_alternatives' and n:
         constructors = ''.join(f' | Form{i} Term Term' for i in range(n))
         arms = ';\n'.join(
@@ -155,6 +215,11 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
                              f'in Job apply;\n')
             terms.append(f'(runJob (make{i} x) {i})')
         expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else 'x'
+    elif family == 'overlapping_string_rows':
+        rows = ''.join(f'["emit", "mode{i}"] -> {i + 1}; ' for i in range(n))
+        declarations = ('dispatch :: [] String -> Int;\n'
+                        f'dispatch args = case args of {{ {rows}_ -> 0 }};\n')
+        expression = 'dispatch ["emit", concatString "mode" (showInt x)]'
     elif family == 'module_string_literals' and n:
         common = ['coerce', 'Prelude', 'Bool', 'Dict_' + 'x' * 64]
         def select(start, stop):
@@ -1008,6 +1073,23 @@ tick = Parser (\s -> if ltInt s 1 then Stop else Next s (subInt s 1));
                 + 'else ioBind (printInt (selectedScore i)) (\\_ -> printAll (addInt i 1));\n'
                 + 'main :: IO ();\nmain = ioBind (getArg 0) (\\text -> if eqString text "--all" '
                 + 'then printAll 0 else printInt (entry (readInt text)))\n}\n')
+    elif family == 'ground_evidence_telescope':
+        parameters = [f'p{i}' for i in range(2*n)]
+        binders = [f'a{i}' for i in range(n)]
+        def witness(args):
+            return ' '.join(['Witness', *args])
+        declarations = (f'data {witness(parameters)} = WitnessValue Int;\n'
+                        'class Score a where { score :: a -> Int };\n'
+                        f'instance Score ({witness(binders + binders)}) where '
+                        '{ score (WitnessValue value) = addInt value 1 };\n')
+        expression = f'score (WitnessValue x :: {witness(["Int"] * (2*n))})'
+    elif family == 'metadata_import_fanout':
+        if n == 0:
+            return HEADER + 'entry :: Int -> Int;\nentry x = x;\n' + MAIN
+        imports = 'import Seed;\n' + ''.join(f'import Branch{i};\n' for i in range(1,n+1))
+        terms = ['seed x'] + [f'branch{i} x' for i in range(1,n+1)]
+        total = balanced(terms, lambda a,b: f'addInt ({a}) ({b})')
+        return HEADER + imports + f'entry :: Int -> Int;\nentry x = {total};\n' + MAIN
     elif family == 'scoped_ground_method_calls':
         declarations = ('data Token = Token Int;\n'
                         'class Score a where { score :: a -> Int };\n'
@@ -1180,10 +1262,22 @@ def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
     if family == 'constructor_alias_spine':
         return (x + 2 + 2 * (n // 7) + 2**63) % 2**64 - 2**63
-    if family == 'overlapping_string_rows':
+    if family == 'distinct_string_rows':
         return 23 if x < 0 or not n else x % n + 1
     if family == 'nested_string_fallthrough':
         return 23 if x < 0 else 17 if x == 0 else x % n if n else 23
+    if family == 'local_worker_demand_chain':
+        circuit = n*(n+1)//2
+        result = 1 + (2*circuit if x < 0 else x + circuit)
+        return (result + 2**63) % 2**64 - 2**63
+    if family == 'managed_signature_spans':
+        result = n*x + n*(n+1)//2 if n else x
+        return (result + 2**63) % 2**64 - 2**63
+    if family == 'metadata_import_fanout':
+        result = (n+1)*(x+1) + n*(n+1)//2 if n else x
+        return (result + 2**63) % 2**64 - 2**63
+    if family == 'ground_evidence_telescope':
+        return (x + 1 + 2**63) % 2**64 - 2**63
     if family == 'demand_forwarding_chain':
         return (2*x + 2**63) % 2**64 - 2**63
     if family == 'independent_wide_recursive_groups':
@@ -1208,6 +1302,20 @@ def expected(family, n, x):
         return last + 1 + code
     if family == 'baseline':
         return x
+    if family == 'ordered_worker_demands':
+        if not n:
+            return x
+        total = n*x + (1 if x < 0 else -1)*n*(n+1)//2
+        return (total + 2**63) % 2**64 - 2**63
+    if family == 'parenthesized_operator_sites':
+        return (x + n + 2**63) % 2**64 - 2**63
+    if family == 'wide_pattern_rows':
+        if not n:
+            return x
+        # Independently sum the odd 1-based columns, including each weight.
+        total = sum((x + column) * column for column in range(1, n+1, 2))
+        result = total if x < 0 else -total
+        return (result + 2**63) % 2**64 - 2**63
     if family in ('polymorphic_import_spine', 'duplicated_type_arguments'):
         return x
     if family == 'closed_dictionary_result':
@@ -1390,6 +1498,8 @@ def expected(family, n, x):
         return -11 if x == 0 else (x + 2) * (x + 1) + 2 * x - 1
     if family == 'quotient_let_chain':
         return x + 1
+    if family == 'overlapping_string_rows':
+        return x + 1 if 0 <= x < n else 0
     if family == 'wide_equation_rows':
         return x if x < 0 else x + n - 1
     if family == 'shared_callback_let_chain':
@@ -1538,18 +1648,32 @@ def generate_cells(out, cells, baseline_family=None):
             case.update(dependency={'source':str(library.resolve()),
                          'module':'PacketLibrary','sha256':hashlib.sha256(library.read_bytes()).hexdigest()},
                         route='PacketLibrary and Main both start from source')
+        libraries = []
         if source_family in ('retained_curried_dependencies','retained_curried_job_list'):
             library = (cold_curried_job_list(n) if source_family == 'retained_curried_job_list'
                        else cold_curried_library(n))
-            sources = [('CurryLibrary', library), ('CurryFacade', cold_curried_facade())]
+            libraries = [('CurryLibrary', library, None), ('CurryFacade', cold_curried_facade(), None)]
+            case['route'] = 'CurryLibrary, CurryFacade and Main all start from source'
+        elif source_family == 'metadata_import_fanout' and n:
+            seed = HEADER.replace('module Main (main)', 'module Seed')
+            libraries = [('Seed', seed + 'seed :: Int -> Int;\nseed x = addInt x 1\n}\n', [])]
+            for i in range(1,n+1):
+                module = f'Branch{i}'
+                header = HEADER.replace('module Main (main)', 'module '+module)
+                contents = header + f'import Seed;\nbranch{i} :: Int -> Int;\nbranch{i} x = addInt (seed x) {i}\n}}\n'
+                libraries.append((module, contents, ['Seed']))
+            case['route'] = 'Main imports every branch and their shared Seed crate from source'
+        if libraries:
             dependencies = []
-            for module, contents in sources:
+            for module, contents, imports in libraries:
                 dep = directory/(module+'.hs')
                 dep.write_text(contents)
-                dependencies.append({'source':str(dep.resolve()),'module':module,
-                                     'sha256':hashlib.sha256(dep.read_bytes()).hexdigest()})
-            case.update(dependencies=dependencies,
-                        route='CurryLibrary, CurryFacade and Main all start from source')
+                row = {'source':str(dep.resolve()),'module':module,
+                       'sha256':hashlib.sha256(dep.read_bytes()).hexdigest()}
+                if imports is not None:
+                    row['imports'] = imports
+                dependencies.append(row)
+            case['dependencies'] = dependencies
         if source_family != family:
             case['matched_baseline_for'] = source_family
         cases.append(case)

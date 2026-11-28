@@ -14,6 +14,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'compiler-shapes'))
+import crate_cli
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "foundation-query"))
 from compare import crate_spec
 
@@ -70,6 +73,8 @@ def main():
     if args.warm_rounds < 0 or args.profile_rounds < 0 or args.cold_rounds < 0:
         parser.error("round counts must be nonnegative")
     binaries = {"before": args.before.resolve(strict=True), "after": args.after.resolve(strict=True)}
+    commands = {arm: [binary, *crate_cli.stage(crate_cli.detect(binary), 'checked')]
+                for arm, binary in binaries.items()}
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     sources = output / "input" / "Bootstrap"
@@ -94,7 +99,7 @@ def main():
             env["MLF_QUERY_PROFILE"] = "1"
         with prefix.with_suffix(".stdout").open("xb") as out, prefix.with_suffix(".stderr").open("xb") as err:
             start = time.monotonic_ns()
-            process = subprocess.Popen([binaries[arm], "--compile-crate", spec, "-o", prefix], cwd=output,
+            process = subprocess.Popen([*commands[arm], spec, "-o", prefix], cwd=output,
                                        env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                                        start_new_session=True)
 

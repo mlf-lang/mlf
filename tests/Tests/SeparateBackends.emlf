@@ -55,7 +55,7 @@ writeSpec directory identity entry mode sources dependencies prefix = do
   writeFile file (Framing.pack fields)
   return file
 compileSpec compiler file prefix = do
-  _ <- command compiler ((:) "--compile-crate" ((:) file ((:) "-o" ((:) prefix []))))
+  _ <- command compiler ["build", "--emit", "checked", file, "-o", prefix]
   return ()
 runTarget backends expected text = do
   term <- B.rightCase (XP.parseTerm "<crate CLI>" text)
@@ -118,7 +118,7 @@ cliTests backends = withScratch (\directory -> do
   renameFile (prefix ++ ".saved") (prefix ++ ".mlfco")
   target <- link
   runTarget backends "42\n" target
-  direct <- command compiler ((:) "--crate-to-llvm" ((:) (mainPrefix ++ ".mlfci") []))
+  direct <- command compiler ["build", "--emit", "llvm", "--interface", mainPrefix ++ ".mlfci"]
   -- The target-input command receives stdin explicitly through the process
   -- adapter, since ordinary crate commands have no source stdin.
   (,,) llvmCode serializedLLVM llvmErrors <- readProcessWithExitCode compiler ((:) "--xmlf-to-llvm" []) target

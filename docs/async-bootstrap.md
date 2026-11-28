@@ -43,7 +43,7 @@ switching back to the released manager would reintroduce the interface mismatch.
 
 The runtime used during the v0.3.0 seed transition accepted the seed's compact
 ABI guard. The frozen bridge links its output against its bundled runtime.
-The current compiler emits `mlf_require_runtime_v5_abi`. Rebuild older
+The current compiler emits `mlf_require_runtime_v6_abi`. Rebuild older
 objects before linking them with the current runtime.
 The runtime includes the supervisor implementation directly and supports
 single-runtime-object builds.

@@ -71,6 +71,11 @@ import qualified MLF.Primitive as Prim
 import qualified Package.Json as J
 import qualified Package.Manifest as P
 import qualified Package.Scheduler as Jobs
+import qualified OptimizationCrates
+import qualified OptimizationFrontend
+import qualified OptimizationInference
+import qualified OptimizationLLVM
+import qualified OptimizationMetadata
 
 check label expected actual =
   unless (expected == actual) (error (label ++ ": expected " ++ show expected ++ ", got " ++ show actual))
@@ -3119,6 +3124,16 @@ loweringChecks = do
     check "surface lowering agrees with the fresh-name traversal" (result (ordinary e))
       (result (Surface.lowerExpressionWithData env e))
 
+  let lit t = T.SOverloadedStringPattern (T.ScalarString t) "==" "fromString"
+      cons h t = T.SNestedPattern ":" [h,t]
+      arm t = (cons (lit "emit") (cons (lit t) def),T.SIntLit 1)
+      ordered = choose (map arm ["one","two","three","four","five","six"] ++ [(def,T.SVar "fallback")])
+  case Surface.lowerExpressionWithData env ordered of
+    T.Left err -> fail (H.unpack err)
+    T.Right tree -> do
+      let copies = length (filter (== "fallback") (Surface.freeNamesRaw tree))
+      check "overlapping string rows keep a bounded fallthrough" True (copies > 0 && copies <= 2)
+
   let patterns = [T.SAsPattern "first" (T.SIntPattern 7), T.SLazyPattern bind]
       row = Surface.MatchRow patterns (T.SVar "result") 3
   case Fresh.runFresh [] (Surface.normalizeRow env [T.SVar "left",T.SVar "right"] row) of
@@ -3331,13 +3346,13 @@ lexicalRunChecks = do
       "ordinary planner" (H.unpack why)
     _ -> fail "unsupported first operand bypassed the ordinary planner"
   let text = H.literal "F (A (B (C x))) y; next"
-      result (Parsec.PSuccess tree (Parsec.ParseState _ rest _ _ _ _) consumed) =
+      result (Parsec.PSuccess tree (Parsec.ParseState _ rest _ _ _ _ _) consumed) =
         Right (H.unpack (CQ.encodeExpression tree),map (H.unpack . Lexer.tokenText) rest,consumed)
       result (Parsec.PFailure why _ consumed) = Left (H.unpack why,consumed)
   case Lexer.scanSourceTokens "group.hs" text of
     T.Left why -> fail (H.unpack why)
     T.Right (Lexer.Scanned tokens eof) -> do
-      let state=Parsec.ParseState "group.hs" tokens eof T.SharedHaskellV1 "Owner" "pkg"
+      let state=Parsec.initialParseState "group.hs" tokens eof T.SharedHaskellV1 "Owner" "pkg"
           parsed=result (Parsec.pRun (Parser.equationExpressionWith True) state)
       check "nested equation groups preserve the full grammar's application and source spans"
         (result (Parsec.pRun Parser.expr state)) parsed
@@ -4324,6 +4339,11 @@ manualSurvivorDemand = do
     check "manual graph leaves disconnected names lazy" (Right True) =<< observe memo unused
 
 main = do
+  OptimizationCrates.run
+  OptimizationFrontend.run
+  OptimizationInference.run
+  OptimizationLLVM.run
+  OptimizationMetadata.run
   manualSurvivorDemand
   reviewBoundaryChecks
   permissionMemoPages

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 
-from crates import frame
+from crates import crate_cli, frame
 
 
 def check_interfaces(run, work, compiler, reference=None):
@@ -32,9 +32,10 @@ def check_interfaces(run, work, compiler, reference=None):
             str(work / (module + "-cache")), str(work / "builtin/unit")]))
     previous = {}
     for binary in ([reference] if reference else []) + [compiler]:
+        checked = [binary, *crate_cli.stage(crate_cli.detect(binary), "checked")]
         tables = {}
         for module, _, _, _ in modules:
-            run([binary, "--compile-crate", work / (module + ".spec"), "-o", work / module])
+            run([*checked, work / (module + ".spec"), "-o", work / module])
             data = (work / (module + ".mlfci")).read_bytes()
             if previous.setdefault(module, data) != data:
                 raise AssertionError(f"{module}: public interface bytes changed")
@@ -65,7 +66,7 @@ def check_interfaces(run, work, compiler, reference=None):
         saved = app.read_text()
         app.write_text(saved.replace("F.value", "F.hidden"))
         try:
-            run([binary, "--compile-crate", work / "App.spec", "-o", work / "forbidden"], failure=b"F.hidden")
+            run([*checked, work / "App.spec", "-o", work / "forbidden"], failure=b"F.hidden")
         finally:
             app.write_text(saved)
     (work / 'checks.json').write_text(json.dumps({m: sorted(names) for m, (_, names) in tables.items()}, indent=2) + '\n')

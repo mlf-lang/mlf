@@ -42,9 +42,10 @@ def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = Non
               "pick :: [] String -> Int; pick xs = case xs of {\n"
               '["a","first"] -> 1; ["b","second"] -> False; _ -> ')
     for label, fallback, expected in [
-        ("ground pattern first mismatch", "False", mismatch),
+        ("ground pattern first mismatch", "False",
+         b'Inference: type constructor mismatch: Con "Int" [] versus Con "Bool" []\n'),
         ("ground pattern original graph IDs", r"\x -> x",
-         b'Inference: type constructor mismatch: Arr 4 4 versus Con "Bool" []\n'),
+         b'Inference: type constructor mismatch: Con "Bool" [] versus Arr 3 3\n'),
     ]:
         shared.write_text(header + fallback + " }; main = pick }\n")
         expect(shared, label, expected)

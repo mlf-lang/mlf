@@ -25,7 +25,7 @@ def frozen(value):
 
 def validate_type(document, root, family, *, primitive_max=131):
     """Validate the fixed schema with an explicit primitive declaration domain."""
-    require(primitive_max in (131, 136), 'supported primitive declaration domain')
+    require(primitive_max in (131, 137), 'supported primitive declaration domain')
     pending, seen = [(root,frozen(family))], set()
     while pending:
         index, typ = pending.pop()

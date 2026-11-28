@@ -182,9 +182,24 @@ LLVM. The timeout above allows the complete suite to finish while each
 fixture keeps its original execution limit. See
 [the verified native coverage](../tests/README.md).
 
+Select a strategy for an executable using the ordinary package command:
+
+```sh
+./mlfpkg --manifest examples/packages/mlf-package.json build --target hello \
+  --crate-layout multi --schedule fused --link-mode ir
+```
+
+The package manager defaults to a multi-crate split build. It selects native
+library linking when the compiler supports it and the target has no whole-program
+PGO profile. Otherwise it uses IR linking. The package supervisor and `emlf build`
+share the split build actions. Fused and single-crate selections run through
+`emlf build --plan` for each selected target. To reuse the same inputs in comparisons, save the output of
+`mlfpkg plan` once and execute it directly with the compiler.
+[Compiler strategy options](compiler-entry-unification.md#building-a-planned-target)
+
 Fresh complete executable and test targets use one compiler invocation for crate
 checking and LLVM emission when the selected compiler supports
-`--compile-crate-to-llvm-gc` with `--codegen-cache`. The manager keeps the separate
+`build --emit llvm` with `--codegen-cache`. The manager keeps the separate
 checked-artifact and LLVM cache actions: a fresh target hands its verified LLVM
 to the emission action, while a no-edit build reuses their completed artifacts.
 When a source library is compiled, a capable compiler can also produce a
@@ -407,12 +422,11 @@ Cached bytes are checked before reuse. A build directory has a process lock.
 Failed compilation does not replace an existing working executable, and
 incomplete artifacts are not published.
 
-`./mlfpkg lock` writes `mlf.lock`, recording local paths relative to the root,
-versions, manifest hashes, and declared source hashes. `./mlfpkg --locked build`
-or `test` refuses changes until you review them and run `lock` again. The lock
-does not fetch or restore source files. Unlocked builds use current local source;
-they do not silently rewrite a checked-in lock. `plan` resolves and validates
-without executing compilers or test commands.
+GitHub release dependencies, including transitive ones, are recorded in
+`mlf.lock` by `./mlfpkg lock`. Use `--locked` to verify their resolved
+identities. Local source and local checked-release directories need no lock.
+Running `lock` after removing the last remote dependency removes the old file.
+Plans, cache keys and build-time source checks still use the full input snapshot.
 
 Artifacts default to `.mlf-build` beside the selected manifest; `--build-dir`
 chooses another directory. POSIX and native Windows implementations support local source packages, checked

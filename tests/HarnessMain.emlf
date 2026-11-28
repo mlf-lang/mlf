@@ -35,7 +35,7 @@ mockCompiler args = do
 outputPath args = case S.dropWhile (\arg -> S.not (eqString arg "-o")) args of
  (:) _ ((:) path _) -> path
  _ -> panic "mock tool missing output argument"
-mockBuild args = if S.any (\flag -> S.elem eqString flag args) (O.words "--emit-llvm --emit-llvm-gc --crate-to-llvm --crate-to-llvm-gc") then do
+mockBuild args = if S.any (\flag -> S.elem eqString flag args) (O.words "--emit-llvm --emit-llvm-gc --interface") then do
  writeFile "frontend.started" ""
  fast <- getEnv "MLF_MOCK_FAST_FRONTEND"
  streaming <- getEnv "MLF_BENCH_STREAM_LLVM"

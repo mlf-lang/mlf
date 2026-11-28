@@ -246,8 +246,8 @@ def run_session_files(H, output, record, inputs, binaries, producer, source,
     rows['independent_dependency_schema'] = {
         'source_sha256': Comparison.ORACLE_PINS['artifact_binary_typed.py'],
         'active_route': 'current_dependency_decoded',
-        'fixed_primitive_abi': 'mlf-primitive-137-v12',
-        'scope': 'dependency interfaces only; exact bidirectional Prelude identities 132..136, per-container uniqueness; own/linked reader remains 0..131',
+        'fixed_primitive_abi': 'mlf-primitive-138-v13',
+        'scope': 'dependency interfaces only; exact bidirectional Prelude identities 132..137, per-container uniqueness; own/linked reader remains 0..131',
         'primitive_identities': {str(code): list(identity) for code, identity in
                                  Comparison.CURRENT_DEPENDENCY_PRIMITIVES.items()}}
     save()

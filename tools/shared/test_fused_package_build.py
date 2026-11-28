@@ -95,7 +95,7 @@ def main():
         wrapper.chmod(0o755)
         return wrapper
 
-    ir_compiler = adapter('compiler-with-fused-IR', [b'--crate-library-to-llvm'])
+    ir_compiler = adapter('compiler-with-fused-IR', [b'--link-mode'])
     evidence['ir_adapter_sha256'] = sha(ir_compiler)
 
     def build(name, *, directory=None, store=None, jobs=2, compiler=None, success=True):
@@ -111,8 +111,14 @@ def main():
         check(name + ' completion is current', result['complete'] == success)
         return result
 
-    def calls(report, flag):
-        return [row['argv'] for row in report['commands'] if len(row['argv']) > 1 and row['argv'][1] == flag]
+    def calls(report, stage):
+        def matches(argv):
+            if argv[1:3] != ['build', '--emit']:
+                return False
+            if stage == 'interface':
+                return argv[3:5] == ['llvm', '--interface']
+            return argv[3] == stage and argv[4:5] != ['--interface']
+        return [row['argv'] for row in report['commands'] if matches(row['argv'])]
 
     def binaries(name, expected, directory=None):
         directory = directory or output / 'build'
@@ -131,9 +137,9 @@ def main():
     original_output = b'Hello, local packages!\n'
     cold = build('cold')
     check('current compiler advertises fused codegen', cold['toolchain']['compiler-fused-codegen'])
-    fused = calls(cold, '--compile-crate-to-llvm-gc')
-    check('two cold targets each invoke the compiler once', len(fused) == 2 and not calls(cold, '--crate-to-llvm-gc'))
-    check('dependency libraries remain checked-only', len(calls(cold, '--compile-crate')) == 2
+    fused = calls(cold, 'llvm')
+    check('two cold targets each invoke the compiler once', len(fused) == 2 and not calls(cold, 'interface'))
+    check('dependency libraries remain checked-only', len(calls(cold, 'checked')) == 2
           and all(not (Path(row['metadata']).parent / 'retained.ll').exists()
                   for row in cold['crates'] if row['crate'].endswith('/library')))
     check('parallel targets have separate codegen partitions',
@@ -146,7 +152,7 @@ def main():
     warm = build('warm')
     check('warm build reuses every artifact', all(row['cached'] for row in warm['builds']))
     check('warm build does not compile or emit again', not any(calls(warm, flag) for flag in
-          ['--compile-crate', '--compile-crate-to-llvm-gc', '--crate-to-llvm-gc']))
+          ['checked', 'llvm', 'interface']))
     binaries('warm-output', original_output)
 
     serial_dir = output / 'serial-build'
@@ -165,7 +171,7 @@ def main():
     (target / 'retained.ll').write_bytes(retained_bytes + b'\n; damaged retained result\n')
     repaired = build('repair-retained')
     check('damaged retained LLVM invalidates its owning artifact',
-          len(calls(repaired, '--compile-crate-to-llvm-gc')) == 1
+          len(calls(repaired, 'llvm')) == 1
           and (target / 'retained.ll').read_bytes() == retained_bytes)
     check('repair preserves backend input-cache reuse',
           json.loads((target / 'retained-codegen-query.json').read_text())['input_reused'])
@@ -176,7 +182,7 @@ def main():
     repaired_emission = build('repair-emission')
     check('emission repair uses the valid retained artifact without recompilation',
           not any(calls(repaired_emission, flag) for flag in
-                  ['--compile-crate', '--compile-crate-to-llvm-gc', '--crate-to-llvm-gc'])
+                  ['checked', 'llvm', 'interface'])
           and any(row['queries']['cache_source'] == 'retained-root' for row in repaired_emission['codegen']))
     binaries('emission-repair-output', original_output)
 
@@ -187,7 +193,7 @@ def main():
     dependency.write_text(old.replace(needle, needle + ' ++ " updated"'))
     changed = build('changed-dependency')
     check('changed dependency rebuilds both roots through the fused entry',
-          len(calls(changed, '--compile-crate-to-llvm-gc')) == 2 and not calls(changed, '--crate-to-llvm-gc'))
+          len(calls(changed, 'llvm')) == 2 and not calls(changed, 'interface'))
     changed_output = b'Hello, local packages! updated\n'
     binaries('changed-output', changed_output)
 
@@ -205,13 +211,13 @@ def main():
 
     # This adapter changes only feature discovery. It executes the same compiler
     # for real staged builds, so the legacy fallback cannot pass with fake output.
-    wrapper = adapter('compiler-without-fused-protocol', [b'--crate-library-to-llvm', b'--codegen-cache'])
+    wrapper = adapter('compiler-without-fused-protocol', [b'--link-mode', b'--codegen-cache'])
     evidence['legacy_adapter_sha256'] = sha(wrapper)
     legacy_dir = output / 'legacy-build'
     legacy = build('legacy-cold', compiler=wrapper, directory=legacy_dir, store=output / 'legacy-cache')
     check('compiler without fused-cache protocol uses the staged path',
-          not legacy['toolchain']['compiler-fused-codegen'] and not calls(legacy, '--compile-crate-to-llvm-gc')
-          and len(calls(legacy, '--compile-crate')) == 4 and len(calls(legacy, '--crate-to-llvm-gc')) == 2)
+          not legacy['toolchain']['compiler-fused-codegen'] and not calls(legacy, 'llvm')
+          and len(calls(legacy, 'checked')) == 4 and len(calls(legacy, 'interface')) == 2)
     binaries('legacy-output', changed_output, legacy_dir)
     legacy_warm = build('legacy-warm', compiler=wrapper, directory=legacy_dir, store=output / 'legacy-cache')
     check('staged fallback retains its independent caches', all(row['cached'] for row in legacy_warm['builds']))

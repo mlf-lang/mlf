@@ -54,7 +54,7 @@ main = printInt (if f1 (\\v -> if v then False else True) True
         pack([pack(['Main', str(source)])]), pack([str(builtin) + '.mlfci']),
         str(cache), str(builtin)]))
     prefix = output / 'unit'
-    fused = runner.run('fused', [compiler, '--compile-crate-to-llvm-gc', spec, '-o', prefix])
+    fused = runner.run('fused', [compiler, 'build', '--emit', 'llvm', spec, '-o', prefix])
     paths = [output / ('unit' + suffix) for suffix in ('.mlfci', '.mlfco')]
     original = {str(p): sha(p) for p in paths}
     plain_env = {'MLF_CRATE_PROFILE': ''}
@@ -70,14 +70,14 @@ main = printInt (if f1 (\\v -> if v then False else True) True
         if status == 0:
             check(name + ' clocks exercised', sum(data.values()) > 0)
         return data
-    compare('llvm', [compiler, '--crate-to-llvm-gc', paths[0]], expected=fused.stdout)
+    compare('llvm', [compiler, 'build', '--emit', 'llvm', '--interface', paths[0]], expected=fused.stdout)
     compare('execute', [compiler, '--run-crate', paths[0]], expected=b'9\n')
     check('profiling does not change checked artifacts', original == {str(p): sha(p) for p in paths})
     raw = paths[1].read_bytes()
     corrupted = bytearray(raw); corrupted[-1] ^= 1; paths[1].write_bytes(corrupted)
-    compare('corruption', [compiler, '--crate-to-llvm-gc', paths[0]], status=1, expected=b'')
+    compare('corruption', [compiler, 'build', '--emit', 'llvm', '--interface', paths[0]], status=1, expected=b'')
     paths[1].write_bytes(raw)
-    compare('missing', [compiler, '--crate-to-llvm-gc', output / 'absent.mlfci'], status=1, expected=b'')
+    compare('missing', [compiler, 'build', '--emit', 'llvm', '--interface', output / 'absent.mlfci'], status=1, expected=b'')
     authenticate_build(receipt, receipt.parent / 'bin')
     evidence['complete'] = True
     save()

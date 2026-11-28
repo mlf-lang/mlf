@@ -60,7 +60,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   compiledInterfaces (CompiledCrate _ interfaces _ _) = interfaces;
   compiledMetadata (CompiledCrate _ _ metadata _) = metadata;
   compiledCompilerDigest (CompiledCrate _ _ _ digest) = digest;
-  data PlanInputs = PlanInputs String (Map String Artifact.PublishedMetadata);
+  data PlanInputs = PlanInputs String (Map String Artifact.PublishedMetadata) Artifact.PlanPrelude;
   compilerImageDigest = ioBind getExecutablePath fileDigest;
 
   -- A fresh invocation reads dependencies from disk. A plan keeps both
@@ -85,7 +85,8 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       Left message -> ioReturn (Left message);
       Right entries -> do {
         compiler <- compilerImageDigest;
-        loadPlanEntries install compiler M.empty M.empty entries
+        prelude <- Artifact.newPlanPrelude;
+        loadPlanEntries install compiler prelude M.empty M.empty entries
       }
     }
   };
@@ -107,8 +108,8 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       _ -> Left "invalid crate plan"
     }
   };
-  loadPlanEntries install compiler headers objects entries = let {
-    session = RetainedSession (PlanInputs compiler headers) objects
+  loadPlanEntries install compiler prelude headers objects entries = let {
+    session = RetainedSession (PlanInputs compiler headers prelude) objects
   } in case entries of {
     [] -> ioReturn (Right session);
     (:) ((,) spec prefix) rest -> do {
@@ -119,7 +120,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
           Nothing -> ioReturn (Left "crate plan publication lacks metadata");
           Just header -> do {
             path <- canonicalPath (prefix ++ ".mlfci");
-            loadPlanEntries install compiler (M.insert compareString path header headers)
+            loadPlanEntries install compiler prelude (M.insert compareString path header headers)
               (M.insert compareString path (compiledObject compiled) objects) rest
           }
         }
@@ -262,7 +263,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     result <- catchIOError (do {
       compiler <- case planInputs of {
         Nothing -> compilerImageDigest;
-        Just (PlanInputs image _) -> ioReturn image
+        Just (PlanInputs image _ _) -> ioReturn image
       };
       if Query.validSourceContextDigest compiler then use (CrateGraph.openFileQueries directory) compiler
         else ioReturn (Left (storageError "cannot fingerprint query graph compiler"))
@@ -479,7 +480,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   compileSpecFileRetainedFor planInputs verifyAll install file prefix = let {
     load = case planInputs of {
       Nothing -> Artifact.loadGraph;
-      Just (PlanInputs _ retained) -> Artifact.loadGraphRetaining retained
+      Just (PlanInputs _ retained prelude) -> Artifact.loadGraphWithPrelude (Just prelude) retained
     }
   } in do {
     loaded <- Crate.loadSpecFile (load [] []) file;

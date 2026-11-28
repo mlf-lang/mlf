@@ -287,7 +287,7 @@ crate session 拥有发布事务。现有组循环内部的缓存锁需要上移
 crate 的最终对象和正式输出照常处理，暖图不能使更改过的实现从最终产物中消失。
 
 两个 source driver 应共享 query 会话和发布机制。底层 source-group API 返回结果与待发布状态，
-不自行逐组提交；生产 `--compile-crate` 由外层输出成功后提交。
+不自行逐组提交；生产 `build --emit checked` 由外层输出成功后提交。
 独立 source-query 测试以整个 source 根操作完成检查和收尾为提交边界，
 嵌入 crate 编译时则必须把发布权交给 crate session。
 
@@ -380,7 +380,7 @@ artifact ABI、checker 规则版本和实际 builtin 字典；它与 query 缓�
 
 新 source API `CrateGraph.compileSourceGroups` 以整个 source 根成功作为提交边界；
 crate CLI 调用不发布的 `compile/result`，由外层控制提交。旧 `CrateQuery` API
-保留用于旧返回类型的兼容调用和独立对照。生产 `--compile-crate` 的 SourcePlan 分支和
+保留用于旧返回类型的兼容调用和独立对照。生产 `build --emit checked` 的 SourcePlan 分支和
 已经完成 lowering 的 fallback 均使用新图和同一发布事务；fallback 不重复 source evidence 收尾，
 保持基线的保守 protection contract。`SSourceDefinition` 触发的真实 fallback 在直接 source 控制中覆盖。
 
@@ -407,7 +407,7 @@ crate 失败后保留已发布代及其产物，并在同一进程内释放锁�
 
 ### 正确性与恢复
 
-source query 和实际 `emlf --compile-crate SPEC -o PREFIX` 两条路径分别验收。
+source query 和实际 `emlf build --emit checked SPEC -o PREFIX` 两条路径分别验收。
 每个变体都与同一源码状态的干净编译对照：按完整 SCC 成员核对重建后的规范 raw、
 最终 contracts、接口和对象，并在验收中独立检查其语义，另行走正常加载及链接路径。
 raw 对照覆盖开放 body、成员与外部引用映射、依赖类型和 datatype 环境；
@@ -462,7 +462,7 @@ raw 对照覆盖开放 body、成员与外部引用映射、依赖类型和 data
 重新收尾不计为重新推断，也不能用 query 的红绿节点数替代 SCC 计数。
 
 记录准确的源码、可执行文件和设置身份，保留全部样本、日志、失败及缓存状态。
-首次 builtin 安装单独测量。source-query 微测量不能代替实际 `--compile-crate` 的端到端结果，
+首次 builtin 安装单独测量。source-query 微测量不能代替实际 `build --emit checked` 的端到端结果，
 默认策略、全量 ICH 核验和语义审计也分开记录。
 
 时间至少拆出图验证、实际重新推断、结果加载及完整性验证、新 body 的语义检查、组收尾、正式产物写出和缓存代发布，

@@ -224,7 +224,7 @@ def main():
         specfile.write_text(spec(source, cache, builtin))
         def compile(label, *, options=(), env=None, success=True):
             prefix = folder / label
-            result = execute(binary, [*options, '--compile-crate', specfile, '-o', prefix], env=env, success=success)
+            result = execute(binary, [*options, 'build', '--emit', 'checked', specfile, '-o', prefix], env=env, success=success)
             prefix.with_suffix('.stdout').write_bytes(result.stdout)
             prefix.with_suffix('.stderr').write_bytes(result.stderr)
             return prefix

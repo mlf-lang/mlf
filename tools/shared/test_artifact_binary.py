@@ -495,8 +495,8 @@ def main():
             record['dependency_parser_controls'] = dependency_parser_controls()
         producer = td.authenticate_build(receipt_path, producer_dir / 'bin', root=source)
         manifest = json.loads(source_manifest.read_text())
-        require(manifest['primitive_abi'] == 'mlf-primitive-137-v12' and
-                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/17',
+        require(manifest['primitive_abi'] == 'mlf-primitive-138-v13' and
+                manifest['builtin_interface'] == 'mlf-primitive/shared-haskell-v1/18',
                 'this finite suite requires the UTF-8 byte-length primitive ABI')
         lexer = (source / 'libraries/mlf-frontend/Bootstrap/Lexer.hs').read_text()
         require(re.findall(r'^  primitiveAbi = "([^"]+)"', lexer, re.MULTILINE) == [manifest['primitive_abi']],
@@ -627,7 +627,7 @@ def main():
                 require(remaining > 0, 'native closure compile deadline exceeded')
                 prefix = Path(component['prefix'])
                 runner.run('native-compile-crate-' + component['name'],
-                           [compiler, '--compile-crate', component['spec'], '-o', prefix],
+                           [compiler, 'build', '--emit', 'checked', component['spec'], '-o', prefix],
                            timeout=remaining)
                 for extension in ('.mlfci', '.mlfco', '.queries'):
                     require(regular(prefix.with_suffix(extension)).stat().st_size > 0,
@@ -656,7 +656,7 @@ def main():
                     record['native_crate_outputs'][str(path.relative_to(crate))] = {
                         'bytes': path.stat().st_size, 'sha256': digest}
             save(); postcheck()
-            runner.run('native-crate-to-llvm', [compiler, '--crate-to-llvm', crate / 'fixture.mlfci'], timeout=300)
+            runner.run('native-crate-to-llvm', [compiler, 'build', '--emit', 'llvm', '--interface', crate / 'fixture.mlfci'], timeout=300)
             # Consume the captured IR directly; no duplicate or external scratch.
             ir = regular(output / 'native-crate-to-llvm.stdout')
             require(ir.stat().st_size > 0, 'empty native LLVM')

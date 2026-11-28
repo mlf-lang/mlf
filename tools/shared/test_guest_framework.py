@@ -157,7 +157,7 @@ def main():
             for path in dependencies:
                 remember(path)
                 remember(path.with_suffix('.mlfco'))
-            command = [str(compiler), '--compile-crate', str(spec), '-o', str(directory/'artifact/unit')]
+            command = [str(compiler), 'build', '--emit', 'checked', str(spec), '-o', str(directory/'artifact/unit')]
             row = {'label': label, 'command': command, 'expected_exit': status, 'complete': False}
             if selected and label != selected:
                 row['prerequisite'] = True

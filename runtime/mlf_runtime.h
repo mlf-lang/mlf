@@ -9,8 +9,8 @@
  * byte 8, packed fields at byte 16, wide fields at byte 24 and environment
  * slots at byte 8. The boundary includes signed Int64, GMP Integer, unit
  * tag 1, tuple arities 2..64, stack frames and evidence, and primitive IDs
- * 0..136. Generated modules require this exact symbol. */
-void mlf_require_runtime_v5_abi(void);
+ * 0..137. Generated modules require this exact symbol. */
+void mlf_require_runtime_v6_abi(void);
 
 typedef struct MlfValue MlfValue;
 typedef struct MlfEnv MlfEnv;

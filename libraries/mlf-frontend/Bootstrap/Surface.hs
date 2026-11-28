@@ -905,25 +905,45 @@ module Bootstrap.Surface where {
             fallbackResult <- matrix mode env values rest;
             case fallbackResult of {
               (,) fallback usedRest -> do {
-                let { remaining = replace column [wild] patterns };
-                binding <- case mode of {
-                  Just result -> if all isVariable remaining then freshPure Nothing else do {
-                    n <- freshName "matchFallback"; ignored <- freshName "matchUnused";
-                    freshPure (Just ((,,) n ignored result)) };
-                  Nothing -> freshPure Nothing };
-                let { later = case binding of { Just ((,,) n _ _) -> SApp (SVar n) (SConstructor "()"); Nothing -> fallback } };
-                matchedResult <- matrix mode env values
-                  [MatchRow remaining body rowIndex, MatchRow (replicate (length values) wild) later (-1)];
-                case matchedResult of {
-                  (,) matched usedMatch ->
-                    let { choice = choose (SApp (SApp equality (index values column))
-                              (SApp conversion (sourceStringExpression text))) matched later;
-                          result = case binding of {
-                            Nothing -> choice; Just ((,,) n ignored ty) ->
-                              SApp (SLam n (Just (SAnnotation [] (SArrow (SCon "()" []) ty))) choice)
-                                (SLam ignored Nothing fallback) } }
-                    in freshPure ((,) result (append (filter (\i -> i /= (-1)) usedMatch) usedRest))
-                }
+                let { check yes no = matrix mode env values
+                        ((:) (MatchRow (replace column ((:) wild []) patterns) yes rowIndex)
+                          ((:) (MatchRow (replicate (length values) wild) no (-1)) []));
+                      condition = SApp (SApp equality (index values column))
+                                (SApp conversion (sourceStringExpression text));
+                      used items = append (filter (\i -> i /= (-1)) items) usedRest;
+                      empty = SConstructor "[]";
+                      single = SApp (SApp (SConstructor ":") body) empty;
+                      remaining = replace column [wild] patterns;
+                      -- Synthetic rows already carry the cheap miss marker.
+                      direct = all isVariable remaining || case rest of {
+                        [MatchRow _ _ i] -> i < 0;
+                        _ -> False
+                      }
+                } in if direct then do {
+                    result <- check body fallback;
+                    case result of { (,) matched seen ->
+                      freshPure ((,) (choose condition matched fallback) (used seen)) }
+                  } else case mode of {
+                    Just ty -> do {
+                      n <- freshName "matchFallback";
+                      ignored <- freshName "matchUnused";
+                      let { later = SApp (SVar n) (SConstructor "()") };
+                      result <- check body later;
+                      case result of { (,) matched seen ->
+                        freshPure ((,) (SApp (SLam n (Just (SAnnotation [] (SArrow (SCon "()" []) ty)))
+                          (choose condition matched later)) (SLam ignored Nothing fallback)) (used seen)) }
+                    };
+                    Nothing -> do {
+                    -- Match the rest of this row to a singleton (hit) or empty
+                    -- list (miss). Only the miss arm contains the later rows.
+                    name <- freshName "patternHit";
+                    result <- check single empty;
+                    case result of { (,) matched seen ->
+                      freshPure ((,) (SCase (choose condition matched empty)
+                        [SAlternative (SConstructorPattern "[]" []) fallback,
+                         SAlternative (SConstructorPattern ":" [Just name,Nothing]) (SVar name)]) (used seen)) }
+                  }
+                  }
               }
             }
           } } in case index patterns column of {

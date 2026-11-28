@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise sampled and full source-result verification through --compile-crate."""
+"""Exercise sampled and full source-result verification through emlf build --emit checked."""
 import argparse
 import hashlib
 import json
@@ -38,7 +38,7 @@ def main():
 
     def run(stage, expected_misses, position=None):
         prefix = out / stage
-        command = [str(compiler), '--compile-crate', str(spec), '-o', str(prefix)]
+        command = [str(compiler), 'build', '--emit', 'checked', str(spec), '-o', str(prefix)]
         if position == 'prefix':
             command.insert(1, flag)
         elif position == 'suffix':
@@ -165,12 +165,12 @@ def main():
     preamble = module.read_text().split('module FingerprintProbe where')[0]
     partial_program = preamble + 'module FingerprintProbe where { import MLF.Primitive; ok :: Int; ok = 1; bad :: Int; bad = if ok then 2 else 3 }\n'
     module.write_text(partial_program)
-    failed = subprocess.run([str(compiler),'--compile-crate',str(failed_spec),'-o',str(out/'partial')],
+    failed = subprocess.run([str(compiler),'build', '--emit', 'checked',str(failed_spec),'-o',str(out/'partial')],
                             capture_output=True,timeout=180)
     require(failed.returncode != 0 and any(failed_cache.glob('*.mlfq')) and
             not (failed_cache/'.source-query-publish').exists(), 'partial failure lost its preceding committed SCC')
     module.write_text(partial_program.replace('if ok then 2 else 3','ok'))
-    subprocess.run([str(compiler),'--compile-crate',str(failed_spec),'-o',str(out/'partial-fixed')],
+    subprocess.run([str(compiler),'build', '--emit', 'checked',str(failed_spec),'-o',str(out/'partial-fixed')],
                    check=True,capture_output=True,timeout=180)
     recovered = json.loads((out/'partial-fixed.queries').read_bytes())
     require((recovered['inferred_groups'],recovered['reused_groups']) == (1,1),

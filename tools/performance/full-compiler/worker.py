@@ -3,6 +3,9 @@
 from pathlib import Path
 import argparse,json,os,subprocess,sys,time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'compiler-shapes'))
+import crate_cli
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -41,8 +44,9 @@ def main():
         run('source-to-'+lane,[setup['ghc'],*flags,job['wrapper']])
     else:
         emlf=Path(job['producer'])/'bin/emlf'
+        protocol=job.get('crate_cli', setup.get('crate_cli', 'legacy'))
         if job.get('fused_plan'):
-            run('source-to-llvm', [emlf, '--compile-crate-plan', out/'build.plan', out/'crate.spec',
+            run('source-to-llvm', [emlf, *crate_cli.stage(protocol, 'planned'), out/'build.plan', out/'crate.spec',
                                    '-o', out/'unit'], out/'unit.ll')
             run('llvm-to-object', [setup['clang'], '-O2', '-Wno-override-module', '-c',
                                    out/'unit.ll', '-o', out/'unit.o'])
@@ -51,11 +55,11 @@ def main():
             save(True)
             return
         if lane in ['mlf-checked','mlf-native']:
-            run('source-to-checked',[emlf,'--compile-crate',out/'crate.spec','-o',out/'unit'])
+            run('source-to-checked',[emlf,*crate_cli.stage(protocol, 'checked'),out/'crate.spec','-o',out/'unit'])
             prefix=out/'unit'
         else:prefix=Path(job['checked_prefix'])
         if lane in ['mlf-llvm','mlf-native']:
-            run('checked-to-llvm',[emlf,'--crate-to-llvm-gc',str(prefix)+'.mlfci'],out/'unit.ll')
+            run('checked-to-llvm',[emlf,*crate_cli.stage(protocol, 'interface'),str(prefix)+'.mlfci'],out/'unit.ll')
         if lane=='mlf-native':
             run('llvm-to-executable',[setup['clang'],'-O2','-Wno-override-module',out/'unit.ll',setup['runtime'],*setup['libs'],'-lm','-lpthread','-ldl','-o',out/'program'])
         elif lane not in ['mlf-checked','mlf-llvm']:raise ValueError('unknown MLF lane')

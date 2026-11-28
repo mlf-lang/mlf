@@ -29,21 +29,21 @@ def main():
     specification(app_spec, 'client', app, out / 'client-cache', builtin, [out / 'library.mlfci'])
     lib.write_text(source_text('getName x = addInt x 1').replace('module App', 'module Lib'))
     app.write_text(source_text('import Lib\ngreeting x = getName x').replace('module App', 'module Client'))
-    execute(compiler, ['--compile-crate', library_spec, '-o', out / 'library'])
-    execute(compiler, ['--compile-crate', app_spec, '-o', out / 'client'])
+    execute(compiler, ['build', '--emit', 'checked', library_spec, '-o', out / 'library'])
+    execute(compiler, ['build', '--emit', 'checked', app_spec, '-o', out / 'client'])
     before = execute(compiler, ['--link-crate', out / 'client.mlfci']).stdout
     lib.write_text(source_text('getName x = addInt x 2').replace('module App', 'module Lib'))
-    execute(compiler, ['--compile-crate', library_spec, '-o', out / 'library'])
-    execute(compiler, ['--compile-crate', app_spec, '-o', out / 'client'])
+    execute(compiler, ['build', '--emit', 'checked', library_spec, '-o', out / 'library'])
+    execute(compiler, ['build', '--emit', 'checked', app_spec, '-o', out / 'client'])
     report = json.loads((out / 'client.queries').read_text())
     require((report['inferred_groups'], report['reused_groups']) == (0, 1),
             'implementation edit should reuse the unchanged client contract')
     after = execute(compiler, ['--link-crate', out / 'client.mlfci']).stdout
     require(before != after, 'linking must use the new external implementation')
     lib.write_text(source_text('getName :: Bool -> Bool\ngetName x = x').replace('module App', 'module Lib'))
-    execute(compiler, ['--compile-crate', library_spec, '-o', out / 'library'])
+    execute(compiler, ['build', '--emit', 'checked', library_spec, '-o', out / 'library'])
     execute(compiler, ['--link-crate', out / 'client.mlfci'], success=False)
-    execute(compiler, ['--compile-crate', app_spec, '-o', out / 'client'])
+    execute(compiler, ['build', '--emit', 'checked', app_spec, '-o', out / 'client'])
     report = json.loads((out / 'client.queries').read_text())
     require((report['inferred_groups'], report['reused_groups']) == (1, 0),
             'a changed external type must invalidate the client group')

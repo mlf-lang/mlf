@@ -17,7 +17,7 @@ from frozen_file_oracles import load_oracles
 
 ORACLE_PINS = {
     'artifact_binary_reference.py': 'de312e3415eba178b649d30b6fa2b113fc864455de16603a5902af034d036422',
-    'artifact_binary_typed.py': 'cde4555f92c652411e32e942e06e7d83d0787d1f28a5396ec2a1b3b802e5a90b',
+    'artifact_binary_typed.py': '46207fdc5d2712202c5f1eca24d6240a572c2d1b7034eddf5ef0b80572153f99',
     'artifact_structure_contract.json': '20f1df71bc2fc1ebe01247dc986b01029b3e8e0c4a89f7dcc8cc517f756cf5a1',
 }
 ORACLE_DIRECTORY, _reference, _typed = load_oracles(ORACLE_PINS)
@@ -57,23 +57,23 @@ def decoded(raw, schema, family=None):
     return values[0]
 
 # Fixed append-only identities: 132/133 from ABI134-v9, 134..136 from
-# ABI137-v12 (d8325d9 over 63fbd13). This is not a dynamic registry maximum.
+# ABI137-v12, and 137 from the byteArrayEqual ABI extension. This is not a dynamic registry maximum.
 CURRENT_DEPENDENCY_PRIMITIVES = {
     132: ('Prelude', 'freezeSTArray'), 133: ('Prelude', 'stToIO'),
     134: ('Prelude', 'byteArrayCRC32'), 135: ('Prelude', 'packStringFields'),
-    136: ('Prelude', 'stringUtf8Length'),
+    136: ('Prelude', 'stringUtf8Length'), 137: ('Prelude', 'byteArrayEqual'),
 }
 
 def current_dependency_decoded(raw):
-    """Whole canonical dependency bytes plus exact bidirectional v12 identities.
+    """Whole canonical dependency bytes plus exact bidirectional v13 identities.
 
     Own artifacts and linked terms retain the original 0..131 domain.
-    This entry point alone allows the explicitly named 132..136 declarations.
+    This entry point alone allows the explicitly named 132..137 declarations.
     """
     require(isinstance(raw, bytes), 'comparison input must be original bytes')
     doc = read_document(raw, 3)
     require(len(doc.roots) == 1, 'exactly one dependency interface root')
-    _typed.validate_type(doc, doc.roots[0], 'CrateInterfaceFields', primitive_max=136)
+    _typed.validate_type(doc, doc.roots[0], 'CrateInterfaceFields', primitive_max=137)
     values = doc.values()
     require(tree_document(values, 3) == raw, 'canonical whole dependency bytes')
     reverse = {identity: code for code, identity in CURRENT_DEPENDENCY_PRIMITIVES.items()}

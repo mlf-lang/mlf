@@ -79,7 +79,7 @@ def commands(root, job, request, generation, fresh):
 def provider_rows(metadata):
     require(metadata.get('format') == 'MLF-NATIVE-INSTALLATION-1', 'metadata format')
     require(metadata.get('export_abi') == 'mlf-crate-boxed/1', 'metadata ABI')
-    require(metadata.get('runtime_abi') == 'mlf_require_runtime_v5_abi', 'runtime ABI')
+    require(metadata.get('runtime_abi') == 'mlf_require_runtime_v6_abi', 'runtime ABI')
     rows = metadata.get('providers')
     require(isinstance(rows, list), 'provider inventory')
     owners, identities = [], []
@@ -205,7 +205,7 @@ def manifest_for(root, native, request):
 
 def runtime_contract(manifest):
     """The consumer reconstructs each typed contract from checked headers."""
-    require(manifest.get('runtime_abi') == 'mlf_require_runtime_v5_abi', 'runtime ABI mismatch')
+    require(manifest.get('runtime_abi') == 'mlf_require_runtime_v6_abi', 'runtime ABI mismatch')
     fields = ['format', 'identity', 'target_triple', 'data_layout', 'primitive_abi', 'runtime_abi',
               'export_abi', 'providers', 'runtime', 'objects', 'clang', 'link_args', 'link_inputs', 'source_roots']
     return {field: manifest[field] for field in fields}

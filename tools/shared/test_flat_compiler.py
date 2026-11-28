@@ -92,11 +92,11 @@ def main():
 
     def compile(name, specification, prefix, status=0):
         fused = args.fused and prefix == main_prefix
-        result = runner.run(name, [emlf, '--compile-crate-to-llvm-gc' if fused else '--compile-crate',
+        result = runner.run(name, [emlf, 'build', '--emit', 'llvm' if fused else 'checked',
                                   specification, '-o', prefix], status=status, timeout=120)
         if fused and status == 0:
             check(name + ' emits LLVM', b'define ' in result.stdout)
-            runner.run(name + '-disk-link-parity', [emlf, '--crate-to-llvm-gc', str(prefix) + '.mlfci'],
+            runner.run(name + '-disk-link-parity', [emlf, 'build', '--emit', 'llvm', '--interface', str(prefix) + '.mlfci'],
                        expected=result.stdout, timeout=120)
         elif status != 0:
             check(name + ' emits no partial LLVM', not result.stdout)
@@ -166,22 +166,22 @@ def main():
     # filename, interface or declared fingerprint.
     bad = bytearray(good_builtin); bad[len(bad) // 2] ^= 1
     Path(str(builtin) + '.mlfco').write_bytes(bad)
-    corrupt = runner.run('corrupt-builtin-rejected', [emlf, '--crate-to-llvm-gc', str(main_prefix) + '.mlfci'],
+    corrupt = runner.run('corrupt-builtin-rejected', [emlf, 'build', '--emit', 'llvm', '--interface', str(main_prefix) + '.mlfci'],
                          status=1, timeout=120)
     check('corrupt builtin fails physical admission', b'binary checksum mismatch' in corrupt.stderr)
     if args.fused:
         result = runner.run('fused-corrupt-builtin-rejected',
-                            [emlf, '--compile-crate-to-llvm-gc', main_spec, '-o', main_prefix],
+                            [emlf, 'build', '--emit', 'llvm', main_spec, '-o', main_prefix],
                             status=1, timeout=120)
         check('retained root cannot bypass dependency integrity',
               b'binary checksum mismatch' in result.stderr and not result.stdout)
     Path(str(builtin) + '.mlfco').write_bytes(good_builtin + b'\0')
-    trailing = runner.run('trailing-builtin-rejected', [emlf, '--crate-to-llvm-gc', str(main_prefix) + '.mlfci'],
+    trailing = runner.run('trailing-builtin-rejected', [emlf, 'build', '--emit', 'llvm', '--interface', str(main_prefix) + '.mlfci'],
                           status=1, timeout=120)
     check('trailing builtin bytes fail physical admission', b'binary file/header length mismatch' in trailing.stderr)
     if args.fused:
         result = runner.run('fused-trailing-builtin-rejected',
-                            [emlf, '--compile-crate-to-llvm-gc', main_spec, '-o', main_prefix],
+                            [emlf, 'build', '--emit', 'llvm', main_spec, '-o', main_prefix],
                             status=1, timeout=120)
         check('retained root rejects trailing dependency bytes',
               b'binary file/header length mismatch' in result.stderr and not result.stdout)

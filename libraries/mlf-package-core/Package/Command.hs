@@ -14,44 +14,77 @@ module Package.Command where {
   import qualified Package.Scheduler as Scheduler;
   usage :: String;
   usage =
-    "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--gc-prefix DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n";
+    "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--gc-prefix DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n";
+  -- Plans and build caches keep the full snapshot. Only fetched packages
+  -- have a resolution identity independent of the working tree.
+  remoteLock :: J.Json -> J.Json;
+  remoteLock snapshot = let {
+    rows = S.filter (J.has "source") (J.values (J.get "packages" snapshot));
+    byName a b = compareString (J.getText "name" "" a) (J.getText "name" "" b)
+  } in J.Object [("format",J.num 2),("packages",J.Array (S.sortBy byName rows))];
+  checkDependencyLock :: String -> J.Json -> IO ();
+  checkDependencyLock path snapshot = do {
+    exists <- fileExists path;
+    let { expected = remoteLock snapshot };
+    if exists then do {
+      saved <- J.read path;
+      let { actual = if J.equal (J.get "format" saved) (J.num 1)
+                     then remoteLock saved else saved };
+      O.require (J.equal actual expected) "mlf.lock is stale; run mlfpkg lock"
+    } else O.require (S.null (J.values (J.get "packages" expected)))
+      "missing mlf.lock for remote dependencies; run mlfpkg lock"
+  };
+  writeDependencyLock :: String -> J.Json -> IO ();
+  writeDependencyLock path snapshot = let { lock = remoteLock snapshot } in
+    if S.null (J.values (J.get "packages" lock)) then do {
+      exists <- fileExists path;
+      if exists then O.run "" ["/bin/rm","-f",path] else ioReturn ()
+    } else do { J.write path lock; putStrLn path };
   options :: J.Json -> [] String -> IO ((,) J.Json ([] String));
-  options config args =
-    let {
-      matchValueShared1 = args
-    } in
-    case matchValueShared1 of {
-      (:) matchValueShared2 matchValueShared3 ->
-        if MLF.Primitive.eqString matchValueShared2 "--locked"
-        then let {
-               rest = matchValueShared3
-             } in
-             options (J.set "locked" (J.Boolean True) config) rest
-        else if MLF.Primitive.eqString matchValueShared2 "--offline"
-             then let {
-                    rest = matchValueShared3
-                  } in
-                  options (J.set "offline" (J.Boolean True) config) rest
-             else case matchValueShared3 of {
-                    (:) matchValueShared4 matchValueShared5 ->
-                      let {
-                        value = matchValueShared4
-                      } in
-                      let {
-                        rest = matchValueShared5
-                      } in
-                      let {
-                        option = matchValueShared2
-                      } in
-                      if S.elem eqString option
-                           (O.words
-                              "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --gc-prefix --timeout --jobs --pgo-generate --pgo-target --pgo-use")
-                      then options (J.set (O.drop 2 option) (J.str value) config) rest
-                      else ioReturn ((,) config args);
-                    _ -> ioReturn ((,) config args)
-                  };
-      _ -> ioReturn ((,) config args)
-    };
+  options config args = case args of {
+    (:) "--locked" rest -> options (J.set "locked" (J.Boolean True) config) rest;
+    (:) "--offline" rest -> options (J.set "offline" (J.Boolean True) config) rest;
+    (:) "build" rest -> buildOptions config [] rest;
+    (:) flag ((:) value rest) ->
+      if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --gc-prefix --timeout --jobs --pgo-generate --pgo-target --pgo-use")
+      then options (J.set (O.drop 2 flag) (J.str value) config) rest
+      else if Scheduler.strategyFlag flag then do {
+        updated <- strategyOption config flag value;
+        options updated rest
+      } else ioReturn ((,) config args);
+    _ -> ioReturn ((,) config args)
+  };
+  strategyOption config flag value = do {
+    let { key = O.drop 2 flag; choices = case flag of {
+      "--crate-layout" -> ["single", "multi"];
+      "--schedule" -> ["split", "fused"];
+      _ -> ["ir", "native"]
+    } };
+    O.require (S.elem eqString value choices) ("invalid " ++ flag ++ ": " ++ value);
+    O.require (S.not (J.has key config)) ("duplicate " ++ flag);
+    ioReturn (J.set key (J.str value) config)
+  };
+  buildOptions config reversed args = case args of {
+    [] -> ioReturn ((,) config ((:) "build" (S.reverse reversed)));
+    (:) "--target" ((:) name rest) -> buildOptions config ((:) name ((:) "--target" reversed)) rest;
+    (:) flag ((:) value rest) -> if Scheduler.strategyFlag flag then do {
+      updated <- strategyOption config flag value;
+      buildOptions updated reversed rest
+    } else O.fatal usage;
+    _ -> O.fatal usage
+  };
+  -- A saved plan can be executed from another working directory. Explicit
+  -- relative input paths retain their meaning; bare tool names stay on PATH.
+  planPaths cwd config = J.object (S.map (\row -> case row of {
+    (,) key (J.String value) -> let {
+      path = S.elem eqString key ["build-dir", "cache-dir", "runtime", "gc-prefix", "pgo-use"];
+      tool = S.elem eqString key ["clang", "pkg-config", "compiler"] &&
+        S.length (O.split 47 (O.normalize value)) > 1
+    } in if (path || tool) && S.not (eqString value "") then (,) key (J.str (O.join cwd value)) else row;
+    _ -> row
+  }) (J.items config));
+  renderPlan graph snapshot config dir value =
+    J.render (J.set "build_plan" (Scheduler.resolvedPlan graph snapshot config (Scheduler.resolverCache dir config)) value);
   selections :: [] String -> [] String -> IO ([] String);
   selections acc args =
     let {
@@ -373,8 +406,14 @@ module Package.Command where {
                 ((:) ((,) "clang" (J.str clang)) ((:) ((,) "gc-prefix" (J.str gc)) []))))
           args;
       case boundValueShared27 of {
-        (,) config command ->
+        (,) parsed command ->
           do {
+            config <- if Scheduler.hasStrategy parsed || case command of { ["plan"] -> True; _ -> False }
+              then do { cwd <- canonicalPath "."; ioReturn (planPaths cwd parsed) }
+              else ioReturn parsed;
+            O.require (S.not (Scheduler.hasStrategy config) || case command of {
+              (:) action _ -> S.elem eqString action ["build", "plan"]; [] -> False
+            }) "crate strategies apply to build and plan";
             let {
               matchValueShared14 = command
             } in
@@ -447,7 +486,7 @@ module Package.Command where {
                                        graph <-
                                          M.loadWith path
                                            (J.set "cache-dir"
-                                              (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                              (Scheduler.resolverCache dir config)
                                               config);
                                        snapshot <- M.snapshot graph;
                                        let {
@@ -457,18 +496,14 @@ module Package.Command where {
                                          lockPath = (M.packageRoot p ++ "/mlf.lock")
                                        };
                                        if J.getBool "locked" False config
-                                       then do {
-                                              saved <- J.read lockPath;
-                                              O.require (J.equal saved snapshot)
-                                                "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                            }
+                                       then checkDependencyLock lockPath snapshot
                                        else ioReturn ();
                                        if eqString action "plan"
                                        then do {
                                               O.require (S.null rest) usage;
                                               crates <- M.cratePlan graph;
                                               putStrLn
-                                                (J.render
+                                                (renderPlan graph snapshot config dir
                                                    (J.set "crates" crates
                                                       (J.set "modules"
                                                          (J.stringArray
@@ -488,8 +523,7 @@ module Package.Command where {
                                        else if eqString action "lock"
                                             then do {
                                                    O.require (S.null rest) usage;
-                                                   J.write lockPath snapshot;
-                                                   putStrLn lockPath
+                                                   writeDependencyLock lockPath snapshot
                                                  }
                                             else if eqString action "release"
                                                  then case rest of {
@@ -549,7 +583,7 @@ module Package.Command where {
                                                             compilerSettings;
                                                         b <- B.create graph settings dir;
                                                         built <-
-                                                          Scheduler.execute b
+                                                          Scheduler.execute b (eqString action "build")
                                                             (eqString action "build" &&
                                                              S.null names)
                                                             (buildRequests p action names);
@@ -658,7 +692,7 @@ module Package.Command where {
                                    graph <-
                                      M.loadWith path
                                        (J.set "cache-dir"
-                                          (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                          (Scheduler.resolverCache dir config)
                                           config);
                                    snapshot <- M.snapshot graph;
                                    let {
@@ -668,18 +702,14 @@ module Package.Command where {
                                      lockPath = (M.packageRoot p ++ "/mlf.lock")
                                    };
                                    if J.getBool "locked" False config
-                                   then do {
-                                          saved <- J.read lockPath;
-                                          O.require (J.equal saved snapshot)
-                                            "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                        }
+                                   then checkDependencyLock lockPath snapshot
                                    else ioReturn ();
                                    if eqString action "plan"
                                    then do {
                                           O.require (S.null rest) usage;
                                           crates <- M.cratePlan graph;
                                           putStrLn
-                                            (J.render
+                                            (renderPlan graph snapshot config dir
                                                (J.set "crates" crates
                                                   (J.set "modules"
                                                      (J.stringArray
@@ -699,8 +729,7 @@ module Package.Command where {
                                    else if eqString action "lock"
                                         then do {
                                                O.require (S.null rest) usage;
-                                               J.write lockPath snapshot;
-                                               putStrLn lockPath
+                                               writeDependencyLock lockPath snapshot
                                              }
                                         else if eqString action "release"
                                              then case rest of {
@@ -758,7 +787,7 @@ module Package.Command where {
                                                         compilerSettings;
                                                     b <- B.create graph settings dir;
                                                     built <-
-                                                      Scheduler.execute b
+                                                      Scheduler.execute b (eqString action "build")
                                                         (eqString action "build" && S.null names)
                                                         (buildRequests p action names);
                                                     if eqString action "test"
@@ -863,7 +892,7 @@ module Package.Command where {
                                graph <-
                                  M.loadWith path
                                    (J.set "cache-dir"
-                                      (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                      (Scheduler.resolverCache dir config)
                                       config);
                                snapshot <- M.snapshot graph;
                                let {
@@ -873,18 +902,14 @@ module Package.Command where {
                                  lockPath = (M.packageRoot p ++ "/mlf.lock")
                                };
                                if J.getBool "locked" False config
-                               then do {
-                                      saved <- J.read lockPath;
-                                      O.require (J.equal saved snapshot)
-                                        "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                    }
+                               then checkDependencyLock lockPath snapshot
                                else ioReturn ();
                                if eqString action "plan"
                                then do {
                                       O.require (S.null rest) usage;
                                       crates <- M.cratePlan graph;
                                       putStrLn
-                                        (J.render
+                                        (renderPlan graph snapshot config dir
                                            (J.set "crates" crates
                                               (J.set "modules"
                                                  (J.stringArray
@@ -904,8 +929,7 @@ module Package.Command where {
                                else if eqString action "lock"
                                     then do {
                                            O.require (S.null rest) usage;
-                                           J.write lockPath snapshot;
-                                           putStrLn lockPath
+                                           writeDependencyLock lockPath snapshot
                                          }
                                     else if eqString action "release"
                                          then case rest of {
@@ -960,7 +984,7 @@ module Package.Command where {
                                                   configureGC (M.packageRoot p) compilerSettings;
                                                 b <- B.create graph settings dir;
                                                 built <-
-                                                  Scheduler.execute b
+                                                  Scheduler.execute b (eqString action "build")
                                                     (eqString action "build" && S.null names)
                                                     (buildRequests p action names);
                                                 if eqString action "test"
@@ -1060,7 +1084,7 @@ module Package.Command where {
                            graph <-
                              M.loadWith path
                                (J.set "cache-dir"
-                                  (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                  (Scheduler.resolverCache dir config)
                                   config);
                            snapshot <- M.snapshot graph;
                            let {
@@ -1070,18 +1094,14 @@ module Package.Command where {
                              lockPath = (M.packageRoot p ++ "/mlf.lock")
                            };
                            if J.getBool "locked" False config
-                           then do {
-                                  saved <- J.read lockPath;
-                                  O.require (J.equal saved snapshot)
-                                    "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                }
+                           then checkDependencyLock lockPath snapshot
                            else ioReturn ();
                            if eqString action "plan"
                            then do {
                                   O.require (S.null rest) usage;
                                   crates <- M.cratePlan graph;
                                   putStrLn
-                                    (J.render
+                                    (renderPlan graph snapshot config dir
                                        (J.set "crates" crates
                                           (J.set "modules"
                                              (J.stringArray (S.map M.moduleName (M.modules graph)))
@@ -1099,8 +1119,7 @@ module Package.Command where {
                            else if eqString action "lock"
                                 then do {
                                        O.require (S.null rest) usage;
-                                       J.write lockPath snapshot;
-                                       putStrLn lockPath
+                                       writeDependencyLock lockPath snapshot
                                      }
                                 else if eqString action "release"
                                      then case rest of {
@@ -1150,7 +1169,7 @@ module Package.Command where {
                                               configureGC (M.packageRoot p) compilerSettings;
                                             b <- B.create graph settings dir;
                                             built <-
-                                              Scheduler.execute b
+                                              Scheduler.execute b (eqString action "build")
                                                 (eqString action "build" && S.null names)
                                                 (buildRequests p action names);
                                             if eqString action "test"
@@ -1255,7 +1274,7 @@ module Package.Command where {
                                 graph <-
                                   M.loadWith path
                                     (J.set "cache-dir"
-                                       (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                       (Scheduler.resolverCache dir config)
                                        config);
                                 snapshot <- M.snapshot graph;
                                 let {
@@ -1265,18 +1284,14 @@ module Package.Command where {
                                   lockPath = (M.packageRoot p ++ "/mlf.lock")
                                 };
                                 if J.getBool "locked" False config
-                                then do {
-                                       saved <- J.read lockPath;
-                                       O.require (J.equal saved snapshot)
-                                         "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                     }
+                                then checkDependencyLock lockPath snapshot
                                 else ioReturn ();
                                 if eqString action "plan"
                                 then do {
                                        O.require (S.null rest) usage;
                                        crates <- M.cratePlan graph;
                                        putStrLn
-                                         (J.render
+                                         (renderPlan graph snapshot config dir
                                             (J.set "crates" crates
                                                (J.set "modules"
                                                   (J.stringArray
@@ -1296,8 +1311,7 @@ module Package.Command where {
                                 else if eqString action "lock"
                                      then do {
                                             O.require (S.null rest) usage;
-                                            J.write lockPath snapshot;
-                                            putStrLn lockPath
+                                            writeDependencyLock lockPath snapshot
                                           }
                                      else if eqString action "release"
                                           then case rest of {
@@ -1352,7 +1366,7 @@ module Package.Command where {
                                                    configureGC (M.packageRoot p) compilerSettings;
                                                  b <- B.create graph settings dir;
                                                  built <-
-                                                   Scheduler.execute b
+                                                   Scheduler.execute b (eqString action "build")
                                                      (eqString action "build" && S.null names)
                                                      (buildRequests p action names);
                                                  if eqString action "test"
@@ -1481,8 +1495,7 @@ module Package.Command where {
                                              graph <-
                                                M.loadWith path
                                                  (J.set "cache-dir"
-                                                    (J.getOr "cache-dir" (J.str (dir ++ "/cache"))
-                                                       config)
+                                                    (Scheduler.resolverCache dir config)
                                                     config);
                                              snapshot <- M.snapshot graph;
                                              let {
@@ -1492,18 +1505,14 @@ module Package.Command where {
                                                lockPath = (M.packageRoot p ++ "/mlf.lock")
                                              };
                                              if J.getBool "locked" False config
-                                             then do {
-                                                    saved <- J.read lockPath;
-                                                    O.require (J.equal saved snapshot)
-                                                      "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                                  }
+                                             then checkDependencyLock lockPath snapshot
                                              else ioReturn ();
                                              if eqString action "plan"
                                              then do {
                                                     O.require (S.null rest) usage;
                                                     crates <- M.cratePlan graph;
                                                     putStrLn
-                                                      (J.render
+                                                      (renderPlan graph snapshot config dir
                                                          (J.set "crates" crates
                                                             (J.set "modules"
                                                                (J.stringArray
@@ -1524,8 +1533,7 @@ module Package.Command where {
                                              else if eqString action "lock"
                                                   then do {
                                                          O.require (S.null rest) usage;
-                                                         J.write lockPath snapshot;
-                                                         putStrLn lockPath
+                                                         writeDependencyLock lockPath snapshot
                                                        }
                                                   else if eqString action "release"
                                                        then case rest of {
@@ -1588,7 +1596,7 @@ module Package.Command where {
                                                                   compilerSettings;
                                                               b <- B.create graph settings dir;
                                                               built <-
-                                                                Scheduler.execute b
+                                                                Scheduler.execute b (eqString action "build")
                                                                   (eqString action "build" &&
                                                                    S.null names)
                                                                   (buildRequests p action names);
@@ -1707,8 +1715,7 @@ module Package.Command where {
                                          graph <-
                                            M.loadWith path
                                              (J.set "cache-dir"
-                                                (J.getOr "cache-dir" (J.str (dir ++ "/cache"))
-                                                   config)
+                                                (Scheduler.resolverCache dir config)
                                                 config);
                                          snapshot <- M.snapshot graph;
                                          let {
@@ -1718,18 +1725,14 @@ module Package.Command where {
                                            lockPath = (M.packageRoot p ++ "/mlf.lock")
                                          };
                                          if J.getBool "locked" False config
-                                         then do {
-                                                saved <- J.read lockPath;
-                                                O.require (J.equal saved snapshot)
-                                                  "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                              }
+                                         then checkDependencyLock lockPath snapshot
                                          else ioReturn ();
                                          if eqString action "plan"
                                          then do {
                                                 O.require (S.null rest) usage;
                                                 crates <- M.cratePlan graph;
                                                 putStrLn
-                                                  (J.render
+                                                  (renderPlan graph snapshot config dir
                                                      (J.set "crates" crates
                                                         (J.set "modules"
                                                            (J.stringArray
@@ -1750,8 +1753,7 @@ module Package.Command where {
                                          else if eqString action "lock"
                                               then do {
                                                      O.require (S.null rest) usage;
-                                                     J.write lockPath snapshot;
-                                                     putStrLn lockPath
+                                                     writeDependencyLock lockPath snapshot
                                                    }
                                               else if eqString action "release"
                                                    then case rest of {
@@ -1811,7 +1813,7 @@ module Package.Command where {
                                                               compilerSettings;
                                                           b <- B.create graph settings dir;
                                                           built <-
-                                                            Scheduler.execute b
+                                                            Scheduler.execute b (eqString action "build")
                                                               (eqString action "build" &&
                                                                S.null names)
                                                               (buildRequests p action names);
@@ -1923,7 +1925,7 @@ module Package.Command where {
                                      graph <-
                                        M.loadWith path
                                          (J.set "cache-dir"
-                                            (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                            (Scheduler.resolverCache dir config)
                                             config);
                                      snapshot <- M.snapshot graph;
                                      let {
@@ -1933,18 +1935,14 @@ module Package.Command where {
                                        lockPath = (M.packageRoot p ++ "/mlf.lock")
                                      };
                                      if J.getBool "locked" False config
-                                     then do {
-                                            saved <- J.read lockPath;
-                                            O.require (J.equal saved snapshot)
-                                              "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                          }
+                                     then checkDependencyLock lockPath snapshot
                                      else ioReturn ();
                                      if eqString action "plan"
                                      then do {
                                             O.require (S.null rest) usage;
                                             crates <- M.cratePlan graph;
                                             putStrLn
-                                              (J.render
+                                              (renderPlan graph snapshot config dir
                                                  (J.set "crates" crates
                                                     (J.set "modules"
                                                        (J.stringArray
@@ -1964,8 +1962,7 @@ module Package.Command where {
                                      else if eqString action "lock"
                                           then do {
                                                  O.require (S.null rest) usage;
-                                                 J.write lockPath snapshot;
-                                                 putStrLn lockPath
+                                                 writeDependencyLock lockPath snapshot
                                                }
                                           else if eqString action "release"
                                                then case rest of {
@@ -2024,7 +2021,7 @@ module Package.Command where {
                                                           compilerSettings;
                                                       b <- B.create graph settings dir;
                                                       built <-
-                                                        Scheduler.execute b
+                                                        Scheduler.execute b (eqString action "build")
                                                           (eqString action "build" && S.null names)
                                                           (buildRequests p action names);
                                                       if eqString action "test"
@@ -2130,7 +2127,7 @@ module Package.Command where {
                                  graph <-
                                    M.loadWith path
                                      (J.set "cache-dir"
-                                        (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                        (Scheduler.resolverCache dir config)
                                         config);
                                  snapshot <- M.snapshot graph;
                                  let {
@@ -2140,18 +2137,14 @@ module Package.Command where {
                                    lockPath = (M.packageRoot p ++ "/mlf.lock")
                                  };
                                  if J.getBool "locked" False config
-                                 then do {
-                                        saved <- J.read lockPath;
-                                        O.require (J.equal saved snapshot)
-                                          "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                      }
+                                 then checkDependencyLock lockPath snapshot
                                  else ioReturn ();
                                  if eqString action "plan"
                                  then do {
                                         O.require (S.null rest) usage;
                                         crates <- M.cratePlan graph;
                                         putStrLn
-                                          (J.render
+                                          (renderPlan graph snapshot config dir
                                              (J.set "crates" crates
                                                 (J.set "modules"
                                                    (J.stringArray
@@ -2171,8 +2164,7 @@ module Package.Command where {
                                  else if eqString action "lock"
                                       then do {
                                              O.require (S.null rest) usage;
-                                             J.write lockPath snapshot;
-                                             putStrLn lockPath
+                                             writeDependencyLock lockPath snapshot
                                            }
                                       else if eqString action "release"
                                            then case rest of {
@@ -2228,7 +2220,7 @@ module Package.Command where {
                                                     configureGC (M.packageRoot p) compilerSettings;
                                                   b <- B.create graph settings dir;
                                                   built <-
-                                                    Scheduler.execute b
+                                                    Scheduler.execute b (eqString action "build")
                                                       (eqString action "build" && S.null names)
                                                       (buildRequests p action names);
                                                   if eqString action "test"

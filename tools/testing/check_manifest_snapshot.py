@@ -3,7 +3,7 @@
 
 Mirrors Package.Manifest.sourceFiles/snapshot for local source dependencies only.
 Rejects unsupported remote/released dependencies instead of inventing identities.
---write updates root mlf.lock; normal use verifies it without modifying files.
+--write removes the obsolete local lock; normal use audits without modifying files.
 """
 from __future__ import annotations
 import argparse
@@ -251,22 +251,21 @@ def main():
     result = snapshot(args.manifest.resolve())
     encoded = json.dumps(result, sort_keys=True, separators=(',', ':'), ensure_ascii=False)+'\n'
     destination = args.manifest.resolve().parent / 'mlf.lock'
+    # This auditor accepts local source graphs only. Their full snapshot
+    # remains build evidence, while their remote dependency set is empty.
     if args.write:
-        destination.write_text(encoded)
-    elif not args.graph_only:
-        # Package.Command reads the lock as JSON and compares its snapshot.
-        # Whitespace/key order are not source-graph changes. Keep duplicate keys
-        # invalid and compare canonical JSON (not Python bool/int equality).
-        # snapshot_sha256 below remains the canonical snapshot digest, not the
-        # digest of the possibly formatted lock file.
-        saved = json.dumps(read(destination), sort_keys=True, separators=(',', ':'),
-                           ensure_ascii=False, allow_nan=False) + '\n'
-        if saved != encoded:
-            raise ValueError('lock differs from actual local manifest/source graph')
+        destination.unlink(missing_ok=True)
+    elif not args.graph_only and destination.exists():
+        saved = read(destination)
+        version = saved.get('format')
+        rows = saved.get('packages')
+        if (type(version) is not int or version not in (1, 2) or not isinstance(rows, list)
+                or (rows if version == 2 else any('source' in row for row in rows))):
+            raise ValueError('lock differs from local-only dependency graph')
     print(json.dumps({'static_only':True, 'packages':len(result['packages']),
                       'source_hashes':sum(len(p['sources']) for p in result['packages']),
                       'snapshot_sha256':hashlib.sha256(encoded.encode()).hexdigest(),
-                      'lock_written':args.write, 'native_plan_verified':False},sort_keys=True))
+                      'lock_written':False, 'native_plan_verified':False},sort_keys=True))
 
 if __name__ == '__main__':
     main()
