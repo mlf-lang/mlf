@@ -118,6 +118,11 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
                              f'in Job apply;\n')
             terms.append(f'(runJob (make{i} x) {i})')
         expression = balanced(terms, lambda a, b: f'(addInt {a} {b})') if terms else 'x'
+    elif family == 'overlapping_string_rows':
+        rows = ''.join(f'["emit", "mode{i}"] -> {i + 1}; ' for i in range(n))
+        declarations = ('dispatch :: [] String -> Int;\n'
+                        f'dispatch args = case args of {{ {rows}_ -> 0 }};\n')
+        expression = 'dispatch ["emit", concatString "mode" (showInt x)]'
     elif family == 'module_string_literals' and n:
         common = ['coerce', 'Prelude', 'Bool', 'Dict_' + 'x' * 64]
         def select(start, stop):
@@ -1300,6 +1305,8 @@ def expected(family, n, x):
         return -11 if x == 0 else (x + 2) * (x + 1) + 2 * x - 1
     if family == 'quotient_let_chain':
         return x + 1
+    if family == 'overlapping_string_rows':
+        return x + 1 if 0 <= x < n else 0
     if family == 'wide_equation_rows':
         return x if x < 0 else x + n - 1
     if family == 'shared_callback_let_chain':
