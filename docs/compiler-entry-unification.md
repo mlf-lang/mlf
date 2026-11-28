@@ -47,10 +47,15 @@ emlf build --plan plan.json --target app --crate-layout multi --schedule fused -
 For a saved plan without strategy options, `emlf build` defaults to multi-crate,
 fused, whole-program IR compilation. Explicit CLI options override the saved options.
 Change one option at a time on the same target when comparing strategies.
+For a plan with no strategy overrides, `emlf build --plan` uses
+`multi/fused/ir`. The ordinary package build defaults to `multi/split` and
+uses native library objects when the toolchain and selected profile support them.
 `--build-dir DIR` selects a fresh working directory, `--cache-dir DIR` selects
-the persistent cache, and `--build-report FILE` records the selected strategies
+the compiled artifact cache, and `--build-report FILE` records the selected strategies
 and build result. The default report is `build-report.json` in the work directory.
-Precompiled release dependencies retain their package identity.
+The plan records the resolver cache used by `mlfpkg`. Builds verify pinned
+GitHub releases offline from that cache, including when `--cache-dir` selects
+a fresh directory for compilation.
 
 ## Root and inference boundaries
 

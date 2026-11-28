@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -137,10 +138,45 @@ def check_rejections(compiler, plans, output):
             'rejected graph left a stale successful report or replaced its previous executable')
     # The frozen plan names inputs whose digest must still match at execution.
     edited = external / 'library' / 'Numbers.emlf'
-    edited.write_text(edited.read_text().replace('40', '50'))
-    run([compiler, 'build', '--plan', plans['multi'], '--target', 'hello', '-o', preserved],
-        output, success=False)
+    prior_source = edited.read_bytes()
+    try:
+        edited.write_bytes(prior_source.replace(b'40', b'50'))
+        run([compiler, 'build', '--plan', plans['multi'], '--target', 'hello', '-o', preserved],
+            output, success=False)
+    finally:
+        edited.write_bytes(prior_source)
     require(preserved.read_bytes() == b'previous successful output', 'stale plan replaced the old executable')
+
+
+def check_offline_release(compiler, manager, plans, output):
+    case = output / 'offline-release'
+    case.mkdir()
+    sources = plans['multi'].parent
+    release, asset = case / 'release', case / 'numbers.mlfr'
+    run([manager, '--offline', '--compiler', compiler, '--manifest', sources / 'library/mlf-package.json',
+         '--build-dir', case / 'producer', 'release', release], case)
+    run([manager, 'pack', release, asset], case)
+    pins = {'sha256': hashlib.sha256((release / 'release.json').read_bytes()).hexdigest(),
+            'asset_sha256': hashlib.sha256(asset.read_bytes()).hexdigest(),
+            'github': {'repository': 'fixture/numbers', 'tag': 'v1', 'asset': 'numbers.mlfr'}}
+    root = manifest(case / 'consumer', 'consumer', dependencies={'numbers-lib': pins},
+                    executables={'hello': {'main': 'Main.emlf'}})
+    shutil.copyfile(sources / 'package/Main.emlf', root.parent / 'Main.emlf')
+    resolver = case / 'planner/cache'
+    bundle = resolver / '.downloads' / pins['asset_sha256']
+    bundle.mkdir(parents=True)
+    shutil.copyfile(asset, bundle / 'package.mlfr')
+    args = [manager, '--offline', '--manifest', root, '--build-dir', case / 'planner']
+    run([*args, 'lock'], case)
+    plan = case / 'release-plan.json'
+    plan.write_bytes(run([*args, '--locked', 'plan'], case).stdout)
+    require(json.loads(plan.read_bytes())['build_plan']['resolver-cache'] == str(resolver),
+            'plan did not record the effective resolver cache from --build-dir')
+    new_cache, program = case / 'compiler-cache', case / 'hello'
+    run([compiler, 'build', '--plan', plan, '--target', 'hello', '--cache-dir', new_cache,
+         '--build-dir', case / 'execution', '-o', program], case)
+    require(run([program], case).stdout == b'42\n', 'offline release output')
+    require(not (new_cache / '.downloads').exists(), 'compiler re-resolved the release in its output cache')
 
 
 def check_retired_options(compiler, plans, output):
@@ -193,6 +229,7 @@ def exercise(manager, compiler, output):
         plans[layout] = prepare(manager, work, layout == 'multi')
     for identity, (layout, schedule, link) in zip(ids, combinations):
         check_case(identity, compile_case, compiler, plans[layout], layout, schedule, link)
+    check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output)
     check_case(negative, check_rejections, compiler, plans, output)
     check_case(retired, check_retired_options, compiler, plans, output)
 

@@ -247,8 +247,12 @@ module MLF.PlanBuild (run) where {
     manifest <- case owners of {
       [owner] -> ioReturn (J.getText "path" "" owner); _ -> O.fatal "invalid package graph root"
     };
+    -- A frozen GitHub dependency stays in the resolver's authenticated download
+    -- cache even when this invocation selects a different compilation cache.
+    let { resolver = J.getText "resolver-cache" (J.getText "cache-dir"
+            (O.parent manifest ++ "/.mlf-build/cache") settings) plan };
     graph <- M.loadWith manifest (J.set "offline" (J.Boolean True)
-      (J.set "cache-dir" (J.str (option "cache-dir" (O.parent manifest ++ "/.mlf-build/cache"))) settings));
+      (J.set "cache-dir" (J.str resolver) settings));
     O.require (J.equal savedGraph (Scheduler.graphJson graph)) "build plan package graph differs from manifests";
     let { pkg = M.rootPackage graph; targets = J.getObject "executables" (M.packageData pkg) };
     name <- if J.has "--target" args then ioReturn (J.getText "--target" "" args)

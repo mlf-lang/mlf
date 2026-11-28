@@ -52,14 +52,14 @@ module Package.Command where {
   -- relative input paths retain their meaning; bare tool names stay on PATH.
   planPaths cwd config = J.object (S.map (\row -> case row of {
     (,) key (J.String value) -> let {
-      path = S.elem eqString key ["cache-dir", "runtime", "gc-prefix", "pgo-use"];
+      path = S.elem eqString key ["build-dir", "cache-dir", "runtime", "gc-prefix", "pgo-use"];
       tool = S.elem eqString key ["clang", "pkg-config", "compiler"] &&
         S.length (O.split 47 (O.normalize value)) > 1
     } in if (path || tool) && S.not (eqString value "") then (,) key (J.str (O.join cwd value)) else row;
     _ -> row
   }) (J.items config));
-  renderPlan graph snapshot config value =
-    J.render (J.set "build_plan" (Scheduler.resolvedPlan graph snapshot config) value);
+  renderPlan graph snapshot config dir value =
+    J.render (J.set "build_plan" (Scheduler.resolvedPlan graph snapshot config (Scheduler.resolverCache dir config)) value);
   selections :: [] String -> [] String -> IO ([] String);
   selections acc args =
     let {
@@ -461,7 +461,7 @@ module Package.Command where {
                                        graph <-
                                          M.loadWith path
                                            (J.set "cache-dir"
-                                              (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                              (Scheduler.resolverCache dir config)
                                               config);
                                        snapshot <- M.snapshot graph;
                                        let {
@@ -482,7 +482,7 @@ module Package.Command where {
                                               O.require (S.null rest) usage;
                                               crates <- M.cratePlan graph;
                                               putStrLn
-                                                (renderPlan graph snapshot config
+                                                (renderPlan graph snapshot config dir
                                                    (J.set "crates" crates
                                                       (J.set "modules"
                                                          (J.stringArray
@@ -672,7 +672,7 @@ module Package.Command where {
                                    graph <-
                                      M.loadWith path
                                        (J.set "cache-dir"
-                                          (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                          (Scheduler.resolverCache dir config)
                                           config);
                                    snapshot <- M.snapshot graph;
                                    let {
@@ -693,7 +693,7 @@ module Package.Command where {
                                           O.require (S.null rest) usage;
                                           crates <- M.cratePlan graph;
                                           putStrLn
-                                            (renderPlan graph snapshot config
+                                            (renderPlan graph snapshot config dir
                                                (J.set "crates" crates
                                                   (J.set "modules"
                                                      (J.stringArray
@@ -877,7 +877,7 @@ module Package.Command where {
                                graph <-
                                  M.loadWith path
                                    (J.set "cache-dir"
-                                      (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                      (Scheduler.resolverCache dir config)
                                       config);
                                snapshot <- M.snapshot graph;
                                let {
@@ -898,7 +898,7 @@ module Package.Command where {
                                       O.require (S.null rest) usage;
                                       crates <- M.cratePlan graph;
                                       putStrLn
-                                        (renderPlan graph snapshot config
+                                        (renderPlan graph snapshot config dir
                                            (J.set "crates" crates
                                               (J.set "modules"
                                                  (J.stringArray
@@ -1074,7 +1074,7 @@ module Package.Command where {
                            graph <-
                              M.loadWith path
                                (J.set "cache-dir"
-                                  (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                  (Scheduler.resolverCache dir config)
                                   config);
                            snapshot <- M.snapshot graph;
                            let {
@@ -1095,7 +1095,7 @@ module Package.Command where {
                                   O.require (S.null rest) usage;
                                   crates <- M.cratePlan graph;
                                   putStrLn
-                                    (renderPlan graph snapshot config
+                                    (renderPlan graph snapshot config dir
                                        (J.set "crates" crates
                                           (J.set "modules"
                                              (J.stringArray (S.map M.moduleName (M.modules graph)))
@@ -1269,7 +1269,7 @@ module Package.Command where {
                                 graph <-
                                   M.loadWith path
                                     (J.set "cache-dir"
-                                       (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                       (Scheduler.resolverCache dir config)
                                        config);
                                 snapshot <- M.snapshot graph;
                                 let {
@@ -1290,7 +1290,7 @@ module Package.Command where {
                                        O.require (S.null rest) usage;
                                        crates <- M.cratePlan graph;
                                        putStrLn
-                                         (renderPlan graph snapshot config
+                                         (renderPlan graph snapshot config dir
                                             (J.set "crates" crates
                                                (J.set "modules"
                                                   (J.stringArray
@@ -1495,8 +1495,7 @@ module Package.Command where {
                                              graph <-
                                                M.loadWith path
                                                  (J.set "cache-dir"
-                                                    (J.getOr "cache-dir" (J.str (dir ++ "/cache"))
-                                                       config)
+                                                    (Scheduler.resolverCache dir config)
                                                     config);
                                              snapshot <- M.snapshot graph;
                                              let {
@@ -1517,7 +1516,7 @@ module Package.Command where {
                                                     O.require (S.null rest) usage;
                                                     crates <- M.cratePlan graph;
                                                     putStrLn
-                                                      (renderPlan graph snapshot config
+                                                      (renderPlan graph snapshot config dir
                                                          (J.set "crates" crates
                                                             (J.set "modules"
                                                                (J.stringArray
@@ -1721,8 +1720,7 @@ module Package.Command where {
                                          graph <-
                                            M.loadWith path
                                              (J.set "cache-dir"
-                                                (J.getOr "cache-dir" (J.str (dir ++ "/cache"))
-                                                   config)
+                                                (Scheduler.resolverCache dir config)
                                                 config);
                                          snapshot <- M.snapshot graph;
                                          let {
@@ -1743,7 +1741,7 @@ module Package.Command where {
                                                 O.require (S.null rest) usage;
                                                 crates <- M.cratePlan graph;
                                                 putStrLn
-                                                  (renderPlan graph snapshot config
+                                                  (renderPlan graph snapshot config dir
                                                      (J.set "crates" crates
                                                         (J.set "modules"
                                                            (J.stringArray
@@ -1937,7 +1935,7 @@ module Package.Command where {
                                      graph <-
                                        M.loadWith path
                                          (J.set "cache-dir"
-                                            (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                            (Scheduler.resolverCache dir config)
                                             config);
                                      snapshot <- M.snapshot graph;
                                      let {
@@ -1958,7 +1956,7 @@ module Package.Command where {
                                             O.require (S.null rest) usage;
                                             crates <- M.cratePlan graph;
                                             putStrLn
-                                              (renderPlan graph snapshot config
+                                              (renderPlan graph snapshot config dir
                                                  (J.set "crates" crates
                                                     (J.set "modules"
                                                        (J.stringArray
@@ -2144,7 +2142,7 @@ module Package.Command where {
                                  graph <-
                                    M.loadWith path
                                      (J.set "cache-dir"
-                                        (J.getOr "cache-dir" (J.str (dir ++ "/cache")) config)
+                                        (Scheduler.resolverCache dir config)
                                         config);
                                  snapshot <- M.snapshot graph;
                                  let {
@@ -2165,7 +2163,7 @@ module Package.Command where {
                                         O.require (S.null rest) usage;
                                         crates <- M.cratePlan graph;
                                         putStrLn
-                                          (renderPlan graph snapshot config
+                                          (renderPlan graph snapshot config dir
                                              (J.set "crates" crates
                                                 (J.set "modules"
                                                    (J.stringArray

@@ -45,13 +45,15 @@ module Package.Scheduler where {
     } in
     M.buildPackageGraph (J.getText "root" "" value) ps
       (S.map moduleFrom (J.values (J.get "modules" value)));
+  strategyKeys :: [] String;
   strategyKeys = ["crate-layout", "schedule", "link-mode"];
   strategyFlag flag = S.elem eqString flag ["--crate-layout", "--schedule", "--link-mode"];
   hasStrategy config = S.any (\key -> J.has key config) strategyKeys;
   -- Keep only options which select compilation inputs or strategy. A consumer
   -- chooses its own private work directory and publication destination.
-  resolvedPlan graph snapshot config = J.object [
-    (,) "format" (J.str "mlf-build-plan-v1"), (,) "graph" (graphJson graph),
+  resolverCache dir config = J.getOr "cache-dir" (J.str (dir ++ "/cache")) config;
+  resolvedPlan graph snapshot config sourceCache = J.object [
+    (,) "format" (J.str "mlf-build-plan-v1"), (,) "resolver-cache" sourceCache, (,) "graph" (graphJson graph),
     (,) "snapshot" snapshot, (,) "options" (J.object
       (S.filter (\row -> S.not (eqString (S.fst row) "compiler" && J.equal (S.snd row) (J.str "")) &&
         S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang pkg-config runtime gc-prefix timeout pgo-generate pgo-target pgo-use offline locked")))
@@ -79,7 +81,7 @@ module Package.Scheduler where {
           settings = J.set "compiler" (J.str (path "compiler")) (J.set "clang" (J.str (path "clang"))
             (J.set "pkg-config" (J.str (path "pkg-config"))
             (J.set "runtime" (J.get "runtime-path" (B.tools b)) config))) };
-    J.write plan (resolvedPlan (B.graph b) (B.initial b) settings);
+    J.write plan (resolvedPlan (B.graph b) (B.initial b) settings (J.str (B.cacheDirectory b)));
     ignored <- B.capture b work (S.append [B.compiler b, "build", "--plan", plan, "--target", name,
       "--build-dir", work ++ "/compiler", "--cache-dir", B.cacheDirectory b,
       "--build-report", resultPath, "-o", output] (strategyArguments strategy)) "" "";

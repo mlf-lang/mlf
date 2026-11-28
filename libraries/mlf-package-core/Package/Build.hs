@@ -2361,6 +2361,7 @@ module Package.Build where {
   commitPublicationFiles :: String ->
                             String -> (String -> String -> IO Int) -> [] J.Json -> IO Bool;
   commitPublicationFiles buildDirectory = commitPublicationFilesAt (buildDirectory ++ "/bin");
+  commitPublicationFilesAt :: String -> String -> (String -> String -> IO Int) -> [] J.Json -> IO Bool;
   commitPublicationFilesAt destinationDir transaction move entries =
     case entries of {
       [] ->
@@ -2383,6 +2384,7 @@ module Package.Build where {
   -- Cleanup failure does not turn a completed commit into a failed command.
   -- A committed journal can safely be cleaned by the next locked command.
   publishFilesUsing buildDirectory = publishFilesAt (publicationRoot buildDirectory) (buildDirectory ++ "/bin");
+  publishFilesAt :: String -> String -> (String -> String -> IO Int) -> [] J.Json -> IO Bool;
   publishFilesAt base destinationDir move files =
     if S.null files
     then ioReturn True
