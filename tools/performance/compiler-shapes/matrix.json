@@ -5,6 +5,7 @@
   "title": "GHC / MLF compiler shape classification benchmark",
   "purpose": "Compile identical generated shared-Haskell programs with GHC and with GHC-hosted MLF, from fresh targets to native executables. This classifies compiler behaviour by program shape; it is not the C/MLF Benchmarks Game comparison in tools/bench.",
   "families": {
+    "overlapping_string_rows": {"label": "Ordered string patterns with shared prefixes", "default": false, "work": "n list patterns compare two overloaded strings before falling through to the next row"},
     "module_string_literals": {"label": "Module string literal definitions", "default": false, "work": "a balanced runtime lookup selects among n short string constants with repeated ASCII names and distinct mixed Unicode text"},
     "mixed_unicode_literal": {"label": "ASCII run between Unicode scalars", "default": false, "work": "one typed literal has n sixteen-character ASCII blocks between two Unicode scalars and a runtime-selected scalar lookup"},
     "captured_parameter_uses": {"label": "Captured parameter used as an integer", "default": false, "work": "n inferred functions each capture an outer parameter in a local binding and use its value in integer addition"},

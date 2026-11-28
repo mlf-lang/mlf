@@ -37,12 +37,11 @@ class SnapshotControls(unittest.TestCase):
                 result = self.lock_cli(raw)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_cli_source_digest_change_refused(self):
+    def test_cli_legacy_local_digest_is_not_a_dependency_pin(self):
         value = self.save()
         value['packages'][0]['sources']['Main.emlf'] = '0' * 64
         result = self.lock_cli(json.dumps(value))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('lock differs', result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_cli_duplicate_lock_key_refused(self):
         value = self.save()

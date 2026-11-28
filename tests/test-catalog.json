@@ -3754,7 +3754,7 @@
           "checked release: conflicting source and bundled crate identities are rejected",
           "checked release: two releases share their transitive checked dependencies",
           "checked release: bundled transitive dependencies do not widen import visibility",
-          "checked release: locked builds reject changed release dependencies",
+          "checked release: local release dependencies use their manifest pins",
           "checked release: corrupt installed objects are repaired",
           "checked release: manifest digest pin is mandatory and checked",
           "checked release: incompatible compiler releases are rejected",

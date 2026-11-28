@@ -811,17 +811,34 @@ module Bootstrap.Surface where {
             fallbackResult <- matrix env values rest;
             case fallbackResult of {
               (,) fallback usedRest -> do {
-                matchedResult <- matrix env values
-                  ((:) (MatchRow (replace column ((:) wild []) patterns) body rowIndex)
-                    ((:) (MatchRow (replicate (length values) wild) fallback (-1)) []));
-                case matchedResult of {
-                  (,) matched usedMatch ->
-                    freshPure ((,)
-                      (choose (SApp (SApp equality (index values column))
-                                (SApp conversion (sourceStringExpression text)))
-                         matched fallback)
-                      (append (filter (\i -> i /= (-1)) usedMatch) usedRest))
-                }
+                let { check yes no = matrix env values
+                        ((:) (MatchRow (replace column ((:) wild []) patterns) yes rowIndex)
+                          ((:) (MatchRow (replicate (length values) wild) no (-1)) []));
+                      condition = SApp (SApp equality (index values column))
+                                (SApp conversion (sourceStringExpression text));
+                      used items = append (filter (\i -> i /= (-1)) items) usedRest;
+                      empty = SConstructor "[]";
+                      single = SApp (SApp (SConstructor ":") body) empty;
+                      remaining = replace column [wild] patterns;
+                      -- Synthetic rows already carry the cheap miss marker.
+                      direct = all isVariable remaining || case rest of {
+                        [MatchRow _ _ i] -> i < 0;
+                        _ -> False
+                      }
+                } in if direct then do {
+                    result <- check body fallback;
+                    case result of { (,) matched seen ->
+                      freshPure ((,) (choose condition matched fallback) (used seen)) }
+                  } else do {
+                    -- Match the rest of this row to a singleton (hit) or empty
+                    -- list (miss). Only the miss arm contains the later rows.
+                    name <- freshName "patternHit";
+                    result <- check single empty;
+                    case result of { (,) matched seen ->
+                      freshPure ((,) (SCase (choose condition matched empty)
+                        [SAlternative (SConstructorPattern "[]" []) fallback,
+                         SAlternative (SConstructorPattern ":" [Just name,Nothing]) (SVar name)]) (used seen)) }
+                  }
               }
             }
           } } in case index patterns column of {

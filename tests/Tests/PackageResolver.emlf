@@ -133,7 +133,9 @@ cases r =
   command r app ((:) "lock" []) true ""
   command r app ((:) "--locked" ((:) "plan" [])) true ""
   A.liftIO (writeFile (directory ++ "/locked/Source.emlf") "module Locked where\nvalue = 3\n")
-  command r app ((:) "--locked" ((:) "plan" [])) false "mlf.lock is stale")
+  command r app ((:) "--locked" ((:) "plan" [])) true ""
+  locked <- A.liftIO (fileExists (directory ++ "/locked/mlf.lock"))
+  A.assert (S.not locked) "local graph wrote a dependency lock")
  , check "test_unknown_and_duplicate_fields" (do
   app <- A.liftIO (make r "unknown" "Unknown" [] "")
   A.liftIO (modify app (J.set "dependecies" J.empty))

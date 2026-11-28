@@ -55,9 +55,11 @@ git diff --quiet HEAD --
 tools/release/shared-candidate.sh verify
 # Retained bytes and a separate receipt never broaden the ordinary unit claim.
 (cd "$run"; find . -type f ! -name artifacts.sha256 -print | LC_ALL=C sort | while IFS= read -r file; do sha256 "$file"; done) > "$run/artifacts.sha256"
+lock=null
+if [ -f mlf.lock ]; then lock=$(jq -Rn --arg digest "$(digest mlf.lock)" '$digest'); fi
 jq -n --arg source "$(git rev-parse HEAD)" --arg run "$(basename "$run")" \
   --arg artifacts "$(digest "$run/artifacts.sha256")" --arg binary "$binary_hash" \
-  --arg tree "$(git rev-parse HEAD^{tree})" --arg lock "$(digest mlf.lock)" \
+  --arg tree "$(git rev-parse HEAD^{tree})" --argjson lock "$lock" \
   --arg candidate "$(digest "$run/candidate-manifest.json")" --arg inputs "$(digest "$run/source.before.sha256")" \
   '{format:1,complete:true,scope:"supplemental-tuple-list",source:$source,run:$run,
     source_tree:$tree,lock_sha256:$lock,candidate_manifest_sha256:$candidate,source_inventory_sha256:$inputs,
