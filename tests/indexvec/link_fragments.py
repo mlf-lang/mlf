@@ -23,7 +23,7 @@ def check_diamond(run, work, compiler):
         spec.write_text(frame(["MLF-CRATE-1", module, "Client" if module == "Client" else "", "false",
             frame([frame([module, str(source)])]), frame([str(work / (d + ".mlfci")) for d in dependencies]),
             str(work / (module + "-cache")), str(work / "builtin/unit")]))
-        run([compiler, "--compile-crate", spec, "-o", source.with_suffix("")])
+        run([compiler, "build", "--emit", "checked", spec, "-o", source.with_suffix("")])
         source.unlink()
         shutil.rmtree(work / (module + "-cache"))
     interface = work / "Client.mlfci"
@@ -55,5 +55,5 @@ def check_diamond(run, work, compiler):
     shared.with_suffix(".absent").rename(shared)
     source = work / "Shared.hs"
     source.write_text(header + "module Shared where { import MLF.Primitive; value = True; neverSelected = 997261 }\n")
-    run([compiler, "--compile-crate", source.with_suffix(".spec"), "-o", source.with_suffix("")])
+    run([compiler, "build", "--emit", "checked", source.with_suffix(".spec"), "-o", source.with_suffix("")])
     run([compiler, "--link-crate", interface], failure=b"dependency")

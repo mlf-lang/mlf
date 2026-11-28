@@ -287,6 +287,14 @@ jobs:
         if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.suite == 'routine' }}
         run: |
           clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o .mlf-build/shared-ghc/bin/mlf-build-runner
+      - name: Exercise compiler build strategies with hosted tools
+        if: matrix.suite == 'routine'
+        timeout-minutes: 12
+        run: |
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
+          python3 -B tools/testing/run.py build-strategies -- \
+            --compiler "$toolset/emlf" --manager "$toolset/mlfpkg"
       - name: Qualify hosted tuple and list interpreter and LLVM parity
         if: matrix.suite == 'routine'
         run: python3 -B tools/testing/run.py tuple-list-native -- "$PWD/.mlf-build/shared-ghc/bin/emlf" .mlf-build/tuple-list-runtime

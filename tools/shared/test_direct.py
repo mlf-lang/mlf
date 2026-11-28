@@ -249,6 +249,8 @@ def source_compiler_command(argv):
             args = args[1:]
         else:
             break
+    if args and args[0] == 'build':
+        return len(args) > 1 and args[1] != '--emit' and '--plan' not in args[1:]
     return (not args or not str(args[0]).startswith('-') or args[0] in
             ('-', '-o', '--build-dir', '--expr', '--type', '--run', '--compile',
              '--emit-llvm', '--emit-llvm-gc', '--emit-native-llvm'))
@@ -456,6 +458,9 @@ def main(*, runner_factory=CommandRunner):
         runner.run('utf8-length', [sys.executable, '-B', ROOT / 'tools/shared/test_utf8_length.py',
                    '--build-receipt', build_receipt, '--clang', args.clang,
                    '--output', output / 'utf8-length'], timeout=600)
+        runner.run('byte-array-equal', [sys.executable, '-B', ROOT / 'tools/shared/test_byte_array_equal.py',
+                   '--build-receipt', build_receipt, '--clang', args.clang,
+                   '--output', output / 'byte-array-equal'], timeout=600)
         runner.run('parser-satisfy', [sys.executable, '-B', ROOT / 'tools/shared/test_parser_satisfy.py',
                    '--build-receipt', build_receipt, '--output', output / 'parser-satisfy'], timeout=300)
         runner.run('candidate-selection', [sys.executable, '-B', ROOT / 'tools/shared/test_candidate_selection.py',

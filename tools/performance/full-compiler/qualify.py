@@ -4,6 +4,9 @@ from pathlib import Path
 import argparse,inspect,json,re,sys,time,types
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'compiler-shapes'))
+import crate_cli
+
 DEFAULT_WALL_SECONDS = 600
 
 
@@ -81,13 +84,15 @@ def main():
             auth=H.authenticate(a.producer,a.producer_source)
             source, manifest_path, manifest, compiled_modules = target_inventory(w, H)
             roots=[str(source/x) for x in manifest['source_roots'] if x!='host/ghc'];wrapper=source/'host/ghc/app/emlf/Main.hs'
-            inputs={**w['input_files'],**{str(x):H.sha(x) for x in [a.workload.resolve(),a.setup.resolve(),Path(__file__),HERE/'worker.py',hp,wrapper,manifest_path]}}
+            inputs={**w['input_files'],**{str(x):H.sha(x) for x in [a.workload.resolve(),a.setup.resolve(),Path(__file__),HERE/'worker.py',HERE.parent/'compiler-shapes/crate_cli.py',hp,wrapper,manifest_path]}}
             if a.reference_prefix:
                 reference = a.reference_prefix.resolve()
                 for suffix in ('.mlfci', '.mlfco', '.queries'):
                     path = Path(str(reference) + suffix)
                     inputs[str(path)] = H.sha(path)
             job={'lane':a.lane,'output':str(out),'setup':setup,'producer':str(a.producer.resolve()),'source_roots':roots,'wrapper':str(wrapper)}
+            if a.lane.startswith('mlf-'):
+                job['crate_cli'] = crate_cli.detect(a.producer / 'bin/emlf')
             if a.lane in ['mlf-checked','mlf-native']:
                 queries=out/'queries';queries.mkdir()
                 fields=['MLF-CRATE-1','full-compiler/current',w['entry'],'false',pack([pack([x['module'],x['source']]) for x in sorted(w['modules'],key=lambda x:x['module'])]),pack([setup['builtin']+'.mlfci']),str(queries),setup['builtin']]

@@ -3,7 +3,7 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module MLF.CrateNativeCommand
-  (Plan, arguments, emitLibrary, emitFile, emitRetained, nativeContract, nativeContractHeader,
+  (Plan, programRequest, libraryRequest, emitLibrary, emitFile, emitRetained, nativeContract, nativeContractHeader,
    Program, programChunks, programObjects, programDecisions, emitDependencies) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -22,10 +22,32 @@ module MLF.CrateNativeCommand
   requireResult :: forall a. Either String a -> IO a;
   requireResult result = case result of { Left message -> fatal message; Right value -> ioReturn value };
   data Plan = Plan String String String;
-  arguments options = case options of {
-    ["--native-dependencies", path, "--native-plan-sha256", digest, "--native-target", target, "--native-report", report] ->
-      Just ((,) (Plan path digest target) report);
-    _ -> Nothing
+  readRequest kind path = do {
+    value <- ioBind (NativeArtifact.readJson path) requireResult;
+    requireResult (do {
+      format <- NativeArtifact.pinText "format" value;
+      actual <- NativeArtifact.pinText "kind" value;
+      L.ensure (eqString format "mlf-native-request-v1" && eqString actual kind) "invalid native emission request";
+      Right value
+    })
+  };
+  programRequest path = do {
+    request <- readRequest "program" path;
+    requireResult (do {
+      dependencies <- NativeArtifact.pinText "dependencies" request;
+      digest <- NativeArtifact.pinHash request;
+      target <- NativeArtifact.pinText "target" request;
+      report <- NativeArtifact.pinText "report" request;
+      Right ((,) (Plan dependencies digest target) report)
+    })
+  };
+  libraryRequest path = do {
+    request <- readRequest "library" path;
+    requireResult (do {
+      identity <- NativeArtifact.pinText "identity" request;
+      contract <- NativeArtifact.pinText "contract" request;
+      Right ((,) identity contract)
+    })
   };
   nativeContractHeader owner identity = J.object [
     (,) "format" (J.str NativeArtifact.crateFormat), (,) "export_abi" (J.str NativeCrate.nativeABI),

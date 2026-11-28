@@ -76,7 +76,7 @@ jobs:
               object_count=$(jq -er '.objects | if type == "array" then length else error("missing native object inventory") end' "$target/native-dependencies.json")
             fi
             if (( object_count > 0 )); then
-              "$build/bin/emlf" --crate-to-llvm-gc "$target/unit.mlfci" >".mlf-build/portable-llvm/$tool.ll"
+              "$build/bin/emlf" build --emit llvm --interface "$target/unit.mlfci" >".mlf-build/portable-llvm/$tool.ll"
             else
               cp "$target/program.ll" ".mlf-build/portable-llvm/$tool.ll"
             fi

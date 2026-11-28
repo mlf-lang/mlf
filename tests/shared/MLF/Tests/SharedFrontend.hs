@@ -1732,6 +1732,23 @@ module MLF.Tests.SharedFrontend where {
     compare "repeated ground instantiation" same repeated recursiveInt;
     compare "same binder identity with a different scheme" alwaysBool (use recursiveInt) (XArrow recursiveInt recursiveBool);
     compare "same binder with another type argument" same (use recursiveBool) (XArrow recursiveBool recursiveBool);
+    let { b = XTyVar 42; outer = XForall a XBot; inner = XForall b XBot };
+    compare "ground substitution through a dependent inner bound"
+      (outer (inner (XForall a t (XArrow t (XVar b))))) (use recursiveInt)
+      (inner (XForall a recursiveInt (XArrow t (XVar b))));
+    compare "a shadowing bottom binder retains its occurrences"
+      (outer (inner (outer (XArrow t (XVar b))))) (use recursiveInt)
+      (inner (outer (XArrow t (XVar b))));
+    let { raw = XApply (XCon "Wrap" []) recursiveInt;
+      ds = Data.withKinds [(,) "Wrap" (KArrow Star Star)] };
+    check "an unused quantifier preserves the original application in its body"
+      (case Check.checkComputationIn ds M.empty XElim (XForall a recursiveInt (inner raw)) of {
+        Right (XForall _ XBot (XApply (XCon name []) _)) -> eqString name "Wrap"; _ -> False
+      });
+    let { open = XEnv (M.singleton b XBot) (M.singleton x (outer (inner (XArrow t (XVar b)))));
+      expected = XForall a XBot (XArrow (XVar b) t) };
+    recursiveCheckedType "open type argument avoids capture" expected
+      (Check.inferIn Data.emptyDataEnv open (use (XVar b)));
     check "ground instantiation on a monomorphic variable still fails"
       (case Check.inferIn Data.emptyDataEnv (scope recursiveInt) (use recursiveInt) of {
         Left reason -> eqString reason "Inst-Inner requires a forall source"; Right _ -> False
@@ -2349,12 +2366,12 @@ module MLF.Tests.SharedFrontend where {
     conjunction = Parsing.pChainr level4 (at ["&&"]);
     disjunction = Parsing.pChainr conjunction (at ["||"]);
     reference = Parsing.pChainl disjunction (at [">>=",">>"]);
-    remaining = \(Parsing.ParseState _ tokens _ _ _ _) -> map Lexer.tokenText tokens;
+    remaining = \(Parsing.ParseState _ tokens _ _ _ _ _) -> map Lexer.tokenText tokens;
     sameState = \a b -> Parsing.stateOffset a == Parsing.stateOffset b && eqList eqString (remaining a) (remaining b);
     agrees = \spellings -> let {
       tokens = zipWith (\index word -> Lexer.Token word 3 (index * 5) 3 (index * 5 + stringLength word))
         (range 1 (length spellings)) spellings;
-      start = Parsing.ParseState "Prec.hs" tokens (Lexer.Token "" 4 1 4 1) SharedHaskellV1 "Prec" "pkg"
+      start = Parsing.initialParseState "Prec.hs" tokens (Lexer.Token "" 4 1 4 1) SharedHaskellV1 "Prec" "pkg"
     } in case (,) (Parsing.pRun reference start) (Parsing.pRun P.sharedBindExpr start) of {
       (,) (Parsing.PSuccess a end used) (Parsing.PSuccess b next more) -> used == more && sameState end next && SourceEquality.eqSExpr a b;
       (,) (Parsing.PFailure a end used) (Parsing.PFailure b next more) -> used == more && sameState end next && eqString a b;
@@ -2370,13 +2387,13 @@ module MLF.Tests.SharedFrontend where {
   applicationParserChecks :: IO ();
   applicationParserChecks = let {
     reference = Parsing.pBind P.atom (\first -> Parsing.pMap (foldl SApp first) (Parsing.pMany P.atom));
-    remaining = \(Parsing.ParseState _ tokens _ _ _ _) -> map Lexer.tokenText tokens;
+    remaining = \(Parsing.ParseState _ tokens _ _ _ _ _) -> map Lexer.tokenText tokens;
     sameState = \a b -> Parsing.stateOffset a == Parsing.stateOffset b &&
       eqList eqString (remaining a) (remaining b);
     agrees expected actual syntax spellings = let {
       tokens = zipWith (\col spelling -> Lexer.Token spelling 3 col 3 (col + stringLength spelling))
         (range 1 (length spellings)) spellings;
-      state = Parsing.ParseState "App.hs" tokens (Lexer.Token "" 4 1 4 1) syntax "App" "pkg"
+      state = Parsing.initialParseState "App.hs" tokens (Lexer.Token "" 4 1 4 1) syntax "App" "pkg"
     } in case (,) (Parsing.pRun expected state) (Parsing.pRun actual state) of {
       (,) (Parsing.PSuccess a end used) (Parsing.PSuccess b next more) ->
         used == more && sameState end next && SourceEquality.eqSExpr a b;

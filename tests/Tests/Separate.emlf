@@ -77,7 +77,7 @@ cratePaths = do
   let made = (:) host ((:) "mkdir" ((:) "-p" ((:) destination [])))
   H.assert (S.eqList eqString (Host.argumentsFor true host mkdir) made) "Windows cache directory argv changed"
   H.assert (S.eqList eqString (Host.argumentsFor false host move) move) "POSIX cache command changed"
-  let compiler = (:) "D:/compiler/emlf.exe" ((:) "--compile-crate" ((:) source []))
+  let compiler = ["D:/compiler/emlf.exe", "build", "--emit", "checked", source]
   H.assert (S.eqList eqString (Host.argumentsFor true host compiler) compiler) "unrelated Windows executable was translated"
 
 readCrateObjects metadata = do

@@ -3,7 +3,7 @@
 from pathlib import Path
 import sys
 
-GUARD = b'mlf_require_runtime_v5_abi'
+GUARD = b'mlf_require_runtime_v6_abi'
 
 
 def check(data):

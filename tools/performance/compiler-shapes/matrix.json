@@ -5,6 +5,13 @@
   "title": "GHC / MLF compiler shape classification benchmark",
   "purpose": "Compile identical generated shared-Haskell programs with GHC and with GHC-hosted MLF, from fresh targets to native executables. This classifies compiler behaviour by program shape; it is not the C/MLF Benchmarks Game comparison in tools/bench.",
   "families": {
+    "ground_evidence_telescope": {"label": "Wide ground dictionary instantiation", "default": false, "work": "a single class method instantiates n distinct quantified parameters at Int, each occurring twice in the instance head"},
+    "metadata_import_fanout": {"label": "Shared crate metadata across branches", "default": false, "work": "a cold plan compiles a shared Seed crate, n one-function branches importing Seed, and Main importing and using all of them"},
+    "local_worker_demand_chain": {"label": "Demand through saturated local workers", "default": false, "matched_zero": true, "work": "n local workers call their predecessor at full arity before adding a constant; only the base demands its argument directly, and negative input traverses the chain twice"},
+    "managed_signature_spans": {"label": "Managed expression signature spans", "default": false, "matched_zero": true, "work": "n expression signatures contribute separate call-stack frames; every runtime result requires its signature frame to appear in the rendered stack"},
+    "ordered_worker_demands": {"label": "Wide ordered worker demands", "default": false, "work": "one signed n-argument worker sums a left-associated strict prefix and is called with two runtime-dependent argument lists"},
+    "parenthesized_operator_sites": {"label": "Parenthesized operator token spans", "default": false, "work": "n signed functions use a prefix operator and a growing source suffix, forming a runtime-dependent increment chain"},
+    "wide_pattern_rows": {"label": "Wide wildcard and as-pattern equations", "default": false, "work": "two n-column equations mix wildcard and as-pattern columns, preserving positional weights and selecting with a final Boolean"},
     "overlapping_string_rows": {"label": "Ordered string patterns with shared prefixes", "default": false, "work": "n list patterns compare two overloaded strings before falling through to the next row"},
     "module_string_literals": {"label": "Module string literal definitions", "default": false, "work": "a balanced runtime lookup selects among n short string constants with repeated ASCII names and distinct mixed Unicode text"},
     "mixed_unicode_literal": {"label": "ASCII run between Unicode scalars", "default": false, "work": "one typed literal has n sixteen-character ASCII blocks between two Unicode scalars and a runtime-selected scalar lookup"},
@@ -114,9 +121,9 @@
   "endpoints": {
     "crate-bootstrap-v1": {
       "status": "measured",
-      "summary": "GHC-hosted shared-source bootstrap crate producer: --compile-crate (source to checked) then --crate-to-llvm-gc (checked to LLVM), then ordinary Clang -O2. This is NOT the installed emlf SOURCE -o driver.",
+      "summary": "GHC-hosted shared-source bootstrap crate producer: build --emit checked (source to checked) then build --emit llvm --interface (checked to LLVM), then ordinary Clang -O2. This is NOT the installed emlf SOURCE -o driver.",
       "producer": "tools/shared/build.py --bootstrap-only --optimization 2",
-      "driver": "PRODUCER/bin/emlf --compile-crate SPEC -o UNIT; PRODUCER/bin/emlf --crate-to-llvm-gc UNIT.mlfci; clang -O2 UNIT.ll",
+      "driver": "PRODUCER/bin/emlf build --emit checked SPEC -o UNIT; PRODUCER/bin/emlf build --emit llvm --interface UNIT.mlfci; clang -O2 UNIT.ll",
       "compiles_user_program_fresh": true,
       "reused_inputs": ["fixed builtin checked pair (.mlfci/.mlfco)", "prebuilt host MLF.Primitive package", "runtime.o", "GHC and Clang toolchains"],
       "cache_boundary": "each leg gets a private, empty query cache directory that is inventoried and deleted after correctness checks; no target objects, .hi/.o files, LLVM or executables are reused between legs"
@@ -144,7 +151,7 @@
       "status": "measured",
       "summary": "GHC-hosted compiler checks the declared dependency and Main in one process and links the checked snapshots from that process. GHC builds both modules from source with --make -j1 -O2.",
       "producer": "tools/shared/build.py --bootstrap-only --optimization 2",
-      "driver": "PRODUCER/bin/emlf --compile-crate-plan PLAN SPEC -o UNIT; clang -O2 UNIT.ll",
+      "driver": "PRODUCER/bin/emlf build --emit llvm --steps PLAN SPEC -o UNIT; clang -O2 UNIT.ll",
       "compiles_user_program_fresh": true,
       "reused_inputs": ["fixed builtin checked pair (.mlfci/.mlfco)", "prebuilt host MLF.Primitive package", "runtime.o", "GHC and Clang toolchains"],
       "cache_boundary": "All declared dependencies and instrumented groups are compiled from source in each leg. Neither compiler can reuse earlier target output."
@@ -153,7 +160,7 @@
       "status": "measured",
       "summary": "GHC-hosted single-invocation checked crate to LLVM; publishes the same checked object and query cache, then links the retained checked root. Separate from the two-process crate-bootstrap-v1 endpoint.",
       "producer": "tools/shared/build.py --bootstrap-only --optimization 2",
-      "driver": "PRODUCER/bin/emlf --compile-crate-to-llvm-gc SPEC -o UNIT; clang -O2 UNIT.ll",
+      "driver": "PRODUCER/bin/emlf build --emit llvm SPEC -o UNIT; clang -O2 UNIT.ll",
       "compiles_user_program_fresh": true,
       "reused_inputs": [
         "fixed builtin checked pair (.mlfci/.mlfco)",

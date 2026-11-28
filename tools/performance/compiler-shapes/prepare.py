@@ -11,6 +11,7 @@ import json
 import shlex
 import subprocess
 import command_runner
+import crate_cli
 
 ROOT=Path(__file__).resolve().parents[3]
 
@@ -71,6 +72,7 @@ def main():
     a=p.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     H=command_runner.load_helper()
     producer=a.producer.resolve();source=a.source.resolve();auth=H.authenticate(producer,source)
+    protocol = crate_cli.detect(producer/'bin/emlf')
     receipt=H.load(producer/'receipt.json')
     profile=PROFILES[a.endpoint]
     H.require(receipt.get('prepared_verification',{}).get('kind')==profile['producer_kind'],
@@ -99,7 +101,7 @@ def main():
             spec=work/'fixture.spec'
             spec.write_text(pack(['MLF-CRATE-1','compiler-shapes/builtin','','false',
                 pack([pack(['Fixture',str(fixture)])]),'',str(queries),str(builtin)]))
-            run('prepare-builtin',[producer/'bin/emlf','--compile-crate',spec,'-o',work/'fixture'])
+            run('prepare-builtin',[producer/'bin/emlf',*crate_cli.stage(protocol, 'checked'),spec,'-o',work/'fixture'])
             report=H.load(str(work/'fixture')+'.queries')
             H.require(report['inferred_groups']==1 and report['reused_groups']==0
                       and all(g['cached'] is False for g in report['groups']),'one fresh builtin fixture group')
@@ -112,7 +114,7 @@ def main():
             for suffix in ['.mlfci','.mlfco']:H.require(Path(str(builtin)+suffix).is_file(),'prebuilt fixed builtin dependency')
             builtin_record={'origin':'supplied prebuilt pair'}
     builtin_record.update({str(builtin)+s: H.sha(str(builtin)+s) for s in ['.mlfci','.mlfco']})
-    H.save(out/'setup.json',{'complete':True,'endpoint':a.endpoint,'endpoint_label':profile['label'],
+    H.save(out/'setup.json',{'complete':True,'endpoint':a.endpoint,'crate_cli':protocol,'endpoint_label':profile['label'],
         'producer':str(producer),'source':str(source),'ghc':str(ghc),'package_db':str(db),
         'clang':str(clang),'runtime':str(runtime),'runtime_cflags':cflags,'libs':libs,'limits':limits,'builtin':str(builtin),
         'builtin_record':builtin_record,

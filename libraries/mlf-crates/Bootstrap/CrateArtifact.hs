@@ -1922,6 +1922,11 @@ module Bootstrap.CrateArtifact where {
     _ -> Left "malformed binary crate object roots"
   };
   data PublishedMetadata = PublishedMetadata ByteArray (Either String CrateInterface);
+  -- A plan's sequential jobs may import the same installed Prelude. Keep one
+  -- immutable read and its own admission; paths remain replaceable between jobs.
+  data PlanPrelude = PlanPrelude (STArray IOWorld (Maybe ((,) String PublishedMetadata)));
+  newPlanPrelude :: IO PlanPrelude;
+  newPlanPrelude = do { slot <- stToIO (newSTArray 1 Nothing); ioReturn (PlanPrelude slot) };
   decodeInterfaceBytes bytes = do {
     input <- Storage.decode 3 bytes;
     ioReturn (bindEither input (\decoded -> case decoded of {
@@ -1931,18 +1936,43 @@ module Bootstrap.CrateArtifact where {
   };
   readInterface = readInterfaceProfiled Nothing;
   readInterfaceProfiled profile = readInterfaceRetaining profile M.empty;
-  readInterfaceRetaining profile retained path = Host.phaseIO profile "validate_ms" (do {
+  readInterfaceRetaining profile = readInterfaceWithPrelude profile Nothing;
+  readInterfaceWithPrelude profile prelude retained path = Host.phaseIO profile "validate_ms" (do {
     raw <- Host.phaseIO profile "read_ms" (Storage.readRaw path);
     interface <- case raw of {
       Left message -> ioReturn (Left message);
-      Right bytes -> let { decode = Host.phaseIO profile "decode_ms" (decodeInterfaceBytes bytes) } in
-        case M.lookup compareString path retained of {
+      Right bytes -> do {
+        previous <- case M.lookup compareString path retained of {
+          Just published -> ioReturn (Just published);
+          Nothing -> case prelude of {
+            Nothing -> ioReturn Nothing;
+            Just (PlanPrelude slot) -> do {
+              saved <- stToIO (readSTArray slot 0);
+              ioReturn (case saved of {
+                Just ((,) cached snapshot) -> if eqString cached path then Just snapshot else Nothing;
+                Nothing -> Nothing
+              })
+            }
+          }
+        };
+        let { decode = do {
+          admitted <- Host.phaseIO profile "decode_ms" (decodeInterfaceBytes bytes);
+          case (,) prelude admitted of {
+            (,) (Just (PlanPrelude slot)) (Right iface) -> if eqString (crateId iface) builtinCrateIdentity
+              then stToIO (writeSTArray slot 0 (Just ((,) path (PublishedMetadata bytes admitted))))
+              else ioReturn ();
+            _ -> ioReturn ()
+          };
+          ioReturn admitted
+        } };
+        case previous of {
           Nothing -> decode;
           Just (PublishedMetadata published admitted) -> do {
             exact <- Storage.sameBytes bytes published;
             if exact then ioReturn admitted else decode
           }
         }
+      }
     };
     ioReturn (mapLeft (\error -> path ++ ": " ++ error) interface)
   });
@@ -1960,58 +1990,51 @@ module Bootstrap.CrateArtifact where {
                [] String -> IO (Either String ([] ((,) String CrateInterface)));
   loadGraph = loadGraphProfiled Nothing;
   loadGraphProfiled profile = loadGraphReading profile (readInterfaceProfiled profile);
-  loadGraphRetaining retained = loadGraphReading Nothing (readInterfaceRetaining Nothing retained);
-  loadGraphReading profile reader trail done paths = Host.phaseIO profile "validate_ms" (
-    case paths of {
-      [] -> ioReturn (Right done);
-      (:) requested rest ->
-        do {
-          present <- fileExists requested;
-          if not present
-          then ioReturn (Left ("crate metadata does not exist: " ++ requested))
+  loadGraphRetaining = loadGraphWithPrelude Nothing;
+  loadGraphWithPrelude prelude retained = loadGraphReading Nothing (readInterfaceWithPrelude Nothing prelude retained);
+  data LoadedInterfaces = LoadedInterfaces (Set String) (Map String CrateInterface)
+    ([] ((,) String CrateInterface));
+  loadGraphReading profile reader trail done paths = Host.phaseIO profile "validate_ms" (let {
+    initial = LoadedInterfaces (Set.fromList compareString (map fst done))
+      (interfaceMap (map snd done)) [];
+    visit active ancestors loaded@(LoadedInterfaces seen interfaces _) pending = case pending of {
+      [] -> ioReturn (Right loaded);
+      (:) requested rest -> do {
+        present <- fileExists requested;
+        if not present then ioReturn (Left ("crate metadata does not exist: " ++ requested))
+        else do {
+          path <- canonicalPath requested;
+          if Set.member compareString path active then
+            ioReturn (Left ("cyclic crate metadata paths: " ++ intercalate " -> " (reverse ((:) path ancestors))))
+          else if Set.member compareString path seen then visit active ancestors loaded rest
           else do {
-                 path <- canonicalPath requested;
-                 if elem eqString path trail
-                 then ioReturn
-                        (Left
-                           ("cyclic crate metadata paths: " ++
-                            intercalate " -> " (snoc trail path)))
-                 else if any (\p -> eqString path (fst p)) done
-                      then loadGraphReading profile reader trail done rest
-                      else do {
-                             read <- reader path;
-                             case read of {
-                               Left e -> ioReturn (Left e);
-                               Right iface ->
-                                 if any (\p -> eqString (crateId (snd p)) (crateId iface)) done
-                                 then ioReturn
-                                        (Left
-                                           ("duplicate crate identity from different metadata paths: " ++
-                                            crateId iface))
-                                 else do {
-                                        children <-
-                                          loadGraphReading profile reader (snoc trail path) done
-                                            (map dependencyPath (crateDependencies iface));
-                                        case bindEither children
-                                               (\xs ->
-                                                  do {
-                                                    validateDependencies (interfaceMap (map snd xs))
-                                                      iface;
-                                                    validateExportBoundary
-                                                      (interfaceMap (map snd xs))
-                                                      iface;
-                                                    Right xs
-                                                  }) of {
-                                          Left e -> ioReturn (Left e);
-                                          Right xs ->
-                                            loadGraphReading profile reader trail (snoc xs ((,) path iface)) rest
-                                        }
-                                      }
-                             }
-                           }
-               }
+            read <- reader path;
+            case read of {
+              Left e -> ioReturn (Left e);
+              Right iface -> if M.member compareString (crateId iface) interfaces then
+                ioReturn (Left ("duplicate crate identity from different metadata paths: " ++ crateId iface))
+              else do {
+                children <- visit (Set.insert compareString path active) ((:) path ancestors) loaded
+                  (map dependencyPath (crateDependencies iface));
+                case bindEither children (\(LoadedInterfaces completed dependencies rows) -> do {
+                  validateDependencies dependencies iface;
+                  validateExportBoundary dependencies iface;
+                  Right (LoadedInterfaces (Set.insert compareString path completed)
+                    (M.insert compareString (crateId iface) iface dependencies) ((:) ((,) path iface) rows))
+                }) of {
+                  Left e -> ioReturn (Left e);
+                  Right next -> visit active ancestors next rest
+                }
+              }
+            }
+          }
         }
-    });
+      }
+    }
+  } in do {
+    result <- visit (Set.fromList compareString trail) (reverse trail) initial paths;
+    ioReturn (mapEither (\(LoadedInterfaces _ _ rows) -> append done (reverse rows)) result)
+  });
   loadInterfaces = loadInterfacesProfiled Nothing;
   loadInterfacesProfiled profile paths = loadGraphProfiled profile [] [] paths;
   linkCheckedFile = linkCheckedFileProfiled Nothing;

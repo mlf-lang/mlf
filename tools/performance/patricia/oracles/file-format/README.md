@@ -14,14 +14,14 @@ The reference codec and schema JSON are byte-identical to those inputs. The
 typed reader retains the type validator, value accessors and builtin declarations
 used for closed/open comparison. The unused query cache inspector and schema
 sample generator were removed. The validator `validate_type` accepts the
-keyword-only `primitive_max` (default 131), checks that it is one of 131 or 136,
+keyword-only `primitive_max` (default 131), checks that it is one of 131 or 137,
 and uses that value for the existing primitive-code bound. All schema traversal,
 framing, arity and validation algorithms are retained. This replaces runtime
 source substitutions through bounds 131, 133 and 136 with a direct function
 call. No current production algorithm was copied into the oracle.
 
-`open_file_comparison.current_dependency_decoded` alone requests 136 and then
-checks the literal forward/reverse identities and uniqueness of the five added
+`open_file_comparison.current_dependency_decoded` alone requests 137 and then
+checks the literal forward/reverse identities and uniqueness of the six added
 primitive declarations. Own artifacts and linked terms use the unchanged 131
 default. Tests exercise these distinct domains and malformed inputs directly.
 

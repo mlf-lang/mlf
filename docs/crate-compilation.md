@@ -108,7 +108,7 @@ objects enter the same linker, including its Prelude admission checks.
 
 ## Artifacts
 
-`emlf --compile-crate SPEC -o PREFIX` writes:
+`emlf build --emit checked SPEC -o PREFIX` writes:
 
 | File | Contents |
 | --- | --- |
@@ -116,7 +116,7 @@ objects enter the same linker, including its Prelude admission checks.
 | `PREFIX.mlfco` | Independently checked SCC fragments and their import parameters |
 | `PREFIX.queries` | Inferred/reused groups, stable member inventories and query fingerprints |
 
-`emlf --compile-crate-to-llvm-gc SPEC -o PREFIX > program.ll` writes the same
+`emlf build --emit llvm SPEC -o PREFIX > program.ll` writes the same
 artifacts and publishes the query generation, then links the retained checked
 root and emits LLVM in the same invocation. Dependency implementation objects
 still undergo ordinary admission against the metadata snapshot used for
@@ -134,7 +134,7 @@ emission; report publication failure produces no LLVM on stdout.
 
 The package manager uses this entry for fresh complete executable/test targets
 when the selected compiler advertises the `--codegen-cache` protocol. Library
-actions still use `--compile-crate`. The compile action stores retained LLVM and
+actions use `build --emit checked`. The compile action stores retained LLVM and
 its report in its checksummed artifact; the separate emission action verifies
 the compiler, root metadata/object digests and retained-file digests before
 copying them into its own cache. The scheduler keeps both action boundaries.
@@ -199,8 +199,7 @@ The remaining commands are:
 emlf --show-crate PREFIX.mlfci
 emlf --link-crate PREFIX.mlfci > program.xmlf
 emlf --run-crate PREFIX.mlfci -- argument
-emlf --crate-to-llvm PREFIX.mlfci > program.ll
-emlf --crate-to-llvm-gc PREFIX.mlfci > program-compact.ll
+emlf build --emit llvm --interface PREFIX.mlfci > program.ll
 ```
 
 ## Driver protocol and caches
@@ -292,7 +291,7 @@ entry. This is diagnostic output, separate from LLVM stdout, checked artifacts
 and query cache identities:
 
 ```sh
-MLF_CRATE_PROFILE=/tmp/crate-phases.json emlf --crate-to-llvm-gc build/unit.mlfci > build/unit.ll
+MLF_CRATE_PROFILE=/tmp/crate-phases.json emlf build --emit llvm --interface build/unit.mlfci > build/unit.ll
 ```
 
 The monotonic clock has millisecond resolution. Counters are exclusive, including

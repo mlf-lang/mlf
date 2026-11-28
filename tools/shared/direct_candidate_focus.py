@@ -22,6 +22,7 @@ DELEGATES = {
     'query-json': ('test_query_json.py', 1200, True),
     'byte-array-copy': ('test_byte_array_copy.py', 300, False),
     'utf8-length': ('test_utf8_length.py', 600, True),
+    'byte-array-equal': ('test_byte_array_equal.py', 600, True),
     'parser-satisfy': ('test_parser_satisfy.py', 300, False),
     'candidate-selection': ('test_candidate_selection.py', 600, True),
     'metadata-receipt': ('test_metadata_receipt.py', 300, False),

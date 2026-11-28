@@ -12,6 +12,9 @@ import subprocess
 import sys
 import types
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'compiler-shapes'))
+import crate_cli
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
@@ -32,10 +35,12 @@ def main():
     sides = cfg['sides']
     H.require(set(sides) == {'A', 'B'}, 'explicit performance baseline and candidate')
     auth = {side: H.authenticate(Path(v['producer']), Path(v['source'])) for side,v in sides.items()}
+    protocols = {side: crate_cli.detect(Path(v['producer'])/'bin/emlf') for side, v in sides.items()}
     pins = {str(p.resolve()): H.sha(p) for p in [args.config, Path(cfg['workload']), Path(cfg['controls']),
-        Path(__file__), hp, HERE/'with_scope.py']}
+        Path(__file__), Path(crate_cli.__file__), hp, HERE/'with_scope.py']}
     for name in ['compare.py', 'with_scope.py']:
         shutil.copy2(HERE/name, out/name)
+    shutil.copy2(crate_cli.__file__, out/'crate_cli.py')
     shutil.copy2(args.config, out/'config-used.json')
     if cfg.get('gates'):
         H.require(H.load(cfg['gates'])['complete'], 'complete retained semantic gate')
@@ -61,7 +66,7 @@ def main():
             pins[path] = digest
         for side,v in sides.items():
             plans[side] = out/('worker-'+side+'.json')
-            H.save(plans[side], {'setup': {**source_plan['setup'], 'producer': v['producer']}, 'cases': list(cases.values())})
+            H.save(plans[side], {'setup': {**source_plan['setup'], 'producer': v['producer'], 'crate_cli': protocols[side]}, 'cases': list(cases.values())})
             pins[str(plans[side])] = H.sha(plans[side])
     else:
         H.require(cfg['kind'] == 'target', 'known workload kind')
@@ -107,7 +112,7 @@ def main():
                         build.mkdir(); query = build/'queries'; query.mkdir()
                         fields = list(source_plan['spec_fields']); fields[6] = str(query); fields[7] = str(build/'unused-builtin')
                         spec = build/'crate.spec'; spec.write_text(''.join(str(len(x))+':'+x for x in fields))
-                        argv = [Path(sides[side]['producer'])/'bin/emlf', '--compile-crate', spec, '-o', build/'unit']
+                        argv = [Path(sides[side]['producer'])/'bin/emlf', *crate_cli.stage(protocols[side], 'checked'), spec, '-o', build/'unit']
                     row['command'] = H.Runner(leg, cfg['limits']).run([sys.executable,'-B',HERE/'with_scope.py',*argv],ROOT,leg/'command',timed=True)
                     H.require(H.tree_bytes(leg) <= cfg['limits']['max_work_bytes'], 'completed leg output within the existing work bound')
                     q = H.load(build/'unit.queries')

@@ -82,7 +82,7 @@ def main():
                 pack=lambda xs:''.join(str(len(x))+':'+x for x in xs)
                 spec=out/'fixture.spec';builtin=out/'builtin';target=out/'fixture'
                 spec.write_text(pack(['MLF-CRATE-1','patricia-integrated/fixture','','false',pack([pack(['Fixture',str(fixture)])]),'',str(out/'queries'),str(builtin)]))
-                H.Runner(out,LIMITS).run([producer/'bin/emlf','--compile-crate',spec,'-o',target],source,out/'prepare-builtin')
+                H.Runner(out,LIMITS).run([producer/'bin/emlf','build','--emit','checked',spec,'-o',target],source,out/'prepare-builtin')
                 report=H.load(str(target)+'.queries')
                 H.require(report['inferred_groups']==1 and report['reused_groups']==0 and len(report['groups'])==1 and report['groups'][0]['cached'] is False,'one fresh builtin fixture group')
                 record['builtin_pins']={str(builtin)+suffix:H.sha(str(builtin)+suffix) for suffix in ['.mlfci','.mlfco']}

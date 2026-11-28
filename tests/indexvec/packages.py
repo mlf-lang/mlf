@@ -39,9 +39,22 @@ def compare_managers(work, manager, reference=None):
 
     def check(message=None):
         actual = plan(manager)
-        if reference and actual != plan(reference):
-            raise ValueError("before/after package plans or diagnostics differ: " + repr(actual))
         code, out, err = actual
+        if reference:
+            old_code, old_out, old_err = plan(reference)
+            if (code, err) != (old_code, old_err):
+                raise ValueError("before/after package status or diagnostics differ: " + repr(actual))
+            if code == 0:
+                new, old = json.loads(out), json.loads(old_out)
+                if "build_plan" not in old:
+                    # The unified CLI adds an executable handoff to the original
+                    # resolver response. Compare every historical field unchanged.
+                    if new.pop("build_plan", {}).get("format") != "mlf-build-plan-v1" or new != old:
+                        raise ValueError("before/after resolved package plans differ")
+                elif out != old_out:
+                    raise ValueError("before/after package plan output differs")
+            elif out != old_out:
+                raise ValueError("before/after failed plan output differs")
         if message:
             if code == 0 or message.encode() not in err:
                 raise ValueError((code, out, err))

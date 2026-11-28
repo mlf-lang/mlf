@@ -1265,7 +1265,7 @@ module Package.Benchmark where {
                binary = (directory ++ "/pending-executable")
              };
              let {
-               mode = if O.ends ".mlfci" source then "--crate-to-llvm-gc" else "--emit-llvm-gc"
+               mode = if O.ends ".mlfci" source then ["build", "--emit", "llvm", "--interface"] else ["--emit-llvm-gc"]
              };
              streaming <- getEnv "MLF_BENCH_STREAM_LLVM";
              O.require (eqString streaming "" || eqString streaming "1")
@@ -1291,7 +1291,7 @@ module Package.Benchmark where {
                emit =
                  (:) compiler
                    (S.append (S.concatMap (\path -> (:) "-i" ((:) path [])) includes)
-                      ((:) mode ((:) source [])))
+                      (S.snoc mode source))
              };
              let {
                frontend =

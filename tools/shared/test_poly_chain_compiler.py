@@ -102,12 +102,12 @@ def main():
         report = output / (name + '.codegen.json')
         codegen = output / 'codegen'
         result = runner.run(name, [emlf, *(['-Zincremental-verify-ich'] if verify else []),
-            '--compile-crate-to-llvm-gc' if args.fused else '--compile-crate', spec, '-o', prefix,
+            'build', '--emit', 'llvm' if args.fused else 'checked', spec, '-o', prefix,
             *(['--codegen-cache', codegen, '--query-report', report] if args.cached_codegen else [])],
             status=status, timeout=120)
         if args.fused and status == 0:
             check(name + ' emits LLVM', b'define ' in result.stdout)
-            runner.run(name + '-disk-link-parity', [emlf, '--crate-to-llvm-gc', output / 'unit.mlfci'],
+            runner.run(name + '-disk-link-parity', [emlf, 'build', '--emit', 'llvm', '--interface', output / 'unit.mlfci'],
                        expected=result.stdout, timeout=120)
             if args.cached_codegen:
                 generated = json.loads(report.read_text())
@@ -118,7 +118,7 @@ def main():
                 if name in ['warm', 'verified']:
                     check(name + ' reuses codegen input', generated['input_reused'])
                 disk_report = output / (name + '.disk-codegen.json')
-                runner.run(name + '-disk-cache-parity', [emlf, '--crate-to-llvm-gc', output / 'unit.mlfci',
+                runner.run(name + '-disk-cache-parity', [emlf, 'build', '--emit', 'llvm', '--interface', output / 'unit.mlfci',
                     '--cache', codegen, '--query-report', disk_report], expected=result.stdout, timeout=120)
                 disk = json.loads(disk_report.read_text())
                 check(name + ' shares exact input and optimized cache keys with disk linking',

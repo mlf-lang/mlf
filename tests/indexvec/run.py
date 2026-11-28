@@ -110,7 +110,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path)
     parser.add_argument(
-        "--reference-manager", type=Path, help="optional pre-change manager for byte comparison"
+        "--reference-manager", type=Path, help="optional pre-change manager for plan and diagnostic comparison"
     )
     parser.add_argument("--reference-compiler", type=Path, help="compatible compiler for cross-crate byte comparison")
     parser.add_argument("--output", type=Path)
@@ -148,6 +148,7 @@ def main():
         "-O0",
         "-ihost/ghc",
         "-ibootstrap",
+        "-i" + str(HERE),
         *["-i" + str(d) for d in sorted((ROOT / "libraries").iterdir())],
     ]
     for name in ["Graphs", "Vector", "World", "DeclQueryControls", "ImportBindings", "PreparedImports", "FragmentAdmission", "DeclCore"]:
