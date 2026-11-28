@@ -190,6 +190,7 @@ module MLF.Entry.Emlf where {
     };
     _ -> fatal crateUsage
   };
+  emitStage :: String -> [] String -> IO ();
   emitStage kind arguments = case kind of {
     "checked" -> compileCrateCommand False arguments;
     "llvm" -> emitLLVMStage arguments;
