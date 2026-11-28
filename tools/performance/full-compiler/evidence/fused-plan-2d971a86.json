@@ -1,0 +1,760 @@
+{
+  "issue": 67,
+  "producer_head": "2d971a8695540f0837f05eed4d98ebe63d96dc0d",
+  "target_commit": "13751c08c807a64a5790381f4c14bb085f1da888",
+  "host": "Ubuntu 24.04.5 on WSL2, Intel Core i9-14900K, x86_64",
+  "ghc": "9.14.1 -O2 -j1",
+  "clang": "Ubuntu clang version 18.1.3 (1ubuntu1) -O2",
+  "toolchain_identity": {
+    "builtin_interface": "mlf-primitive/shared-haskell-v1/17",
+    "builtin_prelude_sha256": "1a9f66facc4ce805acd15db491629148a15c671b273814b5b0434c021332a842",
+    "clang_version": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "ghc_version": "9.14.1",
+    "optimization": "2",
+    "producer_emlf_sha256": "45406b9995975eb738552da7422a83103f0bdeb6de6c03af2e6f896ae2262eb6",
+    "producer_receipt_sha256": "a14c850b00cb818c7c3a2a283a37a7e4dc868dc528f1940a36eaae1dbb02248c"
+  },
+  "optimization": "2",
+  "target": {
+    "entry": "MLF.Entry.Emlf",
+    "modules": 103,
+    "bytes": 6369734,
+    "manifest_sha256_as_measured": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777"
+  },
+  "cohorts": [
+    {
+      "label": "upstream-1",
+      "source_commit": "13751c08c807a64a5790381f4c14bb085f1da888",
+      "cpu": 2,
+      "ratio": 1.6511524275723999,
+      "runs": [
+        {
+          "position": 0,
+          "lane": "mlf-native",
+          "wall_seconds": 142.741373815,
+          "max_individual_rss_bytes": 2913406976,
+          "peak_tree_rss_bytes": 2922893312,
+          "fresh_groups": 6585,
+          "reused_groups": 0,
+          "modules": null,
+          "program_sha256": "73d58dd65ace455b62dfdac2a3ee2519306d01fad7c858a835bebafd3c813d67",
+          "cohort_endpoint_sha256": "0c1dab02953728c82372833b4ab090306c1aab2773c7bedc96a2710ea7842d37",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 93.316329098,
+              "user_seconds": 88.094346,
+              "system_seconds": 3.658789,
+              "max_individual_process_rss_bytes": 2913406976
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 48.901197112,
+              "user_seconds": 46.903989,
+              "system_seconds": 0.7773479999999999,
+              "max_individual_process_rss_bytes": 1699852288
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.494998636,
+              "user_seconds": 0.039994999999999996,
+              "system_seconds": 0.063414,
+              "max_individual_process_rss_bytes": 118095872
+            }
+          ],
+          "ghc_phase_ms": null
+        },
+        {
+          "position": 1,
+          "lane": "ghc-native",
+          "wall_seconds": 87.616922627,
+          "max_individual_rss_bytes": 1022791680,
+          "peak_tree_rss_bytes": 1288626176,
+          "fresh_groups": null,
+          "reused_groups": null,
+          "modules": 103,
+          "program_sha256": "d50ba2943626de766c14b40222a12b6c8633b1ab7364a2fbaf4d1b641ffb23bb",
+          "cohort_endpoint_sha256": "bf22c3d9de54a6b7e57cd70cc0077373cf81f814a118f364b769c21c1fe235c2",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 87.590890167,
+              "user_seconds": 85.522058,
+              "system_seconds": 1.352007,
+              "max_individual_process_rss_bytes": 1022791680
+            }
+          ],
+          "ghc_phase_ms": {
+            "CodeGen": 19607.75,
+            "CorePrep": 1045.49,
+            "CoreToStg": 2723.33,
+            "Desugar": 1399.96,
+            "Parser": 1055.88,
+            "Renamer/typechecker": 3430.65,
+            "Simplifier": 43160.34,
+            "WriteIface": 27.23,
+            "systool:as": 28.77,
+            "systool:cc": 0.54,
+            "systool:linker": 2.11
+          }
+        },
+        {
+          "position": 2,
+          "lane": "ghc-native",
+          "wall_seconds": 99.245526649,
+          "max_individual_rss_bytes": 1031180288,
+          "peak_tree_rss_bytes": 1320345600,
+          "fresh_groups": null,
+          "reused_groups": null,
+          "modules": 103,
+          "program_sha256": "d50ba2943626de766c14b40222a12b6c8633b1ab7364a2fbaf4d1b641ffb23bb",
+          "cohort_endpoint_sha256": "1b1bfb049b2d287cdaa9ded64d995fd7e12adf649e5f521e1546daa70c15b2bc",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 99.218352725,
+              "user_seconds": 96.730775,
+              "system_seconds": 1.5061179999999998,
+              "max_individual_process_rss_bytes": 1031180288
+            }
+          ],
+          "ghc_phase_ms": {
+            "CodeGen": 21745.72,
+            "CorePrep": 1311.91,
+            "CoreToStg": 2972.07,
+            "Desugar": 2074.95,
+            "Parser": 1224.82,
+            "Renamer/typechecker": 3832.23,
+            "Simplifier": 48577.99,
+            "WriteIface": 31.2,
+            "systool:as": 32.17,
+            "systool:cc": 0.55,
+            "systool:linker": 2.2
+          }
+        },
+        {
+          "position": 3,
+          "lane": "mlf-native",
+          "wall_seconds": 166.082318332,
+          "max_individual_rss_bytes": 2913406976,
+          "peak_tree_rss_bytes": 2922905600,
+          "fresh_groups": 6585,
+          "reused_groups": 0,
+          "modules": null,
+          "program_sha256": "73d58dd65ace455b62dfdac2a3ee2519306d01fad7c858a835bebafd3c813d67",
+          "cohort_endpoint_sha256": "a5dea69345f9ce4b7f13f656a14f80397dcbb7358892ce88aa368d419d78bc7f",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 107.160342919,
+              "user_seconds": 100.408394,
+              "system_seconds": 4.320174,
+              "max_individual_process_rss_bytes": 2913406976
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 58.618435073,
+              "user_seconds": 56.404361,
+              "system_seconds": 0.7175619999999999,
+              "max_individual_process_rss_bytes": 1699848192
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.271553091,
+              "user_seconds": 0.044892,
+              "system_seconds": 0.070715,
+              "max_individual_process_rss_bytes": 118099968
+            }
+          ],
+          "ghc_phase_ms": null
+        }
+      ],
+      "raw_cohort_sha256": "2822aaf46e0e1629b29cbc7cd0a1539798300caa6a2c7446da623b7003a165c0",
+      "corrected_oracle_replay_sha256": "74462a64c354046ca8300f478ecd68a0fac27eeff542b91eeeea4b1f25f1d1e9",
+      "oracles": [
+        {
+          "receipt_sha256": "02bb304cb46654461f0b12ae8e07b9fa2a84dcd177be104434754670ddf6a1f1",
+          "command_count": 12,
+          "authored_output": "42\néλ中😀\n4\n128512\nend\n",
+          "raw_type_llvm_error_equal": true
+        },
+        {
+          "receipt_sha256": "7b9013cfc4078a393fd38715af3aacb12e2f3b17b5ea181b8017c926c0aa31fe",
+          "command_count": 12,
+          "authored_output": "42\néλ中😀\n4\n128512\nend\n",
+          "raw_type_llvm_error_equal": true
+        }
+      ]
+    },
+    {
+      "label": "upstream-2",
+      "source_commit": "13751c08c807a64a5790381f4c14bb085f1da888",
+      "cpu": 2,
+      "ratio": 1.5463469760167075,
+      "runs": [
+        {
+          "position": 0,
+          "lane": "mlf-native",
+          "wall_seconds": 184.960897535,
+          "max_individual_rss_bytes": 2913411072,
+          "peak_tree_rss_bytes": 2922897408,
+          "fresh_groups": 6585,
+          "reused_groups": 0,
+          "modules": null,
+          "program_sha256": "73d58dd65ace455b62dfdac2a3ee2519306d01fad7c858a835bebafd3c813d67",
+          "cohort_endpoint_sha256": "4cfdcc572e4c4167c76bc0c5ad650226383b7725ebdd031c92c7d13d59a90dbc",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 122.450661414,
+              "user_seconds": 113.203741,
+              "system_seconds": 6.307292,
+              "max_individual_process_rss_bytes": 2913411072
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 62.158159241,
+              "user_seconds": 59.35079,
+              "system_seconds": 0.978309,
+              "max_individual_process_rss_bytes": 1699581952
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.313839438,
+              "user_seconds": 0.059729,
+              "system_seconds": 0.09107699999999999,
+              "max_individual_process_rss_bytes": 118099968
+            }
+          ],
+          "ghc_phase_ms": null
+        },
+        {
+          "position": 1,
+          "lane": "ghc-native",
+          "wall_seconds": 117.483877391,
+          "max_individual_rss_bytes": 1043763200,
+          "peak_tree_rss_bytes": 1284956160,
+          "fresh_groups": null,
+          "reused_groups": null,
+          "modules": 103,
+          "program_sha256": "d50ba2943626de766c14b40222a12b6c8633b1ab7364a2fbaf4d1b641ffb23bb",
+          "cohort_endpoint_sha256": "6be5f0d04d28123c185aeb8e4ca1a7c744e924dbb3e4d3dac54df8eb769ae3a3",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 117.446350812,
+              "user_seconds": 113.916888,
+              "system_seconds": 1.4567350000000001,
+              "max_individual_process_rss_bytes": 1043763200
+            }
+          ],
+          "ghc_phase_ms": {
+            "CodeGen": 24684.24,
+            "CorePrep": 1507.58,
+            "CoreToStg": 3527.44,
+            "Desugar": 2329.77,
+            "Parser": 1447.62,
+            "Renamer/typechecker": 4253.93,
+            "Simplifier": 58712.8,
+            "WriteIface": 44.31,
+            "systool:as": 33.0,
+            "systool:cc": 0.58,
+            "systool:linker": 2.36
+          }
+        },
+        {
+          "position": 2,
+          "lane": "ghc-native",
+          "wall_seconds": 115.653634105,
+          "max_individual_rss_bytes": 1026985984,
+          "peak_tree_rss_bytes": 1308811264,
+          "fresh_groups": null,
+          "reused_groups": null,
+          "modules": 103,
+          "program_sha256": "d50ba2943626de766c14b40222a12b6c8633b1ab7364a2fbaf4d1b641ffb23bb",
+          "cohort_endpoint_sha256": "2ed3c9e52c16cf92dd0168f434150c7cba70909304342eebfb042ddbdd00dd6d",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 115.620819018,
+              "user_seconds": 112.883541,
+              "system_seconds": 1.320832,
+              "max_individual_process_rss_bytes": 1026985984
+            }
+          ],
+          "ghc_phase_ms": {
+            "CodeGen": 24152.0,
+            "CorePrep": 1557.13,
+            "CoreToStg": 3600.99,
+            "Desugar": 2267.04,
+            "Parser": 1435.71,
+            "Renamer/typechecker": 4295.36,
+            "Simplifier": 58023.92,
+            "WriteIface": 50.01,
+            "systool:as": 34.59,
+            "systool:cc": 0.66,
+            "systool:linker": 3.2
+          }
+        },
+        {
+          "position": 3,
+          "lane": "mlf-native",
+          "wall_seconds": 175.659454531,
+          "max_individual_rss_bytes": 2913406976,
+          "peak_tree_rss_bytes": 2923155456,
+          "fresh_groups": 6585,
+          "reused_groups": 0,
+          "modules": null,
+          "program_sha256": "73d58dd65ace455b62dfdac2a3ee2519306d01fad7c858a835bebafd3c813d67",
+          "cohort_endpoint_sha256": "6967dbb5859a47e08967dcc43bb9f5f741c8771ef559465e1042460608b07618",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 116.193664395,
+              "user_seconds": 107.955021,
+              "system_seconds": 5.602199,
+              "max_individual_process_rss_bytes": 2913406976
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 59.165021166,
+              "user_seconds": 56.886601,
+              "system_seconds": 0.655925,
+              "max_individual_process_rss_bytes": 1699856384
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.267972609,
+              "user_seconds": 0.043448,
+              "system_seconds": 0.08154,
+              "max_individual_process_rss_bytes": 118099968
+            }
+          ],
+          "ghc_phase_ms": null
+        }
+      ],
+      "raw_cohort_sha256": "e18f4b7503274992615eeaabae3569c9c56f0d22975773b430d8dcb27e59b6a4",
+      "corrected_oracle_replay_sha256": "c33c60b605713ae441dfd719f024078169717c33ff5843271e5dfc3bf00d2ad1",
+      "oracles": [
+        {
+          "receipt_sha256": "e65eb52ef435ff4c3f2871f98bae9f64714cecfcd208f1bdfcca697959059d7e",
+          "command_count": 12,
+          "authored_output": "42\néλ中😀\n4\n128512\nend\n",
+          "raw_type_llvm_error_equal": true
+        },
+        {
+          "receipt_sha256": "acf3581bffda7d1050e0115e4ca5349b6bbf0baccbf2edcc871d72dff0f87adc",
+          "command_count": 12,
+          "authored_output": "42\néλ中😀\n4\n128512\nend\n",
+          "raw_type_llvm_error_equal": true
+        }
+      ]
+    },
+    {
+      "label": "published",
+      "source_commit": "2d971a8695540f0837f05eed4d98ebe63d96dc0d",
+      "cpu": 26,
+      "ratio": 1.4208806025629488,
+      "runs": [
+        {
+          "position": 0,
+          "lane": "mlf-native",
+          "wall_seconds": 156.375134006,
+          "max_individual_rss_bytes": 3006722048,
+          "peak_tree_rss_bytes": 3016683520,
+          "fresh_groups": 6585,
+          "reused_groups": 0,
+          "modules": null,
+          "program_sha256": "952a45f664b6017493d35eb33a4e2e1eb283f8837c47bfe5c51dd3517496f626",
+          "cohort_endpoint_sha256": "dae5e066688805e31ba17f78f69a110e0a8f459e65950d39dfe3e7fe88736bd8",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 113.187590665,
+              "user_seconds": 105.265443,
+              "system_seconds": 5.110117,
+              "max_individual_process_rss_bytes": 3006722048
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 42.912932536,
+              "user_seconds": 40.877247,
+              "system_seconds": 0.6994009999999999,
+              "max_individual_process_rss_bytes": 1380761600
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.243740829,
+              "user_seconds": 0.057217,
+              "system_seconds": 0.04581,
+              "max_individual_process_rss_bytes": 75149312
+            }
+          ],
+          "ghc_phase_ms": null
+        },
+        {
+          "position": 1,
+          "lane": "ghc-native",
+          "wall_seconds": 106.730881945,
+          "max_individual_rss_bytes": 1029963776,
+          "peak_tree_rss_bytes": 2072510464,
+          "fresh_groups": null,
+          "reused_groups": null,
+          "modules": 103,
+          "program_sha256": "c0be1efd85f0c18d9c41515db4555ea046d2dfbf4e9766ccfa3c0f2d5618b59c",
+          "cohort_endpoint_sha256": "e772c8da7e990c4098bbcd14cfd64e8ac0c02f79fb55904c42952d4c160df222",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 106.699158089,
+              "user_seconds": 103.972619,
+              "system_seconds": 1.34009,
+              "max_individual_process_rss_bytes": 1029963776
+            }
+          ],
+          "ghc_phase_ms": {
+            "CodeGen": 22961.56,
+            "CorePrep": 1387.66,
+            "CoreToStg": 3184.34,
+            "Desugar": 2346.73,
+            "Parser": 1344.85,
+            "Renamer/typechecker": 3884.14,
+            "Simplifier": 53052.07,
+            "WriteIface": 35.17,
+            "systool:as": 31.8,
+            "systool:cc": 0.61,
+            "systool:linker": 2.58
+          }
+        },
+        {
+          "position": 2,
+          "lane": "ghc-native",
+          "wall_seconds": 123.748885567,
+          "max_individual_rss_bytes": 1049100288,
+          "peak_tree_rss_bytes": 2110259200,
+          "fresh_groups": null,
+          "reused_groups": null,
+          "modules": 103,
+          "program_sha256": "c0be1efd85f0c18d9c41515db4555ea046d2dfbf4e9766ccfa3c0f2d5618b59c",
+          "cohort_endpoint_sha256": "f1a82d524c649214fd0b8f61bc9c10058516e4f7dc808510e5558d6448d81154",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 123.716592006,
+              "user_seconds": 120.154743,
+              "system_seconds": 1.563281,
+              "max_individual_process_rss_bytes": 1049100288
+            }
+          ],
+          "ghc_phase_ms": {
+            "CodeGen": 25215.59,
+            "CorePrep": 1578.11,
+            "CoreToStg": 3986.67,
+            "Desugar": 2804.99,
+            "Parser": 1739.34,
+            "Renamer/typechecker": 4758.2,
+            "Simplifier": 61399.56,
+            "WriteIface": 70.89,
+            "systool:as": 35.78,
+            "systool:cc": 0.72,
+            "systool:linker": 3.35
+          }
+        },
+        {
+          "position": 3,
+          "lane": "mlf-native",
+          "wall_seconds": 170.521392571,
+          "max_individual_rss_bytes": 3006717952,
+          "peak_tree_rss_bytes": 3016417280,
+          "fresh_groups": 6585,
+          "reused_groups": 0,
+          "modules": null,
+          "program_sha256": "952a45f664b6017493d35eb33a4e2e1eb283f8837c47bfe5c51dd3517496f626",
+          "cohort_endpoint_sha256": "4988feab659db5a11385c7b3e7ca8e43af536ea6639021910d48c6060fbdbfc1",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 123.233541996,
+              "user_seconds": 114.864772,
+              "system_seconds": 5.029233,
+              "max_individual_process_rss_bytes": 3006717952
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 46.969990219,
+              "user_seconds": 44.860898,
+              "system_seconds": 0.496073,
+              "max_individual_process_rss_bytes": 1380761600
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.254373271,
+              "user_seconds": 0.039797,
+              "system_seconds": 0.058615,
+              "max_individual_process_rss_bytes": 75153408
+            }
+          ],
+          "ghc_phase_ms": null
+        }
+      ],
+      "raw_cohort_sha256": "c58a99008fd75a77bdce58c9729479e571a93d31ef79e0cce7c4d7db839c6cb3",
+      "corrected_oracle_replay_sha256": null,
+      "oracles": [
+        {
+          "receipt_sha256": "14dc3bae3a7775846de457685f72d794946930c74f1374781fe84446b63290c7",
+          "command_count": 12,
+          "authored_output": "42\néλ中😀\n4\n128512\nend\n",
+          "raw_type_llvm_error_equal": true
+        },
+        {
+          "receipt_sha256": "5377f1a016279166de1b89ff2efa20bb52a2676c1749cbe636ad9d70065b841b",
+          "command_count": 12,
+          "authored_output": "42\néλ中😀\n4\n128512\nend\n",
+          "raw_type_llvm_error_equal": true
+        }
+      ]
+    }
+  ],
+  "original_profile": {
+    "group_count": 6585,
+    "raw_ms": 40936,
+    "record_ms": 5669,
+    "llvm_sha256": "6f88ed9338a4ee2274bbd7ea2b4f8fb3d5476b2f225de75a19162b686bdd67e5",
+    "raw_trace_sha256": "0c6d7491963e970525c883fac0f97689b322e973850f3d5be80e45953adb9801",
+    "top_by_raw_ms": [
+      {
+        "group_raw_ms": 14907,
+        "record_raw_ms": 202,
+        "members": [
+          "module_c1_mlf-compiler/0.3.0/target-e-emlf_14:MLF.Entry.Emlf15:runOrdinaryArgs5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 3518,
+        "record_raw_ms": 58,
+        "members": [
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen10:finishCase5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen10:lookupName5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen11:application5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen11:environment5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen11:stateWorker5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:buildWrapper5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:emitWorkerAt5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:evaluateBody5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:evaluateCase5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:executeSTLet5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:finishWorker5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:invokeResult5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:kernelAction5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen12:resultWorker5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen13:callbackFresh5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen13:executeSTTail5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen13:stateIOAction5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen14:evaluateResult5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen14:finishOrdinary5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen14:invokeOrdinary5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen14:producerEscape5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen14:producerWorker5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen15:constructFields5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen15:emitDemandedLet5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen15:workerArguments5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen16:denseStringTable5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen16:executeSTTailLet5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen16:suspendedGeneral5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen17:callbackWithClear5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen17:evaluateCaseTyped5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen17:executeSTFallback5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen17:recursiveBindings5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen18:evaluateResultCase5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen18:finishIntegerCases5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen18:finishOrdinaryBody5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen18:genericApplication5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen19:evaluateWithDemands5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen19:finishIntegerSwitch5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen19:finishOrdinaryValue5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen19:invokeProducerBoxed5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen19:materializzeProducer5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen19:workerArgumentsWith5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen20:emitDenseStringCases5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen20:emitIntegerReduction5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen20:executeSTWithDemands5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen20:invokeProducerRecipe5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen20:primitiveApplication5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen21:evaluateSkippingCases5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen21:producerCaptureValues5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen22:evaluateProducerPrefix5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen23:finishPartialStringCase5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen24:evaluateConstructorSpine5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen24:evaluateDeferredProducer5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen24:evaluateProducerTerminal5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen24:executeSTTailWithDemands5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen24:literalConstructorPrefix5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen25:evaluateBodySkippingCases5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen25:evaluateResultWithDemands5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen25:finishOrdinaryWithDemands5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen5:thunk5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen6:invoke5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen6:worker5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen7:wrapper5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen8:callback5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen8:evaluate5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen8:finishST5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen9:executeST5:value0:",
+          "module_c1_mlf-llvm/0.3.0/library_22:Bootstrap.LLVM.Codegen9:suspended5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 3024,
+        "record_raw_ms": 148,
+        "members": [
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit12:groundLambda5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit13:groundInferIn5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit15:groundAnnotated5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit15:groundCheckBody5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit15:groundInferWith5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit18:groundLetRecursive5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit22:groundInferApplication5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit25:groundImportedApplication5:value0:",
+          "module_c1_mlf-crates/0.3.0/library_23:Bootstrap.InferenceUnit9:groundLet5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 3009,
+        "record_raw_ms": 245,
+        "members": [
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint12:buildUnderIn5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint16:buildCoreUnderIn5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint20:planRecursiveGroupIn5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint21:buildRecursiveUnderIn5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint22:inferRecursiveGroupsIn5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint23:buildDictionaryPrefixIn5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint26:buildPreparedBranchUnderIn5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint26:buildRecursiveGroupUnderIn5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 591,
+        "record_raw_ms": 30,
+        "members": [
+          "module_c1_mlf-xmlf/0.3.0/library_17:Bootstrap.X.Check12:checkBinding5:value0:",
+          "module_c1_mlf-xmlf/0.3.0/library_17:Bootstrap.X.Check15:inferLetBinding5:value0:",
+          "module_c1_mlf-xmlf/0.3.0/library_17:Bootstrap.X.Check16:checkAlternative5:value0:",
+          "module_c1_mlf-xmlf/0.3.0/library_17:Bootstrap.X.Check17:inferApplications5:value0:",
+          "module_c1_mlf-xmlf/0.3.0/library_17:Bootstrap.X.Check19:inferRecursiveScope5:value0:",
+          "module_c1_mlf-xmlf/0.3.0/library_17:Bootstrap.X.Check21:inferWithConstructors5:value0:",
+          "module_c1_mlf-xmlf/0.3.0/library_17:Bootstrap.X.Check7:inferIn5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 576,
+        "record_raw_ms": 14,
+        "members": [
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser10:comparison5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser10:legacyAtom5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser10:sharedAtom5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser10:valueBlock5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser11:alternative5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser11:application5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser11:conjunction5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser11:disjunction5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser11:guardBranch5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser12:equationWith5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser12:legacyDoExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser12:sharedDoExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser12:sharedLevel45:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser12:sharedOrExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser12:sharedOrTail5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser13:concatenation5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser13:listQualifier5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser13:sharedAddExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser13:sharedAddTail5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser13:sharedAndExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser13:sharedAndTail5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser14:legacyPrefixed5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser14:multiplication5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser14:sharedBindExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser15:sharedApplyExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser15:sharedStatement5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser16:sharedConcatExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser16:sharedConcatTail5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser16:sharedLevel4Tail5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser16:valueDeclaration5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser17:groupedExpression5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser17:parenthesizzedAtom5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser17:sharedAtomChoices5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser18:equationExpression5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser18:sharedAfterOperand5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser18:sharedMultiplyExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser18:sharedMultiplyTail5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser20:applicationArguments5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser20:sharedListExpression5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser20:valueDeclarationWith5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser22:equationExpressionWith5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser24:parenthesizzedAtomChoices5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser4:atom5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser4:expr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser5:doLet5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser6:doExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser6:ifExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser6:lambda5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser7:letExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser7:operand5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser8:addition5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser8:caseExpr5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser8:equation5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser8:prefixed5:value0:",
+          "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser9:statement5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 321,
+        "record_raw_ms": 9,
+        "members": [
+          "module_c1_mlf-inference/0.3.0/library_17:Bootstrap.Classes13:planQualified5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_17:Bootstrap.Classes15:planQualifiedAt5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_17:Bootstrap.Classes19:planQualifiedSigned5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_17:Bootstrap.Classes21:planQualifiedFunction5:value0:",
+          "module_c1_mlf-inference/0.3.0/library_17:Bootstrap.Classes22:planQualifiedRecursive5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 312,
+        "record_raw_ms": 11,
+        "members": [
+          "module_c1_mlf-crates/0.3.0/library_27:Bootstrap.ArtifactStructure15:patternPlanWith5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 290,
+        "record_raw_ms": 10,
+        "members": [
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime11:resumeState5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime12:performState5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime12:recursiveEnv5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime14:runStateAction5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime14:runStateRegion5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime15:primitiveResult5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime16:runtimePrimitive5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime19:evaluateApplication5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime27:evaluateOrdinaryApplication5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime5:apply5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime6:choose5:value0:",
+          "module_c1_mlf-interpreter/0.3.0/library_17:Bootstrap.Runtime8:evaluate5:value0:"
+        ]
+      },
+      {
+        "group_raw_ms": 280,
+        "record_raw_ms": 14,
+        "members": [
+          "module_c1_mlf-inference/0.3.0/library_20:Bootstrap.Constraint33:closedDictionaryLambdasWithDomain5:value0:"
+        ]
+      }
+    ]
+  },
+  "notes": [
+    "Order in each cohort: MLF/GHC/GHC/MLF. One pinned logical CPU per comparison. Other experiments ran on separate cores.",
+    "Baseline timings and binaries are unchanged. The original checker rejected normal dependency provenance on stderr; post-timing replays used the stricter exact provenance check now in the PR.",
+    "The two baseline cohorts use CPU2; the published-head cohort uses CPU26. The within-cohort MLF/GHC ratios compare identical sources and one CPU. They do not estimate an isolated before/after speedup across cores.",
+    "Peak tree RSS sums sampled resident memory, including shared pages seen in multiple processes. Maximum individual process RSS is also recorded."
+  ]
+}
