@@ -15,6 +15,31 @@ module Package.Command where {
   usage :: String;
   usage =
     "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--gc-prefix DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n";
+  -- Plans and build caches keep the full snapshot. Only fetched packages
+  -- have a resolution identity independent of the working tree.
+  remoteLock :: J.Json -> J.Json;
+  remoteLock snapshot = let {
+    rows = S.filter (J.has "source") (J.values (J.get "packages" snapshot));
+    byName a b = compareString (J.getText "name" "" a) (J.getText "name" "" b)
+  } in J.Object [("format",J.num 2),("packages",J.Array (S.sortBy byName rows))];
+  checkDependencyLock :: String -> J.Json -> IO ();
+  checkDependencyLock path snapshot = do {
+    exists <- fileExists path;
+    let { expected = remoteLock snapshot };
+    if exists then do {
+      saved <- J.read path;
+      let { actual = if J.equal (J.get "format" saved) (J.num 1)
+                     then remoteLock saved else saved };
+      O.require (J.equal actual expected) "mlf.lock is stale; run mlfpkg lock"
+    } else O.require (S.null (J.values (J.get "packages" expected)))
+      "missing mlf.lock for remote dependencies; run mlfpkg lock"
+  };
+  writeDependencyLock :: String -> J.Json -> IO ();
+  writeDependencyLock path snapshot = let { lock = remoteLock snapshot } in
+    if S.null (J.values (J.get "packages" lock)) then do {
+      exists <- fileExists path;
+      if exists then O.run "" ["/bin/rm","-f",path] else ioReturn ()
+    } else do { J.write path lock; putStrLn path };
   options :: J.Json -> [] String -> IO ((,) J.Json ([] String));
   options config args =
     let {
@@ -457,11 +482,7 @@ module Package.Command where {
                                          lockPath = (M.packageRoot p ++ "/mlf.lock")
                                        };
                                        if J.getBool "locked" False config
-                                       then do {
-                                              saved <- J.read lockPath;
-                                              O.require (J.equal saved snapshot)
-                                                "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                            }
+                                       then checkDependencyLock lockPath snapshot
                                        else ioReturn ();
                                        if eqString action "plan"
                                        then do {
@@ -488,8 +509,7 @@ module Package.Command where {
                                        else if eqString action "lock"
                                             then do {
                                                    O.require (S.null rest) usage;
-                                                   J.write lockPath snapshot;
-                                                   putStrLn lockPath
+                                                   writeDependencyLock lockPath snapshot
                                                  }
                                             else if eqString action "release"
                                                  then case rest of {
@@ -668,11 +688,7 @@ module Package.Command where {
                                      lockPath = (M.packageRoot p ++ "/mlf.lock")
                                    };
                                    if J.getBool "locked" False config
-                                   then do {
-                                          saved <- J.read lockPath;
-                                          O.require (J.equal saved snapshot)
-                                            "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                        }
+                                   then checkDependencyLock lockPath snapshot
                                    else ioReturn ();
                                    if eqString action "plan"
                                    then do {
@@ -699,8 +715,7 @@ module Package.Command where {
                                    else if eqString action "lock"
                                         then do {
                                                O.require (S.null rest) usage;
-                                               J.write lockPath snapshot;
-                                               putStrLn lockPath
+                                               writeDependencyLock lockPath snapshot
                                              }
                                         else if eqString action "release"
                                              then case rest of {
@@ -873,11 +888,7 @@ module Package.Command where {
                                  lockPath = (M.packageRoot p ++ "/mlf.lock")
                                };
                                if J.getBool "locked" False config
-                               then do {
-                                      saved <- J.read lockPath;
-                                      O.require (J.equal saved snapshot)
-                                        "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                    }
+                               then checkDependencyLock lockPath snapshot
                                else ioReturn ();
                                if eqString action "plan"
                                then do {
@@ -904,8 +915,7 @@ module Package.Command where {
                                else if eqString action "lock"
                                     then do {
                                            O.require (S.null rest) usage;
-                                           J.write lockPath snapshot;
-                                           putStrLn lockPath
+                                           writeDependencyLock lockPath snapshot
                                          }
                                     else if eqString action "release"
                                          then case rest of {
@@ -1070,11 +1080,7 @@ module Package.Command where {
                              lockPath = (M.packageRoot p ++ "/mlf.lock")
                            };
                            if J.getBool "locked" False config
-                           then do {
-                                  saved <- J.read lockPath;
-                                  O.require (J.equal saved snapshot)
-                                    "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                }
+                           then checkDependencyLock lockPath snapshot
                            else ioReturn ();
                            if eqString action "plan"
                            then do {
@@ -1099,8 +1105,7 @@ module Package.Command where {
                            else if eqString action "lock"
                                 then do {
                                        O.require (S.null rest) usage;
-                                       J.write lockPath snapshot;
-                                       putStrLn lockPath
+                                       writeDependencyLock lockPath snapshot
                                      }
                                 else if eqString action "release"
                                      then case rest of {
@@ -1265,11 +1270,7 @@ module Package.Command where {
                                   lockPath = (M.packageRoot p ++ "/mlf.lock")
                                 };
                                 if J.getBool "locked" False config
-                                then do {
-                                       saved <- J.read lockPath;
-                                       O.require (J.equal saved snapshot)
-                                         "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                     }
+                                then checkDependencyLock lockPath snapshot
                                 else ioReturn ();
                                 if eqString action "plan"
                                 then do {
@@ -1296,8 +1297,7 @@ module Package.Command where {
                                 else if eqString action "lock"
                                      then do {
                                             O.require (S.null rest) usage;
-                                            J.write lockPath snapshot;
-                                            putStrLn lockPath
+                                            writeDependencyLock lockPath snapshot
                                           }
                                      else if eqString action "release"
                                           then case rest of {
@@ -1492,11 +1492,7 @@ module Package.Command where {
                                                lockPath = (M.packageRoot p ++ "/mlf.lock")
                                              };
                                              if J.getBool "locked" False config
-                                             then do {
-                                                    saved <- J.read lockPath;
-                                                    O.require (J.equal saved snapshot)
-                                                      "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                                  }
+                                             then checkDependencyLock lockPath snapshot
                                              else ioReturn ();
                                              if eqString action "plan"
                                              then do {
@@ -1524,8 +1520,7 @@ module Package.Command where {
                                              else if eqString action "lock"
                                                   then do {
                                                          O.require (S.null rest) usage;
-                                                         J.write lockPath snapshot;
-                                                         putStrLn lockPath
+                                                         writeDependencyLock lockPath snapshot
                                                        }
                                                   else if eqString action "release"
                                                        then case rest of {
@@ -1718,11 +1713,7 @@ module Package.Command where {
                                            lockPath = (M.packageRoot p ++ "/mlf.lock")
                                          };
                                          if J.getBool "locked" False config
-                                         then do {
-                                                saved <- J.read lockPath;
-                                                O.require (J.equal saved snapshot)
-                                                  "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                              }
+                                         then checkDependencyLock lockPath snapshot
                                          else ioReturn ();
                                          if eqString action "plan"
                                          then do {
@@ -1750,8 +1741,7 @@ module Package.Command where {
                                          else if eqString action "lock"
                                               then do {
                                                      O.require (S.null rest) usage;
-                                                     J.write lockPath snapshot;
-                                                     putStrLn lockPath
+                                                     writeDependencyLock lockPath snapshot
                                                    }
                                               else if eqString action "release"
                                                    then case rest of {
@@ -1933,11 +1923,7 @@ module Package.Command where {
                                        lockPath = (M.packageRoot p ++ "/mlf.lock")
                                      };
                                      if J.getBool "locked" False config
-                                     then do {
-                                            saved <- J.read lockPath;
-                                            O.require (J.equal saved snapshot)
-                                              "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                          }
+                                     then checkDependencyLock lockPath snapshot
                                      else ioReturn ();
                                      if eqString action "plan"
                                      then do {
@@ -1964,8 +1950,7 @@ module Package.Command where {
                                      else if eqString action "lock"
                                           then do {
                                                  O.require (S.null rest) usage;
-                                                 J.write lockPath snapshot;
-                                                 putStrLn lockPath
+                                                 writeDependencyLock lockPath snapshot
                                                }
                                           else if eqString action "release"
                                                then case rest of {
@@ -2140,11 +2125,7 @@ module Package.Command where {
                                    lockPath = (M.packageRoot p ++ "/mlf.lock")
                                  };
                                  if J.getBool "locked" False config
-                                 then do {
-                                        saved <- J.read lockPath;
-                                        O.require (J.equal saved snapshot)
-                                          "mlf.lock is stale; review local changes and run mlfpkg lock"
-                                      }
+                                 then checkDependencyLock lockPath snapshot
                                  else ioReturn ();
                                  if eqString action "plan"
                                  then do {
@@ -2171,8 +2152,7 @@ module Package.Command where {
                                  else if eqString action "lock"
                                       then do {
                                              O.require (S.null rest) usage;
-                                             J.write lockPath snapshot;
-                                             putStrLn lockPath
+                                             writeDependencyLock lockPath snapshot
                                            }
                                       else if eqString action "release"
                                            then case rest of {

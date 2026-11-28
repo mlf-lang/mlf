@@ -15,7 +15,7 @@ use matching stage-1 `MLF_COMPILER` and `MLF_PACKAGE_MANAGER` tools and set
 `MLF_GC_PREFIX` to BDWGC’s prefix. [Native bootstrap](README.md#build-and-run)
 
 - `./mlfpkg --locked build` builds native tools. Run `./mlfpkg lock` after
-  intentional source or manifest edits.
+  changes to remote dependency pins.
 - `.mlf-build/bin/emlf --run examples/modules/Main.emlf` checks imports, printing `25`.
 - `python3 tools/shared/build.py --typecheck-only --build-dir .mlf-build/ghc-typecheck`
   typechecks with GHC 9.14.1.
