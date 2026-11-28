@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One fresh build. Parent retains process-group guards and exact-child timing."""
 from pathlib import Path
+import crate_cli
 import argparse
 import json
 import resource
@@ -19,17 +20,17 @@ def pack(values):
     return ''.join(str(len(x))+':'+x for x in values)
 
 
-def mlf_commands(endpoint, emlf, spec, out):
+def mlf_commands(endpoint, emlf, spec, out, protocol='build'):
     if endpoint == 'crate-bootstrap-v1' or endpoint in PRODUCTION_ENDPOINTS:
-        emit = [emlf, '--crate-to-llvm-gc', out/'unit.mlfci']
+        emit = [emlf, *crate_cli.stage(protocol, 'interface'), out/'unit.mlfci']
         if endpoint == CACHED_ENDPOINT:
             emit += ['--cache', out/'codegen-cache', '--query-report', out/'codegen.json']
-        return [('source-to-checked', [emlf, '--compile-crate', spec, '-o', out/'unit'], None),
+        return [('source-to-checked', [emlf, *crate_cli.stage(protocol, 'checked'), spec, '-o', out/'unit'], None),
                 ('checked-to-llvm', emit, out/'unit.ll')]
     if endpoint == 'crate-fused-v1':
-        return [('source-to-llvm', [emlf, '--compile-crate-to-llvm-gc', spec, '-o', out/'unit'], out/'unit.ll')]
+        return [('source-to-llvm', [emlf, *crate_cli.stage(protocol, 'llvm'), spec, '-o', out/'unit'], out/'unit.ll')]
     if endpoint == 'crate-plan-v1':
-        return [('source-to-llvm', [emlf, '--compile-crate-plan', out/'build.plan', spec, '-o', out/'unit'],
+        return [('source-to-llvm', [emlf, *crate_cli.stage(protocol, 'planned'), out/'build.plan', spec, '-o', out/'unit'],
                  out/'unit.ll')]
     raise ValueError('unsupported compile endpoint: ' + endpoint)
 
@@ -122,7 +123,7 @@ def main():
                 (out/'build.plan').write_text(pack(['MLF-CRATE-PLAN-1',pack(entries)]))
             spec.write_text(pack(['MLF-CRATE-1','compiler-shapes/'+case['id'],'Main','false',
                 pack([pack(['Main',case['source']])]),pack(imports),str(query),setup['builtin']]))
-            for name, argv, target in mlf_commands(endpoint, emlf, spec, out):
+            for name, argv, target in mlf_commands(endpoint, emlf, spec, out, setup.get('crate_cli', 'legacy')):
                 run(name, argv, target)
         else:
             run('module-source-to-llvm',[emlf,'--emit-llvm-gc',case['source']],out/'unit.ll')

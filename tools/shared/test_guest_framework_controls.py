@@ -137,7 +137,7 @@ class MainFixture:
         self.after_command = None
 
     def compile(self, command, **kwargs):
-        spec = Path(command[command.index('--compile-crate') + 1])
+        spec = Path(command[command.index('checked') + 1])
         directory = spec.parent
         label = self.receipt()['commands'][-1]['label']
         fields = unpack(spec.read_text())

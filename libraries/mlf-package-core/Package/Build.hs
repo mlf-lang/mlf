@@ -282,16 +282,15 @@ module Package.Build where {
       O.mkdir (buildDirectory ++ "/commands");
       comp <- tool (J.getText "compiler" "emlf" options);
       help <- raw buildDirectory ((:) (J.getText "path" "" comp) ((:) "--help" []));
-      let {
-        queryReport = S.elem eqString "--query-report" (O.words help)
-      };
-      let {
-        fusedCodegen = queryReport &&
-          S.elem eqString "--compile-crate-to-llvm-gc" (O.words help) &&
-          S.elem eqString "--codegen-cache" (O.words help)
-      };
-      let { nativeCrates = S.all (\flag -> S.elem eqString flag (O.words help))
-              ["--crate-library-to-llvm", "--crate-to-native-llvm", "--native-plan-sha256"] };
+      let { capabilities = O.words help;
+            supports option = S.elem eqString option capabilities;
+            unified = supports "crate-build-v1";
+            queryReport = supports "--query-report";
+            fusedCodegen = queryReport && supports "--codegen-cache" &&
+              (unified || supports "--compile-crate-to-llvm-gc");
+            nativeCrates = if unified then supports "--link-mode" && supports "--native-request"
+              else supports "--native-plan-sha256" && supports "--crate-library-to-llvm" &&
+                supports "--crate-to-native-llvm" };
       implementation <-
         if S.elem eqString "--implementation-identity" (O.words help)
         then raw buildDirectory
@@ -367,7 +366,7 @@ module Package.Build where {
       };
       let {
         identity =
-          J.set "implementation-identity" (J.str (O.trim implementation))
+          J.set "compiler-unified-build" (J.Boolean unified) (J.set "implementation-identity" (J.str (O.trim implementation))
             (J.set "compiler-fused-codegen" (J.Boolean fusedCodegen)
              (J.set "compiler-query-report" (J.Boolean queryReport)
                (J.set "ir-flags" (J.stringArray irFlags)
@@ -378,7 +377,7 @@ module Package.Build where {
                                 ((:) ((,) "prefix" (J.str prefix))
                                    ((:) ((,) "dlls" dlls) []))))
                           baseIdentity
-                   else baseIdentity))))
+                   else baseIdentity)))))
       };
       let {
         baseBuilder =
@@ -456,9 +455,26 @@ module Package.Build where {
   -- release and another release's bundled copy share one compiler identity.
   importPath :: J.Json -> String;
   importPath result = J.getText "import_artifact" (artifactPath result) result;
+  -- A shared-aware seed may bootstrap this manager before the compiler itself
+  -- has been rebuilt. Keep its private wire protocol at this boundary only.
+  compilerArguments b argv = case argv of {
+    (:) tool ((:) "build" ((:) "--emit" rest)) ->
+      if eqString tool (compiler b) && S.not (J.getBool "compiler-unified-build" False (tools b))
+      then case rest of {
+        (:) "checked" tail -> (:) tool ((:) "--compile-crate" tail);
+        (:) "library-llvm" tail -> (:) tool ((:) "--crate-library-to-llvm" tail);
+        (:) "llvm" ((:) "--interface" tail) -> (:) tool
+          ((:) (if S.elem eqString "--native-dependencies" tail
+                then "--crate-to-native-llvm" else "--crate-to-llvm-gc") tail);
+        (:) "llvm" tail -> (:) tool ((:) "--compile-crate-to-llvm-gc" tail);
+        _ -> argv
+      } else argv;
+    _ -> argv
+  };
   capture :: Builder -> String -> [] String -> String -> String -> IO String;
-  capture b cwd argv input output =
+  capture b cwd command input output =
     do {
+      let { argv = compilerArguments b command };
       report <- J.read (reportPath b);
       let {
         stem =
@@ -1094,14 +1110,14 @@ module Package.Build where {
                case codegenIdentity of {
                  Nothing -> do {
                    ignored <- capture b work
-                     [compiler b, "--compile-crate", work ++ "/crate.spec", "-o", work ++ "/unit"] "" "";
+                     [compiler b, "build", "--emit", "checked", work ++ "/crate.spec", "-o", work ++ "/unit"] "" "";
                    ioReturn ()
                  };
                  Just ((,) identity []) -> do {
                    codegen <- codegenDirectory b identity;
                    O.mkdir codegen;
                    ignored <- capture b work
-                     [compiler b, "--compile-crate-to-llvm-gc", work ++ "/crate.spec", "-o", work ++ "/unit",
+                     [compiler b, "build", "--emit", "llvm", work ++ "/crate.spec", "-o", work ++ "/unit",
                       "--codegen-cache", codegen, "--query-report", work ++ "/retained-codegen-query.json"]
                      "" (work ++ "/retained.ll");
                    present <- fileExists (work ++ "/retained-codegen-query.json");
@@ -1110,7 +1126,7 @@ module Package.Build where {
                  Just ((,) _ rows) -> do {
                    let { report = work ++ "/retained-native-report.json" };
                    nativeArgs <- nativeArguments b work rows report;
-                   ignored <- capture b work (S.append [compiler b, "--compile-crate-to-llvm-gc", work ++ "/crate.spec",
+                   ignored <- capture b work (S.append [compiler b, "build", "--emit", "llvm", work ++ "/crate.spec",
                      "-o", work ++ "/unit"] nativeArgs)
                      "" (work ++ "/retained.ll");
                    present <- fileExists report;
@@ -1197,8 +1213,8 @@ module Package.Build where {
       then Mode.Decision identity Mode.CheckedIR "admitted pinned checked release"
       else if cached then Mode.Decision identity Mode.CheckedIR "reused checked crate"
       else Mode.Decision identity Mode.Source "compiled package sources");
-    if prime && supportsNativeCrates b && S.not (released || cached)
-      then primeNativeLibrary b metadata else ioReturn ();
+    if prime && supportsNativeCrates b && S.not released
+      then ensureNativeLibrary b metadata cached else ioReturn ();
     ioReturn result
   };
   checkedLibraryResult b p dependencies noPrelude =
@@ -1391,8 +1407,19 @@ module Package.Build where {
     result <- Native.producerInputs (J.get "native-crate-target" (tools b)) metadata;
     case result of { Left message -> O.fatal message; Right inputs -> ioReturn inputs }
   };
-  primeNativeLibrary b metadata = do {
+  primeNativeLibrary b metadata = ensureNativeLibrary b metadata False;
+  ensureNativeLibrary b metadata cached = do {
     inputs <- nativeLibraryInputs b metadata;
+    -- An IR-only build can already have published the checked crate. Build a
+    -- missing native provider on demand; an existing damaged provider still
+    -- goes through ordinary checked-IR fallback during artifact admission.
+    existing <- if cached then do {
+      key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs);
+      directoryExists (cacheDirectory b ++ "/" ++ key)
+    } else ioReturn False;
+    if existing then ioReturn () else buildNativeLibrary b metadata inputs
+  };
+  buildNativeLibrary b metadata inputs = do {
     identity <- nativeSymbol b (J.getText "crate_id" "" inputs);
     let { validate path = do {
       checked <- Native.admit path inputs identity;
@@ -1400,8 +1427,9 @@ module Package.Build where {
     } };
     ignored <- cachedCheckedResult b nativeLibraryKind inputs validate (\work -> do {
       let { ir = work ++ "/library.ll"; contract = work ++ "/contract.json" };
-      emitted <- capture b work [compiler b, "--crate-library-to-llvm", metadata,
-        "--native-identity", identity, "--native-contract", contract] "" ir;
+      options <- nativeRequest b work (J.object [(,) "kind" (J.str "library"),
+        (,) "identity" (J.str identity), (,) "contract" (J.str contract)]);
+      emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
       status <- J.read contract;
       if eqString (J.getText "status" "" status) "eligible" then do {
         compiled <- capture b work (S.append ((:) (clang b) (llvmObjectFlags b J.empty))
@@ -1491,6 +1519,18 @@ module Package.Build where {
     }
   };
   eligibleNative row = eqString (J.getText "status" "" row) "eligible";
+  nativeRequestPath work = work ++ "/native-request.json";
+  nativeRequest b work request = do {
+    let { path = nativeRequestPath work };
+    J.write path (J.set "format" (J.str "mlf-native-request-v1") request);
+    -- Only the older shared-aware bootstrap compiler needs argv-expanded pins.
+    if J.getBool "compiler-unified-build" False (tools b) then ioReturn ["--native-request", path]
+    else if eqString (J.getText "kind" "" request) "library" then ioReturn [
+      "--native-identity", J.getText "identity" "" request, "--native-contract", J.getText "contract" "" request]
+    else ioReturn ["--native-dependencies", J.getText "dependencies" "" request,
+      "--native-plan-sha256", J.getText "sha256" "" request, "--native-target", J.getText "target" "" request,
+      "--native-report", J.getText "report" "" request]
+  };
   nativeArguments b work rows report = do {
     let { target = work ++ "/native-target.json"; plan = work ++ "/native-plan.json" };
     J.write target (J.get "native-crate-target" (tools b));
@@ -1498,8 +1538,8 @@ module Package.Build where {
     J.write plan (info [(,) "format" (J.str Native.pinnedPlanFormat),
       (,) "target_sha256" (J.str targetHash), (,) "dependencies" (J.Array (S.map (J.get "pinned") rows))]);
     digest <- fileDigest plan;
-    ioReturn ["--native-dependencies", plan, "--native-plan-sha256", digest,
-      "--native-target", target, "--native-report", report]
+    nativeRequest b work (J.object [(,) "kind" (J.str "program"), (,) "dependencies" (J.str plan),
+      (,) "sha256" (J.str digest), (,) "target" (J.str target), (,) "report" (J.str report)])
   };
   nativeChoiceKey row = J.Object (S.filter (\((,) key _) -> S.not (eqString key "contract")) (J.items row));
   -- The compile action publishes these outputs in its ordinary immutable
@@ -1627,14 +1667,8 @@ module Package.Build where {
                };
                let {
                  arguments =
-                   (:) (compiler b)
-                     ((:) "--crate-to-llvm-gc"
-                        ((:) (crate ++ "/unit.mlfci")
-                           ((:) "--cache"
-                              ((:) codegen
-                                 (if explicitReport
-                                  then (:) "--query-report" ((:) report [])
-                                  else [])))))
+                   S.append [compiler b, "build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci",
+                             "--cache", codegen] (if explicitReport then ["--query-report", report] else [])
                };
                if S.not (S.null native) then do {
                  let { output = work ++ "/native-report.json" };
@@ -1643,7 +1677,7 @@ module Package.Build where {
                    O.copy (crate ++ "/retained.ll") (work ++ "/program.ll");
                    O.copy (crate ++ "/retained-native-report.json") output
                  } else do {
-                   ignored <- capture b work (S.append [compiler b, "--crate-to-native-llvm", crate ++ "/unit.mlfci"]
+                   ignored <- capture b work (S.append [compiler b, "build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci"]
                      nativeArgs) "" (work ++ "/program.ll");
                    ioReturn ()
                  };
@@ -2136,11 +2170,9 @@ module Package.Build where {
     };
   preparePublications :: String -> [] J.Json -> IO String;
   -- No published destination has changed when this recovery journal is written.
-  preparePublications buildDirectory files =
+  preparePublications buildDirectory = preparePublicationsAt (publicationRoot buildDirectory) (buildDirectory ++ "/bin");
+  preparePublicationsAt base destinationDir files =
     do {
-      let {
-        base = publicationRoot buildDirectory
-      };
       O.mkdir base;
       transaction <- temporaryDirectory base (base ++ "/transaction.");
       O.mkdir (transaction ++ "/new");
@@ -2160,7 +2192,7 @@ module Package.Build where {
                  name = J.getText "name" "" row
                };
                let {
-                 destination = (buildDirectory ++ ("/bin/" ++ name))
+                 destination = (O.join destinationDir name)
                };
                let {
                  expected = J.getText "sha256" "" row
@@ -2214,7 +2246,8 @@ module Package.Build where {
   rollbackPublications :: String -> String -> [] J.Json -> IO Bool;
   -- Validate all backups and destinations before restoring anything. A changed
   -- unrelated file is never overwritten by recovery; keep the journal instead.
-  rollbackPublications buildDirectory transaction entries =
+  rollbackPublications buildDirectory = rollbackPublicationsAt (buildDirectory ++ "/bin");
+  rollbackPublicationsAt destinationDir transaction entries =
     do {
       checks <-
         S.mapM
@@ -2227,7 +2260,7 @@ module Package.Build where {
                  old = J.getText "old" "" row
                };
                let {
-                 destination = (buildDirectory ++ ("/bin/" ++ name))
+                 destination = (O.join destinationDir name)
                };
                isDirectory <- directoryExists destination;
                current <-
@@ -2256,7 +2289,7 @@ module Package.Build where {
                         old = J.getText "old" "" row
                       };
                       let {
-                        destination = (buildDirectory ++ ("/bin/" ++ name))
+                        destination = (O.join destinationDir name)
                       };
                       current <- publicationDigest destination;
                       if eqString current old
@@ -2293,7 +2326,8 @@ module Package.Build where {
            }
     };
   recoverPublication :: String -> String -> IO ();
-  recoverPublication buildDirectory transaction =
+  recoverPublication buildDirectory = recoverPublicationAt (buildDirectory ++ "/bin");
+  recoverPublicationAt destinationDir transaction =
     do {
       committed <- fileExists (transaction ++ "/committed");
       journal <- fileExists (transaction ++ "/journal.json");
@@ -2301,18 +2335,16 @@ module Package.Build where {
       then O.remove transaction
       else do {
              entries <- publicationEntries transaction;
-             restored <- rollbackPublications buildDirectory transaction entries;
+             restored <- rollbackPublicationsAt destinationDir transaction entries;
              O.require restored
                ("cannot restore interrupted publication; preserved backups in " ++ transaction);
              O.remove transaction
            }
     };
   recoverPublications :: String -> IO ();
-  recoverPublications buildDirectory =
+  recoverPublications buildDirectory = recoverPublicationsAt (publicationRoot buildDirectory) (buildDirectory ++ "/bin");
+  recoverPublicationsAt base destinationDir =
     do {
-      let {
-        base = publicationRoot buildDirectory
-      };
       present <- directoryExists base;
       if S.not present
       then ioReturn ()
@@ -2321,14 +2353,15 @@ module Package.Build where {
              S.mapM_
                (\name ->
                   if O.starts "transaction." name
-                  then recoverPublication buildDirectory (base ++ ("/" ++ name))
+                  then recoverPublicationAt destinationDir (base ++ ("/" ++ name))
                   else ioReturn ())
                (S.sortBy compareString names)
            }
     };
   commitPublicationFiles :: String ->
                             String -> (String -> String -> IO Int) -> [] J.Json -> IO Bool;
-  commitPublicationFiles buildDirectory transaction move entries =
+  commitPublicationFiles buildDirectory = commitPublicationFilesAt (buildDirectory ++ "/bin");
+  commitPublicationFilesAt destinationDir transaction move entries =
     case entries of {
       [] ->
         do {
@@ -2340,30 +2373,31 @@ module Package.Build where {
           let {
             name = J.getText "name" "" row
           };
-          code <- move (transaction ++ ("/new/" ++ name)) (buildDirectory ++ ("/bin/" ++ name));
+          code <- move (transaction ++ ("/new/" ++ name)) (O.join destinationDir name);
           if (code /= 0)
           then ioReturn False
-          else commitPublicationFiles buildDirectory transaction move rest
+          else commitPublicationFilesAt destinationDir transaction move rest
         }
     };
   publishFilesUsing :: String -> (String -> String -> IO Int) -> [] J.Json -> IO Bool;
   -- Cleanup failure does not turn a completed commit into a failed command.
   -- A committed journal can safely be cleaned by the next locked command.
-  publishFilesUsing buildDirectory move files =
+  publishFilesUsing buildDirectory = publishFilesAt (publicationRoot buildDirectory) (buildDirectory ++ "/bin");
+  publishFilesAt base destinationDir move files =
     if S.null files
     then ioReturn True
     else do {
-           recoverPublications buildDirectory;
-           transaction <- preparePublications buildDirectory files;
+           recoverPublicationsAt base destinationDir;
+           transaction <- preparePublicationsAt base destinationDir files;
            entries <- publicationEntries transaction;
-           success <- commitPublicationFiles buildDirectory transaction move entries;
+           success <- commitPublicationFilesAt destinationDir transaction move entries;
            if success
            then do {
                   ignored <- publicationRemove transaction;
                   ioReturn True
                 }
            else do {
-                  restored <- rollbackPublications buildDirectory transaction entries;
+                  restored <- rollbackPublicationsAt destinationDir transaction entries;
                   O.require restored
                     ("publication failed and rollback is pending; preserved backups in " ++
                      transaction);

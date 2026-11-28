@@ -6,6 +6,7 @@ module Package.Scheduler where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as S;
+  import qualified Bootstrap.Host as Host;
   import qualified Bootstrap.Dependency as D;
   import qualified Bootstrap.IndexVec as V;
   import qualified Bootstrap.IntSet as IS;
@@ -44,6 +45,58 @@ module Package.Scheduler where {
     } in
     M.buildPackageGraph (J.getText "root" "" value) ps
       (S.map moduleFrom (J.values (J.get "modules" value)));
+  strategyKeys = ["crate-layout", "schedule", "link-mode"];
+  strategyFlag flag = S.elem eqString flag ["--crate-layout", "--schedule", "--link-mode"];
+  hasStrategy config = S.any (\key -> J.has key config) strategyKeys;
+  -- Keep only options which select compilation inputs or strategy. A consumer
+  -- chooses its own private work directory and publication destination.
+  resolvedPlan graph snapshot config = J.object [
+    (,) "format" (J.str "mlf-build-plan-v1"), (,) "graph" (graphJson graph),
+    (,) "snapshot" snapshot, (,) "options" (J.object
+      (S.filter (\row -> S.not (eqString (S.fst row) "compiler" && J.equal (S.snd row) (J.str "")) &&
+        S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang pkg-config runtime gc-prefix timeout pgo-generate pgo-target pgo-use offline locked")))
+        (J.items config)))];
+  strategyArguments config = S.concatMap (\key ->
+    if J.has key config then ["--" ++ key, J.getText key "" config] else []) strategyKeys;
+  effectiveStrategy b selected = let {
+    config = B.config b; pkg = M.rootPackage (B.graph b); name = J.getText "name" "" selected;
+    useNative = B.supportsNativeCrates b && S.null (J.items (B.pgoForTarget b pkg name));
+    strategy = J.object [(,) "crate-layout" (J.getOr "crate-layout" (J.str "multi") config),
+      (,) "schedule" (J.getOr "schedule" (J.str "split") config),
+      (,) "link-mode" (J.getOr "link-mode" (J.str (if useNative then "native" else "ir")) config)]
+  } in strategy;
+  planJob b selected = J.set "strategy" (effectiveStrategy b selected)
+    (J.set "selection" selected (job "build-plan" ("assemble-" ++ requestKey selected) []));
+  runPlanJob b selected = do {
+    let { work = B.directory b; plan = work ++ "/build-plan.json";
+          resultPath = work ++ "/compiler-report.json"; output = B.executable b (work ++ "/program");
+          strategy = J.get "strategy" selected;
+          name = J.getText "name" "" (J.get "selection" selected);
+          config = B.config b;
+          -- Workers execute from their private directory. Preserve the paths
+          -- the parent resolved even when the user selected relative tools.
+          path key = J.getText "path" "" (J.get key (B.tools b));
+          settings = J.set "compiler" (J.str (path "compiler")) (J.set "clang" (J.str (path "clang"))
+            (J.set "pkg-config" (J.str (path "pkg-config"))
+            (J.set "runtime" (J.get "runtime-path" (B.tools b)) config))) };
+    J.write plan (resolvedPlan (B.graph b) (B.initial b) settings);
+    ignored <- B.capture b work (S.append [B.compiler b, "build", "--plan", plan, "--target", name,
+      "--build-dir", work ++ "/compiler", "--cache-dir", B.cacheDirectory b,
+      "--build-report", resultPath, "-o", output] (strategyArguments strategy)) "" "";
+    report <- J.read resultPath;
+    let { result = J.get "result" report };
+    O.require (J.getBool "complete" False report && J.equal (J.get "strategy" report) strategy &&
+      eqString (J.getText "target" "" report) name && eqString (J.getText "output" "" report) output)
+      "compiler build report does not match the requested target and strategy";
+    artifact <- checkedArtifact name result;
+    O.require (eqString artifact (B.cacheDirectory b ++ "/" ++ J.getText "key" "" result))
+      "compiler plan returned an artifact outside the selected cache";
+    actual <- fileDigest output;
+    O.require (J.equal (J.get (O.base output) (J.get "files" result)) (J.str actual))
+      "compiler output differs from its target artifact";
+    mergeReport b name report;
+    ioReturn result
+  };
   request name target publish =
     B.info
       ((:) ((,) "name" (J.str name))
@@ -245,11 +298,12 @@ module Package.Scheduler where {
           kind = J.getText "kind" "" selected;
           noPrelude = J.getBool "no-prelude" False selected;
           closed = J.getBool "closed-llvm" False selected;
+          ir = eqString (J.getText "link-mode" "" selected) "ir";
           profile = J.getObject "profile" selected };
     if eqString kind "library"
-    then B.libraryResultUsing (S.not closed) b (jobPackage graph selected) dependencies noPrelude
+    then B.libraryResultUsing (S.not (closed || ir)) b (jobPackage graph selected) dependencies noPrelude
     else if eqString kind "target"
-    then let { compile = if closed then B.compileTargetCrateResult
+    then let { compile = if closed || ir then B.compileTargetCrateResult
              else \builder pkg kind identity entry modules deps mode ->
                B.compilePackageTarget builder pkg kind identity entry modules deps mode profile }
          in compile b (M.rootPackage graph) ("target-" ++ J.getText "name" "" selected)
@@ -263,6 +317,7 @@ module Package.Scheduler where {
         object <- fileDigest (crate ++ "/unit.mlfco");
         let { identity = J.getText "identity" "" selected };
         if closed then B.emitCrateResult b identity crate metadata object
+          else if ir then B.emitCrateResultUsing b identity crate metadata object (Just [])
           else B.emitPackageCrate b identity crate metadata object profile
       };
       _ -> O.fatal "LLVM emission requires exactly one target crate"
@@ -301,6 +356,56 @@ module Package.Scheduler where {
       [] -> O.fatal "empty LLVM target plan"
     }
   };
+  -- The package supervisor and direct emlf builds run the same actions. They
+  -- differ only in where their verified predecessor receipts come from.
+  executeAction b gc dependency selected = do {
+      let { p = M.rootPackage (B.graph b); profile = J.getObject "profile" selected };
+      dependencies <- S.mapM dependency (J.getStrings "dependencies" selected);
+      let { kind = J.getText "kind" "" selected };
+      if eqString kind "build-plan" then runPlanJob b selected
+        else if isCompileJob selected then runCompileJob b selected dependencies
+        else if eqString kind "runtime" then B.runtimeObjectWithPgoResult b gc profile
+        else if eqString kind "object" then do {
+          emitted <- dependency (J.getText "emitted" "" selected);
+          B.nativeLLVMObjectWithPgoResult b emitted profile
+        } else if eqString kind "link" then do {
+          llvm <- dependency (J.getText "llvm" "" selected);
+          runtime <- dependency (J.getText "runtime" "" selected);
+          emitted <- dependency (J.getText "emitted" "" selected);
+          B.linkPackageResult b llvm runtime emitted gc profile
+        } else if eqString kind "assemble" then do {
+          crate <- dependency (J.getText "crate" "" selected);
+          emitted <- dependency (J.getText "emitted" "" selected);
+          linked <- dependency (J.getText "linked" "" selected);
+          let { request = J.get "selection" selected };
+          B.assembleTargetResult b p (J.getText "name" "" request) (J.get "target" request)
+            crate emitted linked profile
+        } else O.fatal "unsupported build action"
+  };
+  splitJobs link jobs = S.map (\selected -> if isCompileJob selected
+    then J.set "link-mode" (J.str link) selected else selected) jobs;
+  executeSplitTarget :: B.Builder -> String -> J.Json -> Bool -> IO J.Json;
+  executeSplitTarget b name target native = do {
+    jobs <- planTarget b [] (request name target True);
+    gc <- B.gcFlags b;
+    let { run done selected = do {
+      let { identity = jobId selected;
+            dependency key = case S.lookup eqString key done of {
+              Just result -> checkedArtifact key result;
+              Nothing -> O.fatal ("missing target prerequisite: " ++ key)
+            } };
+      start <- Host.phaseClock;
+      result <- executeAction b gc dependency selected;
+      end <- Host.phaseClock;
+      B.record b "stages" (J.object [(,) "name" (J.get "id" selected), (,) "wall_ms" (J.num (end - start))]);
+      ioReturn ((:) ((,) identity result) done)
+    } };
+    results <- S.foldM run [] (splitJobs (if native then "native" else "ir") jobs);
+    case S.lookup eqString ("assemble-e-" ++ name) results of {
+      Just result -> ioReturn result;
+      Nothing -> O.fatal "split plan did not assemble the requested target"
+    }
+  };
   -- Reading every predecessor manifest is part of the worker contract even
   -- for non-crate actions. No worker infers readiness from file existence.
   worker contextPath invocation identity =
@@ -332,38 +437,7 @@ module Package.Scheduler where {
             (J.get "initial" context)
       };
       b <- B.isolate base private;
-      let {
-        p = M.rootPackage graph
-      };
-      let {
-        gc = J.get "gc" context
-      };
-      let {
-        profile = J.getObject "profile" selected
-      };
-      let {
-        dependency = artifactOf directory invocation
-      };
-      dependencies <- S.mapM dependency (J.getStrings "dependencies" selected);
-      let { kind = J.getText "kind" "" selected };
-      result <- if isCompileJob selected then runCompileJob b selected dependencies
-        else if eqString kind "runtime" then B.runtimeObjectWithPgoResult b gc profile
-        else if eqString kind "object" then do {
-          emitted <- dependency (J.getText "emitted" "" selected);
-          B.nativeLLVMObjectWithPgoResult b emitted profile
-        } else if eqString kind "link" then do {
-          llvm <- dependency (J.getText "llvm" "" selected);
-          runtime <- dependency (J.getText "runtime" "" selected);
-          emitted <- dependency (J.getText "emitted" "" selected);
-          B.linkPackageResult b llvm runtime emitted gc profile
-        } else if eqString kind "assemble" then do {
-          crate <- dependency (J.getText "crate" "" selected);
-          emitted <- dependency (J.getText "emitted" "" selected);
-          linked <- dependency (J.getText "linked" "" selected);
-          let { request = J.get "selection" selected };
-          B.assembleTargetResult b p (J.getText "name" "" request) (J.get "target" request)
-            crate emitted linked profile
-        } else O.fatal "unsupported build action";
+      result <- executeAction b (J.get "gc" context) (artifactOf directory invocation) selected;
       report <- J.read (B.reportPath b);
       J.write (resultPath directory identity)
         (B.info
@@ -421,7 +495,7 @@ module Package.Scheduler where {
       (J.items report);
   -- A killed coordinator releases its lock before every descendant is reaped.
   -- Fresh paths keep late writes from those workers out of the next build.
-  execute b libraryOnly requests =
+  execute b buildExecutables libraryOnly requests =
     do {
       let {
         limit = J.getText "jobs" "1" (B.config b)
@@ -434,7 +508,26 @@ module Package.Scheduler where {
       helper <- runner b;
       setEnv "MLF_BUILD_RUNNER" (J.getText "path" "" helper);
       gc <- if S.null requests then ioReturn J.empty else B.gcFlags b;
-      planned <- planTargets b [] requests;
+      let { strategy = hasStrategy (B.config b) };
+      O.require (S.not strategy || J.getBool "compiler-unified-build" False (B.tools b))
+        "compiler does not support package build strategies";
+      O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target";
+      let { config = B.config b;
+            delegated = buildExecutables && S.not libraryOnly &&
+              (eqString (J.getText "schedule" "split" config) "fused" ||
+               eqString (J.getText "crate-layout" "multi" config) "single");
+            explicitNative = eqString (J.getText "link-mode" "" config) "native" };
+      O.require (S.not explicitNative || (B.supportsNativeCrates b &&
+        S.all (\selected -> S.null (J.items (B.pgoForTarget b (M.rootPackage (B.graph b))
+          (J.getText "name" "" selected)))) requests))
+        "native crate linking requires a compatible target without whole-program PGO";
+      if buildExecutables && J.getBool "compiler-unified-build" False (B.tools b)
+      then S.mapM_ (\selected -> B.record b "build_strategies"
+        (J.set "target" (J.get "name" selected) (effectiveStrategy b selected))) requests else ioReturn ();
+      planned <- if delegated then ioReturn (S.map (planJob b) requests) else do {
+        detailed <- planTargets b [] requests;
+        ioReturn (if J.has "link-mode" config then splitJobs (J.getText "link-mode" "" config) detailed else detailed)
+      };
       let {
         jobs =
           if libraryOnly

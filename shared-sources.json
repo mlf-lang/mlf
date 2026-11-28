@@ -549,6 +549,11 @@
       "role": "implementation"
     },
     {
+      "module": "MLF.PlanBuild",
+      "path": "bootstrap/MLF/PlanBuild.hs",
+      "role": "implementation"
+    },
+    {
       "module": "MLF.NativeBuild",
       "path": "bootstrap/MLF/NativeBuild.hs",
       "role": "implementation"

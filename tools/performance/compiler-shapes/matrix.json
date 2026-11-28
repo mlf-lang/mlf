@@ -120,9 +120,9 @@
   "endpoints": {
     "crate-bootstrap-v1": {
       "status": "measured",
-      "summary": "GHC-hosted shared-source bootstrap crate producer: --compile-crate (source to checked) then --crate-to-llvm-gc (checked to LLVM), then ordinary Clang -O2. This is NOT the installed emlf SOURCE -o driver.",
+      "summary": "GHC-hosted shared-source bootstrap crate producer: build --emit checked (source to checked) then build --emit llvm --interface (checked to LLVM), then ordinary Clang -O2. This is NOT the installed emlf SOURCE -o driver.",
       "producer": "tools/shared/build.py --bootstrap-only --optimization 2",
-      "driver": "PRODUCER/bin/emlf --compile-crate SPEC -o UNIT; PRODUCER/bin/emlf --crate-to-llvm-gc UNIT.mlfci; clang -O2 UNIT.ll",
+      "driver": "PRODUCER/bin/emlf build --emit checked SPEC -o UNIT; PRODUCER/bin/emlf build --emit llvm --interface UNIT.mlfci; clang -O2 UNIT.ll",
       "compiles_user_program_fresh": true,
       "reused_inputs": ["fixed builtin checked pair (.mlfci/.mlfco)", "prebuilt host MLF.Primitive package", "runtime.o", "GHC and Clang toolchains"],
       "cache_boundary": "each leg gets a private, empty query cache directory that is inventoried and deleted after correctness checks; no target objects, .hi/.o files, LLVM or executables are reused between legs"
@@ -150,7 +150,7 @@
       "status": "measured",
       "summary": "GHC-hosted compiler checks the declared dependency and Main in one process and links the checked snapshots from that process. GHC builds both modules from source with --make -j1 -O2.",
       "producer": "tools/shared/build.py --bootstrap-only --optimization 2",
-      "driver": "PRODUCER/bin/emlf --compile-crate-plan PLAN SPEC -o UNIT; clang -O2 UNIT.ll",
+      "driver": "PRODUCER/bin/emlf build --emit llvm --steps PLAN SPEC -o UNIT; clang -O2 UNIT.ll",
       "compiles_user_program_fresh": true,
       "reused_inputs": ["fixed builtin checked pair (.mlfci/.mlfco)", "prebuilt host MLF.Primitive package", "runtime.o", "GHC and Clang toolchains"],
       "cache_boundary": "All declared dependencies and instrumented groups are compiled from source in each leg. Neither compiler can reuse earlier target output."
@@ -159,7 +159,7 @@
       "status": "measured",
       "summary": "GHC-hosted single-invocation checked crate to LLVM; publishes the same checked object and query cache, then links the retained checked root. Separate from the two-process crate-bootstrap-v1 endpoint.",
       "producer": "tools/shared/build.py --bootstrap-only --optimization 2",
-      "driver": "PRODUCER/bin/emlf --compile-crate-to-llvm-gc SPEC -o UNIT; clang -O2 UNIT.ll",
+      "driver": "PRODUCER/bin/emlf build --emit llvm SPEC -o UNIT; clang -O2 UNIT.ll",
       "compiles_user_program_fresh": true,
       "reused_inputs": [
         "fixed builtin checked pair (.mlfci/.mlfco)",

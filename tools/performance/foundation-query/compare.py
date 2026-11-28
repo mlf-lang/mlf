@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the Foundation cold/warm/edit comparison on two actual emlf binaries."""
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -12,6 +13,9 @@ import sys
 import tempfile
 import threading
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'compiler-shapes'))
+import crate_cli
 
 
 def framed(fields):
@@ -27,8 +31,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+@functools.cache
+def checked_command(binary):
+    return [binary, *crate_cli.stage(crate_cli.detect(binary), 'checked')]
+
+
 def compile_crate(binary, spec, prefix, verify_all=False):
-    argv = [str(binary), '--compile-crate', str(spec), '-o', str(prefix)]
+    argv = [*checked_command(binary), str(spec), '-o', str(prefix)]
     if verify_all:
         argv.insert(1, '-Zincremental-verify-ich')
     env = dict(os.environ, GHCRTS='', GHC_ENVIRONMENT='-', LANG='C.UTF-8', LC_ALL='C.UTF-8', TZ='UTC')

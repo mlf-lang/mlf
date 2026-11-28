@@ -497,10 +497,19 @@ each executable or native test is another crate depending on its package's
 library and direct dependency libraries. Module import cycles within a crate are
 valid. Crate dependency cycles are rejected with their dependency chain.
 
-The compiler's low-level package-driver protocol is
-`emlf --compile-crate SPEC -o PREFIX`. It writes `.mlfci` semantic metadata,
+To build the same target with a particular layout, schedule, and link strategy,
+pass the resolved plan to the compiler:
+
+```sh
+./mlfpkg --manifest examples/packages/mlf-package.json plan > example-plan.json
+emlf build --plan example-plan.json --target hello --crate-layout multi --schedule fused --link-mode ir -o hello
+./hello
+```
+
+The compiler's low-level checked-artifact command is
+`emlf build --emit checked SPEC -o PREFIX`. It writes `.mlfci` semantic metadata,
 `.mlfco` checked implementation fragments, and a `.queries` reuse report.
-`--show-crate`, `--link-crate`, `--run-crate`, and `--crate-to-llvm[-gc]` consume
+`--show-crate`, `--link-crate`, `--run-crate`, and `build --emit llvm --interface` consume
 `.mlfci` paths. See the [artifact and cache contract](docs/crate-compilation.md)
 for the specification format and validation boundaries.
 
@@ -1444,7 +1453,7 @@ The [compiler shape benchmark](tools/performance/compiler-shapes/README.md)
 measures cold compilation of identical shared-Haskell sources to native executables.
 The standard matrix covers 25 program shapes at 8, 32, 128, 1,024 and 8,192
 units. Each size has six paired MLF and GHC builds. The default MLF endpoint
-emits LLVM and checked artifacts with `--compile-crate-to-llvm-gc`, then links
+emits LLVM and checked artifacts with `emlf build --emit llvm`, then links
 with Clang at `-O2`.
 
 ```sh

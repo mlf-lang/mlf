@@ -4,6 +4,11 @@ import hashlib
 import itertools
 import json
 import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/performance/compiler-shapes"))
+import crate_cli
 
 
 def frame(fields):
@@ -28,7 +33,7 @@ def check_crates(run, work, compiler, reference=None):
         spec.write_text(frame(["MLF-CRATE-1", identity, entry, "true" if no_prelude else "false",
             frame([frame([source.stem, str(source)])]), frame(dependencies),
             str(cache), str(work / "builtin/unit")]))
-        run([exe, "--compile-crate", spec, "-o", prefix])
+        run([exe, *commands[exe], spec, "-o", prefix])
         result = {ext: hashlib.sha256(prefix.with_suffix(ext).read_bytes()).hexdigest()
                   for ext in (".mlfci", ".mlfco", ".queries")}
         if products.setdefault(name, result) != result:
@@ -37,6 +42,7 @@ def check_crates(run, work, compiler, reference=None):
     compilers = {"candidate": compiler}
     if reference is not None:
         compilers = {"previous": reference.resolve(strict=True), **compilers}
+    commands = {binary: crate_cli.stage(crate_cli.detect(binary), "checked") for binary in compilers.values()}
     for producer, client in itertools.product(compilers, repeat=2):
         compile_unit(compilers[producer], "library", lib, "lib", "", [])
         compile_unit(compilers[client], "client", app, "client", "Client", [str(work / "library.mlfci")])

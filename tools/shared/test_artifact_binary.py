@@ -627,7 +627,7 @@ def main():
                 require(remaining > 0, 'native closure compile deadline exceeded')
                 prefix = Path(component['prefix'])
                 runner.run('native-compile-crate-' + component['name'],
-                           [compiler, '--compile-crate', component['spec'], '-o', prefix],
+                           [compiler, 'build', '--emit', 'checked', component['spec'], '-o', prefix],
                            timeout=remaining)
                 for extension in ('.mlfci', '.mlfco', '.queries'):
                     require(regular(prefix.with_suffix(extension)).stat().st_size > 0,
@@ -656,7 +656,7 @@ def main():
                     record['native_crate_outputs'][str(path.relative_to(crate))] = {
                         'bytes': path.stat().st_size, 'sha256': digest}
             save(); postcheck()
-            runner.run('native-crate-to-llvm', [compiler, '--crate-to-llvm', crate / 'fixture.mlfci'], timeout=300)
+            runner.run('native-crate-to-llvm', [compiler, 'build', '--emit', 'llvm', '--interface', crate / 'fixture.mlfci'], timeout=300)
             # Consume the captured IR directly; no duplicate or external scratch.
             ir = regular(output / 'native-crate-to-llvm.stdout')
             require(ir.stat().st_size > 0, 'empty native LLVM')

@@ -32,7 +32,7 @@ the producer identity, and the SHA-256 of the emitted and cached LLVM.
 
 The default measured endpoint is `crate-fused-v1`:
 
-- `PRODUCER/bin/emlf --compile-crate-to-llvm-gc SPEC -o UNIT` (source to checked xMLF and LLVM in one invocation)
+- `PRODUCER/bin/emlf build --emit llvm SPEC -o UNIT` (source to checked xMLF and LLVM in one invocation)
 - `clang -O2 -Wno-override-module UNIT.ll runtime.o -lgc -lgmp -lm -lpthread -ldl`
 
 This is the low-level crate route over a **bootstrap-only** producer
@@ -84,7 +84,7 @@ the retained checked root to the ordinary linker and LLVM backend. Its stage
 names are `source-to-llvm` and `llvm-to-executable`. `matrix.json` supplies the
 same default to `bench.py list/prepare/run/all` and the direct prepare/run tools.
 The explicit `--endpoint crate-bootstrap-v1` option preserves the two-process
-route: `--compile-crate` followed by `--crate-to-llvm-gc`, then the same Clang
+route: `build --emit checked` followed by `build --emit llvm --interface`, then the same Clang
 link. Use that option in both preparation and execution when reproducing an old
 cohort. Old setup files and recorded cohort labels are never silently changed;
 an endpoint mismatch is rejected, and different endpoints cannot be pooled.

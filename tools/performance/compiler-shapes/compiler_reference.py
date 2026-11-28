@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 import command_runner
+import crate_cli
 import provenance
 
 
@@ -73,7 +74,7 @@ def prepare_fixed_dependencies(setup, reference, output, helper=None):
     output = Path(output).resolve()
     before = h.authenticate(producer, source)
     recipe_pins = {str(path.resolve()): h.sha(path)
-                   for path in (PREPARE, Path(__file__), Path(command_runner.__file__), Path(h.__file__))}
+                   for path in (PREPARE, Path(crate_cli.__file__), Path(__file__), Path(command_runner.__file__), Path(h.__file__))}
     log_path = output.with_name(output.name + '-prepare.log')
     with log_path.open('x') as log:
         result = subprocess.run([sys.executable, '-B', PREPARE,

@@ -27,6 +27,31 @@ A saved xMLF file can enter the backend directly. For example,
 `emlf --xmlf-to-llvm term.xmlf` parses and checks the target before emitting LLVM.
 `emlf --help tools` lists the other stage entry points.
 
+## Building a planned target
+
+`mlfpkg plan` resolves package ownership, dependencies and targets. With
+`--locked`, it also checks the package lock. `emlf build --plan` consumes this
+plan and writes the final executable at `-o`.
+
+```sh
+mlfpkg --locked plan > plan.json
+emlf build --plan plan.json --target app --crate-layout multi --schedule fused --link-mode native -o app
+```
+
+| Option | Effect |
+|---|---|
+| `--crate-layout single\|multi` | Select a single compilation unit or preserve the separate library and target crates. Single layout requires compatible module ownership and package boundaries. |
+| `--schedule split\|fused` | Exchange checked artifacts between compiler processes, or retain them in one compiler session. Fused compilation also writes checked artifacts. |
+| `--link-mode ir\|native` | Compose checked implementations into whole-program LLVM, or select eligible native library objects and use checked IR for remaining dependencies. |
+
+For a saved plan without strategy options, `emlf build` defaults to multi-crate,
+fused, whole-program IR compilation. Explicit CLI options override the saved options.
+Change one option at a time on the same target when comparing strategies.
+`--build-dir DIR` selects a fresh working directory, `--cache-dir DIR` selects
+the persistent cache, and `--build-report FILE` records the selected strategies
+and build result. The default report is `build-report.json` in the work directory.
+Precompiled release dependencies retain their package identity.
+
 ## Root and inference boundaries
 
 An implicit crate covers the file's resolved module closure. An import establishes
@@ -144,14 +169,23 @@ rg '^dependency ' build.log
 jq '.dependency_modes' .mlf-build/build-report.json
 ```
 
-The package manager records the native compiler handoff in `native-plan.json`
-and `native-target.json`. A build tool can use the same stage with an
-independently pinned plan:
+The package manager writes a versioned native request for the compiler. A
+program request identifies the dependency plan, its digest, the target contract
+and the report path:
+
+```json
+{
+  "format": "mlf-native-request-v1",
+  "kind": "program",
+  "dependencies": "/build/native-plan.json",
+  "sha256": "<SHA-256 of the dependency plan>",
+  "target": "/build/native-target.json",
+  "report": "/build/native-report.json"
+}
+```
 
 ```sh
-emlf --crate-to-native-llvm "$ROOT_INTERFACE" \
-  --native-dependencies "$PLAN" --native-plan-sha256 "$PLAN_SHA256" \
-  --native-target "$TARGET" --native-report "$REPORT" >program.ll
+emlf build --emit llvm --interface "$ROOT_INTERFACE" --native-request "$REQUEST" > program.ll
 ```
 
 The plan binds the target, dependency interfaces, typed contract, and machine

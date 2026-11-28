@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """One fresh compiler build; outer exact-child runner owns all resource guards."""
 from pathlib import Path
+import sys
 import argparse,json,resource,subprocess,time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'compiler-shapes'))
+import crate_cli
 
 
 def main():
@@ -29,12 +33,13 @@ def main():
         run('source-to-'+lane,[setup['ghc'],*flags,job['wrapper']])
     else:
         emlf=Path(job['producer'])/'bin/emlf'
+        protocol=job.get('crate_cli', setup.get('crate_cli', 'legacy'))
         if lane in ['mlf-checked','mlf-native']:
-            run('source-to-checked',[emlf,'--compile-crate',out/'crate.spec','-o',out/'unit'])
+            run('source-to-checked',[emlf,*crate_cli.stage(protocol, 'checked'),out/'crate.spec','-o',out/'unit'])
             prefix=out/'unit'
         else:prefix=Path(job['checked_prefix'])
         if lane in ['mlf-llvm','mlf-native']:
-            run('checked-to-llvm',[emlf,'--crate-to-llvm-gc',str(prefix)+'.mlfci'],out/'unit.ll')
+            run('checked-to-llvm',[emlf,*crate_cli.stage(protocol, 'interface'),str(prefix)+'.mlfci'],out/'unit.ll')
         if lane=='mlf-native':
             run('llvm-to-executable',[setup['clang'],'-O2','-Wno-override-module',out/'unit.ll',setup['runtime'],*setup['libs'],'-lm','-lpthread','-ldl','-o',out/'program'])
         elif lane not in ['mlf-checked','mlf-llvm']:raise ValueError('unknown MLF lane')

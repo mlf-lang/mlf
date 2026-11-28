@@ -15,8 +15,8 @@ BDWGC collects during pure evaluation. GMP, BDWGC and libm are required for all
 native builds. `GC_DEBUG`, allocation auditing, small heaps, disabled interior
 pointers, incremental collection and semantic regression coverage remain.
 
-`--emit-llvm`, `--xmlf-to-llvm[-io]` and `--crate-to-llvm` emit compact-GC.
-Their existing `-gc` CLI spellings remain aliases. Package profiles default to
+`--emit-llvm`, `--xmlf-to-llvm[-io]` and `build --emit llvm --interface` emit compact-GC.
+The source and xMLF stages also accept their existing `-gc` spellings. Package profiles default to
 `compact-gc`; `compiler` remains a compatibility alias. An explicit `standard`
 manifest profile is rejected. Code generation cache keys identify the new fixed
 ABI and format, preventing reuse of the former selectable-layout cache entries.

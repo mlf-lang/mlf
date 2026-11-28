@@ -406,23 +406,25 @@ def compile_crate(spec, prefix):
     for suffix in ['.mlfci', '.mlfco']:
         pathlib.Path(prefix + suffix).write_text(ABI)
 args = sys.argv[1:]
-if args[0] == '--crate-to-llvm-gc':
-    if pathlib.Path(args[1]).read_text() != ABI:
+if args[:4] == ['build', '--emit', 'llvm', '--interface']:
+    if pathlib.Path(args[4]).read_text() != ABI:
         sys.exit('checked ABI mismatch')
     print(ABI)
 elif args[0] == '--emit-llvm-gc':
     print(ABI)
 else:
-    if args[0] == '--compile-crate-plan':
-        plan = fields(pathlib.Path(args[1]).read_text())
+    if args[:4] == ['build', '--emit', 'llvm', '--steps']:
+        plan = fields(pathlib.Path(args[4]).read_text())
         for entry in fields(plan[1]):
             spec, prefix = fields(entry)
             compile_crate(spec, prefix)
-        spec = args[2]
+        spec = args[5]
     else:
-        spec = args[1]
+        if args[:2] != ['build', '--emit'] or args[2] not in ('checked', 'llvm'):
+            sys.exit('unexpected compiler arguments')
+        spec = args[3]
     compile_crate(spec, args[args.index('-o')+1])
-    if args[0] != '--compile-crate':
+    if args[2] != 'checked':
         print(ABI)
 ''')
         fixed = folder / 'fixed'
@@ -434,7 +436,7 @@ else:
         runtime.write_text(abi)
         return {'complete': True, 'source': str(source), 'producer': str(producer),
                 'clang': str(self.clang), 'ghc': str(self.ghc), 'builtin': str(builtin),
-                'runtime': str(runtime), 'libs': ['-l' + abi], 'endpoint': 'crate-bootstrap-v1',
+                'runtime': str(runtime), 'crate_cli': 'build', 'libs': ['-l' + abi], 'endpoint': 'crate-bootstrap-v1',
                 'identity': {'producer_receipt_sha256': digest(producer / 'receipt.json'),
                              'producer_emlf_sha256': digest(producer / 'bin/emlf'),
                              'builtin_prelude_sha256': digest(producer / 'bin/builtin-prelude')},
@@ -1315,7 +1317,7 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(generate.expected('retained_packet_dependency', 8, x),
                                  generate.expected('delayed_packet_fanout', 8, x))
         endpoint=bench.measured_endpoint('crate-plan-v1')
-        self.assertIn('--compile-crate-plan', endpoint['driver'])
+        self.assertIn('build --emit llvm --steps', endpoint['driver'])
         self.assertEqual(worker.mlf_stage_names('crate-plan-v1'), ['source-to-llvm','llvm-to-executable'])
 
     def test_three_stage_curried_shape_has_separate_inputs_and_oracle(self):
@@ -1431,12 +1433,18 @@ class ScheduleTests(unittest.TestCase):
             [Path('/candidate/bin/emlf'), '--native-target-flags', triple],
             [Path('/baseline/bin/emlf'), '--help']])
 
+    def test_historical_producer_retains_its_stage_arguments(self):
+        command, = worker.mlf_commands('crate-plan-v1', Path('/emlf'), Path('/spec'), Path('/out'),
+                                       protocol='legacy')
+        self.assertEqual(command[1], [Path('/emlf'), '--compile-crate-plan', Path('/out/build.plan'),
+                                      Path('/spec'), '-o', Path('/out/unit')])
+
     def test_fused_endpoint_has_its_own_command_and_stages(self):
         endpoint = bench.measured_endpoint('crate-fused-v1')
-        self.assertIn('--compile-crate-to-llvm-gc', endpoint['driver'])
+        self.assertIn('build --emit llvm', endpoint['driver'])
         self.assertEqual(worker.mlf_stage_names('crate-fused-v1'), ['source-to-llvm','llvm-to-executable'])
         commands = worker.mlf_commands('crate-fused-v1', Path('/emlf'), Path('/spec'), Path('/out'))
-        self.assertEqual(commands[0][1], [Path('/emlf'),'--compile-crate-to-llvm-gc',Path('/spec'),'-o',Path('/out/unit')])
+        self.assertEqual(commands[0][1], [Path('/emlf'),'build','--emit','llvm',Path('/spec'),'-o',Path('/out/unit')])
         self.assertEqual(commands[0][2], Path('/out/unit.ll'))
         self.assertEqual(worker.mlf_stage_names('crate-bootstrap-v1'), STAGES)
         with self.assertRaises(ValueError):

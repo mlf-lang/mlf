@@ -136,12 +136,16 @@ def check_pinned_link(runner, compiler, dep, package, linked, expected):
     native_objects = {row['path'] for row in linked.values()}
 
     def emit(name, wanted=None):
-        request = work / (name + '.plan.json')
-        request.write_text(json.dumps(plan) + '\n')
+        dependencies = work / (name + '.plan.json')
+        dependencies.write_text(json.dumps(plan) + '\n')
         output = work / (name + '.report.json')
-        result = runner.run(name, [compiler, '--crate-to-native-llvm', root,
-                            '--native-dependencies', request, '--native-plan-sha256', sha(request),
-                            '--native-target', target, '--native-report', output],
+        request = work / (name + '.native-request.json')
+        request.write_text(json.dumps({
+            'format': 'mlf-native-request-v1', 'kind': 'program', 'dependencies': str(dependencies),
+            'sha256': sha(dependencies), 'target': str(target), 'report': str(output),
+        }) + '\n')
+        result = runner.run(name, [compiler, 'build', '--emit', 'llvm', '--interface', root,
+                            '--native-request', request],
                             status=0 if wanted else 1, expected=None if wanted else b'')
         if wanted is None:
             if dep.encode() not in result.stderr or output.exists():

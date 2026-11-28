@@ -550,7 +550,7 @@ existingBuildFailureCases =
    separate <- B.buildParallel (directory ++ "/separate") compiler compiler (directory ++ "/Main.mlfci") runtime [] 10.0
    (,) binary sample <- H.right separate
    let command = J.getStrings "command" (S.head (V.array "stages" sample))
-   H.assert (S.elem eqString "--crate-to-llvm-gc" command && S.not (S.elem eqString "--emit-llvm-gc" command)) "interface native build selected wrong frontend"
+   H.assert (S.elem eqString "--interface" command && S.not (S.elem eqString "--emit-llvm-gc" command)) "interface native build selected wrong frontend"
    unsetEnv "MLF_MOCK_BUILD"))
  )) ((:) ((,) "test_parallel_phase_failure_and_timeout_reap_every_child" (do
   check "test_parallel_phase_failure_and_timeout_reap_every_child" (H.withScratch (\directory -> do

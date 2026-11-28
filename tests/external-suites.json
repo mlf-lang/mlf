@@ -34,6 +34,26 @@
       "--framework-list"
     ]
   },
+  "build-strategies": {
+    "kind": "events",
+    "ids": [
+      "build-strategies/single-split-ir",
+      "build-strategies/single-split-native",
+      "build-strategies/single-fused-ir",
+      "build-strategies/single-fused-native",
+      "build-strategies/multi-split-ir",
+      "build-strategies/multi-split-native",
+      "build-strategies/multi-fused-ir",
+      "build-strategies/multi-fused-native",
+      "build-strategies/rejected-inputs",
+      "build-strategies/retired-stage-options"
+    ],
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_build_strategies.py"
+    ]
+  },
   "candidate-smoke-cli": {
     "kind": "events",
     "ids": [

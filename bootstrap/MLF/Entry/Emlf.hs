@@ -15,6 +15,7 @@ module MLF.Entry.Emlf where {
   import qualified MLF.PreparedCompiler as Prepared;
   import qualified Package.DependencyMode as Mode;
   import qualified MLF.NativeBuild as NativeBuild;
+  import qualified MLF.PlanBuild as PlanBuild;
   import qualified Bootstrap.X.Check as Check;
   import qualified Bootstrap.X.Checked as Checked;
   import qualified Bootstrap.X.Parser as Parse;
@@ -143,9 +144,9 @@ module MLF.Entry.Emlf where {
     [file, "-o", prefix] -> compile file prefix DirectLLVM;
     [file, "-o", prefix, "--codegen-cache", cache, "--query-report", report] ->
       compile file prefix (CachedLLVM cache report);
-    (:) file ((:) "-o" ((:) prefix options)) -> case NativeCommand.arguments options of {
-      Just ((,) plan report) -> compile file prefix (NativeLLVM plan report);
-      Nothing -> fatal crateUsage
+    [file, "-o", prefix, "--native-request", request] -> do {
+      (,) plan report <- NativeCommand.programRequest request;
+      compile file prefix (NativeLLVM plan report)
     };
     _ -> fatal crateUsage
   };
@@ -170,24 +171,30 @@ module MLF.Entry.Emlf where {
         (CrateSession.compiledInterfaces compiled) (CrateSession.compiledObject compiled)) printChunks
     }
   };
+  buildCommand mode paths arguments = case arguments of {
+    (:) "--emit" ((:) "checked" rest) -> compileCrateCommand False rest;
+    (:) "--emit" ((:) "llvm" ((:) "--steps" ((:) plan rest))) -> compileCratePlanCommand plan rest;
+    ["--emit", "llvm", "--interface", file, "--native-request", request] -> do {
+      (,) plan report <- NativeCommand.programRequest request;
+      ioBind (NativeCommand.emitFile plan report file) printChunks
+    };
+    (:) "--emit" ((:) "llvm" ((:) "--interface" rest)) -> emitCheckedCrate rest;
+    (:) "--emit" ((:) "llvm" rest) -> compileCrateLLVMCommand False rest;
+    ["--emit", "library-llvm", file, "--native-request", request] -> do {
+      (,) identity contract <- NativeCommand.libraryRequest request;
+      ioBind (NativeCommand.emitLibrary file identity contract) printChunks
+    };
+    _ -> if L.elem eqString "--plan" arguments then PlanBuild.run emitExecutable arguments
+      else NativeBuild.run mode paths arguments
+  };
   runArgs :: PreludeMode -> [] String -> [] String -> IO ();
   runArgs mode paths arguments = case arguments of {
     ["--test-parity-batch", request] -> testParityBatch request;
-    (:) "--compile-crate-plan" ((:) plan rest) -> compileCratePlanCommand plan rest;
-    (:) "--compile-crate-to-llvm-gc" rest -> compileCrateLLVMCommand False rest;
-    (:) "--crate-library-to-llvm" rest -> case rest of {
-      [file, "--native-identity", identity, "--native-contract", contract] -> ioBind (NativeCommand.emitLibrary file identity contract) printChunks;
-      _ -> fatal crateUsage
-    };
-    (:) "--crate-to-native-llvm" rest -> case rest of {
-      (:) file options -> case NativeCommand.arguments options of {
-        Just ((,) plan report) -> ioBind (NativeCommand.emitFile plan report file) printChunks;
-        Nothing -> fatal crateUsage
-      };
-      _ -> fatal crateUsage
-    };
-    (:) "-Zincremental-verify-ich" ((:) "--compile-crate-to-llvm-gc" rest) -> compileCrateLLVMCommand True rest;
-    (:) "-Zincremental-verify-ich" ((:) "--compile-crate" rest) -> compileCrateCommand True rest;
+    (:) "build" rest -> buildCommand mode paths rest;
+    (:) "-Zincremental-verify-ich" ((:) "build" ((:) "--emit" ((:) "checked" rest))) ->
+      compileCrateCommand True rest;
+    (:) "-Zincremental-verify-ich" ((:) "build" ((:) "--emit" ((:) "llvm" rest))) ->
+      compileCrateLLVMCommand True rest;
     (:) "--compile" rest -> NativeBuild.run mode paths rest;
     ["--native-target-flags", triple] -> putStrLn (J.render (J.stringArray (O.nativeTargetFlags triple)));
     ["--native-install-info"] -> do {
@@ -215,17 +222,17 @@ module MLF.Entry.Emlf where {
     (:) first _ -> eqString first "-o" || eqString first "--build-dir" ||
       (stringLength first > 0 && stringCodeAt first 0 /= 45)
   };
+  emitCheckedCrate rest = case rest of {
+    [file] -> crateCommand EmitSource [] file;
+    [file, "--cache", cache] -> cachedCrateUsing cache file Nothing;
+    [file, "--cache", cache, "--query-report", report] -> cachedCrateUsing cache file (Just report);
+    _ -> fatal crateUsage
+  };
   runOrdinaryArgs :: PreludeMode -> [] String -> [] String -> IO ();
   runOrdinaryArgs mode paths arguments = let {
     source = sourceCommand mode paths;
     runWith action rest = case splitArguments rest of {
       (,) input args -> action args input
-    };
-    emitCrate rest = case rest of {
-      [file] -> crateCommand EmitSource [] file;
-      [file, "--cache", cache] -> cachedCrateUsing cache file Nothing;
-      [file, "--cache", cache, "--query-report", report] -> cachedCrateUsing cache file (Just report);
-      _ -> fatal usage
     }
   } in case arguments of {
     ["--help"] -> putStr usage;
@@ -245,7 +252,6 @@ module MLF.Entry.Emlf where {
     (:) "--xmlf-to-llvm-gc" rest -> targetCommand EmitTarget [] rest;
     (:) "--xmlf-to-llvm-io" rest -> targetCommand EmitIOTarget [] rest;
     (:) "--xmlf-to-llvm-io-gc" rest -> targetCommand EmitIOTarget [] rest;
-    (:) "--compile-crate" rest -> compileCrateCommand False rest;
     ["--show-crate", file] -> do {
       result <- CrateArtifact.showInterfaceFile file;
       case result of { Left message -> fatal message; Right text -> putStr text }
@@ -255,8 +261,6 @@ module MLF.Entry.Emlf where {
       (,) [file] args -> crateCommand RunSource args file;
       _ -> fatal usage
     };
-    (:) "--crate-to-llvm" rest -> emitCrate rest;
-    (:) "--crate-to-llvm-gc" rest -> emitCrate rest;
     _ -> source (PrintSource False) [] arguments
   };
   -- The frozen legacy seed bridge uses this native identity. The final shared
@@ -552,7 +556,7 @@ module MLF.Entry.Emlf where {
   usage :: String;
   usage =
     "Usage: emlf [--no-prelude] [-i DIR ...] FILE -o OUTPUT [--build-dir FRESH]\n" ++
-    "       emlf [--no-prelude] [-i DIR ...] [ACTION] [INPUT]\n\n" ++
+    "       emlf build --plan PLAN --target NAME -o OUTPUT\n       emlf [--no-prelude] [-i DIR ...] [ACTION] [INPUT]\n\n" ++
     "Compile a file to an executable with -o. Build a package or workspace with mlfpkg build.\n" ++
     "For the actions below, INPUT is a file, --expr SOURCE, or - for standard input.\n" ++
     "Omit INPUT to read standard input. Use -i to add a module search directory and --no-prelude to disable the implicit Prelude.\n\n" ++
@@ -565,8 +569,8 @@ module MLF.Entry.Emlf where {
     "  emlf --run-xmlf [XMLF_FILE] [-- ARG ...]   Run an IO program.\n" ++
     "  emlf --xmlf-to-llvm [XMLF_FILE]            Write LLVM IR.\n\n" ++
     "Use emlf --version for the compiler version or emlf --help tools for stage and package commands.\n\n" ++
-    -- Released package managers and benchmark tools probe these exact words.
-    "Tool capabilities: --implementation-identity --compile-crate-to-llvm-gc --compile-crate-plan --codegen-cache --query-report --native-target-flags --crate-library-to-llvm --crate-to-native-llvm --native-plan-sha256\n";
+    -- Package managers and benchmark tools probe these exact words.
+    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request\n";
   toolsUsage :: String;
   toolsUsage =
     "Source and xMLF stages\n" ++
@@ -588,14 +592,12 @@ module MLF.Entry.Emlf where {
   crateUsage :: String;
   crateUsage =
     "Crate compilation\n" ++
-    "  emlf [-Zincremental-verify-ich] --compile-crate SPEC -o PREFIX\n" ++
-    "  emlf [-Zincremental-verify-ich] --compile-crate-to-llvm-gc SPEC -o PREFIX [--codegen-cache DIR --query-report FILE]\n" ++
-    "  emlf --compile-crate-plan PLAN SPEC -o PREFIX [--codegen-cache DIR --query-report FILE]\n" ++
-    "  emlf --crate-library-to-llvm FILE.mlfci --native-identity SHA256 --native-contract FILE\n" ++
-    "  emlf --crate-to-native-llvm FILE.mlfci --native-dependencies PLAN --native-plan-sha256 SHA256 --native-target TARGET.json --native-report FILE\n" ++
-    "  The retained crate commands accept the same native plan options.\n" ++
+    "  emlf build --plan FILE [--target NAME] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] -o OUTPUT\n" ++
+    "  emlf build --emit checked|llvm SPEC -o PREFIX [--codegen-cache DIR --query-report FILE]\n" ++
+    "  emlf build --emit llvm --steps PLAN SPEC -o PREFIX\n" ++
+    "  emlf build --emit llvm --interface FILE.mlfci [--cache DIR --query-report FILE]\n" ++
+    "  emlf build --emit library-llvm FILE.mlfci --native-request FILE\n" ++
     "  emlf --show-crate FILE.mlfci\n" ++
     "  emlf --link-crate FILE.mlfci\n" ++
-    "  emlf --run-crate FILE.mlfci [-- ARG ...]\n" ++
-    "  emlf --crate-to-llvm[-gc] FILE.mlfci [--cache DIR [--query-report FILE]]\n"
+    "  emlf --run-crate FILE.mlfci [-- ARG ...]\n"
 }

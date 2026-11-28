@@ -249,6 +249,8 @@ def source_compiler_command(argv):
             args = args[1:]
         else:
             break
+    if args and args[0] == 'build':
+        return len(args) > 1 and args[1] != '--emit' and '--plan' not in args[1:]
     return (not args or not str(args[0]).startswith('-') or args[0] in
             ('-', '-o', '--build-dir', '--expr', '--type', '--run', '--compile',
              '--emit-llvm', '--emit-llvm-gc', '--emit-native-llvm'))
