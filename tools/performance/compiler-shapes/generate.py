@@ -257,6 +257,23 @@ readRows x batch = case batch of {
         args = ' '.join(['x'] + [f'(addInt x {i})' for i in range(1, 8)])
         rows = ''.join(f'WideMore (make{i} {args}) (' for i in range(1, n + 1))
         return HEADER + declarations + f'entry x = readRows x ({rows}WideEnd' + ')' * n + ');\n' + MAIN
+    elif family == 'wide_private_and_shared_captures':
+        names = [f'a{i}' for i in range(n)]
+        fields = ' '.join(['Fields', *['Int'] * n])
+        values = ' '.join(['Fields', *[f'(addInt x {i})' for i in range(n)]])
+        pattern = ' '.join(['Fields', *names])
+        total = balanced(names, lambda a, b: f'(addInt {a} {b})') if names else '0'
+        declarations = f'''data Fields = {fields};
+data Saved = Saved Int (Int -> Int) Int;
+fields steps x = if ltInt 0 steps then fields (subInt steps 1) x else {values};
+save input = case input of {{
+  {pattern} -> Saved {total} (\\arg -> addInt arg {total}) (panic "unused")
+}};
+use saved = case saved of {{
+  Saved delayed f ignored -> addInt (addInt delayed delayed) (addInt (f 1) (f 2))
+}};
+'''
+        expression = 'use (save (fields (andInt x 1) x))'
     elif family == 'captured_thunk_fanout':
         declarations = '''data Row = Row Int Int Int Int;
 data Batch = End | More Row Batch;
@@ -1173,6 +1190,8 @@ def expected(family, n, x):
             # Four adjacent products expand to 4*x^2 + 28*x + 68.
             return n * (4*x*x + 28*x + 68) + offsets
         return n*x - offsets
+    if family == 'wide_private_and_shared_captures':
+        return 4 * (n * x + n * (n - 1) // 2) + 3
     if family == 'captured_thunk_fanout':
         if x < 0:
             return x*n*(n+1)//2 + n*(9-x)*(2*x+3)

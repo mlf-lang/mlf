@@ -855,6 +855,17 @@ class ScheduleTests(unittest.TestCase):
                             for i in range(count))
                 self.assertEqual(generate.expected(family, count, value), total)
 
+    def test_wide_private_and_shared_captures(self):
+        family = 'wide_private_and_shared_captures'
+        for width in (0, 1, 7, 8, 9, 64):
+            source = generate.program(family, width)
+            self.assertIn('addInt (f 1) (f 2)', source)
+            self.assertIn('(panic "unused")', source)
+            for value in (-13, 0, 7, 28):
+                captured = sum(range(value, value + width))
+                self.assertEqual(generate.expected(family, width, value),
+                                 captured + captured + (1 + captured) + (2 + captured))
+
     def test_captured_thunk_fanout_selects_fields_at_runtime(self):
         family = 'captured_thunk_fanout'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])

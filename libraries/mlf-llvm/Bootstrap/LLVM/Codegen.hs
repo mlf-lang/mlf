@@ -108,7 +108,9 @@ module Bootstrap.LLVM.Codegen where {
       Left error -> Left error;
       Right ((,) entry out) -> let {
         needs symbol = S.member compareString symbol (workers out);
-        support = L.concat [constructorDefinitions needs, thunkAllocationDefinition,
+        clearDeclaration = if needs clearSlotsIntrinsic
+          then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
+        support = L.concat [clearDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
           thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
       } in
         Right
@@ -378,16 +380,26 @@ module Bootstrap.LLVM.Codegen where {
     "  %partial = tail call ptr @mlf_closure(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
+  clearSlotsIntrinsic :: String;
+  clearSlotsIntrinsic = "@llvm.memset.p0.i64";
+  clearPrivateSlots :: Int -> Build ();
+  clearPrivateSlots count =
+    if count < 8 then L.mapM_ (\index -> storeEnvironment "%env" index "null") (L.range 0 (count - 1))
+    else do {
+      -- Slot zero follows the count word. Clear precisely the pointer array
+      -- after its last load, before any user code or allocation can run.
+      modify (\state -> withWorkers (S.insert compareString clearSlotsIntrinsic (workers state)) state);
+      first <- environmentSlot "%env" 0;
+      emit ("  call void " ++ clearSlotsIntrinsic ++ "(ptr align 8 " ++ first ++
+        ", i8 0, i64 " ++ showInt (count * 8) ++ ", i1 false)")
+    };
   callbackFreshWith finish private captures argument body =
     do {
       name <- fresh "@mlf.code.";
       definition name (args2 "ptr %env" "ptr %arg")
         (do {
            scope <- readEnvironment captures;
-           if private
-           then L.mapM_ (\index -> storeEnvironment "%env" index "null")
-                  (L.range 0 (L.length captures - 1))
-           else cgPure ();
+           if private then clearPrivateSlots (L.length captures) else cgPure ();
            let {
              local =
                case argument of {
