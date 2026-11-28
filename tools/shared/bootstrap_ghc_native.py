@@ -93,9 +93,13 @@ def authenticate_plans(folder, producer_digest, root=ROOT):
     for row in rows:
         manifest = below(verified(row['manifest'], row['manifest_sha256']), root)
         lock = manifest.parent / 'mlf.lock'
-        verified(lock, row['after_lock'])
+        if row.get('after_lock') is not None:
+            verified(lock, row['after_lock'])
+            tracked[str(lock)] = sha(lock)
+        else:
+            require(not lock.exists(), 'unexpected lock in local-only plan')
         plan = verified(folder / (row['name'] + '-plan.json'), row['plan_sha256'])
-        for path in (manifest, lock, plan):
+        for path in (manifest, plan):
             tracked[str(path)] = sha(path)
         for phase in ('lock', 'plan'):
             command = row[phase]

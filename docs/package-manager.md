@@ -422,12 +422,11 @@ Cached bytes are checked before reuse. A build directory has a process lock.
 Failed compilation does not replace an existing working executable, and
 incomplete artifacts are not published.
 
-`./mlfpkg lock` writes `mlf.lock`, recording local paths relative to the root,
-versions, manifest hashes, and declared source hashes. `./mlfpkg --locked build`
-or `test` refuses changes until you review them and run `lock` again. The lock
-does not fetch or restore source files. Unlocked builds use current local source;
-they do not silently rewrite a checked-in lock. `plan` resolves and validates
-without executing compilers or test commands.
+GitHub release dependencies, including transitive ones, are recorded in
+`mlf.lock` by `./mlfpkg lock`. Use `--locked` to verify their resolved
+identities. Local source and local checked-release directories need no lock.
+Running `lock` after removing the last remote dependency removes the old file.
+Plans, cache keys and build-time source checks still use the full input snapshot.
 
 Artifacts default to `.mlf-build` beside the selected manifest; `--build-dir`
 chooses another directory. POSIX and native Windows implementations support local source packages, checked

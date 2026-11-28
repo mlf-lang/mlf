@@ -391,9 +391,9 @@ releaseLock c savedGreeting messageDigest = do
  let build = dir ++ "/consumer build"
  invoke c app build ((:) "lock" []) true ""
  setDependencies app ((:) (pair "greeting" savedGreeting) ((:) (pair "message" (dependency "../published message" messageDigest)) []))
- invoke c app build (O.words "--locked build") false "mlf.lock is stale"
+ invoke c app build (O.words "--locked plan") true ""
  setDependencies app ((:) (pair "greeting" savedGreeting) [])
- checked "locked builds reject changed release dependencies"
+ checked "local release dependencies use their manifest pins"
 
 releaseLocalRepair : Context -> J.Json -> IO ()
 releaseLocalRepair c reused = do

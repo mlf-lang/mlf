@@ -3050,6 +3050,16 @@ loweringChecks = do
     check "surface lowering agrees with the fresh-name traversal" (result (ordinary e))
       (result (Surface.lowerExpressionWithData env e))
 
+  let lit t = T.SOverloadedStringPattern (T.ScalarString t) "==" "fromString"
+      cons h t = T.SNestedPattern ":" [h,t]
+      arm t = (cons (lit "emit") (cons (lit t) def),T.SIntLit 1)
+      ordered = choose (map arm ["one","two","three","four","five","six"] ++ [(def,T.SVar "fallback")])
+  case Surface.lowerExpressionWithData env ordered of
+    T.Left err -> fail (H.unpack err)
+    T.Right tree -> do
+      let copies = length (filter (== "fallback") (Surface.freeNamesRaw tree))
+      check "overlapping string rows keep a bounded fallthrough" True (copies > 0 && copies <= 2)
+
   let patterns = [T.SAsPattern "first" (T.SIntPattern 7), T.SLazyPattern bind]
       row = Surface.MatchRow patterns (T.SVar "result") 3
   case Fresh.runFresh [] (Surface.normalizeRow env [T.SVar "left",T.SVar "right"] row) of
