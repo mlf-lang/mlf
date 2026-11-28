@@ -145,10 +145,11 @@ module Bootstrap.LLVM.Codegen where {
     };
   environment :: Map XName CGBinding -> [] XName -> Build String;
   environment scope names =
-    if L.null names
-    then cgPure "null"
-    else do {
-           env <- call "@mlf_env_new" (args1 (number (L.length names)));
+    if L.null names then cgPure "null" else do {
+      let { width = L.length names };
+      known <- gets forcedValues;
+      if width >= 16 && sameImmutableFrame scope known width 0 names then useIncomingFrame else do {
+           env <- call "@mlf_env_new" (args1 (number width));
            L.mapM_
              (\entry ->
                 case entry of {
@@ -161,16 +162,31 @@ module Bootstrap.LLVM.Codegen where {
                 })
              (L.zip (L.range 0 (L.length names - 1)) names);
            cgPure env
-         };
+         }
+    };
+  -- A matching entry is a separately rooted immutable frame. Match every
+  -- canonical pointer without reversing, permuting or retaining extra slots.
+  sameImmutableFrame scope known width index fields = case fields of {
+    [] -> True;
+    (:) name rest -> case M.lookup O.compareName name scope of {
+      Just (CGFrameCapture value slot count) -> count == width && index == slot &&
+        M.notMember compareString value known && sameImmutableFrame scope known width (index + 1) rest;
+      _ -> False
+    }
+  };
   readEnvironment :: [] XName -> Build (Map XName CGBinding);
-  readEnvironment names =
+  readEnvironment = readCallbackEnvironment False;
+  readCallbackEnvironment immutable names =
     do {
+      let { width = L.length names };
       entries <-
         L.mapM
           (\entry ->
              case entry of {
                (,) index name ->
-                 do {
+                 if immutable && width >= 16 then
+                   cgPure ((,) name (CGFrameCapture (frameRegister index) index width))
+                 else do {
                    value <- loadEnvironment "%env" index;
                    cgPure ((,) name (CGBinding value False))
                  }
@@ -393,12 +409,44 @@ module Bootstrap.LLVM.Codegen where {
       emit ("  call void " ++ clearSlotsIntrinsic ++ "(ptr align 8 " ++ first ++
         ", i8 0, i64 " ++ showInt (count * 8) ++ ", i1 false)")
     };
+  -- Discover forwarding at its actual code generation point. An unforwarded
+  -- private frame uses the ordinary compact allocation and eager root clear.
+  optionalFrameCallback captures body = do {
+    before <- get;
+    let { build = do {
+      name <- fresh "@mlf.code.";
+      definition name (args2 "ptr %env" "ptr %arg") (do {
+        scope <- readCallbackEnvironment True captures;
+        value <- evaluate scope body;
+        forwarded <- gets forwardedFrame;
+        if forwarded then modify (\state -> withWorkers (S.insert compareString (name ++ ".forwards.frame") (workers state)) state)
+        else do {
+          clearIncomingFrame (L.length captures);
+          modify (\state -> withWorkers (S.insert compareString clearSlotsIntrinsic (workers state)) state)
+        };
+        cgPure value
+      });
+      cgPure name
+    } };
+    case callbackKey before True captures Nothing body of {
+      Nothing -> build;
+      Just fields -> let { key = (:) "optional-frame" fields } in
+        case M.lookup (L.compareList compareString) key (callbacks before) of {
+          Just found -> cgPure found;
+          Nothing -> do {
+            found <- build;
+            modify (\current -> withCallbacks (M.insert (L.compareList compareString) key found (callbacks current)) current);
+            cgPure found
+          }
+        }
+    }
+  };
   callbackFreshWith finish private captures argument body =
     do {
       name <- fresh "@mlf.code.";
       definition name (args2 "ptr %env" "ptr %arg")
         (do {
-           scope <- readEnvironment captures;
+           scope <- readCallbackEnvironment (L.not private) captures;
            if private then clearPrivateSlots (L.length captures) else cgPure ();
            let {
              local =
@@ -1211,7 +1259,20 @@ module Bootstrap.LLVM.Codegen where {
       let {
         captures = S.toList (A.needed fs expression)
       };
-      code <- callbackWithClear True captures Nothing expression;
+      let { width = L.length captures };
+      known <- gets forcedValues;
+      if width >= 16 && sameImmutableFrame scope known width 0 captures then do {
+        code <- callback captures Nothing expression;
+        env <- useIncomingFrame;
+        call "@mlf_thunk" (args2 (pointer code) (pointer env))
+      } else do {
+      code <- if width >= 16 then optionalFrameCallback captures expression
+        else callbackWithClear True captures Nothing expression;
+      needsFrame <- if width < 16 then cgPure False else gets (\state -> S.member compareString (code ++ ".forwards.frame") (workers state));
+      if needsFrame then do {
+        env <- environment scope captures;
+        call "@mlf_thunk" (args2 (pointer code) (pointer env))
+      } else
       if L.null captures
       then do {
              env <- environment scope captures;
@@ -1242,6 +1303,7 @@ module Bootstrap.LLVM.Codegen where {
           }) (L.zip (L.range 0 (width - 1)) captures);
           cgPure value
         }
+      }
       }
     };
   -- Computing these operations cannot fail on checked, already evaluated

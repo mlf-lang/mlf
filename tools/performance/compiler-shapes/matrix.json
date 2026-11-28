@@ -87,6 +87,7 @@
     "retained_packet_dependency": {"label": "Cold packet library and consumer", "default": false, "work": "n functions from a freshly checked packet library, linked and exercised by Main"},
     "delayed_packet_fanout": {"label": "Delayed packet fan-out", "default": false, "work": "n consumers inspect a shared packet, force its left field and conditionally force its right field"},
     "wide_thunk_captures": {"label": "Wide thunk captures", "default": false, "work": "n suspended row fields each capture eight ready operands, with a runtime selector forcing one field"},
+    "nested_thunk_frames": {"label": "Nested thunks with identical captures", "default": false, "matched_zero": true, "work": "two independently forced paths through nested delayed branches capture the same n position-weighted runtime values"},
     "wide_private_and_shared_captures": {"label": "Private and reusable capture environments", "default": false, "matched_zero": true, "work": "a memoized field and a reusable closure each capture n runtime values and are used twice"},
     "captured_thunk_fanout": {"label": "Captured thunk fan-out", "default": false, "work": "n rows each contain four suspended fields that capture one through four operands"},
     "repeated_ground_dictionary_demands": {"label": "Repeated ground dictionary demands", "default": false, "work": "a recursive predecessor exports n string literal demands at the same concrete type and two local branches use it"},

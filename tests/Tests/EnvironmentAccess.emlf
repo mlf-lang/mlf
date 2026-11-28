@@ -35,8 +35,20 @@ fixtureConstructors declarations =
        (S.zip (S.range first 9223372036854775807) constructors) in
  Map.fromList (S.append (entries 0 builtins) (entries 69 users))
 
+-- The implicit Prelude can place dictionary declarations before Cell. Count
+-- constructors in the checked declaration order independently of the map,
+-- and check the first user tag on a layout containing only the source type.
+fixtureCellLayout declarations constructors =
+ let builtins = S.map D.datatypeName D.builtinDeclarations in
+ let isCell d = eqString (D.datatypeName d) "Cell" in
+ let before = S.takeWhile (\d -> S.not (isCell d)) declarations in
+ let preceding = S.filter (\d -> S.not (S.elem eqString (D.datatypeName d) builtins)) before in
+ let tag = 69 + H.length (H.concatMap D.datatypeConstructors preceding) in
+ H.eq (Map.lookup "Cell" constructors) (Just ((,) tag 3)) &&
+ H.eq (Map.lookup "Cell" (fixtureConstructors (S.filter isCell declarations))) (Just ((,) 69 3))
+
 originalEnvironmentAccessTests : B.Backends -> ([] ( ((,) (String) (IO ())) ))
-originalEnvironmentAccessTests backends = ((:) ((,) "environment slots: curried captures and constructor fields remain lazy" do { term <- (checked lazySource); do { _ <- (S.either B.failCase return (Check.checkClosed term)); (let { declarations = (case term of { (XWithData ds _) -> ds; _ -> [] }) } in (let { constructors = (fixtureConstructors declarations) } in do { (S.unless ((H.eq (H.length (H.concatMap D.datatypeConstructors D.builtinDeclarations)) 69) && (H.eq (Map.lookup "MLFLegacyUnit" constructors) (Just ((,) 0 0))) && (H.eq (Map.lookup "()" constructors) (Just ((,) 1 0))) && (H.eq (Map.lookup "[]" constructors) (Just ((,) 2 0))) && (H.eq (Map.lookup ":" constructors) (Just ((,) 3 2))) && (H.eq (Map.lookup "Cell" constructors) (Just ((,) 69 3)))) (B.failCase "fixture constructor ABI tags changed")); ((,) _ code) <- (S.either B.failCase return (Codegen.generate constructors (X.erase term))); (let { llvm = (S.unlines code) } in do { (S.unless ((directSlots llvm) && ((H.contains "call ptr @mlf.construct.wide(" llvm) && ((H.contains "call ptr @mlf_closure(" llvm) && (H.contains "call ptr @mlf.allocate.thunk(" llvm)))) (B.failCase "fixture did not directly initialize/read closure, thunk, and constructor environments")); (observe backends term "19\n42\n43\n") }) })) } }) ((:) ((,) "environment slots: repeated native action preserves captures and laziness" do { term <- (checked nativeSource); do { llvm <- (S.either B.failCase return (emitLLVMIO term)); (let { entries = (S.concatMap (\comprehension2 -> case comprehension2 of { ((:) line body) -> (if (OS.starts "define private ptr @mlf.numeric.entry." line) then ((:) (S.unlines (S.takeWhile (\section1 -> (S.not (H.eq section1 "}"))) body)) []) else []); _ -> [] }) (H.tails (H.lines llvm))) } in do { (S.unless ((directSlots llvm) && ((S.any (\section3 -> (H.contains "getelementptr i8, ptr %env, i64 8" section3)) entries) && (H.contains "call ptr @mlf_native_io(" llvm))) (B.failCase "fixture did not retain a native action with direct capture slots")); (observe backends term "before\n42\n42\n7\n") }) } }) []))
+originalEnvironmentAccessTests backends = ((:) ((,) "environment slots: curried captures and constructor fields remain lazy" do { term <- (checked lazySource); do { _ <- (S.either B.failCase return (Check.checkClosed term)); (let { declarations = (case term of { (XWithData ds _) -> ds; _ -> [] }) } in (let { constructors = (fixtureConstructors declarations) } in do { (S.unless ((H.eq (H.length (H.concatMap D.datatypeConstructors D.builtinDeclarations)) 69) && (H.eq (Map.lookup "MLFLegacyUnit" constructors) (Just ((,) 0 0))) && (H.eq (Map.lookup "()" constructors) (Just ((,) 1 0))) && (H.eq (Map.lookup "[]" constructors) (Just ((,) 2 0))) && (H.eq (Map.lookup ":" constructors) (Just ((,) 3 2))) && (fixtureCellLayout declarations constructors)) (B.failCase "fixture constructor ABI tags changed")); ((,) _ code) <- (S.either B.failCase return (Codegen.generate constructors (X.erase term))); (let { llvm = (S.unlines code) } in do { (S.unless ((directSlots llvm) && ((H.contains "call ptr @mlf.construct.wide(" llvm) && ((H.contains "call ptr @mlf_closure(" llvm) && (H.contains "call ptr @mlf.allocate.thunk(" llvm)))) (B.failCase "fixture did not directly initialize/read closure, thunk, and constructor environments")); (observe backends term "19\n42\n43\n") }) })) } }) ((:) ((,) "environment slots: repeated native action preserves captures and laziness" do { term <- (checked nativeSource); do { llvm <- (S.either B.failCase return (emitLLVMIO term)); (let { entries = (S.concatMap (\comprehension2 -> case comprehension2 of { ((:) line body) -> (if (OS.starts "define private ptr @mlf.numeric.entry." line) then ((:) (S.unlines (S.takeWhile (\section1 -> (S.not (H.eq section1 "}"))) body)) []) else []); _ -> [] }) (H.tails (H.lines llvm))) } in do { (S.unless ((directSlots llvm) && ((S.any (\section3 -> (H.contains "getelementptr i8, ptr %env, i64 8" section3)) entries) && (H.contains "call ptr @mlf_native_io(" llvm))) (B.failCase "fixture did not retain a native action with direct capture slots")); (observe backends term "before\n42\n42\n7\n") }) } }) []))
 
 lazySource : String
 lazySource = (H.append "data Cell = Cell Int Int (Int -> Int); " (H.append "let make = \\base extra ignored -> let add = \\delta -> base + extra + delta in Cell base ignored add in " (H.append "do { base <- ioReturn (readInt \"19\"); partial <- ioReturn (make base 3); " (H.append "cell <- ioReturn (partial (panic \"unused constructor field\")); " "case cell of { Cell first _ add -> do { printInt first; printInt (add 20); printInt (add 21) } } }"))))
@@ -44,19 +56,45 @@ lazySource = (H.append "data Cell = Cell Int Int (Int -> Int); " (H.append "let 
 nativeSource : String
 nativeSource = (H.append "do { base <- ioReturn (readInt \"19\"); " (H.append "let make = \\n -> ioReturn (base + n + 1 + 1 + 1 + 1 + 1 + 1) in " (H.append "do { action <- ioReturn (make 17); " (H.append "putStrLn \"before\"; first <- action; printInt first; second <- action; printInt second; " "unused <- ioReturn (make (panic \"unused native argument\")); printInt 7 } }"))))
 
--- The largest batched capture environment and its first spill both preserve
--- every captured value and the shared update after the first projection.
-captureBoundarySource count =
+-- Nested delayed choices read identical frames from two sibling thunks.
+-- A selector that first forces f0 must save the resulting pointer separately.
+siblingFrameDeclarations width independent =
+ let indices = S.range 0 (width - 1) in
+ let names = S.map (\i -> "f" ++ showInt i) indices in
+ let weighted = S.intercalate " + " (S.map (\i -> "(f" ++ showInt i ++ " * " ++ showInt (i+1) ++ ")") indices) in
+ let leaf offset = "(Payload (" ++ showInt offset ++ " + " ++ weighted ++ "))" in
+ let branch left right selector = "(choose " ++ left ++ " " ++ right ++ " " ++ selector ++ ")" in
+ let tree offset selector = branch (branch (leaf (offset+2)) (leaf (offset+3)) selector)
+                                   (branch (leaf (offset+3)) (leaf (offset+4)) selector) selector in
+ let selector fixed = if independent then "(readInt \"" ++ fixed ++ "\")" else "(remInt f0 5)" in
+ "data Fields = Fields " ++ S.intercalate " " (S.map (\_ -> "Int") indices) ++
+ "; data Payload = Payload Int; data Pair = Pair Payload Payload; " ++
+ "choose yes no flag = if ltInt flag 1 then yes else if ltInt flag 3 then no else choose no yes (subInt flag 3); " ++
+ "build input = case input of { Fields " ++ S.intercalate " " names ++ " -> Pair " ++
+ tree 10 (selector "0") ++ " " ++ tree 20 (selector "3") ++ " }; " ++
+ "observePair pair = case pair of { Pair l r -> case l of { Payload a -> case r of { Payload b -> do { " ++
+ "printInt a; printInt b; printInt a; printInt b } } } }; "
+
+-- The private thunk sizes immediately on each side of the allocation boundary
+-- retain their captures through repeated demands. Only the unforced sibling
+-- case can reuse its incoming frame when building another delayed branch.
+captureBoundarySource count independent =
  let names = S.map (\i -> "a" ++ showInt i) (S.range 1 count) in
- "data Box = Box Int Int; make " ++ S.intercalate " " names ++
+ let values = S.intercalate " " (S.map (\i -> if i == 0 then "base" else "(base + " ++ showInt i ++ ")") (S.range 0 (count - 1))) in
+ siblingFrameDeclarations count independent ++ "data Box = Box Int Int; make " ++ S.intercalate " " names ++
  " = let value = " ++ S.intercalate " + " names ++ " in Box value value; main = do { input <- getLine; let base = readInt input; let box = make " ++
- S.intercalate " " (S.map (\i -> if i == 0 then "base" else "(base + " ++ showInt i ++ ")") (S.range 0 (count - 1))) ++
- "; case box of { Box first second -> do { printInt first; printInt second } } };"
+ values ++ "; case box of { Box first second -> do { printInt first; printInt second } }; observePair (build (Fields " ++ values ++ ")) };"
 
 environmentAccessTests backends = S.append (originalEnvironmentAccessTests backends)
  (S.map (\count -> (,) ("environment slots: captured thunk boundary " ++ showInt count) (do
-  term <- checked (captureBoundarySource count)
+  let independent = count == 28
+  term <- checked (captureBoundarySource count independent)
+  llvm <- S.either B.failCase return (emitLLVMIO term)
+  let forwarded = S.any (\line -> H.contains "call ptr @mlf_thunk(ptr @mlf.code." line && H.contains ", ptr %env)" line) (H.lines llvm)
+  B.assertCase (H.eq forwarded independent) "nested thunk did not respect the incoming capture layout"
   result <- B.execute backends IOEntry (Input "19\n" false) term
   S.either (S.compose B.failCase H.show) return (B.outcome result)
   let answer = showInt (19 * count + quotInt (count * (count - 1)) 2) ++ "\n"
-  B.assertCase (eqString (B.output result) (answer ++ answer) && H.null (B.remaining result)) "captured thunk lost a field or changed its shared update")) ((:) 28 ((:) 29 [])))
+  let weighted = S.foldlStrict (\sum i -> sum + (i+1) * (19+i)) 0 (S.range 0 (count - 1))
+  let siblings = showInt (weighted + 12) ++ "\n" ++ showInt (weighted + (if independent then 24 else 22)) ++ "\n"
+  B.assertCase (eqString (B.output result) (answer ++ answer ++ siblings ++ siblings) && H.null (B.remaining result)) "captured thunk lost a field or changed its shared update")) ((:) 28 ((:) 29 [])))

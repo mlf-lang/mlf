@@ -266,6 +266,31 @@ readRows x batch = case batch of {
         args = ' '.join(['x'] + [f'(addInt x {i})' for i in range(1, 8)])
         rows = ''.join(f'WideMore (make{i} {args}) (' for i in range(1, n + 1))
         return HEADER + declarations + f'entry x = readRows x ({rows}WideEnd' + ')' * n + ');\n' + MAIN
+    elif family == 'nested_thunk_frames':
+        names = [f'f{i}' for i in range(n)]
+        weighted = [f'(mulInt {name} {i+1})' for i, name in enumerate(names)]
+        total = balanced(weighted, lambda a, b: f'(addInt {a} {b})') if names else '0'
+        fields = ' '.join(['Fields', *['Int'] * n])
+        pattern = ' '.join(['Fields', *names])
+        values = ' '.join(['Fields', *[f'(addInt x {i})' for i in range(n)]])
+
+        def fork(offset, depth, selector):
+            if depth == 0:
+                return f'(Payload (addInt {offset} {total}))'
+            left = fork(offset + 1, depth - 1, selector)
+            right = fork(offset + 2, depth - 1, selector)
+            return f'(choose {left} {right} (readInt "{selector}"))'
+
+        declarations = f'''data Fields = {fields};
+data Payload = Payload Int;
+data Pair = Pair Payload Payload;
+choose :: Payload -> Payload -> Int -> Payload;
+choose yes no flag = if ltInt flag 1 then yes else if ltInt flag 3 then no else choose no yes (subInt flag 3);
+build :: Fields -> Pair;
+build input = case input of {{ {pattern} -> Pair {fork(10, 2, 0)} {fork(20, 2, 3)} }};
+sumPair pair = case pair of {{ Pair l r -> case l of {{ Payload a -> case r of {{ Payload b -> addInt a b }} }} }};
+'''
+        expression = f'sumPair (build ({values}))'
     elif family == 'wide_private_and_shared_captures':
         names = [f'a{i}' for i in range(n)]
         fields = ' '.join(['Fields', *['Int'] * n])
@@ -1201,6 +1226,9 @@ def expected(family, n, x):
             # Four adjacent products expand to 4*x^2 + 28*x + 68.
             return n * (4*x*x + 28*x + 68) + offsets
         return n*x - offsets
+    if family == 'nested_thunk_frames':
+        # The left tree takes its first arm twice, the right its second twice.
+        return (n*(n+1)*x + 2*n*(n-1)*(n+1)//3 + 36 + 2**63) % 2**64 - 2**63
     if family == 'wide_private_and_shared_captures':
         return 4 * (n * x + n * (n - 1) // 2) + 3
     if family == 'captured_thunk_fanout':

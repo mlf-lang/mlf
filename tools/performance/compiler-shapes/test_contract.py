@@ -855,6 +855,18 @@ class ScheduleTests(unittest.TestCase):
                             for i in range(count))
                 self.assertEqual(generate.expected(family, count, value), total)
 
+    def test_nested_thunk_frames_preserve_every_captured_position(self):
+        family = 'nested_thunk_frames'
+        for width in (0, 1, 15, 16, 17, 24):
+            source = generate.program(family, width)
+            self.assertIn('choose no yes (subInt flag 3)', source)
+            self.assertEqual(source.count('(readInt "0")'), 3)
+            self.assertEqual(source.count('(readInt "3")'), 3)
+            for value in (-7, 0, 5):
+                weighted = sum((i + 1) * (value + i) for i in range(width))
+                self.assertEqual(generate.expected(family, width, value),
+                                 (weighted + 10 + 1 + 1) + (weighted + 20 + 2 + 2))
+
     def test_wide_private_and_shared_captures(self):
         family = 'wide_private_and_shared_captures'
         for width in (0, 1, 7, 8, 9, 64):
