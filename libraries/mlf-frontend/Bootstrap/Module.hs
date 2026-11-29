@@ -1254,25 +1254,32 @@ module Bootstrap.Module where {
   resolveApplicationsWith leaf apply applyPair site constructorNames child function argument = let {
     -- Pass the updated spelling tables to the next operand. A failing child
     -- returns immediately, before its enclosing call site or later operand.
-    term cache@((,) variables constructors) value context = let {
-      ordinary = bindEither (child value) (\resolved -> resume context (leaf resolved) cache);
+    operand cache@((,) variables constructors) value = let {
+      ordinary = mapEither (\result -> (,) (leaf result) cache) (child value);
       remember name table replace = case M.lookup compareString name table of {
-        Just resolved -> resume context resolved cache;
+        Just resolved -> Right ((,) resolved cache);
         Nothing -> do {
           result <- child value;
           let { resolved = leaf result; next = if M.size table < 64 then replace (M.insert compareString name resolved table) else cache };
-          resume context resolved next
+          Right ((,) resolved next)
         }
       }
     } in case value of {
-      SApp f a -> both cache f a context;
-      SCallSite display loc b -> term cache b (ApplySite display loc context);
       SVar n -> remember n variables (\names -> (,) names constructors);
       SConstructor n -> case constructors of {
         Just names -> remember n names (\next -> (,) variables (Just next));
         Nothing -> ordinary
       };
       _ -> ordinary
+    };
+    -- Finish resolving one operand before entering the next context frame.
+    term cache value context = case value of {
+      SApp f a -> both cache f a context;
+      SCallSite display loc b -> term cache b (ApplySite display loc context);
+      _ -> case operand cache value of {
+        Left e -> Left e;
+        Right ((,) resolved next) -> resume context resolved next
+      }
     };
     both cache f a context = case f of {
       SApp operator left -> term cache operator (ResolvePairLeft left a context);
