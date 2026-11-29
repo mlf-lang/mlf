@@ -4518,6 +4518,7 @@ main = do
   OptimizationFrontend.run
   OptimizationInference.run
   OptimizationLLVM.run
+  encoderListChecks
   OptimizationMetadata.run
   FingerprintPageChecks.run
   manualSurvivorDemand
@@ -4660,3 +4661,27 @@ main = do
   segmentedContinuationChecks
   signedConstructorChecks
   putStrLn "1032 ordered SCC and reach comparisons, query DAG and package controls passed"
+
+encoderListChecks :: IO ()
+encoderListChecks = do
+  let right (T.Right value) = pure value
+      right (T.Left message) = fail (H.unpack message)
+      x = W.VInt 42
+      y = W.VInt (-3)
+      trio = W.VNode 9 [x,y,x]
+  graph <- right (W.planGraph W.defaultLimits [x,trio,y,trio])
+  case W.graphRoots graph of
+    [a,t,b,u] -> do
+      check "binary root order and duplicate interning" (True,True) (a /= b,t == u)
+      W.GInt first <- right (W.lookupGraphNode graph a)
+      W.GInt second <- right (W.lookupGraphNode graph b)
+      check "binary root integer payloads" (42,-3) (first,second)
+      W.GNode tag children <- right (W.lookupGraphNode graph t)
+      check "multi-element child lists retain order and repeated IDs" (9,[a,b,a]) (tag,children)
+    _ -> fail "unexpected number of binary roots"
+  let limits depth work = W.Limits 268435456 1048576 16777216 134217728 4194304 16777216 depth work
+      failed expected result = case result of
+        T.Left message -> check "list planning reports the first limit exceeded" expected (H.unpack message)
+        T.Right _ -> fail "expected binary planning to reject an over-budget value"
+  failed "binary graph depth limit exceeded" (W.planGraph (limits 1 1000) [W.VNode 9 [trio,x,y]])
+  failed "binary expanded-work limit exceeded" (W.planGraph (limits 100 2) [W.VNode 9 [W.VNode 8 [x]]])
