@@ -82,6 +82,14 @@ module Bootstrap.LLVM.Build where {
     load key = let { offset = 8 * (key + 1); addr = "%p." ++ showInt key } in
       ["  " ++ addr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt offset,
        "  " ++ frameRegister key ++ " = load ptr, ptr " ++ addr ++ ", align 8, !tbaa !3"];
+    -- A single entry-block transfer reads the private frame exactly once.
+    -- Leave that interval as its own root until the copy and clear both
+    -- surrounding intervals at their usual entry point.
+    singleTransfer = case spans of { [(,,) _ _ count] -> count >= 128; _ -> False };
+    clearRange label start width = if width == 0 then [] else let {
+      ptr = "%private.clear." ++ label
+    } in ["  " ++ ptr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (start + 1)),
+          "  call void @llvm.memset.p0.i64(ptr align 8 " ++ ptr ++ ", i8 0, i64 " ++ showInt (8 * width) ++ ", i1 false)"];
     save ((,,) index first count) = let {
       onStack = index + count <= 512;
       snapshot = if onStack then captureSnapshotName index else captureHeapName index;
@@ -95,15 +103,23 @@ module Bootstrap.LLVM.Build where {
       Nothing -> ["  " ++ snapshot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (first + 1)),
         "  " ++ snapshot ++ ".clear = add i64 0, 0",
         "  " ++ snapshot ++ ".root = getelementptr i8, ptr %env, i64 0"];
-      Just _ -> L.append owned ["  " ++ snapshot ++ ".clear = add i64 0, " ++ showInt (8 * count),
+      Just _ -> if singleTransfer then
+        ["  " ++ snapshot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (first + 1)),
+         "  " ++ snapshot ++ ".clear = add i64 0, " ++ showInt (8 * count),
+         "  " ++ snapshot ++ ".root = getelementptr i8, ptr %env, i64 0"]
+        else L.append owned ["  " ++ snapshot ++ ".clear = add i64 0, " ++ showInt (8 * count),
         "  " ++ snapshot ++ ".root = getelementptr i8, ptr " ++ (if onStack then snapshot else snapshot ++ ".owner") ++ ", i64 0"]
     };
     release = case clear of {
       Nothing -> [];
-      Just width -> ["  %private.clear = getelementptr i8, ptr %env, i64 8",
+      Just width -> if singleTransfer then case spans of {
+        [(,,) _ first count] -> L.append (clearRange "before" 0 first)
+          (clearRange "after" (first + count) (width - first - count));
+        _ -> []
+      } else ["  %private.clear = getelementptr i8, ptr %env, i64 8",
         "  call void @llvm.memset.p0.i64(ptr align 8 %private.clear, i8 0, i64 " ++ showInt (8 * width) ++ ", i1 false)"]
     };
-    anchor = if L.any (\((,,) index _ count) -> index + count > 512) spans then
+    anchor = if L.not singleTransfer && L.any (\((,,) index _ count) -> index + count > 512) spans then
       ["  call void @mlf_gc_check(i64 1, ptr %env)"] else []
   } in L.concat [L.concatMap load (IS.toList slots), L.concatMap save spans, anchor, release];
   emittedCount state = Policy.instructionCount (instructionFacts state);
