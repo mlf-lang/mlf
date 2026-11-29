@@ -31,6 +31,7 @@ import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.EvidenceBoundary as EvidenceBoundary
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
+import qualified ScopedCallChecks
 import qualified Bootstrap.Layout as Layout
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Parsec as Parsec
@@ -4550,6 +4551,7 @@ main = do
   continuationPipelineChecks
   singleActionChecks
   lambdaCaptureChecks
+  ScopedCallChecks.checks
   letEntryChecks
   constructorSubstitutionChecks
   openGeometryChecks

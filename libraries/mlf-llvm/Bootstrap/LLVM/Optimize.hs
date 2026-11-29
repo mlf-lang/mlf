@@ -2391,8 +2391,109 @@ module Bootstrap.LLVM.Optimize where {
         else iterationsOwnedFor False arities 16 };
       simple <- iterate lifted;
       specialized <- specializeHigherOrder simple;
-      iterate specialized
+      result <- iterate specialized;
+      if checked then scopeSharedCalls False IM.empty result else freshPure result
     };
+  -- A complete call to a local worker has the same meaning on each invocation
+  -- of a callback when its arguments all predate that callback. Keep the call
+  -- lazy and share each occurrence independently, even for different evidence.
+  scopeSharedCalls :: Bool -> IntMap Int -> XErased -> Fresh XErased;
+  scopeSharedCalls inside arities term = let {
+    visit = scopeSharedCalls inside arities;
+    alternative (XErasedAlternative pattern rhs) = do {
+      result <- scopeSharedCalls inside (dropCallNames (X.patternNames pattern) arities) rhs;
+      freshPure (XErasedAlternative pattern result)
+    }
+  } in case term of {
+    XELet name value body -> do {
+      (,) bindings rhs <- scopeWorkerCalls inside arities value;
+      let { next = case (,) inside (lambdas value) of {
+        (,) True ((,) ((:) x xs) _) -> IM.insert (nameId name) (1 + L.length xs) arities;
+        _ -> IM.delete (nameId name) arities
+      } };
+      rest <- scopeSharedCalls inside next body;
+      freshPure (wrapScopeCalls bindings (XELet name rhs rest))
+    };
+    XEAbs _ _ -> do {
+      (,) bindings rhs <- scopeWorkerCalls inside arities term;
+      freshPure (wrapScopeCalls bindings rhs)
+    };
+    XELetRec definitions body -> let {
+      within = scopeSharedCalls inside (dropCallNames (L.map L.fst definitions) arities);
+      binding ((,) n rhs) = do { r <- within rhs; freshPure ((,) n r) }
+    } in do { ds <- traverseFresh binding definitions; b <- within body; freshPure (XELetRec ds b) };
+    XECase subj branches -> do {
+      s <- visit subj; bs <- traverseFresh alternative branches; freshPure (XECase s bs)
+    };
+    _ -> children visit term
+  };
+  wrapScopeCalls :: [] ((,) XName XErased) -> XErased -> XErased;
+  wrapScopeCalls bindings body = L.foldr (\((,) name value) -> XELet name value) body bindings;
+  blockCallNames :: [] XName -> IntSet -> IntSet;
+  blockCallNames names seen = L.foldlStrict (\known n -> IS.insert (nameId n) known) seen names;
+  dropCallNames :: [] XName -> IntMap Int -> IntMap Int;
+  dropCallNames names seen = L.foldlStrict (\known n -> IM.delete (nameId n) known) seen names;
+  scopeWorkerCalls :: Bool -> IntMap Int -> XErased -> Fresh ((,) ([] ((,) XName XErased)) XErased);
+  scopeWorkerCalls inside arities term = case lambdas term of {
+    (,) [] _ -> do { result <- scopeSharedCalls inside arities term; freshPure ((,) [] result) };
+    (,) names core -> do {
+      let { available = dropCallNames names arities };
+      (,) floats raw <- if IM.null available then freshPure ((,) [] core)
+        else collectScopeCalls available (blockCallNames names IS.empty) core;
+      result <- scopeSharedCalls True available raw;
+      freshPure ((,) floats (L.foldr XEAbs result names))
+    }
+  };
+  collectScopeCalls :: IntMap Int -> IntSet -> XErased -> Fresh ((,) ([] ((,) XName XErased)) XErased);
+  collectScopeCalls arities blocked term = let {
+    visit = collectScopeCalls arities blocked;
+    withNames names = collectScopeCalls arities (blockCallNames names blocked);
+    constant arg = case arg of { XEVar v -> L.not (IS.member (nameId v) blocked); _ -> False };
+    spine head args = do {
+      (,) hs h <- head; rows <- traverseFresh visit args;
+      freshPure ((,) (L.append hs (L.concatMap L.fst rows)) (L.foldl XEApp h (L.map L.snd rows)))
+    };
+    takeCall count args = case args of {
+      [] -> if count == 0 then Just ((,) [] []) else Nothing;
+      (:) a rest -> if count == 0 then Just ((,) [] args)
+        else if constant a then case takeCall (count - 1) rest of {
+          Nothing -> Nothing; Just ((,) front back) -> Just ((,) ((:) a front) back)
+        } else Nothing
+    };
+    binding scope ((,) name rhs) = do { (,) fs r <- scope rhs; freshPure ((,) fs ((,) name r)) };
+    branch (XErasedAlternative pattern rhs) = do {
+      (,) fs r <- withNames (X.patternNames pattern) rhs; freshPure ((,) fs (XErasedAlternative pattern r))
+    }
+  } in case term of {
+    XEApp _ _ -> case applications term of {
+      (,) h args -> let { original = spine (visit h) args } in case h of {
+        XEVar f -> if IS.member (nameId f) blocked then original else case IM.lookup (nameId f) arities of {
+          Nothing -> original;
+          Just n -> case takeCall n args of {
+            Nothing -> original;
+            Just ((,) stable rest) -> do {
+              v <- freshName; spine (freshPure ((,) [(,) v (L.foldl XEApp h stable)] (XEVar v))) rest
+            }
+          }
+        };
+        _ -> original
+      }
+    };
+    XELet n v b -> do {
+      (,) vs value <- visit v; (,) bs body <- withNames [n] b;
+      freshPure ((,) (L.append vs bs) (XELet n value body))
+    };
+    XELetRec ds body -> let { inner = withNames (L.map L.fst ds) } in do {
+      rows <- traverseFresh (binding inner) ds; (,) bs b <- inner body;
+      freshPure ((,) (L.append (L.concatMap L.fst rows) bs) (XELetRec (L.map L.snd rows) b))
+    };
+    XECase x alts -> do {
+      (,) xs v <- visit x; rows <- traverseFresh branch alts;
+      freshPure ((,) (L.append xs (L.concatMap L.fst rows)) (XECase v (L.map L.snd rows)))
+    };
+    _ -> freshPure ((,) [] term)
+  };
+
   compactRecursiveArguments = Recursive.compactRecursiveArguments;
   -- Specialize a private recursive worker entered by one saturated call.
   -- A static function argument stays fixed when every recursive call passes
