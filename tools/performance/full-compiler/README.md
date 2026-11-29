@@ -212,6 +212,20 @@ paths. Per-stage times and individual-process peak RSS are in `stages.json`.
 The outer receipt also records sampled process-tree peak RSS. The existing
 generated-compiler behavior oracles run on both pairs.
 
+When a frozen compiler emits an older runtime ABI, pass
+`--oracle-setup /path/to/frozen-target/setup.json` from that checkout's
+preparation. The timed builds still use the producer's `--setup`. After
+timing, both generated compilers build the authored test program against
+the frozen target's runtime using the same Clang. The comparison pins both
+setup files and runtime objects in its plan.
+
+On the original 103-module frozen compiler, the v6 producer built the
+compiler successfully, but that compiler emitted a v5 ABI dependency.
+Both generated compilers passed all twelve oracle commands against the v5
+runtime in each pair. Two complete timing blocks on the same logical CPU
+gave geometric MLF/GHC ratios of 1.0115 and 1.0609.
+[Per-leg times, peak RSS, input hashes and oracle receipts](evidence/fused-plan-frozen-runtime.json)
+
 Preparation and qualification use a serial lock in the harness checkout's
 `.mlf-build` directory. Create that directory in both checkouts when using
 separate source and harness trees. The GHC receipt summarizes selected
