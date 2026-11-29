@@ -308,7 +308,19 @@ module Bootstrap.Lexer where {
   -- Fall back at comments, quoted forms, numeric prefixes or a Unicode
   -- continuation, where the full lexer owns the decision and diagnostic.
   collectTokens = collectTokensWith rawTokenOutput;
-  collectTokensWith output@(TokenOutput word number punctuation _ finish) quoted file source size table tokens (Cursor start row col) = let {
+  -- Token recognition returns to this loop before the next token is scanned.
+  -- The fast and full recognizers have different native worker signatures.
+  -- Calling each other recursively can retain their frames across the file.
+  data TokenStep h = MoreTokens (IntMap String) h Cursor | ScanResult (Either String Scanned);
+  collectTokensWith output quoted file source size table tokens cursor =
+    driveTokenScan output quoted file source size (MoreTokens table tokens cursor);
+  driveTokenScan output quoted file source size step = case step of {
+    ScanResult result -> result;
+    MoreTokens table tokens cursor ->
+      driveTokenScan output quoted file source size
+        (tokenStep output quoted file source size table tokens cursor)
+  };
+  tokenStep output@(TokenOutput word number punctuation _ finish) quoted file source size table tokens (Cursor start row col) = let {
     letter c = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 39;
     identEnd i = if i >= size then i else let { c = stringCodeAt source i } in
       if letter c || isDigit c then identEnd (i + 1) else i;
@@ -316,16 +328,16 @@ module Bootstrap.Lexer where {
     -- The scanner supplies the scalar separately so a word or decimal
     -- consumer receives all its arguments directly at each token.
     punctuationAt _ token seen = punctuation token seen;
-    loop i line column known seen = if i >= size then finish seen (Token "" line column line column)
+    loop i line column known seen = if i >= size then ScanResult (finish seen (Token "" line column line column))
       else let {
         c = stringCodeAt source i;
         next = i + 1;
-        slow = collectFullTokenWith output quoted file source size known seen (Cursor i line column);
+        slow = fullTokenStep output quoted file source size known seen (Cursor i line column);
         emit save scalar end names spelling = let {
           lastColumn = column + (end - i);
           token = Token spelling line column line lastColumn;
           more = save scalar token seen
-        } in seq lastColumn (seq more (loop end line lastColumn names more));
+        } in seq lastColumn (seq more (MoreTokens names more (Cursor end line lastColumn)));
         found end = case sharedSpelling source i end c known of { (,) spelling names -> emit word c end names spelling };
         decimal = let { end = digitsEnd next; after = codeAt source size end } in
           if after == 46 || after == 69 || after == 101 ||
@@ -349,14 +361,17 @@ module Bootstrap.Lexer where {
         }
   } in loop start row col table tokens;
   collectFullToken = collectFullTokenWith rawTokenOutput;
-  collectFullTokenWith output@(TokenOutput _ _ _ save finish) quoted file source size known seen cursor =
+  collectFullTokenWith output quoted file source size known seen cursor =
+    driveTokenScan output quoted file source size
+      (fullTokenStep output quoted file source size known seen cursor);
+  fullTokenStep (TokenOutput _ _ _ save finish) quoted file source size known seen cursor =
     case skipWhite file source size cursor of {
-      Left e -> Left e;
+      Left e -> ScanResult (Left e);
       Right begin ->
         case begin of {
           Cursor i line column ->
             if (i >= size)
-            then finish seen (Token "" line column line column)
+            then ScanResult (finish seen (Token "" line column line column))
             else let {
                    c = codeAt source size i
                  } in
@@ -374,14 +389,14 @@ module Bootstrap.Lexer where {
                                        else advance c begin)
                  } in
                  case next of {
-                   Left e -> Left e;
+                   Left e -> ScanResult (Left e);
                    Right end ->
                      case end of {
                        Cursor j lastLine lastColumn ->
                          case sharedSpelling source i j c known of { (,) spelling nextKnown -> let {
                            token = Token spelling line column lastLine lastColumn;
                            more = save token seen
-                         } in seq more (collectTokensWith output quoted file source size nextKnown more end) }
+                         } in seq more (MoreTokens nextKnown more end) }
                      }
                  }
         }
