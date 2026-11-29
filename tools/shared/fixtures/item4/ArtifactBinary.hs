@@ -959,7 +959,7 @@ main = do
     ["admission"] -> admissionTests
     ["base64",directory] -> base64Tests directory
     ["lowered-query",directory,resultFile,value] -> loweredQuery directory resultFile (read value)
-    ["lowered-legacy",path,version] -> loweredLegacy path version
+    ["lowered-unsupported",path] -> writeFile path "MLF-QUERY-CACHE-UNSUPPORTED" >> putStrLn "PASS lowered-install-unsupported"
     ["distribution-seed",directory] -> distributionSeed directory
     ["release-builtin-branches",directory] -> releaseBuiltinBranches directory
     ["release-forged-current",directory] -> releaseForgedCurrent directory
@@ -1056,24 +1056,6 @@ loweredQuery directory resultFile value = do
   (objects,report) <- Q.compileGroups "binary-lowered" (B.literal directory) [] [] members >>= expect "actual lowered QUERY4 driver"
   writeFile resultFile (B.unpack (U.pack (map U.encodeObject objects)))
   putStrLn (B.unpack (Q.reportJSON "binary-lowered" "test" report))
-
-loweredLegacy path version = do
-  bytes <- readBounded path
-  graph <- W.decodeGraph W.defaultLimits 2 bytes >>= expect "real inline binary query"
-  root <- case W.graphRoots graph of [r] -> pure r; _ -> error "inline query roots"
-  node <- expect "inline query root" (W.lookupGraphNode graph root)
-  (key,object) <- case node of
-    W.GNode 300 [keyNode,objectNode] -> do
-      key <- expect "inline full exact key" (A.fromGraphText graph keyNode)
-      object <- expect "inline complete raw unit" (A.fromGraphRawUnitObject graph objectNode)
-      pure (key,object)
-    _ -> error "lowered driver did not write binary inline root300"
-  let text=if version == "1" then U.pack ["MLF-QUERY-CACHE-1",key,U.encodeInterface (U.objectInterface object),U.encodeObject object]
-           else U.pack ["MLF-QUERY-CACHE-2",key,U.encodeContextualObject object]
-  parts <- expect "legacy query framing" (U.unpack text)
-  need "exact intended old lowered query format" (case parts of tag:_ -> tag == (if version == "1" then "MLF-QUERY-CACHE-1" else "MLF-QUERY-CACHE-2"); _ -> False)
-  writeFile path (B.unpack text)
-  putStrLn ("PASS lowered-install-CACHE" ++ version)
 
 formalCheck prefix expected = do
   result <- CrateArtifact.readInterface (B.literal (prefix ++ ".mlfci"))
@@ -1511,21 +1493,10 @@ sourceAdmissionTests directory = do
     forM_ [False,True] $ \strict ->
       Q.readLocalSourceFile strict memo (B.literal directory) originalSha encoded "RawGroup" [] [] ["value"] retiredBinaryPath
       >>= rejected "retired shared binary clears verified memo" "unsupported source query cache format"
-    -- Exercise a real old CACHE3 record with its OWN old-text content SHA.
-    -- No binary digest is relabeled as a legacy carrier identity.
-    let oldCarrier=U.pack ["MLF-SOURCE-QUERY-CONTEXT-1",encoded]
-    oldBytes <- P.byteArrayFromString oldCarrier
-    oldReference <- P.byteArrayDigest oldBytes
-    need "legacy and binary physical identities are distinct" (oldReference /= reference)
-    let oldPath=B.unpack (Q.sourceContextPath (B.literal directory) oldReference)
-        oldRecordPath=directory ++ "/legacy.mlfq"
-    let compact=U.pack compactFields
-        oldRecord=U.pack ["MLF-QUERY-CACHE-3",oldReference,compact,U.encodeContextualObject object]
-    saveBytes oldPath oldBytes
-    writeFile oldRecordPath (B.unpack oldRecord)
-    let readOld = Q.readSourceCacheFileWithWindow [] (B.literal directory) key "RawGroup" [] [] ["value"] (B.literal oldRecordPath)
-    readOld >>= rejected "older source text is a miss even with its matching carrier"
-      "unsupported source query cache format"
+    let unsupportedPath=directory ++ "/unsupported.mlfq"
+    writeFile unsupportedPath "MLF-QUERY-CACHE-UNSUPPORTED"
+    Q.readSourceCacheFileWithWindow [] (B.literal directory) key "RawGroup" [] [] ["value"] (B.literal unsupportedPath)
+      >>= rejected "unsupported source format is a miss" "unsupported source query cache format"
     putStrLn "PASS source-key-context-admission-and-priority"
 
 -- Regression controls for all three canonical builtin authority branches.

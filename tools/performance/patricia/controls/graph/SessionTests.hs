@@ -13,7 +13,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Graph.IndexStore as K
 import qualified FrozenSolver as FS
-import qualified FrozenConstraint as FC
+import qualified ConstraintModel as FC
 import qualified SessionUnderTest as N
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as F

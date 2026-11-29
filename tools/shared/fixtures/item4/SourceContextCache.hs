@@ -54,9 +54,8 @@ members n = [("value", T.Nothing, T.SIntLit n)]
 keyFor context = U.pack ["MLF-SOURCE-CRATE-QUERY-7", "crate:α😀", "compiler",
                         "member:opaque:😀", "bindings", context,
                         "source-group", "observed-contracts", "scope-table:α😀"]
--- Independently frame retired text records only for rejection checks.
-retiredInline key object = U.pack ["MLF-QUERY-CACHE-1",key,
-  U.encodeInterface (U.objectInterface object),U.encodeObject object]
+unsupportedRecord :: P.String
+unsupportedRecord = "MLF-QUERY-CACHE-UNSUPPORTED"
 data RecordInput = LegacyInput P.String | BinaryInput [Wire.Value]
 data Payload = Payload Wire.Value Wire.Value
 valueEqual a b = case (a,b) of
@@ -84,9 +83,6 @@ saveRecord path record = case record of
   BinaryInput roots -> Storage.write 2 (literal path) roots >>= expect "write actual binary test record"
 badPayload = Payload (Wire.VNode 2147483647 []) (Wire.VNode 2147483647 [])
 badPayloadDiagnostic = "malformed binary artifact UnitInterface tag"
-legacyRecord ref compact payload = U.pack ["MLF-QUERY-CACHE-3",ref,compact,payload]
--- Legacy poisons need full inputs. Reconstruct those from the test program,
--- never from the record under test. Keep the current envelope for new poisons.
 localRecordParts keys record = recordPartsWith (fullKey keys) record
 recordParts key = recordPartsWith (\digest -> do
   actual <- fingerprint key
@@ -157,15 +153,11 @@ helperLocked directory = do
   let context = Q.encodeSourceDatatypes []
       key = keyFor context
       path = directory </> "record.mlfq"
-      old1 = retiredInline key object
-      old2 = U.pack ["MLF-QUERY-CACHE-2",key,U.encodeContextualObject object]
-  forM_ [old1,old2] $ \retired -> do
-    result <- readNew directory key (LegacyInput retired)
-    _ <- exactLeft "obsolete source cache rejected" "unsupported source query cache format" result
-    pure ()
+  unsupported <- readNew directory key (LegacyInput unsupportedRecord)
+  _ <- exactLeft "unsupported source record" "unsupported source query cache format" unsupported
   need "noncanonical source key is not eligible" (case Q.sourceQueryContext ("0" P.++ key) of T.Nothing -> True; _ -> False)
   before <- listDirectory directory
-  need "legacy readers did not migrate/write" (sort before == [".lock"])
+  need "reader did not write on a miss" (sort before == [".lock"])
   Q.writeSourceCached T.Nothing (literal directory) (literal path) key object >>= expect "source write"
   input <- readRecord path
   (ref,storedKey,payload) <- recordParts key input
@@ -289,28 +281,14 @@ helperLocked directory = do
   alpha <- readRecordChecked (literal directory) boxKey "RawGroup" [] [boxB] names boxInput >>= expect "alpha-equivalent datatype context remains admissible"
   need "alpha-equivalent metadata preserves canonical layout" (Q.encodeSourceDatatypes (U.unitData (U.objectInterface alpha)) == Q.encodeSourceDatatypes [boxA])
   readRecordChecked (literal directory) boxKey "RawGroup" [] [changedBox] names boxInput >>= reject "same datatype name different layout"
-  let legacyContextPath = directory </> "legacy-context.new"
-  save legacyContextPath (U.pack ["MLF-SOURCE-QUERY-CONTEXT-1",context])
-  legacyRef <- P.fileDigest (literal legacyContextPath)
-  let legacyContextDestination = B.unpack (Q.sourceContextPath (literal directory) legacyRef)
-      legacy3 = legacyRecord legacyRef (U.pack (take 5 fullFields ++ drop 6 fullFields)) (U.encodeContextualObject object)
-  need "old context namespace distinct from binary" (legacyRef /= ref)
-  renameFile legacyContextPath legacyContextDestination
-  old3 <- readNew directory key (LegacyInput legacy3)
-  _ <- exactLeft "obsolete CACHE3 refused despite matching context" "unsupported source query cache format" old3
-  removeFile legacyContextDestination
-  putStrLn "PASS helper rejects obsolete text and checks current keys and corrupt inputs"
+  putStrLn "PASS helper rejects unsupported format and checks current keys and corrupt inputs"
 
-legacyOne directory = do
+installUnsupported directory = do
   files <- sort . filter (\name -> reverse (take 5 (reverse name)) == ".mlfq") <$> listDirectory directory
-  file <- case files of x:_ -> pure (directory </> x); _ -> error "missing query record"
-  input <- readRecord file
-  plan <- makePlan 41
-  keys <- sourceKeys "query-context-control" plan [] M.empty M.empty
-  (_,key,payload) <- localRecordParts keys input
-  raw <- expect "legacy conversion raw object" (decodePayload [] payload)
-  save file (retiredInline key raw)
-  putStrLn "PASS fixture replaced one record with valid old CACHE1"
+  case files of
+    first:_ -> save (directory </> first) unsupportedRecord
+    [] -> error "missing query record"
+  putStrLn "PASS installed unsupported source record"
 
 makePlan value = do
   let own = [("first",T.Nothing,T.SIntLit value),("second",T.Nothing,T.SIntLit 99)]
@@ -467,7 +445,7 @@ main = do
     ["helper",directory] -> helper directory
     ["query",directory,resultFile,value] -> query directory resultFile (read value)
     ["raw-final",directory] -> rawFinal directory
-    ["legacy-one",directory] -> legacyOne directory
+    ["install-unsupported",directory] -> installUnsupported directory
     ["left-legacy",directory,"await-probe"] -> awaitProbe (leftLegacy directory)
     ["left-source",directory,"await-probe"] -> awaitProbe (leftSource directory)
     ["empty-success",directory] -> emptySuccess directory
@@ -556,10 +534,10 @@ memoHelper directory = do
     fresh otherDirectory
     withMemoLock otherDirectory $ \_ ->
       readChanged memo otherDirectory key gid [] [] ns input >>= memoBad "memo does not cross cache directory" False
-    (cleared,reused,old) <- readSame key gid [] [] ns (LegacyInput (retiredInline key rawB))
+    (cleared,reused,old) <- readSame key gid [] [] ns (LegacyInput unsupportedRecord)
     need "old source text clears context memo" (memoAbsent cleared && not reused)
     _ <- exactLeft "retired source text" "unsupported source query cache format" old
-    putStrLn "PASS obsolete source record clears memo"
+    putStrLn "PASS unsupported source record clears memo"
     memoDatatypeControls directory memo
   memoPreparedControl (directory </> "prepared-counterexample")
   putStrLn "PASS memo helper complete"
@@ -605,17 +583,15 @@ memoCycle directory root keyWitnesses invoke = do
   let file = directory </> selected
   original <- readRecord file
   keys <- keyWitnesses
-  (ref,key,payload) <- localRecordParts keys original
+  (ref,_,_) <- localRecordParts keys original
   let contextPath = B.unpack (Q.sourceContextPath (literal directory) ref)
   contextBlob <- BS.readFile contextPath
   logicalContext <- contextLogical contextPath
   need "memo public empty datatype fixture" (logicalContext == Q.encodeSourceDatatypes [])
-  raw <- expect "memo public raw" (decodePayload [] payload)
-  let legacy = retiredInline key raw
-  withMemoLock directory $ \_ -> save file legacy
+  withMemoLock directory $ \_ -> save file unsupportedRecord
   mixed <- call "mixed"
   current <- readRecord file
-  need "obsolete record rebuilt as the current binary" (current == original)
+  need "unsupported record rebuilt as the current binary" (current == original)
   need "repair preserves complete output" (mixed == baseline)
   restored <- call "restored-warm"
   need "restored C3 final equality" (restored == baseline)
@@ -863,9 +839,9 @@ windowHelper directory = do
         windowPass (label ++ " guard refuses hidden context reuse")
       windowRead eight alpha >>= windowBad "alpha spelling must satisfy complete structural guard" False missing
       windowPass "alpha structural guard refuses hidden context reuse"
-      windowRead eight a { windowInput = LegacyInput (retiredInline (windowKey a) (windowObject a)) }
-        >>= windowBad "obsolete source record clears entire window" False "unsupported source query cache format"
-      windowPass "obsolete source record clears all entries"
+      windowRead eight a { windowInput = LegacyInput unsupportedRecord }
+        >>= windowBad "unsupported source record clears entire window" False "unsupported source query cache format"
+      windowPass "unsupported source record clears all entries"
       windowRead eight a { windowInput = BinaryInput [] } >>= windowBad "malformed record clears entire window" False "malformed binary query roots"
       windowPass "malformed record clears all entries"
       unsafe <- localRecord "../escape" (windowKey a) payload

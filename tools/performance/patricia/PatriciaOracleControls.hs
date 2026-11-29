@@ -10,7 +10,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified OracleTypes as R
 import qualified FrozenSolver as FS
-import qualified FrozenConstraint as Frozen
+import qualified ConstraintModel as Frozen
 import qualified SessionGraftFixtures as Fixtures
 import qualified SessionOracle as O
 import qualified C4TransactionOracle as C

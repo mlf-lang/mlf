@@ -1,20 +1,19 @@
 {-# LANGUAGE OverloadedStrings #-}
 -- Test-only host entry. No compiler implementation is rewritten here.
--- FrozenSelectors is independently captured from the corrected baseline.
-module Main where
+-- The reference selector operates on sorted entry lists.
+module P1Controls where
 
 import Data.Int (Int64)
-
 import Control.Exception (SomeException, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.IORef
 import Data.List (isInfixOf, subsequences)
 import qualified Bootstrap.Module as Candidate
-import qualified FrozenSelectors as Oracle
+import qualified SelectorModel as Oracle
 import qualified Bootstrap.Types as T
-import qualified FrozenSelectorMap as Map
+import qualified SelectorMapModel as Map
 import qualified Bootstrap.Map as CandidateMap
-import qualified FrozenSelectorSet as Set
+import qualified SelectorSetModel as Set
 import qualified Bootstrap.Set as CandidateSet
 import qualified Bootstrap.Primitive as Primitive
 import qualified MLF.Host.Base as Host
@@ -49,8 +48,8 @@ resultImage result = case result of
   T.Left message -> Left (Host.unpack message)
   T.Right interface -> Right (interfaceImage interface)
 
--- Build both implementations' input through frozen comparators, not candidate
--- interface/visible or collections. Frozen and candidate collections share
+-- Build both implementations' input through the reference comparators, not candidate
+-- interface/visible or collections. Both collections share
 -- Bootstrap.Types datatypes, so no conversion (or candidate setup) is needed.
 -- The same original identity may occur under many aliases.
 environment :: [Entry] -> Candidate.Interface
@@ -253,7 +252,7 @@ fixedExpectations count = do
 
 -- Equal ranks deliberately have different observable key representatives.
 -- List-authored expectations neither call candidate operations nor derive from
--- the frozen map result; they check both implementations independently.
+-- the model result; they check both implementations independently.
 type CollectionKey = (Int64, String)
 
 compareCollectionKey :: CollectionKey -> CollectionKey -> Int64
@@ -287,18 +286,18 @@ collectionControls count = do
         mapImage tree = (Map.toList tree, Map.valid cmp tree, Map.size tree)
         setImage values@(T.Set tree) = (Set.toList values, Map.valid cmp tree, Map.size tree)
         label = "collections/" ++ show left ++ "/" ++ show right
-    -- The historical validator checks every cached subtree size, ordering and
+    -- The reference validator checks every cached subtree size, ordering and
     -- size-balance invariant independently of candidate operations. Correct
     -- enumeration alone must not hide a malformed persistent result tree.
-    compareValue count (label ++ "/frozen/unionWith") (wantCombined, True, expectedSize)
+    compareValue count (label ++ "/model/unionWith") (wantCombined, True, expectedSize)
       (mapImage (Map.unionWith cmp combine a b))
     compareValue count (label ++ "/candidate/unionWith") (wantCombined, True, expectedSize)
       (mapImage (CandidateMap.unionWith cmp combine a b))
-    compareValue count (label ++ "/frozen/union") (wantUnion, True, expectedSize)
+    compareValue count (label ++ "/model/union") (wantUnion, True, expectedSize)
       (mapImage (Map.union cmp a b))
     compareValue count (label ++ "/candidate/union") (wantUnion, True, expectedSize)
       (mapImage (CandidateMap.union cmp a b))
-    compareValue count (label ++ "/frozen/set-union") (wantSet, True, expectedSize)
+    compareValue count (label ++ "/model/set-union") (wantSet, True, expectedSize)
       (setImage (Set.union cmp aset bset))
     compareValue count (label ++ "/candidate/set-union") (wantSet, True, expectedSize)
       (setImage (CandidateSet.union cmp aset bset))
@@ -317,7 +316,7 @@ collectionControls count = do
       leftKeys = [(0,"left-0"),(1,"left-1"),(2,"left-2")]
       rightKeys = [(0,"small-left"),(1,"right-1"),(2,"right-2")]
       unusedCombine = error "combine poison"
-  forM_ [("frozen", Map.unionWith), ("candidate", CandidateMap.unionWith)] $ \(label, unionWith) -> do
+  forM_ [("model", Map.unionWith), ("candidate", CandidateMap.unionWith)] $ \(label, unionWith) -> do
     let check suffix = compareValue count ("collections/lazy/" ++ label ++ "/" ++ suffix)
         joined = unionWith cmp const a b
     check "left-larger-keys" leftKeys (Map.keys (unionWith cmp unusedCombine a b))
@@ -366,4 +365,4 @@ main = do
   unless (count == 154072) (error ("test inventory changed: " ++ show count))
   putStrLn ("{\"format\":\"selector-differential-v1\",\"complete\":true,\"checks\":" ++ show count ++
     ",\"collection_checks\":" ++ show collectionCount ++ ",\"exhaustive_interfaces\":512,\"authored_interfaces\":20,\"stress_interfaces\":4,\"scope\":\"partial\"}")
-  putStrLn "Frozen selector differential, ordered identity/error and lazy-demand controls passed."
+  putStrLn "Selector model differential, ordered identity/error and lazy-demand controls passed."

@@ -232,19 +232,17 @@ def run_session_files(H, output, record, inputs, binaries, producer, source,
     H.require(cases and len(baseline) == len(cases) and
               all(row['complete'] and row['actual_raw_artifact_bytes_equal']
                   for row in baseline), 'the selected ordinary raw byte gate passed first')
-    for name, digest in Comparison.ORACLE_PINS.items():
-        path = Comparison.ORACLE_DIRECTORY / name
-        H.require(H.sha(path) == digest, 'fixed independent oracle: ' + name)
-        inputs[str(path)] = digest
-    for path in [Path(__file__), HERE / 'open_file_comparison.py',
-                 HERE / 'frozen_file_oracles.py', HERE / 'file_cases.py', fixture_path]:
+    reader_inputs = [Comparison.READER_DIRECTORY / name for name in
+                     ('artifact_binary_reference.py', 'artifact_binary_typed.py', 'artifact_structure_contract.json')]
+    for path in [*reader_inputs, Path(__file__), HERE / 'open_file_comparison.py',
+                 HERE / 'file_cases.py', fixture_path]:
         inputs[str(path)] = H.sha(path)
     rows = {'complete': False, 'scope': 'explicit closed/open boundary; complete content and '
             'linked structures; exact same-format fresh/fresh, warm and audited bytes',
             'file_cases': [], 'commands': []}
     record['routes']['session'] = rows
     rows['independent_dependency_schema'] = {
-        'source_sha256': Comparison.ORACLE_PINS['artifact_binary_typed.py'],
+        'source_sha256': inputs[str(Comparison.READER_DIRECTORY / 'artifact_binary_typed.py')],
         'active_route': 'current_dependency_decoded',
         'fixed_primitive_abi': 'mlf-primitive-138-v13',
         'scope': 'dependency interfaces only; exact bidirectional Prelude identities 132..137, per-container uniqueness; own/linked reader remains 0..131',

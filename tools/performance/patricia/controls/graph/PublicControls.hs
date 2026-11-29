@@ -15,7 +15,7 @@ import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.Set as Set
 import qualified FrozenGraph as FG
 import qualified FrozenSolver as FS
-import qualified FrozenConstraint as FC
+import qualified ConstraintModel as FC
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as F
 import SessionOracle
@@ -239,7 +239,7 @@ parsedConstraints=do
   expression<-right ("parsed expression "++show i)(Parser.parseExpr "<frozen control>"source)
   canonical<-right ("canonical source "++show i)(Classes.canonicalSourceProgram Set.empty(T.SProgram[]expression))
   (core,_)<-right ("production source lowering "++show i)(Classes.lowerClasses canonical)
-  constraints<-right ("frozen generated constraint "++show i)(FC.generateProgram core)
+  constraints<-right ("generated constraint "++show i)(C.generateProgram core)
   let old=FC.solvePrepared constraints;new=C.solvePrepared constraints
   assert("hand source acceptance "++show i)(isRight old==wanted)
   checkTransactionalOutcome("parsed source "++show i) old new

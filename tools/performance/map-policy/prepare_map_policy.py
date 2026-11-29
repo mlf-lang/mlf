@@ -21,9 +21,7 @@ from check_manifest_snapshot import source_imports
 
 MAP = 'libraries/mlf-foundation/Bootstrap/Map.hs'
 C_SOURCES = ('host/ghc/cbits/host.c', 'runtime/mlf_process_supervisor.c')
-FIXTURES = ('RetainedBalanceControls.hs', 'HistoricalBalanceControls.hs',
-            'HistoricalMap.hs', 'FrozenMap.hs', 'BaselineMap.hs')
-CONTROLS = ('CurrentMapPolicyControls.hs', 'Main.hs')
+CONTROLS = ('BalanceDemand.hs', 'CurrentMapPolicyControls.hs', 'Main.hs')
 MAX_BYTES = 1024 * 1024
 
 
@@ -103,8 +101,7 @@ def read_inputs(source):
 
 
 def read_fixtures():
-    return {**{name: read_regular(HERE / 'fixtures', name) for name in FIXTURES},
-            **{name: read_regular(HERE, name) for name in CONTROLS}}
+    return {name: read_regular(HERE, name) for name in CONTROLS}
 
 
 def input_identity(inputs):
@@ -141,7 +138,7 @@ def source_module_paths(inputs):
 
 def prepare(output, inputs, fixtures):
     """Copy inputs once, retaining their actual run identity for later checks."""
-    require(set(fixtures) == set(FIXTURES + CONTROLS), 'complete Map control inventory')
+    require(set(fixtures) == set(CONTROLS), 'complete Map control inventory')
     require(MAP in inputs, 'current Map source required')
     output = Path(output)
     manifest = {
@@ -151,7 +148,6 @@ def prepare(output, inputs, fixtures):
         'fixture_inputs': input_identity(fixtures),
         'project_include_graph': project_include_graph(inputs),
         'source_modules': source_module_paths(inputs),
-        'shared_base': 'Reference Map algorithms use current Types/Std/IndexVec and GHC host modules.',
     }
     output.mkdir(parents=True, exist_ok=False)
     for relative, raw in {**{'source/' + name: raw for name, raw in inputs.items()}, **fixtures}.items():

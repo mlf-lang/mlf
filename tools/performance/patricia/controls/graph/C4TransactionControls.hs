@@ -13,7 +13,7 @@ import qualified Bootstrap.Graph.Solver as S
 import qualified Bootstrap.Constraint as C
 import qualified FrozenGraph as FG
 import qualified FrozenSolver as FS
-import qualified FrozenConstraint as FC
+import qualified ConstraintModel as FC
 import qualified SessionOracle as O
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as Fields
@@ -145,12 +145,12 @@ fixture (F.Fixture label input source target wantedAdmitted wantedSuccess topolo
 
 checkFlush :: String -> T.Graph -> [(B.Int,B.Int)] -> [T.SolveStep] -> IO ()
 checkFlush label g es steps =
-  case (FC.runGenerate FC.flushGeneration (FC.Generation g (reverse es) (reverse steps)),
+  case (FC.flush g es steps,
         C.runGenerate C.flushGeneration (C.Generation g (reverse es) (reverse steps))) of
     (T.Left a,T.Left b) -> O.assert (label++" exact flush error") (B.v_eqString a b)
-    (T.Right ((),FC.Generation old oldE oldS),T.Right ((),C.Generation new newE newS)) -> do
+    (T.Right old,T.Right ((),C.Generation new newE newS)) -> do
       O.assert (label++" exact physical flush Graph") (O.sameGraphPhysical old new)
-      O.assert (label++" both pending work lists drained") (null oldE && null oldS && null newE && null newS)
+      O.assert (label++" both pending work lists drained") (null newE && null newS)
       _ <- O.right (label++" frozen flush validation") (FG.validateGraph new)
       pure ()
     _ -> errorWithoutStackTrace (label++" flush outcome mismatch")

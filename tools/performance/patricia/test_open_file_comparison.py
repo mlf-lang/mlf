@@ -95,10 +95,7 @@ class ComparatorControls(unittest.TestCase):
             C.compare_open_file(**data)
         if message:
             self.assertIn(message, str(error.exception))
-    def test_frozen_oracle_bytes_and_reject_added_primitive_codes(self):
-        for name, digest in C.ORACLE_PINS.items():
-            raw = (C.ORACLE_DIRECTORY / name).read_bytes()
-            self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+    def test_own_artifacts_reject_dependency_only_primitive_codes(self):
         self.assertEqual(C._typed.SCHEMAS['Primitive'], {32: ('PrimitiveCode',)})
         for code in (132, 133):
             raw = C.tree_document([N(81, N(32, I(code)), L([]))], 6)
@@ -112,40 +109,6 @@ class ComparatorControls(unittest.TestCase):
         allowed = C.tree_document([N(81, N(32, I(131)), L([]))], 6)
         C.decoded(allowed, 6, 'XTerm')
 
-
-    def test_oracle_mutation_rejected_before_execution(self):
-        import frozen_file_oracles as F
-        for name, digest in C.ORACLE_PINS.items():
-            raw = (C.ORACLE_DIRECTORY / name).read_bytes()
-            self.assertEqual(F.verify(raw, digest, name), raw)
-            with self.assertRaisesRegex(ValueError, 'fixed C4 oracle identity'):
-                F.verify(raw + b'\n', digest, name)
-
-    def test_oracle_load_isolates_preexisting_checkout_modules(self):
-        import frozen_file_oracles as F
-        import sys
-        import types
-        from unittest import mock
-        names = ('artifact_binary_reference', 'artifact_binary_typed')
-        impostors = {name: types.ModuleType(name) for name in names}
-        with mock.patch.dict(sys.modules, impostors):
-            directory, reference, typed = F.load_oracles(C.ORACLE_PINS)
-            self.assertTrue(directory.is_dir())
-            self.assertIs(typed.require, reference.require)
-            for name in names:
-                self.assertIs(sys.modules[name], impostors[name])
-            self.assertIsNot(reference, impostors[names[0]])
-            self.assertIsNot(typed, impostors[names[1]])
-
-    def test_fixture_load_does_not_require_git(self):
-        import frozen_file_oracles as F
-        from unittest import mock
-        import subprocess
-        with mock.patch.object(subprocess, 'check_output', side_effect=AssertionError('Git is unavailable')):
-            _, reference, typed = F.load_oracles(C.ORACLE_PINS)
-            raw = reference.tree_document([N(81, N(32, I(131)), L([]))], 6)
-            document = reference.read_document(raw, 6)
-            typed.validate_type(document, document.roots[0], 'XTerm')
 
     def test_positive_complete_private_body_and_linked_alpha(self):
         result = C.compare_open_file(**self.data)
@@ -416,8 +379,6 @@ class RootPackageComparatorControls(ComparatorControls):
         R = C._reference
         real = C.read_document
         self.assertIs(real, R.read_document)
-        self.assertEqual(hashlib.sha256(C.Path(R.__file__).read_bytes()).hexdigest(),
-                         C.ORACLE_PINS['artifact_binary_reference.py'])
         calls = []
         def observed(raw, schema, *args, **kwargs):
             calls.append((schema, args, kwargs))

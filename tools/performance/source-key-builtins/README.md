@@ -7,19 +7,13 @@ with the ordered `Data.builtinDeclarations` and extends its maps with the user
 declarations. The empty environment derives its constructor and datatype maps
 from the same list. Source v7 reads the very same value.
 
-## Frozen query oracle interface
+## Named query reference model
 
-`frozen_query.py` retains the fixed named-only `FrozenCrateQuery` inputs used
-by the datatype-context and sparse-contract controls. It reads only the
-`SExpr` and `SPattern` constructor interface from the maintained
-`Bootstrap.Types` source. Comments, formatting and unrelated type declarations
-do not select a new hash whitelist entry. Recognized indexed/dictionary forms
-receive explicit rejection branches in every frozen traversal; unknown or
-incompatible constructor signatures fail preparation. The old named algorithm
-continues to encode named members, contracts, scopes and datatype layouts.
-The reference assembles v7 keys directly using the short dictionary tag and
-the user-only datatype field. Each suite verifies the live ordered builtin
-declarations against the fixed schema-1 digest below before comparing keys.
+The datatype, contract and sparse-contract suites compile `NamedQueryModel.hs`
+against the current AST. Its structural nodes directly encode the nine v7 fields,
+including ordered contracts, canonical binders and a shared evidence-scope table.
+The suites check the ordered builtin declarations against their schema-1 digest
+and exercise the model's named-only domain with undefined indexed payloads.
 
 ## Wire contract
 

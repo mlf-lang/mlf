@@ -162,16 +162,14 @@ class SnapshotTests(unittest.TestCase):
 
 class SuccessInventoryTests(unittest.TestCase):
     def complete_lines(self):
-        lines = [R.HISTORICAL_LINE, 'PASS ' + R.GROUPS[0], 'PASS ' + R.GROUPS[1],
-                 R.WITNESS, 'PASS ' + R.GROUPS[2], 'PASS ' + R.GROUPS[3]]
+        lines = ['PASS balance demand 30', 'PASS 400 model mutation steps', 'PASS contents and key representatives']
         values = ['Right True', 'Right True', 'Left "key"', 'Right True', 'Left "key"', 'Left "cmp"',
                   'Right True', 'Right True', 'Left "one"', 'Right True', 'Left "combine"', 'Right True',
                   'Right True', 'Left "new"', 'Right True', 'Left "left"', 'Left "right"', 'Right True',
                   'Right True', 'Left "combine"', 'Left "cmp"', 'Left "left-value"', 'Left "right-value"',
                   'Right True', 'Left "cmp"']
         for label, value in zip(R.DEMAND_LABELS, values):
-            lines += ['Demand observation ' + label + ': historical=' + value + ' current=' + value,
-                      'PASS demand ' + label]
+            lines.append('Demand observation ' + label + ': ' + value)
         return lines + [R.FINAL_LINE]
 
     def validate(self, lines, stderr=b'', status=0):
@@ -180,7 +178,7 @@ class SuccessInventoryTests(unittest.TestCase):
     def test_complete_handwritten_protocol_inventory(self):
         result = self.validate(self.complete_lines())
         self.assertEqual(len(set(result['demand_labels'])), 25)
-        self.assertEqual(result['historical'], dict(raw_pairs=24649, mutation_steps=400, demand_cases=30))
+        self.assertEqual(len(result['groups']), 3)
 
     def test_each_omission_duplicate_and_extra_line_is_rejected(self):
         original = self.complete_lines()
@@ -193,21 +191,21 @@ class SuccessInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.validate(original + ['PASS unrelated'])
 
-    def test_wrong_order_labels_and_historical_difference_waiver_rejected(self):
+    def test_wrong_order_labels_and_counts_rejected(self):
         original = self.complete_lines()
         variants = []
         changed = list(original); changed[1], changed[2] = changed[2], changed[1]; variants.append(changed)
         changed = list(original); changed[6:8] = original[8:10]; variants.append(changed)
         changed = list(original); changed[3] = 'PASS historical shape equivalence'; variants.append(changed)
-        changed = list(original); changed[-1] = 'Current Map policy controls passed'; variants.append(changed)
-        changed = list(original); changed[0] = original[0].replace('400', '399'); variants.append(changed)
+        changed = list(original); changed[-1] = 'PASS'; variants.append(changed)
+        changed = list(original); changed[1] = original[1].replace('400', '399'); variants.append(changed)
         for index, changed in enumerate(variants):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 self.validate(changed)
 
     def test_mismatched_demand_error_or_nonzero_exit_never_success(self):
         original = self.complete_lines()
-        changed = list(original); changed[6] = changed[6].replace('current=Right True', 'current=Left "wrong demand"')
+        changed = list(original); changed[3] = changed[3].replace('Right True', 'Left "wrong demand"')
         with self.assertRaises(ValueError):
             self.validate(changed)
         changed = list(original); changed[6] = changed[6].replace('Right True', 'Right False')

@@ -9,7 +9,7 @@ import System.Mem.StableName (makeStableName)
 import qualified Bootstrap.InferenceUnit as I
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.CrateQuery as Q
-import qualified FrozenCrateQuery as F
+import qualified NamedQueryModel as F
 import qualified Bootstrap.SourceInference as S
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Map as M
@@ -86,7 +86,7 @@ main = do
         let candidate=(role,name,ty)
             expected=F.node "typed-definition-candidate"
               [F.encodeRole role,F.encodeBinding (name,ty),F.boolean (name `elem` protected)]
-        check "matrix typed candidate exact frozen bytes" (Q.cachedTypedCandidate cache protected candidate==expected)
+        check "matrix typed candidate model bytes" (Q.cachedTypedCandidate cache protected candidate==expected)
   let initial=Q.prepareSourceContractEncodings (contracts [("kept",contract int [] False)])
       next=Q.extendSourceContractEncodings (contracts [("new",contract bool [] True)]) initial
   kept<-sameObject (bindingFor initial "kept") (bindingFor next "kept")

@@ -56,15 +56,7 @@ python3 -B tools/performance/sparse-contracts/run_controls.py \
 
 ## Direct reference fixtures
 
-The normal controls compile `FullyFrozenSourceInference.hs`, `FrozenClasses.hs`
-and the named `FrozenCrateQuery.hs` reference directly. The first is the exact
-prepared source that the former runner produced from `FrozenSourceInference`:
-only the module name and Classes import differ from that original fixture.
-`oracle.json` retains the original provenance and the compile-ready file digest.
-The query fixture keeps the baseline named encoders used for byte comparisons.
-Group compilation and file-cache routines were removed.
-Current controls are ordinary source files with per-run identity checks.
-The optional historical checkout comparison and inverse module proofs have
-been retired; use commit `496dcae024cae1a93096d9bdb9d6b93e57359dc0` to reproduce
-the original source-audit procedure. Named query adaptation checks constructors,
-and the controls execute the unsupported-form rejection paths themselves.
+The runner compiles the inference and class fixtures recorded in `oracle.json`
+and `classes-oracle.json`. Complete query-key expectations come from the shared
+[`NamedQueryModel.hs`](../source-key-builtins/NamedQueryModel.hs). The suite also
+checks rejection of indexed inputs before an undefined payload is evaluated.

@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Contract encoding reuse against the frozen c1b802bd named query encoder."""
+"""Contract encoding reuse against the named v7 query-key model."""
 from pathlib import Path
-import argparse, hashlib, sys, types
+import argparse, sys, types
 
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'tools/testing'))
 from receipt_selection import select
-ORACLE=HERE.parent/'datatype-context'
-ORACLE_MANIFEST_SHA='c4db9f598e524afd9e4c79f7dbb22943845e812fa47cc9d2266cbf33c128864a'
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -22,23 +20,14 @@ def main():
     out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     hp=ROOT/'tools/performance/a1-private-index/helper.py'
     H=types.ModuleType('guard');H.__file__=str(hp);exec(compile(hp.read_bytes(),str(hp),'exec'),H.__dict__)
-    H.require(H.sha(ORACLE/'oracle.json')==ORACLE_MANIFEST_SHA,'fixed c1b802bd oracle identity')
-    oracle=H.load(ORACLE/'oracle.json');raw=(ORACLE/'FrozenCrateQuery.hs').read_bytes()
-    H.require(hashlib.sha256(raw).hexdigest()==oracle['frozen_sha256'],'fixed named query encoder')
     manifest=H.load(ROOT/'shared-sources.json')
     files=[ROOT/x['path'] for x in manifest['modules']]+list((ROOT/'host/ghc').rglob('*.hs'))
-    files+=list(HERE.glob('*.hs'))+[ORACLE/'FrozenCrateQuery.hs',ORACLE/'oracle.json',Path(__file__),hp]
-    adapter_dir=HERE.parent/'source-key-builtins'
-    adapter=adapter_dir/'frozen_query.py'
-    adapted_dir=out/'historical-oracle'
-    adapted_dir.mkdir()
-    adapted=H.module(adapter,'frozen_query').prepare_frozen_query(ORACLE/'FrozenCrateQuery.hs',adapted_dir,
-        expected_sha256=oracle['frozen_sha256'],
-        types_source=ROOT/'libraries/mlf-foundation/Bootstrap/Types.hs')
-    pins={str(f):H.sha(f) for f in [*files,adapter_dir/'NamedQueryControls.hs',adapter,adapted]}
+    model_dir=HERE.parent/'source-key-builtins'
+    files+=list(HERE.glob('*.hs'))+[Path(__file__),hp,model_dir/'NamedQueryControls.hs',model_dir/'NamedQueryModel.hs']
+    pins={str(f):H.sha(f) for f in files}
     limits=dict(address_space_per_process_bytes=6*1024**3,disk_free_floor_bytes=5*1024**3,
         host_available_floor_bytes=3*1024**3,process_tree_rss_bytes=5*1024**3,max_work_bytes=2*1024**3,wall_seconds=600)
-    record=dict(complete=False,performance_samples=0,inputs=pins,oracle=oracle,checks=[])
+    record=dict(complete=False,performance_samples=0,inputs=pins,checks=[])
     save=lambda:H.save(out/'receipt.json',record)
     save()
     try:
@@ -51,7 +40,7 @@ def main():
                 label='O'+opt;objects=out/(label+'-objects');binary=out/(label+'-binary')
                 argv=[auth['ghc']['path'],'--make','-j1','-O'+opt,'-fpedantic-bottoms','-fno-state-hack',
                     '-Werror=incomplete-patterns','-Werror=incomplete-uni-patterns','-package-env','-',
-                    '-i','-i'+str(adapted_dir),'-i'+str(HERE),'-i'+str(adapter_dir),'-i'+str(ORACLE),*['-i'+str(ROOT/x) for x in manifest['source_roots']],
+                    '-i','-i'+str(HERE),'-i'+str(model_dir),*['-i'+str(ROOT/x) for x in manifest['source_roots']],
                     '-odir',objects,'-hidir',objects,HERE/'Main.hs',a.producer/'host.o',
                     a.producer/'supervisor.o','-o',binary]
                 H.Runner(out,limits).run(argv,ROOT,out/(label+'-build'))

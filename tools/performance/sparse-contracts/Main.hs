@@ -7,7 +7,7 @@ import Control.Monad (forM_, unless, foldM)
 import Data.IORef
 import qualified Bootstrap.Dependency as Dependency
 import qualified Bootstrap.CrateQuery as Q
-import qualified FrozenCrateQuery as FQ
+import qualified NamedQueryModel as FQ
 import qualified Bootstrap.SourceInference as S
 import qualified FullyFrozenSourceInference as FS
 import qualified Bootstrap.InferenceUnit as I

@@ -54,9 +54,9 @@ def main():
         spec.loader.exec_module(direct)
         producer = direct.authenticate_build(receipt_path, producer_dir / 'bin', root=source)
         reference_sources = [HERE / name for name in
-                             ('FrozenSelectors.hs', 'FrozenSelectorMap.hs', 'FrozenSelectorSet.hs')]
+                             ('SelectorModel.hs', 'SelectorMapModel.hs', 'SelectorSetModel.hs')]
         inputs = {str(path): sha(path) for path in
-                  [Path(__file__), HERE / 'SelectorDifferential.hs', *reference_sources,
+                  [Path(__file__), HERE / 'P1Controls.hs', *reference_sources,
                    receipt_path, direct_path]}
         shutil.copy2(__file__, output / 'runner-used.py')
         # GHC one-shot home-module lookup uses the requested interface output
@@ -136,23 +136,23 @@ def main():
         import_flags = ['-i', '-i'+str(objects)]
         # One-shot compilation: only authenticated copies of .hi files are searchable. No
         # implementation source root is on the module search path.
-        for module in ['FrozenSelectorMap', 'FrozenSelectorSet']:
+        for module in ['SelectorMapModel', 'SelectorSetModel']:
             run('compile-'+module, [ghc, '-c', *flags, *import_flags, '-odir', objects, '-hidir', objects,
                                     HERE / (module + '.hs')])
         run('compile-oracle', [ghc, '-c', *flags, *import_flags, '-odir', objects, '-hidir', objects,
-                               HERE / 'FrozenSelectors.hs'])
-        run('compile-harness', [ghc, '-c', *flags, *import_flags, '-odir', objects, '-hidir', objects,
-                                '-o', objects / 'SelectorDifferential.o',
-                                '-ohi', objects / 'Main.hi', HERE / 'SelectorDifferential.hs'])
+                               HERE / 'SelectorModel.hs'])
+        run('compile-harness', [ghc, '-c', '-main-is', 'P1Controls', *flags, *import_flags, '-odir', objects, '-hidir', objects,
+                                '-o', objects / 'P1Controls.o',
+                                '-ohi', objects / 'P1Controls.hi', HERE / 'P1Controls.hs'])
         verify_copied_dependencies()
         actual_object_files = {str(path.relative_to(objects)) for path in objects.rglob('*') if path.is_file()}
-        expected_test_files = {'FrozenSelectorMap.o', 'FrozenSelectorMap.hi',
-                               'FrozenSelectorSet.o', 'FrozenSelectorSet.hi',
-                               'FrozenSelectors.o', 'FrozenSelectors.hi', 'SelectorDifferential.o', 'Main.hi'}
+        expected_test_files = {'SelectorMapModel.o', 'SelectorMapModel.hi',
+                               'SelectorSetModel.o', 'SelectorSetModel.hi',
+                               'SelectorModel.o', 'SelectorModel.hi', 'P1Controls.o', 'P1Controls.hi'}
         if actual_object_files != set(copied_dependencies) | expected_test_files:
             raise ValueError('Haskell compilation output was not exactly four test modules')
-        record['new_haskell_modules'] = ['FrozenSelectorMap', 'FrozenSelectorSet',
-                                         'FrozenSelectors', 'Main (SelectorDifferential.hs)']
+        record['new_haskell_modules'] = ['SelectorMapModel', 'SelectorSetModel',
+                                         'SelectorModel', 'P1Controls']
         record['only_four_test_modules_compiled'] = True
         transport = []
         for label, path in [('host', 'host/ghc/cbits/host.c'), ('supervisor', 'runtime/mlf_process_supervisor.c')]:
@@ -162,12 +162,12 @@ def main():
             transport.append(target)
         link_objects = [objects / path for path in sorted(copied_dependencies) if path.endswith('.o')]
         executable = output / 'selector-differential'
-        run('link', [ghc, *flags, '-rtsopts=ignoreAll', objects / 'SelectorDifferential.o',
-                     objects / 'FrozenSelectors.o', objects / 'FrozenSelectorMap.o',
-                     objects / 'FrozenSelectorSet.o', *link_objects, *transport, '-o', executable])
+        run('link', [ghc, *flags, '-rtsopts=ignoreAll', '-main-is', 'P1Controls', objects / 'P1Controls.o',
+                     objects / 'SelectorModel.o', objects / 'SelectorMapModel.o',
+                     objects / 'SelectorSetModel.o', *link_objects, *transport, '-o', executable])
         stdout = run('execute', [executable], timeout=600)
         lines = stdout.splitlines()
-        if len(lines) != 2 or lines[1] != b'Frozen selector differential, ordered identity/error and lazy-demand controls passed.':
+        if len(lines) != 2 or lines[1] != b'Selector model differential, ordered identity/error and lazy-demand controls passed.':
             raise ValueError('completion output changed')
         observed = json.loads(lines[0])
         expected = {'format': 'selector-differential-v1', 'complete': True, 'checks': 154072,
