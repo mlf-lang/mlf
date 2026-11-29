@@ -401,6 +401,28 @@ dictionaryApplicationChecks = do
   check "a dictionary placeholder receives the same evidence as an ordinary variable" True
     (Equality.eqSExpr (Classes.closeWanted replacements [] plain) (Classes.closeWanted replacements [] grouped))
 
+  let referenceName (T.LexicalRef n) = H.unpack n
+      referenceName (T.DeclRef _ n) = H.unpack n
+      scoped f ns = T.SBindDictionaries ["hidden"] (T.SApplyDictionaries f ns)
+      inputs = replicate 65536 "hidden" ++ ["$MLF.Infix.visible","hidden","last"]
+      lexical = scoped (T.LexicalRef "callee") inputs
+      declared = scoped (T.DeclRef (V.fromInt 23) "callee") inputs
+      expected = ["callee","visible","last"]
+  check "long dictionary call skips masked arguments in source order" expected
+    (map referenceName (D.fileValueOccurrences False lexical))
+  check "last-read walk preserves the visible dictionary sequence" expected
+    (map referenceName (D.fileLastValueOccurrences False lexical))
+  check "declaration walk keeps only the indexed callee" ["callee"]
+    (map referenceName (D.fileDeclarationOccurrences declared))
+  check "last-declaration walk keeps only the indexed callee" ["callee"]
+    (map referenceName (D.fileLastDeclarationOccurrences declared))
+  check "value reads produce a prefix without demanding later arguments" ["callee","visible"]
+    (take 2 (map referenceName (D.fileValueOccurrences False
+      (scoped (T.LexicalRef "callee") ("$MLF.Infix.visible" : error "forced later dictionaries")))))
+  check "declaration walk skips the spelling of a lexical argument" ["callee"]
+    (map referenceName (D.fileDeclarationOccurrences
+      (scoped (T.DeclRef (V.fromInt 23) "callee") [error "forced a lexical spelling"])))
+
 variableApplicationChecks :: IO ()
 variableApplicationChecks = do
   let identity = T.SLam "x" T.Nothing (T.SVar "x")

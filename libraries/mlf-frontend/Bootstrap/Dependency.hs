@@ -180,6 +180,11 @@ module Bootstrap.Dependency where {
         DeclRef i _ -> not (IS.member (V.toInt i) ids)
       };
       emit ref tail = if visible ref then one ref tail else tail;
+      dictionaryReads pending after = case pending of {
+        [] -> after;
+        (:) n later -> let { ref = LexicalRef (lexicalValueName n) } in
+          if visible ref then one ref (dictionaryReads later after) else dictionaryReads later after
+      };
       visit = walk givens names ids;
       bind bound = if lexical then walk givens (foldlStrict (\prior n -> S.insert compareString n prior) names bound) ids
         else visit;
@@ -200,7 +205,7 @@ module Bootstrap.Dependency where {
       }
     } in case term of {
       SApp f a -> visit f (visit a rest);
-      SApplyDictionaries f arguments -> visit (referenceExpr f) (foldr (\n -> visit (SVar n)) rest arguments);
+      SApplyDictionaries f arguments -> visit (referenceExpr f) (dictionaryReads arguments rest);
       SVar n -> if lexical then emit (LexicalRef (lexicalValueName n)) rest else rest;
       SGlobal i n -> emit (DeclRef i n) rest;
       SSourceDefinition body -> visit body rest;
