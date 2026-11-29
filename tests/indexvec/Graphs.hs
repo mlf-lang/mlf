@@ -341,6 +341,30 @@ finalSyntaxLeafChecks = do
         check "source finalization preserves leaf fields and shared child order" True equal
       _ -> fail "one source-finalization graph root expected"
 
+-- Each source row contributes a direct global read. Only the last occurrence
+-- of the shared candidate environment contributes its unmasked entries.
+lastFileReadOrderChecks :: IO ()
+lastFileReadOrderChecks = do
+  let direct = V.fromInt 20
+      candidate = V.fromInt 21
+      shared = T.CandidateEnvironment 17
+        [(T.InstanceEvidence,T.LexicalRef "bound"),
+         (T.InstanceEvidence,T.LexicalRef "visible"),
+         (T.InstanceEvidence,T.DeclRef candidate "candidate")]
+      sourceRow = T.SLet "bound" (T.SGlobal direct "direct")
+        (T.SGivenScope ["given"] (T.SApp (T.SWantedScope "C" shared) (T.SVar "bound")))
+      describe (T.LexicalRef n) = H.unpack n
+      describe (T.DeclRef _ n) = H.unpack n
+      association xs = [foldl1 T.SApp xs,foldr1 T.SApp xs]
+  forM_ [1,8,128] $ \count -> forM_ (association (replicate count sourceRow)) $ \expression -> do
+    forM_ [False,True] $ \inventory ->
+      check "file last reads keep source order and retain the rightmost shared environment"
+        (concat (replicate count ["direct","given"]) ++ ["visible","candidate"])
+        (map describe (D.fileLastValueOccurrences inventory expression))
+    check "declaration reads preserve every direct occurrence before the final candidate"
+      (replicate count "direct" ++ ["candidate"])
+      (map describe (D.fileLastDeclarationOccurrences expression))
+
 capturedGivenChecks :: IO ()
 capturedGivenChecks = do
   let source = H.literal (unlines
@@ -4543,6 +4567,7 @@ main = do
   scopeProjectionChecks
   localExpansionChecks
   finalSyntaxLeafChecks
+  lastFileReadOrderChecks
   capturedGivenChecks
   inferredDictionaryPrefixChecks
   dictionaryApplicationChecks

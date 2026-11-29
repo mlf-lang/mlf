@@ -171,8 +171,15 @@ module Bootstrap.Dependency where {
         then (,) scopes refs
         else include (IM.insert key ((,) (S.intersection compareString hidden names)
           (IS.intersection ids masked)) scopes)
-    }
-  } in snd (fileOccurrencesUsing lexical inventory one group ((,) IM.empty []) expression);
+    };
+    -- Each callback needs its successor's pair before producing a pair of its own.
+    -- Record the visible reads in source order, then apply them from right to left.
+    -- A group still inspects its environment when its position is visited.
+    saveRead ref rest = (:) (one ref) rest;
+    saveGroup visible names ids environment@(CandidateEnvironment _ _) rest =
+      (:) (group visible names ids environment) rest;
+    reads = fileOccurrencesUsing lexical inventory saveRead saveGroup [] expression
+  } in snd (foldlStrict (\state action -> action state) ((,) IM.empty []) (reverse reads));
   fileOccurrencesUsing lexical inventory one groupReads empty expression = let {
     walk givens names ids term rest = let {
       visible ref = case ref of {
