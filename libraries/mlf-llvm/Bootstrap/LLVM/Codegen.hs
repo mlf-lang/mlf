@@ -1280,23 +1280,38 @@ module Bootstrap.LLVM.Codegen where {
         (L.zip (L.range 0 (L.length all - 1)) all);
       call "@mlf_native_io" (args2 (pointer entry) (pointer env))
     };
-  suspended :: Map XName CGBinding -> XErased -> Build String;
-  -- An application cell already suspends and memoizes its evaluation. For
-  -- an unknown local function applied to a variable, both operands can be
-  -- captured without demand; an extra thunk and callback add no laziness.
-  -- Known workers retain their direct-call and specialization path.
-  suspended scope expression =
-    case expression of {
-      XEApp (XEVar function) (XEVar argument) -> do {
-        fs <- gets functions;
-        if M.notMember O.compareName function fs then do {
-          f <- thunk scope (XEVar function);
-          a <- thunk scope (XEVar argument);
-          call "@mlf_application" (args2 (pointer f) (pointer a))
-        } else suspendedGeneral scope expression
+  -- Build memoizing application cells only from operands whose handles can
+  -- be obtained without forcing a user computation. Saturated workers and
+  -- primitives keep their ordinary specialized entry points.
+  cellOperands scope expression = case O.applications expression of {
+    (,) head args -> let {
+      inert term = case term of {
+        XEVar _ -> True; XEInt _ -> True; XEBool _ -> True; XEString _ -> True;
+        XEPrimitive p -> P.primitiveArity p > 0; _ -> False
       };
-      _ -> suspendedGeneral scope expression
-    };
+      next f arg = do { a <- thunk scope arg; call "@mlf_application" (args2 (pointer f) (pointer a)) };
+      prepare available = let {
+        suffix = L.takeWhile inert (L.reverse (L.drop (L.length args - available) args));
+        taken = L.length suffix;
+        prefix = L.foldl XEApp head (L.take (L.length args - taken) args)
+      } in if taken == 0 then cgPure Nothing else do {
+        f <- thunk scope prefix; value <- L.foldM next f (L.reverse suffix); cgPure (Just value)
+      };
+      offer arity = let { n = L.length args } in
+        if arity == n then cgPure Nothing else prepare (if n < arity then n else n - arity)
+    } in if L.null args || L.not (L.null (L.drop 256 args)) then cgPure Nothing else case head of {
+      XEVar n -> do { fs <- gets functions; case M.lookup O.compareName n fs of {
+        Nothing -> prepare (L.length args); Just f -> offer (L.length (A.parameters f))
+      } };
+      XEPrimitive p -> offer (P.primitiveArity p);
+      _ -> cgPure Nothing
+    }
+  };
+  suspended :: Map XName CGBinding -> XErased -> Build String;
+  suspended scope expression = do {
+    planned <- cellOperands scope expression;
+    case planned of { Nothing -> suspendedGeneral scope expression; Just cell -> cgPure cell }
+  };
   suspendedGeneral :: Map XName CGBinding -> XErased -> Build String;
   suspendedGeneral scope expression =
     do {
@@ -2810,7 +2825,14 @@ module Bootstrap.LLVM.Codegen where {
     else call ("@mlf_prim" ++ showInt (L.length values))
       ((:) (number (P.primitiveCode p)) (L.map pointer values));
   genericApplication :: Map XName CGBinding -> XErased -> Build String;
-  genericApplication scope expression =
+  genericApplication scope expression = do {
+    planned <- cellOperands scope expression;
+    case planned of {
+      Just cell -> call "@mlf_force" (args1 (pointer cell));
+      Nothing -> genericOperands scope expression
+    }
+  };
+  genericOperands scope expression =
     case expression of {
       XEApp f a ->
         do {
