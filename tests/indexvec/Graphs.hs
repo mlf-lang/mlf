@@ -3023,6 +3023,16 @@ checkedOpenProofGeometryChecks = do
         (foldr (\i rhs -> T.XAbs (T.XName (10+i) "ignored") int rhs) body [1..count]))
         (T.XConstructor "()" [])
       bytes fragment = W.encode W.defaultLimits 8 [Open.bodyValue fragment] >>= checked >>= Prim.byteArrayDigest
+  let ordinary = T.XVarTerm seed
+      rightSpine = foldr T.XApp ordinary (replicate 12000 ordinary)
+      geometry depth t = case Source.finalCheckedTreeGeometry depth t of
+        T.Nothing -> []
+        T.Just v -> [v]
+  check "the geometry walk visits a long right spine of short heads" [False]
+    (geometry 16384 rightSpine)
+  check "a bounded geometry walk rejects a long tail" [] (geometry 256 rightSpine)
+  check "the depth rejection leaves the next unchecked term lazy" []
+    (geometry 1 (T.XApp ordinary (error "forced over-budget tail")))
   env <- checked (Open.environment [])
   forM_ [0,260] $ \count -> do
     fragment <- checked (Open.check env [(seed,scheme)] (term count))

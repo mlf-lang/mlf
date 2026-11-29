@@ -723,7 +723,10 @@ module Bootstrap.SourceInference where {
       GeometryProof depth parentThen proof rest -> visitProof depth parentThen proof rest nodes work nested;
       GeometryAfterHead depth head tail beforeNodes beforeWork rest -> let {
         size = beforeNodes - nodes; cost = beforeWork - work;
-        ordinary = visitTerm depth tail rest nodes work nested;
+        -- Choose the repeat height before resuming. The ordinary walk is a
+        -- tail call even across a long spine of different application heads.
+        height = if size < 8 || size > 96 || cost > 8192 || nodes <= 0 || work <= 0 || depth > maxDepth
+          then 0 else case tail of { XApp _ _ -> geometryHeadHeight head; _ -> 0 };
         matches height level value n w =
           if size >= n || cost >= w || level < 1 || level > maxDepth || height > maxDepth - level
           then visitTerm level value rest n w nested else case value of {
@@ -733,12 +736,8 @@ module Bootstrap.SourceInference where {
               else visitTerm level value rest n w nested;
             _ -> visitTerm level value rest n w nested
           }
-      } in if size < 8 || size > 96 || cost > 8192 || nodes <= 0 || work <= 0 || depth > maxDepth
-        then ordinary else case tail of {
-          XApp _ _ -> let { height = geometryHeadHeight head } in
-            if height <= 0 then ordinary else matches height depth tail nodes work;
-          _ -> ordinary
-        }
+      } in if height <= 0 then visitTerm depth tail rest nodes work nested
+        else matches height depth tail nodes work
     };
     start roots nodes work nested = case roots of {
       [] -> Just nested;
