@@ -53,23 +53,53 @@ module Bootstrap.LLVM.Optimize where {
   };
   -- Accumulate one representative per free identity across an application.
   -- Visit the left operand first, matching the left-biased union of free sets.
+  data FreeNameInput = FreeNameBase (IntMap XName) | FreeNameTerm IntSet XErased FreeNameInput;
+  data FreeNameFrame = AdmitFreeName XName | MoreFreeBindings IntSet ([] ((,) XName XErased)) |
+    MoreFreeBranches IntSet ([] XErasedAlternative);
   applicationFree :: IntSet -> IntMap XName -> XErased -> IntMap XName;
-  applicationFree bound found expression = case expression of {
-    XEVar n -> let { key = nameId n } in
-      if IS.member key bound || IM.member key found then found else IM.insert key n found;
-    XEApp f a -> applicationFree bound (applicationFree bound found f) a;
-    XEAbs n body -> applicationFree (IS.insert (nameId n) bound) found body;
-    XELet n rhs body -> applicationFree (IS.insert (nameId n) bound)
-      (applicationFree bound found rhs) body;
-    XELetRec ds body -> let {
-      inside = L.foldlStrict (\scope binding -> IS.insert (nameId (L.fst binding)) scope) bound ds
-    } in L.foldlStrict (\names binding -> applicationFree inside names (L.snd binding))
-      (applicationFree inside found body) ds;
-    XECase subject branches -> L.foldlStrict (\names (XErasedAlternative pattern body) ->
-      let { inside = L.foldlStrict (\scope n -> IS.insert (nameId n) scope) bound (X.patternNames pattern) }
-      in applicationFree inside names body) (applicationFree bound found subject) branches;
-    _ -> found
-  };
+  applicationFree bound found expression = let {
+    -- The right operand inspects its expression and scope before it asks
+    -- for the map from the left. Replay insertions from left to right so
+    -- duplicate identities keep the caller's earliest representative.
+    visit input pending = case input of {
+      FreeNameBase names -> resume names pending;
+      FreeNameTerm scope term prior -> case term of {
+        XEVar n -> if IS.member (nameId n) scope then visit prior pending
+          else visit prior ((:) (AdmitFreeName n) pending);
+        XEApp f a -> visit (FreeNameTerm scope a (FreeNameTerm scope f prior)) pending;
+        XEAbs n body -> visit (FreeNameTerm (IS.insert (nameId n) scope) body prior) pending;
+        XELet n rhs body -> visit (FreeNameTerm (IS.insert (nameId n) scope) body
+          (FreeNameTerm scope rhs prior)) pending;
+        XELetRec ds body -> let {
+          inside = L.foldlStrict (\acc binding -> IS.insert (nameId (L.fst binding)) acc) scope ds
+        } in bindings inside ds (FreeNameTerm inside body prior) pending;
+        XECase subject alternatives -> branches scope alternatives (FreeNameTerm scope subject prior) pending;
+        _ -> visit prior pending
+      }
+    };
+    resume names pending = case pending of {
+      [] -> names;
+      (:) frame rest -> case frame of {
+        AdmitFreeName n -> let { key = nameId n } in if IM.member key names then resume names rest
+          else resume (IM.insert key n names) rest;
+        MoreFreeBindings scope ds -> seq names (bindings scope ds (FreeNameBase names) rest);
+        MoreFreeBranches scope alts -> seq names (branches scope alts (FreeNameBase names) rest)
+      }
+    };
+    -- A nonempty strict fold asks for its first result before inspecting
+    -- the tail. Keep this boundary even when the input map is partial.
+    bindings scope ds prior pending = case ds of {
+      [] -> visit prior pending;
+      (:) binding rest -> visit (FreeNameTerm scope (L.snd binding) prior)
+        ((:) (MoreFreeBindings scope rest) pending)
+    };
+    branches scope alts prior pending = case alts of {
+      [] -> visit prior pending;
+      (:) (XErasedAlternative pattern body) rest -> let {
+        inside = L.foldlStrict (\acc n -> IS.insert (nameId n) acc) scope (X.patternNames pattern)
+      } in visit (FreeNameTerm inside body prior) ((:) (MoreFreeBranches scope rest) pending)
+    }
+  } in visit (FreeNameTerm bound expression (FreeNameBase found)) [];
   freeWith :: (XErased -> Set XName) -> XErased -> Set XName;
   freeWith descend expression = case expression of {
     XEVar n -> S.singleton n;

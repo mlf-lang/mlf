@@ -10,6 +10,8 @@ import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Optimize as O
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Set as S
@@ -388,8 +390,34 @@ fieldListChecks = do
       actualValue <- observe f (Fields.meetFieldRows rows)
       check "field-list demand and error order" expected actualValue
 
+freeNameChecks :: IO ()
+freeNameChecks = do
+  let first = T.XEVar (T.XName 7 "first")
+      later = T.XEVar (T.XName 7 "later")
+      rows names = [(key,H.unpack hint) | (key,T.XName _ hint) <- IM.toList names]
+      names = O.applicationFree IS.empty IM.empty
+      left = foldl T.XEApp first (replicate 80000 later)
+      right = foldr T.XEApp first (replicate 80000 later)
+      scoped = T.XELet (name 7) first (T.XECase later
+        [T.XErasedAlternative (T.XDefaultPattern (T.Just (name 8))) (T.XEApp (var 8) (var (-5)))])
+      recursive = T.XELetRec [(name 2,T.XEApp later (var 2))] first
+  check "a deep left application keeps its first free representative" [(7,"first")] (rows (names left))
+  check "a deep right application keeps its first free representative" [(7,"later")] (rows (names right))
+  check "let and pattern scopes retain the free names outside them" [(-5,"same spelling"),(7,"first")]
+    (rows (names scoped))
+  check "a recursive let visits its body before collecting binding names" [(7,"first")] (rows (names recursive))
+  check "an incoming representative survives duplicate names" [(7,"incoming")]
+    (rows (O.applicationFree IS.empty (IM.singleton 7 (T.XName 7 "incoming")) recursive))
+  let bad = T.XEApp (error "earlier shape") (error "later shape")
+  result <- try (evaluate (IM.size (O.applicationFree (error "scope") (error "seed") bad)))
+    :: IO (Either ErrorCall H.Int)
+  case result of
+    Left e -> check "the outer application asks for its right operand first" "later shape"
+      (takeWhile (/= '\n') (displayException e))
+    Right _ -> fail "accepted an undefined right operand"
+
 run :: IO ()
-run = fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
