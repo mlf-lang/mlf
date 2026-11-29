@@ -19,6 +19,7 @@ from test_native_string_index import local_c_closure, require, resolve_tool
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tools/shared/fixtures/native/OrdinaryTail.emlf'
+PADDED = FIXTURE.with_name('PaddedTail.emlf')
 GC_DRIVER = ROOT / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
 NONRETURNING = 'let rec { loop x = loop x } in do { putStrLn "forcing"; printInt (loop 0) }'
 
@@ -31,9 +32,8 @@ def cases():
                   ('default-unused', n), ('default-bound', n * (n + 1) // 2)]
         for mode, value in values:
             result.append((f'{mode}-{n}', [mode, str(n), '17'], f'{value}\n'.encode()))
-    # Different private arities intentionally retain an ordinary call. Exercise
-    # that boundary without claiming constant stack for the mismatched cycle.
-    for n in [0, 1, 1024]:
+    # The two logical arities share a private physical ABI around their tail cycle.
+    for n in [0, 1, 1024, 262144]:
         result.append((f'abi-{n}', ['abi', str(n), '17'], b'41\n'))
     for n in [0, 1, 65536]:
         value = sum(1 + len(str(i)) for i in range(1, n + 1))
@@ -45,7 +45,7 @@ def worker_edges(llvm):
     workers = {
         match[1]: (len(re.findall(r'ptr %', match[2])), match[3])
         for match in re.finditer(
-            r'^define private ptr @(mlf\.worker\.\d+)\(([^\n]*)\)(?: noinline)? \{\n(.*?)^\}',
+            r'^define private ptr @(mlf\.worker\.\d+)\(([^\n]*)\)(?: (?:noinline|optnone))* \{\n(.*?)^\}',
             llvm, re.M | re.S)
     }
     edges = []
@@ -66,9 +66,29 @@ def worker_edges(llvm):
             'missing recursive tail control')
     require(any(x['musttail'] and x['caller'] != x['callee'] for x in edges),
             'missing cross-worker tail control')
-    require(any(not x['musttail'] and x['caller_arity'] != x['callee_arity'] for x in edges),
-            'missing different-ABI fallback control')
     return edges
+
+
+def check_padded_workers(llvm):
+    definitions = dict(re.findall(r'^define private ptr (@mlf\.worker\.\d+)\(([^\n)]*)\)', llvm, re.M))
+    padded = {name: args.count('%pad') for name, args in definitions.items() if '%pad' in args}
+    require(bool(padded), 'mixed-arity tail cycle needs a padded worker')
+    ordinary = tail = 0
+    for line in llvm.splitlines():
+        for name, width in padded.items():
+            if not re.search(re.escape(name) + r'(?![\w.])', line):
+                continue
+            if line.startswith('define private ptr ' + name + '('):
+                continue
+            require('call ptr ' + name + '(' in line, 'padded worker escaped its direct-call ABI')
+            args = line.split(name + '(', 1)[1].rstrip(')').split(', ptr ')
+            require(len(args) == definitions[name].count('ptr %'), 'incorrect private call width')
+            require(args[-width:] == ['null'] * width, 'private padding must be a null pointer')
+            if 'musttail call' in line:
+                tail += 1
+            else:
+                ordinary += 1
+    require(tail > 0 and ordinary > 0, 'expected both tail and non-tail calls to the padded worker')
 
 
 def observe_nonreturning(runner, binary):
@@ -118,7 +138,7 @@ def main():
         gc = args.gc_prefix.resolve(strict=True)
         archive = gc / 'lib/libgc.a'
         sources = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg, archive, FIXTURE, GC_DRIVER, Path(__file__).resolve(),
+        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, GC_DRIVER, Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/test_native_string_index.py',
                   *sources, *sorted((gc / 'include').rglob('*.h'))]
@@ -143,10 +163,18 @@ def main():
         runtime = output / 'runtime.o'
         runner.run('runtime', [clang, '-O2', '-std=c11', '-I' + str(gc / 'include'),
                    *cflags, '-c', ROOT / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
+        padded = output / 'mixed-gc.ll'
+        mixed = runner.run('emit-padded', [compiler, '--no-prelude', '--emit-llvm-gc', PADDED],
+                           timeout=240).stdout.decode()
+        check_padded_workers(mixed)
+        mixed, found = re.subn(r'(?m)^define i32 @main\(', 'define i32 @tail_program_main(', mixed)
+        require(found == 1, 'mixed-arity program main')
+        padded.write_text(mixed)
         divergent = output / 'nonreturning.ll'
         divergent.write_bytes(runner.run('emit-nonreturning',
             [compiler, '--emit-llvm', '--expr', NONRETURNING], timeout=120).stdout)
         record['artifacts'][str(divergent)] = sha(divergent)
+        record['checked_optimizations'] = []
         for level in ['0', '2']:
             binary = output / ('native-O' + level)
             runner.run('link-O' + level, [clang, '-O' + level, '-Wno-override-module',
@@ -166,16 +194,30 @@ def main():
                     'GC control has wrong value or no observed collection')
             record['gc_cases'].append({'optimization': level, 'collections': int(match[1]),
                                        'interior_pointers': False})
+            mixed_binary = output / ('mixed-O' + level)
+            runner.run('link-mixed-O' + level, [clang, '-O' + level, '-Wno-override-module',
+                       '-I' + str(gc / 'include'), padded, GC_DRIVER, runtime, archive,
+                       *libraries, '-lm', '-lpthread', '-ldl', '-o', mixed_binary], timeout=120)
+            for steps, expected in [('65536', '11'), ('65537', '13')]:
+                name = 'mixed-' + steps + '-O' + level
+                obs = runner.run(name, [mixed_binary, steps, 'xyz'], timeout=120,
+                                 overrides={'GC_INITIAL_HEAP_SIZE': '1048576', 'GC_FREE_SPACE_DIVISOR': '64'})
+                result = re.fullmatch(rb'(\d+)\ncollections=(\d+)\n', obs.stdout)
+                require(result and result[1].decode() == expected and int(result[2]) > 0,
+                        'mixed-arity tail transfer lost a live value or failed to collect')
+                record['cases'].append(name)
+            record['artifacts'][str(mixed_binary)] = sha(mixed_binary)
             divergent_binary = output / ('nonreturning-O' + level)
             runner.run('link-nonreturning-O' + level, [clang, '-O' + level, '-Wno-override-module',
                        divergent, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
                        '-o', divergent_binary], timeout=120)
             observe_nonreturning(runner, divergent_binary)
+            record['checked_optimizations'].append('native-o' + level)
             for path in [binary, gc_binary, divergent_binary]:
                 record['artifacts'][str(path)] = sha(path)
-        for path in [llvm, gc_llvm, runtime]:
+        for path in [llvm, gc_llvm, padded, runtime]:
             record['artifacts'][str(path)] = sha(path)
-        require(len(record['cases']) == 60 and len(record['gc_cases']) == 2 and
+        require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
                 len(record['nonreturning_cases']) == 2,
                 'execution inventory differs')
         record.update(complete=True, status='passed')
@@ -186,7 +228,7 @@ def main():
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             require(sha(path) == digest, 'input/artifact changed: ' + path)
         save()
-    print(str(output / 'receipt.json') + ': passed (60 native results, 2 GC and 2 nonreturning controls)')
+    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC and 2 nonreturning controls)')
 
 
 if __name__ == '__main__':

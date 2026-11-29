@@ -20,6 +20,10 @@ from receipt_selection import identity, select
 FIXTURE = ROOT / 'tools/shared/fixtures/native/CallbackSharingAudit.hs'
 # Independent exact inventory, not extracted from the Haskell fixture/output.
 CHECKS = [
+    'raw worker aliases retain logical widths',
+    'mixed tail cycle preserves its equal-arity incoming edge',
+    'one-way unequal tail edge retains ordinary ABI',
+    'lexically live stack slot blocks a new tail transfer',
     'capture alpha equivalence',
     'capture order differs',
     'argument alpha equivalence',

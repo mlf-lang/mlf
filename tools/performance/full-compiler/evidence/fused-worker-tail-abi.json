@@ -1,0 +1,482 @@
+{
+  "kind": "native-correctness",
+  "parent": "e68ec277065bd97cdc4f5f757a667c9427eeca82",
+  "scope": "Prepared checked ordinary boxed workers using the default LLVM C calling convention.",
+  "measured_backend_files": {
+    "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs": "bfd55ab1d8c3e58b55f5f054a7cedb3fdac7c6d155e3316bd4c56ab6b81d17cc",
+    "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs": "738888a3fff60664266f3c2094ff63b746b7fa33018c57a01feb763f02978d56"
+  },
+  "release_backend_files": {
+    "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs": "e0c9d46fec1ad7cdca537e4cef9d9e4b5adfadf22d50e743677ae2d98b6d9895",
+    "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs": "9aad08ed2ecf41e5c9edda72adfdeaedf4b06870e9acb69e5ab4a2277fe52e2a"
+  },
+  "release_qualification": {
+    "parent": "e68ec277065bd97cdc4f5f757a667c9427eeca82",
+    "sources": {
+      "docs/llvm-backend.txt": "f3b899de2a33aee122d83b919fcfab8366a01da10d3432e8364f50eb181df1f1",
+      "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs": "e0c9d46fec1ad7cdca537e4cef9d9e4b5adfadf22d50e743677ae2d98b6d9895",
+      "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs": "9aad08ed2ecf41e5c9edda72adfdeaedf4b06870e9acb69e5ab4a2277fe52e2a",
+      "tools/shared/fixtures/native/CallbackSharingAudit.hs": "e36702cb4ab7905a3a5682e21e669185f0a8e5ac9a84caf635ce63c01c4d71aa",
+      "tools/shared/fixtures/native/PaddedTail.emlf": "224654921732c15a38150dc3249cf080c5032852e365730269cf0f2e5c9f47f3",
+      "tools/shared/test_callback_sharing.py": "3fc4525e612ef73c57f93a057b05b868b602691ca623b426d0a547971873f0d2",
+      "tools/shared/test_ordinary_tail.py": "2d71545c2856c2888da7d949d13d1d8c28b59cc4e3bd03bd2470a0d4422c9cba",
+      "tools/testing/backend-native-suites.json": "e2dcc617d62d077c1242044e705b0e7068a20beeaf52449862cf464cba3d3048",
+      "tools/testing/language-suites.json": "6d976b61924fe66f5f153af0bc2d962e694494f23dfa979b32aec0c927f4b2d6"
+    },
+    "emitted": {
+      "actual108": {
+        "expected": "754ce5c2120dd7400fff358ecc83929fa25af5a3af7bb68d12a7b6d0e7f9846f",
+        "actual": "754ce5c2120dd7400fff358ecc83929fa25af5a3af7bb68d12a7b6d0e7f9846f",
+        "byte_identical": true
+      },
+      "ordinary": {
+        "expected": "e6186f0f8c14e3d21291976cdbc4f8664ebb3a46a2f2b083c31a49eb9e1b386b",
+        "actual": "e6186f0f8c14e3d21291976cdbc4f8664ebb3a46a2f2b083c31a49eb9e1b386b",
+        "byte_identical": true
+      },
+      "mixed": {
+        "expected": "855adfd05e93e86a3eeb92b737dd0d183acff4ef303cb0d8bd50259794cd7b19",
+        "actual": "855adfd05e93e86a3eeb92b737dd0d183acff4ef303cb0d8bd50259794cd7b19",
+        "byte_identical": true
+      }
+    },
+    "suites": {
+      "callback-sharing": {
+        "receipt_sha256": "489340159edde82bb430f66de8b05134d2508a2d7daa27710578be4e234fc2bf",
+        "cases": 39,
+        "verdict": "passed"
+      },
+      "ordinary-worker-tail": {
+        "receipt_sha256": "1278dfbc9dca67da1da54ee53be0962f096c9179d48cd68dd197239485448c8b",
+        "cases": 66,
+        "verdict": "passed"
+      }
+    },
+    "producer_receipt_sha256": "a33cff6cf2f247914b702484e5d159e15d33444b406ad4216f73780eef815ecc",
+    "builtin_source_identity": "builtin-source-v1:0497e1ecebd36b37a9239c24157b61aeecb443eedeb299942a605930d60be113",
+    "complete": true,
+    "registered_mixed_gc": [
+      {
+        "level": 0,
+        "input": 65536,
+        "expected": 11,
+        "observed": 11,
+        "collections": 19
+      },
+      {
+        "level": 0,
+        "input": 65537,
+        "expected": 13,
+        "observed": 13,
+        "collections": 19
+      },
+      {
+        "level": 2,
+        "input": 65536,
+        "expected": 11,
+        "observed": 11,
+        "collections": 19
+      },
+      {
+        "level": 2,
+        "input": 65537,
+        "expected": 13,
+        "observed": 13,
+        "collections": 19
+      }
+    ],
+    "test_heap_bytes": 1048576,
+    "test_note": "An earlier runner attempt required empty stderr and rejected a 64 KiB initial-heap diagnostic. Its program returned 11. The final runner used an accepted 1 MiB initial heap and checked nonzero collections."
+  },
+  "llvm108": {
+    "checked_modules": 108,
+    "reference_sha256": "395704171b5fd65a820bf6567205192441d2e1fee5e19f4d680dc8399d55fb5d",
+    "candidate_sha256": "754ce5c2120dd7400fff358ecc83929fa25af5a3af7bb68d12a7b6d0e7f9846f",
+    "private_workers": 4703,
+    "padded_workers": 85,
+    "direct_calls": 30022,
+    "newly_guaranteed_calls": 279,
+    "existing_guaranteed_calls_lost": 0,
+    "new_caller_with_alloca": 0,
+    "function_address_escapes": 0,
+    "original_and_final_width": {
+      "150176": [
+        47,
+        47
+      ],
+      "150186": [
+        46,
+        47
+      ],
+      "4164": [
+        43,
+        47
+      ]
+    },
+    "guaranteed_calls_in_reported_cycle": 15,
+    "signatures": {
+      "declarations": {
+        "count": 69,
+        "equal": true,
+        "digest": "6b6a19419e1499294f2b70cbb528148fc954396874d74fa074950bfee20b272a"
+      },
+      "external_definitions": {
+        "count": 2,
+        "equal": true,
+        "digest": "60ea283d2527cbbdf30582a1f2ba47fa0684ea1f2f36f05948db9e952b0dc5b5"
+      },
+      "private_nonworker_signatures": {
+        "count": 30658,
+        "equal": true,
+        "digest": "b8c584bdd9ab8b0d3f30afe853d60c3072dfb4aea50fc3f5ffa660bf83ba579a"
+      }
+    },
+    "verifier": "opt-18 -passes=verify -disable-output"
+  },
+  "self_host": {
+    "program_sha256": "3a78ae307975c971ca81c84de39089dc334f1f419c8c9e33f6974eee3d5bad69",
+    "stack_bytes": 8388608,
+    "fused_workload_sha256": "9bb1fe69ac138e2c43e1bdb643d5851a68195eb28a23c3dd7cff7cdbf7a87dad",
+    "completed_crates": 4,
+    "fresh_groups": 1683,
+    "reused_groups": 0,
+    "next_crate_exit": "SIGSEGV",
+    "full_build_complete": false,
+    "comparison": [
+      {
+        "crate": "mlf-foundation/0.3.0/library",
+        "inferred": 511,
+        "reused": 0,
+        "compared": {
+          "unit.mlfci": {
+            "reference_sha256": "7e6084cb28bfefd14d524b5615dc3ad4a06b1882eeb31decbb72f5c5653d18c1",
+            "self_sha256": "7e6084cb28bfefd14d524b5615dc3ad4a06b1882eeb31decbb72f5c5653d18c1",
+            "byte_equal": true
+          },
+          "unit.mlfco": {
+            "reference_sha256": "c36a74c493cc84a85befa2c36f4ac64ad407126db302ab504db50720af270879",
+            "self_sha256": "c36a74c493cc84a85befa2c36f4ac64ad407126db302ab504db50720af270879",
+            "byte_equal": true
+          },
+          "unit.queries": {
+            "reference_sha256": "7372826973e3949985115124bee04502a90e453dc16af02bea8ae28a39f9b20c",
+            "self_sha256": "7372826973e3949985115124bee04502a90e453dc16af02bea8ae28a39f9b20c",
+            "byte_equal": true
+          }
+        },
+        "interface_table_equal_modulo_prefix": true,
+        "interface_dependency_paths_rebased": 0
+      },
+      {
+        "crate": "mlf-language-core/0.3.0/library",
+        "inferred": 83,
+        "reused": 0,
+        "compared": {
+          "unit.mlfci": {
+            "reference_sha256": "49f8e4448662d020786bd5483a83c6aabdec19075bbc69f1330fb7c5c18805cf",
+            "self_sha256": "99e0477bc054405b276cf8fe5ab0fb8ce203459f015b1088711e31951e6423bb",
+            "byte_equal": false
+          },
+          "unit.mlfco": {
+            "reference_sha256": "8e370e8f5a9fcff594dcc6186e22a1a724eb021fe140424000448f236103ea12",
+            "self_sha256": "8e370e8f5a9fcff594dcc6186e22a1a724eb021fe140424000448f236103ea12",
+            "byte_equal": true
+          },
+          "unit.queries": {
+            "reference_sha256": "02601ac78b9d84088ea908f5ba36f90c3bd1100c258393f38759b8440cee84b1",
+            "self_sha256": "02601ac78b9d84088ea908f5ba36f90c3bd1100c258393f38759b8440cee84b1",
+            "byte_equal": true
+          }
+        },
+        "interface_table_equal_modulo_prefix": true,
+        "interface_dependency_paths_rebased": 1
+      },
+      {
+        "crate": "mlf-frontend/0.3.0/library",
+        "inferred": 876,
+        "reused": 0,
+        "compared": {
+          "unit.mlfci": {
+            "reference_sha256": "3014558de3cb555d4457f68d26035e5b1b86a269bd8f3650c8e759c9f94fb17f",
+            "self_sha256": "2d7d85b4c14b5e371c31cc7b1a1959e74f6a8eff13edec539d81c9ad4b7f017a",
+            "byte_equal": false
+          },
+          "unit.mlfco": {
+            "reference_sha256": "c3e71ca109ffbccaf3bd3855005a8adde0d5f809a6af5fac79002496aedd8800",
+            "self_sha256": "c3e71ca109ffbccaf3bd3855005a8adde0d5f809a6af5fac79002496aedd8800",
+            "byte_equal": true
+          },
+          "unit.queries": {
+            "reference_sha256": "a8089df392034c9a76a347a6822339d31e175878c5c7834af6d47190ac9c6fe5",
+            "self_sha256": "a8089df392034c9a76a347a6822339d31e175878c5c7834af6d47190ac9c6fe5",
+            "byte_equal": true
+          }
+        },
+        "interface_table_equal_modulo_prefix": true,
+        "interface_dependency_paths_rebased": 2
+      },
+      {
+        "crate": "mlf-xmlf/0.3.0/library",
+        "inferred": 213,
+        "reused": 0,
+        "compared": {
+          "unit.mlfci": {
+            "reference_sha256": "88bcbf3f8694486d9fe73ac5d6be3ac685ab5e0d5b4b2e605fdeb77203f74f12",
+            "self_sha256": "bb06da9d6a887be5556290c1034212c138e68e7fa5d0036e1b8db1754c64d1b0",
+            "byte_equal": false
+          },
+          "unit.mlfco": {
+            "reference_sha256": "588b547a1229e81940fdc95005b9d473babc3b75871f8bf78d1f09ca06d747fe",
+            "self_sha256": "588b547a1229e81940fdc95005b9d473babc3b75871f8bf78d1f09ca06d747fe",
+            "byte_equal": true
+          },
+          "unit.queries": {
+            "reference_sha256": "44b09b9214bafaa5e8b223331e8cfd4fe64de1ed27fad85c0307986df3a5b5d5",
+            "self_sha256": "44b09b9214bafaa5e8b223331e8cfd4fe64de1ed27fad85c0307986df3a5b5d5",
+            "byte_equal": true
+          }
+        },
+        "interface_table_equal_modulo_prefix": true,
+        "interface_dependency_paths_rebased": 3
+      }
+    ]
+  },
+  "linux_runtime": {
+    "os": "Linux x86_64",
+    "parent_deep_abi_o0_exit": -11,
+    "cases": [
+      {
+        "system": "linux-x64",
+        "opt": "0",
+        "case": [
+          "abi",
+          "262144",
+          "17"
+        ],
+        "result": "41",
+        "actual_collections": 0,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "0",
+        "case": [
+          "escape",
+          "65536",
+          "17"
+        ],
+        "result": "131114",
+        "actual_collections": 0,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "0",
+        "case": [
+          "default-unused",
+          "0",
+          "17"
+        ],
+        "result": "0",
+        "actual_collections": 0,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "0",
+        "case": [
+          "65536",
+          "xyz"
+        ],
+        "result": "11",
+        "actual_collections": 391,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "0",
+        "case": [
+          "65537",
+          "xyz"
+        ],
+        "result": "13",
+        "actual_collections": 391,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "2",
+        "case": [
+          "abi",
+          "262144",
+          "17"
+        ],
+        "result": "41",
+        "actual_collections": 0,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "2",
+        "case": [
+          "escape",
+          "65536",
+          "17"
+        ],
+        "result": "131114",
+        "actual_collections": 0,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "2",
+        "case": [
+          "default-unused",
+          "0",
+          "17"
+        ],
+        "result": "0",
+        "actual_collections": 0,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "2",
+        "case": [
+          "65536",
+          "xyz"
+        ],
+        "result": "11",
+        "actual_collections": 390,
+        "stack": 262144
+      },
+      {
+        "system": "linux-x64",
+        "opt": "2",
+        "case": [
+          "65537",
+          "xyz"
+        ],
+        "result": "13",
+        "actual_collections": 390,
+        "stack": 262144
+      }
+    ]
+  },
+  "windows_runtime": {
+    "complete": true,
+    "platform": "native Windows x64 PE with real Boehm GC",
+    "rows": [
+      {
+        "exe": "mixed-O0.exe",
+        "sha": "30523fc63552a852517d96b2ab241b7daa063996fbac2f7f4e037daeb408a9ef",
+        "stack": 262144,
+        "n": 65536,
+        "expected": 11,
+        "actual": 11,
+        "gc": 392
+      },
+      {
+        "exe": "mixed-O0.exe",
+        "sha": "30523fc63552a852517d96b2ab241b7daa063996fbac2f7f4e037daeb408a9ef",
+        "stack": 262144,
+        "n": 65537,
+        "expected": 13,
+        "actual": 13,
+        "gc": 392
+      },
+      {
+        "exe": "mixed-O2.exe",
+        "sha": "20b3061709bb08c1ca7cca232dd39bfb196b99d2f4a8d98c71d89199dbf57feb",
+        "stack": 262144,
+        "n": 65536,
+        "expected": 11,
+        "actual": 11,
+        "gc": 393
+      },
+      {
+        "exe": "mixed-O2.exe",
+        "sha": "20b3061709bb08c1ca7cca232dd39bfb196b99d2f4a8d98c71d89199dbf57feb",
+        "stack": 262144,
+        "n": 65537,
+        "expected": 13,
+        "actual": 13,
+        "gc": 393
+      }
+    ]
+  },
+  "cross_objects": [
+    {
+      "target": "x86_64-apple-darwin",
+      "opt": "0",
+      "object": "c06736aa9738b61e65bac3628aea0493cd05f74fbe35ceb1d9f4cd9b1f91107f"
+    },
+    {
+      "target": "arm64-apple-darwin",
+      "opt": "0",
+      "object": "c9730de724c887684ecc00d75340818074eda00131a07bb8700227c77649077e"
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "opt": "0",
+      "object": "16e0833ec0d5f4437bc4858a5ba2bf36868ec1e7338d885521a20a846cb0e52c"
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "opt": "0",
+      "object": "16a367b55572d9273519942e8291090f14fb9d9f6de5387c6eae2b15ecd17d19"
+    },
+    {
+      "target": "x86_64-w64-windows-gnu",
+      "opt": "0",
+      "object": "50e56d682e72805ee79a701005cfe59e89a563641c28dd68b24990c89a06f268"
+    },
+    {
+      "target": "x86_64-apple-darwin",
+      "opt": "2",
+      "object": "9277034cac32ad4afd4369407ca80910cfe98b5d782d28526f758e10858ae15a"
+    },
+    {
+      "target": "arm64-apple-darwin",
+      "opt": "2",
+      "object": "389823c5fbf658aca081f354c28405fafe064225543e5410e561ebc2995556c4"
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "opt": "2",
+      "object": "e416129d11a76ea4d4288fde0fefb8a53b05ac2320a96115ae66fbd2fb3f76c0"
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "opt": "2",
+      "object": "3ff842b183d066926bf8745e0bdd5ed06376bde338e2d69d7e6be6e9442850dd"
+    },
+    {
+      "target": "x86_64-w64-windows-gnu",
+      "opt": "2",
+      "object": "ada118a01acf20377c50f850880be14e599f4a43d58a182da7938408769cf43e"
+    }
+  ],
+  "fixture_llvm": {
+    "A mixed": "ce66aa75af4f3347f88c3c04329ecbe72b0adec030e2c7540024c30278d58d9e",
+    "A ordinary": "59e36fcffbef7446bfbc5c1c5f6c256c67dabc615e0ab6174b5c1fe0322cf4ff",
+    "B mixed": "855adfd05e93e86a3eeb92b737dd0d183acff4ef303cb0d8bd50259794cd7b19",
+    "B ordinary": "e6186f0f8c14e3d21291976cdbc4f8664ebb3a46a2f2b083c31a49eb9e1b386b"
+  },
+  "reproduction": {
+    "registered_abi_control": "python3 -B tools/testing/run.py callback-sharing -- --build-receipt \"$PRODUCER/receipt.json\" --output \"$FRESH/abi\"",
+    "registered_native_control": "python3 -B tools/testing/run.py ordinary-worker-tail -- --compiler \"$PRODUCER/bin/emlf\" --producer-receipt \"$PRODUCER/receipt.json\" --gc-prefix \"$GC_PREFIX\" --output \"$FRESH/tail\"",
+    "emit_fixture": "\"$PRODUCER/bin/emlf\" --no-prelude --emit-llvm-gc tools/shared/fixtures/native/PaddedTail.emlf > mixed.ll",
+    "verify": "opt-18 -passes=verify -disable-output mixed.ll",
+    "cross_object": "clang --target=\"$TRIPLE\" -O\"$LEVEL\" -Wno-override-module -c mixed.ll -o mixed.o",
+    "linux_stack": "Use a 256 KiB process stack for the native children. Invoke the mixed GC executable with 65536 xyz and 65537 xyz.",
+    "windows_stack": "Rename the lowered main symbol to tail_program_main and compile ordinary_tail_gc.c as the entry. Use MinGW x86_64, LLD, -Wl,--stack,262144, Windows runtime/GC objects, GMP, shell32 and user32. Run both inputs on Windows.",
+    "self_host": "Emit and link from the retained 108-module crate interface. Use the resulting native compiler to build the same workload from fresh per-crate outputs with a soft and hard 8 MiB stack limit.",
+    "checked_ir": "\"$PRODUCER/bin/emlf\" build --emit llvm --interface \"$FROZEN108/unit.mlfci\" > unit.ll"
+  },
+  "caveats": [
+    "The self-host run stopped during the fifth crate.",
+    "Windows GNU x86_64 and Linux x86_64 executed real collector controls. macOS, AArch64 Linux and Windows MSVC results are cross-compiled objects.",
+    "The stack and collection controls verify native behavior. This evidence contains no comparative cold-build timing claim."
+  ]
+}

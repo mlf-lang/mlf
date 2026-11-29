@@ -4,6 +4,7 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.LLVM.Build where {
   import MLF.Primitive;
+  import qualified Bootstrap.IntMap as IM;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
@@ -21,7 +22,15 @@ module Bootstrap.LLVM.Build where {
   data NativeMode = General | UnboxedDouble | NonnegativeInt | SmallIndex;
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
-    (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes);
+    (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
+    | PaddedWorkerScope (IntMap Int) FunctionScope;
+  workerPadding :: Output -> Int -> Int;
+  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = case scope of {
+    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes; _ -> 0
+  };
+  withWorkerPadding :: IntMap Int -> Output -> Output;
+  withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
+    Output a b c d e f (PaddedWorkerScope sizes scope) h i j k l m n o p q r s t u v w;
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
   data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
@@ -207,17 +216,27 @@ module Bootstrap.LLVM.Build where {
   withConstructors value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
     Output f0 f1 f2 f3 f4 (ConstructorLayout value M.empty) f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
   functions :: Output -> Map XName A.WorkerFunction;
-  functions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = case f6 of { FunctionScope fs _ _ -> fs };
+  functions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = functionMap f6;
+  functionMap :: FunctionScope -> Map XName A.WorkerFunction;
+  functionMap (FunctionScope fs _ _) = fs;
+  functionMap (PaddedWorkerScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    case f6 of { FunctionScope _ names _ ->
-      Output f0 f1 f2 f3 f4 f5 (FunctionScope value names Nothing) f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 };
+    Output f0 f1 f2 f3 f4 f5 (replaceFunctionMap value f6) f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  replaceFunctionMap :: Map XName A.WorkerFunction -> FunctionScope -> FunctionScope;
+  replaceFunctionMap value (FunctionScope _ names _) = FunctionScope value names Nothing;
+  replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
-  workerEscapeIndex (Output _ _ _ _ _ _ (FunctionScope _ _ index) _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = index;
+  workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
+  escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
+  escapeIndex (FunctionScope _ _ index) = index;
+  escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
-  callbackNames (Output _ _ _ _ _ _ (FunctionScope fs names _) _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
-    S.toList (A.lambdaNeeded fs names binder body);
+  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body = scopeNames scope binder body;
+  scopeNames :: FunctionScope -> XName -> XErased -> [] XName;
+  scopeNames (FunctionScope fs names _) binder body = S.toList (A.lambdaNeeded fs names binder body);
+  scopeNames (PaddedWorkerScope _ scope) binder body = scopeNames scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;

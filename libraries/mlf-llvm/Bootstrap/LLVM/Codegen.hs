@@ -103,7 +103,9 @@ module Bootstrap.LLVM.Codegen where {
     } in
     let { policy = if chains then withWorkers (S.insert compareString closureChainPolicy (workers output)) output
                    else output;
-          initial = withCallbacks (workerSymbols (aliases output)) policy } in
+          canonical = aliases output;
+          planned = if chains then withWorkerPadding (workerTailPadding output canonical) policy else policy;
+          initial = withCallbacks (workerSymbols canonical) planned } in
     case runBuild (callback [] Nothing term) initial of {
       Left error -> Left error;
       Right ((,) entry out) -> let {
@@ -690,6 +692,80 @@ module Bootstrap.LLVM.Codegen where {
       if A.demandComplete (A.entrySummary f) then "total" else "barrier", showInt (L.length slots)],
       L.map showInt slots, fields])
   };
+  -- Only boxed worker calls are eligible. These are private functions whose
+  -- only LLVM uses are direct calls. Producers and numeric kernels have
+  -- separate entry protocols and their own tail-call checks.
+  workerTailEdges :: Output -> (XName -> Int) -> XErased -> [] Int;
+  workerTailEdges state canonical expression = let {
+    visit term rest = case term of {
+      XELet _ _ body -> visit body rest;
+      XELetRec _ body -> visit body rest;
+      XECase _ alternatives -> L.foldr (\(XErasedAlternative _ body) more -> visit body more) rest alternatives;
+      _ -> case O.applications term of {
+        (,) (XEPrimitive PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
+        (,) (XEPrimitive PSeq) [_,next] -> visit next rest;
+        (,) (XEVar name) args -> case boxedTailTarget state name args of {
+          Just _ -> (:) (canonical name) rest; Nothing -> rest
+        };
+        _ -> rest
+      }
+    }
+  } in visit expression [];
+  -- Iterative DFS keeps the compiler stack bounded on large worker graphs.
+  -- Include every worker, including vertices without outgoing edges.
+  workerComponents :: IntMap ([] Int) -> IntMap ([] Int) -> IntMap Int;
+  workerComponents rows reversed = let {
+    edges table key = IM.findWithDefault [] key table;
+    finish seen order todo = case todo of {
+      [] -> order;
+      (:) (Right key) rest -> finish seen ((:) key order) rest;
+      (:) (Left key) rest -> if IS.member key seen then finish seen order rest
+        else finish (IS.insert key seen) order (L.foldr (\child more -> (:) (Left child) more)
+          ((:) (Right key) rest) (edges rows key))
+    };
+    mark representative components todo = case todo of {
+      [] -> components;
+      (:) key rest -> if IM.member key components then mark representative components rest
+        else let { updated = IM.insert key representative components } in seq updated
+          (mark representative updated (L.append (edges reversed key) rest))
+    };
+    assign components key = if IM.member key components then components else mark key components [key]
+  } in L.foldlStrict assign IM.empty (finish IS.empty [] (L.map Left (IM.keys rows)));
+  -- Equal-arity tail calls already carry musttail. Keep both ends at equal
+  -- physical widths even when only one belongs to a mixed-arity cycle.
+  workerTailPadding :: Output -> Map XName XName -> IntMap Int;
+  workerTailPadding state aliases = let {
+    functionsHere = functions state;
+    canonical name = O.nameId (M.findWithDefault O.compareName name name aliases);
+    logical f = L.length (A.captures f) + L.length (A.parameters f);
+    widths = M.foldlWithKeyStrict (\m name f -> IM.insert (canonical name) (logical f) m) IM.empty functionsHere;
+    add m name f = let { key = canonical name } in IM.insertWith L.append key
+      (workerTailEdges state canonical (A.functionBody f)) m;
+    edges = M.foldlWithKeyStrict add IM.empty functionsHere;
+    point m from to = IM.insertWith L.append from [to] m;
+    transpose = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> point rest to from) m targets)
+      IM.empty edges;
+    cycles = workerComponents edges transpose;
+    width key = IM.findWithDefault 0 key widths;
+    equivalent from to = width from == width to ||
+      IM.findWithDefault from from cycles == IM.findWithDefault to to cycles;
+    connect m from to = if equivalent from to then point (point m from to) to from else m;
+    joined = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> connect rest from to) m targets) IM.empty edges;
+    groups = workerComponents joined joined;
+    group key = IM.findWithDefault key key groups;
+    maxima = IM.foldlWithKey (\m key n -> IM.insertWith L.max (group key) n m) IM.empty widths;
+    reserve m name f = let { key = canonical name; n = logical f;
+      desired = IM.findWithDefault n (group key) maxima } in
+      if desired == n then m else IM.insert (O.nameId name) (desired - n) m
+  } in M.foldlWithKeyStrict reserve IM.empty functionsHere;
+  padWorker :: Output -> XName -> [] String -> [] String;
+  padWorker state name values = let { extra = workerPadding state (O.nameId name) } in
+    if extra == 0 then values else L.append values (L.replicate extra "ptr null");
+  liveWorkerSlot :: Map XName CGBinding -> Bool;
+  liveWorkerSlot scope = M.foldr (\binding found -> case binding of {
+    CGSlot _ _ -> True; _ -> found
+  }) False scope;
+
   emitWorkerAt :: String -> XName -> A.WorkerFunction -> Build String;
   emitWorkerAt symbol name f =
     do {
@@ -720,8 +796,11 @@ module Bootstrap.LLVM.Codegen where {
              let { keepWorker = wrapsCapturedFunction state names (A.functionBody f) ||
                      (largeWorkerModule state &&
                        hasBranchTailTransfer state name (L.length names) (A.functionBody f)) };
-             definitionBodyWithPolicy keepWorker "ptr" symbol (L.map pointer registers)
-               (finishWorker (L.length names) scope (A.functionBody f));
+             let { logical = L.length names; extra = workerPadding state (O.nameId name);
+               formals = if extra == 0 then L.map pointer registers else L.append (L.map pointer registers)
+                 (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1))) };
+             definitionBodyWithPolicy keepWorker "ptr" symbol formals
+               (finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f));
              modify (withInlinePrimitives inline)
            };
       cgPure symbol
@@ -740,10 +819,18 @@ module Bootstrap.LLVM.Codegen where {
     _ -> False
   };
   finishWorker :: Int -> Map XName CGBinding -> XErased -> Build ();
-  finishWorker arity scope expression = do {
+  finishWorker arity = finishWorkerSized ((,) arity arity);
+  finishOrdinary :: Int -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinary arity = finishOrdinarySized ((,) arity arity);
+  finishOrdinaryWithDemands :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryWithDemands arity = finishOrdinaryWithDemandsSized ((,) arity arity);
+  finishOrdinaryBody :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryBody arity = finishOrdinaryBodySized ((,) arity arity);
+  finishWorkerSized :: (,) Int Int -> Map XName CGBinding -> XErased -> Build ();
+  finishWorkerSized arity scope expression = do {
     state <- get;
     case integerReduction state scope expression of {
-      Nothing -> finishOrdinary arity scope expression;
+      Nothing -> finishOrdinarySized arity scope expression;
       Just ((,,,) template start step count) -> do {
         value <- emitIntegerReduction scope template start step count;
         emit ("  ret ptr " ++ value)
@@ -851,7 +938,7 @@ module Bootstrap.LLVM.Codegen where {
   hasBranchTailTransfer :: Output -> XName -> Int -> XErased -> Bool;
   hasBranchTailTransfer state owner arity expression = let {
     tailCall term = case O.applications term of {
-      (,) (XEVar name) args -> L.not (O.eqName owner name) && L.isJust (ordinaryTailTarget state arity name args);
+      (,) (XEVar name) args -> L.not (O.eqName owner name) && L.isJust (ordinaryTailTarget state (arity + workerPadding state (O.nameId owner)) name args);
       _ -> False
     }
   } in case expression of {
@@ -862,35 +949,42 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
   ordinaryTailTarget :: Output -> Int -> XName -> [] XErased -> Maybe A.WorkerFunction;
-  ordinaryTailTarget state arity name args = case M.lookup O.compareName name (functions state) of {
-    Just f -> if L.length args == L.length (A.parameters f) && L.length (A.captures f) + L.length args == arity &&
+  ordinaryTailTarget state arity name args = case boxedTailTarget state name args of {
+    Just f -> if L.length (A.captures f) + L.length args + workerPadding state (O.nameId name) == arity
+      then Just f else Nothing;
+    Nothing -> Nothing
+  };
+  boxedTailTarget :: Output -> XName -> [] XErased -> Maybe A.WorkerFunction;
+  boxedTailTarget state name args = case M.lookup O.compareName name (functions state) of {
+    Just f -> if L.length args == L.length (A.parameters f) &&
       L.not (S.member O.compareName name (numericKernels state)) && L.not (M.member O.compareName name (producerPlans state))
       then Just f else Nothing;
     Nothing -> Nothing
   };
   -- Ordinary boxed workers also need a real tail transfer at O0. Values and
   -- capture environments are heap objects; CGSlot operands load their values,
-  -- never addresses in the caller's frame. Only equal all-pointer ABIs qualify.
+  -- never addresses in the caller's frame. An extra-arity transfer also
+  -- declines while the lexical scope still owns a local stack slot.
   -- Keep specialized entry selection, operand demand order and outlining rules.
-  finishOrdinary :: Int -> Map XName CGBinding -> XErased -> Build ();
-  finishOrdinary arity = finishOrdinaryWithDemands arity Nothing;
-  finishOrdinaryWithDemands arity demands scope expression = do {
+  finishOrdinarySized :: (,) Int Int -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinarySized arity = finishOrdinaryWithDemandsSized arity Nothing;
+  finishOrdinaryWithDemandsSized arity demands scope expression = do {
     prior <- gets emittedCount;
     if O.remainingSize 128 expression < 0 && prior >= 4097 then do {
       value <- evaluate scope expression;
       emit ("  ret ptr " ++ value)
-    } else finishOrdinaryBody arity demands scope expression
+    } else finishOrdinaryBodySized arity demands scope expression
   };
   finishOrdinaryValue :: Map XName CGBinding -> XErased -> Build ();
   finishOrdinaryValue scope expression = do {
     value <- evaluateBody scope expression;
     emit ("  ret ptr " ++ value)
   };
-  finishOrdinaryBody :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
-  finishOrdinaryBody arity demands scope expression = case expression of {
+  finishOrdinaryBodySized :: (,) Int Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryBodySized arity demands scope expression = case expression of {
     XELet n rhs body -> do {
       fs <- gets functions;
-      if M.member O.compareName n fs then finishOrdinary arity scope body else do {
+      if M.member O.compareName n fs then finishOrdinarySized arity scope body else do {
         plans <- gets producerPlans;
         case recipePlan n plans of {
           Just info -> do {
@@ -898,14 +992,14 @@ module Bootstrap.LLVM.Codegen where {
             emit ("  ret ptr " ++ value)
           };
           Nothing -> do {
-            emitDemandedLet demands fs scope n rhs body (finishOrdinaryWithDemands arity)
+            emitDemandedLet demands fs scope n rhs body (finishOrdinaryWithDemandsSized arity)
           }
         }
       }
     };
     XELetRec bindings body -> do {
       recursive <- recursiveBindings scope bindings body;
-      finishOrdinary arity recursive body
+      finishOrdinarySized arity recursive body
     };
     XECase scrutinee alternatives -> do {
       -- Preserve admitted result-worker unboxing. Its existing result join is
@@ -923,29 +1017,30 @@ module Bootstrap.LLVM.Codegen where {
         _ -> False
       } };
       if specialized then finishOrdinaryValue scope expression
-      else finishCase (finishOrdinary arity) scope scrutinee alternatives
+      else finishCase (finishOrdinarySized arity) scope scrutinee alternatives
     };
     _ -> case O.applications expression of {
       (,) (XEPrimitive PIfThenElse) [condition,yes,no] ->
         case integerCases condition yes no of {
-          Just ((,,) name arms fallback) -> finishIntegerCases (finishOrdinary arity) scope name arms fallback;
+          Just ((,,) name arms fallback) -> finishIntegerCases (finishOrdinarySized arity) scope name arms fallback;
           Nothing -> do {
             value <- evaluate scope condition;
             test <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate 6);
-            finishChoice test (finishOrdinary arity scope yes) (finishOrdinary arity scope no)
+            finishChoice test (finishOrdinarySized arity scope yes) (finishOrdinarySized arity scope no)
           }
         };
       (,) (XEPrimitive PSeq) [first,next] -> do {
         evaluate scope first;
-        finishOrdinary arity scope next
+        finishOrdinarySized arity scope next
       };
       (,) (XEVar name) args -> do {
         state <- get;
-        case ordinaryTailTarget state arity name args of {
-          Just f -> do {
+        case ordinaryTailTarget state (L.snd arity) name args of {
+          Just f -> if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope
+            then finishOrdinaryValue scope expression else do {
             symbol <- worker name f;
             prepared <- workerArguments scope f args;
-            value <- mustTailPointer symbol (L.map pointer (L.append (L.fst prepared) (L.snd prepared)));
+            value <- mustTailPointer symbol (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))));
             emit ("  ret ptr " ++ value)
           };
           Nothing -> finishOrdinaryValue scope expression
@@ -1095,7 +1190,8 @@ module Bootstrap.LLVM.Codegen where {
           symbol <- worker name f;
           preparedArguments <- workerArguments scope f args;
           let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
-          value <- call symbol (L.map pointer (L.append captured values));
+          state <- get;
+          value <- call symbol (padWorker state name (L.map pointer (L.append captured values)));
           case boxedResultRange (A.functionBody f) of {
             Nothing -> cgPure ();
             Just bounds -> recordRange value bounds
