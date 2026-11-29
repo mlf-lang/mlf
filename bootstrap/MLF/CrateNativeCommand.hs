@@ -39,7 +39,7 @@ module MLF.CrateNativeCommand
       digest <- NativeArtifact.pinHash request;
       target <- NativeArtifact.pinText "target" request;
       report <- NativeArtifact.pinText "report" request;
-      Right ((,) (Plan dependencies digest target (J.get "checked_unfoldings" request)) report)
+      Right ((,) (Plan dependencies digest target (J.getObject "checked_unfoldings" request)) report)
     })
   };
   libraryRequest path = do {
@@ -47,7 +47,7 @@ module MLF.CrateNativeCommand
     requireResult (do {
       identity <- NativeArtifact.pinText "identity" request;
       contract <- NativeArtifact.pinText "contract" request;
-      Right ((,,) identity contract (J.get "checked_closure" request))
+      Right ((,,) identity contract (J.getObject "checked_closure" request))
     })
   };
   nativeContractHeader owner identity = J.object [
@@ -79,7 +79,11 @@ module MLF.CrateNativeCommand
         let { next = NativeCrate.collectUnfoldings wanted object known };
         seq (SourceMap.size next) (ioReturn next)
       }
-  } in if L.null (J.items proof) then ioReturn SourceMap.empty else L.foldM load SourceMap.empty rows;
+  } in case proof of {
+    J.Object [] -> ioReturn SourceMap.empty;
+    J.Object _ -> L.foldM load SourceMap.empty rows;
+    _ -> fatal "invalid checked unfolding pins"
+  };
   emitLibrary file identity report proof = do {
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
     (,) rows root <- ioBind (CrateCodegen.loadNativeFile file) requireResult;

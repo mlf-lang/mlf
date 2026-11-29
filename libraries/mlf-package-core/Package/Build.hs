@@ -1539,8 +1539,10 @@ module Package.Build where {
     J.write plan (info [(,) "format" (J.str Native.pinnedPlanFormat),
       (,) "target_sha256" (J.str targetHash), (,) "dependencies" (J.Array (S.map (J.get "pinned") rows))]);
     digest <- fileDigest plan;
-    let { checkedPin row = let { pinned = J.get "checked" (J.get "pinned" row) } in
-            if J.has "path" pinned then Just ((,) (J.getText "path" "" pinned) (J.get "sha256" pinned)) else Nothing };
+    let { checkedPin row = case J.get "checked" (J.getObject "pinned" row) of {
+            pinned@(J.Object _) -> Just ((,) (J.getText "path" "" pinned) (J.get "sha256" pinned));
+            _ -> Nothing
+          } };
     nativeRequest b work (J.object [(,) "kind" (J.str "program"), (,) "dependencies" (J.str plan),
       (,) "checked_unfoldings" (J.object (S.mapMaybe checkedPin rows)),
       (,) "sha256" (J.str digest), (,) "target" (J.str target), (,) "report" (J.str report)])
