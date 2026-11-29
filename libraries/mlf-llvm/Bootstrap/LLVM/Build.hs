@@ -24,43 +24,88 @@ module Bootstrap.LLVM.Build where {
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes);
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
-  data CaptureUses = CaptureUses Bool IntSet (Maybe Int);
+  data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
+  data CaptureUses = CaptureUses Bool IntSet (Maybe Int) CaptureSnapshots;
   data FunctionInstructions = FunctionInstructions Int ([] String) Policy.Facts CaptureUses;
-  emptyInstructions name = FunctionInstructions 0 [] (Policy.empty name) (CaptureUses False IS.empty Nothing);
+  emptyInstructions name = FunctionInstructions 0 [] (Policy.empty name) (CaptureUses False IS.empty Nothing (CaptureSnapshots 0 []));
   instructionFacts state = case functionInstructions state of { FunctionInstructions _ _ facts _ -> facts };
   markInstruction update = modify (\state -> case functionInstructions state of {
     FunctionInstructions slot lines facts forwarded -> let { next = update facts } in
       seq next (withInstructions (FunctionInstructions slot lines next forwarded) state)
   });
   captureUses state = case functionInstructions state of { FunctionInstructions _ _ _ uses -> uses };
-  forwardedFrame state = case captureUses state of { CaptureUses forwarded _ _ -> forwarded };
+  forwardedFrame state = case captureUses state of { CaptureUses forwarded _ _ _ -> forwarded };
   updateFrame action = modify (\state -> case functionInstructions state of {
-    FunctionInstructions n lines facts (CaptureUses forwarded slots clear) ->
-      withInstructions (FunctionInstructions n lines facts (action forwarded slots clear)) state
+    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snapshots) ->
+      withInstructions (FunctionInstructions n lines facts (action forwarded slots clear snapshots)) state
   });
   useIncomingFrame :: Build String;
   useIncomingFrame = do {
-    updateFrame (\_ slots clear -> CaptureUses True slots clear);
+    updateFrame (\_ slots clear snaps -> CaptureUses True slots clear snaps);
     cgPure "%env"
   };
-  clearIncomingFrame width = updateFrame (\forwarded slots _ -> CaptureUses forwarded slots (Just width));
+  clearIncomingFrame width = updateFrame (\forwarded slots _ snaps -> CaptureUses forwarded slots (Just width) snaps);
   frameRegister slot = "%c." ++ showInt slot;
   readFrameSlot key = modify (\state -> case functionInstructions state of {
-    FunctionInstructions n lines facts (CaptureUses forwarded slots clear) ->
+    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snaps) ->
       if IS.member key slots then state else let { next = Policy.instruction (Policy.instruction facts) } in
       seq next (withInstructions (FunctionInstructions n lines next
-        (CaptureUses forwarded (IS.insert key slots) clear)) state)
+        (CaptureUses forwarded (IS.insert key slots) clear snaps)) state)
   });
-  framePrologue (CaptureUses _ slots clear) = let {
+  captureSnapshotName :: Int -> String;
+  captureSnapshotName index = "%capture.stack." ++ showInt index;
+  captureHeapName index = "%capture.heap." ++ showInt index;
+  captureCopySymbol :: String;
+  captureCopySymbol = "@llvm.memcpy.p0.p0.i64";
+  captureCopy :: String -> String -> Int -> String;
+  captureCopy to from slots = "  call void " ++ captureCopySymbol ++ "(ptr align 8 " ++ to ++
+    ", ptr align 8 " ++ from ++ ", i64 " ++ showInt (8 * slots) ++ ", i1 true)";
+  -- Restrict a temporary root to a straight-line entry in an optnone closure.
+  -- It is populated before private captures are cleared and scrubbed directly
+  -- after the owning destination receives the pointer values.
+  canSnapshot state = eqString (block state) "entry" && case instructionFacts state of {
+    Policy.Facts name _ _ _ _ _ -> Policy.startsWith "@mlf.code." name
+  };
+  reserveSnapshot :: Int -> Int -> Build (Maybe String);
+  reserveSnapshot first width = do {
+    state <- get;
+    case captureUses state of {
+      CaptureUses _ _ _ (CaptureSnapshots used spans) ->
+        if used + width > 512 && width < 128 then cgPure Nothing else do {
+          updateFrame (\forwarded slots clear _ -> CaptureUses forwarded slots clear
+            (CaptureSnapshots (used + width) ((:) ((,,) used first width) spans)));
+          cgPure (Just (if used + width <= 512 then captureSnapshotName used else captureHeapName used))
+        }
+    }
+  };
+  framePrologue (CaptureUses _ slots clear (CaptureSnapshots _ spans)) = let {
     load key = let { offset = 8 * (key + 1); addr = "%p." ++ showInt key } in
       ["  " ++ addr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt offset,
        "  " ++ frameRegister key ++ " = load ptr, ptr " ++ addr ++ ", align 8, !tbaa !3"];
+    save ((,,) index first count) = let {
+      onStack = index + count <= 512;
+      snapshot = if onStack then captureSnapshotName index else captureHeapName index;
+      addr = snapshot ++ ".source";
+      storage = if onStack then ["  " ++ snapshot ++ " = alloca [" ++ showInt count ++ " x ptr], align 8"]
+        else ["  " ++ snapshot ++ ".owner = call ptr @mlf_env_new(i64 " ++ showInt count ++ ")",
+              "  " ++ snapshot ++ " = getelementptr i8, ptr " ++ snapshot ++ ".owner, i64 8"];
+      owned = L.concat [["  " ++ addr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (first + 1))],
+                        storage, [captureCopy snapshot addr count]]
+    } in case clear of {
+      Nothing -> ["  " ++ snapshot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (first + 1)),
+        "  " ++ snapshot ++ ".clear = add i64 0, 0",
+        "  " ++ snapshot ++ ".root = getelementptr i8, ptr %env, i64 0"];
+      Just _ -> L.append owned ["  " ++ snapshot ++ ".clear = add i64 0, " ++ showInt (8 * count),
+        "  " ++ snapshot ++ ".root = getelementptr i8, ptr " ++ (if onStack then snapshot else snapshot ++ ".owner") ++ ", i64 0"]
+    };
     release = case clear of {
       Nothing -> [];
       Just width -> ["  %private.clear = getelementptr i8, ptr %env, i64 8",
         "  call void @llvm.memset.p0.i64(ptr align 8 %private.clear, i8 0, i64 " ++ showInt (8 * width) ++ ", i1 false)"]
-    }
-  } in L.append (L.concatMap load (IS.toList slots)) release;
+    };
+    anchor = if L.any (\((,,) index _ count) -> index + count > 512) spans then
+      ["  call void @mlf_gc_check(i64 1, ptr %env)"] else []
+  } in L.concat [L.concatMap load (IS.toList slots), L.concatMap save spans, anchor, release];
   emittedCount state = Policy.instructionCount (instructionFacts state);
   data Output =
     Output Int FunctionInstructions String ([] String) ([] String) ConstructorLayout FunctionScope (Set

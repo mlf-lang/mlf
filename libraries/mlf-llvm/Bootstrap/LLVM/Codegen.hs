@@ -110,7 +110,9 @@ module Bootstrap.LLVM.Codegen where {
         needs symbol = S.member compareString symbol (workers out);
         clearDeclaration = if needs clearSlotsIntrinsic
           then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
-        support = L.concat [clearDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
+        copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
+          then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
+        support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
           thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
       } in
         Right
@@ -150,20 +152,64 @@ module Bootstrap.LLVM.Codegen where {
       known <- gets forcedValues;
       if width >= 16 && sameImmutableFrame scope known width 0 names then useIncomingFrame else do {
            env <- call "@mlf_env_new" (args1 (number width));
-           L.mapM_
-             (\entry ->
-                case entry of {
-                  (,) index name ->
-                    do {
-                      binding <- lookupName scope name;
-                      value <- bindingOperand binding;
-                      storeEnvironment env index value
-                    }
-                })
-             (L.zip (L.range 0 (L.length names - 1)) names);
+           storeCaptureNames scope env width names;
            cgPure env
          }
     };
+  storeCaptureNames :: Map XName CGBinding -> String -> Int -> [] XName -> Build ();
+  storeCaptureNames scope destination width names = do {
+    let {
+      scalar index name = do {
+        binding <- lookupName scope name;
+        value <- bindingOperand binding;
+        storeEnvironment destination index value
+      };
+      ordinary index fields = case fields of {
+        [] -> cgPure ();
+        (:) name rest -> do { scalar index name; ordinary (index + 1) rest }
+      }
+    };
+    enabled <- if width >= 8 then gets canSnapshot else cgPure False;
+    if L.not enabled then ordinary 0 names else do {
+      known <- gets forcedValues;
+      let {
+        raw name = case M.lookup O.compareName name scope of {
+          Just (CGFrameCapture value slot _) -> if M.notMember compareString value known then Just slot else Nothing;
+          _ -> Nothing
+        };
+        lengthFrom next fields = case fields of {
+          [] -> 0;
+          (:) name rest -> case raw name of {
+            Just slot -> if slot == next then 1 + lengthFrom (next + 1) rest else 0;
+            Nothing -> 0
+          }
+        };
+        plan index fields = case fields of {
+          [] -> cgPure ();
+          (:) name rest -> case raw name of {
+            Nothing -> do { scalar index name; plan (index + 1) rest };
+            Just first -> let { span = 1 + lengthFrom (first + 1) rest } in do {
+              selected <- if span >= 8 then reserveSnapshot first span else cgPure Nothing;
+              case selected of {
+                Nothing -> ordinary index (L.take span fields);
+                Just buffer -> do {
+                  modify (\st -> withWorkers (S.insert compareString clearSlotsIntrinsic
+                    (S.insert compareString captureCopySymbol (workers st))) st);
+                  to <- environmentSlot destination index;
+                  emit (captureCopy to buffer span);
+                  emit ("  call void " ++ clearSlotsIntrinsic ++ "(ptr align 8 " ++ buffer ++
+                    ", i8 0, i64 " ++ buffer ++ ".clear, i1 true)");
+                  emit ("  call void @mlf_gc_check(i64 1, ptr " ++ buffer ++ ".root)")
+                }
+              };
+              plan (index + span) (L.drop span fields)
+            }
+          }
+        }
+      };
+      plan 0 names
+    }
+  };
   -- A matching entry is a separately rooted immutable frame. Match every
   -- canonical pointer without reversing, permuting or retaining extra slots.
   sameImmutableFrame scope known width index fields = case fields of {
@@ -355,7 +401,6 @@ module Bootstrap.LLVM.Codegen where {
   };
   closureChainDefinition :: (String -> Bool) -> [] String;
   closureChainDefinition needs = if needs "@mlf.closure.chain" then [
-    "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)",
     "define private ptr @mlf.closure.chain.next(ptr %env, ptr %arg) {",
     "entry:",
     "  %size = load i64, ptr %env, align 8",
@@ -1296,11 +1341,7 @@ module Bootstrap.LLVM.Codegen where {
           value <- call (if width <= 28 then "@mlf.allocate.thunk" else "@mlf_thunk_new")
             (args2 (pointer code) (number width));
           env <- loadAt "ptr" value 16;
-          L.mapM_ (\((,) index name) -> do {
-            binding <- lookupName scope name;
-            captured <- bindingOperand binding;
-            storeEnvironment env index captured
-          }) (L.zip (L.range 0 (width - 1)) captures);
+          storeCaptureNames scope env width captures;
           cgPure value
         }
       }
