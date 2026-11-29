@@ -1500,48 +1500,58 @@ module Bootstrap.ArtifactStructure where {
     Map ((,) DecodeShape Int) Decoded -> Either String ([] Decoded);
   decodeTasks remaining tasks values memo = decodeWork remaining tasks values (OrderedMemo memo);
   decodeWork :: Int -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String ([] Decoded);
-  decodeWork remaining tasks values memo = case tasks of {
-    [] -> Right values;
-    (:) task rest -> case task of {
-      DecodeOne shape input ->
-        if remaining <= 0 then Left "binary typed expanded-work limit exceeded"
-        else let {
-          next = remaining - 1;
-          use following = do {
-            view <- inspectInput shape next input;
-            decodeShapeWork next shape view following values memo
-          };
-          cached index = case findDecoded shape index memo of {
-            Just result -> decodeWork next rest ((:) result values) memo;
-            Nothing -> use ((:) (DecodeRemember shape index) rest)
-          }
-        } in case input of {
-          GraphInput _ index -> cached index;
-          StoredInput _ _ index -> cached index;
-          _ -> use rest
+  decodeWork remaining tasks values memo = runDecode (continueDecode remaining tasks values memo);
+  data DecodeState = DecodeState Int ([] DecodeTask) ([] Decoded) DecodeMemo;
+  continueDecode remaining tasks values memo = Right (DecodeState remaining tasks values memo);
+  -- Finish each task's Either checks before entering the next task. In a
+  -- native build, a bind around a recursive call retains the worker frame.
+  runDecode :: Either String DecodeState -> Either String ([] Decoded);
+  runDecode step = case step of {
+    Left message -> Left message;
+    Right (DecodeState remaining tasks values memo) -> case tasks of {
+      [] -> Right values;
+      (:) task rest -> runDecode (decodeStep remaining task rest values memo)
+    }
+  };
+  decodeStep remaining task rest values memo = case task of {
+    DecodeOne shape input ->
+      if remaining <= 0 then Left "binary typed expanded-work limit exceeded"
+      else let {
+        next = remaining - 1;
+        use following = do {
+          view <- inspectInput shape next input;
+          decodeShapeStep next shape view following values memo
         };
-      DecodeFields fields -> case fields of {
-        [] -> decodeWork remaining rest values memo;
-        (:) ((,) shape input) more -> decodeWork remaining
-          ((:) (DecodeOne shape input) ((:) (DecodeFields more) rest)) values memo
+        cached index = case findDecoded shape index memo of {
+          Just result -> continueDecode next rest ((:) result values) memo;
+          Nothing -> use ((:) (DecodeRemember shape index) rest)
+        }
+      } in case input of {
+        GraphInput _ index -> cached index;
+        StoredInput _ _ index -> cached index;
+        _ -> use rest
       };
-      DecodeRepeated shape fields -> case fields of {
-        [] -> decodeWork remaining rest values memo;
-        (:) input more -> decodeWork remaining
-          ((:) (DecodeOne shape input) ((:) (DecodeRepeated shape more) rest)) values memo
-      };
-      DecodeClose tag count -> do {
-        split <- takeDecoded count values [];
-        case split of { (,) children previous -> do {
-          result <- assembleDecoded tag children;
-          decodeWork remaining rest ((:) result previous) memo
-        } }
-      };
-      DecodeRemember shape index -> case values of {
-        [] -> Left "binary typed decoder memo stack underflow";
-        (:) result _ -> let { nextMemo = rememberDecoded shape index result memo } in
-          seq nextMemo (decodeWork remaining rest values nextMemo)
-      }
+    DecodeFields fields -> case fields of {
+      [] -> continueDecode remaining rest values memo;
+      (:) ((,) shape input) more -> continueDecode remaining
+        ((:) (DecodeOne shape input) ((:) (DecodeFields more) rest)) values memo
+    };
+    DecodeRepeated shape fields -> case fields of {
+      [] -> continueDecode remaining rest values memo;
+      (:) input more -> continueDecode remaining
+        ((:) (DecodeOne shape input) ((:) (DecodeRepeated shape more) rest)) values memo
+    };
+    DecodeClose tag count -> do {
+      split <- takeDecoded count values [];
+      case split of { (,) children previous -> do {
+        result <- assembleDecoded tag children;
+        continueDecode remaining rest ((:) result previous) memo
+      } }
+    };
+    DecodeRemember shape index -> case values of {
+      [] -> Left "binary typed decoder memo stack underflow";
+      (:) result _ -> let { nextMemo = rememberDecoded shape index result memo } in
+        seq nextMemo (continueDecode remaining rest values nextMemo)
     }
   };
   scheduleFields :: Int -> Int -> [] ((,) DecodeShape DecodeInput) ->
@@ -1550,7 +1560,9 @@ module Bootstrap.ArtifactStructure where {
   scheduleFields remaining tag fields rest values memo =
     scheduleWork remaining tag fields rest values (OrderedMemo memo);
   scheduleWork remaining tag fields rest values memo =
-    decodeWork remaining
+    runDecode (scheduleStep remaining tag fields rest values memo);
+  scheduleStep remaining tag fields rest values memo =
+    continueDecode remaining
       ((:) (DecodeFields fields) ((:) (DecodeClose tag (S.length fields)) rest)) values memo;
   expectInt :: Decoded -> Either String Int;
   expectInt value = case value of {
@@ -1917,7 +1929,9 @@ module Bootstrap.ArtifactStructure where {
     decodeShapeWork remaining shape value rest values (OrderedMemo memo);
   decodeShapeWork :: Int -> DecodeShape -> DecodeView -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String ([] Decoded);
   decodeShapeWork remaining shape value rest values memo =
-    let { decodeTasks = decodeWork; scheduleFields = scheduleWork } in case shape of {
+    runDecode (decodeShapeStep remaining shape value rest values memo);
+  decodeShapeStep remaining shape value rest values memo =
+    let { decodeTasks = continueDecode; scheduleFields = scheduleStep } in case shape of {
     ShapeInt -> case value of {
       ViewInt number -> decodeTasks remaining rest ((:) (DecodedInt number) values) memo;
       _ -> malformed "Int"
