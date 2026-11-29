@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tools/shared/fixtures/native/OrdinaryTail.emlf'
 PADDED = FIXTURE.with_name('PaddedTail.emlf')
 GC_DRIVER = ROOT / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
+FORCE_DRIVER = GC_DRIVER.with_name('force_worker_gc.c')
 NONRETURNING = 'let rec { loop x = loop x } in do { putStrLn "forcing"; printInt (loop 0) }'
 
 
@@ -122,7 +123,7 @@ def main():
     require(output != ROOT and not ROOT.is_relative_to(output), 'output cannot contain checkout')
     output.mkdir(parents=True, exist_ok=False)
     record = {'complete': False, 'status': 'running', 'commands': [], 'inputs': {},
-              'artifacts': {}, 'cases': [], 'gc_cases': [], 'nonreturning_cases': [],
+              'artifacts': {}, 'cases': [], 'gc_cases': [], 'nonreturning_cases': [], 'force_cases': [],
               'scope': 'ordinary boxed worker tail returns and retained heap graphs',
               'full_corpus_qualification': False, 'native_toolchain_closure_complete': False,
               'compiler_source_provenance_authenticated': False}
@@ -138,7 +139,7 @@ def main():
         gc = args.gc_prefix.resolve(strict=True)
         archive = gc / 'lib/libgc.a'
         sources = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, GC_DRIVER, Path(__file__).resolve(),
+        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/test_native_string_index.py',
                   *sources, *sorted((gc / 'include').rglob('*.h'))]
@@ -160,6 +161,16 @@ def main():
         require(count == 1, 'GC harness could not isolate the native main symbol')
         gc_llvm = output / 'gc.ll'
         gc_llvm.write_text(gc_text)
+        force = re.search(r'^define private ptr @mlf\.force\.worker\([^\n]*\n(.*?)^\}', gc_text, re.M | re.S)
+        require(force and 'call ptr @mlf.force.deferred(' in force[1],
+                'worker demand must share the checked deferred path')
+        force_llvm = output / 'force.ll'
+        force_llvm.write_text(gc_text + """
+define ptr @audit_force(ptr %operand) {
+  %result = call ptr @mlf.force.worker(ptr %operand)
+  ret ptr %result
+}
+""")
         runtime = output / 'runtime.o'
         runner.run('runtime', [clang, '-O2', '-std=c11', '-I' + str(gc / 'include'),
                    *cflags, '-c', ROOT / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
@@ -212,13 +223,28 @@ def main():
                        divergent, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
                        '-o', divergent_binary], timeout=120)
             observe_nonreturning(runner, divergent_binary)
+            force_binary = output / ('force-O' + level)
+            runner.run('link-force-O' + level, [clang, '-O' + level, '-Wno-override-module',
+                       '-I' + str(ROOT / 'runtime'), '-I' + str(gc / 'include'), force_llvm,
+                       FORCE_DRIVER, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       '-o', force_binary], timeout=120)
+            failures = [('null', b'Runtime: missing runtime value\n'),
+                        ('hole', b'Runtime: cyclic evaluation of a recursive binding\n'),
+                        ('cycle', b'Runtime: cyclic evaluation of a recursive binding\n')]
+            for mode, diagnostic in [('check', b''), *failures]:
+                name = 'force-' + mode + '-O' + level
+                result = runner.run(name, [force_binary, mode], status=1 if diagnostic else 0,
+                                    expected=b'' if diagnostic else b'ok\n', timeout=30)
+                require(result.stderr == diagnostic, 'worker force changed its diagnostic')
+                record['force_cases'].append(name)
+            record['artifacts'][str(force_binary)] = sha(force_binary)
             record['checked_optimizations'].append('native-o' + level)
             for path in [binary, gc_binary, divergent_binary]:
                 record['artifacts'][str(path)] = sha(path)
-        for path in [llvm, gc_llvm, padded, runtime]:
+        for path in [llvm, gc_llvm, force_llvm, padded, runtime]:
             record['artifacts'][str(path)] = sha(path)
         require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
-                len(record['nonreturning_cases']) == 2,
+                len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8,
                 'execution inventory differs')
         record.update(complete=True, status='passed')
     except BaseException as error:
@@ -228,7 +254,7 @@ def main():
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             require(sha(path) == digest, 'input/artifact changed: ' + path)
         save()
-    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC and 2 nonreturning controls)')
+    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning and 8 force controls)')
 
 
 if __name__ == '__main__':

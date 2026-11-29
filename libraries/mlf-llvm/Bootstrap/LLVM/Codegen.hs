@@ -2946,7 +2946,7 @@ module Bootstrap.LLVM.Codegen where {
   -- calling, clear captures through its callback, then force and memoize its
   -- result. Runtime fallback preserves null/cycle errors and longer spines.
   -- Share the immediate and heap dispatch for ordinary forcing sites.
-  -- Boxed worker arguments inline their ready-value and forwarding checks.
+  -- Boxed worker arguments inline the ready-value test and share deferred forcing.
   forceDefinition :: [] String;
   forceDefinition = L.concat
     [["define private ptr @mlf.force(ptr %value) noinline {",
@@ -2981,10 +2981,14 @@ module Bootstrap.LLVM.Codegen where {
      forceEnterOrFallback,
      ["define private ptr @mlf.force.worker(ptr %value) alwaysinline {"],
      forceReadyBlocks,
-     forceForwardingBlocks,
-     ["done:",
-      "  ret ptr %value"],
-     forceEnterOrFallback,
+     ["  %deferred.result = tail call ptr @mlf.force.deferred(ptr %value, i32 %tag)",
+      "  ret ptr %deferred.result",
+      "done:",
+      "  ret ptr %value",
+      "slow:",
+      "  %result = tail call ptr @mlf_force(ptr %value)",
+      "  ret ptr %result",
+      "}"],
      ["define private ptr @mlf.force.enter(ptr %value) noinline {",
       "entry:",
       "  %code.slot = getelementptr i8, ptr %value, i64 8",
