@@ -1,0 +1,341 @@
+{
+  "parent": "17a1c3288f3f86ddd71913d392fc925b09ada51d",
+  "candidate_source_sha256": "07ddbb538ca9d4c3af9927612daa25680e564110dc06d6a342cd4d02e9145a8a",
+  "source_preparation": "Fully compile the 108-module compiler using the ordinary fused mlf-native lane, Clang 18 -O2 and its normal link command. Run the resulting machine-code emlf as the compiler on the original frozen crate specifications.",
+  "original_source": {
+    "commit": "13751c08c807a64a5790381f4c14bb085f1da888",
+    "entry": "MLF.Entry.Emlf",
+    "modules": 103,
+    "source_bytes": 6369734,
+    "frozen_host_manifest_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "sorted_relative_path_space_sha256_newline_checksum": "824b0da45b3c0ae957e60ba41f43a1b0b3cadb2c6e9f3fdfb78426b76b64643b"
+  },
+  "reproduction": [
+    "Build the parent and candidate using tools/shared/build.py --bootstrap-only --optimization 2. Prepare each own-source workload with tools/performance/full-compiler/prepare_workload.py and its builtin/runtime setup with tools/performance/compiler-shapes/prepare.py.",
+    "Run tools/performance/full-compiler/qualify.py --fused-plan --lane mlf-native with each matching producer, source, workload and setup. Use each resulting program as the compiler. Run the separate ghc-native lane and tools/performance/llvm-memory/check_native.py for the production command oracle.",
+    "Generate the original 103-module crate specification and dependency interfaces once from the pinned source. Retain identical source, builtin and dependency interface paths in every arm. Give each run a fresh query directory and output prefix. Pin one CPU and set the stack limit to the recorded size before invoking the measured action."
+  ],
+  "platform": "Linux x86-64 under WSL, one fixed logical CPU per measured process, GHC 9.14.1, Clang 18. Other physical cores were in use.",
+  "repetition": "Two fresh processes per compiler in parent/candidate/candidate/parent order. Each process starts with an empty query directory, a fixed identical dependency interface set and the same stack limit as its paired process. Filesystem cache state was not controlled.",
+  "measured_action": "emlf build --emit checked <single original crate.spec> -o <fresh output>/unit, with MLF_QUERY_PROFILE=1 in every arm. These are native execution costs of checking and publishing an ordinary crate. The 108-module build-to-ELF and its twelve-command comparison are separate controls.",
+  "generation_comparison": "The generation configuration embeds the SHA-256 of the actual compiler ELF. Each raw generation SHA and CURRENT pointer were independently validated. All generation bytes matched after replacing only that single 64-byte identity with a fixed value and recalculating the format CRC32. Every result payload and the three named compiler products were compared as written.",
+  "compilation": {
+    "module_count": 108,
+    "workload_sha256": "f47783ab0e33fbfb5744871a38ab6997e4fe9153f93e7b9105af0579a69943c3",
+    "lanes": {
+      "mlf-native": {
+        "fresh": 6988,
+        "wall_seconds": 147.543778579,
+        "executable_sha256": "11d25d97e006ed2ba6475bb581039c87166bf9a2e2aee39a7ed46e53812b6076",
+        "receipt_sha256": "4f24d61918d2e5471debf223dc4fc64c952d9e0ee3f8f27ee24751b58b60f780"
+      },
+      "ghc-native": {
+        "fresh": null,
+        "wall_seconds": 132.826756432,
+        "executable_sha256": "0e7b89098f88916291f337bc7a52bb501307c794e33d10437b10be3148415097",
+        "receipt_sha256": "872978026bdb2acf5354aa43075495d1e9aa9a1ca3fbb3faee28d5b98a53c06c"
+      }
+    },
+    "native_oracle_commands": 12,
+    "native_oracle_sha256": "52b2e219c28de921f2157f0a799ec77cd98ce308aa8cf2c74bc246d6ef3faecb"
+  },
+  "regular_controls": {
+    "address_kinds": 13,
+    "insertion_orders": 2,
+    "graph_suite": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+    "public_interface_types": 7387,
+    "alpha_equal_types": 7387,
+    "receipt_sha256": "d61da73dbf34482919a52c23ff622b2b7bfebad9da75f790f2200f8323391216"
+  },
+  "compilers_and_inputs": {
+    "mlf-inference": {
+      "parent": "17a1c3288f3f86ddd71913d392fc925b09ada51d",
+      "single_linux_cpu": 20,
+      "stack_bytes": 134217728,
+      "order": "ABBA",
+      "fresh_groups": 1054,
+      "reused_groups": 0,
+      "native_programs": {
+        "A": "2f7fe94fafe3ca25374cc3129ebbea04eaee0d13be9f364c2b3fcd6842bcc079",
+        "B": "11d25d97e006ed2ba6475bb581039c87166bf9a2e2aee39a7ed46e53812b6076"
+      },
+      "parent_build_receipt_sha256": "3e1ff2f43f7743118c32da71c9a2f455f85c13f8368c7969fcc3a536821fb13d",
+      "candidate_build_receipt_sha256": "4f24d61918d2e5471debf223dc4fc64c952d9e0ee3f8f27ee24751b58b60f780",
+      "raw_receipt_sha256": "9997400e769266946b5a74b2e82f15f7568157bb10a192ab1e0f939f1d59106d",
+      "cpu_seconds": [
+        104.243164,
+        77.039896,
+        77.20147399999999,
+        99.622823
+      ],
+      "wall_seconds": [
+        104.257330669,
+        77.044152781,
+        77.239068955,
+        99.757963062
+      ],
+      "peak_rss_kib": [
+        1505160,
+        1524716,
+        1577692,
+        1541672
+      ],
+      "publish_ms": [
+        31524,
+        1067,
+        1246,
+        26473
+      ],
+      "median_candidate_over_parent": {
+        "cpu_seconds": 0.7565821659107853,
+        "wall_seconds": 0.7562336083461803,
+        "peak_rss_kib": 1.0182405856312393
+      },
+      "publish_median_candidate_over_parent": 0.039881373174474544,
+      "byte_identical_products": {
+        ".mlfci": "674fc7cc0535ae9d10ff331cc1a77e886188e22d7dc08c6543d9675e71d5e430",
+        ".mlfco": "86160376d9fbb92ea950e3a18421836f2ca44117d0a505ba10dbc44234f53abd",
+        ".queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099"
+      },
+      "content_addressed_result_count": 1127,
+      "result_inventory_sha256": "f639ae3be391285bc59cbb189d18e05f57105bd4511ec1e2b7081f66bcc3a4d2",
+      "configuration_normalized_generation_sha256": "bd8a664ea774c8cac4c16441d75215bc937346bfb7317880756b33e84e291825",
+      "raw_generation_sha256": {
+        "A": "6eb89d3a8953e41e2f62f0d3abcc8649b144080796c0daca5be182b8e84dd17f",
+        "B": "d5fcf1e6407a584b9ffa6b18f91b31a0d573fc3e21f545ab75ffa294de6f4186"
+      },
+      "raw_sample_receipts": [
+        "9e3d5c92287355190eac687e0c1eaf1409e079c886523809204533a60abcbe62",
+        "b8f94e24b1dfe4fa7bc743e7a5238802da935ddbd54d6bcadd4f6a63473d1097",
+        "955f93ced0ea2534c9bf00db36bd585a1d5fe7e2c87799334a0d48bdba9f0bbe",
+        "0bed9dbb12cec062540040559da74c6d58218f1f11276e02ed48158374a40458"
+      ]
+    },
+    "mlf-llvm": {
+      "parent": "17a1c3288f3f86ddd71913d392fc925b09ada51d",
+      "single_linux_cpu": 26,
+      "stack_bytes": 8388608,
+      "order": "ABBA",
+      "fresh_groups": 789,
+      "reused_groups": 0,
+      "native_programs": {
+        "A": "2f7fe94fafe3ca25374cc3129ebbea04eaee0d13be9f364c2b3fcd6842bcc079",
+        "B": "11d25d97e006ed2ba6475bb581039c87166bf9a2e2aee39a7ed46e53812b6076"
+      },
+      "parent_build_receipt_sha256": "3e1ff2f43f7743118c32da71c9a2f455f85c13f8368c7969fcc3a536821fb13d",
+      "candidate_build_receipt_sha256": "4f24d61918d2e5471debf223dc4fc64c952d9e0ee3f8f27ee24751b58b60f780",
+      "raw_receipt_sha256": "ca98717c6b4c6f7f422edf2a0ba968f8b138d05d763da4b4aed7594b8b1ce074",
+      "cpu_seconds": [
+        60.591992000000005,
+        46.922494,
+        47.833555000000004,
+        64.25936999999999
+      ],
+      "wall_seconds": [
+        60.615148436,
+        46.926968238,
+        47.978934843,
+        64.285714104
+      ],
+      "peak_rss_kib": [
+        2282496,
+        2274304,
+        2282496,
+        2086912
+      ],
+      "publish_ms": [
+        15131,
+        900,
+        889,
+        15944
+      ],
+      "median_candidate_over_parent": {
+        "cpu_seconds": 0.7589508635076004,
+        "wall_seconds": 0.7598498613298688,
+        "peak_rss_kib": 1.042887274431685
+      },
+      "publish_median_candidate_over_parent": 0.057570394207562346,
+      "byte_identical_products": {
+        ".mlfci": "a164265c9081913b48c4119952e28ec2d04a666606853dc6924a106d83451fb3",
+        ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af",
+        ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94"
+      },
+      "content_addressed_result_count": 824,
+      "result_inventory_sha256": "1e7746b60d0ac536d95b1ebafd0a6c23313f143c86371be44c09705431c16807",
+      "configuration_normalized_generation_sha256": "ed68aee82dc6233986d095b655c48de1ff4d0ac040cabd524fea149468fa6c9f",
+      "raw_generation_sha256": {
+        "A": "e60a6ba9d1d04efae66c646cfb0d6477b7f5ce90bf42fe53503a79870f80d3af",
+        "B": "baf3348355258bc0fbf042827aaf7e8fc916d3dd634c58c528d79cc70a521e03"
+      },
+      "raw_sample_receipts": [
+        "97d568e2f4aaa5874fd6cc745bc48f9569cd320fce2978225bd4ca6a5c9a20e0",
+        "9abb6888d7825ed0ce8f95a2956f8e5afc7fe25d16a483c7696cf7d47660b461",
+        "bbc1559cbd6a187e123227b871c755a09a712929a6792ce6924b942cf8df49ff",
+        "99ffff17797c081ea07fb0b158e586103539bb2278050fae5cfcbb8cc6ba7ef7"
+      ]
+    }
+  },
+  "independent_preceding_revision": {
+    "parent": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+    "mlf_inference": {
+      "parent": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+      "single_linux_cpu": 20,
+      "stack_bytes": 134217728,
+      "order": "ABBA",
+      "fresh_groups": 1054,
+      "reused_groups": 0,
+      "native_programs": {
+        "A": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+        "B": "f45388f63eefd86827eca79368da2e8b6c54bf62dade758856d9f86a1a51e56d"
+      },
+      "parent_build_receipt_sha256": "060bedb51c91d42c6b135aef89ce368cce25ca4fd7b2e341db02fd9ae2f33430",
+      "candidate_build_receipt_sha256": "328b940b2c50cc39f62db73ec7723882fe808e65cc7cd14d81282c94aa97ccea",
+      "raw_receipt_sha256": "8459860ed63cf0ba3c4ada1f2b67b240ceab18b6154127a0c46eea8bbbade679",
+      "cpu_seconds": [
+        112.01550499999999,
+        85.609829,
+        88.038368,
+        109.217528
+      ],
+      "wall_seconds": [
+        113.01458528,
+        86.940936185,
+        89.485202434,
+        110.190928098
+      ],
+      "peak_rss_kib": [
+        1575424,
+        1594764,
+        1528832,
+        1530680
+      ],
+      "publish_ms": [
+        30888,
+        1165,
+        1353,
+        30677
+      ],
+      "median_candidate_over_parent": {
+        "cpu_seconds": 0.7849108003685871,
+        "wall_seconds": 0.7904201645781983,
+        "peak_rss_kib": 1.0056314920556426
+      },
+      "publish_median_candidate_over_parent": 0.04089986193454073,
+      "byte_identical_products": {
+        ".mlfci": "674fc7cc0535ae9d10ff331cc1a77e886188e22d7dc08c6543d9675e71d5e430",
+        ".mlfco": "86160376d9fbb92ea950e3a18421836f2ca44117d0a505ba10dbc44234f53abd",
+        ".queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099"
+      },
+      "content_addressed_result_count": 1127,
+      "result_inventory_sha256": "f639ae3be391285bc59cbb189d18e05f57105bd4511ec1e2b7081f66bcc3a4d2",
+      "configuration_normalized_generation_sha256": "bd8a664ea774c8cac4c16441d75215bc937346bfb7317880756b33e84e291825",
+      "raw_generation_sha256": {
+        "A": "d6b77ae18b40a473fa9f1fcef0614d07095ee2bcf894f0af4ee085b377f09e7a",
+        "B": "705fc2aa41ddd066d8a49b99f49ddb74023a8601a1e282e1cd02027f67a08233"
+      },
+      "raw_sample_receipts": [
+        "5588876e8999d672cce2b406e880d830cec8d4e59e8478731dd5d4bd9b7411d9",
+        "308cc04d6276be147c0acb5f92042c57b7a80757cf6f396f91405d862b962815",
+        "5c9abae22902f7d9606337efb4913003c442ebd0ff05b217173a2ff2a7276c75",
+        "03773c5faaf6454a81cfc9868f2feb48b3b76effe82b509ef8d68332dbc65ae4"
+      ]
+    },
+    "mlf_llvm": {
+      "parent": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+      "single_linux_cpu": 26,
+      "stack_bytes": 8388608,
+      "order": "ABBA",
+      "fresh_groups": 789,
+      "reused_groups": 0,
+      "native_programs": {
+        "A": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+        "B": "f45388f63eefd86827eca79368da2e8b6c54bf62dade758856d9f86a1a51e56d"
+      },
+      "parent_build_receipt_sha256": "060bedb51c91d42c6b135aef89ce368cce25ca4fd7b2e341db02fd9ae2f33430",
+      "candidate_build_receipt_sha256": "328b940b2c50cc39f62db73ec7723882fe808e65cc7cd14d81282c94aa97ccea",
+      "raw_receipt_sha256": "be9614ee5eb6c1efe718bb8a976529d9152d30151f3a6c6ed0b8b68f6628c8df",
+      "cpu_seconds": [
+        65.541884,
+        51.854409,
+        53.970659000000005,
+        69.853595
+      ],
+      "wall_seconds": [
+        66.197595618,
+        52.878278694,
+        54.78214605,
+        70.566136817
+      ],
+      "peak_rss_kib": [
+        2264576,
+        2110720,
+        2264832,
+        2309376
+      ],
+      "publish_ms": [
+        13769,
+        780,
+        838,
+        14575
+      ],
+      "median_candidate_over_parent": {
+        "cpu_seconds": 0.7815997164868408,
+        "wall_seconds": 0.787200106542632,
+        "peak_rss_kib": 0.9566239435831421
+      },
+      "publish_median_candidate_over_parent": 0.05708439175839684,
+      "byte_identical_products": {
+        ".mlfci": "a164265c9081913b48c4119952e28ec2d04a666606853dc6924a106d83451fb3",
+        ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af",
+        ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94"
+      },
+      "content_addressed_result_count": 824,
+      "result_inventory_sha256": "1e7746b60d0ac536d95b1ebafd0a6c23313f143c86371be44c09705431c16807",
+      "configuration_normalized_generation_sha256": "ed68aee82dc6233986d095b655c48de1ff4d0ac040cabd524fea149468fa6c9f",
+      "raw_generation_sha256": {
+        "A": "e6f633367af4d844b4ef1f7ec648bb0c41437f560c3cd1714c938bf1fe09e721",
+        "B": "f389ecbce0e830d7e1bb40fd6890758325e46d61aa1279fe4cd81c57045ceac5"
+      },
+      "raw_sample_receipts": [
+        "5e28f7633b2d1e0820676cf04495ba46c7c2f89d6d0042bce53f20181f194aea",
+        "7f5d6c3e481cd24572e42bfcb82b74fbae31723b4f4c01e33aed6e53b68909c5",
+        "3beb8c4b85dcabde3ea9d308b98826fb51162d890f9a7464059877a0fdd7c217",
+        "6d79a074494fda04c4d13625211faa9157a0967b6e5d605cca4070087613b652"
+      ]
+    }
+  },
+  "original_mlf_crates_generation": {
+    "measured_parent": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+    "raw_receipt_sha256": "697931b5d7b079ee701eea48059a824eed7348292c1a935cd47009957697bab6",
+    "complete": true,
+    "description": "The public parent ran the full original plan. The candidate ran its isolated seventh crate against stored dependency interfaces. Filesystem intervals use the report and first result-content timestamps.",
+    "parent": {
+      "compiler": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+      "raw": "dcfbaa86bcb339dc936ebcedd5b539f7fcdd57b5167b6361c68312ee47535758",
+      "identity_normalized": "8c75f7770470f063929eea3493dae56b276fb1716db91548e63bcced0558166b",
+      "results": 3214,
+      "all_payloads_sha256": "27ad0badf73380b492ecada81d3270a1be4cd70a21c3b424e4ef96d8f8222def"
+    },
+    "candidate": {
+      "compiler": "f45388f63eefd86827eca79368da2e8b6c54bf62dade758856d9f86a1a51e56d",
+      "raw": "aa18e9b57493aef4914d0adde5f6aa7a1f023c47d71a1a1db7b0a5530bd5e7c8",
+      "identity_normalized": "8c75f7770470f063929eea3493dae56b276fb1716db91548e63bcced0558166b",
+      "results": 3214,
+      "all_payloads_sha256": "27ad0badf73380b492ecada81d3270a1be4cd70a21c3b424e4ef96d8f8222def"
+    },
+    "parent_report_to_first_result_seconds": 336.57589121,
+    "candidate_report_to_first_result_seconds": 4.119998674000016,
+    "ordinary_candidate": "be087eb2519ae940469ab7995816a162beef44c033855919ff1c02246d07deaf",
+    "groups": 2559,
+    "stack_bytes": 134217728,
+    "cpu_seconds": 239.61327400000002,
+    "query_phase_ms": {
+      "graph_ms": 14069,
+      "load_ms": 12,
+      "infer_ms": 134307,
+      "finish_ms": 26591,
+      "output_ms": 23067,
+      "publish_ms": 6593
+    }
+  }
+}

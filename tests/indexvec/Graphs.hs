@@ -1290,6 +1290,35 @@ queryChecks = do
   check "typed group, binding, evidence and datatype targets preserve order"
     [(H.unpack k,H.unpack sha) | k <- [target,Q.key "InferScc" "3:A.f3:A.x",Q.key "Datatype" "A.f"]]
     (logical scoped evKey)
+  let bindingF = Q.key "Binding" "A.f"
+      groupId = "3:A.f3:A.x"
+      infer = Q.key "InferScc" groupId
+      input k name = Q.inputKey (Q.key k name)
+      tags =
+        [(bindingF,binding 0,[]),
+         (Q.key "Binding" "表:λ",binding 2,[]),
+         (input "Binding" "A.f",query 415 0,[]),
+         (input "Prepared" groupId,query 416 0,[]),
+         (input "ScopeInventory" groupId,query 417 0,[]),
+         (Q.key "Scope" groupId,query 418 0,[]),
+         (infer,query 419 0,[]),
+         (Q.key "FinishScc" groupId,query 431 0,[]),
+         (evKey,query 432 0,[(infer,query 419 0),(bindingF,binding 0),(infer,query 419 0)]),
+         (Q.key "Datatype" "A.f",query 433 0,[]),
+         (input "Datatype" "表:λ",query 434 1,[]),
+         (input "EmptyScopeInventory" "",W.VNode 435 [],[]),
+         (Q.key "EmptyScope" "",W.VNode 436 [],[])]
+      ordered = Map.elems (Map.fromList
+        [(H.unpack k,row descriptor sha (map snd edges)) | (k,descriptor,edges) <- tags])
+      ordinary (k,_,edges) = node k [(targetKey,sha) | (targetKey,_) <- edges]
+      digest value = Q.hashValue value >>= \answer -> case answer of
+        T.Left err -> fail (H.unpack err)
+        T.Right h -> pure (H.unpack h)
+  expected <- digest (snapshot (fx ++ ["表:λ"]) two [e] ["A.f","表:λ"] ordered)
+  forM_ [tags,reverse tags] $ \inputRows ->
+    case Q.encodeIndex "cfg" (table (map ordinary inputRows)) of
+      T.Left err -> fail (H.unpack err)
+      T.Right value -> check "canonical ranks across every generation address kind" expected =<< digest value
   mapM_ (uncurry invalid)
     [("negative declaration",snapshot fx [] [] [] [row (binding (-1)) sha []]),
      ("out of range declaration",snapshot fx [] [] [] [row (binding 2) sha []]),
