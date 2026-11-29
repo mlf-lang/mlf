@@ -2574,6 +2574,21 @@ longDemandChainChecks = do
       uses = [Demand.Use 100 2 1,Demand.Use 101 2 1]
       right (T.Right value) = pure value
       right (T.Left message) = fail (H.unpack message)
+  let lastNode = 12000
+      ordered = IntMap.fromDistinctAscList ((0,Demand.SeedNode 4) :
+        [(i,if even i then Demand.Empty else Demand.RefNode (i-1)) | i <- [1..lastNode]])
+      seed = [Demand.Seed 4 "Inspect" 0]
+      scope = [Demand.Frame 0 T.Nothing 0]
+  long <- right (Demand.solve scope seed [] ordered)
+  check "ordered traversal retains every node" (lastNode+1) (IntMap.size (Demand.nodeSets long))
+  check "ordered traversal counts only nonempty results" 2 (Demand.saturationUpdates long)
+  right (Demand.slotsAt long 1) >>= check "the first reference carries the seed slot" [0]
+  right (Demand.slotsAt long lastNode) >>= check "the final empty result is present" []
+  let invalid = IntMap.insert 5 (Demand.UnionNodes [lastNode+1,lastNode+2]) ordered
+  case Demand.solve scope seed [] invalid of
+    T.Left message -> check "dependency validation returns the first missing node"
+      ("class demand: unknown demand dependency " ++ show (lastNode+1)) (H.unpack message)
+    T.Right _ -> fail "accepted a missing demand dependency"
   forM_ [id,(n-)] $ \key -> do
     let nodes = IntMap.fromList $ (key 0,Demand.SeedNode 10):
           [(key i,Demand.RefNode (key (i-1))) | i <- [1..n]] ++

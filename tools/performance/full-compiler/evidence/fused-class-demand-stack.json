@@ -1,0 +1,178 @@
+{
+  "parent": "2a2906c361fb638286bb1ebc7e9929f3fdf85dd7",
+  "change": "Validate each demand before tail-calling the next check. Visit ordered equations in ascending node order and force the map and update count before proceeding.",
+  "native_stress": {
+    "stack_mib": 8,
+    "last_node": 32768,
+    "tests": [
+      {
+        "side": "parent",
+        "input_interface": "595075117ec655490b856d9f498d2f09883cbf45d8c19bd9cb2578d1b59f74e8",
+        "executable": "a63d630accd018cb358a4d8e2865bb2d8809df0270ff5da5a607c194caf69154",
+        "rows": [
+          {
+            "mode": "checked",
+            "size": 16,
+            "code": 0,
+            "seconds": 0.0021276440002111485,
+            "expected": "17/17\n",
+            "stdout": "17/17\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "checked",
+            "size": 32768,
+            "code": -11,
+            "seconds": 4.473697692999849,
+            "expected": "32769/32769\n",
+            "stdout": "",
+            "stderr": "",
+            "matches": false
+          },
+          {
+            "mode": "ordered",
+            "size": 16,
+            "code": 0,
+            "seconds": 0.0020398010001372313,
+            "expected": "17/17\n",
+            "stdout": "17/17\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "ordered",
+            "size": 32768,
+            "code": -11,
+            "seconds": 3.719573940999908,
+            "expected": "32769/32769\n",
+            "stdout": "",
+            "stderr": "",
+            "matches": false
+          },
+          {
+            "mode": "invalid",
+            "size": 16,
+            "code": 0,
+            "seconds": 0.002090871000291372,
+            "expected": "class demand: unknown demand dependency 17\n",
+            "stdout": "class demand: unknown demand dependency 17\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "invalid",
+            "size": 32768,
+            "code": -11,
+            "seconds": 4.355464293000296,
+            "expected": "class demand: unknown demand dependency 32769\n",
+            "stdout": "",
+            "stderr": "",
+            "matches": false
+          }
+        ],
+        "receipt": "7b2ff998d6775855790f8f93827add81becbf68039cb47b8dc243620524b8c9e"
+      },
+      {
+        "side": "candidate",
+        "input_interface": "a66e3b1e829e76e29090ddf8bfc4b79628f6f055cd803cedc96b5e7392520ee8",
+        "executable": "fb1e4b0e2bab425ecfc6dd5e1f65137908923cd0d917fbbaa5608a753229356c",
+        "rows": [
+          {
+            "mode": "checked",
+            "size": 16,
+            "code": 0,
+            "seconds": 0.0021727490002376726,
+            "expected": "17/17\n",
+            "stdout": "17/17\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "checked",
+            "size": 32768,
+            "code": 0,
+            "seconds": 0.07076680199952534,
+            "expected": "32769/32769\n",
+            "stdout": "32769/32769\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "ordered",
+            "size": 16,
+            "code": 0,
+            "seconds": 0.002033810000284575,
+            "expected": "17/17\n",
+            "stdout": "17/17\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "ordered",
+            "size": 32768,
+            "code": 0,
+            "seconds": 0.05481304899967654,
+            "expected": "32769/32769\n",
+            "stdout": "32769/32769\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "invalid",
+            "size": 16,
+            "code": 0,
+            "seconds": 0.002256429999761167,
+            "expected": "class demand: unknown demand dependency 17\n",
+            "stdout": "class demand: unknown demand dependency 17\n",
+            "stderr": "",
+            "matches": true
+          },
+          {
+            "mode": "invalid",
+            "size": 32768,
+            "code": 0,
+            "seconds": 0.03466132699941227,
+            "expected": "class demand: unknown demand dependency 32769\n",
+            "stdout": "class demand: unknown demand dependency 32769\n",
+            "stderr": "",
+            "matches": true
+          }
+        ],
+        "receipt": "c06c718670fb84b55b8588f0d829061ce9e1b6dbfc6d8f6dd51b760deae86bcb"
+      }
+    ],
+    "fixture_sha256": "d1d0541af69358244be50dfc7c5242223860b008cfe2b94e6c6208093a3510ec",
+    "fixture_source": "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n             KindSignatures, FlexibleContexts, FlexibleInstances,\n             MultiParamTypeClasses, OverloadedStrings #-}\nmodule Main where {\n  import MLF.Primitive;\n  import Bootstrap.Types;\n  import qualified Bootstrap.ClassDemand as D;\n  import qualified Bootstrap.IntMap as M;\n  import qualified Bootstrap.Std as L;\n  main = do {\n    mode <- getLine;\n    size <- getLine;\n    let { end = if eqString size \"deep\" then 32768 else 16 };\n    let { node i = if i == 0 then D.SeedNode 4 else D.RefNode (i - 1);\n          nodes = M.fromDistinctAscList (L.map (\\i -> (,) i (node i)) (L.range 0 end));\n          seeds = [D.Seed 4 \"Inspect\" 0];\n          seeded = M.singleton 4 (D.Seed 4 \"Inspect\" 0);\n          checked = if eqString mode \"ordered\" then D.solveOrdered seeded nodes\n            else if eqString mode \"invalid\" then D.solve [D.Frame 0 Nothing 0] seeds []\n              (M.insert end (D.UnionNodes [end+1,end+2]) nodes)\n            else D.solve [D.Frame 0 Nothing 0] seeds [] nodes };\n    case checked of {\n      Left message -> putStrLn message;\n      Right plan -> case D.slotsAt plan end of {\n        Left message -> putStrLn message;\n        Right slots -> case slots of {\n          (:) 0 [] -> putStrLn (showInt (M.size (D.nodeSets plan)) ++ (\"/\" ++ showInt (D.saturationUpdates plan)));\n          _ -> putStrLn \"unexpected slot order\"\n        }\n      }\n    }\n  }\n}\n",
+    "reproduction": "Compile Main as a shared-source target against the checked inference library for each implementation. Build the LLVM with Clang -O2 and the matching runtime. Run with an 8 MiB stack. Supply the mode and size as two input lines. Both sides use the same fixture."
+  },
+  "current_compiler": {
+    "modules": 108,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "bba016e651a68a01695c3a97f5084b008ca39d3e1d66b75ffbbf60b22bb4b95b",
+        "seconds": 116.248823975,
+        "program": "08bed41e52897cda8520b4658ced6066d5654b3b76ac639c1fa6c661e28be477",
+        "fresh": 6999
+      },
+      "ghc-native": {
+        "receipt": "e15504e65e063d020acee1b484f520ebfe51c845e0c8614f65eff36aa0044e9b",
+        "seconds": 95.076249782,
+        "program": "cc6184b0db8150f4d80d13109c8d9bca45e15018e87a7bb89472511dd9a44420"
+      }
+    },
+    "fresh": 6999,
+    "reused": 0,
+    "old_value_types": 7398,
+    "old_datatypes": 566,
+    "new_values": [
+      "module_c1_mlfz2dzinferencez2fz0z2ez3z2ez0z2fzlibrary_21z3azBootstrapz2ezClassDemand12z3azvalidateEach5z3azvalue0z3az"
+    ],
+    "native_command_comparisons": 12,
+    "registered_graph_output": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+    "cold_receipt": "de6363775baddcd5cd304781632903c01d90e91c9a76485ec06b981b7424ab31",
+    "interface_receipt": "ff2b52f365b13b4d7c63b6e9eddf122d0423e3caca115efeb34dcd4b32015869",
+    "oracle_receipt": "64686d5057f02a37ec8c1b5f601e4ce9de2f1bfdeb186fc1dbc77cba88a62e20"
+  },
+  "scope": "This comparison measures stack safety and diagnostic order on a cold generated program. The two 108-module build times are qualification observations."
+}
