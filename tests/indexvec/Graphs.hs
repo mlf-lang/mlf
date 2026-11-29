@@ -3385,6 +3385,18 @@ lexicalRunChecks = do
     T.Left marks -> check "word consumers see the leading scalar and decimal consumers see the following scalar"
       "[('w',102,\"foo\"),('n',44,\"12\"),('p',0,\",\"),('n',-1,\"9\")]" (H.unpack marks)
     T.Right _ -> fail "custom token consumer did not finish"
+  let scanEntry entry input cursor = case
+            entry sink Lexer.scanSourceQuoted "sink" input (H.v_stringLength input)
+              IntMap.empty [('q',0,"prefix")] cursor of
+          T.Left marks -> H.unpack marks
+          T.Right _ -> error "custom scanner consumer failed to return its tags"
+      firstFull = "[('q',0,\"prefix\"),('f',0,\"foo\"),('n',44,\"12\"),('p',0,\",\"),('n',-1,\"9\")]"
+      onlyPrefix = "[('q',0,\"prefix\")]"
+  check "the full entry visits the first word through the general scanner" firstFull
+    (scanEntry Lexer.collectFullTokenWith source (Lexer.Cursor 0 3 9))
+  forM_ [Lexer.collectTokensWith,Lexer.collectFullTokenWith] $ \entry ->
+    check "resuming at end retains the caller's token prefix" onlyPrefix
+      (scanEntry entry source (Lexer.Cursor (H.v_stringLength source) 3 17))
   let nameTree T.MapEmpty = []
       nameTree (T.MapNode n key () l r) = (n,H.unpack key) : nameTree l ++ [(-1,"")] ++ nameTree r
       namesOf (T.Set t) = nameTree t
