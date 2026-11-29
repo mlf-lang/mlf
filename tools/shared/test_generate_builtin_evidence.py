@@ -209,7 +209,7 @@ class BuildAuthenticationTests(unittest.TestCase):
         driver = g.load_source(HELPER.with_name('build.py'))
         fixture.builder.optimization_flags = driver.optimization_flags
         fixture.builder.executable_link_flags = driver.executable_link_flags
-        for level, expected in [('0', ['-O0']), ('2', ['-O2', '-fstatic-argument-transformation'])]:
+        for level, expected in [('0', ['-O0']), ('2', ['-O2', '-flate-dmd-anal', '-fstatic-argument-transformation'])]:
             with self.subTest(level=level):
                 self.assertEqual(driver.optimization_flags(level), expected)
                 receipt = dict(fixture.receipt, optimization=level)
@@ -218,7 +218,8 @@ class BuildAuthenticationTests(unittest.TestCase):
                 flags[start:start + 1] = expected
                 receipt['flags'] = flags
                 rows = dict(g.build_commands(fixture.builder, fixture.root, fixture.build, fixture.manifest, receipt))
-                self.assertEqual(rows['shared-compile'].count('-fstatic-argument-transformation'), int(level == '2'))
+                for flag in ['-flate-dmd-anal', '-fstatic-argument-transformation']:
+                    self.assertEqual(rows['shared-compile'].count(flag), int(level == '2'))
                 for item in fixture.manifest['executables']:
                     name = item['name']
                     link = rows['link-' + name]
