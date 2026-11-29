@@ -82,10 +82,17 @@ module Bootstrap.LLVM.Build where {
     load key = let { offset = 8 * (key + 1); addr = "%p." ++ showInt key } in
       ["  " ++ addr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt offset,
        "  " ++ frameRegister key ++ " = load ptr, ptr " ++ addr ++ ", align 8, !tbaa !3"];
-    -- A single entry-block transfer reads the private frame exactly once.
-    -- Leave that interval as its own root until the copy and clear both
-    -- surrounding intervals at their usual entry point.
-    singleTransfer = case spans of { [(,,) _ _ count] -> count >= 128; _ -> False };
+    -- A private entry-block transfer can leave its source rooted until
+    -- the destination receives it. Two transfers can do the same when
+    -- their slots are disjoint. Clear uncovered slots on entry.
+    directIntervals = case spans of {
+      [(,,) _ start count] -> if count >= 8 then [(,) start count] else [];
+      [(,,) _ a ac,(,,) _ b bc] ->
+        if a + ac <= b then [(,) a ac,(,) b bc]
+        else if b + bc <= a then [(,) b bc,(,) a ac] else [];
+      _ -> []
+    };
+    singleTransfer = L.not (L.null directIntervals);
     clearRange label start width = if width == 0 then [] else let {
       ptr = "%private.clear." ++ label
     } in ["  " ++ ptr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (start + 1)),
@@ -112,9 +119,11 @@ module Bootstrap.LLVM.Build where {
     };
     release = case clear of {
       Nothing -> [];
-      Just width -> if singleTransfer then case spans of {
-        [(,,) _ first count] -> L.append (clearRange "before" 0 first)
+      Just width -> if singleTransfer then case directIntervals of {
+        [(,) first count] -> L.append (clearRange "before" 0 first)
           (clearRange "after" (first + count) (width - first - count));
+        [(,) a ac,(,) b bc] -> L.concat [clearRange "before" 0 a,
+          clearRange "between" (a + ac) (b - a - ac), clearRange "after" (b + bc) (width - b - bc)];
         _ -> []
       } else ["  %private.clear = getelementptr i8, ptr %env, i64 8",
         "  call void @llvm.memset.p0.i64(ptr align 8 %private.clear, i8 0, i64 " ++ showInt (8 * width) ++ ", i1 false)"]
