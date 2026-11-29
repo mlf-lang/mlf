@@ -237,13 +237,37 @@ module Bootstrap.Data where {
   memberString :: String -> [] String -> Bool;
   memberString name names = any (eqString name) names;
   distinct :: String -> [] String -> Either String ();
-  distinct what xs =
+  distinct what xs = mapEither (\_ -> ()) (distinctNames what xs);
+  distinctNames :: String -> [] String -> Either String (Set String);
+  distinctNames what xs =
     -- Complete the spine before demanding names. Int64 worker arguments can
     -- otherwise evaluate the Set side before the ordered comparison is entered.
-    let { count = length xs } in
-    seq count (if (count == Set.size (Set.fromList compareString xs)) then Right () else Left ("duplicate " ++ what));
+    let { count = length xs; names = Set.fromList compareString xs } in
+    seq count (if (count == Set.size names) then Right names else Left ("duplicate " ++ what));
   fieldKind :: [] DataDecl -> DataEnv -> Map String Kind -> Field -> Either String Kind;
-  fieldKind declarations env ps field =
+  fieldKind declarations env = fieldKindUsing (openFieldKind declarations env);
+  -- Open callers can provide an environment that disagrees with the source
+  -- declarations. Keep both original lookups and their distinct fallback arities.
+  openFieldKind declarations env c args = do {
+    unless (M.member compareString c primitiveKinds || memberString c (map datatypeName declarations))
+      (Left ("unknown field type: " ++ c));
+    when (length args > K.kindArity (constructorKind env c 0)) (checkArity env c (length args));
+    Right (constructorKind env c (length args))
+  };
+  -- Both the names and their declared kinds belong to this one validation.
+  -- The primitive lookup takes precedence over even a later invalid declaration.
+  knownFieldKind names kinds c args = let {
+    check kind = let { arity = K.kindArity kind; actual = length args } in
+      if actual > arity then Left
+        ("invalid type constructor arity: " ++ (c ++ (" expects " ++ (showInt arity ++ (", got " ++ showInt actual)))))
+      else Right kind
+  } in case M.lookup compareString c primitiveKinds of {
+    Just kind -> check kind;
+    Nothing -> if Set.member compareString c names
+      then check (M.findWithDefault compareString Star c kinds)
+      else Left ("unknown field type: " ++ c)
+  };
+  fieldKindUsing applied ps field =
     case field of {
       Parameter p ->
         case M.lookup compareString p ps of {
@@ -252,34 +276,31 @@ module Bootstrap.Data where {
         };
       Function a b ->
         do {
-          ka <- fieldKind declarations env ps a;
-          kb <- fieldKind declarations env ps b;
+          ka <- fieldKindUsing applied ps a;
+          kb <- fieldKindUsing applied ps b;
           if (K.eqKind ka Star && K.eqKind kb Star)
           then Right Star
           else Left "function fields require kind * arguments"
         };
       Applied c args ->
         do {
-          unless
-            (M.member compareString c primitiveKinds ||
-             memberString c (map datatypeName declarations))
-            (Left ("unknown field type: " ++ c));
-          when (length args > K.kindArity (constructorKind env c 0))
-            (checkArity env c (length args));
-          ks <- mapM (fieldKind declarations env ps) args;
-          foldM K.applyKind (constructorKind env c (length args)) ks
+          kind <- applied c args;
+          ks <- mapM (fieldKindUsing applied ps) args;
+          foldM K.applyKind kind ks
         };
       Application a b ->
         do {
-          ka <- fieldKind declarations env ps a;
-          kb <- fieldKind declarations env ps b;
+          ka <- fieldKindUsing applied ps a;
+          kb <- fieldKindUsing applied ps b;
           K.applyKind ka kb
         };
-      Quantified a k b -> fieldKind declarations env (M.insert compareString a k ps) b
+      Quantified a k b -> fieldKindUsing applied (M.insert compareString a k ps) b
     };
   validateConstructor :: [] DataDecl ->
                          DataEnv -> DataDecl -> ConstructorDecl -> Either String ();
-  validateConstructor declarations env d c =
+  validateConstructor declarations env d =
+    validateConstructorUsing (fieldKind declarations env (M.fromList compareString (datatypeBinders d)));
+  validateConstructorUsing kindOf c =
     do {
       upper "data constructor" (constructorName c);
       when (memberString (constructorName c) ((:) "True" ((:) "False" [])))
@@ -287,13 +308,14 @@ module Bootstrap.Data where {
       mapM_
         (\field ->
            do {
-             k <- fieldKind declarations env (M.fromList compareString (datatypeBinders d)) field;
+             k <- kindOf field;
              unless (K.eqKind k Star) (Left "constructor field must have kind *")
            })
         (constructorFields c)
     };
   validateDeclaration :: [] DataDecl -> DataEnv -> DataDecl -> Either String ();
-  validateDeclaration declarations env d =
+  validateDeclaration declarations env = validateDeclarationUsing (fieldKind declarations env);
+  validateDeclarationUsing kindOf d =
     do {
       upper "data type" (datatypeName d);
       when (M.member compareString (datatypeName d) primitiveKinds)
@@ -308,27 +330,23 @@ module Bootstrap.Data where {
         (datatypeParameters d);
       when (null (datatypeConstructors d))
         (Left ("data type has no constructors: " ++ datatypeName d));
-      mapM_ (validateConstructor declarations env d) (datatypeConstructors d)
+      let { binders = M.fromList compareString (datatypeBinders d) };
+      mapM_ (validateConstructorUsing (kindOf binders)) (datatypeConstructors d)
     };
   validateDeclarations :: [] DataDecl -> Either String DataEnv;
   validateDeclarations ds =
     do {
-      distinct "data type" (map datatypeName ds);
+      names <- distinctNames "data type" (map datatypeName ds);
       distinct "data constructor"
         (concatMap (\d -> map constructorName (datatypeConstructors d)) ds);
       let {
-        env =
-          DataEnv (extendDatatypes builtinDatatypes ds)
-            (extendConstructors builtinConstructors ds)
-            (M.union compareString primitiveKinds
-               (M.fromList compareString
-                  (map
-                     (\d ->
-                        (,) (datatypeName d)
-                          (foldr (\p k -> KArrow (snd p) k) Star (datatypeBinders d)))
-                     ds)))
+        kinds = M.fromList compareString
+          (map (\d -> (,) (datatypeName d)
+            (foldr (\p k -> KArrow (snd p) k) Star (datatypeBinders d))) ds);
+        env = DataEnv (extendDatatypes builtinDatatypes ds)
+          (extendConstructors builtinConstructors ds) (M.union compareString primitiveKinds kinds)
       };
-      mapM_ (validateDeclaration ds env) ds;
+      mapM_ (validateDeclarationUsing (fieldKindUsing (knownFieldKind names kinds))) ds;
       Right env
     };
   alternativeNames :: [] ((,) (Maybe String) Int) -> [] String;

@@ -1117,6 +1117,20 @@ class ScheduleTests(unittest.TestCase):
             for value in (-7, 0, 11):
                 self.assertEqual(generate.expected(family, count, value), sum(range(value, value + count)))
 
+    def test_forward_nominal_fields_preserve_every_owner_and_dynamic_input(self):
+        family = 'forward_nominal_fields'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for size in (0, 1, 8, 64):
+            code = generate.program(family, size)
+            before_target, after_target = code.split('data ZPayload = Payload Int;')
+            for i in range(size):
+                self.assertIn(f'data Cell{i} = Make{i} ZPayload ZPayload;', before_target)
+                self.assertIn(f'case Make{i} (Payload x) (Payload {i})', after_target)
+                self.assertIn(f'Make{i} (Payload a) (Payload b) -> addInt a b', after_target)
+            for value in (-2**63, -7, 0, 11, 2**63-1):
+                total = sum(value+i for i in range(size)) if size else value
+                self.assertEqual(generate.expected(family, size, value), self.signed_int(total))
+
     def test_datatype_validation_fanout_checks_each_constructor_and_fallback(self):
         family = 'datatype_validation_fanout'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])

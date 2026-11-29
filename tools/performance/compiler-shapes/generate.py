@@ -293,6 +293,14 @@ instance Score Token where { score (Token value) = value };
                              f'{name} x = score (Token (addInt x {i}));\n')
         expression = balanced([f'{name} x' for name in names],
                               lambda a, b: f'addInt ({a}) ({b})')
+    elif family == 'forward_nominal_fields':
+        # The field head follows every consuming declaration in both source
+        # and lexical order. Each pair of fields uses the same final type.
+        declarations = ''.join(f'data Cell{i} = Make{i} ZPayload ZPayload;\n' for i in range(n))
+        declarations += 'data ZPayload = Payload Int;\n'
+        reads = [f'case Make{i} (Payload x) (Payload {i}) of {{ '
+                 f'Make{i} (Payload a) (Payload b) -> addInt a b }}' for i in range(n)]
+        expression = balanced(reads, lambda a, b: f'addInt ({a}) ({b})') if reads else 'x'
     elif family == 'datatype_validation_fanout':
         declarations = 'data Token = ' + ' | '.join(f'Tag{i} Int' for i in range(n)) + ';\n'
         declarations += ''.join(
@@ -1366,6 +1374,9 @@ def expected(family, n, x):
                   'class_declaration_reservations',
                   'tree_chain', 'balanced_tree', 'polymorphic_import_fanout'):
         return n*x + n*(n-1)//2
+    if family == 'forward_nominal_fields':
+        result = n*x + n*(n-1)//2 if n else x
+        return (result + 2**63) % 2**64 - 2**63
     if family == 'datatype_validation_fanout':
         return x if n == 1 else n*max(0, x) + n*(n-1)//2
     if family == 'shared_datatype_fragments':

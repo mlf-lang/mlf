@@ -5,6 +5,7 @@ import Control.Monad (forM_, unless)
 import Data.List (mapAccumL)
 import qualified Bootstrap.Data as Data
 import qualified Bootstrap.Fresh as Fresh
+import qualified Bootstrap.Map as Map
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Parsec as Parsec
 import qualified Bootstrap.Parser as Parser
@@ -227,5 +228,41 @@ rowChecks = do
     check ("wide row preserves every column at width " ++ show width)
       (sameFresh (runRow oldNormalizeRow values patterns) (runRow Surface.normalizeRow values patterns))
 
+datatypeKindChecks :: IO ()
+datatypeKindChecks = do
+  let scalar n = T.Applied n []
+      int = scalar "Int"
+      declaration n cs = T.DataDecl n [] cs
+      con n fs = T.ConstructorDecl n fs
+      container = T.DataDeclK "Container" [("f",T.KArrow T.Star T.Star),("a",T.Star)]
+        [con "MkContainer" [T.Application (T.Parameter "f") (T.Parameter "a")]]
+      wrapped = declaration "Wrapped" [con "MkWrapped" [T.Applied "Container" [scalar "[]",int]]]
+      diagnostic result = case result of
+        T.Left msg -> Just (H.unpack msg)
+        T.Right _ -> Nothing
+  check "a field can instantiate a later nominal declaration with a higher-kinded binder"
+    (diagnostic (Data.validateDeclarations [wrapped,container]) == Nothing)
+  let wrongArity = declaration "First" [con "MkFirst" [T.Applied "Int" [error "over-arity argument was forced"]]]
+      fakeInt = T.DataDecl "Int" ["a"] [con "FakeInt" []]
+  check "the primitive arity wins even before a later conflicting declaration is visited"
+    (diagnostic (Data.validateDeclarations [wrongArity,fakeInt]) ==
+      Just "invalid type constructor arity: Int expects 0, got 1")
+  let forwardError = declaration "Broken" [con "MkBroken" [T.Applied "Missing" (error "unknown argument spine was forced")]]
+      duplicate = declaration "Broken" [con "Another" []]
+  check "global uniqueness precedes field checks" (diagnostic (Data.validateDeclarations [forwardError,duplicate]) ==
+    Just "duplicate data type")
+  check "an unknown head precedes its own argument and a later declaration error"
+    (diagnostic (Data.validateDeclarations [forwardError,fakeInt]) == Just "unknown field type: Missing")
+  let loose = declaration "Loose" [con "MkLoose" []]
+      applied = T.Applied "Loose" [int]
+      forged = T.DataEnv Map.empty Map.empty (Map.fromList H.v_compareString [("Ambient",T.Star)])
+  check "raw field checking keeps the argument-count fallback in an incomplete environment"
+    (case Data.fieldKind [loose] Data.emptyDataEnv Map.empty applied of T.Right T.Star -> True; _ -> False)
+  check "a raw environment kind cannot introduce an undeclared field type"
+    (diagnostic (Data.fieldKind [] forged Map.empty (scalar "Ambient")) == Just "unknown field type: Ambient")
+  check "standalone constructor and declaration checks keep the open field fallback"
+    (diagnostic (Data.validateConstructor [loose] Data.emptyDataEnv loose (con "Open" [applied])) == Nothing &&
+     diagnostic (Data.validateDeclaration [loose] Data.emptyDataEnv (declaration "Open" [con "Open" [applied]])) == Nothing)
+
 run :: IO ()
-run = spanChecks >> operatorChecks >> moduleChecks >> rowChecks
+run = spanChecks >> operatorChecks >> moduleChecks >> rowChecks >> datatypeKindChecks

@@ -88,6 +88,7 @@
     "mixed_recursive_decoder": {"label": "Mixed recursive decoder", "default": false, "matched_zero": true, "work": "n decoder branches in a recursive group with two signed workers and one inferred scheduler"},
     "signed_decoder_selectors": {"label": "Signed decoder selectors", "default": false, "matched_zero": true, "work": "n concrete decoder arms check two values through a higher-kinded Monad selector"},
     "class_declaration_reservations": {"label": "Class declaration name reservation", "default": false, "work": "n independent signed declarations with a shared name prefix, each using the same concrete class instance"},
+    "forward_nominal_fields": {"label": "Forward nominal field references", "default": false, "work": "n distinct datatypes each have two fields of the final declared type; the program opens every constructor"},
     "datatype_validation_fanout": {"label": "Shared datatype validation", "default": false, "work": "n independent signed functions match distinct constructors of one shared datatype"},
     "shared_datatype_fragments": {"label": "Datatype references across fragments", "default": false, "work": "n independently checked functions each use the same n-constructor datatype and their own unary datatype"},
     "boxed_closure_factory": {"label": "Boxed closure factory", "default": false, "work": "n calls allocate closures with two captures through the same constructor worker"},
