@@ -78,6 +78,8 @@ def program(family, n):
     """Generate one shared module with a runtime input at its IO entry."""
     if family == 'baseline':
         declarations, expression = '', 'x'
+    elif family == 'tail_forwarding_import':
+        return HEADER + 'import ForwardWalk;\nentry :: Int -> Int;\nentry x = runWalks x;\n' + MAIN
     elif family == 'constructor_alias_spine':
         declarations = '''data Box = Box Int;
 data Seed = SeedValue Int | SeedPair Seed Seed;
@@ -1299,6 +1301,8 @@ run x (More (Job worker) rest) = let { saved = worker x (addInt x 1) } in
 
 def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
+    if family == 'tail_forwarding_import':
+        return n * (x + 1)
     if family == 'constructor_alias_spine':
         return (x + 2 + 2 * (n // 7) + 2**63) % 2**64 - 2**63
     if family == 'distinct_string_rows':
@@ -1699,6 +1703,19 @@ def generate_cells(out, cells, baseline_family=None):
                        else cold_curried_library(n))
             libraries = [('CurryLibrary', library, None), ('CurryFacade', cold_curried_facade(), None)]
             case['route'] = 'CurryLibrary, CurryFacade and Main all start from source'
+        elif source_family == 'tail_forwarding_import':
+            branch = HEADER.replace('module Main (main)', 'module Branch')
+            branch += 'chooseBranch :: forall a. Bool -> a -> a -> a;\nchooseBranch p x y = if p then x else y\n}\n'
+            walker = HEADER.replace('module Main (main)', 'module ForwardWalk') + 'import Branch;\n'
+            for i in range(n):
+                walker += (f'walk{i} :: Int -> Int -> Int;\n'
+                           f'walk{i} seed k = chooseBranch (ltInt 0 k) (walk{i} seed (subInt k 1)) '
+                           f'(chooseBranch (eqInt k 0) (addInt seed 1) (quotInt 1 k));\n')
+            calls = [f'(walk{i} x 50000)' for i in range(n)]
+            total = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+            walker += f'runWalks :: Int -> Int;\nrunWalks x = {total}\n}}\n'
+            libraries = [('Branch', branch, []), ('ForwardWalk', walker, ['Branch'])]
+            case['route'] = 'Main uses the recursive ForwardWalk crate, which imports the polymorphic Branch crate'
         elif source_family == 'metadata_import_fanout' and n:
             seed = HEADER.replace('module Main (main)', 'module Seed')
             libraries = [('Seed', seed + 'seed :: Int -> Int;\nseed x = addInt x 1\n}\n', [])]

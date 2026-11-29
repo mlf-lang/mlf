@@ -4,7 +4,7 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.NativeCrate
   (Contract, nativeABI, contractIdentity, contractCrate, contractImports, contractExports,
-   contractTags, emitLibrary, emitProgramFromInterfaces) where {
+   contractTags, Unfolding, unfoldingRequests, collectUnfoldings, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -23,6 +23,7 @@ module Bootstrap.NativeCrate
   import qualified Bootstrap.X.Traversal as Traversal;
   import qualified Bootstrap.LLVM as LLVM;
   import qualified Bootstrap.LLVM.Library as ABI;
+  import qualified Bootstrap.LLVM.Optimize as Optimize;
 
   nativeABI :: String;
   nativeABI = "mlf-crate-boxed/1";
@@ -79,10 +80,141 @@ module Bootstrap.NativeCrate
     (range 0 (length signatures - 1)) signatures;
   closeBodies state entry = foldEither (\rest spine -> Separate.graft spine rest) entry (A.fragmentBodies state);
   bindParameters rows body = foldr (\((,) _ ((,) name ty)) rest -> XAbs name ty rest) body rows;
-  -- Native providers depend on checked headers. Only the owner's declaration
-  -- groups are executable inputs to its factory.
+  -- Inspect the tail of each recursive declaration. Discovery on an open
+  -- fragment and rewriting on the linked (freshened) term use the same walk.
+  -- The two projections are lazy: discovery needs no rebuilt syntax, and
+  -- code generation needs no list of candidate names.
+  tailSites :: IntMap ((,,) XName Int IntSet) -> IntSet -> XTerm -> (,) XTerm ([] XName);
+  tailSites aliases recursive term = let {
+    walk = tailSites aliases recursive;
+    plain = (,) term [];
+    mapBody build body = let { part = walk body } in (,) (build (fst part)) (snd part);
+    recursiveCall value = case X.applications value of {
+      (,) (XEVar name) ((:) _ _) -> IS.member (X.nameId name) recursive;
+      _ -> False
+    };
+    call = if IS.null recursive then plain else case X.applications (X.erase term) of {
+      (,) (XEVar name) args -> if not (any recursiveCall args) then plain else let {
+        rewrite = case IM.lookup (X.nameId name) aliases of {
+          Just ((,,) alias arity forwarded) -> if length args == arity &&
+            any (\row -> IS.member (fst row) forwarded && recursiveCall (snd row)) (indexed args)
+            then replaceCallHead alias term else term;
+          Nothing -> term
+        }
+      } in (,) rewrite [name];
+      _ -> plain
+    }
+  } in case term of {
+    XTypeAbs n ty body -> mapBody (XTypeAbs n ty) body;
+    XTypeApp body proof -> mapBody (\rhs -> XTypeApp rhs proof) body;
+    XAbs n ty body -> mapBody (XAbs n ty) body;
+    XWithData ds body -> mapBody (XWithData ds) body;
+    XLet n rhs body -> let { value = walk rhs; rest = walk body }
+      in (,) (XLet n (fst value) (fst rest)) (append (snd value) (snd rest));
+    XLetRec defs body -> let {
+      group = foldlStrict (\known ((,,) n _ _) -> IS.insert (X.nameId n) known) recursive defs;
+      visit ((,,) n ty rhs) = let { part = tailSites aliases group rhs }
+        in (,) ((,,) n ty (fst part)) (snd part);
+      values = map visit defs; rest = walk body
+    } in (,) (XLetRec (map fst values) (fst rest)) (append (concatMap snd values) (snd rest));
+    XCase subject ty arms -> let {
+      visit (XAlternative pat rhs) = let { part = walk rhs }
+        in (,) (XAlternative pat (fst part)) (snd part);
+      parts = map visit arms
+    } in (,) (XCase subject ty (map fst parts)) (concatMap snd parts);
+    XApp (XApp (XApp op condition) yes) no -> case X.erase op of {
+      XEPrimitive PIfThenElse -> let { a = walk yes; b = walk no }
+        in (,) (XApp (XApp (XApp op condition) (fst a)) (fst b)) (append (snd a) (snd b));
+      _ -> call
+    };
+    XApp (XApp op first) body -> case X.erase op of {
+      XEPrimitive PSeq -> mapBody (XApp (XApp op first)) body;
+      _ -> call
+    };
+    XApp _ _ -> call;
+    XInstantiationSpine _ _ -> call;
+    _ -> plain
+  };
+  indexed xs = mapIndexed (\i x -> (,) i x) xs;
+  replaceCallHead alias term = case term of {
+    XVarTerm _ -> XVarTerm alias;
+    XTypeApp f p -> XTypeApp (replaceCallHead alias f) p;
+    XApp f a -> XApp (replaceCallHead alias f) a;
+    XInstantiationSpine _ rows -> XInstantiationSpine alias rows;
+    _ -> term
+  };
+  unfoldingRequests :: A.CrateObject -> Set String;
+  unfoldingRequests object = case object of {
+    A.OpenCrateObject _ package -> S.fromList compareString (concatMap
+      (\row -> let { fragment = snd row;
+                     imports = IM.fromList (map (\p -> (,) (X.nameId (fst p)) (X.nameHint (fst p))) (Open.parameters fragment)) }
+        in mapMaybe (\n -> IM.lookup (X.nameId n) imports) (snd (tailSites IM.empty IS.empty (Open.body fragment))))
+      (Open.packageFragments package));
+    _ -> S.empty
+  };
+  -- A small closed function may forward different arguments through a case.
+  -- Keep the original checked syntax; substituting its real definition
+  -- retains strictness, type applications and sharing of repeated arguments.
+  forwardedArguments args body = let {
+    visit expr rest = case expr of {
+      XEVar n -> case find (\row -> X.equalName n (snd row)) args of {
+        Just row -> (:) (fst row) rest;
+        Nothing -> rest
+      };
+      XECase _ arms -> foldr (\(XErasedAlternative _ rhs) more -> visit rhs more) rest arms;
+      _ -> case X.applications expr of {
+        (,) (XEPrimitive PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
+        (,) (XEPrimitive PSeq) [_,rhs] -> visit rhs rest;
+        _ -> rest
+      }
+    }
+  } in IS.fromList (visit body []);
+  data Unfolding = Unfolding Int IntSet XTerm;
+  collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding;
+  collectUnfoldings wanted object known = let {
+    entry n rhs found = let { key = X.nameHint n } in
+      if not (S.member compareString key wanted) then found else let {
+        erased = X.erase rhs; parts = X.lambdas erased;
+        forwarded = forwardedArguments (indexed (fst parts)) (snd parts)
+      } in if Optimize.remainingSize 24 erased >= 0 && not (IS.null forwarded) && S.null (Optimize.free erased)
+           then M.insert compareString key (Unfolding (length (fst parts)) forwarded rhs) found else found;
+    definitions term found = case term of {
+      XLet n rhs body -> definitions body (entry n rhs found);
+      XLetRec defs body -> definitions body (foldlStrict
+        (\seen ((,,) n _ rhs) -> entry n rhs seen) found defs);
+      _ -> found
+    }
+  } in case object of {
+    A.OpenCrateObject _ package -> foldlStrict (\found row -> definitions (Open.body (snd row)) found)
+      known (Open.packageFragments package);
+    _ -> foldlStrict (\found unit -> definitions (snd (Separate.splitParameters (Separate.objectBody unit))) found)
+      known (A.objectFragments object)
+  };
+  -- Retain each original ABI parameter for partial/higher-order and ordinary
+  -- calls. Only saturated sites exposing a recursive branch use the alias.
+  withUnfoldings templates serial bindings body = let {
+    prepare ((,,) next aliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
+      Nothing -> (,,) next aliases defs;
+      Just (Unfolding arity forwarded rhs) -> let {
+        alias = XName next "nativeUnfolding";
+        fresh = Separate.freshObject (advanceIdentity next 1) rhs
+      } in (,,) (fst fresh) (IM.insert (X.nameId name) ((,,) alias arity forwarded) aliases)
+        ((:) ((,,) alias ty (snd fresh)) defs)
+    }
+  } in if M.null templates then (,) serial body else case foldlStrict prepare ((,,) serial IM.empty []) bindings of {
+    (,,) end aliases defs -> if IM.null aliases then (,) serial body else
+      (,) end (XLetRec defs (fst (tailSites aliases IS.empty body)))
+  };
+  -- A header-only request preserves the original factory. The package route
+  -- can also supply closed unfoldings derived from its pinned checked inputs.
   emitLibrary :: String -> [] A.CrateInterface -> A.CrateObject -> Either String (Either String ((,) ([] String) Contract));
-  emitLibrary identity headers object = do {
+  emitLibrary = emitLibraryWithUnfoldings M.empty;
+  emitLibraryFromObjects identity objects object = let {
+    wanted = unfoldingRequests object;
+    add known source = collectUnfoldings wanted source known;
+    templates = if S.null wanted then M.empty else foldlStrict add M.empty objects
+  } in emitLibraryWithUnfoldings templates identity (map A.objectInterface objects) object;
+  emitLibraryWithUnfoldings templates identity headers object = do {
     let { target = A.objectInterface object; crate = A.crateId target };
     context <- prepareContext headers [object] crate;
     case context of { A.EnvelopeKnownObjects ordered byName _ _ layouts -> do {
@@ -96,8 +228,9 @@ module Bootstrap.NativeCrate
           state <- A.linkIndexedCrate index Nothing layouts start target;
           product <- ABI.exportProduct (products c) (A.fragmentBindings state);
           body <- closeBodies state product;
-          let { worker = bindParameters imports body;
-                name = XName (A.fragmentSerial state) (factoryKey c) };
+          let { inlined = withUnfoldings templates (A.fragmentSerial state) imports body;
+                worker = bindParameters imports (snd inlined);
+                name = XName (fst inlined) (factoryKey c) };
           outer <- ABI.exportProduct (physical c) (M.singleton (factoryKey c) ((,) name (factoryType c)));
           checked <- Checked.check (XWithData ds (XLet name worker outer));
           case ABI.closedCrateTypes (physical c) checked of {
@@ -180,7 +313,7 @@ module Bootstrap.NativeCrate
   uniqueRequest crate identity owners identities = ensure
     (M.findWithDefault compareString 0 crate owners == 1 && M.findWithDefault compareString 0 identity identities == 1)
     "duplicate native crate or ABI identity";
-  emitMixed (A.EnvelopeKnownObjects ordered byName objectMap admitted layouts) index@(A.OpenIndex ids _ _ _) root contracts = do {
+  emitMixed templates (A.EnvelopeKnownObjects ordered byName objectMap admitted layouts) index@(A.OpenIndex ids _ _ _) root contracts = do {
     iface <- requireKey root byName;
     ensure (not (eqString (A.crateEntry iface) "")) "native program requires a crate entry";
     let { actual = mapMaybe (\i -> M.lookup compareString (A.crateId i) objectMap) ordered;
@@ -237,7 +370,9 @@ module Bootstrap.NativeCrate
     let { replacements = M.fromList X.compareName substitutions;
           renamed = Separate.mapTerm (\n -> M.findWithDefault X.compareName n n replacements) id entry };
     body <- closeBodies linked renamed;
-    let { wrapped = foldr (\((,) c name) rest -> XAbs name (factoryType c) rest) body numbered };
+    let { inlined = if M.null templates then body else snd (withUnfoldings templates (A.fragmentSerial linked)
+            (M.toList (A.fragmentBindings linked)) body);
+          wrapped = foldr (\((,) c name) rest -> XAbs name (factoryType c) rest) inlined numbered };
     checked <- Checked.check (XWithData (A.fragmentData linked) wrapped);
     if null selected then do {
       T.checkExecutableType (Checked.typeOf checked);
@@ -329,10 +464,10 @@ module Bootstrap.NativeCrate
   -- Package tooling authenticates the producer contract and machine object
   -- before this call. Only the checked interface is required for an accepted
   -- native provider. MissingBodies explicitly requests a lazy checked fallback.
-  emitProgramFromInterfaces :: (Contract -> Either String ()) -> [] ((,,) String String ([] String)) ->
+  emitProgramFromInterfaces :: Map String Unfolding -> (Contract -> Either String ()) -> [] ((,,) String String ([] String)) ->
     [] A.CrateInterface -> [] A.CrateObject -> String ->
     Either String (Either ([] ((,) String String)) ((,) ([] String) ([] ((,,) String String String))));
-  emitProgramFromInterfaces verify requests headers objects root = do {
+  emitProgramFromInterfaces templates verify requests headers objects root = do {
     context <- prepareContext headers objects root;
     case context of { A.EnvelopeKnownObjects ordered byName objectMap _ _ -> do {
       let { closure = S.fromList compareString (map A.crateId ordered);
@@ -352,7 +487,7 @@ module Bootstrap.NativeCrate
             eligible = admittedContracts choices;
             rejections = rejectionReasons choices };
       index <- A.openIndex ordered actual;
-      selectProgram (emitMixed context index root) objectMap eligible rejections (reportOwners owners root ordered)
+      selectProgram (emitMixed templates context index root) objectMap eligible rejections (reportOwners owners root ordered)
     } }
   }
 }
