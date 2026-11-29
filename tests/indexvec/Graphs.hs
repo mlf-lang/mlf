@@ -76,6 +76,7 @@ import qualified OptimizationFrontend
 import qualified OptimizationInference
 import qualified OptimizationLLVM
 import qualified OptimizationMetadata
+import qualified FingerprintPageChecks
 
 check label expected actual =
   unless (expected == actual) (error (label ++ ": expected " ++ show expected ++ ", got " ++ show actual))
@@ -4366,6 +4367,7 @@ main = do
   OptimizationInference.run
   OptimizationLLVM.run
   OptimizationMetadata.run
+  FingerprintPageChecks.run
   manualSurvivorDemand
   reviewBoundaryChecks
   permissionMemoPages
