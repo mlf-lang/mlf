@@ -1,5 +1,0 @@
-module RegexMain where
-import Bootstrap.Types
-import qualified Tests.Regex as Regex
-main : IO ()
-main = Regex.main
