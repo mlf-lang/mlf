@@ -746,18 +746,63 @@ module Bootstrap.LLVM.Codegen where {
     transpose = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> point rest to from) m targets)
       IM.empty edges;
     cycles = workerComponents edges transpose;
-    width key = IM.findWithDefault 0 key widths;
-    equivalent from to = width from == width to ||
-      IM.findWithDefault from from cycles == IM.findWithDefault to to cycles;
-    connect m from to = if equivalent from to then point (point m from to) to from else m;
-    joined = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> connect rest from to) m targets) IM.empty edges;
-    groups = workerComponents joined joined;
-    group key = IM.findWithDefault key key groups;
-    maxima = IM.foldlWithKey (\m key n -> IM.insertWith L.max (group key) n m) IM.empty widths;
-    reserve m name f = let { key = canonical name; n = logical f;
-      desired = IM.findWithDefault n (group key) maxima } in
-      if desired == n then m else IM.insert (O.nameId name) (desired - n) m
-  } in M.foldlWithKeyStrict reserve IM.empty functionsHere;
+    joined = joinWorkerEdges widths cycles (IM.toList edges) IM.empty;
+    raised = workerComponentWidths widths joined
+  } in publishWorkerWidths aliases widths raised (M.toList functionsHere) IM.empty;
+  -- Carry the finished SCC and width tables through the traversal. Looking
+  -- up a vertex must take only a lookup in each table.
+  joinWorkerEdges :: IntMap Int -> IntMap Int -> [] ((,) Int ([] Int)) ->
+    IntMap ([] Int) -> IntMap ([] Int);
+  joinWorkerEdges widths cycles rows joined = case rows of {
+    [] -> joined;
+    (:) ((,) from targets) rest -> let {
+      width = IM.findWithDefault 0 from widths;
+      component = IM.findWithDefault from from cycles;
+      add edges to = if from == to then edges else
+        if width == IM.findWithDefault 0 to widths ||
+           component == IM.findWithDefault to to cycles
+        then IM.insertWith L.append to [from] (IM.insertWith L.append from [to] edges)
+        else edges;
+      next = L.foldlStrict add joined targets
+    } in seq next (joinWorkerEdges widths cycles rest next)
+  };
+  -- Eligible edges are undirected. Visit each connected component once,
+  -- remembering only widths that exceed a member's own canonical width.
+  workerComponentWidths :: IntMap Int -> IntMap ([] Int) -> IntMap Int;
+  workerComponentWidths widths edges = let {
+    gather pending seen members largest = case pending of {
+      [] -> (,,) seen members largest;
+      (:) key rest -> if IS.member key seen then gather rest seen members largest
+        else let {
+          width = IM.findWithDefault 0 key widths;
+          next = IS.insert key seen;
+          size = L.max largest width
+        } in seq next (seq size (gather (L.append (IM.findWithDefault [] key edges) rest)
+          next ((:) ((,) key width) members) size))
+    };
+    components pending seen raised = case pending of {
+      [] -> raised;
+      (:) key rest -> if IS.member key seen then components rest seen raised else
+        case gather [key] seen [] 0 of {
+          (,,) next members largest -> let {
+            record result ((,) member width) = if width == largest then result
+              else IM.insert member largest result;
+            result = L.foldlStrict record raised members
+          } in seq result (components rest next result)
+        }
+    }
+  } in components (IM.keys edges) IS.empty IM.empty;
+  publishWorkerWidths :: Map XName XName -> IntMap Int -> IntMap Int ->
+    [] ((,) XName A.WorkerFunction) -> IntMap Int -> IntMap Int;
+  publishWorkerWidths aliases widths raised pending sizes = case pending of {
+    [] -> sizes;
+    (:) ((,) name f) rest -> let {
+      key = O.nameId (M.findWithDefault O.compareName name name aliases);
+      logical = L.length (A.captures f) + L.length (A.parameters f);
+      desired = IM.findWithDefault (IM.findWithDefault logical key widths) key raised;
+      next = if desired == logical then sizes else IM.insert (O.nameId name) (desired - logical) sizes
+    } in seq next (publishWorkerWidths aliases widths raised rest next)
+  };
   padWorker :: Output -> XName -> [] String -> [] String;
   padWorker state name values = let { extra = workerPadding state (O.nameId name) } in
     if extra == 0 then values else L.append values (L.replicate extra "ptr null");

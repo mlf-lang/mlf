@@ -22,6 +22,7 @@ FIXTURE = ROOT / 'tools/shared/fixtures/native/CallbackSharingAudit.hs'
 CHECKS = [
     'raw worker aliases retain logical widths',
     'mixed tail cycle preserves its equal-arity incoming edge',
+    'mixed-arity rings propagate their maximum width and preserve isolates',
     'one-way unequal tail edge retains ordinary ABI',
     'lexically live stack slot blocks a new tail transfer',
     'capture alpha equivalence',

@@ -1,0 +1,277 @@
+{
+  "parent": "547a844a8ab1aa4b859d2ab4c5e476cc596f29ab",
+  "implementation": "Compute maximum argument and capture width once per connected eligible worker component.",
+  "benchmark": "Worker-padding analysis in the ordinary generated compiler. All elapsed times are seconds.",
+  "production_build": {
+    "modules": 108,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "8c6d348e676f7ef80125f4620cdb53fb6306386d0a6be1faa4c7d4d710f7976b",
+        "seconds": 135.949239287,
+        "program": "ec1807e5de01eb7bdc48389ad2d0309d2ee84eee74b984779c9fff945c900750",
+        "fresh": 6996
+      },
+      "ghc-native": {
+        "receipt": "df13029df45fdc55330424b9b03e5111ed929274cdcde5b170cde051631730df",
+        "seconds": 118.84948971,
+        "program": "7cbdaff9ece570db4c4e06c19fe7c6279b685f9dd024d11840e4143cf90be99a"
+      }
+    },
+    "source_sha256": "a85e9b5d0e267e1282f04e8b843ab0c79f4eebef02190c96f06ea07635ce012e",
+    "fresh_groups": 6996,
+    "reused_groups": 0,
+    "native_command_pairs": 12,
+    "semantic_oracle_sha256": "ff06a665967a2cd28b611ab2fa670c63e3ae8da9f05ad1f86d3b182b72f858e7"
+  },
+  "interfaces": {
+    "previous_value_types": 7393,
+    "previous_data_declarations": 566,
+    "added_helpers": [
+      "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_22z3azBootstrapz2ezLLVMz2ezCodegen15z3azjoinWorkerEdges5z3azvalue0z3az",
+      "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_22z3azBootstrapz2ezLLVMz2ezCodegen19z3azpublishWorkerWidths5z3azvalue0z3az",
+      "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_22z3azBootstrapz2ezLLVMz2ezCodegen21z3azworkerComponentWidths5z3azvalue0z3az"
+    ],
+    "receipt_sha256": "c7610695233b89e430098ffd6048fb8384a765e77be9a4fe3b2cc1eebf5ab2b1"
+  },
+  "tests": {
+    "registered_callbacks": 40,
+    "registered_callback_receipt": "6b9bb374706ce86e35afdc84aa84db90c16d35970891b354c535bbfdf9e6e2b5",
+    "ordinary_tail_cases": 66,
+    "gc_cases": 2,
+    "nonreturning_cases": 2,
+    "ordinary_tail_receipt": "92f988bf03762e6514149e8ad6a5195a8bad2addba76b9f493fb0e5eab1ad800",
+    "independent_oracle": {
+      "label": "independent",
+      "source": "4f9be9c4f6807dede0684ea157b531ad35e91c60b076e627286df52885b262bb",
+      "binary": "302dc6195667cec0731ff0f03fd1b685ea86d270edc028a68b0f27232f8ee849",
+      "stdout": "8f383ee40f04e112853aa1e8787aa5d373ee7d92c89747fc90d2a56c39efbb4f",
+      "summary": "16384 exhaustive three-worker cases, empty, duplicate and 256-worker cycle passed"
+    }
+  },
+  "native_component": {
+    "source": "Frozen compiler QueryGraph executable interface",
+    "order": "BAAB; A parent, B candidate",
+    "stack_mib": 128,
+    "address_space_gib": 6,
+    "tested_parent_sha": "547a844a8ab1aa4b859d2ab4c5e476cc596f29ab",
+    "matched_release": {
+      "fixture": "de71b87bf5c6b6f9f7b03e64d95acbbc90b435d5d824bf1d06d12058dfc590a6",
+      "legs": [
+        {
+          "side": "B",
+          "binary": "ec1807e5de01eb7bdc48389ad2d0309d2ee84eee74b984779c9fff945c900750",
+          "producer_receipt": "8c6d348e676f7ef80125f4620cdb53fb6306386d0a6be1faa4c7d4d710f7976b",
+          "wall": 71.28892115400049,
+          "cpu": 71.28784800000001,
+          "peak_rss_bytes": 1175584768,
+          "llvm": "a6d03034b75ebf9abb4abac53f66d150f276766fc70b9685e7f5c95caf43125a",
+          "bytes": 4474835
+        },
+        {
+          "side": "A",
+          "binary": "ca6dcfd6397d04b801730df0f0ec726daa9587f5ffbdd4f7877f844c3e29cd5d",
+          "producer_receipt": "c0915be1e9b043d9c8ba984ad1156a373e2c032b4ab7e001b1a072b9b23aaa21",
+          "wall": 168.26575415699972,
+          "cpu": 168.01490099999998,
+          "peak_rss_bytes": 1187094528,
+          "llvm": "a6d03034b75ebf9abb4abac53f66d150f276766fc70b9685e7f5c95caf43125a",
+          "bytes": 4474835
+        },
+        {
+          "side": "A",
+          "binary": "ca6dcfd6397d04b801730df0f0ec726daa9587f5ffbdd4f7877f844c3e29cd5d",
+          "producer_receipt": "c0915be1e9b043d9c8ba984ad1156a373e2c032b4ab7e001b1a072b9b23aaa21",
+          "wall": 170.81951400099933,
+          "cpu": 170.780023,
+          "peak_rss_bytes": 1168347136,
+          "llvm": "a6d03034b75ebf9abb4abac53f66d150f276766fc70b9685e7f5c95caf43125a",
+          "bytes": 4474835
+        },
+        {
+          "side": "B",
+          "binary": "ec1807e5de01eb7bdc48389ad2d0309d2ee84eee74b984779c9fff945c900750",
+          "producer_receipt": "8c6d348e676f7ef80125f4620cdb53fb6306386d0a6be1faa4c7d4d710f7976b",
+          "wall": 82.78175078999993,
+          "cpu": 82.73043100000001,
+          "peak_rss_bytes": 1184800768,
+          "llvm": "a6d03034b75ebf9abb4abac53f66d150f276766fc70b9685e7f5c95caf43125a",
+          "bytes": 4474835
+        }
+      ],
+      "ratios": {
+        "wall": 0.4531184183176211,
+        "cpu": 0.4533649711664038,
+        "peak_rss_bytes": 1.0021230187346388
+      }
+    },
+    "initial_6a4f_screen": {
+      "fixture": "de71b87bf5c6b6f9f7b03e64d95acbbc90b435d5d824bf1d06d12058dfc590a6",
+      "legs": [
+        {
+          "side": "B",
+          "binary": "12d83b7ada72cf58f54a394e28bd3891b31162dc28e1cf33ce73f35ebf4d28cc",
+          "llvm": "a7e1d60736e2a1f6b5c4caf154a10e7aa7a92c6448bc7903c2fcd4669fa552da",
+          "wall": 81.37469734899969,
+          "cpu": 81.369909,
+          "peak_rss_bytes": 1168461824,
+          "bytes": 4469443
+        },
+        {
+          "side": "A",
+          "binary": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+          "llvm": "a7e1d60736e2a1f6b5c4caf154a10e7aa7a92c6448bc7903c2fcd4669fa552da",
+          "wall": 182.30259628299973,
+          "cpu": 182.271295,
+          "peak_rss_bytes": 1185370112,
+          "bytes": 4469443
+        },
+        {
+          "side": "A",
+          "binary": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+          "llvm": "a7e1d60736e2a1f6b5c4caf154a10e7aa7a92c6448bc7903c2fcd4669fa552da",
+          "wall": 177.4775448399996,
+          "cpu": 177.469741,
+          "peak_rss_bytes": 1193410560,
+          "bytes": 4469443
+        },
+        {
+          "side": "B",
+          "binary": "12d83b7ada72cf58f54a394e28bd3891b31162dc28e1cf33ce73f35ebf4d28cc",
+          "llvm": "a7e1d60736e2a1f6b5c4caf154a10e7aa7a92c6448bc7903c2fcd4669fa552da",
+          "wall": 71.65844964200005,
+          "cpu": 71.60462199999999,
+          "peak_rss_bytes": 1184231424,
+          "bytes": 4469443
+        }
+      ],
+      "ratios": {
+        "wall": 0.42453183617429,
+        "cpu": 0.42440563937982007,
+        "peak_rss_bytes": 0.9890167111257294
+      }
+    },
+    "counter_before": {
+      "receipt": "e87e2e1dffd51fe682fd4a9f13cd33c5610b228e929cb3be6901633af5859883",
+      "instrumented_binary": "0ed7cb3dfac1dd79e938e65cbd4df7ad0edb9023ec270dba5bab2ab013f65592",
+      "counts": [
+        {
+          "workload": "tail",
+          "calls": 7,
+          "llvm": "0d33582eda8edfbc56ff1370a75a689f55f0aad2e972f71d9a7b6bb53258dcff",
+          "bytes": 16945
+        },
+        {
+          "workload": "index",
+          "calls": 98605,
+          "llvm": "a7e1d60736e2a1f6b5c4caf154a10e7aa7a92c6448bc7903c2fcd4669fa552da",
+          "bytes": 4469443
+        }
+      ]
+    },
+    "counter_after": {
+      "receipt": "e5a04d6aadba5061fac6d760015b9e316fb33d71327a1e692f1b96edfffdd790",
+      "instrumented_binary": "7ed52dc226dddf625d3b581adab2eec28382551d9f0737cdbfcb59c7493c4d5e",
+      "counts": [
+        {
+          "workload": "tail",
+          "calls": 1,
+          "llvm": "0d33582eda8edfbc56ff1370a75a689f55f0aad2e972f71d9a7b6bb53258dcff",
+          "bytes": 16945
+        },
+        {
+          "workload": "index",
+          "calls": 1,
+          "llvm": "a7e1d60736e2a1f6b5c4caf154a10e7aa7a92c6448bc7903c2fcd4669fa552da",
+          "bytes": 4469443
+        }
+      ]
+    },
+    "counter_note": "The first counter records entries to the original whole-graph component calculation. The second records completion of the directed DFS that constructs the SCC table. Timings use uninstrumented compilers."
+  },
+  "full_checked_to_executable": {
+    "base": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+    "modules": 103,
+    "producer": "12d83b7ada72cf58f54a394e28bd3891b31162dc28e1cf33ce73f35ebf4d28cc",
+    "interface": "3b78abe227744c6bf841b5975c9af66e5ed6872f385d675241dc65b60326d1f9",
+    "cpu": 6,
+    "stack_bytes": 134217728,
+    "address_space_bytes": 12884901888,
+    "llvm": "69dd3fa598ce3f7fc57cf6b8bced5d4d8f196f2be2a89a3fe13874d5b19b31c2",
+    "llvm_bytes": 78740562,
+    "program": "0f96e4b6dba04de381dc35de1cca1b54480853563f4e59d03ab496e76540544f",
+    "llvm_matches_reference": true,
+    "program_matches_reference": true,
+    "native_command_pairs": 12,
+    "oracle_sha256": "ff9e637b957e850f02e648b779630a9254ee668e24621a4b3c386e1d14d3bd79",
+    "stages": [
+      {
+        "stage": "llvm",
+        "wall": 273.6528375979997,
+        "cpu": 273.645132,
+        "peak_rss_bytes": 8666066944,
+        "exit": 0
+      },
+      {
+        "stage": "llvm-to-object",
+        "wall": 34.26773110399972,
+        "cpu": 33.092113999999995,
+        "peak_rss_bytes": 1057968128,
+        "exit": 0
+      },
+      {
+        "stage": "native-link",
+        "wall": 0.2145318610000686,
+        "cpu": 0.079332,
+        "peak_rss_bytes": 71827456,
+        "exit": 0
+      },
+      {
+        "stage": "oracle",
+        "wall": 2.599810382999749,
+        "cpu": 2.274666,
+        "peak_rss_bytes": 598474752,
+        "exit": 0
+      }
+    ],
+    "stopped_old_baseline_cpu_seconds": 2212.18,
+    "stopped_old_baseline_llvm_bytes": 0,
+    "boundary": "Starts from the already checked 103-module root. The profiled parent was stopped before emitting LLVM."
+  },
+  "combined_native_cold_103": {
+    "producer": "8954f1e3aa30ecb2b582f3f9b5884297074456873fcc2f797d202a60bd645a07",
+    "frozen": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "wall_seconds": 677.0522194560008,
+    "cpu": 6,
+    "stack_bytes": 134217728,
+    "address_space_bytes": 12884901888,
+    "fresh": 6585,
+    "reused": 0,
+    "llvm": "4ca38720f9a13d1109e1be224be19a2a16d879ab9be9c12abd5e2758c8be6fae",
+    "program": "edc9a8d31be7d54e40b8a0af653266841bdbd82734b8e4761eace5513d78680b",
+    "oracle": "b2ab8e476e1056a40383bb39be5eb8580f8d83a2e4b5c5747b1b3f0c35af54a6",
+    "stages": [
+      {
+        "name": "source-to-llvm",
+        "wall_seconds": 642.096002246,
+        "user_seconds": 627.015812,
+        "system_seconds": 14.822049,
+        "max_individual_process_rss_bytes": 8505839616
+      },
+      {
+        "name": "llvm-to-object",
+        "wall_seconds": 34.649824863,
+        "user_seconds": 34.316901,
+        "system_seconds": 0.33200799999999997,
+        "max_individual_process_rss_bytes": 1059864576
+      },
+      {
+        "name": "native-link",
+        "wall_seconds": 0.282129649,
+        "user_seconds": 0.054262,
+        "system_seconds": 0.05296,
+        "max_individual_process_rss_bytes": 71827456
+      }
+    ],
+    "scope": "Combined source-qualified candidate, cold source to linked native compiler."
+  }
+}

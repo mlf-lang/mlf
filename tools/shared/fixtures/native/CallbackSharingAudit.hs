@@ -61,6 +61,18 @@ main = do
    T.Left _ -> False)
  check "mixed tail cycle preserves its equal-arity incoming edge"
    (map (B.workerPadding planned . O.nameId) [f,g,h] == [1,0,1])
+ let ring = map n [1000..1255]
+     widths = take (length ring) (cycle [1,2,3,4])
+     ringRows = zip3 ring widths (drop 1 ring ++ take 1 ring)
+     mkRing width next = mk (take width [x,y,a,b])
+       (foldl app (var next) (replicate (width `mod` 4 + 1) (T.XEInt 0)))
+     isolated = n 1500
+     ringState = B.withFunctions (M.fromList O.compareName
+       ((isolated, mk [x] (var x)) : [(name,mkRing width next) | (name,width,next) <- ringRows])) state
+     sizing = B.withWorkerPadding (C.workerTailPadding ringState M.empty) ringState
+ check "mixed-arity rings propagate their maximum width and preserve isolates"
+   (map (B.workerPadding sizing . O.nameId) ring == map (fromIntegral . (4-)) widths &&
+    B.workerPadding sizing (O.nameId isolated) == 0)
  check "one-way unequal tail edge retains ordinary ABI"
    (all ((== 0) . B.workerPadding (B.withWorkerPadding (C.workerTailPadding onlyOneWay M.empty) onlyOneWay) . O.nameId) [f,g])
  check "lexically live stack slot blocks a new tail transfer"
@@ -128,4 +140,4 @@ main = do
    (not (C.hasBranchTailTransfer (B.withNumericKernels (Set.singleton f) ordinary) g 1 branches ||
          C.hasBranchTailTransfer ordinary g 1 (use f)))
  if selected == Nothing then pure () else fail "unknown callback-sharing case"
- putStrLn "Independent callback sharing audit: 39 checks passed"
+ putStrLn "Independent callback sharing audit: 40 checks passed"
