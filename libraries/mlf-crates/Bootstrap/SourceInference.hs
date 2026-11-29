@@ -661,6 +661,7 @@ module Bootstrap.SourceInference where {
     GeometryRoots ([] ((,,) Int Bool ([] Wire.Value))) |
     GeometryTerm Int XTerm GeometryFrame | GeometryProof Int Bool XComputation GeometryFrame |
     GeometryAfterHead Int XTerm XTerm Int Int GeometryFrame;
+  data GeometryStep = GeometryNext GeometryFrame Int Int Bool | GeometryDone Bool;
   finalGeometryUsing spines stored chargeText maxDepth roots =
     finalGeometryWalk spines stored chargeText maxDepth (GeometryRoots roots);
   -- A positive height also proves that this entire bounded, already-visited
@@ -706,7 +707,15 @@ module Bootstrap.SourceInference where {
   -- each occurrence exactly as before.
   finalGeometryWalk = finalGeometryWalkUsing False;
   finalGeometryWalkUsing repeatHeads spines stored chargeText maxDepth = let {
-    resume pending nodes work nested = case pending of {
+    -- Return from the visitor before entering the next saved frame. Native
+    -- workers for visiting fields and resuming siblings have different arities.
+    walk pending nodes work nested = case advance pending nodes work nested of {
+      Nothing -> Nothing;
+      Just (GeometryDone result) -> Just result;
+      Just (GeometryNext following n w changed) -> walk following n w changed
+    };
+    resume following n w changed = Just (GeometryNext following n w changed);
+    advance pending nodes work nested = case pending of {
       GeometrySiblings depth parentThen fields rest -> visit depth parentThen fields rest nodes work nested;
       GeometryRoots roots -> start roots nodes work nested;
       GeometryTerm depth term rest -> visitTerm depth term rest nodes work nested;
@@ -731,7 +740,7 @@ module Bootstrap.SourceInference where {
         }
     };
     start roots nodes work nested = case roots of {
-      [] -> Just nested;
+      [] -> Just (GeometryDone nested);
       (:) ((,,) depth parentThen fields) rest -> visit depth parentThen fields (GeometryRoots rest) nodes work nested
     };
     -- This cursor receives the immutable checked term. Off the supported
@@ -818,7 +827,7 @@ module Bootstrap.SourceInference where {
         _ -> visit depth parentThen more rest left next nested
       }
     }
-  } in resume;
+  } in walk;
   -- On the certified small domain the only rewriting operation is still the
   -- same depth-aware XThen forest. Atom heights and child identities are local
   -- to each computation; header, datatype and unrelated term nodes cannot
