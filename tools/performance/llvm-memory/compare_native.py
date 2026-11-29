@@ -55,6 +55,15 @@ def check_pins(pins):
         require(sha(path) == digest, f'frozen input changed: {path}')
 
 
+def oracle_setup_inputs(path, frozen, compiler_setup):
+    target = load(path)
+    require(target['complete'] and Path(target['source']).resolve() == frozen,
+            'oracle setup must be prepared from the frozen target checkout')
+    require(Path(target['clang']).resolve() == Path(compiler_setup['clang']).resolve(),
+            'oracle and compiler setup must use the same Clang')
+    return [path, Path(target['runtime'])]
+
+
 def compare(args):
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -78,12 +87,17 @@ def compare(args):
               *(Path(setup['builtin'] + suffix) for suffix in ('.mlfci', '.mlfco')),
               *(path for path in args.setup.parent.rglob('*') if path.is_file())]
     drivers = [qualifier, worker, oracle, Path(__file__)]
+    oracle_setup = args.oracle_setup or args.setup
+    require(args.oracle_setup is None or args.fused_plan,
+            'an explicit target oracle setup requires a frozen multi-crate plan')
     if args.fused_plan:
         require(hasattr(os, 'sched_getaffinity'), 'fused comparisons require Linux CPU affinity')
         require(setup['endpoint'] == 'crate-plan-v1', 'prepare fixed dependencies for crate-plan-v1')
         require(args.reference_prefix is None, 'a staged raw reference does not match multiple package crates')
         entry = next(row for row in workload['modules'] if row['module'] == workload['entry'])
         frozen = Path(entry['source']).resolve().parents[3]
+        if args.oracle_setup:
+            inputs.extend(oracle_setup_inputs(oracle_setup, frozen, setup))
         _, manifests = fused_plan.partition(frozen, workload)
         drivers.append(qualifier.with_name('fused_plan.py'))
         inputs.extend([*manifests, drivers[-1], frozen/'shared-sources.json', frozen/'host/ghc/app/emlf/Main.hs',
@@ -111,6 +125,8 @@ def compare(args):
     if args.fused_plan:
         plan.update(endpoint='crate-plan-v1', cpu=min(os.sched_getaffinity(0)),
                     platform=platform.platform(), machine=platform.machine(), host=platform.node())
+    if args.oracle_setup:
+        plan['oracle_setup'] = str(oracle_setup.resolve())
     save(out / 'plan.json', plan)
     receipt = out / 'receipt.json'
     record = {'complete': False, 'plan_sha256': sha(out / 'plan.json'), 'runs': [], 'oracles': []}
@@ -180,7 +196,7 @@ def compare(args):
         programs = {lane: out / f'{row["position"]}-{lane}' / 'program' for lane, row in runs.items()}
         oracle_out = out / f'oracle-{pair_number}'
         result = subprocess.run([sys.executable, '-B', oracle, '--mlf', programs['mlf-native'],
-                                 '--ghc', programs['ghc-native'], '--setup', args.setup.resolve(),
+                                 '--ghc', programs['ghc-native'], '--setup', oracle_setup.resolve(),
                                  '--output', oracle_out], cwd=ROOT)
         oracle_receipt = oracle_out / 'receipt.json'
         record['oracles'].append({'exit_code': result.returncode, 'receipt': str(oracle_receipt)})
@@ -208,6 +224,8 @@ def main():
                         help='independent checked artifacts and group inventory for the exact workload')
     parser.add_argument('--fused-plan', action='store_true',
                         help='Compare the multi-crate fused plan and GHC, each on the same single Linux CPU.')
+    parser.add_argument('--oracle-setup', type=Path,
+                        help='Setup from the frozen target checkout for programs built by the generated compilers.')
     parser.add_argument('--wall-seconds', type=int, default=DEFAULT_WALL_SECONDS,
                         help='Wall-time limit per endpoint (default: %(default)s seconds).')
     args = parser.parse_args()
