@@ -72,6 +72,7 @@ import qualified Package.Json as J
 import qualified Package.Manifest as P
 import qualified Package.Scheduler as Jobs
 import qualified OptimizationCrates
+import qualified IdentityBoundChecks
 import qualified OptimizationFrontend
 import qualified OptimizationInference
 import qualified OptimizationLLVM
@@ -4363,6 +4364,7 @@ manualSurvivorDemand = do
 
 main = do
   OptimizationCrates.run
+  IdentityBoundChecks.run
   OptimizationFrontend.run
   OptimizationInference.run
   OptimizationLLVM.run

@@ -1450,7 +1450,14 @@ module Bootstrap.Separate where {
     };
   -- Checking an identity bound needs only a maximum. Use the same visit
   -- order and binder, pattern, type and computation coverage as relocation.
-  maximumTermIdentity lower term = foldTermIdentities (\identity previous -> max previous identity) term lower;
+  -- The maximum used the previous bound as the left operand. Discover all
+  -- identity slots before forcing the lower bound, then visit the slots
+  -- from innermost to outermost, as in the original nested comparisons.
+  maximumTermIdentity lower term =
+    foldlStrict max lower (reverse (foldTermIdentities (:) term []));
+  -- This scan compares the current identity first. Keep the slots in their
+  -- original outer-to-inner order so a partial term fails at the same slot.
+  minimumTermIdentity term = foldlStrict min 0 (foldTermIdentities (:) term []);
   freshObject serial term =
     let {
       ids = IS.toList (termIdentities term IS.empty)

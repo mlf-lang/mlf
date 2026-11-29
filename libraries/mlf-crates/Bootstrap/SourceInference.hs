@@ -2178,8 +2178,7 @@ module Bootstrap.SourceInference where {
           if Type.alphaEq bound (XBotKind (KArrow Star Star)) &&
             checkedDictionarySpine sameParameter (sharedMonadResult variable) labels arrows body
           then Right object else do {
-            let { minId identity current = if identity < current then identity else current;
-              start = advanceIdentity (Separate.foldTermIdentities minId rhs 0) (-1) };
+            let { start = advanceIdentity (Separate.minimumTermIdentity rhs) (-1) };
             (,) scheme replacement <- restoreDictionaryArrows variable bound start labels arrows body;
             checked <- Open.check (Open.context object) (Open.parameters object)
               (XLet binder replacement (XConstructor "()" []));
