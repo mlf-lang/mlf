@@ -493,8 +493,16 @@ module Bootstrap.LLVM.Codegen where {
       name <- fresh "@mlf.code.";
       definition name (args2 "ptr %env" "ptr %arg")
         (do {
-           scope <- readCallbackEnvironment (L.not private) captures;
-           if private then clearPrivateSlots (L.length captures) else cgPure ();
+           -- A single-entry callback can receive its one capture directly.
+           -- The runtime releases the thunk payload before entering its code.
+           scope <- case (,,) private captures argument of {
+             (,,) True [only] Nothing -> cgPure (M.insert O.compareName only (CGBinding "%env" False) M.empty);
+             _ -> do {
+               incoming <- readCallbackEnvironment (L.not private) captures;
+               if private then clearPrivateSlots (L.length captures) else cgPure ();
+               cgPure incoming
+             }
+           };
            let {
              local =
                case argument of {
@@ -1473,13 +1481,14 @@ module Bootstrap.LLVM.Codegen where {
       if needsFrame then do {
         env <- environment scope captures;
         call "@mlf_thunk" (args2 (pointer code) (pointer env))
-      } else
-      if L.null captures
-      then do {
-             env <- environment scope captures;
-             call "@mlf_thunk" (args2 (pointer code) (pointer env))
-           }
-      else let {
+      } else case captures of {
+        [] -> call "@mlf_thunk" (args2 (pointer code) (pointer "null"));
+        [only] -> do {
+          binding <- lookupName scope only;
+          value <- bindingOperand binding;
+          call "@mlf_thunk" (args2 (pointer code) (pointer value))
+        };
+        _ -> let {
         width = L.length captures;
         local name = case M.lookup O.compareName name scope of {
           Just (CGSlot _ _) -> Nothing;
@@ -1501,7 +1510,7 @@ module Bootstrap.LLVM.Codegen where {
           cgPure value
         }
       }
-      }
+      } }
     };
   -- Computing these operations cannot fail on checked, already evaluated
   -- operands. In particular, neither indexing nor division is admitted here.

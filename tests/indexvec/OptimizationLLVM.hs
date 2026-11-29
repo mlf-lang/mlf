@@ -2,9 +2,10 @@
 module OptimizationLLVM (run, main) where
 
 import Control.Monad (forM_, unless)
-import Data.List (find)
+import Data.List (find, isInfixOf)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
+import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.Map as M
@@ -309,8 +310,33 @@ demandFixedChecks = do
     check "demand worklist preserves each worker's ordered prefix, hints, completeness and strict set"
       (Map.toList (Map.map facts expected)) [(O.nameId k, facts f) | (k,f) <- result]
 
+-- The raw argument is a value only for the single-entry, one-capture case.
+-- Repeated occurrences use one capture. A second capture and a re-enterable
+-- callback still need their normal environments.
+privateCaptureChecks :: IO ()
+privateCaptureChecks = do
+  let boxed t = T.XEApp (T.XEConstructor "Box") t
+      multiply a b = prim T.PMulInt [a,b]
+      ir term = case Codegen.generate (M.fromList H.v_compareString [("Box",(17,1))]) term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      one = T.XEAbs (name 1) (boxed (multiply (var 1) (var 1)))
+      two = T.XEAbs (name 1) (T.XEAbs (name 2) (boxed (multiply (var 1) (var 2))))
+      reusable = T.XEAbs (name 1) (T.XEAbs (name 2) (multiply (var 1) (var 2)))
+      direct line = "call ptr @mlf_thunk(ptr @mlf.code." `isInfixOf` line &&
+                    ", ptr %" `isInfixOf` line
+  a <- ir one
+  b <- ir two
+  c <- ir reusable
+  check "one private capture can be the callback argument" True (any direct (lines a))
+  check "two private captures use separate slots" True
+    ("call ptr @mlf.allocate.thunk.fill.2(ptr @mlf.code." `isInfixOf` b)
+  check "reusable function reads a capture slot" True
+    ("getelementptr i8, ptr %env, i64 8" `isInfixOf` c)
+  check "reusable function does not use the private thunk convention" False (any direct (lines c))
+
 run :: IO ()
-run = mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
