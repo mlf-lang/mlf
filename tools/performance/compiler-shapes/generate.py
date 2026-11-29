@@ -375,6 +375,37 @@ build input = case input of {{ {pattern} -> Pair {fork(10, 2, 0)} {fork(20, 2, 3
 sumPair pair = case pair of {{ Pair l r -> case l of {{ Payload a -> case r of {{ Payload b -> addInt a b }} }} }};
 '''
         expression = f'sumPair (build ({values}))'
+    elif family == 'overlapping_callback_captures':
+        fields = [f'f{i}' for i in range(max(0, 2 * n - 1))]
+        prefix = fields[:n]
+        suffix = fields[-n:] if n else []
+
+        def child(argument, captures):
+            total = balanced([argument, 'arg', *captures], lambda a, b: f'(addInt {a} {b})')
+            return f'(\\{argument} -> {total})'
+
+        first = f'Pair {child("p", prefix)} {child("q", suffix)}'
+        other = f'Pair {child("p", suffix)} {child("q", prefix)}'
+        if fields:
+            other = f'seq {fields[n // 2]} ({other})'
+        selection = fields[0] if fields else '0'
+        shape = ' '.join(['Fields', *['Int'] * len(fields)])
+        pattern = ' '.join(['Fields', *fields])
+        values = ' '.join(['Fields', *[f'(addInt (mulInt i {j + 1}) {j})' for j in range(len(fields))]])
+        declarations = f"""data Fields = {shape};
+data Fun = Fun (Int -> Pair); data Pair = Pair (Int -> Int) (Int -> Int);
+choose :: (Int -> Pair) -> (Int -> Pair) -> Int -> (Int -> Pair);
+choose yes no flag = if ltInt flag 1 then yes else if ltInt flag 3 then no else choose no yes (subInt flag 3);
+make :: Fields -> Fun;
+make input = case input of {{ {pattern} -> Fun (choose (\\arg -> {first}) (\\arg -> {other}) (remInt {selection} 5)) }};
+use :: Fun -> Int -> Int;
+use saved v = case saved of {{ Fun outer -> case outer v of {{ Pair left right -> addInt (left 3) (right 7) }} }};
+roll :: Int -> Int -> Int;
+roll i acc = if ltInt i 1 then acc else let {{
+  item = make ({values}); value = addInt (use item i) (use item (addInt i 1)); next = addInt acc value
+}} in seq next (roll (subInt i 1) next);
+"""
+        expression = 'roll (andInt x 15) 0'
     elif family == 'wide_private_and_shared_captures':
         names = [f'a{i}' for i in range(n)]
         fields = ' '.join(['Fields', *['Int'] * n])
@@ -1358,6 +1389,9 @@ def expected(family, n, x):
     if family == 'nested_thunk_frames':
         # The left tree takes its first arm twice, the right its second twice.
         return (n*(n+1)*x + 2*n*(n-1)*(n+1)//3 + 36 + 2**63) % 2**64 - 2**63
+    if family == 'overlapping_callback_captures':
+        rounds = x & 15
+        return (4 * n * n + 4) * rounds * (rounds + 1) // 2 + (4 * n * (n - 1) + 22) * rounds
     if family == 'wide_private_and_shared_captures':
         return 4 * (n * x + n * (n - 1) // 2) + 3
     if family == 'captured_thunk_fanout':

@@ -1178,6 +1178,22 @@ class ScheduleTests(unittest.TestCase):
                 self.assertEqual(generate.expected(family, width, value),
                                  (weighted + 10 + 1 + 1) + (weighted + 20 + 2 + 2))
 
+    def test_overlapping_callback_captures(self):
+        family = 'overlapping_callback_captures'
+        for width in (0, 1, 7, 8, 15, 16, 32):
+            source = generate.program(family, width)
+            self.assertIn('addInt (left 3) (right 7)', source)
+            if width:
+                self.assertIn(f'seq f{width // 2}', source)
+            for argument in (-1, 0, 7, 18):
+                total = 0
+                for step in range(1, (argument & 15) + 1):
+                    row = [step * (j + 1) + j for j in range(max(0, 2 * width - 1))]
+                    head = sum(row[:width])
+                    tail = sum(row[-width:]) if width else 0
+                    total += sum(v + 3 + head + v + 7 + tail for v in (step, step + 1))
+                self.assertEqual(generate.expected(family, width, argument), total)
+
     def test_wide_private_and_shared_captures(self):
         family = 'wide_private_and_shared_captures'
         for width in (0, 1, 7, 8, 9, 64):
