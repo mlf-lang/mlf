@@ -156,7 +156,7 @@ module Bootstrap.Std where {
   all f xs =
     case xs of {
       [] -> True;
-      (:) x rest -> (f x && all f rest)
+      (:) x rest -> if f x then all f rest else False
     };
   find :: forall a. (a -> Bool) -> [] a -> Maybe a;
   find p xs =

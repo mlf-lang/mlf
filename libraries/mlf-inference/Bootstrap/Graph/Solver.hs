@@ -180,7 +180,7 @@ module Bootstrap.Graph.Solver where {
   ascendingAfter previous keys =
     case keys of {
       [] -> True;
-      (:) first rest -> ((previous < first) && ascendingAfter first rest)
+      (:) first rest -> if previous < first then ascendingAfter first rest else False
     };
   indexEntryAgrees :: Graph -> Bool -> (,) Int IntSet -> Bool;
   indexEntryAgrees current structural ((,) target sources) =
@@ -232,7 +232,7 @@ module Bootstrap.Graph.Solver where {
   ascendingNodesAfter previous entries =
     case entries of {
       [] -> True;
-      (:) ((,) n _) rest -> ((previous < n) && ascendingNodesAfter n rest)
+      (:) ((,) n _) rest -> if previous < n then ascendingNodesAfter n rest else False
     };
   indexCardinality :: IntMap IntSet -> Maybe Int;
   indexCardinality index =
