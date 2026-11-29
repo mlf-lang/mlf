@@ -326,16 +326,26 @@ module Bootstrap.SourceInference where {
       }
     }
   };
-  finalSyntaxVisit graph identity original rest values state =
-    let { schedule = \tag children -> do {
-      references <- finalSyntaxNode graph identity tag;
-      finalSyntaxRun graph (append children
-        ((:) (FinalClose identity original references (length children)) rest)) values state
-    } } in case original of {
+  -- A leaf still validates its paired node before it schedules the close.
+  -- Re-enter the traversal directly so a leaf does not retain a continuation
+  -- for every later task in the work list.
+  finalSyntaxLeaf graph identity original tag rest values state =
+    case finalSyntaxNode graph identity tag of {
+      Left problem -> Left problem;
+      Right references -> finalSyntaxRun graph
+        ((:) (FinalClose identity original references 0) rest) values state
+    };
+  finalSyntaxVisit graph identity original rest values state = case original of {
       FinalTerm term -> case term of {
-        XVarTerm _ -> schedule 70 [];
-        XProjection _ _ -> do { tag <- finalProjectionTag graph identity; schedule tag [] };
-        XInstantiationSpine _ _ -> do { tag <- finalInstantiationTag graph identity; schedule tag [] };
+        XVarTerm _ -> finalSyntaxLeaf graph identity original 70 rest values state;
+        XProjection _ _ -> case finalProjectionTag graph identity of {
+          Left problem -> Left problem;
+          Right tag -> finalSyntaxLeaf graph identity original tag rest values state
+        };
+        XInstantiationSpine _ _ -> case finalInstantiationTag graph identity of {
+          Left problem -> Left problem;
+          Right tag -> finalSyntaxLeaf graph identity original tag rest values state
+        };
         XAbs _ _ body -> finalSyntaxTermChild graph identity original 71 2 body rest values state;
         XApp a b -> finalSyntaxTermPair graph identity original 72 0 a 1 b rest values state;
         XTypeAbs _ _ body -> finalSyntaxTermChild graph identity original 73 2 body rest values state;
@@ -358,9 +368,9 @@ module Bootstrap.SourceInference where {
             _ -> Left "source finalization XLetRec arity mismatch"
           }
         };
-        XIntTerm _ -> schedule 77 []; XDoubleTerm _ -> schedule 78 [];
-        XBoolTerm _ -> schedule 79 []; XStringTerm _ -> schedule 80 [];
-        XPrimitive _ _ -> schedule 81 []; XConstructor _ _ -> schedule 82 [];
+        XIntTerm _ -> finalSyntaxLeaf graph identity original 77 rest values state; XDoubleTerm _ -> finalSyntaxLeaf graph identity original 78 rest values state;
+        XBoolTerm _ -> finalSyntaxLeaf graph identity original 79 rest values state; XStringTerm _ -> finalSyntaxLeaf graph identity original 80 rest values state;
+        XPrimitive _ _ -> finalSyntaxLeaf graph identity original 81 rest values state; XConstructor _ _ -> finalSyntaxLeaf graph identity original 82 rest values state;
         XCase body _ alternatives -> do {
           references <- finalSyntaxNode graph identity 83;
           case references of {
@@ -373,10 +383,10 @@ module Bootstrap.SourceInference where {
         XWithData _ body -> finalSyntaxTermChild graph identity original 84 1 body rest values state
       };
       FinalComputation computation -> case computation of {
-        XRefl -> schedule 50 []; XBottom _ -> schedule 51 []; XHyp _ -> schedule 52 [];
+        XRefl -> finalSyntaxLeaf graph identity original 50 rest values state; XBottom _ -> finalSyntaxLeaf graph identity original 51 rest values state; XHyp _ -> finalSyntaxLeaf graph identity original 52 rest values state;
         XInner child -> finalSyntaxComputationChild graph identity original 53 0 child rest values state;
         XOuter _ child -> finalSyntaxComputationChild graph identity original 54 1 child rest values state;
-        XElim -> schedule 55 []; XIntro _ -> schedule 56 []; XIntroKind _ _ -> schedule 57 [];
+        XElim -> finalSyntaxLeaf graph identity original 55 rest values state; XIntro _ -> finalSyntaxLeaf graph identity original 56 rest values state; XIntroKind _ _ -> finalSyntaxLeaf graph identity original 57 rest values state;
         XThen _ _ -> finalSyntaxRun graph
           ((:) (FinalChain identity computation [(,) identity computation] M.empty []) rest) values state
       };

@@ -310,6 +310,37 @@ scopeProjectionChecks = do
     check ("scope projection for " ++ show seeds) (reference seeds)
       [(n,hostMaybe parent) | (n,parent) <- IntMap.toList (Solver.projectScopes index (I.fromList seeds))]
 
+finalSyntaxLeafChecks :: IO ()
+finalSyntaxLeafChecks = do
+  let right (T.Right x) = pure x
+      right (T.Left message) = fail (H.unpack message)
+      name = T.XName 1 "x"
+      a = T.XTyVar 2
+      intType = T.XCon "Int" []
+      variable = T.XVarTerm name
+      leaves = [variable, T.XIntTerm 42, T.XDoubleTerm 1.25, T.XBoolTerm True,
+                T.XStringTerm "表λ", T.XPrimitive T.PAddInt [], T.XConstructor "Just" [intType],
+                T.XProjection [(name,a,T.Nothing)] name, T.XInstantiationSpine name []]
+      shared = T.XLet name (T.XIntTerm 3)
+                 (T.XApp (T.XApp (T.XPrimitive T.PAddInt []) variable) variable)
+      proofs = [T.XRefl, T.XBottom intType, T.XHyp a, T.XElim, T.XIntro a, T.XIntroKind a T.Star]
+      terms = shared : leaves ++ map (T.XTypeApp variable) proofs
+      bytes value = W.encode W.defaultLimits 8 [value] >>= right
+  forM_ terms $ \term -> do
+    let raw = Structure.toXTerm term
+    graph <- right (W.planGraph W.defaultLimits [raw])
+    case W.graphRoots graph of
+      [root] -> do
+        result <- right (Source.finalSyntaxRun graph [Source.FinalVisit root (Source.FinalTerm term)] []
+          (Source.FinalSyntaxState M.empty M.empty 0 0 0))
+        check "source finalization preserves the original leaf identity" True (Source.finalSyntaxUnchanged root result)
+        actual <- right (Source.finalSyntaxTerm result)
+        expected <- bytes raw
+        got <- bytes (Structure.toXTerm actual)
+        equal <- Prim.byteArrayEqual expected got
+        check "source finalization preserves leaf fields and shared child order" True equal
+      _ -> fail "one source-finalization graph root expected"
+
 capturedGivenChecks :: IO ()
 capturedGivenChecks = do
   let source = H.literal (unlines
@@ -4511,6 +4542,7 @@ main = do
   solvedTypeBoundsChecks
   scopeProjectionChecks
   localExpansionChecks
+  finalSyntaxLeafChecks
   capturedGivenChecks
   inferredDictionaryPrefixChecks
   dictionaryApplicationChecks
