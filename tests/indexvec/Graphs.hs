@@ -1438,6 +1438,13 @@ datatypeChecks = do
         ["A","B","Unused","Z"] (select (T.SLam "x" (T.Just a) (T.SCase (T.SVar "x") [alt])) [])
       check "repeated application constructors select each reachable layout once"
         ["A","B"] (select (T.SApp leaf (T.SApp (T.SConstructor "MkB") leaf)) [("p",T.XCon "External" [])])
+      let evidence = T.SWantedScope "Unused" (T.CandidateEnvironment 0 (error "unneeded candidate entries"))
+          inside = T.SGivenScope ["local"] (T.SApp evidence (T.SCase (T.SVar "local") [alt]))
+          nested = T.SGivenScope (error "unneeded local evidence names") (T.SGivenScope [] inside)
+      check "given scopes retain dictionary types and constructor patterns" ["A","B","Unused","Z"]
+        (select nested [])
+      check "a large application in a given scope visits each datatype only once" ["A","B","Unused","Z"]
+        (select (T.SGivenScope [] (foldl T.SApp nested (replicate 16000 leaf))) [])
       check "indexed wanted evidence selects its dictionary datatype"
         ["A","B","Unused"] (select (T.SWantedRefs "Unused" []) [("p",T.XCon "B" [])])
       check "ordinary term names cannot introduce file datatype roots"
