@@ -2,6 +2,8 @@
 module OptimizationLLVM (run, main) where
 
 import Control.Monad (forM_, unless)
+import Control.Exception (ErrorCall, displayException, evaluate, try)
+import qualified Bootstrap.LLVM.StrictFields as Fields
 import Data.List (find, isInfixOf)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
@@ -335,8 +337,35 @@ privateCaptureChecks = do
     ("getelementptr i8, ptr %env, i64 8" `isInfixOf` c)
   check "reusable function does not use the private thunk convention" False (any direct (lines c))
 
+fieldRecordChecks :: IO ()
+fieldRecordChecks = do
+  let arities = M.fromList H.v_compareString
+        [("K",1),("P",2),("Z",0),("Bad1",error "first arity"),("Bad2",error "second arity")]
+      initial = M.singleton "Base" [True]
+      ev = Fields.Evaluate S.empty
+      bare c = ev (T.XEConstructor c)
+      app c arg = ev (T.XEApp (T.XEConstructor c) arg)
+      facts = Fields.run True arities M.empty
+      rows m = [(H.unpack k,vs) | (k,vs) <- M.toAscList m]
+      failed label expected m = do
+        result <- try (evaluate (M.size m)) :: IO (Either ErrorCall H.Int)
+        case result of
+          Left e -> check label expected (takeWhile (/= '\n') (displayException e))
+          Right _ -> fail (label ++ ": expected a failure")
+  check "strict fields meet across saturated sites and escape at partial applications"
+    [("Base",[True]),("K",[False]),("P",[False,False]),("Z",[])]
+    (rows (facts initial [app "K" (T.XEInt 1),app "K" (var 4),app "P" (T.XEInt 7),bare "Z"]))
+  check "long streams of identical constructor escapes preserve incoming fields"
+    [("Base",[True]),("K",[False])] (rows (facts initial (replicate 400000 (bare "K"))))
+  failed "the outer bare constructor inspects its arity first" "second arity"
+    (facts (error "incoming facts") [bare "Bad1",bare "Bad2"])
+  failed "a remaining work item is demanded before collecting bare arities" "work tail"
+    (facts (error "incoming facts") (bare "Bad1" : error "work tail"))
+  failed "a saturated site's arity is checked before the work tail" "first arity"
+    (facts (error "incoming facts") (app "Bad1" (T.XEInt 1) : error "work tail"))
+
 run :: IO ()
-run = privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
