@@ -2210,7 +2210,7 @@ module Bootstrap.Graph.Solver where {
   -- changes only validated identities, links, binders and flags. Comparing
   -- survivors thereafter cannot introduce a new payload demand.
   sourcePayloads graph = SourcePayloads
-    (IM.foldr (\node rest -> seq (G.equalNode node node) rest) () (G.nodes graph));
+    (L.foldlStrict (\_ node -> seq (G.equalNode node node) ()) () (IM.elems (G.nodes graph)));
   solveLocalExpansionDemand demand prepared scopeLift projectedErrors equations solver current fresh = do {
     let {
       before = G.mkGraph (G.nodes current) IM.empty (G.nextId current);

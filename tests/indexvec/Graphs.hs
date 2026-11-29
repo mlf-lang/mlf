@@ -209,6 +209,27 @@ denseRaisedAncestors = do
     check "indexed lifting preserves missing and self-only ancestor diagnostics"
       (solve False wanted) (solve True wanted)
 
+sourcePayloadChecks :: IO ()
+sourcePayloadChecks = do
+  let proof graph = case Solver.sourcePayloads graph of
+        Solver.SourcePayloads p -> p
+        _ -> error "missing source payload witness"
+      graph ns = T.Graph (IntMap.fromList ns) (error "unused aliases") (error "unused fresh ID")
+      node n = T.Node (T.GArr n (n+1)) (T.Just (n-1)) T.Flexible
+      unused = case Solver.sourcePayloads (error "unused graph") of
+        Solver.SourcePayloads _ -> True
+        _ -> False
+  check "constructing the payload witness leaves the graph lazy" True unused
+  forM_ [0,1,4,31,128,512] $ \n -> do
+    let ks = take n [-37..]
+    check "payload checks traverse every valid signed-key node" ()
+      (proof (graph [(k,node k) | k <- reverse ks]))
+  let entries = [(9,T.Node T.GBot T.Nothing (error "positive flag")),
+                 (-2,T.Node (T.GArr (error "negative child") 1) T.Nothing T.Flexible)]
+  failure <- try (evaluate (proof (graph entries))) :: IO (Either ErrorCall ())
+  check "payload checks keep signed key order and nested field demand" True
+    (case failure of Left e -> isInfixOf "negative child" (displayException e); Right () -> False)
+
 denseTypeBinderAncestorChecks :: IO ()
 denseTypeBinderAncestorChecks = do
   let nodes = IntMap.fromList
@@ -4454,6 +4475,7 @@ main = do
   candidateSkeletonChecks
   wantedBindingRoots
   denseRaisedAncestors
+  sourcePayloadChecks
   denseTypeBinderAncestorChecks
   denseBindingValidationOrderChecks
   solvedTypeBoundsChecks
