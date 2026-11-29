@@ -77,13 +77,43 @@ module Bootstrap.LLVM.StrictFields where {
   -- Inserting a field first demands the previous map. A bare constructor
   -- first tests its arity. Force those decisions from the last site back
   -- to the first, then replay the inserts without retaining a call stack.
+  -- Preserve the shape and field demand of the incoming map, including a
+  -- partially known subtree. A stored list is inspected only on lookup.
+  mapFieldPayload :: forall a b. (a -> b) -> Map String a -> Map String b;
+  mapFieldPayload f tree = case tree of {
+    MapEmpty -> MapEmpty;
+    MapNode n k v left right -> MapNode n k (f v)
+      (mapFieldPayload f left) (mapFieldPayload f right)
+  };
+  -- Each meet first needs the list spines from the newest site to the
+  -- oldest. Booleans are inspected in that same order only if the caller
+  -- demands the resulting field. An empty row terminates the column.
+  meetFieldRows :: [] ([] Bool) -> [] Bool;
+  meetFieldRows rows = case rows of {
+    [] -> [];
+    [only] -> only;
+    _ -> let {
+      gather remaining heads tails = case remaining of {
+        [] -> (:) (L.all (\flag -> flag) (L.reverse heads)) (meetFieldRows (L.reverse tails));
+        (:) row rest -> case row of {
+          [] -> [];
+          (:) flag tail -> gather rest ((:) flag heads) ((:) tail tails)
+        }
+      }
+    } in gather rows [] []
+  };
   finishFieldRecords :: Map String ([] Bool) -> [] ((,) String ([] Bool)) -> Map String ([] Bool);
-  finishFieldRecords initial rows = let {
-    gather remaining ordered = case remaining of {
-      [] -> L.foldlStrict (\facts ((,) c flags) -> record c flags facts) initial ordered;
-      (:) row rest -> seq row (gather rest ((:) row ordered))
-    }
-  } in gather rows [];
+  finishFieldRecords initial rows = case rows of {
+    [] -> initial;
+    _ -> let {
+      add facts ((,) c flags) = M.insertWith compareString (\_ prior -> (:) flags prior) c [flags] facts;
+      gather remaining ordered = case remaining of {
+        [] -> mapFieldPayload meetFieldRows
+          (L.foldlStrict add (mapFieldPayload (\flags -> [flags]) initial) ordered);
+        (:) row rest -> seq row (gather rest ((:) row ordered))
+      }
+    } in gather rows []
+  };
   run :: Bool ->
          Map String Int ->
          Map XName A.WorkerFunction ->

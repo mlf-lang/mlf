@@ -364,8 +364,32 @@ fieldRecordChecks = do
   failed "a saturated site's arity is checked before the work tail" "first arity"
     (facts (error "incoming facts") (app "Bad1" (T.XEInt 1) : error "work tail"))
 
+fieldListChecks :: IO ()
+fieldListChecks = do
+  let finite = [[],[False],[True],[True,False],[False,True],[True,True,False]]
+      reference [] = []
+      reference rows = foldr1 Fields.meet rows
+      observe f value = do
+        answer <- try (evaluate (f value)) :: IO (Either ErrorCall Int)
+        pure (either (Left . takeWhile (/= '\n') . displayException) Right answer)
+      first [] = -1
+      first (x:_) = fromEnum x
+      partial = [ [[False],error "older row"],
+                  [[],error "unused row"],
+                  [[False],[error "unused older bit"]],
+                  [[error "new bit"],[error "old bit"]],
+                  [True:error "new tail",False:error "old tail"],
+                  [error "new row",[],error "old row"] ]
+  forM_ ([[]] ++ [[a,b,c] | a <- finite,b <- finite,c <- finite]) $ \rows ->
+    check "field columns meet from newest to oldest" (reference rows) (Fields.meetFieldRows rows)
+  forM_ partial $ \rows ->
+    forM_ [length,first,first . drop 1] $ \f -> do
+      expected <- observe f (reference rows)
+      actualValue <- observe f (Fields.meetFieldRows rows)
+      check "field-list demand and error order" expected actualValue
+
 run :: IO ()
-run = fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
