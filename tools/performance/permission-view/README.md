@@ -74,14 +74,12 @@ were avoided relative to two per observed rebind. Its complete 711 fresh /
 0 reused output also passed the independent raw-byte comparison. These are
 diagnostic source-path counts, not ordinary CPU shares or allocated bytes.
 
-O0 and O2 controls use the complete frozen baseline Graph module, adapted only
-by a reversible module rename. They compare 720 permission-view inputs at
-negative, zero and wide positive offsets, all demanded permission values,
-admission decisions, shared-cache versus fallback isolation, ten authored
-partial-value/exception-order cases, and 720 exact public graph/first-error
-results. The graph serializer observes full Patricia structure, nodes, aliases
-and counters. The generated permission family has eight nodes with varied
-flags, tags and acyclic parents; it is finite coverage, not a semantic proof.
+O0 and O2 controls evaluate permissions on an eight-node binding forest by
+following flexible parent and child edges. They compare 720 generated views
+at negative, zero and wide positive offsets and check admission and memo sharing.
+Ten authored partial-value cases specify the first exception or lazy result.
+For 720 public graph and first-error results the suite shares the Patricia
+graph reference and compares full nodes, aliases, tree structure and counters.
 
 The original semantic oracles remain unchanged. An additive source-admission
 layer records Graph and the freshly regenerated canonical builtin only; the
@@ -119,8 +117,7 @@ python3 -B tools/performance/permission-view/run_controls.py \
 ```
 
 Use a fresh output directory; select `--optimization 0` separately for O0.
-The O2 CI step retains source copies, receipts, stdout and stderr. The frozen
-oracle requires the complete Git history.
+The O2 CI step retains source copies, receipts, stdout and stderr. The checked-in graph reference works in a shallow checkout.
 
 Raw plans, all timing legs, controls, producer authentication and diagnostic
 sources remain in `.mlf-build/permission-view-20261101/`. Preparation failures

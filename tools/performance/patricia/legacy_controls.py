@@ -9,8 +9,6 @@ _spec.loader.exec_module(_sources)
 
 SOURCES = {'p123': {'BinaryP2WriterControls.hs': 'tools/performance/artifact-binary/BinaryP2WriterControls.hs',
           'FingerprintReference.hs': 'tools/performance/patricia/controls/p123/FingerprintReference.hs',
-          'FrozenInferenceUnit.hs': 'tools/performance/crate-optimizations/p3/FrozenInferenceUnit.hs',
-          'FrozenPrefix.hs': 'tools/performance/crate-optimizations/p3/FrozenPrefix.hs',
           'SelectorMapModel.hs': 'tools/performance/crate-optimizations/p1/SelectorMapModel.hs',
           'SelectorSetModel.hs': 'tools/performance/crate-optimizations/p1/SelectorSetModel.hs',
           'SelectorModel.hs': 'tools/performance/crate-optimizations/p1/SelectorModel.hs',

@@ -13,8 +13,8 @@ tests; changing current source does not regenerate an oracle.
 | `graph/GraphMapModel.hs`, `GraphSetModel.hs` | Standard-library `Data.Map.Lazy` and `Data.Set` over signed `Int64` | `OracleTypes` converts between the finite model and graph fields and checks prefixes, cardinalities and bitmaps with `Data.Bits`. |
 
 P1 uses the sorted-entry collection models and selector rules under
-`crate-optimizations/p1`. P3 uses its unit metadata and fingerprint fixtures
-under `crate-optimizations/p3`.
+`crate-optimizations/p1`. P3 checks the public unit metadata fields, scalar framing, fingerprints,
+and a closed inference example in `controls/p123`.
 
 The established Patricia preparation is recorded at
 `171717ad5bd025ee977d4ca9fd8f93abcbc68612`. The current graph suite uses

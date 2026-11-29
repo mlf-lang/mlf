@@ -8,7 +8,8 @@ import qualified MLF.Primitive as P
 import qualified MLF.Host.Base as B
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.IntMap as IM
-import qualified LegacyGraph as F
+import qualified FrozenGraph as F
+import qualified OracleTypes as Model
 import qualified CandidateGraph as C
 
 type Entry = (B.Int,T.Node,T.Maybe B.Int)
@@ -24,16 +25,38 @@ tables low high entries = do
   old <- P.newSTArray (high-low+1) T.Nothing
   new <- P.newSTArray (high-low+1) T.Nothing
   forM_ entries $ \(n,v,b) -> do
-    F.writeDense low ns n (T.Just v)
-    F.writeDense low old n (F.binder v)
-    F.writeDense low new n b
+    C.writeDense low ns n (T.Just v)
+    C.writeDense low old n (case v of T.Node _ parent _ -> parent)
+    C.writeDense low new n b
   pure (ns,old,new,[(n,v)|(n,v,_)<-entries])
 
-oldAnswers low high entries queries = P.runST $ do
-  (ns,old,new,es) <- tables low high entries
-  before <- F.newDensePermissions low high ns old es
-  after <- F.newDensePermissions low high ns new es
-  mapM (\(raised,n) -> fmap permission (F.densePermission (if raised then after else before) n)) queries
+-- Permissions on the finite acyclic binding forest, without tables or memoization.
+modelPermission entries raised identity
+  | inert identity = 'I'
+  | rigid identity = 'O'
+  | flexiblePath identity = 'G'
+  | otherwise = 'R'
+  where
+    vertices = [(n, (tag, if raised then new else old, flag))
+               | (n, T.Node tag old flag, new) <- entries]
+    vertex n = case lookup n vertices of
+      Just v -> v
+      Nothing -> error "missing permission model vertex"
+    rigid n = case vertex n of (_, _, T.Rigid) -> True; _ -> False
+    inert n = case vertex n of
+      (T.GBot, _, _) -> False
+      (T.GBotK _, _, _) -> False
+      _ -> all inert [child | (child, (_, T.Just parent, T.Flexible)) <- vertices, parent == n]
+    flexiblePath n = case vertex n of
+      (T.GGen _, _, _) -> True
+      (_, _, T.Rigid) -> False
+      (_, T.Nothing, _) -> True
+      (_, T.Just parent, _) -> flexiblePath parent
+
+sameParent T.Nothing T.Nothing = True
+sameParent (T.Just x) (T.Just y) = x == y
+sameParent _ _ = False
+
 newAnswers low high entries queries = P.runST $ do
   (ns,old,new,es) <- tables low high entries
   before <- C.newDensePermissions low high ns old es
@@ -139,9 +162,9 @@ main = do
     forM_ [0..239] $ \seed -> forM_ [-12,0,2^60] $ \low -> do
       let entries=generated seed low;high=low+7
           queries=[(side,low+i)|i<-reverse [0..7],side<-[True,False,True]]
-      check "complete permission values" (oldAnswers low high entries queries) (newAnswers low high entries queries)
+      check "complete permission values" (map (uncurry (modelPermission entries)) queries) (newAnswers low high entries queries)
       check "sufficient edge equality"
-        (all (\(_,T.Node _ p f,q)->case f of T.Rigid->True; T.Flexible->F.equalMaybeInt p q) entries)
+        (all (\(_,T.Node _ p f,q)->case f of T.Rigid->True; T.Flexible->sameParent p q) entries)
         (admission low high entries)
   checkGroup "admitted cache sharing and fallback isolation" $ do
     check "unchanged guard" True (admission 0 1 same)
@@ -152,15 +175,14 @@ main = do
     check "rigid-only change memo shared" 'R' (shared 0 1 rigidChanged)
   checkGroup "10 authored demand and exception-order cases" $ do
     forM_ demandCases $ \(label,expected,es,qs) -> do
-      a<-observe (oldAnswers 0 2 es qs);b<-observe (newAnswers 0 2 es qs)
-      check (label++" frozen demand") expected a
-      check (label++" candidate demand") a b
+      actual <- observe (newAnswers 0 2 es qs)
+      check label expected actual
   checkGroup "720 exact public graph and first-error results" $ do
     forM_ [0..119] $ \seed -> do
       let es=generated seed 0
           closeTag (T.Node (T.GGen _) b f) = T.Node (T.GCon "D" []) b f
           closeTag v = v
-          g=T.Graph (F.nodesFromList [(n,closeTag v)|(n,v,_)<-es]) IM.empty 8
+          g=T.Graph (Model.fromMapEntries [(n,closeTag v)|(n,v,_)<-es]) IM.empty 8
           pairs=[[],[(1,2)],[(1,2),(3,4)],[(2,1),(2,3)],[(1,1)]]
       forM_ pairs $ \eqs -> check "exact public unify result" (resultText (F.unify eqs g)) (resultText (C.unify eqs g))
       check "exact dense rebind" (resultText (F.rebind g g)) (resultText (C.rebind g g))

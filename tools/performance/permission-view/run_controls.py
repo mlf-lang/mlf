@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Finite permission-value, physical-graph and demand controls against frozen HEAD."""
+"""Finite permission-value, physical-graph and demand controls with an independent binding-forest model."""
 from pathlib import Path
 import argparse
-import hashlib
 import shutil
 import sys
 import types
@@ -10,8 +9,10 @@ import types
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 MODULE = 'libraries/mlf-inference/Bootstrap/Graph.hs'
-BASELINE = '01ef8e70741c9f9ac4f27e489d059c96a4b33df5'
-BASELINE_SHA = 'c515ef78483563eea91a4d9a26a0ef3165586961f7d3271d4a470816951aa6b4'
+PATRICIA = ROOT / 'tools/performance/patricia'
+GRAPH_ORACLES = PATRICIA / 'oracles/graph'
+MODEL_SOURCES = [PATRICIA / 'OracleTypes.hs', GRAPH_ORACLES / 'GraphMapModel.hs',
+                 GRAPH_ORACLES / 'GraphSetModel.hs', GRAPH_ORACLES / 'FrozenGraph.hs']
 EXPECTED = (
     'PASS 720 permission views and admission decisions\n'
     'PASS admitted cache sharing and fallback isolation\n'
@@ -47,7 +48,7 @@ def main():
               and not producer.is_relative_to(out), 'fresh isolated output')
     out.mkdir(parents=True)
     record = dict(complete=False, performance_samples=0, optimization=a.optimization,
-                  baseline_ref=BASELINE, commands=[])
+                  commands=[])
     save = lambda: H.save(out/'receipt.json', record)
     save()
     limits = dict(address_space_per_process_bytes=6*1024**3, disk_free_floor_bytes=5*1024**3,
@@ -56,24 +57,19 @@ def main():
     try:
         with H.SerialLock(ROOT/'.mlf-build'):
             auth = H.authenticate(producer, a.producer_source)
-            oracle = HERE / 'oracles/Graph.hs'
-            frozen = oracle.read_bytes()
-            H.require(hashlib.sha256(frozen).hexdigest() == BASELINE_SHA, 'frozen full Graph oracle')
-            sources = {}
-            for name, raw in [('LegacyGraph', frozen), ('CandidateGraph', (ROOT/MODULE).read_bytes())]:
-                before = b'module Bootstrap.Graph where {'
-                after = ('module '+name+' where {').encode()
-                H.require(raw.count(before) == 1 and after not in raw, 'unique module header')
-                changed = raw.replace(before, after)
-                H.require(changed.replace(after, before) == raw, 'module-only reversible adaptation')
-                path = out/(name+'.hs'); path.write_bytes(changed); sources[name] = path
+            raw = (ROOT / MODULE).read_bytes()
+            header = b'module Bootstrap.Graph where {'
+            H.require(raw.count(header) == 1, 'unique candidate module header')
+            candidate = out / 'CandidateGraph.hs'
+            candidate.write_bytes(raw.replace(header, b'module CandidateGraph where {'))
+            sources = [*MODEL_SOURCES, candidate, HERE / 'Main.hs']
             objects = out/'objects'; shutil.copytree(producer/'objects', objects)
             for suffix in ['.o', '.hi']: (objects/('Main'+suffix)).unlink(missing_ok=True)
             original_objects = H.file_pins(objects)
             H.require(all(H.sha(producer/Path(path).relative_to(out)) == digest
                           for path, digest in original_objects.items()), 'unchanged borrowed producer objects')
-            pins = {str(path): H.sha(path) for path in [hp, Path(__file__), HERE/'Main.hs', ROOT/MODULE, oracle,
-                    producer/'receipt.json', producer/'host.o', producer/'supervisor.o', *sources.values()]}
+            pins = {str(path): H.sha(path) for path in [hp, Path(__file__), ROOT/MODULE,
+                    producer/'receipt.json', producer/'host.o', producer/'supervisor.o', *sources]}
             record.update(inputs=pins, authentication=auth, borrowed_objects=original_objects)
             save()
             flags=[]; original=auth['flags']; i=0
@@ -87,7 +83,7 @@ def main():
             def run(name, argv):
                 record['commands'].append(H.Runner(out,limits).run(argv,ROOT,out/name)); save()
             ghc=auth['ghc']['path']
-            for source in [*sources.values(),HERE/'Main.hs']:
+            for source in sources:
                 run('compile-'+source.stem,[ghc,*flags,'-c',source])
             H.check_pins(original_objects)
             binary=out/'controls'
