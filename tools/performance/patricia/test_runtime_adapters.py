@@ -6,7 +6,6 @@ import tempfile
 import unittest
 
 import adapt_oracles as graph
-import frozen_oracles
 import legacy_controls as legacy
 
 ROOT = Path(__file__).resolve().parents[3]

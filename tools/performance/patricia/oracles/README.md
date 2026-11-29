@@ -1,32 +1,25 @@
-# Independent runtime reference programs
+# Graph and constraint reference models
 
-These fixed programs are independent inputs to the maintained differential
-tests. They are copied and compiled directly. Current compiler sources are
-separately authenticated by their ordinary build receipt and exercised by the
-tests; changing current source does not regenerate an oracle.
+The graph model unifies first-order equations and rebuilds binders on immutable
+maps. Validation checks the binding forest, dominance, kinds and the first error.
+The bounded and sparse input cases keep their specified error priorities.
+The solver reconstructs reverse edges and the scope index from the graph for
+its final audit. Jump tables extend to the depth of the generalization forest.
+Projection, grafting and witness construction retain functional rules derived
+from the C4 reference at `875e483de49655030c4ffba1995b60610a50273a`.
 
-## Direct source inventory
-
-| Fixed reference | Established input | One-time compile-ready change |
-| --- | --- | --- |
-| `graph/FrozenGraph.hs`, `FrozenSolver.hs` | C4 graph algorithms from `875e483de49655030c4ffba1995b60610a50273a` | Reference graph operations use the collection models below. Reverse-edge insertion and removal operate on set membership. Disjointness checks key membership. |
-| `graph/GraphMapModel.hs`, `GraphSetModel.hs` | Standard-library `Data.Map.Lazy` and `Data.Set` over signed `Int64` | `OracleTypes` converts between the finite model and graph fields and checks prefixes, cardinalities and bitmaps with `Data.Bits`. |
+`GraphMapModel` and `GraphSetModel` use `Data.Map.Lazy` and `Data.Set` over
+signed 64-bit keys. `OracleTypes` independently checks Patricia prefixes,
+cardinalities and bitmaps when converting between these models and graph fields.
+The integrated controls and permission-view suite use the same graph model.
 
 P1 uses the sorted-entry collection models and selector rules under
 `crate-optimizations/p1`. P3 checks the public unit metadata fields, scalar framing, fingerprints,
 and a closed inference example in `controls/p123`.
 
-The established Patricia preparation is recorded at
-`171717ad5bd025ee977d4ca9fd8f93abcbc68612`. The current graph suite uses
-the maintained collection models directly and records their bytes in each run.
-
-`controls/` contains ordinary maintained tests, fixtures, and comparison
-helpers. In particular, names such as `SessionOracle`, `TransactionOracle`,
-and `C4ProjectionOracle` describe comparison helpers, not frozen algorithms.
-Their Int64 annotations, Patricia boundary checks, compact-scope comparisons,
-and authored expectations are explicit Haskell/JSON source. They have no fixed
-SHA admission rule; receipts hash the inputs used by each run. The same applies
-to the existing `OracleTypes.hs` bridge and `PatriciaOracleControls.hs`.
+The runner records hashes of the model and test sources it compiles. Test cases
+include identity permutations, invalid indexes, public first errors, private
+export boundaries, and checks that reject redundant jump levels.
 
 ## Validation reference
 

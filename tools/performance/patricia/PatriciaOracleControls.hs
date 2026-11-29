@@ -9,11 +9,11 @@ import qualified Bootstrap.Types as T
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified OracleTypes as R
-import qualified FrozenSolver as FS
+import qualified SolverModel as FS
 import qualified ConstraintModel as Frozen
 import qualified SessionGraftFixtures as Fixtures
 import qualified SessionOracle as O
-import qualified C4TransactionOracle as C
+import qualified TransactionOracle as C
 
 badCount :: T.IntMap a -> T.IntMap a
 badCount(T.IntMap(T.IntMapBin n p l r))=T.IntMap(T.IntMapBin(n+1)p l r)
@@ -30,14 +30,13 @@ compactScopeBoundary = do
  let constraints = T.Constraints Fixtures.poly
        (error "compact scope fixture does not use its skeleton") []
        [T.Instantiate (T.Edge 2 8)]
- old@(T.Solver _ _ _ frozenScopes@(T.ScopeIndex _ frozenJumps)) <-
+ old <-
   O.right "historical scope fixture" (Frozen.solvePrepared constraints)
- live@(T.Solver actual parents bindings (T.ScopeIndex _ jumps)) <-
+ live@(T.Solver actual parents bindings (T.ScopeIndex intervals jumps)) <-
   O.right "live compact scope fixture" (Live.solvePrepared constraints)
- O.assert "fixture retains strictly fewer live levels" (length jumps < length frozenJumps)
- C.checkTransactional "valid complete compact scope" old live
- let overlong = T.Solver actual parents bindings frozenScopes
- _ <- O.right "historical audit alone accepts the forged live scope" (FS.finish overlong)
+ C.checkTransactional "valid compact scope" old live
+ let overlong = T.Solver actual parents bindings (T.ScopeIndex intervals (jumps ++ jumps))
+ O.assert "model rejects redundant scope levels" (case FS.finish overlong of T.Left _ -> True; T.Right _ -> False)
  observed <- try (C.checkTransactional "extra live levels" old overlong) :: IO (Either SomeException ())
  case observed of
   Left failure -> O.assert "overlong actual scope rejected by the raw live audit"

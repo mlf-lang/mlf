@@ -12,7 +12,7 @@ MODULE = 'libraries/mlf-inference/Bootstrap/Graph.hs'
 PATRICIA = ROOT / 'tools/performance/patricia'
 GRAPH_ORACLES = PATRICIA / 'oracles/graph'
 MODEL_SOURCES = [PATRICIA / 'OracleTypes.hs', GRAPH_ORACLES / 'GraphMapModel.hs',
-                 GRAPH_ORACLES / 'GraphSetModel.hs', GRAPH_ORACLES / 'FrozenGraph.hs']
+                 GRAPH_ORACLES / 'GraphSetModel.hs', GRAPH_ORACLES / 'GraphModel.hs']
 EXPECTED = (
     'PASS 720 permission views and admission decisions\n'
     'PASS admitted cache sharing and fallback isolation\n'

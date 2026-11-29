@@ -10,8 +10,8 @@ import qualified OracleTypes as T
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as S
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
+import qualified GraphModel as FG
+import qualified SolverModel as FS
 
 assert :: String -> Bool -> IO ()
 assert label condition=unless condition (errorWithoutStackTrace label)
@@ -133,56 +133,9 @@ auditLiveScopeState label value@(T.Solver graph _ _ _) = do
   checked <- right (label ++ " raw live index audit") (S.finish value)
   assert (label ++ " live finish preserves physical graph") (sameGraphPhysical graph checked)
 
--- The private openSession fixture hook imports its indexes verbatim. Adapt
--- only the input scope prefix of an independently audited historical state.
--- The live result must still pass its original raw audit after the operation.
-compactHistoricalScopeInput :: T.Solver -> Maybe T.Solver
-compactHistoricalScopeInput value@(T.Solver graph parents bindings (T.ScopeIndex intervals frozenJumps)) =
-  case (FS.finish value, S.indexScopes graph) of
-    (T.Right checked, T.ScopeIndex liveIntervals liveJumps)
-      | sameGraphPhysical graph checked &&
-        sameMapPhysical (==) intervals liveIntervals &&
-        length liveJumps <= length frozenJumps &&
-        and (zipWith (sameMapPhysical (==)) liveJumps frozenJumps) ->
-          let compact = T.Solver graph parents bindings (T.ScopeIndex intervals (take (length liveJumps) frozenJumps))
-          in case S.finish compact of
-            T.Right admitted | sameGraphPhysical graph admitted -> Just compact
-            _ -> Nothing
-    _ -> Nothing
-
-liveScopeInput :: T.Solver -> T.Solver
-liveScopeInput value = case compactHistoricalScopeInput value of
-  Just admitted -> admitted
-  Nothing -> errorWithoutStackTrace "historical session input is not a valid live scope prefix"
-
--- Live indexes retain only the levels required by the scope depth.
--- Audit the raw state and use the frozen solver solely for the omitted tail.
-withFrozenScopeTail :: String -> T.Solver -> IO T.Solver
-withFrozenScopeTail label value@(T.Solver graph parents bindings (T.ScopeIndex intervals jumps)) =
-  case FS.finish value of
-    T.Right _ -> pure value
-    T.Left _ -> do
-      auditLiveScopeState label value
-      frozen <- right (label ++ " independent frozen scope reconstruction") (FS.prepare graph)
-      case frozen of
-        T.Solver _ _ _ (T.ScopeIndex frozenIntervals frozenJumps) -> do
-          assert (label ++ " exact frozen intervals") (sameMapPhysical (==) intervals frozenIntervals)
-          assert (label ++ " exact retained frozen jump prefix")
-            (length jumps < length frozenJumps && and (zipWith (sameMapPhysical (==)) jumps frozenJumps))
-          pure (T.Solver graph parents bindings (T.ScopeIndex intervals (jumps ++ drop (length jumps) frozenJumps)))
-
-frozenScopeComparison :: String -> T.Solver -> T.Solver -> IO (T.Solver, T.Solver)
-frozenScopeComparison label old@(T.Solver _ _ _ a) new@(T.Solver _ _ _ b)
-  | sameScopesPhysical a b = pure (old,new)
-  | otherwise = do
-      old' <- withFrozenScopeTail (label ++ " reference") old
-      new' <- withFrozenScopeTail (label ++ " actual") new
-      pure (old',new')
-
 checkSolver :: String -> Bool -> T.Solver -> T.Solver -> IO ()
-checkSolver label physical rawOld rawNew=do
-  if physical then pure () else auditLiveScopeState label rawNew
-  (old,new)<-frozenScopeComparison label rawOld rawNew
+checkSolver label physical old new=do
+  if physical then pure () else auditLiveScopeState label new
   assert (label++" exact nodes aliases indexes scopes and fresh counter")
     ((if physical then sameSolverPhysical else sameSolverLogical) old new)
   if physical then pure () else do
@@ -196,8 +149,7 @@ checkSolver label physical rawOld rawNew=do
       (indexEntries bindings==indexOracle [(parent,n)|(n,node)<-nodes,parent<-nodeBinder node])
     _<-right (label++" frozen graph validation") (FG.validateGraph (S.graph new))
     _<-right (label++" unchanged graph validation") (G.validateGraph (S.graph new))
-    forAudit<-withFrozenScopeTail label new
-    _<-right (label++" frozen final index audit") (FS.finish forAudit)
+    _<-right (label++" frozen final index audit") (FS.finish new)
     pure ()
 
 checkOutcome :: String -> Bool -> T.Either B.String T.Solver -> T.Either B.String T.Solver -> IO ()

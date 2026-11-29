@@ -7,7 +7,7 @@ import Prelude
 import qualified MLF.Host.Base as B
 import qualified OracleTypes as T
 import qualified Bootstrap.IntMap as IM
-import qualified FrozenGraph as FG
+import qualified GraphModel as FG
 import qualified SessionGraftFixtures as A
 
 node :: T.GTag -> B.Int -> T.Node

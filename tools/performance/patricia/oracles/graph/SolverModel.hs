@@ -2,14 +2,14 @@
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
-module FrozenSolver where {
+module SolverModel where {
   import MLF.Primitive;
   import OracleTypes;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
   import qualified GraphMapModel as IM;
   import qualified GraphSetModel as IS;
-  import qualified FrozenGraph as G;
+  import qualified GraphModel as G;
   -- The incremental solver projects a component closed under both directions
   -- of type structure and binding. Generalization scopes are retained with
   -- their common ancestors; unused scope roots have private bottom witnesses.
@@ -88,6 +88,12 @@ module FrozenSolver where {
     };
   scopeLevels :: Int -> Int;
   scopeLevels count = if (count <= 1) then 1 else (1 + scopeLevels (quotInt (count + 1) 2));
+  -- Only the longest chain of generalization binders determines jump depth.
+  forestHeight descendants roots =
+    L.foldlStrict L.max 0 (L.map (scopeHeight descendants) roots);
+  scopeHeight descendants n =
+    L.foldlStrict L.max 0
+      (L.map (\child -> 1 + scopeHeight descendants child) (IM.findWithDefault [] n descendants));
   scopeJumps :: Int -> IntMap Int -> [] (IntMap Int);
   scopeJumps count parents =
     if (count <= 0)
@@ -141,7 +147,7 @@ module FrozenSolver where {
              (IM.toList parents))
     } in
     case L.foldlStrict (scopeVisit descendants) ((,) 0 IM.empty) roots of {
-      (,) count intervals -> ScopeIndex intervals (scopeJumps (scopeLevels (IM.size gens)) parents)
+      (,) count intervals -> ScopeIndex intervals (scopeJumps (scopeLevels (forestHeight descendants roots)) parents)
     };
   scopeContains :: ScopeIndex -> Int -> Int -> Bool;
   scopeContains (ScopeIndex intervals jumps) a b = G.intervalContains intervals a b;
@@ -259,286 +265,21 @@ module FrozenSolver where {
   equalScopes :: ScopeIndex -> ScopeIndex -> Bool;
   equalScopes (ScopeIndex first left) (ScopeIndex second right) =
     (equalIntervals first second && L.eqList (IM.eqIntMap (\a -> \b -> (a == b))) left right);
-  -- Check both directions instead of constructing a second persistent index.
-  -- Ordered enumeration and root cardinalities preserve eqIntMap/eqIntSet's
-  -- observable checks, including malformed, empty and duplicate index entries.
-  ascending :: [] Int -> Bool;
-  ascending keys =
-    case keys of {
-      [] -> True;
-      (:) first rest -> ascendingAfter first rest
-    };
-  ascendingAfter :: Int -> [] Int -> Bool;
-  ascendingAfter previous keys =
-    case keys of {
-      [] -> True;
-      (:) first rest -> ((previous < first) && ascendingAfter first rest)
-    };
-  indexEntryAgrees :: Graph -> Bool -> (,) Int IntSet -> Bool;
-  indexEntryAgrees current structural ((,) target sources) =
-    let {
-      entries = IS.toList sources
-    } in
-    ((IS.size sources == L.length entries) &&
-     (L.not (L.null entries) &&
-      (ascending entries &&
-       L.all
-         (\source ->
-            case IM.lookup source (G.nodes current) of {
-              Nothing -> False;
-              Just node ->
-                if structural
-                then L.any (\child -> (child == target)) (G.children (G.tag node))
-                else case G.binder node of {
-                       Nothing -> False;
-                       Just parent -> (parent == target)
-                     }
-            })
-         entries)));
-  indexAgrees :: Graph -> Bool -> IntMap IntSet -> Bool;
-  indexAgrees current structural index =
-    let {
-      entries = IM.toList index
-    } in
-    ((IM.size index == L.length entries) &&
-     (ascending (L.map L.fst entries) && L.all (indexEntryAgrees current structural) entries));
-  nodeIndexed :: IntMap IntSet -> IntMap IntSet -> (,) Int Node -> Bool;
-  nodeIndexed parents descendants ((,) n node) =
-    (L.all (\child -> IS.member n (IM.findWithDefault IS.empty child parents))
-       (G.children (G.tag node)) &&
-     (case G.binder node of {
-        Nothing -> True;
-        Just parent -> IS.member n (IM.findWithDefault IS.empty parent descendants)
-      }));
-  -- For distinct graph identities, membership of every required edge plus
-  -- equal cardinalities proves equality of the two finite edge sets. Audit
-  -- index ordering, recorded sizes and nonempty buckets before counting; this
-  -- retains the malformed-index checks without a second graph lookup per edge.
-  ascendingNodes :: [] ((,) Int Node) -> Bool;
-  ascendingNodes entries =
-    case entries of {
-      [] -> True;
-      (:) ((,) n _) rest -> ascendingNodesAfter n rest
-    };
-  ascendingNodesAfter :: Int -> [] ((,) Int Node) -> Bool;
-  ascendingNodesAfter previous entries =
-    case entries of {
-      [] -> True;
-      (:) ((,) n _) rest -> ((previous < n) && ascendingNodesAfter n rest)
-    };
-  indexCardinality :: IntMap IntSet -> Maybe Int;
-  indexCardinality index =
-    let {
-      entries = IM.toList index
-    } in
-    if ((IM.size index == L.length entries) && ascending (L.map L.fst entries))
-    then indexCardinalityFrom 0 entries
-    else Nothing;
-  indexCardinalityFrom :: Int -> [] ((,) Int IntSet) -> Maybe Int;
-  indexCardinalityFrom total entries =
-    case entries of {
-      [] -> Just total;
-      (:) ((,) _ sources) rest ->
-        let {
-          members = IS.toList sources
-        } in
-        if ((IS.size sources == L.length members) && (L.not (L.null members) && ascending members))
-        then let {
-               next = (total + IS.size sources)
-             } in
-             seq next (indexCardinalityFrom next rest)
-        else Nothing
-    };
-  distinctChildCount :: [] Int -> Int;
-  distinctChildCount children =
-    case children of {
-      [] -> 0;
-      (:) _ [] -> 1;
-      (:) a ((:) b []) -> if (a == b) then 1 else 2;
-      _ -> IS.size (IS.fromList children)
-    };
-  requiredCardinalities :: [] ((,) Int Node) -> (,) Int Int;
-  requiredCardinalities entries =
-    L.foldlStrict
-      (\((,) structural binding) ((,) _ node) ->
-         let {
-           nextStructural = (structural + distinctChildCount (G.children (G.tag node)))
-         } in
-         let {
-           nextBinding =
-             (binding +
-              (case G.binder node of {
-                 Nothing -> 0;
-                 Just _ -> 1
-               }))
-         } in
-         seq nextStructural (seq nextBinding ((,) nextStructural nextBinding)))
-      ((,) 0 0)
-      entries;
-  indicesAgree :: Graph -> IntMap IntSet -> IntMap IntSet -> Bool;
-  -- Preserve the preceding audit for manually forged non-BST node maps.
-  indicesAgree current parents descendants =
-    let {
-      entries = IM.toList (G.nodes current)
-    } in
-    if L.not (ascendingNodes entries)
-    then (indexAgrees current True parents &&
-          (indexAgrees current False descendants &&
-           L.all (nodeIndexed parents descendants) entries))
-    else case indexCardinality parents of {
-           Nothing -> False;
-           Just structural ->
-             case indexCardinality descendants of {
-               Nothing -> False;
-               Just binding ->
-                 case requiredCardinalities entries of {
-                   (,) expectedStructural expectedBinding ->
-                     ((structural == expectedStructural) &&
-                      ((binding == expectedBinding) &&
-                       L.all (nodeIndexed parents descendants) entries))
-                 }
-             }
-         };
-  -- The complete graph check in finish establishes a binding tree whose
-  -- Gen nodes form this ancestry forest. Validate the stored DFS intervals
-  -- against the exact original child/root order, and validate jump levels by
-  -- their defining recurrence. No expected interval/jump trees are allocated.
-  -- Exact map keys and recorded root sizes are checked, including forged maps.
-  equalScopeLevel :: IntMap Int -> IntMap Int -> Bool;
-  equalScopeLevel previous next =
-    ((IM.size previous == IM.size next) &&
-     equalScopeEntries previous (IM.toList previous) (IM.toList next));
-  equalScopeEntries :: IntMap Int -> [] ((,) Int Int) -> [] ((,) Int Int) -> Bool;
-  equalScopeEntries previous before after =
-    case before of {
-      [] -> L.null after;
-      (:) ((,) n parent) rest ->
-        case after of {
-          [] -> False;
-          (:) ((,) m ancestor) tail ->
-            ((n == m) &&
-             ((IM.get parent previous == ancestor) && equalScopeEntries previous rest tail))
-        }
-    };
-  scopeLevelCount :: IntMap Int -> Int -> [] (IntMap Int) -> Bool;
-  scopeLevelCount previous remaining levels =
-    if (remaining == 0)
-    then L.null levels
-    else case levels of {
-           [] -> False;
-           (:) next rest ->
-             (equalScopeLevel previous next && scopeLevelCount next (remaining - 1) rest)
-         };
-  scopeCheckedVisit :: IntMap ([] Int) -> IntMap ((,) Int Int) -> Int -> Int -> Maybe Int;
-  scopeCheckedVisit descendants intervals position n =
-    case IM.lookup n intervals of {
-      Nothing -> Nothing;
-      Just ((,) start end) ->
-        if (start /= position)
-        then Nothing
-        else case scopeCheckedChildren descendants intervals (position + 1)
-                    (IM.findWithDefault [] n descendants) of {
-               Nothing -> Nothing;
-               Just actualEnd -> if (actualEnd == end) then Just end else Nothing
-             }
-    };
-  scopeCheckedChildren :: IntMap ([] Int) ->
-                          IntMap ((,) Int Int) -> Int -> [] Int -> Maybe Int;
-  scopeCheckedChildren descendants intervals position children =
-    case children of {
-      [] -> Just position;
-      (:) child rest ->
-        case scopeCheckedVisit descendants intervals position child of {
-          Nothing -> Nothing;
-          Just next -> scopeCheckedChildren descendants intervals next rest
-        }
-    };
-  scopesAgreeValidated :: Graph -> ScopeIndex -> Bool;
-  -- Preserve the general audit on a graph outside the validated Gen
-  -- forest precondition, including its existing failure behavior.
-  scopesAgreeValidated graph actual =
-    case actual of {
-      ScopeIndex intervals levels ->
-        let {
-          gens = L.filter (\((,) _ node) -> G.isGen (G.tag node)) (IM.toList (G.nodes graph))
-        } in
-        let {
-          parents =
-            L.map
-              (\((,) n node) ->
-                 (,) n
-                   (case G.binder node of {
-                      Nothing -> n;
-                      Just parent -> G.resolve graph parent
-                    }))
-              gens
-        } in
-        let {
-          names = L.map L.fst parents
-        } in
-        let {
-          count = L.length parents
-        } in
-        if L.not (ascending names)
-        then equalScopes actual (indexScopes graph)
-        else case levels of {
-               [] -> False;
-               (:) first rest ->
-                 if ((IM.size first /= count) ||
-                     L.not
-                       (L.eqList (\((,) n p) ((,) m q) -> ((n == m) && (p == q)))
-                          (IM.toList first)
-                          parents))
-                 then False
-                 else if L.not (L.all (\((,) _ parent) -> IM.member parent first) parents)
-                      then equalScopes actual (indexScopes graph)
-                      else if ((IM.size intervals /= count) ||
-                               L.not (L.eqList eqInt (IM.keys intervals) names))
-                           then False
-                           else let {
-                                  descendants =
-                                    L.foldlStrict
-                                      (\table ((,) n parent) ->
-                                         if (n == parent)
-                                         then table
-                                         else let {
-                                                previous = IM.findWithDefault [] parent table
-                                              } in
-                                              seq previous
-                                                (IM.insert parent ((:) n previous) table))
-                                      IM.empty
-                                      parents
-                                } in
-                                let {
-                                  roots =
-                                    L.map L.fst
-                                      (L.filter (\((,) n parent) -> (n == parent)) parents)
-                                } in
-                                case scopeCheckedChildren descendants intervals 0 roots of {
-                                  Nothing -> False;
-                                  Just actualCount ->
-                                    ((actualCount == count) &&
-                                     scopeLevelCount first (scopeLevels count - 1) rest)
-                                }
-             }
-    };
+  -- Rebuild every reverse edge and scope from the immutable graph. Comparing
+  -- the independently reconstructed tables catches missing and extra entries.
   finish :: Solver -> Either String Graph;
   finish solver =
-    G.bindE (G.validateGraph (graph solver))
-      (\ignored ->
-         let {
-           current = graph solver
-         } in
-         let {
-           parents = structuralParents solver
-         } in
-         let {
-           descendants = bindingChildren solver
-         } in
-         if (indicesAgree current parents descendants &&
-             scopesAgreeValidated current (scopeIndex solver))
-         then Right current
-         else Left "incremental graph index disagrees with the graph");
+    let { current = graph solver } in
+    G.bindE (G.validateGraph current) (\ignored ->
+      let { expected = L.foldlStrict addNode
+              (mkSolver current IM.empty IM.empty (indexScopes current))
+              (IM.toList (G.nodes current));
+            equalIndex = IM.eqIntMap (\a b -> L.eqList (\x y -> x == y) (IS.toList a) (IS.toList b))
+          } in
+      if equalIndex (structuralParents expected) (structuralParents solver) &&
+         equalIndex (bindingChildren expected) (bindingChildren solver) &&
+         equalScopes (scopeIndex expected) (scopeIndex solver)
+      then Right current else Left "incremental graph index disagrees with the graph");
   -- Normalization only changes flags on non-Gen nodes. It preserves every tag,
   -- structural edge, binder, identity and alias, and leaves Gen flags unchanged.
   -- These are exactly the facts checked by validateGraph and the reverse/scope

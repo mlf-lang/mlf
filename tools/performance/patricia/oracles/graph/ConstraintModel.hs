@@ -4,7 +4,7 @@ module ConstraintModel (evaluateStep, flush, solvePrepared) where
 
 import Control.Monad (foldM)
 import qualified Bootstrap.Types as T
-import qualified FrozenSolver as Solver
+import qualified SolverModel as Solver
 
 evaluateStep state (T.Instantiate (T.Edge source target)) =
   Solver.instantiateClosed source target state

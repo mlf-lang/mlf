@@ -76,7 +76,6 @@ def main():
             pins=H.file_pins(src)
             pins.update({str(f):H.sha(f) for f in [Path(__file__),hp,direct_path,HERE/'Main.hs',MODEL,ROOT/OWNER,
                 HERE.parent/'patricia/adapt_oracles.py',HERE.parent/'patricia/runtime_sources.py',
-                HERE.parent/'patricia/frozen_oracles.py',
                 producer/'receipt.json',producer/'host.o',producer/'supervisor.o']})
             pins.update({str(f):H.sha(f) for f in EXTRA_PINS})
             pins.update({str(row[0]):H.sha(row[0]) for row in EXTRA_SOURCES})

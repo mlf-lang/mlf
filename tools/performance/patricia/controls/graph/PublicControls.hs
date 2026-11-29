@@ -13,8 +13,8 @@ import qualified Bootstrap.Constraint as C
 import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.Set as Set
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
+import qualified GraphModel as FG
+import qualified SolverModel as FS
 import qualified ConstraintModel as FC
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as F
@@ -63,7 +63,7 @@ inputs=[(withFlags g a b c,es)|g<-filter(isRight.FG.validateGraph)smallGraphs,
 -- sparse binder construction, then classify the ACTUAL dense rebinder outcome.
 -- A rejected initial graph, first-order equation, binder build, or raising never
 -- enters a bucket. Rejection buckets admit only the four downstream permission
--- errors from FrozenGraph.rebind, not a final validateGraph/unify rejection.
+-- errors from GraphModel.rebind, not a final validateGraph/unify rejection.
 permissionErrors :: [String]
 permissionErrors=["cannot instantiate a rigid or protected type variable",
  "cannot raise a protected type variable","cannot weaken a protected type variable",

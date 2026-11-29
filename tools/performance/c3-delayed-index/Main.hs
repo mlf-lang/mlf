@@ -11,7 +11,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as S
-import qualified FrozenSolver as FS
+import qualified SolverModel as FS
 import SessionModel (Action(..), Trace(..))
 import qualified SessionModel as Model
 import qualified CandidateSession as C
@@ -44,8 +44,7 @@ compareTrace label (Trace old a failedOld) (Trace new b failedNew)=do
   forM_ (zip old new) $ \(x,y)->do
     O.checkSolver (label++" full physical graph/index/scope snapshot") True x y
     O.auditLiveScopeState (label++" model snapshot") x
-    frozenOld <- O.withFrozenScopeTail (label++" model snapshot") x
-    _ <- O.right (label++" independent model scope audit") (FS.finish frozenOld)
+    _ <- O.right (label++" independent model scope audit") (FS.finish x)
     O.checkSolver (label++" independent reverse-edge and frozen validation") False x y
   O.checkOutcome (label++" exact outcome/first error") True a b
   case (failedOld,failedNew) of

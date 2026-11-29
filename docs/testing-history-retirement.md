@@ -21,6 +21,10 @@ last complete archive of that infrastructure is commit
 - Map policy uses a sorted association-list specification at O0 and O2. The
   mutation trace checks contents, order, cached node counts and balance. Demand
   probes check exception order and value laziness.
+- Graph and session controls use functional graph rules, explicit equation
+  order, and reverse edges and scope tables reconstructed from the graph.
+  The permission tests evaluate the binding forest independently. These suites
+  share a single graph model, with no compile-time source hash pins.
 - Patricia file controls and artifact admission use the independent Python
   reader and schema under `tools/shared`. Named query controls compile the v7
   key model directly against the current AST.

@@ -8,7 +8,7 @@ import qualified MLF.Primitive as P
 import qualified MLF.Host.Base as B
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.IntMap as IM
-import qualified FrozenGraph as F
+import qualified GraphModel as F
 import qualified OracleTypes as Model
 import qualified CandidateGraph as C
 

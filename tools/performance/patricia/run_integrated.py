@@ -52,7 +52,7 @@ def main():
     record={'complete':False,'suite':a.suite,'performance_measured':False,
             'ABI_migration':'Haskell Int64 arithmetic; Patricia public collection representation',
             'historical_unbounded_or_BST_contract_claimed':False,'checks':[],'planned_checks':planned,
-            'driver_inputs':{str(p):H.sha(p) for p in [Path(__file__),HERE/'adapt_oracles.py',HERE/'legacy_controls.py',HERE/'frozen_oracles.py',HERE/'runtime_sources.py',hp,ROOT/'tools/performance/c4-local-transaction/contracts.py',ROOT/'tools/testing/receipt_selection.py']}}
+            'driver_inputs':{str(p):H.sha(p) for p in [Path(__file__),HERE/'adapt_oracles.py',HERE/'legacy_controls.py',HERE/'runtime_sources.py',hp,ROOT/'tools/performance/c4-local-transaction/contracts.py',ROOT/'tools/testing/receipt_selection.py']}}
     save=lambda:H.save(out/'receipt.json',record)
     save()
     try:
