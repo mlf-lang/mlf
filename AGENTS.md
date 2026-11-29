@@ -49,7 +49,9 @@ and explain `tests/golden/` inventory changes. [Test coverage](tests/README.md)
    `tools/performance/compiler-shapes/generate.py`. Register the family in
    `matrix.json`. Run `bench.py` with `--family` and `--size`. If feedback
    is slow, profile and reduce the example again.
-3. Optimize MLF until checks pass and median compilation wall time beats GHC’s on
+3. Optimization should focus on the general probelm the shape exposed, for example if mapM is slow, we should
+   first assess if there is a general way to speed up the problem. instead of rewriten places use mapM immediatly.
+4. Optimize MLF until checks pass and median compilation wall time beats GHC’s on
    identical source (`mlf_over_ghc < 1`). Only then reprofile the parent
    workload. Repeat until end-to-end timings confirm the original slowdown is
    gone. [Compiler-shapes harness](tools/performance/compiler-shapes/README.md#running-it)
