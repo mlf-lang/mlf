@@ -56,7 +56,11 @@ python3 -B tools/performance/sparse-contracts/run_controls.py \
 
 ## Direct reference fixtures
 
-The runner compiles the inference and class fixtures recorded in `oracle.json`
-and `classes-oracle.json`. Complete query-key expectations come from the shared
-[`NamedQueryModel.hs`](../source-key-builtins/NamedQueryModel.hs). The suite also
-checks rejection of indexed inputs before an undefined payload is evaluated.
+The current controls specify named inputs and expected contracts directly in
+`Main.hs`. They check selected bindings, source and lowered declaration order,
+generated selectors, rejection precedence, demand on partial values, and
+left-biased updates to the contract and key caches. The Fresh cases assert the
+lowered AST, calling convention, next counter and complete reserved-name set.
+Complete v7 keys are encoded from the expected groups with
+[`NamedQueryModel.hs`](../source-key-builtins/NamedQueryModel.hs).
+The runner records the source and model hashes for each execution.
