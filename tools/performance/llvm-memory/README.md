@@ -89,17 +89,15 @@ supported Linux hosts, not Darwin. No resource protection was disabled or raised
 
 ## Validation and reproducibility
 
-- `run_controls.py` compiles the ordinary `LegacyBase.hs` reference and the
-  current `MLF.Host.Base` module directly, alongside an independent Prelude
-  character-list oracle. Both owners use the requested O0/O2 policy, even when
-  the authenticated compiler producer was built at O0. The 94 fixtures cover
-  every scalar, slices around 256-scalar boundaries, supplementary characters,
-  combining sequences, empty inputs and exact bounds errors.
-- `LegacyBase.hs` contains the full old owner from
-  `9dfcd6625775819568eaaa5065f8dd1431df52f8`, with its module header renamed once.
-  It is a directly compilable fixture; running the controls requires no old Git
-  object, source inversion or current-source hash whitelist. The runner records
-  and rechecks the inputs actually used and preserves producer authentication.
+- `run_controls.py` compiles the current `MLF.Host.Base` at the requested O0/O2
+  level. It authenticates the producer before and after execution and pins the
+  test, owner and runner inputs. The 94 fixtures use Prelude character lists for
+  lengths, every scalar and slices around 256-scalar boundaries, including
+  supplementary characters, combining sequences and empty strings.
+- The bounds controls demand the scalar result or sliced string length and
+  check the public `HostError` payload and display text for both index bounds
+  and four invalid slices. Distinct failing arguments also check evaluation
+  order and that demanding the slice constructor enforces its bounds.
 - The historical full-owner transition checker and migration metadata were
   retired. Their original code and records remain available at
   `496dcae024cae1a93096d9bdb9d6b93e57359dc0`.

@@ -1,20 +1,18 @@
 {-# LANGUAGE OverloadedStrings #-}
--- Frozen host arithmetic is compiled without rewrite rules or unfoldings.
+-- Literal call sites exercise rewrite rules against independent Integer expectations.
 module Main where
 import Prelude
 import Control.Exception
 import Control.Monad
 import Data.IORef
-import Data.List (isInfixOf)
 import qualified MLF.Primitive as P
 import qualified MLF.Host.Base as C
-import qualified LegacyBase as L
 import qualified Data.Bits as Bits
 
 need label ok = unless ok (fail label)
 observe x = do
- r <- try (evaluate x) :: IO (Either SomeException P.Int)
- pure (either (Left . displayException) Right r)
+ r <- try (evaluate x) :: IO (Either C.HostError P.Int)
+ pure (either (\(C.HostError message) -> Left message) Right r)
 first :: P.Int
 first = C.failure "first operand"
 {-# NOINLINE first #-}
@@ -37,57 +35,61 @@ cases = [
 bitControls = do
  let values = [minBound,minBound+1,-65537,-1,0,1,7,255,256,65537,maxBound] :: [P.Int]
      amounts = [-1,0,1,4,7,8,16,31,32,63,64,65,maxBound] :: [P.Int]
-     operations = [(P.andInt,L.v_andInt),(P.orInt,L.v_orInt),(P.xorInt,L.v_xorInt),
-                   (P.shiftLInt,L.v_shiftLInt),(P.shiftRInt,L.v_shiftRInt),
-                   (P.unsignedShiftRInt,L.v_unsignedShiftRInt)]
- forM_ operations $ \(actual,original) ->
-  forM_ values $ \value -> forM_ (values++amounts) $ \amount -> do
-   wanted <- observe (original value amount)
+     operands = values ++ amounts
+ forM_ values $ \value -> forM_ operands $ \amount -> do
+  let x = toInteger value
+      y = toInteger amount
+      unsigned = x `mod` (2^64)
+      power = 2^amount
+      shifted result
+        | amount < 0 = Left "integer shift overflow"
+        | otherwise = Right (fromInteger result)
+      operations =
+        [ (P.andInt, Right (fromInteger (x Bits..&. y)))
+        , (P.orInt, Right (fromInteger (x Bits..|. y)))
+        , (P.xorInt, Right (fromInteger (Bits.xor x y)))
+        , (P.shiftLInt, shifted (if amount >= 64 then 0 else x*power))
+        , (P.shiftRInt, shifted (if amount >= 64 then if x < 0 then -1 else 0 else x `div` power))
+        , (P.unsignedShiftRInt, shifted (if amount >= 64 then 0 else unsigned `div` power))
+        ]
+  forM_ operations $ \(actual,wanted) -> do
    got <- observe (actual value amount)
-   need "bit operations preserve frozen values and errors" (wanted==got)
- forM_ values $ \value -> do
-  let integer=toInteger value; unsigned=integer `mod` (2^64)
-  forM_ values $ \other -> do
-   need "and agrees with unbounded-integer oracle" (P.andInt value other==fromInteger (integer Bits..&. toInteger other))
-   need "or agrees with unbounded-integer oracle" (P.orInt value other==fromInteger (integer Bits..|. toInteger other))
-   need "xor agrees with unbounded-integer oracle" (P.xorInt value other==fromInteger (Bits.xor integer (toInteger other)))
-  forM_ (filter (>=0) amounts) $ \amount -> do
-   let power=2^amount
-       left=if amount>=64 then 0 else fromInteger (integer*power)
-       right=if amount>=64 then if value<0 then -1 else 0 else fromInteger (integer `div` power)
-       logical=if amount>=64 then 0 else fromInteger (unsigned `div` power)
-   need "left shift agrees with integer ring" (P.shiftLInt value amount==left)
-   need "right shift agrees with integer quotient" (P.shiftRInt value amount==right)
-   need "logical shift agrees with unsigned quotient" (P.unsignedShiftRInt value amount==logical)
+   need ("bit operation on " ++ show (value,amount)) (got == wanted)
  -- Literal call sites exercise simplification after the new INLINE boundary.
  forM_ [\x->P.shiftLInt x (-1),\x->P.shiftRInt x 0,\x->P.unsignedShiftRInt x 8,
         \x->P.shiftLInt x 64,\x->P.shiftRInt x 255] $ \actual -> do
   got <- observe (actual first)
-  need "literal shifts preserve left operand priority" (case got of Left e->isInfixOf "first operand" e;_->False)
+  need "literal shifts preserve left operand priority" (got == Left "first operand")
 main = do
  bitControls
  forM_ cases $ \(constant,functions,branch) -> do
-  let originals = [\x -> L.v_seq x constant, \x -> L.v_quotInt x constant,
-        \x -> L.v_remInt x constant, \x -> L.v_addInt x constant, \x -> L.v_mulInt x constant]
-  forM_ (zip functions originals) $ \(actual,original) -> do
+  let c = toInteger constant
+      divide op x
+        | c == 0 = Left "integer division by zero"
+        | otherwise = Right (fromInteger (op (toInteger x) c))
+      expectations =
+        [ const (Right constant), divide quot, divide rem
+        , \x -> Right (fromInteger (toInteger x + c))
+        , \x -> Right (fromInteger (toInteger x * c))
+        ]
+  forM_ (zip functions expectations) $ \(actual,expected) -> do
    forM_ [minBound,minBound+1,-65537,-8,-1,0,1,7,8,65537,maxBound] $ \value -> do
-    wanted <- observe (original value)
     got <- observe (actual value)
-    need "exact frozen arithmetic and failures" (wanted == got)
+    need ("literal arithmetic on " ++ show (value,constant)) (got == expected value)
    got <- observe (actual first)
-   need "left operand precedes a total literal and zero division" (case got of Left e -> isInfixOf "first operand" e; _ -> False)
+   need "left operand precedes a total literal and zero division" (got == Left "first operand")
   got <- observe (branch first)
-  need "literal result cannot discard condition demand" (case got of Left e -> isInfixOf "first operand" e; _ -> False)
+  need "literal result cannot discard condition demand" (got == Left "first operand")
  forM_ [P.addInt,P.subInt,P.mulInt,P.quotInt,P.remInt,P.andInt,P.orInt,P.xorInt,P.shiftLInt,P.shiftRInt,P.unsignedShiftRInt] $ \operation -> do
   got <- observe (operation first second)
-  need "unknown operands retain left-before-right order" (case got of Left e -> isInfixOf "first operand" e; _ -> False)
+  need "unknown operands retain left-before-right order" (got == Left "first operand")
  forM_ [P.quotInt,P.remInt] $ \operation -> do
   got <- observe (operation first 0)
-  need "variable call retains zero error priority" (case got of Left e -> isInfixOf "first operand" e; _ -> False)
+  need "variable call retains zero error priority" (got == Left "first operand")
  ref <- newIORef False
  let action = P.ioReturn (P.seq first 1)
  action >> writeIORef ref True
  readIORef ref >>= need "unused IO result remains lazy"
- got <- try (action >>= evaluate) :: IO (Either SomeException P.Int)
- need "reused IO action still demands its result" (case got of Left e -> isInfixOf "first operand" (displayException e); _ -> False)
- putStrLn "PASS literal arithmetic, frozen errors, nested demand and lazy IO results"
+ got <- try (action >>= evaluate) :: IO (Either C.HostError P.Int)
+ need "reused IO action still demands its result" (case got of Left (C.HostError e) -> e == "first operand"; _ -> False)
+ putStrLn "PASS literal arithmetic, exact errors, nested demand and lazy IO results"
