@@ -9,7 +9,7 @@ The 50 reviewed families still partition the 541 legacy fixture actions. The
 541 IDs consist of the existing family ID, a slash, and the original action
 label with each character other than ASCII alphanumerics, hyphen, or dot
 escaped as `_DECIMAL_`. The case name remains the exact original label.
-The 593 expected matrix rows keep their reviewed fixture labels, original
+The 599 expected matrix rows keep their reviewed fixture labels, original
 execution order, and interpreter/LLVM pairing. The compatibility row format
 remains `{label,index,backends}`. Each new backend observation identifies its
 case, coordinate within that case, backend, checked target digest, supervisor
@@ -24,7 +24,9 @@ The counts for surviving labels come from the [575-row compact-GC report](https:
 each execute one row in the current fixture sources. They cover one IO case,
 four prelude cases, one surface case, eight guard cases, three numeric
 specializations, nine numeric runtime cases, and two primitive failures.
-Removing ten retired labels and adding these rows gives 593.
+Removing ten retired labels and adding these rows gives 593. Two existing
+Prelude API fixtures also execute the text, expression AST, and program AST
+entry points on both backends. These six rows bring the total to 599.
 
 Family, coverage, and matrix journals keep the first eight appended rows in
 the ordinary JSONL file. Larger runs group further rows in 16-row blocks in a sibling

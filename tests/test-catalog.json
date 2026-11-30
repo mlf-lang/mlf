@@ -4143,7 +4143,7 @@
       ],
       "evidence": {
         "kind": "matrix",
-        "rows": 0,
+        "rows": 6,
         "fixtures": 10,
         "labels": [
           "prelude: every compiler API imports the prelude",
@@ -4158,8 +4158,8 @@
           "prelude: unused imports preserve unrelated class method"
         ],
         "row_counts": [
-          0,
-          0,
+          3,
+          3,
           0,
           0,
           0,
