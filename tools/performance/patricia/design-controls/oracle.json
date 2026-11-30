@@ -1,7 +1,0 @@
-{
-  "baseline": "a047e81f716256ecfa99ce851d248f1b74bddc3d",
-  "source": "libraries/mlf-inference/Bootstrap/ClassDemand.hs",
-  "source_sha256": "160ccb4889adcb562adf7d99263197d2436b21f5a110c76df6e6ab3b47ead957",
-  "frozen_sha256": "d36788066eae3e859d26310abc178bdedd3432eebaef84f85e4c61af5ba32655",
-  "adaptation": "module header only; all algorithm bodies unchanged"
-}

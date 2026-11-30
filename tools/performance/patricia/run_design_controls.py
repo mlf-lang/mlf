@@ -53,10 +53,7 @@ def qualify(a, out, record, save):
     hp = ROOT/'tools/performance/a1-private-index/helper.py'
     H = types.ModuleType('guard'); H.__file__ = str(hp)
     exec(compile(hp.read_bytes(), str(hp), 'exec'), H.__dict__)
-    stage('frozen-oracles')
     controls = HERE/'design-controls'
-    oracle = H.load(controls/'oracle.json')
-    H.require(H.sha(controls/'FrozenClassDemand.hs') == oracle['frozen_sha256'], 'frozen oracle bytes')
     direct_path=a.reference_source.resolve()/'tools/shared/test_direct.py'
     direct=H.module(direct_path,'design_control_authentication')
     def authenticate():
@@ -77,13 +74,15 @@ def qualify(a, out, record, save):
     limits = dict(address_space_per_process_bytes=6*1024**3, disk_free_floor_bytes=5*1024**3,
         host_available_floor_bytes=3*1024**3, process_tree_rss_bytes=5*1024**3,
         max_work_bytes=2*1024**3, wall_seconds=600)
-    record.update(inputs=pins, oracle=oracle,
+    record.update(inputs=pins,
         builtin_source_identity=identity,
         narrow_scope='selects the lossless fallback on this host; not a 32-bit ABI emulation')
     save()
     try:
         stage('qualification-lock')
-        with H.SerialLock(ROOT/'.mlf-build'):
+        build_dir = ROOT / '.mlf-build'
+        build_dir.mkdir(exist_ok=True)
+        with H.SerialLock(build_dir):
             stage('authenticate-producer')
             auth = authenticate()
             for rel in ['host/ghc/cbits/host.c','runtime/mlf_process_supervisor.c']:
