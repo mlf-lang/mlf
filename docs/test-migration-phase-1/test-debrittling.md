@@ -48,8 +48,8 @@ The distinctions are concrete:
   endpoint of a historical chain have been removed.
 - The immutable UTF-8 migration audit and its `source_contract.py` chain are
   retired. `llvm-unicode-memory` directly compiles current `MLF.Host.Base`,
-  the ordinary `LegacyBase.hs` reference and independent Unicode controls at
-  O0/O2, with this run's input identities and no Git-history dependency.
+  with independent character-list and exact host exception controls at O0/O2.
+  Each run records its input identities.
 - Figure12 reference data comes from `720dd649627fbf8b19c7447493a4fdf6fd05eb39`.
   Its cases, signatures, expected types and repairs were compared with the
   old decoder at `171717ad` before removing that decoder. Native Figure12 tests
