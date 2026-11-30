@@ -90,8 +90,9 @@ function verifyPartition(value) {
   assert.ok(Object.keys(entry.strategy.matrix).every(key=>['include','exclude'].includes(key)));
   assert.deepEqual(entry.strategy.matrix.exclude || [],[]);
   const legs=entry.strategy.matrix.include;
-  assert.equal(legs.length,2);
-  assert.deepEqual(legs.map(leg=>String(leg.optimization)).sort(),['0','2']);
+  assert.deepEqual(legs.filter(leg=>String(leg.optimization)==='0').map(leg=>leg.backend_shard).sort(),[1,2,3]);
+  assert.equal(legs.filter(leg=>leg.suite==='routine' && String(leg.optimization)==='0').length,1);
+  assert.deepEqual(legs.filter(leg=>String(leg.optimization)!=='0').map(leg=>[leg.suite,String(leg.optimization)]),[['optimizer','2']]);
   for (const leg of legs) assert.equal(typeof leg.suite,'string');
   for (const event_name of ['pull_request','push','workflow_dispatch']) for (const windows_runtime_only of [false,true]) {
     assert.equal(selected(entry,{github:{event_name,event:{pull_request:{labels:[]}}},inputs:{windows_runtime_only}}),
@@ -139,8 +140,9 @@ function verifyPartition(value) {
     'tools/shared/test_recursive_managed.py','tools/shared/test_guest_framework.py','tools/shared/test_guest_state_laws.py',
     'tools/shared/test_io_action_sharing.py','tools/shared/test_header_validation_adapter.py'];
   for (const leg of legs) {
-    for (const name of routine) assert.equal(selected(command(value,name),{matrix:leg}),String(leg.optimization)==='0',name);
+    for (const name of routine) assert.equal(selected(command(value,name),{matrix:leg}),leg.suite==='routine',name);
     for (const name of optimized) assert.equal(selected(command(value,name),{matrix:leg}),String(leg.optimization)==='2',name);
+    if (!['routine','optimizer'].includes(leg.suite)) continue;
     const framework=command(value,'--output .mlf-build/framework-direct --suite '+(String(leg.optimization)==='0'?'all':'controls'));
     assert.equal(selected(framework,{matrix:leg}),true);
     const expected=['python3','tools/shared/test_framework_direct.py','--build-receipt','.mlf-build/shared-ghc/receipt.json',
@@ -171,18 +173,21 @@ function verifyPartition(value) {
   const campaign=command(value,'runtime/mlf_build_runner.c');
   const parity=campaignStep(value,'parity');
   const lifecycle=command(value,'--locked test --target lifecycle');
-  const backends=campaignStep(value,'backends');
+  const backends=command(value,'tools/testing/backend_shard.py');
+  assert.ok(!backends['continue-on-error']);
   const indexvec=command(value,'tests/indexvec/run.py');
   assert.ok(campaign.id && lifecycle.id);
   for (const leg of legs) for (const cancelled of [false,true]) for (const buildState of ['success','failure','skipped']) {
     for (const toolState of ['success','failure','skipped']) for (const lifecycleState of ['success','failure','skipped']) {
       const ctx=context(leg,{[producer.id]:buildState,[campaign.id]:toolState,[lifecycle.id]:lifecycleState},cancelled);
-      const routine=String(leg.optimization)==='0' && !cancelled;
-      assert.equal(selected(campaign,ctx),routine && buildState==='success');
+      const routine=leg.suite==='routine' && !cancelled;
+      const hosted=String(leg.optimization)==='0' && !cancelled;
+      const runBackends=hosted && toolState==='success' && (leg.suite!=='routine' || lifecycleState==='success');
+      assert.equal(selected(campaign,ctx),hosted && buildState==='success');
       assert.equal(selected(parity,ctx),routine && toolState==='success');
       assert.equal(selected(lifecycle,ctx),routine && buildState==='success' && toolState==='success');
-      assert.equal(selected(backends,ctx),routine && lifecycleState==='success');
-      assert.equal(selected(actionStep(entry,'./.github/actions/prepare-backend-drivers'),ctx),routine && lifecycleState==='success');
+      assert.equal(selected(backends,ctx),runBackends);
+      assert.equal(selected(actionStep(entry,'./.github/actions/prepare-backend-drivers'),ctx),runBackends);
       assert.equal(selected(indexvec,ctx),!cancelled && buildState==='success' && String(leg.optimization)==='2');
     }
   }
@@ -334,22 +339,30 @@ function verifyCampaignCalls(value) {
     for (const name of ['compiler-tests','mlfpkg']) fixtureProgram(root,name,variables);
     fs.mkdirSync(path.join(root,'tools/release'),{recursive:true});
     fs.writeFileSync(path.join(root,'tools/release/native-environment.sh'),'# Environment setup is covered by its own controls.\n');
-    for (const group of ['parity','backends']) {
-      const step=campaignStep(value,group);
+    const toolset=root+'/.mlf-build/shared-ghc/bin';
+    {
+      const step=campaignStep(value,'parity');
       const options={cwd:root,variables};
       const calls=argvCalls(step,{},options);
-      const toolset=root+'/.mlf-build/shared-ghc/bin';
-      const argv=['compiler-tests',group,'--manager',toolset+'/mlfpkg','--compiler',toolset+'/emlf',
-        '--build-dir',root+'/.mlf-build/compiler-tests/'+group,'--cache-dir',root+'/.mlf-build/cache'];
-      if (group==='parity') argv.push('--compiler-receipt',root+'/.mlf-build/shared-ghc/receipt.json');
+      const argv=['compiler-tests','parity','--manager',toolset+'/mlfpkg','--compiler',toolset+'/emlf',
+        '--build-dir',root+'/.mlf-build/compiler-tests/parity','--cache-dir',root+'/.mlf-build/cache'];
+      argv.push('--compiler-receipt',root+'/.mlf-build/shared-ghc/receipt.json');
       assert.deepEqual(calls,[{argv,MLF_BUILD_RUNNER:toolset+'/mlf-build-runner',MLF_PACKAGE_MANAGER:''}]);
       requireFailurePropagation(step.run,options,calls);
+    }
+    const backend=command(value,'tools/testing/backend_shard.py');
+    for (const matrix of native(value).strategy.matrix.include.filter(leg=>leg.backend_shard)) {
+      const options={cwd:root,variables};
+      const script=render(backend.run,{matrix});
+      const calls=argvCalls(backend,{matrix},options);
+      assert.deepEqual(calls,[{argv:['python3','-B','tools/testing/backend_shard.py',String(matrix.backend_shard),toolset,
+        root+'/.mlf-build/compiler-tests/backends',root+'/.mlf-build/cache'],MLF_BUILD_RUNNER:toolset+'/mlf-build-runner',MLF_PACKAGE_MANAGER:''}]);
+      requireFailurePropagation(script,options,calls);
     }
     const step=command(value,'--locked test --target lifecycle');
     const options={cwd:root,variables};
     const calls=argvCalls(step,{},options);
     assert.equal(calls.length,1);
-    const toolset=root+'/.mlf-build/shared-ghc/bin';
     assert.deepEqual(calls,[{argv:['mlfpkg','--manifest','testing/tools/mlf-package.json','--compiler',toolset+'/emlf',
       '--runtime',root+'/runtime/mlf_runtime.c','--build-dir',root+'/.mlf-build/compiler-tests/lifecycle',
       '--cache-dir',root+'/.mlf-build/cache','--locked','test','--target','lifecycle'],
