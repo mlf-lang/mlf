@@ -65,15 +65,15 @@ projection label old expanded current first fresh equations = do
   O.assert (label++" complete contiguous fresh interval") (map fst fresh==[first..stop-1])
   forM_ (zip [0..] originals) $ \(rank,(identity,_)) -> do
     O.assert (label++" compact rank equals original full selected tree")
-      (S.expandedCompact first stop selected identity == FS.rankIdentity identity 0 (L.fullSelected expected))
+      (S.expandedCompact first stop selected identity == independentRank identity originals)
     inverse <- O.right (label++" checked inverse") (S.expandedOriginal first total selected rank)
     O.assert (label++" exact inverse identity") (inverse==identity)
   forM_ [-1,total,total+1,2^60] $ \position ->
-    case (FS.selectIdentity position (L.fullSelected expected),S.expandedOriginal first total selected position) of
+    case (independentOriginal position originals,S.expandedOriginal first total selected position) of
       (T.Left a,T.Left b) -> O.assert (label++" out-of-range inverse exact error") (B.v_eqString a b)
       _ -> errorWithoutStackTrace (label++" invalid compact inverse accepted")
   forM_ [minimum (map fst originals)-1,stop,stop+1] $ \identity -> do
-    a <- captureInteger (FS.rankIdentity identity 0 (L.fullSelected expected))
+    a <- captureInteger (independentRank identity originals)
     b <- captureInteger (S.expandedCompact first stop selected identity)
     O.assert (label++" missing/out-of-range compact exact panic")
       (a==b && case a of Left _->True;_->False)
@@ -83,6 +83,27 @@ projection label old expanded current first fresh equations = do
     O.assert "hand-authored compact local Graph including hidden stub 9"
       (O.sameGraphPhysical L.baseLocalLiteral (L.localGraph expected))
     O.assert "hand-authored compact equation" (L.localEquations expected==[(5,2)])
+
+independentRank :: B.Int -> [(B.Int,T.Node)] -> B.Int
+independentRank identity entries = case before identity entries of
+  T.Nothing -> errorWithoutStackTrace "HostError \"map key not found\""
+  T.Just rank -> rank
+  where
+    before _ [] = T.Nothing
+    before wanted ((key,_):rest)
+      | wanted == key = T.Just 0
+      | otherwise = case before wanted rest of
+          T.Nothing -> T.Nothing
+          T.Just rank -> T.Just (rank+1)
+
+independentOriginal :: B.Int -> [(B.Int,T.Node)] -> T.Either B.String B.Int
+independentOriginal position entries
+  | position < 0 = T.Left "scope placeholder escaped local unification"
+  | otherwise = select position entries
+  where
+    select _ [] = T.Left "scope placeholder escaped local unification"
+    select 0 ((identity,_):_) = T.Right identity
+    select n (_:rest) = select (n-1) rest
 
 fixture :: F.Fixture -> IO ()
 fixture (F.Fixture label input source target wantedAdmitted wantedSuccess topology) = do
