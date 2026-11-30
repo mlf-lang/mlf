@@ -169,9 +169,12 @@ demand and failed-write behavior.
 
 Run `run_design_controls.py --reference-producer PRODUCER --reference-source SOURCE
 --output FRESH_DIRECTORY` before the ordinary installation build. It checks all
-shared modules, O0/O2, the narrower-host fallback, 150 frozen planner cases and
+shared modules, O0/O2, the narrower-host fallback, 150 planner state and diagnostic cases and
 529 identity-inventory cases, plus signed rank/select and demand probes.
-The planner reference and the identity visitor live in `design-controls`.
+The planner checks derive the complete slot and transition tables, node sets
+and update count from two successive uses in the shared frame fixture.
+They check invalid inputs against their first diagnostic. The shared
+`MLF.Tests.ClassDemand` suite also exercises the general solver.
 The visitor collects identifiers in `Data.Set Int64` and compares their
 signed enumeration and exception behavior to the compiler's inventory.
 The runner rejects a stale canonical builtin source identity before compiling;
