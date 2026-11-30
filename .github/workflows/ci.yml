@@ -101,6 +101,13 @@ jobs:
         include:
           - optimization: '0'
             suite: routine
+            backend_shard: 1
+          - optimization: '0'
+            suite: backends-2
+            backend_shard: 2
+          - optimization: '0'
+            suite: backends-3
+            backend_shard: 3
           - optimization: '2'
             suite: optimizer
     steps:
@@ -131,7 +138,7 @@ jobs:
           python3 tools/shared/build.py --bootstrap-only --optimization '${{ matrix.optimization }}' --build-dir .mlf-build/shared-ghc
           jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
       - name: Preserve actual builtin generation after freshness failure
-        if: failure() && steps.shared_build.outcome == 'failure' && (matrix.suite == 'routine' || matrix.suite == 'optimizer')
+        if: failure() && steps.shared_build.outcome == 'failure'
         timeout-minutes: 16
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 900 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 16 --disk-free-mib 4096 .mlf-build/builtin-generation-guard python3 -B tools/shared/generate_builtin_evidence.py --root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/builtin-generation-guard/results --timeout 600
@@ -283,7 +290,7 @@ jobs:
           python3 -B tools/testing/run.py framework-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/framework-direct --suite all --suite-timeout 5400
       - name: Build shared hosted campaign tools
         id: hosted_campaign_tools
-        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.suite == 'routine' }}
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimization == '0' }}
         run: |
           clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o .mlf-build/shared-ghc/bin/mlf-build-runner
       - name: Exercise compiler build strategies with hosted tools
@@ -320,17 +327,17 @@ jobs:
             --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
       - name: Prepare and cache verified hosted backend drivers
-        if: ${{ !cancelled() && steps.native_lifecycle.outcome == 'success' && matrix.suite == 'routine' }}
+        if: ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' && (matrix.suite != 'routine' || steps.native_lifecycle.outcome == 'success') }}
         uses: ./.github/actions/prepare-backend-drivers
       - name: Exercise hosted backend matrix
-        if: ${{ !cancelled() && steps.native_lifecycle.outcome == 'success' && matrix.suite == 'routine' }}
+        if: ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' && (matrix.suite != 'routine' || steps.native_lifecycle.outcome == 'success') }}
         run: |
           set -euo pipefail
           . tools/release/native-environment.sh
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
-          "$toolset/compiler-tests" backends --manager "$toolset/mlfpkg" --compiler "$toolset/emlf" \
-            --build-dir "$PWD/.mlf-build/compiler-tests/backends" --cache-dir "$PWD/.mlf-build/cache"
+          python3 -B tools/testing/backend_shard.py '${{ matrix.backend_shard }}' "$toolset" \
+            "$PWD/.mlf-build/compiler-tests/backends" "$PWD/.mlf-build/cache"
       - name: Check batched inlining against frozen optimizer
         if: matrix.optimization == '2'
         run: |
