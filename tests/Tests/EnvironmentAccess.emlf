@@ -85,12 +85,32 @@ captureBoundarySource count independent =
  " = let value = " ++ S.intercalate " + " names ++ " in Box value value; main = do { input <- getLine; let base = readInt input; let box = make " ++
  values ++ "; case box of { Box first second -> do { printInt first; printInt second } }; observePair (build (Fields " ++ values ++ ")) };"
 
+-- A private thunk can also receive a single captured value in %env. Only
+-- count calls whose destination reads the last slot of the tested frame.
+forwardsCaptureFrame width llvm =
+ let rows = H.lines llvm in
+ let calls = S.filter (OS.ends ", ptr %env)") rows in
+ let lastSlot = "getelementptr i8, ptr %env, i64 " ++ showInt (8 * width) in
+ let rec
+     search : String -> [] String -> Bool
+     search name remaining = case remaining of
+       [] -> false
+       (:) line rest ->
+         if OS.starts "define private ptr @mlf.code." line then
+           let header = OS.drop (stringLength "define private ptr ") line in
+           search (S.head (OS.split 40 header)) rest
+         else if eqString line "}" then search "" rest
+         else if S.not (eqString name "") && OS.ends lastSlot line then
+           S.any (OS.ends ("call ptr @mlf_thunk(ptr " ++ name ++ ", ptr %env)")) calls || search "" rest
+         else search name rest
+ in search "" rows
+
 environmentAccessTests backends = S.append (originalEnvironmentAccessTests backends)
  (S.map (\count -> (,) ("environment slots: captured thunk boundary " ++ showInt count) (do
   let independent = count == 28
   term <- checked (captureBoundarySource count independent)
   llvm <- S.either B.failCase return (emitLLVMIO term)
-  let forwarded = S.any (\line -> H.contains "call ptr @mlf_thunk(ptr @mlf.code." line && H.contains ", ptr %env)" line) (H.lines llvm)
+  let forwarded = forwardsCaptureFrame count llvm
   B.assertCase (H.eq forwarded independent) "nested thunk did not respect the incoming capture layout"
   result <- B.execute backends IOEntry (Input "19\n" false) term
   S.either (S.compose B.failCase H.show) return (B.outcome result)
