@@ -366,6 +366,8 @@ transportNames term = let identities = IS.toList (IS.fromList (collectNames term
 collectNames : XTerm -> [] Int
 collectNames term = case term of
   XVarTerm n -> (:) (S.nameId n) []
+  XProjection rows selected -> (:) (S.nameId selected) (S.map (\((,,) name _ _) -> S.nameId name) rows)
+  XInstantiationSpine name rows -> (:) (S.nameId name) (S.concatMap (\((,,) _ _ operand) -> collectNames operand) rows)
   XAbs n _ b -> (:) (S.nameId n) (collectNames b)
   XApp f a -> S.append (collectNames f) (collectNames a)
   XTypeAbs _ _ b -> collectNames b
@@ -383,6 +385,9 @@ transportPattern table pattern = case pattern of
 rewriteNames : Map Int Int -> XTerm -> XTerm
 rewriteNames table term = case term of
   XVarTerm n -> XVarTerm (transportName table n)
+  XProjection rows selected -> X.mapProjection (transportName table) (\variable -> variable) rows selected
+  XInstantiationSpine name rows -> XInstantiationSpine (transportName table name)
+    (S.map (\((,,) ty result operand) -> (,,) ty result (rewriteNames table operand)) rows)
   XAbs n t b -> XAbs (transportName table n) t (rewriteNames table b)
   XApp f a -> XApp (rewriteNames table f) (rewriteNames table a)
   XTypeAbs a t b -> XTypeAbs a t (rewriteNames table b)
