@@ -161,6 +161,10 @@ def check_pinned_link(runner, compiler, dep, package, linked, expected):
         raise ValueError('pinned inputs differ from the checked crate and target')
     command = next(row['argv'] for row in package['commands']
                    if linked[dep]['path'] in row['argv'] and any(Path(arg).name == 'runtime.o' for arg in row['argv']))
+    # The edited build may reuse program.o. The cold build recorded its IR compiler flags.
+    cold = json.loads((runner.output / 'package-cold.build-report.json').read_text())
+    object_command = next(row['argv'] for row in cold['commands']
+                          if '-c' in row['argv'] and Path(row['argv'][-1]).name == 'program.o')
     native_objects = {row['path'] for row in linked.values()}
 
     def emit(name, wanted=None):
@@ -185,11 +189,15 @@ def check_pinned_link(runner, compiler, dep, package, linked, expected):
             raise ValueError(name + ' selected the wrong dependency implementation')
         llvm = work / (name + '.ll')
         llvm.write_bytes(result.stdout)
+        obj = work / (name + '.o')
+        compile_args = [llvm if Path(arg).name == 'program.ll' else arg
+                        for arg in object_command[:object_command.index('-o')]]
+        runner.run(name + '-object', [*compile_args, '-o', obj])
         binary = work / (name + '.bin')
         argv = []
         for arg in command[:command.index('-o')]:
             if Path(arg).name == 'program.o':
-                argv.extend([llvm, *[row['path'] for row in observed['objects']]])
+                argv.extend([obj, *[row['path'] for row in observed['objects']]])
             elif arg not in native_objects:
                 argv.append(arg)
         runner.run(name + '-link', [*argv, '-o', binary])
