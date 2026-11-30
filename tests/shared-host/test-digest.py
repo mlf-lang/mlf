@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='mlf-digest-') as tmp:
                         str(root/'runtime/mlf_process_supervisor.c'), '-o', str(out/variant)], check=True)
     cases = {'empty': b'', 'abc': b'abc', 'allbytes': bytes(range(256))}
     rng = random.Random(94821)
-    for size in [55, 56, 63, 64, 65, 65535, 65536, 65537, 131137, 1048579]:
+    for size in [55, 56, 63, 64, 65, 1023, 1024, 1025, 65535, 65536, 65537, 131137, 1048579]:
         cases[str(size)] = bytes(rng.randrange(256) for _ in range(size))
     for name, data in cases.items():
         path = out/name; path.write_bytes(data); want = hashlib.sha256(data).hexdigest()+'\n'

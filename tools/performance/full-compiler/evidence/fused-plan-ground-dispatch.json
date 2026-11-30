@@ -1,0 +1,487 @@
+{
+  "parent": "2d971a8695540f0837f05eed4d98ebe63d96dc0d",
+  "candidate_source_patch_sha256": "a51df991c4df533b542bac39765fb78fcea68cb29d2370163d756f55c431925a",
+  "upstream_target": "13751c08c807a64a5790381f4c14bb085f1da888",
+  "host": "Intel Core i9-14900K, Ubuntu 24.04.5 under WSL2, x86-64",
+  "toolchain": "GHC 9.14.1 -O2 -j1, Clang 18.1.3 -O2",
+  "cohorts": {
+    "upstream": {
+      "cpu": 2,
+      "modules": 103,
+      "source_bytes": 6369734,
+      "manifest_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+      "ratio": 1.2705857969145578,
+      "mlf_seconds": 165.24940050058018,
+      "ghc_seconds": 130.05764813510865,
+      "runs": [
+        {
+          "position": 0,
+          "lane": "mlf-native",
+          "wall_seconds": 154.089082985,
+          "peak_tree_rss_bytes": 1854377984,
+          "peak_process_rss_bytes": 1380728832,
+          "inferred_groups": 6585,
+          "reused_groups": 0,
+          "fresh_shared_modules": null,
+          "program_sha256": "dd224c46df5199367c0bd439d6d261ea374adb012b615a919142f6ac5523b6a7",
+          "receipt_sha256": "cc456b621885a4e2480ddbbb9bf9679c90a62055838460c70c7b74692c574994",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 109.246067111,
+              "user_seconds": 101.206203,
+              "system_seconds": 5.180021,
+              "max_individual_process_rss_bytes": 934744064
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 44.557799982,
+              "user_seconds": 42.503279,
+              "system_seconds": 0.6480929999999999,
+              "max_individual_process_rss_bytes": 1380728832
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.252505078,
+              "user_seconds": 0.056373,
+              "system_seconds": 0.044494,
+              "max_individual_process_rss_bytes": 75153408
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "lane": "ghc-native",
+          "wall_seconds": 125.918730002,
+          "peak_tree_rss_bytes": 1268453376,
+          "peak_process_rss_bytes": 1026990080,
+          "inferred_groups": null,
+          "reused_groups": null,
+          "fresh_shared_modules": 103,
+          "program_sha256": "971594e705e8323256d0352f615117fa2b5cc4d15bab779c653101e2a56b64be",
+          "receipt_sha256": "c034e316f347853661855fee24cd0f8a97c975828b454be4151f9119debcc820",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 125.886177169,
+              "user_seconds": 122.60341,
+              "system_seconds": 1.390421,
+              "max_individual_process_rss_bytes": 1026990080
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "lane": "ghc-native",
+          "wall_seconds": 134.332611504,
+          "peak_tree_rss_bytes": 1299386368,
+          "peak_process_rss_bytes": 1029087232,
+          "inferred_groups": null,
+          "reused_groups": null,
+          "fresh_shared_modules": 103,
+          "program_sha256": "971594e705e8323256d0352f615117fa2b5cc4d15bab779c653101e2a56b64be",
+          "receipt_sha256": "d0f5684602d1c1da715ef5bb4c12330d277c7e30c4b6bc1452f16f405d2212c2",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 134.296280455,
+              "user_seconds": 129.076443,
+              "system_seconds": 1.469133,
+              "max_individual_process_rss_bytes": 1029087232
+            }
+          ]
+        },
+        {
+          "position": 3,
+          "lane": "mlf-native",
+          "wall_seconds": 177.218034119,
+          "peak_tree_rss_bytes": 1394360320,
+          "peak_process_rss_bytes": 1380466688,
+          "inferred_groups": 6585,
+          "reused_groups": 0,
+          "fresh_shared_modules": null,
+          "program_sha256": "dd224c46df5199367c0bd439d6d261ea374adb012b615a919142f6ac5523b6a7",
+          "receipt_sha256": "19642ddc1fef02671d49bdedce23ae520a972ebdae196ec925896daa7d5f422c",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 126.628469027,
+              "user_seconds": 117.498331,
+              "system_seconds": 5.325961,
+              "max_individual_process_rss_bytes": 934748160
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 50.237678182,
+              "user_seconds": 47.754743,
+              "system_seconds": 0.6866329999999999,
+              "max_individual_process_rss_bytes": 1380466688
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.309494452,
+              "user_seconds": 0.048139999999999995,
+              "system_seconds": 0.064147,
+              "max_individual_process_rss_bytes": 75153408
+            }
+          ]
+        }
+      ],
+      "oracles": [
+        {
+          "commands": 12,
+          "raw_type_llvm_error_equal": true,
+          "authored_output": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+          "sha256": "f2e7754925307d02b9482926513ab97a60e7633ad20da758c8ea44e0b5b30be5"
+        },
+        {
+          "commands": 12,
+          "raw_type_llvm_error_equal": true,
+          "authored_output": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+          "sha256": "c3344e906bad85091ac1164d5edb5aa7c0e9911b427642bba6b9a6adf040c2e6"
+        }
+      ]
+    },
+    "own": {
+      "cpu": 26,
+      "modules": 103,
+      "source_bytes": 6380120,
+      "manifest_sha256": "4274b4e74699cf5c5925f21d811d3820179eaa9cf026c8c2d1210407b0f421cd",
+      "ratio": 1.0814394578572952,
+      "mlf_seconds": 159.22397301858936,
+      "ghc_seconds": 147.23336739910235,
+      "runs": [
+        {
+          "position": 0,
+          "lane": "mlf-native",
+          "wall_seconds": 157.015491973,
+          "peak_tree_rss_bytes": 1407655936,
+          "peak_process_rss_bytes": 1394024448,
+          "inferred_groups": 6594,
+          "reused_groups": 0,
+          "fresh_shared_modules": null,
+          "program_sha256": "c52e5ecad81543108d7859c37c1efd5be0b8634e49d661db87e2f855a53c086f",
+          "receipt_sha256": "98aebf09430e568b709c225e0ecc0db16e9e9d028f1c98e156268c566a5b28cb",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 109.200980831,
+              "user_seconds": 101.502693,
+              "system_seconds": 4.830902,
+              "max_individual_process_rss_bytes": 931618816
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 47.524218486,
+              "user_seconds": 45.147633,
+              "system_seconds": 0.717384,
+              "max_individual_process_rss_bytes": 1394024448
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.258307919,
+              "user_seconds": 0.052966,
+              "system_seconds": 0.052966,
+              "max_individual_process_rss_bytes": 75165696
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "lane": "ghc-native",
+          "wall_seconds": 150.400132021,
+          "peak_tree_rss_bytes": 1321406464,
+          "peak_process_rss_bytes": 1019912192,
+          "inferred_groups": null,
+          "reused_groups": null,
+          "fresh_shared_modules": 103,
+          "program_sha256": "6075723a56b8f355b2bddd783dbaf41590a499944958378e5ff4f3524a3731a1",
+          "receipt_sha256": "61fa4db9196a43fe5ac3e679f3b21b68063694eb699863d736a21e4c5e62dd53",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 150.360690664,
+              "user_seconds": 143.742713,
+              "system_seconds": 1.773218,
+              "max_individual_process_rss_bytes": 1019912192
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "lane": "ghc-native",
+          "wall_seconds": 144.133280898,
+          "peak_tree_rss_bytes": 1329012736,
+          "peak_process_rss_bytes": 1007333376,
+          "inferred_groups": null,
+          "reused_groups": null,
+          "fresh_shared_modules": 103,
+          "program_sha256": "6075723a56b8f355b2bddd783dbaf41590a499944958378e5ff4f3524a3731a1",
+          "receipt_sha256": "84a4279b1c2c4e98fdd5fd61096a0556ca8ba9525b7425cbefbc621c26249dec",
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 144.080476561,
+              "user_seconds": 140.184646,
+              "system_seconds": 1.6453259999999998,
+              "max_individual_process_rss_bytes": 1007333376
+            }
+          ]
+        },
+        {
+          "position": 3,
+          "lane": "mlf-native",
+          "wall_seconds": 161.463517168,
+          "peak_tree_rss_bytes": 1407664128,
+          "peak_process_rss_bytes": 1394032640,
+          "inferred_groups": 6594,
+          "reused_groups": 0,
+          "fresh_shared_modules": null,
+          "program_sha256": "c52e5ecad81543108d7859c37c1efd5be0b8634e49d661db87e2f855a53c086f",
+          "receipt_sha256": "cc305a0308abbe4a8f39800905adac6b37b75661097d6aa9392c7b380e115a60",
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 114.6536925,
+              "user_seconds": 106.928454,
+              "system_seconds": 4.885706,
+              "max_individual_process_rss_bytes": 931622912
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 46.497345054,
+              "user_seconds": 44.422903,
+              "system_seconds": 0.611852,
+              "max_individual_process_rss_bytes": 1394032640
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.26829305,
+              "user_seconds": 0.065563,
+              "system_seconds": 0.041787,
+              "max_individual_process_rss_bytes": 75165696
+            }
+          ]
+        }
+      ],
+      "oracles": [
+        {
+          "commands": 12,
+          "raw_type_llvm_error_equal": true,
+          "authored_output": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+          "sha256": "e92073e74d57ce81f898c1ef8435aea7644007572b82d96ea77c7db37815c977"
+        },
+        {
+          "commands": 12,
+          "raw_type_llvm_error_equal": true,
+          "authored_output": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+          "sha256": "4faa044516177ec37d33c74838fb7b2b504d098712da1c4b2a67074dd0f7b7a9"
+        }
+      ]
+    }
+  },
+  "paired_source_change": {
+    "complete": true,
+    "cpu": 2,
+    "order": "ABBA",
+    "original": "2d971a86",
+    "candidate_patch": "a51df991",
+    "runs": [
+      {
+        "arm": "A",
+        "wall": 173.64312276,
+        "peak": 3062288384,
+        "tree_peak": 3071987712,
+        "ir_bytes": 120083041,
+        "ir_sha256": "e5b4a8a146c1ddb9d8b6bb6496919e7a9338732602b72123f0bab27fb8f7e1bd",
+        "elf_bytes": 21494928,
+        "program_sha256": "952a45f664b6017493d35eb33a4e2e1eb283f8837c47bfe5c51dd3517496f626",
+        "input_receipt_sha256": "79b1f5e2252afd2855e771b34c34c0139755ba07a950638b2964b2651a0a73cd",
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 124.609134037,
+            "max_individual_process_rss_bytes": 3062288384
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 48.732637794,
+            "max_individual_process_rss_bytes": 1380761600
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.258016418,
+            "max_individual_process_rss_bytes": 75153408
+          }
+        ],
+        "public_interface_receipt_sha256": "502dfc943ce9547c1e6c7e2b9c0a2148727130b564bf29182586d4d4d64920e2"
+      },
+      {
+        "arm": "B",
+        "wall": 161.651956296,
+        "peak": 1380462592,
+        "tree_peak": 1849921536,
+        "ir_bytes": 120077699,
+        "ir_sha256": "9268fb2735dc0828260cf3622ac3b61e9b774f38e5838bc3f46b7d4f85a9f7d0",
+        "elf_bytes": 21490768,
+        "program_sha256": "dd224c46df5199367c0bd439d6d261ea374adb012b615a919142f6ac5523b6a7",
+        "input_receipt_sha256": "7dc333ae29fe99d040e84028e62d8540241c0619ff419b4eda4982c46c0a053c",
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 115.936528302,
+            "max_individual_process_rss_bytes": 932683776
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 45.421343472,
+            "max_individual_process_rss_bytes": 1380462592
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.257035092,
+            "max_individual_process_rss_bytes": 75149312
+          }
+        ],
+        "public_interface_receipt_sha256": "72005a9ccd01a46cb45edf86f05c74c584258ed55d428c5d8ed0c493e24f9a2e"
+      },
+      {
+        "arm": "B",
+        "wall": 144.278100635,
+        "peak": 1380458496,
+        "tree_peak": 1841946624,
+        "ir_bytes": 120077699,
+        "ir_sha256": "9268fb2735dc0828260cf3622ac3b61e9b774f38e5838bc3f46b7d4f85a9f7d0",
+        "elf_bytes": 21490768,
+        "program_sha256": "dd224c46df5199367c0bd439d6d261ea374adb012b615a919142f6ac5523b6a7",
+        "input_receipt_sha256": "8d21fc3e44ee12a97d8ff4265711434c94e67032d081f90e09da4a8cba0a4683",
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 102.133296456,
+            "max_individual_process_rss_bytes": 928194560
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 41.859163909,
+            "max_individual_process_rss_bytes": 1380458496
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.25270331,
+            "max_individual_process_rss_bytes": 75149312
+          }
+        ],
+        "public_interface_receipt_sha256": "72005a9ccd01a46cb45edf86f05c74c584258ed55d428c5d8ed0c493e24f9a2e"
+      },
+      {
+        "arm": "A",
+        "wall": 172.458756551,
+        "peak": 3062288384,
+        "tree_peak": 3071725568,
+        "ir_bytes": 120083041,
+        "ir_sha256": "e5b4a8a146c1ddb9d8b6bb6496919e7a9338732602b72123f0bab27fb8f7e1bd",
+        "elf_bytes": 21494928,
+        "program_sha256": "952a45f664b6017493d35eb33a4e2e1eb283f8837c47bfe5c51dd3517496f626",
+        "input_receipt_sha256": "3ea9c882d3621f3cfdd6d088109c79684da09e9a0b158c3e6def4f41e66136a0",
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 126.290045589,
+            "max_individual_process_rss_bytes": 3062288384
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 45.882601673,
+            "max_individual_process_rss_bytes": 1380761600
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.251658124,
+            "max_individual_process_rss_bytes": 75153408
+          }
+        ],
+        "public_interface_receipt_sha256": "502dfc943ce9547c1e6c7e2b9c0a2148727130b564bf29182586d4d4d64920e2"
+      }
+    ],
+    "oracles": [
+      {
+        "index": 0,
+        "commands": 12,
+        "receipt_sha256": "0741cb31620b0d332373dff5be8021673ae8a6f34f72423a35dc322a8d5e740b"
+      },
+      {
+        "index": 1,
+        "commands": 12,
+        "receipt_sha256": "9dd6198f3c31fc965691dcbd63828047324e63ffaa77a7e1400b6a10de8d3283"
+      },
+      {
+        "index": 2,
+        "commands": 12,
+        "receipt_sha256": "875fc1562a324a0bf75b598ce67653368eb99c1f82801d91d9a44499eccfc367"
+      },
+      {
+        "index": 3,
+        "commands": 12,
+        "receipt_sha256": "d325e52a3d5ffc54032aa204f10526fb5f03ced5755c8407b4d7de0e938a5cf2"
+      }
+    ],
+    "ratios": {
+      "wall": 0.882509261094352,
+      "peak": 0.45079377605688115,
+      "tree_peak": 0.6009166413981457,
+      "ir_bytes": 0.9999555141179352,
+      "elf_bytes": 0.9998064659718792
+    }
+  },
+  "checked_outputs": {
+    "type_diagnostic_runtime_cases": 100,
+    "compiled_program_replays": 32,
+    "warm_edit": [
+      {
+        "step": "cold",
+        "fresh": 3,
+        "reused": 0,
+        "output": "23\n",
+        "fingerprint": "1804652883-1813892971"
+      },
+      {
+        "step": "warm",
+        "fresh": 0,
+        "reused": 3,
+        "output": "23\n",
+        "fingerprint": "1804652883-1813892971"
+      },
+      {
+        "step": "invalid",
+        "diagnostic": "Inference: type constructor mismatch: Con \"Bool\" [] versus Con \"Int\" []"
+      },
+      {
+        "step": "restore",
+        "fresh": 0,
+        "reused": 3,
+        "output": "23\n",
+        "fingerprint": "1804652883-1813892971"
+      },
+      {
+        "step": "edit",
+        "fresh": 1,
+        "reused": 2,
+        "output": "24\n",
+        "fingerprint": "1804652883-1813892971"
+      },
+      {
+        "step": "warm-edit",
+        "fresh": 0,
+        "reused": 3,
+        "output": "24\n",
+        "fingerprint": "1804652883-1813892971"
+      }
+    ]
+  },
+  "notes": [
+    "Each cohort pinned all stages to one logical CPU. Separate experiments ran on other logical CPUs of the same host. Absolute times vary with host load.",
+    "Upstream and own-source runs use separate frozen manifests. Neither ratio meets the target below 1.0.",
+    "Interface equality covers all ten public --show-crate dumps after substituting the output directory, every group identity, and the semantic fingerprints."
+  ]
+}

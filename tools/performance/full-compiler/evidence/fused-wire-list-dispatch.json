@@ -1,0 +1,495 @@
+{
+  "parent": "db87708c9c127af2759c0336b2c47c824a8d98dd",
+  "change": "Fuse the nonempty value-list transition in the internal loop of the binary planner. The existing one-step entry continues to return both scheduled tasks before observing the individual value.",
+  "before_change_end_to_end": {
+    "source": "c72affa8ac4fefd69ca13aa34867d7ee97c5cb3e",
+    "host": "GHC 9.14.1 bootstrap",
+    "frozen_manifest": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "flags": "GHC 9.14.1 -O2 -j1 and Clang -O2 serial",
+    "cpu": 5,
+    "samples": 182,
+    "foreign_compiler_observations": [],
+    "runs": [
+      {
+        "position": 0,
+        "lane": "mlf-native",
+        "wall_seconds": 92.546741315,
+        "max_individual_process_rss_bytes": 1055588352,
+        "receipt_sha256": "5c0616e3528150a1e4ad6f6112523fadc8faf1aace0c06ca8115d268e17cf5bd",
+        "fresh_groups": 6585,
+        "reused_groups": 0
+      },
+      {
+        "position": 1,
+        "lane": "ghc-native",
+        "wall_seconds": 82.047460424,
+        "max_individual_process_rss_bytes": 1019908096,
+        "receipt_sha256": "46aa13de3d1723eaabaa6c8080b8bff66f4f587e20d4a4054129c67a7e709db3"
+      },
+      {
+        "position": 2,
+        "lane": "ghc-native",
+        "wall_seconds": 82.041338748,
+        "max_individual_process_rss_bytes": 1021743104,
+        "receipt_sha256": "48f3bfe6bf24aab1814f6f6c45d49dd6b25db4fe2c4ee89379779b50cf3d39da"
+      },
+      {
+        "position": 3,
+        "lane": "mlf-native",
+        "wall_seconds": 92.696145368,
+        "max_individual_process_rss_bytes": 1055858688,
+        "receipt_sha256": "f6f8bd21f88183e90902e72cf141c02b1ca5a2affd77649072e092b91ad8eaed",
+        "fresh_groups": 6585,
+        "reused_groups": 0
+      }
+    ],
+    "geometric_seconds": {
+      "ghc-native": 82.04439952890448,
+      "mlf-native": 92.6214132167607
+    },
+    "mlf_to_ghc_wall_ratio": 1.1289181680722749,
+    "native_cli_comparisons_per_mlf_run": 12,
+    "scope": "Before the wire planner change. All four cold runs include the final native link."
+  },
+  "production_probe": {
+    "host": "GHC 9.14.1 bootstrap",
+    "phase": "frozen complete compiler source to LLVM",
+    "inputs": {
+      "source": "76a948186a242ccadccd3e1c26eec1d999ea4795d3057652bb180e19baa2d838",
+      "base_source": "bbf11212701fac17dd95508ddeb6c58c45d24b67218ded97e9d1beffede214b5",
+      "base_program": "fc94061467dee246f0615fbd4135d75be3da995730e476a97a24b7fc3a8e3ae6",
+      "candidate": "ba413478ee062aafbfefd3444557e11dfacffcd2fa5796dc3b112d8c56f31a6d",
+      "command": [
+        "/opt/mlf67/toolchain/ghc/bin/ghc-9.14.1",
+        "--make",
+        "-j1",
+        "-XHaskell2010",
+        "-package-env",
+        "-",
+        "-clear-package-db",
+        "-global-package-db",
+        "-no-user-package-db",
+        "-hide-all-packages",
+        "-O2",
+        "-flate-dmd-anal",
+        "-fstatic-argument-transformation",
+        "-fpedantic-bottoms",
+        "-fno-state-hack",
+        "-i",
+        "-i/opt/mlf67/nov29-head/wire-list-loop-step-b2b0b54a/modules",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-async",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-crates",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-developer-tools",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-foundation",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-frontend",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-inference",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-interpreter",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-language-core",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-llvm",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-package-core",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/libraries/mlf-xmlf",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/bootstrap",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/package",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/tests",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/tests/shared",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/testing",
+        "-i/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/host/ghc",
+        "-odir",
+        "/opt/mlf67/nov29-head/wire-list-loop-step-b2b0b54a/objects",
+        "-hidir",
+        "/opt/mlf67/nov29-head/wire-list-loop-step-b2b0b54a/objects",
+        "-package",
+        "base",
+        "-package",
+        "array",
+        "-package",
+        "bytestring",
+        "-package",
+        "text",
+        "-package",
+        "containers",
+        "-package",
+        "directory",
+        "-rtsopts=ignoreAll",
+        "-with-rtsopts=-F2 -A32m",
+        "/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/source/host/ghc/app/emlf/Main.hs",
+        "/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/producer/host.o",
+        "/opt/mlf67/nov29-head/release-root-file-givens-ae2ca544/producer/supervisor.o",
+        "-o",
+        "/opt/mlf67/nov29-head/wire-list-loop-step-b2b0b54a/emlf"
+      ]
+    },
+    "orders": {
+      "ABBA": {
+        "complete": true,
+        "rows": [
+          {
+            "side": "A",
+            "wall": 66.972510092,
+            "cpu": 66.91675099999999,
+            "peak_rss_bytes": 983572480,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "fc94061467dee246f0615fbd4135d75be3da995730e476a97a24b7fc3a8e3ae6",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          },
+          {
+            "side": "B",
+            "wall": 66.811359518,
+            "cpu": 66.72993799999999,
+            "peak_rss_bytes": 913313792,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "ba413478ee062aafbfefd3444557e11dfacffcd2fa5796dc3b112d8c56f31a6d",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          },
+          {
+            "side": "B",
+            "wall": 67.998860801,
+            "cpu": 67.916998,
+            "peak_rss_bytes": 913317888,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "ba413478ee062aafbfefd3444557e11dfacffcd2fa5796dc3b112d8c56f31a6d",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          },
+          {
+            "side": "A",
+            "wall": 71.92130134799999,
+            "cpu": 71.906045,
+            "peak_rss_bytes": 983564288,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "fc94061467dee246f0615fbd4135d75be3da995730e476a97a24b7fc3a8e3ae6",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          }
+        ],
+        "ratios": {
+          "wall": 0.9711781801825501,
+          "cpu": 0.9705087984877394,
+          "peak_rss_bytes": 0.9285738082504504
+        },
+        "stage": "source to LLVM",
+        "cpu": 15,
+        "manifest": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777"
+      },
+      "BAAB": {
+        "complete": true,
+        "rows": [
+          {
+            "side": "B",
+            "wall": 70.217951083,
+            "cpu": 70.19817400000001,
+            "peak_rss_bytes": 913313792,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "ba413478ee062aafbfefd3444557e11dfacffcd2fa5796dc3b112d8c56f31a6d",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          },
+          {
+            "side": "A",
+            "wall": 71.14518191399998,
+            "cpu": 70.996712,
+            "peak_rss_bytes": 983830528,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "fc94061467dee246f0615fbd4135d75be3da995730e476a97a24b7fc3a8e3ae6",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          },
+          {
+            "side": "A",
+            "wall": 71.22756674200002,
+            "cpu": 71.212738,
+            "peak_rss_bytes": 983572480,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "fc94061467dee246f0615fbd4135d75be3da995730e476a97a24b7fc3a8e3ae6",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          },
+          {
+            "side": "B",
+            "wall": 69.529808344,
+            "cpu": 69.37322,
+            "peak_rss_bytes": 913313792,
+            "fresh": 6585,
+            "reused": 0,
+            "program": "ba413478ee062aafbfefd3444557e11dfacffcd2fa5796dc3b112d8c56f31a6d",
+            "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+          }
+        ],
+        "ratios": {
+          "wall": 0.981550822499362,
+          "cpu": 0.9814334913416946,
+          "peak_rss_bytes": 0.9284460744873009
+        },
+        "stage": "source to LLVM",
+        "cpu": 15,
+        "manifest": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777"
+      }
+    },
+    "scope": "Each run used one vCPU and a new ten-crate target cache. Independent project checks ran on other vCPUs. These eight producer timings exclude clang and linking.",
+    "outputs": "The ten checked objects and query manifests and the final LLVM matched the reference by SHA-256 on all eight runs."
+  },
+  "native_boundary": {
+    "cases": 44,
+    "stack_bytes": 8388608,
+    "fixture": "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n             KindSignatures, FlexibleContexts, FlexibleInstances,\n             MultiParamTypeClasses, OverloadedStrings #-}\nmodule Main where {\n  import MLF.Primitive;\n  import Bootstrap.Types;\n  import qualified Bootstrap.Bitstream as W;\n  x = W.VInt 42;\n  y = W.VInt (0 - 3);\n  trio = W.VNode 9 [x,y,x];\n  many n = if n == 0 then [] else (:) x (many (n - 1));\n  inputs mode =\n    if eqString mode \"empty\" then [] else\n    if eqString mode \"shared\" then [x,trio,y,trio] else\n    if eqString mode \"symbols\" then [W.VText \"a\",W.VBits (0 - 1),W.VNode 11 [W.VText \"a\",W.VText \"xy\"]] else\n    if eqString mode \"depth\" then [W.VNode 9 [trio,x,y]] else\n    if eqString mode \"chain\" then [W.VNode 9 [W.VNode 8 [x]]] else\n    if eqString mode \"tag\" then [W.VNode (0 - 1) (panic \"unneeded children\")] else\n    if eqString mode \"head\" then [panic \"root value\",panic \"second root\"] else\n    if eqString mode \"tail\" then (:) (panic \"root value\") (panic \"root list tail\") else\n    if eqString mode \"children\" then [W.VNode 3 ((:) (panic \"first child\") (panic \"child tail\"))] else\n    if eqString mode \"wide\" then [W.VNode 9 (many 12000)] else [x];\n  config mode = let {\n    limits depth work = W.Limits 268435456 1048576 16777216 134217728 4194304 16777216 depth work\n  } in if eqString mode \"invalid\" then limits 0 100 else if eqString mode \"shallow\" then limits 1 1000 else\n    if eqString mode \"tight\" then limits 100 2 else W.defaultLimits;\n  ints values = case values of { [] -> \"\"; (:) n rest -> showInt n ++ \",\" ++ ints rest };\n  result root = case root of {\n    W.EInt n -> \"i\" ++ showInt n;\n    W.EBits n -> \"b\" ++ showInt n;\n    W.EText n -> \"t\" ++ showInt n;\n    W.ENode t children -> \"c\" ++ showInt t ++ \"/\" ++ ints children\n  };\n  entries xs = case xs of { [] -> \"\"; (:) x rest -> result x ++ \"|\" ++ entries rest };\n  symbols xs = case xs of { [] -> \"\"; (:) (W.Symbol t n) rest -> t ++ \"/\" ++ showInt n ++ \"|\" ++ symbols rest };\n  main = do {\n    mode <- getLine; cap <- getLine;\n    case W.plan (config cap) (inputs mode) of {\n      Left message -> putStrLn (\"error/\" ++ message);\n      Right (W.Tables syms items roots a b c d) -> if eqString mode \"wide\"\n        then putStrLn (\"wide/\" ++ ints [a,b,c,d] ++ ints roots)\n        else putStrLn (symbols syms ++ \";\" ++ entries items ++ \";\" ++ ints roots ++ \";\" ++ ints [a,b,c,d])\n    }\n  }\n}\n",
+    "sha256": "7dcde958790966fe119f2bfe2673dc21551f1e3a9f968213782f86e3ca02fe06",
+    "runs": {
+      "parent": {
+        "executable": "341a8b241b64a0f0801132ece02b473c8f060778a6dc16f6cd323f727e94e1ba",
+        "crate_interface": "2d2032c0cc0d68a931ced71dd2bd361a7677b577e2a295618313276189ee209f"
+      },
+      "candidate": {
+        "executable": "c76f42b08a9cfca11f29745df6392637db3a16480bc5b65156bf9765638406a4",
+        "crate_interface": "a90296975a794b612e1fb88ff3bc1b1c7cd1d444ba1afd2481522757df16c80e"
+      }
+    },
+    "observations": {
+      "empty/default": [
+        0,
+        ";;;0,0,0,0,\n",
+        ""
+      ],
+      "empty/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "empty/shallow": [
+        0,
+        ";;;0,0,0,0,\n",
+        ""
+      ],
+      "empty/tight": [
+        0,
+        ";;;0,0,0,0,\n",
+        ""
+      ],
+      "one/default": [
+        0,
+        ";i42|;0,;0,1,1,0,\n",
+        ""
+      ],
+      "one/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "one/shallow": [
+        0,
+        ";i42|;0,;0,1,1,0,\n",
+        ""
+      ],
+      "one/tight": [
+        0,
+        ";i42|;0,;0,1,1,0,\n",
+        ""
+      ],
+      "shared/default": [
+        0,
+        ";i42|i-3|c9/0,1,0,|;0,2,1,2,;0,3,4,3,\n",
+        ""
+      ],
+      "shared/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "shared/shallow": [
+        0,
+        "error/binary graph depth limit exceeded\n",
+        ""
+      ],
+      "shared/tight": [
+        0,
+        "error/binary list count limit exceeded\n",
+        ""
+      ],
+      "symbols/default": [
+        0,
+        "a/1|xy/2|;t0|b-1|t1|c11/0,2,|;0,1,3,;2,4,3,2,\n",
+        ""
+      ],
+      "symbols/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "symbols/shallow": [
+        0,
+        "error/binary graph depth limit exceeded\n",
+        ""
+      ],
+      "symbols/tight": [
+        0,
+        "error/binary list count limit exceeded\n",
+        ""
+      ],
+      "depth/default": [
+        0,
+        ";i42|i-3|c9/0,1,0,|c9/2,0,1,|;3,;0,4,1,6,\n",
+        ""
+      ],
+      "depth/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "depth/shallow": [
+        0,
+        "error/binary graph depth limit exceeded\n",
+        ""
+      ],
+      "depth/tight": [
+        0,
+        "error/binary list count limit exceeded\n",
+        ""
+      ],
+      "chain/default": [
+        0,
+        ";i42|c8/0,|c9/1,|;2,;0,3,1,2,\n",
+        ""
+      ],
+      "chain/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "chain/shallow": [
+        0,
+        "error/binary graph depth limit exceeded\n",
+        ""
+      ],
+      "chain/tight": [
+        0,
+        "error/binary expanded-work limit exceeded\n",
+        ""
+      ],
+      "tag/default": [
+        0,
+        "error/binary constructor tag out of range\n",
+        ""
+      ],
+      "tag/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "tag/shallow": [
+        0,
+        "error/binary constructor tag out of range\n",
+        ""
+      ],
+      "tag/tight": [
+        0,
+        "error/binary constructor tag out of range\n",
+        ""
+      ],
+      "head/default": [
+        1,
+        "",
+        "Runtime: root value\n"
+      ],
+      "head/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "head/shallow": [
+        1,
+        "",
+        "Runtime: root value\n"
+      ],
+      "head/tight": [
+        1,
+        "",
+        "Runtime: root value\n"
+      ],
+      "tail/default": [
+        1,
+        "",
+        "Runtime: root list tail\n"
+      ],
+      "tail/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "tail/shallow": [
+        1,
+        "",
+        "Runtime: root list tail\n"
+      ],
+      "tail/tight": [
+        1,
+        "",
+        "Runtime: root list tail\n"
+      ],
+      "children/default": [
+        1,
+        "",
+        "Runtime: child tail\n"
+      ],
+      "children/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "children/shallow": [
+        1,
+        "",
+        "Runtime: child tail\n"
+      ],
+      "children/tight": [
+        1,
+        "",
+        "Runtime: child tail\n"
+      ],
+      "wide/default": [
+        0,
+        "wide/0,2,1,12000,1,\n",
+        ""
+      ],
+      "wide/invalid": [
+        0,
+        "error/invalid binary codec limits\n",
+        ""
+      ],
+      "wide/shallow": [
+        0,
+        "error/binary list count limit exceeded\n",
+        ""
+      ],
+      "wide/tight": [
+        0,
+        "error/binary list count limit exceeded\n",
+        ""
+      ]
+    },
+    "reproduction": "Compile Main against each checked crates library, then compile its LLVM with clang -O2 and link its matching runtime. Pass the input name and budget from each observation key as two lines on stdin."
+  },
+  "release": {
+    "modules": 108,
+    "fresh": 7007,
+    "reused": 0,
+    "prior_value_types": 7406,
+    "prior_datatypes": 568,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "c8082dfc1b0bd66d694d426925e86b04aeffce9a06d22e28746867f571b4882f",
+        "seconds": 112.832498138,
+        "program": "f2770cb95d3634f6e379c90c8727d5638665dc0c01ad7aa0b7e471940d5a602d",
+        "fresh": 7007
+      },
+      "ghc-native": {
+        "receipt": "48984197f0cd10f5e44d2d14cab4353b020901de2f1e88134c0805c2f3e34d7d",
+        "seconds": 98.695103035,
+        "program": "31f3f07709ff6e5c9421c44bfd6cf1f69f9504ae55f318cc5a7ef8c0efdcbeac"
+      }
+    },
+    "oracle_commands": 12,
+    "graph_suite_sha256": "0ab3ed73f06d2648a341712e7aab10b750d6407e4337c0166a911241134d41e0",
+    "graph_result": "1032 ordered SCC and reach comparisons, query DAG and package controls passed"
+  }
+}

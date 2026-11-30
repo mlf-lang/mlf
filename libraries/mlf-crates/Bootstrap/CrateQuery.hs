@@ -861,6 +861,7 @@ module Bootstrap.CrateQuery where {
         SCallSite _ _ inner -> visit inner pending types constructors;
         SSourceDefinition inner -> visit inner pending types constructors;
         SDeclScope _ inner -> visit inner pending types constructors;
+        SGivenScope _ inner -> visit inner pending types constructors;
         SLam _ a inner -> annotated (Dependency.observeOptional a) inner;
         SBindDictionaries _ inner -> visit inner pending types constructors;
         SAnn inner a -> annotated (Dependency.observeAnnotation a) inner;

@@ -308,7 +308,14 @@ module Bootstrap.Lexer where {
   -- Fall back at comments, quoted forms, numeric prefixes or a Unicode
   -- continuation, where the full lexer owns the decision and diagnostic.
   collectTokens = collectTokensWith rawTokenOutput;
-  collectTokensWith output@(TokenOutput word number punctuation _ finish) quoted file source size table tokens (Cursor start row col) = let {
+  collectTokensWith output = collectTokenRuns False output;
+  collectFullToken = collectFullTokenWith rawTokenOutput;
+  collectFullTokenWith output = collectTokenRuns True output;
+  -- A fast run returns its cursor and history before the full scanner consumes
+  -- the next token. Alternating scanner paths therefore uses one driver frame.
+  collectTokenRuns :: forall h. Bool -> TokenOutput h -> (String -> String -> Int -> Cursor -> Either String Cursor) ->
+    String -> String -> Int -> IntMap String -> h -> Cursor -> Either String Scanned;
+  collectTokenRuns fullFirst (TokenOutput word number punctuation save finish) quoted file source size table tokens initial = let {
     letter c = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 39;
     identEnd i = if i >= size then i else let { c = stringCodeAt source i } in
       if letter c || isDigit c then identEnd (i + 1) else i;
@@ -316,11 +323,11 @@ module Bootstrap.Lexer where {
     -- The scanner supplies the scalar separately so a word or decimal
     -- consumer receives all its arguments directly at each token.
     punctuationAt _ token seen = punctuation token seen;
-    loop i line column known seen = if i >= size then finish seen (Token "" line column line column)
+    loop i line column known seen = if i >= size then (,) known ((,) seen (Cursor i line column))
       else let {
         c = stringCodeAt source i;
         next = i + 1;
-        slow = collectFullTokenWith output quoted file source size known seen (Cursor i line column);
+        slow = (,) known ((,) seen (Cursor i line column));
         emit save scalar end names spelling = let {
           lastColumn = column + (end - i);
           token = Token spelling line column line lastColumn;
@@ -346,10 +353,8 @@ module Bootstrap.Lexer where {
           91 -> punct "["; 93 -> punct "]"; 125 -> punct "}";
           123 -> if codeAt source size next == 45 then slow else punct "{";
           _ -> slow
-        }
-  } in loop start row col table tokens;
-  collectFullToken = collectFullTokenWith rawTokenOutput;
-  collectFullTokenWith output@(TokenOutput _ _ _ save finish) quoted file source size known seen cursor =
+        };
+    drive ((,) known ((,) seen cursor)) =
     case skipWhite file source size cursor of {
       Left e -> Left e;
       Right begin ->
@@ -381,11 +386,14 @@ module Bootstrap.Lexer where {
                          case sharedSpelling source i j c known of { (,) spelling nextKnown -> let {
                            token = Token spelling line column lastLine lastColumn;
                            more = save token seen
-                         } in seq more (collectTokensWith output quoted file source size nextKnown more end) }
+                         } in seq more (drive (loop j lastLine lastColumn nextKnown more)) }
                      }
                  }
         }
-    };
+    }
+  } in case initial of { Cursor start row col ->
+    drive (if fullFirst then (,) table ((,) tokens initial) else loop start row col table tokens)
+  };
   digitValue :: Int -> Int;
   digitValue c =
     if ((c >= 48) && (c <= 57))

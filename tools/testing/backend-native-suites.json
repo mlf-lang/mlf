@@ -1,4 +1,14 @@
 {
+  "ordinary-worker-tail": {
+    "kind": "receipt",
+    "command": ["python3", "-B", "tools/shared/test_ordinary_tail.py"],
+    "prefix": "ordinary-worker-tail/",
+    "receipt": {
+      "output": "--output",
+      "cases": "checked_optimizations",
+      "inventory": ["native-o0", "native-o2"]
+    }
+  },
   "tuple-list-native": {
     "kind": "events",
     "command": [

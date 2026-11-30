@@ -1,0 +1,81 @@
+{
+  "parent": "ae2ca544ff33fc16fd92670e1def69e5a0bd0bbc",
+  "change": "Keep the resolved file datatype walk inside a local given-evidence scope. The stored names only filter term evidence candidates. Continue with the original body and the same pending applications, datatype names and constructor names.",
+  "frozen_root": {
+    "module_count": 103,
+    "crate_count": 10,
+    "checked_dependencies": 9,
+    "root_groups": 234,
+    "control": {
+      "complete": false,
+      "code": -11,
+      "producer": "61a302159c8c9336b6de03212c74ebf8e4e7ff610a305a45876ae2a7df497fb4",
+      "template": "9d8e9454f6a063afe6ef51b7cff62ec5a4710eb0f651354fb27a640f2acea754",
+      "workload": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+      "seconds": 27.028697543999442,
+      "stack_mib": 8,
+      "address_space_gib": 6,
+      "heap_gib": 4,
+      "mapped_stack_kib": 8192,
+      "receipt": "153b8a40f207a026bcac1e25cf54e452a4e8ea5828e5893ca5db8a8bdc58a985"
+    },
+    "candidate": {
+      "complete": true,
+      "code": 0,
+      "producer": "fd5d4b2221ae2dcb8a7a43e0fa79870d7334d2e5b7f16ca926e4d829eae37870",
+      "template": "9d8e9454f6a063afe6ef51b7cff62ec5a4710eb0f651354fb27a640f2acea754",
+      "workload": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+      "seconds": 92.54060272999959,
+      "stack_mib": 8,
+      "address_space_gib": 6,
+      "heap_gib": 4,
+      "mapped_stack_kib": 6676,
+      "fresh": 234,
+      "reused": 0,
+      "products": {
+        ".mlfco": "232575941d8226609692cb7c5934bb91bd2235294c9956a96849f4ee68c16940",
+        ".queries": "5f3b3ea03430351abee600c64c66846e716207d01fb43c4da7c1a16fb86f785d",
+        ".mlfci": "bae6bee3ddceeaf60c1ef499235a43cf8876904eb882a888c658065fef3ec7e4"
+      },
+      "receipt": "b03181b2c5677a3c2136cd982f3d9b9a8c71693b3eb6aa581058018c470cdf91"
+    },
+    "workload": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "source_observation_counts": {
+      "given": 131,
+      "case": 64,
+      "letrec": 3
+    },
+    "maximum_application_depth": {
+      "given": 228,
+      "case": 16,
+      "letrec": 12
+    },
+    "reproduction": "Build the two compiler revisions as native executables with the fused plan. Pass each the final frozen crate specification with the same nine previously admitted dependencies and a new empty query directory. Run build --emit checked with an 8 MiB stack. Compare the checked object and query record with the GHC-bootstrapped reference from the frozen run."
+  },
+  "current_compiler": {
+    "modules": 108,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "73f443f40b7da8b0419af8df2582f092d079d66071f90962c8ba965accf8ce7d",
+        "seconds": 112.173296478,
+        "program": "fd5d4b2221ae2dcb8a7a43e0fa79870d7334d2e5b7f16ca926e4d829eae37870",
+        "fresh": 6999
+      },
+      "ghc-native": {
+        "receipt": "adba8a9a3bfb9627b9fa4c241b666dc3cc04ef41ce698b42611c445abc692307",
+        "seconds": 95.623209246,
+        "program": "51d9b04529aa042b66dfd1c558c950a357e3ae397441629e93cd281d86a34e56"
+      }
+    },
+    "fresh": 6999,
+    "reused": 0,
+    "old_value_types": 7399,
+    "old_datatypes": 566,
+    "native_command_comparisons": 12,
+    "registered_graph_output": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+    "cold_receipt": "77d19ec4340410176680a9eaead357f5c40ec08bec9db860ab036570cc35a507",
+    "interface_receipt": "ae278a6b7bf652e8aa2ec28b3520d7460ce90cf3b7b30e094bca0c88c1d89275",
+    "oracle_receipt": "022a4e3e3779de94839fd2bcb2ebe4026aef88392fdaca892b29f6cd482c5e79"
+  },
+  "scope": "The isolated root exercises failure and recovery at a fixed stack size with an empty root query directory. The 108-module cold builds separately check the current compiler from source."
+}

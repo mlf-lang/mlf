@@ -1,0 +1,679 @@
+{
+  "parent": "1e5426a5b4d6c1a111899af658a37fa3b3a2c89e",
+  "purpose": "Stack usage of hidden lexical dictionary arguments in file dependency projections.",
+  "reproduce": "python3 tools/shared/test_dictionary_reads.py --build <completed fused mlf-native directory> --output <new directory>",
+  "production_files": {
+    "bootstrap/MLF/BuiltinPreludeData.hs": "0aee993b2699ff85ef0ba40a2278331fbbb4c2df88a64226c45bef14c3476344",
+    "libraries/mlf-frontend/Bootstrap/Dependency.hs": "aaee9d56c3373229496788d4807dc3c119dd222ebf1f6d91f540f652531a2685"
+  },
+  "producer_sha256": "cafc976601e7f2af08fcfd8bd9d0bc98107e056626e3c0623ea876ce4be4a5ea",
+  "builtin": {
+    "identity_only": true,
+    "canonical_sha256": "b1110030c628a75eb8d60749d0b14aeb3f7f76adccf37fd70bac2904a015a6a5",
+    "generated_sha256": "0aee993b2699ff85ef0ba40a2278331fbbb4c2df88a64226c45bef14c3476344",
+    "canonical_bytes": 2424998,
+    "generated_bytes": 2424998,
+    "offset": 807,
+    "length": 64,
+    "old_identity": "0497e1ecebd36b37a9239c24157b61aeecb443eedeb299942a605930d60be113",
+    "new_identity": "e926e9c78344cdd509f62152d6e2369612e58fd6e330483bbf34c4c65f9bdf5c"
+  },
+  "host_graph_suite": {
+    "complete": true,
+    "stdout": "1032 ordered SCC and reach comparisons, query DAG and package controls passed\n",
+    "source": "b582a396b4cd19fd2cb2f9b8c9e1402a0fbd56556475eda183d462dba4322a62",
+    "registered_cases": 6
+  },
+  "baseline_vs_candidate": {
+    "complete": true,
+    "stack_bytes": 524288,
+    "fixture": "9cf5d8ac16ae40c3734916bb1666d7feabba5f2f8092c1a90810457fabd22253",
+    "binaries": {
+      "A": "2ce2feccc5566eed9f98b61a109e1a98138f941e73828f5196faefc780a9698a",
+      "B": "11f76bfae3a09eec8d4bafccb0de32b547411f76c8c77e0557deefd723574810"
+    },
+    "rows": [
+      {
+        "mode": "hidden",
+        "count": 0,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.003052579999803129
+      },
+      {
+        "mode": "hidden",
+        "count": 0,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.002891457999794511
+      },
+      {
+        "mode": "hidden",
+        "count": 1,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.003331101000185299
+      },
+      {
+        "mode": "hidden",
+        "count": 1,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0027913500002796354
+      },
+      {
+        "mode": "hidden",
+        "count": 7,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0031702060000498022
+      },
+      {
+        "mode": "hidden",
+        "count": 7,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.002869334000024537
+      },
+      {
+        "mode": "hidden",
+        "count": 512,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.004169872000147734
+      },
+      {
+        "mode": "hidden",
+        "count": 512,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.004230807000112691
+      },
+      {
+        "mode": "hidden",
+        "count": 8192,
+        "side": "A",
+        "status": -11,
+        "expected": "callee,last",
+        "output": "",
+        "seconds": 2.9429254100000435
+      },
+      {
+        "mode": "hidden",
+        "count": 8192,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.02107661099989855
+      },
+      {
+        "mode": "hidden",
+        "count": 65536,
+        "side": "A",
+        "status": -11,
+        "expected": "callee,last",
+        "output": "",
+        "seconds": 2.784469180999622
+      },
+      {
+        "mode": "hidden",
+        "count": 65536,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.1110837240003093
+      },
+      {
+        "mode": "mixed",
+        "count": 0,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0027932680000049004
+      },
+      {
+        "mode": "mixed",
+        "count": 0,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.002624282999931893
+      },
+      {
+        "mode": "mixed",
+        "count": 1,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0025673730001471995
+      },
+      {
+        "mode": "mixed",
+        "count": 1,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.002539447999879485
+      },
+      {
+        "mode": "mixed",
+        "count": 7,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0025605979999454576
+      },
+      {
+        "mode": "mixed",
+        "count": 7,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.002559706999818445
+      },
+      {
+        "mode": "mixed",
+        "count": 512,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0038334569999278756
+      },
+      {
+        "mode": "mixed",
+        "count": 512,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.004422083999997994
+      },
+      {
+        "mode": "mixed",
+        "count": 8192,
+        "side": "A",
+        "status": -11,
+        "expected": "callee,free,free,last",
+        "output": "",
+        "seconds": 3.0649636110001666
+      },
+      {
+        "mode": "mixed",
+        "count": 8192,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,free,free,last",
+        "output": "callee,free,free,last",
+        "seconds": 0.01759942599983333
+      },
+      {
+        "mode": "mixed",
+        "count": 65536,
+        "side": "A",
+        "status": -11,
+        "expected": "callee,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,last",
+        "output": "",
+        "seconds": 3.3371415589999742
+      },
+      {
+        "mode": "mixed",
+        "count": 65536,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,last",
+        "output": "callee,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,last",
+        "seconds": 0.12113736099991002
+      },
+      {
+        "mode": "last",
+        "count": 0,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.002872675000162417
+      },
+      {
+        "mode": "last",
+        "count": 0,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0025857300001916883
+      },
+      {
+        "mode": "last",
+        "count": 1,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.002742785999998887
+      },
+      {
+        "mode": "last",
+        "count": 1,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0026721350000116217
+      },
+      {
+        "mode": "last",
+        "count": 7,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.00272072500001741
+      },
+      {
+        "mode": "last",
+        "count": 7,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0025912070000231324
+      },
+      {
+        "mode": "last",
+        "count": 512,
+        "side": "A",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.003799486999923829
+      },
+      {
+        "mode": "last",
+        "count": 512,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.0035924359999626176
+      },
+      {
+        "mode": "last",
+        "count": 8192,
+        "side": "A",
+        "status": -11,
+        "expected": "callee,last",
+        "output": "",
+        "seconds": 3.5979688200000055
+      },
+      {
+        "mode": "last",
+        "count": 8192,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.01971848500033957
+      },
+      {
+        "mode": "last",
+        "count": 65536,
+        "side": "A",
+        "status": -11,
+        "expected": "callee,last",
+        "output": "",
+        "seconds": 3.2794622840001466
+      },
+      {
+        "mode": "last",
+        "count": 65536,
+        "side": "B",
+        "status": 0,
+        "expected": "callee,last",
+        "output": "callee,last",
+        "seconds": 0.14150127799985057
+      },
+      {
+        "mode": "declarations",
+        "count": 0,
+        "side": "A",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.003423629999815603
+      },
+      {
+        "mode": "declarations",
+        "count": 0,
+        "side": "B",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.0028666349999184604
+      },
+      {
+        "mode": "declarations",
+        "count": 1,
+        "side": "A",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.0025816239999585378
+      },
+      {
+        "mode": "declarations",
+        "count": 1,
+        "side": "B",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.0027860270001838217
+      },
+      {
+        "mode": "declarations",
+        "count": 7,
+        "side": "A",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.0026109750001523935
+      },
+      {
+        "mode": "declarations",
+        "count": 7,
+        "side": "B",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.0026468750002095476
+      },
+      {
+        "mode": "declarations",
+        "count": 512,
+        "side": "A",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.002978481999889482
+      },
+      {
+        "mode": "declarations",
+        "count": 512,
+        "side": "B",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.0027164640000592044
+      },
+      {
+        "mode": "declarations",
+        "count": 8192,
+        "side": "A",
+        "status": -11,
+        "expected": "callee",
+        "output": "",
+        "seconds": 3.5256246539997846
+      },
+      {
+        "mode": "declarations",
+        "count": 8192,
+        "side": "B",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.0040642079998178815
+      },
+      {
+        "mode": "declarations",
+        "count": 65536,
+        "side": "A",
+        "status": -11,
+        "expected": "callee",
+        "output": "",
+        "seconds": 3.140374120999695
+      },
+      {
+        "mode": "declarations",
+        "count": 65536,
+        "side": "B",
+        "status": 0,
+        "expected": "callee",
+        "output": "callee",
+        "seconds": 0.012360140000055253
+      }
+    ]
+  },
+  "release_native": {
+    "complete": true,
+    "build_sha256": "22739b6c46046b6e9d77c69cd79cfc22b29ce8b053f40ffde930935870ef8f0a",
+    "fixture_sha256": "9cf5d8ac16ae40c3734916bb1666d7feabba5f2f8092c1a90810457fabd22253",
+    "executable_sha256": "11f76bfae3a09eec8d4bafccb0de32b547411f76c8c77e0557deefd723574810",
+    "stack_bytes": 524288,
+    "checks": [
+      {
+        "mode": "hidden",
+        "count": 0,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "hidden",
+        "count": 1,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "hidden",
+        "count": 7,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "hidden",
+        "count": 512,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "hidden",
+        "count": 8192,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "hidden",
+        "count": 65536,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "mixed",
+        "count": 0,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "mixed",
+        "count": 1,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "mixed",
+        "count": 7,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "mixed",
+        "count": 512,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "mixed",
+        "count": 8192,
+        "output": "callee,free,free,last\n"
+      },
+      {
+        "mode": "mixed",
+        "count": 65536,
+        "output": "callee,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,free,last\n"
+      },
+      {
+        "mode": "last",
+        "count": 0,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "last",
+        "count": 1,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "last",
+        "count": 7,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "last",
+        "count": 512,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "last",
+        "count": 8192,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "last",
+        "count": 65536,
+        "output": "callee,last\n"
+      },
+      {
+        "mode": "declarations",
+        "count": 0,
+        "output": "callee\n"
+      },
+      {
+        "mode": "declarations",
+        "count": 1,
+        "output": "callee\n"
+      },
+      {
+        "mode": "declarations",
+        "count": 7,
+        "output": "callee\n"
+      },
+      {
+        "mode": "declarations",
+        "count": 512,
+        "output": "callee\n"
+      },
+      {
+        "mode": "declarations",
+        "count": 8192,
+        "output": "callee\n"
+      },
+      {
+        "mode": "declarations",
+        "count": 65536,
+        "output": "callee\n"
+      }
+    ]
+  },
+  "own_source_cold": {
+    "complete": true,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "22739b6c46046b6e9d77c69cd79cfc22b29ce8b053f40ffde930935870ef8f0a",
+        "seconds": 135.348897873,
+        "program": "0fe75768b405dbd43f60d72f1daf6864103a409cd7b9a23a249e0138f58f3193",
+        "fresh": 6986
+      },
+      "ghc-native": {
+        "receipt": "135b4a567f0ae007450ba13aa0cc2bdf503155d2890bb9ddd92d4dcdab121bf3",
+        "seconds": 108.549547795,
+        "program": "5d0a708a313b5e2c9f6c4c1042b036a0dfebda34ae3998335c661e559f778cf2"
+      }
+    },
+    "source": "c32bce92af6fee91c23753806f3a1e8b0914981cadd60a1889bd0625d5048da8",
+    "oracle": "546ff30f4961e82857daab36872afaee57408b88f330a078348f77b9ec2381a4"
+  },
+  "phases": {
+    "mlf-native": [
+      {
+        "stage": "source-to-llvm",
+        "wall_seconds": 99.080944547,
+        "cpu_seconds": 97.127308,
+        "max_individual_process_rss_bytes": 1060102144,
+        "peak_rss_bytes": null
+      },
+      {
+        "stage": "llvm-to-object",
+        "wall_seconds": 36.058353758,
+        "cpu_seconds": 35.108477,
+        "max_individual_process_rss_bytes": 1251893248,
+        "peak_rss_bytes": null
+      },
+      {
+        "stage": "native-link",
+        "wall_seconds": 0.179008647,
+        "cpu_seconds": 0.084819,
+        "max_individual_process_rss_bytes": 71827456,
+        "peak_rss_bytes": null
+      }
+    ],
+    "ghc-native": [
+      {
+        "stage": "source-to-ghc-native",
+        "wall_seconds": 108.521004385,
+        "cpu_seconds": 107.415672,
+        "max_individual_process_rss_bytes": 1010212864,
+        "peak_rss_bytes": null
+      }
+    ]
+  },
+  "observed_limit": {
+    "stack_bytes": 8388608,
+    "checked_crates": [
+      {
+        "crate": "mlf-foundation/0.3.0/library",
+        "fresh": 511,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-language-core/0.3.0/library",
+        "fresh": 83,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-frontend/0.3.0/library",
+        "fresh": 876,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-xmlf/0.3.0/library",
+        "fresh": 213,
+        "reused": 0
+      }
+    ],
+    "result": "The native compiler completes the first four crates. The following inference crate still exhausts the stack in fingerprint traversal.",
+    "run_sha256": "31f46f5c582162d94af7e47916255fb86a1ff6f6809dc328afa5a21bde9e663e"
+  },
+  "measurement": "Single core with other physical cores active. Both host drivers compiled the same 108 sources at O2. This correctness cohort is not a speedup measurement."
+}

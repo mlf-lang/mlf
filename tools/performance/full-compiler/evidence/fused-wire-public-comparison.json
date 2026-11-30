@@ -1,0 +1,460 @@
+{
+  "target": {
+    "commit": "13751c08c807a64a5790381f4c14bb085f1da888",
+    "manifest_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "modules": 103,
+    "shared_source_bytes": 6369734,
+    "crates": 10,
+    "fresh": 6585,
+    "reused": 0,
+    "llvm_sha256": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449"
+  },
+  "protocol": {
+    "cpu": 5,
+    "ghc": "9.14.1 -O2 -j1",
+    "clang": "18.1.3 -O2",
+    "machine": "Intel Core i9-14900K, Linux x86-64 guest",
+    "source_cohorts": "A and B are clean GHC-hosted MLF producers. Each source-to-LLVM interval has an empty target directory. The same executable is used for all four runs of each side."
+  },
+  "source_to_llvm": [
+    {
+      "complete": true,
+      "phase": "source-to-LLVM",
+      "order": "ABBA",
+      "cpu": 5,
+      "manifest": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+      "rows": [
+        {
+          "complete": true,
+          "side": "A",
+          "wall_seconds": 67.97069888700025,
+          "cpu_seconds": 67.87267800000001,
+          "peak_rss_bytes": 913555456,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 135,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52600042,
+            "wchar": 228077198,
+            "syscr": 11130,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "c72affa8ac4fefd69ca13aa34867d7ee97c5cb3e",
+            "producer": "7e0503334dca528d424779e0dfac529eecce584a6c0854ff4939c16ad3edac01",
+            "qualification": "25c74e1e0bc1b0e56a4c2198b5db941752c4c4b3e58f19e3de04e61a080f33f4"
+          }
+        },
+        {
+          "complete": true,
+          "side": "B",
+          "wall_seconds": 66.9615262999996,
+          "cpu_seconds": 66.87695699999999,
+          "peak_rss_bytes": 1003728896,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 133,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52599650,
+            "wchar": 228077198,
+            "syscr": 11029,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "0a6584d68ac8ff17718156767aca94f4b0bcf77d",
+            "producer": "621ffe07a208245cff2653f98bb2ceeda69765f63f2732d5283f19ee468f60d1",
+            "qualification": "774158a8e506a8f5a24f2c4e79e6db3158f7e7ce9ca067273b884b7a372817c9"
+          }
+        },
+        {
+          "complete": true,
+          "side": "B",
+          "wall_seconds": 72.82386686599966,
+          "cpu_seconds": 72.727709,
+          "peak_rss_bytes": 1003728896,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 145,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52604338,
+            "wchar": 228077198,
+            "syscr": 11615,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "0a6584d68ac8ff17718156767aca94f4b0bcf77d",
+            "producer": "621ffe07a208245cff2653f98bb2ceeda69765f63f2732d5283f19ee468f60d1",
+            "qualification": "774158a8e506a8f5a24f2c4e79e6db3158f7e7ce9ca067273b884b7a372817c9"
+          }
+        },
+        {
+          "complete": true,
+          "side": "A",
+          "wall_seconds": 74.73670498800038,
+          "cpu_seconds": 74.565068,
+          "peak_rss_bytes": 913559552,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 148,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52605442,
+            "wchar": 228077198,
+            "syscr": 11805,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "c72affa8ac4fefd69ca13aa34867d7ee97c5cb3e",
+            "producer": "7e0503334dca528d424779e0dfac529eecce584a6c0854ff4939c16ad3edac01",
+            "qualification": "25c74e1e0bc1b0e56a4c2198b5db941752c4c4b3e58f19e3de04e61a080f33f4"
+          }
+        }
+      ],
+      "ratios": {
+        "wall_seconds": 0.9797644987517014,
+        "cpu_seconds": 0.9803316041439866,
+        "peak_rss_bytes": 1.0987035754265138
+      },
+      "process_sampling_interval_seconds": 0.5
+    },
+    {
+      "complete": true,
+      "phase": "source-to-LLVM",
+      "order": "BAAB",
+      "cpu": 5,
+      "manifest": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+      "rows": [
+        {
+          "complete": true,
+          "side": "B",
+          "wall_seconds": 69.85526862499955,
+          "cpu_seconds": 69.700319,
+          "peak_rss_bytes": 1003737088,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 139,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52601970,
+            "wchar": 228077198,
+            "syscr": 11319,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "0a6584d68ac8ff17718156767aca94f4b0bcf77d",
+            "producer": "621ffe07a208245cff2653f98bb2ceeda69765f63f2732d5283f19ee468f60d1",
+            "qualification": "774158a8e506a8f5a24f2c4e79e6db3158f7e7ce9ca067273b884b7a372817c9"
+          }
+        },
+        {
+          "complete": true,
+          "side": "A",
+          "wall_seconds": 70.2376286359995,
+          "cpu_seconds": 70.061368,
+          "peak_rss_bytes": 913559552,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 139,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52601850,
+            "wchar": 228077198,
+            "syscr": 11356,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "c72affa8ac4fefd69ca13aa34867d7ee97c5cb3e",
+            "producer": "7e0503334dca528d424779e0dfac529eecce584a6c0854ff4939c16ad3edac01",
+            "qualification": "25c74e1e0bc1b0e56a4c2198b5db941752c4c4b3e58f19e3de04e61a080f33f4"
+          }
+        },
+        {
+          "complete": true,
+          "side": "A",
+          "wall_seconds": 72.18176982299974,
+          "cpu_seconds": 71.996316,
+          "peak_rss_bytes": 913293312,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 143,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52603402,
+            "wchar": 228077198,
+            "syscr": 11550,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "c72affa8ac4fefd69ca13aa34867d7ee97c5cb3e",
+            "producer": "7e0503334dca528d424779e0dfac529eecce584a6c0854ff4939c16ad3edac01",
+            "qualification": "25c74e1e0bc1b0e56a4c2198b5db941752c4c4b3e58f19e3de04e61a080f33f4"
+          }
+        },
+        {
+          "complete": true,
+          "side": "B",
+          "wall_seconds": 69.62372341500031,
+          "cpu_seconds": 69.454174,
+          "peak_rss_bytes": 1003732992,
+          "fresh": 6585,
+          "reused": 0,
+          "observations": 138,
+          "foreign": [],
+          "proc_io": {
+            "rchar": 52601770,
+            "wchar": 228077198,
+            "syscr": 11294,
+            "syscw": 92598,
+            "read_bytes": 0,
+            "write_bytes": 244097024,
+            "cancelled_write_bytes": 0
+          },
+          "llvm": "90fda50a42c3aa4751348bf8bc026bb1cfa1a536972642d5f4a044cb68e9c449",
+          "producer": {
+            "commit": "0a6584d68ac8ff17718156767aca94f4b0bcf77d",
+            "producer": "621ffe07a208245cff2653f98bb2ceeda69765f63f2732d5283f19ee468f60d1",
+            "qualification": "774158a8e506a8f5a24f2c4e79e6db3158f7e7ce9ca067273b884b7a372817c9"
+          }
+        }
+      ],
+      "ratios": {
+        "wall_seconds": 0.9794438029526861,
+        "cpu_seconds": 0.9796526430459054,
+        "peak_rss_bytes": 1.098867971730872
+      },
+      "process_sampling_interval_seconds": 0.5
+    }
+  ],
+  "full_compilation_and_linking": [
+    {
+      "commit": "c72affa8ac4fefd69ca13aa34867d7ee97c5cb3e",
+      "producer_sha256": "7e0503334dca528d424779e0dfac529eecce584a6c0854ff4939c16ad3edac01",
+      "rows": [
+        {
+          "position": 0,
+          "compiler": "GHC-hosted MLF",
+          "wall_seconds": 92.546741315,
+          "largest_process_rss_bytes": 1055588352,
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 66.464566736,
+              "user_seconds": 61.545283,
+              "system_seconds": 3.858768,
+              "max_individual_process_rss_bytes": 927715328
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 25.766878629,
+              "user_seconds": 24.738697,
+              "system_seconds": 0.352854,
+              "max_individual_process_rss_bytes": 1055588352
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.288668787,
+              "user_seconds": 0.049331,
+              "system_seconds": 0.016685,
+              "max_individual_process_rss_bytes": 71827456
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "compiler": "GHC",
+          "wall_seconds": 82.047460424,
+          "largest_process_rss_bytes": 1019908096,
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 82.021416516,
+              "user_seconds": 79.684857,
+              "system_seconds": 1.291405,
+              "max_individual_process_rss_bytes": 1019908096
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "compiler": "GHC",
+          "wall_seconds": 82.041338748,
+          "largest_process_rss_bytes": 1021743104,
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 82.014219928,
+              "user_seconds": 79.931478,
+              "system_seconds": 1.235329,
+              "max_individual_process_rss_bytes": 1021743104
+            }
+          ]
+        },
+        {
+          "position": 3,
+          "compiler": "GHC-hosted MLF",
+          "wall_seconds": 92.696145368,
+          "largest_process_rss_bytes": 1055858688,
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 67.419950408,
+              "user_seconds": 63.580431,
+              "system_seconds": 2.672685,
+              "max_individual_process_rss_bytes": 927707136
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 25.038245534,
+              "user_seconds": 24.046591,
+              "system_seconds": 0.38251399999999997,
+              "max_individual_process_rss_bytes": 1055858688
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.210005406,
+              "user_seconds": 0.040049,
+              "system_seconds": 0.02383,
+              "max_individual_process_rss_bytes": 71827456
+            }
+          ]
+        }
+      ],
+      "mlf_seconds": 92.6214132167607,
+      "ghc_seconds": 82.04439952890448,
+      "mlf_over_ghc": 1.1289181680722749,
+      "isolation_samples": 182,
+      "foreign_compiler_observations": 0
+    },
+    {
+      "commit": "0a6584d68ac8ff17718156767aca94f4b0bcf77d",
+      "producer_sha256": "621ffe07a208245cff2653f98bb2ceeda69765f63f2732d5283f19ee468f60d1",
+      "rows": [
+        {
+          "position": 0,
+          "compiler": "GHC-hosted MLF",
+          "wall_seconds": 94.101758212,
+          "largest_process_rss_bytes": 1056382976,
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 68.104657723,
+              "user_seconds": 64.259471,
+              "system_seconds": 2.757098,
+              "max_individual_process_rss_bytes": 1008979968
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 25.718879424,
+              "user_seconds": 24.775201,
+              "system_seconds": 0.346757,
+              "max_individual_process_rss_bytes": 1056382976
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.250169633,
+              "user_seconds": 0.036007,
+              "system_seconds": 0.028960999999999997,
+              "max_individual_process_rss_bytes": 71827456
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "compiler": "GHC",
+          "wall_seconds": 83.259630971,
+          "largest_process_rss_bytes": 1024888832,
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 83.233040975,
+              "user_seconds": 81.105763,
+              "system_seconds": 1.214556,
+              "max_individual_process_rss_bytes": 1024888832
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "compiler": "GHC",
+          "wall_seconds": 83.865005215,
+          "largest_process_rss_bytes": 1029083136,
+          "stages": [
+            {
+              "name": "source-to-ghc-native",
+              "wall_seconds": 83.838594274,
+              "user_seconds": 81.613592,
+              "system_seconds": 1.26426,
+              "max_individual_process_rss_bytes": 1029083136
+            }
+          ]
+        },
+        {
+          "position": 3,
+          "compiler": "GHC-hosted MLF",
+          "wall_seconds": 98.551023071,
+          "largest_process_rss_bytes": 1056112640,
+          "stages": [
+            {
+              "name": "source-to-llvm",
+              "wall_seconds": 70.34871656,
+              "user_seconds": 66.041137,
+              "system_seconds": 2.971871,
+              "max_individual_process_rss_bytes": 1008975872
+            },
+            {
+              "name": "llvm-to-object",
+              "wall_seconds": 27.921980876,
+              "user_seconds": 26.788417,
+              "system_seconds": 0.41390499999999997,
+              "max_individual_process_rss_bytes": 1056112640
+            },
+            {
+              "name": "native-link",
+              "wall_seconds": 0.251999525,
+              "user_seconds": 0.034457,
+              "system_seconds": 0.035921999999999996,
+              "max_individual_process_rss_bytes": 71827456
+            }
+          ]
+        }
+      ],
+      "mlf_seconds": 96.30069856741682,
+      "ghc_seconds": 83.56176988062121,
+      "mlf_over_ghc": 1.1524492444929642,
+      "isolation_samples": 187,
+      "foreign_compiler_observations": 0
+    }
+  ],
+  "interpretation": "On these released producers the wire change reduced source-to-LLVM wall and CPU time by about 2% in both orders and increased source-stage peak RSS by about 9.9%. The earlier source-stage RSS decrease on the older producer does not generalize. Clang had the largest individual-process RSS in all four MLF endpoint builds. The two separately timed GHC/MLF endpoint cohorts varied in wall time. The MLF-hosted native result is separately recorded in fused-native-ordinary-stack-103.json."
+}

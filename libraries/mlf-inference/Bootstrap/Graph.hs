@@ -845,8 +845,8 @@ module Bootstrap.Graph where {
                                        } in
                                        case nodes graph of {
                                          IntMap tree -> stBind (denseLoadValidation low table tree)
-                                           (\_ -> denseValidateEntriesWith (denseKindTree state tree)
-                                             state (IM.toList (nodes graph)))
+                                           (\_ -> ST.bindE (denseValidateBindingTree state (IM.toList (nodes graph)))
+                                             (\_ -> denseKindTree state tree))
                                        })))))));
   denseGetNode :: forall s. DenseValidation s -> Int -> ST s (Maybe Node);
   denseGetNode (DenseValidation graph low high table descendants colours kinds starts ends visited) n =
@@ -931,6 +931,9 @@ module Bootstrap.Graph where {
   denseValidateEntriesWith :: forall s. ST s (Either String ()) -> DenseValidation s ->
     [] ((,) Int Node) -> ST s (Either String ());
   denseValidateEntriesWith checkKinds state entries =
+    ST.bindE (denseValidateBindingTree state entries) (\_ -> checkKinds);
+  denseValidateBindingTree :: forall s. DenseValidation s -> [] ((,) Int Node) -> ST s (Either String ());
+  denseValidateBindingTree state entries =
     case L.filter
            (\entry ->
               case entry of {
@@ -946,7 +949,7 @@ module Bootstrap.Graph where {
           (\size -> stBind (denseBindingVisit state root 0)
             (\count ->
                if (count == size)
-               then checkKinds
+               then ST.pureE ()
                else ST.failE "cyclic binding tree"));
       _ -> ST.failE "graph must have one binding root"
     };

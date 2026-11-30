@@ -1,0 +1,155 @@
+{
+  "parent": "699c4151c556079d2e243fa10d23dcb218104b57",
+  "own_source_modules": 108,
+  "own_workload_sha256": "72aaa899b63c4c1e25c773a689af2f481d02a548c39e504303ab75aff34e3de3",
+  "own_lanes": {
+    "mlf-native": {
+      "receipt": "060bedb51c91d42c6b135aef89ce368cce25ca4fd7b2e341db02fd9ae2f33430",
+      "seconds": 129.492483136,
+      "program": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+      "fresh": 6987
+    },
+    "ghc-native": {
+      "receipt": "24d27d3ba978bb9db881dbab1e4e8cf57a49105ad5702027e5eb00801adc1214",
+      "seconds": 106.838910926,
+      "program": "4fc49a1c592514d66b69a3114d482adb83ebb46eb3f014399e6987c24a44f609"
+    }
+  },
+  "own_oracle": {
+    "commands": 12,
+    "receipt": "7b28bf14231a6b5d486f72fe24306cf3214be676510f23fd4ad933382aface56"
+  },
+  "registered_graph_suite": {
+    "complete": true,
+    "stdout": "1032 ordered SCC and reach comparisons, query DAG and package controls passed\n",
+    "source": "4fbd0abdd3a5b8f6daaf90827ca8d4324ee053e2fb55604021338101ffe58d54",
+    "registered_cases": 8
+  },
+  "ordinary_frontend": "shared frontend: qualified recursive inference checks passed\nshared frontend: declaration provenance and declared forall field checks passed\nshared frontend: recursive inference checks passed\nshared frontend: parser and namespace checks passed",
+  "original_workload_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+  "original_modules": 103,
+  "native_producer": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+  "native_identity": "MLF/shared-haskell-v1 native-MLF",
+  "native_stack_bytes": 8388608,
+  "native_completed_crates": [
+    {
+      "crate": "mlf-foundation/0.3.0/library",
+      "fresh": 511,
+      "reused": 0,
+      "products": {
+        ".mlfco": "b6b60f8264886da79bd744f5e3b2fe523c93ba0b18e2400ce7385f0052045541",
+        ".queries": "0f65a18c5940774c4f65a214c8231a29f9946f4cca917efeb6e38e93fa926260"
+      }
+    },
+    {
+      "crate": "mlf-language-core/0.3.0/library",
+      "fresh": 77,
+      "reused": 0,
+      "products": {
+        ".mlfco": "165df2f7dcc3f32bd5514ddabf9d3025383beeac12e219b8df1901cc8420b34e",
+        ".queries": "c4cdaf75dc9bc3266384ae65e08c274c2b1f6fabdd17c9267f94c3f7809d665d"
+      }
+    },
+    {
+      "crate": "mlf-frontend/0.3.0/library",
+      "fresh": 869,
+      "reused": 0,
+      "products": {
+        ".mlfco": "af9c3357bce508a5c0cc686a7a062fa2ce6ae5dddc74dd80b8ca63bc6bb06fb2",
+        ".queries": "11ce019217b3ee0d68bf0e5ca78d66ab38eae243376e60f6be1940ccd3c2971f"
+      }
+    },
+    {
+      "crate": "mlf-xmlf/0.3.0/library",
+      "fresh": 211,
+      "reused": 0,
+      "products": {
+        ".mlfco": "8ea9fe3cbb7d18062fd0a06da0c4688375cb138a1db6b2b7595b0fbb3dfae2d1",
+        ".queries": "5896733fc318da702042ca2634473eb163d9d905e7920b4663749b39b5308c67"
+      }
+    }
+  ],
+  "full_native_build_complete": false,
+  "single_guest_cpu": 14,
+  "native_elapsed_seconds": 173.7175789779999,
+  "default_stack_independent_llvm_crate": {
+    "fresh": 789,
+    "reused": 0,
+    "checked_object_sha256": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af",
+    "query_sha256": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+    "runs": [
+      {
+        "seconds": 62.14512016400022,
+        "cpu_seconds": 61.929646999999996,
+        "max_rss_bytes": 2363752448,
+        "receipt_sha256": "dce568b634bf73b4825096390867e0343fd4491a2fdf53713583ec2748121fd5"
+      },
+      {
+        "seconds": 68.9406846930001,
+        "cpu_seconds": 68.938645,
+        "max_rss_bytes": 2155347968,
+        "receipt_sha256": "e9f7bf6552972e71fb98587279a351941783eeaeec11f6cbb92fea2019b609cb"
+      }
+    ]
+  },
+  "increased_stack_prefix": {
+    "stack_bytes": 134217728,
+    "crates": [
+      {
+        "crate": "mlf-foundation/0.3.0/library",
+        "fresh": 511,
+        "reused": 0,
+        "products": {
+          ".mlfco": "b6b60f8264886da79bd744f5e3b2fe523c93ba0b18e2400ce7385f0052045541",
+          ".queries": "0f65a18c5940774c4f65a214c8231a29f9946f4cca917efeb6e38e93fa926260"
+        }
+      },
+      {
+        "crate": "mlf-language-core/0.3.0/library",
+        "fresh": 77,
+        "reused": 0,
+        "products": {
+          ".mlfco": "165df2f7dcc3f32bd5514ddabf9d3025383beeac12e219b8df1901cc8420b34e",
+          ".queries": "c4cdaf75dc9bc3266384ae65e08c274c2b1f6fabdd17c9267f94c3f7809d665d"
+        }
+      },
+      {
+        "crate": "mlf-frontend/0.3.0/library",
+        "fresh": 869,
+        "reused": 0,
+        "products": {
+          ".mlfco": "af9c3357bce508a5c0cc686a7a062fa2ce6ae5dddc74dd80b8ca63bc6bb06fb2",
+          ".queries": "11ce019217b3ee0d68bf0e5ca78d66ab38eae243376e60f6be1940ccd3c2971f"
+        }
+      },
+      {
+        "crate": "mlf-xmlf/0.3.0/library",
+        "fresh": 211,
+        "reused": 0,
+        "products": {
+          ".mlfco": "8ea9fe3cbb7d18062fd0a06da0c4688375cb138a1db6b2b7595b0fbb3dfae2d1",
+          ".queries": "5896733fc318da702042ca2634473eb163d9d905e7920b4663749b39b5308c67"
+        }
+      },
+      {
+        "crate": "mlf-inference/0.3.0/library",
+        "fresh": 1054,
+        "reused": 0,
+        "products": {
+          ".mlfco": "86160376d9fbb92ea950e3a18421836f2ca44117d0a505ba10dbc44234f53abd",
+          ".queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099"
+        }
+      },
+      {
+        "crate": "mlf-llvm/0.3.0/library",
+        "fresh": 789,
+        "reused": 0,
+        "products": {
+          ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af",
+          ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94"
+        }
+      }
+    ]
+  },
+  "note": "Full cold timings for the 108-module compiler use the GHC-built producer. Its linked MLF-native output then compiled the original frozen modules. All checked objects and query receipts listed here were compared with the GHC-built MLF reference. Other CPU cores were in use."
+}

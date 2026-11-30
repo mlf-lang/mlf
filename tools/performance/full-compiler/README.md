@@ -154,7 +154,7 @@ to an absolute path outside its tracked files. From the checkout containing
 this benchmark, prepare the ordinary GHC-hosted O2 producer and fixed inputs:
 
 ```sh
-mkdir -p "$WORK"
+mkdir -p "$WORK" "$SOURCE/.mlf-build" .mlf-build
 (cd "$SOURCE" && python3 -B tools/shared/build.py --bootstrap-only \
   --optimization 2 --build-dir "$WORK/producer")
 python3 -B tools/performance/full-compiler/prepare_workload.py \
@@ -184,6 +184,59 @@ MLF results and an authored behavior check of both executable pairs.
 
 The default time limit is 600 seconds per endpoint. `--wall-seconds` sets the
 same recorded limit for all four legs when a larger closure requires more time.
+
+For the multi-crate comparison in issue #67, prepare the producer and frozen
+workload above, then run the following commands on Linux:
+
+```sh
+python3 -B tools/performance/compiler-shapes/prepare.py \
+  --source "$SOURCE" --producer "$WORK/producer" --endpoint crate-plan-v1 \
+  --build-builtin --expose-host-io --output "$WORK/plan-setup"
+python3 -B tools/dev.py bench compiler --fused-plan \
+  --producer "$WORK/producer" --producer-source "$SOURCE" \
+  --workload "$WORK/workload.json" --setup "$WORK/plan-setup/setup.json" \
+  --output "$WORK/fused-comparison" --wall-seconds 1800
+```
+
+The worker binds itself and its children to the lowest CPU in its allowed
+affinity mask. To select a particular CPU, start the comparison with
+`taskset -c CPU`. The package manifests from the **frozen workload checkout**
+assign each target source to one crate and supply direct dependency edges.
+One `emlf --compile-crate-plan` invocation compiles the library crates, checks
+the executable crate and emits LLVM. Clang compiles the IR at `-O2` and links
+the resulting object. After timing, the qualifier reads each published
+interface through `--show-crate`, checks the module inventory and rejects
+any reused query group. Repeated MLF legs must agree on emitted LLVM and
+group inventories; the split metadata includes each run's absolute dependency
+paths. Per-stage times and individual-process peak RSS are in `stages.json`.
+The outer receipt also records sampled process-tree peak RSS. The existing
+generated-compiler behavior oracles run on both pairs.
+
+When a frozen compiler emits an older runtime ABI, pass
+`--oracle-setup /path/to/frozen-target/setup.json` from that checkout's
+preparation. The timed builds still use the producer's `--setup`. After
+timing, both generated compilers build the authored test program against
+the frozen target's runtime using the same Clang. The comparison pins both
+setup files and runtime objects in its plan.
+
+On the original 103-module frozen compiler, the v6 producer built the
+compiler successfully, but that compiler emitted a v5 ABI dependency.
+Both generated compilers passed all twelve oracle commands against the v5
+runtime in each pair. Two complete timing blocks on the same logical CPU
+gave geometric MLF/GHC ratios of 1.0115 and 1.0609.
+[Per-leg times, peak RSS, input hashes and oracle receipts](evidence/fused-plan-frozen-runtime.json)
+
+Preparation and qualification use a serial lock in the harness checkout's
+`.mlf-build` directory. Create that directory in both checkouts when using
+separate source and harness trees. The GHC receipt summarizes selected
+`-v` phase timers under `ghc_reported_phase_ms`; the raw GHC log includes
+all phase messages. Some timers nest and the system-tool timers can exclude
+child CPU time. Use the measured endpoint wall time for the comparison.
+
+To run one complete diagnostic leg, pass `--fused-plan` with
+`--lane mlf-native` or `--lane ghc-native` to `qualify.py`. An MLF run with
+`MLF_QUERY_PROFILE=1` additionally writes one `unit.query-profile` per crate.
+Keep that diagnostic run separate from the ordinary paired measurements.
 
 When available, use `--reference-prefix` for an additional raw-byte and group
 comparison against an independently built pre-change producer. Qualify
@@ -230,6 +283,7 @@ python3 -B tools/performance/full-compiler/run_controls.py \
   --producer "$PRODUCER" --producer-source "$SOURCE" \
   --optimization 2 --output "$WORK/controls-o2"
 python3 -B tools/performance/full-compiler/test_contract.py
+python3 -B tools/performance/full-compiler/test_fused_plan.py
 ```
 
 Use a distinct fresh output for optimization 0. Full Git history is required.

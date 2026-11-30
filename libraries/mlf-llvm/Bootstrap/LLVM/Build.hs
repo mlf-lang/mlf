@@ -4,10 +4,12 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.LLVM.Build where {
   import MLF.Primitive;
+  import qualified Bootstrap.IntMap as IM;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.Set as S;
+  import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.LLVM.FunctionPolicy as Policy;
   import qualified Bootstrap.LLVM.Analysis as A;
@@ -15,21 +17,129 @@ module Bootstrap.LLVM.Build where {
   import qualified Bootstrap.LLVM.Result as R;
   import qualified Bootstrap.LLVM.LazyProducer as V;
   -- A boxed worker parameter can carry an evaluated indirection between calls.
-  data CGBinding = CGBinding String Bool | CGWorkerArgument String Bool | CGSlot String Bool;
+  data CGBinding = CGBinding String Bool | CGWorkerArgument String Bool | CGSlot String Bool | CGFrameCapture String Int Int;
   data Scalar = Boxed String | Floating String;
   data NativeMode = General | UnboxedDouble | NonnegativeInt | SmallIndex;
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
-    (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes);
+    (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
+    | PaddedWorkerScope (IntMap Int) FunctionScope;
+  workerPadding :: Output -> Int -> Int;
+  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = case scope of {
+    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes; _ -> 0
+  };
+  withWorkerPadding :: IntMap Int -> Output -> Output;
+  withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
+    Output a b c d e f (PaddedWorkerScope sizes scope) h i j k l m n o p q r s t u v w;
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
-  data FunctionInstructions = FunctionInstructions Int ([] String) Policy.Facts;
-  emptyInstructions name = FunctionInstructions 0 [] (Policy.empty name);
-  instructionFacts state = case functionInstructions state of { FunctionInstructions _ _ facts -> facts };
+  data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
+  data CaptureUses = CaptureUses Bool IntSet (Maybe Int) CaptureSnapshots;
+  data FunctionInstructions = FunctionInstructions Int ([] String) Policy.Facts CaptureUses;
+  emptyInstructions name = FunctionInstructions 0 [] (Policy.empty name) (CaptureUses False IS.empty Nothing (CaptureSnapshots 0 []));
+  instructionFacts state = case functionInstructions state of { FunctionInstructions _ _ facts _ -> facts };
   markInstruction update = modify (\state -> case functionInstructions state of {
-    FunctionInstructions slot lines facts -> let { next = update facts } in
-      seq next (withInstructions (FunctionInstructions slot lines next) state)
+    FunctionInstructions slot lines facts forwarded -> let { next = update facts } in
+      seq next (withInstructions (FunctionInstructions slot lines next forwarded) state)
   });
+  captureUses state = case functionInstructions state of { FunctionInstructions _ _ _ uses -> uses };
+  forwardedFrame state = case captureUses state of { CaptureUses forwarded _ _ _ -> forwarded };
+  updateFrame action = modify (\state -> case functionInstructions state of {
+    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snapshots) ->
+      withInstructions (FunctionInstructions n lines facts (action forwarded slots clear snapshots)) state
+  });
+  useIncomingFrame :: Build String;
+  useIncomingFrame = do {
+    updateFrame (\_ slots clear snaps -> CaptureUses True slots clear snaps);
+    cgPure "%env"
+  };
+  clearIncomingFrame width = updateFrame (\forwarded slots _ snaps -> CaptureUses forwarded slots (Just width) snaps);
+  frameRegister slot = "%c." ++ showInt slot;
+  readFrameSlot key = modify (\state -> case functionInstructions state of {
+    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snaps) ->
+      if IS.member key slots then state else let { next = Policy.instruction (Policy.instruction facts) } in
+      seq next (withInstructions (FunctionInstructions n lines next
+        (CaptureUses forwarded (IS.insert key slots) clear snaps)) state)
+  });
+  captureSnapshotName :: Int -> String;
+  captureSnapshotName index = "%capture.stack." ++ showInt index;
+  captureHeapName index = "%capture.heap." ++ showInt index;
+  captureCopySymbol :: String;
+  captureCopySymbol = "@llvm.memcpy.p0.p0.i64";
+  captureCopy :: String -> String -> Int -> String;
+  captureCopy to from slots = "  call void " ++ captureCopySymbol ++ "(ptr align 8 " ++ to ++
+    ", ptr align 8 " ++ from ++ ", i64 " ++ showInt (8 * slots) ++ ", i1 true)";
+  -- Restrict a temporary root to a straight-line entry in an optnone closure.
+  -- It is populated before private captures are cleared and scrubbed directly
+  -- after the owning destination receives the pointer values.
+  canSnapshot state = eqString (block state) "entry" && case instructionFacts state of {
+    Policy.Facts name _ _ _ _ _ -> Policy.startsWith "@mlf.code." name
+  };
+  reserveSnapshot :: Int -> Int -> Build (Maybe String);
+  reserveSnapshot first width = do {
+    state <- get;
+    case captureUses state of {
+      CaptureUses _ _ _ (CaptureSnapshots used spans) ->
+        if used + width > 512 && width < 128 then cgPure Nothing else do {
+          updateFrame (\forwarded slots clear _ -> CaptureUses forwarded slots clear
+            (CaptureSnapshots (used + width) ((:) ((,,) used first width) spans)));
+          cgPure (Just (if used + width <= 512 then captureSnapshotName used else captureHeapName used))
+        }
+    }
+  };
+  framePrologue (CaptureUses _ slots clear (CaptureSnapshots _ spans)) = let {
+    load key = let { offset = 8 * (key + 1); addr = "%p." ++ showInt key } in
+      ["  " ++ addr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt offset,
+       "  " ++ frameRegister key ++ " = load ptr, ptr " ++ addr ++ ", align 8, !tbaa !3"];
+    -- A private entry-block transfer can leave its source rooted until
+    -- the destination receives it. Two transfers can do the same when
+    -- their slots are disjoint. Clear uncovered slots on entry.
+    directIntervals = case spans of {
+      [(,,) _ start count] -> if count >= 8 then [(,) start count] else [];
+      [(,,) _ a ac,(,,) _ b bc] ->
+        if a + ac <= b then [(,) a ac,(,) b bc]
+        else if b + bc <= a then [(,) b bc,(,) a ac] else [];
+      _ -> []
+    };
+    singleTransfer = L.not (L.null directIntervals);
+    clearRange label start width = if width == 0 then [] else let {
+      ptr = "%private.clear." ++ label
+    } in ["  " ++ ptr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (start + 1)),
+          "  call void @llvm.memset.p0.i64(ptr align 8 " ++ ptr ++ ", i8 0, i64 " ++ showInt (8 * width) ++ ", i1 false)"];
+    save ((,,) index first count) = let {
+      onStack = index + count <= 512;
+      snapshot = if onStack then captureSnapshotName index else captureHeapName index;
+      addr = snapshot ++ ".source";
+      storage = if onStack then ["  " ++ snapshot ++ " = alloca [" ++ showInt count ++ " x ptr], align 8"]
+        else ["  " ++ snapshot ++ ".owner = call ptr @mlf_env_new(i64 " ++ showInt count ++ ")",
+              "  " ++ snapshot ++ " = getelementptr i8, ptr " ++ snapshot ++ ".owner, i64 8"];
+      owned = L.concat [["  " ++ addr ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (first + 1))],
+                        storage, [captureCopy snapshot addr count]]
+    } in case clear of {
+      Nothing -> ["  " ++ snapshot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (first + 1)),
+        "  " ++ snapshot ++ ".clear = add i64 0, 0",
+        "  " ++ snapshot ++ ".root = getelementptr i8, ptr %env, i64 0"];
+      Just _ -> if singleTransfer then
+        ["  " ++ snapshot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * (first + 1)),
+         "  " ++ snapshot ++ ".clear = add i64 0, " ++ showInt (8 * count),
+         "  " ++ snapshot ++ ".root = getelementptr i8, ptr %env, i64 0"]
+        else L.append owned ["  " ++ snapshot ++ ".clear = add i64 0, " ++ showInt (8 * count),
+        "  " ++ snapshot ++ ".root = getelementptr i8, ptr " ++ (if onStack then snapshot else snapshot ++ ".owner") ++ ", i64 0"]
+    };
+    release = case clear of {
+      Nothing -> [];
+      Just width -> if singleTransfer then case directIntervals of {
+        [(,) first count] -> L.append (clearRange "before" 0 first)
+          (clearRange "after" (first + count) (width - first - count));
+        [(,) a ac,(,) b bc] -> L.concat [clearRange "before" 0 a,
+          clearRange "between" (a + ac) (b - a - ac), clearRange "after" (b + bc) (width - b - bc)];
+        _ -> []
+      } else ["  %private.clear = getelementptr i8, ptr %env, i64 8",
+        "  call void @llvm.memset.p0.i64(ptr align 8 %private.clear, i8 0, i64 " ++ showInt (8 * width) ++ ", i1 false)"]
+    };
+    anchor = if L.not singleTransfer && L.any (\((,,) index _ count) -> index + count > 512) spans then
+      ["  call void @mlf_gc_check(i64 1, ptr %env)"] else []
+  } in L.concat [L.concatMap load (IS.toList slots), L.concatMap save spans, anchor, release];
   emittedCount state = Policy.instructionCount (instructionFacts state);
   data Output =
     Output Int FunctionInstructions String ([] String) ([] String) ConstructorLayout FunctionScope (Set
@@ -75,7 +185,7 @@ module Bootstrap.LLVM.Build where {
   withSerial value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
     seq value (Output value f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22);
   instructions :: Output -> [] String;
-  instructions state = case functionInstructions state of { FunctionInstructions _ lines _ -> lines };
+  instructions state = case functionInstructions state of { FunctionInstructions _ lines _ _ -> lines };
   functionInstructions :: Output -> FunctionInstructions;
   functionInstructions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f1;
   withInstructions :: FunctionInstructions -> Output -> Output;
@@ -106,17 +216,27 @@ module Bootstrap.LLVM.Build where {
   withConstructors value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
     Output f0 f1 f2 f3 f4 (ConstructorLayout value M.empty) f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
   functions :: Output -> Map XName A.WorkerFunction;
-  functions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = case f6 of { FunctionScope fs _ _ -> fs };
+  functions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = functionMap f6;
+  functionMap :: FunctionScope -> Map XName A.WorkerFunction;
+  functionMap (FunctionScope fs _ _) = fs;
+  functionMap (PaddedWorkerScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
-    case f6 of { FunctionScope _ names _ ->
-      Output f0 f1 f2 f3 f4 f5 (FunctionScope value names Nothing) f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 };
+    Output f0 f1 f2 f3 f4 f5 (replaceFunctionMap value f6) f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22;
+  replaceFunctionMap :: Map XName A.WorkerFunction -> FunctionScope -> FunctionScope;
+  replaceFunctionMap value (FunctionScope _ names _) = FunctionScope value names Nothing;
+  replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
-  workerEscapeIndex (Output _ _ _ _ _ _ (FunctionScope _ _ index) _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = index;
+  workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
+  escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
+  escapeIndex (FunctionScope _ _ index) = index;
+  escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
-  callbackNames (Output _ _ _ _ _ _ (FunctionScope fs names _) _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
-    S.toList (A.lambdaNeeded fs names binder body);
+  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body = scopeNames scope binder body;
+  scopeNames :: FunctionScope -> XName -> XErased -> [] XName;
+  scopeNames (FunctionScope fs names _) binder body = S.toList (A.lambdaNeeded fs names binder body);
+  scopeNames (PaddedWorkerScope _ scope) binder body = scopeNames scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;
@@ -248,9 +368,9 @@ module Bootstrap.LLVM.Build where {
   compareKernel :: (,) XName ([] NativeMode) -> (,) XName ([] NativeMode) -> Int;
   compareKernel = L.comparePair O.compareName (L.compareList compareMode);
   operand :: CGBinding -> String;
-  operand binding = case binding of { CGBinding value _ -> value; CGWorkerArgument value _ -> value; CGSlot _ _ -> panic "LLVM slot operand must be loaded" };
+  operand binding = case binding of { CGFrameCapture value _ _ -> value; CGBinding value _ -> value; CGWorkerArgument value _ -> value; CGSlot _ _ -> panic "LLVM slot operand must be loaded" };
   evaluated :: CGBinding -> Bool;
-  evaluated binding = case binding of { CGBinding _ forced -> forced; CGWorkerArgument _ forced -> forced; CGSlot _ forced -> forced };
+  evaluated binding = case binding of { CGFrameCapture _ _ _ -> False; CGBinding _ forced -> forced; CGWorkerArgument _ forced -> forced; CGSlot _ forced -> forced };
   fresh :: String -> Build String;
   fresh prefix =
     do {
@@ -260,8 +380,8 @@ module Bootstrap.LLVM.Build where {
     };
   emit :: String -> Build ();
   emit line = modify (\state -> case functionInstructions state of {
-    FunctionInstructions next lines facts -> let { updated = Policy.instruction facts } in
-      seq updated (withInstructions (FunctionInstructions next ((:) line lines) updated) state)
+    FunctionInstructions next lines facts forwarded -> let { updated = Policy.instruction facts } in
+      seq updated (withInstructions (FunctionInstructions next ((:) line lines) updated forwarded) state)
   });
   label :: String -> Build ();
   label name =
@@ -277,14 +397,14 @@ module Bootstrap.LLVM.Build where {
   result :: String -> Build String;
   result expression =
     Build (\state -> case functionInstructions state of {
-      FunctionInstructions slot lines facts -> let {
+      FunctionInstructions slot lines facts forwarded -> let {
         updated = Policy.instruction facts;
         register = "%" ++ showInt slot;
         line = "  " ++ register ++ " = " ++ expression;
         next = L.advanceIdentity slot 1;
         -- Keep module symbols stable when an instruction switches to a local slot.
         after = withSerial (L.advanceIdentity (serial state) 1)
-          (withInstructions (FunctionInstructions next ((:) line lines) updated) state)
+          (withInstructions (FunctionInstructions next ((:) line lines) updated forwarded) state)
       } in seq updated (seq next (seq after (Right ((,) register after))))
     });
   call :: String -> [] String -> Build String;
@@ -344,6 +464,7 @@ module Bootstrap.LLVM.Build where {
   -- Keep the returned WHNF pointer, not the original updated thunk/hole.
   -- Definition and branch boundaries below restrict facts to dominated uses.
   forceBinding :: CGBinding -> Build String;
+  forceBinding (CGFrameCapture value slot _) = do { readFrameSlot slot; forceBinding (CGBinding value False) };
   forceBinding (CGSlot slot forced) = do { value <- result ("load volatile ptr, ptr " ++ slot ++ ", align 8"); forceBinding (CGBinding value forced) };
   forceBinding binding =
     let { value = operand binding } in
@@ -375,6 +496,7 @@ module Bootstrap.LLVM.Build where {
       call "@mlf.force" (args1 (pointer value))
     };
   bindingOperand :: CGBinding -> Build String;
+  bindingOperand (CGFrameCapture value slot _) = do { readFrameSlot slot; bindingOperand (CGBinding value False) };
   bindingOperand (CGSlot slot _) = result ("load volatile ptr, ptr " ++ slot ++ ", align 8");
   bindingOperand binding =
     let { value = operand binding } in gets (\state -> L.fromMaybe value (M.lookup compareString value (forcedValues state)));
@@ -405,6 +527,7 @@ module Bootstrap.LLVM.Build where {
       body;
       code <- gets (\state -> L.reverse (instructions state));
       facts <- gets instructionFacts;
+      captures <- gets captureUses;
       collectors <- gets collectingKernels;
       let {
         collectingWorker =
@@ -426,7 +549,7 @@ module Bootstrap.LLVM.Build where {
                   ("define private " ++ (ty ++ (" " ++
                    (name ++ ("(" ++ (L.intercalate ", " args ++ (")" ++ (attributes ++ " {"))))))))
                   "entry:")
-               (L.snoc workerCode "}"))
+               (L.append (framePrologue captures) (L.snoc workerCode "}")))
       };
       -- Store the completed function text while its instruction stream is local.
       seq text (modify

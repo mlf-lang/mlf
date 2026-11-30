@@ -1,0 +1,76 @@
+{
+  "change": "Return the next cursor from a maximal ASCII run and consume the exceptional token in one driver. Preserve the full-token first entry, seeded prefix, positions, diagnostics and the original polymorphic scanner types.",
+  "tested_source_parent": "c8606b18037a415376fc881ab0240b40134c3917",
+  "publication_parent": "c8606b18037a415376fc881ab0240b40134c3917",
+  "production_error": {
+    "frozen_manifest": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "original_source": "75b409aae5552f69675ce17134ebdb04cd78ad24243d83727a51c8d29696edab",
+    "fixture_sha256": "1afcb97327e79df94fb298a37eef19efcac5cefcd8f275706719fb53a1276d94",
+    "method": "Use all seven real root-crate modules and the same nine frozen dependency interfaces. Add a late diagnostic to one module and give each ordinary build --emit checked invocation an empty query directory.",
+    "modification": "Insert invalidSyntaxAfterBuiltin = ; immediately before the final brace in MLF.BuiltinPreludeData.",
+    "base": {
+      "code": -11,
+      "producer": "2d6ef9bb63ba51ab1b099e4a3ea79a7d368206e18fed99944674dee18c6d390f",
+      "seconds": 3.196728758000063,
+      "stack_mib": 8,
+      "address_space_gib": 6,
+      "mapped_stack_kib": 8192,
+      "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "candidate": {
+      "code": 1,
+      "producer": "b1f39a6f9297e9e1c6e925c27556becaa10b842c1e06459e7a4afbbec3a385ee",
+      "seconds": 4.758976200000234,
+      "stack_mib": 8,
+      "address_space_gib": 6,
+      "mapped_stack_kib": 3896,
+      "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr": "27036f36149521b02208b95203fef0a0886df8911829dcd55cce75d5d7de18ad"
+    },
+    "ghc_hosted_reference": {
+      "code": 1,
+      "producer": "6a4d5c20110ebc2c7aaf9da5f598117a4d2128835f9f541490a66a992fdff204",
+      "seconds": 0.7419193860000632,
+      "stack_mib": 8,
+      "address_space_gib": 6,
+      "mapped_stack_kib": 136,
+      "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr": "27036f36149521b02208b95203fef0a0886df8911829dcd55cce75d5d7de18ad"
+    },
+    "diagnostic": "BuiltinPreludeData.hs:155:31: unexpected ;; expected False",
+    "parent_generation": "The parent native compiler was generated from the public c8606b18 sources with GHC 9.14.1 late demand analysis enabled for the producer.",
+    "byte_identical_diagnostic": true
+  },
+  "current_compiler": {
+    "modules": 108,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "b6c53afc1c22ba5666bf952bc24c9f3e981b35836116179c5390ff63bf0c2563",
+        "seconds": 122.006971128,
+        "program": "b1f39a6f9297e9e1c6e925c27556becaa10b842c1e06459e7a4afbbec3a385ee",
+        "fresh": 6998
+      },
+      "ghc-native": {
+        "receipt": "9d135b039aa020808d6b5e59a4a78a57a60f046d32aa4ff7c43731fcc14ced40",
+        "seconds": 98.284320301,
+        "program": "6838433dc3632dea7a5659e315586c652ae1c018d2fec5c1310306e1c12d3009"
+      }
+    },
+    "fresh": 6998,
+    "reused": 0,
+    "old_value_schemes": 7397,
+    "old_datatypes": 566,
+    "new_helpers": [
+      "module_c1_mlfz2dzfrontendz2fz0z2ez3z2ez0z2fzlibrary_15z3azBootstrapz2ezLexer16z3azcollectTokenRuns5z3azvalue0z3az"
+    ],
+    "builtin_identity_only": true,
+    "registered_tests": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+    "additional_custom_sink_cases": 3,
+    "native_commands": 12,
+    "cold_receipt": "dbfb8afe3669a0b2864a8dcc800d353001edd6c479bb309bed76a11b4ad69852",
+    "interface_receipt": "083372762af369bc44a9343888a2d1ea2553d45ed065d23d29219107ee924e0e",
+    "registered_receipt": "cf76bfce90b5cb7d9ed7c03a59eda3ccba264c6563ea1325948e1e6d3cd713a7"
+  },
+  "scope": "The late diagnostic intentionally stops the real root before inference. The separate complete dual-host build and its command oracle cover the current sources. No end-to-end speed improvement is inferred from an error case."
+}

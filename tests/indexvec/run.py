@@ -154,7 +154,7 @@ def main():
     for name in ["Graphs", "Vector", "World", "DeclQueryControls", "ImportBindings", "PreparedImports", "FragmentAdmission", "DeclCore"]:
         obj = out / name
         obj.mkdir()
-        test_roots = [ROOT / "tests/shared", ROOT / "testing"] if name == "Graphs" else []
+        test_roots = [HERE, ROOT / "tests/shared", ROOT / "testing"] if name == "Graphs" else []
         run([*ghc, *["-i" + str(root) for root in test_roots], "-odir", obj, "-hidir", obj,
              HERE / (name + ".hs"), *host, "-o", obj / "probe"])
     observe("host/graphs", run,

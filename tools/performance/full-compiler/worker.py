@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """One fresh compiler build; outer exact-child runner owns all resource guards."""
 from pathlib import Path
-import sys
-import argparse,json,resource,subprocess,time
+import argparse,json,os,subprocess,sys,time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'compiler-shapes'))
 import crate_cli
@@ -12,14 +11,26 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--job',type=Path,required=True)
     a=p.parse_args();job=json.loads(a.job.read_text());out=Path(job['output']);setup=job['setup'];lane=job['lane'];stages=[]
+    affinity = {}
+    if job.get('fused_plan'):
+        os.sched_setaffinity(0, {job['cpu']})
+        affinity['cpu_affinity'] = sorted(os.sched_getaffinity(0))
     def save(complete=False):
-        (out/'stages.json').write_text(json.dumps({'complete':complete,'lane':lane,'stages':stages},indent=2)+'\n')
+        (out/'stages.json').write_text(json.dumps({'complete':complete,'lane':lane,'stages':stages,**affinity},indent=2)+'\n')
     def run(name,argv,stdout=None):
-        stdout=stdout or out/(name+'.stdout');stderr=out/(name+'.stderr');before=resource.getrusage(resource.RUSAGE_CHILDREN);start=time.perf_counter_ns()
+        stdout = stdout or out / (name + '.stdout')
+        stderr = out / (name + '.stderr')
+        start = time.perf_counter_ns()
         with stdout.open('wb') as output,stderr.open('wb') as error:
-            result=subprocess.run([str(x) for x in argv],cwd=out,stdout=output,stderr=error)
-        after=resource.getrusage(resource.RUSAGE_CHILDREN)
-        stages.append({'name':name,'argv':[str(x) for x in argv],'exit_code':result.returncode,'wall_seconds':(time.perf_counter_ns()-start)/1e9,'user_seconds':after.ru_utime-before.ru_utime,'system_seconds':after.ru_stime-before.ru_stime,'stdout':str(stdout),'stderr':str(stderr)});save()
+            with subprocess.Popen([str(x) for x in argv],cwd=out,stdout=output,stderr=error) as result:
+                _, status, usage = os.wait4(result.pid, 0)
+                result.returncode = os.waitstatus_to_exitcode(status)
+        stages.append({'name': name, 'argv': list(map(str, argv)), 'exit_code': result.returncode,
+                       'wall_seconds': (time.perf_counter_ns() - start) / 1e9,
+                       'user_seconds': usage.ru_utime, 'system_seconds': usage.ru_stime,
+                       'max_individual_process_rss_bytes': usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024),
+                       'stdout': str(stdout), 'stderr': str(stderr)})
+        save()
         if result.returncode:raise SystemExit(result.returncode)
     if lane.startswith('ghc-'):
         flags=['--make','-j1','-O2','-fforce-recomp','-fpedantic-bottoms','-fno-state-hack','-v',
@@ -34,6 +45,15 @@ def main():
     else:
         emlf=Path(job['producer'])/'bin/emlf'
         protocol=job.get('crate_cli', setup.get('crate_cli', 'legacy'))
+        if job.get('fused_plan'):
+            run('source-to-llvm', [emlf, *crate_cli.stage(protocol, 'planned'), out/'build.plan', out/'crate.spec',
+                                   '-o', out/'unit'], out/'unit.ll')
+            run('llvm-to-object', [setup['clang'], '-O2', '-Wno-override-module', '-c',
+                                   out/'unit.ll', '-o', out/'unit.o'])
+            run('native-link', [setup['clang'], '-O2', out/'unit.o', setup['runtime'], *setup['libs'],
+                                '-lm', '-lpthread', '-ldl', '-o', out/'program'])
+            save(True)
+            return
         if lane in ['mlf-checked','mlf-native']:
             run('source-to-checked',[emlf,*crate_cli.stage(protocol, 'checked'),out/'crate.spec','-o',out/'unit'])
             prefix=out/'unit'

@@ -31,6 +31,7 @@ import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.EvidenceBoundary as EvidenceBoundary
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
+import qualified ScopedCallChecks
 import qualified Bootstrap.Layout as Layout
 import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Parsec as Parsec
@@ -72,10 +73,12 @@ import qualified Package.Json as J
 import qualified Package.Manifest as P
 import qualified Package.Scheduler as Jobs
 import qualified OptimizationCrates
+import qualified IdentityBoundChecks
 import qualified OptimizationFrontend
 import qualified OptimizationInference
 import qualified OptimizationLLVM
 import qualified OptimizationMetadata
+import qualified FingerprintPageChecks
 
 check label expected actual =
   unless (expected == actual) (error (label ++ ": expected " ++ show expected ++ ", got " ++ show actual))
@@ -207,6 +210,27 @@ denseRaisedAncestors = do
     check "indexed lifting preserves missing and self-only ancestor diagnostics"
       (solve False wanted) (solve True wanted)
 
+sourcePayloadChecks :: IO ()
+sourcePayloadChecks = do
+  let proof graph = case Solver.sourcePayloads graph of
+        Solver.SourcePayloads p -> p
+        _ -> error "missing source payload witness"
+      graph ns = T.Graph (IntMap.fromList ns) (error "unused aliases") (error "unused fresh ID")
+      node n = T.Node (T.GArr n (n+1)) (T.Just (n-1)) T.Flexible
+      unused = case Solver.sourcePayloads (error "unused graph") of
+        Solver.SourcePayloads _ -> True
+        _ -> False
+  check "constructing the payload witness leaves the graph lazy" True unused
+  forM_ [0,1,4,31,128,512] $ \n -> do
+    let ks = take n [-37..]
+    check "payload checks traverse every valid signed-key node" ()
+      (proof (graph [(k,node k) | k <- reverse ks]))
+  let entries = [(9,T.Node T.GBot T.Nothing (error "positive flag")),
+                 (-2,T.Node (T.GArr (error "negative child") 1) T.Nothing T.Flexible)]
+  failure <- try (evaluate (proof (graph entries))) :: IO (Either ErrorCall ())
+  check "payload checks keep signed key order and nested field demand" True
+    (case failure of Left e -> isInfixOf "negative child" (displayException e); Right () -> False)
+
 denseTypeBinderAncestorChecks :: IO ()
 denseTypeBinderAncestorChecks = do
   let nodes = IntMap.fromList
@@ -285,6 +309,61 @@ scopeProjectionChecks = do
   forM_ (filterM (const [False,True]) (Map.keys parents)) $ \seeds ->
     check ("scope projection for " ++ show seeds) (reference seeds)
       [(n,hostMaybe parent) | (n,parent) <- IntMap.toList (Solver.projectScopes index (I.fromList seeds))]
+
+finalSyntaxLeafChecks :: IO ()
+finalSyntaxLeafChecks = do
+  let right (T.Right x) = pure x
+      right (T.Left message) = fail (H.unpack message)
+      name = T.XName 1 "x"
+      a = T.XTyVar 2
+      intType = T.XCon "Int" []
+      variable = T.XVarTerm name
+      leaves = [variable, T.XIntTerm 42, T.XDoubleTerm 1.25, T.XBoolTerm True,
+                T.XStringTerm "表λ", T.XPrimitive T.PAddInt [], T.XConstructor "Just" [intType],
+                T.XProjection [(name,a,T.Nothing)] name, T.XInstantiationSpine name []]
+      shared = T.XLet name (T.XIntTerm 3)
+                 (T.XApp (T.XApp (T.XPrimitive T.PAddInt []) variable) variable)
+      proofs = [T.XRefl, T.XBottom intType, T.XHyp a, T.XElim, T.XIntro a, T.XIntroKind a T.Star]
+      terms = shared : leaves ++ map (T.XTypeApp variable) proofs
+      bytes value = W.encode W.defaultLimits 8 [value] >>= right
+  forM_ terms $ \term -> do
+    let raw = Structure.toXTerm term
+    graph <- right (W.planGraph W.defaultLimits [raw])
+    case W.graphRoots graph of
+      [root] -> do
+        result <- right (Source.finalSyntaxRun graph [Source.FinalVisit root (Source.FinalTerm term)] []
+          (Source.FinalSyntaxState M.empty M.empty 0 0 0))
+        check "source finalization preserves the original leaf identity" True (Source.finalSyntaxUnchanged root result)
+        actual <- right (Source.finalSyntaxTerm result)
+        expected <- bytes raw
+        got <- bytes (Structure.toXTerm actual)
+        equal <- Prim.byteArrayEqual expected got
+        check "source finalization preserves leaf fields and shared child order" True equal
+      _ -> fail "one source-finalization graph root expected"
+
+-- Each source row contributes a direct global read. Only the last occurrence
+-- of the shared candidate environment contributes its unmasked entries.
+lastFileReadOrderChecks :: IO ()
+lastFileReadOrderChecks = do
+  let direct = V.fromInt 20
+      candidate = V.fromInt 21
+      shared = T.CandidateEnvironment 17
+        [(T.InstanceEvidence,T.LexicalRef "bound"),
+         (T.InstanceEvidence,T.LexicalRef "visible"),
+         (T.InstanceEvidence,T.DeclRef candidate "candidate")]
+      sourceRow = T.SLet "bound" (T.SGlobal direct "direct")
+        (T.SGivenScope ["given"] (T.SApp (T.SWantedScope "C" shared) (T.SVar "bound")))
+      describe (T.LexicalRef n) = H.unpack n
+      describe (T.DeclRef _ n) = H.unpack n
+      association xs = [foldl1 T.SApp xs,foldr1 T.SApp xs]
+  forM_ [1,8,128] $ \count -> forM_ (association (replicate count sourceRow)) $ \expression -> do
+    forM_ [False,True] $ \inventory ->
+      check "file last reads keep source order and retain the rightmost shared environment"
+        (concat (replicate count ["direct","given"]) ++ ["visible","candidate"])
+        (map describe (D.fileLastValueOccurrences inventory expression))
+    check "declaration reads preserve every direct occurrence before the final candidate"
+      (replicate count "direct" ++ ["candidate"])
+      (map describe (D.fileLastDeclarationOccurrences expression))
 
 capturedGivenChecks :: IO ()
 capturedGivenChecks = do
@@ -400,6 +479,28 @@ dictionaryApplicationChecks = do
     check "implicit application preserves argument order and types" plainValue groupedValue
   check "a dictionary placeholder receives the same evidence as an ordinary variable" True
     (Equality.eqSExpr (Classes.closeWanted replacements [] plain) (Classes.closeWanted replacements [] grouped))
+
+  let referenceName (T.LexicalRef n) = H.unpack n
+      referenceName (T.DeclRef _ n) = H.unpack n
+      scoped f ns = T.SBindDictionaries ["hidden"] (T.SApplyDictionaries f ns)
+      inputs = replicate 65536 "hidden" ++ ["$MLF.Infix.visible","hidden","last"]
+      lexical = scoped (T.LexicalRef "callee") inputs
+      declared = scoped (T.DeclRef (V.fromInt 23) "callee") inputs
+      expected = ["callee","visible","last"]
+  check "long dictionary call skips masked arguments in source order" expected
+    (map referenceName (D.fileValueOccurrences False lexical))
+  check "last-read walk preserves the visible dictionary sequence" expected
+    (map referenceName (D.fileLastValueOccurrences False lexical))
+  check "declaration walk keeps only the indexed callee" ["callee"]
+    (map referenceName (D.fileDeclarationOccurrences declared))
+  check "last-declaration walk keeps only the indexed callee" ["callee"]
+    (map referenceName (D.fileLastDeclarationOccurrences declared))
+  check "value reads produce a prefix without demanding later arguments" ["callee","visible"]
+    (take 2 (map referenceName (D.fileValueOccurrences False
+      (scoped (T.LexicalRef "callee") ("$MLF.Infix.visible" : error "forced later dictionaries")))))
+  check "declaration walk skips the spelling of a lexical argument" ["callee"]
+    (map referenceName (D.fileDeclarationOccurrences
+      (scoped (T.DeclRef (V.fromInt 23) "callee") [error "forced a lexical spelling"])))
 
 variableApplicationChecks :: IO ()
 variableApplicationChecks = do
@@ -1245,6 +1346,35 @@ queryChecks = do
   check "typed group, binding, evidence and datatype targets preserve order"
     [(H.unpack k,H.unpack sha) | k <- [target,Q.key "InferScc" "3:A.f3:A.x",Q.key "Datatype" "A.f"]]
     (logical scoped evKey)
+  let bindingF = Q.key "Binding" "A.f"
+      groupId = "3:A.f3:A.x"
+      infer = Q.key "InferScc" groupId
+      input k name = Q.inputKey (Q.key k name)
+      tags =
+        [(bindingF,binding 0,[]),
+         (Q.key "Binding" "表:λ",binding 2,[]),
+         (input "Binding" "A.f",query 415 0,[]),
+         (input "Prepared" groupId,query 416 0,[]),
+         (input "ScopeInventory" groupId,query 417 0,[]),
+         (Q.key "Scope" groupId,query 418 0,[]),
+         (infer,query 419 0,[]),
+         (Q.key "FinishScc" groupId,query 431 0,[]),
+         (evKey,query 432 0,[(infer,query 419 0),(bindingF,binding 0),(infer,query 419 0)]),
+         (Q.key "Datatype" "A.f",query 433 0,[]),
+         (input "Datatype" "表:λ",query 434 1,[]),
+         (input "EmptyScopeInventory" "",W.VNode 435 [],[]),
+         (Q.key "EmptyScope" "",W.VNode 436 [],[])]
+      ordered = Map.elems (Map.fromList
+        [(H.unpack k,row descriptor sha (map snd edges)) | (k,descriptor,edges) <- tags])
+      ordinary (k,_,edges) = node k [(targetKey,sha) | (targetKey,_) <- edges]
+      digest value = Q.hashValue value >>= \answer -> case answer of
+        T.Left err -> fail (H.unpack err)
+        T.Right h -> pure (H.unpack h)
+  expected <- digest (snapshot (fx ++ ["表:λ"]) two [e] ["A.f","表:λ"] ordered)
+  forM_ [tags,reverse tags] $ \inputRows ->
+    case Q.encodeIndex "cfg" (table (map ordinary inputRows)) of
+      T.Left err -> fail (H.unpack err)
+      T.Right value -> check "canonical ranks across every generation address kind" expected =<< digest value
   mapM_ (uncurry invalid)
     [("negative declaration",snapshot fx [] [] [] [row (binding (-1)) sha []]),
      ("out of range declaration",snapshot fx [] [] [] [row (binding 2) sha []]),
@@ -1308,6 +1438,13 @@ datatypeChecks = do
         ["A","B","Unused","Z"] (select (T.SLam "x" (T.Just a) (T.SCase (T.SVar "x") [alt])) [])
       check "repeated application constructors select each reachable layout once"
         ["A","B"] (select (T.SApp leaf (T.SApp (T.SConstructor "MkB") leaf)) [("p",T.XCon "External" [])])
+      let evidence = T.SWantedScope "Unused" (T.CandidateEnvironment 0 (error "unneeded candidate entries"))
+          inside = T.SGivenScope ["local"] (T.SApp evidence (T.SCase (T.SVar "local") [alt]))
+          nested = T.SGivenScope (error "unneeded local evidence names") (T.SGivenScope [] inside)
+      check "given scopes retain dictionary types and constructor patterns" ["A","B","Unused","Z"]
+        (select nested [])
+      check "a large application in a given scope visits each datatype only once" ["A","B","Unused","Z"]
+        (select (T.SGivenScope [] (foldl T.SApp nested (replicate 16000 leaf))) [])
       check "indexed wanted evidence selects its dictionary datatype"
         ["A","B","Unused"] (select (T.SWantedRefs "Unused" []) [("p",T.XCon "B" [])])
       check "ordinary term names cannot introduce file datatype roots"
@@ -2444,6 +2581,21 @@ longDemandChainChecks = do
       uses = [Demand.Use 100 2 1,Demand.Use 101 2 1]
       right (T.Right value) = pure value
       right (T.Left message) = fail (H.unpack message)
+  let lastNode = 12000
+      ordered = IntMap.fromDistinctAscList ((0,Demand.SeedNode 4) :
+        [(i,if even i then Demand.Empty else Demand.RefNode (i-1)) | i <- [1..lastNode]])
+      seed = [Demand.Seed 4 "Inspect" 0]
+      scope = [Demand.Frame 0 T.Nothing 0]
+  long <- right (Demand.solve scope seed [] ordered)
+  check "ordered traversal retains every node" (lastNode+1) (IntMap.size (Demand.nodeSets long))
+  check "ordered traversal counts only nonempty results" 2 (Demand.saturationUpdates long)
+  right (Demand.slotsAt long 1) >>= check "the first reference carries the seed slot" [0]
+  right (Demand.slotsAt long lastNode) >>= check "the final empty result is present" []
+  let invalid = IntMap.insert 5 (Demand.UnionNodes [lastNode+1,lastNode+2]) ordered
+  case Demand.solve scope seed [] invalid of
+    T.Left message -> check "dependency validation returns the first missing node"
+      ("class demand: unknown demand dependency " ++ show (lastNode+1)) (H.unpack message)
+    T.Right _ -> fail "accepted a missing demand dependency"
   forM_ [id,(n-)] $ \key -> do
     let nodes = IntMap.fromList $ (key 0,Demand.SeedNode 10):
           [(key i,Demand.RefNode (key (i-1))) | i <- [1..n]] ++
@@ -2486,8 +2638,82 @@ sharedFunctionDiamondChecks = do
         T.Right value -> check "shared function branch result" expected value
         T.Left why -> fail (H.unpack why)
 
+deferredAliasSpineChecks :: IO ()
+deferredAliasSpineChecks = do
+  let name i = T.XName i "binding"
+      other i = T.XName i "shadowed"
+      var = T.XEVar . name
+      roles = M.singleton (name 3) (Optimize.TranslatesBy 1)
+      leaf = T.XECase (var 4)
+        [T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (other 3),T.Nothing])
+           (T.XEApp (var 3) (var 4))]
+      wrap i rest = case i `mod` 4 of
+        0 -> T.XELet (name 4) (var 3) rest
+        1 -> T.XELetRec [(name 3,leaf),(other 3,var 4)] rest
+        2 -> T.XELet (other 3) (T.XEAbs (name 4) (T.XEApp (var 3) (var 4))) rest
+        _ -> T.XELet (name 4) (var 5) rest
+      source width end = foldr wrap end [1..width]
+      run old = Optimize.runFresh . (if old then Optimize.constructorApplications
+                                       else Optimize.ownedConstructorApplications) roles
+  forM_ [63,64,97 :: Int] $ \width -> forM_ [var 4,leaf] $ \end ->
+    forM_ [0,13,1000] $ \seed -> do
+      let term = source width end
+          (expected, after) = run True term seed
+          (actual, actualAfter) = run False term seed
+      check "alias spine retains the fresh supply" after actualAfter
+      check "alias spine retains binder hints, scopes and free variables" True
+        (Optimize.sameStableInput expected actual)
+  let term = source (96 :: Int) leaf
+      used = snd (run True term 1000) - 1000
+  forM_ [True,False] $ \old -> do
+    check "alias spine reaches final legal identity" maxBound
+      (snd (run old term (maxBound - used)))
+    exhausted <- try (evaluate (snd (run old term (maxBound - used + 1))))
+    case exhausted of
+      Left (H.HostError message) -> check "alias spine preserves exhaustion" "identity supply exhausted" message
+      Right _ -> fail "expected identity exhaustion"
+
+
 -- The checked fold uses the field order in the function's body. A field
 -- absent from that body may fail if demanded, including on a nested branch.
+checkedFallthroughSharingChecks = do
+  let name i = T.XName i "local"
+      var i = T.XEVar (name i)
+      prim op = foldl T.XEApp (T.XEPrimitive op)
+      choose t y n = prim T.PIfThenElse [t, y, n]
+      bomb = prim T.PPanic [T.XEString "unselected continuation"]
+      addOne v = prim T.PAddInt [v, T.XEInt 1]
+      pad v = iterate addOne v !! 12
+      fallback binder arg =
+        T.XECase (T.XEInt 5) [T.XErasedAlternative (T.XDefaultPattern (T.Just (name binder)))
+          (prim T.PAddInt [var binder, pad arg])]
+      split outer inner first second = choose outer (choose inner (T.XEInt 42) first) second
+      rewrite term = fst (Optimize.runFresh (Optimize.shareFallthrough term) 1000)
+      shared term = case rewrite term of
+        T.XELet worker (T.XEAbs _ _)
+          (T.XEApp (T.XEApp (T.XEApp (T.XEPrimitive T.PIfThenElse) _)
+            (T.XEApp (T.XEApp (T.XEApp (T.XEPrimitive T.PIfThenElse) _) _) nested)) outer) ->
+          let saturated = T.XEApp (T.XEVar worker) (T.XEInt 0)
+          in X.equalErased nested saturated && X.equalErased outer saturated
+        _ -> False
+      asInt e = case Runtime.integer (Runtime.evaluate Data.emptyDataEnv (Runtime.REnv M.empty) e) of
+        T.Right number -> Right number
+        T.Left message -> Left (H.unpack message)
+      yes = T.XEBool True
+      no = T.XEBool False
+      same = split yes no (fallback 1 (var 7)) (fallback 2 (var 7))
+      different = split yes no (fallback 1 (var 7)) (fallback 2 (var 8))
+  check "alpha-equivalent case binders share their failure body" True (shared same)
+  check "distinct free variables retain distinct continuations" False (shared different)
+  check "signed zero constants retain their bit identity" False
+    (shared (split yes no (fallback 1 (prim T.PDoubleToBits [T.XEDouble 0.0]))
+                          (fallback 2 (prim T.PDoubleToBits [T.XEDouble (-0.0)]))))
+  forM_ [(yes, yes, bomb, 42), (yes, no, T.XEInt 25, 42), (no, bomb, T.XEInt 6, 23)]
+    $ \(outer, inner, arg, expected) -> do
+      let before = split outer inner (fallback 3 arg) (fallback 4 arg)
+      forM_ [before, rewrite before] $ \expr ->
+        check "fallthrough preserves first result and demand" (Right expected) (asInt expr)
+
 knownConstructorFoldChecks = do
   let n i = T.XName i "same spelling"
       v i = T.XEVar (n i)
@@ -2804,6 +3030,16 @@ checkedOpenProofGeometryChecks = do
         (foldr (\i rhs -> T.XAbs (T.XName (10+i) "ignored") int rhs) body [1..count]))
         (T.XConstructor "()" [])
       bytes fragment = W.encode W.defaultLimits 8 [Open.bodyValue fragment] >>= checked >>= Prim.byteArrayDigest
+  let ordinary = T.XVarTerm seed
+      rightSpine = foldr T.XApp ordinary (replicate 12000 ordinary)
+      geometry depth t = case Source.finalCheckedTreeGeometry depth t of
+        T.Nothing -> []
+        T.Just v -> [v]
+  check "the geometry walk visits a long right spine of short heads" [False]
+    (geometry 16384 rightSpine)
+  check "a bounded geometry walk rejects a long tail" [] (geometry 256 rightSpine)
+  check "the depth rejection leaves the next unchecked term lazy" []
+    (geometry 1 (T.XApp ordinary (error "forced over-budget tail")))
   env <- checked (Open.environment [])
   forM_ [0,260] $ \count -> do
     fragment <- checked (Open.check env [(seed,scheme)] (term count))
@@ -3181,6 +3417,18 @@ lexicalRunChecks = do
     T.Left marks -> check "word consumers see the leading scalar and decimal consumers see the following scalar"
       "[('w',102,\"foo\"),('n',44,\"12\"),('p',0,\",\"),('n',-1,\"9\")]" (H.unpack marks)
     T.Right _ -> fail "custom token consumer did not finish"
+  let scanEntry entry input cursor = case
+            entry sink Lexer.scanSourceQuoted "sink" input (H.v_stringLength input)
+              IntMap.empty [('q',0,"prefix")] cursor of
+          T.Left marks -> H.unpack marks
+          T.Right _ -> error "custom scanner consumer failed to return its tags"
+      firstFull = "[('q',0,\"prefix\"),('f',0,\"foo\"),('n',44,\"12\"),('p',0,\",\"),('n',-1,\"9\")]"
+      onlyPrefix = "[('q',0,\"prefix\")]"
+  check "the full entry visits the first word through the general scanner" firstFull
+    (scanEntry Lexer.collectFullTokenWith source (Lexer.Cursor 0 3 9))
+  forM_ [Lexer.collectTokensWith,Lexer.collectFullTokenWith] $ \entry ->
+    check "resuming at end retains the caller's token prefix" onlyPrefix
+      (scanEntry entry source (Lexer.Cursor (H.v_stringLength source) 3 17))
   let nameTree T.MapEmpty = []
       nameTree (T.MapNode n key () l r) = (n,H.unpack key) : nameTree l ++ [(-1,"")] ++ nameTree r
       namesOf (T.Set t) = nameTree t
@@ -4266,10 +4514,13 @@ manualSurvivorDemand = do
 
 main = do
   OptimizationCrates.run
+  IdentityBoundChecks.run
   OptimizationFrontend.run
   OptimizationInference.run
   OptimizationLLVM.run
+  encoderListChecks
   OptimizationMetadata.run
+  FingerprintPageChecks.run
   manualSurvivorDemand
   reviewBoundaryChecks
   permissionMemoPages
@@ -4354,11 +4605,14 @@ main = do
   candidateSkeletonChecks
   wantedBindingRoots
   denseRaisedAncestors
+  sourcePayloadChecks
   denseTypeBinderAncestorChecks
   denseBindingValidationOrderChecks
   solvedTypeBoundsChecks
   scopeProjectionChecks
   localExpansionChecks
+  finalSyntaxLeafChecks
+  lastFileReadOrderChecks
   capturedGivenChecks
   inferredDictionaryPrefixChecks
   dictionaryApplicationChecks
@@ -4393,10 +4647,13 @@ main = do
   signedDataChecks
   signedLocalChecks
   knownConstructorFoldChecks
+  deferredAliasSpineChecks
+  checkedFallthroughSharingChecks
   sharedFunctionDiamondChecks
   continuationPipelineChecks
   singleActionChecks
   lambdaCaptureChecks
+  ScopedCallChecks.checks
   letEntryChecks
   constructorSubstitutionChecks
   openGeometryChecks
@@ -4404,3 +4661,27 @@ main = do
   segmentedContinuationChecks
   signedConstructorChecks
   putStrLn "1032 ordered SCC and reach comparisons, query DAG and package controls passed"
+
+encoderListChecks :: IO ()
+encoderListChecks = do
+  let right (T.Right value) = pure value
+      right (T.Left message) = fail (H.unpack message)
+      x = W.VInt 42
+      y = W.VInt (-3)
+      trio = W.VNode 9 [x,y,x]
+  graph <- right (W.planGraph W.defaultLimits [x,trio,y,trio])
+  case W.graphRoots graph of
+    [a,t,b,u] -> do
+      check "binary root order and duplicate interning" (True,True) (a /= b,t == u)
+      W.GInt first <- right (W.lookupGraphNode graph a)
+      W.GInt second <- right (W.lookupGraphNode graph b)
+      check "binary root integer payloads" (42,-3) (first,second)
+      W.GNode tag children <- right (W.lookupGraphNode graph t)
+      check "multi-element child lists retain order and repeated IDs" (9,[a,b,a]) (tag,children)
+    _ -> fail "unexpected number of binary roots"
+  let limits depth work = W.Limits 268435456 1048576 16777216 134217728 4194304 16777216 depth work
+      failed expected result = case result of
+        T.Left message -> check "list planning reports the first limit exceeded" expected (H.unpack message)
+        T.Right _ -> fail "expected binary planning to reject an over-budget value"
+  failed "binary graph depth limit exceeded" (W.planGraph (limits 1 1000) [W.VNode 9 [trio,x,y]])
+  failed "binary expanded-work limit exceeded" (W.planGraph (limits 100 2) [W.VNode 9 [W.VNode 8 [x]]])

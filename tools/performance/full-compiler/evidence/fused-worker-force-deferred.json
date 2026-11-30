@@ -1,0 +1,810 @@
+{
+  "kind": "checked LLVM code generation and generated-program behavior",
+  "parent": "1e5426a5b4d6c1a111899af658a37fa3b3a2c89e",
+  "original_module_count": 103,
+  "source_sha256": "ab90292689a11a6ecd160cf1cd3965b2dc6e324ed26a7c25f9baf15d6acbf514",
+  "checked_producer_sha256": "becb1bd7c07f3be37ee92762fff2944226e4fc0fe6af193a671139dc6e75cc89",
+  "fixture_target": "Ordinary boxed worker force. Immediate and evaluated heap tests are inlined. Deferred inputs use the existing shared thunk/indirection helper.",
+  "matched_103": {
+    "order": "ABBA",
+    "cpu": 22,
+    "isolation": "Other guest CPUs were active.",
+    "workload": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "total_ratios": {
+      "wall": 0.9536614987692312,
+      "cpu": 0.9548890019751166,
+      "peak": 0.9713653530683762,
+      "tree_peak": 1.0930371924478752
+    },
+    "stage_wall_ratios": {
+      "source-to-llvm": 0.9673177619939427,
+      "llvm-to-object": 0.919160506389284,
+      "native-link": 0.9411313601056973
+    },
+    "runs": [
+      {
+        "side": "A",
+        "wall": 114.455815793,
+        "cpu": 111.80501000000001,
+        "peak": 1089413120,
+        "tree_peak": 1380290560,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 82.237578388,
+            "user_seconds": 69.695007,
+            "system_seconds": 10.868227,
+            "max_individual_process_rss_bytes": 881807360
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 32.001479224,
+            "user_seconds": 30.699405,
+            "system_seconds": 0.465082,
+            "max_individual_process_rss_bytes": 1089413120
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.187073767,
+            "user_seconds": 0.053059999999999996,
+            "system_seconds": 0.024229,
+            "max_individual_process_rss_bytes": 71827456
+          }
+        ],
+        "llvm": "c2dd4c882193f26b8448b952b0f114d5de29e7352660420cf2bae5a54dff771b",
+        "elf": "8e07752c8970a034763e533caa2cd44776027b275e5cf287e1aeb1763e1f3f02",
+        "receipt": "8858ca56de21ec1bb6950e20fc7916a22779000fe2d36c291d5739bdb9640476",
+        "oracle": "bb9d65730ed9379c729b2460155ca4c6a5aba3a893b64ec75d536ef63561b1e1",
+        "fresh_groups": 6585,
+        "reused_groups": 0,
+        "objects_queries_compared_byte_for_byte": 20,
+        "argv_checks": 12
+      },
+      {
+        "side": "B",
+        "wall": 109.544949303,
+        "cpu": 107.081569,
+        "peak": 1058222080,
+        "tree_peak": 1701904384,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 79.901876101,
+            "user_seconds": 75.247683,
+            "system_seconds": 3.1294399999999998,
+            "max_individual_process_rss_bytes": 881807360
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 29.368963236,
+            "user_seconds": 28.254507,
+            "system_seconds": 0.378586,
+            "max_individual_process_rss_bytes": 1058222080
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.243607435,
+            "user_seconds": 0.030048,
+            "system_seconds": 0.041305,
+            "max_individual_process_rss_bytes": 72089600
+          }
+        ],
+        "llvm": "69dd3fa598ce3f7fc57cf6b8bced5d4d8f196f2be2a89a3fe13874d5b19b31c2",
+        "elf": "0f96e4b6dba04de381dc35de1cca1b54480853563f4e59d03ab496e76540544f",
+        "receipt": "a602464d1d3544ceb77cbe90b90bfed884bbeb8656837af25897e6967d3d4307",
+        "oracle": "d985ef6085129be5b1c39b1ab23f9ee465de31cb027246fee754ce2dc01705db",
+        "fresh_groups": 6585,
+        "reused_groups": 0,
+        "objects_queries_compared_byte_for_byte": 20,
+        "argv_checks": 12
+      },
+      {
+        "side": "B",
+        "wall": 102.469989714,
+        "cpu": 100.37021200000001,
+        "peak": 1058226176,
+        "tree_peak": 1701904384,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 73.71171388,
+            "user_seconds": 69.334714,
+            "system_seconds": 3.086127,
+            "max_individual_process_rss_bytes": 881807360
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 28.57089675,
+            "user_seconds": 27.519845,
+            "system_seconds": 0.35858999999999996,
+            "max_individual_process_rss_bytes": 1058226176
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.15827785,
+            "user_seconds": 0.035352999999999996,
+            "system_seconds": 0.035583,
+            "max_individual_process_rss_bytes": 72089600
+          }
+        ],
+        "llvm": "69dd3fa598ce3f7fc57cf6b8bced5d4d8f196f2be2a89a3fe13874d5b19b31c2",
+        "elf": "0f96e4b6dba04de381dc35de1cca1b54480853563f4e59d03ab496e76540544f",
+        "receipt": "d8c7be1ea8eabc69d3e542ad8f0ee7ea77a151ccb1c9b3f83e8f2e041e7465fc",
+        "oracle": "67f715a17777ac29242f1290d892c1a91feaab7ec0ebefb462ffd986d743bb85",
+        "fresh_groups": 6585,
+        "reused_groups": 0,
+        "objects_queries_compared_byte_for_byte": 20,
+        "argv_checks": 12
+      },
+      {
+        "side": "A",
+        "wall": 107.835731038,
+        "cpu": 105.42716300000001,
+        "peak": 1089425408,
+        "tree_peak": 1756426240,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall_seconds": 76.539363736,
+            "user_seconds": 71.941491,
+            "system_seconds": 3.169093,
+            "max_individual_process_rss_bytes": 881803264
+          },
+          {
+            "name": "llvm-to-object",
+            "wall_seconds": 31.035569741,
+            "user_seconds": 29.811716,
+            "system_seconds": 0.433726,
+            "max_individual_process_rss_bytes": 1089425408
+          },
+          {
+            "name": "native-link",
+            "wall_seconds": 0.232700491,
+            "user_seconds": 0.022747999999999997,
+            "system_seconds": 0.048388999999999995,
+            "max_individual_process_rss_bytes": 72089600
+          }
+        ],
+        "llvm": "c2dd4c882193f26b8448b952b0f114d5de29e7352660420cf2bae5a54dff771b",
+        "elf": "8e07752c8970a034763e533caa2cd44776027b275e5cf287e1aeb1763e1f3f02",
+        "receipt": "d45f51394ebf41ab89256ec4c761b449530ca8dda1ec7ad31ebc2880d1111726",
+        "oracle": "ed5be4f961fd62513d470069e538d6d9ec3f3470cccb3ae246468c8bf0eb0e2c",
+        "fresh_groups": 6585,
+        "reused_groups": 0,
+        "objects_queries_compared_byte_for_byte": 20,
+        "argv_checks": 12
+      }
+    ]
+  },
+  "clang_103": {
+    "order": "ABBA",
+    "cpu": 23,
+    "traced": true,
+    "original_llvm": "c2dd4c882193f26b8448b952b0f114d5de29e7352660420cf2bae5a54dff771b",
+    "candidate_llvm": "69dd3fa598ce3f7fc57cf6b8bced5d4d8f196f2be2a89a3fe13874d5b19b31c2",
+    "sites": {
+      "optimized": 1144,
+      "optnone": 2460
+    },
+    "original_inline_blocks": 12,
+    "candidate_inline_blocks": 6,
+    "runs": [
+      {
+        "variant": "A",
+        "user": 33.18,
+        "system": 0.43,
+        "wall": 33.64,
+        "peak_kib": 1063756,
+        "object_bytes": 18711440,
+        "object_sha256": "0e9780a39f873d5a2b02cfce3fb444b76241f25f838be55e3e1b1c2aad7a1f56",
+        "codegen_passes_seconds": 22.263346
+      },
+      {
+        "variant": "B",
+        "user": 31.33,
+        "system": 0.3,
+        "wall": 31.64,
+        "peak_kib": 1034076,
+        "object_bytes": 18542248,
+        "object_sha256": "d77a712435990c2a2290e35a3e8fa7b0c2d9c487893af7ccee75444147a597fa",
+        "codegen_passes_seconds": 20.026598
+      },
+      {
+        "variant": "B",
+        "user": 30.03,
+        "system": 0.34,
+        "wall": 30.38,
+        "peak_kib": 1033568,
+        "object_bytes": 18542248,
+        "object_sha256": "d77a712435990c2a2290e35a3e8fa7b0c2d9c487893af7ccee75444147a597fa",
+        "codegen_passes_seconds": 19.965118
+      },
+      {
+        "variant": "A",
+        "user": 34.31,
+        "system": 0.45,
+        "wall": 34.89,
+        "peak_kib": 1063772,
+        "object_bytes": 18711440,
+        "object_sha256": "0e9780a39f873d5a2b02cfce3fb444b76241f25f838be55e3e1b1c2aad7a1f56",
+        "codegen_passes_seconds": 22.791942
+      }
+    ],
+    "geometric": {
+      "cpu": {
+        "A": 34.18016383810938,
+        "B": 30.993597725982045,
+        "ratio": 0.9067714792936582
+      },
+      "rss_kib": {
+        "A": 1063763.9999699171,
+        "B": 1033821.9687973344,
+        "ratio": 0.9718527500710407
+      },
+      "wall": {
+        "A": 34.25929946744387,
+        "B": 31.003599790992016,
+        "ratio": 0.9049688777336006
+      }
+    }
+  },
+  "clang_108": {
+    "order": "BAAB",
+    "cpu": 23,
+    "traced": false,
+    "unchanged_body_bytes_outside_helper": true,
+    "side_to_measurements": "A is the published parent. B shares the deferred path.",
+    "runs": [
+      {
+        "side": "B",
+        "cpu": 33.12,
+        "wall": 33.12,
+        "rss_kib": 1190976,
+        "bytes": 21074400
+      },
+      {
+        "side": "A",
+        "cpu": 34.65,
+        "wall": 34.67,
+        "rss_kib": 1220680,
+        "bytes": 21241944
+      },
+      {
+        "side": "A",
+        "cpu": 36.41,
+        "wall": 36.42,
+        "rss_kib": 1221696,
+        "bytes": 21241944
+      },
+      {
+        "side": "B",
+        "cpu": 37.23,
+        "wall": 37.24,
+        "rss_kib": 1190968,
+        "bytes": 21074400
+      }
+    ],
+    "geometric": {
+      "cpu": {
+        "A": 35.51910049536728,
+        "B": 35.11491990593173,
+        "ratio": 0.9886207537972908
+      },
+      "rss_kib": {
+        "A": 1221187.8943389514,
+        "B": 1190971.9999932824,
+        "ratio": 0.9752569653812156
+      },
+      "wall": {
+        "A": 35.534228569085336,
+        "B": 35.11963553341635,
+        "ratio": 0.9883325724980089
+      }
+    }
+  },
+  "native_programs": {
+    "binary-trees": {
+      "known_input": 10,
+      "known_stdout": "b7f92c56b5d8aeb0a4d698842d1d87a57b4909865c3c84e5e10313e16663c3cb",
+      "larger_input": 14,
+      "pairs_per_side": 4,
+      "larger_stdout": "b0af3a8c1c6ccf57c7f99716bffd9c6f7365dac78fc307ef6c1903ba1a1b87a3",
+      "cpu_ratio": 1.005241379310345,
+      "worker_force_sites": {
+        "A": 2,
+        "B": 2
+      }
+    },
+    "spectral-norm": {
+      "known_input": 100,
+      "known_stdout": "a95e11fa07f7b196ef488e73f67afbbbc16cf6a2c6de5f8d54ea49821fe604e6",
+      "larger_input": 400,
+      "pairs_per_side": 4,
+      "larger_stdout": "f7c672a6d4bef189bb0d57f9506dc827209a6d39a204090d3017dd3d9e4561ba",
+      "cpu_ratio": 0.9973429951690822,
+      "worker_force_sites": {
+        "A": 1,
+        "B": 1
+      }
+    },
+    "fannkuch-redux": {
+      "known_input": 7,
+      "known_stdout": "2dc0a3cd4a547ba69389f97f3b447bd4d487fe6216c3cacd2f9bf8c908dc127f",
+      "larger_input": 8,
+      "pairs_per_side": 4,
+      "larger_stdout": "66af13d659e1cb5687f27dd8a463a9ce871df7faf2c76f122fe80d1f75ffd3ed",
+      "cpu_ratio": 0.9991492981709912,
+      "worker_force_sites": {
+        "A": 0,
+        "B": 0
+      }
+    },
+    "n-body": {
+      "known_input": 1000,
+      "known_stdout": "76de83d6d51a74f82828547423f516e7815cfe8cfea6290a2831aa173f806de7",
+      "larger_input": 100000,
+      "pairs_per_side": 4,
+      "larger_stdout": "ae542b305e4ebe2a717eca68cc7c6be83e54a790178cc86952b4301deec31751",
+      "cpu_ratio": 1.0100092522499788,
+      "worker_force_sites": {
+        "A": 0,
+        "B": 0
+      }
+    },
+    "pidigits": {
+      "known_input": 30,
+      "known_stdout": "dbf95cc20ad23ff1a385d30436f0c63b5ae7f41bb1003cf204f5e4888b74a39c",
+      "larger_input": 500,
+      "pairs_per_side": 4,
+      "larger_stdout": "9693add3ff2237e7fcf4fca269feba19c9dc8e2a56d4c787f074f1d70f8fe79e",
+      "cpu_ratio": 0.9598411798071469,
+      "worker_force_sites": {
+        "A": 2,
+        "B": 2
+      }
+    },
+    "mandelbrot": {
+      "known_input": 200,
+      "known_stdout": "97610473750700638fc63d13cfa49d339b67c18e7f26b3f9c9acb61e746472d5",
+      "larger_input": 400,
+      "pairs_per_side": 4,
+      "larger_stdout": "786ce1a14b23267b18a0d0d64bc298d53d0ac12c5e4dba70a4eb23f9c926ed07",
+      "cpu_ratio": 1.0079806978470676,
+      "worker_force_sites": {
+        "A": 5,
+        "B": 5
+      }
+    }
+  },
+  "generated_compiler_operations": {
+    "spectral-norm": 0.9881806363616988,
+    "contextual": 0.9865697970799763,
+    "binary-trees": 0.9864287400268922
+  },
+  "repeated_forcing": {
+    "operation_repeats": 20000000,
+    "median_cpu_ratios": {
+      "mix": 1.0038505836040774,
+      "ready": 1.001792352628784,
+      "forward": 1.0364961924541363
+    },
+    "samples": [
+      {
+        "case": "mix",
+        "side": "A",
+        "cpu": 0.029464999999999998,
+        "peak_kib": 16896
+      },
+      {
+        "case": "mix",
+        "side": "B",
+        "cpu": 0.029372,
+        "peak_kib": 16896
+      },
+      {
+        "case": "mix",
+        "side": "B",
+        "cpu": 0.029013999999999998,
+        "peak_kib": 16896
+      },
+      {
+        "case": "mix",
+        "side": "A",
+        "cpu": 0.028794,
+        "peak_kib": 16896
+      },
+      {
+        "case": "mix",
+        "side": "B",
+        "cpu": 0.029455,
+        "peak_kib": 16896
+      },
+      {
+        "case": "mix",
+        "side": "A",
+        "cpu": 0.029378999999999995,
+        "peak_kib": 16896
+      },
+      {
+        "case": "mix",
+        "side": "A",
+        "cpu": 0.028569999999999998,
+        "peak_kib": 16896
+      },
+      {
+        "case": "mix",
+        "side": "B",
+        "cpu": 0.029025,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "A",
+        "cpu": 0.022479,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "B",
+        "cpu": 0.022656,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "B",
+        "cpu": 0.02264,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "A",
+        "cpu": 0.022595,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "B",
+        "cpu": 0.022633,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "A",
+        "cpu": 0.022906,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "A",
+        "cpu": 0.022597,
+        "peak_kib": 16896
+      },
+      {
+        "case": "ready",
+        "side": "B",
+        "cpu": 0.022616999999999998,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "A",
+        "cpu": 0.023111,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "B",
+        "cpu": 0.023837999999999998,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "B",
+        "cpu": 0.024072999999999997,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "A",
+        "cpu": 0.022844,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "B",
+        "cpu": 0.024221,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "A",
+        "cpu": 0.023112999999999998,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "A",
+        "cpu": 0.023141,
+        "peak_kib": 16896
+      },
+      {
+        "case": "forward",
+        "side": "B",
+        "cpu": 0.023836,
+        "peak_kib": 16896
+      }
+    ],
+    "diagnostics": {
+      "0check": [
+        0,
+        "ok\n",
+        ""
+      ],
+      "0null": [
+        1,
+        "",
+        "Runtime: missing runtime value\n"
+      ],
+      "0hole": [
+        1,
+        "",
+        "Runtime: cyclic evaluation of a recursive binding\n"
+      ],
+      "0cycle": [
+        1,
+        "",
+        "Runtime: cyclic evaluation of a recursive binding\n"
+      ],
+      "2check": [
+        0,
+        "ok\n",
+        ""
+      ],
+      "2null": [
+        1,
+        "",
+        "Runtime: missing runtime value\n"
+      ],
+      "2hole": [
+        1,
+        "",
+        "Runtime: cyclic evaluation of a recursive binding\n"
+      ],
+      "2cycle": [
+        1,
+        "",
+        "Runtime: cyclic evaluation of a recursive binding\n"
+      ]
+    }
+  },
+  "registered": {
+    "suite": "ordinary-worker-tail",
+    "normal_cases": 66,
+    "gc_cases": 2,
+    "nonreturning_cases": 2,
+    "force_cases": [
+      "force-check-O0",
+      "force-null-O0",
+      "force-hole-O0",
+      "force-cycle-O0",
+      "force-check-O2",
+      "force-null-O2",
+      "force-hole-O2",
+      "force-cycle-O2"
+    ],
+    "receipt": "2b8512fce0d6c5b7114e631b18205e6bbc49da4e7cb6112388e29f8089561fd7"
+  },
+  "limitations": [
+    "The fixed-IR 108-module timing pairs disagree in direction.",
+    "The forwarding-only microbenchmark slowed down. It alternates an indirection to a tagged integer and an indirection to an evaluated heap object.",
+    "Subsecond runtime samples vary with host scheduling. Peak tree RSS sums resident process counts and can include shared pages."
+  ],
+  "reproduction": {
+    "stock": "python3 -B tools/testing/run.py ordinary-worker-tail -- --compiler \"$PRODUCER/bin/emlf\" --producer-receipt \"$PRODUCER/receipt.json\" --gc-prefix \"$GC_PREFIX\" --output \"$FRESH\"",
+    "output": "Run clang -O2 -Wno-override-module -c on the fully linked checked-target LLVM. The 103 IR assay adds -ftime-trace on both sides.",
+    "mixed": "Test ready, indirect and deferred values with the linked native fixture and a forced collection inside the thunk callback.",
+    "forward_cost": "Use the audit_force adapter from the registered suite. In the repeated loop call audit_force on 20,000,000 inputs, alternating mlf_fill(hole, small) and mlf_fill(hole, ready_string) wrappers created before the loop. Accumulate pointer mismatches against the two original target pointers."
+  },
+  "default_stack_108": {
+    "complete_observation": true,
+    "full_build_complete": false,
+    "exit": -11,
+    "stack": 8388608,
+    "program": "f0f7d0da386bec49c407912f4e6434b8592e4286704d14b5ec212ba3f879a682",
+    "wall": 127.2657806520001,
+    "crates": [
+      {
+        "crate": "mlf-foundation/0.3.0/library",
+        "fresh": 511,
+        "reused": 0,
+        "wires": {
+          "unit.mlfco": "c36a74c493cc84a85befa2c36f4ac64ad407126db302ab504db50720af270879",
+          "unit.queries": "7372826973e3949985115124bee04502a90e453dc16af02bea8ae28a39f9b20c"
+        },
+        "interface_semantics_equal": true
+      },
+      {
+        "crate": "mlf-language-core/0.3.0/library",
+        "fresh": 83,
+        "reused": 0,
+        "wires": {
+          "unit.mlfco": "8e370e8f5a9fcff594dcc6186e22a1a724eb021fe140424000448f236103ea12",
+          "unit.queries": "02601ac78b9d84088ea908f5ba36f90c3bd1100c258393f38759b8440cee84b1"
+        },
+        "interface_semantics_equal": true
+      },
+      {
+        "crate": "mlf-frontend/0.3.0/library",
+        "fresh": 876,
+        "reused": 0,
+        "wires": {
+          "unit.mlfco": "c3e71ca109ffbccaf3bd3855005a8adde0d5f809a6af5fac79002496aedd8800",
+          "unit.queries": "a8089df392034c9a76a347a6822339d31e175878c5c7834af6d47190ac9c6fe5"
+        },
+        "interface_semantics_equal": true
+      },
+      {
+        "crate": "mlf-xmlf/0.3.0/library",
+        "fresh": 213,
+        "reused": 0,
+        "wires": {
+          "unit.mlfco": "588b547a1229e81940fdc95005b9d473babc3b75871f8bf78d1f09ca06d747fe",
+          "unit.queries": "44b09b9214bafaa5e8b223331e8cfd4fe64de1ed27fad85c0307986df3a5b5d5"
+        },
+        "interface_semantics_equal": true
+      }
+    ]
+  },
+  "windows_runtime": {
+    "complete": true,
+    "platform": "native Windows x86_64 PE",
+    "linker": "MinGW GNU and LLD",
+    "runtime": "Windows Boehm GC and MLF runtime",
+    "cases": [
+      {
+        "side": "A",
+        "optimization": "0",
+        "mode": "check",
+        "exit": 0,
+        "stdout": "ok\n",
+        "stderr": "",
+        "exe": "99cee6dc6eab767dc8ef50152bc51232febd47baf3f9676a654adf9cade5eaef"
+      },
+      {
+        "side": "A",
+        "optimization": "0",
+        "mode": "null",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: missing runtime value\n",
+        "exe": "99cee6dc6eab767dc8ef50152bc51232febd47baf3f9676a654adf9cade5eaef"
+      },
+      {
+        "side": "A",
+        "optimization": "0",
+        "mode": "hole",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "99cee6dc6eab767dc8ef50152bc51232febd47baf3f9676a654adf9cade5eaef"
+      },
+      {
+        "side": "A",
+        "optimization": "0",
+        "mode": "cycle",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "99cee6dc6eab767dc8ef50152bc51232febd47baf3f9676a654adf9cade5eaef"
+      },
+      {
+        "side": "B",
+        "optimization": "0",
+        "mode": "check",
+        "exit": 0,
+        "stdout": "ok\n",
+        "stderr": "",
+        "exe": "079d334fd9814a6629e01b7f7f69c47d60a74d0520f760bd54a4b5109d431d1a"
+      },
+      {
+        "side": "B",
+        "optimization": "0",
+        "mode": "null",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: missing runtime value\n",
+        "exe": "079d334fd9814a6629e01b7f7f69c47d60a74d0520f760bd54a4b5109d431d1a"
+      },
+      {
+        "side": "B",
+        "optimization": "0",
+        "mode": "hole",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "079d334fd9814a6629e01b7f7f69c47d60a74d0520f760bd54a4b5109d431d1a"
+      },
+      {
+        "side": "B",
+        "optimization": "0",
+        "mode": "cycle",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "079d334fd9814a6629e01b7f7f69c47d60a74d0520f760bd54a4b5109d431d1a"
+      },
+      {
+        "side": "A",
+        "optimization": "2",
+        "mode": "check",
+        "exit": 0,
+        "stdout": "ok\n",
+        "stderr": "",
+        "exe": "dca3ca5f7fb2b46399a03c0c3e5fbab880f603c7489c6e601fa2a64ab6509067"
+      },
+      {
+        "side": "A",
+        "optimization": "2",
+        "mode": "null",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: missing runtime value\n",
+        "exe": "dca3ca5f7fb2b46399a03c0c3e5fbab880f603c7489c6e601fa2a64ab6509067"
+      },
+      {
+        "side": "A",
+        "optimization": "2",
+        "mode": "hole",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "dca3ca5f7fb2b46399a03c0c3e5fbab880f603c7489c6e601fa2a64ab6509067"
+      },
+      {
+        "side": "A",
+        "optimization": "2",
+        "mode": "cycle",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "dca3ca5f7fb2b46399a03c0c3e5fbab880f603c7489c6e601fa2a64ab6509067"
+      },
+      {
+        "side": "B",
+        "optimization": "2",
+        "mode": "check",
+        "exit": 0,
+        "stdout": "ok\n",
+        "stderr": "",
+        "exe": "50ec038e6e42a8be6c2dc3c8d030fd2b79be7b4f01328c5f7e651f6fa7d50e87"
+      },
+      {
+        "side": "B",
+        "optimization": "2",
+        "mode": "null",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: missing runtime value\n",
+        "exe": "50ec038e6e42a8be6c2dc3c8d030fd2b79be7b4f01328c5f7e651f6fa7d50e87"
+      },
+      {
+        "side": "B",
+        "optimization": "2",
+        "mode": "hole",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "50ec038e6e42a8be6c2dc3c8d030fd2b79be7b4f01328c5f7e651f6fa7d50e87"
+      },
+      {
+        "side": "B",
+        "optimization": "2",
+        "mode": "cycle",
+        "exit": 1,
+        "stdout": "",
+        "stderr": "Runtime: cyclic evaluation of a recursive binding\n",
+        "exe": "50ec038e6e42a8be6c2dc3c8d030fd2b79be7b4f01328c5f7e651f6fa7d50e87"
+      }
+    ]
+  }
+}

@@ -78,6 +78,43 @@ def program(family, n):
     """Generate one shared module with a runtime input at its IO entry."""
     if family == 'baseline':
         declarations, expression = '', 'x'
+    elif family == 'constructor_alias_spine':
+        declarations = '''data Box = Box Int;
+data Seed = SeedValue Int | SeedPair Seed Seed;
+open (Box x) = x;
+measure tree = case tree of {
+  SeedValue value -> value;
+  SeedPair left right -> addInt (measure left) (measure right)
+};
+seedStep n tree = if ltInt n 1 then measure tree
+  else seedStep (subInt n 1) (SeedPair (SeedValue 1) tree);
+alias0 x = seedStep 2 (SeedValue x);
+'''
+        for i in range(1, n + 1):
+            if i % 7:
+                declarations += f'alias{i} = alias{i-1};\n'
+            else:
+                declarations += (f'alias{i} x = let {{ saved = alias{i-1}; '
+                                 'wrap x = Box (saved x) } in open (wrap (addInt x 2));\n')
+        expression = f'alias{n} x'
+    elif family == 'distinct_string_rows':
+        rows = ''.join(f'  ["option{i}", "value{i}"] -> {i + 1};\n' for i in range(n))
+        declarations = ('pick :: [String] -> Int;\npick args = case args of {\n'
+                        + rows + '  _ -> 23\n};\n')
+        expression = 'pick ["missing", "value0"]'
+        if n:
+            expression = ('if ltInt x 0 then pick ["option0", "wrong"] else let { '
+                          f'i = remInt x {n}; suffix = showInt i '
+                          '} in pick [concatString "option" suffix, concatString "value" suffix]')
+    elif family == 'nested_string_fallthrough':
+        # Once the second list field fails, both failure paths have exactly
+        # the same remaining rows. Only the suffix grows with n.
+        suffix = ''.join(f'  ("option{i}":_) -> {i};\n' for i in range(n))
+        declarations = ('pick :: [String] -> Int;\npick args = case args of {\n'
+                        '  ["select", "strict"] -> 17;\n' + suffix + '  _ -> 23\n};\n')
+        key = f'concatString "option" (showInt (remInt x {n}))' if n else '"unknown"'
+        expression = ('if ltInt x 0 then pick ["select", "other"] else '
+                      f'if eqInt x 0 then pick ["select", "strict"] else pick [{key}, "other"]')
     elif family == 'local_worker_demand_chain':
         # Only step0 tests its argument. The back edge keeps the local workers
         # mutually recursive while the demanded argument propagates up the chain.
@@ -256,6 +293,14 @@ instance Score Token where { score (Token value) = value };
                              f'{name} x = score (Token (addInt x {i}));\n')
         expression = balanced([f'{name} x' for name in names],
                               lambda a, b: f'addInt ({a}) ({b})')
+    elif family == 'forward_nominal_fields':
+        # The field head follows every consuming declaration in both source
+        # and lexical order. Each pair of fields uses the same final type.
+        declarations = ''.join(f'data Cell{i} = Make{i} ZPayload ZPayload;\n' for i in range(n))
+        declarations += 'data ZPayload = Payload Int;\n'
+        reads = [f'case Make{i} (Payload x) (Payload {i}) of {{ '
+                 f'Make{i} (Payload a) (Payload b) -> addInt a b }}' for i in range(n)]
+        expression = balanced(reads, lambda a, b: f'addInt ({a}) ({b})') if reads else 'x'
     elif family == 'datatype_validation_fanout':
         declarations = 'data Token = ' + ' | '.join(f'Tag{i} Int' for i in range(n)) + ';\n'
         declarations += ''.join(
@@ -313,6 +358,79 @@ readRows x batch = case batch of {
         args = ' '.join(['x'] + [f'(addInt x {i})' for i in range(1, 8)])
         rows = ''.join(f'WideMore (make{i} {args}) (' for i in range(1, n + 1))
         return HEADER + declarations + f'entry x = readRows x ({rows}WideEnd' + ')' * n + ');\n' + MAIN
+    elif family == 'nested_thunk_frames':
+        names = [f'f{i}' for i in range(n)]
+        weighted = [f'(mulInt {name} {i+1})' for i, name in enumerate(names)]
+        total = balanced(weighted, lambda a, b: f'(addInt {a} {b})') if names else '0'
+        fields = ' '.join(['Fields', *['Int'] * n])
+        pattern = ' '.join(['Fields', *names])
+        values = ' '.join(['Fields', *[f'(addInt x {i})' for i in range(n)]])
+
+        def fork(offset, depth, selector):
+            if depth == 0:
+                return f'(Payload (addInt {offset} {total}))'
+            left = fork(offset + 1, depth - 1, selector)
+            right = fork(offset + 2, depth - 1, selector)
+            return f'(choose {left} {right} (readInt "{selector}"))'
+
+        declarations = f'''data Fields = {fields};
+data Payload = Payload Int;
+data Pair = Pair Payload Payload;
+choose :: Payload -> Payload -> Int -> Payload;
+choose yes no flag = if ltInt flag 1 then yes else if ltInt flag 3 then no else choose no yes (subInt flag 3);
+build :: Fields -> Pair;
+build input = case input of {{ {pattern} -> Pair {fork(10, 2, 0)} {fork(20, 2, 3)} }};
+sumPair pair = case pair of {{ Pair l r -> case l of {{ Payload a -> case r of {{ Payload b -> addInt a b }} }} }};
+'''
+        expression = f'sumPair (build ({values}))'
+    elif family == 'overlapping_callback_captures':
+        fields = [f'f{i}' for i in range(max(0, 2 * n - 1))]
+        prefix = fields[:n]
+        suffix = fields[-n:] if n else []
+
+        def child(argument, captures):
+            total = balanced([argument, 'arg', *captures], lambda a, b: f'(addInt {a} {b})')
+            return f'(\\{argument} -> {total})'
+
+        first = f'Pair {child("p", prefix)} {child("q", suffix)}'
+        other = f'Pair {child("p", suffix)} {child("q", prefix)}'
+        if fields:
+            other = f'seq {fields[n // 2]} ({other})'
+        selection = fields[0] if fields else '0'
+        shape = ' '.join(['Fields', *['Int'] * len(fields)])
+        pattern = ' '.join(['Fields', *fields])
+        values = ' '.join(['Fields', *[f'(addInt (mulInt i {j + 1}) {j})' for j in range(len(fields))]])
+        declarations = f"""data Fields = {shape};
+data Fun = Fun (Int -> Pair); data Pair = Pair (Int -> Int) (Int -> Int);
+choose :: (Int -> Pair) -> (Int -> Pair) -> Int -> (Int -> Pair);
+choose yes no flag = if ltInt flag 1 then yes else if ltInt flag 3 then no else choose no yes (subInt flag 3);
+make :: Fields -> Fun;
+make input = case input of {{ {pattern} -> Fun (choose (\\arg -> {first}) (\\arg -> {other}) (remInt {selection} 5)) }};
+use :: Fun -> Int -> Int;
+use saved v = case saved of {{ Fun outer -> case outer v of {{ Pair left right -> addInt (left 3) (right 7) }} }};
+roll :: Int -> Int -> Int;
+roll i acc = if ltInt i 1 then acc else let {{
+  item = make ({values}); value = addInt (use item i) (use item (addInt i 1)); next = addInt acc value
+}} in seq next (roll (subInt i 1) next);
+"""
+        expression = 'roll (andInt x 15) 0'
+    elif family == 'wide_private_and_shared_captures':
+        names = [f'a{i}' for i in range(n)]
+        fields = ' '.join(['Fields', *['Int'] * n])
+        values = ' '.join(['Fields', *[f'(addInt x {i})' for i in range(n)]])
+        pattern = ' '.join(['Fields', *names])
+        total = balanced(names, lambda a, b: f'(addInt {a} {b})') if names else '0'
+        declarations = f'''data Fields = {fields};
+data Saved = Saved Int (Int -> Int) Int;
+fields steps x = if ltInt 0 steps then fields (subInt steps 1) x else {values};
+save input = case input of {{
+  {pattern} -> Saved {total} (\\arg -> addInt arg {total}) (panic "unused")
+}};
+use saved = case saved of {{
+  Saved delayed f ignored -> addInt (addInt delayed delayed) (addInt (f 1) (f 2))
+}};
+'''
+        expression = 'use (save (fields (andInt x 1) x))'
     elif family == 'captured_thunk_fanout':
         declarations = '''data Row = Row Int Int Int Int;
 data Batch = End | More Row Batch;
@@ -1181,6 +1299,12 @@ run x (More (Job worker) rest) = let { saved = worker x (addInt x 1) } in
 
 def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
+    if family == 'constructor_alias_spine':
+        return (x + 2 + 2 * (n // 7) + 2**63) % 2**64 - 2**63
+    if family == 'distinct_string_rows':
+        return 23 if x < 0 or not n else x % n + 1
+    if family == 'nested_string_fallthrough':
+        return 23 if x < 0 else 17 if x == 0 else x % n if n else 23
     if family == 'local_worker_demand_chain':
         circuit = n*(n+1)//2
         result = 1 + (2*circuit if x < 0 else x + circuit)
@@ -1250,6 +1374,9 @@ def expected(family, n, x):
                   'class_declaration_reservations',
                   'tree_chain', 'balanced_tree', 'polymorphic_import_fanout'):
         return n*x + n*(n-1)//2
+    if family == 'forward_nominal_fields':
+        result = n*x + n*(n-1)//2 if n else x
+        return (result + 2**63) % 2**64 - 2**63
     if family == 'datatype_validation_fanout':
         return x if n == 1 else n*max(0, x) + n*(n-1)//2
     if family == 'shared_datatype_fragments':
@@ -1270,6 +1397,14 @@ def expected(family, n, x):
             # Four adjacent products expand to 4*x^2 + 28*x + 68.
             return n * (4*x*x + 28*x + 68) + offsets
         return n*x - offsets
+    if family == 'nested_thunk_frames':
+        # The left tree takes its first arm twice, the right its second twice.
+        return (n*(n+1)*x + 2*n*(n-1)*(n+1)//3 + 36 + 2**63) % 2**64 - 2**63
+    if family == 'overlapping_callback_captures':
+        rounds = x & 15
+        return (4 * n * n + 4) * rounds * (rounds + 1) // 2 + (4 * n * (n - 1) + 22) * rounds
+    if family == 'wide_private_and_shared_captures':
+        return 4 * (n * x + n * (n - 1) // 2) + 3
     if family == 'captured_thunk_fanout':
         if x < 0:
             return x*n*(n+1)//2 + n*(9-x)*(2*x+3)

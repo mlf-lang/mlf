@@ -1,0 +1,23 @@
+-- mlf:syntax shared-haskell-v1
+{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
+             KindSignatures, FlexibleContexts, FlexibleInstances,
+             MultiParamTypeClasses, OverloadedStrings #-}
+module Main where {
+  import MLF.Primitive;
+  import Bootstrap.Types;
+  import qualified Bootstrap.Std as L;
+  import qualified Bootstrap.Dependency as D;
+  import qualified Bootstrap.IndexVec as V;
+  arguments mode n = if n <= 0 then ["last"] else
+    (:) (if eqString mode "mixed" && remInt n 4096 == 0 then "$MLF.Infix.free" else "hidden")
+      (arguments mode (n - 1));
+  name ref = case ref of { LexicalRef n -> n; DeclRef _ n -> n };
+  result mode count = let {
+    head = if eqString mode "declarations" then DeclRef (V.fromInt 23) "callee" else LexicalRef "callee";
+    expression = SBindDictionaries ["hidden"] (SApplyDictionaries head (arguments mode count));
+    all = if eqString mode "declarations" then D.fileDeclarationOccurrences expression
+      else if eqString mode "last" then D.fileLastValueOccurrences False expression
+      else D.fileValueOccurrences False expression
+  } in L.intercalate "," (L.map name all);
+  main = do { mode <- getLine; count <- getLine; putStrLn (result mode (readInt count)) }
+}

@@ -154,6 +154,13 @@ module Bootstrap.ClassDemand where {
       RefNode node -> (:) node [];
       InstantiateNode _ node -> (:) node []
     };
+  -- Validation needs only the first failure. Finish each check before
+  -- moving to the next input, keeping successful payloads lazy.
+  validateEach :: forall a b. (a -> Either String b) -> [] a -> Either String ();
+  validateEach check xs = case xs of {
+    [] -> Right ();
+    (:) x rest -> case check x of { Left e -> Left e; Right _ -> validateEach check rest }
+  };
   validateFrame :: IntMap Frame -> Frame -> Either String ();
   validateFrame frames frame =
     do {
@@ -191,7 +198,7 @@ module Bootstrap.ClassDemand where {
   validateNode seeds uses nodes ((,) identity demand) =
     do {
       ensure (identity >= 0) "class demand: negative demand node identity";
-      mapM (\n -> require "demand dependency" n nodes) (dependencies demand);
+      validateEach (\n -> require "demand dependency" n nodes) (dependencies demand);
       case demand of {
         SeedNode seed -> do { require "seed" seed seeds; Right () };
         InstantiateNode use _ -> do { require "use" use uses; Right () };
@@ -505,16 +512,17 @@ module Bootstrap.ClassDemand where {
   };
   solveOrdered seeds nodes = let {
     universe = allocateSeeds seeds;
-    step ((,) values updates) ((,) node demand) = do {
-      result <- evaluate universe values demand;
-      let { next = IM.insert node result values };
-      let { count = if IS.null result then updates else updates + 1 };
-      seq next (seq count (Right ((,) next count)))
+    visit values updates entries = case entries of {
+      [] -> Right (Plan universe values updates);
+      (:) ((,) node demand) rest -> case evaluate universe values demand of {
+        Left e -> Left e;
+        Right result -> let {
+          next = IM.insert node result values;
+          count = if IS.null result then updates else updates + 1
+        } in seq next (seq count (visit next count rest))
+      }
     }
-  } in do {
-    (,) values updates <- foldM step ((,) IM.empty 0) (IM.toAscList nodes);
-    Right (Plan universe values updates)
-  };
+  } in visit IM.empty 0 (IM.toAscList nodes);
   -- An instantiation only copies origins owned by its binding or its subtree.
   -- If every seed owner strictly encloses every binding that is instantiated,
   -- all transports are identities and no other owner can be created. Check
@@ -663,10 +671,10 @@ module Bootstrap.ClassDemand where {
       ensure (IM.size uses == length useList) "class demand: duplicate use identity";
       ensure (IS.size (IS.fromList (map frameFinish frameList)) == length frameList)
         "class demand: duplicate frame finish rank";
-      mapM (validateFrame frames) (IM.elems frames);
-      mapM (validateSeed frames) (IM.elems seeds);
-      mapM (validateUse frames) (IM.elems uses);
-      mapM (validateNode seeds uses nodes) (IM.toAscList nodes);
+      validateEach (validateFrame frames) (IM.elems frames);
+      validateEach (validateSeed frames) (IM.elems seeds);
+      validateEach (validateUse frames) (IM.elems uses);
+      validateEach (validateNode seeds uses nodes) (IM.toAscList nodes);
       -- With no validated seed there can be no reachable fact or origin.
       -- Keep every guard above, including dependency/use validation, but
       -- avoid constructing reverse edges and replaying the empty fixed point.

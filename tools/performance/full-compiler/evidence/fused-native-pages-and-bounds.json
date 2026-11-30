@@ -1,0 +1,52 @@
+{
+  "complete": true,
+  "public_basis": "1e5426a5b4d6c1a111899af658a37fa3b3a2c89e",
+  "dictionary_tree": "7a6d4f4436bea6350783ed2421a1abc6aa3e2e1b",
+  "combined_tree": "e52cd0bda6b7cb489de1ea2027952efef77f4e02",
+  "source_modules": 108,
+  "source_workload_sha256": "ec191aae214b1e11ce5336028222b5bf2bd58781cadcd02ae58cd900674af524",
+  "producer_receipt_sha256": "119a6794f851d9a86743496e43781ae4d7f585c3e49ebe1f42a0c09bcbadccdc",
+  "mlf": {
+    "seconds": 122.886408901,
+    "executable_sha256": "083e95410e46f7d9184aa2595addfbd2790fa75721459badb9afa8ecb3b9f1d9",
+    "receipt_sha256": "840d37feedab5f126c025b8b490ca92dc30a16a00f06bc5582e0d93527e0f3c9",
+    "fresh": 6987,
+    "reused": 0
+  },
+  "ghc": {
+    "seconds": 116.276418148,
+    "executable_sha256": "9421a3a9aa80f556fe1f396eba436f614ee7ae4f6a8e1469e3c23b5a1edf222e",
+    "receipt_sha256": "5b46d5ddd7b3b70aef4f484fb3a1223db439367a552d7a4426391a88ed3fc33e"
+  },
+  "behavior": {
+    "commands": 12,
+    "all_passed": true,
+    "receipt_sha256": "1fc97e4c67aea8d3f994df6420e8af67ecd98f303de5431990d395ae26c6c9cd"
+  },
+  "public_interfaces": {
+    "crates": 10,
+    "prior_value_types": 7385,
+    "prior_datatypes": 566,
+    "added": "Bootstrap.Separate.minimumTermIdentity",
+    "receipt_sha256": "0e28268a021b6bd2320b7b4098d81df11b6541d27448cd1afc2de7bd101761bc"
+  },
+  "fifth_compiler_crate": {
+    "fresh": 1060,
+    "reused": 0,
+    "byte_identical": {
+      ".queries": "b90da846f1888b530f46c4c47fd8b0e697a6ab7f39cc7340212b41f028103a7f",
+      ".mlfco": "f26fceb3fd00223ca8a272bf4b0d565dd51f719cedd1ef2e8095236bfc2bc927"
+    },
+    "seconds": 99.68751856799997,
+    "rss_kib": 1440520,
+    "receipt_sha256": "e8d3c2457963a6a31b02a2762183fb8789358602dac111af7b56bbd388b84d86"
+  },
+  "functional_controls": {
+    "fingerprint_frames": 16,
+    "checked_identity_terms": 51,
+    "maximum_seed_values": 5,
+    "minimum_seed": 0,
+    "return_code": 0
+  },
+  "timing_scope": "Verification runs. The workstation also ran other jobs."
+}

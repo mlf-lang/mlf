@@ -35,7 +35,7 @@ BUILTIN_VERIFICATION_HELPERS = ('tools/shared/builtin_prelude_identity.py',
 
 def optimization_flags(level):
     if level == '2':
-        return ['-O2', '-fstatic-argument-transformation']
+        return ['-O2', '-flate-dmd-anal', '-fstatic-argument-transformation']
     return ['-O' + level]
 
 

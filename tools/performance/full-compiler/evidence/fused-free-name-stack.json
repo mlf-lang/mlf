@@ -1,0 +1,2218 @@
+{
+  "parent": "7b410fa8a7da2b8c81568064688a8cce67e1a5fd",
+  "change": "Represent deferred free-name inputs and strict binding/alternative folds explicitly. Inspect scopes in the original demand order and replay insertions so the earliest free representative survives.",
+  "diagnostic": {
+    "workload_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "checked_crates": 10,
+    "fresh": 6585,
+    "stack_bytes": 8388608,
+    "callback": "Bootstrap.LLVM.Optimize.applicationFree",
+    "callback_return_words": 18571,
+    "force_return_words": 18570,
+    "captured_bytes": 2097152,
+    "bytes_below_stack_mapping": 2816,
+    "fault_at_stack_pointer": true,
+    "source_exit_code": -11,
+    "producer": "37e76f66df1eb6c65906a29faaf138b1ba44fe6b110921d46ccebc73d68f9f79",
+    "machine_text_sha256": "8d2a9d21eda34540a1b74db16273a15838fc837dfeecf057aa02ba90c0e7d5f5",
+    "symbolized_stage_llvm": "1c2cf615841721f28d4fb317c45c1761fe480df9db31ae3b829105746443ec10",
+    "coverage": "Recorded the normal ASLR-enabled process after eight crates on a pre-fix diagnostic compiler. Its ten checked crates completed before the fault. The callback labels were recovered separately from byte-identical compiler LLVM."
+  },
+  "native_controls": {
+    "input_source": "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n             KindSignatures, FlexibleContexts, FlexibleInstances,\n             MultiParamTypeClasses, OverloadedStrings #-}\nmodule Main where {\n  import MLF.Primitive;\n  import Bootstrap.Types;\n  import qualified Bootstrap.LLVM.Optimize as O;\n  import qualified Bootstrap.IntMap as IM;\n  import qualified Bootstrap.IntSet as IS;\n  v i hint = XEVar (XName i hint);\n  deep n right = if n == 0 then v 7 \"first\" else if right\n    then XEApp (v 7 \"last\") (deep (n - 1) right) else XEApp (deep (n - 1) right) (v 7 \"last\");\n  term m = if eqString m \"left\" then deep 80000 False else\n    if eqString m \"right\" then deep 80000 True else\n    if eqString m \"names\" then XEApp (v 3 \"first\") (XEApp (v (0 - 5) \"negative\") (v 3 \"last\")) else\n    if eqString m \"scopes\" then XELet (XName 4 \"shadow\")\n      (v 4 \"rhs\") (XEApp (v 4 \"hidden\") (XEAbs (XName 3 \"a\") (v 3 \"hidden\"))) else\n    if eqString m \"recursive\" then XELetRec [(,) (XName 4 \"a\") (XEApp (v 3 \"rhs\") (v 4 \"local\")),\n      (,) (XName 5 \"b\") (v 9 \"rhs-outline\")] (XEApp (v 3 \"body\") (v 5 \"hidden\")) else\n    if eqString m \"pattern\" then XECase (v 3 \"subject\")\n      [XErasedAlternative (XConstructorPattern \"K\" [Just (XName 7 \"bound\"),Nothing]) (XEApp (v 7 \"unused\") (v 8 \"visible\")),\n       XErasedAlternative (XDefaultPattern Nothing) (v 3 \"later\")] else\n    if eqString m \"shapes\" then XEApp (panic \"first expression\") (panic \"following expression\") else\n    if eqString m \"keys\" then XEApp (v (panic \"earlier key\") \"x\") (v (panic \"later key\") \"y\") else\n    if eqString m \"mixed\" then XEApp (panic \"earlier expression\") (v (panic \"later key\") \"y\") else\n    if eqString m \"let-error\" then XELet (panic \"binder\") (panic \"rhs\") (panic \"body\") else\n    if eqString m \"rec-spine\" then XELetRec (panic \"bindings\") (panic \"rec body\") else\n    if eqString m \"rec-tail\" then XELetRec ((:) ((,) (panic \"binder\") (panic \"first rhs\")) (panic \"row tail\")) (panic \"rec body\") else\n    if eqString m \"rec-second\" then XELetRec [(,) (XName 3 \"r\") (panic \"first rhs\"),(,) (XName 4 \"s\") (panic \"second rhs\")] (panic \"rec body\") else\n    if eqString m \"case-tail\" then XECase (panic \"subject\")\n      ((:) (XErasedAlternative (panic \"pattern\") (panic \"branch\")) (panic \"case tail\")) else\n    if eqString m \"case-row\" then XECase (panic \"subject\") [panic \"case row\"] else\n    if eqString m \"discard\" then XEAbs (panic \"unused binder\") (XEInt (panic \"unused literal\")) else\n    XEApp (v 7 \"value\") (XEInt 1);\n  printed xs = case xs of {\n    [] -> \"\";\n    (:) ((,) key (XName i hint)) rest -> showInt key ++ \"=\" ++ showInt i ++ \"/\" ++ hint ++ \",\" ++ printed rest\n  };\n  main = do {\n    mode <- getLine; input <- getLine; scope <- getLine; demand <- getLine;\n    let {\n      found = if eqString input \"bottom\" then panic \"initial map\" else\n        if eqString input \"payload\" then IM.singleton 7 (panic \"initial value\") else\n        if eqString input \"raw\" then IntMap (IntMapBin 9 0 (IntMapTip (0 - 4) (XName 33 \"raw\")) IntMapNil) else\n        if eqString input \"seed\" then IM.singleton 7 (XName 7 \"supplied\") else IM.empty;\n      bound = if eqString scope \"bottom\" then panic \"initial scope\" else\n        if eqString scope \"bound\" then IS.singleton 7 else IS.empty;\n      result = O.applicationFree bound found (term mode)\n    };\n    if eqString demand \"size\" then printInt (IM.size result) else putStrLn (printed (IM.toList result))\n  }\n}\n",
+    "input_sha256": "b9eb66be56a7700d4cbb75e11307d5cb410ab723098de1fd07a34dab739c29dd",
+    "stack_bytes": 8388608,
+    "matched_controls": 210,
+    "tree_depth": 80000,
+    "deep_results": {
+      "left/empty/empty/rows": [
+        [
+          -11,
+          "",
+          ""
+        ],
+        [
+          0,
+          "7=7/first,\n",
+          ""
+        ]
+      ],
+      "right/empty/empty/rows": [
+        [
+          -11,
+          "",
+          ""
+        ],
+        [
+          0,
+          "7=7/last,\n",
+          ""
+        ]
+      ]
+    },
+    "runs": {
+      "parent": {
+        "executable": "f50af73f171b5afb39c685bdf8349c7cc258f04bb4d66017b4eff55fe0a1f9e5",
+        "interface": "149a838b7b85e07068277cf9f3c5b62edfaf76c1289b321c6f78d95614b6ebc0",
+        "observations": {
+          "normal/empty/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "normal/empty/empty/rows": [
+            0,
+            "7=7/value,\n",
+            ""
+          ],
+          "normal/seed/bound/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "normal/seed/bound/rows": [
+            0,
+            "7=7/supplied,\n",
+            ""
+          ],
+          "normal/raw/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "normal/raw/empty/rows": [
+            0,
+            "-4=33/raw,7=7/value,\n",
+            ""
+          ],
+          "normal/payload/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "normal/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "normal/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "normal/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "normal/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "normal/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "normal/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "normal/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/empty/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "names/empty/empty/rows": [
+            0,
+            "-5=-5/negative,3=3/first,\n",
+            ""
+          ],
+          "names/seed/bound/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "names/seed/bound/rows": [
+            0,
+            "-5=-5/negative,3=3/first,7=7/supplied,\n",
+            ""
+          ],
+          "names/raw/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "names/raw/empty/rows": [
+            0,
+            "-4=33/raw,-5=-5/negative,3=3/first,\n",
+            ""
+          ],
+          "names/payload/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "names/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "names/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "names/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "names/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/empty/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "scopes/empty/empty/rows": [
+            0,
+            "4=4/rhs,\n",
+            ""
+          ],
+          "scopes/seed/bound/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "scopes/seed/bound/rows": [
+            0,
+            "4=4/rhs,7=7/supplied,\n",
+            ""
+          ],
+          "scopes/raw/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "scopes/raw/empty/rows": [
+            0,
+            "-4=33/raw,4=4/rhs,\n",
+            ""
+          ],
+          "scopes/payload/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "scopes/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "scopes/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "scopes/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "scopes/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/empty/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "recursive/empty/empty/rows": [
+            0,
+            "3=3/body,9=9/rhs-outline,\n",
+            ""
+          ],
+          "recursive/seed/bound/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "recursive/seed/bound/rows": [
+            0,
+            "3=3/body,7=7/supplied,9=9/rhs-outline,\n",
+            ""
+          ],
+          "recursive/raw/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "recursive/raw/empty/rows": [
+            0,
+            "-4=33/raw,3=3/body,9=9/rhs-outline,\n",
+            ""
+          ],
+          "recursive/payload/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "recursive/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "recursive/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "recursive/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "recursive/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/empty/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "pattern/empty/empty/rows": [
+            0,
+            "3=3/subject,8=8/visible,\n",
+            ""
+          ],
+          "pattern/seed/bound/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "pattern/seed/bound/rows": [
+            0,
+            "3=3/subject,7=7/supplied,8=8/visible,\n",
+            ""
+          ],
+          "pattern/raw/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "pattern/raw/empty/rows": [
+            0,
+            "-4=33/raw,3=3/subject,8=8/visible,\n",
+            ""
+          ],
+          "pattern/payload/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "pattern/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "pattern/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "pattern/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "pattern/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "shapes/empty/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/seed/bound/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/raw/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/payload/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "keys/empty/empty/size": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/seed/bound/size": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "keys/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "keys/raw/empty/size": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/payload/empty/size": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "keys/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "keys/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "keys/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "keys/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "keys/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/empty/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/seed/bound/size": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "mixed/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "mixed/raw/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/payload/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "let-error/empty/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/seed/bound/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/raw/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/payload/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "rec-spine/empty/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/seed/bound/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/raw/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/payload/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-tail/empty/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/seed/bound/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/raw/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/payload/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/seed/bound/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/raw/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/payload/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "case-tail/empty/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/seed/bound/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/raw/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/payload/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-row/empty/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/seed/bound/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/raw/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/payload/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "discard/empty/empty/size": [
+            0,
+            "0\n",
+            ""
+          ],
+          "discard/empty/empty/rows": [
+            0,
+            "\n",
+            ""
+          ],
+          "discard/seed/bound/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "discard/seed/bound/rows": [
+            0,
+            "7=7/supplied,\n",
+            ""
+          ],
+          "discard/raw/empty/size": [
+            0,
+            "9\n",
+            ""
+          ],
+          "discard/raw/empty/rows": [
+            0,
+            "-4=33/raw,\n",
+            ""
+          ],
+          "discard/payload/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "discard/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "discard/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "discard/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "discard/empty/bottom/size": [
+            0,
+            "0\n",
+            ""
+          ],
+          "discard/empty/bottom/rows": [
+            0,
+            "\n",
+            ""
+          ],
+          "discard/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "discard/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "left/empty/empty/rows": [
+            -11,
+            "",
+            ""
+          ],
+          "right/empty/empty/rows": [
+            -11,
+            "",
+            ""
+          ]
+        }
+      },
+      "candidate": {
+        "executable": "f8cdeb07eec3f2b05a1dba7fb16fce8830a9e4f433736627b90237ded3e24241",
+        "interface": "957af78be8caa40678f65d452fdf3dbc2d8bb4ce41335b6866a252471b539c30",
+        "observations": {
+          "normal/empty/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "normal/empty/empty/rows": [
+            0,
+            "7=7/value,\n",
+            ""
+          ],
+          "normal/seed/bound/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "normal/seed/bound/rows": [
+            0,
+            "7=7/supplied,\n",
+            ""
+          ],
+          "normal/raw/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "normal/raw/empty/rows": [
+            0,
+            "-4=33/raw,7=7/value,\n",
+            ""
+          ],
+          "normal/payload/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "normal/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "normal/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "normal/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "normal/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "normal/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "normal/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "normal/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/empty/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "names/empty/empty/rows": [
+            0,
+            "-5=-5/negative,3=3/first,\n",
+            ""
+          ],
+          "names/seed/bound/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "names/seed/bound/rows": [
+            0,
+            "-5=-5/negative,3=3/first,7=7/supplied,\n",
+            ""
+          ],
+          "names/raw/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "names/raw/empty/rows": [
+            0,
+            "-4=33/raw,-5=-5/negative,3=3/first,\n",
+            ""
+          ],
+          "names/payload/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "names/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "names/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "names/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "names/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "names/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/empty/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "scopes/empty/empty/rows": [
+            0,
+            "4=4/rhs,\n",
+            ""
+          ],
+          "scopes/seed/bound/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "scopes/seed/bound/rows": [
+            0,
+            "4=4/rhs,7=7/supplied,\n",
+            ""
+          ],
+          "scopes/raw/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "scopes/raw/empty/rows": [
+            0,
+            "-4=33/raw,4=4/rhs,\n",
+            ""
+          ],
+          "scopes/payload/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "scopes/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "scopes/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "scopes/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "scopes/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "scopes/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/empty/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "recursive/empty/empty/rows": [
+            0,
+            "3=3/body,9=9/rhs-outline,\n",
+            ""
+          ],
+          "recursive/seed/bound/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "recursive/seed/bound/rows": [
+            0,
+            "3=3/body,7=7/supplied,9=9/rhs-outline,\n",
+            ""
+          ],
+          "recursive/raw/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "recursive/raw/empty/rows": [
+            0,
+            "-4=33/raw,3=3/body,9=9/rhs-outline,\n",
+            ""
+          ],
+          "recursive/payload/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "recursive/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "recursive/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "recursive/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "recursive/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "recursive/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/empty/empty/size": [
+            0,
+            "2\n",
+            ""
+          ],
+          "pattern/empty/empty/rows": [
+            0,
+            "3=3/subject,8=8/visible,\n",
+            ""
+          ],
+          "pattern/seed/bound/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "pattern/seed/bound/rows": [
+            0,
+            "3=3/subject,7=7/supplied,8=8/visible,\n",
+            ""
+          ],
+          "pattern/raw/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "pattern/raw/empty/rows": [
+            0,
+            "-4=33/raw,3=3/subject,8=8/visible,\n",
+            ""
+          ],
+          "pattern/payload/empty/size": [
+            0,
+            "3\n",
+            ""
+          ],
+          "pattern/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "pattern/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "pattern/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "pattern/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "pattern/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "shapes/empty/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/seed/bound/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/raw/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/payload/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "shapes/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: following expression\n"
+          ],
+          "keys/empty/empty/size": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/seed/bound/size": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "keys/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "keys/raw/empty/size": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/payload/empty/size": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier key\n"
+          ],
+          "keys/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "keys/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "keys/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "keys/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "keys/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "keys/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/empty/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/seed/bound/size": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "mixed/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: later key\n"
+          ],
+          "mixed/raw/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/payload/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: earlier expression\n"
+          ],
+          "mixed/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "mixed/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial scope\n"
+          ],
+          "let-error/empty/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/seed/bound/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/raw/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/payload/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "let-error/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: body\n"
+          ],
+          "rec-spine/empty/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/seed/bound/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/raw/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/payload/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-spine/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: bindings\n"
+          ],
+          "rec-tail/empty/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/seed/bound/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/raw/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/payload/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-tail/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/seed/bound/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/raw/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/payload/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "rec-second/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: first rhs\n"
+          ],
+          "case-tail/empty/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/seed/bound/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/raw/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/payload/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-tail/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: branch\n"
+          ],
+          "case-row/empty/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/empty/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/seed/bound/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/seed/bound/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/raw/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/raw/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/payload/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/empty/bottom/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/empty/bottom/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "case-row/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: case row\n"
+          ],
+          "discard/empty/empty/size": [
+            0,
+            "0\n",
+            ""
+          ],
+          "discard/empty/empty/rows": [
+            0,
+            "\n",
+            ""
+          ],
+          "discard/seed/bound/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "discard/seed/bound/rows": [
+            0,
+            "7=7/supplied,\n",
+            ""
+          ],
+          "discard/raw/empty/size": [
+            0,
+            "9\n",
+            ""
+          ],
+          "discard/raw/empty/rows": [
+            0,
+            "-4=33/raw,\n",
+            ""
+          ],
+          "discard/payload/empty/size": [
+            0,
+            "1\n",
+            ""
+          ],
+          "discard/payload/empty/rows": [
+            1,
+            "",
+            "Runtime: initial value\n"
+          ],
+          "discard/bottom/empty/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "discard/bottom/empty/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "discard/empty/bottom/size": [
+            0,
+            "0\n",
+            ""
+          ],
+          "discard/empty/bottom/rows": [
+            0,
+            "\n",
+            ""
+          ],
+          "discard/bottom/bottom/size": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "discard/bottom/bottom/rows": [
+            1,
+            "",
+            "Runtime: initial map\n"
+          ],
+          "left/empty/empty/rows": [
+            0,
+            "7=7/first,\n",
+            ""
+          ],
+          "right/empty/empty/rows": [
+            0,
+            "7=7/last,\n",
+            ""
+          ]
+        }
+      }
+    },
+    "reproduce": "Compile the fixture against the checked LLVM library of each revision, compile its LLVM with clang -O2, then link the corresponding runtime. Send each four-component observation key to stdin as four lines under an 8 MiB stack. Compare the exit status, stdout and stderr."
+  },
+  "release": {
+    "modules": 108,
+    "fresh": 7006,
+    "reused": 0,
+    "prior_value_types": 7406,
+    "prior_datatypes": 566,
+    "added_datatypes": [
+      "FreeNameInput",
+      "FreeNameFrame"
+    ],
+    "lanes": {
+      "mlf-native": {
+        "receipt": "0e5e4477de1e23ae45c01df444ec1f514b823bc8f5eea18300cc9186adcde244",
+        "seconds": 112.584936778,
+        "program": "75f194a5d93ed9f6c99494d896e351fec8fe4ad7e3f89b904321fbb2202d15f7",
+        "fresh": 7006
+      },
+      "ghc-native": {
+        "receipt": "8031740e537213e429880e13db86e903e67920d4a8564b3930f77fdc8e3de9b0",
+        "seconds": 93.692443261,
+        "program": "256150d7fd0e8ca910203db19fe5a817dc1ed92cd17c7804c902b3536db8a57b"
+      }
+    },
+    "native_commands": 12,
+    "graph_result": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+    "regression_suite": "1b46e2d0c23cf668bd326a91323d3cf50d68c19f972e2e138e6053bcc59f0bf7",
+    "interfaces_receipt": "5095263acf9f4805ae37bdd3d9cd68a9ed8336b285dafca5e2eb79046e5152c4",
+    "oracle_receipt": "7dda5767d5b8e0b462479da3eb418fac1b5ab654f6147ac590c2fcf1605393c0"
+  }
+}
