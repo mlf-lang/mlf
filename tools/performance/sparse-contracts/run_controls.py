@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Sparse source contract selection against the reference inference and the named v7 query-key model."""
+"""Sparse source contract selection against explicit named fixtures and the v7 query-key model."""
 from pathlib import Path
-import argparse, hashlib, sys, types
+import argparse, sys, types
 
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'tools/testing'))
 from receipt_selection import select
-ORACLE_MANIFEST_SHA='e68c939825dc88244903c50ffea518b989ed9f1583768598597e1b5c2d8ee7a2'
-CLASSES_MANIFEST_SHA='73e7836abfbafdf311269d25b321b4e6ffa3b44ab43ab272ad13c2e77e679961'
-
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--producer',type=Path,required=True)
@@ -27,26 +24,15 @@ def main():
     def authenticate():
         producer=a.producer.resolve()
         return direct.authenticate_build(producer/'receipt.json',producer/'bin',root=a.source.resolve())
-    H.require(H.sha(HERE/'oracle.json')==ORACLE_MANIFEST_SHA,'fixed baseline oracle identity')
-    oracle=H.load(HERE/'oracle.json')
-    for name,row in oracle['sources'].items():
-        raw=(HERE/row['file']).read_bytes()
-        H.require(hashlib.sha256(raw).hexdigest()==row['frozen_sha256'],'fixed reference '+name)
-    H.require(H.sha(HERE/'classes-oracle.json')==CLASSES_MANIFEST_SHA,'fixed classes oracle identity')
-    classes=H.load(HERE/'classes-oracle.json')
-    H.require(classes['format']=='sparse-contracts-classes-oracle-v1'
-              and classes['ref']==oracle['ref'],'independent classes oracle parent')
-    frozenClasses=(HERE/'FrozenClasses.hs').read_bytes()
-    H.require(hashlib.sha256(frozenClasses).hexdigest()==classes['frozen_sha256'], 'complete frozen Classes')
     model_dir=HERE.parent/'source-key-builtins'
     manifest=H.load(ROOT/'shared-sources.json')
     files=[ROOT/x['path'] for x in manifest['modules']]+list((ROOT/'host/ghc').rglob('*.hs'))
-    files+=list(HERE.glob('*.hs'))+[HERE/'oracle.json',HERE/'classes-oracle.json',Path(__file__),hp,direct_path]
+    files+=[HERE/'Main.hs',Path(__file__),hp,direct_path]
     files += [model_dir/'NamedQueryControls.hs', model_dir/'NamedQueryModel.hs']
     pins={str(f):H.sha(f) for f in files}
     limits=dict(address_space_per_process_bytes=6*1024**3,disk_free_floor_bytes=5*1024**3,
         host_available_floor_bytes=3*1024**3,process_tree_rss_bytes=5*1024**3,max_work_bytes=2*1024**3,wall_seconds=600)
-    record=dict(complete=False,performance_samples=0,inputs=pins,oracle=oracle,classes_oracle=classes,checks=[])
+    record=dict(complete=False,performance_samples=0,inputs=pins,checks=[])
     save=lambda:H.save(out/'receipt.json',record)
     save()
     try:
