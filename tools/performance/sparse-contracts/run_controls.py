@@ -7,6 +7,8 @@ ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'tools/testing'))
 from receipt_selection import select
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--producer',type=Path,required=True)
@@ -36,7 +38,9 @@ def main():
     save=lambda:H.save(out/'receipt.json',record)
     save()
     try:
-        with H.SerialLock(ROOT/'.mlf-build'):
+        build_dir = ROOT / '.mlf-build'
+        build_dir.mkdir(exist_ok=True)
+        with H.SerialLock(build_dir):
             auth=authenticate()
             record['ordinary_object_producer']=auth;save()
             for rel in ['host/ghc/cbits/host.c','runtime/mlf_process_supervisor.c']:
