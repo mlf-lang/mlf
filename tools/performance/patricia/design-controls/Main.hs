@@ -16,7 +16,6 @@ import qualified Bootstrap.Std as Std
 import qualified Bootstrap.Map as Map
 import qualified Data.Set as Set
 import qualified IdentityInventory as FI
-import qualified FrozenClassDemand as F
 import qualified Bootstrap.Runtime as R
 import qualified MLF.Tests.ClassDemand as QT
 import qualified MLF.Host.Base as B
@@ -45,33 +44,62 @@ rankControls = do
       check "map rank inverse and bounds" (optional(Rank.mapSelect i mi)==expected)
       check "set rank inverse and bounds" (optional(Rank.setSelect i si)==expected)
 
-originQ x=case x of Q.SeedOrigin n->(0,n,0);Q.InstantiatedOrigin u n->(1,u,n)
-originF x=case x of F.SeedOrigin n->(0,n,0);F.InstantiatedOrigin u n->(1,u,n)
-observeQ result=case result of
- T.Left e->Left(B.unpack e)
- T.Right p->let u=Q.planUniverse p in Right(show
-   ([(k,Q.slotId s,B.unpack(Q.classOf s),Q.ownerOf s,originQ(Q.originOf s))|(k,s)<-IM.toList(Q.universeSlots u)],
-    IM.toList(Q.universeSeeds u),[(k,IM.toList v)|(k,v)<-IM.toList(Q.universeTransitions u)],
-    [(k,IS.toList v)|(k,v)<-IM.toList(Q.nodeSets p)],Q.saturationUpdates p))
-observeF result=case result of
- T.Left e->Left(B.unpack e)
- T.Right p->let u=F.planUniverse p in Right(show
-   ([(k,F.slotId s,B.unpack(F.classOf s),F.ownerOf s,originF(F.originOf s))|(k,s)<-IM.toList(F.universeSlots u)],
-    IM.toList(F.universeSeeds u),[(k,IM.toList v)|(k,v)<-IM.toList(F.universeTransitions u)],
-    [(k,IS.toList v)|(k,v)<-IM.toList(F.nodeSets p)],F.saturationUpdates p))
-copyFrame(Q.Frame a b c)=F.Frame a b c
-copySeed(Q.Seed a b c)=F.Seed a b c
-copyUse(Q.Use a b c)=F.Use a b c
-copyDemand d=case d of Q.Empty->F.Empty;Q.SeedNode x->F.SeedNode x;Q.UnionNodes xs->F.UnionNodes xs;Q.RefNode x->F.RefNode x;Q.InstantiateNode u x->F.InstantiateNode u x
+data Origin = Seed Int64 | Copy Int64 Int64 deriving (Eq, Show)
+data Slot = Slot Int64 String Int64 Origin deriving (Eq, Show)
+data PlanView = PlanView
+  { slots :: [(Int64, Slot)]
+  , seeds :: [(Int64, Int64)]
+  , transitions :: [(Int64, [(Int64, Int64)])]
+  , nodeSets :: [(Int64, [Int64])]
+  , updates :: Int64
+  } deriving (Eq, Show)
+
+observePlan result = case result of
+  T.Left err -> Left (B.unpack err)
+  T.Right p ->
+    let u = Q.planUniverse p
+        origin s = case Q.originOf s of
+          Q.SeedOrigin n -> Seed n
+          Q.InstantiatedOrigin use input -> Copy use input
+        slot s = Slot (Q.slotId s) (B.unpack (Q.classOf s)) (Q.ownerOf s) (origin s)
+    in Right (PlanView [(k,slot s) | (k,s) <- IM.toList (Q.universeSlots u)]
+         (IM.toList (Q.universeSeeds u))
+         [(k,IM.toList v) | (k,v) <- IM.toList (Q.universeTransitions u)]
+         [(k,IS.toList v) | (k,v) <- IM.toList (Q.nodeSets p)]
+         (Q.saturationUpdates p))
+
+-- Closed-form expectations for the two uses reached by this fixture. Frames
+-- 2 and 3 are siblings under 1, itself under 0. Use 101 goes from 2 to 3,
+-- then 102 goes from 3 to 1. Ancestor-owned seeds keep their slot throughout.
+expectedPlan :: Int64 -> Int64 -> Int -> Either String PlanView
+expectedPlan n owner variant
+  | n > 0 && owner == 4 = Left "class demand: unknown seed owner frame 4"
+  | variant == 2 = Left "class demand: unknown demand dependency 99"
+  | variant == 3 = Left "class demand: unknown use 999"
+  | n > 0 && owner == 3 = Left "class demand: unrelated owner escaped into a binding interface"
+  | otherwise = Right (PlanView (original ++ copies) (zip ids ids) edges nodes changes)
+  where
+    ids = [0..n-1]
+    original = [(i,Slot i "Inspect" owner (Seed i)) | i <- ids]
+    -- A local seed is copied once at each hop. Each layer receives dense IDs
+    -- in seed order; the second copy cites the first copy as its origin.
+    local = owner == 2
+    first = if local then [n..2*n-1] else ids
+    second = if local then [2*n..3*n-1] else ids
+    copiesAt use receiver inputs outputs =
+      [(target,Slot target "Inspect" receiver (Copy use input)) | (input,target) <- zip inputs outputs]
+    copies = if local then copiesAt 101 3 ids first ++ copiesAt 102 1 first second else []
+    edges = if n == 0 then [] else [(101,zip ids first),(102,zip first second)]
+    -- The three-way union sees all copy layers. The reference and self-union
+    -- both settle at node 12's set. Even seedless graphs retain nodes 10..13.
+    lastSet = if local && variant == 1 then ids ++ first ++ second else second
+    nodes = [(i,[i]) | i <- ids] ++ [(10,ids),(11,first),(12,second),(13,lastSet)]
+    -- The ascending node order places every input before its consumer. Each
+    -- nonempty node changes exactly once, including the self-union at node 13.
+    changes = if n == 0 then 0 else n+4
+
 plannerControls = do
   check "maintained shared planner suite" (case QT.checkAll of T.Right ()->True;T.Left _->False)
-  let compareCase frames seeds uses nodes=do
-       let current=Q.solve frames seeds uses nodes
-           frozen=F.solve(map copyFrame frames)(map copySeed seeds)(map copyUse uses)(IM.map copyDemand nodes)
-       check "frozen planner state and first error" (observeQ current==observeF frozen)
-       case current of
-        T.Left _->pure ()
-        T.Right p->check "fresh dense supply" (Q.nextSlot(Q.planUniverse p)==Q.universeSize p)
   forM_ [0..5] $ \n -> forM_ [0..4] $ \owner -> forM_ [0..4] $ \variant -> do
     let seeds=[Q.Seed i (B.literal "Inspect") owner|i<-[0..n-1]]
         uses=[Q.Use 100 2 1,Q.Use 101 2 3,Q.Use 102 3 1]
@@ -80,7 +108,14 @@ plannerControls = do
                (12,Q.InstantiateNode 102 11),(13,case variant of
                   0->Q.RefNode 12;1->Q.UnionNodes[10,11,12];2->Q.RefNode 99;
                   3->Q.InstantiateNode 999 10;_->Q.UnionNodes[13,12])])
-    compareCase QT.frames seeds uses nodes
+    let result = Q.solve QT.frames seeds uses nodes
+        expected = expectedPlan n owner variant
+        actual = observePlan result
+        label = "planner (seed count, owner, variant) " ++ show (n,owner,variant)
+    unless (actual == expected) (fail (label ++ ": expected " ++ show expected ++ ", got " ++ show actual))
+    case result of
+      T.Left _ -> pure ()
+      T.Right p -> check (label ++ ": fresh dense supply") (Q.nextSlot (Q.planUniverse p) == Q.universeSize p)
   let fm=IM.fromList[(Q.frameId f,f)|f<-QT.frames]
       slot=Q.Slot 0 (B.literal "Inspect") 2 (Q.SeedOrigin 10)
       universe next=Q.Universe next (IM.singleton 0 slot) IM.empty IM.empty
@@ -171,4 +206,4 @@ nameDemandControls = do
 
 main = do
  rankControls;plannerControls;hostControls;runtimeControls;poolControls;nameDemandControls
- putStrLn "PASS index design: 20 signed index shapes; 150 frozen planner cases; 529 identity cases; independent supply, exhaustion, demand order; host IntTable; interpreter stores; datatype pool"
+ putStrLn "PASS index design: 20 signed index shapes; 150 planner state and diagnostic cases; 529 identity cases; independent supply, exhaustion, demand order; host IntTable; interpreter stores; datatype pool"

@@ -13,9 +13,9 @@ class DesignIsolationTests(unittest.TestCase):
         record=dict(complete=False,checks=[])
         saved=[]
         with self.assertRaisesRegex(OSError, 'unreadable independent fixture'):
-            D.run_stage(record, lambda: saved.append(copy.deepcopy(record)), 'frozen-oracles', failed)
+            D.run_stage(record, lambda: saved.append(copy.deepcopy(record)), 'builtin-identity', failed)
         self.assertEqual(len(saved),2)
-        self.assertEqual(saved[-1]['stage'],'frozen-oracles')
+        self.assertEqual(saved[-1]['stage'],'builtin-identity')
         self.assertFalse(saved[-1]['complete'])
         self.assertIn('unreadable independent fixture',saved[-1]['error'])
         self.assertIn('Traceback',saved[-1]['traceback'])
