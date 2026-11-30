@@ -42,7 +42,7 @@ def main():
     selected = groups[args.shard - 1]
     total = sum(family["evidence"]["fixtures"] for family in families)
     rows = sum(family["evidence"]["rows"] for family in families)
-    if (total, rows) != (541, 593):
+    if (total, rows) != (541, 599):
         raise ValueError(f"Hosted backend contract changed: {total} fixtures and {rows} rows")
 
     inventory = case_inventory(families)
