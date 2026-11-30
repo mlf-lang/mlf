@@ -364,7 +364,7 @@ jobs:
         run: |
           python3 -B tools/testing/run.py python-full-compiler-contract
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/full-compiler-guard python3 -B tools/testing/run.py --inherit-process-group private-projection-views -- --producer .mlf-build/shared-ghc --producer-source "$PWD" --optimization 2 --output .mlf-build/full-compiler-20261101/ci-controls
-      - name: Check compact Unicode indexing against frozen host and independent scalar oracle
+      - name: Check Unicode scalar indexing, slicing and host bounds errors
         if: matrix.optimization == '2'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/llvm-memory-guard python3 -B tools/testing/run.py --inherit-process-group llvm-unicode-memory -- --producer .mlf-build/shared-ghc --optimization 2 --output .mlf-build/llvm-memory-20261102/ci-controls
