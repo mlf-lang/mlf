@@ -52,7 +52,7 @@ These counters come from private reversible instrumentation with CSE/full-lazine
 
 ## Correctness and reproduction
 
-O0 and O2 private controls compare the full frozen 7bf7ac6d optimizer with the candidate: exact trees, hints, Fresh seeds, independently recomputed per-node counts, witness implication, batches of sizes 2/16/128, explicit inner-before-outer numbering, fallback, public raw partial values and IO behavior. There are 400 generated inputs (ten shape templates at forty IDs/literals) and 18 authored IO source inputs. The witness success control establishes nonvacuity; it is not a mutation-sensitivity experiment.
+The original O0 and O2 private controls compared the full frozen 7bf7ac6d optimizer with the candidate: exact trees, hints, Fresh seeds, independently recomputed per-node counts, witness implication, batches of sizes 2/16/128, explicit inner-before-outer numbering, fallback, public raw partial values and IO behavior. There are 400 generated inputs (ten shape templates at forty IDs/literals) and 18 authored IO source inputs. The witness success control establishes nonvacuity; it is not a mutation-sensitivity experiment.
 
 The O2 driver initially failed before compiling because GHC needed local copied dependency interfaces. The failed attempt remains archived. The corrected O2 run completed twice before the runner was simplified to one execution; O0 ran once. Exact earlier runner snapshots match their receipt hashes, and production sources did not change between these qualifications.
 
@@ -68,7 +68,22 @@ python3 -B tools/performance/batch-replacement/run.py \
   --output .mlf-build/batch-replacement-20261101/ci-controls
 ```
 
-The frozen oracle is loaded from its full Git revision and checked against its fixed SHA-256; a complete fetch is required. The new CI step records receipts, logs and private source copies.
+The current suite retains the same 12 selectable case IDs. For the 400 generated
+terms, the expected one-pass, optimized-work and final trees come from ten
+fixture shapes. Chain fixtures assign each copy its binder ID from the let
+depth and occurrence position. The unsupported, common-call and four handwritten
+IO terms have explicit residual trees. These checks compare constructor shape,
+all binder/use IDs and display hints, and both Fresh results. The use-count
+scan, ordered-call witness model, partial-value checks and interpreter exercise
+their respective contracts directly.
+
+Only the 18 IO programs compiled from source have a dynamic expected tree.
+Their inputs include the current frontend's generated bindings. The
+`exact-pass-optimize-seeds` case compares those inputs with the checked-in
+`7bf7ac6d` reference. A full run includes that comparison. Selecting any of
+the other eleven cases omits the historical module from the build and receipt.
+Neither mode needs Git history. The historical discovery, instrumentation and
+native IO reproduction keep their own inputs and measurements.
 
 ## Integration qualification and decision
 
