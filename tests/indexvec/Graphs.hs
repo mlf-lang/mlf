@@ -31,6 +31,7 @@ import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.EvidenceBoundary as EvidenceBoundary
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
+import qualified DemandSaturationChecks
 import qualified FinalSyntaxChecks
 import qualified ScopedCallChecks
 import qualified Bootstrap.Layout as Layout
@@ -4687,6 +4688,9 @@ main = do
   projectedBindingChecks
   fragmentFingerprintChecks
   denseGraphPlanChecks
+  forM_ [1,31,512,8192] $ \width -> case DemandSaturationChecks.run width of
+    T.Left message -> fail (H.unpack message)
+    T.Right count -> check "class-demand fixed-point update count" (width + 17) count
   forM_ [4,128,511,2048] $ \width -> case FinalSyntaxChecks.run width of
     T.Left message -> fail (H.unpack message)
     T.Right (total,diagnostic) -> do
