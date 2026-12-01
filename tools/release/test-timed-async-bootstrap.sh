@@ -4,6 +4,7 @@ set -euo pipefail
 . "$(dirname -- "$0")/test-events.sh" release-timed-async-bootstrap
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-timed-async-test.XXXXXXXX")
+work=$(cd -- "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 project="$work/project"
 mkdir -p "$project/tools/release" "$project/scripts" "$project/runtime" "$work/bin"
@@ -73,7 +74,12 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-test "$compiler" = "$MLF_TIMING_DIR/bin/emlf"
+if [ -n "${TEST_SHARED_BUILD:-}" ]; then
+  test "$compiler" = "$MLF_TIMING_COMPILER"
+  test "$compiler" = "$TEST_SHARED_BUILD/manager-bootstrap/bin/emlf"
+else
+  test "$compiler" = "$MLF_TIMING_DIR/bin/emlf"
+fi
 test "$locked" = yes
 touch "$build/root-invoked"
 test "$CONTROL" != root-failed || exit 79

@@ -42,64 +42,31 @@ A stale binary, modified input, wrong source resolution or incomplete build is
 rejected before the executable runs. This result is labelled
 `direct-GHC-checkout-source`. Its receipt and source snapshots are retained.
 
+In the routine CI job, `build-strategies` runs the compiler and manager from
+`.mlf-build/shared-ghc/bin`. Both identify as `MLF/shared-haskell-v1 GHC`.
+They build and execute a native program for each combination of crate layout,
+schedule and link mode. To exercise the same suite with a native producer,
+pass a qualified native compiler and manager to `--compiler` and `--manager`
+and set `MLF_BUILD_RUNNER` to their scheduler.
+
 The compatible-compiler interpreted smoke path remains available. It rejects the
 released seed before interpretation when the shared inventory is present.
 `native-ci.sh` rejects a direct runner or GHC-produced compiler so this fast path
 cannot accidentally count as no-GHC native qualification.
 
-## Historical release bridge
+## Local tools and timed callers
 
-The historical 0.3.0 bridge and its provenance-only controls can still be
-exercised explicitly with `scripts/bootstrap-shared.sh` and a verified bundle.
+`scripts/bootstrap-async.sh --verify-seed-only` verifies the current inputs
+and runner protocol without publishing a compiler or manager. With no explicit
+pair it authenticates and checks the hosted GHC pair. An explicit hosted pair
+must match its GHC producer receipt. A caller selecting a native pair supplies
+its provenance. For that pair both tools must report
+`MLF/shared-haskell-v1 native-MLF`. The release qualification workflow binds the
+candidate to its producing run, source commit, build report and artifacts.
 
-
-The bootstrap receipt now binds the actual native seed executable, not only a
-shell launcher. The exact audited 0.3.0 launcher is recognized by its SHA-256;
-other shell wrappers are rejected without execution. Official bundle paths and
-direct `libexec` paths bind the complete bundle inventory, checksums and release
-metadata. Both inputs must belong to the same verified release bundle; an
-unbundled ELF/Mach-O executable is not proof of native-MLF producer identity and
-is rejected, including a standalone GHC-produced package manager. Undeclared files, symlinks, unsafe checksum paths, modified payloads and
-metadata disagreement fail closed. All recorded input bytes are checked again
-before a successful bootstrap receipt is published.
-
-`--verify-seed-only` exercises these input checks without building the bridge or
-publishing tool pointers. It writes `complete: false`, with phase
-`seed-verified-only`. This verifies consistency and records provenance; acquiring
-the bundle from the authenticated official release and checking its external
-release checksum remains the caller's responsibility. It is not a compiler
-correctness or native bootstrap qualification.
-
-Control tests must explicitly set `MLF_SHARED_BOOTSTRAP_CONTROL_ONLY=1` and mark
-their shell fixtures. Their receipts carry `control_only: true` and a distinct
-`mock-control/...` route, rather than claiming a released-native-seed run.
-
-Run the provenance regression with an already verified bundle:
-
-```sh
-tools/release/test-shared-seed-provenance.sh /absolute/path/to/release-bundle
-```
-
-The regression copies the bundle into an owned temporary directory before
-mutation checks; it never modifies the supplied bundle. It covers launcher and
-direct-native inputs, undeclared files, changed payloads, symlinks, parent-path
-traversal, inconsistent metadata and rejection without executing an unknown
-wrapper. The orchestration regression separately covers control-only labeling,
-seed-only non-completion, retries and source mutation rejection.
-
-### Shared-aware local tools and timed callers
-
-A qualified locally built shared-aware native compiler can bypass the released
-bridge. This route requires both compiler and manager to answer
-`--implementation-identity` with `MLF/shared-haskell-v1 native-MLF`; GHC or unknown
-manager identities are rejected before a build. Rebuild an older manager with
-`scripts/bootstrap-package.sh` using the qualified native compiler if it lacks
-that query. The new manager entry point uses the same host-specific primitive
-as the compiler, so a GHC-produced manager answers `MLF/shared-haskell-v1 GHC`.
-Final outputs of the frozen bridge transition are checked for both identities.
-These identity strings enforce the supported host route; they are not signatures
-or cryptographic publisher authentication. Qualified input-tool evidence is
-still required, and mutable bundle manifests alone do not establish origin.
+The normal async command checks process protocol 1 and typed completion 41,
+records the checkout's source hashes and publishes the tools together with
+their scheduler. A retry clears the previous public paths before checking inputs.
 
 The timed current-source route records the seed preparation separately in
 `current-seed/bootstrap.json`. The native manager rebuild and checked root build

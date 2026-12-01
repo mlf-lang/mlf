@@ -36,6 +36,18 @@ probeCases = (:) (C.test "probe/first" "first failure" [] (A.fail "first failure
 checks : A.Test ()
 checks = do
  contractChecks
+ assertionChecks
+ selectorChecks
+ resultChecks
+ legacyChecks
+ -- Reviewed separately from the migrated registry: dropping/renaming this case
+ -- must not redefine the expected inventory or the existing Core label.
+ ok (S.eqList eqString (S.map C.id Unions.cases) ((:) "int-set/union-sorted-list" []))
+ ok (S.eqList eqString (S.map (\entry -> S.fst (C.toLegacy entry)) Unions.cases) ((:) "size-biased set unions agree with independent sorted lists" []))
+ A.liftIO (putStrLn "Test framework contracts passed")
+
+assertionChecks : A.Test ()
+assertionChecks = do
  -- The outer independent verifier inspects the original assertion results.
  success <- A.liftIO (A.run (do { n <- A.liftIO (return 41); A.equal eqInt showInt "addition" 42 (n + 1); return n }))
  case success of { Right n -> ok (n == 41); Left _ -> failed "successful assertion failed" }
@@ -48,6 +60,8 @@ checks = do
  conversion <- A.liftIO (A.run (A.right (\text -> "error: " ++ text) (Left "bad" :: Either String ())))
  case conversion of { Left error -> ok (eqString (A.message error) "error: bad"); Right _ -> failed "right accepted Left" }
 
+selectorChecks : A.Test ()
+selectorChecks = do
  selected [] sample (S.map C.id sample)
  selected ((:) "--filter" ((:) "empty" [])) sample ((:) "map/empty" ((:) "list/empty" []))
  selected ((:) "--exact" ((:) "map/insert" [])) sample ((:) "map/insert" [])
@@ -64,6 +78,8 @@ checks = do
  S.mapM_ (\identity -> rejected (R.plan [] ((:) (entry identity "bad" []) []))) ((:) "" ((:) "bad id" ((:) "bad\nidentity" [])))
  rejected (R.plan [] ((:) (entry "empty-name" "" []) []))
 
+resultChecks : A.Test ()
+resultChecks = do
  results <- A.liftIO (R.execute probeCases)
  ok (S.eqList eqString (S.map R.identity results) (S.map C.id probeCases))
  ok (S.eqList H.eq (S.map R.passed results) ((:) false ((:) true ((:) false []))))
@@ -79,6 +95,8 @@ checks = do
  ok (J.equal (J.get "executed" summary) (J.num 3) && J.equal (J.get "passed" summary) (J.num 1) &&
   J.equal (J.get "failed" summary) (J.num 2) && J.getBool "complete" false summary && eqString (J.getText "scope" "" summary) "partial")
 
+legacyChecks : A.Test ()
+legacyChecks = do
  legacyCalls <- A.liftIO (newIntArray 1 0)
  let original = (,) "legacy label" (do
        calls <- readIntArray legacyCalls 0
@@ -107,11 +125,6 @@ checks = do
  A.liftIO action
  after <- A.liftIO (readIntArray legacyCalls 0)
  if after == 1 then return () else failed "legacy adaptation did not execute the action exactly once"
- -- Reviewed separately from the migrated registry: dropping/renaming this case
- -- must not redefine the expected inventory or the existing Core label.
- ok (S.eqList eqString (S.map C.id Unions.cases) ((:) "int-set/union-sorted-list" []))
- ok (S.eqList eqString (S.map (\entry -> S.fst (C.toLegacy entry)) Unions.cases) ((:) "size-biased set unions agree with independent sorted lists" []))
- A.liftIO (putStrLn "Test framework contracts passed")
 
 -- These fault controls compare independent inputs and outcomes for the receipt evaluator.
 contractChecks : A.Test ()

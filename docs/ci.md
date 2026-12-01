@@ -269,8 +269,7 @@ version tag and pass that same tag. The tag must resolve to the workflow's exact
 SHA so artifact provenance cannot silently refer to a different source. A manual
 `platform-release.yml` run with `validation_only=true` is an explicit release
 rehearsal: it builds and relocates all SDKs but never publishes or creates tags.
-Main CI already supersedes older runs on the same branch, including its complete
-qualification workflow. Release rehearsals also cancel older rehearsals on the
+Main CI supersedes older runs on the same branch. Release rehearsals also cancel older rehearsals on the
 same branch, even across different commits; other branches remain independent.
 Actual releases are serialized by immutable tag and do not cancel an active
 release. The reusable qualification workflow has no separate concurrency group,
@@ -338,6 +337,33 @@ is separate under `.mlf-build/extended-pr-smoke/`. Its checkout manager builds
 the explicit test targets with the shared checked cache; the campaign receives
 that manager through `--manager` and records the native helper separately. The
 six full root groups and release qualification are unchanged.
+
+### Release and workflow controls
+
+`tools/release/check.sh` runs `release-ci-policy`, `release-native-ci-partition`,
+`release-macos-toolchain-workflow`, `release-setup-macos` and
+`release-unit-evidence`. For a focused check of the [hosted matrix](#required-compiler-source-coverage),
+run the schedule case against the checkout workflow.
+
+```sh
+python3 -B tools/testing/run.py release-native-ci-partition --exact release/native-ci-partition/schedule
+```
+
+The metadata job also runs `release-unit-evidence` with jq 1.8.2 first on
+`PATH`. The O0 routine shard runs the build-receipt regression against its
+own GHC-built helper:
+
+```sh
+python3 -B tools/testing/run.py release-build-receipts -- \
+  --executable .mlf-build/shared-ghc/bin/build-receipts --output .mlf-build/suite-receipt-regression
+```
+
+For the separately provisioned [formatter check](shared-source/Formatter-Compatibility.md),
+list the corpus with `python3 -B tools/testing/run.py formatter-compatibility --list`.
+Run `python3 -B tools/testing/run.py formatter-compatibility --exact formatter/control/parser-rejection`
+to exercise that control alone.
+The [developer checks](../CONTRIBUTING.md) expose their own selectors, for example
+`python3 -B tools/dev.py check-tools --suite release-developer-process --list`.
 
 ## Timing and evidence
 

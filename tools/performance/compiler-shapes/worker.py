@@ -123,7 +123,7 @@ def main():
                 (out/'build.plan').write_text(pack(['MLF-CRATE-PLAN-1',pack(entries)]))
             spec.write_text(pack(['MLF-CRATE-1','compiler-shapes/'+case['id'],'Main','false',
                 pack([pack(['Main',case['source']])]),pack(imports),str(query),setup['builtin']]))
-            for name, argv, target in mlf_commands(endpoint, emlf, spec, out, setup.get('crate_cli', 'legacy')):
+            for name, argv, target in mlf_commands(endpoint, emlf, spec, out, setup.get('crate_cli')):
                 run(name, argv, target)
         else:
             run('module-source-to-llvm',[emlf,'--emit-llvm-gc',case['source']],out/'unit.ll')

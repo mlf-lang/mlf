@@ -1,10 +1,4 @@
-"""Copy independently authored header controls and record this run's inputs.
-
-The historical lane covers four reference naming functions using current shared
-foundational modules. The current lane exercises production naming against its
-independent oracle. Both are ordinary Haskell fixtures; no Git history or source
-transformation is needed to prepare them.
-"""
+"""Copy independent current header controls and record this run's inputs."""
 from pathlib import Path
 import hashlib
 import json
@@ -12,9 +6,7 @@ import stat
 
 FIXTURE_DIRECTORY = Path('tools/shared/fixtures/native')
 FIXTURE_FILES = {
-    'HistoricalHeaderNames.hs': 'header-validation/HistoricalHeaderNames.hs',
     'HeaderNamingOracle.hs': 'HeaderNamingOracle.hs',
-    'HeaderValidationHistorical.hs': 'header-validation/HeaderValidationHistorical.hs',
     'HeaderValidationCurrent.hs': 'header-validation/HeaderValidationCurrent.hs',
 }
 MAX_BYTES = 1024 * 1024
@@ -85,8 +77,7 @@ def prepare(root, output):
         'format': 2,
         'inputs': {str(paths[name]): sha(raw) for name, raw in files.items()},
         'generated': {name: sha(raw) for name, raw in files.items()},
-        'historical_scope': 'four reference formatter functions; current shared foundational modules',
-        'historical_complete_compiler_qualified': False,
+        'scope': 'independent current naming model and current native header controls',
         'qualification_executed': False,
     }
     evidence_bytes = (json.dumps(evidence, indent=2) + '\n').encode()

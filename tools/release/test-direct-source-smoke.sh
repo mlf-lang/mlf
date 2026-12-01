@@ -5,6 +5,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-direct-smoke.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+work=$(cd -- "$work" && pwd -P)
 project="$work/project with spaces"
 mkdir -p "$project/tools/release" "$project/tools/shared" "$project/bootstrap" \
   "$project/libraries/example" "$project/tests/shared/Tests" "$project/tests/pr-smoke" "$project/host" "$project/runtime" "$work/bin"

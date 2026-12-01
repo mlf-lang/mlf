@@ -1,22 +1,20 @@
 {-# LANGUAGE OverloadedStrings #-}
-module HeaderNamingOracle (currentName, encoded, controls, historicalControls) where
+module HeaderNamingOracle (currentName, encoded, controls) where
 import Prelude
 import Control.Monad (unless, forM_)
 import Data.Char (ord, isAscii, isAlphaNum)
 import Data.List (nub)
 import Numeric (showHex)
-import qualified Bootstrap.Types as T
 import qualified Bootstrap.Module as M
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Primitive as Primitive
-import qualified HistoricalHeaderNames as H
 import qualified Bootstrap.CrateArtifact as A
 import qualified Bootstrap.Separate as S
 import qualified MLF.Primitive as P
 
 -- Expected encoding/framing is independent of all production name formatters.
 -- Role primitive labels and the canonical constructor inventory are shared
--- semantic metadata, not independently qualified historical metadata.
+-- semantic metadata, not derived from production name formatting.
 chars = P.textToChars
 text = P.textFromChars
 compact = concatMap (\c -> if isAscii c && isAlphaNum c && c /= 'z' then [c]
@@ -54,7 +52,6 @@ managed owner spelling role = if owner /= "MLF.Primitive" then Nothing else case
  M.Value | spelling == "callStack" -> Just "mlfCallStack"
  _ -> Nothing
 currentName = nameWith compact "Module_c1_" "module_c1_" "_"
-historicalName = nameWith decimal "Module_" "module_" "z_"
 nameWith codec typePrefix valuePrefix separator identity (M.Entity ownerText spellingText role) = text result
  where
  owner = chars ownerText
@@ -116,44 +113,6 @@ controls = do
  forM_ entities $ \entity ->
   need "full role parent and owner oracle" (P.eqString (currentName "crate" entity) (A.definitionName "crate" entity))
  need "role parent owner remain distinct" (length (nub (map (chars . A.definitionName "crate") entities)) == length entities)
- -- Historical decimal spelling is not silently an alternate cached c1 input.
+ -- A legacy decimal encoding is not silently an alternate cached c1 input.
  need "old cached encoding is not current identity"
   (not (P.eqString (currentName "z_" ordinary) (A.definitionNameEncoded (S.encoded "z_") ordinary)))
-
--- Run against the physically extracted historical four-function component.
--- This does not qualify historical shared metadata or a complete old compiler.
-historicalControls :: IO ()
-historicalControls = do
- let ordinary = M.Entity "U" "x" M.Value
-     oldGolden = "module_z_49_58_85_49_58_120_53_58_118_97_108_117_101_48_58_"
-     newGolden = "module_c1__1z3azU1z3azx5z3azvalue0z3az"
- need "historical independent full literal" (exact oldGolden (historicalName "" ordinary))
- need "historical physical full literal" (exact oldGolden (H.definitionName "" ordinary))
- need "historical physical cached literal" (exact oldGolden (H.definitionNameEncoded "" ordinary))
- need "current independent full literal witness" (exact newGolden (currentName "" ordinary))
- need "current physical full literal witness" (exact newGolden (A.definitionName "" ordinary))
- need "historical and current spelling are distinct" (oldGolden /= newGolden &&
-   not (P.eqString (H.definitionName "" ordinary) (A.definitionName "" ordinary)))
- let identities = ["","z0z","z_","é\0😀","mlf:crate:test"]
-     owners = ["","U","模块","z_"]
-     spellings = ["","x","λ😀","z3az","a_b"]
-     roles = [M.Value,M.Datatype,M.Class,M.ManagedConstraint,M.Constructor "T",
-              M.Constructor "U",M.Method "T",M.Method "U",M.Primitive T.PAddInt,M.Boolean True]
- forM_ identities $ \identity -> forM_ owners $ \owner ->
-  forM_ spellings $ \spelling -> forM_ roles $ \role -> do
-   let entity = M.Entity (text owner) (text spelling) role
-       expected = historicalName (text identity) entity
-       actual = H.definitionName (text identity) entity
-       cached = H.definitionNameEncoded (text (decimal identity)) entity
-   need "historical independent decimal framing direct" (P.eqString expected actual)
-   need "historical independent decimal framing cached" (P.eqString expected cached)
-   need "historical ordinary and current remain separate" (not (P.eqString actual (A.definitionName (text identity) entity)))
- let bad = [newGolden,
-            "Module_z_49_58_85_49_58_120_53_58_118_97_108_117_101_48_58_",
-            "module_49_58_85_49_58_120_53_58_118_97_108_117_101_48_58_",
-            "module_z_49_58_85_49_58_120_53_58_118_97_108_117_101_48_59_"]
- forM_ bad $ \value -> do
-  need "historical negative differs from literal" (value /= oldGolden)
-  need "historical incorrect prefix separator or scalar differs" (not (exact value (H.definitionName "" ordinary)))
- need "compact prefix is not historical cached identity"
-  (not (P.eqString (historicalName "z_" ordinary) (H.definitionNameEncoded (encoded "z_") ordinary)))

@@ -120,6 +120,24 @@ reject() {
 release_begin release/unit-evidence/valid
 "$scripts/verify-unit-evidence.sh" "$unit"
 check 'authentic complete fixture checks all nine binaries and exact union'
+release_begin release/unit-evidence/sdk-archive
+(
+  . "$scripts/package-archive.sh"
+  output="$scratch/release output"
+  expected=mlf-1.2.3-macos-arm64
+  bundle="$output/$expected"
+  copy_unit_build_reports "$unit" "$bundle/evidence/unit/builds"
+  archive_sdk_bundle "$bundle"
+  cd -- "$output"
+  archive="$expected.tar.gz"
+  test -f "$archive"
+  cmp SHA256SUMS <(sha256 "$archive")
+  sha256 -c SHA256SUMS
+  mkdir extracted
+  tar -xzf "$archive" -C extracted
+  cmp "$build" "extracted/$expected/evidence/unit/builds/suite-build-invocation-fixture.json"
+)
+check 'SDK archive retains its release name and its unit build report'
 # These leading predicates must reject as boolean false, not lose the input
 # report at the later shard binding (jq 1.7 versus 1.8 precedence differs).
 for mutation in incomplete wrong-implementation wrong-group partial-unit; do
