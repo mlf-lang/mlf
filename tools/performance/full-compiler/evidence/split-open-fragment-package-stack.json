@@ -1,0 +1,274 @@
+{
+  "format": "mlf-open-fragment-order-v1",
+  "source": {
+    "parent": "543829a3a746c5ae014fea339ae50f5d25699d02",
+    "files": {
+      "libraries/mlf-crates/Bootstrap/OpenFragment.hs": {
+        "from": "ccf9abd116a2025bf71e4136f00d9b9a0aacf7a6",
+        "to": "11f87fc00ed8bbe1849136d73018743c12ab1e84"
+      },
+      "tests/indexvec/FragmentAdmission.hs": {
+        "from": "0776aeabd4f1120825aa712959b130a9304c2e0a",
+        "to": "2f4acd6c06647d90419a52baa33bd6520c76d4f5"
+      },
+      "bootstrap/MLF/BuiltinPreludeData.hs": {
+        "from": "0e57d6618c1c8b3bc35ce258534e2221f3e59555",
+        "to": "38f37fa72ad87f372e527789cb9889b226375fbd"
+      }
+    },
+    "patch_sha256": "8cb67c09303d0873d5818e8cb6d60f50ad1b0f4a0e9deba4b3e3dfed4a4eaad9"
+  },
+  "stack_bytes": 8388608,
+  "ordinary_failure": {
+    "producer_source": "44836398d896eac4f7b2b5b74297db31430c64c6",
+    "manager_sha256": "f80734396a51d0ef52e59c0b50906d5d8b2185d5fe306c1eb5cb7de3119568c2",
+    "compiler_sha256": "566de7c3d169e2a5f730184971730320322f6519e214f8a459db8e91e7b1910d",
+    "job": "library-prelude-mlf-crates",
+    "scheduler_exit": 139,
+    "checked_exit": 0,
+    "scheduler_receipt_sha256": "b8261b7521e066db910a487fe7361d5223208bea931ee6b0a85b20f24198d805",
+    "checked_command_receipt_sha256": "bee67a33bd6460bf1ff519f8d17b0f9ff252b23ca38a1e0989745c055cb7b29e",
+    "context_sha256": "c6f71c7ee69c33c570d0c8f094bb5a56e6e6bad484a3782607094cd32922e1a3",
+    "elf_core_sha256": "0ce52890021d24c8cee57c0a28c5e5b282720177d2d59fafee98adc21ec2a973",
+    "mlf_crates_object_text_sha256": "eb8de3f3d0b89317ec9506dd5679d44a80e9f1ff861e7b01d9e120cf615882e8",
+    "linked_program_text_sha256": "f5264ca1d415a74b89dd84afff08cd4cc50853e8574023ae931360759e17a875",
+    "original_symbolized_frame_count": 79055,
+    "recurring_prepare_worker_frames": 1477,
+    "named_crate_llvm_sha256": "d85e829de0d290b248e65c86687c5105ee59d5edf62c027cffc108dd5e0a6346",
+    "checked_outputs_sha256": {
+      "unit.mlfci": "c26a5e5cafb032d0238030b65d5c1439ab53abd7d97ea763556171d45f3e7b7f",
+      "unit.mlfco": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+      "unit.queries": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0"
+    },
+    "frozen_source_hosted_checked_hashes": {
+      "unit.mlfci": {
+        "hosted": "452ccdefbf3d816bbbbba20ef0e649bfde65baa6db946a4cafddc64936e25a42",
+        "native": "c26a5e5cafb032d0238030b65d5c1439ab53abd7d97ea763556171d45f3e7b7f"
+      },
+      "unit.mlfco": {
+        "hosted": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+        "native": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b"
+      },
+      "unit.queries": {
+        "hosted": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0",
+        "native": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0"
+      }
+    },
+    "source_object_shape": {
+      "schema": 8,
+      "unit_sha256": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+      "header_tag": 432,
+      "header_count": 2559,
+      "fragments": 2559,
+      "all_fragment_tag_401": true,
+      "cold_groups": 2559
+    },
+    "native_request_written": false
+  },
+  "public_parent_ordinary_failure": {
+    "source": "543829a3a746c5ae014fea339ae50f5d25699d02",
+    "scheduler_receipt_sha256": "fc1bfe0e16bfb313139e1cc71ca9b3d0faef18719bf3b3a40cdd341a939af42a",
+    "job": "library-prelude-mlf-crates",
+    "scheduler_exit": 139,
+    "checked_exit": 0,
+    "checked_child_receipt_sha256": "c12fdae525988b8a4041ce2af79a1096ccee94be6b38cbb361dfcdc895ceb4ee",
+    "source_outputs_sha256": {
+      "unit.queries": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0",
+      "unit.mlfci": "f2ba93b0ec7aaeca2e9cc8cdd7d0cca344bf5f2ee5033179ade45b322903403f",
+      "unit.mlfco": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b"
+    }
+  },
+  "checked_original_bytes": {
+    "unit.mlfci": 631107,
+    "unit.mlfco": 4257185,
+    "unit.queries": 1067886
+  },
+  "former_manager_control": {
+    "manager_sha256": "8fe123bfb2dd6d49b7caf83be00b8a3282d5bc1aecde49575b21d4a2f16878a9",
+    "terminated_signal": 11,
+    "witness_sha256": "a59c1c286aff2ba85bc438e2fdff2ca3be9211d586a0c480c097e575035ebf67",
+    "outcome_sha256": "3f283dd5a945a49e87ba85819ccf6671c732c39e3ae4bf7dca5176c91e0ab5bf"
+  },
+  "corrected_manager_with_old_compiler": {
+    "manager_sha256": "4efca10896196048c76e04a5f60843969949ede5d3b001329b4e1feccc4cdf11",
+    "library_compiler_sha256": "566de7c3d169e2a5f730184971730320322f6519e214f8a459db8e91e7b1910d",
+    "checked_root_validation": {
+      "checked_root": {
+        "checked_objects": 1,
+        "format": 1,
+        "object_count": 8,
+        "reused_objects": 7,
+        "root_checked": true
+      },
+      "local_receipt": "ee6d22e37888b27314563230c369e2cea600b32834da4d818d57a9b3f286a3b4",
+      "original_outputs_matched": true
+    },
+    "actions": [
+      [
+        [
+          "build",
+          "--emit",
+          "checked"
+        ],
+        0
+      ],
+      [
+        [
+          "build",
+          "--emit",
+          "library-llvm"
+        ],
+        139
+      ]
+    ],
+    "old_compiler_job_sha256": "552799f5bb656c42939b0f51c6be2b1689383bd34124dcf371676f473075566e",
+    "diagnostic_exit": 1,
+    "sampled_manager_VmStk_KiB": 2288
+  },
+  "corrected_native_pair": {
+    "normal_bootstrap": {
+      "exact": true,
+      "source_identity": "builtin-source-v1:50537c507dfe428e3323e42e21114339e5f576df0e5c16278be5b5c865537de1",
+      "producer": "deedb5b7b13bdcad40c0c1a9806679bc09625f130e7cebcd250bbab256d51343",
+      "builtin_sha256": "b394da2b78168d3dcf79a75ec83fe10a50c81086f38c1729cbdbb2516fc5bb0b",
+      "commands": 18
+    },
+    "manager_sha256": "4efca10896196048c76e04a5f60843969949ede5d3b001329b4e1feccc4cdf11",
+    "actual_library_compiler_sha256": "c3202ac7b299918fea487a341e506b90b158bd6761be4ffa1649cae7bc26e528",
+    "observed_processes": {
+      "manager": {
+        "proc_executable_sha256": "4efca10896196048c76e04a5f60843969949ede5d3b001329b4e1feccc4cdf11",
+        "stack_soft_bytes": 8388608,
+        "cpu": 31,
+        "action": [
+          "__build-worker"
+        ]
+      },
+      "compiler": {
+        "proc_executable_sha256": "c3202ac7b299918fea487a341e506b90b158bd6761be4ffa1649cae7bc26e528",
+        "stack_soft_bytes": 8388608,
+        "cpu": 31,
+        "action": [
+          "build",
+          "--emit",
+          "library-llvm"
+        ]
+      }
+    },
+    "ordinary_native_tools": {
+      "emlf": "c3202ac7b299918fea487a341e506b90b158bd6761be4ffa1649cae7bc26e528",
+      "mlfpkg": "4efca10896196048c76e04a5f60843969949ede5d3b001329b4e1feccc4cdf11"
+    },
+    "normal_build_report_sha256": "8ffd9274bf6529a0a84719b5d9cb61ad3e59bcdc17ea5398b848421a8c9d7a72",
+    "context_and_original_checked_outputs_matched": true,
+    "witness_sha256": "6ba2b7728e15342613b2b3b20d6519e7437b3d8273b493efe433ffd476de02d5",
+    "result_sha256": "4a769f8c7e401c79d6c21e033c793c517c7ad70dadd3cc13524782c3b9ced443",
+    "outcome_sha256": "8654f18d8fa06d8895aad2264dd807506e39471cc77cc0705421e63f82fb4837",
+    "commands": [
+      [
+        [
+          "build",
+          "--emit",
+          "checked"
+        ],
+        0
+      ],
+      [
+        [
+          "build",
+          "--emit",
+          "library-llvm"
+        ],
+        0
+      ],
+      [
+        [
+          "-O2",
+          "-Wno-override-module",
+          "-c"
+        ],
+        0
+      ]
+    ],
+    "validation": {
+      "checked_objects": 1,
+      "format": 1,
+      "object_count": 8,
+      "reused_objects": 7,
+      "root_checked": true
+    },
+    "same_three_outputs_sha256": {
+      "unit.mlfci": "c26a5e5cafb032d0238030b65d5c1439ab53abd7d97ea763556171d45f3e7b7f",
+      "unit.mlfco": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+      "unit.queries": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0"
+    },
+    "native_provider": {
+      "files": {
+        "unit.o": "7757f1574c290611cb39bbc04a97f75b19ca14faf7112061e905b39f65397d42",
+        "library.ll": "2e23bacde331b8755ee02336d1e1643bd600919124dac728b63475afbb649755",
+        "contract.json": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+        "native.json": "dd4386b69ee8c18fbcda0a76a36f600196092aef4c03fa487fa027dbd89b7d7f",
+        "artifact.json": "39282d55a7e4f390bb31be63244e624aaba2c175dde3b2d4f2664df59878d04e"
+      },
+      "bytes": 19173864,
+      "status": "eligible",
+      "crate_id": "mlf-crates/0.3.0/library",
+      "cold_object_compilation": true,
+      "frozen_source_hosted_references": {
+        "44836398": {
+          "files": {
+            "unit.o": "2034f4ee199e0907e593560abc678dbf45d9d48ac2fe6663ae0455aec1ea640f",
+            "library.ll": "cd0cb7e7457c4b2a65594e14558a468751b6806974e1b449fed349a50defccc6",
+            "contract.json": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962"
+          },
+          "identical_files": [
+            "contract.json"
+          ],
+          "byte_counts": {
+            "unit.o": 20208144,
+            "library.ll": 86168209,
+            "contract.json": 2251991
+          }
+        },
+        "543829a3": {
+          "files": {
+            "unit.o": "7757f1574c290611cb39bbc04a97f75b19ca14faf7112061e905b39f65397d42",
+            "library.ll": "2e23bacde331b8755ee02336d1e1643bd600919124dac728b63475afbb649755",
+            "contract.json": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962"
+          },
+          "identical_files": [
+            "unit.o",
+            "library.ll",
+            "contract.json"
+          ],
+          "byte_counts": {
+            "unit.o": 19173864,
+            "library.ll": 81694264,
+            "contract.json": 2251991
+          }
+        }
+      },
+      "byte_counts": {
+        "unit.o": 19173864,
+        "library.ll": 81694264,
+        "contract.json": 2251991
+      }
+    },
+    "exit_code": 0,
+    "resumed_worker_wall_seconds": 1154.7002967169974
+  },
+  "regular_controls": {
+    "receipt_sha256": "2b15044274c0b366cba8f2308ab2a5b036280d03f5d11d4d7e8a6dda3f3a7e76",
+    "registered_source": "tests/indexvec/FragmentAdmission.hs",
+    "registered_observation": "host/fragments",
+    "implementations": [
+      "public parent",
+      "corrected"
+    ],
+    "cases": [
+      "registered raw and final FragmentAdmission including 128 ordered rows, empty package, multi-error precedence",
+      "private body count with extra or missing terms and an earlier rejected stamp"
+    ]
+  },
+  "scope": "Native package-manager recovery on the original immutable scheduler context. The single successful checked child is supplied from its three verified original files. The successful run uses the independently hashed repaired compiler for library LLVM and the original Clang to produce a fresh object. The historical compiler field in the unchanged scheduler context is preserved for replay and does not identify the actual library compiler. The 128-row public test covers order and diagnostics. The 8 MiB stack boundary is exercised by the production package of 2,559 fragments. A zero-hit end-to-end benchmark is a separate measurement."
+}

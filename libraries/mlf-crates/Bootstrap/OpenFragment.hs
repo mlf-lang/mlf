@@ -1223,21 +1223,31 @@ module Bootstrap.OpenFragment
     ([] ((,) XName XType)) Int ([] ((,) XName XType)) ([] XName);
   finalBodyIndex8 (PackageFinalFields8 _ _ _ _ index _ _) = index;
 
-  prepareFinals8 graph types declarations contexts seen entries =
-    case entries of {
-      [] -> Right [];
-      (:) index rest -> do {
+  -- Each fragment is admitted before the next one. Keep the completed
+  -- prefix reversed so a large package does not retain a chain of Either
+  -- continuations while waiting to construct its first output cell.
+  prepareFinals8 graph types declarations contexts seen entries = let {
+    collect current visited pending acc = case pending of {
+      [] -> Right (reverse acc);
+      (:) index rest -> case prepare current visited index of {
+        Left message -> Left message;
+        Right ((,) key row@(PackageFinalFields8 name _ admitted _ _ _ _)) ->
+          collect (M.insert compareString key admitted current)
+            (S.insert compareString name visited) rest ((:) row acc)
+      }
+    };
+    prepare current visited index = do {
         value <- W.lookupGraphNode graph index;
         case value of {
           W.GNode 401 [n,h,ds,ps,t,bs,uses] -> do {
             name <- textAt graph n;
             savedStamp <- textAt graph h;
-            ensure (not (S.member compareString name seen))
+            ensure (not (S.member compareString name visited))
               "duplicate open crate fragment";
             rawData <- decodedList Structure.ShapeText graph ds;
             names <- traverseEither Structure.expectText rawData;
             let { identity = Separate.pack names };
-            admitted <- case M.lookup compareString identity contexts of {
+            admitted <- case M.lookup compareString identity current of {
               Just current -> Right current;
               Nothing -> do {
                 values <- traverseEither
@@ -1255,17 +1265,12 @@ module Bootstrap.OpenFragment
             usedValues <- decodedList Structure.ShapeXName graph uses;
             used <- traverseEither Structure.expectXName usedValues;
             validateBinders params owned used;
-            next <- prepareFinals8 graph types declarations
-              (M.insert compareString identity admitted contexts)
-              (S.insert compareString name seen) rest;
-            Right ((:)
-              (PackageFinalFields8 name savedStamp admitted params t owned used)
-              next)
+            Right ((,) identity (PackageFinalFields8 name savedStamp admitted params t owned used))
           };
           _ -> Left "invalid final open crate fragment"
         }
-      }
-    };
+    }
+  } in collect contexts seen entries [];
 
   -- finalBindings selected each actual type from the package's checked table
   -- by the exact binder hint. Its two framed fields can be shared by all
@@ -1282,23 +1287,23 @@ module Bootstrap.OpenFragment
     [declared, Separate.encodingPack (map param ps), term, Separate.encodingPack (map named bs)]);
   restoreFinals8 :: Map String Separate.FingerprintEncoding -> [] PackageFinalFields8 -> [] XTerm ->
     Either String ([] ((,) String Fragment));
-  restoreFinals8 fields prepared bodies = case prepared of {
-    [] -> case bodies of {
-      [] -> Right [];
-      _ -> Left "open crate decoded body count mismatch"
-    };
-    (:) (PackageFinalFields8 name savedStamp ((,) env declared) params _ owned used) rest ->
-      case bodies of {
-        [] -> Left "open crate decoded body count mismatch";
-        (:) source more -> do {
-          ensure (eqString savedStamp (restoredStamp fields declared params (termEncoding source) owned))
-            "open crate fragment fingerprint mismatch";
-          next <- restoreFinals8 fields rest more;
-          Right ((:) ((,) name
-            (fragmentWith env params source owned used savedStamp)) next)
+  restoreFinals8 fields prepared bodies = let {
+    collect pending terms acc = case pending of {
+      [] -> case terms of {
+        [] -> Right (reverse acc);
+        _ -> Left "open crate decoded body count mismatch"
+      };
+      (:) (PackageFinalFields8 name savedStamp ((,) env declared) params _ owned used) rest ->
+        case terms of {
+          [] -> Left "open crate decoded body count mismatch";
+          (:) source more ->
+            if eqString savedStamp (restoredStamp fields declared params (termEncoding source) owned)
+            then let { row = (,) name (fragmentWith env params source owned used savedStamp) }
+                 in collect rest more ((:) row acc)
+            else Left "open crate fragment fingerprint mismatch"
         }
-      }
-  };
+    }
+  } in collect prepared bodies [];
 
   -- Keep the last lazy value, matching Map.fromList, for repeated references.
   referenceTable :: forall a. [] ((,) String a) -> Map String a;
