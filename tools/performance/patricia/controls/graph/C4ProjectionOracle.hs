@@ -1,15 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_GHC -O0 #-}
--- P3 projection oracle. Calls only complete frozen Solver/Graph helpers;
--- never constructs an expected local graph with a candidate projection helper.
+-- Derive a compact graph directly from the prepared graph and ordered equations.
 module C4ProjectionOracle where
 import Prelude
-import Data.List (nub,sort)
+import Data.List (elemIndex,find,nub,sort,tails)
 import qualified MLF.Host.Base as B
 import qualified OracleTypes as T
 import qualified Bootstrap.IntMap as IM
 import qualified GraphModel as FG
-import qualified SolverModel as FS
 
 data Projection = Projection
   { localGraph :: T.Graph
@@ -24,28 +22,23 @@ bind :: T.Either a b -> (b -> T.Either a c) -> T.Either a c
 bind (T.Left e) _ = T.Left e
 bind (T.Right a) f = f a
 
--- Small graph-only model of the projection contract. It deliberately does not
--- call SolverModel's component, scope, rank, or node-projection helpers: the
--- transaction controls compare this result with the candidate implementation.
 project :: [(B.Int,B.Int)] -> T.Solver -> T.Either B.String Projection
-project equations solver =
-  let current = FS.graph solver
-      canonical = [(FG.resolve current a,FG.resolve current b) | (a,b) <- equations]
-      identities = concatMap (\(a,b) -> [a,b]) canonical
+project equations (T.Solver current _ _ _) =
+  let canonical = [(FG.resolve current a,FG.resolve current b) | (a,b) <- equations]
+      endpoints pairs = concatMap (\(a,b) -> [a,b]) pairs
       pending = filter (uncurry (/=)) canonical
-  in bind (FG.mapE_ (\n -> bind (FG.require current n) (\_ -> T.Right ())) identities) $ \_ ->
-     bind (component current (nub (concatMap (\(a,b) -> [a,b]) pending))) $ \(connected,boundaries) ->
+  in bind (FG.mapE_ (FG.require current) (endpoints canonical)) $ \_ ->
+     bind (component current (endpoints pending)) $ \(connected,boundaries) ->
      let scopes = scopeParents current boundaries
-         selectedIds = sort (nub (map fst (IM.toList connected) ++ map fst (IM.toList scopes)))
-         selected = IM.fromList [(n,IM.get n (FG.nodes current)) | n <- selectedIds]
-         originals = IM.toList selected
+         selectedIds = sort (nub (connected ++ IM.keys scopes))
+         originals = [(n,IM.get n (FG.nodes current)) | n <- selectedIds]
+         selected = IM.fromDistinctAscList originals
          count = fromIntegral (length originals)
-         compact n = rank n selectedIds
-         hidden = filter (\(_,v) -> case FG.tag v of
-                    T.GGen root -> not (IM.member root selected)
-                    _ -> False) originals
-         stubs = IM.fromDistinctAscList
-           (zip (map fst hidden) [count .. count + fromIntegral (length hidden) - 1])
+         compact n = case elemIndex n selectedIds of
+           Just position -> fromIntegral position
+           Nothing -> errorWithoutStackTrace "missing identity in projection model"
+         hidden = [n | (n,v) <- originals, T.GGen root <- [FG.tag v], root `notElem` selectedIds]
+         stubs = IM.fromDistinctAscList (zip hidden [count..])
          localNode (n,node) =
            FG.mkNode
              (case IM.lookup n stubs of
@@ -53,9 +46,7 @@ project equations solver =
                 T.Nothing -> FG.mapTag compact (FG.tag node))
              (FG.mapMaybeInt compact
                (case FG.tag node of
-                  T.GGen _ -> case IM.lookup n scopes of
-                    T.Nothing -> T.Nothing
-                    T.Just parent -> parent
+                  T.GGen _ -> IM.get n scopes
                   _ -> FG.binder node))
              (FG.flag node)
          existing = zip [0..] (map localNode originals)
@@ -66,56 +57,33 @@ project equations solver =
      in T.Right (Projection local [(compact a,compact b) | (a,b) <- pending]
           originals (case selected of T.IntMap tree -> tree) scopes stubs)
  where
-  lookupNode graph n = IM.lookup n (FG.nodes graph)
-  children graph n =
-    case lookupNode graph n of
-      T.Nothing -> []
-      T.Just node -> map (FG.resolve graph) (FG.children (FG.tag node))
-  structuralParents graph wanted =
-    [n | (n,node) <- IM.toList (FG.nodes graph), wanted `elem` children graph n]
-  bindingChildren graph wanted =
-    [n | (n,node) <- IM.toList (FG.nodes graph),
-         case FG.binder node of
-           T.Nothing -> False
-           T.Just parent -> FG.resolve graph parent == wanted]
-  component :: T.Graph -> [B.Int] -> T.Either B.String (T.IntMap T.Node,[B.Int])
+  -- Follow structural and binding edges in both directions, stopping at each Gen.
+  component :: T.Graph -> [B.Int] -> T.Either B.String ([B.Int],[B.Int])
   component graph starts = walk [] [] starts
     where
-      walk :: [B.Int] -> [B.Int] -> [B.Int] -> T.Either B.String (T.IntMap T.Node,[B.Int])
-      walk seen boundaries [] = T.Right (IM.fromList [(n,IM.get n (FG.nodes graph)) | n <- seen],nub boundaries)
+      entries = IM.toList (FG.nodes graph)
+      children node = FG.children (FG.tag node)
+      binders node = [parent | T.Just parent <- [FG.binder node]]
+      parentsOf edges n = [parent | (parent,node) <- entries, n `elem` edges node]
+      walk seen boundaries [] = T.Right (seen,boundaries)
       walk seen boundaries (n:rest)
         | n `elem` seen = walk seen boundaries rest
-        | otherwise =
-            case lookupNode graph n of
-              T.Nothing -> T.Left (B.literal ("missing graph node " ++ show n))
-              T.Just node ->
-                let boundary = case FG.tag node of T.GGen _ -> True; _ -> False
-                    binderParents = case FG.binder node of
-                      T.Nothing -> []
-                      T.Just p -> [FG.resolve graph p]
-                    next = if boundary then rest else
-                      children graph n ++ binderParents ++ structuralParents graph n ++
-                      bindingChildren graph n ++ rest
-                in walk (n:seen) (if boundary then n:boundaries else boundaries) next
+        | otherwise = bind (FG.require graph n) $ \node -> case FG.tag node of
+            T.GGen _ -> walk (n:seen) (n:boundaries) rest
+            _ -> walk (n:seen) boundaries (children node ++ binders node ++
+                   parentsOf children n ++ parentsOf binders n ++ rest)
+  -- A single branch keeps its endpoints. A fork also needs its common ancestor.
   scopeParents graph boundaries =
-    let gens = [n | (n,node) <- IM.toList (FG.nodes graph), case FG.tag node of T.GGen _ -> True; _ -> False]
-        parent n = case FG.binder (IM.get n (FG.nodes graph)) of
-          T.Nothing -> n
-          T.Just p -> FG.resolve graph p
-        ancestors n = n : if parent n == n then [] else ancestors (parent n)
-        root n = last (ancestors n)
-        lca a b = head [n | n <- ancestors a, n `elem` ancestors b]
-        common = [lca a b | a <- boundaries, b <- boundaries, a < b]
-        wanted = sort (nub (boundaries ++ common ++ map root boundaries))
-        nearest n = case filter (`elem` wanted) (case ancestors n of
-          [] -> []
-          (_:rest) -> rest) of
-          [] -> T.Nothing
-          (p:_) -> if p == n then T.Nothing else T.Just p
-    in IM.fromList [(n,nearest n) | n <- wanted, n `elem` gens]
-  rank wanted ids = case break (== wanted) ids of
-    (_,[]) -> errorWithoutStackTrace "independent projection rank missing identity"
-    (before,_:_) -> fromIntegral (length before)
+    let ancestors n = n : case FG.binder (IM.get n (FG.nodes graph)) of
+          T.Nothing -> []
+          T.Just p -> ancestors p
+        paths = map ancestors boundaries
+        common = [p | path:rest <- tails paths, other <- rest, Just p <- [find (`elem` other) path]]
+        retained = nub (boundaries ++ map last paths ++ common)
+        nearest n = case find (`elem` retained) (drop 1 (ancestors n)) of
+          Nothing -> T.Nothing
+          Just p -> T.Just p
+    in IM.fromList [(n,nearest n) | n <- retained]
 
 -- Extra, hand-written compact topology for the mutable-bottom base fixture.
 -- The global hidden Gen(0) root receives stub 9. The new equation is (5,2).
