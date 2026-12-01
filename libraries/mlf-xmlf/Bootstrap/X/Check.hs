@@ -398,6 +398,47 @@ module Bootstrap.X.Check where {
     Just ((,) width selected) -> if complete width rows then project selected 0 Nothing rows else ordinary;
     Nothing -> ordinary
   };
+  data CheckedBinder = CheckedArrow XType | CheckedForall XTyVar XType;
+  -- Each binder checks its own scope before the body. Only abstractions
+  -- wrap the result; lets can discard their old scope on descent.
+  inferBinderBody :: DataEnv -> XEnv -> XTerm -> Either String XType;
+  inferBinderBody ds initial term = let {
+    wrap pending result = case pending of {
+      [] -> result;
+      (:) frame rest -> let { next = case frame of {
+        CheckedArrow domain -> XArrow domain result;
+        CheckedForall name bound -> XForall name bound result
+      } } in seq next (wrap rest next)
+    };
+    descend env current pending = case current of {
+      XAbs name domain body -> case termType ds (typeEnv env) domain of {
+        Left message -> Left message;
+        Right _ -> if M.member X.compareName name (termEnv env) then Left "term binder already in scope"
+          else descend (XEnv (typeEnv env) (M.insert X.compareName name domain (termEnv env)))
+            body ((:) (CheckedArrow domain) pending)
+      };
+      XTypeAbs name bound body -> case fresh (typeEnv env) name of {
+        Left message -> Left message;
+        Right _ -> case wellFormedIn ds (typeEnv env) bound of {
+          Left message -> Left message;
+          Right _ -> descend (XEnv (M.insert T.compareTyVar name bound (typeEnv env)) (termEnv env))
+            body ((:) (CheckedForall name bound) pending)
+        }
+      };
+      XLet name value body -> case inferLetBinding ds env name value of {
+        Left message -> Left message;
+        Right ty -> descend (XEnv (typeEnv env) (M.insert X.compareName name ty (termEnv env))) body pending
+      };
+      XLetRec bindings body -> case inferRecursiveScope ds env bindings of {
+        Left message -> Left message;
+        Right scope -> descend scope body pending
+      };
+      _ -> case inferIn ds env current of {
+        Left message -> Left message;
+        Right ty -> Right (wrap pending ty)
+      }
+    }
+  } in descend initial term [];
   inferWithConstructors :: forall a. DataEnv -> XEnv ->
     (XName -> Maybe ((,) (Either String a) VariableInstantiation)) ->
     (String -> Maybe (([] XType) -> Either String XType)) ->
@@ -409,13 +450,7 @@ module Bootstrap.X.Check where {
           Nothing -> Left ("unbound term variable " ++ X.nameHint x);
           Just t -> Right t
         };
-      XAbs x t body ->
-        do {
-          termType ds (typeEnv env) t;
-          ensure (L.not (M.member X.compareName x (termEnv env))) "term binder already in scope";
-          result <- inferIn ds (XEnv (typeEnv env) (M.insert X.compareName x t (termEnv env))) body;
-          return (XArrow t result)
-        };
+      XAbs _ _ _ -> inferBinderBody ds env term;
       XApp f a -> let {
         infer = inferWithConstructors ds env applications constructors;
         ordinary = do {
@@ -462,14 +497,7 @@ module Bootstrap.X.Check where {
         _ <- L.foldM binder ((,) (termEnv env) (typeEnv env)) rows;
         fmap L.fst (X.projectionParts rows selected)
       };
-      XTypeAbs a bound body ->
-        do {
-          fresh (typeEnv env) a;
-          wellFormedIn ds (typeEnv env) bound;
-          result <-
-            inferIn ds (XEnv (M.insert T.compareTyVar a bound (typeEnv env)) (termEnv env)) body;
-          return (XForall a bound result)
-        };
+      XTypeAbs _ _ _ -> inferBinderBody ds env term;
       XTypeApp t p -> case t of {
         XVarTerm name -> case applications name of {
           Nothing -> Left ("unbound term variable " ++ X.nameHint name);
@@ -480,16 +508,8 @@ module Bootstrap.X.Check where {
           checkComputationScoped ds (typeEnv env) p source
         }
       };
-      XLet x a b ->
-        do {
-          t <- inferLetBinding ds env x a;
-          inferIn ds (XEnv (typeEnv env) (M.insert X.compareName x t (termEnv env))) b
-        };
-      XLetRec bindings body ->
-        do {
-          scope <- inferRecursiveScope ds env bindings;
-          inferIn ds scope body
-        };
+      XLet _ _ _ -> inferBinderBody ds env term;
+      XLetRec _ _ -> inferBinderBody ds env term;
       XIntTerm _ -> Right (XCon "Int" []);
       XDoubleTerm n ->
         do {

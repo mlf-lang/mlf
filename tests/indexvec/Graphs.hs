@@ -4689,7 +4689,7 @@ main = do
   projectedBindingChecks
   fragmentFingerprintChecks
   denseGraphPlanChecks
-  forM_ [(0,2048,0),(1,2048,2048),(2,512,512),(3,1024,0)] $ \(shape,depth,wanted) ->
+  forM_ [(0,2048,0),(1,2048,2048),(2,512,512),(3,1024,0),(4,4096,0)] $ \(shape,depth,wanted) ->
     case XCheckerDepthChecks.run shape depth of
       T.Left message -> fail (H.unpack message)
       T.Right actual -> check "nested xMLF term has the expected type" wanted actual
