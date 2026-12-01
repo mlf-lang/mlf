@@ -18,6 +18,13 @@ case "${MLF_SEED_TRANSPORT:-release}" in
   release)
     gh release download "v$MLF_SEED_VERSION" --repo mlf-lang/mlf --pattern "$archive" --pattern SHA256SUMS --dir "$destination"
     ;;
+  repository-benchmark)
+    baseline="$root/benchmarks/baselines/v$MLF_SEED_VERSION"
+    : "${MLF_SEED_ARCHIVE_SHA256:?benchmark transport requires an archive pin}"
+    : "${MLF_SEED_SOURCE_COMMIT:?benchmark transport requires a source pin}"
+    cp "$baseline/$archive" "$baseline/SHA256SUMS" "$destination/"
+    (cd "$destination" && printf '%s  %s\n' "${MLF_SEED_SUMS_SHA256:?benchmark checksum list pin required}" SHA256SUMS | shasum -a 256 -c -)
+    ;;
   github-actions-artifact)
     # Temporary, explicitly pinned transport for the original release bytes.
     # Never select a new artifact or fall back after a release download fails.
