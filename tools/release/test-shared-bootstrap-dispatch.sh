@@ -4,6 +4,7 @@ set -euo pipefail
 . "$(dirname -- "$0")/test-events.sh" release-shared-bootstrap-dispatch
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-shared-launch.XXXXXXXX")
+work=$(cd -- "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 project="$work/project with spaces"
 mkdir -p "$project/scripts" "$project/tools/shared" "$work/bin"
@@ -66,7 +67,9 @@ case "$1" in
   --run)
     case "$3" in
       *processSupervisor*) echo 1 ;;
-      *asyncResolveCompletion*) echo "${TEST_COMPLETION:-41}" ;;
+      *asyncResolveCompletion*)
+        if [ -n "${TEST_MUTATE_SOURCE:-}" ]; then printf 'changed\n' >> "$TEST_MUTATE_SOURCE"; fi
+        echo "${TEST_COMPLETION:-41}" ;;
       *) exit 99 ;;
     esac ;;
   *) exit 99 ;;
@@ -92,6 +95,36 @@ chmod +x "$work/current/bin/"*
   "$root/scripts/bootstrap-async.sh" --verify-seed-only
   jq -e '.complete == false and .phase == "seed-verified-only"' "$work/async/bootstrap.json" >/dev/null
   test ! -e "$work/async/compiler.path"
+)
+release_pass
+release_begin "release/shared-bootstrap-dispatch/source-change-and-retry"
+(
+  cp "$root/tools/shared/"{prepare_current_async,prepare_async_ghc,build_native_seed,test_direct}.py "$project/tools/shared/"
+  printf '{"modules":[{"path":"fixture.hs"}]}\n' > "$project/shared-sources.json"
+  printf 'module Fixture where\n' > "$project/fixture.hs"
+  printf '{}\n' > "$project/mlf-package.json"
+  cp "$root/VERSION" "$project/VERSION"
+  git -C "$project" init -q
+  git -C "$project" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+  unset MLF_BUILD_RUNNER
+  export MLF_COMPILER="$work/current/bin/emlf" MLF_PACKAGE_MANAGER="$work/current/bin/mlfpkg"
+  export MLF_ASYNC_BOOTSTRAP_DIR="$work/source-retry"
+  run="$project/scripts/bootstrap-async.sh"
+  "$run" > "$work/before.out"
+  original=$(cat "$MLF_ASYNC_BOOTSTRAP_DIR/source-identity.txt")
+  if TEST_MUTATE_SOURCE="$project/fixture.hs" "$run" > "$work/change.out" 2>&1; then
+    echo 'Changed source accepted during capability checks' >&2
+    exit 1
+  fi
+  grep -F 'source inputs changed during bootstrap' "$work/change.out" >/dev/null
+  jq -e '.complete == false' "$MLF_ASYNC_BOOTSTRAP_DIR/bootstrap.json" >/dev/null
+  for name in stage2 compiler.path manager.path capability.txt completion-capability.txt source-identity.txt; do
+    test ! -e "$MLF_ASYNC_BOOTSTRAP_DIR/$name"
+  done
+  printf 'module Fixture where\n' > "$project/fixture.hs"
+  "$run" > "$work/retry.out"
+  test "$original" = "$(cat "$MLF_ASYNC_BOOTSTRAP_DIR/source-identity.txt")"
+  jq -e '.complete and .runner_protocol == 1 and .typed_completion_capability == 41' "$MLF_ASYNC_BOOTSTRAP_DIR/bootstrap.json" >/dev/null
 )
 release_pass
 release_begin "release/shared-bootstrap-dispatch/released-seed"

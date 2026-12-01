@@ -13,6 +13,17 @@ from build_native_seed import GHC, NATIVE, ROOT, build, identified, verify_file
 from prepare_async_ghc import COMPLETION, PROCESS
 
 
+def source_inventory():
+    manifest = ROOT / 'shared-sources.json'
+    paths = {ROOT / row['path'] for row in json.loads(manifest.read_text())['modules']}
+    paths.update(ROOT.glob('libraries/*/mlf-package.json'))
+    paths.update(ROOT.glob('runtime/*.[ch]'))
+    paths.update([manifest, ROOT / 'mlf-package.json', ROOT / 'VERSION',
+                  ROOT / 'scripts/bootstrap-async.sh', Path(__file__).resolve()])
+    return ''.join(identified(path)['sha256'] + '  ' + str(path.relative_to(ROOT)) + '\n'
+                   for path in sorted(paths))
+
+
 def prepare(output, verify_only):
     output.mkdir(parents=True, exist_ok=True)
     with (output / '.async-bootstrap.lock').open('a') as lock:
@@ -55,6 +66,12 @@ def prepare(output, verify_only):
         ghc_build = Path(ghc_build).resolve() if ghc_build else None
         if bool(compiler) != bool(manager):
             raise ValueError('supply both MLF_COMPILER and MLF_PACKAGE_MANAGER')
+        if not verify_only:
+            inputs = source_inventory()
+            listing = run / 'source-inputs.sha256'
+            listing.write_text(inputs)
+            proof['source_inputs'] = identified(listing)
+            save()
         identity = GHC
         if compiler:
             compiler, manager = (Path(shutil.which(p) or p).resolve(strict=True) for p in (compiler, manager))
@@ -81,6 +98,8 @@ def prepare(output, verify_only):
         proof['tools'] = tools
         probe('runner-protocol', [runner, '--protocol-version'], '1')
         if verify_only:
+            for item in tools.values():
+                verify_file(item)
             proof.update(phase='seed-verified-only', identity=identity)
             save()
             return
@@ -101,15 +120,9 @@ def prepare(output, verify_only):
                 raise ValueError('tool changed while copying: ' + name)
         # The checkout digest identifies the sources against which these tools
         # were probed. An explicit native pair retains its caller's provenance.
-        manifest = ROOT / 'shared-sources.json'
-        source_paths = {ROOT / row['path'] for row in json.loads(manifest.read_text())['modules']}
-        source_paths.update(ROOT.glob('libraries/*/mlf-package.json'))
-        source_paths.update(ROOT.glob('runtime/*.[ch]'))
-        source_paths.update([manifest, ROOT / 'mlf-package.json', ROOT / 'VERSION'])
-        listing = run / 'source-inputs.sha256'
-        listing.write_text(''.join(identified(p)['sha256'] + '  ' + str(p.relative_to(ROOT)) + '\n'
-                                   for p in sorted(source_paths)))
-        proof['source_inputs'] = identified(listing)
+        if source_inventory() != inputs:
+            raise ValueError('source inputs changed during bootstrap')
+        verify_file(proof['source_inputs'])
         final = output / 'stage2'
         final.symlink_to(binary_dir / 'emlf')
         files = {'compiler.path': str(final), 'manager.path': str(binary_dir / 'mlfpkg'),

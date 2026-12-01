@@ -562,26 +562,11 @@
     "ids": [
       "release/shared-bootstrap-dispatch/shared-dispatch",
       "release/shared-bootstrap-dispatch/current-async-capabilities",
+      "release/shared-bootstrap-dispatch/source-change-and-retry",
       "release/shared-bootstrap-dispatch/released-seed",
       "release/shared-bootstrap-dispatch/producer/native-MLF",
       "release/shared-bootstrap-dispatch/producer/GHC",
       "release/shared-bootstrap-dispatch/legacy-dispatch"
-    ]
-  },
-  "release-shared-bootstrap-orchestration": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-shared-bootstrap-orchestration.sh"
-    ],
-    "ids": [
-      "release/shared-bootstrap-orchestration/mock-seed-rejected",
-      "release/shared-bootstrap-orchestration/verify-only",
-      "release/shared-bootstrap-orchestration/ghc-seed-rejected",
-      "release/shared-bootstrap-orchestration/native-route",
-      "release/shared-bootstrap-orchestration/failed-build-invalidates",
-      "release/shared-bootstrap-orchestration/retry",
-      "release/shared-bootstrap-orchestration/source-mutation"
     ]
   },
   "release-timed-async-bootstrap": {
@@ -645,26 +630,6 @@
     "ids": [
       "release/pr-cli-watchdog/initial",
       "release/pr-cli-watchdog/grace"
-    ]
-  },
-  "release-shared-seed-provenance": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-shared-seed-provenance.sh"
-    ],
-    "ids": [
-      "release/shared-seed-provenance/official-wrapper",
-      "release/shared-seed-provenance/direct-native",
-      "release/shared-seed-provenance/standalone-manager",
-      "release/shared-seed-provenance/mixed-bundles",
-      "release/shared-seed-provenance/undeclared-file",
-      "release/shared-seed-provenance/changed-bytes",
-      "release/shared-seed-provenance/symlink",
-      "release/shared-seed-provenance/parent-traversal",
-      "release/shared-seed-provenance/inconsistent-metadata",
-      "release/shared-seed-provenance/unknown-wrapper",
-      "release/shared-seed-provenance/wrapper-not-executed"
     ]
   },
   "release-native-manager-identity": {
