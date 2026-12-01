@@ -90,6 +90,10 @@ module Bootstrap.NativeCrate
         Just (PrimitiveUnfolding primitive) -> let { unused = XName next "nativePrimitiveArgument" }
           in (,,) (advanceIdentity next 1) ((:) ((,) unused ty) parameters)
             (XLet name (XPrimitive primitive []) scoped);
+        Just (ClosedFunction rhs) -> let {
+          unused = XName next "nativeFunctionArgument";
+          fresh = Separate.freshObject (advanceIdentity next 1) rhs
+        } in (,,) (fst fresh) ((:) ((,) unused ty) parameters) (XLet name (snd fresh) scoped);
         _ -> (,,) next ((:) ((,) name ty) parameters) scoped
       }
   } in case foldlStrict bind ((,,) serial [] body) rows of {
@@ -205,7 +209,7 @@ module Bootstrap.NativeCrate
       }
     }
   } in IS.fromList (visit body []);
-  data Unfolding = Unfolding Int IntSet XTerm | PrimitiveUnfolding Primitive;
+  data Unfolding = Unfolding Int IntSet XTerm | PrimitiveUnfolding Primitive | ClosedFunction XTerm;
   collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding;
   collectUnfoldings wanted object known = let {
     entry exported n rhs found = let { key = X.nameHint n } in case rhs of {
@@ -214,11 +218,22 @@ module Bootstrap.NativeCrate
           then M.insert compareString key (PrimitiveUnfolding p) found else found;
         Nothing -> found
       };
-      _ -> if not (S.member compareString key wanted) then found else let {
+      _ -> let {
         erased = X.erase rhs; parts = X.lambdas erased;
-        forwarded = forwardedArguments (indexed (fst parts)) (snd parts)
-      } in if Optimize.remainingSize 24 erased >= 0 && not (IS.null forwarded) && S.null (Optimize.free erased)
-           then M.insert compareString key (Unfolding (length (fst parts)) forwarded rhs) found else found
+        forwarded = forwardedArguments (indexed (fst parts)) (snd parts);
+        closed = S.null (Optimize.free erased);
+        exportedValue = case IM.lookup (X.nameId n) exported of {
+          Just public -> eqString public key;
+          Nothing -> False
+        }
+      } in if S.member compareString key wanted && Optimize.remainingSize 24 erased >= 0 &&
+                not (IS.null forwarded) && closed
+           then M.insert compareString key (Unfolding (length (fst parts)) forwarded rhs) found
+           else case rhs of {
+             XAbs _ _ _ -> if exportedValue && Optimize.remainingSize 12 erased >= 0 && closed
+               then M.insert compareString key (ClosedFunction rhs) found else found;
+             _ -> found
+           }
     };
     definitions exported term found = case term of {
       XLet n rhs body -> definitions exported body (entry exported n rhs found);
@@ -246,6 +261,7 @@ module Bootstrap.NativeCrate
     prepare ((,,) next aliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
       Nothing -> (,,) next aliases defs;
       Just (PrimitiveUnfolding _) -> (,,) next aliases defs;
+      Just (ClosedFunction _) -> (,,) next aliases defs;
       Just (Unfolding arity forwarded rhs) -> let {
         alias = XName next "nativeUnfolding";
         fresh = Separate.freshObject (advanceIdentity next 1) rhs

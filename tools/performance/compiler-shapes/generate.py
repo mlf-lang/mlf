@@ -80,6 +80,8 @@ def program(family, n):
         declarations, expression = '', 'x'
     elif family == 'shared_profile_comments':
         declarations, expression = '{- source comment -}\n' * n, 'x'
+    elif family == 'imported_closed_functions':
+        return HEADER + 'import ImportedSteps;\nentry :: Int -> Int;\nentry x = runSteps x;\n' + MAIN
     elif family == 'imported_primitive_functions':
         return HEADER + 'import Accumulators;\nentry :: Int -> Int;\nentry x = total x;\n' + MAIN
     elif family == 'tail_forwarding_import':
@@ -1327,6 +1329,8 @@ def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
     if family == 'shared_profile_comments':
         return x
+    if family == 'imported_closed_functions':
+        return n * (x + 512 * (x - 2))
     if family == 'imported_primitive_functions':
         value = n * x * (1 + 3 * 1024)
         return (value + 2**63) % 2**64 - 2**63
@@ -1741,6 +1745,29 @@ def generate_cells(out, cells, baseline_family=None):
                        else cold_curried_library(n))
             libraries = [('CurryLibrary', library, None), ('CurryFacade', cold_curried_facade(), None)]
             case['route'] = 'CurryLibrary, CurryFacade and Main all start from source'
+        elif source_family == 'imported_closed_functions':
+            # Each tail forwarder causes its provider's pinned object to be opened.
+            select = ('select :: forall a. Bool -> a -> a -> a;\n'
+                      'select condition yes no = if condition then yes else no\n}\n')
+            up = HEADER.replace('module Main (main)', 'module Increase')
+            up += ('shift :: Int -> Int;\nshift x = addInt x 5;\n'
+                   'keep :: Int -> Int -> Int;\nkeep x ignored = x;\n') + select
+            down = HEADER.replace('module Main (main)', 'module Decrease')
+            down += 'shift :: Int -> Int;\nshift x = subInt x 7;\n' + select
+            steps = HEADER.replace('module Main (main)', 'module ImportedSteps')
+            steps += 'import qualified Increase as Up;\nimport qualified Decrease as Down;\n'
+            for i in range(n):
+                provider = 'Up' if i % 2 == 0 else 'Down'
+                steps += (f'loop{i} :: Int -> Int -> Int -> Int;\n'
+                          f'loop{i} x remaining acc = {provider}.select (ltInt remaining 1) acc '
+                          f'(loop{i} x (subInt remaining 1) '
+                          '(Up.keep (addInt (Up.shift acc) (Down.shift x)) (quotInt 1 0)));\n')
+            calls = [f'(loop{i} x 512 x)' for i in range(n)]
+            total = balanced(calls, lambda a, b: f'(addInt {a} {b})') if calls else '0'
+            steps += f'runSteps :: Int -> Int;\nrunSteps x = {total}\n}}\n'
+            libraries = [('Increase', up, []), ('Decrease', down, []),
+                         ('ImportedSteps', steps, ['Increase', 'Decrease'])]
+            case['route'] = 'A consumer calls distinct qualified providers and drops an unevaluated argument'
         elif source_family == 'imported_primitive_functions':
             ops = HEADER.replace('module Main (main)', 'module Operations')
             ops += ('plus :: Int -> Int -> Int;\nplus = addInt;\n'
