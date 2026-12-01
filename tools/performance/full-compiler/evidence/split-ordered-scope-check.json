@@ -1,0 +1,195 @@
+{
+  "scope": "Ordered comparison of a Patricia map, list, and adjacent scope-index levels on the default stack.",
+  "parent": "beb4ccb82cdf9da5a1b5804f71b6c40c68acf7ba",
+  "parent_stack_trace": {
+    "source": "5702a23e5eef24963e553e43aa6f188a33d8783c",
+    "default_stack_bytes": 8388608,
+    "total_frames": 130339,
+    "equalScopeEntries_frames": 14380
+  },
+  "bootstrap": {
+    "exact": true,
+    "source_identity": "builtin-source-v1:ed04929de1749df24134f0ffdcbd009fb7629735fb1c93892a8daca9558a6596",
+    "producer": "82c11065c298036ff9edd2d6bc61e54152fc121771de1aec18e5b0f40818bafc",
+    "builtin_sha256": "215e291a44ae1bb36a774579095084e6af84d51bf543cd1033c9f0004eb3d87a",
+    "commands": 18
+  },
+  "ordinary_two_tool_build": {
+    "report": "a22cd24545b19ad1fdd334aa14486d836ac746638d46da723854318ba189c35b",
+    "strategies": [
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "emlf"
+      },
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "mlfpkg"
+      }
+    ],
+    "commands": 34,
+    "products": {
+      "emlf": "0d4c97a6fd6d04ee6cbd5a6eb3b23e560bb1d55ea2d442ff37e780eda328568e",
+      "mlfpkg": "3b9531b71cde021924d78635a97b91352b1d19a2725a8e2a61005dc080f0ac09"
+    }
+  },
+  "registered_graph_controls": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "public_controls": {
+    "ghc-candidate": {
+      "tool_sha256": "753f6fd87d688e2c6c5a6fb7ff01e1a94af5ad9a0dbf22b4e751a43d27793690",
+      "shapes": {
+        "asymmetric-map-predicate": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 48128
+        },
+        "list-equality": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 11776
+        },
+        "scope-jump-level": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 45312
+        }
+      }
+    },
+    "native-candidate": {
+      "tool_sha256": "b2e6d792af467c1523cbb2bc0f88a63fd3cac518588c2eca05ed8838a2d07b2d",
+      "shapes": {
+        "asymmetric-map-predicate": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 242944
+        },
+        "list-equality": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 58368
+        },
+        "scope-jump-level": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 229888
+        }
+      }
+    },
+    "native-parent": {
+      "tool_sha256": "a4b982bd2b43c88fb438bc7cb15ec4b8a8bf89d2583af9f77e76492037ce534b",
+      "shapes": {
+        "asymmetric-map-predicate": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 262912
+        },
+        "list-equality": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192,
+            16384,
+            32768,
+            65536
+          ],
+          "first_failed_width": null,
+          "last_status": 0,
+          "last_peak_rss_kib": 58368
+        },
+        "scope-jump-level": {
+          "successful_widths": [
+            8,
+            512,
+            2048,
+            8192
+          ],
+          "first_failed_width": 16384,
+          "last_status": 139,
+          "last_peak_rss_kib": 83968
+        }
+      }
+    }
+  },
+  "frozen103_sixth_checked_library": {
+    "id": "mlf-llvm/0.3.0/library",
+    "producer_runtime_source_revision": "62687f185af95f9fa769d423aed504ad4454bae9",
+    "fresh_target_queries_per_leg": true,
+    "checked_output_sha256": {
+      "native": {
+        "mlfci": "eb800c0f735d41a9873cff3a519337ebf1a2511f691c447b116845ec2d5c1b33",
+        "mlfco": "90c7f50a404d5f58869b75b95b7756fb4047248328fc38c99373f0b762d58cc2"
+      },
+      "host-control": {
+        "mlfci": "eb800c0f735d41a9873cff3a519337ebf1a2511f691c447b116845ec2d5c1b33",
+        "mlfco": "90c7f50a404d5f58869b75b95b7756fb4047248328fc38c99373f0b762d58cc2"
+      }
+    }
+  }
+}

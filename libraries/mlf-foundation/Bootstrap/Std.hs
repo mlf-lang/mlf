@@ -395,7 +395,7 @@ module Bootstrap.Std where {
       (:) x rest ->
         case ys of {
           [] -> False;
-          (:) y resty -> (eq x y && eqList eq rest resty)
+          (:) y resty -> if eq x y then eqList eq rest resty else False
         }
     };
   compareList :: forall a. (a -> a -> Int) -> [] a -> [] a -> Int;

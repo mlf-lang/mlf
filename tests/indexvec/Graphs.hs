@@ -33,6 +33,7 @@ import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
 import qualified XCheckerDepthChecks
 import qualified DemandSaturationChecks
+import qualified MapComparisonChecks
 import qualified FinalSyntaxChecks
 import qualified ScopedCallChecks
 import qualified Bootstrap.Layout as Layout
@@ -4689,6 +4690,9 @@ main = do
   projectedBindingChecks
   fragmentFingerprintChecks
   denseGraphPlanChecks
+  forM_ [0,1,2] $ \mode -> case MapComparisonChecks.run mode 16384 of
+    T.Left message -> fail (H.unpack message)
+    T.Right actual -> check "ordered IntMap and list comparison" 16384 actual
   forM_ [(0,2048,0),(1,2048,2048),(2,512,512),(3,1024,0),(4,4096,0)] $ \(shape,depth,wanted) ->
     case XCheckerDepthChecks.run shape depth of
       T.Left message -> fail (H.unpack message)
