@@ -12,13 +12,13 @@ import qualified Bootstrap.Constraint as C
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Graph.IndexStore as K
-import qualified FrozenSolver as FS
-import qualified FrozenConstraint as FC
+import qualified SolverModel as FS
+import qualified ConstraintModel as FC
 import qualified SessionUnderTest as N
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as F
 import SessionOracle
-import qualified C4TransactionOracle as C4
+import qualified TransactionOracle as C4
 
 constraints :: T.Graph -> [(B.Int,B.Int)] -> [T.SolveStep] -> T.Constraints
 constraints g es ss=T.Constraints g(errorWithoutStackTrace "unused typed skeleton")es ss
@@ -33,7 +33,7 @@ step s action=case action of
 data Trace = Trace [T.Solver] (T.Either B.String T.Solver)
 tracePrivate :: T.Solver -> [T.SolveStep] -> Trace
 tracePrivate old actions=P.runST $ do
- s<-N.openSession(liveScopeInput old)
+ s<-N.openSession old
  first<-N.freezeSession s
  go s [first] actions
  where
@@ -114,18 +114,20 @@ cases=[(label,g,[],[instanceStep 2 8])|(label,_,g)<-A.cases]++
   ("initial missing",A.poly,[(999,4)],[instanceStep 2 8]),
   ("ordered missing",A.poly,[(999,4),(998,4)],[instanceStep 2 8])]
 
-checkScopeInputBridge :: T.Solver -> IO ()
-checkScopeInputBridge original@(T.Solver graph parents bindings (T.ScopeIndex intervals jumps))=do
- assert "literal historical scope tail is not valid live input"(case S.finish original of T.Left _->True;T.Right _->False)
- forM_ [IM.insert 0 (0,0) intervals,IM.insert 999 (0,0) intervals] $ \invalid->
-  assert "scope input bridge refuses invalid intervals"(case compactHistoricalScopeInput(T.Solver graph parents bindings (T.ScopeIndex invalid jumps)) of Nothing->True;Just _->False)
+checkScopeIntervals :: T.Solver -> IO ()
+checkScopeIntervals original@(T.Solver graph parents bindings (T.ScopeIndex intervals jumps))=do
+ auditLiveScopeState "reference input" original
+ forM_ [IM.insert 0 (0,0) intervals,IM.insert 999 (0,0) intervals] $ \invalid->do
+  let forged = T.Solver graph parents bindings (T.ScopeIndex invalid jumps)
+  assert "model rejects invalid intervals" (case FS.finish forged of T.Left _ -> True; T.Right _ -> False)
+  assert "public solver rejects invalid intervals" (case S.finish forged of T.Left _ -> True; T.Right _ -> False)
 
 literalControls :: IO ()
 literalControls=do
  initial<-right "literal prepare"(FS.prepare bottom)
- checkScopeInputBridge initial
+ checkScopeIntervals initial
  let answer=P.runST $ do
-       s<-N.openSession(liveScopeInput initial)
+       s<-N.openSession initial
        expansion<-N.expanded 2 5 s
        case expansion of
         T.Left e->pure(T.Left e)
@@ -154,7 +156,7 @@ failedProbes :: IO ()
 failedProbes=do
  initial<-right "P0 prepare"(FS.prepare A.poly)
  let (declined,after)=P.runST $ do
-       s<-N.openSession(liveScopeInput initial)
+       s<-N.openSession initial
        probe<-N.groundGraft 2 8 s
        snap<-N.freezeSession s
        pure ((case probe of {T.Nothing->True;T.Just _->False}),snap)
@@ -169,7 +171,7 @@ failedProbes=do
    isNothing(FS.frontierBottomGraft 9 8 root frontier expectedP1)&&
    isNothing(FS.congruentExpansionGraft 9 8 root frontier expectedP1))
  let answer=P.runST $ do
-       s<-N.openSession(liveScopeInput before)
+       s<-N.openSession before
        expansion<-N.expanded 2 8 s
        case expansion of
         T.Left e->pure(T.Left e)
@@ -205,7 +207,7 @@ frontierCapture=do
   T.Nothing->errorWithoutStackTrace "authored frontier graft must succeed"
   T.Just result->pure result
  let actual=P.runST $ do
-       s<-N.openSession(liveScopeInput before)
+       s<-N.openSession before
        expanded<-N.expanded 2 8 s
        case expanded of
         T.Left e->pure(T.Left e)
@@ -233,9 +235,8 @@ auditControls :: IO ()
 auditControls=do
  good<-right "audit field prepare"(FS.prepare F.base)
  let forged=T.Solver(S.graph good)(IM.insert 999(IS.singleton 0)(S.structuralParents good))(S.bindingChildren good)(S.scopeIndex good)
-     compactForged=T.Solver(S.graph forged)(S.structuralParents forged)(S.bindingChildren forged)(S.scopeIndex(liveScopeInput good))
      answer=P.runST $ do
-      s<-N.openSession compactForged
+      s<-N.openSession forged
       noOp<-N.projectCaseFields[]s
       emptySnapshot<-case noOp of T.Left e->pure(T.Left e);T.Right a->fmap T.Right(N.freezeSession a)
       selected<-N.projectCaseFields[(2,4)]s
@@ -245,7 +246,7 @@ auditControls=do
  noOp<-right "empty selection must not audit"emptySnapshot
  assert "empty selection retains injected inconsistent bucket"(sameGraphPhysical(S.graph forged)(S.graph noOp)&&indexEntries(S.structuralParents forged)==indexEntries(S.structuralParents noOp))
  checkOutcome "selected ProjectCase retained original audit"False(FS.projectCaseFields[(2,4)]forged)selectedResult
- let final=P.runST $ do s<-N.openSession compactForged;N.finishNormalized s
+ let final=P.runST $ do s<-N.openSession forged;N.finishNormalized s
  checkOutcome "final original audit rejects inconsistency"False(FS.finishNormalized forged)final
  assert "literal original index-audit error"(case final of T.Left e->B.unpack e=="incremental graph index disagrees with the graph";T.Right _->False)
  putStrLn "PASS session empty versus selected and final original audits"

@@ -6,7 +6,6 @@ import tempfile
 import unittest
 
 import adapt_oracles as graph
-import frozen_oracles
 import legacy_controls as legacy
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -51,7 +50,7 @@ class RuntimeAdapters(unittest.TestCase):
                          set(graph.GRAPH_SOURCES) | {'SessionUnderTest.hs'})
         self.assertFalse((self.root / '.git').exists())
 
-    def test_validation_pairs_fixed_oracle_with_current_session(self):
+    def test_validation_uses_the_selected_session_source(self):
         self.copy_sources(graph.VALIDATION_SOURCES)
         source = self.root.parent / 'producer-source'
         owner = source / OWNER
@@ -61,23 +60,10 @@ class RuntimeAdapters(unittest.TestCase):
         out = self.root.parent / 'validation'
         out.mkdir()
         inputs = graph.prepare_validation(self.root, out, source_root=source)
-        self.assertEqual((out / 'V1FrozenSession.hs').read_bytes(),
-                         (self.root / graph.VALIDATION_SOURCES['V1FrozenSession.hs']).read_bytes())
         self.assertEqual((out / 'V1SessionUnderTest.hs').read_bytes(),
                          b'module V1SessionUnderTest where\ncurrent = 23\n')
         self.assertEqual(inputs[str(owner)], hashlib.sha256(current).hexdigest())
         self.assertFalse((self.root / 'tools/performance/artifact-binary').exists())
-
-    def test_changed_frozen_validation_oracle_is_rejected(self):
-        self.copy(OWNER)
-        self.copy_sources(graph.VALIDATION_SOURCES)
-        oracle = self.root / graph.VALIDATION_SOURCES['V1FrozenSession.hs']
-        oracle.write_bytes(oracle.read_bytes() + b'\n')
-        out = self.root.parent / 'validation'
-        out.mkdir()
-        with self.assertRaisesRegex(ValueError, 'frozen runtime oracle changed'):
-            graph.prepare_validation(self.root, out)
-        self.assertFalse((out / 'V1SessionUnderTest.hs').exists())
 
     def test_p123_prepares_independent_fingerprint_and_current_binary_controls(self):
         self.copy_sources(legacy.SOURCES['p123'])

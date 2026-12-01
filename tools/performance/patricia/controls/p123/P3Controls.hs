@@ -21,8 +21,6 @@ import qualified Bootstrap.CrateQuery as Q
 import qualified FingerprintReference as Reference
 import qualified Bootstrap.SourceInference as Source
 import qualified Bootstrap.InferenceUnit as I
-import qualified FrozenPrefix as Old
-import qualified FrozenInferenceUnit as OldI
 
 text :: P.String -> IO String
 text value = do
@@ -48,9 +46,40 @@ checkOutcome count label old new = do
   unless (a==b) (error ("outcome mismatch: " ++ label ++ show (a,b)))
   modifyIORef' count (+1)
 
-renderObject result = case result of
-  T.Left err -> P.concatString "Left:" err
-  T.Right obj -> S.encodeObject obj
+-- Lengths in the public text format count Unicode scalars.
+frame = concatMap (\field -> show (length field) ++ ":" ++ field)
+binding name ty = frame [name,ty]
+fields name deps metadata dicts =
+  ["MLFI-4", name, frame deps, "", unlines metadata, frame dicts, frame [binding "value" "Int"]]
+
+declarationText = map (P.textToChars . D.prettyDeclaration)
+fixtureFields ds withClasses =
+  fields "Unit" [binding "Dependency" "123-456"]
+    (declarationText ds ++ if withClasses then
+      ["class C (a : *) where { m : a };",
+       "instance C (Int) where { m = panic \"interface method\" };"] else [])
+    ["dict" | withClasses]
+
+objectFields name ifaceFields term = frame ["MLFO-1", name, Reference.fingerprint (frame ifaceFields), term]
+
+-- The example binds value to integer 2, exports Int, and returns unit.
+-- The numeric identity allocated to the let binder is local to the result.
+checkInferred count ds result = do
+  obj <- right result
+  identity <- case S.objectTerm obj of
+    T.XWithData _ (T.XLet (T.XName n _) _ _) -> pure n
+    _ -> fail "expected a lowered nonrecursive declaration"
+  let metadata = declarationText ds
+      term = unlines metadata ++ "let value_" ++ show identity ++ " = 2 in construct ()()"
+      prefix = fields "Group" [] metadata []
+      expected = [frame (prefix ++ [Reference.fingerprint term]), objectFields "Group" prefix term]
+      actual = [S.encodeInterface (S.objectInterface obj), S.encodeObject obj]
+  check count "inferred interface and object" (P.textFromChars (frame expected))
+    (P.textFromChars (frame (map P.textToChars actual)))
+
+reject result = case result of
+  T.Left message -> message
+  T.Right _ -> error "unexpected inference success"
 
 box = T.DataDecl "Box" ["a"] [T.ConstructorDecl "Box" [T.Parameter "a"]]
 changed = T.DataDecl "Box" ["a"] [T.ConstructorDecl "Box" [T.Function (T.Parameter "a") (T.Parameter "a")]]
@@ -101,8 +130,12 @@ checkBinaryObjects count = do
       forM_ [ds,[changed,unicode]] $ \bodyContext -> do
         let object=S.UnitObject header (T.XWithData bodyContext (T.XIntTerm 23))
         decoded <- readWrittenObject (P.textFromChars path) key object
-        check count "raw binary metadata" (Old.encodeInterface header) (S.encodeInterface (S.objectInterface decoded))
-        check count "raw binary object" (Old.encodeObject object) (S.encodeObject decoded)
+        let prefix = fixtureFields ds withClasses
+            term = P.textToChars (Pretty.prettyTerm (S.objectTerm object))
+        check count "raw binary metadata" (P.textFromChars (frame (prefix ++ ["object-digest"])))
+          (S.encodeInterface (S.objectInterface decoded))
+        check count "raw binary object" (P.textFromChars (objectFields "Unit" prefix term))
+          (S.encodeObject decoded)
 
 -- The empty preparation has no lowered/original members, scopes, or contracts.
 emptyKey context = S.pack ["MLF-SOURCE-CRATE-QUERY-7", "crate", "compiler", "", "", context,
@@ -138,7 +171,7 @@ main = do
   check count "empty context does not demand pool" (S.fingerprint (Pretty.prettyTerm bodyless))
     (S.fingerprintTermWithDatatypes (error "unused pool") bodyless)
   let iNoHash=S.UnitInterface "Unit" [] [] [box] [] [] [] (error "unused object hash")
-  check count "interface hash ignores object hash" (Old.interfaceFingerprint iNoHash)
+  check count "interface hash ignores object hash" (P.textFromChars (Reference.fingerprint (frame ["MLFI-4","Unit","","",unlines (declarationText [box]),"",""])))
     (S.interfaceFingerprint iNoHash)
   forM_ [T.DataDecl "Box" [] (error "actual constructors"),T.DataDecl "New" [] (error "actual constructors")] $ \bad -> do
     let term=T.XWithData [bad] plain
@@ -146,17 +179,15 @@ main = do
       (S.fingerprintTermWithDatatypes lazyPool term)
   -- Empty group must reject before looking at any pool or other arguments.
   check count "empty group error order"
-    (renderObject (OldI.compileLoweredGroup (error "name") (error "imports") (error "data") []))
-    (renderObject (I.compileLoweredGroupWithDatatypes (error "pool") (error "name") (error "imports") (error "data") []))
+    "cannot infer an empty declaration group"
+    (reject (I.compileLoweredGroupWithDatatypes (error "pool") (error "name") (error "imports") (error "data") []))
   forM_ [[],[box]] $ \ds -> do
     let members=[("value",T.Nothing,T.SIntLit 2)]
-    check count "full inference result"
-      (renderObject (OldI.compileLoweredGroup "Group" [] ds members))
-      (renderObject (I.compileLoweredGroupWithDatatypes (S.prepareDatatypeEncodings [changed,box]) "Group" [] ds members))
+    checkInferred count ds
+      (I.compileLoweredGroupWithDatatypes (S.prepareDatatypeEncodings [changed,box]) "Group" [] ds members)
     let bad=[("value",T.Nothing,T.SVar "missing")]
-    check count "full inference error"
-      (renderObject (OldI.compileLoweredGroup "Group" [] ds bad))
-      (renderObject (I.compileLoweredGroupWithDatatypes (S.prepareDatatypeEncodings [changed,box]) "Group" [] ds bad))
+    check count "unbound name" "Inference: unbound variable: missing"
+      (reject (I.compileLoweredGroupWithDatatypes (S.prepareDatatypeEncodings [changed,box]) "Group" [] ds bad))
   forM_ ([(-1,-1),(-123456789012345678901234567890,3),(0,1),(9,-23),(2147483650,2147483640)] ++ [(minBound,maxBound),(maxBound,minBound),(maxBound,maxBound),(0,maxBound),(maxBound,0),(2^62,1),(1,2^62)]) $ \seed -> do
     let entry=S.datatypeEncoding box
         actual=S.appendDatatypeEncoding seed entry

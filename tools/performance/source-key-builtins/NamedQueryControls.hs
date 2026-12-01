@@ -23,7 +23,7 @@ checkBuiltinDictionary = do
       unless (digest == "8769bc0f30eed0ef497f2b414239f9c8facc1dde749de6dcd7251da1a495224f")
         (fail "named v7 query oracle requires the specified builtin dictionary")
 
--- Exercise every adapter boundary. Undefined payloads ensure the named oracle
+-- Exercise the reference model’s named syntax boundary. Undefined payloads ensure the named oracle
 -- refuses these forms itself, before touching data it cannot interpret.
 checkRejections :: (T.SExpr -> a) -> (T.SExpr -> b) -> (T.SExpr -> c)
                 -> (T.SPattern -> d) -> (T.SPattern -> e) -> IO Int
@@ -52,6 +52,6 @@ rejects value = do
   outcome <- try (evaluate value >> pure ()) :: IO (Either SomeException ())
   case outcome of
     Left exception
-      | "indexed syntax in historical named query oracle" `isInfixOf` displayException exception -> pure ()
+      | "indexed syntax outside named query domain" `isInfixOf` displayException exception -> pure ()
       | otherwise -> fail ("wrong query oracle rejection: " ++ displayException exception)
     Right () -> fail "named query oracle accepted an unsupported constructor"

@@ -213,12 +213,11 @@ jobs:
           for suite in host native legacy; do
             python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 ".mlf-build/int64-$suite-guard" python3 -B tools/testing/run.py --inherit-process-group int64-controls -- --suite "$suite" --producer .mlf-build/shared-ghc --output ".mlf-build/int64-$suite" --gc-prefix /usr --gmp-prefix /usr --gc-library "$(pkg-config --variable=libdir bdw-gc)/libgc.a"
           done
-      - name: Check complete datatype context reuse against frozen encoder
+      - name: Check complete datatype context reuse against the named query model
         if: matrix.optimization == '2'
         run: |
-          python3 -B tools/testing/run.py python-frozen-query
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/datatype-context-guard python3 -B tools/testing/run.py --inherit-process-group datatype-context -- --producer .mlf-build/shared-ghc --output .mlf-build/datatype-context
-      - name: Check contract encoding reuse against frozen encoder
+      - name: Check contract encoding reuse against the named query model
         if: matrix.optimization == '2'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/contract-context-guard python3 -B tools/testing/run.py --inherit-process-group contract-context -- --producer .mlf-build/shared-ghc --output .mlf-build/contract-context
@@ -343,7 +342,7 @@ jobs:
         if: matrix.optimization == '2'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/batch-replacement-guard python3 -B tools/testing/run.py --inherit-process-group batch-replacement -- --producer .mlf-build/shared-ghc --output .mlf-build/batch-replacement-20261101/ci-controls
-      - name: Check permission-view reuse against frozen graph
+      - name: Check permission-view reuse and graph results
         if: matrix.optimization == '2'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/permission-view-guard python3 -B tools/testing/run.py --inherit-process-group permission-view -- --producer .mlf-build/shared-ghc --producer-source "$PWD" --optimization 2 --output .mlf-build/permission-view-20261101/ci-controls

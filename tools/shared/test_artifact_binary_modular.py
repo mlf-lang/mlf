@@ -389,11 +389,11 @@ class ModularControls(unittest.TestCase):
                 for name in sorted(M.CONTROL_COMMANDS)]
 
     def test_complete_control_inventory(self):
-        self.assertEqual(len(M.CONTROL_COMMANDS), 142)
+        self.assertEqual(len(M.CONTROL_COMMANDS), 139)
         self.assertEqual(len(M.CONTROL_REJECTIONS), 13)
         self.assertIn('shared-native-public-pair-closed', M.CONTROL_COMMANDS)
         self.assertIn('formal-corrupt-4', M.CONTROL_COMMANDS)
-        self.assertEqual(len(M.require_control_commands(self.complete_commands())), 142)
+        self.assertEqual(len(M.require_control_commands(self.complete_commands())), 139)
 
     def test_controls_reject_omitted_materialization(self):
         rows = [row for row in self.complete_commands() if row['name'] != 'release-materialize-warm']

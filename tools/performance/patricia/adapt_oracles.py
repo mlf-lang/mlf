@@ -14,12 +14,11 @@ GRAPH_SOURCES = {'AdmissionTests.hs': 'tools/performance/patricia/controls/graph
  'C4Fixtures.hs': 'tools/performance/patricia/controls/graph/C4Fixtures.hs',
  'C4ProjectionOracle.hs': 'tools/performance/patricia/controls/graph/C4ProjectionOracle.hs',
  'C4TransactionControls.hs': 'tools/performance/patricia/controls/graph/C4TransactionControls.hs',
- 'C4TransactionOracle.hs': 'tools/performance/patricia/controls/graph/C4TransactionOracle.hs',
- 'FrozenConstraint.hs': 'tools/performance/patricia/oracles/graph/FrozenConstraint.hs',
- 'FrozenGraph.hs': 'tools/performance/patricia/oracles/graph/FrozenGraph.hs',
+ 'ConstraintModel.hs': 'tools/performance/patricia/oracles/graph/ConstraintModel.hs',
+ 'GraphModel.hs': 'tools/performance/patricia/oracles/graph/GraphModel.hs',
  'GraphMapModel.hs': 'tools/performance/patricia/oracles/graph/GraphMapModel.hs',
  'GraphSetModel.hs': 'tools/performance/patricia/oracles/graph/GraphSetModel.hs',
- 'FrozenSolver.hs': 'tools/performance/patricia/oracles/graph/FrozenSolver.hs',
+ 'SolverModel.hs': 'tools/performance/patricia/oracles/graph/SolverModel.hs',
  'HeteroinputControls.hs': 'tools/performance/patricia/controls/graph/HeteroinputControls.hs',
  'OracleTypes.hs': 'tools/performance/patricia/OracleTypes.hs',
  'PatriciaOracleControls.hs': 'tools/performance/patricia/PatriciaOracleControls.hs',
@@ -29,8 +28,7 @@ GRAPH_SOURCES = {'AdmissionTests.hs': 'tools/performance/patricia/controls/graph
  'SessionOracle.hs': 'tools/performance/patricia/controls/graph/SessionOracle.hs',
  'SessionTests.hs': 'tools/performance/patricia/controls/graph/SessionTests.hs',
  'TransactionOracle.hs': 'tools/performance/patricia/controls/graph/TransactionOracle.hs'}
-VALIDATION_SOURCES = {'BoundaryControls.hs': 'tools/performance/patricia/controls/validation/BoundaryControls.hs',
- 'V1FrozenSession.hs': 'tools/performance/patricia/oracles/V1FrozenSession.hs'}
+VALIDATION_SOURCES = {'BoundaryControls.hs': 'tools/performance/patricia/controls/validation/BoundaryControls.hs'}
 
 
 def current_session(root, out, name):
@@ -41,7 +39,7 @@ def current_session(root, out, name):
 
 
 def prepare(root, out, *, source_root=None):
-    """Use ordinary maintained tests plus separately fixed reference algorithms."""
+    """Compile the functional models and the current session under test."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     inputs = _sources.copy_sources(root, out, GRAPH_SOURCES)
@@ -50,7 +48,7 @@ def prepare(root, out, *, source_root=None):
 
 
 def prepare_validation(root, out, *, source_root=None):
-    """Pair the independent pre-optimization oracle with this checkout's session."""
+    """Expose the session entry points used by the checked boundary controls."""
     inputs = _sources.copy_sources(root, out, VALIDATION_SOURCES)
     inputs.update(current_session(source_root or root, out, 'V1SessionUnderTest'))
     return inputs

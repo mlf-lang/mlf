@@ -9,8 +9,8 @@ import Control.Monad (forM, forM_)
 import Data.List (nub, sort)
 import qualified OracleTypes as T
 import qualified Bootstrap.IntMap as IM
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
+import qualified GraphModel as FG
+import qualified SolverModel as FS
 import qualified SessionGraftFixtures as A
 import qualified SessionOracle as O
 import qualified C4Fixtures as F

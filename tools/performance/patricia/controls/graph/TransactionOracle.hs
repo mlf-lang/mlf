@@ -4,8 +4,8 @@ import Prelude
 import qualified MLF.Host.Base as B
 import qualified OracleTypes as T
 import qualified Bootstrap.Graph as G
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
+import qualified GraphModel as FG
+import qualified SolverModel as FS
 import qualified SessionOracle as O
 
 -- Only the two reverse maps and their bucket trees may rebalance differently.
@@ -29,29 +29,16 @@ checkOne label value@(T.Solver graph@(T.Graph ns _ _) parents bindings _) = do
   O.assert (label ++ " finish did not rewrite graph") (O.sameGraphPhysical graph checked)
 
 checkTransactional :: String -> T.Solver -> T.Solver -> IO ()
-checkTransactional label rawOld rawNew = do
-  O.auditLiveScopeState label rawNew
-  old <- O.withFrozenScopeTail (label ++ " reference") rawOld
-  new <- O.withFrozenScopeTail (label ++ " actual") rawNew
-  checkHistoricalInputTransaction label old new
-
--- Low-level operations on an explicitly frozen input preserve that scope index.
-checkHistoricalInputTransaction :: String -> T.Solver -> T.Solver -> IO ()
-checkHistoricalInputTransaction label old new = do
+checkTransactional label old new = do
+  O.auditLiveScopeState label new
   O.assert (label ++ " exact graph/aliases/counter/scopes plus complete ordered reverse-edge sets")
     (sameTransactional old new)
   checkOne (label ++ " frozen") old
   checkOne (label ++ " candidate") new
 
 checkTransactionalOutcome :: String -> T.Either B.String T.Solver -> T.Either B.String T.Solver -> IO ()
-checkTransactionalOutcome = checkOutcomeWith checkTransactional
-
-checkHistoricalInputOutcome :: String -> T.Either B.String T.Solver -> T.Either B.String T.Solver -> IO ()
-checkHistoricalInputOutcome = checkOutcomeWith checkHistoricalInputTransaction
-
-checkOutcomeWith :: (String -> T.Solver -> T.Solver -> IO ()) -> String -> T.Either B.String T.Solver -> T.Either B.String T.Solver -> IO ()
-checkOutcomeWith compareSolvers label expected actual = case (expected,actual) of
+checkTransactionalOutcome label expected actual = case (expected,actual) of
   (T.Left a,T.Left b) -> O.assert (label ++ " exact first diagnostic") (B.v_eqString a b)
-  (T.Right a,T.Right b) -> compareSolvers label a b
+  (T.Right a,T.Right b) -> checkTransactional label a b
   (T.Left e,T.Right _) -> errorWithoutStackTrace (label ++ " accepted frozen rejection: " ++ B.unpack e)
   (T.Right _,T.Left e) -> errorWithoutStackTrace (label ++ " rejected frozen success: " ++ B.unpack e)

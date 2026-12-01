@@ -291,8 +291,7 @@ wire-corpus constructors typed-bounds raw-ghc partial-write-ghc
 shared-ghc shared-ghc-typed shared-native shared-native-typed
 production-admission source-admission base64 audit-stamp
 lowered-cold lowered-warm lowered-change lowered-changed-warm
-lowered-install-1 lowered-mixed-cache1 lowered-repair-cache1
-lowered-install-2 lowered-mixed-cache2 lowered-repair-cache2
+lowered-install-unsupported lowered-rebuild-unsupported lowered-rebuilt-warm
 lowered-identified-binary-corruption distribution-seed open-interface-controls
 formal-seed formal-legacy shared-ghc-public-pair shared-native-public-pair
 formal-schema7 formal-closed query-index-pure query-index-publication

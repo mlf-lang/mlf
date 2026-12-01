@@ -1,8 +1,8 @@
--- mlf:syntax shared-haskell-v1
+-- Reference representation for the named v7 query-key domain.
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
-module FrozenCrateQuery where {
+module NamedQueryModel where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -18,6 +18,8 @@ module FrozenCrateQuery where {
   -- Length framing and constructor tags preserve the complete lowered syntax.
   -- Pretty source text is unsuitable here: annotations, evidence roles, signed
   -- zero, quantifier flags and binder scopes are semantic query inputs.
+  outsideNamedDomain :: forall a. a;
+  outsideNamedDomain = panic "indexed syntax outside named query domain";
   node tag fields = Separate.pack ((:) tag fields);
   list encode values = Separate.pack (map encode values);
   optional encode value =
@@ -66,6 +68,7 @@ module FrozenCrateQuery where {
   encodePattern :: SPattern -> String;
   encodePattern pattern =
     case pattern of {
+      SIndexedStringPattern _ _ _ -> outsideNamedDomain;
       SConstructorPattern n names ->
         node "constructor-pattern" ((:) n ((:) (list (optional id) names) []));
       SDefaultPattern name -> node "default-pattern" ((:) (optional id name) []);
@@ -93,79 +96,9 @@ module FrozenCrateQuery where {
       ((:) packageName ((:) moduleName ((:) file
          ((:) (showInt startLine) ((:) (showInt startColumn)
             ((:) (showInt endLine) ((:) (showInt endColumn) [])))))));
-  encodeExpression :: SExpr -> String;
-  encodeExpression expression =
-    case expression of {
-      SVar n -> node "variable" ((:) n []);
-      SConstructor n -> node "constructor" ((:) n []);
-      SLam n annotation body ->
-        node "lambda"
-          ((:) n ((:) (optional encodeAnnotation annotation) ((:) (encodeExpression body) [])));
-      SApp a b -> node "apply" ((:) (encodeExpression a) ((:) (encodeExpression b) []));
-      SLet n a b -> node "let" ((:) n ((:) (encodeExpression a) ((:) (encodeExpression b) [])));
-      SAnn a annotation ->
-        node "annotate" ((:) (encodeExpression a) ((:) (encodeAnnotation annotation) []));
-      SSignature a annotation ->
-        node "signature" ((:) (encodeExpression a) ((:) (encodeAnnotation annotation) []));
-      SIntLit n -> node "integer" ((:) (showInt n) []);
-      SDoubleLit n -> node "double-bits" ((:) (showInt (doubleToBits n)) []);
-      SBoolLit b -> node "boolean" ((:) (boolean b) []);
-      SStringLit s -> node "string" ((:) s []);
-      SPrimitive p -> node "primitive" ((:) (Primitive.primitiveName p) []);
-      SCase a branches ->
-        node "case" ((:) (encodeExpression a) ((:) (list encodeAlternative branches) []));
-      SSourceDefinition body -> node "source-definition" ((:) (encodeExpression body) []);
-      SCallSite label span body ->
-        node "call-site" ((:) label ((:) (encodeSourceSpan span) ((:) (encodeExpression body) [])));
-      SSharedBind pattern action continuation bindMethod failure ->
-        node "shared-bind"
-          ((:) (encodePattern pattern) ((:) (encodeExpression action)
-             ((:) (encodeExpression continuation) ((:) (encodeExpression bindMethod)
-                ((:) (encodeExpression failure) [])))));
-      SDo statements body ->
-        node "do" ((:) (list encodeStatement statements) ((:) (encodeExpression body) []));
-      SEquations rows -> node "equations" ((:) (list encodeEquation rows) []);
-      SLetRec definitions body ->
-        node "letrec" ((:) (list encodeRecursive definitions) ((:) (encodeExpression body) []));
-      SWanted dictionary candidates ->
-        node "wanted" ((:) dictionary ((:) (list encodeCandidate candidates) []));
-      SChecked ty body -> node "checked" ((:) (encodeType ty) ((:) (encodeExpression body) []))
-    };
-  encodeAlternative :: SAlternative -> String;
-  encodeAlternative (SAlternative pattern body) =
-    node "alternative" ((:) (encodePattern pattern) ((:) (encodeExpression body) []));
-  encodeEquation :: (,) ([] SPattern) SExpr -> String;
-  encodeEquation ((,) patterns body) =
-    node "equation" ((:) (list encodePattern patterns) ((:) (encodeExpression body) []));
-  encodeRecursive :: (,,) String RecursiveMode SExpr -> String;
-  encodeRecursive ((,,) n mode body) =
-    case mode of {
-      InferRecursive -> node "recursive-infer" ((:) n ((:) (encodeExpression body) []));
-      -- Preserve the signed representation used by existing query keys.
-      CheckRecursive annotation ->
-        node "recursive"
-          ((:) n ((:) (encodeAnnotation annotation) ((:) (encodeExpression body) [])))
-    };
-  encodeStatement :: SStatement -> String;
-  encodeStatement statement =
-    case statement of {
-      SDoBind pattern body ->
-        node "do-bind" ((:) (encodePattern pattern) ((:) (encodeExpression body) []));
-      SDoThen body -> node "do-then" ((:) (encodeExpression body) []);
-      SDoLet n annotation body ->
-        node "do-let"
-          ((:) n ((:) (optional encodeAnnotation annotation) ((:) (encodeExpression body) [])));
-      SDoLetRec definitions -> node "do-letrec" ((:) (list encodeRecursive definitions) [])
-    };
-  encodeMember ((,,) n annotation body) =
-    node "member"
-      ((:) n ((:) (optional encodeAnnotation annotation) ((:) (encodeExpression body) [])));
-  -- Query keys are finite parser-owned syntax. Retain field lengths in a tree
-  -- and flatten once, instead of copying every enclosing expression at each
-  -- node. The ordinary encoders above remain independent format oracles.
   data SourceKey = KeyText String | KeyFields ([] SourceKey)
     | KeyScope ([] ((,) EvidenceRole String));
-  data FramedKey = FramedText String | FramedFields Int ([] FramedKey);
+
   keyNode :: String -> [] SourceKey -> SourceKey;
   keyNode tag fields = KeyFields ((:) (KeyText tag) fields);
   keyList :: forall a. (a -> SourceKey) -> [] a -> SourceKey;
@@ -174,6 +107,13 @@ module FrozenCrateQuery where {
   inlineScopeKey candidates = keyList (\candidate -> KeyText (encodeCandidate candidate)) candidates;
   expressionKey :: ([] ((,) EvidenceRole String) -> SourceKey) -> SExpr -> SourceKey;
   expressionKey scope expression = let { child = expressionKey scope } in case expression of {
+      SGlobal _ _ -> outsideNamedDomain;
+      SDeclScope _ _ -> outsideNamedDomain;
+      SWantedRefs _ _ -> outsideNamedDomain;
+      SWantedScope _ _ -> outsideNamedDomain;
+      SGivenScope _ _ -> outsideNamedDomain;
+      SApplyDictionaries _ _ -> outsideNamedDomain;
+      SBindDictionaries _ _ -> outsideNamedDomain;
     SVar n -> keyNode "variable" [KeyText n];
     SConstructor n -> keyNode "constructor" [KeyText n];
     SLam n annotation body -> keyNode "lambda"
@@ -241,35 +181,17 @@ module FrozenCrateQuery where {
     KeyScope candidates -> S.insert compareCandidateScopes candidates known;
     KeyFields fields -> foldlStrict (\found field -> keyScopes field found) known fields
   };
-  framedLength :: FramedKey -> Int;
-  framedLength key = case key of {
-    FramedText text -> stringLength text;
-    FramedFields size _ -> size
-  };
-  frameKey :: Map ([] ((,) EvidenceRole String)) Int -> SourceKey -> FramedKey;
-  frameKey scopes key = case key of {
-    KeyText text -> FramedText text;
+  -- Recursively frame the small reference trees. The production encoder
+  -- caches lengths and flattens chunks to avoid these intermediate strings.
+  renderKey scopes key = case key of {
+    KeyText value -> value;
+    KeyFields children -> Separate.pack (map (renderKey scopes) children);
     KeyScope candidates -> case M.lookup compareCandidateScopes candidates scopes of {
-      Nothing -> panic "query key scope missing from its own inventory";
-      Just index -> FramedText (showInt index)
-    };
-    KeyFields children -> let { fields = map (frameKey scopes) children } in let {
-      size = foldlStrict (\total field -> let { count = framedLength field }
-        in total + stringLength (showInt count) + 1 + count) 0 fields
-    } in seq size (FramedFields size fields)
+      Just index -> showInt index;
+      Nothing -> panic "missing candidate scope in reference key"
+    }
   };
-  framedChunks :: FramedKey -> [] String -> [] String;
-  framedChunks key rest = case key of {
-    FramedText text -> (:) text rest;
-    FramedFields _ fields -> foldr (\field tail ->
-      (:) (showInt (framedLength field) ++ ":") (framedChunks field tail)) rest fields
-  };
-  renderKey :: Map ([] ((,) EvidenceRole String)) Int -> SourceKey -> String;
-  renderKey scopes key = concatStringList (framedChunks (frameKey scopes key) []);
-  -- Pool exact ordered (role, canonical binding) lists, not just class names
-  -- or hashes. The table is itself part of the authenticated query key. No
-  -- candidate is removed, reordered, or selected here, and no inference or
-  -- checked-object admission path consumes these references as authority.
+  encodeExpression expression = renderKey M.empty (expressionKey inlineScopeKey expression);
   pooledSourceKey :: [] SourceKey -> String;
   pooledSourceKey fields = let {
     candidates = S.toList (keyScopes (KeyFields fields) S.empty);
@@ -405,6 +327,7 @@ module FrozenCrateQuery where {
   canonicalPattern :: Map String String -> Map String String -> Int -> SPattern -> SPattern;
   canonicalPattern env types typeDepth pattern =
     case pattern of {
+      SIndexedStringPattern _ _ _ -> outsideNamedDomain;
       SConstructorPattern n names ->
         SConstructorPattern n (map (Separate.mapMaybeValue (canonicalReference env)) names);
       SDefaultPattern name ->
@@ -427,6 +350,13 @@ module FrozenCrateQuery where {
       child = canonicalExpression env depth types typeDepth
     } in
     case expression of {
+      SGlobal _ _ -> outsideNamedDomain;
+      SDeclScope _ _ -> outsideNamedDomain;
+      SWantedRefs _ _ -> outsideNamedDomain;
+      SWantedScope _ _ -> outsideNamedDomain;
+      SGivenScope _ _ -> outsideNamedDomain;
+      SApplyDictionaries _ _ -> outsideNamedDomain;
+      SBindDictionaries _ _ -> outsideNamedDomain;
       SVar n -> SVar (canonicalReference env n);
       SLam n annotation body ->
         SLam ("local:" ++ showInt depth)
@@ -556,9 +486,6 @@ module FrozenCrateQuery where {
     ((:) (encodeBinding ((,) name (Source.contractType contract)))
       ((:) (list (\x -> x) (Source.contractClasses contract))
         ((:) (boolean (Source.contractProtected contract)) [])));
-  encodeSourceGroup prepared = node "prepared-source-group"
-    ((:) (list (\member -> encodeMember (canonicalMember member)) (Source.groupOriginal prepared))
-      (sourceGroupMetadata prepared));
   sourceGroupMetadata :: Source.PreparedGroup -> [] String;
   sourceGroupMetadata prepared =
       ((:) (list (\((,) name dictionary) -> node "class-dictionary" ((:) name ((:) dictionary [])))

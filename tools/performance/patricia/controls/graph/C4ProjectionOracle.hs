@@ -9,8 +9,8 @@ import qualified MLF.Host.Base as B
 import qualified OracleTypes as T
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
+import qualified GraphModel as FG
+import qualified SolverModel as FS
 
 data Projection = Projection
   { localGraph :: T.Graph

@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import shutil
 import subprocess
@@ -25,11 +24,8 @@ from receipt_selection import select
 OPTIMIZATIONS = (0, 2)
 WORK_SECONDS = 1200
 CLEANUP_SECONDS = 10
-HISTORICAL_LINE = 'Balance controls: 24649 raw-shape pairs; 400 mutation steps; 30 independent demand/order cases passed'
-WITNESS = 'PASS witness step21/full-shape/valid/content; historical exact-shape equivalence is false'
-FINAL_LINE = 'Current Map policy controls passed; historical exact-shape equivalence explicitly does not hold at step 21'
-GROUPS = ['complete historical 24649/400/30', 'retained live raw/demand',
-          '400-step live/model/historical trace', 'independent policy contents']
+GROUPS = ['PASS balance demand 30', 'PASS 400 model mutation steps', 'PASS contents and key representatives']
+FINAL_LINE = 'Current Map policy controls passed'
 DEMAND_LABELS = [
     'empty ignores comparator', 'singleton ignores comparator and payload', 'singleton forces key',
     'duplicates keep last lazy value', 'list tail versus key', 'comparator versus later key',
@@ -78,21 +74,10 @@ def validate_success(stdout, stderr, exit_code):
     require(type(stdout) is bytes and stdout.endswith(b'\n') and b'\r' not in stdout,
             'strict LF-terminated target protocol required')
     lines = stdout.decode('utf-8')[:-1].split('\n')
-    prefix = [HISTORICAL_LINE, 'PASS ' + GROUPS[0], 'PASS ' + GROUPS[1],
-              WITNESS, 'PASS ' + GROUPS[2], 'PASS ' + GROUPS[3]]
-    require(lines[:6] == prefix, 'complete ordered historical/current/witness inventory')
-    require(len(lines) == 6 + 2 * len(DEMAND_LABELS) + 1 and lines[-1] == FINAL_LINE,
-            'complete exact target output inventory')
-    value = r'(?:Right (?:True|False)|Left "(?:[^"\\]|\\.)*")'
-    for index, label in enumerate(DEMAND_LABELS):
-        observation, passed = lines[6 + index * 2:8 + index * 2]
-        match = re.fullmatch(re.escape('Demand observation ' + label + ': historical=') +
-                             '(' + value + ')' + r' current=(' + value + ')', observation)
-        require(match is not None and match[1] == match[2] == DEMAND_VALUES[index],
-                'exact reviewed paired demand observation: ' + label)
-        require(passed == 'PASS demand ' + label, 'one exact demand PASS: ' + label)
-    return {'groups': GROUPS, 'witness': WITNESS, 'demand_labels': DEMAND_LABELS,
-            'historical': {'raw_pairs': 24649, 'mutation_steps': 400, 'demand_cases': 30}}
+    observations = [f'Demand observation {label}: {value}'
+                    for label, value in zip(DEMAND_LABELS, DEMAND_VALUES, strict=True)]
+    require(lines == [*GROUPS, *observations, FINAL_LINE], 'exact Map control and demand observations')
+    return {'groups': GROUPS, 'demand_labels': DEMAND_LABELS}
 
 def command_log_summary(stdout, stderr):
     require(type(stdout) is bytes and type(stderr) is bytes, 'raw command captures required')
@@ -286,7 +271,7 @@ def worker(a):
                                   log(row['name'], 'stdout').read_bytes(), log(row['name'], 'stderr').read_bytes())
         record['complete'] = ([lane['optimization'] for lane in record['lanes']] == list(optimizations)
                               and all(lane['complete'] for lane in record['lanes']))
-        require(record['complete'], 'Map policy qualification failed; historical/current differences are not waived')
+        require(record['complete'], 'Map policy qualification failed')
         record['stage'] = 'complete'
     except BaseException as error:
         record.update(complete=False, error=repr(error), failed_stage=record['stage'], traceback=traceback.format_exc())
@@ -336,7 +321,7 @@ def main():
         require(sha(runner_path.read_bytes()) == runner_sha, 'public runner source drift')
         record['stage'] = 'complete'; record['complete'] = True
         opt_labels = '/'.join('O' + str(lane['optimization']) for lane in record['worker']['lanes'])
-        print(f'PASS Map policy controls: {opt_labels}; reference 24649/400/30; current content/invariants and 25 demand observations; exact step21 shape difference retained', flush=True)
+        print(f'PASS Map policy controls: {opt_labels}; 400 model mutation steps, contents, invariants and 55 demand checks', flush=True)
     except BaseException as error:
         record.update(complete=False, error=repr(error), traceback=traceback.format_exc())
         raise

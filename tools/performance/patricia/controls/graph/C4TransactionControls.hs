@@ -11,16 +11,16 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as S
 import qualified Bootstrap.Constraint as C
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
-import qualified FrozenConstraint as FC
+import qualified GraphModel as FG
+import qualified SolverModel as FS
+import qualified ConstraintModel as FC
 import qualified SessionOracle as O
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as Fields
 import qualified PublicControls as P
 import qualified C4Fixtures as F
 import qualified C4ProjectionOracle as L
-import C4TransactionOracle
+import TransactionOracle
 import qualified Bootstrap.Types as R
 import qualified Bootstrap.IntRank as Rank
 import qualified PatriciaOracleControls
@@ -145,12 +145,12 @@ fixture (F.Fixture label input source target wantedAdmitted wantedSuccess topolo
 
 checkFlush :: String -> T.Graph -> [(B.Int,B.Int)] -> [T.SolveStep] -> IO ()
 checkFlush label g es steps =
-  case (FC.runGenerate FC.flushGeneration (FC.Generation g (reverse es) (reverse steps)),
+  case (FC.flush g es steps,
         C.runGenerate C.flushGeneration (C.Generation g (reverse es) (reverse steps))) of
     (T.Left a,T.Left b) -> O.assert (label++" exact flush error") (B.v_eqString a b)
-    (T.Right ((),FC.Generation old oldE oldS),T.Right ((),C.Generation new newE newS)) -> do
+    (T.Right old,T.Right ((),C.Generation new newE newS)) -> do
       O.assert (label++" exact physical flush Graph") (O.sameGraphPhysical old new)
-      O.assert (label++" both pending work lists drained") (null oldE && null oldS && null newE && null newS)
+      O.assert (label++" both pending work lists drained") (null newE && null newS)
       _ <- O.right (label++" frozen flush validation") (FG.validateGraph new)
       pure ()
     _ -> errorWithoutStackTrace (label++" flush outcome mismatch")
@@ -345,7 +345,7 @@ fallbackBoundaryControls = do
       fresh=FS.allocatedNodes first (FG.nextId current) (FG.nodes current)
       equations=frontier++[(root,8)]
   forM_ [[],[(root,root)],[(999999,root)],[(root,999999)],equations] $ \es ->
-    checkHistoricalInputOutcome "canonical/filter/missing equation first error"
+    checkTransactionalOutcome "canonical/filter/missing equation first error"
       (FS.solverUnify es expanded) (S.unifyPreparedFallback es old current first fresh)
   expected <- O.right "restoration old projection" (L.project equations expanded)
   (local,localEq,originals,(selected,_,_)) <- O.right "restoration actual projection"
@@ -357,10 +357,10 @@ fallbackBoundaryControls = do
       restore a=FS.restoreProjection expanded (L.originalEntries expected) (L.fullSelected expected) expectedCount a
       newRestore a=S.restoreExpandedProjection old current first originals selected count a
       escaped i=T.Graph (FG.nodes solved) (IM.singleton i 0) (FG.nextId solved)
-  checkHistoricalInputOutcome "direct complete Graph history restoration" (restore solved) (newRestore solved)
+  checkTransactionalOutcome "direct complete Graph history restoration" (restore solved) (newRestore solved)
   forM_ [-1,expectedCount,expectedCount+1] $ \i -> do
     O.assert "independent inverse escape rejected" (not (isRight (restore (escaped i))))
-    checkHistoricalInputOutcome "restore inverse escaped alias exact rejection"
+    checkTransactionalOutcome "restore inverse escaped alias exact rejection"
       (restore (escaped i)) (newRestore (escaped i))
   putStrLn "PASS C4 five canonical/filter/error branches and four frozen direct restoration outcomes"
 

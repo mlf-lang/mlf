@@ -1,16 +1,13 @@
--- Frozen test oracle: exact original definitions, not regenerated from candidate.
--- Only representation datatypes come from Bootstrap.Module. No candidate
--- selector, visibility, identity, lookup, or interface helper is called.
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
-module FrozenSelectors where {
+module SelectorModel where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
   import Bootstrap.Module (ModuleSpace(..), Role(..), Entity(..), Interface(..));
-  import qualified FrozenSelectorMap as M;
-  import qualified FrozenSelectorSet as Set;
+  import qualified SelectorMapModel as M;
+  import qualified SelectorSetModel as Set;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.Lexer as Lexer;
   owner (Entity name _ _) = name;

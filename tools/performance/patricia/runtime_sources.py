@@ -1,24 +1,14 @@
 """Copy maintained controls and expose a private module without editing its body."""
 import hashlib
-import importlib.util
 from pathlib import Path
 import re
-
-_spec = importlib.util.spec_from_file_location(
-    'patricia_frozen_oracles', Path(__file__).with_name('frozen_oracles.py'))
-_oracles = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_oracles)
-
 
 def copy_sources(root, out, sources):
     """Return this run's input hashes; maintained controls have no fixed pins."""
     inputs = {}
     for name, relative in sources.items():
         source = Path(root) / relative
-        if relative in _oracles.FILES:
-            source, raw = _oracles.read_oracle(root, relative)
-        else:
-            raw = source.read_bytes()
+        raw = source.read_bytes()
         (Path(out) / name).write_bytes(raw)
         inputs[str(source)] = hashlib.sha256(raw).hexdigest()
     return inputs

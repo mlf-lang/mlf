@@ -11,7 +11,7 @@ import qualified MLF.Primitive as P
 import qualified MLF.Host.Base as B
 import qualified OracleTypes as T
 import qualified Bootstrap.Graph.Solver as S
-import qualified FrozenSolver as FS
+import qualified SolverModel as FS
 import qualified SessionUnderTest as N
 import qualified SessionOracle as O
 
@@ -139,13 +139,13 @@ positiveControls = do
     O.assert (label ++ "/hand scope intervals") (O.mapEntries actualIntervals == intervals)
     let T.ScopeIndex frozenIntervals frozenJumps = S.scopeIndex old
     O.assert (label ++ "/hand full frozen scope intervals") (O.mapEntries frozenIntervals == intervals)
-    O.assert (label ++ "/hand scope jumps") (map O.mapEntries frozenJumps == jumps)
+    O.assert (label ++ "/hand scope jumps") (map O.mapEntries frozenJumps == take 1 jumps)
     -- The authored scope forests all have depth at most one. Their
     -- first authored map is the complete live prefix, independently
     -- of how many maps either run returns; actual was raw-audited above.
     O.assert (label ++ "/hand live compact scope jumps") (map O.mapEntries actualJumps == take 1 jumps)
     if length jumps > 1 then do
-      let wider = T.Solver actualGraph actualParents actualBinders (T.ScopeIndex actualIntervals frozenJumps)
+      let wider = T.Solver actualGraph actualParents actualBinders (T.ScopeIndex actualIntervals (actualJumps ++ actualJumps))
       O.assert (label ++ "/raw live audit rejects a redundant scope tail")
         (case S.finish wider of
           T.Left message -> B.unpack message == "incremental graph index disagrees with the graph"

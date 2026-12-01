@@ -9,7 +9,7 @@ import qualified MLF.Host.Base as B
 import qualified OracleTypes as T
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
-import qualified FrozenGraph as G
+import qualified GraphModel as G
 import qualified Bootstrap.Graph.Solver as S
 import qualified Bootstrap.Constraint as C
 
