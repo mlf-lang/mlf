@@ -95,6 +95,14 @@ jobs:
       (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    # Each matrix child publishes only its verified shard's nonempty output.
+    outputs:
+      shard_1: ${{ steps.hosted_backends.outputs.shard_1 }}
+      shard_2: ${{ steps.hosted_backends.outputs.shard_2 }}
+      shard_3: ${{ steps.hosted_backends.outputs.shard_3 }}
+      shard_4: ${{ steps.hosted_backends.outputs.shard_4 }}
+      shard_5: ${{ steps.hosted_backends.outputs.shard_5 }}
+      shard_6: ${{ steps.hosted_backends.outputs.shard_6 }}
     strategy:
       fail-fast: false
       matrix:
@@ -105,9 +113,20 @@ jobs:
           - optimization: '0'
             suite: backends-2
             backend_shard: 2
+            campaign: parity
           - optimization: '0'
             suite: backends-3
             backend_shard: 3
+            campaign: lifecycle
+          - optimization: '0'
+            suite: backends-4
+            backend_shard: 4
+          - optimization: '0'
+            suite: backends-5
+            backend_shard: 5
+          - optimization: '0'
+            suite: backends-6
+            backend_shard: 6
           - optimization: '2'
             suite: optimizer
     steps:
@@ -314,7 +333,8 @@ jobs:
         run: |
           python3 -B tools/testing/run.py figure12-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/figure12-direct
       - name: Exercise hosted parity corpus
-        if: ${{ !cancelled() && steps.hosted_campaign_tools.outcome == 'success' && matrix.suite == 'routine' }}
+        id: hosted_parity
+        if: ${{ !cancelled() && steps.hosted_campaign_tools.outcome == 'success' && matrix.campaign == 'parity' }}
         run: |
           set -euo pipefail
           toolset="$PWD/.mlf-build/shared-ghc/bin"
@@ -324,7 +344,7 @@ jobs:
             --compiler-receipt "$PWD/.mlf-build/shared-ghc/receipt.json"
       - name: Run native lifecycle contracts with hosted tools
         id: native_lifecycle
-        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.suite == 'routine' }}
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.campaign == 'lifecycle' }}
         run: |
           set -euo pipefail
           toolset="$PWD/.mlf-build/shared-ghc/bin"
@@ -332,10 +352,17 @@ jobs:
             --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
       - name: Prepare and cache verified hosted backend drivers
-        if: ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' && (matrix.suite != 'routine' || steps.native_lifecycle.outcome == 'success') }}
+        if: >-
+          ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' &&
+          (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
+          (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
         uses: ./.github/actions/prepare-backend-drivers
       - name: Exercise hosted backend matrix
-        if: ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' && (matrix.suite != 'routine' || steps.native_lifecycle.outcome == 'success') }}
+        id: hosted_backends
+        if: >-
+          ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' &&
+          (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
+          (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
         run: |
           set -euo pipefail
           . tools/release/native-environment.sh
@@ -858,7 +885,7 @@ jobs:
     # A skipped manual job must not satisfy the required check on the same SHA.
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity')
-    # The native dependency covers the hosted routine and optimizer profiles.
+    # Matrix status covers job failures. The outputs identify the backend selections that finished.
     needs: [metadata, native, windows-runtime, build-runner, async-runtime, async-language]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -868,14 +895,21 @@ jobs:
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
-          printf '%s\n' "$CHECKS" | jq -e 'length == 6 and all(.[]; .result == "skipped")'
+          jq -e '
+            keys == ["async-language", "async-runtime", "build-runner", "metadata", "native", "windows-runtime"]
+            and all(.[]; .result == "skipped")
+          ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
       - name: Require every merge check to succeed
         if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
-          printf '%s\n' "$CHECKS" | jq -e 'length == 6 and all(.[]; .result == "success")'
+          jq -e '
+            keys == ["async-language", "async-runtime", "build-runner", "metadata", "native", "windows-runtime"]
+            and all(.[]; .result == "success")
+            and (.native.outputs == ([range(1; 7) | tostring | {key: ("shard_" + .), value: .}] | from_entries))
+          ' <<< "$CHECKS"
   qualification:
     name: Complete main qualification
     # Automatic native qualification is paused at the user's request.

@@ -93,6 +93,29 @@ configure repository branch protection.
 CI runs the source harness from the authenticated direct GHC build. The routine
 shard reuses its compiler and manager for CLI and package semantic smoke.
 
+Six GHC O0 jobs select disjoint backend families in catalog order. The routine
+job also runs direct checks and CLI/package smoke. Shards 2 and 3 own the
+hosted parity corpus and lifecycle contracts respectively. GHC O2 runs the
+optimizer profile independently. Each O0 selection publishes its own matrix
+output after reconciling case IDs, labels and both observations for every
+catalog coordinate. The ordinary PR gate requires all six outputs as well as
+successful prerequisite jobs.
+
+The partitioner assigns the longest estimated family to the least-loaded job.
+Family weights use elapsed wall time from the archived O0 case journals and
+interpreter/LLVM observation file timestamps. Gaps before a measured case are
+shared among intervening component-only cases and that case. Thirty families
+use the [November 30 run at 3474393c](https://github.com/mlf-lang/mlf/actions/runs/46537419822);
+the other twenty use the [earlier completed run](https://github.com/mlf-lang/mlf/actions/runs/46505435068),
+which includes failed cases. These weights estimate scheduling cost. The
+routine, parity and lifecycle offsets use mean step times from the first run
+and [the concurrent PR 73 run](https://github.com/mlf-lang/mlf/actions/runs/46536450704),
+plus the [45-second CLI/package smoke](https://github.com/mlf-lang/mlf/actions/runs/46560873017)
+on routine. The two ordinary legs at 3474393c spent about 12 minutes in setup
+and another 36 minutes building the backend suite and preparing its execution.
+Compare whole-job durations after changing the partition, including cold builds
+and cache reuse.
+
 Five fixed cases exercise:
 
 - Two accepted programs: polymorphic let and self-application, compiled to xMLF
