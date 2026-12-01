@@ -10,11 +10,67 @@ on:
         description: Exact qualified source commit (40 hex characters)
         required: true
         type: string
+      windows_sdk:
+        description: 'Only smoke the final Windows SDK. JSON with artifact_id, producer_job, producer_attempt, artifact_sha256, sdk_sha256.'
+        required: false
+        type: string
 permissions:
   contents: read
   actions: read
 jobs:
+  windows-sdk-receipt:
+    if: inputs.windows_sdk != ''
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: receiver
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source }}
+          path: qualified
+          persist-credentials: false
+      - name: Receive and unpack the digest-checked final SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ inputs.source }}
+          QUALIFICATION_RUN: ${{ inputs.qualification_run }}
+          WINDOWS_SDK: ${{ inputs.windows_sdk }}
+        run: python -B receiver/tools/release/receive-windows-sdk.py
+      - name: Install the qualified MinGW toolchain
+        working-directory: qualified
+        shell: pwsh
+        run: |
+          $jobEnv = $env:GITHUB_ENV
+          Remove-Item Env:GITHUB_ENV,Env:GITHUB_PATH
+          ./tools/release/setup-windows.ps1 -Output .mlf-build/windows-dependencies
+          "RECEIVER_CLANG=$env:MLF_CLANG" >> $jobEnv
+      - name: Exercise the extracted SDK on native Windows
+        working-directory: qualified
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE received
+          $cmd = @('-B','tools/testing/run.py','sdk-smoke-windows','--report',"$out/framework.json",
+                   '--','-Package',$env:RECEIVED_SDK,'-Clang',$env:RECEIVER_CLANG,'-Output',"$out/smoke")
+          ConvertTo-Json -InputObject $cmd | Set-Content "$out/command.json"
+          python @cmd 1> "$out/stdout.log" 2> "$out/stderr.log"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: windows-final-sdk-receipt-${{ github.run_attempt }}
+          path: |
+            received/*.json
+            received/*.jsonl
+            received/*.log
+            received/mlf-*-windows-x64.zip
+            received/smoke/*.log
+            received/smoke/verification.json
+          if-no-files-found: error
   metadata:
+    if: inputs.windows_sdk == ''
     runs-on: ubuntu-24.04
     outputs:
       source: ${{ steps.verify.outputs.source }}
