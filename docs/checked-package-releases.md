@@ -121,10 +121,9 @@ Use a distinct package tag such as `packages/greeting/0.1.0-macos-arm64`; an
 existing compiler release or any other existing release is never modified.
 The tagged checkout must contain the updated tools from this change.
 
-The workflow fetches the published macOS ARM64 MLF 0.3.0 tool pair using the
-archive and executable pins in [package-seed.env](../.github/package-seed.env).
-It builds the updated manager while keeping the downloaded compiler unchanged,
-exports the selected library with a locked input snapshot, and packs the result.
+The tagged checkout builds a GHC 9.14.1 stage-0 producer and a matching native
+compiler and manager. The native compiler identifies the checked library variant.
+The manager exports the locked library and packs it with that compiler fingerprint.
 Declared package tests run before export.
 If the library already has a lockfile it must match; otherwise the workflow
 generates one before export. This first publishing workflow creates one compiler

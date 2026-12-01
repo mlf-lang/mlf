@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
-# Version and both executable hashes are reviewed in source control. The default
-# remains the historical bootstrap anchor; smoke may select a compatible pin.
-# shellcheck source=.github/seed.env
-source "${2:-$root/.github/seed.env}"
+# Historical comparisons select an explicit archive and executable pin.
+# shellcheck disable=SC1090
+source "${2:?explicit seed pin file required}"
 destination=${1:?seed destination required}
 # Existing bootstrap callers retain their historical macOS archive by default.
 platform=${MLF_SEED_PLATFORM:-macos-arm64}

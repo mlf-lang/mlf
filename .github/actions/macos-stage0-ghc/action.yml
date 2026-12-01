@@ -1,0 +1,17 @@
+name: Install GHC for macOS stage 0
+description: Verify and install the pinned official GHC 9.14.1 arm64 bindist
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -s):$(uname -m)" = Darwin:arm64
+        archive="$RUNNER_TEMP/ghc-9.14.1.tar.xz"
+        distribution=ghc-9.14.1-aarch64-apple-darwin
+        curl -fsSL "https://downloads.haskell.org/~ghc/9.14.1/$distribution.tar.xz" -o "$archive"
+        printf '%s  %s\n' 841591f152085be605616682779341847d24fd56bd6d22ca61bb37ee32b50681 "$archive" | shasum -a 256 -c -
+        tar -xJf "$archive" -C "$RUNNER_TEMP"
+        (cd "$RUNNER_TEMP/$distribution" && ./configure --prefix="$RUNNER_TEMP/ghc" && make install)
+        test "$("$RUNNER_TEMP/ghc/bin/ghc" --numeric-version)" = 9.14.1
+        echo "$RUNNER_TEMP/ghc/bin" >> "$GITHUB_PATH"

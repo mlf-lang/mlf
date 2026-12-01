@@ -52,27 +52,15 @@ package `test` and `run`, and checks the independent compiler parity corpus.
 Windows uses the PowerShell bootstrap and `mlfpkg.ps1` or `mlfpkg.cmd` launchers.
 The shell commands and six compiler test groups below describe the POSIX path.
 
-Run these commands from the repository root. You need a working native MLF
-compiler as the seed, Clang/LLVM, GMP development files, `pkg-config`, and a
-local BDWGC installation. An installed [native release](docs/releases.md) can
-supply the seed. The compiler and package manager are written in MLF; this
-build and test path needs no GHC, Cabal, or Python.
-
-This shared-source checkout has two native bootstrap routes. For a released
-0.3.0 seed, keep the complete verified release bundle intact and select its
-matching compiler and manager. The old seed cannot parse the new `.hs` sources;
-the committed frozen bridge performs that transition without GHC:
+From the repository root, use GHC 9.14.1, Python 3, Clang/LLVM, GMP,
+`pkg-config` and BDWGC to build the temporary seed. Stage 0 compiles the
+shared sources with GHC. Its compiler and manager build the locked native
+`emlf` and `mlfpkg`, alongside their C scheduler. The following build uses
+those native tools. Each bootstrap directory must be fresh.
 
 ```sh
-export MLF_COMPILER=/absolute/path/to/verified-release/bin/emlf
-export MLF_PACKAGE_MANAGER=/absolute/path/to/verified-release/bin/mlfpkg
 export MLF_GC_PREFIX=/absolute/path/to/bdwgc-install
-./scripts/bootstrap-shared.sh
-export MLF_COMPILER="$PWD/.mlf-build/shared-bootstrap/stage2"
-export MLF_PACKAGE_MANAGER="$(cat .mlf-build/shared-bootstrap/manager.path)"
-./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 \
-  --build-dir "$PWD/.mlf-build/native-stage1" build
-
+python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1
 export MLF_COMPILER="$PWD/.mlf-build/native-stage1/bin/emlf"
 export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/native-stage1/bin/mlfpkg"
 ./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 build
@@ -91,9 +79,7 @@ bundle layout. Identity strings distinguish supported producer paths; they are
 not cryptographic publisher authentication. See the
 [bootstrap contract](docs/shared-source/Bootstrap-and-CI.md).
 
-The released bridge produces a current compiler and matching package manager.
-The following native generations qualify the code generator and produce
-`.mlf-build/bin/emlf` and `.mlf-build/bin/mlfpkg`. Keep the stage-1 tools selected
+The native build produces `.mlf-build/bin/emlf` and `.mlf-build/bin/mlfpkg`. Keep the stage-1 tools selected
 as the package manager's inputs, in their separate directory, when rebuilding or
 testing the repository. Use `EMLF_BIN` to run the candidate compiler. Global package-manager
 options go before `build`, `test`, or `run`; `--build-dir DIR` selects the output

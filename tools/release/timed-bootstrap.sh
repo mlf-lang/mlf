@@ -26,6 +26,11 @@ build=${1:-.mlf-build/bootstrap-stage1}
 test ! -e "$build" || { printf 'Use a fresh bootstrap directory: %s\n' "$build" >&2; exit 1; }
 mkdir -p "$build"
 build=$(cd "$build" && pwd)
+if [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
+  "$scripts/bootstrap-manager.sh" "$build/current-seed"
+  export MLF_COMPILER="$build/current-seed/bin/emlf"
+  export MLF_PACKAGE_MANAGER="$build/current-seed/bin/mlfpkg"
+fi
 export MLF_TIMING_DIR="$build/timing"
 export MLF_TIMING_DRIVER="$scripts/time-command.sh"
 export MLF_TIMING_COMPILER=${MLF_COMPILER:?verified native seed compiler required}
@@ -77,8 +82,7 @@ trap finish EXIT
 release_begin bootstrap/macos/native-bridge
 # Select the transition by source architecture, never by a mutable tool hint.
 if [ -f shared-sources.json ]; then
-  # The frozen shared bridge verifies actual seed bytes and bundle provenance.
-  # Its enclosing command and Clang wrapper retain cold-stage timing and RSS.
+  # Measure the native manager rebuild separately from the GHC seed producer.
   MLF_COMPILER="$MLF_TIMING_COMPILER" CC="$MLF_TIMING_DIR/bin/clang" \
     "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" manager-bootstrap "$scripts/bootstrap-manager.sh" "$build/manager-bootstrap"
   export MLF_PACKAGE_MANAGER="$build/manager-bootstrap/bin/mlfpkg"

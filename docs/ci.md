@@ -27,7 +27,7 @@ The `CI` workflow runs on every pull request, merge queue group and push to
   provenance, smoke-receipt failure regressions and checksum-pinned actionlint
   1.7.12 workflow validation.
 - **Compiler source smoke**: five cases against the checkout compiler frontend
-  and target checkers, interpreted by the verified published seed on Linux x64.
+  and target checkers, compiled from the shared sources by the authenticated GHC 9.14.1 producer on Linux x64.
 - **Native Windows runtime**: compact-GC runtime, filesystem and reproducible
   object/executable checks, plus the 22 native build-runner cases and dynamic
   process-scope lifecycle suite on Windows.
@@ -74,29 +74,12 @@ Its uploaded decision states `not-executed` when parity is omitted; this is not
 an async pass or full qualification. See [the exact policy](ci-async-policy.md).
 The older dated change-scope census is historical; its checker reports current
 selector identities separately and requires the current policy controls.
-### Released-seed primitive transition
+### Current seed
 
-Shared-source checkouts first use the verified frozen shared-source bridge in
-`bootstrap-manager.sh`, passing actual seed bytes rather than the timing wrapper.
-The produced shared-aware compiler and manager then perform the locked root
-build. The enclosing cold transition and linker remain in the timing/RSS budget.
-
-For older, legacy-source checkouts, the complete qualification producer starts from the independently pinned seed,
-but that released compiler predates `processSupervisor`. `timed-bootstrap.sh`
-therefore runs the same isolated stage-1 bridge and real stage-2 compiler
-transition as the async-language gate before its locked root build. It verifies
-the capability receipt and compiler/manager/helper hashes, then uses the real
-stage-2 compiler and current manager to produce the ordinary root build report,
-native tools and checked portable LLVM. A stage-1 shim is never the exported
-qualification candidate. The later authenticated candidate rebuild, shared
-runner preparation and six-campaign receipts remain unchanged.
-
-The cold transition is included in the existing bootstrap RSS budget and timing
-summary, together with the checked root build and native helper. Its enclosing
-timing row includes stage-2 child calls; it must not be added to overlapping
-per-command totals. Both bootstrap callers retain the transition's source input
-hashes, capability and tool identities, build reports, command diagnostics and
-cache proof records, including on failure.
+The macOS producer builds the temporary native seed from GHC 9.14.1 and the
+checkout's locked target graph. Linux and Windows link the checked portable
+LLVM on their own platforms. The native timing, qualification and packaging
+gates then exercise those candidates. See the [bootstrap contract](shared-source/Bootstrap-and-CI.md).
 
 ## Enforce before merging
 
@@ -107,12 +90,8 @@ configure repository branch protection.
 
 ## Required compiler source coverage
 
-CI verifies the Linux x64 v0.3.0 seed archive, executables and source commit
-from `.github/smoke-seed-linux.env`. Existing macOS jobs retain their separate
-pin and the historical bootstrap default is unchanged. That seed interprets `tests/PRQuickMain.emlf`, importing the checkout's
-`Bootstrap.Compiler`, current xMLF checker and frozen independent checker through
-the split library search roots. It does not build new compiler, package-manager
-or campaign executables.
+CI runs the source harness from the authenticated direct GHC build. The routine
+shard reuses its compiler and manager for CLI and package semantic smoke.
 
 Five fixed cases exercise:
 
@@ -245,25 +224,16 @@ See [release instructions](releases.md). No branch-protection settings are chang
 
 ## Run locally
 
-On Linux x64 with GMP, jq and GitHub CLI, run the same source check as PR CI:
+On Linux x64 or Apple Silicon macOS with GHC 9.14.1 and native dependencies:
 
 ```sh
-tools/release/fetch-seed.sh .mlf-build/pr-seed-linux .github/smoke-seed-linux.env
-export MLF_COMPILER="$PWD/.mlf-build/pr-seed-linux/mlf-0.3.0-linux-x64/libexec/emlf"
-export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/pr-seed-linux/mlf-0.3.0-linux-x64/libexec/mlfpkg"
-tools/release/native-ci.sh source-smoke
+python3 -B tools/shared/build.py --bootstrap-only --build-dir .mlf-build/shared-ghc
+export MLF_GHC_BUILD_DIR="$PWD/.mlf-build/shared-ghc"
+python3 -B tools/testing/run.py source-smoke
+tools/release/native-ci.sh pr-smoke
 ```
 
-The existing Apple Silicon macOS local check remains available:
-
-```sh
-tools/release/fetch-seed.sh .mlf-build/pr-seed .github/smoke-seed.env
-export MLF_COMPILER="$PWD/.mlf-build/pr-seed/mlf-0.3.0-macos-arm64/libexec/emlf"
-export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/pr-seed/mlf-0.3.0-macos-arm64/libexec/mlfpkg"
-tools/release/native-ci.sh source-smoke
-```
-
-Use an unused seed-download directory. Each smoke invocation clears its success
+Each smoke invocation clears its success
 receipt before argument, runtime-profile or native environment validation,
 including when a smoke helper is invoked directly. Fifteen isolated regression
 checks cover these early failures and missing seeds across all three smoke groups.

@@ -653,7 +653,7 @@
       "tools/release/test-timed-shared-seed.sh"
     ],
     "ids": [
-      "release/bootstrap/official-seed-transition"
+      "release/bootstrap/reject-obsolete-explicit-seed"
     ]
   },
   "release-tag-controls": {
