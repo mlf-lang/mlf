@@ -5,6 +5,7 @@
   "title": "GHC / MLF compiler shape classification benchmark",
   "purpose": "Compile identical generated shared-Haskell programs with GHC and with GHC-hosted MLF, from fresh targets to native executables. This classifies compiler behaviour by program shape; it is not the C/MLF Benchmarks Game comparison in tools/bench.",
   "families": {
+    "shared_profile_comments": {"label": "Shared source profile validation", "default": false, "matched_zero": true, "work": "n block comments between the module header and a fixed identity entry exercise the source profile scanner without adding declarations"},
     "ground_evidence_telescope": {"label": "Wide ground dictionary instantiation", "default": false, "work": "a single class method instantiates n distinct quantified parameters at Int, each occurring twice in the instance head"},
     "metadata_import_fanout": {"label": "Shared crate metadata across branches", "default": false, "work": "a cold plan compiles a shared Seed crate, n one-function branches importing Seed, and Main importing and using all of them"},
     "local_worker_demand_chain": {"label": "Demand through saturated local workers", "default": false, "matched_zero": true, "work": "n local workers call their predecessor at full arity before adding a constant; only the base demands its argument directly, and negative input traverses the chain twice"},

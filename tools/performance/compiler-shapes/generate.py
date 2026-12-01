@@ -78,6 +78,8 @@ def program(family, n):
     """Generate one shared module with a runtime input at its IO entry."""
     if family == 'baseline':
         declarations, expression = '', 'x'
+    elif family == 'shared_profile_comments':
+        declarations, expression = '{- source comment -}\n' * n, 'x'
     elif family == 'tail_forwarding_import':
         return HEADER + 'import ForwardWalk;\nentry :: Int -> Int;\nentry x = runWalks x;\n' + MAIN
     elif family == 'constructor_alias_spine':
@@ -1301,6 +1303,8 @@ run x (More (Job worker) rest) = let { saved = worker x (addInt x 1) } in
 
 def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
+    if family == 'shared_profile_comments':
+        return x
     if family == 'tail_forwarding_import':
         return n * (x + 1)
     if family == 'constructor_alias_spine':

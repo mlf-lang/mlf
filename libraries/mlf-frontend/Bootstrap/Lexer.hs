@@ -881,6 +881,8 @@ module Bootstrap.Lexer where {
     if index < size && plainSharedChar (stringCodeAt source index)
     then plainSharedEnd source size (index + 1) else index;
   validateSharedSource :: String -> String -> Int -> Cursor -> Int -> Either String ();
+  -- Complete each fallible scan before advancing so a native Either continuation
+  -- cannot retain one caller frame per quoted string or comment.
   validateSharedSource file source size cursor prologueEnd =
     let {
       i = cursorIndex cursor
@@ -925,25 +927,25 @@ module Bootstrap.Lexer where {
                              then Left
                                     (lexError file cursor
                                        "shared pragmas must occur in the prologue")
-                             else do {
-                                    end <-
-                                      pragmaEnd file source size
-                                        (advance 35 (advance 45 (advance 123 cursor)));
-                                    validateSharedSource file source size end prologueEnd
+                             else case pragmaEnd file source size
+                                      (advance 35 (advance 45 (advance 123 cursor))) of {
+                                    Left err -> Left err;
+                                    Right end -> validateSharedSource file source size end prologueEnd
                                   }
                         else if textStartsAt source i "{-"
-                             then do {
-                                    end <-
-                                      skipComment file source size 1
-                                        (advance 45 (advance 123 cursor));
-                                    validateSharedSource file source size end prologueEnd
+                             then case skipComment file source size 1
+                                      (advance 45 (advance 123 cursor)) of {
+                                    Left err -> Left err;
+                                    Right end -> validateSharedSource file source size end prologueEnd
                                   }
                              else if (c == 34)
-                                  then do {
-                                         end <- scanSourceQuoted file source size (advance c cursor);
-                                         validateSharedString file source (i + 1)
-                                           (cursorIndex end - 1);
-                                         validateSharedSource file source size end prologueEnd
+                                  then case scanSourceQuoted file source size (advance c cursor) of {
+                                         Left err -> Left err;
+                                         Right end -> case validateSharedString file source (i + 1)
+                                                            (cursorIndex end - 1) of {
+                                           Left err -> Left err;
+                                           Right _ -> validateSharedSource file source size end prologueEnd
+                                         }
                                        }
                                   else validateSharedSource file source size (advance c cursor)
                                          prologueEnd;
