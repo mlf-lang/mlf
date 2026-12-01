@@ -31,6 +31,7 @@ import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.EvidenceBoundary as EvidenceBoundary
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
+import qualified FinalSyntaxChecks
 import qualified ScopedCallChecks
 import qualified Bootstrap.Layout as Layout
 import qualified Bootstrap.Lexer as Lexer
@@ -4686,6 +4687,12 @@ main = do
   projectedBindingChecks
   fragmentFingerprintChecks
   denseGraphPlanChecks
+  forM_ [4,128,511,2048] $ \width -> case FinalSyntaxChecks.run width of
+    T.Left message -> fail (H.unpack message)
+    T.Right (total,diagnostic) -> do
+      check "finalization preserves every leaf of the addition tree" (div (width * (width - 1)) 2) total
+      check "finalization rejects a mismatched term before inspecting children"
+        "source finalization paired constructor mismatch" (H.unpack diagnostic)
   applicationPatternChecks
   nestedInstantiationChecks
   importConventionChecks
