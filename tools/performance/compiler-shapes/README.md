@@ -18,7 +18,8 @@ The [21 November 2026 comparison](../../../docs/compiler-shapes-2026-11-21.md) r
 The optional `--endpoint crate-bootstrap-production-v1` uses the same two
 crate stages as `crate-bootstrap-v1`. It queries each measured MLF compiler
 for its production LLVM flags using the selected Clang target triple.
-Historical drivers without this query used plain Clang for native executables.
+New production-endpoint measurements require the target flag query on each producer.
+Historical records that used plain Clang retain their recorded flag list.
 The plan records each lane's flags and every build records its Clang command.
 Compare cohorts within the same endpoint. The GHC command is identical across
 both endpoints.
@@ -27,6 +28,16 @@ Use `--endpoint crate-bootstrap-cached-production-v1` to measure checking,
 LLVM cache publication, and native linking together. Each leg writes its own
 code generation cache. After timing, the harness checks both cache misses,
 the producer identity, and the SHA-256 of the emitted and cached LLVM.
+
+
+New crate measurements require a compiler advertising `crate-build-v1`.
+Prepare a fresh setup with that compiler before executing a cohort; its
+`crate_cli` field records the selected build command. Existing result readers
+continue to use the stages, inputs and timings recorded by the original run.
+To repeat a pre-unification measurement, use its pinned producer, inputs and
+benchmark scripts. For example, the [pre-cleanup harness](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance)
+supports the older stage arguments. The [Foundation comparison](../foundation-query/README.md)
+can also select the historical checked command for an explicitly named arm.
 
 ## Compile endpoint
 

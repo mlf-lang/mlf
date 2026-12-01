@@ -44,7 +44,7 @@ def main():
         run('source-to-'+lane,[setup['ghc'],*flags,job['wrapper']])
     else:
         emlf=Path(job['producer'])/'bin/emlf'
-        protocol=job.get('crate_cli', setup.get('crate_cli', 'legacy'))
+        protocol=job.get('crate_cli')
         if job.get('fused_plan'):
             run('source-to-llvm', [emlf, *crate_cli.stage(protocol, 'planned'), out/'build.plan', out/'crate.spec',
                                    '-o', out/'unit'], out/'unit.ll')

@@ -24,7 +24,7 @@ def native_target_policy(producer, triple):
     help_text = subprocess.check_output([emlf, '--help'], text=True)
     option = '--native-target-flags'
     if option not in help_text.split():
-        return {'origin': 'legacy native driver', 'flags': []}
+        raise ValueError(f'{emlf}: production endpoint requires {option}')
     flags = json.loads(subprocess.check_output([emlf, option, triple], text=True))
     if not isinstance(flags, list) or not all(isinstance(flag, str) and flag.startswith('-') for flag in flags):
         raise ValueError(f'Invalid native target flags from {emlf}: {flags!r}')

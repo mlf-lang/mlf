@@ -132,6 +132,9 @@ Use separately authenticated baseline and candidate source/producer trees.
 The comparison config names these trees, the existing workload manifest,
 independent raw references, complete control receipts, limits and fixed block
 schedule. Each run archives its exact config, controller and frozen plan.
+For a new measurement both selected producers must advertise `crate-build-v1`.
+To reproduce a frozen config whose tools predate that protocol, run its recorded
+controller and worker from their own checkout with the recorded producers.
 
 ```sh
 python3 -B tools/performance/process-spawn/run_controls.py \
