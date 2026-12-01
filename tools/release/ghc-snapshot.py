@@ -3,6 +3,7 @@
 import argparse
 from collections import deque
 from decimal import Decimal
+from functools import cache
 import hashlib
 import json
 import os
@@ -16,11 +17,19 @@ import tarfile
 import tempfile
 import time
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 SHARED = ROOT / '.mlf-build/shared-ghc'
 CLEANUP = ROOT / '.mlf-build/ghc-install-cleanup.json'
 INSTALL = runpy.run_path(str(ROOT / 'tools/release/cleanup-ghc-install.py'))
+
+
+@cache
+def backend_suite():
+    sys.path.insert(0, str(ROOT / 'tools/testing'))
+    import backend_suite_cache
+    return backend_suite_cache
 
 
 def digest(path):
@@ -81,7 +90,7 @@ def payload(kind):
 
 
 def archive_path(kind):
-    return Path(os.environ['RUNNER_TEMP']) / (kind + '.tar.gz')
+    return Path(os.environ['RUNNER_TEMP']) / ('suite.zip' if kind == 'suite' else kind + '.tar.gz')
 
 
 def pack(kind, level):
@@ -205,12 +214,18 @@ def download(route, output):
 
 
 def variant(kind, level):
+    if kind == 'suite':
+        require(level == '0', 'backend suite requires O0')
+        return 'suite'
     require(kind in ('objects', 'prefix'), 'unsupported cross-run cache')
     return 'prefix' if kind == 'prefix' else 'objects-O' + level
 
 
 def producer(kind, level):
-    if variant(kind, level) == 'objects-O0':
+    name = variant(kind, level)
+    if name == 'suite':
+        return 'backends-suite', 'Prepare shared backend suite'
+    if name == 'objects-O0':
         return 'ghc-o0', 'Prepare shared GHC O0'
     return 'optimizer', 'Shared compiler source smoke (GHC O2, optimizer)'
 
@@ -263,6 +278,16 @@ def module_key():
 
 
 def cache_family(kind, level):
+    if kind == 'suite':
+        suite = backend_suite()
+        fields = suite.context()
+        for name in ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT'):
+            del fields[name]
+        commands = dict(suite.tool_commands(), runner=suite.runner())
+        fields['format'] = suite.FORMAT
+        fields['tools'] = {name: suite.tool_identity(command) for name, command in commands.items()}
+        fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        return f'mlf-backends-suite-v1-{fingerprint}-'
     fields = identity(kind, level)
     if kind == 'objects':
         fields['builder'] = digest(ROOT / 'tools/shared/build.py')
@@ -272,7 +297,12 @@ def cache_family(kind, level):
 
 def cache_keys(kind, level):
     family = cache_family(kind, level)
-    source = family + (module_key() if kind == 'objects' else 'bindist') + '-'
+    if kind == 'suite':
+        source_id = os.environ['GITHUB_SHA']
+        require(re.fullmatch('[0-9a-f]{40}', source_id), 'invalid source SHA')
+    else:
+        source_id = module_key() if kind == 'objects' else 'bindist'
+    source = family + source_id + '-'
     return family, source, source + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
 
 
@@ -281,6 +311,8 @@ def restore_receipt(kind):
 
 
 def needs_save(kind, source):
+    if kind == 'suite':
+        return True  # Each issuing main run packs its own new manager report.
     hit = restore_receipt(kind)
     if not hit.is_file():
         return True
@@ -291,13 +323,14 @@ def needs_save(kind, source):
                 and cache.get('status') == 'reused' and cache.get('recompiled') == [])
 
 
-def restore_prior(kind, level):
+def verify_authority(kind, level):
     # A cache in the pull request merge-ref scope can shadow a main cache.
     # Authenticate its bytes against the successful main producer, independently
     # of anything inside the restored path. Match the digest receipt to the
     # upload in the exact producer job before opening the cache.
     key = os.environ['MATCHED_KEY']
-    match = re.fullmatch(re.escape(cache_family(kind, level)) + r'[a-z0-9]+-([1-9][0-9]*)-([1-9][0-9]*)', key)
+    source = r'[0-9a-f]{40}' if kind == 'suite' else r'[a-z0-9]+'
+    match = re.fullmatch(re.escape(cache_family(kind, level)) + source + r'-([1-9][0-9]*)-([1-9][0-9]*)', key)
     require(match, 'unknown cache key')
     run_id, attempt = match.groups()
     repo = os.environ['GITHUB_REPOSITORY']
@@ -334,13 +367,25 @@ def restore_prior(kind, level):
             record = json.loads(outer.read(member))
     require(record['key'] == key and record['sha'] == run['head_sha']
             and record['job'] == producer(kind, level)[0], 'cache origin mismatch')
+    receipt = dict(record, run_id=run_id, attempt=attempt, authority=artifact['id'], job_id=job['id'])
+    if kind == 'suite':
+        require(key.endswith(f"-{run['head_sha']}-{run_id}-{attempt}"), 'suite key source differs')
+        receipt['authority_digest'] = artifact['digest']
+    return receipt
+
+
+def restore_prior(kind, level):
+    record = verify_authority(kind, level)
     path = archive_path(kind)
     require(path.is_file() and not path.is_symlink(), 'missing regular cache payload')
+    if kind == 'suite':
+        result = backend_suite().restore(path, record['digest'], ROOT / '.mlf-build/cache', main_authority=record)
+        print(json.dumps(dict(result, **record), sort_keys=True))
+        return True
     hit = restore_receipt(kind)
     hit.parent.mkdir(exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', dir=hit.parent, delete=False) as pending:
-        pending.write(json.dumps(dict(record, run_id=run_id, attempt=attempt, authority=artifact['id'],
-                                      job_id=job['id'])) + '\n')
+        pending.write(json.dumps(record) + '\n')
     marker = Path(pending.name)
     try:
         unpack(kind, level, path, record['digest'])
@@ -357,18 +402,22 @@ def restore_prior(kind, level):
         path.unlink()  # The verified extracted files and authority receipt suffice.
     except OSError as exc:
         print(f'Could not remove consumed cache archive: {exc}')
-    print(f'Restored {kind} from main job {job["id"]}, run {run_id}/{attempt}, {run["head_sha"]}, {key}')
+    print(f'Restored {kind} from main job {record["job_id"]}, run {record["run_id"]}/{record["attempt"]}, '
+          f'{record["sha"]}, {record["key"]}')
     return True
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['pack', 'unpack', 'restore', 'keys', 'authorize'])
-    parser.add_argument('kind', choices=['prefix', 'objects', 'shared'])
+    parser.add_argument('kind', choices=['prefix', 'objects', 'shared', 'suite'])
     parser.add_argument('level', choices=['0', '2'])
     parser.add_argument('--check-installed', action='store_true', help='also authenticate the consumer SDK')
     args = parser.parse_args()
     started = time.monotonic()
+    if args.kind == 'suite':
+        require(args.level == '0' and args.action in ('restore', 'keys', 'authorize'),
+                'use the current manager report and backend_suite_cache.py to pack the O0 suite')
     if args.action == 'keys':
         try:
             family, source, key = cache_keys(args.kind, args.level)
@@ -389,7 +438,19 @@ def main():
         require(os.environ['GITHUB_JOB'] == logical_job, 'unexpected cache publisher')
         key = os.environ['CACHE_KEY']
         path = archive_path(args.kind)
-        record = {'sha': os.environ['GITHUB_SHA'], 'key': key, 'digest': digest(path), 'job': logical_job}
+        seal = digest(path)
+        if args.kind == 'suite':
+            repo = os.environ['GITHUB_REPOSITORY']
+            require(os.environ['GITHUB_WORKFLOW_REF'] == f'{repo}/.github/workflows/ci.yml@refs/heads/main',
+                    'only main CI may issue suite authority')
+            require(key == cache_keys('suite', '0')[2] and seal == os.environ['EXPECTED_SHA256'],
+                    'suite candidate differs from current run key or packed digest')
+            with zipfile.ZipFile(path) as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+            suite = backend_suite()
+            require(manifest['format'] in (suite.FORMAT, suite.CLOSURE_FORMAT) and manifest['context'] == suite.context(),
+                    'suite candidate was not issued by this run')
+        record = {'sha': os.environ['GITHUB_SHA'], 'key': key, 'digest': seal, 'job': logical_job}
         (path.parent / (args.kind + '-authority.json')).write_text(json.dumps(record) + '\n')
     elif args.action == 'pack':
         pack(args.kind, args.level)
@@ -397,11 +458,11 @@ def main():
         unpack(args.kind, args.level, archive_path(args.kind), os.environ['EXPECTED_SHA256'],
                check_installed=args.check_installed)
     else:
-        require(args.kind in ('prefix','objects'), 'shared executables must come from this run')
+        require(args.kind in ('prefix','objects','suite'), 'shared executables must come from this run')
         try:
             hit = restore_prior(args.kind, args.level)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, subprocess.SubprocessError,
-                tarfile.TarError, zipfile.BadZipFile) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, EOFError,
+                subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as exc:
             print(f'Optional {args.kind} cache unavailable: {exc}')
             hit = False
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:

@@ -1,4 +1,5 @@
 """Exercise the immutable cache authority and same-run transport boundaries."""
+from contextlib import chdir
 import importlib.util
 import io
 import json
@@ -234,6 +235,7 @@ class SnapshotTests(unittest.TestCase):
         run = dict(id=10,run_attempt=2,head_sha='source')
         for kind,level,name in [('objects','0','Prepare shared GHC O0'),
                                 ('objects','2','Shared compiler source smoke (GHC O2, optimizer)'),
+                                ('suite','0','Prepare shared backend suite'),
                                 ('prefix','0','Shared compiler source smoke (GHC O2, optimizer)')]:
             job = dict(name=name,id=88,run_id=10,run_attempt=2,head_sha='source',head_branch='main',
                        status='completed',conclusion='success')
@@ -251,6 +253,65 @@ class SnapshotTests(unittest.TestCase):
                     get.assert_called_once_with('api/runs/10/attempts/2/jobs?per_page=100')
             with mock.patch.object(snapshot,'api',return_value={'jobs':[job,job],'total_count':2}), self.assertRaises(ValueError):
                 snapshot.completed_producer('api',run,kind,level)
+
+    def test_optional_suite_restore_rejects_pr_origin_and_bad_matched_key(self):
+        repo = {'full_name': 'mlf-lang/mlf', 'id': 99}
+        run = dict(id=77, run_attempt=2, head_sha='a'*40, repository=repo, head_repository=repo,
+                   event='pull_request', head_branch='main', path='.github/workflows/ci.yml')
+        family = 'mlf-backends-suite-v1-test-'
+        with mock.patch.object(snapshot, 'cache_family', return_value=family), \
+                mock.patch.object(snapshot, 'api', return_value=run) as lookup, \
+                mock.patch.object(sys, 'argv', ['snapshot','restore','suite','0']):
+            for key in (family+'a'*40+'-77-2', family+'bad-77-2'):
+                with mock.patch.dict(os.environ, MATCHED_KEY=key):
+                    snapshot.main()
+            lookup.assert_called_once_with('repos/mlf-lang/mlf/actions/runs/77/attempts/2')
+        self.assertEqual((self.root/'outputs').read_text().splitlines(), ['hit=false','hit=false'])
+
+    @unittest.skipUnless(os.name == 'posix', 'hosted suite uses POSIX executables')
+    def test_suite_authority_binds_key_digest_current_run_and_workflow(self):
+        suite = snapshot.backend_suite()
+        self.enterContext(chdir(self.root))
+        tools = self.root / '.mlf-build/shared-ghc/bin'
+        tools.mkdir(parents=True)
+        for name in ('mlfpkg','emlf','mlf-build-runner','clang','pkg-config'):
+            (tools/name).write_text(name)
+            (tools/name).chmod(0o755)
+        self.start(mock.patch.dict(os.environ, GITHUB_WORKSPACE=str(self.root), GITHUB_SHA='a'*40,
+                                  PATH=str(tools) + os.pathsep + os.environ['PATH'], GITHUB_JOB='backends-suite',
+                                  GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main',
+                                  GITHUB_WORKFLOW_REF='mlf-lang/mlf/.github/workflows/ci.yml@refs/heads/main'))
+        family, source, key = snapshot.cache_keys('suite','0')
+        with mock.patch.dict(os.environ, GITHUB_SHA='b'*40):
+            other = snapshot.cache_keys('suite','0')
+            self.assertEqual(other[0], family)
+            self.assertNotEqual(other[1], source)
+        with mock.patch.dict(os.environ, ImageVersion='changed'):
+            self.assertNotEqual(snapshot.cache_family('suite','0'), family)
+        helper = tools / 'mlf-build-runner'
+        helper.write_text('different')
+        self.assertNotEqual(snapshot.cache_family('suite','0'), family)
+        helper.write_text(helper.name)
+
+        path = snapshot.archive_path('suite')
+        with zipfile.ZipFile(path,'w') as archive:
+            archive.writestr('manifest.json',json.dumps(dict(format=suite.FORMAT, context=suite.context())))
+        self.start(mock.patch.dict(os.environ, CACHE_KEY=key, EXPECTED_SHA256=snapshot.digest(path)))
+        self.start(mock.patch.object(sys,'argv',['snapshot','authorize','suite','0']))
+        authority = self.root / 'suite-authority.json'
+        for change in (dict(GITHUB_JOB='optimizer'),dict(GITHUB_EVENT_NAME='pull_request'),
+                       dict(GITHUB_REF='refs/heads/topic'),dict(GITHUB_WORKFLOW_REF='other workflow'),
+                       dict(CACHE_KEY='bad'),dict(EXPECTED_SHA256='0'*64)):
+            with self.subTest(change=change), mock.patch.dict(os.environ, change), self.assertRaises(ValueError):
+                snapshot.main()
+            self.assertFalse(authority.exists())
+        with mock.patch.dict(os.environ, GITHUB_RUN_ID='99', CACHE_KEY=source+'99-1'):
+            with self.assertRaisesRegex(ValueError, 'issued by this run'):
+                snapshot.main()
+        snapshot.main()
+        self.assertEqual(json.loads(authority.read_text()),
+                         dict(key=key, digest=snapshot.digest(path), sha='a'*40, job='backends-suite'))
+        self.assertTrue(snapshot.needs_save('suite',source))
 
     def test_authority_issuance_is_restricted_to_the_named_main_job(self):
         for kind,level,job in [('objects','0','ghc-o0'),('objects','2','optimizer'),('prefix','0','optimizer')]:

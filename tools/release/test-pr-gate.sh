@@ -25,12 +25,18 @@ check() {
   checks=$((checks + 1))
   release_pass
 }
-base=$(jq -n '{metadata:{result:"success"},native:{result:"success"},"ghc-o0":{result:"success"},optimizer:{result:"success"},"windows-runtime":{result:"success"},"build-runner":{result:"success"},"async-runtime":{result:"success"},"async-language":{result:"success"}}')
-base=$(jq '.native.outputs={shard_1:"1",shard_2:"2",shard_3:"3",shard_4:"4",shard_5:"5",shard_6:"6"}' <<< "$base")
-skipped=$(printf '%s\n' "$base" | jq 'map_values(.result = "skipped") | del(.native.outputs)')
+required=(metadata native ghc-o0 backends-suite optimizer windows-runtime build-runner async-runtime async-language
+          routine-checks parity-checks lifecycle-checks native-parity native-lifecycle)
+base=$(printf '%s\n' "${required[@]}" | jq -Rn '[inputs | {key:.,value:{result:"success"}}] | from_entries')
+base=$(jq '
+  .native.outputs={shard_1:"1",shard_4:"4",shard_5:"5",shard_6:"6"}
+  | .["native-parity"].outputs={shard_2:"2"}
+  | .["native-lifecycle"].outputs={shard_3:"3"}
+  | (.["routine-checks","parity-checks","lifecycle-checks"].outputs)={verified:"passed"}' <<< "$base")
+skipped=$(jq 'map_values({result:"skipped"})' <<< "$base")
 check normal/complete pass "$success_filter" "$base"
 check labeled/complete pass "$skipped_filter" "$skipped"
-for name in metadata native ghc-o0 optimizer windows-runtime build-runner async-runtime async-language; do
+for name in "${required[@]}"; do
   for result in failure cancelled skipped pending; do
     check "normal/$name/$result" fail "$success_filter" "$(printf '%s\n' "$base" | jq --arg name "$name" --arg result "$result" '.[$name].result=$result')"
   done
@@ -46,7 +52,17 @@ check normal/additional-job fail "$success_filter" "$(printf '%s\n' "$base" | jq
 check labeled/additional-job fail "$skipped_filter" "$(printf '%s\n' "$skipped" | jq '.extra={result:"skipped"}')"
 for shard in 1 2 3 4 5 6; do
   key="shard_$shard"
-  check "normal/shard-$shard/missing" fail "$success_filter" "$(jq --arg k "$key" 'del(.native.outputs[$k])' <<< "$base")"
-  check "normal/shard-$shard/substituted" fail "$success_filter" "$(jq --arg k "$key" --arg other "$((shard % 6 + 1))" '.native.outputs[$k]=$other' <<< "$base")"
+  case "$shard" in
+    2) owner=native-parity ;;
+    3) owner=native-lifecycle ;;
+    *) owner=native ;;
+  esac
+  check "normal/shard-$shard/missing" fail "$success_filter" "$(jq --arg owner "$owner" --arg k "$key" 'del(.[$owner].outputs[$k])' <<< "$base")"
+  check "normal/shard-$shard/substituted" fail "$success_filter" "$(jq --arg owner "$owner" --arg k "$key" --arg other "$((shard % 6 + 1))" '.[$owner].outputs[$k]=$other' <<< "$base")"
+done
+for role in routine parity lifecycle; do
+  owner="$role-checks"
+  check "normal/$owner/missing-receipt" fail "$success_filter" "$(jq --arg owner "$owner" 'del(.[$owner].outputs.verified)' <<< "$base")"
+  check "normal/$owner/wrong-receipt" fail "$success_filter" "$(jq --arg owner "$owner" '.[$owner].outputs.verified="failed"' <<< "$base")"
 done
 printf '%s PR aggregate controls passed for normal and labeled runs.\n' "$checks"
