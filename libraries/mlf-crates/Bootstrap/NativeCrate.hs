@@ -233,10 +233,10 @@ module Bootstrap.NativeCrate
                 name = XName (fst inlined) (factoryKey c) };
           outer <- ABI.exportProduct (physical c) (M.singleton (factoryKey c) ((,) name (factoryType c)));
           checked <- Checked.check (XWithData ds (XLet name worker outer));
-          case ABI.closedCrateTypes (physical c) checked of {
+          case ABI.closeCrateTypes (physical c) checked of {
             Left reason -> Right (Left reason);
-            Right () -> do {
-              chunks <- ABI.emitCrateLibrary (physical c) checked;
+            Right closed -> do {
+              chunks <- ABI.emitClosedCrateLibrary closed;
               Right (Right ((,) chunks c))
             }
           }
