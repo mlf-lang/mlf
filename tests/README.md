@@ -25,10 +25,11 @@ lines on both paths, including recursion, tuple arities, do patterns and lazy
 fields. Its source and expected output are `fixtures/tuple-list-runtime.*`;
 logs and generated LLVM default to `.mlf-build/tuple-list-runtime/`.
 
-The ordinary CI routine uses one GHC O0 producer for source smoke, direct-host
-checks, TupleList, Figure 12, parity and the interpreter/LLVM backend matrix.
-The optimizer profile retains its O2 checks and measured compiler-shape
-comparison. The Windows runtime and native C lifecycle jobs run their own
+Six GHC O0 shards divide the interpreter/LLVM backend matrix. The routine
+shard also runs source smoke, direct checks, TupleList and Figure 12. The
+second shard runs the parity corpus and the third runs lifecycle contracts.
+The separate GHC O2 profile retains optimizer checks and the measured
+compiler-shape comparison. The Windows runtime and native C lifecycle jobs run their own
 platform adapters. Manual CI with `full_validation` or `self_host` enabled
 runs native qualification. Explicit release workflows also rehearse packaging
 and relocation. [CI policy](../docs/ci.md)
@@ -706,6 +707,5 @@ for their respective workloads.
 
 Use the [CI profiles](../docs/ci.md) for routine GHC O0 semantics and focused
 O2 controls. Native self-host, platform and release claims require their own
-execution receipts. The [release comparison checklist](../docs/test-migration-phase-1/release-tooling.md),
-[release procedures](../docs/releases.md) and [contributor checks](../CONTRIBUTING.md)
-give the current entry points.
+execution receipts. Use the [native qualification and SDK commands](../docs/releases.md#replaying-native-qualification-and-sdk-smoke)
+for a release comparison and the [contributor checks](../CONTRIBUTING.md) for local validation.
