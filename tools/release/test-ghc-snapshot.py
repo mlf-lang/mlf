@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -175,9 +176,9 @@ class SnapshotTests(unittest.TestCase):
         path = self.objects()
         key = snapshot.cache_keys('objects','0')[2]
         repo = {'full_name':'mlf-lang/mlf','id':99}
-        run = dict(id=212,run_attempt=1,status='completed',event='push',head_branch='main',conclusion='success',
+        run = dict(id=212,run_attempt=1,status='completed',event='push',head_branch='main',conclusion='failure',
                    path='.github/workflows/ci.yml',repository=repo,head_repository=repo,head_sha='source')
-        record = {'sha':'source','digest':snapshot.digest(path),'key':key}
+        record = {'sha':'source','digest':snapshot.digest(path),'key':key,'job':'ghc-o0'}
         raw = io.BytesIO()
         with zipfile.ZipFile(raw,'w') as archive:
             archive.writestr('objects-authority.json',json.dumps(record))
@@ -188,12 +189,21 @@ class SnapshotTests(unittest.TestCase):
                     'workflow_run':dict(id=212,head_sha='source',repository_id=99,head_repository_id=99)}
         self.start(mock.patch.dict(os.environ,MATCHED_KEY=key))
         get = self.start(mock.patch.object(snapshot, 'api'))
+        job = dict(id=81, run_id=212, run_attempt=1, head_branch='main', head_sha='source',
+                   name='Prepare shared GHC O0', status='completed', conclusion='success')
+        jobs = {'total_count': 1, 'jobs': [job]}
+        job_log = ('2026-01-01T00:00:00Z SHA256 digest of uploaded artifact zip is ' + snapshot.digest(authority)
+                   + '\n2026-01-01T00:00:00Z Finalizing artifact upload'
+                   + '\n2026-01-01T00:00:00Z Artifact ghc-authority-objects-O0-1.zip successfully finalized. Artifact ID 41\n')
         def download(argv, *, stdout, **kwargs):
+            if argv[-1].endswith('/jobs/81/logs'):
+                stdout.write(job_log.encode())
+                return
             self.assertTrue(argv[-1].endswith('/artifacts/41/zip'))
             stdout.write(authority.read_bytes())
         self.start(mock.patch.object(snapshot.subprocess, 'check_output', return_value='--allow-escape-sequences'))
         self.start(mock.patch.object(snapshot.subprocess, 'run', side_effect=download))
-        for changed in [dict(event='pull_request'),dict(conclusion='failure'),dict(head_branch='topic'),
+        for changed in [dict(event='pull_request'),dict(run_attempt=2),dict(id=213),dict(head_branch='topic'),
                         dict(head_repository={'full_name':'fork/mlf'}),dict(path='.github/workflows/other.yml')]:
             get.side_effect = [{**run,**changed}]
             with self.subTest(changed=changed), self.assertRaises(ValueError):
@@ -202,17 +212,60 @@ class SnapshotTests(unittest.TestCase):
             get.side_effect = [run,{'artifacts':listing}]
             with self.assertRaises(ValueError):
                 snapshot.restore_prior('objects','0')
-        get.side_effect = [run,{'artifacts':[artifact]}]
+        for changed in [dict(id=42),dict(digest='sha256:'+'0'*64)]:
+            get.side_effect = [run,{'artifacts':[{**artifact,**changed}]},jobs]
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, 'producer job upload'):
+                snapshot.restore_prior('objects','0')
+            self.assertFalse(snapshot.payload('objects').exists())
+        get.side_effect = [run,{'artifacts':[artifact]},jobs]
         original = path.read_bytes()
         path.write_bytes(b'shadow cache')
         with self.assertRaisesRegex(ValueError,'digest mismatch'):
             snapshot.restore_prior('objects','0')
         self.assertFalse(snapshot.payload('objects').exists())
         path.write_bytes(original)
-        get.side_effect = [run,{'artifacts':[artifact]}]
+        get.side_effect = [run,{'artifacts':[artifact]},jobs]
         self.assertTrue(snapshot.restore_prior('objects','0'))
         self.assertEqual((snapshot.payload('objects')/'objects/Core.o').read_bytes(),b'module')
-        self.assertEqual(json.loads(snapshot.restore_receipt('objects').read_text())['key'],key)
+        hit = json.loads(snapshot.restore_receipt('objects').read_text())
+        self.assertEqual((hit['key'],hit['job_id']),(key,81))
+
+    def test_each_variant_requires_its_successful_producer_on_the_exact_attempt(self):
+        run = dict(id=10,run_attempt=2,head_sha='source')
+        for kind,level,name in [('objects','0','Prepare shared GHC O0'),
+                                ('objects','2','Shared compiler source smoke (GHC O2, optimizer)'),
+                                ('prefix','0','Shared compiler source smoke (GHC O2, optimizer)')]:
+            job = dict(name=name,id=88,run_id=10,run_attempt=2,head_sha='source',head_branch='main',
+                       status='completed',conclusion='success')
+            other = {**job,'id':89,'name':'Other platform','conclusion':'failure'}
+            for changes in [{},dict(conclusion='failure'),dict(conclusion='cancelled'),dict(conclusion='skipped'),
+                            dict(status='in_progress'),dict(run_attempt=1),dict(run_id=11),dict(head_sha='other'),
+                            dict(head_branch='topic'),dict(name='Different publisher')]:
+                listing = {'jobs':[other,{**job,**changes}],'total_count':2}
+                with self.subTest(kind=kind,level=level,changes=changes), mock.patch.object(snapshot,'api',return_value=listing) as get:
+                    if changes:
+                        with self.assertRaises(ValueError):
+                            snapshot.completed_producer('api',run,kind,level)
+                    else:
+                        self.assertEqual(snapshot.completed_producer('api',run,kind,level),job)
+                    get.assert_called_once_with('api/runs/10/attempts/2/jobs?per_page=100')
+            with mock.patch.object(snapshot,'api',return_value={'jobs':[job,job],'total_count':2}), self.assertRaises(ValueError):
+                snapshot.completed_producer('api',run,kind,level)
+
+    def test_authority_issuance_is_restricted_to_the_named_main_job(self):
+        for kind,level,job in [('objects','0','ghc-o0'),('objects','2','optimizer'),('prefix','0','optimizer')]:
+            snapshot.archive_path(kind).write_bytes(b'payload')
+            authority = self.root / (kind+'-authority.json')
+            env = dict(GITHUB_EVENT_NAME='push',GITHUB_REF='refs/heads/main',GITHUB_JOB=job,CACHE_KEY='key')
+            with mock.patch.object(sys,'argv',['snapshot','authorize',kind,level]):
+                for change in [dict(GITHUB_JOB='native'),dict(GITHUB_EVENT_NAME='pull_request'),dict(GITHUB_REF='refs/heads/topic')]:
+                    with mock.patch.dict(os.environ,{**env,**change}), self.assertRaises(ValueError):
+                        snapshot.main()
+                    self.assertFalse(authority.exists())
+                with mock.patch.dict(os.environ,env):
+                    snapshot.main()
+                self.assertEqual(json.loads(authority.read_text())['job'],job)
+                authority.unlink()
 
 
 if __name__ == '__main__':

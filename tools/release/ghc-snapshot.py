@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Transport CI producer files without depending on ZIP mode or symlink semantics."""
 import argparse
+from collections import deque
 from decimal import Decimal
 import hashlib
 import json
@@ -195,7 +196,7 @@ def api(route):
     return json.loads(subprocess.check_output(['gh', 'api', '--hostname', 'github.com', route], timeout=45))
 
 
-def download_authority(route, output):
+def download(route, output):
     command = ['gh', 'api', '--hostname', 'github.com', route]
     # Newer gh versions can sanitize binary stdout, even when redirected.
     if '--allow-escape-sequences' in subprocess.check_output(['gh', 'api', '--help'], text=True, timeout=15):
@@ -206,6 +207,47 @@ def download_authority(route, output):
 def variant(kind, level):
     require(kind in ('objects', 'prefix'), 'unsupported cross-run cache')
     return 'prefix' if kind == 'prefix' else 'objects-O' + level
+
+
+def producer(kind, level):
+    if variant(kind, level) == 'objects-O0':
+        return 'ghc-o0', 'Prepare shared GHC O0'
+    return 'optimizer', 'Shared compiler source smoke (GHC O2, optimizer)'
+
+
+def completed_producer(base, run, kind, level):
+    route = f"{base}/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+    listing = api(route)
+    jobs = list(listing['jobs'])
+    total = listing['total_count']
+    for page in range(2, (total + 99) // 100 + 1):
+        jobs.extend(api(f'{route}&page={page}')['jobs'])
+    matches = [job for job in jobs if job['name'] == producer(kind, level)[1]]
+    require(len(jobs) == total and len(matches) == 1, 'missing unique producer job')
+    job = matches[0]
+    require(job['run_id'] == run['id'] and job['run_attempt'] == run['run_attempt']
+            and job['head_sha'] == run['head_sha'] and job['head_branch'] == 'main'
+            and job['status'] == 'completed' and job['conclusion'] == 'success',
+            'cache producer job did not succeed on this main attempt')
+    return job
+
+
+def verify_job_upload(log, artifact):
+    # The artifact REST record identifies a run. The pinned upload action also
+    # writes its ZIP digest, finalized name and immutable ID to the issuing job.
+    expected = [
+        'SHA256 digest of uploaded artifact zip is ' + artifact['digest'].removeprefix('sha256:'),
+        'Finalizing artifact upload',
+        f"Artifact {artifact['name']}.zip successfully finalized. Artifact ID {artifact['id']}",
+    ]
+    recent = deque(maxlen=len(expected))
+    matches = 0
+    with log.open(encoding='utf-8-sig', errors='replace') as stream:
+        for line in stream:
+            recent.append(line.partition(' ')[2].rstrip('\r\n'))
+            if recent[-1] == expected[-1] and list(recent) == expected:
+                matches += 1
+    require(matches == 1, 'cache authority does not match this producer job upload')
 
 
 def module_key():
@@ -225,7 +267,7 @@ def cache_family(kind, level):
     if kind == 'objects':
         fields['builder'] = digest(ROOT / 'tools/shared/build.py')
     fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-    return f'mlf-ghc-v1-{variant(kind, level)}-{fingerprint}-'
+    return f'mlf-ghc-v2-{variant(kind, level)}-{fingerprint}-'
 
 
 def cache_keys(kind, level):
@@ -252,7 +294,8 @@ def needs_save(kind, source):
 def restore_prior(kind, level):
     # A cache in the pull request merge-ref scope can shadow a main cache.
     # Authenticate its bytes against the successful main producer, independently
-    # of anything inside the restored path. Read only a small digest receipt.
+    # of anything inside the restored path. Match the digest receipt to the
+    # upload in the exact producer job before opening the cache.
     key = os.environ['MATCHED_KEY']
     match = re.fullmatch(re.escape(cache_family(kind, level)) + r'[a-z0-9]+-([1-9][0-9]*)-([1-9][0-9]*)', key)
     require(match, 'unknown cache key')
@@ -261,11 +304,10 @@ def restore_prior(kind, level):
     base = f'repos/{repo}/actions'
     run = api(f'{base}/runs/{run_id}/attempts/{attempt}')
     require(str(run['id']) == run_id and str(run['run_attempt']) == attempt and
-            run['status'] == 'completed' and run['event'] == 'push' and run['head_branch'] == 'main'
-            and run['conclusion'] == 'success'
+            run['event'] == 'push' and run['head_branch'] == 'main'
             and run['path'] == '.github/workflows/ci.yml'
             and run['repository']['full_name'] == run['head_repository']['full_name'] == repo,
-            'cache producer is not successful main CI')
+            'cache producer is not main push CI')
     name = f'ghc-authority-{variant(kind, level)}-{attempt}'
     matches = [a for a in api(f'{base}/runs/{run_id}/artifacts?name={name}')['artifacts']
                if a['name'] == name and not a['expired']]
@@ -275,23 +317,30 @@ def restore_prior(kind, level):
     require(origin['id'] == run['id'] and origin['head_sha'] == run['head_sha']
             and origin['repository_id'] == origin['head_repository_id'] == run['repository']['id']
             and run['head_repository']['id'] == run['repository']['id'], 'authority origin mismatch')
+    job = completed_producer(base, run, kind, level)
     with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+        log = Path(tmp) / 'publisher.log'
+        with log.open('wb') as stream:
+            download(f"{base}/jobs/{int(job['id'])}/logs", stream)
+        verify_job_upload(log, artifact)
         zip_path = Path(tmp) / 'authority.zip'
         with zip_path.open('wb') as stream:
-            download_authority(f"{base}/artifacts/{int(artifact['id'])}/zip", stream)
+            download(f"{base}/artifacts/{int(artifact['id'])}/zip", stream)
         require('sha256:' + digest(zip_path) == artifact['digest'], 'authority artifact digest mismatch')
         with zipfile.ZipFile(zip_path) as outer:
             member = kind + '-authority.json'
             require(outer.namelist() == [member] and outer.getinfo(member).file_size < 4096,
                     'unexpected authority contents')
             record = json.loads(outer.read(member))
-    require(record['key'] == key and record['sha'] == run['head_sha'], 'cache origin mismatch')
+    require(record['key'] == key and record['sha'] == run['head_sha']
+            and record['job'] == producer(kind, level)[0], 'cache origin mismatch')
     path = archive_path(kind)
     require(path.is_file() and not path.is_symlink(), 'missing regular cache payload')
     hit = restore_receipt(kind)
     hit.parent.mkdir(exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', dir=hit.parent, delete=False) as pending:
-        pending.write(json.dumps(dict(record, run_id=run_id, attempt=attempt, authority=artifact['id'])) + '\n')
+        pending.write(json.dumps(dict(record, run_id=run_id, attempt=attempt, authority=artifact['id'],
+                                      job_id=job['id'])) + '\n')
     marker = Path(pending.name)
     try:
         unpack(kind, level, path, record['digest'])
@@ -308,7 +357,7 @@ def restore_prior(kind, level):
         path.unlink()  # The verified extracted files and authority receipt suffice.
     except OSError as exc:
         print(f'Could not remove consumed cache archive: {exc}')
-    print(f'Restored {kind} from main run {run_id}/{attempt}, {run["head_sha"]}, {key}')
+    print(f'Restored {kind} from main job {job["id"]}, run {run_id}/{attempt}, {run["head_sha"]}, {key}')
     return True
 
 
@@ -336,9 +385,11 @@ def main():
     elif args.action == 'authorize':
         require(os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_REF'] == 'refs/heads/main',
                 'only main push CI may issue cache authority')
+        logical_job = producer(args.kind, args.level)[0]
+        require(os.environ['GITHUB_JOB'] == logical_job, 'unexpected cache publisher')
         key = os.environ['CACHE_KEY']
         path = archive_path(args.kind)
-        record = {'sha': os.environ['GITHUB_SHA'], 'key': key, 'digest': digest(path)}
+        record = {'sha': os.environ['GITHUB_SHA'], 'key': key, 'digest': digest(path), 'job': logical_job}
         (path.parent / (args.kind + '-authority.json')).write_text(json.dumps(record) + '\n')
     elif args.action == 'pack':
         pack(args.kind, args.level)

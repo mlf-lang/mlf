@@ -1,5 +1,5 @@
 name: Restore or publish a verified GHC cache
-description: Authenticate a versioned installation or module cache against a successful main push
+description: Authenticate a versioned installation or module cache against its successful main producer job
 inputs:
   kind:
     required: true
