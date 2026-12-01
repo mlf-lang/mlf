@@ -1,0 +1,57 @@
+{
+  "format": "split-package-literal-replacement-stack-v1",
+  "qualification_base": "77a1836006fa3739b3537db5d33aa4fd223ebdcf",
+  "integration_parent": "283f9651b37bfc20a8ebe9d0b6221df61fff2723",
+  "source_files_before": {
+    "libraries/mlf-package-core/Package/OS.hs": "3ba9ea8523ccde6986d0d9607423cbd35d287ec0448d655b8f11e5897c7b914c",
+    "tests/Tests/ReleaseSuite.emlf": "e793aa5e3eee923d40007bdfa782dd5fb22be70aa0ecbbf55087c49e81d72b38"
+  },
+  "source_files_after": {
+    "libraries/mlf-package-core/Package/OS.hs": "7c3103ad1756e1cabe0388ad4d756ac8c2061164ec449055240d8b382b894c4a",
+    "tests/Tests/ReleaseSuite.emlf": "a763a639ccec958bf646f68223933809df1295bb030e3c8c2739d2de129cb515"
+  },
+  "original_failure": {
+    "configuration": "Ordinary native unit harness at 44836398, default 8 MiB stack.",
+    "core_sha256": "5d30715dc88ee1493c701a69fec51661d7acd831b9f736cf124d7064cd0703b7",
+    "harness_elf_sha256": "95deeef121fdd9b0d37be712fe293d2dee42aeb63b73fde142c66cc6c48e3913",
+    "signal": "SIGSEGV",
+    "fault_bytes_below_stack": 520,
+    "identified_source": "Repeated forced concatenation in the single-character mismatch branch of Package.OS.replaceAt."
+  },
+  "differential": {
+    "complete": true,
+    "old_source_sha256": "3ba9ea8523ccde6986d0d9607423cbd35d287ec0448d655b8f11e5897c7b914c",
+    "candidate_source_sha256": "7c3103ad1756e1cabe0388ad4d756ac8c2061164ec449055240d8b382b894c4a",
+    "generated_program_sha256": "7a1cef644d87a644ed1c40e0acc7a7fa5d0500c14f9b364766d647e72b55e8f0",
+    "host_binary_sha256": "40dc49783d8777ad3e4d91c1b8c066b93e9fc844f26a97f69167399530c013d7",
+    "stdout": "(122628,7)",
+    "parent": "77a1836006fa3739b3537db5d33aa4fd223ebdcf"
+  },
+  "native": {
+    "size_controls": {
+      "no_match_scalars": 65536,
+      "sparse_input_scalars": 196612,
+      "sparse_matches": 2
+    },
+    "build_result": {
+      "exit": 0,
+      "wall_seconds": 182.5551352270013,
+      "stdout_sha256": "57c709e10cfb1fddc64f63bae1188dd27fb8916c99320f797c90fa55ecb324c7",
+      "stderr_sha256": "13b4d52a44604a926c755e3b74cc1fe5cfda8f319f044b18d4202ffcb0ff2176"
+    },
+    "release_result": {
+      "exit": 0,
+      "wall_seconds": 3.7114382820000174,
+      "stdout_sha256": "3d34fb35130b4c68057f083d42c7402334f20aa8ed46d728e8ae883551dc94fe",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "elf_sha256": "fba5f6fee215f38f6dfb9e09df5a4bc8d35c66bbce11563ee67c81db534a8fc1",
+    "build_report_sha256": "81dc0957250dc9ef276aa895dffdf6c4130ae4375329a304fe75cbb97b0e406f",
+    "cases_sha256": "23d1d30158585f4c39983e32fcda161d8e7f193cc2e28bd7053f4c7b64b41d5c",
+    "cache_hits": 9,
+    "cache_entries": 26
+  },
+  "native_test": "harness --exact harness/release-installation",
+  "stack_bytes": 8388608,
+  "scope": "Standalone literal substitution and the registered native release-installation test family, including long Unicode input, corrupt packages, relocation and protection of existing files."
+}

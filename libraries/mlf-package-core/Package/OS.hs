@@ -46,12 +46,27 @@ module Package.OS where {
   trim text = S.intercalate " " (words text);
   replace old new text = replaceAt old new text 0;
   replaceAt :: String -> String -> String -> Int -> String;
-  replaceAt old new text i =
-    if (i >= stringLength text)
-    then ""
-    else if ((stringLength old > 0) && starts old (drop i text))
-         then (new ++ replaceAt old new text (i + stringLength old))
-         else (char text i ++ replaceAt old new text (i + 1));
+  replaceAt old new text i = let {
+    end = stringLength text;
+    width = stringLength old;
+    suffix = if i == 0 then text else drop i text;
+    first = stringCodeAt old 0;
+    -- Keep complete unmatched runs. Only matches add chunks, so long literals
+    -- do not build a chain of strict string appends or copy a suffix per scalar.
+    scan begin at chunks =
+      if at > end - width then case chunks of {
+        [] -> suffix;
+        _ -> S.concatStrings (S.reverse ((:) (stringSlice text begin (end - begin)) chunks))
+      } else if stringCodeAt text at == first &&
+                (width == 1 || eqString (stringSlice text at width) old)
+      then let {
+        next = at + width;
+        prior = if begin == at then chunks else (:) (stringSlice text begin (at - begin)) chunks
+      } in scan next next ((:) new prior)
+      else scan begin (at + 1) chunks
+  } in if i >= end then ""
+       else if width == 0 || i < 0 then suffix
+       else scan i i [];
   normalize path = replace "\\" "/" path;
   drivePath path = ((stringLength path >= 2) && eqString (char path 1) ":");
   absolute path =
