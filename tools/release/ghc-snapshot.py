@@ -36,7 +36,7 @@ def require(condition, message):
 def identity(kind, level):
     result = {'format': 1, 'kind': kind, 'repository': os.environ['GITHUB_REPOSITORY'],
               'os': os.environ['RUNNER_OS'], 'arch': os.environ['RUNNER_ARCH'],
-              'image': os.environ['ImageVersion'], 'prefix': str(Path(os.environ['RUNNER_TEMP']) / 'ghc'),
+              'prefix': str(Path(os.environ['RUNNER_TEMP']) / 'ghc'),
               'bindist': INSTALL['SHA256'], 'cleanup': digest(ROOT / 'tools/release/cleanup-ghc-install.py'),
               'recipe': digest(ROOT / '.github/actions/shared-ghc-install/action.yml')}
     if kind != 'prefix':
