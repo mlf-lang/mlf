@@ -60,11 +60,18 @@ test "$(cat "$work/custom.out")" = "$work/custom/stage2"
 echo 'PASS shared bootstrap dispatch preserves directory and arguments'
 release_pass
 release_begin "release/shared-bootstrap-dispatch/current-async-capabilities"
-mkdir -p "$work/current/bin"
+mkdir -p "$work/current/bin" "$work/current/runtime" "$work/consumer"
+printf 'compiler runtime source\n' > "$work/current/runtime/mlf_runtime.c"
+printf 'compiler runtime interface\n' > "$work/current/runtime/mlf_runtime.h"
+printf 'compiler runtime helper\n' > "$work/current/runtime/helper.h"
 cat > "$work/current/bin/emlf" <<'TOOL'
 #!/bin/sh
 case "$1" in
   --implementation-identity) echo 'MLF/shared-haskell-v1 native-MLF' ;;
+  --llvm-runtime)
+    test -z "${TEST_REJECT_RUNTIME:-}" || exit 1
+    python3 -c 'from pathlib import Path; import sys
+print((Path(sys.argv[1]).resolve().parents[1] / "runtime/mlf_runtime.c").resolve(strict=True))' "$0" ;;
   --run)
     case "$3" in
       *processSupervisor*) echo 1 ;;
@@ -90,10 +97,21 @@ chmod +x "$work/current/bin/"*
   cmp "$MLF_COMPILER" "$work/async/stage2"
   cmp "$MLF_PACKAGE_MANAGER" "$(cat "$work/async/manager.path")"
   shasum -a 256 -c "$work/async/compilers.sha256" "$work/async/manager.sha256" >/dev/null
+  runtime=$(cd "$work/consumer" && "$work/async/stage2" --llvm-runtime)
+  test "$runtime" = "$(dirname "$(dirname "$(cat "$work/async/manager.path")")")/runtime/mlf_runtime.c"
+  diff -r "$work/current/runtime" "$(dirname "$runtime")"
+  jq -e '(.runtime | keys) == ["helper.h","mlf_runtime.c","mlf_runtime.h"] and
+    (.runtime | map_values(.sha256)) == (.runtime_inputs | map_values(.sha256))' "$work/async/bootstrap.json" >/dev/null
+  if TEST_MUTATE_SOURCE="$work/current/runtime/helper.h" "$root/scripts/bootstrap-async.sh" > "$work/runtime-change.log" 2>&1; then exit 1; fi
+  grep -F 'published runtime differs from its source' "$work/runtime-change.log" >/dev/null
+  jq -e '.complete == false' "$work/async/bootstrap.json" >/dev/null
+  test ! -e "$work/async/stage2" && test ! -e "$work/async/compiler.path" && test ! -e "$work/async/manager.path"
+  printf 'compiler runtime helper\n' > "$work/current/runtime/helper.h"
+  "$root/scripts/bootstrap-async.sh"
   if TEST_COMPLETION=0 "$root/scripts/bootstrap-async.sh" > "$work/bad.log" 2>&1; then exit 1; fi
   jq -e '.complete == false' "$work/async/bootstrap.json" >/dev/null
   test ! -e "$work/async/stage2" && test ! -e "$work/async/manager.path"
-  "$root/scripts/bootstrap-async.sh" --verify-seed-only
+  TEST_REJECT_RUNTIME=1 "$root/scripts/bootstrap-async.sh" --verify-seed-only
   jq -e '.complete == false and .phase == "seed-verified-only"' "$work/async/bootstrap.json" >/dev/null
   test ! -e "$work/async/compiler.path"
 )
