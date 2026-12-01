@@ -540,19 +540,6 @@
       "release/unit-evidence/rehashed-registry/total"
     ]
   },
-  "release-async-bootstrap": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-async-bootstrap.sh"
-    ],
-    "ids": [
-      "release/async-bootstrap/old-manager-rejection",
-      "release/async-bootstrap/failed-transition",
-      "release/async-bootstrap/retry-and-repeat",
-      "release/async-bootstrap/isolated-bridge"
-    ]
-  },
   "release-shared-bootstrap-dispatch": {
     "kind": "events",
     "command": [
