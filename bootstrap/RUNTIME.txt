@@ -137,7 +137,7 @@ This private monomorphic transport calls the dynamic subprocess supervisor in
 this process. It is not runProcess, a shell, or a task-value lookup. The public
 API is the separate mlf-async library's Async.Process module. Primitive numbers
 0..81 retain their assigned numbers. The native runtime guard above covers
-this primitive. The frozen bootstrap bridge uses its own runtime.
+this primitive.
 
 Request fields are NUL-terminated UTF-8 strings, headed by MLF-PROCESS-1 and an
 operation. The complete request is limited to 1 MiB and 4096 fields. Replies

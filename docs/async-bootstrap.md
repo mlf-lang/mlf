@@ -32,8 +32,7 @@ its commands, stdout and stderr in a separate directory. The candidate's
 native fixed point is checked by the self-host campaign.
 
 `scripts/bootstrap-async.sh --verify-seed-only` checks the selected input pair
-and runner without publishing the normal compiler and manager paths. The
-historical bundle-only verifier is `scripts/bootstrap-shared.sh --verify-seed-only`.
+and runner without publishing the normal compiler and manager paths.
 
 ### Historical Linux qualification
 
