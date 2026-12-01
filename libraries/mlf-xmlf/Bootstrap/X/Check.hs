@@ -398,6 +398,10 @@ module Bootstrap.X.Check where {
     Just ((,) width selected) -> if complete width rows then project selected 0 Nothing rows else ordinary;
     Nothing -> ordinary
   };
+  inferWithConstructors :: forall a. DataEnv -> XEnv ->
+    (XName -> Maybe ((,) (Either String a) VariableInstantiation)) ->
+    (String -> Maybe (([] XType) -> Either String XType)) ->
+    XTerm -> Either String XType;
   inferWithConstructors ds env applications constructors term =
     case term of {
       XVarTerm x ->

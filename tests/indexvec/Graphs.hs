@@ -31,6 +31,7 @@ import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.EvidenceBoundary as EvidenceBoundary
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
+import qualified XCheckerDepthChecks
 import qualified DemandSaturationChecks
 import qualified FinalSyntaxChecks
 import qualified ScopedCallChecks
@@ -4688,6 +4689,10 @@ main = do
   projectedBindingChecks
   fragmentFingerprintChecks
   denseGraphPlanChecks
+  forM_ [(0,2048,0),(1,2048,2048),(2,512,512),(3,1024,0)] $ \(shape,depth,wanted) ->
+    case XCheckerDepthChecks.run shape depth of
+      T.Left message -> fail (H.unpack message)
+      T.Right actual -> check "nested xMLF term has the expected type" wanted actual
   forM_ [1,31,512,8192] $ \width -> case DemandSaturationChecks.run width of
     T.Left message -> fail (H.unpack message)
     T.Right count -> check "class-demand fixed-point update count" (width + 17) count
