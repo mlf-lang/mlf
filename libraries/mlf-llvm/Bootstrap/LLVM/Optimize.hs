@@ -2224,6 +2224,27 @@ module Bootstrap.LLVM.Optimize where {
     (,) (XEDouble a) (XEDouble b) -> doubleToBits a == doubleToBits b;
     _ -> X.equalErased left right
   };
+  longDeclarationFunction expression = let {
+    enough remaining term = if remaining <= 0 then True else case term of {
+      XELet _ _ body -> enough (remaining - 1) body;
+      XELetRec rows body -> enough (remaining - L.length rows) body;
+      _ -> False
+    };
+    afterArguments term = case term of {
+      XEAbs _ body -> afterArguments body;
+      _ -> enough 16 term
+    }
+  } in case expression of { XEAbs _ body -> afterArguments body; _ -> False };
+  -- Follow the normal postorder and rewrite of each lambda. The cache only
+  -- records complete RHS results for which the fresh counter did not advance.
+  cachedFunctionBody previous current expression = case expression of {
+    XEAbs name body -> do {
+      (,) normalized cache <- cachedFunctionBody previous current body;
+      result <- rewriteUsedFor True (useAbs name normalized);
+      freshPure ((,) result cache)
+    };
+    _ -> cachedDeclarationPass previous current expression
+  };
   normalizeStableRhs :: IntMap StableRhs -> IntMap StableRhs -> XName -> XErased ->
     Fresh ((,) UseTree (IntMap StableRhs));
   normalizeStableRhs previous current name value = let {
@@ -2238,7 +2259,8 @@ module Bootstrap.LLVM.Optimize where {
       then save normalized (StableRhs value normalized)
       else freshPure ((,) normalized current)
     }
-  } in case IM.lookup identity previous of {
+  } in if longDeclarationFunction value then cachedFunctionBody previous current value
+    else case IM.lookup identity previous of {
     Just entry@(StableRhs input normalized) -> if sameStableInput input value
       then save normalized entry else normalize;
     Nothing -> normalize
@@ -2256,6 +2278,14 @@ module Bootstrap.LLVM.Optimize where {
   cachedDeclarationPass :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     Fresh ((,) UseTree (IntMap StableRhs));
   cachedDeclarationPass previous current expression = case expression of {
+    XEAbs _ _ -> if longDeclarationFunction expression then cachedFunctionBody previous current expression
+      else do { normalized <- passOwnedFor True expression; freshPure ((,) normalized current) };
+    XEApp function argument -> if longDeclarationFunction argument then do {
+      fn <- passOwnedFor True function;
+      (,) arg cache <- cachedFunctionBody previous current argument;
+      result <- rewriteUsedFor True (useApp fn arg);
+      freshPure ((,) result cache)
+    } else do { normalized <- passOwnedFor True expression; freshPure ((,) normalized current) };
     XELet _ _ _ -> do {
       (,) pending cached <- cachedDeclarationSpine previous current expression;
       freshPure ((,) (materializePendingWith True (checkedBody pending)) cached)

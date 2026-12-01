@@ -5,6 +5,7 @@ import Control.Monad (forM_, unless)
 import Control.Exception (ErrorCall, displayException, evaluate, try)
 import qualified Bootstrap.LLVM.StrictFields as Fields
 import Data.List (find, isInfixOf)
+import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Codegen as Codegen
@@ -416,8 +417,69 @@ freeNameChecks = do
       (takeWhile (/= '\n') (displayException e))
     Right _ -> fail "accepted an undefined right operand"
 
+-- A checked pass has already assigned globally unique identities. Exercise
+-- colliding display names, and also compare repeated numeric identities in
+-- nested scopes against the independent, uncached traversal.
+factoryCacheChecks :: IO ()
+factoryCacheChecks = do
+  let refs = foldl T.XEApp (var 901)
+      named (T.XName i hint) = (i, H.unpack hint)
+      children tree = case O.useChildren tree of
+        O.UseLeaf -> ([], [])
+        O.UseAbs n b -> ([n], [b])
+        O.UseApp f a -> ([], [f,a])
+        O.UseLet n v b -> ([n], [v,b])
+        O.UseRec vs b -> (map fst vs, map snd vs ++ [b])
+        O.UseCase x as -> (concatMap (X.patternNames . fst) as, x : map snd as)
+      inventory tree =
+        let (ns,cs) = children tree
+            counts = [(named n, k) | (n,k) <- M.toList (O.useCounts tree)]
+            (vs,bits) = case O.useTerm tree of
+              T.XEDouble d -> ([], [castDoubleToWord64 d])
+              T.XEVar n -> ([n], [])
+              _ -> ([], [])
+        in (map named (ns ++ vs), bits, counts) : concatMap inventory cs
+      volatile = T.XELetRec [(name 71,T.XEAbs (name 72) (var 72))]
+                   (refs (replicate 20 (var 71)))
+      shape width hint bits =
+        let outer = T.XName 51 "outer"
+            inner = T.XName 51 hint
+            payload = T.XEDouble (castWord64ToDouble bits)
+            rhs i = T.XEAbs outer (T.XECase (var 900)
+              [T.XErasedAlternative (T.XConstructorPattern "K" [T.Just inner])
+                 (refs (replicate 40 (T.XEVar inner) ++ [T.XEInt i, payload])),
+               T.XErasedAlternative (T.XDefaultPattern T.Nothing) (T.XEVar outer)])
+            row i b | i == 0 = T.XELet (name i) volatile b
+                    | odd i = T.XELetRec [(name i, rhs i)] b
+                    | otherwise = T.XELet (name i) (rhs i) b
+            body = foldr row (refs (concat [[var i,var i] | i <- [0..width-1]])) [0..width-1]
+        in T.XEAbs (name 800) (T.XEAbs (name 801) body)
+      comparePass prev seed t = do
+        let (expected,end) = O.runFresh (O.passOwnedFor True t) seed
+            ((actualTree,cache),end') = O.runFresh (O.cachedDeclarationPass prev IM.empty t) seed
+        check "factory cache preserves fresh allocation" end end'
+        check "factory cache preserves erased terms" True (O.sameStableInput (O.useTerm expected) (O.useTerm actualTree))
+        check "factory cache preserves names, float bits and use counts" (inventory expected) (inventory actualTree)
+        pure cache
+      atom n = T.XEApp (T.XEConstructor "Box") n
+      wrappers = [id, atom, \f -> T.XELet (name 999) f (atom (var 999))]
+  forM_ [15,16,17] $ \width -> forM_ wrappers $ \wrap -> do
+    let t = shape width
+        go _ [] = pure ()
+        go prev ((seed,h,b):rest) = do
+          cache <- comparePass prev seed (wrap (t h b))
+          check "only a qualifying factory caches its stable declarations" (width >= 16) (IM.member 1 cache)
+          check "a fresh-consuming declaration is never cached" False (IM.member 0 cache)
+          go cache rest
+    go IM.empty [(1000,"inner",0), (2000,"renamed",0x8000000000000000),
+                 (3000,"renamed",0x7ff8000000000001), (4000,"renamed",0x7ff8000000000002),
+                 (5000,"inner",0x7ff8000000000002), (6000,"inner",0x7ff8000000000002)]
+  let ((_,cache),end) = O.runFresh (O.normalizeStableRhs IM.empty IM.empty (name 0) volatile) 7000
+  check "the uncached copy actually consumes identities" True (end > 7000 && IM.null cache)
+
+
 run :: IO ()
-run = freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = factoryCacheChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
