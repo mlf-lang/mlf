@@ -4,6 +4,7 @@ set -euo pipefail
 . "$(dirname -- "$0")/test-events.sh" release-timed-async-bootstrap
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-timed-async-test.XXXXXXXX")
+work=$(cd -- "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 project="$work/project"
 mkdir -p "$project/tools/release" "$project/scripts" "$project/runtime" "$work/bin"
