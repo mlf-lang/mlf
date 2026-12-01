@@ -52,12 +52,20 @@ def check_install(receipt, prefix):
             'installed GHC does not match the verified bindist installation')
 
 
-def authenticate(level, *, transferred=False):
+def authenticate(level, *, transferred=False, compare_install=False):
     sys.path.insert(0, str(ROOT / 'tools/shared'))
     from test_direct import authenticate_build, authenticate_build_products
     verify = authenticate_build_products if transferred else authenticate_build
     p = verify(SHARED / 'receipt.json', SHARED / 'bin')
     require(p['optimization'] == level, 'unexpected producer optimization')
+    if compare_install:
+        from build import package_records
+        ghc = Path(p['ghc']['path'])
+        info = subprocess.check_output([ghc, '--info'])
+        require(hashlib.sha256(info).hexdigest() == p['ghc_info_sha256'], 'consumer GHC settings differ')
+        dump = subprocess.check_output([ghc.with_name('ghc-pkg'), 'dump', '--global', '--no-user-package-db'])
+        require(package_records(dump) == package_records((SHARED / 'packages.txt').read_bytes()),
+                'consumer GHC package database differs')
     inventory = {str(path.relative_to(SHARED)): digest(path)
                  for path in (SHARED / 'objects').rglob('*') if path.is_file()}
     require(inventory and inventory == p['object_inputs'], 'producer object inventory mismatch')
@@ -79,17 +87,6 @@ def pack(kind, level):
     source = payload(kind) if kind == 'prefix' else SHARED
     metadata = identity(kind, level)
     if kind == 'prefix':
-        hit = restore_receipt(kind)
-        if hit.is_file():
-            restored = json.loads(hit.read_text())
-            path = archive_path(kind)
-            value = digest(path)
-            require(value == restored['digest'], 'installed cache archive changed after verification')
-            check_install(json.loads(CLEANUP.read_text()), source)
-            with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
-                print(f'prefix_digest={value}', file=outputs)
-            print(f'Forwarded verified installation: {path.stat().st_size} compressed bytes')
-            return
         original = json.loads(CLEANUP.read_text())
         check_install(original, source)
         metadata['install'] = original
@@ -104,7 +101,7 @@ def pack(kind, level):
             tar.add(header, arcname='snapshot.json', recursive=False)
             for child in sorted(source.rglob('*')):
                 relative = child.relative_to(source)
-                if kind == 'objects' and relative.parts[0] not in ('receipt.json', 'objects'):
+                if kind == 'objects' and relative.parts[0] not in ('receipt.json', 'packages.txt', 'objects'):
                     continue
                 info = tar.gettarinfo(str(child), 'files/' + str(relative))
                 info.pax_headers['mtime'] = str(Decimal(child.lstat().st_mtime_ns).scaleb(-9))
@@ -128,7 +125,7 @@ def pack(kind, level):
     print(f'{kind}: {path.stat().st_size} compressed bytes')
 
 
-def unpack(kind, level, path, expected):
+def unpack(kind, level, path, expected, *, check_installed=False):
     require(isinstance(expected, str) and re.fullmatch(r'[0-9a-f]{64}', expected)
             and digest(path) == expected, 'transport digest mismatch')
     dest = payload(kind)
@@ -188,7 +185,7 @@ def unpack(kind, level, path, expected):
                 CLEANUP.parent.mkdir(exist_ok=True)
                 CLEANUP.write_text(json.dumps(original, indent=2) + '\n')
             if kind == 'shared':
-                authenticate(level, transferred=True)
+                authenticate(level, transferred=not check_installed, compare_install=check_installed)
         except BaseException:
             dest.rename(stage)
             raise
@@ -217,7 +214,9 @@ def module_key():
              *(row['path'] for row in manifest['modules']), *manifest['host_only']}
     content = hashlib.sha256()
     for name in sorted(names):
-        content.update(json.dumps([name, digest(ROOT / name)]).encode() + b'\n')
+        path = ROOT / name
+        require(path == path.resolve(strict=True) and path.is_relative_to(ROOT), 'invalid cache input path')
+        content.update(json.dumps([name, digest(path)]).encode() + b'\n')
     return content.hexdigest()
 
 
@@ -296,9 +295,19 @@ def restore_prior(kind, level):
     marker = Path(pending.name)
     try:
         unpack(kind, level, path, record['digest'])
-        os.replace(marker, hit)
+        try:
+            os.replace(marker, hit)
+        except OSError:
+            shutil.rmtree(payload(kind))  # Only the destination this call just installed.
+            if kind == 'prefix':
+                CLEANUP.unlink(missing_ok=True)
+            raise
     finally:
         marker.unlink(missing_ok=True)
+    try:
+        path.unlink()  # The verified extracted files and authority receipt suffice.
+    except OSError as exc:
+        print(f'Could not remove consumed cache archive: {exc}')
     print(f'Restored {kind} from main run {run_id}/{attempt}, {run["head_sha"]}, {key}')
     return True
 
@@ -308,10 +317,17 @@ def main():
     parser.add_argument('action', choices=['pack', 'unpack', 'restore', 'keys', 'authorize'])
     parser.add_argument('kind', choices=['prefix', 'objects', 'shared'])
     parser.add_argument('level', choices=['0', '2'])
+    parser.add_argument('--check-installed', action='store_true', help='also authenticate the consumer SDK')
     args = parser.parse_args()
     started = time.monotonic()
     if args.action == 'keys':
-        family, source, key = cache_keys(args.kind, args.level)
+        try:
+            family, source, key = cache_keys(args.kind, args.level)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if os.environ['OPERATION'] != 'restore':
+                raise
+            print(f'Cannot select optional {args.kind} cache: {exc}')
+            return  # The normal builder reports missing or invalid sources.
         save = os.environ['OPERATION'] == 'save' and needs_save(args.kind, source)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
             for label, value in [('save', str(save).lower()), ('family', family), ('source', source), ('key', key),
@@ -327,7 +343,8 @@ def main():
     elif args.action == 'pack':
         pack(args.kind, args.level)
     elif args.action == 'unpack':
-        unpack(args.kind, args.level, archive_path(args.kind), os.environ['EXPECTED_SHA256'])
+        unpack(args.kind, args.level, archive_path(args.kind), os.environ['EXPECTED_SHA256'],
+               check_installed=args.check_installed)
     else:
         require(args.kind in ('prefix','objects'), 'shared executables must come from this run')
         try:

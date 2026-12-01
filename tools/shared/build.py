@@ -559,6 +559,11 @@ def audit_inferred_interfaces(log, inputs):
     return result
 
 
+def package_records(dump):
+    # Only the output terminator and whole-record order are incidental.
+    return sorted(dump.rstrip(b'\n').split(b'\n---\n'))
+
+
 def restore_module_objects(cache, receipt, sources, output):
     """Import only byte-verified module pairs from a trusted producer snapshot.
 
@@ -569,12 +574,19 @@ def restore_module_objects(cache, receipt, sources, output):
     if not (cache / 'receipt.json').is_file():
         return {'status': 'miss', 'reason': 'no producer receipt'}
     previous = json.loads((cache / 'receipt.json').read_text())
-    if previous.get('complete') is not True or previous.get('typecheck_only') is not False:
+    if not isinstance(previous, dict) or previous.get('complete') is not True or previous.get('typecheck_only') is not False:
         raise ValueError('incomplete cached producer')
     compatible = ('producer_host', 'optimization', 'flags', 'ghc', 'cc', 'toolchain', 'ghc_settings',
                   'ghc_info_sha256', 'package_database_sha256', 'installed_dependencies', 'build_driver',
                   'configuration_inputs', 'prepared_verification', 'primitive_abi')
     for field in compatible:
+        if field == 'package_database_sha256' and previous[field] != receipt[field]:
+            # ghc-pkg can enumerate identical package records in a different
+            # order after two independent installations of the pinned bindist.
+            old_dump, current_dump = cache / 'packages.txt', output / 'packages.txt'
+            if (sha(old_dump) == previous[field] and sha(current_dump) == receipt[field]
+                    and package_records(old_dump.read_bytes()) == package_records(current_dump.read_bytes())):
+                continue
         if previous[field] != receipt[field]:
             return {'status': 'miss', 'reason': 'changed ' + field}
     prior = {**previous['resolved_modules'], **previous['resolved_host_modules']}

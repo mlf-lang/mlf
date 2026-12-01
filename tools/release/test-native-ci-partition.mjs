@@ -124,18 +124,24 @@ function verifyPartition(value) {
   ]) {
     const owner=level==='2'?entry:upstream;
     assert.ok(owner.steps.indexOf(installed)<owner.steps.indexOf(built));
-    const options={env:{RUNNER_TEMP:'/tmp/cache'},commands:['python3']};
-    const calls=argvCalls(built,{},options);
-    assert.deepEqual(calls,[{argv:['python3','tools/shared/build.py','--bootstrap-only','--optimization',level,
-      '--build-dir','.mlf-build/shared-ghc','--object-cache','/tmp/cache/prior-objects']}]);
-    requireFailurePropagation(built.run,options,calls);
+    const restore=owner.steps.find(step=>step.with?.kind==='objects' && step.with?.operation==='restore');
+    assert.ok(restore && owner.steps.indexOf(restore)<owner.steps.indexOf(built));
+    for(const hit of ['true','false','']) {
+      const actual=render(built.env.VERIFIED_OBJECTS,{steps:{[restore.id]:{outputs:{hit}}}});
+      const options={env:{RUNNER_TEMP:'/tmp/cache',VERIFIED_OBJECTS:actual},commands:['python3']};
+      const calls=argvCalls(built,{},options);
+      const args=['python3','tools/shared/build.py','--bootstrap-only','--optimization',level,
+        '--build-dir','.mlf-build/shared-ghc'];
+      assert.deepEqual(calls,[{argv:hit==='true'?[...args,'--object-cache','/tmp/cache/prior-objects']:args}]);
+      requireFailurePropagation(built.run,options,calls);
+    }
   }
   assert.ok(entry.steps.indexOf(compile)<entry.steps.indexOf(regeneration));
   assert.ok(entry.steps.indexOf(receive)<entry.steps.indexOf(producer));
   assert.ok(entry.steps.indexOf(producer)<entry.steps.indexOf(command(value,'tools/performance/crate-query-graph/verify.py')));
   for (const leg of legs) {
     assert.equal(selected(compile,{matrix:leg}),leg.optimization==='2');
-    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2');
+    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2' || leg.suite==='routine');
     assert.equal(selected(receive,{matrix:leg}),leg.optimization==='0');
     assert.equal(selected(producer,{matrix:leg}),true);
     const calls=argvCalls(producer,{matrix:leg},{commands:['jq']});
@@ -480,17 +486,16 @@ function verifySharing(value) {
   const interpolate=(value,ctx)=>render(value.replace(/[.]([a-z]+-[a-z0-9-]+)/g,"['$1']"),ctx);
   const example={};
   const pack=commandStep(upstream,'pack shared 0');
-  assert.ok(argvCalls(pack,{},{commands:['cp','python3']}).some(call=>call.argv.join(' ')==='python3 -B tools/release/ghc-snapshot.py pack prefix 0'));
-  example[pack.id]={outputs:{prefix_digest:'prefix-hash',shared_digest:'shared-hash'}};
-  for (const kind of ['prefix','shared']) {
-    const uploads=upstream.steps.filter(step=>step.uses?.startsWith('actions/upload-artifact@') &&
-      paths(step).includes('${{ runner.temp }}/'+kind+'.tar.gz'));
-    assert.equal(uploads.length,1);
-    const upload=uploads[0];
-    assert.equal(upload.with['if-no-files-found'],'error');
-    assert.ok(!upload.if && !upload['continue-on-error']);
-    example[upload.id]={outputs:{'artifact-id':kind+'-id'}};
-  }
+  const commands=argvCalls(pack,{},{commands:['cp','python3']}).map(call=>call.argv);
+  assert.deepEqual(commands.filter(argv=>argv[0]==='python3'),[['python3','-B','tools/release/ghc-snapshot.py','pack','shared','0']]);
+  assert.ok(!upstream.steps.some(step=>step.with?.kind==='prefix' && step.with?.operation==='save'));
+  example[pack.id]={outputs:{shared_digest:'shared-hash'}};
+  const upload=upstream.steps.filter(step=>step.uses?.startsWith('actions/upload-artifact@') && !step.if);
+  assert.equal(upload.length,1);
+  assert.deepEqual(paths(upload[0]),['${{ runner.temp }}/shared.tar.gz']);
+  assert.equal(upload[0].with['if-no-files-found'],'error');
+  assert.ok(!upload[0]['continue-on-error']);
+  example[upload[0].id]={outputs:{'artifact-id':'shared-id'}};
   const resolve=(fields,ctx)=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,interpolate(v,ctx)]));
   const outputs=resolve(upstream.outputs,{steps:example});
   const env=resolve(entry.env,{needs:{'ghc-o0':{outputs}}});
@@ -501,20 +506,19 @@ function verifySharing(value) {
     assert.equal(resolve(receive.with,{env,matrix:leg}).install,leg.suite==='routine'?'true':'false');
   }
   const action=composite('shared-ghc-receive');
-  const downloads=action.steps.filter(step=>step.uses?.startsWith('actions/download-artifact@'));
-  assert.equal(downloads.length,2);
-  for (const kind of ['prefix','shared']) {
-    const downloadsForKind=downloads.filter(step=>interpolate(step.with['artifact-ids'],{inputs})===kind+'-id');
-    assert.equal(downloadsForKind.length,1);
-    const download=downloadsForKind[0];
-    assert.ok(!download['continue-on-error'] && !download.with['run-id']);
-    const unpack=commandStep(action,'unpack '+kind+' 0');
-    assert.equal(interpolate(unpack.env.EXPECTED_SHA256,{inputs}),kind+'-hash');
-    assert.ok(action.steps.indexOf(download)<action.steps.indexOf(unpack));
-    assert.ok(!unpack['continue-on-error']);
-    for(const install of ['true','false']) for(const step of [download,unpack]) {
-      assert.equal(selected(step,{inputs:{install}}),kind==='shared' || install==='true');
-    }
+  const download=actionStep(action,'actions/download-artifact');
+  assert.equal(interpolate(download.with['artifact-ids'],{inputs}),'shared-id');
+  assert.ok(!download.if && !download['continue-on-error'] && !download.with['run-id']);
+  const unpack=commandStep(action,'unpack shared 0');
+  assert.equal(interpolate(unpack.env.EXPECTED_SHA256,{inputs}),'shared-hash');
+  assert.ok(action.steps.indexOf(download)<action.steps.indexOf(unpack));
+  assert.ok(!unpack.if && !unpack['continue-on-error']);
+  for(const install of ['true','false']) {
+    const options={commands:['python3','cp','rm'],env:{LIVE_SDK:install,RUNNER_TEMP:'/tmp/cache'}};
+    const calls=argvCalls(unpack,{},options);
+    const argv=['python3','-B','tools/release/ghc-snapshot.py','unpack','shared','0'];
+    assert.deepEqual(calls[0].argv,install==='true'?[...argv,'--check-installed']:argv);
+    requireFailurePropagation(unpack.run,options,calls);
   }
   const cache=composite('shared-ghc-cache');
   const restored=actionStep(cache,'actions/cache/restore'),saved=actionStep(cache,'actions/cache/save');
@@ -607,7 +611,7 @@ const cases=[
   // validator already injects failures into the real commands it records.
   ['mutation/wrong-producer-artifact',()=>mutate(workflow,value=>{
     const receive=actionStep(native(value),'./.github/actions/shared-ghc-receive');
-    receive.with['shared-id']=receive.with['prefix-id'];
+    receive.with['shared-id']=receive.with['shared-digest'];
   },verifySharing)],
   ['mutation/optimizer-needs-o0',()=>mutate(workflow,value=>job(value,'optimizer').needs='ghc-o0')],
   ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.splice(5,1))],
