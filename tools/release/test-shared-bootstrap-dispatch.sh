@@ -6,17 +6,20 @@ root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-shared-launch.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 project="$work/project with spaces"
-mkdir -p "$project/scripts" "$work/bin"
+mkdir -p "$project/scripts" "$project/tools/shared" "$work/bin"
 cp "$root/scripts/bootstrap-async.sh" "$root/scripts/bootstrap-package.sh" "$project/scripts/"
 printf '{}\n' > "$project/shared-sources.json"
-cat > "$project/scripts/bootstrap-shared.sh" <<'BRIDGE'
-#!/bin/sh
-set -eu
-test "$MLF_COMPILER" = "$TEST_COMPILER"
-test "$MLF_PACKAGE_MANAGER" = "$TEST_MANAGER"
-printf '%s\n' "$MLF_ASYNC_BOOTSTRAP_DIR" "$*" > "$TEST_DISPATCH"
-printf '%s/stage2\n' "$MLF_ASYNC_BOOTSTRAP_DIR"
-BRIDGE
+cat > "$project/tools/shared/prepare_current_async.py" <<'CURRENT'
+import os
+from pathlib import Path
+import sys
+
+assert os.environ['MLF_COMPILER'] == os.environ['TEST_COMPILER']
+assert os.environ['MLF_PACKAGE_MANAGER'] == os.environ['TEST_MANAGER']
+assert sys.argv[1] == '--output'
+Path(os.environ['TEST_DISPATCH']).write_text(sys.argv[2] + '\n' + ' '.join(sys.argv[3:]) + '\n')
+print(Path(sys.argv[2]) / 'stage2')
+CURRENT
 cat > "$work/compiler" <<'COMPILER'
 #!/bin/sh
 set -eu
@@ -47,18 +50,55 @@ export MLF_COMPILER="$TEST_COMPILER" MLF_PACKAGE_MANAGER="$TEST_MANAGER"
 export PATH="$work/bin:$PATH"
 unset MLF_ASYNC_BOOTSTRAP_DIR MLF_SHARED_BOOTSTRAP_DIR
 release_begin "release/shared-bootstrap-dispatch/shared-dispatch"
-"$project/scripts/bootstrap-async.sh" argument > "$work/default.out"
+"$project/scripts/bootstrap-async.sh" --verify-seed-only > "$work/default.out"
 test "$(head -1 "$TEST_DISPATCH")" = "$project/.mlf-build/async-bootstrap"
-test "$(tail -1 "$TEST_DISPATCH")" = argument
+test "$(tail -1 "$TEST_DISPATCH")" = --verify-seed-only
 MLF_ASYNC_BOOTSTRAP_DIR="$work/custom" "$project/scripts/bootstrap-async.sh" > "$work/custom.out"
 test "$(cat "$work/custom.out")" = "$work/custom/stage2"
 echo 'PASS shared bootstrap dispatch preserves directory and arguments'
+release_pass
+release_begin "release/shared-bootstrap-dispatch/current-async-capabilities"
+mkdir -p "$work/current/bin"
+cat > "$work/current/bin/emlf" <<'TOOL'
+#!/bin/sh
+case "$1" in
+  --implementation-identity) echo 'MLF/shared-haskell-v1 native-MLF' ;;
+  --run)
+    case "$3" in
+      *processSupervisor*) echo 1 ;;
+      *asyncResolveCompletion*) echo "${TEST_COMPLETION:-41}" ;;
+      *) exit 99 ;;
+    esac ;;
+  *) exit 99 ;;
+esac
+TOOL
+cp "$work/current/bin/emlf" "$work/current/bin/mlfpkg"
+printf '#!/bin/sh\ntest "$1" = --protocol-version && echo 1\n' > "$work/current/bin/mlf-build-runner"
+chmod +x "$work/current/bin/"*
+(
+  unset MLF_BUILD_RUNNER
+  export MLF_COMPILER="$work/current/bin/emlf" MLF_PACKAGE_MANAGER="$work/current/bin/mlfpkg"
+  export MLF_ASYNC_BOOTSTRAP_DIR="$work/async"
+  "$root/scripts/bootstrap-async.sh"
+  jq -e '.complete and .route == "explicit-native" and .process_capability == 1 and
+    .typed_completion_capability == 41 and .runner_protocol == 1' "$work/async/bootstrap.json" >/dev/null
+  test "$(cat "$work/async/compiler.path")" = "$work/async/stage2"
+  cmp "$MLF_COMPILER" "$work/async/stage2"
+  cmp "$MLF_PACKAGE_MANAGER" "$(cat "$work/async/manager.path")"
+  shasum -a 256 -c "$work/async/compilers.sha256" "$work/async/manager.sha256" >/dev/null
+  if TEST_COMPLETION=0 "$root/scripts/bootstrap-async.sh" > "$work/bad.log" 2>&1; then exit 1; fi
+  jq -e '.complete == false' "$work/async/bootstrap.json" >/dev/null
+  test ! -e "$work/async/stage2" && test ! -e "$work/async/manager.path"
+  "$root/scripts/bootstrap-async.sh" --verify-seed-only
+  jq -e '.complete == false and .phase == "seed-verified-only"' "$work/async/bootstrap.json" >/dev/null
+  test ! -e "$work/async/compiler.path"
+)
 release_pass
 release_begin "release/shared-bootstrap-dispatch/released-seed"
 status=0
 MLF_PACKAGE_BOOTSTRAP_DIR="$work/rejected" "$project/scripts/bootstrap-package.sh" > "$work/rejected.out" 2> "$work/rejected.err" || status=$?
 test "$status" -eq 2
-grep -F 'scripts/bootstrap-shared.sh' "$work/rejected.err" >/dev/null
+grep -F 'tools/shared/build_native_seed.py' "$work/rejected.err" >/dev/null
 test ! -e "$TEST_EMISSION"
 echo 'PASS shared package bootstrap rejects a released seed before emission'
 release_pass

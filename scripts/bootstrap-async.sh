@@ -5,13 +5,12 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
-# Shared sources require the frozen native bridge before either seed tool can
-# read them. Keep the legacy branch below for immutable old checkouts and mocks.
+# The shared checkout uses the current producer. The remaining branch is the
+# original non-shared bootstrap used by historical snapshots.
 if [ -f "$root/shared-sources.json" ]; then
-  export MLF_COMPILER=${MLF_COMPILER:-emlf}
-  export MLF_PACKAGE_MANAGER=${MLF_PACKAGE_MANAGER:-mlfpkg}
-  export MLF_ASYNC_BOOTSTRAP_DIR=${MLF_ASYNC_BOOTSTRAP_DIR:-"$root/.mlf-build/async-bootstrap"}
-  exec "$root/scripts/bootstrap-shared.sh" "$@"
+  case "$(uname -s)" in Linux) ulimit -s unlimited ;; esac
+  exec python3 -B "$root/tools/shared/prepare_current_async.py" \
+    --output "${MLF_SHARED_BOOTSTRAP_DIR:-${MLF_ASYNC_BOOTSTRAP_DIR:-"$root/.mlf-build/async-bootstrap"}}" "$@"
 fi
 build=${MLF_ASYNC_BOOTSTRAP_DIR:-"$root/.mlf-build/async-bootstrap"}
 mkdir -p "$build"

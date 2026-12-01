@@ -4,7 +4,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 manager=${MLF_PACKAGE_MANAGER:-"$root/.mlf-build/package-manager/mlfpkg"}
 if [ ! -x "$manager" ]; then
-  printf '%s\n' 'Build the native MLF package manager first: MLF_COMPILER=/path/to/emlf scripts/bootstrap-package.sh' >&2
+  printf '%s\n' 'Build current tools with python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1 and set MLF_PACKAGE_MANAGER to its bin/mlfpkg and MLF_COMPILER to its bin/emlf.' >&2
   exit 1
 fi
 exec "$manager" "$@"

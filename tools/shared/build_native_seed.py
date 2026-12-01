@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,7 +17,32 @@ NATIVE = 'MLF/shared-haskell-v1 native-MLF'
 TOOLS = ('emlf', 'mlfpkg')
 
 
-def build(output, hosted_only, ghc_build):
+def authenticate_hosted(receipt, binaries):
+    # A sibling worktree may have produced the same shared sources. Authenticate
+    # it at its recorded paths first, then compare each build input to this checkout.
+    origin = Path(json.loads(receipt.read_text())['build_driver']['path']).parents[2]
+    if origin == ROOT:
+        return authenticate_build(receipt, binaries, ROOT)
+    # The verifier validates its own *recorded path* as well as its bytes.
+    # Run the byte-identical verifier there, checking all loaded Python sources
+    # against this checkout before opening the other worktree's verifier.
+    names = ['test_direct.py', 'verify_builtin_prelude.py', 'builtin_prelude_identity.py',
+             'verify_prepared_libraries.py', 'native_install.py']
+    for name in names:
+        expected = identified(ROOT / 'tools/shared' / name)
+        verify_file({'path': str(origin / 'tools/shared' / name), 'sha256': expected['sha256']})
+    auth = runpy.run_path(str(origin / 'tools/shared/test_direct.py'))
+    producer = auth['authenticate_build'](receipt, binaries, origin)
+    inputs = [producer['build_driver'], producer['prepared_verification_helper']]
+    for group in ('shared_inputs', 'host_inputs', 'configuration_inputs', 'builtin_verification_helpers'):
+        inputs.extend(producer[group].values())
+    for item in inputs:
+        path = ROOT / Path(item['path']).relative_to(origin)
+        verify_file({'path': str(path), 'sha256': item['sha256']})
+    return producer
+
+
+def build(output, product, ghc_build):
     output.mkdir(parents=True, exist_ok=False)
     hosted = ghc_build.resolve(strict=True) if ghc_build else output / 'stage0'
     host_bin = hosted / 'bin'
@@ -26,7 +52,9 @@ def build(output, hosted_only, ghc_build):
     if clang is None:
         raise ValueError('Clang is required to build the native seed')
     clang = Path(clang).resolve(strict=True)
-    receipt = {'format': 1, 'complete': False, 'route': 'direct-GHC' if hosted_only else 'ghc-to-native',
+    targets = ('emlf',) if product == 'native-compiler' else TOOLS
+    routes = {'hosted': 'direct-GHC', 'native-tools': 'ghc-to-native', 'native-compiler': 'ghc-to-native-compiler'}
+    receipt = {'format': 1, 'complete': False, 'route': routes[product],
                'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
                'commands': [], 'inputs': [identified(clang), identified(__file__),
                identified(ROOT / 'runtime/mlf_build_runner.c')]}
@@ -51,7 +79,7 @@ def build(output, hosted_only, ghc_build):
 
     if not ghc_build:
         run([sys.executable, '-B', ROOT / 'tools/shared/build.py', '--bootstrap-only', '--build-dir', hosted])
-    producer = authenticate_build(hosted / 'receipt.json', host_bin)
+    producer = authenticate_hosted(hosted / 'receipt.json', host_bin)
     receipt['stage0'] = {'identity': GHC, 'receipt': identified(hosted / 'receipt.json'),
                          'tools': {name: producer['outputs'][name] for name in TOOLS}}
     for name in TOOLS:
@@ -67,14 +95,14 @@ def build(output, hosted_only, ghc_build):
     receipt['stage0']['runner_protocol'] = 1
     receipt['stage0']['runner'] = runner
     receipt['stage0']['tools']['compiler-tests'] = producer['outputs']['compiler-tests']
-    if hosted_only:
+    if product == 'hosted':
         receipt['complete'] = True
         save()
         return
     run([host_bin / 'mlfpkg', '--manifest', ROOT / 'mlf-package.json', '--compiler', host_bin / 'emlf',
          '--runtime', ROOT / 'runtime/mlf_runtime.c', '--clang', clang, '--locked', '--jobs', '1',
          '--timeout', '21600', '--cache-dir', cache, '--build-dir', output, 'build',
-         '--target', 'emlf', '--target', 'mlfpkg'], env={**os.environ, 'MLF_BUILD_RUNNER': str(helper)})
+         *[arg for name in targets for arg in ('--target', name)]], env={**os.environ, 'MLF_BUILD_RUNNER': str(helper)})
 
     report_path = output / 'build-report.json'
     report = json.loads(report_path.read_text())
@@ -89,8 +117,8 @@ def build(output, hosted_only, ghc_build):
             or not report['scheduler'] or any(s['helper'] != runner for s in report['scheduler'])):
         raise ValueError('native publication has a different producer')
     publications = report['pending-publications']
-    if sorted(p['name'] for p in publications) != sorted(TOOLS):
-        raise ValueError('expected exactly two native publications')
+    if sorted(p['name'] for p in publications) != sorted(targets):
+        raise ValueError('unexpected native publication inventory')
     outputs = {}
     for p in publications:
         name = p['name']
@@ -109,17 +137,20 @@ def build(output, hosted_only, ghc_build):
         if outputs[name]['sha256'] != p['files']['program']:
             raise ValueError('published bytes differ: ' + name)
         run([destination, '--implementation-identity'], NATIVE)
-    published_runner = identified(native_bin / 'mlf-build-runner')
-    if published_runner['sha256'] != runner['sha256']:
-        raise ValueError('published scheduler differs from the selected helper')
-    run([native_bin / 'mlf-build-runner', '--protocol-version'], '1')
-    authenticate_build(hosted / 'receipt.json', host_bin)
+    native = {'identity': NATIVE, 'tools': outputs, 'report': identified(report_path)}
+    if 'mlfpkg' in targets:
+        published_runner = identified(native_bin / 'mlf-build-runner')
+        if published_runner['sha256'] != runner['sha256']:
+            raise ValueError('published scheduler differs from the selected helper')
+        run([native_bin / 'mlf-build-runner', '--protocol-version'], '1')
+        native.update(runner=published_runner, runner_protocol=1)
+    authenticate_hosted(hosted / 'receipt.json', host_bin)
     for item in [runner, *receipt['inputs'], receipt['stage0']['receipt'], *receipt['stage0']['tools'].values()]:
         verify_file(item)
-    receipt['stage1'] = {'identity': NATIVE, 'tools': outputs, 'runner': published_runner, 'runner_protocol': 1,
-                         'report': identified(report_path)}
+    receipt['stage1'] = native
     (output / 'compiler.path').write_text(str(native_bin / 'emlf') + '\n')
-    (output / 'manager.path').write_text(str(native_bin / 'mlfpkg') + '\n')
+    if 'mlfpkg' in targets:
+        (output / 'manager.path').write_text(str(native_bin / 'mlfpkg') + '\n')
     receipt['complete'] = True
     save()
 
@@ -127,8 +158,13 @@ def build(output, hosted_only, ghc_build):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='fresh private directory for both stages')
-    parser.add_argument('--hosted-only', action='store_true', help='prepare the authenticated tools for semantic smoke')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--hosted-only', action='store_const', dest='product', const='hosted',
+                       help='prepare the authenticated tools for semantic smoke')
+    modes.add_argument('--native-compiler-only', action='store_const', dest='product', const='native-compiler',
+                       help='build the exact native compiler variant for checked-package export')
+    parser.set_defaults(product='native-tools')
     parser.add_argument('--ghc-build-dir', type=Path, default=os.environ.get('MLF_GHC_BUILD_DIR'),
                         help='reuse a direct GHC build authenticated against this checkout')
     args = parser.parse_args()
-    build(args.output.resolve(), args.hosted_only, args.ghc_build_dir)
+    build(args.output.resolve(), args.product, args.ghc_build_dir)

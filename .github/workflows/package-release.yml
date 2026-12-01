@@ -48,14 +48,17 @@ jobs:
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
       - uses: ./.github/actions/macos-stage0-ghc
-      - name: Bootstrap the matching native compiler and package manager
+      - name: Build the native checked-package compiler with the current hosted manager
         run: |
-          tools/release/bootstrap-manager.sh .mlf-build/package-manager-bootstrap
-          export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/package-manager-bootstrap/bin/mlfpkg"
-          export MLF_COMPILER
-          MLF_COMPILER=$(cat .mlf-build/package-manager-bootstrap/compiler.path)
-          echo "MLF_COMPILER=$MLF_COMPILER" >> "$GITHUB_ENV"
-          echo "MLF_PACKAGE_MANAGER=$MLF_PACKAGE_MANAGER" >> "$GITHUB_ENV"
+          python3 -B tools/shared/build_native_seed.py --native-compiler-only .mlf-build/package-manager-bootstrap
+          receipt=.mlf-build/package-manager-bootstrap/bootstrap.json
+          jq -e '.complete == true and .route == "ghc-to-native-compiler"' "$receipt" >/dev/null
+          # Checked variants bind the native compiler digest. The hosted manager
+          # and its recorded scheduler can perform lock, test and pack directly.
+          printf 'MLF_COMPILER=%s\nMLF_PACKAGE_MANAGER=%s\nMLF_BUILD_RUNNER=%s\n' \
+            "$(jq -er '.stage1.tools.emlf.path' "$receipt")" \
+            "$(jq -er '.stage0.tools.mlfpkg.path' "$receipt")" \
+            "$(jq -er '.stage0.runner.path' "$receipt")" >> "$GITHUB_ENV"
       - name: Export and pack checked library
         env:
           PACKAGE_MANIFEST: ${{ inputs.manifest }}
