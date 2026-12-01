@@ -1,8 +1,5 @@
 # Native MLF compiler tests
 
-For suite migration, CI deduplication and timing comparisons, follow the
-[test migration roadmap](../docs/test-migration-roadmap.md).
-
 Historical source and release certification has been retired from current
 qualification. See [retirement and archival reproduction](../docs/testing-history-retirement.md)
 for the preserved behavior checks and the Git snapshot of the old audits.
@@ -56,8 +53,8 @@ and report paths, and fingerprints the manager and runner separately.
 The shared source tree supplies both the GHC-hosted compiler and the native
 self-built compiler. Python dispatches specialized producers through the
 [external test catalog](external-suites.json). C fixtures live in `tests/native/`.
-The [Phase 1 handoff](../docs/test-migration-phase-1/README.md) records the
-coverage mappings and comparison commands.
+See [comparing suite migrations](#comparing-suite-migrations) for the evidence
+needed when changing a campaign or sharing its setup.
 
 The reusable [`mlf-test` library](../testing/README.md) provides `Test.Case`,
 `Test.Assert` and `Test.Runner`. `int-set-unions` is the first focused runner
@@ -655,3 +652,60 @@ access the network themselves. Actionlint continues to check the complete Action
 schema; behavioral controls check routing, command arguments, failure handling
 and retained evidence. Display names, YAML key order and scalar presentation are
 not assertions.
+
+## Comparing suite migrations
+
+The framework cutover used baseline `720dd649627fbf8b19c7447493a4fdf6fd05eb39`.
+Its Phase 1 handoff recorded implementation and static inspection. To close
+a comparison, retain the baseline and candidate revisions, exact commands,
+producer, platform, flags, selection and cache state for each affected suite.
+Use separate build directories. The [archive index](../docs/testing-history-retirement.md#reconciliation-and-migration-records)
+links the original mapping and commands for all 15 areas.
+
+From the checkout root, list the current external suites with
+`python3 -B tools/testing/run.py --list`. Use
+`python3 -B tools/testing/run.py SUITE --report REPORT -- [producer arguments]`
+to retain the results of a run. The root package targets and their contracts
+are listed above. The old `benchmark-predecessor-main` and
+`benchmark-predecessor-declid` commands belong to the historical comparisons.
+Current benchmark input checks run with
+`python3 -B tools/testing/run.py benchmark-migration-contract`.
+
+| Area | What to compare on the two revisions |
+| --- | --- |
+| TupleList | Ordered IDs, grouped arities, exact selection, shared type/runtime compilation and the interpreter/LLVM fixture. |
+| Core | Each partition and the full union, aliases and generated-loop multiplicities, continuation after failure and partial evidence after interruption. |
+| Figure 12 | Paper labels, shared expressions, independent type or rejection, and the row identified by a wrong expectation. |
+| Parity corpus | All prescribed inputs and runtime rows, independently checked targets and both backend results. Exercise a missing row and an interrupted batch. |
+| Backends | Each fixture and backend coordinate, exit status, IO events, remaining input and diagnostics. Keep both results when only one backend fails. |
+| Port | Every fixture's reference output and checked target. Change a producer input to verify invalidation and count cold and warm preparations and links. |
+| Regex and libraries | Regex outputs and rejections, int-set inputs, full and exact selection, and a deliberately failing expectation. |
+| Framework and process | Assertion failure, crash, timeout, stale or missing reports, cleanup failure and real descendant joins. |
+| Harness | Family membership, selected and full scope, invalid evidence, fixture construction and helper starts. |
+| Package integration and distribution | Resolver errors, cold and warm cache transitions, concurrent writers and damaged releases in independent roots. |
+| Self-host and bootstrap | Fresh stages on supported seed routes, producer and artifact identities, fixed points and rejection of a mismatched stage. |
+| Direct language and smoke | Actual profile selection, source rejection, malformed target, host-specific failure and time to first failure. |
+| Native runtime and async | Required platforms, traces, signals, cancellation, interruption and cleanup in real processes. |
+| Tooling, platform and release | Actual platform rehearsals, failed command status, missing output, truncated reports, installation and relocation. |
+| Benchmarks and performance gates | Original workloads, raw samples, optimization flags and thresholds. Exercise incorrect output and a failing threshold. |
+
+Compare discovery with the IDs actually executed. Preserve the independent
+oracle, expected bytes and failure phase, fixture provenance, and ordered steps
+for stateful cases. When replacing a source-shape assertion, exercise both a
+behavior-preserving edit and a defect that the replacement must detect. Retain
+raw reports, partial results and cleanup outcomes. Mark missing platform runs
+or outstanding comparisons explicitly.
+
+For timing comparisons, hold inputs, toolchain, parallelism and cache policy
+constant. Separate cold and warm runs, setup and execution, compilation counts
+and process launches. Repeat noisy samples and report their spread. Record
+total runner-minutes separately from elapsed time to the last required check.
+Use the [application benchmark contract](../tools/bench/MIGRATION-VALIDATION.md)
+and [compiler-shapes guide](../tools/performance/compiler-shapes/README.md)
+for their respective workloads.
+
+Use the [CI profiles](../docs/ci.md) for routine GHC O0 semantics and focused
+O2 controls. Native self-host, platform and release claims require their own
+execution receipts. The [release comparison checklist](../docs/test-migration-phase-1/release-tooling.md),
+[release procedures](../docs/releases.md) and [contributor checks](../CONTRIBUTING.md)
+give the current entry points.
