@@ -24,6 +24,10 @@ def source_inventory():
                    for path in sorted(paths))
 
 
+def runtime_inventory(directory):
+    return {path.name: identified(path) for path in sorted(directory.glob('*.[ch]'))}
+
+
 def prepare(output, verify_only):
     output.mkdir(parents=True, exist_ok=True)
     with (output / '.async-bootstrap.lock').open('a') as lock:
@@ -105,6 +109,18 @@ def prepare(output, verify_only):
             return
         probe('compiler-identity', [compiler, '--implementation-identity'], NATIVE)
         probe('manager-identity', [manager, '--implementation-identity'], NATIVE)
+        # The GHC build links the checkout's runtime explicitly. An external
+        # native compiler can have its own SDK runtime beside the executable.
+        runtime_dir = ROOT / 'runtime'
+        if identity == NATIVE:
+            runtime = Path(probe('input-runtime', [compiler, '--llvm-runtime']))
+            if not runtime.is_absolute() or runtime.name != 'mlf_runtime.c':
+                raise ValueError(f'unexpected compiler runtime path: {runtime}')
+            runtime_dir = runtime.parent
+        runtime_inputs = runtime_inventory(runtime_dir)
+        proof['runtime_inputs'] = runtime_inputs
+        if not {'mlf_runtime.c', 'mlf_runtime.h'} <= runtime_inputs.keys():
+            raise ValueError(f'missing native runtime in {runtime_dir}')
         probe('process', [compiler, '--run', '--expr', PROCESS], '1')
         probe('completion', [compiler, '--run', '--expr', COMPLETION], '41')
         for item in tools.values():
@@ -118,6 +134,18 @@ def prepare(output, verify_only):
             shutil.copy2(item['path'], destination)
             if identified(destination)['sha256'] != item['sha256']:
                 raise ValueError('tool changed while copying: ' + name)
+        published_runtime = run / 'runtime'
+        published_runtime.mkdir()
+        for name, item in runtime_inputs.items():
+            shutil.copyfile(item['path'], published_runtime / name)
+        probe('published-runtime', [binary_dir / 'emlf', '--llvm-runtime'],
+              str(published_runtime / 'mlf_runtime.c'))
+        delivered = runtime_inventory(published_runtime)
+        if ({k: v['sha256'] for k, v in delivered.items()} !=
+                {k: v['sha256'] for k, v in runtime_inputs.items()}):
+            raise ValueError('published runtime differs from its source')
+        if runtime_inventory(runtime_dir) != runtime_inputs:
+            raise ValueError('runtime inputs changed during bootstrap')
         # The checkout digest identifies the sources against which these tools
         # were probed. An explicit native pair retains its caller's provenance.
         if source_inventory() != inputs:
@@ -134,7 +162,8 @@ def prepare(output, verify_only):
                                    f"{tools['runner']['sha256']}  {binary_dir / 'mlf-build-runner'}"}
         for name, value in files.items():
             (output / name).write_text(value + '\n')
-        proof.update(complete=True, identity=NATIVE, process_capability=1, typed_completion_capability=41,
+        proof.update(complete=True, identity=NATIVE, runtime=delivered,
+                     process_capability=1, typed_completion_capability=41,
                      runner_protocol=1, fixed_point_qualified=False,
                      published={name: identified(output / name) for name in files})
         save()

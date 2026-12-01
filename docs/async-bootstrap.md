@@ -27,8 +27,12 @@ receipt. An explicitly qualified native pair is checked and used directly.
 Both native tools must report `MLF/shared-haskell-v1 native-MLF`. The compiler
 queries the supervisor protocol (1) and resolves and reads a typed completion
 (41). A successful run publishes `stage2`, the tool paths, both capability
-files, source and tool hashes, and an adjacent scheduler. Each attempt keeps
-its commands, stdout and stderr in a separate directory. The candidate's
+files, source and tool hashes, and an adjacent scheduler. Each run places the
+runtime C sources and headers in `runtime/` beside `bin/`, so the compiler
+can find them from other working directories. A GHC build uses the checkout's
+runtime. An explicit native compiler supplies the runtime it locates through
+`--llvm-runtime`. Each attempt records the source and delivered hashes in
+`bootstrap.json` and keeps its commands, stdout and stderr. The candidate's
 native fixed point is checked by the self-host campaign.
 
 `scripts/bootstrap-async.sh --verify-seed-only` checks the selected input pair
