@@ -267,7 +267,9 @@ module Bootstrap.Lexer where {
     number next = if sharedIdentifierFirst next || next == 46 then CheckedSharedToken else PlainSharedToken;
     validate todo = case todo of {
       NoSharedChecks -> Right ();
-      SharedTokenCheck token following rest -> do { validateSharedAt file token following; validate rest }
+      SharedTokenCheck token following rest -> case validateSharedAt file token following of {
+        Left err -> Left err; Right _ -> validate rest
+      }
     };
     -- Reverse the scanner's history once. Each deferred check sees its real
     -- following tokens, and validation still visits them in source order.
@@ -1000,7 +1002,9 @@ module Bootstrap.Lexer where {
   validateSharedTokens :: String -> [] Token -> Either String ();
   validateSharedTokens file tokens = case tokens of {
     [] -> Right ();
-    (:) token rest -> do { validateSharedAt file token rest; validateSharedTokens file rest }
+    (:) token rest -> case validateSharedAt file token rest of {
+      Left err -> Left err; Right _ -> validateSharedTokens file rest
+    }
   };
   validateSharedAt file token rest = do {
     let {
