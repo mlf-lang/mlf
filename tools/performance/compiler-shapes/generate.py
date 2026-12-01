@@ -435,6 +435,26 @@ use saved = case saved of {{
 }};
 '''
         expression = 'use (save (fields (andInt x 1) x))'
+    elif family == 'medium_thunk_captures':
+        declarations = '''data Row = Row Int Int Int;
+data Rows = End | More Row Rows;
+sumRows selector rows = case rows of {
+  End -> 0;
+  More row rest -> case row of {
+    Row five six seven -> addInt (if ltInt selector 0 then five else
+      if eqInt selector 0 then six else seven) (sumRows selector rest)
+  }
+};
+'''
+        for i in range(1, n + 1):
+            declarations += (f'make{i} a b c d e f g = Row '
+                             f'(addInt {i} (mulInt (addInt a b) (addInt c (mulInt d e)))) '
+                             f'(addInt {i} (mulInt (addInt a b) (addInt (mulInt c d) (mulInt e f)))) '
+                             f'(addInt {i} (mulInt (addInt a (mulInt b c)) '
+                             f'(addInt (mulInt d e) (mulInt f g))));\n')
+        args = ' '.join(['x'] + [f'(addInt x {i})' for i in range(1, 7)])
+        rows = ''.join(f'More (make{i} {args}) (' for i in range(1, n + 1)) + 'End' + ')' * n
+        expression = f'sumRows x ({rows})'
     elif family == 'captured_thunk_fanout':
         declarations = '''data Row = Row Int Int Int Int;
 data Batch = End | More Row Batch;
@@ -1413,6 +1433,15 @@ def expected(family, n, x):
         return (4 * n * n + 4) * rounds * (rounds + 1) // 2 + (4 * n * (n - 1) + 22) * rounds
     if family == 'wide_private_and_shared_captures':
         return 4 * (n * x + n * (n - 1) // 2) + 3
+    if family == 'medium_thunk_captures':
+        a, b, c, d, e, f, g = range(x, x + 7)
+        if x < 0:
+            value = (a + b) * (c + d * e)
+        elif x == 0:
+            value = (a + b) * (c * d + e * f)
+        else:
+            value = (a + b * c) * (d * e + f * g)
+        return n * value + n * (n + 1) // 2
     if family == 'captured_thunk_fanout':
         if x < 0:
             return x*n*(n+1)//2 + n*(9-x)*(2*x+3)

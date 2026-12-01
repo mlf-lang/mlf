@@ -1494,7 +1494,7 @@ module Bootstrap.LLVM.Codegen where {
           Just (CGSlot _ _) -> Nothing;
           ready -> ready
         };
-        compact = if width <= 4 then L.mapM local captures else Nothing
+        compact = if width <= compactThunkWidth then L.mapM local captures else Nothing
       } in case compact of {
         -- Existing operands can be passed without emitting a load, closure
         -- or force. Their references stay live until the helper fills its slots.
@@ -3376,11 +3376,14 @@ module Bootstrap.LLVM.Codegen where {
                                                                      ((:) "  ret ptr %allocated"
                                                                         ((:) "}"
                                                                            [])))))))))))))))))))))));
+  -- Wider frames can use the existing bulk-copy path at eight captures.
+  compactThunkWidth :: Int;
+  compactThunkWidth = 7;
   thunkCaptureHelper :: Int -> String;
   thunkCaptureHelper width = "@mlf.allocate.thunk.fill." ++ showInt width;
   thunkCaptureDefinitions :: (String -> Bool) -> [] String;
   thunkCaptureDefinitions needs = L.concatMap (\width ->
-    if needs (thunkCaptureHelper width) then thunkCaptureDefinition width else []) [1,2,3,4];
+    if needs (thunkCaptureHelper width) then thunkCaptureDefinition width else []) (L.range 1 compactThunkWidth);
   -- The compact and runtime allocation paths both install the environment
   -- pointer. Load that pointer before writing capture slots in source order.
   thunkCaptureDefinition :: Int -> [] String;

@@ -1,0 +1,334 @@
+{
+  "format": "mlf-thunk-captures-v1",
+  "base": "5abcecf3e0be4c819f22ae67a6049ef335f5e09a",
+  "cpu": 5,
+  "capture_widths": [
+    5,
+    6,
+    7
+  ],
+  "bootstrap": {
+    "verified_commands": 18,
+    "receipt_sha256": "280d9146dc188a213ae8e3b644c3471e94a64bfc0f4b595cec46d900a5d93a58",
+    "compiler_shape_tests": 179,
+    "full_compiler_tests": 13
+  },
+  "shape": {
+    "family": "medium_thunk_captures",
+    "size": 16,
+    "schedule": "crate-fused-v1 compiler-shapes fixture",
+    "prepare_and_run": "bench.py prepare with the verified producer and --build-builtin, then bench.py run --family medium_thunk_captures --size 16 --repeats 3 --interleave-pairs",
+    "receipt_sha256": "e160d02340ce9279ed873747f0e4ce8ee1ef106cf68d574fe28f71390b07cf87",
+    "oracle_inputs": [
+      -1,
+      0,
+      7
+    ],
+    "runs": [
+      {
+        "lane": "ghc",
+        "wall_seconds": 0.606735292,
+        "cpu_seconds": 0.37509299999999995,
+        "sampled_process_tree_peak_rss_bytes": 219938816
+      },
+      {
+        "lane": "mlf",
+        "wall_seconds": 0.388778379,
+        "cpu_seconds": 0.27530099999999996,
+        "sampled_process_tree_peak_rss_bytes": 175009792
+      },
+      {
+        "lane": "reference",
+        "wall_seconds": 0.480249044,
+        "cpu_seconds": 0.27089599999999997,
+        "sampled_process_tree_peak_rss_bytes": 175640576
+      },
+      {
+        "lane": "reference",
+        "wall_seconds": 0.559449191,
+        "cpu_seconds": 0.26112799999999997,
+        "sampled_process_tree_peak_rss_bytes": 175640576
+      },
+      {
+        "lane": "mlf",
+        "wall_seconds": 0.579542846,
+        "cpu_seconds": 0.272748,
+        "sampled_process_tree_peak_rss_bytes": 175796224
+      },
+      {
+        "lane": "ghc",
+        "wall_seconds": 0.564135875,
+        "cpu_seconds": 0.361106,
+        "sampled_process_tree_peak_rss_bytes": 385191936
+      },
+      {
+        "lane": "ghc",
+        "wall_seconds": 0.606581798,
+        "cpu_seconds": 0.376866,
+        "sampled_process_tree_peak_rss_bytes": 219938816
+      },
+      {
+        "lane": "mlf",
+        "wall_seconds": 0.372833288,
+        "cpu_seconds": 0.28507699999999997,
+        "sampled_process_tree_peak_rss_bytes": 175534080
+      },
+      {
+        "lane": "reference",
+        "wall_seconds": 0.373543568,
+        "cpu_seconds": 0.282345,
+        "sampled_process_tree_peak_rss_bytes": 175640576
+      }
+    ],
+    "median_wall_seconds": {
+      "reference": 0.480249044,
+      "mlf": 0.388778379,
+      "ghc": 0.606581798
+    }
+  },
+  "split_library": {
+    "scope": "retained checked-library LLVM emission and Clang O2, followed by an independent frozen executable check",
+    "source_commit": "5abcecf3e0be4c819f22ae67a6049ef335f5e09a",
+    "affinity_cpu": 5,
+    "crate": "mlf-crates/0.3.0/library",
+    "checked_sha256": "5d7f97cd5c3da0cbab6eeb8d7bb44f21508e4dc669aaa84b318ffa7260fa8856",
+    "request_sha256": "1fb301a0fcf40b895c39a7c6d84ef864b186ecfd2123280ed7910a5c12c9b950",
+    "base_compiler_sha256": "eadf917813e4f2cdbe248dbc45cd4b2844f8635feac2c27441f7cea2a6a28107",
+    "candidate_compiler_sha256": "6227141764253791ab12ed18b23ffa19999bcbf982b117b8e74a03369933c1a9",
+    "original_llvm_sha256": "b33d22c651095b51873b42823a432bbb7f3945e7a2bce3da8888be7c87640337",
+    "trials": [
+      {
+        "lane": "base",
+        "codegen": {
+          "wall_seconds": 17.69,
+          "cpu_seconds": 17.66,
+          "peak_rss_kib": 467128
+        },
+        "clang": {
+          "wall_seconds": 21.05,
+          "cpu_seconds": 21.040000000000003,
+          "peak_rss_kib": 1036876
+        },
+        "llvm_bytes": 88192247,
+        "object_bytes": 20323832,
+        "llvm_sha256": "b33d22c651095b51873b42823a432bbb7f3945e7a2bce3da8888be7c87640337",
+        "object_sha256": "bf1f63397ea95d8b23ce43ecb533155c76d5bae3d0171c11a66a2266f3dde987"
+      },
+      {
+        "lane": "candidate",
+        "codegen": {
+          "wall_seconds": 17.56,
+          "cpu_seconds": 17.5,
+          "peak_rss_kib": 484740
+        },
+        "clang": {
+          "wall_seconds": 21.23,
+          "cpu_seconds": 21.2,
+          "peak_rss_kib": 1021356
+        },
+        "llvm_bytes": 86168209,
+        "object_bytes": 20208144,
+        "llvm_sha256": "cd0cb7e7457c4b2a65594e14558a468751b6806974e1b449fed349a50defccc6",
+        "object_sha256": "2034f4ee199e0907e593560abc678dbf45d9d48ac2fe6663ae0455aec1ea640f"
+      },
+      {
+        "lane": "candidate",
+        "codegen": {
+          "wall_seconds": 17.16,
+          "cpu_seconds": 17.1,
+          "peak_rss_kib": 484740
+        },
+        "clang": {
+          "wall_seconds": 20.92,
+          "cpu_seconds": 20.9,
+          "peak_rss_kib": 1021356
+        },
+        "llvm_bytes": 86168209,
+        "object_bytes": 20208144,
+        "llvm_sha256": "cd0cb7e7457c4b2a65594e14558a468751b6806974e1b449fed349a50defccc6",
+        "object_sha256": "2034f4ee199e0907e593560abc678dbf45d9d48ac2fe6663ae0455aec1ea640f"
+      },
+      {
+        "lane": "base",
+        "codegen": {
+          "wall_seconds": 17.41,
+          "cpu_seconds": 17.34,
+          "peak_rss_kib": 467128
+        },
+        "clang": {
+          "wall_seconds": 20.69,
+          "cpu_seconds": 20.67,
+          "peak_rss_kib": 1036872
+        },
+        "llvm_bytes": 88192247,
+        "object_bytes": 20323832,
+        "llvm_sha256": "b33d22c651095b51873b42823a432bbb7f3945e7a2bce3da8888be7c87640337",
+        "object_sha256": "bf1f63397ea95d8b23ce43ecb533155c76d5bae3d0171c11a66a2266f3dde987"
+      },
+      {
+        "lane": "base",
+        "codegen": {
+          "wall_seconds": 17.8,
+          "cpu_seconds": 17.73,
+          "peak_rss_kib": 467132
+        },
+        "clang": {
+          "wall_seconds": 21.2,
+          "cpu_seconds": 21.18,
+          "peak_rss_kib": 1036872
+        },
+        "llvm_bytes": 88192247,
+        "object_bytes": 20323832,
+        "llvm_sha256": "b33d22c651095b51873b42823a432bbb7f3945e7a2bce3da8888be7c87640337",
+        "object_sha256": "bf1f63397ea95d8b23ce43ecb533155c76d5bae3d0171c11a66a2266f3dde987"
+      },
+      {
+        "lane": "candidate",
+        "codegen": {
+          "wall_seconds": 17.34,
+          "cpu_seconds": 17.270000000000003,
+          "peak_rss_kib": 484740
+        },
+        "clang": {
+          "wall_seconds": 20.97,
+          "cpu_seconds": 20.96,
+          "peak_rss_kib": 1021112
+        },
+        "llvm_bytes": 86168209,
+        "object_bytes": 20208144,
+        "llvm_sha256": "cd0cb7e7457c4b2a65594e14558a468751b6806974e1b449fed349a50defccc6",
+        "object_sha256": "2034f4ee199e0907e593560abc678dbf45d9d48ac2fe6663ae0455aec1ea640f"
+      }
+    ],
+    "complete": true,
+    "oracle_commands": 12,
+    "oracle_sha256": "3fe7df29921347558c323019e26df7d87884fa9c69f67f2661e2ea6cd5b58bc9",
+    "median_checked_emit_plus_clang_seconds": {
+      "base": 38.74,
+      "candidate": 38.31
+    }
+  },
+  "generated_compiler": {
+    "fixture": "A boxed identity followed by 48 statically named calls. Call i adds i to its argument and calls i-1. main invokes call 48 with 2.",
+    "check": "Emit LLVM with GHC-built and both native-built frozen compiler products; compare LLVM and diagnostics bytes. Compile the common IR with Clang -O2 and check the executable prints 1178.",
+    "receipt": {
+      "executable_sha256": {
+        "base": "8646dbe82e190126cf3e74f90430ebd243c124befd3f0ba11296bb59e7d27790",
+        "candidate": "cb7d3621502f053c5f108ebd2fdc0126c1831cff6029f317a1a9abc8d4fea63c",
+        "ghc": "ef96035094b08d4708b0a6397c1231f93144aece425f122ec7f7f43c8b5fe183"
+      },
+      "source_sha256": "794efa221ef5bc3ccb53d677850273f84175e9243fe801e720db526a1db9c37e",
+      "llvm_sha256": "52f931139505cda7703323f6a2787ad2495fb228c4c7d4ce67866708b1e640ec",
+      "stderr_sha256": "236662bf0bc818b811643f116a500580507ead46cdcc45417986952318896ecd",
+      "stdout": "1178\n",
+      "measured_order": [
+        "ghc",
+        "base",
+        "candidate",
+        "candidate",
+        "base",
+        "candidate",
+        "base",
+        "base",
+        "candidate",
+        "base",
+        "candidate",
+        "candidate",
+        "base",
+        "candidate",
+        "base",
+        "base",
+        "candidate",
+        "base",
+        "candidate",
+        "candidate",
+        "base",
+        "candidate",
+        "base",
+        "base",
+        "candidate"
+      ],
+      "untimed_warmups": [
+        "base",
+        "candidate"
+      ],
+      "measured_child_cpu_seconds": {
+        "ghc": [
+          0.128402
+        ],
+        "base": [
+          0.7952840000000003,
+          0.7888580000000003,
+          0.7979240000000001,
+          0.5148399999999995,
+          0.8007080000000002,
+          0.8139090000000007,
+          0.8115550000000002,
+          0.5206280000000003,
+          0.8065010000000008,
+          0.8032590000000006,
+          0.8454219999999992,
+          0.518144000000003
+        ],
+        "candidate": [
+          0.79854,
+          0.5112369999999995,
+          0.8202210000000001,
+          0.8194120000000007,
+          0.8127309999999994,
+          0.5468209999999996,
+          0.8276849999999989,
+          0.8125470000000004,
+          0.8090309999999992,
+          0.5138590000000001,
+          0.8171539999999986,
+          0.8497889999999977
+        ]
+      },
+      "median_child_cpu_seconds": {
+        "ghc": 0.128402,
+        "base": 0.7993160000000001,
+        "candidate": 0.8126389999999999
+      },
+      "trials_seconds": {
+        "ghc": [
+          1.0904822599999875
+        ],
+        "base": [
+          1.4188457209999683,
+          1.3364292429999978,
+          1.0977617820000205,
+          1.3990194880000217,
+          1.3245006180000019,
+          1.2372914449999826,
+          1.1947485799999527,
+          1.008166440000025,
+          1.1203150759999971,
+          1.0960271639999632,
+          1.3002530570000204,
+          1.5905649309999603
+        ],
+        "candidate": [
+          1.0585959229999844,
+          0.967759607000005,
+          1.155433692000031,
+          1.1289599969999813,
+          1.188516859999993,
+          0.9921556540000438,
+          1.1853269139999725,
+          1.7648382069999684,
+          1.5571545180000044,
+          1.041375457000015,
+          1.649017750999974,
+          1.1936929760000226
+        ]
+      },
+      "median_seconds": {
+        "ghc": 1.0904822599999875,
+        "base": 1.2687722510000015,
+        "candidate": 1.1703803030000017
+      }
+    }
+  },
+  "scope": "The compiler-shape timings, a retained checked library from the production split build, and generated compiler runtime are distinct measurements. The complete cold self-build is measured separately."
+}
