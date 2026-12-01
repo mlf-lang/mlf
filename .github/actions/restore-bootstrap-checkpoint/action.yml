@@ -1,0 +1,41 @@
+name: Restore a native bootstrap checkpoint
+description: Authenticate the preceding job's archive and restore its checked outputs
+inputs:
+  phase:
+    description: Expected native bootstrap phase
+    required: true
+  producer-attempt:
+    description: Attempt that produced this artifact ID, including successful jobs reused on a retry
+    required: true
+  artifact-id:
+    description: Artifact ID emitted by the successful producer
+    required: true
+  artifact-digest:
+    description: GitHub ZIP SHA-256 emitted by the producer upload
+    required: true
+  manifest-digest:
+    description: SHA-256 of the original checkpoint manifest
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Download and restore the preceding job's checkpoint
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PHASE: ${{ inputs.phase }}
+        MLF_BOOTSTRAP_PRODUCER_ATTEMPT: ${{ inputs.producer-attempt }}
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+        ARTIFACT_DIGEST: ${{ inputs.artifact-digest }}
+        MANIFEST_DIGEST: ${{ inputs.manifest-digest }}
+      run: |
+        set -euo pipefail
+        [[ "$PHASE" == manager || "$PHASE" == root ]]
+        [[ "$MLF_BOOTSTRAP_PRODUCER_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+        test "$MLF_BOOTSTRAP_PRODUCER_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT"
+        [[ "$MANIFEST_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+        input="$RUNNER_TEMP/bootstrap-input"
+        name="mac-bootstrap-$PHASE-$MLF_BOOTSTRAP_PRODUCER_ATTEMPT"
+        tools/release/download-artifact.sh "$GITHUB_RUN_ID" "$name" "$input" "$GITHUB_SHA" "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+        printf '%s  %s\n' "$MANIFEST_DIGEST" "$input/manifest.json" | shasum -a 256 -c -
+        python3 -B tools/release/bootstrap-checkpoint.py restore "$PHASE" .mlf-build/bootstrap-stage1 "$input"
