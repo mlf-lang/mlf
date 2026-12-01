@@ -186,7 +186,7 @@ def unpack(kind, level, path, expected, *, check_installed=False):
                 CLEANUP.parent.mkdir(exist_ok=True)
                 CLEANUP.write_text(json.dumps(original, indent=2) + '\n')
             if kind == 'shared':
-                authenticate(level, transferred=not check_installed, compare_install=check_installed)
+                authenticate(level, transferred=True, compare_install=check_installed)
         except BaseException:
             dest.rename(stage)
             raise
