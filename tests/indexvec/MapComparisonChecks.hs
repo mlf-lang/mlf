@@ -34,6 +34,9 @@ module MapComparisonChecks (run) where {
       && IM.eqIntMap eqInt normal shifted
       && L.not (IM.eqIntMap (\_ _ -> panic "ignored root sizes") normal wrongSize)
       && L.not (IM.eqIntMap eqInt signed reordered)
+      && IM.allWithKey (\_ _ -> panic "visited empty map") (IM.empty :: IntMap Int)
+      && L.not (IM.allWithKey (\k v -> if k < 0 then False else v == 0) signed)
+      && IM.allWithKey (\key value -> key == 0 || value == 37) shifted
       && L.eqList eqInt [] []
       && L.not (L.eqList eqInt [1,poison] [2,poison])
       && L.not (L.eqList eqInt [] [poison]);
@@ -44,6 +47,7 @@ module MapComparisonChecks (run) where {
     ordered = if mode == 0 then Solver.equalScopeLevel table table
       else if mode == 1 then IM.eqIntMap (\x y -> x + 1 == y) table
         (IM.mapWithKey (\k v -> v + 1) table)
+      else if mode == 3 then IM.allWithKey eqInt table
       else L.eqList eqInt keys keys
   } in if controls then if ordered then Right width else Left "changed ordered comparison"
        else Left "ordered comparison forced too much or skipped a check"

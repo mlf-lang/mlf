@@ -680,7 +680,7 @@ module Bootstrap.ClassDemand where {
       if IM.null seeds
       then Right (Plan emptyUniverse
         (IM.map (\_ -> IS.empty) nodes) 0)
-      else if IM.foldrWithKey (\n d rest -> orderedEquation n d && rest) True nodes
+      else if IM.allWithKey orderedEquation nodes
       then solveOrdered seeds nodes
       else do {
         let { dependents = dependentNodes nodes };

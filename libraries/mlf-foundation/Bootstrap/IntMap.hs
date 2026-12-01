@@ -190,6 +190,18 @@ module Bootstrap.IntMap where {
       if P.signBranch prefix then foldrTree action (foldrTree action result left) right
       else foldrTree action (foldrTree action result right) left
   };
+  -- Visit keys in the same signed order as foldrWithKey. Deciding each
+  -- subtree before entering the next bounds the pending calls by tree depth.
+  allWithKey :: forall a. (Int -> a -> Bool) -> IntMap a -> Bool;
+  allWithKey predicate (IntMap tree) = let {
+    visit current = case current of {
+      IntMapNil -> True;
+      IntMapTip key value -> predicate key value;
+      IntMapBin _ prefix left right -> if P.signBranch prefix
+        then if visit right then visit left else False
+        else if visit left then visit right else False
+    }
+  } in visit tree;
   foldrWithKey :: forall a b. (Int -> a -> b -> b) -> b -> IntMap a -> b;
   foldrWithKey action result (IntMap tree) = foldrTree action result tree;
   foldr :: forall a b. (a -> b -> b) -> b -> IntMap a -> b;

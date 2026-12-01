@@ -4690,7 +4690,7 @@ main = do
   projectedBindingChecks
   fragmentFingerprintChecks
   denseGraphPlanChecks
-  forM_ [0,1,2] $ \mode -> case MapComparisonChecks.run mode 16384 of
+  forM_ [0,1,2,3] $ \mode -> case MapComparisonChecks.run mode 16384 of
     T.Left message -> fail (H.unpack message)
     T.Right actual -> check "ordered IntMap and list comparison" 16384 actual
   forM_ [(0,2048,0),(1,2048,2048),(2,512,512),(3,1024,0),(4,4096,0)] $ \(shape,depth,wanted) ->
