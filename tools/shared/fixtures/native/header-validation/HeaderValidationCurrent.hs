@@ -10,18 +10,9 @@ import qualified Bootstrap.Data as D
 import qualified Bootstrap.Module as M
 import qualified Bootstrap.CrateArtifact as A
 import qualified HeaderNamingOracle as N
-import qualified Bootstrap.Separate as S
 import qualified MLF.Primitive as P
 assert label x=unless x (error label)
 text=P.textFromChars
-appendText a b=text (P.textToChars a++P.textToChars b)
-oldName identity entity=case S.managedBuiltinName entity of
- T.Just name->name
- T.Nothing->if P.eqString (M.owner entity) "Prelude" || M.isRole M.BuiltinType entity
-  then S.stableName entity
-  else appendText (if M.compareSpace (M.space entity) M.Types==0 || constructor entity then "Module_" else "module_")
-       (appendText (S.encoded identity) (appendText "z_" (S.encoded (S.entityEncoding entity))))
- where constructor e=case M.role e of {M.Constructor _->True; _->False}
 leftText (T.Left e)=Just(P.textToChars e)
 leftText _=Nothing
 main=do

@@ -39,7 +39,7 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(evidence['generated'][name], expected[str(path)])
         H.verify_prepared(self.root, target, evidence, expected_inputs=expected)
         self.assertFalse(evidence['qualification_executed'])
-        self.assertFalse(evidence['historical_complete_compiler_qualified'])
+        self.assertEqual(evidence['scope'], 'independent current naming model and current native header controls')
 
     def test_source_edits_before_preparation_create_a_new_identity(self):
         before = self.bound_inputs()
@@ -106,7 +106,7 @@ class PreparationTests(unittest.TestCase):
                 H.verify_prepared(self.root, target, changed)
 
     def test_source_symlink_missing_directory_or_oversize_is_rejected(self):
-        path = self.paths['HistoricalHeaderNames.hs']
+        path = self.paths['HeaderNamingOracle.hs']
         original = path.read_bytes()
         outside = self.work / 'outside.hs'
         outside.write_bytes(original)
@@ -141,7 +141,9 @@ class PreparationTests(unittest.TestCase):
             for index, name in enumerate((*self.paths, 'preparation.json')):
                 output = self.work / f'{mode}-{index}'
                 output.mkdir()
-                destination = output / 'header-validation' / name
+                # `prepare` resolves its output before writing.  Normalize here
+                # too so macOS `/var` and `/private/var` compare identically.
+                destination = (output / 'header-validation' / name).resolve()
                 def corrupt_write(path, data):
                     return original_write(path, data + b'CORRUPTION' if path == destination else data)
                 def corrupt_read(path):

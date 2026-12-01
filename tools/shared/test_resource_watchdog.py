@@ -79,6 +79,7 @@ class OutputAccounting(unittest.TestCase):
                         output_bytes(self.root)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'the resource watchdog reads Linux procfs')
 class ActualWatchdog(unittest.TestCase):
     def run_watchdog(self, name, script, limit=1):
         evidence = os.environ.get('MLF_WATCHDOG_TEST_OUTPUT')

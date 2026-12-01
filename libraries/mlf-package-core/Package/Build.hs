@@ -284,18 +284,11 @@ module Package.Build where {
       help <- raw buildDirectory ((:) (J.getText "path" "" comp) ((:) "--help" []));
       let { capabilities = O.words help;
             supports option = S.elem eqString option capabilities;
-            unified = supports "crate-build-v1";
-            queryReport = supports "--query-report";
-            fusedCodegen = queryReport && supports "--codegen-cache" &&
-              (unified || supports "--compile-crate-to-llvm-gc");
-            nativeCrates = if unified then supports "--link-mode" && supports "--native-request"
-              else supports "--native-plan-sha256" && supports "--crate-library-to-llvm" &&
-                supports "--crate-to-native-llvm" };
-      implementation <-
-        if S.elem eqString "--implementation-identity" (O.words help)
-        then raw buildDirectory
-               ((:) (J.getText "path" "" comp) ((:) "--implementation-identity" []))
-        else ioReturn "legacy-unknown";
+            fusedCodegen = supports "--codegen-cache";
+            nativeCrates = supports "--link-mode" && supports "--native-request" };
+      O.require (supports "crate-build-v1" && supports "--query-report")
+        "package builds require crate-build-v1 with --query-report";
+      implementation <- raw buildDirectory [J.getText "path" "" comp, "--implementation-identity"];
       cc <- tool (J.getText "clang" "clang" options);
       pkg <- tool (J.getText "pkg-config" "pkg-config" options);
       manager <- getExecutablePath;
@@ -366,9 +359,9 @@ module Package.Build where {
       };
       let {
         identity =
-          J.set "compiler-unified-build" (J.Boolean unified) (J.set "implementation-identity" (J.str (O.trim implementation))
+          J.set "compiler-unified-build" (J.Boolean True) (J.set "implementation-identity" (J.str (O.trim implementation))
             (J.set "compiler-fused-codegen" (J.Boolean fusedCodegen)
-             (J.set "compiler-query-report" (J.Boolean queryReport)
+             (J.set "compiler-query-report" (J.Boolean True)
                (J.set "ir-flags" (J.stringArray irFlags)
                   (if windows
                    then J.set "windows"
@@ -455,26 +448,9 @@ module Package.Build where {
   -- release and another release's bundled copy share one compiler identity.
   importPath :: J.Json -> String;
   importPath result = J.getText "import_artifact" (artifactPath result) result;
-  -- A shared-aware seed may bootstrap this manager before the compiler itself
-  -- has been rebuilt. Keep its private wire protocol at this boundary only.
-  compilerArguments b argv = case argv of {
-    (:) tool ((:) "build" ((:) "--emit" rest)) ->
-      if eqString tool (compiler b) && S.not (J.getBool "compiler-unified-build" False (tools b))
-      then case rest of {
-        (:) "checked" tail -> (:) tool ((:) "--compile-crate" tail);
-        (:) "library-llvm" tail -> (:) tool ((:) "--crate-library-to-llvm" tail);
-        (:) "llvm" ((:) "--interface" tail) -> (:) tool
-          ((:) (if S.elem eqString "--native-dependencies" tail
-                then "--crate-to-native-llvm" else "--crate-to-llvm-gc") tail);
-        (:) "llvm" tail -> (:) tool ((:) "--compile-crate-to-llvm-gc" tail);
-        _ -> argv
-      } else argv;
-    _ -> argv
-  };
   capture :: Builder -> String -> [] String -> String -> String -> IO String;
-  capture b cwd command input output =
+  capture b cwd argv input output =
     do {
-      let { argv = compilerArguments b command };
       report <- J.read (reportPath b);
       let {
         stem =
@@ -1387,11 +1363,8 @@ module Package.Build where {
   codegenDirectory :: Builder -> String -> IO String;
   codegenDirectory b targetIdentity = do {
     partition <- fingerprint b (J.str targetIdentity);
-    let { explicitReport = J.getBool "compiler-query-report" False (tools b) };
-    ioReturn
-      ((if explicitReport then cacheDirectory b ++ "/.codegen/" ++ partition
-        else directory b ++ "/codegen-cache/" ++ partition) ++
-       "/" ++ J.getText "sha256" "" (J.get "compiler" (tools b)))
+    ioReturn (cacheDirectory b ++ "/.codegen/" ++ partition ++
+      "/" ++ J.getText "sha256" "" (J.get "compiler" (tools b)))
   };
   supportsNativeCrates b = case J.get "native-crate-target" (tools b) of {
     J.Object _ -> True;
@@ -1427,7 +1400,7 @@ module Package.Build where {
     } };
     ignored <- cachedCheckedResult b nativeLibraryKind inputs validate (\work -> do {
       let { ir = work ++ "/library.ll"; contract = work ++ "/contract.json" };
-      options <- nativeRequest b work (J.object [(,) "kind" (J.str "library"),
+      options <- nativeRequest work (J.object [(,) "kind" (J.str "library"),
         (,) "identity" (J.str identity), (,) "contract" (J.str contract),
         (,) "checked_closure" (J.get "checked_closure" inputs)]);
       emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
@@ -1521,16 +1494,10 @@ module Package.Build where {
   };
   eligibleNative row = eqString (J.getText "status" "" row) "eligible";
   nativeRequestPath work = work ++ "/native-request.json";
-  nativeRequest b work request = do {
+  nativeRequest work request = do {
     let { path = nativeRequestPath work };
     J.write path (J.set "format" (J.str "mlf-native-request-v1") request);
-    -- Only the older shared-aware bootstrap compiler needs argv-expanded pins.
-    if J.getBool "compiler-unified-build" False (tools b) then ioReturn ["--native-request", path]
-    else if eqString (J.getText "kind" "" request) "library" then ioReturn [
-      "--native-identity", J.getText "identity" "" request, "--native-contract", J.getText "contract" "" request]
-    else ioReturn ["--native-dependencies", J.getText "dependencies" "" request,
-      "--native-plan-sha256", J.getText "sha256" "" request, "--native-target", J.getText "target" "" request,
-      "--native-report", J.getText "report" "" request]
+    ioReturn ["--native-request", path]
   };
   nativeArguments b work rows report = do {
     let { target = work ++ "/native-target.json"; plan = work ++ "/native-plan.json" };
@@ -1543,7 +1510,7 @@ module Package.Build where {
             pinned@(J.Object _) -> Just ((,) (J.getText "path" "" pinned) (J.get "sha256" pinned));
             _ -> Nothing
           } };
-    nativeRequest b work (J.object [(,) "kind" (J.str "program"), (,) "dependencies" (J.str plan),
+    nativeRequest work (J.object [(,) "kind" (J.str "program"), (,) "dependencies" (J.str plan),
       (,) "checked_unfoldings" (J.object (S.mapMaybe checkedPin rows)),
       (,) "sha256" (J.str digest), (,) "target" (J.str target), (,) "report" (J.str report)])
   };
@@ -1658,9 +1625,6 @@ module Package.Build where {
         Nothing -> basis;
         Just _ -> J.set "dependency-artifacts" (J.Array (S.map nativeChoiceKey rows)) basis
       } };
-      let {
-        explicitReport = J.getBool "compiler-query-report" False (tools b)
-      };
       codegen <- codegenDirectory b targetIdentity;
       O.mkdir codegen;
       retained <- validRetainedFor b crate metadataHash objectHash native;
@@ -1673,8 +1637,8 @@ module Package.Build where {
                };
                let {
                  arguments =
-                   S.append [compiler b, "build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci",
-                             "--cache", codegen] (if explicitReport then ["--query-report", report] else [])
+                   [compiler b, "build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci",
+                    "--cache", codegen, "--query-report", report]
                };
                if S.not (S.null native) then do {
                  let { output = work ++ "/native-report.json" };
@@ -1705,8 +1669,7 @@ module Package.Build where {
                    O.copy (crate ++ "/retained-codegen-query.json") report
                  } else do {
                    ignored <- capture b work arguments "" (work ++ "/program.ll");
-                   if explicitReport then ioReturn ()
-                   else O.copy (codegen ++ "/last-query.json") report
+                   ioReturn ()
                  }
                };
                present <- fileExists report;

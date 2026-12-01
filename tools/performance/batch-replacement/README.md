@@ -85,6 +85,12 @@ the other eleven cases omits the historical module from the build and receipt.
 Neither mode needs Git history. The historical discovery, instrumentation and
 native IO reproduction keep their own inputs and measurements.
 
+Both current optimizer entry points share the higher-order specialization pass.
+In a mutation that ran `specializeVisit` and discarded its result, all 18 work
+seeds still matched the reference. For `ground-string-sharing`, both programs
+printed `10` twice. Comparing the trees exposed the missing recursive worker
+where the mutated optimizer had kept an ordinary application.
+
 ## Integration qualification and decision
 
 The final ordinary producer passed retained P1–P3, graph, Map-balance, validation, builtin, fixed native-library, standalone native-container, fingerprint, direct-entry and lazy-IO suites. The fixed-library gate covers O0/O2 native execution. All 18 IO source cases emitted through the checked owned optimizer and passed native execution; the fixture's direct interpreted optimized-erased leg still deliberately uses the legacy public optimizer. The actual `mlfpkg --locked plan` and manifest snapshot check passed. CI policy and its 34 mutation controls passed; the new frozen-optimizer suite is included in O2 CI.

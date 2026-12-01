@@ -76,9 +76,8 @@ run release-tuple-list-qualification
 run release-qualification-jobs
 run release-source-smoke-diagnostics
 run release-pr-smoke-cli-watchdog
-run release-async-bootstrap
 run release-shared-bootstrap-dispatch
-run release-shared-bootstrap-orchestration
+run release-native-manager-identity
 run release-direct-source-smoke
 run release-timed-shared-seed
 run release-timed-async-bootstrap

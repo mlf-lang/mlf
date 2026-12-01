@@ -511,8 +511,6 @@ module Package.Scheduler where {
       setEnv "MLF_BUILD_RUNNER" (J.getText "path" "" helper);
       gc <- if S.null requests then ioReturn J.empty else B.gcFlags b;
       let { strategy = hasStrategy (B.config b) };
-      O.require (S.not strategy || J.getBool "compiler-unified-build" False (B.tools b))
-        "compiler does not support package build strategies";
       O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target";
       let { config = B.config b;
             delegated = buildExecutables && S.not libraryOnly &&
@@ -523,7 +521,7 @@ module Package.Scheduler where {
         S.all (\selected -> S.null (J.items (B.pgoForTarget b (M.rootPackage (B.graph b))
           (J.getText "name" "" selected)))) requests))
         "native crate linking requires a compatible target without whole-program PGO";
-      if buildExecutables && J.getBool "compiler-unified-build" False (B.tools b)
+      if buildExecutables
       then S.mapM_ (\selected -> B.record b "build_strategies"
         (J.set "target" (J.get "name" selected) (effectiveStrategy b selected))) requests else ioReturn ();
       planned <- if delegated then ioReturn (S.map (planJob b) requests) else do {

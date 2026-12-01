@@ -13,6 +13,21 @@ from build_native_seed import GHC, NATIVE, ROOT, build, identified, verify_file
 from prepare_async_ghc import COMPLETION, PROCESS
 
 
+def source_inventory():
+    manifest = ROOT / 'shared-sources.json'
+    paths = {ROOT / row['path'] for row in json.loads(manifest.read_text())['modules']}
+    paths.update(ROOT.glob('libraries/*/mlf-package.json'))
+    paths.update(ROOT.glob('runtime/*.[ch]'))
+    paths.update([manifest, ROOT / 'mlf-package.json', ROOT / 'VERSION',
+                  ROOT / 'scripts/bootstrap-async.sh', Path(__file__).resolve()])
+    return ''.join(identified(path)['sha256'] + '  ' + str(path.relative_to(ROOT)) + '\n'
+                   for path in sorted(paths))
+
+
+def runtime_inventory(directory):
+    return {path.name: identified(path) for path in sorted(directory.glob('*.[ch]'))}
+
+
 def prepare(output, verify_only):
     output.mkdir(parents=True, exist_ok=True)
     with (output / '.async-bootstrap.lock').open('a') as lock:
@@ -55,6 +70,12 @@ def prepare(output, verify_only):
         ghc_build = Path(ghc_build).resolve() if ghc_build else None
         if bool(compiler) != bool(manager):
             raise ValueError('supply both MLF_COMPILER and MLF_PACKAGE_MANAGER')
+        if not verify_only:
+            inputs = source_inventory()
+            listing = run / 'source-inputs.sha256'
+            listing.write_text(inputs)
+            proof['source_inputs'] = identified(listing)
+            save()
         identity = GHC
         if compiler:
             compiler, manager = (Path(shutil.which(p) or p).resolve(strict=True) for p in (compiler, manager))
@@ -81,11 +102,25 @@ def prepare(output, verify_only):
         proof['tools'] = tools
         probe('runner-protocol', [runner, '--protocol-version'], '1')
         if verify_only:
+            for item in tools.values():
+                verify_file(item)
             proof.update(phase='seed-verified-only', identity=identity)
             save()
             return
         probe('compiler-identity', [compiler, '--implementation-identity'], NATIVE)
         probe('manager-identity', [manager, '--implementation-identity'], NATIVE)
+        # The GHC build links the checkout's runtime explicitly. An external
+        # native compiler can have its own SDK runtime beside the executable.
+        runtime_dir = ROOT / 'runtime'
+        if identity == NATIVE:
+            runtime = Path(probe('input-runtime', [compiler, '--llvm-runtime']))
+            if not runtime.is_absolute() or runtime.name != 'mlf_runtime.c':
+                raise ValueError(f'unexpected compiler runtime path: {runtime}')
+            runtime_dir = runtime.parent
+        runtime_inputs = runtime_inventory(runtime_dir)
+        proof['runtime_inputs'] = runtime_inputs
+        if not {'mlf_runtime.c', 'mlf_runtime.h'} <= runtime_inputs.keys():
+            raise ValueError(f'missing native runtime in {runtime_dir}')
         probe('process', [compiler, '--run', '--expr', PROCESS], '1')
         probe('completion', [compiler, '--run', '--expr', COMPLETION], '41')
         for item in tools.values():
@@ -99,17 +134,23 @@ def prepare(output, verify_only):
             shutil.copy2(item['path'], destination)
             if identified(destination)['sha256'] != item['sha256']:
                 raise ValueError('tool changed while copying: ' + name)
+        published_runtime = run / 'runtime'
+        published_runtime.mkdir()
+        for name, item in runtime_inputs.items():
+            shutil.copyfile(item['path'], published_runtime / name)
+        probe('published-runtime', [binary_dir / 'emlf', '--llvm-runtime'],
+              str(published_runtime / 'mlf_runtime.c'))
+        delivered = runtime_inventory(published_runtime)
+        if ({k: v['sha256'] for k, v in delivered.items()} !=
+                {k: v['sha256'] for k, v in runtime_inputs.items()}):
+            raise ValueError('published runtime differs from its source')
+        if runtime_inventory(runtime_dir) != runtime_inputs:
+            raise ValueError('runtime inputs changed during bootstrap')
         # The checkout digest identifies the sources against which these tools
         # were probed. An explicit native pair retains its caller's provenance.
-        manifest = ROOT / 'shared-sources.json'
-        source_paths = {ROOT / row['path'] for row in json.loads(manifest.read_text())['modules']}
-        source_paths.update(ROOT.glob('libraries/*/mlf-package.json'))
-        source_paths.update(ROOT.glob('runtime/*.[ch]'))
-        source_paths.update([manifest, ROOT / 'mlf-package.json', ROOT / 'VERSION'])
-        listing = run / 'source-inputs.sha256'
-        listing.write_text(''.join(identified(p)['sha256'] + '  ' + str(p.relative_to(ROOT)) + '\n'
-                                   for p in sorted(source_paths)))
-        proof['source_inputs'] = identified(listing)
+        if source_inventory() != inputs:
+            raise ValueError('source inputs changed during bootstrap')
+        verify_file(proof['source_inputs'])
         final = output / 'stage2'
         final.symlink_to(binary_dir / 'emlf')
         files = {'compiler.path': str(final), 'manager.path': str(binary_dir / 'mlfpkg'),
@@ -121,7 +162,8 @@ def prepare(output, verify_only):
                                    f"{tools['runner']['sha256']}  {binary_dir / 'mlf-build-runner'}"}
         for name, value in files.items():
             (output / name).write_text(value + '\n')
-        proof.update(complete=True, identity=NATIVE, process_capability=1, typed_completion_capability=41,
+        proof.update(complete=True, identity=NATIVE, runtime=delivered,
+                     process_capability=1, typed_completion_capability=41,
                      runner_protocol=1, fixed_point_qualified=False,
                      published={name: identified(output / name) for name in files})
         save()

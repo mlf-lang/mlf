@@ -27,13 +27,26 @@ receipt. An explicitly qualified native pair is checked and used directly.
 Both native tools must report `MLF/shared-haskell-v1 native-MLF`. The compiler
 queries the supervisor protocol (1) and resolves and reads a typed completion
 (41). A successful run publishes `stage2`, the tool paths, both capability
-files, source and tool hashes, and an adjacent scheduler. Each attempt keeps
-its commands, stdout and stderr in a separate directory. The candidate's
+files, source and tool hashes, and an adjacent scheduler. Each run places the
+runtime C sources and headers in `runtime/` beside `bin/`, so the compiler
+can find them from other working directories. A GHC build uses the checkout's
+runtime. An explicit native compiler supplies the runtime it locates through
+`--llvm-runtime`. Each attempt records the source and delivered hashes in
+`bootstrap.json` and keeps its commands, stdout and stderr. The candidate's
 native fixed point is checked by the self-host campaign.
 
 `scripts/bootstrap-async.sh --verify-seed-only` checks the selected input pair
-and runner without publishing the normal compiler and manager paths. The
-historical bundle-only verifier is `scripts/bootstrap-shared.sh --verify-seed-only`.
+and runner without publishing the normal compiler and manager paths.
+
+### Historical checkouts
+
+The historical profiler runs the timing helper with the selected source
+checkout as its working directory. For a pre-migration checkout, the helper
+invokes that checkout's own bootstrap script. Its stage 1 used an isolated
+ProcessHost shim and a seed-schema manifest, then rebuilt the native compiler
+and manager for stage 2.
+[Historical script and source at 6ec780d1](https://github.com/mlf-lang/mlf/tree/6ec780d1ecf283a9a462ea1956603fe2fa532552/bootstrap/seed-compat)
+· [Bootstrap script at the same revision](https://github.com/mlf-lang/mlf/blob/6ec780d1ecf283a9a462ea1956603fe2fa532552/scripts/bootstrap-async.sh).
 
 ### Historical Linux qualification
 
@@ -42,8 +55,7 @@ released v0.3.0 seed with a fresh output and cache. Its stage-2 compiler and
 matching manager then passed the typed completion, Process, Task and
 checked-package gates. The stage-2 SHA-256 is
 `435204ff829624ffebba7b3515c5b538bcd9548f7edc51d12e6b535451deff6a`.
-This qualifies the Linux bootstrap path; other platforms and broader compiler
-regressions are reported separately. The completed receipt is
+This run qualified the Linux transition in that historical checkout. The completed receipt is
 `.mlf-build/async-production-bootstrap-20261023T0422Z/qualification.json`.
 
 See [the public API and lifetime contract](async-process.md),

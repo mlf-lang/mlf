@@ -137,7 +137,7 @@ This private monomorphic transport calls the dynamic subprocess supervisor in
 this process. It is not runProcess, a shell, or a task-value lookup. The public
 API is the separate mlf-async library's Async.Process module. Primitive numbers
 0..81 retain their assigned numbers. The native runtime guard above covers
-this primitive. The frozen bootstrap bridge uses its own runtime.
+this primitive.
 
 Request fields are NUL-terminated UTF-8 strings, headed by MLF-PROCESS-1 and an
 operation. The complete request is limited to 1 MiB and 4096 fields. Replies
@@ -183,17 +183,16 @@ are documented with the supervisor; runtime cleanup cannot intercept SIGKILL.
 The transport retains integer-only scope metadata. It stores no typed MLF
 outcomes, suspended MLF closures, or callbacks in untraced native memory.
 
-Bootstrap transition: scripts/bootstrap-async.sh uses the released seed to
-compile stage 1 in an isolated snapshot with the bootstrap/seed-compat host
-bridge and a seed-schema manifest.
-That host bridge explicitly returns unsupported for process interpretation.
-The released compiler also builds a matching package manager before stage 2:
-the released manager's independent interface decoder rejects newly appended
-primitives in the stage-1 prelude. Dependency-closure validation stays enabled.
-Stage 1 can compile primitive-82-bearing code, and rebuilds stage 2 using the
-separate native-source snapshot. Stage 2 is required for checked-interpreter/native async parity.
-The existing source-smoke import closure and package-manager sources do not
-import the new primitive-bearing host or Async.Process modules.
+In the shared-source checkout, scripts/bootstrap-async.sh prepares a native
+compiler and manager from the same sources using GHC 9.14.1, or accepts an
+explicit pair. The native tools must identify as native-MLF. Before publishing
+stage2, the launcher checks runner protocol 1, processSupervisor protocol 1,
+and typed completion 41. See docs/async-bootstrap.md for the entry points.
+
+Before the shared-source migration, the v0.3.0 seed built an isolated stage 1
+with a seed-schema manifest and a ProcessHost shim that rejected process
+interpretation. A matching manager then rebuilt stage 2 from the real native
+sources. Historical profile runs use that checkout's bootstrap script and shim.
 
 83 asyncScopeNew : Int -> Int -> IO AsyncScope
 84 asyncScopeClose : AsyncScope -> IO Unit
