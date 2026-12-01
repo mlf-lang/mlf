@@ -3391,6 +3391,18 @@ lexicalRunChecks = do
           reference = any (\i -> take (length prefix) (drop i text) == prefix) [0..length text]
       check "parsed source hygiene conservatively detects every binder prefix"
         reference (Separate.sourceHasHygienePrefix (H.literal text))
+  forM_ [0..length prefix] $ \offset ->
+    forM_ ['s','e','a','l','x','界'] $ \c -> do
+      let before = replicate offset c ++ "separateLocas" ++ replicate offset c
+      check "a near miss cannot skip the next hygiene prefix" True
+        (Separate.sourceHasHygienePrefix (H.literal (before ++ prefix)))
+      check "a partial suffix at the end is insufficient" False
+        (Separate.sourceHasHygienePrefix (H.literal (before ++ init prefix)))
+  let large = replicate 131072 'l'
+  check "long shared module without a generated binder" False
+    (Separate.sourceHasHygienePrefix (H.literal large))
+  check "generated binder at the end of a long shared module" True
+    (Separate.sourceHasHygienePrefix (H.literal (large ++ prefix)))
   let captureBlocks _ _ braced = T.Right (Lexer.Scanned [] (Lexer.Token (if braced then "yes" else "no") 0 0 0 0))
   forM_ ["where","let","of","do","otherwise","loop","done","Where"] $ \word ->
     forM_ [" ","\t"," {- a -} "," -- x\n "] $ \space ->

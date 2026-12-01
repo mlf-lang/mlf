@@ -472,14 +472,20 @@ module Bootstrap.Separate where {
   -- Shared identifiers have literal token spellings. Qualification joins
   -- components with dots. The parser's generated names use other prefixes.
   -- A hit anywhere, including a comment or string, keeps full reservations.
-  sourceHasHygienePrefix text = let {
-    size = stringLength text; last = stringLength hygieneBinderPrefix - 1;
-    first = stringCodeAt hygieneBinderPrefix 0; final = stringCodeAt hygieneBinderPrefix last;
-    scan end = end < size &&
-      ((stringCodeAt text end == final && stringCodeAt text (end - last) == first &&
-        Lexer.textStartsAt text (end - last) hygieneBinderPrefix) ||
-       scan (end + 1))
-  } in scan last;
+  -- Align the end of the prefix with each candidate window. Its final
+  -- source character determines how far the window can safely advance.
+  sourceHasHygienePrefix :: String -> Bool;
+  sourceHasHygienePrefix = let {
+    width = stringLength hygieneBinderPrefix; last = width - 1;
+    final = stringCodeAt hygieneBinderPrefix last;
+    shifts = IM.fromList (map (\i -> (,) (stringCodeAt hygieneBinderPrefix i) (last - i)) (range 0 (last - 1)));
+    contains text = let {
+      size = stringLength text;
+      scan end = if end >= size then False else let { code = stringCodeAt text end } in
+        if code == final && Lexer.textStartsAt text (end - last) hygieneBinderPrefix
+        then True else scan (end + IM.findWithDefault width code shifts)
+    } in scan last
+  } in contains;
   cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body syntax) =
     do {
       values <- traverseEither (\((,,) n a e) -> mapEither ((,,) n a) (clean e)) vs;
