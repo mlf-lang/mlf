@@ -91,8 +91,7 @@ assumption index ((,) name signature) =
   result <- A.andThen
     (A.liftIO (compile "<signature control>" ("\\(" ++ name ++ " :: " ++ signature ++ ") -> " ++ name)))
     (A.right prettyError)
-  checkOutput result
-  return "checked")
+  checkOutput result)
 
 registry : IO ((,,) ([] C.Case) ([] ((,) String String)) Int)
 registry = do
