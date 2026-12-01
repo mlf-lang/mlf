@@ -48,6 +48,7 @@ run release-qualification-gate
 run benchmark-gate-controls
 run release-ci-policy
 run python-testing-backend-shard
+run python-release-ghc-snapshot
 run release-native-ci-partition
 run release-macos-toolchain-workflow
 run release-shared-provenance

@@ -559,6 +559,71 @@ def audit_inferred_interfaces(log, inputs):
     return result
 
 
+def package_records(dump):
+    # Only the output terminator and whole-record order are incidental.
+    return sorted(dump.rstrip(b'\n').split(b'\n---\n'))
+
+
+def restore_module_objects(cache, receipt, sources, output):
+    """Import only byte-verified module pairs from a trusted producer snapshot.
+
+    A fresh checkout may be newer (or older) than every restored object. Select
+    candidates by content first, then let GHC check dependency ABI fingerprints.
+    Never import Main, which is overwritten for each executable wrapper.
+    """
+    if not (cache / 'receipt.json').is_file():
+        return {'status': 'miss', 'reason': 'no producer receipt'}
+    previous = json.loads((cache / 'receipt.json').read_text())
+    if not isinstance(previous, dict) or previous.get('complete') is not True or previous.get('typecheck_only') is not False:
+        raise ValueError('incomplete cached producer')
+    compatible = ('producer_host', 'optimization', 'flags', 'ghc', 'cc', 'toolchain', 'ghc_settings',
+                  'ghc_info_sha256', 'package_database_sha256', 'installed_dependencies', 'build_driver',
+                  'configuration_inputs', 'prepared_verification', 'primitive_abi')
+    for field in compatible:
+        if field == 'package_database_sha256' and previous[field] != receipt[field]:
+            # ghc-pkg can enumerate identical package records in a different
+            # order after two independent installations of the pinned bindist.
+            old_dump, current_dump = cache / 'packages.txt', output / 'packages.txt'
+            if (sha(old_dump) == previous[field] and sha(current_dump) == receipt[field]
+                    and package_records(old_dump.read_bytes()) == package_records(current_dump.read_bytes())):
+                continue
+        if previous[field] != receipt[field]:
+            return {'status': 'miss', 'reason': 'changed ' + field}
+    prior = {**previous['resolved_modules'], **previous['resolved_host_modules']}
+    if prior.keys() != sources.keys() or any(prior[n]['path'] != sources[n]['path'] for n in sources):
+        return {'status': 'miss', 'reason': 'changed module inventory or source path'}
+    copies = []
+    reused = []
+    for name, item in sources.items():
+        if prior[name]['sha256'] != item['sha256']:
+            continue
+        reused.append(name)
+        for suffix in ('.hi', '.o'):
+            relative = Path('objects', *name.split('.')).with_suffix(suffix)
+            source = cache / relative
+            if source.resolve(strict=True) != source or sha(source) != previous['object_inputs'][str(relative)]:
+                raise ValueError('invalid cached GHC object: ' + str(relative))
+            copies.append((source, output / relative))
+    for source, destination in copies:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+    return {'status': 'reused' if reused else 'miss', 'candidates': sorted(reused)}
+
+
+def shared_compile_commands(ghc, flags, sources, mode, incremental):
+    audit = [ghc, '--make', '-j1', '-fforce-recomp', '-v', '-ddump-types']
+    if incremental:
+        # -fno-code emits no .hi/.o for these non-TH sources. Use an isolated
+        # directory even if a future GHC generates auxiliary interfaces.
+        audit_flags = list(flags)
+        audit_dir = Path(flags[flags.index('-odir') + 1]).parent / 'type-audit'
+        for flag in ('-odir', '-hidir'):
+            audit_flags[audit_flags.index(flag) + 1] = str(audit_dir)
+        return [('shared-compile', [*audit, '-fno-code', *EXHAUSTIVENESS_FLAGS, *audit_flags, *sources]),
+                ('shared-codegen', [ghc, '--make', '-j1', '-v', mode, *EXHAUSTIVENESS_FLAGS, *flags, *sources])]
+    return [('shared-compile', [*audit, mode, *EXHAUSTIVENESS_FLAGS, *flags, *sources])]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ghc', default='ghc')
@@ -566,10 +631,13 @@ def main():
     parser.add_argument('--optimization', choices=['0', '2'], default=None)
     parser.add_argument('--build-dir', type=Path, default=ROOT / '.mlf-build/shared-ghc')
     parser.add_argument('--typecheck-only', action='store_true')
+    parser.add_argument('--object-cache', type=Path, help='trusted prior GHC snapshot for a fresh bootstrap output')
     parser.add_argument('--bootstrap-only', action='store_true', help='low-level shared producer without recursive standard-library installation')
     parser.add_argument('--native-config', type=Path, help='explicit fixed native toolchain configuration')
     parser.add_argument('--clang', default='clang', help='Clang used by default fixed native installation')
     options = parser.parse_args()
+    if options.object_cache and (not options.bootstrap_only or options.typecheck_only):
+        parser.error('--object-cache requires --bootstrap-only')
     if options.optimization is None:
         options.optimization = '0' if options.bootstrap_only or options.typecheck_only else '2'
     if not options.bootstrap_only and not options.typecheck_only:
@@ -674,8 +742,6 @@ def main():
         flags.extend(['-package', package])
     receipt['flags'] = list(map(str, flags))
     mode = '-fno-code' if options.typecheck_only else '-no-link'
-    log = run([ghc, '--make', '-j1', '-fforce-recomp', '-v', '-ddump-types', mode, *EXHAUSTIVENESS_FLAGS, *flags,
-               *[ROOT / item['path'] for item in manifest['modules']]], 'shared-compile')
     # This comes from GHC's actual compilation progress, not just input hashing.
     # All units are forced above, so stale .hi files cannot supply this proof.
     expected_resolution = {name: Path(item['path']) for name, item in inputs.items()}
@@ -684,6 +750,22 @@ def main():
         'MLF.Host.Base': 'host/ghc/MLF/Host/Base.hs',
         'MLF.Host.Async': 'host/ghc/MLF/Host/Async.hs',
         'MLF.Host.IO': 'host/ghc/MLF/Host/IO.hs'}.items()})
+    if options.object_cache:
+        if any((output / 'objects').iterdir()):
+            raise RuntimeError('incremental bootstrap needs a fresh output object directory')
+        try:
+            receipt['object_cache'] = restore_module_objects(
+                options.object_cache.resolve(), receipt,
+                {name: identified(path) for name, path in expected_resolution.items()}, output)
+        except (KeyError, ValueError, OSError, TypeError) as error:
+            # Validation precedes copying. Discard any partial import after I/O failure.
+            shutil.rmtree(output / 'objects')
+            (output / 'objects').mkdir()
+            receipt['object_cache'] = {'status': 'miss', 'reason': str(error)}
+    incremental = receipt.get('object_cache', {}).get('status') == 'reused'
+    commands = shared_compile_commands(ghc, flags, [ROOT / item['path'] for item in manifest['modules']], mode, incremental)
+    label, argv = commands[0]
+    log = run(argv, label)
     seen = set()
     receipt['resolved_host_modules'] = {}
     for name, path in re.findall(r'Compiling\s+([\w.]+)\s+\(\s*([^,\n]+),', log):
@@ -703,6 +785,10 @@ def main():
     if missing:
         raise RuntimeError('GHC log lacks direct-input provenance: ' + ', '.join(sorted(missing)))
     receipt['inferred_shared_interfaces'] = audit_inferred_interfaces(log, inputs)
+    if incremental:
+        label, argv = commands[1]
+        codegen = run(argv, label)
+        receipt['object_cache']['recompiled'] = sorted(set(re.findall(r'Compiling\s+([\w.]+)\s+\(', codegen)))
     save()
     if not options.typecheck_only:
         c_objects = []
