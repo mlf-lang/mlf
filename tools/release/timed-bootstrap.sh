@@ -3,12 +3,35 @@
 set -euo pipefail
 test "$(uname -s):$(uname -m)" = Darwin:arm64
 scripts=$(cd -- "$(dirname -- "$0")" && pwd)
+build=${1:-.mlf-build/bootstrap-stage1}
+mode=${2:-whole}
+case "$#:$mode" in 0:whole|1:whole|2:--through-manager|2:--from-manager) ;;
+  *) echo 'Usage: timed-bootstrap.sh [BUILD [--through-manager|--from-manager]]' >&2; exit 2 ;;
+esac
+if [ "$mode" != whole ]; then
+  test -f shared-sources.json || { echo 'A shared-source checkout is required for a manager checkpoint.' >&2; exit 2; }
+  if [ -n "${MLF_COMPILER:-}${MLF_PACKAGE_MANAGER:-}${MLF_GHC_BUILD_DIR:-}${MLF_BUILD_RUNNER:-}" ]; then
+    echo 'A manager checkpoint requires the current cold source producer.' >&2; exit 2
+  fi
+fi
+if [ "$mode" = --from-manager ]; then
+  test "${MLF_TEST_SUITE:-}" = bootstrap-macos-native && test -n "${MLF_TEST_EVENTS:-}" || {
+    echo 'Resume through the bootstrap-macos-native test dispatcher.' >&2; exit 2; }
+  test -d "$build" && test ! -L "$build"
+else
+  test ! -e "$build" && test ! -L "$build" || { printf 'Use a fresh bootstrap directory: %s\n' "$build" >&2; exit 1; }
+  mkdir -p "$build"
+fi
+build=$(cd "$build" && pwd -P)
+if [ "$mode" = --through-manager ]; then
+  export MLF_TEST_SUITE=bootstrap-macos-native MLF_TEST_EVENTS="$build/bridge.events.jsonl"
+fi
 release_begin() { :; }
 release_pass() { :; }
 if [ "${MLF_TEST_SUITE:-}" = bootstrap-macos-native ]; then
-  . "$(dirname -- "$0")/test-events.sh" bootstrap-macos-native
+  . "$scripts/test-events.sh" bootstrap-macos-native
 fi
-release_begin bootstrap/macos/seed-toolchain
+if [ "$mode" != --from-manager ]; then release_begin bootstrap/macos/seed-toolchain; fi
 # Current tools release inference graphs per SCC; older seed managers use the
 # default separate-module path. Immutable older tags can request source linking.
 # Explicit caller collection policies remain authoritative.
@@ -22,11 +45,21 @@ fi
 export GC_FREE_SPACE_DIVISOR
 export MLF_BOOTSTRAP_MAX_RSS_BYTES=${MLF_BOOTSTRAP_MAX_RSS_BYTES:-5500000000}
 [[ "$MLF_BOOTSTRAP_MAX_RSS_BYTES" =~ ^[0-9]+$ ]] || { echo 'Invalid bootstrap RSS budget.' >&2; exit 2; }
-build=${1:-.mlf-build/bootstrap-stage1}
-test ! -e "$build" || { printf 'Use a fresh bootstrap directory: %s\n' "$build" >&2; exit 1; }
-mkdir -p "$build"
-build=$(cd "$build" && pwd)
-if [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
+if [ "$mode" != whole ] && [ "$MLF_BOOTSTRAP_MAX_RSS_BYTES" != 5500000000 ]; then
+  echo 'Manager handoff requires the release RSS budget of 5500000000 bytes.' >&2; exit 2
+fi
+if [ "$mode" != whole ] && [ "$GC_FREE_SPACE_DIVISOR" != 1 ]; then
+  echo 'Manager handoff requires the release GC_FREE_SPACE_DIVISOR of 1.' >&2; exit 2
+fi
+if [ "$mode" = --from-manager ]; then
+  test ! -s "$MLF_TEST_EVENTS" || { echo 'Expected a fresh dispatcher event sink.' >&2; exit 1; }
+  python3 -B "$scripts/verify-bootstrap-bridge.py" "$build" resume
+  # Keep the producer's original coordinate system with its unmodified timings.
+  mv "$build/timing/context.json" "$build/timing/bridge-context.json"
+  mv "$build/timing/host.txt" "$build/timing/bridge-host.txt"
+  cat "$build/bridge.events.jsonl" >> "$MLF_TEST_EVENTS"
+  export MLF_COMPILER="$build/current-seed/bin/emlf" MLF_PACKAGE_MANAGER="$build/current-seed/bin/mlfpkg"
+elif [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
   "$scripts/bootstrap-manager.sh" "$build/current-seed"
   export MLF_COMPILER="$build/current-seed/bin/emlf"
   export MLF_PACKAGE_MANAGER="$build/current-seed/bin/mlfpkg"
@@ -48,6 +81,11 @@ cat > "$MLF_TIMING_DIR/bin/clang" <<'SH'
 exec "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" clang "$MLF_TIMING_CLANG" "$@"
 SH
 chmod 755 "$MLF_TIMING_DIR/bin/"*
+if [ "$mode" = --from-manager ]; then
+  wrapper_hash=$(shasum -a 256 "$MLF_TIMING_DIR/bin/clang" | awk '{print $1}')
+  test "$wrapper_hash" = "$(jq -er '.toolchain.clang.sha256' "$build/manager-bootstrap/build-report.json")" || {
+    echo 'Resumed clang timing wrapper differs from its producer.' >&2; exit 1; }
+fi
 {
   date -u +%Y-%m-%dT%H:%M:%SZ
   uname -a
@@ -64,7 +102,7 @@ jq -n --arg commit "$(git rev-parse HEAD)" \
   --arg divisor "$GC_FREE_SPACE_DIVISOR" --arg initial "${GC_INITIAL_HEAP_SIZE:-}" --arg maximum "${GC_MAXIMUM_HEAP_SIZE:-}" \
   --argjson budget "$MLF_BOOTSTRAP_MAX_RSS_BYTES" \
   '{commit:$commit,compiler:{path:$compiler,sha256:$compiler_hash},seed_manager:{path:$manager,sha256:$manager_hash},clang:{path:$clang,sha256:$clang_hash},gc_environment:{GC_FREE_SPACE_DIVISOR:$divisor,GC_INITIAL_HEAP_SIZE:$initial,GC_MAXIMUM_HEAP_SIZE:$maximum},memory_budget_bytes:$budget,rss_units:"bytes",time_resolution_seconds:0.01}' > "$MLF_TIMING_DIR/context.json"
-release_pass
+if [ "$mode" != --from-manager ]; then release_pass; fi
 tail -n +1 -f "$MLF_TIMING_DIR/events.log" &
 logger=$!
 summarized=0
@@ -79,15 +117,17 @@ finish() {
   exit "$code"
 }
 trap finish EXIT
-release_begin bootstrap/macos/native-bridge
+if [ "$mode" != --from-manager ]; then release_begin bootstrap/macos/native-bridge; fi
 # Select the transition by source architecture, never by a mutable tool hint.
 if [ -f shared-sources.json ]; then
   # Measure the native manager rebuild separately from the GHC seed producer.
-  MLF_COMPILER="$MLF_TIMING_COMPILER" CC="$MLF_TIMING_DIR/bin/clang" \
-    "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" manager-bootstrap "$scripts/bootstrap-manager.sh" "$build/manager-bootstrap"
+  if [ "$mode" != --from-manager ]; then
+    MLF_COMPILER="$MLF_TIMING_COMPILER" CC="$MLF_TIMING_DIR/bin/clang" \
+      "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" manager-bootstrap "$scripts/bootstrap-manager.sh" "$build/manager-bootstrap"
+    MLF_TIMING_COMPILER=$(realpath "$(cat "$build/manager-bootstrap/compiler.path")")
+  fi
   export MLF_PACKAGE_MANAGER="$build/manager-bootstrap/bin/mlfpkg"
   # The rebuilt manager times this executable at launch. Pin its actual bytes.
-  MLF_TIMING_COMPILER=$(realpath "$(cat "$build/manager-bootstrap/compiler.path")")
   root_compiler="$MLF_TIMING_COMPILER"
   test -x "$MLF_TIMING_COMPILER"
   test -x "$MLF_PACKAGE_MANAGER"
@@ -122,7 +162,13 @@ else
     "$MLF_TIMING_DIR/context.json" > "$MLF_TIMING_DIR/context.tmp"
 fi
 mv "$MLF_TIMING_DIR/context.tmp" "$MLF_TIMING_DIR/context.json"
-release_pass
+if [ "$mode" != --from-manager ]; then release_pass; fi
+if [ "$mode" = --through-manager ]; then
+  python3 -B "$scripts/verify-bootstrap-bridge.py" "$build" producer
+  # A checkpoint carries raw samples. Only the full root publishes a budget verdict.
+  summarized=1
+  exit 0
+fi
 release_begin bootstrap/macos/fresh-candidate
 "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" package-manager "$PWD/mlfpkg" \
   --compiler "$root_compiler" --clang "$MLF_TIMING_DIR/bin/clang" \

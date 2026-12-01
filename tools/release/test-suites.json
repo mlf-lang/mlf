@@ -488,6 +488,16 @@
       "release/qualification-gate/linux-tests/skipped",
       "release/qualification-gate/linux-tests/pending",
       "release/qualification-gate/linux-tests/missing",
+      "release/qualification-gate/mac-bootstrap-manager/failure",
+      "release/qualification-gate/mac-bootstrap-manager/cancelled",
+      "release/qualification-gate/mac-bootstrap-manager/skipped",
+      "release/qualification-gate/mac-bootstrap-manager/pending",
+      "release/qualification-gate/mac-bootstrap-manager/missing",
+      "release/qualification-gate/mac-bootstrap-root/failure",
+      "release/qualification-gate/mac-bootstrap-root/cancelled",
+      "release/qualification-gate/mac-bootstrap-root/skipped",
+      "release/qualification-gate/mac-bootstrap-root/pending",
+      "release/qualification-gate/mac-bootstrap-root/missing",
       "release/qualification-gate/mac-bootstrap/failure",
       "release/qualification-gate/mac-bootstrap/cancelled",
       "release/qualification-gate/mac-bootstrap/skipped",
@@ -778,6 +788,7 @@
     "ids": [
       "release/ci/concurrency",
       "release/ci/required-checks",
+      "release/ci/bootstrap-checkpoints",
       "release/ci/hosted-guest",
       "release/ci/resource-and-output-bounds",
       "release/ci/async-platforms",
@@ -793,6 +804,16 @@
     ],
     "prefix": "release-seed-artifact/",
     "allow_skip": true,
+    "exact": true
+  },
+  "release-bootstrap-checkpoint": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/release/test-bootstrap-checkpoint.py"
+    ],
+    "prefix": "release-bootstrap-checkpoint/",
     "exact": true
   },
   "release-async-change-scope": {

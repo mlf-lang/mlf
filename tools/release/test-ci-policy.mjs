@@ -1,11 +1,16 @@
 // Policy is evaluated from parsed workflow values. Actionlint covers syntax;
 // the native partition and macOS suites execute their actual shell commands.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import {projectAdapterCommands} from './workflow-test-adapters.mjs';
 import {releaseTestEvent} from './test-events.mjs';
-import {readWorkflow, job, steps, actionSteps, actionStep, commandStep, list, paths,
+import {parseWorkflow, readWorkflow, job, steps, actionSteps, actionStep, commandStep, list, paths,
   expression, selected, render, clone, reformatted} from './workflow-model.mjs';
-import {successfulCalls} from './workflow-shell.mjs';
+import {shellCalls, successfulCalls} from './workflow-shell.mjs';
 
 const suite = 'release-ci-policy';
 let active;
@@ -135,6 +140,143 @@ check('required-checks', () => {
   const deps = readWorkflow('macos-dependencies'); verifyDependencyArtifact(deps); verifyDependencyArtifact(reformatted(deps));
   const changed = clone(deps); actionStep(job(changed,'consumer'),'actions/download-artifact').with.path = '.mlf-build/wrong';
   assert.throws(() => verifyDependencyArtifact(changed));
+});
+
+check('bootstrap-checkpoints', () => {
+  const build = '.mlf-build/bootstrap-stage1';
+  const receiver = './.github/actions/restore-bootstrap-checkpoint';
+  const verify = workflow => {
+    const gate = job(workflow, 'qualification-gate');
+    const manager = job(workflow, 'mac-bootstrap-manager');
+    assert.deepEqual(list(manager.needs), ['metadata']);
+    actionStep(manager, './.github/actions/macos-stage0-ghc');
+    const entries = [
+      ['mac-bootstrap-manager', 'tools/release/timed-bootstrap.sh', [build, '--through-manager']],
+      ['mac-bootstrap-root', 'python3', ['-B', 'tools/testing/run.py', 'bootstrap-macos-native',
+        '--report', '/checkout/.mlf-build/mac-bootstrap-root-framework.json', '--', build, '--from-manager']],
+      ['mac-bootstrap', 'tools/release/export-bootstrap-llvm.sh', [build]],
+    ];
+    for (const [name, command, args] of entries) {
+      const stage = job(workflow, name);
+      const step = commandStep(stage, command === 'python3' ? 'tools/testing/run.py bootstrap-macos-native' : command);
+      const env = {...workflow.env, ...stage.env, ...step.env, GITHUB_WORKSPACE: '/checkout'};
+      assert.equal(env.GC_FREE_SPACE_DIVISOR, '1');
+      assert.equal(stage['runs-on'], 'macos-26');
+      assert.equal(stage['timeout-minutes'], 360);
+      assert.deepEqual(successfulCalls(step.run, {env, commands: [command]}).map(call => call.argv),
+        [[command, ...args]]);
+    }
+    for (const [phase, next] of [['manager', 'mac-bootstrap-root'], ['root', 'mac-bootstrap']]) {
+      const name = 'mac-bootstrap-' + phase;
+      const producer = job(workflow, name);
+      const consumer = job(workflow, next);
+      assert.ok(list(gate.needs).includes(name));
+      assert.deepEqual(list(consumer.needs), ['metadata', name]);
+      assert.equal(consumer.if, undefined);
+      assert.deepEqual(actionStep(consumer, 'actions/checkout').with, {ref: '${{ needs.metadata.outputs.source }}'});
+      const restore = actionStep(consumer, receiver);
+      assert.equal(restore.with.phase, phase);
+      assert.equal(restore.with['producer-attempt'], '${{ needs.' + name + '.outputs.attempt }}');
+      const upload = actionSteps(producer, 'actions/upload-artifact')
+        .find(step => step.with.name === name + '-${{ github.run_attempt }}');
+      assert.ok(upload);
+      assert.equal(upload.if, undefined);
+      assert.equal(upload.with['if-no-files-found'], 'error');
+      const pack = commandStep(producer, 'bootstrap-checkpoint.py pack ' + phase);
+      assert.equal(producer.outputs.attempt, '${{ steps.' + pack.id + '.outputs.attempt }}');
+      assert.ok(steps(producer).indexOf(pack) < steps(producer).indexOf(upload));
+      for (const key of ['artifact-id', 'artifact-digest', 'manifest-digest']) {
+        assert.equal(restore.with[key], '${{ needs.' + name + '.outputs.' + key + ' }}');
+        const id = key === 'manifest-digest' ? pack.id : upload.id;
+        assert.equal(producer.outputs[key], '${{ steps.' + id + '.outputs.' + key + ' }}');
+      }
+      const diagnostic = actionSteps(producer, 'actions/upload-artifact').find(step => step.if === 'always()');
+      assert.ok(paths(diagnostic).includes(build + '/timing/'));
+      assert.ok(paths(diagnostic).includes(build + '/bridge.events.jsonl'));
+      assert.ok(paths(diagnostic).includes(build + '/manager-bootstrap/**/*.json'));
+      const entry = phase === 'manager' ? 'tools/testing/run.py bootstrap-macos-native' : 'tools/release/export-bootstrap-llvm.sh';
+      assert.ok(steps(consumer).indexOf(restore) < steps(consumer).indexOf(commandStep(consumer, entry)));
+    }
+    const exporter = job(workflow, 'mac-bootstrap');
+    assert.deepEqual(actionSteps(exporter, 'actions/upload-artifact').map(step => step.with.name),
+      ['portable-llvm', 'mac-candidate', 'platform-bootstrap-diagnostics']);
+    for (const name of ['mac-prerequisites', 'linux-candidate', 'windows']) {
+      assert.deepEqual(list(job(workflow, name).needs), ['metadata', 'mac-bootstrap']);
+    }
+  };
+  verify(qualify);
+  verify(reformatted(qualify));
+  const wrong = clone(qualify);
+  job(wrong, 'mac-bootstrap').needs = ['metadata', 'mac-bootstrap-manager'];
+  assert.throws(() => verify(wrong));
+  const stale = clone(qualify);
+  actionStep(job(stale, 'mac-bootstrap-root'), receiver).with['artifact-id'] = '123';
+  assert.throws(() => verify(stale));
+
+  const action = parseWorkflow(fs.readFileSync(receiver + '/action.yml', 'utf8')).runs;
+  const restore = commandStep(action, 'bootstrap-checkpoint.py restore');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mlf-checkpoint-policy-'));
+  try {
+    // Exercise the composite's actual download script, ZIP extraction and digest
+    // checks. Only the network and the separately tested checkpoint parser are mocked.
+    const archive = path.join(temp, 'artifact.zip');
+    const manifest = Buffer.from('{}\n');
+    const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+    fs.writeFileSync(path.join(temp, 'manifest.json'), manifest);
+    fs.writeFileSync(path.join(temp, 'state.tar.gz'), 'stand-in for the authenticated inner archive');
+    execFileSync('zip', ['-q', archive, 'manifest.json', 'state.tar.gz'], {cwd: temp});
+    const zipDigest = digest(fs.readFileSync(archive));
+    fs.writeFileSync(path.join(temp, 'gh'), `#!/bin/sh
+set -eu
+test "$1" = api
+case "$2" in
+  --paginate)
+    test "$3" = --slurp
+    test "$4" = 'repos/example/repo/actions/runs/42/artifacts?per_page=100'
+    printf '[{"artifacts":[%s]}]\n' "$ROW" ;;
+  --help) echo --allow-escape-sequences ;;
+  repos/example/repo/actions/artifacts/12/zip) test "$3" = --allow-escape-sequences; cat "$ZIP" ;;
+  *) exit 45 ;;
+esac
+`, {mode: 0o755});
+    const row = {id: 12, name: 'mac-bootstrap-manager-2', expired: false, digest: 'sha256:' + zipDigest,
+      workflow_run: {id: 42, head_sha: 'c'.repeat(40)}};
+    const input = path.join(temp, 'bootstrap-input');
+    const env = {PATH: temp + path.delimiter + process.env.PATH, RUNNER_TEMP: temp,
+      PHASE: 'manager', ARTIFACT_ID: '12', ARTIFACT_DIGEST: zipDigest, MANIFEST_DIGEST: digest(manifest),
+      MLF_BOOTSTRAP_PRODUCER_ATTEMPT: '2', GITHUB_REPOSITORY: 'example/repo', GITHUB_RUN_ID: '42',
+      GITHUB_RUN_ATTEMPT: '2', GITHUB_SHA: row.workflow_run.head_sha, ZIP: archive};
+    const inspect = (artifact, extra = {}) => {
+      fs.rmSync(input, {recursive: true, force: true});
+      return shellCalls(restore.run, {env: {...env, ROW: JSON.stringify(artifact), ...extra}});
+    };
+    for (const attempt of ['2', '3']) {
+      const result = inspect(row, {GITHUB_RUN_ATTEMPT: attempt});
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.calls.map(call => call.argv),
+        [['python3', '-B', 'tools/release/bootstrap-checkpoint.py', 'restore', 'manager', build, input]]);
+      assert.deepEqual(fs.readFileSync(path.join(input, 'manifest.json')), manifest);
+    }
+    const reject = (artifact, extra) => {
+      const result = inspect(artifact, extra);
+      assert.notEqual(result.status, 0, JSON.stringify({artifact, extra}));
+      assert.deepEqual(result.calls, []);
+    };
+    for (const changed of [{id:13}, {name:'mac-bootstrap-manager-1'}, {name:'mac-bootstrap-root-2'},
+      {expired:true}, {digest:'sha256:' + 'e'.repeat(64)}, {workflow_run:{...row.workflow_run, id:41}},
+      {workflow_run:{...row.workflow_run, head_sha:'a'.repeat(40)}}]) {
+      reject({...row, ...changed});
+    }
+    for (const extra of [{ARTIFACT_ID:''}, {ARTIFACT_DIGEST:''}, {MANIFEST_DIGEST:'e'.repeat(64)},
+      {GITHUB_RUN_ATTEMPT:'1'}, {MLF_BOOTSTRAP_PRODUCER_ATTEMPT:''}]) reject(row, extra);
+    const original = shellCalls('tools/release/download-artifact.sh 42 "$NAME" "$RUNNER_TEMP/legacy" "$GITHUB_SHA"',
+      {env: {...env, NAME: row.name, ROW: JSON.stringify(row)}});
+    assert.equal(original.status, 0, original.stderr);
+    fs.appendFileSync(archive, 'modified ZIP');
+    reject(row);
+  } finally {
+    fs.rmSync(temp, {recursive:true, force:true});
+  }
 });
 
 check('hosted-guest', () => {
