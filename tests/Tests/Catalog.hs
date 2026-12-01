@@ -19,6 +19,8 @@ module Tests.Catalog where {
   purposes = O.words "regression conformance robustness performance reproducibility";
   techniques =
     O.words "regression property-based differential metamorphic fault-injection fixed-point";
+  backendMatrixRows :: Int;
+  backendMatrixRows = 599;
   campaigns = O.words "unit packages backends port parity self-host";
   unitIds =
     O.words
@@ -405,7 +407,7 @@ module Tests.Catalog where {
              ("catalog changed preserved campaign: " ++ name))
         campaigns;
       ensure
-        ((matrixRows (forUnit catalog "backends") == 593) &&
+        ((matrixRows (forUnit catalog "backends") == backendMatrixRows) &&
          (S.sum
             (S.map
                (\entry ->

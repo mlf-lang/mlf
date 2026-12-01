@@ -1428,7 +1428,8 @@ module Package.Build where {
     ignored <- cachedCheckedResult b nativeLibraryKind inputs validate (\work -> do {
       let { ir = work ++ "/library.ll"; contract = work ++ "/contract.json" };
       options <- nativeRequest b work (J.object [(,) "kind" (J.str "library"),
-        (,) "identity" (J.str identity), (,) "contract" (J.str contract)]);
+        (,) "identity" (J.str identity), (,) "contract" (J.str contract),
+        (,) "checked_closure" (J.get "checked_closure" inputs)]);
       emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
       status <- J.read contract;
       if eqString (J.getText "status" "" status) "eligible" then do {
@@ -1538,7 +1539,12 @@ module Package.Build where {
     J.write plan (info [(,) "format" (J.str Native.pinnedPlanFormat),
       (,) "target_sha256" (J.str targetHash), (,) "dependencies" (J.Array (S.map (J.get "pinned") rows))]);
     digest <- fileDigest plan;
+    let { checkedPin row = case J.get "checked" (J.getObject "pinned" row) of {
+            pinned@(J.Object _) -> Just ((,) (J.getText "path" "" pinned) (J.get "sha256" pinned));
+            _ -> Nothing
+          } };
     nativeRequest b work (J.object [(,) "kind" (J.str "program"), (,) "dependencies" (J.str plan),
+      (,) "checked_unfoldings" (J.object (S.mapMaybe checkedPin rows)),
       (,) "sha256" (J.str digest), (,) "target" (J.str target), (,) "report" (J.str report)])
   };
   nativeChoiceKey row = J.Object (S.filter (\((,) key _) -> S.not (eqString key "contract")) (J.items row));

@@ -62,8 +62,7 @@ module MLF.PreparedCompiler
             let { owner = Artifact.crateId (Libraries.libraryInterface recorded) };
             object <- maybe (Left "prepared native crate is missing") Right
               (find (\value -> eqString owner (Artifact.crateId (Artifact.objectInterface value))) objects);
-            result <- NativeCrate.emitLibrary (Libraries.objectHash recorded)
-              (map Artifact.objectInterface objects) object;
+            result <- NativeCrate.emitLibraryFromObjects (Libraries.objectHash recorded) objects object;
             result
           };
           _ -> Left "native library emission requires one crate; use the installation producer for a provider set"

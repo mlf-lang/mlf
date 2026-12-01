@@ -185,8 +185,8 @@ module MLF.Entry.Emlf where {
   };
   emitLibraryStage arguments = case arguments of {
     [file, "--native-request", request] -> do {
-      (,) identity contract <- NativeCommand.libraryRequest request;
-      ioBind (NativeCommand.emitLibrary file identity contract) printChunks
+      (,,) identity contract proof <- NativeCommand.libraryRequest request;
+      ioBind (NativeCommand.emitLibrary file identity contract proof) printChunks
     };
     _ -> fatal crateUsage
   };

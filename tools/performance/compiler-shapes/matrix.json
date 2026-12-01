@@ -94,6 +94,7 @@
     "boxed_closure_factory": {"label": "Boxed closure factory", "default": false, "work": "n calls allocate closures with two captures through the same constructor worker"},
     "retained_curried_job_list": {"label": "Cold library of curried jobs", "default": false, "matched_zero": true, "work": "n escaping six-argument closures in one Jobs declaration, reused by an independent consumer"},
     "retained_curried_dependencies": {"label": "Cold curried library, consumer and entry", "default": false, "work": "n escaping six-argument closures through a two-stage dependency graph"},
+    "tail_forwarding_import": {"label": "Tail recursion through an imported branch", "default": false, "work": "n recursive callers forward a result through a small polymorphic function defined in a separately compiled crate"},
     "retained_packet_dependency": {"label": "Cold packet library and consumer", "default": false, "work": "n functions from a freshly checked packet library, linked and exercised by Main"},
     "delayed_packet_fanout": {"label": "Delayed packet fan-out", "default": false, "work": "n consumers inspect a shared packet, force its left field and conditionally force its right field"},
     "wide_thunk_captures": {"label": "Wide thunk captures", "default": false, "work": "n suspended row fields each capture eight ready operands, with a runtime selector forcing one field"},
