@@ -262,6 +262,7 @@ class SerialLock:
     def __init__(self, work):
         self.path = Path(work) / '.reproduction.lock'
     def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.stream = self.path.open('a+')
         try:
             fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
