@@ -510,6 +510,7 @@
     ],
     "ids": [
       "release/unit-evidence/valid",
+      "release/unit-evidence/sdk-archive",
       "release/unit-evidence/envelope/incomplete",
       "release/unit-evidence/envelope/wrong-implementation",
       "release/unit-evidence/envelope/wrong-group",
