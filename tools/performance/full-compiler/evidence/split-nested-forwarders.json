@@ -1,0 +1,124 @@
+{
+  "scope": "Follow saturated chains of closed imported selectors to recursive calls on the native split path.",
+  "parent": "44836398d896eac4f7b2b5b74297db31430c64c6",
+  "compiler_source_sha256": "dfc17c39a9b572bbcba6227f489da90116ae407e271b9b93ee64777fecba38c9",
+  "registered_test_source_sha256": "ac6f577d999831c467b5b920432273f6789b1b75fea3569c1e39d69bddb89ed1",
+  "combined_bootstrap": {
+    "exact": true,
+    "source_identity": "builtin-source-v1:ed04929de1749df24134f0ffdcbd009fb7629735fb1c93892a8daca9558a6596",
+    "producer": "ac636a821baf65361c56a332293e9627d7e2b3972d1ee0c7a155d7e5279ca85b",
+    "builtin_sha256": "215e291a44ae1bb36a774579095084e6af84d51bf543cd1033c9f0004eb3d87a",
+    "commands": 18
+  },
+  "isolated_implementation": {
+    "bootstrap": {
+      "exact": true,
+      "source_identity": "builtin-source-v1:2075670c4c6b84197b97346ccf8495dfecb50b5f93dd49cae34931396d98186e",
+      "producer": "8fb31480711436d446c0711a1425e8f8575ede58a9e20179073f9d189bd335fb",
+      "builtin_sha256": "40fb42f84602acf1435dde193c68b3ffca13206d4ef17def79d61becb8cc8255",
+      "commands": 18
+    },
+    "ordinary_split_two_tools": {
+      "report": "1cd505d4fe931e4d823177003381639163279c8bebf5ff36fc98a05ed87b9064",
+      "strategies": [
+        {
+          "crate-layout": "multi",
+          "link-mode": "native",
+          "schedule": "split",
+          "target": "emlf"
+        },
+        {
+          "crate-layout": "multi",
+          "link-mode": "native",
+          "schedule": "split",
+          "target": "mlfpkg"
+        }
+      ],
+      "commands": 34,
+      "products": {
+        "emlf": "0e54ca40aa527209e2d3cd5eaf5a80084e1cc843060a6e5fc1bb652e1bd405e3",
+        "mlfpkg": "4f0a0f60f33ce756da57452ece0f98faa18ee3c5485da5189c272450f81ed522"
+      }
+    },
+    "default_stack_bytes": 8388608,
+    "crate": "mlf-llvm/0.3.0/library",
+    "frozen103_checked_sha256": {
+      "native": {
+        "mlfci": "eb800c0f735d41a9873cff3a519337ebf1a2511f691c447b116845ec2d5c1b33",
+        "mlfco": "90c7f50a404d5f58869b75b95b7756fb4047248328fc38c99373f0b762d58cc2"
+      },
+      "host-control": {
+        "mlfci": "eb800c0f735d41a9873cff3a519337ebf1a2511f691c447b116845ec2d5c1b33",
+        "mlfco": "90c7f50a404d5f58869b75b95b7756fb4047248328fc38c99373f0b762d58cc2"
+      }
+    },
+    "note": "The isolated producer keeps the original scope comparison and exercises nested forwarding without the ordered-map change."
+  },
+  "three_package_native_and_ghc": {
+    "ghc": {
+      "executable_sha256": "488dcabb7206b0494eda975f82f2640d9fc33a66ad782cbe4d59f0e53203b2a5",
+      "commands": 21,
+      "successful_deep_inputs": [
+        [
+          0,
+          65536
+        ],
+        [
+          0,
+          1000000
+        ],
+        [
+          1,
+          65536
+        ]
+      ],
+      "failures": []
+    },
+    "parent": {
+      "executable_sha256": "9c7692954e64e5d9b658ed72678847806c0102002410e50e20f2c87f51b7bfd8",
+      "commands": 18,
+      "successful_deep_inputs": [],
+      "failures": [
+        [
+          0,
+          32768,
+          -11
+        ],
+        [
+          1,
+          32768,
+          -11
+        ]
+      ]
+    },
+    "candidate": {
+      "executable_sha256": "349f79def1e16f8f95bbf13f7df43c2a337ec2e3a4dd5b9b30337629fcab1126",
+      "commands": 21,
+      "successful_deep_inputs": [
+        [
+          0,
+          65536
+        ],
+        [
+          0,
+          1000000
+        ],
+        [
+          1,
+          65536
+        ]
+      ],
+      "failures": []
+    }
+  },
+  "registered_test": {
+    "case": "native-library/package-dependency-cli",
+    "receipt_sha256": "b677790144236422266db9e19f3c3afba5dd7a267e790a7416b29d7373bac2fa",
+    "checks_passed": 23,
+    "expected_rejection": [
+      "pinned-without-implementation"
+    ],
+    "immutable_inputs_verified_after": true
+  },
+  "performance_claim": "These are stack-depth and output-equivalence checks. End-to-end cold timings are recorded separately."
+}

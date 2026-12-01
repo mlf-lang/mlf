@@ -89,21 +89,30 @@ module Bootstrap.NativeCrate
     walk = tailSites aliases recursive;
     plain = (,) term [];
     mapBody build body = let { part = walk body } in (,) (build (fst part)) (snd part);
-    recursiveCall value = case X.applications value of {
-      (,) (XEVar name) ((:) _ _) -> IS.member (X.nameId name) recursive;
-      _ -> False
+    -- Discover candidate imports from actual paths to a recursive call.
+    -- During rewriting, each hop must be a saturated, checked unfolding
+    -- whose body can return this particular argument.
+    discover value = case callParts value [] of {
+      Just ((,) name args) -> if null args then (,) False [] else
+        if IS.member (X.nameId name) recursive then (,) True [] else let {
+          paths = filter fst (map discover args)
+        } in if null paths then (,) False [] else (,) True ((:) name (concatMap snd paths));
+      Nothing -> (,) False []
     };
-    call = if IS.null recursive then plain else case X.applications (X.erase term) of {
-      (,) (XEVar name) args -> if not (any recursiveCall args) then plain else let {
-        rewrite = case IM.lookup (X.nameId name) aliases of {
-          Just ((,,) alias arity forwarded) -> if length args == arity &&
-            any (\row -> IS.member (fst row) forwarded && recursiveCall (snd row)) (indexed args)
-            then replaceCallHead alias term else term;
-          Nothing -> term
-        }
-      } in (,) rewrite [name];
-      _ -> plain
-    }
+    rewrite value = let { unchanged = (,) False value } in case callParts value [] of {
+      Just ((,) name args) -> if null args then unchanged else
+        if IS.member (X.nameId name) recursive then (,) True value else
+        case IM.lookup (X.nameId name) aliases of {
+          Just ((,,) alias arity forwarded) -> if length args /= arity then unchanged else let {
+            one ((,) index arg) = if IS.member index forwarded then rewrite arg else (,) False arg;
+            parts = map one (indexed args)
+          } in if any fst parts then (,) True (replaceCall alias (reverse (map snd parts)) value)
+               else unchanged;
+          Nothing -> unchanged
+        };
+      Nothing -> unchanged
+    };
+    call = if IS.null recursive then plain else (,) (snd (rewrite term)) (snd (discover term))
   } in case term of {
     XTypeAbs n ty body -> mapBody (XTypeAbs n ty) body;
     XTypeApp body proof -> mapBody (\rhs -> XTypeApp rhs proof) body;
@@ -136,10 +145,21 @@ module Bootstrap.NativeCrate
     _ -> plain
   };
   indexed xs = mapIndexed (\i x -> (,) i x) xs;
-  replaceCallHead alias term = case term of {
+  callParts :: XTerm -> [] XTerm -> Maybe ((,) XName ([] XTerm));
+  callParts term args = case term of {
+    XVarTerm name -> Just ((,) name args);
+    XInstantiationSpine name _ -> Just ((,) name args);
+    XTypeApp f _ -> callParts f args;
+    XApp f a -> callParts f ((:) a args);
+    _ -> Nothing
+  };
+  replaceCall alias arguments term = case term of {
     XVarTerm _ -> XVarTerm alias;
-    XTypeApp f p -> XTypeApp (replaceCallHead alias f) p;
-    XApp f a -> XApp (replaceCallHead alias f) a;
+    XTypeApp f p -> XTypeApp (replaceCall alias arguments f) p;
+    XApp f _ -> case arguments of {
+      (:) a rest -> XApp (replaceCall alias rest f) a;
+      [] -> term
+    };
     XInstantiationSpine _ rows -> XInstantiationSpine alias rows;
     _ -> term
   };
