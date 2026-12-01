@@ -3706,6 +3706,40 @@ nestedInstantiationChecks = do
   compareProof scheme (T.XThen (T.XInner (T.XBottom (via "Higher" int))) (error "forced later proof"))
   compareProof int (T.XInner (error "forced inner proof of non-quantifier"))
 
+denseGraphPlanChecks :: IO ()
+denseGraphPlanChecks = do
+  let shared = W.VNode 17 [W.VText "型λ😀",W.VBits (-3),W.VInt 7]
+      wide = W.VNode 99 [W.VNode 43 [W.VInt i,shared] | i <- [0..2047]]
+      roots = [wide,shared,wide]
+      require (T.Left reason) = fail (H.unpack reason)
+      require (T.Right value) = pure value
+      nodeShape node = case node of
+        W.GInt value -> (0,value,"",[])
+        W.GBits value -> (1,value,"",[])
+        W.GText value -> (2,0,H.unpack value,[])
+        W.GNode tag children -> (3,tag,"",children)
+      snapshot graph = do
+        nodes <- mapM (\i -> do
+          shape <- nodeShape <$> require (W.lookupGraphNode graph i)
+          depth <- require (W.graphNodeDepth graph i)
+          pure (shape,depth)) [0..W.graphNodeCount graph-1]
+        stats <- require (W.graphResourceStats graph)
+        expanded <- require (W.graphExpandedWork graph)
+        admitted <- require (W.graphAdmittedWork graph)
+        pure (W.graphRoots graph,nodes,expanded,admitted,
+              map ($ stats) [W.resourceBytes,W.resourceNodes,W.resourceEdges,W.resourceSymbols,
+                             W.resourceSymbolBytes,W.resourceDepth,W.resourceMaxSymbolBytes,
+                             W.resourceExpandedNodes,W.resourceExpandedTextBytes,W.resourceExpandedWork])
+  forM_ [W.defaultLimits,W.indexedTextLimits] $ \limits -> do
+    plan <- require (W.prepareGraphPlan limits roots)
+    planned <- require (W.realizeGraphPlan plan)
+    check "the planner shares distinct scalar and constructor entries" 4100 (W.graphNodeCount planned)
+    bytes <- W.encode limits 8 roots >>= require
+    decoded <- W.decodeGraph limits 8 bytes >>= require
+    expected <- snapshot decoded
+    actual <- snapshot planned
+    check "planned and decoded postorder IDs, values, depths and resource charges" expected actual
+
 applicationPatternChecks = do
   let named text fields = W.VNode 82 [W.VText text,W.VNode 1 fields]
       names = [named "A" [],named "長😀" [],named "A" [],named "長😀" [W.VInt 2],named "A" []]
@@ -4651,6 +4685,7 @@ main = do
   protectionChecks
   projectedBindingChecks
   fragmentFingerprintChecks
+  denseGraphPlanChecks
   applicationPatternChecks
   nestedInstantiationChecks
   importConventionChecks

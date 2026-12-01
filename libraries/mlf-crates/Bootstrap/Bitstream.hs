@@ -1751,32 +1751,36 @@ module Bootstrap.Bitstream (
   -- its children, charges every expanded occurrence, and checks depth, table
   -- counts and byte limits. Disk bytes always go through the separate decoder.
   graphFromPlan :: Limits -> Tables -> Either String Graph;
-  graphFromPlan limits (Tables symbols entries roots symbolCount _ rootCount _) = do {
+  graphFromPlan limits (Tables symbols entries roots symbolCount nodeCount rootCount _) = do {
     let { table = IM.fromDistinctAscList (zip (range 0 (symbolCount - 1)) symbols) };
-    nodes <- materializeEntries limits table entries 0 IM.empty;
+    nodes <- runST (stBind (V.fixedFilled nodeCount (panic "uninitialized binary graph node")) (\builder ->
+      materializePlanEntries limits table builder entries 0));
     graphPlanRoots limits nodes rootCount roots 0 0;
-    Right (Graph (indexesText limits) nodes roots)
+    Right (DenseGraph (indexesText limits) nodes roots (denseMaterialize (V.toList nodes)))
   };
-  materializeEntries limits symbols entries index nodes = case entries of {
-    [] -> Right nodes;
-    (:) entry rest -> do {
-      parsed <- buildParsed limits symbols nodes entry;
-      let { next = IM.insert index parsed nodes } in
-        seq next (materializeEntries limits symbols rest (index + 1) next)
-    }
+  -- Planner entries have the same dense postorder as decoded wire entries.
+  -- Each child is initialized before its parent. Freeze after all entries
+  -- pass the shared depth and work checks; retain lazy Value materialization.
+  materializePlanEntries :: forall s. Limits -> IntMap Symbol -> V.FixedBuilder s DecodeId DenseInput ->
+    [] Entry -> Int -> ST s (Either String (V.IndexVec DecodeId DenseInput));
+  materializePlanEntries limits symbols builder entries index = case entries of {
+    [] -> stBind (V.fixedFreeze builder) (\nodes -> stReturn (Right nodes));
+    (:) entry rest -> stBind (denseInsert limits symbols builder index entry) (\result -> case result of {
+      Left message -> stReturn (Left message);
+      Right () -> let { next = index + 1 } in seq next (materializePlanEntries limits symbols builder rest next)
+    })
   };
-  graphPlanRoots :: Limits -> IntMap Parsed -> Int -> [] Int -> Int -> Int -> Either String ();
+  graphPlanRoots :: Limits -> V.IndexVec DecodeId DenseInput -> Int -> [] Int -> Int -> Int -> Either String ();
   graphPlanRoots limits nodes count roots index work = case roots of {
     [] -> ensure (index == count) "binary root count mismatch";
     (:) root rest -> do {
       ensure (index < count) "binary root count mismatch";
-      case IM.lookup root nodes of {
+      case denseLookup nodes root of {
         Nothing -> Left "binary root reference out of range";
-        Just parsed -> do {
-          ensure (parsedWork parsed <= maxExpandedWork limits - work)
-            "binary expanded root-work limit exceeded";
+        Just (DenseInput _ _ used _) -> do {
+          ensure (used <= maxExpandedWork limits - work) "binary expanded root-work limit exceeded";
           nextIndex <- measuredAdd index 1;
-          nextWork <- measuredAdd work (parsedWork parsed);
+          nextWork <- measuredAdd work used;
           graphPlanRoots limits nodes count rest nextIndex nextWork
         }
       }
@@ -2260,7 +2264,7 @@ module Bootstrap.Bitstream (
   });
   -- Keep every read of one entry and its write in the same world-state
   -- action, rather than crossing the IO boundary for each child edge.
-  denseChildrenMeta :: Limits -> V.FixedBuilder IOWorld DecodeId DenseInput -> [] Int -> Int -> Int -> ST IOWorld (Either String ((,) Int Int));
+  denseChildrenMeta :: forall s. Limits -> V.FixedBuilder s DecodeId DenseInput -> [] Int -> Int -> Int -> ST s (Either String ((,) Int Int));
   denseChildrenMeta limits nodes children depth work = case children of {
     [] -> stReturn (Right ((,) depth work));
     (:) index rest -> stBind (V.fixedGet nodes (V.fromInt index)) (\checked ->
@@ -2271,7 +2275,7 @@ module Bootstrap.Bitstream (
           else seq nextDepth (seq nextWork (denseChildrenMeta limits nodes rest nextDepth nextWork))
       })
   };
-  denseInsert :: Limits -> IntMap Symbol -> V.FixedBuilder IOWorld DecodeId DenseInput -> Int -> Entry -> ST IOWorld (Either String ());
+  denseInsert :: forall s. Limits -> IntMap Symbol -> V.FixedBuilder s DecodeId DenseInput -> Int -> Entry -> ST s (Either String ());
   denseInsert limits symbols nodes index entry =
     let { write depth work text = stBind (V.fixedSet nodes (V.fromInt index) (DenseInput entry depth work text))
             (\_ -> stReturn (Right ())) } in
