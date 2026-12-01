@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {projectAdapterCommands} from './workflow-test-adapters.mjs';
@@ -19,6 +20,7 @@ const projected = value => {
   }
   return copy;
 };
+const composite = name => parseWorkflow(fs.readFileSync('.github/actions/'+name+'/action.yml','utf8')).runs;
 const native = value => job(value,'native');
 const command = (value, needle) => commandStep(native(value),needle);
 const campaignStep = (value, group) => {
@@ -89,7 +91,16 @@ function verifyPartition(value) {
 
   assert.ok(Object.keys(entry.strategy.matrix).every(key=>['include','exclude'].includes(key)));
   assert.deepEqual(entry.strategy.matrix.exclude || [],[]);
-  const legs=entry.strategy.matrix.include;
+  const optimizer=job(value,'optimizer'), upstream=job(value,'ghc-o0');
+  assert.deepEqual(list(entry.needs),['ghc-o0']);
+  assert.equal(optimizer.needs,undefined);
+  assert.equal(optimizer.strategy['fail-fast'],false);
+  assert.equal(optimizer['continue-on-error'],undefined);
+  assert.equal(upstream.needs,undefined);
+  assert.equal(upstream['continue-on-error'],undefined);
+  assert.deepEqual(entry.strategy.matrix.include.map(leg=>leg.optimization),Array(6).fill('0'));
+  assert.equal(optimizer.strategy.matrix.include.length,1);
+  const legs=[...entry.strategy.matrix.include,...optimizer.strategy.matrix.include];
   assert.deepEqual(legs.filter(leg=>String(leg.optimization)==='0').map(leg=>leg.backend_shard).sort(),[1,2,3,4,5,6]);
   assert.deepEqual(legs.filter(leg=>leg.suite==='routine').map(leg=>leg.backend_shard),[1]);
   assert.deepEqual(legs.filter(leg=>String(leg.optimization)!=='0').map(leg=>[leg.suite,String(leg.optimization)]),[['optimizer','2']]);
@@ -100,27 +111,40 @@ function verifyPartition(value) {
     assert.equal(selected(entry,{github:{event_name,event:{pull_request:{labels:[]}}},inputs:{windows_runtime_only}}),
       event_name !== 'workflow_dispatch' || !windows_runtime_only);
   }
-  const producer=command(value,'--bootstrap-only');
-  const install=command(value,'tools/release/cleanup-ghc-install.py');
+  const install=actionStep(entry,'./.github/actions/shared-ghc-install');
+  const compile=command(value,'--bootstrap-only');
+  const producer=command(value,'.producer_host ==');
+  const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
   const regeneration=command(value,'tools/shared/generate_builtin_evidence.py');
-  assert.ok(producer.id);
-  enclosingSeconds(value,regeneration);
   const checkout=actionStep(entry,'actions/checkout');
   assert.equal(checkout.if,undefined);
-  assert.ok(entry.steps.indexOf(actionStep(entry,'./.github/actions/linux-ghc-bindist')) < entry.steps.indexOf(install));
-  assert.ok(entry.steps.indexOf(producer) < entry.steps.indexOf(regeneration));
-  assert.ok(entry.steps.indexOf(regeneration) < entry.steps.indexOf(command(value,'tools/performance/crate-query-graph/verify.py')));
+  for (const [installed,built,level] of [
+    [install,compile,'2'],
+    [actionStep(upstream,'./.github/actions/shared-ghc-install'),commandStep(upstream,'--bootstrap-only'),'0'],
+  ]) {
+    const owner=level==='2'?entry:upstream;
+    assert.ok(owner.steps.indexOf(installed)<owner.steps.indexOf(built));
+    const options={env:{RUNNER_TEMP:'/tmp/cache'},commands:['python3']};
+    const calls=argvCalls(built,{},options);
+    assert.deepEqual(calls,[{argv:['python3','tools/shared/build.py','--bootstrap-only','--optimization',level,
+      '--build-dir','.mlf-build/shared-ghc','--object-cache','/tmp/cache/prior-objects']}]);
+    requireFailurePropagation(built.run,options,calls);
+  }
+  assert.ok(entry.steps.indexOf(compile)<entry.steps.indexOf(regeneration));
+  assert.ok(entry.steps.indexOf(receive)<entry.steps.indexOf(producer));
+  assert.ok(entry.steps.indexOf(producer)<entry.steps.indexOf(command(value,'tools/performance/crate-query-graph/verify.py')));
   for (const leg of legs) {
+    assert.equal(selected(compile,{matrix:leg}),leg.optimization==='2');
+    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2');
+    assert.equal(selected(receive,{matrix:leg}),leg.optimization==='0');
     assert.equal(selected(producer,{matrix:leg}),true);
-    assert.equal(selected(install,{matrix:leg}),true);
-    const calls=argvCalls(producer,{matrix:leg},{commands:['python3','jq']});
-    assert.equal(calls.length,2);
-    assert.deepEqual(calls[0].argv,['python3','tools/shared/build.py','--bootstrap-only','--optimization',String(leg.optimization),'--build-dir','.mlf-build/shared-ghc']);
-    assert.deepEqual([calls[1].argv[0],calls[1].argv[1],calls[1].argv[3]],['jq','-e','.mlf-build/shared-ghc/receipt.json']);
-    expectProducerQuery(calls[1].argv[2]);
-    requireFailurePropagation(render(producer.run,{matrix:leg}),{commands:['python3','jq']},calls);
+    const calls=argvCalls(producer,{matrix:leg},{commands:['jq']});
+    assert.equal(calls.length,1);
+    assert.deepEqual([calls[0].argv[0],calls[0].argv[1],calls[0].argv[3]],['jq','-e','.mlf-build/shared-ghc/receipt.json']);
+    expectProducerQuery(calls[0].argv[2]);
+    requireFailurePropagation(render(producer.run,{matrix:leg}),{commands:['jq']},calls);
     for (const failed of [false,true]) for (const outcome of ['success','failure','skipped']) {
-      assert.equal(selected(regeneration,{...context(leg,{[producer.id]:outcome}),failure:()=>failed}),failed && outcome==='failure');
+      assert.equal(selected(regeneration,{...context(leg,{[compile.id]:outcome}),failure:()=>failed}),failed && outcome==='failure');
     }
   }
   const regenerationCalls=argvCalls(regeneration);
@@ -299,7 +323,13 @@ function verifyInstall(value) {
     fs.chmodSync(path.join(unpacked,'configure'),0o755);
     fs.writeFileSync(path.join(root,'ghc/bin/ghc'),'#!/bin/bash\nprintf \'%s\\0\' "$(($# + 1))" ghc "$@" >&3\nprintf \'%s\\n\' "$FIXTURE_GHC_VERSION"\n');
     fs.chmodSync(path.join(root,'ghc/bin/ghc'),0o755);
-    const step=command(value,'tools/release/cleanup-ghc-install.py');
+    const action=composite('shared-ghc-install');
+    const step=commandStep(action,'tools/release/cleanup-ghc-install.py');
+    const archive=actionStep(action,'./.github/actions/linux-ghc-bindist');
+    for(const hit of ['true','false']) for(const candidate of [step,archive]) {
+      assert.equal(selected(candidate,{steps:{prefix:{outputs:{hit}}}}),hit!=='true');
+    }
+    assert.ok(action.steps.indexOf(archive)<action.steps.indexOf(step));
     const options={cwd:root,env:{RUNNER_TEMP:root,GITHUB_PATH:path.join(root,'path'),FIXTURE_GHC_VERSION:'9.14.1'},commands:['sudo','tar','make','python3']};
     const calls=argvCalls(step,{},options);
     const installed=calls.findIndex(call=>JSON.stringify(call.argv)===JSON.stringify(['make','install']));
@@ -419,7 +449,7 @@ function verifyQualificationEvidence(value) {
 }
 function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
-  const names=['metadata','native','windows-runtime','build-runner','async-runtime','async-language'];
+  const names=['metadata','ghc-o0','native','optimizer','windows-runtime','build-runner','async-runtime','async-language'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   for (const skipped of [false,true]) {
     const github={event_name:'pull_request',event:{pull_request:{labels:skipped?[{name:'ci:skip'}]:[]}}};
@@ -443,8 +473,79 @@ function verifyAggregate(value) {
     assert.notEqual(execute({...good,unexpected:{result:skipped?'skipped':'success'}}),0);
   }
 }
-const validators=[verifyPartition,verifyDirect,verifyGuarded,verifyHeader,verifyInstall,verifyIo,verifyCampaignCalls,verifyAggregate];
-const verify=value=>{for (const validate of validators) validate(projected(value));};
+function verifySharing(value) {
+  const upstream=job(value,'ghc-o0');
+  const entry=native(value);
+  // Evaluate GitHub's hyphenated property names in the local JS expression model.
+  const interpolate=(value,ctx)=>render(value.replace(/[.]([a-z]+-[a-z0-9-]+)/g,"['$1']"),ctx);
+  const example={};
+  const pack=commandStep(upstream,'pack shared 0');
+  assert.ok(argvCalls(pack,{},{commands:['cp','python3']}).some(call=>call.argv.join(' ')==='python3 -B tools/release/ghc-snapshot.py pack prefix 0'));
+  example[pack.id]={outputs:{prefix_digest:'prefix-hash',shared_digest:'shared-hash'}};
+  for (const kind of ['prefix','shared']) {
+    const uploads=upstream.steps.filter(step=>step.uses?.startsWith('actions/upload-artifact@') &&
+      paths(step).includes('${{ runner.temp }}/'+kind+'.tar.gz'));
+    assert.equal(uploads.length,1);
+    const upload=uploads[0];
+    assert.equal(upload.with['if-no-files-found'],'error');
+    assert.ok(!upload.if && !upload['continue-on-error']);
+    example[upload.id]={outputs:{'artifact-id':kind+'-id'}};
+  }
+  const resolve=(fields,ctx)=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,interpolate(v,ctx)]));
+  const outputs=resolve(upstream.outputs,{steps:example});
+  const env=resolve(entry.env,{needs:{'ghc-o0':{outputs}}});
+  const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
+  assert.ok(!receive['continue-on-error']);
+  const inputs=resolve(receive.with,{env,matrix:{suite:'routine'}});
+  for(const leg of entry.strategy.matrix.include) {
+    assert.equal(resolve(receive.with,{env,matrix:leg}).install,leg.suite==='routine'?'true':'false');
+  }
+  const action=composite('shared-ghc-receive');
+  const downloads=action.steps.filter(step=>step.uses?.startsWith('actions/download-artifact@'));
+  assert.equal(downloads.length,2);
+  for (const kind of ['prefix','shared']) {
+    const downloadsForKind=downloads.filter(step=>interpolate(step.with['artifact-ids'],{inputs})===kind+'-id');
+    assert.equal(downloadsForKind.length,1);
+    const download=downloadsForKind[0];
+    assert.ok(!download['continue-on-error'] && !download.with['run-id']);
+    const unpack=commandStep(action,'unpack '+kind+' 0');
+    assert.equal(interpolate(unpack.env.EXPECTED_SHA256,{inputs}),kind+'-hash');
+    assert.ok(action.steps.indexOf(download)<action.steps.indexOf(unpack));
+    assert.ok(!unpack['continue-on-error']);
+    for(const install of ['true','false']) for(const step of [download,unpack]) {
+      assert.equal(selected(step,{inputs:{install}}),kind==='shared' || install==='true');
+    }
+  }
+  const cache=composite('shared-ghc-cache');
+  const restored=actionStep(cache,'actions/cache/restore'),saved=actionStep(cache,'actions/cache/save');
+  assert.match(restored.uses,/@[a-f0-9]{40}$/);
+  assert.equal(saved.uses.split('@')[1],restored.uses.split('@')[1]);
+  const keys={key:'exact',source:'source-',family:'family-'};
+  const ctx={steps:{keys:{outputs:keys}},inputs:{kind:'objects'},runner:{temp:'/tmp'}};
+  assert.equal(render(restored.with.key,ctx),'exact');
+  assert.deepEqual(render(restored.with['restore-keys'],ctx).trim().split(/\s+/),['source-','family-']);
+  assert.equal(render(restored.with.path,ctx),'/tmp/objects.tar.gz');
+  assert.equal(render(saved.with.path,ctx),render(restored.with.path,ctx));
+  for(const event_name of ['push','pull_request','workflow_dispatch']) for(const ref of ['refs/heads/main','refs/heads/topic']) {
+    for(const save of ['true','false']) for(const step of [saved,actionStep(cache,'actions/upload-artifact')]) {
+      assert.equal(selected(step,{github:{event_name,ref},steps:{keys:{outputs:{save}},save:{outcome:save==='true'?'success':'skipped'}}}),
+        event_name==='push' && ref==='refs/heads/main' && save==='true');
+    }
+  }
+}
+
+const validators=[verifySharing,verifyPartition,verifyDirect,verifyGuarded,verifyHeader,verifyInstall,verifyIo,verifyCampaignCalls,verifyAggregate];
+const verify=value=>{
+  const checked=projected(value);
+  for (const validate of validators) validate(checked);
+  // Both jobs share their step list in YAML. Check either job independently if
+  // a workflow edit or a policy fixture gives it a different implementation.
+  const optimizerSteps=job(checked,'optimizer').steps;
+  if (!isDeepStrictEqual(native(checked).steps,optimizerSteps)) {
+    native(checked).steps=optimizerSteps;
+    for (const validate of validators) validate(checked);
+  }
+};
 const mutate=(value,change,validate=verify)=>{const changed=clone(value);change(changed);assert.throws(()=>validate(changed));};
 const findAdapter=(value,adapter)=>{
   const matches=steps(native(value)).filter(step=>new RegExp('tools/testing/run[.]py (?:--inherit-process-group )?'+adapter+'(?=\\s|$)').test(step.run || '') && (adapter!=='framework-direct' || step.run.includes('--suite all')));
@@ -504,6 +605,11 @@ const cases=[
   }],
   // A few invariant defects exercise the policy checks. Each baseline shell
   // validator already injects failures into the real commands it records.
+  ['mutation/wrong-producer-artifact',()=>mutate(workflow,value=>{
+    const receive=actionStep(native(value),'./.github/actions/shared-ghc-receive');
+    receive.with['shared-id']=receive.with['prefix-id'];
+  },verifySharing)],
+  ['mutation/optimizer-needs-o0',()=>mutate(workflow,value=>job(value,'optimizer').needs='ghc-o0')],
   ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.splice(5,1))],
   ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[5].backend_shard=5)],
   ['mutation/nonblocking%20failures',()=>mutate(workflow,value=>native(value)['continue-on-error']=true)],

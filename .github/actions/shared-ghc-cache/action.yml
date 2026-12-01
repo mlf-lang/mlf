@@ -1,0 +1,75 @@
+name: Restore or publish a verified GHC cache
+description: Authenticate a versioned installation or module cache against a successful main push
+inputs:
+  kind:
+    required: true
+    description: prefix or objects
+  optimization:
+    required: true
+    description: GHC optimization level
+  operation:
+    required: true
+    description: restore or save
+outputs:
+  hit:
+    description: Restored and authenticated the requested cache
+    value: ${{ steps.verify.outputs.hit }}
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        LEVEL: ${{ inputs.optimization }}
+        OPERATION: ${{ inputs.operation }}
+      run: python3 -B tools/release/ghc-snapshot.py keys "$KIND" "$LEVEL"
+    - id: restore
+      if: inputs.operation == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/${{ inputs.kind }}.tar.gz
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.source }}
+          ${{ steps.keys.outputs.family }}
+    - id: verify
+      if: inputs.operation == 'restore' && steps.restore.outputs.cache-matched-key != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KIND: ${{ inputs.kind }}
+        LEVEL: ${{ inputs.optimization }}
+        MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+      run: python3 -B tools/release/ghc-snapshot.py restore "$KIND" "$LEVEL"
+    - name: Pack objects for the next build
+      if: steps.keys.outputs.save == 'true' && inputs.kind == 'objects' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        LEVEL: ${{ inputs.optimization }}
+      run: python3 -B tools/release/ghc-snapshot.py pack objects "$LEVEL"
+    - id: save
+      name: Save the payload under this main run's unique key
+      if: steps.keys.outputs.save == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/${{ inputs.kind }}.tar.gz
+        key: ${{ steps.keys.outputs.key }}
+    - name: Bind the digest to this source and cache key
+      if: steps.save.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        LEVEL: ${{ inputs.optimization }}
+        CACHE_KEY: ${{ steps.keys.outputs.key }}
+      run: python3 -B tools/release/ghc-snapshot.py authorize "$KIND" "$LEVEL"
+    - continue-on-error: true
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      if: steps.save.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      with:
+        name: ghc-authority-${{ steps.keys.outputs.variant }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/${{ inputs.kind }}-authority.json
+        if-no-files-found: error
+        retention-days: 14

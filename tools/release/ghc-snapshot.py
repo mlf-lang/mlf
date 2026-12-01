@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Transport CI producer files without depending on ZIP mode or symlink semantics."""
+import argparse
+from decimal import Decimal
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+SHARED = ROOT / '.mlf-build/shared-ghc'
+CLEANUP = ROOT / '.mlf-build/ghc-install-cleanup.json'
+INSTALL = runpy.run_path(str(ROOT / 'tools/release/cleanup-ghc-install.py'))
+
+
+def digest(path):
+    with path.open('rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def identity(kind, level):
+    result = {'format': 1, 'kind': kind, 'repository': os.environ['GITHUB_REPOSITORY'],
+              'os': os.environ['RUNNER_OS'], 'arch': os.environ['RUNNER_ARCH'],
+              'image': os.environ['ImageVersion'], 'prefix': str(Path(os.environ['RUNNER_TEMP']) / 'ghc'),
+              'bindist': INSTALL['SHA256'], 'cleanup': digest(ROOT / 'tools/release/cleanup-ghc-install.py'),
+              'recipe': digest(ROOT / '.github/actions/shared-ghc-install/action.yml')}
+    if kind != 'prefix':
+        result.update(optimization=level, workspace=str(ROOT))
+    if kind == 'shared':
+        result.update(run=os.environ['GITHUB_RUN_ID'], sha=os.environ['GITHUB_SHA'])
+    return result
+
+
+def check_install(receipt, prefix):
+    require(receipt['status'] == 'complete' and receipt['preserved_prefix'] == str(prefix)
+            and receipt['archive_sha256_actual'] == INSTALL['SHA256']
+            and receipt['installed_after'] == INSTALL['installed_check'](prefix),
+            'installed GHC does not match the verified bindist installation')
+
+
+def authenticate(level, *, transferred=False):
+    sys.path.insert(0, str(ROOT / 'tools/shared'))
+    from test_direct import authenticate_build, authenticate_build_products
+    verify = authenticate_build_products if transferred else authenticate_build
+    p = verify(SHARED / 'receipt.json', SHARED / 'bin')
+    require(p['optimization'] == level, 'unexpected producer optimization')
+    inventory = {str(path.relative_to(SHARED)): digest(path)
+                 for path in (SHARED / 'objects').rglob('*') if path.is_file()}
+    require(inventory and inventory == p['object_inputs'], 'producer object inventory mismatch')
+
+
+def payload(kind):
+    if kind == 'prefix':
+        return Path(os.environ['RUNNER_TEMP']) / 'ghc'
+    if kind == 'objects':
+        return Path(os.environ['RUNNER_TEMP']) / 'prior-objects'
+    return SHARED
+
+
+def archive_path(kind):
+    return Path(os.environ['RUNNER_TEMP']) / (kind + '.tar.gz')
+
+
+def pack(kind, level):
+    source = payload(kind) if kind == 'prefix' else SHARED
+    metadata = identity(kind, level)
+    if kind == 'prefix':
+        hit = restore_receipt(kind)
+        if hit.is_file():
+            restored = json.loads(hit.read_text())
+            path = archive_path(kind)
+            value = digest(path)
+            require(value == restored['digest'], 'installed cache archive changed after verification')
+            check_install(json.loads(CLEANUP.read_text()), source)
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+                print(f'prefix_digest={value}', file=outputs)
+            print(f'Forwarded verified installation: {path.stat().st_size} compressed bytes')
+            return
+        original = json.loads(CLEANUP.read_text())
+        check_install(original, source)
+        metadata['install'] = original
+    else:
+        authenticate(level)
+    path = archive_path(kind)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        header = Path(tmp) / 'snapshot.json'
+        header.write_text(json.dumps(metadata))
+        packed = Path(tmp) / 'payload.tar.gz'
+        with tarfile.open(packed, 'w:gz', compresslevel=1) as tar:
+            tar.add(header, arcname='snapshot.json', recursive=False)
+            for child in sorted(source.rglob('*')):
+                relative = child.relative_to(source)
+                if kind == 'objects' and relative.parts[0] not in ('receipt.json', 'objects'):
+                    continue
+                info = tar.gettarinfo(str(child), 'files/' + str(relative))
+                info.pax_headers['mtime'] = str(Decimal(child.lstat().st_mtime_ns).scaleb(-9))
+                if info.islnk():
+                    info.type, info.size, info.linkname = tarfile.REGTYPE, child.stat().st_size, ''
+                if info.issym():
+                    require(kind == 'prefix', 'unexpected producer symlink')
+                    target = child.resolve(strict=True)
+                    require(target.is_relative_to(source), 'external installed symlink')
+                    if Path(info.linkname).is_absolute():
+                        info.linkname = os.path.relpath(target, child.parent)
+                require(info.isfile() or info.isdir() or info.issym(), 'unsupported archive member')
+                if info.isfile():
+                    with child.open('rb') as data:
+                        tar.addfile(info, data)
+                else:
+                    tar.addfile(info)
+        os.replace(packed, path)
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+        print(f'{kind}_digest={digest(path)}', file=outputs)
+    print(f'{kind}: {path.stat().st_size} compressed bytes')
+
+
+def unpack(kind, level, path, expected):
+    require(isinstance(expected, str) and re.fullmatch(r'[0-9a-f]{64}', expected)
+            and digest(path) == expected, 'transport digest mismatch')
+    dest = payload(kind)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    require(not os.path.lexists(dest), 'restore destination already exists')
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp) / 'files'
+        stage.mkdir()
+        links = {}
+        timestamps = []
+        directory_modes = []
+        seen = set()
+        meta = None
+        with tarfile.open(path, 'r|gz') as tar:
+            for item in tar:
+                require(item.name not in seen, 'duplicate archive member')
+                seen.add(item.name)
+                if item.name == 'snapshot.json':
+                    require(item.isfile() and item.size < 4*1024**2, 'invalid snapshot identity')
+                    meta = json.load(tar.extractfile(item))
+                    continue
+                relative = Path(item.name)
+                require(relative.parts[:1] == ('files',) and len(relative.parts) > 1
+                        and '..' not in relative.parts and str(relative) == item.name, 'invalid archive path')
+                out = Path(tmp) / relative
+                out.parent.mkdir(parents=True, exist_ok=True)
+                timestamp = int(Decimal(str(item.pax_headers.get('mtime', item.mtime))).scaleb(9))
+                timestamps.append((out, timestamp))
+                if item.isdir():
+                    out.mkdir(exist_ok=True)
+                    directory_modes.append((out, item.mode & 0o777))
+                elif item.isfile():
+                    with out.open('xb') as stream:
+                        shutil.copyfileobj(tar.extractfile(item), stream)
+                    out.chmod(item.mode & 0o777)
+                else:
+                    require(kind == 'prefix' and item.issym() and not Path(item.linkname).is_absolute(),
+                            'unexpected archive link or special file')
+                    links[out] = item.linkname
+        for link, target in links.items():
+            link.symlink_to(target)
+        for link in links:
+            require(link.resolve(strict=True).is_relative_to(stage), 'external archive symlink')
+        # GHC checks package.cache against its database directory's mtime.
+        # Restore directory times after all entries and links have been created.
+        for out, timestamp in reversed(timestamps):
+            os.utime(out, ns=(timestamp, timestamp), follow_symlinks=False)
+        for directory, mode in reversed(directory_modes):
+            directory.chmod(mode)
+        require(isinstance(meta, dict), 'missing snapshot identity')
+        original = meta.pop('install') if kind == 'prefix' else None
+        require(meta == identity(kind, level), 'snapshot producer/context mismatch')
+        stage.rename(dest)
+        try:
+            if kind == 'prefix':
+                check_install(original, dest)
+                CLEANUP.parent.mkdir(exist_ok=True)
+                CLEANUP.write_text(json.dumps(original, indent=2) + '\n')
+            if kind == 'shared':
+                authenticate(level, transferred=True)
+        except BaseException:
+            dest.rename(stage)
+            raise
+
+
+def api(route):
+    return json.loads(subprocess.check_output(['gh', 'api', '--hostname', 'github.com', route], timeout=45))
+
+
+def download_authority(route, output):
+    command = ['gh', 'api', '--hostname', 'github.com', route]
+    # Newer gh versions can sanitize binary stdout, even when redirected.
+    if '--allow-escape-sequences' in subprocess.check_output(['gh', 'api', '--help'], text=True, timeout=15):
+        command.insert(2, '--allow-escape-sequences')
+    subprocess.run(command, stdout=output, timeout=45, check=True)
+
+
+def variant(kind, level):
+    require(kind in ('objects', 'prefix'), 'unsupported cross-run cache')
+    return 'prefix' if kind == 'prefix' else 'objects-O' + level
+
+
+def module_key():
+    manifest = json.loads((ROOT / 'shared-sources.json').read_text())
+    names = {'shared-sources.json', 'mlf-shared.cabal', 'cabal.project',
+             *(row['path'] for row in manifest['modules']), *manifest['host_only']}
+    content = hashlib.sha256()
+    for name in sorted(names):
+        content.update(json.dumps([name, digest(ROOT / name)]).encode() + b'\n')
+    return content.hexdigest()
+
+
+def cache_family(kind, level):
+    fields = identity(kind, level)
+    if kind == 'objects':
+        fields['builder'] = digest(ROOT / 'tools/shared/build.py')
+    fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+    return f'mlf-ghc-v1-{variant(kind, level)}-{fingerprint}-'
+
+
+def cache_keys(kind, level):
+    family = cache_family(kind, level)
+    source = family + (module_key() if kind == 'objects' else 'bindist') + '-'
+    return family, source, source + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
+
+
+def restore_receipt(kind):
+    return ROOT / '.mlf-build' / ('ghc-cache-restore-' + kind + '.json')
+
+
+def needs_save(kind, source):
+    hit = restore_receipt(kind)
+    if not hit.is_file():
+        return True
+    if kind == 'prefix':
+        return False
+    cache = json.loads((SHARED / 'receipt.json').read_text()).get('object_cache', {})
+    return not (json.loads(hit.read_text())['key'].startswith(source)
+                and cache.get('status') == 'reused' and cache.get('recompiled') == [])
+
+
+def restore_prior(kind, level):
+    # A cache in the pull request merge-ref scope can shadow a main cache.
+    # Authenticate its bytes against the successful main producer, independently
+    # of anything inside the restored path. Read only a small digest receipt.
+    key = os.environ['MATCHED_KEY']
+    match = re.fullmatch(re.escape(cache_family(kind, level)) + r'[a-z0-9]+-([1-9][0-9]*)-([1-9][0-9]*)', key)
+    require(match, 'unknown cache key')
+    run_id, attempt = match.groups()
+    repo = os.environ['GITHUB_REPOSITORY']
+    base = f'repos/{repo}/actions'
+    run = api(f'{base}/runs/{run_id}/attempts/{attempt}')
+    require(str(run['id']) == run_id and str(run['run_attempt']) == attempt and
+            run['status'] == 'completed' and run['event'] == 'push' and run['head_branch'] == 'main'
+            and run['conclusion'] == 'success'
+            and run['path'] == '.github/workflows/ci.yml'
+            and run['repository']['full_name'] == run['head_repository']['full_name'] == repo,
+            'cache producer is not successful main CI')
+    name = f'ghc-authority-{variant(kind, level)}-{attempt}'
+    matches = [a for a in api(f'{base}/runs/{run_id}/artifacts?name={name}')['artifacts']
+               if a['name'] == name and not a['expired']]
+    require(len(matches) == 1, 'missing unique cache authority')
+    artifact = matches[0]
+    origin = artifact['workflow_run']
+    require(origin['id'] == run['id'] and origin['head_sha'] == run['head_sha']
+            and origin['repository_id'] == origin['head_repository_id'] == run['repository']['id']
+            and run['head_repository']['id'] == run['repository']['id'], 'authority origin mismatch')
+    with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+        zip_path = Path(tmp) / 'authority.zip'
+        with zip_path.open('wb') as stream:
+            download_authority(f"{base}/artifacts/{int(artifact['id'])}/zip", stream)
+        require('sha256:' + digest(zip_path) == artifact['digest'], 'authority artifact digest mismatch')
+        with zipfile.ZipFile(zip_path) as outer:
+            member = kind + '-authority.json'
+            require(outer.namelist() == [member] and outer.getinfo(member).file_size < 4096,
+                    'unexpected authority contents')
+            record = json.loads(outer.read(member))
+    require(record['key'] == key and record['sha'] == run['head_sha'], 'cache origin mismatch')
+    path = archive_path(kind)
+    require(path.is_file() and not path.is_symlink(), 'missing regular cache payload')
+    hit = restore_receipt(kind)
+    hit.parent.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=hit.parent, delete=False) as pending:
+        pending.write(json.dumps(dict(record, run_id=run_id, attempt=attempt, authority=artifact['id'])) + '\n')
+    marker = Path(pending.name)
+    try:
+        unpack(kind, level, path, record['digest'])
+        os.replace(marker, hit)
+    finally:
+        marker.unlink(missing_ok=True)
+    print(f'Restored {kind} from main run {run_id}/{attempt}, {run["head_sha"]}, {key}')
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['pack', 'unpack', 'restore', 'keys', 'authorize'])
+    parser.add_argument('kind', choices=['prefix', 'objects', 'shared'])
+    parser.add_argument('level', choices=['0', '2'])
+    args = parser.parse_args()
+    started = time.monotonic()
+    if args.action == 'keys':
+        family, source, key = cache_keys(args.kind, args.level)
+        save = os.environ['OPERATION'] == 'save' and needs_save(args.kind, source)
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+            for label, value in [('save', str(save).lower()), ('family', family), ('source', source), ('key', key),
+                                 ('variant', variant(args.kind, args.level))]:
+                print(f'{label}={value}', file=outputs)
+    elif args.action == 'authorize':
+        require(os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_REF'] == 'refs/heads/main',
+                'only main push CI may issue cache authority')
+        key = os.environ['CACHE_KEY']
+        path = archive_path(args.kind)
+        record = {'sha': os.environ['GITHUB_SHA'], 'key': key, 'digest': digest(path)}
+        (path.parent / (args.kind + '-authority.json')).write_text(json.dumps(record) + '\n')
+    elif args.action == 'pack':
+        pack(args.kind, args.level)
+    elif args.action == 'unpack':
+        unpack(args.kind, args.level, archive_path(args.kind), os.environ['EXPECTED_SHA256'])
+    else:
+        require(args.kind in ('prefix','objects'), 'shared executables must come from this run')
+        try:
+            hit = restore_prior(args.kind, args.level)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, subprocess.SubprocessError,
+                tarfile.TarError, zipfile.BadZipFile) as exc:
+            print(f'Optional {args.kind} cache unavailable: {exc}')
+            hit = False
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+            print('hit=' + str(hit).lower(), file=outputs)
+    if args.action in ('pack', 'unpack', 'restore'):
+        print(f'{args.kind} {args.action} completed in {time.monotonic() - started:.3f}s')
+
+
+if __name__ == '__main__':
+    main()

@@ -129,6 +129,8 @@ def build_commands(builder, root, build, manifest, receipt):
     shared = [str(root / row['path']) for row in manifest['modules']]
     rows = [('shared-compile', [ghc, '--make', '-j1', '-fforce-recomp', '-v', '-ddump-types',
                               '-no-link', *builder.EXHAUSTIVENESS_FLAGS, *flags, *shared])]
+    if receipt.get('object_cache', {}).get('status') == 'reused':
+        rows = builder.shared_compile_commands(ghc, flags, shared, '-no-link', True)
     objects = []
     for label, source in [('host', 'host/ghc/cbits/host.c'), ('supervisor', 'runtime/mlf_process_supervisor.c')]:
         obj = str(build / (label + '.o'))

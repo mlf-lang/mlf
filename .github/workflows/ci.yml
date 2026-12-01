@@ -86,13 +86,94 @@ jobs:
         with:
           name: release-metadata-test-results
           path: .mlf-build/test-framework/
-  native:
-    # Preserve the required-check job ID, but label the producer honestly.
-    name: Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
-    if: >-
+  ghc-o0:
+    name: Prepare shared GHC O0${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    if: &shared_scope >-
       (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') &&
       (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')) &&
       (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      prefix_id: ${{ steps.prefix_upload.outputs.artifact-id }}
+      prefix_digest: ${{ steps.pack.outputs.prefix_digest }}
+      shared_id: ${{ steps.shared_upload.outputs.artifact-id }}
+      shared_digest: ${{ steps.pack.outputs.shared_digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2 # Keep the first parent for current compiler comparisons.
+      - uses: ./.github/actions/shared-ghc-install
+      - name: Restore verified module candidates
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: objects
+          operation: restore
+          optimization: '0'
+      - name: Build the O0 producer
+        id: compile
+        run: |
+          python3 tools/shared/build.py --bootstrap-only --optimization 0 --build-dir .mlf-build/shared-ghc --object-cache "$RUNNER_TEMP/prior-objects"
+      - name: Preserve actual builtin generation after freshness failure
+        if: failure() && steps.compile.outcome == 'failure'
+        timeout-minutes: 16
+        run: |
+          python3 -B tools/shared/resource_watchdog.py --seconds 900 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 16 --disk-free-mib 4096 .mlf-build/builtin-generation-guard python3 -B tools/shared/generate_builtin_evidence.py --root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/builtin-generation-guard/results --timeout 600
+      - name: Retain producer failure evidence
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ghc-O0-producer-diagnostics-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .mlf-build/shared-ghc/receipt.json
+            .mlf-build/shared-ghc/*.log
+            .mlf-build/builtin-generation-guard/
+            .mlf-build/ghc-install-cleanup.json
+            .mlf-build/ghc-cache-restore-*.json
+      - id: pack
+        name: Authenticate and pack the installation and O0 producer
+        run: |
+          cp .mlf-build/ghc-install-cleanup.json .mlf-build/shared-ghc/ghc-install-cleanup.json
+          python3 -B tools/release/ghc-snapshot.py pack prefix 0
+          python3 -B tools/release/ghc-snapshot.py pack shared 0
+      - id: prefix_upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ghc-prefix-v1-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prefix.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - id: shared_upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ghc-O0-shared-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - uses: ./.github/actions/shared-ghc-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          kind: objects
+          operation: save
+          optimization: '0'
+      - uses: ./.github/actions/shared-ghc-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          kind: prefix
+          operation: save
+          optimization: '0'
+  native:
+    name: &smoke_name Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    needs: ghc-o0
+    env:
+      PREFIX_ID: ${{ needs.ghc-o0.outputs.prefix_id }}
+      PREFIX_DIGEST: ${{ needs.ghc-o0.outputs.prefix_digest }}
+      SHARED_ID: ${{ needs.ghc-o0.outputs.shared_id }}
+      SHARED_DIGEST: ${{ needs.ghc-o0.outputs.shared_digest }}
+    if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     # Each matrix child publishes only its verified shard's nonempty output.
@@ -127,9 +208,7 @@ jobs:
           - optimization: '0'
             suite: backends-6
             backend_shard: 6
-          - optimization: '2'
-            suite: optimizer
-    steps:
+    steps: &smoke_steps
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 2 # Keep the first parent for current compiler comparisons.
@@ -138,29 +217,44 @@ jobs:
         run: |
           python3 -B tools/testing/run.py python-shared-artifact-binary-modular
           python3 -B tools/testing/run.py python-shared-artifact-binary-modular --python-optimization
-      - uses: ./.github/actions/linux-ghc-bindist
-      - name: Install pinned direct-host GHC 9.14.1
+      - uses: ./.github/actions/shared-ghc-install
+        if: matrix.optimization == '2'
+      - name: Restore verified module candidates for O2
+        if: matrix.optimization == '2'
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: objects
+          operation: restore
+          optimization: '2'
+      - name: Build the O2 producer
+        id: compile
+        if: matrix.optimization == '2'
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y build-essential clang libgc-dev libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
-          archive="$RUNNER_TEMP/ghc-9.14.1.tar.xz"
-          tar -xJf "$archive" -C "$RUNNER_TEMP"
-          (cd "$RUNNER_TEMP/ghc-9.14.1-x86_64-unknown-linux" && ./configure --prefix="$RUNNER_TEMP/ghc" && make install)
-          test "$("$RUNNER_TEMP/ghc/bin/ghc" --numeric-version)" = 9.14.1
-          python3 -B tools/release/cleanup-ghc-install.py --receipt .mlf-build/ghc-install-cleanup.json
-          echo "$RUNNER_TEMP/ghc/bin" >> "$GITHUB_PATH"
-      # Share each authenticated producer across its selected checks.
-      - name: Build exact committed shared sources and direct test runners
-        id: shared_build
-        run: |
-          python3 tools/shared/build.py --bootstrap-only --optimization '${{ matrix.optimization }}' --build-dir .mlf-build/shared-ghc
-          jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
+          python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir .mlf-build/shared-ghc --object-cache "$RUNNER_TEMP/prior-objects"
       - name: Preserve actual builtin generation after freshness failure
-        if: failure() && steps.shared_build.outcome == 'failure'
+        if: failure() && steps.compile.outcome == 'failure'
         timeout-minutes: 16
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 900 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 16 --disk-free-mib 4096 .mlf-build/builtin-generation-guard python3 -B tools/shared/generate_builtin_evidence.py --root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/builtin-generation-guard/results --timeout 600
+      - uses: ./.github/actions/shared-ghc-cache
+        if: matrix.optimization == '2' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          kind: objects
+          operation: save
+          optimization: '2'
+      - id: received
+        uses: ./.github/actions/shared-ghc-receive
+        if: matrix.optimization == '0'
+        with:
+          install: ${{ matrix.suite == 'routine' && 'true' || 'false' }}
+          prefix-id: ${{ env.PREFIX_ID }}
+          prefix-digest: ${{ env.PREFIX_DIGEST }}
+          shared-id: ${{ env.SHARED_ID }}
+          shared-digest: ${{ env.SHARED_DIGEST }}
+      - name: Require the selected executable producer
+        id: shared_build
+        run: |
+          jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
       # The CLI writes query graphs; retained legacy .mlfq API controls remain below.
       - name: Check query graph fingerprints and publication recovery
         if: matrix.optimization == '2'
@@ -458,6 +552,7 @@ jobs:
           retention-days: 14
           path: |
             .mlf-build/ghc-install-cleanup.json
+            .mlf-build/ghc-cache-restore-*.json
             .mlf-build/native-library/receipt.json
             .mlf-build/native-library/header-validation/
             .mlf-build/native-library/*.stdout
@@ -666,6 +761,20 @@ jobs:
             .mlf-build/guest-state-laws/**/*.log
             .mlf-build/guest-state-laws/**/*.stdout
             .mlf-build/guest-state-laws/**/*.stderr
+  optimizer:
+    name: *smoke_name
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - optimization: '2'
+            suite: optimizer
+            campaign: ''
+            backend_shard: 0
+    steps: *smoke_steps
   build-runner:
     name: Native build runner (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
     if: >-
@@ -886,7 +995,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity')
     # Matrix status covers job failures. The outputs identify the backend selections that finished.
-    needs: [metadata, native, windows-runtime, build-runner, async-runtime, async-language]
+    needs: [metadata, ghc-o0, native, optimizer, windows-runtime, build-runner, async-runtime, async-language]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -896,7 +1005,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "build-runner", "metadata", "native", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -906,7 +1015,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "build-runner", "metadata", "native", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
             and all(.[]; .result == "success")
             and (.native.outputs == ([range(1; 7) | tostring | {key: ("shard_" + .), value: .}] | from_entries))
           ' <<< "$CHECKS"
