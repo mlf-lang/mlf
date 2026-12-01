@@ -153,6 +153,16 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(builder.restore_module_objects(candidates,previous,changed,out)['status'],'miss')
         for change in [dict(flags=['-O2']),dict(toolchain={'different':True})]:
             self.assertEqual(builder.restore_module_objects(candidates,{**previous,**change},sources,out)['status'],'miss')
+        a = b'id: A\nabi: 001\n---\nid: B\nabi: 002\n\n'
+        b = b'id: B\nabi: 002\n---\nid: A\nabi: 001\n\n'
+        (candidates/'packages.txt').write_bytes(a)
+        (out/'packages.txt').write_bytes(b)
+        save(package_database_sha256=snapshot.digest(candidates/'packages.txt'))
+        current = {**previous,'package_database_sha256':snapshot.digest(out/'packages.txt')}
+        self.assertEqual(builder.restore_module_objects(candidates,current,sources,out)['status'],'reused')
+        (out/'packages.txt').write_bytes(b.replace(b'002',b'003'))
+        current['package_database_sha256'] = snapshot.digest(out/'packages.txt')
+        self.assertEqual(builder.restore_module_objects(candidates,current,sources,out)['status'],'miss')
         save(object_inputs={})
         with self.assertRaises(KeyError):
             builder.restore_module_objects(candidates,previous,sources,out)

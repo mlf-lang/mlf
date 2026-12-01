@@ -62,7 +62,8 @@ compilations and application runs.
 CI builds one GHC O0 producer and passes its executable and evidence archive to
 six backend jobs by artifact ID and SHA-256. Each job checks the producer against
 its checkout and runs its own backend selection. The routine job also restores
-the installed GHC prefix for checks that inspect the live compiler. The O2 job
+or installs the pinned GHC prefix for checks that inspect the live compiler.
+Its setup runs independently of the other five consumers. The O2 job
 builds and verifies its own optimizer configuration independently.
 
 Successful main push runs can supply the pinned GHC installation and separate
