@@ -884,31 +884,36 @@ module Bootstrap.LLVM.Optimize where {
         _ -> freshPure normalized
       }
     };
-  constructorFact :: Map String (Maybe Int) ->
-                     Map XName ((,) String ([] XErased)) ->
-                     (,) XName XErased -> Map XName ((,) String ([] XErased));
-  constructorFact arities known ((,) name rhs) =
+  data ConstructorFact = SmallConstructor String ([] XErased) |
+    PrimitiveFields String ([] (Maybe Primitive));
+  constructorFact :: Bool -> Map String (Maybe Int) ->
+                     Map XName ConstructorFact ->
+                     (,) XName XErased -> Map XName ConstructorFact;
+  constructorFact allowPrimitiveFields arities known ((,) name rhs) =
     case constructorValue arities rhs of {
       Just ((,) c fields) ->
-        if L.all smallValue fields then M.insert compareName name ((,) c fields) known else known;
+        if L.all smallValue fields then M.insert compareName name (SmallConstructor c fields) known
+        else if allowPrimitiveFields then let { slots = L.map staticPrimitive fields } in
+          if L.any L.isJust slots then M.insert compareName name (PrimitiveFields c slots) known else known
+        else known;
       Nothing -> known
     };
-  collectConstructorFacts :: Map String (Maybe Int) ->
-                             Map XName ((,) String ([] XErased)) ->
-                             XErased -> Map XName ((,) String ([] XErased));
-  collectConstructorFacts arities known expression =
+  collectConstructorFacts :: Bool -> Map String (Maybe Int) ->
+                             Map XName ConstructorFact ->
+                             XErased -> Map XName ConstructorFact;
+  collectConstructorFacts allowPrimitiveFields arities known expression =
     let {
       after =
         case expression of {
-          XELet name rhs body -> constructorFact arities known ((,) name rhs);
-          XELetRec ds body -> L.foldlStrict (constructorFact arities) known ds;
+          XELet name rhs body -> constructorFact allowPrimitiveFields arities known ((,) name rhs);
+          XELetRec ds body -> L.foldlStrict (constructorFact allowPrimitiveFields arities) known ds;
           _ -> known
         }
     } in
-    L.foldlStrict (collectConstructorFacts arities) after (subterms expression);
-  constructorFacts :: Map String (Maybe Int) -> XErased -> Map XName ((,) String ([] XErased));
-  constructorFacts arities expression = collectConstructorFacts arities M.empty expression;
-  projectConstructors :: Map XName ((,) String ([] XErased)) -> XErased -> Fresh XErased;
+    L.foldlStrict (collectConstructorFacts allowPrimitiveFields arities) after (subterms expression);
+  constructorFacts :: Map String (Maybe Int) -> XErased -> Map XName ConstructorFact;
+  constructorFacts arities expression = collectConstructorFacts False arities M.empty expression;
+  projectConstructors :: Map XName ConstructorFact -> XErased -> Fresh XErased;
   -- Small lifted values may have inlined back into fields. Freshen any
   -- copied binders so repeated projections keep global identities unique.
   projectConstructors facts expression =
@@ -917,7 +922,9 @@ module Bootstrap.LLVM.Optimize where {
       case normalized of {
         XECase (XEVar name) branches ->
           case M.lookup compareName name facts of {
-            Just ((,) c args) ->
+            Just (PrimitiveFields c slots) -> freshPure (L.fromMaybe normalized
+              (selectPrimitiveField c slots branches));
+            Just (SmallConstructor c args) ->
               case selectConstructor c args branches of {
                 Just selected -> copy M.empty selected;
                 Nothing -> freshPure normalized
@@ -927,6 +934,17 @@ module Bootstrap.LLVM.Optimize where {
         _ -> freshPure normalized
       }
     };
+  -- A saturated constructor may have a large sibling field. A projection
+  -- returning a primitive function needs no copy or evaluation of its siblings.
+  selectPrimitiveField constructor slots branches = case branches of {
+    [XErasedAlternative (XConstructorPattern tag names) (XEVar result)] ->
+      if eqString tag constructor && L.length names == L.length slots
+      then case L.lookup (L.eqMaybe eqName) (Just result) (L.zip names slots) of {
+        Just primitive -> L.mapOptional XEPrimitive primitive;
+        Nothing -> Nothing
+      } else Nothing;
+    _ -> Nothing
+  };
   selectConstructor :: String -> [] XErased -> [] XErasedAlternative -> Maybe XErased;
   selectConstructor constructor args branches =
     case branches of {
@@ -2274,7 +2292,7 @@ module Bootstrap.LLVM.Optimize where {
   -- No projection can start in a subtree without a case whose original
   -- scrutinee names a known constructor. A later case can become eligible
   -- after a child rewrite, so any positive probe uses the full traversal.
-  hasConstructorProjection :: Map XName ((,) String ([] XErased)) -> XErased -> Bool;
+  hasConstructorProjection :: Map XName ConstructorFact -> XErased -> Bool;
   hasConstructorProjection facts expression = let { visit = hasConstructorProjection facts } in
     case expression of {
       XEAbs _ body -> visit body;
@@ -2287,7 +2305,7 @@ module Bootstrap.LLVM.Optimize where {
         }) || L.any (\(XErasedAlternative _ body) -> visit body) alternatives;
       _ -> False
     };
-  projectDeclarationSpine :: Map XName ((,) String ([] XErased)) -> XErased -> Fresh XErased;
+  projectDeclarationSpine :: Map XName ConstructorFact -> XErased -> Fresh XErased;
   projectDeclarationSpine facts expression = let {
     project value = if hasConstructorProjection facts value then projectConstructors facts value else freshPure value
   } in case expression of {
@@ -2309,7 +2327,7 @@ module Bootstrap.LLVM.Optimize where {
   stableDeclarationIterations :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> XErased -> Fresh XErased;
   stableDeclarationIterations arities count previous expression = if count == 0
     then freshPure expression else do {
-      let { facts = constructorFacts arities expression };
+      let { facts = collectConstructorFacts True arities M.empty expression };
       projected <- if M.null facts then freshPure expression else projectDeclarationSpine facts expression;
       (,) normalized cached <- cachedDeclarationPass previous IM.empty projected;
       let { next = useTerm normalized };
