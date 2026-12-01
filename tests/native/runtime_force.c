@@ -32,6 +32,40 @@ static MlfValue *identity(MlfEnv *env, MlfValue *argument) {
     return argument;
 }
 
+static unsigned collected_calls;
+
+static MlfValue *collect_and_return(MlfEnv *env, MlfValue *argument) {
+    (void)argument;
+    ++collected_calls;
+    GC_gcollect();
+    return mlf_env_get(env, 0);
+}
+
+/* Collect while a mixed application, indirection and thunk spine is BUSY.
+ * An earlier alias must still refer to the same memoized heap result. */
+static void collected_spine(void) {
+    MlfValue *leaf = mlf_constructor1(19, mlf_integer("37"));
+    MlfEnv *env = mlf_env_new(1);
+    mlf_env_set(env, 0, leaf);
+    MlfValue *bottom = mlf_thunk(collect_and_return, env);
+    MlfValue *chain = bottom;
+    MlfValue *middle = NULL;
+    MlfValue *id = mlf_closure(identity, NULL);
+    unsigned before = application_calls;
+    for (unsigned i = 0; i < 2048; ++i) {
+        MlfValue *hole = mlf_hole();
+        mlf_fill(hole, chain);
+        chain = mlf_application(id, hole);
+        if (i == 1024) middle = chain;
+    }
+    check(mlf_force_generated(chain) == leaf, "collected update spine changed");
+    GC_gcollect();
+    check(mlf_force_generated(middle) == leaf, "middle alias lost its update");
+    check(mlf_force_generated(bottom) == leaf, "bottom alias lost its update");
+    check(collected_calls == 1 && application_calls == before + 2048,
+          "forcing an alias repeated an evaluated call");
+}
+
 static MlfValue *recursive(MlfEnv *env, MlfValue *argument) {
     (void)argument;
     return mlf_force_generated(mlf_env_get(env, 0));
@@ -84,7 +118,7 @@ static void success(void) {
 
 int main(int argc, char **argv) {
     check(argc == 2, "force probe needs one mode");
-    if (!strcmp(argv[1], "success")) { success(); return 0; }
+    if (!strcmp(argv[1], "success")) { success(); collected_spine(); return 0; }
     if (!strcmp(argv[1], "null")) (void)mlf_force_generated(NULL);
     else if (!strcmp(argv[1], "hole")) (void)mlf_force_generated(mlf_hole());
     else if (!strcmp(argv[1], "indirection-cycle")) {
