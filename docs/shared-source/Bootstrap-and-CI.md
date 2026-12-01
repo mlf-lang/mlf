@@ -42,6 +42,13 @@ A stale binary, modified input, wrong source resolution or incomplete build is
 rejected before the executable runs. This result is labelled
 `direct-GHC-checkout-source`. Its receipt and source snapshots are retained.
 
+In the routine CI job, `build-strategies` runs the compiler and manager from
+`.mlf-build/shared-ghc/bin`. Both identify as `MLF/shared-haskell-v1 GHC`.
+They build and execute a native program for each combination of crate layout,
+schedule and link mode. To exercise the same suite with a native producer,
+pass a qualified native compiler and manager to `--compiler` and `--manager`
+and set `MLF_BUILD_RUNNER` to their scheduler.
+
 The compatible-compiler interpreted smoke path remains available. It rejects the
 released seed before interpretation when the shared inventory is present.
 `native-ci.sh` rejects a direct runner or GHC-produced compiler so this fast path
@@ -51,10 +58,10 @@ cannot accidentally count as no-GHC native qualification.
 
 `scripts/bootstrap-async.sh --verify-seed-only` verifies the current inputs
 and runner protocol without publishing a compiler or manager. With no explicit
-pair it authenticates the GHC producer. A caller selecting native tools supplies
-their provenance. Both executables must report
-`MLF/shared-haskell-v1 native-MLF`; the capability checks and recorded hashes
-identify the tools exercised. The release qualification workflow binds the
+pair it authenticates and checks the hosted GHC pair. An explicit hosted pair
+must match its GHC producer receipt. A caller selecting a native pair supplies
+its provenance. For that pair both tools must report
+`MLF/shared-haskell-v1 native-MLF`. The release qualification workflow binds the
 candidate to its producing run, source commit, build report and artifacts.
 
 The normal async command checks process protocol 1 and typed completion 41,
