@@ -86,12 +86,9 @@ if [ -f shared-sources.json ]; then
   MLF_COMPILER="$MLF_TIMING_COMPILER" CC="$MLF_TIMING_DIR/bin/clang" \
     "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" manager-bootstrap "$scripts/bootstrap-manager.sh" "$build/manager-bootstrap"
   export MLF_PACKAGE_MANAGER="$build/manager-bootstrap/bin/mlfpkg"
-  # Subsequent calls must use the shared-aware native compiler produced alongside
-  # the manager. Keep the timing wrapper, but point it at this next generation.
-  next_compiler=$(cat "$build/manager-bootstrap/compiler.path")
-  if [ "$next_compiler" != "$MLF_TIMING_DIR/bin/emlf" ]; then
-    export MLF_TIMING_COMPILER="$next_compiler"
-  fi
+  # The rebuilt manager times this executable at launch. Pin its actual bytes.
+  MLF_TIMING_COMPILER=$(realpath "$(cat "$build/manager-bootstrap/compiler.path")")
+  root_compiler="$MLF_TIMING_COMPILER"
   test -x "$MLF_TIMING_COMPILER"
   test -x "$MLF_PACKAGE_MANAGER"
   jq --arg path "$MLF_PACKAGE_MANAGER" --arg hash "$(shasum -a 256 "$MLF_PACKAGE_MANAGER" | awk '{print $1}')" \
@@ -111,6 +108,7 @@ else
   shasum -a 256 -c "$MLF_ASYNC_BOOTSTRAP_DIR/manager.sha256"
   identity=$(cat "$MLF_ASYNC_BOOTSTRAP_DIR/source-identity.txt")
   [[ "$identity" =~ ^[0-9a-f]{64}$ ]]
+  root_compiler="$MLF_TIMING_DIR/bin/emlf"
   export MLF_TIMING_COMPILER="$MLF_ASYNC_BOOTSTRAP_DIR/stage2"
   export MLF_PACKAGE_MANAGER
   MLF_PACKAGE_MANAGER=$(cat "$MLF_ASYNC_BOOTSTRAP_DIR/manager.path")
@@ -127,7 +125,7 @@ mv "$MLF_TIMING_DIR/context.tmp" "$MLF_TIMING_DIR/context.json"
 release_pass
 release_begin bootstrap/macos/fresh-candidate
 "$MLF_TIMING_DRIVER" "$MLF_TIMING_DIR" package-manager "$PWD/mlfpkg" \
-  --compiler "$MLF_TIMING_DIR/bin/emlf" --clang "$MLF_TIMING_DIR/bin/clang" \
+  --compiler "$root_compiler" --clang "$MLF_TIMING_DIR/bin/clang" \
   --runtime "$PWD/runtime/mlf_runtime.c" --timeout 21600 --locked --build-dir "$build" build
 release_pass
 release_begin bootstrap/macos/native-helper

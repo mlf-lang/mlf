@@ -73,7 +73,12 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-test "$compiler" = "$MLF_TIMING_DIR/bin/emlf"
+if [ -n "${TEST_SHARED_BUILD:-}" ]; then
+  test "$compiler" = "$MLF_TIMING_COMPILER"
+  test "$compiler" = "$TEST_SHARED_BUILD/manager-bootstrap/bin/emlf"
+else
+  test "$compiler" = "$MLF_TIMING_DIR/bin/emlf"
+fi
 test "$locked" = yes
 touch "$build/root-invoked"
 test "$CONTROL" != root-failed || exit 79
