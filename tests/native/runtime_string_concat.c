@@ -70,6 +70,38 @@ static void check_bytes(MlfValue *text, const void *expected, size_t length) {
     require(bytes[length] == 0, "String terminator missing");
 }
 
+/* Generated code may retain the byte pointer across a collection after its
+ * String header is no longer otherwise reachable. Exercise both layouts. */
+static const size_t retained_sizes[] = {0, 1, 31, 223, 224, 257};
+static const char *retained_bytes[sizeof retained_sizes / sizeof retained_sizes[0]];
+
+static void retain_bytes(void) {
+    char input[257];
+    for (size_t j = 0; j < sizeof input; ++j) input[j] = (char)(j % 127);
+    for (size_t i = 0; i < sizeof retained_sizes / sizeof retained_sizes[0]; ++i) {
+        MlfValue *text = mlf_string(input, retained_sizes[i]);
+        memcpy(&retained_bytes[i], (const char *)text + 16, sizeof retained_bytes[i]);
+    }
+}
+
+static void check_retained_bytes(void) {
+    retain_bytes();
+    for (size_t round = 0; round < 4; ++round) {
+        (void)GC_clear_stack(NULL);
+        GC_gcollect();
+        for (size_t i = 0; i < 4096; ++i) {
+            MlfValue *temporary = mlf_string("short-lived", 11);
+            GC_reachable_here(temporary);
+        }
+    }
+    for (size_t i = 0; i < sizeof retained_sizes / sizeof retained_sizes[0]; ++i) {
+        for (size_t j = 0; j < retained_sizes[i]; ++j)
+            require(retained_bytes[i][j] == (char)(j % 127), "lost retained String bytes");
+        require(retained_bytes[i][retained_sizes[i]] == 0, "lost retained String terminator");
+        retained_bytes[i] = NULL;
+    }
+}
+
 static void ordinary(void) {
     check_bytes(mlf_concat_string_list(nil()), "", 0);
     MlfValue *single = mlf_string("single", 6);
@@ -169,6 +201,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "no-interior")) GC_set_all_interior_pointers(0);
     if (!strcmp(mode, "success") || !strcmp(mode, "no-interior")) {
         ordinary();
+        check_retained_bytes();
         require(mlf_concat_string_list(cons((MlfValue *)&huge, nil())) == (MlfValue *)&huge,
                 "singleton inspected an unused byte length");
         stress();

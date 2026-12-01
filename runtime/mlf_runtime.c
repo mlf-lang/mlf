@@ -232,8 +232,9 @@ static MlfValue *wide_field(MlfValue *value, uint64_t index) {
 }
 
 static void gc_register_layout(void) {
-    /* A general constructor may share an allocation with its environment.
-     * Retain that allocation even when only an environment reference remains
+    /* A general constructor may share an allocation with its environment,
+     * and a short String with its bytes. Retain the shared allocation even
+     * when only the environment or byte pointer remains
      * and the embedding caller has disabled arbitrary interior pointers.
      * Register before initialization/allocation; the macro also accounts for
      * collector debug headers. */
@@ -538,12 +539,27 @@ MlfValue *mlf_double(double n) {
     return result;
 }
 
+/* Small byte buffers already use traced storage. Keep those that fit in a
+ * small allocation next to their header. Its registered displacement keeps
+ * the allocation live when only the bytes pointer is reachable. */
+static MlfValue *new_string(size_t length) {
+    MlfValue *result;
+    if (length < 256 - sizeof(MlfValue)) {
+        result = allocate(sizeof(*result) + length + 1);
+        result->tag = STRING;
+        result->as.string.bytes = (char *)(result + 1);
+    } else {
+        result = value(STRING);
+        result->as.string.bytes = allocate_raw(length + 1);
+    }
+    result->as.string.length = length;
+    result->as.string.indices = NULL;
+    return result;
+}
+
 MlfValue *mlf_string(const char *bytes, uint64_t length) {
     if (length >= SIZE_MAX) fail("string too large");
-    MlfValue *result = value(STRING);
-    result->as.string.length = (size_t)length;
-    result->as.string.bytes = allocate_raw((size_t)length + 1);
-    result->as.string.indices = NULL;
+    MlfValue *result = new_string((size_t)length);
     memcpy(result->as.string.bytes, bytes, (size_t)length);
     return result;
 }
@@ -1162,10 +1178,7 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
         roots[2] = mlf_field(roots[2], 1);
     }
 
-    roots[3] = value(STRING);
-    roots[3]->as.string.length = length;
-    roots[3]->as.string.bytes = allocate_raw(length + 1);
-    roots[3]->as.string.indices = NULL;
+    roots[3] = new_string(length);
     size_t offset = 0;
     roots[2] = roots[0];
     while (mlf_tag(roots[2]) != SOURCE_NIL) {
@@ -1208,10 +1221,7 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
         scalars += extra + count;
         roots[1] = mlf_field(roots[1], 1);
     }
-    roots[2] = value(STRING);
-    roots[2]->as.string.length = length;
-    roots[2]->as.string.bytes = allocate_raw(length + 1);
-    roots[2]->as.string.indices = NULL;
+    roots[2] = new_string(length);
     size_t offset = 0;
     roots[1] = roots[0];
     while (mlf_tag(roots[1]) != SOURCE_NIL) {
@@ -1506,10 +1516,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
         a = expect(a, STRING); b = expect(b, STRING);
         size_t left = a->as.string.length, right = b->as.string.length;
         if (right >= SIZE_MAX - left) fail("string too large");
-        MlfValue *result = value(STRING);
-        result->as.string.length = left + right;
-        result->as.string.bytes = allocate_raw(left + right + 1);
-        result->as.string.indices = NULL;
+        MlfValue *result = new_string(left + right);
         memcpy(result->as.string.bytes, a->as.string.bytes, left);
         memcpy(result->as.string.bytes + left, b->as.string.bytes, right);
         return result;
