@@ -43,15 +43,16 @@ The `CI` workflow runs on every pull request, merge queue group and push to
   omit these expensive steps by default and record `not-executed`. Maintainers
   explicitly opt in by applying the `ci:async-parity` label.
 
-The aggregate runs even when a prerequisite fails and requires all six
-prerequisites to report `success`. Required pull-request and merge-queue jobs
+The aggregate runs even when a prerequisite fails. On an ordinary run,
+every required job must report `success`, including each compiler preparation
+and backend job described below. Required pull-request and merge-queue jobs
 use Linux or Windows, so the smaller macOS runner pool cannot queue the merge
 gate. Main pushes and non-Windows-only manual runs additionally execute the
 runner, native async and complete async-language gates on macOS; every selected
 matrix entry must pass.
 Failed, cancelled or skipped prerequisites cannot produce a passing gate.
 There are no path filters on the required workflow or lightweight native
-checks. The async-language job itself always participates in the six-job gate;
+checks. The async-language job itself always participates in the gate;
 only its expensive steps can be omitted after a successful explicit policy decision.
 Manual dispatches retain
 the Windows-only mode; either `full_validation` or the compatible `self_host`
@@ -67,7 +68,7 @@ campaign even for documentation-only changes. Main pushes, merge queues and
 non-Windows-only manual runs retain async coverage. Fast runtime, build-runner,
 metadata and source-smoke checks are unchanged.
 
-The cheap async policy job remains part of the strict six-job aggregate gate.
+The cheap async policy job remains part of the aggregate gate.
 Malformed or missing PR event/commit/label metadata fails the cheap selector
 without executing parity; the strict aggregate then fails.
 Its uploaded decision states `not-executed` when parity is omitted; this is not
@@ -90,25 +91,40 @@ configure repository branch protection.
 
 ## Required compiler source coverage
 
-CI runs the source harness from the authenticated direct GHC build. The routine
-shard reuses its compiler and manager for CLI and package semantic smoke.
+CI runs the source harness from the authenticated direct GHC build. After
+the O0 producer finishes, three jobs run the routine, parity, and native
+lifecycle checks alongside the shared backend suite build. The routine and
+parity checks install the GHC SDK they use. Each job keeps its own reports
+in `source-smoke-evidence-ghc-O0-checks-<role>`, including reports available
+after a failure. After its tests, the routine job tries to warm the existing
+exact-checkout driver cache. This optional step can fail independently of
+the routine checks.
 
-Six GHC O0 jobs select disjoint backend families in catalog order. The routine
-job also runs direct checks and CLI/package smoke. Shards 2 and 3 own the
-hosted parity corpus and lifecycle contracts respectively. GHC O2 runs the
-optimizer profile independently. Each O0 selection publishes its own matrix
-output after reconciling case IDs, labels and both observations for every
-catalog coordinate. The ordinary PR gate requires all six outputs as well as
-successful prerequisite jobs.
+Six GHC O0 jobs select disjoint backend families in catalog order. Shard 2
+requires the successful parity receipt and shard 3 requires the lifecycle
+receipt. Each preparation records its result before uploading evidence.
+If that upload alone fails, the corresponding shard can still run for
+diagnostics, and the failed preparation job fails the PR gate. A failed
+campaign or a cancelled run blocks the corresponding shard. Shards 1,
+4, 5, and 6 start after O0 and the shared suite finish.
+That preserves backend diagnostics on shard 1 if an independent routine
+check fails. GHC O2 runs its optimizer profile independently. The PR gate
+checks the three preparation receipts and all six shard outputs. Each
+shard publishes its output only after reconciling case IDs, labels and both
+observations for every catalog coordinate.
 
 The backend suite producer receives the current run's GHC O0 tools and builds
 the native `backends` target once. It uploads the content-addressed cache
 entries listed in the manager's build report. Each shard waits for the
-producer, imports the artifact by ID and SHA-256, and invokes its usual
+producer, prepares and verifies its drivers on its own runner, imports the
+suite artifact by ID, digest, and producer attempt, and invokes its usual
 `compiler-tests select`. The manager checks its local inputs and publishes
-a fresh invocation report before executing the selected families. Measure
-the added producer queue, build and upload together with each shard's download,
-import and suite build when comparing run creation to PR gate completion.
+a fresh invocation report before executing the selected families. Shards
+can rebuild their drivers on a cache miss. If driver preparation fails on a
+shard, the job fails and still attempts the suite import and backend tests
+for diagnostics. A failed suite import blocks selection. Compare workflow
+creation to gate completion and total runner-seconds, including the three jobs' setup
+and evidence uploads, the cache transfers, and each manager's actual hits.
 
 The partitioner assigns the longest estimated family to the least-loaded job.
 Family weights use elapsed wall time from the archived O0 case journals and

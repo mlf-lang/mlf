@@ -207,7 +207,7 @@ jobs:
   native:
     name: &smoke_name Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
     needs: [ghc-o0, backends-suite]
-    env:
+    env: &native_inputs
       SUITE_ID: ${{ needs.backends-suite.outputs.suite_id }}
       SUITE_DIGEST: ${{ needs.backends-suite.outputs.suite_digest }}
       SUITE_ATTEMPT: ${{ needs.backends-suite.outputs.suite_attempt }}
@@ -219,8 +219,6 @@ jobs:
     # Each matrix child publishes only its verified shard's nonempty output.
     outputs:
       shard_1: ${{ steps.hosted_backends.outputs.shard_1 }}
-      shard_2: ${{ steps.hosted_backends.outputs.shard_2 }}
-      shard_3: ${{ steps.hosted_backends.outputs.shard_3 }}
       shard_4: ${{ steps.hosted_backends.outputs.shard_4 }}
       shard_5: ${{ steps.hosted_backends.outputs.shard_5 }}
       shard_6: ${{ steps.hosted_backends.outputs.shard_6 }}
@@ -231,23 +229,19 @@ jobs:
           - optimization: '0'
             suite: routine
             backend_shard: 1
-          - optimization: '0'
-            suite: backends-2
-            backend_shard: 2
-            campaign: parity
-          - optimization: '0'
-            suite: backends-3
-            backend_shard: 3
-            campaign: lifecycle
+            preparation: ''
           - optimization: '0'
             suite: backends-4
             backend_shard: 4
+            preparation: ''
           - optimization: '0'
             suite: backends-5
             backend_shard: 5
+            preparation: ''
           - optimization: '0'
             suite: backends-6
             backend_shard: 6
+            preparation: ''
     steps: &smoke_steps
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -258,7 +252,7 @@ jobs:
           python3 -B tools/testing/run.py python-shared-artifact-binary-modular
           python3 -B tools/testing/run.py python-shared-artifact-binary-modular --python-optimization
       - uses: ./.github/actions/shared-ghc-install
-        if: matrix.optimization == '2' || matrix.suite == 'routine' || matrix.campaign == 'parity'
+        if: matrix.optimization == '2' || matrix.preparation == 'routine' || matrix.preparation == 'parity'
       - name: Restore verified module candidates for O2
         id: objects
         if: matrix.optimization == '2'
@@ -297,7 +291,7 @@ jobs:
         uses: ./.github/actions/shared-ghc-receive
         if: matrix.optimization == '0'
         with:
-          install: ${{ (matrix.suite == 'routine' || matrix.campaign == 'parity') && 'true' || 'false' }}
+          install: ${{ (matrix.preparation == 'routine' || matrix.preparation == 'parity') && 'true' || 'false' }}
           shared-id: ${{ env.SHARED_ID }}
           shared-digest: ${{ env.SHARED_DIGEST }}
       - name: Require the selected executable producer
@@ -419,22 +413,22 @@ jobs:
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-builtin-guard python3 -B tools/testing/run.py --inherit-process-group patricia-integrated -- --suite builtin --producer .mlf-build/shared-ghc --output .mlf-build/patricia-builtin-controls
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-files-guard python3 -B tools/testing/run.py --inherit-process-group patricia-file-controls -- --reference-source "$PWD" --reference-producer .mlf-build/shared-ghc --producer .mlf-build/shared-ghc --builtin-prefix .mlf-build/patricia-builtin-controls/builtin --output .mlf-build/patricia-file-controls
       - name: Execute the actual shared suite-receipt helpers
-        if: matrix.suite == 'routine'
+        if: matrix.preparation == 'routine'
         run: |
           python3 -B tools/testing/run.py release-build-receipts -- --executable .mlf-build/shared-ghc/bin/build-receipts --output .mlf-build/suite-receipt-regression
       - name: Execute source-bound shared smoke runner
-        if: matrix.suite == 'routine'
+        if: matrix.preparation == 'routine'
         env:
           MLF_SOURCE_SMOKE_RUNNER: .mlf-build/shared-ghc/bin/source-smoke
           MLF_SOURCE_SMOKE_RECEIPT: .mlf-build/shared-ghc/receipt.json
         run: python3 -B tools/testing/run.py source-smoke
       - name: Exercise CLI and package semantics with the same GHC producer
-        if: matrix.suite == 'routine'
+        if: matrix.preparation == 'routine'
         env:
           MLF_GHC_BUILD_DIR: .mlf-build/shared-ghc
         run: tools/release/native-ci.sh pr-smoke
       - name: Qualify authenticated direct async and frontend execution
-        if: matrix.suite == 'routine'
+        if: matrix.preparation == 'routine'
         run: |
           set -euo pipefail
           MLF_CRC_TEST_EVIDENCE=.mlf-build/crc-supervisor-controls/normal python3 -B tools/testing/run.py python-shared-crc-process-supervisor
@@ -452,7 +446,7 @@ jobs:
           python3 -B tools/testing/run.py direct-candidate -- --bin-dir .mlf-build/shared-ghc/bin \
             --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/direct-host-tests
       - name: Qualify hosted TupleList and framework contracts
-        if: matrix.suite == 'routine'
+        if: matrix.preparation == 'routine'
         run: |
           python3 -B tools/testing/run.py framework-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/framework-direct --suite all --suite-timeout 5400
       - name: Build shared hosted campaign tools
@@ -461,7 +455,7 @@ jobs:
         run: |
           clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o .mlf-build/shared-ghc/bin/mlf-build-runner
       - name: Exercise compiler build strategies with hosted tools
-        if: matrix.suite == 'routine'
+        if: matrix.preparation == 'routine'
         timeout-minutes: 12
         run: |
           toolset="$PWD/.mlf-build/shared-ghc/bin"
@@ -469,15 +463,16 @@ jobs:
           python3 -B tools/testing/run.py build-strategies -- \
             --compiler "$toolset/emlf" --manager "$toolset/mlfpkg"
       - name: Qualify hosted tuple and list interpreter and LLVM parity
-        if: matrix.suite == 'routine'
+        if: matrix.preparation == 'routine'
         run: python3 -B tools/testing/run.py tuple-list-native -- "$PWD/.mlf-build/shared-ghc/bin/emlf" .mlf-build/tuple-list-runtime
       - name: Qualify exact maintained Figure12 fixtures
-        if: matrix.suite == 'routine'
+        id: routine_fixtures
+        if: matrix.preparation == 'routine'
         run: |
           python3 -B tools/testing/run.py figure12-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/figure12-direct
       - name: Exercise hosted parity corpus
         id: hosted_parity
-        if: ${{ !cancelled() && steps.hosted_campaign_tools.outcome == 'success' && matrix.campaign == 'parity' }}
+        if: ${{ !cancelled() && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'parity' }}
         run: |
           set -euo pipefail
           toolset="$PWD/.mlf-build/shared-ghc/bin"
@@ -487,25 +482,25 @@ jobs:
             --compiler-receipt "$PWD/.mlf-build/shared-ghc/receipt.json"
       - name: Run native lifecycle contracts with hosted tools
         id: native_lifecycle
-        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.campaign == 'lifecycle' }}
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'lifecycle' }}
         run: |
           set -euo pipefail
           toolset="$PWD/.mlf-build/shared-ghc/bin"
           MLF_PACKAGE_MANAGER="$toolset/mlfpkg" MLF_BUILD_RUNNER="$toolset/mlf-build-runner" "$toolset/mlfpkg" \
             --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
+      # The routine checks also seed the existing driver cache after their own tests.
+      # Each shard still prepares its drivers from the authenticated O0 tools.
       - name: Prepare and cache verified hosted backend drivers
+        id: prepared_drivers
         if: >-
-          ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' &&
-          (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
-          (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
+          ${{ !cancelled() && steps.hosted_campaign_tools.outcome == 'success' &&
+          (matrix.backend_shard > 0 || matrix.preparation == 'routine') }}
+        continue-on-error: ${{ matrix.preparation == 'routine' }}
         uses: ./.github/actions/prepare-backend-drivers
       - name: Receive the shared backend suite
         id: received_suite
-        if: >-
-          ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' &&
-          (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
-          (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
+        if: ${{ !cancelled() && matrix.backend_shard > 0 && steps.hosted_campaign_tools.outcome == 'success' }}
         uses: ./.github/actions/receive-backend-suite
         with:
           suite-id: ${{ env.SUITE_ID }}
@@ -514,9 +509,8 @@ jobs:
       - name: Exercise hosted backend matrix
         id: hosted_backends
         if: >-
-          ${{ !cancelled() && matrix.optimization == '0' && steps.received_suite.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' &&
-          (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
-          (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
+          ${{ !cancelled() && matrix.backend_shard > 0 &&
+          steps.hosted_campaign_tools.outcome == 'success' && steps.received_suite.outcome == 'success' }}
         run: |
           set -euo pipefail
           . tools/release/native-environment.sh
@@ -604,6 +598,17 @@ jobs:
         if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimization == '2' }}
         run: |
           python3 -B tools/testing/run.py indexvec -- --compiler .mlf-build/shared-ghc/bin/emlf --output .mlf-build/indexvec-controls
+      - name: Record completed preparation
+        id: preparation_result
+        if: matrix.preparation != ''
+        env:
+          VERIFIED: >-
+            ${{ (matrix.preparation == 'routine' && steps.routine_fixtures.outcome == 'success') ||
+            (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success') ||
+            (matrix.preparation == 'lifecycle' && steps.native_lifecycle.outcome == 'success') }}
+        run: |
+          test "$VERIFIED" = true
+          echo 'verified=passed' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
@@ -822,6 +827,97 @@ jobs:
             .mlf-build/guest-state-laws/**/*.log
             .mlf-build/guest-state-laws/**/*.stdout
             .mlf-build/guest-state-laws/**/*.stderr
+  routine-checks:
+    name: *smoke_name
+    needs: ghc-o0
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env: &preparation_inputs
+      SHARED_ID: ${{ needs.ghc-o0.outputs.shared_id }}
+      SHARED_DIGEST: ${{ needs.ghc-o0.outputs.shared_digest }}
+    outputs: &preparation_outputs
+      verified: ${{ steps.preparation_result.outputs.verified }}
+    strategy:
+      matrix:
+        include:
+          - optimization: '0'
+            suite: checks-routine
+            preparation: routine
+            backend_shard: 0
+    steps: *smoke_steps
+  parity-checks:
+    name: *smoke_name
+    needs: ghc-o0
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env: *preparation_inputs
+    outputs: *preparation_outputs
+    strategy:
+      matrix:
+        include:
+          - optimization: '0'
+            suite: checks-parity
+            preparation: parity
+            backend_shard: 0
+    steps: *smoke_steps
+  lifecycle-checks:
+    name: *smoke_name
+    needs: ghc-o0
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env: *preparation_inputs
+    outputs: *preparation_outputs
+    strategy:
+      matrix:
+        include:
+          - optimization: '0'
+            suite: checks-lifecycle
+            preparation: lifecycle
+            backend_shard: 0
+    steps: *smoke_steps
+  native-parity:
+    name: *smoke_name
+    needs: [ghc-o0, backends-suite, parity-checks]
+    if: >-
+      ${{ !cancelled() && needs['ghc-o0'].result == 'success' && needs['backends-suite'].result == 'success' &&
+      (needs['parity-checks'].result == 'success' || needs['parity-checks'].result == 'failure') &&
+      needs['parity-checks'].outputs.verified == 'passed' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env: *native_inputs
+    outputs:
+      shard_2: ${{ steps.hosted_backends.outputs.shard_2 }}
+    strategy:
+      matrix:
+        include:
+          - optimization: '0'
+            suite: backends-2
+            backend_shard: 2
+            preparation: ''
+    steps: *smoke_steps
+  native-lifecycle:
+    name: *smoke_name
+    needs: [ghc-o0, backends-suite, lifecycle-checks]
+    if: >-
+      ${{ !cancelled() && needs['ghc-o0'].result == 'success' && needs['backends-suite'].result == 'success' &&
+      (needs['lifecycle-checks'].result == 'success' || needs['lifecycle-checks'].result == 'failure') &&
+      needs['lifecycle-checks'].outputs.verified == 'passed' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env: *native_inputs
+    outputs:
+      shard_3: ${{ steps.hosted_backends.outputs.shard_3 }}
+    strategy:
+      matrix:
+        include:
+          - optimization: '0'
+            suite: backends-3
+            backend_shard: 3
+            preparation: ''
+    steps: *smoke_steps
   optimizer:
     name: *smoke_name
     if: *shared_scope
@@ -833,7 +929,7 @@ jobs:
         include:
           - optimization: '2'
             suite: optimizer
-            campaign: ''
+            preparation: ''
             backend_shard: 0
     steps: *smoke_steps
   build-runner:
@@ -1056,7 +1152,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity')
     # Matrix status covers job failures. The outputs identify the backend selections that finished.
-    needs: [metadata, ghc-o0, backends-suite, native, optimizer, windows-runtime, build-runner, async-runtime, async-language]
+    needs: [metadata, ghc-o0, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, build-runner, async-runtime, async-language]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1066,7 +1162,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1076,9 +1172,12 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "success")
-            and (.native.outputs == ([range(1; 7) | tostring | {key: ("shard_" + .), value: .}] | from_entries))
+            and all(."routine-checks", ."parity-checks", ."lifecycle-checks"; .outputs == {"verified":"passed"})
+            and (.native.outputs == {"shard_1":"1", "shard_4":"4", "shard_5":"5", "shard_6":"6"})
+            and (."native-parity".outputs == {"shard_2":"2"})
+            and (."native-lifecycle".outputs == {"shard_3":"3"})
           ' <<< "$CHECKS"
   qualification:
     name: Complete main qualification

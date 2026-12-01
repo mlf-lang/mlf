@@ -22,6 +22,10 @@ const projected = value => {
 };
 const composite = name => parseWorkflow(fs.readFileSync('.github/actions/'+name+'/action.yml','utf8')).runs;
 const native = value => job(value,'native');
+const preparationRoles=['routine','parity','lifecycle'];
+const shardJobs={native:[1,4,5,6],'native-parity':[2],'native-lifecycle':[3]};
+const smokeJobs=[...Object.keys(shardJobs),...preparationRoles.map(role=>role+'-checks'),'optimizer'];
+const allLegs=value=>smokeJobs.flatMap(id=>job(value,id).strategy.matrix.include);
 const command = (value, needle) => commandStep(native(value),needle);
 const campaignStep = (value, group) => {
   const matches=steps(native(value)).filter(step=>/compiler-tests\b/.test(step.run || '') &&
@@ -99,18 +103,50 @@ function verifyPartition(value) {
   assert.equal(optimizer['continue-on-error'],undefined);
   assert.equal(upstream.needs,undefined);
   assert.equal(upstream['continue-on-error'],undefined);
-  assert.deepEqual(entry.strategy.matrix.include.map(leg=>leg.optimization),Array(6).fill('0'));
-  assert.equal(optimizer.strategy.matrix.include.length,1);
-  const legs=[...entry.strategy.matrix.include,...optimizer.strategy.matrix.include];
-  assert.deepEqual(legs.filter(leg=>String(leg.optimization)==='0').map(leg=>leg.backend_shard).sort(),[1,2,3,4,5,6]);
-  assert.deepEqual(legs.filter(leg=>leg.suite==='routine').map(leg=>leg.backend_shard),[1]);
-  assert.deepEqual(legs.filter(leg=>String(leg.optimization)!=='0').map(leg=>[leg.suite,String(leg.optimization)]),[['optimizer','2']]);
-  assert.deepEqual(legs.filter(leg=>leg.campaign).map(leg=>[leg.backend_shard,leg.campaign]).sort(),
-    [[2,'parity'],[3,'lifecycle']]);
-  for (const leg of legs) assert.equal(typeof leg.suite,'string');
+  for (const [owner,shards] of Object.entries(shardJobs)) {
+    const worker=job(value,owner);
+    const role=owner.slice('native-'.length);
+    const prerequisite=role && role+'-checks';
+    const expected=['ghc-o0','backends-suite',...(prerequisite?[prerequisite]:[])];
+    assert.deepEqual(new Set(list(worker.needs)),new Set(expected));
+    assert.deepEqual(worker.strategy.matrix.include.map(leg=>[leg.backend_shard,leg.suite,leg.optimization]).sort(),
+      shards.map(n=>[n,n===1?'routine':'backends-'+n,'0']).sort());
+    assert.deepEqual(Object.keys(worker.outputs).sort(),shards.map(n=>'shard_'+n).sort());
+    if (!prerequisite) continue;
+    const condition=worker.if.replace(/needs[.]([a-z]+-[a-z0-9-]+)/g,"needs['$1']");
+    const jobStates=['success','failure','cancelled','skipped'];
+    for (const producer of jobStates) for (const suite of jobStates) for (const prep of jobStates) {
+      for (const receipt of ['passed','failed','',undefined]) for (const cancelled of [false,true]) {
+        const needs={'ghc-o0':{result:producer},'backends-suite':{result:suite},
+          [prerequisite]:{result:prep,outputs:{verified:receipt}}};
+        const success=()=>[producer,suite,prep].every(outcome=>outcome==='success');
+        const usesStatus=/\b(?:success|failure|always|cancelled)\s*\(/.test(condition);
+        const scheduled=(usesStatus || success()) && selected({if:condition},{needs,success,cancelled:()=>cancelled});
+        assert.equal(scheduled,!cancelled && producer==='success' && suite==='success' &&
+          ['success','failure'].includes(prep) && receipt==='passed');
+      }
+    }
+
+  }
+  for (const role of preparationRoles) {
+    const worker=job(value,role+'-checks');
+    assert.deepEqual(list(worker.needs),['ghc-o0']);
+    const [{suite,preparation,optimization,backend_shard}]=worker.strategy.matrix.include;
+    assert.equal(worker.strategy.matrix.include.length,1);
+    assert.deepEqual([suite,preparation,optimization,backend_shard],['checks-'+role,role,'0',0]);
+  }
+  assert.deepEqual(optimizer.strategy.matrix.include.map(leg=>[leg.suite,leg.optimization]),[['optimizer','2']]);
+  const legs=allLegs(value);
+  for (const id of smokeJobs) {
+    const worker=job(value,id);
+    assert.ok(!worker['continue-on-error']);
+    assert.deepEqual(worker.strategy.matrix.exclude || [],[]);
+  }
   for (const event_name of ['pull_request','push','workflow_dispatch']) for (const windows_runtime_only of [false,true]) {
-    assert.equal(selected(entry,{github:{event_name,event:{pull_request:{labels:[]}}},inputs:{windows_runtime_only}}),
-      event_name !== 'workflow_dispatch' || !windows_runtime_only);
+    for (const id of ['native',...preparationRoles.map(role=>role+'-checks'),'optimizer']) {
+      assert.equal(selected(job(value,id),{github:{event_name,event:{pull_request:{labels:[]}}},inputs:{windows_runtime_only}}),
+        event_name !== 'workflow_dispatch' || !windows_runtime_only);
+    }
   }
   const install=actionStep(entry,'./.github/actions/shared-ghc-install');
   const compile=command(value,'--bootstrap-only');
@@ -142,7 +178,7 @@ function verifyPartition(value) {
   assert.ok(entry.steps.indexOf(producer)<entry.steps.indexOf(command(value,'tools/performance/crate-query-graph/verify.py')));
   for (const leg of legs) {
     assert.equal(selected(compile,{matrix:leg}),leg.optimization==='2');
-    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2' || leg.suite==='routine' || leg.campaign==='parity');
+    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2' || ['routine','parity'].includes(leg.preparation));
     assert.equal(selected(receive,{matrix:leg}),leg.optimization==='0');
     assert.equal(selected(producer,{matrix:leg}),true);
     const calls=argvCalls(producer,{matrix:leg},{commands:['jq']});
@@ -164,7 +200,7 @@ function verifyPartition(value) {
     'Generation must finish before its watchdog');
   const routine=['tools/release/test-suite-build-receipts.py','tools/release/source-smoke.sh',
     'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
-    'tools/release/native-ci.sh pr-smoke'];
+    'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py'];
   const optimized=['tools/performance/patricia/run_integrated.py --suite p123','tools/performance/patricia/run_integrated.py --suite graph',
     'tools/performance/patricia/run_integrated.py --suite validation','tools/performance/patricia/run_integrated.py --suite builtin',
     'tools/performance/patricia/run_fingerprint.py','tools/performance/map-policy/run_controls.py',
@@ -174,9 +210,9 @@ function verifyPartition(value) {
     'tools/shared/test_recursive_managed.py','tools/shared/test_guest_framework.py','tools/shared/test_guest_state_laws.py',
     'tools/shared/test_io_action_sharing.py','tools/shared/test_header_validation_adapter.py'];
   for (const leg of legs) {
-    for (const name of routine) assert.equal(selected(command(value,name),{matrix:leg}),leg.suite==='routine',name);
+    for (const name of routine) assert.equal(selected(command(value,name),{matrix:leg}),leg.preparation==='routine',name);
     for (const name of optimized) assert.equal(selected(command(value,name),{matrix:leg}),String(leg.optimization)==='2',name);
-    if (!['routine','optimizer'].includes(leg.suite)) continue;
+    if (!['checks-routine','optimizer'].includes(leg.suite)) continue;
     const framework=command(value,'--output .mlf-build/framework-direct --suite '+(String(leg.optimization)==='0'?'all':'controls'));
     assert.equal(selected(framework,{matrix:leg}),true);
     const expected=['python3','tools/shared/test_framework_direct.py','--build-receipt','.mlf-build/shared-ghc/receipt.json',
@@ -214,32 +250,67 @@ function verifyPartition(value) {
   assert.ok(entry.steps.indexOf(receiveSuite)<entry.steps.indexOf(backends));
   const indexvec=command(value,'tests/indexvec/run.py');
   assert.ok(campaign.id && parity.id && lifecycle.id && backends.id);
-  for (const {backend_shard: shard} of legs) {
-    const outputs=shard ? {['shard_'+shard]:String(shard)} : {};
-    const ctx={steps:{[backends.id]:{outputs}}};
-    const published=Object.fromEntries(Object.entries(entry.outputs)
-      .map(([key,value])=>[key,expression(value,ctx)]).filter(([,value])=>value));
-    assert.deepEqual(published,outputs,'Only the completed selection publishes a job output');
+  const drivers=actionStep(entry,'./.github/actions/prepare-backend-drivers');
+  assert.ok(drivers.id && entry.steps.indexOf(drivers)<entry.steps.indexOf(receiveSuite));
+  for (const owner of Object.keys(shardJobs)) {
+    const worker=job(value,owner);
+    for (const {backend_shard} of worker.strategy.matrix.include) {
+      const outputs={['shard_'+backend_shard]:String(backend_shard)};
+      const ctx={steps:{[backends.id]:{outputs}}};
+      const published=Object.fromEntries(Object.entries(worker.outputs)
+        .map(([key,value])=>[key,expression(value,ctx)]).filter(([,value])=>value));
+      assert.deepEqual(published,outputs,'Only the completed selection publishes a job output');
+    }
   }
-  for (const leg of legs) for (const cancelled of [false,true]) for (const buildState of ['success','failure','skipped']) {
-    for (const toolState of ['success','failure','skipped']) for (const campaignState of ['success','failure','skipped']) {
-      const outcomes={[producer.id]:buildState,[campaign.id]:toolState,
-        [parity.id]:leg.campaign==='parity'?campaignState:'skipped',
-        [lifecycle.id]:leg.campaign==='lifecycle'?campaignState:'skipped'};
-      const ctx=context(leg,outcomes,cancelled);
-      const hosted=String(leg.optimization)==='0' && !cancelled;
-      const toolsReady=hosted && toolState==='success';
-      const runBackends=toolsReady && (!leg.campaign || campaignState==='success');
-      assert.equal(selected(campaign,ctx),hosted && buildState==='success');
-      assert.equal(selected(parity,ctx),toolsReady && leg.campaign==='parity');
-      assert.equal(selected(lifecycle,ctx),toolsReady && buildState==='success' && leg.campaign==='lifecycle');
-      assert.equal(selected(receiveSuite,ctx),runBackends);
-      for (const received of ['success','failure','skipped']) {
-        const afterReceive=context(leg,{...outcomes,[receiveSuite.id]:received},cancelled);
-        assert.equal(selected(backends,afterReceive),runBackends && received==='success');
-      }
-      assert.equal(selected(actionStep(entry,'./.github/actions/prepare-backend-drivers'),ctx),runBackends);
-      assert.equal(selected(indexvec,ctx),!cancelled && buildState==='success' && String(leg.optimization)==='2');
+  const states=['success','failure','skipped','cancelled'];
+  for (const leg of legs) for (const cancelled of [false,true]) for (const state of states) {
+    const enabled=!cancelled && state==='success';
+    const ctx=context(leg,{[producer.id]:state,[campaign.id]:state,[drivers.id]:state,[receiveSuite.id]:state},cancelled);
+    assert.equal(selected(campaign,ctx),enabled && leg.optimization==='0');
+    assert.equal(selected(parity,ctx),enabled && leg.preparation==='parity');
+    assert.equal(selected(lifecycle,ctx),enabled && leg.preparation==='lifecycle');
+    assert.equal(!!expression(drivers['continue-on-error'],{matrix:leg}),leg.preparation==='routine');
+    assert.equal(selected(drivers,ctx),enabled && (!!leg.backend_shard || leg.preparation==='routine'));
+    assert.equal(selected(receiveSuite,ctx),enabled && !!leg.backend_shard);
+    assert.equal(selected(backends,ctx),enabled && !!leg.backend_shard);
+    assert.equal(selected(indexvec,ctx),enabled && leg.optimization==='2');
+    for (const [step,prerequisite] of [[campaign,producer],[drivers,campaign],[parity,campaign],
+                                      [lifecycle,campaign],[lifecycle,producer],[receiveSuite,campaign],[backends,receiveSuite],[backends,campaign]]) {
+      if (state==='success') continue;
+      const outcomes=Object.fromEntries([producer,campaign,drivers,receiveSuite].map(s=>[s.id,'success']));
+      outcomes[prerequisite.id]=state;
+      assert.equal(selected(step,context(leg,outcomes,cancelled)),false,'Require '+prerequisite.id+' before '+step.id);
+    }
+  }
+  // A failed driver preparation still leaves the hosted selection and its first error observable.
+  for (const leg of legs.filter(leg=>leg.backend_shard)) {
+    const outcomes={[campaign.id]:'success',[drivers.id]:'failure',[receiveSuite.id]:'success'};
+    const afterDriver={...context(leg,outcomes),success:()=>false,failure:()=>true};
+    assert.equal(selected(receiveSuite,afterDriver),true);
+    assert.equal(selected(backends,afterDriver),true);
+  }
+  const receipt=command(value,'verified=passed');
+  const fixtures=command(value,'tools/shared/test_figure12_direct.py');
+  const roleSteps={routine:fixtures,parity,lifecycle};
+  for (const leg of legs) {
+    const matrix={preparation:'',...leg};
+    assert.equal(selected(receipt,{matrix}),!!leg.preparation);
+    if (!leg.preparation) continue;
+    assert.ok(!receipt['continue-on-error']);
+    const worker=job(value,leg.preparation+'-checks');
+    assert.deepEqual(Object.keys(worker.outputs),['verified']);
+    assert.equal(expression(worker.outputs.verified,{steps:{[receipt.id]:{outputs:{verified:'actual-receipt'}}}}),'actual-receipt');
+    for (const state of states) {
+      const outcomes=Object.fromEntries(Object.values(roleSteps).map(step=>[step.id,'success']));
+      outcomes[roleSteps[leg.preparation].id]=state;
+      outcomes[drivers.id]='failure'; // The extra cache seed cannot veto completed routine checks.
+      const verified=render(receipt.env.VERIFIED,context(leg,outcomes));
+      inFixture(root=>{
+        const output=path.join(root,'output');
+        const result=spawnSync('/bin/bash',['-e','-c',receipt.run],{env:{PATH:process.env.PATH,VERIFIED:verified,GITHUB_OUTPUT:output}});
+        assert.equal(result.status===0,state==='success');
+        assert.equal(fs.existsSync(output)?fs.readFileSync(output,'utf8'):'',state==='success'?'verified=passed\n':'');
+      });
     }
   }
   assert.ok(entry.steps.indexOf(campaign)<entry.steps.indexOf(parity) && entry.steps.indexOf(parity)<entry.steps.indexOf(lifecycle) && entry.steps.indexOf(lifecycle)<entry.steps.indexOf(backends));
@@ -251,8 +322,20 @@ function verifyPartition(value) {
   const upload=actionStep(entry,'actions/upload-artifact');
   assert.equal(upload.with['include-hidden-files'],true);
   assert.equal(selected(upload,{failure:()=>true,cancelled:()=>true,success:()=>false}),true);
+  for (const matrix of legs) assert.equal(render(upload.with.name,{matrix}),
+    'source-smoke-evidence-ghc-O'+matrix.optimization+'-'+matrix.suite);
   assert.equal(new Set(legs.map(matrix=>render(upload.with.name,{matrix}))).size,legs.length);
-  assert.ok(paths(upload).length > 0, 'The upload must select evidence');
+  for (const pattern of ['compiler-tests/**/*.json*','compiler-tests/**/*.stderr','shared-ghc/receipt.json',
+    'source-smoke/*.log*','ghc-install-cleanup.json','tuple-list-runtime/','figure12-direct/*.stderr',
+    ...['interpreter.out','interpreter.err','llvm.out','llvm.err'].map(extension=>'compiler-tests/parity/parity/*.'+extension)]) {
+    assert.ok(paths(upload).includes('.mlf-build/'+pattern),'Retain failure diagnostics: '+pattern);
+  }
+  assert.ok(entry.steps.indexOf(receipt)<entry.steps.indexOf(upload),
+    'Publish the completed role before its diagnostic upload can fail');
+  for (const step of Object.values(roleSteps)) assert.ok(entry.steps.indexOf(step)<entry.steps.indexOf(receipt));
+  for (const step of [...routine.map(name=>command(value,name)),command(value,'--suite all')]) {
+    assert.ok(entry.steps.indexOf(step)<entry.steps.indexOf(drivers),'Preserve the routine checks’ original cache state');
+  }
 }
 
 const directExpected = [
@@ -408,7 +491,7 @@ function verifyCampaignCalls(value) {
       requireFailurePropagation(step.run,options,calls);
     }
     const backend=command(value,'tools/testing/backend_shard.py');
-    for (const matrix of native(value).strategy.matrix.include.filter(leg=>leg.backend_shard)) {
+    for (const matrix of allLegs(value).filter(leg=>leg.backend_shard)) {
       const options={cwd:root,variables};
       const script=render(backend.run,{matrix});
       const calls=argvCalls(backend,{matrix},options);
@@ -463,7 +546,7 @@ function verifyQualificationEvidence(value) {
 }
 function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
-  const names=['metadata','ghc-o0','backends-suite','native','optimizer','windows-runtime','build-runner','async-runtime','async-language'];
+  const names=['metadata','ghc-o0','backends-suite',...smokeJobs,'windows-runtime','build-runner','async-runtime','async-language'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   for (const skipped of [false,true]) {
     const github={event_name:'pull_request',event:{pull_request:{labels:skipped?[{name:'ci:skip'}]:[]}}};
@@ -478,7 +561,10 @@ function verifyAggregate(value) {
       return result.status;
     };
     const good=Object.fromEntries(names.map(name=>[name,{result:skipped?'skipped':'success'}]));
-    if (!skipped) good.native.outputs=Object.fromEntries([1,2,3,4,5,6].map(n=>['shard_'+n,String(n)]));
+    if (!skipped) {
+      for (const [name,numbers] of Object.entries(shardJobs)) good[name].outputs=Object.fromEntries(numbers.map(n=>['shard_'+n,String(n)]));
+      for (const role of preparationRoles) good[role+'-checks'].outputs={verified:'passed'};
+    }
     assert.equal(execute(good),0);
     for (const name of names) for (const status of statuses.filter(status=>status!==(skipped?'skipped':'success'))) {
       assert.notEqual(execute({...good,[name]:{result:status}}),0,name+' '+status);
@@ -565,9 +651,14 @@ function verifySharing(value) {
   const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
   assert.ok(!receive['continue-on-error']);
   const inputs=resolve(receive.with,{env,matrix:{suite:'routine'}});
-  for(const leg of entry.strategy.matrix.include) {
-    const needsSdk=leg.suite==='routine' || leg.campaign==='parity';
-    assert.equal(resolve(receive.with,{env,matrix:leg}).install,needsSdk?'true':'false');
+  for (const id of smokeJobs.filter(id=>id!=='optimizer')) {
+    const worker=job(value,id);
+    const incoming=resolve(worker.env,{needs:id.endsWith('-checks')?{'ghc-o0':needs['ghc-o0']}:needs});
+    for (const matrix of worker.strategy.matrix.include) {
+      const toolInputs=resolve(actionStep(worker,'./.github/actions/shared-ghc-receive').with,{env:incoming,matrix});
+      assert.deepEqual(toolInputs,{...inputs,install:['routine','parity'].includes(matrix.preparation)?'true':'false'});
+      if (matrix.backend_shard) assert.deepEqual(resolve(actionStep(worker,'./.github/actions/receive-backend-suite').with,{env:incoming}),suiteInputs);
+    }
   }
   const action=composite('shared-ghc-receive');
   const download=actionStep(action,'actions/download-artifact');
@@ -606,12 +697,15 @@ const validators=[verifySharing,verifyPartition,verifyDirect,verifyGuarded,verif
 const verify=value=>{
   const checked=projected(value);
   for (const validate of validators) validate(checked);
-  // Both jobs share their step list in YAML. Check either job independently if
-  // a workflow edit or a policy fixture gives it a different implementation.
-  const optimizerSteps=job(checked,'optimizer').steps;
-  if (!isDeepStrictEqual(native(checked).steps,optimizerSteps)) {
-    native(checked).steps=optimizerSteps;
-    for (const validate of validators) validate(checked);
+  // Validate independently if one worker diverges from the common smoke steps.
+  const verified=[native(checked).steps];
+  for (const owner of smokeJobs.filter(id=>id!=='native')) {
+    const other=job(checked,owner);
+    if (verified.some(steps=>isDeepStrictEqual(steps,other.steps))) continue;
+    verified.push(other.steps);
+    const variant=clone(checked);
+    native(variant).steps=other.steps;
+    for (const validate of validators) validate(variant);
   }
 };
 const mutate=(value,change,validate=verify)=>{const changed=clone(value);change(changed);assert.throws(()=>validate(changed));};
@@ -643,6 +737,9 @@ const cases=[
       for (const [before,after] of [['shared_build','host_compiler'],['hosted_campaign_tools','host_runner'],['native_lifecycle','lifecycle_checks']]) {
         if(step.id===before)step.id=after;
         if(typeof step.if==='string')step.if=step.if.replaceAll(before,after);
+        for (const [key,expression] of Object.entries(step.env || {})) {
+          if (typeof expression==='string') step.env[key]=expression.replaceAll('steps.'+before+'.','steps.'+after+'.');
+        }
       }
       if(step.run)step.run=step.run.replaceAll('toolset','executables').replaceAll('$suite','$variant').replace('for suite in','for variant in')
         .replace(/(^|\s)prefix=/gm,'$1gcRoot=').replaceAll('$prefix','$gcRoot')
@@ -681,9 +778,25 @@ const cases=[
     const receive=actionStep(native(value),'./.github/actions/receive-backend-suite');
     receive.with['suite-id']=receive.with['suite-digest'];
   },verifySharing)],
+  ['mutation/routine-waits-for-suite',()=>mutate(workflow,value=>job(value,'routine-checks').needs='backends-suite')],
+  ['mutation/unrelated-shards-wait-for-parity',()=>mutate(workflow,value=>native(value).needs.push('parity-checks'))],
+  ['mutation/parity-shard-missing-prerequisite',()=>mutate(workflow,value=>job(value,'native-parity').needs.pop())],
+  ['mutation/upload-failure-hides-selection',()=>mutate(workflow,value=>{
+    job(value,'native-parity').if="needs['parity-checks'].outputs.verified == 'passed'";
+  })],
+  ['mutation/driver-failure-hides-selection',()=>mutate(workflow,value=>{
+    const entry=native(value);
+    const receive=actionStep(entry,'./.github/actions/receive-backend-suite');
+    const drivers=actionStep(entry,'./.github/actions/prepare-backend-drivers');
+    receive.if='!cancelled() && matrix.backend_shard > 0 && steps.'+drivers.id+".outcome == 'success'";
+  })],
+  ['mutation/dropped-parity-diagnostics',()=>mutate(workflow,value=>{
+    const upload=actionStep(job(value,'parity-checks'),'actions/upload-artifact');
+    upload.with.path=paths(upload).filter(pattern=>!pattern.endsWith('*.llvm.err')).join('\n');
+  })],
   ['mutation/optimizer-needs-o0',()=>mutate(workflow,value=>job(value,'optimizer').needs='ghc-o0')],
-  ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.splice(5,1))],
-  ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[5].backend_shard=5)],
+  ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.pop())],
+  ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[3].backend_shard=5)],
   ['mutation/nonblocking%20failures',()=>mutate(workflow,value=>native(value)['continue-on-error']=true)],
   ['mutation/skipped-campaign',()=>mutate(workflow,value=>findAdapter(value,'direct-candidate').if=false)],
   ['mutation/swallowed-failure',()=>{

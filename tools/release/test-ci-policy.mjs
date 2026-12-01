@@ -20,7 +20,8 @@ process.on('uncaughtExceptionMonitor', error => {
   if (active) releaseTestEvent(suite, {id: active, status: 'fail', detail: String(error)});
 });
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release');
-const requiredJobs = ['metadata', 'ghc-o0', 'backends-suite', 'native', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime', 'async-language'];
+const requiredJobs = ['metadata', 'ghc-o0', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
+  'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime', 'async-language'];
 const context = github => ({github, matrix: {optimization: '0', suite: 'routine', os: 'ubuntu-24.04'}});
 
 check('concurrency', () => {
@@ -92,8 +93,15 @@ check('required-checks', () => {
     ];
     for (const [github,relevant,runs] of contexts) {
       assert.equal(render(workflow.concurrency.group, context(github)) === baseline, relevant);
+      const eligible=id=>{
+        const entry=job(workflow,id), prerequisites=list(entry.needs);
+        if (!prerequisites.every(eligible)) return false;
+        const needs=Object.fromEntries(prerequisites.map(name=>[name,{result:'success',outputs:{verified:'passed'}}]));
+        const condition=typeof entry.if==='string'?entry.if.replace(/needs[.]([a-z]+-[a-z0-9-]+)/g,"needs['$1']"):entry.if;
+        return selected({if:condition},{...context(github),needs});
+      };
       for (const id of ids) {
-        assert.equal(selected(job(workflow,id), context(github)), runs, name+'/'+id);
+        assert.equal(eligible(id),runs,name+'/'+id);
         assert.equal(render(job(workflow,id).name,context(github)) === render(job(workflow,id).name,context(revision)), relevant);
       }
       if (name === 'ci') {
@@ -183,10 +191,16 @@ check('async-platforms', () => {
 check('native-and-publishing', () => {
   for (const workflow of [ci,qualify]) {
     assert.equal(workflow.permissions.contents,'read');
-    for (const entry of Object.values(workflow.jobs)) {
+    for (const [id,entry] of Object.entries(workflow.jobs)) {
       assert.ok(!entry['continue-on-error']);
       assert.ok(!entry.permissions || entry.permissions.contents !== 'write');
-      for (const step of steps(entry)) assert.ok(!step['continue-on-error']);
+      for (const step of steps(entry)) {
+        if (workflow===ci && step.uses==='./.github/actions/prepare-backend-drivers') {
+          for (const matrix of entry.strategy.matrix.include) {
+            assert.equal(!!expression(step['continue-on-error'],{matrix}),id==='routine-checks');
+          }
+        } else assert.ok(!step['continue-on-error']);
+      }
     }
   }
   assert.deepEqual(job(qualify,'linux-tests').strategy.matrix.group,['unit','backends','parity','packages','self-host']);
