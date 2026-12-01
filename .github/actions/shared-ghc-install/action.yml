@@ -1,0 +1,30 @@
+name: Install the verified direct-host GHC
+description: Reuse an installed prefix from successful main CI or install the pinned bindist
+runs:
+  using: composite
+  steps:
+    - name: Install host libraries
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential clang libgc-dev libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
+    - id: prefix
+      uses: ./.github/actions/shared-ghc-cache
+      with:
+        kind: prefix
+        optimization: '0'
+        operation: restore
+    - uses: ./.github/actions/linux-ghc-bindist
+      if: steps.prefix.outputs.hit != 'true'
+    - name: Install and check the pinned archive
+      if: steps.prefix.outputs.hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/ghc-9.14.1.tar.xz"
+        tar -xJf "$archive" -C "$RUNNER_TEMP"
+        (cd "$RUNNER_TEMP/ghc-9.14.1-x86_64-unknown-linux" && ./configure --prefix="$RUNNER_TEMP/ghc" && make install)
+        test "$("$RUNNER_TEMP/ghc/bin/ghc" --numeric-version)" = 9.14.1
+        python3 -B tools/release/cleanup-ghc-install.py --receipt .mlf-build/ghc-install-cleanup.json
+    - shell: bash
+      run: echo "$RUNNER_TEMP/ghc/bin" >> "$GITHUB_PATH"

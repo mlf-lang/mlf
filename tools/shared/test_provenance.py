@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import signal
@@ -46,24 +47,34 @@ class FrontendExecutionBudget(unittest.TestCase):
         self.assertEqual(direct.frontend_case_timeout('native-first', '2'), 180)
         self.assertEqual(direct.frontend_case_timeout('native-second', '2'), 120)
 
+    def smoke_jobs(self):
+        parser = runpy.run_path(str(ROOT / 'tools/testing/workflow_yaml.py'))['load']
+        jobs = parser((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+        return jobs['native'], jobs['optimizer']
+
     def test_ci_partitions_o0_with_bounded_jobs(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        shared_job = workflow.split('  native:\n', 1)[1].split('  build-runner:', 1)[0]
-        self.assertIn('timeout-minutes: 360', shared_job)
-        self.assertIn("optimization: '0'\n            suite: routine", shared_job)
-        self.assertIn("optimization: '2'\n            suite: optimizer", shared_job)
+        native, optimizer = self.smoke_jobs()
+        for job in (native, optimizer):
+            self.assertEqual(job['timeout-minutes'], 360)
+        self.assertEqual(native['needs'], 'ghc-o0')
+        self.assertNotIn('needs', optimizer)
+        self.assertEqual([row['optimization'] for row in native['strategy']['matrix']['include']], ['0'] * 6)
+        self.assertEqual([(row['suite'], row['optimization']) for row in optimizer['strategy']['matrix']['include']],
+                         [('optimizer', '2')])
 
     def test_ci_uses_one_authenticated_tuple_suite_owner(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        shared_job = workflow.split('  native:\n', 1)[1].split('  build-runner:', 1)[0]
-        commands = [line for line in shared_job.splitlines() if 'tools/testing/run.py framework-direct -- ' in line]
-        self.assertEqual(len(commands), 2)
-        self.assertEqual(sum('--suite all --suite-timeout 5400' in line for line in commands), 1)
-        self.assertEqual(sum(line.endswith('--suite controls') for line in commands), 1)
-        self.assertNotIn('python3 tools/shared/test_framework_direct.py ', shared_job)
-        self.assertNotIn('bin/tuple-list |', shared_job)
-        self.assertNotIn('bin/tuple-list --', shared_job)
-        self.assertEqual(shared_job.count('timeout-minutes: 360'), 1)
+        for job in self.smoke_jobs():
+            owners = []
+            for step in job['steps']:
+                body = step.get('run', '')
+                self.assertNotIn('python3 tools/shared/test_framework_direct.py ', body)
+                self.assertNotIn('bin/tuple-list |', body)
+                self.assertNotIn('bin/tuple-list --', body)
+                for line in body.splitlines():
+                    if 'tools/testing/run.py framework-direct -- ' in line:
+                        owners.append((step.get('if'), line.split('--suite ', 1)[1]))
+            self.assertCountEqual(owners, [("matrix.suite == 'routine'", 'all --suite-timeout 5400'),
+                                           ("matrix.suite == 'optimizer'", 'controls')])
 
     def test_unknown_or_untyped_optimization_is_rejected(self):
         for value in ['1', '', None, 0, 2, False, {}, {'optimization': '0'}]:

@@ -1,0 +1,59 @@
+name: Receive the O0 producer
+description: Restore the exact prefix and executable producer authorized by the upstream job
+inputs:
+  install:
+    description: Restore the SDK for routine checks that inspect the live compiler
+    required: true
+  prefix-id:
+    required: true
+    description: Current producer installation artifact ID
+  prefix-digest:
+    required: true
+    description: SHA-256 of the installed prefix payload
+  shared-id:
+    required: true
+    description: Current producer build artifact ID
+  shared-digest:
+    required: true
+    description: SHA-256 of the built producer payload
+runs:
+  using: composite
+  steps:
+    - name: Install host libraries
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential clang libgc-dev libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
+    - name: Require both producer artifact IDs
+      shell: bash
+      env:
+        PREFIX_ID: ${{ inputs.prefix-id }}
+        SHARED_ID: ${{ inputs.shared-id }}
+      run: |
+        [[ "$PREFIX_ID" =~ ^[1-9][0-9]*$ && "$SHARED_ID" =~ ^[1-9][0-9]*$ && "$PREFIX_ID" != "$SHARED_ID" ]]
+    - name: Download the verified GHC installation
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      if: inputs.install == 'true'
+      with:
+        artifact-ids: ${{ inputs.prefix-id }}
+        path: ${{ runner.temp }}
+        merge-multiple: true
+    - shell: bash
+      if: inputs.install == 'true'
+      env:
+        EXPECTED_SHA256: ${{ inputs.prefix-digest }}
+      run: |
+        python3 -B tools/release/ghc-snapshot.py unpack prefix 0
+        echo "$RUNNER_TEMP/ghc/bin" >> "$GITHUB_PATH"
+    - name: Download the O0 producer and evidence
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        artifact-ids: ${{ inputs.shared-id }}
+        path: ${{ runner.temp }}
+        merge-multiple: true
+    - shell: bash
+      env:
+        EXPECTED_SHA256: ${{ inputs.shared-digest }}
+      run: |
+        python3 -B tools/release/ghc-snapshot.py unpack shared 0
+        cp .mlf-build/shared-ghc/ghc-install-cleanup.json .mlf-build/ghc-install-cleanup.json

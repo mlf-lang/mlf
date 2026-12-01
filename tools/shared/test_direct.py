@@ -103,6 +103,31 @@ def verify_file(item, expected=None):
 
 def authenticate_build(receipt_path, binaries, root=ROOT):
     """Require a complete exact-source producer, never merely today's input hashes."""
+    producer = authenticate_build_products(receipt_path, binaries, root)
+    for key in ('ghc', 'ghc_settings'):
+        verify_file(producer.get(key))
+    toolchain = producer.get('toolchain', {})
+    verify_file(toolchain.get('actual_ghc'))
+    toolchain_files = toolchain.get('files', {})
+    actual = toolchain['actual_ghc']
+    if not toolchain_files or toolchain_files.get(actual['path']) != actual['sha256']:
+        raise ValueError('missing actual compiler/toolchain dependency closure')
+    for path, digest in toolchain_files.items():
+        verify_file({'path': path, 'sha256': digest})
+    dependencies = producer.get('installed_dependencies', {}).get('files', {})
+    if not dependencies:
+        raise ValueError('missing installed dependency closure')
+    for path, digest in dependencies.items():
+        verify_file({'path': path, 'sha256': digest})
+    return producer
+
+
+def authenticate_build_products(receipt_path, binaries, root=ROOT):
+    """Authenticate checkout inputs, recorded proofs and outputs of an identified producer.
+
+    Consumers without its installed SDK require an independent trusted transfer
+    from a producer that already passed authenticate_build.
+    """
     root, binaries = root.resolve(), binaries.resolve()
     manifest_path = root / 'shared-sources.json'
     manifest = json.loads(manifest_path.read_text())
@@ -156,16 +181,8 @@ def authenticate_build(receipt_path, binaries, root=ROOT):
     for name, path in expected_configuration.items():
         verify_file(producer['configuration_inputs'][name], path)
     tools = {'build_driver': root / 'tools/shared/build.py', 'cabal_manifest': root / 'mlf-shared.cabal'}
-    for key in ['ghc', 'cc', 'orchestrator', 'build_driver', 'cabal_manifest', 'ghc_settings']:
+    for key in ['cc', 'orchestrator', 'build_driver', 'cabal_manifest']:
         verify_file(producer.get(key), tools.get(key))
-    toolchain = producer.get('toolchain', {})
-    verify_file(toolchain.get('actual_ghc'))
-    toolchain_files = toolchain.get('files', {})
-    actual = toolchain['actual_ghc']
-    if not toolchain_files or toolchain_files.get(actual['path']) != actual['sha256']:
-        raise ValueError('missing actual compiler/toolchain dependency closure')
-    for path, digest in toolchain_files.items():
-        verify_file({'path': path, 'sha256': digest})
     host_modules = {name: root / path for name, path in {
         'MLF.Primitive': 'host/ghc/MLF/Primitive.hs', 'MLF.Host.Base': 'host/ghc/MLF/Host/Base.hs',
         'MLF.Host.IO': 'host/ghc/MLF/Host/IO.hs', 'MLF.Host.Async': 'host/ghc/MLF/Host/Async.hs'}.items()}
@@ -173,11 +190,6 @@ def authenticate_build(receipt_path, binaries, root=ROOT):
         raise ValueError('missing actual host module resolution')
     for name, path in host_modules.items():
         verify_file(producer['resolved_host_modules'][name], path)
-    dependencies = producer.get('installed_dependencies', {}).get('files', {})
-    if not dependencies:
-        raise ValueError('missing installed dependency closure')
-    for path, digest in dependencies.items():
-        verify_file({'path': path, 'sha256': digest})
     for file, key in [('packages.txt', 'package_database_sha256'), ('ghc-info.txt', 'ghc_info_sha256')]:
         if sha(Path(receipt_path).parent / file) != producer.get(key):
             raise ValueError('producer toolchain evidence changed: ' + file)
