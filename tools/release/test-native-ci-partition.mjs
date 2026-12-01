@@ -141,7 +141,7 @@ function verifyPartition(value) {
   assert.ok(entry.steps.indexOf(producer)<entry.steps.indexOf(command(value,'tools/performance/crate-query-graph/verify.py')));
   for (const leg of legs) {
     assert.equal(selected(compile,{matrix:leg}),leg.optimization==='2');
-    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2' || leg.suite==='routine');
+    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2' || leg.suite==='routine' || leg.campaign==='parity');
     assert.equal(selected(receive,{matrix:leg}),leg.optimization==='0');
     assert.equal(selected(producer,{matrix:leg}),true);
     const calls=argvCalls(producer,{matrix:leg},{commands:['jq']});
@@ -503,7 +503,8 @@ function verifySharing(value) {
   assert.ok(!receive['continue-on-error']);
   const inputs=resolve(receive.with,{env,matrix:{suite:'routine'}});
   for(const leg of entry.strategy.matrix.include) {
-    assert.equal(resolve(receive.with,{env,matrix:leg}).install,leg.suite==='routine'?'true':'false');
+    const needsSdk=leg.suite==='routine' || leg.campaign==='parity';
+    assert.equal(resolve(receive.with,{env,matrix:leg}).install,needsSdk?'true':'false');
   }
   const action=composite('shared-ghc-receive');
   const download=actionStep(action,'actions/download-artifact');

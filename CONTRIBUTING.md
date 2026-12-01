@@ -61,9 +61,11 @@ compilations and application runs.
 
 CI builds one GHC O0 producer and passes its executable and evidence archive to
 six backend jobs by artifact ID and SHA-256. Each job checks the producer against
-its checkout and runs its own backend selection. The routine job also restores
-or installs the pinned GHC prefix for checks that inspect the live compiler.
-Its setup runs independently of the other five consumers. The O2 job
+its checkout and runs its own backend selection. The routine and parity jobs
+independently restore or install the pinned GHC prefix and verify it against
+the producer. Routine checks inspect the live compiler, and parity uses it to
+build its corpus exporter and target checker. The other four consumers need
+only the shared tools and host libraries. The O2 job
 builds and verifies its own optimizer configuration independently.
 
 On a main push, the O0 prepare job can publish O0 modules, and the optimizer
