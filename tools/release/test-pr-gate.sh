@@ -25,12 +25,12 @@ check() {
   checks=$((checks + 1))
   release_pass
 }
-base=$(jq -n '{metadata:{result:"success"},native:{result:"success"},"ghc-o0":{result:"success"},optimizer:{result:"success"},"windows-runtime":{result:"success"},"build-runner":{result:"success"},"async-runtime":{result:"success"},"async-language":{result:"success"}}')
+base=$(jq -n '{metadata:{result:"success"},native:{result:"success"},"ghc-o0":{result:"success"},"backends-suite":{result:"success"},optimizer:{result:"success"},"windows-runtime":{result:"success"},"build-runner":{result:"success"},"async-runtime":{result:"success"},"async-language":{result:"success"}}')
 base=$(jq '.native.outputs={shard_1:"1",shard_2:"2",shard_3:"3",shard_4:"4",shard_5:"5",shard_6:"6"}' <<< "$base")
 skipped=$(printf '%s\n' "$base" | jq 'map_values(.result = "skipped") | del(.native.outputs)')
 check normal/complete pass "$success_filter" "$base"
 check labeled/complete pass "$skipped_filter" "$skipped"
-for name in metadata native ghc-o0 optimizer windows-runtime build-runner async-runtime async-language; do
+for name in metadata native ghc-o0 backends-suite optimizer windows-runtime build-runner async-runtime async-language; do
   for result in failure cancelled skipped pending; do
     check "normal/$name/$result" fail "$success_filter" "$(printf '%s\n' "$base" | jq --arg name "$name" --arg result "$result" '.[$name].result=$result')"
   done

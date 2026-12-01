@@ -101,6 +101,15 @@ output after reconciling case IDs, labels and both observations for every
 catalog coordinate. The ordinary PR gate requires all six outputs as well as
 successful prerequisite jobs.
 
+The backend suite producer receives the current run's GHC O0 tools and builds
+the native `backends` target once. It uploads the content-addressed cache
+entries listed in the manager's build report. Each shard waits for the
+producer, imports the artifact by ID and SHA-256, and invokes its usual
+`compiler-tests select`. The manager checks its local inputs and publishes
+a fresh invocation report before executing the selected families. Measure
+the added producer queue, build and upload together with each shard's download,
+import and suite build when comparing run creation to PR gate completion.
+
 The partitioner assigns the longest estimated family to the least-loaded job.
 Family weights use elapsed wall time from the archived O0 case journals and
 interpreter/LLVM observation file timestamps. Gaps before a measured case are

@@ -20,7 +20,7 @@ process.on('uncaughtExceptionMonitor', error => {
   if (active) releaseTestEvent(suite, {id: active, status: 'fail', detail: String(error)});
 });
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release');
-const requiredJobs = ['metadata', 'ghc-o0', 'native', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime', 'async-language'];
+const requiredJobs = ['metadata', 'ghc-o0', 'backends-suite', 'native', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime', 'async-language'];
 const context = github => ({github, matrix: {optimization: '0', suite: 'routine', os: 'ubuntu-24.04'}});
 
 check('concurrency', () => {

@@ -92,7 +92,8 @@ function verifyPartition(value) {
   assert.ok(Object.keys(entry.strategy.matrix).every(key=>['include','exclude'].includes(key)));
   assert.deepEqual(entry.strategy.matrix.exclude || [],[]);
   const optimizer=job(value,'optimizer'), upstream=job(value,'ghc-o0');
-  assert.deepEqual(list(entry.needs),['ghc-o0']);
+  assert.deepEqual(new Set(list(entry.needs)),new Set(['ghc-o0','backends-suite']));
+  assert.deepEqual(list(job(value,'backends-suite').needs),['ghc-o0']);
   assert.equal(optimizer.needs,undefined);
   assert.equal(optimizer.strategy['fail-fast'],false);
   assert.equal(optimizer['continue-on-error'],undefined);
@@ -208,6 +209,9 @@ function verifyPartition(value) {
   const lifecycle=command(value,'--locked test --target lifecycle');
   const backends=command(value,'tools/testing/backend_shard.py');
   assert.ok(!backends['continue-on-error']);
+  const receiveSuite=actionStep(entry,'./.github/actions/receive-backend-suite');
+  assert.ok(receiveSuite.id && !receiveSuite['continue-on-error']);
+  assert.ok(entry.steps.indexOf(receiveSuite)<entry.steps.indexOf(backends));
   const indexvec=command(value,'tests/indexvec/run.py');
   assert.ok(campaign.id && parity.id && lifecycle.id && backends.id);
   for (const {backend_shard: shard} of legs) {
@@ -229,7 +233,11 @@ function verifyPartition(value) {
       assert.equal(selected(campaign,ctx),hosted && buildState==='success');
       assert.equal(selected(parity,ctx),toolsReady && leg.campaign==='parity');
       assert.equal(selected(lifecycle,ctx),toolsReady && buildState==='success' && leg.campaign==='lifecycle');
-      assert.equal(selected(backends,ctx),runBackends);
+      assert.equal(selected(receiveSuite,ctx),runBackends);
+      for (const received of ['success','failure','skipped']) {
+        const afterReceive=context(leg,{...outcomes,[receiveSuite.id]:received},cancelled);
+        assert.equal(selected(backends,afterReceive),runBackends && received==='success');
+      }
       assert.equal(selected(actionStep(entry,'./.github/actions/prepare-backend-drivers'),ctx),runBackends);
       assert.equal(selected(indexvec,ctx),!cancelled && buildState==='success' && String(leg.optimization)==='2');
     }
@@ -455,7 +463,7 @@ function verifyQualificationEvidence(value) {
 }
 function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
-  const names=['metadata','ghc-o0','native','optimizer','windows-runtime','build-runner','async-runtime','async-language'];
+  const names=['metadata','ghc-o0','backends-suite','native','optimizer','windows-runtime','build-runner','async-runtime','async-language'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   for (const skipped of [false,true]) {
     const github={event_name:'pull_request',event:{pull_request:{labels:skipped?[{name:'ci:skip'}]:[]}}};
@@ -498,7 +506,62 @@ function verifySharing(value) {
   example[upload[0].id]={outputs:{'artifact-id':'shared-id'}};
   const resolve=(fields,ctx)=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,interpolate(v,ctx)]));
   const outputs=resolve(upstream.outputs,{steps:example});
-  const env=resolve(entry.env,{needs:{'ghc-o0':{outputs}}});
+  const suite=job(value,'backends-suite');
+  const suitePack=commandStep(suite,'backend_suite_cache.py pack');
+  const suiteUpload=suite.steps.find(step=>step.uses?.startsWith('actions/upload-artifact@') && !step.if);
+  assert.ok(suiteUpload && suite.steps.indexOf(suitePack)<suite.steps.indexOf(suiteUpload));
+  assert.ok(!suite['continue-on-error'] && !suitePack.if && !suitePack['continue-on-error']);
+  assert.ok(!suiteUpload['continue-on-error']);
+  assert.equal(suiteUpload.with['if-no-files-found'],'error');
+  const suiteSteps={[suitePack.id]:{outputs:{suite_digest:'suite-hash',suite_attempt:'2'}},
+    [suiteUpload.id]:{outputs:{'artifact-id':'suite-id'}}};
+  const needs={'ghc-o0':{outputs},'backends-suite':{outputs:resolve(suite.outputs,{steps:suiteSteps})}};
+  const env=resolve(entry.env,{needs});
+  const suiteReceive=actionStep(entry,'./.github/actions/receive-backend-suite');
+  const suiteInputs=resolve(suiteReceive.with,{env,needs});
+  const suiteAction=composite('receive-backend-suite');
+  const suiteDownload=actionStep(suiteAction,'actions/download-artifact');
+  assert.equal(interpolate(suiteDownload.with['artifact-ids'],{inputs:suiteInputs}),'suite-id');
+  assert.ok(!suiteDownload.if && !suiteDownload['continue-on-error'] && !suiteDownload.with['run-id']);
+  const suiteRestore=commandStep(suiteAction,'backend_suite_cache.py restore');
+  assert.ok(!suiteRestore.if && !suiteRestore['continue-on-error']);
+  assert.ok(suiteAction.steps.indexOf(suiteDownload)<suiteAction.steps.indexOf(suiteRestore));
+  assert.equal(suiteInputs['suite-digest'],'suite-hash');
+  assert.equal(suiteInputs['suite-attempt'],'2');
+  inFixture(root=>{
+    const toolset=root+'/.mlf-build/shared-ghc/bin';
+    const cache=root+'/.mlf-build/cache';
+    const buildRoot=root+'/.mlf-build/compiler-tests/backends/selected/backends/suite-build';
+    fs.mkdirSync(path.join(root,'tools/release'),{recursive:true});
+    fs.writeFileSync(path.join(root,'tools/release/native-environment.sh'),'');
+    fixtureProgram(root,'mlfpkg',['MLF_BUILD_RUNNER']);
+    const buildStep=commandStep(suite,'--target backends');
+    const buildOptions={cwd:root,commands:['clang'],variables:['MLF_BUILD_RUNNER']};
+    const calls=argvCalls(buildStep,{},buildOptions);
+    assert.deepEqual(calls.map(call=>call.argv),[
+      ['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','runtime/mlf_build_runner.c','-o',toolset+'/mlf-build-runner'],
+      ['mlfpkg','--manifest',root+'/tests/mlf-package.json','--compiler',toolset+'/emlf','--runtime',root+'/runtime/mlf_runtime.c',
+        '--build-dir',buildRoot,'--cache-dir',cache,'--timeout','21600','--jobs','1','build','--target','backends'],
+    ]);
+    assert.equal(calls[1].MLF_BUILD_RUNNER,toolset+'/mlf-build-runner');
+    requireFailurePropagation(buildStep.run,buildOptions,calls);
+    const artifactName=path.basename(paths(suiteUpload)[0]);
+    const transferred=render(suiteDownload.with.path,{runner:{temp:'/workflow-test'}})+'/'+artifactName;
+    const restoreEnv=resolve(suiteRestore.env,{inputs:suiteInputs});
+    const restoreOptions={cwd:root,env:{...restoreEnv,TIMEFORMAT:''}};
+    const restoreCalls=argvCalls(suiteRestore,{},restoreOptions);
+    assert.deepEqual(restoreCalls.map(c=>c.argv),[
+      ['python3','-B','tools/testing/backend_suite_cache.py','restore',transferred,'suite-hash',cache,'--producer-attempt','2'],
+    ]);
+    requireFailurePropagation(suiteRestore.run,restoreOptions,restoreCalls);
+    const packOptions={cwd:root,env:{TIMEFORMAT:''}};
+    const packCalls=argvCalls(suitePack,{},packOptions);
+    assert.deepEqual(packCalls.map(c=>c.argv),[
+      ['python3','-B','tools/testing/backend_suite_cache.py','pack',buildRoot+'/build-report.json',
+        render(paths(suiteUpload)[0],{runner:{temp:'/workflow-test'}})],
+    ]);
+    requireFailurePropagation(suitePack.run,packOptions,packCalls);
+  });
   const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
   assert.ok(!receive['continue-on-error']);
   const inputs=resolve(receive.with,{env,matrix:{suite:'routine'}});
@@ -613,6 +676,10 @@ const cases=[
   ['mutation/wrong-producer-artifact',()=>mutate(workflow,value=>{
     const receive=actionStep(native(value),'./.github/actions/shared-ghc-receive');
     receive.with['shared-id']=receive.with['shared-digest'];
+  },verifySharing)],
+  ['mutation/wrong-suite-artifact',()=>mutate(workflow,value=>{
+    const receive=actionStep(native(value),'./.github/actions/receive-backend-suite');
+    receive.with['suite-id']=receive.with['suite-digest'];
   },verifySharing)],
   ['mutation/optimizer-needs-o0',()=>mutate(workflow,value=>job(value,'optimizer').needs='ghc-o0')],
   ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.splice(5,1))],

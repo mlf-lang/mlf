@@ -56,7 +56,7 @@ class FrontendExecutionBudget(unittest.TestCase):
         native, optimizer = self.smoke_jobs()
         for job in (native, optimizer):
             self.assertEqual(job['timeout-minutes'], 360)
-        self.assertEqual(native['needs'], 'ghc-o0')
+        self.assertCountEqual(native['needs'], ['ghc-o0', 'backends-suite'])
         self.assertNotIn('needs', optimizer)
         self.assertEqual([row['optimization'] for row in native['strategy']['matrix']['include']], ['0'] * 6)
         self.assertEqual([(row['suite'], row['optimization']) for row in optimizer['strategy']['matrix']['include']],

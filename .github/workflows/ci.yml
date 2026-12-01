@@ -154,10 +154,63 @@ jobs:
             .mlf-build/builtin-generation-guard/
             .mlf-build/ghc-install-cleanup.json
             .mlf-build/ghc-cache-restore-*.json
+  backends-suite:
+    name: Prepare shared backend suite${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    needs: ghc-o0
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      suite_id: ${{ steps.suite_upload.outputs.artifact-id }}
+      suite_digest: ${{ steps.suite_pack.outputs.suite_digest }}
+      suite_attempt: ${{ steps.suite_pack.outputs.suite_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: ./.github/actions/shared-ghc-receive
+        with:
+          install: 'false'
+          shared-id: ${{ needs.ghc-o0.outputs.shared_id }}
+          shared-digest: ${{ needs.ghc-o0.outputs.shared_digest }}
+      - name: Build shared backend suite
+        run: |
+          . tools/release/native-environment.sh
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
+          clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$MLF_BUILD_RUNNER"
+          "$toolset/mlfpkg" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" \
+            --runtime "$PWD/runtime/mlf_runtime.c" --build-dir "$PWD/.mlf-build/compiler-tests/backends/selected/backends/suite-build" \
+            --cache-dir "$PWD/.mlf-build/cache" --timeout 21600 --jobs 1 build --target backends
+      - name: Authenticate and pack the backend suite
+        id: suite_pack
+        run: |
+          time python3 -B tools/testing/backend_suite_cache.py pack \
+            "$PWD/.mlf-build/compiler-tests/backends/selected/backends/suite-build/build-report.json" "$RUNNER_TEMP/backends-suite.zip"
+      - name: Upload the shared backend suite
+        id: suite_upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: backends-suite-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backends-suite.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - name: Retain failed suite build evidence
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: backends-suite-diagnostics-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .mlf-build/compiler-tests/backends/selected/backends/suite-build/build-report.json
+            .mlf-build/compiler-tests/backends/selected/backends/suite-build/commands/
+            .mlf-build/compiler-tests/backends/selected/backends/suite-build/invocations/**/commands/*.stderr
   native:
     name: &smoke_name Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
-    needs: ghc-o0
+    needs: [ghc-o0, backends-suite]
     env:
+      SUITE_ID: ${{ needs.backends-suite.outputs.suite_id }}
+      SUITE_DIGEST: ${{ needs.backends-suite.outputs.suite_digest }}
+      SUITE_ATTEMPT: ${{ needs.backends-suite.outputs.suite_attempt }}
       SHARED_ID: ${{ needs.ghc-o0.outputs.shared_id }}
       SHARED_DIGEST: ${{ needs.ghc-o0.outputs.shared_digest }}
     if: *shared_scope
@@ -447,10 +500,21 @@ jobs:
           (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
           (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
         uses: ./.github/actions/prepare-backend-drivers
+      - name: Receive the shared backend suite
+        id: received_suite
+        if: >-
+          ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' &&
+          (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
+          (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
+        uses: ./.github/actions/receive-backend-suite
+        with:
+          suite-id: ${{ env.SUITE_ID }}
+          suite-digest: ${{ env.SUITE_DIGEST }}
+          suite-attempt: ${{ env.SUITE_ATTEMPT }}
       - name: Exercise hosted backend matrix
         id: hosted_backends
         if: >-
-          ${{ !cancelled() && matrix.optimization == '0' && steps.hosted_campaign_tools.outcome == 'success' &&
+          ${{ !cancelled() && matrix.optimization == '0' && steps.received_suite.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' &&
           (matrix.campaign != 'parity' || steps.hosted_parity.outcome == 'success') &&
           (matrix.campaign != 'lifecycle' || steps.native_lifecycle.outcome == 'success') }}
         run: |
@@ -992,7 +1056,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity')
     # Matrix status covers job failures. The outputs identify the backend selections that finished.
-    needs: [metadata, ghc-o0, native, optimizer, windows-runtime, build-runner, async-runtime, async-language]
+    needs: [metadata, ghc-o0, backends-suite, native, optimizer, windows-runtime, build-runner, async-runtime, async-language]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1002,7 +1066,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1012,7 +1076,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "metadata", "native", "optimizer", "windows-runtime"]
             and all(.[]; .result == "success")
             and (.native.outputs == ([range(1; 7) | tostring | {key: ("shard_" + .), value: .}] | from_entries))
           ' <<< "$CHECKS"
