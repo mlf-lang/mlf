@@ -121,12 +121,14 @@ def check_package_dependencies(runner, tools, root, clang, gc):
 
     branch = manifest('branch', library={'modules': {'Branch': 'Branch.emlf'}})
     (branch.parent / 'Branch.emlf').write_text(
-        'module Branch (choose, chooseLast) where\n'
-        'choose p x y = if p then x else y\nchooseLast p x y = if p then y else x\n')
+        'module Branch (choose, chooseLast, remainder) where\n'
+        'choose p x y = if p then x else y\nchooseLast p x y = if p then y else x\n'
+        'remainder = remInt\n')
     walk = manifest('walk', library={'modules': {'Walk': 'Walk.emlf'}},
                     dependencies={'branch': {'path': '../branch'}})
     (walk.parent / 'Walk.emlf').write_text(
-        'module Walk (walk, nested) where\nimport Branch (choose, chooseLast)\n'
+        'module Walk (walk, nested, offset) where\nimport Branch (choose, chooseLast, remainder)\n'
+        'offset n = remainder (subInt n 19) 7\n'
         'walk n = choose (ltInt 0 n) (walk (subInt n 1)) '
         '(choose (eqInt n 0) 13 (quotInt 1 n))\n'
         'nested n = choose (ltInt 0 n) '
@@ -134,11 +136,11 @@ def check_package_dependencies(runner, tools, root, clang, gc):
     probe = manifest('tail-probe', executables={'probe': {'main': 'Main.emlf'}},
                      dependencies={'walk': {'path': '../walk'}})
     (probe.parent / 'Main.emlf').write_text(
-        'module Main where\nimport Walk (walk, nested)\n'
-        'main = printInt (addInt (walk 50000) (nested 100000))\n')
+        'module Main where\nimport Walk (walk, nested, offset)\n'
+        'main = printInt (addInt (addInt (walk 50000) (nested 100000)) (offset 17))\n')
     output = work / 'tail-build'
     result = json.loads(package('tail-wrapper-build', probe, shared, output, 'build').read_text())
-    runner.run('tail-wrapper-execute', [output / 'bin/probe'], expected=b'42\n')
+    runner.run('tail-wrapper-execute', [output / 'bin/probe'], expected=b'40\n')
     # Both recursive workers must compile to bounded native tail calls.
     inventory = Path(result['codegen'][0]['query_report']).parent / 'native-plan.json'
     provider = next(dep for dep in json.loads(inventory.read_text())['dependencies']
@@ -148,6 +150,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
                          llvm, re.MULTILINE | re.DOTALL)
     check(sum('musttail call ptr ' + name + '(' in body for name, body in workers) >= 2,
           'a cross-crate branch wrapper hid a recursive worker tail call')
+    check('srem i64' in llvm, 'the imported remainder was left as an opaque factory argument')
 
 
 def check_pinned_link(runner, compiler, dep, package, linked, expected):

@@ -7,6 +7,7 @@ module Bootstrap.NativeCrate
    contractTags, Unfolding, unfoldingRequests, collectUnfoldings, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
   import MLF.Primitive;
   import Bootstrap.Types;
+  import qualified Bootstrap.Primitive as P;
   import Bootstrap.Std;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IntMap as IM;
@@ -79,7 +80,22 @@ module Bootstrap.NativeCrate
   numberImports signatures = zipWith (\i ((,) key ty) -> (,) key ((,) (XName i (C.targetNameHint key)) ty))
     (range 0 (length signatures - 1)) signatures;
   closeBodies state entry = foldEither (\rest spine -> Separate.graft spine rest) entry (A.fragmentBodies state);
-  bindParameters rows body = foldr (\((,) _ ((,) name ty)) rest -> XAbs name ty rest) body rows;
+  -- Keep the native factory's parameter order and types. A positively
+  -- identified primitive is already a function value, including when an
+  -- import is passed on or only partially applied.
+  bindParameters :: Map String Unfolding -> Int -> [] ((,) String ((,) XName XType)) -> XTerm -> (,) Int XTerm;
+  bindParameters templates serial rows body = let {
+    bind ((,,) next parameters scoped) ((,) key ((,) name ty)) =
+      case M.lookup compareString key templates of {
+        Just (PrimitiveUnfolding primitive) -> let { unused = XName next "nativePrimitiveArgument" }
+          in (,,) (advanceIdentity next 1) ((:) ((,) unused ty) parameters)
+            (XLet name (XPrimitive primitive []) scoped);
+        _ -> (,,) next ((:) ((,) name ty) parameters) scoped
+      }
+  } in case foldlStrict bind ((,,) serial [] body) rows of {
+    (,,) end parameters scoped -> (,) end
+      (foldlStrict (\rest ((,) name ty) -> XAbs name ty rest) scoped parameters)
+  };
   -- Inspect the tail of each recursive declaration. Discovery on an open
   -- fragment and rewriting on the linked (freshened) term use the same walk.
   -- The two projections are lazy: discovery needs no rebuilt syntax, and
@@ -189,32 +205,47 @@ module Bootstrap.NativeCrate
       }
     }
   } in IS.fromList (visit body []);
-  data Unfolding = Unfolding Int IntSet XTerm;
+  data Unfolding = Unfolding Int IntSet XTerm | PrimitiveUnfolding Primitive;
   collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding;
   collectUnfoldings wanted object known = let {
-    entry n rhs found = let { key = X.nameHint n } in
-      if not (S.member compareString key wanted) then found else let {
+    entry exported n rhs found = let { key = X.nameHint n } in case rhs of {
+      XPrimitive p [] -> case IM.lookup (X.nameId n) exported of {
+        Just public -> if eqString public key && P.primitiveArity p > 0
+          then M.insert compareString key (PrimitiveUnfolding p) found else found;
+        Nothing -> found
+      };
+      _ -> if not (S.member compareString key wanted) then found else let {
         erased = X.erase rhs; parts = X.lambdas erased;
         forwarded = forwardedArguments (indexed (fst parts)) (snd parts)
       } in if Optimize.remainingSize 24 erased >= 0 && not (IS.null forwarded) && S.null (Optimize.free erased)
-           then M.insert compareString key (Unfolding (length (fst parts)) forwarded rhs) found else found;
-    definitions term found = case term of {
-      XLet n rhs body -> definitions body (entry n rhs found);
-      XLetRec defs body -> definitions body (foldlStrict
-        (\seen ((,,) n _ rhs) -> entry n rhs seen) found defs);
+           then M.insert compareString key (Unfolding (length (fst parts)) forwarded rhs) found else found
+    };
+    definitions exported term found = case term of {
+      XLet n rhs body -> definitions exported body (entry exported n rhs found);
+      XLetRec defs body -> definitions exported body (foldlStrict
+        (\seen ((,,) n _ rhs) -> entry exported n rhs seen) found defs);
       _ -> found
-    }
+    };
+    bindingIds rows = IM.fromList (map (\((,) n _) -> (,) (X.nameId n) (X.nameHint n)) rows);
+    openFragment found ((,) _ fragment) =
+      definitions (bindingIds (Open.bindings fragment)) (Open.body fragment) found;
+    unitFragment found unit = let {
+      declared = M.fromList compareString (Separate.unitBindings (Separate.objectInterface unit));
+      exported = case bindEither (Separate.objectChecked unit) Checked.declarationBindings of {
+        Right rows -> bindingIds (filter (\row -> M.member compareString (X.nameHint (fst row)) declared) rows);
+        Left _ -> IM.empty
+      }
+    } in definitions exported (snd (Separate.splitParameters (Separate.objectBody unit))) found
   } in case object of {
-    A.OpenCrateObject _ package -> foldlStrict (\found row -> definitions (Open.body (snd row)) found)
-      known (Open.packageFragments package);
-    _ -> foldlStrict (\found unit -> definitions (snd (Separate.splitParameters (Separate.objectBody unit))) found)
-      known (A.objectFragments object)
+    A.OpenCrateObject _ package -> foldlStrict openFragment known (Open.packageFragments package);
+    _ -> foldlStrict unitFragment known (A.objectFragments object)
   };
   -- Retain each original ABI parameter for partial/higher-order and ordinary
   -- calls. Only saturated sites exposing a recursive branch use the alias.
   withUnfoldings templates serial bindings body = let {
     prepare ((,,) next aliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
       Nothing -> (,,) next aliases defs;
+      Just (PrimitiveUnfolding _) -> (,,) next aliases defs;
       Just (Unfolding arity forwarded rhs) -> let {
         alias = XName next "nativeUnfolding";
         fresh = Separate.freshObject (advanceIdentity next 1) rhs
@@ -249,8 +280,9 @@ module Bootstrap.NativeCrate
           product <- ABI.exportProduct (products c) (A.fragmentBindings state);
           body <- closeBodies state product;
           let { inlined = withUnfoldings templates (A.fragmentSerial state) imports body;
-                worker = bindParameters imports (snd inlined);
-                name = XName (fst inlined) (factoryKey c) };
+                factory = bindParameters templates (fst inlined) imports (snd inlined);
+                worker = snd factory;
+                name = XName (fst factory) (factoryKey c) };
           outer <- ABI.exportProduct (physical c) (M.singleton (factoryKey c) ((,) name (factoryType c)));
           checked <- Checked.check (XWithData ds (XLet name worker outer));
           case ABI.closeCrateTypes (physical c) checked of {
