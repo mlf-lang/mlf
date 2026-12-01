@@ -2,7 +2,7 @@
 set -euo pipefail
 . "$(dirname -- "$0")/test-events.sh" release-qualification-gate
 cd -- "$(dirname -- "$0")/../.."
-base=$(jq -n '["metadata","mac-bootstrap","mac-prerequisites","linux-candidate","mac-port-preparation","mac-port","mac-unit","mac-started","mac-tests","linux-port-preparation","linux-port","linux-tests","windows","benchmark-game"] | map({key:.,value:{result:"success"}}) | from_entries')
+base=$(jq -n '["metadata","mac-bootstrap-manager","mac-bootstrap-root","mac-bootstrap","mac-prerequisites","linux-candidate","mac-port-preparation","mac-port","mac-unit","mac-started","mac-tests","linux-port-preparation","linux-port","linux-tests","windows","benchmark-game"] | map({key:.,value:{result:"success"}}) | from_entries')
 release_begin release/qualification-gate/complete
 CHECKS="$base" tools/release/qualification-gate.sh >/dev/null
 release_pass
