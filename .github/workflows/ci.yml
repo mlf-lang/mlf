@@ -267,6 +267,11 @@ jobs:
           MLF_SOURCE_SMOKE_RUNNER: .mlf-build/shared-ghc/bin/source-smoke
           MLF_SOURCE_SMOKE_RECEIPT: .mlf-build/shared-ghc/receipt.json
         run: python3 -B tools/testing/run.py source-smoke
+      - name: Exercise CLI and package semantics with the same GHC producer
+        if: matrix.suite == 'routine'
+        env:
+          MLF_GHC_BUILD_DIR: .mlf-build/shared-ghc
+        run: tools/release/native-ci.sh pr-smoke
       - name: Qualify authenticated direct async and frontend execution
         if: matrix.suite == 'routine'
         run: |
@@ -553,6 +558,10 @@ jobs:
             .mlf-build/source-smoke/*.log*
             .mlf-build/source-smoke/*.json
             .mlf-build/source-smoke/*.xmlf
+            .mlf-build/pr-smoke/result.json
+            .mlf-build/pr-smoke/hosted/bootstrap.json
+            .mlf-build/pr-smoke/cli/result.json
+            .mlf-build/pr-smoke/packages/*.json
             .mlf-build/suite-receipt-regression/
             .mlf-build/direct-host-tests/**/*.json
             .mlf-build/direct-host-tests/**/*.stdout

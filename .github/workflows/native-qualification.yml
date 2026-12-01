@@ -52,10 +52,7 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.source }}
       - run: tools/release/setup-macos.sh
-      - name: Fetch independently pinned native macOS seed
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: tools/release/fetch-seed.sh .mlf-build/seed
+      - uses: ./.github/actions/macos-stage0-ghc
       - name: Build current compiler and manager using checked modules
         run: |
           export MLF_GC_PREFIX="$(brew --prefix bdw-gc)"
@@ -101,6 +98,9 @@ jobs:
           include-hidden-files: true
           path: |
             .mlf-build/bootstrap-stage1/build-report.json
+            .mlf-build/bootstrap-stage1/current-seed/bootstrap.json
+            .mlf-build/bootstrap-stage1/current-seed/stage0/receipt.json
+            .mlf-build/bootstrap-stage1/current-seed/build-report.json
             .mlf-build/bootstrap-stage1/manager-bootstrap/**/*.json
             .mlf-build/bootstrap-stage1/manager-bootstrap/**/*.sha256
             .mlf-build/bootstrap-stage1/manager-bootstrap/**/*.txt

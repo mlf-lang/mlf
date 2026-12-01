@@ -64,6 +64,12 @@ if [[ "$group" = port || "$group" = port-prepare-* ]]; then
   case "$MLF_TEST_MATRIX_GC_DIVISOR" in 1|2|4) ;; *) exit 2 ;; esac
   printf 'Port matrix host memory: %s bytes; GC free-space divisor: %s\n' "$matrix_memory_bytes" "$MLF_TEST_MATRIX_GC_DIVISOR"
 fi
+# Semantic smoke authenticates its direct GHC producer before exercising the CLI.
+if [[ "$group" = pr-smoke || "$group" = extended-pr-smoke || "$group" = source-smoke ]] &&
+   [ -f shared-sources.json ] &&
+   [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
+  exec "tools/release/$group.sh"
+fi
 mkdir -p .mlf-build/forbidden-tools
 for command_name in ghc ghc-pkg runghc runhaskell cabal python python3; do
   cat > ".mlf-build/forbidden-tools/$command_name" <<'SH'

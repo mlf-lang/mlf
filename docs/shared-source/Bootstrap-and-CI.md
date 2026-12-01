@@ -4,36 +4,25 @@ The maintained `.hs` sources are never sent to the released 0.3.0 parser. Native
 and direct-GHC qualification are separate routes; neither route translates or
 rewrites implementation source during a normal build.
 
-## Native route
+## Current temporary seed
 
-`scripts/bootstrap-shared.sh` verifies the committed frozen archive and its
-per-file input manifest. It runs that archive's legacy bootstrap script with the
-verified released compiler and manager. The resulting native bridge compiler and
-matching manager build `emlf` and `mlfpkg` together from the current, exact source
-paths. A fresh adjacent build runner is compiled from the current C source.
+`tools/shared/build_native_seed.py FRESH_DIRECTORY` runs
+`tools/shared/build.py --bootstrap-only` with GHC 9.14.1. Set
+`MLF_GHC_BUILD_DIR` to reuse a complete direct build from the same checkout.
+The driver authenticates the source, toolchain, commands and executable hashes.
+With `--hosted-only`, it supplies the GHC binaries and a protocol-1 C runner
+for semantic smoke. For a native seed, it runs the hosted manager's locked
+two-target build and checks both native identities, publication hashes and
+scheduler bytes before exposing `bin/emlf`, `bin/mlfpkg` and `bin/mlf-build-runner`.
+`bootstrap.json` records each command, the stage-0 receipt, input/output hashes
+and the native build report. Fixed-point evidence comes from the native campaign.
 
-The launcher checks the implementation identity and process/typed-completion
-capabilities. It records the source syntax, frontend semantics, builtin interface,
-primitive ABI, raw source paths/hashes, seed/bridge/final tool hashes, and genuine
-aggregate native build-report hash. Inputs are checked again after the build.
-A failed run writes an incomplete receipt and removes published tool pointers;
-a successful retry may reuse only the content-addressed bridge and compiler caches.
-`bootstrap.json` explicitly leaves `fixed_point_qualified` false.
-
-The existing async dispatch keeps its `stage2`, `manager.path`, compiler hashes
-and capability outputs. `compiler.path` gives other release launchers the matching
-shared-aware compiler rather than leaving them pointed at the released seed.
-`bootstrap-manager.sh` uses this transition for old seeds. Already shared-aware
-native portable-LLVM candidates can build the current manager directly. GHC tools
-are explicitly rejected by the native release route. The native bootstrap also
-places failing GHC/Cabal/Python sentinels first on its child command search path.
-
-Linux, cold timed bootstrap, ordinary/extended PR smoke and checked-package
-release consume the compiler pointer. Timed bootstrap retains its original seed
-context and records the subsequent compiler separately. Its existing enclosing
-manager-bootstrap measurement includes the entire frozen-bridge transition.
-Normal candidate builds still require `--locked`; the new lock must be generated
-and validated by the qualified shared-aware tools after source edits stop.
+`bootstrap-manager.sh` builds that seed by default. An explicit qualified
+`MLF_COMPILER` and `MLF_PACKAGE_MANAGER` use the native manager rebuild path.
+Both must report `MLF/shared-haskell-v1 native-MLF`. Linux and Windows
+qualification first link the checked portable LLVM on the target host.
+The benchmark imports the checked native candidate from the same workflow run.
+Its independently pinned historical comparison is downloaded separately.
 
 ## Direct-GHC source smoke
 
@@ -58,38 +47,11 @@ released seed before interpretation when the shared inventory is present.
 `native-ci.sh` rejects a direct runner or GHC-produced compiler so this fast path
 cannot accidentally count as no-GHC native qualification.
 
-The separate native async-language job still starts with the published native
-seed and performs the entire frozen bridge and same-source native transition.
-The workflows retain nested bootstrap reports, source/tool hashes, commands,
-capabilities, direct-build receipts and failed-stage evidence. Timeout caps have
-been expanded for the new work; they are execution limits, not measured promises.
+## Historical release bridge
 
-## Baseline reconciliation
+The historical 0.3.0 bridge and its provenance-only controls can still be
+exercised explicitly with `scripts/bootstrap-shared.sh` and a verified bundle.
 
-The source-smoke block of main commit `5999f937` was inspected read-only in the
-existing `mlf-pr11-main21-sync` checkout. It matches this migration's inherited
-source-smoke ordering: released-seed fetch, suite-receipt regression, then seed
-interpretation. The updated workflow preserves the receipt regression but moves
-it after a genuine current-source direct build. No unrelated main changes were
-cherry-picked or copied by this integration.
-
-## Evidence and remaining gates
-
-Shell syntax, actionlint and the existing PR aggregate/workflow policy tests
-passed after this integration. Existing legacy async bootstrap, source-smoke
-watchdog/diagnostics, smoke receipt invalidation and shared dispatch mock tests
-remain passing. New mock tests cover the frozen-bridge control sequence, no-GHC
-sentinel, both final tool outputs, retries, source mutation rejection and direct
-build receipt binding. These tests never compile or execute MLF.
-
-The native archive refresh, released-seed bridge build, final native tool build,
-regenerated lock validation, complete guest/async/TupleList campaigns and native
-fixed point still require actual execution and source-bound passing evidence.
-Likewise, wiring the GHC O0/O2 jobs does not establish that those whole-source
-builds or tests pass. No heavy native or GHC build was run as part of this launcher
-integration. This document does not establish merge readiness.
-
-## Seed executable provenance
 
 The bootstrap receipt now binds the actual native seed executable, not only a
 shell launcher. The exact audited 0.3.0 launcher is recognized by its SHA-256;
@@ -139,17 +101,7 @@ These identity strings enforce the supported host route; they are not signatures
 or cryptographic publisher authentication. Qualified input-tool evidence is
 still required, and mutable bundle manifests alone do not establish origin.
 
-The cold timed bootstrap now passes the actual seed compiler to manager-bootstrap
-for shared-source checkouts instead of its generated timing wrapper. The complete
-bridge transition remains measured by the enclosing `manager-bootstrap`
-`time-command.sh` invocation and its RSS supervisor. Per-seed-compiler nested
-measurements are no longer claimed for that transition. Subsequent candidate
-builds retain compiler/linker wrappers using the newly produced compiler.
-Legacy non-shared checkouts retain their earlier compiler-wrapper behavior.
-
-`test-timed-shared-seed.sh` exercises the maintained timed-bootstrap and
-bootstrap-manager callers through actual seed-only verification, with mocked
-Darwin host probes/timing driver, then stops before compilation. It is not a
-macOS run or performance qualification. `test-native-manager-identity.sh` checks
-GHC/unknown rejection and explicit local-native-pair acceptance; passing an
-actual GHC manager as its optional argument adds that real executable check.
+The timed current-source route records the seed preparation separately in
+`current-seed/bootstrap.json`. The native manager rebuild and checked root build
+retain their timing and RSS gates. `test-timed-shared-seed.sh` checks rejection
+of an obsolete explicit seed before tool publication.
