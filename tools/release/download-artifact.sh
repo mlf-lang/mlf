@@ -7,6 +7,11 @@ name=${2:?exact artifact name required}
 output=${3:?new output directory required}
 source=${4:?workflow source SHA required}
 [[ "$run" =~ ^[0-9]+$ && "$name" =~ ^[A-Za-z0-9._-]+$ && "$source" =~ ^[0-9a-f]{40}$ ]]
+case "$#" in
+  4) ;;  # Existing consumers resolve a unique artifact by name, run and source.
+  6) [[ "$5" =~ ^[1-9][0-9]*$ && "$6" =~ ^[0-9a-f]{64}$ ]] ;;
+  *) echo 'Supply both producer artifact ID and ZIP digest, or neither.' >&2; exit 2 ;;
+esac
 test ! -e "$output"
 repository=${GITHUB_REPOSITORY:-mlf-lang/mlf}
 work=$(mktemp -d "${TMPDIR:-/tmp}/mlf-artifact.XXXXXX")
@@ -20,6 +25,11 @@ jq -e --arg name "$name" --arg source "$source" --argjson run "$run" '
 ' "$work/list.json" > "$work/artifact.json"
 id=$(jq -er .id "$work/artifact.json")
 expected=$(jq -er '.digest | sub("^sha256:"; "")' "$work/artifact.json")
+if [ "$#" -eq 6 ]; then
+  test "$id" = "$5" && test "$expected" = "$6" || {
+    echo 'The artifact ID or ZIP digest differs from the producer output.' >&2; exit 1;
+  }
+fi
 gh api --help > "$work/api-help"
 if grep -q -- '--allow-escape-sequences' "$work/api-help"; then
   gh api "repos/$repository/actions/artifacts/$id/zip" --allow-escape-sequences > "$work/artifact.zip"
