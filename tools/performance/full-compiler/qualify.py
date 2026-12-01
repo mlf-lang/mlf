@@ -121,7 +121,7 @@ def main():
                 job['fused_plan'] = True
                 record.update(cpu=job['cpu'], endpoint='crate-plan-v1')
                 rows, manifests = fused_plan.partition(source, w)
-                pinned = [HERE/'fused_plan.py', *manifests, Path(setup['ghc']).resolve(),
+                pinned = [HERE/'fused_plan.py', HERE/'crate_workload.py', *manifests, Path(setup['ghc']).resolve(),
                           Path(setup['clang']).resolve(), Path(setup['runtime']),
                           *(Path(setup['builtin'] + ext) for ext in ('.mlfci', '.mlfco'))]
                 if a.lane == 'mlf-native':

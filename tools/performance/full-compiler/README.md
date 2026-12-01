@@ -1,5 +1,58 @@
 # Complete compiler endpoints and private projection views
 
+## Production split measurements for issue #67
+
+On Linux, use matching optimized producer binaries and a single CPU in the
+process affinity mask. The GHC-hosted pair can be built with
+`python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir "$HOST_BUILD"`.
+Use the package manager's matching native build runner. For the native lane,
+first use that hosted pair to build and publish both native tools from the same
+producer checkout. Keep producer construction outside the measured target build.
+
+`split_workload.py` projects the tracked import closure at a target revision
+into its original package boundaries. Each projected package contains its local
+dependency edges and selected source bytes. It records every module digest and
+crate in `workload.json`. Use separate target worktrees for the frozen 103
+(`13751c08`), frozen 108 (`67261eb1`), and current compiler.
+
+```sh
+perf=tools/performance/full-compiler
+python3 "$perf/split_workload.py" --source "$TARGET_CHECKOUT" --output "$PROJECTION"
+python3 "$perf/split_run.py" --manifest "$PROJECTION/mlf-package.json" \
+  --compiler "$TOOLBIN/emlf" --manager "$TOOLBIN/mlfpkg" --runner "$RUNNER" \
+  --clang "$CLANG" --runtime "$PWD/runtime/mlf_runtime.c" --cpu "$CPU" \
+  --cache "$RUN/cache" --build-dir "$RUN/products" --output "$RUN/cold" \
+  --cache-state cold --target emlf
+python3 "$perf/split_ghc.py" --workload "$PROJECTION/workload.json" --ghc "$GHC" \
+  --ghc-host-build "$HOST_BUILD" --wrapper "$TARGET_CHECKOUT/host/ghc/app/emlf/Main.hs" \
+  --cpu "$CPU" --output "$RUN/ghc"
+```
+
+`GHC` names GHC 9.14.1. Its fixed primitive package is prepared before timing.
+Later controls can use `--package-db "$RUN/ghc/dependencies/package-db"` with
+the same producer. Every GHC control starts in a fresh target directory and
+verifies that both the object and interface inventories equal the frozen closure
+plus the Main wrapper. For correctness checks on LLVM **emitted by** a frozen
+compiler, use the runtime ABI from its frozen source revision.
+
+For a warm build repeat the package command with the same product and cache
+directories, `--cache-state warm`, and a fresh measurement output. For the
+two-tool workload, use the producer checkout's original root manifest and
+pass both `--target emlf` and `--target mlfpkg`. Give each lane and independent
+cold replicate its own directory. Record the stack limit for each cohort.
+
+The timed MLF command includes package scheduling, checked artifact admission,
+LLVM generation, object compilation, and native linking. The sampler retains
+the command, tool identities, cache inventory, process-tree RSS samples, CPU
+time, and intermediate package reports. The compact receipt records task times,
+dependency modes, cache decisions, inferred groups, and published program
+digests. Warm cache inventory hashing occurs outside the timed command.
+
+The [first Linux split baseline](evidence/split-baseline-1da49d32.json) records one
+frozen-103 pair and a separate cold/warm two-tool measurement.
+
+## Historical endpoints
+
 Follow-up: the [2026-11-02 UTF-8 host fix](../llvm-memory/README.md) resolves the
 LLVM-command memory failure and establishes a complete native MLF/GHC endpoint
 comparison. The observations below remain the original, separate cohort.
