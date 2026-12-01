@@ -44,7 +44,8 @@ def public_result(stdout, stderr):
 
 TRANSACTION = dict(complete=True, authored_fixtures=18, renamed_fixtures=10,
     fixture_successes=19, fixture_rejections=9, admitted_fixtures=23,
-    nonadmitted_fixtures=5, exact_compact_projections=23, literal_full_graphs=2,
+    nonadmitted_fixtures=5, exact_compact_projections=23, nested_scope_projections=2,
+    missing_projection_child=1, literal_full_graphs=2,
     literal_compact_graphs=1, unchanged_fresh_survivor_assertions=3,
     original_traces=28, fixture_and_trace_solve_drivers=56,
     fixture_and_trace_flush_drivers=56, invalid_driver_graphs=5,
