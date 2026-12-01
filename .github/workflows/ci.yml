@@ -866,6 +866,9 @@ jobs:
             brew install llvm@19 gmp pkg-config bdw-gc jq
             echo "$(brew --prefix llvm@19)/bin" >> "$GITHUB_PATH"
             echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
+            # LLVM 19 defaults to an older deployment target than the runner's Homebrew libraries.
+            macos_version=$(sw_vers -productVersion)
+            echo "MACOSX_DEPLOYMENT_TARGET=${macos_version%%.*}.0" >> "$GITHUB_ENV"
           fi
           echo 'GC_FREE_SPACE_DIVISOR=8' >> "$GITHUB_ENV"
       - uses: ./.github/actions/linux-ghc-bindist
