@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {projectAdapterCommands} from './workflow-test-adapters.mjs';
 import {releaseTestCase, releaseTestEvent} from './test-events.mjs';
 import {parseWorkflow, readWorkflow, job, steps, commandStep, actionStep, paths, list, selected,
-  render, clone, reformatted} from './workflow-model.mjs';
+  render, expression, clone, reformatted} from './workflow-model.mjs';
 import {shellCalls, successfulCalls, requireFailurePropagation} from './workflow-shell.mjs';
 
 const workflow = readWorkflow('ci');
@@ -90,9 +90,11 @@ function verifyPartition(value) {
   assert.ok(Object.keys(entry.strategy.matrix).every(key=>['include','exclude'].includes(key)));
   assert.deepEqual(entry.strategy.matrix.exclude || [],[]);
   const legs=entry.strategy.matrix.include;
-  assert.deepEqual(legs.filter(leg=>String(leg.optimization)==='0').map(leg=>leg.backend_shard).sort(),[1,2,3]);
-  assert.equal(legs.filter(leg=>leg.suite==='routine' && String(leg.optimization)==='0').length,1);
+  assert.deepEqual(legs.filter(leg=>String(leg.optimization)==='0').map(leg=>leg.backend_shard).sort(),[1,2,3,4,5,6]);
+  assert.deepEqual(legs.filter(leg=>leg.suite==='routine').map(leg=>leg.backend_shard),[1]);
   assert.deepEqual(legs.filter(leg=>String(leg.optimization)!=='0').map(leg=>[leg.suite,String(leg.optimization)]),[['optimizer','2']]);
+  assert.deepEqual(legs.filter(leg=>leg.campaign).map(leg=>[leg.backend_shard,leg.campaign]).sort(),
+    [[2,'parity'],[3,'lifecycle']]);
   for (const leg of legs) assert.equal(typeof leg.suite,'string');
   for (const event_name of ['pull_request','push','workflow_dispatch']) for (const windows_runtime_only of [false,true]) {
     assert.equal(selected(entry,{github:{event_name,event:{pull_request:{labels:[]}}},inputs:{windows_runtime_only}}),
@@ -130,7 +132,8 @@ function verifyPartition(value) {
   assert.ok(positive(option(regenerationCalls[0].argv,'--timeout'),'Generator timeout') < regenerationBudget,
     'Generation must finish before its watchdog');
   const routine=['tools/release/test-suite-build-receipts.py','tools/release/source-smoke.sh',
-    'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh'];
+    'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
+    'tools/release/native-ci.sh pr-smoke'];
   const optimized=['tools/performance/patricia/run_integrated.py --suite p123','tools/performance/patricia/run_integrated.py --suite graph',
     'tools/performance/patricia/run_integrated.py --suite validation','tools/performance/patricia/run_integrated.py --suite builtin',
     'tools/performance/patricia/run_fingerprint.py','tools/performance/map-policy/run_controls.py',
@@ -176,16 +179,26 @@ function verifyPartition(value) {
   const backends=command(value,'tools/testing/backend_shard.py');
   assert.ok(!backends['continue-on-error']);
   const indexvec=command(value,'tests/indexvec/run.py');
-  assert.ok(campaign.id && lifecycle.id);
+  assert.ok(campaign.id && parity.id && lifecycle.id && backends.id);
+  for (const {backend_shard: shard} of legs) {
+    const outputs=shard ? {['shard_'+shard]:String(shard)} : {};
+    const ctx={steps:{[backends.id]:{outputs}}};
+    const published=Object.fromEntries(Object.entries(entry.outputs)
+      .map(([key,value])=>[key,expression(value,ctx)]).filter(([,value])=>value));
+    assert.deepEqual(published,outputs,'Only the completed selection publishes a job output');
+  }
   for (const leg of legs) for (const cancelled of [false,true]) for (const buildState of ['success','failure','skipped']) {
-    for (const toolState of ['success','failure','skipped']) for (const lifecycleState of ['success','failure','skipped']) {
-      const ctx=context(leg,{[producer.id]:buildState,[campaign.id]:toolState,[lifecycle.id]:lifecycleState},cancelled);
-      const routine=leg.suite==='routine' && !cancelled;
+    for (const toolState of ['success','failure','skipped']) for (const campaignState of ['success','failure','skipped']) {
+      const outcomes={[producer.id]:buildState,[campaign.id]:toolState,
+        [parity.id]:leg.campaign==='parity'?campaignState:'skipped',
+        [lifecycle.id]:leg.campaign==='lifecycle'?campaignState:'skipped'};
+      const ctx=context(leg,outcomes,cancelled);
       const hosted=String(leg.optimization)==='0' && !cancelled;
-      const runBackends=hosted && toolState==='success' && (leg.suite!=='routine' || lifecycleState==='success');
+      const toolsReady=hosted && toolState==='success';
+      const runBackends=toolsReady && (!leg.campaign || campaignState==='success');
       assert.equal(selected(campaign,ctx),hosted && buildState==='success');
-      assert.equal(selected(parity,ctx),routine && toolState==='success');
-      assert.equal(selected(lifecycle,ctx),routine && buildState==='success' && toolState==='success');
+      assert.equal(selected(parity,ctx),toolsReady && leg.campaign==='parity');
+      assert.equal(selected(lifecycle,ctx),toolsReady && buildState==='success' && leg.campaign==='lifecycle');
       assert.equal(selected(backends,ctx),runBackends);
       assert.equal(selected(actionStep(entry,'./.github/actions/prepare-backend-drivers'),ctx),runBackends);
       assert.equal(selected(indexvec,ctx),!cancelled && buildState==='success' && String(leg.optimization)==='2');
@@ -421,6 +434,7 @@ function verifyAggregate(value) {
       return result.status;
     };
     const good=Object.fromEntries(names.map(name=>[name,{result:skipped?'skipped':'success'}]));
+    if (!skipped) good.native.outputs=Object.fromEntries([1,2,3,4,5,6].map(n=>['shard_'+n,String(n)]));
     assert.equal(execute(good),0);
     for (const name of names) for (const status of statuses.filter(status=>status!==(skipped?'skipped':'success'))) {
       assert.notEqual(execute({...good,[name]:{result:status}}),0,name+' '+status);
@@ -490,7 +504,8 @@ const cases=[
   }],
   // A few invariant defects exercise the policy checks. Each baseline shell
   // validator already injects failures into the real commands it records.
-  ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.pop())],
+  ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.splice(5,1))],
+  ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[5].backend_shard=5)],
   ['mutation/nonblocking%20failures',()=>mutate(workflow,value=>native(value)['continue-on-error']=true)],
   ['mutation/skipped-campaign',()=>mutate(workflow,value=>findAdapter(value,'direct-candidate').if=false)],
   ['mutation/swallowed-failure',()=>{

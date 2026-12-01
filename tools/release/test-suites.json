@@ -337,7 +337,19 @@
       "release/pr-gate/normal/empty",
       "release/pr-gate/labeled/empty",
       "release/pr-gate/normal/additional-job",
-      "release/pr-gate/labeled/additional-job"
+      "release/pr-gate/labeled/additional-job",
+      "release/pr-gate/normal/shard-1/missing",
+      "release/pr-gate/normal/shard-1/substituted",
+      "release/pr-gate/normal/shard-2/missing",
+      "release/pr-gate/normal/shard-2/substituted",
+      "release/pr-gate/normal/shard-3/missing",
+      "release/pr-gate/normal/shard-3/substituted",
+      "release/pr-gate/normal/shard-4/missing",
+      "release/pr-gate/normal/shard-4/substituted",
+      "release/pr-gate/normal/shard-5/missing",
+      "release/pr-gate/normal/shard-5/substituted",
+      "release/pr-gate/normal/shard-6/missing",
+      "release/pr-gate/normal/shard-6/substituted"
     ]
   },
   "release-qualification-gate": {

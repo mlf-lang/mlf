@@ -784,6 +784,16 @@
     "prefix": "python-shared-utf8-batch-worker/",
     "exact": true
   },
+  "python-testing-backend-shard": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/testing/test_backend_shard.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-testing-backend-shard/",
+    "exact": true
+  },
   "python-testing-driver-cache": {
     "command": [
       "python3",
