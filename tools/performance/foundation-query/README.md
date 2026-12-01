@@ -171,8 +171,12 @@ output directory for the empty-builtin series.
 
 ```sh
 python3 tools/shared/build.py --optimization 2 --bootstrap-only --build-dir .mlf-build/producer
-python3 tools/performance/foundation-query/compare.py "$pr25_emlf" "$candidate_emlf" "$pr25_checkout/libraries/mlf-foundation" "$new_directory"
+python3 tools/performance/foundation-query/compare.py --historical-checked baseline --historical-checked candidate "$pr25_emlf" "$candidate_emlf" "$pr25_checkout/libraries/mlf-foundation" "$new_directory"
 ```
+
+The two historical arms above use the old checked command advertised by their
+binaries. When comparing PR 25 to a current compiler, pass only
+`--historical-checked baseline`. Current arms use `build --emit checked`.
 
 For two PR 29-family sequences with the same source and spec paths, set
 `archive` to a checkout of the [raw-record inspector and its matching decoders](https://github.com/mlf-lang/mlf/tree/0704d216b8cf6d887d3737efa30a2eae3c152f0a/tools/performance/foundation-query).
@@ -182,7 +186,7 @@ valid foreign artifacts.
 
 ```sh
 python3 "$archive/tools/performance/foundation-query/check-raw.py" "$pr29_sequence" "$candidate_sequence" "$pr29_emlf" "$candidate_emlf"
-python3 tools/performance/foundation-query/check-prelude.py "$candidate_emlf" "$fresh_directory" --producer "$candidate_producer"
+python3 "$archive/tools/performance/foundation-query/check-prelude.py" "$candidate_emlf" "$fresh_directory" --producer "$candidate_producer"
 ```
 
 ## Where the time went

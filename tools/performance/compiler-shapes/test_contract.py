@@ -202,7 +202,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
             baseline = checkout('reference', 'reference-abi')
             candidate_runtime = candidate / 'runtime.o'
             subprocess.run(prepare.runtime_command(clang, candidate, [], candidate_runtime), check=True)
-            setup = {'producer': str(candidate), 'runtime': str(candidate_runtime),
+            setup = {'producer': str(candidate), 'runtime': str(candidate_runtime), 'crate_cli': 'build',
                      'runtime_cflags': [], 'clang': str(clang), 'libs': [], 'builtin': 'fixed-builtin'}
             helper = runner.command_runner.load_helper()
             reference_runtime = baseline / 'runtime.o'
@@ -1490,19 +1490,32 @@ class ScheduleTests(unittest.TestCase):
         triple = 'arm64-apple-darwin25'
         with mock.patch.object(runner.subprocess, 'check_output',
                                side_effect=['emlf --native-target-flags TRIPLE', '["-mno-outline"]',
+                                            'emlf --native-target-flags TRIPLE', '[]',
                                             'emlf --compile SOURCE']) as query:
             self.assertEqual(runner.native_target_policy('/candidate', triple)['flags'], ['-mno-outline'])
             self.assertEqual(runner.native_target_policy('/baseline', triple)['flags'], [])
+            with self.assertRaisesRegex(ValueError, 'production endpoint requires --native-target-flags'):
+                runner.native_target_policy('/old', triple)
         self.assertEqual([c.args[0] for c in query.call_args_list], [
             [Path('/candidate/bin/emlf'), '--help'],
             [Path('/candidate/bin/emlf'), '--native-target-flags', triple],
-            [Path('/baseline/bin/emlf'), '--help']])
+            [Path('/baseline/bin/emlf'), '--help'],
+            [Path('/baseline/bin/emlf'), '--native-target-flags', triple],
+            [Path('/old/bin/emlf'), '--help']])
 
-    def test_historical_producer_retains_its_stage_arguments(self):
-        command, = worker.mlf_commands('crate-plan-v1', Path('/emlf'), Path('/spec'), Path('/out'),
-                                       protocol='legacy')
-        self.assertEqual(command[1], [Path('/emlf'), '--compile-crate-plan', Path('/out/build.plan'),
-                                      Path('/spec'), '-o', Path('/out/unit')])
+    def test_current_worker_rejects_legacy_and_unrecorded_protocols(self):
+        for protocol in ('legacy', None, 'unknown'):
+            with (self.subTest(protocol=protocol),
+                  self.assertRaisesRegex(ValueError, 'requires a crate-build-v1 preparation')):
+                worker.mlf_commands('crate-plan-v1', Path('/emlf'), Path('/spec'), Path('/out'), protocol)
+
+    def test_current_detection_requires_the_advertised_token(self):
+        for help_text in ('', 'usage: emlf --compile-crate SPEC', 'Tool capabilities: crate-build-v10',
+                          'this tool does not support crate-build-v1'):
+            with (self.subTest(help_text=help_text),
+                  mock.patch.object(worker.crate_cli.subprocess, 'check_output', return_value=help_text)):
+                with self.assertRaisesRegex(ValueError, 'requires crate-build-v1'):
+                    worker.crate_cli.detect('/emlf')
 
     def test_fused_endpoint_has_its_own_command_and_stages(self):
         endpoint = bench.measured_endpoint('crate-fused-v1')
