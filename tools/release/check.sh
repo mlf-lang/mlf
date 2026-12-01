@@ -78,6 +78,7 @@ run release-async-bootstrap
 run release-shared-bootstrap-dispatch
 run release-shared-bootstrap-orchestration
 run release-direct-source-smoke
+run release-timed-shared-seed
 run release-timed-async-bootstrap
 run release-async-change-scope
 run python-testing-manifest-snapshot

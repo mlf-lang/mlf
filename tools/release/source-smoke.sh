@@ -10,6 +10,15 @@ sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
 source_extension=emlf
 mode=interpreted-checkout-source
 producer_receipt=
+if [ -f shared-sources.json ] && [ -z "${MLF_SOURCE_SMOKE_RUNNER:-}" ] &&
+   [ -z "${MLF_COMPILER:-}" ] && [ -z "${MLF_PACKAGE_MANAGER:-}" ]; then
+  hosted=${MLF_GHC_BUILD_DIR:-"$build/ghc"}
+  if [ -z "${MLF_GHC_BUILD_DIR:-}" ]; then
+    python3 -B tools/shared/build.py --bootstrap-only --build-dir "$hosted"
+  fi
+  MLF_SOURCE_SMOKE_RUNNER="$hosted/bin/source-smoke"
+  MLF_SOURCE_SMOKE_RECEIPT="$hosted/receipt.json"
+fi
 if [ -n "${MLF_SOURCE_SMOKE_RUNNER:-}" ]; then
   # The fast CI route executes the same maintained smoke module compiled
   # directly by GHC. Authenticate its full raw-source build before running it.
@@ -54,7 +63,7 @@ else
     identity=$("$seed" --implementation-identity 2>/dev/null) || identity=
     case "$identity" in
       'MLF/shared-haskell-v1 native-MLF'|'MLF/shared-haskell-v1 GHC') ;;
-      *) printf '%s\n' 'Current shared sources cannot be interpreted by the released seed. Run scripts/bootstrap-shared.sh with the verified released compiler and manager, then rerun with MLF_COMPILER set to its stage2 compiler.' >&2; exit 2 ;;
+      *) printf '%s\n' 'Current shared sources cannot be interpreted by the released seed. Use the current GHC producer or an explicit shared-aware compiler.' >&2; exit 2 ;;
     esac
     source_extension=hs
   fi

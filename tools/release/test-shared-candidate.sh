@@ -35,7 +35,7 @@ mkdir -p .mlf-build/bin .mlf-build/prerequisites/{tests,compiler-tests}
 for pair in "emlf:$compiler_key" "mlfpkg:$manager_key" "compiler-tests:$runner_key" "port:$port_key"; do
   name=${pair%%:*}; key=${pair#*:}
   mkdir -p ".mlf-build/cache/$key"
-  printf '#!/bin/sh\nprintf "ran %s\\n" >> "$TEST_SHARED_CALLS"\n' "$name" > ".mlf-build/cache/$key/program"
+  printf '#!/bin/sh\nif [ "${1:-}" = --implementation-identity ]; then echo "MLF/shared-haskell-v1 native-MLF"; exit 0; fi\nprintf "ran %s\\n" >> "$TEST_SHARED_CALLS"\n' "$name" > ".mlf-build/cache/$key/program"
   chmod +x ".mlf-build/cache/$key/program"
   cp ".mlf-build/cache/$key/program" ".mlf-build/bin/$name"
   printf '%s\n' '{}' > ".mlf-build/cache/$key/dependency-files.json"

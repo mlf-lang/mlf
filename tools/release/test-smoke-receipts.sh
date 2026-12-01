@@ -7,7 +7,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 checkout="$scratch/checkout with spaces"
 mkdir -p "$scratch/bin" "$checkout/tools/release"
-for script in native-ci native-environment source-smoke pr-smoke extended-pr-smoke; do
+for script in native-ci native-environment source-smoke pr-smoke extended-pr-smoke bootstrap-manager prepare-smoke-tools; do
   cp "$scripts/$script.sh" "$checkout/tools/release/"
 done
 # Force environment setup to fail before dependencies or native tools are used.
@@ -62,8 +62,8 @@ for group in source-smoke pr-smoke extended-pr-smoke; do
     "$wrapper" "$group"
   expect_invalidated "$group/direct-args" "$group direct arguments" "$receipt" 1 '' \
     "$helper" unexpected
-  expect_invalidated "$group/missing-seed" "$group missing seed" "$receipt" 1 'verified native seed compiler required' \
-    "$helper"
+  expect_invalidated "$group/missing-seed" "$group missing compiler with explicit manager" "$receipt" 1 'verified native seed compiler required' \
+    env MLF_PACKAGE_MANAGER="$scratch/explicit-manager" "$helper"
 done
 test "$checks" -eq 15
 export TEST_SMOKE_HOST=macos TEST_SMOKE_DEPENDENCIES="$scratch/dependencies.log"

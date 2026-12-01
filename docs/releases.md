@@ -180,10 +180,9 @@ checks. Its internal POSIX `compiler-tests` transports and historical
 performance gates are not claimed as Windows qualification. Each archive
 retains the exact source/tool hashes and platform evidence.
 
-The PR compiler smoke uses the separate `.github/smoke-seed.env` pin for
-released compact-GC tools compatible with the current runtime. Its archive,
-source commit and both executables are checked. `.github/seed.env` remains the
-historical cold-bootstrap anchor for release qualification and comparisons.
+The PR semantic smoke reuses the direct GHC producer. Release qualification
+builds a native seed from it. Historical benchmark comparisons still authenticate
+their own [.env pin](../.github/benchmark-baseline-macos.env).
 
 The **Native release** manual entry delegates to the same three-platform
 workflow, so it cannot publish a macOS-only release. Historical macOS previews
@@ -212,23 +211,14 @@ explicit release-rehearsal runs enable package/relocation steps. All primary
 receipts, candidate/source identities and SDK gates remain required.
 See [CI policy](ci.md) for the precise coverage and artifact contract.
 When the code generator changes, an intermediate native generation is built
-from the pinned seed before building the candidate tested by all six groups.
+from the current GHC producer before building the candidate tested by all six groups.
 This lets the candidate and its fresh self-build use the same updated generator.
 Bootstrap builds explicitly allow six hours; individual fixture limits remain
 unchanged. Native release publication still requires every group to pass.
-No workflow installs GHC. Compiler, parity and package qualification run in
-native MLF on every supported platform. The Linux unit job uses Python only
-for external process-tree timing and memory telemetry; it is not a compiler,
-build system or test harness dependency. Seed
-downloads check the selected published archive checksum and both
-independently pinned native executable hashes. Full release/self-host bootstraps
-retain the independently pinned v0.3.0 in `.github/seed.env`. Release jobs
-read seed pins and verification/timing tools from the workflow's immutable
-commit, so an older target tag cannot silently select its old seed. The checksum
-file can also cover supplementary validation archives that are not downloaded
-for bootstrapping. The [three-pair seed comparison](../tools/profile/results/2026-10-19-seed/README.md)
-measured a 16.326% lower local median full bootstrap time; hosted timing remains
-a separate measurement.
+The macOS seed build installs the official SHA-256-pinned GHC 9.14.1 bindist.
+The native output of the locked build feeds subsequent compiler, package and
+fixed-point qualification. Linux and Windows qualify target-native tools linked
+from portable LLVM. The temporary seed is a private build product.
 
 To diagnose bootstrap time without running tests or another compiler generation,
 dispatch **Native bootstrap timing** (`gh workflow run bootstrap.yml --ref main`).
@@ -284,8 +274,8 @@ install in a path with spaces, modules, interpreter/LLVM output equality, native
 package tests, safe reinstall, and preservation of unrelated commands.
 
 The first seed archive is assembled locally from the retained six-group native
-validation. Its executables match [the native tests validation record](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/docs/native-tests-validation.json); subsequent
-releases use that published native seed. This establishes the initial bootstrap
+validation. Its executables match [the native tests validation record](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/docs/native-tests-validation.json); earlier
+releases used that published native seed. This establishes the initial bootstrap
 anchor without introducing a GHC or Python dependency in CI.
 
 The historical Haskell/Python release and benchmark launchers have been
