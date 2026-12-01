@@ -117,13 +117,12 @@ suite compiles the reusable supervisor directly and covers the scope API as well
 as the preserved static adapter. Compiler/interpreter parity requires the
 separate new-primitive bootstrap and MLF-level suite; the C jobs alone do not
 claim it. The separate required async language job supplies that evidence using
-`scripts/bootstrap-async.sh`, `tests/fixtures/async-completion/check.sh`,
+`tools/shared/prepare_async_ghc.py`, `tests/fixtures/async-completion/check.sh`,
 `tools/release/test-async-process.sh` and `tools/release/test-async-task.sh`.
 `tools/release/test-async-package.sh` separately builds a native consumer through
 the real checked library interfaces, replays its cache and rejects access to
 hidden constructors and mixed-type fibers through those same interfaces.
-Its two-generation native bootstrap also builds an interface-compatible package
-manager and has a separate 120-minute job bound; the
+Its GHC producer supplies the matching compiler, package manager and scheduler; the
 existing compiler source-smoke job and its 900-second command watchdog are
 unchanged. A source-smoke timeout remains a failing prerequisite even when all
 async checks pass. The language job uploads immutable snapshot identities,

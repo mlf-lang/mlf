@@ -121,9 +121,9 @@ Use a distinct package tag such as `packages/greeting/0.1.0-macos-arm64`; an
 existing compiler release or any other existing release is never modified.
 The tagged checkout must contain the updated tools from this change.
 
-The tagged checkout builds a GHC 9.14.1 stage-0 producer and a matching native
-compiler and manager. The native compiler identifies the checked library variant.
-The manager exports the locked library and packs it with that compiler fingerprint.
+The tagged checkout builds a GHC 9.14.1 stage-0 producer and the native
+compiler for the package variant. The native compiler identifies the checked library variant.
+The hosted manager uses that native compiler to test and export the locked library. It packs the bundle with the native compiler fingerprint.
 Declared package tests run before export.
 If the library already has a lockfile it must match; otherwise the workflow
 generates one before export. This first publishing workflow creates one compiler

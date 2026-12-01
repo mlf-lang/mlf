@@ -16,7 +16,7 @@ $managerEntry = 'package/Main.emlf'
 if (Test-Path -LiteralPath "$root/shared-sources.json") {
     $sourceIdentity = (& $Compiler --implementation-identity 2>$null | Out-String).Trim()
     if ($LASTEXITCODE -or $sourceIdentity -notin @('MLF/shared-haskell-v1 native-MLF','MLF/shared-haskell-v1 GHC')) {
-        throw 'Shared package sources require a shared-aware compiler. Bootstrap the frozen bridge with scripts/bootstrap-shared.sh on a supported native host, then supply its stage2 compiler (or another qualified shared-aware compiler).'
+        throw 'Select a current shared-aware Windows compiler. Use tools/release/bootstrap-windows-release.ps1 with the checked portable LLVM pair to build native Windows tools.'
     }
     $sourceExtension = '*.hs'
     $managerEntry = 'package/MLF/Entry/Mlfpkg.hs'

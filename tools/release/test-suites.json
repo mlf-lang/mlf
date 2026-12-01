@@ -526,6 +526,7 @@
     ],
     "ids": [
       "release/shared-bootstrap-dispatch/shared-dispatch",
+      "release/shared-bootstrap-dispatch/current-async-capabilities",
       "release/shared-bootstrap-dispatch/released-seed",
       "release/shared-bootstrap-dispatch/producer/native-MLF",
       "release/shared-bootstrap-dispatch/producer/GHC",
