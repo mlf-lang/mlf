@@ -31,7 +31,7 @@ const argvCalls = (step, context = {}, options = {}) => successfulCalls(render(s
 const context = (matrix, outcomes = {}, cancelled = false) => ({matrix, cancelled:()=>cancelled,
   steps:Object.fromEntries(Object.entries(outcomes).map(([id,outcome]) => [id,{outcome}]))});
 const inFixture = action => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(),'mlf-ci-routing-'));
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'mlf-ci-routing-'));
   try { return action(root); } finally { fs.rmSync(root,{recursive:true,force:true}); }
 };
 const option = (argv, flag) => {

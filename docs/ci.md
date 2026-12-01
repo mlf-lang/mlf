@@ -306,10 +306,7 @@ six full root groups and release qualification are unchanged.
 `tools/release/check.sh` runs `release-ci-policy`, `release-native-ci-partition`,
 `release-macos-toolchain-workflow`, `release-setup-macos` and
 `release-unit-evidence`. For a focused check of the [hosted matrix](#required-compiler-source-coverage),
-run the schedule case against the checkout workflow. On macOS, if `TMPDIR`
-uses the `/var` symlink, set it to its physical path first
-(`export TMPDIR="$(cd "$TMPDIR" && pwd -P)"`). The fixture compares absolute
-command arguments.
+run the schedule case against the checkout workflow.
 
 ```sh
 python3 -B tools/testing/run.py release-native-ci-partition --exact release/native-ci-partition/schedule
