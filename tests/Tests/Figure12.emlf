@@ -62,6 +62,10 @@ freeNames e = let rec {
   SGlobal _ _ -> panic "Figure12 signature oracle received a resolved global";
   SDeclScope _ _ -> panic "Figure12 signature oracle received a declaration scope";
   SWantedRefs _ _ -> panic "Figure12 signature oracle received resolved evidence";
+  SWantedScope _ _ -> panic "Figure12 signature oracle received SWantedScope";
+  SGivenScope _ _ -> panic "Figure12 signature oracle received SGivenScope";
+  SApplyDictionaries _ _ -> panic "Figure12 signature oracle received SApplyDictionaries";
+  SBindDictionaries _ _ -> panic "Figure12 signature oracle received SBindDictionaries";
   SConstructor _ -> Set.empty;
   SLam x _ b -> (Set.delete x (freeNames b));
   SApp a b -> Set.union (freeNames a) (freeNames b);
