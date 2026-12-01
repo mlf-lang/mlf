@@ -49,6 +49,7 @@ export TEST_COMPILER="$work/compiler" TEST_MANAGER="$work/manager" TEST_DISPATCH
 export TEST_EMISSION="$work/emission" TEST_MODE=legacy
 export MLF_COMPILER="$TEST_COMPILER" MLF_PACKAGE_MANAGER="$TEST_MANAGER"
 export PATH="$work/bin:$PATH"
+export CC="$work/bin/clang"
 unset MLF_ASYNC_BOOTSTRAP_DIR MLF_SHARED_BOOTSTRAP_DIR
 release_begin "release/shared-bootstrap-dispatch/shared-dispatch"
 "$project/scripts/bootstrap-async.sh" --verify-seed-only > "$work/default.out"
