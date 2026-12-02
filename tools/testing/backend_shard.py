@@ -64,9 +64,10 @@ FAMILY_SECONDS = {
     "target-validation": 2,
     "tree-workload": 28,
 }
-# Preparation checks run in separate jobs (routine-checks, parity-checks,
-# lifecycle-checks), so the six backend shards carry zero legacy campaign offset.
-CAMPAIGN_SECONDS = (0, 0, 0, 0, 0, 0)
+# Shards 2 and 3 wait on parity-checks (~1326s) and lifecycle-checks (~1944s)
+# while warm backends-suite finishes in ~330s, delaying their warm-suite starts
+# by ~996s and ~1614s relative to shards 1 and 4-8.
+CAMPAIGN_SECONDS = (0, 996, 1614, 0, 0, 0, 0, 0)
 BACKENDS = ("interpreter", "llvm")
 
 

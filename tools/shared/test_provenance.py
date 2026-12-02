@@ -68,7 +68,7 @@ class FrontendExecutionBudget(unittest.TestCase):
         for name in ('native', 'native-parity', 'native-lifecycle'):
             for row in jobs[name]['strategy']['matrix']['include']:
                 shards.append((row['backend_shard'], row['optimization']))
-        self.assertCountEqual(shards, [(number, '0') for number in range(1, 7)])
+        self.assertCountEqual(shards, [(number, '0') for number in range(1, 9)])
         for role in ('parity', 'lifecycle'):
             self.assertCountEqual(jobs['native-' + role]['needs'], [*base, role + '-checks'])
         for role in ('routine', 'parity', 'lifecycle'):

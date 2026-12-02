@@ -23,7 +23,7 @@ const projected = value => {
 const composite = name => parseWorkflow(fs.readFileSync('.github/actions/'+name+'/action.yml','utf8')).runs;
 const native = value => job(value,'native');
 const preparationRoles=['routine','parity','lifecycle'];
-const shardJobs={native:[1,4,5,6],'native-parity':[2],'native-lifecycle':[3]};
+const shardJobs={native:[1,4,5,6,7,8],'native-parity':[2],'native-lifecycle':[3]};
 const smokeJobs=[...Object.keys(shardJobs),...preparationRoles.map(role=>role+'-checks'),'optimizer'];
 const allLegs=value=>smokeJobs.flatMap(id=>job(value,id).strategy.matrix.include);
 const command = (value, needle) => commandStep(native(value),needle);

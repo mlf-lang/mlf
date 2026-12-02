@@ -438,7 +438,11 @@
       "release/pr-gate/normal/shard-5/missing",
       "release/pr-gate/normal/shard-5/substituted",
       "release/pr-gate/normal/shard-6/missing",
-      "release/pr-gate/normal/shard-6/substituted"
+      "release/pr-gate/normal/shard-6/substituted",
+      "release/pr-gate/normal/shard-7/missing",
+      "release/pr-gate/normal/shard-7/substituted",
+      "release/pr-gate/normal/shard-8/missing",
+      "release/pr-gate/normal/shard-8/substituted"
     ]
   },
   "release-qualification-gate": {

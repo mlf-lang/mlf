@@ -235,6 +235,8 @@ jobs:
       shard_4: ${{ steps.hosted_backends.outputs.shard_4 }}
       shard_5: ${{ steps.hosted_backends.outputs.shard_5 }}
       shard_6: ${{ steps.hosted_backends.outputs.shard_6 }}
+      shard_7: ${{ steps.hosted_backends.outputs.shard_7 }}
+      shard_8: ${{ steps.hosted_backends.outputs.shard_8 }}
     strategy:
       fail-fast: false
       matrix:
@@ -254,6 +256,14 @@ jobs:
           - optimization: '0'
             suite: backends-6
             backend_shard: 6
+            preparation: ''
+          - optimization: '0'
+            suite: backends-7
+            backend_shard: 7
+            preparation: ''
+          - optimization: '0'
+            suite: backends-8
+            backend_shard: 8
             preparation: ''
     steps: &smoke_steps
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1188,7 +1198,7 @@ jobs:
             keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "success")
             and all(."routine-checks", ."parity-checks", ."lifecycle-checks"; .outputs == {"verified":"passed"})
-            and (.native.outputs == {"shard_1":"1", "shard_4":"4", "shard_5":"5", "shard_6":"6"})
+            and (.native.outputs == {"shard_1":"1", "shard_4":"4", "shard_5":"5", "shard_6":"6", "shard_7":"7", "shard_8":"8"})
             and (."native-parity".outputs == {"shard_2":"2"})
             and (."native-lifecycle".outputs == {"shard_3":"3"})
           ' <<< "$CHECKS"

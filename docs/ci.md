@@ -100,16 +100,16 @@ after a failure. After its tests, the routine job tries to warm the existing
 exact-checkout driver cache. This optional step can fail independently of
 the routine checks.
 
-Six GHC O0 jobs select disjoint backend families in catalog order. Shard 2
+Eight GHC O0 jobs select disjoint backend families in catalog order. Shard 2
 requires the successful parity receipt and shard 3 requires the lifecycle
 receipt. Each preparation records its result before uploading evidence.
 If that upload alone fails, the corresponding shard can still run for
 diagnostics, and the failed preparation job fails the PR gate. A failed
 campaign or a cancelled run blocks the corresponding shard. Shards 1,
-4, 5, and 6 start after O0 and the shared suite finish.
+4, 5, 6, 7, and 8 start after O0 and the shared suite finish.
 That preserves backend diagnostics on shard 1 if an independent routine
 check fails. GHC O2 runs its optimizer profile independently. The PR gate
-checks the three preparation receipts and all six shard outputs. Each
+checks the three preparation receipts and all eight shard outputs. Each
 shard publishes its output only after reconciling case IDs, labels and both
 observations for every catalog coordinate.
 
@@ -148,10 +148,12 @@ Family weights use mean elapsed wall time from the archived O0 case logs and
 interpreter/LLVM observation timestamps of completed GitHub-hosted runs
 [46680972283](https://github.com/mlf-lang/mlf/actions/runs/46680972283) and
 [46694621117](https://github.com/mlf-lang/mlf/actions/runs/46694621117).
-Because routine, parity and lifecycle checks run in separate jobs, the legacy
-in-leg campaign offsets are zeroed. Compare whole-job durations after changing
-the partition, including cold builds, warm suite cache reuse and shard start
-dependencies.
+Because routine, parity and lifecycle checks run in separate jobs, shards 1 and
+4–8 carry zero campaign offset, while shards 2 and 3 carry warm-suite start
+offsets (996s and 1614s) corresponding to the gap between `parity-checks` /
+`lifecycle-checks` and a warm `backends-suite` restore. Compare whole-job
+durations after changing the partition, including cold builds, warm suite cache
+reuse and shard start dependencies.
 
 Five fixed cases exercise:
 

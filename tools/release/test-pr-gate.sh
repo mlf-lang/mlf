@@ -29,7 +29,7 @@ required=(metadata native ghc-o0 backends-suite optimizer windows-runtime build-
           routine-checks parity-checks lifecycle-checks native-parity native-lifecycle)
 base=$(printf '%s\n' "${required[@]}" | jq -Rn '[inputs | {key:.,value:{result:"success"}}] | from_entries')
 base=$(jq '
-  .native.outputs={shard_1:"1",shard_4:"4",shard_5:"5",shard_6:"6"}
+  .native.outputs={shard_1:"1",shard_4:"4",shard_5:"5",shard_6:"6",shard_7:"7",shard_8:"8"}
   | .["native-parity"].outputs={shard_2:"2"}
   | .["native-lifecycle"].outputs={shard_3:"3"}
   | (.["routine-checks","parity-checks","lifecycle-checks"].outputs)={verified:"passed"}' <<< "$base")
@@ -50,7 +50,7 @@ check normal/empty fail "$success_filter" '{}'
 check labeled/empty fail "$skipped_filter" '{}'
 check normal/additional-job fail "$success_filter" "$(printf '%s\n' "$base" | jq '.extra={result:"success"}')"
 check labeled/additional-job fail "$skipped_filter" "$(printf '%s\n' "$skipped" | jq '.extra={result:"skipped"}')"
-for shard in 1 2 3 4 5 6; do
+for shard in 1 2 3 4 5 6 7 8; do
   key="shard_$shard"
   case "$shard" in
     2) owner=native-parity ;;
@@ -58,7 +58,7 @@ for shard in 1 2 3 4 5 6; do
     *) owner=native ;;
   esac
   check "normal/shard-$shard/missing" fail "$success_filter" "$(jq --arg owner "$owner" --arg k "$key" 'del(.[$owner].outputs[$k])' <<< "$base")"
-  check "normal/shard-$shard/substituted" fail "$success_filter" "$(jq --arg owner "$owner" --arg k "$key" --arg other "$((shard % 6 + 1))" '.[$owner].outputs[$k]=$other' <<< "$base")"
+  check "normal/shard-$shard/substituted" fail "$success_filter" "$(jq --arg owner "$owner" --arg k "$key" --arg other "$((shard % 8 + 1))" '.[$owner].outputs[$k]=$other' <<< "$base")"
 done
 for role in routine parity lifecycle; do
   owner="$role-checks"

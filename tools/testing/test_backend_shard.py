@@ -16,7 +16,7 @@ class HostedBackendTests(unittest.TestCase):
         original = case_inventory(families)
         groups = partition(families)
         self.assertEqual((len(groups), len(families), len(original)), (len(CAMPAIGN_SECONDS), len(FAMILY_SECONDS), 541))
-        self.assertEqual((len(groups), len(families)), (6, 53))
+        self.assertEqual((len(groups), len(families)), (8, 53))
         suite_source = Path("tests/Tests/BackendSuite.emlf").read_text()
         match = re.search(r'^familyNames = O\.words "([^"]+)"', suite_source, re.M)
         self.assertIsNotNone(match)
