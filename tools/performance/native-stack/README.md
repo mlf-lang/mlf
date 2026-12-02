@@ -106,3 +106,20 @@ three probes expect the count twice or the first missing dependency at the end
 of the input, at 17 and 32,769 nodes. Preserve the crate boundaries when
 comparing producers. The single-module-source CLI inlines across a different
 compilation boundary.
+
+The companion suite `native-mixed-demand` exercises two consumers of the
+same `mapM`, both through a shared function and through a shared lazy let.
+Reading the list checks all mapped integers. The discarded branch returns a
+distinct error at size four, after running the traversal. The IntMap right fold
+checks the full predicate, stops before a poisoned value, and forces that same
+value in a separate failing case. By default each discard route and both the
+full and short-circuited tree traverse a million-item input as a regression
+gate. Explicit sizes override that matrix. To replay the growth check on an eligible
+candidate, run:
+
+```sh
+python3 tools/testing/run.py native-mixed-demand -- --compiler "$E" --opt O0 --output "$OUT/mixed-O0"
+python3 tools/performance/native-stack/mixed_demand.py --program "$OUT/mixed-O0/iteration" \
+  --pages --sizes 1024 4096 32769 100000 1000000 \
+  --modes map-drop map-let-drop tree tree-short --max-growth-bytes 65536 --output "$OUT/mixed-depth"
+```

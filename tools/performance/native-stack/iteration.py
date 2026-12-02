@@ -43,9 +43,9 @@ def expected(mode, n):
     return 0, f'{values[mode]}\n', ''
 
 
-def build(opts, out):
+def build(opts, out, fixture):
     root = HERE.parents[2]
-    source = root / 'tests/fixtures/native-stack/Iteration.hs'
+    source = root / 'tests/fixtures/native-stack' / fixture
     llvm = out / 'program.ll'
     commands = []
 
@@ -100,7 +100,7 @@ def build(opts, out):
     return exe
 
 
-def main():
+def main(suite='native-iteration', fixture='Iteration.hs', modes=MODES, oracle=expected, deep_modes=()):
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--program', type=Path)
@@ -112,19 +112,20 @@ def main():
     parser.add_argument('--max-growth-bytes', type=int,
                         help='gate the spread of measured page bounds over the selected input sizes')
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--sizes', type=int, nargs='+', default=[0, 1, 2, 3, 4, 17])
-    parser.add_argument('--modes', choices=MODES, nargs='+', default=MODES)
+    parser.add_argument('--sizes', type=int, nargs='+')
+    parser.add_argument('--modes', choices=modes, nargs='+', default=modes)
     parser.add_argument('--pages', action='store_true')
     parser.add_argument('--observe', action='store_true')
     options = parser.parse_args()
-    if min(options.sizes) < 0:
+    sizes = options.sizes or [0, 1, 2, 3, 4, 17]
+    if min(sizes) < 0:
         parser.error('sizes must be nonnegative')
     if options.observe and os.environ.get('MLF_TEST_EVENTS'):
         parser.error('observation cannot certify the registered suite')
-    if options.gc_stress and not options.compiler:
-        parser.error('--gc-stress requires --compiler')
+    if options.gc_stress and (not options.compiler or fixture != 'Iteration.hs'):
+        parser.error('--gc-stress requires the iteration compiler fixture')
     if options.max_growth_bytes is not None and (not options.pages or options.max_growth_bytes < 0
-                                                 or len(set(options.sizes)) < 2):
+                                                 or len(set(sizes)) < 2):
         parser.error('a growth gate requires --pages, two distinct sizes, and a nonnegative budget')
     if options.pages:
         import resource
@@ -132,8 +133,8 @@ def main():
             parser.error('Linux stack probe requires an 8 MiB soft limit')
     out = options.output
     out.mkdir(parents=True, exist_ok=False)
-    program = options.program.resolve() if options.program else build(options, out.resolve())
-    ids = {'native-iteration/' + m.lower(): m for m in options.modes}
+    program = options.program.resolve() if options.program else build(options, out.resolve(), fixture)
+    ids = {suite + '/' + m.lower(): m for m in options.modes}
     exact = os.environ.get('MLF_TEST_EXACT')
     if exact:
         ids = {exact: ids[exact]}
@@ -143,7 +144,8 @@ def main():
             events.start(case)
             passed = True
             bounds = []
-            for n in options.sizes:
+            case_sizes = [*sizes, 1000000] if options.sizes is None and mode in deep_modes else sizes
+            for n in case_sizes:
                 command = [str(program), mode, str(n)]
                 page = out / f'{mode}-{n}.json'
                 if options.pages:
@@ -154,7 +156,7 @@ def main():
                     data = json.loads(page.read_text())
                     code = data['returncode']
                     bounds.append(data['exit_stop']['depth_from_initial_sp_upper'])
-                want = expected(mode, n)
+                want = oracle(mode, n)
                 match = (code, p.stdout, p.stderr) == want
                 passed = passed and match
                 stream.write(json.dumps({'mode': mode, 'n': n, 'argv': command, 'returncode': code,
