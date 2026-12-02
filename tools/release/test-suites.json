@@ -816,6 +816,17 @@
     "prefix": "release-bootstrap-checkpoint/",
     "exact": true
   },
+  "release-portable-llvm": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/release/test-portable-llvm.py"
+    ],
+    "prefix": "release-portable-llvm/",
+    "allow_skip": true,
+    "exact": true
+  },
   "release-async-change-scope": {
     "kind": "unittest",
     "command": [
