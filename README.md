@@ -116,8 +116,9 @@ new inference query.
 
 See the [crate migration ledger](docs/crate-migration.md) for accepted measurements
 and the [validation record](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/docs/crate-validation.json) for all six native groups,
-fresh self-hosting and the exact source/tool configuration. The [earlier bootstrap memory report](tools/profile/results/2026-10-19-bootstrap-memory/README.md)
-describes the previous per-module pipeline; its results are historical.
+fresh self-hosting and the exact source/tool configuration. The
+[October 19 bootstrap memory summary](tools/profile/RESULTS.md#checked-cold-bootstrap-memory--2026-10-19)
+describes the earlier per-module compiler.
 
 Run all six native test groups, or select groups for development:
 

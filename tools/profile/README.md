@@ -9,7 +9,7 @@
 
 ## Bootstrap memory — 2026-10-19
 
-The root compiler target now uses the existing checked module build path.
+The candidate used checked per-module builds for the root compiler target.
 Three alternating, fully cold build pairs measured median sampled process-tree
 RSS of **9.994 GB → 3.270 GB** (67.284% lower); the largest candidate sample was
 **3.276 GB**. Per-command high-water RSS medians were **9.773 GB → 2.613 GB**.
@@ -25,9 +25,10 @@ paired hosted speed comparison.
 The CI timing helper rejects a command peak above 5.5 GB before exposing a
 candidate to later steps; the paired driver also checks sampled aggregate RSS.
 All six native groups passed, including a fresh LLVM/binary self-host fixed
-point and both backend layouts. All nine workloads emit identical LLVM in both
-layouts. All checks remain enabled. See the [complete report](results/2026-10-19-bootstrap-memory/README.md)
-for samples, variation, exact identities, verification, and reproduction.
+point and both backend layouts. All nine workloads emitted identical LLVM in
+both layouts with all checks enabled. The original report and raw local samples
+were removed from this branch. The local timing ranges and the hosted run
+are documented in the [October 19 memory summary](RESULTS.md#checked-cold-bootstrap-memory--2026-10-19).
 
 ## Published release seed bootstrap — 2026-10-19
 
@@ -36,9 +37,8 @@ Three alternating cold build pairs on identical v0.1.1 sources measured a
 than v0.1.0: **362.97s → 303.71s**. Both compiler and package manager are built;
 MLF emission, fresh runtime C, Clang O2 LLVM compilation and linking are included.
 MLF phase medians are 338.40s → 266.36s; Clang LLVM/link medians are
-17.89s → 30.64s. All samples, variation, source/tool hashes, fixed-point checks,
-reproduction commands and the hosted-memory limitation are in the
-[seed comparison report](results/2026-10-19-seed/README.md).
+17.89s → 30.64s. The original seed comparison report and its per-build records
+were removed from this branch.
 
 This establishes a local improvement for the stock release seeds. It does not
 attribute the historical hour-long CI build or measure a hosted speedup. The

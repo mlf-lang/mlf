@@ -32,8 +32,8 @@ aggregate RSS.
 All six native groups passed on the same candidate and 426-file source
 snapshot, including an entirely fresh LLVM/binary self-host fixed point and
 both backend layouts. All nine workloads emit byte-identical LLVM in both
-layouts. Primary-log hashes, every matrix row, and unchanged source/tool
-identities were independently audited; raw evidence is retained in the report.
+layouts. The independent audit checked every matrix row and the primary-log
+hashes and confirmed that the source and tool identities were unchanged.
 
 The [hosted cold bootstrap](https://github.com/mlf-lang/mlf/actions/runs/39169819058)
 also passed on the actual 7 GiB, three-CPU Apple M1 virtual runner: **995.59s**,
@@ -42,9 +42,8 @@ Both LLVM modules and executable hashes exactly match the locally tested
 candidate. This confirms the runner fit; one hosted observation does not prove
 a paired speedup or the cause of the historical hour-long run.
 
-See the [full report and reproducible commands](results/2026-10-19-bootstrap-memory/README.md),
-[all samples and variation](results/2026-10-19-bootstrap-memory/pairs/summary.json),
-and [exact frozen source/tool identities](results/2026-10-19-bootstrap-memory/pairs/context.json).
+The original report with its reproduction commands, the individual build
+samples and the frozen source/tool records were removed from this branch.
 This stock native module-built compiler has SHA-256
 `d207c9a8988f9163c3ded6f9eca13f10452bfcf6e7ac93ea42a73924822b0bc6`;
 the historical PGO results below retain their original binary/input scope.
@@ -53,7 +52,13 @@ the historical PGO results below retain their original binary/input scope.
 
 All nine workloads pass the median 3× C compilation / 2× C runtime gate, with every observed maximum MLF sample also below the limit relative to the corresponding minimum C sample.
 
-These are seven-sample **per-workload** decisions. No averages or rounded ratios determine the gate. The [native report](results/2026-10-18-compile3/bench-final.json) retains all 189 compilation and 189 timed runtime samples across candidate MLF, baseline MLF and C. Each exact executable receives an untimed, output-checked run before its timed runtime. C and MLF receive the same warm-up treatment. Raw correctness/warm-up process records and [output hashes](results/2026-10-18-compile3/bench-output-sha256.json) are also archived.
+The gate used seven samples per compiler and workload and compared unrounded
+ratios **per workload**. The original report counted 189 compilation and 189
+timed runtime samples across candidate MLF, baseline MLF and C. Each exact
+executable received an untimed, output-checked run before its timed run.
+The tables below retain the summary statistics. Links into `tools/profile/results/`
+refer to files removed from this branch, including the individual timings,
+correctness and warm-up records, and output hashes.
 
 | Workload | C compile ms | MLF compile ms | Compile / C | C runtime ms | MLF runtime ms | Runtime / C | Gate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
