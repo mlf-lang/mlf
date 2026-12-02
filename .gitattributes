@@ -2,6 +2,8 @@
 tools/profile/results/** -whitespace
 # Package locks hash source bytes; keep these inputs identical across hosts.
 *.emlf text eol=lf
+*.hs text eol=lf
+*.hs.txt text eol=lf
 *.expected text eol=lf
 runtime/khash.h text eol=lf
 mlf-package.json text eol=lf
