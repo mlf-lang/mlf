@@ -32,7 +32,8 @@ OPEN_FORMAT = 'MLF-OPEN-CRATE-1/checker-1'
 def frozen(value):
     return tuple(frozen(x) for x in value) if isinstance(value,(list,tuple)) else value
 
-def validate_type(document, root, family):
+def validate_type(document, root, family, *, primitive_max=137):
+    require(primitive_max in (131, 137), 'supported primitive declaration domain')
     pending, seen = [(root,frozen(family))], set()
     while pending:
         index, typ = pending.pop()
@@ -40,7 +41,7 @@ def validate_type(document, root, family):
         seen.add((index,typ)); node = document.nodes[index]
         if typ in ('Int','PrimitiveCode'):
             require(node.kind == 0, 'typed integer leaf')
-            if typ=='PrimitiveCode': require(0 <= node.data <= 137, 'closed primitive ABI')
+            if typ=='PrimitiveCode': require(0 <= node.data <= primitive_max, 'closed primitive ABI')
         elif typ=='String': require(node.kind == 2, 'typed text leaf')
         elif typ=='Double': require(node.kind == 1, 'typed IEEE bits leaf')
         else:

@@ -3,12 +3,22 @@ description: Warm the verified MLF cache for the full backend matrix
 runs:
   using: composite
   steps:
+    - id: key
+      name: Compute content-addressed driver cache key
+      shell: bash
+      continue-on-error: true
+      run: |
+        set -euo pipefail
+        . tools/release/native-environment.sh
+        toolset="$PWD/.mlf-build/shared-ghc/bin"
+        export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
+        python3 -B tools/testing/driver_cache.py key --toolset "$toolset" --github-output "$GITHUB_OUTPUT"
     - id: restore
+      if: steps.key.outcome == 'success' && steps.key.outputs.key != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       continue-on-error: true
       with:
-        # github.sha is the exact checkout, including the base of a PR test merge.
-        key: backend-drivers-v1-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+        key: ${{ steps.key.outputs.key }}
         path: .mlf-build/driver-cache
     - name: Import verified cache entries
       if: steps.restore.outputs.cache-hit == 'true'
@@ -26,14 +36,14 @@ runs:
           --build-dir "$PWD/.mlf-build/compiler-tests/backend-prepare" --cache-dir "$PWD/.mlf-build/cache"
     - name: Export only the driver artifacts in the preparation report
       id: snapshot
-      if: steps.restore.outputs.cache-hit != 'true'
+      if: steps.restore.outputs.cache-hit != 'true' && steps.key.outcome == 'success' && steps.key.outputs.key != ''
       continue-on-error: true
       shell: bash
       run: python3 -B tools/testing/driver_cache.py export --report .mlf-build/compiler-tests/backend-prepare/verification.json --output .mlf-build/driver-cache
     - name: Save the snapshot before running the backend matrix
-      if: steps.snapshot.outcome == 'success' && steps.restore.outputs.cache-primary-key != ''
+      if: steps.snapshot.outcome == 'success' && steps.key.outputs.key != ''
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       continue-on-error: true
       with:
-        key: ${{ steps.restore.outputs.cache-primary-key }}
+        key: ${{ steps.key.outputs.key }}
         path: .mlf-build/driver-cache

@@ -70,26 +70,21 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
             require(changed_warm==changed,'lowered changed warm semantics')
         if selection in ('lowered-change', 'lowered-changed-warm'):
             return
-        for version in ('1','2'):
-            install='lowered-install-'+version
-            mixed_case='lowered-mixed-cache'+version
-            repair_case='lowered-repair-cache'+version
-            if not wants(install, mixed_case, repair_case):
-                continue
+        if wants('lowered-install-unsupported', 'lowered-rebuild-unsupported', 'lowered-rebuilt-warm'):
             target=cache/(changed_keys[0]+'.mlfq')
             original=target.read_bytes()
-            require(invoke(install,'lowered-legacy',target,version)==('PASS lowered-install-CACHE'+version+'\n').encode(),'explicit old lowered format seed')
-            require(typed.unpack(target.read_text(encoding='utf-8'))[0]=='MLF-QUERY-CACHE-'+version,
-                    'installed lowered record has the intended historical format')
-            if wants(mixed_case, repair_case):
-                _,mixed=phase('mixed-cache'+version,42,1,1,binary)
+            require(invoke('lowered-install-unsupported','lowered-unsupported',target)==b'PASS lowered-install-unsupported\n',
+                    'unsupported lowered record installed')
+            require(target.read_bytes()==b'MLF-QUERY-CACHE-UNSUPPORTED', 'unsupported record bytes')
+            if wants('lowered-rebuild-unsupported', 'lowered-rebuilt-warm'):
+                _,mixed=phase('rebuild-unsupported',42,1,1,binary)
                 groups=phases[-1]['query_report']['groups']
                 require(all(row['cached']==(row['query_key']!=changed_keys[0]) for row in groups),
-                        'only the group owning the retired entry reinfers')
+                        'only the group owning the unsupported entry reinfers')
                 require(mixed==changed and target.read_bytes()==original,
-                        'retired lowered entry restores canonical output and bytes')
-            if wants(repair_case):
-                _,warm=phase('repair-cache'+version,42,0,2,binary)
+                        'rebuild restores canonical output and bytes')
+            if wants('lowered-rebuilt-warm'):
+                _,warm=phase('rebuilt-warm',42,0,2,binary)
                 require(warm==changed and target.read_bytes()==original,
                         'the rebuilt lowered entry and its sibling both hit')
         if wants('lowered-identified-binary-corruption'):

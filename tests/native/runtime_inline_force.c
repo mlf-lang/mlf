@@ -1,6 +1,7 @@
 #include "mlf_runtime.h"
 #include <assert.h>
 #include <gc.h>
+#include <gc/gc_mark.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -28,6 +29,40 @@ static MlfValue *suspend(MlfValue *value, MlfCode code) {
     mlf_env_set(env, 0, value);
     return mlf_thunk(code, env);
 }
+/* A private single-capture callback receives the value directly. Hold it as
+ * the only strong edge through a collection, then retain just the updated
+ * thunk while the old capture disappears. */
+static MlfValue *raw_thunk;
+static void **raw_weak;
+static unsigned raw_calls;
+static MlfValue *read_raw(MlfEnv *capture, MlfValue *argument) {
+    (void)argument;
+    ++raw_calls;
+    GC_gcollect();
+    return mlf_string_length((MlfValue *)capture);
+}
+__attribute__((noinline)) static void make_raw(void) {
+    MlfValue *value = mlf_string("captured", 8);
+    raw_weak = GC_MALLOC_ATOMIC(sizeof(void *));
+    *raw_weak = value;
+    assert(GC_general_register_disappearing_link(raw_weak, GC_base(value)) == GC_SUCCESS);
+    raw_thunk = mlf_thunk(read_raw, (MlfEnv *)value);
+}
+__attribute__((noinline)) static void enter_raw(void) {
+    GC_gcollect();
+    assert(*raw_weak && raw_calls == 0);
+    assert(probe_force(raw_thunk) == mlf_integer("8") && raw_calls == 1);
+    assert(probe_force(raw_thunk) == mlf_integer("8") && raw_calls == 1);
+}
+static void raw_capture(void) {
+    make_raw();
+    enter_raw();
+    for (unsigned i = 0; i < 12; ++i) {
+        (void)GC_clear_stack(NULL);
+        GC_gcollect();
+    }
+    assert(!*raw_weak && probe_force(raw_thunk) == mlf_integer("8") && raw_calls == 1);
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     GC_set_all_interior_pointers(0);
@@ -47,6 +82,7 @@ int main(int argc, char **argv) {
         return 99;
     }
     assert(!strcmp(argv[1], "success"));
+    raw_capture();
     MlfValue *leaf = mlf_constructor1(17, mlf_integer("42"));
     MlfValue *shared = suspend(leaf, returned);
     assert(probe_force(shared) == leaf && calls == 1);

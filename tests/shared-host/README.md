@@ -34,6 +34,9 @@ The [earlier captures](https://github.com/mlf-lang/mlf/tree/0704d216b8cf6d887d37
   comparison argument order, lazy ST initializer/snapshots, strict scalar IO cells,
   action-time errors, enormous sizes/indices/handles/delays, Unicode scalar/NUL
   operations, typed lazy one-shot completions, FIFO callbacks and closure status.
+- The `literal-arithmetic-O0` and `literal-arithmetic-O2` cases exercise literal
+  operands, bit/shift boundaries, first errors and demand of a reused IO result.
+  Finite expectations come from Integer arithmetic narrowed to signed 64 bits.
 - 590 bit-exact comparisons at each optimization level against a C `strtod` oracle:
   signed zero, subnormal/overflow boundaries, large integers and exponent extremes.
 - Actual `Prelude.Bool` identity for patterns/guards and ordinary Prelude

@@ -74,28 +74,84 @@ module Bootstrap.LLVM.StrictFields where {
   argumentWork :: Set XName -> Set XName -> (,) XName XErased -> Work;
   argumentWork known strict ((,) n arg) =
     if S.member O.compareName n strict then Evaluate known arg else Suspend known arg;
+  -- Inserting a field first demands the previous map. A bare constructor
+  -- first tests its arity. Force those decisions from the last site back
+  -- to the first, then replay the inserts without retaining a call stack.
+  -- Preserve the shape and field demand of the incoming map, including a
+  -- partially known subtree. A stored list is inspected only on lookup.
+  mapFieldPayload :: forall a b. (a -> b) -> Map String a -> Map String b;
+  mapFieldPayload f tree = case tree of {
+    MapEmpty -> MapEmpty;
+    MapNode n k v left right -> MapNode n k (f v)
+      (mapFieldPayload f left) (mapFieldPayload f right)
+  };
+  -- Each meet first needs the list spines from the newest site to the
+  -- oldest. Booleans are inspected in that same order only if the caller
+  -- demands the resulting field. An empty row terminates the column.
+  meetFieldRows :: [] ([] Bool) -> [] Bool;
+  meetFieldRows rows = case rows of {
+    [] -> [];
+    [only] -> only;
+    _ -> let {
+      gather remaining heads tails = case remaining of {
+        [] -> (:) (L.all (\flag -> flag) (L.reverse heads)) (meetFieldRows (L.reverse tails));
+        (:) row rest -> case row of {
+          [] -> [];
+          (:) flag tail -> gather rest ((:) flag heads) ((:) tail tails)
+        }
+      }
+    } in gather rows [] []
+  };
+  finishFieldRecords :: Map String ([] Bool) -> [] ((,) String ([] Bool)) -> Map String ([] Bool);
+  finishFieldRecords initial rows = case rows of {
+    [] -> initial;
+    _ -> let {
+      add facts ((,) c flags) = M.insertWith compareString (\_ prior -> (:) flags prior) c [flags] facts;
+      gather remaining ordered = case remaining of {
+        [] -> mapFieldPayload meetFieldRows
+          (L.foldlStrict add (mapFieldPayload (\flags -> [flags]) initial) ordered);
+        (:) row rest -> seq row (gather rest ((:) row ordered))
+      }
+    } in gather rows []
+  };
   run :: Bool ->
          Map String Int ->
          Map XName A.WorkerFunction ->
          Map String ([] Bool) -> [] Work -> Map String ([] Bool);
-  run evaluated cs fs facts work =
+  run evaluated cs fs facts work = runFields evaluated cs fs facts [] work;
+  application :: Bool ->
+                 Map String Int ->
+                 Map XName A.WorkerFunction ->
+                 Set XName ->
+                 XErased -> Map String ([] Bool) -> [] Work -> Map String ([] Bool);
+  application evaluated cs fs known expression facts rest = applicationFields evaluated cs fs known expression facts [] rest;
+  dynamic :: Bool ->
+             Map String Int ->
+             Map XName A.WorkerFunction ->
+             Set XName -> XErased -> Map String ([] Bool) -> [] Work -> Map String ([] Bool);
+  dynamic evaluated cs fs known expression facts rest = dynamicFields evaluated cs fs known expression facts [] rest;
+  runFields :: Bool ->
+         Map String Int ->
+         Map XName A.WorkerFunction ->
+         Map String ([] Bool) -> [] ((,) String ([] Bool)) -> [] Work -> Map String ([] Bool);
+  runFields evaluated cs fs initial pending work =
     case work of {
-      [] -> facts;
+      [] -> finishFieldRecords initial pending;
       (:) (Suspend known expression) rest ->
-        run evaluated cs fs facts
+        runFields evaluated cs fs initial pending
           ((:) (Evaluate (if atom cs fs known expression then known else S.empty) expression)
              rest);
       (:) (Evaluate known expression) rest ->
         case expression of {
-          XEAbs n body -> run evaluated cs fs facts ((:) (Evaluate S.empty body) rest);
+          XEAbs n body -> runFields evaluated cs fs initial pending ((:) (Evaluate S.empty body) rest);
           XELet n rhs body ->
             if M.member O.compareName n fs
-            then run evaluated cs fs facts ((:) (Evaluate known body) rest)
+            then runFields evaluated cs fs initial pending ((:) (Evaluate known body) rest)
             else if S.member O.compareName n (A.demanded fs body)
-                 then run evaluated cs fs facts
+                 then runFields evaluated cs fs initial pending
                         ((:) (Evaluate known rhs)
                            ((:) (Evaluate (S.insert O.compareName n known) body) rest))
-                 else run evaluated cs fs facts
+                 else runFields evaluated cs fs initial pending
                         ((:) (Suspend known rhs)
                            ((:) (Evaluate (S.delete O.compareName n known) body) rest));
           XELetRec bindings body ->
@@ -110,7 +166,7 @@ module Bootstrap.LLVM.StrictFields where {
                            })
                         bindings))
             } in
-            run evaluated cs fs facts
+            runFields evaluated cs fs initial pending
               (L.foldr (recursiveWork fs local) ((:) (Evaluate local body) rest) bindings);
           XECase scrutinee ((:) (XErasedAlternative (XDefaultPattern optional) body) []) ->
             let {
@@ -120,71 +176,72 @@ module Bootstrap.LLVM.StrictFields where {
                   Just n -> S.delete O.compareName n known
                 }
             } in
-            run evaluated cs fs facts
+            runFields evaluated cs fs initial pending
               ((:) (Suspend known scrutinee) ((:) (Evaluate local body) rest));
           XECase scrutinee alternatives ->
-            run evaluated cs fs facts
+            runFields evaluated cs fs initial pending
               ((:) (Evaluate known scrutinee)
                  (L.append (L.map (caseWork known) alternatives) rest));
           XEConstructor c ->
-            run evaluated cs fs
-              (if (arity cs c == 0) then record c [] facts else escape cs c facts)
+            runFields evaluated cs fs
+              initial ((:) (if arity cs c == 0 then (,) c []
+                else (,) c (falseFields (arity cs c))) pending)
               rest;
-          XEApp f a -> application evaluated cs fs known expression facts rest;
-          _ -> run evaluated cs fs facts rest
+          XEApp f a -> applicationFields evaluated cs fs known expression initial pending rest;
+          _ -> runFields evaluated cs fs initial pending rest
         }
     };
-  application :: Bool ->
+  applicationFields :: Bool ->
                  Map String Int ->
                  Map XName A.WorkerFunction ->
                  Set XName ->
-                 XErased -> Map String ([] Bool) -> [] Work -> Map String ([] Bool);
-  application evaluated cs fs known expression facts rest =
+                 XErased -> Map String ([] Bool) -> [] ((,) String ([] Bool)) -> [] Work -> Map String ([] Bool);
+  applicationFields evaluated cs fs known expression initial pending rest =
     case O.applications expression of {
       (,) (XEConstructor c) args ->
         if (L.length args == arity cs c)
-        then run evaluated cs fs (record c (L.map (atom cs fs known) args) facts)
+        then runFields evaluated cs fs initial ((:) ((,) c (L.map (atom cs fs known) args)) pending)
                (L.append (L.map (Suspend known) args) rest)
-        else dynamic evaluated cs fs known expression (escape cs c facts) rest;
+        else dynamicFields evaluated cs fs known expression initial ((:) ((,) c (falseFields (arity cs c))) pending) rest;
       (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
-        run evaluated cs fs facts
+        runFields evaluated cs fs initial pending
           ((:) (Evaluate known condition)
              ((:) (Evaluate known yes) ((:) (Evaluate known no) rest)));
       (,) (XEPrimitive PSeq) ((:) first ((:) second [])) ->
-        run evaluated cs fs facts
+        runFields evaluated cs fs initial pending
           ((:) (Evaluate known first)
              ((:) (Evaluate (if evaluated then afterForce known first else known) second) rest));
       (,) (XEPrimitive p) args ->
         if (L.length args == P.primitiveArity p)
-        then run evaluated cs fs facts
+        then runFields evaluated cs fs initial pending
                (L.append
                   (L.map
                      (\arg -> if P.primitiveStrict p then Evaluate known arg else Suspend known arg)
                      args)
                   rest)
-        else dynamic evaluated cs fs known expression facts rest;
+        else dynamicFields evaluated cs fs known expression initial pending rest;
       (,) (XEVar n) args ->
         case M.lookup O.compareName n fs of {
           Just function ->
             if (L.length args == L.length (A.parameters function))
-            then run evaluated cs fs facts
+            then runFields evaluated cs fs initial pending
                    (L.append
                       (L.map (argumentWork known (A.strict function))
                          (L.zip (A.parameters function) args))
                       rest)
-            else dynamic evaluated cs fs known expression facts rest;
-          Nothing -> dynamic evaluated cs fs known expression facts rest
+            else dynamicFields evaluated cs fs known expression initial pending rest;
+          Nothing -> dynamicFields evaluated cs fs known expression initial pending rest
         };
-      _ -> dynamic evaluated cs fs known expression facts rest
+      _ -> dynamicFields evaluated cs fs known expression initial pending rest
     };
-  dynamic :: Bool ->
+  dynamicFields :: Bool ->
              Map String Int ->
              Map XName A.WorkerFunction ->
-             Set XName -> XErased -> Map String ([] Bool) -> [] Work -> Map String ([] Bool);
-  dynamic evaluated cs fs known expression facts rest =
+             Set XName -> XErased -> Map String ([] Bool) -> [] ((,) String ([] Bool)) -> [] Work -> Map String ([] Bool);
+  dynamicFields evaluated cs fs known expression initial pending rest =
     case expression of {
-      XEApp f a -> run evaluated cs fs facts ((:) (Suspend known f) ((:) (Suspend known a) rest));
-      _ -> run evaluated cs fs facts rest
+      XEApp f a -> runFields evaluated cs fs initial pending ((:) (Suspend known f) ((:) (Suspend known a) rest));
+      _ -> runFields evaluated cs fs initial pending rest
     };
   infer :: Map String Int -> Map XName A.WorkerFunction -> XErased -> Map String ([] Bool);
   infer cs fs expression =

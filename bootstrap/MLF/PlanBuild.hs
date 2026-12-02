@@ -5,6 +5,7 @@
 module MLF.PlanBuild (run) where {
   import MLF.Primitive;
   import Bootstrap.Types;
+  import qualified Bootstrap.X.Checked as Checked;
   import qualified Bootstrap.Std as S;
   import qualified Bootstrap.CrateSession as Session;
   import qualified Bootstrap.Host as Host;
@@ -113,6 +114,8 @@ module MLF.PlanBuild (run) where {
     if eqString (J.getText "crate-layout" "" strategy) "multi" && eqString (J.getText "schedule" "" strategy) "split"
     then timed b "split-build" (Scheduler.executeSplitTarget b name target (eqString (J.getText "link-mode" "" strategy) "native"))
     else compileInPlan emit b pkg name target strategy;
+  compileInPlan :: (Checked.CheckedTerm -> Either String ([] String)) -> B.Builder -> M.Package ->
+    String -> J.Json -> J.Json -> IO J.Json;
   compileInPlan emit b pkg name target strategy = do {
     let { graph = B.graph b; dir = B.directory b; root = dir ++ "/root";
           single = eqString (J.getText "crate-layout" "" strategy) "single";

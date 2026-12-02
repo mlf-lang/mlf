@@ -369,33 +369,35 @@ module Bootstrap.OpenFragment
     -- Long repeated chunks, such as qualified names, have the same length
     -- and polynomial contribution at every occurrence. Bound the number
     -- and size of saved pieces within this term.
-    flush page count a b next = case page of {
-      [] -> next count a b;
+    flush page count a b = case page of {
+      [] -> (,,) count a b;
       _ -> let { text = concatStringList (reverse page); size = stringLength text;
                  total = count + size } in case Separate.canonicalFingerprintText text 0 size a b of {
-        (,) x y -> seq total (seq x (seq y (next total x y)))
+        (,) x y -> seq total (seq x (seq y ((,,) total x y)))
       }
     };
     finish count a b = Separate.FingerprintEncoding count
       (Separate.fingerprintPower 65599 count 2147483647)
       (Separate.fingerprintPower 131 count 2147483629) a b;
+    cached piece size saved = if size < 32 || size > 4096 then Nothing else
+      case M.lookup compareString piece saved of {
+        Just encoded -> Just ((,) saved encoded);
+        Nothing -> if M.size saved >= 32 then Nothing else let {
+          encoded = Separate.encodingText piece
+        } in Just ((,) (M.insert compareString piece encoded saved) encoded)
+      };
     consume chunks page slots saved count a b = case chunks of {
-      [] -> flush page count a b finish;
-      (:) piece rest -> seq piece (let {
-        size = stringLength piece;
-        buffered = (:) piece page;
-        ordinary = if slots == 1 then flush buffered count a b
-          (consume rest [] 128 saved) else consume rest buffered (slots - 1) saved count a b;
-        reuse pool encoded start x y = case Separate.encodingState ((,) x y) encoded of {
-          (,) u v -> let { total = start + size } in
-            seq total (seq u (seq v (consume rest [] 128 pool total u v)))
+      [] -> case flush page count a b of { (,,) total x y -> finish total x y };
+      (:) piece rest -> seq piece (let { size = stringLength piece } in case cached piece size saved of {
+        Nothing -> let { buffered = (:) piece page } in if slots == 1
+          then case flush buffered count a b of { (,,) total x y -> consume rest [] 128 saved total x y }
+          else consume rest buffered (slots - 1) saved count a b;
+        Just ((,) pool encoded) -> case flush page count a b of {
+          (,,) start x y -> case Separate.encodingState ((,) x y) encoded of {
+            (,) u v -> let { total = start + size } in
+              seq total (seq u (seq v (consume rest [] 128 pool total u v)))
+          }
         }
-      } in if size < 32 || size > 4096 then ordinary else case M.lookup compareString piece saved of {
-        Just encoded -> flush page count a b (reuse saved encoded);
-        Nothing -> if M.size saved >= 32 then ordinary else let {
-          encoded = Separate.encodingText piece;
-          next = M.insert compareString piece encoded saved
-        } in flush page count a b (reuse next encoded)
       })
     }
   } in consume (fingerprintApplicationChunks term) [] 128 M.empty 0 0 0;

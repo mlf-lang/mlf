@@ -57,6 +57,26 @@ compiler and a fresh output directory. The candidate defaults to
 and correctness-only selection. Workflow orchestration stays outside timed
 compilations and application runs.
 
+## Hosted compiler checks
+
+CI builds one GHC O0 producer. The routine, parity, lifecycle and shared backend
+suite jobs receive its tools by artifact ID and SHA-256. The routine and parity
+jobs also verify the pinned GHC installation against the producer. Routine checks
+inspect the live compiler, and parity uses it to build its corpus exporter and
+target checker. Each of the six backend shards verifies the shared tools and
+suite on its own runner and runs its assigned families. The O2 job builds and
+verifies its own optimizer configuration independently.
+
+On a main push, the O0 prepare job can publish O0 modules, and the optimizer
+job can publish O2 modules and the pinned GHC installation. A cache can be
+restored once its own producer job succeeds, including when another platform
+fails. CI verifies the workflow, attempt, job and the uploaded digest receipt
+against GitHub before authenticating the cache bytes. The builder compares
+module contents, toolchain, configuration,
+flags and object hashes, then runs a fresh module resolution and inferred type
+audit. A missing or incompatible cross-run cache triggers a cold build. A missing
+or invalid current-run producer fails the consuming job.
+
 ## Skipping pull request CI
 
 Maintainers can apply the `ci:skip` label to skip automated test jobs on a

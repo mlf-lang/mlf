@@ -1,0 +1,125 @@
+{
+  "public_parent": "b70c2fe1af3b841aab88ee4482735b547dc90f8a",
+  "change": "After validating the paired leaf node, enqueue its existing close task directly. Leaf cases have no recursive children. The explicit Either case preserves the original failure and the order of subsequent tasks.",
+  "checked_source_sha256": "d8ffb929906fdc3894d9e480a4396609f007a73f674ff07db67ad6b4ca3c1a76",
+  "builtin_identity": "1aa8ad357ed0cd387efe53e39d1f89d6dafa5504f911c6467f09e5de549ff509",
+  "identification": {
+    "build_commit": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+    "successful_groups": 1054,
+    "source": "Original frozen inference crate, 128 MiB process stack",
+    "samples": 19421,
+    "max_sampled_stack_bytes": 8409816,
+    "max_mapped_stack_kib": 8256,
+    "repeated_source_workers": [
+      "Bootstrap.SourceInference.finalSyntaxVisit",
+      "Bootstrap.SourceInference.finalSyntaxRun"
+    ],
+    "observation": "Native user-space samples above 7 MiB showed repeated leaf scheduling under the subsequent finalization work. Some call chains could be unwound only partially.",
+    "identified_receipt": "7ae94962b1e09fa9399bee0afcbbf87d654e2e03df6e1b31bb02853987e3bc40"
+  },
+  "native_compiler_build": {
+    "ordinary_modules": 108,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "cdbedb8baed58751ed9f46eef1cbc30a1d2a447162494075481aa86118027751",
+        "seconds": 129.252603214,
+        "program": "295e4b2bd8140a22392f857eab38e19d17ae300dd4e75fff159bd619b6943193",
+        "fresh": 6996
+      },
+      "ghc-native": {
+        "receipt": "3709e927384b3846995d11823568c88bd6068b6046e2f24a7bf0fb1a015361b2",
+        "seconds": 103.945966995,
+        "program": "62717c82b50e7541968f91a6bebc09f682df18b7dce4179574b77843d84d09d8"
+      }
+    },
+    "native_commands": 12,
+    "proof_sha256": "977896060bd0fb5e3b405e168f8304c009f62c0d09c42727a171c32ffa61bf48"
+  },
+  "functional": {
+    "prior_value_types": 7396,
+    "prior_datatypes": 566,
+    "added_helper": "Bootstrap.SourceInference.finalSyntaxLeaf",
+    "graph_suite": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+    "checked_normal_forms": 16,
+    "graph_sha256": "d79c26274c48c0e3ae733a790e59c2e037b58646da1d4b7f062f18681240765e",
+    "interface_sha256": "d97f16d5dae9bbb03cd5a2dccc4e7ccedba13ce9d9856a86df8883c242f93173"
+  },
+  "frozen_inference": {
+    "description": "The two compilers checked the same frozen crate and dependency interfaces in fresh query directories. Linux VmStk was observed every 10 ms and records the mapped process stack. Each row's stack limit is explicit.",
+    "rows": [
+      {
+        "complete": true,
+        "compiler": "ec1807e5de01eb7bdc48389ad2d0309d2ee84eee74b984779c9fff945c900750",
+        "source_receipt": "8c6d348e676f7ef80125f4620cdb53fb6306386d0a6be1faa4c7d4d710f7976b",
+        "stack_limit_mib": 128,
+        "peak_mapped_stack_kib": 8260,
+        "wall_seconds": 78.9965579639993,
+        "fresh": 1054,
+        "reused": 0,
+        "products": {
+          ".mlfci": "674fc7cc0535ae9d10ff331cc1a77e886188e22d7dc08c6543d9675e71d5e430",
+          ".mlfco": "86160376d9fbb92ea950e3a18421836f2ca44117d0a505ba10dbc44234f53abd",
+          ".queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099"
+        }
+      },
+      {
+        "complete": true,
+        "compiler": "295e4b2bd8140a22392f857eab38e19d17ae300dd4e75fff159bd619b6943193",
+        "source_receipt": "cdbedb8baed58751ed9f46eef1cbc30a1d2a447162494075481aa86118027751",
+        "stack_limit_mib": 8,
+        "peak_mapped_stack_kib": 6804,
+        "wall_seconds": 80.10016287299914,
+        "fresh": 1054,
+        "reused": 0,
+        "products": {
+          ".mlfci": "674fc7cc0535ae9d10ff331cc1a77e886188e22d7dc08c6543d9675e71d5e430",
+          ".mlfco": "86160376d9fbb92ea950e3a18421836f2ca44117d0a505ba10dbc44234f53abd",
+          ".queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099"
+        }
+      }
+    ],
+    "cold_inputs_receipt": "ed5f84bcecf8dd4c9fce0d698a9f30f846cc813492c2ef22305b4f4353e24488"
+  },
+  "default_stack_full_plan": {
+    "frozen_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "stack_bytes": 8388608,
+    "address_space_bytes": 6442450944,
+    "empty_query_cache": true,
+    "checked_crates": [
+      {
+        "crate": "mlf-foundation/0.3.0/library",
+        "fresh": 511,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-language-core/0.3.0/library",
+        "fresh": 77,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-frontend/0.3.0/library",
+        "fresh": 869,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-xmlf/0.3.0/library",
+        "fresh": 211,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-inference/0.3.0/library",
+        "fresh": 1054,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-llvm/0.3.0/library",
+        "fresh": 789,
+        "reused": 0
+      }
+    ],
+    "finished_entire_plan": false,
+    "full_receipt_sha256": "4ac6055b7b5724ca50e8d242148aadb8bd1f9c9c95fc7a7998d4d83bce6101a5",
+    "equality": "The checked object and query report in every listed crate matched the frozen GHC-hosted MLF reference byte for byte."
+  },
+  "reproduction": "Rebuild the project producer and run the ordinary fused-plan mlf-native and ghc-native lanes on its 108-module workload. Use the linked MLF-native compiler with build --emit checked on the original inference crate specification, a fresh query directory and the indicated Linux stack limits."
+}

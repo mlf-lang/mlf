@@ -156,6 +156,21 @@ module Package.OS where {
                (prefix ++ ("/lib/pkgconfig" ++ (if eqString pkg "" then "" else (";" ++ pkg))))
            }
     };
+  -- Decorate execution only. The tool fingerprint and native request must
+  -- identify the same executable whose bytes the compiler admits.
+  timedArguments :: [] String -> IO ([] String);
+  timedArguments argv = case argv of {
+    [] -> ioReturn [];
+    (:) program _ -> do {
+      compiler <- getEnv "MLF_TIMING_COMPILER";
+      if eqString compiler "" || S.not (eqString program compiler) then ioReturn argv else do {
+        driver <- getEnv "MLF_TIMING_DRIVER";
+        directory <- getEnv "MLF_TIMING_DIR";
+        if eqString driver "" || eqString directory "" then ioReturn argv
+        else ioReturn (S.append [driver, directory, "mlf"] argv)
+      }
+    }
+  };
   exec cwd argv input output errors timeout =
     do {
       require ((timeout > 0) && (timeout <= 2147483647)) "invalid process timeout";
@@ -163,7 +178,8 @@ module Package.OS where {
         (S.all (\x -> S.not (S.elem eqString nul (S.map (char x) (S.range 0 (stringLength x - 1)))))
            argv)
         "NUL in process argument";
-      command <- hostArguments argv;
+      timed <- timedArguments argv;
+      command <- hostArguments timed;
       runProcess cwd
         (pack ((:) (showInt timeout) ((:) input ((:) output ((:) errors command)))))
     };

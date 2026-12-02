@@ -44,6 +44,40 @@ main = do
      worker = A.WorkerFunction [] (var a) [a] Set.empty (A.EntryDemand [] False)
      fs = M.fromList O.compareName [(f,worker),(g,worker)]
      workers = B.withFunctions fs state
+ let mk params body = A.WorkerFunction params body [] Set.empty (A.EntryDemand [] False)
+     h = n 70
+     one = mk [x] (app (app (var g) (var x)) (T.XEInt 1))
+     two = mk [x,y] (app (var f) (var x))
+     sameABI = mk [x] (app (var f) (var x))
+     topology = B.withFunctions (M.fromList O.compareName [(f,one),(g,two),(h,sameABI)]) state
+     planned = B.withWorkerPadding (C.workerTailPadding topology M.empty) topology
+     term = T.XELetRec [(f,T.XEAbs x (A.functionBody one)),(g,T.XEAbs x (T.XEAbs y (A.functionBody two)))]
+              (app (var f) (T.XEString "seed"))
+     raw = C.generateWithWorkerAliases (const (M.singleton f (n 808))) True Set.empty M.empty M.empty term
+     onlyOneWay = B.withFunctions (M.fromList O.compareName [(f,one),(g,mk [x,y] (var x))]) state
+ check "raw worker aliases retain logical widths" (case raw of
+   T.Right (_,code) -> let text = unlines (map P.textToChars code) in
+     "define private ptr @mlf.worker.808(" `isInfixOf` text && not ("%pad" `isInfixOf` text)
+   T.Left _ -> False)
+ check "mixed tail cycle preserves its equal-arity incoming edge"
+   (map (B.workerPadding planned . O.nameId) [f,g,h] == [1,0,1])
+ let ring = map n [1000..1255]
+     widths = take (length ring) (cycle [1,2,3,4])
+     ringRows = zip3 ring widths (drop 1 ring ++ take 1 ring)
+     mkRing width next = mk (take width [x,y,a,b])
+       (foldl app (var next) (replicate (width `mod` 4 + 1) (T.XEInt 0)))
+     isolated = n 1500
+     ringState = B.withFunctions (M.fromList O.compareName
+       ((isolated, mk [x] (var x)) : [(name,mkRing width next) | (name,width,next) <- ringRows])) state
+     sizing = B.withWorkerPadding (C.workerTailPadding ringState M.empty) ringState
+ check "mixed-arity rings propagate their maximum width and preserve isolates"
+   (map (B.workerPadding sizing . O.nameId) ring == map (fromIntegral . (4-)) widths &&
+    B.workerPadding sizing (O.nameId isolated) == 0)
+ check "one-way unequal tail edge retains ordinary ABI"
+   (all ((== 0) . B.workerPadding (B.withWorkerPadding (C.workerTailPadding onlyOneWay M.empty) onlyOneWay) . O.nameId) [f,g])
+ check "lexically live stack slot blocks a new tail transfer"
+   (C.liveWorkerSlot (M.singleton x (B.CGSlot "%stack" False)) &&
+      not (C.liveWorkerSlot (M.singleton x (B.CGBinding "%heap" False))))
  check "capture alpha equivalence" (same k (key state False [b] T.Nothing (var b)))
  check "capture order differs" (not (same (key state False [a,b] T.Nothing (add (var a) (var b))) (key state False [b,a] T.Nothing (add (var a) (var b)))))
  check "argument alpha equivalence" (same (key state False [a] (T.Just x) (add (var a) (var x))) (key state False [b] (T.Just y) (add (var b) (var y))))
@@ -106,4 +140,4 @@ main = do
    (not (C.hasBranchTailTransfer (B.withNumericKernels (Set.singleton f) ordinary) g 1 branches ||
          C.hasBranchTailTransfer ordinary g 1 (use f)))
  if selected == Nothing then pure () else fail "unknown callback-sharing case"
- putStrLn "Independent callback sharing audit: 35 checks passed"
+ putStrLn "Independent callback sharing audit: 40 checks passed"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Assemble existing native test results; compilation and tests remain in MLF.
 set -euo pipefail
+. "$(dirname -- "$0")/package-archive.sh"
 root=${MLF_RELEASE_SOURCE_ROOT:-$(cd -- "$(dirname -- "$0")/../.." && pwd)}
 root=$(cd -- "$root" && pwd)
 cd "$root"
@@ -16,7 +17,6 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64) platform=linux-x64 ;;
   *) printf '%s\n' 'Supported POSIX release hosts: macOS ARM64 and Linux x64.' >&2; exit 1 ;;
 esac
-sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 version=$(cat VERSION)
 commit=$(git rev-parse HEAD)
 parts='unit packages self-host parity backends port'
@@ -143,12 +143,11 @@ cmp <(jq -r '.sources | keys[]' "$base" | LC_ALL=C sort) <(
 )
 jq -e --arg hash "$compiler_hash" '.fixed_point.reused_candidate_build == false and .fixed_point.next_compiler_sha256 == $hash' "$build/compiler-tests/self-host/verification.json" >/dev/null
 jq -e '.parity.cases == 7086 and .parity.source_compilations == 7075 and .parity.shared_source_cases == 11 and .parity.runtime_executions == 160' "$build/compiler-tests/parity/verification.json" >/dev/null
-jq -e '(.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 2 and .rows == 593)' "$build/compiler-tests/backends/verification.json" >/dev/null
+jq -e '(.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 2 and .rows == 599)' "$build/compiler-tests/backends/verification.json" >/dev/null
 jq -e '.requested_profiles == ["compact-gc"] and (.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 1 and .backend_names == ["llvm"] and .rows == 25)' "$build/compiler-tests/port/verification.json" >/dev/null
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-name="mlf-$version-$platform"
-bundle="$output/$name"
+bundle="$output/mlf-$version-$platform"
 mkdir -p "$bundle/bin" "$bundle/libexec" "$bundle/runtime" "$bundle/evidence" "$bundle/licenses"
 cp "$build/bin/emlf" "$build/bin/mlfpkg" "$build/bin/mlf-build-runner" "$bundle/libexec/"
 cp tools/release/command.sh "$bundle/bin/emlf"
@@ -179,11 +178,7 @@ for suite in harness core core-crates core-solver core-language core-modules fig
   cp "$build/compiler-tests/unit/$suite.coverage.jsonl" "$bundle/evidence/unit/"
 done
 for family in "$build/compiler-tests/unit/"*.families.jsonl; do cp "$family" "$bundle/evidence/unit/"; done
-mkdir -p "$bundle/evidence/unit/builds"
-while IFS= read -r report; do
-  name=$(basename "$(dirname "$report")")
-  cp "$report" "$bundle/evidence/unit/builds/$name.json"
-done < <(find "$build/compiler-tests/unit" -path '*/suite-build-invocation-*/build-report.json' -type f)
+copy_unit_build_reports "$build/compiler-tests/unit" "$bundle/evidence/unit/builds"
 cp tests/golden/unit-inventory.json "$bundle/evidence/unit/"
 cp "$build/compiler-tests/packages/packages.coverage.jsonl" "$bundle/evidence/packages/"
 cp tests/golden/unit-inventory.json "$bundle/evidence/packages/"
@@ -248,6 +243,4 @@ if [ -f tools/testing/run.py ]; then
 else
   tools/release/smoke.sh "$bundle" | tee "$output/smoke.log"
 fi
-COPYFILE_DISABLE=1 tar -czf "$output/$name.tar.gz" -C "$output" "$name"
-(cd "$output" && sha256 "$name.tar.gz" > SHA256SUMS)
-printf 'Release package: %s/%s.tar.gz\n' "$output" "$name"
+archive_sdk_bundle "$bundle"

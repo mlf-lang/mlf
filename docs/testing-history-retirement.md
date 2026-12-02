@@ -18,17 +18,16 @@ last complete archive of that infrastructure is commit
   candidate-selection checks. Ordinary Haskell fixtures, independent expected
   vectors, fresh demand cases, current Classes API checks, timeouts and
   descendant cleanup remain part of the actual campaign.
-- `map-policy` records the current import/include closure and recompiles its
-  two optimization lanes against independent reference modules. Inputs are
-  checked again after execution; editing current code does not require adding
-  an admitted hash to a list.
-- Patricia file controls use `file_cases.run_files` and a directly compilable
-  reference reader in `oracles/file-format`. The reference reader's own format
-  and dependency format have explicit validation parameters. Frozen query
-  adaptation checks the supported constructor interface rather than the hash
-  of the entire current Types module. Run its four interface tests with
-  `python3 -B tools/testing/run.py python-frozen-query`. The O2 CI job runs
-  them before compiling the datatype-context controls.
+- Map policy uses a sorted association-list specification at O0 and O2. The
+  mutation trace checks contents, order, cached node counts and balance. Demand
+  probes check exception order and value laziness.
+- Graph and session controls use functional graph rules, explicit equation
+  order, and reverse edges and scope tables reconstructed from the graph.
+  The permission tests evaluate the binding forest independently. These suites
+  share a single graph model, with no compile-time source hash pins.
+- Patricia file controls and artifact admission use the independent Python
+  reader and schema under `tools/shared`. Named query controls compile the v7
+  key model directly against the current AST.
 - Hosted parity loads the maintained [case manifest](../tests/golden/parity/manifest.jsonl)
   for discovery and execution. It stages current examples from the checkout and
   reads the other fixtures directly. Independent type, result, error and
@@ -65,7 +64,7 @@ historical transition manifests are no longer benchmark inputs.
 
 The full-compiler timing-analysis tests and current source-manifest checker
 remain. Current cache tests exercise warm hits, source and dependency
-invalidation, corruption recovery, and replacement of older records.
+invalidation, corruption recovery, and replacement of unsupported records.
 
 Source inference requires a fingerprinted binary record, including the bounded
 fallback published by the current writer. Lowered inference reads its current
@@ -83,6 +82,51 @@ Current native LLVM and installed library manifests require
 Regenerate native objects and installed libraries when switching to this
 compiler and runtime. Current ABI checks exercise successful builds and
 link-time rejection in both mismatch directions.
+
+The [Map balance experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/map-balance), [source cache studies](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/source-query-context),
+[validation reuse experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/validation-reuse) and [offline artifact prototype](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/experimental/artifact-representation)
+are available at the last commit containing their full reproduction material.
+The source cache controls install an unsupported record at a current address,
+check exactly one group is inferred again and verify that the following run is warm.
+
+## Reconciliation and migration records
+
+The four integration records below describe decisions at particular Git trees.
+Their counts, source seals and validation results belong to those trees.
+Each link opens the original file at a fixed public revision.
+
+- [`docs/main-reconciliation-20261023.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/main-reconciliation-20261023.md)
+- [`docs/test-framework-main-reconciliation-20261105.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-framework-main-reconciliation-20261105.md)
+- [`docs/pr22-main-reconciliation-20261106.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/pr22-main-reconciliation-20261106.md)
+- [`docs/macos-async-rpath-source-transition.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/macos-async-rpath-source-transition.md)
+
+For current CI routing and required results, see [CI policy](ci.md).
+`release-async-change-scope` checks job selection and `release-pr-gate` checks
+required job outcomes. For the macOS dependency closure, the hosted builder
+searches Mach-O `LC_RPATH` entries in order using the declaring loader and
+architecture. It skips an unused `$ORIGIN` entry and rejects an unsupported
+entry when the search reaches it. Run the registered control with
+`python3 -B tools/testing/run.py python-shared-darwin-toolchain`. Actual
+toolchain and native fixed-point qualification use the
+[bootstrap and CI procedures](shared-source/Bootstrap-and-CI.md).
+
+The framework migration's original plan, 15 subplans, handoff and seven area
+notes are preserved below. The first handoff recorded an implemented candidate
+awaiting verification. The [suite comparison guide](../tests/README.md#comparing-suite-migrations)
+carries its evidence requirements forward. For current commands use the
+[CI controls](ci.md#release-and-workflow-controls) and
+[native release procedures](releases.md#replaying-native-qualification-and-sdk-smoke).
+
+- [`docs/test-migration-roadmap.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-roadmap.md)
+- [`docs/test-migration-subplans.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-subplans.md)
+- [`docs/test-migration-phase-1/README.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-phase-1/README.md)
+- [`docs/test-migration-phase-1/backend-native.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-phase-1/backend-native.md)
+- [`docs/test-migration-phase-1/core-library.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-phase-1/core-library.md)
+- [`docs/test-migration-phase-1/harness-packages.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-phase-1/harness-packages.md)
+- [`docs/test-migration-phase-1/language.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-phase-1/language.md)
+- [`docs/test-migration-phase-1/performance.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/test-migration-phase-1/performance.md)
+- [`docs/test-migration-phase-1/test-debrittling.md`](https://github.com/mlf-lang/mlf/blob/0cee5a0d443154ebb1bd4a05f0ce8592b66842f8/docs/test-migration-phase-1/test-debrittling.md)
+- [`docs/test-migration-phase-1/release-tooling.md`](https://github.com/mlf-lang/mlf/blob/13751c08c807a64a5790381f4c14bb085f1da888/docs/test-migration-phase-1/release-tooling.md) is the original public Phase 1 handoff. The final pre-retirement text at the same path in `eb9f3debc91f27ba53b56d9a682156393af73e86` updates its macOS timing row.
 
 ## Inspect or reproduce an old record
 

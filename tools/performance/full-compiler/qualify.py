@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Frozen complete emlf closure, exact-child guard and explicit endpoint audit."""
 from pathlib import Path
-import argparse,inspect,json,re,sys,time,types
+import argparse,inspect,json,os,re,subprocess,sys,time,types
+import fused_plan
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'compiler-shapes'))
@@ -11,6 +12,18 @@ DEFAULT_WALL_SECONDS = 600
 
 
 def pack(xs):return ''.join(str(len(x))+':'+x for x in xs)
+
+
+def ghc_reported_phase_ms(log):
+    # These GHC-reported timers can nest and exclude time spent in subprocesses.
+    # The enclosing wait4 interval is the separate end-to-end measurement.
+    phases = re.compile(r'^!!! (Parser|Renamer/typechecker|Desugar|Simplifier|CorePrep|CoreToStg|CodeGen|'
+                        r'WriteIface|systool:as|systool:cc|systool:linker)(?: \[[^\n]*?\])?: '
+                        r'finished in ([\d.]+) milliseconds', re.MULTILINE)
+    totals = {}
+    for phase, millis in phases.findall(log):
+        totals[phase] = round(totals.get(phase, 0) + float(millis), 2)
+    return totals
 
 
 def target_inventory(workload, H):
@@ -58,6 +71,8 @@ def main():
     p.add_argument('--producer',type=Path,required=True);p.add_argument('--producer-source',type=Path,required=True)
     p.add_argument('--lane',choices=['mlf-checked','mlf-llvm','mlf-native','ghc-check','ghc-objects','ghc-native'],required=True)
     p.add_argument('--checked-prefix',type=Path);p.add_argument('--reference-prefix',type=Path)
+    p.add_argument('--fused-plan', action='store_true',
+                   help='Use the single-CPU native comparison with package library boundaries.')
     p.add_argument('--audit-guard',action='store_true',help='Log existing guard kill attempts; resource limits and kill behavior are unchanged.')
     p.add_argument('--wall-seconds', type=int, default=DEFAULT_WALL_SECONDS,
                    help='Wall-time limit per endpoint (default: %(default)s seconds).')
@@ -65,6 +80,8 @@ def main():
     a=p.parse_args()
     if a.wall_seconds < 1:
         p.error('--wall-seconds must be positive')
+    if a.fused_plan and (a.lane not in ('mlf-native', 'ghc-native') or a.reference_prefix or a.checked_prefix):
+        p.error('--fused-plan requires a fresh native lane without a staged checked prefix')
     w=json.loads(a.workload.read_text());setup=json.loads(a.setup.read_text());out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     hp=ROOT/'tools/performance/a1-private-index/helper.py';H=types.ModuleType('guard');H.__file__=str(hp);exec(compile(hp.read_bytes(),str(hp),'exec'),H.__dict__)
     limits={'address_space_per_process_bytes':6*1024**3,'disk_free_floor_bytes':5*1024**3,'host_available_floor_bytes':3*1024**3,'max_work_bytes':4*1024**3,'process_tree_rss_bytes':5*1024**3,'wall_seconds':a.wall_seconds}
@@ -93,7 +110,28 @@ def main():
             job={'lane':a.lane,'output':str(out),'setup':setup,'producer':str(a.producer.resolve()),'source_roots':roots,'wrapper':str(wrapper)}
             if a.lane.startswith('mlf-'):
                 job['crate_cli'] = crate_cli.detect(a.producer / 'bin/emlf')
-            if a.lane in ['mlf-checked','mlf-native']:
+            if a.fused_plan:
+                H.require(hasattr(os, 'sched_getaffinity'), 'Linux CPU affinity is required for --fused-plan')
+                H.require(setup['complete'] and setup['endpoint'] == 'crate-plan-v1'
+                          and Path(setup['producer']).resolve() == a.producer.resolve()
+                          and setup['identity']['producer_receipt_sha256'] == H.sha(a.producer/'receipt.json')
+                          and subprocess.check_output([setup['ghc'], '--numeric-version'], text=True).strip() == '9.14.1',
+                          'fused comparison requires the matching crate-plan-v1 setup and GHC 9.14.1')
+                job['cpu'] = min(os.sched_getaffinity(0))
+                job['fused_plan'] = True
+                record.update(cpu=job['cpu'], endpoint='crate-plan-v1')
+                rows, manifests = fused_plan.partition(source, w)
+                pinned = [HERE/'fused_plan.py', *manifests, Path(setup['ghc']).resolve(),
+                          Path(setup['clang']).resolve(), Path(setup['runtime']),
+                          *(Path(setup['builtin'] + ext) for ext in ('.mlfci', '.mlfco'))]
+                if a.lane == 'mlf-native':
+                    crates, specs = fused_plan.write_plan(out, rows, w['entry'], setup['builtin'])
+                    pinned.extend(specs)
+                    record['crate_plan'] = crates
+                else:
+                    (out/'objects').mkdir()
+                inputs.update({str(path): H.sha(path) for path in pinned})
+            elif a.lane in ['mlf-checked','mlf-native']:
                 queries=out/'queries';queries.mkdir()
                 fields=['MLF-CRATE-1','full-compiler/current',w['entry'],'false',pack([pack([x['module'],x['source']]) for x in sorted(w['modules'],key=lambda x:x['module'])]),pack([setup['builtin']+'.mlfci']),str(queries),setup['builtin']]
                 (out/'crate.spec').write_text(pack(fields));inputs[str(out/'crate.spec')]=H.sha(out/'crate.spec')
@@ -105,7 +143,25 @@ def main():
             cmd=[sys.executable,'-B',ROOT/'tools/performance/process-spawn/with_scope.py',sys.executable,'-B',HERE/'worker.py','--job',out/'job.json']
             result=H.Runner(out,limits).run(cmd,source,out/'command',timed=True);record['commands'].append(result);save()
             stages=H.load(out/'stages.json');H.require(stages['complete'] and all(x['exit_code']==0 for x in stages['stages']),'complete endpoint stages');record['stages']=stages['stages']
-            if a.lane in ['mlf-checked','mlf-native']:
+            if a.fused_plan:
+                H.require(stages['cpu_affinity'] == [job['cpu']], 'worker and descendants pinned to the selected CPU')
+            if a.fused_plan and a.lane == 'mlf-native':
+                record.update(groups={}, checked_artifacts={}, fresh=0, reused=0, llvm_sha256=H.sha(out/'unit.ll'))
+                for index, crate in enumerate(crates):
+                    prefix = Path(crate['prefix'])
+                    check = out / ('inspect-' + str(index))
+                    cmd = [a.producer.resolve()/'bin/emlf', '--show-crate', prefix.with_suffix('.mlfci')]
+                    H.Runner(out, limits).run(cmd, source, check)
+                    report = H.load(prefix.with_suffix('.queries'))
+                    groups = fused_plan.checked_crate(crate, report, (check/'stdout').read_text(),
+                                                      executable=index == len(crates) - 1)
+                    record['groups'][crate['id']] = groups
+                    record['fresh'] += len(groups)
+                    for suffix in ('.mlfci', '.mlfco', '.queries'):
+                        artifact = prefix.with_suffix(suffix)
+                        record['checked_artifacts'][str(artifact)] = H.sha(artifact)
+                save()
+            elif a.lane in ['mlf-checked','mlf-native']:
                 q=H.load(out/'unit.queries');H.require(q['reused_groups']==0 and q['inferred_groups']==len(q['groups'])>0 and all(x['cached'] is False for x in q['groups']),'complete fresh inference');H.require(len({x['id'] for x in q['groups']})==len(q['groups']),'unique group identities');record.update(fresh=q['inferred_groups'],reused=0,groups=[{k:g[k] for k in ['id','members']} for g in q['groups']],checked_artifacts={str(out/('unit'+s)):H.sha(out/('unit'+s)) for s in ['.mlfci','.mlfco']})
                 if a.reference_prefix:
                     H.require(all((out/('unit'+s)).read_bytes()==Path(str(reference)+s).read_bytes() for s in ['.mlfci','.mlfco']),'independent full raw-byte comparison');oldq=H.load(str(reference)+'.queries');H.require(record['groups']==[{k:g[k] for k in ['id','members']} for g in oldq['groups']],'same full fresh group inventory');record['raw_bytes_equal']=True
@@ -118,6 +174,8 @@ def main():
                           'all fresh shared modules plus the host entry wrapper, with exact source provenance')
                 record.update(fresh_shared_modules=len(compiled_modules),fresh_host_wrapper=1,
                               reused_shared_target_modules=0,compiled=actual)
+                if a.fused_plan:
+                    record['ghc_reported_phase_ms'] = ghc_reported_phase_ms(log)
             if a.lane.endswith('native'):
                 for name,args in [('version',['--version']),('identity',['--implementation-identity'])]:
                     check=H.Runner(out,limits).run([out/'program',*args],source,out/name);record['commands'].append(check)

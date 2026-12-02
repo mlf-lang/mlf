@@ -1,0 +1,800 @@
+{
+  "variant": "v1 certified type-name Set, shared binder maps and shared field kind",
+  "measured_parent": "ac04460d0f8a280faf07d8c60c910c20adcca19d",
+  "unchanged_parent_data_blob_sha256": "fe3fb2f4a60276029ad75453ec98704707f24b18f83a8b30113c74bd9243b917",
+  "same_parent_data_at": "86a849bcccf2ebe545fbd29ec47cf440f072e62f",
+  "candidate_data_blob_sha256": "2721e2bb68421aaf0debdb2d59b7f13362c52e19048dbc28e4487d69c8cc98a8",
+  "source_delta_sha256": "d70764cf881c9e013b11c7283c084aae5d6bab10966ee02fafb330e63ef79015",
+  "regression_delta_sha256": "c7ce2469ae854463fc4621a61e2fdf2226b6d66aa915352d24ac689cb4e725e6",
+  "shape_delta_sha256": "3c721735a385afe1202dd0f95fd25184ed74e4ff88a50f013fa0bb0145dbad98",
+  "producer": {
+    "ghc": "9.14.1",
+    "optimization": "-O2",
+    "sha256": "8757cd5a82c248233e54985f353c6b1bdcffd7a86d1994b7233f6d9d67011af8",
+    "receipt_sha256": "4798f841d8fdcc27b7fe513102e3e16cb48b86d7feac6150bc10cd30f47cb44a"
+  },
+  "full_cold": {
+    "scope": "108 unchanged source modules, 10 cold crates, 6,952 new inferences and zero reused. Excludes clang. Every run matched all 10 objects and reports, the same-path interfaces, and the original final LLVM bytes.",
+    "order": "ABBA",
+    "ratio": {
+      "cpu": 0.9170056307912549,
+      "wall": 0.9153367190169142,
+      "rss_kib": 0.889675239018631
+    },
+    "cpu_seconds": [
+      148.034151,
+      127.18265699999999,
+      139.037607,
+      142.054258
+    ],
+    "wall_seconds": [
+      148.05383551699924,
+      127.19425629199759,
+      139.09098682200056,
+      142.621518715001
+    ],
+    "peak_rss_kib": [
+      2583808,
+      2298760,
+      2298740,
+      2583808
+    ],
+    "llvm_sha256": "e0d97f618c02cab547cfdea8a2c3a8d0dbdf59daa41b52f1afc61888a0cbca85",
+    "public_types_checked": 7350,
+    "receipt_sha256": "1939e7e02b6e5fb3f7feee87682e58d4fb084d9df9a18ddb6ae3ad026306e393"
+  },
+  "semantic_controls": [
+    {
+      "function": "fieldKind",
+      "checks": 2184,
+      "outcomes": {
+        "bottom": 880,
+        "left": 497,
+        "right": 807
+      }
+    },
+    {
+      "function": "validateConstructor",
+      "checks": 4032,
+      "outcomes": {
+        "bottom": 553,
+        "left": 3323,
+        "right": 156
+      }
+    },
+    {
+      "function": "validateDeclaration",
+      "checks": 588,
+      "outcomes": {
+        "bottom": 210,
+        "left": 238,
+        "right": 140
+      }
+    },
+    {
+      "function": "validateDeclarations",
+      "checks": 1411,
+      "outcomes": {
+        "bottom": 264,
+        "left": 1041,
+        "right": 106
+      }
+    }
+  ],
+  "direct_replay": {
+    "real0": {
+      "declarations": 87,
+      "fields": 502,
+      "repeats": 12,
+      "ratio": {
+        "ABBA": {
+          "cpu": 0.41796057050136187,
+          "allocated": 0.33671893578063233
+        },
+        "BAAB": {
+          "cpu": 0.38843106637308433,
+          "allocated": 0.33671893578063233
+        },
+        "all": {
+          "cpu": 0.4029253902420978,
+          "allocated": 0.33671893578063233
+        }
+      }
+    },
+    "real6": {
+      "declarations": 530,
+      "fields": 2577,
+      "repeats": 12,
+      "ratio": {
+        "ABBA": {
+          "cpu": 0.2190624465778113,
+          "allocated": 0.13615507716941985
+        },
+        "BAAB": {
+          "cpu": 0.19775411485783628,
+          "allocated": 0.13615507716941985
+        },
+        "all": {
+          "cpu": 0.20813577352677057,
+          "allocated": 0.13615507716941985
+        }
+      }
+    },
+    "real9": {
+      "declarations": 564,
+      "fields": 2736,
+      "repeats": 12,
+      "ratio": {
+        "ABBA": {
+          "cpu": 0.19614168910273333,
+          "allocated": 0.13052360846575853
+        },
+        "BAAB": {
+          "cpu": 0.1973012568695038,
+          "allocated": 0.13052360846575853
+        },
+        "all": {
+          "cpu": 0.19672061860536313,
+          "allocated": 0.13052360846575853
+        }
+      }
+    },
+    "last512": {
+      "declarations": 512,
+      "fields": 3072,
+      "repeats": 3,
+      "ratio": {
+        "ABBA": {
+          "cpu": 0.026303162333118617,
+          "allocated": 0.01919964614702039
+        },
+        "BAAB": {
+          "cpu": 0.03333667104753048,
+          "allocated": 0.01919964614702039
+        },
+        "all": {
+          "cpu": 0.02961181977199256,
+          "allocated": 0.01919964614702039
+        }
+      }
+    },
+    "mixed512": {
+      "declarations": 512,
+      "fields": 3072,
+      "repeats": 3,
+      "ratio": {
+        "ABBA": {
+          "cpu": 0.06322281761822623,
+          "allocated": 0.038277222946866855
+        },
+        "BAAB": {
+          "cpu": 0.06222143131624887,
+          "allocated": 0.038277222946866855
+        },
+        "all": {
+          "cpu": 0.06272012598880997,
+          "allocated": 0.038277222946866855
+        }
+      }
+    }
+  },
+  "declared_inputs": [
+    "cd2b80b0cde3b7a60a3607b9bc73a3197bab7429ea6450486524fe7672fc8e71",
+    "e666f716768c50cff7e5f8953571df5c086641e0b29114849ddacb64d591c2c2",
+    "88f38b7854fd8e8882e5d006bd5dafeef78b277db10f3fbc1dba1d06f248c8e3",
+    "6755f0ad1abb3f4ed388458f58b0db8d3bb2a773092defb91933f2b2852d5191",
+    "9785170fbcdc3830329ea6c66ed697f05da6d911f0ae0b8564f35d5f92d1578b",
+    "aaca6fb8aefbfc198b427a734ae69c7c8da638be57d6965fdca02e65a2f517a8",
+    "8dd05747e78b3abb736af1bfb989db30a788e9b982cff1f95e5286f6500a09f4",
+    "64a18a452acf93239b72215f078bfcc79551b2f7d660bc122347d6e6369bc944",
+    "928518fee2c968cb5e1ee80787265995cc59ffe227a8408f3a5b53db6349c387",
+    "7c3156b8cfbc803a8efdde18cbed8f14d369d4d43882c05305b929478365546d"
+  ],
+  "long_windows": {
+    "scalar32": {
+      "cpu": 0.7960590886811652,
+      "allocated": 0.9322982327159769
+    },
+    "scalar512": {
+      "cpu": 0.7873199298175868,
+      "allocated": 0.9321028337835143
+    },
+    "binders32": {
+      "cpu": 1.0835798064869908,
+      "allocated": 0.9626636226786351
+    },
+    "binders512": {
+      "cpu": 1.0997322622605818,
+      "allocated": 0.9623311034235186
+    },
+    "last32": {
+      "cpu": 0.3045687791601715,
+      "allocated": 0.23201968905802695
+    },
+    "last512": {
+      "cpu": 0.034596923314232905,
+      "allocated": 0.019199714435952597
+    },
+    "mixed32": {
+      "cpu": 0.4250951191564446,
+      "allocated": 0.3671824831836321
+    },
+    "mixed512": {
+      "cpu": 0.06991027143124925,
+      "allocated": 0.038269919844107145
+    }
+  },
+  "registered_shape": {
+    "checks": 36,
+    "parent_sha256": "14f830e6d2bb4d0a45c027fa74df3289d4d550796ed4d7919cf1b6ce606b9c17",
+    "candidate_sha256": "8757cd5a82c248233e54985f353c6b1bdcffd7a86d1994b7233f6d9d67011af8",
+    "scope": "One fresh crate-plan-v1 or GHC build per size/producer using the registered worker, fixed prepared runtime/builtin/package DB, and independently generated input oracles. A direct smoke, not an authenticated statistical compiler-shapes cohort."
+  },
+  "shape_seconds": [
+    {
+      "case": "forward_nominal_fields-0",
+      "lane": "ghc",
+      "cpu": 0.36009599999999997
+    },
+    {
+      "case": "forward_nominal_fields-8",
+      "lane": "ghc",
+      "cpu": 0.33683599999999997
+    },
+    {
+      "case": "forward_nominal_fields-32",
+      "lane": "ghc",
+      "cpu": 0.368502
+    },
+    {
+      "case": "forward_nominal_fields-128",
+      "lane": "ghc",
+      "cpu": 0.693289
+    },
+    {
+      "case": "forward_nominal_fields-0",
+      "lane": "parent",
+      "cpu": 0.22141099999999997
+    },
+    {
+      "case": "forward_nominal_fields-8",
+      "lane": "parent",
+      "cpu": 0.227784
+    },
+    {
+      "case": "forward_nominal_fields-32",
+      "lane": "parent",
+      "cpu": 0.23771399999999998
+    },
+    {
+      "case": "forward_nominal_fields-128",
+      "lane": "parent",
+      "cpu": 0.31109200000000004
+    },
+    {
+      "case": "forward_nominal_fields-0",
+      "lane": "candidate",
+      "cpu": 0.21597
+    },
+    {
+      "case": "forward_nominal_fields-8",
+      "lane": "candidate",
+      "cpu": 0.223497
+    },
+    {
+      "case": "forward_nominal_fields-32",
+      "lane": "candidate",
+      "cpu": 0.260311
+    },
+    {
+      "case": "forward_nominal_fields-128",
+      "lane": "candidate",
+      "cpu": 0.282667
+    }
+  ],
+  "receipts": {
+    "controls": "9012bec162222dfbe6bf129a2268a4296cbd0d31e6bfb4dc73bd8136819e97d5",
+    "real_and_shapes": "9eed3e11bcde0bef86e42af287d00c36f9e1660c5b7230b05ff512efaf9621f2",
+    "ordinary_producer": "4798f841d8fdcc27b7fe513102e3e16cb48b86d7feac6150bc10cd30f47cb44a",
+    "guest": "a06bd4438ec213ec0c934f20bd3baf734bffb1fe869190e52ad04700f5763393",
+    "registered": "ff6c7a8f2962962ba92c1779cff727fc665ac9d485ccf74d780981ee7b96d79b",
+    "shape-cost": "7d102049922db5168d81c69fc589acd6982c8cdd4033825744b79fca47e8859f",
+    "registered-shape": "19defb6c7fbdfb8072141c2f05d63a95cc763cb591cf3bc025d08bd33122c364"
+  },
+  "guest": {
+    "complete": true,
+    "scope": "Compiles the actual parent and edited MLF sources on their matching ordinary GHC-host producers. Checks inferred type, interpreter and Clang -O2 native output; LLVM for the changed module can itself differ.",
+    "expected": "kinds, error order and open fallback passed",
+    "fixture_sha256": "691ddada877e4e67e03aa47d29f1cb9247b2b068f706498c5089ec5416899fa7",
+    "outcomes": {
+      "parent": {
+        "type_sha256": "196047a6cd36784a43e7d64558a31ef635a513a24fd503486838bd3e430adcab",
+        "interpreter_sha256": "d991a9a3a1ba080f7634cce672030b787285073b7ef60d67a1c37ee995b7e472",
+        "llvm_sha256": "055d83cb3976b5bb5f60abbd9d253a3eee48bf187b6c741ecc3d995d144cbf04"
+      },
+      "candidate": {
+        "type_sha256": "196047a6cd36784a43e7d64558a31ef635a513a24fd503486838bd3e430adcab",
+        "interpreter_sha256": "d991a9a3a1ba080f7634cce672030b787285073b7ef60d67a1c37ee995b7e472",
+        "llvm_sha256": "6008b3df9dadcb894ecbce782f91640a9f5170903c608c14968ea576047dfea1"
+      }
+    },
+    "receipt_sha256": "a06bd4438ec213ec0c934f20bd3baf734bffb1fe869190e52ad04700f5763393"
+  },
+  "registered_tests": 130,
+  "local_complete": true,
+  "current_release": {
+    "parent": "86a849bcccf2ebe545fbd29ec47cf440f072e62f",
+    "head_inputs": {
+      "head": "86a849bcccf2ebe545fbd29ec47cf440f072e62f",
+      "builtin": "builtin-source-v1:0497e1ecebd36b37a9239c24157b61aeecb443eedeb299942a605930d60be113",
+      "files": {
+        "bootstrap/MLF/BuiltinPreludeData.hs": "b1110030c628a75eb8d60749d0b14aeb3f7f76adccf37fd70bac2904a015a6a5",
+        "libraries/mlf-language-core/Bootstrap/Data.hs": "2721e2bb68421aaf0debdb2d59b7f13362c52e19048dbc28e4487d69c8cc98a8"
+      }
+    },
+    "prelude": {
+      "identity_only": true,
+      "canonical_sha256": "cd63f8f60dc7e22faa2210cca75f6ddc15a01359fcb7e88d9cac7fb486970ba1",
+      "generated_sha256": "b1110030c628a75eb8d60749d0b14aeb3f7f76adccf37fd70bac2904a015a6a5",
+      "canonical_bytes": 2424998,
+      "generated_bytes": 2424998,
+      "offset": 807,
+      "length": 64,
+      "old_identity": "c6a04f8ec768c35d9192a70a98668119208633fede792eeaa1b6eb2738590d32",
+      "new_identity": "0497e1ecebd36b37a9239c24157b61aeecb443eedeb299942a605930d60be113"
+    },
+    "matched": {
+      "original103-matched": {
+        "cpu": 2,
+        "workload_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+        "receipt_sha256": "8047414d6c0f909b2ad8946aef1cec2baeffae2f84bb25262cc52f9a31141804",
+        "ratios": {
+          "wall": 0.9255584401265383,
+          "cpu": 0.9297346852064894,
+          "peak": 1.0,
+          "tree_peak": 1.0
+        },
+        "rows": [
+          {
+            "side": "public-lowering",
+            "wall": 153.585539119,
+            "cpu": 147.88691100000003,
+            "peak_bytes": 1088856064,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 112.151529128,
+                "cpu": 108.29800800000001
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 41.171033661,
+                "cpu": 39.484714000000004
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.229682548,
+                "cpu": 0.104189
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "3aa04c613edfb092e58c53ed613a3190058c9dc790aa4786cedcd9e07e79fd52",
+            "oracle_sha256": "adcec30f3bbaa0fa421c9dc7cd829ee5d2e0c902932ab0541e6f9540647cf044"
+          },
+          {
+            "side": "public-data-index",
+            "wall": 141.961576247,
+            "cpu": 137.793112,
+            "peak_bytes": 1088847872,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 104.315764752,
+                "cpu": 101.581466
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 37.434685831,
+                "cpu": 36.125035000000004
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.174668113,
+                "cpu": 0.086611
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "2a1d0c41d7d45f56b3612d47afc5e7adba0323b37cbe0fe9927c0d4ccf537cbd",
+            "oracle_sha256": "6356a7c0b2c31c1bbd9f1bd1ceed142d102130d1db9f814133c6948faeaa5cb8"
+          },
+          {
+            "side": "public-data-index",
+            "wall": 153.780824184,
+            "cpu": 148.639953,
+            "peak_bytes": 1088856064,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 114.020680482,
+                "cpu": 110.43258999999999
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 39.489651862,
+                "cpu": 38.115161
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.235273202,
+                "cpu": 0.092202
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "fbf92be9a3edb2c0a6d9c5ae4824fce72597da5780c5f1671e7d6b30a12777bb",
+            "oracle_sha256": "80e953936b03c609c3945cb135d7ef9c6cb2e30bc25d70994a3c3f18827dc9d8"
+          },
+          {
+            "side": "public-lowering",
+            "wall": 165.926204698,
+            "cpu": 160.21946,
+            "peak_bytes": 1088847872,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 122.702751297,
+                "cpu": 118.782985
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 42.989020076,
+                "cpu": 41.34069
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.199734235,
+                "cpu": 0.095785
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "ae6c35034b91621bf669098111e7066822f6bd0201dd0d03328877ee1b88c022",
+            "oracle_sha256": "cf3cf9761ffb0355ed57b5d31c4b5333a1a8f407a31ad5a8fb4870fbf18fc33e"
+          }
+        ]
+      },
+      "original103-reverse": {
+        "cpu": 2,
+        "workload_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+        "receipt_sha256": "61768c03a4dff97e27c155d2dd6d2c82988d04198ff4e07ccb26598ba9901123",
+        "ratios": {
+          "wall": 0.9589219256886545,
+          "cpu": 0.9607380101092643,
+          "peak": 1.0000000004458514,
+          "tree_peak": 1.2911953895045412
+        },
+        "rows": [
+          {
+            "side": "public-data-index",
+            "wall": 145.147590999,
+            "cpu": 140.492781,
+            "peak_bytes": 1088851968,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 102.263179577,
+                "cpu": 99.43736600000001
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 42.658845026,
+                "cpu": 40.958045
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.190730383,
+                "cpu": 0.09736999999999998
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "ca93a373a2dde654dbd8e46d2f2840dd640d90dfaa193c33ade03da02261727a",
+            "oracle_sha256": "83c3658b675b2ccce24e84b8df5f4f8d3ef72d16422fd08a3b153ee8e24b5be4"
+          },
+          {
+            "side": "public-lowering",
+            "wall": 161.984668204,
+            "cpu": 155.958627,
+            "peak_bytes": 1088856064,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 116.396152237,
+                "cpu": 112.502138
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 45.317145341,
+                "cpu": 43.332393
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.23193952,
+                "cpu": 0.124096
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "d30f24d76514c137ee72123e7a7ed33aa186f823d9f4cac89d1c123dbcb4fe46",
+            "oracle_sha256": "642cddfac6ed2d02fac581eabd7dfd4b7922d0ec3aafd356fc539940a3e4ffec"
+          },
+          {
+            "side": "public-lowering",
+            "wall": 214.220305902,
+            "cpu": 203.515113,
+            "peak_bytes": 1088593920,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 158.047268527,
+                "cpu": 150.82887100000002
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 55.883047377,
+                "cpu": 52.569085
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.241191538,
+                "cpu": 0.117157
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "9bfb41271bf427c4c21231a7a50331cf82689199189a3a0f55b5b264a1f13ee1",
+            "oracle_sha256": "e194652c98a04a737ae802938a1d137dfd0e49649a0e059e935d3e00a81d5bbd"
+          },
+          {
+            "side": "public-data-index",
+            "wall": 219.832151933,
+            "cpu": 208.52686100000003,
+            "peak_bytes": 1088598016,
+            "phases": [
+              {
+                "phase": "source-to-llvm",
+                "wall": 163.168128993,
+                "cpu": 155.09455400000002
+              },
+              {
+                "phase": "llvm-to-object",
+                "wall": 56.337536141,
+                "cpu": 53.299775000000004
+              },
+              {
+                "phase": "native-link",
+                "wall": 0.263776208,
+                "cpu": 0.13253199999999998
+              }
+            ],
+            "llvm_sha256": "7e4e1923c60fb1b5db677a2c284bca6d8c19935e9928ea2166be34fe8fe4474a",
+            "elf_sha256": "918f8b214f4a2b2b420cc5108dfc6528b051a758e06363e65da2c3c4d6b765be",
+            "build_sha256": "b9bf84498306ef8d5ad59b94e812e4e57e78b007aa3b555ce289a971a40abdef",
+            "oracle_sha256": "804a42b0b187a245c57e6a47d30c0636c30e8848fbf393f3360c73ae41d2120f"
+          }
+        ]
+      }
+    },
+    "matched_ratios": {
+      "wall": 0.9420925016915943,
+      "cpu": 0.9451092272297669,
+      "peak_bytes": 1.0000000002229257,
+      "source_to_llvm": 0.9409699847314891,
+      "identical_llvm_clang": 0.9435569647225307
+    },
+    "ghc_comparisons": {
+      "historical103": {
+        "seconds": {
+          "ghc-native": 130.07746771295803,
+          "mlf-native": 157.59815938361334
+        },
+        "ratio": 1.2115715515878986,
+        "runs": [
+          {
+            "lane": "mlf-native",
+            "cpu": 8,
+            "wall_seconds": 153.879499865,
+            "fresh_groups": 6585,
+            "reused_groups": 0,
+            "max_individual_process_rss_bytes": 1088851968,
+            "receipt_sha256": "fa95103ca3fd2db4a7bf32836c85a9a80f6c1459a2bb3d2c651582158315a8cc"
+          },
+          {
+            "lane": "ghc-native",
+            "cpu": 8,
+            "wall_seconds": 122.991350851,
+            "fresh_shared_modules": 103,
+            "max_individual_process_rss_bytes": 1040449536,
+            "receipt_sha256": "b0df905dddbec9fb71a751ecee4d2bb9fc97f6bbe6c3fcfeca78cb9cf412d4ef"
+          },
+          {
+            "lane": "ghc-native",
+            "cpu": 8,
+            "wall_seconds": 137.57184948,
+            "fresh_shared_modules": 103,
+            "max_individual_process_rss_bytes": 1057488896,
+            "receipt_sha256": "43c8de13d135147b1249e1c075bf82ff2198c3bcb62927ca81ee54253647a349"
+          },
+          {
+            "lane": "mlf-native",
+            "cpu": 8,
+            "wall_seconds": 161.40668421,
+            "fresh_groups": 6585,
+            "reused_groups": 0,
+            "max_individual_process_rss_bytes": 1088856064,
+            "receipt_sha256": "9a7bcf7efd0f884026f8d7c631f0357c5638c53d4a998dfb1a1e634af9fb0718"
+          }
+        ],
+        "sha256": "655d4494f575c908b2f3b4c9c48ad7f016cffdaaf319b08a53dd01fc6db5ba97"
+      },
+      "own108": {
+        "seconds": {
+          "ghc-native": 142.19951464368506,
+          "mlf-native": 184.482925241014
+        },
+        "ratio": 1.2973527068870812,
+        "runs": [
+          {
+            "lane": "mlf-native",
+            "cpu": 10,
+            "wall_seconds": 180.629186224,
+            "fresh_groups": 6970,
+            "reused_groups": 0,
+            "max_individual_process_rss_bytes": 1249943552,
+            "receipt_sha256": "77e7681c31877e2b9dfdb7e3f885cb707b2227634c5337f859d77a9994471dde"
+          },
+          {
+            "lane": "ghc-native",
+            "cpu": 10,
+            "wall_seconds": 129.843879466,
+            "fresh_shared_modules": 108,
+            "max_individual_process_rss_bytes": 1033547776,
+            "receipt_sha256": "9d88991f4e22df515dba947becc78d9cc7ae6d332768128c0453864223a4d823"
+          },
+          {
+            "lane": "ghc-native",
+            "cpu": 10,
+            "wall_seconds": 155.730882719,
+            "fresh_shared_modules": 108,
+            "max_individual_process_rss_bytes": 1039839232,
+            "receipt_sha256": "877c4aeffef8cc94acaf2e97416cd6673e7835473bfa90115a261d1aaa762313"
+          },
+          {
+            "lane": "mlf-native",
+            "cpu": 10,
+            "wall_seconds": 188.418884107,
+            "fresh_groups": 6970,
+            "reused_groups": 0,
+            "max_individual_process_rss_bytes": 1249153024,
+            "receipt_sha256": "37adbe3c37161c94e327bc5fe083863af10c2a7f58db7cda236f90817025094b"
+          }
+        ],
+        "sha256": "e59a0e27d392e0fd4948b23c183032b9aaf6b49d800bd9f0c7a5bc03fcd147a8"
+      },
+      "frozen108": {
+        "seconds": {
+          "ghc-native": 186.51756903518248,
+          "mlf-native": 220.35663783883882
+        },
+        "ratio": 1.18142563715954,
+        "runs": [
+          {
+            "lane": "mlf-native",
+            "cpu": 10,
+            "wall_seconds": 178.106292265,
+            "fresh_groups": 6952,
+            "reused_groups": 0,
+            "max_individual_process_rss_bytes": 2700333056,
+            "receipt_sha256": "ef922daf0ba739331e9ee19f481a2d90ac8410e8e767b94fb6cca716f4b15327"
+          },
+          {
+            "lane": "ghc-native",
+            "cpu": 10,
+            "wall_seconds": 168.30099006,
+            "fresh_shared_modules": 108,
+            "max_individual_process_rss_bytes": 1037565952,
+            "receipt_sha256": "815b91cba4b35da3ac6bc63e16f11393529570b1a5d865d229a320e0dc6042e5"
+          },
+          {
+            "lane": "ghc-native",
+            "cpu": 10,
+            "wall_seconds": 206.705875862,
+            "fresh_shared_modules": 108,
+            "max_individual_process_rss_bytes": 1045082112,
+            "receipt_sha256": "410bc4a8c96012671eeb27b325546bb0387f46a912432d867439365cdd982860"
+          },
+          {
+            "lane": "mlf-native",
+            "cpu": 10,
+            "wall_seconds": 272.629603492,
+            "fresh_groups": 6952,
+            "reused_groups": 0,
+            "max_individual_process_rss_bytes": 2700333056,
+            "receipt_sha256": "38ec7ce36b2843d4a80ae0ae758ebead59e772e56b9e0e552daccb3f1ab48665"
+          }
+        ],
+        "sha256": "0621e716fd527c468b2fbb704911e1c99f2a081de3c666785372f1462d19a6cf"
+      }
+    },
+    "allocation": {
+      "sha256": "3eacfaf798b79feee336ac6481a2a502a99604efaf9559e295fda955a2f686f5",
+      "allocation_ratio": 0.9906918564758783,
+      "max_live_ratio": 0.8211407757147536,
+      "rows": [
+        {
+          "side": "A",
+          "stats": {
+            "bytes allocated": "197020899552",
+            "peak_megabytes_allocated": "939",
+            "max_live_bytes": "391195072",
+            "GC_cpu_seconds": "28.577861",
+            "allocated_bytes": "197020899552"
+          },
+          "rts_sha256": "1d10ca7bf429185095808693d730ad66c296c9286e0d224006d7be998af2e2ab"
+        },
+        {
+          "side": "B",
+          "stats": {
+            "bytes allocated": "195187038376",
+            "peak_megabytes_allocated": "825",
+            "max_live_bytes": "321226272",
+            "GC_cpu_seconds": "29.021265",
+            "allocated_bytes": "195187038376"
+          },
+          "rts_sha256": "53c64811086b71bc9024f6c77615031cef6ce011f2154c7776d37a60e681ffec"
+        },
+        {
+          "side": "B",
+          "stats": {
+            "bytes allocated": "195186972840",
+            "peak_megabytes_allocated": "825",
+            "max_live_bytes": "321226296",
+            "GC_cpu_seconds": "37.070464",
+            "allocated_bytes": "195186972840"
+          },
+          "rts_sha256": "0c3eaf99a3ff3d7c8b42cae3cd4ff8e5e62285b4de73b5fb25cbccc2ab4beb85"
+        },
+        {
+          "side": "A",
+          "stats": {
+            "bytes allocated": "197020909376",
+            "peak_megabytes_allocated": "939",
+            "max_live_bytes": "391195216",
+            "GC_cpu_seconds": "38.061752",
+            "allocated_bytes": "197020909376"
+          },
+          "rts_sha256": "bc98841b951a6e863676d5646cba782a3e5189dbf18de9288629472ea27dde9a"
+        }
+      ]
+    },
+    "registered_shape": {
+      "runs": 36,
+      "output_checks": 108,
+      "cohort_sha256": "63927ce1e047430dd15d6f1d167a40177356e6ba323fcd5497391e64aed1f6ca",
+      "checks": {
+        "all_positive_medians_lower": true,
+        "lower_ols_point": true,
+        "lower_endpoint_point": true,
+        "lower_power_point": true,
+        "lower_ols_95": true,
+        "lower_power_95": false,
+        "peak_rss_at_most_ghc": true,
+        "peak_rss_slope_at_most_ghc": true,
+        "peak_rss_slope_delta_95_at_most_zero": false
+      },
+      "accepted": false
+    }
+  }
+}

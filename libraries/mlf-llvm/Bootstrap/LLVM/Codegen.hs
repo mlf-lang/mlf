@@ -103,12 +103,18 @@ module Bootstrap.LLVM.Codegen where {
     } in
     let { policy = if chains then withWorkers (S.insert compareString closureChainPolicy (workers output)) output
                    else output;
-          initial = withCallbacks (workerSymbols (aliases output)) policy } in
+          canonical = aliases output;
+          planned = if chains then withWorkerPadding (workerTailPadding output canonical) policy else policy;
+          initial = withCallbacks (workerSymbols canonical) planned } in
     case runBuild (callback [] Nothing term) initial of {
       Left error -> Left error;
       Right ((,) entry out) -> let {
         needs symbol = S.member compareString symbol (workers out);
-        support = L.concat [constructorDefinitions needs, thunkAllocationDefinition,
+        clearDeclaration = if needs clearSlotsIntrinsic
+          then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
+        copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
+          then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
+        support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
           thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
       } in
         Right
@@ -143,32 +149,92 @@ module Bootstrap.LLVM.Codegen where {
     };
   environment :: Map XName CGBinding -> [] XName -> Build String;
   environment scope names =
-    if L.null names
-    then cgPure "null"
-    else do {
-           env <- call "@mlf_env_new" (args1 (number (L.length names)));
-           L.mapM_
-             (\entry ->
-                case entry of {
-                  (,) index name ->
-                    do {
-                      binding <- lookupName scope name;
-                      value <- bindingOperand binding;
-                      storeEnvironment env index value
-                    }
-                })
-             (L.zip (L.range 0 (L.length names - 1)) names);
+    if L.null names then cgPure "null" else do {
+      let { width = L.length names };
+      known <- gets forcedValues;
+      if width >= 16 && sameImmutableFrame scope known width 0 names then useIncomingFrame else do {
+           env <- call "@mlf_env_new" (args1 (number width));
+           storeCaptureNames scope env width names;
            cgPure env
-         };
+         }
+    };
+  storeCaptureNames :: Map XName CGBinding -> String -> Int -> [] XName -> Build ();
+  storeCaptureNames scope destination width names = do {
+    let {
+      scalar index name = do {
+        binding <- lookupName scope name;
+        value <- bindingOperand binding;
+        storeEnvironment destination index value
+      };
+      ordinary index fields = case fields of {
+        [] -> cgPure ();
+        (:) name rest -> do { scalar index name; ordinary (index + 1) rest }
+      }
+    };
+    enabled <- if width >= 8 then gets canSnapshot else cgPure False;
+    if L.not enabled then ordinary 0 names else do {
+      known <- gets forcedValues;
+      let {
+        raw name = case M.lookup O.compareName name scope of {
+          Just (CGFrameCapture value slot _) -> if M.notMember compareString value known then Just slot else Nothing;
+          _ -> Nothing
+        };
+        lengthFrom next fields = case fields of {
+          [] -> 0;
+          (:) name rest -> case raw name of {
+            Just slot -> if slot == next then 1 + lengthFrom (next + 1) rest else 0;
+            Nothing -> 0
+          }
+        };
+        plan index fields = case fields of {
+          [] -> cgPure ();
+          (:) name rest -> case raw name of {
+            Nothing -> do { scalar index name; plan (index + 1) rest };
+            Just first -> let { span = 1 + lengthFrom (first + 1) rest } in do {
+              selected <- if span >= 8 then reserveSnapshot first span else cgPure Nothing;
+              case selected of {
+                Nothing -> ordinary index (L.take span fields);
+                Just buffer -> do {
+                  modify (\st -> withWorkers (S.insert compareString clearSlotsIntrinsic
+                    (S.insert compareString captureCopySymbol (workers st))) st);
+                  to <- environmentSlot destination index;
+                  emit (captureCopy to buffer span);
+                  emit ("  call void " ++ clearSlotsIntrinsic ++ "(ptr align 8 " ++ buffer ++
+                    ", i8 0, i64 " ++ buffer ++ ".clear, i1 true)");
+                  emit ("  call void @mlf_gc_check(i64 1, ptr " ++ buffer ++ ".root)")
+                }
+              };
+              plan (index + span) (L.drop span fields)
+            }
+          }
+        }
+      };
+      plan 0 names
+    }
+  };
+  -- A matching entry is a separately rooted immutable frame. Match every
+  -- canonical pointer without reversing, permuting or retaining extra slots.
+  sameImmutableFrame scope known width index fields = case fields of {
+    [] -> True;
+    (:) name rest -> case M.lookup O.compareName name scope of {
+      Just (CGFrameCapture value slot count) -> count == width && index == slot &&
+        M.notMember compareString value known && sameImmutableFrame scope known width (index + 1) rest;
+      _ -> False
+    }
+  };
   readEnvironment :: [] XName -> Build (Map XName CGBinding);
-  readEnvironment names =
+  readEnvironment = readCallbackEnvironment False;
+  readCallbackEnvironment immutable names =
     do {
+      let { width = L.length names };
       entries <-
         L.mapM
           (\entry ->
              case entry of {
                (,) index name ->
-                 do {
+                 if immutable && width >= 16 then
+                   cgPure ((,) name (CGFrameCapture (frameRegister index) index width))
+                 else do {
                    value <- loadEnvironment "%env" index;
                    cgPure ((,) name (CGBinding value False))
                  }
@@ -337,7 +403,6 @@ module Bootstrap.LLVM.Codegen where {
   };
   closureChainDefinition :: (String -> Bool) -> [] String;
   closureChainDefinition needs = if needs "@mlf.closure.chain" then [
-    "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)",
     "define private ptr @mlf.closure.chain.next(ptr %env, ptr %arg) {",
     "entry:",
     "  %size = load i64, ptr %env, align 8",
@@ -378,16 +443,66 @@ module Bootstrap.LLVM.Codegen where {
     "  %partial = tail call ptr @mlf_closure(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
+  clearSlotsIntrinsic :: String;
+  clearSlotsIntrinsic = "@llvm.memset.p0.i64";
+  clearPrivateSlots :: Int -> Build ();
+  clearPrivateSlots count =
+    if count < 8 then L.mapM_ (\index -> storeEnvironment "%env" index "null") (L.range 0 (count - 1))
+    else do {
+      -- Slot zero follows the count word. Clear precisely the pointer array
+      -- after its last load, before any user code or allocation can run.
+      modify (\state -> withWorkers (S.insert compareString clearSlotsIntrinsic (workers state)) state);
+      first <- environmentSlot "%env" 0;
+      emit ("  call void " ++ clearSlotsIntrinsic ++ "(ptr align 8 " ++ first ++
+        ", i8 0, i64 " ++ showInt (count * 8) ++ ", i1 false)")
+    };
+  -- Discover forwarding at its actual code generation point. An unforwarded
+  -- private frame uses the ordinary compact allocation and eager root clear.
+  optionalFrameCallback captures body = do {
+    before <- get;
+    let { build = do {
+      name <- fresh "@mlf.code.";
+      definition name (args2 "ptr %env" "ptr %arg") (do {
+        scope <- readCallbackEnvironment True captures;
+        value <- evaluate scope body;
+        forwarded <- gets forwardedFrame;
+        if forwarded then modify (\state -> withWorkers (S.insert compareString (name ++ ".forwards.frame") (workers state)) state)
+        else do {
+          clearIncomingFrame (L.length captures);
+          modify (\state -> withWorkers (S.insert compareString clearSlotsIntrinsic (workers state)) state)
+        };
+        cgPure value
+      });
+      cgPure name
+    } };
+    case callbackKey before True captures Nothing body of {
+      Nothing -> build;
+      Just fields -> let { key = (:) "optional-frame" fields } in
+        case M.lookup (L.compareList compareString) key (callbacks before) of {
+          Just found -> cgPure found;
+          Nothing -> do {
+            found <- build;
+            modify (\current -> withCallbacks (M.insert (L.compareList compareString) key found (callbacks current)) current);
+            cgPure found
+          }
+        }
+    }
+  };
   callbackFreshWith finish private captures argument body =
     do {
       name <- fresh "@mlf.code.";
       definition name (args2 "ptr %env" "ptr %arg")
         (do {
-           scope <- readEnvironment captures;
-           if private
-           then L.mapM_ (\index -> storeEnvironment "%env" index "null")
-                  (L.range 0 (L.length captures - 1))
-           else cgPure ();
+           -- A single-entry callback can receive its one capture directly.
+           -- The runtime releases the thunk payload before entering its code.
+           scope <- case (,,) private captures argument of {
+             (,,) True [only] Nothing -> cgPure (M.insert O.compareName only (CGBinding "%env" False) M.empty);
+             _ -> do {
+               incoming <- readCallbackEnvironment (L.not private) captures;
+               if private then clearPrivateSlots (L.length captures) else cgPure ();
+               cgPure incoming
+             }
+           };
            let {
              local =
                case argument of {
@@ -585,6 +700,125 @@ module Bootstrap.LLVM.Codegen where {
       if A.demandComplete (A.entrySummary f) then "total" else "barrier", showInt (L.length slots)],
       L.map showInt slots, fields])
   };
+  -- Only boxed worker calls are eligible. These are private functions whose
+  -- only LLVM uses are direct calls. Producers and numeric kernels have
+  -- separate entry protocols and their own tail-call checks.
+  workerTailEdges :: Output -> (XName -> Int) -> XErased -> [] Int;
+  workerTailEdges state canonical expression = let {
+    visit term rest = case term of {
+      XELet _ _ body -> visit body rest;
+      XELetRec _ body -> visit body rest;
+      XECase _ alternatives -> L.foldr (\(XErasedAlternative _ body) more -> visit body more) rest alternatives;
+      _ -> case O.applications term of {
+        (,) (XEPrimitive PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
+        (,) (XEPrimitive PSeq) [_,next] -> visit next rest;
+        (,) (XEVar name) args -> case boxedTailTarget state name args of {
+          Just _ -> (:) (canonical name) rest; Nothing -> rest
+        };
+        _ -> rest
+      }
+    }
+  } in visit expression [];
+  -- Iterative DFS keeps the compiler stack bounded on large worker graphs.
+  -- Include every worker, including vertices without outgoing edges.
+  workerComponents :: IntMap ([] Int) -> IntMap ([] Int) -> IntMap Int;
+  workerComponents rows reversed = let {
+    edges table key = IM.findWithDefault [] key table;
+    finish seen order todo = case todo of {
+      [] -> order;
+      (:) (Right key) rest -> finish seen ((:) key order) rest;
+      (:) (Left key) rest -> if IS.member key seen then finish seen order rest
+        else finish (IS.insert key seen) order (L.foldr (\child more -> (:) (Left child) more)
+          ((:) (Right key) rest) (edges rows key))
+    };
+    mark representative components todo = case todo of {
+      [] -> components;
+      (:) key rest -> if IM.member key components then mark representative components rest
+        else let { updated = IM.insert key representative components } in seq updated
+          (mark representative updated (L.append (edges reversed key) rest))
+    };
+    assign components key = if IM.member key components then components else mark key components [key]
+  } in L.foldlStrict assign IM.empty (finish IS.empty [] (L.map Left (IM.keys rows)));
+  -- Equal-arity tail calls already carry musttail. Keep both ends at equal
+  -- physical widths even when only one belongs to a mixed-arity cycle.
+  workerTailPadding :: Output -> Map XName XName -> IntMap Int;
+  workerTailPadding state aliases = let {
+    functionsHere = functions state;
+    canonical name = O.nameId (M.findWithDefault O.compareName name name aliases);
+    logical f = L.length (A.captures f) + L.length (A.parameters f);
+    widths = M.foldlWithKeyStrict (\m name f -> IM.insert (canonical name) (logical f) m) IM.empty functionsHere;
+    add m name f = let { key = canonical name } in IM.insertWith L.append key
+      (workerTailEdges state canonical (A.functionBody f)) m;
+    edges = M.foldlWithKeyStrict add IM.empty functionsHere;
+    point m from to = IM.insertWith L.append from [to] m;
+    transpose = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> point rest to from) m targets)
+      IM.empty edges;
+    cycles = workerComponents edges transpose;
+    joined = joinWorkerEdges widths cycles (IM.toList edges) IM.empty;
+    raised = workerComponentWidths widths joined
+  } in publishWorkerWidths aliases widths raised (M.toList functionsHere) IM.empty;
+  -- Carry the finished SCC and width tables through the traversal. Looking
+  -- up a vertex must take only a lookup in each table.
+  joinWorkerEdges :: IntMap Int -> IntMap Int -> [] ((,) Int ([] Int)) ->
+    IntMap ([] Int) -> IntMap ([] Int);
+  joinWorkerEdges widths cycles rows joined = case rows of {
+    [] -> joined;
+    (:) ((,) from targets) rest -> let {
+      width = IM.findWithDefault 0 from widths;
+      component = IM.findWithDefault from from cycles;
+      add edges to = if from == to then edges else
+        if width == IM.findWithDefault 0 to widths ||
+           component == IM.findWithDefault to to cycles
+        then IM.insertWith L.append to [from] (IM.insertWith L.append from [to] edges)
+        else edges;
+      next = L.foldlStrict add joined targets
+    } in seq next (joinWorkerEdges widths cycles rest next)
+  };
+  -- Eligible edges are undirected. Visit each connected component once,
+  -- remembering only widths that exceed a member's own canonical width.
+  workerComponentWidths :: IntMap Int -> IntMap ([] Int) -> IntMap Int;
+  workerComponentWidths widths edges = let {
+    gather pending seen members largest = case pending of {
+      [] -> (,,) seen members largest;
+      (:) key rest -> if IS.member key seen then gather rest seen members largest
+        else let {
+          width = IM.findWithDefault 0 key widths;
+          next = IS.insert key seen;
+          size = L.max largest width
+        } in seq next (seq size (gather (L.append (IM.findWithDefault [] key edges) rest)
+          next ((:) ((,) key width) members) size))
+    };
+    components pending seen raised = case pending of {
+      [] -> raised;
+      (:) key rest -> if IS.member key seen then components rest seen raised else
+        case gather [key] seen [] 0 of {
+          (,,) next members largest -> let {
+            record result ((,) member width) = if width == largest then result
+              else IM.insert member largest result;
+            result = L.foldlStrict record raised members
+          } in seq result (components rest next result)
+        }
+    }
+  } in components (IM.keys edges) IS.empty IM.empty;
+  publishWorkerWidths :: Map XName XName -> IntMap Int -> IntMap Int ->
+    [] ((,) XName A.WorkerFunction) -> IntMap Int -> IntMap Int;
+  publishWorkerWidths aliases widths raised pending sizes = case pending of {
+    [] -> sizes;
+    (:) ((,) name f) rest -> let {
+      key = O.nameId (M.findWithDefault O.compareName name name aliases);
+      logical = L.length (A.captures f) + L.length (A.parameters f);
+      desired = IM.findWithDefault (IM.findWithDefault logical key widths) key raised;
+      next = if desired == logical then sizes else IM.insert (O.nameId name) (desired - logical) sizes
+    } in seq next (publishWorkerWidths aliases widths raised rest next)
+  };
+  padWorker :: Output -> XName -> [] String -> [] String;
+  padWorker state name values = let { extra = workerPadding state (O.nameId name) } in
+    if extra == 0 then values else L.append values (L.replicate extra "ptr null");
+  liveWorkerSlot :: Map XName CGBinding -> Bool;
+  liveWorkerSlot scope = M.foldr (\binding found -> case binding of {
+    CGSlot _ _ -> True; _ -> found
+  }) False scope;
+
   emitWorkerAt :: String -> XName -> A.WorkerFunction -> Build String;
   emitWorkerAt symbol name f =
     do {
@@ -615,8 +849,11 @@ module Bootstrap.LLVM.Codegen where {
              let { keepWorker = wrapsCapturedFunction state names (A.functionBody f) ||
                      (largeWorkerModule state &&
                        hasBranchTailTransfer state name (L.length names) (A.functionBody f)) };
-             definitionBodyWithPolicy keepWorker "ptr" symbol (L.map pointer registers)
-               (finishWorker (L.length names) scope (A.functionBody f));
+             let { logical = L.length names; extra = workerPadding state (O.nameId name);
+               formals = if extra == 0 then L.map pointer registers else L.append (L.map pointer registers)
+                 (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1))) };
+             definitionBodyWithPolicy keepWorker "ptr" symbol formals
+               (finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f));
              modify (withInlinePrimitives inline)
            };
       cgPure symbol
@@ -635,10 +872,18 @@ module Bootstrap.LLVM.Codegen where {
     _ -> False
   };
   finishWorker :: Int -> Map XName CGBinding -> XErased -> Build ();
-  finishWorker arity scope expression = do {
+  finishWorker arity = finishWorkerSized ((,) arity arity);
+  finishOrdinary :: Int -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinary arity = finishOrdinarySized ((,) arity arity);
+  finishOrdinaryWithDemands :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryWithDemands arity = finishOrdinaryWithDemandsSized ((,) arity arity);
+  finishOrdinaryBody :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryBody arity = finishOrdinaryBodySized ((,) arity arity);
+  finishWorkerSized :: (,) Int Int -> Map XName CGBinding -> XErased -> Build ();
+  finishWorkerSized arity scope expression = do {
     state <- get;
     case integerReduction state scope expression of {
-      Nothing -> finishOrdinary arity scope expression;
+      Nothing -> finishOrdinarySized arity scope expression;
       Just ((,,,) template start step count) -> do {
         value <- emitIntegerReduction scope template start step count;
         emit ("  ret ptr " ++ value)
@@ -746,7 +991,7 @@ module Bootstrap.LLVM.Codegen where {
   hasBranchTailTransfer :: Output -> XName -> Int -> XErased -> Bool;
   hasBranchTailTransfer state owner arity expression = let {
     tailCall term = case O.applications term of {
-      (,) (XEVar name) args -> L.not (O.eqName owner name) && L.isJust (ordinaryTailTarget state arity name args);
+      (,) (XEVar name) args -> L.not (O.eqName owner name) && L.isJust (ordinaryTailTarget state (arity + workerPadding state (O.nameId owner)) name args);
       _ -> False
     }
   } in case expression of {
@@ -757,35 +1002,42 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
   ordinaryTailTarget :: Output -> Int -> XName -> [] XErased -> Maybe A.WorkerFunction;
-  ordinaryTailTarget state arity name args = case M.lookup O.compareName name (functions state) of {
-    Just f -> if L.length args == L.length (A.parameters f) && L.length (A.captures f) + L.length args == arity &&
+  ordinaryTailTarget state arity name args = case boxedTailTarget state name args of {
+    Just f -> if L.length (A.captures f) + L.length args + workerPadding state (O.nameId name) == arity
+      then Just f else Nothing;
+    Nothing -> Nothing
+  };
+  boxedTailTarget :: Output -> XName -> [] XErased -> Maybe A.WorkerFunction;
+  boxedTailTarget state name args = case M.lookup O.compareName name (functions state) of {
+    Just f -> if L.length args == L.length (A.parameters f) &&
       L.not (S.member O.compareName name (numericKernels state)) && L.not (M.member O.compareName name (producerPlans state))
       then Just f else Nothing;
     Nothing -> Nothing
   };
   -- Ordinary boxed workers also need a real tail transfer at O0. Values and
   -- capture environments are heap objects; CGSlot operands load their values,
-  -- never addresses in the caller's frame. Only equal all-pointer ABIs qualify.
+  -- never addresses in the caller's frame. An extra-arity transfer also
+  -- declines while the lexical scope still owns a local stack slot.
   -- Keep specialized entry selection, operand demand order and outlining rules.
-  finishOrdinary :: Int -> Map XName CGBinding -> XErased -> Build ();
-  finishOrdinary arity = finishOrdinaryWithDemands arity Nothing;
-  finishOrdinaryWithDemands arity demands scope expression = do {
+  finishOrdinarySized :: (,) Int Int -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinarySized arity = finishOrdinaryWithDemandsSized arity Nothing;
+  finishOrdinaryWithDemandsSized arity demands scope expression = do {
     prior <- gets emittedCount;
     if O.remainingSize 128 expression < 0 && prior >= 4097 then do {
       value <- evaluate scope expression;
       emit ("  ret ptr " ++ value)
-    } else finishOrdinaryBody arity demands scope expression
+    } else finishOrdinaryBodySized arity demands scope expression
   };
   finishOrdinaryValue :: Map XName CGBinding -> XErased -> Build ();
   finishOrdinaryValue scope expression = do {
     value <- evaluateBody scope expression;
     emit ("  ret ptr " ++ value)
   };
-  finishOrdinaryBody :: Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
-  finishOrdinaryBody arity demands scope expression = case expression of {
+  finishOrdinaryBodySized :: (,) Int Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
+  finishOrdinaryBodySized arity demands scope expression = case expression of {
     XELet n rhs body -> do {
       fs <- gets functions;
-      if M.member O.compareName n fs then finishOrdinary arity scope body else do {
+      if M.member O.compareName n fs then finishOrdinarySized arity scope body else do {
         plans <- gets producerPlans;
         case recipePlan n plans of {
           Just info -> do {
@@ -793,14 +1045,14 @@ module Bootstrap.LLVM.Codegen where {
             emit ("  ret ptr " ++ value)
           };
           Nothing -> do {
-            emitDemandedLet demands fs scope n rhs body (finishOrdinaryWithDemands arity)
+            emitDemandedLet demands fs scope n rhs body (finishOrdinaryWithDemandsSized arity)
           }
         }
       }
     };
     XELetRec bindings body -> do {
       recursive <- recursiveBindings scope bindings body;
-      finishOrdinary arity recursive body
+      finishOrdinarySized arity recursive body
     };
     XECase scrutinee alternatives -> do {
       -- Preserve admitted result-worker unboxing. Its existing result join is
@@ -818,29 +1070,30 @@ module Bootstrap.LLVM.Codegen where {
         _ -> False
       } };
       if specialized then finishOrdinaryValue scope expression
-      else finishCase (finishOrdinary arity) scope scrutinee alternatives
+      else finishCase (finishOrdinarySized arity) scope scrutinee alternatives
     };
     _ -> case O.applications expression of {
       (,) (XEPrimitive PIfThenElse) [condition,yes,no] ->
         case integerCases condition yes no of {
-          Just ((,,) name arms fallback) -> finishIntegerCases (finishOrdinary arity) scope name arms fallback;
+          Just ((,,) name arms fallback) -> finishIntegerCases (finishOrdinarySized arity) scope name arms fallback;
           Nothing -> do {
             value <- evaluate scope condition;
             test <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate 6);
-            finishChoice test (finishOrdinary arity scope yes) (finishOrdinary arity scope no)
+            finishChoice test (finishOrdinarySized arity scope yes) (finishOrdinarySized arity scope no)
           }
         };
       (,) (XEPrimitive PSeq) [first,next] -> do {
         evaluate scope first;
-        finishOrdinary arity scope next
+        finishOrdinarySized arity scope next
       };
       (,) (XEVar name) args -> do {
         state <- get;
-        case ordinaryTailTarget state arity name args of {
-          Just f -> do {
+        case ordinaryTailTarget state (L.snd arity) name args of {
+          Just f -> if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope
+            then finishOrdinaryValue scope expression else do {
             symbol <- worker name f;
             prepared <- workerArguments scope f args;
-            value <- mustTailPointer symbol (L.map pointer (L.append (L.fst prepared) (L.snd prepared)));
+            value <- mustTailPointer symbol (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))));
             emit ("  ret ptr " ++ value)
           };
           Nothing -> finishOrdinaryValue scope expression
@@ -990,7 +1243,8 @@ module Bootstrap.LLVM.Codegen where {
           symbol <- worker name f;
           preparedArguments <- workerArguments scope f args;
           let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
-          value <- call symbol (L.map pointer (L.append captured values));
+          state <- get;
+          value <- call symbol (padWorker state name (L.map pointer (L.append captured values)));
           case boxedResultRange (A.functionBody f) of {
             Nothing -> cgPure ();
             Just bounds -> recordRange value bounds
@@ -1175,23 +1429,38 @@ module Bootstrap.LLVM.Codegen where {
         (L.zip (L.range 0 (L.length all - 1)) all);
       call "@mlf_native_io" (args2 (pointer entry) (pointer env))
     };
-  suspended :: Map XName CGBinding -> XErased -> Build String;
-  -- An application cell already suspends and memoizes its evaluation. For
-  -- an unknown local function applied to a variable, both operands can be
-  -- captured without demand; an extra thunk and callback add no laziness.
-  -- Known workers retain their direct-call and specialization path.
-  suspended scope expression =
-    case expression of {
-      XEApp (XEVar function) (XEVar argument) -> do {
-        fs <- gets functions;
-        if M.notMember O.compareName function fs then do {
-          f <- thunk scope (XEVar function);
-          a <- thunk scope (XEVar argument);
-          call "@mlf_application" (args2 (pointer f) (pointer a))
-        } else suspendedGeneral scope expression
+  -- Build memoizing application cells only from operands whose handles can
+  -- be obtained without forcing a user computation. Saturated workers and
+  -- primitives keep their ordinary specialized entry points.
+  cellOperands scope expression = case O.applications expression of {
+    (,) head args -> let {
+      inert term = case term of {
+        XEVar _ -> True; XEInt _ -> True; XEBool _ -> True; XEString _ -> True;
+        XEPrimitive p -> P.primitiveArity p > 0; _ -> False
       };
-      _ -> suspendedGeneral scope expression
-    };
+      next f arg = do { a <- thunk scope arg; call "@mlf_application" (args2 (pointer f) (pointer a)) };
+      prepare available = let {
+        suffix = L.takeWhile inert (L.reverse (L.drop (L.length args - available) args));
+        taken = L.length suffix;
+        prefix = L.foldl XEApp head (L.take (L.length args - taken) args)
+      } in if taken == 0 then cgPure Nothing else do {
+        f <- thunk scope prefix; value <- L.foldM next f (L.reverse suffix); cgPure (Just value)
+      };
+      offer arity = let { n = L.length args } in
+        if arity == n then cgPure Nothing else prepare (if n < arity then n else n - arity)
+    } in if L.null args || L.not (L.null (L.drop 256 args)) then cgPure Nothing else case head of {
+      XEVar n -> do { fs <- gets functions; case M.lookup O.compareName n fs of {
+        Nothing -> prepare (L.length args); Just f -> offer (L.length (A.parameters f))
+      } };
+      XEPrimitive p -> offer (P.primitiveArity p);
+      _ -> cgPure Nothing
+    }
+  };
+  suspended :: Map XName CGBinding -> XErased -> Build String;
+  suspended scope expression = do {
+    planned <- cellOperands scope expression;
+    case planned of { Nothing -> suspendedGeneral scope expression; Just cell -> cgPure cell }
+  };
   suspendedGeneral :: Map XName CGBinding -> XErased -> Build String;
   suspendedGeneral scope expression =
     do {
@@ -1199,13 +1468,27 @@ module Bootstrap.LLVM.Codegen where {
       let {
         captures = S.toList (A.needed fs expression)
       };
-      code <- callbackWithClear True captures Nothing expression;
-      if L.null captures
-      then do {
-             env <- environment scope captures;
-             call "@mlf_thunk" (args2 (pointer code) (pointer env))
-           }
-      else let {
+      let { width = L.length captures };
+      known <- gets forcedValues;
+      if width >= 16 && sameImmutableFrame scope known width 0 captures then do {
+        code <- callback captures Nothing expression;
+        env <- useIncomingFrame;
+        call "@mlf_thunk" (args2 (pointer code) (pointer env))
+      } else do {
+      code <- if width >= 16 then optionalFrameCallback captures expression
+        else callbackWithClear True captures Nothing expression;
+      needsFrame <- if width < 16 then cgPure False else gets (\state -> S.member compareString (code ++ ".forwards.frame") (workers state));
+      if needsFrame then do {
+        env <- environment scope captures;
+        call "@mlf_thunk" (args2 (pointer code) (pointer env))
+      } else case captures of {
+        [] -> call "@mlf_thunk" (args2 (pointer code) (pointer "null"));
+        [only] -> do {
+          binding <- lookupName scope only;
+          value <- bindingOperand binding;
+          call "@mlf_thunk" (args2 (pointer code) (pointer value))
+        };
+        _ -> let {
         width = L.length captures;
         local name = case M.lookup O.compareName name scope of {
           Just (CGSlot _ _) -> Nothing;
@@ -1223,14 +1506,11 @@ module Bootstrap.LLVM.Codegen where {
           value <- call (if width <= 28 then "@mlf.allocate.thunk" else "@mlf_thunk_new")
             (args2 (pointer code) (number width));
           env <- loadAt "ptr" value 16;
-          L.mapM_ (\((,) index name) -> do {
-            binding <- lookupName scope name;
-            captured <- bindingOperand binding;
-            storeEnvironment env index captured
-          }) (L.zip (L.range 0 (width - 1)) captures);
+          storeCaptureNames scope env width captures;
           cgPure value
         }
       }
+      } }
     };
   -- Computing these operations cannot fail on checked, already evaluated
   -- operands. In particular, neither indexing nor division is admitted here.
@@ -2695,7 +2975,14 @@ module Bootstrap.LLVM.Codegen where {
     else call ("@mlf_prim" ++ showInt (L.length values))
       ((:) (number (P.primitiveCode p)) (L.map pointer values));
   genericApplication :: Map XName CGBinding -> XErased -> Build String;
-  genericApplication scope expression =
+  genericApplication scope expression = do {
+    planned <- cellOperands scope expression;
+    case planned of {
+      Just cell -> call "@mlf_force" (args1 (pointer cell));
+      Nothing -> genericOperands scope expression
+    }
+  };
+  genericOperands scope expression =
     case expression of {
       XEApp f a ->
         do {
@@ -2713,7 +3000,7 @@ module Bootstrap.LLVM.Codegen where {
   -- calling, clear captures through its callback, then force and memoize its
   -- result. Runtime fallback preserves null/cycle errors and longer spines.
   -- Share the immediate and heap dispatch for ordinary forcing sites.
-  -- Boxed worker arguments inline their ready-value and forwarding checks.
+  -- Boxed worker arguments inline the ready-value test and share deferred forcing.
   forceDefinition :: [] String;
   forceDefinition = L.concat
     [["define private ptr @mlf.force(ptr %value) noinline {",
@@ -2748,10 +3035,14 @@ module Bootstrap.LLVM.Codegen where {
      forceEnterOrFallback,
      ["define private ptr @mlf.force.worker(ptr %value) alwaysinline {"],
      forceReadyBlocks,
-     forceForwardingBlocks,
-     ["done:",
-      "  ret ptr %value"],
-     forceEnterOrFallback,
+     ["  %deferred.result = tail call ptr @mlf.force.deferred(ptr %value, i32 %tag)",
+      "  ret ptr %deferred.result",
+      "done:",
+      "  ret ptr %value",
+      "slow:",
+      "  %result = tail call ptr @mlf_force(ptr %value)",
+      "  ret ptr %result",
+      "}"],
      ["define private ptr @mlf.force.enter(ptr %value) noinline {",
       "entry:",
       "  %code.slot = getelementptr i8, ptr %value, i64 8",

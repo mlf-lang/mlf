@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
-# Version and both executable hashes are reviewed in source control. The default
-# remains the historical bootstrap anchor; smoke may select a compatible pin.
-# shellcheck source=.github/seed.env
-source "${2:-$root/.github/seed.env}"
+# Historical comparisons select an explicit archive and executable pin.
+# shellcheck disable=SC1090
+source "${2:?explicit seed pin file required}"
 destination=${1:?seed destination required}
 # Existing bootstrap callers retain their historical macOS archive by default.
 platform=${MLF_SEED_PLATFORM:-macos-arm64}
@@ -18,6 +17,13 @@ archive="mlf-$MLF_SEED_VERSION-$platform.tar.gz"
 case "${MLF_SEED_TRANSPORT:-release}" in
   release)
     gh release download "v$MLF_SEED_VERSION" --repo mlf-lang/mlf --pattern "$archive" --pattern SHA256SUMS --dir "$destination"
+    ;;
+  repository-benchmark)
+    baseline="$root/benchmarks/baselines/v$MLF_SEED_VERSION"
+    : "${MLF_SEED_ARCHIVE_SHA256:?benchmark transport requires an archive pin}"
+    : "${MLF_SEED_SOURCE_COMMIT:?benchmark transport requires a source pin}"
+    cp "$baseline/$archive" "$baseline/SHA256SUMS" "$destination/"
+    (cd "$destination" && printf '%s  %s\n' "${MLF_SEED_SUMS_SHA256:?benchmark checksum list pin required}" SHA256SUMS | shasum -a 256 -c -)
     ;;
   github-actions-artifact)
     # Temporary, explicitly pinned transport for the original release bytes.

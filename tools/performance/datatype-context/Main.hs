@@ -7,7 +7,7 @@ import Control.Monad (forM_, unless, foldM)
 import Data.IORef
 import System.Mem.StableName (makeStableName)
 import qualified Bootstrap.CrateQuery as Q
-import qualified FrozenCrateQuery as F
+import qualified NamedQueryModel as F
 import qualified Bootstrap.SourceInference as S
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Map as M
@@ -70,8 +70,8 @@ main = do
       let (_,before)=Q.reuseDatatypeContext pool empty previous
           (actual,after)=Q.reuseDatatypeContext pool before current
           (again,_)=Q.reuseDatatypeContext pool after current
-      check "exact old bytes after every ordered context transition" (actual==reference)
-      check "repeat exact old bytes" (again==reference)
+      check "model bytes after every ordered context transition" (actual==reference)
+      check "repeat model bytes" (again==reference)
       shared<-sameObject actual again
       check "complete repeated context object is shared" shared
     _<-foldM (\cache (current,reference)->do

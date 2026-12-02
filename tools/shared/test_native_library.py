@@ -53,8 +53,7 @@ HOST_FIXTURES = {
     'checked-boundary-controls': 'NativeBoundaryTests',
     'checked-builtin-materialization': 'MaterializeImportsTests',
     'partial-checked-materialization': 'PartialMaterializeImportsTests',
-    'header-validation-historical': 'HeaderValidationHistorical',
-    'header-validation-current': 'HeaderValidationCurrent',
+    'header-validation': 'HeaderValidationCurrent',
     'split-builtin-selection-controls': 'SplitBuiltinControls',
 }
 FRONTEND_CASE = 'installed-frontend-controls'
@@ -110,7 +109,7 @@ def main():
         return wants(f'{label}-O{opt}:{oracle}')
 
     native_selected = selection is None or selection in NATIVE_CASES
-    headers_selected = selection is None or selection in ('header-validation-historical', 'header-validation-current')
+    headers_selected = selection is None or selection == 'header-validation'
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-receipt', type=Path, required=True)
@@ -230,7 +229,7 @@ def main():
             record['header_preparation'] = header_evidence
             save()
             artifacts.update({str(p): sha(p) for p in header_dir.iterdir() if p.is_file()})
-            for module in ['HistoricalHeaderNames', 'HeaderNamingOracle']:
+            for module in ['HeaderNamingOracle']:
                 obj, hi = [header_dir / (module + suffix) for suffix in ['.o', '.hi']]
                 runner.run('compile-' + module, [ghc, '-c', *flags, *EXHAUSTIVENESS_FLAGS,
                            '-i', '-i' + str(producer_dir / 'objects'), '-i' + str(header_dir),
@@ -245,7 +244,7 @@ def main():
                                             'PartialMaterializeImportsTests',
                                             'SplitBuiltinControls']}
             fixture_sources.update({name: header_dir / (name + '.hs')
-                                    for name in ['HeaderValidationHistorical', 'HeaderValidationCurrent']})
+                                    for name in ['HeaderValidationCurrent']})
             if args.frontend_source_root is not None:
                 fixture_sources['NativeFrontendControls'] = FRONTEND_FIXTURE
         elif native_selected:
@@ -311,22 +310,17 @@ def main():
                        expected=b'PASS partial checked composition, unused prefix pruning, binder identity, nominal weakening and independent checker oracle\n',
                        timeout=120)
             passed('partial-checked-materialization')
-        for lane, fixture in [('historical', 'HeaderValidationHistorical'),
-                              ('current', 'HeaderValidationCurrent')]:
-            label = 'header-validation-' + lane
-            if not wants(label):
-                continue
-            runner.run(label, [executables[fixture]],
+        if wants('header-validation'):
+            runner.run('header-validation', [executables['HeaderValidationCurrent']],
                        expected=b'PASS header duplicate errors, entity identity, Unicode naming and forged primitive rejection\n',
                        timeout=120)
-            record.setdefault('header_lanes_passed', []).append(lane)
-            passed(label)
+            passed('header-validation')
         if headers_selected:
             record['header_qualification'] = {
                 'complete': selection is None,
-                'lanes': list(record['header_lanes_passed']),
+                'lanes': ['current'] if 'header-validation' in record['framework_cases_passed'] else [],
                 'preparation_sha256': artifacts[str(header_dir / 'preparation.json')],
-                'scope': 'historical formatter component and current production naming; all original non-naming assertions',
+                'scope': 'independent current naming model and all original non-naming assertions',
             }
             save()
         if wants('split-builtin-selection-controls'):

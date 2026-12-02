@@ -74,11 +74,10 @@ back into the historical label.
 The C4 transaction boundary now checks independent Patricia invariants instead
 of the nine historical BST representation probes. All remaining transaction,
 public trace, demand, first-error, rollback and private-export cases remain.
-The validation-reuse suite compiles the independent fixed `V1FrozenSession`
-reference beside the current `V1SessionUnderTest`. It retains the 20 authored
-programs, raw solver and skeleton-demand probes, three raw rejections, four
-partial-value orders, and three private-export rejections. Its reference is no
-longer reconstructed from the candidate source.
+The validation suite compares the functional compiler and constraint model with
+the session entries. It retains the 20 authored programs, raw solver and
+skeleton-demand probes, three malformed graphs, four partial-value orders and
+three private-export rejections.
 
 The P3 gate exposed an Int64 boundary bug: composing an encoding with a large
 positive seed can differ from the original recurrence because multiplication
@@ -135,18 +134,10 @@ expectations. Each receipt records the maintained runner/control bytes used in
 that run; no historical Python function extraction or current-source hash
 allowlist is involved.
 
-The independent reader/schema fixtures live in `oracles/file-format`. They were
-extracted once from `8c4556416023ac727e3fb2294070358a3dae8d9e`; normal runs load
-them directly and work without Git history. The typed reader has one explicit
-`primitive_max` parameter: own artifacts and linked terms keep the original
-0..131 domain, while dependency declarations use 0..136. The dependency entry
-point also checks the exact Prelude identities of codes 132..136, their reverse
-name-to-code association and per-container uniqueness. Unknown codes, changed
-owners/names, malformed structures and noncanonical/trailing bytes remain
-errors. There is no intermediate 133-source adapter or inverse text proof.
-Fixture hashes protect only these fixed independent reference inputs. The
-origin and the small interface change are documented in
-[`oracles/file-format/README.md`](oracles/file-format/README.md).
+The independent Python reader, typed schema and wire-format checks live in
+`tools/shared`. Their input digests are recorded for each run. The closed/open
+comparison limits the fixture's own primitives to 0–131 and checks the exact
+additional Prelude identities 132–137 in dependencies.
 
 ## Performance
 
@@ -178,9 +169,12 @@ demand and failed-write behavior.
 
 Run `run_design_controls.py --reference-producer PRODUCER --reference-source SOURCE
 --output FRESH_DIRECTORY` before the ordinary installation build. It checks all
-shared modules, O0/O2, the narrower-host fallback, 150 frozen planner cases and
+shared modules, O0/O2, the narrower-host fallback, 150 planner state and diagnostic cases and
 529 identity-inventory cases, plus signed rank/select and demand probes.
-The planner reference and the identity visitor live in `design-controls`.
+The planner checks derive the complete slot and transition tables, node sets
+and update count from two successive uses in the shared frame fixture.
+They check invalid inputs against their first diagnostic. The shared
+`MLF.Tests.ClassDemand` suite also exercises the general solver.
 The visitor collects identifiers in `Data.Set Int64` and compares their
 signed enumeration and exception behavior to the compiler's inventory.
 The runner rejects a stale canonical builtin source identity before compiling;

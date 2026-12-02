@@ -1,4 +1,4 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE CPP, OverloadedStrings #-}
 module Main where
 
 import Prelude
@@ -14,27 +14,14 @@ import qualified Bootstrap.Runtime as R
 import qualified Bootstrap.Compiler as Compiler
 import qualified MLF.Host.Base as B
 import qualified CandidateOptimize as C
+#ifdef AUTHORED_IO_REFERENCE
 import qualified LegacyOptimize as L
+#endif
+import BatchExpectations
 import qualified IOFixture as IOFixture
 
 ensure :: String -> Bool -> IO ()
 ensure label result = unless result (fail label)
-n :: B.Int -> T.XName
-n i = T.XName i "same-hint"
-v :: B.Int -> T.XErased
-v = T.XEVar . n
-app :: T.XErased -> [T.XErased] -> T.XErased
-app = foldl T.XEApp
-pair :: T.XErased -> T.XErased -> T.XErased
-pair a b = app (T.XEConstructor "(,)") [a,b]
-p :: T.Primitive -> [T.XErased] -> T.XErased
-p = app . T.XEPrimitive
-ret :: T.XErased -> T.XErased
-ret a = p T.PIOReturn [a]
-bind :: T.XErased -> B.Int -> T.XErased -> T.XErased
-bind action binder body = p T.PIOBind [action,T.XEAbs (n binder) body]
-ident :: B.Int -> T.XErased
-ident i = T.XEAbs (n i) (v i)
 nameId :: T.XName -> B.Int
 nameId (T.XName i _) = i
 patternNames :: T.XPattern -> [T.XName]
@@ -80,24 +67,35 @@ auditTree tree = do
   C.UseRec ds b -> map snd ds ++ [b]
   C.UseCase a bs -> a : map snd bs
 
-checkTerm :: String -> T.XErased -> IO ()
-checkTerm = checkTermParts True True
+startSeed :: T.XErased -> B.Int
+startSeed term = 1000 + maximum (0 : map fst (names term))
 
-checkTermParts :: Bool -> Bool -> String -> T.XErased -> IO ()
-checkTermParts checkExact checkCounts label term = do
- let seed = L.maxIdentity term + 1000
-     (legacy,legacySeed) = L.runFresh (L.passRaw term) seed
+-- These inputs include the frontend's current Prelude and generated bindings.
+-- Compare exactly on that input even when translation or binder IDs change.
+authoredStages :: T.XErased -> B.Int -> Stages
+#ifdef AUTHORED_IO_REFERENCE
+authoredStages term seed =
+ let (tree,next) = L.runFresh (L.passRaw term) seed
+ in Stages (L.useTerm tree,next) (L.runFresh (L.optimizeWork term) seed) (L.optimize term)
+#else
+authoredStages _ _ = errorWithoutStackTrace "authored IO exact check needs the reference optimizer"
+#endif
+
+checkTerm :: String -> T.XErased -> (B.Int -> Stages) -> IO ()
+checkTerm = checkTermParts True True
+checkTermParts :: Bool -> Bool -> String -> T.XErased -> (B.Int -> Stages) -> IO ()
+checkTermParts checkExact checkCounts label term expected = do
+ let seed = startSeed term
      (owned,ownedSeed) = C.runFresh (C.passOwnedRaw term) seed
-     (public,publicSeed) = C.runFresh (C.passRaw term) seed
- when checkExact $ do
-  ensure (label ++ ": pass exact tree/hints/seed") (exact (L.useTerm legacy) (C.useTerm owned) && legacySeed == ownedSeed)
-  ensure (label ++ ": public legacy pass unchanged") (exact (L.useTerm legacy) (C.useTerm public) && legacySeed == publicSeed)
  when checkCounts (auditTree owned)
  when checkExact $ do
-  let (legacyWork,lseed) = L.runFresh (L.optimizeWork term) seed
-      (ownedWork,cseed) = C.runFresh (C.optimizeOwnedWork term) seed
-  ensure (label ++ ": optimizeWork exact tree/hints/seed") (exact legacyWork ownedWork && lseed == cseed)
-  ensure (label ++ ": optimize exact tree/hints") (exact (L.optimize term) (C.optimizeOwned term))
+  let Stages (passTree,passSeed) (workTree,workSeed) finalTree = expected seed
+      (public,publicSeed) = C.runFresh (C.passRaw term) seed
+      (work,next) = C.runFresh (C.optimizeOwnedWork term) seed
+  ensure (label ++ ": owned pass tree/hints/seed") (exact passTree (C.useTerm owned) && passSeed == ownedSeed)
+  ensure (label ++ ": public pass tree/hints/seed") (exact passTree (C.useTerm public) && passSeed == publicSeed)
+  ensure (label ++ ": optimizeWork tree/hints/seed") (exact workTree work && workSeed == next)
+  ensure (label ++ ": optimize tree/hints") (exact finalTree (C.optimizeOwned term))
 
 -- All generated binders are globally distinct. Leaves deliberately reuse one
 -- spelling with several identities; structural equality cannot hide capture.
@@ -199,21 +197,52 @@ iterationChecks = do
  result <- integer (C.optimizeChecked lazy)
  ensure "iteration retains undemanded branch laziness" (result == 42)
 
-checkPending :: B.Int -> T.XErased -> IO ()
-checkPending expected term = do
+-- List the argument spines of the target's unshadowed occurrences in the
+-- materialized term. A common call needs the same ordered outer variables at
+-- every occurrence, including the exact arity. No optimizer use index enters
+-- this calculation.
+callArguments :: B.Int -> T.XErased -> [[T.XErased]]
+callArguments target = visit where
+ visit term = case term of
+  T.XEApp _ _ -> spine [] term
+  T.XEVar a | nameId a == target -> [[]]
+  T.XEAbs a b -> scoped [a] b
+  T.XELet a x b -> visit x ++ scoped [a] b
+  T.XELetRec ds b -> concatMap (scoped (map fst ds)) (b:map snd ds)
+  T.XECase x bs -> visit x ++ concat [scoped (patternNames pat) b | T.XErasedAlternative pat b <- bs]
+  _ -> []
+ scoped bound body | target `elem` map nameId bound = []
+                   | otherwise = visit body
+ spine args (T.XEApp f x) = spine (x:args) f
+ spine args (T.XEVar a) | nameId a == target = [args]
+ spine args headTerm = visit headTerm ++ concatMap visit args
+
+differentCalls :: T.XErased -> T.XName -> Int -> Bool
+differentCalls term target arity =
+ let outer = freeIds term
+     argument (T.XEVar a) | nameId a /= nameId target && nameId a `elem` outer = Just (nameId a)
+     argument _ = Nothing
+     arguments xs | length xs == arity = mapM argument xs
+                  | otherwise = Nothing
+ in case map arguments (callArguments (nameId target) term) of
+     [] -> False
+     Just first:rest -> any (/= Just first) rest
+     Nothing:_ -> True
+
+checkPending :: B.Int -> T.XErased -> (B.Int -> Stages) -> IO ()
+checkPending expected term stages = do
  let seed = 50000
      (pending,after) = C.runFresh (C.passPendingRaw term) seed
-     (legacy,legacyAfter) = L.runFresh (L.passRaw term) seed
+     Stages (wanted,wantedAfter) _ _ = stages seed
      materialized = C.materializePending pending
      C.PendingBody _ replacements _ _ = pending
  ensure "long contiguous chain must accumulate delayed replacements" (M.size replacements == expected)
- ensure "pending materialization exact tree/hints/seed" (exact (C.useTerm materialized) (L.useTerm legacy) && after == legacyAfter)
+ ensure "pending materialization exact tree/hints/seed" (exact (C.useTerm materialized) wanted && after == wantedAfter)
  ensure "effective pending counts independently recomputed" (mapCounts (C.pendingCounts pending) == counts (C.useTerm materialized))
  auditTree materialized
  forM_ (S.toList (C.pendingCalls pending)) $ \target ->
-  forM_ [1..4] $ \arity -> case L.commonCalls target arity (L.useCounts legacy) legacy of
-   L.DifferentCalls -> pure ()
-   _ -> fail "effective pending witness did not imply legacy DifferentCalls"
+  forM_ [1..4] $ \arity -> ensure "effective pending witness rules out a common call"
+    (differentCalls wanted target arity)
 
 witnessChecks :: Bool -> Bool -> IO ()
 witnessChecks implication nonvacuity = do
@@ -230,44 +259,37 @@ witnessChecks implication nonvacuity = do
  when implication $ do
   forM_ trees $ \term -> do
    let owned = C.indexUses term
-       legacy = L.indexUses term
    forM_ (S.toList (C.negativeCalls owned)) $ \name ->
-    forM_ [1..5] $ \arity -> case L.commonCalls name arity (L.useCounts legacy) legacy of
-     L.DifferentCalls -> pure ()
-     _ -> fail "negative witness implication"
+    forM_ [1..5] $ \arity -> ensure "negative witness implication" (differentCalls term name arity)
  when nonvacuity $ do
   ensure "positive direct witness required" (S.member C.compareName target (C.negativeCalls (C.indexUses direct)))
   ensure "later-only nonvariable remains conservative" (not (S.member C.compareName target (C.negativeCalls (C.indexUses (app (v 1) [v 2,T.XEInt 3])))))
   ensure "lambda witness masking" (S.null (C.negativeCalls (C.indexUses (T.XEAbs target direct))))
   ensure "let witness masking" (S.null (C.negativeCalls (C.indexUses (T.XELet target (T.XEInt 0) direct))))
   ensure "recursive witness masking" (S.null (C.negativeCalls (C.indexUses (T.XELetRec [(target,direct)] direct))))
-  let success = L.indexUses (app (v 1) [v 2])
-  case L.commonCalls target 1 (L.useCounts success) success of
-   L.CommonCalls _ -> pure ()
-   _ -> fail "inverted witness mutation control requires actual legacy success"
+  let term = app (v 1) [v 2]
+      success = C.indexUses term
+  ensure "variable-argument call has no negative witness"
+    (not (differentCalls term target 1) && not (S.member C.compareName target (C.negativeCalls success)))
+  case C.commonCalls target 1 (C.useCounts success) success of
+   C.CommonCalls [arg] -> ensure "common argument identity" (nameId arg == 2)
+   _ -> fail "variable-argument call should specialize"
 
 rawLaziness :: IO ()
 rawLaziness = do
  let target = n 20
      absentC = C.UseTree (error "candidate absent term") M.empty (error "candidate absent children")
-     absentL = L.UseTree (error "legacy absent term") M.empty (error "legacy absent children")
      (ct,cs) = C.runFresh (C.substituteUsed target (error "candidate absent value") absentC) 17
-     (lt,ls) = L.runFresh (L.substituteUsed target (error "legacy absent value") absentL) 17
- ensure "raw absent substitute is non-demanding" (M.null (C.useCounts ct) && M.null (L.useCounts lt) && cs == 17 && ls == 17)
- case (C.commonCalls target 1 M.empty absentC,L.commonCalls target 1 M.empty absentL) of
-  (C.NoCommonCalls,L.NoCommonCalls) -> pure ()
+ ensure "raw absent substitute is non-demanding" (M.null (C.useCounts ct) && cs == 17)
+ case C.commonCalls target 1 M.empty absentC of
+  C.NoCommonCalls -> pure ()
   _ -> fail "raw absent common call"
  let poisonC = C.UseTree (error "candidate poisoned argument") (M.singleton (n 21) 1) (error "candidate poisoned children")
-     poisonL = L.UseTree (error "legacy poisoned argument") (M.singleton (n 21) 1) (error "legacy poisoned children")
      chead = C.indexUses (T.XEVar target)
-     lhead = L.indexUses (T.XEVar target)
      ccases = [C.useApp chead poisonC,C.useApp (C.useApp chead (C.indexUses (T.XEInt 0))) poisonC,
                C.useLet (n 22) chead (C.UseTree (error "late candidate term") (M.singleton target 1) (error "late candidate children"))]
-     lcases = [L.useApp lhead poisonL,L.useApp (L.useApp lhead (L.indexUses (T.XEInt 0))) poisonL,
-               L.useLet (n 22) lhead (L.UseTree (error "late legacy term") (M.singleton target 1) (error "late legacy children"))]
- forM_ (zip ccases lcases) $ \(c,l) ->
-  case (C.commonCalls target 2 M.empty c,L.commonCalls target 2 M.empty l) of
-   (C.DifferentCalls,L.DifferentCalls) -> pure ()
+ forM_ ccases $ \c -> case C.commonCalls target 2 M.empty c of
+   C.DifferentCalls -> pure ()
    _ -> fail "raw common-call short-circuit demand changed"
 
 ioSemantics :: IO ()
@@ -289,9 +311,11 @@ ioSemantics = do
      -- branch whose panic must remain unobserved. The interpreter returns 0.
      admitted = T.XELet (n 31) (ident 41) (T.XELet (n 32) (ident 42)
                   (p T.PIfThenElse [T.XEBool False,ret (p T.PAddInt [app (v 31) [p T.PPanic [T.XEString "hidden"]],app (v 32) [T.XEInt 7]]),ret (T.XEInt 0)]))
- checkPending 2 admitted
- forM_ [(unused,Nothing),(failure,Just "first failure"),(arrays,Nothing),(admitted,Nothing)] $ \(term,wanted) -> do
-  checkTerm "IO exact" term
+ checkPending 2 admitted admittedStages
+ forM_ [(unused,Nothing,ioStages "unused argument" False),
+        (failure,Just "first failure",ioStages "late argument" True),
+        (arrays,Nothing,arrayStages),(admitted,Nothing,admittedStages)] $ \(term,wanted,stages) -> do
+  checkTerm "IO exact" term stages
   forM_ [term,fst (C.runFresh (C.passOwned term) 1000),C.optimizeOwned term] $ \variant -> do
    result <- R.runAction [] env (R.evaluate env (R.REnv M.empty) variant)
    case (result,wanted) of
@@ -314,13 +338,16 @@ main = do
      term = checkTermParts (wanted exactLabel) (wanted countsLabel)
  check "checked-iteration-algebra-and-scopes" iterationChecks
  when (wanted exactLabel || wanted countsLabel) $ do
-  forM_ (zip [0::Int ..] generated) $ \(i,t) -> term ("generated " ++ show i) t
+  let expected = [\seed -> generatedStages k seed !! shape | k <- [0..39], shape <- [0..9]]
+  ensure "generated shape inventory" (length expected == length generated)
+  forM_ (zip3 [0::Int ..] generated expected) $ \(i,t,stages) -> term ("generated " ++ show i) t stages
   -- The authored input is shared; the frozen baseline remains the oracle.
   forM_ IOFixture.cases $ \(IOFixture.Case label body _ _) -> do
    outcome <- Compiler.compile (B.literal (label ++ ".hs")) (IOFixture.source body)
    case outcome of
     T.Left err -> fail (B.unpack (Compiler.prettyError err))
-    T.Right result -> term ("authored IO " ++ label) (X.erase (Compiler.compiledTerm result))
+    T.Right result -> let t = X.erase (Compiler.compiledTerm result)
+                      in term ("authored IO " ++ label) t (authoredStages t)
   announce exactLabel
   announce countsLabel
  when (wanted implication || wanted nonvacuity) $ do
@@ -329,15 +356,17 @@ main = do
   announce nonvacuity
  check "long-chain-admission" $ do
   forM_ [2,16,128] $ \size -> do
-   checkPending size (independentChain size)
-   checkPending size (dependencyChain size)
-   checkTerm "independent chain" (independentChain size)
-   checkTerm "dependent chain" (dependencyChain size)
+   forM_ [(False,independentChain size),(True,dependencyChain size)] $ \(dependent,t) -> do
+    let stages = chainStages dependent size
+    checkPending size t stages
+    checkTerm "let chain" t stages
  check "pending-materialization" $ do
   forM_ [2,3] $ \copies -> forM_ [2,16,128] $ \size -> do
-   checkPending size (polymorphicChain size copies)
-   checkTerm "polymorphic dependent chain with several instantiations" (polymorphicChain size copies)
-  forM_ [4,7] $ \copies -> checkTerm "bounded multiple-copy fallback" (polymorphicChain 16 copies)
+   let t = polymorphicChain size copies
+       stages = polyStages size copies
+   checkPending size t stages
+   checkTerm "polymorphic dependent chain with several instantiations" t stages
+  forM_ [4,7] $ \copies -> checkTerm "bounded multiple-copy fallback" (polymorphicChain 16 copies) (polyStages 16 copies)
  check "fresh-order" $ do
   let ordered = T.XELet (n 1) (ident 11) (T.XELet (n 2) (ident 12)
                    (pair (app (v 1) [T.XEInt 1]) (app (v 2) [T.XEInt 2])))
@@ -352,12 +381,15 @@ main = do
   let large = T.XEAbs (n 40) (foldr pair (v 40) (replicate 50 (v 9)))
       sparse rhs body = T.XELet (n 1) (ident 11) (T.XELet (n 2) rhs (T.XELet (n 3) (ident 13)
                        (pair (app (v 1) [T.XEInt 0]) (pair body (app (v 3) [T.XEInt 0])))))
-  forM_ [sparse (ident 12) (pair (app (v 2) [T.XEInt 0]) (app (v 2) [T.XEInt 1])),
+  forM_ (zip [RepeatedSmall,LargeLambda,SharedAddition] [sparse (ident 12) (pair (app (v 2) [T.XEInt 0]) (app (v 2) [T.XEInt 1])),
          sparse large (app (v 2) [T.XEInt 0]),
-         sparse (p T.PAddInt [T.XEInt 1,T.XEInt 2]) (v 2)] (checkTerm "sparse unsupported flush")
+         sparse (p T.PAddInt [T.XEInt 1,T.XEInt 2]) (v 2)]) $ \(shape,t) -> checkTerm "sparse unsupported flush" t (sparseStages shape)
  check "common-call-success-fallback" $ do
   let common = T.XELet (n 1) (T.XEAbs (n 11) (pair (v 11) (v 9))) (pair (app (v 1) [v 8]) (app (v 1) [v 8]))
-  checkTerm "common success fallback" common
+  let value = pair (v 8) (v 9)
+      shared = T.XELet (n 1) value (pair (v 1) (v 1))
+      result = pair value value
+  checkTerm "common success fallback" common (\seed -> Stages (shared,seed) (result,seed+2) result)
   let (cp,_) = C.runFresh (C.passPendingRaw common) 100
       C.PendingBody _ replacements _ _ = cp
   ensure "common success uses unchanged immediate specialization" (M.null replacements)

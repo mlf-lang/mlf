@@ -10,17 +10,13 @@ production-boundary control, not independent codec or checker evidence.
 from pathlib import Path
 import hashlib
 
-# Independent reader/schema fixtures retain the original primitive domain for
-# own artifacts. Dependencies opt into the explicit current declaration domain.
-# Actual artifacts also pass the native reader, linker and audit.
-from frozen_file_oracles import load_oracles
+import sys
 
-ORACLE_PINS = {
-    'artifact_binary_reference.py': 'de312e3415eba178b649d30b6fa2b113fc864455de16603a5902af034d036422',
-    'artifact_binary_typed.py': '46207fdc5d2712202c5f1eca24d6240a572c2d1b7034eddf5ef0b80572153f99',
-    'artifact_structure_contract.json': '20f1df71bc2fc1ebe01247dc986b01029b3e8e0c4a89f7dcc8cc517f756cf5a1',
-}
-ORACLE_DIRECTORY, _reference, _typed = load_oracles(ORACLE_PINS)
+READER_DIRECTORY = Path(__file__).resolve().parents[2] / 'shared'
+sys.path.insert(0, str(READER_DIRECTORY))
+import artifact_binary_reference as _reference
+import artifact_binary_typed as _typed
+
 Invalid, read_document, tree_document = (_reference.Invalid, _reference.read_document,
                                         _reference.tree_document)
 fields, items, text = _typed.value_node, _typed.list_values, _typed.text
@@ -51,7 +47,7 @@ def decoded(raw, schema, family=None):
     doc = read_document(raw, schema)
     require(len(doc.roots) == 1, 'exactly one root')
     if family:
-        validate_type(doc, doc.roots[0], family)
+        validate_type(doc, doc.roots[0], family, primitive_max=131)
     values = doc.values()
     require(tree_document(values, schema) == raw, 'canonical whole binary bytes')
     return values[0]

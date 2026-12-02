@@ -14,7 +14,7 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.X.Pretty as XP
 import qualified SessionOracle as O
-import qualified V1FrozenSession as F
+import qualified ConstraintModel as Model
 import qualified V1SessionUnderTest as N
 
 ident = T.SLam "x" T.Nothing (T.SVar "x")
@@ -55,7 +55,7 @@ observe answer = do
  pure $ case evaluated of Left e -> "exception " ++ displayException e; Right _ -> text
 
 checkProgram (name, expected, p) = do
- let old = F.finishCompilation (p, M.empty)
+ let old = Compiler.finishCompilation (p, M.empty)
      new = N.finishCompilation (p, M.empty)
  oldText <- observe old
  newText <- observe new
@@ -71,11 +71,11 @@ checkProgram (name, expected, p) = do
  case C.generateProgram p of
   T.Left _ -> pure ()
   T.Right c -> do
-   O.checkOutcome (name ++ ": generated boundary") True (F.solvePrepared c) (N.solveGenerated c)
-   O.checkOutcome (name ++ ": arbitrary entry retained") True (F.solvePrepared c) (N.solvePrepared c)
+   O.checkOutcome (name ++ ": generated boundary") True (Model.solvePrepared c) (N.solveGenerated c)
+   O.checkOutcome (name ++ ": arbitrary entry retained") True (Model.solvePrepared c) (N.solvePrepared c)
    let T.Constraints graph _ equations steps = c
        partial = T.Constraints graph (errorWithoutStackTrace "unused skeleton") equations steps
-   O.checkOutcome (name ++ ": skeleton demand") True (F.solvePrepared partial) (N.solveGenerated partial)
+   O.checkOutcome (name ++ ": skeleton demand") True (Model.solvePrepared partial) (N.solveGenerated partial)
 
 main = do
  forM_ cases checkProgram
@@ -86,15 +86,15 @@ main = do
                   T.Graph (IM.insert 1 (T.Node T.GBot (T.Just 99) T.Flexible) (G.nodes base)) IM.empty 2]
  forM_ (zip [0::Int ..] badGraphs) $ \(i,g) -> do
   let c = T.Constraints g (errorWithoutStackTrace "unused bad skeleton") [] []
-  case F.solvePrepared c of
+  case Model.solvePrepared c of
    T.Right _ -> errorWithoutStackTrace "malformed control unexpectedly valid"
-   T.Left _ -> O.checkOutcome ("raw rejection " ++ show i) True (F.solvePrepared c) (N.solvePrepared c)
+   T.Left _ -> O.checkOutcome ("raw rejection " ++ show i) True (Model.solvePrepared c) (N.solvePrepared c)
  let demand = [T.SClassProgram (errorWithoutStackTrace "unused class data") [] [] (errorWithoutStackTrace "unused class body"),
                T.SProgram (errorWithoutStackTrace "declarations first") (errorWithoutStackTrace "body second"),
                program (app (errorWithoutStackTrace "function first") (errorWithoutStackTrace "argument second")),
                program (T.SLet "unused" (errorWithoutStackTrace "rhs still demanded") (T.SIntLit 1))]
  forM_ (zip [0::Int ..] demand) $ \(i,p) -> do
-  a <- observe (F.finishCompilation (p,M.empty))
+  a <- observe (Compiler.finishCompilation (p,M.empty))
   b <- observe (N.finishCompilation (p,M.empty))
   O.assert ("demand/order " ++ show i) (a == b)
  putStrLn "PASS validation reuse: 20 authored programs, raw solver states, skeleton demand, 3 raw rejections, 4 partial-value orders"

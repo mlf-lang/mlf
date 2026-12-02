@@ -1,16 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_GHC -O0 #-}
--- P3 projection oracle. Calls only complete frozen Solver/Graph helpers;
--- never constructs an expected local graph with a candidate projection helper.
+-- Derive a compact graph directly from the prepared graph and ordered equations.
 module C4ProjectionOracle where
 import Prelude
-import Data.List (foldl')
+import Data.List (elemIndex,find,nub,sort,tails)
 import qualified MLF.Host.Base as B
 import qualified OracleTypes as T
 import qualified Bootstrap.IntMap as IM
-import qualified Bootstrap.IntSet as IS
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
+import qualified GraphModel as FG
 
 data Projection = Projection
   { localGraph :: T.Graph
@@ -25,36 +22,68 @@ bind :: T.Either a b -> (b -> T.Either a c) -> T.Either a c
 bind (T.Left e) _ = T.Left e
 bind (T.Right a) f = f a
 
--- Literal semantic transcription of exact P3 solverUnify/unifyDistinct up to
--- its G.unify call. Local bindings are named for audit; the COMPLETE original
--- implementation remains an additional independent end-to-end oracle.
 project :: [(B.Int,B.Int)] -> T.Solver -> T.Either B.String Projection
-project equations solver =
-  let current = FS.graph solver
-      canonical = [(FG.resolve current a,FG.resolve current b) | (a,b) <- equations]
-      identities = concatMap (\(a,b) -> [a,b]) canonical
+project equations (T.Solver current _ _ _) =
+  let canonical = [(FG.resolve current a,FG.resolve current b) | (a,b) <- equations]
+      endpoints pairs = concatMap (\(a,b) -> [a,b]) pairs
       pending = filter (uncurry (/=)) canonical
-  in bind (FG.mapE_ (\n -> bind (FG.require current n) (\_ -> T.Right ())) identities) $ \_ ->
-     bind (FS.componentCanonicalNodesVisit solver IM.empty IS.empty
-       (map (FG.resolve current) (concatMap (\(a,b) -> [a,b]) pending))) $ \(connected,boundaries) ->
-     let scopes = FS.projectScopes (FS.scopeIndex solver) boundaries
-         selected = foldl' (\found n -> if IM.member n found then found
-                      else IM.insert n (IM.get n (FG.nodes current)) found) connected (IM.keys scopes)
-         originals = IM.toList selected
+  in bind (FG.mapE_ (FG.require current) (endpoints canonical)) $ \_ ->
+     bind (component current (endpoints pending)) $ \(connected,boundaries) ->
+     let scopes = scopeParents current boundaries
+         selectedIds = sort (nub (connected ++ IM.keys scopes))
+         originals = [(n,IM.get n (FG.nodes current)) | n <- selectedIds]
+         selected = IM.fromDistinctAscList originals
          count = fromIntegral (length originals)
-         forward = case selected of T.IntMap tree -> tree
-         compact n = FS.rankIdentity (FG.resolve current n) 0 forward
-         hidden = filter (\(_,v) -> case FG.tag v of
-                    T.GGen root -> not (IM.member root selected)
-                    _ -> False) originals
-         stubs = IM.fromDistinctAscList (zip (map fst hidden) [count .. count + fromIntegral (length hidden) - 1])
-         existing = FS.projectCanonicalNodes forward scopes stubs 0 originals
-         placeholders = [(stub,FG.mkNode T.GBot (T.Just (FS.rankIdentity original 0 forward)) T.Flexible)
+         compact n = case elemIndex n selectedIds of
+           Just position -> fromIntegral position
+           Nothing -> errorWithoutStackTrace "missing identity in projection model"
+         hidden = [n | (n,v) <- originals, T.GGen root <- [FG.tag v], root `notElem` selectedIds]
+         stubs = IM.fromDistinctAscList (zip hidden [count..])
+         localNode (n,node) =
+           FG.mkNode
+             (case IM.lookup n stubs of
+                T.Just stub -> T.GGen stub
+                T.Nothing -> FG.mapTag compact (FG.tag node))
+             (FG.mapMaybeInt compact
+               (case FG.tag node of
+                  T.GGen _ -> IM.get n scopes
+                  _ -> FG.binder node))
+             (FG.flag node)
+         existing = zip [0..] (map localNode originals)
+         placeholders = [(stub,FG.mkNode T.GBot (T.Just (compact original)) T.Flexible)
                         | (original,stub) <- IM.toList stubs]
          local = FG.mkGraph (FG.nodesFromDistinctAscList (existing ++ placeholders)) IM.empty
                    (count + fromIntegral (length hidden))
      in T.Right (Projection local [(compact a,compact b) | (a,b) <- pending]
-          originals forward scopes stubs)
+          originals (case selected of T.IntMap tree -> tree) scopes stubs)
+ where
+  -- Follow structural and binding edges in both directions, stopping at each Gen.
+  component :: T.Graph -> [B.Int] -> T.Either B.String ([B.Int],[B.Int])
+  component graph starts = walk [] [] starts
+    where
+      entries = IM.toList (FG.nodes graph)
+      children node = FG.children (FG.tag node)
+      binders node = [parent | T.Just parent <- [FG.binder node]]
+      parentsOf edges n = [parent | (parent,node) <- entries, n `elem` edges node]
+      walk seen boundaries [] = T.Right (seen,boundaries)
+      walk seen boundaries (n:rest)
+        | n `elem` seen = walk seen boundaries rest
+        | otherwise = bind (FG.require graph n) $ \node -> case FG.tag node of
+            T.GGen _ -> walk (n:seen) (n:boundaries) rest
+            _ -> walk (n:seen) boundaries (children node ++ binders node ++
+                   parentsOf children n ++ parentsOf binders n ++ rest)
+  -- A single branch keeps its endpoints. A fork also needs its common ancestor.
+  scopeParents graph boundaries =
+    let ancestors n = n : case FG.binder (IM.get n (FG.nodes graph)) of
+          T.Nothing -> []
+          T.Just p -> ancestors p
+        paths = map ancestors boundaries
+        common = [p | path:rest <- tails paths, other <- rest, Just p <- [find (`elem` other) path]]
+        retained = nub (boundaries ++ map last paths ++ common)
+        nearest n = case find (`elem` retained) (drop 1 (ancestors n)) of
+          Nothing -> T.Nothing
+          Just p -> T.Just p
+    in IM.fromList [(n,nearest n) | n <- retained]
 
 -- Extra, hand-written compact topology for the mutable-bottom base fixture.
 -- The global hidden Gen(0) root receives stub 9. The new equation is (5,2).

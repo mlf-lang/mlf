@@ -1,0 +1,200 @@
+{
+  "parent": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+  "own_modules": 108,
+  "source_sha256": "8a0cb63fa50fe9e47118af32bdefac3242c1f47a863f9abdd2633d86da69fc72",
+  "lanes": {
+    "mlf-native": {
+      "receipt": "3e1ff2f43f7743118c32da71c9a2f455f85c13f8368c7969fcc3a536821fb13d",
+      "seconds": 141.151523477,
+      "program": "2f7fe94fafe3ca25374cc3129ebbea04eaee0d13be9f364c2b3fcd6842bcc079",
+      "fresh": 6988
+    },
+    "ghc-native": {
+      "receipt": "a44dc1937f13b11fd89078f177e9c10cbccc268ac55288d6b4ffdab37c9b01bb",
+      "seconds": 111.209645042,
+      "program": "797a10735e85ddeacd2bd53af1c17cd208cf17eedd6245c4b7f26ce7eb7fa073"
+    }
+  },
+  "native_command_pairs": 12,
+  "oracle_sha256": "abba05df5830296449b8af753f966494a3528a8b23b1f03cac8ffd86cfb54961",
+  "registered_graph_suite": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "graph_tests_sha256": "4ab0243297df7e26d62a3a27e9291eea05b869283d7521b894a94a966702531b",
+  "original_value_types": 7386,
+  "original_datatypes": 566,
+  "added_internal_binding": "denseValidateBindingTree",
+  "interfaces_sha256": "bf438fcf480a54cfafa65bab6ea1ae728d804f635d1eda602dc00454db4de143",
+  "native_workload": {
+    "module_count": 103,
+    "measured_crate": "mlf-llvm/0.3.0/library",
+    "per_leg_fresh_groups": 789,
+    "per_leg_reused_groups": 0,
+    "stack_bytes": 8388608,
+    "source_to_checked": true,
+    "cohort_parent": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+    "authenticated": {
+      "legs": [
+        {
+          "side": "A",
+          "seconds": 67.25499283499994,
+          "cpu_seconds": 67.247912,
+          "rss_bytes": 2173173760,
+          "compiler_sha256": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+          "outputs": {
+            ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+            ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+          }
+        },
+        {
+          "side": "B",
+          "seconds": 58.37227759800044,
+          "cpu_seconds": 58.221123,
+          "rss_bytes": 2298478592,
+          "compiler_sha256": "2f7fe94fafe3ca25374cc3129ebbea04eaee0d13be9f364c2b3fcd6842bcc079",
+          "outputs": {
+            ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+            ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+          }
+        },
+        {
+          "side": "B",
+          "seconds": 61.59843508300037,
+          "cpu_seconds": 61.596483,
+          "rss_bytes": 2325217280,
+          "compiler_sha256": "2f7fe94fafe3ca25374cc3129ebbea04eaee0d13be9f364c2b3fcd6842bcc079",
+          "outputs": {
+            ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+            ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+          }
+        },
+        {
+          "side": "A",
+          "seconds": 71.4813058689997,
+          "cpu_seconds": 71.479196,
+          "rss_bytes": 2171338752,
+          "compiler_sha256": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+          "outputs": {
+            ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+            ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+          }
+        }
+      ],
+      "ratios": {
+        "wall": 0.8648278261385958,
+        "cpu": 0.8637518992115101,
+        "peak_rss_bytes": 1.0642434465344721
+      },
+      "receipt_sha256": "beba9de53bb42a35f6078ab72c8057584c42fc6ea6db1dd1921d316f49ea376b"
+    },
+    "initial_screen": [
+      {
+        "legs": [
+          {
+            "side": "B",
+            "seconds": 56.32194777099994,
+            "cpu_seconds": 56.320301,
+            "rss_bytes": 2346188800,
+            "compiler_sha256": "a3fdb4d91ab0aad6b1ab78e8b9d5a131146ccec1853fae8df77a5047f5f4911b",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          },
+          {
+            "side": "A",
+            "seconds": 62.14512016400022,
+            "cpu_seconds": 61.929646999999996,
+            "rss_bytes": 2363752448,
+            "compiler_sha256": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          },
+          {
+            "side": "A",
+            "seconds": 68.9406846930001,
+            "cpu_seconds": 68.938645,
+            "rss_bytes": 2155347968,
+            "compiler_sha256": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          },
+          {
+            "side": "B",
+            "seconds": 64.89666870700012,
+            "cpu_seconds": 64.894904,
+            "rss_bytes": 2345926656,
+            "compiler_sha256": "a3fdb4d91ab0aad6b1ab78e8b9d5a131146ccec1853fae8df77a5047f5f4911b",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          }
+        ],
+        "ratios": {
+          "wall": 0.9236527392757231,
+          "cpu": 0.9252457672130844,
+          "peak": 1.0393911164470753
+        },
+        "receipt_sha256": "308aab08de7e4e41541f522a0533d4d4395bd6a5f5bf0f4843e64d7d3c8d0df8"
+      },
+      {
+        "legs": [
+          {
+            "side": "A",
+            "seconds": 68.95877191299996,
+            "cpu_seconds": 68.957196,
+            "rss_bytes": 2155610112,
+            "compiler_sha256": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          },
+          {
+            "side": "B",
+            "seconds": 61.40668738800014,
+            "cpu_seconds": 61.197008000000004,
+            "rss_bytes": 2334654464,
+            "compiler_sha256": "a3fdb4d91ab0aad6b1ab78e8b9d5a131146ccec1853fae8df77a5047f5f4911b",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          },
+          {
+            "side": "B",
+            "seconds": 61.260528943999816,
+            "cpu_seconds": 61.258689,
+            "rss_bytes": 2146697216,
+            "compiler_sha256": "a3fdb4d91ab0aad6b1ab78e8b9d5a131146ccec1853fae8df77a5047f5f4911b",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          },
+          {
+            "side": "A",
+            "seconds": 71.19124021199968,
+            "cpu_seconds": 71.189587,
+            "rss_bytes": 2344615936,
+            "compiler_sha256": "5b921edcd6f04569972b5eec64881a3e5118084517ce911ed2ce2dc45509c7b8",
+            "outputs": {
+              ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+              ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+            }
+          }
+        ],
+        "ratios": {
+          "wall": 0.8753669940747856,
+          "cpu": 0.8738782098903539,
+          "peak": 0.9958082972065487
+        },
+        "receipt_sha256": "0763fd3b6415d677a7b558a69d8b19f2d50726fb61aae7bb8a26c5b8fe44bbdc"
+      }
+    ]
+  },
+  "note": "The two complete compiler builds use the GHC-built producer. The individual frozen-library comparisons use MLF-built native compilers. Their speedups measure only that library."
+}

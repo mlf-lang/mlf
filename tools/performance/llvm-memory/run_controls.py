@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ordinary old/current host modules with independent Unicode controls."""
+"""Check the GHC host String against Unicode scalar and bounds contracts."""
 import argparse
 import importlib.util
 from pathlib import Path
@@ -32,7 +32,7 @@ def main():
                   host_available_floor_bytes=3*1024**3, max_work_bytes=3*1024**3,
                   process_tree_rss_bytes=5*1024**3, wall_seconds=600)
     record = dict(complete=False, optimization=args.optimization, commands=[],
-                  scope='94 Unicode fixtures against an independent list oracle and retained host reference')
+                  scope='94 Unicode fixtures against a character-list oracle and exact HostError contracts')
 
     def save():
         helper.save(output / 'receipt.json', record)
@@ -46,12 +46,11 @@ def main():
             shutil.copytree(producer / 'objects', objects)
             source = output / 'source'
             source.mkdir()
-            for name in ('LegacyBase.hs', 'Main.hs'):
-                shutil.copy2(HERE / name, source / name)
+            shutil.copy2(HERE / 'Main.hs', source / 'Main.hs')
             pins = helper.file_pins(source)
             pins.update({str(path): helper.sha(path) for path in
                          (Path(__file__), helper_path, ROOT / 'tools/shared/test_direct.py',
-                          OWNER, HERE / 'LegacyBase.hs', HERE / 'Main.hs', receipt)})
+                          OWNER, HERE / 'Main.hs', receipt)})
             record['inputs'] = pins
             save()
 
@@ -72,9 +71,8 @@ def main():
                 save()
 
             # Rebuild the current owner under its real module name in the private
-            # object copy, so the requested O0/O2 policy covers both implementations.
-            for label, path in (('legacy', source / 'LegacyBase.hs'), ('current', OWNER),
-                                ('controls', source / 'Main.hs')):
+            # object copy, so this test exercises the requested optimization level.
+            for label, path in (('current', OWNER), ('controls', source / 'Main.hs')):
                 run('compile-'+label, [auth['ghc']['path'], *flags, '-c', path])
             binary = output / 'controls'
             run('link', [auth['ghc']['path'], *flags, *sorted(objects.rglob('*.o')),

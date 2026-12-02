@@ -4,9 +4,9 @@ module SessionGraftFixtures where
 
 import Control.Monad (forM_, unless)
 import qualified OracleTypes as T
-import qualified FrozenGraph as G
+import qualified GraphModel as G
 import qualified Bootstrap.Graph.Solver as S
-import qualified FrozenSolver as OldS
+import qualified SolverModel as OldS
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified MLF.Host.Base as B

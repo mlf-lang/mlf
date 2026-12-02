@@ -2237,12 +2237,24 @@
       "name": "runner modes preserve limits and reject invalid options",
       "group": "test-infrastructure",
       "level": "component",
-      "inputs": ["fixed", "fault-injected"],
-      "oracles": ["fixed-expected", "contract"],
-      "purposes": ["regression", "conformance", "robustness"],
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
       "evidence": {
         "kind": "coverage",
-        "executions": ["test_runner_modes_preserve_limits_and_reject_invalid_options"],
+        "executions": [
+          "test_runner_modes_preserve_limits_and_reject_invalid_options"
+        ],
         "aliases": {},
         "metrics": {}
       }
@@ -2253,12 +2265,24 @@
       "name": "runner optional package maps preserve dependency pins",
       "group": "test-infrastructure",
       "level": "component",
-      "inputs": ["fixed", "fault-injected"],
-      "oracles": ["fixed-expected", "contract"],
-      "purposes": ["regression", "conformance", "robustness"],
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
       "evidence": {
         "kind": "coverage",
-        "executions": ["test_runner_optional_package_maps_preserve_dependency_pins"],
+        "executions": [
+          "test_runner_optional_package_maps_preserve_dependency_pins"
+        ],
         "aliases": {},
         "metrics": {}
       }
@@ -2269,12 +2293,24 @@
       "name": "runner reports distinguish correctness from performance",
       "group": "test-infrastructure",
       "level": "component",
-      "inputs": ["fixed", "fault-injected"],
-      "oracles": ["fixed-expected", "contract"],
-      "purposes": ["regression", "conformance", "robustness"],
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
       "evidence": {
         "kind": "coverage",
-        "executions": ["test_runner_reports_distinguish_correctness_from_performance"],
+        "executions": [
+          "test_runner_reports_distinguish_correctness_from_performance"
+        ],
         "aliases": {},
         "metrics": {}
       }
@@ -4143,7 +4179,7 @@
       ],
       "evidence": {
         "kind": "matrix",
-        "rows": 0,
+        "rows": 6,
         "fixtures": 10,
         "labels": [
           "prelude: every compiler API imports the prelude",
@@ -4158,8 +4194,8 @@
           "prelude: unused imports preserve unrelated class method"
         ],
         "row_counts": [
-          0,
-          0,
+          3,
+          3,
           0,
           0,
           0,
@@ -4974,7 +5010,7 @@
     {
       "id": "backends/numeric-runtime",
       "unit": "backends",
-      "name": "Numeric operations, arrays and failures",
+      "name": "Numeric operations and arrays",
       "group": "runtime-library",
       "level": "integration",
       "inputs": [
@@ -4992,8 +5028,8 @@
       ],
       "evidence": {
         "kind": "matrix",
-        "rows": 47,
-        "fixtures": 46,
+        "rows": 21,
+        "fixtures": 20,
         "labels": [
           "numeric: local application cells retain sharing, lazy operands and repeated IO",
           "numeric: ordinary compact ranges preserve Unicode, branch joins and overflow",
@@ -5013,6 +5049,57 @@
           "numeric: unused actions and unselected arithmetic remain lazy",
           "numeric: empty arrays have zero length",
           "numeric: array roots and boxed cells survive collection",
+          "numeric: multiplication and signed quotient boundaries",
+          "numeric: direct and curried formatting force the same arguments"
+        ],
+        "row_counts": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "backends/numeric-failures",
+      "unit": "backends",
+      "name": "Numeric and array runtime failure contracts",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "exhaustive"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "differential"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "matrix",
+        "rows": 26,
+        "fixtures": 26,
+        "labels": [
           "numeric failure: local application demands function before argument",
           "numeric failure: ordinary ranges retain empty string bounds",
           "numeric failure: ordinary ranges retain huge string indices",
@@ -5038,9 +5125,7 @@
           "numeric failure: negative Double write",
           "numeric failure: writes force stored values",
           "numeric failure: direct floating arguments are ordered",
-          "numeric failure: curried floating arguments are ordered",
-          "numeric: multiplication and signed quotient boundaries",
-          "numeric: direct and curried formatting force the same arguments"
+          "numeric failure: curried floating arguments are ordered"
         ],
         "row_counts": [
           1,
@@ -5068,27 +5153,7 @@
           1,
           1,
           1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          2
+          1
         ]
       }
     },
@@ -5941,8 +6006,8 @@
       ],
       "evidence": {
         "kind": "matrix",
-        "rows": 69,
-        "fixtures": 43,
+        "rows": 42,
+        "fixtures": 19,
         "labels": [
           "bootstrap primitives: scalar indexing counts characters and preserves NUL",
           "bootstrap primitives: string comparison follows Unicode scalar order",
@@ -5950,6 +6015,66 @@
           "bootstrap primitives: seq forces only weak head and unused panic stays lazy",
           "bootstrap primitives: escaping primitives follow the same runtime ABI",
           "bootstrap primitives: empty arguments and lazy file operations",
+          "bootstrap primitives: Unicode scalar boundaries",
+          "bootstrap primitives: strict decimal input",
+          "bootstrap primitives: arguments exclude executable and preserve Unicode",
+          "bootstrap primitives: diagnostics are ordered and separate from stdout",
+          "bootstrap primitives: diagnostic write failures stop continuation",
+          "bootstrap primitives: executable path is canonical and names this process",
+          "bootstrap primitives: complete input preserves UTF-8, lines and NUL",
+          "bootstrap primitives: complete input rejects invalid UTF-8",
+          "bootstrap primitives: exit status stops pending effects",
+          "bootstrap primitives: UTF-8 files and canonical paths",
+          "bootstrap primitives: file errors retain effect order",
+          "bootstrap primitives: cached Unicode offsets survive collection",
+          "bootstrap primitives: collection preserves suspended pure work and cyclic data"
+        ],
+        "row_counts": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          15,
+          1,
+          1,
+          1,
+          1,
+          4,
+          1,
+          4,
+          1,
+          4,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "id": "backends/primitive-failures",
+      "unit": "backends",
+      "name": "Bootstrap primitive runtime failure contracts",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "differential"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "matrix",
+        "rows": 17,
+        "fixtures": 17,
+        "labels": [
           "bootstrap primitive failure: empty index",
           "bootstrap primitive failure: negative index",
           "bootstrap primitive failure: huge index",
@@ -5966,27 +6091,7 @@
           "bootstrap primitive failure: missing argument",
           "bootstrap primitive failure: invalid negative exit",
           "bootstrap primitive failure: invalid large exit",
-          "bootstrap primitive failure: NUL path",
-          "bootstrap primitives: Unicode scalar boundaries",
-          "bootstrap primitives: strict decimal input",
-          "bootstrap primitives: arguments exclude executable and preserve Unicode",
-          "bootstrap primitives: diagnostics are ordered and separate from stdout",
-          "bootstrap primitives: diagnostic write failures stop continuation",
-          "bootstrap primitives: executable path is canonical and names this process",
-          "bootstrap primitives: complete input preserves UTF-8, lines and NUL",
-          "bootstrap primitives: complete input rejects invalid UTF-8",
-          "bootstrap primitives: exit status stops pending effects",
-          "bootstrap primitives: UTF-8 files and canonical paths",
-          "host IO: environment mutation and inheritance",
-          "host IO: binary SHA-256 vectors",
-          "host IO: directory listing and lock lifecycle",
-          "host IO: literal argv, cwd, redirects and exit status",
-          "host IO: process launch failures return status",
-          "host IO: repeated launches retain process-group isolation",
-          "host IO: process timeout returns 124",
-          "bootstrap primitives: file errors retain effect order",
-          "bootstrap primitives: cached Unicode offsets survive collection",
-          "bootstrap primitives: collection preserves suspended pure work and cyclic data"
+          "bootstrap primitive failure: NUL path"
         ],
         "row_counts": [
           1,
@@ -6005,31 +6110,47 @@
           1,
           1,
           1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          1,
-          15,
-          1,
-          1,
-          1,
-          1,
-          4,
-          1,
-          4,
-          1,
+          1
+        ]
+      }
+    },
+    {
+      "id": "backends/primitive-host-io",
+      "unit": "backends",
+      "name": "Bootstrap host IO and process runtime contracts",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "differential"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "matrix",
+        "rows": 10,
+        "fixtures": 7,
+        "labels": [
+          "host IO: environment mutation and inheritance",
+          "host IO: binary SHA-256 vectors",
+          "host IO: directory listing and lock lifecycle",
+          "host IO: literal argv, cwd, redirects and exit status",
+          "host IO: process launch failures return status",
+          "host IO: repeated launches retain process-group isolation",
+          "host IO: process timeout returns 124"
+        ],
+        "row_counts": [
           1,
           3,
           1,
           1,
           2,
-          1,
-          1,
-          4,
           1,
           1
         ]

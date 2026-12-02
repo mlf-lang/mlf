@@ -1387,8 +1387,12 @@ module Bootstrap.Separate where {
     };
   -- Dense renumbering also handles valid object IDs near the parser's Int64
   -- limit. Adding an offset to original IDs would overflow that wire format.
+  -- Discover slots in the same order as the lazy structural fold. Insertion
+  -- forces the previous set first, so apply the slots in the reverse order.
+  insertIdentitySlots :: IntSet -> [] Int -> IntSet;
+  insertIdentitySlots initial slots = foldlStrict (\set n -> IS.insert n set) initial (reverse slots);
   typeIdentities :: XType -> IntSet -> IntSet;
-  typeIdentities = foldTypeIdentities IS.insert;
+  typeIdentities value seen = insertIdentitySlots seen (foldTypeIdentities (:) value []);
   foldTypeIdentities :: forall a. (Int -> a -> a) -> XType -> a -> a;
   foldTypeIdentities add ty seen =
     case ty of {
@@ -1401,7 +1405,7 @@ module Bootstrap.Separate where {
       _ -> seen
     };
   computationIdentities :: XComputation -> IntSet -> IntSet;
-  computationIdentities = foldComputationIdentities IS.insert;
+  computationIdentities value seen = insertIdentitySlots seen (foldComputationIdentities (:) value []);
   foldComputationIdentities :: forall a. (Int -> a -> a) -> XComputation -> a -> a;
   foldComputationIdentities add p seen =
     case p of {
@@ -1415,7 +1419,7 @@ module Bootstrap.Separate where {
       _ -> seen
     };
   termIdentities :: XTerm -> IntSet -> IntSet;
-  termIdentities = foldTermIdentities IS.insert;
+  termIdentities value seen = insertIdentitySlots seen (foldTermIdentities (:) value []);
   foldTermIdentities :: forall a. (Int -> a -> a) -> XTerm -> a -> a;
   foldTermIdentities add term seen =
     case term of {
@@ -1450,7 +1454,14 @@ module Bootstrap.Separate where {
     };
   -- Checking an identity bound needs only a maximum. Use the same visit
   -- order and binder, pattern, type and computation coverage as relocation.
-  maximumTermIdentity lower term = foldTermIdentities (\identity previous -> max previous identity) term lower;
+  -- The maximum used the previous bound as the left operand. Discover all
+  -- identity slots before forcing the lower bound, then visit the slots
+  -- from innermost to outermost, as in the original nested comparisons.
+  maximumTermIdentity lower term =
+    foldlStrict max lower (reverse (foldTermIdentities (:) term []));
+  -- This scan compares the current identity first. Keep the slots in their
+  -- original outer-to-inner order so a partial term fails at the same slot.
+  minimumTermIdentity term = foldlStrict min 0 (foldTermIdentities (:) term []);
   freshObject serial term =
     let {
       ids = IS.toList (termIdentities term IS.empty)

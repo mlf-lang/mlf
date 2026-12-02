@@ -1,0 +1,313 @@
+{
+  "source": {
+    "upstream_target": "13751c08c807a64a5790381f4c14bb085f1da888",
+    "public_parent": "cedd4c3108ff0e983dd871facaa9d1a5dc8552c7",
+    "public_candidate_commit": "221b75a74f580fed00418bd3d231dd4410ec922b",
+    "feature_git_tree": "47b9d8c7bdaa33833ed6d94f1ef29da3c7781540",
+    "feature_and_fixture_git_tree": "cc0e5ca142bf04055e63feaf83bb1db450d8173e",
+    "replayed_patch_sha256": {
+      "01-frame": "dfc6b4b0c1e3521c1f3b1654b1c7b3ea208a9fa8a97afd721ecf3a8b6a5ba122",
+      "02-fixture-abi": "d09b289d54f92a06eaa4324c609bd7012f8672fd77a2994179466362cfd3f956"
+    },
+    "verified_producer_shared_files": 151,
+    "verified_own_target_modules": 103,
+    "final_source_file_sha256": {
+      "bootstrap/mlf.lock": "97f8f592ed81cc1e38ef94e6a1b17a95d5a865542f3367d890d0dac8caa5fc57",
+      "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs": "64f001e24426f8700dc75a1200cd16e804249021d9fb3c0ee53a613e35f0b237",
+      "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs": "1069a87c7b7d4ce5619c2ff80ccb83fa82f726e0e069ebdc4e5ae7d8e90f0ea0",
+      "mlf.lock": "07ef76421f1d603505a8265edc73612d7cf3850b15ad9bf1e5f91a584600b940",
+      "testing/tools/mlf.lock": "0314d8641ca246932db87d242efc8aa85ebb4e74e5a3e0df57a3a171b06a69be",
+      "tests/Tests/EnvironmentAccess.emlf": "5c3da281508cdbd1eafcdddd88d8b050ced03e29bcbdb76f323fa11f4ee0e31d",
+      "tests/mlf.lock": "2b05a5fd3138e59e00841629f9e81f1bf2d76ebbbf78b5fdaa9858a6e5b1523e",
+      "tests/shared/mlf.lock": "7b24883350a74d6d08632688791cc426392ea169d7f79a12d0e1e217ea8b63e9",
+      "tools/performance/compiler-shapes/generate.py": "c969b25addb9f85c51b0617650b2907208323831830f5c889042b8787218826b",
+      "tools/performance/compiler-shapes/matrix.json": "dfcf953862eb46bc56a943b9fff4c4d8a4d15d270c13e7df1ebf5c66bfaa74d4",
+      "tools/performance/compiler-shapes/test_contract.py": "39a0695fac62c600b02f397b6e94ba48abab857ae24319c8086f4893b05f59fe"
+    }
+  },
+  "method": {
+    "host": "Intel Core i9-14900K, x86-64, Ubuntu 24.04.5 under WSL2",
+    "full_build_cpu": 24,
+    "toolchain": "GHC 9.14.1 -O2 -j1; GHC-hosted MLF fused crate plan, Clang 18.1.3 -O2 and native link",
+    "cache": "Fresh target artifacts per leg; shared toolchain, runtime and primitive inputs; no OS page-cache flush",
+    "wall_ratio": "geometric means of paired wall times",
+    "memory_bytes": "largest individual process RSS in each timed build; sampled process-tree RSS identified separately"
+  },
+  "producer_receipt_sha256": "99415867576f6fc05ff109bb4a61f0898ea3937175d29bf887fe565d59a68653",
+  "complete_builds": {
+    "frozen": {
+      "manifest_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+      "setup_sha256": "ddcbb0877518f3735b7154f33948f49b8ae249976c4c1e3365b865144b54b8c9",
+      "modules": 103,
+      "source_bytes": 6369734,
+      "mlf_fresh_groups_per_run": 6585,
+      "mlf_reused_groups_per_run": 0,
+      "order": [
+        "MLF",
+        "GHC",
+        "GHC",
+        "MLF"
+      ],
+      "wall_s": [
+        101.3911454,
+        81.5388869,
+        91.0095808,
+        102.3778414
+      ],
+      "peak_process_rss_bytes": [
+        1248907264,
+        999723008,
+        1004183552,
+        1248907264
+      ],
+      "mlf_over_ghc": 1.1827067,
+      "geometric_means_s": {
+        "ghc-native": 86.144181,
+        "mlf-native": 101.8832989
+      },
+      "raw_receipt_sha256": "5c284052cf5e6e195887b5220faaff9f7ba0539868307b651662755f0d9d9c0e",
+      "pair_oracle_sha256": [
+        "d7573ee60912f09768dd907cf3963bf14d53f96af41184058b97191705d81dcd",
+        "02028864b935e90f32ed4326c5e0c2f4cf014db885c22eda5ff488286d2672f2"
+      ]
+    },
+    "own_source": {
+      "manifest_sha256": "6de9a0bc1b94f35683a1dff5123a22f0499437ad94c8c9086d6ead1932111a4b",
+      "setup_sha256": "60c8c33af6b6021fbf81b6f5e639458137467efdddef301b447d9beb4e5e01b3",
+      "modules": 103,
+      "source_bytes": 6385523,
+      "mlf_fresh_groups_per_run": 6604,
+      "mlf_reused_groups_per_run": 0,
+      "order": [
+        "MLF",
+        "GHC",
+        "GHC",
+        "MLF"
+      ],
+      "wall_s": [
+        97.3436247,
+        81.8073228,
+        82.0736319,
+        101.2465325
+      ],
+      "peak_process_rss_bytes": [
+        1267208192,
+        1032232960,
+        1023672320,
+        1267195904
+      ],
+      "mlf_over_ghc": 1.2115628,
+      "geometric_means_s": {
+        "ghc-native": 81.9403691,
+        "mlf-native": 99.2759007
+      },
+      "raw_receipt_sha256": "734b91bded1764f940da42e265c17bc22ca2f7dd4a2d50a1a98e22d29b5bc99e",
+      "pair_oracle_sha256": [
+        "f704b90f5f0845c4998d90ec98b5380aec38c2a1bd49a2287f960d33acb273b1",
+        "a518a040b77c9dbb89665c4111498c21fc3cc9cbf8ed2f7081eda48f0833e3ec"
+      ]
+    }
+  },
+  "matched_parent_comparison": {
+    "order": [
+      "parent",
+      "frame",
+      "frame",
+      "parent"
+    ],
+    "frozen_workload_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "wall_s": [
+      104.9704423,
+      108.0571008,
+      102.0102597,
+      108.2378135
+    ],
+    "cpu_s": [
+      102.952732,
+      105.944478,
+      100.148366,
+      106.064296
+    ],
+    "peak_process_rss_bytes": [
+      1380458496,
+      1249165312,
+      1248911360,
+      1380462592
+    ],
+    "sampled_tree_rss_bytes": [
+      1394352128,
+      1263058944,
+      1872203776,
+      1870893056
+    ],
+    "ir_bytes_parent_candidate": [
+      120077699,
+      100240772
+    ],
+    "elf_bytes_parent_candidate": [
+      21490768,
+      18340944
+    ],
+    "candidate_over_parent": {
+      "wall": 0.9849758,
+      "cpu": 0.985729,
+      "peak": 0.9047983,
+      "tree_peak": 0.9520892,
+      "ir": 0.8347992,
+      "exe": 0.8534336
+    },
+    "identical_interface_fingerprints": 10,
+    "identical_query_and_object_files": 20,
+    "raw_receipt_sha256": "7c23be4a33bf5330305e2e00b8d5d5fb1a8e4ae5760610c017c25e92712b6c43",
+    "oracle_sha256": [
+      "b177666e1045f22f8246c78e141dfc35eccfa1b31d1527300daae1b5a38bc534",
+      "79bc320ebc13ced1ef8c2066fcb10bbe1485fafbfc1696152950d9fe8135f645",
+      "445162e5ff9adca6a5ee71e063c854fc098f76560b1ad7716c884553fc9e56de",
+      "f24745e12295080db6480fdae9597a16e15c0b7410c65709c60203b252dc9a65"
+    ]
+  },
+  "registered_controls": {
+    "backend_family": "backends/environment-slots",
+    "selected_cases_passed": 4,
+    "backends_per_case": 2,
+    "selected_suite_sha256": "1dcf49f3721825335b2d93eb4726398be656f90476e5df0f0d1b5906dd7239a1",
+    "case_journal_sha256": "3f8411d4744912dd03b7ae21d129997f5d1fa3f704290f61d5d81c4849e4be57",
+    "shape_family": "nested_thunk_frames",
+    "shape_builds_passed": 30,
+    "shape_expected_outputs_checked": 90,
+    "positive_widths": [
+      15,
+      16,
+      24,
+      32
+    ],
+    "shape_wall_medians_s": {
+      "mlf": [
+        0.3718303,
+        0.3758079,
+        0.3914041,
+        0.4528146
+      ],
+      "ghc": [
+        0.5236443,
+        0.5498829,
+        0.6248766,
+        0.639889
+      ]
+    },
+    "shape_growth_verdict": "unmet",
+    "shape_growth_checks": {
+      "all_positive_medians_lower": true,
+      "lower_ols_point": true,
+      "lower_endpoint_point": true,
+      "lower_power_point": false,
+      "lower_ols_95": true,
+      "lower_power_95": false,
+      "peak_rss_at_most_ghc": true,
+      "peak_rss_slope_at_most_ghc": false,
+      "peak_rss_slope_delta_95_at_most_zero": false
+    },
+    "shape_receipt_sha256": "e8dba25e9dd8810756d3c712d0eac6d6c6e92d7ce108a0bbf4526f30052a6a57",
+    "shape_growth_sha256": "e9348928bb0c3f5910ed9df56c7dcefd9e96c9e361411b2c3d358ab1d6f345e8",
+    "shape_harness_tests_passed": 166,
+    "shape_harness_log_sha256": "530b991f517f41dda1df22161bfb93c84b7580eafdd202b1eb1f84825ece0432",
+    "standalone_forwarded_sites_width15_width16_width28_forced29": [
+      0,
+      12,
+      12,
+      0
+    ],
+    "standalone_fixture_sha256": "f12ef42e789c247e64e945657f0f17485f033942e13ca29b3ca5a096d2ac743c"
+  },
+  "targeted_runtime": {
+    "iterations": 30000,
+    "checked_inputs_per_generated_compiler": 5,
+    "selectors": [
+      {
+        "selector": 0,
+        "parent_candidate_sites": [
+          0,
+          42
+        ],
+        "parent_candidate_wall_median_s": [
+          0.0457047,
+          0.0203086
+        ],
+        "generated_compilers_receipt_sha256": "0a99815fbd08a4acf6437f606a973b2e1a1a0c94026f3e141f2d91cd0e81602f",
+        "execution_receipt_sha256": "c20c9b5971c3e29740c73f9abf55ebca56943350b858aacc0232b63b081ffe95"
+      },
+      {
+        "selector": 3,
+        "parent_candidate_sites": [
+          0,
+          42
+        ],
+        "parent_candidate_wall_median_s": [
+          0.0461061,
+          0.0195162
+        ],
+        "generated_compilers_receipt_sha256": "1d2382a7392a6ad10dbeaaeddcfb507c817598c9046c1662209bb7a33f8fb346",
+        "execution_receipt_sha256": "736046e8983c618ebd5b2d694f2e5f55681cbe35fedd12e0bf8b2f4e92219931"
+      },
+      {
+        "selector": 4,
+        "parent_candidate_sites": [
+          0,
+          42
+        ],
+        "parent_candidate_wall_median_s": [
+          0.0468243,
+          0.0193771
+        ],
+        "generated_compilers_receipt_sha256": "d63a8328d824a72cb93f6239164ba1d1ac58d5db67a31900986c159c3e91f607",
+        "execution_receipt_sha256": "cd3c8afb746065215286f2e6aa570b8fb0f38b0d669d01cfa2aef858bed83707"
+      }
+    ]
+  },
+  "representative_runtime": {
+    "logical_cpu": [
+      12
+    ],
+    "blocks_per_case": 8,
+    "order": "ABBA, BAAB alternating",
+    "ratio": "candidate over parent, wall time; two-sided 95% t interval of block log ratios",
+    "ratios_and_intervals": {
+      "emlf-type": [
+        0.9676671,
+        0.8149722,
+        1.1489712
+      ],
+      "emlf-llvm": [
+        0.9941622,
+        0.6067666,
+        1.6288939
+      ],
+      "binary-trees": [
+        0.9985396,
+        0.9638981,
+        1.0344261
+      ],
+      "spectral-norm": [
+        0.9884393,
+        0.9674135,
+        1.009922
+      ],
+      "fasta": [
+        1.0052452,
+        0.9921149,
+        1.0185494
+      ]
+    },
+    "identical_ir_zero_site_programs": [
+      "binary-trees",
+      "fasta",
+      "spectral-norm"
+    ],
+    "raw_receipt_sha256": "5c866277ec0b59b1a45f19ae2e378927f8172f44b9d736cce600cef0ebcd7560"
+  },
+  "full_ir_audit_sha256": "24b6dd9939a2fee6134fd49da2bc39e4e6f7a552200d8572ed091d93426d16e0",
+  "full_ir_forwarding_sites": {
+    "own_source": 1005,
+    "frozen": 1001
+  }
+}

@@ -27,7 +27,7 @@ The `CI` workflow runs on every pull request, merge queue group and push to
   provenance, smoke-receipt failure regressions and checksum-pinned actionlint
   1.7.12 workflow validation.
 - **Compiler source smoke**: five cases against the checkout compiler frontend
-  and target checkers, interpreted by the verified published seed on Linux x64.
+  and target checkers, compiled from the shared sources by the authenticated GHC 9.14.1 producer on Linux x64.
 - **Native Windows runtime**: compact-GC runtime, filesystem and reproducible
   object/executable checks, plus the 22 native build-runner cases and dynamic
   process-scope lifecycle suite on Windows.
@@ -43,15 +43,16 @@ The `CI` workflow runs on every pull request, merge queue group and push to
   omit these expensive steps by default and record `not-executed`. Maintainers
   explicitly opt in by applying the `ci:async-parity` label.
 
-The aggregate runs even when a prerequisite fails and requires all six
-prerequisites to report `success`. Required pull-request and merge-queue jobs
+The aggregate runs even when a prerequisite fails. On an ordinary run,
+every required job must report `success`, including each compiler preparation
+and backend job described below. Required pull-request and merge-queue jobs
 use Linux or Windows, so the smaller macOS runner pool cannot queue the merge
 gate. Main pushes and non-Windows-only manual runs additionally execute the
 runner, native async and complete async-language gates on macOS; every selected
 matrix entry must pass.
 Failed, cancelled or skipped prerequisites cannot produce a passing gate.
 There are no path filters on the required workflow or lightweight native
-checks. The async-language job itself always participates in the six-job gate;
+checks. The async-language job itself always participates in the gate;
 only its expensive steps can be omitted after a successful explicit policy decision.
 Manual dispatches retain
 the Windows-only mode; either `full_validation` or the compatible `self_host`
@@ -67,36 +68,19 @@ campaign even for documentation-only changes. Main pushes, merge queues and
 non-Windows-only manual runs retain async coverage. Fast runtime, build-runner,
 metadata and source-smoke checks are unchanged.
 
-The cheap async policy job remains part of the strict six-job aggregate gate.
+The cheap async policy job remains part of the aggregate gate.
 Malformed or missing PR event/commit/label metadata fails the cheap selector
 without executing parity; the strict aggregate then fails.
 Its uploaded decision states `not-executed` when parity is omitted; this is not
 an async pass or full qualification. See [the exact policy](ci-async-policy.md).
 The older dated change-scope census is historical; its checker reports current
 selector identities separately and requires the current policy controls.
-### Released-seed primitive transition
+### Current seed
 
-Shared-source checkouts first use the verified frozen shared-source bridge in
-`bootstrap-manager.sh`, passing actual seed bytes rather than the timing wrapper.
-The produced shared-aware compiler and manager then perform the locked root
-build. The enclosing cold transition and linker remain in the timing/RSS budget.
-
-For older, legacy-source checkouts, the complete qualification producer starts from the independently pinned seed,
-but that released compiler predates `processSupervisor`. `timed-bootstrap.sh`
-therefore runs the same isolated stage-1 bridge and real stage-2 compiler
-transition as the async-language gate before its locked root build. It verifies
-the capability receipt and compiler/manager/helper hashes, then uses the real
-stage-2 compiler and current manager to produce the ordinary root build report,
-native tools and checked portable LLVM. A stage-1 shim is never the exported
-qualification candidate. The later authenticated candidate rebuild, shared
-runner preparation and six-campaign receipts remain unchanged.
-
-The cold transition is included in the existing bootstrap RSS budget and timing
-summary, together with the checked root build and native helper. Its enclosing
-timing row includes stage-2 child calls; it must not be added to overlapping
-per-command totals. Both bootstrap callers retain the transition's source input
-hashes, capability and tool identities, build reports, command diagnostics and
-cache proof records, including on failure.
+The macOS producer builds the temporary native seed from GHC 9.14.1 and the
+checkout's locked target graph. Linux and Windows link the checked portable
+LLVM on their own platforms. The native timing, qualification and packaging
+gates then exercise those candidates. See the [bootstrap contract](shared-source/Bootstrap-and-CI.md).
 
 ## Enforce before merging
 
@@ -107,12 +91,72 @@ configure repository branch protection.
 
 ## Required compiler source coverage
 
-CI verifies the Linux x64 v0.3.0 seed archive, executables and source commit
-from `.github/smoke-seed-linux.env`. Existing macOS jobs retain their separate
-pin and the historical bootstrap default is unchanged. That seed interprets `tests/PRQuickMain.emlf`, importing the checkout's
-`Bootstrap.Compiler`, current xMLF checker and frozen independent checker through
-the split library search roots. It does not build new compiler, package-manager
-or campaign executables.
+CI runs the source harness from the authenticated direct GHC build. After
+the O0 producer finishes, three jobs run the routine, parity, and native
+lifecycle checks alongside the shared backend suite build. The routine and
+parity checks install the GHC SDK they use. Each job keeps its own reports
+in `source-smoke-evidence-ghc-O0-checks-<role>`, including reports available
+after a failure. After packing, uploading and publishing the backend suite,
+`backends-suite` optionally warms the content-addressed driver cache
+(`backend-drivers-v2-*`, keyed on the transitive driver package sources, C
+runtime/headers, trace source, native environment, host toolchain and O0
+producer binaries) before any shard starts. This optional warm step can fail
+independently of the backend suite build.
+
+Eight GHC O0 jobs select disjoint backend families in catalog order. Shard 2
+requires the successful parity receipt and shard 3 requires the lifecycle
+receipt. Each preparation records its result before uploading evidence.
+If that upload alone fails, the corresponding shard can still run for
+diagnostics, and the failed preparation job fails the PR gate. A failed
+campaign or a cancelled run blocks the corresponding shard. Shards 1,
+4, 5, 6, 7, and 8 start after O0 and the shared suite finish.
+That preserves backend diagnostics on shard 1 if an independent routine
+check fails. GHC O2 runs its optimizer profile independently. The PR gate
+checks the three preparation receipts and all eight shard outputs. Each
+shard publishes its output only after reconciling case IDs, labels and both
+observations for every catalog coordinate.
+
+The backend suite producer receives the current run's GHC O0 tools and builds
+the native `backends` target once. Before the manager invocation it can import
+entries from a prior successful `Prepare shared backend suite` job on a push to
+`main`. The restore verifies the producing run, attempt, job, cache key and
+archive digest before installing candidate entries. An unavailable or rejected
+cache takes the cold build path. The manager checks the current checkout and
+records its actual decisions in a fresh build report. Only a push to `main`
+can publish a cross-run cache and its authority after the current suite upload.
+
+The current producer uploads the cache entries in its own build report and the
+native crate objects referenced by the published target's checked and emitted
+plans. A warm build can reuse a checked crate without recording a separate
+build decision for its native object. For each such object the producer
+checks its contract and content digests against the current plan and its cache
+stamp against the authenticated main archive. Each shard waits for the
+producer, prepares and verifies its drivers on its own runner, imports the
+suite artifact by ID, digest, and producer attempt, and invokes its usual
+`compiler-tests select`. The manager checks its local inputs and publishes
+a fresh invocation report before executing the selected families. Shards
+can rebuild their drivers on a cache miss. If driver preparation fails on a
+shard, the job fails and still attempts the suite import and backend tests
+for diagnostics. A failed suite import blocks selection. Compare workflow
+creation to gate completion and total runner-seconds, including the three jobs' setup
+and evidence uploads, the cache transfers, and each manager's actual hits.
+
+The partitioner assigns the longest estimated family to the least-loaded job.
+The 53 backend families split `backends/primitive-runtime` into
+`backends/primitive-runtime`, `backends/primitive-failures` and
+`backends/primitive-host-io`, and split `backends/numeric-runtime` into
+`backends/numeric-runtime` and `backends/numeric-failures`, preserving the
+exact 541 distinct fixtures and 599 paired interpreter/LLVM rows.
+Family weights use mean elapsed wall time from the archived O0 case logs and
+interpreter/LLVM observation timestamps of completed GitHub-hosted runs
+[46680972283](https://github.com/mlf-lang/mlf/actions/runs/46680972283) and
+[46694621117](https://github.com/mlf-lang/mlf/actions/runs/46694621117).
+Because routine, parity and lifecycle checks run in separate jobs, shards 1 and
+4–8 carry zero campaign offset, while shards 2 and 3 carry warm-suite start
+offsets (996s and 1614s) corresponding to the gap between `parity-checks` /
+`lifecycle-checks` and a warm `backends-suite` restore. Compare whole-job
+durations after changing the partition, including cold builds, warm suite cache
+reuse and shard start dependencies.
 
 Five fixed cases exercise:
 
@@ -138,13 +182,12 @@ suite compiles the reusable supervisor directly and covers the scope API as well
 as the preserved static adapter. Compiler/interpreter parity requires the
 separate new-primitive bootstrap and MLF-level suite; the C jobs alone do not
 claim it. The separate required async language job supplies that evidence using
-`scripts/bootstrap-async.sh`, `tests/fixtures/async-completion/check.sh`,
+`tools/shared/prepare_async_ghc.py`, `tests/fixtures/async-completion/check.sh`,
 `tools/release/test-async-process.sh` and `tools/release/test-async-task.sh`.
 `tools/release/test-async-package.sh` separately builds a native consumer through
 the real checked library interfaces, replays its cache and rejects access to
 hidden constructors and mixed-type fibers through those same interfaces.
-Its two-generation native bootstrap also builds an interface-compatible package
-manager and has a separate 120-minute job bound; the
+Its GHC producer supplies the matching compiler, package manager and scheduler; the
 existing compiler source-smoke job and its 900-second command watchdog are
 unchanged. A source-smoke timeout remains a failing prerequisite even when all
 async checks pass. The language job uploads immutable snapshot identities,
@@ -231,8 +274,7 @@ version tag and pass that same tag. The tag must resolve to the workflow's exact
 SHA so artifact provenance cannot silently refer to a different source. A manual
 `platform-release.yml` run with `validation_only=true` is an explicit release
 rehearsal: it builds and relocates all SDKs but never publishes or creates tags.
-Main CI already supersedes older runs on the same branch, including its complete
-qualification workflow. Release rehearsals also cancel older rehearsals on the
+Main CI supersedes older runs on the same branch. Release rehearsals also cancel older rehearsals on the
 same branch, even across different commits; other branches remain independent.
 Actual releases are serialized by immutable tag and do not cancel an active
 release. The reusable qualification workflow has no separate concurrency group,
@@ -245,25 +287,16 @@ See [release instructions](releases.md). No branch-protection settings are chang
 
 ## Run locally
 
-On Linux x64 with GMP, jq and GitHub CLI, run the same source check as PR CI:
+On Linux x64 or Apple Silicon macOS with GHC 9.14.1 and native dependencies:
 
 ```sh
-tools/release/fetch-seed.sh .mlf-build/pr-seed-linux .github/smoke-seed-linux.env
-export MLF_COMPILER="$PWD/.mlf-build/pr-seed-linux/mlf-0.3.0-linux-x64/libexec/emlf"
-export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/pr-seed-linux/mlf-0.3.0-linux-x64/libexec/mlfpkg"
-tools/release/native-ci.sh source-smoke
+python3 -B tools/shared/build.py --bootstrap-only --build-dir .mlf-build/shared-ghc
+export MLF_GHC_BUILD_DIR="$PWD/.mlf-build/shared-ghc"
+python3 -B tools/testing/run.py source-smoke
+tools/release/native-ci.sh pr-smoke
 ```
 
-The existing Apple Silicon macOS local check remains available:
-
-```sh
-tools/release/fetch-seed.sh .mlf-build/pr-seed .github/smoke-seed.env
-export MLF_COMPILER="$PWD/.mlf-build/pr-seed/mlf-0.3.0-macos-arm64/libexec/emlf"
-export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/pr-seed/mlf-0.3.0-macos-arm64/libexec/mlfpkg"
-tools/release/native-ci.sh source-smoke
-```
-
-Use an unused seed-download directory. Each smoke invocation clears its success
+Each smoke invocation clears its success
 receipt before argument, runtime-profile or native environment validation,
 including when a smoke helper is invoked directly. Fifteen isolated regression
 checks cover these early failures and missing seeds across all three smoke groups.
@@ -309,6 +342,33 @@ is separate under `.mlf-build/extended-pr-smoke/`. Its checkout manager builds
 the explicit test targets with the shared checked cache; the campaign receives
 that manager through `--manager` and records the native helper separately. The
 six full root groups and release qualification are unchanged.
+
+### Release and workflow controls
+
+`tools/release/check.sh` runs `release-ci-policy`, `release-native-ci-partition`,
+`release-macos-toolchain-workflow`, `release-setup-macos` and
+`release-unit-evidence`. For a focused check of the [hosted matrix](#required-compiler-source-coverage),
+run the schedule case against the checkout workflow.
+
+```sh
+python3 -B tools/testing/run.py release-native-ci-partition --exact release/native-ci-partition/schedule
+```
+
+The metadata job also runs `release-unit-evidence` with jq 1.8.2 first on
+`PATH`. The O0 routine shard runs the build-receipt regression against its
+own GHC-built helper:
+
+```sh
+python3 -B tools/testing/run.py release-build-receipts -- \
+  --executable .mlf-build/shared-ghc/bin/build-receipts --output .mlf-build/suite-receipt-regression
+```
+
+For the separately provisioned [formatter check](shared-source/Formatter-Compatibility.md),
+list the corpus with `python3 -B tools/testing/run.py formatter-compatibility --list`.
+Run `python3 -B tools/testing/run.py formatter-compatibility --exact formatter/control/parser-rejection`
+to exercise that control alone.
+The [developer checks](../CONTRIBUTING.md) expose their own selectors, for example
+`python3 -B tools/dev.py check-tools --suite release-developer-process --list`.
 
 ## Timing and evidence
 

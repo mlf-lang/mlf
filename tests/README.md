@@ -1,8 +1,5 @@
 # Native MLF compiler tests
 
-For suite migration, CI deduplication and timing comparisons, follow the
-[test migration roadmap](../docs/test-migration-roadmap.md).
-
 Historical source and release certification has been retired from current
 qualification. See [retirement and archival reproduction](../docs/testing-history-retirement.md)
 for the preserved behavior checks and the Git snapshot of the old audits.
@@ -28,10 +25,11 @@ lines on both paths, including recursion, tuple arities, do patterns and lazy
 fields. Its source and expected output are `fixtures/tuple-list-runtime.*`;
 logs and generated LLVM default to `.mlf-build/tuple-list-runtime/`.
 
-The ordinary CI routine uses one GHC O0 producer for source smoke, direct-host
-checks, TupleList, Figure 12, parity and the interpreter/LLVM backend matrix.
-The optimizer profile retains its O2 checks and measured compiler-shape
-comparison. The Windows runtime and native C lifecycle jobs run their own
+Six GHC O0 shards divide the interpreter/LLVM backend matrix. The routine
+shard also runs source smoke, direct checks, TupleList and Figure 12. The
+second shard runs the parity corpus and the third runs lifecycle contracts.
+The separate GHC O2 profile retains optimizer checks and the measured
+compiler-shape comparison. The Windows runtime and native C lifecycle jobs run their own
 platform adapters. Manual CI with `full_validation` or `self_host` enabled
 runs native qualification. Explicit release workflows also rehearse packaging
 and relocation. [CI policy](../docs/ci.md)
@@ -56,8 +54,8 @@ and report paths, and fingerprints the manager and runner separately.
 The shared source tree supplies both the GHC-hosted compiler and the native
 self-built compiler. Python dispatches specialized producers through the
 [external test catalog](external-suites.json). C fixtures live in `tests/native/`.
-The [Phase 1 handoff](../docs/test-migration-phase-1/README.md) records the
-coverage mappings and comparison commands.
+See [comparing suite migrations](#comparing-suite-migrations) for the evidence
+needed when changing a campaign or sharing its setup.
 
 The reusable [`mlf-test` library](../testing/README.md) provides `Test.Case`,
 `Test.Assert` and `Test.Runner`. `int-set-unions` is the first focused runner
@@ -197,7 +195,7 @@ wrapper chooses 4 for port on hosts with at most 8 GiB RAM, while preserving the
 | --- | --- | --- |
 | unit | CoreCratesMain, CoreSolverMain, CoreLanguageMain, CoreModulesMain, Figure12SuiteMain, HarnessMain, TestFrameworkMain, RegexMain | framework API/CLI contracts; 746 compiler checks; 6712 Algorithm W cases represented by 6703 executions; annotations, crate resolution, SCC queries and codegen caching, POSIX/Windows crate paths and native cache commands, indexed optimizer and legacy differential checks; all 43 Figure 12 labels with 41 distinct executions and 36 controls; 73 benchmark/bootstrap/release/cache harness observations including three cache regression families; 56 regex actions |
 | packages | PackagesMain | 79 completed cases: 22 resolver checks; 29 compiler integration cases, including native PGO isolation, shared cache survival, corruption recovery and source invalidation; 28 checked-release cases covering source-free builds, relocation, shared dependencies, compatibility, pins, damaged artifacts, GitHub fetching, offline cache repair and packed asset validation; target dependency/instance selection; scheduler diamond and variant deduplication, jobs 1/2/4 equivalence, concurrent cache publication, failure recovery, empty graphs and target-name collisions; 22 native runner lifecycle and protocol checks |
-| backends | BackendSuiteMain | 541 fixtures and 593 execution rows on interpreter and LLVM, compact-GC layout |
+| backends | BackendSuiteMain | 541 fixtures and 599 execution rows on interpreter and LLVM, compact-GC layout |
 | port | PortMain, ReferencesMain | 25 LLVM fixtures with compact-GC, six reference programs, generated inference input equality |
 | parity | CorpusMain, CheckTarget | All 7086 prescribed acceptance/type/rejection cases, 7075 distinct source compilations, and 80 runtime rows on both backends |
 | self-host | Tests.CompilerTests | Fresh next-stage compiler build and LLVM/native binary fixed point |
@@ -293,7 +291,7 @@ prepare only their selected fixtures and use a partial manifest pinned to those
 names. Full Port still requires all 25 fixtures and rejects a partial manifest.
 Some Backends families exercise compiler/type/rejection contracts without
 runtime rows. They require nonempty completed-family evidence; the full backend
-matrix still requires all 593 rows on both backends.
+matrix still requires all 599 rows on both backends.
 
 Backends checks each selected case's runtime row count against its reviewed
 catalog entry. The reverse-complement and k-nucleotide input tables compile
@@ -542,7 +540,7 @@ coverage checks still apply.
 The [matrix cleanup](../docs/test-matrix-cleanup.md) records the deliberate removal
 of compiler-scale outer interpretation, exact empty-input deduplication and
 small semantic matrices with separate scale regressions. The compact-GC layout,
-all 25 port fixtures and all 593 differential backend rows remain.
+all 25 port fixtures and all 599 differential backend rows remain.
 
 ## Dynamic process scopes
 
@@ -655,3 +653,59 @@ access the network themselves. Actionlint continues to check the complete Action
 schema; behavioral controls check routing, command arguments, failure handling
 and retained evidence. Display names, YAML key order and scalar presentation are
 not assertions.
+
+## Comparing suite migrations
+
+The framework cutover used baseline `720dd649627fbf8b19c7447493a4fdf6fd05eb39`.
+Its Phase 1 handoff recorded implementation and static inspection. To close
+a comparison, retain the baseline and candidate revisions, exact commands,
+producer, platform, flags, selection and cache state for each affected suite.
+Use separate build directories. The [archive index](../docs/testing-history-retirement.md#reconciliation-and-migration-records)
+links the original mapping and commands for all 15 areas.
+
+From the checkout root, list the current external suites with
+`python3 -B tools/testing/run.py --list`. Use
+`python3 -B tools/testing/run.py SUITE --report REPORT -- [producer arguments]`
+to retain the results of a run. The root package targets and their contracts
+are listed above. The old `benchmark-predecessor-main` and
+`benchmark-predecessor-declid` commands belong to the historical comparisons.
+Current benchmark input checks run with
+`python3 -B tools/testing/run.py benchmark-migration-contract`.
+
+| Area | What to compare on the two revisions |
+| --- | --- |
+| TupleList | Ordered IDs, grouped arities, exact selection, shared type/runtime compilation and the interpreter/LLVM fixture. |
+| Core | Each partition and the full union, aliases and generated-loop multiplicities, continuation after failure and partial evidence after interruption. |
+| Figure 12 | Paper labels, shared expressions, independent type or rejection, and the row identified by a wrong expectation. |
+| Parity corpus | All prescribed inputs and runtime rows, independently checked targets and both backend results. Exercise a missing row and an interrupted batch. |
+| Backends | Each fixture and backend coordinate, exit status, IO events, remaining input and diagnostics. Keep both results when only one backend fails. |
+| Port | Every fixture's reference output and checked target. Change a producer input to verify invalidation and count cold and warm preparations and links. |
+| Regex and libraries | Regex outputs and rejections, int-set inputs, full and exact selection, and a deliberately failing expectation. |
+| Framework and process | Assertion failure, crash, timeout, stale or missing reports, cleanup failure and real descendant joins. |
+| Harness | Family membership, selected and full scope, invalid evidence, fixture construction and helper starts. |
+| Package integration and distribution | Resolver errors, cold and warm cache transitions, concurrent writers and damaged releases in independent roots. |
+| Self-host and bootstrap | Fresh stages on supported seed routes, producer and artifact identities, fixed points and rejection of a mismatched stage. |
+| Direct language and smoke | Actual profile selection, source rejection, malformed target, host-specific failure and time to first failure. |
+| Native runtime and async | Required platforms, traces, signals, cancellation, interruption and cleanup in real processes. |
+| Tooling, platform and release | Actual platform rehearsals, failed command status, missing output, truncated reports, installation and relocation. |
+| Benchmarks and performance gates | Original workloads, raw samples, optimization flags and thresholds. Exercise incorrect output and a failing threshold. |
+
+Compare discovery with the IDs actually executed. Preserve the independent
+oracle, expected bytes and failure phase, fixture provenance, and ordered steps
+for stateful cases. When replacing a source-shape assertion, exercise both a
+behavior-preserving edit and a defect that the replacement must detect. Retain
+raw reports, partial results and cleanup outcomes. Mark missing platform runs
+or outstanding comparisons explicitly.
+
+For timing comparisons, hold inputs, toolchain, parallelism and cache policy
+constant. Separate cold and warm runs, setup and execution, compilation counts
+and process launches. Repeat noisy samples and report their spread. Record
+total runner-minutes separately from elapsed time to the last required check.
+Use the [application benchmark contract](../tools/bench/MIGRATION-VALIDATION.md)
+and [compiler-shapes guide](../tools/performance/compiler-shapes/README.md)
+for their respective workloads.
+
+Use the [CI profiles](../docs/ci.md) for routine GHC O0 semantics and focused
+O2 controls. Native self-host, platform and release claims require their own
+execution receipts. Use the [native qualification and SDK commands](../docs/releases.md#replaying-native-qualification-and-sdk-smoke)
+for a release comparison and the [contributor checks](../CONTRIBUTING.md) for local validation.

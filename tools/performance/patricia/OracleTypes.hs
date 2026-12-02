@@ -1,6 +1,6 @@
 {-# LANGUAGE PatternSynonyms, ViewPatterns #-}
 -- Test-only representation bridge. No candidate container helper is imported.
--- Frozen BST algorithms keep their bodies; only their Types import is redirected.
+-- Rank and projection tests use an ordered map view of the graph fields.
 -- Views inspect keys and shape, never map payloads. Partial/corrupt container
 -- spines are outside this bridge; direct demand/corruption controls cover them.
 module OracleTypes

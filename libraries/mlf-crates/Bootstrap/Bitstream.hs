@@ -741,13 +741,19 @@ module Bootstrap.Bitstream (
   -- paths through the atom matcher and node interner. Work is still charged
   -- on every input occurrence.
   planTasks :: Limits -> [] EncodeTask -> [] Int -> PlanState -> Either String ((,) ([] Int) PlanState);
-  planTasks limits tasks stack state = case planStep limits tasks stack state of {
+  planTasks limits tasks stack state = case advancePlan limits tasks stack state of {
     Left message -> Left message;
     Right (PlanFinished roots result) -> Right ((,) roots result);
     Right (PlanMore pending values next) -> planTasks limits pending values next
   };
   planStep :: Limits -> [] EncodeTask -> [] Int -> PlanState -> Either String PlanProgress;
   planStep limits tasks stack state = case tasks of {
+    (:) (EncodeValues depth ((:) value more)) rest -> continuePlan
+      ((:) (EncodeOne depth value) ((:) (EncodeValues depth more) rest)) stack state;
+    _ -> advancePlan limits tasks stack state
+  };
+  advancePlan :: Limits -> [] EncodeTask -> [] Int -> PlanState -> Either String PlanProgress;
+  advancePlan limits tasks stack state = case tasks of {
     [] -> Right (PlanFinished stack state);
     (:) task rest -> let {
       -- An atom remembered by the ordinary scheduler leaves its ID on the stack.
@@ -770,8 +776,7 @@ module Bootstrap.Bitstream (
       };
       EncodeValues depth values -> case values of {
         [] -> continuePlan rest stack state;
-        (:) value more -> continuePlan
-          ((:) (EncodeOne depth value) ((:) (EncodeValues depth more) rest)) stack state
+        (:) value more -> planOne limits depth value ((:) (EncodeValues depth more) rest) stack state
       };
       EncodeClose tag 1 -> case stack of {
         (:) child restStack -> planEntry limits rest restStack (ENode tag [child]) state;

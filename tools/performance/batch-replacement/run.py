@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Independent exact/demand controls against a frozen authenticated O2 producer.
 
-Only private renamed Optimize modules and the independent Main are compiled.
+Only the exact check for frontend-produced IO terms needs the historical module.
 There is no demand instrumentation and this runner makes no timing assertion.
 """
 from __future__ import annotations
 import argparse
-import hashlib
 from pathlib import Path
 import shutil
 import sys
@@ -62,14 +61,14 @@ def main():
             producer_pins = H.file_pins(producer / 'objects')
             H.require({str(Path(p).relative_to(producer)): h for p, h in producer_pins.items()} == auth['object_inputs'],
                       'exact authenticated object inventory required')
-            if args.baseline_source:
-                oracle = args.baseline_source.resolve() / MODULE
-                frozen = oracle.read_bytes()
-            else:
-                oracle = HERE / 'oracles/Optimize.hs'
-                frozen = oracle.read_bytes()
-            H.require(hashlib.sha256(frozen).hexdigest() == BASELINE_SHA256, 'exact pinned independent baseline oracle required')
-            originals = {'LegacyOptimize': oracle, 'CandidateOptimize': ROOT / MODULE}
+            originals = {'CandidateOptimize': ROOT / MODULE}
+            authored_reference = 'exact-pass-optimize-seeds' in checks
+            if authored_reference:
+                oracle = (args.baseline_source.resolve() / MODULE if args.baseline_source
+                          else HERE / 'oracles/Optimize.hs')
+                H.require(H.sha(oracle) == BASELINE_SHA256, 'exact authored IO reference required')
+                originals['LegacyOptimize'] = oracle
+                record.update(baseline_revision=BASELINE_REVISION, baseline_sha256=BASELINE_SHA256)
             transformed = []
             transformations = {}
             for name, source in originals.items():
@@ -88,11 +87,11 @@ def main():
             changed_fixture = original_fixture.replace(b'module Main where', b'module IOFixture where').replace(b':: Integer ->', b':: B.Int ->').replace(b'-> Integer ->', b'-> B.Int ->')
             H.require(changed_fixture.replace(b'module IOFixture where', b'module Main where').replace(b':: B.Int ->', b':: Integer ->').replace(b'-> B.Int ->', b'-> Integer ->') == original_fixture, 'fixture rename/type-adapter reversibility')
             fixture.write_bytes(changed_fixture)
-            inputs = [helper, HERE / 'run.py', HERE / 'Main.hs', fixture_source, fixture, *originals.values(), *transformed,
+            expectations = HERE / 'BatchExpectations.hs'
+            inputs = [helper, HERE / 'run.py', HERE / 'Main.hs', expectations, fixture_source, fixture, *originals.values(), *transformed,
                       producer / 'receipt.json', producer / 'host.o', producer / 'supervisor.o']
             pins = {str(p): H.sha(p) for p in inputs}
             record.update(inputs=pins, producer=str(producer), producer_source=str(producer_source),
-                          baseline_revision=BASELINE_REVISION, baseline_sha256=BASELINE_SHA256,
                           transformations=transformations, producer_object_inventory=producer_pins)
             save()
             objects = dest / 'objects'
@@ -124,7 +123,9 @@ def main():
                 save()
             ghc = auth['ghc']['path']
             record['private_module_optimization'] = args.optimization
-            for source in [*transformed, fixture, HERE / 'Main.hs']:
+            if authored_reference:
+                flags.append('-DAUTHORED_IO_REFERENCE')
+            for source in [*transformed, fixture, expectations, HERE / 'Main.hs']:
                 run('compile-' + source.stem, [ghc, *flags, '-c', str(source)])
             executable = dest / 'batch-controls'
             H.check_pins(copied_pins)

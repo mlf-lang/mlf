@@ -144,6 +144,8 @@ verify() {
   verify_artifacts
   for tool in emlf mlfpkg; do
     verify_publication .mlf-build/build-report.json "$tool" ".mlf-build/bin/$tool"
+    identity=$(".mlf-build/bin/$tool" --implementation-identity)
+    test "$identity" = 'MLF/shared-haskell-v1 native-MLF'
   done
   test "$(.mlf-build/bin/mlf-build-runner --protocol-version)" = 1
   helper_hash=$(digest .mlf-build/bin/mlf-build-runner)

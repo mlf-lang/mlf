@@ -48,6 +48,10 @@ try {
     Copy-Item -LiteralPath "$Seed/SHA256SUMS" -Destination "$Output/seed/LLVM-SHA256SUMS"
     $compiler = "$Output/seed/bin/emlf.exe"
     $manager = "$Output/seed/bin/mlfpkg.exe"
+    foreach ($tool in @($compiler, $manager)) {
+        $identity = Invoke-ReleaseCommand $tool @('--implementation-identity') "$tool.identity.log" $root
+        Assert-Release ($identity.Trim() -eq 'MLF/shared-haskell-v1 native-MLF') 'Portable LLVM produced an unexpected tool identity'
+    }
     Write-ReleaseTestEvent $suite $testCase pass @{compiler_sha256=(Get-ReleaseHash $compiler);manager_sha256=(Get-ReleaseHash $manager)}
     $testCase = 'bootstrap/windows/native-manager'
     & "$PSScriptRoot/bootstrap-manager.ps1" -Compiler $compiler -Manager $manager -Clang $Clang -Output "$Output/manager-bootstrap"

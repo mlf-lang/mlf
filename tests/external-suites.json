@@ -523,16 +523,6 @@
     "prefix": "python-crate-query-graph-verify/",
     "exact": true
   },
-  "python-frozen-query": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/source-key-builtins/test_frozen_query.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-frozen-query/",
-    "exact": true
-  },
   "python-full-compiler-contract": {
     "command": [
       "python3",
@@ -641,6 +631,16 @@
     ],
     "kind": "unittest",
     "prefix": "python-release-ghc-install-cleanup/",
+    "exact": true
+  },
+  "python-release-ghc-snapshot": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/release/test-ghc-snapshot.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-release-ghc-snapshot/",
     "exact": true
   },
   "python-shared-artifact-binary-modular": {
@@ -792,6 +792,26 @@
     ],
     "kind": "unittest",
     "prefix": "python-shared-utf8-batch-worker/",
+    "exact": true
+  },
+  "python-testing-backend-shard": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/testing/test_backend_shard.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-testing-backend-shard/",
+    "exact": true
+  },
+  "python-testing-backend-suite-cache": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/testing/test_backend_suite_cache.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-testing-backend-suite-cache/",
     "exact": true
   },
   "python-testing-driver-cache": {

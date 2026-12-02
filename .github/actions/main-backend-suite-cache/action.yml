@@ -1,0 +1,67 @@
+name: Restore or publish the main backend suite cache
+description: Authenticate a prior main build or publish the successful producer's exact current suite archive
+inputs:
+  operation:
+    description: restore or save
+    required: true
+  suite-digest:
+    description: Digest of the current run's packed suite, required when saving
+    required: false
+runs:
+  using: composite
+  steps:
+    - id: keys
+      shell: bash
+      continue-on-error: true
+      env:
+        OPERATION: ${{ inputs.operation }}
+      run: python3 -B tools/release/ghc-snapshot.py keys suite 0
+    - id: restore
+      if: inputs.operation == 'restore' && steps.keys.outcome == 'success' && steps.keys.outputs.key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/suite.zip
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.source }}
+          ${{ steps.keys.outputs.family }}
+    - name: Verify the main suite authority and import its entries
+      if: inputs.operation == 'restore' && steps.restore.outcome == 'success' && steps.restore.outputs.cache-matched-key != ''
+      shell: bash
+      continue-on-error: true
+      env:
+        MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        GH_TOKEN: ${{ github.token }}
+      run: python3 -B tools/release/ghc-snapshot.py restore suite 0
+    - name: Stage the suite archive uploaded by this producer
+      id: stage
+      if: inputs.operation == 'save' && steps.keys.outcome == 'success' && steps.keys.outputs.save == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      continue-on-error: true
+      run: cp --remove-destination --no-target-directory -- "$RUNNER_TEMP/backends-suite.zip" "$RUNNER_TEMP/suite.zip"
+    - id: save
+      if: inputs.operation == 'save' && steps.stage.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/suite.zip
+        key: ${{ steps.keys.outputs.key }}
+    - name: Authorize the saved suite digest
+      id: authorize
+      if: inputs.operation == 'save' && steps.save.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      continue-on-error: true
+      env:
+        EXPECTED_SHA256: ${{ inputs.suite-digest }}
+        CACHE_KEY: ${{ steps.keys.outputs.key }}
+      run: python3 -B tools/release/ghc-snapshot.py authorize suite 0
+    - name: Upload the main suite authority
+      if: inputs.operation == 'save' && steps.authorize.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      continue-on-error: true
+      with:
+        name: ghc-authority-suite-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/suite-authority.json
+        if-no-files-found: error
+        retention-days: 14

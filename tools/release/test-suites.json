@@ -262,7 +262,10 @@
       "release/seed-fetch/linux-x64/SOURCE_COMMIT",
       "release/seed-fetch/linux-x64/COMPILER_SHA256",
       "release/seed-fetch/linux-x64/MANAGER_SHA256",
-      "release/seed-fetch/unsupported-platform"
+      "release/seed-fetch/unsupported-platform",
+      "release/seed-fetch/benchmark/accepted",
+      "release/seed-fetch/benchmark/corrupt-archive",
+      "release/seed-fetch/benchmark/missing-archive"
     ]
   },
   "release-pr-gate": {
@@ -294,6 +297,86 @@
       "release/pr-gate/labeled/native/success",
       "release/pr-gate/labeled/native/pending",
       "release/pr-gate/labeled/native/missing",
+      "release/pr-gate/normal/routine-checks/failure",
+      "release/pr-gate/normal/routine-checks/cancelled",
+      "release/pr-gate/normal/routine-checks/skipped",
+      "release/pr-gate/normal/routine-checks/pending",
+      "release/pr-gate/normal/routine-checks/missing",
+      "release/pr-gate/labeled/routine-checks/failure",
+      "release/pr-gate/labeled/routine-checks/cancelled",
+      "release/pr-gate/labeled/routine-checks/success",
+      "release/pr-gate/labeled/routine-checks/pending",
+      "release/pr-gate/labeled/routine-checks/missing",
+      "release/pr-gate/normal/parity-checks/failure",
+      "release/pr-gate/normal/parity-checks/cancelled",
+      "release/pr-gate/normal/parity-checks/skipped",
+      "release/pr-gate/normal/parity-checks/pending",
+      "release/pr-gate/normal/parity-checks/missing",
+      "release/pr-gate/labeled/parity-checks/failure",
+      "release/pr-gate/labeled/parity-checks/cancelled",
+      "release/pr-gate/labeled/parity-checks/success",
+      "release/pr-gate/labeled/parity-checks/pending",
+      "release/pr-gate/labeled/parity-checks/missing",
+      "release/pr-gate/normal/lifecycle-checks/failure",
+      "release/pr-gate/normal/lifecycle-checks/cancelled",
+      "release/pr-gate/normal/lifecycle-checks/skipped",
+      "release/pr-gate/normal/lifecycle-checks/pending",
+      "release/pr-gate/normal/lifecycle-checks/missing",
+      "release/pr-gate/labeled/lifecycle-checks/failure",
+      "release/pr-gate/labeled/lifecycle-checks/cancelled",
+      "release/pr-gate/labeled/lifecycle-checks/success",
+      "release/pr-gate/labeled/lifecycle-checks/pending",
+      "release/pr-gate/labeled/lifecycle-checks/missing",
+      "release/pr-gate/normal/native-parity/failure",
+      "release/pr-gate/normal/native-parity/cancelled",
+      "release/pr-gate/normal/native-parity/skipped",
+      "release/pr-gate/normal/native-parity/pending",
+      "release/pr-gate/normal/native-parity/missing",
+      "release/pr-gate/labeled/native-parity/failure",
+      "release/pr-gate/labeled/native-parity/cancelled",
+      "release/pr-gate/labeled/native-parity/success",
+      "release/pr-gate/labeled/native-parity/pending",
+      "release/pr-gate/labeled/native-parity/missing",
+      "release/pr-gate/normal/native-lifecycle/failure",
+      "release/pr-gate/normal/native-lifecycle/cancelled",
+      "release/pr-gate/normal/native-lifecycle/skipped",
+      "release/pr-gate/normal/native-lifecycle/pending",
+      "release/pr-gate/normal/native-lifecycle/missing",
+      "release/pr-gate/labeled/native-lifecycle/failure",
+      "release/pr-gate/labeled/native-lifecycle/cancelled",
+      "release/pr-gate/labeled/native-lifecycle/success",
+      "release/pr-gate/labeled/native-lifecycle/pending",
+      "release/pr-gate/labeled/native-lifecycle/missing",
+      "release/pr-gate/normal/ghc-o0/failure",
+      "release/pr-gate/normal/ghc-o0/cancelled",
+      "release/pr-gate/normal/ghc-o0/skipped",
+      "release/pr-gate/normal/ghc-o0/pending",
+      "release/pr-gate/normal/ghc-o0/missing",
+      "release/pr-gate/labeled/ghc-o0/failure",
+      "release/pr-gate/labeled/ghc-o0/cancelled",
+      "release/pr-gate/labeled/ghc-o0/success",
+      "release/pr-gate/labeled/ghc-o0/pending",
+      "release/pr-gate/labeled/ghc-o0/missing",
+      "release/pr-gate/normal/backends-suite/failure",
+      "release/pr-gate/normal/backends-suite/cancelled",
+      "release/pr-gate/normal/backends-suite/skipped",
+      "release/pr-gate/normal/backends-suite/pending",
+      "release/pr-gate/normal/backends-suite/missing",
+      "release/pr-gate/labeled/backends-suite/failure",
+      "release/pr-gate/labeled/backends-suite/cancelled",
+      "release/pr-gate/labeled/backends-suite/success",
+      "release/pr-gate/labeled/backends-suite/pending",
+      "release/pr-gate/labeled/backends-suite/missing",
+      "release/pr-gate/normal/optimizer/failure",
+      "release/pr-gate/normal/optimizer/cancelled",
+      "release/pr-gate/normal/optimizer/skipped",
+      "release/pr-gate/normal/optimizer/pending",
+      "release/pr-gate/normal/optimizer/missing",
+      "release/pr-gate/labeled/optimizer/failure",
+      "release/pr-gate/labeled/optimizer/cancelled",
+      "release/pr-gate/labeled/optimizer/success",
+      "release/pr-gate/labeled/optimizer/pending",
+      "release/pr-gate/labeled/optimizer/missing",
       "release/pr-gate/normal/windows-runtime/failure",
       "release/pr-gate/normal/windows-runtime/cancelled",
       "release/pr-gate/normal/windows-runtime/skipped",
@@ -337,7 +420,29 @@
       "release/pr-gate/normal/empty",
       "release/pr-gate/labeled/empty",
       "release/pr-gate/normal/additional-job",
-      "release/pr-gate/labeled/additional-job"
+      "release/pr-gate/labeled/additional-job",
+      "release/pr-gate/normal/routine-checks/missing-receipt",
+      "release/pr-gate/normal/routine-checks/wrong-receipt",
+      "release/pr-gate/normal/parity-checks/missing-receipt",
+      "release/pr-gate/normal/parity-checks/wrong-receipt",
+      "release/pr-gate/normal/lifecycle-checks/missing-receipt",
+      "release/pr-gate/normal/lifecycle-checks/wrong-receipt",
+      "release/pr-gate/normal/shard-1/missing",
+      "release/pr-gate/normal/shard-1/substituted",
+      "release/pr-gate/normal/shard-2/missing",
+      "release/pr-gate/normal/shard-2/substituted",
+      "release/pr-gate/normal/shard-3/missing",
+      "release/pr-gate/normal/shard-3/substituted",
+      "release/pr-gate/normal/shard-4/missing",
+      "release/pr-gate/normal/shard-4/substituted",
+      "release/pr-gate/normal/shard-5/missing",
+      "release/pr-gate/normal/shard-5/substituted",
+      "release/pr-gate/normal/shard-6/missing",
+      "release/pr-gate/normal/shard-6/substituted",
+      "release/pr-gate/normal/shard-7/missing",
+      "release/pr-gate/normal/shard-7/substituted",
+      "release/pr-gate/normal/shard-8/missing",
+      "release/pr-gate/normal/shard-8/substituted"
     ]
   },
   "release-qualification-gate": {
@@ -475,6 +580,7 @@
     ],
     "ids": [
       "release/unit-evidence/valid",
+      "release/unit-evidence/sdk-archive",
       "release/unit-evidence/envelope/incomplete",
       "release/unit-evidence/envelope/wrong-implementation",
       "release/unit-evidence/envelope/wrong-group",
@@ -505,19 +611,6 @@
       "release/unit-evidence/rehashed-registry/total"
     ]
   },
-  "release-async-bootstrap": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-async-bootstrap.sh"
-    ],
-    "ids": [
-      "release/async-bootstrap/old-manager-rejection",
-      "release/async-bootstrap/failed-transition",
-      "release/async-bootstrap/retry-and-repeat",
-      "release/async-bootstrap/isolated-bridge"
-    ]
-  },
   "release-shared-bootstrap-dispatch": {
     "kind": "events",
     "command": [
@@ -526,26 +619,12 @@
     ],
     "ids": [
       "release/shared-bootstrap-dispatch/shared-dispatch",
+      "release/shared-bootstrap-dispatch/current-async-capabilities",
+      "release/shared-bootstrap-dispatch/source-change-and-retry",
       "release/shared-bootstrap-dispatch/released-seed",
       "release/shared-bootstrap-dispatch/producer/native-MLF",
       "release/shared-bootstrap-dispatch/producer/GHC",
       "release/shared-bootstrap-dispatch/legacy-dispatch"
-    ]
-  },
-  "release-shared-bootstrap-orchestration": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-shared-bootstrap-orchestration.sh"
-    ],
-    "ids": [
-      "release/shared-bootstrap-orchestration/mock-seed-rejected",
-      "release/shared-bootstrap-orchestration/verify-only",
-      "release/shared-bootstrap-orchestration/ghc-seed-rejected",
-      "release/shared-bootstrap-orchestration/native-route",
-      "release/shared-bootstrap-orchestration/failed-build-invalidates",
-      "release/shared-bootstrap-orchestration/retry",
-      "release/shared-bootstrap-orchestration/source-mutation"
     ]
   },
   "release-timed-async-bootstrap": {
@@ -611,26 +690,6 @@
       "release/pr-cli-watchdog/grace"
     ]
   },
-  "release-shared-seed-provenance": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-shared-seed-provenance.sh"
-    ],
-    "ids": [
-      "release/shared-seed-provenance/official-wrapper",
-      "release/shared-seed-provenance/direct-native",
-      "release/shared-seed-provenance/standalone-manager",
-      "release/shared-seed-provenance/mixed-bundles",
-      "release/shared-seed-provenance/undeclared-file",
-      "release/shared-seed-provenance/changed-bytes",
-      "release/shared-seed-provenance/symlink",
-      "release/shared-seed-provenance/parent-traversal",
-      "release/shared-seed-provenance/inconsistent-metadata",
-      "release/shared-seed-provenance/unknown-wrapper",
-      "release/shared-seed-provenance/wrapper-not-executed"
-    ]
-  },
   "release-native-manager-identity": {
     "kind": "events",
     "command": [
@@ -653,7 +712,7 @@
       "tools/release/test-timed-shared-seed.sh"
     ],
     "ids": [
-      "release/bootstrap/official-seed-transition"
+      "release/bootstrap/reject-obsolete-explicit-seed"
     ]
   },
   "release-tag-controls": {

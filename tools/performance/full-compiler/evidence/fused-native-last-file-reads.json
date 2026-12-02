@@ -1,0 +1,127 @@
+{
+  "tested_public_parent": "f2c7da8ea59076f17e3c11d10b4ee08f5a3cb923",
+  "publication_parent": "b1b9e9372c804193050626e6a78483f43ce1cd79",
+  "change": "Record visible reads in source order and apply the existing callbacks from right to left with a strict pair accumulator. Shared candidate environments retain their rightmost contribution.",
+  "frozen_seventh": {
+    "crate": "mlf-crates/0.3.0/library",
+    "method": "Fresh query directories, identical original source and dependency interfaces, single CPU, 8 MiB process stack and 6 GiB address space. VmStk was sampled every 20 ms.",
+    "parent": {
+      "side": "parent",
+      "exit": -11,
+      "complete": false,
+      "producer": "efaf6f747730b4645ad098b53b42db0e59e27cbd8a40e29a60024750ce48c68c",
+      "stack_mib": 8,
+      "address_space_gib": 6,
+      "mapped_stack_kib": 8192,
+      "seconds": 41.257136984
+    },
+    "candidate": {
+      "side": "candidate",
+      "exit": 0,
+      "complete": true,
+      "producer": "5ac36f5c299117dcbfabbbac38f3999f08b76ab4434853826430dae44a40a69b",
+      "stack_mib": 8,
+      "address_space_gib": 6,
+      "mapped_stack_kib": 7696,
+      "seconds": 160.88906367100003,
+      "fresh": 2559,
+      "reused": 0,
+      "products": {
+        ".mlfci": "6ecaeef0301b974e41124719e2f91c0b39852096dec9e50538b28c5a210578f9",
+        ".mlfco": "3abc87a03e7357dac251603dc9e069a22b54f578d6256c604faf0c035d2c5bcf",
+        ".queries": "cc144ccccd153446a72d954d338d4ffa312042766394b202d91eff2579c3adcc"
+      }
+    },
+    "receipt": "6489296f3a4296f91a43c0060a6696810def2c8b5b2e5966c5cf58a5a82afc5c"
+  },
+  "current_compiler": {
+    "modules": 108,
+    "lanes": {
+      "mlf-native": {
+        "receipt": "3c7c68a8021b10532ab186345073f579e9791f08357a370e27a0af7005691344",
+        "seconds": 109.612076599,
+        "program": "5ac36f5c299117dcbfabbbac38f3999f08b76ab4434853826430dae44a40a69b",
+        "fresh": 6996
+      },
+      "ghc-native": {
+        "receipt": "12ca41371276a1920f4de28def89b246e740d718382d319e8e857db8bda93b49",
+        "seconds": 92.344875619,
+        "program": "fd6fb5231c3e0fdf10203bf78c0e514410f1fe5a247d3ba8a3071ba48686838b"
+      }
+    },
+    "fresh": 6996,
+    "reused": 0,
+    "existing_value_schemes": 7397,
+    "existing_datatype_declarations": 566,
+    "registered_graph_suite": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+    "registered_read_order_cases": 18,
+    "builtin_identity_only": true,
+    "new_builtin_identity": "d71e7315425cba8d77f861c3853fac9fcccd878b0930e8fa19d858ae0348f590",
+    "native_commands": 12,
+    "cold_receipt": "307a5cd6f3a2414be81d73c3c6ff661663afb22b0a8c55ad819cb1f2cf62309a",
+    "interfaces": "b0fd1d872e81cfc3974b298b2c14a3aad73140beb7ee3aea164fe864c1954ee0"
+  },
+  "full_plan_diagnostic": {
+    "source_parent": "652df0f933ba7519c743afd06807e75667fb3c60",
+    "scope": "Earlier compiler with this same traversal on the original 103-module plan. Its complete checked objects and query reports matched the GHC-hosted MLF reference byte for byte.",
+    "frozen_source_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "cpu": 20,
+    "stack_bytes": 8388608,
+    "address_space_bytes": 6442450944,
+    "parent_crates": 6,
+    "candidate_crates": 9,
+    "candidate_fresh": 6351,
+    "candidate_reused": 0,
+    "checked_crates": [
+      {
+        "crate": "mlf-foundation/0.3.0/library",
+        "fresh": 511,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-language-core/0.3.0/library",
+        "fresh": 77,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-frontend/0.3.0/library",
+        "fresh": 869,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-xmlf/0.3.0/library",
+        "fresh": 211,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-inference/0.3.0/library",
+        "fresh": 1054,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-llvm/0.3.0/library",
+        "fresh": 789,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-crates/0.3.0/library",
+        "fresh": 2559,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-interpreter/0.3.0/library",
+        "fresh": 109,
+        "reused": 0
+      },
+      {
+        "crate": "mlf-package-core/0.3.0/library",
+        "fresh": 172,
+        "reused": 0
+      }
+    ],
+    "full_plan_complete": false,
+    "final_crate": "The root compiler crate exhausted the stack in the lexer before LLVM emission.",
+    "receipt": "70e4e22a5f5cb5ec22e65c3afada62cff5d4b5886d41c37fd8c64b09fc7677a5"
+  },
+  "reproduction": "Build both native emlf executables and run build --emit checked on the same seventh crate spec and frozen dependency interfaces. Give each invocation an empty query directory. Run tests/indexvec/Graphs.hs for the registered rightmost-environment and ordered-read cases."
+}

@@ -150,6 +150,13 @@ module Main where {
       (Separate.fingerprint (Pretty.prettyTerm term))) term;
   typedMain :: String -> IO ();
   typedMain root = do {
+    -- A shallow graph with many distinct children must fit a native thread stack.
+    let { fields = Std.map showInt (Std.range 0 8191);
+          wide = root ++ "/typed-wide.bin" };
+    Storage.write 7 wide [W.VNode 1 (Std.map W.VText fields)] >>= right;
+    wideGraph <- binaryGraph 7 wide;
+    decoded <- right (A.fromGraphTextList wideGraph (oneRoot wideGraph));
+    require "wide typed list preserves every field in order" (Std.eqList eqString fields decoded);
     let { raw = rawUnit (XIntTerm 41) };
     Storage.write 7 (root ++ "/typed-raw.bin")
       [A.toKind (KArrow Star Star), A.toRawUnitObject raw] >>= right;

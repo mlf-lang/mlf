@@ -340,7 +340,7 @@ WINDOW_HIDDEN_MARKERS = [
     'encoded guard refuses hidden context reuse',
     *[name + ' guard refuses hidden context reuse' for name in ['kind', 'constructor', 'field']],
     'alpha structural guard refuses hidden context reuse',
-    'obsolete source record clears all entries', 'malformed record clears all entries',
+    'unsupported source record clears all entries', 'malformed record clears all entries',
     'unsafe reference clears all entries', 'malformed full key clears all entries',
     'complete key mismatch clears before reuse',
     'raw payload rejection clears after reuse',
@@ -685,7 +685,7 @@ def main():
     try:
         if "helper" in active:
             helper = run("helper", ["helper", out / "helper-cache"])
-            require(helper.endswith(b"PASS helper rejects obsolete text and checks current keys and corrupt inputs\n"), "helper terminal marker")
+            require(helper.endswith(b"PASS helper rejects unsupported format and checks current keys and corrupt inputs\n"), "helper terminal marker")
 
         if "raw-final" in active:
             raw_final = run("raw-final", ["raw-final", out / "raw-final-cache"])
@@ -714,17 +714,17 @@ def main():
             mixed = None
             before_change = warm
             entry["warm"] = warm
-            if "query-install-legacy" in active:
-                legacy = run("query-install-legacy", ["legacy-one", cache])
-                require(legacy == b"PASS fixture replaced one record with valid old CACHE1\n", "legacy injection marker")
+            if "query-install-unsupported" in active:
+                installed = run("query-install-unsupported", ["install-unsupported", cache])
+                require(installed == b"PASS installed unsupported source record\n", "unsupported record installation")
                 retired = [name for name in cold["cache"]["active_records"]
-                           if (cache / name).read_bytes().startswith(pack(["MLF-QUERY-CACHE-1"]).encode())]
-                require(len(retired) == 1, "one retired record installed")
-                if "query-mixed-old-new" in active:
-                    mixed = driver(kind, cache, root, "41", "query-mixed-old-new")
+                           if (cache / name).read_bytes() == b"MLF-QUERY-CACHE-UNSUPPORTED"]
+                require(len(retired) == 1, "one unsupported record installed")
+                if "query-rebuild-unsupported" in active:
+                    mixed = driver(kind, cache, root, "41", "query-rebuild-unsupported")
                     require(mixed["query_report"]["inferred_groups"] == 1 and
                             mixed["query_report"]["reused_groups"] == cold["query_report"]["inferred_groups"] - 1,
-                            "old source format reinfers only its group")
+                            "unsupported source format reinfers only its group")
                     require(mixed["artifact_sha256"] == cold["artifact_sha256"] and
                             mixed["cache"]["files"][retired[0]]["sha256"] == cold["cache"]["files"][retired[0]]["sha256"],
                             "rebuilding restores the current bytes and exact output")
@@ -735,7 +735,7 @@ def main():
                                 rebuilt["query_report"]["reused_groups"] == cold["query_report"]["inferred_groups"] and
                                 rebuilt["artifact_sha256"] == cold["artifact_sha256"], "rebuilt source record hits")
                         entry["rebuilt_warm"] = before_change = rebuilt
-            entry.update(mixed_legacy=mixed, before_one_value_change=before_change)
+            entry.update(mixed_unsupported=mixed, before_one_value_change=before_change)
             save()
             if kind + "-one-value-change" not in active:
                 verify_sentinels(cache, sentinels)
@@ -1109,7 +1109,7 @@ def main():
             tail = ["memo rejects bad payload", "memo rejects full scope key change", "memo rejects owner change",
                     "memo rejects parameter change", "memo rejects declaration change", "memo rejects context field change",
                     "memo rejects different digest", "memo rejects unsafe reference", "memo does not cross cache directory",
-                    "obsolete source record clears memo", "memo rejects datatype kind change",
+                    "unsupported source record clears memo", "memo rejects datatype kind change",
                     "memo rejects datatype constructor change", "memo rejects datatype field change",
                     "datatype switch and structural guards", "prepared authority rejects memo-decoded final payload",
                     "memo helper complete"]
@@ -1161,7 +1161,7 @@ def main():
             context = cache / final_snapshot["reachable_contexts"][0]
             require(context.read_bytes() == (root / "context.original").read_bytes(), "final context exact original bytes")
             memo_results[kind] = {"phases": rows, "final_cache": final_snapshot,
-                                  "mixed_legacy_scope": "A valid obsolete record is replaced by the exact current record. The following warm run reuses both groups.",
+                                  "mixed_unsupported_scope": "An unsupported record is replaced by the exact current record. The following warm run reuses both groups.",
                                   "cross_invocation_scope": "all-fingerprinted warm ends verified; next corrupt/missing invocations must each infer one and hit one, not reuse global state"}
             save()
 

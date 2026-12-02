@@ -97,6 +97,18 @@ def edit(folder, mutate):
 
 
 class BindingShapeTests(unittest.TestCase):
+    def test_constructor_alias_spine_uses_every_declaration(self):
+        family = 'constructor_alias_spine'
+        for n in (0, 7, 32, 128):
+            source = generate.program(family, n)
+            self.assertIn('SeedPair left right -> addInt (measure left) (measure right)', source)
+            self.assertIn('seedStep 2 (SeedValue x)', source)
+            self.assertIn(f'entry x = alias{n} x;', source)
+            for i in range(1, n + 1):
+                prefix = f'alias{i} = alias{i-1};' if i % 7 else f'alias{i} x = let {{ saved = alias{i-1};'
+                self.assertIn(prefix, source)
+            for x in (-1, 0, 7):
+                self.assertEqual(generate.expected(family, n, x), x + 2 + 2 * (n // 7))
     def test_local_worker_chain_forwards_demand_to_one_conditional(self):
         family = 'local_worker_demand_chain'
         for n in (0, 1, 8):
@@ -190,7 +202,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
             baseline = checkout('reference', 'reference-abi')
             candidate_runtime = candidate / 'runtime.o'
             subprocess.run(prepare.runtime_command(clang, candidate, [], candidate_runtime), check=True)
-            setup = {'producer': str(candidate), 'runtime': str(candidate_runtime),
+            setup = {'producer': str(candidate), 'runtime': str(candidate_runtime), 'crate_cli': 'build',
                      'runtime_cflags': [], 'clang': str(clang), 'libs': [], 'builtin': 'fixed-builtin'}
             helper = runner.command_runner.load_helper()
             reference_runtime = baseline / 'runtime.o'
@@ -1105,6 +1117,20 @@ class ScheduleTests(unittest.TestCase):
             for value in (-7, 0, 11):
                 self.assertEqual(generate.expected(family, count, value), sum(range(value, value + count)))
 
+    def test_forward_nominal_fields_preserve_every_owner_and_dynamic_input(self):
+        family = 'forward_nominal_fields'
+        self.assertFalse(generate.REGISTRY['families'][family]['default'])
+        for size in (0, 1, 8, 64):
+            code = generate.program(family, size)
+            before_target, after_target = code.split('data ZPayload = Payload Int;')
+            for i in range(size):
+                self.assertIn(f'data Cell{i} = Make{i} ZPayload ZPayload;', before_target)
+                self.assertIn(f'case Make{i} (Payload x) (Payload {i})', after_target)
+                self.assertIn(f'Make{i} (Payload a) (Payload b) -> addInt a b', after_target)
+            for value in (-2**63, -7, 0, 11, 2**63-1):
+                total = sum(value+i for i in range(size)) if size else value
+                self.assertEqual(generate.expected(family, size, value), self.signed_int(total))
+
     def test_datatype_validation_fanout_checks_each_constructor_and_fallback(self):
         family = 'datatype_validation_fanout'
         self.assertFalse(generate.REGISTRY['families'][family]['default'])
@@ -1153,6 +1179,45 @@ class ScheduleTests(unittest.TestCase):
                             value + 3 + i if value + 3 < i else 3 - value - i
                             for i in range(count))
                 self.assertEqual(generate.expected(family, count, value), total)
+
+    def test_nested_thunk_frames_preserve_every_captured_position(self):
+        family = 'nested_thunk_frames'
+        for width in (0, 1, 15, 16, 17, 24):
+            source = generate.program(family, width)
+            self.assertIn('choose no yes (subInt flag 3)', source)
+            self.assertEqual(source.count('(readInt "0")'), 3)
+            self.assertEqual(source.count('(readInt "3")'), 3)
+            for value in (-7, 0, 5):
+                weighted = sum((i + 1) * (value + i) for i in range(width))
+                self.assertEqual(generate.expected(family, width, value),
+                                 (weighted + 10 + 1 + 1) + (weighted + 20 + 2 + 2))
+
+    def test_overlapping_callback_captures(self):
+        family = 'overlapping_callback_captures'
+        for width in (0, 1, 7, 8, 15, 16, 32):
+            source = generate.program(family, width)
+            self.assertIn('addInt (left 3) (right 7)', source)
+            if width:
+                self.assertIn(f'seq f{width // 2}', source)
+            for argument in (-1, 0, 7, 18):
+                total = 0
+                for step in range(1, (argument & 15) + 1):
+                    row = [step * (j + 1) + j for j in range(max(0, 2 * width - 1))]
+                    head = sum(row[:width])
+                    tail = sum(row[-width:]) if width else 0
+                    total += sum(v + 3 + head + v + 7 + tail for v in (step, step + 1))
+                self.assertEqual(generate.expected(family, width, argument), total)
+
+    def test_wide_private_and_shared_captures(self):
+        family = 'wide_private_and_shared_captures'
+        for width in (0, 1, 7, 8, 9, 64):
+            source = generate.program(family, width)
+            self.assertIn('addInt (f 1) (f 2)', source)
+            self.assertIn('(panic "unused")', source)
+            for value in (-13, 0, 7, 28):
+                captured = sum(range(value, value + width))
+                self.assertEqual(generate.expected(family, width, value),
+                                 captured + captured + (1 + captured) + (2 + captured))
 
     def test_captured_thunk_fanout_selects_fields_at_runtime(self):
         family = 'captured_thunk_fanout'
@@ -1425,19 +1490,32 @@ class ScheduleTests(unittest.TestCase):
         triple = 'arm64-apple-darwin25'
         with mock.patch.object(runner.subprocess, 'check_output',
                                side_effect=['emlf --native-target-flags TRIPLE', '["-mno-outline"]',
+                                            'emlf --native-target-flags TRIPLE', '[]',
                                             'emlf --compile SOURCE']) as query:
             self.assertEqual(runner.native_target_policy('/candidate', triple)['flags'], ['-mno-outline'])
             self.assertEqual(runner.native_target_policy('/baseline', triple)['flags'], [])
+            with self.assertRaisesRegex(ValueError, 'production endpoint requires --native-target-flags'):
+                runner.native_target_policy('/old', triple)
         self.assertEqual([c.args[0] for c in query.call_args_list], [
             [Path('/candidate/bin/emlf'), '--help'],
             [Path('/candidate/bin/emlf'), '--native-target-flags', triple],
-            [Path('/baseline/bin/emlf'), '--help']])
+            [Path('/baseline/bin/emlf'), '--help'],
+            [Path('/baseline/bin/emlf'), '--native-target-flags', triple],
+            [Path('/old/bin/emlf'), '--help']])
 
-    def test_historical_producer_retains_its_stage_arguments(self):
-        command, = worker.mlf_commands('crate-plan-v1', Path('/emlf'), Path('/spec'), Path('/out'),
-                                       protocol='legacy')
-        self.assertEqual(command[1], [Path('/emlf'), '--compile-crate-plan', Path('/out/build.plan'),
-                                      Path('/spec'), '-o', Path('/out/unit')])
+    def test_current_worker_rejects_legacy_and_unrecorded_protocols(self):
+        for protocol in ('legacy', None, 'unknown'):
+            with (self.subTest(protocol=protocol),
+                  self.assertRaisesRegex(ValueError, 'requires a crate-build-v1 preparation')):
+                worker.mlf_commands('crate-plan-v1', Path('/emlf'), Path('/spec'), Path('/out'), protocol)
+
+    def test_current_detection_requires_the_advertised_token(self):
+        for help_text in ('', 'usage: emlf --compile-crate SPEC', 'Tool capabilities: crate-build-v10',
+                          'this tool does not support crate-build-v1'):
+            with (self.subTest(help_text=help_text),
+                  mock.patch.object(worker.crate_cli.subprocess, 'check_output', return_value=help_text)):
+                with self.assertRaisesRegex(ValueError, 'requires crate-build-v1'):
+                    worker.crate_cli.detect('/emlf')
 
     def test_fused_endpoint_has_its_own_command_and_stages(self):
         endpoint = bench.measured_endpoint('crate-fused-v1')

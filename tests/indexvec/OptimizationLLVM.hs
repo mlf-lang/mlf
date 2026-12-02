@@ -2,11 +2,16 @@
 module OptimizationLLVM (run, main) where
 
 import Control.Monad (forM_, unless)
-import Data.List (find)
+import Control.Exception (ErrorCall, displayException, evaluate, try)
+import qualified Bootstrap.LLVM.StrictFields as Fields
+import Data.List (find, isInfixOf)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
+import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Optimize as O
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Set as S
@@ -309,8 +314,110 @@ demandFixedChecks = do
     check "demand worklist preserves each worker's ordered prefix, hints, completeness and strict set"
       (Map.toList (Map.map facts expected)) [(O.nameId k, facts f) | (k,f) <- result]
 
+-- The raw argument is a value only for the single-entry, one-capture case.
+-- Repeated occurrences use one capture. A second capture and a re-enterable
+-- callback still need their normal environments.
+privateCaptureChecks :: IO ()
+privateCaptureChecks = do
+  let boxed t = T.XEApp (T.XEConstructor "Box") t
+      multiply a b = prim T.PMulInt [a,b]
+      ir term = case Codegen.generate (M.fromList H.v_compareString [("Box",(17,1))]) term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      one = T.XEAbs (name 1) (boxed (multiply (var 1) (var 1)))
+      two = T.XEAbs (name 1) (T.XEAbs (name 2) (boxed (multiply (var 1) (var 2))))
+      reusable = T.XEAbs (name 1) (T.XEAbs (name 2) (multiply (var 1) (var 2)))
+      direct line = "call ptr @mlf_thunk(ptr @mlf.code." `isInfixOf` line &&
+                    ", ptr %" `isInfixOf` line
+  a <- ir one
+  b <- ir two
+  c <- ir reusable
+  check "one private capture can be the callback argument" True (any direct (lines a))
+  check "two private captures use separate slots" True
+    ("call ptr @mlf.allocate.thunk.fill.2(ptr @mlf.code." `isInfixOf` b)
+  check "reusable function reads a capture slot" True
+    ("getelementptr i8, ptr %env, i64 8" `isInfixOf` c)
+  check "reusable function does not use the private thunk convention" False (any direct (lines c))
+
+fieldRecordChecks :: IO ()
+fieldRecordChecks = do
+  let arities = M.fromList H.v_compareString
+        [("K",1),("P",2),("Z",0),("Bad1",error "first arity"),("Bad2",error "second arity")]
+      initial = M.singleton "Base" [True]
+      ev = Fields.Evaluate S.empty
+      bare c = ev (T.XEConstructor c)
+      app c arg = ev (T.XEApp (T.XEConstructor c) arg)
+      facts = Fields.run True arities M.empty
+      rows m = [(H.unpack k,vs) | (k,vs) <- M.toAscList m]
+      failed label expected m = do
+        result <- try (evaluate (M.size m)) :: IO (Either ErrorCall H.Int)
+        case result of
+          Left e -> check label expected (takeWhile (/= '\n') (displayException e))
+          Right _ -> fail (label ++ ": expected a failure")
+  check "strict fields meet across saturated sites and escape at partial applications"
+    [("Base",[True]),("K",[False]),("P",[False,False]),("Z",[])]
+    (rows (facts initial [app "K" (T.XEInt 1),app "K" (var 4),app "P" (T.XEInt 7),bare "Z"]))
+  check "long streams of identical constructor escapes preserve incoming fields"
+    [("Base",[True]),("K",[False])] (rows (facts initial (replicate 400000 (bare "K"))))
+  failed "the outer bare constructor inspects its arity first" "second arity"
+    (facts (error "incoming facts") [bare "Bad1",bare "Bad2"])
+  failed "a remaining work item is demanded before collecting bare arities" "work tail"
+    (facts (error "incoming facts") (bare "Bad1" : error "work tail"))
+  failed "a saturated site's arity is checked before the work tail" "first arity"
+    (facts (error "incoming facts") (app "Bad1" (T.XEInt 1) : error "work tail"))
+
+fieldListChecks :: IO ()
+fieldListChecks = do
+  let finite = [[],[False],[True],[True,False],[False,True],[True,True,False]]
+      reference [] = []
+      reference rows = foldr1 Fields.meet rows
+      observe f value = do
+        answer <- try (evaluate (f value)) :: IO (Either ErrorCall Int)
+        pure (either (Left . takeWhile (/= '\n') . displayException) Right answer)
+      first [] = -1
+      first (x:_) = fromEnum x
+      partial = [ [[False],error "older row"],
+                  [[],error "unused row"],
+                  [[False],[error "unused older bit"]],
+                  [[error "new bit"],[error "old bit"]],
+                  [True:error "new tail",False:error "old tail"],
+                  [error "new row",[],error "old row"] ]
+  forM_ ([[]] ++ [[a,b,c] | a <- finite,b <- finite,c <- finite]) $ \rows ->
+    check "field columns meet from newest to oldest" (reference rows) (Fields.meetFieldRows rows)
+  forM_ partial $ \rows ->
+    forM_ [length,first,first . drop 1] $ \f -> do
+      expected <- observe f (reference rows)
+      actualValue <- observe f (Fields.meetFieldRows rows)
+      check "field-list demand and error order" expected actualValue
+
+freeNameChecks :: IO ()
+freeNameChecks = do
+  let first = T.XEVar (T.XName 7 "first")
+      later = T.XEVar (T.XName 7 "later")
+      rows names = [(key,H.unpack hint) | (key,T.XName _ hint) <- IM.toList names]
+      names = O.applicationFree IS.empty IM.empty
+      left = foldl T.XEApp first (replicate 80000 later)
+      right = foldr T.XEApp first (replicate 80000 later)
+      scoped = T.XELet (name 7) first (T.XECase later
+        [T.XErasedAlternative (T.XDefaultPattern (T.Just (name 8))) (T.XEApp (var 8) (var (-5)))])
+      recursive = T.XELetRec [(name 2,T.XEApp later (var 2))] first
+  check "a deep left application keeps its first free representative" [(7,"first")] (rows (names left))
+  check "a deep right application keeps its first free representative" [(7,"later")] (rows (names right))
+  check "let and pattern scopes retain the free names outside them" [(-5,"same spelling"),(7,"first")]
+    (rows (names scoped))
+  check "a recursive let visits its body before collecting binding names" [(7,"first")] (rows (names recursive))
+  check "an incoming representative survives duplicate names" [(7,"incoming")]
+    (rows (O.applicationFree IS.empty (IM.singleton 7 (T.XName 7 "incoming")) recursive))
+  let bad = T.XEApp (error "earlier shape") (error "later shape")
+  result <- try (evaluate (IM.size (O.applicationFree (error "scope") (error "seed") bad)))
+    :: IO (Either ErrorCall H.Int)
+  case result of
+    Left e -> check "the outer application asks for its right operand first" "later shape"
+      (takeWhile (/= '\n') (displayException e))
+    Right _ -> fail "accepted an undefined right operand"
+
 run :: IO ()
-run = mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

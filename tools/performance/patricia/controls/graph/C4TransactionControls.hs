@@ -2,7 +2,7 @@
 {-# OPTIONS_GHC -O0 #-}
 module C4TransactionControls where
 import Prelude
-import Control.Monad (forM_,when)
+import Control.Monad (forM_,void,when)
 import qualified Control.Exception as E
 import Data.List (isInfixOf)
 import qualified MLF.Host.Base as B
@@ -11,16 +11,16 @@ import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as S
 import qualified Bootstrap.Constraint as C
-import qualified FrozenGraph as FG
-import qualified FrozenSolver as FS
-import qualified FrozenConstraint as FC
+import qualified GraphModel as FG
+import qualified SolverModel as FS
+import qualified ConstraintModel as FC
 import qualified SessionOracle as O
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as Fields
 import qualified PublicControls as P
 import qualified C4Fixtures as F
 import qualified C4ProjectionOracle as L
-import C4TransactionOracle
+import TransactionOracle
 import qualified Bootstrap.Types as R
 import qualified Bootstrap.IntRank as Rank
 import qualified PatriciaOracleControls
@@ -43,9 +43,9 @@ checkGraph label expected actual = case (expected,actual) of
   _ -> errorWithoutStackTrace (label++" full frozen outcome disagreement")
 
 projection :: String -> T.Solver -> T.Solver -> T.Graph -> B.Int ->
-              [(B.Int,T.Node)] -> [(B.Int,B.Int)] -> IO ()
+              [(B.Int,T.Node)] -> [(B.Int,B.Int)] -> IO L.Projection
 projection label old expanded current first fresh equations = do
-  expected <- O.right (label++" complete frozen projection construction") (L.project equations expanded)
+  expected <- O.right (label++" independent projection model") (L.project equations expanded)
   let canonical = [(FG.resolve current a,FG.resolve current b) | (a,b) <- equations]
       pending = filter (uncurry (/=)) canonical
   (local,localEq,originals,(selected,scopes,stubs)) <- O.right
@@ -63,26 +63,64 @@ projection label old expanded current first fresh equations = do
   O.assert (label++" independently valid old-only selection tree") (T.validMap (case selected of Rank.MapIndex tree -> R.IntMap tree))
   O.assert (label++" exact old-only selected contents") (sameEntries oldEntries (T.mapEntries (case selected of Rank.MapIndex tree -> R.IntMap tree)))
   O.assert (label++" complete contiguous fresh interval") (map fst fresh==[first..stop-1])
-  forM_ (zip [0..] originals) $ \(rank,(identity,_)) -> do
-    O.assert (label++" compact rank equals original full selected tree")
-      (S.expandedCompact first stop selected identity == FS.rankIdentity identity 0 (L.fullSelected expected))
+  forM_ (zip [0..] (L.originalEntries expected)) $ \(rank,(identity,_)) -> do
+    O.assert (label++" compact rank equals ascending position")
+      (S.expandedCompact first stop selected identity == rank)
     inverse <- O.right (label++" checked inverse") (S.expandedOriginal first total selected rank)
     O.assert (label++" exact inverse identity") (inverse==identity)
   forM_ [-1,total,total+1,2^60] $ \position ->
-    case (FS.selectIdentity position (L.fullSelected expected),S.expandedOriginal first total selected position) of
-      (T.Left a,T.Left b) -> O.assert (label++" out-of-range inverse exact error") (B.v_eqString a b)
+    case S.expandedOriginal first total selected position of
+      T.Left message -> O.assert (label++" out-of-range inverse exact error")
+        (B.v_eqString message "scope placeholder escaped local unification")
       _ -> errorWithoutStackTrace (label++" invalid compact inverse accepted")
   forM_ [minimum (map fst originals)-1,stop,stop+1] $ \identity -> do
-    a <- captureInteger (FS.rankIdentity identity 0 (L.fullSelected expected))
-    b <- captureInteger (S.expandedCompact first stop selected identity)
-    O.assert (label++" missing/out-of-range compact exact panic")
-      (a==b && case a of Left _->True;_->False)
+    result <- E.try (E.evaluate (S.expandedCompact first stop selected identity))
+    O.assert (label++" missing/out-of-range compact exact panic") (case result of
+      Left (B.HostError message) -> message == "map key not found"
+      Right _ -> False)
   checkGraph (label++" full unchanged local validator/unifier outcome")
     (FG.unify (L.localEquations expected) (L.localGraph expected)) (G.unify localEq local)
   when (label=="mutable-old-bottom/fresh-survivor") $ do
     O.assert "hand-authored compact local Graph including hidden stub 9"
       (O.sameGraphPhysical L.baseLocalLiteral (L.localGraph expected))
     O.assert "hand-authored compact equation" (L.localEquations expected==[(5,2)])
+  pure expected
+
+scopeProjectionControls :: IO ()
+scopeProjectionControls = do
+  check "three-layer scope chain" chain [(6,7),(5,7)]
+    [(0,T.Nothing),(4,T.Just 0)] [(0,5)] [(3,4),(2,4)] 6
+  check "forked scope boundaries" fork [(6,10),(7,10)]
+    [(0,T.Nothing),(2,T.Just 0),(4,T.Just 2),(8,T.Just 2)]
+    [(0,10),(2,11)] [(4,8),(5,8)] 12
+  prepared <- O.right "prepare scope fork before removing a child" (S.prepare fork)
+  let missingGraph = T.Graph (IM.delete 11 (FG.nodes fork)) IM.empty 12
+      damaged = FS.withGraph missingGraph prepared
+      missingChild (T.Left msg) = B.v_eqString msg "missing graph node 11"
+      missingChild (T.Right _) = False
+  O.assert "model reports first missing component child"
+    (missingChild (L.project [(6,10),(7,10)] damaged))
+  O.assert "candidate reports first missing component child"
+    (missingChild (S.preparedFallbackProjection damaged missingGraph 12 [] [(6,10),(7,10)]))
+  where
+    chain = T.Graph (IM.fromList
+      [(0,T.Node (T.GGen 1) T.Nothing T.Flexible),(1,F.node T.GBot 0)
+      ,(2,F.node (T.GGen 3) 0),(3,F.node T.GBot 2)
+      ,(4,F.node (T.GGen 5) 2),(5,F.node (T.GArr 6 7) 4)
+      ,(6,F.node T.GBot 5),(7,F.node T.GBot 5)]) IM.empty 8
+    fork = T.Graph (IM.union (FG.nodes chain) (IM.fromList
+      [(8,F.node (T.GGen 9) 2),(9,F.node (T.GArr 10 11) 8)
+      ,(10,F.node T.GBot 9),(11,F.node T.GBot 9)])) IM.empty 12
+    check label input equations scopes stubs ordered size = do
+      reference <- O.right (label++" reference prepare") (FS.prepare input)
+      candidate <- O.right (label++" candidate prepare") (S.prepare input)
+      expected <- projection label candidate reference (S.graph candidate) (FG.nextId input) [] equations
+      O.assert (label++" literal retained scopes and nearest parents")
+        (O.sameMapPhysical (O.sameMaybe (==)) (IM.fromList scopes) (L.projectedScopes expected))
+      O.assert (label++" literal stub owners and positions")
+        (IM.toList (L.hiddenStubs expected)==stubs)
+      O.assert (label++" literal compact equations in source order") (L.localEquations expected==ordered)
+      O.assert (label++" literal local node count") (FG.nextId (L.localGraph expected)==size)
 
 fixture :: F.Fixture -> IO ()
 fixture (F.Fixture label input source target wantedAdmitted wantedSuccess topology) = do
@@ -110,7 +148,7 @@ fixture (F.Fixture label input source target wantedAdmitted wantedSuccess topolo
       (isNothing (FS.expansionBottomGraft first target root frontier expanded))
     O.assert (label++" complete frozen congruent walk itself Nothing")
       (isNothing (FS.congruentExpansionMap current first images [(root,resolved)]))
-    projection label new expanded current first fresh equations
+    void (projection label new expanded current first fresh equations)
   let expected=FS.instantiateClosed source target old
       actual=S.instantiateClosedPrepared source target new
   O.assert (label++" authored full success/rejection") (isRight expected==wantedSuccess)
@@ -145,12 +183,12 @@ fixture (F.Fixture label input source target wantedAdmitted wantedSuccess topolo
 
 checkFlush :: String -> T.Graph -> [(B.Int,B.Int)] -> [T.SolveStep] -> IO ()
 checkFlush label g es steps =
-  case (FC.runGenerate FC.flushGeneration (FC.Generation g (reverse es) (reverse steps)),
+  case (FC.flush g es steps,
         C.runGenerate C.flushGeneration (C.Generation g (reverse es) (reverse steps))) of
     (T.Left a,T.Left b) -> O.assert (label++" exact flush error") (B.v_eqString a b)
-    (T.Right ((),FC.Generation old oldE oldS),T.Right ((),C.Generation new newE newS)) -> do
+    (T.Right old,T.Right ((),C.Generation new newE newS)) -> do
       O.assert (label++" exact physical flush Graph") (O.sameGraphPhysical old new)
-      O.assert (label++" both pending work lists drained") (null oldE && null oldS && null newE && null newS)
+      O.assert (label++" both pending work lists drained") (null newE && null newS)
       _ <- O.right (label++" frozen flush validation") (FG.validateGraph new)
       pure ()
     _ -> errorWithoutStackTrace (label++" flush outcome mismatch")
@@ -345,7 +383,7 @@ fallbackBoundaryControls = do
       fresh=FS.allocatedNodes first (FG.nextId current) (FG.nodes current)
       equations=frontier++[(root,8)]
   forM_ [[],[(root,root)],[(999999,root)],[(root,999999)],equations] $ \es ->
-    checkHistoricalInputOutcome "canonical/filter/missing equation first error"
+    checkTransactionalOutcome "canonical/filter/missing equation first error"
       (FS.solverUnify es expanded) (S.unifyPreparedFallback es old current first fresh)
   expected <- O.right "restoration old projection" (L.project equations expanded)
   (local,localEq,originals,(selected,_,_)) <- O.right "restoration actual projection"
@@ -357,10 +395,10 @@ fallbackBoundaryControls = do
       restore a=FS.restoreProjection expanded (L.originalEntries expected) (L.fullSelected expected) expectedCount a
       newRestore a=S.restoreExpandedProjection old current first originals selected count a
       escaped i=T.Graph (FG.nodes solved) (IM.singleton i 0) (FG.nextId solved)
-  checkHistoricalInputOutcome "direct complete Graph history restoration" (restore solved) (newRestore solved)
+  checkTransactionalOutcome "direct complete Graph history restoration" (restore solved) (newRestore solved)
   forM_ [-1,expectedCount,expectedCount+1] $ \i -> do
     O.assert "independent inverse escape rejected" (not (isRight (restore (escaped i))))
-    checkHistoricalInputOutcome "restore inverse escaped alias exact rejection"
+    checkTransactionalOutcome "restore inverse escaped alias exact rejection"
       (restore (escaped i)) (newRestore (escaped i))
   putStrLn "PASS C4 five canonical/filter/error branches and four frozen direct restoration outcomes"
 
@@ -411,7 +449,8 @@ main = do
   O.assert "fixed admitted/nonadmitted categories"
     (count (\(F.Fixture _ _ _ _ admitted _ _)->admitted)==23)
   mapM_ fixture fixed
-  putStrLn "PASS C4 28 authored fixtures: 19 frozen successes, 9 rejections; 23 exact compact projections; physical Graph and full index audits"
+  scopeProjectionControls
+  putStrLn "PASS C4 28 authored fixtures: 19 frozen successes, 9 rejections; 23 exact compact projections; two nested scope cases and missing child"
   O.assert "all fixed original driver traces retained" (length P.traceCases==28)
   mapM_ traceOne P.traceCases
   putStrLn "PASS C4 28 original traces with prepared retries and both complete frozen drivers"
@@ -424,4 +463,4 @@ main = do
   forceControls
   prefixDemandControls
   oracleBoundaryControls
-  putStrLn "{\"complete\":true,\"authored_fixtures\":18,\"renamed_fixtures\":10,\"fixture_successes\":19,\"fixture_rejections\":9,\"admitted_fixtures\":23,\"nonadmitted_fixtures\":5,\"exact_compact_projections\":23,\"literal_full_graphs\":2,\"literal_compact_graphs\":1,\"unchanged_fresh_survivor_assertions\":3,\"original_traces\":28,\"fixture_and_trace_solve_drivers\":56,\"fixture_and_trace_flush_drivers\":56,\"invalid_driver_graphs\":5,\"source_target_error_boundaries\":4,\"mixed_project_sequences\":1,\"fallback_equation_branches\":5,\"direct_restore_outcomes\":4,\"isolated_restore_payload_probe\":1,\"public_partial_probes\":3,\"prepared_unused_payload_probes\":3,\"force_edge_probes\":5,\"prefix_payload_barriers\":2,\"seen_prefix_probes\":2,\"prepared_original_payload_demand_probes\":2,\"oracle_boundary_suite\":\"PatriciaOracleControls\",\"candidate_chooses_expected\":false,\"old_BST_representation_preserved\":false,\"Patricia_representation_independently_checked\":true,\"arbitrary_forged_prepared_equivalence_claimed\":false}"
+  putStrLn "{\"complete\":true,\"authored_fixtures\":18,\"renamed_fixtures\":10,\"fixture_successes\":19,\"fixture_rejections\":9,\"admitted_fixtures\":23,\"nonadmitted_fixtures\":5,\"exact_compact_projections\":23,\"nested_scope_projections\":2,\"missing_projection_child\":1,\"literal_full_graphs\":2,\"literal_compact_graphs\":1,\"unchanged_fresh_survivor_assertions\":3,\"original_traces\":28,\"fixture_and_trace_solve_drivers\":56,\"fixture_and_trace_flush_drivers\":56,\"invalid_driver_graphs\":5,\"source_target_error_boundaries\":4,\"mixed_project_sequences\":1,\"fallback_equation_branches\":5,\"direct_restore_outcomes\":4,\"isolated_restore_payload_probe\":1,\"public_partial_probes\":3,\"prepared_unused_payload_probes\":3,\"force_edge_probes\":5,\"prefix_payload_barriers\":2,\"seen_prefix_probes\":2,\"prepared_original_payload_demand_probes\":2,\"oracle_boundary_suite\":\"PatriciaOracleControls\",\"candidate_chooses_expected\":false,\"old_BST_representation_preserved\":false,\"Patricia_representation_independently_checked\":true,\"arbitrary_forged_prepared_equivalence_claimed\":false}"

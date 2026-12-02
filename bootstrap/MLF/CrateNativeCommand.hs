@@ -9,6 +9,7 @@ module MLF.CrateNativeCommand
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as SourceMap;
+  import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.CrateArtifact as Artifact;
   import qualified Bootstrap.CrateCodegen as CrateCodegen;
   import qualified Bootstrap.NativeCrate as NativeCrate;
@@ -21,7 +22,7 @@ module MLF.CrateNativeCommand
   fatal message = ioBind (putErr (message ++ "\n")) (\_ -> exitWith 1);
   requireResult :: forall a. Either String a -> IO a;
   requireResult result = case result of { Left message -> fatal message; Right value -> ioReturn value };
-  data Plan = Plan String String String;
+  data Plan = Plan String String String J.Json;
   readRequest kind path = do {
     value <- ioBind (NativeArtifact.readJson path) requireResult;
     requireResult (do {
@@ -38,7 +39,7 @@ module MLF.CrateNativeCommand
       digest <- NativeArtifact.pinHash request;
       target <- NativeArtifact.pinText "target" request;
       report <- NativeArtifact.pinText "report" request;
-      Right ((,) (Plan dependencies digest target) report)
+      Right ((,) (Plan dependencies digest target (J.getObject "checked_unfoldings" request)) report)
     })
   };
   libraryRequest path = do {
@@ -46,7 +47,7 @@ module MLF.CrateNativeCommand
     requireResult (do {
       identity <- NativeArtifact.pinText "identity" request;
       contract <- NativeArtifact.pinText "contract" request;
-      Right ((,) identity contract)
+      Right ((,,) identity contract (J.getObject "checked_closure" request))
     })
   };
   nativeContractHeader owner identity = J.object [
@@ -63,11 +64,32 @@ module MLF.CrateNativeCommand
     (J.set "constructor_tags" (J.array (L.map tag (NativeCrate.contractTags contract)))
       (J.set "imports" (bindings (NativeCrate.contractImports contract))
         (J.set "exports" (bindings (NativeCrate.contractExports contract)) header)));
-  emitLibrary file identity report = do {
+  -- A package build already pins these exact implementation bytes in its
+  -- native cache key. Old requests keep their header-only behavior.
+  loadUnfoldings proof rows root = let {
+    wanted = NativeCrate.unfoldingRequests root;
+    headers = L.map L.snd rows;
+    owner = Artifact.crateId (Artifact.objectInterface root);
+    load known ((,) metadata iface) = let { path = Artifact.objectPath metadata } in
+      if L.not (J.has path proof) || eqString owner (Artifact.crateId iface) || L.not (L.any
+        (\row -> Set.member compareString (L.fst row) wanted) (Artifact.crateBindings iface))
+      then ioReturn known else do {
+        digest <- requireResult (NativeArtifact.pinText path proof);
+        object <- ioBind (Artifact.readPinnedObjectWithInterfaces headers path digest iface) requireResult;
+        let { next = NativeCrate.collectUnfoldings wanted object known };
+        seq (SourceMap.size next) (ioReturn next)
+      }
+  } in case proof of {
+    J.Object [] -> ioReturn SourceMap.empty;
+    J.Object _ -> L.foldM load SourceMap.empty rows;
+    _ -> fatal "invalid checked unfolding pins"
+  };
+  emitLibrary file identity report proof = do {
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
     (,) rows root <- ioBind (CrateCodegen.loadNativeFile file) requireResult;
     let { owner = Artifact.crateId (Artifact.objectInterface root) };
-    result <- requireResult (NativeCrate.emitLibrary identity (L.map L.snd rows) root);
+    templates <- loadUnfoldings proof rows root;
+    result <- requireResult (NativeCrate.emitLibraryWithUnfoldings templates identity (L.map L.snd rows) root);
     case result of {
       Left reason -> do {
         J.write report (J.set "status" (J.str "unsupported")
@@ -107,7 +129,7 @@ module MLF.CrateNativeCommand
   -- Checking a root initially needs only its own checked object. The linker
   -- identifies reachable implementors from declaration references and native
   -- factory arguments, and requests checked bodies only when it needs them.
-  emitPinned (Plan path digest target) report retained rows initial = do {
+  emitPinned (Plan path digest target proof) report retained rows initial = do {
     pins <- ioBind (NativeArtifact.readPinnedPlan path digest target rows) requireResult;
     let { byCrate = SourceMap.fromList compareString (L.map (\pin -> (,) (NativeArtifact.pinnedCrate pin) pin) pins);
           findPin crate = SourceMap.lookup compareString crate byCrate;
@@ -127,7 +149,8 @@ module MLF.CrateNativeCommand
             }
           }
     };
-    result <- ioBind (emitDependencies pins headers load initial) requireResult;
+    templates <- loadUnfoldings proof rows initial;
+    result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult;
     saveProgram report result
   };
   -- Disk package plans and installed compiler registries differ only in how
@@ -136,7 +159,8 @@ module MLF.CrateNativeCommand
   emitDependencies :: [] NativeArtifact.Pinned -> [] Artifact.CrateInterface ->
     ((,) String String -> IO (Either String Artifact.CrateObject)) -> Artifact.CrateObject ->
     IO (Either String Program);
-  emitDependencies pins headers load initial = let {
+  emitDependencies = emitDependenciesUsing SourceMap.empty;
+  emitDependenciesUsing templates pins headers load initial = let {
           root = Artifact.crateId (Artifact.objectInterface initial);
           byCrate = SourceMap.fromList compareString (L.map (\pin -> (,) (NativeArtifact.pinnedCrate pin) pin) pins);
           findPin crate = SourceMap.lookup compareString crate byCrate;
@@ -179,7 +203,7 @@ module MLF.CrateNativeCommand
             }
           };
           run bodies loadedCrates = do {
-            case NativeCrate.emitProgramFromInterfaces verify requests headers bodies root of {
+            case NativeCrate.emitProgramFromInterfaces templates verify requests headers bodies root of {
               Left message -> ioReturn (Left message);
               Right step -> case step of {
               Right ((,) chunks decisions) -> do {

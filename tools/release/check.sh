@@ -47,6 +47,10 @@ run release-pr-gate
 run release-qualification-gate
 run benchmark-gate-controls
 run release-ci-policy
+run python-testing-backend-shard
+run python-testing-backend-suite-cache
+run python-testing-backend-suite-cache --python-optimization
+run python-release-ghc-snapshot
 run release-native-ci-partition
 run release-macos-toolchain-workflow
 run release-shared-provenance
@@ -74,10 +78,10 @@ run release-tuple-list-qualification
 run release-qualification-jobs
 run release-source-smoke-diagnostics
 run release-pr-smoke-cli-watchdog
-run release-async-bootstrap
 run release-shared-bootstrap-dispatch
-run release-shared-bootstrap-orchestration
+run release-native-manager-identity
 run release-direct-source-smoke
+run release-timed-shared-seed
 run release-timed-async-bootstrap
 run release-async-change-scope
 run python-testing-manifest-snapshot

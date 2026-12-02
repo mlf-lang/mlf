@@ -28,32 +28,23 @@ groups plus Windows runtime and relocation checks.
 
 ## Build and test this compiler
 
-Use the two explicit native seed routes in [Build and run](../README.md#build-and-run):
-
-- Released 0.3.0 compiler and manager from the same complete, externally verified
-  release bundle must first run `scripts/bootstrap-shared.sh`. Bare copied
-  binaries and timing wrappers do not carry that bundle provenance.
-- A qualified locally built shared-aware native compiler may build its manager
-  using `scripts/bootstrap-package.sh`. Both tools must identify as
-  `MLF/shared-haskell-v1 native-MLF` before manager-bootstrap accepts the pair.
-  A GHC-produced manager is not accepted as a native seed.
-
-Clang, GMP with `pkg-config` metadata and a local BDWGC installation are required.
-Keep input tools outside the output directory. The commands below assume the
-selected compiler is already shared-aware native, not an unbridged old release.
+Build the temporary native seed from the shared sources with GHC 9.14.1,
+Python 3, Clang, GMP, pkg-config and BDWGC. A previously authenticated
+GHC build can be selected with `MLF_GHC_BUILD_DIR`.
 
 ```sh
-export MLF_COMPILER=/path/to/emlf
 export MLF_GC_PREFIX=/path/to/bdwgc-install
-./scripts/bootstrap-package.sh
-export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/package-manager/mlfpkg"
-./mlfpkg --timeout 21600 --build-dir "$PWD/.mlf-build/native-stage1" build
+python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1
 export MLF_COMPILER="$PWD/.mlf-build/native-stage1/bin/emlf"
 export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/native-stage1/bin/mlfpkg"
-./mlfpkg --timeout 21600 build
+./mlfpkg --timeout 21600 --locked build
 ./.mlf-build/bin/emlf --help
 ./mlfpkg --timeout 21600 test
 ```
+
+With an already qualified native pair, select those tool paths directly.
+With only a qualified shared-aware compiler, `scripts/bootstrap-package.sh`
+builds the matching native manager and scheduler.
 
 The first generation updates the native code generator; the second builds the
 candidate with that generator. Keep the stage-1 input tools in their separate

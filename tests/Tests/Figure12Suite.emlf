@@ -87,12 +87,13 @@ repair label =
   (A.andThen (A.right (\error -> error) (program repaired)) (testCase repaired))
 
 assumption index ((,) name signature) =
- tagged ("assumption/" ++ showInt index) ("assumption " ++ name ++ " : " ++ signature) "assumption" (do
+ -- Coverage and the campaign catalog retain the original paper constructor names.
+ let label = O.replace "[]" "List" (O.replace "(,)" "Pair" signature) in
+ tagged ("assumption/" ++ showInt index) ("assumption " ++ name ++ " : " ++ label) "assumption" (do
   result <- A.andThen
     (A.liftIO (compile "<signature control>" ("\\(" ++ name ++ " :: " ++ signature ++ ") -> " ++ name)))
     (A.right prettyError)
-  checkOutput result
-  return "checked")
+  checkOutput result)
 
 registry : IO ((,,) ([] C.Case) ([] ((,) String String)) Int)
 registry = do

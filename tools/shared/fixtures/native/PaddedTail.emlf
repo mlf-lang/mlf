@@ -1,0 +1,4 @@
+left n held = if eqInt n 0 then stringLength held else right (subInt n 1) held (concatString "x" (showInt n))
+right n held fresh = if eqInt n 0 then addInt (stringLength held) (stringLength fresh) else let size = stringLength fresh in seq size (left (subInt n 1) held)
+outside n held = addInt 1 (left n held)
+main = ioBind (getArg 0) (\count -> ioBind (getArg 1) (\suffix -> printInt (outside (readInt count) (concatString "retain:" suffix))))

@@ -1,0 +1,732 @@
+{
+  "source_parent": "c7e90976af1c9b86fa7c042f88affe983b35158b",
+  "qualified_source_files": {
+    "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs": {
+      "sha256": "e86ba983492e294bf0571e84a85143f63962ed77382fd298b8d411af62bfb15a",
+      "git_blob": "5fbdf94c2eb8869695e3b019cd97e1cbbdcba61a",
+      "mode": "100644"
+    },
+    "tests/indexvec/Graphs.hs": {
+      "sha256": "ee02e19386250ad96c591d0d21a81b3b2d4dc4e91f3d9475175e02a7f9b13c48",
+      "git_blob": "2edd52c1a4586ed747f2bd1e43c9d532824c83f5",
+      "mode": "100644"
+    },
+    "tests/indexvec/ScopedCallChecks.hs": {
+      "sha256": "5eb56f59211f9e1e10c9cb526507e1a65e1c8f4cdf89c52a0179bdfe96b1bc68",
+      "git_blob": "4ea292284e40f2b06a241e2dae669a44c351c3b2",
+      "mode": "100644"
+    },
+    "tests/indexvec/run.py": {
+      "sha256": "765773cac0701810ed18ee883d225f3115df2e27be42b1d16dfc65790ab11480",
+      "git_blob": "915f3d73e93c1b5dd6620a3407450f7582ada23b",
+      "mode": "100644"
+    }
+  },
+  "own_workload": "caddba7420ca2a6497b9bab7cf55f04823073ccf11ae6dce4c7b3dacde19372e",
+  "own_modules": 108,
+  "own_lanes": {
+    "mlf-native": {
+      "seconds": 131.80808261,
+      "steps": [
+        {
+          "stage": "source-to-llvm",
+          "wall_seconds": 96.799785015,
+          "cpu_seconds": 94.811658,
+          "peak_rss_bytes": 1063510016
+        },
+        {
+          "stage": "llvm-to-object",
+          "wall_seconds": 34.758761533,
+          "cpu_seconds": 33.798081,
+          "peak_rss_bytes": 1231896576
+        },
+        {
+          "stage": "native-link",
+          "wall_seconds": 0.217058005,
+          "cpu_seconds": 0.088785,
+          "peak_rss_bytes": 71827456
+        }
+      ],
+      "program": "ca6dcfd6397d04b801730df0f0ec726daa9587f5ffbdd4f7877f844c3e29cd5d",
+      "receipt": "c0915be1e9b043d9c8ba984ad1156a373e2c032b4ab7e001b1a072b9b23aaa21",
+      "fresh": 6993,
+      "reused": 0
+    },
+    "ghc-native": {
+      "seconds": 115.881235563,
+      "steps": [
+        {
+          "stage": "source-to-ghc-native",
+          "wall_seconds": 115.849490837,
+          "cpu_seconds": 114.528404,
+          "peak_rss_bytes": 1054957568
+        }
+      ],
+      "program": "42a1cbba2823833237f1b14741fb9b805994f8b3155384d481d2f798b3f2a9f5",
+      "receipt": "b8cda8b4c3494cc611428fd73769c97644c07230ee8b552b99c5b871691c24bf",
+      "shared_modules": 108
+    }
+  },
+  "normal_backend": 860,
+  "ordinary_export_comparison": "(968,974,968,974,False,968)",
+  "generated_builtin": {
+    "identity_only": false,
+    "canonical_sha256": "5d98eb9374f33bc92a3e1e8d4d5c47e8205ea0efaae5ce783359661afda38f7b",
+    "generated_sha256": "5d98eb9374f33bc92a3e1e8d4d5c47e8205ea0efaae5ce783359661afda38f7b",
+    "canonical_bytes": 2424998,
+    "generated_bytes": 2424998,
+    "unchanged": true
+  },
+  "graph_suite": [
+    "1032 ordered SCC and reach comparisons, query DAG and package controls passed"
+  ],
+  "graph_receipt": "0bc064f5e2fd6716d4acb6343336e93ce8fa00767a25c9354d93184fffb91c72",
+  "own_semantic_oracle_commands": 12,
+  "own_semantic_oracle": "a7838c7dde14f27e9fa2585b714a5d8ce4b18f6fbb29636a1b1e374d19a71546",
+  "earlier_mechanism_controls": {
+    "basis": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+    "compiled_observations": 120,
+    "publisher_replays": [
+      {
+        "crate_slot": 4,
+        "expected_sha256": "bdabe64d2aa63a247c24d1a1e8b5eae9beda39463620f1ef90cafe42b4c222a2",
+        "legs": [
+          {
+            "slot": 4,
+            "arm": "B",
+            "observed_input": "input 23444132",
+            "digest": "bdabe64d2aa63a247c24d1a1e8b5eae9beda39463620f1ef90cafe42b4c222a2",
+            "prepare_ms": 174,
+            "serialize_ms": 220,
+            "wall_s": 1.0499215909999293
+          },
+          {
+            "slot": 4,
+            "arm": "A",
+            "observed_input": "input 23444132",
+            "digest": "bdabe64d2aa63a247c24d1a1e8b5eae9beda39463620f1ef90cafe42b4c222a2",
+            "prepare_ms": 19888,
+            "serialize_ms": 248,
+            "wall_s": 20.788839284000005
+          },
+          {
+            "slot": 4,
+            "arm": "A",
+            "observed_input": "input 23444132",
+            "digest": "bdabe64d2aa63a247c24d1a1e8b5eae9beda39463620f1ef90cafe42b4c222a2",
+            "prepare_ms": 21334,
+            "serialize_ms": 280,
+            "wall_s": 22.417110272000173
+          },
+          {
+            "slot": 4,
+            "arm": "B",
+            "observed_input": "input 23444132",
+            "digest": "bdabe64d2aa63a247c24d1a1e8b5eae9beda39463620f1ef90cafe42b4c222a2",
+            "prepare_ms": 185,
+            "serialize_ms": 241,
+            "wall_s": 1.0924772260000282
+          }
+        ],
+        "prepare_ratio": 0.008710213239055058,
+        "wall_ratio": 0.04961119573858188
+      },
+      {
+        "crate_slot": 5,
+        "expected_sha256": "d96e7909fd2ac37d4b9b85b790366ed86ecea094057c6365edfbf3779b5c8881",
+        "legs": [
+          {
+            "slot": 5,
+            "arm": "B",
+            "observed_input": "input 16136173",
+            "digest": "d96e7909fd2ac37d4b9b85b790366ed86ecea094057c6365edfbf3779b5c8881",
+            "prepare_ms": 58,
+            "serialize_ms": 142,
+            "wall_s": 0.6862928149998879
+          },
+          {
+            "slot": 5,
+            "arm": "A",
+            "observed_input": "input 16136173",
+            "digest": "d96e7909fd2ac37d4b9b85b790366ed86ecea094057c6365edfbf3779b5c8881",
+            "prepare_ms": 9684,
+            "serialize_ms": 119,
+            "wall_s": 10.262686008999935
+          },
+          {
+            "slot": 5,
+            "arm": "A",
+            "observed_input": "input 16136173",
+            "digest": "d96e7909fd2ac37d4b9b85b790366ed86ecea094057c6365edfbf3779b5c8881",
+            "prepare_ms": 10286,
+            "serialize_ms": 135,
+            "wall_s": 10.860814922999907
+          },
+          {
+            "slot": 5,
+            "arm": "B",
+            "observed_input": "input 16136173",
+            "digest": "d96e7909fd2ac37d4b9b85b790366ed86ecea094057c6365edfbf3779b5c8881",
+            "prepare_ms": 60,
+            "serialize_ms": 133,
+            "wall_s": 0.6713344769996183
+          }
+        ],
+        "prepare_ratio": 0.005910700741493974,
+        "wall_ratio": 0.0642928198913959
+      }
+    ],
+    "distinct_worker_baab": {
+      "512": {
+        "seconds": [
+          [
+            "B",
+            0.0033005909999701544
+          ],
+          [
+            "A",
+            0.05157551400043303
+          ],
+          [
+            "A",
+            0.045380093999483506
+          ],
+          [
+            "B",
+            0.0033868579994305037
+          ]
+        ],
+        "output": 472911616
+      },
+      "4096": {
+        "seconds": [
+          [
+            "B",
+            0.006344524000269303
+          ],
+          [
+            "A",
+            1.6348719649995473
+          ],
+          [
+            "A",
+            1.177449802999945
+          ],
+          [
+            "B",
+            0.00396539500070503
+          ]
+        ],
+        "output": 240719513600
+      }
+    },
+    "frozen_original_103": {
+      "full_linked_endpoint_passed": false,
+      "setup_limit_bytes": 6442450944,
+      "stack_bytes": 134217728,
+      "pairs": [
+        {
+          "crate": "mlf-foundation/0.3.0/library",
+          "fresh": 511,
+          "outputs": {
+            ".queries": "0f65a18c5940774c4f65a214c8231a29f9946f4cca917efeb6e38e93fa926260",
+            ".mlfco": "b6b60f8264886da79bd744f5e3b2fe523c93ba0b18e2400ce7385f0052045541"
+          }
+        },
+        {
+          "crate": "mlf-language-core/0.3.0/library",
+          "fresh": 77,
+          "outputs": {
+            ".queries": "c4cdaf75dc9bc3266384ae65e08c274c2b1f6fabdd17c9267f94c3f7809d665d",
+            ".mlfco": "165df2f7dcc3f32bd5514ddabf9d3025383beeac12e219b8df1901cc8420b34e"
+          }
+        },
+        {
+          "crate": "mlf-frontend/0.3.0/library",
+          "fresh": 869,
+          "outputs": {
+            ".queries": "11ce019217b3ee0d68bf0e5ca78d66ab38eae243376e60f6be1940ccd3c2971f",
+            ".mlfco": "af9c3357bce508a5c0cc686a7a062fa2ce6ae5dddc74dd80b8ca63bc6bb06fb2"
+          }
+        },
+        {
+          "crate": "mlf-xmlf/0.3.0/library",
+          "fresh": 211,
+          "outputs": {
+            ".queries": "5896733fc318da702042ca2634473eb163d9d905e7920b4663749b39b5308c67",
+            ".mlfco": "8ea9fe3cbb7d18062fd0a06da0c4688375cb138a1db6b2b7595b0fbb3dfae2d1"
+          }
+        },
+        {
+          "crate": "mlf-inference/0.3.0/library",
+          "fresh": 1054,
+          "outputs": {
+            ".queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099",
+            ".mlfco": "86160376d9fbb92ea950e3a18421836f2ca44117d0a505ba10dbc44234f53abd"
+          }
+        },
+        {
+          "crate": "mlf-llvm/0.3.0/library",
+          "fresh": 789,
+          "outputs": {
+            ".queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+            ".mlfco": "590e74f4089c1e5ce41e68aaf9245f6d9f5b5e0b030d8258d377aaf90c7ec0af"
+          }
+        },
+        {
+          "crate": "mlf-crates/0.3.0/library",
+          "fresh": 2559,
+          "outputs": {
+            ".queries": "cc144ccccd153446a72d954d338d4ffa312042766394b202d91eff2579c3adcc",
+            ".mlfco": "3abc87a03e7357dac251603dc9e069a22b54f578d6256c604faf0c035d2c5bcf"
+          }
+        },
+        {
+          "crate": "mlf-interpreter/0.3.0/library",
+          "fresh": 109,
+          "outputs": {
+            ".queries": "a2dd3dc0b06380f12a8131b516883936b1111e7df44916ee74f7e64c8694cf34",
+            ".mlfco": "cfe66b7174293887ed3740525eb52a2a16265ebb00470140b455f51158a02f99"
+          }
+        },
+        {
+          "crate": "mlf-package-core/0.3.0/library",
+          "fresh": 172,
+          "outputs": {
+            ".queries": "11ea1ac499736c5d4adc681a9ffafc127da2ddf38987393e32a125f6a625988f",
+            ".mlfco": "98ae538a7ac31f2bbf5afe53c315dda8c628c4b35aeab2211277571041644ea5"
+          }
+        },
+        {
+          "crate": "mlf-compiler/0.3.0/target-e-emlf",
+          "fresh": 234,
+          "outputs": {
+            ".queries": "5f3b3ea03430351abee600c64c66846e716207d01fb43c4da7c1a16fb86f785d",
+            ".mlfco": "232575941d8226609692cb7c5934bb91bd2235294c9956a96849f4ee68c16940"
+          }
+        }
+      ],
+      "observed_endpoints": {
+        "A": {
+          "cpu": [
+            24
+          ],
+          "wall_seconds": 1038.766761855,
+          "process_cpu_seconds": 1038.271411,
+          "max_process_rss_bytes": 6432030720,
+          "original_receipt": "e3c2708cb13a7430da8f107b3c743910ee78db8cadd6bf34d55417899eb2c71f",
+          "last_checked_at_seconds": 940.8236963748932
+        },
+        "B": {
+          "cpu": [
+            3
+          ],
+          "wall_seconds": 583.723462615,
+          "process_cpu_seconds": 583.615015,
+          "max_process_rss_bytes": 6431584256,
+          "original_receipt": "14aae52a4f9a889cdfb243d79b1ddbdcc1f36e3911ded0c084cfa687534ce760",
+          "last_checked_at_seconds": 500.5878384113312
+        }
+      },
+      "workload_sha256": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+      "note": "Both processes reached the configured address-space limit in final LLVM emission. The earlier parent observation used a different core and output path."
+    },
+    "own108_6a4f": {
+      "basis": "6a4f9d0e7c617e9a58a0968e8d1435952396c13b",
+      "workload": "da7cb7c673f9653f19e5e0ab0c846eec3dae5111e596691f69bf65bd14eb6034",
+      "lanes": {
+        "mlf-native": {
+          "wall_seconds": 150.397366379,
+          "program": "a36a3e8ebaec5fa26482000a981efbae8410dbd221981c6ce08355bfa854489c",
+          "receipt": "d4d8f170d15fdf36888ef2033c021d220714e40a82612e70c527ea3c1618f02f"
+        },
+        "ghc-native": {
+          "wall_seconds": 122.706920072,
+          "program": "4f3cd7bed5ebf28799135dad677828cf6a0f7b73cb333e7c7e6146e02bedaec7",
+          "receipt": "77ecdb35f0716c67b3ad36c2b19a5983d4efe0303d53a9c72c278d5e3949cb38"
+        }
+      }
+    }
+  },
+  "frozen103_ghc_hosted_6a4f_abba": {
+    "complete": true,
+    "cpu": 11,
+    "frozen": "adba566ae5160110ea4660e4569855b3eba8514c8fc8790017797da8c0439777",
+    "rows": [
+      {
+        "arm": "A",
+        "wall": 123.111659267,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall": 91.246053255,
+            "cpu": 89.227801,
+            "peak_rss": 1022615552
+          },
+          {
+            "name": "llvm-to-object",
+            "wall": 31.620273429,
+            "cpu": 30.733546,
+            "peak_rss": 1058222080
+          },
+          {
+            "name": "native-link",
+            "wall": 0.21065684,
+            "cpu": 0.077874,
+            "peak_rss": 71827456
+          }
+        ],
+        "fresh": 6585,
+        "llvm": "69dd3fa598ce3f7fc57cf6b8bced5d4d8f196f2be2a89a3fe13874d5b19b31c2",
+        "program": "0f96e4b6dba04de381dc35de1cca1b54480853563f4e59d03ab496e76540544f",
+        "receipt": "858c04a6cd239c9b3f773781653e44ae1b753b089507225c0cd58f874eaef10d",
+        "reports": {
+          "crates/0/unit.queries": "0f65a18c5940774c4f65a214c8231a29f9946f4cca917efeb6e38e93fa926260",
+          "crates/1/unit.queries": "c4cdaf75dc9bc3266384ae65e08c274c2b1f6fabdd17c9267f94c3f7809d665d",
+          "crates/2/unit.queries": "11ce019217b3ee0d68bf0e5ca78d66ab38eae243376e60f6be1940ccd3c2971f",
+          "crates/3/unit.queries": "5896733fc318da702042ca2634473eb163d9d905e7920b4663749b39b5308c67",
+          "crates/4/unit.queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099",
+          "crates/5/unit.queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+          "crates/6/unit.queries": "cc144ccccd153446a72d954d338d4ffa312042766394b202d91eff2579c3adcc",
+          "crates/7/unit.queries": "a2dd3dc0b06380f12a8131b516883936b1111e7df44916ee74f7e64c8694cf34",
+          "crates/8/unit.queries": "11ea1ac499736c5d4adc681a9ffafc127da2ddf38987393e32a125f6a625988f",
+          "unit.queries": "5f3b3ea03430351abee600c64c66846e716207d01fb43c4da7c1a16fb86f785d"
+        },
+        "oracle": "3f2eedb7c217ea19ea27e46cc7af8856b4a4fcc5edc0e90e52774226dc846b2b"
+      },
+      {
+        "arm": "B",
+        "wall": 132.459406722,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall": 93.300405868,
+            "cpu": 91.153282,
+            "peak_rss": 1022857216
+          },
+          {
+            "name": "llvm-to-object",
+            "wall": 38.855369491,
+            "cpu": 37.588341,
+            "peak_rss": 1059856384
+          },
+          {
+            "name": "native-link",
+            "wall": 0.264936294,
+            "cpu": 0.092735,
+            "peak_rss": 71827456
+          }
+        ],
+        "fresh": 6585,
+        "llvm": "4ca38720f9a13d1109e1be224be19a2a16d879ab9be9c12abd5e2758c8be6fae",
+        "program": "edc9a8d31be7d54e40b8a0af653266841bdbd82734b8e4761eace5513d78680b",
+        "receipt": "1e1d1a0f93470705d30ac0bcbb406515cb8d4fc2f20d9c4984f6e25c3ad1021b",
+        "reports": {
+          "crates/0/unit.queries": "0f65a18c5940774c4f65a214c8231a29f9946f4cca917efeb6e38e93fa926260",
+          "crates/1/unit.queries": "c4cdaf75dc9bc3266384ae65e08c274c2b1f6fabdd17c9267f94c3f7809d665d",
+          "crates/2/unit.queries": "11ce019217b3ee0d68bf0e5ca78d66ab38eae243376e60f6be1940ccd3c2971f",
+          "crates/3/unit.queries": "5896733fc318da702042ca2634473eb163d9d905e7920b4663749b39b5308c67",
+          "crates/4/unit.queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099",
+          "crates/5/unit.queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+          "crates/6/unit.queries": "cc144ccccd153446a72d954d338d4ffa312042766394b202d91eff2579c3adcc",
+          "crates/7/unit.queries": "a2dd3dc0b06380f12a8131b516883936b1111e7df44916ee74f7e64c8694cf34",
+          "crates/8/unit.queries": "11ea1ac499736c5d4adc681a9ffafc127da2ddf38987393e32a125f6a625988f",
+          "unit.queries": "5f3b3ea03430351abee600c64c66846e716207d01fb43c4da7c1a16fb86f785d"
+        },
+        "oracle": "9dd4e06af6eeff374212e96f2094a88d1e8a680d2b94197cac4f8b4ae515aa29"
+      },
+      {
+        "arm": "B",
+        "wall": 123.891907181,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall": 88.873890965,
+            "cpu": 86.75579499999999,
+            "peak_rss": 1022857216
+          },
+          {
+            "name": "llvm-to-object",
+            "wall": 34.757141831,
+            "cpu": 33.787164,
+            "peak_rss": 1059835904
+          },
+          {
+            "name": "native-link",
+            "wall": 0.223120478,
+            "cpu": 0.084786,
+            "peak_rss": 71827456
+          }
+        ],
+        "fresh": 6585,
+        "llvm": "4ca38720f9a13d1109e1be224be19a2a16d879ab9be9c12abd5e2758c8be6fae",
+        "program": "edc9a8d31be7d54e40b8a0af653266841bdbd82734b8e4761eace5513d78680b",
+        "receipt": "b8a9bcfec861a0c162d4442b1a2b3ea510e04f6e2dc1f4fe97bd0c1d0a60edcc",
+        "reports": {
+          "crates/0/unit.queries": "0f65a18c5940774c4f65a214c8231a29f9946f4cca917efeb6e38e93fa926260",
+          "crates/1/unit.queries": "c4cdaf75dc9bc3266384ae65e08c274c2b1f6fabdd17c9267f94c3f7809d665d",
+          "crates/2/unit.queries": "11ce019217b3ee0d68bf0e5ca78d66ab38eae243376e60f6be1940ccd3c2971f",
+          "crates/3/unit.queries": "5896733fc318da702042ca2634473eb163d9d905e7920b4663749b39b5308c67",
+          "crates/4/unit.queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099",
+          "crates/5/unit.queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+          "crates/6/unit.queries": "cc144ccccd153446a72d954d338d4ffa312042766394b202d91eff2579c3adcc",
+          "crates/7/unit.queries": "a2dd3dc0b06380f12a8131b516883936b1111e7df44916ee74f7e64c8694cf34",
+          "crates/8/unit.queries": "11ea1ac499736c5d4adc681a9ffafc127da2ddf38987393e32a125f6a625988f",
+          "unit.queries": "5f3b3ea03430351abee600c64c66846e716207d01fb43c4da7c1a16fb86f785d"
+        },
+        "oracle": "b91128d9a67addb4f2f855c2ff37ebd3bce12691179306325be5fc83935010a2"
+      },
+      {
+        "arm": "A",
+        "wall": 129.196453609,
+        "stages": [
+          {
+            "name": "source-to-llvm",
+            "wall": 93.034408639,
+            "cpu": 90.88544399999999,
+            "peak_rss": 1022607360
+          },
+          {
+            "name": "llvm-to-object",
+            "wall": 35.884821026,
+            "cpu": 34.809264,
+            "peak_rss": 1058488320
+          },
+          {
+            "name": "native-link",
+            "wall": 0.239519295,
+            "cpu": 0.085678,
+            "peak_rss": 71827456
+          }
+        ],
+        "fresh": 6585,
+        "llvm": "69dd3fa598ce3f7fc57cf6b8bced5d4d8f196f2be2a89a3fe13874d5b19b31c2",
+        "program": "0f96e4b6dba04de381dc35de1cca1b54480853563f4e59d03ab496e76540544f",
+        "receipt": "80c87ae03b1dd78567389fab1daae1a759f0777662c5ff6474555342a95176c5",
+        "reports": {
+          "crates/0/unit.queries": "0f65a18c5940774c4f65a214c8231a29f9946f4cca917efeb6e38e93fa926260",
+          "crates/1/unit.queries": "c4cdaf75dc9bc3266384ae65e08c274c2b1f6fabdd17c9267f94c3f7809d665d",
+          "crates/2/unit.queries": "11ce019217b3ee0d68bf0e5ca78d66ab38eae243376e60f6be1940ccd3c2971f",
+          "crates/3/unit.queries": "5896733fc318da702042ca2634473eb163d9d905e7920b4663749b39b5308c67",
+          "crates/4/unit.queries": "74a4d96daecb08d3f6270cf97c93a4fdbe8d32fce185a085f2a4e75d400df099",
+          "crates/5/unit.queries": "02cba3e227016b02f2d29ca4ec91046bab5d67c5ae21258abdfc919e26356a94",
+          "crates/6/unit.queries": "cc144ccccd153446a72d954d338d4ffa312042766394b202d91eff2579c3adcc",
+          "crates/7/unit.queries": "a2dd3dc0b06380f12a8131b516883936b1111e7df44916ee74f7e64c8694cf34",
+          "crates/8/unit.queries": "11ea1ac499736c5d4adc681a9ffafc127da2ddf38987393e32a125f6a625988f",
+          "unit.queries": "5f3b3ea03430351abee600c64c66846e716207d01fb43c4da7c1a16fb86f785d"
+        },
+        "oracle": "c599cf8d33307c5cf46c831b1eea6398a8939aca989fc62ab93051d1a77b7bc0"
+      }
+    ],
+    "ratios": {
+      "total_wall": 1.0157526952427482,
+      "compiler_cpu": 0.9875023559028826,
+      "compiler_wall": 0.9883255404810855,
+      "clang_cpu": 1.089553832928672
+    }
+  },
+  "parent108_public_api": {
+    "complete": true,
+    "value_count": 7387,
+    "datatype_count": 566,
+    "rows": [
+      {
+        "crate": "mlf-foundation/0.3.0/library",
+        "old_values": 518,
+        "syntax_equal": 518,
+        "alpha_equal": 518,
+        "datatypes_unchanged": 87,
+        "added": [],
+        "parent_sha256": "20e97a2ab13b15fcb494fb3a5dcc56f315d0693939ec4a0898229711171c5cc1",
+        "candidate_sha256": "f579b60eeee3fa4fc067c61d1b4db5a47d848e66427e651ef80830292e46d968"
+      },
+      {
+        "crate": "mlf-language-core/0.3.0/library",
+        "old_values": 85,
+        "syntax_equal": 85,
+        "alpha_equal": 85,
+        "datatypes_unchanged": 0,
+        "added": [],
+        "parent_sha256": "19655b3912f9f4cc89a43643fc01a6d506b11dd2c8ae76aa36a18b15b053dd26",
+        "candidate_sha256": "556d8de5b0cf327ce709169d7788bdf1e9b015103334cc9b42e33ee62525c39b"
+      },
+      {
+        "crate": "mlf-frontend/0.3.0/library",
+        "old_values": 996,
+        "syntax_equal": 996,
+        "alpha_equal": 996,
+        "datatypes_unchanged": 60,
+        "added": [],
+        "parent_sha256": "397cbb4114eb0436be01089d9ece22debd33b6a1e4b58793919fa1c9a4fa1426",
+        "candidate_sha256": "a34fba5533a3d3d202e78aef3fb06d79cd210f3186b247b86cfca3112ef689d9"
+      },
+      {
+        "crate": "mlf-xmlf/0.3.0/library",
+        "old_values": 252,
+        "syntax_equal": 252,
+        "alpha_equal": 252,
+        "datatypes_unchanged": 5,
+        "added": [],
+        "parent_sha256": "a8c4c31b774fcec68f557857c8d4e0cf310ced2983a79697e83733286320c892",
+        "candidate_sha256": "7d14930f2d55b14ab711f678c8de3cdb89506aaa98573688f9d3fb5672dd0fd4"
+      },
+      {
+        "crate": "mlf-inference/0.3.0/library",
+        "old_values": 1100,
+        "syntax_equal": 1100,
+        "alpha_equal": 1100,
+        "datatypes_unchanged": 81,
+        "added": [],
+        "parent_sha256": "81cbd2020b4eea8b14fd51abf373e7a7b5141dab9a192170f3fc06495f995599",
+        "candidate_sha256": "7733b8e306f3c1332bfeb6ef5a4dc5c6aa6e8d6e1dd59b1c45c0a3e868a96557"
+      },
+      {
+        "crate": "mlf-llvm/0.3.0/library",
+        "old_values": 968,
+        "syntax_equal": 968,
+        "alpha_equal": 968,
+        "datatypes_unchanged": 58,
+        "added": [
+          "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_23z3azBootstrapz2ezLLVMz2ezOptimizze13z3azdropCallNames5z3azvalue0z3az",
+          "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_23z3azBootstrapz2ezLLVMz2ezOptimizze14z3azblockCallNames5z3azvalue0z3az",
+          "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_23z3azBootstrapz2ezLLVMz2ezOptimizze14z3azwrapScopeCalls5z3azvalue0z3az",
+          "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_23z3azBootstrapz2ezLLVMz2ezOptimizze16z3azscopeSharedCalls5z3azvalue0z3az",
+          "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_23z3azBootstrapz2ezLLVMz2ezOptimizze16z3azscopeWorkerCalls5z3azvalue0z3az",
+          "module_c1_mlfz2dzllvmz2fz0z2ez3z2ez0z2fzlibrary_23z3azBootstrapz2ezLLVMz2ezOptimizze17z3azcollectScopeCalls5z3azvalue0z3az"
+        ],
+        "parent_sha256": "58d5b4fa255d1dfbb4efc3db8c4f3bb20b18dc63ffc86ba4ac68d0c4687078e6",
+        "candidate_sha256": "4814420a6f7a0f9208d50b3158d1896cff88f73622181a24e587d0b0a1a27702"
+      },
+      {
+        "crate": "mlf-crates/0.3.0/library",
+        "old_values": 2628,
+        "syntax_equal": 2628,
+        "alpha_equal": 2628,
+        "datatypes_unchanged": 241,
+        "added": [],
+        "parent_sha256": "c1a37ac4c85b3a07a8a2037b878c74d83377da79564ec94d29b093a054992b23",
+        "candidate_sha256": "eef005393e847092d8c838e1bc4585aea8a08e2e58986a2cd1b8aac51bd22442"
+      },
+      {
+        "crate": "mlf-interpreter/0.3.0/library",
+        "old_values": 125,
+        "syntax_equal": 125,
+        "alpha_equal": 125,
+        "datatypes_unchanged": 9,
+        "added": [],
+        "parent_sha256": "d0b90b46e6580cafc3f16e39aea7caa38b69b26b379551d28a3b8d7015a5d2a5",
+        "candidate_sha256": "8b44e65d9b9ddc5795945816af6ca6958b887acc1491613aafd2705c2a4e5fe0"
+      },
+      {
+        "crate": "mlf-package-core/0.3.0/library",
+        "old_values": 443,
+        "syntax_equal": 443,
+        "alpha_equal": 443,
+        "datatypes_unchanged": 10,
+        "added": [],
+        "parent_sha256": "d42da6d84cc1a058420906486ad7b959fbc170e2b7cb9d8e1992bcfb57c7f86c",
+        "candidate_sha256": "606f8517207ea73a56a96bf6c1b97514bce5dbfa63539bbfa6fc1abb0d0bc563"
+      },
+      {
+        "crate": "mlf-compiler/0.3.0/target-e-emlf",
+        "old_values": 272,
+        "syntax_equal": 272,
+        "alpha_equal": 272,
+        "datatypes_unchanged": 15,
+        "added": [],
+        "parent_sha256": "9bd12706d2f4bde73a88162098aabc1fdb11ea4545bcdfda573f27eacd8c00a7",
+        "candidate_sha256": "82d53912fc5c001e0702843110f7c8b8e40db2ea19c40b66fff0f83ba212eb7c"
+      }
+    ]
+  },
+  "parent108_executable_controls": {
+    "behavior-controls": {
+      "fixture": "63b734f1adc29bb2541751cb203b478b8d3123b87ec529636c4e8140048ae8bc",
+      "checked": "b3f38dd321c3e8091f5721b96abef9fbe97b5a2af793e968583d99fa0134785d",
+      "programs": {
+        "A": "935dcc52f7ea6229ca6dd54ec8d3069174e8b18b82ce61a100ffa38affc6a547",
+        "B": "935dcc52f7ea6229ca6dd54ec8d3069174e8b18b82ce61a100ffa38affc6a547",
+        "G": "ad2876793baca246ea420fd53f0823f7f115c567a338d9169a99cdefd66c9e55"
+      },
+      "llvm": {
+        "A": "20f25fe3514d06921498ebb0fd343b1ff15eaaf4b5a13801366fd59e93b1b4f2",
+        "B": "20f25fe3514d06921498ebb0fd343b1ff15eaaf4b5a13801366fd59e93b1b4f2"
+      },
+      "executions": 90,
+      "receipt": "86cb23dc9aeb4e44d55269d32b5368f1077e60b21d5c5802689034732ea46331"
+    },
+    "distinct-worker-controls": {
+      "fixture": "8a9960b258a52d5475c54aaee6d8b6619f6169d8dcfa144d9ac30f4135e142a8",
+      "checked": "112ed6fc93c0fb51501a93fe7c9308bba6d522e5d569d26d18fa15899f9dac0c",
+      "programs": {
+        "A": "a19399cfd05eef886b723a9c6b51c220a3dd567982b48db4bec8c147e2604e61",
+        "B": "3d63e9193463e20bd021abc247f7fac75fc2d3a0e2e82e74163ff244528f378a",
+        "G": "30c1bf8b6bf54006337ec61085848a1fea25ef9fe9e6c44896c8eb0b842a3f94"
+      },
+      "llvm": {
+        "A": "5745b147769506776ce0aa3b6fcf5a4fc032cfb1b4fd7804430ce541d1b7c98b",
+        "B": "26f8d9bfae2a2bb5988e9dcca3ab0b7e4e54df1e1360e15cf2e74760df064af9"
+      },
+      "executions": 30,
+      "receipt": "d0e0e428eeaecd8d1308d306c5145e1f761e256ebb10ab4bf4b1e2cdecb3fa6c"
+    }
+  },
+  "parent108_distinct_workers_baab": [
+    {
+      "n": 512,
+      "side": "B",
+      "seconds": 0.0022565190001841984,
+      "expected": 472911616,
+      "output": "472911616\n"
+    },
+    {
+      "n": 512,
+      "side": "A",
+      "seconds": 0.025786625999899115,
+      "expected": 472911616,
+      "output": "472911616\n"
+    },
+    {
+      "n": 512,
+      "side": "A",
+      "seconds": 0.026267076999829442,
+      "expected": 472911616,
+      "output": "472911616\n"
+    },
+    {
+      "n": 512,
+      "side": "B",
+      "seconds": 0.0022868860005473834,
+      "expected": 472911616,
+      "output": "472911616\n"
+    },
+    {
+      "n": 4096,
+      "side": "B",
+      "seconds": 0.003972356000303989,
+      "expected": 240719513600,
+      "output": "240719513600\n"
+    },
+    {
+      "n": 4096,
+      "side": "A",
+      "seconds": 1.035155995000423,
+      "expected": 240719513600,
+      "output": "240719513600\n"
+    },
+    {
+      "n": 4096,
+      "side": "A",
+      "seconds": 1.043109098000059,
+      "expected": 240719513600,
+      "output": "240719513600\n"
+    },
+    {
+      "n": 4096,
+      "side": "B",
+      "seconds": 0.004185581999990973,
+      "expected": 240719513600,
+      "output": "240719513600\n"
+    }
+  ]
+}

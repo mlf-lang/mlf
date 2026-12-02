@@ -1,7 +1,7 @@
 """Ordered per-group cache observations and dependencies for focused execution."""
 
 REPAIRS = ('missing-context', 'corrupt-context', 'corrupt-record')
-QUERY_CHAIN = ('query-cold', 'query-warm', 'query-install-legacy', 'query-mixed-old-new',
+QUERY_CHAIN = ('query-cold', 'query-warm', 'query-install-unsupported', 'query-rebuild-unsupported',
                'query-rebuilt-warm', 'query-one-value-change', 'query-changed-warm')
 LEFT_PAIRS = tuple((f'left-{kind}', f'lock-after-{kind}') for kind in ('legacy', 'source'))
 PAIRS = (*LEFT_PAIRS, ('empty-directory-failure', 'lock-after-empty-directory'),

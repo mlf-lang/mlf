@@ -326,16 +326,26 @@ module Bootstrap.SourceInference where {
       }
     }
   };
-  finalSyntaxVisit graph identity original rest values state =
-    let { schedule = \tag children -> do {
-      references <- finalSyntaxNode graph identity tag;
-      finalSyntaxRun graph (append children
-        ((:) (FinalClose identity original references (length children)) rest)) values state
-    } } in case original of {
+  -- A leaf still validates its paired node before it schedules the close.
+  -- Re-enter the traversal directly so a leaf does not retain a continuation
+  -- for every later task in the work list.
+  finalSyntaxLeaf graph identity original tag rest values state =
+    case finalSyntaxNode graph identity tag of {
+      Left problem -> Left problem;
+      Right references -> finalSyntaxRun graph
+        ((:) (FinalClose identity original references 0) rest) values state
+    };
+  finalSyntaxVisit graph identity original rest values state = case original of {
       FinalTerm term -> case term of {
-        XVarTerm _ -> schedule 70 [];
-        XProjection _ _ -> do { tag <- finalProjectionTag graph identity; schedule tag [] };
-        XInstantiationSpine _ _ -> do { tag <- finalInstantiationTag graph identity; schedule tag [] };
+        XVarTerm _ -> finalSyntaxLeaf graph identity original 70 rest values state;
+        XProjection _ _ -> case finalProjectionTag graph identity of {
+          Left problem -> Left problem;
+          Right tag -> finalSyntaxLeaf graph identity original tag rest values state
+        };
+        XInstantiationSpine _ _ -> case finalInstantiationTag graph identity of {
+          Left problem -> Left problem;
+          Right tag -> finalSyntaxLeaf graph identity original tag rest values state
+        };
         XAbs _ _ body -> finalSyntaxTermChild graph identity original 71 2 body rest values state;
         XApp a b -> finalSyntaxTermPair graph identity original 72 0 a 1 b rest values state;
         XTypeAbs _ _ body -> finalSyntaxTermChild graph identity original 73 2 body rest values state;
@@ -358,9 +368,9 @@ module Bootstrap.SourceInference where {
             _ -> Left "source finalization XLetRec arity mismatch"
           }
         };
-        XIntTerm _ -> schedule 77 []; XDoubleTerm _ -> schedule 78 [];
-        XBoolTerm _ -> schedule 79 []; XStringTerm _ -> schedule 80 [];
-        XPrimitive _ _ -> schedule 81 []; XConstructor _ _ -> schedule 82 [];
+        XIntTerm _ -> finalSyntaxLeaf graph identity original 77 rest values state; XDoubleTerm _ -> finalSyntaxLeaf graph identity original 78 rest values state;
+        XBoolTerm _ -> finalSyntaxLeaf graph identity original 79 rest values state; XStringTerm _ -> finalSyntaxLeaf graph identity original 80 rest values state;
+        XPrimitive _ _ -> finalSyntaxLeaf graph identity original 81 rest values state; XConstructor _ _ -> finalSyntaxLeaf graph identity original 82 rest values state;
         XCase body _ alternatives -> do {
           references <- finalSyntaxNode graph identity 83;
           case references of {
@@ -373,10 +383,10 @@ module Bootstrap.SourceInference where {
         XWithData _ body -> finalSyntaxTermChild graph identity original 84 1 body rest values state
       };
       FinalComputation computation -> case computation of {
-        XRefl -> schedule 50 []; XBottom _ -> schedule 51 []; XHyp _ -> schedule 52 [];
+        XRefl -> finalSyntaxLeaf graph identity original 50 rest values state; XBottom _ -> finalSyntaxLeaf graph identity original 51 rest values state; XHyp _ -> finalSyntaxLeaf graph identity original 52 rest values state;
         XInner child -> finalSyntaxComputationChild graph identity original 53 0 child rest values state;
         XOuter _ child -> finalSyntaxComputationChild graph identity original 54 1 child rest values state;
-        XElim -> schedule 55 []; XIntro _ -> schedule 56 []; XIntroKind _ _ -> schedule 57 [];
+        XElim -> finalSyntaxLeaf graph identity original 55 rest values state; XIntro _ -> finalSyntaxLeaf graph identity original 56 rest values state; XIntroKind _ _ -> finalSyntaxLeaf graph identity original 57 rest values state;
         XThen _ _ -> finalSyntaxRun graph
           ((:) (FinalChain identity computation [(,) identity computation] M.empty []) rest) values state
       };
@@ -713,7 +723,10 @@ module Bootstrap.SourceInference where {
       GeometryProof depth parentThen proof rest -> visitProof depth parentThen proof rest nodes work nested;
       GeometryAfterHead depth head tail beforeNodes beforeWork rest -> let {
         size = beforeNodes - nodes; cost = beforeWork - work;
-        ordinary = visitTerm depth tail rest nodes work nested;
+        -- Choose the repeat height before resuming. The ordinary walk is a
+        -- tail call even across a long spine of different application heads.
+        height = if size < 8 || size > 96 || cost > 8192 || nodes <= 0 || work <= 0 || depth > maxDepth
+          then 0 else case tail of { XApp _ _ -> geometryHeadHeight head; _ -> 0 };
         matches height level value n w =
           if size >= n || cost >= w || level < 1 || level > maxDepth || height > maxDepth - level
           then visitTerm level value rest n w nested else case value of {
@@ -723,12 +736,8 @@ module Bootstrap.SourceInference where {
               else visitTerm level value rest n w nested;
             _ -> visitTerm level value rest n w nested
           }
-      } in if size < 8 || size > 96 || cost > 8192 || nodes <= 0 || work <= 0 || depth > maxDepth
-        then ordinary else case tail of {
-          XApp _ _ -> let { height = geometryHeadHeight head } in
-            if height <= 0 then ordinary else matches height depth tail nodes work;
-          _ -> ordinary
-        }
+      } in if height <= 0 then visitTerm depth tail rest nodes work nested
+        else matches height depth tail nodes work
     };
     start roots nodes work nested = case roots of {
       [] -> Just nested;
@@ -1429,17 +1438,22 @@ module Bootstrap.SourceInference where {
   -- the reservation of the individual group that uses them.
   data CheckedContracts = CheckedContracts DeclScope
     (Map (V.Index Declaration) SourceContract) (Map String SourceContract) (Maybe (Set String)) |
-    TrialChecked CheckedContracts;
+    TrialChecked CheckedContracts | GroundDispatchChecked CheckedContracts;
   checkedScope (TrialChecked c) = checkedScope c;
+  checkedScope (GroundDispatchChecked c) = checkedScope c;
   checkedScope (CheckedContracts scope _ _ _) = scope;
   checkedNamed (TrialChecked c) = checkedNamed c;
+  checkedNamed (GroundDispatchChecked c) = checkedNamed c;
   checkedNamed (CheckedContracts _ _ contracts _) = contracts;
   checkedIndexed (TrialChecked c) = checkedIndexed c;
+  checkedIndexed (GroundDispatchChecked c) = checkedIndexed c;
   checkedIndexed (CheckedContracts _ contracts _ _) = contracts;
   checkedReservation (TrialChecked c) = checkedReservation c;
+  checkedReservation (GroundDispatchChecked c) = checkedReservation c;
   checkedReservation (CheckedContracts _ _ _ reserved) = reserved;
   contractSymbols = compose declSymbols checkedScope;
   checkedBinding (TrialChecked c) i = checkedBinding c i;
+  checkedBinding (GroundDispatchChecked c) i = checkedBinding c i;
   checkedBinding (CheckedContracts scope byId _ _) i = case M.lookup compareDecl i byId of {
     Just value -> Right value;
     Nothing -> Left ("query dependency is not available: " ++ Dependency.symbolDisplay (declSymbols scope) i)
@@ -1452,6 +1466,7 @@ module Bootstrap.SourceInference where {
       (mapOptional (reserveContractKeys named) reserved))
   };
   publishContracts (TrialChecked c) entries = publishContracts c entries;
+  publishContracts (GroundDispatchChecked c) entries = publishContracts c entries;
   publishContracts (CheckedContracts scope byId named reserved) entries = let {
     decoded = map (\((,) i c) -> (,) (declName scope i) c) entries;
     reserve = \initial -> foldlStrict
@@ -1950,11 +1965,24 @@ module Bootstrap.SourceInference where {
   prepareCheckedReading references supplied memberOrder selectBindings reserved knownOwner eligible (SourcePlan base graph count used _ _ _ supportProtection)
     contracts names original support overloads protected = do {
     let { trial = case supplied of { Just (TrialChecked _) -> True; _ -> False };
-          checked = case supplied of { Just (TrialChecked accepted) -> Just accepted; _ -> supplied };
+          ground = case supplied of { Just (GroundDispatchChecked _) -> True; _ -> False };
+          checked = case supplied of {
+            Just (TrialChecked accepted) -> Just accepted;
+            Just (GroundDispatchChecked accepted) -> Just accepted;
+            _ -> supplied
+          };
           inventory = case checked of {
       Just current -> Classes.withCheckedClassContracts (checkedFacts current) base;
       Nothing -> Classes.withNamedClassContracts overloads protected base
     } };
+    selected <- if ground then case original of {
+      [((,,) name (Just signature) rhs)] -> if Surface.groundDispatchSignature signature then
+        case inventory of { Classes.ClassInventory _ env _ _ _ _ _ _ _ -> do {
+          body <- Surface.groundDispatchBody env signature rhs;
+          Right [((,,) name (Just signature) body)]
+        } } else Left "source group has no closed string-list signature";
+      _ -> Left "source group has no singleton string dispatch"
+    } else Right original;
     ensure (length original + length support == length names) "source SCC ownership mismatch";
     traverseEither (\name -> case checked of {
       Just current -> do {
@@ -1994,7 +2022,7 @@ module Bootstrap.SourceInference where {
       Right (makePreparedUsing selectBindings support support registry specs Nothing contracts)
     } else do {
       outcome <- runFreshState
-        (if eligibleMember original then case original of {
+        (if eligibleMember original then case selected of {
           (:) ((,,) name Nothing rhs) [] -> do {
             let { lower = case checked of {
               Nothing -> Classes.lowerUnsignedRootReading;
@@ -2064,7 +2092,7 @@ module Bootstrap.SourceInference where {
             Nothing -> \_ _ env suffix -> Classes.sourceEnvironmentNames env suffix;
             Just _ -> Classes.sourceOwnedEnvironmentNames
           } };
-          lowered <- Classes.lowerSourceGroupUsingSlots environmentNames memberOrder inventory overloads protected original;
+          lowered <- Classes.lowerSourceGroupUsingSlots environmentNames memberOrder inventory overloads protected selected;
           case lowered of { (,) body specs -> do {
             values <- freshLift (Inference.extractLoweredDeclarations body);
             freshPure (makePreparedUsing selectBindings original values registry specs Nothing contracts)
@@ -2159,8 +2187,7 @@ module Bootstrap.SourceInference where {
           if Type.alphaEq bound (XBotKind (KArrow Star Star)) &&
             checkedDictionarySpine sameParameter (sharedMonadResult variable) labels arrows body
           then Right object else do {
-            let { minId identity current = if identity < current then identity else current;
-              start = advanceIdentity (Separate.foldTermIdentities minId rhs 0) (-1) };
+            let { start = advanceIdentity (Separate.minimumTermIdentity rhs) (-1) };
             (,) scheme replacement <- restoreDictionaryArrows variable bound start labels arrows body;
             checked <- Open.check (Open.context object) (Open.parameters object)
               (XLet binder replacement (XConstructor "()" []));

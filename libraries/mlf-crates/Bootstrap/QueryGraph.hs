@@ -256,20 +256,22 @@ module Bootstrap.QueryGraph where {
     references <- resolveClosure nodes;
     let { rows = M.elems nodes };
     addresses <- traverseEither (compose parseAddress nodeKey) rows;
+    -- The wire tags are Ints. Monomorphic comparisons let the native row
+    -- encoder share the four rank tables across descriptor lookups.
     let { select pred = map addressId (filter (compose pred addressTag) addresses);
-      evidence = uniqueNames (select (\tag -> tag == evidenceTag));
-      types = uniqueNames (select (\tag -> tag == datatypeTag || tag == inputDatatypeTag)) };
+      evidence = uniqueNames (select (\tag -> eqInt tag evidenceTag));
+      types = uniqueNames (select (\tag -> eqInt tag datatypeTag || eqInt tag inputDatatypeTag)) };
     requests <- traverseEither evidenceParts evidence;
     let { groups = uniqueNames (append (select isGroup) (map (\((,,) g _ _) -> g) requests)) };
     members <- traverseEither membersOf groups;
-    let { declarations = uniqueNames (append (select (\tag -> tag == bindingTag || tag == inputBindingTag))
+    let { declarations = uniqueNames (append (select (\tag -> eqInt tag bindingTag || eqInt tag inputBindingTag))
               (concat members));
       declIds = ranks declarations; groupIds = ranks groups; requestIds = ranks evidence; typeIds = ranks types;
-      encodeAddress (Address tag name) = if tag == emptyInventoryTag || tag == emptyScopeTag
+      encodeAddress (Address tag name) = if eqInt tag emptyInventoryTag || eqInt tag emptyScopeTag
         then Right (W.VNode tag []) else do {
-        index <- requireKey (if isGroup tag then groupIds else if tag == evidenceTag then requestIds
-          else if tag == datatypeTag || tag == inputDatatypeTag then typeIds else declIds) name;
-        Right (if tag == bindingTag then W.VInt index else W.VNode tag [W.VInt index])
+        index <- requireKey (if isGroup tag then groupIds else if eqInt tag evidenceTag then requestIds
+          else if eqInt tag datatypeTag || eqInt tag inputDatatypeTag then typeIds else declIds) name;
+        Right (if eqInt tag bindingTag then W.VInt index else W.VNode tag [W.VInt index])
       };
       encodeGroup names = mapEither (A.toList W.VInt) (traverseEither (requireKey declIds) names);
       encodeEvidence ((,,) group site goal) = mapEither

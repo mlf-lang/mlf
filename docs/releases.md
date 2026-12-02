@@ -69,13 +69,14 @@ unchanged. Keep the whole package when using its `bin` directory directly.
 
 ## Prepare the next release
 
-Every push to `main` automatically runs complete native test qualification and
-the ten-workload Benchmark Game. SDK packaging and publishing happen only in
-explicit release runs. See [the CI policy](ci.md) for the exact platform coverage,
-immutable benchmark inputs and fail-closed performance gate.
+For complete native qualification and the ten-workload Benchmark Game before
+a release, select `full_validation` or `self_host` in a manual CI run and
+leave Windows-only mode off. That run sets `build_packages=false`.
+The [CI policy](ci.md#optional-complete-qualification-automatic-invocation-paused)
+describes the platform coverage, benchmark inputs and performance gate.
 
 For a release on all three platforms, update `VERSION`,
-`libraries/mlf-foundation/Bootstrap/Version.emlf`, the toolchain manifests,
+`libraries/mlf-foundation/Bootstrap/Version.hs`, the toolchain manifests,
 and `CHANGELOG.md`, then regenerate `mlf.lock` and commit the reviewed candidate.
 After its complete qualification passes, create the immutable annotated version
 tag. Dispatch **Native release** or **Cross-platform release** at that same tag,
@@ -167,7 +168,7 @@ relocation checks, then publishes the original qualified source with the
 existing Linux and Windows archives. It does not certify the infrastructure
 commit as a new compiler candidate or replace a published release.
 
-The bootstrap starts with independently pinned macOS native tools. Checked
+The macOS bootstrap prepares its native seed with the pinned GHC toolchain. Checked
 LLVM from the new macOS build is hashed and transported as a workflow artifact;
 Linux and Windows compile it with their native C runtimes, then rebuild the
 toolchain natively. No compiler inference/checking is bypassed. Linux and
@@ -180,10 +181,9 @@ checks. Its internal POSIX `compiler-tests` transports and historical
 performance gates are not claimed as Windows qualification. Each archive
 retains the exact source/tool hashes and platform evidence.
 
-The PR compiler smoke uses the separate `.github/smoke-seed.env` pin for
-released compact-GC tools compatible with the current runtime. Its archive,
-source commit and both executables are checked. `.github/seed.env` remains the
-historical cold-bootstrap anchor for release qualification and comparisons.
+The PR semantic smoke reuses the direct GHC producer. Release qualification
+builds a native seed from it. Historical benchmark comparisons still authenticate
+their own [.env pin](../.github/benchmark-baseline-macos.env).
 
 The **Native release** manual entry delegates to the same three-platform
 workflow, so it cannot publish a macOS-only release. Historical macOS previews
@@ -197,38 +197,18 @@ used the following sequence:
    verifies a fresh self-host fixed point, tests relocation and installation,
    then uploads a new developer-preview release with SHA-256 checksums.
 
-Pull requests and merge queues retain the six-check **PR gate**: metadata,
-Linux source smoke, Linux native build-runner checks, Windows runtime checks,
-Linux async completions and scope-aware async-language parity. Only verified
-unrelated pull requests can omit the expensive parity steps; merge queues and
-main/manual runs always execute them. Main/manual
-runs retain direct macOS runner/supervisor and both async checks; the complete
-package campaign also executes the static lifecycle cases.
-Main pushes now run all six complete campaigns on Linux and macOS, Windows
-native qualification and the complete ten-workload benchmark automatically.
-`full_validation` and the compatible `self_host` CI inputs run the same complete
-graph manually. These checks are distinct from SDK packaging; only release or
-explicit release-rehearsal runs enable package/relocation steps. All primary
-receipts, candidate/source identities and SDK gates remain required.
-See [CI policy](ci.md) for the precise coverage and artifact contract.
+Pull requests and merge queues use the [PR gate](ci.md#enforce-before-merging).
+The release workflow enables SDK packaging for a three-platform rehearsal or
+a tagged release.
 When the code generator changes, an intermediate native generation is built
-from the pinned seed before building the candidate tested by all six groups.
+from the current GHC producer before building the candidate tested by all six groups.
 This lets the candidate and its fresh self-build use the same updated generator.
 Bootstrap builds explicitly allow six hours; individual fixture limits remain
 unchanged. Native release publication still requires every group to pass.
-No workflow installs GHC. Compiler, parity and package qualification run in
-native MLF on every supported platform. The Linux unit job uses Python only
-for external process-tree timing and memory telemetry; it is not a compiler,
-build system or test harness dependency. Seed
-downloads check the selected published archive checksum and both
-independently pinned native executable hashes. Full release/self-host bootstraps
-retain the independently pinned v0.3.0 in `.github/seed.env`. Release jobs
-read seed pins and verification/timing tools from the workflow's immutable
-commit, so an older target tag cannot silently select its old seed. The checksum
-file can also cover supplementary validation archives that are not downloaded
-for bootstrapping. The [three-pair seed comparison](../tools/profile/results/2026-10-19-seed/README.md)
-measured a 16.326% lower local median full bootstrap time; hosted timing remains
-a separate measurement.
+The macOS seed build installs the official SHA-256-pinned GHC 9.14.1 bindist.
+The native output of the locked build feeds subsequent compiler, package and
+fixed-point qualification. Linux and Windows qualify target-native tools linked
+from portable LLVM. The temporary seed is a private build product.
 
 To diagnose bootstrap time without running tests or another compiler generation,
 dispatch **Native bootstrap timing** (`gh workflow run bootstrap.yml --ref main`).
@@ -284,8 +264,8 @@ install in a path with spaces, modules, interpreter/LLVM output equality, native
 package tests, safe reinstall, and preservation of unrelated commands.
 
 The first seed archive is assembled locally from the retained six-group native
-validation. Its executables match [the native tests validation record](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/docs/native-tests-validation.json); subsequent
-releases use that published native seed. This establishes the initial bootstrap
+validation. Its executables match [the native tests validation record](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/docs/native-tests-validation.json); earlier
+releases used that published native seed. This establishes the initial bootstrap
 anchor without introducing a GHC or Python dependency in CI.
 
 The historical Haskell/Python release and benchmark launchers have been
@@ -294,6 +274,47 @@ C/MLF performance comparisons. The native developer-preview workflow above
 validates compiler correctness and self-hosting; performance remains a separate
 gate. Pinned C/Rust/Haskell baseline sources remain available.
 Existing benchmark reports retain their original source, binary, and host scope.
+
+### Replaying native qualification and SDK smoke
+
+Use the commands and provisioned environment from the
+[native qualification workflow](../.github/workflows/native-qualification.yml)
+at the revision being qualified. From the checkout root, invoke
+`python3 -B tools/testing/run.py SUITE --report REPORT -- ARGS` (use `python`
+on Windows). Use a fresh output directory and retain the framework report
+alongside the producer's build reports, hashes, logs and any partial events.
+The [POSIX qualification action](../.github/actions/posix-qualification/action.yml)
+shows how the self-host group imports the candidate and starts its fresh rebuild.
+
+| Where | Suite | Arguments after `--` | Evidence to inspect |
+| --- | --- | --- | --- |
+| macOS | `bootstrap-macos-native` | `.mlf-build/bootstrap-stage1` | Seed identity, native manager rebuild, fresh candidate, runner and timing/RSS report. For timing an older checkout, the helper uses that checkout's async bootstrap script. |
+| Linux | `bootstrap-linux-llvm` | `.mlf-build/portable-llvm .mlf-build/linux-bootstrap .mlf-build` | Portable LLVM checksums, linked seed, native manager and candidate build. |
+| POSIX self-host | `self-host-native` | None. Use the qualified candidate environment. | Check the producer chain, fresh build, LLVM and compiler binary fixed points. To test rejection, set `MLF_BUILD_REPORT` to an unrelated candidate's report in an isolated run. |
+| Windows bootstrap | `bootstrap-windows-llvm` | `-Seed .mlf-build/portable-llvm -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-native` | Native seed and both stage reports. |
+| Windows qualification | `windows-release-qualification` | `-Stage1 .mlf-build/windows-native/stage1 -Stage2 .mlf-build/windows-native/stage2 -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-evidence` | LLVM fixed points for both tools, each published executable against its own build artifact, stage 2 producer hashes, runtime, packages and parity. For a negative control, substitute an unrelated stage and retain its failure and unreached cases. |
+| POSIX SDK | `sdk-smoke-posix` | `"$POSIX_SDK_DIRECTORY"` | Relocated installation, real tool execution and conflict handling. |
+| Windows SDK | `sdk-smoke-windows` | `-Package $env:WINDOWS_SDK_DIRECTORY -Clang $env:MLF_CLANG -Output .mlf-build/smoke-work` | Relocation, standalone execution and package commands on Windows. |
+
+For example, run the Linux bootstrap with the downloaded seed:
+
+```sh
+python3 -B tools/testing/run.py bootstrap-linux-llvm --report .mlf-build/linux-bootstrap.json -- \
+  .mlf-build/portable-llvm .mlf-build/linux-bootstrap .mlf-build
+```
+
+The [POSIX packaging script](../tools/release/package.sh) and
+[Windows packaging script](../tools/release/package-windows.ps1) retain
+`smoke-framework.json` and `smoke.log` with the package. Attribute a result
+to the platform and source named in its completed receipt. An interrupted
+stage retains its partial events and original failure status.
+
+For [checked library releases](checked-package-releases.md), the
+[package workflow](../.github/workflows/package-release.yml) runs
+`package-release-tests` when the manifest declares test targets. Discover them
+with `python3 -B tools/testing/run.py package-release-tests --list -- --manifest "$PACKAGE_MANIFEST"`.
+Execution takes the same manifest plus `--compiler`, `--manager` and
+`--build-dir`. Inspect the fresh per-target rows before export or publication.
 
 ### Stable macOS qualification dependencies
 
@@ -311,6 +332,10 @@ To update dependencies, review and update the core commit pin. The path-filtered
 `Pinned macOS dependencies` workflow must then pass: it installs independently
 on two hosted runners, compares every installed native dependency file, and
 compiles and runs a small LLVM/GMP/BDWGC program. Shell fault tests run with
-release metadata checks. Full qualification remains required evidence for the
-compiler itself. Shared-candidate native input hashes and path checks stay
+release metadata checks. The [dependency workflow](../.github/workflows/macos-dependencies.yml) runs
+`python3 -B tools/testing/run.py macos-dependencies-record` on the producer.
+After independent provisioning on the consumer it runs
+`python3 -B tools/testing/run.py macos-dependencies-verify -- .mlf-build/producer-dependencies`
+against the downloaded inventory. Full qualification remains required evidence
+for the compiler itself. Shared-candidate native input hashes and path checks stay
 unchanged and still reject any mismatch.

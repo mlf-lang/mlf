@@ -12,7 +12,7 @@ if [ -f "$root/shared-sources.json" ]; then
   identity=$("$compiler" --implementation-identity 2>/dev/null) || identity=
   case "$identity" in
     'MLF/shared-haskell-v1 native-MLF'|'MLF/shared-haskell-v1 GHC') ;;
-    *) printf '%s\n' 'Shared package sources need a shared-aware compiler. First run MLF_COMPILER=/path/to/released/emlf MLF_PACKAGE_MANAGER=/path/to/released/mlfpkg scripts/bootstrap-shared.sh, then set MLF_COMPILER to its stage2 compiler.' >&2; exit 2 ;;
+    *) printf '%s\n' 'Select a current shared-aware compiler, or build the pair with python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1.' >&2; exit 2 ;;
   esac
   entry=package/MLF/Entry/Mlfpkg.hs
 fi

@@ -1499,20 +1499,32 @@ module Bootstrap.ArtifactStructure where {
   decodeTasks :: Int -> [] DecodeTask -> [] Decoded ->
     Map ((,) DecodeShape Int) Decoded -> Either String ([] Decoded);
   decodeTasks remaining tasks values memo = decodeWork remaining tasks values (OrderedMemo memo);
+  -- Every successful transition returns to one tail-recursive driver. A wide
+  -- graph can schedule many fields even when its checked nesting depth is small.
+  data DecodeState = DecodeState Int ([] DecodeTask) ([] Decoded) DecodeMemo;
+  nextDecode :: Int -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String DecodeState;
+  nextDecode remaining tasks values memo = Right (DecodeState remaining tasks values memo);
   decodeWork :: Int -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String ([] Decoded);
   decodeWork remaining tasks values memo = case tasks of {
     [] -> Right values;
-    (:) task rest -> case task of {
+    (:) task rest -> case decodeTask remaining task rest values memo of {
+      Left message -> Left message;
+      Right (DecodeState next more stack updated) -> decodeWork next more stack updated
+    }
+  };
+  decodeTask :: Int -> DecodeTask -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String DecodeState;
+  decodeTask remaining task rest values memo =
+    case task of {
       DecodeOne shape input ->
         if remaining <= 0 then Left "binary typed expanded-work limit exceeded"
         else let {
           next = remaining - 1;
           use following = do {
             view <- inspectInput shape next input;
-            decodeShapeWork next shape view following values memo
+            decodeShapeUsing nextDecode next shape view following values memo
           };
           cached index = case findDecoded shape index memo of {
-            Just result -> decodeWork next rest ((:) result values) memo;
+            Just result -> nextDecode next rest ((:) result values) memo;
             Nothing -> use ((:) (DecodeRemember shape index) rest)
           }
         } in case input of {
@@ -1521,36 +1533,36 @@ module Bootstrap.ArtifactStructure where {
           _ -> use rest
         };
       DecodeFields fields -> case fields of {
-        [] -> decodeWork remaining rest values memo;
-        (:) ((,) shape input) more -> decodeWork remaining
+        [] -> nextDecode remaining rest values memo;
+        (:) ((,) shape input) more -> nextDecode remaining
           ((:) (DecodeOne shape input) ((:) (DecodeFields more) rest)) values memo
       };
       DecodeRepeated shape fields -> case fields of {
-        [] -> decodeWork remaining rest values memo;
-        (:) input more -> decodeWork remaining
+        [] -> nextDecode remaining rest values memo;
+        (:) input more -> nextDecode remaining
           ((:) (DecodeOne shape input) ((:) (DecodeRepeated shape more) rest)) values memo
       };
       DecodeClose tag count -> do {
         split <- takeDecoded count values [];
         case split of { (,) children previous -> do {
           result <- assembleDecoded tag children;
-          decodeWork remaining rest ((:) result previous) memo
+          nextDecode remaining rest ((:) result previous) memo
         } }
       };
       DecodeRemember shape index -> case values of {
         [] -> Left "binary typed decoder memo stack underflow";
         (:) result _ -> let { nextMemo = rememberDecoded shape index result memo } in
-          seq nextMemo (decodeWork remaining rest values nextMemo)
+          seq nextMemo (nextDecode remaining rest values nextMemo)
       }
-    }
-  };
+    };
   scheduleFields :: Int -> Int -> [] ((,) DecodeShape DecodeInput) ->
     [] DecodeTask -> [] Decoded -> Map ((,) DecodeShape Int) Decoded ->
     Either String ([] Decoded);
   scheduleFields remaining tag fields rest values memo =
     scheduleWork remaining tag fields rest values (OrderedMemo memo);
-  scheduleWork remaining tag fields rest values memo =
-    decodeWork remaining
+  scheduleWork = scheduleUsing decodeWork;
+  scheduleUsing continue remaining tag fields rest values memo =
+    continue remaining
       ((:) (DecodeFields fields) ((:) (DecodeClose tag (S.length fields)) rest)) values memo;
   expectInt :: Decoded -> Either String Int;
   expectInt value = case value of {
@@ -1916,8 +1928,11 @@ module Bootstrap.ArtifactStructure where {
   decodeOne remaining shape value rest values memo =
     decodeShapeWork remaining shape value rest values (OrderedMemo memo);
   decodeShapeWork :: Int -> DecodeShape -> DecodeView -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String ([] Decoded);
-  decodeShapeWork remaining shape value rest values memo =
-    let { decodeTasks = decodeWork; scheduleFields = scheduleWork } in case shape of {
+  decodeShapeWork = decodeShapeUsing decodeWork;
+  decodeShapeUsing :: forall a. (Int -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String a) ->
+    Int -> DecodeShape -> DecodeView -> [] DecodeTask -> [] Decoded -> DecodeMemo -> Either String a;
+  decodeShapeUsing decodeTasks remaining shape value rest values memo =
+    let { scheduleFields = scheduleUsing decodeTasks } in case shape of {
     ShapeInt -> case value of {
       ViewInt number -> decodeTasks remaining rest ((:) (DecodedInt number) values) memo;
       _ -> malformed "Int"

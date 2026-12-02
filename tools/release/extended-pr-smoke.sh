@@ -7,28 +7,11 @@ mkdir -p "$build"
 # Clear the success receipt before any command can fail on a rerun.
 printf '{"complete":false}\n' > "$build/result.json"
 test "$#" -eq 0
-seed_compiler=${MLF_COMPILER:?verified native seed compiler required}
 started=$SECONDS
-# Bootstrap the matching compiler and manager before reading shared source.
-# Legacy checkouts retain the older manager-only transition.
-tools/release/bootstrap-manager.sh "$build/manager-bootstrap" 2>&1 | tee "$build/manager-bootstrap.log"
-if [ -f shared-sources.json ] || [ -f "$build/manager-bootstrap/compiler.path" ]; then
-  seed_compiler=$(cat "$build/manager-bootstrap/compiler.path")
-fi
-"$build/manager-bootstrap/bin/mlfpkg" --compiler "$seed_compiler" --runtime "$PWD/runtime/mlf_runtime.c" \
-  --jobs 2 --timeout 21600 --locked --build-dir "$build/candidate" build --target emlf --target mlfpkg --target compiler-tests 2>&1 | tee "$build/build.log"
-jq -e '
-  .complete == true and .implementation == "MLF" and
-  ([.builds[] | select(.kind | startswith("executable mlf-compiler:")) | .kind] | sort) ==
-    ["executable mlf-compiler:compiler-tests","executable mlf-compiler:emlf","executable mlf-compiler:mlfpkg"]
-' "$build/candidate/build-report.json" >/dev/null
-tools/release/ensure-build-runner.sh "$build/candidate/bin"
+. tools/release/prepare-smoke-tools.sh
+prepare_smoke_tools "$build" emlf mlfpkg compiler-tests
+export MLF_COMPILER="$compiler" MLF_PACKAGE_MANAGER="$manager"
 build_seconds=$((SECONDS - started))
-export MLF_COMPILER="$build/candidate/bin/emlf"
-export MLF_PACKAGE_MANAGER="$build/candidate/bin/mlfpkg"
-export MLF_BUILD_RUNNER="$build/candidate/bin/mlf-build-runner"
-runner="$build/candidate/bin/compiler-tests"
-test -x "$MLF_COMPILER" && test -x "$MLF_PACKAGE_MANAGER" && test -x "$runner"
 # Compile the shared smoke fixtures together so independent work can overlap.
 # The campaign reuses these artifacts with the same compiler, manager and cache.
 "$MLF_PACKAGE_MANAGER" --manifest "$PWD/tests/mlf-package.json" \
@@ -122,14 +105,15 @@ jq -e '
     "crate local-packages-example/0.1.0/target-test-hello", "crate message/0.1.0/library"]
   and all($rows[]; .cached == false)
 ' "$build/tests/package-smoke/build/build-report.json" >/dev/null
-jq -n --arg commit "$(git rev-parse HEAD)" --argjson build_seconds "$build_seconds" \
+jq -n --arg producer "$producer_identity" --arg producer_sha256 "$(sha256 "$producer_report")" \
+  --arg commit "$(git rev-parse HEAD)" --argjson build_seconds "$build_seconds" \
   --argjson total_seconds "$((SECONDS - started))" \
   --arg compiler_sha256 "$compiler_sha256" --arg manager_sha256 "$manager_sha256" \
   --arg runner_sha256 "$runner_sha256" --arg framework_sha256 "$framework_sha256" \
   --arg coverage_sha256 "$coverage_sha256" --arg inventory_sha256 "$inventory_sha256" \
   --arg verification_sha256 "$(sha256 "$build/tests/verification.json")" \
   --arg driver_build_sha256 "$driver_hash" --arg build_runner_sha256 "$build_runner_sha256" \
-  '{complete:true,commit:$commit,build_seconds:$build_seconds,total_seconds:$total_seconds,
+  '{complete:true,producer:$producer,producer_receipt_sha256:$producer_sha256,commit:$commit,build_seconds:$build_seconds,total_seconds:$total_seconds,
     compiler_sha256:$compiler_sha256,manager_sha256:$manager_sha256,runner_sha256:$runner_sha256,
     framework_sha256:$framework_sha256,coverage_sha256:$coverage_sha256,
     inventory_sha256:$inventory_sha256,verification_sha256:$verification_sha256,
