@@ -207,6 +207,9 @@ jobs:
         with:
           operation: save
           suite-digest: ${{ steps.suite_pack.outputs.suite_digest }}
+      - name: Warm verified hosted backend drivers
+        continue-on-error: true
+        uses: ./.github/actions/prepare-backend-drivers
       - name: Retain failed suite build evidence
         if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -512,14 +515,13 @@ jobs:
           MLF_PACKAGE_MANAGER="$toolset/mlfpkg" MLF_BUILD_RUNNER="$toolset/mlf-build-runner" "$toolset/mlfpkg" \
             --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
-      # The routine checks also seed the existing driver cache after their own tests.
-      # Each shard still prepares its drivers from the authenticated O0 tools.
+      # backends-suite warms the content-addressed driver cache before any shard
+      # starts; each shard still verifies or builds drivers from its O0 tools.
       - name: Prepare and cache verified hosted backend drivers
         id: prepared_drivers
         if: >-
           ${{ !cancelled() && steps.hosted_campaign_tools.outcome == 'success' &&
-          (matrix.backend_shard > 0 || matrix.preparation == 'routine') }}
-        continue-on-error: ${{ matrix.preparation == 'routine' }}
+          matrix.backend_shard > 0 }}
         uses: ./.github/actions/prepare-backend-drivers
       - name: Receive the shared backend suite
         id: received_suite

@@ -196,8 +196,10 @@ check('native-and-publishing', () => {
       assert.ok(!entry.permissions || entry.permissions.contents !== 'write');
       for (const step of steps(entry)) {
         if (workflow===ci && step.uses==='./.github/actions/prepare-backend-drivers') {
-          for (const matrix of entry.strategy.matrix.include) {
-            assert.equal(!!expression(step['continue-on-error'],{matrix}),id==='routine-checks');
+          if (id==='backends-suite') {
+            assert.equal(step['continue-on-error'],true);
+          } else {
+            assert.ok(!step['continue-on-error']);
           }
         } else assert.ok(!step['continue-on-error']);
       }

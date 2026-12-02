@@ -269,8 +269,8 @@ function verifyPartition(value) {
     assert.equal(selected(campaign,ctx),enabled && leg.optimization==='0');
     assert.equal(selected(parity,ctx),enabled && leg.preparation==='parity');
     assert.equal(selected(lifecycle,ctx),enabled && leg.preparation==='lifecycle');
-    assert.equal(!!expression(drivers['continue-on-error'],{matrix:leg}),leg.preparation==='routine');
-    assert.equal(selected(drivers,ctx),enabled && (!!leg.backend_shard || leg.preparation==='routine'));
+    assert.ok(!drivers['continue-on-error']);
+    assert.equal(selected(drivers,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(receiveSuite,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(backends,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(indexvec,ctx),enabled && leg.optimization==='2');
@@ -597,6 +597,7 @@ function verifySharing(value) {
   const scheduler=commandStep(suite,'runtime/mlf_build_runner.c');
   const buildStep=commandStep(suite,'--target backends');
   const [mainRestore,mainSave]=suite.steps.filter(step=>step.uses==='./.github/actions/main-backend-suite-cache');
+  const suiteDrivers=actionStep(suite,'./.github/actions/prepare-backend-drivers');
   const mainAction=composite('main-backend-suite-cache');
   const suiteUpload=suite.steps.find(step=>step.uses?.startsWith('actions/upload-artifact@') && !step.if);
   assert.ok(suiteUpload && suite.steps.indexOf(suitePack)<suite.steps.indexOf(suiteUpload));
@@ -605,8 +606,38 @@ function verifySharing(value) {
   assert.equal(suiteUpload.with['if-no-files-found'],'error');
   const suiteSteps={[suitePack.id]:{outputs:{suite_digest:'suite-hash',suite_attempt:'2'}},
     [suiteUpload.id]:{outputs:{'artifact-id':'suite-id'}}};
-  const order=[actionStep(suite,'./.github/actions/shared-ghc-receive'),scheduler,mainRestore,buildStep,suitePack,suiteUpload,mainSave];
+  const order=[actionStep(suite,'./.github/actions/shared-ghc-receive'),scheduler,mainRestore,buildStep,suitePack,suiteUpload,mainSave,suiteDrivers];
   assert.deepEqual(suite.steps.filter(step=>order.includes(step)),order);
+  assert.equal(suiteDrivers['continue-on-error'],true);
+  assert.ok(!suiteDrivers.if);
+  const driverAction=composite('prepare-backend-drivers');
+  const driverKey=commandStep(driverAction,'driver_cache.py key');
+  const driverRestore=actionStep(driverAction,'actions/cache/restore');
+  const driverImport=commandStep(driverAction,'driver_cache.py import');
+  const driverBuild=commandStep(driverAction,'compiler-tests" backend-prepare');
+  const driverExport=commandStep(driverAction,'driver_cache.py export');
+  const driverSave=actionStep(driverAction,'actions/cache/save');
+  assert.deepEqual(driverAction.steps,[driverKey,driverRestore,driverImport,driverBuild,driverExport,driverSave]);
+  assert.ok(!driverBuild['continue-on-error'] && !driverBuild.if);
+  assert.equal(driverRestore.with['restore-keys'],undefined,'Driver cache must require exact content-addressed key');
+  assert.ok(!driverRestore.with.key.includes('github.sha'),'Driver cache key must be content-addressed, not commit SHA');
+  assert.equal(driverRestore.with.key,driverSave.with.key);
+  assert.equal(render(driverRestore.with.key,{steps:{[driverKey.id]:{outputs:{key:'driver-key'}}}}),'driver-key');
+  for (const outcome of ['success','failure']) for (const key of ['driver-key','']) {
+    assert.equal(selected(driverRestore,{steps:{[driverKey.id]:{outcome,outputs:{key}}}}),outcome==='success' && !!key);
+  }
+  const exportCondition={if:driverExport.if.replace('.cache-hit',"['cache-hit']")};
+  const importCondition={if:driverImport.if.replace('.cache-hit',"['cache-hit']")};
+  for (const hit of ['true','false','']) {
+    assert.equal(selected(importCondition,{steps:{[driverRestore.id]:{outputs:{'cache-hit':hit}}}}),hit==='true');
+  }
+  for (const hit of ['true','false','']) for (const outcome of ['success','failure']) for (const key of ['driver-key','']) {
+    assert.equal(selected(exportCondition,{steps:{[driverRestore.id]:{outputs:{'cache-hit':hit}},[driverKey.id]:{outcome,outputs:{key}}}}),
+      hit!=='true' && outcome==='success' && !!key);
+  }
+  for (const outcome of ['success','failure','skipped']) for (const key of ['driver-key','']) {
+    assert.equal(selected(driverSave,{steps:{[driverExport.id]:{outcome},[driverKey.id]:{outputs:{key}}}}),outcome==='success' && !!key);
+  }
   assert.deepEqual(mainRestore.with,{operation:'restore'});
   assert.deepEqual(resolve(mainSave.with,{steps:suiteSteps}),{operation:'save','suite-digest':'suite-hash'});
   assert.ok(!mainRestore.if);
@@ -845,6 +876,13 @@ const cases=[
   ['mutation/upload-failure-hides-selection',()=>mutate(workflow,value=>{
     job(value,'native-parity').if="needs['parity-checks'].outputs.verified == 'passed'";
   })],
+  ['mutation/suite-warms-drivers-before-pack',()=>mutate(workflow,value=>{
+    const suite=job(value,'backends-suite');
+    const idx=suite.steps.findIndex(step=>step.uses==='./.github/actions/prepare-backend-drivers');
+    const [step]=suite.steps.splice(idx,1);
+    const packIdx=suite.steps.findIndex(s=>(s.run || '').includes('backend_suite_cache.py pack'));
+    suite.steps.splice(packIdx,0,step);
+  },verifySharing)],
   ['mutation/driver-failure-hides-selection',()=>mutate(workflow,value=>{
     const entry=native(value);
     const receive=actionStep(entry,'./.github/actions/receive-backend-suite');

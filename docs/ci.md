@@ -96,9 +96,12 @@ the O0 producer finishes, three jobs run the routine, parity, and native
 lifecycle checks alongside the shared backend suite build. The routine and
 parity checks install the GHC SDK they use. Each job keeps its own reports
 in `source-smoke-evidence-ghc-O0-checks-<role>`, including reports available
-after a failure. After its tests, the routine job tries to warm the existing
-exact-checkout driver cache. This optional step can fail independently of
-the routine checks.
+after a failure. After packing, uploading and publishing the backend suite,
+`backends-suite` optionally warms the content-addressed driver cache
+(`backend-drivers-v2-*`, keyed on the transitive driver package sources, C
+runtime/headers, trace source, native environment, host toolchain and O0
+producer binaries) before any shard starts. This optional warm step can fail
+independently of the backend suite build.
 
 Eight GHC O0 jobs select disjoint backend families in catalog order. Shard 2
 requires the successful parity receipt and shard 3 requires the lifecycle
