@@ -10,17 +10,16 @@ if [ "${MLF_TEST_SUITE:-}" = bootstrap-linux-llvm ]; then
 fi
 release_begin bootstrap/linux/portable-seed
 test "$(uname -s):$(uname -m)" = Linux:x86_64
-seed_input=$(cd -- "${1:?directory containing emlf.ll, mlfpkg.ll and SHA256SUMS required}" && pwd)
+seed_input=${1:?directory containing manifest.json, emlf.ll, mlfpkg.ll and SHA256SUMS required}
+test -d "$seed_input" && test ! -L "$seed_input"
+seed_input=$(cd -- "$seed_input" && pwd)
 build=${2:-.mlf-build/linux-bootstrap}
 test ! -e "$build" || { printf 'Use a fresh bootstrap directory: %s\n' "$build" >&2; exit 1; }
-mkdir -p "$build/seed"
+mkdir -p "$build/seed/objects" "$build/seed/plan"
 build=$(cd "$build" && pwd)
-# Require exactly the two expected inputs, and validate from their directory.
-test "$(wc -l < "$seed_input/SHA256SUMS" | tr -d ' ')" = 2
-for name in emlf.ll mlfpkg.ll; do
-  test -s "$seed_input/$name"
-  test "$(awk -v name="$name" '$2 == name { n++ } END { print n+0 }' "$seed_input/SHA256SUMS")" = 1
-done
+# Strictly authenticate the exact portable LLVM bundle (manifest, per-crate libraries,
+# program IR, SHA256SUMS, directory inventory, no symlinks, no target directives).
+python3 -B tools/release/portable-llvm.py verify --plan-dir "$build/seed/plan" "$seed_input"
 (cd "$seed_input" && sha256sum --check --strict SHA256SUMS)
 release_pass
 release_begin bootstrap/linux/native-seed
@@ -34,16 +33,55 @@ cc=${CC:-clang}
   $(pkg-config --cflags gmp bdw-gc) -c runtime/mlf_runtime.c -o "$build/seed/runtime.o"
 "$cc" -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$build/seed/mlf-build-runner"
 test "$("$build/seed/mlf-build-runner" --protocol-version)" = 1
+seed_jobs=${MLF_SEED_JOBS:-$(nproc 2>/dev/null || echo 1)}
+case "$seed_jobs" in ''|*[!0-9]*|0) seed_jobs=1 ;; esac
+if [ "$seed_jobs" -gt 4 ]; then seed_jobs=4; fi
+compile_pids=()
+compile_failed=0
+wait_one_compile() {
+  if ! wait "$1"; then
+    compile_failed=1
+  fi
+}
+run_compile() {
+  while [ "${#compile_pids[@]}" -ge "$seed_jobs" ]; do
+    wait_one_compile "${compile_pids[0]}"
+    compile_pids=("${compile_pids[@]:1}")
+  done
+  "$@" &
+  compile_pids+=("$!")
+}
+# Compile each deduplicated shared crate library .ll once, plus emlf.ll and mlfpkg.ll.
+while IFS=$'\t' read -r lib_id lib_rel; do
+  [ -n "$lib_id" ] || continue
+  run_compile "$cc" -O2 -Wno-override-module -c "$seed_input/$lib_rel" -o "$build/seed/objects/$lib_id.o"
+done < "$build/seed/plan/libraries.tsv"
 for tool in emlf mlfpkg; do
+  run_compile "$cc" -O2 -Wno-override-module -c "$seed_input/$tool.ll" -o "$build/seed/objects/$tool.o"
+done
+for pid in ${compile_pids[@]+"${compile_pids[@]}"}; do
+  wait_one_compile "$pid"
+done
+test "$compile_failed" -eq 0
+for tool in emlf mlfpkg; do
+  tool_objects=("$build/seed/objects/$tool.o")
+  while IFS= read -r lib_id; do
+    [ -n "$lib_id" ] || continue
+    tool_objects+=("$build/seed/objects/$lib_id.o")
+  done < "$build/seed/plan/$tool.libs"
   # shellcheck disable=SC2046
-  "$cc" -O2 -Wno-override-module "$seed_input/$tool.ll" "$build/seed/runtime.o" \
+  "$cc" -O2 -Wno-override-module "${tool_objects[@]}" "$build/seed/runtime.o" \
     $(pkg-config --libs gmp bdw-gc) -lm -o "$build/seed/$tool"
 done
 cp "$seed_input/SHA256SUMS" "$build/seed/LLVM-SHA256SUMS"
+cp "$seed_input/manifest.json" "$build/seed/LLVM-MANIFEST.json"
 "$cc" --version > "$build/seed/clang.txt"
 uname -a > "$build/seed/host.txt"
 export MLF_COMPILER="$build/seed/emlf"
 export MLF_PACKAGE_MANAGER="$build/seed/mlfpkg"
+for tool in "$MLF_COMPILER" "$MLF_PACKAGE_MANAGER"; do
+  test "$("$tool" --implementation-identity)" = 'MLF/shared-haskell-v1 native-MLF'
+done
 "$MLF_COMPILER" --type --expr '\x -> x'
 release_pass
 release_begin bootstrap/linux/native-manager

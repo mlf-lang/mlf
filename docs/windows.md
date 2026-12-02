@@ -26,9 +26,12 @@ when work fails, times out, or its owner exits.
 
 ## Reproduce a release build
 
-The cross-platform workflow exports checked `emlf.ll` and `mlfpkg.ll` from its
-native macOS bootstrap with an exact two-file checksum manifest. Windows links
-those LLVM files with its own runtime, then performs two fresh native builds:
+The cross-platform workflow exports checked per-crate LLVM IR (`emlf.ll`,
+`mlfpkg.ll`, and deduplicated shared crate `libraries/*.ll`) from its native
+macOS bootstrap together with a deterministic `manifest.json` and `SHA256SUMS`
+covering every file in the bundle. Windows verifies the manifest and checksums,
+compiles each shared library `.ll` once to COFF `.o`, links both tools with its
+own runtime, and then performs two fresh native builds:
 
 ```powershell
 tools/release/setup-windows.ps1 -Output .mlf-build/windows-dependencies
