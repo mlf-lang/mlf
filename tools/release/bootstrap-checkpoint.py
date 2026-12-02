@@ -143,6 +143,11 @@ def root_files(build, original, commit, restored, framework_report):
             add(path.relative_to(build).as_posix())
     require(all(os.access(build / "bin" / tool, os.X_OK) for tool in ("emlf", "mlfpkg", "mlf-build-runner")),
             "missing executable in native candidate")
+    native_builds = {r["key"] for r in report["builds"]
+                     if isinstance(r, dict) and r.get("kind") == "native crate library" and
+                     isinstance(r.get("key"), str) and re.fullmatch("[0-9a-f]{64}", r["key"])}
+    seen_lib_keys_by_id = {}
+    seen_lib_ids_by_key = {}
     for tool in ("emlf", "mlfpkg"):
         key, = [r["key"] for r in report["builds"] if r["kind"] == "executable mlf-compiler:" + tool]
         require(re.fullmatch("[0-9a-f]{64}", key), "invalid root publication key")
@@ -153,12 +158,14 @@ def root_files(build, original, commit, restored, framework_report):
         inventory = publication["files"]
         artifact = read(build / prefix / "artifact.json")
         require(artifact["key"] == key and artifact["files"] == inventory, "root publication inventory mismatch")
-        require({"program", "program.ll", "unit.mlfci", "unit.mlfco", "dependency-files.json"} <= inventory.keys(),
+        require({"program", "program.ll", "unit.mlfci", "unit.mlfco", "dependency-files.json",
+                 "native-dependencies.json"} <= inventory.keys(),
                 "incomplete root publication files")
         add(f"{prefix}/artifact.json")
         for filename, digest in inventory.items():
             require(re.fullmatch(r"[a-zA-Z0-9_.-]+", filename) and filename not in (".", ".."), "invalid publication member")
             add(f"{prefix}/{filename}", digest=digest)
+        require((build / prefix / "program.ll").stat().st_size > 0, f"empty root LLVM file: {prefix}/program.ll")
         add(f"bin/{tool}", digest=inventory["program"])
         # Encoded interfaces refer to their dependencies by absolute producer path,
         # including the checked builtin prelude in cache/.queries.
@@ -166,6 +173,69 @@ def root_files(build, original, commit, restored, framework_report):
             rel = Path(path).relative_to(original / "cache")
             require(".." not in rel.parts and rel.name in ("unit.mlfci", "unit.mlfco"), "unexpected checked dependency")
             add("cache/" + rel.as_posix(), digest=digest)
+        native_deps = read(build / prefix / "native-dependencies.json")
+        require(isinstance(native_deps, dict) and isinstance(native_deps.get("objects"), list),
+                f"invalid native dependency inventory: {tool}")
+        tool_keys, tool_ids, tool_deps = set(), set(), set()
+        for row in native_deps["objects"]:
+            require(isinstance(row, dict), f"invalid native dependency entry: {tool}")
+            dep = row["dependency"]
+            lib_id = row["identity"]
+            obj_path = row["path"]
+            obj_sha = row["sha256"]
+            contract_sha = row["contract_sha256"]
+            require(isinstance(dep, str) and bool(dep) and dep not in tool_deps,
+                    f"duplicate or invalid native dependency name: {tool}")
+            require(isinstance(lib_id, str) and re.fullmatch("[0-9a-f]{64}", lib_id) and lib_id not in tool_ids,
+                    f"duplicate or invalid native library identity: {tool}")
+            require(isinstance(obj_sha, str) and re.fullmatch("[0-9a-f]{64}", obj_sha) and
+                    isinstance(contract_sha, str) and re.fullmatch("[0-9a-f]{64}", contract_sha),
+                    f"invalid native library digest: {tool}")
+            require(isinstance(obj_path, str), f"invalid native library path: {tool}")
+            rel = Path(obj_path).relative_to(original / "cache")
+            require(len(rel.parts) == 2 and re.fullmatch("[0-9a-f]{64}", rel.parts[0]) and rel.parts[1] == "unit.o",
+                    f"native library path outside cache: {obj_path}")
+            lib_key = rel.parts[0]
+            lib_prefix = f"cache/{lib_key}"
+            require(obj_path == str(original / lib_prefix / "unit.o") and lib_key not in tool_keys,
+                    f"duplicate or non-canonical native library path: {obj_path}")
+            require(lib_key in native_builds, f"native library missing from build report: {lib_key}")
+            require(seen_lib_keys_by_id.setdefault(lib_id, lib_key) == lib_key and
+                    seen_lib_ids_by_key.setdefault(lib_key, lib_id) == lib_id,
+                    f"conflicting native library binding: {lib_id}")
+            tool_deps.add(dep)
+            tool_ids.add(lib_id)
+            tool_keys.add(lib_key)
+            lib_artifact = read(build / lib_prefix / "artifact.json")
+            lib_files = lib_artifact.get("files") if isinstance(lib_artifact, dict) else None
+            require(isinstance(lib_artifact, dict) and lib_artifact.get("key") == lib_key and
+                    isinstance(lib_files, dict) and
+                    {"contract.json", "library.ll", "native.json", "unit.o"} <= lib_files.keys() and
+                    all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in lib_files.values()) and
+                    lib_files["contract.json"] == contract_sha and lib_files["unit.o"] == obj_sha,
+                    f"native library artifact inventory mismatch: {lib_key}")
+            contract = read(build / lib_prefix / "contract.json")
+            require(isinstance(contract, dict) and contract.get("format") == "MLF-NATIVE-CRATE-1" and
+                    contract.get("status") == "eligible" and contract.get("crate_id") == dep and
+                    contract.get("identity") == lib_id,
+                    f"native library contract mismatch: {lib_key}")
+            native_receipt = read(build / lib_prefix / "native.json")
+            require(isinstance(native_receipt, dict) and native_receipt.get("format") == "MLF-NATIVE-ARTIFACT-1" and
+                    native_receipt.get("status") == "eligible" and native_receipt.get("crate_id") == dep and
+                    native_receipt.get("identity") == lib_id and native_receipt.get("contract_sha256") == contract_sha and
+                    native_receipt.get("sha256") == obj_sha,
+                    f"native library receipt mismatch: {lib_key}")
+            lib_ll = build / lib_prefix / "library.ll"
+            require(lib_ll.is_file() and lib_ll == lib_ll.resolve() and lib_ll.stat().st_size > 0,
+                    f"missing or empty native library LLVM: {lib_key}")
+            if not restored:
+                unit_obj = build / lib_prefix / "unit.o"
+                require(unit_obj.is_file() and unit_obj == unit_obj.resolve() and sha(unit_obj) == obj_sha,
+                        f"root content mismatch: {lib_prefix}/unit.o")
+            add(f"{lib_prefix}/artifact.json")
+            add(f"{lib_prefix}/contract.json", digest=contract_sha)
+            add(f"{lib_prefix}/native.json", digest=lib_files["native.json"])
+            add(f"{lib_prefix}/library.ll", digest=lib_files["library.ll"])
     return files
 
 
