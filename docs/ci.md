@@ -43,15 +43,16 @@ The `CI` workflow runs on every pull request, merge queue group and push to
   omit these expensive steps by default and record `not-executed`. Maintainers
   explicitly opt in by applying the `ci:async-parity` label.
 
-The aggregate runs even when a prerequisite fails and requires all six
-prerequisites to report `success`. Required pull-request and merge-queue jobs
+The aggregate runs even when a prerequisite fails. On an ordinary run,
+every required job must report `success`, including each compiler preparation
+and backend job described below. Required pull-request and merge-queue jobs
 use Linux or Windows, so the smaller macOS runner pool cannot queue the merge
 gate. Main pushes and non-Windows-only manual runs additionally execute the
 runner, native async and complete async-language gates on macOS; every selected
 matrix entry must pass.
 Failed, cancelled or skipped prerequisites cannot produce a passing gate.
 There are no path filters on the required workflow or lightweight native
-checks. The async-language job itself always participates in the six-job gate;
+checks. The async-language job itself always participates in the gate;
 only its expensive steps can be omitted after a successful explicit policy decision.
 Manual dispatches retain
 the Windows-only mode; either `full_validation` or the compatible `self_host`
@@ -67,7 +68,7 @@ campaign even for documentation-only changes. Main pushes, merge queues and
 non-Windows-only manual runs retain async coverage. Fast runtime, build-runner,
 metadata and source-smoke checks are unchanged.
 
-The cheap async policy job remains part of the strict six-job aggregate gate.
+The cheap async policy job remains part of the aggregate gate.
 Malformed or missing PR event/commit/label metadata fails the cheap selector
 without executing parity; the strict aggregate then fails.
 Its uploaded decision states `not-executed` when parity is omitted; this is not
@@ -90,31 +91,72 @@ configure repository branch protection.
 
 ## Required compiler source coverage
 
-CI runs the source harness from the authenticated direct GHC build. The routine
-shard reuses its compiler and manager for CLI and package semantic smoke.
+CI runs the source harness from the authenticated direct GHC build. After
+the O0 producer finishes, three jobs run the routine, parity, and native
+lifecycle checks alongside the shared backend suite build. The routine and
+parity checks install the GHC SDK they use. Each job keeps its own reports
+in `source-smoke-evidence-ghc-O0-checks-<role>`, including reports available
+after a failure. After packing, uploading and publishing the backend suite,
+`backends-suite` optionally warms the content-addressed driver cache
+(`backend-drivers-v2-*`, keyed on the transitive driver package sources, C
+runtime/headers, trace source, native environment, host toolchain and O0
+producer binaries) before any shard starts. This optional warm step can fail
+independently of the backend suite build.
 
-Six GHC O0 jobs select disjoint backend families in catalog order. The routine
-job also runs direct checks and CLI/package smoke. Shards 2 and 3 own the
-hosted parity corpus and lifecycle contracts respectively. GHC O2 runs the
-optimizer profile independently. Each O0 selection publishes its own matrix
-output after reconciling case IDs, labels and both observations for every
-catalog coordinate. The ordinary PR gate requires all six outputs as well as
-successful prerequisite jobs.
+Eight GHC O0 jobs select disjoint backend families in catalog order. Shard 2
+requires the successful parity receipt and shard 3 requires the lifecycle
+receipt. Each preparation records its result before uploading evidence.
+If that upload alone fails, the corresponding shard can still run for
+diagnostics, and the failed preparation job fails the PR gate. A failed
+campaign or a cancelled run blocks the corresponding shard. Shards 1,
+4, 5, 6, 7, and 8 start after O0 and the shared suite finish.
+That preserves backend diagnostics on shard 1 if an independent routine
+check fails. GHC O2 runs its optimizer profile independently. The PR gate
+checks the three preparation receipts and all eight shard outputs. Each
+shard publishes its output only after reconciling case IDs, labels and both
+observations for every catalog coordinate.
+
+The backend suite producer receives the current run's GHC O0 tools and builds
+the native `backends` target once. Before the manager invocation it can import
+entries from a prior successful `Prepare shared backend suite` job on a push to
+`main`. The restore verifies the producing run, attempt, job, cache key and
+archive digest before installing candidate entries. An unavailable or rejected
+cache takes the cold build path. The manager checks the current checkout and
+records its actual decisions in a fresh build report. Only a push to `main`
+can publish a cross-run cache and its authority after the current suite upload.
+
+The current producer uploads the cache entries in its own build report and the
+native crate objects referenced by the published target's checked and emitted
+plans. A warm build can reuse a checked crate without recording a separate
+build decision for its native object. For each such object the producer
+checks its contract and content digests against the current plan and its cache
+stamp against the authenticated main archive. Each shard waits for the
+producer, prepares and verifies its drivers on its own runner, imports the
+suite artifact by ID, digest, and producer attempt, and invokes its usual
+`compiler-tests select`. The manager checks its local inputs and publishes
+a fresh invocation report before executing the selected families. Shards
+can rebuild their drivers on a cache miss. If driver preparation fails on a
+shard, the job fails and still attempts the suite import and backend tests
+for diagnostics. A failed suite import blocks selection. Compare workflow
+creation to gate completion and total runner-seconds, including the three jobs' setup
+and evidence uploads, the cache transfers, and each manager's actual hits.
 
 The partitioner assigns the longest estimated family to the least-loaded job.
-Family weights use elapsed wall time from the archived O0 case journals and
-interpreter/LLVM observation file timestamps. Gaps before a measured case are
-shared among intervening component-only cases and that case. Thirty families
-use the [November 30 run at 3474393c](https://github.com/mlf-lang/mlf/actions/runs/46537419822);
-the other twenty use the [earlier completed run](https://github.com/mlf-lang/mlf/actions/runs/46505435068),
-which includes failed cases. These weights estimate scheduling cost. The
-routine, parity and lifecycle offsets use mean step times from the first run
-and [the concurrent PR 73 run](https://github.com/mlf-lang/mlf/actions/runs/46536450704),
-plus the [45-second CLI/package smoke](https://github.com/mlf-lang/mlf/actions/runs/46560873017)
-on routine. The two ordinary legs at 3474393c spent about 12 minutes in setup
-and another 36 minutes building the backend suite and preparing its execution.
-Compare whole-job durations after changing the partition, including cold builds
-and cache reuse.
+The 53 backend families split `backends/primitive-runtime` into
+`backends/primitive-runtime`, `backends/primitive-failures` and
+`backends/primitive-host-io`, and split `backends/numeric-runtime` into
+`backends/numeric-runtime` and `backends/numeric-failures`, preserving the
+exact 541 distinct fixtures and 599 paired interpreter/LLVM rows.
+Family weights use mean elapsed wall time from the archived O0 case logs and
+interpreter/LLVM observation timestamps of completed GitHub-hosted runs
+[46680972283](https://github.com/mlf-lang/mlf/actions/runs/46680972283) and
+[46694621117](https://github.com/mlf-lang/mlf/actions/runs/46694621117).
+Because routine, parity and lifecycle checks run in separate jobs, shards 1 and
+4–8 carry zero campaign offset, while shards 2 and 3 carry warm-suite start
+offsets (996s and 1614s) corresponding to the gap between `parity-checks` /
+`lifecycle-checks` and a warm `backends-suite` restore. Compare whole-job
+durations after changing the partition, including cold builds, warm suite cache
+reuse and shard start dependencies.
 
 Five fixed cases exercise:
 

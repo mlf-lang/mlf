@@ -102,7 +102,7 @@ def run(original, label, *, runner_factory=None):
         if os.name != 'posix':
             raise ValueError('direct candidate qualification requires a POSIX host')
         build_receipt = (args.build_receipt or binaries.parent / 'receipt.json').resolve(strict=True)
-        producer = original.authenticate_build(build_receipt, binaries)
+        producer = original.authenticate_build(build_receipt, binaries, ROOT)
         receipt['producer'] = {**original.identified(build_receipt), 'host': producer['producer_host'],
                                'optimization': producer['optimization']}
         receipt['orchestrator'] = original.identified(sys.executable)

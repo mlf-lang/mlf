@@ -2,10 +2,11 @@
 """Check the hosted partition and its per-case backend evidence."""
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
-from backend_shard import case_inventory, partition, verify_execution
+from backend_shard import CAMPAIGN_SECONDS, FAMILY_SECONDS, case_inventory, partition, verify_execution
 
 
 class HostedBackendTests(unittest.TestCase):
@@ -14,7 +15,14 @@ class HostedBackendTests(unittest.TestCase):
         families = [family for family in catalog["families"] if family["unit"] == "backends"]
         original = case_inventory(families)
         groups = partition(families)
-        self.assertEqual((len(groups), len(families), len(original)), (6, 50, 541))
+        self.assertEqual((len(groups), len(families), len(original)), (len(CAMPAIGN_SECONDS), len(FAMILY_SECONDS), 541))
+        self.assertEqual((len(groups), len(families)), (8, 53))
+        suite_source = Path("tests/Tests/BackendSuite.emlf").read_text()
+        match = re.search(r'^familyNames = O\.words "([^"]+)"', suite_source, re.M)
+        self.assertIsNotNone(match)
+        suite_families = match.group(1).split()
+        self.assertEqual(suite_families, [family["id"] for family in families])
+        self.assertEqual(re.findall(r'\(,\) "(backends/[^"]+)"', suite_source), suite_families)
         seen = {}
         for group in groups:
             cases = case_inventory(group)
