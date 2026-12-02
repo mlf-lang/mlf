@@ -36,7 +36,7 @@ def require(condition, message):
 def identity(kind, level):
     result = {'format': 1, 'kind': kind, 'repository': os.environ['GITHUB_REPOSITORY'],
               'os': os.environ['RUNNER_OS'], 'arch': os.environ['RUNNER_ARCH'],
-              'image': os.environ['ImageVersion'], 'prefix': str(Path(os.environ['RUNNER_TEMP']) / 'ghc'),
+              'prefix': str(Path(os.environ['RUNNER_TEMP']) / 'ghc'),
               'bindist': INSTALL['SHA256'], 'cleanup': digest(ROOT / 'tools/release/cleanup-ghc-install.py'),
               'recipe': digest(ROOT / '.github/actions/shared-ghc-install/action.yml')}
     if kind != 'prefix':
@@ -55,21 +55,32 @@ def check_install(receipt, prefix):
 
 def authenticate(level, *, transferred=False, compare_install=False):
     sys.path.insert(0, str(ROOT / 'tools/shared'))
-    from test_direct import authenticate_build, authenticate_build_products
-    verify = authenticate_build_products if transferred else authenticate_build
-    p = verify(SHARED / 'receipt.json', SHARED / 'bin')
+    from test_direct import (authenticate_build, authenticate_build_products,
+                             package_records_sha256, verify_consumer_ghc_install)
+    if transferred:
+        p = authenticate_build_products(SHARED / 'receipt.json', SHARED / 'bin', ROOT)
+    else:
+        p = authenticate_build(SHARED / 'receipt.json', SHARED / 'bin', ROOT, allow_transferred=False)
     require(p['optimization'] == level, 'unexpected producer optimization')
+    install_evidence = {}
     if compare_install:
         from build import package_records
+        verify_consumer_ghc_install(p, identity('shared', level)['prefix'])
         ghc = Path(p['ghc']['path'])
         info = subprocess.check_output([ghc, '--info'])
-        require(hashlib.sha256(info).hexdigest() == p['ghc_info_sha256'], 'consumer GHC settings differ')
+        info_sha = hashlib.sha256(info).hexdigest()
+        require(info_sha == p['ghc_info_sha256'], 'consumer GHC settings differ')
         dump = subprocess.check_output([ghc.with_name('ghc-pkg'), 'dump', '--global', '--no-user-package-db'])
         require(package_records(dump) == package_records((SHARED / 'packages.txt').read_bytes()),
                 'consumer GHC package database differs')
+        install_evidence = {
+            'consumer_ghc_info_sha256': info_sha,
+            'consumer_package_database_records_sha256': package_records_sha256(dump),
+        }
     inventory = {str(path.relative_to(SHARED)): digest(path)
                  for path in (SHARED / 'objects').rglob('*') if path.is_file()}
     require(inventory and inventory == p['object_inputs'], 'producer object inventory mismatch')
+    return {'producer': p, 'object_inputs': inventory, **install_evidence}
 
 
 def payload(kind):
@@ -102,6 +113,8 @@ def pack(kind, level):
             tar.add(header, arcname='snapshot.json', recursive=False)
             for child in sorted(source.rglob('*')):
                 relative = child.relative_to(source)
+                if kind == 'shared':
+                    require(relative != Path('transfer-receipt.json'), 'unexpected transfer receipt in producer directory')
                 if kind == 'objects' and relative.parts[0] not in ('receipt.json', 'packages.txt', 'objects'):
                     continue
                 info = tar.gettarinfo(str(child), 'files/' + str(relative))
@@ -151,6 +164,8 @@ def unpack(kind, level, path, expected, *, check_installed=False):
                 relative = Path(item.name)
                 require(relative.parts[:1] == ('files',) and len(relative.parts) > 1
                         and '..' not in relative.parts and str(relative) == item.name, 'invalid archive path')
+                if kind == 'shared':
+                    require(relative != Path('files/transfer-receipt.json'), 'forged transfer receipt in archive')
                 out = Path(tmp) / relative
                 out.parent.mkdir(parents=True, exist_ok=True)
                 timestamp = int(Decimal(str(item.pax_headers.get('mtime', item.mtime))).scaleb(9))
@@ -186,7 +201,27 @@ def unpack(kind, level, path, expected, *, check_installed=False):
                 CLEANUP.parent.mkdir(exist_ok=True)
                 CLEANUP.write_text(json.dumps(original, indent=2) + '\n')
             if kind == 'shared':
-                authenticate(level, transferred=not check_installed, compare_install=check_installed)
+                verified = authenticate(level, transferred=True, compare_install=check_installed)
+                if isinstance(verified, dict) and 'producer' in verified:
+                    transfer = {
+                        'format': 1,
+                        'kind': 'shared',
+                        'optimization': level,
+                        'archive_sha256': expected,
+                        'identity': meta,
+                        'snapshot_tool_sha256': digest(ROOT / 'tools/release/ghc-snapshot.py'),
+                        'receipt_sha256': digest(SHARED / 'receipt.json'),
+                        'outputs': {name: entry['sha256'] for name, entry in verified['producer']['outputs'].items()},
+                        'object_inputs': verified['object_inputs'],
+                        'check_installed': bool(check_installed),
+                    }
+                    if check_installed:
+                        transfer['consumer_ghc_info_sha256'] = verified['consumer_ghc_info_sha256']
+                        transfer['consumer_package_database_records_sha256'] = verified['consumer_package_database_records_sha256']
+                    transfer_path = SHARED / 'transfer-receipt.json'
+                    tmp_transfer = SHARED / 'transfer-receipt.json.new'
+                    tmp_transfer.write_text(json.dumps(transfer, indent=2, sort_keys=True) + '\n')
+                    tmp_transfer.replace(transfer_path)
         except BaseException:
             dest.rename(stage)
             raise
