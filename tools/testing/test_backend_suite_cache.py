@@ -122,7 +122,7 @@ class BackendSuiteCacheTests(unittest.TestCase):
         self.cli('restore', self.root/'missing', seal, self.cache, error='missing regular file')
         self.cli('restore', self.archive, '0'*64, self.cache, error='transport digest mismatch')
         for field in ('GITHUB_RUN_ID', 'GITHUB_SHA', 'GITHUB_REPOSITORY',
-                      'RUNNER_ARCH', 'RUNNER_OS', 'ImageVersion'):
+                      'RUNNER_ARCH', 'RUNNER_OS'):
             with self.subTest(field=field):
                 self.cli('restore', self.archive, seal, self.cache, error='producer context differs',
                          env=dict(self.env, **{field: 'other'}))
@@ -130,6 +130,17 @@ class BackendSuiteCacheTests(unittest.TestCase):
         Path(self.build['toolchain']['compiler']['path']).write_bytes(b'changed compiler')
         self.cli('restore', self.archive, seal, self.cache, error='compiler differs from producer')
         self.assertFalse(self.cache.exists())
+
+    def test_restore_ignores_runner_image_version_changes(self):
+        seal = self.handoff()
+        with zipfile.ZipFile(self.archive) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+            self.assertNotIn('ImageVersion', manifest['context'])
+        different_image = dict(self.env, ImageVersion='20261129.29.1')
+        self.assertEqual(self.cli('restore', self.archive, seal, self.cache, env=different_image)['imported'], 2)
+        shutil.rmtree(self.cache)
+        without_image = {key: value for key, value in self.env.items() if key != 'ImageVersion'}
+        self.assertEqual(self.cli('restore', self.archive, seal, self.cache, env=without_image)['imported'], 2)
 
     def test_rerun_uses_issuing_attempt_with_same_run_identity(self):
         self.env['GITHUB_RUN_ATTEMPT'] = '2'
@@ -166,7 +177,7 @@ class BackendSuiteCacheTests(unittest.TestCase):
     def test_main_seed_is_atomic_and_reissued_from_only_current_decisions(self):
         seal = self.handoff()
         authority = dict(sha=self.env['GITHUB_SHA'], run_id='77', attempt='1', job_id=11, authority=12)
-        current = dict(self.env, GITHUB_SHA='b'*40, GITHUB_RUN_ID='78')
+        current = dict(self.env, GITHUB_SHA='b'*40, GITHUB_RUN_ID='78', ImageVersion='20261129.29.1')
         with chdir(self.root), mock.patch.dict(os.environ, current):
             for change in (dict(sha='f'*40), dict(run_id='80'), dict(attempt='7')):
                 with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'producer context differs'):
