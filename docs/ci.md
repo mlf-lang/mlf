@@ -21,7 +21,7 @@ integrating the split libraries and parallel-build changes are recorded in the
 execution-profile concepts; this workflow owns its actual CI selections.
 
 The `CI` workflow runs on every pull request, merge queue group and push to
-`main`. Its stable aggregate check is **PR gate**. It requires all of:
+`main`. Its stable aggregate check is **PR gate**. Normal runs cover these areas.
 
 - **Release metadata**: version/manifest consistency, shell syntax, benchmark
   provenance, smoke-receipt failure regressions and checksum-pinned actionlint
@@ -36,45 +36,60 @@ The `CI` workflow runs on every pull request, merge queue group and push to
 - **Native async completions**: traced completion storage, the real IO-driver
   primitive ABI, forced collection and timers on Linux. The Windows runtime job
   also executes these probes with its pinned native dependencies.
-- **Async interpreter and native parity**: a two-stage, primitive-aware Linux
-  compiler bootstrap followed by typed completion, process and Task language
-  suites on the interpreter and LLVM runtime, plus a fresh checked-package
-  consumer, exact cache replay and interface-opacity rejections. Pull requests
-  omit these expensive steps by default and record `not-executed`. Maintainers
-  explicitly opt in by applying the `ci:async-parity` label.
+- **Async interpreter and native parity** uses GHC-built checkout tools for
+  typed completion, process and Task language suites on the interpreter and
+  LLVM runtime, plus a fresh checked-package consumer, exact cache replay and
+  interface-opacity rejections.
+
+## Reading the PR gate
 
 The aggregate runs even when a prerequisite fails. On an ordinary run,
-every required job must report `success`, including each compiler preparation
-and backend job described below. Required pull-request and merge-queue jobs
+all 14 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml)
+must report `success`. The gate requires three `verified: passed` receipts
+from `routine-checks`, `parity-checks` and `lifecycle-checks`. Each of the
+eight `shard_N` outputs must equal its shard number as a string.
+
+Maintainers can apply `ci:skip` to a PR. The gate then requires the same set
+of jobs to report `skipped` and records the skip in the run summary. A green
+**PR gate** confirms only the skip. CI skips the entire `async-language`
+job, including its selector, even when `ci:async-parity` is present.
+
+Adding or removing either CI label cancels an in-progress run in the PR ref's
+`CI` group. Removing `ci:skip` starts normal checks with the remaining labels.
+Other label changes use a group per run and skip the aggregate as **Unrelated
+PR label**. The [formatter](../.github/workflows/formatter-compatibility.yml)
+and, on matching PR paths, the [macOS toolchain](../.github/workflows/macos-toolchain.yml)
+and [pinned dependency](../.github/workflows/macos-dependencies.yml) workflows
+honor `ci:skip` and treat all other label changes as unrelated.
+
+Merge groups and pushes to `main` use the normal gate. Required PR and merge-queue jobs
 use Linux or Windows, so the smaller macOS runner pool cannot queue the merge
 gate. Main pushes and non-Windows-only manual runs additionally execute the
 runner, native async and complete async-language gates on macOS; every selected
 matrix entry must pass.
-Failed, cancelled or skipped prerequisites cannot produce a passing gate.
 There are no path filters on the required workflow or lightweight native
-checks. The async-language job itself always participates in the gate;
-only its expensive steps can be omitted after a successful explicit policy decision.
-Manual dispatches retain
-the Windows-only mode; either `full_validation` or the compatible `self_host`
-input runs complete qualification, including Benchmark Game. Their skipped aggregate
+checks. A manual `windows_runtime_only` run selects release metadata and the
+native Windows runtime job. Otherwise `full_validation` or `self_host` requests
+complete qualification. The skipped aggregate on every manual dispatch
 is named **Manual CI summary**, so it cannot satisfy the required **PR gate**.
 
 ### Explicit PR async parity
 
-Expensive async interpreter/native parity is off for every PR by default,
+Expensive async interpreter/native parity is off for ordinary PRs by default,
 including compiler, runtime and async changes. Add the `ci:async-parity` label to
-explicitly request it; label addition/removal triggers CI again. Opt-in runs the
+explicitly request it. Opt-in runs the
 campaign even for documentation-only changes. Main pushes, merge queues and
 non-Windows-only manual runs retain async coverage. Fast runtime, build-runner,
 metadata and source-smoke checks are unchanged.
 
-The cheap async policy job remains part of the aggregate gate.
+On a normal PR run the required `async-language` job runs its selector.
 Malformed or missing PR event/commit/label metadata fails the cheap selector
 without executing parity; the strict aggregate then fails.
-Its uploaded decision states `not-executed` when parity is omitted; this is not
-an async pass or full qualification. See [the exact policy](ci-async-policy.md).
+A successful opt-out records `parity_execution: not-executed` and lets the job
+pass with the expensive steps skipped. See [the exact policy](ci-async-policy.md).
 The older dated change-scope census is historical; its checker reports current
 selector identities separately and requires the current policy controls.
+
 ### Current seed
 
 The macOS producer builds the temporary native seed from GHC 9.14.1 and the
@@ -103,7 +118,7 @@ runtime/headers, trace source, native environment, host toolchain and O0
 producer binaries) before any shard starts. This optional warm step can fail
 independently of the backend suite build.
 
-Eight GHC O0 jobs select disjoint backend families in catalog order. Shard 2
+GHC O0 shards select disjoint backend families in catalog order. Shard 2
 requires the successful parity receipt and shard 3 requires the lifecycle
 receipt. Each preparation records its result before uploading evidence.
 If that upload alone fails, the corresponding shard can still run for
@@ -111,9 +126,8 @@ diagnostics, and the failed preparation job fails the PR gate. A failed
 campaign or a cancelled run blocks the corresponding shard. Shards 1,
 4, 5, 6, 7, and 8 start after O0 and the shared suite finish.
 That preserves backend diagnostics on shard 1 if an independent routine
-check fails. GHC O2 runs its optimizer profile independently. The PR gate
-checks the three preparation receipts and all eight shard outputs. Each
-shard publishes its output only after reconciling case IDs, labels and both
+check fails. GHC O2 runs its optimizer profile independently. Each shard
+publishes its output only after reconciling case IDs, labels and both
 observations for every catalog coordinate.
 
 The backend suite producer receives the current run's GHC O0 tools and builds
@@ -181,7 +195,7 @@ process checks do not require bootstrapping the compiler or package manager. The
 suite compiles the reusable supervisor directly and covers the scope API as well
 as the preserved static adapter. Compiler/interpreter parity requires the
 separate new-primitive bootstrap and MLF-level suite; the C jobs alone do not
-claim it. The separate required async language job supplies that evidence using
+claim it. When selected, the async language campaign supplies that evidence using
 `tools/shared/prepare_async_ghc.py`, `tests/fixtures/async-completion/check.sh`,
 `tools/release/test-async-process.sh` and `tools/release/test-async-task.sh`.
 `tools/release/test-async-package.sh` separately builds a native consumer through
@@ -212,10 +226,8 @@ PR/push correctness checks, timed smoke and compatibility/bootstrap remain.
 Explicit manual `CI` dispatch with `full_validation=true` or `self_host=true`
 (and without `windows_runtime_only`) retains the complete graph with
 `build_packages=false`. No automatic restoration or A/B run is scheduled.
-It runs independently of the narrower PR gate, using read-only repository and
-Actions permissions. Pull requests and merge queue groups keep the six checks
-above, including the policy-aware async-language gate (always bootstrapped for
-merge queues; pull requests run its heavy steps only with explicit opt-in).
+It runs independently of the [PR gate](#reading-the-pr-gate), using read-only
+repository and Actions permissions.
 Manual `CI` with `full_validation=true` exercises this exact complete graph on a
 feature branch without creating SDK archives or publishing anything.
 

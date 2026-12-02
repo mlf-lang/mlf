@@ -7,3 +7,4 @@ pauses. Sum recorded minutes to calculate the daily total. See the
 
 | Date | Job | Active work intervals (with zone) | Recorded minutes | Verified outcome |
 | --- | --- | --- | ---: | --- |
+| 2026-12-02 | Document skipped and normal PR gate results | 11:54:17–12:06:56 PST (UTC−08:00) | 13 | Checked label and workflow policy, 168 PR aggregate controls, and Markdown targets against the current workflow. |
