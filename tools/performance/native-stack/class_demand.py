@@ -9,7 +9,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import resource
 import shlex
 import shutil
 import subprocess
@@ -40,13 +39,21 @@ def main():
     parser.add_argument('--module', choices=['historical', 'current'], default='historical')
     parser.add_argument('--historical-source', type=Path, help='authenticated source for a shallow clone')
     parser.add_argument('--observe', action='store_true', help='record baseline failures without gating')
+    parser.add_argument('--emit-only', action='store_true', help='stop after emitting the checked-library program LLVM')
+    parser.add_argument('--sizes', nargs='+', type=int,
+                        help='read a runtime node count in place of the historical small/deep selector')
     opts = parser.parse_args()
-    if resource.getrlimit(resource.RLIMIT_STACK)[0] != 8 * 1024 * 1024:
-        parser.error('use the default Linux 8 MiB stack')
+    if opts.sizes and min(opts.sizes) < 1:
+        parser.error('ClassDemand requires positive node counts')
+    if not opts.emit_only:
+        if sys.platform != 'linux':
+            parser.error('the page measurement runs on Linux; use --emit-only to produce portable LLVM')
+        import resource
+        if resource.getrlimit(resource.RLIMIT_STACK)[0] != 8 * 1024 * 1024:
+            parser.error('use the default Linux 8 MiB stack')
     out = opts.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     compiler = opts.compiler.resolve(strict=True)
-    clang = Path(shutil.which(opts.clang)).resolve(strict=True)
     builtin = out / 'builtin'
     commands = []
 
@@ -74,6 +81,14 @@ def main():
     main_file.write_bytes(json.loads(evidence.read_text())['native_stress']['fixture_source'].encode())
     if digest(main_file) != FIXTURE_SHA:
         raise ValueError('historical stress fixture changed')
+    sizes = [('small', 17), ('deep', 32769)]
+    if opts.sizes:
+        selector = b'if eqString size "deep" then 32768 else 16'
+        original = main_file.read_bytes()
+        if original.count(selector) != 1:
+            raise ValueError('missing unique historical size selector')
+        main_file.write_bytes(original.replace(selector, b'readInt size - 1'))
+        sizes = [(str(n), n) for n in opts.sizes]
     module = ROOT / MODULE
     if opts.module == 'historical':
         module = out / 'ClassDemand.hs'
@@ -92,19 +107,24 @@ def main():
     inf = crate('inference', 'mlf-inference/0.3.0/library', '', [('Bootstrap.ClassDemand', module)],
                 [fac, builtin_ci])
     crate('main', 'stack/main', 'Main', [('Main', main_file)], [inf, fac, builtin_ci])
+    inputs = [compiler, main_file, module, out / 'main/output.ll', fac, inf, *(p for _, p in files)]
+    if opts.emit_only:
+        (out / 'receipt.json').write_text(json.dumps(
+            {'inputs': {str(p): digest(p) for p in inputs}, 'sizes': sizes}, indent=2) + '\n')
+        return 0
+    clang = Path(shutil.which(opts.clang)).resolve(strict=True)
     runtime = out / 'runtime.o'
     cflags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'bdw-gc', 'gmp'], text=True))
     libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'bdw-gc', 'gmp'], text=True))
     run([clang, '-O2', '-std=c11', *cflags, '-c', ROOT / 'runtime/mlf_runtime.c', '-o', runtime], check=True)
     results = []
-    inputs = [compiler, clang, main_file, module, runtime, out / 'main/output.ll', fac, inf,
-              *(p for _, p in files)]
+    inputs.extend([clang, runtime])
     for level in ('O0', 'O2'):
         exe = out / level
         run([clang, '-' + level, '-Wno-override-module', out / 'main/output.ll', runtime,
              *libs, '-lm', '-o', exe], check=True)
         inputs.append(exe)
-        for size, count in [('small', 17), ('deep', 32769)]:
+        for size, count in sizes:
             for mode in ('checked', 'ordered', 'invalid'):
                 stack = out / f'{level}-{mode}-{size}.json'
                 stdin = f'{mode}\n{size}\n'

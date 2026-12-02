@@ -107,6 +107,15 @@ of the input, at 17 and 32,769 nodes. Preserve the crate boundaries when
 comparing producers. The single-module-source CLI inlines across a different
 compilation boundary.
 
+Use `--emit-only` to produce the same checked-library LLVM on another host.
+The receipt records the SHA-256 of the source, interfaces and `main/output.ll`.
+For a scaling run, `--sizes 17 1024 4096 32769 100000 1000000` replaces the
+historical input-size selector after checking the original fixture digest.
+The three probes keep their bodies and independent output oracles. Run the
+unmodified small/deep fixture separately to retain the historical comparison.
+
+## Shared results and short-circuiting folds
+
 The companion suite `native-mixed-demand` exercises two consumers of the
 same `mapM`, both through a shared function and through a shared lazy let.
 Reading the list checks all mapped integers. The discarded branch returns a
@@ -114,12 +123,62 @@ distinct error at size four, after running the traversal. The IntMap right fold
 checks the full predicate, stops before a poisoned value, and forces that same
 value in a separate failing case. By default each discard route and both the
 full and short-circuited tree traverse a million-item input as a regression
-gate. Explicit sizes override that matrix. To replay the growth check on an eligible
-candidate, run:
+gate. A three-way algebraic case chooses whether to read, discard or skip a
+shared result. Its discard and skip branches also receive a million-item input.
+Explicit sizes override that matrix.
 
 ```sh
 python3 tools/testing/run.py native-mixed-demand -- --compiler "$E" --opt O0 --output "$OUT/mixed-O0"
 python3 tools/performance/native-stack/mixed_demand.py --program "$OUT/mixed-O0/iteration" \
   --pages --sizes 1024 4096 32769 100000 1000000 \
-  --modes map-drop map-let-drop tree tree-short --max-growth-bytes 65536 --output "$OUT/mixed-depth"
+  --modes map-drop map-let-drop route-drop route-skip tree tree-short \
+  --max-growth-bytes 65536 --output "$OUT/mixed-depth"
 ```
+
+## Generated-program costs
+
+Use both GHC-hosted tools for one comparison and both MLF-native tools for
+another. For each comparison run both LLVM optimization levels on the same
+machine with the same checkout and native libraries.
+
+```sh
+python3 tools/performance/native-stack/program_cost.py \
+  --parent "$PARENT" --candidate "$CANDIDATE" --opt O2 \
+  --sizes 0 4096 8192 --repeats 7 --output "$OUT/cost-O2"
+```
+
+The harness checks every exit and stdout against the source oracle, including
+the input of size zero. The two executables alternate order across rounds.
+Each ordinary process supplies its user and system CPU time and peak RSS via
+`wait4`. A separate link of the same LLVM object reads `GC_get_total_bytes`
+once at exit. This counts collector allocation volume, including startup.
+`build.json` identifies sources, producers, LLVM and binaries. `runs.jsonl`
+retains every sample and `summary.json` reports medians. Each producer must
+complete the selected sizes on the host for its costs to be comparable.
+
+Compiler eligibility, stack bounds and matched measurements are in
+[the lowering report](results.md).
+
+## Full cold build and link
+
+Use the same clean source checkout for both arms. Pair the compiler and
+package manager from the same revision and producer. Give each run a fresh
+build and artifact-cache directory. The two executable targets share dependency
+artifacts within a run. Set `MLF_BUILD_RUNNER` to the same native runner on
+both arms. The M4 comparison used the following invocation from the frozen
+`127f915c` checkout.
+
+```sh
+GC_FREE_SPACE_DIVISOR=4 "$MANAGER" --manifest "$SRC/mlf-package.json" \
+  --compiler "$COMPILER" --runtime "$SRC/runtime/mlf_runtime.c" \
+  --clang "$CLANG" --pkg-config "$PKG_CONFIG" --gc-prefix "$GC_PREFIX" \
+  --locked --jobs 1 --timeout 21600 --crate-layout multi --schedule fused \
+  --link-mode native --build-dir "$OUT/build" --cache-dir "$OUT/cache" \
+  build --target emlf --target mlfpkg
+```
+
+Record elapsed time around the manager process, wait for its exit, and retain
+user CPU, system CPU and peak RSS from `wait4`. The kernel filesystem cache may
+be warm. Each target writes `compiler-report.json` under the invocation's
+jobs directory, including dependency compilation, native libraries, LLVM
+emission, object compilation, runtime and native link times.
