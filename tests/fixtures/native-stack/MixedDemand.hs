@@ -20,8 +20,15 @@ module Main (main) where {
     if keep then case job of {
       Left err -> Left err; Right ys -> Right (S.foldlStrict (+) 0 ys)
     } else do { job; if n == 4 then Left 9 else Right 71 };
+  data Route = ReadList | DropList | SkipList;
+  routed route f n = let { job = S.mapM f (S.range 1 n) } in case route of {
+    ReadList -> case job of { Left e -> Left e; Right ys -> Right (S.foldlStrict (+) 0 ys) };
+    DropList -> do { job; if n == 4 then Left 9 else Right 71 };
+    SkipList -> Right 0
+  };
   action mode x =
-    if eqString mode "map-error" && x == 3 then Left 37
+    if eqString mode "route-skip" then panic "skipped action"
+    else if (eqString mode "map-error" || eqString mode "route-error") && x == 3 then Left 37
     else if eqString mode "map-read-poison" || eqString mode "map-drop-poison"
       then Right (panic "mapped payload") else Right (x + 1);
 
@@ -41,7 +48,11 @@ module Main (main) where {
        eqString mode "tree-poison" || eqString mode "tree-size"
       then printInt (tree mode n)
       else let { result =
-                   if eqString mode "map-let-read" || eqString mode "map-let-drop"
+                   if eqString mode "route-read" || eqString mode "route-drop" ||
+                      eqString mode "route-skip" || eqString mode "route-error" then
+                     routed (if eqString mode "route-skip" then SkipList else
+                       if eqString mode "route-read" then ReadList else DropList) (action mode) n
+                   else if eqString mode "map-let-read" || eqString mode "map-let-drop"
                      then shared (eqString mode "map-let-read") (action mode) n
                      else mapped (eqString mode "map-read" || eqString mode "map-read-poison")
                             (action mode) n }

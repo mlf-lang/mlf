@@ -1829,20 +1829,14 @@ module Bootstrap.LLVM.Optimize where {
     _ -> Nothing
   };
   -- The caller has established exactly one use in the fully indexed body.
-  -- Forward a sole result or expose a private worker at its sole scrutiny.
-  -- Constructor reductions retain their original branch selection.
+  -- An immediate case demands its scrutinee there. Reduce the sole use
+  -- only when the constructor and selected branch are already known.
   moveSingleUse :: XName -> UseTree -> UseTree -> Maybe UseTree;
-  moveSingleUse name value body = case (,) (useTerm body) (useChildren body) of {
-    (,) (XEVar result) _ -> if eqName result name then Just value else Nothing;
-    (,) _ (UseCase subject branches) -> case useTerm subject of {
-      XEVar wanted -> if eqName name wanted then case useTerm value of {
-        -- The use count already proves that the scrutiny is unique, even
-        -- when its alternatives span the rest of a large function.
-        XELetRec [_] _ -> Just (useCase value branches);
-        _ -> case selectKnownConstructor value branches of {
-          Just selected -> Just selected;
-          Nothing -> selectConditionalConstructors value branches
-        }
+  moveSingleUse name value body = case useChildren body of {
+    UseCase subject branches -> case useTerm subject of {
+      XEVar wanted -> if eqName name wanted then case selectKnownConstructor value branches of {
+        Just selected -> Just selected;
+        Nothing -> selectConditionalConstructors value branches
       } else Nothing;
       _ -> Nothing
     };
@@ -2596,34 +2590,46 @@ module Bootstrap.LLVM.Optimize where {
       Just arms -> Just arms;
       Nothing -> L.listToMaybe (L.mapMaybe findCase (subterms term))
     };
-    -- The condition runs once outside of both branches. Keep the shared
-    -- binding for any branch that still needs the original result.
+    -- Only one alternative of a case or conditional can be entered. Keep
+    -- the original shared result for other uses, including escaping closures.
     selected offer branch = case scrutinizes branch of {
-      Nothing -> freshPure branch;
       Just arms -> do {
         result <- offer arms;
         case result of {
           Nothing -> freshPure branch;
           Just changed -> do { private <- copy M.empty changed; freshPure (XECase private arms) }
         }
+      };
+      Nothing -> case choices offer branch of { Just visit -> visit; Nothing -> freshPure branch }
+    };
+    choices offer term = case term of {
+      XECase test branches -> if occurrences 1 name test == 0 then
+        Just (do {
+          arms <- traverseFresh (\(XErasedAlternative pat branch) -> do {
+            value <- selected offer branch; freshPure (XErasedAlternative pat value)
+          }) branches;
+          freshPure (XECase test arms)
+        }) else Nothing;
+      _ -> case applications term of {
+        (,) (XEPrimitive PIfThenElse) [test,yes,no] -> if occurrences 1 name test == 0 then
+          Just (do { a <- selected offer yes; b <- selected offer no;
+            freshPure (L.foldl XEApp (XEPrimitive PIfThenElse) [test,a,b]) }) else Nothing;
+        _ -> Nothing
       }
     }
   } in case observation templates rhs of {
-    Nothing -> freshPure original;
-    Just offer -> case applications body of {
-      (,) (XEPrimitive PIfThenElse) [test,yes,no] -> if occurrences 1 name test == 0 then do {
-        a <- selected offer yes; b <- selected offer no;
-        freshPure (XELet name rhs (L.foldl XEApp (XEPrimitive PIfThenElse) [test,a,b]))
-      } else freshPure original;
-      _ -> let { arms = case scrutinizes body of {
-        Just direct -> Just direct;
-        Nothing -> if remainingSize 256 body >= 0 && occurrences 2 name body == 1
-          then findCase body else Nothing
-      } } in case arms of {
-        Nothing -> freshPure original;
-        Just rows -> do { changed <- offer rows; freshPure (XELet name (L.fromMaybe rhs changed) body) }
+      Nothing -> freshPure original;
+      Just offer -> case scrutinizes body of {
+        Just arms -> do { changed <- offer arms; freshPure (XECase (L.fromMaybe rhs changed) arms) };
+        Nothing -> case choices offer body of {
+          Just visit -> do { value <- visit; freshPure (XELet name rhs value) };
+          Nothing -> case if remainingSize 256 body >= 0 && occurrences 2 name body == 1
+              then findCase body else Nothing of {
+            Nothing -> freshPure original;
+            Just rows -> do { changed <- offer rows; freshPure (XELet name (L.fromMaybe rhs changed) body) }
+          }
+        }
       }
-    }
   };
   -- A complete call to a local worker has the same meaning on each invocation
   -- of a callback when its arguments all predate that callback. Keep the call

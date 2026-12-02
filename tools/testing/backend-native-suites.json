@@ -7,7 +7,8 @@
             "native-mixed-demand/map-error", "native-mixed-demand/map-let-read",
             "native-mixed-demand/map-let-drop", "native-mixed-demand/tree",
             "native-mixed-demand/tree-short", "native-mixed-demand/tree-poison",
-            "native-mixed-demand/tree-size"],
+            "native-mixed-demand/tree-size", "native-mixed-demand/route-read",
+            "native-mixed-demand/route-drop", "native-mixed-demand/route-skip", "native-mixed-demand/route-error"],
     "exact": true
   },
   "native-iteration": {

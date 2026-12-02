@@ -1054,8 +1054,20 @@ module Bootstrap.LLVM.Codegen where {
       Nothing -> finishOrdinaryValue scope expression
     };
     XELet n rhs body -> do {
-      fs <- gets functions;
-      if M.member O.compareName n fs then finish scope body else do {
+      state <- get;
+      let {
+        fs = functions state;
+        -- A lazy result alias is itself in tail position. Prepare the
+        -- original worker operands at the point where that alias is forced.
+        direct = case body of {
+          XEVar result -> O.eqName n result && (case O.applications rhs of {
+            (,) (XEVar callee) args -> L.isJust (boxedTailTarget state callee args);
+            _ -> False
+          });
+          _ -> False
+        }
+      };
+      if direct then finish scope rhs else if M.member O.compareName n fs then finish scope body else do {
         plans <- gets producerPlans;
         case recipePlan n plans of {
           Just info -> do {
