@@ -111,7 +111,7 @@ try {
     Write-ReleaseTestEvent $suite $testCase pass @{receipt="$Output/runtime-verification.json"}
     $testCase = 'release/windows/package-evidence'
     Write-Output 'Windows qualification: build the test-owned compiler campaign runner'
-    $null = Invoke-ReleaseCommand $manager @('--manifest',"$root/mlf-package.json",'--compiler',$compiler,'--clang',$Clang,'--runtime',"$root/runtime/mlf_runtime.c",'--build-dir',"$Output/campaign-build",'--timeout','21600','build','--target','compiler-tests') "$Output/campaign-build.log" $root
+    $null = Invoke-ReleaseCommand $manager @('--manifest',"$root/mlf-package.json",'--compiler',$compiler,'--clang',$Clang,'--runtime',"$root/runtime/mlf_runtime.c",'--build-dir',"$Output/campaign-build",'--timeout','21600','--locked','build','--target','compiler-tests') "$Output/campaign-build.log" $root
     $runner = "$Output/campaign-build/bin/compiler-tests.exe"
     $runnerHash = Get-ReleaseHash $runner
     $report.runner_sha256 = $runnerHash

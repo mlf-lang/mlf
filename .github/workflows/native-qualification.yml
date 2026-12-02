@@ -604,7 +604,9 @@ jobs:
             .mlf-build/windows-evidence/**/*.err
             .mlf-build/windows-evidence/**/*.stderr
             .mlf-build/windows-native/**/*.json
-            .mlf-build/windows-native/*.log
+            .mlf-build/windows-native/**/*.log
+            .mlf-build/windows-native/**/*.err
+            .mlf-build/windows-native/**/*.stderr
             .mlf-build/windows-release/smoke-framework*.json*
           retention-days: 14
   benchmark-game:

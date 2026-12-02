@@ -51,7 +51,22 @@ function Invoke-ReleaseCommand([string]$Executable, [string[]]$Arguments, [strin
     $stdout = $output.GetAwaiter().GetResult()
     $text = $stdout + $errors.GetAwaiter().GetResult()
     [IO.File]::WriteAllText($Log, $text, [Text.UTF8Encoding]::new($false))
-    if ($process.ExitCode) { throw "Command exited $($process.ExitCode): $Executable; see $Log" }
+    if ($process.ExitCode) {
+        if ($text) {
+            $lines = @($text -split "`r?`n")
+            if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
+                $lines = if ($lines.Count -gt 1) { $lines[0..($lines.Count - 2)] } else { @() }
+            }
+            if ($lines.Count -gt 0) {
+                $start = [Math]::Max(0, $lines.Count - 60)
+                $tail = $lines[$start..($lines.Count - 1)]
+                [Console]::Error.WriteLine("--- tail of $Log (last $($tail.Count) of $($lines.Count) lines) ---")
+                foreach ($line in $tail) { [Console]::Error.WriteLine($line) }
+                [Console]::Error.WriteLine("--- end tail of $Log ---")
+            }
+        }
+        throw "Command exited $($process.ExitCode): $Executable; see $Log"
+    }
     if ($StdoutOnly) { return $stdout } else { return $text }
 }
 function Get-PeImports([string]$Path) {
