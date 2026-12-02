@@ -7,69 +7,73 @@ from pathlib import Path
 import subprocess
 
 
-# Weights are wall seconds from the GitHub-hosted O0 campaign; see docs/ci.md.
+# Weights are mean wall seconds from GitHub-hosted O0 runs 46680972283 (#90)
+# and 46694621117 (#91); see docs/ci.md.
 FAMILY_SECONDS = {
-    "boolean-lowering": 162,
-    "byte-input-runtime": 322,
-    "byte-io-failure": 48,
-    "byte-language": 52,
-    "byte-runtime": 1168,
-    "byte-specialization": 208,
-    "byte-target-validation": 2,
-    "byte-workloads": 134,
-    "constructor-projection": 328,
-    "crate-cli": 268,
+    "boolean-lowering": 164,
+    "byte-input-runtime": 345,
+    "byte-io-failure": 44,
+    "byte-language": 96,
+    "byte-runtime": 1171,
+    "byte-specialization": 885,
+    "byte-target-validation": 51,
+    "byte-workloads": 129,
+    "constructor-projection": 372,
+    "crate-cli": 344,
     "crate-invalidation": 28,
-    "crate-linking": 860,
-    "dna-workloads": 288,
-    "environment-slots": 159,
-    "example-corpus": 186,
-    "force-reuse": 158,
-    "guards": 306,
-    "higher-order-specialization": 468,
-    "io-failures": 80,
-    "io-language": 302,
-    "io-monad-laws": 238,
-    "io-runtime": 808,
-    "io-target-validation": 15,
-    "module-cli": 18,
-    "module-execution": 398,
-    "native-arithmetic-boundaries": 6,
-    "native-optimization": 346,
-    "numeric-language": 50,
-    "numeric-runtime": 2012,
-    "numeric-specialization": 551,
-    "numeric-target-validation": 52,
-    "numeric-workloads": 238,
-    "prelude-import-equivalence": 163,
-    "prelude-language": 305,
-    "prelude-runtime": 347,
-    "primitive-language": 94,
-    "primitive-runtime": 3266,
-    "snake": 69,
-    "state-runtime": 1524,
-    "state-workers": 154,
-    "strict-fields": 50,
-    "strict-wrappers": 118,
-    "surface-language": 1011,
-    "table-language": 88,
-    "table-runtime": 422,
-    "table-specialization": 148,
-    "target-runtime-input": 174,
-    "target-semantics": 56,
+    "crate-linking": 750,
+    "dna-workloads": 265,
+    "environment-slots": 191,
+    "example-corpus": 218,
+    "force-reuse": 154,
+    "guards": 328,
+    "higher-order-specialization": 463,
+    "io-failures": 88,
+    "io-language": 310,
+    "io-monad-laws": 248,
+    "io-runtime": 885,
+    "io-target-validation": 17,
+    "module-cli": 13,
+    "module-execution": 307,
+    "native-arithmetic-boundaries": 8,
+    "native-optimization": 354,
+    "numeric-failures": 1318,
+    "numeric-language": 51,
+    "numeric-runtime": 980,
+    "numeric-specialization": 720,
+    "numeric-target-validation": 2,
+    "numeric-workloads": 246,
+    "prelude-import-equivalence": 164,
+    "prelude-language": 369,
+    "prelude-runtime": 437,
+    "primitive-failures": 715,
+    "primitive-host-io": 453,
+    "primitive-language": 122,
+    "primitive-runtime": 1774,
+    "snake": 116,
+    "state-runtime": 1490,
+    "state-workers": 141,
+    "strict-fields": 49,
+    "strict-wrappers": 123,
+    "surface-language": 981,
+    "table-language": 75,
+    "table-runtime": 403,
+    "table-specialization": 192,
+    "target-runtime-input": 199,
+    "target-semantics": 61,
     "target-validation": 2,
-    "tree-workload": 48,
+    "tree-workload": 28,
 }
-# Routine checks (including the GHC CLI smoke), parity and lifecycle each run
-# on one leg. The common producer, driver and suite builds are needed on all six.
-CAMPAIGN_SECONDS = (931, 1275, 1834, 0, 0, 0)
+# Preparation checks run in separate jobs (routine-checks, parity-checks,
+# lifecycle-checks), so the six backend shards carry zero legacy campaign offset.
+CAMPAIGN_SECONDS = (0, 0, 0, 0, 0, 0)
 BACKENDS = ("interpreter", "llvm")
 
 
 def partition(families):
     by_name = {family["id"].removeprefix("backends/"): family for family in families}
-    if len(families) != 50 or by_name.keys() != FAMILY_SECONDS.keys():
-        raise ValueError("Hosted timing inventory must match all 50 catalog families")
+    if len(families) != 53 or by_name.keys() != FAMILY_SECONDS.keys():
+        raise ValueError("Hosted timing inventory must match all 53 catalog families")
     loads = list(CAMPAIGN_SECONDS)
     assignment = {}
     for name in sorted(by_name, key=FAMILY_SECONDS.__getitem__, reverse=True):

@@ -139,19 +139,19 @@ creation to gate completion and total runner-seconds, including the three jobs' 
 and evidence uploads, the cache transfers, and each manager's actual hits.
 
 The partitioner assigns the longest estimated family to the least-loaded job.
-Family weights use elapsed wall time from the archived O0 case journals and
-interpreter/LLVM observation file timestamps. Gaps before a measured case are
-shared among intervening component-only cases and that case. Thirty families
-use the [November 30 run at 3474393c](https://github.com/mlf-lang/mlf/actions/runs/46537419822);
-the other twenty use the [earlier completed run](https://github.com/mlf-lang/mlf/actions/runs/46505435068),
-which includes failed cases. These weights estimate scheduling cost. The
-routine, parity and lifecycle offsets use mean step times from the first run
-and [the concurrent PR 73 run](https://github.com/mlf-lang/mlf/actions/runs/46536450704),
-plus the [45-second CLI/package smoke](https://github.com/mlf-lang/mlf/actions/runs/46560873017)
-on routine. The two ordinary legs at 3474393c spent about 12 minutes in setup
-and another 36 minutes building the backend suite and preparing its execution.
-Compare whole-job durations after changing the partition, including cold builds
-and cache reuse.
+The 53 backend families split `backends/primitive-runtime` into
+`backends/primitive-runtime`, `backends/primitive-failures` and
+`backends/primitive-host-io`, and split `backends/numeric-runtime` into
+`backends/numeric-runtime` and `backends/numeric-failures`, preserving the
+exact 541 distinct fixtures and 599 paired interpreter/LLVM rows.
+Family weights use mean elapsed wall time from the archived O0 case logs and
+interpreter/LLVM observation timestamps of completed GitHub-hosted runs
+[46680972283](https://github.com/mlf-lang/mlf/actions/runs/46680972283) and
+[46694621117](https://github.com/mlf-lang/mlf/actions/runs/46694621117).
+Because routine, parity and lifecycle checks run in separate jobs, the legacy
+in-leg campaign offsets are zeroed. Compare whole-job durations after changing
+the partition, including cold builds, warm suite cache reuse and shard start
+dependencies.
 
 Five fixed cases exercise:
 
