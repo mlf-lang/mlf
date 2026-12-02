@@ -371,6 +371,7 @@ module Bootstrap.LLVM.Codegen where {
         }
       else callbackFreshWith evaluate private captured argument body
     };
+    (,,) True Nothing _ -> callbackFreshWith evaluateSuspension private captured argument body;
     _ -> callbackFreshWith evaluate private captured argument body
   };
   closureChainPolicy :: String;
@@ -464,7 +465,7 @@ module Bootstrap.LLVM.Codegen where {
       name <- fresh "@mlf.code.";
       definition name (args2 "ptr %env" "ptr %arg") (do {
         scope <- readCallbackEnvironment True captures;
-        value <- evaluate scope body;
+        value <- evaluateSuspension scope body;
         forwarded <- gets forwardedFrame;
         if forwarded then modify (\state -> withWorkers (S.insert compareString (name ++ ".forwards.frame") (workers state)) state)
         else do {
@@ -654,10 +655,10 @@ module Bootstrap.LLVM.Codegen where {
   worker :: XName -> A.WorkerFunction -> Build String;
   worker name f = do {
     state <- get;
-    let { own = workerSymbol name;
-      symbol = M.findWithDefault (L.compareList compareString) own [own] (callbacks state) } in
-      emitWorkerAt symbol name f
+    emitWorkerAt (canonicalWorkerSymbol state name) name f
   };
+  canonicalWorkerSymbol state name = let { own = workerSymbol name } in
+    M.findWithDefault (L.compareList compareString) own [own] (callbacks state);
   workerSymbol name = "@mlf.worker." ++ showInt (O.nameId name);
   -- A singleton worker symbol and a callback's structured body key are
   -- disjoint. Seed the canonical symbols before their first demand so recursive
@@ -820,7 +821,9 @@ module Bootstrap.LLVM.Codegen where {
   }) False scope;
 
   emitWorkerAt :: String -> XName -> A.WorkerFunction -> Build String;
-  emitWorkerAt symbol name f =
+  emitWorkerAt = emitWorkerEntry Nothing;
+  emitWorkerEntry :: Maybe XName -> String -> XName -> A.WorkerFunction -> Build String;
+  emitWorkerEntry deferred symbol name f =
     do {
       let {
         names = L.append (A.captures f) (A.parameters f)
@@ -853,7 +856,11 @@ module Bootstrap.LLVM.Codegen where {
                formals = if extra == 0 then L.map pointer registers else L.append (L.map pointer registers)
                  (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1))) };
              definitionBodyWithPolicy keepWorker "ptr" symbol formals
-               (finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f));
+               (case deferred of {
+                 Nothing -> finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f);
+                 Just parameter -> finishTransfer (Just ((,,) name parameter symbol))
+                   ((,) logical (logical + extra)) Nothing scope (A.functionBody f)
+               });
              modify (withInlinePrimitives inline)
            };
       cgPure symbol
@@ -1021,12 +1028,13 @@ module Bootstrap.LLVM.Codegen where {
   -- Keep specialized entry selection, operand demand order and outlining rules.
   finishOrdinarySized :: (,) Int Int -> Map XName CGBinding -> XErased -> Build ();
   finishOrdinarySized arity = finishOrdinaryWithDemandsSized arity Nothing;
-  finishOrdinaryWithDemandsSized arity demands scope expression = do {
+  finishOrdinaryWithDemandsSized = finishTransfer Nothing;
+  finishTransfer deferred arity demands scope expression = do {
     prior <- gets emittedCount;
-    if O.remainingSize 128 expression < 0 && prior >= 4097 then do {
+    if O.remainingSize 128 expression < 0 && prior >= 4097 && L.not (L.isJust deferred) then do {
       value <- evaluate scope expression;
       emit ("  ret ptr " ++ value)
-    } else finishOrdinaryBodySized arity demands scope expression
+    } else finishTransferBody deferred arity demands scope expression
   };
   finishOrdinaryValue :: Map XName CGBinding -> XErased -> Build ();
   finishOrdinaryValue scope expression = do {
@@ -1034,10 +1042,20 @@ module Bootstrap.LLVM.Codegen where {
     emit ("  ret ptr " ++ value)
   };
   finishOrdinaryBodySized :: (,) Int Int -> Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build ();
-  finishOrdinaryBodySized arity demands scope expression = case expression of {
+  finishOrdinaryBodySized = finishTransferBody Nothing;
+  finishTransferBody deferred arity demands scope expression = let {
+    finish = finishTransfer deferred arity Nothing
+  } in case expression of {
+    XEVar name -> case deferred of {
+      Just ((,,) _ parameter _) -> if O.eqName name parameter then do {
+        value <- thunk scope expression;
+        emit ("  ret ptr " ++ value)
+      } else finishOrdinaryValue scope expression;
+      Nothing -> finishOrdinaryValue scope expression
+    };
     XELet n rhs body -> do {
       fs <- gets functions;
-      if M.member O.compareName n fs then finishOrdinarySized arity scope body else do {
+      if M.member O.compareName n fs then finish scope body else do {
         plans <- gets producerPlans;
         case recipePlan n plans of {
           Just info -> do {
@@ -1045,14 +1063,14 @@ module Bootstrap.LLVM.Codegen where {
             emit ("  ret ptr " ++ value)
           };
           Nothing -> do {
-            emitDemandedLet demands fs scope n rhs body (finishOrdinaryWithDemandsSized arity)
+            emitDemandedLet demands fs scope n rhs body (finishTransfer deferred arity)
           }
         }
       }
     };
     XELetRec bindings body -> do {
       recursive <- recursiveBindings scope bindings body;
-      finishOrdinarySized arity recursive body
+      finish recursive body
     };
     XECase scrutinee alternatives -> do {
       -- Preserve admitted result-worker unboxing. Its existing result join is
@@ -1070,28 +1088,31 @@ module Bootstrap.LLVM.Codegen where {
         _ -> False
       } };
       if specialized then finishOrdinaryValue scope expression
-      else finishCase (finishOrdinarySized arity) scope scrutinee alternatives
+      else finishCase finish scope scrutinee alternatives
     };
     _ -> case O.applications expression of {
       (,) (XEPrimitive PIfThenElse) [condition,yes,no] ->
         case integerCases condition yes no of {
-          Just ((,,) name arms fallback) -> finishIntegerCases (finishOrdinarySized arity) scope name arms fallback;
+          Just ((,,) name arms fallback) -> finishIntegerCases finish scope name arms fallback;
           Nothing -> do {
             value <- evaluate scope condition;
             test <- result ("icmp eq ptr " ++ value ++ ", " ++ immediate 6);
-            finishChoice test (finishOrdinarySized arity scope yes) (finishOrdinarySized arity scope no)
+            finishChoice test (finish scope yes) (finish scope no)
           }
         };
       (,) (XEPrimitive PSeq) [first,next] -> do {
         evaluate scope first;
-        finishOrdinarySized arity scope next
+        finish scope next
       };
       (,) (XEVar name) args -> do {
         state <- get;
         case ordinaryTailTarget state (L.snd arity) name args of {
           Just f -> if L.length (A.captures f) + L.length args /= L.fst arity && liveWorkerSlot scope
             then finishOrdinaryValue scope expression else do {
-            symbol <- worker name f;
+            symbol <- case deferred of {
+              Just ((,,) self _ entry) -> if O.eqName name self then cgPure entry else worker name f;
+              Nothing -> worker name f
+            };
             prepared <- workerArguments scope f args;
             value <- mustTailPointer symbol (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))));
             emit ("  ret ptr " ++ value)
@@ -1455,6 +1476,57 @@ module Bootstrap.LLVM.Codegen where {
       XEPrimitive p -> offer (P.primitiveArity p);
       _ -> cgPure Nothing
     }
+  };
+  -- A tree fold may pass a suspended self call as the accumulator of its
+  -- next tail call. When that accumulator is returned, the force loop can
+  -- enter its thunk and resume the traversal without nesting another force.
+  -- Only a memoizing thunk uses this private entry; ordinary callers still
+  -- receive WHNF. Each entry prepares the same arguments and GC roots.
+  deferredResultParameter :: XName -> A.WorkerFunction -> Maybe XName;
+  deferredResultParameter self f = let {
+    params = A.parameters f;
+    arity = L.length params;
+    body = A.functionBody f;
+    atReturn predicate term = case term of {
+      XELet _ _ rest -> atReturn predicate rest;
+      XELetRec _ rest -> atReturn predicate rest;
+      XECase _ branches -> L.any (\(XErasedAlternative _ branch) -> atReturn predicate branch) branches;
+      _ -> case O.applications term of {
+        (,) (XEPrimitive PIfThenElse) [_,yes,no] -> atReturn predicate yes || atReturn predicate no;
+        (,) (XEPrimitive PSeq) [_,next] -> atReturn predicate next;
+        _ -> predicate term
+      }
+    };
+    selfArgs term = case O.applications term of {
+      (,) (XEVar name) args -> if O.eqName self name && L.length args == arity then Just args else Nothing;
+      _ -> Nothing
+    };
+    accepts slot term = case selfArgs term of {
+      Just args -> case L.at slot args of { Just arg -> L.isJust (selfArgs arg); Nothing -> False };
+      Nothing -> False
+    };
+    select slot name = L.not (S.member O.compareName name (A.strict f)) &&
+      atReturn (\term -> case term of { XEVar v -> O.eqName v name; _ -> False }) body &&
+      atReturn (accepts slot) body
+  } in if O.remainingSize 256 body < 0 then Nothing else
+    fmap L.snd (L.find (\((,) slot name) -> select slot name) (L.zip (L.range 0 (arity - 1)) params));
+  evaluateSuspension :: Map XName CGBinding -> XErased -> Build String;
+  evaluateSuspension scope expression = case O.applications expression of {
+    (,) (XEVar name) args -> do {
+      state <- get;
+      case boxedTailTarget state name args of {
+        Just f -> case deferredResultParameter name f of {
+          Just parameter -> do {
+            entry <- emitWorkerEntry (Just parameter) (canonicalWorkerSymbol state name ++ ".resume") name f;
+            prepared <- workerArguments scope f args;
+            call entry (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))))
+          };
+          Nothing -> evaluate scope expression
+        };
+        Nothing -> evaluate scope expression
+      }
+    };
+    _ -> evaluate scope expression
   };
   suspended :: Map XName CGBinding -> XErased -> Build String;
   suspended scope expression = do {
