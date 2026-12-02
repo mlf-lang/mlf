@@ -885,32 +885,38 @@ module Bootstrap.LLVM.Optimize where {
       }
     };
   data ConstructorFact = SmallConstructor String ([] XErased) |
-    PrimitiveFields String ([] (Maybe Primitive));
+    CallableFields String ([] (Maybe XErased));
+  callableField field = case field of {
+    XEConstructor _ -> Just field;
+    XEVar _ -> Just field;
+    XEAbs _ _ -> if remainingSize 24 field >= 0 then Just field else Nothing;
+    _ -> fmap XEPrimitive (staticPrimitive field)
+  };
   constructorFact :: Bool -> Map String (Maybe Int) ->
                      Map XName ConstructorFact ->
                      (,) XName XErased -> Map XName ConstructorFact;
-  constructorFact allowPrimitiveFields arities known ((,) name rhs) =
+  constructorFact allowCallableFields arities known ((,) name rhs) =
     case constructorValue arities rhs of {
       Just ((,) c fields) ->
         if L.all smallValue fields then M.insert compareName name (SmallConstructor c fields) known
-        else if allowPrimitiveFields then let { slots = L.map staticPrimitive fields } in
-          if L.any L.isJust slots then M.insert compareName name (PrimitiveFields c slots) known else known
+        else if allowCallableFields then let { slots = L.map callableField fields } in
+          if L.any L.isJust slots then M.insert compareName name (CallableFields c slots) known else known
         else known;
       Nothing -> known
     };
   collectConstructorFacts :: Bool -> Map String (Maybe Int) ->
                              Map XName ConstructorFact ->
                              XErased -> Map XName ConstructorFact;
-  collectConstructorFacts allowPrimitiveFields arities known expression =
+  collectConstructorFacts allowCallableFields arities known expression =
     let {
       after =
         case expression of {
-          XELet name rhs body -> constructorFact allowPrimitiveFields arities known ((,) name rhs);
-          XELetRec ds body -> L.foldlStrict (constructorFact allowPrimitiveFields arities) known ds;
+          XELet name rhs body -> constructorFact allowCallableFields arities known ((,) name rhs);
+          XELetRec ds body -> L.foldlStrict (constructorFact allowCallableFields arities) known ds;
           _ -> known
         }
     } in
-    L.foldlStrict (collectConstructorFacts allowPrimitiveFields arities) after (subterms expression);
+    L.foldlStrict (collectConstructorFacts allowCallableFields arities) after (subterms expression);
   constructorFacts :: Map String (Maybe Int) -> XErased -> Map XName ConstructorFact;
   constructorFacts arities expression = collectConstructorFacts False arities M.empty expression;
   projectConstructors :: Map XName ConstructorFact -> XErased -> Fresh XErased;
@@ -922,8 +928,10 @@ module Bootstrap.LLVM.Optimize where {
       case normalized of {
         XECase (XEVar name) branches ->
           case M.lookup compareName name facts of {
-            Just (PrimitiveFields c slots) -> freshPure (L.fromMaybe normalized
-              (selectPrimitiveField c slots branches));
+            Just (CallableFields c slots) -> case selectedField c slots branches of {
+              Just (Just field) -> copy M.empty field;
+              _ -> freshPure normalized
+            };
             Just (SmallConstructor c args) ->
               case selectConstructor c args branches of {
                 Just selected -> copy M.empty selected;
@@ -935,14 +943,12 @@ module Bootstrap.LLVM.Optimize where {
       }
     };
   -- A saturated constructor may have a large sibling field. A projection
-  -- returning a primitive function needs no copy or evaluation of its siblings.
-  selectPrimitiveField constructor slots branches = case branches of {
+  -- selecting one field never evaluates its siblings.
+  selectedField :: forall a. String -> [] a -> [] XErasedAlternative -> Maybe a;
+  selectedField constructor slots branches = case branches of {
     [XErasedAlternative (XConstructorPattern tag names) (XEVar result)] ->
       if eqString tag constructor && L.length names == L.length slots
-      then case L.lookup (L.eqMaybe eqName) (Just result) (L.zip names slots) of {
-        Just primitive -> L.mapOptional XEPrimitive primitive;
-        Nothing -> Nothing
-      } else Nothing;
+      then L.lookup (L.eqMaybe eqName) (Just result) (L.zip names slots) else Nothing;
     _ -> Nothing
   };
   selectConstructor :: String -> [] XErased -> [] XErasedAlternative -> Maybe XErased;
@@ -2105,6 +2111,31 @@ module Bootstrap.LLVM.Optimize where {
         else L.any (appliedParameter parameter) (subterms expression);
       _ -> L.any (appliedParameter parameter) (subterms expression)
     };
+  -- A recursive worker can call a field of its invariant argument instead
+  -- of the argument itself. Inspect only projections proved by the concrete
+  -- constructor at this call site. Keep the original shared binding in the
+  -- clone so that other fields, and any uses as data, retain their demand.
+  staticParameterUse definitions formal actual body =
+    (staticCallback definitions actual && appliedParameter formal body) ||
+    (case actual of {
+      XEVar name -> case M.lookup compareName name definitions of {
+        Just rhs -> case applications rhs of {
+          (,) (XEConstructor tag) fields -> let {
+            visit term = case applications term of {
+              (,) (XECase (XEVar subject) branches) ((:) _ _) ->
+                (eqName formal subject && (case selectedField tag fields branches of {
+                  Just field -> L.isJust (callableField field);
+                  Nothing -> False
+                })) || L.any visit (subterms term);
+              _ -> L.any visit (subterms term)
+            }
+          } in visit body;
+          _ -> False
+        };
+        Nothing -> False
+      };
+      _ -> False
+    });
   specializeHigherOrder :: XErased -> Fresh XErased;
   specializeHigherOrder expression =
     do {
@@ -2127,9 +2158,8 @@ module Bootstrap.LLVM.Optimize where {
                      (,) ((:) first ((:) next rest)) body ->
                        if ((L.length args == (1 + L.length rest)) &&
                            ((remainingSize 128 rhs >= 0) &&
-                            (staticCallback definitions callback &&
-                             (S.member compareName name (free body) &&
-                              appliedParameter first body))))
+                            (staticParameterUse definitions first callback body &&
+                             S.member compareName name (free body))))
                        then specializeCall name rhs callback args
                        else freshPure normalized;
                      _ -> freshPure normalized
