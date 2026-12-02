@@ -1829,14 +1829,20 @@ module Bootstrap.LLVM.Optimize where {
     _ -> Nothing
   };
   -- The caller has established exactly one use in the fully indexed body.
-  -- An immediate case demands its scrutinee there. Reduce the sole use
-  -- only when the constructor and selected branch are already known.
+  -- Forward a sole result or expose a private worker at its sole scrutiny.
+  -- Constructor reductions retain their original branch selection.
   moveSingleUse :: XName -> UseTree -> UseTree -> Maybe UseTree;
-  moveSingleUse name value body = case useChildren body of {
-    UseCase subject branches -> case useTerm subject of {
-      XEVar wanted -> if eqName name wanted then case selectKnownConstructor value branches of {
-        Just selected -> Just selected;
-        Nothing -> selectConditionalConstructors value branches
+  moveSingleUse name value body = case (,) (useTerm body) (useChildren body) of {
+    (,) (XEVar result) _ -> if eqName result name then Just value else Nothing;
+    (,) _ (UseCase subject branches) -> case useTerm subject of {
+      XEVar wanted -> if eqName name wanted then case useTerm value of {
+        -- The use count already proves that the scrutiny is unique, even
+        -- when its alternatives span the rest of a large function.
+        XELetRec [_] _ -> Just (useCase value branches);
+        _ -> case selectKnownConstructor value branches of {
+          Just selected -> Just selected;
+          Nothing -> selectConditionalConstructors value branches
+        }
       } else Nothing;
       _ -> Nothing
     };
@@ -2472,36 +2478,189 @@ module Bootstrap.LLVM.Optimize where {
       result <- iterate specialized;
       if checked then scopeSharedCalls False IM.empty result else freshPure result
     };
+  -- The consumer of this private recursive worker can observe constructor
+  -- tags and the fields it references. If a return case only rewraps the
+  -- recursive result, preserving all those fields, the worker can return
+  -- the recursive call directly. Other callers keep their original worker.
+  observedWorker :: XErased -> [] XErasedAlternative -> Maybe XErased;
+  observedWorker subject consumers = case subject of {
+    XELetRec [((,) self rhs)] entry -> let {
+      function = lambdas rhs;
+      params = L.fst function;
+      body = L.snd function;
+      arity = L.length params;
+      call term = case applications term of {
+        (,) (XEVar name) args -> eqName self name && L.length args == arity &&
+          L.all (\arg -> occurrences 1 self arg == 0) args;
+        _ -> False
+      };
+      observed (XErasedAlternative pat use) = case pat of {
+        XConstructorPattern tag fields -> Just ((,) tag (L.map (\slot -> case slot of {
+          Just name -> occurrences 1 name use /= 0; Nothing -> False
+        }) fields));
+        _ -> Nothing
+      }
+    } in if arity == 0 || remainingSize 256 body < 0 || L.not (call entry) then Nothing
+      else do {
+        rows <- L.mapM observed consumers;
+        let { table = M.fromList compareString rows };
+        if M.size table /= L.length rows || L.not (L.any (\row -> L.any L.not (L.snd row)) rows)
+          then Nothing else do {
+            result <- forwardWorkerResult self call table body;
+            if X.equalErased body result then Nothing
+              else Just (XELetRec [((,) self (L.foldr XEAbs result params))] entry)
+          }
+      };
+    _ -> Nothing
+  };
+  -- Certify the producer as well as the consumer: each reachable return
+  -- builds one of the admitted tags or transfers to this worker. A partial
+  -- application, escaping self reference or unknown result fails the proof.
+  forwardWorkerResult :: XName -> (XErased -> Bool) -> Map String ([] Bool) -> XErased -> Maybe XErased;
+  forwardWorkerResult self call table = let {
+    independent term = occurrences 1 self term == 0;
+    sameField ((,) needed ((,) binder value)) = L.not needed || (case (,) binder value of {
+      (,) (Just field) (XEVar name) -> eqName field name;
+      _ -> False
+    });
+    forwards tag mask (XErasedAlternative pat rhs) = case (,) pat (applications rhs) of {
+      (,) (XConstructorPattern matched fields) ((,) (XEConstructor target) args) ->
+        eqString tag matched && eqString tag target && L.length fields == L.length mask &&
+        L.length args == L.length mask && L.all sameField (L.zip mask (L.zip fields args));
+      _ -> False
+    };
+    roundTrip arms = L.length arms == M.size table &&
+      L.all (\((,) tag mask) -> L.any (forwards tag mask) arms) (M.toList table);
+    branch (XErasedAlternative pat rhs) = fmap (XErasedAlternative pat) (visit rhs);
+    visit term = case term of {
+      XELet n rhs body -> if independent rhs then fmap (XELet n rhs) (visit body)
+        else case body of {
+          XECase (XEVar subject) arms -> if eqName n subject && call rhs && roundTrip arms
+            then Just rhs else Nothing;
+          _ -> Nothing
+        };
+      XECase subject arms -> if independent subject then fmap (XECase subject) (L.mapM branch arms)
+        else if call subject && roundTrip arms then Just subject else Nothing;
+      _ -> case applications term of {
+        (,) (XEConstructor tag) args -> case M.lookup compareString tag table of {
+          Just fields -> if L.length args == L.length fields && L.all independent args
+            then Just term else Nothing;
+          Nothing -> Nothing
+        };
+        (,) (XEPrimitive PIfThenElse) [condition,yes,no] -> if independent condition then do {
+          a <- visit yes; b <- visit no;
+          Just (L.foldl XEApp (XEPrimitive PIfThenElse) [condition,a,b])
+        } else Nothing;
+        (,) (XEPrimitive PSeq) [first,next] -> if independent first
+          then fmap (XEApp (XEApp (XEPrimitive PSeq) first)) (visit next) else Nothing;
+        _ -> if call term then Just term else Nothing
+      }
+    }
+  } in visit;
+  -- A wrapper can also have callers that read the payload. Instantiate a
+  -- fresh worker at this particular saturated call only after its demand
+  -- proof succeeds. Lazy argument lets preserve sharing and lexical scope.
+  rememberWorker name value templates = let { shadowed = IM.delete (nameId name) templates } in case lambdas value of {
+    (,) params@((:) _ _) core@(XELetRec [_] _) -> if remainingSize 256 core >= 0
+      then IM.insert (nameId name) ((,) params core) templates else shadowed;
+    _ -> shadowed
+  };
+  observation templates term = case term of {
+    XELetRec [_] _ -> Just (\arms -> freshPure (observedWorker term arms));
+    XEApp _ _ -> case applications term of {
+      (,) (XEVar name) args -> case IM.lookup (nameId name) templates of {
+        Just ((,) params core) -> if L.length args == L.length params then
+          Just (\arms -> case observedWorker core arms of {
+            Nothing -> freshPure Nothing;
+            Just changed -> do {
+              fresh <- copy M.empty (L.foldr XEAbs changed params);
+              case lambdas fresh of {
+                (,) names body -> freshPure (Just (wrapScopeCalls (L.zip names args) body))
+              }
+            }
+          }) else Nothing;
+        Nothing -> Nothing
+      };
+      _ -> Nothing
+    };
+    _ -> Nothing
+  };
+  observedLet templates name rhs body = let {
+    original = XELet name rhs body;
+    scrutinizes term = case term of {
+      XECase (XEVar subject) arms -> if eqName name subject &&
+        L.all (\(XErasedAlternative _ use) -> occurrences 1 name use == 0) arms then Just arms else Nothing;
+      _ -> Nothing
+    };
+    findCase term = case scrutinizes term of {
+      Just arms -> Just arms;
+      Nothing -> L.listToMaybe (L.mapMaybe findCase (subterms term))
+    };
+    -- The condition runs once outside of both branches. Keep the shared
+    -- binding for any branch that still needs the original result.
+    selected offer branch = case scrutinizes branch of {
+      Nothing -> freshPure branch;
+      Just arms -> do {
+        result <- offer arms;
+        case result of {
+          Nothing -> freshPure branch;
+          Just changed -> do { private <- copy M.empty changed; freshPure (XECase private arms) }
+        }
+      }
+    }
+  } in case observation templates rhs of {
+    Nothing -> freshPure original;
+    Just offer -> case applications body of {
+      (,) (XEPrimitive PIfThenElse) [test,yes,no] -> if occurrences 1 name test == 0 then do {
+        a <- selected offer yes; b <- selected offer no;
+        freshPure (XELet name rhs (L.foldl XEApp (XEPrimitive PIfThenElse) [test,a,b]))
+      } else freshPure original;
+      _ -> let { arms = case scrutinizes body of {
+        Just direct -> Just direct;
+        Nothing -> if remainingSize 256 body >= 0 && occurrences 2 name body == 1
+          then findCase body else Nothing
+      } } in case arms of {
+        Nothing -> freshPure original;
+        Just rows -> do { changed <- offer rows; freshPure (XELet name (L.fromMaybe rhs changed) body) }
+      }
+    }
+  };
   -- A complete call to a local worker has the same meaning on each invocation
   -- of a callback when its arguments all predate that callback. Keep the call
   -- lazy and share each occurrence independently, even for different evidence.
   scopeSharedCalls :: Bool -> IntMap Int -> XErased -> Fresh XErased;
-  scopeSharedCalls inside arities term = let {
-    visit = scopeSharedCalls inside arities;
+  scopeSharedCalls = scopeObservedCalls IM.empty;
+  scopeObservedCalls templates inside arities term = let {
+    visit = scopeObservedCalls templates inside arities;
     alternative (XErasedAlternative pattern rhs) = do {
-      result <- scopeSharedCalls inside (dropCallNames (X.patternNames pattern) arities) rhs;
+      let { names = X.patternNames pattern };
+      result <- scopeObservedCalls (dropCallNames names templates) inside (dropCallNames names arities) rhs;
       freshPure (XErasedAlternative pattern result)
     }
   } in case term of {
     XELet name value body -> do {
-      (,) bindings rhs <- scopeWorkerCalls inside arities value;
+      (,) bindings rhs <- scopeWorkerTemplates templates inside arities value;
       let { next = case (,) inside (lambdas value) of {
         (,) True ((,) ((:) x xs) _) -> IM.insert (nameId name) (1 + L.length xs) arities;
         _ -> IM.delete (nameId name) arities
       } };
-      rest <- scopeSharedCalls inside next body;
-      freshPure (wrapScopeCalls bindings (XELet name rhs rest))
+      rest <- scopeObservedCalls (rememberWorker name rhs templates) inside next body;
+      result <- observedLet templates name rhs rest;
+      freshPure (wrapScopeCalls bindings result)
     };
     XEAbs _ _ -> do {
-      (,) bindings rhs <- scopeWorkerCalls inside arities term;
+      (,) bindings rhs <- scopeWorkerTemplates templates inside arities term;
       freshPure (wrapScopeCalls bindings rhs)
     };
     XELetRec definitions body -> let {
-      within = scopeSharedCalls inside (dropCallNames (L.map L.fst definitions) arities);
+      names = L.map L.fst definitions;
+      within = scopeObservedCalls (dropCallNames names templates) inside (dropCallNames names arities);
       binding ((,) n rhs) = do { r <- within rhs; freshPure ((,) n r) }
     } in do { ds <- traverseFresh binding definitions; b <- within body; freshPure (XELetRec ds b) };
     XECase subj branches -> do {
-      s <- visit subj; bs <- traverseFresh alternative branches; freshPure (XECase s bs)
+      s <- visit subj; bs <- traverseFresh alternative branches;
+      changed <- case observation templates s of { Nothing -> freshPure Nothing; Just offer -> offer bs };
+      freshPure (XECase (L.fromMaybe s changed) bs)
     };
     _ -> children visit term
   };
@@ -2509,16 +2668,17 @@ module Bootstrap.LLVM.Optimize where {
   wrapScopeCalls bindings body = L.foldr (\((,) name value) -> XELet name value) body bindings;
   blockCallNames :: [] XName -> IntSet -> IntSet;
   blockCallNames names seen = L.foldlStrict (\known n -> IS.insert (nameId n) known) seen names;
-  dropCallNames :: [] XName -> IntMap Int -> IntMap Int;
+  dropCallNames :: forall a. [] XName -> IntMap a -> IntMap a;
   dropCallNames names seen = L.foldlStrict (\known n -> IM.delete (nameId n) known) seen names;
   scopeWorkerCalls :: Bool -> IntMap Int -> XErased -> Fresh ((,) ([] ((,) XName XErased)) XErased);
-  scopeWorkerCalls inside arities term = case lambdas term of {
-    (,) [] _ -> do { result <- scopeSharedCalls inside arities term; freshPure ((,) [] result) };
+  scopeWorkerCalls = scopeWorkerTemplates IM.empty;
+  scopeWorkerTemplates templates inside arities term = case lambdas term of {
+    (,) [] _ -> do { result <- scopeObservedCalls templates inside arities term; freshPure ((,) [] result) };
     (,) names core -> do {
       let { available = dropCallNames names arities };
       (,) floats raw <- if IM.null available then freshPure ((,) [] core)
         else collectScopeCalls available (blockCallNames names IS.empty) core;
-      result <- scopeSharedCalls True available raw;
+      result <- scopeObservedCalls (dropCallNames names templates) True available raw;
       freshPure ((,) floats (L.foldr XEAbs result names))
     }
   };
