@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -58,6 +59,7 @@ def frontend_case_timeout(name, optimization, frontend_seconds=None):
 
 ORACLES = ['tests/async-task/suite.stdout', 'tests/async-task/processes.stdout',
            'tests/async-task/wait-graph.stdout', 'tests/async-process/suite.stdout']
+TRANSFER_RECEIPT = 'transfer-receipt.json'
 
 
 def prepared_verifier():
@@ -101,34 +103,168 @@ def verify_file(item, expected=None):
         raise ValueError('producer input changed: ' + str(path))
 
 
-def authenticate_build(receipt_path, binaries, root=ROOT):
-    """Require a complete exact-source producer, never merely today's input hashes."""
-    producer = authenticate_build_products(receipt_path, binaries, root)
-    for key in ('ghc', 'ghc_settings'):
-        verify_file(producer.get(key))
+def verify_recorded_file(item):
+    if not isinstance(item, dict) or not isinstance(item.get('path'), str):
+        raise ValueError('missing input path in producer receipt')
+    path = Path(item['path'])
+    if not path.is_absolute():
+        raise ValueError('producer input is not an absolute path: ' + str(path))
+    digest = item.get('sha256')
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('invalid input digest in producer receipt: ' + str(path))
+
+
+def package_records_sha256(dump):
+    records = sorted(dump.rstrip(b'\n').split(b'\n---\n'))
+    return hashlib.sha256(b'\n---\n'.join(records)).hexdigest()
+
+
+def snapshot_identity(level, root=None):
+    root = (ROOT if root is None else Path(root)).resolve()
+    required = ('GITHUB_REPOSITORY', 'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_TEMP', 'GITHUB_RUN_ID', 'GITHUB_SHA')
+    missing = [name for name in required if not os.environ.get(name)]
+    if missing:
+        raise ValueError('missing CI transfer context: ' + ', '.join(missing))
+    cleanup = root / 'tools/release/cleanup-ghc-install.py'
+    recipe = root / '.github/actions/shared-ghc-install/action.yml'
+    install = runpy.run_path(str(cleanup))
+    return {
+        'format': 1,
+        'kind': 'shared',
+        'repository': os.environ['GITHUB_REPOSITORY'],
+        'os': os.environ['RUNNER_OS'],
+        'arch': os.environ['RUNNER_ARCH'],
+        'prefix': str(Path(os.environ['RUNNER_TEMP']) / 'ghc'),
+        'bindist': install['SHA256'],
+        'cleanup': sha(cleanup),
+        'recipe': sha(recipe),
+        'optimization': level,
+        'workspace': str(root),
+        'run': os.environ['GITHUB_RUN_ID'],
+        'sha': os.environ['GITHUB_SHA'],
+    }
+
+
+def verify_consumer_ghc_install(producer, prefix=None):
+    """Verify the consumer's pinned GHC installation matches the producer receipt."""
+    verify_file(producer.get('ghc'))
+    verify_file(producer.get('ghc_settings'))
     toolchain = producer.get('toolchain', {})
     verify_file(toolchain.get('actual_ghc'))
-    toolchain_files = toolchain.get('files', {})
-    actual = toolchain['actual_ghc']
-    if not toolchain_files or toolchain_files.get(actual['path']) != actual['sha256']:
-        raise ValueError('missing actual compiler/toolchain dependency closure')
-    for path, digest in toolchain_files.items():
-        verify_file({'path': path, 'sha256': digest})
+    if prefix is not None:
+        resolved_prefix = Path(prefix).resolve()
+        for path, digest in toolchain.get('files', {}).items():
+            candidate = Path(path)
+            if candidate.is_relative_to(resolved_prefix) or (
+                candidate.exists() and candidate.resolve().is_relative_to(resolved_prefix)
+            ):
+                verify_file({'path': path, 'sha256': digest})
     dependencies = producer.get('installed_dependencies', {}).get('files', {})
     if not dependencies:
         raise ValueError('missing installed dependency closure')
     for path, digest in dependencies.items():
         verify_file({'path': path, 'sha256': digest})
+
+
+def is_transferred_build(receipt_path):
+    transfer_path = Path(receipt_path).resolve(strict=True).parent / TRANSFER_RECEIPT
+    return transfer_path.is_file() and not transfer_path.is_symlink()
+
+
+def authenticate_transferred_build(receipt_path, binaries, root=None):
+    """Verify a shared producer unpacked by ghc-snapshot.py in the same CI run."""
+    receipt_path = Path(receipt_path).resolve(strict=True)
+    root = (ROOT if root is None else Path(root)).resolve()
+    build_dir = receipt_path.parent
+    transfer_path = build_dir / TRANSFER_RECEIPT
+    if not transfer_path.is_file() or transfer_path.is_symlink():
+        raise ValueError('missing or invalid transfer receipt')
+    expected_digest = os.environ.get('SHARED_DIGEST', '')
+    if not re.fullmatch(r'[0-9a-f]{64}', expected_digest):
+        raise ValueError('transferred producer requires SHARED_DIGEST from the issuing CI run')
+    transfer = json.loads(transfer_path.read_text())
+    if not isinstance(transfer, dict):
+        raise ValueError('invalid transfer receipt format')
+    if transfer.get('format') != 1 or transfer.get('kind') != 'shared':
+        raise ValueError('unsupported transfer receipt format or kind')
+    if transfer.get('archive_sha256') != expected_digest:
+        raise ValueError('transfer archive digest mismatch')
+    producer = authenticate_build_products(receipt_path, binaries, root)
+    if transfer.get('optimization') != producer['optimization']:
+        raise ValueError('transfer optimization mismatch')
+    expected_identity = snapshot_identity(producer['optimization'], root)
+    if transfer.get('identity') != expected_identity:
+        raise ValueError('transfer snapshot identity mismatch')
+    snapshot_tool = root / 'tools/release/ghc-snapshot.py'
+    if transfer.get('snapshot_tool_sha256') != sha(snapshot_tool):
+        raise ValueError('transfer snapshot tool digest mismatch')
+    if transfer.get('receipt_sha256') != sha(receipt_path):
+        raise ValueError('transfer producer receipt digest mismatch')
+    expected_outputs = {name: entry['sha256'] for name, entry in producer['outputs'].items()}
+    if transfer.get('outputs') != expected_outputs:
+        raise ValueError('transfer output inventory mismatch')
+    objects = producer.get('object_inputs')
+    if not isinstance(objects, dict) or not objects or transfer.get('object_inputs') != objects:
+        raise ValueError('transfer object inventory mismatch')
+    objects_root = build_dir / 'objects'
+    if not objects_root.is_dir() or objects_root.is_symlink():
+        raise ValueError('missing transferred producer objects directory')
+    available = {}
+    for path in objects_root.rglob('*'):
+        if path.is_symlink():
+            raise ValueError('unexpected symlink in producer objects: ' + str(path))
+        if path.is_file():
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(build_dir):
+                raise ValueError('producer object escaped build directory: ' + str(path))
+            available[str(path.relative_to(build_dir))] = sha(resolved)
+    if available != objects:
+        raise ValueError('producer object inventory mismatch')
+    check_installed = transfer.get('check_installed')
+    if not isinstance(check_installed, bool):
+        raise ValueError('invalid transfer installation check flag')
+    if check_installed:
+        verify_consumer_ghc_install(producer, expected_identity['prefix'])
+        if transfer.get('consumer_ghc_info_sha256') != producer['ghc_info_sha256']:
+            raise ValueError('transfer consumer GHC info mismatch')
+        expected_pkg_sha = package_records_sha256((build_dir / 'packages.txt').read_bytes())
+        if transfer.get('consumer_package_database_records_sha256') != expected_pkg_sha:
+            raise ValueError('transfer consumer GHC package database mismatch')
     return producer
 
 
-def authenticate_build_products(receipt_path, binaries, root=ROOT):
+def authenticate_build(receipt_path, binaries, root=None, *, allow_transferred=True):
+    """Require a complete exact-source producer, never merely today's input hashes."""
+    receipt_path = Path(receipt_path).resolve(strict=True)
+    root = (ROOT if root is None else Path(root)).resolve()
+    transfer_path = receipt_path.parent / TRANSFER_RECEIPT
+    if os.path.lexists(transfer_path):
+        if not allow_transferred:
+            raise ValueError('transferred producer receipt is not allowed for local publication')
+        return authenticate_transferred_build(receipt_path, binaries, root)
+    if (allow_transferred and os.environ.get('SHARED_DIGEST')
+            and receipt_path == (root / '.mlf-build/shared-ghc/receipt.json').resolve()):
+        raise ValueError('missing transfer receipt for shared CI producer')
+    producer = authenticate_build_products(receipt_path, binaries, root)
+    for key in ('cc', 'orchestrator', 'ghc', 'ghc_settings'):
+        verify_file(producer.get(key))
+    toolchain = producer['toolchain']
+    verify_file(toolchain['actual_ghc'])
+    for path, digest in toolchain['files'].items():
+        verify_file({'path': path, 'sha256': digest})
+    for path, digest in producer['installed_dependencies']['files'].items():
+        verify_file({'path': path, 'sha256': digest})
+    return producer
+
+
+def authenticate_build_products(receipt_path, binaries, root=None):
     """Authenticate checkout inputs, recorded proofs and outputs of an identified producer.
 
     Consumers without its installed SDK require an independent trusted transfer
     from a producer that already passed authenticate_build.
     """
-    root, binaries = root.resolve(), binaries.resolve()
+    root = (ROOT if root is None else Path(root)).resolve()
+    binaries = Path(binaries).resolve()
     manifest_path = root / 'shared-sources.json'
     manifest = json.loads(manifest_path.read_text())
     producer = json.loads(Path(receipt_path).read_text())
@@ -181,8 +317,24 @@ def authenticate_build_products(receipt_path, binaries, root=ROOT):
     for name, path in expected_configuration.items():
         verify_file(producer['configuration_inputs'][name], path)
     tools = {'build_driver': root / 'tools/shared/build.py', 'cabal_manifest': root / 'mlf-shared.cabal'}
-    for key in ['cc', 'orchestrator', 'build_driver', 'cabal_manifest']:
-        verify_file(producer.get(key), tools.get(key))
+    for key, expected in tools.items():
+        verify_file(producer.get(key), expected)
+    for key in ('cc', 'orchestrator', 'ghc', 'ghc_settings'):
+        verify_recorded_file(producer.get(key))
+    toolchain = producer.get('toolchain', {})
+    verify_recorded_file(toolchain.get('actual_ghc'))
+    toolchain_files = toolchain.get('files', {})
+    actual = toolchain['actual_ghc']
+    if (not isinstance(toolchain_files, dict) or not toolchain_files
+            or toolchain_files.get(actual['path']) != actual['sha256']):
+        raise ValueError('missing actual compiler/toolchain dependency closure')
+    for path, digest in toolchain_files.items():
+        verify_recorded_file({'path': path, 'sha256': digest})
+    dependencies = producer.get('installed_dependencies', {}).get('files', {})
+    if not isinstance(dependencies, dict) or not dependencies:
+        raise ValueError('missing installed dependency closure')
+    for path, digest in dependencies.items():
+        verify_recorded_file({'path': path, 'sha256': digest})
     host_modules = {name: root / path for name, path in {
         'MLF.Primitive': 'host/ghc/MLF/Primitive.hs', 'MLF.Host.Base': 'host/ghc/MLF/Host/Base.hs',
         'MLF.Host.IO': 'host/ghc/MLF/Host/IO.hs', 'MLF.Host.Async': 'host/ghc/MLF/Host/Async.hs'}.items()}
@@ -420,7 +572,7 @@ def main(*, runner_factory=CommandRunner):
         if os.name != 'posix':
             raise ValueError('direct async fixture qualification requires a POSIX host')
         build_receipt = (args.build_receipt or binaries.parent / 'receipt.json').resolve(strict=True)
-        producer = authenticate_build(build_receipt, binaries)
+        producer = authenticate_build(build_receipt, binaries, ROOT)
         budgets = {name: frontend_case_timeout(name, producer['optimization'], args.frontend_timeout)
                    for name, _, _ in FRONTEND_CASES}
         receipt['execution_budgets'] = budgets

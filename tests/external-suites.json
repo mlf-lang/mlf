@@ -804,6 +804,16 @@
     "prefix": "python-testing-backend-shard/",
     "exact": true
   },
+  "python-testing-backend-suite-cache": {
+    "command": [
+      "python3",
+      "-B",
+      "tools/testing/test_backend_suite_cache.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-testing-backend-suite-cache/",
+    "exact": true
+  },
   "python-testing-driver-cache": {
     "command": [
       "python3",
