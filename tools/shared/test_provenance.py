@@ -30,8 +30,10 @@ def load(name):
 
 build, direct = load('build'), load('test_direct')
 builtin_controls = load('test_builtin_prelude_verification')
+transfer_controls = load('test_shared_transfer_auth')
 # Keep these finite failure controls on the existing release metadata gate.
 BuiltinPreludeVerification = builtin_controls.BuiltinPreludeVerification
+SharedTransferAuthTests = transfer_controls.SharedTransferAuthTests
 
 
 class FrontendExecutionBudget(unittest.TestCase):

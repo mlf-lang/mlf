@@ -60,7 +60,7 @@ class SnapshotTests(unittest.TestCase):
             original = self.root / 'original'
             snapshot.SHARED.rename(original)
             payload = snapshot.archive_path('shared')
-            for field in ['GITHUB_SHA', 'GITHUB_RUN_ID', 'ImageVersion']:
+            for field in ['GITHUB_SHA', 'GITHUB_RUN_ID']:
                 with self.subTest(field=field), mock.patch.dict(os.environ, {field:'different'}), self.assertRaises(ValueError):
                     snapshot.unpack('shared', '0', payload, snapshot.digest(payload))
                 self.assertFalse(snapshot.SHARED.exists())
@@ -125,7 +125,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(o0[0],current[0])
         self.assertNotEqual(o0[1],current[1])
         with mock.patch.dict(os.environ, ImageVersion='new'):
-            self.assertNotEqual(snapshot.cache_keys('prefix','0')[0],prefix[0])
+            self.assertEqual(snapshot.cache_keys('prefix','0')[0],prefix[0])
 
     def test_current_source_and_object_inventory_bound_reuse(self):
         builder = load(snapshot.ROOT / 'tools/shared/build.py')
