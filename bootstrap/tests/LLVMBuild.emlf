@@ -6,7 +6,11 @@ import qualified Bootstrap.Map as M
 import qualified Bootstrap.Set as S
 
 initial : B.Output
-initial = B.Output 0 [] "entry" [] [] M.empty M.empty S.empty M.empty S.empty S.empty S.empty M.empty true M.empty M.empty M.empty M.empty M.empty S.empty M.empty M.empty M.empty
+initial =
+  B.Output 0 (B.emptyInstructions "") "entry" [] []
+    (B.ConstructorLayout M.empty M.empty) (B.FunctionScope M.empty M.empty Nothing)
+    S.empty M.empty S.empty S.empty S.empty M.empty true
+    M.empty M.empty M.empty M.empty M.empty S.empty M.empty M.empty M.empty
 
 -- Keep only each next Output: discarded names must not be needed to force its
 -- numeric counter. The former lazy update overflows the ordinary native stack.

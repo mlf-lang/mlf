@@ -9,7 +9,11 @@ import qualified Bootstrap.LLVM.Codegen as C
 import qualified Bootstrap.LLVM.Optimize as O
 
 initial : B.Output
-initial = B.Output 0 [] "entry" [] [] M.empty M.empty S.empty M.empty S.empty S.empty S.empty M.empty true M.empty M.empty M.empty M.empty M.empty S.empty M.empty M.empty M.empty
+initial =
+  B.Output 0 (B.emptyInstructions "") "entry" [] []
+    (B.ConstructorLayout M.empty M.empty) (B.FunctionScope M.empty M.empty Nothing)
+    S.empty M.empty S.empty S.empty S.empty M.empty true
+    M.empty M.empty M.empty M.empty M.empty S.empty M.empty M.empty M.empty
 
 contains : String -> String -> Bool
 contains needle text = L.any (\index -> eqString needle (stringSlice text index (stringLength needle)))
