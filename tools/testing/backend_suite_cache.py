@@ -17,7 +17,7 @@ from driver_cache import canonical, digest, regular, require, sha
 FORMAT = 'mlf-backend-suite-cache-v1'  # Existing archives and the Actions cache family.
 CLOSURE_FORMAT = 'mlf-backend-suite-cache-v2'
 RUN_FIELDS = ('GITHUB_REPOSITORY', 'GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT',
-              'RUNNER_OS', 'RUNNER_ARCH', 'ImageVersion')
+              'RUNNER_OS', 'RUNNER_ARCH')
 
 
 def context(producer_attempt=None):
