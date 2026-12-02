@@ -1,4 +1,16 @@
 {
+  "native-iteration": {
+    "kind": "events",
+    "command": ["python3", "-B", "tools/performance/native-stack/iteration.py"],
+    "ids": ["native-iteration/mapm_", "native-iteration/discard", "native-iteration/early",
+            "native-iteration/unused", "native-iteration/demand", "native-iteration/either",
+            "native-iteration/st", "native-iteration/io", "native-iteration/st-bind",
+            "native-iteration/io-bind", "native-iteration/order", "native-iteration/fold",
+            "native-iteration/non-tail", "native-iteration/mutual", "native-iteration/custom",
+            "native-iteration/escape", "native-iteration/poly", "native-iteration/gc",
+            "native-iteration/dynamic", "native-iteration/poison-tail", "native-iteration/discard-order"],
+    "exact": true
+  },
   "ordinary-worker-tail": {
     "kind": "receipt",
     "command": ["python3", "-B", "tools/shared/test_ordinary_tail.py"],

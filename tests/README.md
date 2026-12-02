@@ -709,3 +709,9 @@ Use the [CI profiles](../docs/ci.md) for routine GHC O0 semantics and focused
 O2 controls. Native self-host, platform and release claims require their own
 execution receipts. Use the [native qualification and SDK commands](../docs/releases.md#replaying-native-qualification-and-sdk-smoke)
 for a release comparison and the [contributor checks](../CONTRIBUTING.md) for local validation.
+
+The `native-iteration` adapter checks ordinary higher-order folds, concrete
+and custom monads, demand, effect order, and retained values across collections
+at the requested native optimization level. The Linux stack probe, Windows
+commands and historical ClassDemand fixture are documented in the
+[native stack controls](../tools/performance/native-stack/README.md).
