@@ -287,7 +287,10 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(other[0], family)
             self.assertNotEqual(other[1], source)
         with mock.patch.dict(os.environ, ImageVersion='changed'):
-            self.assertNotEqual(snapshot.cache_family('suite','0'), family)
+            self.assertEqual(snapshot.cache_keys('suite','0'), (family, source, key))
+        without_image = {name: value for name, value in os.environ.items() if name != 'ImageVersion'}
+        with mock.patch.dict(os.environ, without_image, clear=True):
+            self.assertEqual(snapshot.cache_keys('suite','0'), (family, source, key))
         helper = tools / 'mlf-build-runner'
         helper.write_text('different')
         self.assertNotEqual(snapshot.cache_family('suite','0'), family)
