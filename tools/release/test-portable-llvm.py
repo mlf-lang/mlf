@@ -18,6 +18,8 @@ PORTABLE_TOOL = ROOT / 'tools/release/portable-llvm.py'
 LINUX_SCRIPT = ROOT / 'tools/release/bootstrap-linux.sh'
 WINDOWS_COMMON = ROOT / 'tools/release/windows-common.ps1'
 WINDOWS_BOOTSTRAP = ROOT / 'tools/release/bootstrap-windows-release.ps1'
+WINDOWS_MANAGER = ROOT / 'tools/release/bootstrap-manager.ps1'
+WINDOWS_QUALIFY = ROOT / 'tools/release/qualify-windows.ps1'
 
 
 def write(path, value, executable=False):
@@ -496,6 +498,27 @@ class PortableLlvmTests(unittest.TestCase):
         self.assertNotEqual(bad_res2.returncode, 0)
         self.assertFalse(clang_log.exists(), 'clang must not run on unverified seed')
 
+    def test_windows_shared_source_lf_and_manager_contract(self):
+        hs_attr = subprocess.check_output(
+            ['git', '-C', str(ROOT), 'check-attr', 'text', 'eol', '--', 'package/MLF/Entry/Mlfpkg.hs'],
+            text=True,
+        )
+        self.assertIn('text: set', hs_attr)
+        self.assertIn('eol: lf', hs_attr)
+        bench_attr = subprocess.check_output(
+            ['git', '-C', str(ROOT), 'check-attr', 'text', '--', 'benchmarks/regex-redux/haskell/main.hs'],
+            text=True,
+        )
+        self.assertIn('text: unset', bench_attr)
+        script = WINDOWS_MANAGER.read_text(encoding='utf-8')
+        self.assertNotIn('mlf-bootstrap-manager', script)
+        self.assertIn('"$root/mlf-package.json"', script)
+        self.assertIn("'--locked'", script)
+        self.assertIn("'21600'", script)
+        self.assertIn('MLF/shared-haskell-v1 native-MLF', script)
+        qualify_script = WINDOWS_QUALIFY.read_text(encoding='utf-8')
+        self.assertIn("'--timeout','21600','--locked','build','--target','compiler-tests'", qualify_script)
+
     @unittest.skipUnless(shutil.which('pwsh'), 'pwsh not installed on this host')
     def test_windows_verifier_and_ps1_syntax(self):
         libs = self.make_build(with_libraries=True)
@@ -503,10 +526,10 @@ class PortableLlvmTests(unittest.TestCase):
         good_seed = self.work / '.mlf-build/portable-llvm'
         foundation_rel = f"libraries/{libs['foundation']['id']}.ll"
 
-        # 1. Syntax-check both PowerShell scripts with PowerShell AST parser.
+        # 1. Syntax-check all Windows bootstrap and qualification PowerShell scripts with PowerShell AST parser.
         parse_cmd = (
             "$ErrorActionPreference = 'Stop'; "
-            "foreach ($p in @($env:PS_FILE_1, $env:PS_FILE_2)) { "
+            "foreach ($p in @($env:PS_FILE_1, $env:PS_FILE_2, $env:PS_FILE_3, $env:PS_FILE_4)) { "
             "  $tokens = $null; $errors = $null; "
             "  $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errors); "
             "  if ($errors.Count -gt 0) { throw ($errors | Out-String) } "
@@ -514,10 +537,31 @@ class PortableLlvmTests(unittest.TestCase):
         )
         res = subprocess.run(
             ['pwsh', '-NoProfile', '-Command', parse_cmd],
-            env={**os.environ, 'PS_FILE_1': str(WINDOWS_COMMON), 'PS_FILE_2': str(WINDOWS_BOOTSTRAP)},
+            env={**os.environ, 'PS_FILE_1': str(WINDOWS_COMMON), 'PS_FILE_2': str(WINDOWS_BOOTSTRAP),
+                 'PS_FILE_3': str(WINDOWS_MANAGER), 'PS_FILE_4': str(WINDOWS_QUALIFY)},
             text=True, capture_output=True, timeout=30,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Verify Invoke-ReleaseCommand prints the last 60 lines of log on failure.
+        fail_log = self.base / 'fail-tail.log'
+        tail_cmd = (
+            "$ErrorActionPreference = 'Stop'; "
+            ". $env:PS_COMMON; "
+            "Invoke-ReleaseCommand $env:PY_EXE @('-c', 'import sys; [print(f\"line-{i}\") for i in range(1, 81)]; sys.exit(7)') $env:FAIL_LOG $env:WORK_DIR"
+        )
+        tail_res = subprocess.run(
+            ['pwsh', '-NoProfile', '-Command', tail_cmd],
+            env={**os.environ, 'PS_COMMON': str(WINDOWS_COMMON), 'PY_EXE': sys.executable,
+                 'FAIL_LOG': str(fail_log), 'WORK_DIR': str(self.base)},
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(tail_res.returncode, 0)
+        self.assertIn('last 60 of 80 lines', tail_res.stderr)
+        self.assertIn('line-21', tail_res.stderr)
+        self.assertIn('line-80', tail_res.stderr)
+        self.assertNotIn('line-20\n', tail_res.stderr)
+        self.assertEqual(len(fail_log.read_text().splitlines()), 80)
 
         def run_ps_verify(seed_dir, expect_error=False):
             cmd = (
