@@ -115,10 +115,49 @@ class CheckpointTests(unittest.TestCase):
                 self.repo, '01', '09')
         events(self.build / 'bridge.events.jsonl', case_events(CASES[:2]))
 
-    def root(self):
+    def add_native_library(self, name, dep_id=None):
+        build = self.build
+        dep = dep_id or f'pkg/{name}@0.3.0:library'
+        lib_id = hashlib.sha256(('symbol:' + dep).encode()).hexdigest()
+        lib_key = hashlib.sha256(('cache:' + dep).encode()).hexdigest()
+        lib_dir = build / 'cache' / lib_key
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        ir = ('; Generated from checked xMLF using the boxed crate object ABI.\n'
+              'source_filename = "emlf-native-crate"\n'
+              f'define ptr @mlf_crate_{lib_id}_get(i64 %index) {{\nentry:\n  ret ptr null\n}}\n')
+        write(lib_dir / 'library.ll', ir)
+        write(lib_dir / 'unit.o', 'fixture native object ' + name)
+        save(lib_dir / 'contract.json', {
+            'format': 'MLF-NATIVE-CRATE-1', 'export_abi': 'boxed-crate-v1',
+            'runtime_abi': 'mlf_require_runtime_v7_abi', 'crate_id': dep,
+            'identity': lib_id, 'status': 'eligible',
+            'exports': [], 'imports': [], 'constructor_tags': []})
+        contract_sha = identify(lib_dir / 'contract.json')['sha256']
+        obj_sha = identify(lib_dir / 'unit.o')['sha256']
+        save(lib_dir / 'native.json', {
+            'format': 'MLF-NATIVE-ARTIFACT-1', 'status': 'eligible',
+            'crate_id': dep, 'identity': lib_id,
+            'contract_sha256': contract_sha, 'sha256': obj_sha})
+        files = {p.name: identify(p)['sha256'] for p in lib_dir.iterdir()}
+        save(lib_dir / 'artifact.json', {'key': lib_key, 'files': files})
+        return {
+            'key': lib_key,
+            'dir': lib_dir,
+            'row': {'dependency': dep, 'identity': lib_id, 'path': str(lib_dir / 'unit.o'),
+                    'sha256': obj_sha, 'contract_sha256': contract_sha},
+        }
+
+    def root(self, with_libraries=True):
         build = self.build
         write(build / 'bin/mlf-build-runner', 'fixture helper', executable=True)
         dependency = write(build / 'cache/.queries/builtin-prelude/hash/unit.mlfci', 'fixture prelude')
+        libs = {}
+        builds = []
+        if with_libraries:
+            libs['shared'] = self.add_native_library('mlf-foundation')
+            libs['emlf_only'] = self.add_native_library('mlf-llvm')
+            for lib in libs.values():
+                builds.append({'kind': 'native crate library', 'key': lib['key']})
         publications = []
         for tool in ('emlf', 'mlfpkg'):
             key = hashlib.sha256(tool.encode()).hexdigest()
@@ -126,17 +165,27 @@ class CheckpointTests(unittest.TestCase):
             program = write(build / 'bin' / tool, 'fixture ' + tool, executable=True)
             target.mkdir(parents=True)
             shutil.copy2(program, target / 'program')
-            for member in ('unit.mlfci', 'unit.mlfco', 'program.ll'):
+            for member in ('unit.mlfci', 'unit.mlfco'):
                 write(target / member, tool + ' ' + member)
+            write(target / 'program.ll',
+                  '; Generated from checked xMLF using the boxed crate object ABI.\n'
+                  'source_filename = "emlf-native-crate"\n'
+                  f'; fixture {tool}\n')
+            tool_objects = []
+            if with_libraries:
+                tool_objects.append(libs['shared']['row'])
+                if tool == 'emlf':
+                    tool_objects.append(libs['emlf_only']['row'])
+            save(target / 'native-dependencies.json', {'dependency_modes': [], 'objects': tool_objects})
             save(target / 'dependency-files.json', {str(dependency): identify(dependency)['sha256']})
             files = {p.name: identify(p)['sha256'] for p in target.iterdir()}
             save(target / 'artifact.json', {'key': key, 'files': files})
             publications.append({'name': tool, 'key': key, 'artifact': str(target),
                                  'binary': str(target / 'program'), 'files': files})
+            builds.append({'kind': 'executable mlf-compiler:' + tool, 'key': key})
         save(build / 'build-report.json', {
             'complete': True, 'implementation': 'MLF', 'cache_directory': str(build / 'cache'),
-            'pending-publications': publications,
-            'builds': [{'kind': 'executable mlf-compiler:' + p['name'], 'key': p['key']} for p in publications]})
+            'pending-publications': publications, 'builds': builds})
         kinds = ('manager-bootstrap', 'package-manager', 'native-helper', 'mlf', 'clang')
         rows = [measure(build, k, [k], self.repo, '00', '04') for k in kinds]
         save(build / 'timing/context.json', {'commit': self.head, 'gc_environment': {'GC_FREE_SPACE_DIVISOR': '1'},
@@ -152,24 +201,49 @@ class CheckpointTests(unittest.TestCase):
             'results': case_events(CASES)[1::2], 'expected_ids': CASES, 'started_ids': CASES,
             'events': str(stream), 'events_sha256': identify(stream)['sha256'],
             'adapter_sha256': hashlib.sha256(json.dumps(self.spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()})
-        return dependency
+        return dependency, libs
 
     def test_root_round_trip_to_original_path(self):
-        dependency = self.root()
+        dependency, libs = self.root()
+        expected_ir = {name: (lib['dir'] / 'library.ll').read_bytes() for name, lib in libs.items()}
         self.checkpoint('pack', 'root')
+        with tarfile.open(self.transfer / 'state.tar.gz', 'r:gz') as bundle:
+            names = bundle.getnames()
+            for lib in libs.values():
+                self.assertIn(f"cache/{lib['key']}/library.ll", names)
+                self.assertIn(f"cache/{lib['key']}/contract.json", names)
+                self.assertIn(f"cache/{lib['key']}/native.json", names)
+                self.assertIn(f"cache/{lib['key']}/artifact.json", names)
+                self.assertNotIn(f"cache/{lib['key']}/unit.o", names)
         self.checkpoint('restore', 'root', self.destination, error=True)
         shutil.rmtree(self.build)
         self.checkpoint('restore', 'root', GITHUB_RUN_ATTEMPT='3', MLF_BOOTSTRAP_PRODUCER_ATTEMPT='2')
         self.assertEqual(dependency.read_text(), 'fixture prelude')
         self.assertEqual((self.build / 'checkpoint-evidence/root-framework.json').read_bytes(), self.framework.read_bytes())
+        for name, lib in libs.items():
+            self.assertEqual((lib['dir'] / 'library.ll').read_bytes(), expected_ir[name])
+            self.assertFalse((lib['dir'] / 'unit.o').exists())
         for name in ('emlf', 'mlfpkg', 'mlf-build-runner'):
             self.assertTrue(os.access(self.build / 'bin' / name, os.X_OK))
 
+    def test_root_round_trip_without_native_libraries(self):
+        dependency, libs = self.root(with_libraries=False)
+        self.assertEqual(libs, {})
+        self.checkpoint('pack', 'root')
+        shutil.rmtree(self.build)
+        self.checkpoint('restore', 'root', GITHUB_RUN_ATTEMPT='3', MLF_BOOTSTRAP_PRODUCER_ATTEMPT='2')
+        self.assertEqual(dependency.read_text(), 'fixture prelude')
+
     def test_root_requires_checked_publication_bytes_and_complete_receipts(self):
-        dependency = self.root()
+        dependency, libs = self.root()
+        shared_dir = libs['shared']['dir']
         for path, wrong, message in (
                 (dependency, 'changed checked prelude', 'root content mismatch'),
                 (self.build / 'bin/mlfpkg', 'other binary', 'root content mismatch'),
+                (shared_dir / 'library.ll', 'tampered library IR\n', 'root content mismatch'),
+                (shared_dir / 'unit.o', 'tampered mach-o object', 'root content mismatch'),
+                (shared_dir / 'contract.json', '{"status":"unsupported"}\n', 'contract mismatch'),
+                (shared_dir / 'native.json', '{"status":"unsupported"}\n', 'receipt mismatch'),
                 (self.build / 'timing/commands/mlf.fixture/time.txt', ' 1025 maximum resident set size', 'raw RSS'),
                 (self.framework, self.framework.read_text().replace('"pass"', '"fail"'), 'framework evidence'),
                 (self.framework, self.framework.read_text().replace('.mlf-build/bootstrap-stage1', 'elsewhere'), 'another build')):
@@ -179,6 +253,68 @@ class CheckpointTests(unittest.TestCase):
                 self.assertIn(message, self.checkpoint('pack', 'root', error=True).stderr)
                 self.assertFalse(self.transfer.exists())
                 path.write_bytes(good)
+
+    def test_root_rejects_library_symlink_traversal_and_unreported_library(self):
+        _, libs = self.root()
+        shared_dir = libs['shared']['dir']
+        # Symlinked library.ll rejected during pack
+        lib_ll = shared_dir / 'library.ll'
+        real_bytes = lib_ll.read_bytes()
+        external = write(self.base / 'outside.ll', real_bytes.decode())
+        lib_ll.unlink()
+        lib_ll.symlink_to(external)
+        self.assertIn('missing or empty native library LLVM', self.checkpoint('pack', 'root', error=True).stderr)
+        lib_ll.unlink()
+        lib_ll.write_bytes(real_bytes)
+
+        # Native library absent from build-report.json builds rejected
+        report_path = self.build / 'build-report.json'
+        good_report = report_path.read_bytes()
+        report = json.loads(good_report)
+        report['builds'] = [r for r in report['builds'] if r['key'] != libs['shared']['key']]
+        save(report_path, report)
+        self.assertIn('missing from build report', self.checkpoint('pack', 'root', error=True).stderr)
+        report_path.write_bytes(good_report)
+
+        # Path traversal in native-dependencies.json rejected
+        emlf_key = hashlib.sha256(b'emlf').hexdigest()
+        target = self.build / 'cache' / emlf_key
+        nd_path = target / 'native-dependencies.json'
+        nd = json.loads(nd_path.read_text())
+        nd['objects'][0]['path'] = str(self.build / 'cache' / libs['shared']['key'] / '..' / libs['shared']['key'] / 'unit.o')
+        save(nd_path, nd)
+        artifact = json.loads((target / 'artifact.json').read_text())
+        artifact['files']['native-dependencies.json'] = identify(nd_path)['sha256']
+        save(target / 'artifact.json', artifact)
+        report = json.loads(report_path.read_text())
+        for pub in report['pending-publications']:
+            if pub['name'] == 'emlf':
+                pub['files'] = artifact['files']
+        save(report_path, report)
+        self.assertIn('outside cache', self.checkpoint('pack', 'root', error=True).stderr)
+
+    def test_root_restore_rejects_tampered_library_even_with_updated_manifest(self):
+        _, libs = self.root()
+        self.checkpoint('pack', 'root')
+        archive = self.transfer / 'state.tar.gz'
+        original = archive.read_bytes()
+        manifest = self.transfer / 'manifest.json'
+        header = json.loads(manifest.read_text())
+        member_name = f"cache/{libs['shared']['key']}/library.ll"
+        with tarfile.open(fileobj=io.BytesIO(original), mode='r:gz') as before, tarfile.open(archive, 'w:gz') as after:
+            for entry in before:
+                if entry.name == member_name:
+                    tampered = b'; tampered inside archive\n'
+                    info = tarfile.TarInfo(entry.name)
+                    info.size = len(tampered)
+                    info.mode = 0o644
+                    after.addfile(info, io.BytesIO(tampered))
+                else:
+                    after.addfile(entry, before.extractfile(entry) if entry.isfile() else None)
+        save(manifest, dict(header, archive_sha256=identify(archive)['sha256']))
+        shutil.rmtree(self.build)
+        self.assertIn('root content mismatch', self.checkpoint('restore', 'root', error=True).stderr)
+        self.assertFalse(self.build.exists())
 
     def test_manager_round_trip(self):
         self.bridge()
