@@ -373,6 +373,7 @@ module Bootstrap.LLVM.Codegen where {
       else callbackFreshWith evaluate private captured argument body
     };
     (,,) True Nothing _ -> callbackFreshWith evaluateSuspension private captured argument body;
+    (,,) False (Just _) _ -> callbackFreshWith continuationClosure private captured argument body;
     _ -> callbackFreshWith evaluate private captured argument body
   };
   closureChainPolicy :: String;
@@ -823,7 +824,7 @@ module Bootstrap.LLVM.Codegen where {
 
   emitWorkerAt :: String -> XName -> A.WorkerFunction -> Build String;
   emitWorkerAt = emitWorkerEntry Nothing;
-  emitWorkerEntry :: Maybe XName -> String -> XName -> A.WorkerFunction -> Build String;
+  emitWorkerEntry :: Maybe WorkerResume -> String -> XName -> A.WorkerFunction -> Build String;
   emitWorkerEntry deferred symbol name f =
     do {
       let {
@@ -1022,6 +1023,75 @@ module Bootstrap.LLVM.Codegen where {
       then Just f else Nothing;
     Nothing -> Nothing
   };
+  data WorkerResume = ReturnParameter XName | ReturnApplication;
+  -- The function and argument stay rooted in an ordinary lazy application.
+  -- Its consumer already owns the iterative force loop and the update chain.
+  returnApplication scope function argument = do {
+    f <- thunk scope function;
+    a <- thunk scope argument;
+    call "@mlf_application" (args2 (pointer f) (pointer a))
+  };
+  dynamicResult state expression = case O.applications expression of {
+    (,) (XEVar name) args -> L.not (L.null args) && (case M.lookup O.compareName name (functions state) of {
+      Nothing -> True;
+      Just f -> L.length args > L.length (A.parameters f)
+    });
+    _ -> False
+  };
+  continuationClosure scope expression = do {
+    state <- get;
+    let { selectable branch = case branch of {
+      XEVar _ -> True; XEApp _ _ -> dynamicResult state branch; _ -> False
+    } };
+    let { branch local body = case body of {
+      XEVar n -> do { binding <- lookupName local n; bindingOperand binding };
+      XEApp f a -> if dynamicResult state body then returnApplication local f a else evaluate local body;
+      _ -> evaluate local body
+    } };
+    case expression of {
+      XECase subject alts -> if L.any (\(XErasedAlternative _ body) -> selectable body) alts
+        then evaluateCase branch scope subject alts else evaluate scope expression;
+      XEApp f a -> case O.applications a of {
+        (,) (XEVar next) args -> case boxedTailTarget state next args of {
+          Just target -> if dynamicResult state expression then do {
+            resumes <- applicationResume state next target;
+            if resumes then returnApplication scope f a else evaluate scope expression
+          } else evaluate scope expression;
+          Nothing -> evaluate scope expression
+        };
+        _ -> evaluate scope expression
+      };
+      _ -> evaluate scope expression
+    }
+  };
+  -- A worker can pass a recursive call under a higher-order tail continuation.
+  -- Entering that call from a memoizing thunk can return the next application
+  -- to its existing evaluator. Ordinary boxed worker callers still receive WHNF.
+  hasRecursiveContinuation state self expression = let {
+    look = hasRecursiveContinuation state self
+  } in case expression of {
+    XELet n rhs body -> case body of {
+      XEVar v -> if O.eqName n v then look rhs else False; _ -> look body
+    };
+    XELetRec _ body -> look body;
+    XECase _ alts -> L.any (\(XErasedAlternative _ branch) -> look branch) alts;
+    _ -> case O.applications expression of {
+      (,) (XEPrimitive PIfThenElse) [_,yes,no] -> look yes || look no;
+      (,) (XEPrimitive PSeq) [_,next] -> look next;
+      _ -> dynamicResult state expression && O.occurrences 1 self expression > 0
+    }
+  };
+  applicationResume state name f = let {
+    symbol = canonicalWorkerSymbol state name;
+    yes = symbol ++ ".application.resume";
+    no = symbol ++ ".no.application.resume"
+  } in if S.member compareString yes (workers state) then cgPure True
+    else if S.member compareString no (workers state) then cgPure False
+    else if hasRecursiveContinuation state name (A.functionBody f) then cgPure True
+    else do {
+      modify (\s -> withWorkers (S.insert compareString no (workers s)) s);
+      cgPure False
+    };
   -- Ordinary boxed workers also need a real tail transfer at O0. Values and
   -- capture environments are heap objects; CGSlot operands load their values,
   -- never addresses in the caller's frame. An extra-arity transfer also
@@ -1048,10 +1118,11 @@ module Bootstrap.LLVM.Codegen where {
     finish = finishTransfer deferred arity Nothing
   } in case expression of {
     XEVar name -> case deferred of {
-      Just ((,,) _ parameter _) -> if O.eqName name parameter then do {
+      Just ((,,) _ (ReturnParameter parameter) _) -> if O.eqName name parameter then do {
         value <- thunk scope expression;
         emit ("  ret ptr " ++ value)
       } else finishOrdinaryValue scope expression;
+      Just ((,,) _ ReturnApplication _) -> do { value <- thunk scope expression; emit ("  ret ptr " ++ value) };
       Nothing -> finishOrdinaryValue scope expression
     };
     XELet n rhs body -> do {
@@ -1130,7 +1201,16 @@ module Bootstrap.LLVM.Codegen where {
             value <- mustTailPointer symbol (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))));
             emit ("  ret ptr " ++ value)
           };
-          Nothing -> finishOrdinaryValue scope expression
+          Nothing -> case deferred of {
+            Just ((,,) _ ReturnApplication _) -> case expression of {
+              XEApp f a -> if dynamicResult state expression then do {
+                value <- returnApplication scope f a;
+                emit ("  ret ptr " ++ value)
+              } else finishOrdinaryValue scope expression;
+              _ -> finishOrdinaryValue scope expression
+            };
+            _ -> finishOrdinaryValue scope expression
+          }
         }
       };
       _ -> finishOrdinaryValue scope expression
@@ -1527,13 +1607,18 @@ module Bootstrap.LLVM.Codegen where {
     (,) (XEVar name) args -> do {
       state <- get;
       case boxedTailTarget state name args of {
-        Just f -> case deferredResultParameter name f of {
-          Just parameter -> do {
-            entry <- emitWorkerEntry (Just parameter) (canonicalWorkerSymbol state name ++ ".resume") name f;
+        Just f -> let {
+          enter mode suffix = do {
+            entry <- emitWorkerEntry (Just mode) (canonicalWorkerSymbol state name ++ suffix) name f;
             prepared <- workerArguments scope f args;
             call entry (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))))
-          };
-          Nothing -> evaluate scope expression
+          }
+        } in case deferredResultParameter name f of {
+          Just parameter -> enter (ReturnParameter parameter) ".resume";
+          Nothing -> do {
+            yields <- applicationResume state name f;
+            if yields then enter ReturnApplication ".application.resume" else evaluate scope expression
+          }
         };
         Nothing -> evaluate scope expression
       }

@@ -1,0 +1,20 @@
+data Outcome a = Failed Int | Ready a
+
+bindFirst action k = case action of { Failed code -> Failed code; Ready value -> k value }
+bindAgain action k = case action of { Ready value -> k value; Failed code -> Failed code }
+thenFirst action next = case action of { Failed code -> Failed code; Ready ignored -> next }
+thenAgain action next = case action of { Ready ignored -> next; Failed code -> Failed code }
+
+scan bind next n stop =
+  if eqInt n 0 then Ready 701
+  else bind (if eqInt n stop then Failed n else Ready (subInt n 1))
+       (\following -> next (Ready (panic "unused field")) (scan bind next following stop))
+
+result mode count stop =
+  let bind = if eqString mode "first" then bindFirst else bindAgain in
+  let next = if eqString mode "first" then thenFirst else thenAgain in
+  case scan bind next count stop of { Failed code -> subInt 0 code; Ready value -> value }
+
+main = ioBind (getArg 0) (\mode ->
+       ioBind (getArg 1) (\count ->
+       ioBind (getArg 2) (\stop -> printInt (result mode (readInt count) (readInt stop)))))

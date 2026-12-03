@@ -515,6 +515,10 @@ demandedApplicationChecks = do
   double <- ir (bind (apply unknown (var 1)))
   suspended <- ir (bind boxed)
   literal <- ir (T.XEInt 42)
+  branch <- ir (bind (T.XECase (var 0)
+    [T.XErasedAlternative (T.XConstructorPattern "Box" [T.Just (name 2)]) (apply (var 1) (var 2))]))
+  check "a selected callback can return its next application to the forcing loop" True
+    (isInfixOf allocated branch && not (isInfixOf demanded branch))
   check "a demanded unknown call uses the closure entry" True (isInfixOf demanded single)
   check "each demanded operand in a curried spine is applied" 2
     (length (filter (isInfixOf demanded) (lines double)))
