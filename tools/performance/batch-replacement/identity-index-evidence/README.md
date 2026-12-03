@@ -35,17 +35,57 @@ Each measured invocation is `emlf build --emit llvm --interface FILE`. The drive
 ## Reproduce the cold native package build
 
 ```sh
+set -e
 PYTHONPATH="$PWD/base/tools/performance/full-compiler" python3 -B drivers/freeze_split.py --source base --output split-input
 sha256sum split-input/workload.json
 build-a/bin/mlfpkg --manifest "$PWD/split-input/mlf-package.json" lock
 cc -std=c11 -O2 -Wall -Wextra -Werror base/runtime/mlf_build_runner.c -o mlf-build-runner
 ulimit -s unlimited
-taskset -c 2 python3 -B drivers/split_candidate.py --candidate meter-f --output results/reviewed-split --order ABBA
-taskset -c 2 python3 -B drivers/split_candidate.py --candidate meter-f --output results/opposite-split --order BAAB
-python3 -B drivers/summarize_cold.py results/reviewed-split/receipt.json results/opposite-split/receipt.json
+mkdir -p results
+
+run_cold_block() (
+  set -eu
+  order=$1
+  block=$2
+  mkdir "$block"
+  taskset -c 15 python3 -B drivers/quiet_lane.py > "$block/preflight.log"
+  taskset -c 15 python3 -B drivers/cpu_observe.py "$block/host.jsonl" \
+    --seconds 21600 --until "$block/finished" &
+  observer=$!
+  trap 'touch "$block/finished"' 0
+  taskset -c 2 python3 -B drivers/split_candidate.py \
+    --candidate meter-f --order "$order" --output "$block"
+  touch "$block/finished"
+  wait "$observer"
+  trap - 0
+)
+
+run_cold_block ABBA results/reviewed-split
+# The recorded run placed the registered callback-chain benchmark here.
+run_cold_block BAAB results/opposite-split
 ```
 
 The manifest hash is `8b982426af3dcc4b2e7c36802b331e548ea1298e9c71d82c6323b4d3e70c5638`. Each leg uses `mlfpkg --jobs 1 --locked build --crate-layout multi --schedule split --link-mode native --target emlf` with its own empty build and cache directories. The hosted compilers read identical MLF sources and use the same package manager, runner, Clang, C runtime and lock. Each of the eight legs recorded 24 outer target cache misses and inferred all 7,019 groups afresh. The ten crates also reused 49 dependency-object validations within each build. The driver checks the one-job schedule, native compiler digest, implementation identity, inferred type and runtime output.
+
+Archive the per-leg outputs from each block before generating its tables. POSIX tar preserves subsecond package-report modification times for aligning host samples to each leg. Run the following from the experiment directory with GNU tar.
+
+```sh
+set -e
+for block in results/reviewed-split results/opposite-split
+do
+  (
+    cd "$block"
+    tar --format=posix -czf raw.tar.gz \
+      [0-3][AB]/alloc/*.rts [0-3][AB]/build/build-report.json [0-3][AB]/build.log
+  )
+  python3 -B drivers/split_phases.py "$block/raw.tar.gz" \
+    --receipt "$block/receipt.json" --tasks "$block/tasks.csv" > "$block/phases.csv"
+  python3 -B drivers/lane_summary.py "$block/host.jsonl" \
+    --cold-receipt "$block/receipt.json" > "$block/lane.json"
+done
+python3 -B drivers/summarize_cold.py results/reviewed-split/receipt.json \
+  results/opposite-split/receipt.json > results/cold-combined.json
+```
 
 ## Read the measurements
 
@@ -53,7 +93,7 @@ Each adjacent pair contains one baseline and one candidate. In the raw receipts 
 
 Wall time covers process launch through exit. CPU is the sum of user and system time from `wait4`. Checked-emission RSS is the compiler's peak KiB. For the cold package build, the process-tree maximum of individual RSS comes from `wait4`. A second process-tree figure samples and sums the current RSS of descendants every 250 ms. Shared mappings can contribute to several processes and short peaks can fall between samples. Allocated bytes are from individual GHC RTS records. The cold total sums the hosted compiler processes. The wall and CPU measurements also include the manager, runner, Clang and native link.
 
-The original cohort recorded the CPU2 frequency, machine load, CPU18 user, nice and system ticks, and the observed affinity of local tools about every two seconds. `cpu_observe.py` accepts an output filename and a sentinel via `--until`. Run this observer on another core, start the timed group on CPU2, and create the sentinel at completion. `lane_summary.py` computes cumulative utilization from those ticks. With `--cold-receipt`, it includes sampling intervals inside each leg using the package report's write time as its approximate endpoint and the measured wall duration. `split_phases.py raw.tar.gz --receipt receipt.json --tasks tasks.csv` checks all 21 compiler invocations per leg against each original package report and writes their phase totals to standard output.
+The observer on CPU15 records CPU2 frequency, machine load, CPU18 user, nice and system ticks, and the affinity of local tools about every two seconds. Each cold block starts its own observer with a six-hour limit and signals it at completion. The recorded ABBA and BAAB builds took about 45 and 36 minutes. `lane_summary.py` selects the sampling intervals inside each leg using the package report's write time and measured wall duration. `split_phases.py` checks all 21 compiler invocations per leg against the package report before emitting the phase and task tables.
 
 ## Repository controls
 
