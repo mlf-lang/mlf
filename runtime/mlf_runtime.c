@@ -213,6 +213,11 @@ struct MlfValue {
     } as;
 };
 
+/* A demanded closure application in generated code uses this ABI. */
+_Static_assert(CLOSURE == 5, "compact closure tag ABI");
+_Static_assert(offsetof(MlfValue, as.closure.code) == 8, "compact closure code ABI");
+_Static_assert(offsetof(MlfValue, as.closure.env) == 16, "compact closure environment ABI");
+
 /* The compact code generator's guarded ASCII string path uses these fields.
  * It runs only after the operands have been evaluated at their original use. */
 _Static_assert(offsetof(MlfValue, as.string.length) == 8, "compact string length ABI");

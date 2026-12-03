@@ -115,7 +115,8 @@ module Bootstrap.LLVM.Codegen where {
         copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
+          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition,
+          if needs forcedApplicationSymbol then forcedApplicationDefinition else []]
       } in
         Right
           ((,) entry
@@ -1432,19 +1433,18 @@ module Bootstrap.LLVM.Codegen where {
   -- Build memoizing application cells only from operands whose handles can
   -- be obtained without forcing a user computation. Saturated workers and
   -- primitives keep their ordinary specialized entry points.
-  cellOperands scope expression = case O.applications expression of {
+  cellOperands scope finish expression = case O.applications expression of {
     (,) head args -> let {
       inert term = case term of {
         XEVar _ -> True; XEInt _ -> True; XEBool _ -> True; XEString _ -> True;
         XEPrimitive p -> P.primitiveArity p > 0; _ -> False
       };
-      next f arg = do { a <- thunk scope arg; call "@mlf_application" (args2 (pointer f) (pointer a)) };
       prepare available = let {
         suffix = L.takeWhile inert (L.reverse (L.drop (L.length args - available) args));
         taken = L.length suffix;
         prefix = L.foldl XEApp head (L.take (L.length args - taken) args)
       } in if taken == 0 then cgPure Nothing else do {
-        f <- thunk scope prefix; value <- L.foldM next f (L.reverse suffix); cgPure (Just value)
+        f <- thunk scope prefix; value <- finish f (L.reverse suffix); cgPure (Just value)
       };
       offer arity = let { n = L.length args } in
         if arity == n then cgPure Nothing else prepare (if n < arity then n else n - arity)
@@ -1458,7 +1458,11 @@ module Bootstrap.LLVM.Codegen where {
   };
   suspended :: Map XName CGBinding -> XErased -> Build String;
   suspended scope expression = do {
-    planned <- cellOperands scope expression;
+    let { next f arg = do {
+      a <- thunk scope arg;
+      call "@mlf_application" (args2 (pointer f) (pointer a))
+    } };
+    planned <- cellOperands scope (L.foldM next) expression;
     case planned of { Nothing -> suspendedGeneral scope expression; Just cell -> cgPure cell }
   };
   suspendedGeneral :: Map XName CGBinding -> XErased -> Build String;
@@ -2976,11 +2980,14 @@ module Bootstrap.LLVM.Codegen where {
       ((:) (number (P.primitiveCode p)) (L.map pointer values));
   genericApplication :: Map XName CGBinding -> XErased -> Build String;
   genericApplication scope expression = do {
-    planned <- cellOperands scope expression;
-    case planned of {
-      Just cell -> call "@mlf_force" (args1 (pointer cell));
-      Nothing -> genericOperands scope expression
-    }
+    -- Materialize all inert handles in source order before demanding the
+    -- function. Each intermediate application is used only by the next one.
+    let { demand f suffix = do {
+      arguments <- L.mapM (thunk scope) suffix;
+      L.foldM applyDemanded f arguments
+    } };
+    planned <- cellOperands scope demand expression;
+    case planned of { Just result -> cgPure result; Nothing -> genericOperands scope expression }
   };
   genericOperands scope expression =
     case expression of {
@@ -2988,13 +2995,43 @@ module Bootstrap.LLVM.Codegen where {
         do {
           function <- thunk scope f;
           argument <- thunk scope a;
-          app <- call "@mlf_application" (args2 (pointer function) (pointer argument));
-          -- Application cells take the runtime path even in the inline
-          -- force helper. Call it directly when this is known at emission.
-          call "@mlf_force" (args1 (pointer app))
+          applyDemanded function argument
         };
       _ -> failure "LLVM expected application"
     };
+  forcedApplicationSymbol :: String;
+  forcedApplicationSymbol = "@mlf.force.application";
+  applyDemanded function argument =
+    callPrivateHelper forcedApplicationSymbol (args2 (pointer function) (pointer argument));
+  -- A demanded application does not expose its update cell. Enter a ready
+  -- closure with its original lazy argument, then demand the returned value.
+  -- Primitive, constructor and invalid applications keep the runtime dispatch.
+  forcedApplicationDefinition :: [] String;
+  forcedApplicationDefinition =
+    ["define private ptr @mlf.force.application(ptr %function, ptr %argument) noinline {",
+     "entry:",
+     "  %ready = call ptr @mlf_force(ptr %function)",
+     "  %bits = ptrtoint ptr %ready to i64",
+     "  %kind = and i64 %bits, 7",
+     "  %heap = icmp eq i64 %kind, 0",
+     "  br i1 %heap, label %tagged, label %ordinary",
+     "tagged:",
+     "  %tag = load i32, ptr %ready, align 4",
+     "  %closure = icmp eq i32 %tag, 5",
+     "  br i1 %closure, label %enter, label %ordinary",
+     "enter:",
+     "  %code.slot = getelementptr i8, ptr %ready, i64 8",
+     "  %env.slot = getelementptr i8, ptr %ready, i64 16",
+     "  %code = load ptr, ptr %code.slot, align 8",
+     "  %env = load ptr, ptr %env.slot, align 8",
+     "  %returned = call ptr %code(ptr %env, ptr %argument)",
+     "  %result = tail call ptr @mlf_force(ptr %returned)",
+     "  ret ptr %result",
+     "ordinary:",
+     "  %cell = call ptr @mlf_application(ptr %ready, ptr %argument)",
+     "  %answer = tail call ptr @mlf_force(ptr %cell)",
+     "  ret ptr %answer",
+     "}"];
   -- Mirror the runtime's non-evaluating WHNF test for the compact layout.
   -- A single thunk can use its own update root directly. Mark it busy before
   -- calling, clear captures through its callback, then force and memoize its

@@ -500,8 +500,31 @@ factoryCacheChecks = do
   check "the uncached copy actually consumes identities" True (end > 7000 && IM.null cache)
 
 
+demandedApplicationChecks :: IO ()
+demandedApplicationChecks = do
+  let apply = T.XEApp
+      bind body = T.XEAbs (name 0) (T.XEAbs (name 1) body)
+      unknown = apply (var 0) (var 1)
+      boxed = apply (T.XEConstructor "Box") unknown
+      ir term = case Codegen.generate (M.fromList H.v_compareString [("Box",(17,1))]) term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      demanded = "call ptr @mlf.force.application("
+      allocated = "call ptr @mlf_application("
+  single <- ir (bind unknown)
+  double <- ir (bind (apply unknown (var 1)))
+  suspended <- ir (bind boxed)
+  literal <- ir (T.XEInt 42)
+  check "a demanded unknown call uses the closure entry" True (isInfixOf demanded single)
+  check "each demanded operand in a curried spine is applied" 2
+    (length (filter (isInfixOf demanded) (lines double)))
+  check "a suspended application still has its sharing cell" True (isInfixOf allocated suspended)
+  check "a lazy constructor does not enter its argument" False (isInfixOf demanded suspended)
+  check "a program without application omits the helper" False
+    (isInfixOf "define private ptr @mlf.force.application" literal)
+
 run :: IO ()
-run = factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = demandedApplicationChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

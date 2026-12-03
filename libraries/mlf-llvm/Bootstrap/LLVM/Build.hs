@@ -836,9 +836,11 @@ module Bootstrap.LLVM.Build where {
            literal <- stringConstant (showInt value);
            call "@mlf_integer" (args1 (pointer (L.fst literal)))
          };
-  -- Record private allocation helpers alongside the module's worker definitions.
+  -- Emit each referenced private helper once in this module.
   callCompactAllocation :: String -> [] String -> Build String;
-  callCompactAllocation symbol arguments = do {
+  callCompactAllocation = callPrivateHelper;
+  callPrivateHelper :: String -> [] String -> Build String;
+  callPrivateHelper symbol arguments = do {
     modify (\state -> let { known = workers state } in if S.member compareString symbol known
       then state else withWorkers (S.insert compareString symbol known) state);
     call symbol arguments
