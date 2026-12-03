@@ -391,6 +391,28 @@ fieldListChecks = do
       actualValue <- observe f (Fields.meetFieldRows rows)
       check "field-list demand and error order" expected actualValue
 
+checkedWitnessChecks :: IO ()
+checkedWitnessChecks = do
+  let application a b = T.XEApp (var a) (var b)
+      leaf = T.XEInt 0
+      alternative i = T.XErasedAlternative (T.XDefaultPattern (T.Just (name i)))
+      samples = [T.XEApp (application 1 2) (application 3 4),
+                 T.XEAbs (name 1) (T.XEApp (application 1 2) (var 3)),
+                 T.XELet (name 1) (application 1 2) (application 1 3),
+                 T.XELetRec [(name 1,application 2 3),(name 2,application 1 4)] (application 1 5),
+                 T.XECase (application 3 4) [alternative 3 (application 3 5),alternative 5 leaf],
+                 foldl T.XEApp (var 1) (replicate 80 leaf ++ [application 3 4]),
+                 foldr T.XEApp (application 3 4) (replicate 80 leaf)]
+  forM_ samples $ \term -> do
+    let tree = O.indexUses term
+    forM_ [O.useCounts tree, M.empty, M.fromList O.compareName [(name 2,1),(name 5,1)]] $ \outer -> do
+      let allWitnesses = O.negativeCallsIn outer tree
+          isOuter n = M.member O.compareName n outer
+      forM_ [0..6] $ \i ->
+        check "checked call witnesses agree with the complete scope-aware set"
+          (S.member O.compareName (name i) allWitnesses)
+          (O.negativeMemberWith True isOuter (name i) tree)
+
 freeNameChecks :: IO ()
 freeNameChecks = do
   let first = T.XEVar (T.XName 7 "first")
@@ -479,7 +501,7 @@ factoryCacheChecks = do
 
 
 run :: IO ()
-run = factoryCacheChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

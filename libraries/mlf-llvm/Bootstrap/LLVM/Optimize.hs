@@ -1656,10 +1656,15 @@ module Bootstrap.LLVM.Optimize where {
   -- counts to visit only paths where that particular name can survive.
   negativeMember :: Map XName Int -> XName -> UseTree -> Bool;
   negativeMember outer = negativeMemberUsing (\name -> M.member compareName name outer);
-  negativeMemberUsing outer target tree =
-    usesName target tree && (case useChildren tree of {
+  negativeMemberUsing outer target tree = negativeMemberWith False outer target tree;
+  -- A free name in a checked abstraction is free in its body. In an
+  -- application or an unshadowed let, a miss on one child proves that the
+  -- other contains it. Carry this fact down long spines without looking up
+  -- the same free name in every enclosing Patricia tree.
+  negativeMemberWith checked outer target tree = let {
+    walk present branch = (present || usesName target branch) && (case useChildren branch of {
       UseLeaf -> False;
-      UseAbs _ body -> negativeMemberUsing outer target body;
+      UseAbs _ body -> walk checked body;
       UseApp function argument -> let {
         headWitness = case useTerm argument of {
           XEVar name -> eqName name target || (case useTerm function of {
@@ -1668,15 +1673,20 @@ module Bootstrap.LLVM.Optimize where {
           });
           _ -> case useTerm function of { XEVar called -> eqName called target; _ -> False }
         }
-      } in headWitness || negativeMemberUsing outer target function || negativeMemberUsing outer target argument;
-      UseLet name value body -> negativeMemberUsing outer target value ||
-        (L.not (eqName name target) && negativeMemberUsing outer target body);
-      UseRec bindings body -> negativeMemberUsing outer target body ||
-        L.any (\entry -> negativeMemberUsing outer target (L.snd entry)) bindings;
-      UseCase subject alternatives -> negativeMemberUsing outer target subject ||
+      } in headWitness || siblings function argument;
+      UseLet name value body ->
+        if checked then if eqName name target then walk True value else siblings value body
+        else walk False value || (L.not (eqName name target) && walk False body);
+      UseRec bindings body -> walk False body || L.any (\entry -> walk False (L.snd entry)) bindings;
+      UseCase subject alternatives -> walk False subject ||
         L.any (\entry -> L.not (L.any (eqName target) (X.patternNames (L.fst entry))) &&
-          negativeMemberUsing outer target (L.snd entry)) alternatives
+          walk False (L.snd entry)) alternatives
     });
+    siblings left right =
+      if checked then if usesName target left then walk True left || walk False right
+                      else walk True right
+      else walk False left || walk False right
+  } in walk False tree;
   -- Keep exact counts through three occurrences, with four meaning "many".
   -- This extra root summary leaves the public UseTree's 0/1/many contract
   -- unchanged. It is built once at a boundary, then updated by substitution.
@@ -1864,10 +1874,10 @@ module Bootstrap.LLVM.Optimize where {
     };
   afterUseBinding name value uses prior target = L.min 4
     ((if eqName name target then 0 else prior target) + uses * checkedUseCount value target);
-  beginChecked body = CheckedPending (beginPending body) (\wanted -> negativeMemberUsing (\name -> usesName name body) wanted body)
+  beginChecked body = CheckedPending (beginPending body) (\wanted -> negativeMemberWith True (\name -> usesName name body) wanted body)
     (checkedUseCount body);
   afterCallBinding name value previous wanted =
-    (L.not (eqName wanted name) && previous wanted) || negativeMemberUsing (\name -> usesName name value) wanted value;
+    (L.not (eqName wanted name) && previous wanted) || negativeMemberWith True (\name -> usesName name value) wanted value;
   -- Keep the original exported full witness set. The checked pass asks about
   -- one binder at a time and can issue that exact query without building it.
   delayCheckedLet name value pending = do {
