@@ -1,0 +1,216 @@
+{
+  "base": "127f915c4e665f6f1206cbdb773d91ec2e353827",
+  "lowering": "1b643446a26f2de10357491a96d7a23cd4636b1b",
+  "linux": {
+    "parent": {
+      "raw_archive_sha256": "d10c3451c6e7c5fb80e74f6f05d9ef458f4ab5c3cfe9919bcd7a774eea0273ae",
+      "llvm_sha256": {
+        "FoldM": "a194aa1f7db3bc3e617ef54080caffbcaf3d0014511129effb0a6bf642cc8089",
+        "Iteration": "03fefbe57a7c3c79a627d11997531de6b7b7173c16111ac119758604567a6989"
+      }
+    },
+    "candidate": {
+      "raw_archive_sha256": "d89d5b8e4f3f434ea7ce8b761bc6c718de2be59e91ba4458b711f0546afb45db",
+      "llvm_sha256": {
+        "FoldM": "fb5d4778a2e0d9a55e9b5406742abe1f65dc1385933245487db96c2d2839225b",
+        "Iteration": "a430fa4f2651444abdab06f7e6d8386d42e725accd0b92ae4974b6a22317603e",
+        "MixedDemand": "d1a9fdc87630ece361a3319f6bc6a1e14cbc9f5db98c307fc3a02d230f8c8780",
+        "Routes": "6d033349ebee751ddb07e7063ac68818b8347bef2a256992fe3e3250b249db71",
+        "Class-original": "27e32e55cfc67775eb0807370f56ce6c5c42d9445306365193761074ddbaf692",
+        "Class-scale": "d06c77a4a08932d50603e046ef11061a4cfc8d9ebf00a40701005f1c01900d5e",
+        "Class-current": "522ebeafab0da39cb67307d6e17033c355b49bc89a4f1a9eee6ffe8f5ab4968a"
+      },
+      "stack_limit_bytes": 8388608,
+      "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)",
+      "runtime_sha256": "3f0be5ec7a6acf577c4e2c921795afae79e0dcb198828d58c9f2aee8d4182d40",
+      "calibration": "sha256 of independent archive 492769a3bfa946e30a6520ec00577e17bf3424f618b30c3b2bc243596f616891"
+    }
+  },
+  "generated_programs": {
+    "hosted-O0": {
+      "parent": {
+        "identity": "MLF/shared-haskell-v1 GHC",
+        "sha256": "17210e99798df07b71e9bde2341c0e025b13584d5cbb1c61181d78402d938bba",
+        "FoldM": {
+          "llvm_bytes": 55140,
+          "llvm_sha256": "a194aa1f7db3bc3e617ef54080caffbcaf3d0014511129effb0a6bf642cc8089",
+          "binary_sha256": "e296d23d38e71890ccc16afc63e773cf67d74408197b811c153d676e313205eb",
+          "allocation_binary_sha256": "8e63b5cd00c2357427313f3c71bea6023edaa8c0319ac3a0f296091c993eff2a"
+        },
+        "Iteration": {
+          "llvm_bytes": 213619,
+          "llvm_sha256": "03fefbe57a7c3c79a627d11997531de6b7b7173c16111ac119758604567a6989",
+          "binary_sha256": "a9263c4e88355e1f1f4d3ff677483f3da7da391ba249260e4e4f9ba84141b9af",
+          "allocation_binary_sha256": "afe9469b4c5d1a41f218ba32e0000891d5776d26a94d5c98409c369c783b2ca0"
+        }
+      },
+      "candidate": {
+        "identity": "MLF/shared-haskell-v1 GHC",
+        "sha256": "04ac4f3fa1178db2be44ada4993a8dcbf375d3caf6f623af509fc7ab8e678364",
+        "FoldM": {
+          "llvm_bytes": 51513,
+          "llvm_sha256": "fb5d4778a2e0d9a55e9b5406742abe1f65dc1385933245487db96c2d2839225b",
+          "binary_sha256": "65d32067a4c2ca96710a91c1c77eac58011875418e1cf30b2024ee3a4eda7ae2",
+          "allocation_binary_sha256": "14dd0741ffc0852c5b36eecff9d3fed1d5bdf4898cb23ea00bfe6ebb400140b7"
+        },
+        "Iteration": {
+          "llvm_bytes": 199974,
+          "llvm_sha256": "a430fa4f2651444abdab06f7e6d8386d42e725accd0b92ae4974b6a22317603e",
+          "binary_sha256": "8c40591f1a5ef617fcbc88a8b8511d1cc8c42fb200ce585bdd54801eb832a8bf",
+          "allocation_binary_sha256": "08caf2f296b83b58f705dd50edaf440704040bd22f3e7a20a9a0f8279492b70e"
+        }
+      }
+    },
+    "hosted-O2": {
+      "parent": {
+        "identity": "MLF/shared-haskell-v1 GHC",
+        "sha256": "17210e99798df07b71e9bde2341c0e025b13584d5cbb1c61181d78402d938bba",
+        "FoldM": {
+          "llvm_bytes": 55140,
+          "llvm_sha256": "a194aa1f7db3bc3e617ef54080caffbcaf3d0014511129effb0a6bf642cc8089",
+          "binary_sha256": "fc84e468a4a50ae7058c5fa1b0f9698545fb0517721d593ff3d8c0709e6ef137",
+          "allocation_binary_sha256": "def68d286da2342ef56b65f81664999426c51d36ed29d27184404cc7ebdfa7d9"
+        },
+        "Iteration": {
+          "llvm_bytes": 213619,
+          "llvm_sha256": "03fefbe57a7c3c79a627d11997531de6b7b7173c16111ac119758604567a6989",
+          "binary_sha256": "8d8f8450c69be4b3e129b92dfab9f7d9bca263c52a0d69ddca0a65f3e8749654",
+          "allocation_binary_sha256": "01541eb615f523a721699ea618798d5e65fca66b610b75fa7924a59da80f8244"
+        }
+      },
+      "candidate": {
+        "identity": "MLF/shared-haskell-v1 GHC",
+        "sha256": "04ac4f3fa1178db2be44ada4993a8dcbf375d3caf6f623af509fc7ab8e678364",
+        "FoldM": {
+          "llvm_bytes": 51513,
+          "llvm_sha256": "fb5d4778a2e0d9a55e9b5406742abe1f65dc1385933245487db96c2d2839225b",
+          "binary_sha256": "bba1a0adb1ce43d4e897d2c14d57e00f5fa540d1cf71cecbb2ff9a119989c0fa",
+          "allocation_binary_sha256": "f9014011a483280b1ef32d7810e43700d4bb356e145fbf4b5e71aba573ceff84"
+        },
+        "Iteration": {
+          "llvm_bytes": 199974,
+          "llvm_sha256": "a430fa4f2651444abdab06f7e6d8386d42e725accd0b92ae4974b6a22317603e",
+          "binary_sha256": "66bf47b2fc6e15583417e88dce4ebee80ce1cba51a68aeb32bc2f6c7ee44a475",
+          "allocation_binary_sha256": "1a66c9676c05d2bb95093f27e2d1f9714f7e341cd89a92268eb1266fc3e42760"
+        }
+      }
+    },
+    "native-O0": {
+      "parent": {
+        "identity": "MLF/shared-haskell-v1 native-MLF",
+        "sha256": "ed2ae1f5e685c4b952fd26ab9cab0d823f8dbeee38c9560d5303b777cdf059a6",
+        "FoldM": {
+          "llvm_bytes": 55140,
+          "llvm_sha256": "a194aa1f7db3bc3e617ef54080caffbcaf3d0014511129effb0a6bf642cc8089",
+          "binary_sha256": "e296d23d38e71890ccc16afc63e773cf67d74408197b811c153d676e313205eb",
+          "allocation_binary_sha256": "8e63b5cd00c2357427313f3c71bea6023edaa8c0319ac3a0f296091c993eff2a"
+        },
+        "Iteration": {
+          "llvm_bytes": 213619,
+          "llvm_sha256": "03fefbe57a7c3c79a627d11997531de6b7b7173c16111ac119758604567a6989",
+          "binary_sha256": "a9263c4e88355e1f1f4d3ff677483f3da7da391ba249260e4e4f9ba84141b9af",
+          "allocation_binary_sha256": "afe9469b4c5d1a41f218ba32e0000891d5776d26a94d5c98409c369c783b2ca0"
+        }
+      },
+      "candidate": {
+        "identity": "MLF/shared-haskell-v1 native-MLF",
+        "sha256": "cc13c13f8dac832b9003e711112e09fd1be5afbb00f252710925a553018140b0",
+        "FoldM": {
+          "llvm_bytes": 51513,
+          "llvm_sha256": "fb5d4778a2e0d9a55e9b5406742abe1f65dc1385933245487db96c2d2839225b",
+          "binary_sha256": "65d32067a4c2ca96710a91c1c77eac58011875418e1cf30b2024ee3a4eda7ae2",
+          "allocation_binary_sha256": "14dd0741ffc0852c5b36eecff9d3fed1d5bdf4898cb23ea00bfe6ebb400140b7"
+        },
+        "Iteration": {
+          "llvm_bytes": 199974,
+          "llvm_sha256": "a430fa4f2651444abdab06f7e6d8386d42e725accd0b92ae4974b6a22317603e",
+          "binary_sha256": "8c40591f1a5ef617fcbc88a8b8511d1cc8c42fb200ce585bdd54801eb832a8bf",
+          "allocation_binary_sha256": "08caf2f296b83b58f705dd50edaf440704040bd22f3e7a20a9a0f8279492b70e"
+        }
+      }
+    },
+    "native-O2": {
+      "parent": {
+        "identity": "MLF/shared-haskell-v1 native-MLF",
+        "sha256": "ed2ae1f5e685c4b952fd26ab9cab0d823f8dbeee38c9560d5303b777cdf059a6",
+        "FoldM": {
+          "llvm_bytes": 55140,
+          "llvm_sha256": "a194aa1f7db3bc3e617ef54080caffbcaf3d0014511129effb0a6bf642cc8089",
+          "binary_sha256": "fc84e468a4a50ae7058c5fa1b0f9698545fb0517721d593ff3d8c0709e6ef137",
+          "allocation_binary_sha256": "def68d286da2342ef56b65f81664999426c51d36ed29d27184404cc7ebdfa7d9"
+        },
+        "Iteration": {
+          "llvm_bytes": 213619,
+          "llvm_sha256": "03fefbe57a7c3c79a627d11997531de6b7b7173c16111ac119758604567a6989",
+          "binary_sha256": "8d8f8450c69be4b3e129b92dfab9f7d9bca263c52a0d69ddca0a65f3e8749654",
+          "allocation_binary_sha256": "01541eb615f523a721699ea618798d5e65fca66b610b75fa7924a59da80f8244"
+        }
+      },
+      "candidate": {
+        "identity": "MLF/shared-haskell-v1 native-MLF",
+        "sha256": "cc13c13f8dac832b9003e711112e09fd1be5afbb00f252710925a553018140b0",
+        "FoldM": {
+          "llvm_bytes": 51513,
+          "llvm_sha256": "fb5d4778a2e0d9a55e9b5406742abe1f65dc1385933245487db96c2d2839225b",
+          "binary_sha256": "bba1a0adb1ce43d4e897d2c14d57e00f5fa540d1cf71cecbb2ff9a119989c0fa",
+          "allocation_binary_sha256": "f9014011a483280b1ef32d7810e43700d4bb356e145fbf4b5e71aba573ceff84"
+        },
+        "Iteration": {
+          "llvm_bytes": 199974,
+          "llvm_sha256": "a430fa4f2651444abdab06f7e6d8386d42e725accd0b92ae4974b6a22317603e",
+          "binary_sha256": "66bf47b2fc6e15583417e88dce4ebee80ce1cba51a68aeb32bc2f6c7ee44a475",
+          "allocation_binary_sha256": "1a66c9676c05d2bb95093f27e2d1f9714f7e341cd89a92268eb1266fc3e42760"
+        }
+      }
+    }
+  },
+  "windows": {
+    "raw_archive_sha256": "c8a3a139c8a1b8759b492ccdaa87f61bbbb006bacfb8f9a9c81156fa190b0d9c",
+    "clang": "clang version 23.1.3 (https://github.com/llvm/llvm-project.git 0d261d1ca552c95a8f007e061c787ac7132fbcbc)",
+    "stack_reserve_bytes": 1048576,
+    "stack_commit_bytes": 4096,
+    "matching_results": 238,
+    "exe_sha256": {
+      "FoldM-O0.exe": "e0ebc8f05dc1de0857e76808f280dd9ea26dac1ae35dcd0307cc3aad4a0114b9",
+      "FoldM-O2.exe": "924013a3029addb7ff6b94c978f7aed47b5402915d5051ee6cd804b0cfe87e31",
+      "Iteration-O0.exe": "59a3c1cf9de4e3923bc11b9fcb2162ac5ea7a64723579b070607766c3eb4974e",
+      "Iteration-O2.exe": "1f696f5314d6582dad7a04fbc520d4c6388088f09c967cc3944107de1712c992",
+      "MixedDemand-O0.exe": "0b089f0c02da97505e6acbdf20d4c85a9a9c8619343655e04958ae8cb353f240",
+      "MixedDemand-O2.exe": "baeca12a7eb913d45f1ea3bfcddeb9e204a4498f1a9f6cbd1a8dd86a5aaaf944",
+      "Routes-O0.exe": "a10f322748e92eaa588fa739d33f13466d8628ed8579f8d8f8905165e0957c30",
+      "Routes-O2.exe": "d59b412ba9dae05d7e6c3151c5565a8320df969af8c4fc69a9f930e29c005a69",
+      "Class-original-O0.exe": "73ee7823111cd82b603ad0b4206064a21fa069957858c547f0b57982730bd364",
+      "Class-original-O2.exe": "ac9a706c81306010fe7041b27291b6824bbfdd62a15c7fe9c4ab9474b4a1685f",
+      "Class-scale-O0.exe": "0d1e879eb550aba173bc8468986908d2a8fcf8396cb49f048b8ce327952738dd",
+      "Class-scale-O2.exe": "b42cb1025faa2d96a1a28b273e2eda57d508397632b7f80c687aafe15283b43b",
+      "Class-current-O0.exe": "49a59314bff8e11414554bbda11be5b3d76ec4a5d3a41f6a577121c47599c476",
+      "Class-current-O2.exe": "b7ea4553acf094f5b4d21e72d76ba8fcbf1794e5b49471dc5eae9dc68c24912a"
+    },
+    "runtime_sha256": {
+      "runtime.o": "e09a779a6b29a0d38656a7f6f94a5f745354b48f6c5d0663a0a982f8df990069",
+      "libgc.dll.a": "ed016c0a8ca37f67bc012c1dd706b17b98672ae1a6d4f41e63979dfc25a583c1",
+      "libgmp.dll.a": "ffe90958618f8e269224fa4b274ab3b88d7ca4eebb546a1b9ed79411c667c260",
+      "libgc-1.dll": "79d588f45c0fc2f586c0cae0860af319902ca9b8e9de42775e969534433c9322",
+      "libgmp-10.dll": "c2567ccf3f410c3411ba7cd4b7ba14f393a0e70a1d0c0593297df6706b5fba96",
+      "libwinpthread-1.dll": "e765ee6109a0080a7c42848911f4349099b3c15aa734d845cb0e438f6f5a91b5"
+    }
+  },
+  "tools": {
+    "cpu_host": "arm64",
+    "system": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+    "GC_FREE_SPACE_DIVISOR": 4,
+    "libgmp.a_sha256": "f72bbc80ff2e64cd6018a51cf39858d9ba36b93b1b6df420c5464f8558e929d1",
+    "libgc.a_sha256": "d0522cfc72e8d3388e2f7c45e34420f8be4e23b6bd0c87fe5e28b7c54499ebe9",
+    "libcord.a_sha256": "ce1ab95f946abe46db244db95c25ec27f5d7ff901062ddc8c61159d29325dbfd"
+  },
+  "inputs": {
+    "tests/fixtures/native-stack/FoldM.hs": "acd2c5c82e2672fdf19741716f834416e2396644e6db4a0a6a3d65467c716cc7",
+    "tests/fixtures/native-stack/Iteration.hs": "8dbac11a211c13c3eabdbf39fc4880ec14de1096c3e66fc0adde891d07c0f12f",
+    "tests/fixtures/native-stack/MixedDemand.hs": "956089751ec1dd91b825d4609539c1a1de56069de05b341bc6fceed7df3906ad",
+    "libraries/mlf-foundation/Bootstrap/IndexVec.hs": "cb01570d71d61f6000ea04e23d91cd8ccb6e412c511254736b0a24ff5239b79e",
+    "libraries/mlf-foundation/Bootstrap/Types.hs": "091abb6728ab2494eeb1ebc0f2d65432dc8489f7865ffde61692952c17f0e397",
+    "libraries/mlf-foundation/Bootstrap/Std.hs": "fb5ff1d8eb96d8948f598fa3e6cb4e551457bb97cb1619a5ce31937c4a2332b8",
+    "runtime/mlf_runtime.c": "3f0be5ec7a6acf577c4e2c921795afae79e0dcb198828d58c9f2aee8d4182d40"
+  }
+}

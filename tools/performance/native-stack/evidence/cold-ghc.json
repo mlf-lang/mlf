@@ -1,0 +1,140 @@
+{
+  "producer": "GHC-hosted MLF",
+  "machine": "Apple M4 / arm64 / macOS",
+  "frozen_commit": "127f915c4e665f6f1206cbdb773d91ec2e353827",
+  "frozen_tree": "83e8de55c4b1ed58e7b53e1fc3ec165cd96a74db",
+  "verified_git_blobs": 1969,
+  "configuration": {
+    "jobs": 1,
+    "crate_layout": "multi",
+    "schedule": "fused",
+    "link_mode": "native",
+    "targets": [
+      "emlf",
+      "mlfpkg"
+    ],
+    "cache": "fresh build and artifact roots per arm; kernel filesystem cache retained"
+  },
+  "arms": {
+    "parent": {
+      "producer_source": "127f915c4e665f6f1206cbdb773d91ec2e353827",
+      "compiler_sha256": "17210e99798df07b71e9bde2341c0e025b13584d5cbb1c61181d78402d938bba",
+      "manager_sha256": "df7c9489d69d4b4ab2fd633eda486f582cdd289b75a2bb3fa47df9b4b2291edc",
+      "runner_sha256": "8d59e2e675b7c6dee8c55c8f254849aecf450792656975a55567f836b6e5b082",
+      "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+      "libraries": {
+        "libgmp.a": "f72bbc80ff2e64cd6018a51cf39858d9ba36b93b1b6df420c5464f8558e929d1",
+        "libgc.a": "d0522cfc72e8d3388e2f7c45e34420f8be4e23b6bd0c87fe5e28b7c54499ebe9",
+        "libcord.a": "ce1ab95f946abe46db244db95c25ec27f5d7ff901062ddc8c61159d29325dbfd"
+      },
+      "gc_free_space_divisor": 4,
+      "exit": 0,
+      "wall_seconds": 252.39468683395535,
+      "user_seconds": 240.735566,
+      "system_seconds": 9.575513,
+      "peak_rss_bytes": 1061961728,
+      "targets": {
+        "emlf": {
+          "compiler_report_sha256": "5661de89a08471ffe8d4876e635f98007c03e06b5cb43884bc7e639ca4075390",
+          "output_binary_sha256": "ed2ae1f5e685c4b952fd26ab9cab0d823f8dbeee38c9560d5303b777cdf059a6",
+          "stages_ms": {
+            "dependency-specifications": 34,
+            "dependency-compilation": 53966,
+            "native-libraries": 62939,
+            "root-to-llvm": 20682,
+            "llvm-to-object": 2920,
+            "runtime": 653,
+            "native-link": 219
+          },
+          "cache": {
+            "LLVM object (miss)": 1,
+            "executable mlf-compiler:emlf (miss)": 1,
+            "native crate library (miss)": 9,
+            "native link (miss)": 1,
+            "runtime object (miss)": 1
+          }
+        },
+        "mlfpkg": {
+          "compiler_report_sha256": "f952d4492d1b2542fe9d13ebbf630b715c03ddf3c8e865eea3c3d51c56cc8abd",
+          "output_binary_sha256": "42bf64e15d9c9371d7265a971e9049ef439a626003e0361613a064b986929e15",
+          "stages_ms": {
+            "dependency-specifications": 24,
+            "dependency-compilation": 27782,
+            "native-libraries": 60235,
+            "root-to-llvm": 10852,
+            "llvm-to-object": 708,
+            "runtime": 28,
+            "native-link": 214
+          },
+          "cache": {
+            "LLVM object (miss)": 1,
+            "executable mlf-compiler:mlfpkg (miss)": 1,
+            "native crate library (miss)": 8,
+            "native link (miss)": 1,
+            "runtime object (hit)": 1
+          }
+        }
+      }
+    },
+    "candidate": {
+      "producer_source": "1b643446a26f2de10357491a96d7a23cd4636b1b",
+      "compiler_sha256": "04ac4f3fa1178db2be44ada4993a8dcbf375d3caf6f623af509fc7ab8e678364",
+      "manager_sha256": "9e956eb557d5494ea5434451e1d313157a7a13d8c1bc4f6df0e625670f44ee4b",
+      "runner_sha256": "8d59e2e675b7c6dee8c55c8f254849aecf450792656975a55567f836b6e5b082",
+      "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+      "libraries": {
+        "libgmp.a": "f72bbc80ff2e64cd6018a51cf39858d9ba36b93b1b6df420c5464f8558e929d1",
+        "libgc.a": "d0522cfc72e8d3388e2f7c45e34420f8be4e23b6bd0c87fe5e28b7c54499ebe9",
+        "libcord.a": "ce1ab95f946abe46db244db95c25ec27f5d7ff901062ddc8c61159d29325dbfd"
+      },
+      "gc_free_space_divisor": 4,
+      "exit": 0,
+      "wall_seconds": 252.9793018749915,
+      "user_seconds": 237.610337,
+      "system_seconds": 9.400713,
+      "peak_rss_bytes": 1066778624,
+      "targets": {
+        "emlf": {
+          "compiler_report_sha256": "3ee40db3e945be5b20ee4a104612bb8e8628a512e8ee96218f1163b0daf0bb40",
+          "output_binary_sha256": "3497f3a273971b2ebddd190d4d7a6b72a6867cdf8ff71dd6bb03ec8092ca9b92",
+          "stages_ms": {
+            "dependency-specifications": 31,
+            "dependency-compilation": 48644,
+            "native-libraries": 63099,
+            "root-to-llvm": 20856,
+            "llvm-to-object": 3113,
+            "runtime": 652,
+            "native-link": 306
+          },
+          "cache": {
+            "LLVM object (miss)": 1,
+            "executable mlf-compiler:emlf (miss)": 1,
+            "native crate library (miss)": 9,
+            "native link (miss)": 1,
+            "runtime object (miss)": 1
+          }
+        },
+        "mlfpkg": {
+          "compiler_report_sha256": "4ac0e723d70cc655ef9b9eb780a079d63684c3a862aa5bad3521f5f9e05db8bd",
+          "output_binary_sha256": "e48a1417eb33db41c23aa8fda12eccd678f33c49f184ffa602a1bf7107379eef",
+          "stages_ms": {
+            "dependency-specifications": 25,
+            "dependency-compilation": 28793,
+            "native-libraries": 62375,
+            "root-to-llvm": 12297,
+            "llvm-to-object": 847,
+            "runtime": 14,
+            "native-link": 551
+          },
+          "cache": {
+            "LLVM object (miss)": 1,
+            "executable mlf-compiler:mlfpkg (miss)": 1,
+            "native crate library (miss)": 8,
+            "native link (miss)": 1,
+            "runtime object (hit)": 1
+          }
+        }
+      }
+    }
+  }
+}
