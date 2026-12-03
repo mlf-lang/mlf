@@ -63,7 +63,7 @@ CI builds one GHC O0 producer. The routine, parity, lifecycle and shared backend
 suite jobs receive its tools by artifact ID and SHA-256. The routine and parity
 jobs also verify the pinned GHC installation against the producer. Routine checks
 inspect the live compiler, and parity uses it to build its corpus exporter and
-target checker. Each of the six backend shards verifies the shared tools and
+target checker. Each backend shard verifies the shared tools and
 suite on its own runner and runs its assigned families. The O2 job builds and
 verifies its own optimizer configuration independently.
 
@@ -79,10 +79,8 @@ or invalid current-run producer fails the consuming job.
 
 ## Skipping pull request CI
 
-Maintainers can apply the `ci:skip` label to skip automated test jobs on a
-pull request. The required PR gate records the skip. Remove the label to
-trigger the checks again. Pushes to `main` and manual runs follow their usual
-CI settings.
+To use `ci:skip`, rerun checks or interpret a green result, see
+[Reading the PR gate](docs/ci.md#reading-the-pr-gate).
 
 ## Where changes belong
 

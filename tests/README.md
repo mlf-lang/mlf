@@ -25,13 +25,15 @@ lines on both paths, including recursion, tuple arities, do patterns and lazy
 fields. Its source and expected output are `fixtures/tuple-list-runtime.*`;
 logs and generated LLVM default to `.mlf-build/tuple-list-runtime/`.
 
-Six GHC O0 shards divide the interpreter/LLVM backend matrix. The routine
-shard also runs source smoke, direct checks, TupleList and Figure 12. The
-second shard runs the parity corpus and the third runs lifecycle contracts.
-The separate GHC O2 profile retains optimizer checks and the measured
+Three GHC O0 preparation jobs run the routine checks (source smoke, direct
+checks, TupleList, and Figure 12), the parity corpus, and the lifecycle
+contracts. Eight GHC O0 backend shards divide the interpreter/LLVM backend
+matrix, with shard 2 requiring the parity receipt and shard 3 requiring the
+lifecycle receipt. The separate GHC O2 profile retains optimizer checks and the measured
 compiler-shape comparison. The Windows runtime and native C lifecycle jobs run their own
-platform adapters. Manual CI with `full_validation` or `self_host` enabled
-runs native qualification. Explicit release workflows also rehearse packaging
+platform adapters. Non-Windows-only manual CI (`windows_runtime_only=false`)
+with `full_validation` or `self_host` enabled runs native qualification.
+Explicit release workflows also rehearse packaging
 and relocation. [CI policy](../docs/ci.md)
 
 The expanded native smoke profile remains available as
@@ -549,8 +551,8 @@ The reusable supervisor has a separate native lifecycle suite at
 as the runner fixtures, linking `runtime/mlf_process_supervisor.c`, then run
 `process-supervisor-tests FIXTURE SCRATCH`,
 where FIXTURE is the existing `build-runner-fixture`. Required pre-merge Linux
-and Windows CI runs both suites; main/manual CI also runs them on macOS. The
-22 static protocol checks remain unchanged.
+and Windows CI runs both suites; `main` pushes and non-Windows-only manual CI
+also run them on macOS. The 22 static protocol checks remain unchanged.
 
 See [Async.Process](../docs/async-process.md) for semantics and limits,
 `tests/async-process` for interpreter/native API parity, and
@@ -563,28 +565,37 @@ signature fixture alone is not a mutable-cell or scheduler correctness proof.
 `tests/native/completion_cell_tests.c` and
 `tests/native/async_completion_primitives.c` exercise traced completion storage,
 ordinary IO-driver dispatch, quotas, cancellation, timers and forced collection.
-The required Linux native job and Windows runtime job execute both. Main/manual
-CI additionally executes the same native probes on macOS.
+The required Linux native job and Windows runtime job execute both. `main`
+pushes and non-Windows-only manual CI additionally execute the same native
+probes on macOS.
 
-The required Linux language job bootstraps a real primitive-aware compiler with
-`scripts/bootstrap-async.sh`, then executes these fail-closed parity harnesses:
+On ordinary PRs, the required Linux `async-language` job runs only its policy
+selector by default (recording `parity_execution: not-executed`; see
+[CI policy](../docs/ci.md)). When parity is selected (via `ci:async-parity`,
+merge queue, `main` push, or non-Windows-only manual CI), CI builds the
+checkout's GHC-hosted `.mlf-build/async-ghc/bin/emlf` and `mlfpkg` via
+`tools/shared/prepare_async_ghc.py` alongside a separately C-compiled
+`mlf-build-runner`, then executes these fail-closed parity harnesses
+(`scripts/bootstrap-async.sh` remains available separately for local bootstrap
+workflows):
 
-- `EMLF=/path/to/stage2 tests/fixtures/async-completion/check.sh`: six source,
+- `EMLF=/path/to/emlf tests/fixtures/async-completion/check.sh`: six source,
   checked-target and native fixtures; nine source rejections; seven independent
   target rejections through checking, interpreter and LLVM entrypoints.
-- `tools/release/test-async-process.sh /path/to/stage2 OUTPUT`: 13 process
+- `tools/release/test-async-process.sh /path/to/emlf OUTPUT`: 13 process
   contracts, panic cleanup and opaque-handle rejections.
-- `tools/release/test-async-task.sh /path/to/stage2 OUTPUT`: 31 contracts
+- `tools/release/test-async-task.sh /path/to/emlf OUTPUT`: 31 contracts
   (including six explicitly white-box scheduler cases) and five source
   rejections. Includes jobs=1/jobs=4 dynamic dependency/artifact equivalence and
   ordered guards selecting a spawned task and its awaited result.
-- `tools/release/test-async-package.sh /path/to/stage2 /path/to/matching-mlfpkg OUTPUT`:
+- `tools/release/test-async-package.sh /path/to/emlf /path/to/matching-mlfpkg OUTPUT`:
   a fresh checked-crate consumer, two literal native executions with exact
   cache replay, six opaque-constructor rejections and one mixed-fiber rejection
   through the compiled library interfaces. The matching manager's adjacent
   protocol-1 build runner is required.
 
-Main/manual CI also runs the same bootstrap and all four gates on macOS. Each
+`main` pushes and non-Windows-only manual CI also run the same setup and all
+four gates on macOS. Each
 records exact source/compiler hashes, observations and completion status.
 A seed-only type surrogate is not a passing execution result. See
 [Async.Task](../docs/async-task.md) for public semantics and remaining limits.
@@ -709,3 +720,9 @@ Use the [CI profiles](../docs/ci.md) for routine GHC O0 semantics and focused
 O2 controls. Native self-host, platform and release claims require their own
 execution receipts. Use the [native qualification and SDK commands](../docs/releases.md#replaying-native-qualification-and-sdk-smoke)
 for a release comparison and the [contributor checks](../CONTRIBUTING.md) for local validation.
+
+The `native-iteration` adapter checks ordinary higher-order folds, concrete
+and custom monads, demand, effect order, and retained values across collections
+at the requested native optimization level. The Linux stack probe, Windows
+commands and historical ClassDemand fixture are documented in the
+[native stack controls](../tools/performance/native-stack/README.md).

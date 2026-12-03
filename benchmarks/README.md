@@ -1,10 +1,13 @@
 # Benchmark baselines and native measurements
 
 Use the [native C/MLF benchmark runner](../tools/bench/README.md), built through
-the MLF package manager, for current measurements. It needs native MLF, Clang,
-GMP, pkg-config, BDWGC, and PCRE2 (`libpcre2-8`) for the regex-redux C baseline;
-no GHC, Cabal, or Python runs in that workflow. MLF regex support is implemented
-in MLF and has no additional native dependency.
+the MLF package manager, for current measurements. With a prebuilt native MLF
+compiler and package-manager pair, it needs Clang, GMP, pkg-config, BDWGC, and
+PCRE2 10.49 (`libpcre2-8`, exact version checked via `pkg-config`) for the
+regex-redux C baseline, without running GHC,
+Cabal, or Python (see `tools/bench/README.md` for building tools from source
+with GHC/Python or benchmarking a GHC-hosted pair). MLF regex support is
+implemented in MLF and has no additional native dependency.
 
 The pinned C/Rust/Haskell baseline sources, adaptation patches, manifest hashes,
 fixtures, provenance, and archived measurements are preserved.
@@ -39,12 +42,14 @@ See [workload investigation](INVESTIGATION.md). Four source
 languages are necessary to compare practical language/compiler pipelines;
 one shared frontend would answer a different question.
 
-The [measured results](RESULTS.md) include the current-machine table and an
-archived JSON report with all raw samples. Those nine-workload measurements
-predate regex-redux and do not certify its performance.
+The [measured results](RESULTS.md) retain the October 18 nine-workload summary
+table (whose raw JSON under `tools/profile/results/` was removed) and link to
+the archived October 16 JSON report at `0704d216` with all 189 compilation and
+189 timed runtime samples. Both nine-workload measurements predate regex-redux
+and do not certify its performance.
 
 Regex-redux reads the same FASTA bytes in every language. Its MLF program uses
-[`Bootstrap.Regex`](../libraries/mlf-foundation/Bootstrap/Regex.emlf) for cleanup, all nine
+[`Bootstrap.Regex`](../libraries/mlf-foundation/Bootstrap/Regex.hs) for cleanup, all nine
 counts, and all five substitutions in the prescribed order. The independent
 MLF oracle uses explicit character tests and delimiter scans, without that
 regex engine. Tests check exact upstream output, malformed results, and actual

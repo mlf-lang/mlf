@@ -52,11 +52,16 @@ package `test` and `run`, and checks the independent compiler parity corpus.
 Windows uses the PowerShell bootstrap and `mlfpkg.ps1` or `mlfpkg.cmd` launchers.
 The shell commands and six compiler test groups below describe the POSIX path.
 
-From the repository root, use GHC 9.14.1, Python 3, Clang/LLVM, GMP,
-`pkg-config` and BDWGC to build the temporary seed. Stage 0 compiles the
-shared sources with GHC. Its compiler and manager build the locked native
-`emlf` and `mlfpkg`, alongside their C scheduler. The following build uses
-those native tools. Each bootstrap directory must be fresh.
+To build the temporary seed from source, use GHC 9.14.1, Python 3,
+Clang/LLVM, GMP, `pkg-config` and BDWGC. Run the commands below from the
+repository root with a fresh seed directory. The Python driver builds the
+stage-0 compiler and manager with GHC, then uses them for the locked build
+of the stage-1 native `emlf` and `mlfpkg`. Clang builds the C scheduler.
+
+Only seed creation requires GHC and Python in the build below. With an
+existing qualified native pair and its scheduler, set the BDWGC prefix as
+needed, point `MLF_COMPILER` and `MLF_PACKAGE_MANAGER` at that pair, and
+start at the `./mlfpkg` command.
 
 ```sh
 export MLF_GC_PREFIX=/absolute/path/to/bdwgc-install
@@ -116,8 +121,9 @@ new inference query.
 
 See the [crate migration ledger](docs/crate-migration.md) for accepted measurements
 and the [validation record](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/docs/crate-validation.json) for all six native groups,
-fresh self-hosting and the exact source/tool configuration. The [earlier bootstrap memory report](tools/profile/results/2026-10-19-bootstrap-memory/README.md)
-describes the previous per-module pipeline; its results are historical.
+fresh self-hosting and the exact source/tool configuration. The
+[October 19 bootstrap memory summary](tools/profile/RESULTS.md#checked-cold-bootstrap-memory--2026-10-19)
+describes the earlier per-module compiler.
 
 Run all six native test groups, or select groups for development:
 
@@ -168,12 +174,13 @@ sharing; the numbers have no type-theoretic significance.
 
 ## Compiler written in MLF
 
-[`bootstrap/Main.emlf`](bootstrap/Main.emlf) implements the compiler in MLF,
-including modules, classes, graph inference, checked elaboration, the xMLF
-checker, interpreter, and LLVM backend. The native package manager rebuilds it
-using an existing MLF compiler and checks self-hosting through a fresh LLVM
-fixed point. The independent checking modules and reference algorithms execute
-as MLF programs; frozen Haskell-seed expectations remain parity oracle data.
+The [`emlf` entry point](bootstrap/MLF/Entry/Emlf.hs) dispatches CLI commands.
+The [compiler libraries](libraries/) implement module resolution, classes, graph
+inference, checked elaboration, the xMLF checker, interpreter, and LLVM backend.
+The native package manager rebuilds `emlf` using an existing MLF compiler and
+checks self-hosting through a fresh LLVM fixed point. The independent checking
+modules and reference algorithms execute as MLF programs. Frozen Haskell-seed
+expectations remain parity oracle data.
 
 ```sh
 ./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 test \
@@ -186,19 +193,27 @@ phases. For reproducible PGO construction with profile-aware native caches, see
 For two native generations and historical compiler-only PGO, see
 [native self-compilation profiling](tools/profile/README.md). That historical frozen
 source comparison measured **181.955 s versus 257.289 s**, a **29.280%** median
-reduction; the raw measurements and exact compiler hashes are linked there.
+reduction; the six wall-time samples, summary statistics, and optimized compiler
+SHA-256 are recorded there (the underlying raw files under
+`tools/profile/results/` were removed from this branch and its Git history).
 
 The [native release workflow](docs/releases.md) requires all six native groups,
 a fresh self-host fixed point, and relocation/installation checks before
 packaging the tested executables. It records the build host and native library
-dependencies. Every push to `main` now runs complete native qualification and all ten
-Benchmark Game workloads with **3× C compilation / 2× C runtime** gates; SDK
-packaging remains release-only. The historical [performance report](benchmarks/RESULTS.md)
-covers nine workloads and does not prove that the complete ten-workload gate
-passes. Failed correctness or performance checks remain failures.
+dependencies. Complete native qualification (all six native groups and all ten
+Benchmark Game workloads with **3× C compilation / 2× C runtime** gates) runs on
+explicit non-Windows-only manual CI dispatches (`full_validation=true` or
+`self_host=true`, automatic invocation currently paused) and via the release
+workflows; SDK packaging remains release-only. The historical
+[performance report](benchmarks/RESULTS.md) covers nine workloads and does not
+prove that the complete ten-workload gate passes. Failed correctness or
+performance checks remain failures.
 
-The Haskell compiler, Cabal project, and old Haskell/Python test and build
-harnesses have been removed. Native MLF is the supported build and test path.
+Native MLF and GHC compile the same `.hs` compiler sources.
+`python3 tools/dev.py build-host` builds the GHC-hosted compiler and installs
+its fixed native standard library. Run `python3 tools/dev.py build-host --help`
+for options.
+
 Pinned C/Rust/Haskell benchmark sources, the independent Snake baseline,
 golden oracle data, and archived measurements remain available. Compiler-level
 classification measurements, which compile identical generated sources with GHC
@@ -442,18 +457,24 @@ is checked using the instances visible in its defining module; importing it
 alongside another instance does not retroactively change that scope.
 Overlapping instances remain an error.
 
-Each module implicitly imports the built-in `Prelude`. Any explicit
-`import Prelude`, including `qualified` or `()`, suppresses that implicit import
-for that file. For example, `import Prelude hiding (return)` permits a local
-`return`. Prelude exports the existing primitives, builtin types, `Monad`,
+Modules using `legacy-emlf-v1` implicitly import the built-in `Prelude`.
+Any explicit `import Prelude`, including `qualified` or `()`, suppresses that
+implicit import for that file. For example, `import Prelude hiding (return)`
+permits a local `return`. Prelude exports the existing primitives, builtin types, `Monad`,
 and its `IO` instance. `--no-prelude` disables implicit class imports across the
 graph; explicit Prelude imports still work, and files without one retain the
 existing primitive fallback. Literals, unit syntax, fixed operators, and `if`
 remain built-in syntax.
 
-The loader maps `Foo.Bar` to `Foo/Bar.emlf`. It searches beside the entry,
-then each `-i` directory in order, then the entry's inferred hierarchy root
-and the current directory; the first matching file wins. An imported file
+Modules using `shared-haskell-v1` bring standard names into scope with
+explicit imports such as `import MLF.Primitive`.
+
+The loader maps `Foo.Bar` to `Foo/Bar.emlf` and `Foo/Bar.hs`. It searches
+beside the entry, then each `-i` directory in order, then the entry's inferred
+hierarchy root and the current directory. If both `.emlf` and `.hs` candidates
+exist across those search roots, loading fails as an ambiguous source module
+(use an explicit manifest mapping); otherwise the first matching file in
+search-root order wins. An imported file
 must declare the requested module name. Put search options before the command:
 
 ```sh
@@ -835,9 +856,13 @@ case structure while removing declarations and type arguments.
 
 ## Standard prelude
 
-Every compiler entry point imports a small standard prelude from
-[`Bootstrap.Prelude`](libraries/mlf-frontend/Bootstrap/Prelude.emlf). It supplies this class, its `IO` instance,
-and an instance for local state, `Monad (ST s)`:
+By default, standalone `legacy-emlf-v1` entry points normalize against the
+current builtin `MLF.Primitive` facade (via `Bootstrap.Standalone`), where
+`return` and `(>>=)` are overloaded `Monad` methods, `bind` is a compatibility
+function aliasing `(>>=)`, and `pure` is an overloaded `Applicative` method.
+[`Bootstrap.Prelude`](libraries/mlf-frontend/Bootstrap/Prelude.hs) retains the
+legacy fallback two-method `Monad` class and `IO` instance shown below; the
+fallback module also defines an instance for local state, `Monad (ST s)`.
 
 ```haskell
 class Monad (m : * -> *) where {
@@ -860,11 +885,14 @@ let twice : forall (m : * -> *) a. Monad m => m a -> m a =
 in twice (putStrLn "Hello!")
 ```
 
-`return` and `bind` are overloaded class methods. A standalone `return 42`
-does not determine a monad: write `return 42 : IO Int` or `ioReturn 42` when
-IO is intended. Dictionary resolution does not guess a type from the available
-instances. `ioReturn`, `ioBind`, and the IO-specific `pure` alias remain
-available as primitive operations.
+`return`, `bind`, and `pure` are overloaded (`Monad` / `Applicative`). A
+standalone `return 42` or `pure 42` leaves its type constructor undetermined
+(for example, `--type --expr 'pure 42'` fails with an unresolved
+`MLF.Primitive.Applicative` constraint). To select `IO`, write an explicit
+signature such as `let action : IO Int = return 42 in action` (or `pure 42` at
+`IO Int`), or use `ioReturn 42`. Dictionary resolution does not guess a type
+from the available instances. `ioReturn` and `ioBind` remain available as
+IO-specific primitive operations.
 
 In module-free scripts, ordinary lexical bindings and locally declared class
 methods shadow imported method names. A source declaration
@@ -880,12 +908,14 @@ To disable the implicit prelude, put `--no-prelude` before other CLI options:
 "$EMLF_BIN" --no-prelude --type --expr 'return 42'
 ```
 
+This command reports that `return` is out of scope. With the same options,
+`ioReturn 42` has type `IO Int`.
+
 The library exposes `compileWithPrelude`, `compileExprWithPrelude`, and
 `compileProgramWithPrelude`, each taking `ImplicitPrelude` or
 `NoImplicitPrelude` as its first argument. The existing `compile`,
 `compileExpr`, and `compileProgram` functions enable the prelude by default.
-Disabling it keeps the built-in types and primitives, including the earlier
-IO-specific `return`/`bind` fallback aliases. Parsing and low-level constraint
+Disabling it keeps the built-in types and primitives. Parsing and low-level constraint
 generation alone do not import the prelude.
 
 Unused prelude declarations are omitted using lexical name and class-reference
@@ -1429,8 +1459,10 @@ MLF_BENCH_MLF_CLANG="$PWD/.mlf-build/backend-ready-link/clang-mlf" \
 
 The configuration, runner, and compilers must be built first, and the output
 directory must be new. Run measured jobs alone. The
-[results](benchmarks/RESULTS.md) retain raw samples, medians, variation, source
-and toolchain hashes; [self-compilation profiling](tools/profile/README.md)
+[results](benchmarks/RESULTS.md) retain the October 18 summary tables,
+variation, the optimized MLF compiler SHA-256, and toolchain versions (the
+complete 189/189 raw samples are in the archived October 16 JSON linked there);
+[self-compilation profiling](tools/profile/README.md)
 reports the separate frozen-source comparison and diagnostic timing boundaries.
 
 ### Compiler shape classification benchmark
