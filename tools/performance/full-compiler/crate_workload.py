@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 
-def partition(source, workload):
+def partition(source, workload, *, production_target=False):
     """Preserve package ownership and direct edges while selecting only the GHC import closure."""
     manifests = {}
     libraries = {}
@@ -51,7 +51,8 @@ def partition(source, workload):
     entry = data['executables']['emlf']
     deps = dependencies(root_manifest, data, entry.get('dependencies', data['dependencies']))
     mapping = {**entry['modules'], workload['entry']: entry['main']}
-    root = crate(data, 'target-e-emlf', mapping, deps, source)
+    root_kind = 'target-emlf' if production_target else 'target-e-emlf'
+    root = crate(data, root_kind, mapping, deps, source)
     if not root['modules'] or set(target) != set(owned):
         raise ValueError('package plan does not cover the entire frozen import closure')
     rows = [row for row in libraries.values() if row['modules']] + [root]

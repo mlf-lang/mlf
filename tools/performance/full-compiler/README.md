@@ -51,6 +51,23 @@ for GHC. The historical direct plan took 94.89 s and produced the same binary
 as split IR. Its executable crate identifier differs from the production one.
 [Measurements, package identities and per-action timings](evidence/split-hosted-frozen103-link-modes.json).
 
+Use the original frozen source checkout and its full-compiler workload when
+replaying the direct oracle with the production executable identity. Select
+the same CPU and producer as for the split run.
+
+```sh
+taskset -c "$CPU" python3 -B tools/performance/full-compiler/qualify.py \
+  --workload "$ORIGINAL_WORKLOAD" --setup "$SETUP/setup.json" \
+  --producer "$PRODUCER" --producer-source "$PRODUCER_SOURCE" \
+  --lane mlf-native --fused-plan --match-split-endpoint --output "$WORK/direct"
+```
+
+This option gives the root the package manager's executable crate name.
+The timed worker emits whole-program LLVM, builds the LLVM object, compiles
+the producer runtime, and links the executable. Its receipt records the root
+identity, the runtime object digest and all four stage timings. Fixed
+dependencies and the crate descriptions are prepared before the timer.
+
 The timed MLF command includes package scheduling, checked artifact admission,
 LLVM generation, object compilation, and native linking. The sampler retains
 the command, tool identities, cache inventory, process-tree RSS samples, CPU
