@@ -20,6 +20,7 @@ GRAPH_SOURCES = {'AdmissionTests.hs': 'tools/performance/patricia/controls/graph
  'GraphSetModel.hs': 'tools/performance/patricia/oracles/graph/GraphSetModel.hs',
  'SolverModel.hs': 'tools/performance/patricia/oracles/graph/SolverModel.hs',
  'HeteroinputControls.hs': 'tools/performance/patricia/controls/graph/HeteroinputControls.hs',
+ 'LocalSolveControls.hs': 'tools/performance/patricia/controls/graph/LocalSolveControls.hs',
  'OracleTypes.hs': 'tools/performance/patricia/OracleTypes.hs',
  'PatriciaOracleControls.hs': 'tools/performance/patricia/PatriciaOracleControls.hs',
  'PublicControls.hs': 'tools/performance/patricia/controls/graph/PublicControls.hs',

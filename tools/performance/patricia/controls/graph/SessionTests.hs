@@ -17,6 +17,7 @@ import qualified ConstraintModel as FC
 import qualified SessionUnderTest as N
 import qualified SessionGraftFixtures as A
 import qualified SessionFieldFixtures as F
+import qualified LocalSolveControls
 import SessionOracle
 import qualified TransactionOracle as C4
 
@@ -287,4 +288,5 @@ main=do
  frontierCapture
  auditControls
  witnessControls
- putStrLn "{\"complete\":true,\"groups\":6,\"trace_cases\":28,\"candidate_output_used_for_expectations\":false,\"private_raw_faults_test_copy_only\":true}"
+ LocalSolveControls.main
+ putStrLn "{\"complete\":true,\"groups\":7,\"trace_cases\":28,\"candidate_output_used_for_expectations\":false,\"private_raw_faults_test_copy_only\":true}"
