@@ -115,7 +115,7 @@ module Bootstrap.LLVM.Codegen where {
         copyDeclaration = if needs captureCopySymbol
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
+          thunkCaptureDefinitions needs, closureChainDefinition needs, applyMultiDefinitions needs, forceDefinition]
       } in
         Right
           ((,) entry
@@ -141,7 +141,12 @@ module Bootstrap.LLVM.Codegen where {
               do {
                 code <- wrapper name f;
                 env <- environment scope (A.captures f);
-                value <- call "@mlf_closure" (args2 (pointer code) (pointer env));
+                enabled <- gets closureChainsEnabled;
+                let { arity = L.length (A.parameters f) };
+                value <- if enabled && arity >= 2 && arity <= 64 then do {
+                  desc <- workerMultiDesc name f;
+                  call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
+                } else call "@mlf_closure" (args2 (pointer code) (pointer env));
                 cgPure (CGBinding value True)
               }
           }
@@ -509,6 +514,99 @@ module Bootstrap.LLVM.Codegen where {
     "  %partial = tail call ptr @mlf_closure(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
+  loadMultiArguments :: Map XName CGBinding -> [] XName -> Build (Map XName CGBinding);
+  loadMultiArguments saved params =
+    L.foldM (\scope ((,) index name) -> do {
+      slot <- if index == 0 then cgPure "%args"
+        else result ("getelementptr ptr, ptr %args, i64 " ++ showInt index);
+      value <- result ("load ptr, ptr " ++ slot ++ ", align 8");
+      cgPure (M.insert O.compareName name (CGBinding value False) scope)
+    }) saved (L.zip (L.range 0 (L.length params - 1)) params);
+  multiDescriptorNamed :: String -> Int -> String -> Build String;
+  multiDescriptorNamed name arity enter = do {
+    let {
+      constant =
+        name ++ " = private unnamed_addr constant { i64, ptr } { i64 " ++ showInt arity ++
+        ", ptr " ++ enter ++ " }, align 8"
+    };
+    modify (\state -> withConstants ((:) constant (constants state)) state);
+    cgPure name
+  };
+  multiDescriptor :: Int -> String -> Build String;
+  multiDescriptor arity enter = do {
+    name <- fresh "@mlf.multi.desc.";
+    multiDescriptorNamed name arity enter
+  };
+  multiLambdaShape :: XName -> XErased -> Maybe ((,) ([] XName) XErased);
+  multiLambdaShape first body = let {
+    peel acc term = case term of {
+      XEAbs next inner -> peel ((:) next acc) inner;
+      _ -> (,) (L.reverse acc) term
+    }
+  } in case body of {
+    XEAbs _ _ -> let { shaped = peel [first] body } in
+      if L.length (L.fst shaped) <= 64 then Just shaped else Nothing;
+    _ -> Nothing
+  };
+  multiCallbackDesc :: [] XName -> [] XName -> XErased -> Build String;
+  multiCallbackDesc captured params terminal = do {
+    state <- get;
+    let {
+      build = do {
+        enter <- fresh "@mlf.multi.";
+        definition enter (args2 "ptr %env" "ptr %args") (do {
+          saved <- readEnvironment captured;
+          local <- loadMultiArguments saved params;
+          evaluate local terminal
+        });
+        multiDescriptor (L.length params) enter
+      }
+    };
+    case callbackKey state False captured Nothing (L.foldr XEAbs terminal params) of {
+      Just fields -> let {
+        key = (:) "multi-lambda" ((:) (showInt (L.length params)) fields)
+      } in case M.lookup (L.compareList compareString) key (callbacks state) of {
+        Just found -> cgPure found;
+        Nothing -> do {
+          found <- build;
+          modify (\current -> withCallbacks
+            (M.insert (L.compareList compareString) key found (callbacks current)) current);
+          cgPure found
+        }
+      };
+      Nothing -> build
+    }
+  };
+  buildMultiWrapperDesc :: XName -> A.WorkerFunction -> [] XName -> [] XName -> Build String;
+  buildMultiWrapperDesc name f captured params = do {
+    enter <- fresh "@mlf.multi.";
+    definition enter (args2 "ptr %env" "ptr %args") (do {
+      saved <- readEnvironment captured;
+      scope <- loadMultiArguments saved params;
+      invoke scope name f (L.map XEVar (A.parameters f))
+    });
+    multiDescriptor (L.length params) enter
+  };
+  workerMultiDesc :: XName -> A.WorkerFunction -> Build String;
+  workerMultiDesc name f = do {
+    state <- get;
+    let { key = ["multi-worker", showInt (O.nameId name)] };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        descName <- fresh "@mlf.multi.desc.";
+        modify (\current -> withCallbacks
+          (M.insert (L.compareList compareString) key descName (callbacks current)) current);
+        enter <- fresh "@mlf.multi.";
+        definition enter (args2 "ptr %env" "ptr %args") (do {
+          saved <- readEnvironment (A.captures f);
+          scope <- loadMultiArguments saved (A.parameters f);
+          invoke scope name f (L.map XEVar (A.parameters f))
+        });
+        multiDescriptorNamed descName (L.length (A.parameters f)) enter
+      }
+    }
+  };
   clearSlotsIntrinsic :: String;
   clearSlotsIntrinsic = "@llvm.memset.p0.i64";
   clearPrivateSlots :: Int -> Build ();
@@ -1250,9 +1348,14 @@ module Bootstrap.LLVM.Codegen where {
              then invoke scope name f (L.map XEVar (A.parameters f))
              else do {
                     next <- fresh "@mlf.curry.";
-                    buildWrapper name f next (L.snoc captured arg) rest;
-                    env <- environment scope (L.snoc captured arg);
-                    call "@mlf_closure" (args2 (pointer next) (pointer env))
+                    let { nextCaptured = L.snoc captured arg };
+                    buildWrapper name f next nextCaptured rest;
+                    env <- environment scope nextCaptured;
+                    let { nextArity = L.length rest };
+                    if enabled && nextArity >= 2 && nextArity <= 64 then do {
+                      desc <- buildMultiWrapperDesc name f nextCaptured rest;
+                      call "@mlf_closure_multi" (args3 (pointer next) (pointer env) (pointer desc))
+                    } else call "@mlf_closure" (args2 (pointer next) (pointer env))
                   }
            })
       }
@@ -1826,7 +1929,14 @@ module Bootstrap.LLVM.Codegen where {
           captures <- gets (\state -> callbackNames state n body);
           code <- callback captures (Just n) body;
           env <- environment scope captures;
-          call "@mlf_closure" (args2 (pointer code) (pointer env))
+          enabled <- gets closureChainsEnabled;
+          case if enabled then multiLambdaShape n body else Nothing of {
+            Just ((,) params terminal) -> do {
+              desc <- multiCallbackDesc captures params terminal;
+              call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
+            };
+            Nothing -> call "@mlf_closure" (args2 (pointer code) (pointer env))
+          }
         };
       XELet n rhs body ->
         do {
@@ -3132,10 +3242,68 @@ module Bootstrap.LLVM.Codegen where {
       ((:) (number (P.primitiveCode p)) (L.map pointer values));
   genericApplication :: Map XName CGBinding -> XErased -> Build String;
   genericApplication scope expression = do {
+    enabled <- gets closureChainsEnabled;
+    if enabled then multiGenericApplication scope expression
+    else ordinaryGenericApplication scope expression
+  };
+  ordinaryGenericApplication :: Map XName CGBinding -> XErased -> Build String;
+  ordinaryGenericApplication scope expression = do {
     planned <- cellOperands scope expression;
     case planned of {
       Just cell -> call "@mlf_force" (args1 (pointer cell));
       Nothing -> genericOperands scope expression
+    }
+  };
+  multiGenericApplication :: Map XName CGBinding -> XErased -> Build String;
+  multiGenericApplication scope expression =
+    case O.applications expression of {
+      (,) head args ->
+        if L.null args then ordinaryGenericApplication scope expression
+        else do {
+          fs <- gets functions;
+          let {
+            splitArity arity =
+              if arity > 0 && L.length args > arity
+              then (,) (L.foldl XEApp head (L.take arity args)) (L.drop arity args)
+              else (,) head args;
+            plan = case head of {
+              XEVar n -> case M.lookup O.compareName n fs of {
+                Just f -> splitArity (L.length (A.parameters f));
+                Nothing -> (,) head args
+              };
+              XEPrimitive p -> splitArity (P.primitiveArity p);
+              _ -> (,) head args
+            }
+          };
+          case plan of {
+            (,) prefix extra -> do {
+              fn <- case prefix of {
+                XEVar _ -> thunk scope prefix;
+                _ -> evaluate scope prefix
+              };
+              vals <- L.mapM (thunk scope) extra;
+              applyChunks fn vals
+            }
+          }
+        }
+    };
+  applyChunks :: String -> [] String -> Build String;
+  applyChunks fn vals = case vals of {
+    [] -> cgPure fn;
+    [a0] -> call "@mlf_apply1" (args2 (pointer fn) (pointer a0));
+    [a0, a1] -> call "@mlf_apply2" (args3 (pointer fn) (pointer a0) (pointer a1));
+    [a0, a1, a2] -> call "@mlf_apply3" (args4 (pointer fn) (pointer a0) (pointer a1) (pointer a2));
+    [a0, a1, a2, a3] -> call "@mlf_apply4"
+      [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3];
+    _ -> let {
+      chunk = L.take 64 vals;
+      rest = L.drop 64 vals;
+      count = L.length chunk;
+      helper = applyMultiHelper count
+    } in do {
+      modify (\state -> withWorkers (S.insert compareString helper (workers state)) state);
+      next <- call helper ((:) (pointer fn) (L.map pointer chunk));
+      applyChunks next rest
     }
   };
   genericOperands scope expression =
@@ -3275,7 +3443,13 @@ module Bootstrap.LLVM.Codegen where {
       "declare ptr @mlf_string_utf8_length(ptr)",
       "declare ptr @mlf_string_length(ptr)", "declare ptr @mlf_string_code_at(ptr, ptr)",
       "declare ptr @mlf_concat_string_list(ptr)",
-      "declare ptr @mlf_pack_string_fields(ptr)"]
+      "declare ptr @mlf_pack_string_fields(ptr)",
+      "declare ptr @mlf_closure_multi(ptr, ptr, ptr)",
+      "declare ptr @mlf_apply1(ptr, ptr)",
+      "declare ptr @mlf_apply2(ptr, ptr, ptr)",
+      "declare ptr @mlf_apply3(ptr, ptr, ptr, ptr)",
+      "declare ptr @mlf_apply4(ptr, ptr, ptr, ptr, ptr)",
+      "declare ptr @mlf_apply_n(ptr, i64, ptr)"]
       runtimeBaseDeclarations;
   runtimeBaseDeclarations :: [] String;
   runtimeBaseDeclarations =
@@ -3556,5 +3730,31 @@ module Bootstrap.LLVM.Codegen where {
      "  %env = load ptr, ptr %env.slot, align 8, !tbaa !3"],
     L.concatMap store indices,
     ["  ret ptr %thunk", "}"]
+  ];
+  applyMultiHelper :: Int -> String;
+  applyMultiHelper count = "@mlf.apply." ++ showInt count;
+  applyMultiDefinitions :: (String -> Bool) -> [] String;
+  applyMultiDefinitions needs = L.concatMap (\count ->
+    if needs (applyMultiHelper count) then applyMultiDefinition count else []) (L.range 5 64);
+  -- Keep the variadic argument buffer in a dedicated entry-block alloca and
+  -- use a regular call (never tail call) to @mlf_apply_n so the stack slots
+  -- stay valid and BDWGC-rooted across the entire multi-argument dispatch.
+  applyMultiDefinition :: Int -> [] String;
+  applyMultiDefinition count = let {
+    indices = L.range 0 (count - 1);
+    name prefix i = prefix ++ showInt i;
+    formals = L.intercalate ", " ((:) "ptr %fn" (L.map (\i -> pointer (name "%arg" i)) indices));
+    store i = let { slot = name "%slot" i; value = name "%arg" i } in [
+      "  " ++ slot ++ " = getelementptr ptr, ptr %args, i64 " ++ showInt i,
+      "  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8"
+    ]
+  } in L.concat [
+    ["define private ptr " ++ applyMultiHelper count ++ "(" ++ formals ++ ") noinline {",
+     "entry:",
+     "  %args = alloca [" ++ showInt count ++ " x ptr], align 8"],
+    L.concatMap store indices,
+    ["  %result = call ptr @mlf_apply_n(ptr %fn, i64 " ++ showInt count ++ ", ptr %args)",
+     "  ret ptr %result",
+     "}"]
   ]
 }
