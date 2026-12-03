@@ -41,6 +41,16 @@ two-tool workload, use the producer checkout's original root manifest and
 pass both `--target emlf` and `--target mlfpkg`. Give each lane and independent
 cold replicate its own directory. Record the stack limit for each cohort.
 
+For the checked-IR linking control, pass `--link-mode ir` with its own cold
+cache and product directory. The default `--link-mode native` measures the
+issue #67 acceptance endpoint. Both use the production split scheduler.
+
+On frozen 103 at producer 49b3598c, two single-worker runs per route gave
+134.68 s for native linking and 115.04 s for checked-IR linking, versus 85.01 s
+for GHC. The historical direct plan took 94.89 s and produced the same binary
+as split IR. Its executable crate identifier differs from the production one.
+[Measurements, package identities and per-action timings](evidence/split-hosted-frozen103-link-modes.json).
+
 The timed MLF command includes package scheduling, checked artifact admission,
 LLVM generation, object compilation, and native linking. The sampler retains
 the command, tool identities, cache inventory, process-tree RSS samples, CPU

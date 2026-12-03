@@ -74,6 +74,13 @@ class PackageReport(unittest.TestCase):
                       builds=[{'cached': False}], dependency_modes=[],
                       crates=[{'queries': dict(group_count=3, inferred_groups=3, reused_groups=0)}])
         self.assertEqual(report_evidence(report, ['emlf'], 'cold', 'runner')['queries']['inferred_groups'], 3)
+        report['build_strategies'][0]['link-mode'] = 'ir'
+        with self.assertRaisesRegex(ValueError, 'strategy'):
+            report_evidence(report, ['emlf'], 'cold', 'runner')
+        self.assertEqual(report_evidence(report, ['emlf'], 'cold', 'runner', 'ir')['queries']['inferred_groups'], 3)
+        report['build_strategies'][0]['link-mode'] = 'native'
+        with self.assertRaisesRegex(ValueError, 'strategy'):
+            report_evidence(report, ['emlf'], 'cold', 'runner', 'ir')
         report['builds'][0]['cached'] = True
         with self.assertRaisesRegex(ValueError, 'cold build'):
             report_evidence(report, ['emlf'], 'cold', 'runner')

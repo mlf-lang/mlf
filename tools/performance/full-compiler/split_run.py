@@ -18,9 +18,9 @@ def digest(path):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
-def report_evidence(report, targets, cache_state, runner_hash):
+def report_evidence(report, targets, cache_state, runner_hash, link_mode='native'):
     expected = [{'target': name, 'schedule': 'split', 'crate-layout': 'multi',
-                 'link-mode': 'native'} for name in sorted(targets)]
+                 'link-mode': link_mode} for name in sorted(targets)]
     if sorted(report['build_strategies'], key=lambda x: x['target']) != expected:
         raise ValueError('package report does not confirm the requested strategy')
     executions = report['scheduler_results']
@@ -62,6 +62,8 @@ def main():
     parser.add_argument('--cpu', type=int, required=True)
     parser.add_argument('--cache-state', choices=('cold', 'warm'), required=True)
     parser.add_argument('--target', action='append', required=True)
+    parser.add_argument('--link-mode', choices=('native', 'ir'), default='native',
+                        help='dependency linking strategy for the production split scheduler')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     sampler = root / 'tools/profile/measure-process-tree.py'
@@ -93,7 +95,7 @@ def main():
     package = [manager, '--manifest', manifest, '--compiler', compiler, '--runtime', runtime,
                '--clang', clang, '--cache-dir', cache, '--build-dir', build, '--locked',
                '--jobs', '1', '--timeout', '21600', 'build', '--crate-layout', 'multi',
-               '--schedule', 'split', '--link-mode', 'native']
+               '--schedule', 'split', '--link-mode', args.link_mode]
     for target in args.target:
         package.extend(['--target', target])
     command = [sys.executable, '-B', sampler, '--source-root', root, '--report-root', build,
@@ -126,7 +128,7 @@ def main():
     with (output / 'samples.csv').open() as samples:
         individual = max((int(p.rsplit(':', 1)[1]) for row in csv.DictReader(samples)
                           for p in row['processes'].split(';') if p), default=0)
-    evidence = report_evidence(report, args.target, args.cache_state, digest(runner))
+    evidence = report_evidence(report, args.target, args.cache_state, digest(runner), args.link_mode)
     context = json.loads((output / 'context.json').read_bytes())
     receipt = dict(producer=identities[0], source_commit=context['source_commit'],
                    tool_sha256={name: digest(path) for name, path in
@@ -134,7 +136,7 @@ def main():
                                  ('runner', runner), ('runtime', runtime)]},
                    workload_sha256=digest(workload) if workload.is_file() else None,
                    schedule='split', crate_layout='multi', **evidence,
-                   link_mode='native', cache_state=args.cache_state, cpu=args.cpu,
+                   link_mode=args.link_mode, cache_state=args.cache_state, cpu=args.cpu,
                    targets=args.target, lock_sha256=digest(lock) if lock.is_file() else None,
                    manifest_sha256=digest(manifest),
                    products=products, package_report_sha256=digest(build / 'build-report.json'),
