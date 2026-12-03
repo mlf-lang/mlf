@@ -951,28 +951,16 @@ module Bootstrap.Graph.Solver where {
           (IM.toList stubs)
     } in
     let {
-      local =
-        G.mkGraph (G.nodesFromDistinctAscList (L.append existing placeholders)) IM.empty
-          (count + L.length hiddenRoots)
+      localRows = L.append existing placeholders;
+      localEquations = L.map (\((,) a b) -> (,) (compact a) (compact b)) equations
     } in
     G.bindE
-      (G.unify
-         (L.map
-            (\entry ->
-               case entry of {
-                 (,) a b -> (,) (compact a) (compact b)
-               })
-            equations)
-         local)
+      (G.unifyLocalRows True 0 (count + L.length hiddenRoots) localRows localEquations)
       (\solved ->
          G.bindE
-           (G.mapE_
-              (\stub ->
-                 G.check
-                   (matchesNode (G.nodes solved) stub (G.nodeAt local stub) &&
-                    (G.resolve solved stub == stub))
-                   "local unification changed a hidden scope root")
-              (IM.elems stubs))
+           (G.mapE_ (\((,) stub expected) ->
+             G.check (matchesNode (G.nodes solved) stub expected && G.resolve solved stub == stub)
+               "local unification changed a hidden scope root") placeholders)
            (\checkedStubs ->
               G.bindE (G.mapE_ (checkPreservedScope old solved forward scopes) originals)
                 (\checkedScopes ->
@@ -996,14 +984,22 @@ module Bootstrap.Graph.Solver where {
         let { oldScope = G.nodeAt old n; root = IM.findWithDefault (G.genRoot old n) n stubs } in
         G.insertNodeMap n (G.mkNode (GGen root) parent (G.flag oldScope)) nodes;
       existing = IM.foldlWithKey setScope selected scopes;
-      placeholders = IM.foldlWithKey (\ns n stub -> G.insertNodeMap stub (G.mkNode GBot (Just n) Flexible) ns)
-        IM.empty stubs;
-      local = G.mkGraph (IM.union existing placeholders) IM.empty (firstStub + L.length hidden)
+      placeholders = L.map (\((,) n stub) -> (,) stub (G.mkNode GBot (Just n) Flexible)) (IM.toList stubs);
+      scopesInBounds = L.all (\n -> low <= n && n <= high) (IM.keys scopes);
+      localRows = L.append (IM.toAscList existing) placeholders;
+      canonical = L.map (\((,) a b) -> (,) (G.resolve old a) (G.resolve old b)) equations
     };
-    let { canonical = L.map (\((,) a b) -> (,) (G.resolve old a) (G.resolve old b)) equations };
-    solved <- G.unify canonical local;
-    _ <- G.mapE_ (\stub -> G.check (matchesNode (G.nodes solved) stub (G.nodeAt local stub) &&
-      G.resolve solved stub == stub) "local unification changed a hidden scope root") (IM.elems stubs);
+    solved <- if scopesInBounds
+      then G.unifyLocalRows False low (firstStub + L.length hidden) localRows canonical
+      else let {
+        placeholderMap = IM.foldlWithKey
+          (\ns n stub -> G.insertNodeMap stub (G.mkNode GBot (Just n) Flexible) ns)
+          IM.empty stubs;
+        local = G.mkGraph (IM.union existing placeholderMap) IM.empty (firstStub + L.length hidden)
+      } in G.unify canonical local;
+    _ <- G.mapE_ (\((,) stub expected) -> G.check
+      (matchesNode (G.nodes solved) stub expected && G.resolve solved stub == stub)
+      "local unification changed a hidden scope root") placeholders;
     _ <- G.mapE_ (\((,) n parent) -> case IM.lookup n (G.nodes solved) of {
       Nothing -> Left "local unification changed a generalization scope";
       Just v -> G.check (G.equalMaybeInt (G.binder v) parent &&

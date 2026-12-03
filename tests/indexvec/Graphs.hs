@@ -177,16 +177,13 @@ denseRaisedAncestors = do
         | otherwise = T.Just (n-1)
       image n = if index n `elem` [0,8,40] then low else low+1
       entries = [(n,T.Node T.GBot (parent n) T.Flexible) | n<-ids]
-      old = Graph.mkGraph (IntMap.fromDistinctAscList entries) IntMap.empty (low+count)
-      quotient = Graph.mkGraph (IntMap.fromDistinctAscList (take 2 entries))
-        (IntMap.fromList [(n,image n) | n<-ids,n/=image n]) (low+count)
       solve indexed wanted = Prim.runST $ do
         images <- Prim.newSTArray count low
         tree <- Prim.newSTArray count T.Nothing
         binders <- Prim.newSTArray count T.Nothing
         raised <- Prim.newSTArray count T.Nothing
         let unused = error "binder lifting read an unrelated rebinding field"
-            state = Graph.DenseRebinding old quotient low (low+count-1) unused unused images
+            state = Graph.DenseRebinding count False low (low+count-1) unused unused images
               unused unused unused tree unused unused unused binders raised
         forM_ ids $ \n -> do
           Graph.writeDenseInt low images n (image n)
