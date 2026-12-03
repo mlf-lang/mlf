@@ -498,6 +498,13 @@ main = do
   wideSignedChecks
   namedSummaryChecks
   checkedShadowChecks
+  let binder = n 7
+      pending = C.beginPending (C.indexUses (T.XEVar binder))
+      partial = C.ClosedCheckedPending pending (error "removed forced") (const False) (const 1)
+      box = C.indexUses (T.XEApp (T.XEConstructor "Box") (T.XEInt 0))
+      (result,_) = C.runFresh (C.delayCheckedPending binder box partial) 100
+      C.PendingBody _ queued _ _ = C.checkedBody result
+  ensure "observing a closed replacement queue leaves the removed identities lazy" (M.size queued == 1)
   forM_ [2,3] $ \copies -> forM_ [2,16,128] $ \size -> do
    let t = polymorphicChain size copies
        stages = polyStages size copies

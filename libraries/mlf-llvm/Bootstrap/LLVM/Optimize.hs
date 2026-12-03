@@ -1923,13 +1923,13 @@ module Bootstrap.LLVM.Optimize where {
       delayCheckedWith name value state pending removed witnessed countOf
   };
   delayCheckedWith name value state pending@(PendingBody body _ _ _) removed witnessed countOf =
-    let { publish (CheckedBatch _ next nextRemoved nextWitness nextCount) =
-          if IS.null nextRemoved then CheckedPending next nextWitness nextCount
-          else ClosedCheckedPending next nextRemoved nextWitness nextCount
-    } in delayBatchUsing namedCopyQueue publish state name value
+    let { open (CheckedBatch _ next _ nextWitness nextCount) = CheckedPending next nextWitness nextCount;
+      closed (CheckedBatch _ next nextRemoved nextWitness nextCount) =
+        ClosedCheckedPending next nextRemoved nextWitness nextCount
+    } in delayBatchUsing namedCopyQueue open closed state name value
       (CheckedBatch body pending removed witnessed countOf);
-  delayBatch name value state = delayBatchUsing checkedCopyQueue L.id state name value state;
-  delayBatchUsing (CopyQueue empty isEmpty insertCopies retain materialize) publish unchanged name value state = case state of {
+  delayBatch name value state = delayBatchUsing checkedCopyQueue L.id L.id state name value state;
+  delayBatchUsing (CopyQueue empty isEmpty insertCopies retain materialize) open closed unchanged name value state = case state of {
     CheckedBatch body replacements removed previousWitness previousCount ->
       let { witnessed target = IS.notMember (nameId target) removed && previousWitness target;
         countOf target = if IS.member (nameId target) removed then 0 else previousCount target;
@@ -1939,11 +1939,11 @@ module Bootstrap.LLVM.Optimize where {
           next = CheckedBatch body (insertCopies name copies count replacements)
         -- A closed copy changes only its own binder's count and witness.
         } in if IM.null (countIndex replacement)
-          then publish (next (IS.insert (nameId name) removed) previousWitness previousCount)
-          else publish (next IS.empty (afterCallBinding name replacement witnessed)
+          then closed (next (IS.insert (nameId name) removed) previousWitness previousCount)
+          else open (next IS.empty (afterCallBinding name replacement witnessed)
             (afterUseBinding name replacement count countOf));
         materialized = materialize replacements body;
-        begin tree = publish (beginBatch empty tree);
+        begin tree = open (beginBatch empty tree);
         ordinary = delayMaterializedLet True name value materialized (countOf name) witnessed queue begin;
         constructorValue = case useTerm value of {
           XEApp _ _ -> smallValue (useTerm value); _ -> False
@@ -1956,7 +1956,7 @@ module Bootstrap.LLVM.Optimize where {
       }
       else if uses < 2 || L.not (branchesToFreeValues value) then ordinary
       else let {
-        retained = publish (CheckedBatch (useLet name value body) (retain name value replacements)
+        retained = open (CheckedBatch (useLet name value body) (retain name value replacements)
           IS.empty (afterCallBinding name value witnessed) (afterUseBinding name value 1 countOf))
       } in if witnessed name then freshPure retained else do {
         shared <- specializeSharedValue name value materialized;
