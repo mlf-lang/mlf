@@ -1722,45 +1722,57 @@ module Bootstrap.LLVM.Optimize where {
     overlapsCounts = IM.foldrWithKey (\_ (UseCount name _) found -> M.member compareName name replacements || found) False counts
   } in M.null replacements || IM.null counts || L.not
     (if M.size replacements <= IM.size counts then overlapsReplacements else overlapsCounts);
-  materializeBodyWith checked replacements tree =
-    if checked && shareMaterialized replacements tree then (,) tree replacements else
+  materializeBodyWith checked = materializeUsing
+    (\replacements tree -> checked && shareMaterialized replacements tree)
+    (takeNamedCopy checked);
+  takeNamedCopy checked name replacements = case M.lookup compareName name replacements of {
+    Just ((:) value rest) -> Just ((,) value
+      (if checked && L.null rest then M.delete compareName name replacements
+       else M.insert compareName name rest replacements));
+    _ -> Nothing
+  };
+  materializeUsing :: forall q. (q -> UseTree -> Bool) -> (XName -> q -> Maybe ((,) UseTree q)) ->
+    q -> UseTree -> (,) UseTree q;
+  materializeUsing skip takeCopy replacements tree =
+    if skip replacements tree then (,) tree replacements else
     case useChildren tree of {
       UseLeaf -> case useTerm tree of {
-        XEVar name -> case M.lookup compareName name replacements of {
-          Just ((:) value rest) -> materializeBodyWith checked
-            (if checked && L.null rest then M.delete compareName name replacements
-             else M.insert compareName name rest replacements) value;
-          _ -> (,) tree replacements
+        XEVar name -> case takeCopy name replacements of {
+          Just ((,) value next) -> materializeUsing skip takeCopy next value;
+          Nothing -> (,) tree replacements
         };
         _ -> (,) tree replacements
       };
-      UseAbs name body -> let { next = materializeBodyWith checked replacements body }
+      UseAbs name body -> let { next = materializeUsing skip takeCopy replacements body }
         in (,) (useAbs name (L.fst next)) (L.snd next);
       UseApp function argument -> let {
-        first = materializeBodyWith checked replacements function;
-        next = materializeBodyWith checked (L.snd first) argument
+        first = materializeUsing skip takeCopy replacements function;
+        next = materializeUsing skip takeCopy (L.snd first) argument
       } in (,) (useApp (L.fst first) (L.fst next)) (L.snd next);
       UseLet name value body -> let {
-        first = materializeBodyWith checked replacements value;
-        next = materializeBodyWith checked (L.snd first) body
+        first = materializeUsing skip takeCopy replacements value;
+        next = materializeUsing skip takeCopy (L.snd first) body
       } in (,) (useLet name (L.fst first) (L.fst next)) (L.snd next);
       UseRec bindings body -> let {
-        first = materializePairsWith checked replacements bindings;
-        next = materializeBodyWith checked (L.snd first) body
+        first = materializePairsUsing (materializeUsing skip takeCopy) replacements bindings;
+        next = materializeUsing skip takeCopy (L.snd first) body
       } in (,) (useRec (L.fst first) (L.fst next)) (L.snd next);
       UseCase subject alternatives -> let {
-        first = materializeBodyWith checked replacements subject;
-        next = materializePairsWith checked (L.snd first) alternatives
+        first = materializeUsing skip takeCopy replacements subject;
+        next = materializePairsUsing (materializeUsing skip takeCopy) (L.snd first) alternatives
       } in (,) (useCase (L.fst first) (L.fst next)) (L.snd next)
     };
   materializePairs = materializePairsWith False;
   materializePairsWith :: forall a. Bool -> Map XName ([] UseTree) -> [] ((,) a UseTree) ->
     (,) ([] ((,) a UseTree)) (Map XName ([] UseTree));
-  materializePairsWith checked replacements entries = case entries of {
+  materializePairsWith checked = materializePairsUsing (materializeBodyWith checked);
+  materializePairsUsing :: forall q a. (q -> UseTree -> (,) UseTree q) -> q -> [] ((,) a UseTree) ->
+    (,) ([] ((,) a UseTree)) q;
+  materializePairsUsing visit replacements entries = case entries of {
     [] -> (,) [] replacements;
     (:) ((,) key value) rest -> let {
-      first = materializeBodyWith checked replacements value;
-      next = materializePairsWith checked (L.snd first) rest
+      first = visit replacements value;
+      next = materializePairsUsing visit (L.snd first) rest
     } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
   };
   materializePending :: PendingBody -> UseTree;
@@ -1780,7 +1792,9 @@ module Bootstrap.LLVM.Optimize where {
     (\copies uses -> queueSubstitution name copies uses pending) beginPending;
   delayLetWith :: forall a. Bool -> XName -> UseTree -> PendingBody -> Int -> (XName -> Bool) ->
     ([] UseTree -> Int -> a) -> (UseTree -> a) -> Fresh a;
-  delayLetWith checked name value pending uses witnessed queue begin =
+  delayLetWith checked name value pending = delayMaterializedLet checked name value
+    (materializePendingWith checked pending);
+  delayMaterializedLet checked name value body uses witnessed queue begin =
     let {
       eligible = case useTerm value of {
         XEAbs _ _ ->
@@ -1799,7 +1813,6 @@ module Bootstrap.LLVM.Optimize where {
       freshPure (queue (L.map indexUses copies) uses)
     }
     else do {
-      let { body = materializePendingWith checked pending };
       result <- rewriteUsed (useLet name value body);
       freshPure (begin result)
     };
@@ -1876,54 +1889,81 @@ module Bootstrap.LLVM.Optimize where {
         (\wanted -> M.findWithDefault compareName 0 wanted (pendingLimitedCounts pending)));
     freshPure (checkedBody result)
   };
+  -- The checked loop owns an integer queue. Keep the defining binder's
+  -- spelling in each slot for callers that inspect the public PendingBody.
+  data CheckedBatch q = CheckedBatch UseTree q (Map XName Int) (Set XName)
+    IntSet (XName -> Bool) (XName -> Int);
+  data CopyQueue q = CopyQueue q (q -> Bool) (XName -> [] UseTree -> q -> q) (q -> UseTree -> UseTree);
+  checkedCopyQueue = CopyQueue IM.empty IM.null
+    (\name copies -> IM.insert (nameId name) ((,) name copies)) materializeIndex;
+  namedCopyQueue = CopyQueue M.empty M.null (M.insert compareName)
+    (\queued body -> if M.null queued then body else L.fst (materializeBodyWith True queued body));
+  beginBatch empty body = CheckedBatch body empty (limitedUses body) (negativeCalls body) IS.empty
+    (\wanted -> negativeMemberUsing (\name -> usesName name body) wanted body) (checkedUseCount body);
+  batchBody (CheckedBatch body replacements counts calls _ _ _) =
+    PendingBody body (M.fromDistinctAscList (IM.elems replacements)) counts calls;
+  takeIndexedCopy name replacements = let { key = nameId name } in
+    case IM.lookup key replacements of {
+      Just ((,) binder ((:) value rest)) -> Just ((,) value
+        (if L.null rest then IM.delete key replacements else IM.insert key ((,) binder rest) replacements));
+      _ -> Nothing
+    };
+  materializeIndex replacements body = if IM.null replacements then body else L.fst
+    (materializeUsing (\queued tree -> IM.null queued || IM.disjoint queued (countIndex tree)) takeIndexedCopy replacements body);
+  materializeBatch (CheckedBatch body replacements _ _ _ _ _) = materializeIndex replacements body;
+  -- Callers can supply their own named PendingBody. Use its map directly,
+  -- including the original state when a dead binding leaves it untouched.
   delayCheckedPending name value state = case state of {
     CheckedPending pending witnessed countOf ->
       delayCheckedWith name value state pending IS.empty witnessed countOf;
     ClosedCheckedPending pending removed witnessed countOf ->
       delayCheckedWith name value state pending removed witnessed countOf
   };
-  delayCheckedWith name value state pending removed previousWitness previousCount = case pending of {
-    PendingBody body replacements counts calls ->
-      -- With no queued substitutions, the indexed body's existing 0/1/many
-      -- count suffices for all of the comparisons below.
+  delayCheckedWith name value state (PendingBody body replacements counts calls) removed witnessed countOf =
+    let { publish (CheckedBatch tree queued uses negative nextRemoved nextWitness nextCount) =
+          let { pending = PendingBody tree queued uses negative } in
+          if IS.null nextRemoved then CheckedPending pending nextWitness nextCount
+          else ClosedCheckedPending pending nextRemoved nextWitness nextCount
+    } in delayBatchUsing namedCopyQueue publish state name value
+      (CheckedBatch body replacements counts calls removed witnessed countOf);
+  delayBatch name value state = delayBatchUsing checkedCopyQueue L.id state name value state;
+  delayBatchUsing (CopyQueue empty isEmpty insertCopies materialize) publish unchanged name value state = case state of {
+    CheckedBatch body replacements counts calls removed previousWitness previousCount ->
       let { witnessed target = IS.notMember (nameId target) removed && previousWitness target;
         countOf target = if IS.member (nameId target) removed then 0 else previousCount target;
-        uses = if M.null replacements then useCount name body else countOf name;
-        -- A constructor applied only to atoms has no binders to freshen.
-        -- The ordinary rule substitutes it immediately. Queue its sole use
-        -- without rebuilding all later declarations and their use counts.
-        -- A closed replacement removes its own binder and contributes no free
-        -- names. Share the previous lookup functions across consecutive closed
-        -- replacements, recording the removed names in a single bitmap index.
+        -- Before the first substitution, the cached 0/1/many count suffices.
+        uses = if isEmpty replacements then useCount name body else countOf name;
         queue copies count = let { replacement = L.head copies;
-          next = queueSubstitution name copies count pending
+          next = CheckedBatch body (insertCopies name copies replacements)
+            (mergePendingUses (M.delete compareName name counts)
+              (M.map (\n -> L.min 4 (n * count)) (limitedUses replacement)))
+            (S.union compareName (S.delete compareName name calls) (negativeCalls replacement))
+        -- A closed copy changes only its own binder's count and witness.
         } in if IM.null (countIndex replacement)
-          then ClosedCheckedPending next (IS.insert (nameId name) removed) previousWitness previousCount
-          else CheckedPending next (afterCallBinding name replacement witnessed)
-            (afterUseBinding name replacement count countOf);
-        ordinary = delayLetWith True name value pending (countOf name) witnessed queue beginChecked;
+          then publish (next (IS.insert (nameId name) removed) previousWitness previousCount)
+          else publish (next IS.empty (afterCallBinding name replacement witnessed)
+            (afterUseBinding name replacement count countOf));
+        materialized = materialize replacements body;
+        begin tree = publish (beginBatch empty tree);
+        ordinary = delayMaterializedLet True name value materialized (countOf name) witnessed queue begin;
         constructorValue = case useTerm value of {
           XEApp _ _ -> smallValue (useTerm value); _ -> False
         } } in
-      -- The RHS has already been normalized. An unused binding costs no
-      -- fresh names and leaves the effective body and its queued copies intact.
-      if uses == 0 then freshPure state
+      if uses == 0 then freshPure unchanged
       else if uses == 1 && constructorValue then freshPure (queue [value] 1)
-      else if uses == 1 && M.null replacements then case moveSingleUse name value body of {
-        Just result -> freshPure (beginChecked result);
+      else if uses == 1 && isEmpty replacements then case moveSingleUse name value body of {
+        Just result -> freshPure (begin result);
         Nothing -> ordinary
       }
       else if uses < 2 || L.not (branchesToFreeValues value) then ordinary
       else let {
-        retained = CheckedPending (PendingBody (useLet name value body) replacements
+        retained = publish (CheckedBatch (useLet name value body) replacements
           (mergePendingUses (M.delete compareName name counts) (limitedUses value))
-          (S.union compareName (S.delete compareName name calls) (negativeCalls value)))
-          (afterCallBinding name value witnessed) (afterUseBinding name value 1 countOf)
+          (S.union compareName (S.delete compareName name calls) (negativeCalls value))
+          IS.empty (afterCallBinding name value witnessed) (afterUseBinding name value 1 countOf))
       } in if witnessed name then freshPure retained else do {
-        -- All calls with the same outer arguments can still share a single
-        -- specialized result. Inspect the effective body before deciding.
-        shared <- specializeSharedValue name value (materializePendingWith True pending);
-        freshPure (case shared of { Just result -> beginChecked result; Nothing -> retained })
+        shared <- specializeSharedValue name value materialized;
+        freshPure (case shared of { Just result -> begin result; Nothing -> retained })
       }
   };
   -- Delay only while unwinding a contiguous nonrecursive let-body chain.
@@ -1931,9 +1971,10 @@ module Bootstrap.LLVM.Optimize where {
   -- materialized body. RHS normalization still precedes body normalization.
   passPendingRaw :: XErased -> Fresh PendingBody;
   passPendingRaw = passPendingFor False;
+  passCheckedBatch = passPendingWith True (beginBatch IM.empty) delayBatch;
   passPendingFor checked expression = if checked then do {
-    result <- passPendingWith True beginChecked delayCheckedPending expression;
-    freshPure (checkedBody result)
+    result <- passCheckedBatch expression;
+    freshPure (batchBody result)
   } else passPendingWith False beginPending delayOwnedLet expression;
   -- An adjacent, nonrecursive local function can be inlined twice when both
   -- arms call it. Keep one call and force the condition before its entry.
@@ -1975,9 +2016,12 @@ module Bootstrap.LLVM.Optimize where {
   passOwnedRaw :: XErased -> Fresh UseTree;
   passOwnedRaw = passOwnedFor False;
   passOwnedFor checked expression = case expression of {
-    XELet _ _ _ -> do {
-      pending <- passPendingFor checked expression;
-      freshPure (materializePendingWith checked pending)
+    XELet _ _ _ -> if checked then do {
+      batch <- passCheckedBatch expression;
+      freshPure (materializeBatch batch)
+    } else do {
+      pending <- passPendingRaw expression;
+      freshPure (materializePending pending)
     };
     _ -> do {
       normalized <- case expression of {
