@@ -197,13 +197,18 @@ qualified simply because its marker or GHC typecheck passes.
 
 ## Bootstrap, packaging and runtime
 
-The released 0.3.0 seed rejects `::`, so it cannot compile the final files.
-The committed, source-complete legacy bridge is an isolated bootstrap input.
-It must include the revised frontend/builtin support, be buildable from the
-released seed using its own legacy implementation syntax, and then compile the
-same final shared files used by GHC. Its archive, reviewable patch, source hashes
-and tool receipts are committed. No mutable old branch or reverse-translator is
-a normal build dependency. Internal bootstrap compatibility is not a public
+The original 0.3.0 seed rejects `::`, so the proposed 0.3.0 route prepared and
+probed an isolated source-complete legacy bridge. The description below records
+that historical bridge design, not the current
+[temporary seed procedure](Bootstrap-and-CI.md#current-temporary-seed).
+The bridge was designed to include the revised frontend/builtin support, build
+from the released seed using its own legacy implementation syntax, and compile
+the same final shared files used by GHC. Its archive, reviewable patch
+reproduction, source hashes, and bounded probe receipts were committed for that
+investigation (recorded with `bootstrap_qualified: false`, verifying bridge
+reproduction and probes rather than a completed released-seed bootstrap of the
+final shared sources). No mutable old branch or
+reverse-translator is a normal build dependency. Internal bootstrap compatibility is not a public
 promise to preserve every old syntax/API combination indefinitely.
 
 Native manifests, Cabal and the direct GHC builder describe one closed module
@@ -261,8 +266,11 @@ platform-limited gates remain explicit.
 
 At source checkpoint `98d6df3`, the complete GHC O0 producer and its 94-module
 name-resolution gate passed, followed by all 12 authenticated direct runtime
-commands and 90 TupleList checks. This supersedes the earlier O0 timeout status
-above, not the pending O2/native/full-guest qualification requirements. See
-[the current recovery checkpoint](README.md#current-recovery-checkpoint) for
-exact scope, timings and source-bound receipts. The seed/manager identity and
+commands and 90 TupleList checks. At the time of that O0 report, this
+superseded the earlier O0 timeout status above while O2, native, and full-guest
+qualification remained pending; the same source checkpoint subsequently
+completed the direct GHC O2 checks, while released-seed/native bootstrap and
+full guest qualification remained separate. See
+[the historical 94-module checkpoint](README.md#historical-qualified-host-checkpoint-before-metadata-repair) for
+exact scope, timings, O2 results, and source-bound receipts. The seed/manager identity and
 timed-caller fixes are documented in [Bootstrap and CI](Bootstrap-and-CI.md).

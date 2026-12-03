@@ -5,6 +5,14 @@
 > References to those files below describe historical evidence that is not
 > available in this repository; retained summaries are not independent access
 > to the original raw records.
+>
+> **Reader note:** The October 19 and October 18 report narratives below are
+> preserved verbatim. Links under `results/` (including the October 19 full
+> report, sample/context JSONs, and the October 18 `bench-final.json`,
+> `bench-output-sha256.json`, and `summary.json` containing per-workload MADs)
+> refer to files removed from this branch and its Git history; the hosted
+> GitHub Actions run `39169819058` and the published summary tables remain
+> readable.
 
 
 This report measures the earlier per-module pipeline. The current crate
