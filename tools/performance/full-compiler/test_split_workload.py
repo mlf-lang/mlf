@@ -20,7 +20,8 @@ class FrozenWorkload(unittest.TestCase):
             entry.parent.mkdir(parents=True)
             entry.write_text('module MLF.Entry.Emlf where\nimport qualified Leaf\n')
             leaf = lib / 'Leaf.hs'
-            leaf.write_text('module Leaf where\nimport qualified MLF.Primitive\n')
+            leaf.write_text('module Leaf where\nimport qualified MLF.Primitive\n-- \u2713\n',
+                            encoding='utf-8', newline='\n')
             (lib / 'Extra.hs').write_text('module Extra where\n')
             library = dict(name='support', version='1', dependencies={},
                            library=dict(modules={'Leaf': 'Leaf.hs', 'Extra': 'Extra.hs'}))
@@ -44,6 +45,12 @@ class FrozenWorkload(unittest.TestCase):
             out = base / 'projection'
             data = prepare(source, out, ref)
             self.assertEqual(data['module_count'], 2)
+            for name in ('mlf-package.json', 'lib/mlf-package.json', 'workload.json'):
+                encoded = (out / name).read_bytes()
+                self.assertTrue(encoded.endswith(b'\n'))
+                self.assertNotIn(b'\r', encoded)
+            self.assertEqual(json.loads((out / 'mlf-package.json').read_bytes())['executables']['emlf']['main'],
+                             'src/MLF/Entry/Emlf.hs')
             self.assertEqual(data['crates'][-1]['dependencies'], ['support/1/library'])
             self.assertFalse((out / 'lib/Extra.hs').exists())
             self.assertEqual(source_roots(out, data['modules']), [str(out / 'lib'), str(out / 'src')])

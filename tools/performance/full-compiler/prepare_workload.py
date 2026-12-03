@@ -6,7 +6,7 @@ import argparse,hashlib,json,re
 
 def freeze(source,label):
     source=source.resolve()
-    manifest=json.loads((source/'shared-sources.json').read_text())
+    manifest=json.loads((source/'shared-sources.json').read_text(encoding='utf-8'))
     known={x['module']:x for x in manifest['modules']}
     if len(known)!=len(manifest['modules']):raise ValueError('duplicate shared module')
     active=set();seen=set();outside=set();order=[]
@@ -15,7 +15,7 @@ def freeze(source,label):
         if name not in known:outside.add(name);return
         if name in active:raise ValueError('cyclic shared imports: '+name)
         active.add(name)
-        for dependency in re.findall(r'(?m)^\s*import\s+(?:qualified\s+)?([A-Z][\w.]*)',(source/known[name]['path']).read_text()):
+        for dependency in re.findall(r'(?m)^\s*import\s+(?:qualified\s+)?([A-Z][\w.]*)',(source/known[name]['path']).read_text(encoding='utf-8')):
             visit(dependency)
         active.remove(name);seen.add(name);order.append(name)
     entry='MLF.Entry.Emlf';visit(entry)

@@ -64,23 +64,23 @@ def prepare(source, output, revision):
         manifest = {k: data[k] for k in ('format', 'name', 'version', 'source-syntax') if k in data}
         deps = [manifests[ownership[key]]['name'] for key in row['dependencies']]
         manifest['dependencies'] = {name: data['dependencies'][name] for name in deps}
-        paths_by_module = {k: str(Path(v).relative_to(path.parent)) for k, v in row['modules'].items()}
+        paths_by_module = {k: Path(v).relative_to(path.parent).as_posix() for k, v in row['modules'].items()}
         if path == source / 'mlf-package.json':
             executable = dict(data['executables']['emlf'])
             main = paths_by_module.pop(frozen['entry'])
-            if main != executable['main']:
+            if main != Path(executable['main']).as_posix():
                 raise ValueError('unexpected executable entry')
-            executable.update(dependencies=deps, modules=paths_by_module)
+            executable.update(main=main, dependencies=deps, modules=paths_by_module)
             manifest['executables'] = {'emlf': executable}
         else:
             manifest['library'] = {**data['library'], 'modules': paths_by_module}
-        (output / path.relative_to(source)).write_text(json.dumps(manifest, indent=2) + '\n')
+        (output / path.relative_to(source)).write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8', newline='\n')
         boundaries.append(dict(crate=row['id'], dependencies=row['dependencies'], modules=sorted(row['modules'])))
     identity = {k: frozen[k] for k in ('baseline_ref', 'module_count', 'source_bytes', 'entry')}
     identity['modules'] = [{k: m[k] for k in ('module', 'relative', 'sha256', 'bytes')}
                            for m in frozen['modules']]
     identity['crates'] = boundaries
-    (output / 'workload.json').write_text(json.dumps(identity, indent=2) + '\n')
+    (output / 'workload.json').write_text(json.dumps(identity, indent=2) + '\n', encoding='utf-8', newline='\n')
     return identity
 
 

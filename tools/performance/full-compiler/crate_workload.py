@@ -12,7 +12,7 @@ def partition(source, workload):
     target = {row['module']: Path(row['source']) for row in workload['modules']}
 
     def read(path):
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding='utf-8'))
         manifests[path] = data
         return data
 
