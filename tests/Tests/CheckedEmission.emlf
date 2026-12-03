@@ -5,6 +5,10 @@ import qualified Bootstrap.Compiler as C
 import qualified Bootstrap.LLVM as LLVM
 import qualified Bootstrap.X.Checked as Checked
 import qualified Bootstrap.X.Check as Check
+import qualified Bootstrap.X.Syntax as X
+import qualified Bootstrap.X.Type as T
+import qualified Bootstrap.Data as D
+import qualified Bootstrap.Map as M
 import qualified Tests.Helpers as H
 import qualified Tests.System as System
 import qualified Package.OS as O
@@ -13,7 +17,8 @@ suite : [] ((,) String (IO ()))
 suite = (:) ((,) "checked emission agrees with raw independently checked emission" agreement)
   ((:) ((,) "external xMLF emission still rejects malformed terms" rejects)
   ((:) ((,) "checked emission still enforces IO entry types" ioEntry)
-  ((:) ((,) "checked witness and compilation constructors are private" opaque) [])))
+  ((:) ((,) "declaration and parameter spines preserve semantics at 6000+ depth" declarationSpineSemantics)
+  ((:) ((,) "checked witness and compilation constructors are private" opaque) []))))
 
 agreement : IO ()
 agreement = S.mapM_ (\source -> do
@@ -53,3 +58,93 @@ opaque = System.withScratch (\directory -> S.mapM_ (\((,) moduleName constructor
     Left (CompileError ModuleResolution message) -> H.assert (H.contains "not in scope" message || H.contains "not exported" message) ("unexpected privacy error: " ++ message)
     _ -> H.fail "private checked constructor escaped module resolution")
   ((:) ((,) "Bootstrap.X.Checked" "CheckedTerm") ((:) ((,) "Bootstrap.Compiler" "Compilation") [])))
+
+buildDeclSpine : Int -> XTerm -> XTerm
+buildDeclSpine n acc =
+ if n <= 0 then acc
+ else if remInt n 6 == 0
+ then buildDeclSpine (n - 2) (XLetRec ((:) ((,,) (XName (n - 1) "r") (XCon "Int" []) (XIntTerm (n - 1))) ((:) ((,,) (XName n "r") (XCon "Int" []) (XIntTerm n)) [])) acc)
+ else buildDeclSpine (n - 1) (XLet (XName n "d") (XIntTerm n) acc)
+
+buildAbsSpine : Int -> XTerm -> XTerm
+buildAbsSpine n acc =
+ if n <= 0 then acc
+ else buildAbsSpine (n - 1) (XAbs (XName (100000 + n) "p") (XCon "Int" []) acc)
+
+verifyAscendingIds : Int -> [] ((,) XName XType) -> Bool
+verifyAscendingIds expected entries = case entries of
+ [] -> expected == 7201
+ (:) ((,) (XName ident _) _) rest -> ident == expected && verifyAscendingIds (expected + 1) rest
+
+countArrows : Int -> XType -> Int
+countArrows acc ty = case ty of
+ XArrow _ next -> countArrows (acc + 1) next
+ _ -> acc
+
+declarationSpineSemantics : IO ()
+declarationSpineSemantics = do
+ let unitTerm = XConstructor "()" []
+ let intTy = XCon "Int" []
+ let boolTy = XCon "Bool" []
+ let strTy = XCon "String" []
+ let unitTy = XCon "()" []
+ -- 1. 6,000 nested XLet/XLetRec layers (7,200 bindings) + deep XAbs spine.
+ let deepDecl = buildDeclSpine 7200 unitTerm
+ case Check.checkClosedWithBindings deepDecl of
+  Right ((,) ty (Right bindings)) -> do
+   H.assert (T.alphaEq ty unitTy) "deep declaration spine result type mismatch"
+   H.assert (verifyAscendingIds 1 bindings) "deep declaration spine binding order mismatch"
+  _ -> H.fail "deep 6000-layer declaration spine check failed"
+ let deepAbs = buildAbsSpine 6000 unitTerm
+ case Check.checkClosedWithBindings deepAbs of
+  Right ((,) ty (Right bindings)) -> do
+   H.assert (countArrows 0 ty == 6000) "deep parameter spine arrow depth mismatch"
+   H.assert (S.null bindings) "deep parameter spine unexpected bindings"
+  _ -> H.fail "deep 6000-layer parameter spine check failed"
+ -- 2. Open-type-before-later-type-error priority: outer Left wins over inner open-type.
+ let openVar = XTyVar 1
+ let openParam = XName 1 "openParam"
+ let openEnv = XEnv (M.singleton openVar XBot) (M.singleton openParam (XVar openVar))
+ let openBeforeTypeErr = XLet (XName 2 "openBind") (XVarTerm openParam) (XLet (XName 3 "bad") (XApp (XIntTerm 1) (XIntTerm 2)) unitTerm)
+ case Check.inferDeclarationSpine D.emptyDataEnv openEnv openBeforeTypeErr of
+  Left message -> H.assert (eqString message "application of a non-function") ("wrong outer error: " ++ message)
+  _ -> H.fail "open-type binding masked later outer type error"
+ -- 3. Open-type-before-non-unit-terminal priority: inner open-type wins over non-unit terminal.
+ let openBeforeNonUnit = XLet (XName 2 "openBind") (XVarTerm openParam) (XIntTerm 42)
+ case Check.inferDeclarationSpine D.emptyDataEnv openEnv openBeforeNonUnit of
+  Right ((,) ty (Left message)) -> do
+   H.assert (T.alphaEq ty intTy) "open-before-non-unit type mismatch"
+   H.assert (eqString message "inference binding has an open type") ("wrong inner error priority: " ++ message)
+  _ -> H.fail "open-type binding did not take priority over non-unit terminal"
+ let closedBeforeNonUnit = XLet (XName 2 "okBind") (XIntTerm 1) (XIntTerm 42)
+ case Check.inferDeclarationSpine D.emptyDataEnv Check.emptyEnv closedBeforeNonUnit of
+  Right ((,) ty (Left message)) -> do
+   H.assert (T.alphaEq ty intTy) "closed-before-non-unit type mismatch"
+   H.assert (eqString message "invalid inference fragment: expected declarations ending in ()") ("wrong terminal error: " ++ message)
+  _ -> H.fail "closed bindings before non-unit terminal did not report terminal error"
+ -- 4. XLetRec binding order and duplicate/shadowed binder rejection.
+ let recOrder = XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 1)) ((:) ((,,) (XName 11 "b") boolTy (XBoolTerm true)) ((:) ((,,) (XName 12 "c") strTy (XStringTerm "ok")) []))) (XLet (XName 13 "d") (XIntTerm 2) unitTerm)
+ case Check.checkClosedWithBindings recOrder of
+  Right ((,) _ (Right bindings)) -> do
+   let ids = S.map (\((,) (XName ident _) _) -> ident) bindings
+   H.assert (S.eqList eqInt ids ((:) 10 ((:) 11 ((:) 12 ((:) 13 []))))) "XLetRec binding export order mismatch"
+  _ -> H.fail "XLetRec binding order check failed"
+ let dupRec = XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 1)) ((:) ((,,) (XName 10 "a") intTy (XIntTerm 2)) [])) unitTerm
+ case Check.checkClosedWithBindings dupRec of
+  Left message -> H.assert (eqString message "duplicate recursive binder") ("wrong duplicate rec error: " ++ message)
+  _ -> H.fail "duplicate recursive binder was not rejected"
+ let shadowedRec = XLet (XName 10 "a") (XIntTerm 1) (XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 2)) []) unitTerm)
+ case Check.checkClosedWithBindings shadowedRec of
+  Left message -> H.assert (eqString message "recursive binder already in scope") ("wrong shadowed rec error: " ++ message)
+  _ -> H.fail "shadowed recursive binder was not rejected"
+ -- 5. XAbs right-associative arrow construction and duplicate parameter rejection.
+ let absOrder = XAbs (XName 20 "x") intTy (XAbs (XName 21 "y") boolTy (XAbs (XName 22 "z") strTy unitTerm))
+ case Check.checkClosedWithBindings absOrder of
+  Right ((,) ty (Right bindings)) -> do
+   H.assert (T.alphaEq ty (XArrow intTy (XArrow boolTy (XArrow strTy unitTy)))) "XAbs arrow associativity mismatch"
+   H.assert (S.null bindings) "XAbs unexpected bindings"
+  _ -> H.fail "XAbs right-associativity check failed"
+ let dupAbs = XAbs (XName 20 "x") intTy (XAbs (XName 20 "x") boolTy unitTerm)
+ case Check.checkClosedWithBindings dupAbs of
+  Left message -> H.assert (eqString message "term binder already in scope") ("wrong duplicate param error: " ++ message)
+  _ -> H.fail "duplicate XAbs parameter was not rejected"
