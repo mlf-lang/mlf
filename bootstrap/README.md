@@ -1,19 +1,19 @@
 # MLF compiler written in MLF
 
-`Main.emlf` is the compiler entry point. `Bootstrap/` implements parsing,
-layout, modules, classes, graph inference, evidence, elaboration, independent
-xMLF checking, the interpreter, and LLVM generation in ordinary MLF. The
-Haskell compiler and historical Haskell/Python bootstrap harnesses have been
-removed. Bootstrap with an installed native MLF release; no GHC, Cabal, or
-Python is needed.
+[`MLF.Entry.Emlf`](MLF/Entry/Emlf.hs) is the compiler entry point. The
+[`Bootstrap.*` modules](../libraries/) implement parsing, layout, modules,
+classes, graph inference, elaboration, independent xMLF checking, interpretation,
+and LLVM generation. They use the `shared-haskell-v1` profile in `.hs` files
+compiled by both GHC 9.14.1 and MLF. The `.emlf` drivers and port fixtures
+in this directory run as MLF programs.
 
-From the repository root, follow the two native generations in the
-[root build instructions](../README.md#build-and-run). Clang/LLVM, GMP,
-`pkg-config`, and a local BDWGC installation are the native dependencies.
-`scripts/bootstrap-package.sh` builds the initial MLF package manager;
-subsequent builds and tests use `./mlfpkg`. The manager never downloads a
-compiler or native library. Set `MLF_GC_PREFIX` to your BDWGC installation,
-or provide its `bdw-gc.pc` metadata. All native builds use compact BDWGC allocation.
+From the repository root, follow the [build instructions](../README.md#build-and-run).
+`tools/shared/build_native_seed.py` builds the shared compiler and manager with
+GHC 9.14.1, then uses them to produce the native stage-1 tools.
+Subsequent builds and tests use `./mlfpkg` with that native pair. The manager
+uses locally installed tools and native libraries. Native builds require
+Clang/LLVM, GMP, `pkg-config`, and BDWGC for compact allocation.
+Set `MLF_GC_PREFIX` to your BDWGC installation or provide its `bdw-gc.pc` metadata.
 See [RUNTIME.txt](RUNTIME.txt) for the host primitives and allocator contract.
 
 Keep the input compiler and manager outside the candidate output directory:

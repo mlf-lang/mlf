@@ -19,7 +19,7 @@ main = do
   (:) "InferenceReference" rest -> case I.fixtures of
    Left error -> O.fatal error
    Right fixtures -> case rest of
-    [] -> S.mapM_ (\fixture -> putStrLn (I.report fixture)) fixtures
+    [] -> S.mapM_ (\fixture -> ioBind (I.report fixture) putStrLn) fixtures
     (:) "--generate" [] -> putStr (I.program fixtures)
     _ -> O.fatal "invalid inference reference arguments"
   _ -> O.fatal "invalid reference selection"

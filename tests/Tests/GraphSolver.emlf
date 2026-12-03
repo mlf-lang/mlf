@@ -15,6 +15,7 @@ import qualified Bootstrap.IntSet as IS
 import Bootstrap.Constraint
 import Bootstrap.Elaborate (reference, schemeType)
 import qualified Tests.Graph as G
+import qualified Bootstrap.Graph.ScopeIndex as Scope
 import qualified Bootstrap.Graph.Solver as Solver
 import qualified Bootstrap.Graph as NativeGraph
 import Tests.CoreHelpers (sourceConstraints)
@@ -298,7 +299,7 @@ auditOneScope : Bool -> Graph -> IO ()
 auditOneScope exhaustive graph = do
  solver <- H.right (Solver.prepare graph)
  let expected = Solver.scopeIndex solver
- S.mapM_ (\n -> H.assert (legacyScopeRoot expected n == Solver.scopeRoot expected n) "last-level selection changed a scope root") (IM.keys (Solver.scopeIntervals expected))
+ S.mapM_ (\n -> H.assert (legacyScopeRoot expected n == Scope.scopeRoot expected n) "last-level selection changed a scope root") (IM.keys (Solver.scopeIntervals expected))
  S.mapM_ (\changed -> do
   H.assert (H.eq (Solver.equalScopes changed expected) (Solver.scopesAgreeValidated (Solver.graph solver) changed)) "scope audit changed equality"
   let forged = Solver (Solver.graph solver) (Solver.structuralParents solver) (Solver.bindingChildren solver) changed

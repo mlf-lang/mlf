@@ -5,8 +5,7 @@
 module Bootstrap.ProcessHost where {
   import MLF.Primitive;
   import Bootstrap.Types;
-  -- The released seed uses bootstrap/seed-compat/Bootstrap/ProcessHost.emlf
-  -- only while compiling stage 1. Stage 2 uses this real runtime bridge.
+  -- Both hosts route interpreter process requests through MLF.Primitive.
   request :: String -> IO String;
   request = processSupervisor;
   begin :: IO String;
