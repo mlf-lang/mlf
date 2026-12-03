@@ -68,6 +68,12 @@ the producer runtime, and links the executable. Its receipt records the root
 identity, the runtime object digest and all four stage timings. Fixed
 dependencies and the crate descriptions are prepared before the timer.
 
+With `MLF_QUERY_PROFILE=1`, the compiler writes six query-region clocks to
+a `.query-profile` file beside each crate's `.queries` report. Match the crate
+identifier and the ordered group IDs and members before comparing these clocks
+across routes. The frozen 103-module comparison records one instrumented run per
+route alongside uninstrumented scheduler and compiler timings. [Query phase measurements](evidence/split-hosted-frozen103-matched-query-phases.json)
+
 The timed MLF command includes package scheduling, checked artifact admission,
 LLVM generation, object compilation, and native linking. The sampler retains
 the command, tool identities, cache inventory, process-tree RSS samples, CPU
