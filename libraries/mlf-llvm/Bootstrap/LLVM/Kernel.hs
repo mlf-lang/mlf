@@ -21,8 +21,14 @@ module Bootstrap.LLVM.Kernel where {
       PSubInt -> True;
       PMulInt -> True;
       PAndInt -> True;
+      POrInt -> True;
+      PXorInt -> True;
       PEqInt -> True;
       PLtInt -> True;
+      PUnsignedLtInt -> True;
+      PCountLeadingZerosInt -> True;
+      PCountTrailingZerosInt -> True;
+      PPopCountInt -> True;
       PIfThenElse -> True;
       PAddDouble -> True;
       PSubDouble -> True;
@@ -32,6 +38,20 @@ module Bootstrap.LLVM.Kernel where {
       PEqDouble -> True;
       PLtDouble -> True;
       PIntToDouble -> True;
+      _ -> False
+    };
+  safeShift :: Primitive -> [] XErased -> Bool;
+  safeShift p args =
+    case p of {
+      PShiftLInt -> nonnegativeShift args;
+      PShiftRInt -> nonnegativeShift args;
+      PUnsignedShiftRInt -> nonnegativeShift args;
+      _ -> False
+    };
+  nonnegativeShift :: [] XErased -> Bool;
+  nonnegativeShift args =
+    case args of {
+      (:) _ ((:) (XEInt n) []) -> (n >= 0);
       _ -> False
     };
   safeQuotient :: Primitive -> [] XErased -> Bool;
@@ -63,7 +83,8 @@ module Bootstrap.LLVM.Kernel where {
         case O.applications expression of {
           (,) (XEPrimitive p) args ->
             ((L.length args == P.primitiveArity p) &&
-             (L.all (scalarSeen fs seen) args && (safeScalarPrimitive p || safeQuotient p args)));
+             (L.all (scalarSeen fs seen) args &&
+              (safeScalarPrimitive p || (safeQuotient p args || safeShift p args))));
           (,) (XEConstructor c) args -> L.all (scalarSeen fs seen) args;
           (,) (XEVar n) args ->
             case M.lookup O.compareName n fs of {
