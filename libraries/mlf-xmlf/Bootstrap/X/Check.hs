@@ -552,50 +552,98 @@ module Bootstrap.X.Check where {
   -- Fragment-shape/closed-export requirements remain a separate result: an
   -- arbitrary valid closed term must not be rejected by Checked.check merely
   -- because it is not a linkable declaration fragment.
-  closedBindingInventory :: [] ((,) XName XType) ->
+  -- Walk both outer spines with direct tail recursion (no Either.(>>=)) so
+  -- arbitrarily deep checked declaration spines run in O(1) native stack.
+  reverseAppendEntries :: [] ((,) XName XType) -> [] ((,) XName XType) -> [] ((,) XName XType);
+  reverseAppendEntries entries rev = case entries of {
+    [] -> rev;
+    (:) entry rest -> reverseAppendEntries rest ((:) entry rev)
+  };
+  prependEntry :: XName -> XType ->
     Either String ([] ((,) XName XType)) -> Either String ([] ((,) XName XType));
-  closedBindingInventory entries remaining = do {
-    ensure (L.all (\entry -> S.null (T.freeVars (L.snd entry))) entries)
-      "inference binding has an open type";
-    rest <- remaining;
-    Right (L.append entries rest)
+  prependEntry name ty acc = case acc of {
+    Left err -> Left err;
+    Right rev ->
+      if S.null (T.freeVars ty)
+      then Right ((:) ((,) name ty) rev)
+      else Left "inference binding has an open type"
+  };
+  prependReversedEntries :: [] ((,) XName XType) ->
+    Either String ([] ((,) XName XType)) -> Either String ([] ((,) XName XType));
+  prependReversedEntries entries acc = case acc of {
+    Left err -> Left err;
+    Right rev ->
+      if L.all (\entry -> S.null (T.freeVars (L.snd entry))) entries
+      then Right (reverseAppendEntries entries rev)
+      else Left "inference binding has an open type"
+  };
+  inferDeclarationSpineLoop :: DataEnv -> XEnv ->
+    Either String ([] ((,) XName XType)) -> XTerm ->
+    Either String ((,) XType (Either String ([] ((,) XName XType))));
+  inferDeclarationSpineLoop ds env acc source = case source of {
+    XLet name rhs body ->
+      case inferLetBinding ds env name rhs of {
+        Left err -> Left err;
+        Right ty -> let {
+          nextTerms = M.insert X.compareName name ty (termEnv env);
+          nextAcc = prependEntry name ty acc
+        } in seq nextTerms (seq nextAcc
+          (inferDeclarationSpineLoop ds (XEnv (typeEnv env) nextTerms) nextAcc body))
+      };
+    XLetRec bindings body ->
+      case inferRecursiveScope ds env bindings of {
+        Left err -> Left err;
+        Right scope -> let {
+          nextAcc = prependReversedEntries (L.map bindingPair bindings) acc
+        } in seq nextAcc (inferDeclarationSpineLoop ds scope nextAcc body)
+      };
+    _ ->
+      case inferIn ds env source of {
+        Left err -> Left err;
+        Right ty -> let {
+          inventory = case acc of {
+            Left err -> Left err;
+            Right rev -> case source of {
+              XConstructor name [] -> if eqString name "()" then Right (L.reverse rev)
+                else Left "invalid inference fragment: expected declarations ending in ()";
+              _ -> Left "invalid inference fragment: expected declarations ending in ()"
+            }
+          }
+        } in Right ((,) ty inventory)
+      }
   };
   inferDeclarationSpine :: DataEnv -> XEnv -> XTerm ->
     Either String ((,) XType (Either String ([] ((,) XName XType))));
-  inferDeclarationSpine ds env source = case source of {
-    XLet name rhs body -> do {
-      ty <- inferLetBinding ds env name rhs;
-      answer <- inferDeclarationSpine ds
-        (XEnv (typeEnv env) (M.insert X.compareName name ty (termEnv env))) body;
-      Right ((,) (L.fst answer) (closedBindingInventory ((:) ((,) name ty) []) (L.snd answer)))
-    };
-    XLetRec bindings body -> do {
-      scope <- inferRecursiveScope ds env bindings;
-      answer <- inferDeclarationSpine ds scope body;
-      Right ((,) (L.fst answer) (closedBindingInventory (L.map bindingPair bindings) (L.snd answer)))
-    };
-    _ -> do {
-      ty <- inferIn ds env source;
-      let { inventory = case source of {
-        XConstructor name [] -> if eqString name "()" then Right []
-          else Left "invalid inference fragment: expected declarations ending in ()";
-        _ -> Left "invalid inference fragment: expected declarations ending in ()"
-      } };
-      Right ((,) ty inventory)
-    }
+  inferDeclarationSpine ds env source = inferDeclarationSpineLoop ds env (Right []) source;
+  wrapParameterTypes :: [] XType -> XType -> XType;
+  wrapParameterTypes revParams result = case revParams of {
+    [] -> result;
+    (:) arg rest -> wrapParameterTypes rest (XArrow arg result)
+  };
+  inferParameterSpineLoop :: DataEnv -> XEnv -> [] XType -> XTerm ->
+    Either String ((,) XType (Either String ([] ((,) XName XType))));
+  inferParameterSpineLoop ds env revParams source = case source of {
+    XAbs name ty body ->
+      case termType ds (typeEnv env) ty of {
+        Left err -> Left err;
+        Right _ ->
+          if M.member X.compareName name (termEnv env)
+          then Left "term binder already in scope"
+          else let {
+            nextTerms = M.insert X.compareName name ty (termEnv env);
+            nextParams = (:) ty revParams
+          } in seq nextTerms
+            (inferParameterSpineLoop ds (XEnv (typeEnv env) nextTerms) nextParams body)
+      };
+    _ ->
+      case inferDeclarationSpine ds env source of {
+        Left err -> Left err;
+        Right ((,) ty inventory) -> Right ((,) (wrapParameterTypes revParams ty) inventory)
+      }
   };
   inferParameterSpine :: DataEnv -> XEnv -> XTerm ->
     Either String ((,) XType (Either String ([] ((,) XName XType))));
-  inferParameterSpine ds env source = case source of {
-    XAbs name ty body -> do {
-      termType ds (typeEnv env) ty;
-      ensure (L.not (M.member X.compareName name (termEnv env))) "term binder already in scope";
-      answer <- inferParameterSpine ds
-        (XEnv (typeEnv env) (M.insert X.compareName name ty (termEnv env))) body;
-      Right ((,) (XArrow ty (L.fst answer)) (L.snd answer))
-    };
-    _ -> inferDeclarationSpine ds env source
-  };
+  inferParameterSpine ds env source = inferParameterSpineLoop ds env [] source;
   checkClosedWithBindings :: XTerm ->
     Either String ((,) XType (Either String ([] ((,) XName XType))));
   checkClosedWithBindings source = case source of {
