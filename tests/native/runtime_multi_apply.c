@@ -3,6 +3,15 @@
 #include <gc/gc.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+
+#ifdef MLF_ALLOCATION_AUDIT
+static unsigned constructed;
+void mlf_bench_constructed_node(int64_t identity) {
+    assert(identity == 17);
+    ++constructed;
+}
+#endif
 
 static unsigned single_hits;
 static unsigned multi_hits;
@@ -121,9 +130,29 @@ static MlfValue *gc_stress_multi(MlfEnv *env, MlfValue *const *args) {
 
 static const MlfMultiDesc gc_stress_desc = { 6, gc_stress_multi };
 
-int main(void) {
+static const MlfMultiDesc bad_arity_desc = { 1, add2_multi };
+
+int main(int argc, char **argv) {
     mlf_require_runtime_v6_abi();
     assert(sizeof(MlfMultiDesc) == 16);
+    const char *mode = argc >= 2 ? argv[1] : "success";
+    if (!strcmp(mode, "null-desc")) {
+        (void)mlf_closure_multi(add2_step1, NULL, NULL);
+        return 99;
+    }
+    if (!strcmp(mode, "bad-arity")) {
+        (void)mlf_closure_multi(add2_step1, NULL, &bad_arity_desc);
+        return 99;
+    }
+    if (!strcmp(mode, "non-function")) {
+        (void)mlf_apply2(mlf_integer("7"), mlf_integer("1"), mlf_integer("2"));
+        return 99;
+    }
+    if (!strcmp(mode, "null-args")) {
+        (void)mlf_apply_n(make_add2(mlf_integer("1")), 2, NULL);
+        return 99;
+    }
+    assert(!strcmp(mode, "success"));
 
     /* 1. CLOSURE_MULTI is WHNF for mlf_peek and mlf_force. */
     MlfValue *f = make_add2(mlf_integer("10"));
@@ -207,6 +236,9 @@ int main(void) {
     /* 9. Zero-argument mlf_apply_n simply forces the value. */
     assert(mlf_apply_n(thunk_f, 0, NULL) == mlf_force(thunk_f));
 
+#ifdef MLF_ALLOCATION_AUDIT
+    assert(constructed == 1);
+#endif
     puts("runtime multi-apply: CLOSURE_MULTI, mlf_apply1..4, mlf_apply_n and fallbacks passed");
     return 0;
 }
