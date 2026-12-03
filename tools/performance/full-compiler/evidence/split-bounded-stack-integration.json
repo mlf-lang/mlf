@@ -1,0 +1,101 @@
+{
+  "format": "split-post101-compiler-compatibility-v1",
+  "code_parents": [
+    "c568c5be8a92b90a0b0caf9647415b81137630b6",
+    "dbe6ba00e8c9f8eb659d447250d4725b639acd25"
+  ],
+  "measured_code_tree": "349511ecb90c5115f091ed5afac1f310ca84ade1",
+  "producer_sha256": "9ca2502a773e876b05a305861d8058c79cf45d5b2b8265034fbb050ad90ff227",
+  "platform": "x86_64 Linux on WSL2",
+  "worker_count": 1,
+  "guest_cpu": 5,
+  "stack_bytes": 8388608,
+  "canonical_builtin_regeneration": true,
+  "generated_benchmark_matrix": {
+    "pr_shapes": 108,
+    "upstream_shapes": 105,
+    "integrated_shapes": 109,
+    "cell_size": 5,
+    "source_inputs_and_oracles_sha256": "318eedd00c6e0e4ce19a2ddcf0917bfbe841a4ed1cd938f6264debd58e7a616a"
+  },
+  "registered_llvm_demand_checks": true,
+  "forced_application_runtime_cases": 36,
+  "ordinary_tail_suite": {
+    "cases": 66,
+    "gc_cases": 2,
+    "nonreturning_cases": 2,
+    "force_cases": 8
+  },
+  "bounded_stack": {
+    "iteration-O0": {
+      "cases": 126,
+      "modes": 21,
+      "stack_spreads_bytes": {}
+    },
+    "mixed-O0": {
+      "cases": 96,
+      "modes": 15,
+      "stack_spreads_bytes": {}
+    },
+    "iteration-O2": {
+      "cases": 126,
+      "modes": 21,
+      "stack_spreads_bytes": {}
+    },
+    "mixed-O2": {
+      "cases": 96,
+      "modes": 15,
+      "stack_spreads_bytes": {}
+    },
+    "deep-stack": {
+      "cases": 35,
+      "modes": 7,
+      "stack_spreads_bytes": {
+        "mapM_": 2928,
+        "discard": 3152,
+        "either": 2864,
+        "st": 3232,
+        "io": 2192,
+        "fold": 2080,
+        "mutual": 2720
+      }
+    }
+  },
+  "raw_bounded_reports_sha256": {
+    "iteration-O0": "816c504ff3082042d7486adb6906d5ecde6d239c8e1233a88c317ad7efded233",
+    "mixed-O0": "1cb4fb7671b8561d8edc330df29b6bc7c5effc8d055f270fc5a6bd407fefea29",
+    "iteration-O2": "1affce200137f15a597bd8fd62855a7973512a72395fe1e93ad038ebd24f0a81",
+    "mixed-O2": "5d33e81be5fdba7e6f10179d0d3e2e71bed8117d07e95ea119aad277ec0d7773",
+    "deep-stack": "dcf4c566433c3247ba76b3158ba11581ff56593a78e5b65459c165dd583e07c5"
+  },
+  "small_semantics": {
+    "modes_iteration": 21,
+    "modes_mixed_demand": 15,
+    "sizes": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      17
+    ],
+    "clang_optimization": [
+      "O0",
+      "O2"
+    ],
+    "iteration_gc_stress": true
+  },
+  "stack_scaling": {
+    "sizes": [
+      1024,
+      4096,
+      32769,
+      100000,
+      1000000
+    ],
+    "bound_bytes": 65536,
+    "calibration_passed": true
+  },
+  "reproduction": "Build the hosted compiler with tools/shared/build.py --bootstrap-only --optimization 2. Run tools/shared/test_ordinary_tail.py and the registered OptimizationLLVM checks against that compiler. Run the native-stack iteration and mixed-demand suites at O0 and O2, including --gc-stress for iteration. Run native-stack/calibrate.py and the iteration.py --pages command in tools/performance/native-stack/README.md on the same O2 program with the reported sizes, modes and stack limit.",
+  "scope": "Compiler compatibility and bounded stack on the measured modes. End-to-end self-compilation timing is tracked separately."
+}

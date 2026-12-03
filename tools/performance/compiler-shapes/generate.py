@@ -84,6 +84,31 @@ def program(family, n):
         return HEADER + 'import ImportedSteps;\nentry :: Int -> Int;\nentry x = runSteps x;\n' + MAIN
     elif family == 'imported_primitive_functions':
         return HEADER + 'import Accumulators;\nentry :: Int -> Int;\nentry x = total x;\n' + MAIN
+    elif family == 'ordinary_monadic_fold':
+        # Keep the method call and continuation in the generic source worker.
+        # An action returns its current input, avoiding a deferred numeric sum.
+        declarations = r"""
+data Check a = Stop Int | Good a;
+instance Functor Check where {
+  fmap f action = case action of { Stop e -> Stop e; Good x -> Good (f x) }
+};
+instance Applicative Check where {
+  pure = Good;
+  (<*>) action value = case action of { Stop e -> Stop e; Good f -> fmap f value }
+};
+instance Monad Check where {
+  (>>=) action next = case action of { Stop e -> Stop e; Good x -> next x }
+};
+foldM :: forall (m :: (* -> *)) a b. Monad m => (a -> b -> m a) -> a -> [b] -> m a;
+foldM f acc xs = case xs of {
+  [] -> return acc;
+  (:) y ys -> f acc y >>= (\z -> foldM f z ys)
+};
+countdown n = if n <= 0 then [] else (:) n (countdown (n - 1));
+step stop _ y = if y == stop then Stop y else Good y;
+"""
+        expression = (f'case foldM (step x) 0 (countdown {n}) of '
+                      '{ Stop y -> 0 - y; Good y -> y }')
     elif family == 'tail_forwarding_import':
         return HEADER + 'import ForwardWalk;\nentry :: Int -> Int;\nentry x = runWalks x;\n' + MAIN
     elif family == 'constructor_alias_spine':
@@ -1336,6 +1361,8 @@ def expected(family, n, x):
         return (value + 2**63) % 2**64 - 2**63
     if family == 'tail_forwarding_import':
         return n * (x + 1)
+    if family == 'ordinary_monadic_fold':
+        return -x if 1 <= x <= n else int(n > 0)
     if family == 'constructor_alias_spine':
         return (x + 2 + 2 * (n // 7) + 2**63) % 2**64 - 2**63
     if family == 'distinct_string_rows':
