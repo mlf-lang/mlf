@@ -21,7 +21,7 @@ integrating the split libraries and parallel-build changes are recorded in the
 execution-profile concepts; this workflow owns its actual CI selections.
 
 The `CI` workflow runs on every pull request, merge queue group and push to
-`main`. Its stable aggregate check is **PR gate**. It requires all of:
+`main`. Its stable aggregate check is **PR gate**. Normal runs cover these areas.
 
 - **Release metadata**: version/manifest consistency, shell syntax, benchmark
   provenance, smoke-receipt failure regressions and checksum-pinned actionlint
@@ -36,58 +36,77 @@ The `CI` workflow runs on every pull request, merge queue group and push to
 - **Native async completions**: traced completion storage, the real IO-driver
   primitive ABI, forced collection and timers on Linux. The Windows runtime job
   also executes these probes with its pinned native dependencies.
-- **Async interpreter and native parity**: a two-stage, primitive-aware Linux
-  compiler bootstrap followed by typed completion, process and Task language
-  suites on the interpreter and LLVM runtime, plus a fresh checked-package
-  consumer, exact cache replay and interface-opacity rejections. Pull requests
-  omit these expensive steps by default and record `not-executed`. Maintainers
-  explicitly opt in by applying the `ci:async-parity` label.
+- **Async interpreter and native parity** uses GHC-built checkout tools for
+  typed completion, process and Task language suites on the interpreter and
+  LLVM runtime, plus a fresh checked-package consumer, exact cache replay and
+  interface-opacity rejections.
+
+## Reading the PR gate
 
 The aggregate runs even when a prerequisite fails. On an ordinary run,
-every required job must report `success`, including each compiler preparation
-and backend job described below. Required pull-request and merge-queue jobs
+all 14 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml)
+must report `success`. The gate requires three `verified: passed` receipts
+from `routine-checks`, `parity-checks` and `lifecycle-checks`. Each of the
+eight `shard_N` outputs must equal its shard number as a string.
+
+Maintainers can apply `ci:skip` to a PR. The gate then requires the same set
+of jobs to report `skipped` and records the skip in the run summary. A green
+**PR gate** confirms only the skip. CI skips the entire `async-language`
+job, including its selector, even when `ci:async-parity` is present.
+
+Adding or removing either CI label cancels an in-progress run in the PR ref's
+`CI` group. Removing `ci:skip` starts normal checks with the remaining labels.
+Other label changes use a group per run and skip the aggregate as **Unrelated
+PR label**. The [formatter](../.github/workflows/formatter-compatibility.yml)
+and, on matching PR paths, the [macOS toolchain](../.github/workflows/macos-toolchain.yml)
+and [pinned dependency](../.github/workflows/macos-dependencies.yml) workflows
+honor `ci:skip` and treat all other label changes as unrelated.
+
+Merge groups and pushes to `main` use the normal gate. Required PR and merge-queue jobs
 use Linux or Windows, so the smaller macOS runner pool cannot queue the merge
 gate. Main pushes and non-Windows-only manual runs additionally execute the
 runner, native async and complete async-language gates on macOS; every selected
 matrix entry must pass.
-Failed, cancelled or skipped prerequisites cannot produce a passing gate.
 There are no path filters on the required workflow or lightweight native
-checks. The async-language job itself always participates in the gate;
-only its expensive steps can be omitted after a successful explicit policy decision.
-Manual dispatches retain
-the Windows-only mode; either `full_validation` or the compatible `self_host`
-input runs complete qualification, including Benchmark Game. Their skipped aggregate
+checks. A manual `windows_runtime_only` run selects release metadata and the
+native Windows runtime job. Otherwise `full_validation` or `self_host` requests
+complete qualification. The skipped aggregate on every manual dispatch
 is named **Manual CI summary**, so it cannot satisfy the required **PR gate**.
 
 ### Explicit PR async parity
 
-Expensive async interpreter/native parity is off for every PR by default,
+Expensive async interpreter/native parity is off for ordinary PRs by default,
 including compiler, runtime and async changes. Add the `ci:async-parity` label to
-explicitly request it; label addition/removal triggers CI again. Opt-in runs the
+explicitly request it. Opt-in runs the
 campaign even for documentation-only changes. Main pushes, merge queues and
 non-Windows-only manual runs retain async coverage. Fast runtime, build-runner,
 metadata and source-smoke checks are unchanged.
 
-The cheap async policy job remains part of the aggregate gate.
+On a normal PR run the required `async-language` job runs its selector.
 Malformed or missing PR event/commit/label metadata fails the cheap selector
 without executing parity; the strict aggregate then fails.
-Its uploaded decision states `not-executed` when parity is omitted; this is not
-an async pass or full qualification. See [the exact policy](ci-async-policy.md).
+A successful opt-out records `parity_execution: not-executed` and lets the job
+pass with the expensive steps skipped. See [the exact policy](ci-async-policy.md).
 The older dated change-scope census is historical; its checker reports current
 selector identities separately and requires the current policy controls.
-### Current seed
+
+## Current seed
 
 The macOS producer builds the temporary native seed from GHC 9.14.1 and the
 checkout's locked target graph. Linux and Windows link the checked portable
 LLVM on their own platforms. The native timing, qualification and packaging
-gates then exercise those candidates. See the [bootstrap contract](shared-source/Bootstrap-and-CI.md).
+gates then exercise those candidates (separate from the PR and merge-queue
+gate above). See the [bootstrap contract](shared-source/Bootstrap-and-CI.md).
 
 ## Enforce before merging
 
-Require **PR gate** from GitHub Actions in the branch protection rule or ruleset
-for `main`. Enable the requirement for branches to be up to date, or use the
-merge queue (`merge_group` is already supported). A workflow file cannot itself
-configure repository branch protection.
+The active ruleset for `main` (`#25633210`) requires **PR gate** from GitHub
+Actions with strict up-to-date branch checks enabled alongside the GitHub Merge
+Queue (`REBASE`, `HEADGREEN`, 180-minute check response timeout). A green
+`ci:skip` **PR gate** on a pull request only satisfies the PR-level check and
+does not carry over to the merge queue SHA; once enqueued, the `merge_group`
+head must pass the normal **PR gate**. A workflow file cannot itself configure
+repository branch protection.
 
 ## Required compiler source coverage
 
@@ -103,7 +122,7 @@ runtime/headers, trace source, native environment, host toolchain and O0
 producer binaries) before any shard starts. This optional warm step can fail
 independently of the backend suite build.
 
-Eight GHC O0 jobs select disjoint backend families in catalog order. Shard 2
+GHC O0 shards select disjoint backend families in catalog order. Shard 2
 requires the successful parity receipt and shard 3 requires the lifecycle
 receipt. Each preparation records its result before uploading evidence.
 If that upload alone fails, the corresponding shard can still run for
@@ -111,9 +130,8 @@ diagnostics, and the failed preparation job fails the PR gate. A failed
 campaign or a cancelled run blocks the corresponding shard. Shards 1,
 4, 5, 6, 7, and 8 start after O0 and the shared suite finish.
 That preserves backend diagnostics on shard 1 if an independent routine
-check fails. GHC O2 runs its optimizer profile independently. The PR gate
-checks the three preparation receipts and all eight shard outputs. Each
-shard publishes its output only after reconciling case IDs, labels and both
+check fails. GHC O2 runs its optimizer profile independently. Each shard
+publishes its output only after reconciling case IDs, labels and both
 observations for every catalog coordinate.
 
 The backend suite producer receives the current run's GHC O0 tools and builds
@@ -179,17 +197,20 @@ with strict warnings on Ubuntu 24.04. It checks bounded scheduling,
 protocol validation, deadlines, cancellation and descendant cleanup. These
 process checks do not require bootstrapping the compiler or package manager. The dynamic
 suite compiles the reusable supervisor directly and covers the scope API as well
-as the preserved static adapter. Compiler/interpreter parity requires the
-separate new-primitive bootstrap and MLF-level suite; the C jobs alone do not
-claim it. The separate required async language job supplies that evidence using
+as the preserved static adapter. Compiler/interpreter parity is tested by the MLF-level async language campaign
+rather than the C jobs alone; its setup builds the checkout's GHC-hosted `emlf`
+and `mlfpkg` alongside the C-compiled scheduler rather than running a
+historical two-stage native bootstrap. When selected, the async language
+campaign supplies that evidence using
 `tools/shared/prepare_async_ghc.py`, `tests/fixtures/async-completion/check.sh`,
 `tools/release/test-async-process.sh` and `tools/release/test-async-task.sh`.
 `tools/release/test-async-package.sh` separately builds a native consumer through
 the real checked library interfaces, replays its cache and rejects access to
 hidden constructors and mixed-type fibers through those same interfaces.
-Its GHC producer supplies the matching compiler, package manager and scheduler; the
-existing compiler source-smoke job and its 900-second command watchdog are
-unchanged. A source-smoke timeout remains a failing prerequisite even when all
+Its GHC producer (`tools/shared/prepare_async_ghc.py`) supplies the matching
+GHC-hosted compiler and package manager, while the job separately compiles the
+C scheduler (`mlf-build-runner`); the existing compiler source-smoke check in
+`routine-checks` and its 900-second command watchdog are unchanged. A source-smoke timeout remains a failing prerequisite even when all
 async checks pass. The language job uploads immutable snapshot identities,
 compiler hashes, build reports and per-suite command/observation receipts.
 It requires every suite's fail-closed `complete` field and backend inventory,
@@ -212,10 +233,8 @@ PR/push correctness checks, timed smoke and compatibility/bootstrap remain.
 Explicit manual `CI` dispatch with `full_validation=true` or `self_host=true`
 (and without `windows_runtime_only`) retains the complete graph with
 `build_packages=false`. No automatic restoration or A/B run is scheduled.
-It runs independently of the narrower PR gate, using read-only repository and
-Actions permissions. Pull requests and merge queue groups keep the six checks
-above, including the policy-aware async-language gate (always bootstrapped for
-merge queues; pull requests run its heavy steps only with explicit opt-in).
+It runs independently of the [PR gate](#reading-the-pr-gate), using read-only
+repository and Actions permissions.
 Manual `CI` with `full_validation=true` exercises this exact complete graph on a
 feature branch without creating SDK archives or publishing anything.
 
@@ -355,7 +374,7 @@ python3 -B tools/testing/run.py release-native-ci-partition --exact release/nati
 ```
 
 The metadata job also runs `release-unit-evidence` with jq 1.8.2 first on
-`PATH`. The O0 routine shard runs the build-receipt regression against its
+`PATH`. The O0 `routine-checks` job runs the build-receipt regression against its
 own GHC-built helper:
 
 ```sh
@@ -372,10 +391,17 @@ The [developer checks](../CONTRIBUTING.md) expose their own selectors, for examp
 
 ## Timing and evidence
 
-The required **Compiler source smoke** job has a twenty-minute hard limit, including
-dependency setup, seed verification and evidence upload. It installs only GMP;
-interpreting the harness does not need LLVM, BDWGC development files or pkg-config.
-The collector uses `GC_FREE_SPACE_DIVISOR=2`. A local run passed in 115 seconds
+Currently, `routine-checks` runs the authenticated compiled `source-smoke`
+runner inside its 360-minute job limit (installing the pinned GHC SDK, with a
+900-second command watchdog for `source-smoke`) and uploads
+`source-smoke-evidence-ghc-O0-checks-routine`.
+
+The historical **Compiler source smoke** observations below come from earlier
+revisions of the standalone interpreted-harness job as its setup evolved (from
+an initial ten-minute job installing LLVM, GMP, pkg-config and BDWGC with a
+480-second deadline and `GC_FREE_SPACE_DIVISOR=4`, to a ten-minute GMP-only
+setup with `GC_FREE_SPACE_DIVISOR=2`, and later a twenty-minute hard limit with
+a 900-second deadline). A local run at divisor 2 passed in 115 seconds
 (67 user CPU seconds) with a 4.27 GB peak resident set. Divisor 4 used about
 100 user CPU seconds and 3.1 GB on the same host. These runs support trading
 some memory for less collection work within the hosted runner's 7 GiB capacity.
@@ -386,8 +412,10 @@ In CI run [39804551882](https://github.com/mlf-lang/mlf/actions/runs/39804551882
 the required source-smoke command passed in **4m47s** (287 seconds), and its
 complete job took about **5m38s**, including setup and evidence upload. Release
 metadata, Native Windows runtime and the aggregate PR gate also passed. The
-[source evidence artifact](https://github.com/mlf-lang/mlf/actions/runs/39804551882/artifacts/12437892242)
-records the tested merge commit and source/seed/output fingerprints.
+[Compiler source smoke job](https://github.com/mlf-lang/mlf/actions/runs/39804551882/job/119914162017)
+records that run; its original `source-smoke-evidence` artifact (`12437892242`)
+with the tested merge commit and source/seed/output fingerprints has expired and
+is no longer downloadable.
 
 A later [run 39816731269](https://github.com/mlf-lang/mlf/actions/runs/39816731269)
 reached the 480-second command deadline before producing case output, with the
@@ -432,17 +460,18 @@ controlled benchmark. The 16m49s run predates integration of package-distributio
 support. It is not a timing measurement of the new required source check or of
 the complete native and package validation jobs.
 
-The source job uploads `source-smoke-evidence` on success or failure: source,
-tool and output hashes, logs, emitted targets and its completion receipt under
-`.mlf-build/source-smoke/`. `host.log` records CPU and memory capacity;
-`process.log` samples the seed's elapsed time, CPU time/utilization and RSS every
-30 seconds, while `memory.log` records host load, swap and paging counters.
-`progress.log` records which case the interpreted harness is running.
-Its absence means the harness has not reached the first case. Timeouts print the
-last recorded stage (or its absence) and leave the receipt incomplete. The
-command deadline is 900 seconds, within the twenty-minute job limit. This bounded
-startup measurement preserves all five cases, source/seed/output hashes and
-watchdog cleanup.
+`routine-checks` uploads `source-smoke-evidence-ghc-O0-checks-routine` on
+success or failure (the earlier standalone job uploaded
+`source-smoke-evidence`): source, tool and output hashes, logs, emitted
+targets and its completion receipt under `.mlf-build/source-smoke/`. `host.log`
+records CPU and memory capacity; `process.log` samples elapsed time, CPU
+time/utilization and RSS every 30 seconds, while `memory.log` records host load,
+swap and paging counters. `progress.log` records which case the harness is
+running. Its absence means the harness has not reached the first case. Timeouts
+print the last recorded stage (or its absence) and leave the receipt incomplete.
+The `source-smoke` command watchdog deadline is 900 seconds within the
+360-minute `routine-checks` job limit. This bounded startup measurement
+preserves all five cases, source/seed/output hashes and watchdog cleanup.
 
 The former fresh-native job is now covered by the complete candidate build and
 the direct CLI/package checks in `candidate-macos-arm64-diagnostics`. Local

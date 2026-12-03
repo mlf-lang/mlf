@@ -1,6 +1,12 @@
 # Shared implementation source cutover
 
-Current follow-on: [actual MLF source acceptance and mixed guest framework compatibility](Guest-Framework-Compatibility.md). The [103-module host reconciliation](Framework-Reconciliation.md) and earlier 94-module checkpoint reports below retain their historical scope.
+This page records the original shared-source migration and its historical
+qualification checkpoints. For today's build, follow
+[the current temporary seed procedure](Bootstrap-and-CI.md#current-temporary-seed);
+the frozen legacy bridge described below is no longer part of the normal build.
+
+See also [guest framework compatibility](Guest-Framework-Compatibility.md)
+and the [103-module host reconciliation](Framework-Reconciliation.md).
 
 This draft is one coordinated migration of implementation syntax, primitive
 facade, compiler sources, native packaging, bootstrap and qualification.
@@ -43,8 +49,11 @@ The complete syntax conflict audit and remaining qualification gates are there.
 - Normal builds may choose source roots and host adapters, but may not rewrite
   implementation source. A one-time reviewed migration tool is not a build
   dependency.
-- The released seed route uses a source-complete frozen legacy bridge. It
-  cannot parse final shared source directly.
+- The proposed original 0.3.0 released-seed route prepared and probed a
+  source-complete frozen legacy bridge (with archived source, reviewable patch
+  reproduction, and bounded probe receipts recorded with
+  `bootstrap_qualified: false`, rather than a completed released-seed bootstrap)
+  because the release could not parse final shared source directly.
 
 ## Initial bounded checkpoint (superseded by recovery below)
 

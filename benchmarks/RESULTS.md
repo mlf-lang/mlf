@@ -5,7 +5,30 @@
 > References to those files below describe historical evidence that is not
 > available in this repository; retained summaries are not independent access
 > to the original raw records.
-
+>
+> **October 18.** The raw JSON files previously under
+> `tools/profile/results/2026-10-18-compile3/` (including `bench-final.json`,
+> `summary.json`, and `bench-output-sha256.json`) were removed from this branch
+> and its Git history, so the 189 compilation and 189 timed runtime raw samples,
+> per-workload MADs (originally in `summary.json`), and output hashes cannot be
+> independently recomputed from the retained files. Per-workload ranges and
+> max-MLF/min-C ratios, stage overlap, diagnostic timings, rejected experiments,
+> toolchain versions, benchmark commands, and the summary of all six native test
+> groups remain in the
+> [October 18 profiling summary](../tools/profile/RESULTS.md#native-compilation-optimization--2026-10-18).
+>
+> **October 16.** The [archived final benchmark JSON](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/tools/bench/results/2026-10-16-native-macos-arm64.json)
+> contains 189 compilation and 189 timed runtime samples. The
+> [October 16 report](#native-mlf-profiling-milestone-2026-10-16) also describes
+> an earlier unwarmed run and the n-body first-launch check. Their raw files are
+> absent from both this branch and the archive at `0704d216`.
+>
+> **October 13.** The [three stage reports](#native-mlf-bootstrap-benchmarks-2026-10-13)
+> each record local changes (`dirty: true`) at `10f1a0f8`. The SHA-256 of the
+> [archived native build driver](https://github.com/mlf-lang/mlf/blob/10f1a0f8593a7cbe779d4cb73c4d66bcd01a4576/scripts/compile_native.py) is
+> `c0a053a0b6ca65b3552a617ccf026b08f39c4ddb0725084eb22c3d2bfe7bef1f`.
+> All three reports record that digest for `scripts/compile_native.py` in
+> `input_sha256`. It identifies only the driver in those worktrees.
 
 All nine workloads pass the median 3× C compilation / 2× C runtime gate, with every observed maximum MLF sample also below the limit relative to the corresponding minimum C sample.
 

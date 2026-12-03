@@ -5,6 +5,15 @@
 > References to those files below describe historical evidence that is not
 > available in this repository; retained summaries are not independent access
 > to the original raw records.
+>
+> **Reader note on retained summaries:** The report text below is preserved
+> verbatim from the original entries. For the October 19 bootstrap-memory
+> summary (local timing and RSS medians, timing ranges, the candidate RSS
+> maximum, and the hosted run link), see
+> [Checked cold bootstrap memory — 2026-10-19](RESULTS.md#checked-cold-bootstrap-memory--2026-10-19).
+> The original October 19 bootstrap-memory report, seed-comparison report, and
+> October 18 raw sample/context/frozen-source archives under `results/` were
+> removed from this branch and its Git history.
 
 
 ## Bootstrap memory — 2026-10-19
