@@ -141,6 +141,33 @@ for diagnostics. A failed suite import blocks selection. Compare workflow
 creation to gate completion and total runner-seconds, including the three jobs' setup
 and evidence uploads, the cache transfers, and each manager's actual hits.
 
+### Diagnose current-run artifact imports
+
+The GHC O0 snapshot and the backend suite are separate handoffs. Start with
+the failed receive step, not the final `PR gate`. A difference in the jobs'
+GitHub runner `ImageVersion` alone does not reject either handoff. The checks
+still verify platform, producer identity, archive digest and relevant files:
+
+- **Receive the O0 producer** checks the snapshot's repository, run,
+  checkout SHA, OS, architecture and build context before authenticating the
+  transferred tools. Consumers using a live GHC SDK also compare that
+  installation with the producer. See the
+  [snapshot unpacker](../tools/release/ghc-snapshot.py) and its
+  [regression tests](../tools/release/test-ghc-snapshot.py).
+- **Receive the shared backend suite** checks the suite's repository,
+  checkout SHA, originating run and attempt, OS, architecture and checkout
+  path. It also checks the resolved paths and digests of the compiler,
+  package manager, Clang and pkg-config, so a runner update that changes
+  one of those tools can still reject the import. See the
+  [suite restore command](../tools/testing/backend_suite_cache.py) and its
+  [regression tests](../tools/testing/test_backend_suite_cache.py).
+
+The optional cache from an earlier push to `main` can miss and trigger a cold
+suite build. A failed required import from the current run instead fails the
+receiving job; it is not an optional cache miss.
+
+### Backend shard assignment
+
 The partitioner assigns the longest estimated family to the least-loaded job.
 The 53 backend families split `backends/primitive-runtime` into
 `backends/primitive-runtime`, `backends/primitive-failures` and
