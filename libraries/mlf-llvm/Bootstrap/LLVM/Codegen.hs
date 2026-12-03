@@ -1259,6 +1259,24 @@ module Bootstrap.LLVM.Codegen where {
       (,) (XEPrimitive primitive) [left,right] -> case primitive of {
         PAddInt -> do { a <- child left; b <- child right; known (N.integerBounds primitive a b) };
         PSubInt -> do { a <- child left; b <- child right; known (N.integerBounds primitive a b) };
+        PAndInt -> let {
+          nonneg r = case r of { Just ((,) lo hi) -> if lo >= 0 then Just hi else Nothing; Nothing -> Nothing }
+        } in case (,) (nonneg (child left)) (nonneg (child right)) of {
+          (,) (Just h1) (Just h2) -> Just ((,) 0 (L.min h1 h2));
+          (,) (Just h1) Nothing -> Just ((,) 0 h1);
+          (,) Nothing (Just h2) -> Just ((,) 0 h2);
+          _ -> Nothing
+        };
+        PUnsignedShiftRInt -> case right of {
+          XEInt shift -> if shift >= 2 then Just ((,) 0 4611686018427387903) else Nothing;
+          _ -> Nothing
+        };
+        _ -> Nothing
+      };
+      (,) (XEPrimitive primitive) [_] -> case primitive of {
+        PCountLeadingZerosInt -> Just ((,) 0 64);
+        PCountTrailingZerosInt -> Just ((,) 0 64);
+        PPopCountInt -> Just ((,) 0 64);
         _ -> Nothing
       };
       _ -> Nothing
@@ -1605,9 +1623,16 @@ module Bootstrap.LLVM.Codegen where {
   totalReadyPrimitive primitive = case primitive of {
     PAddInt -> True;
     PSubInt -> True;
+    PMulInt -> True;
     PAndInt -> True;
+    POrInt -> True;
+    PXorInt -> True;
     PEqInt -> True;
     PLtInt -> True;
+    PUnsignedLtInt -> True;
+    PCountLeadingZerosInt -> True;
+    PCountTrailingZerosInt -> True;
+    PPopCountInt -> True;
     -- The readiness check requires the condition and both branches to be
     -- total; evaluation still enters only the selected branch.
     PIfThenElse -> True;
@@ -1620,7 +1645,8 @@ module Bootstrap.LLVM.Codegen where {
     XEBool _ -> True;
     _ -> case O.applications expression of {
       (,) (XEPrimitive primitive) args ->
-        totalReadyPrimitive primitive && L.length args == P.primitiveArity primitive &&
+        (totalReadyPrimitive primitive || A.entryTotalApplication primitive args) &&
+        L.length args == P.primitiveArity primitive &&
         L.all (readyTotal scope known) args;
       _ -> False
     }
@@ -2989,8 +3015,15 @@ module Bootstrap.LLVM.Codegen where {
                  PMulInt -> N.numericProduct p a b;
                  PQuotInt -> N.numericProduct p a b;
                  PRemInt -> N.numericProduct p a b;
+                 PAndInt -> N.numericBitwise p a b;
+                 POrInt -> N.numericBitwise p a b;
+                 PXorInt -> N.numericBitwise p a b;
+                 PShiftLInt -> N.numericShift p a b;
+                 PShiftRInt -> N.numericShift p a b;
+                 PUnsignedShiftRInt -> N.numericShift p a b;
                  PEqInt -> N.numericInteger p a b;
                  PLtInt -> N.numericInteger p a b;
+                 PUnsignedLtInt -> N.numericUnsignedLt a b;
                  PAddDouble -> doubleOperation p a b;
                  PSubDouble -> doubleOperation p a b;
                  PMulDouble -> doubleOperation p a b;
@@ -3012,6 +3045,9 @@ module Bootstrap.LLVM.Codegen where {
                  PPackStringFields -> call "@mlf_pack_string_fields" (args1 (pointer a));
                  PStringLength -> call "@mlf_string_length" (args1 (pointer a));
                  PStringUtf8Length -> call "@mlf_string_utf8_length" (args1 (pointer a));
+                 PCountLeadingZerosInt -> N.numericBitCount p a;
+                 PCountTrailingZerosInt -> N.numericBitCount p a;
+                 PPopCountInt -> N.numericBitCount p a;
                  PSqrtDouble ->
                    do {
                      x <- loadAt "double" a 8;
@@ -3298,7 +3334,7 @@ module Bootstrap.LLVM.Codegen where {
                                                                                                                                                                   ((:)
                                                                                                                                                                      "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)"
                                                                                                                                                                      ((:)
-                                                                                                                                                                        "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"
+                                                                                                                                                                        "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare i64 @llvm.ctlz.i64(i64, i1 immarg)\ndeclare i64 @llvm.cttz.i64(i64, i1 immarg)\ndeclare i64 @llvm.ctpop.i64(i64)"
                                                                                                                                                                         ((:)
                                                                                                                                                                            "declare i32 @mlf_run(ptr, i64)"
                                                                                                                                                                            ((:)
