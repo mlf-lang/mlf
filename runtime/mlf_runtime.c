@@ -139,7 +139,8 @@ typedef enum {
     SMALL_INT_TABLE, ST_ACTION, ST_ARRAY, CONSTRUCTOR_WIDE,
     ASYNC_SCOPE, COMPLETION, ASYNC_SUBSCRIPTION, ASYNC_ACTION,
     IO_ERROR_VALUE, IO_CATCH_FRAME, IO_ASYNC_FINISH_FRAME,
-    CALL_STACK, IO_HANDLER_FRAME, BIG_INTEGER, NATIVE_IO_VALUE, CRC32_ACTION
+    CALL_STACK, IO_HANDLER_FRAME, BIG_INTEGER, NATIVE_IO_VALUE, CRC32_ACTION,
+    CLOSURE_MULTI
 } Tag;
 
 /* These numbers are shared with primitiveCode in MLF.LLVM. */
@@ -191,6 +192,7 @@ struct MlfValue {
     union {
         MlfValue *indirect;
         struct { MlfCode code; MlfEnv *env; } closure;
+        struct { MlfCode code; MlfEnv *env; const MlfMultiDesc *desc; } closure_multi;
         struct { MlfValue *function, *argument; } application;
         mpz_t integer; /* Explicit arbitrary-precision Integer only. */
         int64_t fixed_integer;
@@ -316,6 +318,15 @@ _Static_assert(offsetof(MlfValue, as.int_array.cells) == 16 &&
                offsetof(MlfValue, as.double_array.cells) == 16 &&
                offsetof(MlfValue, as.byte_array.cells) == 16, "array storage ABI");
 _Static_assert(sizeof(MlfValue) == 32, "managed value size ABI");
+_Static_assert(CLOSURE_MULTI > CLOSURE, "multi-argument closure WHNF tag ABI");
+_Static_assert(offsetof(MlfValue, as.closure_multi.code) == 8 &&
+               offsetof(MlfValue, as.closure_multi.env) == 16 &&
+               offsetof(MlfValue, as.closure_multi.desc) == 24,
+               "multi-argument closure payload ABI");
+_Static_assert(sizeof(MlfMultiDesc) == 16 &&
+               offsetof(MlfMultiDesc, arity) == 0 &&
+               offsetof(MlfMultiDesc, enter) == 8,
+               "multi-argument descriptor ABI");
 _Static_assert(STRING == 8 && offsetof(MlfValue, as.string.length) == 8 &&
                offsetof(MlfValue, as.string.bytes) == 16 &&
                offsetof(MlfValue, as.string.indices) == 24, "compact static string ABI");
@@ -479,6 +490,15 @@ MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
 
 MlfValue *mlf_thunk(MlfCode code, MlfEnv *env) { return code_value(THUNK, code, env); }
 MlfValue *mlf_closure(MlfCode code, MlfEnv *env) { return code_value(CLOSURE, code, env); }
+MlfValue *mlf_closure_multi(MlfCode code, MlfEnv *env, const MlfMultiDesc *desc) {
+    if (!code || !desc || desc->arity < 2 || !desc->enter)
+        fail("missing native multi-argument code");
+    MlfValue *result = value(CLOSURE_MULTI);
+    result->as.closure_multi.code = code;
+    result->as.closure_multi.env = env;
+    result->as.closure_multi.desc = desc;
+    return result;
+}
 MlfValue *mlf_native_io(MlfCode code, MlfEnv *env) { return code_value(NATIVE_IO, code, env); }
 MlfValue *mlf_native_io_value(MlfCode code, MlfEnv *env) { return code_value(NATIVE_IO_VALUE, code, env); }
 MlfValue *mlf_hole(void) { return value(HOLE); }
@@ -1603,6 +1623,7 @@ static MlfValue *apply(MlfValue *function, MlfValue *argument) {
     if (immediate(function)) fail("application of a non-function");
     switch (function->tag) {
     case CLOSURE: return function->as.closure.code(function->as.closure.env, argument);
+    case CLOSURE_MULTI: return function->as.closure_multi.code(function->as.closure_multi.env, argument);
     case PRIMITIVE:
         return primitive(function->as.primitive.identity, append(function->as.primitive.arguments, argument));
     case CONSTRUCTOR_WIDE: fail("constructor overapplication");
@@ -1682,6 +1703,80 @@ MlfValue *mlf_force(MlfValue *entry) {
     MlfValue *ready = mlf_peek(entry);
     if (ready) return ready;
     return force(entry);
+}
+
+MlfValue *mlf_apply_n(MlfValue *function, uint64_t count, MlfValue *const *args) {
+    if (count && !args) fail("missing runtime arguments");
+    MlfValue *current = function;
+    uint64_t i = 0;
+    while (i < count) {
+        current = mlf_force(current);
+        if (immediate(current)) fail("application of a non-function");
+        if (current->tag == CLOSURE_MULTI) {
+            const MlfMultiDesc *desc = current->as.closure_multi.desc;
+            uint64_t arity = desc->arity;
+            if (count - i >= arity) {
+                current = desc->enter(current->as.closure_multi.env, args + i);
+                i += arity;
+                continue;
+            }
+            current = current->as.closure_multi.code(current->as.closure_multi.env, args[i]);
+            ++i;
+            continue;
+        }
+        if (current->tag == CLOSURE) {
+            current = current->as.closure.code(current->as.closure.env, args[i]);
+            ++i;
+            continue;
+        }
+        current = apply(current, args[i]);
+        ++i;
+    }
+    return mlf_force(current);
+}
+
+MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
+    MlfValue *current = mlf_force(function);
+    if (!immediate(current)) {
+        if (current->tag == CLOSURE)
+            return mlf_force(current->as.closure.code(current->as.closure.env, a0));
+        if (current->tag == CLOSURE_MULTI)
+            return mlf_force(current->as.closure_multi.code(current->as.closure_multi.env, a0));
+    }
+    return mlf_force(apply(current, a0));
+}
+
+MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
+    MlfValue *args[2] = { a0, a1 };
+    MlfValue *current = mlf_force(function);
+    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
+        const MlfMultiDesc *desc = current->as.closure_multi.desc;
+        if (desc->arity == 2)
+            return mlf_force(desc->enter(current->as.closure_multi.env, args));
+    }
+    return mlf_apply_n(current, 2, args);
+}
+
+MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
+    MlfValue *args[3] = { a0, a1, a2 };
+    MlfValue *current = mlf_force(function);
+    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
+        const MlfMultiDesc *desc = current->as.closure_multi.desc;
+        if (desc->arity == 3)
+            return mlf_force(desc->enter(current->as.closure_multi.env, args));
+    }
+    return mlf_apply_n(current, 3, args);
+}
+
+MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
+    MlfValue *args[4] = { a0, a1, a2, a3 };
+    MlfValue *current = mlf_force(function);
+    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
+        const MlfMultiDesc *desc = current->as.closure_multi.desc;
+        if (desc->arity == 4)
+            return mlf_force(desc->enter(current->as.closure_multi.env, args));
+    }
+    return mlf_apply_n(current, 4, args);
 }
 
 /* Saturated primitive calls from native workers. Arguments remain lazy for
