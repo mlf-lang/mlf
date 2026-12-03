@@ -1889,28 +1889,31 @@ module Bootstrap.LLVM.Optimize where {
         (\wanted -> M.findWithDefault compareName 0 wanted (pendingLimitedCounts pending)));
     freshPure (checkedBody result)
   };
-  -- The checked loop owns an integer queue. Keep the defining binder's
-  -- spelling in each slot for callers that inspect the public PendingBody.
-  data CheckedBatch q = CheckedBatch UseTree q (Map XName Int) (Set XName)
-    IntSet (XName -> Bool) (XName -> Int);
-  data CopyQueue q = CopyQueue q (q -> Bool) (XName -> [] UseTree -> q -> q) (q -> UseTree -> UseTree);
-  checkedCopyQueue = CopyQueue IM.empty IM.null
-    (\name copies -> IM.insert (nameId name) ((,) name copies)) materializeIndex;
-  namedCopyQueue = CopyQueue M.empty M.null (M.insert compareName)
-    (\queued body -> if M.null queued then body else L.fst (materializeBodyWith True queued body));
-  beginBatch empty body = CheckedBatch body empty (limitedUses body) (negativeCalls body) IS.empty
+  -- The production pass needs only the remaining copies. The public path
+  -- carries a PendingBody so its caller can also observe names and summaries.
+  data CheckedBatch q = CheckedBatch UseTree q IntSet (XName -> Bool) (XName -> Int);
+  data CopyQueue q = CopyQueue (UseTree -> q) (q -> Bool) (XName -> [] UseTree -> Int -> q -> q)
+    (XName -> UseTree -> q -> q) (q -> UseTree -> UseTree);
+  emptyCopies _ = IM.empty;
+  checkedCopyQueue = CopyQueue emptyCopies IM.null
+    (\name copies _ -> IM.insert (nameId name) copies) (\_ _ queued -> queued) materializeIndex;
+  namedCopyQueue = CopyQueue beginPending (\(PendingBody _ queued _ _) -> M.null queued)
+    queueSubstitution retainPending (\pending _ -> materializePendingWith True pending);
+  retainPending name value (PendingBody body replacements counts calls) =
+    PendingBody (useLet name value body) replacements
+      (mergePendingUses (M.delete compareName name counts) (limitedUses value))
+      (S.union compareName (S.delete compareName name calls) (negativeCalls value));
+  beginBatch empty body = CheckedBatch body (empty body) IS.empty
     (\wanted -> negativeMemberUsing (\name -> usesName name body) wanted body) (checkedUseCount body);
-  batchBody (CheckedBatch body replacements counts calls _ _ _) =
-    PendingBody body (M.fromDistinctAscList (IM.elems replacements)) counts calls;
   takeIndexedCopy name replacements = let { key = nameId name } in
     case IM.lookup key replacements of {
-      Just ((,) binder ((:) value rest)) -> Just ((,) value
-        (if L.null rest then IM.delete key replacements else IM.insert key ((,) binder rest) replacements));
+      Just ((:) value rest) -> Just ((,) value
+        (if L.null rest then IM.delete key replacements else IM.insert key rest replacements));
       _ -> Nothing
     };
   materializeIndex replacements body = if IM.null replacements then body else L.fst
     (materializeUsing (\queued tree -> IM.null queued || IM.disjoint queued (countIndex tree)) takeIndexedCopy replacements body);
-  materializeBatch (CheckedBatch body replacements _ _ _ _ _) = materializeIndex replacements body;
+  materializeBatch (CheckedBatch body replacements _ _ _) = materializeIndex replacements body;
   -- Callers can supply their own named PendingBody. Use its map directly,
   -- including the original state when a dead binding leaves it untouched.
   delayCheckedPending name value state = case state of {
@@ -1919,25 +1922,21 @@ module Bootstrap.LLVM.Optimize where {
     ClosedCheckedPending pending removed witnessed countOf ->
       delayCheckedWith name value state pending removed witnessed countOf
   };
-  delayCheckedWith name value state (PendingBody body replacements counts calls) removed witnessed countOf =
-    let { publish (CheckedBatch tree queued uses negative nextRemoved nextWitness nextCount) =
-          let { pending = PendingBody tree queued uses negative } in
-          if IS.null nextRemoved then CheckedPending pending nextWitness nextCount
-          else ClosedCheckedPending pending nextRemoved nextWitness nextCount
+  delayCheckedWith name value state pending@(PendingBody body _ _ _) removed witnessed countOf =
+    let { publish (CheckedBatch _ next nextRemoved nextWitness nextCount) =
+          if IS.null nextRemoved then CheckedPending next nextWitness nextCount
+          else ClosedCheckedPending next nextRemoved nextWitness nextCount
     } in delayBatchUsing namedCopyQueue publish state name value
-      (CheckedBatch body replacements counts calls removed witnessed countOf);
+      (CheckedBatch body pending removed witnessed countOf);
   delayBatch name value state = delayBatchUsing checkedCopyQueue L.id state name value state;
-  delayBatchUsing (CopyQueue empty isEmpty insertCopies materialize) publish unchanged name value state = case state of {
-    CheckedBatch body replacements counts calls removed previousWitness previousCount ->
+  delayBatchUsing (CopyQueue empty isEmpty insertCopies retain materialize) publish unchanged name value state = case state of {
+    CheckedBatch body replacements removed previousWitness previousCount ->
       let { witnessed target = IS.notMember (nameId target) removed && previousWitness target;
         countOf target = if IS.member (nameId target) removed then 0 else previousCount target;
         -- Before the first substitution, the cached 0/1/many count suffices.
         uses = if isEmpty replacements then useCount name body else countOf name;
         queue copies count = let { replacement = L.head copies;
-          next = CheckedBatch body (insertCopies name copies replacements)
-            (mergePendingUses (M.delete compareName name counts)
-              (M.map (\n -> L.min 4 (n * count)) (limitedUses replacement)))
-            (S.union compareName (S.delete compareName name calls) (negativeCalls replacement))
+          next = CheckedBatch body (insertCopies name copies count replacements)
         -- A closed copy changes only its own binder's count and witness.
         } in if IM.null (countIndex replacement)
           then publish (next (IS.insert (nameId name) removed) previousWitness previousCount)
@@ -1957,9 +1956,7 @@ module Bootstrap.LLVM.Optimize where {
       }
       else if uses < 2 || L.not (branchesToFreeValues value) then ordinary
       else let {
-        retained = publish (CheckedBatch (useLet name value body) replacements
-          (mergePendingUses (M.delete compareName name counts) (limitedUses value))
-          (S.union compareName (S.delete compareName name calls) (negativeCalls value))
+        retained = publish (CheckedBatch (useLet name value body) (retain name value replacements)
           IS.empty (afterCallBinding name value witnessed) (afterUseBinding name value 1 countOf))
       } in if witnessed name then freshPure retained else do {
         shared <- specializeSharedValue name value materialized;
@@ -1971,10 +1968,10 @@ module Bootstrap.LLVM.Optimize where {
   -- materialized body. RHS normalization still precedes body normalization.
   passPendingRaw :: XErased -> Fresh PendingBody;
   passPendingRaw = passPendingFor False;
-  passCheckedBatch = passPendingWith True (beginBatch IM.empty) delayBatch;
+  passCheckedBatch = passPendingWith True (beginBatch emptyCopies) delayBatch;
   passPendingFor checked expression = if checked then do {
-    result <- passCheckedBatch expression;
-    freshPure (batchBody result)
+    result <- passPendingWith True beginChecked delayCheckedPending expression;
+    freshPure (checkedBody result)
   } else passPendingWith False beginPending delayOwnedLet expression;
   -- An adjacent, nonrecursive local function can be inlined twice when both
   -- arms call it. Keep one call and force the condition before its entry.
@@ -2317,20 +2314,38 @@ module Bootstrap.LLVM.Optimize where {
   };
   cachedDeclarationSpine :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     Fresh ((,) CheckedPending (IntMap StableRhs));
-  cachedDeclarationSpine previous current expression = case expression of {
+  cachedDeclarationSpine = cachedSpineWith beginChecked delayCheckedPending cachedDeclarationPass;
+  -- The checked optimizer materializes an indexed batch at the boundary of
+  -- each nonrecursive spine, also after a recursive binding group. The public
+  -- spine above exposes its named queue and summaries to its callers.
+  checkedDeclarationPass previous current expression = case expression of {
+    XELet _ _ _ -> do {
+      (,) batch cached <- cachedSpineWith (beginBatch emptyCopies) delayBatch
+        checkedDeclarationPass previous current expression;
+      freshPure ((,) (materializeBatch batch) cached)
+    };
+    XELetRec bindings body -> do {
+      (,) normalized found <- stableBindingGroup previous current bindings;
+      (,) following cached <- checkedDeclarationPass previous found body;
+      result <- rewriteUsedFor True (useRec normalized following);
+      freshPure ((,) result cached)
+    };
+    _ -> cachedDeclarationPass previous current expression
+  };
+  cachedSpineWith begin delay visitOther previous current expression = case expression of {
     XELet name value body -> do {
       (,) normalized found <- normalizeStableRhs previous current name value;
       following <- case useChildren normalized of {
         UseAbs _ _ -> shareLocalConditional name body;
         _ -> freshPure body
       };
-      (,) pending cached <- cachedDeclarationSpine previous found following;
-      result <- delayCheckedPending name normalized pending;
+      (,) pending cached <- cachedSpineWith begin delay visitOther previous found following;
+      result <- delay name normalized pending;
       freshPure ((,) result cached)
     };
     _ -> do {
-      (,) result cached <- cachedDeclarationPass previous current expression;
-      freshPure ((,) (beginChecked result) cached)
+      (,) result cached <- visitOther previous current expression;
+      freshPure ((,) (begin result) cached)
     }
   };
   -- No projection can start in a subtree without a case whose original
@@ -2373,7 +2388,7 @@ module Bootstrap.LLVM.Optimize where {
     then freshPure expression else do {
       let { facts = collectConstructorFacts True arities M.empty expression };
       projected <- if M.null facts then freshPure expression else projectDeclarationSpine facts expression;
-      (,) normalized cached <- cachedDeclarationPass previous IM.empty projected;
+      (,) normalized cached <- checkedDeclarationPass previous IM.empty projected;
       let { next = useTerm normalized };
       if X.equalErased expression next then freshPure expression
       else stableDeclarationIterations arities (count - 1) cached next
