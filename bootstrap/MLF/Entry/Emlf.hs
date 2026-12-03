@@ -300,8 +300,7 @@ module MLF.Entry.Emlf where {
     };
     _ -> source (PrintSource False) [] arguments
   };
-  -- The frozen legacy seed bridge uses this native identity. The final shared
-  -- source reads the host-specific constant from the stable primitive facade.
+  -- MLF.Primitive supplies the host name reported by --implementation-identity.
   producerHost :: String;
   producerHost = implementationHost;
   checkSharedFiles :: [] String -> IO ();

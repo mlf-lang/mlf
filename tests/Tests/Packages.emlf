@@ -256,7 +256,7 @@ buildCases c root = do
  let source = work c ++ "/app/message/Message.emlf"
  original <- readFile source
  Sys.removeFile source
- code <- O.exec dir ((:) compiler ((:) "--run-crate" ((:) (artifact ++ "/unit.mlfci") []))) "" (dir ++ "/interface.out") (dir ++ "/interface.err") 60
+ code <- O.exec dir ((:) selectedCompiler ((:) "--run-crate" ((:) (artifact ++ "/unit.mlfci") []))) "" (dir ++ "/interface.out") (dir ++ "/interface.err") 60
  out <- readFile (dir ++ "/interface.out")
  H.assert (code == 0 && eqString out "Hello, local packages!\n") "interface/object still needs library source"
  writeFile source original
