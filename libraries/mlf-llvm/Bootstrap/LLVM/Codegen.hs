@@ -112,7 +112,7 @@ module Bootstrap.LLVM.Codegen where {
         needs symbol = S.member compareString symbol (workers out);
         clearDeclaration = if needs clearSlotsIntrinsic
           then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
-        copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
+        copyDeclaration = if needs captureCopySymbol
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
           thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
@@ -222,6 +222,44 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     }
   };
+  readEnvironmentFrom :: String -> [] XName -> Build (Map XName CGBinding);
+  readEnvironmentFrom env names =
+    do {
+      entries <-
+        L.mapM
+          (\entry ->
+             case entry of {
+               (,) index name -> do {
+                 value <- loadEnvironment env index;
+                 cgPure ((,) name (CGBinding value False))
+               }
+             })
+          (L.zip (L.range 0 (L.length names - 1)) names);
+      cgPure (M.fromList O.compareName entries)
+    };
+  -- Unpack an immutable snoc-chain environment without copying the base
+  -- captures. The incoming environment holds the final staged argument at
+  -- slot 1 and links backward through slot 0 to the original base frame.
+  readSplitEnvironment :: [] XName -> [] XName -> Build (Map XName CGBinding);
+  readSplitEnvironment captured staged =
+    let {
+      unpack cursor remaining acc = case remaining of {
+        [] -> cgPure ((,) cursor acc);
+        (:) name rest -> do {
+          value <- loadEnvironment cursor 1;
+          let { next = (:) ((,) name (CGBinding value False)) acc };
+          if L.null rest && L.null captured then cgPure ((,) cursor next)
+          else do {
+            previous <- loadEnvironment cursor 0;
+            unpack previous rest next
+          }
+        }
+      }
+    } in do {
+      (,) baseEnv arguments <- unpack "%env" (L.reverse staged) [];
+      saved <- if L.null captured then cgPure M.empty else readEnvironmentFrom baseEnv captured;
+      cgPure (L.foldlStrict (\scope ((,) name binding) -> M.insert O.compareName name binding scope) saved arguments)
+    };
   readEnvironment :: [] XName -> Build (Map XName CGBinding);
   readEnvironment = readCallbackEnvironment False;
   readCallbackEnvironment immutable names =
@@ -355,19 +393,50 @@ module Bootstrap.LLVM.Codegen where {
     Just (L.append header (L.append
       (L.map (\optional -> case optional of { Nothing -> "ignored"; Just _ -> "bound" }) names) fields))
   };
+  splitCallback :: [] XName -> [] XName -> XName -> XErased -> Build String;
+  splitCallback captured staged binder body = do {
+    state <- get;
+    let {
+      build = do {
+        name <- fresh "@mlf.code.";
+        definition name (args2 "ptr %env" "ptr %arg") (do {
+          saved <- readSplitEnvironment captured staged;
+          let { local = M.insert O.compareName binder (CGBinding "%arg" False) saved };
+          evaluate local body
+        });
+        cgPure name
+      }
+    };
+    case callbackKey state False (L.append captured staged) (Just binder) body of {
+      Just fields -> let {
+        key = (:) "split-chain" ((:) (showInt (L.length captured)) ((:) (showInt (L.length staged)) fields))
+      } in case M.lookup (L.compareList compareString) key (callbacks state) of {
+        Just found -> cgPure found;
+        Nothing -> do {
+          found <- build;
+          modify (\current -> withCallbacks
+            (M.insert (L.compareList compareString) key found (callbacks current)) current);
+          cgPure found
+        }
+      };
+      Nothing -> build
+    }
+  };
   callbackFresh :: Bool -> [] XName -> Maybe XName -> XErased -> Build String;
   callbackFresh private captured argument body = case (,,) private argument body of {
     (,,) False (Just supplied) (XEAbs _ _) -> do {
       state <- get;
       if closureChainsEnabled state then
         case extensionTail state captured supplied body of {
-          (,,) final binder terminal -> let { width = L.length captured; end = L.length final } in
-            if useClosureChain width (end - width) then do {
-              symbol <- fresh "@mlf.code.";
-              child <- callback final (Just binder) terminal;
-              startClosureChain symbol width end child;
-              cgPure symbol
-            } else callbackFreshWith evaluate private captured argument body
+          (,,) final binder terminal -> let {
+            width = L.length captured;
+            stages = L.length final - width
+          } in if useClosureChain width stages then do {
+            symbol <- fresh "@mlf.code.";
+            child <- splitCallback captured (L.drop width final) binder terminal;
+            startClosureChain symbol stages child;
+            cgPure symbol
+          } else callbackFreshWith evaluate private captured argument body
         }
       else callbackFreshWith evaluate private captured argument body
     };
@@ -379,7 +448,7 @@ module Bootstrap.LLVM.Codegen where {
   closureChainsEnabled :: Output -> Bool;
   closureChainsEnabled state = S.member compareString closureChainPolicy (workers state);
   useClosureChain :: Int -> Int -> Bool;
-  useClosureChain width stages = stages >= 2 && (width >= 4 || stages >= 4);
+  useClosureChain width stages = (stages >= 1 && width >= 4) || stages >= 4;
   -- Each accepted lambda adds just its supplied argument to the child's
   -- complete ordered captures. Stop at the first change of layout.
   extensionTail :: Output -> [] XName -> XName -> XErased -> (,,) ([] XName) XName XErased;
@@ -390,57 +459,53 @@ module Bootstrap.LLVM.Codegen where {
       else (,,) captures argument body;
     _ -> (,,) captures argument body
   };
-  -- A private descriptor is shared by intermediate closures in this chain.
-  -- The first entry and the terminal callback use their ordinary environments.
-  startClosureChain :: String -> Int -> Int -> String -> Build ();
-  startClosureChain symbol width end terminal = do {
-    descriptor <- fresh "@mlf.curry.layout.";
-    let { dataRow = descriptor ++ " = private unnamed_addr constant { ptr, i64 } { ptr " ++
-      terminal ++ ", i64 " ++ showInt end ++ " }, align 8" };
-    modify (\state -> withConstants ((:) dataRow (constants state))
-      (withWorkers (S.insert compareString "@mlf.closure.chain" (workers state)) state));
+  -- Intermediate closures link immutable argument nodes back to the original
+  -- capture frame instead of copying base captures on each curried step.
+  startClosureChain :: String -> Int -> String -> Build ();
+  startClosureChain symbol stages terminal = do {
+    modify (\state -> withWorkers (S.insert compareString "@mlf.closure.chain" (workers state)) state);
     definition symbol (args2 "ptr %env" "ptr %arg") (result
-      ("tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 " ++ showInt width ++ ", ptr " ++ descriptor ++ ")"))
+      ("tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 " ++ showInt stages ++ ", ptr " ++ terminal ++ ")"))
   };
   closureChainDefinition :: (String -> Bool) -> [] String;
   closureChainDefinition needs = if needs "@mlf.closure.chain" then [
     "define private ptr @mlf.closure.chain.next(ptr %env, ptr %arg) {",
     "entry:",
-    "  %size = load i64, ptr %env, align 8",
-    "  %width = sub i64 %size, 1",
-    "  %slot = getelementptr ptr, ptr %env, i64 %size",
-    "  %layout = load ptr, ptr %slot, align 8",
-    "  %closure = tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 %width, ptr %layout)",
+    "  %rem.slot = getelementptr i8, ptr %env, i64 24",
+    "  %rem.ptr = load ptr, ptr %rem.slot, align 8",
+    "  %rem.bits = ptrtoint ptr %rem.ptr to i64",
+    "  %rem = ashr i64 %rem.bits, 1",
+    "  %term.slot = getelementptr i8, ptr %env, i64 32",
+    "  %terminal = load ptr, ptr %term.slot, align 8",
+    "  %closure = tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 %rem, ptr %terminal)",
     "  ret ptr %closure",
     "}",
-    "define private ptr @mlf.closure.chain(ptr %parent, ptr %arg, i64 %width, ptr %layout) noinline {",
+    "define private ptr @mlf.closure.chain(ptr %parent, ptr %arg, i64 %remaining, ptr %terminal) noinline {",
     "entry:",
-    "  %endptr = getelementptr i8, ptr %layout, i64 8",
-    "  %end = load i64, ptr %endptr, align 8",
-    "  %count = add i64 %width, 1",
-    "  %last = icmp eq i64 %count, %end",
-    "  %extra = add i64 %count, 1",
-    "  %slots = select i1 %last, i64 %count, i64 %extra",
-    "  %next = call ptr @mlf_env_new(i64 %slots)",
-    "  %destination = getelementptr i8, ptr %next, i64 8",
-    "  %empty = icmp eq i64 %width, 0",
-    "  br i1 %empty, label %append, label %copy",
-    "copy:",
-    "  %source = getelementptr i8, ptr %parent, i64 8",
-    "  %bytes = shl i64 %width, 3",
-    "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %destination, ptr align 8 %source, i64 %bytes, i1 false)",
-    "  br label %append",
-    "append:",
-    "  %slot = getelementptr ptr, ptr %destination, i64 %width",
-    "  store ptr %arg, ptr %slot, align 8",
+    "  %last = icmp eq i64 %remaining, 1",
     "  br i1 %last, label %finish, label %continue",
     "finish:",
-    "  %terminal = load ptr, ptr %layout, align 8",
-    "  %final = tail call ptr @mlf_closure(ptr %terminal, ptr %next)",
+    "  %pair = call ptr @mlf_env_new(i64 2)",
+    "  %p0 = getelementptr i8, ptr %pair, i64 8",
+    "  store ptr %parent, ptr %p0, align 8",
+    "  %p1 = getelementptr i8, ptr %pair, i64 16",
+    "  store ptr %arg, ptr %p1, align 8",
+    "  %final = tail call ptr @mlf_closure(ptr %terminal, ptr %pair)",
     "  ret ptr %final",
     "continue:",
-    "  %descriptor = getelementptr ptr, ptr %destination, i64 %count",
-    "  store ptr %layout, ptr %descriptor, align 8",
+    "  %next = call ptr @mlf_env_new(i64 4)",
+    "  %s0 = getelementptr i8, ptr %next, i64 8",
+    "  store ptr %parent, ptr %s0, align 8",
+    "  %s1 = getelementptr i8, ptr %next, i64 16",
+    "  store ptr %arg, ptr %s1, align 8",
+    "  %left = sub i64 %remaining, 1",
+    "  %shifted = shl i64 %left, 1",
+    "  %tagged = or i64 %shifted, 1",
+    "  %rem.val = inttoptr i64 %tagged to ptr",
+    "  %s2 = getelementptr i8, ptr %next, i64 24",
+    "  store ptr %rem.val, ptr %s2, align 8",
+    "  %s3 = getelementptr i8, ptr %next, i64 32",
+    "  store ptr %terminal, ptr %s3, align 8",
     "  %partial = tail call ptr @mlf_closure(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
@@ -1151,20 +1216,27 @@ module Bootstrap.LLVM.Codegen where {
           }
       }
     };
+  buildSplitWrapper :: XName -> A.WorkerFunction -> String -> [] XName -> [] XName -> XName -> Build ();
+  buildSplitWrapper name f symbol captured staged last =
+    definition symbol (args2 "ptr %env" "ptr %arg") (do {
+      saved <- readSplitEnvironment captured staged;
+      let { scope = M.insert O.compareName last (CGBinding "%arg" False) saved };
+      invoke scope name f (L.map XEVar (A.parameters f))
+    });
   buildWrapper :: XName -> A.WorkerFunction -> String -> [] XName -> [] XName -> Build ();
   buildWrapper name f symbol captured remaining =
     case remaining of {
       [] -> failure "LLVM empty function wrapper";
       (:) arg rest -> do {
         enabled <- gets closureChainsEnabled;
-        let { width = L.length captured };
-        if enabled && useClosureChain width (L.length rest) then
+        let { width = L.length captured; stages = L.length rest };
+        if enabled && useClosureChain width stages then
           case L.reverse rest of {
             (:) last previous -> do {
               child <- fresh "@mlf.curry.";
-              let { fields = L.append captured ((:) arg (L.reverse previous)) };
-              buildWrapper name f child fields [last];
-              startClosureChain symbol width (L.length fields) child
+              let { staged = (:) arg (L.reverse previous) };
+              buildSplitWrapper name f child captured staged last;
+              startClosureChain symbol stages child
             };
             [] -> failure "LLVM empty function wrapper"
           }
