@@ -1,0 +1,20 @@
+{
+  "measured_baseline": "0be9c85e83ab3b3b851b7d5d8094d9b8eee5303d",
+  "measured_candidate": "3ac688ae84bf50145fc021f5961efbbd3c45c33a",
+  "integration_main": "9a2a450e4903c926eb2d13977bfde6b43b4ba585",
+  "clean_merge_tree": "5dc04d701680a51f5e95b7ce625dbc26c8fda8a1",
+  "source_files_in_frozen_closure_changed_only_in_line_comments": [
+    "bootstrap/MLF/Entry/Emlf.hs",
+    "libraries/mlf-interpreter/Bootstrap/ProcessHost.hs"
+  ],
+  "unchanged_candidate_files": [
+    "benchmarks/manifest.json",
+    "bootstrap/MLF/BuiltinPreludeData.hs",
+    "libraries/mlf-foundation/Bootstrap/IntMap.hs",
+    "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
+    "tools/performance/batch-replacement/Main.hs",
+    "tools/performance/patricia/PatriciaOracleControls.hs"
+  ],
+  "builtin_source_identity": "builtin-source-v1:ee8ba4f8e25a29a7e30273927c826eaa256849a744f495caa68a80c5d213c346",
+  "unchanged_builtin_inputs": 62
+}

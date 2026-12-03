@@ -1,0 +1,93 @@
+{
+  "all": {
+    "intervals": 1270,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 5.529460952890349,
+    "cpu18_busy_pct": 5.559217588808496,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5452777.5,
+    "host_load1_median": 21.82958984375,
+    "host_load1_range": [
+      16.57763671875,
+      32.69677734375
+    ]
+  },
+  "A": {
+    "intervals": 453,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 5.335896614333013,
+    "cpu18_busy_pct": 5.367937626829011,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5463612,
+    "host_load1_median": 20.91259765625,
+    "host_load1_range": [
+      18.72705078125,
+      23.7314453125
+    ]
+  },
+  "candidate": {
+    "intervals": 468,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 5.34860930096283,
+    "cpu18_busy_pct": 5.375887814586933,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5441870.0,
+    "host_load1_median": 26.48291015625,
+    "host_load1_range": [
+      16.6337890625,
+      32.69677734375
+    ]
+  },
+  "0A": {
+    "intervals": 361,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 5.942270443062836,
+    "cpu18_busy_pct": 5.976133392932126,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5461564,
+    "host_load1_median": 21.82958984375,
+    "host_load1_range": [
+      19.6962890625,
+      25.70263671875
+    ]
+  },
+  "1B": {
+    "intervals": 377,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 6.377330611938243,
+    "cpu18_busy_pct": 6.409887178973461,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5439280,
+    "host_load1_median": 30.47802734375,
+    "host_load1_range": [
+      24.76513671875,
+      32.69677734375
+    ]
+  },
+  "2B": {
+    "intervals": 267,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 4.746486390322007,
+    "cpu18_busy_pct": 4.774951076320944,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5448082,
+    "host_load1_median": 19.45361328125,
+    "host_load1_range": [
+      16.57763671875,
+      31.349609375
+    ]
+  },
+  "3A": {
+    "intervals": 262,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 4.5684448002328795,
+    "cpu18_busy_pct": 4.590277272396481,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5463430.5,
+    "host_load1_median": 19.9453125,
+    "host_load1_range": [
+      18.72705078125,
+      21.79736328125
+    ]
+  }
+}

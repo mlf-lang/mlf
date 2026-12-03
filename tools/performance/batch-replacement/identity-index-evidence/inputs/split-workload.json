@@ -1,0 +1,870 @@
+{
+  "baseline_ref": "0be9c85e83ab3b3b851b7d5d8094d9b8eee5303d",
+  "module_count": 108,
+  "source_bytes": 6656352,
+  "entry": "MLF.Entry.Emlf",
+  "modules": [
+    {
+      "module": "Bootstrap.IndexVec",
+      "relative": "libraries/mlf-foundation/Bootstrap/IndexVec.hs",
+      "sha256": "cb01570d71d61f6000ea04e23d91cd8ccb6e412c511254736b0a24ff5239b79e",
+      "bytes": 5573
+    },
+    {
+      "module": "Bootstrap.Types",
+      "relative": "libraries/mlf-foundation/Bootstrap/Types.hs",
+      "sha256": "091abb6728ab2494eeb1ebc0f2d65432dc8489f7865ffde61692952c17f0e397",
+      "bytes": 14682
+    },
+    {
+      "module": "Bootstrap.Std",
+      "relative": "libraries/mlf-foundation/Bootstrap/Std.hs",
+      "sha256": "fb5ff1d8eb96d8948f598fa3e6cb4e551457bb97cb1619a5ce31937c4a2332b8",
+      "bytes": 22244
+    },
+    {
+      "module": "Bootstrap.Host",
+      "relative": "libraries/mlf-foundation/Bootstrap/Host.hs",
+      "sha256": "e3711f322e85df25f8f923aafee96439ee539db5c67131de6ca9add3cb79e36c",
+      "bytes": 5767
+    },
+    {
+      "module": "Bootstrap.IntTree",
+      "relative": "libraries/mlf-foundation/Bootstrap/IntTree.hs",
+      "sha256": "56eb5a37686fa07b5cfa9d5beb978c922bfa490659c0bd4f153510eb5224af49",
+      "bytes": 3727
+    },
+    {
+      "module": "Bootstrap.IntRank",
+      "relative": "libraries/mlf-foundation/Bootstrap/IntRank.hs",
+      "sha256": "0589c0dbdf264e245b5a880f057ad54b4ce150cec8aa87cb659e3b8a7ea2f725",
+      "bytes": 6684
+    },
+    {
+      "module": "Bootstrap.IntSet",
+      "relative": "libraries/mlf-foundation/Bootstrap/IntSet.hs",
+      "sha256": "35c5338f7373cd2f58252e688936d822f408d17a30d298576666fbd2473c5b30",
+      "bytes": 17479
+    },
+    {
+      "module": "Bootstrap.IntMap",
+      "relative": "libraries/mlf-foundation/Bootstrap/IntMap.hs",
+      "sha256": "90eed427c934e0f68b4a320c188f2cebd6e2a06af9f7973c6ed235b6228c200e",
+      "bytes": 21811
+    },
+    {
+      "module": "Bootstrap.Unicode",
+      "relative": "libraries/mlf-foundation/Bootstrap/Unicode.hs",
+      "sha256": "bc54a7eb2a955511d25b3ecefa99bf284ebe1027b9d97d0344d4fab4779a2077",
+      "bytes": 55534
+    },
+    {
+      "module": "Bootstrap.Map",
+      "relative": "libraries/mlf-foundation/Bootstrap/Map.hs",
+      "sha256": "2133abfa3038097d353e66745a5af0789190c82739218ef28f9d054e74de2f06",
+      "bytes": 25129
+    },
+    {
+      "module": "Bootstrap.Set",
+      "relative": "libraries/mlf-foundation/Bootstrap/Set.hs",
+      "sha256": "c2222cc52e2ee750a92d563f8f513ecf4eb60b1afd534b91a37b7c5d5ba6e60f",
+      "bytes": 4093
+    },
+    {
+      "module": "Bootstrap.Lexer",
+      "relative": "libraries/mlf-frontend/Bootstrap/Lexer.hs",
+      "sha256": "ed0e4b8bd5af61457d7f1b967d048bfe098bdfdd96b861a9bc31a1c2d5bde2d1",
+      "bytes": 54547
+    },
+    {
+      "module": "Bootstrap.Parsec",
+      "relative": "libraries/mlf-frontend/Bootstrap/Parsec.hs",
+      "sha256": "bec665c2649585c1fe5bb102ccad26b849d65639eedf298afbfd586941dd0775",
+      "bytes": 12973
+    },
+    {
+      "module": "Bootstrap.Layout",
+      "relative": "libraries/mlf-frontend/Bootstrap/Layout.hs",
+      "sha256": "e9b66ab00fae64ac8cfb707472dfe5fb19b7768ba95a07033edc7fe6707e4442",
+      "bytes": 21577
+    },
+    {
+      "module": "Bootstrap.Fresh",
+      "relative": "libraries/mlf-foundation/Bootstrap/Fresh.hs",
+      "sha256": "d4b5921fa67c3f91b51d6b72f071075820de62888c7f7db6c6b35b608d0c0288",
+      "bytes": 5494
+    },
+    {
+      "module": "Bootstrap.Kind",
+      "relative": "libraries/mlf-language-core/Bootstrap/Kind.hs",
+      "sha256": "453aebe46c80250d50a32ae84b9f5d1bb56f2effbe94018d0e67742fbffb4f3b",
+      "bytes": 1161
+    },
+    {
+      "module": "Bootstrap.Data",
+      "relative": "libraries/mlf-language-core/Bootstrap/Data.hs",
+      "sha256": "2721e2bb68421aaf0debdb2d59b7f13362c52e19048dbc28e4487d69c8cc98a8",
+      "bytes": 20681
+    },
+    {
+      "module": "Bootstrap.Desugar",
+      "relative": "libraries/mlf-frontend/Bootstrap/Desugar.hs",
+      "sha256": "9dfd13730c8e79f61d9823da96865b7d3cc803dfe8bb4bd61c9935676b6b1757",
+      "bytes": 13445
+    },
+    {
+      "module": "Bootstrap.Resolved",
+      "relative": "libraries/mlf-frontend/Bootstrap/Resolved.hs",
+      "sha256": "df94bca79ffc9cad62bf5a9d6af8f1733dc2781ed618842bb07252c043734011",
+      "bytes": 7969
+    },
+    {
+      "module": "Bootstrap.ST",
+      "relative": "libraries/mlf-foundation/Bootstrap/ST.hs",
+      "sha256": "64ec30dba979baefb17dd180ebef79179c9ddc60197562263cb0abd5e7f78ca2",
+      "bytes": 2539
+    },
+    {
+      "module": "Bootstrap.Dependency",
+      "relative": "libraries/mlf-frontend/Bootstrap/Dependency.hs",
+      "sha256": "374ce47cf98cc37f8bd14c8384bdf2a04840b128209f8b631ff283276a327115",
+      "bytes": 46703
+    },
+    {
+      "module": "Bootstrap.Surface",
+      "relative": "libraries/mlf-frontend/Bootstrap/Surface.hs",
+      "sha256": "98735119f6e810fb4c93d0d66306a5b3dad1bc7cbf0a9b8409b1df22cc0bf7f0",
+      "bytes": 46305
+    },
+    {
+      "module": "Bootstrap.Parser",
+      "relative": "libraries/mlf-frontend/Bootstrap/Parser.hs",
+      "sha256": "d02e21d62ee42ad2f89a9b486e396a18776cd3db1c6a1d799cd77b38c3ef6e87",
+      "bytes": 85419
+    },
+    {
+      "module": "Bootstrap.Primitive",
+      "relative": "libraries/mlf-language-core/Bootstrap/Primitive.hs",
+      "sha256": "6f6e19f296d7bddc185c864858c923955972d0827d91253474ef7c66ebb10bf9",
+      "bytes": 65600
+    },
+    {
+      "module": "Bootstrap.Prelude",
+      "relative": "libraries/mlf-frontend/Bootstrap/Prelude.hs",
+      "sha256": "7aec9ab1638eca5a86eaa32c355736007880df2f88c4f3d74f147e6bc2d0b128",
+      "bytes": 29433
+    },
+    {
+      "module": "Bootstrap.Module",
+      "relative": "libraries/mlf-frontend/Bootstrap/Module.hs",
+      "sha256": "1e8101eb63d413ac50d7889512ffe2d0b6d554c994d50054b19aac5753bdea7b",
+      "bytes": 85647
+    },
+    {
+      "module": "Bootstrap.Version",
+      "relative": "libraries/mlf-foundation/Bootstrap/Version.hs",
+      "sha256": "25472aacf1647006d271a72c72f6790252f6e4b6508cd9d7de29d2628fdb0479",
+      "bytes": 327
+    },
+    {
+      "module": "Bootstrap.Standalone",
+      "relative": "libraries/mlf-frontend/Bootstrap/Standalone.hs",
+      "sha256": "6a53b68779e2768df03e1ea4ae03ead125d739790712064e3d36c91e1da915d5",
+      "bytes": 31766
+    },
+    {
+      "module": "Bootstrap.ClassDemand",
+      "relative": "libraries/mlf-inference/Bootstrap/ClassDemand.hs",
+      "sha256": "0e8e7b2a04fb44f8a0262390086577da8c6753f1e5258f8e3e29ede2632a29a4",
+      "bytes": 36258
+    },
+    {
+      "module": "Bootstrap.Kinding",
+      "relative": "libraries/mlf-language-core/Bootstrap/Kinding.hs",
+      "sha256": "c0188208294013e2c2645e01bc1dedf6a8dcf10f4a35b1a128b82bb485cc960c",
+      "bytes": 1950
+    },
+    {
+      "module": "Bootstrap.X.Syntax",
+      "relative": "libraries/mlf-xmlf/Bootstrap/X/Syntax.hs",
+      "sha256": "3039db87c8b75e638ee03a1753734f313a4170281f82df27245348c2bdad29df",
+      "bytes": 9530
+    },
+    {
+      "module": "Bootstrap.X.Pretty",
+      "relative": "libraries/mlf-xmlf/Bootstrap/X/Pretty.hs",
+      "sha256": "25926c478901dcccc19e52f72cb85bca0b46ae7332dfaf9ffb8402a1c3f65f5f",
+      "bytes": 13470
+    },
+    {
+      "module": "Bootstrap.Classes",
+      "relative": "libraries/mlf-inference/Bootstrap/Classes.hs",
+      "sha256": "3923d461874d0cb8615442d0fd6818325d4c99b5669884494fc83f623ab2abd8",
+      "bytes": 154061
+    },
+    {
+      "module": "Bootstrap.Graph",
+      "relative": "libraries/mlf-inference/Bootstrap/Graph.hs",
+      "sha256": "c59f150dd753b7e18df67d6ea0509e35ef45277949abb46f58bbf955eab5e11b",
+      "bytes": 159337
+    },
+    {
+      "module": "Bootstrap.Graph.ScopeIndex",
+      "relative": "libraries/mlf-inference/Bootstrap/Graph/ScopeIndex.hs",
+      "sha256": "db98bfd83067bbc9257bdabb61d28346af266f906ba1c10e2c645e56a8938196",
+      "bytes": 8137
+    },
+    {
+      "module": "Bootstrap.Graph.Solver",
+      "relative": "libraries/mlf-inference/Bootstrap/Graph/Solver.hs",
+      "sha256": "2924c8bf2d4aa91d512d3eca55829c523669536aed8a90183415099a828f91b8",
+      "bytes": 142238
+    },
+    {
+      "module": "Bootstrap.X.Type",
+      "relative": "libraries/mlf-xmlf/Bootstrap/X/Type.hs",
+      "sha256": "72043c0205c38e51ac09abda18527d9e3e7625b8c6e43b16b2bdd87d0ab7730e",
+      "bytes": 15654
+    },
+    {
+      "module": "Bootstrap.Constraint",
+      "relative": "libraries/mlf-inference/Bootstrap/Constraint.hs",
+      "sha256": "c4a7b7c962764e240ce37b3d5d1bcf442ad25705d1e022e5516e39b39e4fcf59",
+      "bytes": 106612
+    },
+    {
+      "module": "Bootstrap.X.Check",
+      "relative": "libraries/mlf-xmlf/Bootstrap/X/Check.hs",
+      "sha256": "10afccc705f8a95e7515bf94c826ce0f39d9df818eb2c6ad7e3f159ab9d0eb6b",
+      "bytes": 30173
+    },
+    {
+      "module": "Bootstrap.Evidence",
+      "relative": "libraries/mlf-inference/Bootstrap/Evidence.hs",
+      "sha256": "a78c73dab1f37f752419548988523770e4f658a912d126198bc2c319efd0a2d1",
+      "bytes": 17773
+    },
+    {
+      "module": "Bootstrap.Elaborate",
+      "relative": "libraries/mlf-inference/Bootstrap/Elaborate.hs",
+      "sha256": "c5f67db21f80bd7143ef1ff71a4e05c3c1450f9ed5ab191ed21aa7991eb21262",
+      "bytes": 49244
+    },
+    {
+      "module": "Bootstrap.X.Checked",
+      "relative": "libraries/mlf-xmlf/Bootstrap/X/Checked.hs",
+      "sha256": "3a22e65eed29f2b45b082e8dd98888e0beb937b3d4bbd6714887c6af7aef811f",
+      "bytes": 27004
+    },
+    {
+      "module": "Bootstrap.CompilerCore",
+      "relative": "libraries/mlf-inference/Bootstrap/CompilerCore.hs",
+      "sha256": "ce8c8e1cda916e81a8de12c07b6189f26b21f88f9046cede5b7a960463e09797",
+      "bytes": 4939
+    },
+    {
+      "module": "Bootstrap.SourceFrontend",
+      "relative": "libraries/mlf-inference/Bootstrap/SourceFrontend.hs",
+      "sha256": "658d6fd11e5737951cfb4aec4b43e630a6e1937b6b958498a6bfac7390380f23",
+      "bytes": 2624
+    },
+    {
+      "module": "Bootstrap.NameEncoding",
+      "relative": "libraries/mlf-foundation/Bootstrap/NameEncoding.hs",
+      "sha256": "979d478666d19ebb1b0b3c63dfa6956dc8557fd2d7528270c53890d3f58581e7",
+      "bytes": 1760
+    },
+    {
+      "module": "Bootstrap.SourceEquality",
+      "relative": "libraries/mlf-crates/Bootstrap/SourceEquality.hs",
+      "sha256": "af43f781e5068e8447dd0fc81a817243004902908008c6edaf2715324bd8f7f8",
+      "bytes": 17750
+    },
+    {
+      "module": "Bootstrap.X.Parser",
+      "relative": "libraries/mlf-xmlf/Bootstrap/X/Parser.hs",
+      "sha256": "094d226d36b65d09a75b6f7feeee2997c49de792dd81242fba9db0b87c829209",
+      "bytes": 16487
+    },
+    {
+      "module": "Bootstrap.Separate",
+      "relative": "libraries/mlf-crates/Bootstrap/Separate.hs",
+      "sha256": "79d6abc71a672e6b4ec8b7b44ad3b8c86af0ca60bc46d28abdea387ec1249a26",
+      "bytes": 78337
+    },
+    {
+      "module": "Bootstrap.X.Traversal",
+      "relative": "libraries/mlf-xmlf/Bootstrap/X/Traversal.hs",
+      "sha256": "f04c4afe8048110157b6151fc537c5497b5af8b634407ea6280d188e8fa4703e",
+      "bytes": 3832
+    },
+    {
+      "module": "Bootstrap.EvidenceBoundary",
+      "relative": "libraries/mlf-inference/Bootstrap/EvidenceBoundary.hs",
+      "sha256": "f2f771a1c807ff91b9c2d6f52991d56afbb690f388b90877e6e03d111f385c17",
+      "bytes": 39036
+    },
+    {
+      "module": "Bootstrap.Bitstream",
+      "relative": "libraries/mlf-crates/Bootstrap/Bitstream.hs",
+      "sha256": "76a948186a242ccadccd3e1c26eec1d999ea4795d3057652bb180e19baa2d838",
+      "bytes": 129517
+    },
+    {
+      "module": "Bootstrap.ArtifactStructure",
+      "relative": "libraries/mlf-crates/Bootstrap/ArtifactStructure.hs",
+      "sha256": "8e562de644ccd1a04366a499af7b44077df9ffb1fb245fa5caa15cafd28f4cc6",
+      "bytes": 170244
+    },
+    {
+      "module": "Bootstrap.ArtifactStorage",
+      "relative": "libraries/mlf-crates/Bootstrap/ArtifactStorage.hs",
+      "sha256": "65e3890c6ba053e44557533f8ad5f0b199f9f6d3a4f22fa088d34f4a720d7b91",
+      "bytes": 57293
+    },
+    {
+      "module": "Bootstrap.QueryGraph",
+      "relative": "libraries/mlf-crates/Bootstrap/QueryGraph.hs",
+      "sha256": "07ddbb538ca9d4c3af9927612daa25680e564110dc06d6a342cd4d02e9145a8a",
+      "bytes": 34875
+    },
+    {
+      "module": "Bootstrap.OpenFragment",
+      "relative": "libraries/mlf-crates/Bootstrap/OpenFragment.hs",
+      "sha256": "00b942876d25d0aced573d94bca650e712f3c6e0f5dccb965118cec9f951cbf9",
+      "bytes": 87535
+    },
+    {
+      "module": "Bootstrap.ImportParameters",
+      "relative": "libraries/mlf-crates/Bootstrap/ImportParameters.hs",
+      "sha256": "e6f840d764e3f07f74fa532b151f8cfb890b7ddb0d1035e062cac299da460954",
+      "bytes": 5206
+    },
+    {
+      "module": "Bootstrap.ImportedRoot",
+      "relative": "libraries/mlf-crates/Bootstrap/ImportedRoot.hs",
+      "sha256": "9b622e4aa66858f795c2ee1ee07d60b7ed771b27326216943f45bcdb15816290",
+      "bytes": 24491
+    },
+    {
+      "module": "Bootstrap.InferenceUnit",
+      "relative": "libraries/mlf-crates/Bootstrap/InferenceUnit.hs",
+      "sha256": "9686e9fdfef3603729201161caa472bb0caf89bca027ac11dd0d7b492f08978d",
+      "bytes": 136549
+    },
+    {
+      "module": "Bootstrap.GroundProofEdit",
+      "relative": "libraries/mlf-crates/Bootstrap/GroundProofEdit.hs",
+      "sha256": "e7580feea8179e4436617e24f97037be8de28be217af57b475fe0e8d0d8c1e67",
+      "bytes": 5106
+    },
+    {
+      "module": "Bootstrap.SourceUnit",
+      "relative": "libraries/mlf-crates/Bootstrap/SourceUnit.hs",
+      "sha256": "0986afe240f8e8624e9f289cf65a0b18a90676fc58819d362faef97bc1cac82f",
+      "bytes": 2690
+    },
+    {
+      "module": "Bootstrap.SourceInference",
+      "relative": "libraries/mlf-crates/Bootstrap/SourceInference.hs",
+      "sha256": "a6bf4b45fed5aff21d7a1f77b905a815a7980ab5ff861eedf2b98f6e796d1fec",
+      "bytes": 154842
+    },
+    {
+      "module": "Bootstrap.CrateQuery",
+      "relative": "libraries/mlf-crates/Bootstrap/CrateQuery.hs",
+      "sha256": "df2dceb861b62ba8ab4911750fcfb20e2148fead4c46af6e4855f850142db256",
+      "bytes": 119663
+    },
+    {
+      "module": "Bootstrap.CrateArtifact",
+      "relative": "libraries/mlf-crates/Bootstrap/CrateArtifact.hs",
+      "sha256": "59d96ee5eba47d8181c5a3a25d7be7b0c090c7c1caaacbd0ccb6b217103a7b96",
+      "bytes": 236718
+    },
+    {
+      "module": "Bootstrap.BuiltinPreludeContext",
+      "relative": "libraries/mlf-crates/Bootstrap/BuiltinPreludeContext.hs",
+      "sha256": "9a0ce32d9ce0b4138a73f4baa4c25ea596e89a3ba2ee6f4c3f43bd63623d6bee",
+      "bytes": 18400
+    },
+    {
+      "module": "Bootstrap.BuiltinPreludeLiteral",
+      "relative": "libraries/mlf-crates/Bootstrap/BuiltinPreludeLiteral.hs",
+      "sha256": "5effed1c162d08f4024886dbc3cde4252f05e0a98481b1078330fdd8e58467b5",
+      "bytes": 33388
+    },
+    {
+      "module": "Bootstrap.Crate",
+      "relative": "libraries/mlf-crates/Bootstrap/Crate.hs",
+      "sha256": "b12e43a3cba2ba30292ae209a1d95fadb44f8553bccc653e35ddb464eab64e71",
+      "bytes": 37351
+    },
+    {
+      "module": "Bootstrap.CrateGraph",
+      "relative": "libraries/mlf-crates/Bootstrap/CrateGraph.hs",
+      "sha256": "cea0e1fcfeae784acf87f70265f06337a2a1d9fe90c12dd8ea524c474be9b4bc",
+      "bytes": 101207
+    },
+    {
+      "module": "Bootstrap.Graph.IndexStore",
+      "relative": "libraries/mlf-inference/Bootstrap/Graph/IndexStore.hs",
+      "sha256": "34bd191f60df38d6bd0229d360d6afbba5e32652f5a43de58b7ec912d5c3be41",
+      "bytes": 8741
+    },
+    {
+      "module": "Bootstrap.CrateSession",
+      "relative": "libraries/mlf-crates/Bootstrap/CrateSession.hs",
+      "sha256": "b3f988e7bca6bfb183a439c608d08865d62f901482bce1602178b82ea51cec77",
+      "bytes": 92638
+    },
+    {
+      "module": "Bootstrap.SourceCrate",
+      "relative": "libraries/mlf-crates/Bootstrap/SourceCrate.hs",
+      "sha256": "8ec31986675b25fe7d194579255d1a99e050db0bea787466def889b678feebc2",
+      "bytes": 8153
+    },
+    {
+      "module": "Bootstrap.Compiler",
+      "relative": "libraries/mlf-crates/Bootstrap/Compiler.hs",
+      "sha256": "0cbd61da6dade620fabd4214e7e1d3778765cb16234d7e58cb67bed031486b24",
+      "bytes": 5101
+    },
+    {
+      "module": "Bootstrap.LLVM.FunctionPolicy",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/FunctionPolicy.hs",
+      "sha256": "af0f2dbafb98ee6ed4caf979acc95308f0448654e35ad28e46f88d747951c036",
+      "bytes": 2872
+    },
+    {
+      "module": "Bootstrap.LLVM.RecursiveArguments",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/RecursiveArguments.hs",
+      "sha256": "56a893dd03053f7295404e0b0907fc3aab5a13133a8bbeff1e8fb9fb81cdc63a",
+      "bytes": 6514
+    },
+    {
+      "module": "Bootstrap.LLVM.Optimize",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
+      "sha256": "fe32bbc8e2a14a5e0ec25c66fb8fb4c12fd61643dc9da456ecc3b8e0bb0dd98d",
+      "bytes": 144446
+    },
+    {
+      "module": "Bootstrap.LLVM.Analysis",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Analysis.hs",
+      "sha256": "30dbd3b07e6fbe939eadc6e82e578a38a308f2be5d764fda409b1fd96fac6aae",
+      "bytes": 23457
+    },
+    {
+      "module": "Bootstrap.LLVM.Result",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Result.hs",
+      "sha256": "792da71fe323dee4b2497b552c090e38e98f6f51d6997ee9da07286420f1396e",
+      "bytes": 12136
+    },
+    {
+      "module": "Bootstrap.LLVM.Argument",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Argument.hs",
+      "sha256": "8d8a897eb4019ad40fe5cb756a30fd8c789e4c745205e654254bbf702d12710b",
+      "bytes": 19376
+    },
+    {
+      "module": "Bootstrap.LLVM.LazyProducer",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/LazyProducer.hs",
+      "sha256": "88d750f0671a228da67403a555a43b71054dee8307da88e5070752474e1cf7c8",
+      "bytes": 17714
+    },
+    {
+      "module": "Bootstrap.LLVM.Build",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs",
+      "sha256": "e0c9d46fec1ad7cdca537e4cef9d9e4b5adfadf22d50e743677ae2d98b6d9895",
+      "bytes": 48473
+    },
+    {
+      "module": "Bootstrap.LLVM.StrictFields",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/StrictFields.hs",
+      "sha256": "2f7650247a65355700b5674ee1347b636dc6748fa4a6820d4caf21dfc281daf9",
+      "bytes": 12743
+    },
+    {
+      "module": "Bootstrap.LLVM.Kernel",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs",
+      "sha256": "d855e4316a96755cc378b7301c863b690538159ba129a4b5729099fd93532dc2",
+      "bytes": 12666
+    },
+    {
+      "module": "Bootstrap.LLVM.Native",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Native.hs",
+      "sha256": "c471a0792a5e42cc9b4f037f457757977da768b5a3816853f21fc27cad67b5d6",
+      "bytes": 57710
+    },
+    {
+      "module": "Bootstrap.LLVM.Codegen",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs",
+      "sha256": "84cbc0dc9511043f30f9e23b691df31f933ef349c078ddfaa82c212dc17763d9",
+      "bytes": 172067
+    },
+    {
+      "module": "Bootstrap.LLVM.StrictWrappers",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/StrictWrappers.hs",
+      "sha256": "b8e09c8fe3af9f14c7e7b6f6deae008ada04fc84923a41fa5c29d1e16857ed13",
+      "bytes": 3918
+    },
+    {
+      "module": "Bootstrap.LLVM",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM.hs",
+      "sha256": "0a9ea53291fc9c99119b4041f8dd53bab497cb2306a64a7cefc67c64c7982190",
+      "bytes": 19549
+    },
+    {
+      "module": "Bootstrap.CrateCodegen",
+      "relative": "libraries/mlf-crates/Bootstrap/CrateCodegen.hs",
+      "sha256": "afcd392bcec11f03bbd1263368069d6eb11fea0ee2072b2fd689777510983ba0",
+      "bytes": 14295
+    },
+    {
+      "module": "MLF.BuiltinPreludeData",
+      "relative": "bootstrap/MLF/BuiltinPreludeData.hs",
+      "sha256": "4012fcff1add1c9f1bee4c20328ce1df34f2278faef9b529d9cd5cbb616d2c96",
+      "bytes": 2424998
+    },
+    {
+      "module": "Bootstrap.PreparedLibraries",
+      "relative": "libraries/mlf-crates/Bootstrap/PreparedLibraries.hs",
+      "sha256": "adb3f76602a3eea585f68a4fc55cfaebd0e3555b0f805fbf78f2b2be63a8b4a5",
+      "bytes": 24086
+    },
+    {
+      "module": "MLF.PreparedLibraryData",
+      "relative": "bootstrap/MLF/PreparedLibraryData.hs",
+      "sha256": "eececfa9f5b0ef2901e749b4a1798ac2cf78bea3378d9e33fcbc0a0ded94c6b1",
+      "bytes": 921
+    },
+    {
+      "module": "MLF.PreparedNativeData",
+      "relative": "bootstrap/MLF/PreparedNativeData.hs",
+      "sha256": "55dc609cf3911b383589f47d2e043af74b48b816c16774c4be4038b922541d6f",
+      "bytes": 996
+    },
+    {
+      "module": "Bootstrap.LLVM.Library",
+      "relative": "libraries/mlf-llvm/Bootstrap/LLVM/Library.hs",
+      "sha256": "f51336c1c9e2db3b23c74627bde656059ee1d929a3d1573cb47e87a778203aab",
+      "bytes": 23758
+    },
+    {
+      "module": "Bootstrap.NativeCrate",
+      "relative": "libraries/mlf-crates/Bootstrap/NativeCrate.hs",
+      "sha256": "76c6941d790f3a5bd09acb8e20d80a0ce6fbb627fac67b157c3a61816032d235",
+      "bytes": 29762
+    },
+    {
+      "module": "Package.OS",
+      "relative": "libraries/mlf-package-core/Package/OS.hs",
+      "sha256": "3ba9ea8523ccde6986d0d9607423cbd35d287ec0448d655b8f11e5897c7b914c",
+      "bytes": 11023
+    },
+    {
+      "module": "Package.Json",
+      "relative": "libraries/mlf-package-core/Package/Json.hs",
+      "sha256": "90c6e3ad566b92c01bf58106c27a5d467a52f11586ddad9fa1e44c2a62165604",
+      "bytes": 15270
+    },
+    {
+      "module": "Package.DependencyMode",
+      "relative": "libraries/mlf-package-core/Package/DependencyMode.hs",
+      "sha256": "70de1afb7eb97ff7ca7f17851b91f8390acd3971dff267c9a34c36d1a10b2933",
+      "bytes": 1160
+    },
+    {
+      "module": "Package.Release",
+      "relative": "libraries/mlf-package-core/Package/Release.hs",
+      "sha256": "0b23919bb1f3047a222fd8efec0da951d5b1f6e2a3d1bb69d093a9db0ccb9a4e",
+      "bytes": 24436
+    },
+    {
+      "module": "Package.NativeArtifact",
+      "relative": "libraries/mlf-package-core/Package/NativeArtifact.hs",
+      "sha256": "07eeadd4fbca5d2fee0a40202d755ff7796d5b6d2b0b55c9a090d3822d7c0a9d",
+      "bytes": 22216
+    },
+    {
+      "module": "MLF.CrateNativeCommand",
+      "relative": "bootstrap/MLF/CrateNativeCommand.hs",
+      "sha256": "1543627cd30730aa0a4021949deb9ddeb933a8468ae3878192a5e592808a2426",
+      "bytes": 13401
+    },
+    {
+      "module": "MLF.PreparedCompiler",
+      "relative": "bootstrap/MLF/PreparedCompiler.hs",
+      "sha256": "e67667ad71dc8caea70859a301e2ed22b8aafe217ba5d76de7b455cc250fdb8f",
+      "bytes": 42370
+    },
+    {
+      "module": "MLF.NativeBuild",
+      "relative": "bootstrap/MLF/NativeBuild.hs",
+      "sha256": "646c32b9d1a4f69e87d9424c722045cb77d8aa55225a593c60e66effb29da39f",
+      "bytes": 12759
+    },
+    {
+      "module": "Package.Distribution",
+      "relative": "libraries/mlf-package-core/Package/Distribution.hs",
+      "sha256": "ac6ba03b36f8ddea14867053dcf4a89b960d43b85b073b08c9462d961c134bbc",
+      "bytes": 15430
+    },
+    {
+      "module": "Package.Manifest",
+      "relative": "libraries/mlf-package-core/Package/Manifest.hs",
+      "sha256": "d034453780ed6d117cd0118da463b3ff151f5228db0164b1edb38e91b1242ecc",
+      "bytes": 26574
+    },
+    {
+      "module": "Package.Build",
+      "relative": "libraries/mlf-package-core/Package/Build.hs",
+      "sha256": "d76c508b0bc80fbb4892774b82b622cda6f2652354daf7a5f268c6d4563a724e",
+      "bytes": 108584
+    },
+    {
+      "module": "Package.Scheduler",
+      "relative": "libraries/mlf-package-core/Package/Scheduler.hs",
+      "sha256": "81cd6b24e4d3b363d9510aaa257953b371dad2b5dd95ffbee85b4c86617b1773",
+      "bytes": 30315
+    },
+    {
+      "module": "MLF.PlanBuild",
+      "relative": "bootstrap/MLF/PlanBuild.hs",
+      "sha256": "a5170fcdc12761a28da4943f0c0b445a226675e51c42ecc48768a3f93ad86d65",
+      "bytes": 20422
+    },
+    {
+      "module": "Bootstrap.ProcessHost",
+      "relative": "libraries/mlf-interpreter/Bootstrap/ProcessHost.hs",
+      "sha256": "2fcd44e92c3b0a889e7ed16316ed68209f940f357fdb68b049c596f6d3a3dc24",
+      "bytes": 2142
+    },
+    {
+      "module": "Bootstrap.Runtime",
+      "relative": "libraries/mlf-interpreter/Bootstrap/Runtime.hs",
+      "sha256": "2be3cad77010050e6f7a58c3fe591d20490ee17d70e93bfd986503d634f2484e",
+      "bytes": 89198
+    },
+    {
+      "module": "MLF.Entry.Emlf",
+      "relative": "bootstrap/MLF/Entry/Emlf.hs",
+      "sha256": "e42fda674d324bd2018a60ba8ca4da4739f6333d60e274d604f887bd2b7dd180",
+      "bytes": 28372
+    }
+  ],
+  "crates": [
+    {
+      "crate": "mlf-foundation/0.3.0/library",
+      "dependencies": [],
+      "modules": [
+        "Bootstrap.Fresh",
+        "Bootstrap.Host",
+        "Bootstrap.IndexVec",
+        "Bootstrap.IntMap",
+        "Bootstrap.IntRank",
+        "Bootstrap.IntSet",
+        "Bootstrap.IntTree",
+        "Bootstrap.Map",
+        "Bootstrap.NameEncoding",
+        "Bootstrap.ST",
+        "Bootstrap.Set",
+        "Bootstrap.Std",
+        "Bootstrap.Types",
+        "Bootstrap.Unicode",
+        "Bootstrap.Version"
+      ]
+    },
+    {
+      "crate": "mlf-language-core/0.3.0/library",
+      "dependencies": [
+        "mlf-foundation/0.3.0/library"
+      ],
+      "modules": [
+        "Bootstrap.Data",
+        "Bootstrap.Kind",
+        "Bootstrap.Kinding",
+        "Bootstrap.Primitive"
+      ]
+    },
+    {
+      "crate": "mlf-frontend/0.3.0/library",
+      "dependencies": [
+        "mlf-foundation/0.3.0/library",
+        "mlf-language-core/0.3.0/library"
+      ],
+      "modules": [
+        "Bootstrap.Dependency",
+        "Bootstrap.Desugar",
+        "Bootstrap.Layout",
+        "Bootstrap.Lexer",
+        "Bootstrap.Module",
+        "Bootstrap.Parsec",
+        "Bootstrap.Parser",
+        "Bootstrap.Prelude",
+        "Bootstrap.Resolved",
+        "Bootstrap.Standalone",
+        "Bootstrap.Surface"
+      ]
+    },
+    {
+      "crate": "mlf-xmlf/0.3.0/library",
+      "dependencies": [
+        "mlf-foundation/0.3.0/library",
+        "mlf-frontend/0.3.0/library",
+        "mlf-language-core/0.3.0/library"
+      ],
+      "modules": [
+        "Bootstrap.X.Check",
+        "Bootstrap.X.Checked",
+        "Bootstrap.X.Parser",
+        "Bootstrap.X.Pretty",
+        "Bootstrap.X.Syntax",
+        "Bootstrap.X.Traversal",
+        "Bootstrap.X.Type"
+      ]
+    },
+    {
+      "crate": "mlf-inference/0.3.0/library",
+      "dependencies": [
+        "mlf-foundation/0.3.0/library",
+        "mlf-frontend/0.3.0/library",
+        "mlf-language-core/0.3.0/library",
+        "mlf-xmlf/0.3.0/library"
+      ],
+      "modules": [
+        "Bootstrap.ClassDemand",
+        "Bootstrap.Classes",
+        "Bootstrap.CompilerCore",
+        "Bootstrap.Constraint",
+        "Bootstrap.Elaborate",
+        "Bootstrap.Evidence",
+        "Bootstrap.EvidenceBoundary",
+        "Bootstrap.Graph",
+        "Bootstrap.Graph.IndexStore",
+        "Bootstrap.Graph.ScopeIndex",
+        "Bootstrap.Graph.Solver",
+        "Bootstrap.SourceFrontend"
+      ]
+    },
+    {
+      "crate": "mlf-llvm/0.3.0/library",
+      "dependencies": [
+        "mlf-foundation/0.3.0/library",
+        "mlf-language-core/0.3.0/library",
+        "mlf-xmlf/0.3.0/library"
+      ],
+      "modules": [
+        "Bootstrap.LLVM",
+        "Bootstrap.LLVM.Analysis",
+        "Bootstrap.LLVM.Argument",
+        "Bootstrap.LLVM.Build",
+        "Bootstrap.LLVM.Codegen",
+        "Bootstrap.LLVM.FunctionPolicy",
+        "Bootstrap.LLVM.Kernel",
+        "Bootstrap.LLVM.LazyProducer",
+        "Bootstrap.LLVM.Library",
+        "Bootstrap.LLVM.Native",
+        "Bootstrap.LLVM.Optimize",
+        "Bootstrap.LLVM.RecursiveArguments",
+        "Bootstrap.LLVM.Result",
+        "Bootstrap.LLVM.StrictFields",
+        "Bootstrap.LLVM.StrictWrappers"
+      ]
+    },
+    {
+      "crate": "mlf-crates/0.3.0/library",
+      "dependencies": [
+        "mlf-foundation/0.3.0/library",
+        "mlf-frontend/0.3.0/library",
+        "mlf-inference/0.3.0/library",
+        "mlf-language-core/0.3.0/library",
+        "mlf-llvm/0.3.0/library",
+        "mlf-xmlf/0.3.0/library"
+      ],
+      "modules": [
+        "Bootstrap.ArtifactStorage",
+        "Bootstrap.ArtifactStructure",
+        "Bootstrap.Bitstream",
+        "Bootstrap.BuiltinPreludeContext",
+        "Bootstrap.BuiltinPreludeLiteral",
+        "Bootstrap.Compiler",
+        "Bootstrap.Crate",
+        "Bootstrap.CrateArtifact",
+        "Bootstrap.CrateCodegen",
+        "Bootstrap.CrateGraph",
+        "Bootstrap.CrateQuery",
+        "Bootstrap.CrateSession",
+        "Bootstrap.GroundProofEdit",
+        "Bootstrap.ImportParameters",
+        "Bootstrap.ImportedRoot",
+        "Bootstrap.InferenceUnit",
+        "Bootstrap.NativeCrate",
+        "Bootstrap.OpenFragment",
+        "Bootstrap.PreparedLibraries",
+        "Bootstrap.QueryGraph",
+        "Bootstrap.Separate",
+        "Bootstrap.SourceCrate",
+        "Bootstrap.SourceEquality",
+        "Bootstrap.SourceInference",
+        "Bootstrap.SourceUnit"
+      ]
+    },
+    {
+      "crate": "mlf-interpreter/0.3.0/library",
+      "dependencies": [
+        "mlf-foundation/0.3.0/library",
+        "mlf-language-core/0.3.0/library",
+        "mlf-xmlf/0.3.0/library"
+      ],
+      "modules": [
+        "Bootstrap.ProcessHost",
+        "Bootstrap.Runtime"
+      ]
+    },
+    {
+      "crate": "mlf-package-core/0.3.0/library",
+      "dependencies": [
+        "mlf-crates/0.3.0/library",
+        "mlf-foundation/0.3.0/library",
+        "mlf-frontend/0.3.0/library",
+        "mlf-llvm/0.3.0/library"
+      ],
+      "modules": [
+        "Package.Build",
+        "Package.DependencyMode",
+        "Package.Distribution",
+        "Package.Json",
+        "Package.Manifest",
+        "Package.NativeArtifact",
+        "Package.OS",
+        "Package.Release",
+        "Package.Scheduler"
+      ]
+    },
+    {
+      "crate": "mlf-compiler/0.3.0/target-e-emlf",
+      "dependencies": [
+        "mlf-crates/0.3.0/library",
+        "mlf-foundation/0.3.0/library",
+        "mlf-frontend/0.3.0/library",
+        "mlf-inference/0.3.0/library",
+        "mlf-interpreter/0.3.0/library",
+        "mlf-language-core/0.3.0/library",
+        "mlf-llvm/0.3.0/library",
+        "mlf-package-core/0.3.0/library",
+        "mlf-xmlf/0.3.0/library"
+      ],
+      "modules": [
+        "MLF.BuiltinPreludeData",
+        "MLF.CrateNativeCommand",
+        "MLF.Entry.Emlf",
+        "MLF.NativeBuild",
+        "MLF.PlanBuild",
+        "MLF.PreparedCompiler",
+        "MLF.PreparedLibraryData",
+        "MLF.PreparedNativeData"
+      ]
+    }
+  ]
+}

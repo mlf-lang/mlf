@@ -1,0 +1,41 @@
+{
+  "all": {
+    "intervals": 495,
+    "cpu18_nice_pct": 0.000983767830791933,
+    "cpu18_user_system_pct": 7.342843089030989,
+    "cpu18_busy_pct": 7.3802262666010865,
+    "cpu18_max_interval_nice_pct": 0.4830917874396135,
+    "cpu2_median_khz": 5458127,
+    "host_load1_median": 24.06298828125,
+    "host_load1_range": [
+      19.84521484375,
+      27.44091796875
+    ]
+  },
+  "A": {
+    "intervals": 243,
+    "cpu18_nice_pct": 0.0,
+    "cpu18_user_system_pct": 6.169475223916485,
+    "cpu18_busy_pct": 6.2055423086941675,
+    "cpu18_max_interval_nice_pct": 0.0,
+    "cpu2_median_khz": 5459527,
+    "host_load1_median": 25.89990234375,
+    "host_load1_range": [
+      19.84521484375,
+      27.4072265625
+    ]
+  },
+  "candidate": {
+    "intervals": 247,
+    "cpu18_nice_pct": 0.0019716865807011315,
+    "cpu18_user_system_pct": 8.535431207855199,
+    "cpu18_busy_pct": 8.574864939469219,
+    "cpu18_max_interval_nice_pct": 0.4830917874396135,
+    "cpu2_median_khz": 5454690,
+    "host_load1_median": 23.1416015625,
+    "host_load1_range": [
+      20.689453125,
+      27.44091796875
+    ]
+  }
+}

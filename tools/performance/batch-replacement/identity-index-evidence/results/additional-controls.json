@@ -1,0 +1,62 @@
+{
+  "complete": true,
+  "cases": [
+    {
+      "label": "base-cache",
+      "stdout": "PASS recursive RHS order and fresh 500/501/502 -> 503, stable RHS admission and cache hint/float bits, partial raw and dead named observations\n",
+      "counts": {},
+      "fixture_sha256": "da3006bbea428d9c2d72dc339519e086dfe3203bd2273d814ea1185dd6327903"
+    },
+    {
+      "label": "reviewed-public-cache",
+      "stdout": "PASS recursive RHS order and fresh 500/501/502 -> 503, stable RHS admission and cache hint/float bits, partial raw and dead named observations\n",
+      "counts": {},
+      "fixture_sha256": "da3006bbea428d9c2d72dc339519e086dfe3203bd2273d814ea1185dd6327903"
+    },
+    {
+      "label": "reviewed-indexed-cache",
+      "stdout": "PASS recursive RHS order and fresh 500/501/502 -> 503, stable RHS admission and cache hint/float bits, partial raw and dead named observations\n",
+      "counts": {},
+      "fixture_sha256": "da3006bbea428d9c2d72dc339519e086dfe3203bd2273d814ea1185dd6327903"
+    },
+    {
+      "label": "reviewed-signed",
+      "stdout": "PASS 65536 signed set pairs with bottom payloads; known overlap does not force cached size or right child\n",
+      "counts": {},
+      "fixture_sha256": "7c1048e6f513e758cab5154209970499e20c55f42289df0c669904d7db2e4fdf"
+    },
+    {
+      "label": "before-factory",
+      "stdout": "0\n",
+      "counts": {
+        "issue41.named": 16
+      },
+      "fixture_sha256": "50e04a0ae2e8b85fd97f0ad08f34c79c7557ca410019c30020bcedb9eb6f4547"
+    },
+    {
+      "label": "before-witness",
+      "stdout": "0\n",
+      "counts": {
+        "issue41.rawWitness": 2,
+        "issue41.indexed": 2
+      },
+      "fixture_sha256": "f38d795f0db7f6a7528931d84f4bde657bde6162f21a300ef962e7cd39981d00"
+    },
+    {
+      "label": "after-factory",
+      "stdout": "0\n",
+      "counts": {
+        "issue41.indexed": 16
+      },
+      "fixture_sha256": "50e04a0ae2e8b85fd97f0ad08f34c79c7557ca410019c30020bcedb9eb6f4547"
+    },
+    {
+      "label": "after-witness",
+      "stdout": "0\n",
+      "counts": {
+        "issue41.indexed": 2
+      },
+      "fixture_sha256": "f38d795f0db7f6a7528931d84f4bde657bde6162f21a300ef962e7cd39981d00"
+    }
+  ]
+}

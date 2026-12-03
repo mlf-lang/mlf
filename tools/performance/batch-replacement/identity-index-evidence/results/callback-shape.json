@@ -1,0 +1,61 @@
+{
+  "endpoint": "fresh source to native executable; fixed primitive/runtime/builtin dependencies may be reused",
+  "case": "queued_callback_let_chain-128",
+  "source_sha256": "986e0c39c402c004cb6803f14c4e5c0896b9b6103fb367d3d6c0e517f6d89985",
+  "inputs": [
+    1,
+    7,
+    19
+  ],
+  "expected_stdout": [
+    "131\n",
+    "158\n",
+    "212\n"
+  ],
+  "reference_commit": "0be9c85e83ab3b3b851b7d5d8094d9b8eee5303d",
+  "per_lane": {
+    "ghc": {
+      "median": {
+        "wall_seconds": 0.681974149,
+        "max_individual_child_rss_bytes": 224555008,
+        "sampled_process_tree_peak_rss_bytes": 459706368
+      },
+      "samples": [
+        0.681974149,
+        0.704596575,
+        0.669853078
+      ],
+      "executable_sha256": "a5479d6c983fdc500d7a60c82c4cb00ea4ad5d3508de6fe0d9046ca5818861e5"
+    },
+    "mlf": {
+      "median": {
+        "wall_seconds": 0.301264244,
+        "max_individual_child_rss_bytes": 101502976,
+        "sampled_process_tree_peak_rss_bytes": 178073600
+      },
+      "samples": [
+        0.293407624,
+        0.301264244,
+        0.312789758
+      ],
+      "executable_sha256": "04ff17c38e4ca9ffafa0e3621d340f2c79e95b19f125ab794156af1ed99562d0"
+    },
+    "reference": {
+      "median": {
+        "wall_seconds": 0.328966224,
+        "max_individual_child_rss_bytes": 101507072,
+        "sampled_process_tree_peak_rss_bytes": 90972160
+      },
+      "samples": [
+        0.295068918,
+        0.331433212,
+        0.328966224
+      ],
+      "executable_sha256": "04ff17c38e4ca9ffafa0e3621d340f2c79e95b19f125ab794156af1ed99562d0"
+    }
+  },
+  "mlf_over_reference": 0.9157908077517406,
+  "mlf_over_ghc": 0.4417531726704791,
+  "plan_sha256": "3412ada7c72f4f6e50a9dae8bcf72a5bbea7432024f886c5464894aeb91f37fa",
+  "archive_sha256": "7a868c1522d62dd642522afd7a4e596e6a9bebf6cf688bc7846a807bf0c414f7"
+}

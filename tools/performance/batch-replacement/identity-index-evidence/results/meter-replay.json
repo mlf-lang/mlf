@@ -1,0 +1,40 @@
+{
+  "executables": {
+    "original": "fd3a9d67c1e6fd60b9bef1217dd14cee003d6c0050841f8689f3d4cb93aa2b81",
+    "same_recipe": "26186a2cb0340dbbe32e87666d7f59c79a4f438c97af9f6fd6ead2cdea934ce4",
+    "standalone_final": "bea35faee77f710e2ff9580b447949c5061ff9d8039fb14fe2c15b4eff748e3c"
+  },
+  "opt_objects": {
+    "original": "cb7d523c4c53382d5a72af6b79a11f65363fcd4e64bd20bb3dd301c471843d12",
+    "same_recipe": "cb7d523c4c53382d5a72af6b79a11f65363fcd4e64bd20bb3dd301c471843d12",
+    "standalone_final": "98ad0effcd330360a8ef4ec752c69edcc1f297d074d9dc457db23e5ae2cc614b"
+  },
+  "sections": {
+    "original": {
+      ".text": "f93bf122ed1ecbbada4d399cdbe75c73f268c399b317c926a81eb4c19150b63a",
+      ".rodata": "3a6a23b79429c70e325f53c74af7193270b0d3b763794dd71d1895665e9ca0e0",
+      ".data": "31013d594f532e6fb79f8d095bed05b6124795d8c9a3c94775e31f38266e52fe"
+    },
+    "same_recipe": {
+      ".text": "2378f2e81c128f729ea7e236c976b05a03f9faac2ed7a3737622b0e84021518c",
+      ".rodata": "7c45f4733aece5330c29e04d220732a4d88c42896928e78cc3374dc7e59bc042",
+      ".data": "41fe2a8015d291b47098fbefbe90b88ae9459a773954e3724fe4619c5ed8880c"
+    },
+    "standalone_final": {
+      ".text": "8195bdddce01126bfb8e1d0182e14fc34b744a032af48383d7fd4c056fe0f294",
+      ".rodata": "28a69bd895d9020428a56a392996d413771b461ccbf24b5514a0198dde84b8b1",
+      ".data": "e2aeb3079b92d264e458ed77706b940c21248d5ff068adcc72c88c7cd350e42f"
+    }
+  },
+  "input_differences": {
+    "shared_inputs": [
+      "Bootstrap.LLVM.Optimize"
+    ],
+    "host_inputs": [],
+    "configuration_inputs": []
+  },
+  "early_producer_sha256": "639e683e8cc5696fafb27bc2850c2b69ed66b4367653eb0cc081f1aa7e012e83",
+  "full_producer_sha256": "2055d2b3bf7ad4f2d8b0e18c904ee487e7be36a04caa1ac2b20791c7541e02ac",
+  "optimizer_recompiled_from": "reviewed-src/libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
+  "ordinary_final_sha256": "3c7c87796537cf695c3e9c4d912303a3ef3bec6a37cdb18fde8f6fe4a0f93b54"
+}

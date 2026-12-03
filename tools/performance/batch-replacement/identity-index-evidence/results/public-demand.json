@@ -1,0 +1,25 @@
+{
+  "samples": [
+    {
+      "checkout": "base",
+      "optimizer_sha256": "fe32bbc8e2a14a5e0ec25c66fb8fb4c12fd61643dc9da456ecc3b8e0bb0dd98d",
+      "exit": 0,
+      "stdout": "1\n",
+      "forced_removed": false
+    },
+    {
+      "checkout": "integrated-src",
+      "optimizer_sha256": "f501396ff72fbf3d27e624acbf6aec4f35e1cba4471e11ac0afb3981b54d52f4",
+      "exit": 1,
+      "stdout": "",
+      "forced_removed": true
+    },
+    {
+      "checkout": "reviewed-src",
+      "optimizer_sha256": "ec9628006a8023fc8df22a61617a75732ff70a6abb77abdca18903d0a44498f0",
+      "exit": 0,
+      "stdout": "1\n",
+      "forced_removed": false
+    }
+  ]
+}

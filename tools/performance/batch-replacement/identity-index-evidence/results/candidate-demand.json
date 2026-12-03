@@ -1,0 +1,115 @@
+{
+  "mode": "diagnostic",
+  "cpu": 8,
+  "order": "D",
+  "bin_sha256": {
+    "D": "47208ec14154c86195b9ffac84fbe1ecde42edef3bc70772118c1e03ece1cdfe"
+  },
+  "samples": [
+    {
+      "workload": "dependency_chain-512",
+      "leg": "D",
+      "index": 0,
+      "llvm_sha256": "eaa3664efa6fb61b82328fe6f01422a09a512f7b996a1b1e24245daf03132bdb",
+      "llvm_bytes": 8467,
+      "events": {}
+    },
+    {
+      "workload": "queued_callback_let_chain-128",
+      "leg": "D",
+      "index": 0,
+      "llvm_sha256": "e568b8a8858bd3be443d6d6621e601f11780f008ae8f9f9309451952001bb806",
+      "llvm_bytes": 214785,
+      "events": {
+        "lookup.int": {
+          "events": 129,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "overlap.int": {
+          "events": 1287,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "queue.int.insert": {
+          "events": 129,
+          "depth_sum": 0,
+          "max_depth": 0
+        }
+      }
+    },
+    {
+      "workload": "wide_case-96",
+      "leg": "D",
+      "index": 0,
+      "llvm_sha256": "50e5bd69270ca1dfb6b6583eccd1f2ebd880920b8e4d7f0b2a05b29ebcc0fdba",
+      "llvm_bytes": 92269,
+      "events": {
+        "lookup.int": {
+          "events": 3,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "overlap.int": {
+          "events": 22,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "queue.int.insert": {
+          "events": 3,
+          "depth_sum": 0,
+          "max_depth": 0
+        }
+      }
+    },
+    {
+      "workload": "recursive_ring-64",
+      "leg": "D",
+      "index": 0,
+      "llvm_sha256": "3c5d86191f04d6977fa733b8ee99baceac59f915e1c956a5c8f985637f2535e5",
+      "llvm_bytes": 111333,
+      "events": {
+        "lookup.int": {
+          "events": 1,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "overlap.int": {
+          "events": 9,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "queue.int.insert": {
+          "events": 1,
+          "depth_sum": 0,
+          "max_depth": 0
+        }
+      }
+    },
+    {
+      "workload": "full-compiler",
+      "leg": "D",
+      "index": 0,
+      "llvm_sha256": "11bbd17212a2fa364035098259bab4ffc4a946a00cf4be08853366987a6d533a",
+      "llvm_bytes": 88382313,
+      "events": {
+        "lookup.int": {
+          "events": 10798,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "overlap.int": {
+          "events": 1138982,
+          "depth_sum": 0,
+          "max_depth": 0
+        },
+        "queue.int.insert": {
+          "events": 10139,
+          "depth_sum": 0,
+          "max_depth": 0
+        }
+      }
+    }
+  ],
+  "complete": true
+}

@@ -1,0 +1,22 @@
+{
+  "package_report_sha256": "89364c100ef5f0026074ea05bde3cf67e760148620b9432321c4969f5f99facc",
+  "jobs": 2,
+  "tools": {
+    "emlf": {
+      "implementation_identity": "MLF/shared-haskell-v1 native-MLF",
+      "native_sha256": "894350649b0a0f4876a53f97223ca7870b534713dcfe6e248fc657d3bb1a63b2",
+      "native_bytes": 44996408,
+      "hosted_sha256": "3c7c87796537cf695c3e9c4d912303a3ef3bec6a37cdb18fde8f6fe4a0f93b54"
+    },
+    "mlfpkg": {
+      "implementation_identity": "MLF/shared-haskell-v1 native-MLF",
+      "native_sha256": "2b23daaa33ef8ca106988ec6675aed353a4fe20b8b78c6441af5951ca545820f",
+      "native_bytes": 40499664,
+      "hosted_sha256": "87663e636ed1f3769bc48f5acd98c688de03194b33178e745c8dac0cf69cea25"
+    }
+  },
+  "queries": {
+    "inferred_groups": 7135,
+    "reused_groups": 0
+  }
+}

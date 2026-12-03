@@ -1,0 +1,30 @@
+--- a/libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs
++++ b/libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs
+@@ -1887,7 +1887,8 @@
+     };
+   afterUseBinding name value uses prior target = L.min 4
+     ((if eqName name target then 0 else prior target) + uses * checkedUseCount value target);
+-  beginChecked body = CheckedPending (beginPending body) (\wanted -> negativeMemberWith True (\name -> usesName name body) wanted body)
++  checkedCallWitness body wanted = negativeMemberWith True (\name -> usesName name body) wanted body;
++  beginChecked body = CheckedPending (beginPending body) (checkedCallWitness body)
+     (checkedUseCount body);
+   afterCallBinding name value previous wanted =
+     (L.not (eqName wanted name) && previous wanted) || negativeMemberWith True (\name -> usesName name value) wanted value;
+@@ -1914,7 +1915,7 @@
+       (mergePendingUses (M.delete compareName name counts) (limitedUses value))
+       (S.union compareName (S.delete compareName name calls) (negativeCalls value));
+   beginBatch empty body = CheckedBatch body (empty body) IS.empty
+-    (\wanted -> negativeMemberUsing (\name -> usesName name body) wanted body) (checkedUseCount body);
++    (checkedCallWitness body) (checkedUseCount body);
+   takeIndexedCopy name replacements = let { key = nameId name } in
+     case IM.lookup key replacements of {
+       Just ((:) value rest) -> Just ((,) value
+@@ -2294,7 +2295,7 @@
+       result <- rewriteUsedFor True (useAbs name normalized);
+       freshPure ((,) result cache)
+     };
+-    _ -> cachedDeclarationPass previous current expression
++    _ -> checkedDeclarationPass previous current expression
+   };
+   normalizeStableRhs :: IntMap StableRhs -> IntMap StableRhs -> XName -> XErased ->
+     Fresh ((,) UseTree (IntMap StableRhs));

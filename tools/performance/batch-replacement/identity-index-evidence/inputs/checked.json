@@ -1,0 +1,75 @@
+{
+  "baseline": "0be9c85e83ab3b3b851b7d5d8094d9b8eee5303d",
+  "freezer_identity": "MLF/shared-haskell-v1 GHC",
+  "builtin": {
+    "frozen/builtin.mlfci": "105ba90d987b540f3f429bc462b6d25eb34311388d16955314da28aa04598c82",
+    "frozen/builtin.mlfco": "b810ac6ac70202031a9826a5f5a092ae92991088d74da221849f07e6418d01e7"
+  },
+  "workloads": {
+    "dependency_chain-512": {
+      "interface": "frozen/cases/dependency_chain-512/unit.mlfci",
+      "files": {
+        "frozen/cases/dependency_chain-512/unit.mlfci": "a0f10f312a3eda644987667c14db428038cb8b7414732b6fddfc5303c21b30b9",
+        "frozen/cases/dependency_chain-512/unit.mlfco": "b5752579d5ddc907307895780b56bcc989da8bf95c2a55d07f19e3b9fa7e69e4"
+      },
+      "source_sha256": "c05c78797f137b865d42aef37f09270c19e64b50f7bbdca6b85e832ff19630d9",
+      "fresh_groups": 515
+    },
+    "queued_callback_let_chain-128": {
+      "interface": "frozen/cases/queued_callback_let_chain-128/unit.mlfci",
+      "files": {
+        "frozen/cases/queued_callback_let_chain-128/unit.mlfci": "f1a3a26769ebfb7369533efee254e80ae4438c038d966a950ccc8d61cb9a2113",
+        "frozen/cases/queued_callback_let_chain-128/unit.mlfco": "a51613180bd7e7b47dcccb28959a2a87fe53dd9237bca5f4b4853c6b2ac1146c"
+      },
+      "source_sha256": "986e0c39c402c004cb6803f14c4e5c0896b9b6103fb367d3d6c0e517f6d89985",
+      "fresh_groups": 3
+    },
+    "wide_case-96": {
+      "interface": "frozen/cases/wide_case-96/unit.mlfci",
+      "files": {
+        "frozen/cases/wide_case-96/unit.mlfci": "d76fe0e29b882b387d8bf7853541f476978ff950774b0c3d9005ada6673c1815",
+        "frozen/cases/wide_case-96/unit.mlfco": "a126b4021abd027c8a81880b50c2ce4b273a03f3dcc9885cf4e9f50cb7d30a69"
+      },
+      "source_sha256": "bae270feb1f999017ddef9fb8e0e929e94622df354ad4e7eeae093bbd6200c2b",
+      "fresh_groups": 7
+    },
+    "recursive_ring-64": {
+      "interface": "frozen/cases/recursive_ring-64/unit.mlfci",
+      "files": {
+        "frozen/cases/recursive_ring-64/unit.mlfci": "372f2b9a7b048b0aa444ec3b946c2b4df3ab31b16758d2db54d2e6335a464342",
+        "frozen/cases/recursive_ring-64/unit.mlfco": "676a473f7ff5a5d7c8cd56cad13d440c16bfd40749a07be907516b54be41f102"
+      },
+      "source_sha256": "e18e7cd3492137d91f359f3722a52966f08a2a833cf8061f3653afe8bae10263",
+      "fresh_groups": 4
+    },
+    "full-compiler": {
+      "interface": "frozen/full/unit.mlfci",
+      "files": {
+        "frozen/full/crates/0/unit.mlfci": "22982fcb9f45b5adda68f6bb071907a059363a651673914c7d11800807a026f9",
+        "frozen/full/crates/0/unit.mlfco": "c36a74c493cc84a85befa2c36f4ac64ad407126db302ab504db50720af270879",
+        "frozen/full/crates/1/unit.mlfci": "1aa06f8c48af2c68c3449d9f455cab1d6ba23091c095b08fed5ee13fc2c4f3e2",
+        "frozen/full/crates/1/unit.mlfco": "8e370e8f5a9fcff594dcc6186e22a1a724eb021fe140424000448f236103ea12",
+        "frozen/full/crates/2/unit.mlfci": "eddc40b5a0a400ff7ddaabd65138cf6b880bf95e9a8f09c2e31ea703f47ee623",
+        "frozen/full/crates/2/unit.mlfco": "53218ec0aaf3e65bbbef1ed51be2d5fef06d7d57f4ece82c9a9375f275fe0439",
+        "frozen/full/crates/3/unit.mlfci": "5845332f51cf51339d4b9b47d4631d994abde74d884734fb5dd93ff059a29b78",
+        "frozen/full/crates/3/unit.mlfco": "ed0d11eea41ce7c265725eb25934e1189f15fdde79398c6f61522a17d39805f2",
+        "frozen/full/crates/4/unit.mlfci": "ce1b66da7b9097640c99ff03cd49cb3121c22540c6b678625f37ac738e4167d7",
+        "frozen/full/crates/4/unit.mlfco": "75c518a1dec2e9613c5479d5f6c4f96eef3088e4d230958ad7c093c7fafd8acc",
+        "frozen/full/crates/5/unit.mlfci": "3f46ca3bc75a027cd2b2eae52adab477e322fe1a319096d06caa38322ce92d2e",
+        "frozen/full/crates/5/unit.mlfco": "54adb46d35cb9fc54900f5bec54e6d7079c3908326640ac40ad03735370ed4af",
+        "frozen/full/crates/6/unit.mlfci": "3d3f86ba031b0105a6a6e2e444ce0fa7b63a22e6334639ca41fd61bc1a439fee",
+        "frozen/full/crates/6/unit.mlfco": "0f2137a4c017ce1674e3c399fbf97798fcc794940435aa6bae688daf53db57f9",
+        "frozen/full/crates/7/unit.mlfci": "e2c99a393220fcbdab0380d639dd8661dc6eac371fc67392a45d54d2b15b6269",
+        "frozen/full/crates/7/unit.mlfco": "ac1353db5b3c372970c4cbda3d695eb8edfb70c38cf7a32458b85386ad8fde83",
+        "frozen/full/crates/8/unit.mlfci": "4cb09267aa0c72ba911854372b66e90bae11ed0511a66bb90f461c89cee3e93b",
+        "frozen/full/crates/8/unit.mlfco": "31729dc96addf8cf4b9ddd12dfa2a43800dbbde98accef1ddb6637d19486dcd3",
+        "frozen/full/unit.mlfci": "34e0ffc7feaa6dfb3ee7faf10184abb8784776681b136279a334cbad090c8260",
+        "frozen/full/unit.mlfco": "bd3a74d4999f3ffa770612d9965bfba49e47f7793affd245887fc22e1969143c"
+      },
+      "modules": 108,
+      "source_bytes": 6656352,
+      "crates": 10,
+      "fresh_groups": 7019
+    }
+  }
+}
