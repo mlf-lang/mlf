@@ -57,8 +57,14 @@ module Bootstrap.LLVM.Kernel where {
   safeQuotient :: Primitive -> [] XErased -> Bool;
   safeQuotient p args =
     case p of {
-      PQuotInt -> nonzeroDivisor args;
+      PQuotInt -> safeQuotDivisor args;
       PRemInt -> nonzeroDivisor args;
+      _ -> False
+    };
+  safeQuotDivisor :: [] XErased -> Bool;
+  safeQuotDivisor args =
+    case args of {
+      (:) a ((:) (XEInt n) []) -> (n /= 0 && n /= (-1));
       _ -> False
     };
   nonzeroDivisor :: [] XErased -> Bool;
@@ -144,6 +150,7 @@ module Bootstrap.LLVM.Kernel where {
     XELetRec _ body -> anchorSites body rest;
     _ -> case O.applications expression of {
       (,) (XEPrimitive PIfThenElse) args -> L.foldr anchorSites rest (L.drop 1 args);
+      (,) (XEPrimitive PSeq) ((:) _ ((:) body [])) -> anchorSites body rest;
       (,) (XEPrimitive p) args -> if operation p && L.length args == P.primitiveArity p
         then (:) Nothing rest else rest;
       (,) (XEVar name) _ -> (:) (Just name) rest;
@@ -167,10 +174,27 @@ module Bootstrap.LLVM.Kernel where {
   } in case M.foldlWithKeyStrict add (AnchorGraph [] M.empty) fs of {
     AnchorGraph roots callers -> visit callers S.empty roots
   };
-  eligible :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
-  eligible fs names expression =
+  seqScalar :: Map XName A.WorkerFunction -> XErased -> Bool;
+  seqScalar fs expression =
     case expression of {
-      XELet n a b -> (scalar fs a && eligible fs names b);
+      XEVar n -> L.not (M.member O.compareName n fs);
+      XEInt _ -> True;
+      XEDouble _ -> True;
+      XEBool _ -> True;
+      XEString _ -> True;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive p) args ->
+            ((L.length args == P.primitiveArity p) &&
+             (L.all (seqScalar fs) args &&
+              (safeScalarPrimitive p || (safeQuotient p args || safeShift p args))));
+          _ -> False
+        }
+    };
+  eligibleWith :: Map XName A.WorkerFunction -> Set XName -> Bool -> Bool -> XErased -> Bool;
+  eligibleWith fs names allowPSeq afterBind expression =
+    case expression of {
+      XELet n a b -> (scalar fs a && eligibleWith fs names allowPSeq afterBind b);
       XELetRec ds b ->
         (L.all
            (\entry ->
@@ -178,13 +202,20 @@ module Bootstrap.LLVM.Kernel where {
                 (,) n a -> M.member O.compareName n fs
               })
            ds &&
-         eligible fs names b);
+         eligibleWith fs names allowPSeq afterBind b);
       _ ->
         case O.applications expression of {
           (,) (XEPrimitive PIOBind) ((:) a ((:) (XEAbs n b) [])) ->
-            (eligible fs names a && eligible fs names b);
+            (eligibleWith fs names allowPSeq afterBind a &&
+             eligibleWith fs names allowPSeq True b);
           (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
-            (scalar fs c && (eligible fs names a && eligible fs names b));
+            (scalar fs c &&
+             (eligibleWith fs names allowPSeq afterBind a &&
+              eligibleWith fs names allowPSeq afterBind b));
+          (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
+            (allowPSeq &&
+             (afterBind &&
+              (seqScalar fs first && eligibleWith fs names allowPSeq True rest)));
           (,) (XEPrimitive PIOBind) args -> False;
           (,) (XEPrimitive p) args ->
             (operation p && ((L.length args == P.primitiveArity p) && L.all (scalar fs) args));
@@ -198,22 +229,97 @@ module Bootstrap.LLVM.Kernel where {
           _ -> False
         }
     };
-  kernelFixed :: Map XName A.WorkerFunction -> Set XName -> Set XName;
-  kernelFixed fs names =
+  allForced :: Set XName -> XErased -> Bool;
+  allForced forced expression =
+    L.all (\v -> S.member O.compareName v forced) (S.toList (O.free expression));
+  constructSafe :: Map XName A.WorkerFunction -> Set XName -> Set XName -> XErased -> Bool;
+  constructSafe fs baseSafe forced expression =
+    case expression of {
+      XELet n a b ->
+        if M.member O.compareName n fs
+        then constructSafe fs baseSafe forced b
+        else (seqScalar fs a &&
+              (allForced forced a &&
+               constructSafe fs baseSafe (S.insert O.compareName n forced) b));
+      XELetRec _ b -> constructSafe fs baseSafe forced b;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIOBind) ((:) _ ((:) (XEAbs _ _) [])) -> True;
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
+            (seqScalar fs c &&
+             (allForced forced c &&
+              (constructSafe fs baseSafe forced a &&
+               constructSafe fs baseSafe forced b)));
+          (,) (XEPrimitive PSeq) _ -> False;
+          (,) (XEPrimitive p) args ->
+            (operation p && (L.length args == P.primitiveArity p));
+          (,) (XEVar g) args ->
+            if S.member O.compareName g baseSafe
+            then case M.lookup O.compareName g fs of {
+              Nothing -> False;
+              Just gf ->
+                let {
+                  gnames = L.append (A.captures gf) (A.parameters gf);
+                  gargs = L.append (L.map XEVar (A.captures gf)) args;
+                  strictOk entry = case entry of {
+                    (,) param arg ->
+                      (L.not (S.member O.compareName param (A.strict gf)) ||
+                       (seqScalar fs arg && allForced forced arg))
+                  }
+                } in
+                ((L.length args == L.length (A.parameters gf)) &&
+                 L.all strictOk (L.zip gnames gargs))
+            }
+            else False;
+          _ -> False
+        }
+    };
+  eligible :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
+  eligible fs names expression = eligibleWith fs names True False expression;
+  baseFixed :: Map XName A.WorkerFunction -> Set XName -> Set XName;
+  baseFixed fs names =
     let {
       next =
         S.filter
           (\name ->
              case M.lookup O.compareName name fs of {
                Nothing -> False;
-               Just f -> eligible fs names (A.functionBody f)
+               Just f -> eligibleWith fs names False False (A.functionBody f)
              })
           names
     } in
-    if A.sameNames (S.toList names) (S.toList next) then names else kernelFixed fs next;
+    if A.sameNames (S.toList names) (S.toList next) then names else baseFixed fs next;
+  kernelFixed :: Map XName A.WorkerFunction -> Set XName -> Set XName -> Set XName;
+  kernelFixed fs baseKernels names =
+    let {
+      baseSafe =
+        S.filter
+          (\name ->
+             case M.lookup O.compareName name fs of {
+               Nothing -> False;
+               Just f -> constructSafe fs S.empty (A.strict f) (A.functionBody f)
+             })
+          names;
+      next =
+        S.filter
+          (\name ->
+             case M.lookup O.compareName name fs of {
+               Nothing -> False;
+               Just f ->
+                 (eligibleWith fs names True False (A.functionBody f) &&
+                  (S.member O.compareName name baseKernels ||
+                   constructSafe fs baseSafe (A.strict f) (A.functionBody f)))
+             })
+          names
+    } in
+    if A.sameNames (S.toList names) (S.toList next) then names else kernelFixed fs baseKernels next;
   kernels :: Map XName A.WorkerFunction -> Set XName;
   kernels fs =
-    kernelFixed fs (anchoredWorkers fs);
+    let {
+      anchored = anchoredWorkers fs;
+      base = baseFixed fs anchored
+    } in
+    kernelFixed fs base anchored;
   allocation :: Primitive -> Bool;
   allocation p =
     case p of {
