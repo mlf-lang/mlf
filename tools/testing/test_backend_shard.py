@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the hosted partition and its per-case backend evidence."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -209,6 +210,156 @@ class HostedBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Executed backend cases differ"):
                 execute_shard(shard2, toolset, root / "build", root / "cache", 541, jobs=3)
 
+
+    def test_release_four_shard_table_matches_catalog(self):
+        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        families = [family for family in catalog["families"] if family["unit"] == "backends"]
+        by_id = {family["id"]: family for family in families}
+        order = {family["id"]: idx for idx, family in enumerate(families)}
+        source = Path("tests/Tests/CompilerTests.hs").read_text()
+        block = re.search(r"backendShardFamilies :: String -> \[\] String;.*?backendsShard ::", source, re.S)
+        self.assertIsNotNone(block)
+        shards = {}
+        for shard_num in ("1", "2", "3", "4"):
+            m = re.search(rf'eqString shard "{shard_num}"\s+then O\.words\s+"([^"]+)"', block.group(0))
+            self.assertIsNotNone(m, f"missing shard {shard_num} in CompilerTests.hs")
+            ids = m.group(1).split()
+            self.assertGreater(len(ids), 0)
+            self.assertEqual(ids, sorted(ids, key=order.__getitem__), f"shard {shard_num} not in catalog order")
+            shards[shard_num] = ids
+        all_ids = [fid for ids in shards.values() for fid in ids]
+        self.assertEqual(len(all_ids), 53)
+        self.assertEqual(len(set(all_ids)), 53)
+        self.assertEqual(set(all_ids), set(by_id.keys()))
+        total_cases = sum(by_id[fid]["evidence"]["fixtures"] for fid in all_ids)
+        total_rows = sum(by_id[fid]["evidence"]["rows"] for fid in all_ids)
+        self.assertEqual((total_cases, total_rows), (541, 599))
+
+    def test_verify_backends_evidence_union_and_tamper_guards(self):
+        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        families = [family for family in catalog["families"] if family["unit"] == "backends"]
+        by_id = {family["id"]: family for family in families}
+        source = Path("tests/Tests/CompilerTests.hs").read_text()
+        block = re.search(r"backendShardFamilies :: String -> \[\] String;.*?backendsShard ::", source, re.S)
+        shards = {
+            s: re.search(rf'eqString shard "{s}"\s+then O\.words\s+"([^"]+)"', block.group(0)).group(1).split()
+            for s in ("1", "2", "3", "4")
+        }
+
+        def sha(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def build_fixture(root, override_shards=None, tamper=None):
+            active = override_shards if override_shards is not None else shards
+            digest = "a" * 64
+            for s, fids in active.items():
+                sdir = root / f"backends-shard-{s}"
+                (sdir / "driver-build").mkdir(parents=True, exist_ok=True)
+                (sdir / "matrix-compact-gc").mkdir(parents=True, exist_ok=True)
+                driver = sdir / "driver-build" / "build-report.json"
+                driver.write_text(json.dumps({"complete": True, "implementation": "MLF"}) + "\n")
+                log = sdir / "compact-gc.log"
+                log.write_text("Backend matrix ok\n")
+
+                fam_lines = [{"event": "start", "schema_version": 1, "unit": "backends", "scope": "partial", "selected": fids}]
+                fam_lines.extend({"event": "family", "schema_version": 1, "unit": "backends", "id": fid, "status": "passed"} for fid in fids)
+                fam_lines.append({"event": "summary", "schema_version": 1, "unit": "backends", "scope": "partial", "complete": True, "families": len(fids)})
+                fam_path = sdir / "compact-gc.families.jsonl"
+                fam_path.write_text("".join(json.dumps(r) + "\n" for r in fam_lines))
+
+                inv = case_inventory([by_id[fid] for fid in fids])
+                case_ids = list(inv.keys())
+                case_lines = [{"event": "start", "schema_version": 1, "total": 541, "selected": len(case_ids), "ids": case_ids}]
+                case_lines.extend({"event": "case", "schema_version": 1, "id": cid, "status": "passed"} for cid in case_ids)
+                case_lines.append({"event": "summary", "schema_version": 1, "complete": True, "failed": 0})
+                case_path = sdir / "compact-gc.cases.jsonl"
+                case_path.write_text("".join(json.dumps(r) + "\n" for r in case_lines))
+
+                row_lines = []
+                idx = 0
+                for cid, (label, count) in inv.items():
+                    for _ in range(count):
+                        row_lines.append({"index": idx, "label": label, "backends": ["interpreter", "llvm"]})
+                        idx += 1
+                row_path = sdir / "matrix-compact-gc" / "rows.jsonl"
+                row_path.write_text("".join(json.dumps(r) + "\n" for r in row_lines))
+
+                ver = {
+                    "complete": True,
+                    "implementation": "MLF",
+                    "group": f"backends-shard-{s}",
+                    "compiler_sha256": digest,
+                    "manager_sha256": digest,
+                    "runner_sha256": digest,
+                    "build_runner_sha256": digest,
+                    "sources": {"a.hs": digest},
+                    "driver_build": {"sha256": sha(driver)},
+                    "test_catalog": {"families": [{"id": fid, "unit": "backends"} for fid in fids], "units": ["backends"]},
+                    "family_reports": {"backends:compact-gc": {"sha256": sha(fam_path), "result": {"schema_version": 1, "unit": "backends", "scope": "partial", "families": len(fids), "ids": fids}}},
+                    "matrices": {
+                        "compact-gc": {
+                            "backends": 2,
+                            "backend_names": ["interpreter", "llvm"],
+                            "rows": len(row_lines),
+                            "log_sha256": sha(log),
+                            "case_report_sha256": sha(case_path),
+                            "row_report_sha256": sha(row_path),
+                            "framework_case_ids": case_ids,
+                        }
+                    },
+                }
+                if tamper:
+                    tamper(s, sdir, ver)
+                (sdir / "verification.json").write_text(json.dumps(ver) + "\n")
+
+        script = str(Path("tools/release/verify-backends-evidence.sh").resolve())
+        cat_path = str(Path("tests/test-catalog.json").resolve())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture(root)
+            res = subprocess.run(["bash", script, str(root), cat_path], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Negative 1: missing shard 4
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture(root, override_shards={k: v for k, v in shards.items() if k != "4"})
+            res = subprocess.run(["bash", script, str(root), cat_path], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+
+        # Negative 2: duplicate family across shards
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dup = {k: list(v) for k, v in shards.items()}
+            dup["2"].append(dup["1"][0])
+            build_fixture(root, override_shards=dup)
+            res = subprocess.run(["bash", script, str(root), cat_path], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+
+        # Negative 3: omitted family
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            omit = {k: list(v) for k, v in shards.items()}
+            omit["4"].pop()
+            build_fixture(root, override_shards=omit)
+            res = subprocess.run(["bash", script, str(root), cat_path], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+
+        # Negative 4: tampered compiler_sha256 on shard 2
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture(root, tamper=lambda s, sd, v: v.__setitem__("compiler_sha256", "b" * 64) if s == "2" else None)
+            res = subprocess.run(["bash", script, str(root), cat_path], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+
+        # Negative 5: tampered log without updating hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_fixture(root)
+            (root / "backends-shard-3" / "compact-gc.log").write_text("tampered\n")
+            res = subprocess.run(["bash", script, str(root), cat_path], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
 
 if __name__ == "__main__":
     unittest.main()
