@@ -536,17 +536,23 @@ module Bootstrap.X.Check where {
     inferIn ds env rhs
   };
   inferRecursiveScope :: DataEnv -> XEnv -> [] ((,,) XName XType XTerm) -> Either String XEnv;
-  inferRecursiveScope ds env bindings = do {
-    let { names = L.map bindingName bindings };
-    ensure (uniqueNames names) "duplicate recursive binder";
-    ensure (L.not (L.any (\n -> M.member X.compareName n (termEnv env)) names))
-      "recursive binder already in scope";
-    L.mapM (\b -> termType ds (typeEnv env) (bindingType b)) bindings;
-    let { scope = XEnv (typeEnv env)
-      (M.union X.compareName (M.fromList X.compareName (L.map bindingPair bindings)) (termEnv env)) };
-    L.mapM (checkBinding ds scope) bindings;
-    Right scope
-  };
+  inferRecursiveScope ds env bindings =
+    case bindings of {
+      [] -> Right env;
+      _ -> do {
+        let { names = L.map bindingName bindings };
+        ensure (uniqueNames names) "duplicate recursive binder";
+        ensure (L.not (L.any (\n -> M.member X.compareName n (termEnv env)) names))
+          "recursive binder already in scope";
+        L.mapM (\b -> termType ds (typeEnv env) (bindingType b)) bindings;
+        let { nextTerms = M.union X.compareName (M.fromList X.compareName (L.map bindingPair bindings)) (termEnv env) };
+        let { scope = XEnv (typeEnv env) nextTerms };
+        seq nextTerms (do {
+          L.mapM (checkBinding ds scope) bindings;
+          Right scope
+        })
+      }
+    };
   -- Capture only the outer declaration spine during its independent check.
   -- RHS checks use inferIn, so their local bindings never become exports.
   -- Fragment-shape/closed-export requirements remain a separate result: an

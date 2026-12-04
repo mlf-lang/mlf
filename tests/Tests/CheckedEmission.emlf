@@ -66,6 +66,11 @@ buildDeclSpine n acc =
  then buildDeclSpine (n - 2) (XLetRec ((:) ((,,) (XName (n - 1) "r") (XCon "Int" []) (XIntTerm (n - 1))) ((:) ((,,) (XName n "r") (XCon "Int" []) (XIntTerm n)) [])) acc)
  else buildDeclSpine (n - 1) (XLet (XName n "d") (XIntTerm n) acc)
 
+buildEmptyRecSpine : Int -> XTerm -> XTerm
+buildEmptyRecSpine n acc =
+ if n <= 0 then acc
+ else buildEmptyRecSpine (n - 1) (XLetRec [] acc)
+
 buildAbsSpine : Int -> XTerm -> XTerm
 buildAbsSpine n acc =
  if n <= 0 then acc
@@ -101,6 +106,12 @@ declarationSpineSemantics = do
    H.assert (countArrows 0 ty == 6000) "deep parameter spine arrow depth mismatch"
    H.assert (S.null bindings) "deep parameter spine unexpected bindings"
   _ -> H.fail "deep 6000-layer parameter spine check failed"
+ -- 1b. 6,000 nested empty XLetRec [] layers followed by reading an outer binder.
+ let outerName = XName 99999 "outer"
+ let emptyRecRead = XLet outerName (XIntTerm 42) (buildEmptyRecSpine 6000 (XVarTerm outerName))
+ case Check.checkClosed emptyRecRead of
+  Right ty -> H.assert (T.alphaEq ty intTy) "deep empty XLetRec outer lookup type mismatch"
+  _ -> H.fail "deep 6000-layer empty XLetRec check failed"
  -- 2. Open-type-before-later-type-error priority: outer Left wins over inner open-type.
  let openVar = XTyVar 1
  let openParam = XName 1 "openParam"
