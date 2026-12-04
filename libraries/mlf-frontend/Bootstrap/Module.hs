@@ -40,6 +40,11 @@ module Bootstrap.Module where {
     Just name -> name;
     Nothing -> if Lexer.isMlfHaskellSyntax (sourceSyntax m) then scriptOwner else "Main"
   };
+  checkBuiltinDefinitions :: [SourceModule] -> Either String ();
+  checkBuiltinDefinitions sources = when (any (\source ->
+    let { name = moduleIdentity source } in
+    isBuiltinModule name && not (eqString (sourcePath source) ("<" ++ (name ++ ">")))) sources)
+    (Left "Prelude and MLF.Primitive are built-in modules and cannot be redefined");
   standaloneProgram m = Parser.standaloneProgram m;
   importedModule (Import name _ _ _) = name;
   importQualified (Import _ qualified _ _) = qualified;
@@ -1667,13 +1672,7 @@ module Bootstrap.Module where {
     if null supplied
     then Left "no entry module"
     else do {
-           when
-             (any
-                (\source ->
-                   (isBuiltinModule (moduleIdentity source) &&
-                    not (eqString (sourcePath source) ("<" ++ (moduleIdentity source ++ ">")))))
-                supplied)
-             (Left "Prelude and MLF.Primitive are built-in modules and cannot be redefined");
+           checkBuiltinDefinitions supplied;
            validateSharedModuleCycles supplied;
            let {
              identities = map moduleIdentity supplied

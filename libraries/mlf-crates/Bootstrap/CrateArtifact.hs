@@ -167,12 +167,74 @@ module Bootstrap.CrateArtifact where {
   -- The ABI excludes object checksums and private value contracts. Facades with
   -- foreign exports additionally retain stable dependency semantic identities,
   -- so protection-only changes propagate without depending on relocated paths.
+  exportedColonTag :: String;
+  exportedColonTag = "z3az";
+  exportedValueSuffix :: String;
+  exportedValueSuffix = "5z3azvalue0z3az";
+  exportedMethodTag :: String;
+  exportedMethodTag = "6z3azmethod";
+  exportedPreludeOwner :: String;
+  exportedPreludeOwner = "Prelude";
+  exportedPrimitiveOwner :: String;
+  exportedPrimitiveOwner = "MLF.Primitive";
+  exportedOwnerPrefixes :: String -> [] String -> Map String String;
+  exportedOwnerPrefixes encodedCrate modules =
+    let { cratePrefix = concatStringList ["module_c1_", encodedCrate, "_"] } in
+    M.fromList compareString
+      (map (\owner -> (,) owner
+        (concatStringList [cratePrefix, showInt (stringLength owner), exportedColonTag, Separate.compactName owner]))
+        modules);
+  exportedEntityPrefix :: String -> Maybe String -> Map String String -> String -> Maybe String;
+  exportedEntityPrefix currentModule currentPrefix ownerPrefixes owner =
+    if eqString owner currentModule then currentPrefix
+    else M.lookup compareString owner ownerPrefixes;
+  exportedBindingName :: String -> String -> Maybe String -> Map String String -> Modules.Entity -> Maybe String;
+  exportedBindingName encodedCrate currentModule currentPrefix ownerPrefixes entity =
+    case Modules.role entity of {
+      Modules.Value ->
+        let { owner = Modules.owner entity } in
+        if eqString owner exportedPreludeOwner || eqString owner exportedPrimitiveOwner
+        then Just (definitionNameEncoded encodedCrate entity)
+        else case exportedEntityPrefix currentModule currentPrefix ownerPrefixes owner of {
+          Nothing -> Nothing;
+          Just prefix -> let { name = Modules.spelling entity } in
+            Just (concatStringList [prefix, showInt (stringLength name), exportedColonTag, Separate.compactName name, exportedValueSuffix])
+        };
+      Modules.Method parent ->
+        let { owner = Modules.owner entity } in
+        if eqString owner exportedPreludeOwner || eqString owner exportedPrimitiveOwner
+        then Just (definitionNameEncoded encodedCrate entity)
+        else case exportedEntityPrefix currentModule currentPrefix ownerPrefixes owner of {
+          Nothing -> Nothing;
+          Just prefix -> let { name = Modules.spelling entity } in
+            Just (concatStringList [prefix, showInt (stringLength name), exportedColonTag, Separate.compactName name,
+              exportedMethodTag, showInt (stringLength parent), exportedColonTag, Separate.compactName parent])
+        };
+      _ -> Nothing
+    };
+  exportedBindingNames :: CrateInterface -> Set String;
+  exportedBindingNames iface =
+    if null (crateBindings iface) && null (crateProtection iface) then Set.empty else
+    let {
+      encodedCrate = Separate.compactName (crateId iface);
+      ownerPrefixes = exportedOwnerPrefixes encodedCrate (crateModules iface);
+      collectModule acc ((,) modName entities) =
+        let {
+          modPrefix = M.lookup compareString modName ownerPrefixes;
+          go done remaining = case remaining of {
+            [] -> done;
+            (:) entity rest -> case exportedBindingName encodedCrate modName modPrefix ownerPrefixes entity of {
+              Nothing -> go done rest;
+              Just name -> go ((:) name done) rest
+            }
+          }
+        } in go acc entities;
+      names = foldlStrict collectModule [] (crateExports iface)
+    } in Set.fromList compareString names;
   semanticFingerprint iface =
     let {
-      exported = concatMap snd (crateExports iface)
-    } in
-    let {
-      publicNames = Set.fromList compareString (map (definitionNameEncoded (Separate.compactName (crateId iface))) exported)
+      exported = concatMap snd (crateExports iface);
+      publicNames = exportedBindingNames iface
     } in
     let {
       public = filter (\p -> Set.member compareString (fst p) publicNames) (crateBindings iface)
@@ -4051,11 +4113,32 @@ module Bootstrap.CrateArtifact where {
     });
   openMetadataValue iface = Structure.toCrateInterfaceFields (openMetadataFields iface);
   openMetadata iface = QueryGraph.hashValue (openMetadataValue iface);
+  -- The root receipt owns all of its bindings. Importers depend on the
+  -- exported contracts; each used binding and declaration is also checked
+  -- against the actual imported metadata by the open fragment reader.
+  publicDependencyMetadata iface =
+    -- Programs share this compiler-owned Prelude with seed compilers. Keep
+    -- its complete versioned contract and the existing digest unchanged.
+    if eqString (crateId iface) builtinCrateIdentity then openMetadata iface
+    else case iface of {
+      CrateInterface n deps ms es is ds cs ins layouts bs entry fingerprint protected ->
+        let { names = exportedBindingNames iface; exported pair = Set.member compareString (fst pair) names } in
+        openMetadata (CrateInterface n deps ms es is ds cs ins layouts
+          (filter exported bs) entry fingerprint (filter exported protected))
+    };
+  dependencyAssociation root dependencies metadata = do {
+    imported <- mapM metadata (sortBy (\a b -> compareString (crateId a) (crateId b)) dependencies);
+    ioReturn (mapEither (\closure -> Separate.pack ((:) (Open.metadataReceiptHash root) closure)) (sequenceEither imported))
+  };
   openPackageMetadataReceipt iface dependencies = do {
     own <- Open.makeMetadataReceipt (openMetadataFields iface);
-    imported <- mapM openMetadata (sortBy (\a b -> compareString (crateId a) (crateId b)) dependencies);
-    ioReturn (do { root <- own; closure <- sequenceEither imported;
-      Right ((,) (Separate.pack ((:) (Open.metadataReceiptHash root) closure)) root) })
+    case own of {
+      Left message -> ioReturn (Left message);
+      Right root -> do {
+        imported <- dependencyAssociation root dependencies publicDependencyMetadata;
+        ioReturn (mapEither (\digest -> (,) digest root) imported)
+      }
+    }
   };
   openPackageMetadata iface dependencies = do {
     result <- openPackageMetadataReceipt iface dependencies;
@@ -4154,13 +4237,21 @@ module Bootstrap.CrateArtifact where {
     } of {
       Left e -> ioReturn (Left e);
       Right ((,) compiler interfaces) -> do {
-        metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadata iface (filter (\i -> not (eqString (crateId i) (crateId iface))) interfaces));
-        loaded <- case metadata of { Left e -> ioReturn (Left e); Right digest ->
-          Open.readPackageProfiled profile bytes (crateObjectFingerprint iface) compiler digest
-          (M.fromList compareString (map (\((,) name ty) -> (,) name (Separate.normalType ty))
-            (concatMap crateBindings interfaces)))
-          (M.fromList compareString (map (\d -> (,) (D.datatypeName d) d)
-            (concatMap crateLoweredData interfaces))) };
+        let { imported = filter (\i -> not (eqString (crateId i) (crateId iface))) interfaces };
+        metadata <- Host.phaseIO profile "metadata_hash_ms" (openPackageMetadataReceipt iface imported);
+        loaded <- case metadata of {
+          Left message -> ioReturn (Left message);
+          Right ((,) digest root) -> let {
+            -- Earlier writers bound all private dependency schemes as well.
+            -- The reader asks for that exact digest only on a mismatch.
+            legacy = if null imported then Nothing else Just
+              (Host.phaseIO profile "metadata_hash_ms" (dependencyAssociation root imported openMetadata))
+          } in Open.readPackageWithLegacyMetadata profile bytes (crateObjectFingerprint iface) compiler digest legacy
+            (M.fromList compareString (map (\((,) name ty) -> (,) name (Separate.normalType ty))
+              (concatMap crateBindings interfaces)))
+            (M.fromList compareString (map (\d -> (,) (D.datatypeName d) d)
+              (concatMap crateLoweredData interfaces)))
+        };
         ioReturn (do {
           package <- loaded;
           let { actual = concatMap (\((,) _ fragment) -> map
