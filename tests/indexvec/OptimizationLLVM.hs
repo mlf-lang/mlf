@@ -516,11 +516,19 @@ ioKernelPSeqChecks = do
         ]
         (T.XEApp (T.XEApp (T.XEApp (var 10) (var 20)) (T.XEInt 0)) (T.XEInt 0)))
       sumFs = A.analyze sumLoop
-      -- 2. Outer seq on strict parameter -> admitted (workerArguments forces x at construction time).
+      -- 2. Outer seq BEFORE any ioBind (even on strict param or quotInt x (-1)) -> MUST be rejected!
       outerStrict = T.XELet (name 11)
         (T.XEAbs (name 1) (prim T.PSeq [var 1, prim T.PIOReturn [T.XEInt 1]]))
         (T.XEApp (var 11) (var 20))
       outerStrictFs = A.analyze outerStrict
+      outerQuotNeg1 = T.XELet (name 15)
+        (T.XEAbs (name 1) (T.XEAbs (name 2)
+          (prim T.PSeq
+            [ prim T.PQuotInt [var 1, T.XEInt (-1)]
+            , prim T.PIfThenElse [prim T.PEqInt [var 2, T.XEInt 0], prim T.PIOReturn [T.XEInt 7], T.XEApp (T.XEApp (var 15) (var 1)) (prim T.PSubInt [var 2, T.XEInt 1])]
+            ])))
+        (T.XEApp (T.XEApp (var 15) (var 20)) (var 21))
+      outerQuotNeg1Fs = A.analyze outerQuotNeg1
       -- 3. Conditional seq on non-strict parameter BEFORE any ioBind -> MUST be rejected!
       condNonStrict = T.XELet (name 12)
         (T.XEAbs (name 1) (T.XEAbs (name 2)
@@ -545,16 +553,40 @@ ioKernelPSeqChecks = do
             ]))
         (T.XEApp (var 14) (var 20))
       seqPanicInnerFs = A.analyze seqPanicInner
+      -- 6. ioBind (ioReturn x) (\z -> seq (Box (addInt z 1)) (ioReturn 7)) -> constructor in PSeq MUST be rejected!
+      seqCtorInner = T.XELet (name 16)
+        (T.XEAbs (name 1)
+          (prim T.PIOBind
+            [ prim T.PIOReturn [var 1]
+            , T.XEAbs (name 2) (prim T.PSeq [T.XEApp (T.XEConstructor "Box") (prim T.PAddInt [var 2, T.XEInt 1]), prim T.PIOReturn [T.XEInt 7]])
+            ]))
+        (T.XEApp (var 16) (var 20))
+      seqCtorInnerFs = A.analyze seqCtorInner
+      -- 7. ioBind (ioReturn x) (\z -> seq (let u = addInt z 1 in 1) (ioReturn 7)) -> let in PSeq MUST be rejected!
+      seqLetInner = T.XELet (name 17)
+        (T.XEAbs (name 1)
+          (prim T.PIOBind
+            [ prim T.PIOReturn [var 1]
+            , T.XEAbs (name 2) (prim T.PSeq [T.XELet (name 3) (prim T.PAddInt [var 2, T.XEInt 1]) (T.XEInt 1), prim T.PIOReturn [T.XEInt 7]])
+            ]))
+        (T.XEApp (var 17) (var 20))
+      seqLetInnerFs = A.analyze seqLetInner
   check "IO loop with seq inside ioBind continuation is admitted to K.kernels" True
     (S.member O.compareName (name 10) (K.kernels sumFs))
-  check "outer seq on already-strict parameter is admitted to K.kernels" True
+  check "outer seq before ioBind is rejected from K.kernels to preserve construction-time evaluation" False
     (S.member O.compareName (name 11) (K.kernels outerStrictFs))
+  check "outer seq (quotInt x (-1)) before ioBind is rejected from K.kernels" False
+    (S.member O.compareName (name 15) (K.kernels outerQuotNeg1Fs))
   check "conditional seq on non-strict parameter before ioBind is rejected from K.kernels" False
     (S.member O.compareName (name 12) (K.kernels condNonStrictFs))
   check "outer seq with panic first operand is rejected from K.kernels" False
     (S.member O.compareName (name 13) (K.kernels seqPanicOuterFs))
   check "inner seq with panic first operand is rejected from K.kernels" False
     (S.member O.compareName (name 14) (K.kernels seqPanicInnerFs))
+  check "inner seq with constructor first operand is rejected from K.kernels" False
+    (S.member O.compareName (name 16) (K.kernels seqCtorInnerFs))
+  check "inner seq with let first operand is rejected from K.kernels" False
+    (S.member O.compareName (name 17) (K.kernels seqLetInnerFs))
   sumIr <- ir sumLoop
   check "IO loop with seq emits @mlf.numeric worker with musttail" True
     ("define private ptr @mlf.numeric.10" `isInfixOf` sumIr && "musttail call ptr @mlf.numeric.10" `isInfixOf` sumIr)
