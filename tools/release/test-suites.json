@@ -262,10 +262,7 @@
       "release/seed-fetch/linux-x64/SOURCE_COMMIT",
       "release/seed-fetch/linux-x64/COMPILER_SHA256",
       "release/seed-fetch/linux-x64/MANAGER_SHA256",
-      "release/seed-fetch/unsupported-platform",
-      "release/seed-fetch/benchmark/accepted",
-      "release/seed-fetch/benchmark/corrupt-archive",
-      "release/seed-fetch/benchmark/missing-archive"
+      "release/seed-fetch/unsupported-platform"
     ]
   },
   "release-pr-gate": {

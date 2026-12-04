@@ -239,7 +239,7 @@ Manual `CI` with `full_validation=true` exercises this exact complete graph on a
 feature branch without creating SDK archives or publishing anything.
 
 - Linux x64 and macOS ARM64 each execute all six full campaigns: `unit`,
-  `packages`, `parity`, `backends`, `port` and `self-host`.
+  `packages`, `parity`, `backends` (executed as four disjoint shards `backends-shard-1` through `backends-shard-4` whose exact union over all 53 families / 541 cases / 599 rows is verified against `tests/test-catalog.json` before packaging), `port` and `self-host`.
 - The four checked port-preparation shards remain prerequisites of each port
   campaign. Native candidates, producer reports and original dependency receipts
   keep the existing source/platform/toolchain authentication and release gates.
@@ -253,24 +253,23 @@ feature branch without creating SDK archives or publishing anything.
   Game. No other builds or benchmark measurements run on that runner during
   measurement. Other workflow jobs run on different hosted machines.
 
-The benchmark compares C, the exact authenticated candidate and the immutable
-v0.3.0 compiler in `.github/benchmark-baseline-macos.env`. The baseline archive,
-source commit and both binaries are independently hash-pinned. LLVM, LLD, GMP,
-BDWGC, pkg-config and PCRE2 10.49 come from the immutable Homebrew core/bottle
-closure in `.github/macos-dependencies.env`. Adding benchmark dependencies does
-not relax the shared candidate's byte-for-byte native-input checks.
+The benchmark compares C and the exact authenticated candidate compiler. LLVM,
+LLD, GMP, BDWGC, pkg-config and PCRE2 10.49 come from the immutable Homebrew
+core/bottle closure in `.github/macos-dependencies.env`. Adding benchmark
+dependencies does not relax the shared candidate's byte-for-byte native-input
+checks.
 
 The native MLF runner executes every independent correctness size and all
 unchanged default inputs, seven samples per workload, fresh objects/binaries,
-checked runtime warm-ups and alternating compiler order. Both MLF variants use
-the same generic LLVM/linker backend; C retains its manifest flags. Explicit
-arguments enforce **3x C compilation and 2x C runtime**. No workload filtering,
+checked runtime warm-ups and alternating C/MLF order. Candidate MLF uses the
+generic LLVM/linker backend; C retains its manifest flags. Explicit arguments
+enforce **3x C compilation and 2x C runtime**. No workload filtering,
 threshold relaxation or `continue-on-error` is allowed. A known regex-redux
 performance failure stays a failed gate. Historical nine-workload reports do
 not establish that the new complete ten-workload gate passes.
 
 `benchmark-game-macos-arm64` retains results, raw outputs, executables, LLVM and
-object hashes, commands, per-stage wall/CPU time and RSS, baseline/candidate and
+object hashes, commands, per-stage wall/CPU time and RSS, candidate and
 native-dependency identities, OS/hardware context and helper configurations for
 30 days, even on failure. The final report verifier rejects missing workloads,
 changed inputs, missing samples/telemetry and inconsistent performance verdicts.
