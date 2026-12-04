@@ -1198,19 +1198,31 @@ module Bootstrap.SourceInference where {
     ([] ((,,) String (Maybe SAnnotation) SExpr)) ([] ([] String)) |
     IndexedPlan Dependency.Symbols (V.IndexVec Declaration PlannedBinding)
       ([] (V.Index Declaration)) ([] (V.Index Declaration)) ([] ([] ((,) (V.Index Declaration) Bool)));
+  data PlanFallback = MixedDeclarations ([] String) ([] String) | CopiedDeclaration String;
+  data PlanRoute a = SourceRoute a | LoweredRoute ([] PlanFallback);
+  routePlan route = case route of { SourceRoute plan -> Just plan; LoweredRoute _ -> Nothing };
+  mapRoute f route = case route of {
+    SourceRoute graph -> SourceRoute (f graph);
+    LoweredRoute reasons -> LoweredRoute reasons
+  };
+  -- Preserve the planner's short-circuiting. Member names are diagnostic data
+  -- and are projected only if a caller inspects the fallback.
+  classifyPlan mixed describe groups copied name members graph =
+    if any mixed groups || any copied members then LoweredRoute
+      (append (map describe (filter mixed groups)) (map (compose CopiedDeclaration name) (filter copied members)))
+    else SourceRoute graph;
   data SourcePlan = SourcePlan Classes.ClassInventory PlanGraph
-    Int (Set String) (Map String SType) (Either String Inference.LoweredDeclarations)
-    ([] ((,) String SInstanceDecl)) (Map String Bool);
-  planInventory (SourcePlan inventory _ _ _ _ _ _ _) = inventory;
-  planGraph (SourcePlan _ graph _ _ _ _ _ _) = graph;
+    Int (Set String) (Map String SType) ([] ((,) String SInstanceDecl)) (Map String Bool);
+  planInventory (SourcePlan inventory _ _ _ _ _ _) = inventory;
+  planGraph (SourcePlan _ graph _ _ _ _ _) = graph;
   -- The inventory and persisted query envelopes consume named syntax. Select
   -- by ID first, projecting only the rows demanded by that consumer.
   namedBinding symbols = projectBinding (Dependency.symbolName symbols);
-  projectBinding = projectBindingWith R.namedExpr;
+  projectBinding = projectBindingWith (\name _ -> R.namedExpr name);
   indexedBinding symbols = indexedBindingWith (Dependency.symbolName symbols);
-  indexedBindingWith = projectBindingWith R.indexedExpr;
+  indexedBindingWith = projectBindingWith R.indexedMember;
   projectBindingWith project name rows i = let {
-    source ordinal annotation rhs = (,) ordinal ((,,) (name i) annotation (project name rhs))
+    source ordinal annotation rhs = (,) ordinal ((,,) (name i) annotation (project name annotation rhs))
   } in case V.at rows i of {
     PlannedSource ordinal annotation rhs -> source ordinal annotation rhs;
     ProjectedSource ordinal annotation rhs _ -> source ordinal annotation rhs;
@@ -1249,7 +1261,6 @@ module Bootstrap.SourceInference where {
   planNames plan = case planInventory plan of {
     Classes.ClassInventory _ _ _ _ _ _ _ names _ -> names
   };
-  planLegacy (SourcePlan _ _ _ _ _ legacy _ _) = legacy;
   sourceName ((,,) name _ _) = name;
   sourceRhs ((,,) _ _ rhs) = rhs;
   isCopied :: SExpr -> Bool;
@@ -1264,47 +1275,74 @@ module Bootstrap.SourceInference where {
     [] ((,,) String (Maybe SAnnotation) SExpr) -> Either String (Maybe SourcePlan);
   prepareSourcePlan externals datatypes classes instances valueScopes instanceScopes members = do {
     closed <- traverseEither (\((,) name inst) -> mapEither ((,) name) (Separate.closeInstance members inst)) instances;
-    mapEither fst (sourcePlanWith (NamedInput members) externals datatypes classes instances closed (Dependency.NamedScopes valueScopes) instanceScopes)
+    mapEither (compose routePlan fst) (sourcePlanWith (NamedInput members) externals datatypes classes instances closed (Dependency.NamedScopes valueScopes) instanceScopes)
   };
-  prepareResolvedSourcePlan bindings = sourcePlanWith (ResolvedInput bindings);
+  prepareResolvedSourcePlan bindings externals ds cs instances closed scopes visibility =
+    mapEither (first routePlan) (sourcePlanWith (ResolvedInput bindings) externals ds cs instances closed scopes visibility);
   sourcePlanWith input externals datatypes classes instances closedInstances valueScopes instanceScopes = do {
     let { parts = sourcePlanParts input };
     body <- fst parts;
     sourcePlanFromBody M.empty body (snd parts) externals datatypes classes instances closedInstances valueScopes instanceScopes
   };
-  sourcePlanParts input = let { entry = SConstructor "()" } in case input of {
-        NamedInput members -> (,) (Surface.bindValues members entry)
-          (\_ supports methods targets -> namedPlan members supports methods (Dependency.namedScopes targets));
-        ResolvedInput bindings@(Dependency.BoundValues base _) -> let {
-          edges = Dependency.checkedSourceEdges bindings;
-          indexed = Surface.projectedBindings Surface.indexedValue bindings;
-          row ordinal (Dependency.Bound i annotation rhs) = (,) i
-            (ProjectedSource ordinal annotation rhs (sourceRhs (V.at indexed i)));
-          graph inventory supports _ _ = case Classes.inventoryDeclarations inventory of {
-            Nothing -> Left "resolved source inventory lacks generated declaration slots";
-            Just generation -> let {
-              target = Dependency.generatedSymbols generation;
-              original = Dependency.symbolNodes base;
-              compatible = V.count original <= V.count (Dependency.symbolNodes target) &&
-                all (\i -> eqString (V.at original i) (Dependency.symbolName target i)) (V.indices original);
-              sourceRow = if compatible then row else plannedSourceRow
-            } in indexedPlanFrom sourceRow edges generation supports (\i -> map snd (Classes.inventoryCandidateIds inventory i))
-          }
-        } in (,) (Surface.bindResolvedEdgeRows SDeclScope edges (V.at indexed) entry) graph
+  sourcePlanParts input = case input of {
+    NamedInput members -> (,) (Surface.bindValues members (SConstructor "()"))
+      (\_ supports methods targets -> namedPlan members supports methods (Dependency.namedScopes targets));
+    ResolvedInput bindings -> resolvedPlanParts indexedRoute (Dependency.checkedSourceEdges bindings)
   };
-  sourcePlanFromBody conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do {
+  -- Crate preparation closes inherited and local instance methods before
+  -- building this graph. Their source calls carry a defining-scope recipe.
+  filePlanParts bindings = fileEdgePlanParts (Dependency.checkedSourceEdges bindings);
+  fileEdgePlanParts = resolvedPlanParts (\graph _ -> graph);
+  resolvedPlanParts select edges@(Dependency.SourceEdges bindings@(Dependency.BoundValues base _) _
+    (Dependency.DeclarationGraph _ sourceIds _)) = let {
+    sourceGroups = Surface.sourceBindingGroups edges;
+    indexed = Surface.projectedBindings Surface.indexedValue bindings;
+    row ordinal (Dependency.Bound i annotation rhs) = (,) i
+      (ProjectedSource ordinal annotation rhs (sourceRhs (V.at indexed i)));
+    graph inventory supports _ _ = case Classes.inventoryDeclarations inventory of {
+      Nothing -> Left "resolved source inventory lacks generated declaration slots";
+      Just generation -> let {
+        target = Dependency.generatedSymbols generation;
+        original = Dependency.symbolNodes base;
+        compatible = V.count original <= V.count (Dependency.symbolNodes target) &&
+          all (\i -> eqString (V.at original i) (Dependency.symbolName target i)) (V.indices original);
+        sourceRow = if compatible then row else plannedSourceRow;
+        -- Imported candidates remain visible to evidence selection. Only
+        -- active declarations can be neighbours in this crate's graph.
+        active = IS.fromList (map V.toInt (append sourceIds (Dependency.generatedSlots generation)));
+        activeTarget ((,) _ i) = if IS.member (V.toInt i) active then Just i else Nothing;
+        targetScopes = Dependency.mapScopes (mapMaybe activeTarget) (Classes.inventoryCandidateScopes inventory);
+        targets i = fromMaybe [] (Dependency.scopeAt targetScopes i);
+        sameEdges = compatible && null supports && Dependency.preservesSourceEdges edges generation targets;
+        dependencies = if sameEdges
+          then mapEither (\groups -> (,) ((,) target groups) IS.empty) sourceGroups
+          else Dependency.resolvedSupportDependenciesWith (Classes.deferredEdges inventory) edges generation supports targets
+      } in indexedPlanWithGroups select sourceRow bindings generation supports dependencies
+    };
+    body = do { groups <- sourceGroups; Surface.bindResolvedGroups SDeclScope (V.at indexed) (SConstructor "()") groups }
+  } in (,) body graph;
+  filePlanFromBody = buildPlanFromBody (\_ _ _ _ plan graph -> plan graph);
+  sourcePlanFromBody conventions body makeGraph externals datatypes classes instances closedInstances = let {
+    finish surface inventory count used plan graph = let {
+      generation = Classes.inventoryDeclarations inventory;
+      lowered = if Classes.plainSeparateBody conventions externals classes closedInstances surface
+        then Right (Classes.finishPlainSeparate datatypes externals generation surface)
+        else mapEither (\((,,) result _ _) -> result) (runFreshState (Classes.finishClassesBody inventory surface) count used);
+      legacy = do { result <- lowered; Inference.collectLoweredDeclarations externals generation result }
+    } in (,) (mapRoute plan graph) legacy
+  } in buildPlanFromBody finish conventions body makeGraph externals datatypes classes instances closedInstances;
+  buildPlanFromBody finish conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do {
     prepared <- Classes.withClassScopesAndImports conventions externals (map fst closedInstances)
       valueScopes instanceScopes
       (SClassProgram datatypes classes (map snd closedInstances) body)
-      (\inventory -> Fresh (\count used -> Right ((,,) ((,,) inventory count used) count used)));
-    case prepared of { (,,) inventory count used -> do {
-      let { legacy = Inference.lowerBoundWithImports conventions externals datatypes classes closedInstances valueScopes instanceScopes body };
+      (\surface inventory -> Fresh (\count used -> Right ((,,) ((,,,) surface inventory count used) count used)));
+    case prepared of { (,,,) surface inventory count used -> do {
       graph <- case inventory of { Classes.ClassInventory _ _ _ scopes _ methods definitions _ _ ->
         let { supports = map (\((,,) name annotation rhs) -> (,,) name (Just annotation) rhs) (Classes.supportDefinitions definitions);
               targets = Dependency.mapScopes (map snd) scopes
         } in makeGraph inventory supports methods targets
       };
-      Right ((,) (mapOptional (\g -> SourcePlan inventory g count used externals legacy instances M.empty) graph) legacy)
+      Right (finish surface inventory count used (\g -> SourcePlan inventory g count used externals instances M.empty) graph)
     } }
   };
   namedPlan members supports methods scopes = do {
@@ -1321,8 +1359,9 @@ module Bootstrap.SourceInference where {
     };
     ensure (length allMembers == Set.size (Set.fromList compareString (map sourceName allMembers)))
       "duplicate source/support binding";
-    Right (if any mixed groups || any (compose isCopied sourceRhs) members then Nothing else
-      Just (NamedPlan members supports groups))
+    let { describe names = MixedDeclarations (filter (\n -> Set.member compareString n sourceNames) names)
+            (filter (\n -> Set.member compareString n supportNames) names) };
+    Right (classifyPlan mixed describe groups (compose isCopied sourceRhs) sourceName members (NamedPlan members supports groups))
   };
   indexedPlan bindings supports methods scopes = indexedPlanInScopes bindings supports methods (Dependency.NamedScopes scopes);
   indexedPlanInScopes bindings@(Dependency.BoundValues base members) supports methods scopes =
@@ -1333,12 +1372,16 @@ module Bootstrap.SourceInference where {
               Dependency.NamedScopes values -> M.lookup compareString (Dependency.symbolName base i) values;
               Dependency.IndexedScopes _ _ _ _ _ -> Dependency.scopeAt scopes i
             }))
-    } in indexedPlanWith bindings generation supports targets;
+    } in mapEither routePlan (indexedPlanWith bindings generation supports targets);
   plannedSourceRow ordinal (Dependency.Bound i annotation rhs) = (,) i (PlannedSource ordinal annotation rhs);
   indexedPlanWith = indexedPlanUsing plannedSourceRow;
   indexedPlanUsing sourceRow bindings = indexedPlanFrom sourceRow (Dependency.checkedSourceEdges bindings);
-  indexedPlanFrom sourceRow edges@(Dependency.SourceEdges (Dependency.BoundValues base members) _) generation supports targets = do {
-    (,) symbols groups <- Dependency.resolvedGroupsFrom edges generation (Dependency.declarationEdges supports) targets;
+  indexedPlanFrom sourceRow edges@(Dependency.SourceEdges bindings _ _) generation supports targets =
+    indexedPlanWithGroups indexedRoute sourceRow bindings generation supports
+      (Dependency.resolvedSupportDependencies edges generation supports targets);
+  indexedRoute graph reasons = if null reasons then SourceRoute graph else LoweredRoute reasons;
+  indexedPlanWithGroups select sourceRow (Dependency.BoundValues base members) generation supports dependencies = do {
+    (,) ((,) symbols groups) supportReads <- dependencies;
     let { baseCount = V.count (Dependency.symbolNodes base); count = V.count (Dependency.symbolNodes symbols);
           sources = map Dependency.boundId members; generated = Dependency.generatedSlots generation;
           source i = V.toInt i < baseCount;
@@ -1349,27 +1392,39 @@ module Bootstrap.SourceInference where {
           entries = append (mapIndexed sourceRow members) (zipWith supportRow generated supports);
           rows = runST (stBind (V.filled count (panic "inactive source plan slot")) (\table ->
             stBind (ST.map_ (\((,) i row) -> V.set table i row) entries) (\_ -> V.freeze table)));
-          copied (Dependency.Bound _ _ rhs) = copiedSource rhs
+          -- Ordinary calls share the demand plan. A generated reference to
+          -- an unsigned peer needs its own retained defining-scope recipe.
+          eligible i annotation = declaresConvention annotation || not (IS.member (V.toInt i) supportReads);
+          supported i = case V.at rows i of {
+            PlannedSource _ annotation _ -> eligible i annotation;
+            ProjectedSource _ annotation _ _ -> eligible i annotation;
+            _ -> True
+          };
+          unresolved group = mixed group && not (all (compose supported fst) group)
     };
-    Right (if any mixed groups || any copied members then Nothing else Just (IndexedPlan symbols rows sources generated groups))
+    let { name = Dependency.symbolName symbols;
+          describe group = case partition source (map fst group) of {
+            (,) ordinary support -> MixedDeclarations (map name ordinary) (map name support)
+          }
+    };
+    Right (select (IndexedPlan symbols rows sources generated groups) (map describe (filter unresolved groups)))
   };
-  copiedSource term = case term of {
-    R.SourceDefinition _ -> True; R.CallSite _ _ b -> copiedSource b;
-    R.Ann b _ -> copiedSource b; R.Signature b _ -> copiedSource b; _ -> False
+  declaresConvention annotation = case annotation of {
+    Just (SAnnotation [] _) -> True; _ -> False
   };
   initializeProtection :: SourcePlan -> Map String Bool -> Either String SourcePlan;
   initializeProtection plan = initializeProtectionWithInputs (planSourceInputs plan) plan;
-  initializeProtectionWithInputs inputs (SourcePlan inventory graph count used externals legacy instances _) imported = do {
+  initializeProtectionWithInputs inputs (SourcePlan inventory graph count used externals instances _) imported = do {
     let { sourceRefs = case graph of {
       NamedPlan _ _ _ -> Nothing;
       IndexedPlan _ rows _ _ _ -> Just (\i -> fromMaybe [] (plannedReferences (V.at rows i)))
     } };
     flags <- Classes.inventoryProtectionWith sourceRefs inventory imported instances inputs;
-    Right (SourcePlan inventory graph count used externals legacy instances flags)
+    Right (SourcePlan inventory graph count used externals instances flags)
   };
   initialContracts :: SourcePlan -> Map String XType -> Map String Bool ->
     Either String (Map String SourceContract);
-  initialContracts (SourcePlan inventory _ _ _ externals _ _ _) types protected =
+  initialContracts (SourcePlan inventory _ _ _ externals _ _) types protected =
     mapEither (M.fromList compareString) (traverseEither
       (\((,) name ty) -> do {
         source <- case M.lookup compareString name externals of {
@@ -1486,7 +1541,7 @@ module Bootstrap.SourceInference where {
   -- against the current declaration table; a recognized but unfinished read
   -- is an error, including a forward edge to a later SCC.
   declarationRef scope ref = case ref of {
-    DeclRef i _ -> Just i; LexicalRef n -> lookupDecl scope n
+    DeclRef i _ -> Just i; LexicalRef n -> lookupDecl scope n; LocalRef _ -> Nothing
   };
   declarationRefs scope = mapMaybe (declarationRef scope);
   -- Visit accepted slots in encounter order, retaining the consumer's
@@ -1667,6 +1722,49 @@ module Bootstrap.SourceInference where {
     let { bindings = selectBindings lowered contracts } in
     PreparedGroup original lowered bindings registry specs authority
       (parameterProtection contracts bindings);
+  -- Lowering an inferred source may abstract an obligation instead of
+  -- selecting a visible instance. Recompute the real recursive components
+  -- before checking so a now-independent predecessor can finish first.
+  refineInferredMixed :: (SExpr -> [] TermRef) -> GroupSlots -> PreparedGroup ->
+    Either String (Maybe ([] ((,) ([] (V.Index Declaration)) (CheckedContracts -> Either String PreparedGroup))));
+  refineInferredMixed references slots prepared = case (,) (memberIds slots) (slotScope slots) of {
+    (,) owners@((:) _ ((:) _ _)) scope@(DeclScope _ _ _ _ (ResolvedOrigin inventory)) -> let {
+      source = case inventory of { Classes.ClassInventory _ _ _ visibility _ _ _ _ _ ->
+        \i -> isJust (Dependency.lookupSourceScope visibility i)
+      };
+      inferred ((,,) _ annotation _) = not (declaresConvention annotation)
+    } in if all source owners || not (any (Classes.hasDeferredMethod inventory) owners ||
+        (any source owners && any inferred (groupOriginal prepared)))
+      then Right Nothing else do {
+        entries <- indexedMembers slots prepared;
+        components <- Surface.indexedMemberComponentsWith (compose (declarationRefs scope) references) entries;
+        if length components < 2 then Right Nothing else do {
+          let { indexed key values = mapEither (M.fromList compareDecl) (traverseEither (\v ->
+                  mapEither (\i -> (,) i v) (requireDecl scope (key v))) values) };
+          original <- indexed sourceName (groupOriginal prepared);
+          specs <- indexed (\((,,) name _ _) -> name) (groupContracts prepared);
+          let { lowered = M.fromList compareDecl entries;
+                select component = let {
+                  ids = map fst component;
+                  rows table = traverseEither (\i -> case M.lookup compareDecl i table of {
+                    Just row -> Right row; Nothing -> Left "refined member is missing from prepared declarations"
+                  }) ids;
+                  member = do {
+                    sourceRows <- rows original; terms <- rows lowered; contracts <- rows specs;
+                    Right (PreparedGroup sourceRows terms [] (groupRegistry prepared) contracts Nothing [])
+                  };
+                  prepare input = case input of {
+                    TrialChecked _ -> Left "refined mixed members retain their inferred conventions";
+                    GroundDispatchChecked _ -> Left "refined mixed members are already lowered";
+                    _ -> member
+                  }
+                } in (,) ids prepare
+          };
+          Right (Just (map select components))
+        }
+      };
+    _ -> Right Nothing
+  };
   eligibleSource :: [] ((,,) String (Maybe SAnnotation) SExpr) -> Bool;
   eligibleSource members = eligibleSourceWith (case members of {
     [(,,) name _ rhs] -> elem eqString name (Surface.freeNames rhs);
@@ -1709,19 +1807,17 @@ module Bootstrap.SourceInference where {
         ids = map fst group; name = projection symbols; names = map name ids;
         entries = sortBy (\a b -> compareInt (fst (snd a)) (fst (snd b)))
           (map (\i -> (,) i (row i)) ids);
-        memberOrder = map fst entries; members = map (compose snd snd) entries;
-        support = case ids of {
-          (:) i _ -> case V.at rows i of {
-            PlannedSupport _ _ _ -> True;
-            _ -> False
-          };
-          [] -> False
+        sourceEntry entry = case V.at rows (fst entry) of {
+          PlannedSupport _ _ _ -> False; _ -> True
         };
-        prepare checked contracts = prepareCheckedReading references checked (Just memberOrder) selectBindings
+        parts = partition sourceEntry entries;
+        ordinary = fst parts; generated = snd parts;
+        members = map (compose snd snd);
+        prepare checked contracts = prepareCheckedReading references checked (Just ((,) (map fst ordinary) (map fst generated))) selectBindings
           (case checked of { Just current -> checkedReservation current; Nothing -> Nothing })
           (case ids of { [i] -> Just i; _ -> Nothing })
           (eligibleIndexedSourceWith (any snd group)) plan contracts names
-          (if support then [] else members) (if support then members else [])
+          (members ordinary) (members generated)
           (contractOverloads contracts) (M.map contractProtected contracts)
       } in (,) names prepare
     } in map step groups
@@ -1742,7 +1838,7 @@ module Bootstrap.SourceInference where {
   -- every source and pattern projects identically in both consumers.
   protectedQueryPlan = protectedQueryPlanReading (Dependency.valueOccurrences True False);
   protectedQueryPlanReading references original imported = let {
-    open contracts plan@(SourcePlan _ _ _ used _ _ _ _) cached = let { scope = planScope plan (M.keys contracts) } in do {
+    open contracts plan@(SourcePlan _ _ _ used _ _ _) cached = let { scope = planScope plan (M.keys contracts) } in do {
       checked <- installContractsReserving (mapOptional (\_ -> used) cached) scope contracts;
       steps <- case (,) cached scope of {
         (,) (Just rows) (DeclScope _ _ _ ambiguous _) -> if Set.size ambiguous == 0
@@ -1805,7 +1901,7 @@ module Bootstrap.SourceInference where {
       (numberSourceDeclarations (ordinal + 1) rest)
   };
   prepareOwnedSourceContext :: SourcePlan -> Map String SourceContract -> OwnedSourceContext;
-  prepareOwnedSourceContext plan@(SourcePlan _ _ _ used _ _ _ _) contracts = OwnedSourceContext
+  prepareOwnedSourceContext plan@(SourcePlan _ _ _ used _ _ _) contracts = OwnedSourceContext
     (indexSourceDeclarations (planSourceInputs plan)) (indexSourceDeclarations (planSupports plan))
     (contractOverloads contracts) (M.map contractProtected contracts)
     (reserveContractKeys contracts used);
@@ -1915,27 +2011,33 @@ module Bootstrap.SourceInference where {
           eqString dict name && all (Type.equalTyVar a) [b,c,d];
       _ -> False
     };
-    calls arg [] _ kept (SVar n) = if eqString n arg then Just ((,) (reverse kept) (SVar n)) else Nothing;
-    calls arg ((:) row@((,,) binder cls dict) rest) seen kept
+    calls _ selected [] _ kept operand = if selected operand then Just ((,) (reverse kept) operand) else Nothing;
+    calls arg selected ((:) row@((,,) binder cls dict) rest) seen kept
       (SApp (SApp target@(SGlobal i _) (SVar supplied)) operand) =
       if not (eqString supplied binder && not (eqString binder arg) && selector i dict &&
         case M.lookup compareString cls registry of { Just name -> eqString name dict; _ -> False })
       then Nothing else let {
         next alias known rows = mapOptional (\((,) retained body) ->
-          (,) retained (SApp (SApp target (SVar alias)) body)) (calls arg rest known rows operand)
+          (,) retained (SApp (SApp target (SVar alias)) body)) (calls arg selected rest known rows operand)
       } in case M.lookup compareString cls seen of {
         Just previous -> next previous seen kept;
         Nothing -> next binder (M.insert compareString cls binder seen) ((:) row kept)
       };
-    calls _ _ _ _ _ = Nothing
+    calls _ _ _ _ _ _ = Nothing;
+    finish arg selected lambda operand = case calls arg selected labels M.empty [] operand of {
+      Just ((,) retained body) -> if length retained < length labels then Just ((,)
+        (foldr (\((,,) n _ _) inner -> SLam n Nothing inner) (lambda body) retained)
+        retained) else Nothing;
+      Nothing -> Nothing
+    }
   } in case labels of {
     (:) _ ((:) _ _) -> case peel labels expression of {
-      Just (SLam arg Nothing operand) -> case calls arg labels M.empty [] operand of {
-        Just ((,) retained body) -> if length retained < length labels then Just ((,)
-          (foldr (\((,,) n _ _) inner -> SLam n Nothing inner) (SLam arg Nothing body) retained)
-          retained) else Nothing;
-        Nothing -> Nothing
-      };
+      Just (SLam arg Nothing operand) -> finish arg (\value -> case value of {
+        SVar n -> eqString n arg; _ -> False
+      }) (SLam arg Nothing) operand;
+      Just (SLocalLambda binder@(Binder slot hint) Nothing operand) -> finish hint (\value -> case value of {
+        SLocalUse (Binder i _) -> V.toInt i == V.toInt slot; _ -> False
+      }) (SLocalLambda binder Nothing) operand;
       _ -> Nothing
     };
     _ -> Nothing
@@ -1962,9 +2064,10 @@ module Bootstrap.SourceInference where {
     _ -> False
   };
   prepareWithChecked = prepareCheckedReading (Dependency.valueOccurrences True False);
-  prepareCheckedReading references supplied memberOrder selectBindings reserved knownOwner eligible (SourcePlan base graph count used _ _ _ supportProtection)
+  prepareCheckedReading references supplied owners selectBindings reserved knownOwner eligible (SourcePlan base graph count used _ _ supportProtection)
     contracts names original support overloads protected = do {
-    let { trial = case supplied of { Just (TrialChecked _) -> True; _ -> False };
+    let { memberOrder = mapOptional fst owners;
+          trial = case supplied of { Just (TrialChecked _) -> True; _ -> False };
           ground = case supplied of { Just (GroundDispatchChecked _) -> True; _ -> False };
           checked = case supplied of {
             Just (TrialChecked accepted) -> Just accepted;
@@ -2012,17 +2115,35 @@ module Bootstrap.SourceInference where {
           }
     };
     let { registry = Classes.inventoryOrdinaryRegistry inventory };
-    if not (null support) then do {
-      ensure (null original) "mixed support/source SCC requires whole-path fallback";
-      specs <- traverseEither (\name -> case M.lookup compareString name supportProtection of {
+    let { mixed = not (null original) && not (null support);
+          supportNames = if null original then names else map sourceName support;
+          -- Only an indexed plan step supplies the source owners for an SCC.
+          -- Public name-selected views can request arbitrary combinations.
+          admitted = case (,) graph memberOrder of {
+            (,) (IndexedPlan _ _ _ _ _) (Just ids) -> length ids == length original;
+            _ -> False
+          }
+    };
+    ensure (not mixed || admitted) "mixed support/source SCC requires indexed planner ownership";
+    supportSpecs <- traverseEither (\name -> case M.lookup compareString name supportProtection of {
         Nothing -> Left ("generated support lacks source protection provenance: " ++ name);
-        Just protected -> Right ((,,) name []
-          (protected || any (\peer -> M.findWithDefault compareString True peer supportProtection) names))
-      }) names;
-      Right (makePreparedUsing selectBindings support support registry specs Nothing contracts)
+        Just flag -> Right ((,,) name [] (mixed || flag ||
+          any (\peer -> M.findWithDefault compareString True peer supportProtection) names))
+      }) supportNames;
+    let { methods specs = case owners of {
+            Nothing -> freshPure support;
+            Just ((,) sources generated) -> if null generated then freshPure support else
+              Classes.prepareMethodRows inventory (IM.fromList (zipWith
+                (\i ((,,) _ classes _) -> (,) (V.toInt i) classes) sources specs)) (zip generated support)
+          };
+          reservedNames = case reserved of { Nothing -> used; Just cached -> cached }
+    };
+    if null original then do {
+      (,,) lowered _ _ <- runFreshState (methods []) count reservedNames;
+      Right (makePreparedUsing selectBindings support lowered registry supportSpecs Nothing contracts)
     } else do {
       outcome <- runFreshState
-        (if eligibleMember original then case selected of {
+        (if null support && eligibleMember original then case selected of {
           (:) ((,,) name Nothing rhs) [] -> do {
             let { lower = case checked of {
               Nothing -> Classes.lowerUnsignedRootReading;
@@ -2095,9 +2216,16 @@ module Bootstrap.SourceInference where {
           lowered <- Classes.lowerSourceGroupUsingSlots environmentNames memberOrder inventory overloads protected selected;
           case lowered of { (,) body specs -> do {
             values <- freshLift (Inference.extractLoweredDeclarations body);
-            freshPure (makePreparedUsing selectBindings original values registry specs Nothing contracts)
+            -- Source lowering produces the source members' evidence obligations.
+            -- Generated members already carry their declared signatures. Hand
+            -- both to one recursive inference request; neither side is a
+            -- checked predecessor of the other.
+            let { sourceSpecs = if mixed then map (\((,,) name classes _) -> (,,) name classes True) specs else specs };
+            preparedSupport <- methods specs;
+            freshPure (makePreparedUsing selectBindings (append support original)
+              (append preparedSupport values) registry (append supportSpecs sourceSpecs) Nothing contracts)
           } }
-        }) count (case reserved of { Nothing -> used; Just cached -> cached });
+        }) count reservedNames;
       case outcome of { (,,) prepared _ _ -> Right prepared }
     }
   };

@@ -309,17 +309,25 @@ module Bootstrap.Crate where {
   compilationBindings = compose Modules.renamedBindings compilationContents;
   compilationNames (CompilationModules table rows _) = Modules.displayBindingNames table
     (concatMap (compose (map Dependency.boundId) compilationBindings) rows);
-  prepareCrate = prepareCrateUsing (\mode external definition sources -> do {
+  prepareCrate = prepareCrateUsing (Source.resolvedPlanParts Source.indexedRoute) compatibilityPlan (\mode external definition sources -> do {
     full <- Modules.resolveCrateDefinitions mode external definition sources;
     let { row item = CompilationModule (Modules.moduleIdentity (Modules.resolvedSource item))
             (Modules.resolvedContents item) (Modules.entryExpr full item) (Modules.resolvedExports mode item);
           inputs = CompilationModules (Modules.resolvedCrateBindings full) (map row (Modules.resolvedCrateModules full))
             (Modules.resolvedCrateReach full)
     };
-    Right ((,) inputs (PreparedCrate full))
+    Right ((,) inputs (\ds cs instances ((,) lowered route) entry reach ->
+      PreparedCrate full ds cs instances lowered entry reach (Source.routePlan route)))
   });
-  prepareFileCrate finish = prepareCrateUsing (resolveFileCrate finish);
-  prepareFileCratePhased finish = prepareCratePhasedUsing (resolveFileCrate finish);
+  compatibilityPlan conventions body graph imported ds cs instances closed scopes visibility = do {
+    (,) route legacy <- Source.sourcePlanFromBody conventions body graph imported ds cs instances closed scopes visibility;
+    case route of {
+      Source.LoweredRoute _ -> mapEither (\lowered -> (,) lowered route) legacy;
+      Source.SourceRoute _ -> Right ((,) (case legacy of { Right lowered -> lowered; Left message -> panic message }) route)
+    }
+  };
+  prepareFileCrate finish = prepareCrateUsing Source.fileEdgePlanParts Source.filePlanFromBody (resolveFileCrate finish);
+  prepareFileCratePhased finish = prepareCratePhasedUsing Source.fileEdgePlanParts Source.filePlanFromBody (resolveFileCrate finish);
   resolveFileCrate finish mode external definition sources = let {
     capture bindings source env exported renamed = let {
       owner = Modules.moduleIdentity source;
@@ -332,9 +340,9 @@ module Bootstrap.Crate where {
     } in seq (M.foldlWithKeyStrict (\_ name reachable -> seq name (seq (Set.size reachable) ())) () reach) ((,) result (finish result));
     run = Modules.resolveModuleRows (Modules.resolveFileModuleUsing capture) collect
   } in Modules.resolveWithTermKeyUsing run mode external definition definition sources;
-  prepareCrateUsing resolve spec interfaces sources = mapLeft (\(CompileError _ message) -> message)
-    (prepareCratePhasedUsing resolve spec interfaces sources);
-  prepareCratePhasedUsing resolve spec interfaces sources = do {
+  prepareCrateUsing partsFor buildPlan resolve spec interfaces sources = mapLeft (\(CompileError _ message) -> message)
+    (prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources);
+  prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do {
       (,) inputs@(CompilationModules table resolved ownedReach) complete <- mapLeft (CompileError ModuleResolution) (do {
         traverseEither
           (\source ->
@@ -371,7 +379,7 @@ module Bootstrap.Crate where {
         Nothing -> Left "crate entry module was not resolved"; Just unit -> compilationEntry unit
       } };
       (,) entry bindings <- mapLeft (CompileError ModuleResolution) (entryBindingsFor spec ownBindings expression);
-      let { parts = Source.sourcePlanParts (Source.ResolvedInput bindings) };
+      let { edges = Dependency.checkedSourceEdges bindings; parts = partsFor edges };
       body <- mapLeft (\message -> CompileError ModuleResolution (Modules.displayNames (compilationNames inputs) message)) (fst parts);
       mapLeft (CompileError Inference) (do {
             let {
@@ -452,31 +460,22 @@ module Bootstrap.Crate where {
                 M.union compareString (M.map (Modules.displayNames sourceNames) dictionaries)
                   sourceNames
             };
-            (,) sourcePlan legacy <- mapLeft (Modules.displayNames diagnosticNames) (do {
+            plan <- mapLeft (Modules.displayNames diagnosticNames) (do {
               let { members = Dependency.boundValues bindings;
                     memberMap = M.fromList compareString (map (\m -> (,) (Modules.valueName m) m) members) };
               importedInstances <- traverseEither (\((,) _ ((,) name inst)) ->
                 mapEither ((,) name) (Surface.closeSourceInstance members memberMap inst)) inheritedInstances;
-              let { closeLocal = Surface.closeIndexedInstance (Surface.helperScope bindings) };
+              let { closeLocal = Surface.closeIndexedInstance (Surface.helperEdgeScope edges) };
               local <- traverseEither (\((,) metadata row) -> mapEither ((,) (fst (snd metadata))) (closeLocal (snd row)))
                 (zip localInstances localRows);
-              Source.sourcePlanFromBody conventions body (snd parts) imported allData allClasses (map snd instances)
+              buildPlan conventions body (snd parts) imported allData allClasses (map snd instances)
                 (append importedInstances local) valueScopes (map (\((,) owner _) -> candidates owner) instances)
             });
-            lowered <- case sourcePlan of {
-              Nothing -> mapLeft (Modules.displayNames diagnosticNames) legacy;
-              Just plan -> Right (case Source.planLegacy plan of {
-                Right legacy -> legacy;
-                Left message -> panic message
-              })
-            };
             Right
               (complete ownData ownClasses
                  (map (\((,) _ ((,) name inst)) -> (,) name (Separate.stripInstance inst))
                     localInstances)
-                 lowered
-                 entry
-                 reach sourcePlan)
+                 plan entry reach)
       })
     };
   -- Retained low-level artifact-format oracles use this closed-fragment

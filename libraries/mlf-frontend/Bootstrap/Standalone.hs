@@ -338,13 +338,35 @@ module Bootstrap.Standalone where {
   rewriteExpr :: Scope -> Set String -> SExpr -> Rewrite SExpr;
   rewriteExpr scope bound expression = case expression of {
     SVar name -> variable scope bound name;
-    SDeclScope ids b -> do { next <- rewriteExpr scope bound b; unchanged (SDeclScope ids next) };
+    SDeclScope ids b -> case (,) ids b of {
+      (,) [_] (SLam name annotation body) -> do {
+        annotation' <- rewriteOptionalAnnotation scope annotation;
+        body' <- rewriteExpr scope bound body;
+        unchanged (SDeclScope ids (SLam name annotation' body'))
+      };
+      (,) [_] (SLet name value body) -> do {
+        value' <- rewriteExpr scope bound value;
+        body' <- rewriteExpr scope bound body;
+        unchanged (SDeclScope ids (SLet name value' body'))
+      };
+      (,) _ (SLetRec definitions body) -> if length ids == length definitions then do {
+        definitions' <- mapM (rewriteDefinition scope bound) definitions;
+        body' <- rewriteExpr scope bound body;
+        unchanged (SDeclScope ids (SLetRec definitions' body'))
+      } else do { next <- rewriteExpr scope bound b; unchanged (SDeclScope ids next) };
+      _ -> do { next <- rewriteExpr scope bound b; unchanged (SDeclScope ids next) }
+    };
     SGivenScope names b -> do { next <- rewriteExpr scope bound b; unchanged (SGivenScope names next) };
     SConstructor name -> constructor scope name;
     SLam name annotation body -> do {
       annotation' <- rewriteOptionalAnnotation scope annotation;
       body' <- rewriteExpr scope (Set.insert compareString name bound) body;
       unchanged (SLam name annotation' body')
+    };
+    SLocalLambda binder annotation body -> do {
+      annotation' <- rewriteOptionalAnnotation scope annotation;
+      body' <- rewriteExpr scope bound body;
+      unchanged (SLocalLambda binder annotation' body')
     };
     SBindDictionaries names body -> do {
       rewritten <- rewriteExpr scope (addBound bound names) body;
@@ -356,13 +378,27 @@ module Bootstrap.Standalone where {
       body' <- rewriteExpr scope (Set.insert compareString name bound) body;
       unchanged (SLet name value' body')
     };
+    SLocalLet binder value body -> do {
+      value' <- rewriteExpr scope bound value;
+      body' <- rewriteExpr scope bound body;
+      unchanged (SLocalLet binder value' body')
+    };
+    SLocalRec definitions body -> do {
+      definitions' <- mapM (\((,,) binder mode rhs) -> do {
+        mode' <- rewriteRecursiveMode scope mode;
+        rhs' <- rewriteExpr scope bound rhs;
+        unchanged ((,,) binder mode' rhs')
+      }) definitions;
+      body' <- rewriteExpr scope bound body;
+      unchanged (SLocalRec definitions' body')
+    };
     SAnn value annotation -> do { value' <- rewriteExpr scope bound value; annotation' <- rewriteAnnotation scope annotation; unchanged (SAnn value' annotation') };
     SSignature value annotation -> do { value' <- rewriteExpr scope bound value; annotation' <- rewriteAnnotation scope annotation; unchanged (SSignature value' annotation') };
     SCase value alternatives -> do {
       value' <- rewriteExpr scope bound value;
       alternatives' <- mapM (\(SAlternative pattern body) -> do {
         pattern' <- rewritePattern scope bound pattern;
-        body' <- rewriteExpr scope (addBound bound (Surface.patternVariables pattern)) body;
+        body' <- rewriteExpr scope (addBound bound (Surface.lexicalPatternVariables pattern)) body;
         unchanged (SAlternative pattern' body')
       }) alternatives;
       unchanged (SCase value' alternatives')
@@ -370,7 +406,7 @@ module Bootstrap.Standalone where {
     SEquations rows -> do {
       rows' <- mapM (\((,) patterns body) -> do {
         patterns' <- mapM (rewritePattern scope bound) patterns;
-        body' <- rewriteExpr scope (addBound bound (concatMap Surface.patternVariables patterns)) body;
+        body' <- rewriteExpr scope (addBound bound (concatMap Surface.lexicalPatternVariables patterns)) body;
         unchanged ((,) patterns' body')
       }) rows;
       unchanged (SEquations rows')
@@ -395,7 +431,7 @@ module Bootstrap.Standalone where {
     SSharedBind pattern action continuation binding failure -> do {
       pattern' <- rewritePattern scope bound pattern;
       action' <- rewriteExpr scope bound action;
-      continuation' <- rewriteExpr scope (addBound bound (Surface.patternVariables pattern)) continuation;
+      continuation' <- rewriteExpr scope (addBound bound (Surface.lexicalPatternVariables pattern)) continuation;
       binding' <- rewriteExpr scope bound binding;
       failure' <- rewriteExpr scope bound failure;
       unchanged (SSharedBind pattern' action' continuation' binding' failure')
@@ -436,6 +472,17 @@ module Bootstrap.Standalone where {
         _ -> reject ("not a constructor pattern: " ++ name)
       }
     };
+    SLocalConstructorPattern name variables -> do {
+      value <- constructor scope name;
+      case value of {
+        SConstructor name' -> unchanged (SLocalConstructorPattern name' variables);
+        SBoolLit boolean -> if null variables then unchanged (SBoolPattern boolean)
+          else reject ("not a constructor pattern: " ++ name);
+        _ -> reject ("not a constructor pattern: " ++ name)
+      }
+    };
+    SLocalAnnotatedPattern binder annotation -> do { annotation' <- rewriteAnnotation scope annotation; unchanged (SLocalAnnotatedPattern binder annotation') };
+    SLocalAsPattern binder inner -> do { inner' <- rewritePattern scope bound inner; unchanged (SLocalAsPattern binder inner') };
     SAsPattern name inner -> do { inner' <- rewritePattern scope bound inner; unchanged (SAsPattern name inner') };
     SLazyPattern inner -> do { inner' <- rewritePattern scope bound inner; unchanged (SLazyPattern inner') };
     SOverloadedStringPattern text equality conversion -> do {
@@ -495,6 +542,10 @@ module Bootstrap.Standalone where {
       (append (concatMap typeNames head) (concatMap (\((,) method body) -> (:) method (expressionNames body)) methods))));
   patternNames :: SPattern -> [] String;
   patternNames pattern = case pattern of {
+    SLocalConstructorPattern name variables -> (:) name (map binderSpelling (catMaybes variables));
+    SLocalVariablePattern binder -> (:) (binderSpelling binder) [];
+    SLocalAnnotatedPattern binder annotation -> (:) (binderSpelling binder) (annotationNames annotation);
+    SLocalAsPattern binder inner -> (:) (binderSpelling binder) (patternNames inner);
     SConstructorPattern name variables -> (:) name (concatMap (maybe [] (\n -> (:) n [])) variables);
     SDefaultPattern variable -> maybe [] (\n -> (:) n []) variable;
     SNestedPattern name patterns -> (:) name (concatMap patternNames patterns);
@@ -508,9 +559,13 @@ module Bootstrap.Standalone where {
   expressionNames :: SExpr -> [] String;
   expressionNames expression = case expression of {
     SVar name -> (:) name [];
+    SLocalLambda binder annotation body -> (:) (binderSpelling binder) (append (maybe [] annotationNames annotation) (expressionNames body));
+    SLocalLet binder rhs body -> (:) (binderSpelling binder) (append (expressionNames rhs) (expressionNames body));
+    SLocalRec definitions body -> append (concatMap (\((,,) binder mode rhs) -> (:) (binderSpelling binder) (append (recursiveModeNames mode) (expressionNames rhs))) definitions) (expressionNames body);
+    SLocalUse binder -> [binderSpelling binder];
     SGlobal _ name -> [name];
     SDeclScope _ b -> expressionNames b;
-    SGivenScope names body -> expressionNames (expandWantedScopes names body);
+    SGivenScope names body -> append names (expressionNames body);
     SWantedScope n env -> expressionNames (SWantedRefs n (wantedScopeRefs [] env));
     SWantedRefs n candidates -> (:) n (map (compose termRefName snd) candidates);
     SConstructor name -> (:) name [];

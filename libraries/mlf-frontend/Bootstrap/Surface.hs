@@ -64,55 +64,88 @@ module Bootstrap.Surface where {
     } in mapM (closeSourceInstance values valueMap) instances;
   patternVariables :: SPattern -> [] String;
   patternVariables = Desugar.patternVariables;
+  lexicalPatternVariables :: SPattern -> [] String;
+  lexicalPatternVariables = Desugar.lexicalPatternVariables;
+  patternTermRefs :: SPattern -> [] TermRef;
+  patternTermRefs = Desugar.patternTermRefs;
   patternReferences :: SPattern -> [] String;
-  patternReferences pattern =
+  patternReferences pattern = case patternReferencesPair IS.empty pattern of { (,) lexRefs declRefs -> append lexRefs declRefs };
+  freeTermRefPair :: IntSet -> TermRef -> (,) ([] String) ([] String);
+  freeTermRefPair decls ref = case ref of {
+    LexicalRef n -> (,) ((:) (Dependency.lexicalValueName n) []) [];
+    DeclRef i n -> (,) [] (if IS.member (V.toInt i) decls then [] else [n]);
+    LocalRef _ -> (,) [] []
+  };
+  combineFree :: (,) ([] String) ([] String) -> (,) ([] String) ([] String) -> (,) ([] String) ([] String);
+  combineFree ((,) l1 d1) ((,) l2 d2) = (,) (append l1 l2) (append d1 d2);
+  concatFree :: [] ((,) ([] String) ([] String)) -> (,) ([] String) ([] String);
+  concatFree = foldr combineFree ((,) [] []);
+  withoutLexical :: (,) ([] String) ([] String) -> [] String -> (,) ([] String) ([] String);
+  withoutLexical ((,) lexRefs declRefs) bound = (,) (without lexRefs bound) declRefs;
+  patternReferencesPair :: IntSet -> SPattern -> (,) ([] String) ([] String);
+  patternReferencesPair decls pattern =
     case pattern of {
-      SAsPattern _ inner -> patternReferences inner;
-      SLazyPattern inner -> patternReferences inner;
-      SOverloadedStringPattern _ equality conversion -> (:) equality ((:) conversion []);
-      SIndexedStringPattern _ eq from -> [termRefName eq,termRefName from];
-      SNestedPattern _ patterns -> concatMap patternReferences patterns;
-      _ -> []
+      SLocalAsPattern _ inner -> patternReferencesPair decls inner;
+      SAsPattern _ inner -> patternReferencesPair decls inner;
+      SLazyPattern inner -> patternReferencesPair decls inner;
+      SOverloadedStringPattern _ equality conversion -> (,) ((:) equality ((:) conversion [])) [];
+      SIndexedStringPattern _ eq from -> combineFree (freeTermRefPair decls eq) (freeTermRefPair decls from);
+      SNestedPattern _ patterns -> concatFree (map (patternReferencesPair decls) patterns);
+      _ -> (,) [] []
     };
   freeNames :: SExpr -> [] String;
   freeNames e = nubBy eqString (freeNamesRaw e);
   without :: [] String -> [] String -> [] String;
   without names bound = filter (\n -> not (elem eqString n bound)) names;
   freeNamesRaw :: SExpr -> [] String;
-  freeNamesRaw e =
+  freeNamesRaw e = case freeNamesPair IS.empty e of { (,) lexRefs declRefs -> append lexRefs declRefs };
+  freeNamesPair :: IntSet -> SExpr -> (,) ([] String) ([] String);
+  freeNamesPair decls e = let { walk = freeNamesPair decls; patRefs = patternReferencesPair decls } in
     case e of {
-      SSourceDefinition body -> freeNamesRaw body;
-      SCallSite _ _ body -> freeNamesRaw body;
+      SSourceDefinition body -> walk body;
+      SCallSite _ _ body -> walk body;
       SSharedBind pattern action body binding failure ->
-        append (patternReferences pattern)
-          (append (without (freeNamesRaw body) (patternVariables pattern))
-            (concatMap freeNamesRaw ((:) action ((:) binding ((:) failure [])))));
-      SVar n -> (:) (Dependency.lexicalValueName n) [];
-      SGlobal _ n -> [n];
-      SDeclScope _ b -> freeNamesRaw b;
-      SGivenScope names body -> freeNamesRaw (expandWantedScopes names body);
-      SWantedScope n env -> freeNamesRaw (SWantedRefs n (wantedScopeRefs [] env));
-      SWantedRefs _ candidates -> map (compose termRefName snd) candidates;
-      SLam n _ b -> without (freeNamesRaw b) ((:) n []);
-      SBindDictionaries names body -> without (freeNamesRaw body) names;
-      SApp a b -> append (freeNamesRaw a) (freeNamesRaw b);
-      SApplyDictionaries f names -> append (freeNamesRaw (referenceExpr f)) names;
-      SLet n a b -> append (freeNamesRaw a) (without (freeNamesRaw b) ((:) n []));
-      SAnn a _ -> freeNamesRaw a;
-      SSignature a _ -> freeNamesRaw a;
+        combineFree (patRefs pattern)
+          (combineFree (withoutLexical (walk body) (lexicalPatternVariables pattern))
+            (concatFree (map walk ((:) action ((:) binding ((:) failure []))))));
+      SVar n -> (,) ((:) (Dependency.lexicalValueName n) []) [];
+      SLocalLambda _ _ inner -> walk inner; SLocalLet _ rhs body -> combineFree (walk rhs) (walk body); SLocalUse _ -> (,) [] [];
+      SGlobal i n -> (,) [] (if IS.member (V.toInt i) decls then [] else [n]);
+      SDeclScope ids b -> let {
+        inside = foldr (\i s -> IS.insert (V.toInt i) s) decls ids
+      } in case (,) ids b of {
+        (,) [_] (SLam _ _ body) -> freeNamesPair inside body;
+        (,) [_] (SLet _ a body) -> combineFree (walk a) (freeNamesPair inside body);
+        (,) _ (SLetRec definitions body) -> if length ids == length definitions
+          then combineFree (freeNamesPair inside body) (concatFree (map (\((,,) _ _ a) -> freeNamesPair inside a) definitions))
+          else freeNamesPair inside b;
+        _ -> freeNamesPair inside b
+      };
+      SGivenScope names body -> combineFree ((,) (map Dependency.lexicalValueName names) []) (walk body);
+      SWantedScope n env -> walk (SWantedRefs n (wantedScopeRefs [] env));
+      SWantedRefs _ candidates -> concatFree (map (\((,) _ ref) -> freeTermRefPair decls ref) candidates);
+      SWanted _ candidates -> (,) (map (\((,) _ n) -> Dependency.lexicalValueName n) candidates) [];
+      SLam n _ b -> withoutLexical (walk b) ((:) n []);
+      SBindDictionaries names body -> withoutLexical (walk body) names;
+      SApp a b -> combineFree (walk a) (walk b);
+      SApplyDictionaries f names -> combineFree (freeTermRefPair decls f) ((,) names []);
+      SLet n a b -> combineFree (walk a) (withoutLexical (walk b) ((:) n []));
+      SAnn a _ -> walk a;
+      SSignature a _ -> walk a;
       SCase a branches ->
-        append (freeNamesRaw a)
-          (concatMap (\(SAlternative p b) -> append (patternReferences p) (without (freeNamesRaw b) (patternVariables p)))
-             branches);
+        combineFree (walk a)
+          (concatFree (map (\(SAlternative p b) -> combineFree (patRefs p) (withoutLexical (walk b) (lexicalPatternVariables p)))
+             branches));
       SEquations rows ->
-        concatMap (\((,) ps b) -> append (concatMap patternReferences ps) (without (freeNamesRaw b) (concatMap patternVariables ps))) rows;
+        concatFree (map (\((,) ps b) -> combineFree (concatFree (map patRefs ps)) (withoutLexical (walk b) (concatMap lexicalPatternVariables ps))) rows);
+      SLocalRec defs body -> combineFree (walk body) (concatFree (map (\((,,) _ _ a) -> walk a) defs));
       SLetRec definitions body ->
-        without
-          (append (freeNamesRaw body) (concatMap (\((,,) _ _ a) -> freeNamesRaw a) definitions))
+        withoutLexical
+          (combineFree (walk body) (concatFree (map (\((,,) _ _ a) -> walk a) definitions)))
           (map (\((,,) n _ _) -> n) definitions);
-      SDo _ _ -> freeNamesRaw (Desugar.desugarDo e);
-      SChecked _ a -> freeNamesRaw a;
-      _ -> []
+      SDo _ _ -> walk (Desugar.desugarDo e);
+      SChecked _ a -> walk a;
+      _ -> (,) [] []
     };
   function :: [] ((,) ([] SPattern) SExpr) -> SExpr;
   function rows =
@@ -126,6 +159,7 @@ module Bootstrap.Surface where {
     case pattern of {
       SDefaultPattern (Just _) -> True;
       SAnnotatedPattern _ _ -> True;
+      SLocalAnnotatedPattern _ _ -> True;
       _ -> False
     };
   addParameter :: SPattern -> SExpr -> SExpr;
@@ -133,6 +167,7 @@ module Bootstrap.Surface where {
     case pattern of {
       SDefaultPattern (Just n) -> SLam n Nothing body;
       SAnnotatedPattern n a -> SLam n (Just a) body;
+      SLocalAnnotatedPattern binder a -> SLocalLambda binder (Just a) body;
       _ -> body
     };
   recursiveValues :: [] ((,,) String (Maybe SAnnotation) SExpr) ->
@@ -198,7 +233,7 @@ module Bootstrap.Surface where {
   bindIndexedExpr values@(Dependency.BoundValues symbols _) body =
     bindIndexed values (R.indexedExpr (Dependency.symbolName symbols) body);
   indexedValue symbols (Dependency.Bound i annotation rhs) =
-    (,,) (Dependency.symbolName symbols i) annotation (R.indexedExpr (Dependency.symbolName symbols) rhs);
+    (,,) (Dependency.symbolName symbols i) annotation (R.indexedMember (Dependency.symbolName symbols) annotation rhs);
   bindIndexed = bindResolvedWith indexedValue SDeclScope;
   -- Build each active declaration's projection once. The SCC validation runs
   -- before the table is demanded, including for sparse or malformed inputs.
@@ -209,34 +244,66 @@ module Bootstrap.Surface where {
   bindResolvedWith project scoped values = bindResolvedRows scoped values
     (V.at (projectedBindings project values));
   bindResolvedRows scoped values = bindResolvedEdgeRows scoped (Dependency.checkedSourceEdges values);
-  bindResolvedEdgeRows scoped edges@(Dependency.SourceEdges (Dependency.BoundValues _ bindings) _) member body = case bindings of {
-    [] -> Right body;
-    (:) _ _ -> do {
-      (,) _ groups <- Dependency.resolvedGroupsFromScopes edges [] M.empty (Dependency.NamedScopes M.empty);
-      let { wrap continuation group = let { ids = map fst group } in mapEither (scoped ids)
-              (wrapValueGroup (map member ids) (length group > 1 || any snd group) continuation)
-      } in foldM wrap body (reverse groups)
-    }
+  sourceBindingGroups = Dependency.sourceComponents;
+  bindResolvedEdgeRows scoped edges member body = do {
+    groups <- sourceBindingGroups edges;
+    bindResolvedGroups scoped member body groups
   };
+  bindResolvedGroups scoped member body groups = let {
+    wrap continuation group = let { ids = map fst group } in mapEither (scoped ids)
+      (wrapValueGroup (map member ids) (length group > 1 || any snd group) continuation)
+  } in foldM wrap body (reverse groups);
   -- Instance methods copy only source helpers reachable from their resolved
   -- bodies. Imported IDs stay outside this table even if a local prints alike.
-  data HelperScope = HelperScope Dependency.Symbols (V.IndexVec Declaration (Maybe Dependency.Bound));
-  helperScope values@(Dependency.BoundValues symbols _) = HelperScope symbols (Dependency.boundTable values);
-  helperBindings table seen pending result = case pending of {
-    [] -> result;
-    (:) i rest -> if IS.member (V.toInt i) seen then helperBindings table seen rest result
+  data HelperScope = HelperScope Dependency.DeclarationGraph
+    (V.IndexVec Declaration (Maybe ((,) Dependency.Bound (Maybe ([] (V.Index Declaration))))));
+  helperScope values = helperEdgeScope (Dependency.checkedSourceEdges values);
+  helperEdgeScope (Dependency.SourceEdges (Dependency.BoundValues symbols members) references graph) = let {
+    store slots member ((,) i edges) = V.set slots i (Just ((,) member edges));
+    table = runST (stBind (V.filled (V.count (Dependency.symbolNodes symbols)) Nothing) (\slots ->
+      stBind (ST.map_ id (zipWith (store slots) members references)) (\_ -> V.freeze slots)))
+  } in HelperScope graph table;
+  helperBindings :: HelperScope -> IntSet -> [] (V.Index Declaration) -> [] Dependency.Bound -> Either String ([] Dependency.Bound);
+  helperBindings scope@(HelperScope _ table) seen pending result = case pending of {
+    [] -> Right result;
+    (:) i rest -> if IS.member (V.toInt i) seen then helperBindings scope seen rest result
+      else if V.toInt i < 0 || V.toInt i >= V.count table then Left "declaration slot out of bounds"
       else let { next = IS.insert (V.toInt i) seen } in case V.at table i of {
-        Nothing -> helperBindings table next rest result;
-        Just (Dependency.Bound j annotation rhs) -> helperBindings table next (append (R.references rhs) rest)
+        Nothing -> helperBindings scope next rest result;
+        Just ((,) _ Nothing) -> Left "declaration slot out of bounds";
+        Just ((,) (Dependency.Bound j annotation rhs) (Just edges)) -> helperBindings scope next (append edges rest)
           ((:) (Dependency.Bound j annotation (R.SourceDefinition rhs)) result)
       }
   };
-  closeResolvedInstance = closeInstanceWith bindResolvedExpr;
-  closeIndexedInstance = closeInstanceWith bindIndexedExpr;
-  closeInstanceWith bind (HelperScope symbols table) (R.Instance vars context klass head methods) = do {
-    closed <- mapM (\((,) i rhs) ->
-      let { needed = helperBindings table IS.empty (R.references rhs) [] } in
-      mapEither ((,) (Dependency.symbolName symbols i)) (bind (Dependency.BoundValues symbols needed) rhs)) methods;
+  -- Each copy has fresh lexical binders. Relocation leaves declaration IDs
+  -- untouched, so the copied group keeps its definition-site edges.
+  closeMethodBindings scope@(HelperScope (Dependency.DeclarationGraph symbols _ _) _) method = do {
+    closure <- helperBindings scope IS.empty (R.references method) [];
+    let { copy (Dependency.Bound owner annotation rhs) =
+      fmap (Dependency.Bound owner annotation) (R.relocateLocals rhs) };
+    case closure of {
+      [] -> Right ((,) (Dependency.BoundValues symbols []) method);
+      _ -> runFreshFrom Set.empty (do {
+        body <- R.relocateLocals method;
+        members <- mapM copy closure;
+        freshPure ((,) (Dependency.BoundValues symbols members) body)
+      })
+    }
+  };
+  closeResolvedInstance = closeInstanceWith Dependency.boundValue (\_ expression -> expression) R.namedExpr;
+  closeIndexedInstance = closeInstanceWith indexedValue SDeclScope R.indexedExpr;
+  closeInstanceWith project scoped projectBody scope@(HelperScope graph@(Dependency.DeclarationGraph symbols _ _) _) (R.Instance vars context klass head methods) = do {
+    closed <- mapM (\((,) i rhs) -> do {
+      (,) needed@(Dependency.BoundValues _ members) body <- closeMethodBindings scope rhs;
+      -- The method closure contains every active successor. Its lexical roots
+      -- determine diagnostic order even when several methods share these rows.
+      let { nodes = Dependency.symbolNodes symbols;
+            roots = sortBy (Dependency.compareSlots nodes) (map Dependency.boundId members) };
+      ensure (Dependency.uniqueSlots nodes roots) "duplicate value declaration";
+      mapEither ((,) (Dependency.symbolName symbols i)) (bindResolvedGroups scoped
+        (V.at (projectedBindings project needed)) (projectBody (Dependency.symbolName symbols) body)
+        (Dependency.declarationComponents graph roots))
+    }) methods;
     Right (SInstanceDecl vars context klass head closed)
   };
   wrapGroups :: [] ((,,) String (Maybe SAnnotation) SExpr) ->
@@ -326,12 +393,14 @@ module Bootstrap.Surface where {
     SAnn body _ -> surfaceCore body;
     SSignature body _ -> surfaceCore body;
     SChecked _ body -> surfaceCore body;
+    SLocalRec ds body -> all (\((,,) _ _ rhs) -> surfaceCore rhs) ds && surfaceCore body;
     SLetRec ds body -> all (\((,,) _ _ rhs) -> surfaceCore rhs) ds && surfaceCore body;
     SCase scrutinee alternatives -> surfaceCore scrutinee &&
       all (\(SAlternative pattern body) -> flatPattern pattern && surfaceCore body) alternatives;
     SEquations _ -> False;
     SDo _ _ -> False;
     SSharedBind _ _ _ _ _ -> False;
+    SLocalLambda _ _ body -> surfaceCore body; SLocalLet _ a b -> surfaceCore a && surfaceCore b; SLocalUse _ -> True;
     SGlobal _ _ -> True;
     SWantedScope _ _ -> True;
     SGivenScope _ body -> surfaceCore body;
@@ -348,6 +417,8 @@ module Bootstrap.Surface where {
   flatPattern :: SPattern -> Bool;
   flatPattern pattern =
     case pattern of {
+      SLocalConstructorPattern _ _ -> True;
+      SLocalVariablePattern _ -> True;
       SConstructorPattern _ _ -> True;
       SDefaultPattern _ -> True;
       _ -> False
@@ -361,6 +432,8 @@ module Bootstrap.Surface where {
       SSourceDefinition body -> do { b <- lower env body; freshPure (SSourceDefinition b) };
       SCallSite name location body -> do { b <- lower env body; freshPure (SCallSite name location b) };
       SSharedBind _ _ _ _ _ -> freshFail "internal error: shared do escaped metadata lowering";
+      SLocalLambda binder a body -> fmap (SLocalLambda binder a) (lower env body);
+      SLocalLet binder rhs body -> do { value <- lower env rhs; fmap (SLocalLet binder value) (lower env body) };
       SLam n a b ->
         do {
           body <- lower env b;
@@ -388,6 +461,10 @@ module Bootstrap.Surface where {
           value <- lower env a;
           freshPure (SSignature value ty)
         };
+      SLocalRec defs body -> do {
+        ds <- mapM (\((,,) b mode rhs) -> fmap ((,,) b mode) (lower env rhs)) defs;
+        fmap (SLocalRec ds) (lower env body)
+      };
       SLetRec definitions body ->
         do {
           ds <-
@@ -452,18 +529,12 @@ module Bootstrap.Surface where {
   -- positions continue through ordinary lowering.
   groundDispatchSignature :: SAnnotation -> Bool;
   groundDispatchSignature annotation = let {
-    closed ty = case ty of {
-      SArrow a b -> closed a && closed b;
-      SCon _ args -> all closed args;
-      STypeApp a b -> closed a && closed b;
-      _ -> False
-    };
     hasInput ty = case ty of {
       SArrow a b -> stringListInput a || hasInput b;
       _ -> False
     }
   } in case annotation of {
-    SAnnotation [] ty -> closed ty && hasInput ty;
+    SAnnotation [] ty -> closedSourceMonotype ty && hasInput ty;
     _ -> False
   };
   stringListInput :: SType -> Bool;
@@ -478,17 +549,23 @@ module Bootstrap.Surface where {
       Just changed -> Just (fmap f changed);
       Nothing -> Nothing
     };
-    add scope n ty = M.insert compareString n ty scope;
-    consume scope ty patterns = case patterns of {
-      [] -> Just ((,) scope ty);
-      (:) (SDefaultPattern (Just n)) rest -> case ty of {
-        SArrow arg result -> consume (add scope n arg) result rest;
-        _ -> Nothing
-      };
+    add scope ref ty = M.insert compareTermRef ref ty scope;
+    argument pattern = case pattern of {
+      SDefaultPattern (Just n) -> Just (LexicalRef n);
+      SLocalVariablePattern binder -> Just (LocalRef binder);
       _ -> Nothing
     };
+    consume scope ty patterns = case patterns of {
+      [] -> Just ((,) scope ty);
+      (:) pat rest -> case (,) (argument pat) ty of {
+        (,) (Just ref) (SArrow arg result) -> consume (add scope ref arg) result rest;
+        _ -> Nothing
+      }
+    };
     reference subject = case subject of {
-      SVar n -> Just n;
+      SVar n -> Just (LexicalRef n);
+      SLocalUse binder -> Just (LocalRef binder);
+      SGlobal i n -> Just (DeclRef i n);
       SCallSite _ _ b -> reference b;
       _ -> Nothing
     };
@@ -498,23 +575,36 @@ module Bootstrap.Surface where {
       SNestedPattern _ ps -> any overloaded ps;
       _ -> False
     };
-    visit scope ty value = case value of {
-      SLam n Nothing body -> case ty of {
-        SArrow arg result -> wrap (SLam n Nothing) (visit (add scope n arg) result body);
+    visit scope ty value = let {
+      lambda ref rebuild body = case ty of {
+        SArrow arg result -> wrap rebuild (visit (add scope ref arg) result body);
         _ -> Nothing
       };
+      hide ref = M.delete compareTermRef ref scope;
+      hideGroup ref defs = foldl (\s ((,,) n _ _) -> M.delete compareTermRef (ref n) s) scope defs
+    } in case value of {
+      SLam n Nothing body -> lambda (LexicalRef n) (SLam n Nothing) body;
+      SLocalLambda binder Nothing body -> lambda (LocalRef binder) (SLocalLambda binder Nothing) body;
       SSourceDefinition b -> wrap SSourceDefinition (visit scope ty b);
-      SDeclScope ids b -> wrap (SDeclScope ids) (visit scope ty b);
+      SDeclScope ids b -> case (,) ids b of {
+        (,) [i] (SLam n Nothing body) -> lambda (DeclRef i n) (\inner -> SDeclScope ids (SLam n Nothing inner)) body;
+        (,) [i] (SLet n rhs body) -> wrap (\inner -> SDeclScope ids (SLet n rhs inner)) (visit (hide (DeclRef i n)) ty body);
+        (,) _ (SLetRec defs body) -> if length ids == length defs
+          then wrap (\inner -> SDeclScope ids (SLetRec defs inner))
+            (visit (foldl (\s ((,) i ((,,) n _ _)) -> M.delete compareTermRef (DeclRef i n) s) scope (zip ids defs)) ty body)
+          else wrap (SDeclScope ids) (visit scope ty b);
+        _ -> wrap (SDeclScope ids) (visit scope ty b)
+      };
       SCallSite n location b -> wrap (SCallSite n location) (visit scope ty b);
       SEquations [((,) patterns b)] -> case consume scope ty patterns of {
         Just ((,) local result) -> wrap (\v -> SEquations [((,) patterns v)]) (visit local result b);
         Nothing -> Nothing
       };
-      SLet n rhs b -> wrap (SLet n rhs) (visit (M.delete compareString n scope) ty b);
-      SLetRec defs b -> let {
-        local = foldl (\s ((,,) n _ _) -> M.delete compareString n s) scope defs
-      } in wrap (SLetRec defs) (visit local ty b);
-      SCase subject branches -> case reference subject >>= (\n -> M.lookup compareString n scope) of {
+      SLet n rhs b -> wrap (SLet n rhs) (visit (hide (LexicalRef n)) ty b);
+      SLocalLet binder rhs b -> wrap (SLocalLet binder rhs) (visit (hide (LocalRef binder)) ty b);
+      SLetRec defs b -> wrap (SLetRec defs) (visit (hideGroup LexicalRef defs) ty b);
+      SLocalRec defs b -> wrap (SLocalRec defs) (visit (hideGroup LocalRef defs) ty b);
+      SCase subject branches -> case reference subject >>= (\ref -> M.lookup compareTermRef ref scope) of {
         Just arg -> if stringListInput arg && any (\(SAlternative p _) -> overloaded p) branches
           then Just (do {
             tmp <- freshName "matchValue";
@@ -547,9 +637,11 @@ module Bootstrap.Surface where {
     if any
          (\((,) patterns _) ->
             let {
-              names = concatMap patternVariables patterns
+              names = concatMap patternVariables patterns;
+              slots = map (\(Binder i _) -> V.toInt i) (concatMap Desugar.equationBinders patterns)
             } in
-            (length names /= Set.size (Set.fromList compareString names)))
+            (length names /= Set.size (Set.fromList compareString names) ||
+             length slots /= IS.size (IS.fromList slots)))
          equations
     then freshFail "duplicate pattern variable"
     else do {
@@ -576,20 +668,25 @@ module Bootstrap.Surface where {
   isVariable :: SPattern -> Bool;
   isVariable pattern =
     case pattern of {
+      SLocalVariablePattern _ -> True;
       SDefaultPattern _ -> True;
       SAnnotatedPattern _ _ -> True;
+      SLocalAnnotatedPattern _ _ -> True;
       _ -> False
     };
   bindPattern :: SExpr -> SPattern -> SExpr -> SExpr;
   bindPattern value pattern body =
     case pattern of {
+      SLocalVariablePattern binder -> SLocalLet binder value body;
       SDefaultPattern (Just n) -> SLet n value body;
       SAnnotatedPattern n a -> SLet n (SAnn value a) body;
+      SLocalAnnotatedPattern binder a -> SLocalLet binder (SAnn value a) body;
       _ -> body
     };
   constructor :: SPattern -> Maybe ((,) String ([] SPattern));
   constructor pattern =
     case pattern of {
+      SLocalConstructorPattern c fields -> Just ((,) c (map (maybe wild SLocalVariablePattern) fields));
       SConstructorPattern c names -> Just ((,) c (map SDefaultPattern names));
       SNestedPattern c ps -> Just ((,) c ps);
       _ -> Nothing
@@ -629,9 +726,23 @@ module Bootstrap.Surface where {
   };
   normalizePattern :: DataEnv -> SExpr -> SPattern -> SExpr -> Fresh ((,) SPattern SExpr);
   normalizePattern env value pattern body = case pattern of {
+    SLocalAsPattern binder inner -> normalizePattern env value inner (SLocalLet binder value body);
     SAsPattern name inner -> normalizePattern env value inner (SLet name value body);
     SLazyPattern inner -> do { b <- lazyPatternBindings env value inner body; freshPure ((,) wild b) };
     _ -> freshPure ((,) pattern body)
+  };
+  -- Keep the binding for each delayed projection paired with the reference
+  -- packed by the successful match, in pattern order.
+  lazyVariables :: SPattern -> [] (Either String Binder);
+  lazyVariables pattern = case pattern of {
+    SLocalVariablePattern binder -> [Right binder];
+    SLocalAnnotatedPattern binder _ -> [Right binder];
+    SLocalConstructorPattern _ fields -> map Right (catMaybes fields);
+    SLocalAsPattern binder inner -> (:) (Right binder) (lazyVariables inner);
+    SAsPattern name inner -> (:) (Left name) (lazyVariables inner);
+    SNestedPattern _ fields -> concatMap lazyVariables fields;
+    SLazyPattern inner -> lazyVariables inner;
+    _ -> map Left (patternVariables pattern)
   };
   lazyPatternBindings :: DataEnv -> SExpr -> SPattern -> SExpr -> Fresh SExpr;
   lazyPatternBindings env value pattern body =
@@ -643,8 +754,10 @@ module Bootstrap.Surface where {
     else do {
       name <- freshName "lazyPatternMatch";
       let {
-        variables = patternVariables pattern;
-        packed = foldr (\n rest -> SApp (SApp (SConstructor "(,)") (SVar n)) rest)
+        variables = lazyVariables pattern;
+        reference v = case v of { Left n -> SVar n; Right binder -> SLocalUse binder };
+        bind v = case v of { Left n -> SLet n; Right binder -> SLocalLet binder };
+        packed = foldr (\v rest -> SApp (SApp (SConstructor "(,)") (reference v)) rest)
                    (SConstructor "()") variables
       };
       cannotFail <- case Desugar.patternCannotFail env pattern of { Left e -> freshFail e; Right result -> freshPure result };
@@ -659,7 +772,7 @@ module Bootstrap.Surface where {
       }) (zip (range 0 (length variables - 1)) variables);
       witness <- freshName "lazyPatternWitness";
       freshPure (SLet name matched
-        (SApp (SLam witness Nothing (foldr (\((,) n p) b -> SLet n p b) body bindings)) (SVar name)))
+        (SApp (SLam witness Nothing (foldr (\((,) v p) b -> bind v p b) body bindings)) (SVar name)))
     };
   lazyProjection :: Int -> SExpr -> Fresh SExpr;
   lazyProjection i value = do {
@@ -706,6 +819,8 @@ module Bootstrap.Surface where {
                         rows
                   } in
                   case head patterns of {
+                    SLocalConstructorPattern _ _ ->
+                      constructorsMatrix mode env column value values rows patterns defaults;
                     SConstructorPattern _ _ ->
                       constructorsMatrix mode env column value values rows patterns defaults;
                     SNestedPattern _ _ ->
@@ -908,8 +1023,8 @@ module Bootstrap.Surface where {
                 let { check yes no = matrix mode env values
                         ((:) (MatchRow (replace column ((:) wild []) patterns) yes rowIndex)
                           ((:) (MatchRow (replicate (length values) wild) no (-1)) []));
-                      condition = SApp (SApp equality (index values column))
-                                (SApp conversion (sourceStringExpression text));
+                      condition = SApp (SApp (referenceExpr equality) (index values column))
+                                (SApp (referenceExpr conversion) (sourceStringExpression text));
                       used items = append (filter (\i -> i /= (-1)) items) usedRest;
                       empty = SConstructor "[]";
                       single = SApp (SApp (SConstructor ":") body) empty;
@@ -947,8 +1062,8 @@ module Bootstrap.Surface where {
               }
             }
           } } in case index patterns column of {
-          SOverloadedStringPattern text eq from -> compareLiteral text (SVar eq) (SVar from);
-          SIndexedStringPattern text eq from -> compareLiteral text (referenceExpr eq) (referenceExpr from);
+          SOverloadedStringPattern text eq from -> compareLiteral text (LexicalRef eq) (LexicalRef from);
+          SIndexedStringPattern text eq from -> compareLiteral text eq from;
           _ -> freshFail "invalid overloaded string pattern row"
         }
     };

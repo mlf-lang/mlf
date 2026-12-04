@@ -93,6 +93,19 @@ module Bootstrap.Prelude where {
     case expression of {
       SSourceDefinition body -> freeNames body;
       SCallSite _ _ body -> freeNames body;
+      SDeclScope ids body -> case (,) ids body of {
+        (,) [_] (SLam _ _ inner) -> freeNames inner;
+        (,) [_] (SLet _ value inner) -> Set.union compareString (freeNames value) (freeNames inner);
+        (,) _ (SLetRec definitions inner) -> if L.length ids == L.length definitions
+          then Set.unions compareString ((:) (freeNames inner) (L.map recursiveNames definitions))
+          else freeNames body;
+        _ -> freeNames body
+      };
+      SGivenScope _ body -> freeNames body;
+      SLocalLambda _ _ body -> freeNames body;
+      SLocalLet _ value body -> Set.union compareString (freeNames value) (freeNames body);
+      SLocalRec definitions body ->
+        Set.unions compareString ((:) (freeNames body) (L.map (\((,,) _ _ rhs) -> freeNames rhs) definitions));
       SSharedBind _ _ _ _ _ -> Set.fromList compareString (Surface.freeNames expression);
       SVar name -> Set.fromList compareString (Surface.freeNames expression);
       SLam name annotation body -> Set.delete compareString name (freeNames body);
@@ -139,7 +152,7 @@ module Bootstrap.Prelude where {
           (Set.fromList compareString (L.map recursiveName definitions))
     };
   patternNames :: SPattern -> Set String;
-  patternNames pattern = Set.fromList compareString (Surface.patternVariables pattern);
+  patternNames pattern = Set.fromList compareString (Surface.lexicalPatternVariables pattern);
   predicateMentionsMonad :: SPredicate -> Bool;
   predicateMentionsMonad (SPredicate name arguments) =
     (eqString name "Monad" || L.any typeMentionsMonad arguments);
@@ -167,12 +180,19 @@ module Bootstrap.Prelude where {
     case expression of {
       SSourceDefinition body -> exprMentionsMonad body;
       SCallSite _ _ body -> exprMentionsMonad body;
+      SDeclScope _ body -> exprMentionsMonad body;
+      SGivenScope _ body -> exprMentionsMonad body;
       SSharedBind _ _ _ _ _ -> True;
       SLam name annotation body ->
+        (L.maybe False annotationMentionsMonad annotation || exprMentionsMonad body);
+      SLocalLambda _ annotation body ->
         (L.maybe False annotationMentionsMonad annotation || exprMentionsMonad body);
       SBindDictionaries _ body -> exprMentionsMonad body;
       SApp f a -> (exprMentionsMonad f || exprMentionsMonad a);
       SLet name value body -> (exprMentionsMonad value || exprMentionsMonad body);
+      SLocalLet _ value body -> (exprMentionsMonad value || exprMentionsMonad body);
+      SLocalRec definitions body ->
+        (L.any (\((,,) _ mode rhs) -> recursiveModeMentionsMonad mode || exprMentionsMonad rhs) definitions || exprMentionsMonad body);
       SAnn value annotation -> (exprMentionsMonad value || annotationMentionsMonad annotation);
       SSignature value annotation -> (exprMentionsMonad value || annotationMentionsMonad annotation);
       SCase value branches -> (exprMentionsMonad value || L.any alternativeMentionsMonad branches);
@@ -216,6 +236,7 @@ module Bootstrap.Prelude where {
       SAsPattern _ inner -> patternMentionsMonad inner;
       SLazyPattern inner -> patternMentionsMonad inner;
       SAnnotatedPattern name annotation -> annotationMentionsMonad annotation;
+      SLocalAnnotatedPattern _ annotation -> annotationMentionsMonad annotation;
       SNestedPattern name patterns -> L.any patternMentionsMonad patterns;
       _ -> False
     };

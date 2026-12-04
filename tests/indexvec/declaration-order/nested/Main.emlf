@@ -1,0 +1,8 @@
+module Main where
+data A = A Int
+data B = B Int
+left (A x) = right (B x)
+left (A x y) = 0
+right (B x) = x
+right (B x y) = 0
+main = left (A 1)

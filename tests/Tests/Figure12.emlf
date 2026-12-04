@@ -37,6 +37,10 @@ freeNames e = let rec {
             ((:) "$MLF.Primitive.fail" ((:) "$MLF.Primitive.==" [])))))
     then Set.empty else Set.singleton x;
   bound : SPattern -> [] String;
+  bound (SLocalConstructorPattern _ _) = panic "Figure12 signature oracle received SLocalConstructorPattern";
+  bound (SLocalVariablePattern _) = panic "Figure12 signature oracle received SLocalVariablePattern";
+  bound (SLocalAsPattern _ _) = panic "Figure12 signature oracle received SLocalAsPattern";
+  bound (SLocalAnnotatedPattern _ _) = panic "Figure12 signature oracle received SLocalAnnotatedPattern";
   bound (SConstructorPattern _ ns) = S.concatMap (\n -> case n of { Just x -> (:) x []; _ -> [] }) ns;
   bound (SDefaultPattern n) = case n of { Just x -> (:) x []; _ -> [] };
   bound (SNestedPattern _ ps) = H.concatMap bound ps;
@@ -49,6 +53,10 @@ freeNames e = let rec {
   bound (SAsPattern n p) = (:) n (bound p);
   bound (SLazyPattern p) = bound p;
   references : SPattern -> Set String;
+  references (SLocalConstructorPattern _ _) = panic "Figure12 signature oracle received SLocalConstructorPattern";
+  references (SLocalVariablePattern _) = panic "Figure12 signature oracle received SLocalVariablePattern";
+  references (SLocalAsPattern _ _) = panic "Figure12 signature oracle received SLocalAsPattern";
+  references (SLocalAnnotatedPattern _ _) = panic "Figure12 signature oracle received SLocalAnnotatedPattern";
   references (SOverloadedStringPattern _ equality conversion) = Set.union (reference equality) (reference conversion);
   references (SIndexedStringPattern _ _ _) = panic "Figure12 signature oracle received a resolved string pattern";
   references (SNestedPattern _ ps) = Set.unions (S.map references ps);
@@ -59,6 +67,10 @@ freeNames e = let rec {
   SSourceDefinition body -> freeNames body;
   SCallSite _ _ body -> freeNames body;
   SVar x -> reference x;
+  SLocalUse _ -> panic "Figure12 signature oracle received SLocalUse";
+  SLocalLambda _ _ _ -> panic "Figure12 signature oracle received SLocalLambda";
+  SLocalLet _ _ _ -> panic "Figure12 signature oracle received SLocalLet";
+  SLocalRec _ _ -> panic "Figure12 signature oracle received SLocalRec";
   SGlobal _ _ -> panic "Figure12 signature oracle received a resolved global";
   SDeclScope _ _ -> panic "Figure12 signature oracle received a declaration scope";
   SWantedRefs _ _ -> panic "Figure12 signature oracle received resolved evidence";

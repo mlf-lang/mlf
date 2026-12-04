@@ -12,6 +12,13 @@ module Bootstrap.Types where {
 
   -- Resolver, Core and native layout use this domain for top-level value slots.
   data Declaration = Declaration;
+  -- Local slots are owned by one resolved expression (a declaration RHS,
+  -- instance method, or entry expression). Spellings survive for diagnostics.
+  data LocalBinder = LocalBinder;
+  data Binder = Binder (V.Index LocalBinder) String;
+  binderSpelling (Binder _ text) = text;
+  indexSlot :: forall d. Int -> V.Index d;
+  indexSlot = V.fromInt;
   data Maybe a = Nothing | Just a;
   data Either e a = Left e | Right a;
   data Map k v = MapEmpty | MapNode Int k v (Map k v) (Map k v);
@@ -186,15 +193,34 @@ module Bootstrap.Types where {
   data SAnnotation = SAnnotation ([] String) SType;
   data RecursiveMode = InferRecursive | CheckRecursive SAnnotation;
   data SourceSpan = SourceSpan String String String Int Int Int Int;
-  data TermRef = LexicalRef String | DeclRef (V.Index Declaration) String;
+  data TermRef = LexicalRef String | LocalRef Binder | DeclRef (V.Index Declaration) String;
   -- The owner identifies an immutable defining scope within one resolved file
   -- graph. Persistent observations use the ordered declaration references.
-  data CandidateEnvironment = CandidateEnvironment Int ([] ((,) EvidenceRole TermRef));
+  data DefiningScope = DefiningScope;
+  data InstancePosition = InstancePosition;
+  data ScopeOwner = ModuleScope (V.Index DefiningScope) | InstanceScope (V.Index InstancePosition) | GlobalScope;
+  data ScopeOwnerTable a = ScopeOwnerTable (IntMap a) (IntMap a) (Maybe a);
+  emptyScopeOwnerTable :: forall a. ScopeOwnerTable a;
+  emptyScopeOwnerTable = ScopeOwnerTable (IntMap IntMapNil) (IntMap IntMapNil) Nothing;
+  sameScopeOwner :: ScopeOwner -> ScopeOwner -> Bool;
+  sameScopeOwner a b = case (,) a b of {
+    (,) (ModuleScope i) (ModuleScope j) -> eqInt (V.toInt i) (V.toInt j);
+    (,) (InstanceScope i) (InstanceScope j) -> eqInt (V.toInt i) (V.toInt j);
+    (,) GlobalScope GlobalScope -> True;
+    _ -> False
+  };
+  -- Retained for compatibility tests; memo tables use injective ScopeOwnerTable.
+  scopeOwnerKey :: ScopeOwner -> Int;
+  scopeOwnerKey owner = case owner of {
+    ModuleScope i -> V.toInt i; InstanceScope i -> 0 - 2 - V.toInt i; GlobalScope -> 0 - 1
+  };
+  data CandidateEnvironment = CandidateEnvironment ScopeOwner ([] ((,) EvidenceRole TermRef));
   wantedScopeRefs givens environment = case givens of {
     [] -> case environment of { CandidateEnvironment _ candidates -> candidates };
     (:) given rest -> (:) ((,) GivenEvidence (LexicalRef given)) (wantedScopeRefs rest environment)
   };
   data SExpr =
+    SLocalLambda Binder (Maybe SAnnotation) SExpr | SLocalLet Binder SExpr SExpr | SLocalUse Binder |
     SGlobal (V.Index Declaration) String |
     SDeclScope ([] (V.Index Declaration)) SExpr |
     SWantedRefs String ([] ((,) EvidenceRole TermRef)) |
@@ -219,6 +245,7 @@ module Bootstrap.Types where {
     SDo ([] SStatement) SExpr |
     SEquations ([] ((,) ([] SPattern) SExpr)) |
     SLetRec ([] ((,,) String RecursiveMode SExpr)) SExpr |
+    SLocalRec ([] ((,,) Binder RecursiveMode SExpr)) SExpr |
     SWanted String ([] ((,) EvidenceRole String)) |
     SChecked SType SExpr |
     SSourceDefinition SExpr |
@@ -227,15 +254,16 @@ module Bootstrap.Types where {
   data SourceString = ScalarString String | CharString ([] Int);
   data SPattern =
     SConstructorPattern String ([] (Maybe String)) |
-    SDefaultPattern (Maybe String) |
+    SLocalConstructorPattern String ([] (Maybe Binder)) |
+    SDefaultPattern (Maybe String) | SLocalVariablePattern Binder |
     SNestedPattern String ([] SPattern) |
-    SAnnotatedPattern String SAnnotation |
+    SAnnotatedPattern String SAnnotation | SLocalAnnotatedPattern Binder SAnnotation |
     SIntPattern Int |
     SStringPattern String |
     SOverloadedStringPattern SourceString String String |
     SIndexedStringPattern SourceString TermRef TermRef |
     SBoolPattern Bool |
-    SAsPattern String SPattern |
+    SAsPattern String SPattern | SLocalAsPattern Binder SPattern |
     SLazyPattern SPattern;
   data SAlternative = SAlternative SPattern SExpr;
   data SStatement =
@@ -385,6 +413,7 @@ module Bootstrap.Types where {
     CWantedRefs String ([] ((,) EvidenceRole TermRef)) |
     CWantedScope String CandidateEnvironment |
     CGivenScope ([] String) Core |
+    CLocalLambda Binder Core | CLocalLet Binder Core Core | CLocalUse Binder |
     CVar String |
     CLam String Core |
     CBindDictionaries ([] String) Core |
@@ -400,7 +429,7 @@ module Bootstrap.Types where {
     CPrimitive Primitive |
     CConstructor String |
     CCase Core ([] ((,) SPattern Core)) |
-    CRec ([] ((,,) String RecursiveMode Core)) Core |
+    CRec ([] ((,,) TermRef RecursiveMode Core)) Core |
     CWanted String ([] ((,) EvidenceRole String)) |
     CChecked SType SExpr;
   data Binding = Mono XName Int | Poly XName Int | DeclaredPoly XName Int XType |

@@ -25,7 +25,7 @@ module Bootstrap.Dependency where {
   valueRefs (Observation values _ _ _) = values;
   valueNames observation = map termRefName (valueRefs observation);
   expressionNamedReads expression = mapMaybe (\ref -> case ref of {
-    LexicalRef n -> Just n; DeclRef _ _ -> Nothing
+    LexicalRef n -> Just n; _ -> Nothing
   }) (valueOccurrences True False expression);
   typeNames (Observation _ types _ _) = types;
   constructorNames (Observation _ _ constructors _) = constructors;
@@ -44,20 +44,17 @@ module Bootstrap.Dependency where {
   normalize (Observation a b c d) =
     Observation (S.toList (S.fromList compareRead a)) (canonical b) (canonical c) (canonical d);
   compareRead a b = case compareString (termRefName a) (termRefName b) of {
-    0 -> case (,) a b of {
-      (,) (LexicalRef _) (LexicalRef _) -> 0; (,) (LexicalRef _) _ -> 0 - 1;
-      (,) _ (LexicalRef _) -> 1; (,) (DeclRef i _) (DeclRef j _) -> compareInt (V.toInt i) (V.toInt j)
-    };
+    0 -> compareTermRef a b;
     order -> order
   };
   without values bound = filter (\n -> not (S.member compareString n bound)) values;
   bindObservation bound (Observation values types constructors classes) =
     Observation (filter (\ref -> case ref of {
-      LexicalRef n -> not (S.member compareString n bound); DeclRef _ _ -> True
+      LexicalRef n -> not (S.member compareString n bound); _ -> True
     }) values) types constructors classes;
   bindDeclObservation slots (Observation values types constructors classes) =
     let { bound = IS.fromList (map V.toInt slots) } in Observation (filter (\ref -> case ref of {
-      LexicalRef _ -> True; DeclRef i _ -> not (IS.member (V.toInt i) bound)
+      DeclRef i _ -> not (IS.member (V.toInt i) bound); _ -> True
     }) values) types constructors classes;
   observeType :: SType -> Observation;
   observeType ty =
@@ -89,15 +86,18 @@ module Bootstrap.Dependency where {
   observePattern :: SPattern -> Observation;
   observePattern pattern =
     case pattern of {
+      SLocalAsPattern _ inner -> observePattern inner;
       SAsPattern _ inner -> observePattern inner;
       SLazyPattern inner -> observePattern inner;
       SOverloadedStringPattern _ equality conversion ->
         Observation [LexicalRef (lexicalValueName equality),LexicalRef (lexicalValueName conversion)] [] [] [];
       SIndexedStringPattern _ equality conversion -> Observation [equality,conversion] [] [] [];
+      SLocalConstructorPattern n _ -> Observation [] [] ((:) n []) [];
       SConstructorPattern n _ -> Observation [] [] ((:) n []) [];
       SNestedPattern n ps ->
         merge (Observation [] [] ((:) n []) []) (mergeMany (map observePattern ps));
       SAnnotatedPattern _ a -> observeAnnotation a;
+      SLocalAnnotatedPattern _ a -> observeAnnotation a;
       _ -> emptyObservation
     };
   observeExpression :: SExpr -> Observation;
@@ -127,6 +127,8 @@ module Bootstrap.Dependency where {
       SGivenScope locals inner -> collect locals inner rest;
       SApp f a -> visit f (visit a rest);
       SApplyDictionaries f names -> visit (referenceExpr f) (foldr (\n -> visit (SVar n)) rest names);
+      SLocalLambda _ _ inner -> visit inner rest; SLocalLet _ rhs body -> visit rhs (visit body rest); SLocalUse _ -> rest;
+      SLocalRec defs inner -> foldr (\((,,) _ _ rhs) -> visit rhs) (visit inner rest) defs;
       SGlobal i n -> prepend (DeclRef i n) rest;
       SVar n -> prepend (LexicalRef (lexicalValueName n)) rest;
       SConstructor _ -> rest; SPrimitive _ -> rest; SIntLit _ -> rest; SBoolLit _ -> rest;
@@ -148,28 +150,41 @@ module Bootstrap.Dependency where {
   -- each identity. A scope seen to the right covers every visible candidate
   -- except those hidden at *every* later occurrence. Keep the intersection
   -- of those masks so differently shadowed sites still contribute their reads.
+  lookupScopeOwner :: forall a. ScopeOwner -> ScopeOwnerTable a -> Maybe a;
+  lookupScopeOwner owner (ScopeOwnerTable modules instances global) = case owner of {
+    ModuleScope i -> IM.lookup (V.toInt i) modules;
+    InstanceScope i -> IM.lookup (V.toInt i) instances;
+    GlobalScope -> global
+  };
+  insertScopeOwner :: forall a. ScopeOwner -> a -> ScopeOwnerTable a -> ScopeOwnerTable a;
+  insertScopeOwner owner value (ScopeOwnerTable modules instances global) = case owner of {
+    ModuleScope i -> ScopeOwnerTable (IM.insert (V.toInt i) value modules) instances global;
+    InstanceScope i -> ScopeOwnerTable modules (IM.insert (V.toInt i) value instances) global;
+    GlobalScope -> ScopeOwnerTable modules instances (Just value)
+  };
   fileLastValueOccurrences = fileLastOccurrencesWith True;
   fileLastDeclarationOccurrences = fileLastOccurrencesWith False False;
   fileLastOccurrencesWith lexical inventory expression = let {
     one ref ((,) scopes refs) = (,) scopes ((:) ref refs);
-    group visible names ids (CandidateEnvironment key entries) ((,) scopes refs) = let {
+    group visible names ids (CandidateEnvironment owner entries) ((,) scopes refs) = let {
       include next = (,) next (foldr (\((,) _ ref) tail ->
         if visible ref then (:) ref tail else tail) refs entries);
       -- Only a masked candidate can become a new read at an earlier site.
       -- Capturing every enclosing binder here compares long, irrelevant
       -- lexical scopes at each wanted under a chain of do continuations.
       maskedCandidate masks@((,) hidden masked) ((,) _ ref) = case ref of {
+        LocalRef _ -> masks;
         LexicalRef n -> if lexical && S.member compareString n names
           then let { next = S.insert compareString n hidden } in seq next ((,) next masked) else masks;
         DeclRef i _ -> if IS.member (V.toInt i) ids
           then let { next = IS.insert (V.toInt i) masked } in seq next ((,) hidden next) else masks
       }
-    } in case IM.lookup key scopes of {
-      Nothing -> include (IM.insert key (foldlStrict maskedCandidate ((,) S.empty IS.empty) entries) scopes);
+    } in case lookupScopeOwner owner scopes of {
+      Nothing -> include (insertScopeOwner owner (foldlStrict maskedCandidate ((,) S.empty IS.empty) entries) scopes);
       Just ((,) hidden masked) ->
         if IS.isSubsetOf masked ids && S.isSubsetOf compareString hidden names
         then (,) scopes refs
-        else include (IM.insert key ((,) (S.intersection compareString hidden names)
+        else include (insertScopeOwner owner ((,) (S.intersection compareString hidden names)
           (IS.intersection ids masked)) scopes)
     };
     -- Each callback needs its successor's pair before producing a pair of its own.
@@ -179,10 +194,11 @@ module Bootstrap.Dependency where {
     saveGroup visible names ids environment@(CandidateEnvironment _ _) rest =
       (:) (group visible names ids environment) rest;
     reads = fileOccurrencesUsing lexical inventory saveRead saveGroup [] expression
-  } in snd (foldlStrict (\state action -> action state) ((,) IM.empty []) (reverse reads));
+  } in snd (foldlStrict (\state action -> action state) ((,) emptyScopeOwnerTable []) (reverse reads));
   fileOccurrencesUsing lexical inventory one groupReads empty expression = let {
     walk givens names ids term rest = let {
       visible ref = case ref of {
+        LocalRef _ -> False;
         LexicalRef n -> lexical && not (S.member compareString n names);
         DeclRef i _ -> not (IS.member (V.toInt i) ids)
       };
@@ -197,7 +213,7 @@ module Bootstrap.Dependency where {
         else visit;
       patternReads pattern tail = foldr emit tail (valueRefs (observePattern pattern));
       row patterns body tail = foldr patternReads
-        (bind (concatMap Desugar.patternVariables patterns) body tail) patterns;
+        (bind (concatMap Desugar.lexicalPatternVariables patterns) body tail) patterns;
       recursive traverse defs body = traverse body (foldr (\((,,) _ _ rhs) -> traverse rhs) rest defs);
       defNames defs = map (\((,,) name _ _) -> name) defs;
       scoped owners group = let {
@@ -214,6 +230,7 @@ module Bootstrap.Dependency where {
       SApp f a -> visit f (visit a rest);
       SApplyDictionaries f arguments -> visit (referenceExpr f) (dictionaryReads arguments rest);
       SVar n -> if lexical then emit (LexicalRef (lexicalValueName n)) rest else rest;
+      SLocalLambda _ _ inner -> visit inner rest; SLocalLet _ rhs body -> visit rhs (visit body rest); SLocalUse _ -> rest;
       SGlobal i n -> emit (DeclRef i n) rest;
       SSourceDefinition body -> visit body rest;
       SCallSite _ _ body -> visit body rest;
@@ -224,6 +241,7 @@ module Bootstrap.Dependency where {
       SBindDictionaries names body -> bind names body rest;
       SLet n rhs body -> visit rhs (bind [n] body rest);
       SDeclScope owners group -> scoped owners group;
+      SLocalRec defs body -> foldr (\((,,) _ _ rhs) -> visit rhs) (visit body rest) defs;
       SLetRec defs body -> recursive (bind (defNames defs)) defs body;
       SCase test branches -> visit test (foldr (\(SAlternative p body) -> row [p] body) rest branches);
       SEquations rows -> foldr (\((,) ps body) -> row ps body) rest rows;
@@ -250,6 +268,8 @@ module Bootstrap.Dependency where {
     SCallSite _ _ body -> visit body rest;
     SApp f a -> visit f (visit a rest);
     SApplyDictionaries f names -> visit (referenceExpr f) (foldr (\n -> visit (SVar n)) rest names);
+    SLocalLambda _ a body -> merge (observeOptional a) (visit body rest);
+    SLocalLet _ rhs body -> visit rhs (visit body rest); SLocalUse _ -> rest;
     SGlobal i n -> case rest of { Observation vs ts cs ks -> Observation ((:) (DeclRef i n) vs) ts cs ks };
     SVar n -> case rest of { Observation vs ts cs ks -> Observation ((:) (LexicalRef (lexicalValueName n)) vs) ts cs ks };
     SConstructor n -> case rest of { Observation vs ts cs ks -> Observation vs ts ((:) n cs) ks };
@@ -263,7 +283,7 @@ module Bootstrap.Dependency where {
       SGivenScope locals body -> observeBeforeIn locals includeCandidates inventory body emptyObservation;
       SSharedBind pattern action body binding failure ->
         merge (observePattern pattern)
-          (merge (bindObservation (S.fromList compareString (Desugar.patternVariables pattern)) (child body))
+          (merge (bindObservation (S.fromList compareString (Desugar.lexicalPatternVariables pattern)) (child body))
             (mergeMany (map child ((:) action ((:) binding ((:) failure []))))));
       SDeclScope ids group -> let {
         bound result = if inventory then result else bindDeclObservation ids result;
@@ -289,7 +309,7 @@ module Bootstrap.Dependency where {
              (map
                 (\(SAlternative p b) ->
                    merge (observePattern p)
-                     (bindObservation (S.fromList compareString (Desugar.patternVariables p))
+                     (bindObservation (S.fromList compareString (Desugar.lexicalPatternVariables p))
                         (child b)))
                 branches));
       SEquations rows ->
@@ -298,10 +318,11 @@ module Bootstrap.Dependency where {
              (\((,) ps b) ->
                 merge (mergeMany (map observePattern ps))
                   (bindObservation
-                     (S.fromList compareString (concatMap Desugar.patternVariables ps))
+                     (S.fromList compareString (concatMap Desugar.lexicalPatternVariables ps))
                      (child b)))
              rows);
       SDo _ _ -> child (Desugar.desugarDo expression);
+      SLocalRec defs body -> merge (child body) (mergeMany (map (\((,,) _ mode rhs) -> merge (observeRecursiveMode mode) (child rhs)) defs));
       SLetRec declarations body ->
         bindObservation (S.fromList compareString (map (\((,,) n _ _) -> n) declarations))
           (merge (child body)
@@ -321,7 +342,7 @@ module Bootstrap.Dependency where {
   expressionGlobalIds :: SExpr -> [] (V.Index Declaration);
   expressionGlobalIds = occurrenceGlobalIds (valueOccurrences True False);
   occurrenceGlobalIds occurrences expression = mapMaybe (\ref -> case ref of {
-    LexicalRef _ -> Nothing; DeclRef i _ -> Just i
+    DeclRef i _ -> Just i; _ -> Nothing
   }) (occurrences expression);
   observeDeclaration ((,,) _ annotation body) =
     normalize (merge (observeOptional annotation) (observeExpression body));
@@ -480,6 +501,50 @@ module Bootstrap.Dependency where {
   declarationGraph = nameGraph;
   moduleGraph :: [] ((,) String ([] String)) -> NamedGraph ModuleVertex ((,) String ([] String));
   moduleGraph = nameGraph;
+  recursiveLocalReads expression = let {
+    extend bound (Binder i _) = IS.insert (V.toInt i) bound;
+    branch bound (SAlternative p rhs) rest = walk (foldlStrict extend bound (Desugar.equationBinders p)) rhs rest;
+    walk bound term rest = let { visit = walk bound } in case term of {
+      SLocalUse b@(Binder i _) -> if IS.member (V.toInt i) bound then rest else (:) (LocalRef b) rest;
+      SLocalLambda binder _ body -> walk (extend bound binder) body rest;
+      SLocalLet binder rhs body -> visit rhs (walk (extend bound binder) body rest);
+      SLocalRec defs body -> let {
+        scope = foldlStrict (\known ((,,) b _ _) -> extend known b) bound defs
+      } in foldr (\((,,) _ _ rhs) -> walk scope rhs) (walk scope body rest) defs;
+      -- Pattern compilation can introduce named bindings around indexed calls.
+      -- A named binder cannot shadow a local slot.
+      SLam _ _ body -> visit body rest;
+      SLet _ rhs body -> visit rhs (visit body rest);
+      SLetRec defs body -> foldr (\((,,) _ _ rhs) -> visit rhs) (visit body rest) defs;
+      SApp f x -> visit f (visit x rest);
+      SCallSite _ _ body -> visit body rest;
+      SSourceDefinition body -> visit body rest;
+      SAnn body _ -> visit body rest;
+      SSignature body _ -> visit body rest;
+      SCase value arms -> visit value (foldr (branch bound) rest arms);
+      SSharedBind p action body method failure ->
+        visit action (branch bound (SAlternative p body) (visit method (visit failure rest)));
+      _ -> rest
+    }
+  } in walk IS.empty expression [];
+  -- Keep the established traversal order for declaration and named inputs.
+  -- Recursive local members use their resolved slot for both ranks and edges.
+  recursiveMemberGroups :: forall a b. (a -> [] TermRef) -> [] ((,,) TermRef b a) -> [] ([] ((,,) TermRef b a));
+  recursiveMemberGroups _ [] = [];
+  recursiveMemberGroups _ [member] = [[member]];
+  recursiveMemberGroups reads definitions = let {
+    ref ((,,) name _ _) = name;
+    order x y = case (,) (ref x) (ref y) of {
+      (,) (LocalRef _) (LocalRef _) -> compareTermRef (ref x) (ref y);
+      _ -> compareString (termRefName (ref x)) (termRefName (ref y))
+    };
+    ordered = sortBy order definitions;
+    nodes = V.fromList ordered;
+    ranks = M.fromList compareTermRef (zip (map ref ordered) (V.indices nodes));
+    row ((,,) _ _ rhs) = V.fromList (map V.fromInt (IS.toAscList (IS.fromList
+      (map V.toInt (mapMaybe (\r -> M.lookup compareTermRef r ranks) (reads rhs))))));
+    groups = componentsById (Rows (V.fromList (map row ordered))) (V.indices nodes)
+  } in map (\group -> map (V.at nodes) (sortBy (\i j -> compareInt (V.toInt i) (V.toInt j)) group)) groups;
   components :: [] ((,) String ([] String)) -> [] ([] String);
   components entries = case entries of {
     [] -> [];
@@ -541,8 +606,6 @@ module Bootstrap.Dependency where {
   -- Visibility belongs to the defining declaration. Only active definitions
   -- enter the adapter used by the named surface/class lowering boundary.
   data ClassContext = ClassContext GeneratedTable Bool (V.Index Declaration -> Maybe ((,) ([] String) Bool));
-  data DefiningScope = DefiningScope;
-  data InstancePosition = InstancePosition;
   data ScopeRows a = ScopeRows (V.IndexVec Declaration (Maybe (V.Index DefiningScope)))
     (V.IndexVec InstancePosition (V.Index DefiningScope))
     (V.IndexVec DefiningScope ((,) (Maybe (V.Index Declaration)) a));
@@ -581,8 +644,8 @@ module Bootstrap.Dependency where {
   mapScopes f = mapScopesWithId (\_ value -> f value);
   mapScopesWithId :: forall a b. (Maybe (V.Index Declaration) -> a -> b) -> ValueScopes a -> ValueScopes b;
   mapScopesWithId f = mapScopeRows (\_ owner -> f owner);
-  mapDefiningScopes :: forall a b. (Maybe Int -> a -> b) -> ValueScopes a -> ValueScopes b;
-  mapDefiningScopes f = mapScopeRows (\group _ -> f (mapOptional V.toInt group));
+  mapDefiningScopes :: forall a b. (Maybe (V.Index DefiningScope) -> a -> b) -> ValueScopes a -> ValueScopes b;
+  mapDefiningScopes f = mapScopeRows (\group _ -> f group);
   mapScopeRows f scopes = case scopes of {
     NamedScopes named -> NamedScopes (M.map (f Nothing Nothing) named);
     IndexedScopes top tableId symbols names (ScopeRows owners instances values) -> let {
@@ -636,6 +699,7 @@ module Bootstrap.Dependency where {
       NamedScopes _ -> bindingScope scopes name copied fallback;
       IndexedScopes _ _ _ _ _ -> fromMaybe fallback (lookupSourceScope scopes i)
     };
+    LocalRef _ -> fallback;
     LexicalRef name -> bindingScope scopes name copied fallback
   };
   data Bound = Bound (V.Index Declaration) (Maybe SAnnotation) (R.Expr Declaration);
@@ -644,9 +708,6 @@ module Bootstrap.Dependency where {
     (,,) (name i) annotation (R.namedExpr name rhs);
   data BoundValues = BoundValues Symbols ([] Bound);
   boundValues (BoundValues symbols rows) = map (boundValue symbols) rows;
-  boundTable (BoundValues symbols bindings) = runST
-    (stBind (V.filled (V.count (symbolNodes symbols)) Nothing) (\slots ->
-      stBind (ST.map_ (\b -> V.set slots (boundId b) (Just b)) bindings) (\_ -> V.freeze slots)));
   appendBoundWithId (BoundValues old rows) name rhs =
     case appendSymbols old [name] of {
       (,) table [i] -> (,) i (BoundValues table (append rows [Bound i Nothing rhs]));
@@ -722,7 +783,8 @@ module Bootstrap.Dependency where {
   resolvedGroups bindings generated methods scopes = resolvedGroupsInScopes bindings generated methods (NamedScopes scopes);
   -- Source and support graphs use different active declarations and selector
   -- targets. They can share the first occurrence of every checked source ID.
-  data SourceEdges = SourceEdges BoundValues ([] ((,) (V.Index Declaration) (Maybe ([] (V.Index Declaration)))));
+  data DeclarationGraph = DeclarationGraph Symbols ([] (V.Index Declaration)) (Rows Declaration);
+  data SourceEdges = SourceEdges BoundValues ([] ((,) (V.Index Declaration) (Maybe ([] (V.Index Declaration))))) DeclarationGraph;
   checkedSourceEdges bindings@(BoundValues base bound) =
     let { valid i = V.toInt i >= 0 && V.toInt i < V.count (symbolNodes base);
           checked seen kept refs = case refs of {
@@ -732,10 +794,28 @@ module Bootstrap.Dependency where {
               else checked (IS.insert key seen) ((:) i kept) rest
           };
           sourceIds (Bound i _ rhs) =
-            (,) i (if valid i then checked IS.empty [] (R.references rhs) else Nothing)
-    } in SourceEdges bindings (map sourceIds bound);
+            (,) i (if valid i then checked IS.empty [] (R.references rhs) else Nothing);
+          references = map sourceIds bound;
+          active = IS.fromList (map (compose V.toInt boundId) bound);
+          order = activeOrder base active;
+          present ((,) i ids) = mapOptional ((,) i) ids
+    } in SourceEdges bindings references (indexedDeclarationGraph base order (mapMaybe present references));
+  -- Imported selectors and candidate dictionaries often occur in every
+  -- scope. Only a change to an active local edge can alter the source SCCs.
+  preservesSourceEdges (SourceEdges (BoundValues _ members) references _) generation targets = let {
+    active = IS.fromList (map (compose V.toInt boundId) members);
+    local i = IS.member (V.toInt i) active;
+    unchanged i = case selectorId generation i of {
+      Nothing -> True;
+      Just j -> V.toInt i == V.toInt j || (not (local i) && not (local j))
+    };
+    sameRow ((,) i ids) = case ids of {
+      Nothing -> False;
+      Just direct -> all unchanged direct && not (any local (targets i))
+    }
+  } in null (generatedSlots generation) && all sameRow references;
   resolvedGroupsInScopes bindings = resolvedGroupsFromScopes (checkedSourceEdges bindings);
-  resolvedGroupsFromScopes edges@(SourceEdges (BoundValues base bound) _) generated methods scopes =
+  resolvedGroupsFromScopes edges@(SourceEdges (BoundValues base bound) _ _) generated methods scopes =
     let { generation = generatedTable base (map boundId bound) (map fst generated) [] methods;
           targets i = mapMaybe (generatedNameId generation) (fromMaybe []
             (case scopes of {
@@ -744,35 +824,102 @@ module Bootstrap.Dependency where {
             }))
     } in resolvedGroupsFrom edges generation generated targets;
   resolvedGroupsWith bindings = resolvedGroupsFrom (checkedSourceEdges bindings);
-  resolvedGroupsFrom (SourceEdges (BoundValues _ bound) references) generation generated targets = do {
+  resolvedGroupsFrom edges generation generated targets =
+    mapEither fst (resolvedGroupsReading (\_ -> (,) IS.empty []) edges generation (map (compose (map LexicalRef) snd) generated) targets);
+  -- Generated bodies can contain a mixture of resolved references, compiler
+  -- names and local binders. Only genuinely named free uses enter the name
+  -- index. A resolved import may print exactly like an active local member.
+  resolvedSupportGroups edges generation supports targets =
+    mapEither fst (resolvedSupportDependencies edges generation supports targets);
+  resolvedSupportDependencies edges generation supports =
+    resolvedSupportDependenciesWith (\_ -> (,) IS.empty []) edges generation supports;
+  resolvedSupportDependenciesWith methodEdges edges generation supports =
+    resolvedGroupsReading methodEdges edges generation (map (\((,,) _ _ body) -> valueOccurrences True False body) supports);
+  resolvedGroupsReading methodEdges (SourceEdges (BoundValues _ bound) references sourceGraph) generation generated targets = do {
     let { symbols = generatedSymbols generation; nodes = symbolNodes symbols;
           generatedIds = generatedSlots generation;
           present = append (map boundId bound) generatedIds;
           active = IS.fromList (map V.toInt present);
-          presentId i = IS.member (V.toInt i) active;
           duplicate = if null generated then "duplicate value declaration" else "duplicate source/support binding";
-          orderedIds = case symbols of { Symbols _ indices _ _ -> filter presentId indices }
+          orderedIds = activeOrder symbols active
     };
     ensure (all (compose isJust snd) references) "declaration slot out of bounds";
     ensure (IS.size active == length present && uniqueSlots nodes orderedIds) duplicate;
-    let { order = V.fromList orderedIds;
-          direct = runST (stBind (V.filled (V.count nodes) Nothing) (\slots ->
-            stBind (ST.map_ (\r -> V.set slots (V.at order r) (Just r)) (V.indices order)) (\_ -> V.freeze slots)));
-          rank i = V.at direct i;
-          sourceRank i = rank (fromMaybe i (selectorId generation i));
-          edgeRow targets = V.fromList (map (\r -> V.at order (V.fromInt r))
-            (IS.toAscList (IS.fromList (map V.toInt targets))));
-          sourceRow ((,) i ids) = (,) i (edgeRow (append (mapMaybe sourceRank (fromMaybe [] ids))
-            (mapMaybe rank (targets i))));
-          generatedRow i entry = (,) i (edgeRow (mapMaybe rank (mapMaybe (generatedNameId generation) (snd entry))));
-          rows = runST (stBind (V.filled (V.count nodes) (V.fromList [])) (\slots ->
-            stBind (ST.map_ (\((,) i row) -> V.set slots i row)
-              (append (map sourceRow references) (zipWith generatedRow generatedIds generated))) (\_ ->
-                stBind (V.freeze slots) (\table -> stReturn (Rows table)))));
-          member i = (,) i (any (\j -> V.toInt i == V.toInt j) (neighbors rows i));
-          ordered group = map member (sortBy (\i j -> compareString (V.at nodes i) (V.at nodes j)) group)
+    let { supportTarget ref = case ref of {
+              LocalRef _ -> Right Nothing;
+      LexicalRef name -> Right (generatedNameId generation name);
+      DeclRef i _ -> if V.toInt i < 0 || V.toInt i >= V.count nodes then Left "declaration slot out of bounds"
+        else Right (Just (fromMaybe i (selectorId generation i)))
+    } };
+    let { methods = map methodEdges generatedIds;
+          resolve refs = mapEither (mapMaybe id) (traverseEither supportTarget refs)
     };
-    Right ((,) symbols (map ordered (componentsById rows (V.toList order))))
+    supportTargets <- traverseEither resolve generated;
+    potential <- traverseEither (compose resolve snd) methods;
+    let { supportRows = zip generatedIds (zipWith append supportTargets potential);
+          graph = extendDeclarationGraph sourceGraph symbols orderedIds generation references targets supportRows
+    };
+    Right ((,) ((,) symbols (declarationComponents graph orderedIds))
+      (IS.unions (zipWith (\refs method -> IS.difference (IS.fromList (map V.toInt refs)) (fst method)) supportTargets methods)))
+  };
+  -- Keep the source traversal used by surface checking. Extend its ordered
+  -- rows only when class preparation makes additional declarations reachable.
+  extendDeclarationGraph (DeclarationGraph _ sourceOrder (Rows sourceRows)) symbols orderedIds generation references targets supports = let {
+    nodes = symbolNodes symbols;
+    active = IS.fromList (map V.toInt sourceOrder);
+    local i = IS.member (V.toInt i) active;
+    select i = fromMaybe i (selectorId generation i);
+    redirects i = local i && V.toInt i /= V.toInt (select i);
+    ordered ids = case ids of {
+      (:) i rest@((:) j _) -> compareSlots nodes i j < 0 && ordered rest;
+      _ -> True
+    };
+    compatible = ordered sourceOrder;
+    unionSlots xs ys = case (,) xs ys of {
+      (,) [] _ -> ys;
+      (,) _ [] -> xs;
+      (,) ((:) x more) ((:) y others) -> let { order = compareSlots nodes x y } in
+        if order < 0 then (:) x (unionSlots more ys)
+        else if order > 0 then (:) y (unionSlots xs others)
+        else (:) x (unionSlots more others)
+    };
+    rows edgeRow = let {
+      extend ((,) i checked) = let {
+        direct = fromMaybe [] checked;
+        added refs = edgeRow (append (map select refs) (targets i));
+        original = V.at sourceRows i;
+        extra = added (filter (\j -> not (local j)) direct)
+      } in (,) i (if not compatible || any redirects direct then added direct
+        else if V.count extra == 0 then original
+        else if V.count original == 0 then extra
+        else V.fromList (unionSlots (V.toList original) (V.toList extra)));
+      support ((,) i refs) = (,) i (edgeRow refs)
+    } in append (map extend references) (map support supports)
+  } in declarationGraphWithRows symbols orderedIds rows;
+  activeOrder (Symbols _ indices _ _) active = filter (\i -> IS.member (V.toInt i) active) indices;
+  -- Preserve the lexical order of active neighbours even when generated
+  -- declarations sort between source declarations.
+  indexedDeclarationGraph symbols orderedIds entries = declarationGraphWithRows symbols orderedIds
+    (\edgeRow -> map (\((,) i ids) -> (,) i (edgeRow ids)) entries);
+  declarationGraphWithRows symbols orderedIds makeRows = let {
+    nodes = symbolNodes symbols; order = V.fromList orderedIds;
+    direct = runST (stBind (V.filled (V.count nodes) Nothing) (\slots ->
+      stBind (ST.map_ (\r -> V.set slots (V.at order r) (Just r)) (V.indices order)) (\_ -> V.freeze slots)));
+    edgeRow ids = V.fromList (map (\r -> V.at order (V.fromInt r)) (IS.toAscList
+      (IS.fromList (map V.toInt (mapMaybe (V.at direct) ids)))));
+    rows = runST (stBind (V.filled (V.count nodes) (V.fromList [])) (\slots ->
+      stBind (ST.map_ (\((,) i row) -> V.set slots i row) (makeRows edgeRow)) (\_ -> V.freeze slots)))
+  } in DeclarationGraph symbols orderedIds (Rows rows);
+  declarationComponents _ [] = [];
+  declarationComponents (DeclarationGraph symbols _ rows) roots = let {
+    member i = (,) i (any (\j -> V.toInt i == V.toInt j) (neighbors rows i));
+    ordered group = map member (sortBy (compareSlots (symbolNodes symbols)) group)
+  } in map ordered (componentsById rows roots);
+  sourceComponents :: SourceEdges -> Either String ([] ([] ((,) (V.Index Declaration) Bool)));
+  sourceComponents (SourceEdges (BoundValues base bindings) references graph@(DeclarationGraph _ order _)) = do {
+    ensure (all (compose isJust snd) references) "declaration slot out of bounds";
+    ensure (length order == length bindings && uniqueSlots (symbolNodes base) order) "duplicate value declaration";
+    Right (declarationComponents graph order)
   };
   groupSpellings ((,) symbols groups) = map (map (compose (V.at (symbolNodes symbols)) fst)) groups;
   declarationGroups :: [] ((,,) String (Maybe SAnnotation) SExpr) ->

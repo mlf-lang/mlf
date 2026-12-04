@@ -188,6 +188,16 @@ builtin 身份覆盖实际有序声明内容；只有确认与固定字典完全
 SCC 身份包含排序后的完整成员身份集合；实际成员处理顺序另外作为输入记录。
 组拆分或合并产生新身份，不能靠首个成员名沿用旧组。
 
+在模块解析阶段，编译器区分五个身份域：声明槽（`DeclId`）、词法局部 term 槽（`BinderId`）、显式类型变量（当前仍按字符串键控，独立 `TyBinderId` 留在开启中的 `#42`）、定义点候选作用域（`DefiningScope` / `SDeclScope`）以及独立的求解器 `NodeId`（`Fresh` 是生成无冲突命名绑定的分配机制，而非独立语义身份域）。
+每个声明右侧、实例方法体和模块入口表达式各自拥有独立的 `BinderId` 局部 term 绑定槽。`Resolved.Local` 保存所指绑定的 `Index LocalBinder` 和原拼写，普通解析与文件解析使用同一分配规则。
+lambda（`SLocalLambda`）和顺序 let（`SLocalLet`）在进入绑定体时扩展环境，递归 let（`SLocalRec`）在解析任何右侧前分配整组槽；
+case、方程、as-pattern、lazy-pattern、带类型标注模式（`SLocalAnnotatedPattern`）、量化/存在参数标注以及 shared `do` 的 `SSharedBind` 延续均保留局部槽，
+action、bind 方法与失败分支仍在外层作用域解析；重载字符串字面量通过 primitive facade 解析 `fromString`，重载字符串模式携带 `==` 与 `fromString` 的 `TermRef` 穿过矩阵降低，且模式钩子（`SIndexedStringPattern` / `SOverloadedStringPattern`）始终在外层作用域求值、模式绑定仅作用于匹配分支 RHS 或延续，证据选择与求解均发生在推断阶段。
+实例方法复制其引用的 helper 时，方法和各个 helper 的局部槽整体平移到互不重叠的区间，平移同时作用于绑定和引用，并保留 helper 原来的 `DeclId` 与 `DefiningScope`（`SDeclScope`），使 `Classes.methodScopeReads`、`Classes.ordinaryRecursiveSource`、`Classes.managedExpression`、`Classes.eraseCallSites`、`Classes.planQualifiedAt` 与 `Classes.planQualifiedFunction` 在命名、`SLocal*`、`SBindDictionaries` 与值/函数位置 `SGivenScope` 包装下保持一致的定义点候选读取、证据资格屏障与 `$MLF.Stack.callStack` 翻译。
+跨边界命名投影（`Desugar.namedLocalFunction` 供 `CrateQuery.encodeExpression` 与 `CrateGraph` 使用）保留全部非槽命名符号及非空 `SDo` 隐式操作符（`$MLF.Primitive.{>>,>>=,fail}`），在全构造器（含包住局部模式的命名 `SAsPattern`、外层求值的模式钩子、顶层局部 `SDo` 及 `SLocalLet`/`SLocalRec` 子树）上对 `BinderId` 做卫生避让，并在卫生改名时保留受管调用栈的原始帧名；源 AST 的二进制序列化与字面量打印（`ArtifactStructure.toSExpr`/`fromSExpr`、`toSPattern`/`fromSPattern` 与 `BuiltinPreludeLiteral.sourceExpression`）则通过未占用的显式 `VNode` tag（`250..275`）对编译器内部节点（`Binder`、`TermRef`、`ScopeOwner`、`CandidateEnvironment`、`SLocal*`、`SGlobal`、`SDeclScope`、`SGivenScope`、`SWantedScope`、`SWantedRefs`、`SBindDictionaries`、`SApplyDictionaries`、`SLocal*Pattern`、`SIndexedStringPattern`）做 100% 无损结构化往返（解码拒绝负槽号），彻底不依赖任何 `$MLF.Given.*` / `$MLF.Lexical.*` 字符串标记或守卫投影，同时保持 `.mlfci`/`.mlfco`（仅通过 `VNode 173` 保存实例方法名、不携带原始方法源体）与旧 `SExpr`/`SPattern` tag `120..159` 字节完全不变；`SourceEquality.eqSExpr`/`eqSInstanceDecl`/`eqSProgram`/`eqSourceModule` 保持 IEEE 数值浮点比较（`eqDouble`），而 `SourceEquality.eqSExprBits`/`eqPreparedSExprBits`/`eqSInstanceDeclBits`/`eqSProgramBits`/`eqSourceModuleBits` 按精确结构化构造器与 IEEE 位模式（`doubleToBits`，区分 `+0.0`/`-0.0` 且同 payload NaN 自反）比较，与无损 wire 编码逐构造器一致；`Dependency.hs`、`CrateQuery.hs` 与 `Constraint.hs` 的 evidence owner 缓存及直接身份比较统一使用三轨严格单射的 `ScopeOwnerTable` 与 `sameScopeOwner`，避免 `ModuleScope maxBound` 与 `InstanceScope maxBound` 在整数压缩键上的回绕碰撞；
+持久查询键（`CrateQuery.canonicalExpressionIn` / `canonicalPatternIn` / `canonicalRecursiveIn`）将 `(slots, env, depth)` 贯穿全部混合 `SExpr`/`SPattern` 构造器，按 `Constraint.hs` / `ImportedRoot.hs` 严格隔离声明域（`SGlobal` 编码为 `"decl"`、`DeclRef` 在 `SWantedRefs`/`SWantedScope` 共享 `"wanted-refs"` 作用域池中编码为 `"decl:<ordinal>"`、在 `SApplyDictionaries`/`SIndexedStringPattern` 中保持 `DeclRef`、`SDeclScope` 保持声明序数）与词法域（`SVar` 编码为 `"variable"`、`LexicalRef` 编码为 `"local:<k>"`/`"ref:<ordinal>"`/`"global:<name>"`，在 `usesIndexedTerms` 模式下词法初始环境为 `M.empty`），在模式规范化中分离外层作用域（模式钩子）与模式绑定作用域（模式 binder），在进入 `SGivenScope` 时即刻按入口环境解析候选名并仅当子树无条件必达主干已消费全部条目时省略外层校验帧（绝不跨 `SSharedBind` 失败分支、延迟 lambda 或其他嵌套帧消去），通过活跃 `slots` 规范化 `SLocalUse` 与 `LocalRef`（未绑定 `LocalRef` 统一记为 `free-local:<hint>`，不泄漏原始槽号）；`CrateGraph.packedOriginReading` 的 `False` 与 `True` 两种模式在 `SourceOrigin` 下共享同一规范化语义，与稳定定义身份序数、`Scope`/`Binding` 摘要及 `compilerHash` 一起隔离不同局部、声明、模式钩子与证据帧捕获（对应可执行回归见 `DeclQueryControls.hs` `--p0-audit`）。
+仍留在开启中的 Issue `#42` 后续 PR 的架构项：显式类型变量独立 `TyBinderId` 域、移除文件加载前置 `Separate.cleanParsedReserving`、将生成字典形参/`shared-do` 临时量/lazy witness/`deferredEvidenceWorker` 迁为类型化局部身份，以及合并 `Classes.canonicalSourceHeaders` 与 `prepareClassesWithHeaders` 的双重类头验证。
+
 `site` 使用所属定义身份、原始语法中的结构位置和用途角色，避免仅靠行号或推断分配次序定位。
 位置或作用域结构无法稳定对应时保守重算。`Evidence` 再以规范化 goal 区分同一位置的不同请求。
 
@@ -378,11 +388,18 @@ artifact ABI、checker 规则版本和实际 builtin 字典；它与 query 缓�
 改变 checked-artifact 规则时必须更新 `packageFormat`，不能仅靠不同宿主可执行文件 SHA 判定兼容。
 接口关联覆盖完整本地及依赖语义 metadata，排除对象自身校验和和可迁移的物理路径。
 
-新 source API `CrateGraph.compileSourceGroups` 以整个 source 根成功作为提交边界；
-crate CLI 调用不发布的 `compile/result`，由外层控制提交。旧 `CrateQuery` API
-保留用于旧返回类型的兼容调用和独立对照。生产 `build --emit checked` 的 SourcePlan 分支和
-已经完成 lowering 的 fallback 均使用新图和同一发布事务；fallback 不重复 source evidence 收尾，
-保持基线的保守 protection contract。`SSourceDefinition` 触发的真实 fallback 在直接 source 控制中覆盖。
+普通文件生产入口（`CrateSession.compileSpecFile` / `compileSources` / `compileSourceRoot`）统一走
+`Crate.prepareFileCrate` → `CrateSession.PlannedCrate Source.SourcePlan` → `CrateGraph.compileFileQueries` 单管线，不再存在普通 source crate 的整包 lowering 回退。
+两套文本 profile 的 parser 均不产出 `SSourceDefinition`，`Module.hs` 原样交付用户顶层 RHS，仅实例方法闭包向方法体内部附着 `SSourceDefinition`（继承实例经 `Surface.closeSourceInstance`，本地实例经 `Surface.closeIndexedInstance (Surface.helperEdgeScope edges)` 递归吸收可达本地 helper，命名兼容计划经 `Separate.closeInstance`）。因此普通用户顶层定义不会携带顶层 `copied` 标记，被吸收的本地 helper 也不会留出指向实例字典的回边：`DeclQueryControls.hs` 中真实解析的递归实例文件用例在 6 个单成员组上完成冷暖编译、链接并运行得 `35`（仅改 `main` 时重算 1 组），而显式多成员 `f,g,dictionary` 混合 SCC 正对照由同文件的内部 resolved 夹具直接覆盖；在闭包边界前提下若存在未被吸收的源声明与生成字典成环（如跨显式签名、导入方法、未吸收递归 helper 或保守字典边），索引文件计划在单管线内直接处理混合 SCC（保持保守 protection、定义点依赖与推断后 `refineInferredMixed` 组件内细分）。
+`LoweredScript`（`CrateSession.compileExpressionRoot` → `CrateGraph.compileLoweredQueries`）仅用于已降低的脚本/表达式入口，不参与普通 crate 路由。
+
+启用 `MLF_RENAME_AUDIT=1` 时，普通文件 crate 在检查声明组前向标准错误写入
+`{"crate":...,"route":"source","reasons":[]}`；`LoweredScript` 跳过该审计行。
+
+兼容入口的保留范围与退出条件如下（不与普通生产路径混淆）：
+- `Bootstrap.Crate.prepareCrate` / `PreparedCrate` / `compilePrepared*` 生产调用点为 0，仅保留服务三处强契约/历史 oracle 测试：`tools/performance/patricia/controls/files/FileControls.hs`（`patricia-file-controls` 强校验 `MLFCO-2` closed-object 基线与 schema8 Session 对照）、`tools/shared/fixtures/item4/SourceFieldLayouts.hs`（`source-field-layouts` 55 项固定契约含显式回退与 closed fragment 校验）及 `tests/indexvec/DeclQueryControls.hs` 的 `legacyCrate`。彻底退役前须在独立清理 PR 中同步迁移上述两项强制 CI 门禁契约。
+- `Bootstrap.CrateQuery.compileSourceGroups` / `compileParsedSourceGroups` / `compileLoweredFileGroups` / `compileGroups` 与 `Bootstrap.SourceInference.prepareSourcePlan` / `sourcePlanWith` / `indexedPlan` 保留用于独立单测、缓存与对比控件（如 `SourceSCC`、`SourceContextCache`、`P3Controls`、`DeclQueryControls`、`CrateQueries`）。
+- `Bootstrap.CrateSession` 中未导出的旧组执行/发布重复实现（原 `runSourceGroups*` / `compileParsedSourceGroups` / `compileLoweredGroup*`）已移除；其私有求解器辅助入口（`finishCompilation`、`openPreparedSession`、`solvePrepared`、`solveGenerated` 等）仅保留供 `patricia` graph/validation CI 门禁通过 `private_module_view` 检验。
 
 `MLF_QUERY_PROFILE=1` 另写 `.query-profile`，不改变 query 身份或正式产物。
 发布时先将缺失或损坏结果写入同一缓存目录下的 `staging/`，再按最多 64 个路径、
@@ -396,7 +413,7 @@ Windows 文件助手只接受单个源文件和完整目标文件名，因此该
 断电持久性保证或 raw/final 分类型的堆驻留剖析。
 
 CI 的实际 CLI 查询指纹/发布检查使用 `tools/performance/crate-query-graph/verify.py`，
-source/fallback 及同进程 Session 失败重试使用 `source_checks.py`。
+独立 source/pre-lowered 兼容控制及同进程 Session 失败重试使用 `source_checks.py`。
 `source-context-cache` 验证当前 source cache 的复用、失效和恢复。
 旧条目触发重新推断，写入当前格式后再次编译可以命中缓存。查询图验收还验证
 crate 失败后保留已发布代及其产物，并在同一进程内释放锁后重试。

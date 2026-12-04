@@ -24,7 +24,7 @@ module Bootstrap.Classes where {
   data InstanceHead = HVar String | HCon String ([] InstanceHead);
   -- Managed implicit evidence is deliberately not a class or an instance.
   callStackPredicate :: String;
-  callStackPredicate = "MLFHasCallStack";
+  callStackPredicate = stackPredicateName;
   callStackEvidenceType :: SType;
   callStackEvidenceType = SCon "MLFStackEvidence" [];
   callStackScopeKey :: String;
@@ -54,36 +54,14 @@ module Bootstrap.Classes where {
     };
   -- Preserve the existing class-free MLF path unless managed evidence is used.
   managedType :: SType -> Bool;
-  managedType ty = case ty of {
-    SQualified ps body -> any isCallStackPredicate ps || managedType body;
-    SForall _ _ bound body -> managedType bound || managedType body;
-    SArrow a b -> managedType a || managedType b;
-    STypeApp a b -> managedType a || managedType b;
-    SCon _ args -> any managedType args;
-    _ -> False
-  };
+  managedType = isStackType;
+  managedPattern :: SPattern -> Bool;
+  managedPattern = evidencePattern managedType;
   managedExpression :: SExpr -> Bool;
-  managedExpression expression = case expression of {
-    SDeclScope _ body -> managedExpression body;
-    SSourceDefinition body -> managedExpression body;
-    SCallSite _ _ body -> managedExpression body;
-    SVar name -> eqString name "$MLF.Stack.callStack";
-    SLam _ annotation body ->
-      (case annotation of { Nothing -> False; Just (SAnnotation _ ty) -> managedType ty }) || managedExpression body;
-    SApp a b -> managedExpression a || managedExpression b;
-    SLet _ a b -> managedExpression a || managedExpression b;
-    SAnn body (SAnnotation _ ty) -> managedType ty || managedExpression body;
-    SSignature body (SAnnotation _ ty) -> managedType ty || managedExpression body;
-    SCase body branches -> managedExpression body || any (\(SAlternative _ rhs) -> managedExpression rhs) branches;
-    SLetRec definitions body -> managedExpression body ||
-      any (\((,,) _ mode rhs) -> (case mode of {
-        InferRecursive -> False; CheckRecursive (SAnnotation _ ty) -> managedType ty
-      }) || managedExpression rhs) definitions;
-    SChecked ty body -> managedType ty || managedExpression body;
-    SDo _ _ -> managedExpression (Desugar.desugarDo expression);
-    SEquations rows -> any (\((,) _ body) -> managedExpression body) rows;
-    _ -> False
-  };
+  managedExpression = evidenceExpression managedType;
+  managedLambda annotation body = evidenceAnnotation managedType annotation || managedExpression body;
+  needsClassTranslation :: SExpr -> Bool;
+  needsClassTranslation = evidenceExpression qualified;
   -- Locations are observable only through managed evidence. The class-free
   -- path removes them without changing annotations or ordinary MLF inference.
   eraseCallSites :: SExpr -> SExpr;
@@ -91,6 +69,10 @@ module Bootstrap.Classes where {
     SDeclScope ids body -> SDeclScope ids (eraseCallSites body);
     SSourceDefinition body -> eraseCallSites body;
     SCallSite _ _ body -> eraseCallSites body;
+    SBindDictionaries names body -> SBindDictionaries names (eraseCallSites body);
+    SGivenScope names body -> SGivenScope names (eraseCallSites body);
+    SLocalLet binder rhs body -> SLocalLet binder (eraseCallSites rhs) (eraseCallSites body);
+    SLocalLambda binder annotation body -> SLocalLambda binder annotation (eraseCallSites body);
     SLam name annotation body -> SLam name annotation (eraseCallSites body);
     SApp a b -> SApp (eraseCallSites a) (eraseCallSites b);
     SLet name a b -> SLet name (eraseCallSites a) (eraseCallSites b);
@@ -98,6 +80,7 @@ module Bootstrap.Classes where {
     SSignature body annotation -> SSignature (eraseCallSites body) annotation;
     SCase body branches -> SCase (eraseCallSites body)
       (map (\(SAlternative pattern rhs) -> SAlternative pattern (eraseCallSites rhs)) branches);
+    SLocalRec defs body -> SLocalRec (map (\((,,) b mode rhs) -> (,,) b mode (eraseCallSites rhs)) defs) (eraseCallSites body);
     SLetRec definitions body -> SLetRec
       (map (\((,,) name annotation rhs) -> (,,) name annotation (eraseCallSites rhs)) definitions)
       (eraseCallSites body);
@@ -396,7 +379,7 @@ module Bootstrap.Classes where {
            });
       case program of {
         SClassProgram ds [] [] body ->
-          if managedExpression body || managedImports conventions externals
+          if needsClassTranslation body || managedImports conventions externals
           then lowerCoreClassesWithImports conventions (Just ((,) externals instanceNames)) S.empty (Dependency.NamedScopes M.empty) Nothing program
           else let {
             parameters =
@@ -435,22 +418,24 @@ module Bootstrap.Classes where {
     case surface of {
       SProgram _ _ -> Left "expected a class program";
       SClassProgram datatypes classes instances body ->
-        if null classes && null instances && not (managedExpression body) && not (managedImports conventions externals)
-        then let {
-          parameters = map (\((,) n ty) -> (,,) n (CheckRecursive (SAnnotation [] ty))
-            (SChecked ty (SApp (SPrimitive PPanic) (SStringLit "unlinked crate parameter")))) (M.toList externals);
-          generation = classSlots scopes [] externals M.empty M.empty;
-          core = wrapImports generation parameters (eraseCallSites body)
-        } in Right ((,) ((,) (SProgram datatypes core) M.empty) generation)
+        if plainSeparateBody conventions externals classes instances body
+        then let { generation = classSlots scopes [] externals M.empty M.empty } in
+          Right ((,) (finishPlainSeparate datatypes externals generation body) generation)
         else withValidatedClasses (Just ((,) externals names)) S.empty M.empty (Just masks)
           datatypes classes instances body (\base validated -> do {
-            inventory <- prepareClassesWithImports conventions (Just ((,) externals names)) S.empty scopes (Just masks)
+            inventory <- prepareClassesWithHeaders (declaredHeaders body) conventions (Just ((,) externals names)) S.empty scopes (Just masks)
               datatypes instances base validated;
             lowered <- finishClassesBody inventory body;
             freshPure ((,) lowered (inventoryDeclarations inventory))
           })
     }
   };
+  plainSeparateBody conventions externals classes instances body = null classes && null instances &&
+    not (needsClassTranslation body) && not (managedImports conventions externals);
+  finishPlainSeparate datatypes externals generation body = let {
+    parameters = map (\((,) n ty) -> (,,) n (CheckRecursive (SAnnotation [] ty))
+      (SChecked ty (SApp (SPrimitive PPanic) (SStringLit "unlinked crate parameter")))) (M.toList externals)
+  } in (,) (SProgram datatypes (wrapImports generation parameters (eraseCallSites body))) M.empty;
   wrapImports generation parameters inner = if null parameters then inner else
     let { group = SLetRec parameters inner } in case generation of {
       Nothing -> group;
@@ -474,7 +459,7 @@ module Bootstrap.Classes where {
       SProgram ds body ->
         case config of {
           Nothing ->
-            if managedExpression body
+            if needsClassTranslation body
             then lowerCoreClassesWithImports conventions config imported valueIndices instanceIndices
                    (SClassProgram ds [] [] body)
             else Right ((,) (SProgram ds (eraseCallSites body)) M.empty);
@@ -561,7 +546,9 @@ module Bootstrap.Classes where {
                               [] IntSet -> SProgram -> (ClassInventory -> Fresh a) -> Either String a;
   withScopedClassInventory externals instanceNames valueScopes =
     withClassScopes externals instanceNames (Dependency.NamedScopes valueScopes);
-  withClassScopes = withClassScopesAndImports M.empty;
+  withClassScopes externals instanceNames valueScopes instanceScopes original action =
+    withClassScopesAndImports M.empty externals instanceNames valueScopes instanceScopes original
+      (\_ inventory -> action inventory);
   withClassScopesAndImports conventions externals instanceNames valueScopes instanceScopes original action =
     do {
       surface <- Surface.lowerSurface (case original of {
@@ -573,9 +560,9 @@ module Bootstrap.Classes where {
           withValidatedClasses (Just ((,) externals instanceNames)) S.empty M.empty
             (Just instanceScopes) ds declarations instances body
             (\base classes -> do {
-              inventory <- prepareClassesWithImports conventions (Just ((,) externals instanceNames)) S.empty
+              inventory <- prepareClassesWithHeaders (declaredHeaders body) conventions (Just ((,) externals instanceNames)) S.empty
                 valueScopes (Just instanceScopes) ds instances base classes;
-              action inventory
+              action body inventory
             });
         _ -> Left "source class inventory requires a class program"
       }
@@ -616,9 +603,17 @@ module Bootstrap.Classes where {
     ClassSupports (Map String String) (Map String SType);
   data ClassSupports = ClassSupports ([] ((,,) String SAnnotation SExpr)) (Maybe Dependency.GeneratedTable)
     (Dependency.ValueScopes ([] ((,) EvidenceRole (V.Index Declaration)))) (Map String ([] String))
-    (Dependency.ValueScopes WantedScope);
-  supportDefinitions (ClassSupports defs _ _ _ _) = defs;
-  inventoryDeclarations (ClassInventory _ _ _ _ _ _ (ClassSupports _ table _ _ _) _ _) = table;
+    (Dependency.ValueScopes WantedScope) (IntMap DeferredMethod);
+  data DeferredMethod = DeferredMethod ([] (V.Index Declaration)) ([] TermRef)
+    (IntMap ([] String) -> Fresh ((,,) String SAnnotation SExpr));
+  hasDeferredMethod (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods) _ _) i = IM.member (V.toInt i) methods;
+  deferredEdges (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods) _ _) i =
+    case IM.lookup (V.toInt i) methods of {
+      Just (DeferredMethod peers candidates _) -> (,) (I.fromList (map V.toInt peers)) candidates;
+      Nothing -> (,) I.empty []
+    };
+  supportDefinitions (ClassSupports defs _ _ _ _ _) = defs;
+  inventoryDeclarations (ClassInventory _ _ _ _ _ _ (ClassSupports _ table _ _ _ _) _ _) = table;
   withCheckedClassContracts read inventory = attachClassContracts True (\_ -> read) inventory;
   attachClassContracts checked reader inventory@(ClassInventory ds env infos scopes candidates methods supports names externals) =
     case Dependency.scopeContext scopes of {
@@ -628,7 +623,7 @@ module Bootstrap.Classes where {
           context = Just (Dependency.ClassContext table checked (reader table))
         } in ClassInventory ds env infos (Dependency.withScopeContext context scopes) candidates methods supports names externals
     };
-  inventoryWantedScopes (ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ wanted) _ _) =
+  inventoryWantedScopes (ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ wanted _) _ _) =
     Dependency.withScopeContext (Dependency.scopeContext scopes) wanted;
   -- Compatibility callers supply named schemes. Admit their finite map once.
   withNamedClassContracts overloads protected = attachClassContracts False (\table -> let {
@@ -638,16 +633,43 @@ module Bootstrap.Classes where {
     };
     facts = M.foldlWithKeyStrict bind IM.empty overloads
   } in \i -> IM.lookup (V.toInt i) facts);
-  inventoryCandidateIds (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ scopes _ _) _ _) i =
-    fromMaybe [] (Dependency.scopeAt scopes i);
+  inventoryCandidateScopes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ scopes _ _ _) _ _) = scopes;
+  inventoryCandidateIds inventory i = fromMaybe [] (Dependency.scopeAt (inventoryCandidateScopes inventory) i);
   prepareClassesBody :: Maybe ((,) (Map String SType) ([] String)) ->
                         Set String -> Map String IntSet -> Maybe ([] IntSet) ->
                         [] DataDecl -> [] SInstanceDecl -> DataEnv -> [] SClassDecl ->
                         Fresh ClassInventory;
   prepareClassesBody config imported indices = prepareClassesInScopes config imported (Dependency.NamedScopes indices);
   prepareClassesInScopes = prepareClassesWithImports M.empty;
-  prepareClassesWithImports conventions config imported valueIndices instanceIndices datatypes instances base classes =
-    do {
+  -- Source and explicitly bound inputs share this declaration spine. Only
+  -- inspect top-level signatures. Nested copies, RHSs and display names do
+  -- not define a peer's calling convention.
+  declaredHeaders :: SExpr -> V.Index Declaration -> Maybe SType;
+  declaredHeaders = sourceHeaders (\_ -> Nothing);
+  sourceHeaders expressionType expression = let {
+    add headers i (SAnnotation [] ty) = IM.insert (V.toInt i) ty headers;
+    add headers _ _ = headers;
+    expressionHeader headers i rhs = case expressionType rhs of {
+      Just ty -> if null (qualifiedClasses ty) then headers else IM.insert (V.toInt i) ty headers;
+      Nothing -> headers
+    };
+    member headers ((,) i ((,,) _ mode rhs)) = case mode of {
+      CheckRecursive annotation -> add headers i annotation;
+      InferRecursive -> expressionHeader headers i rhs
+    };
+    visit headers term = case term of {
+      SDeclScope [i] (SLet _ rhs body) -> visit (case rhs of {
+        SSignature _ annotation -> add headers i annotation; _ -> expressionHeader headers i rhs
+      }) body;
+      SDeclScope ids (SLetRec members body) -> visit (if length ids == length members
+        then foldlStrict member headers (zip ids members) else headers) body;
+      _ -> headers
+    };
+    headers = visit IM.empty expression
+  } in seq headers (\i -> IM.lookup (V.toInt i) headers);
+  prepareClassesWithImports = prepareClassesWithHeaders (\_ -> Nothing);
+  prepareClassesWithHeaders signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
+    seq signature (do {
       entries <-
         mapM
           (\declaration ->
@@ -743,19 +765,45 @@ module Bootstrap.Classes where {
               };
               facts = M.foldlWithKeyStrict remember IM.empty externalSchemes
             } in Dependency.ClassContext table False (\i -> IM.lookup (V.toInt i) facts)) generation;
+            -- Import contracts and declared source headers are available on
+            -- the first pass. A deferred method adds solved source arities
+            -- before its definition-site evidence is elaborated.
+            methodContext inferred = mapOptional (\(Dependency.ClassContext table _ imported) ->
+              Dependency.ClassContext table False (\i -> case imported i of {
+                Just entry -> Just entry;
+                Nothing -> case Dependency.lookupSourceScope valueIndices i of {
+                  Nothing -> Nothing;
+                  Just _ -> case signature i of {
+                    Just ty -> let { classes = qualifiedClasses ty } in if null classes then Nothing
+                      else Just ((,) classes (managedType ty));
+                    Nothing -> mapOptional (\classes -> (,) classes (elem eqString callStackPredicate classes))
+                      (IM.lookup (V.toInt i) inferred)
+                  }
+                }
+              })) context;
             valueScopes = Dependency.withScopeContext context (Dependency.mapScopes select valueIndices);
             wantedScopes = Dependency.withScopeContext context (Dependency.mapDefiningScopes
-              (\identity mask -> wantedIn generation identity (select mask)) valueIndices)
+              (\identity mask -> wantedIn generation (mapOptional ModuleScope identity) (select mask)) valueIndices)
       };
-      definitions <-
-        mapM
-          (\((,) offset ((,) ((,) name inst) available)) ->
-             instanceDefinition wantedScopes ds infos methodEnv name inst
-               (fromMaybe (wantedIn generation (Just (0 - 2 - offset)) available)
-                 (case instanceIndices of {
-                   Nothing -> Nothing; Just _ -> Dependency.lookupInstanceScope wantedScopes offset
-                 })))
-          (zip (range 0 (length names - 1)) (zip (zip names checkedInstances) instanceScopes));
+      let { instancesWithScopes = zip (range 0 (length names - 1)) (zip (zip names checkedInstances) instanceScopes);
+            availableAt offset available = fromMaybe (wantedIn generation (Just (InstanceScope (V.fromInt offset))) available)
+              (case instanceIndices of { Nothing -> Nothing; Just _ -> Dependency.lookupInstanceScope wantedScopes offset });
+            definition ((,) offset ((,) ((,) name inst) available)) inferred =
+              instanceDefinition (Dependency.withScopeContext (methodContext inferred) wantedScopes)
+                ds infos methodEnv name inst (availableAt offset available);
+            pending table entry@((,) offset ((,) ((,) name inst) available)) = let {
+              unknown i = isJust (Dependency.lookupSourceScope valueIndices i) && not (isJust (signature i));
+              bodies = map snd (instanceMethods inst);
+              peers = I.toAscList (I.fromList (map V.toInt (filter unknown (concatMap Dependency.expressionGlobalIds bodies))));
+              candidates = methodScopeReads wantedScopes (availableAt offset available) bodies
+            } in if null peers || M.member compareString name externalSchemes then Nothing else
+              mapOptional (\i -> (,) (V.toInt i) (DeferredMethod (map V.fromInt peers) candidates (definition entry)))
+                (Dependency.generatedNameId table name);
+            deferred = case generation of {
+              Nothing -> IM.empty; Just table -> IM.fromList (mapMaybe (pending table) instancesWithScopes)
+            }
+      };
+      definitions <- mapM (\entry -> definition entry IM.empty) instancesWithScopes;
       let {
         bindings =
           map
@@ -791,8 +839,8 @@ module Bootstrap.Classes where {
         }
       };
       freshPure (ClassInventory (append datatypes dictionaries) ds infos valueScopes
-        globalCandidates baseMethodEnv (ClassSupports localBindings generation candidateIds conventions wantedScopes) display externalSchemes)
-    };
+        globalCandidates baseMethodEnv (ClassSupports localBindings generation candidateIds conventions wantedScopes deferred) display externalSchemes)
+    });
   lowerClassesBody :: Maybe ((,) (Map String SType) ([] String)) ->
                       Set String ->
                       Dependency.ValueScopes IntSet ->
@@ -804,48 +852,133 @@ module Bootstrap.Classes where {
   lowerClassesBody = lowerClassesBodyWithImports M.empty;
   lowerClassesBodyWithImports conventions config imported valueIndices instanceIndices datatypes instances body base classes =
     do {
-      inventory <- prepareClassesWithImports conventions config imported valueIndices instanceIndices
+      inventory <- prepareClassesWithHeaders (declaredHeaders body) conventions config imported valueIndices instanceIndices
         datatypes instances base classes;
       finishClassesBody inventory body
     };
   finishClassesBody :: ClassInventory -> SExpr ->
                        Fresh ((,) SProgram (Map String String));
   finishClassesBody (ClassInventory datatypes ds infos valueScopes globalCandidates
-                     baseMethodEnv (ClassSupports localBindings generation _ conventions wantedScopes) display externalSchemes) body =
+                     baseMethodEnv (ClassSupports originalBindings generation _ conventions wantedScopes deferred) display externalSchemes) body =
     do {
       let { methodEnv = withImportedOverloads conventions externalSchemes baseMethodEnv };
-      boundValueShared3 <- lowerExprIn wantedScopes ds infos methodEnv (wantedIn generation (Just (0 - 1)) globalCandidates) body;
-      case boundValueShared3 of {
-        (,) expression wants ->
-          do {
-            let {
-              result = closePlannedWants infos (wantedIn generation (Just (0 - 1)) globalCandidates) wants expression
+      let { available = wantedIn generation (Just GlobalScope) globalCandidates };
+      (,,) planned plan frames <- prepareQualified Nothing wantedScopes ds infos methodEnv available body;
+      (,) expression wants <- renderWithWants False infos planned plan frames;
+      let { top = qualifiedTopBindings planned;
+            headers = sourceHeaders (sourceDeclaredType Nothing) body;
+            learn i = case headers i of {
+              Just ty -> let { classes = qualifiedClasses ty } in
+                if null classes then inferred i else Right classes;
+              Nothing -> inferred i
             };
-            let {
-              inner = if null localBindings then result else let {
-                group = SLetRec (map (\((,,) name annotation rhs) -> (,,) name (CheckRecursive annotation) rhs) localBindings) result
-              } in case generation of {
-                Nothing -> group; Just table -> SDeclScope (Dependency.generatedSlots table) group
-              }
-            };
-            externalBindings <-
-              mapM
-                (\((,) n ty) ->
-                   do {
-                     translated <- freshLift (translateScheme ds infos ty);
-                     freshPure
-                       ((,,) n (CheckRecursive (SAnnotation [] translated))
-                          (SChecked translated
-                             (SApp (SPrimitive PPanic) (SStringLit "unlinked module parameter"))))
-                   })
-                (M.toList externalSchemes);
-            let {
-              output = wrapImports generation externalBindings inner
-            };
-            freshPure ((,) (SProgram datatypes output) display)
-          }
-      }
+            inferred i = do {
+              rhs <- case M.lookup compareRef (DeclRef i "") top of {
+                Nothing -> Left "inferred method peer lacks a source binding"; Just value -> Right value
+              };
+              slots <- Q.slotsAt plan (qualifiedNode rhs);
+              classes <- traverseEither (Q.slotClass plan) slots;
+              Right classes
+            }
+      };
+      localBindings <- case generation of {
+        Just table -> if IM.size deferred == 0 then freshPure originalBindings else
+          mapM (\((,) i row) -> finishMethod deferred learn i row) (zip (Dependency.generatedSlots table) originalBindings);
+        Nothing -> freshPure originalBindings
+      };
+      let {
+        result = closePlannedWants infos (wantedIn generation (Just GlobalScope) globalCandidates) wants expression
+      };
+      let {
+        inner = if null localBindings then result else let {
+          group = SLetRec (map (\((,,) name annotation rhs) -> (,,) name (CheckRecursive annotation) rhs) localBindings) result
+        } in case generation of {
+          Nothing -> group; Just table -> SDeclScope (Dependency.generatedSlots table) group
+        }
+      };
+      externalBindings <-
+        mapM
+          (\((,) n ty) ->
+             do {
+               translated <- freshLift (translateScheme ds infos ty);
+               freshPure
+                 ((,,) n (CheckRecursive (SAnnotation [] translated))
+                    (SChecked translated
+                       (SApp (SPrimitive PPanic) (SStringLit "unlinked module parameter"))))
+             })
+          (M.toList externalSchemes);
+      let {
+        output = wrapImports generation externalBindings inner
+      };
+      freshPure ((,) (SProgram datatypes output) display)
     };
+  -- A demand can be abstracted in one copied helper and instantiated at a
+  -- different binding. Retain the candidates of the instance and its actual
+  -- binding scopes until class lowering supplies the concrete evidence reads.
+  methodScopeReads scopes initial bodies = let {
+    choices scope = Dependency.valueOccurrences True False (wantedHole scope "");
+    visit ids term = let {
+      nested = visit [];
+      binding ref rhs = case ref of {
+        LocalRef _ -> Nothing;
+        DeclRef i _ -> mapOptional choices (Dependency.lookupSourceScope scopes i);
+        LexicalRef name -> if copiedBinding rhs then mapOptional choices (Dependency.lookupScope name scopes) else Nothing
+      };
+      definition ref rhs = append (fromMaybe [] (binding ref rhs)) (nested rhs)
+    } in case term of {
+      SDeclScope slots body -> visit slots body;
+      SLet n rhs body -> append (definition (scopedBinder ids n) rhs) (nested body);
+      SLocalLet binder rhs body -> append (definition (case ids of {
+        [i] -> DeclRef i (binderSpelling binder); _ -> LocalRef binder
+      }) rhs) (nested body);
+      SLetRec members body -> let {
+        refs = if null ids then map (\((,,) n _ _) -> LexicalRef n) members else
+          zipWith (\i ((,,) n _ _) -> DeclRef i n) ids members
+      } in append (concat (zipWith (\ref ((,,) _ _ rhs) -> definition ref rhs) refs members)) (nested body);
+      SLocalRec members body -> let {
+        refs = if null ids then map (\((,,) b _ _) -> LocalRef b) members else
+          zipWith (\i ((,,) b _ _) -> DeclRef i (binderSpelling b)) ids members
+      } in append (concat (zipWith (\ref ((,,) _ _ rhs) -> definition ref rhs) refs members)) (nested body);
+      SSourceDefinition body -> nested body; SCallSite _ _ body -> nested body;
+      SLam _ _ body -> nested body; SLocalLambda _ _ body -> nested body;
+      SBindDictionaries _ body -> nested body; SGivenScope _ body -> nested body; SChecked _ body -> nested body;
+      SApp f x -> append (nested f) (nested x);
+      SAnn body _ -> nested body; SSignature body _ -> nested body;
+      SCase value arms -> append (nested value) (concatMap (\(SAlternative _ rhs) -> nested rhs) arms);
+      SEquations rows -> concatMap (\((,) _ rhs) -> nested rhs) rows;
+      SSharedBind _ action body method failure -> concatMap nested [action, body, method, failure];
+      SDo _ _ -> nested (Desugar.desugarDo term);
+      _ -> []
+    }
+  } in append (choices initial) (concatMap (visit []) bodies);
+  finishMethod deferred read owner row@((,,) spelling _ _) = case IM.lookup (V.toInt owner) deferred of {
+    Just (DeferredMethod peers _ build) -> do {
+      entries <- freshLift (traverseEither (\i -> mapEither ((,) (V.toInt i)) (read i)) peers);
+      if any (\entry -> not (null (snd entry))) entries then do {
+        (,,) _ annotation@(SAnnotation _ ty) rhs <- build (IM.fromList entries);
+        freshPure ((,,) spelling annotation (SChecked ty rhs))
+      } else freshPure row
+    };
+    Nothing -> freshPure row
+  };
+  prepareMethodRows inventory local rows = case inventory of {
+    ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ _ deferred) _ _ -> let {
+      read i = case IM.lookup (V.toInt i) local of {
+        Just classes -> Right classes;
+        Nothing -> case Dependency.scopeContract scopes i of {
+          Just entry -> Right (fst entry);
+          Nothing -> Left "inferred method peer lacks a source convention"
+        }
+      };
+      prepare ((,) owner row@((,,) name annotation body)) = if not (IM.member (V.toInt owner) deferred) then freshPure row else case annotation of {
+        Just signature -> do {
+          (,,) n a rhs <- finishMethod deferred read owner ((,,) name signature body);
+          freshPure ((,,) n (Just a) rhs)
+        };
+        Nothing -> freshFail "generated method lacks a signature"
+      }
+    } in mapM prepare rows
+  };
   -- Narrow source-root seam. Eligibility/SCC ownership is supplied separately
   -- by the source scheduler; this function records rather than guesses slots.
   data SourceRootLowering = SourceRootLowering SExpr
@@ -972,7 +1105,7 @@ module Bootstrap.Classes where {
         reserveSourceNames (append (Desugar.allNames surface)
           (environmentNames overloads methods environment (map snd candidates)));
         planned <- prepareQualified Nothing (inventoryWantedScopes inventory) ds infos environment
-          (wantedIn (Dependency.scopeGeneration valueScopes) (Just (0 - 1)) candidates) surface;
+          (wantedIn (Dependency.scopeGeneration valueScopes) (Just GlobalScope) candidates) surface;
         case planned of { (,,) expression plan frames -> do {
           wants <- freshLift (Q.slotsAt plan (qualifiedNode expression));
           freshLift (ensure (null wants) "source group leaked ordinary obligations");
@@ -1009,29 +1142,31 @@ module Bootstrap.Classes where {
   -- Declaration and qualified expression interfaces are source-issued facts.
   -- Only provenance/location wrappers are peeled; no target type is inspected.
   sourceDeclaredClasses :: Maybe SAnnotation -> SExpr -> [] String;
-  sourceDeclaredClasses annotation rhs = case annotation of {
-    Just (SAnnotation [] ty) -> qualifiedClasses ty;
-    Just _ -> [];
+  sourceDeclaredClasses annotation rhs = case sourceDeclaredType annotation rhs of {
+    Just ty -> qualifiedClasses ty; Nothing -> []
+  };
+  sourceDeclaredType :: Maybe SAnnotation -> SExpr -> Maybe SType;
+  sourceDeclaredType annotation rhs = case annotation of {
+    Just (SAnnotation [] ty) -> Just ty;
+    Just _ -> Nothing;
     Nothing -> case rhs of {
-      SSourceDefinition body -> sourceDeclaredClasses Nothing body;
+      SSourceDefinition body -> sourceDeclaredType Nothing body;
       SCallSite name _ body ->
-        -- A managed expression signature is a use: planQualifiedFunction
-        -- supplies its managed argument here and propagates ordinary demands.
+        -- A managed expression signature is a use: its managed argument is
+        -- supplied at this location and ordinary demands still propagate.
         if eqString name "an expression type signature" && managedAnnotation body
-        then [] else sourceDeclaredClasses Nothing body;
-      SAnn _ (SAnnotation [] ty) -> qualifiedClasses ty;
-      SSignature _ (SAnnotation [] ty) -> qualifiedClasses ty;
-      _ -> []
+        then Nothing else sourceDeclaredType Nothing body;
+      SAnn _ (SAnnotation [] ty) -> Just ty;
+      SSignature _ (SAnnotation [] ty) -> Just ty;
+      _ -> Nothing
     }
   };
   qualifiedTopBindings :: QualifiedExpr -> Map TermRef QualifiedExpr;
   qualifiedTopBindings (QualifiedExpr _ form) = case form of {
     QualifiedLet owner _ rhs body -> M.insert compareRef owner rhs (qualifiedTopBindings body);
-    QualifiedRec slots definitions body -> let {
-      entry ref (QualifiedDefinition _ _ _ rhs) = (,) ref rhs;
-      owners = if null slots then map (\(QualifiedDefinition n _ _ _) -> LexicalRef n) definitions
-        else zipWith (\i (QualifiedDefinition n _ _ _) -> DeclRef i n) slots definitions
-    } in M.union compareRef (M.fromList compareRef (zipWith entry owners definitions)) (qualifiedTopBindings body);
+    QualifiedRec _ definitions body -> let {
+      entry (QualifiedDefinition ref _ _ rhs) = (,) ref rhs
+    } in M.union compareRef (M.fromList compareRef (map entry definitions)) (qualifiedTopBindings body);
     _ -> M.empty
   };
   sourceEnvironmentNames environment suffix =
@@ -1063,7 +1198,7 @@ module Bootstrap.Classes where {
         Just ((,) classes protected) -> protected || elem eqString callStackPredicate classes; Nothing -> False
       };
       reads ref = case ref of {
-        LexicalRef _ -> False;
+        LocalRef _ -> False; LexicalRef _ -> False;
         DeclRef i _ -> flag i || (case Dependency.selectorEntry table i of {
           Nothing -> False; Just ((,) target classes) -> flag target || elem eqString callStackPredicate classes
         })
@@ -1087,7 +1222,7 @@ module Bootstrap.Classes where {
     Either String (Map String Bool);
   inventoryProtection = inventoryProtectionWith Nothing;
   inventoryProtectionWith resolvedRefs (ClassInventory _ ds infos _ _ methods
-    (ClassSupports supports assigned _ _ _) _ externals)
+    (ClassSupports supports assigned _ _ _ _) _ externals)
     importedProtection instances members = do {
       ensure (all (\name -> M.member compareString name importedProtection) (M.keys externals))
         "imported source protection inventory is incomplete";
@@ -1143,6 +1278,7 @@ module Bootstrap.Classes where {
         };
         symbols = Dependency.generatedSymbols generation;
         refsIn i ref = case ref of {
+            LocalRef _ -> [];
           DeclRef r _ -> [r];
           LexicalRef reference -> let {
           original = case resolvedRefs of {
@@ -1232,7 +1368,7 @@ module Bootstrap.Classes where {
     Just classes -> classes;
     Nothing -> case scheme ty of { (,,) _ ps _ -> map (\(SPredicate c _) -> c) ps }
   };
-  inventoryImportedClasses (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ conventions _) _ _) =
+  inventoryImportedClasses (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ conventions _ _) _ _) =
     importedClasses conventions;
   selectCandidates :: [] String ->
                       [] ((,) EvidenceRole String) -> IntSet -> [] ((,) EvidenceRole String);
@@ -1742,25 +1878,20 @@ module Bootstrap.Classes where {
     QualifiedEnv (M.insert compareRef ref (Just binding) bound) external;
   forgetQualified ref (QualifiedEnv bound external) =
     QualifiedEnv (M.insert compareRef ref Nothing bound) external;
-  compareRef a b = case a of {
-    LexicalRef x -> case b of { LexicalRef y -> compareString x y; DeclRef _ _ -> 0 - 1 };
-    DeclRef x _ -> case b of { LexicalRef _ -> 1; DeclRef y _ -> compareInt (V.toInt x) (V.toInt y) }
-  };
+  compareRef = compareTermRef;
   scopedBinder slots name = case slots of {
     [] -> LexicalRef name;
     [i] -> DeclRef i name;
     _ -> panic "declaration binder arity mismatch"
   };
   scopeBinding ref expression = case ref of {
-    LexicalRef _ -> expression; DeclRef i _ -> SDeclScope [i] expression
+    DeclRef i _ -> SDeclScope [i] expression; _ -> expression
   };
   -- Managed evidence is synthesized at each use, never a demand seed.
   data WantedScope = NamedEvidence ([] ((,) EvidenceRole String)) |
     DeclEvidence ([] ((,) EvidenceRole TermRef)) |
     SharedEvidence ([] String) CandidateEnvironment;
   wantedScope scopes = wantedIn (Dependency.scopeGeneration scopes) Nothing;
-  -- Nonnegative owners belong to defining-module scope rows. The global
-  -- fallback and independent positional instance scopes use disjoint IDs.
   wantedIn generation owner candidates = case generation of {
     Nothing -> NamedEvidence candidates;
     Just table -> let {
@@ -1792,11 +1923,15 @@ module Bootstrap.Classes where {
   };
   data QualifiedArgument = OrdinaryArgument Int | ManagedArgument SExpr;
   data QualifiedExpr = QualifiedExpr Int QualifiedForm;
-  data QualifiedDefinition = QualifiedDefinition String RecursiveMode (Maybe ((,) Int Int)) QualifiedExpr;
+  data QualifiedDefinition = QualifiedDefinition TermRef RecursiveMode (Maybe ((,) Int Int)) QualifiedExpr;
   data QualifiedForm = QualifiedPlain SExpr
                      | QualifiedVariable TermRef Int (Maybe Int)
                      | QualifiedApply QualifiedExpr QualifiedExpr
                      | QualifiedContext (Maybe TermRef) QualifiedExpr ([] QualifiedArgument)
+                     | QualifiedLocalLet Binder SExpr QualifiedExpr
+                     | QualifiedLocalLambda Binder (Maybe SAnnotation) QualifiedExpr
+                     | QualifiedBindDictionaries ([] String) QualifiedExpr
+                     | QualifiedGivenScope ([] String) QualifiedExpr
                      | QualifiedLambda TermRef (Maybe SAnnotation) QualifiedExpr
                      | QualifiedLet TermRef (Maybe Int) QualifiedExpr QualifiedExpr
                      | QualifiedAnnotation QualifiedExpr SAnnotation
@@ -1990,6 +2125,13 @@ module Bootstrap.Classes where {
     case expression of {
       SSourceDefinition body -> planQualifiedFunction site valueScopes ds infos owner
         (forgetQualified (LexicalRef callStackScopeKey) env) candidates body;
+      SGivenScope names body -> do {
+        result <- planQualifiedFunction site (Dependency.nestedScopes valueScopes) ds infos owner env candidates body;
+        case result of {
+          PlainResult _ value -> qualifiedPlain (SGivenScope names value);
+          _ -> qualifiedJoin (QualifiedGivenScope names (qualifiedExpression result)) [result]
+        }
+      };
       SCallSite name location body -> planQualifiedFunction (Just ((,) name location))
         valueScopes ds infos owner env candidates body;
       SAnn rhs (SAnnotation [] ty) ->
@@ -2008,6 +2150,24 @@ module Bootstrap.Classes where {
     SCallSite _ _ inner -> copiedBinding inner;
     _ -> False
   };
+  -- A resolved closed local has the same empty demand as its named plan.
+  -- Keep Fresh aligned with qualifiedKnown, qualifiedJoin and qualifiedApplication.
+  reserveLocalNodes extra expression = let {
+    cost term rest = case term of {
+      SLocalUse _ -> rest + 2;
+      -- The unsigned let allocates a frame, a frame rank and the let node.
+      SLocalLet _ rhs body -> cost rhs (cost body (rest + 3));
+      SLocalLambda _ _ body -> cost body (rest + 1);
+      SApp a b -> cost a (cost b (rest + 1));
+      SCallSite _ _ body -> cost body rest;
+      _ -> rest + 1
+    }
+  } in Fresh (\first used -> let { next = cost expression (first + extra) } in
+    Right ((,,) (next - 1) next used));
+  qualifiedLocal expression = do {
+    node <- reserveLocalNodes 0 expression;
+    freshPure (PlainResult node (eraseCallSites expression))
+  };
   planQualified :: Maybe ((,) String SourceSpan) -> Dependency.ValueScopes WantedScope -> DataEnv -> Map String Info -> Int ->
                    QualifiedEnv -> WantedScope ->
                    SExpr -> Fresh QualifiedResult;
@@ -2015,6 +2175,47 @@ module Bootstrap.Classes where {
   planQualifiedAt slots site valueScopes ds infos owner env candidates expression =
     case expression of {
       SDeclScope ids rhs -> planQualifiedAt ids site valueScopes ds infos owner env candidates rhs;
+      SLocalLambda binder annotation body -> if (case annotation of {
+        Just (SAnnotation _ ty) -> qualified ty; Nothing -> False
+      }) then planQualifiedLambda site valueScopes ds infos owner env candidates (LocalRef binder) annotation body
+      else do {
+        let { scope = if isJust (lookupQualified (LocalRef binder) env) then forgetQualified (LocalRef binder) env else env };
+        result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
+        case result of {
+          PlainResult _ value -> qualifiedPlain (SLocalLambda binder annotation value);
+          _ -> qualifiedJoin (QualifiedLocalLambda binder annotation (qualifiedExpression result)) [result]
+        }
+      };
+      SLocalLet binder (SSignature rhs (SAnnotation [] ty)) body ->
+        planSignedLet site valueScopes ds infos owner env candidates (LocalRef binder) rhs ty body;
+      -- Pattern lowering can bind the scrutinee by a generated name. An
+      -- indexed alias must use that binding's demand plan, including the
+      -- identities consumed when its evidence context is empty.
+      SLocalLet binder rhs body -> if needsClassTranslation rhs || any (\ref -> case ref of {
+          DeclRef _ _ -> True;
+          _ -> isJust (lookupQualified ref env)
+        }) (Dependency.valueOccurrences True False rhs) ||
+        any (\ref -> isJust (lookupQualified ref env)) (Dependency.recursiveLocalReads rhs)
+        then planQualifiedLet site valueScopes ds infos owner env candidates (LocalRef binder) rhs body
+        else do {
+        -- The RHS has no declaration or enclosing evidence binding to instantiate.
+        _ <- reserveLocalNodes 2 rhs;
+        let {
+          value = eraseCallSites rhs;
+          scope = if isJust (lookupQualified (LocalRef binder) env) then forgetQualified (LocalRef binder) env else env
+        };
+        right <- planQualified site valueScopes ds infos owner scope candidates body;
+        case right of {
+          PlainResult _ result -> qualifiedPlain (SLocalLet binder value result);
+          _ -> let { continuation = qualifiedExpression right } in
+            qualifiedMake (QualifiedLocalLet binder value continuation)
+              (Q.RefNode (qualifiedNode continuation)) (qualifiedBuild right)
+        }
+      };
+      SLocalUse binder -> case lookupQualified (LocalRef binder) env of {
+        Nothing -> qualifiedLocal expression;
+        Just _ -> planReference site owner env (LocalRef binder)
+      };
       SGlobal i hint -> planReference site owner env (DeclRef i hint);
       SSourceDefinition body -> planQualified site valueScopes ds infos owner
         (forgetQualified (LexicalRef callStackScopeKey) env) candidates body;
@@ -2023,7 +2224,7 @@ module Bootstrap.Classes where {
         then planQualifiedFunction (Just ((,) name location)) valueScopes ds infos owner env candidates value
         else planQualified (Just ((,) name location)) valueScopes ds infos owner env candidates value;
       SVar x ->
-        if eqString x "$MLF.Stack.callStack"
+        if eqString x stackIntrinsic
         then do {
           stack <- currentCallStack (qualifiedManagedScope env);
           qualifiedPlain stack
@@ -2036,56 +2237,26 @@ module Bootstrap.Classes where {
           right <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner env candidates b;
           qualifiedApplication left right
         };
-      SLam x annotation body ->
-        do {
-          translated <- case annotation of {
-            Nothing -> freshPure Nothing;
-            Just (SAnnotation existential ty) ->
-              do {
-                ty2 <- if null existential then freshLift (translateLocalScheme ds infos ty)
-                       else freshPure ty;
-                freshPure (Just (SAnnotation existential ty2))
-              }
-          };
-          let { classes = case annotation of {
-            Nothing -> []; Just (SAnnotation _ ty) -> qualifiedClasses ty
-          } };
-          let { scope = putQualified (scopedBinder slots x) (QualifiedKnown (scopedBinder slots x) classes) env };
-          result <- plainLambdaApplication scope body
-            (planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body);
-          qualifiedJoin (QualifiedLambda (scopedBinder slots x) translated (qualifiedExpression result)) ((:) result [])
-        };
+      SLam x annotation body -> planQualifiedLambda site valueScopes ds infos owner env candidates (scopedBinder slots x) annotation body;
+      SBindDictionaries names body -> do {
+        let { scope = foldr (\n -> putQualified (LexicalRef n) (QualifiedKnown (LexicalRef n) [])) env names };
+        result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
+        case result of {
+          PlainResult _ value -> qualifiedPlain (SBindDictionaries names value);
+          _ -> qualifiedJoin (QualifiedBindDictionaries names (qualifiedExpression result)) [result]
+        }
+      };
+      SGivenScope names body -> do {
+        result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner env candidates body;
+        case result of {
+          PlainResult _ value -> qualifiedPlain (SGivenScope names value);
+          _ -> qualifiedJoin (QualifiedGivenScope names (qualifiedExpression result)) [result]
+        }
+      };
       SLet x (SSignature rhs (SAnnotation [] ty)) body ->
-        do {
-          left <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner env
-            (Dependency.scopeForBinder valueScopes (scopedBinder slots x) (copiedBinding rhs) candidates)
-            (SSignature rhs (SAnnotation [] ty));
-          right <- planQualified site valueScopes ds infos owner
-            (putQualified (scopedBinder slots x) (QualifiedKnown (scopedBinder slots x) (qualifiedClasses ty)) env) candidates body;
-          qualifiedMake (QualifiedLet (scopedBinder slots x) Nothing (qualifiedExpression left) (qualifiedExpression right))
-            (Q.RefNode (qualifiedNode (qualifiedExpression right)))
-            (qualifiedMerge (qualifiedBuild left) (qualifiedBuild right))
-        };
-      SLet x rhs body ->
-        do {
-          frame <- qualifiedId;
-          left <- planQualified site (Dependency.nestedScopes valueScopes) ds infos frame env
-            (Dependency.scopeForBinder valueScopes (scopedBinder slots x) (copiedBinding rhs) candidates) rhs;
-          build <- qualifiedFinish frame (Just owner) (qualifiedBuild left);
-          let {
-            inferred = QualifiedTemplate (scopedBinder slots x) frame (qualifiedNode (qualifiedExpression left));
-            explicit = sourceDeclaredClasses Nothing rhs;
-            -- Match source-export interface provenance, including copied and
-            -- located wrappers, without interpreting a target dictionary arrow.
-            binding = if null explicit then inferred else QualifiedKnown (scopedBinder slots x) explicit
-          };
-          right <- planQualified site valueScopes ds infos owner
-            (putQualified (scopedBinder slots x) binding env) candidates body;
-          qualifiedMake (QualifiedLet (scopedBinder slots x) (if null explicit then Just frame else Nothing)
-              (qualifiedExpression left) (qualifiedExpression right))
-            (Q.RefNode (qualifiedNode (qualifiedExpression right)))
-            (qualifiedMerge build (qualifiedBuild right))
-        };
+        planSignedLet site valueScopes ds infos owner env candidates (scopedBinder slots x) rhs ty body;
+      SLet x rhs body -> planQualifiedLet site valueScopes ds infos owner env candidates
+        (scopedBinder slots x) rhs body;
       SSignature rhs (SAnnotation existential ty) ->
         if null existential
         then do {
@@ -2116,8 +2287,8 @@ module Bootstrap.Classes where {
         do {
           result <- planQualified site valueScopes ds infos owner env candidates rhs;
           planned <- mapM (\(SAlternative pattern body) -> do {
-            let { scope = foldr (\n -> putQualified (LexicalRef n) (QualifiedKnown (LexicalRef n) []))
-                          env (Surface.patternVariables pattern) };
+            let { scope = foldr (\ref -> putQualified ref (QualifiedKnown ref []))
+                          env (Desugar.patternTermRefs pattern) };
             branch <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
             freshPure ((,) pattern branch)
           }) branches;
@@ -2126,14 +2297,71 @@ module Bootstrap.Classes where {
             ((:) result (map snd planned))
         };
       SDo _ _ -> planQualified site valueScopes ds infos owner env candidates (Desugar.desugarDo expression);
-      SLetRec definitions body ->
-        planQualifiedRecursive slots site valueScopes ds infos owner env candidates definitions body;
+      SLetRec definitions body -> let {
+        member make ((,,) name mode rhs) = (,,) (make name) mode rhs;
+        refs = if null slots then map (member LexicalRef) definitions
+          else zipWith (\i -> member (DeclRef i)) slots definitions
+      } in planQualifiedRecursive slots site valueScopes ds infos owner env candidates refs body;
+      SLocalRec definitions body -> planQualifiedRecursive [] site valueScopes ds infos owner env candidates
+        (map (\((,,) b mode rhs) -> (,,) (LocalRef b) mode rhs) definitions) body;
       SSharedBind _ _ _ _ _ -> freshFail "shared do bind escaped surface lowering";
       SEquations _ -> freshFail "surface equations escaped lowering";
       SWanted _ _ -> freshFail "dictionary holes are reserved for dictionary translation";
       SChecked _ _ -> freshFail "checked source forms are reserved for dictionary translation";
       _ -> qualifiedPlain expression
     };
+  planQualifiedLambda site valueScopes ds infos owner env candidates ref annotation body =
+    do {
+      translated <- case annotation of {
+        Nothing -> freshPure Nothing;
+        Just (SAnnotation existential ty) ->
+          do {
+            ty2 <- if null existential then freshLift (translateLocalScheme ds infos ty)
+                   else freshPure ty;
+            freshPure (Just (SAnnotation existential ty2))
+          }
+      };
+      let { classes = case annotation of {
+        Nothing -> []; Just (SAnnotation _ ty) -> qualifiedClasses ty
+      } };
+      let { scope = putQualified ref (QualifiedKnown ref classes) env };
+      result <- plainLambdaApplication scope body
+        (planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body);
+      qualifiedJoin (case ref of {
+        LocalRef binder -> QualifiedLocalLambda binder translated (qualifiedExpression result);
+        _ -> QualifiedLambda ref translated (qualifiedExpression result)
+      }) ((:) result [])
+    };
+  planSignedLet site valueScopes ds infos owner env candidates ref rhs ty body = do {
+    left <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner env
+      (Dependency.scopeForBinder valueScopes ref (copiedBinding rhs) candidates)
+      (SSignature rhs (SAnnotation [] ty));
+    right <- planQualified site valueScopes ds infos owner
+      (putQualified ref (QualifiedKnown ref (qualifiedClasses ty)) env) candidates body;
+    qualifiedMake (QualifiedLet ref Nothing (qualifiedExpression left) (qualifiedExpression right))
+      (Q.RefNode (qualifiedNode (qualifiedExpression right)))
+      (qualifiedMerge (qualifiedBuild left) (qualifiedBuild right))
+  };
+  planQualifiedLet site valueScopes ds infos owner env candidates ref rhs body =
+  do {
+    frame <- qualifiedId;
+    left <- planQualified site (Dependency.nestedScopes valueScopes) ds infos frame env
+      (Dependency.scopeForBinder valueScopes ref (copiedBinding rhs) candidates) rhs;
+    build <- qualifiedFinish frame (Just owner) (qualifiedBuild left);
+    let {
+      inferred = QualifiedTemplate ref frame (qualifiedNode (qualifiedExpression left));
+      explicit = sourceDeclaredClasses Nothing rhs;
+      -- Match source-export interface provenance, including copied and
+      -- located wrappers, without interpreting a target dictionary arrow.
+      binding = if null explicit then inferred else QualifiedKnown ref explicit
+    };
+    right <- planQualified site valueScopes ds infos owner
+      (putQualified ref binding env) candidates body;
+    qualifiedMake (QualifiedLet ref (if null explicit then Just frame else Nothing)
+        (qualifiedExpression left) (qualifiedExpression right))
+      (Q.RefNode (qualifiedNode (qualifiedExpression right)))
+      (qualifiedMerge build (qualifiedBuild right))
+  };
   planReference site owner env ref = case lookupQualified ref env of {
     Nothing -> qualifiedPlain (referenceExpr ref);
     Just (QualifiedKnown name classes) -> qualifiedKnown site owner env (termRefName ref) name classes;
@@ -2181,17 +2409,15 @@ module Bootstrap.Classes where {
     };
   planQualifiedRecursive :: [] (V.Index Declaration) -> Maybe ((,) String SourceSpan) -> Dependency.ValueScopes WantedScope -> DataEnv -> Map String Info -> Int ->
                             QualifiedEnv -> WantedScope ->
-                            [] ((,,) String RecursiveMode SExpr) -> SExpr -> Fresh QualifiedResult;
+                            [] ((,,) TermRef RecursiveMode SExpr) -> SExpr -> Fresh QualifiedResult;
   planQualifiedRecursive slots site valueScopes ds infos owner env candidates definitions body =
     do {
       freshLift (traverseEither (\((,,) n mode _) -> case mode of {
         InferRecursive -> Right ();
         CheckRecursive (SAnnotation [] _) -> Right ();
-        _ -> Left ("recursive definition " ++ n ++ " requires an explicit closed signature")
+        _ -> Left ("recursive definition " ++ termRefName n ++ " requires an explicit closed signature")
       }) definitions);
       let {
-        refs = M.fromList compareString (zipWith (\i ((,,) n _ _) -> (,) n (DeclRef i n)) slots definitions);
-        ref n = M.findWithDefault compareString (LexicalRef n) n refs;
         unsigned = filter (\((,,) _ mode _) -> case mode of {
           InferRecursive -> True; _ -> False
         }) definitions;
@@ -2200,30 +2426,25 @@ module Bootstrap.Classes where {
         }) definitions;
         fixed = foldr (\((,,) n mode _) scope -> case mode of {
           CheckRecursive (SAnnotation [] ty) ->
-            putQualified (ref n) (QualifiedKnown (ref n) (qualifiedClasses ty)) scope;
+            putQualified n (QualifiedKnown n (qualifiedClasses ty)) scope;
           _ -> scope
         }) env signed;
-        owners = M.fromList compareInt (map (\((,) n target) -> case target of {
-          DeclRef i _ -> (,) (V.toInt i) n; LexicalRef _ -> panic "invalid recursive declaration slot"
-        }) (M.toList refs));
-        dependencies rhs = if null slots then Dependency.expressionNamedReads rhs else
-          mapMaybe (\i -> M.lookup compareInt (V.toInt i) owners) (Dependency.expressionGlobalIds rhs);
-        groups = Dependency.components (map (\((,,) n _ rhs) -> (,) n (dependencies rhs)) unsigned)
+        dependencies = case definitions of {
+          (:) ((,,) (LocalRef _) _ _) _ -> Dependency.recursiveLocalReads;
+          _ -> Dependency.valueOccurrences True False
+        };
+        groups = Dependency.recursiveMemberGroups dependencies unsigned
       };
       accumulated <- foldM (\((,,) scope previous build) group -> do {
         frame <- qualifiedId;
-        entries <- mapM (\n -> do { node <- qualifiedId; freshPure ((,) n node) }) group;
+        entries <- mapM (\((,,) ref _ rhs) -> do { node <- qualifiedId; freshPure ((,,) ref node rhs) }) group;
         let {
-          shared = foldr (\((,) n node) -> putQualified (ref n) (QualifiedRecursive (ref n) node))
+          shared = foldr (\((,,) n node _) -> putQualified n (QualifiedRecursive n node))
                     scope entries
         };
-        planned <- mapM (\((,) n node) -> do {
-          rhs <- freshLift (case find (\((,,) name _ _) -> eqString name n) unsigned of {
-            Nothing -> Left "qualified recursive declaration disappeared";
-            Just ((,,) _ _ rhs) -> Right rhs
-          });
+        planned <- mapM (\((,,) n node rhs) -> do {
           result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos frame shared
-            (Dependency.scopeForBinder valueScopes (ref n) (copiedBinding rhs) candidates) rhs;
+            (Dependency.scopeForBinder valueScopes n (copiedBinding rhs) candidates) rhs;
           let {
             link = QualifiedBuild [] [] []
               ((:) ((,) node (Q.RefNode (qualifiedNode (qualifiedExpression result)))) [])
@@ -2233,7 +2454,7 @@ module Bootstrap.Classes where {
         }) entries;
         completed <- qualifiedFinish frame (Just owner) (qualifiedBuilds (map snd planned));
         let {
-          exported = foldr (\((,) n node) -> putQualified (ref n) (QualifiedTemplate (ref n) frame node))
+          exported = foldr (\((,,) n node _) -> putQualified n (QualifiedTemplate n frame node))
                        scope entries
         };
         freshPure ((,,) exported (append previous (map fst planned)) (qualifiedMerge build completed))
@@ -2244,7 +2465,7 @@ module Bootstrap.Classes where {
             CheckRecursive (SAnnotation [] ty) -> do {
               translated <- freshLift (translateLocalScheme ds infos ty);
               result <- planQualifiedSigned site (Dependency.nestedScopes valueScopes) ds infos owner scope
-                (Dependency.scopeForBinder valueScopes (ref n) (copiedBinding rhs) candidates) rhs ty;
+                (Dependency.scopeForBinder valueScopes n (copiedBinding rhs) candidates) rhs ty;
               freshPure ((,) (QualifiedDefinition n (CheckRecursive (SAnnotation [] translated))
                 Nothing (qualifiedExpression result)) (qualifiedBuild result))
             };
@@ -2252,7 +2473,7 @@ module Bootstrap.Classes where {
           }) signed;
           let { allDefinitions = append inferred (map fst checked) };
           ordered <- freshLift (traverseEither (\((,,) n _ _) ->
-            case find (\(QualifiedDefinition name _ _ _) -> eqString name n) allDefinitions of {
+            case find (\(QualifiedDefinition name _ _ _) -> eqTermRef name n) allDefinitions of {
               Nothing -> Left "qualified recursive plan lost a declaration";
               Just definition -> Right definition
             }) definitions);
@@ -2321,7 +2542,7 @@ module Bootstrap.Classes where {
           body <- render redirect IM.empty given rhs;
           let { local = SLetRec [(,,) worker InferRecursive body] (SVar worker);
                 wrapper = SBindDictionaries (map (\((,,) _ name _) -> name) parameters) local };
-          freshPure (SDeclScope [slot] (SLet name wrapper (SConstructor unit)))
+          freshPure (SDeclScope [slot] (SLet (termRefName name) wrapper (SConstructor unit)))
         }
       };
     _ -> ordinary
@@ -2330,28 +2551,51 @@ module Bootstrap.Classes where {
   -- dictionary in their definition scope. Copies and explicit scopes keep
   -- their own givens and definition boundaries.
   ordinaryRecursiveSource ((,,) _ annotation rhs) = let {
+    patternAllowed pat = case pat of {
+      SAnnotatedPattern _ (SAnnotation _ ty) -> null (qualifiedClasses ty);
+      SLocalAnnotatedPattern _ (SAnnotation _ ty) -> null (qualifiedClasses ty);
+      SAsPattern _ inner -> patternAllowed inner;
+      SLocalAsPattern _ inner -> patternAllowed inner;
+      SLazyPattern inner -> patternAllowed inner;
+      SNestedPattern _ fields -> all patternAllowed fields;
+      _ -> True
+    };
     visit expression = case expression of {
       SSourceDefinition _ -> False;
       SDeclScope _ _ -> False;
       SSignature _ _ -> False;
       SChecked _ _ -> False;
       SGivenScope _ _ -> False;
+      SWanted _ _ -> False;
+      SWantedRefs _ _ -> False;
+      SWantedScope _ _ -> False;
+      SBindDictionaries _ _ -> False;
       SCallSite _ _ body -> visit body;
       SAnn body (SAnnotation _ ty) -> null (qualifiedClasses ty) && visit body;
       SLam _ annotation body -> case annotation of {
         Nothing -> visit body;
         Just (SAnnotation _ ty) -> null (qualifiedClasses ty) && visit body
       };
+      SLocalLambda _ annotation body -> case annotation of {
+        Nothing -> visit body;
+        Just (SAnnotation _ ty) -> null (qualifiedClasses ty) && visit body
+      };
       SApp f x -> visit f && visit x;
       SLet _ value body -> visit value && visit body;
+      SLocalLet _ value body -> visit value && visit body;
       SLetRec definitions body -> all unsigned definitions && visit body;
-      SCase value clauses -> visit value && all (\(SAlternative _ body) -> visit body) clauses;
-      SEquations clauses -> all (\((,) _ body) -> visit body) clauses;
+      SLocalRec definitions body -> all unsignedLocal definitions && visit body;
+      SCase value clauses -> visit value && all (\(SAlternative pat body) -> patternAllowed pat && visit body) clauses;
+      SEquations clauses -> all (\((,) pats body) -> all patternAllowed pats && visit body) clauses;
       SDo _ _ -> visit (Desugar.desugarDo expression);
-      SSharedBind _ value success failure body -> all visit [value,success,failure,body];
+      SSharedBind pat value success failure body -> patternAllowed pat && all visit [value,success,failure,body];
       _ -> True
     };
     unsigned ((,,) _ mode body) = case mode of {
+      InferRecursive -> visit body;
+      CheckRecursive _ -> False
+    };
+    unsignedLocal ((,,) _ mode body) = case mode of {
       InferRecursive -> visit body;
       CheckRecursive _ -> False
     }
@@ -2368,6 +2612,7 @@ module Bootstrap.Classes where {
     -- A peer applied to fewer literal operands than its source lambdas is
     -- still a function. Its definition forwards the planner's same slots.
     arity (QualifiedExpr _ (QualifiedLambda (LexicalRef _) Nothing body)) = 1 + arity body;
+    arity (QualifiedExpr _ (QualifiedLocalLambda _ Nothing body)) = 1 + arity body;
     arity _ = 0;
     memberArity ((,) slot (QualifiedDefinition _ _ _ rhs)) = (,) (V.toInt slot) (arity rhs);
     partial functions count (QualifiedExpr _ form) = case form of {
@@ -2411,6 +2656,7 @@ module Bootstrap.Classes where {
     _ -> Right lowered
   };
   qualifiedWorkerLambda (QualifiedExpr _ form) = case form of {
+    QualifiedLocalLambda _ _ _ -> True;
     QualifiedLambda (LexicalRef _) _ _ -> True;
     _ -> False
   };
@@ -2429,13 +2675,18 @@ module Bootstrap.Classes where {
       QualifiedPlain expr -> plain expr;
       QualifiedVariable ref node use -> case ref of {
         DeclRef i _ -> if V.toInt i == V.toInt owner then node == source && not (isJust use) else node /= source;
-        LexicalRef _ -> node /= source
+        _ -> node /= source
       };
       QualifiedApply f x -> visit f && visit x;
       QualifiedContext _ f arguments -> all ordinary arguments && visit f;
+      QualifiedLocalLet _ rhs body -> plain rhs && visit body;
+      QualifiedLocalLambda _ _ body -> visit body;
+      QualifiedBindDictionaries _ body -> visit body;
+      QualifiedGivenScope _ body -> visit body;
       QualifiedLambda (LexicalRef _) _ body -> visit body;
       QualifiedLambda _ _ _ -> False;
       QualifiedLet (LexicalRef _) _ rhs body -> visit rhs && visit body;
+      QualifiedLet (LocalRef _) _ rhs body -> visit rhs && visit body;
       QualifiedLet _ _ _ _ -> False;
       QualifiedAnnotation expr _ -> visit expr;
       QualifiedSignature _ _ -> False;
@@ -2508,31 +2759,42 @@ module Bootstrap.Classes where {
               }
             })
           };
+          QualifiedLocalLet binder rhs body -> fmap (SLocalLet binder rhs) (render bindings body);
+          QualifiedLocalLambda binder annotation body -> fmap (SLocalLambda binder annotation) (render bindings body);
+          QualifiedBindDictionaries names body -> fmap (SBindDictionaries names) (render bindings body);
+          QualifiedGivenScope names body -> fmap (SGivenScope names) (render bindings body);
           QualifiedLambda name annotation body -> do {
             result <- render bindings body;
             freshPure (scopeBinding name (SLam (termRefName name) annotation result))
           };
           QualifiedLet name frame rhs body -> do {
             inherited <- captureQualified plan frames bindings
-              (case name of { LexicalRef _ -> frame; DeclRef _ _ -> Nothing }) rhs;
+              (case name of { DeclRef _ _ -> Nothing; _ -> frame }) rhs;
             parameters <- qualifiedParameters plan rhs;
             let { retained = retainedParameters inherited parameters };
             left <- render (IM.union inherited (qualifiedParameterMap retained)) rhs;
             right <- renderWith
               (supplied (qualifiedNode rhs) inherited captures) bindings body;
-            let { labels = map (\((,,) _ n _) -> n) retained;
-              ordinary = foldr (\n b -> SLam n Nothing b) left labels };
-            abstracted <- case (,) name frame of {
-              (,) (LexicalRef _) (Just owned) ->
+            let {
+              labels = map (\((,,) _ n _) -> n) retained;
+              ordinary = foldr (\n b -> SLam n Nothing b) left labels;
+              batch owned =
                 if length labels < 8 || not ordinaryOwners then freshPure ordinary else do {
                   owners <- freshLift (traverseEither (Q.slotOwner plan)
                     (map (\((,,) slot _ _) -> slot) retained));
                   freshPure (if all (eqInt owned) owners
                     then SBindDictionaries labels left else ordinary)
-                };
+                }
+            };
+            abstracted <- case (,) name frame of {
+              (,) (LexicalRef _) (Just owned) -> batch owned;
+              (,) (LocalRef _) (Just owned) -> batch owned;
               _ -> freshPure ordinary
             };
-            freshPure (scopeBinding name (SLet (termRefName name) abstracted right))
+            freshPure (case name of {
+              LocalRef binder -> SLocalLet binder abstracted right;
+              _ -> scopeBinding name (SLet (termRefName name) abstracted right)
+            })
           };
           QualifiedAnnotation source annotation -> do {
             result <- render bindings source;
@@ -2593,7 +2855,16 @@ module Bootstrap.Classes where {
               freshPure ((,,) name mode abstracted)
             }) planned;
             result <- renderGroup bindings body;
-            freshPure (if null slots then SLetRec lowered result else SDeclScope slots (SLetRec lowered result))
+            case lowered of {
+              (:) ((,,) (LocalRef _) _ _) _ -> do {
+                local <- freshLift (traverseEither (\((,,) ref mode rhs) -> case ref of {
+                  LocalRef b -> Right ((,,) b mode rhs); _ -> Left "mixed recursive member identities"
+                }) lowered);
+                freshPure (SLocalRec local result)
+              };
+              _ -> let { group = SLetRec (map (\((,,) ref mode rhs) -> (,,) (termRefName ref) mode rhs) lowered) result }
+                in freshPure (if null slots then group else SDeclScope slots group)
+            }
           }
         }
     };
@@ -2631,12 +2902,13 @@ module Bootstrap.Classes where {
   lowerExprInAtWith = lowerExprInAtWithOwner False;
   lowerExprInAtWithOwner ordinaryOwners duplicates site valueScopes ds infos env candidates expression = do {
     result <- prepareQualifiedWith duplicates site valueScopes ds infos env candidates expression;
-    case result of { (,,) planned plan frames -> do {
+    case result of { (,,) planned plan frames -> renderWithWants ordinaryOwners infos planned plan frames }
+  };
+  renderWithWants ordinaryOwners infos planned plan frames = do {
       parameters <- qualifiedParameters plan planned;
       lowered <- renderQualifiedFileEvidence ordinaryOwners plan frames infos IM.empty IM.empty
         (qualifiedParameterMap parameters) planned;
       freshPure ((,) lowered (qualifiedWants parameters))
-    } }
   };
   prepareQualified :: Maybe ((,) String SourceSpan) -> Dependency.ValueScopes WantedScope ->
     DataEnv -> Map String Info -> Map String ((,) String ([] String)) ->
@@ -2657,8 +2929,16 @@ module Bootstrap.Classes where {
   };
   qualifiedEnvironment = qualifiedEnvironmentWith (\_ -> Nothing);
   qualifiedEnvironmentWith duplicates scopes entries = QualifiedEnv M.empty (\ref -> case ref of {
-    LexicalRef n -> mapOptional (\((,) name classes) -> QualifiedKnown (LexicalRef name) classes)
-      (M.lookup compareString n entries);
+    LocalRef _ -> Nothing;
+    LexicalRef n -> mapOptional (\((,) name classes) -> let {
+      target = case Dependency.scopeGeneration scopes of {
+        Nothing -> LexicalRef name;
+        Just table -> case Dependency.generatedNameId table name of {
+          Just slot -> DeclRef slot name;
+          Nothing -> LexicalRef name
+        }
+      }
+    } in QualifiedKnown target classes) (M.lookup compareString n entries);
     DeclRef i _ -> case Dependency.scopeGeneration scopes of {
       Nothing -> Nothing;
       Just table -> case Dependency.selectorEntry table i of {
@@ -2723,7 +3003,7 @@ module Bootstrap.Classes where {
       let {
         origin = case site of {
           Just value -> value;
-          Nothing -> (,) fallback (SourceSpan "" "" "<generated>" 0 0 0 0)
+          Nothing -> (,) fallback fallbackSpan
         }
       };
       case origin of {
@@ -2856,6 +3136,7 @@ module Bootstrap.Classes where {
           Just d -> let { hole = wantedHole candidates d }
             in if nested then withGivenScope candidates hole else hole
         };
+      SLocalLambda binder a b -> SLocalLambda binder a (closeWantedReading nested replacements candidates b);
       SLam n a b -> SLam n a (closeWantedReading nested replacements candidates b);
       SBindDictionaries names body ->
         SBindDictionaries names (closeWantedReading nested replacements candidates body);
@@ -2865,11 +3146,13 @@ module Bootstrap.Classes where {
         receivesEvidence n = M.member compareString n replacements;
         functionReceivesEvidence = case function of {
           LexicalRef n -> receivesEvidence n;
-          DeclRef _ _ -> False
+          _ -> False
         }
       } in if functionReceivesEvidence || any receivesEvidence names
         then closeWantedReading nested replacements candidates (dictionaryApplication function names)
         else expression;
+      SLocalLet binder a b ->
+        SLocalLet binder (closeWantedReading nested replacements candidates a) (closeWantedReading nested replacements candidates b);
       SLet n a b ->
         SLet n (closeWantedReading nested replacements candidates a) (closeWantedReading nested replacements candidates b);
       SAnn a ty -> SAnn (closeWantedReading nested replacements candidates a) ty;
@@ -2879,6 +3162,9 @@ module Bootstrap.Classes where {
           (map (\(SAlternative p b) -> SAlternative p (closeWantedReading nested replacements candidates b))
              branches);
       SChecked ty a -> SChecked ty (closeWantedReading nested replacements candidates a);
+      SLocalRec definitions body -> SLocalRec
+        (map (\((,,) b mode rhs) -> (,,) b mode (closeWantedReading nested replacements candidates rhs)) definitions)
+        (closeWantedReading nested replacements candidates body);
       SLetRec definitions body ->
         SLetRec
           (map (\((,,) n t a) -> (,,) n t (closeWantedReading nested replacements candidates a)) definitions)

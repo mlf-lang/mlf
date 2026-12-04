@@ -60,6 +60,10 @@ freeNames expression = case expression of
   T.SSourceDefinition body -> freeNames body
   T.SCallSite _ _ body -> freeNames body
   T.SVar x -> referenceFreeNames x
+  T.SLocalUse _ -> error "Figure12 signature oracle received SLocalUse"
+  T.SLocalLambda _ _ _ -> error "Figure12 signature oracle received SLocalLambda"
+  T.SLocalLet _ _ _ -> error "Figure12 signature oracle received SLocalLet"
+  T.SLocalRec _ _ -> error "Figure12 signature oracle received SLocalRec"
   T.SGlobal _ _ -> error "Figure12 signature oracle received a resolved global"
   T.SDeclScope _ _ -> error "Figure12 signature oracle received a declaration scope"
   T.SGivenScope _ _ -> error "Figure12 signature oracle received a given scope"
@@ -92,6 +96,10 @@ freeNames expression = case expression of
   T.SCase a bs -> Set.union (freeNames a) (Set.unions
     [(freeNames b Set.\\ bound p) `Set.union` references p | T.SAlternative p b <- list bs])
   where
+    bound (T.SLocalConstructorPattern _ _) = error "Figure12 signature oracle received SLocalConstructorPattern"
+    bound (T.SLocalVariablePattern _) = error "Figure12 signature oracle received SLocalVariablePattern"
+    bound (T.SLocalAsPattern _ _) = error "Figure12 signature oracle received SLocalAsPattern"
+    bound (T.SLocalAnnotatedPattern _ _) = error "Figure12 signature oracle received SLocalAnnotatedPattern"
     bound (T.SConstructorPattern _ ns) = Set.fromList [H.unpack n | T.Just n <- list ns]
     bound (T.SDefaultPattern n) = case n of T.Just x -> Set.singleton (H.unpack x); T.Nothing -> Set.empty
     bound (T.SNestedPattern _ ps) = Set.unions (map bound (list ps))
@@ -103,6 +111,10 @@ freeNames expression = case expression of
     bound (T.SIndexedStringPattern _ _ _) = Set.empty
     bound (T.SAsPattern n p) = Set.insert (H.unpack n) (bound p)
     bound (T.SLazyPattern p) = bound p
+    references (T.SLocalConstructorPattern _ _) = error "Figure12 signature oracle received SLocalConstructorPattern"
+    references (T.SLocalVariablePattern _) = error "Figure12 signature oracle received SLocalVariablePattern"
+    references (T.SLocalAsPattern _ _) = error "Figure12 signature oracle received SLocalAsPattern"
+    references (T.SLocalAnnotatedPattern _ _) = error "Figure12 signature oracle received SLocalAnnotatedPattern"
     references (T.SIndexedStringPattern _ _ _) =
       error "Figure12 signature oracle received a resolved string pattern"
     references (T.SOverloadedStringPattern _ equality conversion) =
@@ -150,7 +162,7 @@ oracleControls =
         "Figure12 signature oracle received a declaration scope"
     , reject "given-scope" (T.SGivenScope [] (variable "free"))
         "Figure12 signature oracle received a given scope"
-    , reject "wanted-scope" (T.SWantedScope (t "wanted") (T.CandidateEnvironment 5 []))
+    , reject "wanted-scope" (T.SWantedScope (t "wanted") (T.CandidateEnvironment (T.ModuleScope (V.fromInt 5)) []))
         "Figure12 signature oracle received resolved evidence"
     , reject "wanted-refs" (T.SWantedRefs (t "wanted") [(,) T.GivenEvidence (T.LexicalRef (t "local")),
         (,) T.InstanceEvidence (T.DeclRef slot (t "hint"))])

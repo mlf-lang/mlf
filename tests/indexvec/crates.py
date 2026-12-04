@@ -64,4 +64,24 @@ def check_crates(run, work, compiler, reference=None):
     compile_unit(compiler, "qualified-client", client, "client", "Main", [str(work / "qualified-library.mlfci")],
                  no_prelude=True)
     run([compiler, "--run-crate", work / "qualified-client.mlfci"], expected=b"42\n")
+
+    # A local graph can refer to the client's dictionary while the provider's
+    # dictionary remains available for resolving another use of the same method.
+    defs = work / "Defs.hs"
+    defs.write_text(header + "module Defs (Score(..), Box(..)) where {\n"
+                    "import MLF.Primitive;\n"
+                    "data Box = Box Int;\n"
+                    "class Score a where { score :: a -> Int };\n"
+                    "instance Score Box where { score (Box n) = addInt n 10 }\n}\n")
+    scoped = work / "Scoped.hs"
+    scoped.write_text(header + "module Scoped (main) where {\n"
+                      "import MLF.Primitive; import Defs;\n"
+                      "data Local = Local Int;\n"
+                      "instance Score Local where { score (Local n) = addInt n 20 };\n"
+                      "fromProvider = score (Box 5); fromClient = score (Local 4);\n"
+                      "main = putStrLn (showInt (addInt fromProvider fromClient))\n}\n")
+    compile_unit(reference or compiler, "score-library", defs, "score-provider", "", [], no_prelude=True)
+    compile_unit(compiler, "score-client", scoped, "score-client", "Scoped", [str(work / "score-library.mlfci")],
+                 no_prelude=True)
+    run([compiler, "--run-crate", work / "score-client.mlfci"], expected=b"39\n")
     (work / "checks.json").write_text(json.dumps({"products": products, "cases": cases}, indent=2) + "\n")

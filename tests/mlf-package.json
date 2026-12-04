@@ -115,6 +115,13 @@
         "Tests.Figure12Suite": "Tests/Figure12Suite.emlf"
       }
     },
+    "figure12-oracle": {
+      "main": "fixtures/Figure12Oracle.emlf",
+      "profile": "compiler",
+      "modules": {
+        "Tests.Figure12": "Tests/Figure12.emlf"
+      }
+    },
     "pr-smoke": {
       "main": "PRSmokeMain.emlf",
       "profile": "compiler",
@@ -334,6 +341,10 @@
     }
   },
   "tests": {
+    "figure12-oracle": {
+      "requires": ["figure12-oracle"],
+      "command": ["{bin:figure12-oracle}", "{build}/figure12-oracle-results"]
+    },
     "framework-cli": {
       "requires": [
         "test-framework",

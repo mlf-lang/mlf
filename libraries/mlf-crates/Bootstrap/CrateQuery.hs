@@ -62,25 +62,35 @@ module Bootstrap.CrateQuery where {
     CharString codes -> node "char-source-string" ((:) (list showInt codes) [])
   };
   encodeTermRef ref = case ref of {
+    LocalRef (Binder i _) -> node "binder" [showInt (V.toInt i)];
     LexicalRef n -> node "local" [n];
     DeclRef i _ -> node "decl" [showInt (V.toInt i)]
+  };
+  encodeHookRef ref = case ref of {
+    LocalRef (Binder i _) -> node "binder" [showInt (V.toInt i)];
+    LexicalRef n -> node "local" [n];
+    DeclRef i hint -> node "decl" [showInt (V.toInt i),hint]
   };
   encodeScopes ids = list (compose showInt V.toInt) ids;
   encodePattern :: SPattern -> String;
   encodePattern pattern =
     case pattern of {
+      SLocalConstructorPattern n fields -> encodePattern (SConstructorPattern n (map (mapOptional binderSpelling) fields));
       SConstructorPattern n names ->
         node "constructor-pattern" ((:) n ((:) (list (optional id) names) []));
+      SLocalAsPattern binder inner -> encodePattern (SAsPattern (binderSpelling binder) inner);
+      SLocalVariablePattern binder -> encodePattern (SDefaultPattern (Just (binderSpelling binder)));
       SDefaultPattern name -> node "default-pattern" ((:) (optional id name) []);
       SNestedPattern n patterns ->
         node "nested-pattern" ((:) n ((:) (list encodePattern patterns) []));
       SAnnotatedPattern n a -> node "annotated-pattern" ((:) n ((:) (encodeAnnotation a) []));
+      SLocalAnnotatedPattern binder a -> encodePattern (SAnnotatedPattern (binderSpelling binder) a);
       SIntPattern n -> node "integer-pattern" ((:) (showInt n) []);
       SAsPattern n pattern -> node "as-pattern" ((:) n ((:) (encodePattern pattern) []));
       SLazyPattern pattern -> node "lazy-pattern" ((:) (encodePattern pattern) []);
       SStringPattern s -> node "string-pattern" ((:) s []);
       SIndexedStringPattern s equal conversion -> node "indexed-string-pattern"
-        [encodeSourceString s,encodeTermRef equal,encodeTermRef conversion];
+        [encodeSourceString s,encodeHookRef equal,encodeHookRef conversion];
       SOverloadedStringPattern s equal fromString ->
         node "overloaded-string-pattern" ((:) (encodeSourceString s) ((:) equal ((:) fromString [])));
       SBoolPattern b -> node "boolean-pattern" ((:) (boolean b) [])
@@ -98,6 +108,14 @@ module Bootstrap.CrateQuery where {
       ((:) packageName ((:) moduleName ((:) file
          ((:) (showInt startLine) ((:) (showInt startColumn)
             ((:) (showInt endLine) ((:) (showInt endColumn) [])))))));
+  evidenceCandidateString :: TermRef -> String;
+  evidenceCandidateString ref = case ref of {
+    LexicalRef name -> name;
+    DeclRef i _ -> "decl:" ++ showInt (V.toInt i);
+    LocalRef (Binder _ hint) -> "free-local:" ++ hint
+  };
+  evidenceCandidateRow :: (,) EvidenceRole TermRef -> (,) EvidenceRole String;
+  evidenceCandidateRow ((,) role ref) = (,) role (evidenceCandidateString ref);
   encodeExpression :: SExpr -> String;
   encodeExpression expression = renderFields (expressionFields expression);
   expressionFields expression = let {
@@ -106,12 +124,24 @@ module Bootstrap.CrateQuery where {
     nested = expressionFields
   } in
     case expression of {
+      SLocalRec _ _ -> nested (Desugar.namedLocalFunction expression);
+      SLocalLambda _ _ _ -> nested (Desugar.namedLocalFunction expression);
+      SLocalLet _ _ _ -> nested (Desugar.namedLocalFunction expression);
+      SLocalUse (Binder _ hint) -> form "free-local" [leaf hint];
       SGlobal i _ -> form "decl" [leaf (showInt (V.toInt i))];
-      SGivenScope names body -> nested (expandWantedScopes names body);
-      SWantedScope d base -> nested (SWantedRefs d (wantedScopeRefs [] base));
+      SGivenScope names body -> case body of {
+        SWantedScope d base -> if validModuleEvidence base
+          then nested (SWantedRefs d (wantedScopeRefs names base))
+          else form "given-scope" [leaf (list id names),nested body];
+        _ -> form "given-scope" [leaf (list id names),nested body]
+      };
+      SWantedScope d base@(CandidateEnvironment _ refs) -> if validModuleEvidence base
+        then nested (SWantedRefs d (wantedScopeRefs [] base))
+        else form "invalid-wanted-scope" [leaf d,
+          leaf (list (\((,) role ref) -> node (encodeRole role) [encodeTermRef ref]) refs)];
       SDeclScope ids body -> form "declaration-scope" [leaf (encodeScopes ids),nested body];
-      SWantedRefs dictionary refs -> form "wanted-declarations"
-        [leaf dictionary,leaf (list (\((,) role ref) -> node (encodeRole role) [encodeTermRef ref]) refs)];
+      SWantedRefs dictionary refs -> form "wanted-refs"
+        [leaf dictionary,leaf (list (compose encodeCandidate evidenceCandidateRow) refs)];
       SVar n -> form "variable" [leaf n];
       SConstructor n -> form "constructor" [leaf n];
       SLam n annotation body -> form "lambda" [leaf n,leaf (optional encodeAnnotation annotation),nested body];
@@ -126,14 +156,16 @@ module Bootstrap.CrateQuery where {
       SBoolLit b -> form "boolean" [leaf (boolean b)];
       SStringLit s -> form "string" [leaf s];
       SPrimitive p -> form "primitive" [leaf (Primitive.primitiveName p)];
-      SCase a branches -> form "case" [nested a,leaf (list encodeAlternative branches)];
+      SCase a branches -> if Desugar.hasLocalPattern branches then nested (Desugar.namedLocalFunction expression)
+        else form "case" [nested a,leaf (list encodeAlternative branches)];
       SSourceDefinition body -> form "source-definition" [nested body];
       SCallSite label span body ->
         form "call-site" [leaf label,leaf (encodeSourceSpan span),nested body];
-      SSharedBind pattern action continuation bindMethod failure ->
-        form "shared-bind" [leaf (encodePattern pattern),nested action,nested continuation,nested bindMethod,nested failure];
-      SDo statements body -> form "do" [leaf (list encodeStatement statements),nested body];
-      SEquations rows -> form "equations" [leaf (list encodeEquation rows)];
+      SSharedBind pattern action continuation bindMethod failure -> if Desugar.hasPatternSlots pattern
+        then nested (Desugar.namedLocalFunction expression) else form "shared-bind" [leaf (encodePattern pattern),nested action,nested continuation,nested bindMethod,nested failure];
+      SDo statements body -> if Desugar.hasLocalDo statements
+        then nested (Desugar.namedLocalFunction expression) else form "do" [leaf (list encodeStatement statements),nested body];
+      SEquations rows -> if Desugar.hasEquationBinders rows then nested (Desugar.namedLocalFunction expression) else form "equations" [leaf (list encodeEquation rows)];
       SLetRec definitions body -> form "letrec" [leaf (list encodeRecursive definitions),nested body];
       SWanted dictionary candidates -> form "wanted" [leaf dictionary,leaf (list encodeCandidate candidates)];
       SChecked ty body -> form "checked" [leaf (encodeType ty),nested body]
@@ -172,7 +204,7 @@ module Bootstrap.CrateQuery where {
   -- node. The ordinary encoders above remain independent format oracles.
   data SourceKey = KeyText String | KeyFields ([] SourceKey)
     | KeyScope ([] ((,) EvidenceRole String))
-    | KeyOwnedScope Int ([] String) ([] ((,) EvidenceRole String));
+    | KeyOwnedScope ScopeOwner ([] String) ([] ((,) EvidenceRole String));
   data FramedKey = FramedText String | FramedFields Int ([] FramedKey);
   keyNode :: String -> [] SourceKey -> SourceKey;
   keyNode tag fields = KeyFields ((:) (KeyText tag) fields);
@@ -184,16 +216,27 @@ module Bootstrap.CrateQuery where {
   expressionKey = expressionKeyWith False;
   expressionKeyWith projected scope expression = let { child = expressionKeyWith projected scope } in case expression of {
     SGivenScope names inner -> case inner of {
-      SWantedScope d (CandidateEnvironment owner refs) -> if projected
-        then keyNode "wanted" [KeyText d,KeyOwnedScope owner names (map (\((,) role ref) -> (,) role (termRefName ref)) refs)]
-        else child (expandWantedScopes names inner);
-      _ -> child (expandWantedScopes names inner)
+      SWantedScope d base@(CandidateEnvironment owner refs) -> if validModuleEvidence base
+        then if projected
+          then keyNode "wanted-refs" [KeyText d,KeyOwnedScope owner names (map evidenceCandidateRow refs)]
+          else child (SWantedRefs d (wantedScopeRefs names base))
+        else keyNode "given-scope" [keyList KeyText names,child inner];
+      _ -> keyNode "given-scope" [keyList KeyText names,child inner]
     };
-    SWantedScope d base -> child (SWantedRefs d (wantedScopeRefs [] base));
+    SWantedScope d base@(CandidateEnvironment owner refs) -> if validModuleEvidence base
+      then if projected
+        then keyNode "wanted-refs" [KeyText d,KeyOwnedScope owner [] (map evidenceCandidateRow refs)]
+        else child (SWantedRefs d (wantedScopeRefs [] base))
+      else keyNode "invalid-wanted-scope" [KeyText d,
+        keyList (\((,) role ref) -> keyNode (encodeRole role) [KeyText (encodeTermRef ref)]) refs];
+    SLocalRec _ _ -> child (Desugar.namedLocalFunction expression);
+    SLocalLambda _ _ _ -> child (Desugar.namedLocalFunction expression);
+    SLocalLet _ _ _ -> child (Desugar.namedLocalFunction expression);
+    SLocalUse (Binder _ hint) -> keyNode "free-local" [KeyText hint];
     SGlobal i _ -> keyNode "decl" [KeyText (showInt (V.toInt i))];
     SDeclScope ids body -> keyNode "declaration-scope" [KeyText (encodeScopes ids),child body];
-    SWantedRefs dictionary refs -> keyNode "wanted-declarations" [KeyText dictionary,
-      keyList (\((,) role ref) -> keyNode (encodeRole role) [KeyText (encodeTermRef ref)]) refs];
+    SWantedRefs dictionary refs -> keyNode "wanted-refs"
+      [KeyText dictionary, scope (map evidenceCandidateRow refs)];
     SVar n -> keyNode "variable" [KeyText n];
     SConstructor n -> keyNode "constructor" [KeyText n];
     SLam n annotation body -> keyNode "lambda"
@@ -209,13 +252,16 @@ module Bootstrap.CrateQuery where {
     SBoolLit b -> keyNode "boolean" [KeyText (boolean b)];
     SStringLit s -> keyNode "string" [KeyText s];
     SPrimitive p -> keyNode "primitive" [KeyText (Primitive.primitiveName p)];
-    SCase a branches -> keyNode "case" [child a, keyList (alternativeKey child) branches];
+    SCase a branches -> if Desugar.hasLocalPattern branches then child (Desugar.namedLocalFunction expression)
+      else keyNode "case" [child a, keyList (alternativeKey child) branches];
     SSourceDefinition body -> keyNode "source-definition" [child body];
     SCallSite label span body -> keyNode "call-site" [KeyText label, KeyText (encodeSourceSpan span), child body];
-    SSharedBind pattern action continuation bindMethod failure -> keyNode "shared-bind"
+    SSharedBind pattern action continuation bindMethod failure -> if Desugar.hasPatternSlots pattern
+      then child (Desugar.namedLocalFunction expression) else keyNode "shared-bind"
       [KeyText (encodePattern pattern), child action, child continuation, child bindMethod, child failure];
-    SDo statements body -> keyNode "do" [keyList (statementKey child) statements, child body];
-    SEquations rows -> keyNode "equations" [keyList (equationKey child) rows];
+    SDo statements body -> if Desugar.hasLocalDo statements
+      then child (Desugar.namedLocalFunction expression) else keyNode "do" [keyList (statementKey child) statements, child body];
+    SEquations rows -> if Desugar.hasEquationBinders rows then child (Desugar.namedLocalFunction expression) else keyNode "equations" [keyList (equationKey child) rows];
     SLetRec definitions body -> keyNode "letrec" [keyList (recursiveKey child) definitions, child body];
     SWanted dictionary candidates -> keyNode "wanted" [KeyText dictionary, scope candidates];
     SChecked ty body -> keyNode "checked" [KeyText (encodeType ty), child body]
@@ -303,10 +349,10 @@ module Bootstrap.CrateQuery where {
   -- Both declaration ranks and lexical names are already canonical here.
   givenCandidates givens base = append (map (\n -> (,) GivenEvidence n) givens) base;
   data PreparedPool = PreparedPool (Map ([] ((,) EvidenceRole String)) ((,,) String String Int)) ([] String)
-    (IntMap (Map ([] String) PreparedField));
+    (ScopeOwnerTable (Map ([] String) PreparedField));
   data PreparedField = PreparedField Int Int FramedKey FramedKey;
   preparedKeyField limit key =
-    case prepareKey limit key (PreparedPool M.empty [] IM.empty) of {
+    case prepareKey limit key (PreparedPool M.empty [] emptyScopeOwnerTable) of {
       (,) (PreparedField _ bytes original pooled) (PreparedPool _ rows _) ->
         if bytes <= limit then concatStringList (framedChunks original [])
         else "F6" ++ Separate.pack [concatStringList (framedChunks pooled []),Separate.pack (reverse rows)]
@@ -319,13 +365,13 @@ module Bootstrap.CrateQuery where {
     -- rank table. The persistent row is still selected by complete ordered
     -- contents, including the canonical spelling of the lexical prefix.
     KeyOwnedScope owner givens base -> case pool of { PreparedPool _ _ handles -> let {
-      byGivens = case IM.lookup owner handles of { Nothing -> M.empty; Just seen -> seen };
+      byGivens = case Dependency.lookupScopeOwner owner handles of { Nothing -> M.empty; Just seen -> seen };
       compareNames = compareList compareString
     } in case M.lookup compareNames givens byGivens of {
       Just field -> (,) field pool;
       Nothing -> case prepareKey limit (KeyScope (givenCandidates givens base)) pool of {
         (,) field (PreparedPool table rows _) -> (,) field (PreparedPool table rows
-          (IM.insert owner (M.insert compareNames givens field byGivens) handles))
+          (Dependency.insertScopeOwner owner (M.insert compareNames givens field byGivens) handles))
       }
     } };
     KeyScope candidates -> case pool of { PreparedPool table rows handles ->
@@ -375,7 +421,7 @@ module Bootstrap.CrateQuery where {
   canonicalField :: Map String String -> Int -> Field -> Field;
   canonicalField env depth field =
     case field of {
-      Parameter n -> Parameter (canonicalReference env n);
+      Parameter n -> Parameter (canonicalLexical env n);
       Function a b -> Function (canonicalField env depth a) (canonicalField env depth b);
       Applied n args -> Applied n (map (canonicalField env depth) args);
       Application a b ->
@@ -413,7 +459,7 @@ module Bootstrap.CrateQuery where {
          ((:)
             (list
                (\((,) n k) ->
-                  node "parameter" ((:) (canonicalReference scope n) ((:) (encodeKind k) [])))
+                  node "parameter" ((:) (canonicalLexical scope n) ((:) (encodeKind k) [])))
                parameters)
             ((:) (list encodeConstructor constructors) [])));
   -- Wire dictionary for the short v7 tag. Its meaning is fixed independently
@@ -559,9 +605,11 @@ module Bootstrap.CrateQuery where {
   -- symbols use a disjoint tagged namespace, so a user's spelling can never
   -- collide with a canonical local binder. Evidence candidates share that
   -- lexical environment, including given dictionaries introduced by lowering.
+  canonicalLexical env name =
+    M.findWithDefault compareString ("global:" ++ name) name env;
   canonicalReference env name =
     if Separate.managedIntrinsicName name then name
-    else M.findWithDefault compareString ("global:" ++ name) name env;
+    else canonicalLexical env name;
   canonicalScope prefix env depth names =
     foldlStrict
       (\scope entry ->
@@ -573,7 +621,7 @@ module Bootstrap.CrateQuery where {
   canonicalTypeIn :: Map String String -> Int -> SType -> SType;
   canonicalTypeIn env depth ty =
     case ty of {
-      STVar n -> STVar (canonicalReference env n);
+      STVar n -> STVar (canonicalLexical env n);
       SArrow a b -> SArrow (canonicalTypeIn env depth a) (canonicalTypeIn env depth b);
       SCon n args -> SCon n (map (canonicalTypeIn env depth) args);
       STypeApp a b -> STypeApp (canonicalTypeIn env depth a) (canonicalTypeIn env depth b);
@@ -592,159 +640,311 @@ module Bootstrap.CrateQuery where {
     let {
       scope = canonicalScope "type:" env depth names
     } in
-    SAnnotation (map (canonicalReference scope) names)
+    SAnnotation (map (canonicalLexical scope) names)
       (canonicalTypeIn scope (depth + length names) ty);
-  leadingTypes :: SType -> [] String;
-  leadingTypes ty =
-    case ty of {
-      SForall Flexible n SBottom body -> (:) n (leadingTypes body);
-      SForall Flexible n (SBottomKind _) body -> (:) n (leadingTypes body);
-      _ -> []
-    };
+  leadingTypes = leadingSignatureVariables;
   smallOrdinalTokens :: V.IndexVec Declaration String;
   smallOrdinalTokens = V.fromList (map (\i -> "ref:" ++ showInt i) (range 0 255));
   ordinalToken i = let { slot = V.toInt i } in if slot >= 0 && slot < 256
     then V.at smallOrdinalTokens i else "ref:" ++ showInt slot;
-  canonicalTermRef rank env ref = case ref of {
-    LexicalRef n -> canonicalReference env n;
-    DeclRef i _ -> ordinalToken (rank i)
+  canonicalEvidenceRef :: IntMap String -> (V.Index Declaration -> V.Index Declaration) -> Map String String -> TermRef -> TermRef;
+  canonicalEvidenceRef slots rank env ref = case ref of {
+    LocalRef (Binder i hint) -> LexicalRef (fromMaybe ("free-local:" ++ hint) (IM.lookup (V.toInt i) slots));
+    LexicalRef n -> LexicalRef (canonicalLexical env n);
+    DeclRef i _ -> let { ordinal = rank i } in DeclRef ordinal (ordinalToken ordinal)
   };
   canonicalPattern = canonicalPatternWith (\i -> i);
   canonicalPatternWith :: (V.Index Declaration -> V.Index Declaration) -> Map String String -> Map String String -> Int -> SPattern -> SPattern;
   canonicalPatternWith rank env types typeDepth pattern =
+    canonicalPatternIn False IM.empty env IM.empty rank env types typeDepth pattern;
+  canonicalPatternIn observable outerSlots outerEnv boundSlots rank boundEnv types typeDepth pattern = let {
+    local (Binder i hint) = fromMaybe ("free-local:" ++ hint) (IM.lookup (V.toInt i) boundSlots);
+    nested = canonicalPatternIn observable outerSlots outerEnv boundSlots rank boundEnv types typeDepth;
+    hookRef ref = case ref of {
+      LocalRef (Binder i hint) -> let { target = fromMaybe ("free-local:" ++ hint) (IM.lookup (V.toInt i) outerSlots) } in
+        LexicalRef (if observable then node "pattern-call" [hint,target] else target);
+      LexicalRef n -> let { target = canonicalReference outerEnv n } in
+        LexicalRef (if observable then node "pattern-call" [n,target] else target);
+      DeclRef i hint -> let { ordinal = rank i } in
+        DeclRef ordinal (if observable then hint else ordinalToken ordinal)
+    };
+    hook name = let { target = canonicalReference outerEnv name } in
+      if observable then node "pattern-call" [name,target] else target
+  } in
     case pattern of {
+      SLocalConstructorPattern n fields ->
+        SConstructorPattern n (map (Separate.mapMaybeValue local) fields);
       SConstructorPattern n names ->
-        SConstructorPattern n (map (Separate.mapMaybeValue (canonicalReference env)) names);
+        SConstructorPattern n (map (Separate.mapMaybeValue (canonicalLexical boundEnv)) names);
+      SLocalVariablePattern binder ->
+        SDefaultPattern (Just (local binder));
       SDefaultPattern name ->
-        SDefaultPattern (Separate.mapMaybeValue (canonicalReference env) name);
+        SDefaultPattern (Separate.mapMaybeValue (canonicalLexical boundEnv) name);
       SNestedPattern n patterns ->
-        SNestedPattern n (map (canonicalPatternWith rank env types typeDepth) patterns);
+        SNestedPattern n (map nested patterns);
+      SLocalAnnotatedPattern binder annotation ->
+        SAnnotatedPattern (local binder) (canonicalAnnotation types typeDepth annotation);
       SAnnotatedPattern n annotation ->
-        SAnnotatedPattern (canonicalReference env n)
+        SAnnotatedPattern (canonicalLexical boundEnv n)
           (canonicalAnnotation types typeDepth annotation);
-      SIndexedStringPattern s equal conversion -> SOverloadedStringPattern s
-        (canonicalTermRef rank env equal) (canonicalTermRef rank env conversion);
+      SIndexedStringPattern s equal conversion -> SIndexedStringPattern s
+        (hookRef equal) (hookRef conversion);
       SOverloadedStringPattern s equal fromString ->
-        SOverloadedStringPattern s (canonicalReference env equal) (canonicalReference env fromString);
-      SAsPattern n pattern ->
-        SAsPattern (canonicalReference env n) (canonicalPatternWith rank env types typeDepth pattern);
-      SLazyPattern pattern -> SLazyPattern (canonicalPatternWith rank env types typeDepth pattern);
+        SOverloadedStringPattern s (hook equal) (hook fromString);
+      SLocalAsPattern binder inner ->
+        SAsPattern (local binder) (nested inner);
+      SAsPattern n inner ->
+        SAsPattern (canonicalLexical boundEnv n) (nested inner);
+      SLazyPattern inner -> SLazyPattern (nested inner);
       _ -> pattern
     };
   canonicalExpression = canonicalExpressionWith (\i -> i);
   canonicalExpressionWith :: (V.Index Declaration -> V.Index Declaration) -> Map String String -> Int -> Map String String -> Int -> SExpr -> SExpr;
   canonicalExpressionWith = canonicalExpressionReading False [];
-  canonicalExpressionReading projected givens rank env depth types typeDepth expression =
+  -- Only a resolver-owned ordinary file group can discard a location spelling
+  -- copied directly from an indexed use. The child still identifies its slot.
+  -- Explicit labels supplied to the general Prepared API stay byte-exact.
+  fileSiteLabel :: Bool -> (Int -> Maybe String) -> String -> SExpr -> String;
+  fileSiteLabel derived lookupSlot label body = if derived then case body of {
+    SLocalUse (Binder i _) -> fromMaybe label (lookupSlot (V.toInt i));
+    _ -> label
+  } else label;
+  canonicalExpressionReading projected givens rank env depth types typeDepth body =
+    canonicalExpressionIn False (evidenceExpression isStackType body) IM.empty projected givens rank env depth types typeDepth body;
+  eqEvidenceRole :: EvidenceRole -> EvidenceRole -> Bool;
+  eqEvidenceRole left right = case left of {
+    GivenEvidence -> case right of { GivenEvidence -> True; _ -> False };
+    SuperclassEvidence -> case right of { SuperclassEvidence -> True; _ -> False };
+    InstanceEvidence -> case right of { InstanceEvidence -> True; _ -> False }
+  };
+  eqValidModuleRefs :: [] ((,) EvidenceRole TermRef) -> [] ((,) EvidenceRole TermRef) -> Bool;
+  eqValidModuleRefs left right = case left of {
+    [] -> null right;
+    (:) ((,) r1 ref1) xs -> case ref1 of {
+      DeclRef i1 _ -> case right of {
+        (:) ((,) r2 ref2) ys -> case ref2 of {
+          DeclRef i2 _ -> if eqEvidenceRole r1 r2 && V.toInt i1 == V.toInt i2
+            then eqValidModuleRefs xs ys else False;
+          _ -> False
+        };
+        [] -> False
+      };
+      _ -> False
+    }
+  };
+  canonicalModuleScopes :: (V.Index Declaration -> V.Index Declaration) -> SExpr ->
+    ScopeOwnerTable ((,) ([] ((,) EvidenceRole TermRef)) ([] ((,) EvidenceRole TermRef)));
+  canonicalModuleScopes rank root = let {
+    canonicalDecl ((,) role ref) = case ref of {
+      DeclRef i _ -> let { ordinal = rank i } in (,) role (DeclRef ordinal (ordinalToken ordinal));
+      _ -> (,) role ref
+    };
+    statementBody stmt acc = case stmt of {
+      SDoBind _ b -> (:) b acc;
+      SDoThen b -> (:) b acc;
+      SDoLet _ _ b -> (:) b acc;
+      SDoLetRec ds -> foldr (\((,,) _ _ r) tail -> (:) r tail) acc ds
+    };
+    next seen pending = case pending of {
+      [] -> seen;
+      (:) expr rest -> visit seen expr rest
+    };
+    visit seen expr rest = case expr of {
+      SWantedScope _ base@(CandidateEnvironment owner refs) ->
+        case Dependency.lookupScopeOwner owner seen of {
+          Just _ -> next seen rest;
+          Nothing -> if validModuleEvidence base
+            then let { updated = Dependency.insertScopeOwner owner ((,) refs (map canonicalDecl refs)) seen }
+              in seq updated (next updated rest)
+            else next seen rest
+        };
+      SApp a b -> visit seen a ((:) b rest);
+      SLet _ a b -> visit seen a ((:) b rest);
+      SLocalLet _ a b -> visit seen a ((:) b rest);
+      SLam _ _ b -> visit seen b rest;
+      SLocalLambda _ _ b -> visit seen b rest;
+      SBindDictionaries _ b -> visit seen b rest;
+      SGivenScope _ b -> visit seen b rest;
+      SDeclScope _ b -> visit seen b rest;
+      SAnn b _ -> visit seen b rest;
+      SSignature b _ -> visit seen b rest;
+      SChecked _ b -> visit seen b rest;
+      SSourceDefinition b -> visit seen b rest;
+      SCallSite _ _ b -> visit seen b rest;
+      SCase a bs -> visit seen a (foldr (\(SAlternative _ b) acc -> (:) b acc) rest bs);
+      SEquations rows -> next seen (foldr (\((,) _ b) acc -> (:) b acc) rest rows);
+      SLetRec defs b -> next seen (foldr (\((,,) _ _ r) acc -> (:) r acc) ((:) b rest) defs);
+      SLocalRec defs b -> next seen (foldr (\((,,) _ _ r) acc -> (:) r acc) ((:) b rest) defs);
+      SSharedBind _ a c m f -> visit seen a ((:) c ((:) m ((:) f rest)));
+      SDo stmts b -> next seen (foldr statementBody ((:) b rest) stmts);
+      _ -> next seen rest
+    }
+  } in visit emptyScopeOwnerTable root [];
+  canonicalExpressionIn derived observable slots projected givens rank env depth types typeDepth expression =
+    canonicalExpressionWithScopes
+      (if projected then canonicalModuleScopes rank expression else emptyScopeOwnerTable)
+      derived observable slots projected givens rank env depth types typeDepth expression;
+  canonicalExpressionWithScopes sharedScopes derived observable slots projected givens rank env depth types typeDepth expression =
     let {
-      child = canonicalExpressionReading projected givens rank env depth types typeDepth
-    } in
-    case expression of {
-      SGivenScope names body -> canonicalExpressionReading projected names rank env depth types typeDepth body;
-      SWantedScope dictionary base@(CandidateEnvironment owner refs) -> if projected then let {
-        names = map (canonicalReference env) givens;
-        canonical ((,) role ref) = (,) role (case ref of {
-          DeclRef i _ -> let { ordinal = rank i } in DeclRef ordinal (ordinalToken ordinal);
-          LexicalRef name -> LexicalRef (canonicalReference env name)
-        })
-      } in SGivenScope names (SWantedScope dictionary (CandidateEnvironment owner (map canonical refs)))
-      else child (SWantedRefs dictionary (wantedScopeRefs givens base));
-      SGlobal i _ -> SVar (ordinalToken (rank i));
-      SDeclScope ids body -> SDeclScope (map rank ids) (child body);
-      SWantedRefs dictionary refs -> SWanted dictionary (map (\((,) role ref) ->
-        (,) role (canonicalTermRef rank env ref)) refs);
-      SVar n -> SVar (canonicalReference env n);
-      SLam n annotation body ->
-        SLam ("local:" ++ showInt depth)
-          (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
-          (canonicalExpressionReading projected givens rank (M.insert compareString n ("local:" ++ showInt depth) env)
-             (depth + 1)
-             types
-             typeDepth
-             body);
+      go activeSlots activeGivens activeEnv activeDepth =
+        canonicalExpressionWithScopes sharedScopes derived observable activeSlots projected activeGivens rank activeEnv activeDepth types typeDepth;
+      child = go slots givens env depth;
+      -- planReference uses the occurrence spelling when no source site is active.
+      reference display canonical = if observable then SCallSite display fallbackSpan (SVar canonical) else SVar canonical;
+      signedBody activeSlots activeEnv level annotation body = let {
+        names = case annotation of { SAnnotation [] ty -> leadingTypes ty; _ -> [] }
+      } in canonicalExpressionWithScopes sharedScopes derived observable activeSlots projected givens rank activeEnv level
+        (canonicalScope "type:" types typeDepth names) (typeDepth + length names) body;
+      signature activeSlots activeEnv level body annotation = SSignature (signedBody activeSlots activeEnv level annotation body)
+        (canonicalAnnotation types typeDepth annotation);
+      bindSlot ((,,,) activeSlots activeEnv seenHints ordinal) (Binder i hint) =
+        case M.lookup compareString hint seenHints of {
+          Just existing -> (,,,) (IM.insert (V.toInt i) existing activeSlots) activeEnv seenHints ordinal;
+          Nothing -> let { token = "local:" ++ showInt ordinal } in
+            (,,,) (IM.insert (V.toInt i) token activeSlots) activeEnv (M.insert compareString hint token seenHints) (ordinal + 1)
+        };
+      bindName ((,,,) activeSlots activeEnv seenHints ordinal) name =
+        case M.lookup compareString name seenHints of {
+          Just existing -> (,,,) activeSlots (M.insert compareString name existing activeEnv) seenHints ordinal;
+          Nothing -> let { token = "local:" ++ showInt ordinal } in
+            (,,,) activeSlots (M.insert compareString name token activeEnv) (M.insert compareString name token seenHints) (ordinal + 1)
+        };
+      bindPattern state pattern = case pattern of {
+        SLocalAsPattern binder inner -> bindPattern (bindSlot state binder) inner;
+        SAsPattern name inner -> bindPattern (bindName state name) inner;
+        SLazyPattern inner -> bindPattern state inner;
+        SLocalVariablePattern binder -> bindSlot state binder;
+        SLocalAnnotatedPattern binder _ -> bindSlot state binder;
+        SLocalConstructorPattern _ fields -> foldlStrict bindSlot state (catMaybes fields);
+        SDefaultPattern name -> case name of { Just n -> bindName state n; Nothing -> state };
+        SAnnotatedPattern name _ -> bindName state name;
+        SConstructorPattern _ names -> foldlStrict bindName state (catMaybes names);
+        SNestedPattern _ patterns -> foldlStrict bindPattern state patterns;
+        _ -> state
+      };
+      bindPatterns = foldlStrict bindPattern ((,,,) slots env M.empty depth);
+      localName activeSlots (Binder i hint) = fromMaybe ("free-local:" ++ hint) (IM.lookup (V.toInt i) activeSlots);
+      arm (SAlternative pattern body) = case bindPatterns [pattern] of {
+        (,,,) insideSlots insideEnv _ nextDepth -> SAlternative
+          (canonicalPatternIn observable slots env insideSlots rank insideEnv types typeDepth pattern)
+          (go insideSlots givens insideEnv nextDepth body)
+      };
+      equationRow ((,) patterns body) = case bindPatterns patterns of {
+        (,,,) insideSlots insideEnv _ nextDepth -> (,)
+          (map (canonicalPatternIn observable slots env insideSlots rank insideEnv types typeDepth) patterns)
+          (go insideSlots givens insideEnv nextDepth body)
+      }
+    } in case expression of {
+      SGivenScope names body -> let {
+        resolved = map (canonicalLexical env) names;
+        ordered = nubBy eqString resolved;
+        inner = go slots resolved env depth body
+      } in if null ordered then inner else
+        if leadingGivenObserved ordered inner
+        then inner else SGivenScope ordered inner;
+      SWantedScope dictionary base@(CandidateEnvironment owner refs) ->
+        if projected then
+          case Dependency.lookupScopeOwner owner sharedScopes of {
+            Just ((,) origRefs sharedRefs) ->
+              if eqValidModuleRefs refs origRefs
+              then SGivenScope givens (SWantedScope dictionary (CandidateEnvironment owner sharedRefs))
+              else SGivenScope givens (SWantedScope dictionary (CandidateEnvironment owner
+                (map (\((,) role ref) -> (,) role (canonicalEvidenceRef slots rank env ref)) refs)));
+            Nothing -> SGivenScope givens (SWantedScope dictionary (CandidateEnvironment owner
+              (map (\((,) role ref) -> (,) role (canonicalEvidenceRef slots rank env ref)) refs)))
+          }
+        else let {
+          canonical ((,) role ref) = (,) role (canonicalEvidenceRef slots rank env ref)
+        } in if not (validModuleEvidence base)
+          then SGivenScope givens (SWantedScope dictionary (CandidateEnvironment owner (map canonical refs)))
+          else SWantedRefs dictionary (append (map (\name -> (,) GivenEvidence (LexicalRef name)) givens)
+            (map canonical refs));
+      SLocalRec defs body -> let {
+        bind ((,) seen n) ((,,) (Binder i _) _ _) = (,) (IM.insert (V.toInt i) ("local:" ++ showInt n) seen) (n + 1);
+        nest inside next ((,,) b mode rhs) = case mode of {
+          InferRecursive -> (,,) (localName inside b) mode (go inside givens env next rhs);
+          CheckRecursive annotation -> (,,) (localName inside b) (CheckRecursive (canonicalAnnotation types typeDepth annotation))
+            (signedBody inside env next annotation rhs)
+        }
+      } in case foldlStrict bind ((,) slots depth) defs of {
+        (,) inside next -> SLetRec (map (nest inside next) defs) (go inside givens env next body)
+      };
+      SLocalLambda (Binder i _) annotation body -> let { name = "local:" ++ showInt depth } in
+        SLam name (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
+          (go (IM.insert (V.toInt i) name slots) givens env (depth + 1) body);
+      SLocalLet (Binder i _) rhs body -> let { name = "local:" ++ showInt depth } in
+        SLet name (child rhs) (go (IM.insert (V.toInt i) name slots) givens env (depth + 1) body);
+      SLocalUse binder@(Binder i hint) -> case IM.lookup (V.toInt i) slots of {
+        Just name -> reference hint name;
+        Nothing -> if observable then SCallSite hint fallbackSpan (SLocalUse binder) else SLocalUse binder
+      };
+      SGlobal i hint -> let { ordinal = rank i; target = SGlobal ordinal (ordinalToken ordinal) } in
+        if observable then SCallSite hint fallbackSpan target else target;
+      SDeclScope ids body -> let {
+        ranked = map rank ids;
+        declRecursive i ((,,) _ mode rhs) = case mode of {
+          InferRecursive -> (,,) (ordinalToken (rank i)) InferRecursive (child rhs);
+          CheckRecursive annotation -> (,,) (ordinalToken (rank i))
+            (CheckRecursive (canonicalAnnotation types typeDepth annotation))
+            (signedBody slots env depth annotation rhs)
+        }
+      } in case (,) ids body of {
+        (,) [i] (SLam _ annotation rhs) ->
+          SDeclScope ranked (SLam (ordinalToken (rank i))
+            (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
+            (child rhs));
+        (,) [i] (SLet _ a b) ->
+          SDeclScope ranked (SLet (ordinalToken (rank i)) (child a) (child b));
+        (,) _ (SLetRec definitions rhs) -> if length ids == length definitions
+          then SDeclScope ranked (SLetRec (zipWith declRecursive ids definitions) (child rhs))
+          else SDeclScope ranked (child body);
+        _ -> SDeclScope ranked (child body)
+      };
+      SWantedRefs dictionary refs -> SWantedRefs dictionary (map (\((,) role ref) ->
+        (,) role (canonicalEvidenceRef slots rank env ref)) refs);
+      SVar n -> reference n (canonicalReference env n);
+      SLam n annotation body -> let { name = "local:" ++ showInt depth } in
+        SLam name (Separate.mapMaybeValue (canonicalAnnotation types typeDepth) annotation)
+          (go slots givens (M.insert compareString n name env) (depth + 1) body);
       SBindDictionaries names body -> let {
         nextDepth = depth + length names;
         binders = map (\i -> "local:" ++ showInt i) (range depth (nextDepth - 1));
         scope = canonicalScope "local:" env depth names
-      } in SBindDictionaries binders
-        (canonicalExpressionReading projected givens rank scope nextDepth types typeDepth body);
+      } in SBindDictionaries binders (go slots givens scope nextDepth body);
       SApp a b -> SApp (child a) (child b);
-      SApplyDictionaries f names -> SApplyDictionaries (LexicalRef (canonicalTermRef rank env f))
-        (map (canonicalReference env) names);
-      SLet n a b ->
-        SLet ("local:" ++ showInt depth) (child a)
-          (canonicalExpressionReading projected givens rank (M.insert compareString n ("local:" ++ showInt depth) env)
-             (depth + 1)
-             types
-             typeDepth
-             b);
+      SApplyDictionaries f names -> SApplyDictionaries (canonicalEvidenceRef slots rank env f)
+        (map (canonicalLexical env) names);
+      SLet n a b -> let { name = "local:" ++ showInt depth } in
+        SLet name (child a) (go slots givens (M.insert compareString n name env) (depth + 1) b);
       SAnn a annotation -> SAnn (child a) (canonicalAnnotation types typeDepth annotation);
-      SSignature a annotation ->
-        let {
-          names = case annotation of {
-            SAnnotation [] ty -> leadingTypes ty;
-            _ -> []
-          }
-        } in
-        SSignature
-          (canonicalExpressionReading projected givens rank env depth (canonicalScope "type:" types typeDepth names)
-             (typeDepth + length names) a)
-          (canonicalAnnotation types typeDepth annotation);
-      SCase a branches ->
-        SCase (child a)
-          (map
-             (\(SAlternative pattern body) ->
-                let {
-                  names = Desugar.patternVariables pattern
-                } in
-                let {
-                  scope = canonicalScope "local:" env depth names
-                } in
-                SAlternative (canonicalPatternWith rank scope types typeDepth pattern)
-                  (canonicalExpressionReading projected givens rank scope (depth + length names) types typeDepth body))
-             branches);
-      SEquations rows ->
-        SEquations
-          (map
-             (\((,) patterns body) ->
-                let {
-                  names = concatMap Desugar.patternVariables patterns
-                } in
-                let {
-                  scope = canonicalScope "local:" env depth names
-                } in
-                (,) (map (canonicalPatternWith rank scope types typeDepth) patterns)
-                  (canonicalExpressionReading projected givens rank scope (depth + length names) types typeDepth body))
-             rows);
+      SSignature a annotation -> signature slots env depth a annotation;
+      SCase a branches -> SCase (child a) (map arm branches);
+      SEquations rows -> SEquations (map equationRow rows);
       SSourceDefinition body -> SSourceDefinition (child body);
-      SCallSite label span body -> SCallSite label span (child body);
-      SSharedBind pattern action continuation bindMethod failure ->
-        let { names = Desugar.patternVariables pattern } in
-        let { scope = canonicalScope "local:" env depth names } in
-        SSharedBind (canonicalPatternWith rank scope types typeDepth pattern) (child action)
-          (canonicalExpressionReading projected givens rank scope (depth + length names) types typeDepth continuation)
-          (child bindMethod) (child failure);
+      SCallSite label span body -> SCallSite (fileSiteLabel derived (\i -> IM.lookup i slots) label body) span
+        (canonicalExpressionWithScopes sharedScopes derived False slots projected givens rank env depth types typeDepth body);
+      SSharedBind pattern action continuation bindMethod failure -> case arm (SAlternative pattern continuation) of {
+        SAlternative canonicalPat canonicalCont ->
+          SSharedBind canonicalPat (child action) canonicalCont (child bindMethod) (child failure)
+      };
       SDo _ _ -> child (Desugar.desugarDo expression);
       SLetRec definitions body ->
         let {
-          names = map (\((,,) n _ _) -> n) definitions
+          names = map (\((,,) n _ _) -> n) definitions;
+          scope = canonicalScope "local:" env depth names;
+          nextDepth = depth + length names
         } in
-        let {
-          scope = canonicalScope "local:" env depth names
-        } in
-        let {
-          nextDepth = (depth + length names)
-        } in
-        SLetRec (map (canonicalRecursiveReading projected givens rank scope nextDepth types typeDepth) definitions)
-          (canonicalExpressionReading projected givens rank scope nextDepth types typeDepth body);
+        SLetRec (map (canonicalRecursiveWithScopes sharedScopes derived observable slots projected givens rank scope nextDepth types typeDepth) definitions)
+          (go slots givens scope nextDepth body);
       SWanted dictionary candidates ->
         SWanted dictionary
-          (map (\((,) role n) -> (,) role (canonicalReference env n)) candidates);
+          (map (\((,) role n) -> (,) role (canonicalLexical env n)) candidates);
       SChecked ty body ->
         let {
           names = leadingTypes ty
         } in
         SChecked (canonicalTypeIn types typeDepth ty)
-          (canonicalExpressionReading projected givens rank env depth (canonicalScope "type:" types typeDepth names)
+          (canonicalExpressionWithScopes sharedScopes derived observable slots projected givens rank env depth (canonicalScope "type:" types typeDepth names)
              (typeDepth + length names)
              body);
       _ -> expression
@@ -755,11 +955,17 @@ module Bootstrap.CrateQuery where {
                         Map String String ->
                         Int -> (,,) String RecursiveMode SExpr -> (,,) String RecursiveMode SExpr;
   canonicalRecursiveWith = canonicalRecursiveReading False [];
-  canonicalRecursiveReading projected givens rank env depth types typeDepth ((,,) n mode body) =
+  canonicalRecursiveReading projected givens rank env depth types typeDepth member@((,,) _ mode body) =
+    canonicalRecursiveIn False (evidenceRecursive isStackType mode body) IM.empty projected givens rank env depth types typeDepth member;
+  canonicalRecursiveIn derived observable slots projected givens rank env depth types typeDepth member@((,,) _ _ body) =
+    canonicalRecursiveWithScopes
+      (if projected then canonicalModuleScopes rank body else emptyScopeOwnerTable)
+      derived observable slots projected givens rank env depth types typeDepth member;
+  canonicalRecursiveWithScopes sharedScopes derived observable slots projected givens rank env depth types typeDepth ((,,) n mode body) =
     case mode of {
       InferRecursive ->
-        (,,) (canonicalReference env n) InferRecursive
-          (canonicalExpressionReading projected givens rank env depth types typeDepth body);
+        (,,) (canonicalLexical env n) InferRecursive
+          (canonicalExpressionWithScopes sharedScopes derived observable slots projected givens rank env depth types typeDepth body);
       CheckRecursive annotation ->
         let {
           names =
@@ -768,9 +974,9 @@ module Bootstrap.CrateQuery where {
               _ -> []
             }
         } in
-        (,,) (canonicalReference env n)
+        (,,) (canonicalLexical env n)
           (CheckRecursive (canonicalAnnotation types typeDepth annotation))
-          (canonicalExpressionReading projected givens rank env depth (canonicalScope "type:" types typeDepth names)
+          (canonicalExpressionWithScopes sharedScopes derived observable slots projected givens rank env depth (canonicalScope "type:" types typeDepth names)
              (typeDepth + length names)
              body)
     };
@@ -782,10 +988,14 @@ module Bootstrap.CrateQuery where {
     }
   } in visit (canonicalScope "type:" M.empty 0 names) (length names);
   canonicalMemberIn = canonicalMemberReading False;
-  canonicalMemberReading projected rank globals owner ((,,) n annotation body) =
+  canonicalMemberReading = canonicalFileMember False;
+  memberObservesStack ((,,) _ annotation body) =
+    evidenceAnnotation isStackType annotation || evidenceExpression isStackType body;
+  canonicalFileMember derived projected rank globals owner member@((,,) n annotation body) =
     (,,) (owner n) (Separate.mapMaybeValue (canonicalAnnotation M.empty 0) annotation)
       (memberTypeScope annotation (\types typeDepth ->
-        canonicalExpressionReading projected [] rank globals 0 types typeDepth body));
+        canonicalExpressionIn derived (memberObservesStack member)
+          IM.empty projected [] rank globals 0 types typeDepth body));
   -- The table is ordered by defining identity. Its ordinals belong only
   -- to this Prepared value, independently of resolver slot order or crate.
   data ReferenceTable = ReferenceTable ([] String) (Map String String)
@@ -793,8 +1003,11 @@ module Bootstrap.CrateQuery where {
   referenceDefinitions (ReferenceTable keys _ _) = keys;
   referenceToken (ReferenceTable _ names _) name = M.findWithDefault compareString name name names;
   referenceMember = referenceMemberReading False;
-  referenceMemberReading projected table@(ReferenceTable _ names ranks) =
-    canonicalMemberReading projected (\i -> M.get Source.compareDecl i ranks) names (referenceToken table);
+  referenceMemberReading = referenceFileMember False;
+  referenceFileMember = referenceFileMemberIn False;
+  referenceFileMemberIn indexed derived projected table@(ReferenceTable _ names ranks) =
+    canonicalFileMember derived projected (\i -> M.get Source.compareDecl i ranks)
+      (if indexed then M.empty else names) (referenceToken table);
   referenceTable slots prepared = referenceTableUsing slots prepared
     (append (Source.groupOriginal prepared) (Source.groupMembers prepared));
   referenceTableUsing = referenceTableReading Dependency.querySyntaxRefs;
@@ -869,6 +1082,9 @@ module Bootstrap.CrateQuery where {
         SChecked ty inner -> annotated (Dependency.observeType ty) inner;
         SLet _ rhs inner -> visit rhs ((:) inner pending) types constructors;
         SConstructor name -> let { cs = remember constructors name } in seq cs (next types cs);
+        SLocalLambda _ a inner -> annotated (Dependency.observeOptional a) inner;
+        SLocalLet _ rhs inner -> visit rhs ((:) inner pending) types constructors;
+        SLocalUse _ -> next types constructors;
         SVar _ -> next types constructors; SGlobal _ _ -> next types constructors;
         SPrimitive _ -> next types constructors; SIntLit _ -> next types constructors;
         SBoolLit _ -> next types constructors; SStringLit _ -> next types constructors;

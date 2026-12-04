@@ -68,6 +68,10 @@ module NamedQueryModel where {
   encodePattern :: SPattern -> String;
   encodePattern pattern =
     case pattern of {
+      SLocalAsPattern _ _ -> outsideNamedDomain;
+      SLocalVariablePattern _ -> outsideNamedDomain;
+      SLocalConstructorPattern _ _ -> outsideNamedDomain;
+      SLocalAnnotatedPattern _ _ -> outsideNamedDomain;
       SIndexedStringPattern _ _ _ -> outsideNamedDomain;
       SConstructorPattern n names ->
         node "constructor-pattern" ((:) n ((:) (list (optional id) names) []));
@@ -107,6 +111,10 @@ module NamedQueryModel where {
   inlineScopeKey candidates = keyList (\candidate -> KeyText (encodeCandidate candidate)) candidates;
   expressionKey :: ([] ((,) EvidenceRole String) -> SourceKey) -> SExpr -> SourceKey;
   expressionKey scope expression = let { child = expressionKey scope } in case expression of {
+      SLocalLambda _ _ _ -> outsideNamedDomain;
+      SLocalLet _ _ _ -> outsideNamedDomain;
+      SLocalRec _ _ -> outsideNamedDomain;
+      SLocalUse _ -> outsideNamedDomain;
       SGlobal _ _ -> outsideNamedDomain;
       SDeclScope _ _ -> outsideNamedDomain;
       SWantedRefs _ _ -> outsideNamedDomain;
@@ -327,6 +335,10 @@ module NamedQueryModel where {
   canonicalPattern :: Map String String -> Map String String -> Int -> SPattern -> SPattern;
   canonicalPattern env types typeDepth pattern =
     case pattern of {
+      SLocalAsPattern _ _ -> outsideNamedDomain;
+      SLocalVariablePattern _ -> outsideNamedDomain;
+      SLocalConstructorPattern _ _ -> outsideNamedDomain;
+      SLocalAnnotatedPattern _ _ -> outsideNamedDomain;
       SIndexedStringPattern _ _ _ -> outsideNamedDomain;
       SConstructorPattern n names ->
         SConstructorPattern n (map (Separate.mapMaybeValue (canonicalReference env)) names);
@@ -350,6 +362,10 @@ module NamedQueryModel where {
       child = canonicalExpression env depth types typeDepth
     } in
     case expression of {
+      SLocalLambda _ _ _ -> outsideNamedDomain;
+      SLocalLet _ _ _ -> outsideNamedDomain;
+      SLocalRec _ _ -> outsideNamedDomain;
+      SLocalUse _ -> outsideNamedDomain;
       SGlobal _ _ -> outsideNamedDomain;
       SDeclScope _ _ -> outsideNamedDomain;
       SWantedRefs _ _ -> outsideNamedDomain;
