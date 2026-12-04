@@ -9,6 +9,7 @@ import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Analysis as A
+import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
@@ -489,8 +490,104 @@ intBitwiseTotalChecks = do
   check "negative literal shift inside constructor field stays suspended" True
     ("call ptr @mlf_thunk(" `isInfixOf` negIr || "call ptr @mlf.allocate.thunk" `isInfixOf` negIr)
 
+unboxedInt64Checks :: IO ()
+unboxedInt64Checks = do
+  let ir term = case Codegen.generatePreparedProgram True S.empty M.empty M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      mix64Body = prim T.PXorInt
+        [ prim T.PAddInt
+            [ prim T.PMulInt [var 1, T.XEInt 6364136223846793005]
+            , prim T.PAddInt [var 2, T.XEInt 1442695040888963407]
+            ]
+        , prim T.PUnsignedShiftRInt [var 1, T.XEInt 17]
+        ]
+      goInt64 = T.XELet (name 10) (T.XEAbs (name 1) (T.XEAbs (name 2) mix64Body))
+        (T.XELetRec
+          [ ( name 11
+            , T.XEAbs (name 3) (T.XEAbs (name 4)
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 3, T.XEInt 0]
+                  , var 4
+                  , T.XELet (name 5) (T.XEApp (T.XEApp (var 10) (var 4)) (var 3))
+                      (prim T.PSeq [var 5, T.XEApp (T.XEApp (var 11) (prim T.PSubInt [var 3, T.XEInt 1])) (var 5)])
+                  ]))
+            )
+          ]
+          (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEApp (T.XEApp (var 11) (var 6)) (var 7)))))
+      goLazy = T.XELet (name 10) (T.XEAbs (name 1) (T.XEAbs (name 2) mix64Body))
+        (T.XELetRec
+          [ ( name 12
+            , T.XEAbs (name 8) (T.XEAbs (name 3) (T.XEAbs (name 4)
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 3, T.XEInt 0]
+                  , var 4
+                  , T.XELet (name 5) (T.XEApp (T.XEApp (var 10) (var 4)) (var 3))
+                      (prim T.PSeq [var 5, T.XEApp (T.XEApp (T.XEApp (var 12) (var 8)) (prim T.PSubInt [var 3, T.XEInt 1])) (var 5)])
+                  ])))
+            )
+          ]
+          (T.XEAbs (name 9) (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEApp (T.XEApp (T.XEApp (var 12) (var 9)) (var 6)) (var 7))))))
+      -- Non-terminating loop where acc is NOT demanded before recursing -> must NOT unbox acc!
+      infLoop = T.XELetRec
+        [ ( name 13
+          , T.XEAbs (name 3) (T.XEAbs (name 4)
+              (prim T.PIfThenElse
+                [ prim T.PEqInt [var 3, T.XEInt 0]
+                , var 4
+                , T.XEApp (T.XEApp (var 13) (prim T.PSubInt [var 3, T.XEInt 1])) (var 4)
+                ]))
+          )
+        ]
+        (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEApp (T.XEApp (var 13) (var 6)) (var 7))))
+      -- Polymorphic identity -> must NOT be admitted!
+      polyId = T.XELet (name 14) (T.XEAbs (name 1) (var 1)) (T.XEAbs (name 2) (T.XEApp (var 14) (var 2)))
+      -- Lazy dead quotInt 1 0 in let -> must NOT be admitted!
+      lazyDeadDiv = T.XELet (name 15)
+        (T.XEAbs (name 1)
+          (T.XELet (name 2) (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
+            (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0], T.XEInt 42, var 2])))
+        (T.XEAbs (name 3) (T.XEApp (var 15) (var 3)))
+      -- Strict partial quotInt -> admitted with [True, True] and guards /0 & INT64_MIN / -1!
+      strictQuot = T.XELet (name 16)
+        (T.XEAbs (name 1) (T.XEAbs (name 2) (prim T.PQuotInt [var 1, var 2])))
+        (T.XEAbs (name 3) (T.XEAbs (name 4) (T.XEApp (T.XEApp (var 16) (var 3)) (var 4))))
+      plansOf term = K.int64Workers (A.analyze term) S.empty
+      toMaybe m = case m of { T.Nothing -> Nothing; T.Just x -> Just x }
+  check "mix64 and recursive int64 loop both get [True, True] i64 plans"
+    (Just [True, True], Just [True, True])
+    (toMaybe (M.lookup O.compareName (name 10) (plansOf goInt64)), toMaybe (M.lookup O.compareName (name 11) (plansOf goInt64)))
+  check "goLazy gets mixed [False, True, True] i64 plan preserving lazy unused param"
+    (Just [False, True, True])
+    (toMaybe (M.lookup O.compareName (name 12) (plansOf goLazy)))
+  check "infinite loop without pre-recursion acc demand is rejected from i64 workers"
+    False
+    (M.member O.compareName (name 13) (plansOf infLoop))
+  check "polymorphic identity is rejected from i64 workers"
+    False
+    (M.member O.compareName (name 14) (plansOf polyId))
+  check "lazy dead quotInt 1 0 in let is rejected from i64 workers"
+    False
+    (M.member O.compareName (name 15) (plansOf lazyDeadDiv))
+  check "strict quotInt worker gets [True, True] i64 plan"
+    (Just [True, True])
+    (toMaybe (M.lookup O.compareName (name 16) (plansOf strictQuot)))
+  goIr <- ir goInt64
+  quotIr <- ir strictQuot
+  check "goInt64 emits @mlf.i64 workers with raw i64 ops and musttail call i64" True
+    ("define private i64 @mlf.i64.10(i64 %a0, i64 %a1)" `isInfixOf` goIr &&
+     "define private i64 @mlf.i64.11(i64 %a0, i64 %a1)" `isInfixOf` goIr &&
+     "musttail call i64 @mlf.i64.11(" `isInfixOf` goIr &&
+     "mul i64 " `isInfixOf` goIr &&
+     "lshr i64 " `isInfixOf` goIr)
+  check "strict quotInt i64 worker emits sdiv i64 with zero and INT64_MIN/-1 guards" True
+    ("define private i64 @mlf.i64.16(i64 %a0, i64 %a1)" `isInfixOf` quotIr &&
+     "sdiv i64 " `isInfixOf` quotIr &&
+     "icmp eq i64 " `isInfixOf` quotIr &&
+     "-9223372036854775808" `isInfixOf` quotIr)
+
 run :: IO ()
-run = intBitwiseTotalChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = unboxedInt64Checks >> intBitwiseTotalChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
