@@ -596,6 +596,36 @@ unboxedInt64Checks = do
               T.XEApp (T.XEApp (var 21) (var 4)) (var 5)]))))
           (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEAbs (name 8)
             (T.XEApp (T.XEApp (T.XEApp (var 22) (var 6)) (var 7)) (var 8))))))
+      -- Edge case 5 (Auditor IntRec dead): nested lazy let chain before branch
+      -- f n = let u = quotInt 1 0; v = addInt u u in if eqInt n 0 then 7 else addInt v v
+      nestedDeadLet = T.XELet (name 23)
+        (T.XEAbs (name 1)
+          (T.XELet (name 2) (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
+            (T.XELet (name 3) (prim T.PAddInt [var 2, var 2])
+              (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0], T.XEInt 7, prim T.PAddInt [var 3, var 3]]))))
+        (T.XEAbs (name 4) (T.XEApp (var 23) (var 4)))
+      -- Edge case 6 (Auditor IntOrder quotInt (-1) barrier):
+      -- g x y n = seq (quotInt x (-1)) (seq (addInt x y) (if eqInt n 0 then addInt x y else g x y (subInt n 1)))
+      -- MUST NOT force y or n before quotInt x (-1) runs!
+      quotNeg1Order = T.XELetRec
+        [(name 24, T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3)
+          (prim T.PSeq [prim T.PQuotInt [var 1, T.XEInt (-1)],
+            prim T.PSeq [prim T.PAddInt [var 1, var 2],
+              prim T.PIfThenElse [prim T.PEqInt [var 3, T.XEInt 0], prim T.PAddInt [var 1, var 2],
+                T.XEApp (T.XEApp (T.XEApp (var 24) (var 1)) (var 2)) (prim T.PSubInt [var 3, T.XEInt 1])]]]))))]
+        (T.XEAbs (name 4) (T.XEAbs (name 5) (T.XEAbs (name 6)
+          (T.XEApp (T.XEApp (T.XEApp (var 24) (var 4)) (var 5)) (var 6)))))
+      -- Edge case 7 (Auditor intrecurtotal): recursive callee can diverge, MUST NOT be hoisted before branch!
+      -- spin x = if eqInt x 0 then spin x else addInt x 1
+      -- h n = let u = spin n in if eqInt n 0 then 7 else addInt u u
+      divergingCalleeLet = T.XELetRec
+        [(name 25, T.XEAbs (name 1)
+          (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0], T.XEApp (var 25) (var 1), prim T.PAddInt [var 1, T.XEInt 1]]))]
+        (T.XELet (name 26)
+          (T.XEAbs (name 2)
+            (T.XELet (name 3) (T.XEApp (var 25) (var 2))
+              (prim T.PIfThenElse [prim T.PEqInt [var 2, T.XEInt 0], T.XEInt 7, prim T.PAddInt [var 3, var 3]])))
+          (T.XEAbs (name 4) (T.XEApp (var 26) (var 4))))
       plansOf term = K.int64Workers (A.analyze term) S.empty
       planOf n term = case M.lookup O.compareName (name n) (plansOf term) of
         T.Nothing -> Nothing
@@ -633,6 +663,15 @@ unboxedInt64Checks = do
   check "caller passing unforced ptr Bool to callee expecting forced ptr Bool is rejected"
     (Just ([False, True], [1, 2]), Nothing)
     (planOf 21 unforcedPtrCall, planOf 22 unforcedPtrCall)
+  check "nested lazy dead let chain (u = quotInt 1 0; v = u + u) is rejected from i64 workers"
+    Nothing
+    (planOf 23 nestedDeadLet)
+  check "seq (quotInt x (-1)) acts as partial barrier preventing forcing y/n ahead of overflow"
+    Nothing
+    (planOf 24 quotNeg1Order)
+  check "lazy let calling recursive worker (spin n) before branch is rejected from i64 workers"
+    Nothing
+    (planOf 26 divergingCalleeLet)
   goIr <- ir goInt64
   quotIr <- ir strictQuot
   h3Ir <- ir boolNotEntryStrict
