@@ -9,6 +9,7 @@ import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Analysis as A
+import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
@@ -489,8 +490,208 @@ intBitwiseTotalChecks = do
   check "negative literal shift inside constructor field stays suspended" True
     ("call ptr @mlf_thunk(" `isInfixOf` negIr || "call ptr @mlf.allocate.thunk" `isInfixOf` negIr)
 
+unboxedInt64Checks :: IO ()
+unboxedInt64Checks = do
+  let ir term = case Codegen.generatePreparedProgram True S.empty M.empty M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      mix64Body = prim T.PXorInt
+        [ prim T.PAddInt
+            [ prim T.PMulInt [var 1, T.XEInt 6364136223846793005]
+            , prim T.PAddInt [var 2, T.XEInt 1442695040888963407]
+            ]
+        , prim T.PUnsignedShiftRInt [var 1, T.XEInt 17]
+        ]
+      goInt64 = T.XELet (name 10) (T.XEAbs (name 1) (T.XEAbs (name 2) mix64Body))
+        (T.XELetRec
+          [ ( name 11
+            , T.XEAbs (name 3) (T.XEAbs (name 4)
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 3, T.XEInt 0]
+                  , var 4
+                  , T.XELet (name 5) (T.XEApp (T.XEApp (var 10) (var 4)) (var 3))
+                      (prim T.PSeq [var 5, T.XEApp (T.XEApp (var 11) (prim T.PSubInt [var 3, T.XEInt 1])) (var 5)])
+                  ]))
+            )
+          ]
+          (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEApp (T.XEApp (var 11) (var 6)) (var 7)))))
+      goLazy = T.XELet (name 10) (T.XEAbs (name 1) (T.XEAbs (name 2) mix64Body))
+        (T.XELetRec
+          [ ( name 12
+            , T.XEAbs (name 8) (T.XEAbs (name 3) (T.XEAbs (name 4)
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 3, T.XEInt 0]
+                  , var 4
+                  , T.XELet (name 5) (T.XEApp (T.XEApp (var 10) (var 4)) (var 3))
+                      (prim T.PSeq [var 5, T.XEApp (T.XEApp (T.XEApp (var 12) (var 8)) (prim T.PSubInt [var 3, T.XEInt 1])) (var 5)])
+                  ])))
+            )
+          ]
+          (T.XEAbs (name 9) (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEApp (T.XEApp (T.XEApp (var 12) (var 9)) (var 6)) (var 7))))))
+      -- Non-terminating loop where acc is NOT demanded before recursing -> must NOT unbox acc!
+      infLoop = T.XELetRec
+        [ ( name 13
+          , T.XEAbs (name 3) (T.XEAbs (name 4)
+              (prim T.PIfThenElse
+                [ prim T.PEqInt [var 3, T.XEInt 0]
+                , var 4
+                , T.XEApp (T.XEApp (var 13) (prim T.PSubInt [var 3, T.XEInt 1])) (var 4)
+                ]))
+          )
+        ]
+        (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEApp (T.XEApp (var 13) (var 6)) (var 7))))
+      -- Polymorphic identity -> must NOT be admitted!
+      polyId = T.XELet (name 14) (T.XEAbs (name 1) (var 1)) (T.XEAbs (name 2) (T.XEApp (var 14) (var 2)))
+      -- Lazy dead quotInt 1 0 in let -> must NOT be admitted!
+      lazyDeadDiv = T.XELet (name 15)
+        (T.XEAbs (name 1)
+          (T.XELet (name 2) (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
+            (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0], T.XEInt 42, var 2])))
+        (T.XEAbs (name 3) (T.XEApp (var 15) (var 3)))
+      -- Strict partial quotInt -> admitted with [True, True] and guards /0 & INT64_MIN / -1!
+      strictQuot = T.XELet (name 16)
+        (T.XEAbs (name 1) (T.XEAbs (name 2) (prim T.PQuotInt [var 1, var 2])))
+        (T.XEAbs (name 3) (T.XEAbs (name 4) (T.XEApp (T.XEApp (var 16) (var 3)) (var 4))))
+      -- Edge case 1: branch cross-parameter evaluation order mismatch
+      -- g flag a b = if eqInt flag 0 then addInt a b else addInt b a
+      branchReorder = T.XELet (name 17)
+        (T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3)
+          (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0],
+            prim T.PAddInt [var 2, var 3],
+            prim T.PAddInt [var 3, var 2]]))))
+        (T.XEAbs (name 4) (T.XEAbs (name 5) (T.XEAbs (name 6)
+          (T.XEApp (T.XEApp (T.XEApp (var 17) (var 4)) (var 5)) (var 6)))))
+      -- Edge case 2a: bool ptr param forced BEFORE i64 param: h2 flag x = if flag then x else addInt x 1
+      boolBeforeInt = T.XELet (name 18)
+        (T.XEAbs (name 1) (T.XEAbs (name 2)
+          (prim T.PIfThenElse [var 1, var 2, prim T.PAddInt [var 2, T.XEInt 1]])))
+        (T.XEAbs (name 3) (T.XEAbs (name 4) (T.XEApp (T.XEApp (var 18) (var 3)) (var 4))))
+      -- Edge case 2b: bool ptr param NOT in A.strict (guarded by eqInt a 0):
+      -- h3 a flag x = if eqInt a 0 then (if flag then x else addInt x 1) else (if flag then addInt x 2 else addInt x 3)
+      -- Wrapper MUST force a -> flag -> x (including @mlf.force.worker on flag!)
+      boolNotEntryStrict = T.XELet (name 19)
+        (T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3)
+          (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0],
+            prim T.PIfThenElse [var 2, var 3, prim T.PAddInt [var 3, T.XEInt 1]],
+            prim T.PIfThenElse [var 2, prim T.PAddInt [var 3, T.XEInt 2], prim T.PAddInt [var 3, T.XEInt 3]]]))))
+        (T.XEAbs (name 4) (T.XEAbs (name 5) (T.XEAbs (name 6)
+          (T.XEApp (T.XEApp (T.XEApp (var 19) (var 4)) (var 5)) (var 6)))))
+      -- Edge case 3: partial let RHS preceded by another partial expression before use:
+      -- f x = let a = shiftLInt 1 (-1) in addInt (quotInt x 0) a
+      -- MUST NOT eagerly evaluate a before quotInt x 0!
+      partialBeforeLet = T.XELet (name 20)
+        (T.XEAbs (name 1)
+          (T.XELet (name 2) (prim T.PShiftLInt [T.XEInt 1, T.XEInt (-1)])
+            (prim T.PAddInt [prim T.PQuotInt [var 1, T.XEInt 0], var 2])))
+        (T.XEAbs (name 3) (T.XEApp (var 20) (var 3)))
+      -- Edge case 4: caller passes unforced ptr Bool to callee expecting forced ptr Bool
+      -- g flag x = if flag then x else addInt x 1
+      -- f n flag x = if eqInt n 0 then x else g flag x
+      unforcedPtrCall = T.XELet (name 21)
+        (T.XEAbs (name 1) (T.XEAbs (name 2)
+          (prim T.PIfThenElse [var 1, var 2, prim T.PAddInt [var 2, T.XEInt 1]])))
+        (T.XELet (name 22)
+          (T.XEAbs (name 3) (T.XEAbs (name 4) (T.XEAbs (name 5)
+            (prim T.PIfThenElse [prim T.PEqInt [var 3, T.XEInt 0], var 5,
+              T.XEApp (T.XEApp (var 21) (var 4)) (var 5)]))))
+          (T.XEAbs (name 6) (T.XEAbs (name 7) (T.XEAbs (name 8)
+            (T.XEApp (T.XEApp (T.XEApp (var 22) (var 6)) (var 7)) (var 8))))))
+      -- Edge case 5 (Auditor IntRec dead): nested lazy let chain before branch
+      -- f n = let u = quotInt 1 0; v = addInt u u in if eqInt n 0 then 7 else addInt v v
+      nestedDeadLet = T.XELet (name 23)
+        (T.XEAbs (name 1)
+          (T.XELet (name 2) (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
+            (T.XELet (name 3) (prim T.PAddInt [var 2, var 2])
+              (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0], T.XEInt 7, prim T.PAddInt [var 3, var 3]]))))
+        (T.XEAbs (name 4) (T.XEApp (var 23) (var 4)))
+      -- Edge case 6 (Auditor IntOrder quotInt (-1) barrier):
+      -- g x y n = seq (quotInt x (-1)) (seq (addInt x y) (if eqInt n 0 then addInt x y else g x y (subInt n 1)))
+      -- MUST NOT force y or n before quotInt x (-1) runs!
+      quotNeg1Order = T.XELetRec
+        [(name 24, T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3)
+          (prim T.PSeq [prim T.PQuotInt [var 1, T.XEInt (-1)],
+            prim T.PSeq [prim T.PAddInt [var 1, var 2],
+              prim T.PIfThenElse [prim T.PEqInt [var 3, T.XEInt 0], prim T.PAddInt [var 1, var 2],
+                T.XEApp (T.XEApp (T.XEApp (var 24) (var 1)) (var 2)) (prim T.PSubInt [var 3, T.XEInt 1])]]]))))]
+        (T.XEAbs (name 4) (T.XEAbs (name 5) (T.XEAbs (name 6)
+          (T.XEApp (T.XEApp (T.XEApp (var 24) (var 4)) (var 5)) (var 6)))))
+      -- Edge case 7 (Auditor intrecurtotal): recursive callee can diverge, MUST NOT be hoisted before branch!
+      -- spin x = if eqInt x 0 then spin x else addInt x 1
+      -- h n = let u = spin n in if eqInt n 0 then 7 else addInt u u
+      divergingCalleeLet = T.XELetRec
+        [(name 25, T.XEAbs (name 1)
+          (prim T.PIfThenElse [prim T.PEqInt [var 1, T.XEInt 0], T.XEApp (var 25) (var 1), prim T.PAddInt [var 1, T.XEInt 1]]))]
+        (T.XELet (name 26)
+          (T.XEAbs (name 2)
+            (T.XELet (name 3) (T.XEApp (var 25) (var 2))
+              (prim T.PIfThenElse [prim T.PEqInt [var 2, T.XEInt 0], T.XEInt 7, prim T.PAddInt [var 3, var 3]])))
+          (T.XEAbs (name 4) (T.XEApp (var 26) (var 4))))
+      plansOf term = K.int64Workers (A.analyze term) S.empty
+      planOf n term = case M.lookup O.compareName (name n) (plansOf term) of
+        T.Nothing -> Nothing
+        T.Just (mask, order) -> Just (mask, map O.nameId order)
+  check "mix64 and recursive int64 loop both get [True, True] i64 plans with ordered forcing"
+    (Just ([True, True], [1, 2]), Just ([True, True], [3, 4]))
+    (planOf 10 goInt64, planOf 11 goInt64)
+  check "goLazy gets mixed [False, True, True] i64 plan preserving lazy unused param"
+    (Just ([False, True, True], [3, 4]))
+    (planOf 12 goLazy)
+  check "infinite loop without pre-recursion acc demand is rejected from i64 workers"
+    Nothing
+    (planOf 13 infLoop)
+  check "polymorphic identity is rejected from i64 workers"
+    Nothing
+    (planOf 14 polyId)
+  check "lazy dead quotInt 1 0 in let is rejected from i64 workers"
+    Nothing
+    (planOf 15 lazyDeadDiv)
+  check "strict quotInt worker gets [True, True] i64 plan"
+    (Just ([True, True], [1, 2]))
+    (planOf 16 strictQuot)
+  check "branch cross-parameter demand reorder (a+b vs b+a) is rejected from i64 workers"
+    Nothing
+    (planOf 17 branchReorder)
+  check "bool-before-int worker preserves exact forceOrder [flag, x] with mask [False, True]"
+    (Just ([False, True], [1, 2]))
+    (planOf 18 boolBeforeInt)
+  check "non-entry-strict bool worker preserves forceOrder [a, flag, x] with mask [True, False, True]"
+    (Just ([True, False, True], [1, 2, 3]))
+    (planOf 19 boolNotEntryStrict)
+  check "partial let RHS after earlier partial operand is rejected from i64 workers"
+    Nothing
+    (planOf 20 partialBeforeLet)
+  check "caller passing unforced ptr Bool to callee expecting forced ptr Bool is rejected"
+    (Just ([False, True], [1, 2]), Nothing)
+    (planOf 21 unforcedPtrCall, planOf 22 unforcedPtrCall)
+  check "nested lazy dead let chain (u = quotInt 1 0; v = u + u) is rejected from i64 workers"
+    Nothing
+    (planOf 23 nestedDeadLet)
+  check "seq (quotInt x (-1)) acts as partial barrier preventing forcing y/n ahead of overflow"
+    Nothing
+    (planOf 24 quotNeg1Order)
+  check "lazy let calling recursive worker (spin n) before branch is rejected from i64 workers"
+    Nothing
+    (planOf 26 divergingCalleeLet)
+  goIr <- ir goInt64
+  quotIr <- ir strictQuot
+  h3Ir <- ir boolNotEntryStrict
+  check "goInt64 emits @mlf.i64 workers with raw i64 ops and musttail call i64" True
+    ("define private i64 @mlf.i64.10(i64 %a0, i64 %a1)" `isInfixOf` goIr &&
+     "define private i64 @mlf.i64.11(i64 %a0, i64 %a1)" `isInfixOf` goIr &&
+     "musttail call i64 @mlf.i64.11(" `isInfixOf` goIr &&
+     "mul i64 " `isInfixOf` goIr &&
+     "lshr i64 " `isInfixOf` goIr)
+  check "strict quotInt i64 worker emits sdiv i64 with zero and INT64_MIN/-1 guards" True
+    ("define private i64 @mlf.i64.16(i64 %a0, i64 %a1)" `isInfixOf` quotIr &&
+     "sdiv i64 " `isInfixOf` quotIr &&
+     "icmp eq i64 " `isInfixOf` quotIr &&
+     "-9223372036854775808" `isInfixOf` quotIr)
+  check "non-entry-strict bool i64 wrapper forces ptr flag via @mlf.force.worker before unbox" True
+    ("define private i64 @mlf.i64.19(i64 %a0, ptr %a1, i64 %a2)" `isInfixOf` h3Ir &&
+     "call ptr @mlf.force.worker(ptr %a1)" `isInfixOf` h3Ir)
+
 run :: IO ()
-run = intBitwiseTotalChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = unboxedInt64Checks >> intBitwiseTotalChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

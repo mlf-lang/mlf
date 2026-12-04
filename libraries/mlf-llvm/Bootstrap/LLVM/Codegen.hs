@@ -101,10 +101,14 @@ module Bootstrap.LLVM.Codegen where {
           rs
           (V.plan cs fs (S.union O.compareName ks (M.keysSet rs)) term) M.empty
     } in
+    let {
+      i64 = K.int64Workers fs (S.union O.compareName ks (M.keysSet rs))
+    } in
     let { policy = if chains then withWorkers (S.insert compareString closureChainPolicy (workers output)) output
                    else output;
           canonical = aliases output;
-          planned = if chains then withWorkerPadding (workerTailPadding output canonical) policy else policy;
+          padded = if chains then withWorkerPadding (workerTailPadding output canonical) policy else policy;
+          planned = withInt64Plans i64 padded;
           initial = withCallbacks (workerSymbols canonical) planned } in
     case runBuild (callback [] Nothing term) initial of {
       Left error -> Left error;
@@ -855,15 +859,65 @@ module Bootstrap.LLVM.Codegen where {
              let { logical = L.length names; extra = workerPadding state (O.nameId name);
                formals = if extra == 0 then L.map pointer registers else L.append (L.map pointer registers)
                  (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1))) };
+             let { i64Plan = if L.isJust deferred then Nothing else M.lookup O.compareName name (int64Plans state) };
              definitionBodyWithPolicy keepWorker "ptr" symbol formals
-               (case deferred of {
-                 Nothing -> finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f);
-                 Just parameter -> finishTransfer (Just ((,,) name parameter symbol))
-                   ((,) logical (logical + extra)) Nothing scope (A.functionBody f)
-               });
+               (case i64Plan of {
+                  Just ((,) mask forceOrder) -> emitInt64Wrapper name f mask forceOrder names scope;
+                  Nothing ->
+                    case deferred of {
+                      Nothing -> finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f);
+                      Just parameter -> finishTransfer (Just ((,,) name parameter symbol))
+                        ((,) logical (logical + extra)) Nothing scope (A.functionBody f)
+                    }
+                });
              modify (withInlinePrimitives inline)
            };
       cgPure symbol
+    };
+  emitInt64Wrapper :: XName -> A.WorkerFunction -> [] Bool -> [] XName -> [] XName -> Map XName CGBinding -> Build ();
+  emitInt64Wrapper name f mask forceOrder names scope =
+    do {
+      forcedMap <-
+        L.foldM
+          (\acc n ->
+             case M.lookup O.compareName n scope of {
+               Nothing -> failure "LLVM i64 wrapper missing slot";
+               Just binding ->
+                 do {
+                   v <- forceBinding binding;
+                   cgPure (M.insert O.compareName n v acc)
+                 }
+             })
+          M.empty
+          forceOrder;
+      actual <-
+        L.mapM
+          (\entry ->
+             case entry of {
+               (,) n True ->
+                 case M.lookup O.compareName n forcedMap of {
+                   Nothing -> failure "LLVM i64 wrapper missing forced value";
+                   Just v ->
+                     do {
+                       raw <- N.unboxInt64 v;
+                       cgPure ("i64 " ++ raw)
+                     }
+                 };
+               (,) n False ->
+                 case M.lookup O.compareName n forcedMap of {
+                   Just v -> cgPure ("ptr " ++ v);
+                   Nothing ->
+                     case M.lookup O.compareName n scope of {
+                       Nothing -> failure "LLVM i64 wrapper missing ptr slot";
+                       Just binding -> cgPure ("ptr " ++ operand binding)
+                     }
+                 }
+             })
+          (L.zip names mask);
+      callee <- N.emitInt64Worker name f mask;
+      rawResult <- result ("call i64 " ++ (callee ++ ("(" ++ (L.intercalate ", " actual ++ ")"))));
+      boxed <- N.boxInt64 rawResult;
+      emit ("  ret ptr " ++ boxed)
     };
   -- Keep the environment, closure and unary constructor allocations together.
   -- The exact factory takes every capture directly from its boxed worker ABI.
