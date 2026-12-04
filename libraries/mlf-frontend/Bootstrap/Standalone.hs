@@ -44,17 +44,19 @@ module Bootstrap.Standalone where {
   checked result = Rewrite (mapEither ((,) False) result);
   reject :: forall a. String -> Rewrite a;
   reject message = checked (Left message);
-  data Scope = Scope PreludeMode Modules.Bindings Modules.Interface (Set String) (Set String) (Map String String) (Map String String);
-  scopeNames (Scope _ names _ _ _ _ _) = names;
-  scopeInterface (Scope _ _ env _ _ _ _) = env;
-  localTypes (Scope _ _ _ types _ _ _) = types;
-  localTerms (Scope _ _ _ _ terms _ _) = terms;
-  implicitScope (Scope mode _ _ _ _ _ _) = case mode of { ImplicitPrelude -> True; NoImplicitPrelude -> False };
+  data Scope = Scope SourceSyntax PreludeMode Modules.Bindings Modules.Interface (Set String) (Set String) (Map String String) (Map String String);
+  mlfScope (Scope syntax _ _ _ _ _ _ _) = Lexer.isMlfHaskellSyntax syntax;
+  scopeNames (Scope _ _ names _ _ _ _ _) = names;
+  scopeInterface (Scope _ _ _ env _ _ _ _) = env;
+  localTypes (Scope _ _ _ _ types _ _ _) = types;
+  localTerms (Scope _ _ _ _ _ terms _ _) = terms;
+  implicitScope (Scope _ mode _ _ _ _ _ _) = case mode of { ImplicitPrelude -> True; NoImplicitPrelude -> False };
   addBound bound names = Set.union compareString bound (Set.fromList compareString names);
   hasName name names = Set.member compareString name names;
 
   normalize :: PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
-  normalize = normalizeWithScope True;
+  normalize = normalizeWithProfile LegacyEmlfV1;
+  normalizeWithProfile syntax = normalizeRoot syntax True;
   normalizeDemanded :: PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
   normalizeDemanded = normalizeWithScope False;
   -- Additive opt-in seam: the ordinary path still supplies its original names
@@ -65,11 +67,12 @@ module Bootstrap.Standalone where {
   rewrittenNeeded (RewrittenRoot _ _ needed _) = needed;
   rewrittenProgram (RewrittenRoot _ _ _ program) = program;
   rewrittenDisplay root = case rewrittenScope root of {
-    Scope _ names _ _ _ types constructors -> displayMap names types constructors
+    Scope _ _ names _ _ _ types constructors -> displayMap names types constructors
   };
   rewriteRootWithNames :: PreludeMode -> Modules.Names -> Modules.Interface -> SProgram -> Either String RewrittenRoot;
   rewriteRootWithNames mode names = rewriteRootWithBindings mode (Modules.resolveNames names);
-  rewriteRootWithBindings mode names env original = do {
+  rewriteRootWithBindings = rewriteRootForProfile LegacyEmlfV1;
+  rewriteRootForProfile syntax mode names env original = do {
     let {
       parts = Prelude.programParts original;
       datatypes = case parts of { (,,,) value _ _ _ -> value };
@@ -83,8 +86,9 @@ module Bootstrap.Standalone where {
       typeRenames = collisionNames used "StandaloneType" (filter (\name -> elem eqString name privateNames) (Set.toList types));
       constructorNames = concatMap (\declaration -> map D.constructorName (D.datatypeConstructors declaration)) datatypes;
       constructorRenames = collisionNames used "StandaloneConstructor" (filter (\name -> elem eqString name ((:) "True" ((:) "False" privateNames))) constructorNames);
-      scope = Scope mode names env types terms typeRenames constructorRenames
+      scope = Scope syntax mode names env types terms typeRenames constructorRenames
     };
+    when (mlfScope scope) (Modules.validateLocalDatatypes Modules.scriptOwner datatypes);
     case rewriteProgram scope original of {
       Rewrite result -> do {
         (,) needed rewritten <- result;
@@ -92,10 +96,11 @@ module Bootstrap.Standalone where {
       }
     }
   };
-  normalizeWithScope :: Bool -> PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
-  normalizeWithScope wholeScope mode original = do {
+  normalizeWithScope = normalizeRoot LegacyEmlfV1;
+  normalizeRoot :: SourceSyntax -> Bool -> PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
+  normalizeRoot syntax wholeScope mode original = do {
     (,,) names env builtin <- Modules.standaloneBuiltinScope (programNames original);
-    root <- rewriteRootWithBindings mode names env original;
+    root <- rewriteRootForProfile syntax mode names env original;
     if not (rewrittenNeeded root) then Right Nothing else do {
       let {
         rewritten = rewrittenProgram root;
@@ -150,8 +155,8 @@ module Bootstrap.Standalone where {
     (\((,) mapping index) original -> case Modules.chooseName used prefix index of {
       (,) fresh next -> (,) (M.insert compareString original fresh mapping) next
     }) ((,) M.empty 0) originals);
-  localTypeName (Scope _ _ _ _ _ renames _) name = renamedLocal renames name;
-  localConstructorName (Scope _ _ _ _ _ _ renames) name = do {
+  localTypeName (Scope _ _ _ _ _ _ renames _) name = renamedLocal renames name;
+  localConstructorName (Scope _ _ _ _ _ _ _ renames) name = do {
     source <- sourceReference name;
     renamedLocal renames source
   };
@@ -165,13 +170,14 @@ module Bootstrap.Standalone where {
     Nothing -> unchanged name;
     Just renamed -> changed renamed
   };
-  facadeName name =
-    if Lexer.textStartsAt name 0 "Prelude."
-    then stringSlice name 8 (stringLength name - 8)
-    else name;
+  facadeName scope name = let {
+    prefix = if mlfScope scope then "MLF.Primitive." else "Prelude.";
+    width = stringLength prefix
+  } in if Lexer.textStartsAt name 0 prefix
+    then stringSlice name width (stringLength name - width) else name;
   facadeEntity scope space name =
     if implicitScope scope
-    then case Set.toList (Modules.lookupEntities space (facadeName name) (scopeInterface scope)) of {
+    then case Set.toList (Modules.lookupEntities space (facadeName scope name) (scopeInterface scope)) of {
       (:) entity [] -> Just entity;
       _ -> Nothing
     }
@@ -194,11 +200,11 @@ module Bootstrap.Standalone where {
     then do { value <- variable scope bound (stringSlice name 11 (stringLength name - 11)); changed value }
     else if hasName name bound then unchanged (SVar name)
     else case facadeEntity scope Modules.Terms name of {
-      Nothing ->
+      Nothing -> if mlfScope scope then reject ("name is not in scope: " ++ name) else
         -- Keep the intentional low-level primitive fallback of direct ASTs.
         -- Ordinary facade values/methods must not reach that fallback merely
         -- because a primitive happens to share their spelling (pure/bind).
-        case Set.toList (Modules.lookupEntities Modules.Terms (facadeName name) (scopeInterface scope)) of {
+        case Set.toList (Modules.lookupEntities Modules.Terms (facadeName scope name) (scopeInterface scope)) of {
           (:) entity [] -> case Modules.role entity of {
             Modules.Value -> reject ("standalone facade value is not in scope without implicit Prelude: " ++ name);
             Modules.Method _ -> reject ("standalone facade method is not in scope without implicit Prelude: " ++ name);
@@ -227,7 +233,7 @@ module Bootstrap.Standalone where {
     else if D.sourceBuiltinConstructor name
     then unchanged (SConstructor name)
     else case facadeEntity scope Modules.Terms name of {
-      Nothing -> unchanged (SConstructor name);
+      Nothing -> if mlfScope scope then reject ("constructor is not in scope: " ++ name) else unchanged (SConstructor name);
       Just entity -> do { value <- checked (Modules.resolveConstructor (scopeNames scope) entity); changed value }
     };
   typeName scope input = do {
@@ -238,7 +244,7 @@ module Bootstrap.Standalone where {
     if hasName name (localTypes scope) then localTypeName scope name
     else if D.sourceBuiltinType name then unchanged name
     else case facadeEntity scope Modules.Types name of {
-      Nothing -> unchanged name;
+      Nothing -> unavailableType scope name;
       Just entity -> if Modules.isRole Modules.Class entity || Modules.isRole Modules.ManagedConstraint entity
         then reject ("class used as a type constructor: " ++ name)
         else do {
@@ -246,10 +252,12 @@ module Bootstrap.Standalone where {
           if eqString name renamed then unchanged name else changed renamed
         }
     };
+  unavailableType scope name =
+    if mlfScope scope then reject ("name is not in scope: " ++ name) else unchanged name;
   predicateName scope name =
     if hasName name (localTypes scope) then localTypeName scope name
     else case facadeEntity scope Modules.Types name of {
-      Nothing -> unchanged name;
+      Nothing -> unavailableType scope name;
       Just entity -> if Modules.isRole Modules.Class entity || Modules.isRole Modules.ManagedConstraint entity
         then do { renamed <- checked (Modules.bindingSpelling (scopeNames scope) entity); changed renamed }
         else reject ("not a class: " ++ name)

@@ -633,6 +633,7 @@ module Bootstrap.SourceEquality where {
           LegacyEmlfV1 -> True;
           _ -> False
         };
+      MlfHaskellV1 -> case b of { MlfHaskellV1 -> True; _ -> False };
       MetadataSyntax ->
         case b of {
           MetadataSyntax -> True;

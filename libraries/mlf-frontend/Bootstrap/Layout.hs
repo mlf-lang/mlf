@@ -7,7 +7,7 @@ module Bootstrap.Layout where {
   import Bootstrap.Types;
   import Bootstrap.Std;
   import Bootstrap.Lexer;
-  data LayoutKind = LayoutTop | LayoutBlock | LayoutBindings;
+  data LayoutKind = LayoutTop | LayoutBlock | LayoutBindings | LayoutGuards | LayoutExpression | LayoutDo;
   data LayoutMark = LetMark | IfMark | CaseMark;
   data Frame = Layout LayoutKind Int | Explicit String | Marker LayoutMark Int;
   data Pending = Open LayoutKind | AfterLet Int;
@@ -15,10 +15,10 @@ module Bootstrap.Layout where {
   layoutTokens = layoutTokensWithScanner scanTokens;
   layoutTokensWithScanner :: (String -> String -> Either String Scanned) ->
                              Bool -> String -> String -> Either String Scanned;
-  layoutTokensWithScanner = layoutTokensUsing False;
-  layoutTokensUsing :: Bool -> (String -> String -> Either String Scanned) ->
+  layoutTokensWithScanner = layoutTokensUsing LegacyEmlfV1;
+  layoutTokensUsing :: SourceSyntax -> (String -> String -> Either String Scanned) ->
                        Bool -> String -> String -> Either String Scanned;
-  layoutTokensUsing shared scanner program file source =
+  layoutTokensUsing syntax scanner program file source =
     case scanner file source of {
       Left e -> Left e;
       Right (Scanned tokens finish) ->
@@ -41,7 +41,7 @@ module Bootstrap.Layout where {
             else []
         } in
         let {
-          arranged = arrange shared frames Nothing Nothing tokens finish
+          arranged = arrange syntax frames Nothing Nothing tokens finish
         } in
         Right (Scanned (if implicit then (:) (virtual "{" first) arranged else arranged) finish)
     };
@@ -77,8 +77,8 @@ module Bootstrap.Layout where {
     then []
     else (:) (virtual (stringFromCode (stringCodeAt text i)) token)
            (punctuationAt text token (i + 1) size);
-  arrange :: Bool -> [] Frame -> Maybe Pending -> Maybe Token -> [] Token -> Token -> [] Token;
-  arrange shared frames pending previous tokens finish =
+  arrange :: SourceSyntax -> [] Frame -> Maybe Pending -> Maybe Token -> [] Token -> Token -> [] Token;
+  arrange syntax frames pending previous tokens finish =
     case tokens of {
       [] ->
         let {
@@ -92,40 +92,35 @@ module Bootstrap.Layout where {
       (:) t ts ->
         case pending of {
           Just (AfterLet line) ->
-            if eqString (tokenText t) "rec"
-            then (:) t (arrange shared frames (Just (AfterLet (tokenEndLine t))) (Just t) ts finish)
+            if not (isMlfHaskellSyntax syntax) && eqString (tokenText t) "rec"
+            then (:) t (arrange syntax frames (Just (AfterLet (tokenEndLine t))) (Just t) ts finish)
             else if eqString (tokenText t) "{"
-                 then (:) t (nextToken shared t ts finish (pushToken shared t frames))
-                 else if (shared || tokenLine t > line)
-                      then opened shared LayoutBindings frames previous t ts finish
-                      else normal shared frames previous t ts finish;
+                 then (:) t (nextToken syntax t ts finish (pushToken syntax t frames))
+                 else if (isHaskellSurfaceSyntax syntax || tokenLine t > line)
+                      then opened syntax LayoutBindings frames previous t ts finish
+                      else normal syntax frames previous t ts finish;
           Just (Open kind) ->
             if eqString (tokenText t) "{"
-            then (:) t (nextToken shared t ts finish (pushToken shared t frames))
-            else opened shared kind frames previous t ts finish;
-          Nothing -> normal shared frames previous t ts finish
+            then (:) t (nextToken syntax t ts finish (case kind of {
+              LayoutDo -> Explicit "do" : frames; _ -> pushToken syntax t frames
+            }))
+            else opened syntax kind frames previous t ts finish;
+          Nothing -> normal syntax frames previous t ts finish
         }
     };
-  nextToken :: Bool -> Token -> [] Token -> Token -> [] Frame -> [] Token;
+  nextToken :: SourceSyntax -> Token -> [] Token -> Token -> [] Frame -> [] Token;
   -- A braced guard-if closes at }, so it must not intercept an enclosing
   -- ordinary if's then/else (which may also close an implicit do block).
-  nextToken shared token rest finish stack =
-    let {
-      scoped =
-        if eqString (tokenText token) "if"
-        then case rest of {
-               (:) next _ ->
-                 if eqString (tokenText next) "{"
-                 then case stack of {
-                        (:) (Marker IfMark _) outer -> outer;
-                        _ -> stack
-                      }
-                 else stack;
-               _ -> stack
-             }
-        else stack
-    } in
-    arrange shared scoped (keyword token) (Just token) rest finish;
+  nextToken syntax token rest finish stack =
+    case (,) stack rest of {
+      (,) ((:) (Marker IfMark _) outer) ((:) next _) ->
+        if eqString (tokenText token) "if" && eqString (tokenText next) "{"
+        then arrange syntax outer Nothing (Just token) rest finish
+        else if isMlfHaskellSyntax syntax && eqString (tokenText token) "if" && eqString (tokenText next) "|"
+             then arrange syntax outer (Just (Open LayoutGuards)) (Just token) rest finish
+             else arrange syntax stack (keyword syntax token) (Just token) rest finish;
+      _ -> arrange syntax stack (keyword syntax token) (Just token) rest finish
+    };
   previousText :: Maybe Token -> String;
   previousText previous =
     case previous of {
@@ -136,6 +131,9 @@ module Bootstrap.Layout where {
   continuation token previous =
     (elem eqString token continuationTokens ||
      (eqString previous "$" || elem eqString previous continuationPrevious));
+  syntaxContinuation syntax token previous = continuation token previous ||
+    (isMlfHaskellSyntax syntax && (mlfValueOperator previous ||
+      (mlfValueOperator token && not (eqString token "-"))));
   continuationTokens :: [] String;
   continuationTokens =
     (:) "]"
@@ -171,52 +169,54 @@ module Bootstrap.Layout where {
                                                                      ((:) ">"
                                                                         ((:) ">="
                                                                            [])))))))))))))))))))))));
-  opened :: Bool -> LayoutKind -> [] Frame -> Maybe Token -> Token -> [] Token -> Token -> [] Token;
-  opened shared kind stack previous token rest finish =
+  opened :: SourceSyntax -> LayoutKind -> [] Frame -> Maybe Token -> Token -> [] Token -> Token -> [] Token;
+  opened syntax kind stack previous token rest finish =
     let {
       column = tokenColumn token
     } in
     if (not (isTop kind) && not (deeper column stack))
-    then case offside column (continuation (tokenText token) (previousText previous))
+    then case offside (tokenText token) column (syntaxContinuation syntax (tokenText token) (previousText previous))
                 (previousText previous)
                 stack of {
            (,) prefix remaining ->
              append (punctuation ("{}" ++ prefix) token)
-               ((:) token (nextToken shared token rest finish (pushToken shared token remaining)))
+               ((:) token (nextToken syntax token rest finish (pushToken syntax token remaining)))
          }
     else (:) (virtual "{" token)
            ((:) token
-              (nextToken shared token rest finish (pushToken shared token ((:) (Layout kind column) stack))));
+              (nextToken syntax token rest finish (pushToken syntax token ((:) (Layout kind column) stack))));
   isTop :: LayoutKind -> Bool;
   isTop kind =
     case kind of {
       LayoutTop -> True;
       _ -> False
     };
-  normal :: Bool -> [] Frame -> Maybe Token -> Token -> [] Token -> Token -> [] Token;
-  normal shared stack previous token rest finish = case stack of {
+  normal :: SourceSyntax -> [] Frame -> Maybe Token -> Token -> [] Token -> Token -> [] Token;
+  normal syntax stack previous token rest finish = case stack of {
     (:) (Explicit delimiter) outer -> let {
       text = tokenText token;
-      continue frames = (:) token (arrange shared frames Nothing (Just token) rest finish);
-      close expected = continue (if eqString delimiter expected then outer else stack)
-    } in if stringLength text /= 1 then normalLayout shared stack previous token rest finish
+      continue frames = (:) token (arrange syntax frames Nothing (Just token) rest finish);
+      close expected = continue (if closesDelimiter delimiter expected then outer else stack)
+    } in if stringLength text /= 1 then normalLayout syntax stack previous token rest finish
       else case stringCodeAt text 0 of {
         40 -> continue ((:) (Explicit text) stack);
         91 -> continue ((:) (Explicit text) stack);
         123 -> continue ((:) (Explicit text) stack);
         41 -> close "("; 93 -> close "["; 125 -> close "{";
-        44 -> normalLayout shared stack previous token rest finish;
+        44 -> normalLayout syntax stack previous token rest finish;
         _ -> continue stack
       };
-    _ -> normalLayout shared stack previous token rest finish
+    _ -> normalLayout syntax stack previous token rest finish
   };
-  normalLayout shared stack previous token rest finish =
+  normalLayout syntax stack previous token rest finish =
     let {
       text = tokenText token
     } in
     let {
       closing =
-        if (shared && eqString text "of")
+        if isMlfHaskellSyntax syntax && eqString text "where"
+        then closeRhsBlocks stack
+        else if (isHaskellSurfaceSyntax syntax && eqString text "of")
         then closeMark CaseMark False stack
         else if eqString text "in"
         then closeMark LetMark False stack
@@ -233,7 +233,7 @@ module Bootstrap.Layout where {
                                  else if eqString text "}"
                                       then closeExplicit "{" stack
                                       else if eqString text ";"
-                                           then (,) "" (dropInline stack)
+                                           then writtenSeparator syntax stack rest
                                            else (,) "" stack
     } in
     case closing of {
@@ -258,7 +258,7 @@ module Bootstrap.Layout where {
                    -- the column and continuation work for this identity case.
                    [] -> (,) "" closed;
                    (:) (Explicit _) _ -> (,) "" closed;
-                   _ -> offside (tokenColumn token) (continuation text (previousText previous))
+                   _ -> offside text (tokenColumn token) (syntaxContinuation syntax text (previousText previous))
                           (previousText previous)
                           closed
                  }
@@ -268,12 +268,12 @@ module Bootstrap.Layout where {
           (,) separator scoped ->
             append (punctuation (ending ++ separator) token)
               ((:) token
-                 (nextToken shared token rest finish
-                    (if closingToken then scoped else pushToken shared token scoped)))
+                 (nextToken syntax token rest finish
+                    (if closingToken then scoped else pushToken syntax token scoped)))
         }
     };
-  pushToken :: Bool -> Token -> [] Frame -> [] Frame;
-  pushToken shared token frames =
+  pushToken :: SourceSyntax -> Token -> [] Frame -> [] Frame;
+  pushToken syntax token frames =
     let {
       text = tokenText token
     } in
@@ -283,15 +283,28 @@ module Bootstrap.Layout where {
          then (:) (Marker LetMark (tokenColumn token)) frames
          else if eqString text "if"
               then (:) (Marker IfMark (tokenColumn token)) frames
-              else if (shared && eqString text "case")
+              else if (isHaskellSurfaceSyntax syntax && eqString text "case")
                    then (:) (Marker CaseMark (tokenColumn token)) frames
                    else frames;
-  keyword :: Token -> Maybe Pending;
-  keyword token =
+  -- An equation's where can immediately follow the final statement or
+  -- alternative of an implicit RHS block, even on the same source line.
+  closeRhsBlocks frames = case frames of {
+    (:) (Layout LayoutExpression _) rest -> closeRhsBlock rest;
+    (:) (Layout LayoutDo _) rest -> closeRhsBlock rest;
+    (:) (Layout LayoutGuards _) rest -> closeRhsBlock rest;
+    _ -> (,) "" frames
+  };
+  closeRhsBlock rest = case closeRhsBlocks rest of {
+    (,) prefix outer -> (,) ("}" ++ prefix) outer
+  };
+  keyword :: SourceSyntax -> Token -> Maybe Pending;
+  keyword syntax token =
     let {
       text = tokenText token
     } in
-    if (eqString text "do" || (eqString text "of" || eqString text "where"))
+    if isMlfHaskellSyntax syntax && eqString text "do" then Just (Open LayoutDo)
+    else if isMlfHaskellSyntax syntax && eqString text "of" then Just (Open LayoutExpression)
+    else if (eqString text "do" || (eqString text "of" || eqString text "where"))
     then Just (Open LayoutBlock)
     else if eqString text "let" then Just (AfterLet (tokenEndLine token)) else Nothing;
   deeper :: Int -> [] Frame -> Bool;
@@ -301,24 +314,76 @@ module Bootstrap.Layout where {
       (:) (Marker _ _) rest -> deeper column rest;
       _ -> True
     };
-  offside :: Int -> Bool -> String -> [] Frame -> (,) String ([] Frame);
-  offside column continued previous frames =
+  offside :: String -> Int -> Bool -> String -> [] Frame -> (,) String ([] Frame);
+  offside text column continued previous frames =
     case frames of {
-      (:) (Layout _ indent) rest ->
+      (:) (Layout kind indent) rest ->
         if (column < indent)
-        then case offside column continued "}" rest of {
+        then case offside text column continued "}" rest of {
                (,) prefix remaining -> (,) ("}" ++ prefix) remaining
              }
         else if ((column == indent) &&
-                 (not continued && not (eqString previous ";" || eqString previous "{")))
+                 ((not continued || guardSeparator kind text) && not (eqString previous ";" || eqString previous "{")))
              then (,) ";" frames
              else (,) "" frames;
       (:) (Marker _ indent) rest ->
         if ((column <= indent) && not continued)
-        then offside column continued previous rest
+        then offside text column continued previous rest
         else (,) "" frames;
       _ -> (,) "" frames
     };
+  guardSeparator kind text = case kind of {
+    LayoutGuards -> eqString text "|";
+    _ -> False
+  };
+  writtenSeparator syntax frames following = case frames of {
+    (:) (Layout LayoutBindings _) ((:) (Marker LetMark _) outer) ->
+      if isMlfHaskellSyntax syntax && inDoBlock outer && not (nextLocalDeclaration following)
+      then (,) "}" outer else closeGuardSeparator frames;
+    _ -> closeGuardSeparator frames
+  };
+  inDoBlock frames = case frames of {
+    (:) (Layout LayoutDo _) _ -> True;
+    (:) (Explicit "do") _ -> True;
+    _ -> False
+  };
+  -- In an implicit do-let a written semicolon can introduce another local
+  -- declaration or the next statement. Inspect only the following LHS,
+  -- skipping balanced pattern delimiters and stopping at the next offside.
+  nextLocalDeclaration tokens = case tokens of {
+    [] -> False;
+    (:) first _ -> let {
+      headTokens depth input = case input of {
+        [] -> False;
+        (:) t rest -> let { s = tokenText t } in
+          if depth == 0 && tokenLine t > tokenLine first && tokenColumn t <= tokenColumn first then False
+          else if eqString s "(" || eqString s "[" then headTokens (depth + 1) rest
+          else if eqString s ")" || eqString s "]" then depth > 0 && headTokens (depth - 1) rest
+          else if depth > 0 then headTokens depth rest
+          else if eqString s "::" then signatureTail rest
+          else if eqString s "=" || eqString s "|" then True
+          else if elem eqString s [";","{","}","let","do","case","if","in","where","<-","->"] then False
+          else headTokens depth rest
+      };
+      -- A final annotated do expression also begins with a name and ::.
+      -- A local signature needs a definition in the following declarations.
+      signatureTail input = case input of {
+        [] -> False;
+        (:) t rest -> let { s = tokenText t } in
+          if eqString s ";" then nextLocalDeclaration rest
+          else if elem eqString s ["}","in","<-"] then False
+          else if tokenLine t > tokenLine first && tokenColumn t <= tokenColumn first then nextLocalDeclaration input
+          else signatureTail rest
+      }
+    } in headTokens 0 tokens
+  };
+  -- A written separator in the enclosing block ends a layout guard RHS.
+  closeGuardSeparator frames = case dropInline frames of {
+    (:) (Layout LayoutGuards _) outer -> case closeGuardSeparator outer of {
+      (,) prefix rest -> (,) ("}" ++ prefix) rest
+    };
+    rest -> (,) "" rest
+  };
   dropInline :: [] Frame -> [] Frame;
   dropInline frames =
     case frames of {
@@ -364,6 +429,7 @@ module Bootstrap.Layout where {
         };
       _ -> Nothing
     };
+  closesDelimiter actual wanted = eqString actual wanted || (eqString actual "do" && eqString wanted "{");
   closeExplicit :: String -> [] Frame -> (,) String ([] Frame);
   closeExplicit wanted frames =
     case searchExplicit wanted frames of {
@@ -374,7 +440,7 @@ module Bootstrap.Layout where {
   searchExplicit wanted frames =
     case frames of {
       (:) (Explicit delimiter) rest ->
-        if eqString delimiter wanted then Just ((,) "" rest) else Nothing;
+        if closesDelimiter delimiter wanted then Just ((,) "" rest) else Nothing;
       (:) (Layout _ _) rest ->
         case searchExplicit wanted rest of {
           Nothing -> Nothing;
@@ -432,14 +498,19 @@ module Bootstrap.Layout where {
   } in explicitLayoutStart program tokens && blocks tokens;
   layoutTokensWithProfile :: SourceSyntax -> Bool -> String -> String -> Either String Scanned;
   layoutTokensWithProfile syntax program file source =
-    if not (isSharedSyntax syntax)
+    if isMlfHaskellSyntax syntax then do {
+      -- Even an explicit module can contain an implicit guarded if.
+      arranged <- layoutTokensUsing syntax scanMlfTokens program file source;
+      case arranged of { Scanned ordered _ -> validateArranged True file [] Nothing ordered };
+      Right arranged
+    } else if not (isSharedSyntax syntax)
     then case syntax of {
            MetadataSyntax -> layoutTokens program file source;
            _ -> layoutTokensWithScanner scanSourceTokens program file source
          }
     else scanSharedWithLayout (\tokens finish blocks -> let { scanned = Scanned tokens finish } in
       if explicitLayoutStart program tokens && blocks then Right scanned else do {
-        arranged <- layoutTokensUsing True (\_ _ -> Right scanned) program file source;
+        arranged <- layoutTokensUsing SharedHaskellV1 (\_ _ -> Right scanned) program file source;
         case arranged of { Scanned ordered _ -> validateSharedArranged file [] Nothing ordered };
         Right arranged
       }) file source;
@@ -464,7 +535,8 @@ module Bootstrap.Layout where {
                                           ((:) "&&"
                                              ((:) "||" ((:) "::" ((:) "|" []))))))))))))))));
   validateSharedArranged :: String -> [] Frame -> Maybe Token -> [] Token -> Either String ();
-  validateSharedArranged file frames previous tokens =
+  validateSharedArranged = validateArranged False;
+  validateArranged mlf file frames previous tokens =
     case tokens of {
       [] -> Right ();
       (:) token rest ->
@@ -491,7 +563,7 @@ module Bootstrap.Layout where {
                     ": shared continuation lines must be indented beyond their declaration or statement"));
             _ -> Right ()
           };
-          when (virtual && (eqString text "}" && closedByExplicitBrace token rest))
+          when (not mlf && virtual && (eqString text "}" && closedByExplicitBrace token rest))
             (Left
                (file ++
                 ": an explicit brace cannot close an implicit shared layout block; use explicit braces for the nested block"));
@@ -512,7 +584,7 @@ module Bootstrap.Layout where {
           -- Virtual closing braces do not turn a dedented continuation into
           -- a same-line token. Keep the preceding real token until a genuine
           -- separator is seen, so `of`/`in` at declaration indent still fail.
-          validateSharedArranged file nextFrames
+          validateArranged mlf file nextFrames
             (if virtual && eqString text "}" then previous else Just token) rest
         }
     };

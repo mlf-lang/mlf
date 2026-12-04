@@ -140,7 +140,7 @@ module Bootstrap.ArtifactStorage where {
       valid && (if index == stringLength name then True else referenceSyntax name (index + 1) (index + 1))
     else referenceSyntax name begin (index + 1);
   methodSyntax :: String -> Bool;
-  methodSyntax name = lowerSyntax name || elem eqString name Lexer.sharedValueOperators;
+  methodSyntax name = lowerSyntax name || eqString name "exists" || eqString name "bot" || Lexer.mlfValueOperator name;
   admit :: [] AdmitTask -> Either String ();
   admit tasks = case tasks of {
     [] -> Right ();
