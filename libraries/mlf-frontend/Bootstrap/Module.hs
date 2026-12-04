@@ -32,7 +32,14 @@ module Bootstrap.Module where {
   sourceBody (SourceModule _ _ _ _ _ _ _ _ body _) = body;
   sourceSyntax (SourceModule _ _ _ _ _ _ _ _ _ syntax) = syntax;
   isBuiltinModule name = (eqString name "Prelude" || eqString name "MLF.Primitive");
-  moduleIdentity m = fromMaybe "Main" (sourceModuleName m);
+  -- A script is an entry, never a named import. This owner cannot be spelled
+  -- by the source module grammar. Public source spans still use Main.
+  scriptOwner :: String;
+  scriptOwner = "<script>";
+  moduleIdentity m = case sourceModuleName m of {
+    Just name -> name;
+    Nothing -> if Lexer.isMlfHaskellSyntax (sourceSyntax m) then scriptOwner else "Main"
+  };
   standaloneProgram m = Parser.standaloneProgram m;
   importedModule (Import name _ _ _) = name;
   importQualified (Import _ qualified _ _) = qualified;
@@ -326,6 +333,19 @@ module Bootstrap.Module where {
     local = M.fromList compareString (map (\i ->
       (,) (Dependency.symbolName symbols i) (Dependency.symbolDisplay symbols i)) ids)
   } in M.union compareString local (M.fromList compareString (concatMap entries (M.toList table)));
+  -- Module identities stay qualified in artifacts. Only the anonymous source
+  -- root's own nominal declarations have lexical names in source diagnostics.
+  rootDisplayNames root (Names names) display = case root of {
+    SourceModule _ Nothing _ _ _ _ _ _ _ MlfHaskellV1 -> let {
+      local ((,) entity canonical) = if eqString (owner entity) (moduleIdentity root)
+        then case role entity of {
+          Datatype -> [(,) canonical (spelling entity)];
+          Constructor _ -> [(,) canonical (spelling entity)];
+          _ -> []
+        } else []
+    } in M.union compareString (M.fromList compareString (concatMap local (M.toList names))) display;
+    _ -> display
+  };
   resolvedCrateModules (ResolvedCrate _ modules _ _) = modules;
   resolvedInstanceRows crate = concatMap (\entry ->
     map (\inst -> (,) (moduleIdentity (resolvedSource entry)) inst) (resolvedInstances (resolvedContents entry)))
@@ -496,30 +516,19 @@ module Bootstrap.Module where {
       (append ((:) ((,,) "$" Nothing apply) Prelude.stackFacadeValues)
         (filter (\((,,) name _ _) -> not (eqString name "==" || eqString name "/="))
 ((:) ((,,) "otherwise" Nothing (SBoolLit True)) ((:) ((,,) "implementationHost" Nothing (SStringLit "native-MLF")) ((:) ((,,) "bind" Nothing (SVar "$MLF.Primitive.>>=")) ((:) ((,,) "negate" Nothing (SLam "$x" Nothing (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SVar "$x")))) ((:) ((,,) "+" Nothing (SPrimitive PAddInt)) ((:) ((,,) "-" Nothing (SPrimitive PSubInt)) ((:) ((,,) "*" Nothing (SPrimitive PMulInt)) ((:) ((,,) "/" Nothing (SPrimitive PQuotInt)) ((:) ((,,) "%" Nothing (SPrimitive PRemInt)) ((:) ((,,) "==" Nothing (SPrimitive PEqInt)) ((:) ((,,) "<" Nothing (SPrimitive PLtInt)) ((:) ((,,) "++" Nothing (SPrimitive PConcatString)) ((:) ((,,) "/=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PEqInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "<=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a")))))) ((:) ((,,) ">" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a"))))) ((:) ((,,) ">=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "&&" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SVar "$b") (SBoolLit False))))) ((:) ((,,) "||" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SBoolLit True) (SVar "$b"))))) ([]))))))))))))))))))))) Nothing LegacyEmlfV1;
+  validateLocalDatatypes :: String -> [] DataDecl -> Either String ();
+  validateLocalDatatypes owner = mapM_ (\declaration -> do {
+    let { name = D.datatypeName declaration; booleans = ["True", "False"] };
+    when (elem eqString name primitiveTypeNames) (Left (owner ++ ": cannot redefine a primitive type: " ++ name));
+    when (elem eqString name booleans) (Left (owner ++ ": reserved data type name"));
+    mapM_ (\constructor -> let { n = D.constructorName constructor } in
+      when (elem eqString n booleans) (Left (owner ++ ": cannot redefine a primitive constructor: " ++ n)))
+      (D.datatypeConstructors declaration)
+  });
   locals :: SourceModule -> Either String Interface;
   locals source =
     do {
-      mapM_
-        (\declaration ->
-           do {
-             when (elem eqString (D.datatypeName declaration) primitiveTypeNames)
-               (Left
-                  (moduleIdentity source ++
-                   (": cannot redefine a primitive type: " ++ D.datatypeName declaration)));
-             when (elem eqString (D.datatypeName declaration) ((:) "True" ((:) "False" [])))
-               (Left (moduleIdentity source ++ ": reserved data type name"));
-             mapM_
-               (\constructor ->
-                  when
-                    (elem eqString (D.constructorName constructor)
-                       ((:) "True" ((:) "False" [])))
-                    (Left
-                       (moduleIdentity source ++
-                        (": cannot redefine a primitive constructor: " ++
-                         D.constructorName constructor))))
-               (D.datatypeConstructors declaration)
-           })
-        (sourceDatatypes source);
+      validateLocalDatatypes (moduleIdentity source) (sourceDatatypes source);
       let {
         entity = Entity (moduleIdentity source)
       };
@@ -560,6 +569,8 @@ module Bootstrap.Module where {
   implicitMode :: PreludeMode -> Bool;
   implicitMode ImplicitPrelude = True;
   implicitMode NoImplicitPrelude = False;
+  implicitMlfFacade mode source = Lexer.isMlfHaskellSyntax (sourceSyntax source) &&
+    implicitMode mode && not (any (\entry -> eqString (importedModule entry) "MLF.Primitive") (sourceImports source));
   importsFor mode source =
     if isBuiltinModule (moduleIdentity source)
     then sourceImports source
@@ -571,8 +582,10 @@ module Bootstrap.Module where {
            intrinsic = Import "MLF.Primitive" True (Just "$MLF.Intrinsics") Everything;
            withIntrinsic = (:) intrinsic imports
          } in
-         if (implicitMode mode &&
-             (not (Lexer.isSharedSyntax (sourceSyntax source)) &&
+         if implicitMlfFacade mode source
+         then (:) (Import "MLF.Primitive" False Nothing Everything) withIntrinsic
+         else if (implicitMode mode &&
+             (not (Lexer.isHaskellSurfaceSyntax (sourceSyntax source)) &&
               not (any (\entry -> eqString (importedModule entry) "Prelude") imports)))
          then (:) (Import "Prelude" False Nothing Everything) withIntrinsic
          else withIntrinsic;
@@ -586,6 +599,15 @@ module Bootstrap.Module where {
                    (,) ((,) namespace (name ++ ("." ++ spelling))) entities
                })
             (M.toList entries)));
+  -- Local names shadow only the ordinary, synthetic facade import. Explicit
+  -- imports (including competing unqualified selections) retain their entities.
+  importedScope implicit local entry selected = let {
+    qualified = qualify (fromMaybe (importedModule entry) (importAlias entry)) selected;
+    ordinary = if implicit && eqString (importedModule entry) "MLF.Primitive"
+      then Interface (M.filterWithKey (\key _ -> not (M.member compareKey key (interfaceMap local)))
+                       (interfaceMap selected))
+      else selected
+  } in if importQualified entry then qualified else union ordinary qualified;
   scope :: PreludeMode ->
            Map String Interface -> SourceModule -> Interface -> Either String Interface;
   scope mode exports source local =
@@ -600,18 +622,12 @@ module Bootstrap.Module where {
                    Just env -> Right env
                  };
                selected <- selectImport available (importSelection entry);
-               let {
-                 alias = fromMaybe (importedModule entry) (importAlias entry)
-               };
-               let {
-                 qualified = qualify alias selected
-               };
-               Right (if importQualified entry then qualified else union selected qualified)
+               Right (importedScope (implicitMlfFacade mode source) local entry selected)
              })
           (importsFor mode source);
       let {
         builtins =
-          if (not (Lexer.isSharedSyntax (sourceSyntax source)) &&
+          if (not (Lexer.isHaskellSurfaceSyntax (sourceSyntax source)) &&
               (not (implicitMode mode) &&
                not
                  (any (\entry -> eqString (importedModule entry) "Prelude")
@@ -857,15 +873,12 @@ module Bootstrap.Module where {
              let {
                selected = partialImport available (importSelection entry)
              } in
-             let {
-               qualified = qualify (fromMaybe (importedModule entry) (importAlias entry)) selected
-             } in
-             if importQualified entry then qualified else union selected qualified)
+             importedScope (implicitMlfFacade mode source) local entry selected)
           (importsFor mode source)
     } in
     let {
       builtins =
-        if (not (Lexer.isSharedSyntax (sourceSyntax source)) &&
+        if (not (Lexer.isHaskellSurfaceSyntax (sourceSyntax source)) &&
             (not (implicitMode mode) &&
              not
                (any (\entry -> eqString (importedModule entry) "Prelude") (sourceImports source))))
@@ -1518,7 +1531,7 @@ module Bootstrap.Module where {
     ds <- mapM (renameDatatype names local env) (sourceDatatypes source);
     cs <- mapM (renameClass names local env) (sourceClasses source);
     -- Every instance in this module sees the same imports and local declarations.
-    let { methods = if Lexer.isSharedSyntax (sourceSyntax source) then Just (sourceMethodVisible env) else Nothing };
+    let { methods = if Lexer.isHaskellSurfaceSyntax (sourceSyntax source) then Just (sourceMethodVisible env) else Nothing };
     instances <- mapM (renameInstanceWithMethods methods names env) (sourceInstances source);
     values <- mapM (\((,,) original annotation expression) -> do {
       entity <- lookupEntity Terms original local;
@@ -1796,9 +1809,6 @@ module Bootstrap.Module where {
   linkResolvedWithScopeTable scopeTable bind close crate =
     do {
       let {
-        publicNames = resolvedCrateDisplayNames crate
-      };
-      let {
         resolved = resolvedCrateModules crate
       };
       let {
@@ -1815,7 +1825,9 @@ module Bootstrap.Module where {
       };
       let { bindings = boundIn crate resolved };
       let {
-        entryModule = last resolved
+        entryModule = last resolved;
+        publicNames = rootDisplayNames (resolvedSource entryModule)
+          (resolvedCrateNames crate) (resolvedCrateDisplayNames crate)
       };
       entry <- entryExpr crate entryModule;
       body <- mapLeft (displayNames publicNames) (bind bindings entry);

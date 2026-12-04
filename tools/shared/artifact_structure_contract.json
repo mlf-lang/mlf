@@ -281,11 +281,12 @@
     },
     {
       "type": "SourceSyntax",
-      "constructors": 3,
+      "constructors": 4,
       "tags": [
         200,
         201,
-        202
+        202,
+        216
       ]
     },
     {
@@ -894,6 +895,10 @@
     [
       215,
       "SClassProgram"
+    ],
+    [
+      216,
+      "MlfHaskellV1"
     ],
     [
       240,
@@ -2932,6 +2937,12 @@
           "RawUnitObject"
         ]
       ]
+    ],
+    [
+      "SourceSyntax",
+      216,
+      "MlfHaskellV1",
+      []
     ]
   ],
   "crate_object_legacy_flag": "first field Bool; True=LegacyCrateObject, False=CrateObject",

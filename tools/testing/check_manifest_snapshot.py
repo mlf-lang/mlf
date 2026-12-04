@@ -7,10 +7,20 @@ Rejects unsupported remote/released dependencies instead of inventing identities
 """
 from __future__ import annotations
 import argparse
+from functools import cache
 import hashlib
 import json
 import re
+import runpy
 from pathlib import Path
+
+
+# The same source reader is used for checked receipts, the shared build
+# inventory, and this package graph. A target alone may have an unnamed entry.
+_source_rules = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'shared/build.py'))
+source_prologue_markers = _source_rules['source_prologue_markers']
+source_header = _source_rules['source_header']
+BUILTINS = frozenset(('Prelude', 'MLF.Primitive'))
 
 
 def strict_object(pairs):
@@ -41,7 +51,7 @@ def local(root, name):
     return path
 
 
-def source_imports(text):
+def source_imports(text, profile='legacy-emlf-v1'):
     """Scan import keywords outside comments/literals, including braced layout.
 
     This is an inventory lexer, not a replacement for either compiler parser.
@@ -60,35 +70,14 @@ def source_imports(text):
             blank(index, end)
             index = end
         elif text.startswith('{-', index):
-            start, depth = index, 1
-            index += 2
-            while index < len(text) and depth:
-                if text.startswith('{-', index):
-                    depth += 1
-                    index += 2
-                elif text.startswith('-}', index):
-                    depth -= 1
-                    index += 2
-                else:
-                    index += 1
-            if depth:
-                raise ValueError('unterminated source block comment')
-            blank(start, index)
+            end = _source_rules['block_end'](text, index)
+            blank(index, end)
+            index = end
         elif text[index] == '"':
-            start = index
-            index += 1
-            while index < len(text):
-                if text[index] == '\\':
-                    index += 2
-                elif text[index] == '"':
-                    index += 1
-                    break
-                else:
-                    index += 1
-            else:
-                raise ValueError('unterminated source string literal')
-            blank(start, min(index, len(text)))
-            code[start] = '"'  # A package-string import must not turn into spaces.
+            end = _source_rules['quoted_end'](text, index)
+            blank(index, end)
+            code[index] = '"'  # Keep package-string imports distinguishable.
+            index = end
         else:
             index += 1
     cleaned = ''.join(code)
@@ -98,59 +87,22 @@ def source_imports(text):
         # names a linked symbol, not a Haskell module dependency.
         if re.search(r"(?<![\w'])foreign\s+$", cleaned[:token.start()]):
             continue
-        tail = cleaned[token.end():]
-        matched = re.match(r'\s+(?:qualified\s+)?([A-Z][A-Za-z0-9_\']*(?:\.[A-Z][A-Za-z0-9_\']*)*)(?=\s|[;()}]|$)', tail)
-        if not matched:
+        _, _, start = _source_rules['source_trivia'](cleaned, token.end())
+        if _source_rules['keyword_at'](cleaned, start, 'qualified'):
+            _, _, start = _source_rules['source_trivia'](cleaned, start + len('qualified'))
+        try:
+            name, end = _source_rules['qualified_module_name'](cleaned, start, profile)
+        except ValueError as exc:
+            raise ValueError('unsupported or malformed source import') from exc
+        if end < len(cleaned) and cleaned[end] not in _source_rules['SOURCE_SPACE'] + ';()}':
             raise ValueError('unsupported or malformed source import')
-        imports.append(matched[1])
+        imports.append(name)
     return imports
 
 
-def source_prologue_markers(text):
-    """Read real leading marker comments; the compiler validates pragma syntax."""
-    markers, index, size = [], 0, len(text)
-    while index < size:
-        if text[index].isspace():
-            index += 1
-        elif text.startswith('--', index):
-            end = text.find('\n', index)
-            if end < 0:
-                end = size
-            comment = text[index + 2:end].strip()
-            if comment.startswith('mlf:syntax'):
-                markers.append(comment[len('mlf:syntax'):].strip())
-            index = end
-        elif text.startswith('{-', index):
-            # LANGUAGE pragmas are block comments here, including any marker
-            # lookalikes inside them. Respect nested ordinary block comments.
-            depth = 1
-            index += 2
-            while index < size and depth:
-                if text.startswith('{-', index):
-                    depth += 1
-                    index += 2
-                elif text.startswith('-}', index):
-                    depth -= 1
-                    index += 2
-                else:
-                    index += 1
-            if depth:
-                return []  # Unterminated prologues never prove a profile.
-        else:
-            break  # Never discover markers in source code or string literals.
-    return markers
-
-
 def source_builtins(source, text):
-    # This is a conservative inventory check, not the compiler prologue parser.
-    # Shared sources explicitly opt in before code; a filename alone is not proof.
-    markers = source_prologue_markers(text)
-    shared = markers == ['shared-haskell-v1']
-    if Path(source).suffix == '.hs' and not shared:
-        raise ValueError(f'shared source requires explicit profile marker: {source}')
-    # Both builtins may be explicitly imported by legacy guests. This does not
-    # change their syntax profile, implicit Prelude, or reserved-source ban.
-    return {'Prelude', 'MLF.Primitive'}
+    _source_rules['inspect_source'](source, text)
+    return BUILTINS
 
 
 def snapshot(manifest):
@@ -187,7 +139,19 @@ def snapshot(manifest):
             if module in module_owners:
                 raise ValueError(f'module provided by multiple packages: {module}')
             module_owners[module] = name
-        groups = [(library, set(library) | imported)]
+
+        @cache
+        def read_source(source, entry):
+            full = local(root, source)
+            data = full.read_bytes()
+            hashed = hashlib.sha256(data).hexdigest()
+            if inputs.setdefault(full, hashed) != hashed:
+                raise ValueError('source changed during audit: ' + source)
+            text = data.decode('utf-8')
+            declared, profile = source_header(full, text, entry=entry)
+            return declared, profile, text
+
+        groups = [(library, set(library) | imported, None)]
         sources = set(library.values())
         for section in ('executables', 'tests'):
             for target in value.get(section, {}).values():
@@ -203,33 +167,28 @@ def snapshot(manifest):
                 for dependency in selected:
                     child = done[(root / dependencies[dependency]['path'] / 'mlf-package.json').resolve()]
                     visible.update(child.get('library', {}).get('modules', {}))
-                main = local(root, target['main'])
-                header = re.search(r'^module\s+([A-Za-z0-9_.]+)\b', main.read_text(), re.M)
-                if not header:
-                    raise ValueError(f'missing module header: {main}')
-                if header[1] in private or header[1] in library:
+                main = target['main']
+                declared, _, _ = read_source(main, True)
+                if declared in private or declared in library:
                     raise ValueError(f'entry module repeated in private/library modules: {main}')
-                groups.append(({**private, header[1]: target['main']}, visible | {header[1]}))
+                groups.append(({**private, declared: main}, visible | {declared}, declared))
                 sources.update(private.values())
                 sources.add(target['main'])
-        for modules, visible in groups:
+        for modules, visible, entry in groups:
             for module, source in modules.items():
-                text = local(root, source).read_text()
-                header = re.search(r'^module\s+([A-Za-z0-9_.]+)\b', text, re.M)
-                if module in {'Prelude', 'MLF.Primitive'}:
+                declared, profile, text = read_source(source, module == entry)
+                if module in BUILTINS:
                     raise ValueError(f'reserved builtin module supplied by source: {source}')
-                if not header or header[1] != module:
+                if declared != module:
                     raise ValueError(f'module declaration mismatch: {source}')
-                imports = source_imports(text)
-                builtins = source_builtins(source, text)
-                if not (set(imports) - builtins) <= visible:
-                    raise ValueError(f'{name}:{module}: undeclared direct imports {sorted(set(imports) - visible - builtins)}')
+                imports = source_imports(text, profile)
+                unavailable = set(imports) - visible - BUILTINS
+                if unavailable:
+                    raise ValueError(f'{name}:{module}: undeclared direct imports {sorted(unavailable)}')
         hashes = {}
         for source in sorted(sources):
             full = local(root, source)
-            relative = str(full.relative_to(root))
-            hashes[relative] = digest(full)
-            inputs[full] = hashes[relative]
+            hashes[str(full.relative_to(root))] = inputs[full]
         import os
         rows.append({'name':name,'version':value['version'], 'path':os.path.relpath(root,base),
                      'manifest':inputs[path], 'sources':hashes})

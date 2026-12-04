@@ -381,6 +381,7 @@ module Bootstrap.BuiltinPreludeLiteral where {
   sourceSyntax value = case value of {
     LegacyEmlfV1 -> "LegacyEmlfV1";
     SharedHaskellV1 -> "SharedHaskellV1";
+    MlfHaskellV1 -> "MlfHaskellV1";
     MetadataSyntax -> "MetadataSyntax"
   };
   members :: Members -> String;

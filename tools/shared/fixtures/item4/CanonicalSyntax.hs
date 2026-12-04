@@ -10,7 +10,7 @@ list []=[]
 list ((:) x xs)=x:list xs
 text=B.unpack
 header="-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n"
-parse profile body=P.parseModuleWithProfile profile (B.literal "Syntax.hs") (B.literal ((case profile of T.SharedHaskellV1->header;_->"")++"module Syntax where { import MLF.Primitive; "++body++" }\n"))
+parse profile body=P.parseModuleWithProfile profile (B.literal (case profile of T.SharedHaskellV1 -> "Syntax.hs"; _ -> "Syntax.emlf")) (B.literal ((case profile of T.SharedHaskellV1->header;T.MlfHaskellV1->"-- mlf:syntax mlf-haskell-v1\n";_->"")++"module Syntax where { import MLF.Primitive; "++body++" }\n"))
 refs e=case e of
  T.SConstructor n->[text n]
  T.SVar n->[text n]
@@ -75,4 +75,4 @@ run profile=do
  check profile "tuple64 saturated type" ("main :: ("++H.replicate 63 ','++") "++H.unwords(H.replicate 64 "Int")++"; main = ("++H.replicate 63 ','++");") ["("++H.replicate 63 ','++")"]
  reject profile
 main :: IO ()
-main=run T.SharedHaskellV1 H.>> run T.LegacyEmlfV1
+main=run T.SharedHaskellV1 H.>> run T.LegacyEmlfV1 H.>> run T.MlfHaskellV1

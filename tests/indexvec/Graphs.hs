@@ -3381,7 +3381,7 @@ layoutTokenChecks = do
       let frames = Layout.Explicit delimiter:outer
           t = token 3 text
           previous = T.Just (Lexer.Token "first" 2 1 2 6)
-      forM_ [True,False] $ \shared ->
+      forM_ [T.SharedHaskellV1,T.LegacyEmlfV1,T.MlfHaskellV1] $ \shared ->
         check "one-token layout agrees with the ordinary frame rules"
           (map view (Layout.normalLayout shared frames previous t follow end))
           (map view (Layout.normal shared frames previous t follow end))

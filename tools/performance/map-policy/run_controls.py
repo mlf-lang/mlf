@@ -167,10 +167,13 @@ def worker(a):
         # compile fresh sources, so the producer may itself be O0 or O2.
         record['producer_optimization'] = auth['optimization']
         preparation, prepare_sha = source_module(HERE / 'prepare_map_policy.py', 'map_preparation')
+        unicode_source = ROOT / 'libraries/mlf-foundation/Bootstrap/Unicode.hs'
         record['driver_inputs'] = {str(Path(__file__)): sha(Path(__file__).read_bytes()),
                                   str(HERE / 'prepare_map_policy.py'): prepare_sha,
                                   str(ROOT / 'tools/testing/check_manifest_snapshot.py'):
                                       sha((ROOT / 'tools/testing/check_manifest_snapshot.py').read_bytes()),
+                                  str(ROOT / 'tools/shared/build.py'): sha((ROOT / 'tools/shared/build.py').read_bytes()),
+                                  str(unicode_source): sha(unicode_source.read_bytes()),
                                   str(source / 'tools/shared/test_direct.py'): direct_sha}
         record['producer_receipt_sha256'] = direct.sha(producer / 'receipt.json')
         record['authenticated_manifest_sha256'] = auth['manifest_sha256']

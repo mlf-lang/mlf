@@ -36,6 +36,18 @@ module Bootstrap.Crate where {
   specDependencies (CrateSpec _ _ _ _ dependencies _ _) = dependencies;
   specCache (CrateSpec _ _ _ _ _ cache _) = cache;
   specPrelude (CrateSpec _ _ _ _ _ _ prelude) = prelude;
+  -- Manifests use Main as the public default for an unnamed entry. Bind
+  -- that entry to the source owner without assigning the script a header.
+  bindSourceEntry spec@(CrateSpec identity entry mode paths dependencies cache prelude) sources =
+    case find (\source -> eqString (Modules.moduleIdentity source) Modules.scriptOwner) sources of {
+      Nothing -> Right spec;
+      Just source -> do {
+        ensure (eqString entry Modules.scriptOwner || (eqString entry (Parser.moduleIdentity source)
+          && not (any (\candidate -> eqMaybe eqString (Modules.sourceModuleName candidate) (Just entry)) sources)))
+          "an unnamed module must be the crate entry";
+        Right (CrateSpec identity Modules.scriptOwner mode paths dependencies cache prelude)
+      }
+    };
   withDependencies (CrateSpec identity entry mode sources _ cache prelude) dependencies =
     CrateSpec identity entry mode sources dependencies cache prelude;
   decodeSpec text =
@@ -184,9 +196,9 @@ module Bootstrap.Crate where {
                    Left message -> ioReturn (Left message);
                    Right source ->
                      case do {
-                            ensure (eqString name (Modules.moduleIdentity source))
+                            ensure (eqString name (Parser.moduleIdentity source))
                               ("crate source declares " ++
-                               (Modules.moduleIdentity source ++ (", expected " ++ name)));
+                               (Parser.moduleIdentity source ++ (", expected " ++ name)));
                             Separate.cleanParsedReserving
                               (not (Lexer.isSharedSyntax (Modules.sourceSyntax source)) ||
                                stringLength text /= stringUtf8Length text ||
@@ -309,6 +321,12 @@ module Bootstrap.Crate where {
   compilationBindings = compose Modules.renamedBindings compilationContents;
   compilationNames (CompilationModules table rows _) = Modules.displayBindingNames table
     (concatMap (compose (map Dependency.boundId) compilationBindings) rows);
+  sourceCompilationNames entry sources modules@(CompilationModules table _ _) =
+    let { display = compilationNames modules } in
+    case find (\source -> eqString (Modules.moduleIdentity source) entry) sources of {
+      Just root -> Modules.rootDisplayNames root (Modules.bindingNames table) display;
+      Nothing -> display
+    };
   prepareCrate = prepareCrateUsing (Source.resolvedPlanParts Source.indexedRoute) compatibilityPlan (\mode external definition sources -> do {
     full <- Modules.resolveCrateDefinitions mode external definition sources;
     let { row item = CompilationModule (Modules.moduleIdentity (Modules.resolvedSource item))
@@ -380,7 +398,8 @@ module Bootstrap.Crate where {
       } };
       (,) entry bindings <- mapLeft (CompileError ModuleResolution) (entryBindingsFor spec ownBindings expression);
       let { edges = Dependency.checkedSourceEdges bindings; parts = partsFor edges };
-      body <- mapLeft (\message -> CompileError ModuleResolution (Modules.displayNames (compilationNames inputs) message)) (fst parts);
+      let { sourceNames = sourceCompilationNames (specEntry spec) sources inputs };
+      body <- mapLeft (\message -> CompileError ModuleResolution (Modules.displayNames sourceNames message)) (fst parts);
       mapLeft (CompileError Inference) (do {
             let {
               localRows = concatMap (\unit -> map (\inst -> (,) (compilationName unit) inst)
@@ -451,9 +470,6 @@ module Bootstrap.Crate where {
                   (\name ty ->
                      Separate.sourceScheme (importDictionaries name) ty)
                   importedTypes
-            };
-            let {
-              sourceNames = compilationNames inputs
             };
             let {
               diagnosticNames =

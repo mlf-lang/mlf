@@ -58,7 +58,7 @@ tag result = case result of { C.PFailure _ _ _ -> "failure"; C.PSuccess _ _ _ ->
 message result = case result of { C.PFailure value _ _ -> B.unpack value; C.PSuccess value _ _ -> B.unpack value }
 
 main = do
-  let profiles = [T.SharedHaskellV1,T.LegacyEmlfV1,T.MetadataSyntax]
+  let profiles = [T.SharedHaskellV1,T.LegacyEmlfV1,T.MetadataSyntax, T.MlfHaskellV1]
       lists = [[],["x"],["y"],["x","y"],["x","x"],["x",",","x"],["x",","],["(","x",")"],["{","x","}"],[".suffix"],["λ"],["\0"],["x","y","tail"],["","x"],["x",",","x",",","y"]]
       offsets = [0,1,100,-1]
       labels = ["expected","","wanted\0λ"]

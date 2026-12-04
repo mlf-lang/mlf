@@ -583,7 +583,8 @@ module Bootstrap.ArtifactStructure where {
   toSourceSyntax value = case value of {
     LegacyEmlfV1 -> W.VNode 200 [];
     SharedHaskellV1 -> W.VNode 201 [];
-    MetadataSyntax -> W.VNode 202 []
+    MetadataSyntax -> W.VNode 202 [];
+    MlfHaskellV1 -> W.VNode 216 []
   };
   fromSourceSyntax :: W.Value -> Either String SourceSyntax;
   fromSourceSyntax value = S.bindEither (decodeValue ShapeSourceSyntax value) expectSourceSyntax;
@@ -2904,6 +2905,10 @@ module Bootstrap.ArtifactStructure where {
             scheduleFields remaining 202 [] rest values memo;
           _ -> malformed "MetadataSyntax arity"
         }
+        else if tag == 216 then case fields of {
+          [] -> scheduleFields remaining 216 [] rest values memo;
+          _ -> malformed "MlfHaskellV1 arity"
+        }
         else malformed "SourceSyntax tag";
       _ -> malformed "SourceSyntax"
     };
@@ -4026,6 +4031,10 @@ module Bootstrap.ArtifactStructure where {
     else if tag == 202 then case fields of {
       [] -> Right (DecodedSourceSyntax MetadataSyntax);
       _ -> malformed "typed MetadataSyntax assembly"
+    }
+    else if tag == 216 then case fields of {
+      [] -> Right (DecodedSourceSyntax MlfHaskellV1);
+      _ -> malformed "typed MlfHaskellV1 assembly"
     }
     else if tag == 203 then case fields of {
       [] -> Right (DecodedSelection Everything);

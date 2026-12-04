@@ -94,19 +94,42 @@ module Bootstrap.Lexer where {
               else skipComment file source size depth (advance (codeAt source size i) cursor);
   skipWhite :: String -> String -> Int -> Cursor -> Either String Cursor;
   skipWhite file source size cursor =
+    skipWhiteFrom (cursorIndex cursor /= 0) file source size cursor;
+  -- A fast scan can consume leading spaces before handing off a comment.
+  -- The prologue boundary distinguishes that case from a late declaration.
+  skipWhiteFrom checkPosition file source size cursor =
     let {
       i = cursorIndex cursor
     } in
     if (i >= size)
     then Right cursor
     else if U.isSpace (codeAt source size i)
-         then skipWhite file source size (advance (codeAt source size i) cursor)
+         then skipWhiteFrom checkPosition file source size (advance (codeAt source size i) cursor)
          else if (starts source size i 45 && starts source size (i + 1) 45)
-              then skipWhite file source size (skipLine source size cursor)
+              then let {
+                     end = skipLine source size cursor;
+                     start = cursorIndex (consumeWhile (\c -> U.isSpace c && c /= 10)
+                       source size (advance 45 (advance 45 cursor)))
+                   } in do {
+                     when (checkPosition && textStartsAt source start "mlf:syntax") (do {
+                       SourcePrologue selected _ boundary <- inspectPrologue file source;
+                       let { marker = trimSourceSpace (stringSlice source (start + 10)
+                               (cursorIndex end - start - 10)) };
+                       when (i >= cursorIndex boundary &&
+                         (maybe False isMlfHaskellSyntax selected || eqString marker "mlf-haskell-v1"))
+                         (Left (lexError file cursor "source syntax marker must occur in the prologue"))
+                     });
+                     skipWhiteFrom checkPosition file source size end
+                   }
               else if (starts source size i 123 && starts source size (i + 1) 45)
-                   then case skipComment file source size 1 (advance 45 (advance 123 cursor)) of {
-                          Left e -> Left e;
-                          Right next -> skipWhite file source size next
+                   then do {
+                          when (checkPosition && starts source size (i + 2) 35) (do {
+                            SourcePrologue selected _ boundary <- inspectPrologue file source;
+                            when (i >= cursorIndex boundary && maybe False isMlfHaskellSyntax selected)
+                              (Left (lexError file cursor "source pragma must occur in the prologue"))
+                          });
+                          next <- skipComment file source size 1 (advance 45 (advance 123 cursor));
+                          skipWhiteFrom checkPosition file source size next
                         }
                    else Right cursor;
   consumeWhile :: (Int -> Bool) -> String -> Int -> Cursor -> Cursor;
@@ -688,15 +711,19 @@ module Bootstrap.Lexer where {
     case syntax of {
       LegacyEmlfV1 -> "legacy-emlf-v1";
       SharedHaskellV1 -> "shared-haskell-v1";
+      MlfHaskellV1 -> "mlf-haskell-v1";
       MetadataSyntax -> "internal-metadata-v2"
     };
   isSharedSyntax :: SourceSyntax -> Bool;
   isSharedSyntax syntax =
     case syntax of {
       SharedHaskellV1 -> True;
-      LegacyEmlfV1 -> False;
-      MetadataSyntax -> False
+      _ -> False
     };
+  isMlfHaskellSyntax :: SourceSyntax -> Bool;
+  isMlfHaskellSyntax syntax = case syntax of { MlfHaskellV1 -> True; _ -> False };
+  isHaskellSurfaceSyntax :: SourceSyntax -> Bool;
+  isHaskellSurfaceSyntax syntax = isSharedSyntax syntax || isMlfHaskellSyntax syntax;
   textStartsAt :: String -> Int -> String -> Bool;
   textStartsAt text index prefix =
     (((index + stringLength prefix) <= stringLength text) &&
@@ -726,13 +753,26 @@ module Bootstrap.Lexer where {
     then Right LegacyEmlfV1
     else if eqString name "shared-haskell-v1"
          then Right SharedHaskellV1
-         else Left ("unknown source syntax profile: " ++ name);
+         else if eqString name "mlf-haskell-v1" then Right MlfHaskellV1
+              else Left ("unknown source syntax profile: " ++ name);
   sourceSyntax :: String -> String -> Either String SourceSyntax;
-  sourceSyntax file source =
+  sourceSyntax file source = do {
+    (,) syntax end <- selectSourcePrologueWithEnd file source;
+    -- Profile-only clients (package assertions and cache identity) must see
+    -- the same misplaced directives as a complete module parse without
+    -- allocating a token stream on valid non-shared sources.
+    unless (isSharedSyntax syntax)
+      (validateNonSharedSource syntax file source (stringLength source) (cursorIndex end));
+    Right syntax
+  };
+  selectSourcePrologue :: String -> String -> Either String SourceSyntax;
+  selectSourcePrologue file source = mapEither fst (selectSourcePrologueWithEnd file source);
+  selectSourcePrologueWithEnd :: String -> String -> Either String ((,) SourceSyntax Cursor);
+  selectSourcePrologueWithEnd file source =
     do {
       prologue <- inspectPrologue file source;
       case prologue of {
-        SourcePrologue declared _ _ ->
+        SourcePrologue declared _ end ->
           do {
             syntax <-
               case declared of {
@@ -745,32 +785,92 @@ module Bootstrap.Lexer where {
             when (sourceHasSuffix file ".hs" && not (isSharedSyntax syntax))
               (Left (file ++ ": .hs sources require shared-haskell-v1"));
             validateSourceProfile syntax file source prologue;
-            Right syntax
+            Right ((,) syntax end)
           }
       }
     };
+  mlfSyntaxPrefix :: String;
+  mlfSyntaxPrefix = "mlf:syntax";
+  mlfHaskellProfileName :: String;
+  mlfHaskellProfileName = "mlf-haskell-v1";
+  cursorAt :: String -> Int -> Cursor;
+  cursorAt source target = advanceSourceTo source target (Cursor 0 1 1);
+  validateNonSharedSource :: SourceSyntax -> String -> String -> Int -> Int -> Either String ();
+  validateNonSharedSource syntax file source size startIndex = let {
+    mlf = isMlfHaskellSyntax syntax;
+    skipLineAt i = if i >= size || stringCodeAt source i == 10 then i else skipLineAt (i + 1);
+    skipInlineSpace i =
+      if i < size then let { c = stringCodeAt source i } in
+        if c /= 10 && U.isSpace c then skipInlineSpace (i + 1) else i
+      else i;
+    skipOperator i =
+      if i < size && isOperator (stringCodeAt source i) then skipOperator (i + 1) else i;
+    skipPlain i =
+      if i >= size then i
+      else let { c = stringCodeAt source i } in
+        if c == 34 || c == 123 || isOperator c then i else skipPlain (i + 1);
+    matchAt i limit target k targetSize =
+      if k >= targetSize then True
+      else if i >= limit || stringCodeAt source i /= stringCodeAt target k then False
+      else matchAt (i + 1) limit target (k + 1) targetSize;
+    skipBlock depth j =
+      if depth <= 0 || j >= size
+      then Left (lexError file (cursorAt source j) "unterminated comment")
+      else let { c = stringCodeAt source j } in
+        if c == 123 && (j + 1) < size && stringCodeAt source (j + 1) == 45
+        then skipBlock (depth + 1) (j + 2)
+        else if c == 45 && (j + 1) < size && stringCodeAt source (j + 1) == 125
+        then if depth == 1 then go (j + 2) else skipBlock (depth - 1) (j + 2)
+        else skipBlock depth (j + 1);
+    scanString j =
+      if j >= size then Left (lexError file (cursorAt source j) "unterminated string")
+      else let { c = stringCodeAt source j } in
+        if c == 34 then go (j + 1)
+        else if c == 92 then case sourceEscapeCode source (j + 1) size of {
+          Left error -> Left (lexError file (cursorAt source j) error);
+          Right ((,) _ next) -> scanString next
+        }
+        else if not (U.isPrint c)
+        then Left (lexError file (cursorAt source j) "unescaped non-printable character in source string")
+        else scanString (j + 1);
+    checkLineComment commentStart start =
+      if commentStart >= 0 && start < size && stringCodeAt source start == 109 &&
+        matchAt start size mlfSyntaxPrefix 0 10 then let {
+        lineEnd = skipLineAt (start + 10);
+        marker = trimSourceSpace (stringSlice source (start + 10) (lineEnd - start - 10))
+      } in if mlf || eqString marker mlfHaskellProfileName
+        then Left (lexError file (cursorAt source commentStart) "source syntax marker must occur in the prologue")
+        else go lineEnd
+      else go (skipLineAt start);
+    go i = if i >= size then Right ()
+      else let { c = stringCodeAt source i } in
+        if c == 34 then scanString (i + 1)
+        else if c == 123 && (i + 1) < size && stringCodeAt source (i + 1) == 45 then
+          if mlf && (i + 2) < size && stringCodeAt source (i + 2) == 35
+          then Left (lexError file (cursorAt source i) "source pragma must occur in the prologue")
+          else skipBlock 1 (i + 2)
+        else if c == 45 && (i + 1) < size && stringCodeAt source (i + 1) == 45
+        then checkLineComment i (skipInlineSpace (i + 2))
+        else if isOperator c then go (skipOperator (i + 1))
+        else go (skipPlain (i + 1))
+  } in go startIndex;
   validateProfileSelection :: SourceSyntax -> String -> String -> Either String ();
   validateProfileSelection syntax file source =
     do {
-      prologue <- inspectPrologue file source;
-      case prologue of {
-        SourcePrologue declared _ _ ->
-          do {
-            case declared of {
-              Nothing -> Right ();
-              Just actual ->
-                unless (eqString (sourceSyntaxName syntax) (sourceSyntaxName actual))
-                  (Left (file ++ ": requested syntax disagrees with source marker"))
-            };
-            validateSourceProfile syntax file source prologue
-          }
-      }
+      actual <- sourceSyntax file source;
+      checkSelectedProfile syntax actual file
     };
+  checkSelectedProfile expected actual file =
+    unless (eqString (sourceSyntaxName expected) (sourceSyntaxName actual))
+      (Left (file ++ ": requested syntax disagrees with source marker"));
   sharedExtensions :: [] String;
   sharedExtensions = (:) ("NoImplicitPrelude") ((:) ("NoMonomorphismRestriction") ((:) ("RankNTypes") ((:) ("KindSignatures") ((:) ("FlexibleContexts") ((:) ("FlexibleInstances") ((:) ("MultiParamTypeClasses") ((:) ("OverloadedStrings") ([]))))))));
   validateSourceProfile :: SourceSyntax -> String -> String -> SourcePrologue -> Either String ();
   validateSourceProfile syntax file source (SourcePrologue declared extensions end) =
-    if not (isSharedSyntax syntax)
+    if isMlfHaskellSyntax syntax
+    then unless (all (\extension -> elem eqString extension sharedExtensions) extensions)
+           (Left (file ++ ": unsupported LANGUAGE pragma in mlf-haskell-v1"))
+    else if not (isSharedSyntax syntax)
     then Right ()
     else do {
            unless
@@ -975,6 +1075,22 @@ module Bootstrap.Lexer where {
   sharedValueOperators =
     ["$", "+", "-", "*", "/", "%", "++", "==", "/=", "<", "<=", ">", ">=",
      "&&", "||", ">>=", ">>", "<*>", "<$", "*>", "<*"];
+  -- Metadata stores unqualified method spellings. Use exactly the source
+  -- value-symbol alphabet, including dots inside a symbol such as <.>.
+  mlfValueOperator text = let { size = stringLength text } in
+    size > 0 && stringCodeAt text 0 /= 58 && not (textStartsAt text 0 "--") &&
+    not (stringAnyAt (\c -> not (isOperator c)) text 0 size) &&
+    not (elem eqString text ["::","->","<-","=>","=","|","\\","..","@","~"]);
+  adjacentTokens a b = tokenEndLine a == tokenLine b && tokenEndColumn a == tokenColumn b;
+  scanMlfTokens file source = do {
+    scanned@(Scanned tokens _) <- scanSourceTokens file source;
+    let { validate rest = case rest of {
+      [] -> Right ();
+      (:) t ts -> do { validateSurfaceToken True file t ts; validate ts }
+    } };
+    validate tokens;
+    Right scanned
+  };
   sharedPunctuation :: [] String;
   sharedPunctuation = append ((:) "@" ((:) "~" ((:) "[" ((:) "]" ((:) ":" sharedValueOperators))))) ((:) ("::") ((:) ("->") ((:) ("<-") ((:) ("=>") ((:) ("=") ((:) ("|") ((:) (".") ((:) ("..") ((:) ("\\") ((:) ("(") ((:) (")") ((:) ("{") ((:) ("}") ((:) (";") ((:) (",") ((:) ("_") ([])))))))))))))))));
   sharedValueOperatorSet :: Set String;
@@ -1000,23 +1116,24 @@ module Bootstrap.Lexer where {
     [] -> Right ();
     (:) token rest -> do { validateSharedAt file token rest; validateSharedTokens file rest }
   };
-  validateSharedAt file token rest = do {
+  validateSharedAt = validateSurfaceToken False;
+  validateSurfaceToken mlf file token rest = do {
     let {
       text = tokenText token;
       size = stringLength text;
       first = if size > 0 then stringCodeAt text 0 else (0 - 1)
     };
-    unless (sharedTokenAllowed text size first)
+    unless (sharedTokenAllowed text size first || (mlf && mlfValueOperator text))
       (Left
          (file ++
           (":" ++
            (showInt (tokenLine token) ++
             (":" ++
              (showInt (tokenColumn token) ++
-              (": token is outside shared-haskell-v1: " ++ text)))))));
+              ((if mlf then ": token is outside mlf-haskell-v1: " else ": token is outside shared-haskell-v1: ") ++ text)))))));
     case rest of {
       (:) next following -> do {
-        when (first >= 65 && first <= 90 && (eqString (tokenText next) "." || sharedQualifiedOperator (tokenText next))) (do {
+        when (not mlf && first >= 65 && first <= 90 && (eqString (tokenText next) "." || sharedQualifiedOperator (tokenText next))) (do {
           unless (tokenEndLine token == tokenLine next && tokenEndColumn token == tokenColumn next) (Left (file ++ ": qualified names must not contain whitespace before the dot"));
           when (eqString (tokenText next) ".") (case following of {
             (:) final _ -> unless (tokenEndLine next == tokenLine final && tokenEndColumn next == tokenColumn final) (Left (file ++ ": qualified names must not contain whitespace after the dot"));
@@ -1024,10 +1141,8 @@ module Bootstrap.Lexer where {
           })
         });
         when
-          (isDigit first &&
-            ((tokenEndLine token == tokenLine next) &&
-             ((tokenEndColumn token == tokenColumn next) &&
-              (sharedIdentifier (tokenText next) || eqString (tokenText next) "."))))
+          (isDigit first && adjacentTokens token next &&
+            (sharedIdentifier (tokenText next) || (not mlf && eqString (tokenText next) ".")))
           (Left (file ++ ": malformed numeric token boundary"))
         };
       _ -> Right ()
@@ -1035,7 +1150,7 @@ module Bootstrap.Lexer where {
   };
   -- Cache consumers must bind this semantic identity as well as raw source bytes.
   frontendSemanticVersion :: String;
-  frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/9";
+  frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/12";
   builtinInterfaceVersion :: String;
   builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/18";
   primitiveAbi :: String;
