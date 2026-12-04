@@ -58,12 +58,20 @@ static void *gc_integer_realloc(void *memory, size_t old_size, size_t size) {
     return result;
 }
 static void gc_integer_free(void *memory, size_t size) { (void)size; GC_FREE(memory); }
+static size_t gc_interior_pad;
 static void gc_start(void) {
     static int initialized;
     if (initialized) return;
     initialized = 1;
+    /* Disable arbitrary interior pointers by default so exact 16n-byte
+     * objects do not pay an extra 16-byte granule; any set
+     * GC_ALL_INTERIOR_POINTERS environment variable preserves upstream
+     * BDWGC's interior-pointer mode. */
+    if (!GC_is_init_called() && !getenv("GC_ALL_INTERIOR_POINTERS"))
+        GC_set_all_interior_pointers(0);
     gc_register_layout();
     GC_INIT();
+    gc_interior_pad = GC_get_all_interior_pointers() ? 1 : 0;
 #if !defined(GC_FREE_SPACE_DIVISOR)
     if (!getenv("GC_FREE_SPACE_DIVISOR")) GC_set_free_space_divisor(1);
 #endif
@@ -79,34 +87,53 @@ static void gc_start(void) {
 #endif
     mp_set_memory_functions(gc_integer_malloc,gc_integer_realloc,gc_integer_free);
 }
-/* Generated compact thunks share the runtime's traced small-object batches.
- * A nonempty head proves initialization; debug heads stay empty. */
+/* Generated compact thunks share these traced small-object batches, indexed
+ * by requested bytes / 16. A nonempty head proves initialization; debug heads
+ * stay empty. */
 void *mlf_compact_pending[17];
-#define gc_pending mlf_compact_pending
 #if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
 /* The batch API has no debugging allocator counterpart. */
 static void *gc_malloc(size_t size) { gc_start(); return GC_MALLOC(size ? size : 1); }
+static void *gc_malloc_atomic(size_t size) { gc_start(); return GC_MALLOC_ATOMIC(size ? size : 1); }
 #else
-/* The runtime is single-threaded. Cache one traced batch per small size
- * class; the pinned collector returns at most one block plus one object.
- * Class upper bounds leave room for its one-past-the-end padding in the
- * same allocation bucket. Batches are cleared except for first-word links.
- * Static heads retain only unused objects (less than 75 KiB with BDWGC
- * 8.2.12). A populated class proves gc_start has already completed. */
+/* The runtime is single-threaded. Cache one traced batch per exact 16-byte
+ * size class (1..256 bytes); GC_malloc_many rounds according to the active
+ * interior-pointer setting, avoiding extra 16-byte padding when disabled.
+ * Batches are cleared except for first-word links. */
+static void *gc_small_pending[17];
 static void *gc_malloc(size_t size) {
     if (size > 256) { gc_start(); return GC_MALLOC(size); }
-    size_t index = size / 16;
-    void *result = gc_pending[index];
+    if (gc_interior_pad) {
+        size_t index = size / 16;
+        void *result = gc_small_pending[index];
+        if (!result) {
+            gc_start();
+            result = GC_malloc_many((index + 1) * 16 - 1);
+            if (!result) return GC_MALLOC(size ? size : 1);
+        }
+        void *next = GC_NEXT(result);
+        gc_small_pending[index] = next;
+        GC_NEXT(result) = NULL;
+        GC_reachable_here(next);
+        return result;
+    }
+    size_t index = size ? (size - 1) / 16 : 0;
+    void *result = gc_small_pending[index];
     if (!result) {
         gc_start();
-        result = GC_malloc_many((index + 1) * 16 - 1);
+        if (gc_interior_pad) return gc_malloc(size);
+        result = GC_malloc_many((index + 1) * 16);
         if (!result) return GC_MALLOC(size ? size : 1);
     }
     void *next = GC_NEXT(result);
-    gc_pending[index] = next;
+    gc_small_pending[index] = next;
     GC_NEXT(result) = NULL;
     GC_reachable_here(next);
     return result;
+}
+static void *gc_malloc_atomic(size_t size) {
+    gc_start();
+    return GC_MALLOC_ATOMIC(size ? size : 1);
 }
 #endif
 static void *gc_calloc(size_t count, size_t size) {
@@ -117,6 +144,8 @@ static void *gc_realloc(void *memory, size_t size) {
     gc_start();
     return !memory || GC_base(memory) ? GC_REALLOC(memory,size ? size : 1) : realloc(memory,size);
 }
+static void *raw_malloc(size_t size) { return malloc(size ? size : 1); }
+static void raw_free(void *memory) { free(memory); }
 static void gc_free(void *memory) {
     if (!memory) return;
     if (GC_base(memory)) GC_FREE(memory); else free(memory);
@@ -125,6 +154,8 @@ static void gc_free(void *memory) {
 #define calloc(count,size) gc_calloc(count,size)
 #define realloc(memory,size) gc_realloc(memory,size)
 #define free(memory) gc_free(memory)
+/* khash uses kmalloc exclusively for its uint32_t bucket-state bitmaps. */
+#define kmalloc(size) gc_malloc_atomic(size)
 #include "khash.h"
 
 /* Export one epoch for the entire native layout and primitive contract. */
@@ -235,11 +266,17 @@ static void gc_register_layout(void) {
     /* A general constructor may share an allocation with its environment.
      * Retain that allocation even when only an environment reference remains
      * and the embedding caller has disabled arbitrary interior pointers.
-     * Register before initialization/allocation; the macro also accounts for
-     * collector debug headers. */
+     * Register before initialization/allocation; when GC_DEBUG or
+     * GC_DEBUG_REPLACEMENT is enabled, account for collector debug headers. */
+#if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
+    GC_debug_register_displacement(sizeof(MlfValue));
+    /* Generated field views can outlive the value pointer itself. */
+    GC_debug_register_displacement(offsetof(MlfValue, as.constructor.fields));
+#else
     GC_REGISTER_DISPLACEMENT(sizeof(MlfValue));
     /* Generated field views can outlive the value pointer itself. */
     GC_REGISTER_DISPLACEMENT(offsetof(MlfValue, as.constructor.fields));
+#endif
 }
 
 typedef struct Stack {
@@ -255,6 +292,11 @@ static void mlf_process_binding_clear(void);
 static int valid_utf8(const unsigned char *bytes, size_t length);
 static int argument_count;
 static char **argument_values;
+static void release_args(int count, char **values) {
+    if (!values) return;
+    for (int i = 0; i < count; ++i) raw_free(values[i]);
+    raw_free(values);
+}
 /* getline owns this scratch allocation. Returned ByteArrays always copy it;
  * retaining an earlier line must not alias the next read. */
 static char *byte_line_buffer;
@@ -277,19 +319,46 @@ void mlf_set_args(int32_t argc, char **argv) {
         (void)setvbuf(stdin, input_buffer, _IOFBF, sizeof(input_buffer));
         input_configured = 1;
     }
-    argument_count = argc > 0 ? argc - 1 : 0;
-    argument_values = argc > 0 ? argv + 1 : NULL;
+    int old_count = argument_count;
+    char **old_values = argument_values;
 #if defined(_WIN32)
+    (void)argc;
+    (void)argv;
     int count;
     wchar_t **wide=CommandLineToArgvW(GetCommandLineW(),&count);
     if (!wide) abort();
-    char **utf8=malloc((size_t)count*sizeof(char *));
-    if (!utf8) abort();
-    for (int i=0;i<count;++i) { utf8[i]=mlf_utf8(wide[i]); if (!utf8[i]) abort(); }
+    int arg_count=count>1 ? count-1 : 0;
+    char **copied=NULL;
+    if (arg_count>0) {
+        copied=raw_malloc((size_t)arg_count*sizeof(char *));
+        if (!copied) abort();
+        for (int i=0;i<arg_count;++i) { copied[i]=mlf_utf8(wide[i+1]); if (!copied[i]) abort(); }
+    }
     LocalFree(wide);
-    argument_count=count>0 ? count-1 : 0;
-    argument_values=count>0 ? utf8+1 : NULL;
+    argument_count=arg_count;
+    argument_values=copied;
+#else
+    int arg_count = (argc > 1 && argv) ? (int)(argc - 1) : 0;
+    char **copied = NULL;
+    if (arg_count > 0) {
+        /* Copy user arguments onto the native C heap so embedded GC-allocated
+         * argv vectors or interior string slices stay valid with arbitrary
+         * interior pointers disabled, without touching or exhausting GC heap. */
+        copied = raw_malloc((size_t)arg_count * sizeof(char *));
+        if (!copied) abort();
+        for (int i = 0; i < arg_count; ++i) {
+            const char *src = argv[i + 1] ? argv[i + 1] : "";
+            size_t len = strlen(src) + 1;
+            char *dst = raw_malloc(len);
+            if (!dst) abort();
+            memcpy(dst, src, len);
+            copied[i] = dst;
+        }
+    }
+    argument_count = arg_count;
+    argument_values = copied;
 #endif
+    release_args(old_count, old_values);
 }
 
 /* The low bits distinguish immediate integers, booleans and nullary data
@@ -373,15 +442,12 @@ static void *allocate(size_t size) {
     return memory;
 }
 
-/* Raw storage cannot contain language pointers. Keep the batched allocator
- * for small buffers; avoid tracing large text, byte and numeric payloads.
- * Preserve allocate's zero initialization, including string terminators. */
-static void *allocate_raw(size_t size) {
-    if (size <= 256) return allocate(size);
-    gc_start();
-    void *memory = GC_MALLOC_ATOMIC(size);
+/* Raw storage cannot contain language pointers. Always allocate pointer-free
+ * BDWGC memory so short strings, byte arrays and index tables are never
+ * conservatively scanned during mark phases. */
+static void *allocate_raw_uninit(size_t size) {
+    void *memory = gc_malloc_atomic(size);
     if (!memory) fail("out of memory");
-    memset(memory, 0, size);
     return memory;
 }
 
@@ -428,6 +494,8 @@ static MlfValue *value(Tag tag) {
 }
 
 MlfEnv *mlf_env_new(uint64_t count) {
+    static MlfEnv empty_env = {0};
+    if (!count) return &empty_env;
     if (count > (SIZE_MAX - sizeof(MlfEnv)) / sizeof(MlfValue *)) fail("environment too large");
     MlfEnv *env = allocate(sizeof(*env) + (size_t)count * sizeof(MlfValue *));
     env->count = (size_t)count;
@@ -467,7 +535,26 @@ MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
     const size_t prefix = offsetof(MlfValue, as.closure) + sizeof(((MlfValue *)0)->as.closure);
     _Static_assert(offsetof(MlfValue, as.closure) + sizeof(((MlfValue *)0)->as.closure) == 24, "compact capture prefix ABI");
     _Static_assert(THUNK == 3 && offsetof(MlfValue, as.closure.code) == 8 && offsetof(MlfValue, as.closure.env) == 16 && sizeof(MlfEnv) == 8, "compact inline thunk ABI");
-    MlfValue *result = allocate(prefix + sizeof(MlfEnv) + (size_t)count * sizeof(MlfValue *));
+    size_t size = prefix + sizeof(MlfEnv) + (size_t)count * sizeof(MlfValue *);
+    MlfValue *result;
+#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
+    if (size <= 256) {
+        size_t index = size / 16;
+        result = mlf_compact_pending[index];
+        if (!result) {
+            gc_start();
+            size_t batch_size = index == 16 ? 256 : (index + 1) * 16 - 8;
+            result = GC_malloc_many(batch_size);
+            if (!result) result = GC_MALLOC(size);
+            if (!result) fail("out of memory");
+        }
+        void *next = GC_NEXT(result);
+        mlf_compact_pending[index] = next;
+        GC_NEXT(result) = NULL;
+        GC_reachable_here(next);
+    } else
+#endif
+        result = allocate(size);
     MlfEnv *env = (MlfEnv *)((unsigned char *)result + prefix);
     result->tag = THUNK;
     result->as.closure.code = code;
@@ -498,7 +585,9 @@ MlfValue *mlf_application(MlfValue *function, MlfValue *argument) {
 
 static MlfValue *fixed_integer(int64_t n) {
     if (n >= SMALL_MIN && n <= SMALL_MAX) return small(n);
-    MlfValue *result = value(INTEGER);
+    MlfValue *result = allocate_raw_uninit(sizeof(*result));
+    memset(result, 0, sizeof(*result));
+    result->tag = INTEGER;
     result->as.fixed_integer = n;
     return result;
 }
@@ -533,7 +622,9 @@ MlfValue *mlf_boolean(int64_t boolean) {
 }
 
 MlfValue *mlf_double(double n) {
-    MlfValue *result = value(DOUBLE);
+    MlfValue *result = allocate_raw_uninit(sizeof(*result));
+    memset(result, 0, sizeof(*result));
+    result->tag = DOUBLE;
     result->as.floating = n;
     return result;
 }
@@ -542,16 +633,17 @@ MlfValue *mlf_string(const char *bytes, uint64_t length) {
     if (length >= SIZE_MAX) fail("string too large");
     MlfValue *result = value(STRING);
     result->as.string.length = (size_t)length;
-    result->as.string.bytes = allocate_raw((size_t)length + 1);
+    result->as.string.bytes = allocate_raw_uninit((size_t)length + 1);
     result->as.string.indices = NULL;
-    memcpy(result->as.string.bytes, bytes, (size_t)length);
+    if (length) memcpy(result->as.string.bytes, bytes, (size_t)length);
+    result->as.string.bytes[length] = 0;
     return result;
 }
 
 /* Only generated compact constructors use these batches. In debug/audit
  * builds the heads stay empty, routing every allocation through the public
  * allocator or audit hook. Each index denotes the exact requested word count.
- * Normal BDWGC allocation retains its one-past-end padding and descriptor. */
+ * GC_malloc_many adjusts padding for the active interior-pointer setting. */
 _Static_assert(CONSTRUCTOR_1 == 12 && CONSTRUCTOR_2 == 13 && CONSTRUCTOR_WIDE == 28, "compact constructor tag ABI");
 _Static_assert(offsetof(MlfValue, as.packed.identity) == 8 && offsetof(MlfValue, as.packed.fields) == 16, "compact packed constructor ABI");
 void *mlf_constructor_pending[33];
@@ -564,7 +656,7 @@ void *mlf_constructor_allocate(int64_t identity, uint64_t count) {
 #if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT) && !defined(MLF_ALLOCATION_AUDIT)
     if (size <= 256) {
         gc_start();
-        result = GC_malloc_many((size / 16 + 1) * 16 - 1);
+        result = GC_malloc_many(size);
         if (!result) result = GC_MALLOC(size);
         if (!result) fail("out of memory");
         void *next = GC_NEXT(result);
@@ -886,7 +978,9 @@ static MlfValue *read_big_integer(MlfValue *entry) {
     if (n && (bytes[0] == '-' || bytes[0] == '+')) ++i;
     if (i == n) fail("invalid integer input");
     for (; i < n; ++i) if (bytes[i] < '0' || bytes[i] > '9') fail("invalid integer input");
-    return big_integer(bytes + (bytes[0] == '+'));
+    MlfValue *result = big_integer(bytes + (bytes[0] == '+'));
+    GC_reachable_here(s);
+    return result;
 }
 
 static int big_integer_compare(MlfValue *a, MlfValue *b) {
@@ -1000,7 +1094,7 @@ static size_t *string_indices(MlfValue *text) {
          * lower/upper bounds, cached byte correction. Each event stores the
          * scalar boundary after a multibyte character and its byte correction.
          * A real dense count cannot reach the sentinel after the size check. */
-        size_t *indices = allocate_raw((6 + 2 * multibyte) * sizeof(size_t));
+        size_t *indices = allocate_raw_uninit((6 + 2 * multibyte) * sizeof(size_t));
         indices[0] = SIZE_MAX;
         indices[1] = count;
         indices[2] = multibyte;
@@ -1020,7 +1114,7 @@ static size_t *string_indices(MlfValue *text) {
         text->as.string.indices = indices;
         return indices;
     }
-    size_t *indices = allocate_raw((count + 2) * sizeof(size_t));
+    size_t *indices = allocate_raw_uninit((count + 2) * sizeof(size_t));
     indices[0] = count;
     size_t next = 1;
     for (size_t i = 0; i < length; ++i) if ((bytes[i] & 0xc0) != 0x80) indices[next++] = i;
@@ -1099,12 +1193,15 @@ static MlfValue *string_slice(MlfValue *text, MlfValue *offset, MlfValue *count)
     size_t length = (size_t)bounded_integer(count,scalars-start,"string slice out of bounds");
     if (indices == &ascii_string_indices) {
         MlfValue *result = mlf_string(text->as.string.bytes + start,length);
+        GC_reachable_here(text);
         result->as.string.indices = &ascii_string_indices;
         return result;
     }
     size_t first = string_byte_offset(indices,start);
     size_t last = string_byte_offset(indices,start+length);
-    return mlf_string(text->as.string.bytes + first,last-first);
+    MlfValue *result = mlf_string(text->as.string.bytes + first,last-first);
+    GC_reachable_here(text);
+    return result;
 }
 
 static MlfValue *string_from_code(MlfValue *entry) {
@@ -1164,16 +1261,18 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
 
     roots[3] = value(STRING);
     roots[3]->as.string.length = length;
-    roots[3]->as.string.bytes = allocate_raw(length + 1);
+    roots[3]->as.string.bytes = allocate_raw_uninit(length + 1);
     roots[3]->as.string.indices = NULL;
     size_t offset = 0;
     roots[2] = roots[0];
     while (mlf_tag(roots[2]) != SOURCE_NIL) {
         MlfValue *piece = expect(mlf_field(roots[2], 0), STRING);
-        memcpy(roots[3]->as.string.bytes + offset, piece->as.string.bytes, piece->as.string.length);
+        if (piece->as.string.length)
+            memcpy(roots[3]->as.string.bytes + offset, piece->as.string.bytes, piece->as.string.length);
         offset += piece->as.string.length;
         roots[2] = mlf_field(roots[2], 1);
     }
+    roots[3]->as.string.bytes[length] = 0;
     GC_reachable_here(roots[0]);
     MlfValue *result = roots[3];
     mlf_roots_leave(&frame);
@@ -1210,7 +1309,7 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
     }
     roots[2] = value(STRING);
     roots[2]->as.string.length = length;
-    roots[2]->as.string.bytes = allocate_raw(length + 1);
+    roots[2]->as.string.bytes = allocate_raw_uninit(length + 1);
     roots[2]->as.string.indices = NULL;
     size_t offset = 0;
     roots[1] = roots[0];
@@ -1222,7 +1321,8 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
         size_t position = digits;
         do { target[--position] = (char)('0' + count % 10); count /= 10; } while (count);
         offset += digits + 1;
-        memcpy(roots[2]->as.string.bytes + offset, roots[3]->as.string.bytes, roots[3]->as.string.length);
+        if (roots[3]->as.string.length)
+            memcpy(roots[2]->as.string.bytes + offset, roots[3]->as.string.bytes, roots[3]->as.string.length);
         offset += roots[3]->as.string.length;
         roots[1] = mlf_field(roots[1], 1);
     }
@@ -1508,10 +1608,11 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
         if (right >= SIZE_MAX - left) fail("string too large");
         MlfValue *result = value(STRING);
         result->as.string.length = left + right;
-        result->as.string.bytes = allocate_raw(left + right + 1);
+        result->as.string.bytes = allocate_raw_uninit(left + right + 1);
         result->as.string.indices = NULL;
-        memcpy(result->as.string.bytes, a->as.string.bytes, left);
-        memcpy(result->as.string.bytes + left, b->as.string.bytes, right);
+        if (left) memcpy(result->as.string.bytes, a->as.string.bytes, left);
+        if (right) memcpy(result->as.string.bytes + left, b->as.string.bytes, right);
+        result->as.string.bytes[left + right] = 0;
         return result;
     }
     case ADD_INT: return mlf_add_int(a,b);
@@ -1825,8 +1926,10 @@ static MlfValue *read_byte_file_or_error(MlfValue *name, MlfValue *bound) {
     MlfValue *array = value(BYTE_ARRAY);
     array->as.byte_array.length = length;
     array->as.byte_array.cells = NULL;
-    array->as.byte_array.cells = allocate_raw(length ? length : 1);
-    if (length) memcpy(array->as.byte_array.cells, bytes, length);
+    unsigned char *cells = allocate_raw_uninit(length ? length : 1);
+    if (length) memcpy(cells, bytes, length);
+    else cells[0] = 0;
+    array->as.byte_array.cells = cells;
     free(bytes);
     /* Data.builtinDeclarations: tombstone0, unit1, nil2, cons3, tuple2=4. */
     return mlf_constructor2(4, mlf_string(error, strlen(error)), array);
@@ -2009,9 +2112,12 @@ MlfValue *mlf_get_byte_line(void) {
     ssize_t length = getline(&byte_line_buffer,&byte_line_capacity,stdin);
     if (length < 0 && !feof(stdin)) fail("IO error: byte input failed");
     MlfValue *result = value(BYTE_ARRAY);
-    result->as.byte_array.length = length < 0 ? 0 : (size_t)length;
-    result->as.byte_array.cells = allocate_raw(result->as.byte_array.length ? result->as.byte_array.length : 1);
-    if (length > 0) memcpy(result->as.byte_array.cells,byte_line_buffer,(size_t)length);
+    size_t count = length < 0 ? 0 : (size_t)length;
+    result->as.byte_array.length = count;
+    unsigned char *cells = allocate_raw_uninit(count ? count : 1);
+    if (length > 0) memcpy(cells,byte_line_buffer,(size_t)length);
+    else cells[0] = 0;
+    result->as.byte_array.cells = cells;
     return result;
 }
 
@@ -2223,8 +2329,10 @@ MlfValue *mlf_new_array(int64_t p, MlfValue *size, MlfValue *initial) {
         MlfValue *result = value(BYTE_ARRAY);
         result->as.byte_array.length = n;
         result->as.byte_array.cells = NULL;
-        result->as.byte_array.cells = allocate_raw(n ? n : 1);
-        memset(result->as.byte_array.cells,x,n);
+        unsigned char *cells = allocate_raw_uninit(n ? n : 1);
+        if (n) memset(cells,x,n);
+        else cells[0] = 0;
+        result->as.byte_array.cells = cells;
         return result;
     }
     if (p == NEW_INT_ARRAY) {
@@ -2240,8 +2348,10 @@ MlfValue *mlf_new_array(int64_t p, MlfValue *size, MlfValue *initial) {
     MlfValue *result = value(DOUBLE_ARRAY);
     result->as.double_array.length = n;
     result->as.double_array.cells = NULL;
-    result->as.double_array.cells = allocate_raw(n ? n * sizeof(double) : 1);
-    for (size_t i = 0; i < n; ++i) result->as.double_array.cells[i] = x;
+    double *cells = allocate_raw_uninit(n ? n * sizeof(double) : 1);
+    if (n) for (size_t i = 0; i < n; ++i) cells[i] = x;
+    else ((unsigned char *)cells)[0] = 0;
+    result->as.double_array.cells = cells;
     return result;
 }
 
@@ -2272,8 +2382,10 @@ MlfValue *mlf_bytes_from_string(MlfValue *text) {
     MlfValue *result = value(BYTE_ARRAY);
     result->as.byte_array.length = length;
     result->as.byte_array.cells = NULL;
-    result->as.byte_array.cells = allocate_raw(length ? length : 1);
-    memcpy(result->as.byte_array.cells,text->as.string.bytes,length);
+    unsigned char *cells = allocate_raw_uninit(length ? length : 1);
+    if (length) memcpy(cells,text->as.string.bytes,length);
+    else cells[0] = 0;
+    result->as.byte_array.cells = cells;
     return result;
 }
 
