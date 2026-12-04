@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <gc/gc.h>
+#include <gc/gc_mark.h>
 
 static unsigned calls;
 enum { ZERO_ENVIRONMENT_ROUNDS = 100 };
@@ -126,6 +127,157 @@ static size_t check_retention(void) {
     return retained;
 }
 
+static MlfValue *volatile ctor2_root;
+static void *volatile disp24_root;
+static void *volatile disp32_root;
+
+static void **alloc_weak(void *obj) {
+    void **slot = GC_MALLOC_ATOMIC(sizeof(void *));
+    require(slot != NULL, "weak link allocation failed");
+    *slot = obj;
+    require(GC_GENERAL_REGISTER_DISAPPEARING_LINK(slot, GC_base(obj)) == GC_SUCCESS,
+            "register disappearing link failed");
+    return slot;
+}
+
+__attribute__((noinline)) static void **install_ctor2_last_word(void) {
+    MlfValue *leaf = mlf_string("last-word-survivor", 18);
+    void **weak = alloc_weak(leaf);
+    ctor2_root = mlf_constructor2(13, mlf_integer("1"), leaf);
+    return weak;
+}
+
+__attribute__((noinline)) static void install_displaced_roots(void ***w24, void ***w32) {
+    MlfValue *a = mlf_constructor_new(17, 4);
+    MlfValue *b = mlf_constructor_new(18, 4);
+    *w24 = alloc_weak(a);
+    *w32 = alloc_weak(b);
+    disp24_root = (unsigned char *)a + 24;
+    disp32_root = (unsigned char *)b + 32;
+}
+
+__attribute__((noinline)) static void clobber_stack(void) {
+    volatile unsigned char buf[2048];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0;
+}
+
+#if !defined(_WIN32)
+static MlfValue *captured_arg;
+static MlfValue *capture_arg_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env;
+    captured_arg = arg;
+    return mlf_prim1(0, mlf_constructor(1, 0)); /* IO_RETURN () */
+}
+
+__attribute__((noinline)) static void install_gc_args(void) {
+    char **vec = GC_MALLOC(2 * sizeof(char *));
+    char *buf = GC_MALLOC_ATOMIC(32);
+    require(vec != NULL && buf != NULL, "gc argv allocation failed");
+    memcpy(buf, "xxxxxhello-arg", 15);
+    vec[0] = "prog";
+    vec[1] = buf + 5;
+    mlf_set_args(2, vec);
+    memset(buf, 'Z', 15);
+    vec[1] = "clobbered";
+}
+#endif
+
+static void check_granules_and_atomic(int expect_no_interior) {
+    if (expect_no_interior && !getenv("GC_ALL_INTERIOR_POINTERS")) {
+        require(GC_get_all_interior_pointers() == 0,
+                "runtime should disable arbitrary interior pointers by default");
+#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT) && !defined(MLF_ALLOCATION_AUDIT)
+        MlfValue *s = mlf_string("short", 5);
+        MlfValue *d = mlf_double(3.5);
+        MlfValue *bi = mlf_integer("9223372036854775807");
+        MlfValue *c2 = mlf_constructor2(11, s, d);
+        void *ca2 = mlf_constructor_allocate(11, 2);
+        void *ca3 = mlf_constructor_allocate(12, 3);
+        MlfEnv *e0 = mlf_env_new(0);
+        MlfEnv *e1 = mlf_env_new(1);
+        MlfEnv *e3 = mlf_env_new(3);
+        int atomic_kind = GC_get_kind_and_size(GC_MALLOC_ATOMIC(32), NULL);
+        int traced_kind = GC_get_kind_and_size(GC_MALLOC(32), NULL);
+        require(atomic_kind != traced_kind, "collector atomic and traced kinds should differ");
+        require(GC_size(s) == 32, "STRING header should fit in a 32-byte granule");
+        require(GC_get_kind_and_size(s, NULL) == traced_kind, "STRING header should stay traced");
+        require(GC_size(d) == 32, "DOUBLE should fit in a 32-byte atomic granule");
+        require(GC_get_kind_and_size(d, NULL) == atomic_kind, "DOUBLE should use atomic heap");
+        require(GC_size(bi) == 32, "boxed Int should fit in a 32-byte atomic granule");
+        require(GC_get_kind_and_size(bi, NULL) == atomic_kind, "boxed Int should use atomic heap");
+        require(GC_size(c2) == 32, "CONSTRUCTOR_2 should fit in a 32-byte granule");
+        require(GC_get_kind_and_size(c2, NULL) == traced_kind, "CONSTRUCTOR_2 should stay traced");
+        require(GC_size(ca2) == 32, "compact 2-field constructor should fit in 32 bytes");
+        require(GC_size(ca3) == 48, "compact 3-field constructor should fit in 48 bytes");
+        require(GC_base(e0) == NULL, "empty environment should not heap-allocate");
+        require(GC_size(e1) == 16, "1-slot environment should fit in a 16-byte granule");
+        require(GC_get_kind_and_size(e1, NULL) == traced_kind, "MlfEnv should stay traced");
+        require(GC_size(e3) == 32, "3-slot environment should fit in a 32-byte granule");
+#endif
+        /* Verify the final word of a 32-byte CONSTRUCTOR_2 is still traced,
+         * and that releasing the root allows collection (negative control). */
+        void **weak_leaf = install_ctor2_last_word();
+        clobber_stack();
+        GC_gcollect();
+        GC_gcollect();
+        require(*weak_leaf != NULL, "32-byte constructor last word was collected while live");
+        require(mlf_field(ctor2_root, 1) != NULL, "32-byte constructor last word lost");
+        ctor2_root = NULL;
+        clobber_stack();
+        GC_gcollect();
+        GC_gcollect();
+        require(*weak_leaf == NULL, "32-byte constructor last word stayed alive after root release");
+
+        /* Verify registered +24 and +32 displacements retain wide constructors
+         * under normal, GC_DEBUG, and GC_DEBUG_REPLACEMENT builds. */
+        void **w24 = NULL, **w32 = NULL;
+        install_displaced_roots(&w24, &w32);
+        clobber_stack();
+        GC_gcollect();
+        GC_gcollect();
+        require(*w24 != NULL && *w32 != NULL, "registered +24/+32 displacement failed to retain object");
+        disp24_root = NULL;
+        disp32_root = NULL;
+        clobber_stack();
+        GC_gcollect();
+        GC_gcollect();
+        require(*w24 == NULL && *w32 == NULL, "displaced constructor stayed alive after root release");
+    }
+    /* Stress interior string_slice and khash PTRFREE flags under repeated GC. */
+    MlfValue *src = mlf_string("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 62);
+    MlfValue *tbl = mlf_new_int_table();
+    for (int i = 0; i < 512; ++i) {
+        MlfValue *slice = mlf_prim3(48, src, mlf_integer("10"), mlf_integer("16"));
+        require(mlf_truth(mlf_prim2(12, slice, mlf_string("abcdefghijklmnop", 16))),
+                "string slice corrupted under GC");
+        MlfValue *k = (MlfValue *)(uintptr_t)(((uint64_t)(int64_t)i << 1) | 1);
+        MlfValue *v = (MlfValue *)(uintptr_t)(((uint64_t)(int64_t)(i * 7) << 1) | 1);
+        mlf_write_int_table(tbl, k, v);
+        if ((i & 63) == 63) GC_gcollect();
+    }
+    MlfValue *got = mlf_read_int_table(tbl, (MlfValue *)(uintptr_t)(((uint64_t)511 << 1) | 1));
+    require(mlf_truth(mlf_eq_int(got, mlf_integer("3577"))), "int table value lost under GC");
+#if !defined(_WIN32)
+    /* Verify GC-owned embedded argv vectors and interior arg slices survive GC. */
+    captured_arg = NULL;
+    install_gc_args();
+    clobber_stack();
+    for (int i = 0; i < 4; ++i) GC_gcollect();
+    MlfValue *read_arg = mlf_prim2(1, mlf_prim1(61, mlf_integer("0")), mlf_closure(capture_arg_cb, NULL));
+    require(mlf_run(read_arg, 1) == 0, "installed gc argv getArg failed");
+    require(captured_arg != NULL && mlf_truth(mlf_prim2(12, captured_arg, mlf_string("hello-arg", 9))),
+            "installed gc argv content lost under GC");
+    captured_arg = NULL;
+    /* Repeatedly replace a large argument under the 8 MiB heap cap. */
+    char big_arg[32769];
+    memset(big_arg, 'a', sizeof big_arg - 1);
+    big_arg[sizeof big_arg - 1] = 0;
+    char *big_vec[] = {"prog", big_arg, NULL};
+    for (int i = 0; i < 320; ++i) mlf_set_args(2, big_vec);
+    mlf_set_args(0, NULL);
+#endif
+}
+
 int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
     const char *mode = argv[1];
@@ -141,6 +293,7 @@ int main(int argc, char **argv) {
                 "unknown probe mode");
         const size_t arities[] = {3, 4, 5, 17, 18, 33, 257};
         for (size_t i = 0; i < sizeof arities / sizeof *arities; ++i) constructor(arities[i]);
+        check_granules_and_atomic(!strcmp(mode, "success") || !strcmp(mode, "no-interior"));
         zero_environments();
         size_t retained = 0;
         retained = check_retention();
