@@ -88,8 +88,18 @@ module Bootstrap.NativeCrate
   data UnfoldingKind =
     UnfoldingForward Int IntSet |
     UnfoldingSelector |
-    UnfoldingDictionary;
+    UnfoldingDictionary |
+    UnfoldingSmallPure Int;
   data Unfolding = Unfolding UnfoldingKind XTerm;
+  hasLetRec :: XErased -> Bool;
+  hasLetRec expr = case expr of {
+    XEAbs _ body -> hasLetRec body;
+    XEApp f a -> hasLetRec f || hasLetRec a;
+    XELet _ rhs body -> hasLetRec rhs || hasLetRec body;
+    XELetRec _ _ -> True;
+    XECase subject arms -> hasLetRec subject || any (\(XErasedAlternative _ rhs) -> hasLetRec rhs) arms;
+    _ -> False
+  };
   hasRecursiveTail :: IntSet -> XErased -> Bool;
   hasRecursiveTail recursive expr = case expr of {
     XEVar n -> IS.member (X.nameId n) recursive;
@@ -208,8 +218,66 @@ module Bootstrap.NativeCrate
     XInstantiationSpine _ rows -> XInstantiationSpine alias rows;
     _ -> term
   };
-  replaceDictionaries :: IntMap XName -> XTerm -> (,) XTerm ([] XName);
-  replaceDictionaries dicts term = if IM.null dicts then (,) term [] else let {
+  rewriteAppliedSites :: IntMap ((,) XName UnfoldingKind) -> IntSet -> XTerm -> (,) XTerm ([] XName);
+  rewriteAppliedSites aliases protected term = if IM.null aliases then (,) term [] else let {
+    dropId n table = IM.delete (X.nameId n) table;
+    dropIds ns table = foldlStrict (\acc n -> dropId n acc) table ns;
+    walkCall table expr = case expr of {
+      XApp f a -> let { left = walkCall table f; right = walk table a }
+        in (,) (XApp (fst left) (fst right)) (append (snd left) (snd right));
+      XTypeApp f p -> let { left = walkCall table f } in (,) (XTypeApp (fst left) p) (snd left);
+      XTypeAbs tv bound f -> let { left = walkCall table f } in (,) (XTypeAbs tv bound (fst left)) (snd left);
+      XWithData ds f -> let { left = walkCall table f } in (,) (XWithData ds (fst left)) (snd left);
+      XInstantiationSpine h rows -> let {
+        parts = map (\((,,) c r arg) -> let { part = walk table arg } in (,) ((,,) c r (fst part)) (snd part)) rows
+      } in (,) (XInstantiationSpine h (map fst parts)) (concatMap snd parts);
+      _ -> walk table expr
+    };
+    call table expr = let {
+      descended = walkCall table expr;
+      rebuilt = fst descended;
+      innerNames = snd descended
+    } in case X.applications (X.erase rebuilt) of {
+      (,) (XEVar name) args -> case IM.lookup (X.nameId name) table of {
+        Just ((,) alias UnfoldingSelector) -> case args of {
+          (:) _ _ -> (,) (replaceCallHead alias rebuilt) ((:) alias innerNames);
+          [] -> (,) rebuilt innerNames
+        };
+        Just ((,) alias (UnfoldingSmallPure arity)) ->
+          if length args >= arity
+          then (,) (replaceCallHead alias rebuilt) ((:) alias innerNames)
+          else (,) rebuilt innerNames;
+        _ -> (,) rebuilt innerNames
+      };
+      _ -> (,) rebuilt innerNames
+    };
+    walk table expr = case expr of {
+      XAbs n ty body -> let { part = walk (dropId n table) body } in (,) (XAbs n ty (fst part)) (snd part);
+      XApp _ _ -> call table expr;
+      XTypeAbs tv bound body -> let { part = walk table body } in (,) (XTypeAbs tv bound (fst part)) (snd part);
+      XTypeApp body proof -> let { part = walk table body } in (,) (XTypeApp (fst part) proof) (snd part);
+      XInstantiationSpine _ _ -> call table expr;
+      XLet n rhs body -> let {
+        l = walk table rhs;
+        nextTable = if IS.member (X.nameId n) protected then table else dropId n table;
+        r = walk nextTable body
+      } in (,) (XLet n (fst l) (fst r)) (append (snd l) (snd r));
+      XLetRec defs body -> let {
+        inner = dropIds (map (\((,,) n _ _) -> n) defs) table;
+        parts = map (\((,,) n ty rhs) -> let { part = walk inner rhs } in (,) ((,,) n ty (fst part)) (snd part)) defs;
+        rest = walk inner body
+      } in (,) (XLetRec (map fst parts) (fst rest)) (append (concatMap snd parts) (snd rest));
+      XCase subject ty arms -> let {
+        s = walk table subject;
+        parts = map (\(XAlternative pat rhs) -> let { part = walk (dropIds (X.patternNames pat) table) rhs }
+          in (,) (XAlternative pat (fst part)) (snd part)) arms
+      } in (,) (XCase (fst s) ty (map fst parts)) (append (snd s) (concatMap snd parts));
+      XWithData ds body -> let { part = walk table body } in (,) (XWithData ds (fst part)) (snd part);
+      _ -> (,) expr []
+    }
+  } in walk aliases term;
+  replaceDictionaries :: IntMap XName -> IntSet -> XTerm -> (,) XTerm ([] XName);
+  replaceDictionaries dicts protected term = if IM.null dicts then (,) term [] else let {
     dropId n table = IM.delete (X.nameId n) table;
     dropIds ns table = foldlStrict (\acc n -> dropId n acc) table ns;
     walk table expr = case expr of {
@@ -228,8 +296,11 @@ module Bootstrap.NativeCrate
         };
         rowParts = map (\((,,) c r arg) -> let { part = walk table arg } in (,) ((,,) c r (fst part)) (snd part)) rows
       } in (,) (XInstantiationSpine (fst headPart) (map fst rowParts)) (append (snd headPart) (concatMap snd rowParts));
-      XLet n rhs body -> let { l = walk table rhs; r = walk (dropId n table) body }
-        in (,) (XLet n (fst l) (fst r)) (append (snd l) (snd r));
+      XLet n rhs body -> let {
+        l = walk table rhs;
+        nextTable = if IS.member (X.nameId n) protected then table else dropId n table;
+        r = walk nextTable body
+      } in (,) (XLet n (fst l) (fst r)) (append (snd l) (snd r));
       XLetRec defs body -> let {
         inner = dropIds (map (\((,,) n _ _) -> n) defs) table;
         parts = map (\((,,) n ty rhs) -> let { part = walk inner rhs } in (,) ((,,) n ty (fst part)) (snd part)) defs;
@@ -293,10 +364,10 @@ module Bootstrap.NativeCrate
   isLoweredBuiltinKey :: String -> Bool;
   isLoweredBuiltinKey key = M.member compareString key builtinBinaryTable || eqString key builtinNegateKey;
   data BuiltinOps = BuiltinOps (IntMap BuiltinBinaryOp) (IntMap BuiltinUnaryOp);
-  builtinOps :: Map String A.CrateInterface -> [] ((,) String ((,) XName XType)) -> BuiltinOps;
-  builtinOps byName imports =
-    if not (M.member compareString A.builtinCrateIdentity byName) then BuiltinOps IM.empty IM.empty
-    else foldlStrict (\((BuiltinOps bins uns)) ((,) key ((,) name ty)) ->
+  builtinOpsFromParams :: Bool -> [] ((,) XName XType) -> BuiltinOps;
+  builtinOpsFromParams enabled params =
+    if not enabled then BuiltinOps IM.empty IM.empty
+    else foldlStrict (\((BuiltinOps bins uns)) ((,) name ty) -> let { key = X.nameHint name } in
       case M.lookup compareString key builtinBinaryTable of {
         Just ((,) expected op) -> if T.alphaEq ty expected
           then BuiltinOps (IM.insert (X.nameId name) op bins) uns
@@ -304,7 +375,10 @@ module Bootstrap.NativeCrate
         Nothing -> if eqString key builtinNegateKey && T.alphaEq ty intUnaryType
           then BuiltinOps bins (IM.insert (X.nameId name) BuiltinNegateInt uns)
           else BuiltinOps bins uns
-      }) (BuiltinOps IM.empty IM.empty) imports;
+      }) (BuiltinOps IM.empty IM.empty) params;
+  builtinOps :: Map String A.CrateInterface -> [] ((,) String ((,) XName XType)) -> BuiltinOps;
+  builtinOps byName imports =
+    builtinOpsFromParams (M.member compareString A.builtinCrateIdentity byName) (map snd imports);
   plainBuiltinVar :: XTerm -> Maybe XName;
   plainBuiltinVar term = case term of {
     XVarTerm n -> Just n;
@@ -335,8 +409,8 @@ module Bootstrap.NativeCrate
   applyBuiltinUnary op a = case op of {
     BuiltinNegateInt -> XApp (XApp (XPrimitive PSubInt []) (XIntTerm 0)) a
   };
-  lowerBuiltinPrimitives :: BuiltinOps -> XTerm -> XTerm;
-  lowerBuiltinPrimitives (BuiltinOps binaries unaries) term =
+  lowerBuiltinPrimitives :: BuiltinOps -> IntSet -> XTerm -> XTerm;
+  lowerBuiltinPrimitives (BuiltinOps binaries unaries) protected term =
     if IM.null binaries && IM.null unaries then term else let {
     dropId n bins uns = (,) (IM.delete (X.nameId n) bins) (IM.delete (X.nameId n) uns);
     dropIds ns bins uns = foldlStrict (\((,) bs us) n -> dropId n bs us) ((,) bins uns) ns;
@@ -360,9 +434,11 @@ module Bootstrap.NativeCrate
       XTypeApp body proof -> XTypeApp (walk bins uns body) proof;
       XInstantiationSpine head rows -> XInstantiationSpine head
         (map (\((,,) c r arg) -> (,,) c r (walk bins uns arg)) rows);
-      XLet n rhs body -> case dropId n bins uns of {
-        (,) bs us -> XLet n (walk bins uns rhs) (walk bs us body)
-      };
+      XLet n rhs body -> if IS.member (X.nameId n) protected
+        then XLet n (walk bins uns rhs) (walk bins uns body)
+        else case dropId n bins uns of {
+          (,) bs us -> XLet n (walk bins uns rhs) (walk bs us body)
+        };
       XLetRec defs body -> case dropIds (map (\((,,) n _ _) -> n) defs) bins uns of {
         (,) bs us -> XLetRec (map (\((,,) n ty rhs) -> (,,) n ty (walk bs us rhs)) defs) (walk bs us body)
       };
@@ -378,13 +454,8 @@ module Bootstrap.NativeCrate
   unfoldingRequests object = case object of {
     A.OpenCrateObject _ package -> S.fromList compareString (filter (compose not isLoweredBuiltinKey) (concatMap
       (\row -> let { fragment = snd row;
-                     imports = IM.fromList (map (\p -> (,) (X.nameId (fst p)) (X.nameHint (fst p))) (Open.parameters fragment));
-                     requested = mapMaybe (\n -> IM.lookup (X.nameId n) imports) (snd (tailSites IM.empty IS.empty (Open.body fragment)));
-                     needsDicts = any (\k -> A.startsWith "select_" k || A.startsWith "super_" k) requested;
-                     dicts = if not needsDicts then [] else
-                       filter (A.startsWith "instance_") (mapMaybe (\n -> IM.lookup (X.nameId n) imports)
-                         (Traversal.freeNames (Open.body fragment)))
-                   } in append requested dicts)
+                     imports = IM.fromList (map (\p -> (,) (X.nameId (fst p)) (X.nameHint (fst p))) (Open.parameters fragment))
+                   } in mapMaybe (\n -> IM.lookup (X.nameId n) imports) (Traversal.freeNames (Open.body fragment)))
       (Open.packageFragments package)));
     _ -> S.empty
   };
@@ -528,8 +599,12 @@ module Bootstrap.NativeCrate
   };
   collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding;
   collectUnfoldings wanted object known = let {
+    iface = A.objectInterface object;
+    usesBuiltin = eqString (A.crateId iface) A.builtinCrateIdentity ||
+      any (\dep -> eqString (A.dependencyId dep) A.builtinCrateIdentity) (A.crateDependencies iface);
     initialPool = M.map (\(Unfolding _ rhs) -> rhs) known;
-    admit params n selfType rhs ((,) pool found) = let {
+    admit ops params n selfType rawRhs ((,) pool found) = let {
+      rhs = lowerBuiltinPrimitives ops IS.empty rawRhs;
       key = X.nameHint n;
       erased = X.erase rhs;
       freeVars = Optimize.free erased;
@@ -566,28 +641,37 @@ module Bootstrap.NativeCrate
           then M.insert compareString key closed pool else pool;
         selector = not selfRecursive && S.null freeVars && Optimize.remainingSize 32 erased >= 0 &&
           isClassSelectorKey key && isDictionarySelector erased;
+        baseDict = dictVal && S.null externalFree && Optimize.remainingSize 256 (X.erase closed) >= 0;
         foundNext = if selector
           then M.insert compareString key (Unfolding UnfoldingSelector closed) found
+          else if baseDict
+          then M.insert compareString key (Unfolding UnfoldingDictionary closed) found
           else if not (S.member compareString key wanted) then found
           else if dictVal
           then M.insert compareString key (Unfolding UnfoldingDictionary closed) found
           else if not selfRecursive && Optimize.remainingSize 48 erased >= 0 then let {
             parts = X.lambdas (stripCoercion erased);
-            forwarded = forwardedArguments (indexed (fst parts)) (snd parts)
-          } in if not (IS.null forwarded)
-               then M.insert compareString key (Unfolding (UnfoldingForward (length (fst parts)) forwarded) closed) found
+            arity = length (fst parts);
+            forwarded = forwardedArguments (indexed (fst parts)) (snd parts);
+            smallPure = arity >= 1 && not (hasLetRec (snd parts)) &&
+              Optimize.remainingSize 24 erased >= 0 &&
+              Optimize.remainingSize 96 (X.erase closed) >= 0
+          } in if smallPure
+               then M.insert compareString key (Unfolding (UnfoldingSmallPure arity) closed) found
+               else if not (IS.null forwarded)
+               then M.insert compareString key (Unfolding (UnfoldingForward arity forwarded) closed) found
                else found
           else found
       } in (,) poolNext foundNext
     };
-    definitions params term state = case term of {
-      XWithData _ body -> definitions params body state;
-      XLet n rhs body -> definitions params body (admit params n Nothing rhs state);
-      XLetRec [(,,) n ty rhs] body -> definitions params body (admit params n (Just ty) rhs state);
+    definitions ops params term state = case term of {
+      XWithData _ body -> definitions ops params body state;
+      XLet n rhs body -> definitions ops params body (admit ops params n Nothing rhs state);
+      XLetRec [(,,) n ty rhs] body -> definitions ops params body (admit ops params n (Just ty) rhs state);
       XLetRec defs body -> let {
         groupParams = foldlStrict (\acc ((,,) n _ _) -> IM.insert (X.nameId n) n acc) params defs;
-        afterSingle = foldlStrict (\seen ((,,) n ty rhs) -> admit groupParams n (Just ty) rhs seen) state defs
-      } in definitions params body afterSingle;
+        afterSingle = foldlStrict (\seen ((,,) n ty rhs) -> admit ops groupParams n (Just ty) rhs seen) state defs
+      } in definitions ops params body afterSingle;
       _ -> state
     };
     stripData expr = case expr of {
@@ -597,11 +681,12 @@ module Bootstrap.NativeCrate
     paramMap ps = IM.fromList (map (\((,) n _) -> (,) (X.nameId n) n) ps);
     pass state = case object of {
       A.OpenCrateObject _ package -> foldlStrict
-        (\acc row -> let { frag = snd row } in definitions (paramMap (Open.parameters frag)) (Open.body frag) acc)
+        (\acc row -> let { frag = snd row; ps = Open.parameters frag } in
+          definitions (builtinOpsFromParams usesBuiltin ps) (paramMap ps) (Open.body frag) acc)
         state (Open.packageFragments package);
       _ -> foldlStrict
         (\acc unit -> case Separate.splitParameters (stripData (Separate.objectBody unit)) of {
-          (,) ps body -> definitions (paramMap ps) body acc
+          (,) ps body -> definitions (builtinOpsFromParams usesBuiltin ps) (paramMap ps) body acc
         })
         state (A.objectFragments object)
     };
@@ -610,9 +695,10 @@ module Bootstrap.NativeCrate
     } in if M.size (fst next) == M.size (fst state) && M.size (snd next) == M.size (snd state)
          then next else fixpoint (remaining - 1) next
   } in snd (fixpoint 4 ((,) initialPool known));
-  -- Retain each original ABI parameter for partial/higher-order and ordinary
-  -- calls. Only saturated sites exposing a recursive branch use the alias.
-  withUnfoldings templates serial bindings body = let {
+  -- Retain each original ABI parameter for partial/higher-order uses.
+  -- Saturated selector and small-pure calls rewrite everywhere; larger
+  -- forwarders rewrite only at recursive tail sites.
+  withUnfoldings templates protected serial bindings body = let {
     prepare ((,,,) next aliases dictAliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
       Nothing -> (,,,) next aliases dictAliases defs;
       Just (Unfolding kind rhs) -> let {
@@ -631,12 +717,14 @@ module Bootstrap.NativeCrate
         UnfoldingSelector -> Just (X.nameId alias);
         _ -> Nothing
       }) (IM.elems aliases));
-      rewritten = tailSites aliases IS.empty body;
-      usedSelector = any (\n -> IS.member (X.nameId n) selectorAliases) (snd rewritten);
+      rewrittenTail = tailSites aliases IS.empty body;
+      rewrittenApplied = rewriteAppliedSites aliases protected (fst rewrittenTail);
+      usedCallAliases = append (snd rewrittenTail) (snd rewrittenApplied);
+      usedSelector = any (\n -> IS.member (X.nameId n) selectorAliases) usedCallAliases;
       finalStep = if usedSelector && not (IM.null dictAliases)
-        then let { part = replaceDictionaries dictAliases (fst rewritten) }
-          in (,) (fst part) (append (snd rewritten) (snd part))
-        else rewritten;
+        then let { part = replaceDictionaries dictAliases protected (fst rewrittenApplied) }
+          in (,) (fst part) (append usedCallAliases (snd part))
+        else (,) (fst rewrittenApplied) usedCallAliases;
       used = IS.fromList (map X.nameId (snd finalStep));
       needed = filter (\((,,) alias _ _) -> IS.member (X.nameId alias) used) defs
     } in if null needed then (,) serial body else
@@ -748,8 +836,8 @@ module Bootstrap.NativeCrate
                 start = emptyState (length imports) (M.fromDistinctAscList imports) ds };
           state <- A.linkIndexedCrate index Nothing layouts start target;
           spine <- closeBodies state (XConstructor "()" []);
-          let { lowered = lowerBuiltinPrimitives (builtinOps byName imports) spine;
-                inlined = withUnfoldings templates (A.fragmentSerial state) imports lowered;
+          let { lowered = lowerBuiltinPrimitives (builtinOps byName imports) IS.empty spine;
+                inlined = withUnfoldings templates IS.empty (A.fragmentSerial state) imports lowered;
                 split = splitExportedWrappers (A.fragmentBindings state) (fst inlined) (snd inlined) };
           product <- ABI.exportProduct (products c) (snd (snd split));
           body <- Separate.graft (fst (snd split)) product;
@@ -894,8 +982,11 @@ module Bootstrap.NativeCrate
     let { replacements = M.fromList X.compareName substitutions;
           renamed = Separate.mapTerm (\n -> M.findWithDefault X.compareName n n replacements) id entry };
     body <- closeBodies linked renamed;
-    let { inlined = if M.null templates then body else snd (withUnfoldings templates (A.fragmentSerial linked)
-            (M.toList (A.fragmentBindings linked)) body);
+    let { linkedBindings = M.toList (A.fragmentBindings linked);
+          protected = IS.fromList (map (\((,) _ ((,) n _)) -> X.nameId n) linkedBindings);
+          lowered = lowerBuiltinPrimitives (builtinOps byName linkedBindings) protected body;
+          inlined = if M.null templates then lowered else snd (withUnfoldings templates protected (A.fragmentSerial linked)
+            linkedBindings lowered);
           wrapped = foldr (\((,) c name) rest -> XAbs name (factoryType c) rest) inlined numbered };
     checked <- Checked.check (XWithData (A.fragmentData linked) wrapped);
     if null selected then do {

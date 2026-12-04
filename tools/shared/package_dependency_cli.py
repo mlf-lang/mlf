@@ -353,6 +353,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
 
     check_alpha_wrapper_artifacts(runner, compiler)
     check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path)
+    check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path)
 
 
 def check_pinned_link(runner, compiler, dep, package, linked, expected):
@@ -822,3 +823,210 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, 
     verify_probe('caf-ring-cell', a_c, 'sharing-ring', b'81234\n42\n',
                  {}, ring_ctor_name='4z3azCell11z3azconstructor4z3azRing',
                  ring_expected_events=['AUDIT_SHOW_INT 81234', 'AUDIT_SHOW_INT 42'])
+
+
+def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path):
+    """Verify non-tail dictionary/selector unfolding, UnfoldingSmallPure helpers,
+    transitive builtin closure, emitMixed primitive lowering & dictionary replacement,
+    laziness/shadowing/partial/first-class controls, and tampered .mlfco rejection."""
+    work = runner.root / 'nontail-b1'
+    work.mkdir()
+    shared_hdr = ('-- mlf:syntax shared-haskell-v1\n'
+                  '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n'
+                  '             KindSignatures, FlexibleContexts, FlexibleInstances,\n'
+                  '             MultiParamTypeClasses, OverloadedStrings #-}\n')
+
+    def make_pkg(name, **fields):
+        directory = work / name
+        directory.mkdir(parents=True)
+        path = directory / 'mlf-package.json'
+        path.write_text(json.dumps(dict(format=1, name=name, version='0.1.0', **fields)) + '\n')
+        return path
+
+    provider = make_pkg('b1-provider', library={'modules': {'B1Provider': 'B1Provider.hs'}})
+    (provider.parent / 'B1Provider.hs').write_text(
+        shared_hdr +
+        'module B1Provider (Tag(..), isLeq, pickLeft, pairSum, eqTagNonTail) where {\n'
+        '  import MLF.Primitive;\n'
+        '  data Tag = TagA Int | TagB Int;\n'
+        '  instance Eq Tag where {\n'
+        '    (==) x y = case x of {\n'
+        '      TagA a -> case y of { TagA b -> a == b; TagB _ -> False };\n'
+        '      TagB a -> case y of { TagB b -> a == b; TagA _ -> False }\n'
+        '    }\n'
+        '  };\n'
+        '  isLeq :: Int -> Int -> Bool;\n'
+        '  isLeq a b = if a < b then True else a == b;\n'
+        '  pickLeft :: forall a b. a -> b -> a;\n'
+        '  pickLeft x _ = x;\n'
+        '  pairSum :: (,) Int Int -> Int;\n'
+        '  pairSum p = case p of { (,) a b -> a + b };\n'
+        '  eqTagNonTail :: Tag -> Tag -> Bool;\n'
+        '  eqTagNonTail a b = a == b\n'
+        '}\n')
+
+    # Transitive builtin closure: b1-transitive does NOT directly mention builtin (==)
+    # or instance_Eq_Int, yet importing isLeq must still close and unfold isLeq via builtin.
+    transitive = make_pkg('b1-transitive', library={'modules': {'B1Transitive': 'B1Transitive.emlf'}},
+                          dependencies={'b1-provider': {'path': '../b1-provider'}})
+    (transitive.parent / 'B1Transitive.emlf').write_text(
+        'module B1Transitive (leqOnly) where\n'
+        'import B1Provider (isLeq)\n'
+        'leqOnly a b = isLeq a b\n')
+
+    consumer = make_pkg('b1-consumer', library={'modules': {'B1Consumer': 'B1Consumer.hs'}},
+                        dependencies={'b1-provider': {'path': '../b1-provider'}})
+    (consumer.parent / 'B1Consumer.hs').write_text(
+        shared_hdr +
+        'module B1Consumer (nonTailEqSum, nonTailTagCheck, loopLeq, lazyPick,\n'
+        '                   partialLeq, firstClassLeq, firstClassEq,\n'
+        '                   shadowLeq, shadowEq) where {\n'
+        '  import MLF.Primitive;\n'
+        '  import B1Provider;\n'
+        '  nonTailEqSum :: Int -> Int -> Int;\n'
+        '  nonTailEqSum a b = (if a == b then 10 else 0) + (if a /= b then 1 else 2);\n'
+        '  nonTailTagCheck :: Tag -> Tag -> Int;\n'
+        '  nonTailTagCheck x y = (if x == y then 3 else 0) + (if eqTagNonTail x y then 4 else 0);\n'
+        '  loopLeq :: Int -> Int -> Int;\n'
+        '  loopLeq n acc = if n == 0 then acc\n'
+        '    else if isLeq 1 n then loopLeq (n - 1) (acc + 1) else acc;\n'
+        '  lazyPick :: Int;\n'
+        '  lazyPick = pickLeft 42 (panic "b1-unused-rhs");\n'
+        '  partialLeq :: Bool;\n'
+        '  partialLeq = let { f = isLeq 5 } in f 5;\n'
+        '  apply2 :: (Int -> Int -> Bool) -> Int -> Int -> Bool;\n'
+        '  apply2 f a b = f a b;\n'
+        '  firstClassLeq :: Bool;\n'
+        '  firstClassLeq = apply2 isLeq 3 9;\n'
+        '  firstClassEq :: Bool;\n'
+        '  firstClassEq = apply2 (==) 7 7;\n'
+        '  shadowLeq :: Int;\n'
+        '  shadowLeq = let { isLeq a b = a - b } in isLeq 10 3;\n'
+        '  shadowEq :: Bool;\n'
+        '  shadowEq = let { (==) _ _ = False } in (5 == 5)\n'
+        '}\n')
+
+    app = make_pkg('b1-app', executables={'b1-probe': {'main': 'Main.hs'}},
+                   dependencies={
+                       'b1-provider': {'path': '../b1-provider'},
+                       'b1-transitive': {'path': '../b1-transitive'},
+                       'b1-consumer': {'path': '../b1-consumer'},
+                   })
+    (app.parent / 'Main.hs').write_text(
+        shared_hdr +
+        'module Main where {\n'
+        '  import MLF.Primitive;\n'
+        '  import B1Provider;\n'
+        '  import B1Transitive;\n'
+        '  import B1Consumer;\n'
+        '  showBool :: Bool -> String;\n'
+        '  showBool b = if b then "True" else "False";\n'
+        '  mixedShortOr :: Bool;\n'
+        '  mixedShortOr = True || panic "b1-mixed-or-rhs";\n'
+        '  mixedShortAnd :: Bool;\n'
+        '  mixedShortAnd = False && panic "b1-mixed-and-rhs";\n'
+        '  mixedNonTailEq :: Int -> Int -> Int;\n'
+        '  mixedNonTailEq x y = (if (x + 5) == y then 1 else 0) + (if isLeq x y then 10 else 0);\n'
+        '  mixedShadowAdd :: Int -> Int -> Int;\n'
+        '  mixedShadowAdd a b = let { (+) x y = x - y } in (+) a b;\n'
+        '  main :: IO ();\n'
+        '  main = do {\n'
+        '    putStrLn (showBool (leqOnly 2 5));\n'
+        '    putStrLn (showBool (leqOnly 5 5));\n'
+        '    putStrLn (showBool (leqOnly 8 5));\n'
+        '    printInt (nonTailEqSum 7 7);\n'
+        '    printInt (nonTailEqSum 7 8);\n'
+        '    printInt (nonTailTagCheck (TagA 9) (TagA 9));\n'
+        '    printInt (nonTailTagCheck (TagA 9) (TagB 9));\n'
+        '    printInt (pairSum ((,) 19 23));\n'
+        '    printInt (loopLeq 200000 0);\n'
+        '    printInt lazyPick;\n'
+        '    putStrLn (showBool partialLeq);\n'
+        '    putStrLn (showBool firstClassLeq);\n'
+        '    putStrLn (showBool firstClassEq);\n'
+        '    printInt shadowLeq;\n'
+        '    putStrLn (showBool shadowEq);\n'
+        '    putStrLn (showBool mixedShortOr);\n'
+        '    putStrLn (showBool mixedShortAnd);\n'
+        '    printInt (mixedNonTailEq (readInt (showInt 10)) 15);\n'
+        '    printInt (pickLeft 99 (panic "b1-mixed-unused"));\n'
+        '    printInt (mixedShadowAdd 20 7)\n'
+        '  }\n'
+        '}\n')
+
+    bdir = work / 'build'
+    cdir = work / 'cache'
+    runner.run('b1-build', [
+        manager, '--manifest', app, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', bdir, '--cache-dir', cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
+    report = json.loads((bdir / 'build-report.json').read_text())
+    folder = Path(report['codegen'][0]['query_report']).parent
+    deps = json.loads((folder / 'native-dependencies.json').read_text())
+    objs = verify_native_link_inventory(
+        'b1-build', report, deps,
+        ('b1-provider/0.1.0/library', 'b1-transitive/0.1.0/library', 'b1-consumer/0.1.0/library'))
+
+    expected = (
+        b'True\nTrue\nFalse\n12\n1\n7\n0\n42\n200000\n42\nTrue\nTrue\nTrue\n7\nFalse\n'
+        b'True\nFalse\n11\n99\n13\n'
+    )
+    runner.run('b1-execute', [bdir / 'bin/b1-probe'], expected=expected)
+
+    # Verify transitive builtin close unfolded isLeq inside b1-transitive/library.ll.
+    trans_ll = Path(objs['b1-transitive/0.1.0/library']['path']).with_name('library.ll').read_text()
+    if 'icmp slt i64' not in trans_ll or 'icmp eq i64' not in trans_ll:
+        raise ValueError('b1-transitive did not unfold isLeq via transitive builtin closure')
+    if 'call ptr @mlf_application(' in trans_ll:
+        raise ValueError('b1-transitive still emits @mlf_application after unfolding isLeq')
+
+    # Verify b1-consumer unfolded non-tail (==) and isLeq into bare integer comparisons
+    # and kept loopLeq as an application-free self-musttail worker with both icmp ops.
+    cons_ll = Path(objs['b1-consumer/0.1.0/library']['path']).with_name('library.ll').read_text()
+    if 'icmp eq i64' not in cons_ll or 'icmp slt i64' not in cons_ll:
+        raise ValueError('b1-consumer did not unfold non-tail Eq / isLeq into raw icmp')
+    cons_workers = re.findall(r'^define private ptr (@mlf\.worker\.\d+)\([^\n]*\{\n(.*?)^\}',
+                              cons_ll, re.MULTILINE | re.DOTALL)
+    loop_workers = [w for w, body in cons_workers
+                    if f'musttail call ptr {w}(' in body
+                    and '@mlf_application(' not in body
+                    and 'icmp eq i64' in body
+                    and 'icmp slt i64' in body]
+    if not loop_workers:
+        raise ValueError('b1-consumer loopLeq did not lower to an application-free icmp self-musttail worker')
+
+    # Verify emitMixed lowered builtin primitives and non-tail (==) / isLeq in program.ll.
+    prog_ll = (folder / 'program.ll').read_text()
+    if 'icmp eq i64' not in prog_ll or 'icmp slt i64' not in prog_ll:
+        raise ValueError('b1-app emitMixed did not unfold non-tail Eq / isLeq in program.ll')
+    for dead_panic in ('b1-mixed-or-rhs', 'b1-mixed-and-rhs', 'b1-mixed-unused'):
+        if dead_panic in prog_ll:
+            raise ValueError(f'b1-app emitMixed failed to eliminate dead branch {dead_panic!r}')
+
+    # Negative control: mutating a pinned provider .mlfco referenced by checked_unfoldings
+    # must fail hash verification and emit no LLVM or report.
+    root_mlfci = Path(next(row['metadata'] for row in report['crates']
+                           if row['crate'].endswith('/target-b1-probe')))
+    prov_mlfco = Path(next(row['metadata'] for row in report['crates']
+                           if row['crate'] == 'b1-provider/0.1.0/library')).with_suffix('.mlfco')
+    req_path = folder / 'native-request.json'
+    req_data = json.loads(req_path.read_text())
+    if str(prov_mlfco) not in req_data.get('checked_unfoldings', {}):
+        raise ValueError('b1-app native-request.json did not pin b1-provider.mlfco in checked_unfoldings')
+    tamper_report = work / 'tamper.report.json'
+    tamper_req = work / 'tamper.native-request.json'
+    tamper_req.write_text(json.dumps({**req_data, 'report': str(tamper_report)}) + '\n')
+    original_bytes = prov_mlfco.read_bytes()
+    try:
+        prov_mlfco.write_bytes(original_bytes + b'X')
+        res = runner.run('b1-tampered-mlfco', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', tamper_req,
+        ], status=1, expected=b'')
+        if tamper_report.exists():
+            raise ValueError('tampered .mlfco produced a report instead of failing')
+        if not res.stderr:
+            raise ValueError('tampered .mlfco failed without diagnostics')
+    finally:
+        prov_mlfco.write_bytes(original_bytes)
