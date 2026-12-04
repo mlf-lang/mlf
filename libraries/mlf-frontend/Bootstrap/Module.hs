@@ -32,6 +32,11 @@ module Bootstrap.Module where {
   sourceBody (SourceModule _ _ _ _ _ _ _ _ body _) = body;
   sourceSyntax (SourceModule _ _ _ _ _ _ _ _ _ syntax) = syntax;
   isBuiltinModule name = (eqString name "Prelude" || eqString name "MLF.Primitive");
+  checkBuiltinDefinitions :: [SourceModule] -> Either String ();
+  checkBuiltinDefinitions sources = when (any (\source ->
+    let { name = moduleIdentity source } in
+    isBuiltinModule name && not (eqString (sourcePath source) ("<" ++ (name ++ ">")))) sources)
+    (Left "Prelude and MLF.Primitive are built-in modules and cannot be redefined");
   moduleIdentity m = fromMaybe "Main" (sourceModuleName m);
   standaloneProgram m = Parser.standaloneProgram m;
   importedModule (Import name _ _ _) = name;
@@ -1654,13 +1659,7 @@ module Bootstrap.Module where {
     if null supplied
     then Left "no entry module"
     else do {
-           when
-             (any
-                (\source ->
-                   (isBuiltinModule (moduleIdentity source) &&
-                    not (eqString (sourcePath source) ("<" ++ (moduleIdentity source ++ ">")))))
-                supplied)
-             (Left "Prelude and MLF.Primitive are built-in modules and cannot be redefined");
+           checkBuiltinDefinitions supplied;
            validateSharedModuleCycles supplied;
            let {
              identities = map moduleIdentity supplied

@@ -58,10 +58,13 @@ module Bootstrap.SourceCrate
     -- caller's placeholder is not compiled as an owned module.
     owned = filter (\source ->
       not (Modules.isBuiltinModule (Modules.moduleIdentity source))) sources;
-    dependencies = if needsBuiltin mode owned then do {
-      object <- Compiler.atPhase Verification Artifact.builtinPrelude;
-      Right [object]
-    } else Right []
+    dependencies = do {
+      Compiler.atPhase ModuleResolution (Modules.checkBuiltinDefinitions sources);
+      if needsBuiltin mode owned then do {
+        object <- Compiler.atPhase Verification Artifact.builtinPrelude;
+        Right [object]
+      } else Right []
+    }
   } in case dependencies of {
     Left err -> ioReturn (Left err);
     Right objects -> do {
