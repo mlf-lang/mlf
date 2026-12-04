@@ -57,14 +57,8 @@ module Bootstrap.LLVM.Kernel where {
   safeQuotient :: Primitive -> [] XErased -> Bool;
   safeQuotient p args =
     case p of {
-      PQuotInt -> safeQuotDivisor args;
+      PQuotInt -> nonzeroDivisor args;
       PRemInt -> nonzeroDivisor args;
-      _ -> False
-    };
-  safeQuotDivisor :: [] XErased -> Bool;
-  safeQuotDivisor args =
-    case args of {
-      (:) a ((:) (XEInt n) []) -> (n /= 0 && n /= (-1));
       _ -> False
     };
   nonzeroDivisor :: [] XErased -> Bool;
@@ -377,10 +371,23 @@ module Bootstrap.LLVM.Kernel where {
       PUnsignedLtInt -> True;
       _ -> False
     };
+  safeInt64QuotDivisor :: [] XErased -> Bool;
+  safeInt64QuotDivisor args =
+    case args of {
+      (:) a ((:) (XEInt n) []) -> (n /= 0 && n /= (-1));
+      _ -> False
+    };
+  safeInt64Quotient :: Primitive -> [] XErased -> Bool;
+  safeInt64Quotient p args =
+    case p of {
+      PQuotInt -> safeInt64QuotDivisor args;
+      PRemInt -> nonzeroDivisor args;
+      _ -> False
+    };
   isTotalInt64Primitive :: Primitive -> [] XErased -> Bool;
   isTotalInt64Primitive p args =
     if A.entryTotalApplication p args then True
-    else safeQuotient p args;
+    else safeInt64Quotient p args;
   demandedImmediately :: Map XName A.WorkerFunction -> Set XName -> XName -> XErased -> Bool;
   demandedImmediately fs nonRecTotal target expression =
     let {
