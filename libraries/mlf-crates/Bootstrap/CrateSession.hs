@@ -142,16 +142,18 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     result <- compileSourcesRetainedLoading load verifyAll install shareEncoding spec sources interfaces prefix;
     ioReturn (mapEither (\_ -> ()) result)
   };
+  data FileInput = PlannedCrate Source.SourcePlan | LoweredScript Inference.LoweredDeclarations;
   data FileCrate = FileCrate Crate.CompilationModules ([] DataDecl) ([] SClassDecl) ([] ((,) String SInstanceDecl))
-    Inference.LoweredDeclarations CrateEntry (Map String (Set String)) (Maybe Source.SourcePlan);
-  fileModules (FileCrate modules _ _ _ _ _ _ _) = modules;
-  filePlan (FileCrate _ _ _ _ _ _ _ plan) = plan;
-  fileLowered (FileCrate _ _ _ _ lowered _ _ _) = lowered;
-  fileNames prepared = case filePlan prepared of {
-    Just plan -> Source.planNames plan; Nothing -> Inference.loweredNames (fileLowered prepared)
+    CrateEntry (Map String (Set String)) FileInput;
+  fileModules (FileCrate modules _ _ _ _ _ _) = modules;
+  fileInput (FileCrate _ _ _ _ _ _ input) = input;
+  preparedFileCrate modules ds cs instances plan entry reach =
+    FileCrate modules ds cs instances entry reach (PlannedCrate plan);
+  fileNames prepared = case fileInput prepared of {
+    PlannedCrate plan -> Source.planNames plan; LoweredScript lowered -> Inference.loweredNames lowered
   };
-  fileLayouts prepared = case filePlan prepared of {
-    Just plan -> Source.planData plan; Nothing -> Inference.loweredData (fileLowered prepared)
+  fileLayouts prepared = case fileInput prepared of {
+    PlannedCrate plan -> Source.planData plan; LoweredScript lowered -> Inference.loweredData lowered
   };
   compileSourcesRetainedLoading load = compileSourcesRetainedWith (withPreludeLoading load);
   compileSourcesRetainedWith = compileSourcesRetainedUsingPlan Nothing;
@@ -163,7 +165,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
              case boundValueShared20 of {
                (,) updated loaded ->
                  do {
-                   prepared <- Crate.prepareFileCrate FileCrate updated loaded sources;
+                   prepared <- Crate.prepareFileCrate preparedFileCrate updated loaded sources;
                    Right ((,,) updated loaded prepared)
                  }
              }
@@ -171,7 +173,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
         Left message -> ioReturn (Left message);
         Right ((,,) updated loaded prepared) ->
           do {
-            result <- compileGraphSources planInputs verifyAll updated loaded prepared (filePlan prepared) prefix;
+            result <- compileGraphSources planInputs verifyAll updated loaded prepared prefix;
             case result of {
               Left message ->
                 let {
@@ -203,7 +205,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   compileSourceRoot storage mode identity entry sources interfaces = let {
     inventory = map (\source -> (,) (Modules.moduleIdentity source) (Modules.sourcePath source)) sources;
     spec = Crate.CrateSpec identity entry mode inventory (map fst interfaces) "" ""
-  } in case Crate.prepareFileCratePhased FileCrate spec interfaces sources of {
+  } in case Crate.prepareFileCratePhased preparedFileCrate spec interfaces sources of {
     Left err -> ioReturn (Left err);
     Right prepared -> compilePreparedSourceRoot storage spec interfaces
       (Crate.compilationNames (fileModules prepared)) prepared
@@ -223,7 +225,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     let { dictionaries = M.map (Modules.displayNames names) (fileNames prepared);
           display = Modules.displayNames (M.union compareString dictionaries names) };
     result <- withSourceQueries storage (\begin compiler ->
-      checkCrateGroups begin compiler False spec interfaces prepared (filePlan prepared)
+      checkCrateGroups begin compiler False spec interfaces prepared
         (\object _ session _ _ -> do {
           published <- QueryGraph.publish session;
           ioReturn (mapEither (\_ -> SourceRoot object names dictionaries
@@ -271,13 +273,13 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     releaseFileLock lock;
     ioReturn result
   };
-  compileGraphSources planInputs verify spec interfaces prepared plan prefix = do {
+  compileGraphSources planInputs verify spec interfaces prepared prefix = do {
     let { directory = Query.cachePath (specCache spec) };
     created <- Query.cacheCommand ["/bin/mkdir","-p",directory];
     if created /= 0 then ioReturn (Left "cannot create query graph cache directory") else do {
       lock <- acquireFileLock (directory ++ "/.lock");
       runLockedQueries directory lock planInputs (\message -> message) (\begin compiler ->
-      checkCrateGroups begin compiler verify spec interfaces prepared plan (\object report session statistics outputStarted -> do {
+      checkCrateGroups begin compiler verify spec interfaces prepared (\object report session statistics outputStarted -> do {
         written <- case planInputs of {
           Nothing -> do {
             result <- Artifact.writeObjectEither prefix object;
@@ -304,13 +306,22 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       }))
     }
   };
-  checkCrateGroups begin compiler verify spec interfaces prepared plan complete = do {
+  auditPlanRoute crate input = case input of {
+    LoweredScript _ -> ioReturn ();
+    PlannedCrate _ -> do {
+      enabled <- getEnv "MLF_RENAME_AUDIT";
+      if eqString enabled "1" then putErr ("{\"crate\":" ++ Query.jsonString crate ++ ",\"route\":\"source\",\"reasons\":[]}\n")
+        else ioReturn ()
+    }
+  };
+  checkCrateGroups begin compiler verify spec interfaces prepared complete = do {
+    auditPlanRoute (specIdentity spec) (fileInput prepared);
     let { imported = map (\((,) _ iface) -> Separate.UnitInterface (Artifact.crateId iface)
           [] [] [] [] [] (Artifact.crateBindings iface) "metadata") interfaces;
       protected = M.fromList compareString (concatMap (compose Artifact.crateProtection snd) interfaces) };
-    compiled <- case plan of {
-      Just source -> CrateGraph.compileFileQueries begin verify (specIdentity spec) compiler imported protected source;
-      Nothing -> CrateGraph.compileLoweredQueries begin (fileLowered prepared) verify (specIdentity spec) compiler imported
+    compiled <- case fileInput prepared of {
+      PlannedCrate source -> CrateGraph.compileFileQueries begin verify (specIdentity spec) compiler imported protected source;
+      LoweredScript lowered -> CrateGraph.compileLoweredQueries begin lowered verify (specIdentity spec) compiler imported
     };
     case compiled of {
       Left message -> ioReturn (Left message);
@@ -383,7 +394,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   -- Once an executable's projection calls have been reduced, a private
   -- projection with no incoming reference contributes no linkable code.
   pruneCheckedProjections
-    (FileCrate (Crate.CompilationModules terms modules _) _ _ instances _ entry _ _) fragments =
+    (FileCrate (Crate.CompilationModules terms modules _) _ _ instances entry _ _) fragments =
     case entry of {
       CrateEntry _ main -> if null instances then let {
         candidates ((,,) _ fragment ids) = case (,,) ids (Open.bindings fragment) (Open.body fragment) of {
@@ -410,7 +421,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       _ -> fragments
     };
 
-  graphInterface spec interfaces prepared@(FileCrate (Crate.CompilationModules termTable resolved _) ownData ownClasses ownInstances _ ownEntry reachByModule _) fragments contracts = do {
+  graphInterface spec interfaces prepared@(FileCrate (Crate.CompilationModules termTable resolved _) ownData ownClasses ownInstances ownEntry reachByModule _) fragments contracts = do {
     let { modules = map Crate.compilationName resolved;
       dependencies = map (\path -> case find (\p -> eqString (fst p) path) interfaces of {
         Nothing -> panic "missing direct crate metadata";
@@ -502,289 +513,20 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     membersByName = map Source.sourceName (Inference.loweredValues lowered);
     symbols = Dependency.symbols (map (\n -> (,) n False) membersByName);
     ids = V.indices (Dependency.symbolNodes symbols);
-    moduleRow = Crate.CompilationModule owner (Modules.Renamed symbols [] [] [] [] Nothing)
-      (Right (R.Local entry)) (Right Modules.emptyInterface);
+    moduleRow slot = Crate.CompilationModule owner (Modules.Renamed symbols [] [] [] [] Nothing)
+      (Right (R.Global slot)) (Right Modules.emptyInterface);
     -- Script lowering admits exactly these dependency interfaces. Keep that
     -- scope when the checked entry is instantiated, so its imported class
     -- dictionaries remain visible after the source declarations are split.
     reach = M.singleton owner (Set.fromList compareString
       (concatMap (compose Artifact.crateModules snd) interfaces));
-    modules = Crate.CompilationModules (Modules.Bindings symbols M.empty) [moduleRow] reach;
+    modules slot = Crate.CompilationModules (Modules.Bindings symbols M.empty) [moduleRow slot] reach;
     spec = Crate.CrateSpec identity owner NoImplicitPrelude [] (map fst interfaces) "" ""
   } in case lookup eqString entry (zip membersByName ids) of {
     Nothing -> ioReturn (Left (CompileError Inference "class lowering lost the script entry declaration"));
     Just slot -> compilePreparedSourceRoot storage spec interfaces names
-      (FileCrate modules ownData ownClasses [] lowered (CrateEntry symbols slot) reach Nothing)
+      (FileCrate (modules slot) ownData ownClasses [] (CrateEntry symbols slot) reach (LoweredScript lowered))
   };
-
-  runSourceGroupsWithEncodings :: Maybe Query.SourceEncodings -> String -> String -> String ->
-    Query.TypeInventory -> Source.SourcePlan -> [] ([] String) -> Map String Source.SourceContract ->
-    [] Separate.UnitObject -> Int -> Int -> [] Query.GroupResult ->
-    IO (Either String ((,,) ([] Separate.UnitObject) Query.QueryReport (Map String Source.SourceContract)));
-  runSourceGroupsWithEncodings encodings crateId compilerHash cacheDir inventory plan groups contracts
-    objects inferred reused results =
-    runSourceGroupsWithContext encodings Nothing crateId compilerHash cacheDir inventory plan groups contracts
-      objects inferred reused results;
-  runSourceGroupsWithContext encodings datatypeContext crateId compilerHash cacheDir inventory plan groups contracts
-    objects inferred reused results =
-    runSourceGroupsWithOwnedContracts encodings datatypeContext Nothing crateId compilerHash cacheDir inventory plan
-      groups contracts objects inferred reused results;
-  runSourceGroupsWithOwnedContracts encodings datatypeContext contractEncodings crateId compilerHash cacheDir inventory plan groups contracts
-    objects inferred reused results =
-    runSourceGroupsWithOwnedContext False encodings datatypeContext contractEncodings Nothing crateId compilerHash cacheDir inventory plan
-      groups contracts objects inferred reused results;
-  runSourceGroupsWithOwnedContext verifyAll encodings datatypeContext contractEncodings ownedContext crateId compilerHash cacheDir inventory plan groups contracts
-    objects inferred reused results =
-      runSourceGroupsWithReadContext verifyAll encodings datatypeContext contractEncodings ownedContext []
-        crateId compilerHash cacheDir inventory plan groups contracts objects inferred reused results;
-  runSourceGroupsWithReadContext verifyAll encodings datatypeContext contractEncodings ownedContext readWindow crateId compilerHash cacheDir inventory plan groups contracts
-    objects inferred reused results =
-    runSourceGroupsPublishing Query.DirectRecords verifyAll encodings datatypeContext contractEncodings ownedContext readWindow
-      crateId compilerHash cacheDir inventory plan groups contracts objects inferred reused results;
-  runSourceGroupsPublishing publisher verifyAll encodings datatypeContext contractEncodings ownedContext readWindow crateId compilerHash cacheDir inventory plan groups contracts
-    objects inferred reused results = case groups of {
-    [] -> ioReturn (Right ((,,) (reverse objects)
-      (Query.QueryReport inferred reused (reverse results)) contracts));
-    (:) names rest -> case (case ownedContext of {
-      Just owned -> Source.prepareGroupOwned owned plan contracts names;
-      Nothing -> case contractEncodings of {
-        Nothing -> Source.prepareGroup plan contracts names;
-        Just _ -> Source.prepareGroupSparse plan contracts names
-      }
-    }) of {
-      Left error -> ioReturn (Left error);
-      Right prepared -> do {
-        let { bindings = Source.groupBindings prepared };
-        let { members = Source.groupMembers prepared };
-        let { datatypes = Query.requiredDataIn inventory members
-          (append bindings (Source.groupCandidateBindings prepared)) };
-        let { name = Query.groupName crateId names };
-        let { context = case encodings of {
-          Nothing -> (,) (Query.encodeSourceDatatypes datatypes) Nothing;
-          Just pool -> case datatypeContext of {
-            Nothing -> (,) (Query.encodeSourceDatatypesWithPool pool datatypes) Nothing;
-            Just previous -> case Query.reuseDatatypeContext pool previous datatypes of {
-              (,) text next -> (,) text (Just next)
-            }
-          }
-        }; key = case contractEncodings of {
-          Nothing -> Query.sourceQueryKeyWithContext crateId compilerHash prepared contracts (fst context);
-          Just pool -> Query.sourceQueryKeyWithContractEncodings pool crateId compilerHash prepared contracts (fst context)
-        } };
-        digest <- Query.sourceLookupHash cacheDir key;
-        if not (Query.validSourceContextDigest digest) then ioReturn (Left "cannot fingerprint source inference inputs")
-        else do {
-        let { destination = cacheDir ++ "/" ++ digest ++ ".mlfq" };
-        present <- fileExists destination;
-        cachedRead <- if present then do {
-          observed <- Query.readLocalSourceUnit verifyAll readWindow cacheDir digest (fst context) name
-            bindings datatypes names destination;
-          ioReturn (case observed of {
-            (,,) next _ decoded -> case (do {
-              unit <- decoded;
-              Source.validatePreparedRaw prepared (Unit.object unit);
-              Right unit
-            }) of {
-              Left error -> (,) [] (Left error);
-              Right object -> (,) next (Right object)
-            }
-          })
-        } else ioReturn ((,) [] (Left "cache miss"));
-        let { cached = snd cachedRead };
-        let { raw = case cached of {
-          Right object -> Right ((,) True object);
-          Left _ -> mapEither (\object -> (,) False (Unit.pending object)) (Query.compilePreparedUnit (case encodings of {
-            Nothing -> compileLoweredGroup name
-              ((:) (Query.dependencyInterface bindings) []) datatypes members;
-            Just (Query.SourceEncodings pool _) -> compileLoweredGroupWithDatatypes pool name
-              ((:) (Query.dependencyInterface bindings) []) datatypes members
-          }) encodings prepared name datatypes)
-        } };
-        case raw of {
-          Left error -> ioReturn (Left error);
-          Right ((,) hit unit) -> case Source.finishSourceUnit prepared unit of {
-            Left error -> ioReturn (Left error);
-            Right finalized -> do {
-              saved <- if hit then ioReturn (Right ())
-                else Query.writeSourceRecordWith publisher encodings cacheDir destination digest (fst context) (Unit.object unit);
-              case saved of {
-                Left error -> ioReturn (Left error);
-                Right _ -> do {
-                  let { finalObject = Source.finalGroupObject finalized };
-                  let { finalContracts = Source.finalGroupContracts finalized };
-                  let { semantic = Separate.fingerprint (Query.list Query.encodeBinding
-                    (Separate.unitBindings (Separate.objectInterface finalObject))) };
-                  runSourceGroupsPublishing publisher verifyAll encodings (snd context) (case contractEncodings of {
-                    Nothing -> Nothing;
-                    Just pool -> Just (Query.extendSourceContractEncodings finalContracts pool)
-                  }) (case ownedContext of {
-                    Nothing -> Nothing;
-                    Just owned -> Just (Source.extendOwnedSourceContext finalContracts owned)
-                  }) (if hit then fst cachedRead else [])
-                    crateId compilerHash cacheDir inventory plan rest
-                    (M.union compareString finalContracts contracts)
-                    ((:) finalObject objects) (inferred + (if hit then 0 else 1))
-                    (reused + (if hit then 1 else 0))
-                    ((:) (Query.GroupResult name names hit semantic digest) results)
-                }
-              }
-            }
-          }
-        }
-        }
-      }
-    }
-  };
-
-  compileParsedSourceGroups :: Bool -> String -> String -> [] Separate.UnitInterface ->
-    Map String Bool -> Source.SourcePlan ->
-    IO (Either String ((,,) ([] Separate.UnitObject) Query.QueryReport (Map String Source.SourceContract)));
-  compileParsedSourceGroups verifyAll crateId directory imports protected originalPlan =
-    compileSourceGroupsWithEncoding verifyAll True crateId directory imports protected originalPlan;
-  compileSourceGroupsWithEncoding :: Bool -> Bool -> String -> String -> [] Separate.UnitInterface ->
-    Map String Bool -> Source.SourcePlan ->
-    IO (Either String ((,,) ([] Separate.UnitObject) Query.QueryReport (Map String Source.SourceContract)));
-  compileSourceGroupsWithEncoding verifyAll shareEncoding crateId directory imports protected originalPlan =
-    case Source.initializeProtection originalPlan protected of {
-      Left error -> ioReturn (Left error);
-      Right plan -> case Query.prepareData (Source.planData plan) of {
-      Left error -> ioReturn (Left error);
-      Right inventory -> case foldM Inference.mergeExternal M.empty
-        (concatMap Separate.unitBindings imports) of {
-        Left error -> ioReturn (Left error);
-        Right types -> case Source.initialContracts plan types protected of {
-          Left error -> ioReturn (Left error);
-          Right contracts ->
-            if stringLength directory == 0 then ioReturn (Left "inference cache directory is empty")
-            else do {
-              let { cacheDir = Query.cachePath directory };
-              code <- Query.cacheCommand ((:) "/bin/mkdir" ((:) "-p" ((:) cacheDir [])));
-              if code /= 0 then ioReturn (Left "cannot create inference cache directory") else do {
-                lock <- acquireFileLock (cacheDir ++ "/.lock");
-                executable <- getExecutablePath;
-                compilerHash <- fileDigest executable;
-                let { owned = Source.querySourceContext shareEncoding plan contracts;
-                      encodings = if shareEncoding
-                      then Just (Query.prepareSourceEncodings (Source.planData plan)) else Nothing };
-                result <- if not (Query.validSourceContextDigest compilerHash)
-                  then ioReturn (Left "cannot fingerprint source query compiler")
-                  else Query.withSourcePublisher cacheDir (\publisher -> runSourceGroupsPublishing publisher verifyAll encodings (case encodings of {
-                  Nothing -> Nothing;
-                  Just pool -> Just (Query.emptyDatatypeContextEncoding pool)
-                }) (if shareEncoding then Just (Query.prepareSourceContractEncodings contracts) else Nothing)
-                  owned []
-                  crateId compilerHash cacheDir inventory plan (Source.filePlanGroups plan owned) contracts [] 0 0 []);
-                cleaned <- Query.cleanupQueryKey cacheDir result;
-                releaseFileLock lock;
-                ioReturn cleaned
-              }
-            }
-        }
-      }
-    }
-  };
-
-  compileLoweredGroup :: String ->
-                         [] Separate.UnitInterface ->
-                         [] DataDecl ->
-                         [] ((,,) String (Maybe SAnnotation) SExpr) ->
-                         Either String Separate.UnitObject;
-  -- SCC fragments are parameters, not independently imported modules. The
-  -- crate artifact validates the selected schemes and owns the crate DAG;
-  -- module interface dependency hashes would cause transitive invalidation.
-  compileLoweredGroup name dependencies datatypes members =
-    compileLoweredGroupUsing (\term -> Separate.fingerprint (Pretty.prettyTerm term))
-      name dependencies datatypes members;
-  compileLoweredGroupWithDatatypes :: Separate.DatatypeEncodings -> String ->
-    [] Separate.UnitInterface -> [] DataDecl ->
-    [] ((,,) String (Maybe SAnnotation) SExpr) -> Either String Separate.UnitObject;
-  compileLoweredGroupWithDatatypes pool name dependencies datatypes members =
-    compileLoweredGroupUsing (Separate.fingerprintTermWithDatatypes pool)
-      name dependencies datatypes members;
-  compileLoweredGroupUsing :: (XTerm -> String) -> String ->
-    [] Separate.UnitInterface -> [] DataDecl ->
-    [] ((,,) String (Maybe SAnnotation) SExpr) -> Either String Separate.UnitObject;
-  compileLoweredGroupUsing payloadFingerprint name dependencies datatypes members =
-    do {
-      ensure (not (null members)) "cannot infer an empty declaration group";
-      externalTypes <- foldM Inference.mergeExternal M.empty (concatMap Separate.unitBindings dependencies);
-      traverseEither
-        (\((,,) n _ _) ->
-           ensure (not (M.member compareString n externalTypes))
-             ("inference group also imports its own binding: " ++ n))
-        members;
-      body <- Surface.bindValues members (SConstructor "()");
-      let {
-        -- Members already contain explicit evidence applications. Recovering
-        -- source qualifications here would insert the managed argument twice.
-        externals = M.map (Separate.sourceSchemeIn M.empty False) externalTypes
-      };
-      lowered <- Classes.lowerSeparateClasses externals [] (SProgram datatypes body);
-      compiled <- mapLeft Compiler.prettyError (finishCompilation lowered);
-      let {
-        coreAndData =
-          case Compiler.compiledTerm compiled of {
-            XWithData ds term -> (,) ds term;
-            term -> (,) [] term
-          }
-      };
-      let {
-        declarations = fst coreAndData
-      };
-      let {
-        core = snd coreAndData
-      };
-      boundValueShared9 <-
-        if M.null externalTypes
-        then Right ((,) [] core)
-        else case core of {
-               XLetRec bindings rest ->
-                 do {
-                   ensure
-                     (eqList eqString (map (\((,,) n _ _) -> X.nameHint n) bindings)
-                        (M.keys externalTypes))
-                     "inference parameter order mismatch";
-                   traverseEither
-                     (\((,,) n ty _) ->
-                        ensure
-                          (case M.lookup compareString (X.nameHint n) externalTypes of {
-                             Nothing -> False;
-                             Just expected -> T.alphaEq ty expected
-                           })
-                          ("dependency scheme changed during inference: " ++ X.nameHint n))
-                     bindings;
-                   Right ((,) (map (\((,,) n ty _) -> (,) n ty) bindings) rest)
-                 };
-               _ -> Left "inference did not retain external parameters"
-             };
-      case boundValueShared9 of {
-        (,) parameters implementation ->
-          do {
-            dataEnv <- D.validateDeclarations declarations;
-            bindings <-
-              Separate.collectBindings dataEnv (XEnv M.empty (M.fromList X.compareName parameters))
-                implementation;
-            ensure
-              (eqList eqString (sortBy compareString (map (\((,) n _) -> X.nameHint n) bindings))
-                 (sortBy compareString (map (\((,,) n _ _) -> n) members)))
-              "inference fragment changed declaration ownership";
-            let {
-              payload =
-                XWithData declarations
-                  (foldr (\((,) n ty) term -> XAbs n ty term) implementation parameters)
-            };
-            checked <- Checked.check payload;
-            let {
-              iface =
-                Separate.UnitInterface name [] [] declarations [] []
-                  (Separate.sortBindings
-                     (map (\((,) n ty) -> (,) (X.nameHint n) (Separate.normalType ty)) bindings))
-                  (payloadFingerprint payload)
-            };
-            Right (Separate.CheckedUnitObject iface checked)
-          }
-      }
-    };
 
   finishCompilation :: (,) SProgram (Map String String) -> Either CompileError Compiler.Compilation;
   finishCompilation = Compiler.finishSolvedCompilation E.prepareValidatedSolvedTypes (\program -> do {

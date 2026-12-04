@@ -8,6 +8,7 @@ module MLF.Tests.CallStackEvidence where {
   import Bootstrap.Std;
   import qualified Bootstrap.Compiler as Compiler;
   import qualified Bootstrap.Classes as Classes;
+  import qualified Bootstrap.Dependency as Dependency;
   import qualified Bootstrap.Fresh as Fresh;
   import qualified Bootstrap.Data as Data;
   import qualified Bootstrap.Map as Map;
@@ -106,7 +107,7 @@ module MLF.Tests.CallStackEvidence where {
        });
     checkStructural "method given reaches callStack without pushing"
       (case Fresh.runFresh []
-              (Classes.lowerSignedBody Map.empty Data.emptyDataEnv Map.empty [] Map.empty
+              (Classes.lowerSignedBody (Dependency.NamedScopes Map.empty) Data.emptyDataEnv Map.empty [] Map.empty
                 (SVar "$MLF.Stack.callStack") (qualifier (SCon "MLFCallStack" []))
                 (SArrow Classes.callStackEvidenceType (SCon "MLFCallStack" []))) of {
          Right (SChecked _ (SLam given _ (SCase (SVar used)
@@ -122,7 +123,7 @@ module MLF.Tests.CallStackEvidence where {
          _ -> False
        });
     checkStructural "ordinary local accessor spelling is not intrinsic"
-      (case Fresh.runFresh [] (Classes.lowerExpr Map.empty Data.emptyDataEnv Map.empty
+      (case Fresh.runFresh [] (Classes.lowerExpr (Dependency.NamedScopes Map.empty) Data.emptyDataEnv Map.empty
               (Map.insert compareString "mlfCallStack" ((,) "mlfCallStack" []) Map.empty)
               [] (SVar "mlfCallStack")) of {
          Right ((,) (SVar name) []) -> eqString name "mlfCallStack";

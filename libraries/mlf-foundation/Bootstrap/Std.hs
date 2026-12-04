@@ -6,14 +6,57 @@ module Bootstrap.Std where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.IndexVec as V;
-  eqTermRef a b = case (,) a b of {
-    (,) (LexicalRef x) (LexicalRef y) -> eqString x y;
-    (,) (DeclRef i _) (DeclRef j _) -> V.toInt i == V.toInt j;
+  closedSourceMonotype :: SType -> Bool;
+  closedSourceMonotype = sourceMonotypeWith (\_ -> False);
+  sourceMonotypeWith :: (String -> Bool) -> SType -> Bool;
+  sourceMonotypeWith variable ty = case ty of {
+    STVar name -> variable name;
+    SArrow a b -> sourceMonotypeWith variable a && sourceMonotypeWith variable b;
+    SCon _ args -> all (sourceMonotypeWith variable) args;
+    STypeApp a b -> sourceMonotypeWith variable a && sourceMonotypeWith variable b;
     _ -> False
   };
-  namedCandidates xs = map (\((,) role ref) -> (,) role (termRefName ref)) xs;
-  termRefName ref = case ref of { LexicalRef n -> n; DeclRef _ n -> n };
-  referenceExpr ref = case ref of { LexicalRef n -> SVar n; DeclRef i n -> SGlobal i n };
+  localParameterAnnotation :: Maybe SAnnotation -> Bool;
+  localParameterAnnotation annotation = case annotation of {
+    Nothing -> True; Just (SAnnotation [] ty) -> closedSourceMonotype ty; _ -> False
+  };
+  -- The declaration owns outer type names. Nested quantifiers extend that scope.
+  localLambdaAnnotationIn :: (String -> Bool) -> Maybe SAnnotation -> Bool;
+  localLambdaAnnotationIn variable annotation = let {
+    closed names t = case t of {
+      STVar n -> elem eqString n names || variable n;
+      SForall _ n lower body -> closed names lower && closed ((:) n names) body;
+      SArrow a b -> closed names a && closed names b;
+      SCon _ args -> all (closed names) args;
+      STypeApp a b -> closed names a && closed names b;
+      SQualified predicates body -> all (\(SPredicate _ args) -> all (closed names) args) predicates && closed names body;
+      _ -> True
+    }
+  } in case annotation of {
+    Nothing -> True;
+    Just (SAnnotation names ty) -> closed names ty
+  };
+  leadingSignatureVariables :: SType -> [] String;
+  leadingSignatureVariables ty =
+    case ty of {
+      SForall Flexible n SBottom body -> (:) n (leadingSignatureVariables body);
+      SForall Flexible n (SBottomKind _) body -> (:) n (leadingSignatureVariables body);
+      _ -> []
+    };
+  compareTermRef a b = case (,) a b of {
+    (,) (LexicalRef x) (LexicalRef y) -> compareString x y;
+    (,) (LexicalRef _) _ -> 0 - 1;
+    (,) _ (LexicalRef _) -> 1;
+    (,) (LocalRef (Binder i _)) (LocalRef (Binder j _)) -> compareInt (V.toInt i) (V.toInt j);
+    (,) (LocalRef _) _ -> 0 - 1;
+    (,) _ (LocalRef _) -> 1;
+    (,) (DeclRef i _) (DeclRef j _) -> compareInt (V.toInt i) (V.toInt j)
+  };
+  eqTermRef a b = compareTermRef a b == 0;
+  projectedRefName ref = case ref of { LexicalRef n -> n; LocalRef b -> "$MLF.Primitive.free-local:" ++ binderSpelling b; DeclRef _ n -> n };
+  namedCandidates xs = map (\((,) role ref) -> (,) role (projectedRefName ref)) xs;
+  termRefName ref = case ref of { LexicalRef n -> n; LocalRef b -> binderSpelling b; DeclRef _ n -> n };
+  referenceExpr ref = case ref of { LexicalRef n -> SVar n; LocalRef b -> SLocalUse b; DeclRef i n -> SGlobal i n };
   dictionaryAbstraction :: [] String -> SExpr -> SExpr;
   dictionaryAbstraction names body = foldr (\name rest -> SLam name Nothing rest) body names;
   dictionaryApplication :: TermRef -> [] String -> SExpr;
@@ -656,33 +699,310 @@ module Bootstrap.Std where {
     } in
     doubleFromBits
       (xorInt bits (-9223372036854775808));
-  -- Project compiler-owned evidence regions into the legacy source vocabulary.
-  -- A nested region replaces the outer list, including at copied definitions.
-  expandWantedScopes :: [] String -> SExpr -> SExpr;
-  expandWantedScopes givens expression = let {
-    visit = expandWantedScopes givens;
-    definition ((,,) name mode body) = (,,) name mode (visit body);
-    statement item = case item of {
-      SDoBind pat e -> SDoBind pat (visit e); SDoThen e -> SDoThen (visit e);
-      SDoLet n ann e -> SDoLet n ann (visit e);
-      SDoLetRec defs -> SDoLetRec (map definition defs)
+  -- These tests are shared by class planning, query identity and named projection.
+  stackIntrinsic :: String;
+  stackIntrinsic = "$MLF.Stack.callStack";
+  stackPredicateName :: String;
+  stackPredicateName = "MLFHasCallStack";
+  isStackType :: SType -> Bool;
+  isStackType ty = case ty of {
+    SQualified predicates body -> any (\(SPredicate name _) -> eqString name stackPredicateName) predicates || isStackType body;
+    SForall _ _ bound body -> isStackType bound || isStackType body;
+    SArrow a b -> isStackType a || isStackType b;
+    STypeApp a b -> isStackType a || isStackType b;
+    SCon _ args -> any isStackType args;
+    _ -> False
+  };
+  isLexicalStackRef :: TermRef -> Bool;
+  isLexicalStackRef ref = case ref of {
+    LexicalRef n -> eqString n stackIntrinsic;
+    _ -> False
+  };
+  evidencePattern :: (SType -> Bool) -> SPattern -> Bool;
+  evidencePattern matches pat = case pat of {
+    SOverloadedStringPattern _ eq conv -> eqString eq stackIntrinsic || eqString conv stackIntrinsic;
+    SIndexedStringPattern _ eq conv -> isLexicalStackRef eq || isLexicalStackRef conv;
+    SAnnotatedPattern _ (SAnnotation _ ty) -> matches ty;
+    SLocalAnnotatedPattern _ (SAnnotation _ ty) -> matches ty;
+    SAsPattern _ inner -> evidencePattern matches inner;
+    SLocalAsPattern _ inner -> evidencePattern matches inner;
+    SLazyPattern inner -> evidencePattern matches inner;
+    SNestedPattern _ fields -> any (evidencePattern matches) fields;
+    _ -> False
+  };
+  evidenceAnnotation :: (SType -> Bool) -> Maybe SAnnotation -> Bool;
+  evidenceAnnotation matches ann = case ann of { Nothing -> False; Just (SAnnotation _ ty) -> matches ty };
+  evidenceRecursive :: (SType -> Bool) -> RecursiveMode -> SExpr -> Bool;
+  evidenceRecursive matches mode rhs = (case mode of {
+    InferRecursive -> False; CheckRecursive (SAnnotation _ ty) -> matches ty
+  }) || evidenceExpression matches rhs;
+  evidenceStatement :: (SType -> Bool) -> SStatement -> Bool;
+  evidenceStatement matches statement = case statement of {
+    SDoThen e -> evidenceExpression matches e;
+    SDoBind pat e -> evidencePattern matches pat || evidenceExpression matches e;
+    SDoLet _ ann e -> evidenceAnnotation matches ann || evidenceExpression matches e;
+    SDoLetRec defs -> any (\((,,) _ mode e) -> evidenceRecursive matches mode e) defs
+  };
+  evidenceExpression :: (SType -> Bool) -> SExpr -> Bool;
+  evidenceExpression matches expression = let { visit = evidenceExpression matches } in case expression of {
+    SVar name -> eqString name stackIntrinsic;
+    SDeclScope _ body -> visit body;
+    SSourceDefinition body -> visit body;
+    SCallSite _ _ body -> visit body;
+    SBindDictionaries _ body -> visit body;
+    SGivenScope _ body -> visit body;
+    SLam _ ann body -> evidenceAnnotation matches ann || visit body;
+    SLocalLambda _ ann body -> evidenceAnnotation matches ann || visit body;
+    SApp a b -> visit a || visit b;
+    SLet _ a b -> visit a || visit b;
+    SLocalLet _ a b -> visit a || visit b;
+    SAnn body (SAnnotation _ ty) -> matches ty || visit body;
+    SSignature body (SAnnotation _ ty) -> matches ty || visit body;
+    SCase body arms -> visit body || any (\(SAlternative p e) -> evidencePattern matches p || visit e) arms;
+    SLocalRec defs body -> visit body || any (\((,,) _ mode e) -> evidenceRecursive matches mode e) defs;
+    SLetRec defs body -> visit body || any (\((,,) _ mode e) -> evidenceRecursive matches mode e) defs;
+    SChecked ty body -> matches ty || visit body;
+    SDo stmts body -> any (evidenceStatement matches) stmts || visit body;
+    SSharedBind p action body method failure -> evidencePattern matches p || any visit [action, body, method, failure];
+    SEquations rows -> any (\((,) ps rhs) -> any (evidencePattern matches) ps || visit rhs) rows;
+    _ -> False
+  };
+  fallbackSpan :: SourceSpan;
+  fallbackSpan = SourceSpan "" "" "<generated>" 0 0 0 0;
+  projectedReference :: Bool -> String -> String -> SExpr -> SExpr;
+  projectedReference observable original name ref =
+    if not (eqString original name) && observable then SCallSite original fallbackSpan ref else ref;
+  -- Schema 8 names both string-pattern methods. Bind a fresh alias at the
+  -- match site when hygiene changes an implicit call's observable spelling.
+  -- Its RHS supplies that call site; the original pattern matrix still owns
+  -- failure, laziness, argument order and the binding scopes of every row.
+  patternHooks :: SPattern -> [] TermRef;
+  patternHooks pat = case pat of {
+    SIndexedStringPattern _ e c -> [e,c];
+    SOverloadedStringPattern _ e c -> [LexicalRef e,LexicalRef c];
+    SAsPattern _ p -> patternHooks p;
+    SLocalAsPattern _ p -> patternHooks p;
+    SLazyPattern p -> patternHooks p;
+    SNestedPattern _ ps -> concatMap patternHooks ps;
+    _ -> []
+  };
+  sameHook :: TermRef -> TermRef -> Bool;
+  sameHook a b = eqTermRef a b && eqString (termRefName a) (termRefName b);
+  freshHookName :: [] String -> Int -> String;
+  freshHookName used n = let { name = "$MLF.Pattern.hook" ++ showInt n } in
+    if elem eqString name used then freshHookName used (n + 1) else name;
+  hookAliases :: (TermRef -> TermRef) -> [] String -> [] SPattern -> [] ((,) TermRef String);
+  hookAliases project reserved patterns = foldl (\aliases ref ->
+    if eqString (termRefName ref) (termRefName (project ref)) || isJust (lookup sameHook ref aliases) then aliases
+    else (:) ((,) ref (freshHookName (append (map snd aliases) reserved) (length aliases))) aliases)
+    [] (concatMap patternHooks patterns);
+  namedStringPattern :: SourceString -> TermRef -> TermRef -> SPattern;
+  namedStringPattern text equality conversion =
+    SOverloadedStringPattern text (termRefName equality) (termRefName conversion);
+  aliasPattern :: [] ((,) TermRef String) -> SPattern -> SPattern;
+  aliasPattern aliases pat = let {
+    hook ref = case lookup sameHook ref aliases of { Just n -> LexicalRef n; Nothing -> ref };
+    nested = aliasPattern aliases
+  } in case pat of {
+    SIndexedStringPattern text e c -> SIndexedStringPattern text (hook e) (hook c);
+    SOverloadedStringPattern text e c -> namedStringPattern text (hook (LexicalRef e)) (hook (LexicalRef c));
+    SAsPattern n p -> SAsPattern n (nested p);
+    SLocalAsPattern b p -> SLocalAsPattern b (nested p);
+    SLazyPattern p -> SLazyPattern (nested p);
+    SNestedPattern n ps -> SNestedPattern n (map nested ps);
+    _ -> pat
+  };
+  hookValue :: TermRef -> SExpr;
+  hookValue ref = SCallSite (termRefName ref) fallbackSpan (referenceExpr ref);
+  bindHookSites :: [] ((,) TermRef String) -> SExpr -> SExpr;
+  bindHookSites aliases body = foldr (\((,) ref name) -> SLet name (hookValue ref)) body aliases;
+  matchHookSites :: Bool -> [] String -> (TermRef -> TermRef) -> SExpr -> SExpr;
+  matchHookSites observable reserved project term = if observable then let {
+    protect ps rebuild = case hookAliases project reserved ps of {
+      [] -> term; aliases -> bindHookSites aliases (rebuild (aliasPattern aliases))
     }
-  } in case expression of {
-    SGivenScope names body -> expandWantedScopes names body;
-    SWantedScope dictionary env -> SWantedRefs dictionary (wantedScopeRefs givens env);
-    SDeclScope ids body -> SDeclScope ids (visit body);
-    SLam n ann body -> SLam n ann (visit body);
-    SBindDictionaries names body -> SBindDictionaries names (visit body);
-    SApp f a -> SApp (visit f) (visit a); SLet n a b -> SLet n (visit a) (visit b);
-    SAnn e ann -> SAnn (visit e) ann; SSignature e ann -> SSignature (visit e) ann;
-    SCase e alternatives -> SCase (visit e)
-      (map (\(SAlternative p rhs) -> SAlternative p (visit rhs)) alternatives);
-    SDo statements e -> SDo (map statement statements) (visit e);
-    SEquations rows -> SEquations (map (\((,) ps e) -> (,) ps (visit e)) rows);
-    SLetRec definitions e -> SLetRec (map definition definitions) (visit e);
-    SChecked ty e -> SChecked ty (visit e); SSourceDefinition e -> SSourceDefinition (visit e);
-    SCallSite n span e -> SCallSite n span (visit e);
-    SSharedBind p e k bind fail -> SSharedBind p (visit e) (visit k) (visit bind) (visit fail);
-    _ -> expression
+  } in case term of {
+    SCase subject arms -> protect (map (\(SAlternative p _) -> p) arms)
+      (\rename -> SCase subject (map (\(SAlternative p b) -> SAlternative (rename p) b) arms));
+    SEquations rows -> protect (concatMap fst rows)
+      (\rename -> SEquations (map (\((,) ps b) -> (,) (map rename ps) b) rows));
+    SSharedBind p action body bind fail -> protect [p] (\rename -> SSharedBind (rename p) action body bind fail);
+    _ -> term
+  } else term;
+  doHookSites :: Bool -> [] String -> (TermRef -> TermRef) -> [] SStatement -> [] SStatement;
+  doHookSites observable reserved project stmts = if observable then case stmts of {
+    (:) (SDoBind p action) more -> case hookAliases project reserved [p] of {
+      [] -> stmts;
+      aliases -> foldr (\((,) ref n) rest -> (:) (SDoLet n Nothing (hookValue ref)) rest)
+        ((:) (SDoBind (aliasPattern aliases p) action) more) aliases
+    };
+    _ -> stmts
+  } else stmts;
+  -- Project compiler-owned evidence regions and declaration scopes into the legacy
+  -- source vocabulary. A nested evidence region replaces the outer list, while
+  -- erasing SDeclScope alpha-renames colliding declaration slots (including
+  -- distinct slots sharing a display name in one recursive group) without
+  -- capturing lexical references, lexical binders, or implicit SDo operators.
+  -- Helpers are top-level with explicit signatures so MLF checks them independently.
+  scopeRefNames :: TermRef -> [] String -> [] String;
+  scopeRefNames ref rest = case ref of {
+    LocalRef binder -> (:) (binderSpelling binder) rest;
+    LexicalRef name -> (:) name rest;
+    DeclRef _ name -> (:) name rest
+  };
+  scopePatternNames :: SPattern -> [] String -> [] String;
+  scopePatternNames pattern rest = case pattern of {
+    SAsPattern n inner -> (:) n (scopePatternNames inner rest);
+    SDefaultPattern n -> case n of { Nothing -> rest; Just x -> (:) x rest };
+    SConstructorPattern tag names -> (:) tag (foldr (\entry acc -> case entry of { Nothing -> acc; Just x -> (:) x acc }) rest names);
+    SLocalConstructorPattern tag fields -> (:) tag (foldr (\entry acc -> case entry of { Nothing -> acc; Just b -> (:) (binderSpelling b) acc }) rest fields);
+    SLocalVariablePattern binder -> (:) (binderSpelling binder) rest;
+    SAnnotatedPattern n _ -> (:) n rest;
+    SLocalAnnotatedPattern binder _ -> (:) (binderSpelling binder) rest;
+    SOverloadedStringPattern _ eq conv -> (:) eq ((:) conv rest);
+    SIndexedStringPattern _ eq conv -> scopeRefNames eq (scopeRefNames conv rest);
+    SLocalAsPattern binder inner -> (:) (binderSpelling binder) (scopePatternNames inner rest);
+    SLazyPattern inner -> scopePatternNames inner rest;
+    SNestedPattern tag fields -> (:) tag (foldr scopePatternNames rest fields);
+    _ -> rest
+  };
+  scopeStatementNames :: SStatement -> [] String -> [] String;
+  scopeStatementNames item rest = case item of {
+    SDoBind pat e -> scopePatternNames pat (scopeExprNames e rest);
+    SDoThen e -> scopeExprNames e rest;
+    SDoLet n _ e -> (:) n (scopeExprNames e rest);
+    SDoLetRec defs -> foldr (\((,,) n _ e) acc -> (:) n (scopeExprNames e acc)) rest defs
+  };
+  scopeExprNames :: SExpr -> [] String -> [] String;
+  scopeExprNames term rest = case term of {
+    SVar n -> (:) n rest;
+    SConstructor n -> (:) n rest;
+    SGlobal _ n -> (:) n rest;
+    SLocalUse binder -> (:) (binderSpelling binder) rest;
+    SLam n _ body -> (:) n (scopeExprNames body rest);
+    SLet n a b -> (:) n (scopeExprNames a (scopeExprNames b rest));
+    SLetRec defs body -> foldr (\((,,) n _ e) acc -> (:) n (scopeExprNames e acc)) (scopeExprNames body rest) defs;
+    SBindDictionaries names body -> append names (scopeExprNames body rest);
+    SApplyDictionaries ref names -> scopeRefNames ref (append names rest);
+    SGivenScope names body -> append names (scopeExprNames body rest);
+    SWantedRefs d refs -> (:) d (foldr (\((,) _ ref) -> scopeRefNames ref) rest refs);
+    SWantedScope d (CandidateEnvironment _ refs) -> (:) d (foldr (\((,) _ ref) -> scopeRefNames ref) rest refs);
+    SWanted d candidates -> (:) d (foldr (\((,) _ n) acc -> (:) n acc) rest candidates);
+    SLocalLambda binder _ body -> (:) (binderSpelling binder) (scopeExprNames body rest);
+    SLocalLet binder a b -> (:) (binderSpelling binder) (scopeExprNames a (scopeExprNames b rest));
+    SLocalRec defs body -> foldr (\((,,) binder _ e) acc -> (:) (binderSpelling binder) (scopeExprNames e acc)) (scopeExprNames body rest) defs;
+    SCase e alts -> scopeExprNames e (foldr (\(SAlternative p rhs) acc -> scopePatternNames p (scopeExprNames rhs acc)) rest alts);
+    SDo stmts e -> if null stmts then scopeExprNames e rest
+      else (:) "$MLF.Primitive.>>" ((:) "$MLF.Primitive.>>=" ((:) "$MLF.Primitive.fail"
+        (foldr scopeStatementNames (scopeExprNames e rest) stmts)));
+    SEquations rows -> foldr (\((,) ps rhs) acc -> foldr scopePatternNames (scopeExprNames rhs acc) ps) rest rows;
+    SSharedBind p e k bind fail -> scopePatternNames p (scopeExprNames e (scopeExprNames k (scopeExprNames bind (scopeExprNames fail rest))));
+    SApp f a -> scopeExprNames f (scopeExprNames a rest);
+    SAnn e _ -> scopeExprNames e rest;
+    SSignature e _ -> scopeExprNames e rest;
+    SChecked _ e -> scopeExprNames e rest;
+    SDeclScope _ e -> scopeExprNames e rest;
+    SSourceDefinition e -> scopeExprNames e rest;
+    SCallSite _ _ e -> scopeExprNames e rest;
+    _ -> rest
+  };
+  hasDeclRef :: TermRef -> Bool;
+  hasDeclRef ref = case ref of { DeclRef _ _ -> True; _ -> False };
+  validModuleEvidence :: CandidateEnvironment -> Bool;
+  validModuleEvidence (CandidateEnvironment _ refs) = all (\((,) _ ref) -> hasDeclRef ref) refs;
+  matchesGivenNamesPrefix :: [] String -> [] String -> [] String -> Bool;
+  matchesGivenNamesPrefix seen remaining candidates = case remaining of {
+    [] -> True;
+    (:) expected more -> case candidates of {
+      [] -> False;
+      (:) name rest ->
+        if eqString name expected then matchesGivenNamesPrefix ((:) expected seen) more rest
+        else if elem eqString name seen then matchesGivenNamesPrefix seen remaining rest
+        else False
+    }
+  };
+  matchesNamedGivenPrefix :: [] String -> [] String -> [] ((,) EvidenceRole String) -> Bool;
+  matchesNamedGivenPrefix seen remaining candidates = case remaining of {
+    [] -> True;
+    (:) expected more -> case candidates of {
+      [] -> False;
+      (:) ((,) role name) rest -> case role of {
+        GivenEvidence ->
+          if eqString name expected then matchesNamedGivenPrefix ((:) expected seen) more rest
+          else if elem eqString name seen then matchesNamedGivenPrefix seen remaining rest
+          else False;
+        _ -> False
+      }
+    }
+  };
+  matchesRefGivenPrefix :: [] String -> [] String -> [] ((,) EvidenceRole TermRef) -> Bool;
+  matchesRefGivenPrefix seen remaining candidates = case remaining of {
+    [] -> True;
+    (:) expected more -> case candidates of {
+      [] -> False;
+      (:) ((,) role ref) rest -> case role of {
+        GivenEvidence -> case ref of {
+          LexicalRef name ->
+            if eqString name expected then matchesRefGivenPrefix ((:) expected seen) more rest
+            else if elem eqString name seen then matchesRefGivenPrefix seen remaining rest
+            else False;
+          _ -> False
+        };
+        _ -> False
+      }
+    }
+  };
+  data GivenPrefix = GivenMatched | GivenClean | GivenBlocked;
+  -- Only an unconditional leading wanted site whose prefix validates every
+  -- entry given in exact left-to-right order before any earlier failing term
+  -- can replace a SGivenScope frame while preserving first-error order.
+  leadingGivenPrefix :: [] String -> SExpr -> GivenPrefix;
+  leadingGivenPrefix ordered term = let {
+    seqPrefix first second = case leadingGivenPrefix ordered first of {
+      GivenMatched -> GivenMatched;
+      GivenClean -> leadingGivenPrefix ordered second;
+      GivenBlocked -> GivenBlocked
+    }
+  } in case term of {
+    SIntLit _ -> GivenClean;
+    SDoubleLit _ -> GivenClean;
+    SBoolLit _ -> GivenClean;
+    SStringLit _ -> GivenClean;
+    SPrimitive _ -> GivenClean;
+    SGivenScope innerNames (SWantedScope _ _) ->
+      if matchesGivenNamesPrefix [] ordered innerNames then GivenMatched
+      else GivenBlocked;
+    SWanted _ candidates ->
+      if matchesNamedGivenPrefix [] ordered candidates then GivenMatched
+      else GivenBlocked;
+    SWantedRefs _ refs ->
+      if matchesRefGivenPrefix [] ordered refs then GivenMatched
+      else GivenBlocked;
+    SApp f a -> seqPrefix f a;
+    SLet _ a _ -> case leadingGivenPrefix ordered a of {
+      GivenMatched -> GivenMatched;
+      _ -> GivenBlocked
+    };
+    SLocalLet _ a _ -> case leadingGivenPrefix ordered a of {
+      GivenMatched -> GivenMatched;
+      _ -> GivenBlocked
+    };
+    SCase e _ -> case leadingGivenPrefix ordered e of {
+      GivenMatched -> GivenMatched;
+      _ -> GivenBlocked
+    };
+    SSharedBind _ e _ bind _ -> seqPrefix bind e;
+    SSourceDefinition e -> leadingGivenPrefix ordered e;
+    SCallSite _ _ e -> leadingGivenPrefix ordered e;
+    SLam _ Nothing b -> case leadingGivenPrefix ordered b of {
+      GivenClean -> GivenClean;
+      _ -> GivenBlocked
+    };
+    _ -> GivenBlocked
+  };
+  leadingGivenObserved :: [] String -> SExpr -> Bool;
+  leadingGivenObserved ordered term = case leadingGivenPrefix ordered term of {
+    GivenMatched -> True;
+    _ -> False
   }
 }

@@ -1,0 +1,56 @@
+module Figure12Oracle where
+import Bootstrap.Types
+import Bootstrap.Parser (parseExpr)
+import qualified Bootstrap.Std as S
+import qualified Package.OS as O
+import qualified Tests.Basic as Test
+import qualified Tests.Figure12 as Figure
+import qualified Tests.Set as Set
+
+names expression = Set.toAscList (Figure.freeNames expression)
+
+parsed source expected = do
+ expression <- Test.right (parseExpr "<Figure12 signature oracle>" source)
+ Test.assert (S.eqList eqString (names expression) (O.words expected)) source
+
+-- Each field fails differently from the oracle's constructor-level refusal.
+-- An accidental read of a display hint or nested body must fail the test.
+probe name =
+ let {
+  binder = panic "forced indexed binder";
+  body = panic "forced indexed body";
+  alternative p = SCase (SVar "subject") [SAlternative p (SVar "free")]
+ } in
+ case name of
+  "SLocalUse" -> SLocalUse binder
+  "SLocalLambda" -> SLocalLambda binder (panic "forced annotation") body
+  "SLocalLet" -> SLocalLet binder body body
+  "SLocalRec" -> SLocalRec (panic "forced recursive members") body
+  "SLocalConstructorPattern" -> alternative (SLocalConstructorPattern (panic "forced constructor") (panic "forced fields"))
+  "SLocalVariablePattern" -> alternative (SLocalVariablePattern binder)
+  "SLocalAsPattern" -> alternative (SLocalAsPattern binder (panic "forced pattern"))
+  "SLocalAnnotatedPattern" -> alternative (SLocalAnnotatedPattern binder (panic "forced annotation"))
+  _ -> panic "unknown Figure12 oracle probe"
+
+reject directory self name = do
+ let output = directory ++ "/" ++ name ++ ".stdout"
+ let errors = directory ++ "/" ++ name ++ ".stderr"
+ code <- O.exec "" [self, "--probe", name] "" output errors 60
+ actual <- readFile errors
+ printed <- readFile output
+ Test.assert (code == 1 && eqString printed "" &&
+  eqString actual ("Runtime: Figure12 signature oracle received " ++ name ++ "\n")) (name ++ ": " ++ actual)
+
+main : IO ()
+main = do
+ args <- O.allArguments
+ case args of
+  ["--probe", name] -> printInt (S.length (names (probe name)))
+  [directory] -> do
+   parsed "\\x -> let y = x in pair y outer" "outer pair"
+   parsed "case subject of { whole@(Pair x y) -> apply whole x }" "apply subject"
+   parsed "case subject of { ~(Pair x y) -> apply x external }" "apply external subject"
+   O.mkdir directory
+   self <- getExecutablePath
+   S.mapM_ (reject directory self) (O.words "SLocalUse SLocalLambda SLocalLet SLocalRec SLocalConstructorPattern SLocalVariablePattern SLocalAsPattern SLocalAnnotatedPattern")
+  _ -> Test.fail "expected a Figure12 oracle results directory"

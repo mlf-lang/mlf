@@ -15,6 +15,8 @@ import qualified Bootstrap.CrateQuery as Q
 import qualified MLF.Primitive as P
 import qualified MLF.Host.Base as B
 
+fixtureBinder slot = T.Binder (V.fromInt slot)
+
 -- Compare the resolver-owned executable path against the unchanged named
 -- compatibility path, including all prepared fields and checked slot reads.
 
@@ -65,20 +67,20 @@ norm (T.Left e)=Left (B.unpack e)
 norm (T.Right x)=Right x
 app2 p x y=R.App (R.App (R.Prim p) x) y
 span0=T.SourceSpan "package" "Module" "source.hs" 2 3 4 5
-leafs=[R.IntLit 7,R.BoolLit True,R.StringLit "α😀",R.DoubleLit (-0.0),R.Local "x",
+leafs=[R.IntLit 7,R.BoolLit True,R.StringLit "α😀",R.DoubleLit (-0.0),R.Local (fixtureBinder 0 "x"),
  R.Global prev,R.Global owner,R.Prim T.PAddInt,R.CallStack]
 bodies=leafs ++
- [R.Lam "x" T.Nothing (app2 T.PAddInt (R.Local "x") (R.IntLit 1)),
-  R.Lam "f" T.Nothing (R.App (R.Global prev) (R.Local "f")),
-  R.Lam "x" (T.Just (ann int)) (R.Local "x"),
-  R.Let "x" (R.IntLit 3) (R.Local "x"),
-  R.Let "f" (R.IntLit 3) (R.Global prev),
-  R.Signature (R.Lam "x" T.Nothing (R.Local "x")) (ann fn),
+ [R.Lam (fixtureBinder 0 "x") T.Nothing (app2 T.PAddInt (R.Local (fixtureBinder 0 "x")) (R.IntLit 1)),
+  R.Lam (fixtureBinder 0 "f") T.Nothing (R.App (R.Global prev) (R.Local (fixtureBinder 0 "f"))),
+  R.Lam (fixtureBinder 0 "x") (T.Just (ann int)) (R.Local (fixtureBinder 0 "x")),
+  R.Let (fixtureBinder 0 "x") (R.IntLit 3) (R.Local (fixtureBinder 0 "x")),
+  R.Let (fixtureBinder 0 "f") (R.IntLit 3) (R.Global prev),
+  R.Signature (R.Lam (fixtureBinder 0 "x") T.Nothing (R.Local (fixtureBinder 0 "x"))) (ann fn),
   R.Ann (R.IntLit 3) (ann int),
   R.Case (R.BoolLit True) [(R.BoolPattern True,R.IntLit 1),(R.DefaultPattern T.Nothing,R.IntLit 2)],
-  R.CallSite "f" span0 (R.Lam "x" T.Nothing (R.App (R.Global prev) (R.Local "x"))),
-  R.SourceDefinition (R.Lam "x" T.Nothing (R.Local "x")),
-  R.LetRec [("g",T.CheckRecursive (ann fn),R.Lam "x" T.Nothing (R.App (R.Local "g") (R.Local "x")))] (R.Local "g")]
+  R.CallSite "f" span0 (R.Lam (fixtureBinder 0 "x") T.Nothing (R.App (R.Global prev) (R.Local (fixtureBinder 0 "x")))),
+  R.SourceDefinition (R.Lam (fixtureBinder 0 "x") T.Nothing (R.Local (fixtureBinder 0 "x"))),
+  R.LetRec [(fixtureBinder 1 "g",T.CheckRecursive (ann fn),R.Lam (fixtureBinder 0 "x") T.Nothing (R.App (R.Local (fixtureBinder 1 "g")) (R.Local (fixtureBinder 0 "x"))))] (R.Local (fixtureBinder 1 "g"))]
 annotations=[T.Nothing,T.Just (ann int),T.Just (ann bool),T.Just (ann fn),
  T.Just (ann (T.SForall T.Flexible "a" T.SBottom (T.SArrow a a))),
  T.Just (ann (T.SCon "Unknown" [])),
@@ -106,8 +108,8 @@ reservationControls = do
 main=do
  reservationControls
  let cases=[(a,b)|a<-annotations,b<-bodies]
-     plainBody=R.Lam "x" T.Nothing (app2 T.PAddInt (R.Local "x") (R.IntLit 1))
-     importedBody=R.Lam "x" T.Nothing (R.App (R.Global prev) (R.Local "x"))
+     plainBody=R.Lam (fixtureBinder 0 "x") T.Nothing (app2 T.PAddInt (R.Local (fixtureBinder 0 "x")) (R.IntLit 1))
+     importedBody=R.Lam (fixtureBinder 0 "x") T.Nothing (R.App (R.Global prev) (R.Local (fixtureBinder 0 "x")))
      succeeds result=case norm result of Right [_]->True; _->False
  need "plain signed preparation succeeds" (succeeds (new (T.Just (ann fn)) plainBody))
  need "signed import preparation succeeds" (succeeds (new (T.Just (ann fn)) importedBody))

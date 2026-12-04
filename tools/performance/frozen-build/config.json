@@ -1,0 +1,29 @@
+{
+  "schema": "frozen-build-config-v1",
+  "frozen_source": {
+    "commit": "12661950e73943b1272188d3e59683650ea42fb6",
+    "entry": "MLF.Entry.Emlf",
+    "module_count": 108,
+    "source_bytes": 6670027,
+    "crate_count": 10,
+    "workload_tree_sha256": "09503fa3315a614778141b74780af3dbc42d4f848ec5c69ae1d644edfe1cf60c"
+  },
+  "environment": {
+    "runner": "ubuntu-24.04",
+    "ghc_version": "9.14.1",
+    "jobs": 1,
+    "endpoint": "crate-plan-v1"
+  },
+  "gate": {
+    "max_rts_allocated_regression_pct": 2.0,
+    "max_peak_rss_regression_pct": 8.0,
+    "max_wall_regression_pct": 20.0,
+    "ratio_hard_gate": false,
+    "require_zero_reused_groups": true,
+    "require_zero_reused_ghc_modules": true,
+    "wall_limit_seconds_per_leg": 900,
+    "process_tree_rss_limit_mib": 5120,
+    "address_space_limit_mib": 6144,
+    "disk_free_floor_mib": 3072
+  }
+}

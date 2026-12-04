@@ -1843,7 +1843,7 @@ module MLF.Tests.SharedFrontend where {
       ordinary route = case route of { Inference.IndexedOrdinary -> True; _ -> False };
       run label strict route rhs answer = groundLocalLetCase label sig strict route rhs int
         (\term -> groundLocalInt label term answer);
-      candidate ref = SWantedScope "CaseDictionary" (CandidateEnvironment 0 [(,) GivenEvidence ref]);
+      candidate ref = SWantedScope "CaseDictionary" (CandidateEnvironment (ModuleScope (Index.fromInt 0)) [(,) GivenEvidence ref]);
       lexicalWanted = candidate (LexicalRef "id");
       ownedWanted = candidate (DeclRef a "other hint") };
     run "signed lexical one-use specialization" False selected (local (app lexical 7)) 7;
@@ -1937,7 +1937,7 @@ module MLF.Tests.SharedFrontend where {
     variable = STVar "a";
     annotation = SAnnotation [] (SForall Flexible "a" SBottom
       (SArrow (SCon "CaseDictionary" [variable]) (SArrow variable variable)));
-    wanted = SWantedScope "CaseDictionary" (CandidateEnvironment 0 []);
+    wanted = SWantedScope "CaseDictionary" (CandidateEnvironment (ModuleScope (Index.fromInt 0)) []);
     rhs = SLam "dictionary" Nothing (SLam "input" Nothing (SGivenScope ["dictionary"]
       (SCase wanted [SAlternative (SConstructorPattern "CaseDictionary" [Just "method"])
         (SApp (SVar "method") (SVar "input"))])));

@@ -84,6 +84,8 @@ import qualified OptimizationLLVM
 import qualified OptimizationMetadata
 import qualified FingerprintPageChecks
 
+fixtureBinder slot = T.Binder (V.fromInt slot)
+
 check label expected actual =
   unless (expected == actual) (error (label ++ ": expected " ++ show expected ++ ", got " ++ show actual))
 
@@ -122,6 +124,34 @@ testGraph entries = do
 allGraphs = [[(k, [v | (j,v) <- zip [0..] names, testBit mask (i*3+j)])
              | (i,k) <- zip [0..] names] | mask <- [0..511 :: Int]]
   where names = ["z","a","id900000000000"]
+
+-- The imported reference becomes a selector edge, and a scope target
+-- overlaps an existing source edge. Check adjacency itself: a missing
+-- or duplicated edge need not change the strongly connected components.
+extendedDeclarationRows = do
+  let names = ["Z","A","T","imported"]
+      symbols ns = D.symbols [(name,False) | name <- ns]
+      slot = V.fromInt
+      bound i refs = D.Bound (slot i) T.Nothing
+        (foldr (R.App . R.Global . slot) (R.Constructor "()") refs)
+      D.SourceEdges _ references source = D.checkedSourceEdges
+        (D.BoundValues (symbols names) [bound 0 [1,2,1,3],bound 1 [],bound 2 [0]])
+      rows final order activeSelector =
+        let table = symbols (final ++ ["K","B"])
+            selector i = T.Just (slot i,[])
+            selectors = [T.Nothing,activeSelector,T.Nothing,selector 5,T.Nothing,T.Nothing]
+            generated = D.GeneratedTable table (map slot [4,5]) M.empty M.empty (V.fromList selectors)
+            scope i = if V.toInt i == 0 then map slot [4,2] else []
+            supports = [(slot 4,map slot [0,1,1]),(slot 5,[])]
+            D.DeclarationGraph _ _ result = D.extendDeclarationGraph source table (map slot order)
+              generated references scope supports
+        in [map V.toInt (D.neighbors result (slot i)) | i <- [0,1,2,4,5]]
+  check "source edges and generated targets interleave once" [[1,5,4,2],[],[0],[1,0],[]]
+    (rows names [1,5,4,2,0] T.Nothing)
+  check "a redirected active selector replaces its old source target" [[5,4,2],[],[0],[1,0],[]]
+    (rows names [1,5,4,2,0] (T.Just (slot 4,[])))
+  check "changed source spellings reorder the reused edges" [[2,5,4,1],[],[0],[1,0],[]]
+    (rows ["Z","T","A","imported"] [2,5,4,1,0] T.Nothing)
 
 package name deps mods = P.Package (H.literal ("/packages/" ++ name ++ "/mlf-package.json"))
   (J.Object [("name",J.str (H.literal name)),("version",J.str "1.0.0"),
@@ -351,7 +381,7 @@ lastFileReadOrderChecks :: IO ()
 lastFileReadOrderChecks = do
   let direct = V.fromInt 20
       candidate = V.fromInt 21
-      shared = T.CandidateEnvironment 17
+      shared = T.CandidateEnvironment (T.ModuleScope (V.fromInt 17))
         [(T.InstanceEvidence,T.LexicalRef "bound"),
          (T.InstanceEvidence,T.LexicalRef "visible"),
          (T.InstanceEvidence,T.DeclRef candidate "candidate")]
@@ -569,7 +599,7 @@ recursiveBatchAdmissionChecks = do
       closed = C.bindTerm emptyScope imported (T.Poly term 0)
       open = C.bindTerm emptyScope imported (T.Poly term 2)
       captured = C.bindTerm emptyScope given (T.Mono term 1)
-      candidates ref = T.CandidateEnvironment 0 [(T.GivenEvidence, ref)]
+      candidates ref = T.CandidateEnvironment (T.ModuleScope (V.fromInt 0)) [(T.GivenEvidence, ref)]
       wanted ref = T.CWantedScope "D" (candidates ref)
       application ref = T.CApplyScopedDictionaries first [("D", candidates ref)]
   check "no inferred declarations form no batches" [] (sizes [])
@@ -992,7 +1022,7 @@ candidateSkeletonChecks = do
     T.Left why -> fail (H.unpack why)
   let slot n = V.fromInt n
       global i = (T.InstanceEvidence,T.DeclRef (slot i) "candidate")
-      base owner is = T.CandidateEnvironment owner (map global is)
+      base owner is = T.CandidateEnvironment (T.ModuleScope (V.fromInt owner)) (map global is)
       hole owner is = T.CWantedScope "Dict" (base owner is)
       request = hole 0 [0]
       start = C.BindingEnv M.empty (M.fromList C.compareRefSlot
@@ -1016,7 +1046,7 @@ candidateSkeletonChecks = do
         T.FPrimitiveStringConversion _ _ _ argument _ _ -> wanted active argument
         T.FApplyVariable _ _ argument _ -> wanted active argument
         _ -> []
-      file = C.SharedEnvironments IntMap.empty
+      file = C.SharedEnvironments T.emptyScopeOwnerTable
       rep = replicate 64 request
       local = T.CLam "d" (T.CGivenScope ["d"] (T.CApp request (T.CGivenScope [] request)))
       shadow = T.CDeclScope [slot 0] (T.CLet "candidate" (T.CInt 8) request)
@@ -1033,6 +1063,12 @@ candidateSkeletonChecks = do
   check "shadowed binding cannot reuse outer rows" True (ids !! 66 /= [1000])
   check "eligible given enters and resets lexically" (1,[]) (length (givens !! 64),givens !! 65)
   -- Generic callers may compose input from two independently numbered snapshots.
+  let owned kind is = T.CWantedScope "Dict" (T.CandidateEnvironment kind (map global is))
+      domainCheck = foldr1 T.CApp [owned (T.ModuleScope (slot 0)) [0],
+        owned (T.InstanceScope (slot 0)) [1],owned T.GlobalScope [1,0],owned (T.ModuleScope (slot 0)) [0]]
+  distinct <- wanted [] <$> run file domainCheck
+  check "module zero, positional instance zero and the global scope resolve independent candidate lists"
+    [[1000],[1001],[1001,1000],[1000]] [names | (_,names,_) <- distinct]
   manual <- wanted [] <$> run C.SeparateEnvironments (T.CApp request (hole 0 [1]))
   check "manual source never conflates equal snapshot-local ordinals"
     [[1000],[1001]] [names | (_,names,_) <- manual]
@@ -1114,16 +1150,20 @@ methodOwnerChecks = do
   source <- right (Parser.parseModule "Owner.emlf" (H.literal (unlines ["module Owner where","class Inspect a where { inspect : a -> Bool }",
     "class Mark a where { mark : a -> Bool }","instance Inspect Bool where { inspect x = x }",
     "instance Mark Bool where { mark x = inspect x }","use : Bool -> Bool","use x = inspect x"])))
-  crate <- right (Crate.prepareCrate (Crate.CrateSpec "owner" "" T.NoImplicitPrelude [] [] "" "") [] [primitive,source])
-  let scopes (T.SWantedScope _ (T.CandidateEnvironment owner _)) = [owner]
+  plan <- right (Crate.prepareFileCrate (\_ _ _ _ plan _ _ -> plan)
+    (Crate.CrateSpec "owner" "" T.NoImplicitPrelude [] [] "" "") [] [primitive,source])
+  protectedPlan <- right (Source.initializeProtection plan M.empty)
+  groups <- mapM (right . Source.prepareGroup protectedPlan M.empty) (Source.planGroups protectedPlan)
+  let scopes (T.SWantedScope _ (T.CandidateEnvironment owner _)) = [T.scopeOwnerKey owner]
       scopes (T.SGivenScope _ b) = scopes b
       scopes (T.SDeclScope _ b) = scopes b
       scopes (T.SLam _ _ b) = scopes b
+      scopes (T.SLocalLambda _ _ b) = scopes b
       scopes (T.SApp a b) = scopes a ++ scopes b
       scopes (T.SChecked _ b) = scopes b
       scopes (T.SCallSite _ _ b) = scopes b
       scopes _ = []
-      uses = [(H.unpack name,i) | (name,_,rhs) <- Inference.loweredValues (Crate.preparedLowered crate), i <- scopes rhs]
+      uses = [(H.unpack name,i) | (name,_,rhs) <- concatMap Source.groupMembers groups, i <- scopes rhs]
   case ([i | (name,i) <- uses,"instance_" `isInfixOf` name],[i | (name,i) <- uses,"use" `isInfixOf` name]) of
     ([method],[value]) -> check "lowered instance method and value carry the same module environment" value method
     _ -> error ("missing dictionary requests in lowered module: " ++ show uses)
@@ -1133,7 +1173,7 @@ methodOwnerChecks = do
 sharedWantedProjectionChecks = do
   let ref i = T.DeclRef (V.fromInt i) (H.literal ("hint:" ++ show i))
       entries = [(T.InstanceEvidence,ref 2),(T.SuperclassEvidence,ref 0),(T.InstanceEvidence,ref 2)]
-      base owner rows = T.CandidateEnvironment owner rows
+      base owner rows = T.CandidateEnvironment (T.ModuleScope (V.fromInt owner)) rows
       hole owner rows = T.SWantedScope "D" (base owner rows)
       want names rows = T.SWantedRefs "D" ([(T.GivenEvidence,T.LexicalRef n) | n <- names] ++ rows)
       terms a b c = T.SLam "g" T.Nothing (T.SApp a (T.SLam "h" T.Nothing (T.SApp b c)))
@@ -1163,10 +1203,13 @@ sharedWantedProjectionChecks = do
       (fail "projected wanted lost allocation-independent content")
   let outer = Classes.SharedEvidence ["g"] (base 7 entries)
       inner = T.SGivenScope [] (T.SApp (hole 7 entries) (T.SVar "outerWanted"))
-      actual = Classes.withGivenScope outer
-        (Classes.closeWantedIn (M.singleton "outerWanted" "D") outer inner)
-      expected = T.SApp (want [] entries) (want ["g"] entries)
+      closed = Classes.closeWantedIn (M.singleton "outerWanted" "D") outer inner
+      actual = Classes.withGivenScope outer closed
+      expectedClosed = T.SApp (want [] entries) (want ["g"] entries)
+      expected = T.SGivenScope ["g"] expectedClosed
   check "substitution under a closed inner region restores the outer wanted's eligibility"
+    (H.unpack (canonical expectedClosed)) (H.unpack (canonical closed))
+  check "outer given scope around a closed inner region preserves entry validation"
     (H.unpack (canonical expected)) (H.unpack (canonical actual))
 
 preparedScopeFingerprintChecks = do
@@ -1442,7 +1485,7 @@ datatypeChecks = do
         ["A","B","Unused","Z"] (select (T.SLam "x" (T.Just a) (T.SCase (T.SVar "x") [alt])) [])
       check "repeated application constructors select each reachable layout once"
         ["A","B"] (select (T.SApp leaf (T.SApp (T.SConstructor "MkB") leaf)) [("p",T.XCon "External" [])])
-      let evidence = T.SWantedScope "Unused" (T.CandidateEnvironment 0 (error "unneeded candidate entries"))
+      let evidence = T.SWantedScope "Unused" (T.CandidateEnvironment (T.ModuleScope (V.fromInt 0)) (error "unneeded candidate entries"))
           inside = T.SGivenScope ["local"] (T.SApp evidence (T.SCase (T.SVar "local") [alt]))
           nested = T.SGivenScope (error "unneeded local evidence names") (T.SGivenScope [] inside)
       check "given scopes retain dictionary types and constructor patterns" ["A","B","Unused","Z"]
@@ -1463,8 +1506,8 @@ evidenceReadChecks = do
       scope = Source.declarationScope table ids [] []
       slots = Source.GroupSlots scope [owner] [] []
       entries = [(T.InstanceEvidence,T.DeclRef a "first"),(T.InstanceEvidence,T.DeclRef b "second")]
-      globals = T.CandidateEnvironment 17 entries
-      other = T.CandidateEnvironment 29 [(T.SuperclassEvidence,T.DeclRef x "x")]
+      globals = T.CandidateEnvironment (T.ModuleScope (V.fromInt 17)) entries
+      other = T.CandidateEnvironment (T.ModuleScope (V.fromInt 29)) [(T.SuperclassEvidence,T.DeclRef x "x")]
       term shared =
         let marker ns body = if shared then T.SGivenScope ns body else body
             want ns env@(T.CandidateEnvironment _ values) = if shared then T.SWantedScope "D" env
@@ -1521,7 +1564,7 @@ evidenceReadChecks = do
   check "unrelated lexical binders cannot contribute another read of the same candidate environment"
     (map label (D.fileValueOccurrences False hole))
     (map label (D.fileLastValueOccurrences False (nested (256 :: Int))))
-  let mixed = T.SWantedScope "D" (T.CandidateEnvironment 17 ((T.GivenEvidence,T.LexicalRef "hidden") : entries))
+  let mixed = T.SWantedScope "D" (T.CandidateEnvironment (T.ModuleScope (V.fromInt 17)) ((T.GivenEvidence,T.LexicalRef "hidden") : entries))
       shadowed = T.SApp mixed (T.SLam "hidden" T.Nothing mixed)
   forM_ [False, True] $ \inventory ->
     check "an earlier free lexical candidate survives a later binder of the same name"
@@ -1573,7 +1616,7 @@ resolverChecks = do
   case resolved of
     R.App (R.Constructor first) (R.App (R.Local variable) (R.Constructor lastName)) ->
       check "constructor lookup preserves a same-spelled local in an application"
-        ["Tree.C","C","Tree.C"] (map H.unpack [first,variable,lastName])
+        ["Tree.C","C","Tree.C"] (map H.unpack [first,T.binderSpelling variable,lastName])
     _ -> error "incorrect constructor or local resolution"
   let project = Modules.resolveApplicationsWith id
         (\a b -> 10:a++b) (\f a b -> 20:f++a++b) (\_ _ b -> 30:b) T.Nothing
@@ -1709,7 +1752,7 @@ resolverChecks = do
       convert = Modules.Entity "MLF.Primitive" "fromString" (Modules.Method "IsString")
       named = Modules.Names (M.fromList Modules.compareEntity [(eq,"eq"),(convert,"convert")])
       terms = Modules.resolveNames named
-      pat = T.SOverloadedStringPattern (T.ScalarString "x") "ignored" "ignored"
+      pat = T.SOverloadedStringPattern (T.ScalarString "x") "$MLF.Primitive.==" "$MLF.Primitive.fromString"
       expr = T.SCase (T.SIntLit 0) [T.SAlternative pat (T.SIntLit 1)]
   resolved <- right (Modules.resolveExpr terms (Modules.interface []) expr)
   patternIds <- mapM (right . Modules.termId terms) [eq,convert]
@@ -1718,6 +1761,10 @@ resolverChecks = do
       check "pattern stores both method IDs on the node" (map V.toInt patternIds) (map V.toInt [i,j])
     _ -> error "lost resolved string pattern"
   check "implicit edges come from the pattern" (map V.toInt patternIds) (map V.toInt (R.references resolved))
+  let badPat = T.SOverloadedStringPattern (T.ScalarString "x") "ignored" "ignored"
+  case Modules.resolveExpr terms (Modules.interface []) (T.SCase (T.SIntLit 0) [T.SAlternative badPat (T.SIntLit 1)]) of
+    T.Left reason -> check "unbound string pattern hook is rejected" True ("not in scope: ignored" `isInfixOf` H.unpack reason)
+    T.Right _ -> error "unbound string pattern hook was silently rebound"
   let slots = D.symbols [("same",False),("same",False),("method",True)]
       [own,external,method] = V.indices (D.symbolNodes slots)
       helper = D.Bound own T.Nothing (R.IntLit 7)
@@ -1732,6 +1779,69 @@ resolverChecks = do
     T.SLet n (T.SSourceDefinition (T.SIntLit 7)) (T.SVar ref) ->
       check "local method dependency copies its source definition" ("same","same") (H.unpack n,H.unpack ref)
     _ -> error "method failed to capture its referenced helper"
+  -- Resolve the roots separately: both lambdas start at slot zero.
+  -- The method uses its own parameter while calling the copied helper.
+  let helperEntity = Modules.Entity "Helper" "fn" Modules.Value
+      bindings = Modules.resolveNames (Modules.Names (M.singleton helperEntity "fn"))
+      helperTable = Modules.bindingSymbols bindings
+      resolveRoot = right . Modules.resolveFileExpr bindings (Modules.interface [helperEntity])
+      slot (T.Binder ident _) = V.toInt ident
+  helperId <- right (Modules.termId bindings helperEntity)
+  helperRoot <- resolveRoot (T.SLam "same" T.Nothing (T.SVar "same"))
+  methodRoot <- resolveRoot (T.SLam "same" T.Nothing (T.SApp (T.SVar "fn") (T.SVar "same")))
+  case (helperRoot,methodRoot) of
+    (R.Lam x _ _,R.Lam y _ _) -> check "roots have independent slot zero" [0,0] [slot x,slot y]
+    _ -> fail "missing original method or helper lambda"
+  let copyScope = Surface.helperScope (D.BoundValues helperTable [D.Bound helperId T.Nothing helperRoot])
+  (closedHelpers,closedMethod) <- right (Surface.closeMethodBindings copyScope methodRoot)
+  case (closedHelpers,closedMethod) of
+    (D.BoundValues _ [D.Bound origin _ (R.SourceDefinition (R.Lam h _ (R.Local hu)))],
+      R.Lam m _ (R.App (R.Global use) (R.Local mu))) -> do
+        check "copied helper and method binders remain disjoint" True (slot h /= slot m)
+        check "uses still refer to their own binder" [slot h,slot m] [slot hu,slot mu]
+        check "copy retains its definition and global reference" [V.toInt helperId,V.toInt helperId]
+          [V.toInt origin,V.toInt use]
+    _ -> fail "helper closure lost binding provenance"
+  -- An unrelated earlier root reaches the independent helper first in the
+  -- crate. Inside this method its other dependency must be visited first.
+  let orderTable = D.symbols [("aOutside",False),("bUsed",False),("cIndependent",False),
+                              ("dLeaf",False),("method",True)]
+      [outside,used,independent,leaf,methodSlot] = V.indices (D.symbolNodes orderTable)
+      binding i = D.Bound i T.Nothing
+      graphInput = D.BoundValues orderTable
+        [binding outside (R.Global independent), binding used (R.Global leaf),
+         binding independent (R.IntLit 1), binding leaf (R.IntLit 2)]
+      spine (T.SDeclScope [i] (T.SLet _ _ body)) = V.toInt i : spine body
+      spine _ = []
+  globalGroups <- right (Surface.sourceBindingGroups (D.checkedSourceEdges graphInput))
+  check "unrelated root changes the full graph's visit order"
+    (map V.toInt [independent,outside,leaf,used]) (map (V.toInt . fst) (concat globalGroups))
+  T.SInstanceDecl _ _ _ _ [(_,methodBody)] <- right (Surface.closeIndexedInstance
+    (Surface.helperScope graphInput) (R.Instance [] [] "C" []
+      [(methodSlot,R.App (R.Global used) (R.Global independent))]))
+  check "copied graph retains the method's local dependency order"
+    (map V.toInt [leaf,used,independent]) (spine methodBody)
+  -- A method validates its own closure. A malformed reference in a sibling
+  -- must still be reported when that sibling becomes reachable.
+  let invalid = R.Global (V.fromInt 99)
+      partial = Surface.helperScope (D.BoundValues orderTable
+        [binding used (R.Global leaf),binding leaf (R.IntLit 2),binding outside invalid])
+      methodUsing slot = Surface.closeIndexedInstance partial
+        (R.Instance [] [] "C" [] [(methodSlot,R.Global slot)])
+  T.SInstanceDecl _ _ _ _ [(_,validBody)] <- right (methodUsing used)
+  check "unreachable malformed sibling stays outside the method"
+    (map V.toInt [leaf,used]) (spine validBody)
+  case methodUsing outside of
+    T.Left reason -> check "reached malformed helper reports its domain error"
+      "declaration slot out of bounds" (H.unpack reason)
+    T.Right _ -> fail "copied a helper with an invalid global reference"
+  projected <- right (Surface.bindIndexedExpr closedHelpers closedMethod)
+  case projected of
+    T.SDeclScope [origin] (T.SLet _ (T.SSourceDefinition _) _) -> do
+      let visibility = D.indexedScopes helperTable [(helperId,"helper instances")]
+          selected = D.scopeForBinder (D.nestedScopes visibility) (T.DeclRef origin "wrong hint") True "method instances"
+      check "copied code selects the definition's candidate scope by identity" "helper instances" selected
+    _ -> fail "indexed method closure lost its original defining slot"
   let visibility = D.indexedScopes slots [(own,"local scope"),(method,"method scope")]
       nested = D.nestedScopes visibility
   check "scope indexed by defining slot" (Just "local scope") (case D.scopeAt visibility own of
@@ -1747,7 +1857,7 @@ resolverChecks = do
   check "one owner across declarations in a defining scope" (V.toInt own) (scopeOwner method)
   check "equal masks in separate defining scopes keep their own owners" (V.toInt external) (scopeOwner external)
   let moduleScopes = D.mapDefiningScopes (\owner _ -> case owner of
-        T.Just i -> i; T.Nothing -> error "missing snapshot module owner")
+        T.Just i -> V.toInt i; T.Nothing -> error "missing snapshot module owner")
         (D.indexedModuleScopes slots [("Local",[own,method]),("OnlyInstances",[])]
           ["Imported","OnlyInstances","Local","Imported","OnlyInstances"] (const True))
       moduleOf n = case D.lookupInstanceScope moduleScopes n of
@@ -1767,7 +1877,7 @@ resolverChecks = do
   ownerCrate <- right (Modules.resolveCrate T.NoImplicitPrelude M.empty mangle (primitive:ownerModules))
   let localModules = filter ((=="Mixed") . H.unpack . Modules.moduleIdentity . Modules.resolvedSource)
         (Modules.resolvedCrateModules ownerCrate)
-      owned = D.mapDefiningScopes (\owner _ -> case owner of { T.Just i -> i; T.Nothing -> error "unowned" })
+      owned = D.mapDefiningScopes (\owner _ -> case owner of { T.Just i -> V.toInt i; T.Nothing -> error "unowned" })
         (Modules.resolvedModuleScopesIn ownerCrate localModules)
       D.BoundValues _ localBindings = Modules.boundIn ownerCrate localModules
       visibleScopes = [(H.unpack owner,i) | (position,(owner,_)) <- zip [0..] (Modules.resolvedInstanceRows ownerCrate),
@@ -1794,9 +1904,15 @@ resolverChecks = do
   dictSource <- parsed ("DictRec",unlines ["module DictRec where",
     "class Tag a where { tag :: a -> Int }","instance Tag Int where { tag x = getName x }",
     "getName :: Int -> Int","getName x = tag x","untouched x = x"])
-  dictCrate <- right (Crate.prepareCrate (Crate.CrateSpec "dict-rec" "" T.NoImplicitPrelude [] [] "" "") [] [primitive,dictSource])
-  case Crate.preparedSourcePlan dictCrate of
-    T.Just _ -> pure (); T.Nothing -> error "copied helper incorrectly merged a source and dictionary SCC"
+  dictPlan <- right (Crate.prepareFileCrate (\_ _ _ _ plan _ _ -> plan)
+    (Crate.CrateSpec "dict-rec" "" T.NoImplicitPrelude [] [] "" "") [] [primitive,dictSource])
+  let dictSources = Set.fromList (map (H.unpack . Source.sourceName) (Source.planSources dictPlan))
+      dictSupports = Set.fromList (map (H.unpack . Source.sourceName) (Source.planSupports dictPlan))
+      dictGroups = map (map H.unpack) (Source.planGroups dictPlan)
+      mixedDictGroup group = any (`Set.member` dictSources) group && any (`Set.member` dictSupports) group
+  unless (not (null dictGroups) && not (any mixedDictGroup dictGroups) &&
+          not (any (Source.isCopied . Source.sourceRhs) (Source.planSources dictPlan)))
+    (error "copied helper incorrectly merged a source and dictionary SCC")
   headerLib <- parsed ("HeaderLib","module HeaderLib (value) where\nvalue :: Int\nvalue = 4\nprivate = 8\n")
   headerVia <- parsed ("HeaderVia","module HeaderVia (module L) where\nimport HeaderLib as L\n")
   headerMain <- parsed ("Main","module Main (main) where\nimport HeaderVia\nmain = value\n")
@@ -1835,7 +1951,7 @@ resolverChecks = do
   check "a literal after an interned source leaf retains every preorder field"
     (Just ("P5loc" ++ concat expectedPairs)) (withLiterals allCosts)
   check "the final literal still needs its full ordinary byte charge" Nothing (withLiterals (allCosts-1))
-  let capture (Crate.CompilationModules table units _) _ _ _ _ entry reach _ =
+  let capture (Crate.CompilationModules table units _) _ _ _ _ entry reach =
         (table,[(Crate.compilationName u,Crate.compilationExports u,Crate.compilationContents u) | u <- units],entry,reach)
       entities iface = [(H.unpack (Modules.owner e),H.unpack (Modules.spelling e),Modules.roleCode (Modules.role e)) |
                           e <- S.toList (Modules.visible iface)]
@@ -1848,10 +1964,11 @@ resolverChecks = do
         pure (H.unpack owner,entities iface,map binding (Modules.renamedBindings contents))
   forM_ [("",[primitive,dictSource]),("Main",[primitive,headerMain,headerVia,headerLib])] $ \(entry,inputs) -> do
     let spec = Crate.CrateSpec "headers" entry T.NoImplicitPrelude [] [] "" ""
-    full <- right (Crate.prepareCrate spec [] inputs)
+    resolution <- right (Modules.resolveCrateDefinitions (Crate.specMode spec) M.empty
+      (Artifact.definitionName (Crate.specIdentity spec)) inputs)
+    (fullEntry,_) <- right (Crate.entryBindings spec resolution)
     (table,units,entryId,reach) <- right (Crate.prepareFileCrate capture spec [] inputs)
-    let resolution = Crate.preparedResolution full
-        modules = Modules.resolvedCrateModules resolution
+    let modules = Modules.resolvedCrateModules resolution
         fullRows = [(Modules.moduleIdentity (Modules.resolvedSource m),Modules.resolvedExports T.NoImplicitPrelude m,
                      Modules.resolvedContents m) | m <- modules]
     want <- mapM (describe (Modules.resolvedCrateBindings resolution)) fullRows
@@ -1866,8 +1983,8 @@ resolverChecks = do
     check "file application projections preserve declaration IDs, display policies and complete call sites"
       [expressions (Modules.resolvedCrateBindings resolution) c | (_,_,c) <- fullRows]
       [expressions table c | (_,_,c) <- units]
-    let operands = [R.fileLeaf (R.Local "x"), R.fileLeaf (R.IntLit 5), R.Global (V.fromInt 8),
-                    R.Lam "x" T.Nothing (R.Global (V.fromInt 13))]
+    let operands = [R.fileLeaf (R.Local (fixtureBinder 0 "x")), R.fileLeaf (R.IntLit 5), R.Global (V.fromInt 8),
+                    R.Lam (fixtureBinder 0 "x") T.Nothing (R.Global (V.fromInt 13))]
         display i = H.literal ("slot " ++ show (V.toInt i))
         observe rhs = (map V.toInt (R.references rhs), H.unpack (CQ.encodeExpression (R.namedExpr display rhs)),
                        H.unpack (CQ.encodeExpression (R.indexedExpr display rhs)))
@@ -1875,7 +1992,7 @@ resolverChecks = do
     check "saturated file applications preserve partial applications and reference order"
       (triples (\f a b -> R.fileApplication (R.fileApplication f a) b)) (triples R.fileApplicationPair)
     check "file compilation preserves entry ownership and transitive imports"
-      (H.unpack (Crate.preparedEntry full),reachable (Crate.preparedReach full))
+      (H.unpack (Crate.entryName fullEntry),reachable (Modules.resolvedCrateReach resolution))
       (H.unpack (Crate.entryName entryId),reachable reach)
     forM_ inputs $ \input -> do
       let owner = Modules.moduleIdentity input
@@ -1902,18 +2019,20 @@ resolverChecks = do
   case R.namedExpr (D.symbolName fresh) (R.Global external) of
     T.SVar n -> check "the same slot projects the updated spelling" "b" (H.unpack n)
     _ -> error "global projected as another kind of expression"
-  let nested = R.AsPattern "x" (R.LazyPattern (R.NestedPattern "K"
+  let nested = R.AsPattern (fixtureBinder 0 "x") (R.LazyPattern (R.NestedPattern "K"
                  [R.OverloadedStringPattern (T.ScalarString "p") method external]))
       exprTree = R.SharedBind nested (R.Global own)
-        (R.Equations [([nested],R.LetRec [("x",T.InferRecursive,R.Global own)] (R.Local "x"))])
+        (R.Equations [([nested],R.LetRec [(fixtureBinder 0 "x",T.InferRecursive,R.Global own)] (R.Local (fixtureBinder 0 "x")))])
         (R.Global method) (R.Global external)
   let display i = H.literal ("hint-" ++ show (V.toInt i))
       annotated = R.CallSite "lookup" (T.SourceSpan "pkg" "M" "source.hs" 2 3 2 9)
         (R.Equations [([R.OverloadedStringPattern (T.ScalarString "α") method external],
-                       R.App (R.Global own) (R.Local "x"))])
+                       R.App (R.Global own) (R.Local (fixtureBinder 0 "x")))])
   case R.indexedExpr display annotated of
     T.SCallSite "lookup" _ (T.SEquations [([T.SIndexedStringPattern _ (T.DeclRef eq eqName)
-          (T.DeclRef str strName)],T.SApp (T.SGlobal slot slotName) (T.SVar "x"))]) -> do
+          (T.DeclRef str strName)],T.SApp (T.SGlobal slot slotName) (T.SLocalUse (T.Binder local hint)))]) -> do
+      check "an occurrence in a row without binders retains its lexical slot and diagnostic hint"
+        (0,"x") (V.toInt local,H.unpack hint)
       check "projected pattern and value slots preserve their identities"
         (map V.toInt [method,external,own]) (map V.toInt [eq,str,slot])
       check "projected display names come from the supplied name function"
@@ -1980,7 +2099,7 @@ resolverChecks = do
   mixed <- right (Source.indexedPlan values support methods scopes)
   case mixed of
     T.Nothing -> pure ()
-    _ -> error "mixed generated/source SCC lost its whole-path fallback"
+    _ -> error "compatibility indexedPlan unexpectedly admitted an unowned mixed generated/source SCC"
   plan <- right (Source.indexedPlan (D.BoundValues scope [bound "Z" ["B"],bound "B" ["Z"]]) [] M.empty M.empty)
   case plan of
     T.Just (Source.IndexedPlan symbols table ids [] [members]) -> do
@@ -1994,7 +2113,7 @@ resolverChecks = do
 typedClassChecks = do
   let slots = D.symbolsWithKeys [("same","foreign.same",False),("same","own.same",False),("use","own.use",False)]
       [foreignId,own,use] = V.indices (D.symbolNodes slots)
-      term = R.Lam "same" T.Nothing (R.Let "unused" (R.Global foreignId) (R.Global own))
+      term = R.Lam (fixtureBinder 0 "same") T.Nothing (R.Let (fixtureBinder 1 "unused") (R.Global foreignId) (R.Global own))
       members = D.BoundValues slots [D.Bound own T.Nothing (R.IntLit 1),D.Bound use T.Nothing term]
       scope = D.indexedScopes slots [(own,memptyMask),(use,memptyMask)]
       memptyMask = I.empty
@@ -2147,6 +2266,11 @@ signedLocalChecks = do
   let a = T.STVar "a"; b = T.STVar "b"; c = T.STVar "c"
       ar = T.SArrow; lam ns rhs = foldr (\n -> T.SLam n T.Nothing) rhs ns
       body = lam ["f","g","x"] (T.SApp (T.SVar "f") (T.SApp (T.SVar "g") (T.SVar "x")))
+      binder i hint = T.Binder (V.fromInt i) hint
+      readSlot i = T.SLocalUse (binder i "use-hint")
+      typedBody = foldr (\slot -> T.SLocalLambda slot T.Nothing)
+        (T.SApp (readSlot 0) (T.SApp (readSlot 1) (readSlot 2)))
+        [binder 0 "f",binder 1 "g",binder 2 "x"]
       arrow = ar (ar b c) (ar (ar a b) (ar a c))
       signature ns = foldr (\n -> T.SForall T.Flexible n T.SBottom) arrow ns
       members ty term = [(V.fromInt 23, ("entry", T.Just (T.SAnnotation [] ty), T.SChecked ty term))]
@@ -2160,6 +2284,11 @@ signedLocalChecks = do
     (extern, lowered) <- checked (Inference.prepareIndexedGroup [] [] m)
     prior <- checked (Inference.finishOpenGroup extern (map snd m) lowered)
     direct <- checked (Inference.signedLocalGroup [] m lowered)
+    let typedMembers = members (signature ns) typedBody
+    (_, typedLowered) <- checked (Inference.prepareIndexedGroup [] [] typedMembers)
+    typedDirect <- checked (Inference.signedLocalGroup [] typedMembers typedLowered)
+    check "quantified local specialization retains lexical IDs and the checked proof"
+      (H.unpack (Open.fingerprint direct)) (H.unpack (Open.fingerprint typedDirect))
     routed <- checked (Inference.compileOpenGroupIndexed "case" [] [] m)
     check "quantified local scheme uses direct path" (H.unpack (Open.fingerprint direct)) (H.unpack (Open.fingerprint routed))
     let [(_, original)] = Open.bindings prior
@@ -3592,7 +3721,7 @@ projectedBindingChecks = do
   let base = D.symbolsWithKeys [("same","external",False),("same","local",False),("use","consumer",False),("unused","unused",False)]
       changed = D.symbols [("other",False),("local",False),("owner",False),("unused",False)]
       [external,local,owner,_] = V.indices (D.symbolNodes base)
-      term = R.Lam "same" T.Nothing (R.App (R.Global external) (R.Global local))
+      term = R.Lam (fixtureBinder 0 "same") T.Nothing (R.App (R.Global external) (R.Global local))
       bound i rhs = D.Bound i T.Nothing rhs
       rows expr = [bound owner expr, bound local (R.IntLit 17)]
       scope symbols = D.indexedScopes symbols [(local,I.empty),(owner,I.empty)]
@@ -4221,7 +4350,7 @@ applicationPatternChecks = do
 lexicalProofChecks = do
   let declarations = [T.DataDecl "Dict" [] [T.ConstructorDecl "DictValue" []]]
       T.Right datatypes = Data.validateDeclarations declarations
-      generator term _ = case C.runGeneration (C.SharedEnvironments IntMap.empty)
+      generator term _ = case C.runGeneration (C.SharedEnvironments T.emptyScopeOwnerTable)
         (C.build datatypes M.empty T.Nothing M.empty term) (C.Generation Graph.emptyGraph [] []) of
           T.Left why -> T.Left why
           T.Right (tree,C.Generation graph equalities steps) ->
@@ -4229,7 +4358,7 @@ lexicalProofChecks = do
       compile term = case CompilerCore.finishCompilationWith (generator term) (T.SProgram declarations (T.SIntLit 0),M.empty) of
         T.Left err -> Left (H.unpack (CompilerCore.prettyError err))
         T.Right result -> Right (H.unpack (Pretty.prettyTerm (CompilerCore.compiledTerm result)))
-      request = T.CWantedScope "Dict" (T.CandidateEnvironment 41 [])
+      request = T.CWantedScope "Dict" (T.CandidateEnvironment (T.ModuleScope (V.fromInt 41)) [])
       legacy = T.CWantedRefs "Dict" [(T.GivenEvidence,T.LexicalRef "dictionary")]
       app x = T.CApp (T.CLam "dictionary" (T.CCase (T.CVar "dictionary") [(T.SConstructorPattern "DictValue" [],x)])) (T.CConstructor "DictValue")
       traditional = compile (app legacy)
@@ -4295,11 +4424,29 @@ evidenceScopeChecks = do
          (12, Inference.GroundImport (visible 2) (score bool)),
          (13, Inference.GroundLocal (visible 3) (Inference.GroundVar 0))]
       prepared rows =
-        case Inference.groundModuleContext ds root (T.SWantedScope "Score" (T.CandidateEnvironment 7 rows)) of
+        case Inference.groundModuleContext ds root (T.SWantedScope "Score" (T.CandidateEnvironment (T.ModuleScope (V.fromInt 7)) rows)) of
           Inference.GroundModuleContext _ _ _ select -> select
           _ -> error "expected a prepared ground context"
       local = [(T.GivenEvidence, visible 10, score int)]
       bindings = [instanceOf 1 (score int), instanceOf 2 (score bool)]
+  let binding i = Inference.GroundLocal (visible i) (Inference.GroundVar i)
+      newGivens = M.fromList H.v_compareString [("first",binding 1),("second",binding 2)]
+      baseContext = Inference.GroundModuleContext Inference.GroundSingleUseLets ds [] (prepared declared)
+      withSlots = Inference.GroundLocals (IntMap.singleton 7 (binding 7)) baseContext
+  case Inference.groundGivenContext withSlots M.empty newGivens ["second","first"] of
+    T.Right (Inference.GroundLocals slots (Inference.GroundModuleContext _ _ givens select)) -> do
+      check "given replacement preserves the lexical slot" [7]
+        [v | T.Just (Inference.GroundLocal _ (Inference.GroundVar v)) <- [IntMap.lookup 7 slots]]
+      check "given replacement follows request order" [2,1]
+        [v | (T.GivenEvidence,Inference.GroundLocal _ (Inference.GroundVar v)) <- givens]
+      case (select declared, select (reverse declared)) of
+        (T.Just _,T.Nothing) -> pure ()
+        _ -> fail "given replacement changed the module evidence selection"
+    _ -> fail "given replacement discarded the local or module scope"
+  case Inference.groundGivenContext withSlots M.empty newGivens ["absent","first"] of
+    T.Left err -> check "given replacement preserves the missing-candidate error"
+      "ground evidence candidate is out of scope" (H.unpack err)
+    _ -> fail "a missing given was accepted"
   case prepared declared [(r,T.DeclRef i "different spelling") | (r,T.DeclRef i _) <- declared] of
     T.Just resolve ->
       forM_ [[],local] $ \givens -> forM_ [M.empty,M.singleton variable a] $ \gamma ->
@@ -4558,11 +4705,12 @@ manualSurvivorDemand = do
           T.Left why -> error (H.unpack why)
           T.Right (_, C.Generation solved _ _) -> Graph.nextId solved > 0)) :: IO (Either ErrorCall Bool)
         pure (either (Left . displayException) Right result)
-  forM_ [C.SharedEnvironments IntMap.empty, C.BatchedEnvironments IntMap.empty] $ \memo -> do
+  forM_ [C.SharedEnvironments T.emptyScopeOwnerTable, C.BatchedEnvironments T.emptyScopeOwnerTable] $ \memo -> do
     check "manual graph checks the surviving name" (Left "surviving name demanded") =<< observe memo live
     check "manual graph leaves disconnected names lazy" (Right True) =<< observe memo unused
 
 main = do
+  extendedDeclarationRows
   OptimizationCrates.run
   IdentityBoundChecks.run
   OptimizationFrontend.run

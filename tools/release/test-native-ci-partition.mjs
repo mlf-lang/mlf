@@ -546,7 +546,7 @@ function verifyQualificationEvidence(value) {
 }
 function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
-  const names=['metadata','ghc-o0','backends-suite',...smokeJobs,'windows-runtime','build-runner','async-runtime','async-language'];
+  const names=['metadata','ghc-o0','backends-suite',...smokeJobs,'windows-runtime','build-runner','async-runtime','async-language','frozen-build-benchmark'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   for (const skipped of [false,true]) {
     const github={event_name:'pull_request',event:{pull_request:{labels:skipped?[{name:'ci:skip'}]:[]}}};

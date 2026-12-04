@@ -1175,12 +1175,71 @@ jobs:
             .mlf-build/windows-runtime/*.log
             .mlf-build/windows-runtime/build-runner/**/*.plan
             .mlf-build/windows-runtime/build-runner/**/*.result
+  frozen-build-benchmark:
+    name: Frozen cold build gate${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Decide whether this event delegates main trend tracking
+        id: scope
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+            printf '%s\n' 'Push to `main` delegates frozen cold build tracking to `.github/workflows/frozen-build-benchmark.yml` to avoid duplicate runs.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.scope.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/shared-ghc-install
+        if: steps.scope.outputs.run == 'true'
+      - name: Restore verified module candidates for HEAD O2 producer
+        id: objects
+        if: steps.scope.outputs.run == 'true'
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: objects
+          operation: restore
+          optimization: '2'
+      - name: Build the HEAD O2 GHC-hosted producer
+        if: steps.scope.outputs.run == 'true'
+        env:
+          VERIFIED_OBJECTS: ${{ steps.objects.outputs.hit }}
+        run: |
+          objects=()
+          if [[ "$VERIFIED_OBJECTS" == true ]]; then objects+=(--object-cache "$RUNNER_TEMP/prior-objects"); fi
+          python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir .mlf-build/shared-ghc "${objects[@]}"
+      - name: Run same-machine three-way cold build gate (GHC O2, live base, HEAD)
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          python3 -B tools/performance/frozen-build/benchmark.py run \
+            --mode compare \
+            --producer .mlf-build/shared-ghc \
+            --config tools/performance/frozen-build/config.json \
+            --output .mlf-build/frozen-build-benchmark \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always() && steps.scope.outputs.run == 'true'
+        with:
+          name: frozen-build-gate-evidence-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .mlf-build/frozen-build-benchmark/report.json
+            .mlf-build/frozen-build-benchmark/summary.md
+            .mlf-build/frozen-build-benchmark/**/*.rts.stats
+            .mlf-build/frozen-build-benchmark/**/*.stderr
+            .mlf-build/frozen-build-benchmark/cold-a-ghc/ghc.stdout
+            .mlf-build/frozen-build-benchmark/setup/base-producer-build.log
   pr-gate:
     # A skipped manual job must not satisfy the required check on the same SHA.
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity')
     # Matrix status covers job failures. The outputs identify the backend selections that finished.
-    needs: [metadata, ghc-o0, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, build-runner, async-runtime, async-language]
+    needs: [metadata, ghc-o0, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, build-runner, async-runtime, async-language, frozen-build-benchmark]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1190,7 +1249,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1200,7 +1259,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "success")
             and all(."routine-checks", ."parity-checks", ."lifecycle-checks"; .outputs == {"verified":"passed"})
             and (.native.outputs == {"shard_1":"1", "shard_4":"4", "shard_5":"5", "shard_6":"6", "shard_7":"7", "shard_8":"8"})

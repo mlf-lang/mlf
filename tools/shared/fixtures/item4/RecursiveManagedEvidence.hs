@@ -398,14 +398,9 @@ sourceChecks cache = do
   maybePlan <- expect "recursive source plan"
     (Source.prepareSourcePlan Map.empty [] [classTag] [("tagInt", instanceTag)]
       scopes [IntSet.fromList [0]] sourceMembers)
-  rawPlan <- case maybePlan of
+  plan <- case maybePlan of
     T.Just plan -> pure plan
     T.Nothing -> error "ordinary recursive sources unexpectedly require whole-path fallback"
-  -- The source scheduler must not silently reinstate old global lowering.
-  let plan = case rawPlan of
-        Source.SourcePlan inventory graph count used externals _ instances protection ->
-          Source.SourcePlan inventory graph count used externals
-            (error "legacy global lowering forced") instances protection
   (objects, cold, contracts) <- Query.compileSourceGroups "recursive-managed-evidence"
     (Host.literal cache) [] Map.empty plan >>= expect "cold recursive source groups"
   assert "cold source inference covers every group"

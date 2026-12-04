@@ -170,21 +170,21 @@ module Bootstrap.Separate where {
       freshPure (M.union compareString (M.fromList compareString (append pairs markers)) env)
     };
   hygieneRef env ref = case ref of {
-    LexicalRef n -> LexicalRef (hygieneName env n);
-    DeclRef _ _ -> ref
+    LexicalRef n -> LexicalRef (hygieneName env n); _ -> ref
   };
-  hygienePattern :: Map String String -> SPattern -> SPattern;
-  hygienePattern env p =
+  hygienePattern :: Map String String -> Map String String -> SPattern -> SPattern;
+  hygienePattern outer env p =
     case p of {
       SDefaultPattern n -> SDefaultPattern (mapMaybeValue (hygieneName env) n);
       SConstructorPattern c ns -> SConstructorPattern c (map (mapMaybeValue (hygieneName env)) ns);
-      SNestedPattern c ps -> SNestedPattern c (map (hygienePattern env) ps);
+      SNestedPattern c ps -> SNestedPattern c (map (hygienePattern outer env) ps);
       SAnnotatedPattern n a -> SAnnotatedPattern (hygieneName env n) a;
       SOverloadedStringPattern s equal fromString ->
-        SOverloadedStringPattern s (hygieneName env equal) (hygieneName env fromString);
-      SIndexedStringPattern t eq from -> SIndexedStringPattern t (hygieneRef env eq) (hygieneRef env from);
-      SAsPattern n pattern -> SAsPattern (hygieneName env n) (hygienePattern env pattern);
-      SLazyPattern pattern -> SLazyPattern (hygienePattern env pattern);
+        SOverloadedStringPattern s (hygieneName outer equal) (hygieneName outer fromString);
+      SIndexedStringPattern t eq from -> SIndexedStringPattern t (hygieneRef outer eq) (hygieneRef outer from);
+      SAsPattern n pattern -> SAsPattern (hygieneName env n) (hygienePattern outer env pattern);
+      SLocalAsPattern binder pattern -> SLocalAsPattern binder (hygienePattern outer env pattern);
+      SLazyPattern pattern -> SLazyPattern (hygienePattern outer env pattern);
       _ -> p
     };
   -- A binder-free application keeps the local name supply unchanged. Resolve
@@ -256,6 +256,11 @@ module Bootstrap.Separate where {
           body <- walk scope b;
           freshPure (SLam (hygieneName scope n) a body)
         };
+      SLocalLambda binder a b ->
+        do {
+          body <- walk env b;
+          freshPure (SLocalLambda binder a body)
+        };
       SBindDictionaries names body -> do {
         scope <- hygieneBind env names;
         inner <- walk scope body;
@@ -272,6 +277,25 @@ module Bootstrap.Separate where {
           x <- walk env a;
           y <- walk scope b;
           freshPure (SLet (hygieneName scope n) x y)
+        };
+      SLocalLet binder a b ->
+        do {
+          x <- walk env a;
+          y <- walk env b;
+          freshPure (SLocalLet binder x y)
+        };
+      SLocalRec ds b ->
+        do {
+          definitions <-
+            mapM
+              (\((,,) binder mode a) ->
+                 do {
+                   x <- walk env a;
+                   freshPure ((,,) binder mode x)
+                 })
+              ds;
+          body <- walk env b;
+          freshPure (SLocalRec definitions body)
         };
       SAnn a t ->
         do {
@@ -304,9 +328,9 @@ module Bootstrap.Separate where {
             mapM
               (\(SAlternative p b) ->
                  do {
-                   scope <- hygieneBind env (Surface.patternVariables p);
+                   scope <- hygieneBind env (Desugar.lexicalPatternVariables p);
                    body <- walk scope b;
-                   freshPure (SAlternative (hygienePattern scope p) body)
+                   freshPure (SAlternative (hygienePattern env scope p) body)
                  })
               bs;
           freshPure (SCase scrutinee branches)
@@ -317,9 +341,9 @@ module Bootstrap.Separate where {
             mapM
               (\((,) ps b) ->
                  do {
-                   scope <- hygieneBind env (concatMap Surface.patternVariables ps);
+                   scope <- hygieneBind env (concatMap Desugar.lexicalPatternVariables ps);
                    body <- walk scope b;
-                   freshPure ((,) (map (hygienePattern scope) ps) body)
+                   freshPure ((,) (map (hygienePattern env scope) ps) body)
                  })
               rows;
           freshPure (SEquations rows2)
@@ -330,12 +354,12 @@ module Bootstrap.Separate where {
         do { result <- walk env body; freshPure (SCallSite label span result) };
       SSharedBind pattern action continuation bindMethod failure ->
         do {
-          scope <- hygieneBind env (Surface.patternVariables pattern);
+          scope <- hygieneBind env (Desugar.lexicalPatternVariables pattern);
           action2 <- walk env action;
           continuation2 <- walk scope continuation;
           bindMethod2 <- walk env bindMethod;
           failure2 <- walk env failure;
-          freshPure (SSharedBind (hygienePattern scope pattern) action2 continuation2 bindMethod2 failure2)
+          freshPure (SSharedBind (hygienePattern env scope pattern) action2 continuation2 bindMethod2 failure2)
         };
       SChecked ty body -> do { inner <- walk env body; freshPure (SChecked ty inner) };
       SWanted dict candidates -> freshPure (SWanted dict

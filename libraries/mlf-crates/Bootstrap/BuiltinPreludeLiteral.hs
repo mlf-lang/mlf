@@ -4,6 +4,7 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.BuiltinPreludeLiteral where {
   import MLF.Primitive;
+  import qualified Bootstrap.IndexVec as V;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Unicode as Unicode;
@@ -260,19 +261,46 @@ module Bootstrap.BuiltinPreludeLiteral where {
     SourceSpan package file owner startLine startColumn endLine endColumn -> application "SourceSpan"
       [string package, string file, string owner, integer startLine, integer startColumn, integer endLine, integer endColumn]
   };
+  indexLiteral :: forall d. V.Index d -> String;
+  indexLiteral i = application "indexSlot" [integer (V.toInt i)];
+  binderLiteral :: Binder -> String;
+  binderLiteral value = case value of {
+    Binder i hint -> application "Binder" [indexLiteral i, string hint]
+  };
+  termRefLiteral :: TermRef -> String;
+  termRefLiteral value = case value of {
+    LexicalRef n -> application "LexicalRef" [string n];
+    LocalRef b -> application "LocalRef" [binderLiteral b];
+    DeclRef i n -> application "DeclRef" [indexLiteral i, string n]
+  };
+  scopeOwnerLiteral :: ScopeOwner -> String;
+  scopeOwnerLiteral value = case value of {
+    ModuleScope i -> application "ModuleScope" [indexLiteral i];
+    InstanceScope i -> application "InstanceScope" [indexLiteral i];
+    GlobalScope -> "GlobalScope"
+  };
+  candidateEnvironmentLiteral :: CandidateEnvironment -> String;
+  candidateEnvironmentLiteral value = case value of {
+    CandidateEnvironment owner refs -> application "CandidateEnvironment"
+      [scopeOwnerLiteral owner, list (pair evidenceRole termRefLiteral) refs]
+  };
   sourceExpression :: SExpr -> String;
   sourceExpression value = case value of {
-    SGlobal _ n -> sourceExpression (SVar n);
-    SDeclScope _ b -> sourceExpression b;
-    SGivenScope names body -> sourceExpression (L.expandWantedScopes names body);
-    SWantedScope n env -> sourceExpression (SWantedRefs n (wantedScopeRefs [] env));
-    SWantedRefs n xs -> sourceExpression (SWanted n (L.namedCandidates xs));
+    SLocalLambda binder signature body -> application "SLocalLambda" [binderLiteral binder, maybe annotation signature, sourceExpression body];
+    SLocalLet binder rhs body -> application "SLocalLet" [binderLiteral binder, sourceExpression rhs, sourceExpression body];
+    SLocalRec definitions body -> application "SLocalRec" [list (triple binderLiteral recursiveMode sourceExpression) definitions, sourceExpression body];
+    SLocalUse binder -> application "SLocalUse" [binderLiteral binder];
+    SGlobal i n -> application "SGlobal" [indexLiteral i, string n];
+    SDeclScope ids body -> application "SDeclScope" [list indexLiteral ids, sourceExpression body];
+    SGivenScope names body -> application "SGivenScope" [list string names, sourceExpression body];
+    SWantedScope n env -> application "SWantedScope" [string n, candidateEnvironmentLiteral env];
+    SWantedRefs n xs -> application "SWantedRefs" [string n, list (pair evidenceRole termRefLiteral) xs];
     SVar n -> application "SVar" [string n];
     SConstructor n -> application "SConstructor" [string n];
     SLam n signature body -> application "SLam" [string n, maybe annotation signature, sourceExpression body];
-    SBindDictionaries names body -> sourceExpression (L.dictionaryAbstraction names body);
+    SBindDictionaries names body -> application "SBindDictionaries" [list string names, sourceExpression body];
     SApp a b -> application "SApp" [sourceExpression a, sourceExpression b];
-    SApplyDictionaries function names -> sourceExpression (L.dictionaryApplication function names);
+    SApplyDictionaries function names -> application "SApplyDictionaries" [termRefLiteral function, list string names];
     SLet n a b -> application "SLet" [string n, sourceExpression a, sourceExpression b];
     SAnn body signature -> application "SAnn" [sourceExpression body, annotation signature];
     SSignature body signature -> application "SSignature" [sourceExpression body, annotation signature];
@@ -300,15 +328,19 @@ module Bootstrap.BuiltinPreludeLiteral where {
   };
   sourcePattern :: SPattern -> String;
   sourcePattern value = case value of {
+    SLocalConstructorPattern n fields -> application "SLocalConstructorPattern" [string n, list (maybe binderLiteral) fields];
     SConstructorPattern n fields -> application "SConstructorPattern" [string n, list (maybe string) fields];
+    SLocalAsPattern binder inner -> application "SLocalAsPattern" [binderLiteral binder, sourcePattern inner];
+    SLocalVariablePattern binder -> application "SLocalVariablePattern" [binderLiteral binder];
     SDefaultPattern n -> application "SDefaultPattern" [maybe string n];
     SNestedPattern n fields -> application "SNestedPattern" [string n, list sourcePattern fields];
     SAnnotatedPattern n signature -> application "SAnnotatedPattern" [string n, annotation signature];
+    SLocalAnnotatedPattern binder signature -> application "SLocalAnnotatedPattern" [binderLiteral binder, annotation signature];
     SIntPattern n -> application "SIntPattern" [integer n];
     SStringPattern text -> application "SStringPattern" [string text];
-    SIndexedStringPattern text eq from -> sourcePattern (SOverloadedStringPattern text (L.termRefName eq) (L.termRefName from));
-    SOverloadedStringPattern literal conversion equality -> application "SOverloadedStringPattern"
-      [sourceString literal, string conversion, string equality];
+    SIndexedStringPattern text eq from -> application "SIndexedStringPattern" [sourceString text, termRefLiteral eq, termRefLiteral from];
+    SOverloadedStringPattern literal equality conversion -> application "SOverloadedStringPattern"
+      [sourceString literal, string equality, string conversion];
     SBoolPattern b -> application "SBoolPattern" [boolean b];
     SAsPattern n body -> application "SAsPattern" [string n, sourcePattern body];
     SLazyPattern body -> application "SLazyPattern" [sourcePattern body]

@@ -25,6 +25,7 @@ module Bootstrap.CrateGraph where {
   import qualified Bootstrap.Evidence as Evidence;
   import qualified Bootstrap.EvidenceBoundary as Boundary;
   import qualified Bootstrap.Dependency as Dependency;
+  import qualified Bootstrap.Desugar as Desugar;
   import qualified Bootstrap.Primitive as Primitive;
   import qualified Bootstrap.IndexVec as V;
   import qualified Bootstrap.Surface as Surface;
@@ -39,21 +40,28 @@ module Bootstrap.CrateGraph where {
   -- The key includes current datatype-node hashes, closed dependency schemes,
   -- and a deliberately small resolved source grammar. No generalizer is
   -- replaced: the first occurrence still uses ordinary MLF inference.
-  templateExpression globals names depth expression = let {
-    child = templateExpression globals names depth;
+  templateExpression = templateExpressionIn IM.empty;
+  templateExpressionIn locals globals names depth expression = let {
+    child = templateExpressionIn locals globals names depth;
     variable slot = Right (Q.node "variable" [showInt slot]);
     lambda scope name body = mapEither (\text -> Q.node "lambda" [text])
-      (templateExpression scope (M.insert compareString name depth names) (depth + 1) body)
+      (templateExpressionIn locals scope (M.insert compareString name depth names) (depth + 1) body)
   } in case expression of {
+    SLocalUse (Binder i _) -> case IM.lookup (V.toInt i) locals of {
+      Just slot -> variable slot; Nothing -> Left "template has an unknown local reference"
+    };
+    SLocalLambda (Binder i _) Nothing body -> mapEither (\text -> Q.node "lambda" [text])
+      (templateExpressionIn (IM.insert (V.toInt i) depth locals) globals names (depth + 1) body);
     SGlobal identity _ -> case M.lookup compareInt (V.toInt identity) globals of {
       Just slot -> variable slot; Nothing -> Left "template has an unknown declaration reference"
     };
     SVar name -> case M.lookup compareString name names of {
       Just slot -> variable slot; Nothing -> Left "template needs resolved external references"
     };
-    SDeclScope [identity] (SLam name Nothing body) -> do {
+    SDeclScope [identity] (SLam _ Nothing body) -> do {
       ensure (not (M.member compareInt (V.toInt identity) globals)) "template binder identity is already in scope";
-      lambda (M.insert compareInt (V.toInt identity) depth globals) name body
+      mapEither (\text -> Q.node "lambda" [text])
+        (templateExpressionIn locals (M.insert compareInt (V.toInt identity) depth globals) names (depth + 1) body)
     };
     SLam name Nothing body -> lambda globals name body;
     SApp function argument -> do {
@@ -168,6 +176,7 @@ module Bootstrap.CrateGraph where {
     if remaining <= 0 then 0 else let { next = remaining - 1 } in case expression of {
       SApp f a -> templateNodesLeft (templateNodesLeft next f) a;
       SDeclScope _ body -> templateNodesLeft next body;
+      SLocalLambda _ _ body -> templateNodesLeft next body;
       SLam _ _ body -> templateNodesLeft next body;
       SBindDictionaries names body -> templateNodesLeft (remaining - length names) body;
       SChecked _ body -> templateNodesLeft next body;
@@ -323,7 +332,7 @@ module Bootstrap.CrateGraph where {
   -- and current authority metadata are never supplied by this memo.
   -- Bound retained key nodes/scalars/depth and final text on each miss.
   data LoweredSyntax = LoweredSyntax ([] ((,,) String (Maybe SAnnotation) SExpr)) String;
-  samePreparedMembers = eqList (E.eqTriple eqString (eqMaybe E.eqSAnnotation) E.eqSExprBits);
+  samePreparedMembers = eqList (E.eqTriple eqString (eqMaybe E.eqSAnnotation) E.eqPreparedSExprBits);
   boundedPreparedKey depth nodes scalars key =
     if depth > 32 || nodes <= 0 then Nothing else case key of {
       Q.KeyText text -> let { size = stringLength text } in
@@ -344,6 +353,7 @@ module Bootstrap.CrateGraph where {
   };
   preparedLocation fuel body = if fuel <= 0 then Nothing else case body of {
     SCallSite _ span _ -> Just span;
+    SLocalLambda _ _ e -> preparedLocation (fuel - 1) e;
     SLam _ _ e -> preparedLocation (fuel - 1) e;
     SBindDictionaries names e -> preparedLocation (fuel - length names) e;
     SApp f _ -> preparedLocation (fuel - 1) f;
@@ -362,6 +372,7 @@ module Bootstrap.CrateGraph where {
       [] -> Nothing;
       (:) term rest -> let { next = fuel - 1 } in case term of {
         SCallSite _ span _ -> Just span;
+        SLocalLambda _ _ body -> find next ((:) body rest);
         SLam _ _ body -> find next ((:) body rest);
         SApp f a -> find next ((:) a ((:) f rest));
         SDeclScope _ body -> find next ((:) body rest);
@@ -446,12 +457,31 @@ module Bootstrap.CrateGraph where {
   -- A lowered field can be reconstructed from a single original by dropping
   -- call sites in applications and lambdas, and optionally restoring one
   -- checked type. All other leaves keep their complete ordinary encoding.
-  matchedLower original lowered = case original of {
-    SCallSite _ _ body -> matchedLower body lowered;
-    SApp a b -> case lowered of { SApp c d -> matchedLower a c && matchedLower b d; _ -> False };
+  matchedLower = matchLowerSites False;
+  matchLowerSites keep original lowered = let { child = matchLowerSites keep } in case original of {
+    SCallSite name span body -> if keep then case lowered of {
+      SCallSite other location inner -> eqString name other && E.eqSourceSpan span location && child body inner;
+      _ -> False
+    } else child body lowered;
+    SLocalLambda (Binder i name) ann body -> case lowered of {
+      SLocalLambda (Binder j other) annotation inner -> V.toInt i == V.toInt j &&
+        eqString name other && eqMaybe E.eqSAnnotation ann annotation && child body inner; _ -> False };
+    SLocalLet (Binder i name) rhs body -> case lowered of {
+      SLocalLet (Binder j other) value inner -> V.toInt i == V.toInt j &&
+        eqString name other && matchLowerSites True rhs value && matchLowerSites True body inner; _ -> False };
+    SLocalUse (Binder i _) -> case lowered of {
+      SLocalUse (Binder j _) -> V.toInt i == V.toInt j; _ -> False };
+    SApp a b -> case lowered of { SApp c d -> child a c && child b d; _ -> False };
     SLam name ann body -> case lowered of { SLam other annotation inner ->
-      eqString name other && eqMaybe E.eqSAnnotation ann annotation && matchedLower body inner; _ -> False };
-    _ -> E.eqSExprBits original lowered
+      eqString name other && eqMaybe E.eqSAnnotation ann annotation && child body inner; _ -> False };
+    SCase value arms -> case lowered of {
+      SCase other branches -> let {
+        same (SAlternative p rhs) (SAlternative q next) =
+          E.eqSPattern p q && matchLowerSites True rhs next
+      } in matchLowerSites True value other && eqList same arms branches;
+      _ -> False
+    };
+    _ -> E.eqPreparedSExprBits original lowered
   };
   -- Signed coordinates wrap in the same 64-bit domain as SourceSpan. The
   -- low six bits of each ASCII code are data; bit six marks a following group.
@@ -497,7 +527,9 @@ module Bootstrap.CrateGraph where {
   };
   -- Stream fixed-arity nodes and framed names for simple resolved source.
   -- Other annotations, scopes and source origins use the general encoder.
-  simplePackedOrigin scope origin originBytes budget input header = case (,) scope origin of {
+  simplePackedOrigin scope origin bytes budget input header =
+    if evidenceExpression isStackType input then Nothing else simplePackedFile False scope origin bytes budget input header;
+  simplePackedFile derived scope origin originBytes budget input header = case (,) scope origin of {
     (,) (SourceOrigin rank globals initialDepth _ _) (SourceSpan pkg mod file _ _ _ _) -> let {
       digit n = V.at coordinateAlphabet (V.fromInt n);
       emitNumber n rest = let {
@@ -509,21 +541,25 @@ module Bootstrap.CrateGraph where {
       walk nodes left tasks reversed line column =
         if left < 0 || nodes < 0 then Nothing else case tasks of {
           [] -> Just (concatStringList ((:) "P6" ((:) header (reverse reversed))));
-          (:) ((,,) term locals depth) rest -> let {
+          (:) ((,,) term locals@((,) bound slots) depth) rest -> let {
             step cost fields pending = walk (nodes - 1) (left - cost) pending fields line column;
             next body = (:) ((,,) body locals depth) rest;
+            lambda scope body = step (32 + Storage.v2IntLength depth) ((:) "l" reversed)
+              ((:) ((,,) body scope (depth + 1)) rest);
+            use index = step 32 (emitNumber index ((:) "b" reversed)) rest;
             named tag value = step (20 + stringUtf8Length value)
               (emitText value ((:) tag reversed)) rest
           } in case term of {
             SApp f a -> step 25 ((:) "a" reversed) ((:) ((,,) f locals depth) (next a));
-            SLam name Nothing body -> let {
-              index = depth + 1;
-              child = M.insert compareString name depth locals
-            } in step (32 + Storage.v2IntLength depth) ((:) "l" reversed) ((:) ((,,) body child index) rest);
+            SLam name Nothing body -> lambda ((,) (M.insert compareString name depth bound) slots) body;
+            SLocalLambda (Binder i _) Nothing body -> lambda ((,) bound (IM.insert (V.toInt i) depth slots)) body;
+            SLocalUse (Binder i _) -> case IM.lookup (V.toInt i) slots of {
+              Just index -> use index; Nothing -> Nothing
+            };
             SGlobal i _ -> step 40 (emitNumber (V.toInt (rank i)) ((:) "g" reversed)) rest;
-            SVar name -> case M.lookup compareString name locals of {
+            SVar name -> case M.lookup compareString name bound of {
               Just index -> if Separate.managedIntrinsicName name then named "v" name
-                else step 32 (emitNumber index ((:) "b" reversed)) rest;
+                else use index;
               Nothing -> named "v" (Q.canonicalReference globals name)
             };
             SPrimitive primitive -> step 32
@@ -536,8 +572,9 @@ module Bootstrap.CrateGraph where {
             SSourceDefinition body -> step 25 ((:) "d" reversed) (next body);
             SCallSite label (SourceSpan p m f sl sc el ec) body ->
               if eqString p pkg && eqString m mod && eqString f file then let {
-                cost = 48 + originBytes + stringUtf8Length label;
-                labelField = emitText label ((:) "s" reversed);
+                display = Q.fileSiteLabel derived (\i -> mapOptional (\n -> "local:" ++ showInt n) (IM.lookup i slots)) label body;
+                cost = 48 + originBytes + stringUtf8Length display;
+                labelField = emitText display ((:) "s" reversed);
                 afterStart = emitNumber (sc - column) (emitNumber (sl - line) labelField);
                 afterEnd = emitNumber (ec - sc) (emitNumber (el - sl) afterStart)
               } in walk (nodes - 1) (left - cost) (next body) afterEnd sl sc
@@ -545,11 +582,23 @@ module Bootstrap.CrateGraph where {
             _ -> Nothing
           }
         }
-    } in walk (min budget 65536) budget [(,,) input M.empty initialDepth] [] 0 0;
+    } in walk (min budget 65536) budget [(,,) input ((,) M.empty IM.empty) initialDepth] [] 0 0;
     _ -> Nothing
   };
   packedOrigin = packedOriginIn WrittenOrigin;
-  packedOriginIn initialScope origin originBytes initialBudget tree header = let {
+  packedOriginIn = packedOriginReading False;
+  packedOriginReading projected scope origin bytes budget body header = case scope of {
+    SourceOrigin rank env depth types typeDepth -> if evidenceExpression isStackType body
+      then packedFileOrigin False projected WrittenOrigin origin bytes budget
+        (Q.canonicalExpressionReading projected [] rank env depth types typeDepth body) header
+      else packedFileOrigin False projected scope origin bytes budget body header;
+    WrittenOrigin -> packedFileOrigin False projected scope origin bytes budget body header
+  };
+  packedFileOrigin derived projected initialScope origin originBytes initialBudget tree header = let {
+    sharedScopes = case initialScope of {
+      SourceOrigin rank _ _ _ _ -> if projected then Q.canonicalModuleScopes rank tree else emptyScopeOwnerTable;
+      WrittenOrigin -> emptyScopeOwnerTable
+    };
     -- Joining bounded pages releases framed source locations as soon as their
     -- ordinary byte costs have been charged. Keep the initial fields lazy
     -- until all nodes have been admitted.
@@ -569,10 +618,10 @@ module Bootstrap.CrateGraph where {
       0 -> (:) "=" tail; 1 -> (:) "+" tail;
       _ -> if delta == (-1) then (:) "-" tail else (:) "I" (coordinate delta tail)
     };
-    scan scope outer = let {
+    scan scope localSlots outer = let {
       collect budget pending chunks pages slots line column names locations constructors previousInteger = if budget < 0 then Nothing else case pending of {
       [] -> case outer of {
-        (:) ((,) previous items) more -> scan previous more budget items chunks pages slots line column names locations constructors previousInteger;
+        (:) ((,,) previous previousSlots items) more -> scan previous previousSlots more budget items chunks pages slots line column names locations constructors previousInteger;
         [] -> let {
           finalPages = if slots == pageNodes then pages else (:) (concatStringList (chunks [])) pages;
           version = case previousInteger of {
@@ -606,10 +655,39 @@ module Bootstrap.CrateGraph where {
               saved = M.insert compareString name (PreparedConstructor cost code ("a" ++ code) ("aa" ++ code)) constructors
             } in emit cost (withPrefix ("C" ++ Separate.pack [name])) saved
         });
-        enter nested = scan nested (case rest of { [] -> outer; _ -> (:) ((,) scope rest) outer });
+        enter nested nestedSlots = scan nested nestedSlots (case rest of { [] -> outer; _ -> (:) ((,,) scope localSlots rest) outer });
         ordinary value = let { text = Q.encodeExpression value } in
-          next (stringUtf8Length text) (\tail -> (:) "x" ((:) (Separate.pack [text]) tail)) rest
+          next (stringUtf8Length text) (\tail -> (:) "x" ((:) (Separate.pack [text]) tail)) rest;
+        -- The general writer must choose its page breaks and interned names
+        -- on the same stream as the spelling-based representation.
+        localFunction = case scope of {
+          SourceOrigin rank env depth types typeDepth ->
+            enter WrittenOrigin IM.empty budget [Q.canonicalExpressionWithScopes sharedScopes derived False localSlots projected [] rank env depth types typeDepth expr]
+              chunks pages slots line column names locations constructors previousInteger;
+          WrittenOrigin -> namedFunction
+        };
+        namedFunction = collect budget ((:) (Desugar.namedLocalFunction expr) rest)
+          chunks pages slots line column names locations constructors previousInteger
       } in case expr of {
+        SLocalLambda (Binder i _) ann b -> case scope of {
+          WrittenOrigin -> namedFunction;
+          SourceOrigin rank env depth types typeDepth -> let {
+            local = "local:" ++ showInt depth;
+            fields = Separate.pack [local,Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)];
+            child = SourceOrigin rank env (depth + 1) types typeDepth;
+            childSlots = IM.insert (V.toInt i) local localSlots
+          } in enter child childSlots (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ((:) "l" ((:) fields tail)))
+            pages (slots - 1) line column names locations constructors previousInteger
+        };
+        SLocalLet _ _ _ -> localFunction;
+        SLocalRec _ _ -> localFunction;
+        SLocalUse (Binder i _) -> case scope of {
+          SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of {
+            Just name -> named "v" name 10;
+            Nothing -> ordinary expr
+          };
+          WrittenOrigin -> ordinary expr
+        };
         SApp f a -> let {
           single = next 25 ((:) "a") ((:) f ((:) a rest));
           -- The original writer consumes the first application before it
@@ -630,10 +708,15 @@ module Bootstrap.CrateGraph where {
           SVar name -> applied "av" (case scope of {
             WrittenOrigin -> name; SourceOrigin _ env _ _ _ -> Q.canonicalReference env name
           }) 10;
-          SGlobal i _ -> case scope of {
-            SourceOrigin rank _ _ _ _ -> applied "av" (Q.ordinalToken (rank i)) 10;
+          SLocalUse (Binder i _) -> case scope of {
+            SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of {
+              Just name -> applied "av" name 10; Nothing -> single
+            };
             WrittenOrigin -> single
           };
+          SGlobal i _ -> applied "ag" (Q.ordinalToken (case scope of {
+            SourceOrigin rank _ _ _ _ -> rank i; WrittenOrigin -> i
+          })) 10;
           SPrimitive p -> applied "ap" (Primitive.primitiveName p) 11;
           _ -> single
         };
@@ -644,11 +727,16 @@ module Bootstrap.CrateGraph where {
             local = "local:" ++ showInt depth;
             fields = Separate.pack [local,Q.optional Q.encodeAnnotation (Separate.mapMaybeValue (Q.canonicalAnnotation types typeDepth) ann)];
             child = SourceOrigin rank (M.insert compareString n local env) (depth + 1) types typeDepth
-          } in enter child (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ((:) "l" ((:) fields tail)))
+          } in enter child localSlots (budget - 17 - stringUtf8Length fields) [b] (\tail -> chunks ((:) "l" ((:) fields tail)))
             pages (slots - 1) line column names locations constructors previousInteger
         };
-        SCallSite label span@(SourceSpan pkg mod file sl sc el ec) body -> case origin of {
-          SourceSpan p m f _ _ _ _ -> if eqString pkg p && eqString mod m && eqString file f then case positionSymbol label names of { (,,) code nameBytes table -> let {
+        SCallSite label span@(SourceSpan pkg mod file sl sc el ec) body -> let {
+          display = case scope of {
+            SourceOrigin _ _ _ _ _ -> Q.fileSiteLabel derived (\i -> IM.lookup i localSlots) label body;
+            WrittenOrigin -> label
+          }
+        } in case origin of {
+          SourceSpan p m f _ _ _ _ -> if eqString pkg p && eqString mod m && eqString file f then case positionSymbol display names of { (,,) code nameBytes table -> let {
             short = line == sl && sl == el;
             complete tail = let {
               width = coordinate (ec - sc) tail;
@@ -712,9 +800,16 @@ module Bootstrap.CrateGraph where {
             } in if slots < 2 || budget < cost then single else case body of {
               SVar name -> leaf "v" (case scope of { WrittenOrigin -> name;
                 SourceOrigin _ env _ _ _ -> Q.canonicalReference env name }) 10;
+              SLocalUse (Binder i _) -> case scope of {
+                SourceOrigin _ _ _ _ _ -> case IM.lookup (V.toInt i) localSlots of {
+                  Just name -> leaf "v" name 10; Nothing -> single
+                };
+                WrittenOrigin -> single
+              };
               SPrimitive primitive -> leaf "p" (Primitive.primitiveName primitive) 11;
-              SGlobal i _ -> case scope of { WrittenOrigin -> single;
-                SourceOrigin rank _ _ _ _ -> leaf "v" (Q.ordinalToken (rank i)) 10 };
+              SGlobal i _ -> leaf "g" (Q.ordinalToken (case scope of {
+                SourceOrigin rank _ _ _ _ -> rank i; WrittenOrigin -> i
+              })) 10;
               _ -> single
             }
           } in if not small then next complete locations else case IM.lookup key locations of {
@@ -723,16 +818,15 @@ module Bootstrap.CrateGraph where {
               fragment = concatStringList (complete [])
             } in next ((:) fragment) (IM.insert key (CachedLocation fragment) locations)
           } }
-            else let { fields = Separate.pack [label,Q.encodeSourceSpan span] } in
+            else let { fields = Separate.pack [display,Q.encodeSourceSpan span] } in
               next (20 + stringUtf8Length fields) (\tail -> (:) "S" ((:) fields tail)) ((:) body rest)
         };
         SVar n -> named "v" (case scope of {
           WrittenOrigin -> n; SourceOrigin _ env _ _ _ -> Q.canonicalReference env n
         }) 10;
-        SGlobal i _ -> case scope of {
-          SourceOrigin rank _ _ _ _ -> named "v" (Q.ordinalToken (rank i)) 10;
-          WrittenOrigin -> ordinary expr
-        };
+        SGlobal i _ -> named "g" (Q.ordinalToken (case scope of {
+          SourceOrigin rank _ _ _ _ -> rank i; WrittenOrigin -> i
+        })) 10;
         SConstructor name -> constructor name 0 rest;
         SPrimitive p -> named "p" (Primitive.primitiveName p) 11;
         -- The previous literal follows preorder across page and scope boundaries.
@@ -743,13 +837,13 @@ module Bootstrap.CrateGraph where {
         _ -> case scope of {
           WrittenOrigin -> ordinary expr;
           SourceOrigin rank env depth types typeDepth ->
-            enter WrittenOrigin budget [Q.canonicalExpressionWith rank env depth types typeDepth expr]
+            enter WrittenOrigin IM.empty budget [Q.canonicalExpressionWithScopes sharedScopes derived False localSlots projected [] rank env depth types typeDepth expr]
               chunks pages slots line column names locations constructors previousInteger
         }
       }
       }
     } in collect
-  } in scan initialScope [] initialBudget [tree] id [] pageNodes 0 0 M.empty IM.empty M.empty Nothing;
+  } in scan initialScope IM.empty [] initialBudget [tree] id [] pageNodes 0 0 M.empty IM.empty M.empty Nothing;
   matchingSourceMembers original lowered = case (,) original lowered of {
     (,) [(,,) name annotation body] [(,,) other next candidate] ->
       templateNodesLeft 257 body <= 0 && eqString name other && eqMaybe E.eqSAnnotation annotation next &&
@@ -797,12 +891,19 @@ module Bootstrap.CrateGraph where {
   preparedReading owned readTable create previous slots prepared = let {
     source = Source.groupOriginal prepared;
     checked = Source.groupMembers prepared;
-    sameSource = matchingSourceMembers source checked;
+    stackSites = any Q.memberObservesStack source || any Q.memberObservesStack checked;
+    sameSource = matchingSourceMembers source checked && not stackSites;
     -- The two projections have identical ordered value references when the
     -- lowered body just erases location wrappers. The final occurrence
     -- already comes from the lowered member.
     table = readTable slots prepared (if sameSource then checked else append source checked);
-    member = Q.referenceMemberReading owned table;
+    -- Parser-supplied local use labels follow the source spelling. Once the
+    -- resolved file and its lowered body exclude stack evidence, the selected
+    -- lexical slot supplies their identity across an ordinary alpha edit.
+    indexed = Source.usesIndexedTerms (Source.slotScope slots);
+    derived = owned && indexed &&
+      isJust (Source.preparedSlots prepared) && not stackSites;
+    member = Q.referenceFileMemberIn indexed derived owned table;
     token = Q.referenceToken table;
     candidate protected ((,,) role n _) = Q.node "candidate"
       [Q.encodeRole role,token n,Q.boolean (elem eqString n protected)];
@@ -817,10 +918,12 @@ module Bootstrap.CrateGraph where {
     pack = case source of {
       [(,,) _ annotation raw] -> case table of { Q.ReferenceTable _ globals ranks ->
         Q.memberTypeScope annotation (\types typeDepth ->
-          let { scope = SourceOrigin (\i -> M.get Source.compareDecl i ranks) globals 0 types typeDepth } in
-          \origin bytes budget _ header -> if owned then case simplePackedOrigin scope origin bytes budget raw header of {
+          let { scope = SourceOrigin (\i -> M.get Source.compareDecl i ranks)
+                  (if indexed then M.empty else globals) 0 types typeDepth } in
+          \origin bytes budget _ header -> if stackSites then Nothing
+            else if owned then case simplePackedFile derived scope origin bytes budget raw header of {
             Just text -> Just text;
-            Nothing -> packedOriginIn scope origin bytes budget raw header
+            Nothing -> packedFileOrigin derived True scope origin bytes budget raw header
           } else packedOriginIn scope origin bytes budget raw header)
       };
       _ -> packedOrigin
@@ -1120,7 +1223,9 @@ module Bootstrap.CrateGraph where {
   runGroupsUsing = runGroupsReading (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False);
   runGroupsReading = runCheckedGroups Nothing False;
   data CheckedRoute = OrdinaryCheck | SharedArgumentCheck | GroupedRootCheck | GroundDispatchCheck;
-  data CheckedStep = ReplayOrdinary | CheckedStep ((,) (Maybe RebuiltHash) (Maybe RebuiltHash)) State;
+  data CheckedStep = ReplayOrdinary |
+    RefinedSteps ([] ((,) ([] (V.Index Declaration)) (Source.CheckedContracts -> Either String Source.PreparedGroup))) |
+    CheckedStep ((,) (Maybe RebuiltHash) (Maybe RebuiltHash)) State;
   -- Rejection is a source/evidence decision. Cache, hash, input and publication
   -- errors remain errors on both paths. A rejected step never returns its
   -- session or its pending raw/evidence payloads to the caller.
@@ -1146,10 +1251,14 @@ module Bootstrap.CrateGraph where {
                   then try SharedArgumentCheck actual ordinary else ordinary;
                 Left _ -> ordinary
               } else ordinary
-          } in if indexed then case Source.groupedPreparedRoot prepared of {
-            Just compact -> try GroupedRootCheck ((,) slots compact) arguments;
-            Nothing -> arguments
-          } else arguments
+          } in case Source.refineInferredMixed (occurrences False) slots prepared of {
+            Left e -> ioReturn (Left e);
+            Right (Just steps) -> ioReturn (Right (RefinedSteps steps));
+            Right Nothing -> if indexed then case Source.groupedPreparedRoot prepared of {
+              Just compact -> try GroupedRootCheck ((,) slots compact) arguments;
+              Nothing -> arguments
+            } else arguments
+          }
         };
         -- Ordinary lowering can expand a row into many copies before inference.
         -- Keep it delayed until a candidate misses or its checked transaction
@@ -1164,6 +1273,7 @@ module Bootstrap.CrateGraph where {
         case result of {
           Left e -> ioReturn (Left e);
           Right ReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay");
+          Right (RefinedSteps steps) -> runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes (append steps rest) state;
           Right (CheckedStep hashes next) -> runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
         }
       }

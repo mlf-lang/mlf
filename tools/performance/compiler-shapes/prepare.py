@@ -25,6 +25,10 @@ def pack(values):
     return ''.join(str(len(x))+':'+x for x in values)
 
 
+def _ghc_pkg_quote(path):
+    return '"' + str(path).replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
 def prepare_host_package(ghc, source, producer, deps, run, *, expose_host_io=False):
     pkg=ghc.with_name('ghc-pkg');deps.mkdir()
     objects=deps/'objects';objects.mkdir();db=deps/'package-db'
@@ -42,7 +46,7 @@ def prepare_host_package(ghc, source, producer, deps, run, *, expose_host_io=Fal
     hidden = 'MLF.Host.Base MLF.Host.Async' if expose_host_io else 'MLF.Host.Base MLF.Host.IO MLF.Host.Async'
     conf.write_text('name: mlf-shape-primitives\nversion: 0.1\nid: mlf-shape-primitives-0.1\nkey: mlf-shape-primitives-0.1\n'
         f'exposed: True\nexposed-modules: {exposed}\nhidden-modules: {hidden}\n'
-        +'import-dirs: '+str(objects)+'\nlibrary-dirs: '+str(deps)+'\nhs-libraries: HSmlf-shape-primitives-0.1\ndepends: '+' '.join(ids)+'\n')
+        +'import-dirs: '+_ghc_pkg_quote(objects)+'\nlibrary-dirs: '+_ghc_pkg_quote(deps)+'\nhs-libraries: HSmlf-shape-primitives-0.1\ndepends: '+' '.join(ids)+'\n')
     run('register-package',[pkg,'--package-db',db,'register',conf])
     return db
 

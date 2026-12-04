@@ -254,7 +254,7 @@ loweredChecks root = do
               ("readCopy",T.Nothing,add(T.SVar "copy")(T.SIntLit 1))]
      scopes=M.fromList P.compareString [(n,IS.empty)|(n,_,_)<-members]
  plan<-expect "copied-definition routing"(SI.prepareSourcePlan M.empty [] [] [] scopes [] members)
- assert "copied definition selects actual whole lowered fallback"(case plan of T.Nothing->True;_->False)
+ assert "standalone named planner rejects top-level copied definition"(case plan of T.Nothing->True;_->False)
  lowered<-expect "fallback lowering"(Inference.lowerDeclarationsWithImports M.empty [] [] [] scopes [] members)
  executable<-P.getExecutablePath; compiler<-P.fileDigest executable
  let path=B.literal(root++"/lowered"); ds=Inference.loweredData lowered; values=Inference.loweredValues lowered

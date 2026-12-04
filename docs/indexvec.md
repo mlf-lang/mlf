@@ -77,6 +77,214 @@ Named class lowering, xMLF generation and the artifact writer project the
 spellings they consume from the table. Only stable names and digests enter
 artifacts and cache keys.
 
+## Renamer Invariants, Identity Domains, and Semantic Preservation
+
+The compiler separates five distinct identity domains and keeps diagnostic display
+spellings separate from both transient slots and persistent keys:
+
+- **`DeclId` (`V.Index Declaration`)**: Crate-scoped resolution slot for top-level
+  declarations, imported entities, and appended generated selectors, dictionaries,
+  and synthetic entries. Persistent artifacts and query caches never key on raw
+  `DeclId` integers; they key on stable defining identities (`crate`, `module`,
+  `namespace`, `role`, canonical `definitionName`) and deterministic per-group
+  ordinals sorted by defining identity.
+- **`BinderId` (`V.Index LocalBinder`)**: Expression-root-local lexical term slot
+  allocated per declaration RHS, instance method body, or entry expression. Each
+  root owns its own slot supply. Lambdas (`SLocalLambda`), sequential lets
+  (`SLocalLet`), recursive local groups (`SLocalRec`, pre-allocated across the
+  whole group before resolving any RHS), case/equation/as/lazy/annotated patterns
+  (`SLocalConstructorPattern`, `SLocalVariablePattern`, `SLocalAsPattern`,
+  `SLocalAnnotatedPattern`), quantified/existential parameter annotations, and
+  shared-`do` `SSharedBind` continuations all retain local term slots through
+  file inference. Two binders can share a spelling while holding distinct slots.
+- **Explicit type variables (currently string-keyed)**: Explicit `forall`,
+  existential, and class-predicate type variables are currently resolved by name
+  (via `Map String Int` during constraint generation and canonical `type:N` depth
+  positions in query keys); introducing a dedicated `TyBinderId` domain is
+  deferred to a follow-up PR under open issue `#42`.
+- **`DefiningScope` (`CandidateEnvironment`, `ScopeOwner`, `SDeclScope`)**:
+  Associates a declaration or copied helper with the instance and superclass
+  candidates visible at its defining module. Copying a helper closure into an
+  instance method shifts the method and helper local slots into disjoint ranges
+  for both binders and uses while preserving the helper's defining `DeclId` and
+  `DefiningScope` so evidence resolution observes definition-site visibility
+  rather than call-site visibility.
+- **Solver `NodeId` (and `Fresh` name allocation)**: Constraint graph nodes
+  belong to an independent solver domain. `Fresh` is a collision-free
+  name-allocation mechanism (not a separate semantic identity domain) used where
+  desugaring or lowering still emits named bindings.
+- **Desugaring and evidence boundaries**: In shared `do`, pattern variables are
+  bound only in the continuation; the action, bind method, and failure expression
+  resolve in the outer scope. Overloaded string literals resolve `fromString`
+  through the primitive facade, and overloaded string patterns carry resolved
+  `==` and `fromString` `TermRef`s through pattern matrix lowering; pattern hooks
+  (`SIndexedStringPattern` / `SOverloadedStringPattern`) always resolve in the
+  outer scope, while pattern binders scope only over the matched branch RHS or
+  continuation. Evidence selection and solving happen during
+  inference/elaboration rather than parsing or renaming.
+
+**Semantic preservation across `legacy-emlf-v1` and `shared-haskell-v1`**
+(verified by executable controls in `DeclQueryControls.hs` including `--p0-audit`,
+`SeparateCrates.hs`, `SourceCrates.hs`, `SourceChecks.hs`, and `Graphs.hs`):
+
+- *Lossless internal AST wire tags, exact structural equality, and capture-free named projection*:
+  `ArtifactStructure.toSExpr`/`fromSExpr` and `toSPattern`/`fromSPattern` preserve
+  all legacy `SExpr` (`VNode 120..140`), `SPattern` (`VNode 150..159`), and
+  `.mlfci`/`.mlfco` interface/object tags (`VNode 173, 240..244`) byte-for-byte,
+  while adding explicit lossless tags (`VNode 250..275`) for compiler-owned
+  helper and AST nodes (`Binder`, `TermRef`, `ScopeOwner`, `CandidateEnvironment`,
+  `SLocalLambda`, `SLocalLet`, `SLocalRec`, `SLocalUse`, `SGlobal`, `SDeclScope`,
+  `SGivenScope`, `SWantedScope`, `SWantedRefs`, `SBindDictionaries`,
+  `SApplyDictionaries`, `SLocalConstructorPattern`, `SLocalVariablePattern`,
+  `SLocalAnnotatedPattern`, `SLocalAsPattern`, `SIndexedStringPattern`), rejecting
+  negative index slots on decode. `BuiltinPreludeLiteral.sourceExpression` and
+  `sourcePattern` emit the same lossless constructors directly (via
+  `Bootstrap.Types.indexSlot`). In `SourceEquality`, `eqSExpr`/`eqSInstanceDecl`/
+  `eqSProgram`/`eqSourceModule` retain IEEE numeric float equality (`eqDouble`),
+  while `eqSExprBits`/`eqPreparedSExprBits`/`eqSInstanceDeclBits`/
+  `eqSProgramBits`/`eqSourceModuleBits` perform exact constructor-for-constructor
+  structural equality using IEEE bit patterns (`doubleToBits`, distinguishing
+  `+0.0` from `-0.0` and matching identical NaN payloads) matching the lossless
+  wire representation—eliminating all `$MLF.Given.*` / `$MLF.Lexical.*`
+  string-marker projection, guard recognition, and scope-erasure heuristics from
+  `Std.hs`, `Classes.hs`, `Separate.hs`, `Desugar.hs`, and `CrateQuery.hs`.
+  Scope-owner memo tables across `Dependency.hs`, `CrateQuery.hs`, and
+  `Constraint.hs` (plus direct owner comparisons in `Constraint.hs`) use the
+  injective three-track `ScopeOwnerTable` (`ModuleScope`, `InstanceScope`,
+  `GlobalScope`) and `sameScopeOwner`, preventing `Int64` wraparound collisions
+  such as `ModuleScope maxBound` vs `InstanceScope maxBound`.
+  `Desugar.namedLocalFunction` (retained for `CrateQuery.encodeExpression` and
+  `CrateGraph` `WrittenOrigin` streaming) collects non-slot named binders and
+  references (including non-empty `SDo` implicit `$MLF.Primitive.{>>,>>=,fail}`
+  operators) into a reserved set and projects `BinderId` slots with
+  capture-avoiding renaming while preserving managed call-stack fallback frame
+  names.
+  Lexical-domain traversals (`Classes.planQualifiedAt` case branches, `Dependency`
+  value/observation walkers, `Constraint.recursiveRefs`, `Surface.freeNamesRaw` —
+  which tracks lexical and declaration free names separately so lexical binders
+  never strip free `SGlobal`/`DeclRef` occurrences — `lowerStringDispatch`,
+  `Separate.hygieneWith` — which rewrites string-pattern hooks in the pre-match
+  outer scope while binding pattern variables in the row scope across `SCase`,
+  `SEquations`, and `SSharedBind` — `Prelude.freeNames`, and
+  `Standalone.rewriteExpr`) bind only `Desugar.lexicalPatternVariables` in
+  lexical namespaces, never register `SDeclScope` binders as lexical shadows, and
+  keep local-slot pattern binders in the `LocalRef` domain
+  (`Desugar.patternTermRefs`), while duplicate-pattern rejection still checks both
+  display spellings and `BinderId`s.
+  `Module.resolvePattern` resolves both equality and conversion hooks of
+  `SOverloadedStringPattern` in the enclosing lexical/module scope (retaining
+  `Resolved.OverloadedStringPattern` for global/method hooks and
+  `Resolved.CustomStringPattern` for local or callable primitive hooks while
+  rejecting unbound or reserved sentinel hooks), and `Resolved.namedExpr` /
+  `Resolved.indexedIn` bind `PrimitiveHook` targets to fresh `$MLF.PrimHook.*`
+  primitive aliases (avoiding capture by same-named local or top-level
+  definitions) while `Resolved.indexedFallback` keeps binders, local uses, and
+  custom hooks in one capture-avoiding namespace, maps unbound local slots to
+  reserved `$MLF.Primitive.free-local:` names, and preserves both same-slot and
+  same-spelling duplicate collisions within a binding group.
+  `Constraint.resolveCandidateEnvironmentIn` (every `CandidateMemo` mode and
+  shared-table hit), `InferenceUnit`, and `CrateQuery` enforce decl-only module
+  bases and reject arbitrary bare `SWanted` holes in `Classes.hs` with no
+  string-marker exceptions.
+  Persistent `.mlfci`/`.mlfco` artifacts do not carry raw source method bodies.
+- *Recursive generalization, managed intrinsics, and evidence barriers*:
+  `Classes.ordinaryRecursiveSource`, `Classes.methodScopeReads`,
+  `Classes.managedExpression`, `Classes.eraseCallSites`, `Classes.planQualifiedAt`,
+  and `Classes.planQualifiedFunction` handle signatures, `CheckRecursive`,
+  qualified/managed annotations (including annotated patterns),
+  `SSourceDefinition`, `SDeclScope`, `SGivenScope`, `SBindDictionaries`, and
+  `SChecked` consistently across `SLocal*` and named forms. Batched dictionary
+  binders (`SBindDictionaries`) and `SGivenScope` preserve `$MLF.Stack.callStack`
+  translation in both value and function positions identically to expanded nested
+  `SLam` chains through both `InferenceUnit.compileLoweredGroup` and
+  `Classes.lowerSeparateClasses`. Owned dictionary batching (`SBindDictionaries`
+  for eight or more owned dictionaries) applies uniformly to `SLocalLet` and
+  `SLet`.
+- *Strict evaluation and first-error order*: Under the tested `legacy-emlf-v1`
+  and `shared-haskell-v1` controls, slot-addressed resolution and lowering
+  preserve left-to-right binding evaluation, case/equation row priority,
+  irrefutable lazy-pattern demand order, and first-diagnostic order.
+- *Cache-key discrimination and packed-stream agreement*:
+  `CrateQuery.canonicalExpressionIn`, `canonicalPatternIn` (keeping outer scope
+  for string-pattern hooks separate from pattern-bound scope for pattern binders,
+  preserving `SIndexedStringPattern` `DeclRef` vs `LexicalRef` domains and
+  observable call-site spellings, and preserving duplicate spelling/slot
+  identities within a single pattern or equation row), and `canonicalRecursiveIn`
+  thread `(slots, env, depth)` across every `SExpr` and `SPattern` constructor,
+  canonicalizing bound `SLocalUse`/`LocalRef` by unified lexical depth and
+  unbound `LocalRef`/`SLocalUse` deterministically by display hint (never raw
+  `BinderId` integers). Only ordinary `SVar` and overloaded string-pattern hooks
+  that lower to `SVar` apply the managed `$MLF.Stack.callStack` intrinsic
+  special-case in `CrateQuery`; type variables (`STVar`, `SAnnotation`, datatype
+  `Parameter`/`Quantified` fields), `SApplyDictionaries` callees and arguments,
+  and evidence frames always canonicalize strictly in their domain.
+  Matching `Constraint.hs` and `ImportedRoot.hs`, `CrateQuery` and `CrateGraph`
+  keep declaration-domain references (`SGlobal` encoded under `"decl"`, and
+  `DeclRef` encoded as `"decl:<ordinal>"` inside the shared `"wanted-refs"`
+  first-use scope pool for both `SWantedRefs` and projected `SWantedScope`, and
+  as `DeclRef` in `SApplyDictionaries` / `SIndexedStringPattern`) strictly
+  disjoint from lexical references (`SVar` under `"variable"`, `LexicalRef`
+  tagged `"local:<k>"`/`"ref:<ordinal>"`/`"global:<name>"`) and bare `SWanted`
+  (`"wanted"`), and initialize lexical `env` to `M.empty` whenever
+  `Source.usesIndexedTerms` is true (`LoweredOrigin` and `ResolvedOrigin`) so
+  declaration-table spellings never alias unbound lexical references in
+  `compileLoweredIn` and mixed-in `DeclRef` slots never alias lexical references
+  in `prepareSourcePlan -> compileFile`.
+  In `Constraint.hs`, `wanted` validates its evidence candidates before looking
+  up the dictionary datatype; entering `SGivenScope` resolves its candidate
+  names immediately in the entry lexical environment and omits the validation
+  frame in `CrateQuery` only when an unconditional leading wanted site
+  (`Std.leadingGivenObserved`) validates every resolved entry given in exact
+  left-to-right entry order before any earlier potentially failing term. Both
+  `CrateGraph.packedOriginReading False` (`packedOriginIn`) and `True` share this
+  canonicalization for `SourceOrigin` inputs so packed streams agree with
+  canonical written encodings and separate bound from free local slots and
+  declaration from lexical references. Together with stable defining-identity
+  ordinals, `Scope`/`Binding` digests, and executable `compilerHash`, cache keys
+  isolate distinct local, declaration, pattern-hook, and evidence-frame captures
+  across cold/warm query compilation.
+
+**Parsed mixed-SCC reachability and production file routing:**
+
+Neither text-profile parser (`legacy-emlf-v1` nor `shared-haskell-v1` in
+`Bootstrap.Parser`) emits `SSourceDefinition`. `Bootstrap.Module` delivers each
+top-level user declaration RHS unchanged to the resolver; only instance-method
+closure attaches `SSourceDefinition`, and only inside instance method bodies:
+inherited instances run through `Surface.closeSourceInstance`, while local
+instances run through `Surface.closeIndexedInstance (Surface.helperEdgeScope edges)`
+(and named compatibility plans use `Separate.closeInstance`). Because
+`closeIndexedInstance` recursively absorbs reachable local helpers into the
+instance method body, ordinary parsed top-level user definitions never carry
+top-level `copied` markers, and absorbed local helpers leave no back-edge into a
+mutual SCC with the instance dictionary. In `DeclQueryControls.hs`, the parsed
+recursive-instance file test compiles, links, and runs to `35` across 6
+single-member SCCs (cold and warm, re-inferring 1 group on a `main` edit), while
+the multi-member `f,g,dictionary` genuine mixed-SCC positive control is verified
+directly by the internal resolved fixture. Whenever closure-boundary
+preconditions leave an unabsorbed cycle between source declarations and generated
+dictionaries (for example, explicit signatures, imported methods, unabsorbed
+recursive helpers, or conservative dictionary edges), ordinary file compilation
+(`Crate.prepareFileCrate` -> `CrateSession.PlannedCrate` ->
+`CrateGraph.compileFileQueries`) handles that mixed SCC directly inside the
+single indexed pipeline without whole-crate fallback, retaining member IDs,
+conservative protection, deferred evidence edges, and post-inference
+`SourceInference.refineInferredMixed` refinement within the component.
+
+**Remaining follow-up work under open issue `#42`:**
+
+- Explicit `forall`, existential, and class-predicate type variables still resolve
+  through string maps (`Map String Int` during constraint generation); a
+  dedicated `TyBinderId` domain is deferred to a follow-up PR under `#42`.
+- Ordinary file loading still runs `Separate.cleanParsedReserving` before module
+  resolution, and lowered dictionary parameters (`SBindDictionaries`), refutable
+  `shared-do` temporaries, lazy-pattern witnesses, and `deferredEvidenceWorker`
+  still allocate `Fresh` spellings rather than typed local slots; removing that
+  pre-pass and migrating those generated binders are tracked under `#42`.
+- Unifying class-header validation and conditional instance-method construction
+  (`Classes.canonicalSourceHeaders` and `Classes.prepareClassesWithHeaders`) so
+  ordinary file compilation validates class headers once is also tracked under
+  `#42`.
+
 Initial manifest discovery works in IO and identifies local packages by
 canonical path, releases by digest, and conflicts by their names. This phase
 precedes ID assignment so its cycle and path diagnostics still use the original

@@ -15,6 +15,7 @@ module Bootstrap.NativeCrate
   import qualified Bootstrap.Set as S;
   import qualified Bootstrap.IndexVec as V;
   import qualified Bootstrap.CrateArtifact as A;
+  import qualified Bootstrap.Module as Modules;
   import qualified Bootstrap.OpenFragment as Open;
   import qualified Bootstrap.Separate as Separate;
   import qualified Bootstrap.Constraint as C;
@@ -81,16 +82,16 @@ module Bootstrap.NativeCrate
     (range 0 (length signatures - 1)) signatures;
   closeBodies state entry = foldEither (\rest spine -> Separate.graft spine rest) entry (A.fragmentBodies state);
   -- Keep the native factory's parameter order and types. A positively
-  -- identified primitive is already a function value, including when an
-  -- import is passed on or only partially applied.
+  -- identified provider function can also replace a partial or first-class
+  -- import. Freshen its binders before adding it to this factory.
   bindParameters :: Map String Unfolding -> Int -> [] ((,) String ((,) XName XType)) -> XTerm -> (,) Int XTerm;
   bindParameters templates serial rows body = let {
     bind ((,,) next parameters scoped) ((,) key ((,) name ty)) =
       case M.lookup compareString key templates of {
-        Just (PrimitiveUnfolding primitive) -> let { unused = XName next "nativePrimitiveArgument" }
+        Just (Unfolding UnfoldingPrimitive rhs) -> let { unused = XName next "nativePrimitiveArgument" }
           in (,,) (advanceIdentity next 1) ((:) ((,) unused ty) parameters)
-            (XLet name (XPrimitive primitive []) scoped);
-        Just (ClosedFunction rhs) -> let {
+            (XLet name rhs scoped);
+        Just (Unfolding UnfoldingFunction rhs) -> let {
           unused = XName next "nativeFunctionArgument";
           fresh = Separate.freshObject (advanceIdentity next 1) rhs
         } in (,,) (fst fresh) ((:) ((,) unused ty) parameters) (XLet name (snd fresh) scoped);
@@ -104,42 +105,97 @@ module Bootstrap.NativeCrate
   -- fragment and rewriting on the linked (freshened) term use the same walk.
   -- The two projections are lazy: discovery needs no rebuilt syntax, and
   -- code generation needs no list of candidate names.
-  tailSites :: IntMap ((,,) XName Int IntSet) -> IntSet -> XTerm -> (,) XTerm ([] XName);
+  data UnfoldingKind =
+    UnfoldingForward Int IntSet |
+    UnfoldingSelector |
+    UnfoldingDictionary |
+    UnfoldingPrimitive |
+    UnfoldingFunction;
+  data Unfolding = Unfolding UnfoldingKind XTerm;
+  hasRecursiveTail :: IntSet -> XErased -> Bool;
+  hasRecursiveTail recursive expr = case expr of {
+    XEVar n -> IS.member (X.nameId n) recursive;
+    XEAbs _ body -> hasRecursiveTail recursive body;
+    XELet _ rhs body -> hasRecursiveTail recursive rhs || hasRecursiveTail recursive body;
+    XELetRec defs body -> let {
+      inside = foldlStrict (\seen ((,) n _) -> IS.insert (X.nameId n) seen) recursive defs
+    } in hasRecursiveTail inside body || any (\((,) _ rhs) -> hasRecursiveTail inside rhs) defs;
+    XECase _ arms -> any (\(XErasedAlternative _ rhs) -> hasRecursiveTail recursive rhs) arms;
+    XEApp _ _ -> case X.applications expr of {
+      (,) (XEPrimitive PIfThenElse) [_,yes,no] ->
+        hasRecursiveTail recursive yes || hasRecursiveTail recursive no;
+      (,) (XEPrimitive PSeq) [_,rhs] -> hasRecursiveTail recursive rhs;
+      (,) (XEVar n) args -> IS.member (X.nameId n) recursive || any (hasRecursiveTail recursive) args;
+      (,) fn args -> hasRecursiveTail recursive fn || any (hasRecursiveTail recursive) args
+    };
+    _ -> False
+  };
+  firstArgHead :: [] XErased -> Maybe XName;
+  firstArgHead args = case args of {
+    (:) first _ -> case X.applications first of {
+      (,) (XEVar n) [] -> Just n;
+      _ -> Nothing
+    };
+    [] -> Nothing
+  };
+  tailSites :: IntMap ((,) XName UnfoldingKind) -> IntSet -> XTerm -> (,) XTerm ([] XName);
   tailSites aliases recursive term = let {
     walk = tailSites aliases recursive;
     plain = (,) term [];
     mapBody build body = let { part = walk body } in (,) (build (fst part)) (snd part);
-    -- Discover candidate imports from actual paths to a recursive call.
-    -- During rewriting, each hop must be a saturated, checked unfolding
-    -- whose body can return this particular argument.
-    discover value = case callParts value [] of {
-      Just ((,) name args) -> if null args then (,) False [] else
-        if IS.member (X.nameId name) recursive then (,) True [] else let {
-          paths = filter fst (map discover args)
-        } in if null paths then (,) False [] else (,) True ((:) name (concatMap snd paths));
-      Nothing -> (,) False []
+    walkCall expr = case expr of {
+      XApp f a -> let { left = walkCall f; right = walk a }
+        in (,) (XApp (fst left) (fst right)) (append (snd left) (snd right));
+      XTypeApp f p -> let { left = walkCall f } in (,) (XTypeApp (fst left) p) (snd left);
+      XTypeAbs tv bound f -> let { left = walkCall f } in (,) (XTypeAbs tv bound (fst left)) (snd left);
+      XWithData ds f -> let { left = walkCall f } in (,) (XWithData ds (fst left)) (snd left);
+      XInstantiationSpine h rows -> let {
+        parts = map (\((,,) c r arg) -> let { part = walk arg } in (,) ((,,) c r (fst part)) (snd part)) rows
+      } in (,) (XInstantiationSpine h (map fst parts)) (concatMap snd parts);
+      _ -> walk expr
     };
-    rewrite value = let { unchanged = (,) False value } in case callParts value [] of {
-      Just ((,) name args) -> if null args then unchanged else
-        if IS.member (X.nameId name) recursive then (,) True value else
-        case IM.lookup (X.nameId name) aliases of {
-          Just ((,,) alias arity forwarded) -> if length args /= arity then unchanged else let {
-            one ((,) index arg) = if IS.member index forwarded then rewrite arg else (,) False arg;
-            parts = map one (indexed args)
-          } in if any fst parts then (,) True (replaceCall alias (reverse (map snd parts)) value)
-               else unchanged;
-          Nothing -> unchanged
+    call = if IS.null recursive then plain else let {
+      descended = walkCall term;
+      rebuilt = fst descended;
+      innerNames = snd descended
+    } in case X.applications (X.erase rebuilt) of {
+      (,) (XEVar name) args ->
+        if not (any (hasRecursiveTail recursive) args) then (,) rebuilt innerNames
+        else if IM.null aliases then let {
+          requested = case firstArgHead args of {
+            Just dictName -> (:) name ((:) dictName innerNames);
+            Nothing -> (:) name innerNames
+          }
+        } in (,) rebuilt requested
+        else case IM.lookup (X.nameId name) aliases of {
+          Just ((,) alias (UnfoldingForward arity forwarded)) ->
+            if length args >= arity &&
+              any (\row -> IS.member (fst row) forwarded && hasRecursiveTail recursive (snd row)) (indexed args)
+            then (,) (replaceCallHead alias rebuilt) ((:) alias innerNames)
+            else (,) rebuilt innerNames;
+          Just ((,) alias UnfoldingSelector) -> case args of {
+            (:) _ restArgs@((:) _ _) ->
+              if any (hasRecursiveTail recursive) restArgs
+              then (,) (replaceCallHead alias rebuilt) ((:) alias innerNames)
+              else (,) rebuilt innerNames;
+            _ -> (,) rebuilt innerNames
+          };
+          _ -> (,) rebuilt innerNames
         };
-      Nothing -> unchanged
-    };
-    call = if IS.null recursive then plain else (,) (snd (rewrite term)) (snd (discover term))
+      _ -> (,) rebuilt innerNames
+    }
   } in case term of {
     XTypeAbs n ty body -> mapBody (XTypeAbs n ty) body;
     XTypeApp body proof -> mapBody (\rhs -> XTypeApp rhs proof) body;
     XAbs n ty body -> mapBody (XAbs n ty) body;
     XWithData ds body -> mapBody (XWithData ds) body;
-    XLet n rhs body -> let { value = walk rhs; rest = walk body }
-      in (,) (XLet n (fst value) (fst rest)) (append (snd value) (snd rest));
+    XLet n rhs body -> let {
+      value = walk rhs;
+      inner = if IS.null recursive || not (hasRecursiveTail recursive (X.erase rhs))
+        then recursive
+        else IS.insert (X.nameId n) recursive;
+      rest = tailSites aliases inner body
+    } in (,) (XLet n (fst value) (fst rest)) (append (snd value) (snd rest));
     XLetRec defs body -> let {
       group = foldlStrict (\known ((,,) n _ _) -> IS.insert (X.nameId n) known) recursive defs;
       visit ((,,) n ty rhs) = let { part = tailSites aliases group rhs }
@@ -165,112 +221,554 @@ module Bootstrap.NativeCrate
     _ -> plain
   };
   indexed xs = mapIndexed (\i x -> (,) i x) xs;
-  callParts :: XTerm -> [] XTerm -> Maybe ((,) XName ([] XTerm));
-  callParts term args = case term of {
-    XVarTerm name -> Just ((,) name args);
-    XInstantiationSpine name _ -> Just ((,) name args);
-    XTypeApp f _ -> callParts f args;
-    XApp f a -> callParts f ((:) a args);
-    _ -> Nothing
-  };
-  replaceCall alias arguments term = case term of {
+  replaceCallHead alias term = case term of {
     XVarTerm _ -> XVarTerm alias;
-    XTypeApp f p -> XTypeApp (replaceCall alias arguments f) p;
-    XApp f _ -> case arguments of {
-      (:) a rest -> XApp (replaceCall alias rest f) a;
-      [] -> term
-    };
+    XTypeApp f p -> XTypeApp (replaceCallHead alias f) p;
+    XTypeAbs tv bound f -> XTypeAbs tv bound (replaceCallHead alias f);
+    XWithData ds f -> XWithData ds (replaceCallHead alias f);
+    XApp f a -> XApp (replaceCallHead alias f) a;
     XInstantiationSpine _ rows -> XInstantiationSpine alias rows;
     _ -> term
   };
+  replaceDictionaries :: IntMap XName -> XTerm -> (,) XTerm ([] XName);
+  replaceDictionaries dicts term = if IM.null dicts then (,) term [] else let {
+    dropId n table = IM.delete (X.nameId n) table;
+    dropIds ns table = foldlStrict (\acc n -> dropId n acc) table ns;
+    walk table expr = case expr of {
+      XVarTerm n -> case IM.lookup (X.nameId n) table of {
+        Just alias -> (,) (XVarTerm alias) [alias];
+        Nothing -> (,) expr []
+      };
+      XAbs n ty body -> let { part = walk (dropId n table) body } in (,) (XAbs n ty (fst part)) (snd part);
+      XApp f a -> let { l = walk table f; r = walk table a } in (,) (XApp (fst l) (fst r)) (append (snd l) (snd r));
+      XTypeAbs tv bound body -> let { part = walk table body } in (,) (XTypeAbs tv bound (fst part)) (snd part);
+      XTypeApp body proof -> let { part = walk table body } in (,) (XTypeApp (fst part) proof) (snd part);
+      XInstantiationSpine h rows -> let {
+        headPart = case IM.lookup (X.nameId h) table of {
+          Just alias -> (,) alias [alias];
+          Nothing -> (,) h []
+        };
+        rowParts = map (\((,,) c r arg) -> let { part = walk table arg } in (,) ((,,) c r (fst part)) (snd part)) rows
+      } in (,) (XInstantiationSpine (fst headPart) (map fst rowParts)) (append (snd headPart) (concatMap snd rowParts));
+      XLet n rhs body -> let { l = walk table rhs; r = walk (dropId n table) body }
+        in (,) (XLet n (fst l) (fst r)) (append (snd l) (snd r));
+      XLetRec defs body -> let {
+        inner = dropIds (map (\((,,) n _ _) -> n) defs) table;
+        parts = map (\((,,) n ty rhs) -> let { part = walk inner rhs } in (,) ((,,) n ty (fst part)) (snd part)) defs;
+        rest = walk inner body
+      } in (,) (XLetRec (map fst parts) (fst rest)) (append (concatMap snd parts) (snd rest));
+      XCase subject ty arms -> let {
+        s = walk table subject;
+        parts = map (\(XAlternative pat rhs) -> let { part = walk (dropIds (X.patternNames pat) table) rhs }
+          in (,) (XAlternative pat (fst part)) (snd part)) arms
+      } in (,) (XCase (fst s) ty (map fst parts)) (append (snd s) (concatMap snd parts));
+      XWithData ds body -> let { part = walk table body } in (,) (XWithData ds (fst part)) (snd part);
+      _ -> (,) expr []
+    }
+  } in walk dicts term;
+  data BuiltinBinaryOp =
+    BuiltinOr | BuiltinAnd | BuiltinAddInt | BuiltinSubInt | BuiltinMulInt |
+    BuiltinQuotInt | BuiltinRemInt | BuiltinEqInt | BuiltinNeInt |
+    BuiltinLtInt | BuiltinGtInt | BuiltinLeInt | BuiltinGeInt |
+    BuiltinConcatString;
+  data BuiltinUnaryOp = BuiltinNegateInt;
+  boolType :: XType;
+  boolType = XCon "Bool" [];
+  intType :: XType;
+  intType = XCon "Int" [];
+  stringType :: XType;
+  stringType = XCon "String" [];
+  boolBinaryType :: XType;
+  boolBinaryType = XArrow boolType (XArrow boolType boolType);
+  intBinaryType :: XType;
+  intBinaryType = XArrow intType (XArrow intType intType);
+  intCompareType :: XType;
+  intCompareType = XArrow intType (XArrow intType boolType);
+  stringBinaryType :: XType;
+  stringBinaryType = XArrow stringType (XArrow stringType stringType);
+  intUnaryType :: XType;
+  intUnaryType = XArrow intType intType;
+  builtinPrimitiveKey :: String -> String;
+  builtinPrimitiveKey spelling = A.definitionName A.builtinCrateIdentity (Modules.Entity "MLF.Primitive" spelling Modules.Value);
+  builtinOrKey :: String;
+  builtinOrKey = builtinPrimitiveKey "||";
+  builtinAndKey :: String;
+  builtinAndKey = builtinPrimitiveKey "&&";
+  builtinBinaryTable :: Map String ((,) XType BuiltinBinaryOp);
+  builtinBinaryTable = M.fromList compareString [
+    (,) builtinOrKey ((,) boolBinaryType BuiltinOr),
+    (,) builtinAndKey ((,) boolBinaryType BuiltinAnd),
+    (,) (builtinPrimitiveKey "+") ((,) intBinaryType BuiltinAddInt),
+    (,) (builtinPrimitiveKey "-") ((,) intBinaryType BuiltinSubInt),
+    (,) (builtinPrimitiveKey "*") ((,) intBinaryType BuiltinMulInt),
+    (,) (builtinPrimitiveKey "/") ((,) intBinaryType BuiltinQuotInt),
+    (,) (builtinPrimitiveKey "%") ((,) intBinaryType BuiltinRemInt),
+    (,) (builtinPrimitiveKey "==") ((,) intCompareType BuiltinEqInt),
+    (,) (builtinPrimitiveKey "/=") ((,) intCompareType BuiltinNeInt),
+    (,) (builtinPrimitiveKey "<") ((,) intCompareType BuiltinLtInt),
+    (,) (builtinPrimitiveKey ">") ((,) intCompareType BuiltinGtInt),
+    (,) (builtinPrimitiveKey "<=") ((,) intCompareType BuiltinLeInt),
+    (,) (builtinPrimitiveKey ">=") ((,) intCompareType BuiltinGeInt),
+    (,) (builtinPrimitiveKey "++") ((,) stringBinaryType BuiltinConcatString)];
+  builtinNegateKey :: String;
+  builtinNegateKey = builtinPrimitiveKey "negate";
+  isLoweredBuiltinKey :: String -> Bool;
+  isLoweredBuiltinKey key = M.member compareString key builtinBinaryTable || eqString key builtinNegateKey;
+  data BuiltinOps = BuiltinOps (IntMap BuiltinBinaryOp) (IntMap BuiltinUnaryOp);
+  builtinOps :: Map String A.CrateInterface -> [] ((,) String ((,) XName XType)) -> BuiltinOps;
+  builtinOps byName imports =
+    if not (M.member compareString A.builtinCrateIdentity byName) then BuiltinOps IM.empty IM.empty
+    else foldlStrict (\((BuiltinOps bins uns)) ((,) key ((,) name ty)) ->
+      case M.lookup compareString key builtinBinaryTable of {
+        Just ((,) expected op) -> if T.alphaEq ty expected
+          then BuiltinOps (IM.insert (X.nameId name) op bins) uns
+          else BuiltinOps bins uns;
+        Nothing -> if eqString key builtinNegateKey && T.alphaEq ty intUnaryType
+          then BuiltinOps bins (IM.insert (X.nameId name) BuiltinNegateInt uns)
+          else BuiltinOps bins uns
+      }) (BuiltinOps IM.empty IM.empty) imports;
+  plainBuiltinVar :: XTerm -> Maybe XName;
+  plainBuiltinVar term = case term of {
+    XVarTerm n -> Just n;
+    XTypeApp inner XRefl -> plainBuiltinVar inner;
+    _ -> Nothing
+  };
+  applyBuiltinBinary :: BuiltinBinaryOp -> XTerm -> XTerm -> XTerm;
+  applyBuiltinBinary op a b = case op of {
+    BuiltinOr -> XApp (XApp (XApp (XPrimitive PIfThenElse [boolType]) a) (XBoolTerm True)) b;
+    BuiltinAnd -> XApp (XApp (XApp (XPrimitive PIfThenElse [boolType]) a) b) (XBoolTerm False);
+    BuiltinAddInt -> XApp (XApp (XPrimitive PAddInt []) a) b;
+    BuiltinSubInt -> XApp (XApp (XPrimitive PSubInt []) a) b;
+    BuiltinMulInt -> XApp (XApp (XPrimitive PMulInt []) a) b;
+    BuiltinQuotInt -> XApp (XApp (XPrimitive PQuotInt []) a) b;
+    BuiltinRemInt -> XApp (XApp (XPrimitive PRemInt []) a) b;
+    BuiltinEqInt -> XApp (XApp (XPrimitive PEqInt []) a) b;
+    BuiltinNeInt -> XApp (XApp (XApp (XPrimitive PIfThenElse [boolType])
+      (XApp (XApp (XPrimitive PEqInt []) a) b)) (XBoolTerm False)) (XBoolTerm True);
+    BuiltinLtInt -> XApp (XApp (XPrimitive PLtInt []) a) b;
+    BuiltinGtInt -> XApp (XApp (XPrimitive PLtInt []) b) a;
+    BuiltinLeInt -> XApp (XApp (XApp (XPrimitive PIfThenElse [boolType])
+      (XApp (XApp (XPrimitive PLtInt []) b) a)) (XBoolTerm False)) (XBoolTerm True);
+    BuiltinGeInt -> XApp (XApp (XApp (XPrimitive PIfThenElse [boolType])
+      (XApp (XApp (XPrimitive PLtInt []) a) b)) (XBoolTerm False)) (XBoolTerm True);
+    BuiltinConcatString -> XApp (XApp (XPrimitive PConcatString []) a) b
+  };
+  applyBuiltinUnary :: BuiltinUnaryOp -> XTerm -> XTerm;
+  applyBuiltinUnary op a = case op of {
+    BuiltinNegateInt -> XApp (XApp (XPrimitive PSubInt []) (XIntTerm 0)) a
+  };
+  lowerBuiltinPrimitives :: BuiltinOps -> XTerm -> XTerm;
+  lowerBuiltinPrimitives (BuiltinOps binaries unaries) term =
+    if IM.null binaries && IM.null unaries then term else let {
+    dropId n bins uns = (,) (IM.delete (X.nameId n) bins) (IM.delete (X.nameId n) uns);
+    dropIds ns bins uns = foldlStrict (\((,) bs us) n -> dropId n bs us) ((,) bins uns) ns;
+    walk bins uns expr = case expr of {
+      XApp (XApp fn first) second -> case plainBuiltinVar fn of {
+        Just n -> case IM.lookup (X.nameId n) bins of {
+          Just op -> applyBuiltinBinary op (walk bins uns first) (walk bins uns second);
+          Nothing -> XApp (walk bins uns (XApp fn first)) (walk bins uns second)
+        };
+        Nothing -> XApp (walk bins uns (XApp fn first)) (walk bins uns second)
+      };
+      XApp fn arg -> case plainBuiltinVar fn of {
+        Just n -> case IM.lookup (X.nameId n) uns of {
+          Just op -> applyBuiltinUnary op (walk bins uns arg);
+          Nothing -> XApp (walk bins uns fn) (walk bins uns arg)
+        };
+        Nothing -> XApp (walk bins uns fn) (walk bins uns arg)
+      };
+      XAbs n ty body -> case dropId n bins uns of { (,) bs us -> XAbs n ty (walk bs us body) };
+      XTypeAbs tv bound body -> XTypeAbs tv bound (walk bins uns body);
+      XTypeApp body proof -> XTypeApp (walk bins uns body) proof;
+      XInstantiationSpine head rows -> XInstantiationSpine head
+        (map (\((,,) c r arg) -> (,,) c r (walk bins uns arg)) rows);
+      XLet n rhs body -> case dropId n bins uns of {
+        (,) bs us -> XLet n (walk bins uns rhs) (walk bs us body)
+      };
+      XLetRec defs body -> case dropIds (map (\((,,) n _ _) -> n) defs) bins uns of {
+        (,) bs us -> XLetRec (map (\((,,) n ty rhs) -> (,,) n ty (walk bs us rhs)) defs) (walk bs us body)
+      };
+      XCase subject ty arms -> XCase (walk bins uns subject) ty
+        (map (\(XAlternative pat rhs) -> case dropIds (X.patternNames pat) bins uns of {
+          (,) bs us -> XAlternative pat (walk bs us rhs)
+        }) arms);
+      XWithData ds body -> XWithData ds (walk bins uns body);
+      _ -> expr
+    }
+  } in walk binaries unaries term;
   unfoldingRequests :: A.CrateObject -> Set String;
   unfoldingRequests object = case object of {
-    A.OpenCrateObject _ package -> S.fromList compareString (concatMap
+    A.OpenCrateObject _ package -> S.fromList compareString (filter (compose not isLoweredBuiltinKey) (concatMap
       (\row -> let { fragment = snd row;
-                     imports = IM.fromList (map (\p -> (,) (X.nameId (fst p)) (X.nameHint (fst p))) (Open.parameters fragment)) }
-        in mapMaybe (\n -> IM.lookup (X.nameId n) imports) (snd (tailSites IM.empty IS.empty (Open.body fragment))))
-      (Open.packageFragments package));
+                     imports = IM.fromList (map (\p -> (,) (X.nameId (fst p)) (X.nameHint (fst p))) (Open.parameters fragment));
+                     requested = mapMaybe (\n -> IM.lookup (X.nameId n) imports) (snd (tailSites IM.empty IS.empty (Open.body fragment)));
+                     needsDicts = any (\k -> A.startsWith "select_" k || A.startsWith "super_" k) requested;
+                     dicts = if not needsDicts then [] else
+                       filter (A.startsWith "instance_") (mapMaybe (\n -> IM.lookup (X.nameId n) imports)
+                         (Traversal.freeNames (Open.body fragment)))
+                   } in append requested dicts)
+      (Open.packageFragments package)));
     _ -> S.empty
   };
-  -- A small closed function may forward different arguments through a case.
-  -- Keep the original checked syntax; substituting its real definition
-  -- retains strictness, type applications and sharing of repeated arguments.
+  -- A small closed function may forward or tail-call different arguments
+  -- through a case. Keep the original checked syntax; substituting its real
+  -- definition retains strictness, type applications and sharing of arguments.
+  stripCoercion :: XErased -> XErased;
+  stripCoercion expr = case expr of {
+    XEApp (XEAbs c (XEVar c')) inner -> if X.equalName c c' then stripCoercion inner else expr;
+    _ -> expr
+  };
+  forwardedArguments :: [] ((,) Int XName) -> XErased -> IntSet;
   forwardedArguments args body = let {
-    visit expr rest = case expr of {
-      XEVar n -> case find (\row -> X.equalName n (snd row)) args of {
-        Just row -> (:) (fst row) rest;
+    argIndex n = case find (\row -> X.equalName n (snd row)) args of {
+      Just row -> Just (fst row);
+      Nothing -> Nothing
+    };
+    visit expr rest = case stripCoercion expr of {
+      XEVar n -> case argIndex n of {
+        Just i -> (:) i rest;
         Nothing -> rest
       };
+      XEAbs _ inner -> visit inner rest;
+      XELet _ _ inner -> visit inner rest;
       XECase _ arms -> foldr (\(XErasedAlternative _ rhs) more -> visit rhs more) rest arms;
-      _ -> case X.applications expr of {
+      XEApp _ _ -> case X.applications (stripCoercion expr) of {
         (,) (XEPrimitive PIfThenElse) [_,yes,no] -> visit yes (visit no rest);
         (,) (XEPrimitive PSeq) [_,rhs] -> visit rhs rest;
+        (,) (XEVar n) callArgs -> case argIndex n of {
+          Just i -> (:) i rest;
+          Nothing -> foldr visit rest callArgs
+        };
+        (,) (XEConstructor _) callArgs -> foldr visit rest callArgs;
         _ -> rest
-      }
+      };
+      _ -> rest
     }
   } in IS.fromList (visit body []);
-  data Unfolding = Unfolding Int IntSet XTerm | PrimitiveUnfolding Primitive | ClosedFunction XTerm;
+  isDictionarySelector :: XErased -> Bool;
+  isDictionarySelector expr = case stripCoercion expr of {
+    XEAbs param body -> let {
+      matchesCase target arms = case arms of {
+        [XErasedAlternative (XConstructorPattern _ fields) (XEVar result)] ->
+          any (\f -> case f of { Just n -> X.equalName n result; Nothing -> False }) fields;
+        _ -> False
+      };
+      check inner = case stripCoercion inner of {
+        XELet alias rhs rest -> case stripCoercion rhs of {
+          XEVar v -> if X.equalName v param then case stripCoercion rest of {
+            XECase (XEVar subject) arms -> X.equalName alias subject && matchesCase subject arms;
+            _ -> False
+          } else False;
+          _ -> False
+        };
+        XECase (XEVar subject) arms -> X.equalName param subject && matchesCase subject arms;
+        _ -> False
+      }
+    } in check body;
+    _ -> False
+  };
+  -- Only pure functions/scalar literals (no heap constructor allocation, no
+  -- recursive thunk rings) and pure compiler-generated class dictionaries
+  -- (`instance_*` built with `Make_*` whose fields are pure functions/dicts)
+  -- may enter the cross-crate unfolding pool. Non-value CAFs and user data
+  -- constructors/rings must never be duplicated into a consumer crate.
+  isClassSelectorKey :: String -> Bool;
+  isClassSelectorKey key = A.startsWith "select_" key || A.startsWith "super_" key;
+  peelPureBeta :: (XName -> Bool) -> (XName -> Bool) -> XErased -> [] XErased -> Bool;
+  peelPureBeta isDictVar isClassSelector fn args = case args of {
+    [] -> isPureFunction isDictVar isClassSelector fn;
+    (:) arg rest -> case stripCoercion fn of {
+      XEAbs _ body ->
+        isPureFunction isDictVar isClassSelector arg &&
+        peelPureBeta isDictVar isClassSelector body rest;
+      _ -> False
+    }
+  };
+  isPureFunction :: (XName -> Bool) -> (XName -> Bool) -> XErased -> Bool;
+  isPureFunction isDictVar isClassSelector expr = case stripCoercion expr of {
+    XEAbs _ _ -> True;
+    XEInt _ -> True;
+    XEDouble _ -> True;
+    XEBool _ -> True;
+    XEString _ -> True;
+    XEPrimitive _ -> True;
+    XEConstructor _ -> True;
+    XEVar _ -> True;
+    XELet _ rhs body ->
+      isPureFunction isDictVar isClassSelector rhs &&
+      isPureFunction isDictVar isClassSelector body;
+    XEApp _ _ -> case X.applications (stripCoercion expr) of {
+      (,) (XEVar sel) [arg] -> case stripCoercion arg of {
+        XEVar d -> isClassSelector sel && isDictVar d;
+        _ -> False
+      };
+      (,) fn@(XEAbs _ _) args -> peelPureBeta isDictVar isClassSelector fn args;
+      _ -> False
+    };
+    _ -> False
+  };
+  isPureDictionary :: (XName -> Bool) -> (XName -> Bool) -> String -> XErased -> Bool;
+  isPureDictionary isDictVar isClassSelector key expr =
+    A.startsWith "instance_" key && case X.lambdas (stripCoercion expr) of {
+      (,) [] body -> case X.applications (stripCoercion body) of {
+        (,) (XEConstructor ctor) args@((:) _ _) ->
+          A.startsWith "Make_" ctor &&
+          all (isPureFunction isDictVar isClassSelector) args;
+        _ -> False
+      };
+      _ -> False
+    };
+  closeWithPool :: IntMap XName -> Map String XTerm -> Set XName -> XTerm -> Int -> Maybe XTerm;
+  closeWithPool params pool freeVars core budget = let {
+    lookupDep fv = case IM.lookup (X.nameId fv) params of {
+      Just pName -> case M.lookup compareString (X.nameHint pName) pool of {
+        Just depTerm -> Just ((,) pName depTerm);
+        Nothing -> Nothing
+      };
+      Nothing -> Nothing
+    };
+    resolve deps = case deps of {
+      [] -> Just [];
+      (:) fv rest -> case lookupDep fv of {
+        Nothing -> Nothing;
+        Just pair -> case resolve rest of {
+          Nothing -> Nothing;
+          Just more -> Just ((:) pair more)
+        }
+      }
+    }
+  } in case resolve (S.toList freeVars) of {
+    Nothing -> Nothing;
+    Just pairs -> let {
+      base = foldlStrict (\m ((,) p _) -> max m (X.nameId p)) (Separate.maximumTermIdentity 0 core) pairs;
+      freshen ((,) serial acc) ((,) pName depTerm) = let {
+        fresh = Separate.freshObject serial depTerm
+      } in (,) (fst fresh) ((:) ((,) pName (snd fresh)) acc);
+      freshened = snd (foldlStrict freshen ((,) (advanceIdentity base 1) []) pairs);
+      closed = foldr (\((,) pName freshDep) inner -> XLet pName freshDep inner) core freshened
+    } in if Optimize.remainingSize budget (X.erase closed) >= 0 then Just closed else Nothing
+  };
   collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding;
   collectUnfoldings wanted object known = let {
-    entry exported n rhs found = let { key = X.nameHint n } in case rhs of {
-      XPrimitive p [] -> case IM.lookup (X.nameId n) exported of {
-        Just public -> if eqString public key && P.primitiveArity p > 0
-          then M.insert compareString key (PrimitiveUnfolding p) found else found;
-        Nothing -> found
+    initialPool = M.map (\(Unfolding _ rhs) -> rhs) known;
+    admit exported params n selfType rhs ((,) pool found) = let {
+      key = X.nameHint n;
+      erased = X.erase rhs;
+      freeVars = Optimize.free erased;
+      selfRecursive = S.member X.compareName n freeVars;
+      isClassSelector sel = case IM.lookup (X.nameId sel) params of {
+        Just pName -> case M.lookup compareString (X.nameHint pName) found of {
+          Just (Unfolding UnfoldingSelector _) -> isClassSelectorKey (X.nameHint pName);
+          _ -> False
+        };
+        Nothing -> False
       };
-      _ -> let {
-        erased = X.erase rhs; parts = X.lambdas erased;
-        forwarded = forwardedArguments (indexed (fst parts)) (snd parts);
-        closed = S.null (Optimize.free erased);
-        exportedValue = case IM.lookup (X.nameId n) exported of {
-          Just public -> eqString public key;
-          Nothing -> False
+      isDictVar v = case IM.lookup (X.nameId v) params of {
+        Just pName -> let { k = X.nameHint pName } in
+          A.startsWith "instance_" k && M.member compareString k pool;
+        Nothing -> False
+      };
+      dictVal = isPureDictionary isDictVar isClassSelector key erased;
+      poolAdmissible = dictVal || isPureFunction isDictVar isClassSelector erased;
+      externalFree = if selfRecursive then S.delete X.compareName n freeVars else freeVars;
+      core = if selfRecursive then case selfType of {
+        Just ty -> Just (XLetRec [(,,) n ty rhs] (XVarTerm n));
+        Nothing -> Nothing
+      } else Just rhs;
+      closedOpt = if not poolAdmissible || (selfRecursive && not dictVal) then Nothing else case core of {
+        Nothing -> Nothing;
+        Just coreTerm -> if S.null externalFree
+          then (if Optimize.remainingSize 700 (X.erase coreTerm) >= 0 then Just coreTerm else Nothing)
+          else closeWithPool params pool externalFree coreTerm (if dictVal then 700 else 200)
+      }
+    } in case closedOpt of {
+      Nothing -> (,) pool found;
+      Just closed -> let {
+        poolNext = if Optimize.remainingSize 500 (X.erase closed) >= 0
+          then M.insert compareString key closed pool else pool;
+        selector = not selfRecursive && S.null freeVars && Optimize.remainingSize 32 erased >= 0 &&
+          isClassSelectorKey key && isDictionarySelector erased;
+        tailKind = if selector then Just UnfoldingSelector
+          else if not (S.member compareString key wanted) then Nothing
+          else if dictVal then Just UnfoldingDictionary
+          else if not selfRecursive && Optimize.remainingSize 48 erased >= 0 then let {
+            parts = X.lambdas (stripCoercion erased);
+            forwarded = forwardedArguments (indexed (fst parts)) (snd parts)
+          } in if IS.null forwarded then Nothing
+               else Just (UnfoldingForward (length (fst parts)) forwarded)
+          else Nothing;
+        -- Only the actual exported binding may replace an imported parameter
+        -- everywhere. Other pure definitions may still close a tail template.
+        valueKind = case IM.lookup (X.nameId n) exported of {
+          Just public -> if not (eqString public key) then Nothing else case rhs of {
+            XPrimitive p [] -> if P.primitiveArity p > 0 then Just UnfoldingPrimitive else Nothing;
+            XAbs _ _ _ -> if S.null freeVars && Optimize.remainingSize 12 erased >= 0
+              then Just UnfoldingFunction else Nothing;
+            _ -> Nothing
+          };
+          Nothing -> Nothing
+        };
+        kind = case tailKind of { Just k -> Just k; Nothing -> valueKind };
+        foundNext = case kind of {
+          Just k -> M.insert compareString key (Unfolding k closed) found;
+          Nothing -> found
         }
-      } in if S.member compareString key wanted && Optimize.remainingSize 24 erased >= 0 &&
-                not (IS.null forwarded) && closed
-           then M.insert compareString key (Unfolding (length (fst parts)) forwarded rhs) found
-           else case rhs of {
-             XAbs _ _ _ -> if exportedValue && Optimize.remainingSize 12 erased >= 0 && closed
-               then M.insert compareString key (ClosedFunction rhs) found else found;
-             _ -> found
-           }
+      } in (,) poolNext foundNext
     };
-    definitions exported term found = case term of {
-      XLet n rhs body -> definitions exported body (entry exported n rhs found);
-      XLetRec defs body -> definitions exported body (foldlStrict
-        (\seen ((,,) n _ rhs) -> entry exported n rhs seen) found defs);
-      _ -> found
+    definitions exported params term state = case term of {
+      XWithData _ body -> definitions exported params body state;
+      XLet n rhs body -> definitions exported params body (admit exported params n Nothing rhs state);
+      XLetRec [(,,) n ty rhs] body -> definitions exported params body (admit exported params n (Just ty) rhs state);
+      XLetRec defs body -> let {
+        groupParams = foldlStrict (\acc ((,,) n _ _) -> IM.insert (X.nameId n) n acc) params defs;
+        afterSingle = foldlStrict (\seen ((,,) n ty rhs) -> admit exported groupParams n (Just ty) rhs seen) state defs
+      } in definitions exported params body afterSingle;
+      _ -> state
     };
+    stripData expr = case expr of {
+      XWithData _ inner -> inner;
+      _ -> expr
+    };
+    paramMap ps = IM.fromList (map (\((,) n _) -> (,) (X.nameId n) n) ps);
     bindingIds rows = IM.fromList (map (\((,) n _) -> (,) (X.nameId n) (X.nameHint n)) rows);
-    openFragment found ((,) _ fragment) =
-      definitions (bindingIds (Open.bindings fragment)) (Open.body fragment) found;
-    unitFragment found unit = let {
+    openFragment ((,) _ frag) = (,,) (bindingIds (Open.bindings frag))
+      (paramMap (Open.parameters frag)) (Open.body frag);
+    unitFragment unit = let {
       declared = M.fromList compareString (Separate.unitBindings (Separate.objectInterface unit));
       exported = case bindEither (Separate.objectChecked unit) Checked.declarationBindings of {
         Right rows -> bindingIds (filter (\row -> M.member compareString (X.nameHint (fst row)) declared) rows);
         Left _ -> IM.empty
       }
-    } in definitions exported (snd (Separate.splitParameters (Separate.objectBody unit))) found
-  } in case object of {
-    A.OpenCrateObject _ package -> foldlStrict openFragment known (Open.packageFragments package);
-    _ -> foldlStrict unitFragment known (A.objectFragments object)
-  };
-  -- Retain each original ABI parameter for partial/higher-order and ordinary
-  -- calls. Only saturated sites exposing a recursive branch use the alias.
+    } in case Separate.splitParameters (stripData (Separate.objectBody unit)) of {
+      (,) ps body -> (,,) exported (paramMap ps) body
+    };
+    fragments = case object of {
+      A.OpenCrateObject _ package -> map openFragment (Open.packageFragments package);
+      _ -> map unitFragment (A.objectFragments object)
+    };
+    pass state = foldlStrict (\acc ((,,) exported params body) -> definitions exported params body acc) state fragments;
+    fixpoint remaining state = if remaining <= 0 then state else let {
+      next = pass state
+    } in if M.size (fst next) == M.size (fst state) && M.size (snd next) == M.size (snd state)
+         then next else fixpoint (remaining - 1) next
+  } in snd (fixpoint 4 ((,) initialPool known));
+  -- Forwarders and selectors keep their original parameter except at tail
+  -- sites. Whole-parameter specializations are installed by bindParameters.
   withUnfoldings templates serial bindings body = let {
-    prepare ((,,) next aliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
-      Nothing -> (,,) next aliases defs;
-      Just (PrimitiveUnfolding _) -> (,,) next aliases defs;
-      Just (ClosedFunction _) -> (,,) next aliases defs;
-      Just (Unfolding arity forwarded rhs) -> let {
+    prepare ((,,,) next aliases dictAliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
+      Nothing -> (,,,) next aliases dictAliases defs;
+      Just (Unfolding UnfoldingPrimitive _) -> (,,,) next aliases dictAliases defs;
+      Just (Unfolding UnfoldingFunction _) -> (,,,) next aliases dictAliases defs;
+      Just (Unfolding kind rhs) -> let {
         alias = XName next "nativeUnfolding";
-        fresh = Separate.freshObject (advanceIdentity next 1) rhs
-      } in (,,) (fst fresh) (IM.insert (X.nameId name) ((,,) alias arity forwarded) aliases)
+        fresh = Separate.freshObject (advanceIdentity next 1) rhs;
+        nextDicts = case kind of {
+          UnfoldingDictionary -> IM.insert (X.nameId name) alias dictAliases;
+          _ -> dictAliases
+        }
+      } in (,,,) (fst fresh) (IM.insert (X.nameId name) ((,) alias kind) aliases) nextDicts
         ((:) ((,,) alias ty (snd fresh)) defs)
     }
-  } in if M.null templates then (,) serial body else case foldlStrict prepare ((,,) serial IM.empty []) bindings of {
-    (,,) end aliases defs -> if IM.null aliases then (,) serial body else
-      (,) end (XLetRec defs (fst (tailSites aliases IS.empty body)))
+  } in if M.null templates then (,) serial body else case foldlStrict prepare ((,,,) serial IM.empty IM.empty []) bindings of {
+    (,,,) end aliases dictAliases defs -> if IM.null aliases then (,) serial body else let {
+      selectorAliases = IS.fromList (mapMaybe (\((,) alias kind) -> case kind of {
+        UnfoldingSelector -> Just (X.nameId alias);
+        _ -> Nothing
+      }) (IM.elems aliases));
+      rewritten = tailSites aliases IS.empty body;
+      usedSelector = any (\n -> IS.member (X.nameId n) selectorAliases) (snd rewritten);
+      finalStep = if usedSelector && not (IM.null dictAliases)
+        then let { part = replaceDictionaries dictAliases (fst rewritten) }
+          in (,) (fst part) (append (snd rewritten) (snd part))
+        else rewritten;
+      used = IS.fromList (map X.nameId (snd finalStep));
+      needed = filter (\((,,) alias _ _) -> IS.member (X.nameId alias) used) defs
+    } in if null needed then (,) serial body else
+      (,) end (foldr (\((,,) alias _ rhs) rest -> XLet alias rhs rest) (fst finalStep) needed)
+  };
+  isDictionaryType :: XType -> Bool;
+  isDictionaryType ty = case ty of {
+    XCon name _ -> A.startsWith "Dict_" name;
+    _ -> False
+  };
+  isEvidenceWrapper :: XTerm -> Bool;
+  isEvidenceWrapper term = let {
+    peel hasDict hasAbs expr = case expr of {
+      XTypeAbs _ _ inner -> peel hasDict hasAbs inner;
+      XAbs _ ty inner -> peel (hasDict || isDictionaryType ty) True inner;
+      XLetRec _ _ -> hasAbs;
+      _ -> hasDict
+    }
+  } in peel False False term && Optimize.remainingSize 800 (X.erase term) >= 0;
+  boundTermIds :: XTerm -> IntSet -> IntSet;
+  boundTermIds term seen = case term of {
+    XAbs n _ body -> boundTermIds body (IS.insert (X.nameId n) seen);
+    XApp f a -> boundTermIds a (boundTermIds f seen);
+    XTypeAbs _ _ body -> boundTermIds body seen;
+    XTypeApp body _ -> boundTermIds body seen;
+    XProjection rows _ ->
+      foldlStrict (\acc ((,,) n _ _) -> IS.insert (X.nameId n) acc) seen rows;
+    XInstantiationSpine _ rows ->
+      foldlStrict (\acc ((,,) _ _ operand) -> boundTermIds operand acc) seen rows;
+    XLet n rhs body -> boundTermIds body (boundTermIds rhs (IS.insert (X.nameId n) seen));
+    XLetRec defs body -> let {
+      withNames = foldlStrict (\acc ((,,) n _ _) -> IS.insert (X.nameId n) acc) seen defs;
+      withDefs = foldlStrict (\acc ((,,) _ _ rhs) -> boundTermIds rhs acc) withNames defs
+    } in boundTermIds body withDefs;
+    XCase subject _ arms -> let {
+      afterSubject = boundTermIds subject seen;
+      visit acc (XAlternative pat rhs) = let {
+        withPat = foldlStrict (\ids n -> IS.insert (X.nameId n) ids) acc (X.patternNames pat)
+      } in boundTermIds rhs withPat
+    } in foldlStrict visit afterSubject arms;
+    XWithData _ body -> boundTermIds body seen;
+    _ -> seen
+  };
+  freshenBoundTerms :: Int -> IntSet -> XTerm -> (,) Int XTerm;
+  freshenBoundTerms serial freeIds term = let {
+    ids = IS.toList (IS.difference (boundTermIds term IS.empty) freeIds)
+  } in if null ids then (,) serial term else let {
+    next = advanceIdentity serial (length ids);
+    replacements = IM.fromList (zip ids (range serial (next - 1)));
+    rename (XName i hint) = XName (IM.findWithDefault i i replacements) hint
+  } in (,) next (Separate.mapTerm rename id term);
+  -- Separating exported evidence-taking lambdas from their crate-internal
+  -- binder keeps the export product ABI unchanged while allowing the optimizer
+  -- to inline or specialize internal calls on concrete dictionaries.
+  splitExportedWrappers :: Map String ((,) XName XType) -> Int -> XTerm ->
+    (,) Int ((,) XTerm (Map String ((,) XName XType)));
+  splitExportedWrappers exported serial spine = let {
+    exportedIds = IS.fromList (map (\((,) n _) -> X.nameId n) (M.elems exported));
+    freeIds expr = IS.fromList (map X.nameId (Traversal.freeNames expr));
+    startSerial = max serial (advanceIdentity (Separate.maximumTermIdentity 0 spine) 1);
+    walk next expr = case expr of {
+      XWithData ds rest -> case walk next rest of {
+        (,,,) end used renames rest' -> (,,,) end used renames (XWithData ds rest')
+      };
+      XLet n rhs rest -> case walk next rest of {
+        (,,,) end restUsed renames rest' -> let {
+          rhsIds = freeIds rhs;
+          used = IS.union rhsIds restUsed
+        } in if IS.member (X.nameId n) exportedIds && IS.member (X.nameId n) restUsed && isEvidenceWrapper rhs then let {
+          freshened = freshenBoundTerms end rhsIds rhs;
+          exportId = fst freshened;
+          exportName = XName exportId (X.nameHint n)
+        } in (,,,) (advanceIdentity exportId 1) used (IM.insert (X.nameId n) exportName renames)
+          (XLet exportName (snd freshened) (XLet n rhs rest'))
+        else (,,,) end used renames (XLet n rhs rest')
+      };
+      XLetRec defs rest -> case walk next rest of {
+        (,,,) end restUsed renames rest' -> let {
+          rhsIds = foldlStrict (\acc ((,,) _ _ rhs) -> IS.union acc (freeIds rhs)) restUsed defs
+        } in (,,,) end rhsIds renames (XLetRec defs rest')
+      };
+      _ -> (,,,) next (freeIds expr) IM.empty expr
+    }
+  } in case walk startSerial spine of {
+    (,,,) end _ renames rebuilt -> let {
+      renamed = if IM.null renames then exported
+        else M.map (\((,) n ty) -> (,) (IM.findWithDefault n (X.nameId n) renames) ty) exported
+    } in (,) end ((,) rebuilt renamed)
   };
   -- A header-only request preserves the original factory. The package route
   -- can also supply closed unfoldings derived from its pinned checked inputs.
@@ -293,10 +791,13 @@ module Bootstrap.NativeCrate
                 ds = ABI.declarations (products c);
                 start = emptyState (length imports) (M.fromDistinctAscList imports) ds };
           state <- A.linkIndexedCrate index Nothing layouts start target;
-          product <- ABI.exportProduct (products c) (A.fragmentBindings state);
-          body <- closeBodies state product;
-          let { inlined = withUnfoldings templates (A.fragmentSerial state) imports body;
-                factory = bindParameters templates (fst inlined) imports (snd inlined);
+          spine <- closeBodies state (XConstructor "()" []);
+          let { lowered = lowerBuiltinPrimitives (builtinOps byName imports) spine;
+                inlined = withUnfoldings templates (A.fragmentSerial state) imports lowered;
+                split = splitExportedWrappers (A.fragmentBindings state) (fst inlined) (snd inlined) };
+          product <- ABI.exportProduct (products c) (snd (snd split));
+          body <- Separate.graft (fst (snd split)) product;
+          let { factory = bindParameters templates (fst split) imports body;
                 worker = snd factory;
                 name = XName (fst factory) (factoryKey c) };
           outer <- ABI.exportProduct (physical c) (M.singleton (factoryKey c) ((,) name (factoryType c)));

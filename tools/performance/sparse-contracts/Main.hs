@@ -54,7 +54,9 @@ main = do
   rejected<-checkRejections FQ.encodeExpression (FQ.expressionKey FQ.inlineScopeKey)
     (FQ.canonicalExpression M.empty 0 M.empty 0)
     FQ.encodePattern (FQ.canonicalPattern M.empty M.empty 0)
-  n<-newIORef rejected
+  -- The named model rejects each expression at three entry points and each pattern at two.
+  unless (rejected == 11 * 3 + 5 * 2) (fail ("incomplete named query rejection matrix: "++show rejected))
+  n<-newIORef (0 :: Int)
   let check label ok = unless ok (fail label) >> modifyIORef' n (+1)
       env=mapOf [("z",contract int ["Eq"] False),("a",contract boolean ["Show","Eq"] True),
                  ("α😀\NULx",contract int [] False),("unused",contract int [] True)]
@@ -207,7 +209,7 @@ main = do
       request=S.prepareGroupOwned indexedOwned indexedPlan initial
       ownership="source SCC ownership mismatch"
       predecessor="source SCC imports its own checked predecessor"
-      mixed="mixed support/source SCC requires whole-path fallback"
+      mixed="mixed support/source SCC requires indexed planner ownership"
   compareViews "initial" initial indexedOwned
   checkPrepared "annotated source order" initial annotatedGroup (request ["alpha","zeta"])
   checkPrepared "unsigned source" initial (plainGroup int False) (request ["plain"])
@@ -337,6 +339,7 @@ main = do
     checkUsed next nextOwned
     pure (next,nextOwned)) (initial,indexedOwned) changes
   count<-readIORef n
-  unless (count==186) (fail ("incomplete sparse control matrix: "++show count))
-  putStrLn ("PASS sparse contract selection: "++show count++" checks")
-  putStrLn ("owned successes: annotated=5 unsigned=6 recursive=1 support="++show (length supportNames)++"; named rejections=7")
+  unless (count==163) (fail ("incomplete sparse control matrix: "++show count))
+  putStrLn ("PASS sparse contract selection: "++show (count+rejected)++" checks")
+  putStrLn ("owned successes: annotated=5 unsigned=6 recursive=1 support="++show (length supportNames)++"; owned input rejections=7")
+  putStrLn ("sparse assertions="++show count++"; named query boundary rejections="++show rejected)

@@ -87,4 +87,6 @@ run release-async-change-scope
 run python-testing-manifest-snapshot
 run release-manifest-snapshot
 run release-core-registry-controls
+run python-frozen-build-benchmark
+run python-frozen-build-benchmark --python-optimization
 printf 'Release metadata and shell syntax passed for %s.\n' "$(cat VERSION)"

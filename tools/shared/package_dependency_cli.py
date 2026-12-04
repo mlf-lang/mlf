@@ -1,6 +1,9 @@
 """Exercise dependency preference through a real package build and native link."""
+import base64
 import json
 import re
+import shutil
+import zlib
 from pathlib import Path
 
 from test_direct import dependency_diagnostics, sha
@@ -152,6 +155,211 @@ def check_package_dependencies(runner, tools, root, clang, gc):
           'a cross-crate branch wrapper hid a recursive worker tail call')
     check('srem i64' in llvm, 'the imported remainder was left as an opaque factory argument')
 
+    # Shared-Haskell-v1 native crates resolve (||) and (&&) to MLF.Primitive.
+    # Verify chained recursive calls become O(1)-stack musttail workers while
+    # preserving short-circuiting, shadowing, qualified operators and first-class uses.
+    shared_hdr = ('-- mlf:syntax shared-haskell-v1\n'
+                  '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n'
+                  '             KindSignatures, FlexibleContexts, FlexibleInstances,\n'
+                  '             MultiParamTypeClasses, OverloadedStrings #-}\n')
+    custom_bool = manifest('custom-bool', library={'modules': {'CustomBool': 'CustomBool.hs'}})
+    (custom_bool.parent / 'CustomBool.hs').write_text(
+        shared_hdr +
+        'module CustomBool ((||), (&&), Res(..), bindRes) where {\n'
+        '  import MLF.Primitive hiding ((||), (&&));\n'
+        '  (||) :: Bool -> Bool -> Bool;\n'
+        '  (||) x y = if x then False else y;\n'
+        '  (&&) :: Bool -> Bool -> Bool;\n'
+        '  (&&) x y = if x then y else True;\n'
+        '  data Res e a = Err e | Ok a;\n'
+        '  bindRes :: forall e a b. Res e a -> (a -> Res e b) -> Res e b;\n'
+        '  bindRes value next = case value of { Err e -> Err e; Ok x -> next x };\n'
+        '  instance forall e. Functor (Res e) where {\n'
+        '    fmap f action = bindRes action (\\x -> Ok (f x))\n'
+        '  };\n'
+        '  instance forall e. Applicative (Res e) where {\n'
+        '    pure = Ok;\n'
+        '    (<*>) af ax = bindRes af (\\f -> bindRes ax (\\x -> Ok (f x)))\n'
+        '  };\n'
+        '  instance forall e. Monad (Res e) where {\n'
+        '    (>>=) = bindRes\n'
+        '  }\n'
+        '}\n')
+    bool_ops = manifest('bool-ops', library={'modules': {'BoolOps': 'BoolOps.hs'}},
+                        dependencies={'custom-bool': {'path': '../custom-bool'}})
+    (bool_ops.parent / 'BoolOps.hs').write_text(
+        shared_hdr +
+        'module BoolOps (scanOr, scanAnd, shortOr, shortAnd, qualShortOr,\n'
+        '                shadowLocalOr, shadowLocalAnd, customOr, customAnd,\n'
+        '                firstClassOr, firstClassAnd, partialOr, partialAnd, foldOr,\n'
+        '                sumDown, cmpCheck, shadowLocalAdd, firstClassAdd, concatCheck,\n'
+        '                bindLoop, doLoop, doLocalLoop, doExportedStep, doExportedLoop,\n'
+        '                doMutLoop, doAliasLoop, runRes, doShortErr) where {\n'
+        '  import MLF.Primitive;\n'
+        '  import qualified CustomBool as Custom;\n'
+        '  scanOr :: Int -> Bool;\n'
+        '  scanOr n = if n <= 0 then False else (n == (-1)) || (n == (-2)) || scanOr (n - 1);\n'
+        '  scanAnd :: Int -> Bool;\n'
+        '  scanAnd n = if n <= 0 then True else (n > 0) && (n /= (-1)) && scanAnd (n - 1);\n'
+        '  shortOr :: Bool -> Bool;\n'
+        '  shortOr x = x || panic "rhs-or-evaluated";\n'
+        '  shortAnd :: Bool -> Bool;\n'
+        '  shortAnd x = x && panic "rhs-and-evaluated";\n'
+        '  qualShortOr :: Bool -> Bool;\n'
+        '  qualShortOr x = x MLF.Primitive.|| panic "qual-rhs-or-evaluated";\n'
+        '  shadowLocalOr :: Bool -> Bool -> Bool;\n'
+        '  shadowLocalOr a b = let { (||) x y = if x then False else y } in (||) a b;\n'
+        '  shadowLocalAnd :: Bool -> Bool -> Bool;\n'
+        '  shadowLocalAnd a b = let { (&&) x y = if x then y else True } in (&&) a b;\n'
+        '  customOr :: Bool -> Bool -> Bool;\n'
+        '  customOr a b = (Custom.||) a b;\n'
+        '  customAnd :: Bool -> Bool -> Bool;\n'
+        '  customAnd a b = (Custom.&&) a b;\n'
+        '  applyPair :: (Bool -> Bool -> Bool) -> Bool -> Bool -> Bool;\n'
+        '  applyPair f a b = f a b;\n'
+        '  firstClassOr :: Bool;\n'
+        '  firstClassOr = applyPair (||) True (panic "first-class-or-rhs");\n'
+        '  firstClassAnd :: Bool;\n'
+        '  firstClassAnd = applyPair (&&) False (panic "first-class-and-rhs");\n'
+        '  partialOr :: Bool;\n'
+        '  partialOr = let { f = (||) True } in f (panic "partial-or-rhs");\n'
+        '  partialAnd :: Bool;\n'
+        '  partialAnd = let { f = (&&) False } in f (panic "partial-and-rhs");\n'
+        '  foldRight :: forall a b. (a -> b -> b) -> b -> [] a -> b;\n'
+        '  foldRight f z xs = case xs of { [] -> z; (:) h t -> f h (foldRight f z t) };\n'
+        '  foldOr :: Bool;\n'
+        '  foldOr = foldRight (||) False ((:) False ((:) True ((:) (panic "fold-or-rhs") [])));\n'
+        '  sumDown :: Int -> Int -> Int;\n'
+        '  sumDown n acc = if n <= 0 then acc else sumDown (n - 1) (acc + 1);\n'
+        '  cmpCheck :: Bool;\n'
+        '  cmpCheck = (1 < 2) && (2 > 1) && (2 <= 2) && (2 >= 2) && (negate (3 * 4 / 2 - 1 % 2) == (-5));\n'
+        '  shadowLocalAdd :: Int -> Int -> Int;\n'
+        '  shadowLocalAdd a b = let { (+) x y = x - y } in (+) a b;\n'
+        '  applyInt :: (Int -> Int -> Int) -> Int -> Int -> Int;\n'
+        '  applyInt f a b = f a b;\n'
+        '  firstClassAdd :: Int;\n'
+        '  firstClassAdd = applyInt (+) 19 23;\n'
+        '  concatCheck :: String;\n'
+        '  concatCheck = "ok-" ++ "prim";\n'
+        '  stepRes :: Int -> Custom.Res String Int;\n'
+        '  stepRes x = if x < 0 then Custom.Err "neg" else Custom.Ok (x + 1);\n'
+        '  bindLoop :: Int -> Int -> Int;\n'
+        '  bindLoop n acc = let {\n'
+        '    go k s = if k <= 0 then Custom.Ok s\n'
+        '      else Custom.bindRes (stepRes s) (\\next -> go (k - 1) next)\n'
+        '  } in case go n acc of { Custom.Err _ -> (-1); Custom.Ok v -> v };\n'
+        '  doLoopStep :: Int -> Int -> Custom.Res String Int;\n'
+        '  doLoopStep k s = if k <= 0 then Custom.Ok s else do {\n'
+        '    a <- stepRes s;\n'
+        '    b <- stepRes a;\n'
+        '    doLoopStep (k - 1) b\n'
+        '  };\n'
+        '  doLoop :: Int -> Int -> Int;\n'
+        '  doLoop n acc = case doLoopStep n acc of { Custom.Err _ -> (-1); Custom.Ok v -> v };\n'
+        '  doLocalLoop :: Int -> Int -> Int;\n'
+        '  doLocalLoop n acc = let {\n'
+        '    go k s = if k <= 0 then Custom.Ok s else do {\n'
+        '      a <- stepRes s;\n'
+        '      go (k - 1) (a + 1)\n'
+        '    }\n'
+        '  } in case go n acc of { Custom.Err _ -> (-1); Custom.Ok v -> v };\n'
+        '  doExportedStep k s = if k <= 0 then Custom.Ok s else do {\n'
+        '    a <- stepRes s;\n'
+        '    doExportedStep (k - 1) (a + 2)\n'
+        '  };\n'
+        '  runRes :: Custom.Res String Int -> Int;\n'
+        '  runRes r = case r of { Custom.Err _ -> (-1); Custom.Ok v -> v };\n'
+        '  doExportedLoop :: Int -> Int -> Int;\n'
+        '  doExportedLoop n acc = runRes (doExportedStep n acc);\n'
+        '  doMutA :: forall a. a -> Int -> Int -> Custom.Res String Int;\n'
+        '  doMutA tag k s = if k <= 0 then Custom.Ok s else do {\n'
+        '    a <- stepRes s;\n'
+        '    doMutB tag (k - 1) a\n'
+        '  };\n'
+        '  doMutB :: forall a. a -> Int -> Int -> Custom.Res String Int;\n'
+        '  doMutB tag k s = if k <= 0 then Custom.Ok s else do {\n'
+        '    a <- stepRes s;\n'
+        '    doMutA tag (k - 1) (a + 1)\n'
+        '  };\n'
+        '  doMutLoop :: Int -> Int -> Int;\n'
+        '  doMutLoop n acc = runRes (doMutA True n acc);\n'
+        '  doAliasStep :: Int -> Int -> Custom.Res String Int;\n'
+        '  doAliasStep k s = let {\n'
+        '    go = doAliasStep\n'
+        '  } in if k <= 0 then Custom.Ok s else do {\n'
+        '    a <- stepRes s;\n'
+        '    go (k - 1) (a + 3)\n'
+        '  };\n'
+        '  doAliasLoop :: Int -> Int -> Int;\n'
+        '  doAliasLoop n acc = runRes (doAliasStep n acc);\n'
+        '  doShortErr :: String;\n'
+        '  doShortErr = case (do { _ <- stepRes (-1); Custom.Ok (panic "do-err-rhs") }) of {\n'
+        '    Custom.Err e -> e;\n'
+        '    Custom.Ok _ -> "unexpected"\n'
+        '  }\n'
+        '}\n')
+    bool_probe = manifest('bool-probe', executables={'bool-probe': {'main': 'Main.hs'}},
+                          dependencies={'bool-ops': {'path': '../bool-ops'}})
+    (bool_probe.parent / 'Main.hs').write_text(
+        shared_hdr +
+        'module Main where {\n'
+        '  import MLF.Primitive;\n'
+        '  import BoolOps;\n'
+        '  showBool :: Bool -> String;\n'
+        '  showBool b = if b then "True" else "False";\n'
+        '  main :: IO ();\n'
+        '  main = do {\n'
+        '    putStrLn (showBool (scanOr 200000));\n'
+        '    putStrLn (showBool (scanAnd 200000));\n'
+        '    putStrLn (showBool (shortOr True));\n'
+        '    putStrLn (showBool (shortAnd False));\n'
+        '    putStrLn (showBool (qualShortOr True));\n'
+        '    putStrLn (showBool (shadowLocalOr True True));\n'
+        '    putStrLn (showBool (shadowLocalAnd False False));\n'
+        '    putStrLn (showBool (customOr True True));\n'
+        '    putStrLn (showBool (customAnd False False));\n'
+        '    putStrLn (showBool firstClassOr);\n'
+        '    putStrLn (showBool firstClassAnd);\n'
+        '    putStrLn (showBool partialOr);\n'
+        '    putStrLn (showBool partialAnd);\n'
+        '    putStrLn (showBool foldOr);\n'
+        '    printInt (sumDown 200000 0);\n'
+        '    putStrLn (showBool cmpCheck);\n'
+        '    printInt (shadowLocalAdd 10 3);\n'
+        '    printInt firstClassAdd;\n'
+        '    putStrLn concatCheck;\n'
+        '    printInt (bindLoop 200000 0);\n'
+        '    printInt (doLoop 200000 0);\n'
+        '    printInt (doLocalLoop 200000 0);\n'
+        '    printInt (doExportedLoop 200000 0);\n'
+        '    printInt (runRes (doExportedStep 3 0));\n'
+        '    printInt (doMutLoop 200000 0);\n'
+        '    printInt (doAliasLoop 200000 0);\n'
+        '    putStrLn doShortErr\n'
+        '  }\n'
+        '}\n')
+    bool_out = work / 'bool-build'
+    bool_result = json.loads(package('bool-shortcircuit-build', bool_probe, shared, bool_out, 'build').read_text())
+    bool_folder = Path(bool_result['codegen'][0]['query_report']).parent
+    bool_deps = json.loads((bool_folder / 'native-dependencies.json').read_text())
+    bool_objs = verify_native_link_inventory(
+        'bool-shortcircuit-build', bool_result, bool_deps,
+        ('bool-ops/0.1.0/library', 'custom-bool/0.1.0/library'))
+    expected_bool = (b'False\nTrue\nTrue\nFalse\nTrue\n'
+                     b'False\nTrue\nFalse\nTrue\n'
+                     b'True\nFalse\nTrue\nFalse\nTrue\n'
+                     b'200000\nTrue\n7\n42\nok-prim\n'
+                     b'200000\n400000\n400000\n600000\n9\n300000\n800000\nneg\n')
+    runner.run('bool-shortcircuit-execute', [bool_out / 'bin/bool-probe'], expected=expected_bool)
+    bool_plan = json.loads((bool_folder / 'native-plan.json').read_text())
+    bool_dep_plan = next(d for d in bool_plan['dependencies'] if d['crate_id'] == 'bool-ops/0.1.0/library')
+    bool_contract = json.loads(Path(bool_dep_plan['contract']['path']).read_text())
+    bool_llvm = Path(bool_objs['bool-ops/0.1.0/library']['path']).with_name('library.ll').read_text()
+    verify_named_hotspot_workers(bool_contract, bool_llvm)
+
+    check_alpha_wrapper_artifacts(runner, compiler)
+    check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path)
+
 
 def check_pinned_link(runner, compiler, dep, package, linked, expected):
     """Replay the exported compiler handoff with the dependency body physically absent."""
@@ -218,3 +426,405 @@ def check_pinned_link(runner, compiler, dep, package, linked, expected):
         saved.rename(body)
     candidate['checked'] = checked
     emit('pinned-checked-fallback', 'ir')
+
+
+_ALPHA_WRAPPER_FIXTURES = {
+    ('distinct', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4htAzAZlhwOxIBAvB2IDIJYFYpD661CaFarv0VUdJ57E0pTMEqvijMSU/HLGNGbPvBLGPAaHFKNEU1PzFNMUMwtLY0tTw0SDZAsj0xTzpGQTy8Rkg2RjkxRDSxPTxNQkA0uLNCMLU9MU02QzM1ODFKOUJFMjy0cMDIvTBCUeijI6iQkIHNVVKDjByMTmuZvxABNTE5B3g5HprK78BQYnDsUWgUlR/AIAn04ttg==',
+    ('distinct', 'mlfco'): 'eNo9UU1LlFEUft93mhzKaZMLcaOR0hi8zf3+eGkxJZqCo5PYDzj346BUU4xGy7CWEiS0cJnUomX9gymJNrVxFyG06ye0KrpidOHhOYfnnucczukuL9xcWmmey7PT10joJcwUWTb6Lx4kcTrxx8SQuJ2Q5OxyccpnE86c5L+PP010lxfK1d78Sjm3dmN9vmRtvxH93TgoaSeSwEDxGKgSABppFGCEMxKtRWJ1lBhRGe09FYo4xTSnGJyOHgxlgc8pUVnvKOUadABvgEaXJKk5D6iiAZfsLIueS86V8D6EKIRwwaMShAK3OseORikMV4FCGsNYUIwwLYW2EtAx5U1U0XGNzIAEbwlYlKmtN+kHeg95v4NRIBPWYeAkOmWTjwyOsEDMiYPQmhpPg7Qm1ROjAxoRuKeolGVW86tUVf8XdWtt9U6vpJRV8ChsbldbGxAePFYVrZBW/YuCM2aEULJUxkhhrSb1hzCA+7Wl/nbRmn16YI6Kogab5xvjn/OiPkhHObwwnu28aO1e+XPp3ejU/pNGZ6/aHb65Nzb1dfrV+mRz8WX9w2Sx//728NlhN/++WEz8vDbzY7bdDMe/joZbOyON69/2aiPPX7cO3mZfGn8Bex+Q2Q==',
+    ('alias', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4htAzAZlhwOxIBAvB2IDIJYFYpD661CaFaqPa1ruDp7E0pTMEqvijMSU/HLGNGbPvBLGPAaHJFNjY4tkyzSDVPMkUwuzNBNDM4s00yRzQ+MkSxPTVKNEAyMTk0TLVOMkk7SUFCOTtCQjM4tU42RTcxPzxKRUi0cMDIvTBCUeijI6iQkIHNVVKDjByMTmuZvxABNTE5B3g5HprK78BQYnDsUWgUlR/AIAfbstvA==',
+    ('alias', 'mlfco'): 'eNo9kUtrk0EUhpMvRtKLulEIuqhaxLQQOmcuZ2a+VWJtS+kt1Ap2JWdutKixxKhbdeNCF+I/EPwBrgQXQkFBcCEo7lUU3eYXiCMVDzy8B96Z9wxz1lYXLyyvHxmvVg6qkellzhWVyuS/fpjN6axvs17NOpfJdmW6ONDDmUMZPrX97eTa6mJ7o7ew3p7f7G4ttPmc34n+Why0oRNZ4IQiBkBJpBNESUY6o5K1iVkdVYoJjfYeJDKHXAtIwenoyQAPYh5lab0DEJp0IG8IosuW0kKEhNGQy3GWRy+UECi9DyFKKV3wCSUDElZXU0cnJY3AAJSfYSwhZ1wrqa2i5Dh6EzE6oRM3pMhbRjapPNabfCJ5T9V+J0WZuLQuBcGiQ5tzVHCMB2b+JkitwXgIypp8nxkdkpFBeEiIllstZgHL/x+1tLlxudcG4CXdDrvD8tYOhZt3sYQyQdk/AdIg5gzO2qCENcyixvoeDehGbbk/LFozD56ZT0VRo92JRvNdtagP8lreHG1W7j9pPTr/+8yLyZ9TxcTzD2dPz5yqXxRjrc9LtY9b3dHD/Xj9+Ojr3qV7+LTz8tXK2PD9Sq3567UcXflSLY7d+bHf/d4ab84+bvwBERiO7A==',
+    ('dict-distinct', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4r9AzAFlZwGxBBDvAmInIFYDYpD6P1CaFarPWs7oNk9iaUpmiVVxRmJKfjmnS2ZySXxIanEJh2tZZkpqXnIqYxqzZ14JYx6Dg7lJYppFcpJZSqKRZZKZhUFSkmFqkoWZUZpRYqJFspGFZbJpmqGJoZFBommKoYmJqZGpsWVyqrmJpZm5aXKqoeUjBobF5wQkHjYwbDrWwPG0geFxmqCA4zmlBYe0mTJ1FRpmxDocWMvMcutyHXMDK8uFGIcDZ5lZMmLtFjC2CBzifHhAQ1ccABLOQNI=',
+    ('dict-distinct', 'mlfco'): 'eNo9kElrlEEQhr/5sjBjzCCoECQkigRGYUhX9VY9p9E4CWKWMcSDIEivZBCjZFEvkiiIeBEFBQ8e4tGjeM5BFDx4cMEfIAqe8wvEDhEbHt6iunj7rZ6bnT57fn74QKXYP9VMN7NZFkX9X/0hXzayHsm9XlbM5LK4W+7rYKY/89XVNo/NzU43F7qd+ebU4pmlThMn/XL01+JqE9qRBbSKxwBKWKsTRGFJOJLJmMSMjjLFpEh7D0Ixp1BzSMHp6C0BBj6lRAuDMMybEJwykStuPJpgSBujNKikhQTriWIgEN5KSpo7oyQaIbRzIVVSO0jlVAo8xwFMIWULQh6sygPOeyWFEwyF1OT2fJSxDqyUFlgygjirrLRTFAmFcdmFxZwk7yGDYxgYOVReaA3kIUhD3jBGOiQSgXtIShk0mtfO9fz61aW4tt4mz5nMG/iIecoLYpFLRO281flpQdYnCYRG7vUBYw7oAoLVKIIGPA2q9f/PZxYXLnWbANiyG6G33lpbtuHGbdWCVoLWylFkiiEQJ9UEyUBwJIMDN+2qvV7t3OqFuOJj2Th1/xV9K8s+2xuqjnyslAM/Hw1VG58qlYPl+/pIce+JePx67ND2aLH7cItv/fhzonv5bbVxuK4HwvjwlReD78bLl28uFhOTE7tzJ2t3tneebdGO+PLg14W+79Njx9sbM/XR9lPx/Hf/59pfw/2myg==',
+    ('dict-alias', 'mlfci'): 'eNrz9XFz8vTj5WJkgABmIA4A4r9AzAFlZwGxBBDvAmInIFYDYpD6P1CaFaqPefnDdJ7E0pTMEqvijMSU/HJOl8zkkviQ1OISDteyzJTUvORUxjRmz7wSxjwGB5OUNIMUc8tUCwvjtJS0RDMLI0uzxDRzi9Q0o2QDy1ST5CTTFBMzszRDU3NDIwsLI0NzU0tzC3ODpGQzsySTpJRHDAyLzwlIPGxg2HSsgeNpA8PjNEEBx3NKCw5pM2XqKjTMiHU4sJaZ5dblOuYGVpYLMQ4HzjKzZMTaLWBsETjE+fCAhq44AHv8QYU=',
+    ('dict-alias', 'mlfco'): 'eNo9kLtrVEEUxu+9a8yNMSGoRRCxihjFZWfOvG/jxphEMbtZQqxlZs6Mu6gxJOsDEXwgBAtfhX0sLPwLtBRTiNpFFAtt/AtSWjoh4sCP73Dm8M13pjU/e+Z8e2Rfnu2eMtFJ3C2ybPRf/SFdHk96IPW6SSGRyuxOsat7E3sSp9+uTxxuzc/WFzoz7fr04tTSTB0avhv8lbBap81AEKxkAank1qpIA7eaOy2iMZEYFUQMUWrlPeWSOAmK0YhOBW81BWTTkleA3BBvEJ00gUlmPBg0WhkjFZVRcUGt1zqgptxboaNizkgBhnPlHMY8NlFIJyOyFIdCxJgsNDC0Mg0476XgjhPgQmm34yONddQKYSmJhmtG8uVmDDwCNy65kJCSpD0EOgJItAPpuVJUe4rCaG8I0Qqj5sg8jVIaMIoNne35/qWlsNZvas+ISBv4AGnKc00CEwDKeavS01xbHwXVYMROn0JIAR0CtQo4Kgonqaz+//nc4sLFTp1SqOwN7PWrta7F67dkRatIq+WDDBjTTApVV4axBFEDK3bVXitnbvYwLPtQTJ54+EpvFUXN9obL8Y95MfD78XA5+SXP9xebo+PZg+f86ZujYxtHsu31++zdvVJ/O1V8frTZyn/M1b6/nNpefx+vHmp+ujB0++u54tflxrGxdmNkZePPVvb6yWDZ+fmiNtiZaKHJnw39BSBLp04=',
+}
+
+
+def check_alpha_wrapper_artifacts(runner, compiler):
+    """Alpha-equivalent checked wrapper artifacts whose lambda param ID aliases
+    the enclosing non-recursive let binder ID must emit identical native LLVM."""
+    work = runner.root / 'alpha-wrappers'
+    work.mkdir()
+    for (fixture, ext), payload in _ALPHA_WRAPPER_FIXTURES.items():
+        (work / f'{fixture}.{ext}').write_bytes(zlib.decompress(base64.b64decode(payload)))
+    outputs = {}
+    contracts = {}
+    for fixture in ('distinct', 'alias', 'dict-distinct', 'dict-alias'):
+        req = work / f'{fixture}.request.json'
+        contract = work / f'{fixture}.contract.json'
+        req.write_text(json.dumps({
+            'format': 'mlf-native-request-v1', 'kind': 'library',
+            'identity': 'a' * 64, 'contract': str(contract),
+        }) + '\n')
+        res = runner.run(f'alpha-wrapper-{fixture}', [
+            compiler, 'build', '--emit', 'library-llvm',
+            work / f'{fixture}.mlfci', '--native-request', req,
+        ])
+        if not res.stdout or not contract.exists():
+            raise ValueError(f'alpha-wrapper-{fixture} produced empty LLVM or missing contract')
+        outputs[fixture] = res.stdout
+        contracts[fixture] = contract.read_bytes()
+    for base, aliased in (('distinct', 'alias'), ('dict-distinct', 'dict-alias')):
+        if outputs[base] != outputs[aliased] or contracts[base] != contracts[aliased]:
+            raise ValueError(f'alpha-equivalent wrapper artifacts diverged: {base} vs {aliased}')
+
+
+def verify_native_link_inventory(build_name, report, inventory, required_deps):
+    """Verify report completeness, native link modes, non-empty object inventory,
+    final link command inputs, and on-disk SHA-256 for every required dependency."""
+    if not report.get('complete'):
+        raise ValueError(f'{build_name} left an incomplete build')
+    required_pairs = {(dep, 'native') for dep in required_deps}
+    link_modes = {(r['dependency'], r['mode']) for r in report.get('dependency_modes', []) if r.get('stage') == 'link'}
+    inv_modes = {(r['dependency'], r['mode']) for r in inventory.get('dependency_modes', [])}
+    if not (required_pairs <= link_modes and required_pairs <= inv_modes):
+        raise ValueError(f'{build_name} did not link required dependencies as native: {sorted(required_deps)}')
+    objects_list = inventory.get('objects') or []
+    if not objects_list:
+        raise ValueError(f'{build_name} reported an empty native objects inventory')
+    objs_by_dep = {row['dependency']: row for row in objects_list}
+    if len(objs_by_dep) != len(objects_list):
+        raise ValueError(f'{build_name} listed duplicate native object entries')
+    missing = set(required_deps) - set(objs_by_dep)
+    if missing:
+        raise ValueError(f'{build_name} omitted required native objects: {sorted(missing)}')
+    link_commands = [
+        cmd['argv'] for cmd in report.get('commands', [])
+        if any(Path(str(arg)).name == 'runtime.o' for arg in cmd.get('argv', []))
+        and '-o' in cmd.get('argv', [])
+    ]
+    if not link_commands:
+        raise ValueError(f'{build_name} recorded no final native link command')
+    final_link = link_commands[-1]
+    for dep in required_deps:
+        row = objs_by_dep[dep]
+        if row['path'] not in final_link:
+            raise ValueError(f'{build_name} final link command omitted native object for {dep}')
+        if sha(row['path']) != row['sha256']:
+            raise ValueError(f'{build_name} linked mismatched object sha256 for {dep}')
+    return objs_by_dep
+
+
+def verify_named_hotspot_workers(contract, llvm_text):
+    """Trace each named BoolOps export slot through the library factory's export
+    product tree and static reference graph to its reachable LLVM worker(s), then
+    assert the required self- or mutual-musttail edges on those reachable workers."""
+    defs = {
+        m.group(1): m.group(2)
+        for m in re.finditer(r'^define [^\n]*(@mlf\.[a-z]+\.\d+)\([^\n]*\{\n(.*?)^\}',
+                             llvm_text, re.MULTILINE | re.DOTALL)
+    }
+    layouts = {
+        m.group(1): m.group(2)
+        for m in re.finditer(r'(@mlf\.curry\.layout\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+)', llvm_text)
+    }
+    cur = '@mlf.code.1'
+    factory = None
+    for _ in range(512):
+        body = defs.get(cur)
+        if body is None:
+            raise ValueError(f'failed to locate factory body from {cur}')
+        layout_m = re.search(r'@mlf\.curry\.layout\.\d+', body)
+        if layout_m:
+            cur = layouts[layout_m.group(0)]
+            continue
+        closures = re.findall(r'call ptr @mlf_closure\(ptr (@mlf\.[a-z]+\.\d+)', body)
+        if len(closures) == 1 and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
+            cur = closures[0]
+            continue
+        factory = body
+        break
+    if factory is None:
+        raise ValueError('failed to reach factory export product builder')
+
+    # Parse SSA def-use and binary pair tree inside the factory body.
+    pairs = {}
+    ssa_deps = {}
+    ssa_funcs = {}
+    env_stores = {}
+    ret_reg = None
+    for line in factory.splitlines():
+        s = line.strip()
+        m_pair = re.match(r'^(%\S+) = call ptr @mlf\.construct\.2\(i64 4, ptr (%\S+|inttoptr \([^)]+\)), ptr (%\S+)\)$', s)
+        if m_pair:
+            pairs[m_pair.group(1)] = (m_pair.group(2), m_pair.group(3))
+            continue
+        m_gep = re.match(r'^(%\S+) = getelementptr i8, ptr (%\S+), i64 \d+$', s)
+        if m_gep:
+            ssa_deps[m_gep.group(1)] = {m_gep.group(2)}
+            continue
+        m_store = re.match(r'^store ptr (%\S+), ptr (%\S+),', s)
+        if m_store:
+            val, ptr = m_store.group(1), m_store.group(2)
+            base = next(iter(ssa_deps.get(ptr, (ptr,))))
+            env_stores.setdefault(base, set()).add(val)
+            continue
+        m_def = re.match(r'^(%\S+) = (.+)$', s)
+        if m_def:
+            lhs, rhs = m_def.group(1), m_def.group(2)
+            ssa_funcs[lhs] = set(re.findall(r'@mlf\.[a-z]+\.\d+', rhs))
+            for lref in re.findall(r'@mlf\.curry\.layout\.\d+', rhs):
+                if lref in layouts:
+                    ssa_funcs[lhs].add(layouts[lref])
+            ssa_deps[lhs] = set(re.findall(r'%[A-Za-z0-9_.]+', rhs))
+            continue
+        m_ret = re.match(r'^ret ptr (%\S+)$', s)
+        if m_ret:
+            ret_reg = m_ret.group(1)
+
+    if ret_reg not in pairs:
+        raise ValueError(f'factory return {ret_reg} is not an export product pair')
+    _, export_tree = pairs[ret_reg]
+
+    leaves = []
+    def collect_leaves(node):
+        if node in pairs:
+            left, right = pairs[node]
+            collect_leaves(left)
+            collect_leaves(right)
+        else:
+            leaves.append(node)
+    collect_leaves(export_tree)
+
+    exports = sorted(contract['exports'], key=lambda row: row['slot'])
+    if len(leaves) != len(exports):
+        raise ValueError(f'export tree leaf count {len(leaves)} != contract exports {len(exports)}')
+
+    # Build static call/closure/thunk reference graph across all LLVM functions.
+    fn_edges = {}
+    for fn, body in defs.items():
+        refs = set(re.findall(r'@mlf\.[a-z]+\.\d+', body))
+        for lref in re.findall(r'@mlf\.curry\.layout\.\d+', body):
+            if lref in layouts:
+                refs.add(layouts[lref])
+        refs.discard(fn)
+        fn_edges[fn] = refs
+
+    def reachable_workers_for_export(name):
+        token = f'{len(name)}z3az{name}5z3azvalue'
+        matches = [row['slot'] for row in exports if token in row['key']]
+        if len(matches) != 1:
+            raise ValueError(f'expected unique export slot for {name}, got {matches}')
+        root_ssa = leaves[matches[0]]
+        seen_ssa = set()
+        seed_fns = set()
+        stack = [root_ssa]
+        while stack:
+            reg = stack.pop()
+            if reg in seen_ssa:
+                continue
+            seen_ssa.add(reg)
+            seed_fns.update(ssa_funcs.get(reg, ()))
+            for dep in ssa_deps.get(reg, ()):
+                if dep not in seen_ssa:
+                    stack.append(dep)
+            for stored in env_stores.get(reg, ()):
+                if stored not in seen_ssa:
+                    stack.append(stored)
+        seen_fns = set()
+        fstack = list(seed_fns)
+        while fstack:
+            fn = fstack.pop()
+            if fn in seen_fns or fn not in defs:
+                continue
+            seen_fns.add(fn)
+            for nxt in fn_edges.get(fn, ()):
+                if nxt not in seen_fns:
+                    fstack.append(nxt)
+        return {fn for fn in seen_fns if fn.startswith('@mlf.worker.')}
+
+    def has_self_musttail(w):
+        return f'musttail call ptr {w}(' in defs[w]
+
+    required_self_tail = (
+        'scanOr', 'scanAnd', 'sumDown',
+        'bindLoop', 'doLoop', 'doLocalLoop',
+        'doExportedLoop', 'doAliasLoop',
+    )
+    self_workers_by_export = {}
+    for export_name in required_self_tail:
+        workers = reachable_workers_for_export(export_name)
+        self_workers = [w for w in workers if has_self_musttail(w)]
+        if not self_workers:
+            raise ValueError(
+                f'named export {export_name!r} has no reachable self-musttail worker (reachable={sorted(workers)})')
+        self_workers_by_export[export_name] = set(self_workers)
+    if len(set().union(*self_workers_by_export.values())) < len(required_self_tail):
+        raise ValueError(
+            f'named self-tail exports did not resolve to distinct workers: {self_workers_by_export}')
+
+    mut_workers = reachable_workers_for_export('doMutLoop')
+    mut_cycle = []
+    for w in mut_workers:
+        targets = set(re.findall(r'musttail call ptr (@mlf\.worker\.\d+)\(', defs[w]))
+        for t in targets:
+            if t != w and t in mut_workers and f'musttail call ptr {w}(' in defs[t]:
+                mut_cycle.append((w, t))
+    if not mut_cycle:
+        raise ValueError(f'named export doMutLoop has no reachable mutual-musttail cycle (reachable={sorted(mut_workers)})')
+
+
+def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path):
+    """Cross-crate unfolding must never duplicate non-value provider CAFs or
+    cyclic user constructor rings."""
+    work = runner.root / 'caf-sharing'
+    work.mkdir()
+    rt_dir = work / 'runtime'
+    shutil.copytree(root / 'runtime', rt_dir)
+    rt_c = rt_dir / 'mlf_runtime.c'
+    rt_text = rt_c.read_text()
+    read_marker = 'static MlfValue *read_integer(MlfValue *entry) {'
+    show_marker = 'int length = snprintf(text, sizeof(text), "%" PRId64, n);'
+    ctor_marker = '#define CONSTRUCTED(tag) mlf_bench_constructed_node(tag)'
+    if rt_text.count(read_marker) != 1 or rt_text.count(show_marker) != 1 or rt_text.count(ctor_marker) != 1:
+        raise ValueError('expected unique audit markers in mlf_runtime.c')
+    rt_text = '#define MLF_ALLOCATION_AUDIT 1\n' + rt_text
+    rt_text = rt_text.replace(
+        ctor_marker,
+        'static void mlf_audit_constructed_node(int64_t tag) { const char *p = getenv("MLF_AUDIT_LOG"); if (p) { FILE *f = fopen(p, "a"); if (f) { fprintf(f, "NODE:%lld\\n", (long long)tag); fclose(f); } } }\n'
+        '#define CONSTRUCTED(tag) mlf_audit_constructed_node(tag)')
+    rt_text = rt_text.replace(
+        read_marker,
+        read_marker + '\n    { const char *p = getenv("MLF_AUDIT_LOG"); if (p) { FILE *f = fopen(p, "a"); if (f) { fputs("AUDIT_READ_INT\\n", f); fclose(f); } } }')
+    rt_text = rt_text.replace(
+        show_marker,
+        show_marker + '\n    { const char *p = getenv("MLF_AUDIT_LOG"); if (p) { FILE *f = fopen(p, "a"); if (f) { fprintf(f, "AUDIT_SHOW_INT %s\\n", text); fclose(f); } } }')
+    rt_c.write_text(rt_text)
+
+    def make_pkg(parent, name, **fields):
+        directory = parent / name
+        directory.mkdir(parents=True)
+        path = directory / 'mlf-package.json'
+        path.write_text(json.dumps(dict(format=1, name=name, version='0.1.0', **fields)) + '\n')
+        return path
+
+    def verify_probe(label, manifest_path, exe_name, expected_stdout, expected_markers,
+                     ring_ctor_name=None, ring_expected_events=None):
+        cell_tag = None
+        for mode in ('native', 'ir'):
+            bdir = work / f'{label}-{mode}-build'
+            cdir = work / f'{label}-{mode}-cache'
+            build_name = f'{label}-{mode}-build'
+            runner.run(build_name, [
+                manager, '--manifest', manifest_path, '--compiler', compiler, '--clang', clang,
+                '--gc-prefix', gc, '--runtime', rt_c, '--build-dir', bdir, '--cache-dir', cdir,
+                '--jobs', '1', 'build', '--link-mode', mode,
+            ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
+            report = json.loads((bdir / 'build-report.json').read_text())
+            if not report['complete']:
+                raise ValueError(f'{build_name} left an incomplete build')
+            if mode == 'native':
+                folder = Path(report['codegen'][0]['query_report']).parent
+                inventory = json.loads((folder / 'native-dependencies.json').read_text())
+                verify_native_link_inventory(
+                    build_name, report, inventory,
+                    ('provider/0.1.0/library', 'consumer/0.1.0/library'))
+                if ring_ctor_name is not None:
+                    plan = json.loads((folder / 'native-plan.json').read_text())
+                    p_dep = next(d for d in plan['dependencies'] if d['crate_id'] == 'provider/0.1.0/library')
+                    p_contract = json.loads(Path(p_dep['contract']['path']).read_text())
+                    matches = [t['tag'] for t in p_contract['constructor_tags'] if t['name'].endswith(ring_ctor_name)]
+                    if len(matches) != 1:
+                        raise ValueError(f'{build_name} could not resolve unique tag for {ring_ctor_name}: {matches}')
+                    cell_tag = matches[0]
+            elif ring_ctor_name is not None:
+                folder = Path(report['codegen'][0]['query_report']).parent
+                ir_text = (folder / 'program.ll').read_text()
+                tags_a = set(re.findall(r'call ptr @mlf\.construct\.2\(i64 (\d+), ptr inttoptr \(i64 142469 to ptr\)', ir_text))
+                tags_b = set(re.findall(r'call ptr @mlf\.construct\.2\(i64 (\d+), ptr inttoptr \(i64 162469 to ptr\)', ir_text))
+                common = sorted(tags_a & tags_b)
+                if len(common) != 1:
+                    raise ValueError(f'{build_name} could not resolve unique IR tag for ring Cell: {tags_a} / {tags_b}')
+                cell_tag = int(common[0])
+            run_name = f'{label}-{mode}-execute'
+            audit_log = runner.output / (run_name + '.caf-audit.log')
+            if audit_log.exists():
+                audit_log.unlink()
+            runner.run(run_name, [bdir / 'bin' / exe_name], expected=expected_stdout,
+                       overrides={'MLF_AUDIT_LOG': str(audit_log)})
+            log_lines = audit_log.read_text().splitlines() if audit_log.exists() else []
+            log_text = '\n'.join(log_lines) + '\n'
+            for marker, count in expected_markers.items():
+                observed = log_text.count(marker)
+                if observed != count:
+                    raise ValueError(f'{run_name} evaluated {marker!r} {observed} times (expected {count})')
+            if ring_ctor_name is not None:
+                node_marker = f'NODE:{cell_tag}'
+                tracked = {node_marker, *ring_expected_events}
+                observed_seq = [line for line in log_lines if line in tracked]
+                expected_seq = [node_marker, node_marker, *ring_expected_events]
+                if observed_seq != expected_seq:
+                    raise ValueError(f'{run_name} ring allocation sequence {observed_seq} != expected {expected_seq}')
+
+    probe_a = work / 'probe-read-int'
+    p_a = make_pkg(probe_a, 'provider', library={'modules': {'Provider': 'Provider.emlf'}})
+    (p_a.parent / 'Provider.emlf').write_text(
+        'module Provider (publicForce, pick) where\n'
+        'expensive = eqInt (readInt (showInt 123987)) 123987\n'
+        'publicForce = if expensive then 1 else 0\n'
+        'pick x y = if expensive then x else y\n')
+    c_a = make_pkg(probe_a, 'consumer', library={'modules': {'Walk': 'Walk.emlf'}},
+                   dependencies={'provider': {'path': '../provider'}})
+    (c_a.parent / 'Walk.emlf').write_text(
+        'module Walk (walk) where\n'
+        'import Provider (pick)\n'
+        'walk n = if ltInt n 1 then 42 else pick (walk (subInt n 1)) 9\n')
+    a_a = make_pkg(probe_a, 'app', executables={'sharing': {'main': 'Main.emlf'}},
+                   dependencies={'provider': {'path': '../provider'}, 'consumer': {'path': '../consumer'}})
+    (a_a.parent / 'Main.emlf').write_text(
+        'module Main where\n'
+        'import Provider (publicForce)\n'
+        'import Walk (walk)\n'
+        'main = ioBind (printInt publicForce) (\\_ -> printInt (walk 7))\n')
+    verify_probe('caf-read-int', a_a, 'sharing', b'1\n42\n',
+                 {'AUDIT_READ_INT': 1, 'AUDIT_SHOW_INT 123987': 1})
+
+    probe_b = work / 'probe-show-int'
+    p_b = make_pkg(probe_b, 'provider', library={'modules': {'Provider': 'Provider.emlf'}})
+    (p_b.parent / 'Provider.emlf').write_text(
+        'module Provider (sharedText, pickText) where\n'
+        'sharedText = showInt 43210\n'
+        'pickText x y = if eqInt (stringLength sharedText) 5 then x else y\n')
+    c_b = make_pkg(probe_b, 'consumer', library={'modules': {'Walk': 'Walk.emlf'}},
+                   dependencies={'provider': {'path': '../provider'}})
+    (c_b.parent / 'Walk.emlf').write_text(
+        'module Walk (walk) where\n'
+        'import Provider (pickText)\n'
+        'walk n = if ltInt n 1 then 7 else pickText (walk (subInt n 1)) 99\n')
+    a_b = make_pkg(probe_b, 'app', executables={'sharing-text': {'main': 'Main.emlf'}},
+                   dependencies={'provider': {'path': '../provider'}, 'consumer': {'path': '../consumer'}})
+    (a_b.parent / 'Main.emlf').write_text(
+        'module Main where\n'
+        'import Provider (sharedText)\n'
+        'import Walk (walk)\n'
+        'main = ioBind (putStrLn sharedText) (\\_ -> printInt (walk 7))\n')
+    verify_probe('caf-show-int', a_b, 'sharing-text', b'43210\n7\n',
+                 {'AUDIT_SHOW_INT 43210': 1})
+
+    probe_c = work / 'probe-ring-cell'
+    p_c = make_pkg(probe_c, 'provider', library={'modules': {'Provider': 'Provider.emlf'}})
+    (p_c.parent / 'Provider.emlf').write_text(
+        'module Provider (publicValue, pick) where\n'
+        'data Ring = Cell Int Ring\n'
+        'next x = case x of { Cell _ t -> t }\n'
+        'hd x = case x of { Cell n _ -> n }\n'
+        'ring = let rec { a : Ring; a = Cell 71234 b; b : Ring; b = Cell 81234 a } in a\n'
+        'value = hd (next ring)\n'
+        'publicValue = value\n'
+        'pick x y = if eqInt value 81234 then x else y\n')
+    c_c = make_pkg(probe_c, 'consumer', library={'modules': {'Walk': 'Walk.emlf'}},
+                   dependencies={'provider': {'path': '../provider'}})
+    (c_c.parent / 'Walk.emlf').write_text(
+        'module Walk (loop) where\n'
+        'import Provider (pick)\n'
+        'loop n = if eqInt n 0 then 42 else pick (loop (subInt n 1)) 9\n')
+    a_c = make_pkg(probe_c, 'app', executables={'sharing-ring': {'main': 'Main.emlf'}},
+                   dependencies={'provider': {'path': '../provider'}, 'consumer': {'path': '../consumer'}})
+    (a_c.parent / 'Main.emlf').write_text(
+        'module Main where\n'
+        'import Provider (publicValue)\n'
+        'import Walk (loop)\n'
+        'main = ioBind (printInt publicValue) (\\_ -> printInt (loop 7))\n')
+    verify_probe('caf-ring-cell', a_c, 'sharing-ring', b'81234\n42\n',
+                 {}, ring_ctor_name='4z3azCell11z3azconstructor4z3azRing',
+                 ring_expected_events=['AUDIT_SHOW_INT 81234', 'AUDIT_SHOW_INT 42'])

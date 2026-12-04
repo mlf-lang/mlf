@@ -119,8 +119,7 @@ main=do
  [cache]<-getArgs
  let members=[(n,T.Nothing,e)|(n,e,_,_)<-roots,n/= "signedUse"]
  planMaybe<-expect "source dispatcher plan" (SI.prepareSourcePlan M.empty [] [cls] [("tagInt",instInt),("tagBool",instBool)] scopes [IS.fromList[0,1],IS.fromList[0,1]] members)
- rawPlan<-case planMaybe of T.Just p->pure p;_->error "unexpected whole fallback"
- let plan=case rawPlan of SI.SourcePlan a b c d e _ g h -> SI.SourcePlan a b c d e (error "POISON old global lowering forced") g h
+ plan<-case planMaybe of T.Just p->pure p;_->error "unexpected whole fallback"
  (objects,cold,contracts)<-Q.compileSourceGroups "dispatch" (B.literal cache) [] M.empty plan >>= expect "cold source SCC compilation"
  assert "cold inferred all groups" (Q.inferredCount cold==fromIntegral(length(SI.planGroups plan))&&Q.reusedCount cold==0)
  keys<-sourceKeys "dispatch" plan [] M.empty contracts
@@ -181,7 +180,7 @@ originChecks=do
    assert "signed or recursive cannot claim unsigned authority"(case SI.groupAuthority pg of T.Nothing->True;_->False)) (SI.planGroups sp)
  let copied=T.SCallSite "copy" (T.SourceSpan "pkg" "Mod" "file" 1 1 1 2) (T.SSourceDefinition(T.SIntLit 42))
  cp<-expect "copied source plan"(SI.prepareSourcePlan M.empty [] [] [] (M.fromList Prim.compareString[("copy",IS.empty)]) [] [("copy",T.Nothing,copied)])
- assert "copied marker under source wrapper chooses whole fallback"(case cp of T.Nothing->True;_->False)
+ assert "standalone named planner rejects top-level copied marker under source wrapper"(case cp of T.Nothing->True;_->False)
  assert "self edge rejects unsigned optimization eligibility"(not(SI.eligibleSource[("self",T.Nothing,T.SVar "self")]))
  pass "original source ownership/signature/recursive/copied routing controls"
 
