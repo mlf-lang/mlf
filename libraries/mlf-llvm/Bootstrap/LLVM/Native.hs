@@ -1777,27 +1777,49 @@ module Bootstrap.LLVM.Native where {
            };
       cgPure symbol
     };
-  emitInt64CallArgs :: [] Bool -> [] XErased -> Map XName String -> Map XName String -> Build ([] String);
-  emitInt64CallArgs mask args i64Scope ptrScope =
-    L.mapM
-      (\entry ->
-         case entry of {
-           (,) True arg ->
-             do {
-               v <- emitInt64Expr i64Scope ptrScope arg;
-               cgPure ("i64 " ++ v)
-             };
-           (,) False arg ->
-             case arg of {
-               XEVar n ->
-                 case M.lookup O.compareName n ptrScope of {
-                   Just r -> cgPure ("ptr " ++ r);
-                   Nothing -> failure ("LLVM i64 worker missing ptr arg: " ++ showInt (O.nameId n))
+  emitInt64CallArgs :: [] XName -> [] Bool -> [] XName -> [] XErased -> Map XName String -> Map XName String -> Build ([] String);
+  emitInt64CallArgs gnames mask gorder args i64Scope ptrScope =
+    do {
+      let {
+        slotInfo = M.fromList O.compareName (L.zip gnames (L.zip mask args))
+      };
+      evalMap <-
+        L.foldM
+          (\acc slot ->
+             case M.lookup O.compareName slot slotInfo of {
+               Just ((,) True arg) ->
+                 do {
+                   v <- emitInt64Expr i64Scope ptrScope arg;
+                   cgPure (M.insert O.compareName slot v acc)
                  };
-               _ -> failure "LLVM i64 worker non-var ptr arg"
-             }
-         })
-      (L.zip mask args);
+               _ -> cgPure acc
+             })
+          M.empty
+          gorder;
+      L.mapM
+        (\entry ->
+           case entry of {
+             (,) ((,) slot True) arg ->
+               case M.lookup O.compareName slot evalMap of {
+                 Just v -> cgPure ("i64 " ++ v);
+                 Nothing ->
+                   do {
+                     v <- emitInt64Expr i64Scope ptrScope arg;
+                     cgPure ("i64 " ++ v)
+                   }
+               };
+             (,) ((,) _ False) arg ->
+               case arg of {
+                 XEVar n ->
+                   case M.lookup O.compareName n ptrScope of {
+                     Just r -> cgPure ("ptr " ++ r);
+                     Nothing -> failure ("LLVM i64 worker missing ptr arg: " ++ showInt (O.nameId n))
+                   };
+                 _ -> failure "LLVM i64 worker non-var ptr arg"
+               }
+           })
+        (L.zip (L.zip gnames mask) args)
+    };
   emitInt64Tail :: [] Bool -> Map XName String -> Map XName String -> XErased -> Build ();
   emitInt64Tail selfMask i64Scope ptrScope expression =
     case expression of {
@@ -1835,14 +1857,15 @@ module Bootstrap.LLVM.Native where {
               fs <- gets functions;
               plans <- gets int64Plans;
               case (,) (M.lookup O.compareName g fs) (M.lookup O.compareName g plans) of {
-                (,) (Just gf) (Just gmask) ->
+                (,) (Just gf) (Just ((,) gmask gorder)) ->
                   if (L.length args == L.length (A.parameters gf))
                   then do {
                          callee <- emitInt64Worker g gf gmask;
                          let {
+                           gnames = L.append (A.captures gf) (A.parameters gf);
                            fullArgs = L.append (L.map XEVar (A.captures gf)) args
                          };
-                         actual <- emitInt64CallArgs gmask fullArgs i64Scope ptrScope;
+                         actual <- emitInt64CallArgs gnames gmask gorder fullArgs i64Scope ptrScope;
                          let {
                            marker =
                              if L.eqList equalBool selfMask gmask then "musttail " else ""
@@ -1948,13 +1971,14 @@ module Bootstrap.LLVM.Native where {
               fs <- gets functions;
               plans <- gets int64Plans;
               case (,) (M.lookup O.compareName g fs) (M.lookup O.compareName g plans) of {
-                (,) (Just gf) (Just gmask) ->
+                (,) (Just gf) (Just ((,) gmask gorder)) ->
                   do {
                     callee <- emitInt64Worker g gf gmask;
                     let {
+                      gnames = L.append (A.captures gf) (A.parameters gf);
                       fullArgs = L.append (L.map XEVar (A.captures gf)) args
                     };
-                    actual <- emitInt64CallArgs gmask fullArgs i64Scope ptrScope;
+                    actual <- emitInt64CallArgs gnames gmask gorder fullArgs i64Scope ptrScope;
                     result
                       ("call i64 " ++
                        (callee ++ ("(" ++ (L.intercalate ", " actual ++ ")"))))

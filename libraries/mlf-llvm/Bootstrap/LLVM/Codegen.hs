@@ -859,10 +859,10 @@ module Bootstrap.LLVM.Codegen where {
              let { logical = L.length names; extra = workerPadding state (O.nameId name);
                formals = if extra == 0 then L.map pointer registers else L.append (L.map pointer registers)
                  (L.map (\i -> "ptr %pad" ++ showInt i) (L.range 0 (extra - 1))) };
-             let { i64Mask = if L.isJust deferred then Nothing else M.lookup O.compareName name (int64Plans state) };
+             let { i64Plan = if L.isJust deferred then Nothing else M.lookup O.compareName name (int64Plans state) };
              definitionBodyWithPolicy keepWorker "ptr" symbol formals
-               (case i64Mask of {
-                  Just mask -> emitInt64Wrapper name f mask names scope;
+               (case i64Plan of {
+                  Just ((,) mask forceOrder) -> emitInt64Wrapper name f mask forceOrder names scope;
                   Nothing ->
                     case deferred of {
                       Nothing -> finishWorkerSized ((,) logical (logical + extra)) scope (A.functionBody f);
@@ -874,16 +874,9 @@ module Bootstrap.LLVM.Codegen where {
            };
       cgPure symbol
     };
-  emitInt64Wrapper :: XName -> A.WorkerFunction -> [] Bool -> [] XName -> Map XName CGBinding -> Build ();
-  emitInt64Wrapper name f mask names scope =
+  emitInt64Wrapper :: XName -> A.WorkerFunction -> [] Bool -> [] XName -> [] XName -> Map XName CGBinding -> Build ();
+  emitInt64Wrapper name f mask forceOrder names scope =
     do {
-      let {
-        unboxedSet = S.fromList O.compareName (L.map L.fst (L.filter L.snd (L.zip names mask)));
-        ordered =
-          L.append
-            (L.filter (\n -> S.member O.compareName n unboxedSet) (A.entryOrder f))
-            (L.filter (\n -> (S.member O.compareName n unboxedSet && L.not (L.elem O.eqName n (A.entryOrder f)))) names)
-      };
       forcedMap <-
         L.foldM
           (\acc n ->
@@ -896,7 +889,7 @@ module Bootstrap.LLVM.Codegen where {
                  }
              })
           M.empty
-          ordered;
+          forceOrder;
       actual <-
         L.mapM
           (\entry ->
@@ -911,9 +904,13 @@ module Bootstrap.LLVM.Codegen where {
                      }
                  };
                (,) n False ->
-                 case M.lookup O.compareName n scope of {
-                   Nothing -> failure "LLVM i64 wrapper missing ptr slot";
-                   Just binding -> cgPure ("ptr " ++ operand binding)
+                 case M.lookup O.compareName n forcedMap of {
+                   Just v -> cgPure ("ptr " ++ v);
+                   Nothing ->
+                     case M.lookup O.compareName n scope of {
+                       Nothing -> failure "LLVM i64 wrapper missing ptr slot";
+                       Just binding -> cgPure ("ptr " ++ operand binding)
+                     }
                  }
              })
           (L.zip names mask);

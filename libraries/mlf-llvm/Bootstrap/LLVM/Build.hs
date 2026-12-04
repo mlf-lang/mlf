@@ -24,7 +24,7 @@ module Bootstrap.LLVM.Build where {
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
     | PaddedWorkerScope (IntMap Int) FunctionScope
-    | Int64WorkerScope (Map XName ([] Bool)) FunctionScope;
+    | Int64WorkerScope (Map XName ((,) ([] Bool) ([] XName))) FunctionScope;
   workerPadding :: Output -> Int -> Int;
   workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
   scopePadding :: FunctionScope -> Int -> Int;
@@ -36,15 +36,15 @@ module Bootstrap.LLVM.Build where {
   withWorkerPadding :: IntMap Int -> Output -> Output;
   withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
     Output a b c d e f (PaddedWorkerScope sizes scope) h i j k l m n o p q r s t u v w;
-  int64Plans :: Output -> Map XName ([] Bool);
+  int64Plans :: Output -> Map XName ((,) ([] Bool) ([] XName));
   int64Plans (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeInt64Plans scope;
-  scopeInt64Plans :: FunctionScope -> Map XName ([] Bool);
+  scopeInt64Plans :: FunctionScope -> Map XName ((,) ([] Bool) ([] XName));
   scopeInt64Plans scope = case scope of {
     Int64WorkerScope plans _ -> plans;
     PaddedWorkerScope _ inner -> scopeInt64Plans inner;
     _ -> M.empty
   };
-  withInt64Plans :: Map XName ([] Bool) -> Output -> Output;
+  withInt64Plans :: Map XName ((,) ([] Bool) ([] XName)) -> Output -> Output;
   withInt64Plans plans (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
     Output a b c d e f (Int64WorkerScope plans scope) h i j k l m n o p q r s t u v w;
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
