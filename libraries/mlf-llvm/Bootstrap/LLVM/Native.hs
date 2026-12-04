@@ -1694,5 +1694,413 @@ module Bootstrap.LLVM.Native where {
       emit ("  ret ptr " ++ immediate 12);
       label slow;
       fallback
+    };
+  unboxInt64 :: String -> Build String;
+  unboxInt64 value =
+    do {
+      bits <- result ("ptrtoint ptr " ++ (value ++ " to i64"));
+      low <- result ("and i64 " ++ (bits ++ ", 1"));
+      small <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+      choose "i64" small
+        (result ("ashr i64 " ++ (bits ++ ", 1")))
+        (loadAt "i64" value 8)
+    };
+  boxInt64 :: String -> Build String;
+  boxInt64 value =
+    do {
+      lower <- result ("icmp sge i64 " ++ (value ++ ", -4611686018427387904"));
+      upper <- result ("icmp sle i64 " ++ (value ++ ", 4611686018427387903"));
+      fits <- result ("and i1 " ++ (lower ++ (", " ++ upper)));
+      choose "ptr" fits
+        (tagInteger value)
+        (do {
+           isMax <- result ("icmp eq i64 " ++ (value ++ ", 9223372036854775807"));
+           choose "ptr" isMax
+             (do {
+                halfMax <- tagInteger "4611686018427387903";
+                twoHalf <- call "@mlf_add_int" (args2 (pointer halfMax) (pointer halfMax));
+                call "@mlf_add_int" (args2 (pointer twoHalf) (pointer (immediate 3)))
+              })
+             (do {
+                half <- result ("ashr i64 " ++ (value ++ ", 1"));
+                rem <- result ("sub i64 " ++ (value ++ (", " ++ half)));
+                pHalf <- tagInteger half;
+                pRem <- tagInteger rem;
+                call "@mlf_add_int" (args2 (pointer pHalf) (pointer pRem))
+              })
+         })
+    };
+  emitInt64Worker :: XName -> A.WorkerFunction -> [] Bool -> Build String;
+  emitInt64Worker name f mask =
+    do {
+      let {
+        symbol = ("@mlf.i64." ++ showInt (O.nameId name))
+      };
+      seen <- gets (\state -> S.member compareString symbol (workers state));
+      if seen
+      then cgPure ()
+      else do {
+             modify (\state -> withWorkers (S.insert compareString symbol (workers state)) state);
+             let {
+               names = L.append (A.captures f) (A.parameters f);
+               registers = L.map (\i -> ("%a" ++ showInt i)) (L.range 0 (L.length names - 1));
+               tagged = L.zip names (L.zip mask registers);
+               formals =
+                 L.map
+                   (\entry ->
+                      case entry of {
+                        (,) True r -> ("i64 " ++ r);
+                        (,) False r -> ("ptr " ++ r)
+                      })
+                   (L.zip mask registers);
+               i64Scope =
+                 M.fromList O.compareName
+                   (L.concatMap
+                      (\entry ->
+                         case entry of {
+                           (,) n ((,) True r) -> args1 ((,) n r);
+                           _ -> []
+                         })
+                      tagged);
+               ptrScope =
+                 M.fromList O.compareName
+                   (L.concatMap
+                      (\entry ->
+                         case entry of {
+                           (,) n ((,) False r) -> args1 ((,) n r);
+                           _ -> []
+                         })
+                      tagged)
+             };
+             definitionBodyTyped "i64" symbol formals
+               (emitInt64Tail mask i64Scope ptrScope (A.functionBody f))
+           };
+      cgPure symbol
+    };
+  emitInt64CallArgs :: [] Bool -> [] XErased -> Map XName String -> Map XName String -> Build ([] String);
+  emitInt64CallArgs mask args i64Scope ptrScope =
+    L.mapM
+      (\entry ->
+         case entry of {
+           (,) True arg ->
+             do {
+               v <- emitInt64Expr i64Scope ptrScope arg;
+               cgPure ("i64 " ++ v)
+             };
+           (,) False arg ->
+             case arg of {
+               XEVar n ->
+                 case M.lookup O.compareName n ptrScope of {
+                   Just r -> cgPure ("ptr " ++ r);
+                   Nothing -> failure ("LLVM i64 worker missing ptr arg: " ++ showInt (O.nameId n))
+                 };
+               _ -> failure "LLVM i64 worker non-var ptr arg"
+             }
+         })
+      (L.zip mask args);
+  emitInt64Tail :: [] Bool -> Map XName String -> Map XName String -> XErased -> Build ();
+  emitInt64Tail selfMask i64Scope ptrScope expression =
+    case expression of {
+      XELet n rhs body ->
+        do {
+          fs <- gets functions;
+          if M.member O.compareName n fs
+          then emitInt64Tail selfMask i64Scope ptrScope body
+          else do {
+                 v <- emitInt64Expr i64Scope ptrScope rhs;
+                 emitInt64Tail selfMask (M.insert O.compareName n v i64Scope) ptrScope body
+               }
+        };
+      XELetRec _ body -> emitInt64Tail selfMask i64Scope ptrScope body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) yes ((:) no []))) ->
+            do {
+              test <- emitInt64Cond i64Scope ptrScope c;
+              yesLabel <- fresh "i64.yes.";
+              noLabel <- fresh "i64.no.";
+              emit ("  br i1 " ++ (test ++ (", label %" ++ (yesLabel ++ (", label %" ++ noLabel)))));
+              label yesLabel;
+              emitInt64Tail selfMask i64Scope ptrScope yes;
+              label noLabel;
+              emitInt64Tail selfMask i64Scope ptrScope no
+            };
+          (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
+            do {
+              emitInt64Expr i64Scope ptrScope first;
+              emitInt64Tail selfMask i64Scope ptrScope rest
+            };
+          (,) (XEVar g) args ->
+            do {
+              fs <- gets functions;
+              plans <- gets int64Plans;
+              case (,) (M.lookup O.compareName g fs) (M.lookup O.compareName g plans) of {
+                (,) (Just gf) (Just gmask) ->
+                  if (L.length args == L.length (A.parameters gf))
+                  then do {
+                         callee <- emitInt64Worker g gf gmask;
+                         let {
+                           fullArgs = L.append (L.map XEVar (A.captures gf)) args
+                         };
+                         actual <- emitInt64CallArgs gmask fullArgs i64Scope ptrScope;
+                         let {
+                           marker =
+                             if L.eqList equalBool selfMask gmask then "musttail " else ""
+                         };
+                         val <-
+                           result
+                             (marker ++
+                              ("call i64 " ++
+                               (callee ++ ("(" ++ (L.intercalate ", " actual ++ ")")))));
+                         emit ("  ret i64 " ++ val)
+                       }
+                  else do {
+                         v <- emitInt64Expr i64Scope ptrScope expression;
+                         emit ("  ret i64 " ++ v)
+                       };
+                _ ->
+                  do {
+                    v <- emitInt64Expr i64Scope ptrScope expression;
+                    emit ("  ret i64 " ++ v)
+                  }
+              }
+            };
+          _ ->
+            do {
+              v <- emitInt64Expr i64Scope ptrScope expression;
+              emit ("  ret i64 " ++ v)
+            }
+        }
+    };
+  emitInt64Cond :: Map XName String -> Map XName String -> XErased -> Build String;
+  emitInt64Cond i64Scope ptrScope expression =
+    case expression of {
+      XEBool b -> cgPure (if b then "true" else "false");
+      XEVar n ->
+        case M.lookup O.compareName n ptrScope of {
+          Just r -> result ("icmp eq ptr " ++ (r ++ (", " ++ immediate 6)));
+          Nothing -> failure ("LLVM i64 worker missing bool var: " ++ showInt (O.nameId n))
+        };
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) yes ((:) no []))) ->
+            do {
+              test <- emitInt64Cond i64Scope ptrScope c;
+              choose "i1" test
+                (emitInt64Cond i64Scope ptrScope yes)
+                (emitInt64Cond i64Scope ptrScope no)
+            };
+          (,) (XEPrimitive p) ((:) a ((:) b [])) ->
+            do {
+              x <- emitInt64Expr i64Scope ptrScope a;
+              y <- emitInt64Expr i64Scope ptrScope b;
+              let {
+                pred =
+                  case p of {
+                    PEqInt -> "eq";
+                    PLtInt -> "slt";
+                    PUnsignedLtInt -> "ult";
+                    _ -> "eq"
+                  }
+              };
+              result ("icmp " ++ (pred ++ (" i64 " ++ (x ++ (", " ++ y)))))
+            };
+          _ -> failure "LLVM unsupported i64 condition"
+        }
+    };
+  emitInt64Expr :: Map XName String -> Map XName String -> XErased -> Build String;
+  emitInt64Expr i64Scope ptrScope expression =
+    case expression of {
+      XEInt n -> cgPure (showInt n);
+      XEVar n ->
+        case M.lookup O.compareName n i64Scope of {
+          Just r -> cgPure r;
+          Nothing -> failure ("LLVM i64 worker missing int var: " ++ showInt (O.nameId n))
+        };
+      XELet n rhs body ->
+        do {
+          fs <- gets functions;
+          if M.member O.compareName n fs
+          then emitInt64Expr i64Scope ptrScope body
+          else do {
+                 v <- emitInt64Expr i64Scope ptrScope rhs;
+                 emitInt64Expr (M.insert O.compareName n v i64Scope) ptrScope body
+               }
+        };
+      XELetRec _ body -> emitInt64Expr i64Scope ptrScope body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) yes ((:) no []))) ->
+            do {
+              test <- emitInt64Cond i64Scope ptrScope c;
+              choose "i64" test
+                (emitInt64Expr i64Scope ptrScope yes)
+                (emitInt64Expr i64Scope ptrScope no)
+            };
+          (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
+            do {
+              emitInt64Expr i64Scope ptrScope first;
+              emitInt64Expr i64Scope ptrScope rest
+            };
+          (,) (XEPrimitive p) args -> emitInt64Primitive p args i64Scope ptrScope;
+          (,) (XEVar g) args ->
+            do {
+              fs <- gets functions;
+              plans <- gets int64Plans;
+              case (,) (M.lookup O.compareName g fs) (M.lookup O.compareName g plans) of {
+                (,) (Just gf) (Just gmask) ->
+                  do {
+                    callee <- emitInt64Worker g gf gmask;
+                    let {
+                      fullArgs = L.append (L.map XEVar (A.captures gf)) args
+                    };
+                    actual <- emitInt64CallArgs gmask fullArgs i64Scope ptrScope;
+                    result
+                      ("call i64 " ++
+                       (callee ++ ("(" ++ (L.intercalate ", " actual ++ ")"))))
+                  };
+                _ -> failure "LLVM i64 worker missing callee plan"
+              }
+            };
+          _ -> failure "LLVM unsupported i64 expression"
+        }
+    };
+  emitInt64Primitive :: Primitive -> [] XErased -> Map XName String -> Map XName String -> Build String;
+  emitInt64Primitive p args i64Scope ptrScope =
+    case args of {
+      (:) a [] ->
+        do {
+          x <- emitInt64Expr i64Scope ptrScope a;
+          case p of {
+            PCountLeadingZerosInt -> result ("call i64 @llvm.ctlz.i64(i64 " ++ (x ++ ", i1 false)"));
+            PCountTrailingZerosInt -> result ("call i64 @llvm.cttz.i64(i64 " ++ (x ++ ", i1 false)"));
+            PPopCountInt -> result ("call i64 @llvm.ctpop.i64(i64 " ++ (x ++ ")"));
+            _ -> failure "LLVM unsupported unary i64 primitive"
+          }
+        };
+      (:) a ((:) b []) ->
+        case p of {
+          PAddInt ->
+            do {
+              x <- emitInt64Expr i64Scope ptrScope a;
+              y <- emitInt64Expr i64Scope ptrScope b;
+              result ("add i64 " ++ (x ++ (", " ++ y)))
+            };
+          PSubInt ->
+            do {
+              x <- emitInt64Expr i64Scope ptrScope a;
+              y <- emitInt64Expr i64Scope ptrScope b;
+              result ("sub i64 " ++ (x ++ (", " ++ y)))
+            };
+          PMulInt ->
+            do {
+              x <- emitInt64Expr i64Scope ptrScope a;
+              y <- emitInt64Expr i64Scope ptrScope b;
+              result ("mul i64 " ++ (x ++ (", " ++ y)))
+            };
+          PAndInt ->
+            do {
+              x <- emitInt64Expr i64Scope ptrScope a;
+              y <- emitInt64Expr i64Scope ptrScope b;
+              result ("and i64 " ++ (x ++ (", " ++ y)))
+            };
+          POrInt ->
+            do {
+              x <- emitInt64Expr i64Scope ptrScope a;
+              y <- emitInt64Expr i64Scope ptrScope b;
+              result ("or i64 " ++ (x ++ (", " ++ y)))
+            };
+          PXorInt ->
+            do {
+              x <- emitInt64Expr i64Scope ptrScope a;
+              y <- emitInt64Expr i64Scope ptrScope b;
+              result ("xor i64 " ++ (x ++ (", " ++ y)))
+            };
+          PShiftLInt -> emitInt64Shift p a b i64Scope ptrScope;
+          PShiftRInt -> emitInt64Shift p a b i64Scope ptrScope;
+          PUnsignedShiftRInt -> emitInt64Shift p a b i64Scope ptrScope;
+          PQuotInt -> emitInt64QuotRem p a b i64Scope ptrScope;
+          PRemInt -> emitInt64QuotRem p a b i64Scope ptrScope;
+          _ -> failure "LLVM unsupported binary i64 primitive"
+        };
+      _ -> failure "LLVM unsupported i64 primitive arity"
+    };
+  emitInt64Shift :: Primitive -> XErased -> XErased -> Map XName String -> Map XName String -> Build String;
+  emitInt64Shift p a b i64Scope ptrScope =
+    do {
+      x <- emitInt64Expr i64Scope ptrScope a;
+      let {
+        op =
+          case p of {
+            PShiftLInt -> "shl";
+            PShiftRInt -> "ashr";
+            _ -> "lshr"
+          };
+        over64 =
+          case p of {
+            PShiftRInt -> result ("ashr i64 " ++ (x ++ ", 63"));
+            _ -> cgPure "0"
+          }
+      };
+      case b of {
+        XEInt k ->
+          if (k < 0)
+          then do {
+                 bx <- boxInt64 x;
+                 by <- boxInt64 (showInt k);
+                 numericPrimitiveCall p (args2 bx by);
+                 cgPure "0"
+               }
+          else if (k == 0) then cgPure x
+          else if (k < 64) then result (op ++ (" i64 " ++ (x ++ (", " ++ showInt k))))
+          else over64;
+        _ ->
+          do {
+            y <- emitInt64Expr i64Scope ptrScope b;
+            inRange <- result ("icmp ult i64 " ++ (y ++ ", 64"));
+            choose "i64" inRange
+              (result (op ++ (" i64 " ++ (x ++ (", " ++ y)))))
+              (do {
+                 nonneg <- result ("icmp sge i64 " ++ (y ++ ", 0"));
+                 choose "i64" nonneg
+                   over64
+                   (do {
+                      bx <- boxInt64 x;
+                      by <- boxInt64 y;
+                      numericPrimitiveCall p (args2 bx by);
+                      cgPure "0"
+                    })
+               })
+          }
+      }
+    };
+  emitInt64QuotRem :: Primitive -> XErased -> XErased -> Map XName String -> Map XName String -> Build String;
+  emitInt64QuotRem p a b i64Scope ptrScope =
+    do {
+      x <- emitInt64Expr i64Scope ptrScope a;
+      y <- emitInt64Expr i64Scope ptrScope b;
+      let {
+        failSlow =
+          do {
+            bx <- boxInt64 x;
+            by <- boxInt64 y;
+            numericPrimitiveCall p (args2 bx by);
+            cgPure "0"
+          }
+      };
+      isZero <- result ("icmp eq i64 " ++ (y ++ ", 0"));
+      isMin <- result ("icmp eq i64 " ++ (x ++ ", -9223372036854775808"));
+      isNeg1 <- result ("icmp eq i64 " ++ (y ++ ", -1"));
+      minNeg1 <- result ("and i1 " ++ (isMin ++ (", " ++ isNeg1)));
+      case p of {
+        PQuotInt ->
+          do {
+            bad <- result ("or i1 " ++ (isZero ++ (", " ++ minNeg1)));
+            choose "i64" bad failSlow (result ("sdiv i64 " ++ (x ++ (", " ++ y))))
+          };
+        _ ->
+          choose "i64" isZero failSlow
+            (choose "i64" minNeg1 (cgPure "0") (result ("srem i64 " ++ (x ++ (", " ++ y)))))
+      }
     }
 }
