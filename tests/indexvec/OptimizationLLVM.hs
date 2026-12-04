@@ -501,10 +501,10 @@ multiApplyChecks = do
   c6 <- ir call6
   susp <- irBox suspended2
   ds12 <- ir deepSparse12
-  check "deep 12-arg lambda with unused params emits 1 @mlf.multi., <=3 @mlf.code. wrappers, and no body duplication" (1, 3, True)
+  check "deep 12-arg anonymous lambda with unused params emits 0 @mlf.multi. bodies and no terminal body duplication" (0, True)
     (length (filter ("define private ptr @mlf.multi." `isInfixOf`) (lines ds12)),
-     length (filter ("define private ptr @mlf.code." `isInfixOf`) (lines ds12)),
-     length (filter ("1975308643" `isInfixOf`) (lines ds12)) <= 3)
+     let markerLines = length (filter ("1975308643" `isInfixOf`) (lines ds12))
+     in markerLines >= 1 && markerLines <= 3)
   check "4-arg escaping worker emits @mlf_closure_multi and { i64, ptr } descriptor with optimizable noinline trampoline" True
     ("call ptr @mlf_closure_multi(" `isInfixOf` w4 &&
      "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&

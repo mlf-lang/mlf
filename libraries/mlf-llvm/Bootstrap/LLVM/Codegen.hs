@@ -537,114 +537,6 @@ module Bootstrap.LLVM.Codegen where {
     name <- fresh "@mlf.multi.desc.";
     multiDescriptorNamed name arity enter
   };
-  multiLambdaShape :: XName -> XErased -> Maybe ((,) ([] XName) XErased);
-  multiLambdaShape first body = let {
-    peel acc term = case term of {
-      XEAbs next inner -> peel ((:) next acc) inner;
-      _ -> (,) (L.reverse acc) term
-    }
-  } in case body of {
-    XEAbs _ _ -> let { shaped = peel [first] body } in
-      if L.length (L.fst shaped) <= 64 then Just shaped else Nothing;
-    _ -> Nothing
-  };
-  storeMultiArguments :: String -> [] String -> Build ();
-  storeMultiArguments argv values =
-    L.mapM_ (\((,) index value) -> do {
-      slot <- if index == 0 then cgPure argv
-        else result ("getelementptr ptr, ptr " ++ argv ++ ", i64 " ++ showInt index);
-      emit ("  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8")
-    }) (L.zip (L.range 0 (L.length values - 1)) values);
-  multiSplitTerminal :: Int -> String -> Build String;
-  multiSplitTerminal arity enter = do {
-    term <- fresh "@mlf.code.";
-    let {
-      unpack remaining cursor acc =
-        if remaining <= 0 then cgPure ((,) cursor acc)
-        else do {
-          value <- loadEnvironment cursor 1;
-          previous <- loadEnvironment cursor 0;
-          unpack (remaining - 1) previous ((:) value acc)
-        }
-    };
-    definition term (args2 "ptr %env" "ptr %arg") (do {
-      (,) baseEnv staged <- unpack (arity - 1) "%env" [];
-      argv <- result ("alloca [" ++ showInt arity ++ " x ptr], align 8");
-      storeMultiArguments argv (L.snoc staged "%arg");
-      result ("call ptr " ++ enter ++ "(" ++ L.intercalate ", " (args2 (pointer baseEnv) (pointer argv)) ++ ")")
-    });
-    cgPure term
-  };
-  multiFlatFallback :: Int -> String -> Build String;
-  multiFlatFallback arity enter = let {
-    buildStep stage = do {
-      name <- fresh "@mlf.code.";
-      if stage == arity - 1 then do {
-        definition name (args2 "ptr %env" "ptr %arg") (do {
-          baseEnv <- loadEnvironment "%env" 0;
-          staged <- L.mapM (\i -> loadEnvironment "%env" i) (L.range 1 (arity - 1));
-          argv <- result ("alloca [" ++ showInt arity ++ " x ptr], align 8");
-          storeMultiArguments argv (L.snoc staged "%arg");
-          result ("call ptr " ++ enter ++ "(" ++ L.intercalate ", " (args2 (pointer baseEnv) (pointer argv)) ++ ")")
-        });
-        cgPure name
-      } else do {
-        next <- buildStep (stage + 1);
-        definition name (args2 "ptr %env" "ptr %arg") (do {
-          carried <- if stage == 0 then cgPure ["%env"]
-            else L.mapM (\i -> loadEnvironment "%env" i) (L.range 0 stage);
-          let { fields = L.snoc carried "%arg" };
-          frame <- call "@mlf_env_new" (args1 (number (L.length fields)));
-          L.mapM_ (\((,) index value) -> storeEnvironment frame index value)
-            (L.zip (L.range 0 (L.length fields - 1)) fields);
-          call "@mlf_closure" (args2 (pointer next) (pointer frame))
-        });
-        cgPure name
-      }
-    }
-  } in buildStep 0;
-  multiLambdaEntry :: [] XName -> [] XName -> XErased -> Build ((,) String String);
-  multiLambdaEntry captured params terminal = do {
-    state <- get;
-    let {
-      arity = L.length params;
-      width = L.length captured;
-      build = do {
-        enter <- fresh "@mlf.multi.";
-        definition enter (args2 "ptr %env" "ptr %args") (do {
-          saved <- readEnvironment captured;
-          local <- loadMultiArguments saved params;
-          evaluate local terminal
-        });
-        desc <- multiDescriptor arity enter;
-        code <- if useClosureChain width (arity - 1) then do {
-          term <- multiSplitTerminal arity enter;
-          symbol <- fresh "@mlf.code.";
-          startClosureChain symbol (arity - 1) term;
-          cgPure symbol
-        } else multiFlatFallback arity enter;
-        cgPure ((,) code desc)
-      }
-    };
-    case callbackKey state False captured Nothing (L.foldr XEAbs terminal params) of {
-      Just fields -> let {
-        descKey = (:) "multi-lambda" ((:) (showInt arity) fields);
-        codeKey = (:) "multi-lambda-code" ((:) (showInt arity) fields)
-      } in case (,) (M.lookup (L.compareList compareString) codeKey (callbacks state))
-                    (M.lookup (L.compareList compareString) descKey (callbacks state)) of {
-        (,) (Just foundCode) (Just foundDesc) -> cgPure ((,) foundCode foundDesc);
-        _ -> do {
-          (,) foundCode foundDesc <- build;
-          modify (\current -> withCallbacks
-            (M.insert (L.compareList compareString) codeKey foundCode
-              (M.insert (L.compareList compareString) descKey foundDesc (callbacks current)))
-            current);
-          cgPure ((,) foundCode foundDesc)
-        }
-      };
-      Nothing -> build
-    }
-  };
   buildMultiWrapperDesc :: XName -> A.WorkerFunction -> [] XName -> [] XName -> Build String;
   buildMultiWrapperDesc name f captured params = do {
     enter <- fresh "@mlf.multi.";
@@ -2000,18 +1892,9 @@ module Bootstrap.LLVM.Codegen where {
       XEAbs n body ->
         do {
           captures <- gets (\state -> callbackNames state n body);
+          code <- callback captures (Just n) body;
           env <- environment scope captures;
-          enabled <- gets closureChainsEnabled;
-          case if enabled then multiLambdaShape n body else Nothing of {
-            Just ((,) params terminal) -> do {
-              (,) code desc <- multiLambdaEntry captures params terminal;
-              call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
-            };
-            Nothing -> do {
-              code <- callback captures (Just n) body;
-              call "@mlf_closure" (args2 (pointer code) (pointer env))
-            }
-          }
+          call "@mlf_closure" (args2 (pointer code) (pointer env))
         };
       XELet n rhs body ->
         do {
