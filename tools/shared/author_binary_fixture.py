@@ -124,11 +124,14 @@ wireCheck path roots = do
   saveBytes path bytes
 
 '''
-parts=[header]
+parts=[]
 first={}
 for row in rows:
     typ=norm(row[0]); first.setdefault(typ,row)
 for typ,row in first.items():
+    if typ == 'SourceSyntax':
+        # Exercise the new tag inside complete SourceModule payloads, too.
+        row = next(row for row in rows if row[2] == 'MlfHaskellV1')
     parts += ['sample'+typ+' n = '+ctor_expr(row,'n',False)+'\n',
               'expect'+typ+' n = '+ctor_expr(row,'n',True)+'\n']
 parts.append('\nconstructorTests = sequence [\n')
@@ -148,8 +151,14 @@ for name,code in contract['primitive_codes']:
     graph_cases.append('  \\g root -> checkGraph '+hs_string(name)+' A.toPrimitive A.fromGraphPrimitive g root (W.VNode 32 [W.VInt '+str(code)+'])')
 parts.append(',\n'.join(graph_cases)+'\n  ]\n')
 parts.append('\n')
-(HERE/'fixtures/item4/ArtifactBinary.hs').write_text(''.join(parts))
-# The two exceptional typed wrappers are separately tested in the hand-written
-# suffix; no inferred target output is used as an expected value.
-with (HERE/'fixtures/item4/ArtifactBinary.hs').open('a') as stream:
-    stream.write((HERE/'fixtures/item4/ArtifactBinarySuffix.hs.txt').read_text())
+# Only the schema tables are generated. The checked-in driver's handwritten
+# imports and controls evolve independently of the original bootstrap template.
+fixture = HERE / 'fixtures/item4/ArtifactBinary.hs'
+if fixture.exists():
+    original = fixture.read_text()
+    start = original.index('\nsampleKind n = ') + 1
+    end = original.index('\ncheckGraph label encode decode graph root expected =', start) + 1
+    prefix, suffix = original[:start], original[end:]
+else:
+    prefix, suffix = header, (HERE / 'fixtures/item4/ArtifactBinarySuffix.hs.txt').read_text()
+fixture.write_text(prefix + ''.join(parts) + suffix)

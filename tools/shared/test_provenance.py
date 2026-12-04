@@ -195,8 +195,9 @@ class ManifestParity(unittest.TestCase):
         # A target can import its own library without selecting that library's
         # dependencies. Each library module is checked in its package scope.
         source = self.root / 'bootstrap/MLF/Entry/Emlf.hs'
-        source.write_text('-- mlf:syntax shared-haskell-v1\nmodule MLF.Entry.Emlf where {\n'
-                          '  import Bootstrap.Crate;\n}\n')
+        prologue, header, _ = source.read_bytes().partition(b'\nmodule MLF.Entry.Emlf where {')
+        self.assertTrue(header)
+        source.write_bytes(prologue + header + b'\n  import Bootstrap.Crate;\n}\n')
         self.mutate_json('libraries/mlf-crates/mlf-package.json',
                          lambda x: x.update(executables={'local-library-probe': {
                              'main': '../../bootstrap/MLF/Entry/Emlf.hs', 'dependencies': []}}))

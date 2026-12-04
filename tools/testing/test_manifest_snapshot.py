@@ -9,6 +9,12 @@ from pathlib import Path
 from check_manifest_snapshot import snapshot, source_imports, strict_object
 
 
+MARKER = '-- mlf:syntax shared-haskell-v1\n'
+APPROVED = ('{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, '
+            'KindSignatures, FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings #-}\n')
+SHARED = MARKER + APPROVED
+
+
 class SnapshotControls(unittest.TestCase):
     def setUp(self):
         self.work = tempfile.TemporaryDirectory()
@@ -70,14 +76,13 @@ class SnapshotControls(unittest.TestCase):
 
     def test_shared_builtin_import(self):
         self.value['executables']['probe']['main'] = 'Main.hs'
-        (self.root / 'Main.hs').write_text('-- mlf:syntax shared-haskell-v1\nmodule Main where\nimport MLF.Primitive\nmain = 1\n')
+        (self.root / 'Main.hs').write_text(SHARED + 'module Main where\nimport MLF.Primitive\nmain = 1\n')
         self.save()
 
     def test_shared_marker_after_formatter_pragmas(self):
         self.value['executables']['probe']['main'] = 'Main.hs'
-        (self.root / 'Main.hs').write_text('{-# LANGUAGE RankNTypes #-}\n'
-            '-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude #-}\n'
-            'module Main where\nimport MLF.Primitive\nmain = 1\n')
+        split = '{-# LANGUAGE RankNTypes #-}\n' + MARKER + APPROVED.replace('RankNTypes, ', '')
+        (self.root / 'Main.hs').write_text(split + 'module Main where\nimport MLF.Primitive\nmain = 1\n')
         self.save()
 
     def test_shared_marker_must_be_unique_and_before_module(self):
@@ -88,13 +93,13 @@ class SnapshotControls(unittest.TestCase):
                        '-- mlf:syntax future-v2\n' + marker + body]:
             with self.subTest(source=source):
                 (self.root / 'Main.hs').write_text(source)
-                with self.assertRaisesRegex(ValueError, 'explicit profile marker'):
+                with self.assertRaisesRegex(ValueError, 'shared-haskell-v1 marker'):
                     self.save()
 
     def test_hs_filename_requires_explicit_syntax_marker(self):
         self.value['executables']['probe']['main'] = 'Main.hs'
         (self.root / 'Main.hs').write_text('module Main where\nimport MLF.Primitive\nmain = 1\n')
-        with self.assertRaisesRegex(ValueError, 'explicit profile marker'):
+        with self.assertRaisesRegex(ValueError, 'shared-haskell-v1 marker'):
             self.save()
 
     def test_legacy_explicit_standard_class_import(self):
@@ -115,13 +120,13 @@ class SnapshotControls(unittest.TestCase):
 
     def test_shared_cannot_supply_reserved_builtin(self):
         self.value['executables']['probe']['main'] = 'Main.hs'
-        (self.root / 'Main.hs').write_text('-- mlf:syntax shared-haskell-v1\nmodule MLF.Primitive where\nmain = 1\n')
+        (self.root / 'Main.hs').write_text(SHARED + 'module MLF.Primitive where\nmain = 1\n')
         with self.assertRaisesRegex(ValueError, 'reserved builtin'):
             self.save()
 
     def test_shared_does_not_authorize_arbitrary_import(self):
         self.value['executables']['probe']['main'] = 'Main.hs'
-        (self.root / 'Main.hs').write_text('-- mlf:syntax shared-haskell-v1\nmodule Main where\nimport Missing\nmain = 1\n')
+        (self.root / 'Main.hs').write_text(SHARED + 'module Main where\nimport Missing\nmain = 1\n')
         with self.assertRaisesRegex(ValueError, 'undeclared direct imports'):
             self.save()
 
@@ -131,13 +136,13 @@ class SnapshotControls(unittest.TestCase):
                      'module Main where {\n  import qualified Missing as M;\n  main = 1\n}',
                      'module Main where { import Missing; main = 1 }']:
             with self.subTest(body=body):
-                (self.root / 'Main.hs').write_text('-- mlf:syntax shared-haskell-v1\n'+body+'\n')
+                (self.root / 'Main.hs').write_text(SHARED + body + '\n')
                 with self.assertRaisesRegex(ValueError, 'undeclared direct imports'):
                     self.save()
 
     def test_comments_and_literals_do_not_invent_imports(self):
         self.value['executables']['probe']['main'] = 'Main.hs'
-        (self.root / 'Main.hs').write_text('-- mlf:syntax shared-haskell-v1\nmodule Main where {\n'
+        (self.root / 'Main.hs').write_text(SHARED + 'module Main where {\n'
             ' {- import Missing; {- import AlsoMissing; -} -}\n'
             ' import qualified MLF.Primitive as P; -- import Missing\n'
             ' text = "import Missing; \\"quoted\\""; main = 1\n}\n')
@@ -170,8 +175,59 @@ class SnapshotControls(unittest.TestCase):
         self.value['executables']['probe']['main'] = 'Main.hs'
         for declaration in ['import qualified;', 'import lower;', 'import Missing..Bad;', 'import "package" MLF.Primitive;']:
             with self.subTest(declaration=declaration):
-                (self.root / 'Main.hs').write_text('-- mlf:syntax shared-haskell-v1\nmodule Main where { '+declaration+' main = 1 }\n')
+                (self.root / 'Main.hs').write_text(SHARED + 'module Main where { '+declaration+' main = 1 }\n')
                 with self.assertRaisesRegex(ValueError, 'malformed source import'):
+                    self.save()
+
+    def test_headless_target_uses_declared_library_through_real_header(self):
+        library = "P'_1.Mod_B'"
+        (self.root / 'Lib.emlf').write_text(
+            "{- outer {-\nmodule Fake where\n-} -}\n-- module Decoy\n-- mlf:syntax mlf-haskell-v1\n"
+            "module {- between tokens -} " + library + " where { n = 1 }")
+        self.value['library'] = {'modules': {library: 'Lib.emlf'}}
+        program = "import qualified " + library + " as L\nmain = L.n\n"
+        for marker in ('', '-- mlf:syntax mlf-haskell-v1\n'):
+            with self.subTest(marker=marker):
+                (self.root / 'Main.emlf').write_text(marker + program)
+                self.assertEqual(set(self.save()['packages'][0]['sources']), {'Main.emlf', 'Lib.emlf'})
+        self.value['library']['modules'] = {'Fake': 'Lib.emlf'}
+        with self.assertRaisesRegex(ValueError, 'module declaration mismatch'):
+            self.save()
+
+    def test_titlecase_declaration_and_import_in_legacy_package(self):
+        self.value['library'] = {'modules': {'ǅ': 'Library.emlf'}}
+        (self.root / 'Library.emlf').write_text('module ǅ where { value = 42 }\n')
+        (self.root / 'Main.emlf').write_text('module App where { import qualified ǅ as D; main = D.value }\n')
+        self.assertEqual(set(self.save()['packages'][0]['sources']), {'Library.emlf', 'Main.emlf'})
+
+    def test_headless_file_is_only_an_emlf_target(self):
+        for section in ('library', 'private'):
+            with self.subTest(section=section):
+                mapping = {'Main': 'Lib.emlf'}
+                value = {'format': 1, 'name': 'probe', 'version': '0.1.0'}
+                if section == 'library':
+                    value['library'] = {'modules': mapping}
+                else:
+                    (self.root / 'App.emlf').write_text('module App where { main = 1 }')
+                    value['executables'] = {'probe': {'main': 'App.emlf', 'modules': mapping}}
+                (self.root / 'Lib.emlf').write_text('-- mlf:syntax mlf-haskell-v1\nx = 1\n')
+                with self.assertRaisesRegex(ValueError, 'missing source module name'):
+                    self.save(value)
+        self.value['executables']['probe']['main'] = 'Main.hs'
+        (self.root / 'Main.hs').write_text(SHARED + 'main = 1\n')
+        with self.assertRaisesRegex(ValueError, 'missing source module name'):
+            self.save()
+
+    def test_shared_inventory_checks_header_whitespace_and_real_shared_profile(self):
+        self.value['executables']['probe']['main'] = 'Main.hs'
+        for text, error in [
+            (SHARED + 'module\vMain where {}', 'spaces-only whitespace'),
+            (SHARED + 'module Good.False where {}', 'reserved word'),
+            (MARKER + 'module Main where {}', 'LANGUAGE extension set'),
+        ]:
+            with self.subTest(text=text):
+                (self.root / 'Main.hs').write_bytes(text.encode())
+                with self.assertRaisesRegex(ValueError, error):
                     self.save()
 
     def test_missing_source(self):

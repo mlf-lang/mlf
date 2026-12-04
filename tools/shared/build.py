@@ -6,6 +6,8 @@ by installation workers and direct-source qualification.
 """
 from __future__ import annotations
 import argparse
+from bisect import bisect_right
+from functools import cache
 import hashlib
 import json
 import os
@@ -92,39 +94,273 @@ def executable(name):
     return Path(found).resolve()
 
 
-def source_prologue_markers(text):
-    """Read real leading marker comments; the compiler validates pragma syntax."""
-    markers, index, size = [], 0, len(text)
-    while index < size:
-        if text[index].isspace():
-            index += 1
-        elif text.startswith('--', index):
-            end = text.find('\n', index)
-            if end < 0:
-                end = size
-            comment = text[index + 2:end].strip()
-            if comment.startswith('mlf:syntax'):
-                markers.append(comment[len('mlf:syntax'):].strip())
-            index = end
-        elif text.startswith('{-', index):
-            # LANGUAGE pragmas are block comments here, including any marker
-            # lookalikes inside them. Respect nested ordinary block comments.
-            depth = 1
-            index += 2
-            while index < size and depth:
-                if text.startswith('{-', index):
-                    depth += 1
-                    index += 2
-                elif text.startswith('-}', index):
-                    depth -= 1
-                    index += 2
-                else:
-                    index += 1
-            if depth:
-                return []  # Unterminated prologues never prove a profile.
+# Bootstrap.Unicode.isSpace uses the pinned Data.Char table, including Zs
+# but excluding e.g. U+001C, U+0085 and Unicode line/paragraph separators.
+SOURCE_SPACE = '\t\n\v\f\r \xa0\u1680' + ''.join(map(chr, range(0x2000, 0x200b))) + '\u202f\u205f\u3000'
+GAP_SPACE = '\t\n\v\f\r '
+OPERATORS = r'!#$%&*+-./:<=>?@\^|~'
+BODY_TOKEN = re.compile(r'"|\{-|[' + re.escape(OPERATORS) + r']+')
+# The shared raw-text validator sees comment openers even inside an operator
+# run. Outside comments, pragmas and strings, only space and LF are whitespace.
+SHARED_BODY_TOKEN = re.compile(r'''"|\{-|--|(?<![A-Za-z0-9_'])'|[''' +
+                               re.escape(SOURCE_SPACE.replace(' ', '').replace('\n', '')) + ']')
+STRING_TOKEN = re.compile(r'["\\]|[^\x20-\x7e]')
+STRING_ESCAPE = re.compile(
+    r"""[abfnrtv\\"'&]|\^[@-_]|[0-9]+|o[0-7]+|x[0-9A-Fa-f]+|"""
+    r'NUL|SOH|STX|ETX|EOT|ENQ|ACK|BEL|DLE|DC[1-4]|NAK|SYN|ETB|CAN|SUB|ESC|DEL|'
+    r'BS|HT|LF|VT|FF|CR|SO|SI|EM|FS|GS|RS|US|SP'
+)
+BLOCK_DELIMITER = re.compile(r'\{-|-\}')
+EXPORT_DELIMITER = re.compile(r'--|\{-|[()"]')
+
+
+# Use the seed compiler's generated Unicode intervals. Python's Unicode
+# version and its definition of uppercase can differ from GHC Data.Char.
+UNICODE_SOURCE = ROOT / 'libraries/mlf-foundation/Bootstrap/Unicode.hs'
+
+
+@cache
+def unicode_intervals(name):
+    source = UNICODE_SOURCE.read_text(encoding='ascii')
+    ranges = re.search(r'\b' + name + r'Ranges\s*=\s*"((?:\\[0-9]+\\&)+)"', source)
+    if ranges is None:
+        raise ValueError('missing Bootstrap.Unicode table: ' + name)
+    endpoints = [int(n) for n in re.findall(r'\\([0-9]+)\\&', ranges[1])]
+    # Half-open endpoints let one binary search handle both ends of a range.
+    return [value + i % 2 for i, value in enumerate(endpoints)]
+
+
+def unicode_member(name, char):
+    return bisect_right(unicode_intervals(name), ord(char)) % 2 == 1
+
+
+def block_end(text, start):
+    depth = 1
+    for match in BLOCK_DELIMITER.finditer(text, start + 2):
+        depth += 1 if match[0] == '{-' else -1
+        if depth == 0:
+            return match.end()
+    raise ValueError('unterminated source block comment')
+
+
+def quoted_end(text, start):
+    i = start + 1
+    while match := STRING_TOKEN.search(text, i):
+        char = match[0]
+        i = match.end()
+        if char == '"':
+            return i
+        if char != '\\':
+            if not unicode_member('isPrint', char):
+                raise ValueError('unescaped non-printable character in source string')
+        elif i < len(text) and text[i] in GAP_SPACE:
+            while i < len(text) and text[i] in GAP_SPACE:
+                i += 1
+            if not text.startswith('\\', i):
+                raise ValueError('source string gap must end with backslash')
+            i += 1
         else:
-            break  # Never discover markers in source code or string literals.
+            escape = STRING_ESCAPE.match(text, i)
+            if escape is None:
+                raise ValueError('invalid source string escape')
+            token = escape[0]
+            if token[0] in '0123456789ox':
+                base = {'o': 8, 'x': 16}.get(token[0], 10)
+                digits = token if base == 10 else token[1:]
+                digits = digits.lstrip('0') or '0'
+                if len(digits) > 8 or int(digits, base) > 0x10ffff:
+                    raise ValueError('character escape out of range')
+            i = escape.end()
+    raise ValueError('unterminated source string')
+
+
+def line_directive(text, start):
+    end = text.find('\n', start + 2)
+    if end == -1:
+        end = len(text)
+    comment = text[start + 2:end].strip(SOURCE_SPACE)
+    marker = None
+    if comment.startswith('mlf:syntax'):
+        marker = comment[len('mlf:syntax'):].strip(SOURCE_SPACE)
+    return end, marker
+
+
+def validate_source_text(text, boundary, markers, *, module=False):
+    shared = markers == ['shared-haskell-v1']
+    haskell = shared or markers == ['mlf-haskell-v1']
+    token = SHARED_BODY_TOKEN if shared else BODY_TOKEN
+    start = 0 if shared else boundary
+    while match := token.search(text, start):
+        i = match.start()
+        if match[0] == '"':
+            start = quoted_end(text, i)
+        elif match[0] == '{-':
+            if text.startswith('{-#', i) and haskell:
+                if i >= boundary:
+                    raise ValueError('source pragma must occur in the prologue')
+                end = text.find('#-}', i + 3)
+                if end < 0:
+                    raise ValueError('unterminated source pragma')
+                start = end + 3
+            else:
+                start = block_end(text, i)
+        elif match[0].startswith('--'):
+            if shared and i + 2 < len(text) and text[i + 2] not in ' \n':
+                raise ValueError('shared line comments require a space after --')
+            start, marker = line_directive(text, i)
+            if i >= boundary and marker is not None and (haskell or marker == 'mlf-haskell-v1'):
+                raise ValueError('source syntax marker must occur in the prologue')
+        elif match[0] == "'":
+            # Apostrophes in identifiers are ordinary. A separate apostrophe
+            # token (including a quoted Char) is outside the shared grammar.
+            if module:
+                raise ValueError("token is outside shared-haskell-v1: '")
+            start = match.end()
+        elif shared:
+            raise ValueError('shared source requires LF and spaces-only whitespace')
+        else:
+            start = match.end()
+
+
+def source_trivia(text, i):
+    """Return real comment directives and the offset of the next source token."""
+    markers, pragmas = [], []
+    while i < len(text):
+        if text[i] in SOURCE_SPACE:
+            i += 1
+        elif text.startswith('--', i):
+            i, marker = line_directive(text, i)
+            if marker is not None:
+                markers.append(marker)
+        elif text.startswith('{-', i):
+            end = block_end(text, i)
+            if text.startswith('{-#', i):
+                pragmas.append(text[i:end])
+            i = end
+        else:
+            break
+    return markers, pragmas, i
+
+
+def source_prologue_markers(text, *, strict=False):
+    """Read leading directives. Receipt verification also rejects misplaced directives."""
+    try:
+        markers, _, start = source_trivia(text, 0)
+    except ValueError:
+        if strict:
+            raise
+        return []
+    if strict:
+        validate_source_text(text, start, markers)
     return markers
+
+
+def identifier_char(char):
+    return char in "_'" or (char.isalnum() if char.isascii() else unicode_member('isAlphaNum', char))
+
+
+def keyword_at(text, start, word):
+    end = start + len(word)
+    return text.startswith(word, start) and (end == len(text) or not identifier_char(text[end]))
+
+
+def qualified_module_name(text, start, profile):
+    components = []
+    while start < len(text):
+        first = text[start]
+        upper = 'A' <= first <= 'Z' if first.isascii() else unicode_member('isUpper', first)
+        if not upper:
+            break
+        end = start + 1
+        while end < len(text) and identifier_char(text[end]):
+            end += 1
+        name = text[start:end]
+        if name in ('True', 'False') or (name == 'Unit' and profile == 'mlf-haskell-v1'):
+            raise ValueError('reserved word in source module name: ' + name)
+        if profile != 'legacy-emlf-v1' and not name.isascii():
+            raise ValueError('source module name must be ASCII')
+        components.append(name)
+        _, _, dot = source_trivia(text, end)
+        if not text.startswith('.', dot):
+            return '.'.join(components), end
+        _, _, start = source_trivia(text, dot + 1)
+        if profile != 'legacy-emlf-v1' and (dot != end or start != dot + 1):
+            raise ValueError('qualified names must not contain whitespace')
+    raise ValueError('missing source module name')
+
+
+APPROVED_EXTENSIONS = {
+    'NoImplicitPrelude', 'NoMonomorphismRestriction', 'RankNTypes', 'KindSignatures',
+    'FlexibleContexts', 'FlexibleInstances', 'MultiParamTypeClasses', 'OverloadedStrings',
+}
+
+
+def pragma_extensions(pragma):
+    if not pragma.endswith('#-}'):
+        return ['']
+    raw = pragma[3:-3].strip(SOURCE_SPACE)
+    if raw.startswith(('LANGUAGE ', 'LANGUAGE\n')):
+        return [name.strip(SOURCE_SPACE) for name in raw[8:].split(',')]
+    return [raw]
+
+
+def inspect_source(path, text, *, module=False):
+    markers, pragmas, start = source_trivia(text, 0)
+    if str(path).endswith('.hs') and markers != ['shared-haskell-v1']:
+        raise ValueError('.hs source requires a shared-haskell-v1 marker in the prologue')
+    if len(markers) > 1:
+        raise ValueError('duplicate source syntax marker')
+    profile = markers[0] if markers else 'legacy-emlf-v1'
+    if profile not in ('legacy-emlf-v1', 'shared-haskell-v1', 'mlf-haskell-v1'):
+        raise ValueError('unknown source syntax profile')
+    if profile != 'legacy-emlf-v1':
+        extensions = [name for pragma in pragmas for name in pragma_extensions(pragma)]
+        if profile == 'shared-haskell-v1':
+            if len(extensions) != len(APPROVED_EXTENSIONS) or set(extensions) != APPROVED_EXTENSIONS:
+                raise ValueError('shared-haskell-v1 requires exactly the approved LANGUAGE extension set')
+        elif not all(name in APPROVED_EXTENSIONS for name in extensions):
+            raise ValueError('unsupported LANGUAGE pragma in mlf-haskell-v1')
+    validate_source_text(text, start, markers, module=module)
+    return profile, start
+
+
+def after_export_list(text, start):
+    # Export lists can contain nested constructor/member lists or operators.
+    # The header must still reach its own closing parenthesis and where.
+    depth = 1
+    cursor = start + 1
+    while token := EXPORT_DELIMITER.search(text, cursor):
+        char = token[0]
+        cursor = token.end()
+        if char in ('--', '{-'):
+            _, _, cursor = source_trivia(text, token.start())
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if depth == 0:
+                return source_trivia(text, cursor)[2]
+        else:
+            raise ValueError('unexpected string in source module export list')
+    raise ValueError('unterminated source module export list')
+
+
+def source_header(path, text, *, entry=False):
+    profile, start = inspect_source(path, text, module=True)
+    if not keyword_at(text, start, 'module'):
+        if entry and profile != 'shared-haskell-v1':
+            return 'Main', profile
+        raise ValueError('missing source module name')
+    _, _, start = source_trivia(text, start + len('module'))
+    name, end = qualified_module_name(text, start, profile)
+    if name == 'Prelude' and profile != 'legacy-emlf-v1':
+        raise ValueError('reserved builtin module supplied by source: Prelude')
+    _, _, tail = source_trivia(text, end)
+    if text.startswith('(', tail):
+        tail = after_export_list(text, tail)
+    if not keyword_at(text, tail, 'where'):
+        raise ValueError('expected where after source module name or export list')
+    return name, profile
 
 
 def load_manifest():
@@ -142,14 +378,12 @@ def load_manifest():
         source = ROOT / path
         if not source.is_file() or source.suffix != '.hs':
             raise RuntimeError('missing raw shared implementation source: ' + str(path))
-        text = source.read_text()
-        declared = re.search(r'^module\s+([A-Z][\w.]*)\b', text, re.M)
-        # Ormolu may split/sort LANGUAGE pragmas ahead of the marker.
-        # Ignore nested comment contents and stop at the first source token.
-        markers = source_prologue_markers(text)
-        if markers != ['shared-haskell-v1']:
-            raise RuntimeError('missing or ambiguous shared source marker: ' + str(path))
-        if not declared or declared.group(1) != name:
+        text = source.read_bytes().decode('utf-8')
+        try:
+            declared, _ = source_header(path, text)
+        except ValueError as exc:
+            raise RuntimeError(f'invalid shared source {path}: {exc}') from exc
+        if declared != name:
             raise RuntimeError('module identity mismatch: ' + str(path))
         if re.search(r'^\s*import\s+(?:qualified\s+)?MLF\.Host\.', text, re.M):
             raise RuntimeError('shared implementation imports host internals: ' + str(path))
@@ -192,7 +426,7 @@ def load_manifest():
         main = re.search(r'^  main-is: (.+)$', stanza, re.M)
         if not dirs or not main or Path(dirs.group(1)) / main.group(1) != wrapper:
             raise RuntimeError('Cabal executable resolves a different wrapper: ' + item['name'])
-        text = (ROOT / wrapper).read_text()
+        text = (ROOT / wrapper).read_bytes().decode('utf-8')
         if not re.search(r'^import qualified ' + re.escape(item['module']) + r' as Entry$', text, re.M) or not re.search(
                 r'^main = runEntry Entry\.main$', text, re.M):
             raise RuntimeError('wrapper does not select the declared shared entry: ' + item['name'])
@@ -278,7 +512,7 @@ def load_manifest():
                 source = (path.parent / value).resolve()
                 if source not in by_path:
                     continue
-                imports = set(re.findall(r'^\s*import\s+(?:qualified\s+)?([A-Z][\w.]*)', source.read_text(), re.M))
+                imports = set(re.findall(r'^\s*import\s+(?:qualified\s+)?([A-Z][\w.]*)', source.read_bytes().decode('utf-8'), re.M))
                 missing = imports - available - {'MLF.Primitive'}
                 if missing:
                     raise RuntimeError('native direct dependency visibility omits imports for ' + name + ': ' + ', '.join(sorted(missing)))

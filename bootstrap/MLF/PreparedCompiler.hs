@@ -17,6 +17,7 @@ module MLF.PreparedCompiler
   import qualified Bootstrap.Set as S;
   import qualified Bootstrap.Module as Modules;
   import qualified Bootstrap.Parser as Parser;
+  import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Standalone as Standalone;
   import qualified Bootstrap.Prelude as Prelude;
   import qualified Bootstrap.Classes as Classes;
@@ -566,7 +567,8 @@ module MLF.PreparedCompiler
         if not (Compiler.standalone source) then Right plan else do {
           program <- Core.atPhase Parsing (Parser.standaloneProgram source);
           let { lexical = RootPlan (ModuleSources [source]) [] (CheckedObjects []) admission };
-          case preparedScriptRoot mode program of {
+          case (if Lexer.isMlfHaskellSyntax (Modules.sourceSyntax source) then Nothing
+                else preparedScriptRoot mode program) of {
             Nothing -> Right lexical;
             Just _ -> case prepared of {
               Left _ -> Right lexical;
@@ -582,7 +584,7 @@ module MLF.PreparedCompiler
       _ -> Right plan
     }
   };
-  sourceStorage source mode paths defaults interfaces = case source of {
+  sourceStorage source mode paths defaults graph interfaces = case source of {
     SourceFile file -> do {
       path <- canonicalPath file;
       cwd <- canonicalPath ".";
@@ -591,7 +593,8 @@ module MLF.PreparedCompiler
             dependencies = map (\((,) label iface) -> Separate.pack
               [label, Artifact.crateId iface, Artifact.semanticFingerprint iface]) interfaces };
       scope <- Query.sourceInputHash (Separate.pack [cwd, path, file, prelude,
-        Separate.pack paths, Separate.pack defaults, Separate.pack dependencies]);
+        Separate.pack paths, Separate.pack defaults, Lexer.frontendSemanticVersion,
+        SourceCrate.sourceProfileKey (Modules.loadedSources graph), Separate.pack dependencies]);
       let { useDefault = eqString override "";
             base = if useDefault then ".mlf-build/cache/source-roots" else override;
             directory = OS.join (OS.join cwd base) scope };
@@ -646,7 +649,7 @@ module MLF.PreparedCompiler
     } in case sourcePlan mode graph selection of {
       Left err -> next err;
       Right (RootPlan input interfaces dependencies admission) -> do {
-        storage <- sourceStorage source mode paths defaults interfaces;
+        storage <- sourceStorage source mode paths defaults graph interfaces;
         compiled <- case input of {
           ModuleSources sources -> SourceCrate.compile storage mode sources interfaces;
           PreparedScript script witness -> SourceCrate.compileScriptWith storage script interfaces

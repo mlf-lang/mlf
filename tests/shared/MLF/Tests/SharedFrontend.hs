@@ -11,6 +11,8 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Separate as Separate;
   import qualified Bootstrap.CrateArtifact as Artifact;
+  import qualified Bootstrap.ArtifactStorage as Storage;
+  import qualified Bootstrap.CrateSession as Session;
   import qualified Bootstrap.CrateQuery as Query;
   import qualified Bootstrap.CrateGraph as CrateGraph;
   import qualified Bootstrap.QueryGraph as QueryGraph;
@@ -28,6 +30,8 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.SourceEquality as SourceEquality;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.Compiler as C;
+  import qualified Bootstrap.SourceCrate as SourceCrate;
+  import qualified Bootstrap.BuiltinPreludeContext as BuiltinContext;
   import qualified Bootstrap.Constraint as Constraint;
   import qualified Bootstrap.Elaborate as Elaborate;
   import qualified Bootstrap.Graph as Graph;
@@ -2600,7 +2604,7 @@ module MLF.Tests.SharedFrontend where {
       ["f","(","x",",","y",")"],["x","::","Int"],["x","+",")"],["x","}"],
       ["f","0xff","3.25","9e-2"],["x","(","let","{","x","=","1","}","in","x",")"],
       ["M",".","f","x"],["x",":::", "y"],["f","(","(","g","x",")",")","x",")"]];
-    profiles = [SharedHaskellV1,LegacyEmlfV1,MetadataSyntax]
+    profiles = [SharedHaskellV1,LegacyEmlfV1,MetadataSyntax, MlfHaskellV1]
   } in do {
     check "application tree, residual tokens and committed failures"
       (all (\syntax -> all (agrees reference P.application syntax) examples) profiles);
@@ -2624,9 +2628,568 @@ module MLF.Tests.SharedFrontend where {
                 (Source.smallFinalTasks [(,,) 1 False [Wire.VText "x"]] 4 1 False) of {
         (,) (Just False) Nothing -> True; _ -> False })
   };
+  mlfHeader :: String;
+  mlfHeader = "-- mlf:syntax mlf-haskell-v1\n";
+  mlfParse body = P.parseModule "script.emlf" (mlfHeader ++ body);
+  mlfInt text = mlfScriptInt ("import MLF.Primitive\n" ++ text);
+  mlfScriptInt text expected = do {
+    result <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ text);
+    case result of {
+      Left err -> check (text ++ " / " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt text (C.compiledTerm compiled) expected
+    }
+  };
+  mlfTypeError text = do {
+    result <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ "import MLF.Primitive\n" ++ text);
+    check ("expected type error for " ++ text) (case result of {
+      Left (CompileError Inference _) -> True; _ -> False
+    })
+  };
+  mlfMinusChecks = do {
+    mlfInt "let y = -5 in y" (-5);
+    mlfInt "case [-1, -2] of { [a,b] -> a + b; _ -> 0 }" (-3);
+    mlfInt "case (-1, 2) of { (a,b) -> (-a + b) }" 3;
+    mlfInt "negate x = 100\nf x = x + 1\n-f 2 + 5" 2;
+    mlfInt "case 1 of { _ -> -5 }" (-5);
+    mlfInt "case (-1) of { -1 -> -5; _ -> -1 }" (-5);
+    mlfInt "case ((-1),[-1,2]) of { (-1,-1:x:_) -> x; _ -> 0 }" 2;
+    check "bare negative patterns are integers in the MLF profile"
+      (reject "main = case 0 of { -1 -> 0; _ -> 1 }" &&
+       accept "main = case 0 of { (-1) -> 0; _ -> 1 }" &&
+       all (\p -> isLeft (mlfParse ("main = case 0 of { " ++ p ++ " -> 0; _ -> 1 }")))
+         ["+1","-x","-1.0"]);
+    mlfInt "(-1 + 2) + (- 1)" 0;
+    mlfInt "(-) 1 4" (-3);
+    mlfTypeError "(\\x -> -x) (2.5 :: Double)";
+    let { parseExpr = P.parseExprWithProfile MlfHaskellV1 "script.emlf" };
+    check "prefix minus encloses multiplication" (case parseExpr "-x * y" of {
+      Right (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SApp (SApp (SCallSite "*" _ _) _) _)) -> True;
+      _ -> False });
+    check "negative Double literal keeps its sign bit" (case parseExpr "-0.0" of {
+      Right (SDoubleLit d) -> doubleToBits d == (-9223372036854775808); _ -> False });
+    check "negative fractional exponent" (case parseExpr "-2.5e-2" of {
+      Right (SDoubleLit d) -> eqDouble d (negateDouble 0.025); _ -> False });
+    check "prefix sign boundaries" (all (\text -> isLeft (parseExpr text)) ["x * -y","x + -y","+1"]);
+    check "shared prefix minus boundary" (all reject ["main = -1","main = (-2.5)","main = (-1, 2)"])
+  };
+  mlfWhereChecks = do {
+    mlfInt "f x | ok = y | otherwise = 0 where { y = twice x; ok = y > 0; twice a = a + a }\nf 21" 42;
+    mlfInt "f x\n  | ok = y\n  | otherwise = 0\n  where\n    y = twice x\n    ok = y > 0\n    twice a = a + a\nf 21" 42;
+    mlfInt "f True = y where { y = 2 }\nf False = y where { y = 40 }\nf True + f False" 42;
+    mlfInt "f n = yes n where { yes k = if k == 0 then 42 else no (k-1); no k = yes k }\nf 2" 42;
+    mlfInt "f x = case x of _ -> y where { y = g where { g = 42 } }\nf True" 42;
+    mlfInt "class Test a where { test :: a -> Int }\ninstance Test Int where { test n = twice n where { twice k = k + k } }\ntest (21 :: Int)" 42;
+    check "where closes the final implicit do" (isRight (mlfParse
+      "f n = do\n  ioReturn y\n  where\n    y = n"));
+    check "where requires an indented nonempty block" (all (\s -> isLeft (mlfParse s))
+      ["f x = x where {}", "f x = x\n  where\ng = 1"]);
+    check "shared equation where remains excluded" (reject "f x = y where { y = x }");
+    let { escapes s = do {
+      result <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ s);
+      check ("where scope: " ++ s) (case result of { Left (CompileError ModuleResolution _) -> True; _ -> False })
+    } };
+    escapes "f True = y where { y = 1 }\nf False = y\nf False";
+    escapes "class Test a where { first :: a -> Int; second :: a -> Int }\ninstance Test Int where { first n = y where { y = n }; second n = y }\nsecond (1 :: Int)"
+  };
+  mlfPatternChecks = do {
+    mlfInt "let { (a,b) = (q,2); q = 40 } in a+b" 42;
+    mlfInt "let { (x,y) = (1,x) } in y" 1;
+    mlfInt "data Maybe a = Nothing | Just a\nlet { Just x = Nothing } in 7" 7;
+    mlfInt "data Maybe a = Nothing | Just a\nlet { w@(Just x) = Just 4 } in case w of { Just n -> x+n; _ -> 0 }" 8;
+    mlfInt "data Maybe a = Nothing | Just a\nlet { a :: Int; (Just a, ~(_,b)) = (Just 40,(1,2)) } in a + b" 42;
+    mlfInt "let { (a :: Int) = 42; _ = 1 / 0 } in a" 42;
+    mlfInt "f n = a + b where { (a,b) = (n,2) }\nf 40" 42;
+    mlfInt "case [a+b | let { (a,b) = (40,2) }] of { [n] -> n; _ -> 0 }" 42;
+    mlfInt "let { (identity,k) = (\\x -> x,2); a = identity 40; b = identity True } in if b then a+k else 0" 42;
+    mlfTypeError "data Maybe a = Nothing | Just a\nlet { Just _ = True } in 7";
+    mlfTypeError "data Maybe a = Nothing | Just a\nlet { Just x = True } in 7";
+    forced <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "data Maybe a = Nothing | Just a\nlet { Just x = Nothing } in (x :: Int)");
+    case forced of {
+      Left err -> check (C.prettyError err) False;
+      Right compiled -> do {
+        let { term = C.compiledTerm compiled };
+        state <- recursiveRight "local pattern runtime data" (Runtime.prepare False term);
+        check "demanding a failed pattern projection" (case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase term) of {
+          Left message -> eqString "Irrefutable pattern failed" message; _ -> False })
+      }
+    };
+    mlfInt "data Box a = Box a\ndata Maybe a = Nothing | Just a\ncase do { let Just x = Nothing; Box 42 } of { Box n -> n }" 42;
+    mlfInt "case do { let (a,b) = (q,2); q = 40; [a+b] } of { [n] -> n; _ -> 0 }" 42;
+    mlfInt "case do { let (_,x) = (1,42); [x] :: [Int] } of { [n] -> n; _ -> 0 }" 42;
+    let { constrained = "import MLF.Primitive\nf :: forall a. a -> Int\nf x = let { \"a\" = x } in 7\nf True" };
+    constraint <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ constrained);
+    check "unused pattern retains its dictionary obligations" (case constraint of {
+      Left (CompileError Inference _) -> True; Left (CompileError Resolution _) -> True; _ -> False });
+    let { classDecl = "class C a where { f :: a -> Int }\n";
+          missing text = do {
+            result <- C.compileWithPrelude ImplicitPrelude "Main.emlf"
+              (mlfHeader ++ "module Main where\nimport MLF.Primitive\n" ++ classDecl ++ text);
+            case result of {
+              Left err -> let { message = C.prettyError err;
+                    missingInstance = "Resolution: no instance or given constraint for " } in
+                check (text ++ " / " ++ message) (recursiveStartsWith missingInstance message ||
+                  recursiveStartsWith ("Verification: " ++ missingInstance) message);
+              Right _ -> check ("missing C () accepted for " ++ text) False
+            }
+          } };
+    mapM_ missing ["main = let _ = f () in 7","main = let ~_ = f () in 7",
+      "main = do { let _ = f (); printInt 7 }","main = 7 where { _ = f () }",
+      "main = [7 | let { _ = f () }]"];
+    mlfInt (classDecl ++ "instance C () where { f u = 3 }\nlet _ = f () in 7") 7;
+    mlfInt "let _ = (panic \"unused\" :: Int) in 7" 7;
+    check "layout do-let with a following statement" (isRight (mlfParse
+      "main = do\n  let (x,y) = (40,2)\n  printInt (x+y)"));
+    check "invalid local pattern declarations" (all (\s -> isLeft (mlfParse s))
+      ["let { (a,a) = (1,2) } in a","let { (a,b) = (1,2); a z = z } in b",
+       "let { (a,b) = (1,2); (b,c) = (2,3) } in a","let { a :: Int; (b,c) = (1,2) } in b",
+       "module M where { (x,y) = (1,2) }"]);
+    check "shared bindings remain named equations" (all reject
+      ["main = let { (a,b) = (1,2) } in a","main = do { let { (a,b) = (1,2) }; ioReturn a }",
+       "main = [a | let { (a,b) = (1,2) }]"])
+  };
+  mlfRangeChecks = do {
+    let { exact elements pattern = mlfInt ("case " ++ elements ++ " of { " ++ pattern ++ " -> 1; _ -> 0 }") 1 };
+    exact "[1..3]" "[1,2,3]";
+    exact "[1,3..6]" "[1,3,5]";
+    exact "[5,3..1]" "[5,3,1]";
+    exact "[2..1]" "[]";
+    exact "[3,3..5]" "3 : 3 : 3 : _";
+    exact "[3,3..2]" "[]";
+    mlfInt "hi = 9223372036854775807\nlo = -hi - 1\ncase ([hi-1..hi], [lo+1,lo..lo], [lo,hi..hi], [hi,lo..lo]) of { ([a,b],[c,d],[e,f],[g,h]) -> if b == hi && d == lo && f == hi && h == lo then 42 else 0; _ -> 0 }" 42;
+    mlfInt "case [1..case [2..3] of { [_,n] -> n; _ -> 0 }] of { [1,2,3] -> 42; _ -> 0 }" 42;
+    mlfTypeError "[1.0..2.0]";
+    check "range and collection delimiters" (all (\s -> isRight (mlfParse s))
+      ["[1..]","[1,3..]","[1,2,3]","[x | x <- [1..3]]","module M (T(..)) where { data T = T }"] &&
+      all (\s -> isLeft (mlfParse s)) ["[1 .. 2, 3]","[1, .. 3]"]);
+    check "shared bounded ranges remain excluded" (all reject ["main = [1..3]","main = [1,3..5]"])
+  };
+  mlfFixityChecks = let {
+    -- Independently tabulate the contract, then inspect the parser tree for
+    -- every pair. A negative direction associates left, zero is non-associative.
+    levels = [(,,) 9 1 ["."],(,,) 9 (-1) ["%%"],(,,) 7 (-1) ["*","/","%"],
+      (,,) 6 (-1) ["+","-"],(,,) 6 1 ["<>"],(,,) 5 1 [":","++"],
+      (,,) 4 0 ["==","/=","<","<=",">",">="],(,,) 4 (-1) ["<$>","<*>","<$","*>","<*"],
+      (,,) 3 1 ["&&"],(,,) 2 1 ["||"],(,,) 1 (-1) [">>=",">>"],(,,) 0 1 ["$"]];
+    operators = concatMap (\((,,) p d ns) -> map (\n -> (,,) (p :: Int) (d :: Int) n) ns) levels;
+    agrees ((,,) p d op) ((,,) q e next) = let {
+      expected = if p > q then (-1) else if p < q then 1 else if d == e then d else 0
+    } in case P.parseExprWithProfile MlfHaskellV1 "fixity" ("a " ++ op ++ " b " ++ next ++ " c") of {
+      Left _ -> expected == 0;
+      Right (SApp (SApp _ (SApp (SApp _ _) _)) _) -> expected == (-1);
+      Right (SApp (SApp _ _) (SApp (SApp _ _) _)) -> expected == 1;
+      _ -> False
+    }
+  } in check "fixed MLF operator table and all pairwise associativity conflicts"
+    (all (\a -> all (agrees a) operators) operators);
+  mlfOperatorChecks = do {
+    mlfFixityChecks;
+    mlfInt "((+ 1) 2) + ((1 +) 2)" 6;
+    mlfInt "(1 -) 3" (-2);
+    mlfInt "let { (%%) x y = x - y } in (10 %%) 3" 7;
+    mlfScriptInt "a %% b = a - b\n(%%) 10 1 %% 2" 7;
+    mlfInt "(.) f g x = f (g x)\n((+ 2) . (10 -)) 3" 9;
+    mlfInt "let { section0 = 40 } in (section0 +) 2" 42;
+    mlfInt "let { (+) a b = a - b } in (10 + 3) - ((+) 10 3) + ((10 +) 3)" (-7);
+    mlfInt "let { (-) a b = 100 } in (\\x -> -x) 2" (-2);
+    mlfInt "case ((: []) 2, (1 :) []) of { ([a],[b]) -> a+b; _ -> 0 }" 3;
+    mlfInt "(1 * 2 +) 40" 42;
+    mlfInt "let { x - 1 = x; x - y = addInt x y } in 10 - 1" 10;
+    mlfInt "let { (.) a b = addInt a b; x = 4 } in (1.x) + (1. x) + (1.) x" 15;
+    mlfInt "let { (.) a b = if eqDouble a 1.5 then b else 0; x = 4 } in 1.5.x" 4;
+    check "standalone points after numbers retain independent token boundaries"
+      (case Lexer.scanMlfTokens "script.emlf" "1.5 1..10 1.5.x (1.)" of {
+        Right (Lexer.Scanned ts _) -> eqList eqString (map Lexer.tokenText ts)
+          ["1.5","1","..","10","1.5",".","x","(","1",".",")"];
+        _ -> False });
+    check "number-dot adjacency stays confined to MLF"
+      (all (\s -> isLeft (Lexer.scanValidatedSharedTokens "Example.hs" s))
+         ["1.x","1. x","(1.)","1.5.x"] && isLeft (mlfParse "main = 1x"));
+    let { parseExpr = P.parseExprWithProfile MlfHaskellV1 "p" };
+    check "qualified operator span and dotted leaf" (case parseExpr "f M.. g" of {
+      Right (SApp (SApp (SCallSite "." (SourceSpan _ _ "p" 1 3 1 6) (SVar "M..")) _) _) -> True; _ -> False });
+    check "prefix and section preserve the actual operator spelling" (case (,) (parseExpr "(A.B.<.>)") (parseExpr "(M.%% 3)") of {
+      (,) (Right (SCallSite "<.>" (SourceSpan _ _ _ 1 2 1 9) (SVar "A.B.<.>")))
+        (Right (SLam _ _ (SApp (SApp (SCallSite "%%" (SourceSpan _ _ _ 1 2 1 6) (SVar "M.%%")) _) _))) -> True; _ -> False });
+    check "ordinary and qualified dots" (all (\s -> isRight (parseExpr s))
+      ["Just . f", "M.f", "(M.<$>)","(M..)","x M.<$> y","(1 M.%%)","((1+2) *)"]);
+    check "ambiguous operators and malformed sections" (all (\s -> isLeft (parseExpr s))
+      ["a <> b + c","a + b <> c","a < b < c","a <$> b == c","a . b %% c",
+       "(1 + 2 *)","(* 1 + 2)","(->)","(=>)","(..)","(:+:)","a `mod` b"]);
+    check "operator layout continuations" (all (\s -> isRight (mlfParse s))
+      ["f a = a\n  %% 2", "f a = a %%\n  2"] &&
+      all (\s -> isLeft (mlfParse s)) ["f a = a\n%% 2","f a = a %%\n2"]);
+    check "source-only declaration boundary" (all (\s -> isLeft (mlfParse s))
+      ["infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N Int","data R = R { field :: Int }"]);
+    check "shared operators and fixities stay fixed" (all reject
+      ["main = (1 +)","main = (+ 1)","a %% b = a","main = f . g","main = a <> b","main = a <$> b"]);
+    let { lib = M.singleton "Ops" ((,) "Ops.emlf" (mlfHeader ++ "module Ops where { x %% y = x - y; (.) f g x = f (g x) }"));
+          compile text = C.compileModulesWithPrelude ImplicitPrelude lib "Main.emlf" (mlfHeader ++ text) };
+    scoped <- compile "module Main where { import qualified Ops as Q; main = ((+ 1) Q.. (10 Q.%%)) 3 }";
+    case scoped of {
+      Right c -> groundLocalInt "qualified operator section and composition" (C.compiledTerm c) 8;
+      Left err -> check (C.prettyError err) False };
+    mapM_ (\s -> do {
+      result <- compile s;
+      check ("operator scope: " ++ s) (case result of { Left (CompileError ModuleResolution _) -> True; _ -> False })
+    }) ["import Ops hiding ((%%))\n1 %% 2","1 <$> 2","import Ops hiding ((%%))\n(1 %%) 2"]
+  };
+  mlfOperatorInterfaceChecks = do {
+    let { parse name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+          producer = "module Ops where { data Box = Box; class Join a where { (<>) :: a -> a -> a; (%%) :: a -> a -> a; (<.>) :: a -> a -> a }; instance Join Box where { x <> y = x; (%%) x y = y; x <.> y = x } }";
+          client = "module Main where { import Ops (Box(..), Join((<>),(%%),(<.>))); main = case (Box <> Box) %% (Box <.> Box) of { Box -> 42 } }" };
+    lib <- recursiveRight "parse operator class" (parse "Ops" producer);
+    builtin <- recursiveRight "builtin dependency" Artifact.builtinPrelude;
+    let { base = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    built <- Session.compileSourceRoot Session.MemoryQueries NoImplicitPrelude "ops" "" [lib] base;
+    root <- recursiveRight "build operator interface" (mapLeft C.prettyError built);
+    let { object = Session.rootObject root; iface = Artifact.objectInterface object };
+    textual <- recursiveRight "read textual operator metadata" (Artifact.decodeInterface (Artifact.encodeInterface iface));
+    check "textual operator method names round-trip" (Artifact.sameInterface iface textual);
+    encoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields iface)];
+    bytes <- recursiveRight "seal operator interface" encoded;
+    readBack <- Artifact.decodeInterfaceBytes bytes;
+    admitted <- recursiveRight "admit operator method wire metadata" readBack;
+    check "sealed operator interface round-trip" (Artifact.sameInterface iface admitted);
+    entry <- recursiveRight "parse importing client" (parse "Main" client);
+    imported <- Session.compileSourceRoot Session.MemoryQueries NoImplicitPrelude "client" "Main" [entry]
+      ((,) "/ops.mlfci" admitted : base);
+    result <- recursiveRight "compile exclusively against sealed imports" (mapLeft C.prettyError imported);
+    term <- recursiveRight "link imported operator dictionaries" (Artifact.linkObjects [Session.rootObject result,object,builtin] "client");
+    groundLocalInt "call imported operator methods" term 42;
+    check "metadata rejects reserved structural methods" (all (\name ->
+      isLeft (Storage.admit [Storage.AdmitMethods [(,) name (STVar "a")]]) &&
+      isLeft (Storage.admit [Storage.AdmitMethodNames [(,) name (SIntLit 0)]]) &&
+      isLeft (P.parseMetadataModule "meta" ("class C a where { (" ++ name ++ ") : a }")))
+      ["->","<-","=>","::","..","|","=","\\","~","@",":+:","--"])
+  };
+  mlfGrammarChecks = do {
+    let { positive text = case mlfParse text of {
+            Right _ -> ioReturn (); Left message -> check (text ++ " / " ++ message) False
+          };
+          negative text = check ("unexpectedly parsed " ++ text) (isLeft (mlfParse text)) };
+    mapM_ positive [
+      "((\\x -> x) :: exists a b. a -> b)",
+      "data Nest (f :: * -> *) = Nest (f (forall a. a -> a))",
+      "data Box a = Box a\nf :: Box (forall a. a -> a)\nf = Box (\\x -> x)",
+      "\\(f :: forall a. a -> a) -> f f",
+      "\\(x,y) (z) (-1) (a : xs) -> (x,z,a)",
+      "f (x :: Int) = x\nmain = case 1 of { (y :: Int) -> f y }",
+      "exists bot = bot\nmain = exists 2",
+      "main = let { x = y; y = 1 } in x",
+      "f x | x > 0 = 1 | otherwise = 0\nmain = f 2",
+      "main = if { | False -> 0; | otherwise -> 1; }",
+      "main = if { | False -> 0; | otherwise -> 1 }",
+      "main = if | True -> 31 | otherwise -> 0",
+      "main = if | True -> 1\n            | otherwise -> 2",
+      "main = if\n  | False -> 0\n  | otherwise -> 1",
+      "main = [if | otherwise -> 1, 2]",
+      "main = (if | otherwise -> 1, if | otherwise -> 2)",
+      "main = case True of { True | False -> 0 | otherwise -> 1; False -> 2 }",
+      "main = if True then\n  if | True -> 1\n     | otherwise -> 2\n  else 3",
+      "main = case (if | otherwise -> True) of\n  True -> 1\n  False -> 0",
+      "module Main where { main = if | False -> do { ioReturn 0 }\n                              | otherwise -> do { ioReturn 1 } }",
+      "main = if | case True of { True -> True; _ -> False } -> 1\n          | otherwise -> 0",
+      "main = case if | otherwise -> True of { True -> 1; False -> 2 }",
+      "main = let { x = if | otherwise -> 1 } in x",
+      "main = if\n  | False -> do\n      ioReturn 0\n  | otherwise -> do\n      ioReturn 1",
+      "main = if True then if { | otherwise -> 1 } else 2"];
+    mapM_ negative [
+      "main : Int\nmain = 2", "f x :: Int = x", "main = \\x . x",
+      "main = \955x -> x", "let true = 1 in true", "false = 1",
+      "rec = 1", "data Value = Unit", "Unit", "True : forall a. a", "\\(f : forall a. a) -> f",
+      "\\((x,y) :: (Int,Int)) -> x", "f :: exists a a. a\nf = 1",
+      "f :: exists. Int\nf = 1", "f :: exists a. \nf = 1", "f :: exists A. Int\nf = 1",
+      "f :: forall exists. Int\nf = 1", "f :: forall bot. Int\nf = 1",
+      "data T bot = T", "f :: (exists -> Int)\nf = 1",
+      "f :: forall (a > Int). a\nf = 1", "f :: forall (a : *). a\nf = 1",
+      "f :: forall (a). a\nf = 1", "f :: forall (a :: Int). a\nf = 1", "f :: \8869\nf = 1",
+      "if {}", "if { ; | otherwise -> 1 }", "if { | True -> 1 ;; | otherwise -> 2 }",
+      "if { | True -> 1 }", "if { | otherwise -> 1; | True -> 2 }",
+      "if { | (otherwise) -> 1 }", "if { | otherwise x -> 1 }",
+      "if { | otherwise -> 1; | otherwise -> 2 }", "if | True -> 1",
+      "main = if | True -> 1\n        | otherwise -> 2",
+      "f (:) = 1", "\\(%%) (%%) -> 1", "let { ((%%),(%%)) = (addInt,addInt) } in 1",
+      "\\(->) -> 1", "\\(%% :: Int -> Int -> Int) -> 1",
+      "f n | n > 0 = 1", "case 1 of { n | n > 0 -> 2 }",
+      "case 1 of { n | otherwise -> 2 | otherwise -> 3 }",
+      "f = 1\n{-# LANGUAGE GADTs #-}", "import Prelude\n1", "import MLF.Host.Base\n1", "main = 1\n-- mlf:syntax mlf-haskell-v1"];
+    check "empty guard-if reports missing otherwise" (case mlfParse "if {}" of {
+      Left message -> recursiveEndsWith "guard block requires a final otherwise branch" message;
+      Right _ -> False
+    });
+    check "shared syntax rejects guard-if and symbolic variable patterns"
+      (all reject [
+        "main = if | True -> 31 | otherwise -> 0",
+        "main = if { | True -> 31; | otherwise -> 0 }",
+        "f (%%) = 1",
+        "main = (\\(%%) -> 1) addInt",
+        "main = let { ((%%), n) = (addInt, 17) } in n",
+        "f ((%%)@op) = 1",
+        "f (op@(%%)) = 1",
+        "f ((%%) :: Int -> Int -> Int) = 1"]);
+    check "legacy syntax rejects symbolic variable patterns and unseparated guard-if"
+      (all (\s -> isLeft (P.parseModule "Legacy.emlf" s)) [
+        "main = if { | true -> 31 | otherwise -> 0 }",
+        "-- mlf:syntax legacy-emlf-v1\nmain = if { | true -> 31 | otherwise -> 0 }",
+        "f (%%) = 1\nmain = f addInt",
+        "main = (\\(%%) -> 1) addInt",
+        "main = case 1 of { (%%) -> 1 }",
+        "main = case 1 of { (%%)@op -> 1 }",
+        "main = case 1 of { op@(%%) -> 1 }",
+        "main = (\\((%%) :: Int -> Int -> Int) -> 1) addInt"]);
+    mlfInt "if | True -> 31 | otherwise -> 0" 31;
+    mlfInt "if | False -> 1 | True -> 31 | otherwise -> 0" 31;
+    mlfInt "let { ((%%), n) = (addInt, 17) } in 14 %% n" 31;
+    mlfInt "(\\(%%) -> 14 %% 17) addInt" 31;
+    mlfScriptInt "f (%%) = 14 %% 17\nf addInt" 31;
+    mlfInt "(\\((%%) :: Int -> Int -> Int) -> 14 %% 17) addInt" 31;
+    mlfScriptInt "f ((%%) :: Int -> Int -> Int) = 14 %% 17\nf addInt" 31;
+    mlfInt "case (addInt, 17) of { ((%%), n) -> 14 %% n }" 31;
+    mlfInt "case addInt of { (%%) -> 14 %% 17 }" 31;
+    mlfInt "let { (%%)@op = addInt } in (14 %% 17) + op 0 0" 31;
+    mlfInt "let { op@(%%) = addInt } in (14 %% 17) + op 0 0" 31;
+    mlfInt "let { ((-), n) = (addInt, 17) } in 14 - n" 31;
+    mlfInt "let { ((+), n) = (subInt, 17) } in 48 + n" 31;
+    mlfInt "case (-1) of { (-1) -> 31; _ -> 0 }" 31;
+    mlfInt "let { (%%) :: Int -> Int -> Int; ((%%), n) = (addInt, 17) } in 14 %% n" 31;
+    check "non-shared sourceSyntax scanner preserves lexical edge cases" (
+      isRight (Lexer.sourceSyntax "M.emlf" "a !-- mlf:syntax mlf-haskell-v1\n") &&
+      isRight (Lexer.sourceSyntax "M.emlf" "x = \"-- mlf:syntax mlf-haskell-v1\"\n") &&
+      isRight (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = \"{-# LANGUAGE GADTs #-}\"\n")) &&
+      isRight (Lexer.sourceSyntax "M.emlf" "x = 1\n{- -- mlf:syntax mlf-haskell-v1 -}\n") &&
+      isRight (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = 1\n{- {- nested -} {-# LANGUAGE GADTs #-} -}\n")) &&
+      isRight (Lexer.sourceSyntax "M.emlf" "x = 1\n{-# LANGUAGE GADTs #-}\n") &&
+      isLeft (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = 1\n-- mlf:syntax legacy-emlf-v1\n")) &&
+      isLeft (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = 1\n{-# LANGUAGE RankNTypes #-}\n")) &&
+      isLeft (Lexer.sourceSyntax "M.emlf" "x = 1\n{- unterminated") &&
+      isLeft (Lexer.sourceSyntax "M.emlf" "x = 1\n{- {- nested -}") &&
+      isLeft (Lexer.sourceSyntax "M.emlf" "x = \"unterminated") &&
+      isLeft (Lexer.sourceSyntax "M.emlf" "x = \"\\q\"") &&
+      isLeft (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = \"gap\\\n\\\" -- mlf:syntax mlf-haskell-v1\n")));
+    check "headless imports remain explicit" (case mlfParse "data T = T\nT" of {
+      Right (SourceModule _ Nothing Nothing [] _ _ _ _ (Just _) MlfHaskellV1) -> True; _ -> False
+    });
+    check "MLF annotation binder shapes" (case P.parseAnnotationWithProfile MlfHaskellV1
+      "exists x. forall (a >= bot) (b = x) (f :: * -> *). a" of {
+        Right (SAnnotation ["x"] (SForall Flexible "a" SBottom
+          (SForall Rigid "b" (STVar "x") (SForall Flexible "f" (SBottomKind (KArrow Star Star)) (STVar "a"))))) -> True;
+        _ -> False
+      });
+    check "marked hs rejects MLF profile in both entry points"
+      (isLeft (P.parseModule "M.hs" (mlfHeader ++ "module M where { main = 1 }")) &&
+       isLeft (P.parseModuleWithProfile MlfHaskellV1 "M.hs" (mlfHeader ++ "1")) &&
+       isLeft (P.parseModuleSelectedInPackage "test" MlfHaskellV1 "M.hs" (mlfHeader ++ "module M where {}")) &&
+       isLeft (P.parseModuleWithProfile SharedHaskellV1 "Unmarked.hs" "module M where {}"));
+    check "public file selection requires an MLF marker" (isLeft
+      (P.parseModuleWithProfile MlfHaskellV1 "M.emlf" "1") &&
+      isLeft (P.parseModuleWithProfile MetadataSyntax "M.emlf" "1"));
+    check "nested prologue comments and marker-shaped strings" (case
+      P.parseModule "M.emlf" ("{- {- -- mlf:syntax legacy-emlf-v1 -} -}\n" ++ mlfHeader ++ "\"-- mlf:syntax bad\"") of {
+        Right (SourceModule _ _ _ _ _ _ _ _ _ MlfHaskellV1) -> True; _ -> False
+      });
+    check "leading spaces before an MLF marker" (isRight (P.parseModule "M.emlf" (" \n  " ++ mlfHeader ++ "1")));
+    check "unmarked emlf remains legacy" (case P.parseModule "M.emlf" "true" of {
+      Right (SourceModule _ _ _ _ _ _ _ _ _ LegacyEmlfV1) -> True; _ -> False
+    });
+    let { late = "true\n-- mlf:syntax mlf-haskell-v1\n" };
+    check "misplaced marker is rejected by module, selector and package identity"
+      (isLeft (P.parseModule "M.emlf" late) && isLeft (Lexer.sourceSyntax "M.emlf" late) &&
+       isLeft (Lexer.validateProfileSelection LegacyEmlfV1 "M.emlf" late));
+    check "historical late legacy marker remains an ordinary comment"
+      (isRight (Lexer.validateProfileSelection LegacyEmlfV1 "M.emlf" "true\n-- mlf:syntax legacy-emlf-v1"));
+    check "MLF extension list and duplicate markers" (isLeft (mlfParse "{-# LANGUAGE GADTs #-}\n1") &&
+      isLeft (mlfParse (mlfHeader ++ "1")))
+  };
+  mlfIdentityChecks = let {
+    profiles = [(,) LegacyEmlfV1 200, (,) SharedHaskellV1 201, (,) MetadataSyntax 202, (,) MlfHaskellV1 216];
+    source name syntax = SourceModule "same.emlf" (Just name) Nothing [] [] [] [] [] Nothing syntax;
+    key deps root = SourceCrate.sourceProfileKey (append deps [source "Main" root]);
+    graphRead reader node = do {
+      graph <- Wire.planGraph Wire.defaultLimits [node];
+      case Wire.graphRoots graph of {
+        [index] -> reader graph index;
+        _ -> Left "expected a single root"
+      }
+    };
+    same syntax result = case result of {
+      Right actual -> SourceEquality.eqSourceSyntax syntax actual; _ -> False
+    };
+    test ((,) syntax tag) = do {
+      mapM_ (\((,) other code) -> check "distinct persisted profiles"
+        (SourceEquality.eqSourceSyntax syntax other == (tag == code) &&
+         SourceEquality.eqSourceModule (source "M" syntax) (source "M" other) == (tag == code))) profiles;
+      let { node = Wire.VNode tag [] };
+      check "published syntax tag, tree and graph" (case Structure.toSourceSyntax syntax of {
+        Wire.VNode actual [] -> actual == tag && same syntax (Structure.fromSourceSyntax node) && same syntax (graphRead Structure.fromGraphSourceSyntax node);
+        _ -> False
+      })
+    }
+  } in do {
+    mapM_ test profiles;
+    mapM_ (\node -> check "malformed source syntax in both readers"
+      (isLeft (Structure.fromSourceSyntax node) && isLeft (graphRead Structure.fromGraphSourceSyntax node)))
+      [Wire.VNode 216 [Wire.VInt 0], Wire.VNode 217 [], Wire.VNode 203 []];
+    let { newModule = source "A" MlfHaskellV1; tree = Structure.toSourceModule newModule;
+          moduleMatches actual = case actual of {
+            Right loaded -> SourceEquality.eqSourceModule newModule loaded; Left _ -> False
+          } };
+    check "complete new-profile source module round-trips" (moduleMatches (Structure.fromSourceModule tree) &&
+      moduleMatches (graphRead Structure.fromGraphSourceModule tree));
+    case tree of {
+      Wire.VNode tag fields -> let { malformed = Wire.VNode tag (append (take 9 fields) [Wire.VNode 217 []]) } in
+        check "source module rejects a malformed final syntax field" (isLeft (Structure.fromSourceModule malformed) &&
+          isLeft (graphRead Structure.fromGraphSourceModule malformed));
+      _ -> check "expected source module node" False
+    };
+    case BuiltinContext.prepareFresh "syntax-test" of {
+      Right (BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts
+             ((:) (SourceModule path owner exports imports ds cs ins bs body _) more)) -> let {
+        witness = SourceModule path owner exports imports ds cs ins bs body MlfHaskellV1;
+        altered = BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts ((:) witness more)
+      } in check "changing only the builtin witness profile invalidates preparation"
+        (case BuiltinContext.checkCompilerPrelude altered of {
+          Left reason -> eqString reason "prepared Prelude canonical source witness is stale"; Right _ -> False
+        });
+      _ -> check "canonical builtin preparation for the witness control" False
+    };
+    let { a = newModule; b = source "B" LegacyEmlfV1 };
+    check "source cache binds root and every dependency profile" (
+      not (eqString (key [a,b] MlfHaskellV1) (key [a,b] SharedHaskellV1)) &&
+      not (eqString (key [a,b] MlfHaskellV1) (key [source "A" LegacyEmlfV1,b] MlfHaskellV1)) &&
+      eqString (key [a,b] MlfHaskellV1) (key [b,a] MlfHaskellV1))
+  };
+  mlfScopeChecks = let {
+    lib = (,) "Lib.emlf" (mlfHeader ++ "module Lib where { data T = T; make = T; bind = 99 }");
+    compile mode = C.compileModulesWithPrelude mode (M.singleton "Lib" lib) "script.emlf";
+    typed mode text expected = do {
+      result <- compile mode (mlfHeader ++ text);
+      case result of {
+        Left err -> check (text ++ " / " ++ C.prettyError err) False;
+        Right compiled -> check (text ++ " inferred " ++ C.sourceType compiled) (eqString expected (C.sourceType compiled))
+      }
+    };
+    rejected mode text = do {
+      result <- compile mode (mlfHeader ++ text);
+      check ("scope allowed " ++ text) (case result of { Left (CompileError ModuleResolution _) -> True; _ -> False })
+    }
+  } in do {
+    typed ImplicitPrelude "data T = T\nT" "T";
+    typed ImplicitPrelude "import qualified Lib\ndata T = T\n(T, Lib.make)" "(,) T Lib.T";
+    typed ImplicitPrelude "module Main where { data T = T; main = T }" "Main.T";
+    typed ImplicitPrelude "module Main where { bind = 4; main = bind }" "Int";
+    typed ImplicitPrelude "MLF.Primitive.addInt 1 2" "Int";
+    typed ImplicitPrelude "import qualified MLF.Primitive as P\nP.addInt 1 2" "Int";
+    rejected ImplicitPrelude "import qualified MLF.Primitive as P\naddInt 1 2";
+    rejected ImplicitPrelude "import MLF.Primitive hiding (addInt)\naddInt 1 2";
+    rejected ImplicitPrelude "import MLF.Primitive ()\naddInt 1 2";
+    rejected ImplicitPrelude "import Lib (bind)\nimport MLF.Primitive (bind)\nbind";
+    rejected NoImplicitPrelude "addInt 1 2";
+    rejected NoImplicitPrelude "module Main where { main = addInt 1 2 }";
+    typed NoImplicitPrelude "import MLF.Primitive (addInt)\naddInt 1 2" "Int";
+    typed NoImplicitPrelude "import MLF.Primitive (String)\ncase (\"ok\" :: String) of { \"ok\" -> 1; _ -> 0 }" "Int";
+    let { a8 = "\\(auto' :: forall b. (forall a. a -> a) -> b -> b) -> " ++
+               "\\(choose :: forall a. a -> a -> a) -> \\(id :: forall a. a -> a) -> choose id auto'" };
+    check "headless declaration-only input needs main" (case mlfParse "data T = T" of {
+      Right parsed -> isLeft (P.standaloneProgram parsed); _ -> False
+    });
+    let { unnamed = M.singleton "Lib" ((,) "Lib.emlf" (mlfHeader ++ "main = 7")) };
+    check "headless source cannot satisfy a named dependency" (case mlfParse "import Lib\nLib.main" of {
+      Right root -> isLeft (Modules.loadModuleMap unnamed root); _ -> False
+    });
+    typed ImplicitPrelude "class Identity a where { exists :: a -> a }\ninstance Identity Int where { exists n = n }\nexists (7 :: Int)" "Int";
+    let { lazy = "f n | n == 1 = 7 | otherwise = 1 / 0\n" ++
+            "case 1 of { n | False -> 1 / 0 | otherwise -> if { | True -> f n; | otherwise -> 1 / 0 } }" };
+    guardedResult <- compile ImplicitPrelude (mlfHeader ++ lazy);
+    case guardedResult of {
+      Right compiled -> groundLocalInt "MLF guards evaluate only the first selected RHS" (C.compiledTerm compiled) 7;
+      Left err -> check (C.prettyError err) False
+    };
+    check "Figure 12 A8 parses" (isRight (mlfParse a8));
+    result <- compile ImplicitPrelude (mlfHeader ++ a8);
+    check "Figure 12 A8 retains inference rejection" (case result of {
+      Left (CompileError Inference _) -> True; _ -> False
+    })
+  };
+  mlfAuditChecks :: IO ();
+  mlfAuditChecks = let {
+    mainModule = (,) "Main.emlf" (mlfHeader ++ "module Main where { data T = T; make = T; n = 41 }");
+    via = (,) "Via.emlf" (mlfHeader ++ "module Via where { import qualified Main as M; value = M.n }");
+    viaOnly = M.singleton "Via" via;
+    both = M.insert compareString "Main" mainModule viaOnly;
+    root imports expression = mlfHeader ++ imports ++ "\nn = 7\n" ++ expression;
+    direct = root "import qualified Main as L" "L.n";
+    transitive = root "import qualified Via" "Via.value";
+    compile mods input = C.compileModules mods "Root.emlf" input;
+    refused mods input diagnostic = do {
+      result <- compile mods input;
+      check ("expected " ++ diagnostic ++ " in " ++ input) (case result of {
+        Left (CompileError ModuleResolution message) -> recursiveEndsWith diagnostic message; _ -> False
+      })
+    };
+    accepted input expected = do {
+      result <- compile both input;
+      case result of {
+        Right c -> check input (eqString (C.sourceType c) expected);
+        Left err -> check (C.prettyError err) False
+      }
+    };
+    owner = Modules.scriptOwner;
+    entry name = Artifact.definitionName "script-test" (Modules.Entity name "<crate-entry>" Modules.Value);
+    iface names reach entryName = let {
+      bindings = if eqString entryName "" then [] else [(,) entryName (XCon "Int" [])]
+    } in Artifact.CrateInterface "script-test" [] names (map (\n -> (,) n []) names) reach [] [] [] []
+      bindings entryName "checked" (map (\b -> (,) (fst b) False) bindings)
+  } in do {
+    case P.parseModule "Root.emlf" direct of {
+      Left message -> check message False;
+      Right parsed -> check "loaded graph retains both the named module and the unmodified script header/imports"
+        (case Modules.loadModuleMap both parsed of {
+          Right [dependency,script] -> eqMaybe eqString (Modules.sourceModuleName dependency) (Just "Main") &&
+            not (isJust (Modules.sourceModuleName script)) &&
+            eqList eqString (map Modules.importedModule (Modules.sourceImports script)) ["Main"] &&
+            eqString (Modules.moduleIdentity script) owner && not (eqString owner "Main");
+          _ -> False
+        })
+    };
+    mapM_ (\input -> do {
+      answer <- compile both input;
+      case answer of {
+        Right c -> groundLocalInt "real Main supplies the imported value" (C.compiledTerm c) 41;
+        Left err -> check (C.prettyError err) False
+      };
+      refused viaOnly input "cannot find module Main"
+    }) [direct,transitive];
+    accepted (mlfHeader ++ "import qualified Main as L\ndata T = T\n(T, L.make)") "(,) T Main.T";
+    accepted (mlfHeader ++ "data T = T\nmain = \\(x :: T) -> x") "T -> T";
+    mapM_ (\prefix -> do {
+      refused both (mlfHeader ++ prefix ++ "main = \\(x :: Ghost) -> x") "name is not in scope: Ghost";
+      mapM_ (\name -> refused both (mlfHeader ++ prefix ++ "data T = " ++ name ++ "\nmain = " ++ name)
+        ("cannot redefine a primitive constructor: " ++ name)) ["True", "False"]
+    }) ["","import qualified Via\n","module App where\n"];
+    accepted "data T = True\nmain = True" "Bool";
+    accepted "data T = False\nmain = False" "Bool";
+    accepted "main = ((\\x -> x) :: Ghost -> Ghost)" "Ghost -> Ghost";
+    check "private owner is not an importable or manifest module name" (isLeft (Separate.validModuleName owner));
+    check "only an actual checked entry may own the private module"
+      (isRight (Artifact.validateInterface (iface [owner] [(,) owner [owner]] (entry owner))) &&
+       isLeft (Artifact.validateInterface (iface [owner] [(,) owner []] "")) &&
+       isLeft (Artifact.validateInterface (iface ["Main", owner] [(,) "Main" [], (,) owner []] (entry "Main"))) &&
+       isLeft (Artifact.validateInterface (iface ["Main", owner] [(,) "Main" [owner], (,) owner []] (entry owner))))
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
+      mlfGrammarChecks;
+      mlfMinusChecks;
+      mlfWhereChecks;
+      mlfPatternChecks;
+      mlfRangeChecks;
+      mlfOperatorChecks;
+      mlfOperatorInterfaceChecks;
+      mlfIdentityChecks;
+      mlfScopeChecks;
+      mlfAuditChecks;
       declarationInventoryChecks;
       applicationParserChecks;
       precedenceParserChecks;
