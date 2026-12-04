@@ -16,7 +16,7 @@ command -v jq >/dev/null
 command -v shasum >/dev/null
 clang=$(command -v clang)
 mkdir -p -- "$3"
-output=$(cd -- "$3" && pwd)
+output=$(cd -- "$3" && pwd -P)
 printf '{"complete":false}\n' > "$output/result.json"
 work=$(mktemp -d "$output/run.XXXXXXXX")
 source="$work/source"
@@ -118,17 +118,37 @@ for kind in opaque-fiber opaque-task opaque-internal-fiber opaque-internal-task 
  test "$status" -eq 1 || fail "$kind expected rejection 1, got $status"
  test ! -e "$work/build/bin/$kind" || fail "$kind published a rejected executable"
  cp "$work/build/build-report.json" "$work/$kind.build-report.json"
- mlf_compiler_diagnostics < "$work/$kind.stderr" > "$work/$kind.diagnostics"
- case $kind in
-  mixed-fiber)
-   grep -Ei 'type constructor mismatch|cannot unify|incompatible' "$work/$kind.diagnostics" >/dev/null || fail "$kind unrelated rejection"
-   grep -F 'String' "$work/$kind.diagnostics" >/dev/null || fail "$kind lacks String diagnostic"
-   grep -F 'Int' "$work/$kind.diagnostics" >/dev/null || fail "$kind lacks Int diagnostic" ;;
-  *)
-   case $kind in *fiber) constructor=Fiber ;; *task) constructor=Task ;; *handle) constructor=ProcessHandle ;; *scope) constructor=ProcessScope ;; esac
-   grep -F "$constructor" "$work/$kind.diagnostics" >/dev/null || fail "$kind unrelated rejection"
-   grep -Ei 'unknown|unbound|not (in scope|exported)|undefined|unresolved' "$work/$kind.diagnostics" >/dev/null || fail "$kind missing inaccessible-constructor diagnostic" ;;
- esac
+ target_job=$(jq -er --arg kind "$kind" '
+   ([.scheduler[]?.jobs[]? | select(.kind == "target" and .name == $kind) | .id] | unique) as $ids |
+   if ($ids | length) == 1 then $ids[0] else error("expected exactly 1 target job for " + $kind) end
+ ' "$work/$kind.build-report.json") || fail "$kind build report missing unique target job"
+ failed_cmd=$(jq -er --arg job "$target_job" --arg compiler_hash "$compiler_hash" '
+   (.toolchain.compiler.sha256 == $compiler_hash) as $hash_ok |
+   (.toolchain.compiler.path) as $compiler_path |
+   ([.commands[] | select(.exit_code != 0)]) as $failed |
+   if $hash_ok and ($failed | length) == 1
+      and $failed[0].exit_code == 1
+      and $failed[0].job_id == $job
+      and $failed[0].argv[0] == $compiler_path
+      and ($failed[0].stdout | type == "string" and length > 0)
+      and ($failed[0].stderr | type == "string" and length > 0)
+   then $failed[0]
+   else error("expected exactly 1 failed compiler command for " + $job)
+   end
+ ' "$work/$kind.build-report.json") || fail "$kind missing expected failed compiler command in build report"
+ cmd_stdout=$(jq -er '.stdout' <<< "$failed_cmd")
+ cmd_stderr=$(jq -er '.stderr' <<< "$failed_cmd")
+ if ! test -f "$cmd_stdout" || ! cmp -s /dev/null "$cmd_stdout"; then
+   cat "$cmd_stdout" >&2 || true
+   fail "$kind failed compiler wrote unexpected stdout"
+ fi
+ test -f "$cmd_stderr" || fail "$kind failed compiler stderr log missing"
+ mlf_compiler_diagnostics < "$cmd_stderr" > "$work/$kind.compiler-diagnostics"
+ expected=$(mlf_async_rejection_diagnostic "$kind" "$source/tests/async-package/$kind.emlf")
+ printf '%s\n' "$expected" | cmp -s - "$work/$kind.compiler-diagnostics" || {
+   cat "$work/$kind.compiler-diagnostics" >&2
+   fail "$kind compiler diagnostics differed from expected"
+ }
  # Require the rejection to have consumed the already-compiled async library.
  jq -e '.complete == false and any(.builds[]; (.kind | startswith("crate mlf-async/")) and .cached == true)' "$work/$kind.build-report.json" >/dev/null || fail "$kind did not validate cached package interface"
  mlf_case_result pass "$status"

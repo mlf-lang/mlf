@@ -1,8 +1,8 @@
 # Focused recursive-inference discovery
 
-`RecursiveInventoryDiscovery.emlf` inspects the actual retained Modules,
+`RecursiveInventoryDiscovery.emlf` inspects the actual retained Typeclasses, Modules,
 Separate, Readability and CoreSolver test-list spines and labels. It compares
-these with the registry/catalog and verifies all 746 Core labels against the
+these with the registry/catalog and verifies all 747 Core labels against the
 preserved golden inventory, including unique stable IDs and partition totals.
 It **does not execute** any test action, fixture program, LLVM/native campaign,
 or security campaign.
@@ -21,12 +21,12 @@ compilation cases, nine provenance assertions, finite-origin planner checks,
 and current plus frozen target/evidence checks. One new compilation case
 explicitly preserves a known constructor-side rejection rather than claiming
 that residual fixed. The discovery harness does not substitute
-for those checks or claim that all 746 Core actions have been executed.
+for those checks or claim that all 747 Core actions have been executed.
 
 `runtime/*.emlf` are three terminating host-interpreter checks. Run each with
 `emlf --run FILE` and compare exact stdout with its `.stdout` sibling. They
 exercise factorial, a mutual recursive knot, and explicit inferred dictionary
-arguments over repeated recursive calls. They are separate from the 746-case
+arguments over repeated recursive calls. They are separate from the 747-case
 Core inventory and require no LLVM/GC/native compilation.
 
 ## Exact saved-crate host compatibility
@@ -60,8 +60,9 @@ Parity with `Tests.Separate.compileSeparateProgram`:
    `XCon` results. Check production/frozen typing before and after serialization
    and compare erasures. Never evaluate the divergent fixture.
 5. For the three rejection fixtures, require the original `Resolution` tag
-   and original exact reason substring. This is stricter than the legacy
-   separately linked test's any-error assertion.
+   and original exact reason substring. The separate crate negatives also
+   submit a saved crate spec, check its own diagnostic and verify that the
+   rejected build publishes neither an interface nor an object.
 
 Each selected fixture now also runs directly through `compileModules` before
 the saved/reloaded crate path, preserving the same source, expected type or

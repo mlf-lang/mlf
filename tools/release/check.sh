@@ -85,6 +85,7 @@ run release-timed-shared-seed
 run release-timed-async-bootstrap
 run release-async-change-scope
 run python-testing-manifest-snapshot
+run python-indexvec-codec-output
 run release-manifest-snapshot
 run release-core-registry-controls
 run python-frozen-build-benchmark

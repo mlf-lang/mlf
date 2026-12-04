@@ -63,6 +63,59 @@ static void raw_capture(void) {
     }
     assert(!*raw_weak && probe_force(raw_thunk) == mlf_integer("8") && raw_calls == 1);
 }
+static MlfValue *poison(MlfEnv *env, MlfValue *argument) {
+    (void)env; (void)argument;
+    assert(0 && "force demanded a lazy field or capture");
+    return NULL;
+}
+
+static unsigned applications;
+static MlfValue *identity(MlfEnv *env, MlfValue *argument) {
+    (void)env;
+    ++applications;
+    return argument;
+}
+
+static void ready_values_and_applications(void) {
+    MlfValue *lazy = mlf_thunk(poison, NULL);
+    MlfEnv *fields = mlf_env_new(3);
+    for (unsigned i = 0; i < 3; ++i) mlf_env_set(fields, i, lazy);
+    MlfValue *ready[] = {
+        mlf_integer("-17"), mlf_integer("4611686018427387904"),
+        mlf_boolean(0), mlf_boolean(1), mlf_constructor(17, 0),
+        mlf_double(1.25), mlf_string("ready", 5),
+        mlf_closure(poison, fields), mlf_native_io(poison, fields),
+        mlf_constructor1(17, lazy), mlf_constructor2(17, lazy, lazy),
+        mlf_constructor_fields(17, fields), mlf_constructor(17, 3), mlf_primitive(8)
+    };
+    for (size_t i = 0; i < sizeof ready / sizeof ready[0]; ++i) {
+        assert(probe_force(ready[i]) == ready[i]);
+        MlfValue *hole = mlf_hole();
+        mlf_fill(hole, ready[i]);
+        assert(probe_force(hole) == ready[i]);
+    }
+
+    unsigned before = calls;
+    MlfValue *leaf = ready[6];
+    MlfValue *thunk = suspend(leaf, returned);
+    MlfValue *application = mlf_application(mlf_closure(identity, NULL), thunk);
+    MlfValue *chain = application;
+    for (unsigned i = 0; i < 20000; ++i) {
+        MlfValue *hole = mlf_hole();
+        mlf_fill(hole, chain);
+        chain = hole;
+    }
+    GC_gcollect();
+    assert(probe_force(chain) == leaf);
+    assert(probe_force(thunk) == leaf && probe_force(application) == leaf);
+    assert(probe_force(chain) == leaf && calls == before + 1 && applications == 1);
+
+    MlfValue *cycle = mlf_hole();
+    MlfValue *node = mlf_constructor1(17, cycle);
+    mlf_fill(cycle, node);
+    assert(probe_force(cycle) == node && probe_force(mlf_field(node, 0)) == node);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     GC_set_all_interior_pointers(0);
@@ -74,6 +127,12 @@ int main(int argc, char **argv) {
         return 99;
     }
     if (!strcmp(argv[1], "hole")) { probe_force(mlf_hole()); return 99; }
+    if (!strcmp(argv[1], "cycle-indirection")) {
+        MlfValue *a = mlf_hole(), *b = mlf_hole();
+        mlf_fill(a, b); mlf_fill(b, a);
+        probe_force(a);
+        return 99;
+    }
     if (!strcmp(argv[1], "cycle-enter") || !strcmp(argv[1], "cycle-return")) {
         MlfEnv *env = mlf_env_new(1);
         MlfValue *value = mlf_thunk(!strcmp(argv[1], "cycle-enter") ? entered : returned, env);
@@ -103,6 +162,7 @@ int main(int argc, char **argv) {
 #ifdef MLF_ALLOCATION_AUDIT
     assert(constructed == 1);
 #endif
+    ready_values_and_applications();
     puts("generated force: sharing, canonical values, long spines and no-interior GC passed");
     return 0;
 }

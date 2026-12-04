@@ -277,6 +277,7 @@ bindings =
   (:) ((,) "data syntax: wildcard token boundary" "core/datatypes/data-syntax-wildcard-token-boundary") (
   [])))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) (
  (:) ((,) "core/typeclasses" (
+  (:) ((,) "class rejection: overlap diagnostics follow the first declaration" "core/typeclasses/class-rejection-overlap-diagnostics-follow-the-first-declaration") (
   (:) ((,) "class: concrete method" "core/typeclasses/class-concrete-method") (
   (:) ((,) "class: inferred constrained let at distinct instances" "core/typeclasses/class-inferred-constrained-let-at-distinct-instances") (
   (:) ((,) "class: implicit method quantification" "core/typeclasses/class-implicit-method-quantification") (
@@ -355,7 +356,7 @@ bindings =
   (:) ((,) "class rejection: context cannot duplicate a variable" "core/typeclasses/class-rejection-context-cannot-duplicate-a-variable") (
   (:) ((,) "class rejection: later parameter kind is checked" "core/typeclasses/class-rejection-later-parameter-kind-is-checked") (
   (:) ((,) "class evidence: superclass projection preserves caller variable identities" "core/typeclasses/class-evidence-superclass-projection-preserves-caller-variable-identities") (
-  [])))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) (
+  []))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) (
  (:) ((,) "core/do-notation" (
   (:) ((,) "do: single expression" "core/do-notation/do-single-expression") (
   (:) ((,) "do: local let needs no bind" "core/do-notation/do-local-let-needs-no-bind") (

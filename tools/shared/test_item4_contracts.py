@@ -17,6 +17,30 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / 'tools/shared/fixtures/item4'
+HOST_FIXTURES = {
+    'artifact': 'ArtifactIdentity.hs',
+    'authority': 'ArtifactAuthority.hs',
+    'builtin': 'BuiltinArtifact.hs',
+    'builtin-protection': 'BuiltinProtection.hs',
+    'canonical-syntax': 'CanonicalSyntax.hs',
+    'constraint-phase': 'ConstraintPhaseBoundary.hs',
+    'core': 'CoreIdentity.hs',
+    'host': 'HostIO.hs',
+    'host-stack': 'HostStack.hs',
+    'interpreter': 'InterpreterIO.hs',
+    'interpreter-stack': 'InterpreterStack.hs',
+    'legacy-atoms': 'LegacyAtomCompatibility.hs',
+    'managed': 'ManagedArtifacts.hs',
+    'pattern-do': 'PatternDo.hs',
+    'query': 'QueryCache.hs',
+    'release-protection': 'ReleaseProtection.hs',
+    'separate': 'SeparateCrates.hs',
+    'source': 'SourceSemantics.hs',
+    'source-crates': 'SourceCrates.hs',
+    'source-scc': 'SourceSCC.hs',
+    'source-value-scope': 'SourceValueScope.hs',
+    'standalone-scope': 'StandaloneScope.hs',
+}
 
 
 def sha(path):
@@ -53,7 +77,7 @@ def process_memory(group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suite', choices=['artifact', 'interpreter', 'host', 'native', 'core', 'builtin', 'query', 'source', 'managed', 'interpreter-stack', 'native-stack', 'native-unit', 'host-stack', 'authority', 'pattern-do', 'separate', 'source-scc', 'source-crates'], required=True)
+    parser.add_argument('--suite', choices=sorted((*HOST_FIXTURES, 'native', 'native-stack', 'native-unit')), required=True)
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--ghc', default='ghc')
     parser.add_argument('--cc', default='cc')
@@ -138,8 +162,7 @@ def main():
             receipt['tools'][str(actual)] = sha(actual)
             receipt['tools'][str(libdir / 'settings')] = sha(libdir / 'settings')
             manifest = json.loads((ROOT / 'shared-sources.json').read_text())
-            fixture = {'artifact': 'ArtifactIdentity.hs', 'interpreter': 'InterpreterIO.hs',
-                       'host': 'HostIO.hs', 'core': 'CoreIdentity.hs', 'builtin': 'BuiltinArtifact.hs', 'query': 'QueryCache.hs', 'source': 'SourceSemantics.hs', 'managed': 'ManagedArtifacts.hs', 'interpreter-stack': 'InterpreterStack.hs', 'host-stack': 'HostStack.hs', 'authority': 'ArtifactAuthority.hs', 'pattern-do': 'PatternDo.hs', 'separate': 'SeparateCrates.hs', 'source-scc': 'SourceSCC.hs', 'source-crates': 'SourceCrates.hs'}[args.suite]
+            fixture = HOST_FIXTURES[args.suite]
             flags = ['-I' + str(ROOT / 'runtime'), '--make', '-j1', '-O0', '-fforce-recomp', '-fpedantic-bottoms', '-fno-state-hack', '-rtsopts',
                      '-package-env', '-', '-no-user-package-db', '-i', '-i' + str(FIXTURES),
                      *['-i' + str(ROOT / p) for p in manifest['source_roots']],

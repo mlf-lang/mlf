@@ -65,7 +65,7 @@ target; its existing Core entry still runs the same sorted-list oracle and all
 276 distinct inputs. `test-framework` checks failure continuation, selection,
 inventory validation, JSON diagnostics and legacy adapters. The root `unit`
 group runs both the library and CLI contract checks in addition to the current
-746 Core checks. The separately reviewed duplicate consolidation below accounts
+747 Core checks, including first-declaration precedence for overlapping instances. The separately reviewed duplicate consolidation below accounts
 for the reduction from the original 686 to 684 checks; the guards amendment adds
 55 checks and eight interpreter/LLVM runtime rows. These cover first-match
 selection, skipped guards and results, contextual `otherwise`, pattern scope,
@@ -117,7 +117,7 @@ projection. It then checks the disjoint family union and combines only validated
 completed-event bodies. Only the full `unit` campaign produces a full aggregate
 `core.coverage.jsonl` and `core.families.jsonl`; an explicit selection of all Core
 families remains partial. The aggregate is revalidated against the reviewed
-746-check golden inventory and binds all child receipts rather than claiming a
+747-check golden inventory and binds all child receipts rather than claiming a
 single Core binary. The optional legacy `core` executable preserves direct full
 execution, `--from`, family listing and family selection.
 
@@ -137,6 +137,12 @@ receipts still control reuse; a fresh self-host stage keeps a new store.
 Port preparation resolves each fixture's imports using the compiler's search
 order, including `tests/` and the packages under `libraries/`. Each target
 retains its independent checking and serialization receipts.
+
+The `GraphDense` Port executable checks the graph corpus against
+`bootstrap/tests/GraphDense.expected`. Run the same executable with
+`validation` or `unification` to inspect the indexed outcomes that make up
+the corresponding checksum. The no-argument run also checks normalization
+and dense/sparse fallback on signed 64-bit graph identities.
 
 `bootstrap/mlf-package.json` declares the `runtime` and `llvm` driver targets.
 On a cache miss, driver preparation executes the package build plan through LLVM
@@ -195,7 +201,7 @@ wrapper chooses 4 for port on hosts with at most 8 GiB RAM, while preserving the
 
 | Root group | MLF entry | Preserved coverage |
 | --- | --- | --- |
-| unit | CoreCratesMain, CoreSolverMain, CoreLanguageMain, CoreModulesMain, Figure12SuiteMain, HarnessMain, TestFrameworkMain, RegexMain | framework API/CLI contracts; 746 compiler checks; 6712 Algorithm W cases represented by 6703 executions; annotations, crate resolution, SCC queries and codegen caching, POSIX/Windows crate paths and native cache commands, indexed optimizer and legacy differential checks; all 43 Figure 12 labels with 41 distinct executions and 36 controls; 73 benchmark/bootstrap/release/cache harness observations including three cache regression families; 56 regex actions |
+| unit | CoreCratesMain, CoreSolverMain, CoreLanguageMain, CoreModulesMain, Figure12SuiteMain, HarnessMain, TestFrameworkMain, RegexMain | framework API/CLI contracts; 747 compiler checks; 6712 Algorithm W cases represented by 6703 executions; annotations, crate resolution, SCC queries and codegen caching, POSIX/Windows crate paths and native cache commands, indexed optimizer and legacy differential checks; all 43 Figure 12 labels with 41 distinct executions and 36 controls; 73 benchmark/bootstrap/release/cache harness observations including three cache regression families; 56 regex actions |
 | packages | PackagesMain | 79 completed cases: 22 resolver checks; 29 compiler integration cases, including native PGO isolation, shared cache survival, corruption recovery and source invalidation; 28 checked-release cases covering source-free builds, relocation, shared dependencies, compatibility, pins, damaged artifacts, GitHub fetching, offline cache repair and packed asset validation; target dependency/instance selection; scheduler diamond and variant deduplication, jobs 1/2/4 equivalence, concurrent cache publication, failure recovery, empty graphs and target-name collisions; 22 native runner lifecycle and protocol checks |
 | backends | BackendSuiteMain | 541 fixtures and 599 execution rows on interpreter and LLVM, compact-GC layout |
 | port | PortMain, ReferencesMain | 25 LLVM fixtures with compact-GC, six reference programs, generated inference input equality |
@@ -584,9 +590,10 @@ workflows):
   target rejections through checking, interpreter and LLVM entrypoints.
 - `tools/release/test-async-process.sh /path/to/emlf OUTPUT`: 13 process
   contracts, panic cleanup and opaque-handle rejections.
-- `tools/release/test-async-task.sh /path/to/emlf OUTPUT`: 31 contracts
-  (including six explicitly white-box scheduler cases) and five source
-  rejections. Includes jobs=1/jobs=4 dynamic dependency/artifact equivalence and
+- `tools/release/test-async-task.sh /path/to/emlf OUTPUT`: 31 runtime contracts
+  (including six explicitly white-box scheduler cases), five source rejections
+  and the inferred type of an unsigned task expression. Includes
+  jobs=1/jobs=4 dynamic dependency/artifact equivalence and
   ordered guards selecting a spawned task and its awaited result.
 - `tools/release/test-async-package.sh /path/to/emlf /path/to/matching-mlfpkg OUTPUT`:
   a fresh checked-crate consumer, two literal native executions with exact
@@ -599,6 +606,11 @@ four gates on macOS. Each
 records exact source/compiler hashes, observations and completion status.
 A seed-only type surrogate is not a passing execution result. See
 [Async.Task](../docs/async-task.md) for public semantics and remaining limits.
+
+The hosted `shared-frontend` executable accepts file paths as positional arguments
+to parse a source corpus. It reports the first failing file and exits with status 1.
+Run `.mlf-build/shared-ghc/bin/shared-frontend --list` to discover the
+independently selectable frontend, formatter, and native semantics checks.
 
 ## Focused ordinary recursion inference
 
@@ -628,7 +640,8 @@ The former cross-module unsigned-signature rejection retains its exact divergent
 source as a type-only `XBot` positive in both module and separately linked crate
 checks. It never enters the runtime program inventory. The subsequent qualified cross-module fixture adds two checks, bringing the
 earlier reviewed Core inventory to 742 cases; the separately reviewed canonical
-cutover above brings the current inventory to 746. No oracle is regenerated.
+cutover above brought the inventory to 746. Registering the ordered instance-overlap
+diagnostic adds one Core Language check, for a total of 747.
 `tests/recursive-inference/RecursiveInventoryDiscovery.emlf` checks actual
 retained test lists against registry/catalog labels and partition totals without
 executing native or other test actions.

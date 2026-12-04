@@ -62,11 +62,11 @@ The [companion evidence manifest](https://github.com/mlf-lang/mlf/blob/0704d216b
 rounds, policy and audit digests. Large scratch receipts, toolchains, snapshots,
 binaries and generated LLVM are deliberately not vendored. Those hashes identify
 retained research evidence; they are not a portable runnable harness by themselves.
-For a new checkout, follow
-[`tools/experimental/installed-prelude/README.md`](../tools/experimental/installed-prelude/README.md)
-for authenticated fresh producer/build/install and smoke tests, then apply the
-fixed protocol above with fresh provenance. Its LLVM-only output mode rejects
-fallback; this is experimental admission, not a change to ordinary fallback semantics.
+Reproduce the installed-Prelude experiment in a separate checkout of
+[`5dd53eea`](https://github.com/mlf-lang/mlf/tree/5dd53eeaefb7bf84d84bede5e5278187aa1eb3aa).
+That revision contains the matching frozen normalizer. Follow its
+[build and smoke instructions](https://github.com/mlf-lang/mlf/blob/5dd53eeaefb7bf84d84bede5e5278187aa1eb3aa/tools/experimental/installed-prelude/README.md)
+and record fresh provenance for each run.
 
 Historical native compiler A/B fixed-point qualification did **not** complete
 (the stored attempt failed at native-B). These results are GHC-hosted compiler

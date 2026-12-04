@@ -1,1 +1,1 @@
-main = ioBind (newSTArray 1 0) (\array -> ioReturn Unit)
+main = ioBind (newSTArray 1 0) (\array -> ioReturn ())

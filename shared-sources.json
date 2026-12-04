@@ -604,6 +604,11 @@
       "role": "direct-test"
     },
     {
+      "module": "MLF.Tests.CallStackEvidence",
+      "path": "tests/shared/MLF/Tests/CallStackEvidence.hs",
+      "role": "direct-test"
+    },
+    {
       "module": "MLF.Tests.ClassDemand",
       "path": "tests/shared/MLF/Tests/ClassDemand.hs",
       "role": "direct-test"

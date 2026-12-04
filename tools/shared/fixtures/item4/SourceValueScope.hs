@@ -31,7 +31,8 @@ reject label source = do
   putStrLn ("BEGIN " ++ label)
   outcome <- compile source
   case outcome of
-    Left _ -> putStrLn ("PASS " ++ label)
+    Left "Inference: unbound variable: hidden" -> putStrLn ("PASS " ++ label)
+    Left message -> error (label ++ ": " ++ message)
     Right _ -> error (label ++ ": unexpectedly accepted")
 header = "class C a where { c :: a -> Int };\n"
 main = do
@@ -54,7 +55,9 @@ main = do
       rawBody = T.SLet "hidden" (T.SLam "x" T.Nothing (T.SIntLit 42)) (T.SApp (T.SVar "rawC") (T.SIntLit 0))
   raw <- C.compileProgram (T.SClassProgram [] [rawClass] [rawInstance] rawBody)
   case raw of
-    T.Left _ -> putStrLn "PASS raw body-only let cannot supply instance scope"
+    T.Left (T.CompileError T.Inference message) | B.unpack message == "unbound variable: hidden" ->
+      putStrLn "PASS raw body-only let cannot supply instance scope"
+    T.Left err -> error (B.unpack (C.prettyError err))
     T.Right _ -> error "raw body-only let unexpectedly captured by instance"
   let identity = T.SLam "x" T.Nothing (T.SVar "x")
   plain <- C.compileExpr identity

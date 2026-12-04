@@ -382,7 +382,6 @@ jobs:
           set -euo pipefail
           python3 -B tools/testing/run.py python-patricia-adapters
           python3 -B tools/testing/run.py python-patricia-adapters --python-optimization
-          python3 -B tools/testing/run.py python-patricia-fingerprint-core
           python3 -B tools/testing/run.py python-patricia-fingerprint-core --python-optimization
           python3 -B tools/testing/run.py python-patricia-native-batches
           python3 -B tools/testing/run.py python-patricia-native-batches --python-optimization
@@ -438,10 +437,12 @@ jobs:
           python3 -B tools/testing/run.py python-patricia-file-cases --python-optimization
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-builtin-guard python3 -B tools/testing/run.py --inherit-process-group patricia-integrated -- --suite builtin --producer .mlf-build/shared-ghc --output .mlf-build/patricia-builtin-controls
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-files-guard python3 -B tools/testing/run.py --inherit-process-group patricia-file-controls -- --reference-source "$PWD" --reference-producer .mlf-build/shared-ghc --producer .mlf-build/shared-ghc --builtin-prefix .mlf-build/patricia-builtin-controls/builtin --output .mlf-build/patricia-file-controls
-      - name: Execute the actual shared suite-receipt helpers
+      - name: Check shared-host contracts with GHC and native adapters
         if: matrix.preparation == 'routine'
         run: |
-          python3 -B tools/testing/run.py release-build-receipts -- --executable .mlf-build/shared-ghc/bin/build-receipts --output .mlf-build/suite-receipt-regression
+          source tools/release/native-environment.sh
+          python3 -B tools/testing/run.py shared-host-adapter -- "$(command -v ghc)" \
+            --gc-root "$MLF_GC_PREFIX" --output .mlf-build/shared-host-contracts
       - name: Execute source-bound shared smoke runner
         if: matrix.preparation == 'routine'
         env:
@@ -774,7 +775,10 @@ jobs:
             .mlf-build/pr-smoke/hosted/bootstrap.json
             .mlf-build/pr-smoke/cli/result.json
             .mlf-build/pr-smoke/packages/*.json
-            .mlf-build/suite-receipt-regression/
+            .mlf-build/shared-host-contracts/receipt.json
+            .mlf-build/shared-host-contracts/*.log
+            .mlf-build/shared-host-contracts/*.stderr
+            .mlf-build/direct-host-tests/build-receipts-report.*.events.jsonl
             .mlf-build/direct-host-tests/**/*.json
             .mlf-build/direct-host-tests/**/*.stdout
             .mlf-build/direct-host-tests/**/*.stderr

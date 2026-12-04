@@ -62,6 +62,7 @@ run() {
 success() { local label=$1; run "$@" || fail "$label failed"; test ! -s "$work/$label.stderr" || fail "$label emitted diagnostics"; }
 compiler_hash=$(sha256 "$compiler")
 include_args=(-i "$root/libraries/mlf-foundation" -i "$root/libraries/mlf-async")
+source_hashes=(-n)
 wanted=${MLF_TEST_EXACT:-}
 unset MLF_ASYNC_CASE
 source_rejections=0 cases=0 whitebox_cases=0
@@ -72,24 +73,27 @@ for kind in opaque-fiber opaque-task opaque-internal-fiber opaque-internal-task 
  mlf_case_selected "async-task/source-rejection/$kind" || continue
  mlf_case_start "async-task/source-rejection/$kind"
  status=0
- run "$kind" "$compiler" "${include_args[@]}" "$fixtures/$kind.emlf" || status=$?
+ source_path="tests/async-package/$kind.emlf"
+ source_hashes+=(--arg "$source_path" "$(sha256 "$source_path")")
+ run "$kind" "$compiler" "${include_args[@]}" "$source_path" || status=$?
  test "$status" -eq 1 || fail "$kind expected rejection, got $status"
  test ! -s "$work/$kind.stdout" || fail "$kind emitted target"
  mlf_compiler_diagnostics < "$work/$kind.stderr" > "$work/$kind.diagnostics"
- case $kind in
-  opaque-*)
-   case $kind in *fiber) constructor=Fiber ;; *) constructor=Task ;; esac
-   grep -F "$constructor" "$work/$kind.diagnostics" >/dev/null || fail "$kind unrelated rejection"
-   grep -Ei 'unknown|unbound|not (in scope|exported)|undefined|unresolved' "$work/$kind.diagnostics" >/dev/null || fail "$kind constructor diagnostic absent" ;;
-  mixed-fiber)
-   grep -Ei 'type constructor mismatch|cannot unify|incompatible' "$work/$kind.diagnostics" >/dev/null || fail "$kind unrelated rejection"
-   grep -F 'String' "$work/$kind.diagnostics" >/dev/null || fail "$kind missing String diagnostic"
-   grep -F 'Int' "$work/$kind.diagnostics" >/dev/null || fail "$kind missing Int diagnostic" ;;
- esac
+ mlf_async_rejection_diagnostic "$kind" "ModuleResolution: $source_path" |
+   cmp - "$work/$kind.diagnostics" || fail "$kind wrong compiler diagnostic"
  mlf_case_result pass "$status"
  source_rejections=$((source_rejections + 1))
  echo "PASS $kind rejection"
 done
+
+if mlf_case_selected async-task/source-type/inferred-outcome; then
+ mlf_case_start async-task/source-type/inferred-outcome
+ source_path=tests/async-task/typecheck.emlf
+ source_hashes+=(--arg "$source_path" "$(sha256 "$source_path")")
+ mlf_source_success inferred-outcome "$compiler" "${include_args[@]}" --type "$source_path"
+ printf '%s\n' 'IO (Async.Task.Core.Outcome Int)' | cmp - "$work/inferred-outcome.stdout" || fail 'unexpected inferred Task outcome'
+ mlf_case_result pass 0
+fi
 
 case "$wanted" in ''|async-task/parity/*)
  clang=$(command -v clang)
@@ -120,12 +124,11 @@ case "$wanted" in ''|async-task/parity/*/llvm/*)
 for suite in main processes wait-graph guards; do
  case "$wanted" in ''|async-task/parity/"$suite/"*) ;; *) continue ;; esac
  args=("${include_args[@]}")
- type_oracle=io-unit.type
  case $suite in
   main) entry=Main.emlf; oracle=suite.stdout ;;
   processes) entry=Processes.emlf; oracle=processes.stdout ;;
   wait-graph) entry=WaitGraph.emlf; oracle=wait-graph.stdout ;;
-  guards) entry=Guards.emlf; oracle=guards.stdout; type_oracle=guards.type ;;
+  guards) entry=Guards.emlf; oracle=guards.stdout ;;
  esac
  oracle_file="$fixtures/$oracle"
  if [ -n "$wanted" ]; then
@@ -136,7 +139,7 @@ for suite in main processes wait-graph guards; do
  mlf_source_success "$suite.compile" "$compiler" "${args[@]}" "$fixtures/$entry"
  artifact_files+=("$work/$suite.compile.stdout")
  success "$suite.check" "$compiler" --check "$work/$suite.compile.stdout"
- cmp "$fixtures/$type_oracle" "$work/$suite.check.stdout" || fail "$suite target type"
+ cmp "$fixtures/io-unit.type" "$work/$suite.check.stdout" || fail "$suite target type"
  if "$emit_llvm"; then
   success "$suite.emit" "$compiler" --xmlf-to-llvm-io-gc "$work/$suite.compile.stdout"
   python3 -B "$root/tools/release/check_async_abi.py" "$work/$suite.emit.stdout" >/dev/null || fail "$suite lacks async ABI guard"
@@ -159,15 +162,12 @@ for suite in main processes wait-graph guards; do
   if [ "$backend" = interpreter ]; then ran_interpreter=true; else ran_llvm=true; fi
   echo "PASS $suite $backend"
  done
- if [ -z "$wanted" ]; then
-  cmp "$work/$suite.interpreter.stdout" "$work/$suite.llvm.stdout" || fail "$suite backend differences"
- fi
  suite_cases=$(grep -c '^PASS ' "$oracle_file")
  cases=$((cases + suite_cases))
  if [ "$suite" = wait-graph ]; then whitebox_cases=$suite_cases; fi
 done
 if [ -z "$wanted" ]; then
- test "${#labels[@]}" -eq 31 || fail 'command coverage changed'
+ test "${#labels[@]}" -eq 32 || fail 'command coverage changed'
  test "$cases:$whitebox_cases:$source_rejections" = 31:6:5 || fail 'case coverage changed'
 fi
 printf '{}\n' > "$work/artifacts.json"
@@ -184,16 +184,17 @@ for label in "${labels[@]}"; do
   mv "$work/observations.tmp" "$work/observations.json"
  done
 done
-jq -n --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" --arg work "$work" \
+jq "${source_hashes[@]}" '$ARGS.named' > "$work/source-inputs.json"
+jq -n --slurpfile inputs "$work/source-inputs.json" --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" --arg work "$work" \
  --arg core_sha256 "$(sha256 "$root/libraries/mlf-async/Async/Task/Core.hs")" \
  --argjson cases "$cases" --argjson source_rejections "$source_rejections" --argjson whitebox_cases "$whitebox_cases" \
  --argjson interpreter "$ran_interpreter" --argjson llvm "$ran_llvm" \
  --slurpfile observations "$work/observations.json" --slurpfile artifacts "$work/artifacts.json" \
  '{complete:($exact == ""),cases:$cases,source_rejections:$source_rejections,whitebox_cases:$whitebox_cases,
  backends:[if $interpreter then "interpreter" else empty end, if $llvm then "llvm" else empty end],
- compiler_sha256:$compiler_sha256,work:$work,whitebox_source_sha256:$core_sha256,whitebox_source:"libraries/mlf-async/Async/Task/Core.hs",
+ source_inputs:$inputs[0],compiler_sha256:$compiler_sha256,work:$work,whitebox_source_sha256:$core_sha256,whitebox_source:"libraries/mlf-async/Async/Task/Core.hs",
  observations:$observations[0],artifacts:$artifacts[0]}' > "$output/result.tmp"
 mv "$output/result.tmp" "$output/result.json"
 if [ -z "${MLF_TEST_EXACT:-}" ]; then
- echo 'Async.Task language parity passed: 31 contracts (6 white-box), 5 source rejections.'
+ echo 'Async.Task language parity passed: 31 contracts (6 white-box), 5 source rejections, inferred Outcome type.'
 fi

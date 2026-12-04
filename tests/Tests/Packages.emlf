@@ -268,10 +268,11 @@ buildCases c root = do
  passed "compiler identity participates in cache keys"
  expect c ((:) "lock" []) true ""
  expect c ((:) "--locked" ((:) "build" [])) true ""
- writeFile source (original ++ "\n-- changed local dependency\n")
- expect c ((:) "--locked" ((:) "build" [])) false "lock is stale"
+ writeFile source (O.replace "render (Message text) = text" "render (Message text) = text ++ \" locked\"" original)
+ expect c ((:) "--locked" ((:) "build" [])) true ""
+ runBinary c "Hello, local packages! locked\n"
  writeFile source original
- passed "locked build rejects changed local sources"
+ passed "locked build tracks local edits"
  writeFile (dir ++ "/Ambient.emlf") "module Ambient where\nx = 0\n"
  let mainSource = dir ++ "/app/Main.emlf"
  originalMain <- readFile mainSource

@@ -1,6 +1,10 @@
 module Tests.NativeABI where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
+import qualified Bootstrap.Data as D
+import qualified Bootstrap.Map as M
+import qualified Bootstrap.LLVM as LLVM
+import qualified Bootstrap.X.Parser as XP
 import qualified Package.OS as O
 import qualified Package.Json as J
 import qualified Package.Verification as V
@@ -46,9 +50,32 @@ st = H.withScratch (\directory -> do
  H.assert (S.length stErrors + 1 == 35) "ST ABI mode coverage changed")
 stErrors : [] ((,) String String)
 stErrors = (:) ((,) "negative-size" "invalid array length") ((:) ((,) "huge-size" "invalid array length") ((:) ((,) "zero-read" "array index out of bounds") ((:) ((,) "negative-read" "array index out of bounds") ((:) ((,) "past-read" "array index out of bounds") ((:) ((,) "huge-read" "array index out of bounds") ((:) ((,) "negative-write" "array index out of bounds") ((:) ((,) "past-write" "array index out of bounds") ((:) ((,) "huge-write" "array index out of bounds") ((:) ((,) "ignored-invalid-read" "array index out of bounds") ((:) ((,) "io-as-st" "invalid value for runtime operation") ((:) ((,) "nested-io-as-st" "invalid value for runtime operation") ((:) ((,) "st-as-io" "invalid value for runtime operation") ((:) ((,) "int-array-as-st" "invalid value for runtime operation") ((:) ((,) "st-array-as-io" "invalid value for runtime operation") ((:) ((,) "null-return" "invalid environment write") ((:) ((,) "wrong-arity" "unary primitive arity mismatch") ((:) ((,) "demand-poison" "runtime ST: forced a lazy element") ((:) ((,) "cycle" "cyclic evaluation of a recursive binding") ((:) ((,) "direct-wrong-length" "invalid value for runtime operation") ((:) ((,) "direct-null-initial" "missing runtime value") ((:) ((,) "direct-null-stored" "missing runtime value") ((:) ((,) "direct-negative-size" "invalid array length") ((:) ((,) "direct-huge-size" "invalid array length") ((:) ((,) "direct-zero-read" "array index out of bounds") ((:) ((,) "direct-negative-read" "array index out of bounds") ((:) ((,) "direct-past-read" "array index out of bounds") ((:) ((,) "direct-huge-read" "array index out of bounds") ((:) ((,) "direct-negative-write" "array index out of bounds") ((:) ((,) "direct-past-write" "array index out of bounds") ((:) ((,) "direct-huge-write" "array index out of bounds") ((:) ((,) "direct-io-as-st" "invalid value for runtime operation") ((:) ((,) "direct-nested-io-as-st" "invalid value for runtime operation") ((:) ((,) "direct-int-array-as-st" "invalid value for runtime operation") ([]))))))))))))))))))))))))))))))))))
+-- Drop inherited collector options without discarding the dynamic library
+-- search path needed by a custom GMP or BDWGC installation.
+gcCapture directory binary mode overrides =
+ capture directory (S.append ["bash", "-c", "unset \"${!GC_@}\"; exec env \"$@\"", "gc-probe"]
+  (S.append overrides [binary, mode])) ""
+
+gcDefaults directory binary mode overrides minimum maximum divisor = do
+ (,,) code out err <- gcCapture directory binary mode overrides
+ value <- H.right (J.parse out)
+ let heap = V.integer (-1) (J.get "heap_bytes" value)
+ let observed = V.integer (-1) (J.get "divisor" value)
+ H.assert (code == 0 && eqString err "" && heap >= minimum && (maximum == 0 || heap <= maximum) && observed == divisor) ("GC defaults " ++ mode ++ " " ++ S.unwords overrides ++ ": " ++ out ++ err)
+
 allocation : IO ()
 allocation = H.withScratch (\directory -> do
  binary <- compile directory "tests/native/runtime_allocation.c" []
+ let initial = "GC_INITIAL_HEAP_SIZE=8388608"
+ let divisor = "GC_FREE_SPACE_DIVISOR=5"
+ gcDefaults directory binary "gc-defaults" [] 536870912 0 1
+ gcDefaults directory binary "gc-defaults" [initial] 8388608 8388608 1
+ gcDefaults directory binary "gc-defaults" [divisor] 536870912 0 5
+ gcDefaults directory binary "gc-defaults" [initial, divisor] 8388608 8388608 5
+ gcDefaults directory binary "gc-defaults" ["GC_MAXIMUM_HEAP_SIZE=33554432"] 1 33554432 1
+ gcDefaults directory binary "gc-api-cap" [] 1 8388608 1
+ (,,) spineCode spineOut spineErr <- gcCapture directory binary "gc-spine" [initial]
+ H.assert (spineCode == 0 && eqString spineOut "GC spine: captures, result and recursive cycle passed\n" && eqString spineErr "") ("GC spine: " ++ spineOut ++ spineErr)
  S.mapM_ (\mode -> do
   (,,) code out err <- capture directory ((:) binary ((:) mode [])) ""
   value <- H.right (J.parse out)
@@ -77,9 +104,11 @@ values = H.withScratch (\directory -> do
   S.mapM_ (\mode -> check directory binary mode 0 "runtime values: sharing, lazy fields, recursive data, and spill boundaries passed\n" "") (O.words "success no-interior")
   S.mapM_ (\((,) mode reason) -> check directory binary mode 1 "" ("Runtime: " ++ reason ++ "\n")) (S.append stringErrors ((:) ((,) "capture-null-code" "missing native code") ((:) ((,) "capture-overflow" "environment too large") ((:) ((,) "negative-tag" "invalid constructor descriptor") ((:) ((,) "null-fields" "invalid constructor descriptor") ((:) ((,) "overapplication" "constructor overapplication") ((:) ((,) "field-bounds" "invalid environment read") (S.map (\mode -> (,) mode "cyclic evaluation of a recursive binding") (O.words "cycle-hole cycle-pair cycle-thunk")))))))))) profiles)
 compileLLVM : String -> String -> String -> [] String -> [] String -> IO String
-compileLLVM directory source runtime macros objects = do
+compileLLVM directory source runtime macros objects =
+ llvmFrom "--emit-llvm" directory source runtime macros objects
+llvmFrom action directory source runtime macros objects = do
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
- (,,) code out err <- capture directory ((:) compiler ((:) "--emit-llvm" ((:) source []))) ""
+ (,,) code out err <- capture directory ((:) compiler ((:) action ((:) source []))) ""
  diagnostics <- sourceDiagnostics directory (directory ++ "/err")
  H.assert (code == 0 && eqString diagnostics "") ("selected compiler failed LLVM emission: " ++ err)
  writeFile (directory ++ "/program.ll") out
@@ -119,9 +148,30 @@ allTables = H.withScratch (\directory -> do
   let writes = S.map (\token -> readInt (O.drop 7 token)) (S.filter (O.starts "writes=") (O.words err))
   let distinct = S.map (\token -> readInt (O.drop 9 token)) (S.filter (O.starts "distinct=") (O.words err))
   H.assert (S.eqList (S.eqPair eqInt eqInt) (S.zip writes distinct) expected && B.validateOutput "k-nucleotide" size (B.textBytes out)) "table write or distinct-key counts changed") ((:) 1 ((:) 7 ((:) 31 ((:) 1000 [])))))
+-- Prelude dictionaries and other datatypes can precede Tree in the checked
+-- program. Resolve the named constructor using the layout of the same target
+-- that is compiled below, including any other two-field constructors.
+treeNodeTag (XWithData declarations _) = do
+ let trees = S.filter (\decl -> eqString (D.datatypeName decl) "Tree") declarations
+ case trees of
+  [tree] -> S.ensure (S.eqList eqString (S.map D.constructorName (LLVM.dataConstructors tree)) ["Nil", "Node"]) "unexpected Tree declaration"
+  _ -> Left "expected one checked Tree declaration"
+ case M.lookup compareString "Node" (LLVM.entryConstructors declarations) of
+  Just ((,) tag 2) -> Right tag
+  _ -> Left "expected a two-field Tree.Node"
+treeNodeTag _ = Left "missing checked Tree declaration"
+
 allTreeNodes : IO ()
 allTreeNodes = H.withScratch (\directory -> do
- binary <- compileLLVM directory "benchmarks/binary-trees/mlf/main.emlf" "runtime/mlf_runtime.c" (O.words "-DMLF_ALLOCATION_AUDIT -Dmlf_run=mlf_original_run") ((:) "tests/native/benchmark_allocations.c" [])
+ compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
+ let target = directory ++ "/benchmark.xmlf"
+ (,,) status xmlf detail <- capture directory [compiler, "benchmarks/binary-trees/mlf/main.emlf"] ""
+ diagnostics <- sourceDiagnostics directory (directory ++ "/err")
+ H.assert (status == 0 && eqString diagnostics "") ("selected compiler failed target emission: " ++ detail)
+ term <- H.right (XP.parseTerm target xmlf)
+ tag <- H.right (treeNodeTag term)
+ writeFile target xmlf
+ binary <- llvmFrom "--xmlf-to-llvm-io" directory target "runtime/mlf_runtime.c" (O.words "-DMLF_ALLOCATION_AUDIT -Dmlf_run=mlf_original_run") ["-DTREE_NODE_CONSTRUCTOR_TAG=" ++ showInt tag, "tests/native/benchmark_allocations.c"]
  S.mapM_ (\size -> do
   writeFile (directory ++ "/input") (showInt size ++ "\n")
   (,,) code out err <- capture directory ((:) binary []) (directory ++ "/input")
@@ -154,7 +204,7 @@ generatedForce = H.withScratch (\directory -> do
    err <- readFile (directory ++ "/" ++ name ++ "-" ++ mode ++ ".err")
    let success = eqString mode "success"
    let reason = if eqString mode "null" || eqString mode "failure-order" then "missing runtime value" else "cyclic evaluation of a recursive binding"
-   O.require (status == (if success then 0 else 1) && eqString out (if success then "generated force: sharing, canonical values, long spines and no-interior GC passed\n" else if eqString mode "failure-order" then "before generated force failure\n" else "") && eqString err (if success then "" else "Runtime: " ++ reason ++ "\n")) ("generated force ABI mismatch: " ++ name ++ " " ++ mode)) (O.words "success null hole cycle-enter cycle-return failure-order")) ((:) ((,) "compact-O0" (O.words "-O0")) ((:) ((,) "debug-O0" (O.words "-O0 -DGC_DEBUG")) ((:) ((,) "audit-O0" (O.words "-O0 -DMLF_ALLOCATION_AUDIT")) ((:) ((,) "compact" []) ((:) ((,) "debug" ((:) "-DGC_DEBUG" [])) ((:) ((,) "audit" ((:) "-DMLF_ALLOCATION_AUDIT" [])) []))))))
+   O.require (status == (if success then 0 else 1) && eqString out (if success then "generated force: sharing, canonical values, long spines and no-interior GC passed\n" else if eqString mode "failure-order" then "before generated force failure\n" else "") && eqString err (if success then "" else "Runtime: " ++ reason ++ "\n")) ("generated force ABI mismatch: " ++ name ++ " " ++ mode)) (O.words "success null hole cycle-indirection cycle-enter cycle-return failure-order")) ((:) ((,) "compact-O0" (O.words "-O0")) ((:) ((,) "debug-O0" (O.words "-O0 -DGC_DEBUG")) ((:) ((,) "audit-O0" (O.words "-O0 -DMLF_ALLOCATION_AUDIT")) ((:) ((,) "compact" []) ((:) ((,) "debug" ((:) "-DGC_DEBUG" [])) ((:) ((,) "audit" ((:) "-DMLF_ALLOCATION_AUDIT" [])) []))))))
  if eqString old "" then unsetEnv "GC_INITIAL_HEAP_SIZE" else setEnv "GC_INITIAL_HEAP_SIZE" old
  )
 

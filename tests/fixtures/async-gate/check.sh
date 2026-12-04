@@ -43,12 +43,30 @@ for source in "$root"/negative/*.emlf; do
   # elaboration. Preserve this known diagnostic gap rather than counting an
   # arbitrary parse/module error as evidence of type safety.
   case "$name" in
-    io-generalize-alias) expected='^(Inference: cannot raise a protected type variable|Elaboration: unbound type variable )' ;;
-    *) expected='^Inference:' ;;
+    io-generalize-alias)
+      expected='(?:Inference: cannot raise a protected type variable|Elaboration: unbound type variable [0-9]+)' ;;
+    io-generalize-allocated|st-escape|st-closure-escape)
+      expected='Inference: cannot raise a protected type variable' ;;
+    io-impredicative-overwrite)
+      expected='Inference: cannot instantiate a rigid or protected type variable' ;;
+    io-alias-widening|io-mixed-values|io-polymorphic-reference)
+      expected='Inference: type constructor mismatch: (?:Con "String" \[\] versus Con "Int" \[\]|Con "Int" \[\] versus Con "String" \[\])' ;;
+    st-in-io|st-in-io-callback)
+      app='TyApp [0-9]+ [0-9]+'
+      io='TyCon "IO" \(\* -> \*\)'
+      expected="Inference: type constructor mismatch: (?:$app versus $io|$io versus $app)" ;;
+    *) printf 'Missing expected diagnostic for %s\n' "$name" >&2; exit 1 ;;
   esac
-  if ! grep -Eq "$expected" "$work/$name.stderr"; then
+  bash "$project/tools/testing/compiler-diagnostics.sh" < "$work/$name.stderr" > "$work/$name.diagnostics"
+  if ! perl -0777 -e '
+    my ($pattern, $path) = @ARGV;
+    open my $fh, "<:raw", $path or die $!;
+    local $/;
+    my $content = <$fh>;
+    exit($content =~ /\A(?:$pattern)\n\z/ ? 0 : 1);
+  ' "$expected" "$work/$name.diagnostics"; then
     cat "$work/$name.stderr" >&2
-    printf 'FAIL: fixture rejected in the wrong phase: %s\n' "$name" >&2
+    printf 'FAIL: fixture rejected with unexpected diagnostics: %s\n' "$name" >&2
     exit 1
   fi
   mlf_case_result pass "$status"

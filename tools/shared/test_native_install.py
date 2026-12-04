@@ -17,6 +17,11 @@ N = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(N)
 
 
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
 def rejects(label, action):
     try:
         action()
@@ -54,8 +59,8 @@ def main():
         data = root / N.DATA
         data.parent.mkdir(parents=True)
         data.write_bytes((HERE.parent.parent / N.DATA).read_bytes())
-        assert N.sha(data) == N.EMPTY_SHA256
-        assert N.verify(root)['kind'] == 'empty'
+        require(N.sha(data) == N.EMPTY_SHA256, 'disabled registry digest differs')
+        require(N.verify(root)['kind'] == 'empty', 'expected an empty verified registry')
         print('PASS exact disabled registry')
         with changed(data, data.read_bytes() + b'\n'):
             rejects('changed disabled registry', lambda: N.verify(root))
@@ -73,8 +78,8 @@ def main():
         rejects('prior runtime ABI', lambda: N.runtime_contract(manifest))
         manifest['runtime_abi'] = 'mlf_require_runtime_v6_abi'
         contract = N.runtime_contract(manifest)
-        assert set(contract) == set(fields)
-        assert all(contract[field] == manifest[field] for field in fields)
+        require(set(contract) == set(fields), 'unexpected compact contract fields')
+        require(all(contract[field] == manifest[field] for field in fields), 'compact contract changed a field value')
         for field in fields:
             incomplete = dict(manifest)
             del incomplete[field]
@@ -98,13 +103,13 @@ def main():
             providers.append({'contract': contract, 'llvm': f'library-{index}.ll' if eligible else None})
         metadata = {'format': 'MLF-NATIVE-INSTALLATION-1', 'export_abi': 'mlf-crate-boxed/1',
                     'runtime_abi': 'mlf_require_runtime_v6_abi', 'providers': providers}
-        assert N.provider_rows(metadata) == providers
+        require(N.provider_rows(metadata) == providers, 'provider rows or order changed')
         outputs = set(N.output_names(metadata))
-        assert {'library-0.ll', 'library-0.o', 'library-2.ll', 'library-2.o', 'runtime.o'} <= outputs
-        assert not {'library-1.ll', 'library-1.o', 'library.o'}.intersection(outputs)
+        require({'library-0.ll', 'library-0.o', 'library-2.ll', 'library-2.o', 'runtime.o'} <= outputs, 'eligible provider outputs missing')
+        require(not {'library-1.ll', 'library-1.o', 'library.o'}.intersection(outputs), 'unexpected object for unsupported provider')
         commands = N.native_commands(root / 'native', {'clang': {'path': '/fixture/clang'}, 'runtime_flags': []}, metadata)
-        assert set(commands) == {'target', 'library-0', 'library-2', 'runtime'}
-        assert commands['library-2'][-1] == str(root / 'native/library-2.o')
+        require(set(commands) == {'target', 'library-0', 'library-2', 'runtime'}, 'wrong native command inventory')
+        require(commands['library-2'][-1] == str(root / 'native/library-2.o'), 'wrong object for provider 2')
         duplicate = {**metadata, 'providers': [providers[0], providers[0]]}
         rejects('duplicate provider owner', lambda: N.provider_rows(duplicate))
         unsupported_object = {**metadata, 'providers': [providers[0], {**providers[1], 'llvm': 'library-1.ll'}, providers[2]]}
@@ -113,13 +118,13 @@ def main():
     if args.disposable_idle_sources is None:
         return
     root = args.disposable_idle_sources.resolve()
-    assert N.verify(root)['kind'] == 'installed'
+    require(N.verify(root)['kind'] == 'installed', 'expected an intact verified installation')
     native = root.parent / 'native'
     receipt = native / 'receipt.json'
     data = root / N.DATA
     manifest = native / 'manifest.json'
     providers = [row for row in N.read(manifest)['providers'] if row['object'] is not None]
-    assert providers, 'fixture installation must provide a native crate'
+    require(providers, 'fixture installation must provide a native crate')
     provider_object = Path(providers[0]['object']['path'])
     provider_backup = Path(N.read(receipt)['first_outputs'][str(provider_object)]['path'])
     # Installation provenance rejects mutated bytes even though a per-program
@@ -163,7 +168,7 @@ def main():
             with changed(contract, (json.dumps(N.runtime_contract(N.read(manifest))) + '\n').encode()):
                 with changed(data, N.registry(N.read(manifest), contract)):
                     rejects('object plus self-rehashed manifests and registry', lambda: N.verify(root))
-    assert N.verify(root)['kind'] == 'installed'
+    require(N.verify(root)['kind'] == 'installed', 'expected an intact verified installation')
     print('PASS original installation restored')
 
 

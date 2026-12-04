@@ -37,33 +37,39 @@ module MLF.Tests.CallStackEvidence where {
     else containsFrom needle haystack (offset + 1);
   contains :: String -> String -> Bool;
   contains needle haystack = containsFrom needle haystack 0;
+  failCheck :: forall a. String -> IO a;
+  failCheck detail = ioError (userError (textToChars ("shared frontend failure: " ++ detail)));
   checkStack :: String -> String -> [] String -> [] String -> IO ();
   checkStack label body present absent = do {
     result <- evaluated body;
     case result of {
-      Left error -> do { putErr (label ++ (": " ++ (error ++ "\n"))); exitWith 1 };
+      Left error -> failCheck (label ++ (": " ++ error));
       Right text ->
         if all (\part -> contains part text) present && all (\part -> not (contains part text)) absent
         then putStrLn ("PASS " ++ label)
-        else do { putErr (label ++ (": unexpected stack\n" ++ (text ++ "\n"))); exitWith 1 }
+        else failCheck (label ++ (": unexpected stack\n" ++ text))
     }
   };
   leaf :: String;
   leaf = "leaf :: HasCallStack => Int -> CallStack\nleaf x = callStack\n";
   probe :: String;
   probe = "data Probe a = Pure a | Failed CallStack\ninstance Functor Probe where { fmap f (Pure x) = Pure (f x); fmap f (Failed s) = Failed s }\ninstance Applicative Probe where { pure = Pure; (<*>) (Pure f) (Pure x) = Pure (f x); (<*>) (Failed s) x = Failed s; (<*>) x (Failed s) = Failed s }\ninstance Monad Probe where { (>>=) (Pure x) f = f x; (>>=) (Failed s) f = Failed s }\ninstance MonadFail Probe where { fail message = Failed callStack }\nresult (Pure x) = \"success\"\nresult (Failed s) = textFromChars (prettyCallStack s)\n";
-  checkRejected :: String -> String -> IO ();
-  checkRejected label body = do {
+  checkRejected :: String -> Phase -> String -> String -> IO ();
+  checkRejected label phase reason body = do {
     compilation <- Compiler.compile "CallStackCase.hs" (prologue ++ body);
     case compilation of {
-      Left _ -> putStrLn ("PASS " ++ label);
-      Right _ -> do { putErr (label ++ ": unexpectedly accepted\n"); exitWith 1 }
+      Left error ->
+        if eqString (Compiler.prettyPhase (Compiler.phase error)) (Compiler.prettyPhase phase) &&
+           contains reason (Compiler.diagnostic error)
+        then putStrLn ("PASS " ++ label)
+        else failCheck (label ++ (": " ++ Compiler.prettyError error));
+      Right _ -> failCheck (label ++ ": unexpectedly accepted")
     }
   };
   checkStructural :: String -> Bool -> IO ();
   checkStructural label result =
     if result then putStrLn ("PASS " ++ label)
-    else do { putErr (label ++ ": failed\n"); exitWith 1 };
+    else failCheck (label ++ ": failed");
   qualifier :: SType -> SType;
   qualifier body = SQualified ((:) (SPredicate "MLFHasCallStack" []) []) body;
   structuralChecks :: IO ();
@@ -158,7 +164,7 @@ module MLF.Tests.CallStackEvidence where {
   checkManagedTarget = do {
     compilation <- managedTargetCompilation;
     case compilation of {
-      Left error -> do { putErr (Compiler.prettyError error ++ "\n"); exitWith 1 };
+      Left error -> failCheck (Compiler.prettyError error);
       Right compiled -> checkStructural "managed method evidence passes target checker" (managedTargetCheck compiled)
     }
   };
@@ -214,10 +220,14 @@ module MLF.Tests.CallStackEvidence where {
   };
   negativeSourceChecks :: IO ();
   negativeSourceChecks = do {
-    checkRejected "managed constraint has zero arguments" "bad :: HasCallStack Int => Int\nbad = 0\nmain = bad\n";
-    checkRejected "managed constraint cannot be superclass" "class HasCallStack => C a where { c :: a -> Int }\nmain = 0\n";
-    checkRejected "managed constraint cannot be instance context" "class C a where { c :: a -> Int }\ninstance HasCallStack => C Int where { c x = x }\nmain = 0\n";
-    checkRejected "method result remains type checked" ("data Box a = Box a\ninstance Functor Box where { fmap f (Box x) = Box (f x) }\ninstance Applicative Box where { pure = Box; (<*>) (Box f) (Box x) = Box (f x) }\ninstance Monad Box where { (>>=) (Box x) f = f x }\ninstance MonadFail Box where { fail message = Box 42 }\nmain = 0\n");
+    checkRejected "managed constraint has zero arguments" ModuleResolution "HasCallStack does not take type arguments"
+      "bad :: HasCallStack Int => Int\nbad = 0\nmain = bad\n";
+    checkRejected "managed constraint cannot be superclass" Inference "HasCallStack is not permitted as a superclass"
+      "class HasCallStack => C a where { c :: a -> Int }\nmain = 0\n";
+    checkRejected "managed constraint cannot be instance context" Inference "HasCallStack is not permitted in an instance context"
+      "class C a where { c :: a -> Int }\ninstance HasCallStack => C Int where { c x = x }\nmain = 0\n";
+    checkRejected "method result remains type checked" Inference "type constructor mismatch: Con \"Int\" [] versus Skolem"
+      ("data Box a = Box a\ninstance Functor Box where { fmap f (Box x) = Box (f x) }\ninstance Applicative Box where { pure = Box; (<*>) (Box f) (Box x) = Box (f x) }\ninstance Monad Box where { (>>=) (Box x) f = f x }\ninstance MonadFail Box where { fail message = Box 42 }\nmain = 0\n");
     ioReturn ()
   };
   sourceChecks :: IO ();

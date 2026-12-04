@@ -2,6 +2,16 @@
 """Compare real host SHA paths against hashlib, including errors and chunk edges."""
 import argparse, hashlib, random, subprocess, tempfile
 from pathlib import Path
+
+
+def check_probe(command, returncode, stdout=b'', stderr=b''):
+    result = subprocess.run(command, capture_output=True)
+    expected = (returncode, stdout, stderr)
+    actual = (result.returncode, result.stdout, result.stderr)
+    if actual != expected:
+        raise AssertionError(f'{command}: expected (exit, stdout, stderr) {expected!r}, got {actual!r}')
+
+
 root = Path(__file__).resolve().parents[2]
 p = argparse.ArgumentParser(); p.add_argument('--cc', default='cc'); args = p.parse_args()
 with tempfile.TemporaryDirectory(prefix='mlf-digest-') as tmp:
@@ -15,15 +25,15 @@ with tempfile.TemporaryDirectory(prefix='mlf-digest-') as tmp:
     for size in [55, 56, 63, 64, 65, 1023, 1024, 1025, 65535, 65536, 65537, 131137, 1048579]:
         cases[str(size)] = bytes(rng.randrange(256) for _ in range(size))
     for name, data in cases.items():
-        path = out/name; path.write_bytes(data); want = hashlib.sha256(data).hexdigest()+'\n'
+        path = out/name
+        path.write_bytes(data)
+        want = hashlib.sha256(data).hexdigest().encode('ascii') + b'\n'
         for variant in ['native', 'portable']:
             for mode in [[], ['--bytes']]:
-                result = subprocess.run([out/variant, *mode, path], capture_output=True, text=True)
-                assert result.returncode == 0 and result.stdout == want, (name, variant, mode, result.stderr)
-    for path, message in [(out/'missing', 'IO error: fileDigest failed'),
-                          (out, 'IO error: fileDigest failed'),
-                          ('--nul-test', 'file path contains NUL')]:
+                check_probe([out/variant, *mode, path], 0, stdout=want)
+    for path, message in [(out/'missing', b'IO error: fileDigest failed\n'),
+                          (out, b'IO error: fileDigest failed\n'),
+                          ('--nul-test', b'file path contains NUL\n')]:
         for variant in ['native', 'portable']:
-            result = subprocess.run([out/variant, path], capture_output=True, text=True)
-            assert result.returncode == 1 and result.stderr.strip() == message, (path, variant, result.stderr)
+            check_probe([out/variant, path], 1, stderr=message)
 print('file and byte-array digest native and portable controls passed')

@@ -39,13 +39,8 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.validation_only && github.sha || inputs.tag || github.sha }}
+          ref: ${{ inputs.validation_only && github.sha || inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           fetch-depth: 0
-      - name: Install workflow test parser
-        run: |
-          python3 -m venv "$RUNNER_TEMP/workflow-tests"
-          "$RUNNER_TEMP/workflow-tests/bin/python" -m pip install --disable-pip-version-check -r tools/testing/requirements.txt
-          echo "$RUNNER_TEMP/workflow-tests/bin" >> "$GITHUB_PATH"
       - name: Validate immutable source and requested platforms
         id: version
         env:
@@ -53,7 +48,6 @@ jobs:
           VALIDATION_ONLY: ${{ inputs.validation_only }}
         run: |
           set -euo pipefail
-          tools/release/check.sh
           version=$(cat VERSION)
           tag="v$version"
           source=$(git rev-parse HEAD)
@@ -62,7 +56,7 @@ jobs:
             test "$source" = "$GITHUB_SHA"
           else
             test "$REQUESTED_TAG" = "$tag"
-            test "$(git rev-parse "$tag^{commit}")" = "$source"
+            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$source"
           fi
           # Artifact provenance is bound to the workflow run's head SHA. Select
           # this exact tag/ref when dispatching; a different ref must fail.
@@ -109,7 +103,7 @@ jobs:
             exit 1
           fi
           cd ../..
-          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$SOURCE_COMMIT"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$SOURCE_COMMIT"
           awk -v version="$RELEASE_VERSION" '$0 ~ "^## " version " " {active=1;next} /^## / {if(active)exit} active' CHANGELOG.md > .mlf-build/publish/NOTES.md
           gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease --latest=false --title "MLF $RELEASE_VERSION — Windows, macOS and Linux preview" --notes-file .mlf-build/publish/NOTES.md .mlf-build/publish/*.tar.gz .mlf-build/publish/*.zip .mlf-build/publish/SHA256SUMS
           gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false

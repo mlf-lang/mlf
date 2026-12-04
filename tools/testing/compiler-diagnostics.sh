@@ -10,6 +10,21 @@ mlf_compiler_diagnostics() {
   '
 }
 
+# Source and installed-interface checks use the same seven rejection fixtures.
+# The package manager wraps the compiler's diagnostic with its build log.
+mlf_async_rejection_diagnostic() {
+  local constructor
+  case $1 in
+    opaque-fiber|opaque-internal-fiber) constructor=T.Fiber ;;
+    opaque-task|opaque-internal-task) constructor=T.Task ;;
+    opaque-handle) constructor=ProcessHandle ;;
+    opaque-scope) constructor=ProcessScope ;;
+    mixed-fiber) printf '%s\n' 'Inference: type constructor mismatch: Con "String" [] versus Con "Int" []'; return ;;
+    *) return 1 ;;
+  esac
+  printf '%s: name is not in scope: %s\n' "$2" "$constructor"
+}
+
 # Source fixture runners share the same run, fail and capture directory contract.
 mlf_source_success() {
   local label=$1

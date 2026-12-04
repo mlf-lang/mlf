@@ -13,7 +13,6 @@ check : String -> IO () -> IO ()
 check label action = do { action; Coverage.passed "harness" label; putStrLn ("PASS " ++ label) }
 rejectOutput : String -> Int -> String -> IO ()
 rejectOutput name size wrong = H.assert (S.not (B.validateOutput name size (B.textBytes wrong))) ("bad benchmark output accepted: " ++ name)
-firstReplace old new text = let pieces = O.split 10 text in O.replace old new text
 fixture : String -> J.Json -> J.Json
 fixture name manifest = S.fromMaybe (panic "missing benchmark workload") (S.find (\w -> eqString name (V.text "name" w)) (V.array "workloads" manifest))
 -- Each entry retains the original check and action. The final CLI case also
@@ -199,8 +198,6 @@ abs : Double -> Double
 abs x = if ltDouble x 0.0 then subDouble 0.0 x else x
 
 
-provenance : J.Json -> IO ()
-provenance manifest = S.mapM_ (\((,) _ action) -> action) (provenanceCases manifest)
 provenanceCases : J.Json -> [] ((,) String (IO ()))
 provenanceCases manifest =
  (:) ((,) "test_vendored_adaptation_patches_reconstruct_build_sources" (do
@@ -230,10 +227,6 @@ provenanceCases manifest =
  )) ([])))
 
 configuration = J.Object ((:) ((,) "runs" (J.num 5)) ((:) ((,) "timeout" (J.num 10)) ((:) ((,) "languages" (J.Object (S.map (\name -> (,) name J.empty) V.languages))) ((:) ((,) "maximum_mlf_c_ratios" (J.Object ((:) ((,) "compilation" (J.num 5)) ((:) ((,) "runtime" (J.num 2)) [])))) []))))
-operational : J.Json -> IO ()
-operational manifest = do
- S.mapM_ (\((,) _ action) -> action) (operationalCases manifest)
- buildFailures
 operationalCases : J.Json -> [] ((,) String (IO ()))
 operationalCases manifest =
  (:) ((,) "test_native_compiler_identification_uses_public_cli_and_exact_binary" (do
@@ -367,8 +360,6 @@ processGroupRace directory = do
  H.assert (V.int "exit_code" sample == 0 && V.int "remaining_children" sample == 0) "pipeline process group cleanup failed"
  setEnv "MLF_TEST_HOST_SUPPORT" original
 
-buildFailures : IO ()
-buildFailures = S.mapM_ (\((,) _ action) -> action) buildFailureCases
 buildFailureCases : [] ((,) String (IO ()))
 buildFailureCases = S.append splitRuntimeCases existingBuildFailureCases
 

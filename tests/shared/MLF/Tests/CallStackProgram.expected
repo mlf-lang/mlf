@@ -1,0 +1,29 @@
+UNSIGNED
+CallStack (from HasCallStack):
+  leaf, called at tests/shared/MLF/Tests/CallStackProgram.hs:28:16 in main:MLF.Tests.CallStackProgram
+SIGNED
+CallStack (from HasCallStack):
+  leaf, called at tests/shared/MLF/Tests/CallStackProgram.hs:30:14 in main:MLF.Tests.CallStackProgram
+FORWARD
+CallStack (from HasCallStack):
+  leaf, called at tests/shared/MLF/Tests/CallStackProgram.hs:32:15 in main:MLF.Tests.CallStackProgram
+  forward, called at tests/shared/MLF/Tests/CallStackProgram.hs:47:47 in main:MLF.Tests.CallStackProgram
+CUSTOM
+CallStack (from HasCallStack):
+  fail, called at tests/shared/MLF/Tests/CallStackProgram.hs:34:12 in main:MLF.Tests.CallStackProgram
+  custom, called at tests/shared/MLF/Tests/CallStackProgram.hs:49:18 in main:MLF.Tests.CallStackProgram
+PATTERNED
+CallStack (from HasCallStack):
+  a do statement, called at tests/shared/MLF/Tests/CallStackProgram.hs:36:20 in main:MLF.Tests.CallStackProgram
+  patterned, called at tests/shared/MLF/Tests/CallStackProgram.hs:51:18 in main:MLF.Tests.CallStackProgram
+ANNOTATED
+CallStack (from HasCallStack):
+  fail, called at tests/shared/MLF/Tests/CallStackProgram.hs:53:20 in main:MLF.Tests.CallStackProgram
+  an expression type signature, called at tests/shared/MLF/Tests/CallStackProgram.hs:53:20 in main:MLF.Tests.CallStackProgram
+ANNOTATED_UNSIGNED
+CallStack (from HasCallStack):
+  fail, called at tests/shared/MLF/Tests/CallStackProgram.hs:55:41 in main:MLF.Tests.CallStackProgram
+  an expression type signature, called at tests/shared/MLF/Tests/CallStackProgram.hs:55:41 in main:MLF.Tests.CallStackProgram
+SHADOW
+42
+DONE

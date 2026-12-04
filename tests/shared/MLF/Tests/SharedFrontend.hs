@@ -43,6 +43,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.X.Syntax as X;
   import qualified Tests.IndependentCheck as Independent;
   import qualified Tests.IndependentType as IndependentType;
+  import qualified MLF.Tests.CallStackEvidence as CallStack;
   import qualified MLF.Tests.ClassDemand as ClassDemandTests;
   import qualified Test.Assert as A;
   import qualified Test.Case as Case;
@@ -2756,6 +2757,8 @@ module MLF.Tests.SharedFrontend where {
     frontendCase "native-second" "second native semantics group" nativeSecond
   ];
   frontendRegistry = append standard [
+    frontendCase "call-stack-evidence" "managed call-stack lowering and source behavior"
+      (do { CallStack.structuralChecks; CallStack.sourceChecks }),
     frontendCase "recursive-inference" "focused recursive inference" recursiveInferenceChecks,
     frontendCase "formatter" "formatter grammar"
       (do { formatterChecks; putStrLn "shared frontend: formatter checks passed" })

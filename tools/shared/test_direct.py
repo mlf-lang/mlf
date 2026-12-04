@@ -443,6 +443,15 @@ def command_diagnostics(argv, stderr):
     return dependency_diagnostics(stderr) if source_compiler_command(argv) else ([], stderr)
 
 
+def run_build_receipts(runner, binaries, output):
+    report = output / 'build-receipts-report.json'
+    suite = 'release-build-receipts'
+    runner.run('build-receipts', [sys.executable, '-B', ROOT / 'tools/testing/run.py',
+             '--inherit-process-group', suite, '--report', report, '--', '--executable',
+             binaries / 'build-receipts', '--output', output / 'build-receipts'],
+             expected_stderr=os.fsencode(f'{suite}: pass ({report})\n'), timeout=1800)
+
+
 class CommandRunner:
     def __init__(self, root, output, receipt, save):
         self.root, self.output, self.receipt, self.save = root, output, receipt, save
@@ -486,7 +495,8 @@ class CommandRunner:
             cleanup['error'] = 'original process-group cleanup could not drain captures or reap the leader within its bounds'
         return stdout, stderr, cleanup
 
-    def run(self, name, command, *, overrides=None, status=0, expected=None, timeout=180, stdin=None):
+    def run(self, name, command, *, overrides=None, status=0, expected=None, timeout=180, stdin=None,
+            expected_stderr=b''):
         command = list(map(str, command))
         overrides = overrides or {}
         entry = {'name': name, 'argv': command, 'cwd': str(self.root), 'started': time.time(),
@@ -522,7 +532,7 @@ class CommandRunner:
                                        if not re.fullmatch(rb'Building [^\r\n]+\n', line))
             if modes:
                 entry['dependency_modes'] = modes
-            if process.returncode != status or (expected is not None and stdout != expected) or (status == 0 and diagnostics):
+            if process.returncode != status or (expected is not None and stdout != expected) or (status == 0 and diagnostics != expected_stderr):
                 raise RuntimeError(name + ' failed; see ' + str(self.output / (name + '.stderr')))
             entry['state'] = 'passed'
             return subprocess.CompletedProcess(command, process.returncode, stdout, diagnostics)
@@ -585,6 +595,7 @@ def main(*, runner_factory=CommandRunner):
         compiler = receipt['fixture_compiler']['path']
         receipt['orchestrator'] = identified(sys.executable)
         runner = runner_factory(ROOT, output, receipt, save)
+        run_build_receipts(runner, binaries, output)
         process_helper, task_helper = output / 'process-fixture', output / 'task-fixture'
         for name, source, destination in [('process', 'tests/async-process/fixture.c', process_helper),
                                            ('task', 'tests/async-task/fixture.c', task_helper)]:
@@ -606,8 +617,6 @@ def main(*, runner_factory=CommandRunner):
         for name, option, expected in FRONTEND_CASES:
             runner.run('shared-frontend-' + name, [binaries / 'shared-frontend', option], expected=expected,
                        timeout=budgets[name])
-        runner.run('build-receipts', [sys.executable, ROOT / 'tools/release/test-suite-build-receipts.py',
-                   '--executable', binaries / 'build-receipts', '--output', output / 'build-receipts'], timeout=1800)
         runner.run('ordered-map', [sys.executable, '-B', ROOT / 'tools/shared/test_ordered_map.py',
                    '--build-receipt', build_receipt, '--clang', args.clang,
                    '--output', output / 'ordered-map'], timeout=600)

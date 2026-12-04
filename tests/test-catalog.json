@@ -988,6 +988,7 @@
       "evidence": {
         "kind": "coverage",
         "executions": [
+          "class rejection: overlap diagnostics follow the first declaration",
           "class: concrete method",
           "class: inferred constrained let at distinct instances",
           "class: implicit method quantification",
@@ -3722,7 +3723,7 @@
           "tampered object is rebuilt and checked",
           "outer cache validates and repairs the shared Prelude dependency closure",
           "compiler identity participates in cache keys",
-          "locked build rejects changed local sources",
+          "locked build tracks local edits",
           "undeclared ambient imports fail before compilation",
           "legacy source link setting uses crate metadata on both backends",
           "private target modules, program arguments, and stdin on both backends",
