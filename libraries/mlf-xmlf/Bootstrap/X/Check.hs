@@ -602,7 +602,7 @@ module Bootstrap.X.Check where {
     Left err -> Left err;
     Right rev ->
       if L.all (\entry -> S.null (T.freeVars (L.snd entry))) entries
-      then Right (reverseAppendEntries entries rev)
+      then let { nextRev = reverseAppendEntries entries rev } in seq nextRev (Right nextRev)
       else Left "inference binding has an open type"
   };
   inferDeclarationSpineLoop :: DataEnv -> XEnv ->
