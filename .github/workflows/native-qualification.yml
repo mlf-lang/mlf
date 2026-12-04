@@ -380,7 +380,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [backends, parity, packages, self-host]
+        group: [backends-shard-1, backends-shard-2, backends-shard-3, backends-shard-4, parity, packages, self-host]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -433,7 +433,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [unit, backends, parity, packages, self-host]
+        group: [unit, backends-shard-1, backends-shard-2, backends-shard-3, backends-shard-4, parity, packages, self-host]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -485,7 +485,7 @@ jobs:
           PLATFORM: macos-arm64
           SOURCE_COMMIT: ${{ needs.metadata.outputs.source }}
         run: |
-          for part in unit packages self-host parity backends port; do
+          for part in unit packages self-host parity backends-shard-1 backends-shard-2 backends-shard-3 backends-shard-4 port; do
             name="native-$PLATFORM-$part"
             bash tools/release/download-artifact.sh "$GITHUB_RUN_ID" "$name" ".mlf-build/release-input/$name" "$SOURCE_COMMIT"
           done
@@ -544,7 +544,7 @@ jobs:
           PLATFORM: linux-x64
           SOURCE_COMMIT: ${{ needs.metadata.outputs.source }}
         run: |
-          for part in unit packages self-host parity backends port; do
+          for part in unit packages self-host parity backends-shard-1 backends-shard-2 backends-shard-3 backends-shard-4 port; do
             name="native-$PLATFORM-$part"
             bash tools/release/download-artifact.sh "$GITHUB_RUN_ID" "$name" ".mlf-build/release-input/$name" "$SOURCE_COMMIT"
           done

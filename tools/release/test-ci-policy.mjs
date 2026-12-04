@@ -383,8 +383,15 @@ check('native-and-publishing', () => {
       assert.equal(selected(benchCi, {github:{event_name, event:{pull_request:{labels}}}, inputs:{windows_runtime_only}}), expected);
     }
   }
-  assert.deepEqual(job(qualify,'linux-tests').strategy.matrix.group,['unit','backends','parity','packages','self-host']);
-  assert.deepEqual(job(qualify,'mac-tests').strategy.matrix.group,['backends','parity','packages','self-host']);
+  assert.deepEqual(job(qualify,'linux-tests').strategy.matrix.group,['unit','backends-shard-1','backends-shard-2','backends-shard-3','backends-shard-4','parity','packages','self-host']);
+  assert.deepEqual(job(qualify,'mac-tests').strategy.matrix.group,['backends-shard-1','backends-shard-2','backends-shard-3','backends-shard-4','parity','packages','self-host']);
+  for (const pkgJob of ['mac-package','linux-package']) {
+    const dlStep = steps(job(qualify,pkgJob)).find(s => (s.run || '').includes('download-artifact.sh'));
+    assert.ok(dlStep, pkgJob + ' missing download step');
+    for (const shard of ['backends-shard-1','backends-shard-2','backends-shard-3','backends-shard-4']) {
+      assert.ok(dlStep.run.includes(shard), pkgJob + ' missing ' + shard);
+    }
+  }
   for (const name of ['mac-port','mac-unit','linux-port','windows','benchmark-game','qualification-gate']) job(qualify,name);
   for (const value of [false,true]) {
     for (const name of ['mac-package','linux-package']) assert.equal(selected(job(qualify,name),{inputs:{build_packages:value}}),value);
