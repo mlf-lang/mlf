@@ -50,9 +50,7 @@ class DeveloperCommands(unittest.TestCase):
             directory = Path(tmp)
             compiler = directory / 'candidate compiler'
             compiler.touch()
-            baseline = directory / 'baseline'
-            baseline.touch()
-            args = ['bench', 'apps', '--candidate', str(compiler), '--baseline', str(baseline),
+            args = ['bench', 'apps', '--candidate', str(compiler),
                     '--output', str(directory / 'out'), '--driver-dir', str(directory / 'driver'),
                     '--clang', sys.executable, '--check-only']
             with mock.patch.dict(os.environ, {'MLF_TEST_SUITE': ''}), mock.patch.object(dev, 'launch') as launch:
@@ -67,7 +65,7 @@ class DeveloperCommands(unittest.TestCase):
             self.assertEqual(cwd, dev.ROOT)
             self.assertEqual(command[-3:], ['build', '--target', 'bench'])
             self.assertEqual(command[command.index('--manifest') + 1], 'tools/bench/mlf-package.json')
-            self.assertEqual(launch.call_args.args[0][1:4], [compiler.resolve(), baseline.resolve(), directory / 'out'])
+            self.assertEqual(launch.call_args.args[0][1:3], [compiler.resolve(), directory / 'out'])
             self.assertEqual(launch.call_args.args[0][-1], '--check-only')
             self.assertEqual(Path.cwd(), dev.ROOT)
             with mock.patch.dict(os.environ, environment), \
