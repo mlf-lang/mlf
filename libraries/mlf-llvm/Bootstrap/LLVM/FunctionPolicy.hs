@@ -33,7 +33,12 @@ module Bootstrap.LLVM.FunctionPolicy where {
           else if startsWith "@mlf.code." name || startsWith "@mlf.curry." name
                then " noinline optnone"
           else if startsWith "@mlf.multi." name
-               then " noinline"
+               then if largeModule && instructionCount facts >= 64
+                    then case workerBodyPolicy facts of {
+                      OptimizableWorker -> " noinline";
+                      _ -> " noinline optnone"
+                    }
+                    else " noinline"
           else if startsWith "@mlf.worker." name then let {
             boundary = keepWorker || instructionCount facts >= 64
           } in case workerBodyPolicy facts of {

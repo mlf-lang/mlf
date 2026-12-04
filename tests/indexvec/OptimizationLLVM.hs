@@ -489,6 +489,8 @@ multiApplyChecks = do
       call6 = lams [1..7] (apps (var 1) (map var [2..7]))
       -- 5. Suspended multi-arg call in a constructor field stays lazy via @mlf_application.
       suspended2 = lams [1,2,3] (T.XEApp (T.XEConstructor "Box") (apps (var 1) [var 2, var 3]))
+      -- 6. Deep nested lambda with unused parameters compiles its terminal body ONCE (no O(k^2) @mlf.multi.* blowup).
+      deepSparse12 = lams [1..12] (add (add (var 1) (var 6)) (add (var 12) (T.XEInt 987654321)))
   w4 <- ir worker4
   s1 <- ir singleLam
   ls <- ir letSplitLam
@@ -498,6 +500,11 @@ multiApplyChecks = do
   c5 <- ir call5
   c6 <- ir call6
   susp <- irBox suspended2
+  ds12 <- ir deepSparse12
+  check "deep 12-arg lambda with unused params emits 1 @mlf.multi., <=3 @mlf.code. wrappers, and no body duplication" (1, 3, True)
+    (length (filter ("define private ptr @mlf.multi." `isInfixOf`) (lines ds12)),
+     length (filter ("define private ptr @mlf.code." `isInfixOf`) (lines ds12)),
+     length (filter ("1975308643" `isInfixOf`) (lines ds12)) <= 3)
   check "4-arg escaping worker emits @mlf_closure_multi and { i64, ptr } descriptor with optimizable noinline trampoline" True
     ("call ptr @mlf_closure_multi(" `isInfixOf` w4 &&
      "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&
