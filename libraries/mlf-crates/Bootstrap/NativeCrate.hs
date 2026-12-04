@@ -618,8 +618,9 @@ module Bootstrap.NativeCrate
       any (\dep -> eqString (A.dependencyId dep) A.builtinCrateIdentity) (A.crateDependencies iface);
     initialPool = M.map (\(Unfolding _ rhs) -> rhs) known;
     admit ops params n selfType rawRhs ((,) pool found) = let {
+      key = X.nameHint n
+    } in if M.member compareString key found then (,) pool found else let {
       rhs = lowerBuiltinPrimitives ops IS.empty rawRhs;
-      key = X.nameHint n;
       erased = X.erase rhs;
       freeVars = Optimize.free erased;
       selfRecursive = S.member X.compareName n freeVars;

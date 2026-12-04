@@ -1145,3 +1145,58 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     absent_modes = {r['dependency']: r['mode'] for r in json.loads(absent_rep.read_text())['dependency_modes']}
     if absent_modes != present_modes:
         raise ValueError(f'unused-builtin modes diverged: {absent_modes} vs {present_modes}')
+
+    # Pre-decode symbol-size guard: an unused large ASCII string literal in a
+    # pinned provider .mlfco must not trigger quadratic string escaping during
+    # optional non-tail unfolding, while SHA-256 verification still fails closed.
+    pad_work = work / 'padded-provider'
+    pad_work.mkdir()
+    pad_one = pad_work / 'pad-one'
+    pad_one.mkdir()
+    (pad_one / 'mlf-package.json').write_text(json.dumps(dict(
+        format=1, name='pad-one', version='0.1.0', library={'modules': {'One': 'One.emlf'}},
+    )) + '\n')
+    (pad_one / 'One.emlf').write_text(
+        'module One (bump, banner) where\nbump x = addInt x 1\nbanner = "' + 'a' * 65536 + '"\n')
+    pad_main = pad_work / 'pad-main'
+    pad_main.mkdir()
+    pad_manifest = pad_main / 'mlf-package.json'
+    pad_manifest.write_text(json.dumps(dict(
+        format=1, name='pad-main', version='0.1.0',
+        executables={'pad-main': {'main': 'Main.emlf'}},
+        dependencies={'pad-one': {'path': '../pad-one'}},
+    )) + '\n')
+    (pad_main / 'Main.emlf').write_text('module Main where\nimport One (bump)\nmain = printInt (bump 41)\n')
+    p_bdir = pad_work / 'build'
+    p_cdir = pad_work / 'cache'
+    runner.run('b1-padded-provider-build', [
+        manager, '--manifest', pad_manifest, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', p_bdir, '--cache-dir', p_cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=120)
+    runner.run('b1-padded-provider-execute', [p_bdir / 'bin/pad-main'], expected=b'42\n')
+    p_rep = json.loads((p_bdir / 'build-report.json').read_text())
+    p_folder = Path(p_rep['codegen'][0]['query_report']).parent
+    p_iface = Path(next(row['metadata'] for row in p_rep['crates'] if row['crate'].endswith('/target-pad-main')))
+    p_mlfco = Path(next(row['metadata'] for row in p_rep['crates']
+                        if row['crate'] == 'pad-one/0.1.0/library')).with_suffix('.mlfco')
+    p_req_data = json.loads((p_folder / 'native-request.json').read_text())
+    p_base_req = {
+        **p_req_data,
+        'dependencies': str(p_folder / 'native-plan.json'),
+        'target': str(p_folder / 'native-target.json'),
+    }
+    p_tamper_rep = pad_work / 'tamper.report.json'
+    p_tamper_req = pad_work / 'tamper.request.json'
+    p_tamper_req.write_text(json.dumps({**p_base_req, 'report': str(p_tamper_rep)}) + '\n')
+    p_orig = p_mlfco.read_bytes()
+    try:
+        p_mlfco.write_bytes(p_orig + b'X')
+        p_res = runner.run('b1-padded-provider-tampered', [
+            compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
+            '--native-request', p_tamper_req,
+        ], status=1, expected=b'')
+        if p_tamper_rep.exists() or b'checked object SHA-256 mismatch' not in p_res.stderr:
+            raise ValueError(f'tampered padded provider did not fail SHA check: {p_res.stderr!r}')
+    finally:
+        p_mlfco.write_bytes(p_orig)
