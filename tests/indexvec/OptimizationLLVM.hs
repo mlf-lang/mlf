@@ -571,6 +571,34 @@ ioKernelPSeqChecks = do
             ]))
         (T.XEApp (var 17) (var 20))
       seqLetInnerFs = A.analyze seqLetInner
+      -- 8. Auditor IOGuard: nested construction-time guard referencing non-strict parameter y before ioBind -> MUST be rejected!
+      nestedGuardNonStrict = T.XELetRec
+        [ ( name 18
+          , T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3)
+              (prim T.PIfThenElse
+                [ prim T.PLtInt [var 2, T.XEInt 0]
+                , prim T.PIOReturn [T.XEInt 91]
+                , prim T.PIfThenElse
+                    [ prim T.PEqInt [var 3, T.XEInt 0]
+                    , prim T.PIOBind
+                        [ prim T.PPutBytes [var 1, T.XEInt 0, T.XEInt 1]
+                        , T.XEAbs (name 4)
+                            (prim T.PSeq
+                              [ prim T.PXorInt [var 3, var 2]
+                              , prim T.PIfThenElse
+                                  [ prim T.PEqInt [var 2, T.XEInt 0]
+                                  , prim T.PIOReturn [T.XEInt 7]
+                                  , T.XEApp (T.XEApp (T.XEApp (var 18) (var 1)) (prim T.PSubInt [var 2, T.XEInt 1])) (var 3)
+                                  ]
+                              ])
+                        ]
+                    , prim T.PIOReturn [T.XEInt 9]
+                    ]
+                ])))
+          )
+        ]
+        (T.XEApp (T.XEApp (T.XEApp (var 18) (var 20)) (var 21)) (var 22))
+      nestedGuardNonStrictFs = A.analyze nestedGuardNonStrict
   check "IO loop with seq inside ioBind continuation is admitted to K.kernels" True
     (S.member O.compareName (name 10) (K.kernels sumFs))
   check "outer seq before ioBind is rejected from K.kernels to preserve construction-time evaluation" False
@@ -587,6 +615,8 @@ ioKernelPSeqChecks = do
     (S.member O.compareName (name 16) (K.kernels seqCtorInnerFs))
   check "inner seq with let first operand is rejected from K.kernels" False
     (S.member O.compareName (name 17) (K.kernels seqLetInnerFs))
+  check "nested construction-time guard on non-strict parameter before ioBind is rejected from K.kernels" False
+    (S.member O.compareName (name 18) (K.kernels nestedGuardNonStrictFs))
   sumIr <- ir sumLoop
   check "IO loop with seq emits @mlf.numeric worker with musttail" True
     ("define private ptr @mlf.numeric.10" `isInfixOf` sumIr && "musttail call ptr @mlf.numeric.10" `isInfixOf` sumIr)
