@@ -343,5 +343,364 @@ module Bootstrap.LLVM.Kernel where {
       (,) (XEPrimitive PAddInt) ((:) (XEVar i) ((:) (XEInt one) [])) ->
         (O.eqName index i && (one == 1));
       _ -> False
-    }
+    };
+  isInt64Primitive :: Primitive -> Bool;
+  isInt64Primitive p =
+    case p of {
+      PAddInt -> True;
+      PSubInt -> True;
+      PMulInt -> True;
+      PQuotInt -> True;
+      PRemInt -> True;
+      PAndInt -> True;
+      POrInt -> True;
+      PXorInt -> True;
+      PShiftLInt -> True;
+      PShiftRInt -> True;
+      PUnsignedShiftRInt -> True;
+      PCountLeadingZerosInt -> True;
+      PCountTrailingZerosInt -> True;
+      PPopCountInt -> True;
+      _ -> False
+    };
+  isInt64CondPrimitive :: Primitive -> Bool;
+  isInt64CondPrimitive p =
+    case p of {
+      PEqInt -> True;
+      PLtInt -> True;
+      PUnsignedLtInt -> True;
+      _ -> False
+    };
+  isTotalInt64Primitive :: Primitive -> [] XErased -> Bool;
+  isTotalInt64Primitive p args =
+    if A.entryTotalApplication p args then True
+    else safeQuotient p args;
+  demandedImmediately :: XName -> XErased -> Bool;
+  demandedImmediately target expression =
+    case expression of {
+      XEVar v -> O.eqName target v;
+      XELet n rhs body ->
+        if O.eqName target n then demandedImmediately target rhs
+        else (demandedImmediately target rhs || demandedImmediately target body);
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
+            (demandedImmediately target first || demandedImmediately target rest);
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) _ ((:) _ []))) ->
+            demandedImmediately target c;
+          (,) (XEPrimitive p) args ->
+            ((L.length args == P.primitiveArity p) &&
+             ((isInt64Primitive p || isInt64CondPrimitive p) &&
+              L.any (demandedImmediately target) args));
+          _ -> False
+        }
+    };
+  int64HasPartial :: Map XName A.WorkerFunction -> Set XName -> XName -> XErased -> Bool;
+  int64HasPartial fs totalWorkers self expression =
+    case expression of {
+      XELet n rhs body ->
+        if M.member O.compareName n fs
+        then int64HasPartial fs totalWorkers self body
+        else (int64HasPartial fs totalWorkers self rhs || int64HasPartial fs totalWorkers self body);
+      XELetRec _ body -> int64HasPartial fs totalWorkers self body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) y ((:) n []))) ->
+            (int64HasPartial fs totalWorkers self c ||
+             (int64HasPartial fs totalWorkers self y || int64HasPartial fs totalWorkers self n));
+          (,) (XEPrimitive PSeq) ((:) a ((:) b [])) ->
+            (int64HasPartial fs totalWorkers self a || int64HasPartial fs totalWorkers self b);
+          (,) (XEPrimitive p) args ->
+            if (L.length args == P.primitiveArity p)
+            then (L.not (isTotalInt64Primitive p args) ||
+                  L.any (int64HasPartial fs totalWorkers self) args)
+            else True;
+          (,) (XEVar g) args ->
+            if L.null args then False
+            else if O.eqName g self then L.any (int64HasPartial fs totalWorkers self) args
+            else (L.not (S.member O.compareName g totalWorkers) ||
+                  L.any (int64HasPartial fs totalWorkers self) args);
+          _ -> False
+        }
+    };
+  directDemanded :: Map XName A.WorkerFunction -> Map XName ([] Bool) -> Set XName -> XName -> XErased -> Set XName;
+  directDemanded fs plan nonRecTotal self expression =
+    case expression of {
+      XEVar v -> S.singleton v;
+      XELet n rhs body ->
+        if M.member O.compareName n fs
+        then directDemanded fs plan nonRecTotal self body
+        else let {
+          bd = directDemanded fs plan nonRecTotal self body
+        } in
+        if S.member O.compareName n bd
+        then S.union O.compareName (directDemanded fs plan nonRecTotal self rhs)
+               (S.delete O.compareName n bd)
+        else bd;
+      XELetRec _ body -> directDemanded fs plan nonRecTotal self body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) y ((:) n []))) ->
+            S.union O.compareName (directDemanded fs plan nonRecTotal self c)
+              (S.intersection O.compareName (directDemanded fs plan nonRecTotal self y)
+                 (directDemanded fs plan nonRecTotal self n));
+          (,) (XEPrimitive PSeq) ((:) a ((:) b [])) ->
+            S.union O.compareName (directDemanded fs plan nonRecTotal self a)
+              (directDemanded fs plan nonRecTotal self b);
+          (,) (XEPrimitive p) args ->
+            if ((L.length args == P.primitiveArity p) && (isInt64Primitive p || isInt64CondPrimitive p))
+            then S.unions O.compareName (L.map (directDemanded fs plan nonRecTotal self) args)
+            else S.empty;
+          (,) (XEVar g) args ->
+            if (L.not (O.eqName g self) && S.member O.compareName g nonRecTotal)
+            then case (,) (M.lookup O.compareName g fs) (M.lookup O.compareName g plan) of {
+              (,) (Just gf) (Just gmask) ->
+                let {
+                  gargs = L.append (L.map XEVar (A.captures gf)) args;
+                  active = L.map L.snd (L.filter L.fst (L.zip gmask gargs))
+                } in
+                S.unions O.compareName (L.map (directDemanded fs plan nonRecTotal self) active);
+              _ -> S.empty
+            }
+            else S.empty;
+          _ -> S.empty
+        }
+    };
+  int64UsedVars :: Map XName A.WorkerFunction -> Map XName ([] Bool) -> XErased -> Set XName;
+  int64UsedVars fs plan expression =
+    let {
+      directVar e = case e of { XEVar v -> S.singleton v; _ -> S.empty }
+    } in
+    case expression of {
+      XELet n rhs body ->
+        if M.member O.compareName n fs
+        then int64UsedVars fs plan body
+        else let {
+          bu = int64UsedVars fs plan body;
+          ru = int64UsedVars fs plan rhs
+        } in
+        S.union O.compareName (S.delete O.compareName n bu)
+          (if S.member O.compareName n bu then S.union O.compareName (directVar rhs) ru else ru);
+      XELetRec _ body -> int64UsedVars fs plan body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) y ((:) n []))) ->
+            S.unions O.compareName
+              [int64UsedVars fs plan c, int64UsedVars fs plan y, int64UsedVars fs plan n];
+          (,) (XEPrimitive PSeq) ((:) a ((:) b [])) ->
+            S.union O.compareName (int64UsedVars fs plan a) (int64UsedVars fs plan b);
+          (,) (XEPrimitive p) args ->
+            if ((L.length args == P.primitiveArity p) && (isInt64Primitive p || isInt64CondPrimitive p))
+            then S.unions O.compareName
+                   (L.append (L.map directVar args) (L.map (int64UsedVars fs plan) args))
+            else S.empty;
+          (,) (XEVar g) args ->
+            case (,) (M.lookup O.compareName g fs) (M.lookup O.compareName g plan) of {
+              (,) (Just gf) (Just gmask) ->
+                if (L.length args == L.length (A.parameters gf))
+                then let {
+                  gargs = L.append (L.map XEVar (A.captures gf)) args;
+                  active = L.map L.snd (L.filter L.fst (L.zip gmask gargs))
+                } in
+                S.unions O.compareName
+                  (L.append (L.map directVar active) (L.map (int64UsedVars fs plan) active))
+                else S.empty;
+              _ -> S.empty
+            };
+          _ -> S.empty
+        }
+    };
+  int64ReturnVars :: Map XName A.WorkerFunction -> XErased -> Set XName;
+  int64ReturnVars fs expression =
+    case expression of {
+      XEVar v -> S.singleton v;
+      XELet n rhs body ->
+        if M.member O.compareName n fs
+        then int64ReturnVars fs body
+        else let { br = int64ReturnVars fs body } in
+          if S.member O.compareName n br
+          then S.union O.compareName (int64ReturnVars fs rhs) (S.delete O.compareName n br)
+          else br;
+      XELetRec _ body -> int64ReturnVars fs body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
+            S.union O.compareName (int64ReturnVars fs y) (int64ReturnVars fs n);
+          (,) (XEPrimitive PSeq) ((:) _ ((:) b [])) -> int64ReturnVars fs b;
+          _ -> S.empty
+        }
+    };
+  hasConcreteIntReturn :: Map XName A.WorkerFunction -> Map XName ([] Bool) -> XName -> Set XName -> XErased -> Bool;
+  hasConcreteIntReturn fs plan self knownInt expression =
+    case expression of {
+      XEInt _ -> True;
+      XEVar v -> S.member O.compareName v knownInt;
+      XELet n rhs body ->
+        if M.member O.compareName n fs
+        then hasConcreteIntReturn fs plan self knownInt body
+        else let {
+          next = if hasConcreteIntReturn fs plan self knownInt rhs
+                 then S.insert O.compareName n knownInt else knownInt
+        } in hasConcreteIntReturn fs plan self next body;
+      XELetRec _ body -> hasConcreteIntReturn fs plan self knownInt body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) _ ((:) y ((:) n []))) ->
+            (hasConcreteIntReturn fs plan self knownInt y ||
+             hasConcreteIntReturn fs plan self knownInt n);
+          (,) (XEPrimitive PSeq) ((:) _ ((:) b [])) ->
+            hasConcreteIntReturn fs plan self knownInt b;
+          (,) (XEPrimitive p) args ->
+            ((L.length args == P.primitiveArity p) && isInt64Primitive p);
+          (,) (XEVar g) args ->
+            (L.not (O.eqName g self) &&
+             (M.member O.compareName g plan &&
+              case M.lookup O.compareName g fs of {
+                Just gf -> (L.length args == L.length (A.parameters gf));
+                Nothing -> False
+              }));
+          _ -> False
+        }
+    };
+  int64CondOk :: Map XName A.WorkerFunction -> Map XName ([] Bool) -> Set XName -> Set XName -> Set XName -> Set XName -> XErased -> Bool;
+  int64CondOk fs plan totalWorkers strictPtrs intVars ptrVars expression =
+    case expression of {
+      XEBool _ -> True;
+      XEVar v -> (S.member O.compareName v ptrVars && S.member O.compareName v strictPtrs);
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) y ((:) n []))) ->
+            (int64CondOk fs plan totalWorkers strictPtrs intVars ptrVars c &&
+             (int64CondOk fs plan totalWorkers strictPtrs intVars ptrVars y &&
+              int64CondOk fs plan totalWorkers strictPtrs intVars ptrVars n));
+          (,) (XEPrimitive p) args ->
+            ((L.length args == P.primitiveArity p) &&
+             (isInt64CondPrimitive p &&
+              L.all (int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars) args));
+          _ -> False
+        }
+    };
+  int64TermOk :: Map XName A.WorkerFunction -> Map XName ([] Bool) -> Set XName -> Set XName -> Set XName -> Set XName -> XErased -> Bool;
+  int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars expression =
+    case expression of {
+      XEInt _ -> True;
+      XEVar v -> S.member O.compareName v intVars;
+      XELet n rhs body ->
+        if M.member O.compareName n fs
+        then int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars body
+        else (int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars rhs &&
+              ((L.not (int64HasPartial fs totalWorkers n rhs) || demandedImmediately n body) &&
+               int64TermOk fs plan totalWorkers strictPtrs (S.insert O.compareName n intVars) ptrVars body));
+      XELetRec ds body ->
+        (L.all (\entry -> M.member O.compareName (L.fst entry) fs) ds &&
+         int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars body);
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) y ((:) n []))) ->
+            (int64CondOk fs plan totalWorkers strictPtrs intVars ptrVars c &&
+             (int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars y &&
+              int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars n));
+          (,) (XEPrimitive PSeq) ((:) a ((:) b [])) ->
+            (int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars a &&
+             int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars b);
+          (,) (XEPrimitive p) args ->
+            ((L.length args == P.primitiveArity p) &&
+             (isInt64Primitive p &&
+              L.all (int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars) args));
+          (,) (XEVar g) args ->
+            case (,) (M.lookup O.compareName g fs) (M.lookup O.compareName g plan) of {
+              (,) (Just gf) (Just gmask) ->
+                if (L.length args == L.length (A.parameters gf))
+                then let {
+                  gargs = L.append (L.map XEVar (A.captures gf)) args;
+                  okSlot entry = case entry of {
+                    (,) True arg -> int64TermOk fs plan totalWorkers strictPtrs intVars ptrVars arg;
+                    (,) False arg -> case arg of {
+                      XEVar v -> S.member O.compareName v ptrVars;
+                      _ -> False
+                    }
+                  }
+                } in L.all okSlot (L.zip gmask gargs)
+                else False;
+              _ -> False
+            };
+          _ -> False
+        }
+    };
+  int64CallsAny :: XName -> Map XName A.WorkerFunction -> XErased -> Bool;
+  int64CallsAny self fs expression =
+    case expression of {
+      XELet n rhs body ->
+        if M.member O.compareName n fs
+        then int64CallsAny self fs body
+        else (int64CallsAny self fs rhs || int64CallsAny self fs body);
+      XELetRec _ body -> int64CallsAny self fs body;
+      _ ->
+        case O.applications expression of {
+          (,) (XEPrimitive PIfThenElse) ((:) c ((:) y ((:) n []))) ->
+            (int64CallsAny self fs c || (int64CallsAny self fs y || int64CallsAny self fs n));
+          (,) (XEPrimitive PSeq) ((:) a ((:) b [])) ->
+            (int64CallsAny self fs a || int64CallsAny self fs b);
+          (,) (XEPrimitive _) args -> L.any (int64CallsAny self fs) args;
+          (,) (XEVar g) args ->
+            if L.null args then False
+            else (O.eqName g self || (M.member O.compareName g fs || L.any (int64CallsAny self fs) args));
+          _ -> False
+        }
+    };
+  int64WorkersStep :: Map XName A.WorkerFunction -> Set XName -> Map XName ([] Bool) -> Set XName -> Set XName -> (,,) (Map XName ([] Bool)) (Set XName) (Set XName);
+  int64WorkersStep fs excluded plan totalWorkers nonRecTotal =
+    let {
+      consider acc entry = case acc of {
+        (,,) nextPlan nextTotal nextNonRec -> case entry of {
+          (,) name f ->
+            if (S.member O.compareName name excluded ||
+                (L.null (A.parameters f) ||
+                 L.not (L.null (L.drop 16 (L.append (A.captures f) (A.parameters f))))))
+            then acc
+            else let {
+              body = A.functionBody f;
+              names = L.append (A.captures f) (A.parameters f);
+              partial = int64HasPartial fs totalWorkers name body;
+              used = int64UsedVars fs plan body;
+              concrete = hasConcreteIntReturn fs plan name used body;
+              provenInt = if concrete
+                then S.union O.compareName used (int64ReturnVars fs body)
+                else used;
+              strictSet = if partial then A.strict f
+                else S.union O.compareName (A.strict f) (directDemanded fs plan nonRecTotal name body);
+              mask = L.map (\n -> (S.member O.compareName n provenInt && S.member O.compareName n strictSet)) names;
+              intVars = S.fromList O.compareName (L.map L.fst (L.filter L.snd (L.zip names mask)));
+              ptrVars = S.fromList O.compareName (L.map L.fst (L.filter (\p -> L.not (L.snd p)) (L.zip names mask)));
+              probePlan = M.insert O.compareName name mask plan;
+              probeTotal = if partial then totalWorkers else S.insert O.compareName name totalWorkers;
+              ok = (concrete &&
+                    (L.any L.id mask &&
+                     int64TermOk fs probePlan probeTotal (A.strict f) intVars ptrVars body))
+            } in
+            if ok
+            then let {
+              isTotal = L.not partial;
+              isLeaf = L.not (int64CallsAny name fs body)
+            } in
+              (,,) (M.insert O.compareName name mask nextPlan)
+                (if isTotal then S.insert O.compareName name nextTotal else nextTotal)
+                (if (isTotal && isLeaf) then S.insert O.compareName name nextNonRec else nextNonRec)
+            else acc
+        }
+      }
+    } in
+    L.foldlStrict consider ((,,) plan totalWorkers nonRecTotal) (M.toList fs);
+  int64Workers :: Map XName A.WorkerFunction -> Set XName -> Map XName ([] Bool);
+  int64Workers fs excluded =
+    let {
+      go remaining plan totalWorkers nonRecTotal =
+        if (remaining <= 0) then plan
+        else case int64WorkersStep fs excluded plan totalWorkers nonRecTotal of {
+          (,,) nextPlan nextTotal nextNonRec ->
+            if (M.size nextPlan == M.size plan) then nextPlan
+            else go (remaining - 1) nextPlan nextTotal nextNonRec
+        }
+    } in
+    go 4 M.empty S.empty S.empty
 }

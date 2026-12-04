@@ -23,14 +23,30 @@ module Bootstrap.LLVM.Build where {
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
-    | PaddedWorkerScope (IntMap Int) FunctionScope;
+    | PaddedWorkerScope (IntMap Int) FunctionScope
+    | Int64WorkerScope (Map XName ([] Bool)) FunctionScope;
   workerPadding :: Output -> Int -> Int;
-  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = case scope of {
-    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes; _ -> 0
+  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
+  scopePadding :: FunctionScope -> Int -> Int;
+  scopePadding scope key = case scope of {
+    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
+    Int64WorkerScope _ inner -> scopePadding inner key;
+    _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
   withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
     Output a b c d e f (PaddedWorkerScope sizes scope) h i j k l m n o p q r s t u v w;
+  int64Plans :: Output -> Map XName ([] Bool);
+  int64Plans (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeInt64Plans scope;
+  scopeInt64Plans :: FunctionScope -> Map XName ([] Bool);
+  scopeInt64Plans scope = case scope of {
+    Int64WorkerScope plans _ -> plans;
+    PaddedWorkerScope _ inner -> scopeInt64Plans inner;
+    _ -> M.empty
+  };
+  withInt64Plans :: Map XName ([] Bool) -> Output -> Output;
+  withInt64Plans plans (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
+    Output a b c d e f (Int64WorkerScope plans scope) h i j k l m n o p q r s t u v w;
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
   data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
@@ -220,6 +236,7 @@ module Bootstrap.LLVM.Build where {
   functionMap :: FunctionScope -> Map XName A.WorkerFunction;
   functionMap (FunctionScope fs _ _) = fs;
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
+  functionMap (Int64WorkerScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
@@ -227,16 +244,19 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap :: Map XName A.WorkerFunction -> FunctionScope -> FunctionScope;
   replaceFunctionMap value (FunctionScope _ names _) = FunctionScope value names Nothing;
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
+  replaceFunctionMap value (Int64WorkerScope plans scope) = Int64WorkerScope plans (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
   workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
   escapeIndex (FunctionScope _ _ index) = index;
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
+  escapeIndex (Int64WorkerScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
   callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body = scopeNames scope binder body;
   scopeNames :: FunctionScope -> XName -> XErased -> [] XName;
   scopeNames (FunctionScope fs names _) binder body = S.toList (A.lambdaNeeded fs names binder body);
   scopeNames (PaddedWorkerScope _ scope) binder body = scopeNames scope binder body;
+  scopeNames (Int64WorkerScope _ scope) binder body = scopeNames scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;
