@@ -1,7 +1,7 @@
 # Native C/MLF benchmark comparison
 
 The runner is written in MLF and builds with the shared package manager. It
-compares a candidate compiler, a baseline compiler and C on all ten pinned
+compares a candidate compiler and C on all ten pinned
 Benchmarks Game workloads. It does not run the Haskell or Rust baselines.
 The regex-redux C baseline requires PCRE2, discoverable as `libpcre2-8` through
 pkg-config. The MLF program imports the portable `Bootstrap.Regex` module;
@@ -23,7 +23,7 @@ target and invokes it from the repository root:
 
 ```sh
 python3 tools/dev.py bench apps --candidate /absolute/candidate/emlf \
-  --baseline /absolute/baseline/emlf --output .mlf-build/app-benchmarks
+  --output .mlf-build/app-benchmarks
 ```
 
 On macOS, install Clang/LLVM, GMP, pkg-config and BDWGC; for example:
@@ -68,12 +68,9 @@ BASELINE="$COMPILER"
   3 "$CLANG" 3 2
 ```
 
-The candidate links the checkout's `runtime/mlf_runtime.c`. When the baseline
-compiler uses a different runtime ABI, set `MLF_BENCH_BASELINE_RUNTIME` to
-its matching `mlf_runtime.c` before running `bench`. When unset, the
-baseline uses the checkout runtime. The release gate selects the runtime
-shipped with its pinned baseline. The report records both resolved runtime
-paths and fingerprints the C sources and headers in each runtime directory.
+The candidate links the checkout's `runtime/mlf_runtime.c`. The report records
+the resolved runtime path and fingerprints the C sources and headers in its
+runtime directory.
 
 For a qualified native pair, set `MLF_PACKAGE_MANAGER`, `COMPILER` and
 `MLF_BUILD_RUNNER` to that pair's tools and keep the same package-build and bench
@@ -96,13 +93,13 @@ After building the same runner above, use a separate fresh output directory:
 
 ```sh
 .mlf-build/native-bench-driver/bin/bench \
-  "$COMPILER" "$BASELINE" "$PWD/.mlf-build/native-bench-checks" \
+  "$COMPILER" "$PWD/.mlf-build/native-bench-checks" \
   3 "$CLANG" --check-only
 ```
 
 This mode always checks all ten workloads. `3` is a required odd sample-count
 placeholder for CLI compatibility; no samples are measured (`runs: 0`). Do not
-append limits or workload names to `--check-only`. Each C/baseline/candidate
+append limits or workload names to `--check-only`. Each C/candidate
 executable is freshly built and checked on the existing manifest correctness
 inputs and pinned fixtures. It does not execute default-size performance loops.
 Success is `status: "correctness-passed"`, `mode: "check-only"`,
@@ -118,10 +115,9 @@ or measured jobs running. An odd sample count of at least three is required.
 Each measured compilation uses a new directory and runtime object. MLF source
 compilation overlaps runtime compilation. LLVM compilation starts when emission
 finishes; linking waits for both objects. The full boundary includes all four
-stages. Both candidate and baseline emit compact-GC using the historical -gc
-CLI spelling and link BDWGC. Collector flags and library/header identities are
-recorded in collector.json and the integrity fingerprints. Older compilers used
-as a baseline must support -gc. C uses the manifest's unchanged flags.
+stages. The candidate emits compact-GC using the historical -gc
+CLI spelling and links BDWGC. Collector flags and library/header identities are
+recorded in collector.json and the integrity fingerprints. C uses the manifest's unchanged flags.
 Historical standard-layout measurements remain historical; new compact-GC
 measurements are a separate comparison series. The critical path is approximately
 `max(frontend + LLVM, runtime C) + link`, plus process and scheduling overhead;
@@ -131,7 +127,7 @@ Each freshly linked executable receives one untimed, output-checked invocation
 at the measured input before its timed fresh process. This keeps the operating
 system's one-time executable verification out of steady-state runtime ratios.
 
-Dedicated correctness executables for all three compilers are checked against
+Dedicated correctness executables for C and MLF are checked against
 the independent MLF oracle at all manifest check sizes. The pinned fixtures are
 also checked against those oracles. Each measured executable's warm-up and timed
 run use the unchanged manifest default size and compare output
@@ -167,7 +163,7 @@ node tools/bench/configure-backend.cjs \
   /absolute/path/to/ld64.lld "$PWD/.mlf-build/backend-config"
 MLF_BENCH_MLF_CLANG="$PWD/.mlf-build/backend-config/clang-mlf" \
   .mlf-build/native-bench-driver/bin/bench \
-  /path/to/candidate/emlf /path/to/baseline/emlf \
+  /path/to/candidate/emlf \
   "$PWD/.mlf-build/native-bench-results" 7 /absolute/path/to/clang 3 2
 ```
 
@@ -183,16 +179,8 @@ fall back to the Clang driver. Both MLF compiler variants use this backend; the 
 baseline invokes the real Clang executable with the original manifest flags.
 Retain the configuration and verify its toolchain hashes alongside the report.
 
-For a paired backend investigation, set `MLF_BENCH_BASELINE_CLANG` to the
-absolute baseline backend executable. The baseline lane uses that executable;
-the candidate lane continues to use `MLF_BENCH_MLF_CLANG`. If unset, both lanes
-use the candidate backend as before. The runner records the setting and hashes
-both selected backend executables. Keep streaming and runtime-splitting settings
-compatible with both backends.
-
 Set `MLF_BENCH_SPLIT_RUNTIME=1` to compile the runtime core and process supervisor
-as two fresh translation units in parallel. A baseline whose runtime ships
-without `mlf_process_supervisor.c` builds its embedded runtime as one object.
+as two fresh translation units in parallel.
 Splitting works with the ordinary Clang backend and the streaming modes
 below. Each split build compiles `mlf_runtime.c` with
 `-DMLF_RUNTIME_EXTERNAL_PROCESS_SUPERVISOR=1` into `runtime.o` and its sibling
@@ -250,7 +238,7 @@ is still running:
 MLF_BENCH_STREAM_LLVM=1 \
 MLF_BENCH_MLF_CLANG="$PWD/.mlf-build/backend-config/clang-mlf" \
   .mlf-build/native-bench-driver/bin/bench \
-  /path/to/candidate/emlf /path/to/baseline/emlf \
+  /path/to/candidate/emlf \
   "$PWD/.mlf-build/native-bench-results" 7 /absolute/path/to/clang 3 2
 ```
 

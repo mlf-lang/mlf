@@ -52,7 +52,6 @@ def applications(args):
     if not clang:
         raise SystemExit(f'Clang executable not found: {args.clang}')
     candidate = args.candidate.resolve(strict=True)
-    baseline = args.baseline.resolve(strict=True)
     if args.check_only and args.workload:
         raise SystemExit('--check-only runs all application workloads')
     # mlfpkg run changes to the manifest directory. The native benchmark reads
@@ -65,7 +64,7 @@ def applications(args):
         return status
     driver = args.driver_dir.resolve() / 'bin' / ('bench.exe' if os.name == 'nt' else 'bench')
     options = ['--check-only'] if args.check_only else [args.compile_limit, args.runtime_limit, *args.workload]
-    return launch([driver, candidate, baseline, args.output, str(args.samples), clang, *options])
+    return launch([driver, candidate, args.output, str(args.samples), clang, *options])
 
 
 def check_tools(args):
@@ -129,10 +128,9 @@ def main(argv):
     suites = bench.add_subparsers(dest='suite', required=True)
     suites.add_parser('compiler', help='compare fresh full compiler builds by GHC and GHC-hosted MLF')
     suites.add_parser('shapes', help='run the paired compiler sweep, or use shapes list or growth')
-    apps = suites.add_parser('apps', help='run the native candidate / baseline / C comparison')
+    apps = suites.add_parser('apps', help='run the native candidate / C comparison')
     apps.add_argument('--candidate', type=Path, default=ROOT / '.mlf-build/bin/emlf',
                       help='candidate compiler (default: .mlf-build/bin/emlf)')
-    apps.add_argument('--baseline', required=True, type=Path, help='comparison compiler')
     apps.add_argument('--output', type=Path, required=True, help='fresh native benchmark output directory')
     apps.add_argument('--driver-dir', type=Path, default=ROOT / '.mlf-build/native-bench-driver')
     apps.add_argument('--clang', default=os.environ.get('CLANG') or 'clang')

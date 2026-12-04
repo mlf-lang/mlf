@@ -11,7 +11,7 @@ const manifest = {workloads:workloads.map(name=>({name,default_input:100}))};
 const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mlf-bench-gate-')));
 process.on('exit', () => fs.rmSync(directory, {recursive:true, force:true}));
 const runtimes = {}, fingerprints = {};
-for (const language of ['mlf', 'baseline']) {
+for (const language of ['mlf']) {
  const folder = path.join(directory, language);
  fs.mkdirSync(folder);
  runtimes[language] = path.join(folder, 'mlf_runtime.c');
@@ -33,8 +33,8 @@ function compilation(language) {
 const fixture = {
  runtimes, fingerprints, status:'passed',implementation:'MLF',runs:7,limits:{compilation:3,runtime:2},workload_selection:workloads,
  benchmarks:workloads.map(benchmark=>({benchmark,input:100,stdin_sha256:digest,
-   languages:Object.fromEntries(['c','baseline','mlf'].map(language=>[language,{compilation:compilation(language),runtime:summary}])),
-   binary_samples:Array.from({length:7},()=>Object.fromEntries(['c','baseline','mlf'].map(language=>[language,{binary_sha256:digest,artifacts_sha256:{'program.ll':digest,'runtime.o':digest,'program.o':digest,...(language === 'mlf' ? {'runtime-supervisor.o':digest} : {})}}])))})),
+   languages:Object.fromEntries(['c','mlf'].map(language=>[language,{compilation:compilation(language),runtime:summary}])),
+   binary_samples:Array.from({length:7},()=>Object.fromEntries(['c','mlf'].map(language=>[language,{binary_sha256:digest,artifacts_sha256:{'program.ll':digest,'runtime.o':digest,'program.o':digest,...(language === 'mlf' ? {'runtime-supervisor.o':digest} : {})}}])))})),
  performance_checks:workloads.flatMap(benchmark=>['compilation','runtime'].map(dimension=>({benchmark,dimension,maximum_ratio:dimension==='compilation'?3:2,passed:true,mlf_over_c:1})))
 };
 const checks = [['benchmark-gate-controls/canonical-report', () => verify(fixture,manifest,runtimes)]];
@@ -55,14 +55,15 @@ reject('changed default input',r=>r.benchmarks[0].input=99);
 reject('historical 5x limit',r=>r.limits.compilation=5);
 reject('relaxed runtime',r=>r.limits.runtime=3);
 reject('three instead of seven samples',r=>r.runs=3);
-reject('baseline paired with candidate runtime',r=>r.runtimes.baseline=r.runtimes.mlf);
-reject('missing baseline runtime header fingerprint',r=>delete r.fingerprints[path.join(directory,'baseline','mlf_runtime.h')]);
+reject('unexpected extra runtime entry',r=>r.runtimes.extra=r.runtimes.mlf);
+reject('missing candidate runtime header fingerprint',r=>delete r.fingerprints[path.join(directory,'mlf','mlf_runtime.h')]);
 reject('changed candidate runtime fingerprint',r=>r.fingerprints[r.runtimes.mlf]=digest);
-reject('baseline measures candidate runtime',r=>r.benchmarks[0].languages.baseline.compilation.samples[0].stages[0].command[2]=r.runtimes.mlf);
+reject('wrong measured runtime source',r=>r.benchmarks[0].languages.mlf.compilation.samples[0].stages[0].command[2]=path.join(directory,'mlf','other.c'));
 reject('missing measured runtime compile',r=>r.benchmarks[0].languages.mlf.compilation.samples[0].stages.shift());
 reject('wrong split supervisor source',r=>r.benchmarks[0].languages.mlf.compilation.samples[0].stages[1].command[2]=r.runtimes.mlf);
 reject('missing split supervisor object',r=>delete r.benchmarks[0].binary_samples[0].mlf.artifacts_sha256['runtime-supervisor.o']);
-reject('missing baseline',r=>delete r.benchmarks[0].languages.baseline);
+reject('missing mlf language',r=>delete r.benchmarks[0].languages.mlf);
+reject('unexpected baseline language',r=>r.benchmarks[0].languages.baseline=structuredClone(r.benchmarks[0].languages.mlf));
 reject('missing timed sample',r=>r.benchmarks[0].languages.mlf.runtime.samples.pop());
 reject('missing binary identity',r=>r.benchmarks[0].binary_samples[0].mlf.binary_sha256='');
 reject('missing LLVM identity',r=>delete r.benchmarks[0].binary_samples[0].mlf.artifacts_sha256['program.ll']);

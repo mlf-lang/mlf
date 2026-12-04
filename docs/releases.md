@@ -182,8 +182,8 @@ performance gates are not claimed as Windows qualification. Each archive
 retains the exact source/tool hashes and platform evidence.
 
 The PR semantic smoke reuses the direct GHC producer. Release qualification
-builds a native seed from it. Historical benchmark comparisons still authenticate
-their own [.env pin](../.github/benchmark-baseline-macos.env).
+builds a native seed from it. The Complete Benchmark Game compares C directly
+against the authenticated current candidate compiler.
 
 The **Native release** manual entry delegates to the same three-platform
 workflow, so it cannot publish a macOS-only release. Historical macOS previews
