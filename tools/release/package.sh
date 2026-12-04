@@ -19,11 +19,20 @@ case "$(uname -s):$(uname -m)" in
 esac
 version=$(cat VERSION)
 commit=$(git rev-parse HEAD)
-parts='unit packages self-host parity backends port'
+# Support both 4-shard CI backends (9 artifacts) and legacy unsharded recovery (6 artifacts).
+artifact_root=$build
+if [ -d "$artifact_root/native-$platform-backends-shard-1" ]; then
+  backends_sharded=1
+  parts='unit packages self-host parity backends-shard-1 backends-shard-2 backends-shard-3 backends-shard-4 port'
+  expected_artifact_count=9
+else
+  backends_sharded=0
+  parts='unit packages self-host parity backends port'
+  expected_artifact_count=6
+fi
 # Keep artifact directories distinct until every actual tool pair has been
 # compared with the pair that passed native package-manager integration tests.
-artifact_root=$build
-test "$(find "$artifact_root" -mindepth 1 -maxdepth 1 | wc -l)" -eq 6
+test "$(find "$artifact_root" -mindepth 1 -maxdepth 1 | wc -l)" -eq "$expected_artifact_count"
 package_artifact="$artifact_root/native-$platform-packages"
 for part in $parts; do
   artifact="$artifact_root/native-$platform-$part"
@@ -61,7 +70,7 @@ jq -se --arg compiler "$compiler_hash" --arg manager "$manager_hash" --arg runne
   [$b."pending-publications"[] | select(.name == "compiler-tests" and .key == $m.campaign_runner.executable_key) | .files.program] == [$runner]
 ' "$package_artifact/candidate-manifest.json" "$producer" >/dev/null
 base="$build/compiler-tests/unit/verification.json"
-groups='unit packages self-host parity backends port'
+groups=$parts
 for group in $groups; do
   report="$build/compiler-tests/$group/verification.json"
   jq -e --arg group "$group" --arg hash "$compiler_hash" --arg manager "$manager_hash" --arg runner "$runner_hash" --arg build_runner "$build_runner_hash" \
@@ -84,7 +93,7 @@ for group in $groups; do
     done
   fi
   case "$group" in
-    backends|port)
+    backends|backends-shard-*|port)
       # Read the retained local report, never the producer workspace path.
       driver_report="$build/compiler-tests/$group/driver-build/build-report.json"
       driver_hash=$(sha256 "$driver_report" | awk '{print $1}')
@@ -143,7 +152,11 @@ cmp <(jq -r '.sources | keys[]' "$base" | LC_ALL=C sort) <(
 )
 jq -e --arg hash "$compiler_hash" '.fixed_point.reused_candidate_build == false and .fixed_point.next_compiler_sha256 == $hash' "$build/compiler-tests/self-host/verification.json" >/dev/null
 jq -e '.parity.cases == 7086 and .parity.source_compilations == 7075 and .parity.shared_source_cases == 11 and .parity.runtime_executions == 160' "$build/compiler-tests/parity/verification.json" >/dev/null
-jq -e '(.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 2 and .rows == 599)' "$build/compiler-tests/backends/verification.json" >/dev/null
+if [ "$backends_sharded" -eq 1 ]; then
+  tools/release/verify-backends-evidence.sh "$build/compiler-tests" tests/test-catalog.json
+else
+  jq -e '(.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 2 and .rows == 599)' "$build/compiler-tests/backends/verification.json" >/dev/null
+fi
 jq -e '.requested_profiles == ["compact-gc"] and (.matrices | keys) == ["compact-gc"] and all(.matrices[]; .backends == 1 and .backend_names == ["llvm"] and .rows == 25)' "$build/compiler-tests/port/verification.json" >/dev/null
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
@@ -167,9 +180,18 @@ for group in $groups; do
   mkdir -p "$bundle/evidence/$group"
   cp "$build/compiler-tests/$group/verification.json" "$bundle/evidence/$group/"
   case "$group" in
-    backends|port)
+    backends|backends-shard-*|port)
       mkdir -p "$bundle/evidence/$group/driver-build"
       cp "$build/compiler-tests/$group/driver-build/build-report.json" "$bundle/evidence/$group/driver-build/"
+      for extra in compact-gc.cases.jsonl compact-gc.families.jsonl; do
+        if [ -f "$build/compiler-tests/$group/$extra" ]; then
+          cp "$build/compiler-tests/$group/$extra" "$bundle/evidence/$group/"
+        fi
+      done
+      if [ -f "$build/compiler-tests/$group/matrix-compact-gc/rows.jsonl" ]; then
+        mkdir -p "$bundle/evidence/$group/matrix-compact-gc"
+        cp "$build/compiler-tests/$group/matrix-compact-gc/rows.jsonl" "$bundle/evidence/$group/matrix-compact-gc/"
+      fi
       ;;
   esac
   while IFS= read -r log; do cp "$log" "$bundle/evidence/$group/"; done < <(find "$build/compiler-tests/$group" -maxdepth 1 -name '*.log' -type f)
