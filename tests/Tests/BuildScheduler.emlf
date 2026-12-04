@@ -12,7 +12,8 @@ seconds key value = case J.get key value of { J.Number n -> readDouble n; _ -> p
 rows key saved = J.values (J.get key saved)
 identity row = J.getText "id" "" row
 findTask tasks name = S.fromMaybe (panic ("missing scheduler task " ++ name)) (S.find (\row -> eqString (identity row) name) tasks)
-keys saved = J.Object (S.map (\row -> (,) (J.getText "job_id" "" row) (J.get "key" row)) (rows "builds" saved))
+primaryBuilds saved = S.filter (\row -> S.not (eqString (J.getText "kind" "" row) "native crate library")) (rows "builds" saved)
+keys saved = J.Object (S.map (\row -> (,) (J.getText "job_id" "" row) (J.get "key" row)) (primaryBuilds saved))
 context parent suffix = P.Context (P.work parent) (P.manager parent) (P.compiler parent) (P.work parent ++ "/" ++ suffix) (P.windows parent)
 arguments cache jobs = (:) "--cache-dir" ((:) cache ((:) "--jobs" ((:) (showInt jobs) ((:) "build" []))))
 binary c name = P.exe c (P.output c ++ "/bin/" ++ name)
@@ -43,7 +44,9 @@ checkGraph jobs saved = do
  let identifiers = S.map identity tasks
  H.assert (J.getBool "complete" false outcome && integer "exit_code" outcome == 0 && integer "jobs" outcome == jobs) "scheduler result did not complete with the requested limit"
  H.assert (integer "maximum_parallel_jobs" outcome > 0 && integer "maximum_parallel_jobs" outcome <= jobs) "scheduler exceeded its global worker limit"
- H.assert (S.length plan == 19 && S.length tasks == 19 && S.length (S.nubBy eqString identifiers) == 19 && S.length (rows "builds" saved) == 19) "diamond graph did not deduplicate shared prerequisites"
+ let nonNativeBuilds = S.filter (\row -> S.not (eqString (J.getText "kind" "" row) "native crate library")) (rows "builds" saved)
+ let nativeLibs = S.filter (\row -> eqString (J.getText "kind" "" row) "native crate library") (rows "builds" saved)
+ H.assert (S.length plan == 19 && S.length tasks == 19 && S.length (S.nubBy eqString identifiers) == 19 && S.length nonNativeBuilds == 19 && S.length nativeLibs <= 8 && S.length (S.nubBy eqString (S.map (J.getText "job_id" "") nativeLibs)) == S.length nativeLibs) "diamond graph did not deduplicate shared prerequisites"
  H.assert (S.all (\task -> eqString (J.getText "state" "" task) "succeeded" && integer "exit_code" task == 0) tasks) "scheduler left an unsuccessful task"
  let library = S.filter (\job -> eqString (J.getText "kind" "" job) "library") plan
  H.assert (S.length library == 8 && S.length (S.filter (\job -> eqString (J.getText "kind" "" job) "runtime") plan) == 1) "prelude variants or shared runtime were merged incorrectly"

@@ -978,7 +978,7 @@
         "tampered object is rebuilt and checked",
         "outer cache validates and repairs the shared Prelude dependency closure",
         "compiler identity participates in cache keys",
-        "locked build rejects changed local sources",
+        "local-only packages do not write or fail on a remote lock",
         "undeclared ambient imports fail before compilation",
         "legacy source link setting uses crate metadata on both backends",
         "private target modules, program arguments, and stdin on both backends",
