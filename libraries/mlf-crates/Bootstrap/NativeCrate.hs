@@ -4,7 +4,7 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.NativeCrate
   (Contract, nativeABI, contractIdentity, contractCrate, contractImports, contractExports,
-   contractTags, Unfolding, unfoldingRequests, collectUnfoldings, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
+   contractTags, Unfolding, unfoldingRequests, tailUnfoldingRequests, collectUnfoldings, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -456,6 +456,20 @@ module Bootstrap.NativeCrate
       (\row -> let { fragment = snd row;
                      imports = IM.fromList (map (\p -> (,) (X.nameId (fst p)) (X.nameHint (fst p))) (Open.parameters fragment))
                    } in mapMaybe (\n -> IM.lookup (X.nameId n) imports) (Traversal.freeNames (Open.body fragment)))
+      (Open.packageFragments package)));
+    _ -> S.empty
+  };
+  tailUnfoldingRequests :: A.CrateObject -> Set String;
+  tailUnfoldingRequests object = case object of {
+    A.OpenCrateObject _ package -> S.fromList compareString (filter (compose not isLoweredBuiltinKey) (concatMap
+      (\row -> let { fragment = snd row;
+                     imports = IM.fromList (map (\p -> (,) (X.nameId (fst p)) (X.nameHint (fst p))) (Open.parameters fragment));
+                     requested = mapMaybe (\n -> IM.lookup (X.nameId n) imports) (snd (tailSites IM.empty IS.empty (Open.body fragment)));
+                     needsDicts = any (\k -> A.startsWith "select_" k || A.startsWith "super_" k) requested;
+                     dicts = if not needsDicts then [] else
+                       filter (A.startsWith "instance_") (mapMaybe (\n -> IM.lookup (X.nameId n) imports)
+                         (Traversal.freeNames (Open.body fragment)))
+                   } in append requested dicts)
       (Open.packageFragments package)));
     _ -> S.empty
   };

@@ -1004,19 +1004,41 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         if dead_panic in prog_ll:
             raise ValueError(f'b1-app emitMixed failed to eliminate dead branch {dead_panic!r}')
 
-    # Negative control: mutating a pinned provider .mlfco referenced by checked_unfoldings
-    # must fail hash verification and emit no LLVM or report.
+    # Positive + negative control on published plan/target:
+    # 1) Intact pinned provider .mlfco succeeds and writes the report.
+    # 2) Mutating a pinned provider .mlfco in checked_unfoldings must fail with
+    #    checked object SHA-256 mismatch for that provider and emit no LLVM or report.
+    # 3) Withholding the required IR builtin .mlfco must still fail closed.
     root_mlfci = Path(next(row['metadata'] for row in report['crates']
                            if row['crate'].endswith('/target-b1-probe')))
     prov_mlfco = Path(next(row['metadata'] for row in report['crates']
                            if row['crate'] == 'b1-provider/0.1.0/library')).with_suffix('.mlfco')
+    published_plan = folder / 'native-plan.json'
+    published_target = folder / 'native-target.json'
     req_path = folder / 'native-request.json'
     req_data = json.loads(req_path.read_text())
     if str(prov_mlfco) not in req_data.get('checked_unfoldings', {}):
         raise ValueError('b1-app native-request.json did not pin b1-provider.mlfco in checked_unfoldings')
+    if sha(published_plan) != req_data['sha256']:
+        raise ValueError('b1-app published native-plan.json digest differs from native-request.json')
+    base_req = {
+        **req_data,
+        'dependencies': str(published_plan),
+        'target': str(published_target),
+    }
+    intact_report = work / 'intact.report.json'
+    intact_req = work / 'intact.native-request.json'
+    intact_req.write_text(json.dumps({**base_req, 'report': str(intact_report)}) + '\n')
+    intact_res = runner.run('b1-pinned-intact', [
+        compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+        '--native-request', intact_req,
+    ])
+    if not intact_res.stdout or not intact_report.exists():
+        raise ValueError('b1-pinned-intact positive control failed to emit LLVM or report')
+
     tamper_report = work / 'tamper.report.json'
     tamper_req = work / 'tamper.native-request.json'
-    tamper_req.write_text(json.dumps({**req_data, 'report': str(tamper_report)}) + '\n')
+    tamper_req.write_text(json.dumps({**base_req, 'report': str(tamper_report)}) + '\n')
     original_bytes = prov_mlfco.read_bytes()
     try:
         prov_mlfco.write_bytes(original_bytes + b'X')
@@ -1026,7 +1048,100 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         ], status=1, expected=b'')
         if tamper_report.exists():
             raise ValueError('tampered .mlfco produced a report instead of failing')
-        if not res.stderr:
-            raise ValueError('tampered .mlfco failed without diagnostics')
+        if b'checked object SHA-256 mismatch' not in res.stderr or str(prov_mlfco).encode() not in res.stderr:
+            raise ValueError(f'tampered .mlfco did not report provider SHA mismatch: {res.stderr!r}')
     finally:
         prov_mlfco.write_bytes(original_bytes)
+
+    builtin_mlfcos = list((cdir / '.queries/builtin-prelude').glob('*/unit.mlfco'))
+    if len(builtin_mlfcos) != 1:
+        raise ValueError(f'expected unique builtin unit.mlfco in {cdir}, got {builtin_mlfcos}')
+    req_builtin = builtin_mlfcos[0]
+    req_builtin_backup = work / 'withheld-required-builtin.mlfco'
+    missing_builtin_report = work / 'missing-required-builtin.report.json'
+    missing_builtin_req = work / 'missing-required-builtin.native-request.json'
+    missing_builtin_req.write_text(json.dumps({**base_req, 'report': str(missing_builtin_report)}) + '\n')
+    req_builtin.rename(req_builtin_backup)
+    try:
+        runner.run('b1-required-builtin-absent', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', missing_builtin_req,
+        ], status=1, expected=b'')
+        if missing_builtin_report.exists():
+            raise ValueError('absent required builtin .mlfco produced a report')
+    finally:
+        req_builtin_backup.rename(req_builtin)
+
+    # Compatibility control (docs/compiler-entry-unification.md):
+    # A pinned program handoff where builtin is unused and not in checked_unfoldings
+    # must succeed and emit byte-identical LLVM when the unused builtin .mlfco is absent.
+    unused_work = work / 'unused-builtin'
+    unused_work.mkdir()
+    one_dir = unused_work / 'd5-one'
+    one_dir.mkdir()
+    one_manifest = one_dir / 'mlf-package.json'
+    one_manifest.write_text(json.dumps(dict(
+        format=1, name='d5-one', version='0.1.0', library={'modules': {'One': 'One.emlf'}},
+    )) + '\n')
+    (one_dir / 'One.emlf').write_text('module One (bump) where\nbump x = addInt x 1\n')
+    main_dir = unused_work / 'd5-main'
+    main_dir.mkdir()
+    main_manifest = main_dir / 'mlf-package.json'
+    main_manifest.write_text(json.dumps(dict(
+        format=1, name='d5-main', version='0.1.0',
+        executables={'d5-main': {'main': 'Main.emlf'}},
+        dependencies={'d5-one': {'path': '../d5-one'}},
+    )) + '\n')
+    (main_dir / 'Main.emlf').write_text('module Main where\nimport One (bump)\nmain = printInt (bump 41)\n')
+    u_bdir = unused_work / 'build'
+    u_cdir = unused_work / 'cache'
+    runner.run('b1-unused-builtin-build', [
+        manager, '--manifest', main_manifest, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', u_bdir, '--cache-dir', u_cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
+    runner.run('b1-unused-builtin-execute', [u_bdir / 'bin/d5-main'], expected=b'42\n')
+    u_rep = json.loads((u_bdir / 'build-report.json').read_text())
+    u_folder = Path(u_rep['codegen'][0]['query_report']).parent
+    u_iface = Path(next(row['metadata'] for row in u_rep['crates'] if row['crate'].endswith('/target-d5-main')))
+    u_builtin_candidates = list((u_cdir / '.queries/builtin-prelude').glob('*/unit.mlfco'))
+    if len(u_builtin_candidates) != 1:
+        raise ValueError(f'expected unique unused builtin unit.mlfco, got {u_builtin_candidates}')
+    u_builtin = u_builtin_candidates[0]
+    u_req_data = json.loads((u_folder / 'native-request.json').read_text())
+    if str(u_builtin) in u_req_data.get('checked_unfoldings', {}) or not u_req_data.get('checked_unfoldings'):
+        raise ValueError('unexpected checked_unfoldings in unused-builtin fixture')
+    u_base_req = {
+        **u_req_data,
+        'dependencies': str(u_folder / 'native-plan.json'),
+        'target': str(u_folder / 'native-target.json'),
+    }
+    present_rep = unused_work / 'present.report.json'
+    present_req = unused_work / 'present.request.json'
+    present_req.write_text(json.dumps({**u_base_req, 'report': str(present_rep)}) + '\n')
+    present_res = runner.run('b1-unused-builtin-present', [
+        compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
+        '--native-request', present_req,
+    ])
+    present_modes = {r['dependency']: r['mode'] for r in json.loads(present_rep.read_text())['dependency_modes']}
+    if present_modes.get('d5-one/0.1.0/library') != 'native' or not any(
+            k.startswith('mlf:builtin-') and v == 'unused' for k, v in present_modes.items()):
+        raise ValueError(f'unexpected modes for unused-builtin-present: {present_modes}')
+
+    absent_rep = unused_work / 'absent.report.json'
+    absent_req = unused_work / 'absent.request.json'
+    absent_req.write_text(json.dumps({**u_base_req, 'report': str(absent_rep)}) + '\n')
+    u_backup = unused_work / 'withheld-unused-builtin.mlfco'
+    u_builtin.rename(u_backup)
+    try:
+        absent_res = runner.run('b1-unused-builtin-absent', [
+            compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
+            '--native-request', absent_req,
+        ])
+    finally:
+        u_backup.rename(u_builtin)
+    if absent_res.stdout != present_res.stdout or not absent_rep.exists():
+        raise ValueError('absent unused builtin .mlfco diverged from present handoff LLVM')
+    absent_modes = {r['dependency']: r['mode'] for r in json.loads(absent_rep.read_text())['dependency_modes']}
+    if absent_modes != present_modes:
+        raise ValueError(f'unused-builtin modes diverged: {absent_modes} vs {present_modes}')
