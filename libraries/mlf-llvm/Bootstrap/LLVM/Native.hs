@@ -644,6 +644,11 @@ module Bootstrap.LLVM.Native where {
           value <- executeNumeric scope a;
           executeNumericReturn modes (M.insert O.compareName n value scope) b
         };
+      (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
+        do {
+          scalarValue scope first;
+          executeNumericReturn modes scope rest
+        };
       (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
         do {
           value <- scalarValue scope c;
@@ -983,6 +988,11 @@ module Bootstrap.LLVM.Native where {
           executeNumeric (M.insert O.compareName n value scope) b
         };
       (,) (XEPrimitive PIOReturn) ((:) a []) -> scalarValue scope a;
+      (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
+        do {
+          scalarValue scope first;
+          executeNumeric scope rest
+        };
       (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
         numericBranch scope c (executeNumeric scope a) (executeNumeric scope b);
       (,) (XEVar name) args ->
