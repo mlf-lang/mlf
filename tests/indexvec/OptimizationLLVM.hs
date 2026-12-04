@@ -487,6 +487,7 @@ multiApplyChecks = do
       call4 = lams [1,2,3,4,5] (apps (var 1) [var 2, var 3, var 4, var 5])
       call5 = lams [1..6] (apps (var 1) (map var [2..6]))
       call6 = lams [1..7] (apps (var 1) (map var [2..7]))
+      call7 = lams [1..8] (apps (var 1) (map var [2..8]))
       -- 5. Suspended multi-arg call in a constructor field stays lazy via @mlf_application.
       suspended2 = lams [1,2,3] (T.XEApp (T.XEConstructor "Box") (apps (var 1) [var 2, var 3]))
       -- 6. Deep nested lambda with unused parameters compiles its terminal body ONCE (no O(k^2) @mlf.multi.* blowup).
@@ -499,6 +500,7 @@ multiApplyChecks = do
   c4 <- ir call4
   c5 <- ir call5
   c6 <- ir call6
+  c7 <- ir call7
   susp <- irBox suspended2
   ds12 <- ir deepSparse12
   check "deep 12-arg anonymous lambda with unused params emits 0 @mlf.multi. bodies and no terminal body duplication" (0, True)
@@ -529,6 +531,11 @@ multiApplyChecks = do
      "define private ptr @mlf.env.pack.6(" `isInfixOf` c6 &&
      "call ptr @mlf_apply_env(" `isInfixOf` c6 &&
      not ("@mlf.apply.6" `isInfixOf` c6))
+  check "demanded 7-arg generic call packs callee+args via register-only @mlf.env.start.5 + @mlf.env.fill.3 without @mlf.env.pack.7" True
+    ("call ptr @mlf.env.start.5(i64 8," `isInfixOf` c7 &&
+     "call void @mlf.env.fill.3(" `isInfixOf` c7 &&
+     "call ptr @mlf_apply_env(ptr null," `isInfixOf` c7 &&
+     not ("@mlf.env.pack.7" `isInfixOf` c7))
   check "suspended multi-arg constructor field preserves lazy @mlf_application and omits @mlf_apply2" True
     ("call ptr @mlf_application(" `isInfixOf` susp && not ("call ptr @mlf_apply2(" `isInfixOf` susp))
 

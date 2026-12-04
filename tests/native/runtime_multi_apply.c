@@ -248,6 +248,21 @@ int main(int argc, char **argv) {
     assert(env6_res == mlf_integer("16"));
     assert(multi_hits == 1 && single_hits == 0);
 
+    /* Packed-function mlf_apply_env(NULL, env) stores callee in slot 0 and args in slots 1..n. */
+    single_hits = 0;
+    multi_hits = 0;
+    MlfEnv *packed7 = mlf_env_new(7);
+    mlf_env_set(packed7, 0, gc6);
+    mlf_env_set(packed7, 1, mlf_integer("4611686018427387904"));
+    mlf_env_set(packed7, 2, mlf_integer("-4611686018427387905"));
+    mlf_env_set(packed7, 3, mlf_integer("4611686018427387910"));
+    mlf_env_set(packed7, 4, mlf_integer("-4611686018427387906"));
+    mlf_env_set(packed7, 5, mlf_integer("4611686018427387920"));
+    mlf_env_set(packed7, 6, mlf_integer("-4611686018427387907"));
+    MlfValue *packed7_res = mlf_apply_env(NULL, packed7);
+    assert(packed7_res == mlf_integer("16"));
+    assert(multi_hits == 1 && single_hits == 0);
+
     /* 8. Fallback for PRIMITIVE (ADD_INT = 8) and CONSTRUCTOR (arity 3). */
     assert(mlf_apply2(mlf_primitive(8), mlf_integer("19"), mlf_integer("23")) == mlf_integer("42"));
     MlfValue *triple = mlf_apply3(mlf_constructor(17, 3),

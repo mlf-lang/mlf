@@ -3239,32 +3239,67 @@ module Bootstrap.LLVM.Codegen where {
                 XEVar _ -> thunk scope prefix;
                 _ -> evaluate scope prefix
               };
-              vals <- L.mapM (thunk scope) extra;
-              applyChunks fn vals
+              applyExprChunks scope fn extra
             }
           }
         }
     };
-  applyChunks :: String -> [] String -> Build String;
-  applyChunks fn vals = case vals of {
+  applyExprChunks :: Map XName CGBinding -> String -> [] XErased -> Build String;
+  applyExprChunks scope fn extra = case extra of {
     [] -> cgPure fn;
-    [a0] -> call "@mlf_apply1" (args2 (pointer fn) (pointer a0));
-    [a0, a1] -> call "@mlf_apply2" (args3 (pointer fn) (pointer a0) (pointer a1));
-    [a0, a1, a2] -> call "@mlf_apply3" (args4 (pointer fn) (pointer a0) (pointer a1) (pointer a2));
-    [a0, a1, a2, a3] -> call "@mlf_apply4"
-      [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3];
-    [a0, a1, a2, a3, a4] -> call "@mlf_apply5"
-      [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3, pointer a4];
+    [e0] -> do { a0 <- thunk scope e0; call "@mlf_apply1" (args2 (pointer fn) (pointer a0)) };
+    [e0, e1] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1] -> call "@mlf_apply2" (args3 (pointer fn) (pointer a0) (pointer a1)); _ -> failure "LLVM apply2 arity" }
+    };
+    [e0, e1, e2] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1, a2] -> call "@mlf_apply3" (args4 (pointer fn) (pointer a0) (pointer a1) (pointer a2)); _ -> failure "LLVM apply3 arity" }
+    };
+    [e0, e1, e2, e3] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1, a2, a3] -> call "@mlf_apply4" [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3]; _ -> failure "LLVM apply4 arity" }
+    };
+    [e0, e1, e2, e3, e4] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1, a2, a3, a4] -> call "@mlf_apply5" [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3, pointer a4]; _ -> failure "LLVM apply5 arity" }
+    };
     _ -> let {
-      chunk = L.take 64 vals;
-      rest = L.drop 64 vals;
-      count = L.length chunk;
-      packer = envPackHelper count
+      chunk = L.take 64 extra;
+      rest = L.drop 64 extra;
+      count = L.length chunk
     } in do {
-      modify (\state -> withWorkers (S.insert compareString packer (workers state)) state);
-      env <- call packer (L.map pointer chunk);
-      next <- call "@mlf_apply_env" (args2 (pointer fn) (pointer env));
-      applyChunks next rest
+      next <- if count == 6 then do {
+        vals <- L.mapM (thunk scope) chunk;
+        let { packer = envPackHelper 6 };
+        modify (\state -> withWorkers (S.insert compareString packer (workers state)) state);
+        env <- call packer (L.map pointer vals);
+        call "@mlf_apply_env" (args2 (pointer fn) (pointer env))
+      } else do {
+        let { first4 = L.take 4 chunk; tailExprs = L.drop 4 chunk; starter = envStartHelper };
+        firstVals <- L.mapM (thunk scope) first4;
+        modify (\state -> withWorkers (S.insert compareString starter (workers state)) state);
+        allocated <- call starter ((:) (number (count + 1)) ((:) (pointer fn) (L.map pointer firstVals)));
+        fillEnvExprChunk scope allocated 5 tailExprs;
+        call "@mlf_apply_env" (args2 "ptr null" (pointer allocated))
+      };
+      applyExprChunks scope next rest
+    }
+  };
+  fillEnvExprChunk :: Map XName CGBinding -> String -> Int -> [] XErased -> Build ();
+  fillEnvExprChunk scope env offset exprs = case exprs of {
+    [] -> cgPure ();
+    _ -> let {
+      group = L.take 4 exprs;
+      more = L.drop 4 exprs;
+      width = L.length group;
+      helper = envFillHelper width
+    } in do {
+      vals <- L.mapM (thunk scope) group;
+      let { args = (:) (pointer env) ((:) (number offset) (L.map pointer vals)) };
+      modify (\state -> withWorkers (S.insert compareString helper (workers state)) state);
+      emit ("  call void " ++ helper ++ "(" ++ L.intercalate ", " args ++ ")");
+      fillEnvExprChunk scope env (offset + width) more
     }
   };
   genericOperands scope expression =
@@ -3696,11 +3731,40 @@ module Bootstrap.LLVM.Codegen where {
   ];
   envPackHelper :: Int -> String;
   envPackHelper count = "@mlf.env.pack." ++ showInt count;
+  envStartHelper :: String;
+  envStartHelper = "@mlf.env.start.5";
+  envFillHelper :: Int -> String;
+  envFillHelper count = "@mlf.env.fill." ++ showInt count;
   envPackDefinitions :: (String -> Bool) -> [] String;
-  envPackDefinitions needs = L.concatMap (\count ->
-    if needs (envPackHelper count) then envPackDefinition count else []) (L.range 6 64);
-  -- Pack 6..64 arguments into a fresh heap MlfEnv and return immediately so
-  -- the helper's frame pops before the caller tail-calls @mlf_apply_env.
+  envPackDefinitions needs = L.concat [
+    if needs (envPackHelper 6) then envPackDefinition 6 else [],
+    if needs envStartHelper then envStartDefinition else [],
+    L.concatMap (\count ->
+      if needs (envFillHelper count) then envFillDefinition count else []) (L.range 1 4)
+  ];
+  -- Allocate a wider heap argument buffer holding [fn, arg0..arg_{n-1}] and
+  -- store fn plus the first 4 arguments in registers (6 total parameters) so
+  -- fn and those arguments die before subsequent expressions are materialized.
+  envStartDefinition :: [] String;
+  envStartDefinition = [
+    "define private ptr " ++ envStartHelper ++ "(i64 %count, ptr %fn, ptr %arg0, ptr %arg1, ptr %arg2, ptr %arg3) noinline {",
+    "entry:",
+    "  %env = call ptr @mlf_env_new(i64 %count)",
+    "  %slot0 = getelementptr i8, ptr %env, i64 8",
+    "  store ptr %fn, ptr %slot0, align 8, !tbaa !3",
+    "  %slot1 = getelementptr i8, ptr %env, i64 16",
+    "  store ptr %arg0, ptr %slot1, align 8, !tbaa !3",
+    "  %slot2 = getelementptr i8, ptr %env, i64 24",
+    "  store ptr %arg1, ptr %slot2, align 8, !tbaa !3",
+    "  %slot3 = getelementptr i8, ptr %env, i64 32",
+    "  store ptr %arg2, ptr %slot3, align 8, !tbaa !3",
+    "  %slot4 = getelementptr i8, ptr %env, i64 40",
+    "  store ptr %arg3, ptr %slot4, align 8, !tbaa !3",
+    "  ret ptr %env",
+    "}"
+  ];
+  -- Pack 6 arguments in registers into a fresh heap MlfEnv so the helper's
+  -- frame pops before the caller calls @mlf_apply_env.
   envPackDefinition :: Int -> [] String;
   envPackDefinition count = let {
     indices = L.range 0 (count - 1);
@@ -3716,5 +3780,24 @@ module Bootstrap.LLVM.Codegen where {
      "  %env = call ptr @mlf_env_new(i64 " ++ showInt count ++ ")"],
     L.concatMap store indices,
     ["  ret ptr %env", "}"]
+  ];
+  -- Populate wider heap argument buffers in <=4-arg register-only chunks
+  -- (<=6 total parameters) so callers never reserve outgoing stack slots that
+  -- stay live across a subsequent @mlf_apply_env recursion.
+  envFillDefinition :: Int -> [] String;
+  envFillDefinition count = let {
+    indices = L.range 0 (count - 1);
+    name prefix i = prefix ++ showInt i;
+    formals = L.intercalate ", " ((:) "ptr %env" ((:) "i64 %offset" (L.map (\i -> pointer (name "%arg" i)) indices)));
+    store i = let { slot = if i == 0 then "%base" else name "%slot" i; value = name "%arg" i } in
+      L.append (if i == 0 then [] else ["  " ++ slot ++ " = getelementptr ptr, ptr %base, i64 " ++ showInt i])
+        ["  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3"]
+  } in L.concat [
+    ["define private void " ++ envFillHelper count ++ "(" ++ formals ++ ") noinline {",
+     "entry:",
+     "  %index = add i64 %offset, 1",
+     "  %base = getelementptr ptr, ptr %env, i64 %index"],
+    L.concatMap store indices,
+    ["  ret void", "}"]
   ]
 }

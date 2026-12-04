@@ -1796,21 +1796,29 @@ MlfValue *mlf_apply5(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
  * register across enter/mlf_apply_n and promptly drops dead references. */
 MlfValue *mlf_apply_env(MlfValue *function, MlfEnv *args_env) {
     if (!args_env) fail("missing runtime arguments");
-    uint64_t count = args_env->count;
+    uint64_t total = args_env->count;
+    MlfValue **slots = args_env->slots;
+    uint64_t count = total;
+    if (!function) {
+        if (total < 2) fail("missing packed runtime function");
+        function = slots[0];
+        slots = slots + 1;
+        count = total - 1;
+    }
     MlfValue *result;
     MlfValue *current = mlf_force(function);
     if (!immediate(current) && current->tag == CLOSURE_MULTI) {
         const MlfMultiDesc *desc = current->as.closure_multi.desc;
         if (desc->arity == count) {
-            result = desc->enter(current->as.closure_multi.env, args_env->slots);
+            result = desc->enter(current->as.closure_multi.env, slots);
             args_env->count = 0;
-            memset(args_env->slots, 0, (size_t)count * sizeof(MlfValue *));
+            memset(args_env->slots, 0, (size_t)total * sizeof(MlfValue *));
             return mlf_force(result);
         }
     }
-    result = mlf_apply_n(current, count, args_env->slots);
+    result = mlf_apply_n(current, count, slots);
     args_env->count = 0;
-    memset(args_env->slots, 0, (size_t)count * sizeof(MlfValue *));
+    memset(args_env->slots, 0, (size_t)total * sizeof(MlfValue *));
     return result;
 }
 
