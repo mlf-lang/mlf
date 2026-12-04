@@ -11,7 +11,7 @@ const finite = n => assert(Number.isFinite(n) && n >= 0, 'missing/invalid measur
 const sha = h => assert(/^[0-9a-f]{64}$/.test(h), 'missing artifact digest');
 function verifyRuntimeInputs(report, runtimes) {
   assert.deepEqual(report.runtimes, runtimes, 'compiler/runtime pairing');
-  assert.notEqual(runtimes.baseline, runtimes.mlf, 'release baseline requires its bundled runtime');
+  assert.deepEqual(Object.keys(runtimes), ['mlf'], 'candidate runtime pairing');
   for (const runtime of Object.values(runtimes)) {
     assert.equal(fs.realpathSync(runtime), runtime);
     const directory = path.dirname(runtime);
@@ -41,13 +41,13 @@ export function verify(report, manifest, runtimes) {
   for (const row of report.benchmarks) {
     assert.equal(row.input, manifest.workloads.find(w => w.name === row.benchmark).default_input);
     sha(row.stdin_sha256);
-    sameNames(Object.keys(row.languages), ['baseline','c','mlf']);
+    sameNames(Object.keys(row.languages), ['c','mlf']);
     assert.equal(row.binary_samples.length, 7);
-    for (const binary of row.binary_samples) for (const language of ['c','baseline','mlf']) {
+    for (const binary of row.binary_samples) for (const language of ['c','mlf']) {
       sha(binary[language].binary_sha256);
       if (language !== 'c') for (const file of ['program.ll','runtime.o','program.o']) sha(binary[language].artifacts_sha256[file]);
     }
-    for (const language of ['c','baseline','mlf']) for (const dimension of ['compilation','runtime']) {
+    for (const language of ['c','mlf']) for (const dimension of ['compilation','runtime']) {
       const summary = row.languages[language][dimension];
       assert.equal(summary.samples.length, 7);
       const times = [];
@@ -100,14 +100,13 @@ export function verify(report, manifest, runtimes) {
   }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
-  const [reportFile, manifestFile, candidate, baseline, clang, ...configs] = process.argv.slice(2);
+  const [reportFile, manifestFile, candidate, clang, ...configs] = process.argv.slice(2);
   const report = JSON.parse(fs.readFileSync(reportFile));
   const runtimes = {
     mlf: fs.realpathSync('runtime/mlf_runtime.c'),
-    baseline: fs.realpathSync(path.resolve(path.dirname(baseline), '../runtime/mlf_runtime.c')),
   };
   verify(report, JSON.parse(fs.readFileSync(manifestFile)), runtimes);
-  for (const file of [candidate, baseline, clang]) assert.equal(report.fingerprints[fs.realpathSync(file)], hash(file));
+  for (const file of [candidate, clang]) assert.equal(report.fingerprints[fs.realpathSync(file)], hash(file));
   for (const [file, digest] of Object.entries(report.fingerprints)) assert.equal(hash(file), digest, `changed benchmark input: ${file}`);
   for (const directory of configs) {
     const file = path.join(directory, directory.endsWith('/backend') ? 'toolchain.json' : 'build.json');
