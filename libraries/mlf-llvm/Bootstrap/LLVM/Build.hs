@@ -390,6 +390,8 @@ module Bootstrap.LLVM.Build where {
       modify (withBlock name)
     };
   loopLabel name = do { markInstruction Policy.markLoop; label name };
+  markTailCall :: Build ();
+  markTailCall = markInstruction Policy.markTail;
   mustTailPointer target arguments = do {
     markInstruction Policy.markTail;
     result ("musttail call ptr " ++ target ++ "(" ++ L.intercalate ", " arguments ++ ")")

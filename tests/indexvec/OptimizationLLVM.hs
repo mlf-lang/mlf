@@ -460,8 +460,87 @@ snocClosureChainChecks = do
   check "low-capture 2-arg lambda omits closure chain helper" False
     ("define private ptr @mlf.closure.chain(" `isInfixOf` lc2)
 
+multiApplyChecks :: IO ()
+multiApplyChecks = do
+  let add a b = prim T.PAddInt [a,b]
+      sumVars (x:xs) = foldl add (var x) (map var xs)
+      sumVars [] = T.XEInt 0
+      lams ids body = foldr (T.XEAbs . name) body ids
+      apps f xs = foldl T.XEApp f xs
+      ir term = case Codegen.generatePreparedProgram True S.empty M.empty M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      irBox term = case Codegen.generatePreparedProgram True S.empty (M.fromList H.v_compareString [("Box",(17,1))]) M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      -- 1. Escaping 4-arg worker emits CLOSURE_MULTI with { i64, ptr } descriptor.
+      worker4 = lams [1,2]
+        (T.XELet (name 20) (lams [30,31,32,33] (sumVars [1,2,30,31,32,33])) (var 20))
+      -- 2. Single-arg lambda stays on 24 B @mlf_closure.
+      singleLam = lams [1] (add (var 1) (T.XEInt 1))
+      -- 3. Lambda interrupted by XELet does not fuse across the let boundary.
+      letSplitLam = T.XEAbs (name 1)
+        (T.XELet (name 2) (add (var 1) (T.XEInt 1)) (T.XEAbs (name 3) (add (var 2) (var 3))))
+      -- 4. Demanded 2/3/4/5/6-arg generic calls use mlf_apply2..5 and mlf_apply_env (no @mlf.apply.* stack helper).
+      call2 = lams [1,2,3] (apps (var 1) [var 2, var 3])
+      call3 = lams [1,2,3,4] (apps (var 1) [var 2, var 3, var 4])
+      call4 = lams [1,2,3,4,5] (apps (var 1) [var 2, var 3, var 4, var 5])
+      call5 = lams [1..6] (apps (var 1) (map var [2..6]))
+      call6 = lams [1..7] (apps (var 1) (map var [2..7]))
+      call7 = lams [1..8] (apps (var 1) (map var [2..8]))
+      -- 5. Suspended multi-arg call in a constructor field stays lazy via @mlf_application.
+      suspended2 = lams [1,2,3] (T.XEApp (T.XEConstructor "Box") (apps (var 1) [var 2, var 3]))
+      -- 6. Deep nested lambda with unused parameters compiles its terminal body ONCE (no O(k^2) @mlf.multi.* blowup).
+      deepSparse12 = lams [1..12] (add (add (var 1) (var 6)) (add (var 12) (T.XEInt 987654321)))
+  w4 <- ir worker4
+  s1 <- ir singleLam
+  ls <- ir letSplitLam
+  c2 <- ir call2
+  c3 <- ir call3
+  c4 <- ir call4
+  c5 <- ir call5
+  c6 <- ir call6
+  c7 <- ir call7
+  susp <- irBox suspended2
+  ds12 <- ir deepSparse12
+  check "deep 12-arg anonymous lambda with unused params emits 0 @mlf.multi. bodies and no terminal body duplication" (0, True)
+    (length (filter ("define private ptr @mlf.multi." `isInfixOf`) (lines ds12)),
+     let markerLines = length (filter ("1975308643" `isInfixOf`) (lines ds12))
+     in markerLines >= 1 && markerLines <= 3)
+  check "4-arg escaping worker emits @mlf_closure_multi and { i64, ptr } descriptor with optimizable noinline trampoline" True
+    ("call ptr @mlf_closure_multi(" `isInfixOf` w4 &&
+     "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&
+     ") noinline {" `isInfixOf` w4 &&
+     not (") noinline optnone {" `isInfixOf` (unlines (filter ("define private ptr @mlf.multi." `isInfixOf`) (lines w4)))))
+  check "1-arg lambda stays on 24 B @mlf_closure without @mlf_closure_multi" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` s1)
+  check "lambda split by XELet does not fuse into @mlf_closure_multi" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` ls)
+  check "demanded 2-arg generic call emits @mlf_apply2 without @mlf_application" True
+    ("call ptr @mlf_apply2(" `isInfixOf` c2 && not ("call ptr @mlf_application(" `isInfixOf` c2))
+  check "demanded 3-arg generic call emits @mlf_apply3 without @mlf_application" True
+    ("call ptr @mlf_apply3(" `isInfixOf` c3 && not ("call ptr @mlf_application(" `isInfixOf` c3))
+  check "demanded 4-arg generic call emits @mlf_apply4 without @mlf_application" True
+    ("call ptr @mlf_apply4(" `isInfixOf` c4 && not ("call ptr @mlf_application(" `isInfixOf` c4))
+  check "demanded 5-arg generic call emits @mlf_apply5 without @mlf_application or @mlf.apply.5" True
+    ("call ptr @mlf_apply5(" `isInfixOf` c5 &&
+     not ("call ptr @mlf_application(" `isInfixOf` c5) &&
+     not ("@mlf.apply.5" `isInfixOf` c5))
+  check "demanded 6-arg generic call emits @mlf.env.pack.6 + @mlf_apply_env without @mlf.apply.6 stack helper" True
+    ("call ptr @mlf.env.pack.6(" `isInfixOf` c6 &&
+     "define private ptr @mlf.env.pack.6(" `isInfixOf` c6 &&
+     "call ptr @mlf_apply_env(" `isInfixOf` c6 &&
+     not ("@mlf.apply.6" `isInfixOf` c6))
+  check "demanded 7-arg generic call packs callee+args via register-only @mlf.env.start.5 + @mlf.env.fill.3 without @mlf.env.pack.7" True
+    ("call ptr @mlf.env.start.5(i64 8," `isInfixOf` c7 &&
+     "call void @mlf.env.fill.3(" `isInfixOf` c7 &&
+     "call ptr @mlf_apply_env(ptr null," `isInfixOf` c7 &&
+     not ("@mlf.env.pack.7" `isInfixOf` c7))
+  check "suspended multi-arg constructor field preserves lazy @mlf_application and omits @mlf_apply2" True
+    ("call ptr @mlf_application(" `isInfixOf` susp && not ("call ptr @mlf_apply2(" `isInfixOf` susp))
+
 run :: IO ()
-run = snocClosureChainChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = multiApplyChecks >> snocClosureChainChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

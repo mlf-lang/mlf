@@ -115,7 +115,7 @@ module Bootstrap.LLVM.Codegen where {
         copyDeclaration = if needs captureCopySymbol
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
+          thunkCaptureDefinitions needs, closureChainDefinition needs, envPackDefinitions needs, forceDefinition]
       } in
         Right
           ((,) entry
@@ -141,7 +141,12 @@ module Bootstrap.LLVM.Codegen where {
               do {
                 code <- wrapper name f;
                 env <- environment scope (A.captures f);
-                value <- call "@mlf_closure" (args2 (pointer code) (pointer env));
+                enabled <- gets closureChainsEnabled;
+                let { arity = L.length (A.parameters f) };
+                value <- if enabled && arity >= 2 && arity <= 64 then do {
+                  desc <- workerMultiDesc name f;
+                  call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
+                } else call "@mlf_closure" (args2 (pointer code) (pointer env));
                 cgPure (CGBinding value True)
               }
           }
@@ -509,6 +514,59 @@ module Bootstrap.LLVM.Codegen where {
     "  %partial = tail call ptr @mlf_closure(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
+  loadMultiArguments :: Map XName CGBinding -> [] XName -> Build (Map XName CGBinding);
+  loadMultiArguments saved params =
+    L.foldM (\scope ((,) index name) -> do {
+      slot <- if index == 0 then cgPure "%args"
+        else result ("getelementptr ptr, ptr %args, i64 " ++ showInt index);
+      value <- result ("load ptr, ptr " ++ slot ++ ", align 8");
+      cgPure (M.insert O.compareName name (CGBinding value False) scope)
+    }) saved (L.zip (L.range 0 (L.length params - 1)) params);
+  multiDescriptorNamed :: String -> Int -> String -> Build String;
+  multiDescriptorNamed name arity enter = do {
+    let {
+      constant =
+        name ++ " = private unnamed_addr constant { i64, ptr } { i64 " ++ showInt arity ++
+        ", ptr " ++ enter ++ " }, align 8"
+    };
+    modify (\state -> withConstants ((:) constant (constants state)) state);
+    cgPure name
+  };
+  multiDescriptor :: Int -> String -> Build String;
+  multiDescriptor arity enter = do {
+    name <- fresh "@mlf.multi.desc.";
+    multiDescriptorNamed name arity enter
+  };
+  buildMultiWrapperDesc :: XName -> A.WorkerFunction -> [] XName -> [] XName -> Build String;
+  buildMultiWrapperDesc name f captured params = do {
+    enter <- fresh "@mlf.multi.";
+    definition enter (args2 "ptr %env" "ptr %args") (do {
+      saved <- readEnvironment captured;
+      scope <- loadMultiArguments saved params;
+      invoke scope name f (L.map XEVar (A.parameters f))
+    });
+    multiDescriptor (L.length params) enter
+  };
+  workerMultiDesc :: XName -> A.WorkerFunction -> Build String;
+  workerMultiDesc name f = do {
+    state <- get;
+    let { key = ["multi-worker", showInt (O.nameId name)] };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        descName <- fresh "@mlf.multi.desc.";
+        modify (\current -> withCallbacks
+          (M.insert (L.compareList compareString) key descName (callbacks current)) current);
+        enter <- fresh "@mlf.multi.";
+        definition enter (args2 "ptr %env" "ptr %args") (do {
+          saved <- readEnvironment (A.captures f);
+          scope <- loadMultiArguments saved (A.parameters f);
+          invoke scope name f (L.map XEVar (A.parameters f))
+        });
+        multiDescriptorNamed descName (L.length (A.parameters f)) enter
+      }
+    }
+  };
   clearSlotsIntrinsic :: String;
   clearSlotsIntrinsic = "@llvm.memset.p0.i64";
   clearPrivateSlots :: Int -> Build ();
@@ -1103,6 +1161,11 @@ module Bootstrap.LLVM.Codegen where {
   };
   finishOrdinaryValue :: Map XName CGBinding -> XErased -> Build ();
   finishOrdinaryValue scope expression = do {
+    enabled <- gets closureChainsEnabled;
+    case (,) enabled expression of {
+      (,) True (XEApp _ _) -> markTailCall;
+      _ -> cgPure ()
+    };
     value <- evaluateBody scope expression;
     emit ("  ret ptr " ++ value)
   };
@@ -1250,9 +1313,14 @@ module Bootstrap.LLVM.Codegen where {
              then invoke scope name f (L.map XEVar (A.parameters f))
              else do {
                     next <- fresh "@mlf.curry.";
-                    buildWrapper name f next (L.snoc captured arg) rest;
-                    env <- environment scope (L.snoc captured arg);
-                    call "@mlf_closure" (args2 (pointer next) (pointer env))
+                    let { nextCaptured = L.snoc captured arg };
+                    buildWrapper name f next nextCaptured rest;
+                    env <- environment scope nextCaptured;
+                    let { nextArity = L.length rest };
+                    if enabled && nextArity >= 2 && nextArity <= 64 then do {
+                      desc <- buildMultiWrapperDesc name f nextCaptured rest;
+                      call "@mlf_closure_multi" (args3 (pointer next) (pointer env) (pointer desc))
+                    } else call "@mlf_closure" (args2 (pointer next) (pointer env))
                   }
            })
       }
@@ -3132,10 +3200,106 @@ module Bootstrap.LLVM.Codegen where {
       ((:) (number (P.primitiveCode p)) (L.map pointer values));
   genericApplication :: Map XName CGBinding -> XErased -> Build String;
   genericApplication scope expression = do {
+    enabled <- gets closureChainsEnabled;
+    if enabled then multiGenericApplication scope expression
+    else ordinaryGenericApplication scope expression
+  };
+  ordinaryGenericApplication :: Map XName CGBinding -> XErased -> Build String;
+  ordinaryGenericApplication scope expression = do {
     planned <- cellOperands scope expression;
     case planned of {
       Just cell -> call "@mlf_force" (args1 (pointer cell));
       Nothing -> genericOperands scope expression
+    }
+  };
+  multiGenericApplication :: Map XName CGBinding -> XErased -> Build String;
+  multiGenericApplication scope expression =
+    case O.applications expression of {
+      (,) head args ->
+        if L.null args then ordinaryGenericApplication scope expression
+        else do {
+          fs <- gets functions;
+          let {
+            splitArity arity =
+              if arity > 0 && L.length args > arity
+              then (,) (L.foldl XEApp head (L.take arity args)) (L.drop arity args)
+              else (,) head args;
+            plan = case head of {
+              XEVar n -> case M.lookup O.compareName n fs of {
+                Just f -> splitArity (L.length (A.parameters f));
+                Nothing -> (,) head args
+              };
+              XEPrimitive p -> splitArity (P.primitiveArity p);
+              _ -> (,) head args
+            }
+          };
+          case plan of {
+            (,) prefix extra -> do {
+              fn <- case prefix of {
+                XEVar _ -> thunk scope prefix;
+                _ -> evaluate scope prefix
+              };
+              applyExprChunks scope fn extra
+            }
+          }
+        }
+    };
+  applyExprChunks :: Map XName CGBinding -> String -> [] XErased -> Build String;
+  applyExprChunks scope fn extra = case extra of {
+    [] -> cgPure fn;
+    [e0] -> do { a0 <- thunk scope e0; call "@mlf_apply1" (args2 (pointer fn) (pointer a0)) };
+    [e0, e1] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1] -> call "@mlf_apply2" (args3 (pointer fn) (pointer a0) (pointer a1)); _ -> failure "LLVM apply2 arity" }
+    };
+    [e0, e1, e2] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1, a2] -> call "@mlf_apply3" (args4 (pointer fn) (pointer a0) (pointer a1) (pointer a2)); _ -> failure "LLVM apply3 arity" }
+    };
+    [e0, e1, e2, e3] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1, a2, a3] -> call "@mlf_apply4" [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3]; _ -> failure "LLVM apply4 arity" }
+    };
+    [e0, e1, e2, e3, e4] -> do {
+      vals <- L.mapM (thunk scope) extra;
+      case vals of { [a0, a1, a2, a3, a4] -> call "@mlf_apply5" [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3, pointer a4]; _ -> failure "LLVM apply5 arity" }
+    };
+    _ -> let {
+      chunk = L.take 64 extra;
+      rest = L.drop 64 extra;
+      count = L.length chunk
+    } in do {
+      next <- if count == 6 then do {
+        vals <- L.mapM (thunk scope) chunk;
+        let { packer = envPackHelper 6 };
+        modify (\state -> withWorkers (S.insert compareString packer (workers state)) state);
+        env <- call packer (L.map pointer vals);
+        call "@mlf_apply_env" (args2 (pointer fn) (pointer env))
+      } else do {
+        let { first4 = L.take 4 chunk; tailExprs = L.drop 4 chunk; starter = envStartHelper };
+        firstVals <- L.mapM (thunk scope) first4;
+        modify (\state -> withWorkers (S.insert compareString starter (workers state)) state);
+        allocated <- call starter ((:) (number (count + 1)) ((:) (pointer fn) (L.map pointer firstVals)));
+        fillEnvExprChunk scope allocated 5 tailExprs;
+        call "@mlf_apply_env" (args2 "ptr null" (pointer allocated))
+      };
+      applyExprChunks scope next rest
+    }
+  };
+  fillEnvExprChunk :: Map XName CGBinding -> String -> Int -> [] XErased -> Build ();
+  fillEnvExprChunk scope env offset exprs = case exprs of {
+    [] -> cgPure ();
+    _ -> let {
+      group = L.take 4 exprs;
+      more = L.drop 4 exprs;
+      width = L.length group;
+      helper = envFillHelper width
+    } in do {
+      vals <- L.mapM (thunk scope) group;
+      let { args = (:) (pointer env) ((:) (number offset) (L.map pointer vals)) };
+      modify (\state -> withWorkers (S.insert compareString helper (workers state)) state);
+      emit ("  call void " ++ helper ++ "(" ++ L.intercalate ", " args ++ ")");
+      fillEnvExprChunk scope env (offset + width) more
     }
   };
   genericOperands scope expression =
@@ -3275,7 +3439,15 @@ module Bootstrap.LLVM.Codegen where {
       "declare ptr @mlf_string_utf8_length(ptr)",
       "declare ptr @mlf_string_length(ptr)", "declare ptr @mlf_string_code_at(ptr, ptr)",
       "declare ptr @mlf_concat_string_list(ptr)",
-      "declare ptr @mlf_pack_string_fields(ptr)"]
+      "declare ptr @mlf_pack_string_fields(ptr)",
+      "declare ptr @mlf_closure_multi(ptr, ptr, ptr)",
+      "declare ptr @mlf_apply1(ptr, ptr)",
+      "declare ptr @mlf_apply2(ptr, ptr, ptr)",
+      "declare ptr @mlf_apply3(ptr, ptr, ptr, ptr)",
+      "declare ptr @mlf_apply4(ptr, ptr, ptr, ptr, ptr)",
+      "declare ptr @mlf_apply5(ptr, ptr, ptr, ptr, ptr, ptr)",
+      "declare ptr @mlf_apply_env(ptr, ptr)",
+      "declare ptr @mlf_apply_n(ptr, i64, ptr)"]
       runtimeBaseDeclarations;
   runtimeBaseDeclarations :: [] String;
   runtimeBaseDeclarations =
@@ -3556,5 +3728,76 @@ module Bootstrap.LLVM.Codegen where {
      "  %env = load ptr, ptr %env.slot, align 8, !tbaa !3"],
     L.concatMap store indices,
     ["  ret ptr %thunk", "}"]
+  ];
+  envPackHelper :: Int -> String;
+  envPackHelper count = "@mlf.env.pack." ++ showInt count;
+  envStartHelper :: String;
+  envStartHelper = "@mlf.env.start.5";
+  envFillHelper :: Int -> String;
+  envFillHelper count = "@mlf.env.fill." ++ showInt count;
+  envPackDefinitions :: (String -> Bool) -> [] String;
+  envPackDefinitions needs = L.concat [
+    if needs (envPackHelper 6) then envPackDefinition 6 else [],
+    if needs envStartHelper then envStartDefinition else [],
+    L.concatMap (\count ->
+      if needs (envFillHelper count) then envFillDefinition count else []) (L.range 1 4)
+  ];
+  -- Allocate a wider heap argument buffer holding [fn, arg0..arg_{n-1}] and
+  -- store fn plus the first 4 arguments in registers (6 total parameters) so
+  -- fn and those arguments die before subsequent expressions are materialized.
+  envStartDefinition :: [] String;
+  envStartDefinition = [
+    "define private ptr " ++ envStartHelper ++ "(i64 %count, ptr %fn, ptr %arg0, ptr %arg1, ptr %arg2, ptr %arg3) noinline {",
+    "entry:",
+    "  %env = call ptr @mlf_env_new(i64 %count)",
+    "  %slot0 = getelementptr i8, ptr %env, i64 8",
+    "  store ptr %fn, ptr %slot0, align 8, !tbaa !3",
+    "  %slot1 = getelementptr i8, ptr %env, i64 16",
+    "  store ptr %arg0, ptr %slot1, align 8, !tbaa !3",
+    "  %slot2 = getelementptr i8, ptr %env, i64 24",
+    "  store ptr %arg1, ptr %slot2, align 8, !tbaa !3",
+    "  %slot3 = getelementptr i8, ptr %env, i64 32",
+    "  store ptr %arg2, ptr %slot3, align 8, !tbaa !3",
+    "  %slot4 = getelementptr i8, ptr %env, i64 40",
+    "  store ptr %arg3, ptr %slot4, align 8, !tbaa !3",
+    "  ret ptr %env",
+    "}"
+  ];
+  -- Pack 6 arguments in registers into a fresh heap MlfEnv so the helper's
+  -- frame pops before the caller calls @mlf_apply_env.
+  envPackDefinition :: Int -> [] String;
+  envPackDefinition count = let {
+    indices = L.range 0 (count - 1);
+    name prefix i = prefix ++ showInt i;
+    formals = L.intercalate ", " (L.map (\i -> pointer (name "%arg" i)) indices);
+    store i = let { slot = name "%slot" i; value = name "%arg" i } in [
+      "  " ++ slot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt ((i + 1) * 8),
+      "  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3"
+    ]
+  } in L.concat [
+    ["define private ptr " ++ envPackHelper count ++ "(" ++ formals ++ ") noinline {",
+     "entry:",
+     "  %env = call ptr @mlf_env_new(i64 " ++ showInt count ++ ")"],
+    L.concatMap store indices,
+    ["  ret ptr %env", "}"]
+  ];
+  -- Populate wider heap argument buffers in <=4-arg register-only chunks
+  -- (<=6 total parameters) so callers never reserve outgoing stack slots that
+  -- stay live across a subsequent @mlf_apply_env recursion.
+  envFillDefinition :: Int -> [] String;
+  envFillDefinition count = let {
+    indices = L.range 0 (count - 1);
+    name prefix i = prefix ++ showInt i;
+    formals = L.intercalate ", " ((:) "ptr %env" ((:) "i64 %offset" (L.map (\i -> pointer (name "%arg" i)) indices)));
+    store i = let { slot = if i == 0 then "%base" else name "%slot" i; value = name "%arg" i } in
+      L.append (if i == 0 then [] else ["  " ++ slot ++ " = getelementptr ptr, ptr %base, i64 " ++ showInt i])
+        ["  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3"]
+  } in L.concat [
+    ["define private void " ++ envFillHelper count ++ "(" ++ formals ++ ") noinline {",
+     "entry:",
+     "  %index = add i64 %offset, 1",
+     "  %base = getelementptr ptr, ptr %env, i64 %index"],
+    L.concatMap store indices,
+    ["  ret void", "}"]
   ]
 }
