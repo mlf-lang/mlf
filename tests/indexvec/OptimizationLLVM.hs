@@ -599,6 +599,42 @@ ioKernelPSeqChecks = do
         ]
         (T.XEApp (T.XEApp (T.XEApp (var 18) (var 20)) (var 21)) (var 22))
       nestedGuardNonStrictFs = A.analyze nestedGuardNonStrict
+      -- 9. Auditor IOTransit: transitive caller without PSeq calling a PSeq kernel behind a non-strict construction-time guard -> work admitted, wrap MUST be rejected!
+      transitiveGuard = T.XELetRec
+        [ ( name 19
+          , T.XEAbs (name 1) (T.XEAbs (name 2)
+              (prim T.PIOBind
+                [ prim T.PPutBytes [var 1, T.XEInt 0, T.XEInt 1]
+                , T.XEAbs (name 4)
+                    (prim T.PSeq
+                      [ prim T.PXorInt [var 2, T.XEInt 1]
+                      , prim T.PIfThenElse
+                          [ prim T.PEqInt [var 2, T.XEInt 0]
+                          , prim T.PIOReturn [T.XEInt 7]
+                          , T.XEApp (T.XEApp (var 19) (var 1)) (prim T.PSubInt [var 2, T.XEInt 1])
+                          ]
+                      ])
+                ]))
+          )
+        , ( name 25
+          , T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3)
+              (prim T.PIfThenElse
+                [ prim T.PLtInt [var 2, T.XEInt 0]
+                , prim T.PIOReturn [T.XEInt 91]
+                , prim T.PIfThenElse
+                    [ prim T.PEqInt [var 3, T.XEInt 0]
+                    , T.XEApp (T.XEApp (var 19) (var 1)) (var 2)
+                    , prim T.PIfThenElse
+                        [ prim T.PEqInt [var 2, T.XEInt 0]
+                        , prim T.PIOReturn [T.XEInt 9]
+                        , T.XEApp (T.XEApp (T.XEApp (var 25) (var 1)) (prim T.PSubInt [var 2, T.XEInt 1])) (var 3)
+                        ]
+                    ]
+                ])))
+          )
+        ]
+        (T.XEApp (T.XEApp (T.XEApp (var 25) (var 20)) (var 21)) (var 22))
+      transitiveGuardFs = A.analyze transitiveGuard
   check "IO loop with seq inside ioBind continuation is admitted to K.kernels" True
     (S.member O.compareName (name 10) (K.kernels sumFs))
   check "outer seq before ioBind is rejected from K.kernels to preserve construction-time evaluation" False
@@ -617,6 +653,10 @@ ioKernelPSeqChecks = do
     (S.member O.compareName (name 17) (K.kernels seqLetInnerFs))
   check "nested construction-time guard on non-strict parameter before ioBind is rejected from K.kernels" False
     (S.member O.compareName (name 18) (K.kernels nestedGuardNonStrictFs))
+  check "PSeq kernel leaf with immediate ioBind is admitted to K.kernels" True
+    (S.member O.compareName (name 19) (K.kernels transitiveGuardFs))
+  check "transitive caller without PSeq guarding a PSeq kernel with non-strict branch is rejected from K.kernels" False
+    (S.member O.compareName (name 25) (K.kernels transitiveGuardFs))
   sumIr <- ir sumLoop
   check "IO loop with seq emits @mlf.numeric worker with musttail" True
     ("define private ptr @mlf.numeric.10" `isInfixOf` sumIr && "musttail call ptr @mlf.numeric.10" `isInfixOf` sumIr)
