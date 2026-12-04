@@ -66,16 +66,23 @@ module MLF.CrateNativeCommand
         (J.set "exports" (bindings (NativeCrate.contractExports contract)) header)));
   -- A package build already pins these exact implementation bytes in its
   -- native cache key. Old requests keep their header-only behavior.
-  loadUnfoldings proof rows root = let {
+  loadUnfoldings proof retained rows root = let {
     wanted = NativeCrate.unfoldingRequests root;
     headers = L.map L.snd rows;
     owner = Artifact.crateId (Artifact.objectInterface root);
-    load known ((,) metadata iface) = let { path = Artifact.objectPath metadata } in
-      if L.not (J.has path proof) || eqString owner (Artifact.crateId iface) || L.not (L.any
-        (\row -> Set.member compareString (L.fst row) wanted) (Artifact.crateBindings iface))
+    load known row@((,) metadata iface) = let {
+      path = Artifact.objectPath metadata;
+      isBuiltin = eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity;
+      pinned = J.has path proof
+    } in
+      if eqString owner (Artifact.crateId iface) || Set.null wanted ||
+        (L.not isBuiltin && (L.not pinned ||
+          L.not (L.any (\b -> Set.member compareString (L.fst b) wanted) (Artifact.crateBindings iface))))
       then ioReturn known else do {
-        digest <- requireResult (NativeArtifact.pinText path proof);
-        object <- ioBind (Artifact.readPinnedObjectWithInterfaces headers path digest iface) requireResult;
+        object <- if pinned then do {
+          digest <- requireResult (NativeArtifact.pinText path proof);
+          ioBind (Artifact.readPinnedObjectWithInterfaces headers path digest iface) requireResult
+        } else ioBind (Artifact.readClosureObject Nothing retained headers row) requireResult;
         let { next = NativeCrate.collectUnfoldings wanted object known };
         seq (SourceMap.size next) (ioReturn next)
       }
@@ -88,7 +95,7 @@ module MLF.CrateNativeCommand
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
     (,) rows root <- ioBind (CrateCodegen.loadNativeFile file) requireResult;
     let { owner = Artifact.crateId (Artifact.objectInterface root) };
-    templates <- loadUnfoldings proof rows root;
+    templates <- loadUnfoldings proof SourceMap.empty rows root;
     result <- requireResult (NativeCrate.emitLibraryWithUnfoldings templates identity (L.map L.snd rows) root);
     case result of {
       Left reason -> do {
@@ -149,7 +156,7 @@ module MLF.CrateNativeCommand
             }
           }
     };
-    templates <- loadUnfoldings proof rows initial;
+    templates <- loadUnfoldings proof retained rows initial;
     result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult;
     saveProgram report result
   };
