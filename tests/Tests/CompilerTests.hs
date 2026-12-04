@@ -1219,6 +1219,37 @@ module Tests.CompilerTests where {
         ((:) ((,) "GC_INITIAL_HEAP_SIZE" previousHeap)
            ((:) ((,) "GC_FREE_SPACE_DIVISOR" previousDivisor) []))
     };
+  backendShardFamilies :: String -> [] String;
+  backendShardFamilies shard =
+    if eqString shard "1"
+    then O.words
+           "backends/prelude-import-equivalence backends/target-runtime-input backends/target-semantics backends/native-arithmetic-boundaries backends/constructor-projection backends/strict-fields backends/byte-language backends/byte-specialization backends/module-execution backends/crate-cli backends/primitive-runtime backends/state-workers backends/higher-order-specialization"
+    else if eqString shard "2"
+         then O.words
+                "backends/io-runtime backends/target-validation backends/boolean-lowering backends/numeric-workloads backends/byte-target-validation backends/byte-workloads backends/byte-input-runtime backends/table-runtime backends/dna-workloads backends/module-cli backends/crate-invalidation backends/primitive-language backends/primitive-failures backends/state-runtime"
+         else if eqString shard "3"
+              then O.words
+                     "backends/strict-wrappers backends/io-language backends/io-target-validation backends/io-failures backends/prelude-runtime backends/example-corpus backends/tree-workload backends/native-optimization backends/environment-slots backends/numeric-specialization backends/numeric-runtime backends/numeric-failures backends/table-language"
+              else if eqString shard "4"
+                   then O.words
+                          "backends/io-monad-laws backends/prelude-language backends/snake backends/surface-language backends/guards backends/force-reuse backends/numeric-language backends/numeric-target-validation backends/byte-io-failure backends/byte-runtime backends/table-specialization backends/crate-linking backends/primitive-host-io"
+                   else [];
+  backendsShard :: TestContext -> String -> [] J.Json -> IO ();
+  backendsShard c shard entries =
+    do {
+      let {
+        expectedIds = backendShardFamilies shard
+      };
+      O.require
+        (S.not (S.null expectedIds) &&
+         S.eqList eqString (S.map Catalog.identity entries) expectedIds)
+        ("backends shard catalog mismatch: " ++ shard);
+      transports c;
+      binary <- nativeTest c "backends";
+      matrixSuiteArgs c binary False (Catalog.matrixRows entries) []
+        ((:) "--families" expectedIds)
+        (Just entries)
+    };
   backends :: TestContext -> IO ();
   backends c =
     do {
@@ -2610,7 +2641,7 @@ module Tests.CompilerTests where {
                      O.require
                        (S.elem eqString group
                           (O.words
-                             "unit packages self-host parity backends backend-prepare port pr-smoke select port-prepare-StateTypes port-prepare-SolverReuse port-prepare-InferenceConformance port-prepare-other"))
+                             "unit packages self-host parity backends backends-shard-1 backends-shard-2 backends-shard-3 backends-shard-4 backend-prepare port pr-smoke select port-prepare-StateTypes port-prepare-SolverReuse port-prepare-InferenceConformance port-prepare-other"))
                        "unknown compiler test group";
                      let {
                        hasSelection = Catalog.hasSelection settings
@@ -2629,7 +2660,15 @@ module Tests.CompilerTests where {
                        else return
                               (if S.elem eqString group (O.words "pr-smoke backend-prepare")
                                then []
-                               else Catalog.forCampaign catalog group);
+                               else if O.starts "backends-shard-" group
+                                    then let {
+                                           shardIds = backendShardFamilies (O.drop 15 group)
+                                         }
+                                         in S.filter
+                                              (\entry ->
+                                                 S.elem eqString (Catalog.identity entry) shardIds)
+                                              (Catalog.forUnit catalog "backends")
+                                    else Catalog.forCampaign catalog group);
                      profile <- getEnv "MLF_TEST_RUNTIME_PROFILE";
                      O.require
                        (eqString profile "" || S.elem eqString profile ((:) "compact-gc" []))
@@ -2698,7 +2737,7 @@ module Tests.CompilerTests where {
                      catalogHash <- fileDigest (root ++ "/tests/test-catalog.json");
                      record c "scope"
                        (J.str
-                          (if eqString group "select"
+                          (if eqString group "select" || O.starts "backends-shard-" group
                            then "partial"
                            else if eqString group "pr-smoke"
                                 then "smoke"
@@ -2732,6 +2771,8 @@ module Tests.CompilerTests where {
                                            then port c
                                            else if eqString group "backends"
                                                 then backends c
+                                                else if O.starts "backends-shard-" group
+                                                     then backendsShard c (O.drop 15 group) selected
                                                 else if eqString group "pr-smoke"
                                                      then prSmoke c
                                                      else if eqString group "parity"
