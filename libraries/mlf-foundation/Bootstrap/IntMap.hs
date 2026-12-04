@@ -302,6 +302,27 @@ module Bootstrap.IntMap where {
   };
   difference :: forall a b. IntMap a -> IntMap b -> IntMap a;
   difference (IntMap a) (IntMap b) = wrap (differenceTree a b);
+  -- Answer a key-overlap query without constructing an intersection or
+  -- demanding either set of payloads.
+  disjointTree :: forall a b. IntMapTree a -> IntMapTree b -> Bool;
+  disjointTree a b = case a of {
+    IntMapNil -> True;
+    IntMapTip key _ -> L.not (memberTree key b);
+    IntMapBin _ prefix left right -> case b of {
+      IntMapNil -> True;
+      IntMapTip key _ -> L.not (memberTree key a);
+      IntMapBin _ second x y -> case P.relation prefix second of {
+        IntTreeABL -> disjointTree left b;
+        IntTreeABR -> disjointTree right b;
+        IntTreeBAL -> disjointTree a x;
+        IntTreeBAR -> disjointTree a y;
+        IntTreeEQL -> disjointTree left x && disjointTree right y;
+        IntTreeNOM -> True
+      }
+    }
+  };
+  disjoint :: forall a b. IntMap a -> IntMap b -> Bool;
+  disjoint (IntMap a) (IntMap b) = disjointTree a b;
   intersectionTree :: forall a b c. (a -> b -> c) -> IntMapTree a -> IntMapTree b -> IntMapTree c;
   intersectionTree combine a b = case a of {
     IntMapNil -> IntMapNil;

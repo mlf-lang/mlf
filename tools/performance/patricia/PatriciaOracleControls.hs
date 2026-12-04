@@ -3,7 +3,7 @@ module PatriciaOracleControls(boundary) where
 import Prelude
 import Control.Exception(SomeException,try,evaluate,displayException)
 import Control.Monad(forM_)
-import Data.List(isPrefixOf)
+import Data.List(isPrefixOf,subsequences)
 import qualified Bootstrap.Constraint as Live
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.IntMap as IM
@@ -43,8 +43,22 @@ compactScopeBoundary = do
     ("extra live levels raw live index audit: incremental graph index disagrees with the graph" `isPrefixOf` displayException failure)
   Right () -> error "complete actual scope accepted extra frozen levels"
 
+-- Compare every pair of subsets of eight signed keys. Several pairs share
+-- all but a low bit; others diverge at the sign bit or above bit 32. Different
+-- payload types and bottom values make observing a payload detectable.
+disjointKeyChecks :: IO ()
+disjointKeyChecks = do
+ let keys = [minBound,minBound+1,negate (2^40),-1,0,2^40,2^40+1,maxBound]
+     subsets = subsequences keys
+     maps payload = [(ks,IM.fromList [(k,payload) | k <- ks]) | ks <- subsets]
+     left = maps (error "disjoint forced left payload" :: ())
+     right = maps (error "disjoint forced right payload" :: Bool)
+ forM_ left $ \(xs,a) -> forM_ right $ \(ys,b) ->
+  O.assert ("disjoint " ++ show (xs,ys)) (IM.disjoint a b == all (`notElem` ys) xs)
+
 boundary :: IO ()
 boundary=do
+ disjointKeyChecks
  compactScopeBoundary
  let g=T.Graph(IM.fromList[(0,T.Node(T.GGen 1)T.Nothing T.Flexible),
              (1,T.Node(T.GArr 2 3)(T.Just 0)T.Flexible),

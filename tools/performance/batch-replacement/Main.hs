@@ -8,7 +8,9 @@ import Data.List (sort, group)
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Set as S
+import qualified Bootstrap.X.Check as Check
 import qualified Bootstrap.X.Syntax as X
+import qualified Bootstrap.X.Type as Type
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Runtime as R
 import qualified Bootstrap.Compiler as Compiler
@@ -244,6 +246,138 @@ checkPending expected term stages = do
   forM_ [1..4] $ \arity -> ensure "effective pending witness rules out a common call"
     (differentCalls wanted target arity)
 
+-- All sixteen keys have the same low 32 bits. Each is called twice, with
+-- distinct occurrence spellings. Copies are allocated from the inner let out
+-- and consumed in the body's order, even when the second row is reversed.
+wideSignedChecks :: IO ()
+wideSignedChecks = do
+ let width = 16
+     slots = [0..width-1]
+     occurrences = [(i,0) | i <- slots] ++ [(i,1) | i <- reverse slots]
+     key i = 7 + (if even i then 1 else -1) * (i+1) * 2^40
+     binder i = T.XName (key i) "definition"
+     captured i = T.XEVar (T.XName 89 (B.literal ("capture-" ++ show i)))
+     value i param = T.XEAbs param (pair (T.XEVar param) (captured i))
+     define i = T.XELet (binder i) (value i (n (100+i)))
+     row f = foldr pair (T.XEInt 0) (map f occurrences)
+     call fn (i,j) = T.XEApp fn (T.XEInt (10*i+j))
+     use (i,j) = T.XEVar (T.XName (key i) (if j == 0 then "first use" else "second use"))
+     term = foldr define (row (\ij -> call (use ij) ij)) slots
+     seed = 2^50
+     fresh i j = native (seed + 2*(width-1-i) + j)
+     wanted = row (\ij@(i,j) -> call (value i (fresh i j)) ij)
+     final = row (\(i,j) -> pair (T.XEInt (10*i+j)) (captured i))
+ forM_ [False,True] $ \checked -> do
+  let (pending,after) = C.runFresh (C.passPendingFor checked term) seed
+      materialized = C.materializePendingWith checked pending
+      C.PendingBody _ replacements _ _ = pending
+  ensure "wide queued binders retain their definition hints and both copies"
+    ([(nameParts k,length copies) | (k,copies) <- M.toList replacements] ==
+       sort [(nameParts (binder i),2) | i <- slots])
+  -- The innermost replacement introduces the free key. Subsequent
+  -- substitutions add occurrences to the existing public representative.
+  let representative = (89,"capture-15")
+      summary view = [(nameParts k,c) | (k,c) <- M.toList (view pending)]
+  ensure "queued substitutions update public count and witness representatives"
+    (summary C.pendingCounts == [(representative,2)] &&
+     summary C.pendingLimitedCounts == [(representative,4)] &&
+     map nameParts (S.toList (C.pendingCalls pending)) == [representative])
+  ensure "wide signed substitutions retain capture hints and fresh order"
+    (exact wanted (C.useTerm materialized) && after == seed+2*width)
+  auditTree materialized
+ let (owned,after) = C.runFresh (C.passOwnedFor True term) seed
+ ensure "checked owned materialization preserves the wide tree, hints and fresh order"
+   (exact wanted (C.useTerm owned) && after == seed+2*width)
+ auditTree owned
+ ensure "checked wide result retains each free occurrence spelling" (exact final (C.optimizeChecked term))
+
+nameParts :: T.XName -> (B.Int,String)
+nameParts (T.XName i hint) = (i,B.unpack hint)
+
+-- These are exported named views. Equality on XName ignores the spelling.
+-- The count for f f takes the left operand's name while the negative witness
+-- comes from passing the right operand as a value.
+namedSummaryChecks :: IO ()
+namedSummaryChecks = do
+ let pos = 2^44+17
+     neg = 17-2^44
+     named i spelling = T.XEVar (T.XName i spelling)
+     term = pair (T.XEApp (named pos "callee") (named pos "argument"))
+                 (T.XEApp (named neg "single") (T.XEInt 0))
+     pending = C.beginPending (C.indexUses term)
+ ensure "public pending counts retain signed order and representative hints"
+   ([(nameParts k,c) | (k,c) <- M.toList (C.pendingCounts pending)] ==
+      [((neg,"single"),1),((pos,"callee"),2)])
+ ensure "public witness retains the value occurrence's hint"
+   (map nameParts (S.toList (C.pendingCalls pending)) == [(neg,"single"),(pos,"argument")])
+
+ forM_ [0..5] $ \uses -> do
+  let body = foldr pair (T.XEInt 0) (replicate uses (named neg "counted"))
+      summary = C.beginPending (C.indexUses body)
+      expect limit = [((neg,"counted"),fromIntegral (min limit uses)) | uses > 0]
+      rows view = [(nameParts k,c) | (k,c) <- M.toList (view summary)]
+  ensure "pending public and admission counts have distinct saturation limits"
+    (rows C.pendingCounts == expect 2 && rows C.pendingLimitedCounts == expect 4)
+
+-- A raw queue may be partially consumed. Its returned key records the last
+-- matched occurrence, including when its final copy leaves an empty queue.
+rawQueueChecks :: IO ()
+rawQueueChecks = do
+ let key = 3-2^41
+     other = T.XName (3+2^41) "untouched"
+     entries = M.fromList C.compareName [(T.XName key "queued",map (C.indexUses . T.XEInt) [11,22]),
+                                          (other,[C.indexUses (T.XEInt 33)])]
+     occurrence hint = T.XEVar (T.XName key hint)
+     test body wanted spelling remaining = do
+       let (out,rest) = C.materializeBody entries (C.indexUses body)
+       ensure "raw materialization consumes the next copy in occurrence order" (exact wanted (C.useTerm out))
+       case M.toList rest of
+        [(first,copies),(second,[untouched])] -> do
+         ensure "raw residual keys retain the last occurrence and the untouched hint"
+           (nameParts first == (key,spelling) && nameParts second == nameParts other)
+         ensure "raw residual queues retain unused copies, including an empty list"
+           (length copies == length remaining && and (zipWith exact (map C.useTerm copies) remaining)
+            && exact (C.useTerm untouched) (T.XEInt 33))
+        _ -> fail "raw residual queue keys changed"
+ test (occurrence "first") (T.XEInt 11) "first" [T.XEInt 22]
+ test (pair (occurrence "first") (occurrence "last")) (pair (T.XEInt 11) (T.XEInt 22)) "last" []
+
+-- Raw erasure can reuse an outer identity. Checked targets require a distinct
+-- inner ID, even if its binder has the same spelling. Resolving the forward
+-- reference to the outer value gives 82; capturing the inner value gives 2.
+checkedShadowChecks :: IO ()
+checkedShadowChecks = do
+ let int = T.XCon "Int" []
+     shadow = 13-2^42
+     outer = T.XName shadow "outer"
+     inner i = T.XName i "outer"
+     function = T.XName (13+2^42) "readOuter"
+     parameter = n 71
+     answer = n 72
+     captured = T.XName shadow "captured reference"
+     forward i = T.XName i "forward reference"
+     rhs i = T.XApp (T.XApp (T.XPrimitive T.PAddInt []) (T.XApp (T.XVarTerm function) (T.XIntTerm 0))) (T.XVarTerm (forward i))
+     term i = T.XLet outer (T.XIntTerm 41) (T.XLet function (T.XAbs parameter int (T.XVarTerm captured))
+              (T.XLetRec [(answer,int,rhs i),(inner i,int,T.XIntTerm 1)] (T.XVarTerm answer)))
+     erasedRhs i = p T.PAddInt [T.XEApp (T.XEVar function) (T.XEInt 0),T.XEVar (forward i)]
+     erased i = T.XELet outer (T.XEInt 41) (T.XELet function (T.XEAbs parameter (T.XEVar captured))
+                (T.XELetRec [(answer,erasedRhs i),(inner i,T.XEInt 1)] (T.XEVar answer)))
+     distinct = shadow + 1
+ case Check.checkClosed (term shadow) of
+  T.Left message -> ensure "recursive binder reusing a live identity is rejected" (message == "recursive binder already in scope")
+  _ -> fail "checked target admitted a repeated recursive identity"
+ case Check.checkClosed (term distinct) of
+  T.Left message -> fail (B.unpack message)
+  T.Right ty -> ensure "recursive closure checks as Int" (Type.alphaEq ty int)
+ ensure "checked erasure preserves both references and their spelling" (exact (erased distinct) (C.eraseScopedFields M.empty (term distinct)))
+ env <- case D.validateDeclarations [] of
+  T.Left message -> fail (B.unpack message)
+  T.Right value -> pure value
+ forM_ [erased shadow,C.optimize (erased shadow),erased distinct,C.optimizeChecked (erased distinct),C.optimizeCheckedTerm (term distinct)] $ \variant ->
+  case R.integer (R.evaluate env (R.REnv M.empty) variant) of
+   T.Right 42 -> pure ()
+   _ -> fail "recursive group shadowed an outer capture or lost a forward reference"
+
 witnessChecks :: Bool -> Bool -> IO ()
 witnessChecks implication nonvacuity = do
  let target = n 1
@@ -361,6 +495,16 @@ main = do
     checkPending size t stages
     checkTerm "let chain" t stages
  check "pending-materialization" $ do
+  wideSignedChecks
+  namedSummaryChecks
+  checkedShadowChecks
+  let binder = n 7
+      pending = C.beginPending (C.indexUses (T.XEVar binder))
+      partial = C.ClosedCheckedPending pending (error "removed forced") (const False) (const 1)
+      box = C.indexUses (T.XEApp (T.XEConstructor "Box") (T.XEInt 0))
+      (result,_) = C.runFresh (C.delayCheckedPending binder box partial) 100
+      C.PendingBody _ queued _ _ = C.checkedBody result
+  ensure "observing a closed replacement queue leaves the removed identities lazy" (M.size queued == 1)
   forM_ [2,3] $ \copies -> forM_ [2,16,128] $ \size -> do
    let t = polymorphicChain size copies
        stages = polyStages size copies
@@ -398,5 +542,6 @@ main = do
    _ -> fail "common success lost lazy let"
  check "public-raw-laziness" $ do
   rawLaziness
+  rawQueueChecks
  check "io-lazy-semantics" $ do
   ioSemantics
