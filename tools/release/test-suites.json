@@ -417,6 +417,16 @@
       "release/pr-gate/labeled/async-language/success",
       "release/pr-gate/labeled/async-language/pending",
       "release/pr-gate/labeled/async-language/missing",
+      "release/pr-gate/normal/frozen-build-benchmark/failure",
+      "release/pr-gate/normal/frozen-build-benchmark/cancelled",
+      "release/pr-gate/normal/frozen-build-benchmark/skipped",
+      "release/pr-gate/normal/frozen-build-benchmark/pending",
+      "release/pr-gate/normal/frozen-build-benchmark/missing",
+      "release/pr-gate/labeled/frozen-build-benchmark/failure",
+      "release/pr-gate/labeled/frozen-build-benchmark/cancelled",
+      "release/pr-gate/labeled/frozen-build-benchmark/success",
+      "release/pr-gate/labeled/frozen-build-benchmark/pending",
+      "release/pr-gate/labeled/frozen-build-benchmark/missing",
       "release/pr-gate/normal/empty",
       "release/pr-gate/labeled/empty",
       "release/pr-gate/normal/additional-job",
@@ -1109,5 +1119,15 @@
       "release/macos-dependencies/installed-bytes",
       "release/macos-dependencies/clang-gmp-collector"
     ]
+  },
+  "python-frozen-build-benchmark": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/frozen-build/test_benchmark.py"
+    ],
+    "prefix": "frozen-build-benchmark/",
+    "exact": true
   }
 }

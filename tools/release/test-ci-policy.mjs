@@ -19,9 +19,11 @@ const check = (name, action) => {
 process.on('uncaughtExceptionMonitor', error => {
   if (active) releaseTestEvent(suite, {id: active, status: 'fail', detail: String(error)});
 });
-const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release');
+const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release'),
+  frozenBench = readWorkflow('frozen-build-benchmark');
 const requiredJobs = ['metadata', 'ghc-o0', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
-  'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime', 'async-language'];
+  'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime',
+  'async-language', 'frozen-build-benchmark'];
 const context = github => ({github, matrix: {optimization: '0', suite: 'routine', os: 'ubuntu-24.04'}});
 
 check('concurrency', () => {
@@ -184,12 +186,12 @@ check('async-platforms', () => {
   for (const os of ['Linux','macOS']) for (const required of ['true','false','']) {
     assert.equal(selected(archive,{steps:{[scope.id]:{outputs:{required}}},runner:{os}}),os === 'Linux' && required !== 'false');
   }
-  for (const name of ['build-runner','async-runtime','windows-runtime','native']) {
+  for (const name of ['build-runner','async-runtime','windows-runtime','native','frozen-build-benchmark']) {
     assert.ok(!steps(job(ci,name)).some(step => (step.run || '').includes('async-change-scope')));
   }
 });
 check('native-and-publishing', () => {
-  for (const workflow of [ci,qualify]) {
+  for (const workflow of [ci,qualify,frozenBench]) {
     assert.equal(workflow.permissions.contents,'read');
     for (const [id,entry] of Object.entries(workflow.jobs)) {
       assert.ok(!entry['continue-on-error']);
@@ -203,6 +205,20 @@ check('native-and-publishing', () => {
           }
         } else assert.ok(!step['continue-on-error']);
       }
+    }
+  }
+  assert.deepEqual(frozenBench.on.push.branches, ['main']);
+  assert.ok(frozenBench.on.workflow_dispatch);
+  assert.equal(frozenBench.permissions.actions, 'read');
+  assert.equal(frozenBench.concurrency['cancel-in-progress'], false);
+  const benchCi = job(ci, 'frozen-build-benchmark');
+  const benchMain = job(frozenBench, 'benchmark');
+  commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
+  commandStep(benchMain, 'tools/performance/frozen-build/benchmark.py');
+  for (const event_name of ['pull_request', 'push', 'workflow_dispatch']) {
+    for (const windows_runtime_only of [false, true]) {
+      assert.equal(selected(benchCi, {github:{event_name, event:{pull_request:{labels:[]}}}, inputs:{windows_runtime_only}}),
+        event_name !== 'workflow_dispatch' || !windows_runtime_only);
     }
   }
   assert.deepEqual(job(qualify,'linux-tests').strategy.matrix.group,['unit','backends','parity','packages','self-host']);
