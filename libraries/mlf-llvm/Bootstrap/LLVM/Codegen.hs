@@ -115,7 +115,7 @@ module Bootstrap.LLVM.Codegen where {
         copyDeclaration = if needs captureCopySymbol
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, applyMultiDefinitions needs, forceDefinition]
+          thunkCaptureDefinitions needs, closureChainDefinition needs, envPackDefinitions needs, forceDefinition]
       } in
         Right
           ((,) entry
@@ -1201,6 +1201,11 @@ module Bootstrap.LLVM.Codegen where {
   };
   finishOrdinaryValue :: Map XName CGBinding -> XErased -> Build ();
   finishOrdinaryValue scope expression = do {
+    enabled <- gets closureChainsEnabled;
+    case (,) enabled expression of {
+      (,) True (XEApp _ _) -> markTailCall;
+      _ -> cgPure ()
+    };
     value <- evaluateBody scope expression;
     emit ("  ret ptr " ++ value)
   };
@@ -3295,14 +3300,17 @@ module Bootstrap.LLVM.Codegen where {
     [a0, a1, a2] -> call "@mlf_apply3" (args4 (pointer fn) (pointer a0) (pointer a1) (pointer a2));
     [a0, a1, a2, a3] -> call "@mlf_apply4"
       [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3];
+    [a0, a1, a2, a3, a4] -> call "@mlf_apply5"
+      [pointer fn, pointer a0, pointer a1, pointer a2, pointer a3, pointer a4];
     _ -> let {
       chunk = L.take 64 vals;
       rest = L.drop 64 vals;
       count = L.length chunk;
-      helper = applyMultiHelper count
+      packer = envPackHelper count
     } in do {
-      modify (\state -> withWorkers (S.insert compareString helper (workers state)) state);
-      next <- call helper ((:) (pointer fn) (L.map pointer chunk));
+      modify (\state -> withWorkers (S.insert compareString packer (workers state)) state);
+      env <- call packer (L.map pointer chunk);
+      next <- call "@mlf_apply_env" (args2 (pointer fn) (pointer env));
       applyChunks next rest
     }
   };
@@ -3449,6 +3457,8 @@ module Bootstrap.LLVM.Codegen where {
       "declare ptr @mlf_apply2(ptr, ptr, ptr)",
       "declare ptr @mlf_apply3(ptr, ptr, ptr, ptr)",
       "declare ptr @mlf_apply4(ptr, ptr, ptr, ptr, ptr)",
+      "declare ptr @mlf_apply5(ptr, ptr, ptr, ptr, ptr, ptr)",
+      "declare ptr @mlf_apply_env(ptr, ptr)",
       "declare ptr @mlf_apply_n(ptr, i64, ptr)"]
       runtimeBaseDeclarations;
   runtimeBaseDeclarations :: [] String;
@@ -3731,30 +3741,27 @@ module Bootstrap.LLVM.Codegen where {
     L.concatMap store indices,
     ["  ret ptr %thunk", "}"]
   ];
-  applyMultiHelper :: Int -> String;
-  applyMultiHelper count = "@mlf.apply." ++ showInt count;
-  applyMultiDefinitions :: (String -> Bool) -> [] String;
-  applyMultiDefinitions needs = L.concatMap (\count ->
-    if needs (applyMultiHelper count) then applyMultiDefinition count else []) (L.range 5 64);
-  -- Keep the variadic argument buffer in a dedicated entry-block alloca and
-  -- use a regular call (never tail call) to @mlf_apply_n so the stack slots
-  -- stay valid and BDWGC-rooted across the entire multi-argument dispatch.
-  applyMultiDefinition :: Int -> [] String;
-  applyMultiDefinition count = let {
+  envPackHelper :: Int -> String;
+  envPackHelper count = "@mlf.env.pack." ++ showInt count;
+  envPackDefinitions :: (String -> Bool) -> [] String;
+  envPackDefinitions needs = L.concatMap (\count ->
+    if needs (envPackHelper count) then envPackDefinition count else []) (L.range 6 64);
+  -- Pack 6..64 arguments into a fresh heap MlfEnv and return immediately so
+  -- the helper's frame pops before the caller tail-calls @mlf_apply_env.
+  envPackDefinition :: Int -> [] String;
+  envPackDefinition count = let {
     indices = L.range 0 (count - 1);
     name prefix i = prefix ++ showInt i;
-    formals = L.intercalate ", " ((:) "ptr %fn" (L.map (\i -> pointer (name "%arg" i)) indices));
+    formals = L.intercalate ", " (L.map (\i -> pointer (name "%arg" i)) indices);
     store i = let { slot = name "%slot" i; value = name "%arg" i } in [
-      "  " ++ slot ++ " = getelementptr ptr, ptr %args, i64 " ++ showInt i,
-      "  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8"
+      "  " ++ slot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt ((i + 1) * 8),
+      "  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3"
     ]
   } in L.concat [
-    ["define private ptr " ++ applyMultiHelper count ++ "(" ++ formals ++ ") noinline {",
+    ["define private ptr " ++ envPackHelper count ++ "(" ++ formals ++ ") noinline {",
      "entry:",
-     "  %args = alloca [" ++ showInt count ++ " x ptr], align 8"],
+     "  %env = call ptr @mlf_env_new(i64 " ++ showInt count ++ ")"],
     L.concatMap store indices,
-    ["  %result = call ptr @mlf_apply_n(ptr %fn, i64 " ++ showInt count ++ ", ptr %args)",
-     "  ret ptr %result",
-     "}"]
+    ["  ret ptr %env", "}"]
   ]
 }

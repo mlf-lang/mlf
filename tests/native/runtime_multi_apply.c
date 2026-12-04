@@ -152,6 +152,10 @@ int main(int argc, char **argv) {
         (void)mlf_apply_n(make_add2(mlf_integer("1")), 2, NULL);
         return 99;
     }
+    if (!strcmp(mode, "null-env")) {
+        (void)mlf_apply_env(make_add2(mlf_integer("1")), NULL);
+        return 99;
+    }
     assert(!strcmp(mode, "success"));
 
     /* 1. CLOSURE_MULTI is WHNF for mlf_peek and mlf_force. */
@@ -206,16 +210,20 @@ int main(int argc, char **argv) {
     MlfValue *poison = mlf_thunk(poison_thunk, NULL);
     assert(mlf_apply2(lazy_first, mlf_integer("99"), poison) == mlf_integer("99"));
 
-    /* 7. mlf_apply_n for arity 5 and GC-stressed arity 6. */
+    /* 7. mlf_apply5, mlf_apply_env, and mlf_apply_n for arity 5 and GC-stressed arity 6. */
     single_hits = 0;
     multi_hits = 0;
     MlfValue *s5 = mlf_closure_multi(sum5_single_unused, NULL, &sum5_desc);
+    assert(mlf_apply5(s5, mlf_integer("1"), mlf_integer("2"), mlf_integer("3"),
+                      mlf_integer("4"), mlf_integer("5")) == mlf_integer("15"));
+    assert(multi_hits == 1 && single_hits == 0);
+
     MlfValue *a5[5] = {
         mlf_integer("1"), mlf_integer("2"), mlf_integer("3"),
         mlf_integer("4"), mlf_integer("5")
     };
     assert(mlf_apply_n(s5, 5, a5) == mlf_integer("15"));
-    assert(multi_hits == 1 && single_hits == 0);
+    assert(multi_hits == 2 && single_hits == 0);
 
     MlfValue *gc6 = mlf_closure_multi(sum5_single_unused, NULL, &gc_stress_desc);
     MlfValue *a6[6] = {
@@ -223,6 +231,22 @@ int main(int argc, char **argv) {
         mlf_integer("40"), mlf_integer("50"), mlf_integer("60")
     };
     assert(mlf_apply_n(gc6, 6, a6) == mlf_integer("210"));
+
+    /* Heap-backed mlf_apply_env keeps all 6 heap-boxed arguments rooted across explicit GCs
+     * and scrubs its private slots afterwards. */
+    single_hits = 0;
+    multi_hits = 0;
+    MlfEnv *env6 = mlf_env_new(6);
+    mlf_env_set(env6, 0, mlf_integer("4611686018427387904"));
+    mlf_env_set(env6, 1, mlf_integer("-4611686018427387905"));
+    mlf_env_set(env6, 2, mlf_integer("4611686018427387910"));
+    mlf_env_set(env6, 3, mlf_integer("-4611686018427387906"));
+    mlf_env_set(env6, 4, mlf_integer("4611686018427387920"));
+    mlf_env_set(env6, 5, mlf_integer("-4611686018427387907"));
+    MlfValue *env6_res = mlf_apply_env(gc6, env6);
+    /* Sum: (4-5) + (10-6) + (20-7) = -1 + 4 + 13 = 16 */
+    assert(env6_res == mlf_integer("16"));
+    assert(multi_hits == 1 && single_hits == 0);
 
     /* 8. Fallback for PRIMITIVE (ADD_INT = 8) and CONSTRUCTOR (arity 3). */
     assert(mlf_apply2(mlf_primitive(8), mlf_integer("19"), mlf_integer("23")) == mlf_integer("42"));

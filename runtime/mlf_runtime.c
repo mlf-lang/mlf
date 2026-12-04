@@ -1779,6 +1779,41 @@ MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
     return mlf_apply_n(current, 4, args);
 }
 
+MlfValue *mlf_apply5(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3, MlfValue *a4) {
+    MlfValue *args[5] = { a0, a1, a2, a3, a4 };
+    MlfValue *current = mlf_force(function);
+    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
+        const MlfMultiDesc *desc = current->as.closure_multi.desc;
+        if (desc->arity == 5)
+            return mlf_force(desc->enter(current->as.closure_multi.env, args));
+    }
+    return mlf_apply_n(current, 5, args);
+}
+
+/* Dispatch a private heap-allocated argument buffer without keeping a wide
+ * variadic stack array or intermediate helper frame across recursive calls.
+ * Clearing the slots after dispatch both keeps args_env rooted in a live
+ * register across enter/mlf_apply_n and promptly drops dead references. */
+MlfValue *mlf_apply_env(MlfValue *function, MlfEnv *args_env) {
+    if (!args_env) fail("missing runtime arguments");
+    uint64_t count = args_env->count;
+    MlfValue *result;
+    MlfValue *current = mlf_force(function);
+    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
+        const MlfMultiDesc *desc = current->as.closure_multi.desc;
+        if (desc->arity == count) {
+            result = desc->enter(current->as.closure_multi.env, args_env->slots);
+            args_env->count = 0;
+            memset(args_env->slots, 0, (size_t)count * sizeof(MlfValue *));
+            return mlf_force(result);
+        }
+    }
+    result = mlf_apply_n(current, count, args_env->slots);
+    args_env->count = 0;
+    memset(args_env->slots, 0, (size_t)count * sizeof(MlfValue *));
+    return result;
+}
+
 /* Saturated primitive calls from native workers. Arguments remain lazy for
  * IO actions; only the ordinary strict primitives demand their operands. */
 MlfValue *mlf_prim1(int64_t p, MlfValue *a) {

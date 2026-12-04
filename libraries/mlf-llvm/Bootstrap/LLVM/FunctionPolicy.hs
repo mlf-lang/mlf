@@ -30,8 +30,10 @@ module Bootstrap.LLVM.FunctionPolicy where {
           if (startsWith "@mlf.numeric." name &&
               (L.not (startsWith "@mlf.numeric.entry." name) && L.not collectingWorker))
           then " alwaysinline"
-          else if startsWith "@mlf.code." name || startsWith "@mlf.curry." name || startsWith "@mlf.multi." name
+          else if startsWith "@mlf.code." name || startsWith "@mlf.curry." name
                then " noinline optnone"
+          else if startsWith "@mlf.multi." name
+               then " noinline"
           else if startsWith "@mlf.worker." name then let {
             boundary = keepWorker || instructionCount facts >= 64
           } in case workerBodyPolicy facts of {

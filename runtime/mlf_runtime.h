@@ -49,6 +49,8 @@ MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0);
 MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1);
 MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2);
 MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3);
+MlfValue *mlf_apply5(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3, MlfValue *a4);
+MlfValue *mlf_apply_env(MlfValue *function, MlfEnv *args_env);
 MlfValue *mlf_apply_n(MlfValue *function, uint64_t count, MlfValue *const *args);
 MlfValue *mlf_native_io(MlfCode code, MlfEnv *env);
 MlfValue *mlf_native_io_value(MlfCode code, MlfEnv *env);

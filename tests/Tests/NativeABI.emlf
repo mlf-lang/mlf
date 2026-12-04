@@ -164,7 +164,7 @@ multiApply = H.withScratch (\directory -> do
  S.mapM_ (\macros -> do
   binary <- compile directory "tests/native/runtime_multi_apply.c" macros
   check directory binary "success" 0 "runtime multi-apply: CLOSURE_MULTI, mlf_apply1..4, mlf_apply_n and fallbacks passed\n" ""
-  S.mapM_ (\((,) mode reason) -> check directory binary mode 1 "" ("Runtime: " ++ reason ++ "\n")) ((:) ((,) "null-desc" "missing native multi-argument code") ((:) ((,) "bad-arity" "missing native multi-argument code") ((:) ((,) "non-function" "application of a non-function") ((:) ((,) "null-args" "missing runtime arguments") []))))) profiles)
+  S.mapM_ (\((,) mode reason) -> check directory binary mode 1 "" ("Runtime: " ++ reason ++ "\n")) ((:) ((,) "null-desc" "missing native multi-argument code") ((:) ((,) "bad-arity" "missing native multi-argument code") ((:) ((,) "non-function" "application of a non-function") ((:) ((,) "null-args" "missing runtime arguments") ((:) ((,) "null-env" "missing runtime arguments") [])))))) profiles)
 
 suite : [] ((,) String (IO ()))
 suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)

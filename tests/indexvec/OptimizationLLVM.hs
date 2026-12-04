@@ -481,10 +481,11 @@ multiApplyChecks = do
       -- 3. Lambda interrupted by XELet does not fuse across the let boundary.
       letSplitLam = T.XEAbs (name 1)
         (T.XELet (name 2) (add (var 1) (T.XEInt 1)) (T.XEAbs (name 3) (add (var 2) (var 3))))
-      -- 4. Demanded 2/3/4/6-arg generic calls use mlf_apply2..4 and @mlf.apply.6 -> mlf_apply_n.
+      -- 4. Demanded 2/3/4/5/6-arg generic calls use mlf_apply2..5 and mlf_apply_env (no @mlf.apply.* stack helper).
       call2 = lams [1,2,3] (apps (var 1) [var 2, var 3])
       call3 = lams [1,2,3,4] (apps (var 1) [var 2, var 3, var 4])
       call4 = lams [1,2,3,4,5] (apps (var 1) [var 2, var 3, var 4, var 5])
+      call5 = lams [1..6] (apps (var 1) (map var [2..6]))
       call6 = lams [1..7] (apps (var 1) (map var [2..7]))
       -- 5. Suspended multi-arg call in a constructor field stays lazy via @mlf_application.
       suspended2 = lams [1,2,3] (T.XEApp (T.XEConstructor "Box") (apps (var 1) [var 2, var 3]))
@@ -494,12 +495,14 @@ multiApplyChecks = do
   c2 <- ir call2
   c3 <- ir call3
   c4 <- ir call4
+  c5 <- ir call5
   c6 <- ir call6
   susp <- irBox suspended2
-  check "4-arg escaping worker emits @mlf_closure_multi and { i64, ptr } descriptor" True
+  check "4-arg escaping worker emits @mlf_closure_multi and { i64, ptr } descriptor with optimizable noinline trampoline" True
     ("call ptr @mlf_closure_multi(" `isInfixOf` w4 &&
      "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&
-     "noinline optnone" `isInfixOf` w4)
+     ") noinline {" `isInfixOf` w4 &&
+     not (") noinline optnone {" `isInfixOf` (unlines (filter ("define private ptr @mlf.multi." `isInfixOf`) (lines w4)))))
   check "1-arg lambda stays on 24 B @mlf_closure without @mlf_closure_multi" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` s1)
   check "lambda split by XELet does not fuse into @mlf_closure_multi" False
@@ -510,12 +513,15 @@ multiApplyChecks = do
     ("call ptr @mlf_apply3(" `isInfixOf` c3 && not ("call ptr @mlf_application(" `isInfixOf` c3))
   check "demanded 4-arg generic call emits @mlf_apply4 without @mlf_application" True
     ("call ptr @mlf_apply4(" `isInfixOf` c4 && not ("call ptr @mlf_application(" `isInfixOf` c4))
-  check "demanded 6-arg generic call emits @mlf.apply.6 with entry alloca and non-tail @mlf_apply_n" True
-    ("call ptr @mlf.apply.6(" `isInfixOf` c6 &&
-     "define private ptr @mlf.apply.6(" `isInfixOf` c6 &&
-     "alloca [6 x ptr], align 8" `isInfixOf` c6 &&
-     "%result = call ptr @mlf_apply_n(" `isInfixOf` c6 &&
-     not ("tail call ptr @mlf_apply_n(" `isInfixOf` c6))
+  check "demanded 5-arg generic call emits @mlf_apply5 without @mlf_application or @mlf.apply.5" True
+    ("call ptr @mlf_apply5(" `isInfixOf` c5 &&
+     not ("call ptr @mlf_application(" `isInfixOf` c5) &&
+     not ("@mlf.apply.5" `isInfixOf` c5))
+  check "demanded 6-arg generic call emits @mlf.env.pack.6 + @mlf_apply_env without @mlf.apply.6 stack helper" True
+    ("call ptr @mlf.env.pack.6(" `isInfixOf` c6 &&
+     "define private ptr @mlf.env.pack.6(" `isInfixOf` c6 &&
+     "call ptr @mlf_apply_env(" `isInfixOf` c6 &&
+     not ("@mlf.apply.6" `isInfixOf` c6))
   check "suspended multi-arg constructor field preserves lazy @mlf_application and omits @mlf_apply2" True
     ("call ptr @mlf_application(" `isInfixOf` susp && not ("call ptr @mlf_apply2(" `isInfixOf` susp))
 
