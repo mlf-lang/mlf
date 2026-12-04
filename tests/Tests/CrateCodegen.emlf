@@ -7,10 +7,13 @@ import qualified Package.OS as O
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as BootstrapMap
 import qualified Bootstrap.Compiler as Compiler
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.Parser as Parser
 import qualified Bootstrap.Crate as Crate
 import qualified Bootstrap.CrateSession as Session
 import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.OpenFragment as Open
+import qualified Bootstrap.Data as Data
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.CrateCodegen as Cache
@@ -200,6 +203,7 @@ opaque = System.withScratch (\directory -> do
   case result of
     Left (CompileError ModuleResolution message) -> H.assert (H.contains "not in scope" message || H.contains "not exported" message) message
     _ -> H.fail "private prepared entry constructor escaped module resolution"
+  System.removeFile path
   staleVisibility directory)
 
 compileFixture :: String -> String -> String -> [] String -> String -> String -> String -> IO ()
@@ -212,6 +216,7 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
   let spec = Crate.CrateSpec identity entry NoImplicitPrelude ((:) ((,) moduleName path) []) dependencies (directory ++ "/queries/" ++ identity) (directory ++ "/builtin")
   compiled <- Session.compileSources spec ((:) source []) interfaces prefix
   _ <- H.right compiled
+  System.removeFile path
   metadata <- Artifact.readInterface (prefix ++ ".mlfci")
   storedInterface <- H.right metadata
   loadedObject <- Artifact.readObject (prefix ++ ".mlfco") storedInterface
@@ -248,7 +253,7 @@ compileFixture directory identity entry dependencies prefix moduleName text = do
   restoredLegacy <- H.right (Artifact.decodeObject legacyInterface legacyInput)
   H.assert (eqString legacyInput (Artifact.encodeObject restoredLegacy)) "legacy crate object changed on roundtrip"
   pooledFailures prefix iface (Artifact.encodePooledPayload fragments)
-  H.reject (Artifact.decodeObject iface ("0" ++ input))
+  expectOpenFailure "noncanonical crate object framing" (Artifact.decodeObject iface ("0" ++ input))
   return ()
 
 -- Corrupt a private byte snapshot, never the compiled object used by the
@@ -259,13 +264,19 @@ corruptStoredObject prefix iface = do
   bytes <- H.right loaded
   size <- lengthByteArray bytes
   H.assert (size > 0) "compiled crate object is empty"
-  first <- readByteArray bytes 0
-  writeByteArray bytes 0 (remInt (first + 1) 256)
+  last <- readByteArray bytes (size - 1)
+  writeByteArray bytes (size - 1) (remInt (last + 1) 256)
+  let corruptSha = prefix ++ ".bad-sha.mlfco"
+  writtenSha <- Storage.writeRawAtomic corruptSha bytes
+  _ <- H.right writtenSha
+  rejectedSha <- Artifact.readObject corruptSha iface
+  expectOpenFailure (corruptSha ++ ": open crate SHA mismatch") rejectedSha
+  writeByteArray bytes 0 255
   let corrupt = prefix ++ ".bad-binary.mlfco"
   written <- Storage.writeRawAtomic corrupt bytes
   _ <- H.right written
   rejected <- Artifact.readObject corrupt iface
-  H.reject rejected
+  expectOpenFailure (corrupt ++ ": invalid binary UTF-8 leading byte") rejected
 
 pooledPacket :: Artifact.CrateInterface -> String -> (,) Artifact.CrateInterface String
 pooledPacket iface payload =
@@ -336,22 +347,123 @@ pooledFailures prefix iface payload = do
 
 visibilityLibrary :: String -> String -> String -> String
 visibilityLibrary exports value hidden = "module A (" ++ exports ++ ") where\ndata Box = Box Int\nclass Render a where { render : a -> Int }\ninstance Render Int where { render x = x }\nf = " ++ value ++ "\nhidden = " ++ hidden ++ "\n"
+publicOnlyLibrary :: String -> String -> String
+publicOnlyLibrary exports value = "module A (" ++ exports ++ ") where\ndata Box = Box Int\nf = " ++ value ++ "\n"
+publicWithHiddenLibrary :: String -> String -> String -> String
+publicWithHiddenLibrary exports value hidden = publicOnlyLibrary exports value ++ "hidden = " ++ hidden ++ "\n"
 linkFixture :: String -> IO ()
 linkFixture path = do
   result <- Artifact.linkCheckedFile path
   _ <- H.right result
   return ()
-rejectStaleFixture :: String -> IO ()
-rejectStaleFixture path = do
-  result <- Artifact.linkCheckedFile path
-  case result of
-    Left message -> H.assert (H.contains "stale crate dependency interface" message) ("unexpected stale dependency failure: " ++ message)
-    Right _ -> H.fail "source-free link accepted a removed source export"
+expectOpenFailure :: forall a. String -> Either String a -> IO ()
+expectOpenFailure expected result = case result of
+  Left message -> H.assert (eqString expected message) ("expected exact rejection '" ++ expected ++ "', got '" ++ message ++ "'")
+  Right _ -> H.fail ("expected crate rejection: " ++ expected)
+
+-- Recreate the previous writer's association from the complete checked
+-- interfaces. Only the fragments come from the current writer.
+writeLegacyObject :: String -> String -> IO ()
+writeLegacyObject consumer legacy = do
+  root <- Artifact.readInterface (consumer ++ ".mlfci")
+  iface <- H.right root
+  loaded <- Artifact.loadInterfaces (S.map Artifact.dependencyPath (Artifact.crateDependencies iface))
+  closure <- H.right loaded
+  let dependencies = S.sortBy (\a b -> compareString (Artifact.crateId a) (Artifact.crateId b)) (S.map S.snd closure)
+  let complete = \item -> do { digest <- Artifact.openMetadata item; H.right digest }
+  own <- complete iface
+  imports <- S.mapM complete dependencies
+  let association = Separate.pack ((:) own imports)
+  stored <- Artifact.readObject (consumer ++ ".mlfco") iface
+  object <- H.right stored
+  case object of
+    Artifact.OpenCrateObject _ current -> do
+      H.assert (S.not (eqString association (Open.packageMetadata current))) "fixture needs distinct private dependency metadata"
+      available <- Open.compatibilityIdentity
+      compiler <- H.right available
+      let fragments = Open.packageFragments current
+      checked <- Open.makeCheckedPackage compiler association fragments
+      previous <- H.right checked
+      result <- Artifact.writeOpenObject legacy (Artifact.withObjectFingerprint iface (Open.packageHash previous)) previous
+      _ <- H.right result
+      -- A valid outer checksum cannot authorize an unrelated root receipt.
+      damaged <- Open.makeCheckedPackage compiler (Separate.pack ((:) (Open.packageHash current) imports)) fragments
+      wrong <- H.right damaged
+      rejected <- Artifact.decodeOpenObject (Open.packageBytes wrong)
+        (Artifact.withObjectFingerprint iface (Open.packageHash wrong)) (Right dependencies)
+      expectOpenFailure "open crate interface mismatch" rejected
+    _ -> H.fail "expected a checked open consumer"
+
+writeLegacyConsumer :: String -> String -> IO ()
+writeLegacyConsumer consumer legacy = do
+  writeLegacyObject consumer legacy
+  root <- Artifact.readInterface (consumer ++ ".mlfci")
+  iface <- H.right root
+  loaded <- Artifact.loadInterfaces (S.map Artifact.dependencyPath (Artifact.crateDependencies iface))
+  closure <- H.right loaded
+  let dependencies = S.sortBy (\a b -> compareString (Artifact.crateId a) (Artifact.crateId b)) (S.map S.snd closure)
+  let complete = \item -> do { digest <- Artifact.openMetadata item; H.right digest }
+  own <- complete iface
+  imports <- S.mapM complete dependencies
+  let association = Separate.pack ((:) own imports)
+  stored <- Artifact.readObject (consumer ++ ".mlfco") iface
+  object <- H.right stored
+  legacyRoot <- Artifact.readInterface (legacy ++ ".mlfci")
+  legacyIface <- H.right legacyRoot
+  legacyStored <- Artifact.readObject (legacy ++ ".mlfco") legacyIface
+  legacyObject <- H.right legacyStored
+  case (,) object legacyObject of
+    (,) (Artifact.OpenCrateObject _ current) (Artifact.OpenCrateObject _ previous) -> do
+      available <- Open.compatibilityIdentity
+      compiler <- H.right available
+      let fragments = Open.packageFragments current
+      -- Exercise the real legacy fallback path (primary public association
+      -- mismatches `association`, forcing lookup through `Just legacy`) and
+      -- verify both the named public binding A.f and the named public datatype
+      -- A.Box are used and rejected with their exact mangled symbol names.
+      let interfaces = (:) iface dependencies
+      let bindings = BootstrapMap.fromList compareString (S.map (\((,) n ty) -> (,) n (Separate.normalType ty)) (S.concatMap Artifact.crateBindings interfaces))
+      let declarations = BootstrapMap.fromList compareString (S.map (\d -> (,) (Data.datatypeName d) d) (S.concatMap Artifact.crateLoweredData interfaces))
+      let used = S.concatMap (\((,) _ f) -> S.map (\(XName _ n) -> n) (Open.usedParameters f)) fragments
+      let expectedBinding = Artifact.definitionName "visibility-library" (Modules.Entity "A" "f" Modules.Value)
+      H.assert (S.elem eqString expectedBinding used) ("legacy consumer must use public binding " ++ expectedBinding)
+      H.assert (BootstrapMap.member compareString expectedBinding bindings) ("dependency bindings must include " ++ expectedBinding)
+      let different = BootstrapMap.insert compareString expectedBinding (XCon "WrongImportedType" []) bindings
+      changed <- Open.readPackageWithLegacyMetadata Nothing (Open.packageBytes previous) (Open.packageHash previous) compiler
+        (Open.packageMetadata current) (Just (ioReturn (Right association))) different declarations
+      expectOpenFailure ("open crate dependency changed: " ++ expectedBinding) changed
+      let expectedDecl = Artifact.definitionName "visibility-library" (Modules.Entity "A" "Box" Modules.Datatype)
+      H.assert (BootstrapMap.member compareString expectedDecl declarations) ("dependency declarations must include " ++ expectedDecl)
+      let differentDecls = BootstrapMap.insert compareString expectedDecl (DataDecl expectedDecl [] []) declarations
+      changedDecl <- Open.readPackageWithLegacyMetadata Nothing (Open.packageBytes previous) (Open.packageHash previous) compiler
+        (Open.packageMetadata current) (Just (ioReturn (Right association))) bindings differentDecls
+      expectOpenFailure ("open crate dependency changed: " ++ expectedDecl) changedDecl
+    _ -> H.fail "expected checked open consumers"
+
+assertCoincidentAssociation :: String -> IO ()
+assertCoincidentAssociation consumer = do
+  root <- Artifact.readInterface (consumer ++ ".mlfci")
+  iface <- H.right root
+  loaded <- Artifact.loadInterfaces (S.map Artifact.dependencyPath (Artifact.crateDependencies iface))
+  closure <- H.right loaded
+  let dependencies = S.sortBy (\a b -> compareString (Artifact.crateId a) (Artifact.crateId b)) (S.map S.snd closure)
+  let complete = \item -> do { digest <- Artifact.openMetadata item; H.right digest }
+  own <- complete iface
+  imports <- S.mapM complete dependencies
+  let association = Separate.pack ((:) own imports)
+  stored <- Artifact.readObject (consumer ++ ".mlfco") iface
+  object <- H.right stored
+  case object of
+    Artifact.OpenCrateObject _ current ->
+      H.assert (eqString association (Open.packageMetadata current)) "public-only dependency must have coincident complete and public associations"
+    _ -> H.fail "expected a checked open consumer"
 
 staleVisibility :: String -> IO ()
-staleVisibility directory = do
+staleVisibility scratch = do
+  directory <- canonicalPath scratch
   let library = directory ++ "/library"
   let consumer = directory ++ "/consumer"
+  let legacy = directory ++ "/legacy-consumer"
   let dependency = library ++ ".mlfci"
   let public = "f, Box(..), Render(..)"
   let buildLibrary = \exports value hidden -> compileFixture directory "visibility-library" "" [] library "A" (visibilityLibrary exports value hidden)
@@ -359,15 +471,20 @@ staleVisibility directory = do
   compileFixture directory "visibility-consumer" "Main" ((:) dependency []) consumer "Main"
     "module Main where\nimport A\nmain = case Box (render f) of { Box x -> x }\n"
   linkFixture (consumer ++ ".mlfci")
+  writeLegacyConsumer consumer legacy
+  linkFixture (legacy ++ ".mlfci")
   -- These change implementation objects and a private scheme, while every
   -- consumed public scheme, layout and source permission remains unchanged.
   buildLibrary public "43" "true"
   linkFixture (consumer ++ ".mlfci")
+  old <- Artifact.linkCheckedFile (legacy ++ ".mlfci")
+  expectOpenFailure (legacy ++ ".mlfco: open crate interface mismatch") old
   -- Keep the definitions, schemes and layouts. Only source visibility changes;
   -- constructor references have no imported term parameter to check instead.
   S.mapM_ (\exports -> do
     buildLibrary exports "43" "true"
-    rejectStaleFixture (consumer ++ ".mlfci"))
+    result <- Artifact.linkCheckedFile (consumer ++ ".mlfci")
+    expectOpenFailure "stale crate dependency interface: visibility-consumer requires a different visibility-library; recompile visibility-consumer" result)
     ((:) "Box(..), Render(..)" ((:) "f, Box, Render(..)" ((:) "f, Box(..), Render" [])))
   buildLibrary public "43" "true"
   let facade = directory ++ "/facade"
@@ -377,5 +494,64 @@ staleVisibility directory = do
   compileFixture directory "visibility-facade-consumer" "Main" ((:) (facade ++ ".mlfci") []) facadeConsumer "Main"
     "module Main where\nimport Facade\nmain = case Box (render f) of { Box x -> x }\n"
   linkFixture (facadeConsumer ++ ".mlfci")
-  buildLibrary public "44" "false"
+  -- The facade also retains the public contract across a private scheme edit.
+  buildLibrary public "44" "0"
   linkFixture (facadeConsumer ++ ".mlfci")
+  -- When a dependency had no non-exported bindings at write time, complete and
+  -- public associations coincide (same .mlfco bytes as previous writers), so
+  -- later private additions and edits continue linking under the public
+  -- contract while revoking a public export still fails closed.
+  let pubLib = directory ++ "/public-only-library"
+  let pubConsumer = directory ++ "/public-only-consumer"
+  let pubDep = pubLib ++ ".mlfci"
+  let pubExports = "f, Box(..)"
+  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicOnlyLibrary pubExports "42")
+  compileFixture directory "visibility-public-only-consumer" "Main" ((:) pubDep []) pubConsumer "Main"
+    "module Main where\nimport A\nmain = case Box f of { Box x -> x }\n"
+  assertCoincidentAssociation pubConsumer
+  linkFixture (pubConsumer ++ ".mlfci")
+  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary pubExports "43" "0")
+  linkFixture (pubConsumer ++ ".mlfci")
+  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary pubExports "44" "true")
+  linkFixture (pubConsumer ++ ".mlfci")
+  compileFixture directory "visibility-public-only-library" "" [] pubLib "A" (publicWithHiddenLibrary "Box(..)" "44" "true")
+  revoked <- Artifact.linkCheckedFile (pubConsumer ++ ".mlfci")
+  expectOpenFailure "stale crate dependency interface: visibility-public-only-consumer requires a different visibility-public-only-library; recompile visibility-public-only-consumer" revoked
+  -- Mixed two-dependency closure: the coincidence boundary applies to the
+  -- entire dependency closure at write time. When both A and B have no
+  -- non-exported bindings, associations coincide across private edits to A.
+  -- When sibling B already has a private binding at write time, a legacy
+  -- consumer retains its complete-closure digest and must be rebuilt even when
+  -- only A gains or changes a private binding, while the new consumer links.
+  let allPubA = directory ++ "/closure-all-public-a"
+  let allPubB = directory ++ "/closure-all-public-b"
+  let allPubConsumer = directory ++ "/closure-all-public-consumer"
+  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nf = 42\n"
+  compileFixture directory "visibility-closure-all-public-b" "" [] allPubB "B" "module B (g) where\ng = 1\n"
+  compileFixture directory "visibility-closure-all-public-consumer" "Main" ((:) (allPubA ++ ".mlfci") ((:) (allPubB ++ ".mlfci") [])) allPubConsumer "Main"
+    "module Main where\nimport A\nimport B\nmain = f + g\n"
+  assertCoincidentAssociation allPubConsumer
+  linkFixture (allPubConsumer ++ ".mlfci")
+  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nf = 42\nprivateA = 0\n"
+  linkFixture (allPubConsumer ++ ".mlfci")
+  compileFixture directory "visibility-closure-all-public-a" "" [] allPubA "A" "module A (f) where\nf = 42\nprivateA = true\n"
+  linkFixture (allPubConsumer ++ ".mlfci")
+  let mixA = directory ++ "/closure-mixed-a"
+  let mixB = directory ++ "/closure-mixed-b"
+  let mixConsumer = directory ++ "/closure-mixed-consumer"
+  let mixLegacy = directory ++ "/closure-mixed-legacy"
+  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nf = 42\n"
+  compileFixture directory "visibility-closure-mixed-b" "" [] mixB "B" "module B (g) where\ng = 1\nsecret = true\n"
+  compileFixture directory "visibility-closure-mixed-consumer" "Main" ((:) (mixA ++ ".mlfci") ((:) (mixB ++ ".mlfci") [])) mixConsumer "Main"
+    "module Main where\nimport A\nimport B\nmain = f + g\n"
+  writeLegacyObject mixConsumer mixLegacy
+  linkFixture (mixConsumer ++ ".mlfci")
+  linkFixture (mixLegacy ++ ".mlfci")
+  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nf = 42\nprivateA = 0\n"
+  linkFixture (mixConsumer ++ ".mlfci")
+  mixOld1 <- Artifact.linkCheckedFile (mixLegacy ++ ".mlfci")
+  expectOpenFailure (mixLegacy ++ ".mlfco: open crate interface mismatch") mixOld1
+  compileFixture directory "visibility-closure-mixed-a" "" [] mixA "A" "module A (f) where\nf = 42\nprivateA = true\n"
+  linkFixture (mixConsumer ++ ".mlfci")
+  mixOld2 <- Artifact.linkCheckedFile (mixLegacy ++ ".mlfci")
+  expectOpenFailure (mixLegacy ++ ".mlfco: open crate interface mismatch") mixOld2
