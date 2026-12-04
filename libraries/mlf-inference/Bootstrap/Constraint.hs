@@ -29,10 +29,10 @@ module Bootstrap.Constraint where {
   -- The file compiler owns one resolver snapshot. Its module handles remain
   -- meaningful only inside the current declaration binding environment.
   -- Public/manual inputs may combine snapshots and resolve their exact rows.
-  data CandidateMemo = SeparateEnvironments | SharedEnvironments (IntMap ResolvedCandidateEnvironment) |
-    BatchedEnvironments (IntMap ResolvedCandidateEnvironment);
+  data CandidateMemo = SeparateEnvironments | SharedEnvironments (ScopeOwnerTable ResolvedCandidateEnvironment) |
+    BatchedEnvironments (ScopeOwnerTable ResolvedCandidateEnvironment);
   candidateTable memo = case memo of {
-    SharedEnvironments table -> table; BatchedEnvironments table -> table; SeparateEnvironments -> IM.empty
+    SharedEnvironments table -> table; BatchedEnvironments table -> table; SeparateEnvironments -> emptyScopeOwnerTable
   };
   replaceCandidateTable memo table = case memo of {
     SharedEnvironments _ -> SharedEnvironments table; BatchedEnvironments _ -> BatchedEnvironments table;
@@ -74,7 +74,7 @@ module Bootstrap.Constraint where {
   -- installs a different slot table, whose memo lives only inside its body.
   withDeclarationScope action = WithCandidates (\solveGraph memo state -> case memo of {
     SeparateEnvironments -> runWithSolver solveGraph SeparateEnvironments action state;
-    _ -> case runWithSolver solveGraph (replaceCandidateTable memo IM.empty) action state of {
+    _ -> case runWithSolver solveGraph (replaceCandidateTable memo emptyScopeOwnerTable) action state of {
       Left message -> Left message;
       Right ((,,) value after _) -> Right ((,,) value after memo)
     }
@@ -275,6 +275,11 @@ module Bootstrap.Constraint where {
   desugar :: SExpr -> Core;
   desugar expression =
     case expression of {
+      SLocalLambda binder Nothing body -> CLocalLambda binder (desugar body);
+      SLocalLambda binder (Just annotation) body -> CLocalLambda binder
+        (CLocalLet binder (CApp (CCoerce annotation) (CLocalUse binder)) (desugar body));
+      SLocalUse binder -> CLocalUse binder;
+      SLocalLet binder value body -> CLocalLet binder (desugar value) (desugar body);
       SVar n -> CVar n;
       SGlobal i hint -> CGlobal i hint;
       SDeclScope [i] (SLam n (Just annotation) body) ->
@@ -312,12 +317,15 @@ module Bootstrap.Constraint where {
                 })
              alternatives);
       SDo _ _ -> desugar (Desugar.desugarDo expression);
+      SLocalRec definitions body -> CRec
+        (map (\((,,) binder mode rhs) -> (,,) (LocalRef binder) mode (recursiveRHS mode rhs)) definitions)
+        (desugar body);
       SLetRec definitions body ->
         CRec
           (map
              (\definition ->
                 case definition of {
-                  (,,) n annotation rhs -> (,,) n annotation (recursiveRHS annotation rhs)
+                  (,,) n annotation rhs -> (,,) (LexicalRef n) annotation (recursiveRHS annotation rhs)
                 })
              definitions)
           (desugar body);
@@ -331,7 +339,7 @@ module Bootstrap.Constraint where {
   generate expression = generateProgram (SProgram [] expression);
   generateProgram :: SProgram -> Either String Constraints;
   generateProgram = generateProgramWith SeparateEnvironments;
-  generateFileProgram = generateProgramWith (SharedEnvironments IM.empty);
+  generateFileProgram = generateProgramWith (SharedEnvironments emptyScopeOwnerTable);
   generateProgramWith memo program = do {
     constraints <- generateUncheckedProgramWith memo program;
     G.validateGraph (initialGraph constraints);
@@ -341,7 +349,7 @@ module Bootstrap.Constraint where {
   -- solver prepares and validates the same initial graph before using it.
   generateAndSolveFileProgram :: SProgram -> Either String ((,) Constraints Solver);
   generateAndSolveFileProgram program = do {
-    constraints <- generateUncheckedProgramWith (SharedEnvironments IM.empty) program;
+    constraints <- generateUncheckedProgramWith (SharedEnvironments emptyScopeOwnerTable) program;
     solved <- solveFileConstraints constraints;
     Right ((,) constraints solved)
   };
@@ -363,23 +371,37 @@ module Bootstrap.Constraint where {
         }
     };
   data BindingEnv = BindingEnv (Map String Binding) (Map (V.Index Declaration) Binding) |
-    ClosedPrimitiveScope BindingEnv;
+    LocalSlots (IntMap Binding) BindingEnv | ClosedPrimitiveScope BindingEnv;
   compareRefSlot a b = compareInt (V.toInt a) (V.toInt b);
-  compareTermRef a b = case (,) a b of {
-    (,) (LexicalRef x) (LexicalRef y) -> compareString x y;
-    (,) (DeclRef i _) (DeclRef j _) -> compareRefSlot i j;
-    (,) (LexicalRef _) _ -> 0 - 1;
-    _ -> 1
+  lookupTerm (LocalSlots slots inner) ref = case ref of {
+    LocalRef (Binder i _) -> IM.lookup (V.toInt i) slots;
+    _ -> lookupTerm inner ref
   };
   lookupTerm (ClosedPrimitiveScope env) ref = lookupTerm env ref;
   lookupTerm (BindingEnv locals globals) ref = case ref of {
+    LocalRef _ -> Nothing;
     LexicalRef n -> M.lookup compareString n locals;
     DeclRef i _ -> M.lookup compareRefSlot i globals
   };
+  bindTerm outer@(LocalSlots slots inner) ref value = case ref of {
+    LocalRef binder -> bindLocal binder value outer;
+    _ -> LocalSlots slots (bindTerm inner ref value)
+  };
   bindTerm (ClosedPrimitiveScope env) ref value = ClosedPrimitiveScope (bindTerm env ref value);
-  bindTerm (BindingEnv locals globals) ref value = case ref of {
+  bindTerm outer@(BindingEnv locals globals) ref value = case ref of {
+    LocalRef binder -> bindLocal binder value outer;
     LexicalRef n -> BindingEnv (M.insert compareString n value locals) globals;
     DeclRef i _ -> BindingEnv locals (M.insert compareRefSlot i value globals)
+  };
+  lookupLocal binder@(Binder i _) env = case env of {
+    LocalSlots slots _ -> IM.lookup (V.toInt i) slots;
+    ClosedPrimitiveScope inner -> lookupLocal binder inner;
+    BindingEnv _ _ -> Nothing
+  };
+  bindLocal binder@(Binder i _) value env = case env of {
+    LocalSlots slots base -> LocalSlots (IM.insert (V.toInt i) value slots) base;
+    ClosedPrimitiveScope inner -> ClosedPrimitiveScope (bindLocal binder value inner);
+    BindingEnv _ _ -> LocalSlots (IM.insert (V.toInt i) value IM.empty) env
   };
   bindTerms env entries = foldlStrict (\scope ((,) ref value) -> bindTerm scope ref value) env entries;
   isDeclarationRef ref = case ref of { DeclRef _ _ -> True; _ -> False };
@@ -397,24 +419,27 @@ module Bootstrap.Constraint where {
           Just ((,) name declared) -> Right (DeclaredEvidenceBinding role name declared);
           Nothing -> missing
         };
-        LexicalRef _ -> missing
+        _ -> missing
       }
   };
   resolveCandidateEnvironment = resolveCandidateEnvironmentIn M.empty;
   resolveCandidateEnvironmentIn imported env gen (CandidateEnvironment owner refs) =
-    WithCandidates (\_ memo state -> let {
-      resolve = traverseEither (evidenceBindingIn imported env) refs;
-      fresh rows = ResolvedCandidateEnvironment gen rows
-    } in case memo of {
-      SeparateEnvironments -> mapEither (\rows -> (,,) (fresh rows) state memo) resolve;
-      _ -> let { table = candidateTable memo } in case IM.lookup owner table of {
-        Just shared -> Right ((,,) shared state memo);
-        Nothing -> do {
-          -- Only declaration references belong to a module's immutable base.
-          ensure (all (compose isDeclarationRef snd) refs) "lexical binding in module evidence environment";
-          rows <- resolve;
-          let { shared = fresh rows; next = IM.insert owner shared table };
-          seq next (Right ((,,) shared state (replaceCandidateTable memo next)))
+    WithCandidates (\_ memo state -> do {
+      -- Only declaration references belong to a module's immutable base.
+      ensure (all (compose isDeclarationRef snd) refs) "lexical binding in module evidence environment";
+      let {
+        resolve = traverseEither (evidenceBindingIn imported env) refs;
+        fresh rows = ResolvedCandidateEnvironment gen rows
+      };
+      case memo of {
+        SeparateEnvironments -> mapEither (\rows -> (,,) (fresh rows) state memo) resolve;
+        _ -> let { table = candidateTable memo } in case Dependency.lookupScopeOwner owner table of {
+          Just shared -> Right ((,,) shared state memo);
+          Nothing -> do {
+            rows <- resolve;
+            let { shared = fresh rows; next = Dependency.insertScopeOwner owner shared table };
+            seq next (Right ((,,) shared state (replaceCandidateTable memo next)))
+          }
         }
       }
     });
@@ -506,6 +531,7 @@ module Bootstrap.Constraint where {
   };
   caseRefTerm :: TermRef -> Core;
   caseRefTerm ref = case ref of {
+    LocalRef b -> CLocalUse b;
     LexicalRef name -> CVar name; DeclRef i name -> CGlobal i name
   };
   stringArm :: Core -> Maybe ((,,,) TermRef TermRef String String);
@@ -679,14 +705,16 @@ module Bootstrap.Constraint where {
         -- The export does not exist until this group has finished solving.
         return (FVariable name (Just (Edge export root)))
       };
-      variable ref = case lookupTerm env ref of {
-          Nothing -> case ref of {
+      variable ref = readBinding (lookupTerm env ref) (case ref of {
+            LocalRef b -> failGenerate ("unbound variable: " ++ binderSpelling b);
             LexicalRef x -> case P.lookupPrimitive x of {
               Just primitive -> buildCoreUnderIn scopeRoot datatypes typeScope env gen root (CPrimitive primitive);
               Nothing -> failGenerate ("unbound variable: " ++ x)
             };
             DeclRef _ hint -> failGenerate ("unbound variable: " ++ hint)
-          };
+          });
+      readBinding binding missing = case binding of {
+          Nothing -> missing;
           Just (Mono name identity) ->
             do {
               equality root identity;
@@ -705,21 +733,23 @@ module Bootstrap.Constraint where {
           Just (RecursiveMono name shared export) -> recursiveVariable name shared export;
           Just (RecursiveDictionaryMono name shared export _) -> recursiveVariable name shared export
         };
-      lambda ref body =
+      lambda ref = lambdaWith (termRefName ref) (bindTerm env ref) (withBoundRef ref);
+      lambdaWith hint extend within body =
         do {
-          name <- freshName (termRefName ref);
+          name <- freshName hint;
           domain <- bottom;
           result <- bottom;
           setTag (GArr domain result);
-          body' <- withBoundRef ref (child (bindTerm env ref (Mono name domain)) body);
+          body' <- within (child (extend (Mono name domain)) body);
           e <- edge (generalization body') result;
           return (FLambda name domain body' e)
         };
-      binding ref a b =
+      binding ref = bindingWith (termRefName ref) (bindTerm env ref) (withBoundRef ref);
+      bindingWith hint extend within a b =
         do {
-          name <- freshName (termRefName ref);
+          name <- freshName hint;
           a' <- child env a;
-          b' <- withBoundRef ref (child (bindTerm env ref (Poly name (generalization a'))) b);
+          b' <- within (child (extend (Poly name (generalization a'))) b);
           e <- edge (generalization b') root;
           return (FBinding name a' b' e)
         };
@@ -735,7 +765,7 @@ module Bootstrap.Constraint where {
       -- These operands cannot flush the graph or issue a pattern projection.
       -- Bound the lookahead so nested calls take linear time to classify.
       simpleOperand depth operand = case operand of {
-        CVar _ -> True; CGlobal _ _ -> True; CPrimitive _ -> True; CConstructor _ -> True;
+        CLocalUse _ -> True; CVar _ -> True; CGlobal _ _ -> True; CPrimitive _ -> True; CConstructor _ -> True;
         CInt _ -> True; CString _ -> True; CBool _ -> True; CDouble _ -> True;
         CApplyDictionaries _ _ -> True;
         CApp f x -> depth > 0 && simpleOperand (depth - 1) f && simpleOperand (depth - 1) x;
@@ -744,7 +774,7 @@ module Bootstrap.Constraint where {
       -- An ordinary Poly binding already has its generalization. At a known
       -- arrow head, instantiate it once at this use's own fresh unary arrow.
       -- A later argument still instantiates the resulting expression normally.
-      variableApplication ref operand ordinary = fileApplication (case lookupTerm env ref of {
+      variableApplication binding operand ordinary = fileApplication (case binding of {
         Just (Poly name source) -> if not (simpleOperand 3 operand) then ordinary else do {
           graph <- getGraph;
           case G.tag (G.nodeAt graph (G.genRoot graph source)) of {
@@ -938,6 +968,7 @@ module Bootstrap.Constraint where {
       explicit refs = liftResult (mapEither FEvidence (traverseEither (evidenceBindingIn (snd scopeRoot) env) refs));
       wanted dictionary evidence =
         do {
+          resolved <- evidence;
           declaration <- liftResult (D.lookupDatatype datatypes dictionary);
           parameters <-
             mapM (\parameter -> newNode (G.bottomTag (snd parameter)) (Just (fst scopeRoot)) Flexible)
@@ -949,10 +980,13 @@ module Bootstrap.Constraint where {
             embed datatypes ps (SCon dictionary (map STVar (D.datatypeParameters declaration)));
           attach gen Flexible embedded;
           equality root embedded;
-          evidence
+          return resolved
         }
     } in
     case core of {
+      CLocalLambda binder body -> lambdaWith (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) body;
+      CLocalLet binder a b -> bindingWith (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) a b;
+      CLocalUse binder -> readBinding (lookupLocal binder env) (failGenerate ("unbound variable: " ++ binderSpelling binder));
       CVar x -> variable (LexicalRef x);
       CGivenScope names body -> do {
         givens <- liftResult (traverseEither (\name -> evidenceBinding env ((,) GivenEvidence (LexicalRef name))) names);
@@ -967,7 +1001,7 @@ module Bootstrap.Constraint where {
         (,) [i] (CLet x a b) -> binding (DeclRef i x) a b;
         (,) slots (CRec defs body) -> if length slots == length defs
           then withDeclarationScope (buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root
-            (zipWith (\i ((,,) n mode rhs) -> (,,) (DeclRef i n) mode rhs) slots defs) body)
+            (zipWith (\i ((,,) n mode rhs) -> (,,) (DeclRef i (termRefName n)) mode rhs) slots defs) body)
           else failGenerate "recursive declaration slot inventory mismatch";
         _ -> failGenerate "declaration scope requires a matching top-level binder"
       };
@@ -1007,8 +1041,9 @@ module Bootstrap.Constraint where {
         CPrimitive primitive -> convertedPrimitive primitive b (closedPrimitive primitive [b] ordinary);
         CApp (CPrimitive primitive) x -> closedPrimitive primitive [x,b] ordinary;
         CApp (CApp (CPrimitive primitive) x) y -> closedPrimitive primitive [x,y,b] ordinary;
-        CVar name -> variableApplication (LexicalRef name) b ordinary;
-        CGlobal i hint -> variableApplication (DeclRef i hint) b ordinary;
+        CLocalUse binder -> variableApplication (lookupLocal binder env) b ordinary;
+        CVar name -> variableApplication (lookupTerm env (LexicalRef name)) b ordinary;
+        CGlobal i hint -> variableApplication (lookupTerm env (DeclRef i hint)) b ordinary;
         _ -> ordinary
       };
       CApplyScopedDictionaries function arguments -> let {
@@ -1032,7 +1067,7 @@ module Bootstrap.Constraint where {
                       fresh = child env (CWantedScope dictionary candidates) };
                 value <- case (,) key previous of {
                   (,) (Just ((,) c t)) (Just ((,,,) pc pt po old)) ->
-                    if owner /= po || not (eqString c pc && eqString t pt) then fresh else do {
+                    if not (sameScopeOwner owner po) || not (eqString c pc && eqString t pt) then fresh else do {
                       resolved <- resolveCandidateEnvironmentIn (snd scopeRoot) env gen candidates;
                       case (,) old resolved of {
                         (,) (Typed _ (FScopedEvidence (ResolvedCandidateEnvironment previous _)))
@@ -1082,7 +1117,7 @@ module Bootstrap.Constraint where {
         _ -> ordinary
       }) ordinary;
       CApplyDictionaries function arguments -> let {
-        callee = case function of { LexicalRef name -> CVar name; DeclRef i hint -> CGlobal i hint };
+        callee = caseRefTerm function;
         dictionary name = case lookupTerm env (LexicalRef name) of {
           Just (Mono resolved domain) -> Right ((,) resolved domain);
           _ -> Left ()
@@ -1118,8 +1153,7 @@ module Bootstrap.Constraint where {
         _ -> ordinary
       };
       CLet x a b -> binding (LexicalRef x) a b;
-      CRec defs body -> buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root
-        (map (\((,,) n mode rhs) -> (,,) (LexicalRef n) mode rhs) defs) body;
+      CRec defs body -> buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root defs body;
       CWanted dictionary candidates -> wanted dictionary
         (explicit (map (\((,) role n) -> (,) role (LexicalRef n)) candidates));
       CWantedRefs dictionary candidates -> wanted dictionary (explicit candidates);
@@ -1306,6 +1340,9 @@ module Bootstrap.Constraint where {
     recursive refs defs body = hide refs (append (recursiveRefs body)
       (concatMap (\((,,) _ _ rhs) -> recursiveRefs rhs) defs))
   } in case core of {
+    CLocalLet binder rhs body -> append (recursiveRefs rhs) (hide [LocalRef binder] (recursiveRefs body));
+    CLocalLambda binder body -> hide [LocalRef binder] (recursiveRefs body);
+    CLocalUse binder -> [LocalRef binder];
     CVar n -> [LexicalRef n]; CGlobal i n -> [DeclRef i n];
     CLam n body -> hide [LexicalRef n] (recursiveRefs body);
     CBindDictionaries ns body -> hide (map LexicalRef ns) (recursiveRefs body);
@@ -1315,12 +1352,12 @@ module Bootstrap.Constraint where {
       (concatMap (\((,) _ (CandidateEnvironment _ refs)) -> map snd refs) arguments);
     CLet n a b -> append (recursiveRefs a) (hide [LexicalRef n] (recursiveRefs b));
     CCase a branches -> append (recursiveRefs a) (concatMap (\((,) pat b) ->
-      hide (map LexicalRef (Desugar.patternVariables pat)) (recursiveRefs b)) branches);
-    CRec defs b -> recursive (map (\((,,) n _ _) -> LexicalRef n) defs) defs b;
+      hide (Desugar.patternTermRefs pat) (recursiveRefs b)) branches);
+    CRec defs b -> recursive (map (\((,,) ref _ _) -> ref) defs) defs b;
     CDeclScope ids enclosed -> case (,) ids enclosed of {
       (,) [i] (CLam n b) -> hide [DeclRef i n] (recursiveRefs b);
       (,) [i] (CLet n a b) -> append (recursiveRefs a) (hide [DeclRef i n] (recursiveRefs b));
-      (,) slots (CRec defs b) -> recursive (zipWith (\i ((,,) n _ _) -> DeclRef i n) slots defs) defs b;
+      (,) slots (CRec defs b) -> recursive (zipWith (\i ((,,) n _ _) -> DeclRef i (termRefName n)) slots defs) defs b;
       _ -> []
     };
     CWanted _ candidates -> map (compose LexicalRef snd) candidates;
@@ -1330,19 +1367,7 @@ module Bootstrap.Constraint where {
     CChecked _ expression -> recursiveRefs (desugar expression);
     _ -> []
   };
-  -- Dense lexical ranks preserve the legacy DFS order; edges compare local
-  -- binders by spelling and global binders by declaration slot.
-  recursiveGroups [] = [];
-  recursiveGroups [member] = [[member]];
-  recursiveGroups definitions = let {
-    ref ((,,) name _ _) = name;
-    ordered = sortBy (\a b -> compareString (termRefName (ref a)) (termRefName (ref b))) definitions;
-    nodes = V.fromList ordered;
-    ranks = M.fromList compareTermRef (zip (map ref ordered) (V.indices nodes));
-    row ((,,) _ _ rhs) = V.fromList (map V.fromInt (IS.toAscList (IS.fromList
-      (map V.toInt (mapMaybe (\r -> M.lookup compareTermRef r ranks) (recursiveRefs rhs))))));
-    groups = Dependency.componentsById (Dependency.Rows (V.fromList (map row ordered))) (V.indices nodes)
-  } in map (\group -> map (V.at nodes) (sortBy (\i j -> compareInt (V.toInt i) (V.toInt j)) group)) groups;
+  recursiveGroups = Dependency.recursiveMemberGroups recursiveRefs;
   -- The spine is only a multi-root reachability anchor. It has no fresh leaf,
   -- and none of these arrows is used by an instance/equality constraint.
   recursiveAnchor :: Int -> [] Int -> Generate Int;
@@ -1441,11 +1466,11 @@ module Bootstrap.Constraint where {
     _ -> runWithSolver solveGraph memo ordinary state
   });
   recursiveDeclarations group = IS.fromList (mapMaybe (\((,,) ref _ _) -> case ref of {
-    DeclRef i _ -> Just (V.toInt i); LexicalRef _ -> Nothing
+    DeclRef i _ -> Just (V.toInt i); _ -> Nothing
   }) group);
   recursiveMentioned group = concatMap (\((,,) _ _ rhs) -> recursiveRefs rhs) group;
   recursiveDeclarationReads group = IS.fromList (mapMaybe (\ref -> case ref of {
-    DeclRef i _ -> Just (V.toInt i); LexicalRef _ -> Nothing
+    DeclRef i _ -> Just (V.toInt i); _ -> Nothing
   }) (recursiveMentioned group));
   independentRecursiveBatches groups = let {
     batch owners reads ordered remaining = case remaining of {
@@ -1468,9 +1493,10 @@ module Bootstrap.Constraint where {
     declared group = IS.size (recursiveDeclarations group) == length group;
     external ref = case ref of {
       DeclRef i _ -> IS.notMember (V.toInt i) declarations;
-      LexicalRef _ -> True
+      _ -> True
     };
     admit sources ref = case ref of {
+      LocalRef _ -> Left "batch requires closed declarations";
       LexicalRef name -> case (,) (lookupTerm scope ref) (P.lookupPrimitive name) of {
         (,) Nothing (Just _) -> Right sources;
         _ -> Left "batch requires closed declarations"
@@ -1729,10 +1755,13 @@ module Bootstrap.Constraint where {
       _ -> (,) [] signature
     };
   directed :: SType -> SExpr -> SExpr;
+  directed (SArrow domain result) (SLocalLambda binder annotation body) =
+    SLocalLambda binder (Just (fromMaybe (SAnnotation [] domain) annotation)) (directed result body);
   directed (SArrow domain result) (SLam x annotation body) =
     SLam x (Just (fromMaybe (SAnnotation [] domain) annotation)) (directed result body);
   -- Ordinary let infers/generalizes its RHS as before. Only its continuation
   -- is checked under the same expected type, including scoped skolems.
+  directed expected (SLocalLet binder rhs body) = SLocalLet binder rhs (directed expected body);
   directed expected (SLet name rhs body) = SLet name rhs (directed expected body);
   directed expected (SGivenScope names expression) = SGivenScope names (directed expected expression);
   directed expected (SDeclScope ids expression) = SDeclScope ids (directed expected expression);
@@ -1744,8 +1773,8 @@ module Bootstrap.Constraint where {
       name <- freshName hint;
       return (Just name)
     };
-  patternBindings :: [] (Maybe String) ->
-                     [] (Maybe XName) -> [] ((,) Int (Maybe XType)) -> [] ((,) String Binding);
+  patternBindings :: forall a. [] (Maybe a) ->
+                     [] (Maybe XName) -> [] ((,) Int (Maybe XType)) -> [] ((,) a Binding);
   patternBindings ((:) (Just original) originals) ((:) (Just resolved) names) ((:) ((,) identity declared) identities) =
     (:) ((,) original (case declared of {
       Nothing -> Mono resolved identity;
@@ -1754,39 +1783,37 @@ module Bootstrap.Constraint where {
   patternBindings ((:) _ originals) ((:) _ names) ((:) _ identities) =
     patternBindings originals names identities;
   patternBindings _ _ _ = [];
-  data PreparedBranch = PreparedBranch XPattern ([] ((,) String Binding)) Core ([] ((,) Int Int));
+  data PreparedBranch = PreparedBranch XPattern ([] ((,) (Either String Binder) Binding)) Core ([] ((,) Int Int));
   preparedProjections (PreparedBranch _ _ _ fields) = fields;
   prepareBranch :: DataEnv -> Int -> Int -> Map String Int ->
                    (,) SPattern Core -> Generate PreparedBranch;
   prepareBranch datatypes gen domain parameters alternative =
     case alternative of {
-      (,) pattern body ->
-        case pattern of {
-          SConstructorPattern constructor names -> do {
+      (,) pattern body -> let {
+        spelling ref = case ref of { Left n -> n; Right binder -> binderSpelling binder };
+        withSubject ref = do {
+          name <- freshName (spelling ref);
+          return (PreparedBranch (XDefaultPattern (Just name)) [(,) ref (Mono name domain)] body [])
+        };
+        withFields constructor names = do {
             declaration <- liftResult (D.lookupConstructor datatypes constructor);
             let { declared = D.constructorFields (snd declaration) };
             fields <- mapM (patternField datatypes parameters gen) declared;
-            let { used = catMaybes names };
-            unless (length used == length (nubBy eqString used))
+            let { hints = map (mapOptional spelling) names; used = catMaybes hints;
+              localSlots = mapMaybe (\entry -> case entry of { Just (Right (Binder i _)) -> Just (V.toInt i); _ -> Nothing }) names };
+            unless (length used == length (nubBy eqString used) && length localSlots == IS.size (IS.fromList localSlots))
               (failGenerate "duplicate pattern variable");
-            names' <- mapM freshOptional names;
+            names' <- mapM freshOptional hints;
             projections <- liftResult (mapM patternProjection (zip declared fields));
             return (PreparedBranch (XConstructorPattern constructor names')
               (patternBindings names names' fields) body (catMaybes projections))
-          };
-          SDefaultPattern name -> do {
-            resolvedName <- freshOptional name;
-            let {
-              bindings = case name of {
-                Nothing -> [];
-                Just original -> case resolvedName of {
-                  Nothing -> [];
-                  Just resolved -> (:) ((,) original (Mono resolved domain)) []
-                }
-              }
-            };
-            return (PreparedBranch (XDefaultPattern resolvedName) bindings body [])
-          };
+        }
+      } in case pattern of {
+          SLocalConstructorPattern constructor fields -> withFields constructor (map (mapOptional Right) fields);
+          SConstructorPattern constructor names -> withFields constructor (map (mapOptional Left) names);
+          SLocalVariablePattern binder -> withSubject (Right binder);
+          SDefaultPattern (Just hint) -> withSubject (Left hint);
+          SDefaultPattern Nothing -> return (PreparedBranch (XDefaultPattern Nothing) [] body []);
           _ -> failGenerate "surface pattern escaped lowering"
         }
     };
@@ -1809,7 +1836,10 @@ module Bootstrap.Constraint where {
     case prepared of {
       PreparedBranch pattern bindings body _ -> do {
         body' <- buildUnderIn scopeRoot datatypes typeScope gen
-          (bindTerms env (map (\((,) n binding) -> (,) (LexicalRef n) binding) bindings)) body;
+          (foldlStrict (\scope ((,) ref value) -> case ref of {
+            Left name -> bindTerm scope (LexicalRef name) value;
+            Right binder -> bindLocal binder value scope
+          }) env bindings) body;
         e <- edge (generalization body') root;
         return (Branch pattern body' e)
       }
@@ -1921,6 +1951,8 @@ module Bootstrap.Constraint where {
     };
   patternShape :: SPattern -> (,) (Maybe String) Int;
   patternShape (SConstructorPattern constructor names) = (,) (Just constructor) (length names);
+  patternShape (SLocalConstructorPattern constructor names) = (,) (Just constructor) (length names);
+  patternShape (SLocalVariablePattern _) = (,) Nothing 0;
   patternShape (SDefaultPattern _) = (,) Nothing 0;
   patternShape _ = panic "surface pattern escaped lowering";
   validateAnnotations datatypes expression = validateIn datatypes M.empty expression;
@@ -1943,9 +1975,16 @@ module Bootstrap.Constraint where {
         };
       _ -> Right scope
     };
+  validateLambda datatypes scope annotation body = do {
+    case annotation of { Nothing -> Right (); Just value -> validateAnnotation datatypes scope value };
+    validateIn datatypes scope body
+  };
   validateIn :: DataEnv -> Map String Kind -> SExpr -> Either String ();
   validateIn datatypes scope expression =
     case expression of {
+      SLocalLambda _ annotation body -> validateLambda datatypes scope annotation body;
+      SLocalUse _ -> Right ();
+      SLocalLet _ rhs body -> do { validateIn datatypes scope rhs; validateIn datatypes scope body };
       SVar _ -> Right ();
       SGlobal _ _ -> Right ();
       SApplyDictionaries _ _ -> Right ();
@@ -1964,14 +2003,7 @@ module Bootstrap.Constraint where {
       SWantedRefs dictionary candidates ->
         validateIn datatypes scope (SWanted dictionary (map (\((,) role ref) -> (,) role (termRefName ref)) candidates));
       SConstructor _ -> Right ();
-      SLam _ annotation body ->
-        do {
-          case annotation of {
-            Nothing -> Right ();
-            Just value -> validateAnnotation datatypes scope value
-          };
-          validateIn datatypes scope body
-        };
+      SLam _ annotation body -> validateLambda datatypes scope annotation body;
       SApp a b ->
         do {
           validateIn datatypes scope a;
@@ -2014,6 +2046,8 @@ module Bootstrap.Constraint where {
       SSourceDefinition _ -> Left "source definition provenance escaped class lowering";
       SCallSite _ _ _ -> Left "source call site escaped class lowering";
       SSharedBind _ _ _ _ _ -> Left "shared pattern bind escaped surface lowering";
+      SLocalRec defs body -> validateIn datatypes scope (SLetRec
+        (map (\((,,) b mode value) -> (,,) (binderSpelling b) mode value) defs) body);
       SLetRec definitions body ->
         do {
           mapM_

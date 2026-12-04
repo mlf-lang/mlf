@@ -114,6 +114,9 @@ normalizeExpr expression = case expression of
   T.SGivenScope names body -> T.SGivenScope names (normalizeExpr body)
   T.SWantedScope name env -> T.SWantedScope name env
   T.SWantedRefs name refs -> T.SWantedRefs name refs
+  T.SLocalLambda binder annotation body -> T.SLocalLambda binder annotation (normalizeExpr body)
+  T.SLocalLet binder rhs body -> T.SLocalLet binder (normalizeExpr rhs) (normalizeExpr body)
+  T.SLocalUse binder -> T.SLocalUse binder
   T.SVar name -> T.SVar name
   T.SConstructor name -> T.SConstructor name
   T.SLam name annotation body -> T.SLam name annotation (normalizeExpr body)
@@ -134,6 +137,7 @@ normalizeExpr expression = case expression of
   T.SEquations equations -> T.SEquations
     [(patterns, normalizeExpr body) | (patterns, body) <- equations]
   T.SLetRec bindings body -> T.SLetRec (map normalizeValue bindings) (normalizeExpr body)
+  T.SLocalRec bindings body -> T.SLocalRec (map normalizeValue bindings) (normalizeExpr body)
   T.SWanted name evidence -> T.SWanted name evidence
   T.SChecked ty body -> T.SChecked ty (normalizeExpr body)
   T.SSourceDefinition body -> T.SSourceDefinition (normalizeExpr body)

@@ -428,19 +428,44 @@ module Bootstrap.ArtifactStructure where {
   fromEvidenceRole :: W.Value -> Either String EvidenceRole;
   fromEvidenceRole value = S.bindEither (decodeValue ShapeEvidenceRole value) expectEvidenceRole;
 
+  toBinder :: Binder -> W.Value;
+  toBinder value = case value of {
+    Binder x0 x1 -> W.VNode 250 [toInt (V.toInt x0), toText x1]
+  };
+  fromBinder :: W.Value -> Either String Binder;
+  fromBinder value = S.bindEither (decodeValue ShapeBinder value) expectBinder;
+
+  toTermRef :: TermRef -> W.Value;
+  toTermRef value = case value of {
+    LexicalRef x0 -> W.VNode 251 [toText x0];
+    LocalRef x0 -> W.VNode 252 [toBinder x0];
+    DeclRef x0 x1 -> W.VNode 253 [toInt (V.toInt x0), toText x1]
+  };
+  fromTermRef :: W.Value -> Either String TermRef;
+  fromTermRef value = S.bindEither (decodeValue ShapeTermRef value) expectTermRef;
+
+  toScopeOwner :: ScopeOwner -> W.Value;
+  toScopeOwner value = case value of {
+    ModuleScope x0 -> W.VNode 254 [toInt (V.toInt x0)];
+    InstanceScope x0 -> W.VNode 255 [toInt (V.toInt x0)];
+    GlobalScope -> W.VNode 256 []
+  };
+  fromScopeOwner :: W.Value -> Either String ScopeOwner;
+  fromScopeOwner value = S.bindEither (decodeValue ShapeScopeOwner value) expectScopeOwner;
+
+  toCandidateEnvironment :: CandidateEnvironment -> W.Value;
+  toCandidateEnvironment value = case value of {
+    CandidateEnvironment x0 x1 -> W.VNode 257 [toScopeOwner x0, (toList (toPair toEvidenceRole toTermRef)) x1]
+  };
+  fromCandidateEnvironment :: W.Value -> Either String CandidateEnvironment;
+  fromCandidateEnvironment value = S.bindEither (decodeValue ShapeCandidateEnvironment value) expectCandidateEnvironment;
+
   toSExpr :: SExpr -> W.Value;
   toSExpr value = case value of {
-    SGlobal _ n -> toSExpr (SVar n);
-    SDeclScope _ b -> toSExpr b;
-    SGivenScope names body -> toSExpr (S.expandWantedScopes names body);
-    SWantedScope n env -> toSExpr (SWantedRefs n (wantedScopeRefs [] env));
-    SWantedRefs n xs -> toSExpr (SWanted n (S.namedCandidates xs));
     SVar x0 -> W.VNode 120 [toText x0];
     SConstructor x0 -> W.VNode 121 [toText x0];
     SLam x0 x1 x2 -> W.VNode 122 [toText x0, (toMaybe toSAnnotation) x1, toSExpr x2];
-    SBindDictionaries names body -> toSExpr (S.dictionaryAbstraction names body);
     SApp x0 x1 -> W.VNode 123 [toSExpr x0, toSExpr x1];
-    SApplyDictionaries f names -> toSExpr (S.dictionaryApplication f names);
     SLet x0 x1 x2 -> W.VNode 124 [toText x0, toSExpr x1, toSExpr x2];
     SAnn x0 x1 -> W.VNode 125 [toSExpr x0, toSAnnotation x1];
     SSignature x0 x1 -> W.VNode 126 [toSExpr x0, toSAnnotation x1];
@@ -457,7 +482,18 @@ module Bootstrap.ArtifactStructure where {
     SChecked x0 x1 -> W.VNode 137 [toSType x0, toSExpr x1];
     SSourceDefinition x0 -> W.VNode 138 [toSExpr x0];
     SCallSite x0 x1 x2 -> W.VNode 139 [toText x0, toSourceSpan x1, toSExpr x2];
-    SSharedBind x0 x1 x2 x3 x4 -> W.VNode 140 [toSPattern x0, toSExpr x1, toSExpr x2, toSExpr x3, toSExpr x4]
+    SSharedBind x0 x1 x2 x3 x4 -> W.VNode 140 [toSPattern x0, toSExpr x1, toSExpr x2, toSExpr x3, toSExpr x4];
+    SLocalLambda x0 x1 x2 -> W.VNode 260 [toBinder x0, (toMaybe toSAnnotation) x1, toSExpr x2];
+    SLocalLet x0 x1 x2 -> W.VNode 261 [toBinder x0, toSExpr x1, toSExpr x2];
+    SLocalRec x0 x1 -> W.VNode 262 [(toList (toTriple toBinder toRecursiveMode toSExpr)) x0, toSExpr x1];
+    SLocalUse x0 -> W.VNode 263 [toBinder x0];
+    SGlobal x0 x1 -> W.VNode 264 [toInt (V.toInt x0), toText x1];
+    SDeclScope x0 x1 -> W.VNode 265 [(toList toInt) (S.map V.toInt x0), toSExpr x1];
+    SGivenScope x0 x1 -> W.VNode 266 [(toList toText) x0, toSExpr x1];
+    SWantedScope x0 x1 -> W.VNode 267 [toText x0, toCandidateEnvironment x1];
+    SWantedRefs x0 x1 -> W.VNode 268 [toText x0, (toList (toPair toEvidenceRole toTermRef)) x1];
+    SBindDictionaries x0 x1 -> W.VNode 269 [(toList toText) x0, toSExpr x1];
+    SApplyDictionaries x0 x1 -> W.VNode 270 [toTermRef x0, (toList toText) x1]
   };
   fromSExpr :: W.Value -> Either String SExpr;
   fromSExpr value = S.bindEither (decodeValue ShapeSExpr value) expectSExpr;
@@ -470,11 +506,15 @@ module Bootstrap.ArtifactStructure where {
     SAnnotatedPattern x0 x1 -> W.VNode 153 [toText x0, toSAnnotation x1];
     SIntPattern x0 -> W.VNode 154 [toInt x0];
     SStringPattern x0 -> W.VNode 155 [toText x0];
-    SIndexedStringPattern text eq from -> toSPattern (SOverloadedStringPattern text (S.termRefName eq) (S.termRefName from));
-    SOverloadedStringPattern x0 x1 x2 -> W.VNode 156 [toSourceString x0, toText x1, toText x2];
+    SOverloadedStringPattern text equality conversion -> W.VNode 156 [toSourceString text, toText equality, toText conversion];
     SBoolPattern x0 -> W.VNode 157 [toBool x0];
     SAsPattern x0 x1 -> W.VNode 158 [toText x0, toSPattern x1];
-    SLazyPattern x0 -> W.VNode 159 [toSPattern x0]
+    SLazyPattern x0 -> W.VNode 159 [toSPattern x0];
+    SLocalConstructorPattern x0 x1 -> W.VNode 271 [toText x0, (toList (toMaybe toBinder)) x1];
+    SLocalVariablePattern x0 -> W.VNode 272 [toBinder x0];
+    SLocalAnnotatedPattern x0 x1 -> W.VNode 273 [toBinder x0, toSAnnotation x1];
+    SLocalAsPattern x0 x1 -> W.VNode 274 [toBinder x0, toSPattern x1];
+    SIndexedStringPattern x0 x1 x2 -> W.VNode 275 [toSourceString x0, toTermRef x1, toTermRef x2]
   };
   fromSPattern :: W.Value -> Either String SPattern;
   fromSPattern value = S.bindEither (decodeValue ShapeSPattern value) expectSPattern;
@@ -1019,6 +1059,10 @@ module Bootstrap.ArtifactStructure where {
     ShapeInterfaceInstance |
     ShapeRawUnitObject |
     ShapeDataContext |
+    ShapeBinder |
+    ShapeTermRef |
+    ShapeScopeOwner |
+    ShapeCandidateEnvironment |
     ShapeList DecodeShape |
     ShapePair DecodeShape DecodeShape |
     ShapeTriple DecodeShape DecodeShape DecodeShape |
@@ -1069,6 +1113,10 @@ module Bootstrap.ArtifactStructure where {
     DecodedInterfaceInstance SInstanceDecl |
     DecodedRawUnitObject Separate.UnitObject |
     DecodedDataContext ([] DataDecl) |
+    DecodedBinder Binder |
+    DecodedTermRef TermRef |
+    DecodedScopeOwner ScopeOwner |
+    DecodedCandidateEnvironment CandidateEnvironment |
     DecodedList ([] Decoded) |
     DecodedPair Decoded Decoded |
     DecodedTriple Decoded Decoded Decoded |
@@ -1129,6 +1177,10 @@ module Bootstrap.ArtifactStructure where {
     ShapeInterfaceInstance -> 42;
     ShapeRawUnitObject -> 43;
     ShapeDataContext -> 44;
+    ShapeBinder -> 45;
+    ShapeTermRef -> 46;
+    ShapeScopeOwner -> 47;
+    ShapeCandidateEnvironment -> 48;
     ShapeList _ -> 1001;
     ShapePair _ _ -> 1002;
     ShapeTriple _ _ _ -> 1003;
@@ -1879,6 +1931,39 @@ module Bootstrap.ArtifactStructure where {
   };
   fromGraphDataContext :: W.Graph -> Int -> Either String ([] DataDecl);
   fromGraphDataContext graph index = S.bindEither (decodeGraphValue ShapeDataContext graph index) expectDataContext;
+  expectSlot :: forall d. Decoded -> Either String (V.Index d);
+  expectSlot value = do {
+    n <- expectInt value;
+    if n < 0 then malformed "negative index slot" else Right (V.fromInt n)
+  };
+  expectBinder :: Decoded -> Either String Binder;
+  expectBinder value = case value of {
+    DecodedBinder result -> Right result;
+    _ -> malformed "typed Binder result"
+  };
+  fromGraphBinder :: W.Graph -> Int -> Either String Binder;
+  fromGraphBinder graph index = S.bindEither (decodeGraphValue ShapeBinder graph index) expectBinder;
+  expectTermRef :: Decoded -> Either String TermRef;
+  expectTermRef value = case value of {
+    DecodedTermRef result -> Right result;
+    _ -> malformed "typed TermRef result"
+  };
+  fromGraphTermRef :: W.Graph -> Int -> Either String TermRef;
+  fromGraphTermRef graph index = S.bindEither (decodeGraphValue ShapeTermRef graph index) expectTermRef;
+  expectScopeOwner :: Decoded -> Either String ScopeOwner;
+  expectScopeOwner value = case value of {
+    DecodedScopeOwner result -> Right result;
+    _ -> malformed "typed ScopeOwner result"
+  };
+  fromGraphScopeOwner :: W.Graph -> Int -> Either String ScopeOwner;
+  fromGraphScopeOwner graph index = S.bindEither (decodeGraphValue ShapeScopeOwner graph index) expectScopeOwner;
+  expectCandidateEnvironment :: Decoded -> Either String CandidateEnvironment;
+  expectCandidateEnvironment value = case value of {
+    DecodedCandidateEnvironment result -> Right result;
+    _ -> malformed "typed CandidateEnvironment result"
+  };
+  fromGraphCandidateEnvironment :: W.Graph -> Int -> Either String CandidateEnvironment;
+  fromGraphCandidateEnvironment graph index = S.bindEither (decodeGraphValue ShapeCandidateEnvironment graph index) expectCandidateEnvironment;
   expectList :: forall a. (Decoded -> Either String a) -> Decoded -> Either String ([] a);
   expectList decode value = case value of {
     DecodedList values -> expectListAt decode values [];
@@ -2539,6 +2624,61 @@ module Bootstrap.ArtifactStructure where {
             scheduleFields remaining 140 [(,) ShapeSPattern x0, (,) ShapeSExpr x1, (,) ShapeSExpr x2, (,) ShapeSExpr x3, (,) ShapeSExpr x4] rest values memo;
           _ -> malformed "SSharedBind arity"
         }
+        else if tag == 260 then case fields of {
+          [x0, x1, x2] ->
+            scheduleFields remaining 260 [(,) ShapeBinder x0, (,) (ShapeMaybe ShapeSAnnotation) x1, (,) ShapeSExpr x2] rest values memo;
+          _ -> malformed "SLocalLambda arity"
+        }
+        else if tag == 261 then case fields of {
+          [x0, x1, x2] ->
+            scheduleFields remaining 261 [(,) ShapeBinder x0, (,) ShapeSExpr x1, (,) ShapeSExpr x2] rest values memo;
+          _ -> malformed "SLocalLet arity"
+        }
+        else if tag == 262 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 262 [(,) (ShapeList (ShapeTriple ShapeBinder ShapeRecursiveMode ShapeSExpr)) x0, (,) ShapeSExpr x1] rest values memo;
+          _ -> malformed "SLocalRec arity"
+        }
+        else if tag == 263 then case fields of {
+          [x0] ->
+            scheduleFields remaining 263 [(,) ShapeBinder x0] rest values memo;
+          _ -> malformed "SLocalUse arity"
+        }
+        else if tag == 264 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 264 [(,) ShapeInt x0, (,) ShapeText x1] rest values memo;
+          _ -> malformed "SGlobal arity"
+        }
+        else if tag == 265 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 265 [(,) (ShapeList ShapeInt) x0, (,) ShapeSExpr x1] rest values memo;
+          _ -> malformed "SDeclScope arity"
+        }
+        else if tag == 266 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 266 [(,) (ShapeList ShapeText) x0, (,) ShapeSExpr x1] rest values memo;
+          _ -> malformed "SGivenScope arity"
+        }
+        else if tag == 267 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 267 [(,) ShapeText x0, (,) ShapeCandidateEnvironment x1] rest values memo;
+          _ -> malformed "SWantedScope arity"
+        }
+        else if tag == 268 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 268 [(,) ShapeText x0, (,) (ShapeList (ShapePair ShapeEvidenceRole ShapeTermRef)) x1] rest values memo;
+          _ -> malformed "SWantedRefs arity"
+        }
+        else if tag == 269 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 269 [(,) (ShapeList ShapeText) x0, (,) ShapeSExpr x1] rest values memo;
+          _ -> malformed "SBindDictionaries arity"
+        }
+        else if tag == 270 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 270 [(,) ShapeTermRef x0, (,) (ShapeList ShapeText) x1] rest values memo;
+          _ -> malformed "SApplyDictionaries arity"
+        }
         else malformed "SExpr tag";
       _ -> malformed "SExpr"
     };
@@ -2593,6 +2733,31 @@ module Bootstrap.ArtifactStructure where {
           [x0] ->
             scheduleFields remaining 159 [(,) ShapeSPattern x0] rest values memo;
           _ -> malformed "SLazyPattern arity"
+        }
+        else if tag == 271 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 271 [(,) ShapeText x0, (,) (ShapeList (ShapeMaybe ShapeBinder)) x1] rest values memo;
+          _ -> malformed "SLocalConstructorPattern arity"
+        }
+        else if tag == 272 then case fields of {
+          [x0] ->
+            scheduleFields remaining 272 [(,) ShapeBinder x0] rest values memo;
+          _ -> malformed "SLocalVariablePattern arity"
+        }
+        else if tag == 273 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 273 [(,) ShapeBinder x0, (,) ShapeSAnnotation x1] rest values memo;
+          _ -> malformed "SLocalAnnotatedPattern arity"
+        }
+        else if tag == 274 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 274 [(,) ShapeBinder x0, (,) ShapeSPattern x1] rest values memo;
+          _ -> malformed "SLocalAsPattern arity"
+        }
+        else if tag == 275 then case fields of {
+          [x0, x1, x2] ->
+            scheduleFields remaining 275 [(,) ShapeSourceString x0, (,) ShapeTermRef x1, (,) ShapeTermRef x2] rest values memo;
+          _ -> malformed "SIndexedStringPattern arity"
         }
         else malformed "SPattern tag";
       _ -> malformed "SPattern"
@@ -2890,6 +3055,52 @@ module Bootstrap.ArtifactStructure where {
         scheduleFields remaining 244 [(,) (ShapeList ShapeDataDecl) x0] rest values memo
         else malformed "datatype context tag";
       _ -> malformed "datatype context"
+    };
+    ShapeBinder -> case value of {
+      ViewNode tag [x0, x1] -> if tag == 250 then
+        scheduleFields remaining 250 [(,) ShapeInt x0, (,) ShapeText x1] rest values memo
+        else malformed "Binder tag";
+      _ -> malformed "Binder"
+    };
+    ShapeTermRef -> case value of {
+      ViewNode tag fields ->
+        if tag == 251 then case fields of {
+          [x0] -> scheduleFields remaining 251 [(,) ShapeText x0] rest values memo;
+          _ -> malformed "LexicalRef arity"
+        }
+        else if tag == 252 then case fields of {
+          [x0] -> scheduleFields remaining 252 [(,) ShapeBinder x0] rest values memo;
+          _ -> malformed "LocalRef arity"
+        }
+        else if tag == 253 then case fields of {
+          [x0, x1] -> scheduleFields remaining 253 [(,) ShapeInt x0, (,) ShapeText x1] rest values memo;
+          _ -> malformed "DeclRef arity"
+        }
+        else malformed "TermRef tag";
+      _ -> malformed "TermRef"
+    };
+    ShapeScopeOwner -> case value of {
+      ViewNode tag fields ->
+        if tag == 254 then case fields of {
+          [x0] -> scheduleFields remaining 254 [(,) ShapeInt x0] rest values memo;
+          _ -> malformed "ModuleScope arity"
+        }
+        else if tag == 255 then case fields of {
+          [x0] -> scheduleFields remaining 255 [(,) ShapeInt x0] rest values memo;
+          _ -> malformed "InstanceScope arity"
+        }
+        else if tag == 256 then case fields of {
+          [] -> scheduleFields remaining 256 [] rest values memo;
+          _ -> malformed "GlobalScope arity"
+        }
+        else malformed "ScopeOwner tag";
+      _ -> malformed "ScopeOwner"
+    };
+    ShapeCandidateEnvironment -> case value of {
+      ViewNode tag [x0, x1] -> if tag == 257 then
+        scheduleFields remaining 257 [(,) ShapeScopeOwner x0, (,) (ShapeList (ShapePair ShapeEvidenceRole ShapeTermRef)) x1] rest values memo
+        else malformed "CandidateEnvironment tag";
+      _ -> malformed "CandidateEnvironment"
     }
   };
   assembleDecoded :: Int -> [] Decoded -> Either String Decoded;
@@ -3990,6 +4201,191 @@ module Bootstrap.ArtifactStructure where {
         Right (DecodedDataContext (y0))
       };
       _ -> malformed "typed DataContext assembly"
+    }
+    else if tag == 250 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSlot x0;
+        y1 <- expectText x1;
+        Right (DecodedBinder (Binder y0 y1))
+      };
+      _ -> malformed "typed Binder assembly"
+    }
+    else if tag == 251 then case fields of {
+      [x0] -> do {
+        y0 <- expectText x0;
+        Right (DecodedTermRef (LexicalRef y0))
+      };
+      _ -> malformed "typed LexicalRef assembly"
+    }
+    else if tag == 252 then case fields of {
+      [x0] -> do {
+        y0 <- expectBinder x0;
+        Right (DecodedTermRef (LocalRef y0))
+      };
+      _ -> malformed "typed LocalRef assembly"
+    }
+    else if tag == 253 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSlot x0;
+        y1 <- expectText x1;
+        Right (DecodedTermRef (DeclRef y0 y1))
+      };
+      _ -> malformed "typed DeclRef assembly"
+    }
+    else if tag == 254 then case fields of {
+      [x0] -> do {
+        y0 <- expectSlot x0;
+        Right (DecodedScopeOwner (ModuleScope y0))
+      };
+      _ -> malformed "typed ModuleScope assembly"
+    }
+    else if tag == 255 then case fields of {
+      [x0] -> do {
+        y0 <- expectSlot x0;
+        Right (DecodedScopeOwner (InstanceScope y0))
+      };
+      _ -> malformed "typed InstanceScope assembly"
+    }
+    else if tag == 256 then case fields of {
+      [] -> Right (DecodedScopeOwner GlobalScope);
+      _ -> malformed "typed GlobalScope assembly"
+    }
+    else if tag == 257 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectScopeOwner x0;
+        y1 <- (expectList (expectPair expectEvidenceRole expectTermRef)) x1;
+        Right (DecodedCandidateEnvironment (CandidateEnvironment y0 y1))
+      };
+      _ -> malformed "typed CandidateEnvironment assembly"
+    }
+    else if tag == 260 then case fields of {
+      [x0, x1, x2] -> do {
+        y0 <- expectBinder x0;
+        y1 <- (expectMaybe expectSAnnotation) x1;
+        y2 <- expectSExpr x2;
+        Right (DecodedSExpr (SLocalLambda y0 y1 y2))
+      };
+      _ -> malformed "typed SLocalLambda assembly"
+    }
+    else if tag == 261 then case fields of {
+      [x0, x1, x2] -> do {
+        y0 <- expectBinder x0;
+        y1 <- expectSExpr x1;
+        y2 <- expectSExpr x2;
+        Right (DecodedSExpr (SLocalLet y0 y1 y2))
+      };
+      _ -> malformed "typed SLocalLet assembly"
+    }
+    else if tag == 262 then case fields of {
+      [x0, x1] -> do {
+        y0 <- (expectList (expectTriple expectBinder expectRecursiveMode expectSExpr)) x0;
+        y1 <- expectSExpr x1;
+        Right (DecodedSExpr (SLocalRec y0 y1))
+      };
+      _ -> malformed "typed SLocalRec assembly"
+    }
+    else if tag == 263 then case fields of {
+      [x0] -> do {
+        y0 <- expectBinder x0;
+        Right (DecodedSExpr (SLocalUse y0))
+      };
+      _ -> malformed "typed SLocalUse assembly"
+    }
+    else if tag == 264 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSlot x0;
+        y1 <- expectText x1;
+        Right (DecodedSExpr (SGlobal y0 y1))
+      };
+      _ -> malformed "typed SGlobal assembly"
+    }
+    else if tag == 265 then case fields of {
+      [x0, x1] -> do {
+        y0 <- (expectList expectSlot) x0;
+        y1 <- expectSExpr x1;
+        Right (DecodedSExpr (SDeclScope y0 y1))
+      };
+      _ -> malformed "typed SDeclScope assembly"
+    }
+    else if tag == 266 then case fields of {
+      [x0, x1] -> do {
+        y0 <- (expectList expectText) x0;
+        y1 <- expectSExpr x1;
+        Right (DecodedSExpr (SGivenScope y0 y1))
+      };
+      _ -> malformed "typed SGivenScope assembly"
+    }
+    else if tag == 267 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectText x0;
+        y1 <- expectCandidateEnvironment x1;
+        Right (DecodedSExpr (SWantedScope y0 y1))
+      };
+      _ -> malformed "typed SWantedScope assembly"
+    }
+    else if tag == 268 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectText x0;
+        y1 <- (expectList (expectPair expectEvidenceRole expectTermRef)) x1;
+        Right (DecodedSExpr (SWantedRefs y0 y1))
+      };
+      _ -> malformed "typed SWantedRefs assembly"
+    }
+    else if tag == 269 then case fields of {
+      [x0, x1] -> do {
+        y0 <- (expectList expectText) x0;
+        y1 <- expectSExpr x1;
+        Right (DecodedSExpr (SBindDictionaries y0 y1))
+      };
+      _ -> malformed "typed SBindDictionaries assembly"
+    }
+    else if tag == 270 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectTermRef x0;
+        y1 <- (expectList expectText) x1;
+        Right (DecodedSExpr (SApplyDictionaries y0 y1))
+      };
+      _ -> malformed "typed SApplyDictionaries assembly"
+    }
+    else if tag == 271 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectText x0;
+        y1 <- (expectList (expectMaybe expectBinder)) x1;
+        Right (DecodedSPattern (SLocalConstructorPattern y0 y1))
+      };
+      _ -> malformed "typed SLocalConstructorPattern assembly"
+    }
+    else if tag == 272 then case fields of {
+      [x0] -> do {
+        y0 <- expectBinder x0;
+        Right (DecodedSPattern (SLocalVariablePattern y0))
+      };
+      _ -> malformed "typed SLocalVariablePattern assembly"
+    }
+    else if tag == 273 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectBinder x0;
+        y1 <- expectSAnnotation x1;
+        Right (DecodedSPattern (SLocalAnnotatedPattern y0 y1))
+      };
+      _ -> malformed "typed SLocalAnnotatedPattern assembly"
+    }
+    else if tag == 274 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectBinder x0;
+        y1 <- expectSPattern x1;
+        Right (DecodedSPattern (SLocalAsPattern y0 y1))
+      };
+      _ -> malformed "typed SLocalAsPattern assembly"
+    }
+    else if tag == 275 then case fields of {
+      [x0, x1, x2] -> do {
+        y0 <- expectSourceString x0;
+        y1 <- expectTermRef x1;
+        y2 <- expectTermRef x2;
+        Right (DecodedSPattern (SIndexedStringPattern y0 y1 y2))
+      };
+      _ -> malformed "typed SIndexedStringPattern assembly"
     }
     else malformed "typed assembly tag";
   -- Exact body produced by Separate.stripInstance, without a non-tail map.

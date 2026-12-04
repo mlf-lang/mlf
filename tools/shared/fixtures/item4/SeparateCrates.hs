@@ -9,6 +9,7 @@ import qualified Bootstrap.Types as T
 import qualified Bootstrap.Parser as P
 import qualified Bootstrap.Crate as C
 import qualified Bootstrap.CrateArtifact as A
+import qualified Bootstrap.CrateSession as S
 import qualified Bootstrap.Runtime as R
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
@@ -31,15 +32,17 @@ compile base name entry exports body deps = compileText base name entry T.NoImpl
 compileText base name entry mode text deps = do
   let extension = if "-- mlf:syntax" `isPrefixOf` B.unpack text then ".hs" else ".emlf"
       path = B.literal (base ++ "/" ++ name ++ extension)
+      prefix = B.literal (base ++ "/" ++ name)
       spec = C.CrateSpec (B.literal ("item4:" ++ name)) (B.literal entry) mode
         (list [(,) (B.literal name) path]) (list [p | (p,_) <- deps])
         (B.literal (base ++ "/cache-" ++ name)) (B.literal (base ++ "/builtin"))
       interfaces = list [(,) p (A.objectInterface o) | (p,o) <- deps]
   writeFile (B.unpack path) (B.unpack text)
   parsed <- C.loadSourcesInPackage (C.specIdentity spec) (C.specSources spec) >>= expect "load own source with crate package identity"
-  prepared <- expect "prepare against metadata" (C.prepareCrate spec interfaces parsed)
-  (,) obj _ <- C.compilePrepared spec interfaces prepared >>= expect "compile separate crate"
-  roundtrip obj
+  S.compileSources spec parsed interfaces prefix >>= expect "compile separate crate"
+  iface <- A.readInterface (B.v_concatString prefix ".mlfci") >>= expect "read published interface"
+  _ <- expect "decode interface" (A.decodeInterface (A.encodeInterface iface))
+  A.readObject (B.v_concatString prefix ".mlfco") iface >>= expect "read published open object"
 value objects root = do
   term <- expect "link decoded objects" (A.linkObjects (list objects) (A.crateId (A.objectInterface root)))
   (,) env _ <- expect "prepare runtime" (R.prepare False term)
@@ -57,8 +60,9 @@ main = do
     B.unpack (Q.queryKey "fixed-crate" "compiler" (Modules.sourceValues keyB) [] [])
   putStrLn "BEGIN compile and roundtrip builtin"
   builtin <- expect "compile builtin" A.builtinPrelude >>= roundtrip
-  let bp = B.literal (base ++ "/builtin.mlfi")
-      pp = B.literal (base ++ "/provider.mlfi")
+  A.writeObjectEither (B.literal (base ++ "/builtin")) builtin >>= expect "write builtin"
+  let bp = B.literal (base ++ "/builtin.mlfci")
+      pp = B.literal (base ++ "/Provider.mlfci")
   let oldBuiltin (A.CrateInterface _ deps ms es reach ds cs instances lowered bindings entry objectHash protection) = A.CrateInterface "mlf:builtin-shared-haskell-v1:8" deps ms es reach ds cs instances lowered bindings entry objectHash protection
       stalePath = B.literal (base ++ "/stale-builtin8.mlfci")
   writeFile (B.unpack stalePath) (B.unpack (A.encodeInterface (oldBuiltin (A.objectInterface builtin))))
@@ -74,7 +78,7 @@ main = do
   _ <- checkFacade "ViaSelective" T.NoImplicitPrelude "import Prelude (IO, Int, Char, Monad, return, (>>=), Eq, (==), IsString, fromString)" [(bp,builtin)]
   _ <- checkFacade "ViaHiding" T.NoImplicitPrelude "import Prelude hiding (Monad, return, bind)\nimport MLF.Primitive (Monad, return, bind)" [(bp,builtin)]
   facade <- compileText base "Facade" "" T.NoImplicitPrelude "module Facade (module P) where\nimport Prelude as P\n" [(bp,builtin)]
-  _ <- checkFacade "ViaReexport" T.NoImplicitPrelude "import Facade" [(bp,builtin),(B.literal (base ++ "/facade.mlfci"),facade)]
+  _ <- checkFacade "ViaReexport" T.NoImplicitPrelude "import Facade" [(bp,builtin),(B.literal (base ++ "/Facade.mlfci"),facade)]
   putStrLn "BEGIN compile producer"
   provider <- compile base "Provider" "" " (who, Choice(Only), makeOther)"
     "who :: HasCallStack => [Char]\nwho = helper\nhelper :: HasCallStack => [Char]\nhelper = prettyCallStack callStack\ndata Choice = Only | Other\nmakeOther :: IO Choice\nmakeOther = pure Other" [(bp,builtin)]
@@ -98,7 +102,7 @@ main = do
     "module UnsignedProvider (Capture(..)) where\nimport MLF.Primitive\nclass Capture a where { capture :: HasCallStack => a -> [Char] }\nunsigned = prettyCallStack callStack\ninstance Capture Int where { capture _ = unsigned }" [(bp,builtin)]
   unsignedConsumer <- compile base "UnsignedConsumer" "UnsignedConsumer" ""
     "import UnsignedProvider (Capture(..))\nmain = textFromChars (capture (42 :: Int))"
-    [(bp,builtin),(B.literal (base ++ "/unsigned-provider.mlfci"),unsignedProvider)]
+    [(bp,builtin),(B.literal (base ++ "/UnsignedProvider.mlfci"),unsignedProvider)]
   (_,unsignedStack) <- value [builtin,unsignedProvider,unsignedConsumer] unsignedConsumer
   check "separate managed instance preserves unsigned source-helper empty stack" $ case unsignedStack of
     R.RString text -> null (B.unpack text)
@@ -114,7 +118,7 @@ main = do
   putStrLn "BEGIN custom Eq/IsString producer and consumer"
   literalProvider <- compile base "LiteralProvider" "" " (Key(..), key, glyphs)"
     "data Key = Key Int\ninstance Eq Key where { (==) (Key a) (Key b) = a == b }\ninstance IsString Key where { fromString _ = Key 7 }\nkey = Key 7\nglyphs :: [Char]\nglyphs = \"\\xD800\\&\\x10FFFF\"" [(bp,builtin)]
-  let lp = B.literal (base ++ "/literal-provider.mlfi")
+  let lp = B.literal (base ++ "/LiteralProvider.mlfci")
   literalConsumer <- compile base "LiteralConsumer" "LiteralConsumer" ""
     "import LiteralProvider (Key(..), key)\nmain = case (key,42) of { (\"a\",0) -> 0; (\"b\",x) -> x; _ -> 99 }"
     [(bp,builtin),(lp,literalProvider)]

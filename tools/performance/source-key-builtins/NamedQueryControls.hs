@@ -2,9 +2,9 @@
 module NamedQueryControls (checkBuiltinDictionary, checkRejections) where
 
 import Prelude
-import Control.Exception (SomeException, displayException, evaluate, try)
-import Control.Monad (forM_, unless)
-import Data.List (isInfixOf)
+import Control.Exception (SomeException, displayException, evaluate, fromException, try)
+import Control.Monad (unless)
+import MLF.Host.Base (HostError(..))
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as Structure
 import qualified Bootstrap.Data as D
@@ -30,7 +30,11 @@ checkRejections :: (T.SExpr -> a) -> (T.SExpr -> b) -> (T.SExpr -> c)
 checkRejections encode key canonical encodePattern canonicalPattern = do
   let payload = errorWithoutStackTrace "unsupported constructor payload was forced"
       expressions =
-        [ T.SGlobal payload payload
+        [ T.SLocalLambda payload payload payload
+        , T.SLocalLet payload payload payload
+        , T.SLocalRec payload payload
+        , T.SLocalUse payload
+        , T.SGlobal payload payload
         , T.SDeclScope payload payload
         , T.SWantedRefs payload payload
         , T.SWantedScope payload payload
@@ -38,20 +42,25 @@ checkRejections encode key canonical encodePattern canonicalPattern = do
         , T.SApplyDictionaries payload payload
         , T.SBindDictionaries payload payload
         ]
-      pattern = T.SIndexedStringPattern payload payload payload
-  forM_ expressions $ \expression -> do
-    rejects (encode expression)
-    rejects (key expression)
-    rejects (canonical expression)
-  rejects (encodePattern pattern)
-  rejects (canonicalPattern pattern)
-  pure (length expressions * 3 + 2)
+      patterns =
+        [ T.SIndexedStringPattern payload payload payload
+        , T.SLocalAsPattern payload payload
+        , T.SLocalVariablePattern payload
+        , T.SLocalConstructorPattern payload payload
+        , T.SLocalAnnotatedPattern payload payload
+        ]
+      expressionChecks expression =
+        [rejects (encode expression), rejects (key expression), rejects (canonical expression)]
+      patternChecks pattern =
+        [rejects (encodePattern pattern), rejects (canonicalPattern pattern)]
+  length <$> sequence (concatMap expressionChecks expressions ++ concatMap patternChecks patterns)
 
 rejects :: a -> IO ()
 rejects value = do
   outcome <- try (evaluate value >> pure ()) :: IO (Either SomeException ())
   case outcome of
     Left exception
-      | "indexed syntax outside named query domain" `isInfixOf` displayException exception -> pure ()
+      | Just (HostError message) <- fromException exception
+      , message == "indexed syntax outside named query domain" -> pure ()
       | otherwise -> fail ("wrong query oracle rejection: " ++ displayException exception)
     Right () -> fail "named query oracle accepted an unsupported constructor"

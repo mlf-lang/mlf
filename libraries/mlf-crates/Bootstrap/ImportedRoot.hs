@@ -219,7 +219,7 @@ module Bootstrap.ImportedRoot
     values = Dependency.valueOccurrences False False inner;
     candidates = IS.difference (declared allReads) (declared values);
     names = S.fromList compareString (mapMaybe (\ref -> case ref of {
-      LexicalRef name -> Just name; DeclRef _ _ -> Nothing
+      LexicalRef name -> Just name; _ -> Nothing
     }) values)
   } in M.fromList compareString (mapMaybe (\((,) slot p@((,) name _)) ->
     if IS.member (V.toInt slot) candidates && not (S.member compareString name names)
@@ -350,9 +350,9 @@ module Bootstrap.ImportedRoot
   -- the entire checked file wrapper on rejection, through its original order.
   finishFileImportsIn known inputs lowered = let {
     run compact memo = finishFileImportsUsing compact known memo inputs lowered;
-    batches = C.BatchedEnvironments IM.empty;
+    batches = C.BatchedEnvironments emptyScopeOwnerTable;
     original = case run False batches of {
-      Right result -> Right result; Left _ -> run False (C.SharedEnvironments IM.empty)
+      Right result -> Right result; Left _ -> run False (C.SharedEnvironments emptyScopeOwnerTable)
     }
   } in case known of {
     Nothing -> original;

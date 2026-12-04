@@ -3,6 +3,40 @@ import json
 from pathlib import Path
 import subprocess
 
+from crates import crate_cli, frame
+
+
+def check_declaration_order(folder, compiler):
+    folder.mkdir()
+    checked = crate_cli.stage(crate_cli.detect(compiler), "checked")
+    fixtures = Path(__file__).resolve().with_name("declaration-order")
+    # Independent recursive definitions are checked in the same order after
+    # a source permutation. A call from left to right changes which pattern
+    # error is reported first.
+    signature = "recursive definition Main.right requires an explicit closed signature"
+    expected = {
+        "independent-left-first": signature,
+        "independent-right-first": signature,
+        "reversed": "constructor pattern arity mismatch: Main.A",
+        "nested": "constructor pattern arity mismatch: Main.B",
+    }
+    failures = []
+    for case, message in expected.items():
+        work = folder / case
+        work.mkdir()
+        source = fixtures / case / "Main.emlf"
+        spec = work / "crate.spec"
+        spec.write_text(frame(["MLF-CRATE-1", "inventory-order", "Main", "true",
+                               frame([frame(["Main", str(source)])]), "",
+                               str(work / "cache"), str(work / "builtin")]))
+        result = subprocess.run([compiler, *checked, spec, "-o", work / "unit"],
+                                capture_output=True, timeout=360)
+        if (result.returncode, result.stdout, result.stderr) != (1, b"", (message + "\n").encode()):
+            failures.append(f"{case}: exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}")
+    if failures:
+        raise ValueError(f"{compiler} declaration diagnostics:\n" + "\n".join(failures))
+    return expected
+
 
 def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = None):
     from test_direct import dependency_diagnostics
@@ -49,4 +83,7 @@ def check_diagnostics(folder: Path, compiler: Path, reference: Path | None = Non
     ]:
         shared.write_text(header + fallback + " }; main = pick }\n")
         expect(shared, label, expected)
+    if reference is not None:
+        check_declaration_order(folder / "declaration-order-reference", reference)
+    results.update(check_declaration_order(folder / "declaration-order", compiler))
     (folder / "diagnostics.json").write_text(json.dumps(results, indent=2) + "\n")

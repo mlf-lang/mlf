@@ -10,6 +10,7 @@ module Bootstrap.InferenceUnit where {
   import qualified Bootstrap.Set as S;
   import qualified Bootstrap.Surface as Surface;
   import qualified Bootstrap.Dependency as Dependency;
+  import qualified Bootstrap.Desugar as Desugar;
   import qualified Bootstrap.IndexVec as V;
   import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.IntMap as IM;
@@ -148,6 +149,9 @@ module Bootstrap.InferenceUnit where {
   lowerBoundWithImports conventions externals datatypes classes closedInstances valueScopes instanceScopes body = do {
     (,) lowered generation <- Classes.lowerSeparateClassesAndSlotsWithImports conventions externals (map fst closedInstances) valueScopes
       instanceScopes (SClassProgram datatypes classes (map snd closedInstances) body);
+    collectLoweredDeclarations externals generation lowered
+  };
+  collectLoweredDeclarations externals generation lowered =
     case lowered of {
       (,) (SProgram ds expression) names -> case generation of {
         Nothing -> do {
@@ -167,8 +171,7 @@ module Bootstrap.InferenceUnit where {
         }
       };
       _ -> Left "class lowering did not produce core crate declarations"
-    }
-  };
+    };
   extractIndexedDeclarations symbols expression result = case expression of {
     SConstructor n -> if eqString n "()" then Right (reverse result) else Left "invalid lowered declaration terminator";
     SDeclScope ids group -> let {
@@ -460,7 +463,7 @@ module Bootstrap.InferenceUnit where {
       let { expected = Elaborate.typeAt graph root;
         compile ty = case ty of {
           XForall variable XBot body -> mapEither (XTypeAbs variable XBot) (compile body);
-          _ -> signedApplicationSpineUsing (\n _ -> XVarTerm n) signedLocalBody
+          _ -> signedApplicationSpineUsing (\n _ -> XVarTerm n) signedLocalBodyReading
             (V.toInt owner) M.empty M.empty 1 ty implementation
         }
       };
@@ -475,11 +478,14 @@ module Bootstrap.InferenceUnit where {
     _ -> Left "ordinary local elaboration required"
   };
   signedLocalBody :: Map Int XTerm -> Map String XTerm -> SExpr -> Either String XTerm;
-  signedLocalBody globals names expression = let {
-    child = signedLocalBody globals names;
+  signedLocalBody = signedLocalBodyReading IM.empty;
+  signedLocalBodyReading :: IntMap XTerm -> Map Int XTerm -> Map String XTerm -> SExpr -> Either String XTerm;
+  signedLocalBodyReading locals globals names expression = let {
+    child = signedLocalBodyReading locals globals names;
     use binding = case binding of { Just term -> Right term; Nothing -> Left "unknown signed local variable" }
   } in case expression of {
     SApp f a -> do { x <- child f; y <- child a; Right (XApp x y) };
+    SLocalUse (Binder i _) -> use (IM.lookup (V.toInt i) locals);
     SGlobal i _ -> use (M.lookup compareInt (V.toInt i) globals);
     SVar name -> if eqString name "$MLF.Stack.callStack" then Left "managed call stack requires evidence"
       else use (M.lookup compareString name names);
@@ -531,29 +537,57 @@ module Bootstrap.InferenceUnit where {
   };
   -- Source inference can remove vacuous quantifiers and reorder a prefix.
   -- With one used star-kinded variable the declared prefix is canonical.
-  signedDataValue expected value = case (,) expected value of {
-    (,) (XForall variable XBot body@(XArrow input output)) (SLam argument Nothing expression) -> do {
-      ensure (dataMonotype input && dataMonotype output &&
-        S.member T.compareTyVar variable (T.freeVars body)) "data declaration needs one used type parameter";
-      let { binder = XName 1 argument };
-      term <- signedDataBody binder output expression;
-      Right (XTypeAbs variable XBot (XAbs binder input term))
-    };
+  signedDataValue expected value = let {
+    lambda slot argument expression = case expected of {
+      XForall variable XBot body@(XArrow input output) -> do {
+        ensure (dataMonotype input && dataMonotype output &&
+          S.member T.compareTyVar variable (T.freeVars body)) "data declaration needs one used type parameter";
+        let { binder = XName 1 argument };
+        term <- signedDataBody slot binder output expression;
+        Right (XTypeAbs variable XBot (XAbs binder input term))
+      };
+      _ -> Left "signed data declaration needs a singly quantified function"
+    }
+  } in case value of {
+    SLocalLambda (Binder i argument) Nothing expression -> lambda (Just (V.toInt i)) argument expression;
+    SLam argument Nothing expression -> lambda Nothing argument expression;
     _ -> Left "signed data declaration needs a singly quantified function"
   };
-  signedDataBody binder expected expression = let {
-    local name = eqString name (X.nameHint binder);
+  signedDataBody slot binder expected expression = let {
+    localNode node = case (,) slot node of {
+      (,) (Just i) (SLocalUse (Binder j _)) -> i == V.toInt j;
+      (,) Nothing (SVar name) -> eqString name (X.nameHint binder);
+      _ -> False
+    };
     constructor arguments node = case node of {
       SConstructor name -> case expected of {
         XCon _ types -> Right (foldlStrict XApp (XConstructor name types) arguments);
         _ -> Left "constructor result requires a datatype"
       };
-      SApp function (SVar name) -> if local name
+      SApp function argument -> if localNode argument
         then constructor ((:) (XVarTerm binder) arguments) function
         else Left "unknown constructor argument";
       _ -> Left "ordinary constructor elaboration required"
     };
     branch ((,) reversed serial) alternative = case alternative of {
+      SAlternative (SLocalConstructorPattern name bindings) (SLocalUse (Binder selected _)) -> let {
+        make i item = case item of {
+          Nothing -> Nothing;
+          Just (Binder j hint) -> Just ((,) (V.toInt j) (XName (advanceIdentity serial i) hint))
+        };
+        entries = mapIndexed make bindings;
+        fields = map (mapOptional snd) entries;
+        named = concatMap maybeToList entries
+      } in do {
+        ensure (IS.size (IS.fromList (map fst named)) == length named
+          && S.size (S.fromList compareString (map (compose X.nameHint snd) named)) == length named)
+          "duplicate data pattern variable";
+        case filter (\entry -> fst entry == V.toInt selected) named of {
+          [(,) _ found] -> Right ((,) ((:) (XAlternative (XConstructorPattern name fields) (XVarTerm found)) reversed)
+            (advanceIdentity serial (length bindings)));
+          _ -> Left "data projection needs a bound field"
+        }
+      };
       SAlternative (SConstructorPattern name bindings) (SVar selected) -> let {
         make i item = case item of { Nothing -> Nothing; Just hint -> Just (XName (advanceIdentity serial i) hint) };
         fields = mapIndexed make bindings;
@@ -570,8 +604,8 @@ module Bootstrap.InferenceUnit where {
       _ -> Left "ordinary case elaboration required"
     }
   } in case expression of {
-    SCase (SVar name) alternatives -> do {
-      ensure (local name && not (null alternatives)) "data case requires its argument";
+    SCase subject alternatives -> do {
+      ensure (localNode subject && not (null alternatives)) "data case requires its argument";
       (,) reversed _ <- foldM branch ((,) [] 2) alternatives;
       Right (XCase (XVarTerm binder) expected (reverse reversed))
     };
@@ -595,12 +629,12 @@ module Bootstrap.InferenceUnit where {
       ensure (M.size globals == count && M.size names == count && not (M.member compareInt identity globals)
         && not (M.member compareString exported names)) "signed application needs distinct parameters";
       result <- if all (compose monomorphicTarget snd) bindings
-        then signedApplicationSpine identity (M.map term globals) (M.map term names) serial expected expression
+        then signedApplicationSpine identity (M.map term globals) M.empty serial expected expression
         else do {
           ensure (all (\binding -> case scoped binding of { SignedUnsupported -> False; _ -> True }) bindings)
             "signed application needs ground or unary parameters";
-          signedApplicationSpineUsing (\n ty -> SignedValue (XVarTerm n) ty) signedInstanceTerm
-            identity (M.map scoped globals) (M.map scoped names) serial expected expression
+          signedApplicationSpineUsing (\n ty -> SignedValue (XVarTerm n) ty) signedInstanceTermReading
+            identity (M.map scoped globals) M.empty serial expected expression
         };
       env <- Open.environmentUsing known declarations;
       fragment <- Open.check env bindings (XLet (XName count exported) result (XConstructor "()" []));
@@ -611,15 +645,25 @@ module Bootstrap.InferenceUnit where {
     };
     _ -> Left "signed application needs one signature"
   };
-  signedApplicationSpine = signedApplicationSpineUsing (\name _ -> XVarTerm name) signedApplicationBody;
-  signedApplicationSpineUsing bind finish owner globals names serial expected expression = let {
+  signedApplicationSpine owner globals names serial expected expression =
+    signedApplicationSpineUsing (\name _ -> XVarTerm name) signedApplicationBodyReading
+      owner globals names serial expected expression;
+  signedApplicationSpineUsing :: forall a. (XName -> XType -> a) ->
+    (IntMap a -> Map Int a -> Map String a -> SExpr -> Either String XTerm) ->
+    Int -> Map Int a -> Map String a -> Int -> XType -> SExpr -> Either String XTerm;
+  signedApplicationSpineUsing bind finish owner globals names serial expected expression =
+    signedSpineReading IM.empty bind finish owner globals names serial expected expression;
+  signedSpineReading :: forall a. IntMap a -> (XName -> XType -> a) ->
+    (IntMap a -> Map Int a -> Map String a -> SExpr -> Either String XTerm) ->
+    Int -> Map Int a -> Map String a -> Int -> XType -> SExpr -> Either String XTerm;
+  signedSpineReading locals bind finish owner globals names serial expected expression = let {
     annotated written body = do {
       actual <- monomorphicAnnotation written;
       ensure (T.alphaEq expected actual) "signed application annotation mismatch";
       again body
     };
-    again = signedApplicationSpineUsing bind finish owner globals names serial expected;
-    lambda slot name written body = case expected of {
+    again = signedSpineReading locals bind finish owner globals names serial expected;
+    lambda local slot name written body = case expected of {
       XArrow domain result -> do {
         case written of {
           Just ty -> do { actual <- monomorphicAnnotation ty;
@@ -634,27 +678,32 @@ module Bootstrap.InferenceUnit where {
             Right (M.insert compareInt i variable globals)
           }
         };
-        value <- signedApplicationSpineUsing bind finish owner scope (M.insert compareString name variable names)
+        let { bound = case local of { Nothing -> locals; Just i -> IM.insert (V.toInt i) variable locals };
+          lexical = case (,) local slot of { (,) Nothing Nothing -> M.insert compareString name variable names; _ -> names } };
+        value <- signedSpineReading bound bind finish owner scope lexical
           (advanceIdentity serial 1) result body;
         Right (XAbs binder domain value)
       };
       _ -> Left "signed application binder requires an arrow"
     }
   } in case expression of {
-    SDeclScope [i] (SLam name ty body) -> lambda (Just (V.toInt i)) name ty body;
-    SLam name ty body -> lambda Nothing name ty body;
+    SLocalLambda (Binder i hint) ty body -> lambda (Just i) Nothing hint ty body;
+    SDeclScope [i] (SLam name ty body) -> lambda Nothing (Just (V.toInt i)) name ty body;
+    SLam name ty body -> lambda Nothing Nothing name ty body;
     SChecked ty body -> annotated (SAnnotation [] ty) body;
     SSignature body ty -> annotated ty body;
     SAnn body ty -> annotated ty body;
     SCallSite _ _ body -> again body;
     SSourceDefinition body -> again body;
-    _ -> finish globals names expression
+    _ -> finish locals globals names expression
   };
-  signedApplicationBody globals names expression = let {
-    sub = signedApplicationBody globals names;
+  signedApplicationBodyReading :: IntMap XTerm -> Map Int XTerm -> Map String XTerm -> SExpr -> Either String XTerm;
+  signedApplicationBodyReading locals globals names expression = let {
+    sub = signedApplicationBodyReading locals globals names;
     variable binding = case binding of { Just term -> Right term; Nothing -> Left "unknown signed application variable" }
   } in case expression of {
     SApp f a -> do { x <- sub f; y <- sub a; Right (XApp x y) };
+    SLocalUse (Binder i _) -> variable (IM.lookup (V.toInt i) locals);
     SGlobal i _ -> variable (M.lookup compareInt (V.toInt i) globals);
     SVar name -> if eqString name "$MLF.Stack.callStack" then Left "managed call stack requires evidence"
       else variable (M.lookup compareString name names);
@@ -707,7 +756,8 @@ module Bootstrap.InferenceUnit where {
   };
   signedPrimitives :: IntMap (Either String SignedValue);
   signedPrimitives = IM.fromList (map (\p -> (,) (Primitive.primitiveCode p) (signedPrimitive p)) Primitive.allPrimitives);
-  signedInstanceTerm globals names expression = let {
+  signedInstanceTermReading :: IntMap SignedValue -> Map Int SignedValue -> Map String SignedValue -> SExpr -> Either String XTerm;
+  signedInstanceTermReading locals globals names expression = let {
     variable key = case key of { Just value -> Right value; Nothing -> Left "unknown signed application variable" };
     operand shape actual = case shape of {
       GroundBare -> Just actual;
@@ -733,6 +783,7 @@ module Bootstrap.InferenceUnit where {
           _ -> Left "signed application operand requires a monotype"
         }
       };
+      SLocalUse (Binder i _) -> variable (IM.lookup (V.toInt i) locals);
       SGlobal i _ -> variable (M.lookup compareInt (V.toInt i) globals);
       SVar name -> if eqString name "$MLF.Stack.callStack" then Left "managed call stack requires evidence"
         else variable (M.lookup compareString name names);
@@ -761,7 +812,7 @@ module Bootstrap.InferenceUnit where {
   data GroundParameter = GroundBare | GroundWrapped String;
   data GroundEvidence = GroundEvidence (GroundState -> [] ((,) XTyVar GroundType) -> Either String XComputation);
   data GroundLetPolicy = GroundMonomorphicLets | GroundSingleUseLets;
-  data GroundContext = GroundContext GroundLetPolicy DataEnv ([] ((,) EvidenceRole GroundBinding)) |
+  data GroundContext = GroundLocals (IntMap GroundBinding) GroundContext | GroundContext GroundLetPolicy DataEnv ([] ((,) EvidenceRole GroundBinding)) |
     GroundModuleContext GroundLetPolicy DataEnv ([] ((,) EvidenceRole GroundBinding))
       ([] ((,) EvidenceRole TermRef) -> Maybe (Map XTyVar XType ->
         [] ((,,) EvidenceRole XName XType) -> XType -> Either Evidence.EvidenceFailure XTerm));
@@ -1195,6 +1246,7 @@ module Bootstrap.InferenceUnit where {
   groundCandidateReference :: Map Int GroundBinding -> Map String GroundBinding ->
     (,) EvidenceRole TermRef -> Either String ((,) EvidenceRole GroundBinding);
   groundCandidateReference globals names ((,) role ref) = case (case ref of {
+    LocalRef _ -> Nothing;
     LexicalRef name -> M.lookup compareString name names;
     DeclRef identity _ -> M.lookup compareInt (V.toInt identity) globals
   }) of {
@@ -1225,7 +1277,7 @@ module Bootstrap.InferenceUnit where {
           (\name ty -> Just ((,,) role name ty)) binding;
         Nothing -> Nothing
       };
-      LexicalRef _ -> Nothing
+      _ -> Nothing
     };
     same ((,) a lhs) ((,) b rhs) = Evidence.sameRole a b && (case (,) lhs rhs of {
       (,) (DeclRef i _) (DeclRef j _) -> V.toInt i == V.toInt j;
@@ -1240,18 +1292,24 @@ module Bootstrap.InferenceUnit where {
       Nothing -> Nothing
     }
   } in GroundModuleContext localLets datatypes [] select;
+  groundLocalSlots context = case context of { GroundLocals slots _ -> slots; _ -> IM.empty };
+  groundLocalScope context (Binder i _) value = let { base = case context of {
+    GroundLocals _ outer -> outer; _ -> context
+  } } in GroundLocals (IM.insert (V.toInt i) value (groundLocalSlots context)) base;
   groundGivenContext context globals names bindings = let {
-    within = case context of {
-      GroundContext localLets datatypes _ -> GroundContext localLets datatypes;
-      GroundModuleContext localLets datatypes _ select -> \givens -> GroundModuleContext localLets datatypes givens select
+    replace scope givens = case scope of {
+      GroundLocals slots outer -> GroundLocals slots (replace outer givens);
+      GroundContext policy datatypes _ -> GroundContext policy datatypes givens;
+      GroundModuleContext policy datatypes _ select -> GroundModuleContext policy datatypes givens select
     }
-  } in mapEither within
+  } in mapEither (replace context)
     (traverseEither (\name -> groundCandidateReference globals names ((,) GivenEvidence (LexicalRef name))) bindings);
   -- Evidence is selected after the ordinary argument constraints determine
   -- the wanted type. Use the same ordered inventories and proof checker as
   -- the graph elaborator, including replacement of a lexical given frame.
   groundWanted = groundWantedUsing (\_ -> Nothing);
   groundWantedUsing select datatypes scoped givens globals names refs dictionary state = do {
+    ensure (not scoped || all (\((,) _ ref) -> hasDeclRef ref) refs) "lexical binding in module evidence environment";
     declaration <- Data.lookupDatatype datatypes dictionary;
     candidates <- traverseEither (groundCandidateReference globals names) refs;
     (,) arguments next <- groundParameters state (Data.datatypeParameters declaration);
@@ -1279,36 +1337,60 @@ module Bootstrap.InferenceUnit where {
     (,) (XName serial hint) (GroundState count known ranks (advanceIdentity serial 1));
   groundBindLocal globals names state identity hint ty = do {
     let { named = groundName state hint; name = fst named; binding = GroundLocal name ty };
-    scope <- case identity of {
-      Nothing -> Right globals;
+    case identity of {
+      Nothing -> Right ((,,,) name globals (M.insert compareString hint binding names) (snd named));
       Just slot -> do {
         let { i = V.toInt slot };
         ensure (not (M.member compareInt i globals)) "ground binder identity already in scope";
-        Right (M.insert compareInt i binding globals)
+        Right ((,,,) name (M.insert compareInt i binding globals) names (snd named))
       }
-    };
-    Right ((,,,) name scope (M.insert compareString hint binding names) (snd named))
+    }
   };
-  groundPattern datatypes names state subject pattern = case pattern of {
-    SDefaultPattern Nothing -> Right ((,,) (XDefaultPattern Nothing) names state);
-    SDefaultPattern (Just hint) -> case groundName state hint of {
-      (,) name next -> Right ((,,) (XDefaultPattern (Just name))
-        (M.insert compareString hint (GroundLocal name subject) names) next)
+  data GroundBound = GroundBound XName GroundContext (Map Int GroundBinding) (Map String GroundBinding) GroundState;
+  groundBindSlot :: GroundContext -> Map Int GroundBinding -> Map String GroundBinding -> GroundState ->
+    Maybe Binder -> Maybe (V.Index Declaration) -> String -> GroundType -> Either String GroundBound;
+  groundBindSlot context globals names state slot identity hint ty = case slot of {
+    Nothing -> do {
+      (,,,) name scope locals next <- groundBindLocal globals names state identity hint ty;
+      Right (GroundBound name context scope locals next)
     };
-    SConstructorPattern name hints -> do {
+    Just binder -> case groundName state hint of {
+      (,) name next -> Right (GroundBound name (groundLocalScope context binder (GroundLocal name ty)) globals names next)
+    }
+  };
+  groundPattern context datatypes names state subject pattern = let {
+    constructor name hints slots = do {
       (,,,) owner arguments fields next <- groundConstructorTypes datatypes state name;
       ensure (length fields == length hints) "ground pattern arity mismatch";
       solved <- groundUnify next subject (GroundCon owner arguments);
-      let { named = catMaybes hints };
-      ensure (length named == S.size (S.fromList compareString named)) "duplicate ground pattern variable";
-      (,,) reversed scope current <- foldM (\((,,) rs scope current) ((,) hint ty) -> case hint of {
-        Nothing -> Right ((,,) ((:) Nothing rs) scope current);
-        Just n -> case groundName current n of { (,) field following ->
-          Right ((,,) ((:) (Just field) rs) (M.insert compareString n (GroundLocal field ty) scope) following)
+      let { named = catMaybes hints; boundSlots = catMaybes slots };
+      ensure (length named == S.size (S.fromList compareString named)
+        && length boundSlots == IS.size (IS.fromList (map (\(Binder i _) -> V.toInt i) boundSlots)))
+        "duplicate ground pattern variable";
+      (,,,) reversed within scope current <- foldM (\((,,,) rs within scope current) ((,) ((,) hint slot) ty) -> case hint of {
+        Nothing -> Right ((,,,) ((:) Nothing rs) within scope current);
+        Just n -> let {
+          fresh = groundName current n; field = fst fresh; value = GroundLocal field ty;
+          enter c e = Right ((,,,) ((:) (Just field) rs) c e (snd fresh))
+        } in case slot of {
+          Nothing -> enter within (M.insert compareString n value scope);
+          Just binder -> enter (groundLocalScope within binder value) scope
         }
-      }) ((,,) [] names solved) (zip hints fields);
-      Right ((,,) (XConstructorPattern name (reverse reversed)) scope current)
+      }) ((,,,) [] context names solved) (zip (zip hints slots) fields);
+      Right ((,,,) (XConstructorPattern name (reverse reversed)) within scope current)
+    }
+  } in case pattern of {
+    SDefaultPattern Nothing -> Right ((,,,) (XDefaultPattern Nothing) context names state);
+    SLocalVariablePattern binder -> case groundName state (binderSpelling binder) of {
+      (,) name next -> Right ((,,,) (XDefaultPattern (Just name))
+        (groundLocalScope context binder (GroundLocal name subject)) names next)
     };
+    SDefaultPattern (Just hint) -> case groundName state hint of {
+      (,) name next -> Right ((,,,) (XDefaultPattern (Just name)) context
+        (M.insert compareString hint (GroundLocal name subject) names) next)
+    };
+    SConstructorPattern name hints -> constructor name hints (map (const Nothing) hints);
+    SLocalConstructorPattern name fields -> constructor name (map (mapOptional binderSpelling) fields) fields;
     _ -> Left "ground case requires a lowered pattern"
   };
   groundUse state binding = case binding of {
@@ -1372,7 +1454,7 @@ module Bootstrap.InferenceUnit where {
     spine term arguments = case term of {
       SApp f a -> spine f ((:) a arguments);
       SApplyDictionaries function dictionaries -> let {
-        head = case function of { LexicalRef name -> SVar name; DeclRef slot hint -> SGlobal slot hint }
+        head = referenceExpr function
       } in spine head (append (map SVar dictionaries) arguments);
       SCallSite _ _ body -> spine body arguments;
       SSourceDefinition body -> spine body arguments;
@@ -1476,17 +1558,28 @@ module Bootstrap.InferenceUnit where {
     _ -> Nothing
   };
   groundInferIn = groundInferApplication True;
-  groundInferApplication inspect context = case context of {
+  groundInferApplication inspect context = let { infer visible = case visible of {
+    GroundLocals _ base -> infer base;
     GroundContext localLets datatypes givens -> groundInferWith inspect context localLets datatypes givens (\_ -> Nothing);
     GroundModuleContext localLets datatypes givens select -> groundInferWith inspect context localLets datatypes givens select
-  };
+  } } in infer context;
   groundInferWith inspect context localLets datatypes givens select globals names state expression = case expression of {
+    SLocalUse (Binder i _) -> groundUse state (IM.lookup (V.toInt i) (groundLocalSlots context));
+    SLocalLambda binder annotation body -> groundLambdaIn (Just binder) context
+      globals names state Nothing (binderSpelling binder) annotation body;
     SVar name -> groundUse state (M.lookup compareString name names);
     SGlobal identity _ -> groundUse state (M.lookup compareInt (V.toInt identity) globals);
     SDeclScope [identity] (SLam name annotation body) -> groundLambda context globals names state (Just identity) name annotation body;
     SLam name annotation body -> groundLambda context globals names state Nothing name annotation body;
+    SLocalLet binder@(Binder i hint) rhs body ->
+      groundLetIn (Just binder) (case Desugar.localUsesWith True (V.toInt i) body of {
+        [_] -> not (null (Desugar.localUsesWith False (V.toInt i) body));
+        _ -> False
+      }) context localLets globals names state Nothing hint rhs body;
     SDeclScope [identity] (SLet name rhs body) -> groundLet context localLets globals names state (Just identity) name rhs body;
     SLet name rhs body -> groundLet context localLets globals names state Nothing name rhs body;
+    SLocalRec [(,,) binder InferRecursive value] body ->
+      groundLetRecursiveIn (Just binder) context globals names state Nothing (binderSpelling binder) value body;
     SDeclScope [identity] (SLetRec [(,,) name InferRecursive value] body) ->
       groundLetRecursive context globals names state (Just identity) name value body;
     SLetRec [(,,) name InferRecursive value] body ->
@@ -1495,9 +1588,7 @@ module Bootstrap.InferenceUnit where {
       ensure (not (null parameters)) "missing inferred dictionary binders";
       groundInferIn context globals names state (foldr (\name -> SLam name Nothing) body parameters)
     };
-    SApplyDictionaries function arguments -> let { head = case function of {
-      LexicalRef name -> SVar name; DeclRef slot hint -> SGlobal slot hint
-    } } in groundInferApplication inspect context globals names state (foldlStrict SApp head (map SVar arguments));
+    SApplyDictionaries function arguments -> let { head = referenceExpr function } in groundInferApplication inspect context globals names state (foldlStrict SApp head (map SVar arguments));
     SApp f a -> let {
       apply function functionType argument argumentType following = let {
           allocated = groundFresh following;
@@ -1623,8 +1714,8 @@ module Bootstrap.InferenceUnit where {
       (,,) scrutinee subjectType next <- groundInferIn context globals names state subject;
       let { fresh = groundFresh next; result = fst fresh; begin = snd fresh };
       (,) branches done <- foldM (\((,) reversed following) (SAlternative pattern body) -> do {
-        (,,) checked scope entered <- groundPattern datatypes names following subjectType pattern;
-        (,,) value actual finish <- groundInferIn context globals scope entered body;
+        (,,,) checked within scope entered <- groundPattern context datatypes names following subjectType pattern;
+        (,,) value actual finish <- groundInferIn within globals scope entered body;
         solved <- groundUnify finish result actual;
         Right ((,) ((:) ((,) checked value) reversed) solved)
       }) ((,) [] begin) alternatives;
@@ -1657,13 +1748,16 @@ module Bootstrap.InferenceUnit where {
     solved <- groundUnify next actual expected;
     Right ((,,) term expected solved)
   };
-  groundLambda context globals names state identity name annotation body = do {
+  groundLambda context globals names state identity name annotation body =
+    groundLambdaIn Nothing context globals names state identity name annotation body;
+  groundLambdaIn slot context globals names state identity name annotation body = do {
     (,) ty next <- case annotation of {
       Nothing -> Right (groundFresh state);
       Just written -> mapEither (\ty -> (,) ty state) (monomorphicAnnotation written >>= groundType M.empty)
     };
-    (,,,) binder scope locals following <- groundBindLocal globals names next identity name ty;
-    (,,) value result final <- groundInferIn context scope locals following body;
+    GroundBound binder within scope locals following <-
+      groundBindSlot context globals names next slot identity name ty;
+    (,,) value result final <- groundInferIn within scope locals following body;
     Right ((,,) (GroundLambda binder ty value) (GroundArrow ty result) final)
   };
   groundFreeVariables state found value = case groundDeref state value of {
@@ -1675,58 +1769,66 @@ module Bootstrap.InferenceUnit where {
   };
   -- Variables free in the surrounding monomorphic environment cannot be
   -- generalized here. Let the body refine them as it would a lambda's input.
-  groundLocalMonotype names state ty = case groundClosed state ty of {
+  groundLocalMonotype context globals names state ty = case groundClosed state ty of {
     Right _ -> Right ();
     Left message -> let {
       missing = groundFreeVariables state IS.empty ty;
       remove found binding = case binding of {
         GroundLocal _ value -> IS.difference found (groundFreeVariables state IS.empty value);
         _ -> found
-      }
-    } in ensure (IS.null (foldlStrict remove missing (M.elems names))) message
+      };
+      remaining = foldlStrict remove (foldlStrict remove (foldlStrict remove missing (M.elems names)) (M.elems globals))
+        (IM.foldr (:) [] (groundLocalSlots context))
+    } in ensure (IS.null remaining) message
   };
   -- A locally generalized variable would be instantiated at only this use.
   -- Leave its slots live until that use has supplied the remaining equations.
   -- An implicit evidence reference may instantiate it separately, so only
   -- admit one explicit use with no further candidates.
   groundSingleUse identity hint body = let {
-    owns ref = case ref of {
-      LexicalRef n -> eqString n hint;
-      DeclRef slot _ -> case identity of {
-        Just bound -> V.toInt slot == V.toInt bound; Nothing -> False
-      }
+    owns ref = case (,) identity ref of {
+      (,) Nothing (LexicalRef n) -> eqString n hint;
+      (,) (Just bound) (DeclRef slot _) -> V.toInt slot == V.toInt bound;
+      _ -> False
     }
   } in case take 2 (filter owns (Dependency.valueOccurrences True False body)) of {
     [_] -> any owns (Dependency.valueOccurrences False False body);
     _ -> False
   };
-  groundLet context localLets globals names state identity hint rhs body = do {
+  groundLet context localLets globals names state identity hint rhs body =
+    groundLetIn Nothing (groundSingleUse identity hint body) context localLets globals names state identity hint rhs body;
+  groundLetIn slot singleUse context localLets globals names state identity hint rhs body = do {
     (,,) value ty following <- groundInferIn context globals names state rhs;
-    case groundLocalMonotype names following ty of {
+    case groundLocalMonotype context globals names following ty of {
       Right _ -> Right ();
       Left reason -> case localLets of {
         GroundMonomorphicLets -> Left reason;
-        GroundSingleUseLets -> ensure (groundSingleUse identity hint body) reason
+        GroundSingleUseLets -> ensure singleUse reason
       }
     };
-    (,,,) name scope locals next <- groundBindLocal globals names following identity hint ty;
-    (,,) enclosed result done <- groundInferIn context scope locals next body;
+    GroundBound name within scope locals next <-
+      groundBindSlot context globals names following slot identity hint ty;
+    (,,) enclosed result done <- groundInferIn within scope locals next body;
     Right ((,,) (GroundLet name value enclosed) result done)
   };
   -- A singleton recursive function has a monotype while checking its own
   -- body. Use this route only if that type is closed before the continuation
   -- is visited, so no local quantifier or polymorphic recursion is suppressed.
-  groundLetRecursive context globals names state identity hint rhs body = do {
+  groundLetRecursive context globals names state identity hint rhs body =
+    groundLetRecursiveIn Nothing context globals names state identity hint rhs body;
+  groundLetRecursiveIn slot context globals names state identity hint rhs body = do {
     ensure (case rhs of {
       SLam _ _ _ -> True;
       SDeclScope [_] (SLam _ _ _) -> True;
+      SLocalLambda _ _ _ -> True;
       _ -> False
     }) "ground local recursion requires a function";
     let { allocated = groundFresh state; wanted = fst allocated; next = snd allocated };
-    (,,,) name scope locals declared <- groundBindLocal globals names next identity hint wanted;
-    (,) value solved <- groundCheckBody context scope locals declared wanted rhs;
+    GroundBound name within scope locals declared <-
+      groundBindSlot context globals names next slot identity hint wanted;
+    (,) value solved <- groundCheckBody within scope locals declared wanted rhs;
     _ <- groundClosed solved wanted;
-    (,,) enclosed result done <- groundInferIn context scope locals solved body;
+    (,,) enclosed result done <- groundInferIn within scope locals solved body;
     Right ((,,) (GroundLetRec name wanted value enclosed) result done)
   };
   -- A signed function's argument types are available before visiting its
@@ -1737,7 +1839,7 @@ module Bootstrap.InferenceUnit where {
       solved <- groundUnify next wanted actual;
       Right ((,) term solved)
     };
-    lambda identity name annotation body = case groundDeref state wanted of {
+    lambda slot identity name annotation body = case groundDeref state wanted of {
       GroundArrow domain result -> do {
         following <- case annotation of {
           Nothing -> Right state;
@@ -1746,15 +1848,17 @@ module Bootstrap.InferenceUnit where {
             groundUnify state domain declared
           }
         };
-        (,,,) binder scope locals next <- groundBindLocal globals names following identity name domain;
-        (,) term solved <- groundCheckBody context scope locals next result body;
+        GroundBound binder within scope locals next <-
+          groundBindSlot context globals names following slot identity name domain;
+        (,) term solved <- groundCheckBody within scope locals next result body;
         Right ((,) (GroundLambda binder domain term) solved)
       };
       _ -> ordinary
     }
   } in case expression of {
-    SDeclScope [identity] (SLam name annotation body) -> lambda (Just identity) name annotation body;
-    SLam name annotation body -> lambda Nothing name annotation body;
+    SLocalLambda binder annotation body -> lambda (Just binder) Nothing (binderSpelling binder) annotation body;
+    SDeclScope [identity] (SLam name annotation body) -> lambda Nothing (Just identity) name annotation body;
+    SLam name annotation body -> lambda Nothing Nothing name annotation body;
     SGivenScope bindings body -> do {
       local <- groundGivenContext context globals names bindings;
       groundCheckBody local globals names state wanted body
@@ -1837,7 +1941,7 @@ module Bootstrap.InferenceUnit where {
       let { datatypes = Open.dataEnvironment env };
       (,,) expected wanted prefix <- groundDeclarationType datatypes annotation;
       source <- groundDeclaredBody annotation rhs;
-      (,) template solved <- groundCheckBody (groundModuleContextWith localLets datatypes globals source) globals names
+      (,) template solved <- groundCheckBody (groundModuleContextWith localLets datatypes globals source) globals M.empty
         (GroundState 0 IM.empty IM.empty (length parameters + 1)) wanted source;
       implementation <- mapEither (groundAbstract prefix) (groundSealIn (M.fromList T.compareTyVar prefix) solved template);
       fragment <- Open.check env ps (XLet (XName (length parameters) name) implementation (XConstructor "()" []));
@@ -1911,13 +2015,20 @@ module Bootstrap.InferenceUnit where {
         ((:) ((,,) identity (XName serial hint) count) reversed) body
     } in case term of {
       SDeclScope [slot] (SLam hint Nothing body) -> let { i = V.toInt slot } in
-        if IS.member i seen then Nothing else enter (Just i) hint body (IS.insert i seen);
+        if IS.member i seen then Nothing else enter (Just (Left i)) hint body (IS.insert i seen);
+      SLocalLambda (Binder i hint) Nothing body -> enter (Just (Right (V.toInt i))) hint body seen;
       SLam hint Nothing body -> enter Nothing hint body seen;
       SCallSite _ _ body -> walk count serial seen reversed body;
       SSourceDefinition body -> walk count serial seen reversed body;
-      SVar hint -> finish count reversed (find (\((,,) _ name _) -> eqString hint (X.nameHint name)) reversed);
+      SVar hint -> finish count reversed (find (\((,,) i name _) -> case i of {
+        Nothing -> eqString hint (X.nameHint name);
+        _ -> False
+      }) reversed);
+      SLocalUse (Binder slot _) -> finish count reversed (find (\((,,) i _ _) -> case i of {
+        Just (Right identity) -> identity == V.toInt slot; _ -> False
+      }) reversed);
       SGlobal slot _ -> finish count reversed (find (\((,,) i _ _) -> case i of {
-        Just identity -> identity == V.toInt slot; Nothing -> False
+        Just (Left identity) -> identity == V.toInt slot; _ -> False
       }) reversed);
       _ -> Nothing
     }
@@ -1952,7 +2063,7 @@ module Bootstrap.InferenceUnit where {
       env <- Open.environmentUsing known declarations;
       let { datatypes = Open.dataEnvironment env; count = length parameters };
       let { infer = do {
-        (,,) template ty solved <- groundInferIn (groundModuleContext datatypes globals rhs) globals names
+        (,,) template ty solved <- groundInferIn (groundModuleContext datatypes globals rhs) globals M.empty
           (GroundState 0 IM.empty IM.empty (count + 1)) rhs;
         case groundClosed solved ty of {
           Right closed -> mapEither ((,) closed) (groundSeal solved template);
@@ -2038,7 +2149,7 @@ module Bootstrap.InferenceUnit where {
           ps = map (\((,,) _ n ty) -> (,) n ty) imported;
           memberTypes = map (\(GroundMember _ n ty _ _ _) -> (,) n ty) rows };
         ensure (M.size globals == length bindings && M.size names == length bindings) "duplicate ground recursive binding";
-        (,) reversed _ <- foldM (groundRecursiveBody datatypes globals names)
+        (,) reversed _ <- foldM (groundRecursiveBody datatypes globals M.empty)
           ((,) [] (advanceIdentity count (length rows))) rows;
         fragment <- Open.check env ps (XLetRec (reverse reversed) (XConstructor "()" []));
         ensure (eqList (\((,) n ty) ((,) m other) -> X.equalName n m && T.alphaEq ty other)
@@ -2078,7 +2189,7 @@ module Bootstrap.InferenceUnit where {
           names = groundRecursiveNames bindings
         };
         ensure (M.size globals == length bindings && M.size names == length bindings) reason;
-        (,,) _ wanted solved <- groundInferIn (GroundContext GroundSingleUseLets datatypes []) globals names
+        (,,) _ wanted solved <- groundInferIn (GroundContext GroundSingleUseLets datatypes []) globals M.empty
           (GroundState 0 IM.empty IM.empty (advanceIdentity count (length definitions))) rhs;
         scheme <- groundClosed solved wanted;
         ty <- groundType M.empty scheme;
@@ -2109,6 +2220,8 @@ module Bootstrap.InferenceUnit where {
     }
   } in prefix scheme;
   groundForwardingBody expression = case expression of {
+    SLocalLambda _ Nothing body -> groundForwardingBody body;
+    SLocalUse _ -> True;
     SDeclScope [_] (SLam _ Nothing body) -> groundForwardingBody body;
     SLam _ Nothing body -> groundForwardingBody body;
     SApp f a -> groundForwardingBody f && groundForwardingBody a;
@@ -2181,9 +2294,9 @@ module Bootstrap.InferenceUnit where {
         Just written -> monomorphicAnnotation written;
         Nothing -> mapEither fst (monoSynthesize
           (M.map (\binding -> MonoType (snd binding)) globals)
-          (M.map (\binding -> MonoType (snd binding)) names) (MonoState 0 M.empty) rhs)
+          M.empty (MonoState 0 M.empty) rhs)
       };
-      result <- monomorphicCheck globals names (length parameters + 1) expected rhs;
+      result <- monomorphicCheck globals M.empty (length parameters + 1) expected rhs;
       env <- Open.environmentUsing known declarations;
       fragment <- Open.check env ps
         (XLet (XName (length parameters) name) (fst result) (XConstructor "()" []));
@@ -2227,40 +2340,53 @@ module Bootstrap.InferenceUnit where {
   };
   monoSynthesize :: Map Int MonoBinding -> Map String MonoBinding -> MonoState -> SExpr ->
     Either String ((,) XType MonoState);
-  monoSynthesize globals names state expression = case expression of {
-    SDeclScope [identity] (SLam name annotation body) -> monoLambda globals names state (Just identity) name annotation body;
-    SLam name annotation body -> monoLambda globals names state Nothing name annotation body;
+  monoSynthesize = monoSynthesizeReading IM.empty;
+  monoSynthesizeReading :: IntMap MonoBinding -> Map Int MonoBinding -> Map String MonoBinding -> MonoState -> SExpr ->
+    Either String ((,) XType MonoState);
+  monoSynthesizeReading locals globals names state expression = case expression of {
+    SLocalLambda (Binder i name) annotation body -> monoLambdaReading locals globals names state (Just i) Nothing name annotation body;
+    SDeclScope [identity] (SLam name annotation body) -> monoLambdaReading locals globals names state Nothing (Just identity) name annotation body;
+    SLam name annotation body -> monoLambdaReading locals globals names state Nothing Nothing name annotation body;
+    SLocalUse (Binder i _) -> mapEither (\ty -> (,) ty state) (monoResolve state (IM.lookup (V.toInt i) locals));
     SVar name -> mapEither (\ty -> (,) ty state) (monoResolve state (M.lookup compareString name names));
     SGlobal identity _ -> mapEither (\ty -> (,) ty state) (monoResolve state (M.lookup compareInt (V.toInt identity) globals));
     SApp function argument -> do {
-      (,) functionType next <- monoSynthesize globals names state function;
+      (,) functionType next <- monoSynthesizeReading locals globals names state function;
       case functionType of {
-        XArrow domain result -> mapEither ((,) result) (monoCheck globals names next domain argument);
+        XArrow domain result -> mapEither ((,) result) (monoCheckReading locals globals names next domain argument);
         _ -> Left "monomorphic application requires known arrow"
       }
     };
-    SSignature body annotation -> monoAnnotated globals names state body annotation;
-    SAnn body annotation -> monoAnnotated globals names state body annotation;
-    SChecked ty body -> monoAnnotated globals names state body (SAnnotation [] ty);
+    SSignature body annotation -> monoAnnotatedReading locals globals names state body annotation;
+    SAnn body annotation -> monoAnnotatedReading locals globals names state body annotation;
+    SChecked ty body -> monoAnnotatedReading locals globals names state body (SAnnotation [] ty);
     -- The existing exact inference cases cover literals and monomorphic
     -- primitives. Empty environments cannot synthesize any additional binding.
-    _ -> mapEither (\((,,) _ ty _) -> (,) ty state) (monomorphicInfer M.empty M.empty 0 expression)
+    _ -> mapEither (\((,,) _ ty _) -> (,) ty state) (monomorphicInferReading IM.empty M.empty M.empty 0 expression)
   };
-  monoCheck globals names state expected expression = case expression of {
+  monoCheckReading :: IntMap MonoBinding -> Map Int MonoBinding -> Map String MonoBinding -> MonoState -> XType -> SExpr ->
+    Either String MonoState;
+  monoCheckReading locals globals names state expected expression = case expression of {
+    SLocalUse (Binder i _) -> monoDemand state expected (IM.lookup (V.toInt i) locals);
     SVar name -> monoDemand state expected (M.lookup compareString name names);
     SGlobal identity _ -> monoDemand state expected (M.lookup compareInt (V.toInt identity) globals);
     _ -> do {
-      (,) actual next <- monoSynthesize globals names state expression;
+      (,) actual next <- monoSynthesizeReading locals globals names state expression;
       ensure (T.alphaEq actual expected) "monomorphic argument mismatch";
       Right next
     }
   };
-  monoAnnotated globals names state body annotation = do {
+  monoAnnotatedReading :: IntMap MonoBinding -> Map Int MonoBinding -> Map String MonoBinding -> MonoState -> SExpr -> SAnnotation ->
+    Either String ((,) XType MonoState);
+  monoAnnotatedReading locals globals names state body annotation = do {
     expected <- monomorphicAnnotation annotation;
-    next <- monoCheck globals names state expected body;
+    next <- monoCheckReading locals globals names state expected body;
     Right ((,) expected next)
   };
-  monoLambda globals names state identity name annotation body = case state of {
+  monoLambdaReading :: IntMap MonoBinding -> Map Int MonoBinding -> Map String MonoBinding -> MonoState ->
+    Maybe (V.Index LocalBinder) -> Maybe (V.Index Declaration) -> String -> Maybe SAnnotation -> SExpr ->
+    Either String ((,) XType MonoState);
+  monoLambdaReading locals globals names state local identity name annotation body = case state of {
     MonoState serial known -> do {
       binding <- case annotation of {
         Just written -> mapEither MonoType (monomorphicAnnotation written);
@@ -2273,39 +2399,61 @@ module Bootstrap.InferenceUnit where {
           Right (M.insert compareInt (V.toInt i) binding globals)
         }
       };
-      (,) result next <- monoSynthesize scope (M.insert compareString name binding names)
+      let { bound = case local of { Nothing -> locals; Just i -> IM.insert (V.toInt i) binding locals };
+        lexical = case (,) local identity of { (,) Nothing Nothing -> M.insert compareString name binding names; _ -> names } };
+      (,) result next <- monoSynthesizeReading bound scope lexical
         (MonoState (advanceIdentity serial 1) known) body;
       argument <- monoResolve next (Just binding);
       Right ((,) (XArrow argument result) next)
     }
   };
-  monomorphicCheck globals names serial expected expression = case expression of {
+  monomorphicCheck :: Map Int ((,) XName XType) -> Map String ((,) XName XType) -> Int -> XType -> SExpr ->
+    Either String ((,) XTerm Int);
+  monomorphicCheck globals names serial expected expression =
+    monomorphicCheckReading IM.empty globals names serial expected expression;
+  monomorphicCheckReading :: IntMap ((,) XName XType) -> Map Int ((,) XName XType) -> Map String ((,) XName XType) -> Int -> XType -> SExpr ->
+    Either String ((,) XTerm Int);
+  monomorphicCheckReading locals globals names serial expected expression = case expression of {
+    SLocalLambda (Binder i name) annotation body ->
+      monomorphicLambdaReading locals globals names serial expected (Just i) Nothing name annotation body;
     SDeclScope [identity] (SLam name annotation body) ->
-      monomorphicLambda globals names serial expected (Just identity) name annotation body;
+      monomorphicLambdaReading locals globals names serial expected Nothing (Just identity) name annotation body;
     SLam name annotation body ->
-      monomorphicLambda globals names serial expected Nothing name annotation body;
-    SSignature body annotation -> monomorphicAnnotated globals names serial expected body annotation;
-    SAnn body annotation -> monomorphicAnnotated globals names serial expected body annotation;
-    SChecked ty body -> monomorphicAnnotated globals names serial expected body (SAnnotation [] ty);
-    SLet name rhs body -> do {
-      (,,) value ty next <- monomorphicInfer globals names serial rhs;
+      monomorphicLambdaReading locals globals names serial expected Nothing Nothing name annotation body;
+    SSignature body annotation -> monomorphicAnnotatedReading locals globals names serial expected body annotation;
+    SAnn body annotation -> monomorphicAnnotatedReading locals globals names serial expected body annotation;
+    SChecked ty body -> monomorphicAnnotatedReading locals globals names serial expected body (SAnnotation [] ty);
+    SLocalLet (Binder i name) rhs body -> do {
+      (,,) value ty next <- monomorphicInferReading locals globals names serial rhs;
       let { binder = XName next name };
-      result <- monomorphicCheck globals (M.insert compareString name ((,) binder ty) names)
+      result <- monomorphicCheckReading (IM.insert (V.toInt i) ((,) binder ty) locals) globals names
+        (advanceIdentity next 1) expected body;
+      Right ((,) (XLet binder value (fst result)) (snd result))
+    };
+    SLet name rhs body -> do {
+      (,,) value ty next <- monomorphicInferReading locals globals names serial rhs;
+      let { binder = XName next name };
+      result <- monomorphicCheckReading locals globals (M.insert compareString name ((,) binder ty) names)
         (advanceIdentity next 1) expected body;
       Right ((,) (XLet binder value (fst result)) (snd result))
     };
     _ -> do {
-      (,,) term actual next <- monomorphicInfer globals names serial expression;
+      (,,) term actual next <- monomorphicInferReading locals globals names serial expression;
       ensure (T.alphaEq actual expected) "monomorphic type mismatch";
       Right ((,) term next)
     }
   };
-  monomorphicAnnotated globals names serial expected body annotation = do {
+  monomorphicAnnotatedReading :: IntMap ((,) XName XType) -> Map Int ((,) XName XType) -> Map String ((,) XName XType) -> Int -> XType -> SExpr -> SAnnotation ->
+    Either String ((,) XTerm Int);
+  monomorphicAnnotatedReading locals globals names serial expected body annotation = do {
     actual <- monomorphicAnnotation annotation;
     ensure (T.alphaEq actual expected) "monomorphic annotation mismatch";
-    monomorphicCheck globals names serial expected body
+    monomorphicCheckReading locals globals names serial expected body
   };
-  monomorphicLambda globals names serial expected identity name annotation body = case expected of {
+  monomorphicLambdaReading :: IntMap ((,) XName XType) -> Map Int ((,) XName XType) -> Map String ((,) XName XType) -> Int -> XType ->
+    Maybe (V.Index LocalBinder) -> Maybe (V.Index Declaration) -> String -> Maybe SAnnotation -> SExpr ->
+    Either String ((,) XTerm Int);
+  monomorphicLambdaReading locals globals names serial expected local identity name annotation body = case expected of {
     XArrow argument result -> do {
       _ <- case identity of { Nothing -> Right (); Just i ->
         ensure (not (M.member compareInt (V.toInt i) globals)) "monomorphic declaration identity already bound" };
@@ -2314,8 +2462,10 @@ module Bootstrap.InferenceUnit where {
         ensure (T.alphaEq actual argument) "monomorphic lambda annotation mismatch"
       } };
       let { binder = XName serial name; binding = (,) binder argument;
-        scope = case identity of { Nothing -> globals; Just i -> M.insert compareInt (V.toInt i) binding globals } };
-      compiled <- monomorphicCheck scope (M.insert compareString name binding names)
+        scope = case identity of { Nothing -> globals; Just i -> M.insert compareInt (V.toInt i) binding globals };
+        bound = case local of { Nothing -> locals; Just i -> IM.insert (V.toInt i) binding locals };
+        lexical = case (,) local identity of { (,) Nothing Nothing -> M.insert compareString name binding names; _ -> names } };
+      compiled <- monomorphicCheckReading bound scope lexical
         (advanceIdentity serial 1) result body;
       Right ((,) (XAbs binder argument (fst compiled)) (snd compiled))
     };
@@ -2328,7 +2478,10 @@ module Bootstrap.InferenceUnit where {
       Right ((,,) (XVarTerm name) ty serial)
     }
   };
-  monomorphicInfer globals names serial expression = case expression of {
+  monomorphicInferReading :: IntMap ((,) XName XType) -> Map Int ((,) XName XType) -> Map String ((,) XName XType) -> Int -> SExpr ->
+    Either String ((,,) XTerm XType Int);
+  monomorphicInferReading locals globals names serial expression = case expression of {
+    SLocalUse (Binder i _) -> monomorphicUse serial (IM.lookup (V.toInt i) locals);
     SVar name -> monomorphicUse serial (M.lookup compareString name names);
     SGlobal identity _ -> monomorphicUse serial (M.lookup compareInt (V.toInt identity) globals);
     SIntLit value -> Right ((,,) (XIntTerm value) (XCon "Int" []) serial);
@@ -2344,23 +2497,25 @@ module Bootstrap.InferenceUnit where {
       _ -> Left "polymorphic primitive requires instantiation"
     };
     SApp function argument -> do {
-      (,,) compiled ty next <- monomorphicInfer globals names serial function;
+      (,,) compiled ty next <- monomorphicInferReading locals globals names serial function;
       case ty of {
         XArrow domain result -> do {
-          value <- monomorphicCheck globals names next domain argument;
+          value <- monomorphicCheckReading locals globals names next domain argument;
           Right ((,,) (XApp compiled (fst value)) result (snd value))
         };
         _ -> Left "monomorphic application requires an arrow"
       }
     };
-    SSignature body annotation -> monomorphicInferAnnotated globals names serial body annotation;
-    SAnn body annotation -> monomorphicInferAnnotated globals names serial body annotation;
-    SChecked ty body -> monomorphicInferAnnotated globals names serial body (SAnnotation [] ty);
+    SSignature body annotation -> monomorphicInferAnnotatedReading locals globals names serial body annotation;
+    SAnn body annotation -> monomorphicInferAnnotatedReading locals globals names serial body annotation;
+    SChecked ty body -> monomorphicInferAnnotatedReading locals globals names serial body (SAnnotation [] ty);
     _ -> Left "expression requires ordinary inference"
   };
-  monomorphicInferAnnotated globals names serial body annotation = do {
+  monomorphicInferAnnotatedReading :: IntMap ((,) XName XType) -> Map Int ((,) XName XType) -> Map String ((,) XName XType) -> Int -> SExpr -> SAnnotation ->
+    Either String ((,,) XTerm XType Int);
+  monomorphicInferAnnotatedReading locals globals names serial body annotation = do {
     ty <- monomorphicAnnotation annotation;
-    result <- monomorphicCheck globals names serial ty body;
+    result <- monomorphicCheckReading locals globals names serial ty body;
     Right ((,,) (fst result) ty (snd result))
   };
   -- Factor nested rank-one applications when each inner call duplicates its
@@ -2407,7 +2562,7 @@ module Bootstrap.InferenceUnit where {
       inner = fst parts; outer = snd parts;
       -- All operators here are resolved globals. Pick a spelling distinct
       -- from the source argument for the innermost generated reference.
-      local = case strip leaf of { SVar n -> n; _ -> source };
+      local = case strip leaf of { SVar n -> n; SLocalUse b -> binderSpelling b; _ -> source };
       prefix = local ++ "$unary";
       parameter = prefix ++ "Arg";
       helper i = prefix ++ showInt i;
@@ -2433,11 +2588,12 @@ module Bootstrap.InferenceUnit where {
         paired (fst f) (fst g) then Just (go 0 Nothing (zip (reverse inner) outer)) else Nothing;
       _ -> Nothing
     };
-    lambda slot hint body = do {
+    lambda localSlot slot hint body = do {
       (,) calls leaf <- collect body [];
-      let { bound = case strip leaf of {
-        SVar n -> eqString n hint;
-        SGlobal i _ -> case slot of { Just j -> V.toInt i == V.toInt j; Nothing -> False };
+      let { bound = case (,) localSlot (strip leaf) of {
+        (,) (Just j) (SLocalUse (Binder i _)) -> V.toInt i == V.toInt j;
+        (,) Nothing (SVar n) -> eqString n hint;
+        (,) Nothing (SGlobal i _) -> case slot of { Just j -> V.toInt i == V.toInt j; Nothing -> False };
         _ -> False
       } };
       if bound then build hint calls leaf else Nothing
@@ -2445,9 +2601,11 @@ module Bootstrap.InferenceUnit where {
     visit term = case term of {
       SSourceDefinition body -> mapOptional SSourceDefinition (visit body);
       SCallSite label span body -> mapOptional (SCallSite label span) (visit body);
+      SLocalLambda binder@(Binder i hint) Nothing body ->
+        mapOptional (SLocalLambda binder Nothing) (lambda (Just i) Nothing hint body);
       SDeclScope [slot] (SLam hint Nothing body) ->
-        mapOptional (\next -> SDeclScope [slot] (SLam hint Nothing next)) (lambda (Just slot) hint body);
-      SLam hint Nothing body -> mapOptional (SLam hint Nothing) (lambda Nothing hint body);
+        mapOptional (\next -> SDeclScope [slot] (SLam hint Nothing next)) (lambda Nothing (Just slot) hint body);
+      SLam hint Nothing body -> mapOptional (SLam hint Nothing) (lambda Nothing Nothing hint body);
       _ -> Nothing
     }
   } in case visit rhs of {

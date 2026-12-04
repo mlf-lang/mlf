@@ -6,6 +6,7 @@ module Bootstrap.Module where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
+  import qualified Bootstrap.Fresh as Fresh;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.IntSet as IS;
@@ -1181,41 +1182,83 @@ module Bootstrap.Module where {
   namedTerm bindings = R.namedExpr (Dependency.symbolName (bindingSymbols bindings));
   resolveVariable names entity = mapEither (namedTerm names) (variable names entity);
   resolveConstructor names entity = mapEither (namedTerm names) (constructor names entity);
-  resolvePattern bindings env pattern = let { child = resolvePattern bindings env } in case pattern of {
-    SAsPattern name inner -> mapEither (R.AsPattern name) (child inner);
-    SLazyPattern inner -> mapEither R.LazyPattern (child inner);
-    SIndexedStringPattern _ _ _ -> Left "resolved pattern cannot enter source name resolution";
-    SOverloadedStringPattern text _ _ -> do {
-      eq <- termId bindings (Entity "MLF.Primitive" "==" (Method "Eq"));
-      from <- termId bindings (Entity "MLF.Primitive" "fromString" (Method "IsString"));
-      Right (R.OverloadedStringPattern text eq from)
-    };
-    SConstructorPattern name fields ->
-      if D.sourceBuiltinConstructor name then Right (R.ConstructorPattern name fields) else do {
-        entity <- lookupEntity Terms name env;
-        case role entity of {
-          Constructor _ -> mapEither (\n -> R.ConstructorPattern n fields) (bindingSpelling bindings entity);
-          Boolean b -> if null fields then Right (R.BoolPattern b) else Left ("not a constructor pattern: " ++ name);
-          _ -> Left ("not a constructor pattern: " ++ name)
-        }
-      };
-    SNestedPattern name patterns -> do {
-      n <- if D.sourceBuiltinConstructor name then Right name else do {
-        entity <- lookupEntity Terms name env;
-        case role entity of { Constructor _ -> bindingSpelling bindings entity; _ -> Left ("not a constructor pattern: " ++ name) }
-      };
-      mapEither (R.NestedPattern n) (mapM child patterns)
-    };
-    SAnnotatedPattern n ty -> mapEither (R.AnnotatedPattern n) (resolveAnnotation bindings env ty);
-    SDefaultPattern n -> Right (R.DefaultPattern n);
-    SIntPattern n -> Right (R.IntPattern n); SStringPattern s -> Right (R.StringPattern s);
-    SBoolPattern b -> Right (R.BoolPattern b)
+  newBinder :: String -> Fresh.Fresh Binder;
+  newBinder name = Fresh.Fresh (\slot used -> let { next = advanceIdentity slot 1 } in
+    seq next (Right ((,,) (Binder (V.fromInt slot) name) next used)));
+  extendBinders = foldlStrict (\scope binder -> M.insert compareString (binderSpelling binder) binder scope);
+  optionalBinder name = case name of { Nothing -> return Nothing; Just n -> fmap Just (newBinder n) };
+  hookVariable bindings entity = case role entity of {
+    Primitive p -> Right (R.PrimitiveHook p);
+    Value -> if eqString (owner entity) "MLF.Primitive" && eqString (spelling entity) "callStack"
+             then Left ("not a string pattern hook: " ++ label entity)
+             else mapEither R.GlobalHook (termId bindings entity);
+    Method _ -> mapEither R.GlobalHook (termId bindings entity);
+    _ -> Left ("not a function or value: " ++ label entity)
   };
-  resolveExpr = resolveExprUsing resolveBound;
-  resolveFileExpr = resolveExprUsing (resolveBoundUsing
-    (resolveApplicationsWith R.fileLeaf R.fileApplication R.fileApplicationPair (resolvedSiteWith R.fileCallSite) (Just M.empty)));
-  resolveExprUsing resolve bindings env expression = resolve bindings env Set.empty
-    (if Surface.surfaceCore expression then expression else Desugar.desugarDo expression);
+  resolveHook bindings env bound name =
+    if eqString name "$MLF.Stack.callStack" then Left ("not a string pattern hook: " ++ name)
+    else if Lexer.textStartsAt name 0 "$MLF.Primitive."
+    then let { method = stringSlice name 15 (stringLength name - 15) } in
+      hookVariable bindings (Entity "MLF.Primitive" method (Method (Prelude.standardMethodClass method)))
+    else if Lexer.textStartsAt name 0 "$MLF.Infix." then do {
+      let { op = stringSlice name 11 (stringLength name - 11);
+            invalid = "shared infix use requires a canonical MLF.Primitive binding; use the symbolic binding in prefix form" };
+      when (M.member compareString op bound) (Left invalid);
+      entity <- lookupEntity Terms op env;
+      unless (eqString (owner entity) "MLF.Primitive") (Left invalid);
+      hookVariable bindings entity
+    } else case M.lookup compareString name bound of {
+      Just binder -> Right (R.LocalHook binder);
+      Nothing -> bindEither (lookupEntity Terms name env) (hookVariable bindings)
+    };
+  resolvePattern bindings env bound pattern = let {
+    child = resolvePattern bindings env bound;
+    constructorName name = if D.sourceBuiltinConstructor name then Right name else do {
+      entity <- lookupEntity Terms name env;
+      case role entity of { Constructor _ -> bindingSpelling bindings entity; _ -> Left ("not a constructor pattern: " ++ name) }
+    }
+  } in case pattern of {
+    SAsPattern name inner -> do { binder <- newBinder name; fmap (R.AsPattern binder) (child inner) };
+    SLazyPattern inner -> fmap R.LazyPattern (child inner);
+    SLocalAsPattern _ _ -> Fresh.freshFail "resolved pattern cannot enter source name resolution";
+    SLocalAnnotatedPattern _ _ -> Fresh.freshFail "resolved pattern cannot enter source name resolution";
+    SLocalVariablePattern _ -> Fresh.freshFail "resolved pattern cannot enter source name resolution";
+    SLocalConstructorPattern _ _ -> Fresh.freshFail "resolved pattern cannot enter source name resolution";
+    SIndexedStringPattern _ _ _ -> Fresh.freshFail "resolved pattern cannot enter source name resolution";
+    SOverloadedStringPattern text equality conversion -> Fresh.freshLift (do {
+      eq <- resolveHook bindings env bound equality;
+      from <- resolveHook bindings env bound conversion;
+      case (,) eq from of {
+        (,) (R.GlobalHook eqId) (R.GlobalHook fromId) -> Right (R.OverloadedStringPattern text eqId fromId);
+        _ -> Right (R.CustomStringPattern text eq from)
+      }
+    });
+    SConstructorPattern name fields -> let {
+      withFields n = fmap (R.ConstructorPattern n) (mapM optionalBinder fields)
+    } in if D.sourceBuiltinConstructor name then withFields name else do {
+      entity <- Fresh.freshLift (lookupEntity Terms name env);
+      case role entity of {
+        Constructor _ -> do { n <- Fresh.freshLift (bindingSpelling bindings entity); withFields n };
+        Boolean b -> if null fields then return (R.BoolPattern b) else Fresh.freshFail ("not a constructor pattern: " ++ name);
+        _ -> Fresh.freshFail ("not a constructor pattern: " ++ name)
+      }
+    };
+    SNestedPattern name patterns -> do {
+      n <- Fresh.freshLift (constructorName name); fmap (R.NestedPattern n) (mapM child patterns)
+    };
+    SAnnotatedPattern n ty -> do {
+      binder <- newBinder n; fmap (R.AnnotatedPattern binder) (Fresh.freshLift (resolveAnnotation bindings env ty))
+    };
+    SDefaultPattern n -> fmap R.DefaultPattern (optionalBinder n);
+    SIntPattern n -> return (R.IntPattern n); SStringPattern t -> return (R.StringPattern t);
+    SBoolPattern b -> return (R.BoolPattern b)
+  };
+  resolveExpr = resolveExprUsing (resolveApplicationIn (Just M.empty));
+  resolveFileExpr = resolveExprUsing
+    (resolveApplicationsWith R.fileLeaf R.fileApplication R.fileApplicationPair (resolvedSiteWith R.fileCallSite) (Just M.empty));
+  resolveExprUsing application bindings env expression = Fresh.runFreshFrom Set.empty
+    (resolveBoundUsing application bindings env M.empty
+      (if Surface.surfaceCore expression then expression else Desugar.desugarDo expression));
   entryExpr crate entry = let { source = resolvedSource entry } in
     moduleEntryExpr (resolvedCrateBindings crate) (moduleIdentity source)
       (any (\value -> eqString (valueName value) "main") (sourceValues source))
@@ -1255,13 +1298,13 @@ module Bootstrap.Module where {
     -- Pass the updated spelling tables to the next operand. A failing child
     -- returns immediately, before its enclosing call site or later operand.
     operand cache@((,) variables constructors) value = let {
-      ordinary = mapEither (\result -> (,) (leaf result) cache) (child value);
+      ordinary = fmap (\result -> (,) (leaf result) cache) (child value);
       remember name table replace = case M.lookup compareString name table of {
-        Just resolved -> Right ((,) resolved cache);
+        Just resolved -> return ((,) resolved cache);
         Nothing -> do {
           result <- child value;
           let { resolved = leaf result; next = if M.size table < 64 then replace (M.insert compareString name resolved table) else cache };
-          Right ((,) resolved next)
+          return ((,) resolved next)
         }
       }
     } in case value of {
@@ -1276,10 +1319,7 @@ module Bootstrap.Module where {
     term cache value context = case value of {
       SApp f a -> both cache f a context;
       SCallSite display loc b -> term cache b (ApplySite display loc context);
-      _ -> case operand cache value of {
-        Left e -> Left e;
-        Right ((,) resolved next) -> resume context resolved next
-      }
+      _ -> do { state <- operand cache value; resume context (fst state) (snd state) }
     };
     both cache f a context = case f of {
       SApp operator left -> term cache operator (ResolvePairLeft left a context);
@@ -1288,7 +1328,7 @@ module Bootstrap.Module where {
     -- A frame holds the operands still needed in this scope. The same
     -- resolver supplies the projection and child functions at every step.
     resume context value cache = case context of {
-      ApplicationDone -> Right value;
+      ApplicationDone -> return value;
       ApplySite display loc outer -> resume outer (site display loc value) cache;
       ResolveArgument a outer -> term cache a (ApplyArgument value outer);
       ApplyArgument f outer -> resume outer (apply f value) cache;
@@ -1302,12 +1342,15 @@ module Bootstrap.Module where {
     if eqString display "an expression type signature" && not (managedResolved value)
     then value else wrap display loc value;
   resolveBound :: Bindings -> Interface -> Set String -> SExpr -> Either String (R.Expr Declaration);
-  resolveBound = resolveBoundUsing (resolveApplicationIn (Just M.empty));
+  resolveBound bindings env names expression = Fresh.runFreshFrom Set.empty (do {
+    supplied <- mapM newBinder (Set.toList names);
+    resolveBoundUsing (resolveApplicationIn (Just M.empty)) bindings env (extendBinders M.empty supplied) expression
+  });
   resolveBoundUsing application bindings env bound expression = let {
-    walk = resolveBoundUsing application bindings env; child = walk bound; pat = resolvePattern bindings env;
-    under ps = Set.union compareString bound (Set.fromList compareString (concatMap Surface.patternVariables ps))
+    walk = resolveBoundUsing application bindings env; child = walk bound; pat = resolvePattern bindings env bound;
+    under ps = extendBinders bound (concatMap R.patternBinders ps)
   } in case expression of {
-    SVar name ->
+    SVar name -> Fresh.freshLift (
       if eqString name "$MLF.Stack.callStack" then Right R.CallStack
       else if Lexer.textStartsAt name 0 "$MLF.Primitive."
       then let { method = stringSlice name 15 (stringLength name - 15) } in
@@ -1315,58 +1358,63 @@ module Bootstrap.Module where {
       else if Lexer.textStartsAt name 0 "$MLF.Infix." then do {
         let { op = stringSlice name 11 (stringLength name - 11);
               invalid = "shared infix use requires a canonical MLF.Primitive binding; use the symbolic binding in prefix form" };
-        when (Set.member compareString op bound) (Left invalid);
+        when (M.member compareString op bound) (Left invalid);
         entity <- lookupEntity Terms op env;
         unless (eqString (owner entity) "MLF.Primitive") (Left invalid);
         variable bindings entity
-      } else if Set.member compareString name bound then Right (R.Local name)
-      else bindEither (lookupEntity Terms name env) (variable bindings);
-    SConstructor name -> if D.sourceBuiltinConstructor name then Right (R.Constructor name)
-      else bindEither (lookupEntity Terms name env) (constructor bindings);
-    SIntLit n -> Right (R.IntLit n); SDoubleLit n -> Right (R.DoubleLit n);
-    SStringLit s -> Right (R.StringLit s); SBoolLit b -> Right (R.BoolLit b); SPrimitive p -> Right (R.Prim p);
+      } else case M.lookup compareString name bound of {
+        Just binder -> Right (R.Local binder); Nothing -> bindEither (lookupEntity Terms name env) (variable bindings)
+      });
+    SConstructor name -> if D.sourceBuiltinConstructor name then return (R.Constructor name)
+      else Fresh.freshLift (bindEither (lookupEntity Terms name env) (constructor bindings));
+    SIntLit n -> return (R.IntLit n); SDoubleLit n -> return (R.DoubleLit n);
+    SStringLit s -> return (R.StringLit s); SBoolLit b -> return (R.BoolLit b); SPrimitive p -> return (R.Prim p);
     SLam n a b -> do {
-      ty <- resolveOptionalAnnotation bindings env a;
-      mapEither (R.Lam n ty) (walk (Set.insert compareString n bound) b)
+      ty <- Fresh.freshLift (resolveOptionalAnnotation bindings env a); binder <- newBinder n;
+      fmap (R.Lam binder ty) (walk (extendBinders bound [binder]) b)
     };
     SApp a b -> application child a b;
-    SApplyDictionaries _ _ -> Left "dictionary applications are reserved for class translation";
-    SBindDictionaries _ _ -> Left "dictionary binders are reserved for class translation";
-    SLet n a b -> do { v <- child a; mapEither (R.Let n v) (walk (Set.insert compareString n bound) b) };
-    SAnn a t -> do { v <- child a; mapEither (R.Ann v) (resolveAnnotation bindings env t) };
-    SSignature a t -> do { v <- child a; mapEither (R.Signature v) (resolveAnnotation bindings env t) };
-    SLetRec defs b -> let {
-      local = Set.union compareString bound (Set.fromList compareString (map (\((,,) n _ _) -> n) defs))
-    } in do {
-      ds <- mapM (\((,,) n mode value) -> do {
-        m <- resolveRecursiveMode bindings env mode;
-        mapEither ((,,) n m) (walk local value)
-      }) defs;
-      mapEither (R.LetRec ds) (walk local b)
+    SApplyDictionaries _ _ -> Fresh.freshFail "dictionary applications are reserved for class translation";
+    SBindDictionaries _ _ -> Fresh.freshFail "dictionary binders are reserved for class translation";
+    SLet n a b -> do { v <- child a; binder <- newBinder n; fmap (R.Let binder v) (walk (extendBinders bound [binder]) b) };
+    SAnn a t -> do { v <- child a; fmap (R.Ann v) (Fresh.freshLift (resolveAnnotation bindings env t)) };
+    SSignature a t -> do { v <- child a; fmap (R.Signature v) (Fresh.freshLift (resolveAnnotation bindings env t)) };
+    SLetRec defs b -> do {
+      binders <- mapM (\((,,) n _ _) -> newBinder n) defs;
+      let { local = extendBinders bound binders };
+      ds <- mapM (\((,) binder ((,,) _ mode value)) -> do {
+        m <- Fresh.freshLift (resolveRecursiveMode bindings env mode);
+        fmap ((,,) binder m) (walk local value)
+      }) (zip binders defs);
+      fmap (R.LetRec ds) (walk local b)
     };
     SCase a arms -> do {
       scrut <- child a;
-      mapEither (R.Case scrut) (mapM (\(SAlternative p b) -> do {
-        q <- pat p; mapEither ((,) q) (walk (under [p]) b)
+      fmap (R.Case scrut) (mapM (\(SAlternative p b) -> do {
+        q <- pat p; fmap ((,) q) (walk (under [q]) b)
       }) arms)
     };
-    SEquations rows -> mapEither R.Equations (mapM (\((,) ps b) -> do {
-      qs <- mapM pat ps; mapEither ((,) qs) (walk (under ps) b)
+    SEquations rows -> fmap R.Equations (mapM (\((,) ps b) -> do {
+      qs <- mapM pat ps; fmap ((,) qs) (walk (under qs) b)
     }) rows);
     SSharedBind p a b bind fail -> do {
-      q <- pat p; x <- child a; y <- walk (under [p]) b; z <- child bind; f <- child fail;
-      Right (R.SharedBind q x y z f)
+      q <- pat p; x <- child a; y <- walk (under [q]) b; z <- child bind; f <- child fail;
+      return (R.SharedBind q x y z f)
     };
-    SSourceDefinition b -> mapEither R.SourceDefinition (child b);
-    SCallSite display loc b -> mapEither (resolvedCallSite display loc) (child b);
+    SSourceDefinition b -> fmap R.SourceDefinition (child b);
+    SCallSite display loc b -> fmap (resolvedCallSite display loc) (child b);
     SDo _ _ -> child (Desugar.desugarDo expression);
-    SChecked _ _ -> Left "checked source forms are reserved for dictionary translation";
-    SGlobal _ _ -> Left "resolved global cannot enter source name resolution";
-    SDeclScope _ _ -> Left "resolved binder cannot enter source name resolution";
-    SGivenScope _ _ -> Left "dictionary scopes are reserved for dictionary translation";
-    SWantedScope _ _ -> Left "dictionary holes are reserved for dictionary translation";
-    SWantedRefs _ _ -> Left "dictionary holes are reserved for dictionary translation";
-    SWanted _ _ -> Left "dictionary holes are reserved for dictionary translation"
+    SChecked _ _ -> Fresh.freshFail "checked source forms are reserved for dictionary translation";
+    SLocalLambda _ _ _ -> Fresh.freshFail "resolved lambda cannot enter source name resolution";
+    SLocalRec _ _ -> Fresh.freshFail "resolved recursive group cannot enter source name resolution";
+    SLocalLet _ _ _ -> Fresh.freshFail "resolved let cannot enter source name resolution";
+    SLocalUse _ -> Fresh.freshFail "resolved local cannot enter source name resolution";
+    SGlobal _ _ -> Fresh.freshFail "resolved global cannot enter source name resolution";
+    SDeclScope _ _ -> Fresh.freshFail "resolved binder cannot enter source name resolution";
+    SGivenScope _ _ -> Fresh.freshFail "dictionary scopes are reserved for dictionary translation";
+    SWantedScope _ _ -> Fresh.freshFail "dictionary holes are reserved for dictionary translation";
+    SWantedRefs _ _ -> Fresh.freshFail "dictionary holes are reserved for dictionary translation";
+    SWanted _ _ -> Fresh.freshFail "dictionary holes are reserved for dictionary translation"
   };
   ownName names local namespace name =
     do {
