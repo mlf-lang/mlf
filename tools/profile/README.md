@@ -16,6 +16,22 @@
 > removed from this branch and its Git history.
 
 
+## Inspect a source program by compiler phase
+
+The `phase-probe` package executable accepts an expression or a file. Each
+completed phase prints its name and a count after forcing the measured result.
+The final `verified` marker checks both the inferred type and source erasure.
+From the repository root, with matching compiler and package-manager tools:
+
+```sh
+"$MLF_PACKAGE_MANAGER" --manifest tools/profile/phase-probe.json \
+  --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" \
+  run phase-probe -- --no-prelude --expr '42'
+```
+
+For a module, pass `-i DIRECTORY` for each import root followed by the entry
+file. This also reports the load and link stages.
+
 ## Bootstrap memory — 2026-10-19
 
 The root compiler target now uses the existing checked module build path.

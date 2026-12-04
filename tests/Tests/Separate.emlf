@@ -36,10 +36,11 @@ legacySeparatePrograms = (H.append modulePrograms (H.append ((:) (Quint "inferre
 
 fixtureIdentity = "test:crate"
 
-cratePathSpec source cache prelude = Fragment.pack
-  ((:) "MLF-CRATE-1" ((:) fixtureIdentity ((:) "Main" ((:) "true"
-  ((:) (Fragment.pack ((:) (Fragment.pairEncoding ((,) "Main" source)) []))
-  ((:) (Fragment.pack []) ((:) cache ((:) prelude []))))))))
+fixtureSpec entry noPrelude sources cache prelude = Fragment.pack
+  ["MLF-CRATE-1", fixtureIdentity, entry, noPrelude,
+   Fragment.pack (S.map Fragment.pairEncoding sources), Fragment.pack [], cache, prelude]
+
+cratePathSpec source cache prelude = fixtureSpec "Main" "true" [(,) "Main" source] cache prelude
 
 cratePaths : IO ()
 cratePaths = do
@@ -112,9 +113,14 @@ expect reason result = case result of
   Left message -> A.assert (H.contains reason message) message
   Right _ -> A.fail ("accepted forged crate: " ++ reason)
 
-fixtureObject objects = case S.find (\object -> H.eq (Artifact.crateId (Artifact.objectInterface object)) fixtureIdentity) objects of
+-- These three forgeries target the independently checked closed-object format.
+-- Convert present-day open objects and establish that the untampered baseline links.
+closedFixtureObject objects = case S.find (\object -> H.eq (Artifact.crateId (Artifact.objectInterface object)) fixtureIdentity) objects of
   Nothing -> A.fail "missing fixture crate object"
-  Just object -> return object
+  Just object -> do
+    let closed = Artifact.legacyObject object
+    _ <- A.right H.show (Artifact.linkObjects (replaceFixture closed objects) fixtureIdentity)
+    return closed
 replaceFixture object objects = S.map (\old -> if H.eq (Artifact.crateId (Artifact.objectInterface old)) fixtureIdentity then object else old) objects
 setCrateBindings (Artifact.CrateInterface a b c d e f g h i _ k l protection) bindings = Artifact.CrateInterface a b c d e f g h i bindings k l protection
 setCrateLayouts (Artifact.CrateInterface a b c d e f g h _ j k l protection) layouts = Artifact.CrateInterface a b c d e f g h layouts j k l protection
@@ -147,6 +153,81 @@ checkSeparateTyping (ModuleTyping name libraries source expected) = (,) ("crate 
   term <- A.right H.show (Artifact.linkObjects objects fixtureIdentity)
   assertTypedModuleTarget expected term
 
+stripPrefix : String -> String -> Maybe String
+stripPrefix prefix text =
+  let n = stringLength prefix in
+  if stringLength text >= n && eqString (H.stringTake n text) prefix then Just (H.stringDrop n text) else Nothing
+
+matchesSlotDiagnostic : [] ((,) String String) -> String -> String -> String -> Bool
+matchesSlotDiagnostic slots slot body message = case S.lookup eqString slot slots of
+  Just path -> eqString message (path ++ ": " ++ body)
+  Nothing -> false
+
+-- Submit the fixture through the on-disk crate protocol. The module suite
+-- checks its in-memory loader; this suite checks the declared source slots,
+-- compiler rejection and absence of published interfaces and objects.
+crateRejection : ModuleRejection -> (,) String (A.Test ())
+crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) ("crate rejects: " ++ name) do
+  let entry = if eqString name "Prelude cannot be redefined" then "Prelude" else "Main"
+  let exactReasons = [(,) "Prelude cannot be redefined" "Prelude and MLF.Primitive are built-in modules and cannot be redefined",
+                      (,) "missing module" "unknown imported module Missing",
+                      (,) "mismatched module header" "crate source declares B, expected A",
+                      (,) "unnamed library" "crate source declares Main, expected A",
+                      (,) "member belongs to selected type" "Other is not a visible member of Box",
+                      (,) "explicit reexport conflict" "Both: conflicting declarations or exports for x",
+                      (,) "unknown module reexport" "cannot re-export unimported module Missing",
+                      (,) "primitive type cannot be redefined" "Main: cannot redefine a primitive type: Int",
+                      (,) "ordinary Unit constructor is not builtin unit" "Inference: type constructor mismatch: Con \"Main.Foo\" [] versus Con \"()\" []",
+                      (,) "recursive signature error names the source function" "recursive definition Main.loop requires an explicit closed signature",
+                      (,) "cyclic reexports cannot invent a missing identity" "name is not in scope: missing",
+                      (,) "unknown import selection" "name is not in scope: missing",
+                      (,) "unknown hidden name" "name is not in scope: missing",
+                      (,) "export list cannot name missing value" "name is not in scope: missing"]
+  let slotExactReasons = [(,) "distinct imports are ambiguous" ((,) "Main" "ambiguous name x: A.x, B.x"),
+                          (,) "top-level import collision requires hiding" ((,) "Main" "ambiguous name x: A.x, Main.x"),
+                          (,) "cyclic private constructor remains hidden" ((,) "B" "name is not in scope: T"),
+                          (,) "cyclic import still checks invalid declarations" ((,) "A" "name is not in scope: missing"),
+                          (,) "unused private definitions still checked" ((,) "A" "name is not in scope: missing")]
+  let parseReasons = [(,) "module header followed by bare expression" ":3:1: named modules contain declarations only; define main for the entry point",
+                      (,) "imports must precede definitions" ":3:1: unexpected import; expected }",
+                      (,) "definitions cannot be qualified" ":2:5: named modules contain declarations only; define main for the entry point"]
+  (,,,) result iface object slots <- A.liftIO (withScratch (\scratch -> do
+    directory <- canonicalPath scratch
+    work <- getEnv "MLF_TEST_WORK"
+    root <- canonicalPath work
+    let builtin = root ++ "/crate-test-builtin/unit"
+    O.mkdir (O.parent builtin)
+    paths <- S.mapM (\((,) slot body) -> do
+      let path = directory ++ "/" ++ slot ++ ".emlf"
+      writeFile path body
+      return ((,) slot path)) ((:) ((,) entry source) libraries)
+    let spec = directory ++ "/request.spec"
+    let prefix = directory ++ "/crate"
+    writeFile spec (fixtureSpec entry "false" paths (directory ++ "/queries") builtin)
+    compiled <- Session.compileSpecFile spec prefix
+    publishedInterface <- fileExists (prefix ++ ".mlfci")
+    publishedObject <- fileExists (prefix ++ ".mlfco")
+    return ((,,,) compiled publishedInterface publishedObject paths)))
+  let matchesDiagnostic = \message ->
+        case S.lookup eqString name parseReasons of
+          Just suffix -> case S.lookup eqString entry slots of
+            Just path -> eqString message (path ++ suffix)
+            Nothing -> false
+          Nothing -> case S.lookup eqString name exactReasons of
+            Just expected -> eqString message expected
+            Nothing -> case S.lookup eqString name slotExactReasons of
+              Just ((,) slot expected) -> matchesSlotDiagnostic slots slot expected message
+              Nothing -> case stripPrefix "not in scope: " moduleReason of
+                Just _ -> matchesSlotDiagnostic slots entry ("name is " ++ moduleReason) message
+                Nothing -> case phase of
+                  Resolution -> eqString message ("Resolution: " ++ moduleReason ++ "; ambiguous uses need a type annotation") || eqString message ("Resolution: " ++ moduleReason)
+                  Inference -> eqString message ("Inference: " ++ moduleReason)
+                  _ -> eqString message moduleReason
+  case result of
+    Right _ -> A.fail ("accepted invalid crate: " ++ name)
+    Left message -> A.assert (matchesDiagnostic message) (name ++ ": unexpected crate diagnostic " ++ message)
+  A.assert (S.not iface && S.not object) ("published rejected crate: " ++ name)
+
 separateCases : [] ((,) String (A.Test ()))
 separateCases = S.append
   (S.map (\(Quint name mode libraries source _) -> (,) ("crate checking: " ++ name) do
@@ -157,9 +238,7 @@ separateCases = S.append
     A.assert (T.alphaEq ty (XCon "IO" ((:) (XCon "()" []) []))) "crate entry retained unresolved arguments") separatePrograms)
   (S.append
     (S.append
-      (S.map (\(ModuleRejection name libraries source _ _) -> (,) ("crate rejects: " ++ name) do
-        result <- A.liftIO (compileSeparateProgram ImplicitPrelude libraries source)
-        case result of {Left _ -> return (); Right _ -> A.fail ("accepted invalid crate: " ++ name)}) moduleRejections)
+      (S.map crateRejection moduleRejections)
       (S.map checkSeparateTyping moduleTypings))
     ((:) pathCase
     ((:) ((,) "crate metadata version rejection" (expect "MLFCI-5" (Artifact.decodeInterface "7:MLFCI-9")))
@@ -167,7 +246,7 @@ separateCases = S.append
       checkedReceipts
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] "module Main where\nmain = printInt 42\n")
       objects <- A.right H.show result
-      object <- fixtureObject objects
+      object <- closedFixtureObject objects
       let iface = Artifact.objectInterface object
       let fragments = Artifact.objectFragments object
       let forged = Artifact.CrateObject (setCrateBindings iface (S.map (\((,) n _) -> (,) n (XCon "Bool" [])) (Artifact.crateBindings iface))) fragments
@@ -175,7 +254,7 @@ separateCases = S.append
     ((:) ((,) "crate datatype metadata is independently reconstructed" do
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] "module Main where\ndata Hidden = Hidden Int\nmain = printInt 42\n")
       objects <- A.right H.show result
-      object <- fixtureObject objects
+      object <- closedFixtureObject objects
       let iface = Artifact.objectInterface object
       let fragments = Artifact.objectFragments object
       S.mapM_ (\fragment -> do {_ <- A.right H.show (Check.checkClosed (Fragment.objectTerm fragment)); return ()}) fragments
@@ -184,7 +263,7 @@ separateCases = S.append
     ((:) ((,) "crate unused import parameters retain checked schemes" do
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] "module Main where\na = 41\nb = 42\nmain = printInt b\n")
       objects <- A.right H.show result
-      object <- fixtureObject objects
+      object <- closedFixtureObject objects
       let iface = Artifact.objectInterface object
       let fragments = Artifact.objectFragments object
       forgedFragments <- A.right H.show (forgeUnusedParameter fragments [])

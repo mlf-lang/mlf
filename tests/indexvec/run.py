@@ -94,12 +94,43 @@ def run(argv, expected=None, failure=None, stdout=None):
     return result.stdout
 
 
-def check_codec_output(case, accepted, result):
-    if accepted:
+def graph_observations(document):
+    fields = [len(document.nodes), len(document.roots), *document.roots]
+    expanded_sizes = []
+    for node, depth in zip(document.nodes, document.depths):
+        fields.extend([depth, node.kind])
+        expanded = 1
+        if node.kind == 3:
+            tag, children = node.data
+            fields.extend([tag, len(children), *children])
+            expanded += sum(expanded_sizes[i] for i in children)
+        elif node.kind == 2:
+            fields.append(document.symbols[node.data])
+        else:
+            fields.append(node.data)
+        expanded_sizes.append(expanded)
+
+    expanded_nodes = sum(expanded_sizes[i] for i in document.roots)
+    work = sum(document.expanded_work[i] for i in document.roots)
+    fields.extend([document.raw_size, len(document.nodes), document.edges, len(document.symbols),
+                   sum(document.symbol_sizes), max(document.depths, default=0),
+                   max(document.symbol_sizes, default=0), expanded_nodes, work - expanded_nodes, work])
+    return "".join(f"{field}\n" for field in fields).encode("utf-8")
+
+
+def check_codec_output(case, result):
+    try:
+        document = read_document(case.data, 7)
+    except Invalid:
+        document = None
+    if document is not None:
         if not result.startswith(b"OK\n"):
             raise ValueError(f"native wire acceptance differs: {case.name}")
-        if not result.endswith(hashlib.sha256(case.data).hexdigest().encode() + b"\n"):
+        digest = hashlib.sha256(case.data).hexdigest().encode() + b"\n"
+        if not result.endswith(digest):
             raise ValueError(f"native wire did not roundtrip exactly: {case.name}")
+        if result != b"OK\n" + graph_observations(document) + digest:
+            raise ValueError(f"native wire graph differs from the reference: {case.name}")
     else:
         rejection = re.fullmatch(rb"E ([^\r\n]+)\n", result)
         if rejection is None or not rejection[1].strip():
@@ -242,13 +273,8 @@ def main():
     native_output = {}
     corpus_files = {}
     def native_wire_comparison(case, path):
-        try:
-            read_document(case.data, 7)
-            accepted = True
-        except Invalid:
-            accepted = False
         result = run([out / "codec-native", "check", path])
-        check_codec_output(case, accepted, result)
+        check_codec_output(case, result)
         return result
 
     for index, case in wire_cases:

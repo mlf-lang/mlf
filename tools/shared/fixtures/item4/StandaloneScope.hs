@@ -67,8 +67,9 @@ opaque label mode p expected = announce label $ case result mode p of
   T.Right (R.RString s) -> check label (B.unpack s==expected)
   T.Left e -> error (label++": "++B.unpack e)
   _ -> error (label++": expected text")
-reject label mode p = announce label $ case compile mode p of
-  T.Left _ -> check label True
+reject label reasons mode p = announce label $ case compile mode p of
+  T.Left message -> check (label ++ ": " ++ B.unpack message)
+    (all (`L.isInfixOf` B.unpack message) reasons)
   _ -> error (label++": unexpectedly accepted")
 noChange label p = announce label $ case S.normalize T.ImplicitPrelude p of
   T.Right T.Nothing -> check label True
@@ -169,10 +170,10 @@ allChecks = do
     (program (let_ "fromString" (lit 42) (withMarker (v "fromString")))) 42
   integer "ordinary mlfCallStack binder remains local" T.ImplicitPrelude
     (program (let_ "mlfCallStack" (lit 42) (withMarker (v "mlfCallStack")))) 42
-  reject "free private accessor spelling is not captured" T.ImplicitPrelude
+  reject "free private accessor spelling is not captured" ["Inference: unbound variable: mlfCallStack"] T.ImplicitPrelude
     (program (withMarker (v "mlfCallStack")))
   opaque "NoImplicitPrelude generated string still uses genuine builtin" T.NoImplicitPrelude (program (text "ok")) "ok"
-  reject "NoImplicitPrelude ordinary facade name stays unavailable" T.NoImplicitPrelude
+  reject "NoImplicitPrelude ordinary facade name stays unavailable" ["not in scope without implicit Prelude: pure"] T.NoImplicitPrelude
     (program (withMarker (v "pure")))
   integer "explicit equality uses lexical binder" T.ImplicitPrelude
     (program (let_ "==" (lam "a" (lam "b" (lit 42)))
@@ -185,12 +186,12 @@ allChecks = do
     T.Right (R.RBoolean False) -> check "generated equality ignores same-basename user class" True
     T.Left e -> error (B.unpack e)
     _ -> error "wrong canonical equality"
-  reject "user Monad class cannot satisfy generated bind" T.ImplicitPrelude
+  reject "user Monad class cannot satisfy generated bind" ["Inference: type constructor mismatch","\"Int\""] T.ImplicitPrelude
     (T.SClassProgram [] (ls [localMonad]) (ls [localMonadInstance])
       (app (app (v "$MLF.Primitive.>>=") (lit 1)) (lam "x" (lit 2))))
-  reject "unknown generated method fails closed" T.NoImplicitPrelude
+  reject "unknown generated method fails closed" ["name is not in scope: notAReviewedHook"] T.NoImplicitPrelude
     (program (v "$MLF.Primitive.notAReviewedHook"))
-  reject "abstract List is not canonical list alias" T.ImplicitPrelude
+  reject "abstract List is not canonical list alias" ["Inference: type constructor mismatch","\"[]\"","\"List\""] T.ImplicitPrelude
     (program (withMarker (T.SAnn (T.SConstructor "[]") (ann (ty "List" [ty "Int" []])))))
   let used = ["ModuleEntity"++show n | n<-[0..250::Int]] ++ ["moduleEntity"++show n | n<-[0..250::Int]]
       guarded = foldr (\name e -> T.SLam (str name) (T.Just (ann (ty name []))) e) (text "ok") used
@@ -239,7 +240,7 @@ allChecks = do
         [T.SAlternative (T.SConstructorPattern "Unit" []) (lit 42)]
   integer "user Unit is an ordinary distinct datatype" T.ImplicitPrelude
     (T.SProgram [ownUnit] (withMarker ownUnitBody)) 42
-  reject "canonical unit cannot become user Unit" T.ImplicitPrelude
+  reject "canonical unit cannot become user Unit" ["Inference: type constructor mismatch","\"()\"","\"Unit\""] T.ImplicitPrelude
     (T.SProgram [ownUnit] (withMarker (T.SAnn (T.SConstructor "()") (ann (ty "Unit" [])))))
   let ownTombstone = T.DataDecl "MLFLegacyUnit" [] [T.ConstructorDecl "MLFLegacyUnit" []]
       ownTombstoneBody = T.SCase (T.SAnn (T.SConstructor "MLFLegacyUnit") (ann (ty "MLFLegacyUnit" [])))

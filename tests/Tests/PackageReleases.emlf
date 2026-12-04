@@ -180,6 +180,7 @@ githubSelectors c app digest assetHash = do
  let source = githubDependency digest assetHash "v1.0.0" "greeting.mlfr"
  setDependencies app ((:) (pair "greeting" (githubDependency digest assetHash "v1.0.1" "greeting.mlfr")) [])
  invoke c app build (S.append args (O.words "--offline --locked plan")) false "mlf.lock is stale"
+ invoke c app build (S.append args (O.words "--offline --locked build")) false "mlf.lock is stale"
  setDependencies app ((:) (pair "greeting" source) [])
  checked "locked resolution rejects changed release locators"
  let zero = S.concatMapString (\_ -> "0") (S.range 0 63)

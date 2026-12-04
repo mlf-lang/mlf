@@ -184,10 +184,13 @@ def managed(runner,suite,pins,argv):
 
 class ManagedRunner(direct.CommandRunner):
     """Ordinary runner extension; no frozen loaders or successor composition."""
-    def run(self,name,command,*,overrides=None,status=0,expected=None,timeout=180):
+    def run(self,name,command,*,overrides=None,status=0,expected=None,timeout=180,expected_stderr=b''):
         suite=SUITES.get(name)
         if suite is None:
-            return super().run(name,command,overrides=overrides,status=status,expected=expected,timeout=timeout)
+            return super().run(name,command,overrides=overrides,status=status,expected=expected,timeout=timeout,
+                               expected_stderr=expected_stderr)
+        if expected_stderr:
+            raise ValueError('managed suites require empty stderr')
         argv=list(map(str,command))
         validate_route(self,suite,argv,overrides,status,expected,timeout)
         return managed(self,suite,snapshot(suite),argv)

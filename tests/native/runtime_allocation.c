@@ -278,9 +278,51 @@ static void check_granules_and_atomic(int expect_no_interior) {
 #endif
 }
 
+static int gc_defaults(int api_cap) {
+    if (api_cap) GC_set_max_heap_size(8 * 1024 * 1024);
+    MlfEnv *env = mlf_env_new(1);
+    mlf_env_set(env, 0, mlf_integer("42"));
+    require(mlf_truth(mlf_eq_int(mlf_env_get(env, 0), mlf_integer("42"))), "lost an environment slot");
+    printf("{\"heap_bytes\":%zu,\"divisor\":%zu}\n", GC_get_heap_size(), (size_t)GC_get_free_space_divisor());
+    return 0;
+}
+
+/* After 2,000 updates, only the current 64 KiB capture may stay live. */
+static unsigned remaining = 2000;
+static const char payload[65536];
+static MlfValue *spine_step(MlfEnv *env, MlfValue *ignored);
+static MlfValue *new_step(void) {
+    MlfEnv *env = mlf_env_new(1);
+    mlf_env_set(env, 0, mlf_string(payload, sizeof payload));
+    return mlf_thunk(spine_step, env);
+}
+static MlfValue *spine_step(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *length = mlf_string_length(mlf_env_get(env, 0));
+    require(mlf_truth(mlf_eq_int(length, mlf_integer("65536"))), "spine lost a live closure capture");
+    if (remaining) {
+        --remaining;
+        return new_step();
+    }
+    GC_gcollect();
+    require(GC_get_heap_size() - GC_get_free_bytes() <= 4 * 1024 * 1024, "spine retained obsolete captures");
+    return mlf_integer("42");
+}
+static int gc_spine(void) {
+    require(mlf_truth(mlf_eq_int(mlf_force(new_step()), mlf_integer("42"))), "spine changed its result");
+    MlfValue *cycle = mlf_hole();
+    mlf_fill(cycle, mlf_constructor1(17, cycle));
+    require(mlf_tag(mlf_field(mlf_force(cycle), 0)) == 17, "spine changed a recursive data cycle");
+    puts("GC spine: captures, result and recursive cycle passed");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
     const char *mode = argv[1];
+    if (!strcmp(mode, "gc-defaults")) return gc_defaults(0);
+    if (!strcmp(mode, "gc-api-cap")) return gc_defaults(1);
+    if (!strcmp(mode, "gc-spine")) return gc_spine();
     GC_set_max_heap_size(8 * 1024 * 1024);
     if (!strcmp(mode, "no-interior")) GC_set_all_interior_pointers(0);
     if (!strcmp(mode, "incremental")) GC_enable_incremental();

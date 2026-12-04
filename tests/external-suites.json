@@ -824,6 +824,16 @@
     "prefix": "python-testing-driver-cache/",
     "exact": true
   },
+  "python-indexvec-codec-output": {
+    "command": [
+      "python3",
+      "-B",
+      "tests/indexvec/test_codec_output.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-indexvec-codec-output/",
+    "exact": true
+  },
   "python-testing-manifest-snapshot": {
     "command": [
       "python3",

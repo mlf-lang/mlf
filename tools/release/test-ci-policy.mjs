@@ -233,6 +233,14 @@ check('native-and-publishing', () => {
   assert.equal(release.on.push,undefined);
   assert.equal(job(release,'qualification').uses,'./.github/workflows/native-qualification.yml');
   assert.equal(job(release,'qualification').with.build_packages,true);
+  assert.deepEqual(list(job(release,'qualification').needs),['metadata']);
+  assert.equal(render(job(release,'qualification').with.source,{needs:{metadata:{outputs:{source:'selected-sha'}}}}),'selected-sha');
+  assert.equal(steps(job(release,'metadata')).some(step => step.run?.includes('tools/release/check.sh')),false);
+  commandStep(job(qualify,'metadata'),'tools/release/check.sh');
+  const standalone = commandStep(job(readWorkflow('formatter-compatibility'),'formatter-compatibility'),'python-testing-manifest-snapshot');
+  for (const event_name of ['workflow_dispatch','push','pull_request']) {
+    assert.equal(selected(standalone,{github:{event_name}}),event_name==='workflow_dispatch');
+  }
   assert.deepEqual(list(job(release,'publish').needs),['metadata','qualification']);
 });
 console.log('PR/main/release workflow semantics passed.');

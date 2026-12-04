@@ -4,10 +4,12 @@ import qualified MLF.Primitive as M
 import qualified MLF.Host.Base as B
 import qualified Control.Exception as E
 import qualified System.IO.Error as I
+import qualified HostCustomUnit
 import Data.IORef
 import Control.Monad (unless)
 assert p = unless p (error "assertion failed")
 main = do
+ HostCustomUnit.check
  let msg = "hé😀"
  assert (M.textToChars (M.textFromChars msg) == msg)
  assert (M.charCode (M.charFromCode 0xd800) == 0xd800)

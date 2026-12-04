@@ -105,7 +105,9 @@
         "mixed signed/unsigned recursion managed-last",
         "parsed managed expression consumedFirst",
         "parsed managed expression consumedLast",
-        "source recursive singleton/mutual and qualified successor contracts"
+        "source recursive singleton/mutual and qualified successor contracts",
+        "managed call-stack lowering and source behavior",
+        "guest call-stack frames"
       ]
     },
     "exact": true

@@ -51,7 +51,7 @@ class EntryControls(unittest.TestCase):
             self.assertEqual(runner.run('other', ['cmd', Path('/input')], overrides={'X': '1'},
                                         status=7, expected=b'answer', timeout=13), 'physical')
             run.assert_called_once_with('other', ['cmd', Path('/input')], overrides={'X': '1'},
-                                        status=7, expected=b'answer', timeout=13)
+                                        status=7, expected=b'answer', timeout=13, expected_stderr=b'')
 
     def test_capability_and_source_drift_fail_before_spawn(self):
         suite = E.SUITES['bulk-crc']

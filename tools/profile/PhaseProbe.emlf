@@ -1,0 +1,174 @@
+module Main where
+
+-- A native compiler phase probe. Every marker follows an explicit force of
+-- the phase result, including recursive source/target term counts. Markers
+-- are real IO boundaries, so an ordinary runtime may collect between phases.
+-- Usage: phase-probe [-i path] [--no-prelude] [--expr source | file]
+import Bootstrap.Types
+import qualified Bootstrap.Std as L
+import qualified Bootstrap.Set as Set
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.Graph as G
+import qualified Bootstrap.Parser as P
+import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.SourceFrontend as Frontend
+import qualified Bootstrap.Classes as Classes
+import qualified Bootstrap.Constraint as C
+import qualified Bootstrap.Elaborate as E
+import qualified Bootstrap.X.Check as Check
+import qualified Bootstrap.X.Syntax as X
+import qualified Bootstrap.X.Type as T
+
+fatal : forall a. String -> IO a
+fatal message = ioBind (putErr (message ++ "\n")) (\_ -> exitWith 1)
+
+phase : forall a. String -> (a -> Int) -> Either String a -> IO a
+phase name measure result = case result of
+  Left message -> fatal (name ++ ": " ++ message)
+  Right value -> let count = measure value in seq value (seq count (do
+    putStrLn ("phase\t" ++ name ++ "\t" ++ showInt count)
+    ioReturn value))
+
+sumBy : forall a. (a -> Int) -> [] a -> Int
+sumBy f xs = L.foldl (\n x -> n + f x) 0 xs
+
+sourceSize : SExpr -> Int
+sourceSize expression = 1 + (case expression of
+  SDeclScope _ body -> sourceSize body
+  SGivenScope _ body -> sourceSize body
+  SBindDictionaries _ body -> sourceSize body
+  SLam _ _ body -> sourceSize body
+  SApp f a -> sourceSize f + sourceSize a
+  SLet _ a b -> sourceSize a + sourceSize b
+  SAnn a _ -> sourceSize a
+  SSignature a _ -> sourceSize a
+  SCase a branches -> sourceSize a + sumBy (\branch -> case branch of SAlternative _ body -> sourceSize body) branches
+  SDo statements body -> sumBy statementSize statements + sourceSize body
+  SEquations equations -> sumBy (\equation -> case equation of (,) _ body -> sourceSize body) equations
+  SLetRec definitions body -> sumBy (\definition -> case definition of (,,) _ _ rhs -> sourceSize rhs) definitions + sourceSize body
+  SChecked _ body -> sourceSize body
+  SSourceDefinition body -> sourceSize body
+  SCallSite _ _ body -> sourceSize body
+  SSharedBind _ action body binding failure -> sourceSize action + sourceSize body + sourceSize binding + sourceSize failure
+  _ -> 0)
+
+statementSize : SStatement -> Int
+statementSize statement = case statement of
+  SDoBind _ body -> sourceSize body
+  SDoThen body -> sourceSize body
+  SDoLet _ _ body -> sourceSize body
+  SDoLetRec definitions -> sumBy (\definition -> case definition of (,,) _ _ rhs -> sourceSize rhs) definitions
+
+instanceSize : SInstanceDecl -> Int
+instanceSize (SInstanceDecl _ _ _ _ methods) = sumBy (\entry -> case entry of (,) _ body -> sourceSize body) methods
+
+moduleSize : SourceModule -> Int
+moduleSize (SourceModule _ _ _ imports declarations classes instances definitions body _) =
+  L.length imports + L.length declarations + L.length classes + sumBy instanceSize instances +
+    sumBy (\definition -> case definition of (,,) _ _ rhs -> sourceSize rhs) definitions +
+    (case body of Nothing -> 0; Just expression -> sourceSize expression)
+
+programSize : SProgram -> Int
+programSize program = case program of
+  SProgram declarations body -> L.length declarations + sourceSize body
+  SClassProgram declarations classes instances body -> L.length declarations + L.length classes + sumBy instanceSize instances + sourceSize body
+
+typeSize : XType -> Int
+typeSize ty = 1 + (case ty of
+  XArrow a b -> typeSize a + typeSize b
+  XCon _ arguments -> sumBy typeSize arguments
+  XApply f a -> typeSize f + typeSize a
+  XForall _ bound body -> typeSize bound + typeSize body
+  _ -> 0)
+
+computationSize : XComputation -> Int
+computationSize proof = 1 + (case proof of
+  XBottom ty -> typeSize ty
+  XInner p -> computationSize p
+  XOuter _ p -> computationSize p
+  XThen p q -> computationSize p + computationSize q
+  _ -> 0)
+
+termSize : XTerm -> Int
+termSize term = 1 + (case term of
+  XAbs _ ty body -> typeSize ty + termSize body
+  XApp f a -> termSize f + termSize a
+  XTypeAbs _ bound body -> typeSize bound + termSize body
+  XInstantiationSpine _ entries -> sumBy (\entry -> case entry of (,,) _ _ body -> termSize body) entries
+  XTypeApp body proof -> termSize body + computationSize proof
+  XLet _ a b -> termSize a + termSize b
+  XLetRec definitions body -> sumBy (\definition -> case definition of (,,) _ ty rhs -> typeSize ty + termSize rhs) definitions + termSize body
+  XPrimitive _ arguments -> sumBy typeSize arguments
+  XConstructor _ arguments -> sumBy typeSize arguments
+  XCase a ty branches -> termSize a + typeSize ty + sumBy (\branch -> case branch of XAlternative _ body -> termSize body) branches
+  XWithData declarations body -> L.length declarations + termSize body
+  _ -> 0)
+
+graphSize : Graph -> Int
+graphSize graph = seq (G.strictGraph graph) (IM.size (G.nodes graph))
+
+constraintSize : Constraints -> Int
+constraintSize constraints = seq (L.length (C.equalities constraints)) (seq (L.length (C.instances constraints)) (graphSize (C.initialGraph constraints)))
+
+finish : (String -> String) -> (,) SProgram (Map String String) -> IO ()
+finish display ((,) program names) = case program of
+  SClassProgram _ _ _ _ -> fatal "class translation did not produce a core program"
+  SProgram declarations expression -> do
+    constraints <- phase "generate" constraintSize (C.generateProgram program)
+    graph <- phase "solve" graphSize (C.solve constraints)
+    evidence <- phase "resolve" (\entries -> sumBy termSize (IM.elems entries)) (E.resolveEvidence graph (C.skeleton constraints))
+    body <- phase "elaborate" termSize (E.elaborateResolved graph evidence (C.skeleton constraints))
+    let term = if L.null declarations then body else XWithData declarations body
+    ty <- phase "check" typeSize (Check.checkClosed term)
+    let expected = E.schemeType graph (C.generalization (C.skeleton constraints))
+    if L.not (T.alphaEq ty expected) then fatal "verification: elaboration changed the inferred type"
+    else if L.not (X.equalErased (X.erase term) (C.eraseSourceWith evidence (C.skeleton constraints))) then fatal "verification: elaboration changed source erasure"
+    else do
+      putStrLn "phase\tverified\t1"
+      putStrLn ("type\t" ++ display (Classes.prettyQualified names ty))
+
+compile : PreludeMode -> [] String -> String -> String -> IO ()
+compile mode paths file source = do
+  root <- phase "parse" moduleSize (P.parseModule file source)
+  if Frontend.standalone root then do
+    program <- phase "declarations" programSize (P.standaloneProgram root)
+    (,) names lowered <- phase "lower" (\answer -> case answer of (,) _ ((,) core _) -> programSize core)
+      (L.mapLeft Frontend.prettyError (Frontend.lowerStandalone mode program))
+    case names of
+      Nothing -> finish (\name -> name) lowered
+      Just table -> finish (Modules.displayNames table) lowered
+    else do
+      loaded <- Modules.loadModuleFiles paths root
+      modules <- phase "load" (sumBy moduleSize) loaded
+      linked <- phase "link" (\answer -> case answer of LinkedModule program _ _ _ -> programSize program) (Modules.linkModules mode modules)
+      case linked of
+        LinkedModule program names valueScopes instanceScopes -> do
+          lowered <- phase "lower" (\answer -> case answer of (,) core _ -> programSize core)
+            (L.bindEither (Classes.canonicalSourceProgram Set.empty program) (Classes.lowerClassesWithScopes valueScopes instanceScopes))
+          finish (Modules.displayNames names) lowered
+
+readArguments : Int -> Int -> IO ([] String)
+readArguments index count = if index >= count then ioReturn [] else do
+  argument <- getArg index
+  rest <- readArguments (index + 1) count
+  ioReturn ((:) argument rest)
+
+options : PreludeMode -> [] String -> [] String -> IO ()
+options mode paths arguments = case arguments of
+  (:) "-i" ((:) path rest) -> options mode (L.snoc paths path) rest
+  (:) "--no-prelude" rest -> options NoImplicitPrelude paths rest
+  (:) "--expr" ((:) source []) -> compile mode paths "<expression>" source
+  (:) file [] -> if eqString file "-i" || eqString file "--expr" then fatal usage else do
+    present <- fileExists file
+    if present then do { source <- readFile file; compile mode paths file source }
+    else fatal ("file does not exist: " ++ file)
+  [] -> compile mode paths "<default>" "printInt 42"
+  _ -> fatal usage
+
+usage : String
+usage = "usage: phase-probe [-i path] [--no-prelude] [--expr source | file]"
+
+main = do
+  count <- getArgCount
+  arguments <- readArguments 0 count
+  options ImplicitPrelude [] arguments

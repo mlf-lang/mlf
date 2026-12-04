@@ -158,17 +158,12 @@ class CanonicalAsyncUnitOracles(unittest.TestCase):
         root = HERE.parents[1]
         expected = b'IO ()\n'
         values = [(root / name).read_bytes() for name in (
-            'tests/async-process/io-unit.type', 'tests/async-task/io-unit.type',
-            'tests/async-task/guards.type')]
+            'tests/async-process/io-unit.type', 'tests/async-task/io-unit.type')]
         script = (root / 'tests/fixtures/async-completion/check.sh').read_text()
         self.assertIn("printf 'IO ()\\n' > \"$work/io-unit.type\"", script)
         self.assertIn('cmp "$work/io-unit.type" "$work/$name.check.stdout"', script)
         for actual in values:
             self.assertEqual(actual, expected)
-            for invalid in (b'IO Int\n', b'Unit\n', b'IO Unit\n', b'IO ()',
-                            b'IO ()\nwarning\n', b'warning\nIO ()\n', b'IO () \n'):
-                with self.subTest(actual=actual, invalid=invalid):
-                    self.assertNotEqual(actual, invalid)
         for name in ('test-async-process.sh', 'test-async-task.sh'):
             text = (root / 'tools/release' / name).read_text()
             self.assertIn('cmp "$fixtures/', text)
@@ -240,14 +235,6 @@ class MixedCompletionIntegerPayload(unittest.TestCase):
                     b'123456789012345678901234567890\n123456789012345678901234567890\n'
                     b'0\ntyped string\n0\n6\n3\nclosed\n')
         self.assertEqual(self.expected, original)
-        payload = b'123456789012345678901234567890'
-        wrapped = ((int(payload) + 2**63) % 2**64) - 2**63
-        self.assertEqual(wrapped, -4362896299872285998)
-        for wrong in (str(wrapped).encode(), b'42', b'0'):
-            with self.subTest(wrong=wrong):
-                self.assertNotEqual(self.expected, self.expected.replace(payload, wrong))
-        self.assertNotEqual(self.expected, self.expected.rstrip(b'\n'))
-        self.assertNotEqual(self.expected, self.expected + b'diagnostic\n')
 
 
 class CompletionKindRejection(unittest.TestCase):

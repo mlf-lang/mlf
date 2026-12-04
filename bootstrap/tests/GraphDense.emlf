@@ -197,7 +197,7 @@ checkRename change dense =
         Left message -> panic message
         Right actual -> assert (eqString (showGraph actual) (showGraph (rename change expected))) "checked normalization changed sparse or boxed Int64 identities"
 
-main = do
+summary = do
   case validationStats of (,,) count accepted checksum -> putStrLn ("validation|" ++ showInt count ++ "|" ++ showInt accepted ++ "|" ++ showInt checksum)
   case unificationStats of (,,) count accepted checksum -> putStrLn ("unification|" ++ showInt count ++ "|" ++ showInt accepted ++ "|" ++ showInt checksum)
   case normalizationStats of (,,) count accepted checksum -> putStrLn ("normalization|" ++ showInt count ++ "|" ++ showInt accepted ++ "|" ++ showInt checksum)
@@ -210,3 +210,19 @@ main = do
   assert (case G.denseBounds G.emptyGraph of { Nothing -> true; Just bounds -> false }) "empty graph used dense storage"
   assert (case G.denseBounds (Graph (G.nodes simple) (IM.insert 1 2 IM.empty) 4) of { Nothing -> true; Just bounds -> false }) "overlapping node and alias identities used dense storage"
   putStrLn "dense offsets and sparse fallbacks: ok"
+
+printUnifications : Int -> [] ((,) Graph ([] ((,) Int Int))) -> IO ()
+printUnifications index inputs = case inputs of
+  [] -> ioReturn ()
+  (:) ((,) graph equations) rest -> do
+    putStrLn (showInt index ++ ":" ++ showUnification (G.unify equations graph))
+    printUnifications (index + 1) rest
+
+main = do
+  count <- getArgCount
+  if count == 0 then summary else do
+    mode <- getArg 0
+    if count == 1 && eqString mode "validation"
+      then forEach (\index -> putStrLn (showInt index ++ ":" ++ showValidation (G.validateGraph (smallGraph index)))) (L.range 0 11999)
+      else if count == 1 && eqString mode "unification" then printUnifications 0 unificationInputs
+      else do { putErr "Usage: GraphDense [validation|unification]\n"; exitWith 2 }

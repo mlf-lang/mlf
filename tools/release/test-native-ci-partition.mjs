@@ -198,7 +198,7 @@ function verifyPartition(value) {
   }
   assert.ok(positive(option(regenerationCalls[0].argv,'--timeout'),'Generator timeout') < regenerationBudget,
     'Generation must finish before its watchdog');
-  const routine=['tools/release/test-suite-build-receipts.py','tools/release/source-smoke.sh',
+  const routine=['tests/shared-host/run.py','tools/release/source-smoke.sh',
     'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
     'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py'];
   const optimized=['tools/performance/patricia/run_integrated.py --suite p123','tools/performance/patricia/run_integrated.py --suite graph',
@@ -326,7 +326,7 @@ function verifyPartition(value) {
     'source-smoke-evidence-ghc-O'+matrix.optimization+'-'+matrix.suite);
   assert.equal(new Set(legs.map(matrix=>render(upload.with.name,{matrix}))).size,legs.length);
   for (const pattern of ['compiler-tests/**/*.json*','compiler-tests/**/*.stderr','shared-ghc/receipt.json',
-    'source-smoke/*.log*','ghc-install-cleanup.json','tuple-list-runtime/','figure12-direct/*.stderr',
+    'source-smoke/*.log*','shared-host-contracts/receipt.json','direct-host-tests/build-receipts-report.*.events.jsonl','ghc-install-cleanup.json','tuple-list-runtime/','figure12-direct/*.stderr',
     ...['interpreter.out','interpreter.err','llvm.out','llvm.err'].map(extension=>'compiler-tests/parity/parity/*.'+extension)]) {
     assert.ok(paths(upload).includes('.mlf-build/'+pattern),'Retain failure diagnostics: '+pattern);
   }

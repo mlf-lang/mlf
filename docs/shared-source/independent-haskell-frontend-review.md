@@ -112,7 +112,7 @@ This is evidence for exported-corpus type stabilization, not a general acceptanc
 
 ### Completed bounded evidence
 
-The committed evidence is [tools/shared/evidence/frontend-O0](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/tools/shared/evidence/frontend-O0/README.md). The reviewer independently checked each shard receipt against the committed summary, the exact stdout bytes and empty stderr, the current executable hash, all 127 recorded current input hashes, and the 125 shared/host/runtime input hashes in the producer receipt. All checks matched. The 127 inputs comprise the 94 shared files, 31 host/runtime files, `shared-sources.json`, and the retained `bootstrap/tests/shared-frontend.emlf` fixture.
+The committed evidence is [tools/shared/evidence/frontend-O0](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/tools/shared/evidence/frontend-O0/README.md). The reviewer independently checked each shard receipt against the committed summary, the exact stdout bytes and empty stderr, the current executable hash, all 127 recorded current input hashes, and the 125 shared/host/runtime input hashes in the producer receipt. All checks matched. The 127 inputs comprise the 94 shared files, 31 host/runtime files, `shared-sources.json`, and the [shared-frontend fixture at the reviewed commit](https://github.com/mlf-lang/mlf/blob/0704d216b8cf6d887d3737efa30a2eae3c152f0a/bootstrap/tests/shared-frontend.emlf).
 
 The common executable SHA-256 is `50728040aba323149be1f592847f73e9d7b7febdf90fdfe05465319d801fb211`.
 

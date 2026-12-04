@@ -38,6 +38,9 @@ PARSED_CHECKS = [
     'parsed managed expression consumedLast',
 ]
 SOURCE_CHECKS = ['source recursive singleton/mutual and qualified successor contracts']
+STACK_PROGRAM = Path('tests/shared/MLF/Tests/CallStackProgram.hs')
+STACK_EVIDENCE = Path('tests/shared/MLF/Tests/CallStackEvidence.hs')
+STACK_CHECKS = ['managed call-stack lowering and source behavior', 'guest call-stack frames']
 
 
 def verify_inventory(stdout, expected):
@@ -45,6 +48,43 @@ def verify_inventory(stdout, expected):
               if line.startswith(b'PASS ')]
     if actual != expected:
         raise ValueError('focused completion inventory changed: ' + repr(actual))
+
+
+def build_fixture(producer, producer_dir, objects, output, runner, timeout):
+    flags = ['-XHaskell2010', '-package-env', '-', '-clear-package-db',
+             '-global-package-db', '-no-user-package-db', '-hide-all-packages',
+             '-O2', *DEMAND_FLAGS]
+    for package in PACKAGES:
+        flags.extend(['-package', package])
+    ghc = producer['ghc']['path']
+    main_object = output / 'RecursiveManagedEvidence.o'
+    main_interface = output / 'RecursiveManagedEvidence.hi'
+    # -hidir would redirect imported interface lookup too. -ohi keeps this
+    # Main separate while imports read only the authenticated producer .hi.
+    runner.run('compile-fixture', [ghc, '-c', *flags, *EXHAUSTIVENESS_FLAGS,
+        '-i', '-i' + str(producer_dir / 'objects'), '-o', main_object,
+        '-ohi', main_interface, FIXTURE], timeout=timeout)
+    link_objects = [producer_dir / name for name in sorted(objects)
+                    if name.endswith('.o') and name != 'objects/Main.o']
+    if not link_objects:
+        raise ValueError('producer has no authenticated linkable objects')
+    # Standalone C outputs are not in producer.object_inputs. Rebuild only
+    # these tiny transports from authenticated source/toolchain, rather
+    # than trusting unauthenticated producer host.o/supervisor.o bytes.
+    transport = []
+    for name, source in [('host', ROOT / 'host/ghc/cbits/host.c'),
+                         ('supervisor', ROOT / 'runtime/mlf_process_supervisor.c')]:
+        target = output / (name + '.o')
+        runner.run('compile-' + name, [producer['cc']['path'], '-O2', '-std=c11',
+            '-I' + str(ROOT / 'runtime'), '-c', source, '-o', target],
+            timeout=timeout)
+        transport.append(target)
+    executable = output / 'recursive-managed'
+    runner.run('link-fixture', [ghc, *flags, '-rtsopts=ignoreAll', main_object,
+        *link_objects, *transport, '-o', executable], timeout=timeout)
+    artifacts = {str(path): sha(path)
+                 for path in [executable, main_object, main_interface, *transport]}
+    return executable, artifacts
 
 
 def main():
@@ -57,7 +97,7 @@ def main():
         parser.add_argument('--' + name + '-timeout', type=int, default=default,
                             help='Maximum seconds per ' + name + ' command.')
     args = parser.parse_args()
-    selected = select('recursive-managed/', [*RAW_CHECKS, *PARSED_CHECKS, *SOURCE_CHECKS])
+    selected = select('recursive-managed/', [*RAW_CHECKS, *PARSED_CHECKS, *SOURCE_CHECKS, *STACK_CHECKS])
     for name, _, maximum in limits:
         if not 1 <= getattr(args, name + '_timeout') <= maximum:
             parser.error(name + ' timeout must be between 1 and ' + str(maximum))
@@ -100,6 +140,9 @@ def main():
         inputs = [Path(__file__).resolve(), FIXTURE, ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/build.py', ROOT / 'host/ghc/cbits/host.c',
                   ROOT / 'runtime/mlf_process_supervisor.c']
+        inputs.extend(ROOT / path for path in
+                      [STACK_EVIDENCE, STACK_EVIDENCE.with_suffix('.expected'),
+                       STACK_PROGRAM, STACK_PROGRAM.with_suffix('.expected')])
         input_hashes = {str(path.relative_to(ROOT)): sha(path) for path in inputs}
         record.update(producer_receipt=str(receipt_path),
                       producer_receipt_sha256=sha(receipt_path),
@@ -107,39 +150,9 @@ def main():
                       object_inputs=objects, objects_verified_before=True)
         save()
 
-        flags = ['-XHaskell2010', '-package-env', '-', '-clear-package-db',
-                 '-global-package-db', '-no-user-package-db', '-hide-all-packages',
-                 '-O2', *DEMAND_FLAGS]
-        for package in PACKAGES:
-            flags.extend(['-package', package])
-        ghc = producer['ghc']['path']
-        main_object = output / 'RecursiveManagedEvidence.o'
-        main_interface = output / 'RecursiveManagedEvidence.hi'
-        # -hidir would redirect imported interface lookup too. -ohi keeps this
-        # Main separate while imports read only the authenticated producer .hi.
-        runner.run('compile-fixture', [ghc, '-c', *flags, *EXHAUSTIVENESS_FLAGS,
-            '-i', '-i' + str(producer_dir / 'objects'), '-o', main_object,
-            '-ohi', main_interface, FIXTURE], timeout=args.build_timeout)
-        link_objects = [producer_dir / name for name in sorted(objects)
-                        if name.endswith('.o') and name != 'objects/Main.o']
-        if not link_objects:
-            raise ValueError('producer has no authenticated linkable objects')
-        # Standalone C outputs are not in producer.object_inputs. Rebuild only
-        # these tiny transports from authenticated source/toolchain, rather
-        # than trusting unauthenticated producer host.o/supervisor.o bytes.
-        transport = []
-        for name, source in [('host', ROOT / 'host/ghc/cbits/host.c'),
-                             ('supervisor', ROOT / 'runtime/mlf_process_supervisor.c')]:
-            target = output / (name + '.o')
-            runner.run('compile-' + name, [producer['cc']['path'], '-O2', '-std=c11',
-                '-I' + str(ROOT / 'runtime'), '-c', source, '-o', target],
-                timeout=args.build_timeout)
-            transport.append(target)
-        executable = output / 'recursive-managed'
-        runner.run('link-fixture', [ghc, *flags, '-rtsopts=ignoreAll', main_object,
-            *link_objects, *transport, '-o', executable], timeout=args.build_timeout)
-        artifacts = {str(path): sha(path)
-                     for path in [executable, main_object, main_interface, *transport]}
+        if selected not in STACK_CHECKS:
+            executable, artifacts = build_fixture(producer, producer_dir, objects, output, runner,
+                                                  args.build_timeout)
         record['artifacts'] = artifacts
         save()
 
@@ -163,6 +176,18 @@ def main():
             record['passing_inventory'].extend(expected)
             save()
 
+        for label, command, oracle in [
+                (STACK_CHECKS[0], [producer_dir / 'bin/shared-frontend', '--call-stack-evidence'],
+                 STACK_EVIDENCE.with_suffix('.expected')),
+                (STACK_CHECKS[1], [producer_dir / 'bin/emlf', '--run', STACK_PROGRAM],
+                 STACK_PROGRAM.with_suffix('.expected'))]:
+            if selected and selected != label:
+                continue
+            runner.run(identity('stack-', label), command, expected=(ROOT / oracle).read_bytes(),
+                       timeout=args.source_timeout)
+            record['passing_inventory'].append(label)
+            save()
+
         authenticate_build(receipt_path, producer_dir / 'bin')
         check_objects()
         if sha(receipt_path) != record['producer_receipt_sha256']:
@@ -171,9 +196,10 @@ def main():
             raise ValueError('fixture, harness, or transport sources changed during controls')
         if any(sha(path) != expected for path, expected in artifacts.items()):
             raise ValueError('focused test artifacts changed during controls')
-        record.update(complete=True, objects_verified_after=True,
-                      production_and_independent_target_checks=True,
-                      target_roundtrip_and_erasure=True)
+        record.update(complete=True, objects_verified_after=True)
+        if not selected or selected not in STACK_CHECKS:
+            record.update(production_and_independent_target_checks=True,
+                          target_roundtrip_and_erasure=True)
         if not selected or selected in SOURCE_CHECKS:
             record['source_contract_cold_warm_parity'] = True
     except BaseException as error:

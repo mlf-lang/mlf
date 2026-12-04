@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cheap shell-orchestration controls; these do not qualify any compiler."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,42 @@ def executable(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     path.chmod(0o755)
+
+
+def verify_artifacts(evidence, receipt):
+    runs = {p.name: p for p in evidence.glob('run-*') if p.is_dir() and not p.is_symlink()}
+    run_dir = runs[receipt['run']]
+    manifest = run_dir / 'artifacts.sha256'
+    if manifest.is_symlink() or not manifest.is_file():
+        raise AssertionError(f'missing regular artifact manifest at {manifest}')
+    data = manifest.read_bytes()
+    if hashlib.sha256(data).hexdigest() != receipt.get('artifacts_sha256'):
+        raise AssertionError('receipt does not match the artifact manifest')
+
+    retained = {path.relative_to(run_dir): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in run_dir.rglob('*') if path != manifest and not path.is_symlink() and path.is_file()}
+    if not {Path('build/bin/tuple-list'), Path('runtime/native.stdout'),
+            Path('candidate-manifest.json'), Path('source.before.sha256')} <= retained.keys():
+        raise AssertionError('missing focused harness, native output, candidate manifest, or source inventory')
+    if receipt.get('harness_sha256') != retained[Path('build/bin/tuple-list')]:
+        raise AssertionError('receipt does not match the focused harness')
+    if receipt.get('candidate_manifest_sha256') != retained[Path('candidate-manifest.json')]:
+        raise AssertionError('receipt does not match candidate-manifest.json')
+    if receipt.get('source_inventory_sha256') != retained[Path('source.before.sha256')]:
+        raise AssertionError('receipt does not match source.before.sha256')
+    root = evidence.parents[1]
+    lock_file = root / 'mlf.lock'
+    expected_lock = hashlib.sha256(lock_file.read_bytes()).hexdigest() if lock_file.is_file() and not lock_file.is_symlink() else None
+    if receipt.get('lock_sha256') != expected_lock:
+        raise AssertionError('receipt does not match mlf.lock')
+
+    entries = []
+    for line in data.decode().splitlines():
+        digest, name = line.split(maxsplit=1)
+        entries.append((Path(name.removeprefix('*')), digest))
+    if sorted(entries) != sorted(retained.items()):
+        raise AssertionError('artifact manifest differs from the retained files')
+
 
 def run_case(case):
     with tempfile.TemporaryDirectory(prefix='tuple-list-gate-') as temp:
@@ -70,13 +107,22 @@ exit 0
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         receipt = json.loads((evidence / 'verification.json').read_text())
         if case == 'pass':
-            assert run.returncode == 0 and receipt['complete'], run.stdout
-            manifest = evidence / receipt['run'] / 'artifacts.sha256'
-            assert manifest.exists()
-            subprocess.run(['sha256sum', '-c', 'artifacts.sha256'], cwd=manifest.parent,
-                           check=True, stdout=subprocess.DEVNULL)
-        else:
-            assert run.returncode != 0 and receipt == {'complete': False}, (case, run.stdout, receipt)
+            if run.returncode != 0 or receipt.get('complete') is not True:
+                raise AssertionError(f'{case}: exit {run.returncode}, receipt={receipt!r}\n{run.stdout}')
+            verify_artifacts(evidence, receipt)
+            for field in ('artifacts_sha256', 'harness_sha256', 'candidate_manifest_sha256',
+                          'source_inventory_sha256', 'lock_sha256'):
+                tampered = dict(receipt)
+                tampered[field] = '0' * 64
+                try:
+                    verify_artifacts(evidence, tampered)
+                except AssertionError:
+                    pass
+                else:
+                    raise AssertionError(f'verify_artifacts accepted zeroed {field}')
+        elif run.returncode == 0 or set(receipt) != {'complete'} or receipt['complete'] is not False:
+            raise AssertionError(f'{case}: expected rejection and incomplete receipt, '
+                                 f'exit {run.returncode}, receipt={receipt!r}\n{run.stdout}')
         print('PASS orchestration control:', case)
 
 

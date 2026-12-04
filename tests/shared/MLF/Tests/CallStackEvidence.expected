@@ -1,0 +1,27 @@
+PASS method field keeps evidence
+PASS substitution traverses method qualification
+PASS nested qualifiers stay rejected
+PASS method field rejects nested managed qualification
+PASS method field rejects ordinary class qualification
+PASS method field rejects qualified forall bounds
+PASS managed evidence is never generalized
+PASS method given reaches callStack without pushing
+PASS location erasure preserves ordinary annotations
+PASS ordinary local accessor spelling is not intrinsic
+PASS ordinary code keeps class-free path
+PASS location preserves ordinary inferred MLF type
+PASS managed method evidence passes target checker
+PASS local accessor spelling is not captured
+PASS unsigned does not infer stack
+PASS explicit no-stack boundary
+PASS explicit qualified forwarding
+PASS custom fail sees method given
+PASS patterned do carries its own origin
+PASS qualified reference uses occurrence name
+PASS qualified expression annotation has its own frame
+PASS annotated expression does not propagate through unsigned binding
+PASS managed constraint has zero arguments
+PASS managed constraint cannot be superclass
+PASS managed constraint cannot be instance context
+PASS method result remains type checked
+call-stack evidence: focused checks passed

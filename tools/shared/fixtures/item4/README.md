@@ -19,6 +19,13 @@ python3 tools/shared/test_item4_contracts.py --suite native \
   --gc-prefix "$MLF_GC_PREFIX" --build-dir "$OUT/native"
 ```
 
+Use `--suite canonical-syntax` or `legacy-atoms` for parser compatibility,
+`constraint-phase` for phase-specific rejections, `builtin-protection` or
+`release-protection` for crate protection metadata, and `source-value-scope`
+or `standalone-scope` for binding and inference. The `host` suite also loads
+`HostCustomUnit` and executes its distinction between a user-defined Unit and
+the host unit type.
+
 The runner force-recompiles directly from source, records source and tool hashes,
 logs commands and outputs, and invalidates a result if its compiled source
 closure changed during execution. It stops a command at 1.5 GiB aggregate RSS,

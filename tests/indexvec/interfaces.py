@@ -43,24 +43,33 @@ def check_interfaces(run, work, compiler, reference=None):
             bindings = [text(value_node(row, 2, 2)[0]) for row in list_values(fields[9])]
             protected = [text(value_node(row, 2, 2)[0]) for row in list_values(fields[12])]
             entry = text(fields[10])
-            assert sorted(bindings) == sorted(protected)
+            if sorted(bindings) != sorted(protected):
+                raise AssertionError(f"{module}: bindings and protected tables differ")
             if module == "App":
-                assert entry in bindings
+                if entry not in bindings:
+                    raise AssertionError(f"{module}: entry {entry!r} not in bindings")
             else:
-                assert entry == ""
+                if entry != "":
+                    raise AssertionError(f"{module}: library crate has non-empty entry {entry!r}")
             exports = {}
             for row in list_values(fields[3]):
                 name, entities = value_node(row, 2, 2)
                 exports[text(name)] = [(text(owner), text(item))
                                        for owner, item, _ in (value_node(e, 189, 3) for e in list_values(entities))]
             tables[module] = (exports[module], set(bindings))
-        assert set(tables['A'][0]) == {('A', 'Tag'), ('A', 'tag'), ('A', 'value')}
-        assert tables['B'][0] == [('B', 'value')]
-        assert any(name.startswith('instance_') for name in tables['A'][1])
-        assert any(name.startswith('select_') for name in tables['A'][1])
-        assert set(tables['Facade'][0]) == set(tables['A'][0])
-        assert all(tables[a][1].isdisjoint(tables[b][1])
-                   for i, (a, *_) in enumerate(modules) for b, *_ in modules[i+1:])
+        if set(tables['A'][0]) != {('A', 'Tag'), ('A', 'tag'), ('A', 'value')}:
+            raise AssertionError(f"A: unexpected exports {tables['A'][0]!r}")
+        if tables['B'][0] != [('B', 'value')]:
+            raise AssertionError(f"B: unexpected exports {tables['B'][0]!r}")
+        if not any(name.startswith('instance_') for name in tables['A'][1]):
+            raise AssertionError("A: missing lowered instance binding")
+        if not any(name.startswith('select_') for name in tables['A'][1]):
+            raise AssertionError("A: missing lowered selector binding")
+        if set(tables['Facade'][0]) != set(tables['A'][0]):
+            raise AssertionError(f"Facade: exports differ from A: {tables['Facade'][0]!r}")
+        if not all(tables[a][1].isdisjoint(tables[b][1])
+                   for i, (a, *_) in enumerate(modules) for b, *_ in modules[i+1:]):
+            raise AssertionError("checked crate binding tables are not disjoint")
         run([binary, "--run-crate", work / "App.mlfci"], expected=b"42\n")
         app = work / "App.hs"
         saved = app.read_text()

@@ -14,7 +14,15 @@ uses overlay-first source paths and fresh objects. `StandaloneReference` is a
 test-only old normalizer; the builder verifies that only its module header differs
 from the ordinary source.
 
-## Build and explicitly install
+## Historical build and installation
+
+The builder compares the ordinary normalizer with the frozen reference.
+Use a separate checkout of the matching revision for these commands:
+
+```sh
+git worktree add --detach ../mlf-installed-prelude 5dd53eeaefb7bf84d84bede5e5278187aa1eb3aa
+cd ../mlf-installed-prelude
+```
 
 Linux, Python 3.11+, and the repository's supported GHC 9.14.1 toolchain are
 required. Use your own paths below. No toolchain download or global install is
@@ -24,7 +32,7 @@ its existing `tools/shared/build.py --optimization 2 --ghc ... --cc ...
 toolchain identities, not its object files.
 
 ```sh
-ROOT=/path/to/checkout
+ROOT=$(pwd)
 EXP="$ROOT/tools/experimental/installed-prelude"
 PRODUCER=/path/to/fresh-official-producer
 BUILD=/path/to/fresh-experimental-build

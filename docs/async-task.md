@@ -168,7 +168,12 @@ fingerprinting or atomic build-artifact publication is implemented here.
 ## Qualification
 
 On **2026-10-23**, the real Linux stage-2 compiler passed all **30 contracts on
-both the checked interpreter and native LLVM**, plus all **5 source rejections**.
+both the checked interpreter and native LLVM**, plus all **5 source rejections**
+(the historical receipt hashed `tests/async-task/typecheck.emlf` as an input).
+Current `tools/release/test-async-task.sh` additionally runs
+`async-task/source-type/inferred-outcome` on `tests/async-task/typecheck.emlf`,
+verifying the inferred `IO (Async.Task.Core.Outcome Int)` of the unannotated
+public example alongside the 31 runtime contracts and 5 source rejections.
 The six white-box cases are included in those 30. The completed receipt records
 unchanged input hashes, checked `IO Unit` targets, literal output comparisons,
 and compiler/runtime/artifact/observation hashes. No seed surrogate was used.

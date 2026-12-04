@@ -1,0 +1,25 @@
+{
+  "format": 1,
+  "name": "mlf-phase-probe",
+  "version": "0.1.0",
+  "dependencies": {
+    "mlf-foundation": {
+      "path": "../../libraries/mlf-foundation"
+    },
+    "mlf-frontend": {
+      "path": "../../libraries/mlf-frontend"
+    },
+    "mlf-inference": {
+      "path": "../../libraries/mlf-inference"
+    },
+    "mlf-xmlf": {
+      "path": "../../libraries/mlf-xmlf"
+    }
+  },
+  "executables": {
+    "phase-probe": {
+      "main": "PhaseProbe.emlf",
+      "profile": "compiler"
+    }
+  }
+}

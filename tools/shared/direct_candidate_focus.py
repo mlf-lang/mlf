@@ -117,9 +117,7 @@ def run(original, label, *, runner_factory=None):
             receipt['execution_budgets'] = {name: budget}
             runner.run(label, [binaries / 'shared-frontend', option], expected=expected, timeout=budget)
         elif label == 'build-receipts':
-            script = ROOT / 'tools/release/test-suite-build-receipts.py'
-            runner.run(label, [sys.executable, script, '--executable', binaries / label,
-                               '--output', output / label], timeout=1800)
+            original.run_build_receipts(runner, binaries, output)
         else:
             script_name, timeout, clang = DELEGATES[label]
             script = HERE / script_name

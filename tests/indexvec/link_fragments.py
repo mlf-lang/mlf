@@ -28,7 +28,8 @@ def check_diamond(run, work, compiler):
         shutil.rmtree(work / (module + "-cache"))
     interface = work / "Client.mlfci"
     linked = run([compiler, "--link-crate", interface])
-    assert b"997261" not in linked, "unreachable fragment was grafted into the executable"
+    if b"997261" in linked:
+        raise AssertionError("unreachable fragment was grafted into the executable")
     run([compiler, "--run-crate", interface], expected=b"42\n")
     # The diamond must use one producer for the common crate. Keep all object
     # hashes valid and relocate just one dependency edge to a second copy.

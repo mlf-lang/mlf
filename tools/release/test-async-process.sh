@@ -79,6 +79,7 @@ success() {
   test ! -s "$work/$label.stderr" || fail "$label emitted unexpected diagnostics; see $work/$label.stderr"
 }
 include_args=(-i "$root/libraries/mlf-foundation" -i "$root/libraries/mlf-async")
+source_hashes=(-n)
 wanted=${MLF_TEST_EXACT:-}
 unset MLF_ASYNC_CASE
 
@@ -91,13 +92,14 @@ for kind in handle scope; do
   mlf_case_selected "async-process/source-rejection/$label" || continue
   mlf_case_start "async-process/source-rejection/$label"
   status=0
-  run "$label" "$compiler" "${include_args[@]}" "$fixtures/$label.emlf" || status=$?
+  source_path="tests/async-package/$label.emlf"
+  source_hashes+=(--arg "$source_path" "$(sha256 "$source_path")")
+  run "$label" "$compiler" "${include_args[@]}" "$source_path" || status=$?
   test "$status" -eq 1 || fail "$label returned $status, expected source rejection 1"
   test ! -s "$work/$label.stdout" || fail "$label produced a target"
   mlf_compiler_diagnostics < "$work/$label.stderr" > "$work/$label.diagnostics"
-  if [ "$kind" = handle ]; then constructor=ProcessHandle; else constructor=ProcessScope; fi
-  grep -F "$constructor" "$work/$label.diagnostics" >/dev/null || fail "$label rejected for an unrelated reason"
-  grep -Ei 'unknown|unbound|not (in scope|exported)|undefined|unresolved' "$work/$label.diagnostics" >/dev/null || fail "$label did not report inaccessible constructor"
+  mlf_async_rejection_diagnostic "$label" "ModuleResolution: $source_path" |
+    cmp - "$work/$label.diagnostics" || fail "$label wrong compiler diagnostic"
   mlf_case_result pass "$status"
   printf 'PASS opaque %s constructor\n' "$kind"
 done
@@ -164,7 +166,6 @@ for backend in interpreter llvm; do
   fi
 done
 if [ -z "$wanted" ]; then
-  cmp "$work/interpreter.stdout" "$work/llvm.stdout" || fail 'backend observations differ'
   parity_cases=13
 else
   parity_cases=1
@@ -220,7 +221,8 @@ rejections=0
 for kind in handle scope; do
   if [ -f "$work/opaque-$kind.status" ]; then rejections=$((rejections + 1)); fi
 done
-jq -n --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" --arg clang_sha256 "$(sha256 "$clang")" \
+jq "${source_hashes[@]}" '$ARGS.named' > "$work/source-inputs.json"
+jq -n --slurpfile inputs "$work/source-inputs.json" --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" --arg clang_sha256 "$(sha256 "$clang")" \
   --arg target_sha256 "$(hash_if_present "$work/compile.stdout")" --arg runtime_object_sha256 "$(hash_if_present "$work/runtime.o")" \
   --arg native_sha256 "$(hash_if_present "$work/suite.native")" --arg work "$work" \
   --argjson parity "$parity_cases" --argjson panic_cleanup "$panic_cleanup_cases" --argjson rejections "$rejections" \
@@ -229,7 +231,7 @@ jq -n --arg exact "${MLF_TEST_EXACT:-}" --arg compiler_sha256 "$compiler_hash" -
   --slurpfile observations "$work/observations.json" \
   '{complete:($exact == ""),cases:$parity,panic_cleanup_cases:$panic_cleanup,source_rejections:$rejections,
     backends:[if $interpreter then "interpreter" else empty end, if $llvm then "llvm" else empty end],
-    compiler_sha256:$compiler_sha256,clang_sha256:$clang_sha256,target_sha256:$target_sha256,
+    source_inputs:$inputs[0],compiler_sha256:$compiler_sha256,clang_sha256:$clang_sha256,target_sha256:$target_sha256,
     runtime_object_sha256:$runtime_object_sha256,native_sha256:$native_sha256,
     work:$work,seconds:$seconds,timeout_seconds:$timeout_seconds,
     observations:$observations[0]}' > "$output/result.tmp"

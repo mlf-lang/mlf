@@ -1147,6 +1147,11 @@
       "family": "core/datatypes"
     },
     {
+      "id": "core/typeclasses/class-rejection-overlap-diagnostics-follow-the-first-declaration",
+      "name": "class rejection: overlap diagnostics follow the first declaration",
+      "family": "core/typeclasses"
+    },
+    {
       "id": "core/typeclasses/class-concrete-method",
       "name": "class: concrete method",
       "family": "core/typeclasses"

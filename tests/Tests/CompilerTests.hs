@@ -1768,7 +1768,7 @@ module Tests.CompilerTests where {
             if full then return () else record c "scope" (J.str "partial");
             O.mkdir (output c ++ "/parity");
             (,,) targets canonical aliases <- parityPlan c corpus 0 Map.empty Map.empty [] [] selected;
-            checkCrateCycleOracles c corpus checker rows selectedIds;
+            referenceChecks <- checkCrateCycleOracles c corpus checker rows selectedIds;
             sourceResults <- parityBatch c "compile" (compiler c) "--test-parity-batch" targets;
             checks <- S.mapM
               (\target -> do {
@@ -1813,7 +1813,7 @@ module Tests.CompilerTests where {
             manifestHash <- fileDigest (corpus ++ "/manifest.jsonl");
             let {
               selectedAccepted = S.length (S.filter (J.getBool "expected_accept" False) selected);
-              referenceChecks = S.length (S.filter (J.has "expected_reference_target") selected);
+              referenceCases = S.map parityIdentity (S.filter (J.has "expected_reference_target") selected);
               stats = B.info
                 [ (,) "cases" (J.num (S.length selected))
                 , (,) "accepted" (J.num selectedAccepted)
@@ -1826,6 +1826,7 @@ module Tests.CompilerTests where {
                 , (,) "shared_source_cases" (J.num (S.length aliases))
                 , (,) "shared_cases" (J.Array aliases)
                 , (,) "independent_target_checks" (J.num (S.length checks + referenceChecks))
+                , (,) "independent_reference_cases" (J.stringArray referenceCases)
                 , (,) "manifest_sha256" (J.str manifestHash)
                 , (,) "case_report" (J.str (if eqString (TestRunner.report options) ""
                      then output c ++ "/parity-report.jsonl" else TestRunner.report options))
@@ -1913,12 +1914,13 @@ module Tests.CompilerTests where {
   -- The expected result is a fixed integer literal, never a type obtained from
   -- the candidate. Check both the reference xMLF and every emitted candidate
   -- target against the independently prescribed Int oracle.
-  checkCrateCycleOracles :: TestContext -> String -> String -> [] J.Json -> Set String -> IO ();
+  checkCrateCycleOracles :: TestContext -> String -> String -> [] J.Json -> Set String -> IO Int;
   checkCrateCycleOracles c corpus checker rows selected =
     do {
       let {
         references = S.filter (J.has "expected_reference_target") rows;
         identities = S.map (J.getText "id" "") references;
+        chosen = S.filter (\row -> Set.member compareString (parityIdentity row) selected) references;
         referencePath = "oracle/crate-module-cycles/int42.xmlf"
       };
       O.require (S.length identities == 2 &&
@@ -1926,18 +1928,20 @@ module Tests.CompilerTests where {
         "missing or duplicate crate-cycle reference cases";
       reference <- readFile (corpus ++ ("/" ++ referencePath));
       O.require (eqString reference "42\n") "crate-cycle reference target changed";
-      S.mapM_ (\row -> do {
+      S.mapM_ (\row ->
         O.require (eqString (J.getText "category" "" row) "modules" &&
           J.getBool "expected_accept" False row &&
           eqString (J.getText "expected_type" "" row) "Int" &&
           eqString (J.getText "expected_reference_target" "" row) referencePath)
-          "crate-cycle acceptance, type or reference changed";
-        let { stem = output c ++ ("/parity/oracle-" ++ J.getText "id" "" row) };
+          "crate-cycle acceptance, type or reference changed") chosen;
+      if S.null chosen then return 0 else do {
+        let { stem = output c ++ "/parity/oracle-crate-module-cycles" };
         writeFile (stem ++ ".type") "Int";
         status <- O.exec (root c) [checker, corpus ++ ("/" ++ referencePath), stem ++ ".type"]
           "" (stem ++ ".out") (stem ++ ".err") 1800;
-        O.require (status == 0) "independent crate-cycle reference typing failed"
-      }) (S.filter (\row -> Set.member compareString (parityIdentity row) selected) references)
+        O.require (status == 0) "independent crate-cycle reference typing failed";
+        return 1
+      }
     };
   parityCase c flags compilation row target sourceResults checked =
     let {

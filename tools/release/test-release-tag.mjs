@@ -1,4 +1,4 @@
-// Exercise the recovery workflow's actual tag guards in a disposable local
+// Exercise the recovery and platform workflows' tag guards in a disposable local
 // repository. No GitHub access, tag pushes or release publication is performed.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,6 +12,8 @@ const checkCase = (id, action) => releaseTestCase(suite, 'release/tag/' + id, ac
 
 const workflow = fs.readFileSync('.github/workflows/recover-release.yml', 'utf8');
 const guards = [...workflow.matchAll(/^          (test "\$\(git rev-parse "refs\/tags\/.*\^\{commit\}"\)" = "\$SOURCE_COMMIT")$/gm)].map(match => match[1]);
+const platform = fs.readFileSync('.github/workflows/platform-release.yml', 'utf8');
+const platformGuards = [...platform.matchAll(/^\s*(test "\$\(git rev-parse "refs\/tags\/.*\^\{commit\}"\)" = "\$(?:source|SOURCE_COMMIT)")$/gm)].map(match => match[1]);
 checkCase('workflow-protection', () => {
   assert.deepEqual(guards, [
     'test "$(git rev-parse "refs/tags/v$version^{commit}")" = "$SOURCE_COMMIT"',
@@ -20,6 +22,12 @@ checkCase('workflow-protection', () => {
   assert.doesNotMatch(workflow, /git tag -a|git push origin/);
   assert.ok(workflow.indexOf(guards[0]) < workflow.indexOf('  macos-package:'));
   assert.ok(workflow.indexOf(guards[1]) < workflow.indexOf('gh release create'));
+  assert.deepEqual(platformGuards, [
+    'test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$source"',
+    'test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$SOURCE_COMMIT"',
+  ]);
+  assert.ok(platform.indexOf(platformGuards[0]) < platform.indexOf('  qualification:'));
+  assert.ok(platform.indexOf(platformGuards[1]) < platform.indexOf('gh release create'));
 });
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mlf-release-tag-'));
 const env = {...process.env, GIT_AUTHOR_NAME:'Tag test', GIT_AUTHOR_EMAIL:'test@example.invalid',
@@ -36,12 +44,14 @@ try {
     for (const [index, guard] of guards.entries()) {
       const phase = index === 0 ? 'metadata' : 'publish';
       checkCase(`${phase}/${id}`, () => {
-        const result = spawnSync('bash', ['-euo', 'pipefail', '-c', guard], {
-          cwd:directory, env:{...env, version:'0.3.0',RELEASE_TAG:'v0.3.0',SOURCE_COMMIT:source},
-        });
-        assert.equal(result.status === 0, accepted, label);
+        for (const script of [guard, platformGuards[index]]) {
+          const result = spawnSync('bash', ['-euo', 'pipefail', '-c', script], {
+            cwd:directory, env:{...env, version:'0.3.0', tag:'v0.3.0', source, RELEASE_TAG:'v0.3.0', SOURCE_COMMIT:source},
+          });
+          assert.equal(result.status === 0, accepted, label);
+          checks++;
+        }
       });
-      checks++;
     }
   };
   check('missing', false, 'Missing tag must fail in metadata and immediately before publishing');
@@ -57,4 +67,4 @@ try {
 } finally {
   fs.rmSync(directory, {recursive:true,force:true});
 }
-console.log(`${checks} recovery existing-tag guards passed.`);
+console.log(`${checks} recovery and platform tag guards passed.`);

@@ -303,6 +303,7 @@
       "async-task/source-rejection/opaque-internal-fiber",
       "async-task/source-rejection/opaque-internal-task",
       "async-task/source-rejection/mixed-fiber",
+      "async-task/source-type/inferred-outcome",
       "async-task/parity/main/interpreter/mixed-values-functions-repeat-await",
       "async-task/parity/main/interpreter/queued-cancellation",
       "async-task/parity/main/interpreter/sleeping-cancellation",
