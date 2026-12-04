@@ -405,13 +405,7 @@ module Bootstrap.X.Check where {
           Nothing -> Left ("unbound term variable " ++ X.nameHint x);
           Just t -> Right t
         };
-      XAbs x t body ->
-        do {
-          termType ds (typeEnv env) t;
-          ensure (L.not (M.member X.compareName x (termEnv env))) "term binder already in scope";
-          result <- inferIn ds (XEnv (typeEnv env) (M.insert X.compareName x t (termEnv env))) body;
-          return (XArrow t result)
-        };
+      XAbs _ _ _ -> inferAbsSpine ds env [] term;
       XApp f a -> let {
         infer = inferWithConstructors ds env applications constructors;
         ordinary = do {
@@ -476,16 +470,8 @@ module Bootstrap.X.Check where {
           checkComputationScoped ds (typeEnv env) p source
         }
       };
-      XLet x a b ->
-        do {
-          t <- inferLetBinding ds env x a;
-          inferIn ds (XEnv (typeEnv env) (M.insert X.compareName x t (termEnv env))) b
-        };
-      XLetRec bindings body ->
-        do {
-          scope <- inferRecursiveScope ds env bindings;
-          inferIn ds scope body
-        };
+      XLet _ _ _ -> inferLetSpine ds env term;
+      XLetRec _ _ -> inferLetSpine ds env term;
       XIntTerm _ -> Right (XCon "Int" []);
       XDoubleTerm n ->
         do {
@@ -534,6 +520,42 @@ module Bootstrap.X.Check where {
   inferLetBinding ds env name rhs = do {
     ensure (L.not (M.member X.compareName name (termEnv env))) "term binder already in scope";
     inferIn ds env rhs
+  };
+  inferLetSpine :: DataEnv -> XEnv -> XTerm -> Either String XType;
+  inferLetSpine ds env source = case source of {
+    XLet x a b ->
+      case inferLetBinding ds env x a of {
+        Left err -> Left err;
+        Right t -> let {
+          nextTerms = M.insert X.compareName x t (termEnv env)
+        } in seq nextTerms (inferLetSpine ds (XEnv (typeEnv env) nextTerms) b)
+      };
+    XLetRec bindings body ->
+      case inferRecursiveScope ds env bindings of {
+        Left err -> Left err;
+        Right scope -> inferLetSpine ds scope body
+      };
+    _ -> inferIn ds env source
+  };
+  inferAbsSpine :: DataEnv -> XEnv -> [] XType -> XTerm -> Either String XType;
+  inferAbsSpine ds env revParams source = case source of {
+    XAbs name ty body ->
+      case termType ds (typeEnv env) ty of {
+        Left err -> Left err;
+        Right _ ->
+          if M.member X.compareName name (termEnv env)
+          then Left "term binder already in scope"
+          else let {
+            nextTerms = M.insert X.compareName name ty (termEnv env);
+            nextParams = (:) ty revParams
+          } in seq nextTerms
+            (inferAbsSpine ds (XEnv (typeEnv env) nextTerms) nextParams body)
+      };
+    _ ->
+      case inferLetSpine ds env source of {
+        Left err -> Left err;
+        Right ty -> Right (wrapParameterTypes revParams ty)
+      }
   };
   inferRecursiveScope :: DataEnv -> XEnv -> [] ((,,) XName XType XTerm) -> Either String XEnv;
   inferRecursiveScope ds env bindings =
@@ -599,9 +621,13 @@ module Bootstrap.X.Check where {
     XLetRec bindings body ->
       case inferRecursiveScope ds env bindings of {
         Left err -> Left err;
-        Right scope -> let {
-          nextAcc = prependReversedEntries (L.map bindingPair bindings) acc
-        } in seq nextAcc (inferDeclarationSpineLoop ds scope nextAcc body)
+        Right scope ->
+          case bindings of {
+            [] -> inferDeclarationSpineLoop ds scope acc body;
+            _ -> let {
+              nextAcc = prependReversedEntries (L.map bindingPair bindings) acc
+            } in seq nextAcc (inferDeclarationSpineLoop ds scope nextAcc body)
+          }
       };
     _ ->
       case inferIn ds env source of {
