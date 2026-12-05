@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.BackendSuite where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Std as S
@@ -30,11 +30,11 @@ import qualified Tests.Selection as Selection
 import qualified Test.Case as Case
 import qualified Test.CaseSelection as Planned
 import qualified Test.Runner as Runner
-suite : B.Backends -> [] ((,) String (IO ()))
+suite :: B.Backends -> [] ((,) String (IO ()))
 suite backends = S.append (Wr.backendTests backends) (S.concat ((:) (Io.ioTests backends) ((:) (Pr.preludeTests backends) ((:) (Sn.snakeTests backends) ((:) (Ba.backendTests backends) ((:) (Na.nativeOptimizationTests backends) ((:) (Co.constructorProjectionTests backends) ((:) (Fo.forceReuseTests backends) ((:) (Bo.boolConditionTests backends) ((:) (En.environmentAccessTests backends) ((:) (St.strictFieldTests backends) ((:) (Nu.numericArrayTests backends) ((:) (By.byteArrayTests backends) ((:) (Dn.dnaTests backends) ((:) (Mo.moduleBackendTests backends) ((:) (Se.separateBackendTests backends) ((:) (Bs.bootstrapPrimitiveTests backends) ((:) (Sr.stateRuntimeTests backends) ((:) (Hi.higherOrderTests backends) [])))))))))))))))))))
 -- Each family is a contract boundary over existing fixture actions. Selection
 -- filters the original suite, preserving its exact full and partial ordering.
-familyNames : [] String
+familyNames :: [] String
 familyNames = O.words "backends/strict-wrappers backends/io-language backends/io-runtime backends/io-target-validation backends/io-monad-laws backends/io-failures backends/prelude-language backends/prelude-import-equivalence backends/prelude-runtime backends/snake backends/surface-language backends/guards backends/target-validation backends/target-runtime-input backends/target-semantics backends/example-corpus backends/tree-workload backends/native-arithmetic-boundaries backends/native-optimization backends/constructor-projection backends/force-reuse backends/boolean-lowering backends/environment-slots backends/strict-fields backends/numeric-language backends/numeric-specialization backends/numeric-target-validation backends/numeric-runtime backends/numeric-failures backends/numeric-workloads backends/byte-language backends/byte-specialization backends/byte-target-validation backends/byte-io-failure backends/byte-runtime backends/byte-workloads backends/table-language backends/byte-input-runtime backends/table-specialization backends/table-runtime backends/dna-workloads backends/module-execution backends/module-cli backends/crate-linking backends/crate-cli backends/crate-invalidation backends/primitive-language backends/primitive-runtime backends/primitive-failures backends/primitive-host-io backends/state-workers backends/state-runtime backends/higher-order-specialization"
 casesWith predicate cases = S.filter (\entry -> predicate (S.fst entry)) cases
 isIOLanguage label = O.starts "IO string constraint: " label || O.starts "IO type: " label || O.starts "IO rejection: " label || eqString label "IO: unknown target primitive is rejected"
@@ -69,7 +69,7 @@ isByteWorkload label = S.any (\prefix -> O.starts prefix label) ((:) "bytes: fas
 isTableLanguage label = eqString label "table: nominal types and IO signatures are checked"
 isTableNative label = S.elem eqString label ((:) "table: native counting loop grows and updates collision-prone keys" ((:) "native IO: nested collections preserve caller values and prior results" ((:) "table fusion: snapshots, large signed keys and promotion across updates" [])))
 isModuleCLI label = eqString label "modules runtime: CLI imports and output paths"
-families : B.Backends -> [] ((,) String ([] ((,) String (IO ()))))
+families :: B.Backends -> [] ((,) String ([] ((,) String (IO ()))))
 families backends =
  let base = Ba.backendTests backends in
  let native = Na.nativeOptimizationTests backends in
@@ -124,7 +124,7 @@ selectedCases cases args = case args of
   let names = if S.null (Runner.selectors options) then Just familyNames else Nothing
   return ((,,) options selected names)
 
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  if Selection.listing args then putStr (S.unlines familyNames) else do
@@ -134,12 +134,12 @@ main = do
   let cases = registry B.inventoryContext allCases owners
   (,,) options selected selection <- selectedCases cases args
   if Runner.listing options then do
-   plan <- H.right (Planned.project cases selected)
-   runRegistry B.inventoryContext args options selection plan
-  else B.withBackends (\backends -> do
-   let runnable = registry backends (suite backends) owners
-   plan <- H.right (Planned.rebind runnable selected)
-   runRegistry backends args options selection plan)
+    plan <- H.right (Planned.project cases selected)
+    runRegistry B.inventoryContext args options selection plan
+   else B.withBackends (\backends -> do
+    let runnable = registry backends (suite backends) owners
+    plan <- H.right (Planned.rebind runnable selected)
+    runRegistry backends args options selection plan)
 
 runRegistry backends args options selection plan = do
  let selected = Planned.cases plan
@@ -148,21 +148,21 @@ runRegistry backends args options selection plan = do
   (:) "--families" _ -> []
   _ -> args)
  reportOptions <- H.right (Runner.parse reported)
- let wholeInvocation = case args of { (:) "--from" _ -> false; (:) "--families" _ -> false; _ -> true }
+ let wholeInvocation = case args of { (:) "--from" _ -> False; (:) "--families" _ -> False; _ -> True }
  let full = S.length selected == Planned.total plan && S.null (Runner.selectors options) && wholeInvocation
  if Runner.listing options then do
-  code <- Runner.runSelected (\_ -> return ()) reportOptions plan
-  if code == 0 then return () else exitWith code
- else do
-  case selection of { Nothing -> return (); Just names -> Selection.begin "backends" full names }
-  code <- Runner.runSelected (\_ -> return ()) reportOptions plan
-  if code == 0 then do
-   _ <- if full then B.auditBackends backends else B.auditSelectedBackends backends
-   case selection of
-    Nothing -> return ()
-    Just names -> do { S.mapM_ (Selection.passed "backends") names; Selection.finish "backends" }
-   putStrLn (showInt (S.length selected) ++ " shared IO/prelude/backend fixtures; 0 failures")
+   code <- Runner.runSelected (\_ -> return ()) reportOptions plan
+   if code == 0 then return () else exitWith code
   else do
-   B.flushRows
-   case selection of { Nothing -> return (); Just _ -> Selection.flush }
-   exitWith code
+   case selection of { Nothing -> return (); Just names -> Selection.begin "backends" full names }
+   code <- Runner.runSelected (\_ -> return ()) reportOptions plan
+   if code == 0 then do
+     _ <- if full then B.auditBackends backends else B.auditSelectedBackends backends
+     case selection of
+      Nothing -> return ()
+      Just names -> do { S.mapM_ (Selection.passed "backends") names; Selection.finish "backends" }
+     putStrLn (showInt (S.length selected) ++ " shared IO/prelude/backend fixtures; 0 failures")
+    else do
+     B.flushRows
+     case selection of { Nothing -> return (); Just _ -> Selection.flush }
+     exitWith code

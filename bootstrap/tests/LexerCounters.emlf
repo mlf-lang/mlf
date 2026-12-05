@@ -1,5 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Lexer as X
@@ -7,28 +9,28 @@ import qualified Bootstrap.Layout as Y
 
 -- Force cursor constructors at every step, as the lexer does when it inspects
 -- the source index. Numeric fields must not retain a deferred update spine.
-advanceMany : Int -> Int -> X.Cursor -> X.Cursor
+advanceMany :: Int -> Int -> X.Cursor -> X.Cursor
 advanceMany count code cursor = if count == 0 then cursor else
   let next = X.advance code cursor in seq next (advanceMany (count - 1) code next)
 
-checkCursor : Int -> Int -> Int -> X.Cursor -> Bool
+checkCursor :: Int -> Int -> Int -> X.Cursor -> Bool
 checkCursor i l c cursor = case cursor of
   X.Cursor index line column -> index == i && line == l && column == c
 
-checkNumber : String -> Int -> Bool
+checkNumber :: String -> Int -> Bool
 checkNumber source expected = case X.naturalValue source of
-  Left _ -> false
+  Left _ -> False
   Right value -> value == expected
 
-checkComment : Int -> Bool
+checkComment :: Int -> Bool
 checkComment depth =
   let source = L.concatStrings (L.append (L.replicate depth "{-") (L.append (L.replicate depth "-}") ((:) "z" []))) in
   case X.scanTokens "nested" source of
     Right (X.Scanned ((:) token []) finish) ->
       eqString (X.tokenText token) "z" && X.tokenColumn token == depth * 4 + 1 && X.tokenEndColumn finish == depth * 4 + 2
-    _ -> false
+    _ -> False
 
-check : String -> Bool -> IO ()
+check :: String -> Bool -> IO ()
 check name success = if success then pure () else panic name
 
 main = do
@@ -40,5 +42,5 @@ main = do
   check "nested comment depth" (checkComment 2001)
   check "position resets" (checkCursor 3 2 9 (X.advance 9 (X.advance 10 (X.advance 32 (X.Cursor 0 1 1)))))
   check "radix values" (checkNumber "0xABCD" 43981 && checkNumber "0o765" 501)
-  check "malformed digit" (case X.readBase 10 "x" 0 (panic "invalid digit forced accumulator") of { Left _ -> true; Right _ -> false })
+  check "malformed digit" (case X.readBase 10 "x" 0 (panic "invalid digit forced accumulator") of { Left _ -> True; Right _ -> False })
   putStrLn "lexer counters: ok"

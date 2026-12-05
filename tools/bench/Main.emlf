@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 -- Native C/MLF comparison. C transport supplies clocks and process isolation;
 -- MLF owns orchestration, provenance, independent oracles, and gate decisions.
 module Main where
@@ -19,7 +20,7 @@ collector (Context _ _ _ _ _ gc _ _) = gc
 packages (Context _ _ _ _ _ _ ps _) = ps
 runs (Context _ _ _ _ _ _ _ n) = n
 packageFlags c work language = S.concatMap (\name -> J.getStrings "flags" (J.get name (packages c))) (J.getStrings language (J.getObject "pkg_config" work))
-right : forall a. Either String a -> IO a
+right :: forall a. Either String a -> IO a
 right result = case result of { Left message -> O.fatal message; Right a -> return a }
 object = J.Object
 number x = J.Number (formatDouble 9 x)
@@ -64,18 +65,19 @@ measure directory argv input = do
 build c work language directory = do
  let root = out c
  O.mkdir directory
- if eqString language "c" then do
-  source <- canonicalPath (V.text "c" (J.get "sources" work))
-  let libraries = S.append (if S.elem eqString "c" (J.getStrings "gmp_languages" work) then flags c else []) (packageFlags c work "c")
-  let argv = S.concat ((:) (one (clang c)) ((:) (J.getStrings "c" (J.get "flags" work)) ((:) (one source) ((:) libraries ((:) (O.words "-lm -o") ((:) (one (directory ++ "/program")) []))))))
-  sample <- measure directory argv ""
-  return ((,) (directory ++ "/program") sample)
- else do
-  source <- canonicalPath (V.text "mlf" (J.get "sources" work))
-  -- buildParallel requires a fresh empty directory, including a fresh runtime.o.
-  includes <- S.mapM canonicalPath (J.getStrings "mlf_include_dirs" work)
-  result <- buildMlf (compilerFor c language) directory source (S.append (S.append (flags c) (collector c)) (packageFlags c work "mlf")) includes
-  right result
+ if eqString language "c"
+   then do
+     source <- canonicalPath (V.text "c" (J.get "sources" work))
+     let libraries = S.append (if S.elem eqString "c" (J.getStrings "gmp_languages" work) then flags c else []) (packageFlags c work "c")
+     let argv = S.concat ((:) (one (clang c)) ((:) (J.getStrings "c" (J.get "flags" work)) ((:) (one source) ((:) libraries ((:) (O.words "-lm -o") ((:) (one (directory ++ "/program")) []))))))
+     sample <- measure directory argv ""
+     return ((,) (directory ++ "/program") sample)
+   else do
+     source <- canonicalPath (V.text "mlf" (J.get "sources" work))
+     -- buildParallel requires a fresh empty directory, including a fresh runtime.o.
+     includes <- S.mapM canonicalPath (J.getStrings "mlf_include_dirs" work)
+     result <- buildMlf (compilerFor c language) directory source (S.append (S.append (flags c) (collector c)) (packageFlags c work "mlf")) includes
+     right result
 
 -- Byte transport is shared with the native test harness. No binary data is
 -- decoded as UTF-8, and output validation runs outside the timed region.
@@ -86,7 +88,7 @@ readBytes scratch path = do
  O.require (code == 0) "binary read failed"
  text <- readFile (scratch ++ "/hex")
  return (hexAt text 0)
-hexAt : String -> Int -> [] Int
+hexAt :: String -> Int -> [] Int
 hexAt text i = if i >= stringLength text then [] else (:) (digit (stringCodeAt text i) * 16 + digit (stringCodeAt text (i + 1))) (hexAt text (i + 2))
 digit c = if c >= 48 && c <= 57 then c - 48 else if c >= 97 && c <= 102 then c - 87 else panic "invalid hex transport"
 append = S.append
@@ -95,10 +97,11 @@ usesFasta work = eqString (V.text "input_kind" work) "fasta"
 input c work directory size = do
  O.mkdir directory
  let path = directory ++ "/stdin"
- if usesFasta work then do
-  code <- O.exec "" (two (out c ++ "/fasta-generator") (showInt size)) "" path (directory ++ "/input.err") 1800
-  O.require (code == 0) "FASTA input generation failed"
- else writeFile path (showInt size ++ "\n")
+ if usesFasta work
+   then do
+     code <- O.exec "" (two (out c ++ "/fasta-generator") (showInt size)) "" path (directory ++ "/input.err") 1800
+     O.require (code == 0) "FASTA input generation failed"
+   else writeFile path (showInt size ++ "\n")
  return path
 execute c work language binary directory size stdin =
  measure directory (if eqString language "c" && S.not (eqString (V.text "input_kind" work) "fasta") then two binary (showInt size) else one binary) stdin
@@ -110,22 +113,22 @@ validate c work language binary directory inputs check = do
   bytes <- readBytes scratch (scratch ++ "/stdout")
   check (B.validateOutput (V.text "name" work) size bytes) ("independent oracle failed: " ++ V.text "name" work ++ " " ++ language ++ " " ++ showInt size)) inputs
 
-compareOutput work expected actual check = do
- if S.elem eqString (V.text "name" work) (O.words "n-body spectral-norm") then do
-  a <- readFile expected
-  b <- readFile actual
-  let first = S.map (\t -> V.number (J.Number t)) (O.words a)
-  let second = S.map (\t -> V.number (J.Number t)) (O.words b)
-  check (S.length first == (if eqString (V.text "name" work) "n-body" then 2 else 1) && S.length first == S.length second && S.all S.isJust first && S.all S.isJust second &&
-   S.all (\((,) x y) -> V.finite x && V.finite y && S.not (ltDouble 0.00000001 (if ltDouble x y then subDouble y x else subDouble x y))) (S.zip (S.catMaybes first) (S.catMaybes second))) "numeric runtime output differs from validated C"
- else if S.elem eqString (V.text "name" work) (O.words "binary-trees pidigits fannkuch-redux k-nucleotide") then do
-  a <- readFile expected
-  b <- readFile actual
-  check (S.eqList eqString (O.words a) (O.words b)) "runtime output differs from validated C"
- else do
-  a <- fileDigest expected
-  b <- fileDigest actual
-  check (eqString a b) "runtime bytes differ from validated C"
+compareOutput work expected actual check
+  | S.elem eqString (V.text "name" work) (O.words "n-body spectral-norm") = do
+    a <- readFile expected
+    b <- readFile actual
+    let first = S.map (\t -> V.number (J.Number t)) (O.words a)
+    let second = S.map (\t -> V.number (J.Number t)) (O.words b)
+    check (S.length first == (if eqString (V.text "name" work) "n-body" then 2 else 1) && S.length first == S.length second && S.all S.isJust first && S.all S.isJust second &&
+     S.all (\((,) x y) -> V.finite x && V.finite y && S.not (ltDouble 0.00000001 (if ltDouble x y then subDouble y x else subDouble x y))) (S.zip (S.catMaybes first) (S.catMaybes second))) "numeric runtime output differs from validated C"
+  | S.elem eqString (V.text "name" work) (O.words "binary-trees pidigits fannkuch-redux k-nucleotide") = do
+    a <- readFile expected
+    b <- readFile actual
+    check (S.eqList eqString (O.words a) (O.words b)) "runtime output differs from validated C"
+  | otherwise = do
+    a <- fileDigest expected
+    b <- fileDigest actual
+    check (eqString a b) "runtime bytes differ from validated C"
 
 -- Both modes share exactly the existing fresh three-language correctness path.
 correctness c work directory check = do
@@ -141,10 +144,11 @@ correctness c work directory check = do
   validate c work language binary (directory ++ "/checks/" ++ language) inputs check
   return ((,) language binary)) (O.words "c baseline mlf")
  let fixtureSize = V.int "fixture_input" work
- if S.elem (==) fixtureSize sizes then do
-  fixture <- readBytes (directory ++ "/checks/fixture") (V.text "fixture" work)
-  check (B.validateOutput (V.text "name" work) fixtureSize fixture) "pinned fixture disagrees with oracle"
- else return ()
+ if S.elem (==) fixtureSize sizes
+   then do
+     fixture <- readBytes (directory ++ "/checks/fixture") (V.text "fixture" work)
+     check (B.validateOutput (V.text "name" work) fixtureSize fixture) "pinned fixture disagrees with oracle"
+   else return ()
  return builds
 
 checkWorkload c work check = do
@@ -201,11 +205,11 @@ runWorkload c checkOnly limits eventPath selected work = do
  let name = V.text "name" work
  let correctnessId = caseId "correctness" name
  let performanceId = caseId "performance" name
- let checked = finishCase eventPath selected correctnessId true
+ let checked = finishCase eventPath selected correctnessId True
         (two (pair "check_inputs" (J.get "check_inputs" work))
          (pair "report" (J.str (out c ++ "/results.json"))))
  let check identity passed message = if passed then return () else do
-      finishCase eventPath selected identity false (one (pair "detail" (J.str message)))
+      finishCase eventPath selected identity False (one (pair "detail" (J.str message)))
       O.fatal message
  startCase eventPath selected correctnessId
  B.runWorkloadMode checkOnly (do
@@ -216,7 +220,7 @@ runWorkload c checkOnly limits eventPath selected work = do
    checked
    startCase eventPath selected performanceId)
   let checks = B.performanceChecks (one result) limits
-  finishCase eventPath selected performanceId (S.all (J.getBool "passed" false) checks)
+  finishCase eventPath selected performanceId (S.all (J.getBool "passed" False) checks)
    (two (pair "checks" (J.Array checks)) (pair "samples_per_language" (J.num (runs c))))
   return ((,) result checks))
 
@@ -288,9 +292,9 @@ main = do
    let nativePackages = row packageEntries
    J.write (directory ++ "/native-dependencies.json") nativePackages
    let c = Context directory current previousCompiler clang (Build.flags gmp) gc nativePackages n
-   if S.any usesFasta workloads then
-    O.run "" ((:) clang (S.append (O.words "-O3 benchmarks/fasta/c/upstream.c -lm -o") (one (directory ++ "/fasta-generator"))))
-   else return ()
+   if S.any usesFasta workloads
+     then O.run "" ((:) clang (S.append (O.words "-O3 benchmarks/fasta/c/upstream.c -lm -o") (one (directory ++ "/fasta-generator"))))
+     else return ()
    let files = S.append ((:) candidate ((:) baseline ((:) clang (O.words "benchmarks/manifest.json tools/bench/Main.emlf")))) (S.concatMap (\w -> S.map (\l -> V.text l (J.get "sources" w)) (O.words "c mlf")) (V.array "workloads" manifest))
    runner <- getExecutablePath
    let dependencies = S.append (S.append ((:) runner ((:) backend (one baselineBackend))) (S.map S.fst (S.append (J.items (J.get "headers" gcIdentity)) (J.items (J.get "libraries" gcIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf-package.json")
@@ -303,7 +307,7 @@ main = do
    integrity <- B.checkIntegrity fingerprints
    _ <- right integrity
    let checks = S.concatMap S.snd observed
-   let passed = S.all (J.getBool "passed" false) checks
+   let passed = S.all (J.getBool "passed" False) checks
    summary <- right (B.runnerReport checkOnly n rows checks)
    let result = J.set "native_dependencies" nativePackages (J.set "limits" limits (J.set "workload_selection" (J.stringArray (S.map (V.text "name") workloads)) (J.set "fingerprints" (row (S.map (\((,) path hash) -> (,) path (J.str hash)) fingerprints)) summary)))
    let recorded = J.set "build_environment" (row buildEnvironment) result

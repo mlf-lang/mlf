@@ -1,21 +1,22 @@
+-- mlf:syntax mlf-haskell-v1
 -- Executable storage probe confined to ST. This does not implement IO cells.
 data CellState a = Pending | Resolved a
 data STCompletion s a = STCompletion (STArray s (CellState a))
 data Results = Results Int String Int Bool Bool
 
-newCompletion : forall s a. ST s (STCompletion s a)
+newCompletion :: forall s a. ST s (STCompletion s a)
 newCompletion = stBind (newSTArray 1 Pending) (\array -> stReturn (STCompletion array))
 
-resolve : forall s a. STCompletion s a -> a -> ST s Bool
+resolve :: forall s a. STCompletion s a -> a -> ST s Bool
 resolve (STCompletion array) value = stBind (readSTArray array 0) (\state ->
   case state of
-    Pending -> stBind (writeSTArray array 0 (Resolved value)) (\_ -> stReturn true)
-    Resolved _ -> stReturn false)
+    Pending -> stBind (writeSTArray array 0 (Resolved value)) (\_ -> stReturn True)
+    Resolved _ -> stReturn False)
 
-observe : forall s a. STCompletion s a -> ST s (CellState a)
+observe :: forall s a. STCompletion s a -> ST s (CellState a)
 observe (STCompletion array) = readSTArray array 0
 
-probe : forall s. ST s Results
+probe :: forall s. ST s Results
 probe = do
   let allocation = newCompletion
   intCell <- allocation

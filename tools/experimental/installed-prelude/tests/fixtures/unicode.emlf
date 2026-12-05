@@ -1,1 +1,2 @@
+-- mlf:syntax mlf-haskell-v1
 putStrLn "é😀"

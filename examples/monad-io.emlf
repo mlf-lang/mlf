@@ -1,8 +1,8 @@
--- Monad and Monad IO are imported from the standard prelude.
-let twice : forall (m : * -> *) a. Monad m => m a -> m a =
-  \action -> do {
-    action;
-    result <- action;
-    return result
-  }
-in twice (putStrLn "Hello from Monad IO!")
+-- mlf:syntax mlf-haskell-v1
+-- The implicit MLF.Primitive import supplies Monad and its IO instance.
+let twice :: forall (m :: * -> *) a. Monad m => m a -> m a
+    twice action = do
+      action
+      result <- action
+      return result
+ in twice (putStrLn "Hello from Monad IO!")

@@ -1,8 +1,9 @@
-make : forall a. AsyncScope -> IO (Completion a)
+-- mlf:syntax mlf-haskell-v1
+make :: forall a. AsyncScope -> IO (Completion a)
 make scope = asyncNewCompletion scope ioReturn (panic "unexpected cell capacity")
 
 -- Payloads exercise arbitrary precision; protocol/status values remain Int.
-printPayload : Integer -> IO ()
+printPayload :: Integer -> IO ()
 printPayload value = putStrLn (showInteger value)
 
 main = do

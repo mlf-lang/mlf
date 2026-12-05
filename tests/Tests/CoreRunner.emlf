@@ -1,7 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.CoreRunner where
 -- Select the standard Monad used by shared registry/selection results.
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
@@ -19,45 +19,45 @@ import qualified Test.Process as Process
 import qualified Test.Outcome as Outcome
 
 -- Thirteen named observations retain the original counted substring metric.
-substringInputs : [] ((,) String ((,,) String String Bool))
+substringInputs :: [] ((,) String ((,,) String String Bool))
 substringInputs =
- (:) ((,) "empty-in-empty" ((,,) "" "" true)) (
- (:) ((,) "empty-in-nonempty" ((,,) "" "abc" true)) (
- (:) ((,) "nonempty-in-empty" ((,,) "a" "" false)) (
- (:) ((,) "needle-longer-than-text" ((,,) "abcd" "abc" false)) (
- (:) ((,) "prefix" ((,,) "ab" "abc" true)) (
- (:) ((,) "interior" ((,,) "bc" "abcd" true)) (
- (:) ((,) "suffix" ((,,) "cd" "abcd" true)) (
- (:) ((,) "overlapping-prefix-match" ((,,) "aaab" "aaaab" true)) (
- (:) ((,) "overlapping-prefix-miss" ((,,) "aaab" "aaaa" false)) (
- (:) ((,) "unicode-match" ((,,) "λ😀" "aλ😀z" true)) (
- (:) ((,) "unicode-order-miss" ((,,) "😀λ" "λ😀" false)) (
- (:) ((,) "nul-match" ((,,) "a\0b" "xa\0by" true)) (
- (:) ((,) "nul-miss" ((,,) "a\0c" "xa\0by" false)) (
+ (:) ((,) "empty-in-empty" ((,,) "" "" True)) (
+ (:) ((,) "empty-in-nonempty" ((,,) "" "abc" True)) (
+ (:) ((,) "nonempty-in-empty" ((,,) "a" "" False)) (
+ (:) ((,) "needle-longer-than-text" ((,,) "abcd" "abc" False)) (
+ (:) ((,) "prefix" ((,,) "ab" "abc" True)) (
+ (:) ((,) "interior" ((,,) "bc" "abcd" True)) (
+ (:) ((,) "suffix" ((,,) "cd" "abcd" True)) (
+ (:) ((,) "overlapping-prefix-match" ((,,) "aaab" "aaaab" True)) (
+ (:) ((,) "overlapping-prefix-miss" ((,,) "aaab" "aaaa" False)) (
+ (:) ((,) "unicode-match" ((,,) "λ😀" "aλ😀z" True)) (
+ (:) ((,) "unicode-order-miss" ((,,) "😀λ" "λ😀" False)) (
+ (:) ((,) "nul-match" ((,,) "a\0b" "xa\0by" True)) (
+ (:) ((,) "nul-miss" ((,,) "a\0c" "xa\0by" False)) (
  [])))))))))))))
 
-substringCases : String -> Bool -> [] C.Case
+substringCases :: String -> Bool -> [] C.Case
 substringCases target complete = S.map (\((,) name ((,,) needle text expected)) ->
  Registry.scope target complete (C.test ("core/substring-adapter/" ++ name) ("substring " ++ name)
   ((:) "family:core/substring-adapter" [])
   (A.assert (H.eq (H.contains needle text) expected) "substring adapter differs from scalar substring semantics"))) substringInputs
 
-substringFamily : String
+substringFamily :: String
 substringFamily = "core/substring-adapter"
 
-frameworkCases : String -> Bool -> [] ((,) String ([] ((,) String Registry.Action))) -> Either String ([] C.Case)
+frameworkCases :: String -> Bool -> [] ((,) String ([] ((,) String Registry.Action))) -> Either String ([] C.Case)
 frameworkCases target complete families = do
  entries <- Registry.register target complete families
  let substrings = if S.elem eqString substringFamily (S.map S.fst families) then substringCases target complete else []
  Right (S.append substrings entries)
 
-inFamily : String -> C.Case -> Bool
+inFamily :: String -> C.Case -> Bool
 inFamily family entry = S.elem eqString ("family:" ++ family) (C.tags entry)
 
 -- Adapter switches belong to the parent. Both the ordinary command and the
 -- older --framework route share selection, evidence, and execution.
 data Settings = Settings String String Int
-settings : [] String -> Either String ((,) Settings ([] String))
+settings :: [] String -> Either String ((,) Settings ([] String))
 settings = extract (Settings "" "" 21600) []
 extract settings args remaining = case remaining of
  (:) "--work-dir" ((:) directory rest) -> case settings of
@@ -77,13 +77,13 @@ extract settings args remaining = case remaining of
  (:) flag [] -> Right ((,) settings (S.reverse ((:) flag args)))
  [] -> Right ((,) settings (S.reverse args))
 
-plan : Bool -> [] String -> [] C.Case -> [] String -> Either String ((,,) Runner.Options Planned.CaseSelection Bool)
+plan :: Bool -> [] String -> [] C.Case -> [] String -> Either String ((,,) Runner.Options Planned.CaseSelection Bool)
 plan complete names entries args = case args of
  (:) "--families" _ -> do
   (,) _ selectedFamilies <- Selection.choose names args
   options <- Runner.parse []
   selected <- Planned.matching (\entry -> S.any (\family -> inFamily family entry) selectedFamilies) entries
-  Right ((,,) options selected false)
+  Right ((,,) options selected False)
  (:) "--from" ((:) prefix []) -> do
   Process.ensure complete "--from is supported by the complete core entry only"
   options <- Runner.parse []
@@ -92,41 +92,41 @@ plan complete names entries args = case args of
   let remaining = S.dropWhile (\entry -> S.not (O.starts prefix (C.name entry))) actions
   Process.ensure (S.not (S.null remaining)) ("unknown test prefix: " ++ prefix)
   selected <- Planned.project entries (S.append substrings remaining)
-  Right ((,,) options selected false)
+  Right ((,,) options selected False)
  _ -> do
   (,) options selected <- Runner.executionPlan args entries
   Right ((,,) options selected (complete && S.null (Runner.selectors options)))
 
 -- The older exact child route still supports read-only discovery. The case
 -- worker owns a fresh report and coverage destination set by the supervisor.
-frameworkChild : [] C.Case -> [] String -> IO ()
+frameworkChild :: [] C.Case -> [] String -> IO ()
 frameworkChild entries args = do
  (,) options planned <- case Runner.executionPlan args entries of { Left error -> O.fatal error; Right value -> return value }
  if Runner.listing options then finishCode (Runner.runSelected (\_ -> return ()) options planned) else do
   let selected = Planned.cases planned
   reportMode options
-  let exact = S.any (\selector -> case selector of { Runner.Exact _ -> true; _ -> false }) (Runner.selectors options)
+  let exact = S.any (\selector -> case selector of { Runner.Exact _ -> True; _ -> False }) (Runner.selectors options)
   O.require (exact && S.length selected == 1) "core framework child requires --list or one --exact leaf ID"
   directory <- getEnv "MLF_TEST_CASE_WORK"
   O.require (stringLength directory > 0) "core framework child requires the process supervisor work directory"
   setEnv "MLF_TEST_COVERAGE_REPORT" (directory ++ "/legacy-coverage.jsonl")
   unsetEnv "MLF_TEST_FAMILY_REPORT"
-  Coverage.begin "core" false
+  Coverage.begin "core" False
   code <- Runner.runSelected observe options planned
   if code == 0 then do
-   if inFamily substringFamily (S.head selected) then Coverage.metric "core" "substring-executed" 1 else return ()
-   Coverage.finish "core"
-  else do { Coverage.flush; exitWith code }
+    if inFamily substringFamily (S.head selected) then Coverage.metric "core" "substring-executed" 1 else return ()
+    Coverage.finish "core"
+   else do { Coverage.flush; exitWith code }
 
-observe : Runner.Result -> IO ()
+observe :: Runner.Result -> IO ()
 observe (Runner.Result entry result) = case result of
  Right () -> if inFamily substringFamily entry then return () else Coverage.passed "core" (C.name entry)
  Left _ -> return ()
 
-reportMode : Runner.Options -> IO ()
+reportMode :: Runner.Options -> IO ()
 reportMode options = if Runner.json options then setEnv "MLF_TEST_CORE_JSON" "1" else unsetEnv "MLF_TEST_CORE_JSON"
 
-finishCode : IO Int -> IO ()
+finishCode :: IO Int -> IO ()
 finishCode operation = do
  code <- operation
  if code == 0 then return () else exitWith code
@@ -134,7 +134,7 @@ finishCode operation = do
 -- Verify the ordinary result and the independent legacy evidence transport.
 -- Generated-loop metrics are copied only after validation against the frozen
 -- inventory; no counts are inferred from a scheduled or interrupted case.
-expectedCoverage : J.Json -> C.Case -> J.Json
+expectedCoverage :: J.Json -> C.Case -> J.Json
 expectedCoverage inventory entry =
  let metrics = J.get "metrics" (J.get "core" (J.get "suites" inventory)) in
  let owned name =
@@ -144,7 +144,7 @@ expectedCoverage inventory entry =
   (J.set "aliases" J.empty
    (J.set "metrics" (J.Object (S.filter (\((,) name _) -> owned name) (J.items metrics))) J.empty))
 
-isolatedCase : Settings -> String -> String -> String -> String -> J.Json -> Int -> C.Case -> C.Case
+isolatedCase :: Settings -> String -> String -> String -> String -> J.Json -> Int -> C.Case -> C.Case
 isolatedCase (Settings _ _ bound) self cwd helper runDir inventory total entry =
  C.test (C.id entry) (C.name entry) (C.tags entry) (A.Test (do
   let directory = runDir ++ "/" ++ C.id entry
@@ -176,7 +176,7 @@ isolatedCase (Settings _ _ bound) self cwd helper runDir inventory total entry =
    Outcome.Cancelled _ -> do { Coverage.flush; exitWith 130 }
    _ -> return (Left (A.Failure (Outcome.status outcome ++ ": " ++ Outcome.message outcome ++ "; evidence: " ++ directory) Nothing))))
 
-prepareProcesses : Settings -> String -> Int -> [] C.Case -> IO ([] C.Case)
+prepareProcesses :: Settings -> String -> Int -> [] C.Case -> IO ([] C.Case)
 prepareProcesses settings target total selected = case settings of
   Settings requestedWork requestedHelper _ -> do
    workspace <- O.envDefault "MLF_TEST_WORK" ".mlf-build/test-framework"
@@ -186,16 +186,16 @@ prepareProcesses settings target total selected = case settings of
    cwd <- canonicalPath "."
    configured <- if eqString requestedHelper "" then getEnv "MLF_TEST_HOST_SUPPORT" else return requestedHelper
    helper <- if eqString configured "" then do
-    let binary = runDir ++ "/host-support"
-    let command = S.append (O.words "clang -O2 -std=c11 -Wall -Wextra -Werror tests/native/host_support.c -o") ((:) binary [])
-    code <- O.exec cwd command "" (runDir ++ "/build.stdout") (runDir ++ "/build.stderr") 1800
-    O.require (code == 0) ("cannot build the Core process helper; see " ++ runDir ++ "/build.stderr")
-    return binary
-   else O.which configured
+     let binary = runDir ++ "/host-support"
+     let command = S.append (O.words "clang -O2 -std=c11 -Wall -Wextra -Werror tests/native/host_support.c -o") ((:) binary [])
+     code <- O.exec cwd command "" (runDir ++ "/build.stdout") (runDir ++ "/build.stderr") 1800
+     O.require (code == 0) ("cannot build the Core process helper; see " ++ runDir ++ "/build.stderr")
+     return binary
+    else O.which configured
    inventory <- J.read "tests/golden/unit-inventory.json"
    return (S.map (\entry -> if Registry.isIsolated entry then isolatedCase settings self cwd helper runDir inventory total entry else entry) selected)
 
-runSelected : String -> Settings -> [] String -> [] C.Case -> Runner.Options -> Planned.CaseSelection -> Bool -> IO ()
+runSelected :: String -> Settings -> [] String -> [] C.Case -> Runner.Options -> Planned.CaseSelection -> Bool -> IO ()
 runSelected target settings names entries requested planned full = do
  let selected = Planned.cases planned
  options <- reportDestination requested
@@ -214,25 +214,25 @@ runSelected target settings names entries requested planned full = do
   workspace <- getEnv "MLF_TEST_WORK"
   let needsScratch entry = Registry.isIsolated entry || inFamily "core/separate-compilation" entry
   if eqString workspace "" && S.any needsScratch selected then do
-   fresh <- Process.newRun (".mlf-build/test-framework/core-fixtures/" ++ target)
-   setEnv "MLF_TEST_WORK" fresh
-  else return ()
+    fresh <- Process.newRun (".mlf-build/test-framework/core-fixtures/" ++ target)
+    setEnv "MLF_TEST_WORK" fresh
+   else return ()
   code <- if S.any Registry.isIsolated selected then do
-   runnable <- prepareProcesses settings target (Planned.total planned) selected
-   Runner.runOptionsObserved observe options entries runnable
-  else Runner.runSelected observe options planned
+    runnable <- prepareProcesses settings target (Planned.total planned) selected
+    Runner.runOptionsObserved observe options entries runnable
+   else Runner.runSelected observe options planned
   if code == 0 then do
-   let substrings = S.filter (inFamily substringFamily) selected
-   if S.null substrings then return () else Coverage.metric "core" "substring-executed" (S.length substrings)
-   S.mapM_ (Selection.passed "core") completedFamilies
-   Coverage.finish "core"
-   if reportsFamilies then Selection.finish "core" else return ()
-  else do
-   Coverage.flush
-   if reportsFamilies then Selection.flush else return ()
-   exitWith code
+    let substrings = S.filter (inFamily substringFamily) selected
+    if S.null substrings then return () else Coverage.metric "core" "substring-executed" (S.length substrings)
+    S.mapM_ (Selection.passed "core") completedFamilies
+    Coverage.finish "core"
+    if reportsFamilies then Selection.finish "core" else return ()
+   else do
+    Coverage.flush
+    if reportsFamilies then Selection.flush else return ()
+    exitWith code
 
-reportDestination : Runner.Options -> IO Runner.Options
+reportDestination :: Runner.Options -> IO Runner.Options
 reportDestination options = case options of
  Runner.Options listing machine path selectors ->
   if eqString path "" then do
@@ -240,7 +240,7 @@ reportDestination options = case options of
    return (Runner.Options listing machine fallback selectors)
   else return options
 
-main : String -> Bool -> Int -> [] ((,) String ([] ((,) String Registry.Action))) -> IO ()
+main :: String -> Bool -> Int -> [] ((,) String ([] ((,) String Registry.Action))) -> IO ()
 main target complete count families = do
  args <- O.allArguments
  let names = S.map S.fst families
@@ -249,12 +249,12 @@ main target complete count families = do
  O.require (S.eqList eqString names expected && Selection.validIds names && S.length actions == count) "core compilation registry changed"
  entries <- case frameworkCases target complete families of { Left error -> O.fatal error; Right value -> return value }
  if Selection.listing args then do
-  case Runner.validate entries of { Left error -> O.fatal error; Right () -> putStr (S.unlines names) }
- else case args of
-  (:) "--framework-child" rest -> frameworkChild entries rest
-  (:) "--framework-list" rest -> dispatch target complete names entries ((:) "--list" rest)
-  (:) "--framework" rest -> dispatch target complete names entries rest
-  _ -> dispatch target complete names entries args
+   case Runner.validate entries of { Left error -> O.fatal error; Right () -> putStr (S.unlines names) }
+  else case args of
+   (:) "--framework-child" rest -> frameworkChild entries rest
+   (:) "--framework-list" rest -> dispatch target complete names entries ((:) "--list" rest)
+   (:) "--framework" rest -> dispatch target complete names entries rest
+   _ -> dispatch target complete names entries args
 
 dispatch target complete names entries args =
  case settings args of

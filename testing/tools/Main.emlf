@@ -1,9 +1,10 @@
+-- mlf:syntax mlf-haskell-v1
 module TestProcessMain where
 import Bootstrap.Types
 import qualified Package.OS as O
 import qualified Test.Process as Process
 
-main : IO ()
+main :: IO ()
 main = do
   args <- O.allArguments
   code <- Process.run args

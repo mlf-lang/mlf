@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.PortSuite where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
@@ -22,18 +22,18 @@ import qualified Bootstrap.Primitive as Primitive
 import qualified Bootstrap.Data as D
 import qualified Test.Case as Case
 import qualified Test.Runner as Runner
-names : [] String
+names :: [] String
 names = O.words "foundation MapFolds IntegerContainers OptimizerQueries ConstructorProjection ForceReuse StrictFields prelude Target frontend LexerCounters LLVMBuild RuntimeCases StateRuntime StateTypes GraphConformance GraphScopes GraphDense OrderedTraversal SolverReuse TypeCache GraphStack EmbeddingPruning InferenceConformance PrimitiveMetadata"
 familyId name = "port/" ++ name
 familyIds = S.map familyId names
-references : [] ((,) String String)
+references :: [] ((,) String String)
 references = (:) ((,) "GraphConformance" "GraphReference") ((:) ((,) "GraphScopes" "GraphScopesReference") ((:) ((,) "GraphDense" "GraphDenseReference") ((:) ((,) "OrderedTraversal" "OrderedTraversalReference") ((:) ((,) "EmbeddingPruning" "EmbeddingPruningReference") ((:) ((,) "InferenceConformance" "InferenceReference") [])))))
-metadata : String
+metadata :: String
 metadata = S.unlines (S.map (\primitive -> case Primitive.primitiveSignature primitive of
  (,) variables field -> showInt (Primitive.primitiveCode primitive) ++ "\t" ++ Primitive.primitiveName primitive ++ "\t" ++ showInt (Primitive.primitiveArity primitive) ++ "\t" ++ (if Primitive.primitiveStrict primitive then "strict" else "lazy") ++ "\t" ++ D.prettyDeclaration (DataDeclK "Sig" variables ((:) (ConstructorDecl "M" ((:) field [])) []))) Primitive.allPrimitives)
 -- Preparation runs once for a source/tool identity. The immutable target bytes
 -- can then be executed natively and independently by each runtime layout.
-prepareFixture : String -> String -> IO ()
+prepareFixture :: String -> String -> IO ()
 prepareFixture name destination = do
  H.assert (S.elem eqString name names) "unknown port fixture"
  let source = "bootstrap/tests/" ++ name ++ ".emlf"
@@ -57,7 +57,7 @@ prepareFixture name destination = do
 -- Phase 1 keeps the existing content identity contract and reads the manifest
 -- once for the invocation. Every target and checker receipt is still hashed
 -- independently, including a second target hash after reading its bytes.
-preparedManifest : [] String -> Bool -> Bool -> IO ((,,) String String ([] J.Json))
+preparedManifest :: [] String -> Bool -> Bool -> IO ((,,) String String ([] J.Json))
 preparedManifest selected full allowFull = do
  path <- getEnv "MLF_TEST_PORT_TARGETS"
  expected <- getEnv "MLF_TEST_PORT_TARGETS_SHA256"
@@ -71,7 +71,7 @@ preparedManifest selected full allowFull = do
  let partialCoverage = eqString (J.getText "scope" "" manifest) "partial" && S.not (S.null selected) && S.length selected == S.length (S.nubBy eqString selected) && S.all (\fixture -> S.elem eqString fixture names) selected && J.equal (J.get "selected_fixtures" manifest) (J.stringArray selected) && S.length rows == S.length selected && S.eqList eqString (S.sortBy compareString selected) (S.sortBy compareString actualNames)
  H.assert (J.equal (J.get "format" manifest) (J.num 1) && (if full then fullCoverage else partialCoverage || allowFull && fullCoverage)) "prepared port coverage changed"
  return ((,,) path expected rows)
-preparedSource : [] J.Json -> String -> IO String
+preparedSource :: [] J.Json -> String -> IO String
 preparedSource rows name = do
  row <- case S.find (\row -> eqString name (J.getText "fixture" "" row)) rows of {Just row -> return row; Nothing -> B.failCase "prepared port target missing"}
  let target = J.getText "target" "" row
@@ -84,7 +84,7 @@ preparedSource rows name = do
  after <- fileDigest target
  B.assertCase (eqString digest after) "prepared port target changed while reading"
  return source
-runPreparedFixture : B.Backends -> [] J.Json -> String -> IO ()
+runPreparedFixture :: B.Backends -> [] J.Json -> String -> IO ()
 runPreparedFixture backends rows name = do
  let source = "bootstrap/tests/" ++ name ++ ".emlf"
  expected <- if eqString name "PrimitiveMetadata" then return (Bytes.encode metadata) else Bytes.readFile ("bootstrap/tests/" ++ name ++ ".expected")
@@ -105,16 +105,17 @@ runPreparedFixture backends rows name = do
       (J.set "reference_sha256" (J.str referenceHash)
         (J.set "stdout_sha256" (J.str outputHash) (J.set "exit_code" (J.num code) J.empty)))))
    B.assertCase (code == 0 && eqString error "" && H.eq output expected) ("independent reference differs: " ++ name)
-   if eqString name "InferenceConformance" then do
-    code <- O.exec "" ((:) exe ((:) reference ((:) "--generate" []))) "" (work ++ "/generated.emlf") (work ++ "/generated.err") 1800
-    generated <- Bytes.readFile (work ++ "/generated.emlf")
-    original <- Bytes.readFile source
-    B.assertCase (code == 0 && H.eq generated original && H.contains "Fig12-A8\tREJECT Inference\n" (Bytes.decodeText expected)) "inference input generation or A8 coverage differs"
-    else return ()
+   if eqString name "InferenceConformance"
+     then do
+       code <- O.exec "" ((:) exe ((:) reference ((:) "--generate" []))) "" (work ++ "/generated.emlf") (work ++ "/generated.err") 1800
+       generated <- Bytes.readFile (work ++ "/generated.emlf")
+       original <- Bytes.readFile source
+       B.assertCase (code == 0 && H.eq generated original && H.contains "Fig12-A8\tREJECT Inference\n" (Bytes.decodeText expected)) "inference input generation or A8 coverage differs"
+     else return ()
  serialized <- preparedSource rows name
  let heavy = S.elem eqString name (O.words "GraphConformance GraphDense InferenceConformance SolverReuse StateTypes")
  let execution = B.withExecutionTimeout (if heavy then 1800 else 60) backends
- observed <- B.executeNativeSerialized execution B.IOEntry (B.Input "" false) serialized
+ observed <- B.executeNativeSerialized execution B.IOEntry (B.Input "" False) serialized
  B.rightCase (B.outcome observed)
  B.assertCase (H.eq (B.outputBytes observed) expected && eqString (B.stderrOutput observed) "" && eqString (B.remaining observed) "") ("port runtime output differs: " ++ name)
 label name = "MLF compiler port: " ++ name
@@ -127,7 +128,7 @@ registry backends rows = S.map (\name -> Case.test (familyId name) (label name)
  (B.recoverCase (B.inRegisteredCase backends (familyId name) (label name)
   (do { runPreparedFixture backends rows name; putStrLn ("PASS " ++ name) })))) names
 
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  if Selection.listing args then putStr (S.unlines familyIds) else do
@@ -137,7 +138,7 @@ main = do
    (:) "--prepare" ((:) name ((:) destination [])) -> prepareFixture name destination
    _ -> executeFixtures args
 
-executeFixtures : [] String -> IO ()
+executeFixtures :: [] String -> IO ()
 executeFixtures args = do
  let inventory = registry B.inventoryContext []
  let runnerArgs = case args of { (:) "--only" _ -> []; (:) "--families" _ -> []; _ -> args }
@@ -146,30 +147,32 @@ executeFixtures args = do
  (,,) full allowFull selected <- case args of
   (:) "--only" requested -> do
    H.assert (S.not (S.null requested) && S.length requested == S.length (S.nubBy eqString requested) && S.all (\name -> S.elem eqString name names) requested) "invalid port fixture selection"
-   return ((,,) true false requested)
+   return ((,,) True False requested)
   (:) "--families" _ -> do
    (,) _ identities <- H.right (Selection.choose familyIds args)
-   return ((,,) false false (S.filter (\name -> S.elem eqString (familyId name) identities) names))
+   return ((,,) False False (S.filter (\name -> S.elem eqString (familyId name) identities) names))
   _ ->
    let identities = S.map Case.id planned in
-   return ((,,) (S.null (Runner.selectors options)) true (S.filter (\name -> S.elem eqString (familyId name) identities) names))
- if Runner.listing options then do
-  code <- Runner.runOptions options inventory planned
-  if code == 0 then return () else exitWith code
- else do
-  let identities = S.map familyId selected
-  let fullRun = S.length selected == S.length names && S.eqList eqString args runnerArgs && S.null (Runner.selectors options)
-  Selection.begin "port" fullRun identities
-  (,,) manifest hash rows <- preparedManifest selected full allowFull
-  B.withBackends (\backends -> do
-   let cases = registry backends rows
-   let ordered = S.concatMap (\identity -> S.filter (\entry -> eqString identity (Case.id entry)) cases) identities
-   code <- Runner.runOptions options cases ordered
-   if code == 0 then do
-    _ <- B.auditNativeBackends backends
-    after <- fileDigest manifest
-    H.assert (eqString hash after) "prepared port manifest changed during execution"
-    S.mapM_ (Selection.passed "port") identities
-    putStrLn (showInt (S.length selected) ++ " MLF port fixtures; 0 failures")
-   else do { B.flushRows; Selection.flush; exitWith code })
-  Selection.finish "port"
+   return ((,,) (S.null (Runner.selectors options)) True (S.filter (\name -> S.elem eqString (familyId name) identities) names))
+ if Runner.listing options
+   then do
+     code <- Runner.runOptions options inventory planned
+     if code == 0 then return () else exitWith code
+   else do
+     let identities = S.map familyId selected
+     let fullRun = S.length selected == S.length names && S.eqList eqString args runnerArgs && S.null (Runner.selectors options)
+     Selection.begin "port" fullRun identities
+     (,,) manifest hash rows <- preparedManifest selected full allowFull
+     B.withBackends (\backends -> do
+       let cases = registry backends rows
+       let ordered = S.concatMap (\identity -> S.filter (\entry -> eqString identity (Case.id entry)) cases) identities
+       code <- Runner.runOptions options cases ordered
+       if code == 0
+         then do
+           _ <- B.auditNativeBackends backends
+           after <- fileDigest manifest
+           H.assert (eqString hash after) "prepared port manifest changed during execution"
+           S.mapM_ (Selection.passed "port") identities
+           putStrLn (showInt (S.length selected) ++ " MLF port fixtures; 0 failures")
+         else do { B.flushRows; Selection.flush; exitWith code })
+     Selection.finish "port"

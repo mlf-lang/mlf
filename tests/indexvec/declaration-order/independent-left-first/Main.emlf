@@ -1,6 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
-left : exists a. a -> a
+left :: exists a. a -> a
 left x = left x
-right : exists a. a -> a
+right :: exists a. a -> a
 right x = right x
 main = left 2

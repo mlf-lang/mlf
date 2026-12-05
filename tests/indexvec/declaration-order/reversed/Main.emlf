@@ -1,4 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive (Int)
 data A = A Int
 data B = B Int
 right (B x) = x

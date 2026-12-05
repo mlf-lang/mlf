@@ -1,4 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.IntMap as IM
@@ -10,15 +12,15 @@ import qualified Bootstrap.Standalone as Standalone
 import qualified Bootstrap.Prelude as Prelude
 import qualified Bootstrap.Classes as Classes
 
-assert : Bool -> String -> Either String ()
+assert :: Bool -> String -> Either String ()
 assert predicate message = if predicate then Right () else Left message
 
-sameGraph : Graph -> Graph -> Bool
+sameGraph :: Graph -> Graph -> Bool
 sameGraph a b = G.nextId a == G.nextId b &&
   IM.eqIntMap G.equalNode (G.nodes a) (G.nodes b) &&
   IM.eqIntMap (\x y -> x == y) (G.links a) (G.links b)
 
-subsets : [] Int -> [] ([] Int)
+subsets :: [] Int -> [] ([] Int)
 subsets values = case values of
   [] -> (:) [] []
   (:) value rest -> let smaller = subsets rest in
@@ -26,7 +28,7 @@ subsets values = case values of
 
 -- The declared edges specify liveness independently of the pruning routine.
 -- Gaps arise from varying present identities separately from live identities.
-histories : Int -> [] ((,,) Int ([] Int) Graph)
+histories :: Int -> [] ((,,) Int ([] Int) Graph)
 histories limit = L.concatMap (\stop ->
   L.concatMap (\present ->
     L.concatMap (\live ->
@@ -39,7 +41,7 @@ histories limit = L.concatMap (\stop ->
   (subsets (L.range 1 (stop - 1))))
   (L.range 1 limit)
 
-checkHistory : (,,) Int ([] Int) Graph -> Either String ()
+checkHistory :: (,,) Int ([] Int) Graph -> Either String ()
 checkHistory ((,,) start live after) = do
   let result = C.pruneEmbedding start 0 after
   assert (G.nextId result == G.nextId after && IM.eqIntMap (\a b -> a == b) (G.links result) (G.links after))
@@ -63,7 +65,7 @@ gapGraph = Graph (IM.fromList
   ((:) ((,) 8 (Node (GCon "UnusedBound" []) Nothing Rigid)) []))))))
   (IM.singleton 3 2) 10
 
-checkGaps : () -> Either String ()
+checkGaps :: () -> Either String ()
 checkGaps unit = do
   let result = C.pruneEmbedding 4 3 gapGraph
   assert (L.eqList (\a b -> a == b) (IM.keys (G.nodes result)) ((:) 0 ((:) 2 ((:) 7 []))))
@@ -77,13 +79,13 @@ checkGaps unit = do
 data AnnotationCase = AnnotationCase String String Int Bool
 
 annotationCases =
-  (:) (AnnotationCase "unused binder" "(\\x -> x) : forall unused a. a -> a" 2 false)
-  ((:) (AnnotationCase "alias binder" "(\\x -> x) : forall a (b >= a). b -> b" 2 false)
-  ((:) (AnnotationCase "bound is root" "(\\x -> x) : forall (a >= forall b. b -> b). a" 2 false)
-  ((:) (AnnotationCase "unused compound bound" "(\\x -> x) : forall (unused >= Int -> Bool) a. a -> a" 2 false)
-  ((:) (AnnotationCase "existing root" "(\\x -> x) : exists a. a" 1 true)
-  ((:) (AnnotationCase "existing root and unused bound" "(\\x -> x) : exists a. forall (unused >= Int -> Bool). a" 1 true)
-  ((:) (AnnotationCase "shared old child" "(\\x -> x) : exists a. a -> a" 2 false) []))))))
+  (:) (AnnotationCase "unused binder" "(\\x -> x) : forall unused a. a -> a" 2 False)
+  ((:) (AnnotationCase "alias binder" "(\\x -> x) : forall a (b >= a). b -> b" 2 False)
+  ((:) (AnnotationCase "bound is root" "(\\x -> x) : forall (a >= forall b. b -> b). a" 2 False)
+  ((:) (AnnotationCase "unused compound bound" "(\\x -> x) : forall (unused >= Int -> Bool) a. a -> a" 2 False)
+  ((:) (AnnotationCase "existing root" "(\\x -> x) : exists a. a" 1 True)
+  ((:) (AnnotationCase "existing root and unused bound" "(\\x -> x) : exists a. forall (unused >= Int -> Bool). a" 1 True)
+  ((:) (AnnotationCase "shared old child" "(\\x -> x) : exists a. a -> a" 2 False) []))))))
 
 sourceConstraints label source = do
   original <- P.parseProgram label source
@@ -98,7 +100,7 @@ lowerSourceConstraints imports program = do
   (,) lowered _ <- Classes.lowerClassesWithImports imports canonical
   C.generateProgram lowered
 
-checkAnnotation : AnnotationCase -> Either String ()
+checkAnnotation :: AnnotationCase -> Either String ()
 checkAnnotation (AnnotationCase label source count shared) = do
   constraints <- sourceConstraints label source
   let graph = C.initialGraph constraints
@@ -117,12 +119,12 @@ checkAnnotation (AnnotationCase label source count shared) = do
       solved <- C.solve constraints
       seq solved (Right ())
 
-runCheck : String -> Either String () -> IO ()
+runCheck :: String -> Either String () -> IO ()
 runCheck message result = case result of
   Left error -> panic error
   Right unit -> putStrLn message
 
-reportAnnotation : AnnotationCase -> IO ()
+reportAnnotation :: AnnotationCase -> IO ()
 reportAnnotation fixture = case fixture of
   AnnotationCase label _ _ _ -> runCheck (label ++ ": ok") (checkAnnotation fixture)
 

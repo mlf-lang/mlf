@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.CoverageChecks where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.Json as J
@@ -24,11 +24,11 @@ rejected inventory text = case C.validate inventory "probe" text of
  Left _ -> return ()
  Right _ -> A.fail "damaged structural coverage evidence was accepted"
 registryReport contract families text = C.validateRegistryCases contract families 3 text
-registryRejected : forall a. Either String a -> A.Test ()
+registryRejected :: forall a. Either String a -> A.Test ()
 registryRejected result = case result of
  Left _ -> return ()
  Right _ -> A.fail "changed semantic registry evidence was accepted"
-registryChecks : A.Test ()
+registryChecks :: A.Test ()
 registryChecks = do
  contract <- A.right (\message -> message) (J.parse registryContractText)
  discovery <- A.right (\message -> message) (J.parse registryDiscoveryText)
@@ -65,7 +65,7 @@ registryChecks = do
  registryRejected (registryReport contract families (render (without 1 rows)))
  registryRejected (registryReport contract families (render (change 0 (J.set "ids" (J.stringArray ((:) "alpha/one" ((:) "beta/three" ((:) "alpha/two" []))))) rows)))
  registryRejected (registryReport contract families (render (change 2 (J.set "status" (J.str "failed")) rows)))
- registryRejected (registryReport contract families (render (change 4 (J.set "complete" (J.Boolean false)) rows)))
+ registryRejected (registryReport contract families (render (change 4 (J.set "complete" (J.Boolean False)) rows)))
  registryRejected (registryReport contract families (render (change 4 (J.set "passed" (J.num 2)) rows)))
  registryRejected (registryReport contract families (render (S.init rows)))
  registryRejected (registryReport contract families (registryReportText ++ "truncated {\n"))
@@ -77,7 +77,7 @@ registryChecks = do
  let expected = J.values (J.get "cases" contract)
  registryRejected (registryReport (J.set "cases" (J.Array (change 0 (J.set "id" (J.str "alpha/two")) expected)) contract) families registryReportText)
  registryRejected (registryReport (J.set "cases" (J.Array (change 0 (J.set "family" (J.num 1)) expected)) contract) families registryReportText)
-checks : A.Test ()
+checks :: A.Test ()
 checks = do
  registryChecks
  callbacks <- A.liftIO (newIntArray 1 0)
@@ -100,11 +100,11 @@ checks = do
  rejected inventory ""
  rejected inventory (reportText ++ "truncated {\n")
  rejected inventory (render (S.snoc evidence (S.last evidence)))
- rejected inventory (render (change 5 (J.set "complete" (J.Boolean false)) evidence))
+ rejected inventory (render (change 5 (J.set "complete" (J.Boolean False)) evidence))
  rejected inventory (render (change 5 (J.set "executions" (J.num 7)) evidence))
  rejected inventory (render (change 2 (J.set "schema_version" (J.num 2)) evidence))
  rejected inventory (render (change 2 (J.set "suite" (J.str "other")) evidence))
- rejected inventory (render (change 2 (J.set "extra" (J.Boolean true)) evidence))
+ rejected inventory (render (change 2 (J.set "extra" (J.Boolean True)) evidence))
  -- An alias must name the reviewed canonical execution, which must have
  -- actually completed earlier. Aliases cannot certify one another or a cycle.
  S.mapM_ (\target -> rejected inventory (render (change 3 (J.set "canonical" (J.str target)) evidence))) ((:) "second" ((:) "missing" ((:) "repeated" [])))

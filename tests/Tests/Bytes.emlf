@@ -1,8 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Bytes where
 import Bootstrap.Types
--- Select the standard Monad used by shared Either; retain legacy guest syntax.
-import Prelude hiding (readFile, writeFile, Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive hiding (readFile, writeFile)
 import qualified Bootstrap.Std as S
 import qualified Tests.Helpers as H
 import qualified Package.OS as O
@@ -31,7 +30,7 @@ break p (Bytes xs) = case S.break p xs of { (,) a b -> (,) (Bytes a) (Bytes b) }
 replicate n x = Bytes (S.replicate n x)
 hex (Bytes xs) = S.concatStrings (S.map (\x -> stringSlice "0123456789abcdef" (quotInt x 16) 1 ++ stringSlice "0123456789abcdef" (remInt x 16) 1) xs)
 fromHex text = Bytes (hexAt text 0)
-hexAt : String -> Int -> [] Int
+hexAt :: String -> Int -> [] Int
 hexAt text i = if i >= stringLength text then [] else
   if i + 1 >= stringLength text then panic "truncated binary hex" else (:) (hexDigit (stringCodeAt text i) * 16 + hexDigit (stringCodeAt text (i + 1))) (hexAt text (i + 2))
 hexDigit code = if code >= 48 && code <= 57 then code - 48 else if code >= 97 && code <= 102 then code - 87 else panic "invalid binary hex"
@@ -40,7 +39,7 @@ encodeCode c = if c < 128 then (:) c [] else if c < 2048 then (:) (192 + quotInt
   if c < 65536 then (:) (224 + quotInt c 4096) ((:) (128 + remInt (quotInt c 64) 64) ((:) (128 + remInt c 64) [])) else
     (:) (240 + quotInt c 262144) ((:) (128 + remInt (quotInt c 4096) 64) ((:) (128 + remInt (quotInt c 64) 64) ((:) (128 + remInt c 64) [])))
 decode (Bytes xs) = S.mapEither S.concatStrings (decodeCodes xs)
-decodeCodes : [] Int -> Either String ([] String)
+decodeCodes :: [] Int -> Either String ([] String)
 decodeCodes xs = case xs of
   [] -> Right []
   (:) a rest -> if a < 128 then S.mapEither ((:) (stringFromCode a)) (decodeCodes rest) else do

@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
-import Prelude hiding (Monad, return, bind, pure, fail)
-import MLF.Primitive (Functor, fmap, Applicative, pure, (<*>), Monad, (>>=), return, bind)
+import MLF.Primitive hiding (fail)
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.IntMap as IM
@@ -10,25 +10,25 @@ import qualified Tests.Graph as G
 -- values/states below are explicit; no expected result uses the new instances.
 state n = Graph IM.empty IM.empty n
 fail label = do { putErr ("FAIL graph build: " ++ label ++ "\n"); exitWith 1 }
-check : String -> Int -> Int -> G.Build Int -> IO ()
+check :: String -> Int -> Int -> G.Build Int -> IO ()
 check label value fresh action = case G.runBuild (state 0) action of
  Left _ -> fail label
  Right ((,) actual graph) ->
   if actual == value && G.nextId graph == fresh && IM.null (G.nodes graph) && IM.null (G.links graph)
   then ioReturn () else fail label
-checkLeft : String -> G.Build Int -> IO ()
+checkLeft :: String -> G.Build Int -> IO ()
 checkLeft label action = case G.runBuild (state 0) action of
  Left message -> if eqString message "stop" then ioReturn () else fail label
  Right _ -> fail label
-f : Int -> G.Build Int
+f :: Int -> G.Build Int
 f x = do { G.put (state x); return (x + 1) }
-g : Int -> G.Build Int
+g :: Int -> G.Build Int
 g x = do { graph <- G.get; return (x + G.nextId graph) }
-functionAction : G.Build (Int -> Int)
+functionAction :: G.Build (Int -> Int)
 functionAction = do { G.put (state 7); return (\x -> x + 1) }
-argumentAction : G.Build Int
+argumentAction :: G.Build Int
 argumentAction = do { graph <- G.get; G.put (state 9); return (G.nextId graph) }
-main : IO ()
+main :: IO ()
 main = do
  negative <- getEnv "MLF_GRAPH_BUILD_NEGATIVE"
  check "pure/oracle" (if eqString negative "1" then 43 else 42) 0 (pure 42)

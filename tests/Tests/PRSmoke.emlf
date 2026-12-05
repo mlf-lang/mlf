@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.PRSmoke where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Compiler as C
@@ -21,7 +21,7 @@ import qualified Test.Runner as Runner
 
 -- Keep this selection explicit: missing, renamed or duplicate fixtures must
 -- fail the gate rather than silently reduce the number of exercised paths.
-labels : [] String
+labels :: [] String
 labels =
  (:) "IO: greeting and input order"
  ((:) "IO: integer arithmetic is signed and wraps at 64 bits"
@@ -36,7 +36,7 @@ labels =
  ((:) "ST runtime: repeated-read-action"
  ((:) "IO: target verification happens before any effects" [])))))))))))
 
-select : B.Backends -> IO ([] ((,) String (IO ())))
+select :: B.Backends -> IO ([] ((,) String (IO ())))
 select backends = do
  let available = S.concat ((:) (IOTests.ioTests backends)
        ((:) (Native.nativeOptimizationTests backends)
@@ -47,7 +47,7 @@ select backends = do
    (:) entry [] -> return entry
    _ -> H.fail ("missing or duplicate PR smoke fixture: " ++ label)) labels
 
-independentType : String -> XType -> A.Test ()
+independentType :: String -> XType -> A.Test ()
 independentType source expected = do
  compiled <- A.andThen (A.liftIO (C.compile "<PR smoke independent target>" source)) (A.right C.prettyError)
  term <- A.right (\error -> error) (Parser.parseTerm "<PR smoke serialized target>" (Pretty.prettyTerm (C.compiledTerm compiled)))
@@ -78,7 +78,7 @@ registry backends = do
       (S.zip backendIds actions)
  return (S.append independentControls backendCases)
 
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  reported <- B.reportArgs args
@@ -86,15 +86,15 @@ main = do
  (,) options selected <- H.right (Runner.plan reported inventory)
  let backendCount = S.length (S.filter (\entry -> S.elem eqString backendTag (Case.tags entry)) selected)
  if Runner.listing options || backendCount == 0 then do
-  code <- Runner.run reported inventory
-  if code == 0 then return () else exitWith code
- else B.withBackends (\backends -> do
-  cases <- registry backends
-  code <- Runner.run reported cases
-  if code == 0 then do
-   count <- B.auditBackends backends
-   H.assert (count == backendCount) "PR smoke backend execution count changed"
-   if Runner.json options then return () else do
-    if S.length selected - backendCount == 4 then putStrLn "4 independent target controls; 0 failures" else return ()
-    putStrLn (showInt backendCount ++ " PR smoke backend fixtures; 0 failures")
-  else do { B.flushRows; exitWith code })
+   code <- Runner.run reported inventory
+   if code == 0 then return () else exitWith code
+  else B.withBackends (\backends -> do
+   cases <- registry backends
+   code <- Runner.run reported cases
+   if code == 0 then do
+     count <- B.auditBackends backends
+     H.assert (count == backendCount) "PR smoke backend execution count changed"
+     if Runner.json options then return () else do
+      if S.length selected - backendCount == 4 then putStrLn "4 independent target controls; 0 failures" else return ()
+      putStrLn (showInt backendCount ++ " PR smoke backend fixtures; 0 failures")
+    else do { B.flushRows; exitWith code })

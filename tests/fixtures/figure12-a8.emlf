@@ -1,4 +1,5 @@
-\(auto' : forall b. (forall a. a -> a) -> b -> b) ->
-\(choose : forall a. a -> a -> a) ->
-\(id : forall a. a -> a) ->
-choose id auto'
+-- mlf:syntax mlf-haskell-v1
+\(auto' :: forall b. (forall a. a -> a) -> b -> b) ->
+  \(choose :: forall a. a -> a -> a) ->
+    \(id :: forall a. a -> a) ->
+      choose id auto'

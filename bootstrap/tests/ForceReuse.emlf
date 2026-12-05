@@ -1,5 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Map as M
@@ -8,47 +10,47 @@ import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as C
 import qualified Bootstrap.LLVM.Optimize as O
 
-initial : B.Output
+initial :: B.Output
 initial =
   B.Output 0 (B.emptyInstructions "") "entry" [] []
     (B.ConstructorLayout M.empty M.empty) (B.FunctionScope M.empty M.empty Nothing)
-    S.empty M.empty S.empty S.empty S.empty M.empty true
+    S.empty M.empty S.empty S.empty S.empty M.empty True
     M.empty M.empty M.empty M.empty M.empty S.empty M.empty M.empty M.empty
 
-contains : String -> String -> Bool
+contains :: String -> String -> Bool
 contains needle text = L.any (\index -> eqString needle (stringSlice text index (stringLength needle)))
   (L.range 0 (stringLength text - stringLength needle))
 
-forceCount : [] String -> Int
+forceCount :: [] String -> Int
 forceCount code = L.length (L.filter (contains "call ptr @mlf.force(") code)
 
 assert good message = if good then putStrLn message else panic message
 
 reuse = do
-  first <- B.forceBinding (B.CGBinding "%arg" false)
-  second <- B.forceBinding (B.CGBinding "%arg" false)
-  lazy <- B.bindingOperand (B.CGBinding "%arg" false)
-  alias <- B.forceBinding (B.CGBinding first false)
+  first <- B.forceBinding (B.CGBinding "%arg" False)
+  second <- B.forceBinding (B.CGBinding "%arg" False)
+  lazy <- B.bindingOperand (B.CGBinding "%arg" False)
+  alias <- B.forceBinding (B.CGBinding first False)
   state <- B.get
   B.cgPure (eqString first second && eqString first lazy && eqString first alias && forceCount (B.instructions state) == 1)
 
 boundary = do
-  first <- B.forceBinding (B.CGBinding "%arg" false)
-  B.definition "@nested" (B.args2 "ptr %env" "ptr %arg") (B.forceBinding (B.CGBinding "%arg" false))
-  after <- B.forceBinding (B.CGBinding "%arg" false)
+  first <- B.forceBinding (B.CGBinding "%arg" False)
+  B.definition "@nested" (B.args2 "ptr %env" "ptr %arg") (B.forceBinding (B.CGBinding "%arg" False))
+  after <- B.forceBinding (B.CGBinding "%arg" False)
   state <- B.get
   B.cgPure (eqString first after && forceCount (B.instructions state) == 1 && forceCount (B.definitions state) == 1)
 
 branches = do
-  B.choose "ptr" "true" (B.forceBinding (B.CGBinding "%arg" false)) (B.forceBinding (B.CGBinding "%arg" false))
-  B.forceBinding (B.CGBinding "%arg" false)
+  B.choose "ptr" "true" (B.forceBinding (B.CGBinding "%arg" False)) (B.forceBinding (B.CGBinding "%arg" False))
+  B.forceBinding (B.CGBinding "%arg" False)
   state <- B.get
   B.cgPure (forceCount (B.instructions state) == 3)
 
 dominating = do
-  first <- B.forceBinding (B.CGBinding "%arg" false)
-  B.choose "ptr" "true" (B.forceBinding (B.CGBinding "%arg" false)) (B.forceBinding (B.CGBinding "%arg" false))
-  after <- B.forceBinding (B.CGBinding "%arg" false)
+  first <- B.forceBinding (B.CGBinding "%arg" False)
+  B.choose "ptr" "true" (B.forceBinding (B.CGBinding "%arg" False)) (B.forceBinding (B.CGBinding "%arg" False))
+  after <- B.forceBinding (B.CGBinding "%arg" False)
   state <- B.get
   B.cgPure (eqString first after && forceCount (B.instructions state) == 1)
 
@@ -56,14 +58,14 @@ alternatives = do
   let side = XName 0 "side"
   let flag = XName 1 "flag"
   let value = XName 2 "value"
-  let scope = M.fromList O.compareName (B.args3 ((,) side (B.CGBinding "%side" true))
-        ((,) flag (B.CGBinding "%flag" true)) ((,) value (B.CGBinding "%value" false)))
+  let scope = M.fromList O.compareName (B.args3 ((,) side (B.CGBinding "%side" True))
+        ((,) flag (B.CGBinding "%flag" True)) ((,) value (B.CGBinding "%value" False)))
   B.modify (B.withConstructors (M.fromList compareString (B.args2 ((,) "LeftSide" ((,) 0 0)) ((,) "RightSide" ((,) 1 0)))))
   let conditional = XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) (XEVar flag)) (XEVar value)) (XEInt 0)
   let cases = B.args2 (XErasedAlternative (XConstructorPattern "LeftSide" []) (XEVar value))
         (XErasedAlternative (XConstructorPattern "RightSide" []) conditional)
   C.evaluate scope (XECase (XEVar side) cases)
-  B.forceBinding (B.CGBinding "%value" false)
+  B.forceBinding (B.CGBinding "%value" False)
   state <- B.get
   B.cgPure (forceCount (B.instructions state) == 3)
 

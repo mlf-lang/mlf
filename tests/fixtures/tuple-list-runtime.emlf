@@ -1,9 +1,10 @@
+-- mlf:syntax mlf-haskell-v1
 data List a = Nil | Cons a (List a)
 data Pair a b = Pair a b
 data Triple a b c = Triple a b c
 data Quad a b c d = Quad a b c d
 
-sum : [Int] -> Int
+sum :: [Int] -> Int
 sum [] = 0
 sum (x : xs) = x + sum xs
 

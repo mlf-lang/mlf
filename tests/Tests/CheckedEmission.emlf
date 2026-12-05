@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.CheckedEmission where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -13,43 +14,43 @@ import qualified Tests.Helpers as H
 import qualified Tests.System as System
 import qualified Package.OS as O
 
-suite : [] ((,) String (IO ()))
+suite :: [] ((,) String (IO ()))
 suite = (:) ((,) "checked emission agrees with raw independently checked emission" agreement)
   ((:) ((,) "external xMLF emission still rejects malformed terms" rejects)
   ((:) ((,) "checked emission still enforces IO entry types" ioEntry)
   ((:) ((,) "declaration and parameter spines preserve semantics at 6000+ depth" declarationSpineSemantics)
   ((:) ((,) "checked witness and compilation constructors are private" opaque) []))))
 
-agreement : IO ()
+agreement :: IO ()
 agreement = S.mapM_ (\source -> do
   compiled <- ioBind (C.compile "<checked-emission>" source) (H.right)
   expected <- H.right (Check.checkClosed (C.compiledTerm compiled))
   H.assert (H.eq expected (Checked.typeOf (C.checkedTerm compiled))) "witness type differs"
-  raw <- H.right (LLVM.emitEntryChunks false (C.compiledTerm compiled))
-  reused <- H.right (LLVM.emitCheckedChunks false (C.checkedTerm compiled))
+  raw <- H.right (LLVM.emitEntryChunks False (C.compiledTerm compiled))
+  reused <- H.right (LLVM.emitCheckedChunks False (C.checkedTerm compiled))
   H.assert (S.eqList eqString raw reused) "LLVM changed when sharing the successful check")
   ((:) "42" ((:) "let id = \\x -> x in id id"
   ((:) "data Box a = Box a; case Box 42 of { Box x -> x }"
   ((:) "do { putStrLn \"checked\"; return 42 }" []))))
 
-rejects : IO ()
+rejects :: IO ()
 rejects = S.mapM_ (\term -> do
-  H.reject (LLVM.emitEntryChunks false term)
-  H.reject (LLVM.emitEntryChunks true term))
+  H.reject (LLVM.emitEntryChunks False term)
+  H.reject (LLVM.emitEntryChunks True term))
   ((:) (XVarTerm (XName 0 "free"))
   ((:) (XApp (XIntTerm 1) (XIntTerm 2))
   ((:) (XTypeApp (XIntTerm 1) XElim)
   ((:) (XWithData ((:) (DataDecl "Bad" [] ((:) (ConstructorDecl "Bad" ((:) (Parameter "missing") [])) [])) []) (XIntTerm 1)) []))))
 
-ioEntry : IO ()
+ioEntry :: IO ()
 ioEntry = do
   pure <- ioBind (C.compile "<pure>" "42") (H.right)
   action <- ioBind (C.compile "<action>" "return 42 :: IO Int") (H.right)
-  H.reject (LLVM.emitCheckedChunks true (C.checkedTerm pure))
-  _ <- H.right (LLVM.emitCheckedChunks true (C.checkedTerm action))
+  H.reject (LLVM.emitCheckedChunks True (C.checkedTerm pure))
+  _ <- H.right (LLVM.emitCheckedChunks True (C.checkedTerm action))
   return ()
 
-opaque : IO ()
+opaque :: IO ()
 opaque = System.withScratch (\directory -> S.mapM_ (\((,) moduleName constructor) -> do
   let file = directory ++ "/Main.emlf"
   writeFile file ("module Main where\nimport qualified " ++ moduleName ++ " as Private\nmain = Private." ++ constructor ++ "\n")
@@ -59,34 +60,34 @@ opaque = System.withScratch (\directory -> S.mapM_ (\((,) moduleName constructor
     _ -> H.fail "private checked constructor escaped module resolution")
   ((:) ((,) "Bootstrap.X.Checked" "CheckedTerm") ((:) ((,) "Bootstrap.Compiler" "Compilation") [])))
 
-buildDeclSpine : Int -> XTerm -> XTerm
+buildDeclSpine :: Int -> XTerm -> XTerm
 buildDeclSpine n acc =
  if n <= 0 then acc
  else if remInt n 6 == 0
  then buildDeclSpine (n - 2) (XLetRec ((:) ((,,) (XName (n - 1) "r") (XCon "Int" []) (XIntTerm (n - 1))) ((:) ((,,) (XName n "r") (XCon "Int" []) (XIntTerm n)) [])) acc)
  else buildDeclSpine (n - 1) (XLet (XName n "d") (XIntTerm n) acc)
 
-buildEmptyRecSpine : Int -> XTerm -> XTerm
+buildEmptyRecSpine :: Int -> XTerm -> XTerm
 buildEmptyRecSpine n acc =
  if n <= 0 then acc
  else buildEmptyRecSpine (n - 1) (XLetRec [] acc)
 
-buildAbsSpine : Int -> XTerm -> XTerm
+buildAbsSpine :: Int -> XTerm -> XTerm
 buildAbsSpine n acc =
  if n <= 0 then acc
  else buildAbsSpine (n - 1) (XAbs (XName (100000 + n) "p") (XCon "Int" []) acc)
 
-verifyAscendingIds : Int -> [] ((,) XName XType) -> Bool
+verifyAscendingIds :: Int -> [] ((,) XName XType) -> Bool
 verifyAscendingIds expected entries = case entries of
  [] -> expected == 7201
  (:) ((,) (XName ident _) _) rest -> ident == expected && verifyAscendingIds (expected + 1) rest
 
-countArrows : Int -> XType -> Int
+countArrows :: Int -> XType -> Int
 countArrows acc ty = case ty of
  XArrow _ next -> countArrows (acc + 1) next
  _ -> acc
 
-declarationSpineSemantics : IO ()
+declarationSpineSemantics :: IO ()
 declarationSpineSemantics = do
  let unitTerm = XConstructor "()" []
  let intTy = XCon "Int" []
@@ -134,7 +135,7 @@ declarationSpineSemantics = do
    H.assert (eqString message "invalid inference fragment: expected declarations ending in ()") ("wrong terminal error: " ++ message)
   _ -> H.fail "closed bindings before non-unit terminal did not report terminal error"
  -- 4. XLetRec binding order and duplicate/shadowed binder rejection.
- let recOrder = XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 1)) ((:) ((,,) (XName 11 "b") boolTy (XBoolTerm true)) ((:) ((,,) (XName 12 "c") strTy (XStringTerm "ok")) []))) (XLet (XName 13 "d") (XIntTerm 2) unitTerm)
+ let recOrder = XLetRec ((:) ((,,) (XName 10 "a") intTy (XIntTerm 1)) ((:) ((,,) (XName 11 "b") boolTy (XBoolTerm True)) ((:) ((,,) (XName 12 "c") strTy (XStringTerm "ok")) []))) (XLet (XName 13 "d") (XIntTerm 2) unitTerm)
  case Check.checkClosedWithBindings recOrder of
   Right ((,) _ (Right bindings)) -> do
    let ids = S.map (\((,) (XName ident _) _) -> ident) bindings

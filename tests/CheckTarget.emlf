@@ -1,4 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module CheckTarget where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.X.Parser as P

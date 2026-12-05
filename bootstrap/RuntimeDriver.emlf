@@ -1,9 +1,10 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Bootstrap.Runtime as R
 import qualified Bootstrap.X.Parser as X
 
-arguments : Int -> Int -> IO ([] String)
+arguments :: Int -> Int -> IO ([] String)
 arguments i count = if i >= count then ioReturn [] else do
   value <- getArg i
   rest <- arguments (i + 1) count
@@ -32,6 +33,7 @@ main = do
     let args = case rest of
           (:) first tail -> if eqString first "--" then tail else rest
           [] -> []
-    if eqString mode "--run-xmlf" then run true file args
-    else if eqString mode "--run-program-xmlf" then run false file args
-    else die "unknown runtime driver command"
+    if
+      | eqString mode "--run-xmlf" -> run True file args
+      | eqString mode "--run-program-xmlf" -> run False file args
+      | otherwise -> die "unknown runtime driver command"

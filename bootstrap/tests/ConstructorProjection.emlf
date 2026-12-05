@@ -1,5 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Set as S
@@ -20,17 +22,17 @@ field box n rest = XECase (XEVar box) ((:) (XErasedAlternative
 readValue = XEApp (XEPrimitive PReadInt) (XEString "42")
 poison = XEApp (XEPrimitive PPanic) (XEString "unused field")
 
-readCount : XErased -> Int
+readCount :: XErased -> Int
 readCount expression = (case expression of XEPrimitive PReadInt -> 1; _ -> 0) + L.sum (L.map readCount (O.subterms expression))
 
-caseCount : String -> XErased -> Int
+caseCount :: String -> XErased -> Int
 caseCount constructor expression = (case expression of
   XECase value branches -> if L.any (\branch -> case branch of
     XErasedAlternative (XConstructorPattern c names) body -> eqString c constructor
-    _ -> false) branches then 1 else 0
+    _ -> False) branches then 1 else 0
   _ -> 0) + L.sum (L.map (caseCount constructor) (O.subterms expression))
 
-binders : XErased -> [] XName
+binders :: XErased -> [] XName
 binders expression = L.append (case expression of
   XEAbs n b -> (:) n []
   XELet n a b -> (:) n []
@@ -67,8 +69,8 @@ main = do
   let functionResult = O.optimize functions
   assert (caseCount "Cell" functionResult == 0 && readCount functionResult == 1 && S.null (O.free functionResult) && unique functionResult) "copied captured functions retain shared values and fresh binders"
   let arities = M.singleton "Cell" (Just 2)
-  assert (case O.constructorValue arities (construct "Cell" ((:) poison [])) of Nothing -> true; _ -> false) "partial constructor is not saturated data"
+  assert (case O.constructorValue arities (construct "Cell" ((:) poison [])) of Nothing -> True; _ -> False) "partial constructor is not saturated data"
   let conflict = XECase (XEInt 0) ((:) (XErasedAlternative (XConstructorPattern "Cell" ((:) Nothing [])) (XEInt 0))
         ((:) (XErasedAlternative (XConstructorPattern "Cell" ((:) Nothing ((:) Nothing []))) (XEInt 1)) []))
-  assert (case M.lookup compareString "Cell" (O.constructorArities conflict) of Just Nothing -> true; _ -> false) "inconsistent arity evidence disables propagation"
+  assert (case M.lookup compareString "Cell" (O.constructorArities conflict) of Just Nothing -> True; _ -> False) "inconsistent arity evidence disables propagation"
   putStrLn "constructor projection: 7 checks passed"

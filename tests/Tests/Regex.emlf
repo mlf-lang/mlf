@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Regex where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Regex as R
@@ -10,22 +10,22 @@ import qualified Test.Case as C
 import qualified Test.Runner as Runner
 import qualified Tests.Coverage as Coverage
 
-assert : Bool -> String -> A.Test ()
+assert :: Bool -> String -> A.Test ()
 assert condition message = A.assert condition ("regex test: " ++ message)
-withRegex : forall a. String -> Either String R.Regex -> (R.Regex -> A.Test a) -> A.Test a
+withRegex :: forall a. String -> Either String R.Regex -> (R.Regex -> A.Test a) -> A.Test a
 withRegex pattern compiled action = case compiled of
  Left message -> A.fail ("regex test: could not compile " ++ pattern ++ ": " ++ message)
  Right value -> action value
-matchWith : String -> Either String R.Regex -> String -> Int -> Int -> A.Test ()
+matchWith :: String -> Either String R.Regex -> String -> Int -> Int -> A.Test ()
 matchWith pattern compiled subject start end = withRegex pattern compiled (\value ->
- assert (case R.find value subject 0 of { Nothing -> false; Just ((,) a b) -> a == start && b == end }) ("unexpected match for " ++ pattern))
-match : String -> String -> Int -> Int -> A.Test ()
+ assert (case R.find value subject 0 of { Nothing -> False; Just ((,) a b) -> a == start && b == end }) ("unexpected match for " ++ pattern))
+match :: String -> String -> Int -> Int -> A.Test ()
 match pattern = matchWith pattern (R.compile pattern)
-reject : String -> A.Test ()
-reject pattern = assert (case R.compile pattern of { Left error -> stringLength error > 0; Right _ -> false }) ("invalid pattern accepted: " ++ pattern)
-check : String -> A.Test () -> C.Case
+reject :: String -> A.Test ()
+reject pattern = assert (case R.compile pattern of { Left error -> stringLength error > 0; Right _ -> False }) ("invalid pattern accepted: " ++ pattern)
+check :: String -> A.Test () -> C.Case
 check identity action = C.test identity identity ((:) "suite:regex" []) action
-invalidInputs : [] ((,) String String)
+invalidInputs :: [] ((,) String String)
 invalidInputs =
  (:) ((,) "regex/invalid/open-class" "[") (
  (:) ((,) "regex/invalid/open-group" "(") (
@@ -45,13 +45,13 @@ invalidInputs =
  (:) ((,) "regex/invalid/class-range-escape" "[\\d-z]") (
  (:) ((,) "regex/invalid/nested-repeat-size" "(a{1000}){1000}") (
  [])))))))))))))))))
-invalidCases : [] C.Case
+invalidCases :: [] C.Case
 invalidCases = S.map (\((,) identity pattern) ->
  C.test identity identity ((:) "suite:regex" ((:) "generated:invalid-patterns" [])) (reject pattern)) invalidInputs
 
 -- Cache only matching immutable patterns. Every offset, count and replacement
 -- still runs its independent expected-result assertion.
-regularCases : [] C.Case
+regularCases :: [] C.Case
 regularCases =
  let laterBranch = R.compile "a.*z|b" in
  let ambiguousRepeat = R.compile "(a|aa)*b" in
@@ -87,13 +87,13 @@ regularCases =
  (:) (check "regex/match/anchor-alternative-star" (match "(^|.)*" "a" 0 0)) (
  (:) (check "regex/match/nullable-dot-alternative" (match "(a?|.)*" "ab" 0 1)) (
  (:) (check "regex/match/ambiguous-success" (matchWith "(a|aa)*b" ambiguousRepeat (ambiguousSubject ++ "b") 0 201)) (
- (:) (check "regex/match/ambiguous-failure-terminates" (withRegex "(a|aa)*b" ambiguousRepeat (\value -> assert (case R.find value ambiguousSubject 0 of { Nothing -> true; Just result -> false }) "ambiguous failure did not terminate"))) (
+ (:) (check "regex/match/ambiguous-failure-terminates" (withRegex "(a|aa)*b" ambiguousRepeat (\value -> assert (case R.find value ambiguousSubject 0 of { Nothing -> True; Just result -> False }) "ambiguous failure did not terminate"))) (
  (:) (check "regex/match/unicode-range" (match "[α-ω]+" "xαβω!" 1 4)) (
  (:) (check "regex/match/nul" (matchWith "." dot (stringFromCode 0) 0 1)) (
- (:) (check "regex/match/dot-excludes-newline" (withRegex "." dot (\value -> assert (case R.find value "\n" 0 of { Nothing -> true; Just result -> false }) "dot matched newline"))) (
- (:) (check "regex/match/offset-preserves-anchor" (withRegex "^b" (R.compile "^b") (\value -> assert (case R.find value "ab" 1 of { Nothing -> true; Just result -> false }) "offset changed beginning anchor"))) (
- (:) (check "regex/match/reject-past-end-offset" (withRegex "$" (R.compile "$") (\value -> assert (case R.find value "ab" 3 of { Nothing -> true; Just result -> false }) "out-of-range search accepted"))) (
- (:) (check "regex/match/reject-negative-offset" (withRegex "a" (R.compile "a") (\value -> assert (case R.find value "a" (-1) of { Nothing -> true; Just result -> false }) "negative search accepted"))) (
+ (:) (check "regex/match/dot-excludes-newline" (withRegex "." dot (\value -> assert (case R.find value "\n" 0 of { Nothing -> True; Just result -> False }) "dot matched newline"))) (
+ (:) (check "regex/match/offset-preserves-anchor" (withRegex "^b" (R.compile "^b") (\value -> assert (case R.find value "ab" 1 of { Nothing -> True; Just result -> False }) "offset changed beginning anchor"))) (
+ (:) (check "regex/match/reject-past-end-offset" (withRegex "$" (R.compile "$") (\value -> assert (case R.find value "ab" 3 of { Nothing -> True; Just result -> False }) "out-of-range search accepted"))) (
+ (:) (check "regex/match/reject-negative-offset" (withRegex "a" (R.compile "a") (\value -> assert (case R.find value "a" (-1) of { Nothing -> True; Just result -> False }) "negative search accepted"))) (
  (:) (check "regex/count/nonoverlap" (withRegex "aa" (R.compile "aa") (\value -> assert (R.countMatches value "aaaaa" == 2) "matches overlapped"))) (
  (:) (check "regex/count/empty-advancement" (withRegex "" empty (\value -> withRegex "(a?)*" nullableRepeat (\second -> withRegex "a*" greedyRepeat (\third -> assert (R.countMatches value "αβ" == 3 && R.countMatches second "bb" == 3 && R.countMatches third "aaa" == 2) "empty-match advancement changed"))))) (
  (:) (check "regex/replace/literal" (withRegex "a+" oneOrMore (\value -> assert (eqString (R.replaceAll value "$1\\tail" "caaad") "c$1\\taild") "replacement was not literal"))) (
@@ -102,12 +102,12 @@ regularCases =
  (:) (check "regex/replace/fasta-clean" (withRegex ">[^\n]*\n|\n" (R.compile ">[^\n]*\n|\n") (\value -> assert (eqString (R.replaceAll value "" ">ONE\nAC\nGT\n>TWO\nTA\n") "ACGTTA") "FASTA cleaning differs"))) (
  [])))))))))))))))))))))))))))))))))))))))
 
-cases : [] C.Case
+cases :: [] C.Case
 cases = S.append invalidCases regularCases
 
-observe : Runner.Result -> IO ()
+observe :: Runner.Result -> IO ()
 observe result = if Runner.passed result then Coverage.passed "regex" (Runner.identity result) else return ()
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  case Runner.plan args cases of
@@ -119,8 +119,8 @@ main = do
     Coverage.begin "regex" complete
     code <- Runner.runObserved observe args cases
     if code == 0 then do
-     let invalid = S.filter (\entry -> S.elem eqString "generated:invalid-patterns" (C.tags entry)) selected
-     Coverage.metric "regex" "invalid-patterns-executed" (S.length invalid)
-     Coverage.finish "regex"
-     if Runner.json options then return () else putStrLn "regular-expression tests passed"
-    else do { Coverage.flush; exitWith code }
+      let invalid = S.filter (\entry -> S.elem eqString "generated:invalid-patterns" (C.tags entry)) selected
+      Coverage.metric "regex" "invalid-patterns-executed" (S.length invalid)
+      Coverage.finish "regex"
+      if Runner.json options then return () else putStrLn "regular-expression tests passed"
+     else do { Coverage.flush; exitWith code }

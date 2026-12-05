@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Core where
 import Bootstrap.Types
 import qualified Tests.CoreRegistry as Registry
@@ -8,7 +9,7 @@ import qualified Tests.CoreSolver as Solver
 import qualified Tests.CoreLanguage as Language
 import qualified Tests.CoreModules as Modules
 
-families : [] ((,) String ([] ((,) String Registry.Action)))
+families :: [] ((,) String ([] ((,) String Registry.Action)))
 families =
  let all = S.concat ((:) Crates.families ((:) Solver.families ((:) Language.families ((:) Modules.families [])))) in
  S.map (\name -> (,) name (S.fromMaybe (panic "missing core family") (S.lookup eqString name all)))

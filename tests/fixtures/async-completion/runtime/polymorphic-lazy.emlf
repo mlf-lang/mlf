@@ -1,14 +1,15 @@
-make : forall a. AsyncScope -> IO (Completion a)
+-- mlf:syntax mlf-haskell-v1
+make :: forall a. AsyncScope -> IO (Completion a)
 make scope = asyncNewCompletion scope ioReturn (panic "unexpected cell capacity")
 
-useIdentity : (forall a. a -> a) -> IO ()
+useIdentity :: (forall a. a -> a) -> IO ()
 useIdentity identity = do { printInt (identity 42); putStrLn (identity "polymorphic") }
 
 main = do
   scope <- asyncScopeNew 2 4
-  identityCell <- (make scope : IO (Completion (forall a. a -> a)))
+  identityCell <- (make scope :: IO (Completion (forall a. a -> a)))
   asyncSubscribeCompletion identityCell useIdentity
-  asyncResolveCompletion identityCell ((\x -> x) : forall a. a -> a)
+  asyncResolveCompletion identityCell ((\x -> x) :: forall a. a -> a)
   ioBind (asyncStep scope) printInt
   cell <- make scope
   asyncSubscribeCompletion cell (\_ -> putStrLn "lazy")

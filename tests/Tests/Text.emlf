@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Text where
 import Bootstrap.Types
 import qualified Tests.Bytes as B

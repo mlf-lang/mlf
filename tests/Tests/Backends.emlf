@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Backends
  (Backends, Entry(..), Event(..), Input(..), Observation(..), RuntimeError(..),
   withBackends, inventoryContext, withExecutionTimeout, withInterpreterTimeout, inCase, inRegisteredCase,
@@ -5,7 +6,7 @@ module Tests.Backends
   executeWithArguments, executeSerialized, executeNativeSerialized, executeGeneratedLLVM, serializeTerm, capture, outcome, events, remaining,
   output, outputBytes, stderrOutput, assertCase, failCase, rightCase, rejectCase, recoverCase, reportArgs) where
 import Bootstrap.Types
-import MLF.Primitive (IOError, catchIOError, ioError, ioeGetErrorString, textFromChars, textToChars, userError)
+import MLF.Primitive
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.IntSet as IS
@@ -29,11 +30,11 @@ data Backends = Backends String IntArray Int Int Int (Maybe Compilation)
 instance H.Eq RuntimeError where { eq (RuntimeError a) (RuntimeError b) = eqString a b }
 instance H.Show RuntimeError where { show (RuntimeError a) = a }
 instance H.Eq Event where
-  eq ReadLine ReadLine = true
+  eq ReadLine ReadLine = True
   eq (Write a) (Write b) = eqString a b
   eq (WriteBytes a) (WriteBytes b) = H.eq a b
   eq (WriteError a) (WriteError b) = eqString a b
-  eq _ _ = false
+  eq _ _ = False
 instance H.Show Event where
   show ReadLine = "ReadLine"
   show (Write a) = "Write " ++ a
@@ -66,21 +67,21 @@ compilationNative (Compilation _ _ value _) = value
 compilationFlags (Compilation _ _ _ value) = value
 withExecutionTimeout seconds (Backends d s _ candidate interpreter service) = Backends d s seconds candidate interpreter service
 withInterpreterTimeout seconds (Backends d s native candidate _ service) = Backends d s native candidate seconds service
-inventoryContext : Backends
+inventoryContext :: Backends
 inventoryContext = Backends "" (panic "backend discovery cannot execute a fixture") 0 0 0 Nothing
 
 -- These tests keep their batched IO fixtures. Only explicit assertion errors
 -- travel through this recovery channel; unexpected IO errors are rethrown.
 assertionPrefix = "MLF test assertion: "
-failCase : forall a. String -> IO a
+failCase :: forall a. String -> IO a
 failCase message = ioError (userError (textToChars (assertionPrefix ++ message)))
-assertCase : Bool -> String -> IO ()
+assertCase :: Bool -> String -> IO ()
 assertCase condition message = if condition then ioReturn () else failCase message
-rightCase : forall e a. H.Show e => Either e a -> IO a
+rightCase :: forall e a. H.Show e => Either e a -> IO a
 rightCase result = case result of { Left error -> failCase (H.show error); Right value -> ioReturn value }
-rejectCase : forall e a. Either e a -> IO ()
+rejectCase :: forall e a. Either e a -> IO ()
 rejectCase result = case result of { Left _ -> ioReturn (); Right _ -> failCase "unexpected success" }
-recoverCase : IO () -> A.Test ()
+recoverCase :: IO () -> A.Test ()
 recoverCase action = A.Test (catchIOError (do { action; ioReturn (Right ()) }) (\error ->
  let message = textFromChars (ioeGetErrorString error) in
  if O.starts assertionPrefix message
@@ -90,7 +91,7 @@ recoverCase action = A.Test (catchIOError (do { action; ioReturn (Right ()) }) (
 reportArgs args = do
   path <- getEnv "MLF_TEST_CASE_REPORT"
   if eqString path "" || S.elem eqString "--report" args then ioReturn args
-  else ioReturn (S.append args ((:) "--report" ((:) path [])))
+   else ioReturn (S.append args ((:) "--report" ((:) path [])))
 
 removeGenerated directory names = case S.splitAt 128 names of
   (,) [] _ -> ioReturn ()
@@ -98,7 +99,7 @@ removeGenerated directory names = case S.splitAt 128 names of
     O.run "" (S.append (O.words "/bin/rm -f") (S.map (\name -> directory ++ "/" ++ name) batch))
     removeGenerated directory remaining
 
-withBackends : forall a. (Backends -> IO a) -> IO a
+withBackends :: forall a. (Backends -> IO a) -> IO a
 withBackends action = do
   work <- getEnv "MLF_TEST_WORK"
   abi <- O.envDefault "MLF_LLVM_TEST_ABI" "compact-gc"
@@ -112,7 +113,7 @@ withBackends action = do
   let generated = S.filter (\name -> S.any (\prefix -> O.starts prefix name) (O.words "program- emitted- case-")) names
   removeGenerated dir generated
   emitter <- getEnv "MLF_BOOTSTRAP_LLVM"
-  emitterPresent <- if eqString emitter "" then ioReturn false else fileExists emitter
+  emitterPresent <- if eqString emitter "" then ioReturn False else fileExists emitter
   emitterHash <- if emitterPresent then fileDigest emitter else ioReturn ""
   writeFile (dir ++ "/emitter.sha256") emitterHash
   -- A source-only selection does not prepare the compiler or native toolchain.
@@ -143,7 +144,7 @@ withBackends action = do
   if emitterPresent then do
     after <- fileDigest emitter
     H.assert (eqString after emitterHash) "backend emitter changed during the matrix"
-  else ioReturn ()
+   else ioReturn ()
   case service of { Just selected -> TC.finish (compilationService selected); Nothing -> ioReturn () }
   ioReturn value
 inCase context label action = inRegisteredCase context label label action
@@ -152,15 +153,15 @@ inRegisteredCase context identity label action = do
   writeFile (directory context ++ "/current-id") identity
   writeIntArray (serial context) 1 0
   action
-rowReport : String
+rowReport :: String
 rowReport = "MLF_TEST_BACKEND_ROWS"
-flushRows : IO ()
+flushRows :: IO ()
 flushRows = Journal.flush rowReport
-auditBackends context = auditMatrix false context (O.words "interpreter llvm")
+auditBackends context = auditMatrix False context (O.words "interpreter llvm")
 -- Explicit family selections can consist entirely of source/type assertions.
 -- A reviewed zero-row selection still checks that no execution rows occurred.
-auditSelectedBackends context = auditMatrix true context (O.words "interpreter llvm")
-auditNativeBackends context = auditMatrix false context ((:) "llvm" [])
+auditSelectedBackends context = auditMatrix True context (O.words "interpreter llvm")
+auditNativeBackends context = auditMatrix False context ((:) "llvm" [])
 auditMatrix allowEmpty context expected = do
   count <- readIntArray (serial context) 0
   flushRows
@@ -173,7 +174,7 @@ auditMatrix allowEmpty context expected = do
   putStrLn ("Backend matrix: " ++ showInt count ++ " rows x " ++ showInt (S.length expected) ++ " backends; no missing executions")
   ioReturn count
 capture context term inputs = do
-  observed <- execute context IOEntry (Input (S.unlines inputs) false) term
+  observed <- execute context IOEntry (Input (S.unlines inputs) False) term
   assertCase (eqString (remaining observed) "") ("unused input: " ++ remaining observed)
   ioReturn ((,) (outcome observed) (events observed))
 execute context entry input term = executeWithArguments context [] entry input term
@@ -182,11 +183,11 @@ executeWithArguments context arguments entry input term = executeSerializedWithA
 -- Invalid scalar literals cannot inhabit a native MLF String. Inject their
 -- escaped target representation at the transport boundary and exercise both
 -- drivers, including the ordinary status, trace, and coverage checks.
-executeSerialized : Backends -> Entry -> Input -> String -> IO Observation
+executeSerialized :: Backends -> Entry -> Input -> String -> IO Observation
 executeSerialized context entry input source = executeSerializedWithArguments context [] entry input source
 -- Port probes exercise compiled compiler libraries. Their expected outputs and
 -- independent references remain the oracle; no outer interpretation is needed.
-executeNativeSerialized : Backends -> Entry -> Input -> String -> IO Observation
+executeNativeSerialized :: Backends -> Entry -> Input -> String -> IO Observation
 executeNativeSerialized context entry input source = do
   (,,) index coordinate hash <- beginExecution context source
   attempt <- runCoordinate context index coordinate hash "llvm" (native context (stem context index) hash [] entry input)
@@ -223,7 +224,7 @@ executeSerializedWithArguments context arguments entry input source = do
   ioReturn first
 -- Preserve the v1 matrix receipt above. A separate per-backend artifact
 -- survives a failed assertion, a no-result peer, or an interrupted matrix.
-runCoordinate : Backends -> Int -> Int -> String -> String -> IO Observation -> IO (Either IOError Observation)
+runCoordinate :: Backends -> Int -> Int -> String -> String -> IO Observation -> IO (Either IOError Observation)
 runCoordinate context index coordinate hash backend action = do
   identity <- readFile (directory context ++ "/current-id")
   label <- readFile (directory context ++ "/current-label")
@@ -252,7 +253,7 @@ runCoordinate context index coordinate hash backend action = do
     withProcess (J.set "status" (J.str "error")
       (J.set "diagnostic" (J.str (textFromChars (ioeGetErrorString error))) fields))
     ioReturn (Left error))
-native : Backends -> String -> String -> [] String -> Entry -> Input -> IO Observation
+native :: Backends -> String -> String -> [] String -> Entry -> Input -> IO Observation
 native context stem sourceHash arguments entry input = do
   let mode = (case entry of { IOEntry -> "--xmlf-to-llvm-io"; ProgramEntry -> "--xmlf-to-llvm" })
   actual <- fileDigest (stem ++ ".xmlf")
@@ -265,8 +266,8 @@ native context stem sourceHash arguments entry input = do
       writeFile (stem ++ ".ll") text
       writeFile (stem ++ ".emit.err") error
       if code == 1
-      then ioReturn (Observation (Left (RuntimeError (normalize (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
-      else failCase ("LLVM emitter failed (" ++ showInt code ++ "): " ++ error)
+       then ioReturn (Observation (Left (RuntimeError (normalize (stripFinalNewline error)))) [] (decodeInput input (encodedInput input)))
+       else failCase ("LLVM emitter failed (" ++ showInt code ++ "): " ++ error)
     Right artifact -> do
       let llvm = artifact ++ "/program.ll"
       saved <- TC.receipt service artifact
@@ -279,13 +280,13 @@ native context stem sourceHash arguments entry input = do
 
 -- Raw erased terms have no checked xMLF serialization. Run their emitted
 -- module with the same runtime, native observation and link cache as the matrix.
-executeGeneratedLLVM : Backends -> String -> String -> IO Observation
+executeGeneratedLLVM :: Backends -> String -> String -> IO Observation
 executeGeneratedLLVM context name llvm = do
   let path = directory context ++ "/case-" ++ name
   let modulePath = path ++ ".ll"
   writeFile modulePath llvm
   hash <- fileDigest modulePath
-  runLinkedLLVM context path modulePath hash [] (Input "" false)
+  runLinkedLLVM context path modulePath hash [] (Input "" False)
 
 runLinkedLLVM context stem llvm hash arguments input = do
   actual <- fileDigest llvm
@@ -315,7 +316,7 @@ runLinkedLLVM context stem llvm hash arguments input = do
   -- The artifact is shared; arguments, stdin, status, traces and all assertions
   -- belong to this coordinate and always execute again.
   observe context (stem ++ "-llvm") ((:) program arguments) input
-observe : Backends -> String -> [] String -> Input -> IO Observation
+observe :: Backends -> String -> [] String -> Input -> IO Observation
 observe context stem argv input = do
   Bytes.writeFile (stem ++ ".stdin") (encodedInput input)
   setEnv "MLF_TEST_TRACE" (stem ++ ".trace")
@@ -327,7 +328,7 @@ observe context stem argv input = do
   unsetEnv "MLF_TEST_FAIL_WRITE"
   assertCase (supervisor == 0) "backend supervisor failed or was interrupted"
   status <- J.read sample
-  assertCase (S.not (J.getBool "timed_out" false status || J.getBool "interrupted" false status)) "backend timed out or was interrupted"
+  assertCase (S.not (J.getBool "timed_out" False status || J.getBool "interrupted" False status)) "backend timed out or was interrupted"
   let signal = case J.get "termination_signal" status of {J.Number text -> readInt text; _ -> -1}
   assertCase (signal == 0) ("backend crashed with signal " ++ showInt signal)
   let code = case J.get "exit_code" status of {J.Number text -> readInt text; _ -> -1}
@@ -354,7 +355,7 @@ normalize message = let text = if O.starts "LLVM " message then O.drop 5 message
         if eqString text "IO error: file write failed" then text else
           if H.contains "write failed" text || H.contains "output failed" text then "IO error: write failed" else text
 parseTrace input text = traceLoop input [] (O.nonempty (H.lines text))
-traceLoop : Input -> [] Event -> [] String -> IO ((,) ([] Event) String)
+traceLoop :: Input -> [] Event -> [] String -> IO ((,) ([] Event) String)
 traceLoop input accumulated lines = case lines of
   (:) line [] -> if O.starts "U " line then ioReturn ((,) (S.reverse accumulated) (decodeInput input (Bytes.fromHex (O.drop 2 line)))) else failCase ("malformed trace: " ++ line)
   (:) line rest -> if eqString line "R" then traceLoop input ((:) ReadLine accumulated) rest else
@@ -363,7 +364,7 @@ traceLoop input accumulated lines = case lines of
   [] -> failCase "empty native event trace"
 bytesEvent bytes = case Bytes.decode bytes of { Right text -> Write text; Left error -> WriteBytes bytes }
 transportNames term = let identities = IS.toList (IS.fromList (collectNames term)) in rewriteNames (M.fromList S.compareInt (S.zip identities (S.range 0 (S.length identities - 1)))) term
-collectNames : XTerm -> [] Int
+collectNames :: XTerm -> [] Int
 collectNames term = case term of
   XVarTerm n -> (:) (S.nameId n) []
   XProjection rows selected -> (:) (S.nameId selected) (S.map (\((,,) name _ _) -> S.nameId name) rows)
@@ -382,7 +383,7 @@ printableHint hint = stringLength hint > 0 && H.isAlpha (stringCodeAt hint 0) &&
 transportPattern table pattern = case pattern of
   XDefaultPattern n -> XDefaultPattern (S.mapOptional (transportName table) n)
   XConstructorPattern c ns -> XConstructorPattern c (S.map (S.mapOptional (transportName table)) ns)
-rewriteNames : Map Int Int -> XTerm -> XTerm
+rewriteNames :: Map Int Int -> XTerm -> XTerm
 rewriteNames table term = case term of
   XVarTerm n -> XVarTerm (transportName table n)
   XProjection rows selected -> X.mapProjection (transportName table) (\variable -> variable) rows selected

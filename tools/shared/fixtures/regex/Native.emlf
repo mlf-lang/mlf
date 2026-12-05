@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 -- Native controls use only the public regex API. Literal expected offsets,
 -- counts and replacements are independent of either matching implementation.
 module Main where
@@ -5,41 +6,41 @@ import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Regex as R
 
-regex : String -> R.Regex
+regex :: String -> R.Regex
 regex pattern = case R.compile pattern of
   Left message -> panic message
   Right value -> value
 
-assert : Bool -> String -> IO ()
+assert :: Bool -> String -> IO ()
 assert condition label =
   if condition then return () else panic ("native regex control: " ++ label)
 
-repeatText : Int -> String -> String
+repeatText :: Int -> String -> String
 repeatText count text = S.concatStrings (S.replicate count text)
 
-match : String -> String -> Int -> Int -> Int -> IO ()
+match :: String -> String -> Int -> Int -> Int -> IO ()
 match pattern subject offset start end =
   assert (case R.find (regex pattern) subject offset of
-    Nothing -> false
+    Nothing -> False
     Just ((,) actualStart actualEnd) -> actualStart == start && actualEnd == end)
     ("find " ++ pattern)
 
-absent : String -> String -> Int -> IO ()
+absent :: String -> String -> Int -> IO ()
 absent pattern subject offset =
   assert (case R.find (regex pattern) subject offset of
-    Nothing -> true
-    Just result -> false) ("absent " ++ pattern)
+    Nothing -> True
+    Just result -> False) ("absent " ++ pattern)
 
-count : String -> String -> Int -> IO ()
+count :: String -> String -> Int -> IO ()
 count pattern subject expected =
   assert (R.countMatches (regex pattern) subject == expected) ("count " ++ pattern)
 
-replace : String -> String -> String -> String -> IO ()
+replace :: String -> String -> String -> String -> IO ()
 replace pattern replacement subject expected =
   assert (eqString (R.replaceAll (regex pattern) replacement subject) expected)
     ("replace " ++ pattern)
 
-main : IO ()
+main :: IO ()
 main = do
   let run = repeatText 200 "a"
   let word = "baaaaaaa"

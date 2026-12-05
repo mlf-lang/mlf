@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Figure12Suite where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import Bootstrap.Compiler
 import Tests.Figure12
@@ -18,14 +18,14 @@ import qualified Test.Assert as A
 import qualified Test.Case as C
 import qualified Test.Runner as Runner
 
-checkOutput : Compilation -> A.Test ()
+checkOutput :: Compilation -> A.Test ()
 checkOutput result = do
  parsed <- A.right (\error -> error) (Parser.parseTerm "<Figure12 xMLF>" (prettyTerm (compiledTerm result)))
  ty <- A.right (\error -> error) (Check.checkClosed parsed)
  A.equal T.alphaEq prettyType "Figure12 target roundtrip changed type" (inferredType result) ty
  A.assert (X.equalErased (X.erase parsed) (X.erase (compiledTerm result))) "Figure12 target roundtrip changed erasure"
 
-testCase : Case -> String -> A.Test String
+testCase :: Case -> String -> A.Test String
 testCase c source = do
  compilation <- A.liftIO (compile ("<Figure12 " ++ caseId c ++ ">") source)
  case compilation of
@@ -42,17 +42,17 @@ testCase c source = do
    checkOutput result
    return "accepted; checked xMLF roundtrip"
 
-typed : String -> XType -> A.Test String
+typed :: String -> XType -> A.Test String
 typed source expected = do
  result <- A.andThen (A.liftIO (compile "<Figure 12 type assertion>" source)) (A.right prettyError)
  checkOutput result
  A.equal T.alphaEq prettyType "Figure12 principal type" expected (inferredType result)
  return (prettyType (inferredType result))
 
-identity : XType
+identity :: XType
 identity = (XForall (XTyVar 0) XBot (XArrow (XVar (XTyVar 0)) (XVar (XTyVar 0))))
 
-typeChecks : ([] ( ((,) (String) (A.Test String)) ))
+typeChecks :: ([] ( ((,) (String) (A.Test String)) ))
 -- A2 owns the choose-id principal bound and target roundtrip checks; Core's
 -- former byte-identical source and expected type no longer compile separately.
 typeChecks = ((:) ((,) "A1 principal type" (typed "\\x y -> y" (XForall (XTyVar 1) XBot (XForall (XTyVar 2) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 2))))))) ((:) ((,) "A2 principal type" (typed "let choose = ((\\x y -> x) : forall a. a -> a -> a) in let id = \\x -> x in choose id" (XForall (XTyVar 1) identity (XArrow (XVar (XTyVar 1)) (XVar (XTyVar 1)))))) ((:) ((,) "A4 inferred result bound" (typed "\\(x : forall a. a -> a) -> x x" (XForall (XTyVar 1) identity (XArrow identity (XVar (XTyVar 1)))))) ((:) ((,) "A4 admits paper signature" (typed "(\\(x : forall a. a -> a) -> x x) : (forall a. a -> a) -> (forall a. a -> a)" (XArrow identity identity))) []))))
@@ -82,7 +82,7 @@ repairLabels = O.words "A11 C1a C1c"
 repair label =
  let c = S.fromMaybe (panic "missing negative Figure12 case") (S.find (\c -> eqString label (caseId c)) cases) in
  let expression = if eqString label "A11" then "k (\\(f : forall a. a -> a) -> pair (f 1) (f True)) xs" else if eqString label "C1a" then "\\(f : forall a. a -> a) -> pair (f 1) (f True)" else "g (\\(f : forall a. a -> a) -> pair (f 1) (f True))" in
- let repaired = Case (caseId c) expression (paperAcceptance c) true (localSignatures c) in
+ let repaired = Case (caseId c) expression (paperAcceptance c) True (localSignatures c) in
  tagged ("repair/" ++ label) (label ++ " explicit annotation control") "repair"
   (A.andThen (A.right (\error -> error) (program repaired)) (testCase repaired))
 
@@ -95,7 +95,7 @@ assumption index ((,) name signature) =
     (A.right prettyError)
   checkOutput result)
 
-registry : IO ((,,) ([] C.Case) ([] ((,) String String)) Int)
+registry :: IO ((,,) ([] C.Case) ([] ((,) String String)) Int)
 registry = do
  let names = S.map caseId cases
  let rows = S.nubBy eqString (S.map (\name -> H.stringTakeWhile (\c -> S.not (c == 46)) name) names)
@@ -123,13 +123,13 @@ registry = do
 -- IO actions are repeatable, unlike the old pure compilation thunk. Cache the
 -- actual checked outcome by canonical fixture identity within this one run.
 -- Both pass and failure are retained; every selected label is still reported.
-canonicalIdentity : [] ((,) String String) -> String -> String
+canonicalIdentity :: [] ((,) String String) -> String -> String
 canonicalIdentity aliases identity =
  case S.find (\((,) label _) -> eqString identity ("figure12/" ++ paperId label)) aliases of
   Nothing -> identity
   Just ((,) _ original) -> "figure12/" ++ paperId original
 
-executeShared : [] ((,) String String) -> Map String (Either A.Failure ()) ->
+executeShared :: [] ((,) String String) -> Map String (Either A.Failure ()) ->
  (Runner.Result -> IO ()) -> [] C.Case -> IO ([] Runner.Result)
 executeShared aliases completed observeResult selected = case selected of
  [] -> return []
@@ -143,47 +143,51 @@ executeShared aliases completed observeResult selected = case selected of
   remaining <- executeShared aliases (Map.insert compareString key outcome completed) observeResult rest
   return ((:) result remaining)
 
-run : [] String -> IO ()
+run :: [] String -> IO ()
 run args = do
  (,,) entries aliases rows <- registry
  case Runner.plan args entries of
   Left _ -> do { code <- Runner.run args entries; exitWith code }
   Right ((,) options selected) -> do
    let full = S.length entries == S.length selected && S.null (Runner.selectors options)
-   if Runner.listing options then do
-    code <- Runner.run args entries
-    if code == 0 then return () else exitWith code
-   else do
-    Coverage.begin "figure12" full
-    code <- Runner.runOptionsObservedWith (executeShared aliases Map.empty)
-      (observe aliases (S.map C.id selected)) options entries selected
-    if code == 0 then do
-     if full then do
-      Coverage.metric "figure12" "paper-rows" rows
-      Coverage.metric "figure12" "paper-expressions" (S.length cases)
-      if Runner.json options then return () else do
-       putStrLn "43/43 expressions match regression expectations; 0 failures"
-       putStrLn "41 distinct Figure12 executions; 2 repeated paper labels share checked results"
-       putStrLn "36 supplementary checks; 0 failures"
-     else return ()
-     Coverage.finish "figure12"
-    else do { Coverage.flush; exitWith code }
+   if Runner.listing options
+     then do
+       code <- Runner.run args entries
+       if code == 0 then return () else exitWith code
+     else do
+       Coverage.begin "figure12" full
+       code <- Runner.runOptionsObservedWith (executeShared aliases Map.empty)
+         (observe aliases (S.map C.id selected)) options entries selected
+       if code == 0
+         then do
+           if full
+             then do
+               Coverage.metric "figure12" "paper-rows" rows
+               Coverage.metric "figure12" "paper-expressions" (S.length cases)
+               if Runner.json options then return () else do
+                 putStrLn "43/43 expressions match regression expectations; 0 failures"
+                 putStrLn "41 distinct Figure12 executions; 2 repeated paper labels share checked results"
+                 putStrLn "36 supplementary checks; 0 failures"
+             else return ()
+           Coverage.finish "figure12"
+         else do { Coverage.flush; exitWith code }
 
 -- A selection adapter may put an alias before its owner. Its shared action has
 -- already checked the canonical fixture, so record that completion once before
 -- recording any alias; public result ordering still follows the selection.
-observe : [] ((,) String String) -> [] String -> Runner.Result -> IO ()
+observe :: [] ((,) String String) -> [] String -> Runner.Result -> IO ()
 observe aliases selected result = case result of
  Runner.Result entry (Right ()) -> do
   let identity = C.id entry
   let key = canonicalIdentity aliases identity
   let original = S.fromMaybe (C.name entry) (S.lookup eqString (C.name entry) aliases)
-  if S.elem eqString key selected then do
-   let first = S.find (\candidate -> eqString (canonicalIdentity aliases candidate) key) selected
-   if H.eq first (Just identity) then Coverage.passed "figure12" original else return ()
-   if eqString identity key then return () else Coverage.alias "figure12" (C.name entry) original
-  else Coverage.passed "figure12" (C.name entry)
+  if S.elem eqString key selected
+    then do
+      let first = S.find (\candidate -> eqString (canonicalIdentity aliases candidate) key) selected
+      if H.eq first (Just identity) then Coverage.passed "figure12" original else return ()
+      if eqString identity key then return () else Coverage.alias "figure12" (C.name entry) original
+    else Coverage.passed "figure12" (C.name entry)
  _ -> return ()
 
-main : IO ()
+main :: IO ()
 main = do { args <- O.allArguments; run args }

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Package.OS as O
@@ -5,7 +6,7 @@ import qualified Test.Runner as Runner
 import qualified Tests.CoreRegistry as Registry
 import Tests.Typeclasses (typeclassCases)
 
-main : IO ()
-main = case Registry.registerFamily "core-language" false ((,) "core/typeclasses" (Registry.recoverable typeclassCases)) of
+main :: IO ()
+main = case Registry.registerFamily "core-language" False ((,) "core/typeclasses" (Registry.recoverable typeclassCases)) of
  Left error -> O.fatal error
  Right entries -> Runner.main entries

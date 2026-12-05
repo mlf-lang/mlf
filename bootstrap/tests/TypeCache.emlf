@@ -1,4 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.IntMap as IM
@@ -9,7 +11,7 @@ import qualified Bootstrap.X.Pretty as Pretty
 
 -- A direct recursive translation is the independent oracle for the cache.
 -- It deliberately recomputes ordered bounds and never calls cached helpers.
-originalType : Graph -> Int -> XType
+originalType :: Graph -> Int -> XType
 originalType graph identity =
   let n = G.resolve graph identity in
   let body = case G.tag (G.nodeAt graph n) of
@@ -23,12 +25,12 @@ originalType graph identity =
         GGen child -> panic "oracle cannot translate a generalization node"
   in L.foldr (\bound rest -> case bound of (,) name ty -> XForall name ty rest) body (originalBounds graph n)
 
-originalChild : Graph -> Int -> XType
+originalChild :: Graph -> Int -> XType
 originalChild graph n = case G.flag (G.nodeAt graph n) of
   Flexible -> XVar (XTyVar (G.resolve graph n))
   Rigid -> originalType graph n
 
-originalBounds : Graph -> Int -> [] ((,) XTyVar XType)
+originalBounds :: Graph -> Int -> [] ((,) XTyVar XType)
 originalBounds graph parent =
   let root = case G.tag (G.nodeAt graph parent) of { GGen n -> n; _ -> parent } in
   L.map (\n -> (,) (XTyVar n) (originalType graph n))
@@ -38,7 +40,7 @@ originalBounds graph parent =
 originalReference graph n =
   let v = G.nodeAt graph n in
   if E.isFlexible (G.flag v) && (case G.binder v of
-    Nothing -> false
+    Nothing -> False
     Just p -> G.isGen (G.tag (G.nodeAt graph p)))
   then XVar (XTyVar (G.resolve graph n)) else originalType graph n
 

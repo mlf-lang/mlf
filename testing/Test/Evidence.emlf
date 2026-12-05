@@ -1,7 +1,5 @@
+-- mlf:syntax mlf-haskell-v1
 module Test.Evidence where
--- Guest syntax explicitly selects the shared standard Monad used by Bootstrap.Std.
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
 import Bootstrap.Types hiding (Binding)
 import qualified Bootstrap.Std as S
 import qualified Test.Descriptor as D
@@ -44,12 +42,12 @@ sameBinding expected actual = do
 validateRaw (RawEvidence path recorded actual) =
  R.ensure (stringLength path > 0 && stringLength recorded > 0 && eqString recorded actual) "missing or corrupt raw evidence"
 rawPath (RawEvidence path _ _) = path
-exactInventory : [] String -> [] String -> Either String ()
+exactInventory :: [] String -> [] String -> Either String ()
 exactInventory = R.exactInventory
 
 -- Starts and terminals are paired per ID. Independent cases may interleave,
 -- but no terminal can precede its start or repeat an already terminal ID.
-collect : [] String -> [] Event -> [] String -> [] String -> [] ((,) String E.Observation) -> Either String ([] ((,) String E.Observation))
+collect :: [] String -> [] Event -> [] String -> [] String -> [] ((,) String E.Observation) -> Either String ([] ((,) String E.Observation))
 collect selected events started active terminal = case events of
  [] -> Right (S.reverse terminal)
  (:) event rest -> case event of
@@ -60,7 +58,7 @@ collect selected events started active terminal = case events of
   Finished identity observation -> do
    R.ensure (S.elem eqString identity active) "unknown, duplicate or out-of-order terminal event"
    collect selected rest started (S.filter (\value -> S.not (eqString value identity)) active) ((:) ((,) identity observation) terminal)
-lookupDescriptor : String -> [] D.Descriptor -> Either String D.Descriptor
+lookupDescriptor :: String -> [] D.Descriptor -> Either String D.Descriptor
 lookupDescriptor identity entries = case entries of
  [] -> Left "terminal has no registered descriptor"
  (:) entry rest -> if eqString identity (D.id entry) then Right entry else lookupDescriptor identity rest
@@ -69,14 +67,14 @@ judge entries ((,) identity observation) = do
  Right ((,) identity (E.match (D.expectation entry) observation))
 accepted entries ((,) identity outcome) = do
  entry <- lookupDescriptor identity entries
- Right (if O.successful outcome then true else if D.required entry then false else case outcome of
+ Right (if O.successful outcome then True else if D.required entry then False else case outcome of
   O.Unsupported reason -> stringLength reason > 0
   O.Skipped reason -> stringLength reason > 0
-  _ -> false)
-cleanupFinished cleanup = case cleanup of { CleanupPending -> false; _ -> true }
-cleanupPassed cleanup = case cleanup of { CleanupSucceeded -> true; _ -> false }
+  _ -> False)
+cleanupFinished cleanup = case cleanup of { CleanupPending -> False; _ -> True }
+cleanupPassed cleanup = case cleanup of { CleanupSucceeded -> True; _ -> False }
 
-assess : PlanContract -> Receipt -> Either String Assessment
+assess :: PlanContract -> Receipt -> Either String Assessment
 assess (PlanContract expected universe selected intent) (Receipt version actual events raw cleanup sealed) = do
  R.ensure (version == 2) "unsupported evidence envelope version"
  sameBinding expected actual
@@ -88,15 +86,15 @@ assess (PlanContract expected universe selected intent) (Receipt version actual 
   _ -> Right ()
  terminal <- collect selected events [] [] []
  let observed = S.map S.fst terminal
- let exact = case R.exactInventory selected observed of { Right () -> true; Left _ -> false }
- R.ensure (if sealed then exact && cleanupFinished cleanup else true) "sealed receipt is missing terminals or cleanup"
+ let exact = case R.exactInventory selected observed of { Right () -> True; Left _ -> False }
+ R.ensure (if sealed then exact && cleanupFinished cleanup else True) "sealed receipt is missing terminals or cleanup"
  judged <- S.mapM (judge entries) terminal
  acceptedRows <- S.mapM (accepted entries) judged
  let finished = sealed && exact && cleanupFinished cleanup
  let success = finished && cleanupPassed cleanup && S.all (\value -> value) acceptedRows
- let wholeSelection = case R.exactInventory (S.map D.id universe) selected of { Right () -> true; Left _ -> false }
+ let wholeSelection = case R.exactInventory (S.map D.id universe) selected of { Right () -> True; Left _ -> False }
  let logical = S.all (\entry -> S.not (S.elem eqString "logical-scope:partial" (D.tags entry))) entries
- let intended = case intent of { FullQualification -> true; SelectedCoverage -> false }
+ let intended = case intent of { FullQualification -> True; SelectedCoverage -> False }
  let entire = wholeSelection && logical && intended
  let canQualify = S.all (\entry -> S.not (S.elem eqString "qualification:ineligible" (D.tags entry))) entries
  let eligible = finished && success && entire && canQualify && S.all (\pair -> O.successful (S.snd pair)) judged

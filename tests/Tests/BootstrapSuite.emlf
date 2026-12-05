@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.BootstrapSuite where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
@@ -8,14 +8,14 @@ import qualified Package.Json as J
 import qualified Package.OS as O
 import qualified Package.Verification as V
 import qualified Test.Assert as A
-rejected : forall a. Either String a -> A.Test ()
+rejected :: forall a. Either String a -> A.Test ()
 rejected result = A.assert (S.isLeft result) "damaged bootstrap evidence accepted"
 collector = J.Object ((:) ((,) "cflags" (J.stringArray ((:) "-I/path with spaces/include" []))) ((:) ((,) "libs" (J.stringArray ((:) "/path with spaces/libgc.a" []))) []))
 candidate = "/selected compiler/emlf-stage3"
 selected = "Module CLI compiler: " ++ candidate ++ "\n"
 matrix = "Backend matrix: 468 rows x 2 backends; no missing executions\n423 shared IO/prelude/backend fixtures; 0 failures\n"
 
-matrixChecks : A.Test ()
+matrixChecks :: A.Test ()
 matrixChecks = do
  value <- A.right (\message -> message) (V.matrixSummary (selected ++ matrix) candidate)
  A.assert (eqString (J.getText "cli_compiler" "" value) candidate) "matrix compiler identity changed"
@@ -44,30 +44,30 @@ matrixChecks = do
  A.liftIO (Coverage.passed "harness" "test_compact_plan_builds_drivers_once_and_runs_native_matrix")
  A.liftIO (putStrLn "PASS test_compact_plan_builds_drivers_once_and_runs_native_matrix")
 
-parityChecks : A.Test ()
+parityChecks :: A.Test ()
 parityChecks = do
  let nativePort = "Backend matrix: 25 rows x 1 backends; no missing executions\n"
  A.right (\message -> message) (V.validateMatrixAudit 25 ((:) "llvm" []) nativePort)
  A.right (\message -> message) (V.validateMatrixAudit 468 (O.words "interpreter llvm") matrix)
  S.mapM_ (\log -> rejected (V.validateMatrixAudit 25 ((:) "llvm" []) log)) ((:) "" ((:) (nativePort ++ nativePort) ((:) (O.replace "25 rows" "24 rows" nativePort) ((:) (O.replace "1 backends" "2 backends" nativePort) []))))
  rejected (V.validateMatrixAudit 25 (O.words "interpreter llvm") nativePort)
- let pureCase = J.Object ((:) ((,) "category" (J.str "hm-generated")) ((:) ((,) "id" (J.str "first")) ((:) ((,) "label" (J.str "first label")) ((:) ((,) "source_path" (J.str "first.emlf")) ((:) ((,) "include_dirs" (J.Array [])) ((:) ((,) "no_prelude" (J.Boolean false)) ((:) ((,) "expected_accept" (J.Boolean true)) ((:) ((,) "expected_type" (J.str "Int")) []))))))))
+ let pureCase = J.Object ((:) ((,) "category" (J.str "hm-generated")) ((:) ((,) "id" (J.str "first")) ((:) ((,) "label" (J.str "first label")) ((:) ((,) "source_path" (J.str "first.emlf")) ((:) ((,) "include_dirs" (J.Array [])) ((:) ((,) "no_prelude" (J.Boolean False)) ((:) ((,) "expected_accept" (J.Boolean True)) ((:) ((,) "expected_type" (J.str "Int")) []))))))))
  let key = V.parityExecutionKey pureCase "42\n"
  let renamed = J.set "id" (J.str "second") (J.set "label" (J.str "second label") (J.set "source_path" (J.str "second.emlf") pureCase))
  A.assert (V.canShareParity pureCase && eqString key (V.parityExecutionKey renamed "42\n") && S.not (eqString key (V.parityExecutionKey pureCase "true\n"))) "parity sharing lost source or descriptive-identity boundaries"
- S.mapM_ (\changed -> A.assert (S.not (eqString key (V.parityExecutionKey changed "42\n"))) "parity sharing omitted input configuration or oracle") ((:) (J.set "expected_type" (J.str "Bool") pureCase) ((:) (J.set "no_prelude" (J.Boolean true) pureCase) ((:) (J.set "include_dirs" (J.stringArray ((:) "other" [])) pureCase) ((:) (J.set "expected_accept" (J.Boolean false) pureCase) ((:) (J.set "expected_phase" (J.str "Inference") pureCase) ((:) (J.set "expected_error_contains" (J.str "reason") pureCase) ((:) (J.set "future_option" (J.str "different") pureCase) [])))))))
+ S.mapM_ (\changed -> A.assert (S.not (eqString key (V.parityExecutionKey changed "42\n"))) "parity sharing omitted input configuration or oracle") ((:) (J.set "expected_type" (J.str "Bool") pureCase) ((:) (J.set "no_prelude" (J.Boolean True) pureCase) ((:) (J.set "include_dirs" (J.stringArray ((:) "other" [])) pureCase) ((:) (J.set "expected_accept" (J.Boolean False) pureCase) ((:) (J.set "expected_phase" (J.str "Inference") pureCase) ((:) (J.set "expected_error_contains" (J.str "reason") pureCase) ((:) (J.set "future_option" (J.str "different") pureCase) [])))))))
  S.mapM_ (\changed -> A.assert (S.not (V.canShareParity changed)) "effectful or module parity case was shared") ((:) (J.set "expected_stdout" (J.str "") pureCase) ((:) (J.set "include_dirs" (J.stringArray ((:) "libraries" [])) pureCase) ((:) (J.set "category" (J.str "modules") pureCase) [])))
  A.liftIO (Coverage.passed "harness" "test_parity_sharing_requires_identical_source_configuration_and_oracle")
  A.liftIO (putStrLn "PASS test_parity_sharing_requires_identical_source_configuration_and_oracle")
  let counts = (:) ((,) "figure12" 43) ((:) ((,) "hm-exhaustive" 1712) ((:) ((,) "hm-generated" 5000) ((:) ((,) "annotations" 126) ((:) ((,) "readability" 18) ((:) ((,) "state" 97) ((:) ((,) "modules" 60) ((:) ((,) "examples" 18) ((:) ((,) "benchmarks" 9) []))))))))
  let rows = S.concatMap (\((,) group count) -> S.map (\i ->
-  let row = J.Object ((:) ((,) "schema_version" (J.num 1)) ((:) ((,) "id" (J.str (group ++ "-" ++ showInt i))) ((:) ((,) "category" (J.str group)) ((:) ((,) "expected_accept" (J.Boolean true)) ((:) ((,) "no_prelude" (J.Boolean false)) []))))) in
-  if eqString group "modules" then if i >= 21 then J.set "expected_accept" (J.Boolean false) (J.set "expected_phase" (J.str "ModuleResolution") (J.set "expected_error_contains" (J.str "not in scope") row)) else if i == 0 then J.set "no_prelude" (J.Boolean true) row else row
-  else if eqString group "figure12" && i == 0 then J.set "id" (J.str "figure12-A8") (J.set "expected_accept" (J.Boolean false) (J.set "expected_phase" (J.str "Inference") row)) else row) (S.range 0 (count - 1))) counts
+  let row = J.Object ((:) ((,) "schema_version" (J.num 1)) ((:) ((,) "id" (J.str (group ++ "-" ++ showInt i))) ((:) ((,) "category" (J.str group)) ((:) ((,) "expected_accept" (J.Boolean True)) ((:) ((,) "no_prelude" (J.Boolean False)) []))))) in
+  if eqString group "modules" then if i >= 21 then J.set "expected_accept" (J.Boolean False) (J.set "expected_phase" (J.str "ModuleResolution") (J.set "expected_error_contains" (J.str "not in scope") row)) else if i == 0 then J.set "no_prelude" (J.Boolean True) row else row
+  else if eqString group "figure12" && i == 0 then J.set "id" (J.str "figure12-A8") (J.set "expected_accept" (J.Boolean False) (J.set "expected_phase" (J.str "Inference") row)) else row) (S.range 0 (count - 1))) counts
  A.right (\message -> message) (V.validateManifest rows)
  rejected (V.validateManifest (S.filter (\row -> S.not (eqString (V.text "category" row) "modules")) rows))
- rejected (V.validateManifest (S.map (\row -> if eqString (V.text "id" row) "modules-21" then J.set "expected_accept" (J.Boolean true) row else row) rows))
- rejected (V.validateManifest (S.map (\row -> if eqString (V.text "id" row) "modules-0" then J.set "no_prelude" (J.Boolean false) row else row) rows))
+ rejected (V.validateManifest (S.map (\row -> if eqString (V.text "id" row) "modules-21" then J.set "expected_accept" (J.Boolean True) row else row) rows))
+ rejected (V.validateManifest (S.map (\row -> if eqString (V.text "id" row) "modules-0" then J.set "no_prelude" (J.Boolean False) row else row) rows))
  S.mapM_ (\missing -> rejected (V.validateManifest (S.map (\row -> if eqString (V.text "id" row) "modules-21" then J.set "expected_error_contains" missing row else row) rows))) ((:) J.Null ((:) (J.str "") ((:) (J.str " \n\t") [])))
  A.liftIO (Coverage.passed "harness" "test_module_corpus_cannot_drop_rejections_or_prelude_modes")
  A.liftIO (putStrLn "PASS test_module_corpus_cannot_drop_rejections_or_prelude_modes")

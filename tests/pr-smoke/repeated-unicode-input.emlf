@@ -1,6 +1,9 @@
-let input = getLine in do {
- first <- input;
- second <- input;
- putStrLn first;
- putStrLn second
-}
+-- mlf:syntax mlf-haskell-v1
+import MLF.Primitive
+
+let input = getLine
+ in do
+  first <- input
+  second <- input
+  putStrLn first
+  putStrLn second

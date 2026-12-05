@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.ReleaseSuite where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
@@ -9,17 +9,17 @@ import qualified Package.OS as O
 import qualified Package.Verification as V
 import qualified Tests.Basic as H
 import qualified Test.Assert as A
-replaceHead : (J.Json -> J.Json) -> J.Json -> J.Json
+replaceHead :: (J.Json -> J.Json) -> J.Json -> J.Json
 replaceHead f array = J.Array (case J.values array of { [] -> []; (:) x xs -> (:) (f x) xs })
-set : String -> J.Json -> J.Json -> J.Json
+set :: String -> J.Json -> J.Json -> J.Json
 set key value = J.set key value
-path : String -> (J.Json -> J.Json) -> J.Json -> J.Json
+path :: String -> (J.Json -> J.Json) -> J.Json -> J.Json
 path keys f = V.update (O.words keys) f
-validate : J.Json -> J.Json -> Either String ()
+validate :: J.Json -> J.Json -> Either String ()
 validate evidence manifest = V.validateEvidence (J.get "bootstrap" evidence) (J.get "backends" evidence) (J.get "benchmarks" evidence) "compiler-hash" manifest
-reject : J.Json -> J.Json -> A.Test ()
+reject :: J.Json -> J.Json -> A.Test ()
 reject evidence manifest = A.assert (S.isLeft (validate evidence manifest)) "damaged release evidence accepted"
-fixture : String -> J.Json -> J.Json -> IO J.Json
+fixture :: String -> J.Json -> J.Json -> IO J.Json
 fixture directory evidence manifest = do
  let package = directory ++ "/package"
  O.mkdir (package ++ "/evidence")
@@ -40,10 +40,10 @@ fixture directory evidence manifest = do
  J.write (package ++ "/evidence/bootstrap.json") (J.set "runtime_sources" (J.Object ((:) ((,) "runtime/mlf_runtime.c" (J.str runtimeHash)) [])) bootstrap)
  files <- V.packageFiles package
  let steps = J.Array (S.map (\name -> J.Object ((:) ((,) "name" (J.str name)) ((:) ((,) "exit_code" (J.num 0)) ((:) ((,) "log_sha256" (J.str logHash)) [])))) (O.words "mlf-tests bootstrap backends benchmarks"))
- let report = J.Object ((:) ((,) "schema_version" (J.num 1)) ((:) ((,) "complete" (J.Boolean true)) ((:) ((,) "compiler_sha256" (J.str hash)) ((:) ((,) "host" host) ((:) ((,) "smoke" (J.Object ((:) ((,) "backends" (J.stringArray (O.words "interpreter llvm"))) ((:) ((,) "outside_checkout" (J.Boolean true)) [])))) ((:) ((,) "steps" steps) ((:) ((,) "package_files" files) [])))))))
+ let report = J.Object ((:) ((,) "schema_version" (J.num 1)) ((:) ((,) "complete" (J.Boolean True)) ((:) ((,) "compiler_sha256" (J.str hash)) ((:) ((,) "host" host) ((:) ((,) "smoke" (J.Object ((:) ((,) "backends" (J.stringArray (O.words "interpreter llvm"))) ((:) ((,) "outside_checkout" (J.Boolean True)) [])))) ((:) ((,) "steps" steps) ((:) ((,) "package_files" files) [])))))))
  J.write (directory ++ "/verification.json") report
  return report
-evidenceChecks : J.Json -> J.Json -> A.Test ()
+evidenceChecks :: J.Json -> J.Json -> A.Test ()
 evidenceChecks evidence manifest = do
  A.right (\message -> message) (validate evidence manifest)
  A.liftIO (Coverage.passed "harness" "test_complete_stage3_evidence_passes")
@@ -52,9 +52,9 @@ evidenceChecks evidence manifest = do
  A.liftIO (Coverage.passed "harness" "test_stage2_parity_cannot_certify_stage3")
  A.liftIO (putStrLn "PASS test_stage2_parity_cannot_certify_stage3")
  S.mapM_ (\mutation -> reject (mutation evidence) manifest)
-  ((:) (path "bootstrap fixed_point" (\_ -> J.Boolean false))
+  ((:) (path "bootstrap fixed_point" (\_ -> J.Boolean False))
   ((:) (path "bootstrap stages" (\xs -> J.Array (S.init (J.values xs))))
-  ((:) (path "bootstrap stages" (replaceHead (set "reused_seed_compilation" (J.Boolean true))))
+  ((:) (path "bootstrap stages" (replaceHead (set "reused_seed_compilation" (J.Boolean True))))
   ((:) (path "bootstrap stages" (\xs -> J.Array (S.map (\row -> if V.int "stage" row == 2 then set "llvm_sha256" (J.str "different") row else row) (J.values xs))))
   ((:) (path "bootstrap candidate stage" (\_ -> J.num 2)) [])))))
  A.liftIO (Coverage.passed "harness" "test_fixed_point_and_fresh_stages_are_required")
@@ -80,7 +80,7 @@ evidenceChecks evidence manifest = do
   ((:) (entry "languages mlf correctness" (replaceHead (\_ -> J.empty)))
   ((:) (path "benchmarks configuration size_override" (\_ -> J.num 1))
   ((:) (entry "input" (\_ -> J.num 1))
-  ((:) (path "benchmarks configuration runtime_only" (\_ -> J.Boolean true))
+  ((:) (path "benchmarks configuration runtime_only" (\_ -> J.Boolean True))
   ((:) (path "benchmarks toolchain emlf sha256" (\_ -> J.str "seed")) [])))))))))))
  reject (first (\xs -> J.Array (S.filter (\row -> S.not (eqString (V.text "benchmark" row) "regex-redux")) (J.values xs))) evidence) manifest
  reject (path "benchmarks performance_checks" (\xs -> J.Array (S.filter (\row -> S.not (eqString (V.text "benchmark" row) "regex-redux")) (J.values xs))) evidence) manifest
@@ -94,22 +94,22 @@ evidenceChecks evidence manifest = do
  A.liftIO (Coverage.passed "harness" "test_medians_are_recomputed_and_bad_samples_fail")
  A.liftIO (putStrLn "PASS test_medians_are_recomputed_and_bad_samples_fail")
 
-stepChecks : IO ()
+stepChecks :: IO ()
 stepChecks = do
  H.withScratch (\directory -> do
-  let report = J.Object ((:) ((,) "complete" (J.Boolean false)) ((:) ((,) "steps" (J.Array [])) []))
+  let report = J.Object ((:) ((,) "complete" (J.Boolean False)) ((:) ((,) "steps" (J.Array [])) []))
   failed <- V.step directory report "failure" (S.append (O.words "/bin/sh -c") ((:) "exit 9" []))
   H.assert (S.isLeft failed) "failed release step succeeded"
   saved <- J.read (directory ++ "/verification.json")
   log <- fileExists (directory ++ "/failure.log")
-  H.assert (S.not (J.getBool "complete" true saved) && V.int "exit_code" (S.head (V.array "steps" saved)) == 9 && log) "failed step lost its evidence")
+  H.assert (S.not (J.getBool "complete" True saved) && V.int "exit_code" (S.head (V.array "steps" saved)) == 9 && log) "failed step lost its evidence")
  Coverage.passed "harness" "test_failed_step_preserves_failure_and_never_completes_release"
  putStrLn "PASS test_failed_step_preserves_failure_and_never_completes_release"
  H.withScratch (\directory -> do
   let names = O.words "MLF_BOOTSTRAP_COMPILER MLF_LLVM_TEST_ABI MLF_TEST_FAIL_WRITE GC_INITIAL_HEAP_SIZE MLF_TEST_UNKNOWN_OVERRIDE"
   prior <- S.mapM (\name -> do { value <- getEnv name; setEnv name "wrong"; return ((,) name value) }) names
   exe <- getExecutablePath
-  passed <- V.step directory (J.Object ((:) ((,) "complete" (J.Boolean false)) ((:) ((,) "steps" (J.Array [])) []))) "environment" ((:) exe ((:) "--check-clean-environment" names))
+  passed <- V.step directory (J.Object ((:) ((,) "complete" (J.Boolean False)) ((:) ((,) "steps" (J.Array [])) []))) "environment" ((:) exe ((:) "--check-clean-environment" names))
   H.assert (S.isRight passed) "release gate inherited compiler or collector override"
   S.mapM_ (\((,) name value) -> if eqString value "" then unsetEnv name else setEnv name value) prior)
  Coverage.passed "harness" "test_gate_does_not_inherit_compiler_or_collector_overrides"
@@ -117,7 +117,7 @@ stepChecks = do
 
 -- Exercise each installed command from an unrelated working directory. The
 -- literal argument also catches wrappers that lose quoting after relocation.
-installedCommands : String -> String -> IO ()
+installedCommands :: String -> String -> IO ()
 installedCommands scratch bin = S.mapM_ (\name -> do
  let output = scratch ++ "/" ++ name ++ ".out"
  let errors = scratch ++ "/" ++ name ++ ".err"
@@ -127,13 +127,13 @@ installedCommands scratch bin = S.mapM_ (\name -> do
  err <- readFile errors
  H.assert (code == 0 && eqString text (name ++ "\n" ++ argument ++ "\n") && eqString err "") ("installed command failed: " ++ name)) (O.words "emlf emlf-compile")
 
-installationChecks : J.Json -> J.Json -> IO ()
+installationChecks :: J.Json -> J.Json -> IO ()
 installationChecks evidence manifest = do
  H.withScratch (\directory -> do
   report <- fixture directory evidence manifest
   checked <- V.verify directory
   H.right checked
-  J.write (directory ++ "/verification.json") (set "complete" (J.Boolean false) report)
+  J.write (directory ++ "/verification.json") (set "complete" (J.Boolean False) report)
   incomplete <- V.verify directory
   H.assert (S.isLeft incomplete) "incomplete release installable"
   J.write (directory ++ "/verification.json") report

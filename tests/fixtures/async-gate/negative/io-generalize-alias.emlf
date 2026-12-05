@@ -1,5 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Gate.CompletionInterface
 main = ioBind newCompletion (\cell ->
-  let alias : forall a. ModelCompletion a = cell in
+  let { alias :: forall a. ModelCompletion a; alias = cell } in
   ioBind (resolve alias 42) (\_ -> ioBind (observe alias) putStrLn))

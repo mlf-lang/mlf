@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -6,13 +7,13 @@ import qualified Async.Process as P
 
 -- Both hosts use the committed production Core module directly. The public
 -- and Internal facades keep scheduler constructors private; no overlay exists.
-self : I.Task Int
+self :: I.Task Int
 self = I.Task (\context complete -> case context of
   I.Context (I.Scope queue _ _ _ _ _ _ _) identity _ ->
     asyncNewCompletion queue (\cell -> I.waitPending context identity cell complete)
       (complete (I.Failed (P.AsyncError 999 "test allocation"))))
 
-mutual : I.Task Int
+mutual :: I.Task Int
 mutual = I.Task (\context complete -> case context of
   I.Context scope _ _ -> case scope of
     I.Scope queue _ _ _ _ _ _ _ ->
@@ -36,7 +37,7 @@ check task label = do
       putErr (P.errorMessage error ++ "\n")
       exitWith 1
     _ -> exitWith 1
-lateCleanup : I.Task ()
+lateCleanup :: I.Task ()
 lateCleanup = I.Task (\context complete -> case context of
   I.Context scope _ _ -> case scope of
     I.Scope queue _ _ _ _ _ _ _ -> do
@@ -47,7 +48,7 @@ lateCleanup = I.Task (\context complete -> case context of
       asyncEnqueue queue (complete (I.Failed (P.AsyncError 610 "primary")))
       ioReturn ())
 
-lateParentCleanup : I.Task ()
+lateParentCleanup :: I.Task ()
 lateParentCleanup = I.Task (\parent complete -> case parent of
   I.Context (I.Scope queue _ _ _ _ _ _ _) _ stop -> do
     I.start (I.withScope (I.Task (\context done -> case context of
@@ -76,7 +77,7 @@ nestedCleanup = do
     _ -> exitWith 1
   putStrLn "PASS nested-late-cleanup-after-primary-and-parent-stop"
 
-probeAncestor : IntArray -> I.Task ()
+probeAncestor :: IntArray -> I.Task ()
 probeAncestor observed = I.Task (\context complete -> case context of
   I.Context (I.Scope queue _ _ _ _ _ _ _) _ _ -> do
     asyncEnqueue queue (do
@@ -131,13 +132,13 @@ cleanupErrors = do
 main = do
  selection <- getEnv "MLF_ASYNC_CASE"
  let cases =
-  (:) ((,) "self-await-rejected" (check self "PASS self-await-rejected")) (
-  (:) ((,) "mutual-wait-cycle-rejected" (check mutual "PASS mutual-wait-cycle-rejected")) (
-  (:) ((,) "primary-and-cleanup-errors-retained" (cleanupErrors)) (
-  (:) ((,) "nested-late-cleanup-after-primary-and-parent-stop" (nestedCleanup)) (
-  (:) ((,) "synchronous-ancestor-stop-before-notification" (ancestorStop)) (
-  (:) ((,) "cancelled-root-signals-and-joins-sibling" (rootCancellation)) (
-  []))))))
- if eqString selection "" || S.any (\entry -> eqString (S.fst entry) selection) cases then
-  S.mapM_ (\((,) label action) -> if eqString selection "" || eqString selection label then action else ioReturn ()) cases
- else exitWith 2
+       (:) ((,) "self-await-rejected" (check self "PASS self-await-rejected")) (
+       (:) ((,) "mutual-wait-cycle-rejected" (check mutual "PASS mutual-wait-cycle-rejected")) (
+       (:) ((,) "primary-and-cleanup-errors-retained" (cleanupErrors)) (
+       (:) ((,) "nested-late-cleanup-after-primary-and-parent-stop" (nestedCleanup)) (
+       (:) ((,) "synchronous-ancestor-stop-before-notification" (ancestorStop)) (
+       (:) ((,) "cancelled-root-signals-and-joins-sibling" (rootCancellation)) (
+       []))))))
+ if eqString selection "" || S.any (\entry -> eqString (S.fst entry) selection) cases
+   then S.mapM_ (\((,) label action) -> if eqString selection "" || eqString selection label then action else ioReturn ()) cases
+   else exitWith 2

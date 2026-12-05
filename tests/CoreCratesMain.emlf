@@ -1,6 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module CoreCratesMain where
 import Bootstrap.Types
 import qualified Tests.CoreCrates as T
 import qualified Tests.CoreRunner as R
-main : IO ()
-main = R.main "core-crates" false 27 T.families
+main :: IO ()
+main = R.main "core-crates" False 27 T.families

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Greeting (greet) where
 import Message (Message(..), render)
 

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Test.Resources where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -32,4 +33,4 @@ release key (Budget capacity leases) =
  if S.not (S.any (\lease -> eqString key (identity lease)) leases) then Left "unknown or already released resource lease" else
  Right (Budget capacity (S.filter (\lease -> S.not (eqString key (identity lease))) leases))
 -- Conservative existing default. No implicit N x N nested scheduler expansion.
-serial = Demand 1 0 1 0 false
+serial = Demand 1 0 1 0 False

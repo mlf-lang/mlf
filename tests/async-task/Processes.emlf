@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
@@ -6,7 +7,7 @@ import qualified Async.Process as P
 
 bad message = do { putErr ("TASK PROCESS FAILURE: " ++ message ++ "\n"); exitWith 1 }
 assert condition message = if condition then ioReturn () else bad message
-success : forall a. T.Outcome a -> IO a
+success :: forall a. T.Outcome a -> IO a
 success outcome = case outcome of
   T.Succeeded value -> ioReturn value
   T.Failed error -> do { bad (P.errorMessage error); panic "unreachable" }
@@ -16,7 +17,7 @@ args2 a b = (:) a ((:) b [])
 args3 a b c = (:) a ((:) b ((:) c []))
 args4 a b c d = (:) a ((:) b ((:) c ((:) d [])))
 spec helper work name arguments = P.command helper arguments (work ++ "/" ++ name ++ ".out") (work ++ "/" ++ name ++ ".err")
-exited code outcome = case outcome of { P.Exited actual cleanup -> actual == code && cleanup == 0; _ -> false }
+exited code outcome = case outcome of { P.Exited actual cleanup -> actual == code && cleanup == 0; _ -> False }
 assertFile path wanted = do { value <- readFile path; assert (eqString value wanted) ("artifact differs: " ++ path) }
 absent path = do { found <- fileExists path; assert (L.not found) ("unexpected execution: " ++ path) }
 
@@ -52,7 +53,7 @@ cancelRunning helper work = do
  outcome <- run (T.bind (T.spawn (T.runProcess (spec helper work "cancel-live" (args3 "hold" (work ++ "/cancel.ready") (work ++ "/cancel.never"))))) (\fiber ->
    T.bind (T.runProcess (spec helper work "cancel-ready" (args2 "after-start" (work ++ "/cancel.ready")))) (\_ ->
    T.bind (T.cancel fiber (T.CancelReason 44 "running")) (\_ -> T.awaitOutcome fiber))))
- assert (case outcome of { T.Cancelled (T.CancelReason code _) -> code == 44; _ -> false }) "running cancellation outcome"
+ assert (case outcome of { T.Cancelled (T.CancelReason code _) -> code == 44; _ -> False }) "running cancellation outcome"
  gone <- run (T.checkedProcess (spec helper work "cancel-gone" (args2 "assert-gone" (work ++ "/cancel.ready"))))
  assert (exited 0 gone) "cancel returned before reaping"
  putStrLn "PASS running-process-cancellation-joins"
@@ -61,7 +62,7 @@ failFast helper work = do
  outcome <- T.run T.defaultOptions (T.bind (T.spawn (T.runProcess (spec helper work "failure-live" (args3 "hold" (work ++ "/failure.ready") (work ++ "/failure.never"))))) (\_ ->
    T.bind (T.runProcess (spec helper work "failure-ready" (args2 "after-start" (work ++ "/failure.ready")))) (\_ ->
    T.fail (P.AsyncError 991 "fail fast"))))
- assert (case outcome of { T.Failed error -> P.errorCode error == 991; _ -> false }) "fail-fast primary error changed"
+ assert (case outcome of { T.Failed error -> P.errorCode error == 991; _ -> False }) "fail-fast primary error changed"
  gone <- run (T.checkedProcess (spec helper work "failure-gone" (args2 "assert-gone" (work ++ "/failure.ready"))))
  assert (exited 0 gone) "failure returned before sibling reaping"
  putStrLn "PASS failure-cancels-and-joins-process-sibling"
@@ -70,12 +71,12 @@ processOutcomes helper work = do
   nonzero <- run (T.runProcess (spec helper work "nonzero" (args2 "exit" "7")))
   assert (exited 7 nonzero) "nonzero process exit stopped being outcome data"
   checked <- run (T.capture (T.checkedProcess (spec helper work "checked-nonzero" (args2 "exit" "7"))))
-  assert (case checked of { T.Failed error -> P.errorCode error == 120; _ -> false }) "checked nonzero exit was not failure"
+  assert (case checked of { T.Failed error -> P.errorCode error == 120; _ -> False }) "checked nonzero exit was not failure"
   launch <- run (T.runProcess (spec (work ++ "/missing-executable") work "launch-failed" []))
-  assert (case launch of { P.LaunchFailed error cleanup -> error /= 0 && cleanup == 0; _ -> false }) "launch failure was not outcome data"
+  assert (case launch of { P.LaunchFailed error cleanup -> error /= 0 && cleanup == 0; _ -> False }) "launch failure was not outcome data"
   let timed = P.ProcessSpec helper (args3 "hold" (work ++ "/running-timeout.ready") (work ++ "/running-timeout.never")) "" "" (work ++ "/running-timeout.out") (work ++ "/running-timeout.err") P.InheritEnvironment 1 0
   timeout <- run (T.runProcess timed)
-  assert (case timeout of { P.TimedOut cleanup -> cleanup == 0; _ -> false }) "running timeout was not outcome data"
+  assert (case timeout of { P.TimedOut cleanup -> cleanup == 0; _ -> False }) "running timeout was not outcome data"
   putStrLn "PASS process-outcomes-and-checked-failure"
 
 yieldTwice = T.bind T.yield (\_ -> T.yield)
@@ -91,7 +92,7 @@ queuedCancellation helper work = do
    T.bind (T.awaitOutcome held) (\_ ->
    T.map (\_ -> stopped) (T.checkedProcess (spec helper work "queue-next" (args2 "mark" (work ++ "/queue.next")))))))))))))
  stopped <- success outcome
- assert (case stopped of { T.Cancelled (T.CancelReason code _) -> code == 701; _ -> false }) "queued process cancel lost"
+ assert (case stopped of { T.Cancelled (T.CancelReason code _) -> code == 701; _ -> False }) "queued process cancel lost"
  absent (work ++ "/queue.forbidden")
  assertFile (work ++ "/queue.next") "launched\n"
  putStrLn "PASS cancelled-pending-process-never-admitted"
@@ -100,7 +101,7 @@ ancestorCancellation helper work = do
  stopped <- run (T.bind (T.spawn (T.withScope (T.runProcess (spec helper work "ancestor-cancelled" (args2 "mark" (work ++ "/ancestor.forbidden")))))) (\fiber ->
    T.bind yieldTwice (\_ ->
    T.bind (T.cancel fiber (T.CancelReason 712 "nested owner")) (\_ -> T.awaitOutcome fiber))))
- assert (case stopped of { T.Cancelled (T.CancelReason code _) -> code == 712; _ -> false }) "ancestor cancellation lost"
+ assert (case stopped of { T.Cancelled (T.CancelReason code _) -> code == 712; _ -> False }) "ancestor cancellation lost"
  absent (work ++ "/ancestor.forbidden")
  putStrLn "PASS ancestor-cancellation-before-nested-admission"
 
@@ -111,7 +112,7 @@ queuedDeadline helper work = do
    T.bind (T.withScope (T.runProcess timed)) (\expired ->
    T.bind (T.cancel held (T.CancelReason 703 "done")) (\_ -> T.pure expired)))))
  expired <- success outcome
- assert (case expired of { P.TimedOut cleanup -> cleanup == 0; _ -> false }) "Task queue time reset process total deadline"
+ assert (case expired of { P.TimedOut cleanup -> cleanup == 0; _ -> False }) "Task queue time reset process total deadline"
  absent (work ++ "/timeout.forbidden")
  putStrLn "PASS pending-process-total-deadline-includes-task-queue"
 
@@ -124,7 +125,7 @@ pendingBound helper work = do
    T.bind (T.cancel pending (T.CancelReason 704 "pending")) (\_ ->
    T.bind (T.cancel held (T.CancelReason 705 "held")) (\_ -> T.pure overflow))))))))
  overflow <- success outcome
- assert (case overflow of { T.Failed error -> P.errorCode error == 6; _ -> false }) "pending queue bound was bypassed"
+ assert (case overflow of { T.Failed error -> P.errorCode error == 6; _ -> False }) "pending queue bound was bypassed"
  absent (work ++ "/bound.forbidden")
  absent (work ++ "/bound.overflow")
  putStrLn "PASS task-owned-process-pending-limit"
@@ -155,7 +156,7 @@ compareDiamond helper work = do
  assert (one == many) "jobs changed successful artifact values"
  putStrLn "PASS synthetic-dynamic-diamond-jobs-one-and-four"
 
-runSelected : String -> String -> IO () -> IO Bool
+runSelected :: String -> String -> IO () -> IO Bool
 runSelected selection label action =
  if eqString selection "" || eqString selection label then do
   action
@@ -181,5 +182,5 @@ main = do
  if ranColdConstruction || ranJoin || ranDynamic || ranRunningCancellation ||
   ranFailFast || ranOutcomes || ranQueuedCancellation || ranAncestorCancellation ||
   ranQueuedDeadline || ranPendingBound || ranDiamond
- then ioReturn ()
- else exitWith 2
+   then ioReturn ()
+   else exitWith 2

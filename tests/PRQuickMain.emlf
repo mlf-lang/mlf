@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module PRQuickMain where
 
 -- The pinned seed interprets this entry with imports from the checkout. Keep
@@ -11,18 +12,18 @@ import qualified Bootstrap.X.Syntax as X
 import qualified Tests.IndependentCheck as Independent
 import qualified Tests.IndependentType as IndependentType
 
-fatal : forall a. String -> IO a
+fatal :: forall a. String -> IO a
 fatal message = ioBind (putErr ("PR current-source smoke: " ++ message ++ "\n")) (\_ -> exitWith 1)
 
-require : Bool -> String -> IO Unit
-require condition message = if condition then ioReturn Unit else fatal message
+require :: Bool -> String -> IO ()
+require condition message = if condition then ioReturn () else fatal message
 
-right : forall a. Either String a -> IO a
+right :: forall a. Either String a -> IO a
 right value = case value of
  Left message -> fatal message
  Right result -> ioReturn result
 
-accepted : String -> String -> String -> IO Unit
+accepted :: String -> String -> String -> IO ()
 accepted fixtures output name = do
  let file = fixtures ++ "/" ++ name ++ ".emlf"
  source <- readFile file
@@ -30,7 +31,7 @@ accepted fixtures output name = do
  result <- case compilation of
   Left error -> fatal (C.prettyError error)
   Right compiled -> ioReturn compiled
- let expected = XCon "Int" Nil
+ let expected = XCon "Int" []
  require (IndependentType.alphaEq (C.inferredType result) expected) (name ++ ": wrong inferred type")
  let serialized = Pretty.prettyTerm (C.compiledTerm result)
  target <- right (Parser.parseTerm (name ++ ".xmlf") serialized)
@@ -42,7 +43,7 @@ accepted fixtures output name = do
  writeFile (output ++ "/" ++ name ++ ".xmlf") (serialized ++ "\n")
  putStrLn ("PASS current-source accepted " ++ name)
 
-rejected : String -> String -> IO Unit
+rejected :: String -> String -> IO ()
 rejected fixtures name = do
  let file = fixtures ++ "/" ++ name ++ ".emlf"
  source <- readFile file
@@ -50,20 +51,20 @@ rejected fixtures name = do
  compilation <- C.compile file source
  case compilation of
   Left error -> do
-   require (case C.phase error of { Inference -> true; _ -> false }) (name ++ ": wrong rejection phase")
+   require (case C.phase error of { Inference -> True; _ -> False }) (name ++ ": wrong rejection phase")
    require (eqString (C.prettyError error ++ "\n") expected) (name ++ ": wrong rejection diagnostic: " ++ C.prettyError error)
   Right _ -> fatal (name ++ ": rejected source was accepted")
  putStrLn ("PASS current-source rejected " ++ name)
 
-rejectTarget : String -> Either String XType -> IO Unit
+rejectTarget :: String -> Either String XType -> IO ()
 rejectTarget label result = case result of
  Left message -> require (eqString message "application type mismatch") (label ++ ": wrong target rejection: " ++ message)
  Right _ -> fatal (label ++ ": malformed target was accepted")
 
-progress : String -> String -> IO Unit
+progress :: String -> String -> IO ()
 progress output stage = writeFile (output ++ "/progress.log") (stage ++ "\n")
 
-main : IO Unit
+main :: IO ()
 main = do
  count <- getArgCount
  require (count == 2) "expected FIXTURE-DIRECTORY OUTPUT-DIRECTORY"

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Geometry.Point (Point(..), move, distanceSquared) where
 
 data Point = Point Int Int

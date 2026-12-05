@@ -1,13 +1,15 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.SourceEquality as E
 import qualified Bootstrap.Prelude as P
 import qualified Bootstrap.Set as S
 
-expect : Bool -> String -> IO ()
+expect :: Bool -> String -> IO ()
 expect good label = if good then ioReturn () else panic ("prelude assertion: " ++ label)
-usesPrelude : SProgram -> Bool
+usesPrelude :: SProgram -> Bool
 usesPrelude program = case P.withPrelude ImplicitPrelude program of
   (,) classes result -> S.member compareString "Monad" classes
 main = do

@@ -1,7 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 -- Black-box local package tests: invoke the native MLF manager, never an installer.
 module Tests.Packages where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
@@ -26,7 +26,7 @@ obj entries = J.Object entries
 field key value = (,) key value
 text = J.str
 list = J.Array
-expect : Context -> [] String -> Bool -> String -> IO ((,) String String)
+expect :: Context -> [] String -> Bool -> String -> IO ((,) String String)
 expect c args success reason = do
  let stem = work c ++ "/invocation"
  let base = (:) (manager c) ((:) "--manifest" ((:) (work c ++ "/app/mlf-package.json") ((:) "--compiler" ((:) (compiler c) ((:) "--build-dir" ((:) (output c) []))))))
@@ -83,7 +83,7 @@ isolatedActionResults directory = do
   writeFile (directory ++ "/first-cache-work") path
   writeFile (path ++ "/value") "checked artifact")
  two <- B.cachedResult second "isolation fixture" J.empty (\_ -> H.fail "shared checked cache unexpectedly rebuilt")
- H.assert (eqString (B.artifactPath one) (B.artifactPath two) && S.not (J.getBool "cached" true one) && J.getBool "cached" false two) "isolated actions lost their own cache provenance"
+ H.assert (eqString (B.artifactPath one) (B.artifactPath two) && S.not (J.getBool "cached" True one) && J.getBool "cached" False two) "isolated actions lost their own cache provenance"
  H.assert (J.has "value" (J.get "files" one) && J.equal (J.get "files" one) (J.get "files" two)) "action results omitted artifact checksums"
  originalValid <- B.validActionResult one
  H.assert originalValid "fresh action receipt failed final validation"
@@ -91,7 +91,7 @@ isolatedActionResults directory = do
  H.assert (S.null (J.values (J.get "builds" before))) "worker wrote the coordinator report"
  B.mergeReports coordinator ((:) second ((:) first []))
  merged <- J.read (B.reportPath coordinator)
- H.assert (J.equal (J.Array (S.map (J.get "cached") (J.values (J.get "builds" merged)))) (J.Array ((:) (J.Boolean true) ((:) (J.Boolean false) [])))) "coordinator report did not retain the requested logical order"
+ H.assert (J.equal (J.Array (S.map (J.get "cached") (J.values (J.get "builds" merged)))) (J.Array ((:) (J.Boolean True) ((:) (J.Boolean False) [])))) "coordinator report did not retain the requested logical order"
  writeFile (B.artifactPath one ++ "/value") "corrupted"
  corruptValid <- B.validActionResult one
  H.assert (S.not corruptValid) "final validation accepted a changed action artifact"
@@ -103,7 +103,7 @@ isolatedActionResults directory = do
   writeFile (earlier ++ "/stale-owner-output") "late compiler output"
   writeFile (path ++ "/value") "checked artifact")
  H.assert (S.not (J.has "stale-owner-output" (J.get "files" three))) "cache rebuild published output from an earlier staging owner"
- H.assert (S.not (J.getBool "cached" true three) && J.equal (J.get "files" one) (J.get "files" three)) "isolated action accepted corruption or changed repaired bytes"
+ H.assert (S.not (J.getBool "cached" True three) && J.equal (J.get "files" one) (J.get "files" three)) "isolated action accepted corruption or changed repaired bytes"
  let path = B.artifactPath three
  stamp <- J.read (path ++ "/artifact.json")
  writeFile (path ++ "/value") "replacement with a new receipt"
@@ -182,15 +182,15 @@ withContext action = Sys.withScratch (\dir -> do
  windows <- O.isWindows
  action (Context dir manager compiler (dir ++ "/build output") windows))
 
-buildCases : Context -> String -> IO ()
+buildCases :: Context -> String -> IO ()
 buildCases c root = do
  let dir = work c
  let selectedCompiler = compiler c
  O.run "" ((:) "/bin/cp" ((:) "-R" ((:) (root ++ "/examples/packages") ((:) (dir ++ "/app") []))))
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  initial <- report c
- H.assert (S.all (\row -> S.not (J.getBool "cached" true row)) (J.values (J.get "builds" initial))) "first package build reused an artifact"
- let fused = J.getBool "compiler-fused-codegen" false (J.get "toolchain" initial)
+ H.assert (S.all (\row -> S.not (J.getBool "cached" True row)) (J.values (J.get "builds" initial))) "first package build reused an artifact"
+ let fused = J.getBool "compiler-fused-codegen" False (J.get "toolchain" initial)
  H.assert (S.not fused || (S.length (compilerCommands "llvm" initial) == 1 && S.length (compilerCommands "checked" initial) == 2 && S.null (compilerCommands "interface" initial))) "cold executable did not use one fused invocation while preserving library compilation"
  H.assert (S.not fused || S.all (\row -> eqString (J.getText "cache_source" "" (J.get "queries" row)) "retained-root") (J.values (J.get "codegen" initial))) "cold emission did not consume its retained checked-root result"
  S.mapM_ (\row -> do
@@ -199,14 +199,14 @@ buildCases c root = do
   H.assert (S.not (J.has "groups" summary) && J.equal (J.get "group_count" summary) (J.num (S.length (J.values (J.get "groups" detailed))))) "build report did not preserve a compact query summary") (J.values (J.get "crates" initial))
  runBinary c "Hello, local packages!\n"
  passed "transitive local dependencies, ADT, do notation, spaces in paths"
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  cached <- report c
- H.assert (S.all (J.getBool "cached" false) (J.values (J.get "builds" cached))) "unchanged package build missed cache"
+ H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" cached))) "unchanged package build missed cache"
  H.assert (S.all (\flag -> S.null (compilerCommands flag cached)) ["checked", "llvm", "interface"]) "cached package build unnecessarily invoked the compiler"
- H.assert (S.all (\row -> let queries = J.get "queries" row in J.getBool "outer_cached" false queries && J.equal (J.get "inferred_groups" queries) (J.num 0) && J.equal (J.get "reused_groups" queries) (J.get "group_count" queries)) (J.values (J.get "crates" cached))) "outer artifact hits did not normalize query summary counters"
- H.assert (S.all (\row -> let validation = J.get "validation" row in J.getBool "outer_cached" false validation && S.not (J.getBool "root_checked" true validation) && J.equal (J.get "checked_objects" validation) (J.num 0) && J.equal (J.get "reused_objects" validation) (J.get "object_count" validation)) (J.values (J.get "crates" cached))) "outer artifact hits misreported independent object checks"
+ H.assert (S.all (\row -> let queries = J.get "queries" row in J.getBool "outer_cached" False queries && J.equal (J.get "inferred_groups" queries) (J.num 0) && J.equal (J.get "reused_groups" queries) (J.get "group_count" queries)) (J.values (J.get "crates" cached))) "outer artifact hits did not normalize query summary counters"
+ H.assert (S.all (\row -> let validation = J.get "validation" row in J.getBool "outer_cached" False validation && S.not (J.getBool "root_checked" True validation) && J.equal (J.get "checked_objects" validation) (J.num 0) && J.equal (J.get "reused_objects" validation) (J.get "object_count" validation)) (J.values (J.get "crates" cached))) "outer artifact hits misreported independent object checks"
  passed "content-addressed no-op build"
- expect c ((:) "test" []) true ""
+ expect c ((:) "test" []) True ""
  tested <- report c
  H.assert (J.equal (J.get "backends" (S.head (J.values (J.get "tests" tested)))) (J.stringArray ((:) "interpreter" ((:) "llvm" [])))) "package test missed a backend"
  passed "expected output checked on interpreter and LLVM"
@@ -222,54 +222,54 @@ buildCases c root = do
  writeFile source original
  passed "interface/object executable works without dependency source"
  writeFile source (O.replace "render (Message text) = text" "render (Message text) = text ++ \" updated\"" original)
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  changed <- report c
- H.assert (S.not (J.getBool "cached" true (buildRow executableKind changed))) "dependency implementation edit did not relink"
+ H.assert (S.not (J.getBool "cached" True (buildRow executableKind changed))) "dependency implementation edit did not relink"
  let downstream = S.filter (\row -> S.not (eqString (J.getText "crate" "" row) "message/0.1.0/library")) (J.values (J.get "crates" changed))
  H.assert (S.length downstream >= 2 && S.all (\row -> J.equal (J.get "inferred_groups" (J.get "queries" row)) (J.num 0)) downstream) "implementation-only change re-inferred downstream declarations"
  S.mapM_ (\row -> do
   detailed <- J.read (J.getText "query_report" "" row)
-  H.assert (S.not (J.getBool "outer_cached" true row) && S.any (J.getBool "cached" false) (J.values (J.get "groups" detailed))) "downstream reuse did not exercise persistent inference queries") downstream
- H.assert (S.all (\row -> let validation = J.get "validation" row in J.getBool "root_checked" false validation && J.equal (J.get "checked_objects" validation) (J.num 1) && (case J.get "reused_objects" validation of {J.Number count -> readInt count > 0; _ -> false})) downstream) "downstream crates re-decoded verified upstream objects or skipped their own independent check"
- H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "runtime object" && J.getBool "cached" false row) (J.values (J.get "builds" changed))) "implementation-only change rebuilt runtime C"
+  H.assert (S.not (J.getBool "outer_cached" True row) && S.any (J.getBool "cached" False) (J.values (J.get "groups" detailed))) "downstream reuse did not exercise persistent inference queries") downstream
+ H.assert (S.all (\row -> let validation = J.get "validation" row in J.getBool "root_checked" False validation && J.equal (J.get "checked_objects" validation) (J.num 1) && (case J.get "reused_objects" validation of {J.Number count -> readInt count > 0; _ -> False})) downstream) "downstream crates re-decoded verified upstream objects or skipped their own independent check"
+ H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "runtime object" && J.getBool "cached" False row) (J.values (J.get "builds" changed))) "implementation-only change rebuilt runtime C"
  runBinary c "Hello, local packages! updated\n"
  passed "transitive implementation edit invalidates the executable"
- expect c ((:) "test" []) false "unexpected stdout"
+ expect c ((:) "test" []) False "unexpected stdout"
  failed <- report c
- H.assert (S.not (J.getBool "complete" true failed)) "output mismatch marked complete"
+ H.assert (S.not (J.getBool "complete" True failed)) "output mismatch marked complete"
  passed "test output mismatch fails the package test"
  before <- fileDigest (program c)
  writeFile source "module Message where\nthis is invalid @@@\n"
- expect c ((:) "build" []) false ""
+ expect c ((:) "build" []) False ""
  after <- fileDigest (program c)
  failed <- report c
- H.assert (eqString before after && S.not (J.getBool "complete" true failed)) "failed compile replaced working executable"
+ H.assert (eqString before after && S.not (J.getBool "complete" True failed)) "failed compile replaced working executable"
  writeFile source original
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  passed "failed compilation preserves the last successful binary"
  let object = output c ++ "/cache/" ++ J.getText "key" "" (buildRow "crate message/0.1.0/library" initial) ++ "/unit.mlfco"
  writeFile object "corrupted"
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  repaired <- report c
- H.assert (S.not (J.getBool "cached" true (buildRow "crate message/0.1.0/library" repaired))) "tampered object reused"
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate message/0.1.0/library" repaired))) "tampered object reused"
  runBinary c "Hello, local packages!\n"
  passed "tampered object is rebuilt and checked"
  O.remove (output c ++ "/cache/.queries/builtin-prelude")
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  restored <- report c
- H.assert (S.not (J.getBool "cached" true (buildRow "crate message/0.1.0/library" restored))) "missing shared Prelude dependency reused an outer crate artifact"
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate message/0.1.0/library" restored))) "missing shared Prelude dependency reused an outer crate artifact"
  runBinary c "Hello, local packages!\n"
  checkDependencyReceipts (output c ++ "/cache/" ++ J.getText "key" "" (buildRow "crate message/0.1.0/library" initial) ++ "/dependency-files.json")
  passed "outer cache validates and repairs the shared Prelude dependency closure"
  O.copy selectedCompiler (exe c (dir ++ "/other compiler"))
- expect c ((:) "--compiler" ((:) (exe c (dir ++ "/other compiler")) ((:) "build" []))) true ""
+ expect c ((:) "--compiler" ((:) (exe c (dir ++ "/other compiler")) ((:) "build" []))) True ""
  alternate <- report c
- H.assert (S.all (\row -> S.any (\kind -> eqString (J.getText "kind" "" row) kind) ((:) "runtime object" ((:) "LLVM object" ((:) "native link" []))) || S.not (J.getBool "cached" true row)) (J.values (J.get "builds" alternate))) "compiler path did not affect crate cache"
+ H.assert (S.all (\row -> S.any (\kind -> eqString (J.getText "kind" "" row) kind) ((:) "runtime object" ((:) "LLVM object" ((:) "native link" []))) || S.not (J.getBool "cached" True row)) (J.values (J.get "builds" alternate))) "compiler path did not affect crate cache"
  passed "compiler identity participates in cache keys"
- expect c ((:) "lock" []) true ""
- expect c ((:) "--locked" ((:) "build" [])) true ""
+ expect c ((:) "lock" []) True ""
+ expect c ((:) "--locked" ((:) "build" [])) True ""
  writeFile source (O.replace "render (Message text) = text" "render (Message text) = text ++ \" locked\"" original)
- expect c ((:) "--locked" ((:) "build" [])) true ""
+ expect c ((:) "--locked" ((:) "build" [])) True ""
  runBinary c "Hello, local packages! locked\n"
  writeFile source original
  passed "locked build tracks local edits"
@@ -277,30 +277,30 @@ buildCases c root = do
  let mainSource = dir ++ "/app/Main.emlf"
  originalMain <- readFile mainSource
  writeFile mainSource (O.replace "import Greeting" "import Ambient\nimport Greeting" originalMain)
- expect c ((:) "build" []) false "not declared"
+ expect c ((:) "build" []) False "not declared"
  writeFile mainSource originalMain
  passed "undeclared ambient imports fail before compilation"
  edit c (\doc -> J.set "executables" (J.set "hello" (J.set "link" (text "source") (J.get "hello" (J.get "executables" doc))) (J.get "executables" doc)) (J.set "tests" (J.set "hello" (J.set "link" (text "source") (J.get "hello" (J.get "tests" doc))) (J.get "tests" doc)) doc))
- expect c ((:) "build" []) true ""
- expect c ((:) "test" []) true ""
+ expect c ((:) "build" []) True ""
+ expect c ((:) "test" []) True ""
  runBinary c "Hello, local packages!\n"
  passed "legacy source link setting uses crate metadata on both backends"
  writeFile (dir ++ "/app/Echo.emlf") "module Echo where\nimport Private\nmain = do\n  prefix <- getArg 0\n  line <- getLine\n  putStrLn (identity (prefix ++ line))\n"
  writeFile (dir ++ "/app/Private.emlf") "module Private (identity) where\nidentity x = x\n"
  let echo = obj ((:) (field "main" (text "Echo.emlf")) ((:) (field "modules" (obj ((:) (field "Private" (text "Private.emlf")) []))) ((:) (field "arguments" (J.stringArray ((:) "prefix:" []))) ((:) (field "stdin" (text "hello\n")) ((:) (field "stdout" (text "prefix:hello\n")) [])))))
  edit c (J.set "tests" (obj ((:) (field "echo" echo) [])))
- expect c ((:) "test" []) true ""
+ expect c ((:) "test" []) True ""
  echoReport <- report c
  H.assert (J.equal (J.get "backends" (S.head (J.values (J.get "tests" echoReport)))) (J.stringArray ((:) "interpreter" ((:) "llvm" [])))) "private echo missed a backend"
  passed "private target modules, program arguments, and stdin on both backends"
- (,) out err <- expect c ((:) "run" ((:) "hello" ((:) "--" ((:) "unused" [])))) true ""
+ (,) out err <- expect c ((:) "run" ((:) "hello" ((:) "--" ((:) "unused" [])))) True ""
  H.assert (eqString out "Hello, local packages!\n") "run mixed build output with program stdout"
  passed "run forwards arguments and keeps program stdout clean"
  testRunner <- getExecutablePath
  edit c (J.set "tests" (obj ((:) (field "failure" (obj ((:) (field "command" (J.stringArray ((:) testRunner ((:) "--fail-command" [])))) []))) [])))
- expect c ((:) "test" []) false ""
+ expect c ((:) "test" []) False ""
  failure <- report c
- H.assert (S.not (J.getBool "complete" true failure) && J.equal (J.get "exit_code" (S.last (J.values (J.get "commands" failure)))) (J.num 17)) "command failure swallowed"
+ H.assert (S.not (J.getBool "complete" True failure) && J.equal (J.get "exit_code" (S.last (J.values (J.get "commands" failure)))) (J.num 17)) "command failure swallowed"
  passed "external test exit status is propagated"
  extraCases c root
 sharedCacheCases parent root = do
@@ -311,14 +311,14 @@ sharedCacheCases parent root = do
  let first = Context directory (manager parent) (compiler parent) (directory ++ "/first build") (windows parent)
  let second = Context directory (manager parent) (compiler parent) (directory ++ "/second build") (windows parent)
  let args = (:) "--cache-dir" ((:) cache ((:) "build" []))
- expect first args true ""
+ expect first args True ""
  original <- report first
  hash <- fileDigest (program first)
  O.remove (output first)
- expect second args true ""
+ expect second args True ""
  reused <- report second
  actualCache <- canonicalPath cache
- H.assert (eqString (J.getText "cache_directory" "" reused) actualCache && S.all (J.getBool "cached" false) (J.values (J.get "builds" reused))) "another output directory failed to reuse checked artifacts"
+ H.assert (eqString (J.getText "cache_directory" "" reused) actualCache && S.all (J.getBool "cached" False) (J.values (J.get "builds" reused))) "another output directory failed to reuse checked artifacts"
  H.assert (S.all (\row -> J.equal (J.get "inferred_groups" (J.get "queries" row)) (J.num 0)) (J.values (J.get "crates" reused))) "shared libraries were re-inferred"
  actual <- fileDigest (program second)
  H.assert (eqString hash actual) "shared artifacts changed the executable"
@@ -327,28 +327,28 @@ sharedCacheCases parent root = do
  let row = crateRow "message/0.1.0/library" original
  let metadata = J.getText "metadata" "" row
  writeFile (Artifact.objectPath metadata) "corrupted shared object"
- expect second args true ""
+ expect second args True ""
  repaired <- report second
- H.assert (S.not (J.getBool "cached" true (buildRow "crate message/0.1.0/library" repaired))) "shared corrupt object reused"
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate message/0.1.0/library" repaired))) "shared corrupt object reused"
  runBinary second "Hello, local packages!\n"
  O.remove (O.parent metadata ++ "/dependency-files.json")
- expect second args true ""
+ expect second args True ""
  repairedProof <- report second
- H.assert (S.not (J.getBool "cached" true (buildRow "crate message/0.1.0/library" repairedProof))) "shared missing dependency receipt reused"
+ H.assert (S.not (J.getBool "cached" True (buildRow "crate message/0.1.0/library" repairedProof))) "shared missing dependency receipt reused"
  passed "shared object corruption and missing dependency proof trigger checked rebuilding"
  let source = directory ++ "/app/message/Message.emlf"
  originalSource <- readFile source
  writeFile source (O.replace "render (Message text) = text" "render (Message text) = text ++ \" shared\"" originalSource)
- expect first args true ""
+ expect first args True ""
  changed <- report first
  currentManifest <- manifest first
  let executableKind = "executable " ++ J.getText "name" "" currentManifest ++ ":hello"
- H.assert (S.not (J.getBool "cached" true (buildRow executableKind changed))) "shared cache ignored changed source"
+ H.assert (S.not (J.getBool "cached" True (buildRow executableKind changed))) "shared cache ignored changed source"
  runBinary first "Hello, local packages! shared\n"
  writeFile source originalSource
- expect first args true ""
+ expect first args True ""
  restored <- report first
- H.assert (S.all (J.getBool "cached" false) (J.values (J.get "builds" restored))) "returning to original source missed the shared artifacts"
+ H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" restored))) "returning to original source missed the shared artifacts"
  runBinary first "Hello, local packages!\n"
  passed "shared cache separates changed source and restores the original checked targets"
 nonEntryBodyCase parent = do
@@ -360,9 +360,9 @@ nonEntryBodyCase parent = do
  J.write (directory ++ "/app/mlf-package.json") (obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "library-expression")) ((:) (field "version" (text "0.1.0")) ((:) (field "library" library) ((:) (field "executables" (obj ((:) (field "hello" executable) []))) []))))))
  writeFile (directory ++ "/app/Library.emlf") "42\n"
  writeFile (directory ++ "/app/App.emlf") "module App where\nimport Main\nmain = printInt 42\n"
- expect c ((:) "build" []) false "top-level expression"
+ expect c ((:) "build" []) False "top-level expression"
  failed <- report c
- H.assert (S.not (J.getBool "complete" true failed)) "discarded library expression marked a build complete"
+ H.assert (S.not (J.getBool "complete" True failed)) "discarded library expression marked a build complete"
  passed "library expressions cannot be silently discarded during crate compilation"
 checkDependencyReceipts path = do
  receipt <- J.read path
@@ -378,7 +378,7 @@ checkDependencyReceipts path = do
  loaded <- Artifact.loadInterfaces ((:) ownMetadata [])
  interfaces <- H.right loaded
  (,) checked validation <- B.checkCrateObjects ownMetadata proof interfaces
- H.assert (checked && J.getBool "root_checked" false validation && J.equal (J.get "checked_objects" validation) (J.num 1)) "a proof of the root pair bypassed its required independent check"
+ H.assert (checked && J.getBool "root_checked" False validation && J.equal (J.get "checked_objects" validation) (J.num 1)) "a proof of the root pair bypassed its required independent check"
  diamond <- H.right (B.mergeDependencyProof proof proof)
  H.assert (J.equal diamond proof) "diamond dependency proof duplicated a file"
  let incomplete = J.Object ((:) ((,) ownMetadata (J.get ownMetadata proof)) [])
@@ -403,7 +403,7 @@ checkDependencyReceipts path = do
   case B.mergeDependencyProof receipt forged of {Left _ -> ioReturn (); Right _ -> H.fail "malformed dependency receipt entered a merged proof"}) ((:) relative ((:) malformed ((:) nonhex ((:) nontext ((:) duplicate ((:) (J.Array []) []))))))
  empty <- B.validDependencyFiles J.empty
  H.assert empty "a crate without dependencies cannot use an empty receipt"
-crateCases : Context -> IO ()
+crateCases :: Context -> IO ()
 crateCases parent = do
  let directory = work parent ++ "/crate-composition"
  O.mkdir (directory ++ "/app")
@@ -416,13 +416,13 @@ crateCases parent = do
  writeFile (directory ++ "/app/A.emlf") originalA
  writeFile (directory ++ "/app/B.emlf") "module B (g) where\nimport qualified A\ng = 41\n"
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport A\nmain = printInt (value + 1)\n"
- expect c ((:) "build" []) true ""
- expect c ((:) "test" []) true ""
+ expect c ((:) "build" []) True ""
+ expect c ((:) "test" []) True ""
  initial <- report c
  H.assert (S.any (\row -> eqString (J.getText "crate" "" row) "crate-composition/0.1.0/library") (J.values (J.get "crates" initial))) "own library crate was not built"
  passed "cyclic module namespaces and own-library target composition on both backends"
  writeFile (directory ++ "/app/B.emlf") "module B (g) where\nimport qualified A\ng = 42\n"
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  runBinary c "43\n"
  changed <- report c
  let libraryRows = S.filter (\row -> eqString (J.getText "crate" "" row) "crate-composition/0.1.0/library") (J.values (J.get "crates" changed))
@@ -433,44 +433,44 @@ crateCases parent = do
  H.assert (J.equal (J.get "inferred_groups" libraryQueries) (J.num 1)) "single declaration edit re-inferred independent declarations"
  libraryDetailed <- J.read (J.getText "query_report" "" (S.head libraryRows))
  targetDetailed <- J.read (J.getText "query_report" "" (S.head targetRows))
- H.assert (S.any (J.getBool "cached" false) (J.values (J.get "groups" libraryDetailed))) "unrelated declaration inference was not reused"
+ H.assert (S.any (J.getBool "cached" False) (J.values (J.get "groups" libraryDetailed))) "unrelated declaration inference was not reused"
  H.assert (J.equal (J.get "inferred_groups" targetQueries) (J.num 0)) "same-scheme own-library edit re-inferred target"
- H.assert (S.not (J.getBool "outer_cached" true (S.head targetRows)) && S.any (J.getBool "cached" false) (J.values (J.get "groups" targetDetailed))) "own-library edit bypassed declaration cache verification"
- H.assert (S.length (J.values (J.get "codegen" changed)) == 1 && S.all (\row -> S.not (J.getBool "input_reused" true (J.get "queries" row))) (J.values (J.get "codegen" changed))) "changed live dependency reused entry code generation"
+ H.assert (S.not (J.getBool "outer_cached" True (S.head targetRows)) && S.any (J.getBool "cached" False) (J.values (J.get "groups" targetDetailed))) "own-library edit bypassed declaration cache verification"
+ H.assert (S.length (J.values (J.get "codegen" changed)) == 1 && S.all (\row -> S.not (J.getBool "input_reused" True (J.get "queries" row))) (J.values (J.get "codegen" changed))) "changed live dependency reused entry code generation"
  passed "declaration caches preserve unaffected groups and downstream schemes"
  before <- fileDigest (program c)
  writeFile (directory ++ "/app/A.emlf") (O.replace "privateIdentity : Int -> Int" "privateIdentity : Bool -> Bool" originalA)
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  erased <- report c
  let stages = J.values (J.get "builds" erased)
- H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" true row)) stages) "metadata-only edit did not exercise new LLVM emission"
+ H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" True row)) stages) "metadata-only edit did not exercise new LLVM emission"
  let generated = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" erased)
- H.assert (S.not (J.getBool "outer_cached" true generated) && J.getBool "input_reused" false generated) "type-only annotation change reran MLF code generation"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" false row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
+ H.assert (S.not (J.getBool "outer_cached" True generated) && J.getBool "input_reused" False generated) "type-only annotation change reran MLF code generation"
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
  after <- fileDigest (program c)
  H.assert (eqString before after) "type-only annotation change altered erased executable"
  runBinary c "43\n"
  let annotatedA = O.replace "privateIdentity : Int -> Int" "privateIdentity : Bool -> Bool" originalA
  writeFile (directory ++ "/app/A.emlf") (O.replace "unchanged = 7" "unchanged = 9" (O.replace "privateIdentity x = x" "privateIdentity x = if x then false else true" annotatedA))
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  irrelevant <- report c
  let entryQueries = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" irrelevant)
  let entryStages = J.values (J.get "builds" irrelevant)
- H.assert (S.not (J.getBool "outer_cached" true entryQueries) && J.getBool "input_reused" false entryQueries) "entry-independent implementation changes reran MLF optimization"
- H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" true row)) entryStages) "entry dependency test used an outer artifact hit"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" false row) entryStages) ("entry-independent changes rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
+ H.assert (S.not (J.getBool "outer_cached" True entryQueries) && J.getBool "input_reused" False entryQueries) "entry-independent implementation changes reran MLF optimization"
+ H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" True row)) entryStages) "entry dependency test used an outer artifact hit"
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) entryStages) ("entry-independent changes rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
  unaffected <- fileDigest (program c)
  H.assert (eqString before unaffected) "entry-independent changes altered the cached native executable"
  runBinary c "43\n"
  passed "identical emitted LLVM reuses native code generation and linking"
  let clean = Context directory (manager parent) (compiler parent) (directory ++ "/clean-build") (windows parent)
- expect clean ((:) "build" []) true ""
+ expect clean ((:) "build" []) True ""
  runBinary clean "43\n"
  fresh <- fileDigest (program clean)
  incremental <- fileDigest (program c)
  H.assert (eqString fresh incremental) "clean and incremental crate builds produced different executables"
  passed "clean and incremental crate compilation equivalence"
-extraCases : Context -> String -> IO ()
+extraCases :: Context -> String -> IO ()
 extraCases c repository = do
  gc <- getEnv "MLF_GC_PREFIX"
  actual <- canonicalPath gc
@@ -483,12 +483,12 @@ extraCases c repository = do
  let test = obj ((:) (field "requires" (J.stringArray ((:) "hello" []))) ((:) (field "command" (J.stringArray ((:) parent ((:) "--package-gc-check" ((:) actual ((:) "{bin:hello}" [])))))) []))
  edit c (J.set "tests" (obj ((:) (field "gc" test) [])))
  unsetEnv "MLF_GC_PREFIX"
- expect c ((:) "test" []) true ""
+ expect c ((:) "test" []) True ""
  saved <- report c
  H.assert (S.any (\row -> S.elem eqString (actual ++ (if windows c then "/lib/libgc.dll.a" else "/lib/libgc.a")) (J.getStrings "flags" row)) (J.values (J.get "native_inputs" saved))) "checkout collector not used"
  passed "checkout BDWGC discovery and command-test inheritance without an exported prefix"
  setEnv "MLF_GC_PREFIX" (dir ++ "/missing prefix")
- expect c ((:) "--gc-prefix" ((:) actual ((:) "test" []))) true ""
+ expect c ((:) "--gc-prefix" ((:) actual ((:) "test" []))) True ""
  passed "explicit BDWGC prefix overrides the environment and reaches test subprocesses"
  setEnv "MLF_GC_PREFIX" actual
  edit c (\doc -> J.set "name" (text "mlf-compiler") (J.set "executables" (J.set "emlf" (obj ((:) (field "main" (text "Main.emlf")) [])) (J.get "executables" doc)) doc))
@@ -518,7 +518,7 @@ extraCases c repository = do
  unsetEnv "MLF_TEST_OLD_COMPILER_MARKER"
  setEnv "PATH" priorPath
  if eqString priorCompiler "" then unsetEnv "MLF_COMPILER" else setEnv "MLF_COMPILER" priorCompiler
-checkGC : String -> String -> IO ()
+checkGC :: String -> String -> IO ()
 checkGC expected binary = do
  prefix <- getEnv "MLF_GC_PREFIX"
  actual <- canonicalPath prefix
@@ -537,7 +537,7 @@ pgoCase parent = do
  let executable = obj ((:) (field "main" (text "Main.emlf")) [])
  J.write (directory ++ "/app/mlf-package.json") (obj ((:) (field "format" (J.num 1)) ((:) (field "name" (text "native-pgo")) ((:) (field "version" (text "0.1.0")) ((:) (field "executables" (obj ((:) (field "hello" executable) ((:) (field "other" executable) [])))) [])))))
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nmain = do\n  line <- getLine\n  printInt (if eqString line \"a\" then 1 else 2)\n"
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  initial <- report c
  original <- fileDigest (program c)
  let nativeRows saved = S.filter (\row -> S.any (\kind -> eqString (J.getText "kind" "" row) kind) ((:) "LLVM object" ((:) "runtime object" ((:) "native link" [])))) (J.values (J.get "builds" saved))
@@ -547,9 +547,9 @@ pgoCase parent = do
  let selectedRows saved = S.filter (isSelected saved) (nativeRows saved)
  let otherRows saved = S.filter (\row -> S.not (isSelected saved row)) (nativeRows saved)
  let emitted saved = S.map (J.get "key") (S.filter (\row -> eqString (J.getText "kind" "" row) "LLVM emission") (J.values (J.get "builds" saved)))
- expect c (O.words "--pgo-generate hello build") true ""
+ expect c (O.words "--pgo-generate hello build") True ""
  instrumented <- report c
- H.assert (S.length (selectedRows instrumented) == 3 && S.length (otherRows instrumented) == 3 && S.all (J.getBool "cached" false) (otherRows instrumented)) "PGO generation changed the unselected executable"
+ H.assert (S.length (selectedRows instrumented) == 3 && S.length (otherRows instrumented) == 3 && S.all (J.getBool "cached" False) (otherRows instrumented)) "PGO generation changed the unselected executable"
  H.assert (S.eqList J.equal (emitted initial) (emitted instrumented)) "native PGO changed MLF LLVM emission"
  let train name input expected = do
        let raw = directory ++ "/" ++ name ++ ".profraw"
@@ -574,31 +574,31 @@ pgoCase parent = do
  let profile = directory ++ "/active.profdata"
  O.copy first profile
  let use = S.append (O.words "--pgo-target hello --pgo-use") ((:) profile ((:) "build" []))
- expect c use true ""
+ expect c use True ""
  used <- report c
- H.assert (S.eqList J.equal (emitted initial) (emitted used) && S.all (J.getBool "cached" false) (otherRows used)) "profile-use changed LLVM or the unselected target"
+ H.assert (S.eqList J.equal (emitted initial) (emitted used) && S.all (J.getBool "cached" False) (otherRows used)) "profile-use changed LLVM or the unselected target"
  let selected = S.fromMaybe (panic "missing selected native object") (S.find (\row -> eqString (J.getText "job_id" "" row) "object-e-hello") (nativeRows used))
  stamp <- J.read (output c ++ "/cache/" ++ J.getText "key" "" selected ++ "/artifact.json")
  H.assert (J.equal (J.get "sha256" (J.get "profile" (J.get "native-pgo" (J.get "inputs" stamp)))) (J.str firstHash)) "profile contents are absent from native cache provenance"
- expect c use true ""
+ expect c use True ""
  repeated <- report c
- H.assert (S.all (J.getBool "cached" false) (J.values (J.get "builds" repeated))) "unchanged profile-use build missed cache"
+ H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" repeated))) "unchanged profile-use build missed cache"
  beforeFailure <- fileDigest (program c)
  writeFile profile "invalid native profile\n"
- expect c use false "command failed"
+ expect c use False "command failed"
  afterFailure <- fileDigest (program c)
  H.assert (eqString beforeFailure afterFailure) "invalid profile replaced the working executable"
  O.copy second profile
- expect c use true ""
+ expect c use True ""
  changed <- report c
- H.assert (S.length (selectedRows changed) == 3 && S.length (otherRows changed) == 3 && S.all (\row -> S.not (J.getBool "cached" true row)) (selectedRows changed) && S.all (J.getBool "cached" false) (otherRows changed)) "profile-content change failed to invalidate only the selected native stages"
+ H.assert (S.length (selectedRows changed) == 3 && S.length (otherRows changed) == 3 && S.all (\row -> S.not (J.getBool "cached" True row)) (selectedRows changed) && S.all (J.getBool "cached" False) (otherRows changed)) "profile-content change failed to invalidate only the selected native stages"
  H.assert (S.not (S.eqList J.equal (S.map (J.get "key") (selectedRows used)) (S.map (J.get "key") (selectedRows changed)))) "profile content is absent from native keys"
- expect c ((:) "build" []) true ""
+ expect c ((:) "build" []) True ""
  ordinary <- report c
  restored <- fileDigest (program c)
- H.assert (eqString restored original && S.eqList J.equal (nativeKeys ordinary) (nativeKeys initial) && S.all (J.getBool "cached" false) (J.values (J.get "builds" ordinary))) "PGO polluted the ordinary native cache or output"
- expect c (O.words "--pgo-generate missing build") false "PGO target must name a root executable"
- expect c (O.words "--pgo-target hello build") false "use either"
- expect c (S.append (O.words "--pgo-use") ((:) profile ((:) "build" []))) false "use either"
- expect c (S.append (O.words "--pgo-generate hello --pgo-target hello --pgo-use") ((:) profile ((:) "build" []))) false "use either"
+ H.assert (eqString restored original && S.eqList J.equal (nativeKeys ordinary) (nativeKeys initial) && S.all (J.getBool "cached" False) (J.values (J.get "builds" ordinary))) "PGO polluted the ordinary native cache or output"
+ expect c (O.words "--pgo-generate missing build") False "PGO target must name a root executable"
+ expect c (O.words "--pgo-target hello build") False "use either"
+ expect c (S.append (O.words "--pgo-use") ((:) profile ((:) "build" []))) False "use either"
+ expect c (S.append (O.words "--pgo-generate hello --pgo-target hello --pgo-use") ((:) profile ((:) "build" []))) False "use either"
  passed "native PGO generation, content-addressed reuse, invalidation, failure, and target isolation"

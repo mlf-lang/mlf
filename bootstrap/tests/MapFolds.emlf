@@ -1,4 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Map as M
@@ -7,33 +9,33 @@ import qualified Bootstrap.Map as M
 data Key = Key Int String
 data Link = Link (Map Int Link)
 
-recursiveValues : Map Int Link
+recursiveValues :: Map Int Link
 recursiveValues = M.union L.compareInt (M.singleton 1 (Link recursiveValues)) (M.singleton 2 (Link recursiveValues))
 
-expect : Bool -> String -> IO ()
+expect :: Bool -> String -> IO ()
 expect condition label = if condition then pure () else panic label
 
-compareKey : Key -> Key -> Int
+compareKey :: Key -> Key -> Int
 compareKey (Key left _) (Key right _) = L.compareInt left right
 
-labelAt : Int -> Map Key Int -> String
+labelAt :: Int -> Map Key Int -> String
 labelAt identity tree = case M.lookupGE compareKey (Key identity "search") tree of
   Just ((,) (Key actual label) _) -> if actual == identity then label else "wrong key"
   Nothing -> "missing"
 
-containsBit : Int -> Int -> Bool
+containsBit :: Int -> Int -> Bool
 containsBit mask key = if key < 0 || key > 4 then False else
   if key == 0 then mask % 2 == 1 else containsBit (quotInt mask 2) (key - 1)
 
-leftValue : Int -> Int
+leftValue :: Int -> Int
 leftValue key = key * 3 + 7
-rightValue : Int -> Int
+rightValue :: Int -> Int
 rightValue key = key * 5 - 2
 
-smallMap : (Int -> Int) -> Int -> Map Int Int
+smallMap :: (Int -> Int) -> Int -> Map Int Int
 smallMap value mask = M.fromDistinctAscList (L.map (\key -> (,) key (value key)) (L.filter (containsBit mask) (L.range 0 4)))
 
-checkEntry : Int -> Int -> Map Int Int -> Map Int Int -> Map Int Int -> Map Int Int -> Int -> Bool
+checkEntry :: Int -> Int -> Map Int Int -> Map Int Int -> Map Int Int -> Map Int Int -> Int -> Bool
 checkEntry left right united combined different common key =
   let hasLeft = containsBit left key in
   let hasRight = containsBit right key in
@@ -48,7 +50,7 @@ checkEntry left right united combined different common key =
   M.findWithDefault L.compareInt (-999) key different == expectedDifference &&
   M.findWithDefault L.compareInt (-999) key common == expectedIntersection
 
-checkPair : Int -> Int -> Bool
+checkPair :: Int -> Int -> Bool
 checkPair left right =
   let a = smallMap leftValue left in
   let b = smallMap rightValue right in
@@ -60,7 +62,7 @@ checkPair left right =
   M.valid L.compareInt different && M.valid L.compareInt common &&
   L.all (checkEntry left right united combined different common) (L.range (-1) 5)
 
-semantics : IO ()
+semantics :: IO ()
 semantics = do
   expect (L.all (\left -> L.all (checkPair left) (L.range 0 31)) (L.range 0 31)) "1024 subset pairs"
   let a = M.fromDistinctAscList ((:) ((,) 1 (panic "left value demanded")) ((:) ((,) 2 42) []))

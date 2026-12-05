@@ -1,22 +1,23 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import Async.Process
 
-processTestFailure : forall a. String -> IO a
+processTestFailure :: forall a. String -> IO a
 processTestFailure message = do { putErr ("ASYNC TEST FAILURE: " ++ message ++ "\n"); exitWith 1 }
-assert : Bool -> String -> IO ()
+assert :: Bool -> String -> IO ()
 assert condition message = if condition then ioReturn () else processTestFailure message
-right : forall a. Either AsyncError a -> IO a
+right :: forall a. Either AsyncError a -> IO a
 right result = case result of { Right value -> ioReturn value; Left error -> processTestFailure (showInt (errorCode error) ++ ": " ++ errorMessage error) }
-errorIs : forall a. Int -> Either AsyncError a -> Bool
-errorIs code result = case result of { Left error -> errorCode error == code; Right _ -> false }
-exited : Int -> ProcessOutcome -> Bool
-exited code outcome = case outcome of { Exited actual cleanup -> actual == code && cleanup == 0; _ -> false }
-cancelled : Int -> ProcessOutcome -> Bool
-cancelled reason outcome = case outcome of { Cancelled actual cleanup -> actual == reason && cleanup == 0; _ -> false }
-timedOut : ProcessOutcome -> Bool
-timedOut outcome = case outcome of { TimedOut cleanup -> cleanup == 0; _ -> false }
+errorIs :: forall a. Int -> Either AsyncError a -> Bool
+errorIs code result = case result of { Left error -> errorCode error == code; Right _ -> False }
+exited :: Int -> ProcessOutcome -> Bool
+exited code outcome = case outcome of { Exited actual cleanup -> actual == code && cleanup == 0; _ -> False }
+cancelled :: Int -> ProcessOutcome -> Bool
+cancelled reason outcome = case outcome of { Cancelled actual cleanup -> actual == reason && cleanup == 0; _ -> False }
+timedOut :: ProcessOutcome -> Bool
+timedOut outcome = case outcome of { TimedOut cleanup -> cleanup == 0; _ -> False }
 args2 a b = (:) a ((:) b [])
 args3 a b c = (:) a ((:) b ((:) c []))
 args4 a b c d = (:) a ((:) b ((:) c ((:) d [])))
@@ -27,7 +28,7 @@ assertFile path expected = do { actual <- readFile path; assert (eqString actual
 absent path = do { found <- fileExists path; assert (L.not found) ("unexpected launch: " ++ path) }
 -- A bounded await services admission/timers while waiting for child readiness.
 -- The child and outer harness both have watchdogs; no timing is a pass oracle.
-ready : ProcessScope -> ProcessHandle -> String -> IO ()
+ready :: ProcessScope -> ProcessHandle -> String -> IO ()
 ready scope handle path = do
  found <- fileExists path
  if found then ioReturn () else do
@@ -85,7 +86,7 @@ dynamic helper work = do
 events helper work = do
  result <- withProcessScope (ScopeOptions 1 1 2) (\scope -> do
   empty <- poll scope
-  assert (case empty of { Right Nothing -> true; _ -> false }) "empty scope poll"
+  assert (case empty of { Right Nothing -> True; _ -> False }) "empty scope poll"
   handle <- launch scope (spec helper work "event" (args2 "exit" "7"))
   negativeAwait <- awaitWithin scope handle (ForMilliseconds (0 - 1))
   assert (errorIs 1 negativeAwait) "negative finite await became Forever"
@@ -98,7 +99,7 @@ events helper work = do
     assert (exited 7 outcome && exited 7 repeated) "wait event payload"
    Left error -> processTestFailure (errorMessage error)
   second <- poll scope
-  assert (case second of { Right Nothing -> true; _ -> false }) "completion delivered twice"
+  assert (case second of { Right Nothing -> True; _ -> False }) "completion delivered twice"
   repeated <- await scope handle
   assert (exited 7 repeated) "event consumed retained outcome"
   ioReturn (Right ()))
@@ -155,7 +156,7 @@ failureScope helper work = do
   ready scope handle (work ++ "/failure.pid")
   queued <- launch scope (spec helper work "failure-queued" (args2 "mark" (work ++ "/failure.forbidden")))
   ioReturn (Left (AsyncError 99 "body failed")))
- assert (case result of { Left (AsyncError code message) -> code == 99 && eqString message "body failed"; _ -> false }) "scope did not preserve explicit Either failure with successful cleanup"
+ assert (case result of { Left (AsyncError code message) -> code == 99 && eqString message "body failed"; _ -> False }) "scope did not preserve explicit Either failure with successful cleanup"
  absent (work ++ "/failure.forbidden")
  check <- withProcessScope (ScopeOptions 1 1 1) (\scope -> do
   handle <- launch scope (spec helper work "failure-gone" (args2 "assert-gone" (work ++ "/failure.pid")))
@@ -265,12 +266,12 @@ launchFailure work = do
  result <- withProcessScope (ScopeOptions 1 1 1) (\scope -> do
   handle <- launch scope (command (work ++ "/missing-executable") [] (work ++ "/missing.out") (work ++ "/missing.err"))
   outcome <- await scope handle
-  assert (case outcome of { LaunchFailed code cleanup -> code > 0 && cleanup == 0; _ -> false }) "launch error became an exit status"
+  assert (case outcome of { LaunchFailed code cleanup -> code > 0 && cleanup == 0; _ -> False }) "launch error became an exit status"
   ioReturn (Right ()))
  right result
  putStrLn "PASS explicit-launch-failure"
 
-runSelected : String -> String -> IO () -> IO Bool
+runSelected :: String -> String -> IO () -> IO Bool
 runSelected selection label action =
  if eqString selection "" || eqString selection label then do
   action
@@ -296,9 +297,9 @@ main = do
  ranLogs <- runSelected selection "file-backed-large-logs" (logs helper work)
  ranLaunchFailure <- runSelected selection "explicit-launch-failure" (launchFailure work)
  if eqString selection "" then putStrLn "Async.Process: 13 interpreter/native contract cases passed"
- else if ranCapability || ranDynamic || ranEvents || ranQueue ||
-  ranRetention || ranFailureScope || ranClosed || ranCrossScope ||
-  ranTimeouts || ranTransport || ranInheritedEnvironment || ranLogs ||
-  ranLaunchFailure
- then ioReturn ()
- else exitWith 2
+   else if ranCapability || ranDynamic || ranEvents || ranQueue ||
+    ranRetention || ranFailureScope || ranClosed || ranCrossScope ||
+    ranTimeouts || ranTransport || ranInheritedEnvironment || ranLogs ||
+    ranLaunchFailure
+   then ioReturn ()
+   else exitWith 2

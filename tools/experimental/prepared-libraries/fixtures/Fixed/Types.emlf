@@ -1,8 +1,9 @@
+-- mlf:syntax mlf-haskell-v1
 module Fixed.Types (Zebra(..), Alpha(..), Box(..), Poly(..), runPoly) where
-import Prelude
+import MLF.Primitive
 data Zebra = ZLast | ZFirst Int
 data Alpha = AFirst | ALast Bool
 data Box a = Box a
 data Poly = Poly (forall a. a -> a)
-runPoly : Poly -> Int
-runPoly (Poly f) = if f true then f 7 else 0
+runPoly :: Poly -> Int
+runPoly (Poly f) = if f True then f 7 else 0

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.TargetDependencies where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -6,7 +7,7 @@ import qualified Package.Json as J
 import qualified Tests.Basic as H
 import qualified Tests.Packages as P
 
-integration : IO ()
+integration :: IO ()
 integration = H.withScratch (\directory -> do
  manager <- getEnv "MLF_PACKAGE_MANAGER"
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
@@ -21,7 +22,7 @@ integration = H.withScratch (\directory -> do
  writeFile (directory ++ "/app/unrelated/Unrelated.emlf") "module Unrelated where\nunused = 1\n"
  writeFile (directory ++ "/app/mlf-package.json") "{\"format\":1,\"name\":\"target-selection\",\"version\":\"0.1.0\",\"dependencies\":{\"classes\":{\"path\":\"classes\"},\"provider\":{\"path\":\"provider\"},\"unrelated\":{\"path\":\"unrelated\"}},\"executables\":{\"hello\":{\"main\":\"Main.emlf\"}}}"
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport Render\nimport Provider\nmain = putStrLn (render provided)\n"
- P.expect c (O.words "--jobs 1 build") true ""
+ P.expect c (O.words "--jobs 1 build") True ""
  original <- P.report c
  H.assert (S.any (\row -> eqString (J.getText "crate" "" row) "unrelated/0.1.0/library") (J.values (J.get "crates" original))) "default target omitted a package dependency"
  P.runBinary c "42\n"
@@ -29,11 +30,11 @@ integration = H.withScratch (\directory -> do
  -- The unselected package remains part of resolution and the source snapshot,
  -- but an invalid body there must not enter this target's compilation closure.
  writeFile (directory ++ "/app/unrelated/Unrelated.emlf") "module Unrelated where\nunused : Int\nunused = true\n"
- P.expect c (O.words "--jobs 4 build") true ""
+ P.expect c (O.words "--jobs 4 build") True ""
  selected <- P.report c
  H.assert (S.not (S.any (\row -> eqString (J.getText "crate" "" row) "unrelated/0.1.0/library") (J.values (J.get "crates" selected)))) "unselected package was compiled"
  P.runBinary c "42\n"
  -- Selecting a dependency never makes another dependency's namespace visible.
  writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport Unrelated\nmain = printInt unused\n"
- P.expect c (O.words "build") false "selected direct dependency"
+ P.expect c (O.words "build") False "selected direct dependency"
  putStrLn "1 target dependency integration test passed")

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Test.Fixture where
 import Bootstrap.Types
 import qualified Test.Outcome as O
@@ -7,7 +8,7 @@ data Scope = Suite | Case
 data Retention = KeepAll | KeepFailures
 data State = Unacquired | Acquired | SetupFailed | InUse | Released | ReleaseFailed
 data Fixture = Fixture String Scope Retention State
-clean result = case result of { O.Pass -> true; _ -> false }
+clean result = case result of { O.Pass -> True; _ -> False }
 identity (Fixture key _ _ _) = key
 state (Fixture _ _ _ value) = value
 create key scope retention = if stringLength key == 0 then Left "empty fixture ID" else Right (Fixture key scope retention Unacquired)
@@ -26,5 +27,5 @@ release joined result (Fixture key scope retention current) =
   InUse -> Right (Fixture key scope retention (if clean result then Released else ReleaseFailed))
   _ -> Left "fixture release without acquisition or after release"
 retain (Fixture _ _ retention _) primary cleanup = case retention of
- KeepAll -> true
+ KeepAll -> True
  KeepFailures -> S.not (O.successful primary && clean cleanup)

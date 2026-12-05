@@ -1,10 +1,12 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.Data as D
 
-row : Primitive -> String
+row :: Primitive -> String
 row primitive = case P.primitiveSignature primitive of
   (,) variables field ->
     showInt (P.primitiveCode primitive) ++ "\t" ++ P.primitiveName primitive ++ "\t" ++

@@ -1,18 +1,19 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Async.Task as T
 
-wrong : T.Task Int
+wrong :: T.Task Int
 wrong = T.fail (T.AsyncError 901 "unselected guard task ran")
 
-choose : Int -> T.Task Int
+choose :: Int -> T.Task Int
 choose n
   | n >= 0 = T.bind (T.sleep 1) (\_ -> T.pure (n + 1))
   | n >= 0 = wrong
   | panic "unselected function guard predicate ran" = wrong
   | otherwise = wrong
 
-main : IO ()
+main :: IO ()
 main = do
   input <- newIntArray 1 41
   n <- readIntArray input 0

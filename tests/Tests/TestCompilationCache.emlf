@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.TestCompilationCache where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -12,7 +13,7 @@ import qualified Test.Assert as Assert
 -- Real source, checked-target, LLVM and native actions exercise the service.
 -- A small executable emitter additionally counts invocations and injects a
 -- transient failure without replacing the assertions with stored test results.
-main : IO ()
+main :: IO ()
 main = H.withScratch (\scratch -> do
  root <- getEnv "MLF_TEST_SOURCE_ROOT"
  actualRoot <- if eqString root "" then canonicalPath "." else canonicalPath root
@@ -36,7 +37,7 @@ artifact result = case result of
 successful action = ioBind action artifact
 expectHit service path expected = do
  row <- TC.receipt service path
- H.assert (H.eq (J.getBool "cached" false row) expected) ("unexpected artifact reuse: " ++ J.render row)
+ H.assert (H.eq (J.getBool "cached" False row) expected) ("unexpected artifact reuse: " ++ J.render row)
  return row
 sameKey first second = eqString (J.getText "key" "" first) (J.getText "key" "" second)
 commands service = do
@@ -100,23 +101,23 @@ emitterControls service directory llvm target = do
  unsetEnv "MLF_TEST_COMPILATION_PROBE_FAIL"
  producer <- compileProbe service directory 1
  first <- successful (TC.emittedLLVM service producer "--probe-io" [] target 60)
- firstRow <- expectHit service first false
+ firstRow <- expectHit service first False
  repeated <- successful (TC.emittedLLVM service producer "--probe-io" [] target 60)
- repeatedRow <- expectHit service repeated true
+ repeatedRow <- expectHit service repeated True
  count <- countCalls calls
  H.assert (sameKey firstRow repeatedRow && count == 1) "warm emission did not suppress exactly one producer invocation"
 
  differentMode <- successful (TC.emittedLLVM service producer "--probe-program" [] target 60)
- modeRow <- expectHit service differentMode false
+ modeRow <- expectHit service differentMode False
  options <- successful (TC.emittedLLVM service producer "--probe-io" ["--option-a", "--option-b"] target 60)
- optionRow <- expectHit service options false
+ optionRow <- expectHit service options False
  reversed <- successful (TC.emittedLLVM service producer "--probe-io" ["--option-b", "--option-a"] target 60)
- reversedRow <- expectHit service reversed false
+ reversedRow <- expectHit service reversed False
  H.assert (S.not (sameKey firstRow modeRow) && S.not (sameKey optionRow reversedRow)) "emission mode or ordered options were absent from the cache key"
 
  producer2 <- compileProbe service directory 2
  changed <- successful (TC.emittedLLVM service producer2 "--probe-io" [] target 60)
- changedRow <- expectHit service changed false
+ changedRow <- expectHit service changed False
  H.assert (S.not (sameKey firstRow changedRow)) "changed producer bytes reused the old emission"
  count <- countCalls calls
  H.assert (count == 5) "mode, options or producer controls skipped real emission"
@@ -135,9 +136,9 @@ emitterControls service directory llvm target = do
  H.assert (count == 7 && before == after) "failed emission was cached or left the shared-key lock held"
  unsetEnv "MLF_TEST_COMPILATION_PROBE_FAIL"
  repaired <- successful (TC.emittedLLVM service producer2 "--probe-io" [] rejected 60)
- ignored <- expectHit service repaired false
+ ignored <- expectHit service repaired False
  repairedAgain <- successful (TC.emittedLLVM service producer2 "--probe-io" [] rejected 60)
- ignored <- expectHit service repairedAgain true
+ ignored <- expectHit service repairedAgain True
  count <- countCalls calls
  H.assert (count == 8) "transient failure did not recover on the same key"
 
@@ -171,9 +172,9 @@ registeredProducerControl directory compiler llvm = do
    H.contains "test compilation input changed:" err && H.contains "emitter-probe" err)
    ("registered producer change was not rejected at the compilation boundary: " ++ err)
  saved <- J.read (work ++ "/build/build-report.json")
- H.assert (S.not (J.getBool "complete" false saved)) "changed registered producer completed its compilation report"
+ H.assert (S.not (J.getBool "complete" False saved)) "changed registered producer completed its compilation report"
 
-producerChanged : String -> IO ()
+producerChanged :: String -> IO ()
 producerChanged compiler = do
  directory <- canonicalPath "."
  root <- getEnv "MLF_COMPILATION_CACHE_TEST_ROOT"
@@ -189,9 +190,9 @@ producerChanged compiler = do
  producer <- compileProbe service directory 1
  identity <- TC.registerProducer service producer
  first <- successful (TC.emittedLLVMWithIdentity service identity "--probe" [] target 60)
- firstRow <- expectHit service first false
+ firstRow <- expectHit service first False
  warm <- successful (TC.emittedLLVMWithIdentity service identity "--probe" [] target 60)
- warmRow <- expectHit service warm true
+ warmRow <- expectHit service warm True
  count <- countCalls calls
  H.assert (sameKey firstRow warmRow && count == 1) "registered producer warm setup did not reuse emission"
  changed <- compileProbe service directory 2
@@ -242,7 +243,7 @@ backendControls service root directory compiler flags native target = do
        setEnv "MLF_TEST_LINK_FLAGS_FILE" (work ++ "/flags.bin")
        Backends.withBackends (\context -> do
          Backends.inRegisteredCase context "compilation-cache/runtime" "independent runtime observation" (do
-           observed <- Backends.executeNativeSerialized context Backends.IOEntry (Backends.Input input false) source
+           observed <- Backends.executeNativeSerialized context Backends.IOEntry (Backends.Input input False) source
            case Backends.outcome observed of { Left _ -> H.fail "backend cache probe failed"; Right _ -> return () }
            H.assert (eqString (Backends.output observed) expected && eqString (Backends.remaining observed) "")
              "warm backend reused an old runtime observation"
@@ -257,21 +258,21 @@ backendControls service root directory compiler flags native target = do
          H.assert (count == 1) "backend cache probe lost a runtime coordinate")
        emission <- J.read (matrix ++ "/case-0.emission.json")
        linked <- J.read (matrix ++ "/case-0.native.json")
-       H.assert (H.eq (J.getBool "cached" false emission) cached && H.eq (J.getBool "cached" false linked) cached)
+       H.assert (H.eq (J.getBool "cached" False emission) cached && H.eq (J.getBool "cached" False linked) cached)
          "actual backend wrapper did not share checked compilation across groups"
        observation <- J.read (matrix ++ "/case-0-llvm.observation.json")
        H.assert (eqString (J.getText "status" "" observation) "observed") "backend execution did not retain its own observation"
        status <- J.read (matrix ++ "/case-0-llvm.status.json")
        H.assert (J.equal (J.get "exit_code" status) (J.num 0)) "backend observation has no successful process receipt"
        report <- J.read (matrix ++ "/compilation/build-report.json")
-       H.assert (J.getBool "complete" false report) "backend compilation report did not finish"
+       H.assert (J.getBool "complete" False report) "backend compilation report did not finish"
        return ((,) emission linked)
- (,) firstEmission firstNative <- runGroup "backend-first" "11\n" "12\n" false
- (,) secondEmission secondNative <- runGroup "backend-second" "21\n" "22\n" true
+ (,) firstEmission firstNative <- runGroup "backend-first" "11\n" "12\n" False
+ (,) secondEmission secondNative <- runGroup "backend-second" "21\n" "22\n" True
  H.assert (sameKey firstEmission secondEmission && sameKey firstNative secondNative)
    "backend artifact keys retained their invocation directory"
 
-run : String -> IO ()
+run :: String -> IO ()
 run compiler = do
  directory <- canonicalPath "."
  root <- getEnv "MLF_COMPILATION_CACHE_TEST_ROOT"
@@ -281,9 +282,9 @@ run compiler = do
  writeFile source sourceText
  cold <- TC.open root compiler cache (directory ++ "/first-group")
  checked <- TC.checkedSource cold [] source
- checkedRow <- expectHit cold checked false
+ checkedRow <- expectHit cold checked False
  emitted <- successful (TC.emittedLLVM cold compiler "--xmlf-to-llvm-io" [] (checked ++ "/target.xmlf") 60)
- emittedRow <- expectHit cold emitted false
+ emittedRow <- expectHit cold emitted False
  let builder = TC.builder cold
  gc <- TC.gcFlags cold
  windows <- O.isWindows
@@ -295,7 +296,7 @@ run compiler = do
  runtime <- TC.cObject cold native runtimeSource (J.get "runtime" (B.tools builder))
    (S.append (O.words "-O2 -std=c11 -Wall -Wextra -Werror") (S.filter (O.starts "-I") flags))
  linked <- successful (TC.nativeLLVMWithIdentityResult cold native (emitted ++ "/program.ll") [runtime ++ "/object.o"] flags)
- linkedRow <- expectHit cold linked false
+ linkedRow <- expectHit cold linked False
  runNative directory "first-run" linked "41\n" "42\n"
  TC.finish cold
 
@@ -303,37 +304,37 @@ run compiler = do
  -- xMLF, LLVM and runtime object inputs retain content identities.
  warm <- TC.open root compiler cache (directory ++ "/second-group")
  checkedAgain <- TC.checkedSource warm [] source
- checkedWarm <- expectHit warm checkedAgain true
+ checkedWarm <- expectHit warm checkedAgain True
  let target = directory ++ "/relocated.xmlf"
  O.copy (checkedAgain ++ "/target.xmlf") target
  emittedAgain <- successful (TC.emittedLLVM warm compiler "--xmlf-to-llvm-io" [] target 60)
- emittedWarm <- expectHit warm emittedAgain true
+ emittedWarm <- expectHit warm emittedAgain True
  let llvm = directory ++ "/relocated.ll"
  let object = directory ++ "/relocated-runtime.o"
  O.copy (emittedAgain ++ "/program.ll") llvm
  O.copy (runtime ++ "/object.o") object
  warmNative <- TC.nativeIdentity warm flags
  linkedAgain <- successful (TC.nativeLLVMWithIdentityResult warm warmNative llvm [object] flags)
- linkedWarm <- expectHit warm linkedAgain true
+ linkedWarm <- expectHit warm linkedAgain True
  H.assert (sameKey checkedRow checkedWarm && sameKey emittedRow emittedWarm && sameKey linkedRow linkedWarm)
    "cross-directory checked products did not retain their identities"
  runNative directory "second-run" linkedAgain "99\n" "100\n"
 
  writeFile (emittedAgain ++ "/program.ll") "corrupt LLVM"
  emissionRepair <- successful (TC.emittedLLVM warm compiler "--xmlf-to-llvm-io" [] target 60)
- emissionRepairRow <- expectHit warm emissionRepair false
+ emissionRepairRow <- expectHit warm emissionRepair False
  H.assert (sameKey emittedRow emissionRepairRow) "LLVM corruption did not rebuild the same artifact"
  executable <- O.executable (linkedAgain ++ "/program")
  writeFile executable "corrupt native program"
  nativeRepair <- successful (TC.nativeLLVMWithIdentityResult warm warmNative llvm [object] flags)
- nativeRepairRow <- expectHit warm nativeRepair false
+ nativeRepairRow <- expectHit warm nativeRepair False
  H.assert (sameKey linkedRow nativeRepairRow) "native corruption did not rebuild the same artifact"
  runNative directory "repaired-run" nativeRepair "6\n" "7\n"
 
  let o0flags = S.append flags ["-O0"]
  o0native <- TC.nativeIdentity warm o0flags
  o0 <- successful (TC.nativeLLVMWithIdentityResult warm o0native llvm [object] o0flags)
- o0row <- expectHit warm o0 false
+ o0row <- expectHit warm o0 False
  H.assert (S.not (sameKey linkedRow o0row)) "different native optimization reused an old executable"
  runNative directory "o0-run" o0 "16\n" "17\n"
 
@@ -342,11 +343,11 @@ run compiler = do
  writeFile extraSource "int mlf_compilation_cache_probe = 1;\n"
  O.run directory [B.clang (TC.builder warm), "-c", extraSource, "-o", extra]
  added <- successful (TC.nativeLLVMWithIdentityResult warm warmNative llvm [object, extra] flags)
- addedRow <- expectHit warm added false
+ addedRow <- expectHit warm added False
  writeFile extraSource "int mlf_compilation_cache_probe = 2;\n"
  O.run directory [B.clang (TC.builder warm), "-c", extraSource, "-o", extra]
  changed <- successful (TC.nativeLLVMWithIdentityResult warm warmNative llvm [object, extra] flags)
- changedRow <- expectHit warm changed false
+ changedRow <- expectHit warm changed False
  H.assert (S.not (sameKey addedRow changedRow)) "changed runtime/helper object bytes reused an executable"
  runNative directory "object-change-run" changed "20\n" "21\n"
 
@@ -365,17 +366,17 @@ run compiler = do
  backendControls warm root directory compiler flags warmNative target
  writeFile source "module Main where\nmain = do { line <- getLine; printInt (readInt line + 2) }\n"
  sourceChanged <- TC.checkedSource warm [] source
- sourceChangedRow <- expectHit warm sourceChanged false
+ sourceChangedRow <- expectHit warm sourceChanged False
  H.assert (S.not (sameKey checkedRow sourceChangedRow)) "source edit reused the checked target"
  writeFile source sourceText
  sourceRestored <- TC.checkedSource warm [] source
- restoredRow <- expectHit warm sourceRestored true
+ restoredRow <- expectHit warm sourceRestored True
  H.assert (sameKey checkedRow restoredRow) "restored source did not reuse its checked target"
  TC.finish warm
 
  fresh <- TC.open root compiler (directory ++ "/private-cold-cache") (directory ++ "/fresh-group")
  freshChecked <- TC.checkedSource fresh [] source
- freshRow <- expectHit fresh freshChecked false
+ freshRow <- expectHit fresh freshChecked False
  H.assert (sameKey checkedRow freshRow) "fresh-store control changed the semantic key"
  TC.finish fresh
  putStrLn "PASS checked test compilation service"

@@ -1,4 +1,5 @@
-make : forall a. AsyncScope -> IO (Completion a)
+-- mlf:syntax mlf-haskell-v1
+make :: forall a. AsyncScope -> IO (Completion a)
 make scope = asyncNewCompletion scope ioReturn (panic "unexpected cell capacity")
 
 main = do
