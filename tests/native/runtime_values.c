@@ -186,26 +186,72 @@ static MlfValue *consume_captures(MlfEnv *env, MlfValue *argument) {
     return mlf_constructor2(73, first, last);
 }
 
+static MlfValue *generated_private_thunk(MlfCode code, unsigned count) {
+    size_t index = ((size_t)count + 3) >> 1;
+    void *memory = count >= 1 && count <= 28 ? mlf_compact_pending[index] : NULL;
+    if (!memory) return mlf_thunk_new(code, count);
+    void *next;
+    memcpy(&next, memory, sizeof next);
+    mlf_compact_pending[index] = next;
+    uint64_t tag = 3, width = count;
+    void *env = (unsigned char *)memory + 24;
+    memcpy(memory, &tag, sizeof tag);
+    memcpy((unsigned char *)memory + 8, &code, sizeof code);
+    memcpy((unsigned char *)memory + 16, &env, sizeof env);
+    memcpy(env, &width, sizeof width);
+    return (MlfValue *)memory;
+}
+
 static void private_thunks(void) {
-    const unsigned counts[] = {0, 1, 2, 17, 513};
+    unsigned counts[32];
+    for (unsigned i = 0; i <= 30; ++i) counts[i] = i;
+    counts[31] = 513;
     for (unsigned c = 0; c < sizeof counts / sizeof *counts; ++c) {
-        private_count = counts[c]; calls = 0;
-        MlfValue *entry = mlf_thunk_new(consume_captures, private_count);
-        MlfEnv *env;
-        memcpy(&env, (const unsigned char *)entry + 16, sizeof env);
-        MlfValue *answer = mlf_integer("9223372036854775807");
-        require(((uintptr_t)answer & 3u) == 0u && (uintptr_t)answer > 6u, "private capture payload is not boxed");
-        for (unsigned i = 0; i < private_count; ++i)
-            mlf_env_set(env, i, i == 0 || i + 1 == private_count ? answer : mlf_thunk(poison, NULL));
-        GC_gcollect();
-        MlfValue *result = mlf_force(entry);
-        require(calls == 1 && mlf_force(entry) == result, "private thunk was reexecuted");
-        if (private_count) {
-            require(mlf_field(result, 0) == answer && mlf_field(result, 1) == answer, "private captures lost across collection");
-            for (unsigned i = 0; i < private_count; ++i) {
-                MlfValue *slot;
-                memcpy(&slot, (const unsigned char *)env + 8 + i * sizeof slot, sizeof slot);
-                require(slot == NULL, "consumed private capture retained");
+        private_count = counts[c];
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            calls = 0;
+#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
+            if (pass == 1 && private_count >= 1 && private_count <= 28 && !GC_get_all_interior_pointers())
+                require(mlf_compact_pending[((size_t)private_count + 3) >> 1] != NULL,
+                        "compact thunk batch head unexpectedly empty");
+#endif
+            MlfValue *entry = pass == 0
+                ? mlf_thunk_new(consume_captures, private_count)
+                : generated_private_thunk(consume_captures, private_count);
+#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
+            if (private_count >= 1) {
+                size_t size = 32 + (size_t)private_count * sizeof(MlfValue *);
+                if (!GC_get_all_interior_pointers()) {
+                    if (private_count <= 28) {
+                        size_t index = (size - 1) / 16;
+                        require(index == (((size_t)private_count + 3) >> 1), "compact thunk index formula mismatch");
+                        require(GC_size(entry) == (index + 1) * 16, "compact thunk bucket size mismatch");
+                    } else {
+                        require(GC_size(entry) >= size, "oversized thunk allocation too small");
+                    }
+                } else {
+                    for (size_t head = 0; head < 17; ++head)
+                        require(mlf_compact_pending[head] == NULL, "interior-pointer mode populated compact thunk batch");
+                    require(GC_size(entry) >= size + 1, "interior-pointer thunk lost end padding");
+                }
+            }
+#endif
+            MlfEnv *env;
+            memcpy(&env, (const unsigned char *)entry + 16, sizeof env);
+            MlfValue *answer = mlf_integer("9223372036854775807");
+            require(((uintptr_t)answer & 3u) == 0u && (uintptr_t)answer > 6u, "private capture payload is not boxed");
+            for (unsigned i = 0; i < private_count; ++i)
+                mlf_env_set(env, i, i == 0 || i + 1 == private_count ? answer : mlf_thunk(poison, NULL));
+            GC_gcollect();
+            MlfValue *result = mlf_force(entry);
+            require(calls == 1 && mlf_force(entry) == result, "private thunk was reexecuted");
+            if (private_count) {
+                require(mlf_field(result, 0) == answer && mlf_field(result, 1) == answer, "private captures lost across collection");
+                for (unsigned i = 0; i < private_count; ++i) {
+                    MlfValue *slot;
+                    memcpy(&slot, (const unsigned char *)env + 8 + i * sizeof slot, sizeof slot);
+                    require(slot == NULL, "consumed private capture retained");
+                }
             }
         }
     }
