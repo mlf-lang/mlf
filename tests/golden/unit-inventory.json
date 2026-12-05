@@ -40,6 +40,7 @@
         "checked emission agrees with raw independently checked emission",
         "external xMLF emission still rejects malformed terms",
         "checked emission still enforces IO entry types",
+        "declaration and parameter spines preserve semantics at 6000+ depth",
         "checked witness and compilation constructors are private",
         "strict graph builder agrees with independent insertion",
         "node forcing preserves arbitrary identities and lazy constructor fields",
