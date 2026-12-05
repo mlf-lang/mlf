@@ -3,11 +3,12 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.SourceCrate
-  (Compilation, compile, compileClosed, compileScriptWith, needsBuiltin, close, finish, checkedTerm, sourceType, dictionaryIdentities, nameMap) where {
+  (Compilation, compile, compileClosed, compileScriptWith, sourceProfileKey, needsBuiltin, close, finish, checkedTerm, sourceType, dictionaryIdentities, nameMap) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
   import qualified Bootstrap.Map as M;
+  import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Module as Modules;
   import qualified Bootstrap.Parser as Parser;
   import qualified Bootstrap.SourceFrontend as Compiler;
@@ -29,6 +30,12 @@ module Bootstrap.SourceCrate
     [source] -> not (Compiler.standalone source) && Crate.needsBuiltin mode sources;
     _ -> Crate.needsBuiltin mode sources
   };
+  sourceProfileKey sources = let {
+    row source = Separate.pack [Modules.moduleIdentity source, Lexer.sourceSyntaxName (Modules.sourceSyntax source)]
+  } in case reverse sources of {
+    [] -> Separate.pack [];
+    (:) root dependencies -> Separate.pack [row root, Separate.pack (sortBy compareString (map row dependencies))]
+  };
   compile :: Session.QueryStorage -> PreludeMode -> [] SourceModule ->
     [] ((,) String Artifact.CrateInterface) -> IO (Either CompileError Session.SourceRoot);
   compile storage mode sources interfaces = case sources of {
@@ -39,7 +46,7 @@ module Bootstrap.SourceCrate
       identity = "emlf:source:" ++ owner
     } in if null interfaces && Compiler.standalone root
     then compileScriptWith storage root [] (\program -> do {
-      (,) names lowered <- Compiler.lowerStandalone mode program;
+      (,) names lowered <- Compiler.lowerStandaloneWithProfile (Modules.sourceSyntax root) mode program;
       Right ((,,) (fromMaybe M.empty names) Nothing lowered)
     })
     else case Compiler.atPhase ModuleResolution (traverseEither Separate.cleanParsedSource sources) of {

@@ -43,13 +43,13 @@ def main():
         runner.run('link', [producer['ghc']['path'], *flags, '-rtsopts=ignoreAll', output / 'Main.o',
                    *objects, build / 'host.o', build / 'supervisor.o', '-o', output / 'controls'], timeout=120)
         runner.run('controls', [output / 'controls'],
-                   expected=b'Parser satisfy controls: 7560 complete result cases; 11 demand checks\n', timeout=120)
+                   expected=b'Parser satisfy controls: 10080 complete result cases; 11 demand checks\n', timeout=120)
         for path, digest in record['inputs'].items():
             if sha(path) != digest:
                 raise ValueError('test input changed: ' + path)
         authenticate_build(receipt, build / 'bin')
         record.update(complete=True, control_binary_sha256=sha(output / 'controls'))
-        print('PASS parser satisfy: 7560 complete result cases; 11 demand checks')
+        print('PASS parser satisfy: 10080 complete result cases; 11 demand checks')
     except BaseException as error:
         record['error'] = {'type': type(error).__name__, 'message': str(error)}
         raise

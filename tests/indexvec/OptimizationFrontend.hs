@@ -28,6 +28,7 @@ stateView (Parsec.ParseState file tokens finish syntax owner packageName endpoin
     profile T.LegacyEmlfV1 = (0 :: Int)
     profile T.SharedHaskellV1 = 1
     profile T.MetadataSyntax = 2
+    profile T.MlfHaskellV1 = 3
 
 sameResult (Parsec.PSuccess a end consumed) (Parsec.PSuccess b other consumedOther) =
   Equality.eqSExpr a b && stateView end == stateView other && consumed == consumedOther
@@ -137,7 +138,7 @@ operatorChecks = do
         ["+","bad"],["M",".+","bad"],["++"],["x",")"],[":",")"]]
       inputs = errors ++ [reference ++ [")"] ++ replicate n "tail"
         | reference <- references, n <- [0,1,256]]
-  forM_ [T.LegacyEmlfV1,T.SharedHaskellV1,T.MetadataSyntax] $ \syntax ->
+  forM_ [T.LegacyEmlfV1,T.SharedHaskellV1,T.MetadataSyntax, T.MlfHaskellV1] $ \syntax ->
     forM_ inputs $ \input -> do
       let state = stateFor syntax input
       forM_ [id,Parsec.pTry] $ \attempt ->

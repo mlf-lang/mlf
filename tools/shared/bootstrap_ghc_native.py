@@ -6,11 +6,13 @@ Cold, separate caches only: this driver does not manufacture or seed artifacts.
 """
 from __future__ import annotations
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import signal
 import time
@@ -209,6 +211,21 @@ def verify_native_dependencies(report, tools, artifacts, worker_results, crate, 
             'selected native crate objects differ from actual linker arguments')
 
 
+_source_rules = runpy.run_path(str(ROOT / 'tools/shared/build.py'))
+source_header = _source_rules['source_header']
+
+
+def source_profile(path, data):
+    return _source_rules['inspect_source'](path, data.decode('utf-8'))[0]
+
+
+def read_crate_source(path, digest, *, entry=False):
+    # Authenticate the same bytes used to read both the marker and the name.
+    data = Path(path).read_bytes()
+    require(hashlib.sha256(data).hexdigest() == digest, 'crate source changed during verification')
+    return source_header(path, data.decode('utf-8'), entry=entry)
+
+
 def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_packages, expected_targets, pkg, expected_crates, source_root):
     report_file = regular(stage / 'build-report.json')
     report = read(report_file)
@@ -378,11 +395,10 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
         for name, value in sources.items():
             path = value.get('path')
             require(path in reviewed_sources and value.get('sha256') == reviewed_sources[path][0], 'unreviewed crate source')
-            text = Path(path).read_text()
-            match = re.search(r'^\s*module\s+([A-Z][A-Za-z0-9_.\']*)', text, re.M)
-            require(match is not None and match.group(1) == name, 'source module name mismatch')
-            syntax = 'shared-haskell-v1' if re.search(r'^--\s*mlf:syntax shared-haskell-v1\s*$', text, re.M) else 'legacy-emlf-v1'
-            require(value.get('syntax') == syntax, 'crate source syntax mismatch')
+            declared, profile = read_crate_source(path, value['sha256'],
+                                                  entry=job['kind'] == 'target' and name == planned['entry'])
+            require(declared == name, 'source module name mismatch')
+            require(profile == value.get('syntax'), 'crate source syntax mismatch')
         crate_dependencies = []
         predecessor_crates = []
         for dependency in job.get('dependencies', []):

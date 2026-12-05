@@ -429,9 +429,16 @@ module Bootstrap.CrateArtifact where {
         (eqList eqString (sortStrings (map fst (crateImports iface)))
            (sortStrings (crateModules iface)))
         "crate module reach inventory differs from owned modules";
-      traverseEither Separate.validModuleName (crateModules iface);
-      traverseEither (\((,) _ modules) -> traverseEither Separate.validModuleName modules)
-        (crateImports iface);
+      -- Only the actual entry may own an anonymous module. A library or
+      -- another module's import row cannot claim the private script owner.
+      let { validOwner name = if eqString name Modules.scriptOwner
+              then ensure (eqString (crateEntry iface) (definitionName (crateId iface)
+                     (Modules.Entity name "<crate-entry>" Modules.Value))) "anonymous module must own the crate entry"
+              else Separate.validModuleName name;
+            validReach ((,) owner names) = traverseEither
+              (\name -> if eqString name owner then validOwner name else Separate.validModuleName name) names };
+      traverseEither validOwner (crateModules iface);
+      traverseEither validReach (crateImports iface);
       traverseEither (validateOwnExportNamed (definitionNameEncoded (Separate.compactName (crateId iface))) iface (exportInventory iface))
         (concatMap snd (crateExports iface));
       traverseEither

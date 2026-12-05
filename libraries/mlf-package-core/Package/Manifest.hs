@@ -115,8 +115,8 @@ module Package.Manifest where {
   sourceSyntaxExpectation value fallback = J.getText "source-syntax" fallback value;
   validateSourceSyntax expected source =
     do {
-      O.require (S.elem eqString expected ((:) "" (O.words "legacy-emlf-v1 shared-haskell-v1")))
-        "unsupported source-syntax; expected legacy-emlf-v1 or shared-haskell-v1";
+      O.require (S.elem eqString expected ((:) "" (O.words "legacy-emlf-v1 shared-haskell-v1 mlf-haskell-v1")))
+        "unsupported source-syntax; expected legacy-emlf-v1, shared-haskell-v1 or mlf-haskell-v1";
       text <- readFile source;
       case Lexer.sourceSyntax source text of {
         Left error -> O.fatal error;

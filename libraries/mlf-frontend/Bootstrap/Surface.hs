@@ -744,6 +744,9 @@ module Bootstrap.Surface where {
     SLazyPattern inner -> lazyVariables inner;
     _ -> map Left (patternVariables pattern)
   };
+  packPatternVariables :: [] String -> SExpr;
+  packPatternVariables variables = foldr (\n rest -> SApp (SApp (SConstructor "(,)") (SVar n)) rest)
+    (SConstructor "()") variables;
   lazyPatternBindings :: DataEnv -> SExpr -> SPattern -> SExpr -> Fresh SExpr;
   lazyPatternBindings env value pattern body =
     if isVariable pattern then freshPure (bindPattern value pattern body)

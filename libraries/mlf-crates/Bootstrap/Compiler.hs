@@ -65,9 +65,12 @@ module Bootstrap.Compiler
     }
   };
   compileStandalone :: PreludeMode -> SourceModule -> IO (Either CompileError Compilation);
-  compileStandalone mode root = case atPhase Parsing (P.standaloneProgram root) of {
-    Left err -> ioReturn (Left err);
-    Right program -> compileProgramWithPrelude mode program
+  compileStandalone mode root = case Modules.sourceSyntax root of {
+    MlfHaskellV1 -> compileLinked mode [root];
+    _ -> case atPhase Parsing (P.standaloneProgram root) of {
+      Left err -> ioReturn (Left err);
+      Right program -> compileProgramWithPrelude mode program
+    }
   };
   compileLinked :: PreludeMode -> [] SourceModule -> IO (Either CompileError Compilation);
   compileLinked = Source.compileClosed Session.MemoryQueries;

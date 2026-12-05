@@ -317,6 +317,7 @@ def fixture_roots():
         if typ=='Int':return ('int',-(3*seed+7))
         if typ=='Double':return ('bits',seed)
         if typ=='Bool':return n(7 if seed%2 else 6)
+        if typ=='SourceSyntax':return n(216)
         if typ=='Primitive':return n(32,('int',131))
         if typ=='RawUnitObject':return n(241,sample('UnitInterface',seed),sample('XTerm',seed+1))
         if typ=='InterfaceInstance':

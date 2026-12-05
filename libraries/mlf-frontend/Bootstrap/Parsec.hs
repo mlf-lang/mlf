@@ -275,11 +275,12 @@ module Bootstrap.Parsec where {
          });
   pBySyntax :: forall a. Parser a -> Parser a -> Parser a;
   pBySyntax shared legacy =
-    pBind pSourceSyntax
-      (\syntax ->
-         case syntax of {
-           SharedHaskellV1 -> shared;
-           LegacyEmlfV1 -> legacy;
-           MetadataSyntax -> legacy
-         })
+    byProfile isSharedSyntax shared legacy;
+  byProfile :: forall a. (SourceSyntax -> Bool) -> Parser a -> Parser a -> Parser a;
+  byProfile predicate yes no =
+    pBind pSourceSyntax (\syntax -> if predicate syntax then yes else no);
+  bySurface :: forall a. Parser a -> Parser a -> Parser a;
+  bySurface = byProfile isHaskellSurfaceSyntax;
+  byMlfHaskell :: forall a. Parser a -> Parser a -> Parser a;
+  byMlfHaskell = byProfile isMlfHaskellSyntax
 }

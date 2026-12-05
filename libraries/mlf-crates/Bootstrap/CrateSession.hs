@@ -163,8 +163,9 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       case do {
              boundValueShared20 <- dependencies;
              case boundValueShared20 of {
-               (,) updated loaded ->
+               (,) packageSpec loaded ->
                  do {
+                   updated <- Crate.bindSourceEntry packageSpec sources;
                    prepared <- Crate.prepareFileCrate preparedFileCrate updated loaded sources;
                    Right ((,,) updated loaded prepared)
                  }
@@ -177,7 +178,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
             case result of {
               Left message ->
                 let {
-                  names = Crate.compilationNames (fileModules prepared)
+                  names = Crate.sourceCompilationNames (Crate.specEntry updated) sources (fileModules prepared)
                 } in
                 let {
                   diagnostics =
@@ -208,7 +209,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   } in case Crate.prepareFileCratePhased preparedFileCrate spec interfaces sources of {
     Left err -> ioReturn (Left err);
     Right prepared -> compilePreparedSourceRoot storage spec interfaces
-      (Crate.compilationNames (fileModules prepared)) prepared
+      (Crate.sourceCompilationNames entry sources (fileModules prepared)) prepared
   };
 
   -- Group inference reports can already carry a CompilerCore phase. Recover it
