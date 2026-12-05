@@ -38,45 +38,62 @@ module Bootstrap.Constraint where {
     SharedEnvironments _ -> SharedEnvironments table; BatchedEnvironments _ -> BatchedEnvironments table;
     SeparateEnvironments -> SeparateEnvironments
   };
+  data FlushCache = NoFlushCache | FlushedSolver Solver Int ([] Int);
   data Generate a = Generate (Generation -> Either String ((,) a Generation)) |
-    WithCandidates ((Graph -> [] ((,) Int Int) -> [] SolveStep -> Either String Solver) ->
-      CandidateMemo -> Generation -> Either String ((,,) a Generation CandidateMemo));
-  runWithSolver solveGraph memo action state = case action of {
+    WithCandidates (Bool ->
+      (Graph -> [] ((,) Int Int) -> [] SolveStep -> Either String Solver) ->
+      CandidateMemo -> FlushCache -> Generation ->
+      Either String ((,,,) a Generation CandidateMemo FlushCache));
+  runWithSolver incremental solveGraph memo cache action state = case action of {
     Generate f -> case f state of {
       Left message -> Left message;
-      Right ((,) value after) -> Right ((,,) value after memo)
+      Right ((,) value after) -> Right ((,,,) value after memo cache)
     };
-    WithCandidates f -> f solveGraph memo state
+    WithCandidates f -> f incremental solveGraph memo cache state
   };
-  runWithCandidates = runWithSolver Solver.solveGenerated;
-  runGeneration = runUsing Solver.solveGenerated;
+  runWithCandidates memo action state = case runWithSolver False Solver.solveGenerated memo NoFlushCache action state of {
+    Left message -> Left message;
+    Right ((,,,) value after memo2 _) -> Right ((,,) value after memo2)
+  };
+  runGeneration = runUsing False Solver.solveGenerated;
   -- Only a file builder starting with an empty graph owns every node payload.
   -- Callers supplying a Generation retain the ordinary survivor demand order.
-  startGeneration memo action = let { solveGraph = case memo of {
-    SeparateEnvironments -> Solver.solveGenerated;
-    SharedEnvironments _ -> Solver.solveFileGraph;
-    BatchedEnvironments _ -> Solver.solveFileGraph
-  } } in runUsing solveGraph memo action (Generation G.emptyGraph [] []);
-  runUsing solveGraph memo action state = case runWithSolver solveGraph memo action state of {
+  startGeneration memo action = case startGenerationWithCache memo action of {
     Left message -> Left message;
     Right ((,,) value after _) -> Right ((,) value after)
+  };
+  startGenerationWithCache memo action = let {
+    incremental = case memo of {
+      SeparateEnvironments -> False;
+      SharedEnvironments _ -> True;
+      BatchedEnvironments _ -> True
+    };
+    solveGraph = if incremental then Solver.solveFileGraph else Solver.solveGenerated
+  } in case runWithSolver incremental solveGraph memo NoFlushCache action (Generation G.emptyGraph [] []) of {
+    Left message -> Left message;
+    Right ((,,,) value after _ cache) -> Right ((,,) value after cache)
+  };
+  runUsing incremental solveGraph memo action state = case runWithSolver incremental solveGraph memo NoFlushCache action state of {
+    Left message -> Left message;
+    Right ((,,,) value after _ _) -> Right ((,) value after)
   };
   runGenerate action state = runGeneration SeparateEnvironments action state;
   generatePure :: forall a. a -> Generate a;
   generatePure value = Generate (\state -> Right ((,) value state));
   generateBind :: forall a b. Generate a -> (a -> Generate b) -> Generate b;
-  generateBind action next = WithCandidates (\solveGraph memo state ->
-    case runWithSolver solveGraph memo action state of {
+  generateBind action next = WithCandidates (\incremental solveGraph memo cache state ->
+    case runWithSolver incremental solveGraph memo cache action state of {
       Left message -> Left message;
-      Right ((,,) value after memo2) -> seq after (runWithSolver solveGraph memo2 (next value) after)
+      Right ((,,,) value after memo2 cache2) ->
+        seq after (runWithSolver incremental solveGraph memo2 cache2 (next value) after)
     });
   -- Lexical binders cannot change a declaration slot. A declaration binder
   -- installs a different slot table, whose memo lives only inside its body.
-  withDeclarationScope action = WithCandidates (\solveGraph memo state -> case memo of {
-    SeparateEnvironments -> runWithSolver solveGraph SeparateEnvironments action state;
-    _ -> case runWithSolver solveGraph (replaceCandidateTable memo emptyScopeOwnerTable) action state of {
+  withDeclarationScope action = WithCandidates (\incremental solveGraph memo cache state -> case memo of {
+    SeparateEnvironments -> runWithSolver incremental solveGraph SeparateEnvironments cache action state;
+    _ -> case runWithSolver incremental solveGraph (replaceCandidateTable memo emptyScopeOwnerTable) cache action state of {
       Left message -> Left message;
-      Right ((,,) value after _) -> Right ((,,) value after memo)
+      Right ((,,,) value after _ cache2) -> Right ((,,,) value after memo cache2)
     }
   });
   instance Functor Generate where {
@@ -108,31 +125,71 @@ module Bootstrap.Constraint where {
   strictGraph :: Graph -> Graph;
   strictGraph graph = G.strictGraph graph;
   setGraph graph =
-    Generate
-      (\state ->
-         case state of {
-           Generation _ eqs es ->
-             let {
-               strict = strictGraph graph
-             } in
-             seq strict (Right ((,) () (Generation strict eqs es)))
-         });
+    WithCandidates (\_ _ memo _ state ->
+      case state of {
+        Generation _ eqs es ->
+          let { strict = strictGraph graph } in
+          seq strict (Right ((,,,) () (Generation strict eqs es) memo NoFlushCache))
+      });
+  setGraphPreserving graph =
+    Generate (\state ->
+      case state of {
+        Generation _ eqs es ->
+          let { strict = strictGraph graph } in
+          seq strict (Right ((,) () (Generation strict eqs es)))
+      });
+  setGraphPreservingFrom start graph =
+    WithCandidates (\_ _ memo cache state ->
+      case state of {
+        Generation _ eqs es ->
+          let {
+            strict = strictGraph graph;
+            nextCache = case cache of {
+              NoFlushCache -> NoFlushCache;
+              FlushedSolver _ base _ -> if start >= base then cache else NoFlushCache
+            }
+          } in
+          seq strict (Right ((,,,) () (Generation strict eqs es) memo nextCache))
+      });
+  setGraphWithExports exports graph =
+    WithCandidates (\_ _ memo cache state ->
+      case state of {
+        Generation _ eqs es ->
+          let {
+            strict = strictGraph graph;
+            nextCache = case cache of {
+              NoFlushCache -> NoFlushCache;
+              FlushedSolver solved base previous ->
+                if all (\k -> k < base) exports then FlushedSolver solved base (append exports previous)
+                else NoFlushCache
+            }
+          } in
+          seq strict (Right ((,,,) () (Generation strict eqs es) memo nextCache))
+      });
   newNode tag parent flag =
     do {
       graph <- getGraph;
       case G.newNode tag parent flag graph of {
         (,) identity next ->
           do {
-            setGraph next;
+            setGraphPreserving next;
             seq identity (return identity)
           }
       }
     };
   setNode identity node =
-    do {
-      graph <- getGraph;
-      setGraph (G.setNode identity node graph)
-    };
+    WithCandidates (\_ _ memo cache state ->
+      case state of {
+        Generation graph eqs es ->
+          let {
+            strict = strictGraph (G.setNode identity node graph);
+            nextCache = case cache of {
+              NoFlushCache -> NoFlushCache;
+              FlushedSolver _ base _ -> if identity >= base then cache else NoFlushCache
+            }
+          } in
+          seq strict (Right ((,,,) () (Generation strict eqs es) memo nextCache))
+      });
   -- Source names remain hygienic environment keys. Only the target display
   -- hint is encoded; fresh numeric identities still determine binding.
   targetHintTail :: String -> Int -> Bool;
@@ -154,7 +211,7 @@ module Bootstrap.Constraint where {
       case G.freshId graph of {
         (,) identity next ->
           do {
-            setGraph next;
+            setGraphPreserving next;
             seq identity (return (XName identity (targetNameHint hint)))
           }
       }
@@ -163,18 +220,31 @@ module Bootstrap.Constraint where {
     do {
       graph <- getGraph;
       case G.freshId graph of {
-        (,) identity next -> do { setGraph next; return identity }
+        (,) identity next -> do { setGraphPreserving next; return identity }
       }
     };
   -- All pending instance sources are completed children, closed declarations,
   -- or frozen exports. Recursive assumptions contribute equalities only.
   -- Keep the surrounding unfinished graph unnormalized across this boundary.
   flushGeneration :: Generate ();
-  flushGeneration = WithCandidates (\solveGraph memo state -> case state of {
-    Generation graph eqs es -> do {
+  flushGeneration = WithCandidates (\incremental solveGraph memo cache state -> case state of {
+    Generation graph eqs es -> if incremental then do {
+      solved <- case cache of {
+        NoFlushCache -> solveGraph graph (reverse eqs) (reverse es);
+        FlushedSolver previous _ exports ->
+          Solver.continueFileGraph previous exports graph (reverse eqs) (reverse es)
+      };
+      let {
+        nextGraph = Solver.solverGraph solved;
+        nextCache = if IM.size (G.nodes nextGraph) >= 256
+          then FlushedSolver solved (G.nextId nextGraph) []
+          else NoFlushCache
+      };
+      Right ((,,,) () (Generation nextGraph [] []) memo nextCache)
+    } else do {
       solved <- solveGraph graph (reverse eqs) (reverse es);
       finished <- Solver.finish solved;
-      Right ((,,) () (Generation finished [] []) memo)
+      Right ((,,,) () (Generation finished [] []) memo NoFlushCache)
     }
   });
   equality a b =
@@ -349,11 +419,12 @@ module Bootstrap.Constraint where {
   -- solver prepares and validates the same initial graph before using it.
   generateAndSolveFileProgram :: SProgram -> Either String ((,) Constraints Solver);
   generateAndSolveFileProgram program = do {
-    constraints <- generateUncheckedProgramWith (SharedEnvironments emptyScopeOwnerTable) program;
-    solved <- solveFileConstraints constraints;
+    (,) constraints cache <- generateUncheckedProgramWithCache (SharedEnvironments emptyScopeOwnerTable) program;
+    solved <- solveFileConstraintsWithCache cache constraints;
     Right ((,) constraints solved)
   };
-  generateUncheckedProgramWith memo program =
+  generateUncheckedProgramWith memo program = mapEither fst (generateUncheckedProgramWithCache memo program);
+  generateUncheckedProgramWithCache memo program =
     case program of {
       SClassProgram _ _ _ _ ->
         Left "class declarations must be translated before constraint generation";
@@ -363,10 +434,10 @@ module Bootstrap.Constraint where {
           lowered <- Surface.lowerExpression expression;
           validateAnnotations datatypes lowered;
           result <-
-            startGeneration memo (build datatypes M.empty Nothing M.empty (desugar lowered));
+            startGenerationWithCache memo (build datatypes M.empty Nothing M.empty (desugar lowered));
           case result of {
-            (,) typed (Generation graph eqs es) ->
-              Right (Constraints graph typed (reverse eqs) (reverse es))
+            (,,) typed (Generation graph eqs es) cache ->
+              Right ((,) (Constraints graph typed (reverse eqs) (reverse es)) cache)
           }
         }
     };
@@ -424,7 +495,7 @@ module Bootstrap.Constraint where {
   };
   resolveCandidateEnvironment = resolveCandidateEnvironmentIn M.empty;
   resolveCandidateEnvironmentIn imported env gen (CandidateEnvironment owner refs) =
-    WithCandidates (\_ memo state -> do {
+    WithCandidates (\_ _ memo cache state -> do {
       -- Only declaration references belong to a module's immutable base.
       ensure (all (compose isDeclarationRef snd) refs) "lexical binding in module evidence environment";
       let {
@@ -432,13 +503,13 @@ module Bootstrap.Constraint where {
         fresh rows = ResolvedCandidateEnvironment gen rows
       };
       case memo of {
-        SeparateEnvironments -> mapEither (\rows -> (,,) (fresh rows) state memo) resolve;
+        SeparateEnvironments -> mapEither (\rows -> (,,,) (fresh rows) state memo cache) resolve;
         _ -> let { table = candidateTable memo } in case Dependency.lookupScopeOwner owner table of {
-          Just shared -> Right ((,,) shared state memo);
+          Just shared -> Right ((,,,) shared state memo cache);
           Nothing -> do {
             rows <- resolve;
             let { shared = fresh rows; next = Dependency.insertScopeOwner owner shared table };
-            seq next (Right ((,,) shared state (replaceCandidateTable memo next)))
+            seq next (Right ((,,,) shared state (replaceCandidateTable memo next) cache))
           }
         }
       }
@@ -449,9 +520,16 @@ module Bootstrap.Constraint where {
   buildIn = buildInWithEvidence M.empty;
   -- Checked file imports that occur only in wanted inventories belong to the
   -- evidence namespace. All public builders begin with an empty inventory.
+  data WantedRoot a = WantedRoot Int Int Bool a;
+  wantedRootOuter (WantedRoot outer _ _ _) = outer;
+  wantedRootGen (WantedRoot _ local _ _) = local;
+  wantedRootImported (WantedRoot _ _ _ m) = m;
+  withCheckedRoot (WantedRoot outer _ _ m) = WantedRoot outer outer True m;
+  withLocalRoot next (WantedRoot outer _ checked m) =
+    if checked then WantedRoot outer outer True m else WantedRoot outer next False m;
   buildInWithEvidence imported datatypes typeScope parent env core =
     generalize parent (\gen root -> withBindingRoot gen (\scopeRoot ->
-      buildCoreUnderIn ((,) scopeRoot imported) datatypes typeScope env gen root core));
+      buildCoreUnderIn (WantedRoot scopeRoot scopeRoot False imported) datatypes typeScope env gen root core));
   generalize :: Maybe Int -> (Int -> Int -> Generate Form) -> Generate Typed;
   generalize parent makeForm = do {
     gen <- newNode (GGen (-1)) parent Flexible;
@@ -469,7 +547,7 @@ module Bootstrap.Constraint where {
     action (outermost graph gen)
   };
   buildUnder :: Int -> DataEnv -> Map String Int -> Int -> BindingEnv -> Core -> Generate Typed;
-  buildUnder root = buildUnderIn ((,) root M.empty);
+  buildUnder root = buildUnderIn (WantedRoot root root False M.empty);
   buildUnderIn scopeRoot datatypes typeScope parent env core =
     generalize (Just parent) (\gen root -> buildCoreUnderIn scopeRoot datatypes typeScope env gen root core);
   buildCore :: DataEnv ->
@@ -644,14 +722,14 @@ module Bootstrap.Constraint where {
     };
     _ -> Nothing
   };
-  fileApplication specialized ordinary = WithCandidates (\solveGraph memo state ->
-    runWithSolver solveGraph memo (case memo of {
+  fileApplication specialized ordinary = WithCandidates (\incremental solveGraph memo cache state ->
+    runWithSolver incremental solveGraph memo cache (case memo of {
       SeparateEnvironments -> ordinary;
       _ -> specialized
     }) state);
   -- A complete first-order producer can prove that all of these distinct
   -- binders have one closed nominal predicate. Only their type is shared.
-  buildDictionaryPrefix common root = buildDictionaryPrefixIn common ((,) root M.empty);
+  buildDictionaryPrefix common root = buildDictionaryPrefixIn common (WantedRoot root root False M.empty);
   buildDictionaryPrefixIn common scopeRoot datatypes typeScope env gen root names body = let {
     bottom = newNode GBot (Just gen) Flexible;
     setTag tag = setNode root (Node tag (Just gen) Flexible);
@@ -688,7 +766,7 @@ module Bootstrap.Constraint where {
         return (FBindDictionaries (map (\((,,) _ name domain) -> (,) name domain) parameters) value proof)
       };
   buildCoreUnder :: Int -> DataEnv -> Map String Int -> BindingEnv -> Int -> Int -> Core -> Generate Form;
-  buildCoreUnder root = buildCoreUnderIn ((,) root M.empty);
+  buildCoreUnder root = buildCoreUnderIn (WantedRoot root root False M.empty);
   buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
     let {
       child = buildUnderIn scopeRoot datatypes typeScope gen
@@ -744,11 +822,14 @@ module Bootstrap.Constraint where {
           e <- edge (generalization body') result;
           return (FLambda name domain body' e)
         };
-      binding ref = bindingWith (termRefName ref) (bindTerm env ref) (withBoundRef ref);
-      bindingWith hint extend within a b =
+      binding isLocal ref = bindingWith isLocal (termRefName ref) (bindTerm env ref) (withBoundRef ref);
+      bindingWith isLocal hint extend within a b =
         do {
           name <- freshName hint;
-          a' <- child env a;
+          a' <- if isLocal
+            then generalize (Just gen) (\aGen aRoot ->
+              buildCoreUnderIn (withLocalRoot aGen scopeRoot) datatypes typeScope env aGen aRoot a)
+            else child env a;
           b' <- within (child (extend (Poly name (generalization a'))) b);
           e <- edge (generalization b') root;
           return (FBinding name a' b' e)
@@ -791,7 +872,8 @@ module Bootstrap.Constraint where {
         };
         _ -> ordinary
       }) ordinary;
-      verifiedCall source ref count alreadyGround = WithCandidates (\solveGraph memo state -> runWithSolver solveGraph memo (case (,) memo ref of {
+      verifiedCall source ref count alreadyGround = WithCandidates (\incremental solveGraph memo cache state ->
+        runWithSolver incremental solveGraph memo cache (case (,) memo ref of {
         (,) (BatchedEnvironments _) (DeclRef _ _) -> do {
           graph <- getGraph;
           case repeatedDictionaryCall graph source count alreadyGround of {
@@ -965,13 +1047,13 @@ module Bootstrap.Constraint where {
         rest <- edge (generalization remaining) root;
         return (FIntStringCalls operator worker' value valueProof root arms remaining rest)
       };
-      explicit refs = liftResult (mapEither FEvidence (traverseEither (evidenceBindingIn (snd scopeRoot) env) refs));
-      wanted dictionary evidence =
+      explicit refs = liftResult (mapEither FEvidence (traverseEither (evidenceBindingIn (wantedRootImported scopeRoot) env) refs));
+      wanted owner dictionary evidence =
         do {
           resolved <- evidence;
           declaration <- liftResult (D.lookupDatatype datatypes dictionary);
           parameters <-
-            mapM (\parameter -> newNode (G.bottomTag (snd parameter)) (Just (fst scopeRoot)) Flexible)
+            mapM (\parameter -> newNode (G.bottomTag (snd parameter)) (Just owner) Flexible)
               (D.datatypeBinders declaration);
           let {
             ps = M.fromList compareString (zip (D.datatypeParameters declaration) parameters)
@@ -985,7 +1067,7 @@ module Bootstrap.Constraint where {
     } in
     case core of {
       CLocalLambda binder body -> lambdaWith (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) body;
-      CLocalLet binder a b -> bindingWith (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) a b;
+      CLocalLet binder a b -> bindingWith True (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) a b;
       CLocalUse binder -> readBinding (lookupLocal binder env) (failGenerate ("unbound variable: " ++ binderSpelling binder));
       CVar x -> variable (LexicalRef x);
       CGivenScope names body -> do {
@@ -998,7 +1080,7 @@ module Bootstrap.Constraint where {
       CBindDictionaries names body -> buildDictionaryPrefixIn Nothing scopeRoot datatypes typeScope env gen root names body;
       CDeclScope ids enclosed -> case (,) ids enclosed of {
         (,) [i] (CLam x body) -> lambda (DeclRef i x) body;
-        (,) [i] (CLet x a b) -> binding (DeclRef i x) a b;
+        (,) [i] (CLet x a b) -> binding False (DeclRef i x) a b;
         (,) slots (CRec defs body) -> if length slots == length defs
           then withDeclarationScope (buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root
             (zipWith (\i ((,,) n mode rhs) -> (,,) (DeclRef i (termRefName n)) mode rhs) slots defs) body)
@@ -1068,7 +1150,7 @@ module Bootstrap.Constraint where {
                 value <- case (,) key previous of {
                   (,) (Just ((,) c t)) (Just ((,,,) pc pt po old)) ->
                     if not (sameScopeOwner owner po) || not (eqString c pc && eqString t pt) then fresh else do {
-                      resolved <- resolveCandidateEnvironmentIn (snd scopeRoot) env gen candidates;
+                      resolved <- resolveCandidateEnvironmentIn (wantedRootImported scopeRoot) env gen candidates;
                       case (,) old resolved of {
                         (,) (Typed _ (FScopedEvidence (ResolvedCandidateEnvironment previous _)))
                             (ResolvedCandidateEnvironment actual _) ->
@@ -1103,7 +1185,8 @@ module Bootstrap.Constraint where {
                 return ((,) use pending)
               }
             };
-            operands <- WithCandidates (\solveGraph memo state -> runWithSolver solveGraph memo (case memo of {
+            operands <- WithCandidates (\incremental solveGraph memo cache state ->
+              runWithSolver incremental solveGraph memo cache (case memo of {
               BatchedEnvironments _ -> values graph (G.genRoot graph source) (zip arguments domains) Nothing;
               _ -> mapM (\((,) ((,) dictionary candidates) domain) -> do {
               value <- child env (CWantedScope dictionary candidates);
@@ -1152,13 +1235,13 @@ module Bootstrap.Constraint where {
           }) ordinary;
         _ -> ordinary
       };
-      CLet x a b -> binding (LexicalRef x) a b;
+      CLet x a b -> binding True (LexicalRef x) a b;
       CRec defs body -> buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root defs body;
-      CWanted dictionary candidates -> wanted dictionary
+      CWanted dictionary candidates -> wanted (wantedRootOuter scopeRoot) dictionary
         (explicit (map (\((,) role n) -> (,) role (LexicalRef n)) candidates));
-      CWantedRefs dictionary candidates -> wanted dictionary (explicit candidates);
-      CWantedScope dictionary environment -> wanted dictionary
-        (fmap FScopedEvidence (resolveCandidateEnvironmentIn (snd scopeRoot) env gen environment));
+      CWantedRefs dictionary candidates -> wanted (wantedRootOuter scopeRoot) dictionary (explicit candidates);
+      CWantedScope dictionary environment -> wanted (wantedRootGen scopeRoot) dictionary
+        (fmap FScopedEvidence (resolveCandidateEnvironmentIn (wantedRootImported scopeRoot) env gen environment));
       CChecked signature expression ->
         do {
           embedded <- embed datatypes typeScope signature;
@@ -1200,7 +1283,7 @@ module Bootstrap.Constraint where {
           target <- embed datatypes local expected;
           attach gen Rigid target;
           checked <-
-            buildUnderIn scopeRoot datatypes local gen env
+            buildUnderIn (withCheckedRoot scopeRoot) datatypes local gen env
               (desugar (SAnn (directed expected expression) (SAnnotation [] expected)));
           e <- edge (generalization checked) target;
           return
@@ -1386,7 +1469,7 @@ module Bootstrap.Constraint where {
                     [] ((,,) TermRef RecursiveMode Core) -> Core -> Generate Form;
   buildRecursive datatypes typeScope env gen root definitions body = withBindingRoot gen
     (\scopeRoot -> buildRecursiveUnder scopeRoot datatypes typeScope env gen root definitions body);
-  buildRecursiveUnder root = buildRecursiveUnderIn ((,) root M.empty);
+  buildRecursiveUnder root = buildRecursiveUnderIn (WantedRoot root root False M.empty);
   buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root definitions body =
     do {
       let { signed = filter checkedRecursive definitions };
@@ -1430,7 +1513,7 @@ module Bootstrap.Constraint where {
   -- A batch contains only declaration SCCs with no dependency between
   -- members of distinct SCCs. Their pre-existing references must be closed
   -- declarations. Scope and type errors use the established per-SCC order.
-  inferRecursiveGroups root = inferRecursiveGroupsIn ((,) root M.empty);
+  inferRecursiveGroups root = inferRecursiveGroupsIn (WantedRoot root root False M.empty);
   inferRecursiveGroupsIn scopeRoot datatypes typeScope parent signedScope groups = let {
     build scope group = buildRecursiveGroupUnderIn scopeRoot datatypes typeScope scope parent group;
     plan scope group = planRecursiveGroupIn scopeRoot datatypes typeScope scope parent group;
@@ -1453,17 +1536,17 @@ module Bootstrap.Constraint where {
         finishRecursiveGroupsUsing G.materializeSolvedExportBatch scope parent pending
       }
     } in case batch of {
-      (:) _ ((:) _ _) -> WithCandidates (\solveGraph memo state -> case state of {
-        Generation graph [] [] -> if not (closedRecursiveBatchIn (snd scopeRoot) graph scope batch)
-          then runWithSolver solveGraph memo sequential state
-          else runWithSolver solveGraph memo together state;
-        _ -> runWithSolver solveGraph memo sequential state
+      (:) _ ((:) _ _) -> WithCandidates (\incremental solveGraph memo cache state -> case state of {
+        Generation graph [] [] -> if not (closedRecursiveBatchIn (wantedRootImported scopeRoot) graph scope batch)
+          then runWithSolver incremental solveGraph memo cache sequential state
+          else runWithSolver incremental solveGraph memo cache together state;
+        _ -> runWithSolver incremental solveGraph memo cache sequential state
       });
       _ -> sequential
     }
-  } in WithCandidates (\solveGraph memo state -> case memo of {
-    BatchedEnvironments _ -> runWithSolver solveGraph memo candidate state;
-    _ -> runWithSolver solveGraph memo ordinary state
+  } in WithCandidates (\incremental solveGraph memo cache state -> case memo of {
+    BatchedEnvironments _ -> runWithSolver incremental solveGraph memo cache candidate state;
+    _ -> runWithSolver incremental solveGraph memo cache ordinary state
   });
   recursiveDeclarations group = IS.fromList (mapMaybe (\((,,) ref _ _) -> case ref of {
     DeclRef i _ -> Just (V.toInt i); _ -> Nothing
@@ -1647,14 +1730,14 @@ module Bootstrap.Constraint where {
                          Generate ((,) BindingEnv ([] ((,) TermRef RecursiveDefinition)));
   buildRecursiveGroup datatypes typeScope env parent definitions = withBindingRoot parent
     (\scopeRoot -> buildRecursiveGroupUnder scopeRoot datatypes typeScope env parent definitions);
-  buildRecursiveGroupUnder root = buildRecursiveGroupUnderIn ((,) root M.empty);
+  buildRecursiveGroupUnder root = buildRecursiveGroupUnderIn (WantedRoot root root False M.empty);
   buildRecursiveGroupUnderIn scopeRoot datatypes typeScope env parent definitions = do {
     pending <- planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions;
     flushGeneration;
     finishRecursiveGroupsUsing G.materializeSolvedExportBatch env parent [pending]
   };
   data PendingRecursive = PendingRecursive Int ([] ((,,,) TermRef XName Int Int)) ([] ((,) Typed Edge));
-  planRecursiveGroup root = planRecursiveGroupIn ((,) root M.empty);
+  planRecursiveGroup root = planRecursiveGroupIn (WantedRoot root root False M.empty);
   planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions =
     do {
       group <- newNode (GGen (-1)) (Just parent) Flexible;
@@ -1678,7 +1761,11 @@ module Bootstrap.Constraint where {
       };
       bodies <- mapM
         (\((,) ((,,,) declaration _ shared _) ((,,) _ _ rhs)) -> do {
-           let { buildBody = buildUnderIn scopeRoot datatypes typeScope group scope; ordinary = buildBody rhs };
+           let {
+             rhsRoot = case declaration of { DeclRef _ _ -> scopeRoot; _ -> withLocalRoot group scopeRoot };
+             buildBody = buildUnderIn rhsRoot datatypes typeScope group scope;
+             ordinary = buildBody rhs
+           };
            value <- case declaration of {
              DeclRef _ _ -> if not (hasLambdaPrefix 8 rhs) then ordinary else fileApplication (do {
                graph <- getGraph;
@@ -1686,7 +1773,8 @@ module Bootstrap.Constraint where {
                  Nothing -> ordinary;
                  Just ((,,) names body common) -> let { compact = CBindDictionaries names body } in case common of {
                    Nothing -> buildBody compact;
-                   Just _ -> WithCandidates (\solveGraph memo state -> runWithSolver solveGraph memo (case memo of {
+                   Just _ -> WithCandidates (\incremental solveGraph memo cache state ->
+                     runWithSolver incremental solveGraph memo cache (case memo of {
                      BatchedEnvironments _ -> generalize (Just group) (\gen root ->
                        buildDictionaryPrefixIn common scopeRoot datatypes typeScope scope gen root names body);
                      _ -> buildBody compact
@@ -1714,7 +1802,7 @@ module Bootstrap.Constraint where {
       exportedScope = bindTerms env (map (\((,,) _ ((,,,) n name _ export) _) -> (,) n (Poly name export)) members)
     };
     (,) completed next <- liftResult (materialize parent (map request members) graph);
-    setGraph next;
+    setGraphWithExports (map (\((,,) _ ((,,,) _ _ _ export) _) -> export) members) next;
     return ((,) exportedScope (zipWith freeze members completed))
   };
   declareRecursive :: DataEnv ->
@@ -1831,7 +1919,7 @@ module Bootstrap.Constraint where {
                          Int -> Int -> PreparedBranch -> Generate Branch;
   buildPreparedBranch datatypes typeScope env gen root prepared = withBindingRoot gen
     (\scopeRoot -> buildPreparedBranchUnder scopeRoot datatypes typeScope env gen root prepared);
-  buildPreparedBranchUnder root = buildPreparedBranchUnderIn ((,) root M.empty);
+  buildPreparedBranchUnder root = buildPreparedBranchUnderIn (WantedRoot root root False M.empty);
   buildPreparedBranchUnderIn scopeRoot datatypes typeScope env gen root prepared =
     case prepared of {
       PreparedBranch pattern bindings body _ -> do {
@@ -1860,7 +1948,7 @@ module Bootstrap.Constraint where {
         before <- getGraph;
         embedded <- embedDeclaredField datatypes parameters field;
         after <- getGraph;
-        setGraph (pruneEmbedding (G.nextId before) (fst embedded) after);
+        setGraphPreservingFrom (G.nextId before) (pruneEmbedding (G.nextId before) (fst embedded) after);
         -- An external parameter can itself be the entire field root. attach
         -- deliberately leaves its original owner unchanged in that case.
         attach gen Flexible (fst embedded);
@@ -2102,7 +2190,7 @@ module Bootstrap.Constraint where {
       };
       root <- embedType datatypes scope ty;
       after <- getGraph;
-      setGraph (pruneEmbedding start root after);
+      setGraphPreservingFrom start (pruneEmbedding start root after);
       return root
     };
   -- Every allocated identity is below nextId. Preserve the final values of old
@@ -2203,6 +2291,15 @@ module Bootstrap.Constraint where {
   solvePrepared :: Constraints -> Either String Solver;
   solvePrepared = solveConstraintsUsing Solver.solveGenerated;
   solveFileConstraints = solveConstraintsUsing Solver.solveFileGraph;
+  solveFileConstraintsWithCache :: FlushCache -> Constraints -> Either String Solver;
+  solveFileConstraintsWithCache cache constraints = do {
+    solved <- case cache of {
+      NoFlushCache -> Solver.solveFileGraph (initialGraph constraints) (equalities constraints) (solveSteps constraints);
+      FlushedSolver previous _ exports ->
+        Solver.continueFileGraph previous exports (initialGraph constraints) (equalities constraints) (solveSteps constraints)
+    };
+    Solver.finishNormalized solved
+  };
   solveConstraintsUsing solveGraph constraints =
     do {
       solved <- solveGraph (initialGraph constraints) (equalities constraints) (solveSteps constraints);

@@ -1009,7 +1009,9 @@ module Bootstrap.Classes where {
   lowerUnsignedSourceRootUsingNames environmentNames = lowerUnsignedRootAt environmentNames Nothing;
   lowerUnsignedRootAt = lowerUnsignedRootReading (Dependency.valueOccurrences True False);
   lowerUnsignedRootReading = lowerUnsignedRootWithDuplicates (\_ -> Nothing);
-  lowerUnsignedRootWithDuplicates duplicates references environmentNames owner
+  lowerUnsignedRootDirect = lowerUnsignedRootUsing True (\_ -> Nothing);
+  lowerUnsignedRootWithDuplicates = lowerUnsignedRootUsing False;
+  lowerUnsignedRootUsing directLocal duplicates references environmentNames owner
     inventory@(ClassInventory _ ds infos valueScopes _ baseMethodEnv _ _ _) overloads protected name original =
     do {
       body <- freshLift (Surface.lowerExpressionWithData ds original);
@@ -1022,6 +1024,7 @@ module Bootstrap.Classes where {
       reserveSourceNames ((:) name (append (Desugar.allNames body)
         (environmentNames overloads baseMethodEnv environment (map snd candidates))));
       let { usesManaged = protectedReading references valueScopes environment protected body };
+      when (directLocal && usesManaged) (freshFail "local evidence trial skips managed roots");
       let { wanted = inventoryWantedScopes inventory;
             available = case owner of { Nothing -> Dependency.lookupScope name wanted; Just i -> Dependency.scopeAt wanted i }
       };
@@ -1032,7 +1035,7 @@ module Bootstrap.Classes where {
             -- before rendering a grouped dictionary prefix.
             owned = isJust owner && ordinary
       };
-      lowered <- lowerExprInAtWithOwner owned groups Nothing (Dependency.nestedScopes wanted) ds infos environment
+      lowered <- lowerExprUsing directLocal owned groups Nothing (Dependency.nestedScopes wanted) ds infos environment
         (fromMaybe (wantedScope valueScopes candidates) available) body;
       case lowered of {
         (,) rhs wanted -> do {
@@ -1062,7 +1065,9 @@ module Bootstrap.Classes where {
     Fresh ((,) SExpr ([] ((,,) String ([] String) Bool)));
   lowerSourceGroupUnchangedOwned = lowerSourceGroupUsingNames sourceOwnedEnvironmentNames;
   lowerSourceGroupUsingNames environmentNames = lowerSourceGroupUsingSlots environmentNames Nothing;
-  lowerSourceGroupUsingSlots environmentNames declaredSlots inventory overloads protected members =
+  lowerSourceGroupDirect = lowerSourceGroupWithMode True;
+  lowerSourceGroupUsingSlots = lowerSourceGroupWithMode False;
+  lowerSourceGroupWithMode directLocal environmentNames declaredSlots inventory overloads protected members =
     case inventory of {
       ClassInventory _ ds infos valueScopes candidates methods _ _ _ -> do {
         (,) owners original <- freshLift (case Dependency.scopeGeneration valueScopes of {
@@ -1102,11 +1107,14 @@ module Bootstrap.Classes where {
             }) || protectedInScopes valueScopes (M.union compareString declared environment) protected normalized)
           }) members);
         let { groupProtected = any (\flag -> flag) protection };
+        when (directLocal && groupProtected) (freshFail "local evidence trial skips managed groups");
         reserveSourceNames (append (Desugar.allNames surface)
           (environmentNames overloads methods environment (map snd candidates)));
-        planned <- prepareQualified Nothing (inventoryWantedScopes inventory) ds infos environment
+        planned <- prepareQualifiedUsing directLocal (\_ -> Nothing) Nothing (inventoryWantedScopes inventory) ds infos environment
           (wantedIn (Dependency.scopeGeneration valueScopes) (Just GlobalScope) candidates) surface;
         case planned of { (,,) expression plan frames -> do {
+          when (directLocal && not (hasDirectEvidence expression))
+            (freshFail "local evidence trial rewrote no local class seeds");
           wants <- freshLift (Q.slotsAt plan (qualifiedNode expression));
           freshLift (ensure (null wants) "source group leaked ordinary obligations");
           let { bindings = qualifiedTopBindings expression };
@@ -2014,20 +2022,159 @@ module Bootstrap.Classes where {
     Just (QualifiedKnown name _) -> M.singleton callStackScopeKey ((,) (termRefName name) []);
     _ -> M.empty
   };
+  -- Local evidence trials only apply when a declaration contains at least one
+  -- unsigned local binding whose RHS actually contains a class demand seed.
+  hasUnsignedLocalEvidence :: ClassInventory -> Map String ((,) String ([] String)) -> SExpr -> Bool;
+  hasUnsignedLocalEvidence (ClassInventory _ _ _ valueScopes _ methods _ _ _) overloads expression = let {
+    unsignedMode mode = case mode of { InferRecursive -> True; CheckRecursive _ -> False };
+    unsignedRhs rhs = case rhs of {
+      SSignature _ (SAnnotation [] _) -> False;
+      SCallSite _ _ inner -> unsignedRhs inner;
+      _ -> True
+    };
+    signedQualified annotation = case annotation of {
+      SAnnotation [] ty -> not (null (qualifiedClasses ty));
+      _ -> False
+    };
+    rhsQualified rhs = case rhs of {
+      SSignature _ annotation -> signedQualified annotation;
+      SCallSite _ _ inner -> rhsQualified inner;
+      _ -> False
+    };
+    modeQualified mode = case mode of {
+      CheckRecursive annotation -> signedQualified annotation;
+      InferRecursive -> False
+    };
+    overloadedName name = M.member compareString name methods || M.member compareString name overloads;
+    overloadedGlobal i name = overloadedName name || case Dependency.scopeContext valueScopes of {
+      Just (Dependency.ClassContext _ _ read) -> case read i of {
+        Just ((,) classes _) -> not (null classes);
+        Nothing -> False
+      };
+      Nothing -> False
+    };
+    patternSeed pat = case pat of {
+      SStringPattern _ -> True;
+      SOverloadedStringPattern _ _ _ -> True;
+      SIndexedStringPattern _ _ _ -> True;
+      SNestedPattern _ ps -> any patternSeed ps;
+      SAsPattern _ inner -> patternSeed inner;
+      SLocalAsPattern _ inner -> patternSeed inner;
+      SLazyPattern inner -> patternSeed inner;
+      _ -> False
+    };
+    walk inLocal localQual expr = let {
+      statement item = case item of {
+        SDoBind pat e -> (inLocal && patternSeed pat) || walk inLocal localQual e;
+        SDoThen e -> walk inLocal localQual e;
+        SDoLet _ Nothing e -> localQual || walk True localQual e;
+        SDoLet _ (Just annotation) e -> walk False (localQual || signedQualified annotation) e;
+        SDoLetRec defs -> let {
+          nextQual = localQual || any (\((,,) _ mode _) -> modeQualified mode) defs
+        } in any (\((,,) _ mode e) ->
+          if unsignedMode mode then nextQual || walk True nextQual e else walk False nextQual e) defs
+      }
+    } in case expr of {
+      SVar name -> inLocal && overloadedName name;
+      SGlobal i name -> inLocal && overloadedGlobal i name;
+      SLocalLet _ rhs body -> let {
+        nextQual = localQual || rhsQualified rhs;
+        rhsHit = if unsignedRhs rhs then nextQual || walk True nextQual rhs else walk False nextQual rhs
+      } in rhsHit || walk inLocal nextQual body;
+      SLet _ rhs body -> let {
+        nextQual = localQual || rhsQualified rhs;
+        rhsHit = if unsignedRhs rhs then nextQual || walk True nextQual rhs else walk False nextQual rhs
+      } in rhsHit || walk inLocal nextQual body;
+      SLocalRec defs body -> let {
+        nextQual = localQual || any (\((,,) _ mode _) -> modeQualified mode) defs;
+        defsHit = any (\((,,) _ mode rhs) ->
+          if unsignedMode mode then nextQual || walk True nextQual rhs else walk False nextQual rhs) defs
+      } in defsHit || walk inLocal nextQual body;
+      SLetRec defs body -> let {
+        nextQual = localQual || any (\((,,) _ mode _) -> modeQualified mode) defs;
+        defsHit = any (\((,,) _ mode rhs) ->
+          if unsignedMode mode then nextQual || walk True nextQual rhs else walk False nextQual rhs) defs
+      } in defsHit || walk inLocal nextQual body;
+      SDeclScope _ body -> walk inLocal localQual body;
+      SSourceDefinition body -> walk inLocal localQual body;
+      SCallSite _ _ body -> walk inLocal localQual body;
+      SGivenScope _ body -> walk inLocal localQual body;
+      SBindDictionaries _ body -> walk inLocal localQual body;
+      SLocalLambda _ _ body -> walk inLocal localQual body;
+      SLam _ _ body -> walk inLocal localQual body;
+      SApp a b -> walk inLocal localQual a || walk inLocal localQual b;
+      SAnn a _ -> walk inLocal localQual a;
+      SSignature a _ -> walk inLocal localQual a;
+      SChecked _ a -> walk False localQual a;
+      SCase scrutinee branches -> walk inLocal localQual scrutinee ||
+        any (\(SAlternative pat body) -> (inLocal && patternSeed pat) || walk inLocal localQual body) branches;
+      SDo statements body -> inLocal || any statement statements || walk inLocal localQual body;
+      SEquations rows -> any (\((,) pats body) ->
+        (inLocal && any patternSeed pats) || walk inLocal localQual body) rows;
+      SSharedBind pat a b c d -> (inLocal && patternSeed pat) ||
+        walk inLocal localQual a || walk inLocal localQual b ||
+        walk inLocal localQual c || walk inLocal localQual d;
+      _ -> False
+    }
+  } in walk False False expression;
+  isDirectWantedExpr :: SExpr -> Bool;
+  isDirectWantedExpr expr = case expr of {
+    SWanted _ _ -> True;
+    SWantedRefs _ _ -> True;
+    SWantedScope _ _ -> True;
+    SGivenScope _ body -> isDirectWantedExpr body;
+    _ -> False
+  };
+  hasDirectEvidence :: QualifiedExpr -> Bool;
+  hasDirectEvidence (QualifiedExpr _ form) = case form of {
+    QualifiedContext _ source arguments -> hasDirectEvidence source ||
+      any (\arg -> case arg of { ManagedArgument expr -> isDirectWantedExpr expr; OrdinaryArgument _ -> False }) arguments;
+    QualifiedApply a b -> hasDirectEvidence a || hasDirectEvidence b;
+    QualifiedLocalLet _ _ body -> hasDirectEvidence body;
+    QualifiedLocalLambda _ _ body -> hasDirectEvidence body;
+    QualifiedBindDictionaries _ body -> hasDirectEvidence body;
+    QualifiedGivenScope _ body -> hasDirectEvidence body;
+    QualifiedLambda _ _ body -> hasDirectEvidence body;
+    QualifiedLet _ _ rhs body -> hasDirectEvidence rhs || hasDirectEvidence body;
+    QualifiedAnnotation source _ -> hasDirectEvidence source;
+    QualifiedSignature source _ -> hasDirectEvidence source;
+    QualifiedCase source branches -> hasDirectEvidence source ||
+      any (\((,) _ body) -> hasDirectEvidence body) branches;
+    QualifiedChecked _ _ _ source -> hasDirectEvidence source;
+    QualifiedRec _ definitions body -> hasDirectEvidence body ||
+      any (\(QualifiedDefinition _ _ _ rhs) -> hasDirectEvidence rhs) definitions;
+    _ -> False
+  };
+  directWantedHole :: WantedScope -> String -> SExpr;
+  directWantedHole candidates dict = case candidates of {
+    SharedEvidence givens base -> let { hole = SWantedScope dict base } in
+      if null givens then hole else SGivenScope givens hole;
+    _ -> wantedHole candidates dict
+  };
   qualifiedEvidence :: Maybe ((,) String SourceSpan) -> Int -> QualifiedEnv ->
                        String -> QualifiedResult -> [] String -> Fresh QualifiedResult;
   qualifiedEvidence = qualifiedEvidenceWith Nothing;
-  qualifiedEvidenceWith grouped site owner env hint source classes = do {
+  qualifiedEvidenceWith = qualifiedEvidenceIn Nothing;
+  qualifiedEvidenceIn direct grouped site owner env hint source classes = do {
     original <- mapM (\classId ->
       if eqString classId callStackPredicate then do {
         evidence <- callSiteEvidence site hint (qualifiedManagedScope env);
         freshPure ((,) (ManagedArgument evidence) qualifiedEmpty)
-      } else do {
-        seed <- qualifiedId;
-        node <- qualifiedId;
-        freshPure ((,) (OrdinaryArgument seed)
-          (QualifiedBuild [] ((:) (Q.Seed seed classId owner) []) []
-            ((:) ((,) node (Q.SeedNode seed)) [])))
+      } else case direct of {
+        Just ((,) infos candidates) -> do {
+          info <- freshLift (lookupInfo infos classId);
+          case info of {
+            Info _ dict _ _ _ ->
+              freshPure ((,) (ManagedArgument (directWantedHole candidates dict)) qualifiedEmpty)
+          }
+        };
+        Nothing -> do {
+          seed <- qualifiedId;
+          node <- qualifiedId;
+          freshPure ((,) (OrdinaryArgument seed)
+            (QualifiedBuild [] ((:) (Q.Seed seed classId owner) []) []
+              ((:) ((,) node (Q.SeedNode seed)) [])))
+        }
       }) classes;
     let { select position previous ordinals values = case (,) ordinals values of {
       (,) ((:) parent more) ((:) entry rest) -> if parent == position then
@@ -2047,7 +2194,8 @@ module Bootstrap.Classes where {
   };
   qualifiedKnown :: Maybe ((,) String SourceSpan) -> Int -> QualifiedEnv ->
                     String -> TermRef -> [] String -> Fresh QualifiedResult;
-  qualifiedKnown site owner env hint name classes = case classes of {
+  qualifiedKnown = qualifiedKnownIn Nothing;
+  qualifiedKnownIn direct site owner env hint name classes = case classes of {
     [] -> do {
       -- Preserve the identity supply used by subsequent generated binders.
       -- An empty evidence context renders exactly its plain variable.
@@ -2056,7 +2204,7 @@ module Bootstrap.Classes where {
     };
     _ -> do {
       source <- qualifiedPlain (referenceExpr name);
-      qualifiedEvidence site owner env hint source classes
+      qualifiedEvidenceIn direct Nothing site owner env hint source classes
     }
   };
   -- A class-free application allocates one empty demand for its result,
@@ -2121,27 +2269,29 @@ module Bootstrap.Classes where {
   planQualifiedFunction :: Maybe ((,) String SourceSpan) ->
     Dependency.ValueScopes WantedScope -> DataEnv -> Map String Info -> Int ->
     QualifiedEnv -> WantedScope -> SExpr -> Fresh QualifiedResult;
-  planQualifiedFunction site valueScopes ds infos owner env candidates expression =
+  planQualifiedFunction = planQualifiedFunctionUsing False False;
+  planQualifiedFunctionUsing directLocal inLocal site valueScopes ds infos owner env candidates expression =
     case expression of {
-      SSourceDefinition body -> planQualifiedFunction site valueScopes ds infos owner
+      SSourceDefinition body -> planQualifiedFunctionUsing directLocal inLocal site valueScopes ds infos owner
         (forgetQualified (LexicalRef callStackScopeKey) env) candidates body;
       SGivenScope names body -> do {
-        result <- planQualifiedFunction site (Dependency.nestedScopes valueScopes) ds infos owner env candidates body;
+        result <- planQualifiedFunctionUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner env candidates body;
         case result of {
           PlainResult _ value -> qualifiedPlain (SGivenScope names value);
           _ -> qualifiedJoin (QualifiedGivenScope names (qualifiedExpression result)) [result]
         }
       };
-      SCallSite name location body -> planQualifiedFunction (Just ((,) name location))
+      SCallSite name location body -> planQualifiedFunctionUsing directLocal inLocal (Just ((,) name location))
         valueScopes ds infos owner env candidates body;
       SAnn rhs (SAnnotation [] ty) ->
         if null (qualifiedClasses ty)
-        then planQualified site valueScopes ds infos owner env candidates expression
+        then planQualifiedUsing directLocal inLocal site valueScopes ds infos owner env candidates expression
         else do {
-          source <- planQualifiedSigned site valueScopes ds infos owner env candidates rhs ty;
-          qualifiedEvidence site owner env "an expression type signature" source (qualifiedClasses ty)
+          source <- planQualifiedSignedUsing directLocal site valueScopes ds infos owner env candidates rhs ty;
+          let { direct = if directLocal && inLocal then Just ((,) infos candidates) else Nothing };
+          qualifiedEvidenceIn direct Nothing site owner env "an expression type signature" source (qualifiedClasses ty)
         };
-      _ -> planQualified site valueScopes ds infos owner env candidates expression
+      _ -> planQualifiedUsing directLocal inLocal site valueScopes ds infos owner env candidates expression
     };
   copiedBinding rhs = case rhs of {
     SSourceDefinition _ -> True;
@@ -2171,23 +2321,28 @@ module Bootstrap.Classes where {
   planQualified :: Maybe ((,) String SourceSpan) -> Dependency.ValueScopes WantedScope -> DataEnv -> Map String Info -> Int ->
                    QualifiedEnv -> WantedScope ->
                    SExpr -> Fresh QualifiedResult;
-  planQualified = planQualifiedAt [];
-  planQualifiedAt slots site valueScopes ds infos owner env candidates expression =
+  planQualified = planQualifiedUsing False False;
+  planQualifiedUsing directLocal inLocal = planQualifiedAtUsing directLocal inLocal [];
+  planQualifiedAt = planQualifiedAtUsing False False;
+  planQualifiedAtUsing directLocal inLocal slots site valueScopes ds infos owner env candidates expression = let {
+    direct = if directLocal && inLocal then Just ((,) infos candidates) else Nothing;
+    recur = planQualifiedUsing directLocal inLocal
+  } in
     case expression of {
-      SDeclScope ids rhs -> planQualifiedAt ids site valueScopes ds infos owner env candidates rhs;
+      SDeclScope ids rhs -> planQualifiedAtUsing directLocal inLocal ids site valueScopes ds infos owner env candidates rhs;
       SLocalLambda binder annotation body -> if (case annotation of {
         Just (SAnnotation _ ty) -> qualified ty; Nothing -> False
-      }) then planQualifiedLambda site valueScopes ds infos owner env candidates (LocalRef binder) annotation body
+      }) then planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env candidates (LocalRef binder) annotation body
       else do {
         let { scope = if isJust (lookupQualified (LocalRef binder) env) then forgetQualified (LocalRef binder) env else env };
-        result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
+        result <- recur site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
         case result of {
           PlainResult _ value -> qualifiedPlain (SLocalLambda binder annotation value);
           _ -> qualifiedJoin (QualifiedLocalLambda binder annotation (qualifiedExpression result)) [result]
         }
       };
       SLocalLet binder (SSignature rhs (SAnnotation [] ty)) body ->
-        planSignedLet site valueScopes ds infos owner env candidates (LocalRef binder) rhs ty body;
+        planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candidates (LocalRef binder) rhs ty body;
       -- Pattern lowering can bind the scrutinee by a generated name. An
       -- indexed alias must use that binding's demand plan, including the
       -- identities consumed when its evidence context is empty.
@@ -2196,7 +2351,7 @@ module Bootstrap.Classes where {
           _ -> isJust (lookupQualified ref env)
         }) (Dependency.valueOccurrences True False rhs) ||
         any (\ref -> isJust (lookupQualified ref env)) (Dependency.recursiveLocalReads rhs)
-        then planQualifiedLet site valueScopes ds infos owner env candidates (LocalRef binder) rhs body
+        then planQualifiedLetUsing directLocal True inLocal site valueScopes ds infos owner env candidates (LocalRef binder) rhs body
         else do {
         -- The RHS has no declaration or enclosing evidence binding to instantiate.
         _ <- reserveLocalNodes 2 rhs;
@@ -2204,7 +2359,7 @@ module Bootstrap.Classes where {
           value = eraseCallSites rhs;
           scope = if isJust (lookupQualified (LocalRef binder) env) then forgetQualified (LocalRef binder) env else env
         };
-        right <- planQualified site valueScopes ds infos owner scope candidates body;
+        right <- recur site valueScopes ds infos owner scope candidates body;
         case right of {
           PlainResult _ result -> qualifiedPlain (SLocalLet binder value result);
           _ -> let { continuation = qualifiedExpression right } in
@@ -2214,15 +2369,15 @@ module Bootstrap.Classes where {
       };
       SLocalUse binder -> case lookupQualified (LocalRef binder) env of {
         Nothing -> qualifiedLocal expression;
-        Just _ -> planReference site owner env (LocalRef binder)
+        Just _ -> planReferenceIn direct site owner env (LocalRef binder)
       };
-      SGlobal i hint -> planReference site owner env (DeclRef i hint);
-      SSourceDefinition body -> planQualified site valueScopes ds infos owner
+      SGlobal i hint -> planReferenceIn direct site owner env (DeclRef i hint);
+      SSourceDefinition body -> recur site valueScopes ds infos owner
         (forgetQualified (LexicalRef callStackScopeKey) env) candidates body;
       SCallSite name location value ->
         if eqString name "an expression type signature" && managedAnnotation value
-        then planQualifiedFunction (Just ((,) name location)) valueScopes ds infos owner env candidates value
-        else planQualified (Just ((,) name location)) valueScopes ds infos owner env candidates value;
+        then planQualifiedFunctionUsing directLocal inLocal (Just ((,) name location)) valueScopes ds infos owner env candidates value
+        else recur (Just ((,) name location)) valueScopes ds infos owner env candidates value;
       SVar x ->
         if eqString x stackIntrinsic
         then do {
@@ -2230,44 +2385,44 @@ module Bootstrap.Classes where {
           qualifiedPlain stack
         }
         else
-        planReference site owner env (LexicalRef x);
+        planReferenceIn direct site owner env (LexicalRef x);
       SApp a b ->
         do {
-          left <- planQualifiedFunction site (Dependency.nestedScopes valueScopes) ds infos owner env candidates a;
-          right <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner env candidates b;
+          left <- planQualifiedFunctionUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner env candidates a;
+          right <- recur site (Dependency.nestedScopes valueScopes) ds infos owner env candidates b;
           qualifiedApplication left right
         };
-      SLam x annotation body -> planQualifiedLambda site valueScopes ds infos owner env candidates (scopedBinder slots x) annotation body;
+      SLam x annotation body -> planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) annotation body;
       SBindDictionaries names body -> do {
         let { scope = foldr (\n -> putQualified (LexicalRef n) (QualifiedKnown (LexicalRef n) [])) env names };
-        result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
+        result <- recur site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
         case result of {
           PlainResult _ value -> qualifiedPlain (SBindDictionaries names value);
           _ -> qualifiedJoin (QualifiedBindDictionaries names (qualifiedExpression result)) [result]
         }
       };
       SGivenScope names body -> do {
-        result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner env candidates body;
+        result <- recur site (Dependency.nestedScopes valueScopes) ds infos owner env candidates body;
         case result of {
           PlainResult _ value -> qualifiedPlain (SGivenScope names value);
           _ -> qualifiedJoin (QualifiedGivenScope names (qualifiedExpression result)) [result]
         }
       };
       SLet x (SSignature rhs (SAnnotation [] ty)) body ->
-        planSignedLet site valueScopes ds infos owner env candidates (scopedBinder slots x) rhs ty body;
-      SLet x rhs body -> planQualifiedLet site valueScopes ds infos owner env candidates
+        planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candidates (scopedBinder slots x) rhs ty body;
+      SLet x rhs body -> planQualifiedLetUsing directLocal (inLocal || null slots) inLocal site valueScopes ds infos owner env candidates
         (scopedBinder slots x) rhs body;
       SSignature rhs (SAnnotation existential ty) ->
         if null existential
         then do {
           translated <- freshLift (translateLocalScheme ds infos ty);
-          result <- planQualifiedSigned site valueScopes ds infos owner env candidates rhs ty;
+          result <- planQualifiedSignedUsing directLocal site valueScopes ds infos owner env candidates rhs ty;
           qualifiedJoin (QualifiedSignature (qualifiedExpression result) (SAnnotation [] translated))
             ((:) result [])
         }
         else do {
           freshLift (ensure (null (qualifiedClasses ty)) "qualified annotations cannot bind existentials");
-          result <- planQualified site valueScopes ds infos owner env candidates rhs;
+          result <- recur site valueScopes ds infos owner env candidates rhs;
           qualifiedJoin (QualifiedSignature (qualifiedExpression result) (SAnnotation existential ty))
             ((:) result [])
         };
@@ -2275,34 +2430,34 @@ module Bootstrap.Classes where {
         if not (null (qualifiedClasses ty))
         then do {
           freshLift (ensure (null existential) "qualified annotations cannot bind existentials");
-          planQualifiedSigned site valueScopes ds infos owner env candidates rhs ty
+          planQualifiedSignedUsing directLocal site valueScopes ds infos owner env candidates rhs ty
         }
         else do {
-          result <- planQualified site valueScopes ds infos owner env candidates rhs;
+          result <- recur site valueScopes ds infos owner env candidates rhs;
           ty2 <- if null existential then freshLift (translateLocalScheme ds infos ty) else freshPure ty;
           qualifiedJoin (QualifiedAnnotation (qualifiedExpression result) (SAnnotation existential ty2))
             ((:) result [])
         };
       SCase rhs branches ->
         do {
-          result <- planQualified site valueScopes ds infos owner env candidates rhs;
+          result <- recur site valueScopes ds infos owner env candidates rhs;
           planned <- mapM (\(SAlternative pattern body) -> do {
             let { scope = foldr (\ref -> putQualified ref (QualifiedKnown ref []))
                           env (Desugar.patternTermRefs pattern) };
-            branch <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
+            branch <- recur site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body;
             freshPure ((,) pattern branch)
           }) branches;
           qualifiedJoin (QualifiedCase (qualifiedExpression result)
             (map (\((,) p r) -> (,) p (qualifiedExpression r)) planned))
             ((:) result (map snd planned))
         };
-      SDo _ _ -> planQualified site valueScopes ds infos owner env candidates (Desugar.desugarDo expression);
+      SDo _ _ -> recur site valueScopes ds infos owner env candidates (Desugar.desugarDo expression);
       SLetRec definitions body -> let {
         member make ((,,) name mode rhs) = (,,) (make name) mode rhs;
         refs = if null slots then map (member LexicalRef) definitions
           else zipWith (\i -> member (DeclRef i)) slots definitions
-      } in planQualifiedRecursive slots site valueScopes ds infos owner env candidates refs body;
-      SLocalRec definitions body -> planQualifiedRecursive [] site valueScopes ds infos owner env candidates
+      } in planQualifiedRecursiveUsing directLocal inLocal slots site valueScopes ds infos owner env candidates refs body;
+      SLocalRec definitions body -> planQualifiedRecursiveUsing directLocal inLocal [] site valueScopes ds infos owner env candidates
         (map (\((,,) b mode rhs) -> (,,) (LocalRef b) mode rhs) definitions) body;
       SSharedBind _ _ _ _ _ -> freshFail "shared do bind escaped surface lowering";
       SEquations _ -> freshFail "surface equations escaped lowering";
@@ -2310,7 +2465,8 @@ module Bootstrap.Classes where {
       SChecked _ _ -> freshFail "checked source forms are reserved for dictionary translation";
       _ -> qualifiedPlain expression
     };
-  planQualifiedLambda site valueScopes ds infos owner env candidates ref annotation body =
+  planQualifiedLambda = planQualifiedLambdaUsing False False;
+  planQualifiedLambdaUsing directLocal inLocal site valueScopes ds infos owner env candidates ref annotation body =
     do {
       translated <- case annotation of {
         Nothing -> freshPure Nothing;
@@ -2326,26 +2482,28 @@ module Bootstrap.Classes where {
       } };
       let { scope = putQualified ref (QualifiedKnown ref classes) env };
       result <- plainLambdaApplication scope body
-        (planQualified site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body);
+        (planQualifiedUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner scope candidates body);
       qualifiedJoin (case ref of {
         LocalRef binder -> QualifiedLocalLambda binder translated (qualifiedExpression result);
         _ -> QualifiedLambda ref translated (qualifiedExpression result)
       }) ((:) result [])
     };
-  planSignedLet site valueScopes ds infos owner env candidates ref rhs ty body = do {
-    left <- planQualified site (Dependency.nestedScopes valueScopes) ds infos owner env
+  planSignedLet = planSignedLetUsing False False;
+  planSignedLetUsing directLocal inLocal site valueScopes ds infos owner env candidates ref rhs ty body = do {
+    left <- planQualifiedUsing directLocal inLocal site (Dependency.nestedScopes valueScopes) ds infos owner env
       (Dependency.scopeForBinder valueScopes ref (copiedBinding rhs) candidates)
       (SSignature rhs (SAnnotation [] ty));
-    right <- planQualified site valueScopes ds infos owner
+    right <- planQualifiedUsing directLocal inLocal site valueScopes ds infos owner
       (putQualified ref (QualifiedKnown ref (qualifiedClasses ty)) env) candidates body;
     qualifiedMake (QualifiedLet ref Nothing (qualifiedExpression left) (qualifiedExpression right))
       (Q.RefNode (qualifiedNode (qualifiedExpression right)))
       (qualifiedMerge (qualifiedBuild left) (qualifiedBuild right))
   };
-  planQualifiedLet site valueScopes ds infos owner env candidates ref rhs body =
+  planQualifiedLet = planQualifiedLetUsing False False False;
+  planQualifiedLetUsing directLocal rhsLocal bodyLocal site valueScopes ds infos owner env candidates ref rhs body =
   do {
     frame <- qualifiedId;
-    left <- planQualified site (Dependency.nestedScopes valueScopes) ds infos frame env
+    left <- planQualifiedUsing directLocal rhsLocal site (Dependency.nestedScopes valueScopes) ds infos frame env
       (Dependency.scopeForBinder valueScopes ref (copiedBinding rhs) candidates) rhs;
     build <- qualifiedFinish frame (Just owner) (qualifiedBuild left);
     let {
@@ -2355,20 +2513,21 @@ module Bootstrap.Classes where {
       -- located wrappers, without interpreting a target dictionary arrow.
       binding = if null explicit then inferred else QualifiedKnown ref explicit
     };
-    right <- planQualified site valueScopes ds infos owner
+    right <- planQualifiedUsing directLocal bodyLocal site valueScopes ds infos owner
       (putQualified ref binding env) candidates body;
     qualifiedMake (QualifiedLet ref (if null explicit then Just frame else Nothing)
         (qualifiedExpression left) (qualifiedExpression right))
       (Q.RefNode (qualifiedNode (qualifiedExpression right)))
       (qualifiedMerge build (qualifiedBuild right))
   };
-  planReference site owner env ref = case lookupQualified ref env of {
+  planReference = planReferenceIn Nothing;
+  planReferenceIn direct site owner env ref = case lookupQualified ref env of {
     Nothing -> qualifiedPlain (referenceExpr ref);
-    Just (QualifiedKnown name classes) -> qualifiedKnown site owner env (termRefName ref) name classes;
+    Just (QualifiedKnown name classes) -> qualifiedKnownIn direct site owner env (termRefName ref) name classes;
     Just (QualifiedRepeats name classes ground grouping) -> do {
       source <- qualifiedPlain (referenceExpr name);
       let { checked = if ground then Just name else Nothing };
-      qualifiedEvidenceWith (Just ((,) checked grouping)) site owner env (termRefName ref) source classes
+      qualifiedEvidenceIn direct (Just ((,) checked grouping)) site owner env (termRefName ref) source classes
     };
     Just (QualifiedRecursive name source) ->
       qualifiedMake (QualifiedVariable name source Nothing) (Q.RefNode source) qualifiedEmpty;
@@ -2381,12 +2540,13 @@ module Bootstrap.Classes where {
   planQualifiedSigned :: Maybe ((,) String SourceSpan) -> Dependency.ValueScopes WantedScope -> DataEnv -> Map String Info -> Int ->
                          QualifiedEnv -> WantedScope ->
                          SExpr -> SType -> Fresh QualifiedResult;
-  planQualifiedSigned site valueScopes ds infos owner env available expression ty =
+  planQualifiedSigned = planQualifiedSignedUsing False;
+  planQualifiedSignedUsing directLocal site valueScopes ds infos owner env available expression ty =
     case expression of {
       -- Reset copied definition scope before installing its own explicit givens.
-      SSourceDefinition body -> planQualifiedSigned site valueScopes ds infos owner
+      SSourceDefinition body -> planQualifiedSignedUsing directLocal site valueScopes ds infos owner
         (forgetQualified (LexicalRef callStackScopeKey) env) available body ty;
-      SCallSite name location body -> planQualifiedSigned (Just ((,) name location))
+      SCallSite name location body -> planQualifiedSignedUsing directLocal (Just ((,) name location))
         valueScopes ds infos owner env available body ty;
       _ -> do {
         translated <- freshLift (translateLocalScheme ds infos ty);
@@ -2402,7 +2562,7 @@ module Bootstrap.Classes where {
             else current) env (zip classes names)
         };
         frame <- qualifiedId;
-        result <- planQualified site valueScopes ds infos frame scope local expression;
+        result <- planQualifiedUsing directLocal False site valueScopes ds infos frame scope local expression;
         build <- qualifiedFinish frame (Just owner) (qualifiedBuild result);
         qualifiedMake (QualifiedChecked translated names local (qualifiedExpression result)) Q.Empty build
       }
@@ -2410,7 +2570,8 @@ module Bootstrap.Classes where {
   planQualifiedRecursive :: [] (V.Index Declaration) -> Maybe ((,) String SourceSpan) -> Dependency.ValueScopes WantedScope -> DataEnv -> Map String Info -> Int ->
                             QualifiedEnv -> WantedScope ->
                             [] ((,,) TermRef RecursiveMode SExpr) -> SExpr -> Fresh QualifiedResult;
-  planQualifiedRecursive slots site valueScopes ds infos owner env candidates definitions body =
+  planQualifiedRecursive = planQualifiedRecursiveUsing False False;
+  planQualifiedRecursiveUsing directLocal inLocal slots site valueScopes ds infos owner env candidates definitions body =
     do {
       freshLift (traverseEither (\((,,) n mode _) -> case mode of {
         InferRecursive -> Right ();
@@ -2433,7 +2594,8 @@ module Bootstrap.Classes where {
           (:) ((,,) (LocalRef _) _ _) _ -> Dependency.recursiveLocalReads;
           _ -> Dependency.valueOccurrences True False
         };
-        groups = Dependency.recursiveMemberGroups dependencies unsigned
+        groups = Dependency.recursiveMemberGroups dependencies unsigned;
+        rhsLocal = inLocal || null slots
       };
       accumulated <- foldM (\((,,) scope previous build) group -> do {
         frame <- qualifiedId;
@@ -2443,7 +2605,7 @@ module Bootstrap.Classes where {
                     scope entries
         };
         planned <- mapM (\((,,) n node rhs) -> do {
-          result <- planQualified site (Dependency.nestedScopes valueScopes) ds infos frame shared
+          result <- planQualifiedUsing directLocal rhsLocal site (Dependency.nestedScopes valueScopes) ds infos frame shared
             (Dependency.scopeForBinder valueScopes n (copiedBinding rhs) candidates) rhs;
           let {
             link = QualifiedBuild [] [] []
@@ -2464,7 +2626,7 @@ module Bootstrap.Classes where {
           checked <- mapM (\((,,) n mode rhs) -> case mode of {
             CheckRecursive (SAnnotation [] ty) -> do {
               translated <- freshLift (translateLocalScheme ds infos ty);
-              result <- planQualifiedSigned site (Dependency.nestedScopes valueScopes) ds infos owner scope
+              result <- planQualifiedSignedUsing directLocal site (Dependency.nestedScopes valueScopes) ds infos owner scope
                 (Dependency.scopeForBinder valueScopes n (copiedBinding rhs) candidates) rhs ty;
               freshPure ((,) (QualifiedDefinition n (CheckRecursive (SAnnotation [] translated))
                 Nothing (qualifiedExpression result)) (qualifiedBuild result))
@@ -2477,7 +2639,7 @@ module Bootstrap.Classes where {
               Nothing -> Left "qualified recursive plan lost a declaration";
               Just definition -> Right definition
             }) definitions);
-          continuation <- planQualified site valueScopes ds infos owner scope candidates body;
+          continuation <- planQualifiedUsing directLocal inLocal site valueScopes ds infos owner scope candidates body;
           qualifiedMake (QualifiedRec slots ordered (qualifiedExpression continuation))
             (Q.RefNode (qualifiedNode (qualifiedExpression continuation)))
             (qualifiedBuilds ((:) build ((:) (qualifiedBuild continuation) (map snd checked))))
@@ -2815,8 +2977,13 @@ module Bootstrap.Classes where {
           QualifiedChecked ty names candidates source -> do {
             parameters <- qualifiedParameters plan source;
             result <- render (qualifiedParameterMap parameters) source;
-            freshPure (SChecked ty (foldr (\n b -> SLam n Nothing b)
-              (closePlannedWants infos candidates (qualifiedWants parameters) result) names))
+            let {
+              wants = qualifiedWants parameters;
+              closed = if null wants && hasDirectEvidence source
+                then withGivenScope candidates result
+                else closePlannedWants infos candidates wants result
+            };
+            freshPure (SChecked ty (foldr (\n b -> SLam n Nothing b) closed names))
           };
           QualifiedRec slots definitions body -> do {
             planned <- mapM (\definition@(QualifiedDefinition _ _ template rhs) -> do {
@@ -2900,9 +3067,14 @@ module Bootstrap.Classes where {
     (Dependency.mapScopes (wantedScope valueScopes) valueScopes) ds infos env (wantedScope valueScopes candidates);
   lowerExprInAt = lowerExprInAtWith (\_ -> Nothing);
   lowerExprInAtWith = lowerExprInAtWithOwner False;
-  lowerExprInAtWithOwner ordinaryOwners duplicates site valueScopes ds infos env candidates expression = do {
-    result <- prepareQualifiedWith duplicates site valueScopes ds infos env candidates expression;
-    case result of { (,,) planned plan frames -> renderWithWants ordinaryOwners infos planned plan frames }
+  lowerExprInAtWithOwner = lowerExprUsing False;
+  lowerExprUsing directLocal ordinaryOwners duplicates site valueScopes ds infos env candidates expression = do {
+    result <- prepareQualifiedUsing directLocal duplicates site valueScopes ds infos env candidates expression;
+    case result of { (,,) planned plan frames -> do {
+      when (directLocal && not (hasDirectEvidence planned))
+        (freshFail "local evidence trial rewrote no local class seeds");
+      renderWithWants ordinaryOwners infos planned plan frames
+    } }
   };
   renderWithWants ordinaryOwners infos planned plan frames = do {
       parameters <- qualifiedParameters plan planned;
@@ -2914,9 +3086,10 @@ module Bootstrap.Classes where {
     DataEnv -> Map String Info -> Map String ((,) String ([] String)) ->
     WantedScope -> SExpr -> Fresh ((,,) QualifiedExpr Q.Plan (IntMap Q.Frame));
   prepareQualified = prepareQualifiedWith (\_ -> Nothing);
-  prepareQualifiedWith duplicates site valueScopes ds infos env candidates expression = do {
+  prepareQualifiedWith = prepareQualifiedUsing False;
+  prepareQualifiedUsing directLocal duplicates site valueScopes ds infos env candidates expression = do {
     owner <- qualifiedId;
-    result <- planQualified site valueScopes ds infos owner
+    result <- planQualifiedUsing directLocal False site valueScopes ds infos owner
       (qualifiedEnvironmentWith duplicates valueScopes env) candidates expression;
     build <- qualifiedFinish owner Nothing (qualifiedBuild result);
     case build of {

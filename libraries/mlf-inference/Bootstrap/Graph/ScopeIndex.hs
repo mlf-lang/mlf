@@ -46,22 +46,8 @@ module Bootstrap.Graph.ScopeIndex where {
       Just next -> rootedScopeJumps (count - 1) root (IM.wrap next)
     }
   } in if count <= 0 then [] else (:) parents more;
-  indexScopes :: Graph -> ScopeIndex;
-  indexScopes graph =
-    let {
-      gens = IM.filter (\v -> G.isGen (G.tag v)) (G.nodes graph)
-    } in
-    let {
-      parents =
-        IM.mapWithKey
-          (\n ->
-             \v ->
-               case G.binder v of {
-                 Nothing -> n;
-                 Just b -> G.resolve graph b
-               })
-          gens
-    } in
+  indexScopesFromParents :: IntMap Int -> ScopeIndex;
+  indexScopesFromParents parents =
     let {
       descendants =
         L.foldlStrict
@@ -101,6 +87,23 @@ module Bootstrap.Graph.ScopeIndex where {
         _ -> scopeJumps levels parents
       })
     };
+  indexScopes :: Graph -> ScopeIndex;
+  indexScopes graph =
+    let {
+      gens = IM.filter (\v -> G.isGen (G.tag v)) (G.nodes graph)
+    } in
+    let {
+      parents =
+        IM.mapWithKey
+          (\n ->
+             \v ->
+               case G.binder v of {
+                 Nothing -> n;
+                 Just b -> G.resolve graph b
+               })
+          gens
+    } in
+    indexScopesFromParents parents;
   scopeContains :: ScopeIndex -> Int -> Int -> Bool;
   scopeContains (ScopeIndex intervals jumps) a b = G.intervalContains intervals a b;
   intervalIncludes :: (,) Int Int -> Int -> Bool;
