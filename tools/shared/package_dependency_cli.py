@@ -1,5 +1,6 @@
 """Exercise dependency preference through a real package build and native link."""
 import base64
+import hashlib
 import json
 import re
 import shutil
@@ -359,6 +360,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
 
     check_alpha_wrapper_artifacts(runner, compiler)
     check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path)
+    check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path)
 
 
 def check_pinned_link(runner, compiler, dep, package, linked, expected):
@@ -828,3 +830,463 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, 
     verify_probe('caf-ring-cell', a_c, 'sharing-ring', b'81234\n42\n',
                  {}, ring_ctor_name='4z3azCell11z3azconstructor4z3azRing',
                  ring_expected_events=['AUDIT_SHOW_INT 81234', 'AUDIT_SHOW_INT 42'])
+
+
+def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path):
+    """Verify non-tail dictionary/selector unfolding, UnfoldingSmallPure helpers,
+    transitive builtin closure, emitMixed primitive lowering & dictionary replacement,
+    laziness/shadowing/partial/first-class controls, and tampered .mlfco rejection."""
+    work = runner.root / 'nontail-b1'
+    work.mkdir()
+    shared_hdr = ('-- mlf:syntax shared-haskell-v1\n'
+                  '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n'
+                  '             KindSignatures, FlexibleContexts, FlexibleInstances,\n'
+                  '             MultiParamTypeClasses, OverloadedStrings #-}\n')
+
+    def make_pkg(name, **fields):
+        directory = work / name
+        directory.mkdir(parents=True)
+        path = directory / 'mlf-package.json'
+        path.write_text(json.dumps(dict(format=1, name=name, version='0.1.0', **fields)) + '\n')
+        return path
+
+    provider = make_pkg('b1-provider', library={'modules': {'B1Provider': 'B1Provider.hs'}})
+    (provider.parent / 'B1Provider.hs').write_text(
+        shared_hdr +
+        'module B1Provider (Tag(..), isLeq, pickLeft, pairSum, eqTagNonTail) where {\n'
+        '  import MLF.Primitive;\n'
+        '  data Tag = TagA Int | TagB Int;\n'
+        '  instance Eq Tag where {\n'
+        '    (==) x y = case x of {\n'
+        '      TagA a -> case y of { TagA b -> a == b; TagB _ -> False };\n'
+        '      TagB a -> case y of { TagB b -> a == b; TagA _ -> False }\n'
+        '    }\n'
+        '  };\n'
+        '  isLeq :: Int -> Int -> Bool;\n'
+        '  isLeq a b = if a < b then True else a == b;\n'
+        '  pickLeft :: forall a b. a -> b -> a;\n'
+        '  pickLeft x _ = x;\n'
+        '  pairSum :: (,) Int Int -> Int;\n'
+        '  pairSum p = case p of { (,) a b -> a + b };\n'
+        '  eqTagNonTail :: Tag -> Tag -> Bool;\n'
+        '  eqTagNonTail a b = a == b\n'
+        '}\n')
+
+    # Transitive builtin closure: b1-transitive does NOT directly mention builtin (==)
+    # or instance_Eq_Int, yet importing isLeq must still close and unfold isLeq via builtin.
+    transitive = make_pkg('b1-transitive', library={'modules': {'B1Transitive': 'B1Transitive.emlf'}},
+                          dependencies={'b1-provider': {'path': '../b1-provider'}})
+    (transitive.parent / 'B1Transitive.emlf').write_text(
+        'module B1Transitive (leqOnly) where\n'
+        'import B1Provider (isLeq)\n'
+        'leqOnly a b = isLeq a b\n')
+
+    consumer = make_pkg('b1-consumer', library={'modules': {'B1Consumer': 'B1Consumer.hs'}},
+                        dependencies={'b1-provider': {'path': '../b1-provider'}})
+    (consumer.parent / 'B1Consumer.hs').write_text(
+        shared_hdr +
+        'module B1Consumer (nonTailEqSum, nonTailTagCheck, loopLeq, lazyPick,\n'
+        '                   partialLeq, firstClassLeq, firstClassEq,\n'
+        '                   shadowLeq, shadowEq) where {\n'
+        '  import MLF.Primitive;\n'
+        '  import B1Provider;\n'
+        '  nonTailEqSum :: Int -> Int -> Int;\n'
+        '  nonTailEqSum a b = (if a == b then 10 else 0) + (if a /= b then 1 else 2);\n'
+        '  nonTailTagCheck :: Tag -> Tag -> Int;\n'
+        '  nonTailTagCheck x y = (if x == y then 3 else 0) + (if eqTagNonTail x y then 4 else 0);\n'
+        '  loopLeq :: Int -> Int -> Int;\n'
+        '  loopLeq n acc = if n == 0 then acc\n'
+        '    else if isLeq 1 n then loopLeq (n - 1) (acc + 1) else acc;\n'
+        '  lazyPick :: Int;\n'
+        '  lazyPick = pickLeft 42 (panic "b1-unused-rhs");\n'
+        '  partialLeq :: Bool;\n'
+        '  partialLeq = let { f = isLeq 5 } in f 5;\n'
+        '  apply2 :: (Int -> Int -> Bool) -> Int -> Int -> Bool;\n'
+        '  apply2 f a b = f a b;\n'
+        '  firstClassLeq :: Bool;\n'
+        '  firstClassLeq = apply2 isLeq 3 9;\n'
+        '  firstClassEq :: Bool;\n'
+        '  firstClassEq = apply2 (==) 7 7;\n'
+        '  shadowLeq :: Int;\n'
+        '  shadowLeq = let { isLeq a b = a - b } in isLeq 10 3;\n'
+        '  shadowEq :: Bool;\n'
+        '  shadowEq = let { (==) _ _ = False } in (5 == 5)\n'
+        '}\n')
+
+    app = make_pkg('b1-app', executables={'b1-probe': {'main': 'Main.hs'}},
+                   dependencies={
+                       'b1-provider': {'path': '../b1-provider'},
+                       'b1-transitive': {'path': '../b1-transitive'},
+                       'b1-consumer': {'path': '../b1-consumer'},
+                   })
+    (app.parent / 'Main.hs').write_text(
+        shared_hdr +
+        'module Main where {\n'
+        '  import MLF.Primitive;\n'
+        '  import B1Provider;\n'
+        '  import B1Transitive;\n'
+        '  import B1Consumer;\n'
+        '  showBool :: Bool -> String;\n'
+        '  showBool b = if b then "True" else "False";\n'
+        '  mixedShortOr :: Bool;\n'
+        '  mixedShortOr = True || panic "b1-mixed-or-rhs";\n'
+        '  mixedShortAnd :: Bool;\n'
+        '  mixedShortAnd = False && panic "b1-mixed-and-rhs";\n'
+        '  mixedNonTailEq :: Int -> Int -> Int;\n'
+        '  mixedNonTailEq x y = (if (x + 5) == y then 1 else 0) + (if isLeq x y then 10 else 0);\n'
+        '  mixedShadowAdd :: Int -> Int -> Int;\n'
+        '  mixedShadowAdd a b = let { (+) x y = x - y } in (+) a b;\n'
+        '  main :: IO ();\n'
+        '  main = do {\n'
+        '    putStrLn (showBool (leqOnly 2 5));\n'
+        '    putStrLn (showBool (leqOnly 5 5));\n'
+        '    putStrLn (showBool (leqOnly 8 5));\n'
+        '    printInt (nonTailEqSum 7 7);\n'
+        '    printInt (nonTailEqSum 7 8);\n'
+        '    printInt (nonTailTagCheck (TagA 9) (TagA 9));\n'
+        '    printInt (nonTailTagCheck (TagA 9) (TagB 9));\n'
+        '    printInt (pairSum ((,) 19 23));\n'
+        '    printInt (loopLeq 200000 0);\n'
+        '    printInt lazyPick;\n'
+        '    putStrLn (showBool partialLeq);\n'
+        '    putStrLn (showBool firstClassLeq);\n'
+        '    putStrLn (showBool firstClassEq);\n'
+        '    printInt shadowLeq;\n'
+        '    putStrLn (showBool shadowEq);\n'
+        '    putStrLn (showBool mixedShortOr);\n'
+        '    putStrLn (showBool mixedShortAnd);\n'
+        '    printInt (mixedNonTailEq (readInt (showInt 10)) 15);\n'
+        '    printInt (pickLeft 99 (panic "b1-mixed-unused"));\n'
+        '    printInt (mixedShadowAdd 20 7)\n'
+        '  }\n'
+        '}\n')
+
+    bdir = work / 'build'
+    cdir = work / 'cache'
+    runner.run('b1-build', [
+        manager, '--manifest', app, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', bdir, '--cache-dir', cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
+    report = json.loads((bdir / 'build-report.json').read_text())
+    folder = Path(report['codegen'][0]['query_report']).parent
+    deps = json.loads((folder / 'native-dependencies.json').read_text())
+    objs = verify_native_link_inventory(
+        'b1-build', report, deps,
+        ('b1-provider/0.1.0/library', 'b1-transitive/0.1.0/library', 'b1-consumer/0.1.0/library'))
+
+    expected = (
+        b'True\nTrue\nFalse\n12\n1\n7\n0\n42\n200000\n42\nTrue\nTrue\nTrue\n7\nFalse\n'
+        b'True\nFalse\n11\n99\n13\n'
+    )
+    runner.run('b1-execute', [bdir / 'bin/b1-probe'], expected=expected)
+
+    # Verify transitive builtin close unfolded isLeq inside b1-transitive/library.ll.
+    trans_ll = Path(objs['b1-transitive/0.1.0/library']['path']).with_name('library.ll').read_text()
+    if 'icmp slt i64' not in trans_ll or 'icmp eq i64' not in trans_ll:
+        raise ValueError('b1-transitive did not unfold isLeq via transitive builtin closure')
+    if 'call ptr @mlf_application(' in trans_ll:
+        raise ValueError('b1-transitive still emits @mlf_application after unfolding isLeq')
+
+    # Verify b1-consumer unfolded non-tail (==) and isLeq into bare integer comparisons
+    # and kept loopLeq as an application-free self-musttail worker with both icmp ops.
+    cons_ll = Path(objs['b1-consumer/0.1.0/library']['path']).with_name('library.ll').read_text()
+    if 'icmp eq i64' not in cons_ll or 'icmp slt i64' not in cons_ll:
+        raise ValueError('b1-consumer did not unfold non-tail Eq / isLeq into raw icmp')
+    cons_workers = re.findall(r'^define private ptr (@mlf\.worker\.\d+)\([^\n]*\{\n(.*?)^\}',
+                              cons_ll, re.MULTILINE | re.DOTALL)
+    loop_workers = [w for w, body in cons_workers
+                    if f'musttail call ptr {w}(' in body
+                    and '@mlf_application(' not in body
+                    and 'icmp eq i64' in body
+                    and 'icmp slt i64' in body]
+    if not loop_workers:
+        raise ValueError('b1-consumer loopLeq did not lower to an application-free icmp self-musttail worker')
+
+    # Verify emitMixed lowered builtin primitives and non-tail (==) / isLeq in program.ll.
+    prog_ll = (folder / 'program.ll').read_text()
+    if 'icmp eq i64' not in prog_ll or 'icmp slt i64' not in prog_ll:
+        raise ValueError('b1-app emitMixed did not unfold non-tail Eq / isLeq in program.ll')
+    for dead_panic in ('b1-mixed-or-rhs', 'b1-mixed-and-rhs', 'b1-mixed-unused'):
+        if dead_panic in prog_ll:
+            raise ValueError(f'b1-app emitMixed failed to eliminate dead branch {dead_panic!r}')
+
+    # Positive + negative control on published plan/target:
+    # 1) Intact pinned provider .mlfco succeeds and writes the report.
+    # 2) Mutating a pinned provider .mlfco in checked_unfoldings must fail with
+    #    checked object SHA-256 mismatch for that provider and emit no LLVM or report.
+    # 3) Withholding the required IR builtin .mlfco must still fail closed.
+    root_mlfci = Path(next(row['metadata'] for row in report['crates']
+                           if row['crate'].endswith('/target-b1-probe')))
+    prov_mlfco = Path(next(row['metadata'] for row in report['crates']
+                           if row['crate'] == 'b1-provider/0.1.0/library')).with_suffix('.mlfco')
+    published_plan = folder / 'native-plan.json'
+    published_target = folder / 'native-target.json'
+    req_path = folder / 'native-request.json'
+    req_data = json.loads(req_path.read_text())
+    if str(prov_mlfco) not in req_data.get('checked_unfoldings', {}):
+        raise ValueError('b1-app native-request.json did not pin b1-provider.mlfco in checked_unfoldings')
+    if sha(published_plan) != req_data['sha256']:
+        raise ValueError('b1-app published native-plan.json digest differs from native-request.json')
+    base_req = {
+        **req_data,
+        'dependencies': str(published_plan),
+        'target': str(published_target),
+    }
+    intact_report = work / 'intact.report.json'
+    intact_req = work / 'intact.native-request.json'
+    intact_req.write_text(json.dumps({**base_req, 'report': str(intact_report)}) + '\n')
+    intact_res = runner.run('b1-pinned-intact', [
+        compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+        '--native-request', intact_req,
+    ])
+    if not intact_res.stdout or not intact_report.exists():
+        raise ValueError('b1-pinned-intact positive control failed to emit LLVM or report')
+
+    tamper_report = work / 'tamper.report.json'
+    tamper_req = work / 'tamper.native-request.json'
+    tamper_req.write_text(json.dumps({**base_req, 'report': str(tamper_report)}) + '\n')
+    original_bytes = prov_mlfco.read_bytes()
+    try:
+        prov_mlfco.write_bytes(original_bytes + b'X')
+        res = runner.run('b1-tampered-mlfco', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', tamper_req,
+        ], status=1, expected=b'')
+        if tamper_report.exists():
+            raise ValueError('tampered .mlfco produced a report instead of failing')
+        if b'checked object SHA-256 mismatch' not in res.stderr or str(prov_mlfco).encode() not in res.stderr:
+            raise ValueError(f'tampered .mlfco did not report provider SHA mismatch: {res.stderr!r}')
+    finally:
+        prov_mlfco.write_bytes(original_bytes)
+
+    builtin_mlfcos = list((cdir / '.queries/builtin-prelude').glob('*/unit.mlfco'))
+    if len(builtin_mlfcos) != 1:
+        raise ValueError(f'expected unique builtin unit.mlfco in {cdir}, got {builtin_mlfcos}')
+    req_builtin = builtin_mlfcos[0]
+    req_builtin_backup = work / 'withheld-required-builtin.mlfco'
+    missing_builtin_report = work / 'missing-required-builtin.report.json'
+    missing_builtin_req = work / 'missing-required-builtin.native-request.json'
+    missing_builtin_req.write_text(json.dumps({**base_req, 'report': str(missing_builtin_report)}) + '\n')
+    req_builtin.rename(req_builtin_backup)
+    try:
+        runner.run('b1-required-builtin-absent', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', missing_builtin_req,
+        ], status=1, expected=b'')
+        if missing_builtin_report.exists():
+            raise ValueError('absent required builtin .mlfco produced a report')
+    finally:
+        req_builtin_backup.rename(req_builtin)
+
+    # Compatibility control (docs/compiler-entry-unification.md):
+    # A pinned program handoff where builtin is unused and not in checked_unfoldings
+    # must succeed and emit byte-identical LLVM when the unused builtin .mlfco is absent.
+    unused_work = work / 'unused-builtin'
+    unused_work.mkdir()
+    one_dir = unused_work / 'd5-one'
+    one_dir.mkdir()
+    one_manifest = one_dir / 'mlf-package.json'
+    one_manifest.write_text(json.dumps(dict(
+        format=1, name='d5-one', version='0.1.0', library={'modules': {'One': 'One.emlf'}},
+    )) + '\n')
+    (one_dir / 'One.emlf').write_text('module One (bump) where\nbump x = addInt x 1\n')
+    main_dir = unused_work / 'd5-main'
+    main_dir.mkdir()
+    main_manifest = main_dir / 'mlf-package.json'
+    main_manifest.write_text(json.dumps(dict(
+        format=1, name='d5-main', version='0.1.0',
+        executables={'d5-main': {'main': 'Main.emlf'}},
+        dependencies={'d5-one': {'path': '../d5-one'}},
+    )) + '\n')
+    (main_dir / 'Main.emlf').write_text('module Main where\nimport One (bump)\nmain = printInt (bump 41)\n')
+    u_bdir = unused_work / 'build'
+    u_cdir = unused_work / 'cache'
+    runner.run('b1-unused-builtin-build', [
+        manager, '--manifest', main_manifest, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', u_bdir, '--cache-dir', u_cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
+    runner.run('b1-unused-builtin-execute', [u_bdir / 'bin/d5-main'], expected=b'42\n')
+    u_rep = json.loads((u_bdir / 'build-report.json').read_text())
+    u_folder = Path(u_rep['codegen'][0]['query_report']).parent
+    u_iface = Path(next(row['metadata'] for row in u_rep['crates'] if row['crate'].endswith('/target-d5-main')))
+    u_builtin_candidates = list((u_cdir / '.queries/builtin-prelude').glob('*/unit.mlfco'))
+    if len(u_builtin_candidates) != 1:
+        raise ValueError(f'expected unique unused builtin unit.mlfco, got {u_builtin_candidates}')
+    u_builtin = u_builtin_candidates[0]
+    u_req_data = json.loads((u_folder / 'native-request.json').read_text())
+    if str(u_builtin) in u_req_data.get('checked_unfoldings', {}) or not u_req_data.get('checked_unfoldings'):
+        raise ValueError('unexpected checked_unfoldings in unused-builtin fixture')
+    u_base_req = {
+        **u_req_data,
+        'dependencies': str(u_folder / 'native-plan.json'),
+        'target': str(u_folder / 'native-target.json'),
+    }
+    present_rep = unused_work / 'present.report.json'
+    present_req = unused_work / 'present.request.json'
+    present_req.write_text(json.dumps({**u_base_req, 'report': str(present_rep)}) + '\n')
+    present_res = runner.run('b1-unused-builtin-present', [
+        compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
+        '--native-request', present_req,
+    ])
+    present_modes = {r['dependency']: r['mode'] for r in json.loads(present_rep.read_text())['dependency_modes']}
+    if present_modes.get('d5-one/0.1.0/library') != 'native' or not any(
+            k.startswith('mlf:builtin-') and v == 'unused' for k, v in present_modes.items()):
+        raise ValueError(f'unexpected modes for unused-builtin-present: {present_modes}')
+
+    absent_rep = unused_work / 'absent.report.json'
+    absent_req = unused_work / 'absent.request.json'
+    absent_req.write_text(json.dumps({**u_base_req, 'report': str(absent_rep)}) + '\n')
+    u_backup = unused_work / 'withheld-unused-builtin.mlfco'
+    u_builtin.rename(u_backup)
+    try:
+        absent_res = runner.run('b1-unused-builtin-absent', [
+            compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
+            '--native-request', absent_req,
+        ])
+    finally:
+        u_backup.rename(u_builtin)
+    if absent_res.stdout != present_res.stdout or not absent_rep.exists():
+        raise ValueError('absent unused builtin .mlfco diverged from present handoff LLVM')
+    absent_modes = {r['dependency']: r['mode'] for r in json.loads(absent_rep.read_text())['dependency_modes']}
+    if absent_modes != present_modes:
+        raise ValueError(f'unused-builtin modes diverged: {absent_modes} vs {present_modes}')
+
+    # Short-symbol positive control: removing only d5-one's unfolding pin from
+    # checked_unfoldings keeps identical dependency modes while changing the
+    # emitted LLVM SHA-256, proving small providers actually unfold.
+    u_mlfco = Path(next(row['metadata'] for row in u_rep['crates']
+                        if row['crate'] == 'd5-one/0.1.0/library')).with_suffix('.mlfco')
+    if str(u_mlfco) not in u_base_req.get('checked_unfoldings', {}):
+        raise ValueError(f'expected d5-one pin in checked_unfoldings: {u_base_req.get("checked_unfoldings")}')
+    u_unpinned_rep = unused_work / 'unpinned.report.json'
+    u_unpinned_req = unused_work / 'unpinned.request.json'
+    u_unpinned_req.write_text(json.dumps({
+        **u_base_req,
+        'checked_unfoldings': {
+            k: v for k, v in u_base_req['checked_unfoldings'].items() if k != str(u_mlfco)
+        },
+        'report': str(u_unpinned_rep),
+    }) + '\n')
+    u_unpinned_res = runner.run('b1-short-provider-unpinned', [
+        compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
+        '--native-request', u_unpinned_req,
+    ])
+    if not u_unpinned_rep.exists():
+        raise ValueError('short-provider unpinned run did not write report')
+    u_unpinned_modes = {
+        r['dependency']: r['mode'] for r in json.loads(u_unpinned_rep.read_text())['dependency_modes']
+    }
+    if u_unpinned_modes != present_modes:
+        raise ValueError(f'short-provider unpinned modes diverged: {u_unpinned_modes} vs {present_modes}')
+    present_sha = hashlib.sha256(present_res.stdout).hexdigest()
+    u_unpinned_sha = hashlib.sha256(u_unpinned_res.stdout).hexdigest()
+    if present_sha == u_unpinned_sha:
+        raise ValueError(f'short-symbol provider did not unfold when pinned (identical LLVM SHA {present_sha})')
+
+    # Pre-decode symbol-size guard: an unused large ASCII string literal in a
+    # pinned provider .mlfco must not trigger quadratic string escaping during
+    # optional non-tail unfolding, while SHA-256 verification still fails closed.
+    pad_work = work / 'padded-provider'
+    pad_work.mkdir()
+    pad_one = pad_work / 'pad-one'
+    pad_one.mkdir()
+    (pad_one / 'mlf-package.json').write_text(json.dumps(dict(
+        format=1, name='pad-one', version='0.1.0', library={'modules': {'One': 'One.emlf'}},
+    )) + '\n')
+    (pad_one / 'One.emlf').write_text(
+        'module One (bump, banner) where\nbump x = addInt x 1\nbanner = "' + 'a' * 65536 + '"\n')
+    pad_main = pad_work / 'pad-main'
+    pad_main.mkdir()
+    pad_manifest = pad_main / 'mlf-package.json'
+    pad_manifest.write_text(json.dumps(dict(
+        format=1, name='pad-main', version='0.1.0',
+        executables={'pad-main': {'main': 'Main.emlf'}},
+        dependencies={'pad-one': {'path': '../pad-one'}},
+    )) + '\n')
+    (pad_main / 'Main.emlf').write_text('module Main where\nimport One (bump)\nmain = printInt (bump 41)\n')
+    p_bdir = pad_work / 'build'
+    p_cdir = pad_work / 'cache'
+    runner.run('b1-padded-provider-build', [
+        manager, '--manifest', pad_manifest, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', p_bdir, '--cache-dir', p_cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=120)
+    runner.run('b1-padded-provider-execute', [p_bdir / 'bin/pad-main'], expected=b'42\n')
+    p_rep = json.loads((p_bdir / 'build-report.json').read_text())
+    p_folder = Path(p_rep['codegen'][0]['query_report']).parent
+    p_iface = Path(next(row['metadata'] for row in p_rep['crates'] if row['crate'].endswith('/target-pad-main')))
+    p_mlfco = Path(next(row['metadata'] for row in p_rep['crates']
+                        if row['crate'] == 'pad-one/0.1.0/library')).with_suffix('.mlfco')
+    p_req_data = json.loads((p_folder / 'native-request.json').read_text())
+    p_base_req = {
+        **p_req_data,
+        'dependencies': str(p_folder / 'native-plan.json'),
+        'target': str(p_folder / 'native-target.json'),
+    }
+    p_orig = p_mlfco.read_bytes()
+    if len(p_orig) >= 524288:
+        raise ValueError(f'padded provider .mlfco ({len(p_orig)} B) exceeded non-tail size cap')
+    if str(p_mlfco) not in p_base_req.get('checked_unfoldings', {}):
+        raise ValueError(f'expected pad-one pin in checked_unfoldings: {p_base_req.get("checked_unfoldings")}')
+
+    # Long-symbol negative control: with a 65536 B unused literal (> 8192 B
+    # symbol guard) inside a < 512 KiB .mlfco, removing only pad-one's pin must
+    # emit bit-identical LLVM (same SHA-256), proving optional unfolding skipped
+    # decoding the padded provider.
+    p_pinned_rep = pad_work / 'pinned.report.json'
+    p_pinned_req = pad_work / 'pinned.request.json'
+    p_pinned_req.write_text(json.dumps({**p_base_req, 'report': str(p_pinned_rep)}) + '\n')
+    p_pinned_res = runner.run('b1-padded-provider-pinned', [
+        compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
+        '--native-request', p_pinned_req,
+    ])
+    if not p_pinned_rep.exists():
+        raise ValueError('padded-provider pinned run did not write report')
+    p_pinned_modes = {
+        r['dependency']: r['mode'] for r in json.loads(p_pinned_rep.read_text())['dependency_modes']
+    }
+    if p_pinned_modes.get('pad-one/0.1.0/library') != 'native':
+        raise ValueError(f'unexpected modes for padded-provider-pinned: {p_pinned_modes}')
+
+    p_unpinned_rep = pad_work / 'unpinned.report.json'
+    p_unpinned_req = pad_work / 'unpinned.request.json'
+    p_unpinned_req.write_text(json.dumps({
+        **p_base_req,
+        'checked_unfoldings': {
+            k: v for k, v in p_base_req['checked_unfoldings'].items() if k != str(p_mlfco)
+        },
+        'report': str(p_unpinned_rep),
+    }) + '\n')
+    p_unpinned_res = runner.run('b1-padded-provider-unpinned', [
+        compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
+        '--native-request', p_unpinned_req,
+    ])
+    if not p_unpinned_rep.exists():
+        raise ValueError('padded-provider unpinned run did not write report')
+    p_unpinned_modes = {
+        r['dependency']: r['mode'] for r in json.loads(p_unpinned_rep.read_text())['dependency_modes']
+    }
+    if p_unpinned_modes != p_pinned_modes:
+        raise ValueError(f'padded-provider unpinned modes diverged: {p_unpinned_modes} vs {p_pinned_modes}')
+    p_pinned_sha = hashlib.sha256(p_pinned_res.stdout).hexdigest()
+    p_unpinned_sha = hashlib.sha256(p_unpinned_res.stdout).hexdigest()
+    if p_pinned_sha != p_unpinned_sha or p_pinned_res.stdout != p_unpinned_res.stdout:
+        raise ValueError(
+            f'long-symbol provider unexpectedly unfolded when pinned '
+            f'(pinned LLVM SHA {p_pinned_sha} != unpinned SHA {p_unpinned_sha})')
+
+    p_tamper_rep = pad_work / 'tamper.report.json'
+    p_tamper_req = pad_work / 'tamper.request.json'
+    p_tamper_req.write_text(json.dumps({**p_base_req, 'report': str(p_tamper_rep)}) + '\n')
+    try:
+        p_mlfco.write_bytes(p_orig + b'X')
+        p_res = runner.run('b1-padded-provider-tampered', [
+            compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
+            '--native-request', p_tamper_req,
+        ], status=1, expected=b'')
+        if p_tamper_rep.exists() or b'checked object SHA-256 mismatch' not in p_res.stderr:
+            raise ValueError(f'tampered padded provider did not fail SHA check: {p_res.stderr!r}')
+    finally:
+        p_mlfco.write_bytes(p_orig)

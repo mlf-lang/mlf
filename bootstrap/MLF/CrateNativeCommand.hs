@@ -10,6 +10,8 @@ module MLF.CrateNativeCommand
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as SourceMap;
   import qualified Bootstrap.Set as Set;
+  import qualified Bootstrap.ArtifactStorage as Storage;
+  import qualified Bootstrap.Bitstream as W;
   import qualified Bootstrap.CrateArtifact as Artifact;
   import qualified Bootstrap.CrateCodegen as CrateCodegen;
   import qualified Bootstrap.NativeCrate as NativeCrate;
@@ -66,18 +68,100 @@ module MLF.CrateNativeCommand
         (J.set "exports" (bindings (NativeCrate.contractExports contract)) header)));
   -- A package build already pins these exact implementation bytes in its
   -- native cache key. Old requests keep their header-only behavior.
-  loadUnfoldings proof rows root = let {
+  maxNonTailUnfoldingBytes :: Int;
+  maxNonTailUnfoldingBytes = 524288;
+  maxNonTailSymbolBytes :: Int;
+  maxNonTailSymbolBytes = 8192;
+  readU32LE :: ByteArray -> Int -> IO Int;
+  readU32LE bytes offset = do {
+    b0 <- readByteArray bytes offset;
+    b1 <- readByteArray bytes (offset + 1);
+    b2 <- readByteArray bytes (offset + 2);
+    b3 <- readByteArray bytes (offset + 3);
+    ioReturn (b0 + shiftLInt b1 8 + shiftLInt b2 16 + shiftLInt b3 24)
+  };
+  readVarint :: ByteArray -> Int -> Int -> Int -> Int -> IO (Maybe ((,) Int Int));
+  readVarint bytes pos end shift acc =
+    if pos >= end || shift > 28 then ioReturn Nothing else do {
+      byte <- readByteArray bytes pos;
+      let { next = orInt acc (shiftLInt (andInt byte 127) shift) };
+      if andInt byte 128 == 0
+      then ioReturn (Just ((,) next (pos + 1)))
+      else readVarint bytes (pos + 1) end (shift + 7) next
+    };
+  -- Pre-decode bound on binary symbol lengths: OpenFragment's canonical stamp
+  -- escapes each string literal via Pretty.escapeFrom, so a single large
+  -- unused string literal would dominate consumer compile time even when
+  -- total .mlfco bytes are small.
+  symbolsWithinLimit :: Int -> ByteArray -> Int -> IO Bool;
+  symbolsWithinLimit limit bytes size =
+    if size < 80 then ioReturn True else do {
+      isBin <- W.hasMagic bytes;
+      if L.not isBin then ioReturn True else do {
+        symbolCount <- readU32LE bytes 28;
+        symbolOffset <- readU32LE bytes 32;
+        symbolLength <- readU32LE bytes 36;
+        let { symbolEnd = symbolOffset + symbolLength };
+        if symbolOffset /= 80 || symbolLength < 0 || symbolEnd > size then ioReturn True else let {
+          scan remaining pos =
+            if remaining <= 0 || pos >= symbolEnd then ioReturn True else do {
+              step <- readVarint bytes pos symbolEnd 0 0;
+              case step of {
+                Nothing -> ioReturn True;
+                Just ((,) len afterLen) ->
+                  if len > limit then ioReturn False
+                  else if len < 0 || afterLen + len > symbolEnd then ioReturn True
+                  else scan (remaining - 1) (afterLen + len)
+              }
+            }
+        } in scan symbolCount symbolOffset
+      }
+    };
+  loadUnfoldings proof retained rows root = let {
     wanted = NativeCrate.unfoldingRequests root;
+    tailWanted = NativeCrate.tailUnfoldingRequests root;
     headers = L.map L.snd rows;
     owner = Artifact.crateId (Artifact.objectInterface root);
-    load known ((,) metadata iface) = let { path = Artifact.objectPath metadata } in
-      if L.not (J.has path proof) || eqString owner (Artifact.crateId iface) || L.not (L.any
-        (\row -> Set.member compareString (L.fst row) wanted) (Artifact.crateBindings iface))
-      then ioReturn known else do {
+    hasAny keys iface = L.any (\b -> Set.member compareString (L.fst b) keys) (Artifact.crateBindings iface);
+    decodeVerified bytes iface = ioBind (Artifact.decodeObjectWithOpenReader Nothing
+      (\input expected -> Artifact.decodeOpenObject input expected
+        (Artifact.openInterfaceDependencies headers expected)) iface bytes) requireResult;
+    load known row@((,) metadata iface) = let {
+      path = Artifact.objectPath metadata;
+      isBuiltin = eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity;
+      pinned = J.has path proof;
+      needsTail = hasAny tailWanted iface;
+      needsAny = hasAny wanted iface
+    } in
+      if eqString owner (Artifact.crateId iface) || Set.null wanted ||
+        (L.not isBuiltin && (L.not pinned || L.not needsAny))
+      then ioReturn known else if pinned then do {
         digest <- requireResult (NativeArtifact.pinText path proof);
-        object <- ioBind (Artifact.readPinnedObjectWithInterfaces headers path digest iface) requireResult;
-        let { next = NativeCrate.collectUnfoldings wanted object known };
-        seq (SourceMap.size next) (ioReturn next)
+        raw <- Storage.readRaw path;
+        bytes <- requireResult raw;
+        actual <- byteArrayDigest bytes;
+        _ <- requireResult (L.ensure (eqString actual digest) ("checked object SHA-256 mismatch: " ++ path));
+        allow <- if needsTail || isBuiltin then ioReturn True else do {
+          size <- lengthByteArray bytes;
+          if size > maxNonTailUnfoldingBytes then ioReturn False
+          else symbolsWithinLimit maxNonTailSymbolBytes bytes size
+        };
+        if L.not allow then ioReturn known else do {
+          object <- decodeVerified bytes iface;
+          let { next = NativeCrate.collectUnfoldings wanted object known };
+          seq (SourceMap.size next) (ioReturn next)
+        }
+      } else do {
+        -- Unpinned builtin in emitPinned (IR-linked or unused): optional for
+        -- unfolding. An absent unused builtin must not fail before dependency
+        -- selection; if the checked root actually reaches builtin,
+        -- emitDependenciesUsing still requires and authenticates it.
+        loaded <- Artifact.readClosureObject Nothing retained headers row;
+        case loaded of {
+          Left _ -> ioReturn known;
+          Right object -> let { next = NativeCrate.collectUnfoldings wanted object known } in
+            seq (SourceMap.size next) (ioReturn next)
+        }
       }
   } in case proof of {
     J.Object [] -> ioReturn SourceMap.empty;
@@ -109,7 +193,7 @@ module MLF.CrateNativeCommand
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
     (,) rows root <- ioBind load requireResult;
     let { owner = Artifact.crateId (Artifact.objectInterface root) };
-    templates <- loadUnfoldings proof rows root;
+    templates <- loadUnfoldings proof SourceMap.empty rows root;
     result <- requireResult (NativeCrate.emitLibraryWithUnfoldings templates identity (L.map L.snd rows) root);
     case result of {
       Left reason -> do {
@@ -170,7 +254,7 @@ module MLF.CrateNativeCommand
             }
           }
     };
-    templates <- loadUnfoldings proof rows initial;
+    templates <- loadUnfoldings proof retained rows initial;
     result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult;
     saveProgram report result
   };
