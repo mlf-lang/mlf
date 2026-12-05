@@ -213,10 +213,11 @@ separate blocks; six repetitions do not remove between-window variation.
 Neither result proves lower asymptotic complexity. No extra repetitions were
 added after looking at these results.
 
-The [single-invocation curve](../.mlf-build/compiler-poly-chain-20261115/final-v4/final-fused-results/chain-scaling.png)
-and [two-stage curve](../.mlf-build/compiler-poly-chain-20261115/final-v4/final-two-stage-results/chain-scaling.png)
-show medians with observed min/max whiskers. Their right panels show the current
-cohort's extra time over N=32, keeping the archived checkpoint out of that panel.
+The single-invocation and two-stage curves are local PNG/SVG outputs, not
+files in the checkout. See [Evidence](#evidence) for their output directories.
+The plots show medians with observed min/max whiskers. Their right panels show
+the current cohort's extra time over N=32, keeping the archived checkpoint out
+of that panel.
 
 All 28 required steps in the final study completed successfully:
 
@@ -264,7 +265,8 @@ starting commit exactly.
 
 Final evidence is in `final-v4/`: `final-study.json`, the two endpoints' separate
 `cohorts/chain-final/{plan,receipt}.json`, `cohorts/regression-smoke/receipt.json`,
-`final-{fused,two-stage}-results/chain-comparison.json`, PNG/SVG plots, and
+`final-{fused,two-stage}-results/chain-comparison.json`,
+`final-{fused,two-stage}-results/chain-scaling.{png,svg}`, and
 `type-parity/receipt.json`. `qualification.json` authenticates the producer,
 checks all required receipts, and records the final changed-file hashes.
 `verify-final.py` is the local qualification driver. Intermediate failures stay

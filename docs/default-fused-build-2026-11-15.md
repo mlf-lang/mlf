@@ -140,10 +140,11 @@ one predeclared primary measurement cohort, with no performance-driven rerun.
 The archived earlier single-invocation cohort appears separately in the plot;
 it is not pooled with current data or treated as a causal integration speedup.
 
-![Fresh paired growth comparison](../.mlf-build/default-fused-build-20261115/comparison/chain-scaling.png)
-
-Points are medians and the left-panel error bars span observed minima/maxima.
-The right panel subtracts each current lane's N=32 median to expose growth.
+The fresh paired growth plot is a local PNG/SVG output, not a file in the
+checkout. See [Reproduction and evidence](#reproduction-and-evidence) for its
+path. Points are medians and the left-panel error bars span observed
+minima/maxima. The right panel subtracts each current lane's N=32 median to
+expose growth.
 
 ### Reproduction and evidence
 
