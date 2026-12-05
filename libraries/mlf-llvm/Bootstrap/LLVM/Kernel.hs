@@ -47,32 +47,32 @@ module Bootstrap.LLVM.Kernel where {
       (:) a ((:) (XEInt n) []) -> (n /= 0);
       _ -> False
     };
-  scalar :: Map XName A.WorkerFunction -> XErased -> Bool;
-  scalar fs expression = scalarSeen fs S.empty expression;
-  scalarSeen :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
-  scalarSeen fs seen expression =
+  scalar :: Set XName -> Map XName A.WorkerFunction -> XErased -> Bool;
+  scalar staticImports fs expression = scalarSeen staticImports fs S.empty expression;
+  scalarSeen :: Set XName -> Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
+  scalarSeen staticImports fs seen expression =
     case expression of {
-      XEVar n -> L.not (M.member O.compareName n fs);
+      XEVar n -> L.not (M.member O.compareName n fs) && L.not (S.member O.compareName n staticImports);
       XEInt n -> True;
       XEDouble n -> True;
       XEBool n -> True;
       XEString n -> True;
       XEConstructor n -> True;
-      XELet n a b -> (scalarSeen fs seen a && scalarSeen fs seen b);
+      XELet n a b -> (scalarSeen staticImports fs seen a && scalarSeen staticImports fs seen b);
       _ ->
         case O.applications expression of {
           (,) (XEPrimitive p) args ->
             ((L.length args == P.primitiveArity p) &&
-             (L.all (scalarSeen fs seen) args && (safeScalarPrimitive p || safeQuotient p args)));
-          (,) (XEConstructor c) args -> L.all (scalarSeen fs seen) args;
+             (L.all (scalarSeen staticImports fs seen) args && (safeScalarPrimitive p || safeQuotient p args)));
+          (,) (XEConstructor c) args -> L.all (scalarSeen staticImports fs seen) args;
           (,) (XEVar n) args ->
             case M.lookup O.compareName n fs of {
               Nothing -> False;
               Just f ->
                 ((L.length args == L.length (A.parameters f)) &&
                  (L.not (S.member O.compareName n seen) &&
-                  (L.all (scalarSeen fs seen) args &&
-                   scalarSeen fs (S.insert O.compareName n seen) (A.functionBody f))))
+                  (L.all (scalarSeen staticImports fs seen) args &&
+                   scalarSeen staticImports fs (S.insert O.compareName n seen) (A.functionBody f))))
             };
           _ -> False
         }
@@ -146,10 +146,10 @@ module Bootstrap.LLVM.Kernel where {
   } in case M.foldlWithKeyStrict add (AnchorGraph [] M.empty) fs of {
     AnchorGraph roots callers -> visit callers S.empty roots
   };
-  eligible :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
-  eligible fs names expression =
+  eligible :: Set XName -> Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
+  eligible staticImports fs names expression =
     case expression of {
-      XELet n a b -> (scalar fs a && eligible fs names b);
+      XELet n a b -> (scalar staticImports fs a && eligible staticImports fs names b);
       XELetRec ds b ->
         (L.all
            (\entry ->
@@ -157,42 +157,45 @@ module Bootstrap.LLVM.Kernel where {
                 (,) n a -> M.member O.compareName n fs
               })
            ds &&
-         eligible fs names b);
+         eligible staticImports fs names b);
       _ ->
         case O.applications expression of {
           (,) (XEPrimitive PIOBind) ((:) a ((:) (XEAbs n b) [])) ->
-            (eligible fs names a && eligible fs names b);
+            (eligible staticImports fs names a && eligible staticImports fs names b);
           (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
-            (scalar fs c && (eligible fs names a && eligible fs names b));
+            (scalar staticImports fs c &&
+             (eligible staticImports fs names a && eligible staticImports fs names b));
           (,) (XEPrimitive PIOBind) args -> False;
           (,) (XEPrimitive p) args ->
-            (operation p && ((L.length args == P.primitiveArity p) && L.all (scalar fs) args));
+            (operation p && ((L.length args == P.primitiveArity p) && L.all (scalar staticImports fs) args));
           (,) (XEVar n) args ->
             case M.lookup O.compareName n fs of {
               Nothing -> False;
               Just f ->
                 (S.member O.compareName n names &&
-                 ((L.length args == L.length (A.parameters f)) && L.all (scalar fs) args))
+                 ((L.length args == L.length (A.parameters f)) && L.all (scalar staticImports fs) args))
             };
           _ -> False
         }
     };
-  kernelFixed :: Map XName A.WorkerFunction -> Set XName -> Set XName;
-  kernelFixed fs names =
+  kernelFixed :: Set XName -> Map XName A.WorkerFunction -> Set XName -> Set XName;
+  kernelFixed staticImports fs names =
     let {
       next =
         S.filter
           (\name ->
              case M.lookup O.compareName name fs of {
                Nothing -> False;
-               Just f -> eligible fs names (A.functionBody f)
+               Just f -> eligible staticImports fs names (A.functionBody f)
              })
           names
     } in
-    if A.sameNames (S.toList names) (S.toList next) then names else kernelFixed fs next;
+    if A.sameNames (S.toList names) (S.toList next) then names else kernelFixed staticImports fs next;
   kernels :: Map XName A.WorkerFunction -> Set XName;
-  kernels fs =
-    kernelFixed fs (anchoredWorkers fs);
+  kernels = kernelsWithStaticImports S.empty;
+  kernelsWithStaticImports :: Set XName -> Map XName A.WorkerFunction -> Set XName;
+  kernelsWithStaticImports staticImports fs =
+    kernelFixed staticImports fs (anchoredWorkers fs);
   allocation :: Primitive -> Bool;
   allocation p =
     case p of {

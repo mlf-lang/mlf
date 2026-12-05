@@ -21,16 +21,270 @@ module Bootstrap.LLVM.Build where {
   data Scalar = Boxed String | Floating String;
   data NativeMode = General | UnboxedDouble | NonnegativeInt | SmallIndex;
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
+  -- Exact-live per-entity import bundles: each bundle holds its exact active
+  -- import set S (|S| >= 2) plus child bundle pointers for strict subsets
+  -- T \subset S directly needed by inner entities.
+  data ImportBundle = ImportBundle Int IntSet ([] XName) (IntMap Int) (IntMap Int) ([] Int);
+  bundleId :: ImportBundle -> Int;
+  bundleId (ImportBundle bid _ _ _ _ _) = bid;
+  bundleImportIds :: ImportBundle -> IntSet;
+  bundleImportIds (ImportBundle _ ids _ _ _ _) = ids;
+  bundleImports :: ImportBundle -> [] XName;
+  bundleImports (ImportBundle _ _ imps _ _ _) = imps;
+  bundleImportSlots :: ImportBundle -> IntMap Int;
+  bundleImportSlots (ImportBundle _ _ _ slots _ _) = slots;
+  bundleChildSlots :: ImportBundle -> IntMap Int;
+  bundleChildSlots (ImportBundle _ _ _ _ slots _) = slots;
+  bundleChildren :: ImportBundle -> [] Int;
+  bundleChildren (ImportBundle _ _ _ _ _ rev) = L.reverse rev;
+  data ImportBundleTable = ImportBundleTable Int Int (Set XName) IntSet (IntMap Int) (IntMap XName) Int (Map ([] Int) Int) (IntMap ImportBundle);
+  emptyBundleTable :: Int -> [] XName -> ImportBundleTable;
+  emptyBundleTable rootPoolId imports = ImportBundleTable rootPoolId (L.length imports)
+    (S.fromList O.compareName imports)
+    (IS.fromList (L.map O.nameId imports))
+    (IM.fromList (L.zipWith (\imp index -> (,) (O.nameId imp) index) imports (L.range 0 (L.length imports - 1))))
+    (IM.fromList (L.map (\imp -> (,) (O.nameId imp) imp) imports))
+    0 M.empty IM.empty;
+  bundleRootPoolId :: ImportBundleTable -> Int;
+  bundleRootPoolId (ImportBundleTable rootId _ _ _ _ _ _ _ _) = rootId;
+  bundleImportTotal :: ImportBundleTable -> Int;
+  bundleImportTotal (ImportBundleTable _ count _ _ _ _ _ _ _) = count;
+  bundleStaticNames :: ImportBundleTable -> Set XName;
+  bundleStaticNames (ImportBundleTable _ _ names _ _ _ _ _ _) = names;
+  bundleStaticIds :: ImportBundleTable -> IntSet;
+  bundleStaticIds (ImportBundleTable _ _ _ idSet _ _ _ _ _) = idSet;
+  bundleTableCount :: ImportBundleTable -> Int;
+  bundleTableCount (ImportBundleTable _ _ _ _ _ _ nextId _ _) = nextId;
+  bundleTableEntries :: ImportBundleTable -> [] ImportBundle;
+  bundleTableEntries (ImportBundleTable _ _ _ _ _ _ _ _ byId) = IM.elems byId;
+  rootPoolName :: ImportBundleTable -> XName;
+  rootPoolName (ImportBundleTable rootId _ _ _ _ _ _ _ _) = XName rootId "cratePool";
+  bundleXName :: ImportBundleTable -> Int -> XName;
+  bundleXName (ImportBundleTable rootId _ _ _ _ _ _ _ _) bid = XName (rootId + 1 + bid) "crateBundle";
+  isRootPoolName :: ImportBundleTable -> XName -> Bool;
+  isRootPoolName (ImportBundleTable rootId _ _ _ _ _ _ _ _) name = O.nameId name == rootId;
+  bundleIdOf :: ImportBundleTable -> XName -> Maybe Int;
+  bundleIdOf (ImportBundleTable rootId _ _ _ _ _ _ _ _) name =
+    if O.nameId name > rootId then Just (O.nameId name - rootId - 1) else Nothing;
+  importIndexOf :: ImportBundleTable -> XName -> Maybe Int;
+  importIndexOf (ImportBundleTable _ _ _ _ indices _ _ _ _) name = IM.lookup (O.nameId name) indices;
+  lookupImportXName :: ImportBundleTable -> Int -> XName;
+  lookupImportXName (ImportBundleTable _ _ _ _ _ byName _ _ _) nid =
+    L.fromMaybe (XName nid "import") (IM.lookup nid byName);
+  lookupBundleEntry :: ImportBundleTable -> Int -> Maybe ImportBundle;
+  lookupBundleEntry (ImportBundleTable _ _ _ _ _ _ _ _ byId) bid = IM.lookup bid byId;
+  lookupBundleImportSlot :: ImportBundleTable -> Int -> XName -> Maybe Int;
+  lookupBundleImportSlot (ImportBundleTable _ _ _ _ _ _ _ _ byId) bid name =
+    case IM.lookup bid byId of {
+      Nothing -> Nothing;
+      Just bundle -> IM.lookup (O.nameId name) (bundleImportSlots bundle)
+    };
+  internBundleIntSet :: IntSet -> ImportBundleTable -> (,) XName ImportBundleTable;
+  internBundleIntSet idSet table = case table of {
+    ImportBundleTable rootId count names staticIds indices byName nextId byKey byId -> let {
+      key = IS.toList idSet
+    } in case M.lookup (L.compareList L.compareInt) key byKey of {
+      Just bid -> (,) (bundleXName table bid) table;
+      Nothing -> let {
+        imps = L.map (\nid -> L.fromMaybe (XName nid "import") (IM.lookup nid byName)) key;
+        slots = IM.fromList (L.zip key (L.range 0 (L.length key - 1)));
+        entry = ImportBundle nextId idSet imps slots IM.empty [];
+        nextTable = ImportBundleTable rootId count names staticIds indices byName (nextId + 1)
+          (M.insert (L.compareList L.compareInt) key nextId byKey)
+          (IM.insert nextId entry byId)
+      } in seq nextTable ((,) (bundleXName table nextId) nextTable)
+    }
+  };
+  lookupBundleByIntSet :: IntSet -> ImportBundleTable -> Maybe XName;
+  lookupBundleByIntSet idSet table = case table of {
+    ImportBundleTable _ _ _ _ _ _ _ byKey _ ->
+      case M.lookup (L.compareList L.compareInt) (IS.toList idSet) byKey of {
+        Just bid -> Just (bundleXName table bid);
+        Nothing -> Nothing
+      }
+  };
+  -- Collapse a capture set produced from the already-collapsed worker map `fs`:
+  -- fast-paths 0/1 raw imports and single-bundle sets with zero IntSet or Map work,
+  -- and expands multiple bundles via bitmapped IntSet union.
+  partitionCollapsed :: ImportBundleTable -> [] XName -> (,,) ([] XName) ([] Int) ([] Int);
+  partitionCollapsed table names = let {
+    rootId = bundleRootPoolId table;
+    staticIds = bundleStaticIds table;
+    step ((,,) locals rawImps bids) name = let { nid = O.nameId name } in
+      if nid > rootId then (,,) locals rawImps ((:) (nid - rootId - 1) bids)
+      else if IS.member nid staticIds then (,,) locals ((:) nid rawImps) bids
+      else (,,) ((:) name locals) rawImps bids
+  } in L.foldlStrict step ((,,) [] [] []) names;
+  findCoveringBundle :: ImportBundleTable -> Int -> [] Int -> Maybe Int;
+  findCoveringBundle table targetSize bids = case bids of {
+    [] -> Nothing;
+    (:) bid rest -> case lookupBundleEntry table bid of {
+      Just entry -> if IS.size (bundleImportIds entry) == targetSize then Just bid else findCoveringBundle table targetSize rest;
+      Nothing -> findCoveringBundle table targetSize rest
+    }
+  };
+  unionCollapsedImports :: ImportBundleTable -> [] Int -> [] Int -> IntSet;
+  unionCollapsedImports table rawImps bids = let {
+    addBundle acc bid = case lookupBundleEntry table bid of {
+      Just entry -> IS.union acc (bundleImportIds entry);
+      Nothing -> acc
+    }
+  } in L.foldlStrict addBundle (IS.fromList rawImps) bids;
+  collapseCollapsedSet :: Set XName -> ImportBundleTable -> (,) (Set XName) ImportBundleTable;
+  collapseCollapsedSet raw table =
+    case partitionCollapsed table (S.toList raw) of {
+      (,,) _ [] [] -> (,) raw table;
+      (,,) _ [_] [] -> (,) raw table;
+      (,,) _ [] [_] -> (,) raw table;
+      (,,) locals rawImps bids -> let {
+        allImps = unionCollapsedImports table rawImps bids;
+        localSet = S.fromList O.compareName locals
+      } in case findCoveringBundle table (IS.size allImps) bids of {
+        Just bid -> (,) (S.insert O.compareName (bundleXName table bid) localSet) table;
+        Nothing -> case internBundleIntSet allImps table of {
+          (,) bname nextTable -> (,) (S.insert O.compareName bname localSet) nextTable
+        }
+      }
+    };
+  collapseCollapsedSetPure :: Set XName -> ImportBundleTable -> Set XName;
+  collapseCollapsedSetPure raw table =
+    case partitionCollapsed table (S.toList raw) of {
+      (,,) _ [] [] -> raw;
+      (,,) _ [_] [] -> raw;
+      (,,) _ [] [_] -> raw;
+      (,,) locals rawImps bids -> let {
+        allImps = unionCollapsedImports table rawImps bids;
+        localSet = S.fromList O.compareName locals
+      } in case findCoveringBundle table (IS.size allImps) bids of {
+        Just bid -> S.insert O.compareName (bundleXName table bid) localSet;
+        Nothing -> case lookupBundleByIntSet allImps table of {
+          Just bname -> S.insert O.compareName bname localSet;
+          Nothing -> raw
+        }
+      }
+    };
+  registerChildBundle :: Int -> Int -> ImportBundleTable -> Either String ((,) Int ImportBundleTable);
+  registerChildBundle parentBid childBid table = case table of {
+    ImportBundleTable rootId count names staticIds indices byName nextId byKey byId ->
+      case (,) (IM.lookup parentBid byId) (IM.lookup childBid byId) of {
+        (,) (Just (ImportBundle pid pids pimps pslots cslots crev)) (Just (ImportBundle _ cids _ _ _ _)) ->
+          case IM.lookup childBid cslots of {
+            Just slot -> Right ((,) slot table);
+            Nothing ->
+              if IS.isSubsetOf cids pids then let {
+                slot = L.length pimps + IM.size cslots;
+                updated = ImportBundle pid pids pimps pslots (IM.insert childBid slot cslots) ((:) childBid crev);
+                nextTable = ImportBundleTable rootId count names staticIds indices byName nextId byKey (IM.insert parentBid updated byId)
+              } in seq nextTable (Right ((,) slot nextTable))
+              else Left "LLVM import bundle child is not a subset of parent"
+          };
+        _ -> Left "LLVM missing import bundle entry for child registration"
+      }
+  };
+  -- Since synthetic bundle and root-pool identities are strictly above every
+  -- AST identity and compareName orders by nameId, any active bundle in scope
+  -- is always the rightmost (maximum) key in the Map.
+  maxScopeEntry :: forall v. Map XName v -> Maybe ((,) XName v);
+  maxScopeEntry tree = case tree of {
+    MapEmpty -> Nothing;
+    MapNode _ k v _ r -> case r of {
+      MapEmpty -> Just ((,) k v);
+      _ -> maxScopeEntry r
+    }
+  };
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
-    | PaddedWorkerScope (IntMap Int) FunctionScope;
+    | PaddedWorkerScope (IntMap Int) FunctionScope
+    | StaticImportScope ImportBundleTable FunctionScope;
   workerPadding :: Output -> Int -> Int;
-  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = case scope of {
-    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes; _ -> 0
+  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
+  scopePadding :: FunctionScope -> Int -> Int;
+  scopePadding scope key = case scope of {
+    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
+    StaticImportScope _ inner -> scopePadding inner key;
+    _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
   withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
     Output a b c d e f (PaddedWorkerScope sizes scope) h i j k l m n o p q r s t u v w;
+  staticImportNames :: Output -> Set XName;
+  staticImportNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeImportNames scope;
+  scopeImportNames :: FunctionScope -> Set XName;
+  scopeImportNames scope = case scope of {
+    StaticImportScope table _ -> bundleStaticNames table;
+    PaddedWorkerScope _ inner -> scopeImportNames inner;
+    _ -> S.empty
+  };
+  importBundleTable :: Output -> Maybe ImportBundleTable;
+  importBundleTable (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeBundleTable scope;
+  scopeBundleTable :: FunctionScope -> Maybe ImportBundleTable;
+  scopeBundleTable scope = case scope of {
+    StaticImportScope table _ -> Just table;
+    PaddedWorkerScope _ inner -> scopeBundleTable inner;
+    _ -> Nothing
+  };
+  withBundleTable :: ImportBundleTable -> Output -> Output;
+  withBundleTable table (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
+    Output a b c d e f (replaceBundleTable table scope) h i j k l m n o p q r s t u v w;
+  replaceBundleTable :: ImportBundleTable -> FunctionScope -> FunctionScope;
+  replaceBundleTable table scope = case scope of {
+    StaticImportScope _ inner -> StaticImportScope table inner;
+    PaddedWorkerScope sizes inner -> PaddedWorkerScope sizes (replaceBundleTable table inner);
+    other -> other
+  };
+  lambdaTableOf :: FunctionScope -> Map XName (Maybe (Set XName));
+  lambdaTableOf scope = case scope of {
+    FunctionScope _ names _ -> names;
+    PaddedWorkerScope _ inner -> lambdaTableOf inner;
+    StaticImportScope _ inner -> lambdaTableOf inner
+  };
+  neededRaw :: Output -> XErased -> Set XName;
+  neededRaw state expression = A.needed (functions state) expression;
+  neededNamesM :: XErased -> Build (Set XName);
+  neededNamesM expression = do {
+    state <- get;
+    case importBundleTable state of {
+      Nothing -> cgPure (A.needed (functions state) expression);
+      Just table -> let {
+        raw = A.needed (functions state) expression
+      } in case collapseCollapsedSet raw table of {
+        (,) collapsed nextTable -> do {
+          put (withBundleTable nextTable state);
+          cgPure collapsed
+        }
+      }
+    }
+  };
+  callbackNamesM :: XName -> XErased -> Build ([] XName);
+  callbackNamesM binder body = do {
+    state <- get;
+    case importBundleTable state of {
+      Nothing -> cgPure (callbackNames state binder body);
+      Just table -> let {
+        lamTable = case state of { Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ -> lambdaTableOf scope };
+        raw = A.lambdaNeeded (functions state) lamTable binder body
+      } in case collapseCollapsedSet raw table of {
+        (,) collapsed nextTable -> do {
+          put (withBundleTable nextTable state);
+          cgPure (S.toList collapsed)
+        }
+      }
+    }
+  };
+  ensureChildBundleSlot :: Int -> Int -> Build Int;
+  ensureChildBundleSlot parentBid childBid = do {
+    state <- get;
+    case importBundleTable state of {
+      Nothing -> failure "LLVM missing import bundle table";
+      Just table -> case registerChildBundle parentBid childBid table of {
+        Left err -> failure err;
+        Right ((,) slot nextTable) -> do {
+          put (withBundleTable nextTable state);
+          cgPure slot
+        }
+      }
+    }
+  };
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
   data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
@@ -220,6 +474,7 @@ module Bootstrap.LLVM.Build where {
   functionMap :: FunctionScope -> Map XName A.WorkerFunction;
   functionMap (FunctionScope fs _ _) = fs;
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
+  functionMap (StaticImportScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
@@ -227,16 +482,25 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap :: Map XName A.WorkerFunction -> FunctionScope -> FunctionScope;
   replaceFunctionMap value (FunctionScope _ names _) = FunctionScope value names Nothing;
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
+  replaceFunctionMap value (StaticImportScope table scope) =
+    StaticImportScope table (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
   workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
   escapeIndex (FunctionScope _ _ index) = index;
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
+  escapeIndex (StaticImportScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
-  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body = scopeNames scope binder body;
-  scopeNames :: FunctionScope -> XName -> XErased -> [] XName;
-  scopeNames (FunctionScope fs names _) binder body = S.toList (A.lambdaNeeded fs names binder body);
-  scopeNames (PaddedWorkerScope _ scope) binder body = scopeNames scope binder body;
+  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
+    scopeNames Nothing scope binder body;
+  scopeNames :: Maybe ImportBundleTable -> FunctionScope -> XName -> XErased -> [] XName;
+  scopeNames staticTable (FunctionScope fs names _) binder body = case staticTable of {
+    Nothing -> S.toList (A.lambdaNeeded fs names binder body);
+    Just table -> S.toList (collapseCollapsedSetPure (A.lambdaNeeded fs names binder body) table)
+  };
+  scopeNames staticTable (PaddedWorkerScope _ scope) binder body = scopeNames staticTable scope binder body;
+  scopeNames _ (StaticImportScope table scope) binder body =
+    scopeNames (Just table) scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;
@@ -552,6 +816,39 @@ module Bootstrap.LLVM.Build where {
                (L.append (framePrologue captures) (L.snoc workerCode "}")))
       };
       -- Store the completed function text while its instruction stream is local.
+      seq text (modify
+        (\state ->
+           withInstructions (functionInstructions saved)
+             (withBlock (block saved)
+                (withScalarRanges (scalarRanges saved)
+                   (withArrayViews (arrayViews saved)
+                      (withUnboxedDoubles (unboxedDoubles saved)
+                         (withForcedValues (forcedValues saved)
+                            (withDefinitions ((:) text (definitions state)) state))))))))
+    };
+  definitionWithEnvelope :: String -> [] String -> (Output -> String -> (,) ([] String) ([] String)) -> Build String -> Build ();
+  definitionWithEnvelope name args envelope body =
+    do {
+      saved <- get;
+      modify
+        (\state ->
+           withInstructions (emptyInstructions name)
+             (withBlock "entry"
+                (withScalarRanges M.empty
+                   (withArrayViews M.empty
+                      (withUnboxedDoubles M.empty (withForcedValues M.empty state))))));
+      resultVal <- body;
+      finalState <- get;
+      let {
+        code = L.reverse (instructions finalState);
+        wrapped = envelope finalState resultVal;
+        prologue = L.fst wrapped;
+        epilogue = L.snd wrapped;
+        text =
+          L.unlines
+            (L.concat [args2 ("define private ptr " ++ (name ++ ("(" ++ (L.intercalate ", " args ++ ") {")))) "entry:",
+              prologue, code, epilogue, ["}"]])
+      };
       seq text (modify
         (\state ->
            withInstructions (functionInstructions saved)
