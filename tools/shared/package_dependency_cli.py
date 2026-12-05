@@ -1,5 +1,6 @@
 """Exercise dependency preference through a real package build and native link."""
 import base64
+import hashlib
 import json
 import re
 import shutil
@@ -1146,6 +1147,38 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     if absent_modes != present_modes:
         raise ValueError(f'unused-builtin modes diverged: {absent_modes} vs {present_modes}')
 
+    # Short-symbol positive control: removing only d5-one's unfolding pin from
+    # checked_unfoldings keeps identical dependency modes while changing the
+    # emitted LLVM SHA-256, proving small providers actually unfold.
+    u_mlfco = Path(next(row['metadata'] for row in u_rep['crates']
+                        if row['crate'] == 'd5-one/0.1.0/library')).with_suffix('.mlfco')
+    if str(u_mlfco) not in u_base_req.get('checked_unfoldings', {}):
+        raise ValueError(f'expected d5-one pin in checked_unfoldings: {u_base_req.get("checked_unfoldings")}')
+    u_unpinned_rep = unused_work / 'unpinned.report.json'
+    u_unpinned_req = unused_work / 'unpinned.request.json'
+    u_unpinned_req.write_text(json.dumps({
+        **u_base_req,
+        'checked_unfoldings': {
+            k: v for k, v in u_base_req['checked_unfoldings'].items() if k != str(u_mlfco)
+        },
+        'report': str(u_unpinned_rep),
+    }) + '\n')
+    u_unpinned_res = runner.run('b1-short-provider-unpinned', [
+        compiler, 'build', '--emit', 'llvm', '--interface', u_iface,
+        '--native-request', u_unpinned_req,
+    ])
+    if not u_unpinned_rep.exists():
+        raise ValueError('short-provider unpinned run did not write report')
+    u_unpinned_modes = {
+        r['dependency']: r['mode'] for r in json.loads(u_unpinned_rep.read_text())['dependency_modes']
+    }
+    if u_unpinned_modes != present_modes:
+        raise ValueError(f'short-provider unpinned modes diverged: {u_unpinned_modes} vs {present_modes}')
+    present_sha = hashlib.sha256(present_res.stdout).hexdigest()
+    u_unpinned_sha = hashlib.sha256(u_unpinned_res.stdout).hexdigest()
+    if present_sha == u_unpinned_sha:
+        raise ValueError(f'short-symbol provider did not unfold when pinned (identical LLVM SHA {present_sha})')
+
     # Pre-decode symbol-size guard: an unused large ASCII string literal in a
     # pinned provider .mlfco must not trigger quadratic string escaping during
     # optional non-tail unfolding, while SHA-256 verification still fails closed.
@@ -1186,10 +1219,61 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         'dependencies': str(p_folder / 'native-plan.json'),
         'target': str(p_folder / 'native-target.json'),
     }
+    p_orig = p_mlfco.read_bytes()
+    if len(p_orig) >= 524288:
+        raise ValueError(f'padded provider .mlfco ({len(p_orig)} B) exceeded non-tail size cap')
+    if str(p_mlfco) not in p_base_req.get('checked_unfoldings', {}):
+        raise ValueError(f'expected pad-one pin in checked_unfoldings: {p_base_req.get("checked_unfoldings")}')
+
+    # Long-symbol negative control: with a 65536 B unused literal (> 8192 B
+    # symbol guard) inside a < 512 KiB .mlfco, removing only pad-one's pin must
+    # emit bit-identical LLVM (same SHA-256), proving optional unfolding skipped
+    # decoding the padded provider.
+    p_pinned_rep = pad_work / 'pinned.report.json'
+    p_pinned_req = pad_work / 'pinned.request.json'
+    p_pinned_req.write_text(json.dumps({**p_base_req, 'report': str(p_pinned_rep)}) + '\n')
+    p_pinned_res = runner.run('b1-padded-provider-pinned', [
+        compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
+        '--native-request', p_pinned_req,
+    ])
+    if not p_pinned_rep.exists():
+        raise ValueError('padded-provider pinned run did not write report')
+    p_pinned_modes = {
+        r['dependency']: r['mode'] for r in json.loads(p_pinned_rep.read_text())['dependency_modes']
+    }
+    if p_pinned_modes.get('pad-one/0.1.0/library') != 'native':
+        raise ValueError(f'unexpected modes for padded-provider-pinned: {p_pinned_modes}')
+
+    p_unpinned_rep = pad_work / 'unpinned.report.json'
+    p_unpinned_req = pad_work / 'unpinned.request.json'
+    p_unpinned_req.write_text(json.dumps({
+        **p_base_req,
+        'checked_unfoldings': {
+            k: v for k, v in p_base_req['checked_unfoldings'].items() if k != str(p_mlfco)
+        },
+        'report': str(p_unpinned_rep),
+    }) + '\n')
+    p_unpinned_res = runner.run('b1-padded-provider-unpinned', [
+        compiler, 'build', '--emit', 'llvm', '--interface', p_iface,
+        '--native-request', p_unpinned_req,
+    ])
+    if not p_unpinned_rep.exists():
+        raise ValueError('padded-provider unpinned run did not write report')
+    p_unpinned_modes = {
+        r['dependency']: r['mode'] for r in json.loads(p_unpinned_rep.read_text())['dependency_modes']
+    }
+    if p_unpinned_modes != p_pinned_modes:
+        raise ValueError(f'padded-provider unpinned modes diverged: {p_unpinned_modes} vs {p_pinned_modes}')
+    p_pinned_sha = hashlib.sha256(p_pinned_res.stdout).hexdigest()
+    p_unpinned_sha = hashlib.sha256(p_unpinned_res.stdout).hexdigest()
+    if p_pinned_sha != p_unpinned_sha or p_pinned_res.stdout != p_unpinned_res.stdout:
+        raise ValueError(
+            f'long-symbol provider unexpectedly unfolded when pinned '
+            f'(pinned LLVM SHA {p_pinned_sha} != unpinned SHA {p_unpinned_sha})')
+
     p_tamper_rep = pad_work / 'tamper.report.json'
     p_tamper_req = pad_work / 'tamper.request.json'
     p_tamper_req.write_text(json.dumps({**p_base_req, 'report': str(p_tamper_rep)}) + '\n')
-    p_orig = p_mlfco.read_bytes()
     try:
         p_mlfco.write_bytes(p_orig + b'X')
         p_res = runner.run('b1-padded-provider-tampered', [
