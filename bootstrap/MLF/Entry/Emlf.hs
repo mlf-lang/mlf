@@ -167,14 +167,14 @@ module MLF.Entry.Emlf where {
           (CrateCodegen.emitCrateCheckedUsing (ioReturn (CrateSession.compiledCompilerDigest compiled)))
           cache (Just report) checked
       };
-      NativeLLVM plan report -> ioBind (NativeCommand.emitRetained plan report prefix retained
+      NativeLLVM plan report -> ioBind (NativeCommand.emitRetainedUsing Prepared.admitUnfoldingPrelude plan report prefix retained
         (CrateSession.compiledInterfaces compiled) (CrateSession.compiledObject compiled)) printChunks
     }
   };
   emitInterfaceStage arguments = case arguments of {
     [file, "--native-request", request] -> do {
       (,) plan report <- NativeCommand.programRequest request;
-      ioBind (NativeCommand.emitFile plan report file) printChunks
+      ioBind (NativeCommand.emitFileUsing Prepared.admitUnfoldingPrelude plan report file) printChunks
     };
     _ -> emitCheckedCrate arguments
   };
@@ -186,7 +186,7 @@ module MLF.Entry.Emlf where {
   emitLibraryStage arguments = case arguments of {
     [file, "--native-request", request] -> do {
       (,,) identity contract proof <- NativeCommand.libraryRequest request;
-      ioBind (NativeCommand.emitLibrary file identity contract proof) printChunks
+      ioBind (NativeCommand.emitLibraryUsing Prepared.admitUnfoldingPrelude file identity contract proof) printChunks
     };
     _ -> fatal crateUsage
   };

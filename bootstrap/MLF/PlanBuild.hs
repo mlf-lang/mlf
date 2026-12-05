@@ -85,7 +85,7 @@ module MLF.PlanBuild (run) where {
       case args of {
         ["--native-request", request] -> do {
           (,) plan path <- Native.programRequest request;
-          Native.emitRetained plan path prefix (Session.sessionObjects session)
+          Native.emitRetainedUsing Prepared.admitUnfoldingPrelude plan path prefix (Session.sessionObjects session)
             (Session.compiledInterfaces compiled) (Session.compiledObject compiled)
         };
         _ -> O.fatal "invalid generated native request"

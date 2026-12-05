@@ -3,7 +3,7 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module MLF.CrateNativeCommand
-  (Plan, programRequest, libraryRequest, emitLibrary, emitFile, emitRetained, nativeContract, nativeContractHeader,
+  (Plan, programRequest, libraryRequest, emitLibrary, emitLibraryUsing, emitFile, emitFileUsing, emitRetained, emitRetainedUsing, nativeContract, nativeContractHeader,
    Program, programChunks, programObjects, programDecisions, emitDependencies) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -13,6 +13,7 @@ module MLF.CrateNativeCommand
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.Bitstream as W;
   import qualified Bootstrap.CrateArtifact as Artifact;
+  import qualified Bootstrap.OpenFragment as Open;
   import qualified Bootstrap.CrateCodegen as CrateCodegen;
   import qualified Bootstrap.NativeCrate as NativeCrate;
   import qualified Bootstrap.LLVM as LLVM;
@@ -117,16 +118,20 @@ module MLF.CrateNativeCommand
         } in scan symbolCount symbolOffset
       }
     };
-  loadUnfoldings proof retained rows root = let {
+  loadUnfoldings admitPrelude proof retained rows root = let {
     wanted = NativeCrate.unfoldingRequests root;
     tailWanted = NativeCrate.tailUnfoldingRequests root;
     headers = L.map L.snd rows;
     owner = Artifact.crateId (Artifact.objectInterface root);
     hasAny keys iface = L.any (\b -> Set.member compareString (L.fst b) keys) (Artifact.crateBindings iface);
-    decodeVerified bytes iface = ioBind (Artifact.decodeObjectWithOpenReader Nothing
-      (\input expected -> Artifact.decodeOpenObject input expected
-        (Artifact.openInterfaceDependencies headers expected)) iface bytes) requireResult;
-    load known row@((,) metadata iface) = let {
+    collectSource iface source known = case source of {
+      Artifact.UnfoldingObject object -> NativeCrate.collectUnfoldings wanted object known;
+      Artifact.UnfoldingOpen _ pkg -> NativeCrate.collectUnfoldingsFrom wanted iface
+        (L.map (\f -> (,) (Open.unfoldingFragmentParameters f) (Open.unfoldingFragmentBody f))
+          (Open.unfoldingPackageFragments pkg))
+        known
+    };
+    load ((,) known cache) row@((,) metadata iface) = let {
       path = Artifact.objectPath metadata;
       isBuiltin = eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity;
       pinned = J.has path proof;
@@ -135,7 +140,7 @@ module MLF.CrateNativeCommand
     } in
       if eqString owner (Artifact.crateId iface) || Set.null wanted ||
         (L.not isBuiltin && (L.not pinned || L.not needsAny))
-      then ioReturn known else if pinned then do {
+      then ioReturn ((,) known cache) else if pinned then do {
         digest <- requireResult (NativeArtifact.pinText path proof);
         raw <- Storage.readRaw path;
         bytes <- requireResult raw;
@@ -146,33 +151,56 @@ module MLF.CrateNativeCommand
           if size > maxNonTailUnfoldingBytes then ioReturn False
           else symbolsWithinLimit maxNonTailSymbolBytes bytes size
         };
-        if L.not allow then ioReturn known else do {
-          object <- decodeVerified bytes iface;
-          let { next = NativeCrate.collectUnfoldings wanted object known };
-          seq (SourceMap.size next) (ioReturn next)
+        if L.not allow then ioReturn ((,) known cache) else do {
+          admittedBuiltin <- if isBuiltin then admitPrelude metadata iface bytes else ioReturn Nothing;
+          case admittedBuiltin of {
+            Just object -> let { next = NativeCrate.collectUnfoldings wanted object known } in
+              seq (SourceMap.size next) (ioReturn ((,) next cache));
+            Nothing -> do {
+              (,) source nextCache <- ioBind (Artifact.decodeOpenUnfoldingCached wanted cache bytes iface) requireResult;
+              let { next = collectSource iface source known };
+              seq (SourceMap.size next) (ioReturn ((,) next nextCache))
+            }
+          }
         }
       } else do {
         -- Unpinned builtin in emitPinned (IR-linked or unused): optional for
         -- unfolding. An absent unused builtin must not fail before dependency
         -- selection; if the checked root actually reaches builtin,
         -- emitDependenciesUsing still requires and authenticates it.
-        loaded <- Artifact.readClosureObject Nothing retained headers row;
-        case loaded of {
-          Left _ -> ioReturn known;
-          Right object -> let { next = NativeCrate.collectUnfoldings wanted object known } in
-            seq (SourceMap.size next) (ioReturn next)
+        raw <- Storage.readRaw path;
+        admittedBuiltin <- case raw of {
+          Right bytes -> admitPrelude metadata iface bytes;
+          Left _ -> ioReturn Nothing
+        };
+        case admittedBuiltin of {
+          Just object -> let { next = NativeCrate.collectUnfoldings wanted object known } in
+            seq (SourceMap.size next) (ioReturn ((,) next cache));
+          Nothing -> do {
+            loaded <- Artifact.readClosureObject Nothing retained headers row;
+            case loaded of {
+              Left _ -> ioReturn ((,) known cache);
+              Right object -> let { next = NativeCrate.collectUnfoldings wanted object known } in
+                seq (SourceMap.size next) (ioReturn ((,) next cache))
+            }
+          }
         }
       }
   } in case proof of {
     J.Object [] -> ioReturn SourceMap.empty;
-    J.Object _ -> L.foldM load SourceMap.empty rows;
+    J.Object _ -> do {
+      initialCache <- requireResult (Artifact.prepareUnfoldingCache headers);
+      ioBind (L.foldM load ((,) SourceMap.empty initialCache) rows) (\pair -> ioReturn (L.fst pair))
+    };
     _ -> fatal "invalid checked unfolding pins"
   };
-  emitLibrary file identity report proof = do {
+  noPreludeAdmission _ _ _ = ioReturn Nothing;
+  emitLibrary = emitLibraryUsing noPreludeAdmission;
+  emitLibraryUsing admitPrelude file identity report proof = do {
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
     (,) rows root <- ioBind (CrateCodegen.loadNativeFile file) requireResult;
     let { owner = Artifact.crateId (Artifact.objectInterface root) };
-    templates <- loadUnfoldings proof SourceMap.empty rows root;
+    templates <- loadUnfoldings admitPrelude proof SourceMap.empty rows root;
     result <- requireResult (NativeCrate.emitLibraryWithUnfoldings templates identity (L.map L.snd rows) root);
     case result of {
       Left reason -> do {
@@ -201,20 +229,23 @@ module MLF.CrateNativeCommand
     J.write report (J.set "objects" (J.array objects) modes);
     ioReturn chunks
   };
-  emitFile plan report file = do {
+  emitFile = emitFileUsing noPreludeAdmission;
+  emitFileUsing admitPrelude plan report file = do {
     (,) rows root <- ioBind (CrateCodegen.loadNativeFile file) requireResult;
-    emitPinned plan report SourceMap.empty rows root
+    emitPinned admitPrelude plan report SourceMap.empty rows root
   };
-  emitRetained plan report prefix retained interfaces root = do {
+  emitRetained = emitRetainedUsing noPreludeAdmission;
+  emitRetainedUsing admitPrelude plan report prefix retained interfaces root = do {
     metadata <- canonicalPath (prefix ++ ".mlfci");
     let { iface = Artifact.objectInterface root };
-    emitPinned plan report retained (L.snoc interfaces ((,) metadata iface)) root
+    emitPinned admitPrelude plan report retained (L.snoc interfaces ((,) metadata iface)) root
   };
   -- Checking a root initially needs only its own checked object. The linker
   -- identifies reachable implementors from declaration references and native
   -- factory arguments, and requests checked bodies only when it needs them.
-  emitPinned (Plan path digest target proof) report retained rows initial = do {
+  emitPinned admitPrelude (Plan path digest target proof) report retained rows initial = do {
     pins <- ioBind (NativeArtifact.readPinnedPlan path digest target rows) requireResult;
+    templates <- loadUnfoldings admitPrelude proof retained rows initial;
     let { byCrate = SourceMap.fromList compareString (L.map (\pin -> (,) (NativeArtifact.pinnedCrate pin) pin) pins);
           findPin crate = SourceMap.lookup compareString crate byCrate;
           headers = L.map L.snd rows;
@@ -233,7 +264,6 @@ module MLF.CrateNativeCommand
             }
           }
     };
-    templates <- loadUnfoldings proof retained rows initial;
     result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult;
     saveProgram report result
   };

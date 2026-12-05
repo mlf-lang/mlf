@@ -4,7 +4,7 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module MLF.PreparedCompiler
   (Source(..), readSource, Compilation, compileSource, compileSourceWithDecisions, compileSourceAndDecisions, compileFileWithPrelude, compileSourceWithImports,
-   checkedTerm, compiledTerm, sourceType, reused, dictionaryIdentities, verifyBuiltin, verifyBuiltinImages, installCompilerPrelude, cratePrelude, linkCrateFile, linkCrateFileProfiled, linkCompiledCrate, linkCompiledCrateRetaining,
+   checkedTerm, compiledTerm, sourceType, reused, dictionaryIdentities, verifyBuiltin, verifyBuiltinImages, installCompilerPrelude, cratePrelude, admitUnfoldingPrelude, linkCrateFile, linkCrateFileProfiled, linkCompiledCrate, linkCompiledCrateRetaining,
    emitNativeFileChunks, emitNativeSourceChunks, nativeInstallInfo,
    NativeCompilation, compileNative, compileNativeWithDecisions, compileNativeFile, compileNativeSource,
    NativeLink(..), nativeLink, nativeChunks, nativeManifest, nativeInstallation, nativeProviders, nativeFallback, nativeInputs, nativeDecisions,
@@ -458,6 +458,40 @@ module MLF.PreparedCompiler
         ioReturn (if exact then Just (Artifact.linkCheckedObjectsV1Profiled profile
           (Context.finishLinked witness) (Context.linked witness) [Context.interface witness])
           else Nothing)
+      }
+    }
+  };
+  -- Independently verify an on-disk builtin Prelude against the compiler's own
+  -- build-time-verified binary images and runtime-checked RawPrelude witness.
+  -- Under MLF_QUERY_SEMANTIC_AUDIT=1 or on any 1-byte mismatch, returns Nothing
+  -- so the caller falls back to full ordinary admission.
+  admitUnfoldingPrelude :: String -> Artifact.CrateInterface -> ByteArray -> IO (Maybe Artifact.CrateObject);
+  admitUnfoldingPrelude metadata iface bytes = do {
+    auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT";
+    if eqString auditSetting "1" then ioReturn Nothing else case prepared of {
+      Left _ -> ioReturn Nothing;
+      Right witness -> do {
+        images <- compilerPreludeImages;
+        case images of {
+          Left _ -> ioReturn Nothing;
+          Right ((,) header body) -> do {
+            matchesHeader <- exactImage metadata header;
+            matchesBody <- if matchesHeader then Storage.sameBytes bytes body else ioReturn False;
+            if matchesBody && Artifact.sameAdmittedInterface iface (Context.interface witness)
+            then do {
+              decoded <- Storage.decode 4 body;
+              case decoded of {
+                Right (Storage.BinaryInput graph) ->
+                  case Artifact.decodeVerifiedBuiltinUnfoldingObject (Context.interface witness) graph of {
+                    Right obj -> ioReturn (Just obj);
+                    Left _ -> ioReturn Nothing
+                  };
+                _ -> ioReturn Nothing
+              }
+            }
+            else ioReturn Nothing
+          }
+        }
       }
     }
   };

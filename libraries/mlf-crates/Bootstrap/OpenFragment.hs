@@ -7,6 +7,8 @@ module Bootstrap.OpenFragment
    parameters, body, bodyValue, storageValue, checkedStorageValue, bindings, usedParameters, context, fingerprint,
    normalize, withNameHints, encodeBody, encodeRaw, encodeCheckedRaw, decodeTrusted, decodeTrustedIds, decodeTrustedIdsFrom, audit, closedTerm, fresh, linkBody,
    Package, makePackage, makeCheckedPackage, readPackage, readPackageProfiled, packageFragments, packageBytes,
+   UnfoldingFragment, unfoldingFragmentOwner, unfoldingFragmentParameters, unfoldingFragmentBody,
+   UnfoldingPackage, unfoldingPackageFragments, unfoldingPackageInventory, readUnfoldingPackage,
    packageHash, packageMetadata, packageFamily, declarationValue, compatibilityIdentity,
    MetadataReceipt, makeMetadataReceipt, metadataReceiptHash, withMetadataReceipt, cachedMetadata) where {
   import MLF.Primitive;
@@ -1104,6 +1106,302 @@ module Bootstrap.OpenFragment
     then readPackage7Profiled profile bytes expected compiler metadata allBindings allDeclarations
     else ioReturn (Left "unsupported open crate schema; rebuild object")
   });
+
+  -- Dedicated read-only unfolding result types. Selective unfolding never
+  -- constructs partial Fragment or Package values with missing stamps.
+  data UnfoldingFragment = UnfoldingFragment String ([] ((,) XName XType)) XTerm;
+  unfoldingFragmentOwner :: UnfoldingFragment -> String;
+  unfoldingFragmentOwner (UnfoldingFragment owner _ _) = owner;
+  unfoldingFragmentParameters :: UnfoldingFragment -> [] ((,) XName XType);
+  unfoldingFragmentParameters (UnfoldingFragment _ ps _) = ps;
+  unfoldingFragmentBody :: UnfoldingFragment -> XTerm;
+  unfoldingFragmentBody (UnfoldingFragment _ _ term) = term;
+  data UnfoldingPackage = UnfoldingPackage ([] UnfoldingFragment) ([] ((,) String ([] ((,) String XType))));
+  unfoldingPackageFragments :: UnfoldingPackage -> [] UnfoldingFragment;
+  unfoldingPackageFragments (UnfoldingPackage fragments _) = fragments;
+  unfoldingPackageInventory :: UnfoldingPackage -> [] ((,) String ([] ((,) String XType)));
+  unfoldingPackageInventory (UnfoldingPackage _ inventory) = inventory;
+
+  data UnfoldingHeader8 = UnfoldingHeader8 Int String String ([] String)
+    ([] ((,) XName XType)) Int ([] ((,) XName XType));
+  unfoldingHeaderIndex (UnfoldingHeader8 idx _ _ _ _ _ _) = idx;
+  unfoldingHeaderName (UnfoldingHeader8 _ name _ _ _ _ _) = name;
+  unfoldingHeaderParams (UnfoldingHeader8 _ _ _ _ ps _ _) = ps;
+  unfoldingHeaderBodyIndex (UnfoldingHeader8 _ _ _ _ _ bodyIdx _) = bodyIdx;
+  unfoldingHeaderOwned (UnfoldingHeader8 _ _ _ _ _ _ owned) = owned;
+  hasTextPrefix :: String -> String -> Bool;
+  hasTextPrefix prefix text =
+    stringLength text >= stringLength prefix &&
+    eqString (stringSlice text 0 (stringLength prefix)) prefix;
+  isUnfoldingSeedKey :: Set String -> String -> Bool;
+  isUnfoldingSeedKey wanted key =
+    S.member compareString key wanted ||
+    hasTextPrefix "select_" key ||
+    hasTextPrefix "super_" key ||
+    hasTextPrefix "instance_" key;
+
+  -- Same semantics and work-budget accounting as validateReferencesBudget,
+  -- memoizing (ownerCrateId, name) -> (digest, usedWork) across providers of
+  -- one fixed admitted interface snapshot.
+  validateReferencesBudgetCached ::
+    forall a. Map String ((,) String Int) -> (a -> W.Value) -> Map String ((,) String a) ->
+    [] ((,) String String) -> Int -> Map String a ->
+    IO (Either String ((,,) (Map String a) Int (Map String ((,) String Int))));
+  validateReferencesBudgetCached cache encode available references remaining checked =
+    case references of {
+      [] -> ioReturn (Right ((,,) checked remaining cache));
+      (:) ((,) name expected) rest ->
+        if M.member compareString name checked
+        then ioReturn (Left "duplicate open crate reference")
+        else case M.lookup compareString name available of {
+          Nothing -> ioReturn (Left ("missing open crate reference: " ++ name));
+          Just ((,) ownerId value) -> let {
+            cacheKey = Separate.pack [ownerId, name];
+            hashAndContinue = do {
+              hashed <- hashSyntaxBudget remaining (encode value);
+              case hashed of {
+                Left message -> ioReturn (Left message);
+                Right ((,) actual next) ->
+                  if not (eqString actual expected)
+                  then ioReturn (Left ("open crate dependency changed: " ++ name))
+                  else let {
+                    used = remaining - next;
+                    nextCache = M.insert compareString cacheKey ((,) actual used) cache;
+                    following = M.insert compareString name value checked
+                  } in seq next (seq nextCache (seq following
+                    (validateReferencesBudgetCached nextCache encode available rest next following)))
+              }
+            }
+          } in case M.lookup compareString cacheKey cache of {
+            Just ((,) actual used) ->
+              if used <= remaining && remaining <= 2147483647 then
+                if not (eqString actual expected)
+                then ioReturn (Left ("open crate dependency changed: " ++ name))
+                else let {
+                  next = remaining - used;
+                  following = M.insert compareString name value checked
+                } in seq next (seq following
+                  (validateReferencesBudgetCached cache encode available rest next following))
+              else hashAndContinue;
+            Nothing -> hashAndContinue
+          }
+        }
+    };
+
+  prepareUnfoldingHeaders8 :: W.Graph -> (,) (Map String (V.Index Declaration)) (V.IndexVec Declaration XType) ->
+    Map String DataDecl -> Set String -> Int -> [] Int -> Either String ([] UnfoldingHeader8);
+  prepareUnfoldingHeaders8 graph types checkedDeclarations seen idx entries =
+    case entries of {
+      [] -> Right [];
+      (:) nodeIndex rest -> do {
+        value <- W.lookupGraphNode graph nodeIndex;
+        case value of {
+          W.GNode 401 [n, h, ds, ps, t, bs, uses] -> do {
+            name <- textAt graph n;
+            savedStamp <- textAt graph h;
+            ensure (not (S.member compareString name seen))
+              "duplicate open crate fragment";
+            rawData <- decodedList Structure.ShapeText graph ds;
+            declNames <- traverseEither Structure.expectText rawData;
+            mapM_ (\key -> case M.lookup compareString key checkedDeclarations of {
+              Just _ -> Right ();
+              Nothing -> Left "open crate datatype reference out of scope"
+            }) declNames;
+            params <- finalBindings graph types ps;
+            owned <- finalBindings graph types bs;
+            usedValues <- decodedList Structure.ShapeXName graph uses;
+            used <- traverseEither Structure.expectXName usedValues;
+            validateBinders params owned used;
+            more <- prepareUnfoldingHeaders8 graph types checkedDeclarations
+              (S.insert compareString name seen) (idx + 1) rest;
+            Right ((:) (UnfoldingHeader8 idx name savedStamp declNames params t owned) more)
+          };
+          _ -> Left "invalid final open crate fragment"
+        }
+      }
+    };
+
+  selectUnfoldingHeaders :: Set String -> [] UnfoldingHeader8 -> [] UnfoldingHeader8;
+  selectUnfoldingHeaders wanted headerList = let {
+    addOwners acc h =
+      foldlStrict (\m ((,) b _) -> M.insert compareString (X.nameHint b) (unfoldingHeaderIndex h) m) acc (unfoldingHeaderOwned h);
+    ownerOf = foldlStrict addOwners M.empty headerList;
+    byIdx = IM.fromList (map (\h -> (,) (unfoldingHeaderIndex h) h) headerList);
+    seeds = map unfoldingHeaderIndex
+      (filter (\h -> any (\((,) b _) -> isUnfoldingSeedKey wanted (X.nameHint b)) (unfoldingHeaderOwned h)) headerList);
+    closeWorklist seen queue = case queue of {
+      [] -> seen;
+      (:) idx rest -> case IM.lookup idx byIdx of {
+        Nothing -> closeWorklist seen rest;
+        Just h -> let {
+          step ((,) acc q) ((,) p _) = case M.lookup compareString (X.nameHint p) ownerOf of {
+            Just depIdx -> if IS.member depIdx acc
+              then (,) acc q
+              else (,) (IS.insert depIdx acc) ((:) depIdx q);
+            Nothing -> (,) acc q
+          };
+          next = foldlStrict step ((,) seen rest) (unfoldingHeaderParams h)
+        } in closeWorklist (fst next) (snd next)
+      }
+    };
+    needed = closeWorklist (IS.fromList seeds) seeds
+  } in filter (\h -> IS.member (unfoldingHeaderIndex h) needed) headerList;
+
+  verifySelectedUnfoldings :: Map String ((,) DataDecl Separate.FingerprintEncoding) ->
+    Map String Separate.FingerprintEncoding -> Map String ((,) Environment Separate.FingerprintEncoding) ->
+    [] UnfoldingHeader8 -> [] XTerm -> Either String ([] UnfoldingFragment);
+  verifySelectedUnfoldings declMap fields contexts selected bodies = case selected of {
+    [] -> case bodies of {
+      [] -> Right [];
+      _ -> Left "open crate decoded body count mismatch"
+    };
+    (:) (UnfoldingHeader8 _ name savedStamp declNames params _ owned) rest -> case bodies of {
+      [] -> Left "open crate decoded body count mismatch";
+      (:) source more -> do {
+        let { identity = Separate.pack declNames };
+        admitted <- case M.lookup compareString identity contexts of {
+          Just current -> Right current;
+          Nothing -> do {
+            values <- traverseEither (\key -> case M.lookup compareString key declMap of {
+              Just entry -> Right entry;
+              Nothing -> Left "open crate datatype reference out of scope"
+            }) declNames;
+            let { encoded = Separate.encodingConcat (map snd values) };
+            env <- environmentWithEncoding (map fst values) encoded;
+            Right ((,) env encoded)
+          }
+        };
+        ensure (eqString savedStamp (restoredStamp fields (snd admitted) params (termEncoding source) owned))
+          "open crate fragment fingerprint mismatch";
+        next <- verifySelectedUnfoldings declMap fields
+          (M.insert compareString identity admitted contexts) rest more;
+        Right ((:) (UnfoldingFragment name params source) next)
+      }
+    }
+  };
+
+  -- Selective read-only unfolding extractor for schema 8..11 open packages.
+  -- Preserves full default-mode admission checks (SHA, wire CRC32/limits,
+  -- compiler compatibility identity, interface/dependency metadata association,
+  -- provider-scoped reference type & datatype layout validation, all-fragment
+  -- header/binder/inventory validation, and selected-fragment stamp & context
+  -- checks) while decoding XTerm bodies only for the backward parameter closure
+  -- of `wanted`, class selectors, and `instance_*` dictionaries.
+  -- Under MLF_QUERY_SEMANTIC_AUDIT=1 or non-8..11 schemas, returns Nothing so
+  -- the caller falls back to full ordinary admission with per-fragment audit.
+  readUnfoldingPackage :: Set String -> ByteArray -> String -> String -> String ->
+    Map String ((,) String XType) -> Map String ((,) String DataDecl) ->
+    Map String ((,) String Int) -> Map String ((,) String Int) ->
+    IO (Either String ((,,) (Maybe UnfoldingPackage) (Map String ((,) String Int)) (Map String ((,) String Int))));
+  readUnfoldingPackage wanted bytes expected compiler metadata providerBindings providerDeclarations typeCache declCache = do {
+    auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT";
+    if eqString auditSetting "1"
+    then ioReturn (Right ((,,) Nothing typeCache declCache))
+    else do {
+      schema <- packageSchema bytes;
+      if not (schema == 8 || schema == 9 || schema == 10 || schema == 11)
+      then ioReturn (Right ((,,) Nothing typeCache declCache))
+      else do {
+        digest <- byteArrayDigest bytes;
+        if not (eqString digest expected)
+        then ioReturn (Left "open crate SHA mismatch")
+        else do {
+          decoded <- W.decodeGraphRootBounded (packageLimits schema) packageWorkLimit schema bytes;
+          case do {
+            graph <- decoded;
+            roots <- case W.graphRoots graph of {
+              [] -> Left "open crate root count";
+              (:) header entries -> Right ((,) header entries)
+            };
+            case roots of {
+              (,) header entries -> do {
+                value <- W.lookupGraphNode graph header;
+                case value of {
+                  W.GNode 432 [f, c, m, b, d, k] -> do {
+                    format <- textAt graph f;
+                    identity <- textAt graph c;
+                    association <- textAt graph m;
+                    ensure (eqString format (applicationFormat schema) && eqString identity compiler)
+                      "open crate checker/compiler version mismatch; rebuild object";
+                    ensure (eqString association metadata)
+                      "open crate interface mismatch";
+                    countNode <- W.lookupGraphNode graph k;
+                    savedCount <- case countNode of {
+                      W.GInt count -> Right count;
+                      _ -> Left "invalid open crate fragment count"
+                    };
+                    count <- W.boundedLength (W.maxEdges W.defaultLimits - 1) entries;
+                    ensure (savedCount == count) "open crate fragment count mismatch";
+                    bindings <- referenceList graph b;
+                    declarations <- referenceList graph d;
+                    physical <- W.graphAdmittedWork graph;
+                    ensure (physical >= 0 && physical <= packageWorkLimit)
+                      "open crate package-work accounting mismatch";
+                    (,) plans available <- if schema >= 9 then do {
+                      prepared <- Structure.admitPatternsWith (schema >= 10) (schema == 11) graph (packageWorkLimit - physical);
+                      Right ((,) (Just (fst prepared)) (packageWorkLimit - physical - snd prepared))
+                    } else Right ((,) Nothing (packageWorkLimit - physical));
+                    seq available (Right (PackageHeader8 graph bindings declarations entries available plans))
+                  };
+                  _ -> Left "invalid open crate header"
+                }
+              }
+            }
+          } of {
+            Left message -> ioReturn (Left message);
+            Right (PackageHeader8 graph references dataReferences entries remaining plans) -> do {
+              bs <- validateReferencesBudgetCached typeCache Structure.toXType providerBindings references remaining M.empty;
+              case bs of {
+                Left message -> ioReturn (Left message);
+                Right ((,,) checkedBindings afterBindings nextTypeCache) -> do {
+                  ds <- validateReferencesBudgetCached declCache declarationValue providerDeclarations dataReferences afterBindings M.empty;
+                  case ds of {
+                    Left message -> ioReturn (Left message);
+                    Right ((,,) checkedDeclarations _ nextDeclCache) -> ioReturn (do {
+                      let { rows = M.toList checkedBindings; types = V.fromList (map snd rows);
+                        table = M.fromDistinctAscList (zip (map fst rows) (V.indices types)) };
+                      headers <- prepareUnfoldingHeaders8 graph ((,) table types) checkedDeclarations S.empty 0 entries;
+                      let { usedKeys = S.fromList compareString (concatMap (\h ->
+                            map (compose X.nameHint fst) (append (unfoldingHeaderParams h) (unfoldingHeaderOwned h))) headers) };
+                      ensure (S.size usedKeys == length rows) "open crate binding reference inventory mismatch";
+                      let { inventory = map (\h -> (,) (unfoldingHeaderName h)
+                            (map (\((,) n ty) -> (,) (X.nameHint n) ty) (unfoldingHeaderOwned h))) headers;
+                            selected = selectUnfoldingHeaders wanted headers };
+                      if null selected
+                      then Right ((,,) (Just (UnfoldingPackage [] inventory)) nextTypeCache nextDeclCache)
+                      else do {
+                        let { bodyIndices = map unfoldingHeaderBodyIndex selected };
+                        values <- case plans of {
+                          Nothing -> Structure.decodeGraphMany Structure.ShapeXTerm graph bodyIndices;
+                          Just tablePlans -> Structure.decodeStoredManyWith tablePlans graph bodyIndices
+                        };
+                        bodies <- traverseEither Structure.expectXTerm values;
+                        let { neededDecls = S.fromList compareString (concatMap (\(UnfoldingHeader8 _ _ _ dnames _ _ _) -> dnames) selected);
+                              declMap = M.fromList compareString (mapMaybe (\key ->
+                                case M.lookup compareString key checkedDeclarations of {
+                                  Just declaration -> Just ((,) key ((,) declaration (framedDeclaration declaration)));
+                                  Nothing -> Nothing
+                                }) (S.toList neededDecls));
+                              neededBindings = S.fromList compareString (concatMap (\h ->
+                                map (compose X.nameHint fst) (append (unfoldingHeaderParams h) (unfoldingHeaderOwned h))) selected);
+                              fields = M.fromList compareString (mapMaybe (\key ->
+                                case M.lookup compareString key checkedBindings of {
+                                  Just ty -> Just ((,) key (namedBindingEncoding key ty));
+                                  Nothing -> Nothing
+                                }) (S.toList neededBindings)) };
+                        fragments <- verifySelectedUnfoldings declMap fields M.empty selected bodies;
+                        Right ((,,) (Just (UnfoldingPackage fragments inventory)) nextTypeCache nextDeclCache)
+                      }
+                    })
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
 
   data PackageHeader8 = PackageHeader8 W.Graph
     ([] ((,) String String)) ([] ((,) String String)) ([] Int) Int (Maybe (IntMap Structure.TermPattern));
