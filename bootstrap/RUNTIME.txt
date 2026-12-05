@@ -123,7 +123,7 @@ recursive binding holes. GC_DEBUG and MLF_ALLOCATION_AUDIT remain supported.
 
 All LLVM command spellings emit compact-GC; -gc spellings are aliases.
 Standalone entries, native libraries and their callers require the same
-mlf_require_runtime_v6_abi link symbol. Rebuild LLVM, native objects and
+mlf_require_runtime_v7_abi link symbol. Rebuild LLVM, native objects and
 installed native libraries produced with earlier guards. The code generation
 cache includes the exact guard in its input and optimized-program keys.
 The shared backend matrix compares interpreter and compact native execution;
