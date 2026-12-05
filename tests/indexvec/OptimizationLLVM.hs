@@ -416,8 +416,52 @@ freeNameChecks = do
       (takeWhile (/= '\n') (displayException e))
     Right _ -> fail "accepted an undefined right operand"
 
+snocClosureChainChecks :: IO ()
+snocClosureChainChecks = do
+  let add a b = prim T.PAddInt [a,b]
+      sumVars (x:xs) = foldl add (var x) (map var xs)
+      sumVars [] = T.XEInt 0
+      lams ids body = foldr (T.XEAbs . name) body ids
+      ir term = case Codegen.generatePreparedProgram True S.empty M.empty M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      -- High-capture 2-argument lambda: width=5, stages=1 -> 2-slot split-env via chain(remaining=1).
+      highCapture2 = lams [1..5] (T.XEApp (T.XEConstructor "Box") (lams [10,11] (sumVars ([1..5] ++ [10,11]))))
+      -- High-capture 4-argument escaping worker: width=6, stages=3 -> 4-slot snoc-chain, zero memcpy.
+      highCaptureWorker4 = lams [1..6]
+        (T.XELet (name 20) (lams [30,31,32,33] (sumVars ([1..6] ++ [30,31,32,33]))) (var 20))
+      -- Zero-capture 6-argument function: width=0, stages=5 -> snoc-chain, zero memcpy.
+      zeroCapture6 = lams [1..6] (sumVars [1..6])
+      -- Low-capture 2-argument lambda: width=2, stages=1 -> keeps flat env, omits chain helper.
+      lowCapture2 = lams [1,2] (T.XEApp (T.XEConstructor "Box") (lams [10,11] (sumVars [1,2,10,11])))
+      irBox term = case Codegen.generatePreparedProgram True S.empty (M.fromList H.v_compareString [("Box",(17,1))]) M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+  hc2 <- irBox highCapture2
+  hcw4 <- ir highCaptureWorker4
+  zc6 <- ir zeroCapture6
+  lc2 <- irBox lowCapture2
+  check "high-capture 2-arg lambda enters snoc-chain at stage 1" True
+    ("tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 1, ptr @mlf.code." `isInfixOf` hc2)
+  check "high-capture 2-arg lambda avoids copying 6 capture slots" False
+    ("call ptr @mlf_env_new(i64 6)" `isInfixOf` hc2)
+  check "high-capture 2-arg snoc-chain emits no llvm.memcpy" False
+    ("llvm.memcpy" `isInfixOf` hc2)
+  check "high-capture 4-arg worker enters snoc-chain at stage 3" True
+    ("tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 3, ptr @mlf.curry." `isInfixOf` hcw4)
+  check "high-capture 4-arg worker uses 4-slot and 2-slot snoc nodes without memcpy" True
+    ("call ptr @mlf_env_new(i64 4)" `isInfixOf` hcw4 &&
+     "call ptr @mlf_env_new(i64 2)" `isInfixOf` hcw4 &&
+     not ("llvm.memcpy" `isInfixOf` hcw4) &&
+     not ("@mlf.curry.layout." `isInfixOf` hcw4))
+  check "zero-capture 6-arg lambda enters snoc-chain at stage 5 without memcpy" True
+    ("tail call ptr @mlf.closure.chain(ptr %env, ptr %arg, i64 5, ptr @mlf.code." `isInfixOf` zc6 &&
+     not ("llvm.memcpy" `isInfixOf` zc6))
+  check "low-capture 2-arg lambda omits closure chain helper" False
+    ("define private ptr @mlf.closure.chain(" `isInfixOf` lc2)
+
 run :: IO ()
-run = freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = snocClosureChainChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
