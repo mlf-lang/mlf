@@ -151,6 +151,179 @@ module Bootstrap.Graph.Solver where {
                           canonical = G.canonicalize input
                         } in
                         Right (initialSolver canonical));
+  mapEntriesFromTree :: forall a. Int -> IntMapTree a -> [] ((,) Int a) -> [] ((,) Int a);
+  mapEntriesFromTree low tree acc = case tree of {
+    IntMapNil -> acc;
+    IntMapTip key value -> if key >= low then (:) ((,) key value) acc else acc;
+    IntMapBin _ prefix left right ->
+      if IT.signBranch prefix then
+        if low < 0 then mapEntriesFromTree low right (IM.foldrTree (\k v r -> (:) ((,) k v) r) acc left)
+        else mapEntriesFromTree low left acc
+      else if (low < 0) /= (prefix < 0) then
+        if low < 0 then IM.foldrTree (\k v r -> (:) ((,) k v) r) acc tree else acc
+      else if IT.nomatch low prefix then
+        if low < prefix then IM.foldrTree (\k v r -> (:) ((,) k v) r) acc tree else acc
+      else if IT.left low prefix then
+        mapEntriesFromTree low left (IM.foldrTree (\k v r -> (:) ((,) k v) r) acc right)
+      else mapEntriesFromTree low right acc
+  };
+  mapEntriesFrom :: forall a. Int -> IntMap a -> [] ((,) Int a);
+  mapEntriesFrom low (IntMap tree) = mapEntriesFromTree low tree [];
+  -- Internal file-generation continuation: incrementally prepare an append-only
+  -- extension of an already solved graph (plus reserved export Gen identities
+  -- installed since the previous flush). Callers (Constraint.FlushCache)
+  -- guarantee that existing nodes and links below prevNext are unchanged; any
+  -- violated structural or bound precondition returns Left so continueFileGraph
+  -- falls back to full Solver.prepare.
+  prepareContinuation :: Solver -> [] Int -> Graph -> Either String Solver;
+  prepareContinuation previous exports input = let {
+    prevGraph = graph previous;
+    prevNodes = G.nodes prevGraph;
+    prevLinks = G.links prevGraph;
+    prevNext = G.nextId prevGraph;
+    inputNodes = G.nodes input;
+    inputLinks = G.links input;
+    inputNext = G.nextId input;
+    uniqueExports = IS.toList (IS.fromList exports);
+    validExport k = k >= 0 && k < prevNext && IM.notMember k prevNodes && IM.notMember k prevLinks;
+    collectExports rows acc = case rows of {
+      [] -> acc;
+      (:) k rest -> case IM.lookup k inputNodes of {
+        Just v -> collectExports rest ((:) ((,) k v) acc);
+        Nothing -> collectExports rest acc
+      }
+    };
+    added = collectExports uniqueExports (mapEntriesFrom prevNext inputNodes);
+    boundsValid = (case IM.lookupMin inputNodes of { Nothing -> False; Just ((,) lo _) -> lo >= 0 }) &&
+      (case IM.lookupMax inputNodes of { Nothing -> False; Just ((,) hi _) -> hi < inputNext }) &&
+      (case IM.lookupMax inputLinks of { Nothing -> True; Just ((,) hi _) -> hi < prevNext }) &&
+      L.all (\((,) n _) -> IM.notMember n inputLinks) added
+  } in if L.not (L.not (IM.null prevNodes) && boundsValid &&
+         inputNext >= prevNext && IM.size inputLinks == IM.size prevLinks &&
+         L.all validExport uniqueExports &&
+         IM.size inputNodes == IM.size prevNodes + L.length added)
+       then Left "continuation graph does not match append-only prefix"
+       else if L.null added then Right (withGraph input previous)
+       else let {
+         canonicalizeEntry ((,,) cmap cnodes clist) ((,) n v) = let {
+           tag0 = G.tag v;
+           changed = L.any (\c -> G.resolve input c /= c) (G.children tag0);
+           cv = if changed then G.mkNode (G.mapTag (G.resolve input) tag0) (G.binder v) (G.flag v) else v;
+           nextMap = IM.insert n cv cmap;
+           nextNodes = if changed then G.insertNodeMap n cv cnodes else cnodes
+         } in seq nextMap (seq nextNodes ((,,) nextMap nextNodes ((:) ((,) n cv) clist)));
+         canonicalized = L.foldlStrict canonicalizeEntry ((,,) IM.empty inputNodes []) added;
+         addedMap = case canonicalized of { (,,) m _ _ -> m };
+         canonNodes = case canonicalized of { (,,) _ ns _ -> ns };
+         canonAdded = case canonicalized of { (,,) _ _ xs -> xs };
+         canonGraph = G.mkGraph canonNodes inputLinks inputNext;
+         nodeOf k = case IM.lookup k addedMap of { Just v -> Just v; Nothing -> IM.lookup k prevNodes };
+         validBasic ((,) _ v) =
+           (L.not (G.isGen (G.tag v)) || G.equalFlag (G.flag v) Flexible) &&
+           L.all (\c -> case nodeOf c of { Just cn -> L.not (G.isGen (G.tag cn)); Nothing -> False })
+             (G.children (G.tag v)) &&
+           (case G.binder v of {
+             Nothing -> False;
+             Just b -> case nodeOf b of {
+               Nothing -> False;
+               Just bn -> L.not (G.isGen (G.tag v)) || G.isGen (G.tag bn)
+             }
+           });
+         checkBindCycle states k = case IM.lookup k addedMap of {
+           Nothing -> Right states;
+           Just v -> case IM.lookup k states of {
+             Just 1 -> Left "binding cycle";
+             Just 2 -> Right states;
+             _ -> case G.binder v of {
+               Nothing -> Right (IM.insert k 2 states);
+               Just b -> G.bindE (checkBindCycle (IM.insert k 1 states) b)
+                 (\next -> Right (IM.insert k 2 next))
+             }
+           }
+         };
+         prevParents = case scopeIndex previous of { ScopeIndex _ ((:) p _) -> p; _ -> IM.empty };
+         extendScopes ((,) changed parents) ((,) n v) = if G.isGen (G.tag v) then let {
+           p = case G.binder v of { Nothing -> n; Just b -> b };
+           next = IM.insert n p parents
+         } in seq next ((,) True next) else (,) changed parents;
+         scopeUpdate = L.foldlStrict extendScopes ((,) False prevParents) canonAdded;
+         newScopes = case scopeUpdate of {
+           (,) False _ -> scopeIndex previous;
+           (,) True parents -> Scope.indexScopesFromParents parents
+         };
+         dominatedBy bc cur = if cur == bc then True else case nodeOf cur of {
+           Nothing -> False;
+           Just cn -> if G.isGen (G.tag cn)
+             then case nodeOf bc of {
+               Just bn -> G.isGen (G.tag bn) && Scope.scopeContains newScopes bc cur;
+               Nothing -> False
+             }
+             else case G.binder cn of { Nothing -> False; Just p -> dominatedBy bc p }
+         };
+         validDomination ((,) n v) = L.all (\c -> case nodeOf c of {
+           Nothing -> False;
+           Just cn -> case G.binder cn of { Nothing -> False; Just bc -> dominatedBy bc n }
+         }) (G.children (G.tag v));
+         structurallyContains target seen queue = case queue of {
+           [] -> False;
+           (:) cur rest -> if cur == target then True
+             else if IS.member cur seen then structurallyContains target seen rest
+             else case IM.lookup cur addedMap of {
+               Nothing -> structurallyContains target (IS.insert cur seen) rest;
+               Just cv -> structurallyContains target (IS.insert cur seen)
+                 (L.append (G.children (G.tag cv)) rest)
+             }
+         };
+         validTypeBinder ((,) n v) = case G.binder v of {
+           Nothing -> True;
+           Just b -> case nodeOf b of {
+             Nothing -> False;
+             Just bn -> if G.isGen (G.tag bn) then True
+               else IM.member b addedMap &&
+                 (L.any (\c -> c == n) (G.children (G.tag bn)) ||
+                  structurallyContains n IS.empty (G.children (G.tag bn)))
+           }
+         };
+         kindOf state@((,) colours kinds) k = case IM.lookup k addedMap of {
+           Nothing -> G.bindE (G.validatedKindUsing True prevGraph k) (\kd -> Right ((,) kd state));
+           Just v -> case IM.lookup k colours of {
+             Just 1 -> Left "infinite type (occurs check)";
+             Just 2 -> Right ((,) (IM.get k kinds) state);
+             _ -> let {
+               started = (,) (IM.insert k 1 colours) kinds;
+               finishKind kd ((,) c2 k2) = Right ((,) kd ((,) (IM.insert k 2 c2) (IM.insert k kd k2)))
+             } in case G.tag v of {
+               GBot -> finishKind Star started;
+               GBotK kd -> finishKind kd started;
+               GTyCon _ kd -> finishKind kd started;
+               GSkolem _ kd -> finishKind kd started;
+               GGen child -> G.bindE (kindOf started child) (\((,) kd st) -> finishKind kd st);
+               GArr a b -> G.bindE (kindOf started a) (\((,) ka s1) ->
+                 G.bindE (kindOf s1 b) (\((,) kb s2) ->
+                   if G.equalKind ka Star && G.equalKind kb Star then finishKind Star s2
+                   else Left "function types require kind * arguments"));
+               GCon _ cs -> G.bindE (G.foldE (\st c -> G.bindE (kindOf st c) (\((,) kd s1) ->
+                   if G.equalKind kd Star then Right s1 else Left "legacy type constructor has a non-* argument"))
+                   started cs) (finishKind Star);
+               GTyApp f a -> G.bindE (kindOf started f) (\((,) kf s1) ->
+                 G.bindE (kindOf s1 a) (\((,) ka s2) ->
+                   G.bindE (G.applyKind kf ka) (\kd -> finishKind kd s2)))
+             }
+           }
+         }
+       } in do {
+         G.check (L.not (L.any (\((,) _ v) -> G.equalMaybeInt (G.binder v) Nothing) canonAdded))
+           "graph must have one binding root";
+         G.check (L.all validBasic canonAdded) "continuation basic graph check failed";
+         G.foldE (\st ((,) n _) -> checkBindCycle st n) IM.empty canonAdded;
+         G.check (L.all validDomination canonAdded) "continuation domination check failed";
+         G.check (L.all validTypeBinder canonAdded) "continuation type binder check failed";
+         G.foldE (\st ((,) n _) -> G.bindE (kindOf st n) (\((,) _ next) -> Right next))
+           ((,) IM.empty IM.empty) canonAdded;
+         Right (L.foldlStrict addNode
+           (mkSolver canonGraph (structuralParents previous) (bindingChildren previous) newScopes)
+           canonAdded)
+       };
   equalIntervals :: IntMap ((,) Int Int) -> IntMap ((,) Int Int) -> Bool;
   equalIntervals a b =
     IM.eqIntMap
@@ -2741,8 +2914,11 @@ module Bootstrap.Graph.Solver where {
   instantiateClosedWith cache source target solver = runInstantiation (CloseOne cache source target solver);
   solveGenerated input equations steps = L.mapEither L.fst (runInstantiation (SolveGenerated input equations steps));
   solveFileGraph input equations steps = L.mapEither L.fst (runInstantiation (SolveFileGraph input equations steps));
+  continueFileGraph previous exports input equations steps = L.mapEither L.fst
+    (runInstantiation (ContinueFileGraph previous exports input equations steps));
   data InstantiationRequest = ExpandOne UnificationCache Int Int Solver | CloseOne UnificationCache Int Int Solver |
-    SolveGenerated Graph ([] ((,) Int Int)) ([] SolveStep) | SolveFileGraph Graph ([] ((,) Int Int)) ([] SolveStep);
+    SolveGenerated Graph ([] ((,) Int Int)) ([] SolveStep) | SolveFileGraph Graph ([] ((,) Int Int)) ([] SolveStep) |
+    ContinueFileGraph Solver ([] Int) Graph ([] ((,) Int Int)) ([] SolveStep);
   data InstantiationInput = Supplied Solver | Generated Solver SurvivorDemand;
   -- Only the generated request prepares a graph and can enter the certified fold.
   -- Every step preserves the original generalization scopes and their binders.
@@ -2835,6 +3011,18 @@ module Bootstrap.Graph.Solver where {
     ExpandOne cache source target solver -> expanded (Supplied solver) cache source target;
     CloseOne cache source target solver -> closed (Supplied solver) cache source target;
     SolveGenerated input equations steps -> generated (\_ -> CompareSurvivors) input equations steps;
-    SolveFileGraph input equations steps -> generated sourcePayloads input equations steps
+    SolveFileGraph input equations steps -> generated sourcePayloads input equations steps;
+    ContinueFileGraph previous exports input equations steps -> let {
+      prevCount = IM.size (G.nodes (graph previous));
+      addedCount = IM.size (G.nodes input) - prevCount
+    } in if prevCount >= 256 && addedCount >= 0 && addedCount * 4 <= prevCount
+      then case prepareContinuation previous exports input of {
+        Right prepared -> do {
+          initial <- solverUnify equations prepared;
+          G.foldE (advance (sourcePayloads (graph initial))) ((,) initial emptyUnificationCache) steps
+        };
+        Left _ -> generated sourcePayloads input equations steps
+      }
+      else generated sourcePayloads input equations steps
   }
 }
