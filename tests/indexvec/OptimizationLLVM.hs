@@ -416,8 +416,81 @@ freeNameChecks = do
       (takeWhile (/= '\n') (displayException e))
     Right _ -> fail "accepted an undefined right operand"
 
+intBitwiseTotalChecks :: IO ()
+intBitwiseTotalChecks = do
+  let mix63Body = prim T.PAndInt
+        [ prim T.PXorInt
+            [ prim T.PAddInt [prim T.PMulInt [var 1, T.XEInt 1103515245], prim T.PAddInt [var 2, T.XEInt 12345]]
+            , prim T.PUnsignedShiftRInt [var 1, T.XEInt 11]
+            ]
+        , T.XEInt 1073741823
+        ]
+      mix63Demand = A.entryDemand M.empty M.empty mix63Body
+      negShiftDemand = A.entryDemand M.empty M.empty
+        (prim T.PAddInt [prim T.PShiftLInt [var 1, T.XEInt (-1)], var 2])
+      varShiftDemand = A.entryDemand M.empty M.empty
+        (prim T.PAddInt [prim T.PUnsignedShiftRInt [var 1, var 3], var 2])
+      bitCountDemand = A.entryDemand M.empty M.empty
+        (prim T.PAddInt [prim T.PPopCountInt [var 1], prim T.PCountLeadingZerosInt [var 2]])
+      unsignedLtDemand = A.entryDemand M.empty M.empty
+        (prim T.PSeq [prim T.PUnsignedLtInt [var 1, var 2], var 3])
+      ir term = case Codegen.generatePreparedProgram True S.empty M.empty M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      -- Caller passes non-trivial xorInt expression as second arg to mix63 -> zero thunk!
+      mix63Prog = T.XELet (name 10) (T.XEAbs (name 1) (T.XEAbs (name 2) mix63Body))
+        (T.XEAbs (name 3) (T.XEAbs (name 4)
+          (T.XEApp (T.XEApp (var 10) (var 3)) (prim T.PXorInt [var 3, var 4]))))
+      bitwiseProg = T.XEAbs (name 1) (T.XEAbs (name 2)
+        (prim T.PAddInt
+          [ prim T.POrInt [prim T.PAndInt [var 1, var 2], prim T.PXorInt [var 1, var 2]]
+          , prim T.PAddInt
+              [ prim T.PShiftRInt [prim T.PShiftLInt [var 1, T.XEInt 3], T.XEInt 2]
+              , prim T.PAddInt
+                  [ prim T.PCountLeadingZerosInt [var 1]
+                  , prim T.PAddInt [prim T.PCountTrailingZerosInt [var 1], prim T.PPopCountInt [var 2]]
+                  ]
+              ]
+          ]))
+      ultProg = T.XEAbs (name 1) (T.XEAbs (name 2) (prim T.PUnsignedLtInt [var 1, var 2]))
+      -- Negative shift in lazy constructor field must stay suspended (not readyTotal)!
+      irBox term = case Codegen.generatePreparedProgram True S.empty (M.fromList H.v_compareString [("Box",(17,1))]) M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      lazyNegShift = T.XEAbs (name 1) (T.XEApp (T.XEConstructor "Box") (prim T.PShiftLInt [var 1, T.XEInt (-1)]))
+  check "mix63 body demands both a and k completely" ([1, 2], True)
+    (map O.nameId (A.demandNames mix63Demand), A.demandComplete mix63Demand)
+  check "negative literal shift sets a demand barrier before later args" ([1], False)
+    (map O.nameId (A.demandNames negShiftDemand), A.demandComplete negShiftDemand)
+  check "variable shift sets a demand barrier before later args" ([1, 3], False)
+    (map O.nameId (A.demandNames varShiftDemand), A.demandComplete varShiftDemand)
+  check "bit-count primitives are total and demand both args" ([1, 2], True)
+    (map O.nameId (A.demandNames bitCountDemand), A.demandComplete bitCountDemand)
+  check "unsignedLtInt is total and preserves later seq demand" ([1, 2, 3], True)
+    (map O.nameId (A.demandNames unsignedLtDemand), A.demandComplete unsignedLtDemand)
+  mixIr <- ir mix63Prog
+  bwIr <- ir bitwiseProg
+  ultIr <- ir ultProg
+  negIr <- irBox lazyNegShift
+  check "mix63 caller allocates zero thunks for xorInt argument" False
+    ("call ptr @mlf.allocate.thunk" `isInfixOf` mixIr || "call ptr @mlf_thunk(" `isInfixOf` mixIr)
+  check "mix63 body inlines lshr and xor fast paths" True
+    ("lshr i64 " `isInfixOf` mixIr && "xor i64 " `isInfixOf` mixIr)
+  check "bitwise and bit-count primitives emit inline LLVM ops and intrinsics" True
+    ("or i64 " `isInfixOf` bwIr &&
+     "xor i64 " `isInfixOf` bwIr &&
+     "shl i64 " `isInfixOf` bwIr &&
+     "ashr i64 " `isInfixOf` bwIr &&
+     "@llvm.ctlz.i64(" `isInfixOf` bwIr &&
+     "@llvm.cttz.i64(" `isInfixOf` bwIr &&
+     "@llvm.ctpop.i64(" `isInfixOf` bwIr)
+  check "unsignedLtInt emits inline icmp ult i64 fast path" True
+    ("icmp ult i64 " `isInfixOf` ultIr)
+  check "negative literal shift inside constructor field stays suspended" True
+    ("call ptr @mlf_thunk(" `isInfixOf` negIr || "call ptr @mlf.allocate.thunk" `isInfixOf` negIr)
+
 run :: IO ()
-run = freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = intBitwiseTotalChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

@@ -289,11 +289,32 @@ module Bootstrap.LLVM.Analysis where {
   entryTotalPrimitive p = case p of {
     PAddInt -> True;
     PSubInt -> True;
+    PMulInt -> True;
     PAndInt -> True;
+    POrInt -> True;
+    PXorInt -> True;
     PEqInt -> True;
     PLtInt -> True;
+    PUnsignedLtInt -> True;
+    PCountLeadingZerosInt -> True;
+    PCountTrailingZerosInt -> True;
+    PPopCountInt -> True;
     _ -> False
   };
+  nonnegativeShift :: [] XErased -> Bool;
+  nonnegativeShift args = case args of {
+    (:) _ ((:) (XEInt n) []) -> n >= 0;
+    _ -> False
+  };
+  entryTotalApplication :: Primitive -> [] XErased -> Bool;
+  entryTotalApplication p args =
+    entryTotalPrimitive p ||
+    case p of {
+      PShiftLInt -> nonnegativeShift args;
+      PShiftRInt -> nonnegativeShift args;
+      PUnsignedShiftRInt -> nonnegativeShift args;
+      _ -> False
+    };
   barrierAfter :: EntryDemand -> EntryDemand;
   barrierAfter demand = case demand of {
     EntryDemand names _ -> EntryDemand names False;
@@ -445,7 +466,7 @@ module Bootstrap.LLVM.Analysis where {
       else if L.length arguments /= P.primitiveArity p then plainEntry [] False
       else if L.not (P.primitiveStrict p) then plainEntry [] False
       else let { demand = entryArgumentsUsing fs local arguments } in
-        if entryTotalPrimitive p then demand else barrierEntry demand;
+        if entryTotalApplication p arguments then demand else barrierEntry demand;
     (,) (XEConstructor name) arguments -> plainEntry [] True;
     (,) (XEVar name) arguments -> case M.lookup O.compareName name fs of {
       Just function ->

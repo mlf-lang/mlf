@@ -188,8 +188,17 @@ module Bootstrap.LLVM.Native where {
       PQuotInt -> args2 0 1;
       PRemInt -> args2 0 1;
       PAndInt -> args2 0 1;
+      POrInt -> args2 0 1;
+      PXorInt -> args2 0 1;
+      PShiftLInt -> args2 0 1;
+      PShiftRInt -> args2 0 1;
+      PUnsignedShiftRInt -> args2 0 1;
       PEqInt -> args2 0 1;
       PLtInt -> args2 0 1;
+      PUnsignedLtInt -> args2 0 1;
+      PCountLeadingZerosInt -> args1 0;
+      PCountTrailingZerosInt -> args1 0;
+      PPopCountInt -> args1 0;
       PNewIntArray -> args2 0 1;
       PNewByteArray -> args2 0 1;
       PIntToDouble -> args1 0;
@@ -917,10 +926,23 @@ module Bootstrap.LLVM.Native where {
               PSubInt -> numericInteger p a b;
               PEqInt -> numericInteger p a b;
               PLtInt -> numericInteger p a b;
+              PUnsignedLtInt -> numericUnsignedLt a b;
               PMulInt -> numericProduct p a b;
               PQuotInt -> numericProduct p a b;
               PRemInt -> numericProduct p a b;
-              PAndInt -> numericAnd a b;
+              PAndInt -> numericBitwise p a b;
+              POrInt -> numericBitwise p a b;
+              PXorInt -> numericBitwise p a b;
+              PShiftLInt -> numericShift p a b;
+              PShiftRInt -> numericShift p a b;
+              PUnsignedShiftRInt -> numericShift p a b;
+              _ -> numericPrimitiveCall p pointers
+            };
+          (:) a [] ->
+            case p of {
+              PCountLeadingZerosInt -> numericBitCount p a;
+              PCountTrailingZerosInt -> numericBitCount p a;
+              PPopCountInt -> numericBitCount p a;
               _ -> numericPrimitiveCall p pointers
             };
           _ -> numericPrimitiveCall p pointers
@@ -1191,32 +1213,186 @@ module Bootstrap.LLVM.Native where {
               (M.insert O.compareName old (Boxed previous) scope))
            rest)
     };
-  numericAnd :: String -> String -> Build String;
-  numericAnd a b =
+  knownSmallValue :: Map String ((,) Int Int) -> String -> Bool;
+  knownSmallValue facts value =
+    case M.lookup compareString value facts of {
+      Just bounds -> smallBounds bounds;
+      Nothing -> False
+    };
+  fitsSmallImmediate :: String -> Build String;
+  fitsSmallImmediate n =
     do {
+      lower <- result ("icmp sge i64 " ++ (n ++ ", -4611686018427387904"));
+      upper <- result ("icmp sle i64 " ++ (n ++ ", 4611686018427387903"));
+      result ("and i1 " ++ (lower ++ (", " ++ upper)))
+    };
+  numericBitwise :: Primitive -> String -> String -> Build String;
+  numericBitwise p a b =
+    do {
+      facts <- gets scalarRanges;
       x <- result ("ptrtoint ptr " ++ (a ++ " to i64"));
       y <- result ("ptrtoint ptr " ++ (b ++ " to i64"));
-      bits <- result ("and i64 " ++ (x ++ (", " ++ y)));
-      low <- result ("and i64 " ++ (bits ++ ", 1"));
-      tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
-      value <-
-        choose "ptr" tag (result ("inttoptr i64 " ++ (bits ++ " to ptr")))
-          (numericPrimitiveCall PAndInt (args2 a b));
-      facts <- gets scalarRanges;
       let {
-        bounds =
-          L.concatMap
-            (\v ->
-               case M.lookup compareString v facts of {
-                 Just ((,) lo hi) -> if (lo >= 0) then args1 hi else [];
-                 Nothing -> []
-               })
-            (args2 a b)
+        fast = case p of {
+          PAndInt -> do {
+            bits <- result ("and i64 " ++ (x ++ (", " ++ y)));
+            result ("inttoptr i64 " ++ (bits ++ " to ptr"))
+          };
+          POrInt -> do {
+            bits <- result ("or i64 " ++ (x ++ (", " ++ y)));
+            result ("inttoptr i64 " ++ (bits ++ " to ptr"))
+          };
+          _ -> do {
+            diff <- result ("xor i64 " ++ (x ++ (", " ++ y)));
+            bits <- result ("or i64 " ++ (diff ++ ", 1"));
+            result ("inttoptr i64 " ++ (bits ++ " to ptr"))
+          }
+        }
       };
-      case bounds of {
-        [] -> cgPure ();
-        (:) first rest -> recordRange value ((,) 0 (L.foldl L.min first rest))
+      value <- if knownSmallValue facts a && knownSmallValue facts b then fast else do {
+        both <- result ("and i64 " ++ (x ++ (", " ++ y)));
+        low <- result ("and i64 " ++ (both ++ ", 1"));
+        tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+        choose "ptr" tag
+          (case p of {
+            PAndInt -> result ("inttoptr i64 " ++ (both ++ " to ptr"));
+            _ -> fast
+          })
+          (numericPrimitiveCall p (args2 a b))
       };
+      case p of {
+        PAndInt -> let {
+          bounds =
+            L.concatMap
+              (\v ->
+                 case M.lookup compareString v facts of {
+                   Just ((,) lo hi) -> if (lo >= 0) then args1 hi else [];
+                   Nothing -> []
+                 })
+              (args2 a b)
+        } in case bounds of {
+          [] -> if knownSmallValue facts a && knownSmallValue facts b
+            then recordRange value ((,) (0 - 4611686018427387904) 4611686018427387903)
+            else cgPure ();
+          (:) first rest -> recordRange value ((,) 0 (L.foldl L.min first rest))
+        };
+        _ -> if knownSmallValue facts a && knownSmallValue facts b
+          then recordRange value ((,) (0 - 4611686018427387904) 4611686018427387903)
+          else cgPure ()
+      };
+      cgPure value
+    };
+  numericUnsignedLt :: String -> String -> Build String;
+  numericUnsignedLt a b =
+    do {
+      facts <- gets scalarRanges;
+      x <- result ("ptrtoint ptr " ++ (a ++ " to i64"));
+      y <- result ("ptrtoint ptr " ++ (b ++ " to i64"));
+      let {
+        fast = do {
+          test <- result ("icmp ult i64 " ++ (x ++ (", " ++ y)));
+          result ("select i1 " ++ (test ++ (", ptr " ++ (immediate 6 ++ (", ptr " ++ immediate 2)))))
+        }
+      };
+      if knownSmallValue facts a && knownSmallValue facts b then fast else do {
+        both <- result ("and i64 " ++ (x ++ (", " ++ y)));
+        low <- result ("and i64 " ++ (both ++ ", 1"));
+        tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+        choose "ptr" tag fast (numericPrimitiveCall PUnsignedLtInt (args2 a b))
+      }
+    };
+  numericShift :: Primitive -> String -> String -> Build String;
+  numericShift p a b =
+    do {
+      facts <- gets scalarRanges;
+      x <- result ("ptrtoint ptr " ++ (a ++ " to i64"));
+      y <- result ("ptrtoint ptr " ++ (b ++ " to i64"));
+      let { slow = numericPrimitiveCall p (args2 a b) };
+      let {
+        knownInRange = case M.lookup compareString b facts of {
+          Just ((,) lo hi) -> lo >= 0 && hi <= 63;
+          Nothing -> False
+        };
+        guaranteedSmallRight = case M.lookup compareString b facts of {
+          Just ((,) lo _) -> lo >= 2;
+          Nothing -> False
+        };
+        shiftBody = do {
+          i <- result ("ashr i64 " ++ (x ++ ", 1"));
+          j <- result ("ashr i64 " ++ (y ++ ", 1"));
+          let {
+            within64 = case p of {
+              PShiftRInt -> do {
+                r <- result ("ashr i64 " ++ (i ++ (", " ++ j)));
+                tagInteger r
+              };
+              PUnsignedShiftRInt -> do {
+                r <- result ("lshr i64 " ++ (i ++ (", " ++ j)));
+                if guaranteedSmallRight then tagInteger r else do {
+                  fits <- fitsSmallImmediate r;
+                  choose "ptr" fits (tagInteger r) slow
+                }
+              };
+              _ -> do {
+                r <- result ("shl i64 " ++ (i ++ (", " ++ j)));
+                fits <- fitsSmallImmediate r;
+                choose "ptr" fits (tagInteger r) slow
+              }
+            };
+            over64 = do {
+              nonneg <- result ("icmp sge i64 " ++ (j ++ ", 64"));
+              choose "ptr" nonneg
+                (case p of {
+                  PShiftRInt -> do {
+                    sign <- result ("ashr i64 " ++ (i ++ ", 63"));
+                    tagInteger sign
+                  };
+                  _ -> cgPure (immediate 1)
+                })
+                slow
+            }
+          };
+          if knownInRange then within64 else do {
+            inRange <- result ("icmp ult i64 " ++ (j ++ ", 64"));
+            choose "ptr" inRange within64 over64
+          }
+        }
+      };
+      value <- if knownSmallValue facts a && knownSmallValue facts b then shiftBody else do {
+        both <- result ("and i64 " ++ (x ++ (", " ++ y)));
+        low <- result ("and i64 " ++ (both ++ ", 1"));
+        tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+        choose "ptr" tag shiftBody slow
+      };
+      case p of {
+        PUnsignedShiftRInt ->
+          if guaranteedSmallRight then recordRange value ((,) 0 4611686018427387903) else cgPure ();
+        _ -> cgPure ()
+      };
+      cgPure value
+    };
+  numericBitCount :: Primitive -> String -> Build String;
+  numericBitCount p a =
+    do {
+      facts <- gets scalarRanges;
+      x <- result ("ptrtoint ptr " ++ (a ++ " to i64"));
+      let {
+        fast = do {
+          i <- result ("ashr i64 " ++ (x ++ ", 1"));
+          count <- case p of {
+            PCountLeadingZerosInt -> result ("call i64 @llvm.ctlz.i64(i64 " ++ (i ++ ", i1 false)"));
+            PCountTrailingZerosInt -> result ("call i64 @llvm.cttz.i64(i64 " ++ (i ++ ", i1 false)"));
+            _ -> result ("call i64 @llvm.ctpop.i64(i64 " ++ (i ++ ")"))
+          };
+          tagInteger count
+        }
+      };
+      value <- if knownSmallValue facts a then fast else do {
+        low <- result ("and i64 " ++ (x ++ ", 1"));
+        tag <- result ("icmp ne i64 " ++ (low ++ ", 0"));
+        choose "ptr" tag fast (numericPrimitiveCall p (args1 a))
+      };
+      recordRange value ((,) 0 64);
       cgPure value
     };
   numericByte :: String -> Build String;
