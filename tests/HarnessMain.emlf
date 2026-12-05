@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module HarnessMain where
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
@@ -16,7 +17,7 @@ import qualified Tests.TestCompilationCache as CompilationCache
 import qualified Test.Assert as Assert
 import qualified Test.Case as Case
 import qualified Test.Runner as Runner
-waitFor : String -> Int -> IO ()
+waitFor :: String -> Int -> IO ()
 waitFor path attempts = do
  present <- fileExists path
  if present then return () else if attempts == 0 then H.fail "independent phases did not overlap" else do
@@ -114,7 +115,7 @@ caseIdentity label = "harness/" ++ O.replace "_" "-" (if O.starts "test_" label 
 familyTags = (:) "group:test-infrastructure" []
 family identity action = Case.test identity identity familyTags action
 ioFamily identity action = family identity (Assert.liftIO action)
-registry : J.Json -> J.Json -> [] Case.Case
+registry :: J.Json -> J.Json -> [] Case.Case
 registry manifest evidence = S.concat
  ((:) ((:) (family "harness/matrix-evidence" Boot.matrixChecks)
   ((:) (family "harness/corpus-evidence" Boot.parityChecks) []))
@@ -130,24 +131,26 @@ manifestFamilies = O.words "harness/release-evidence harness/release-installatio
 releaseFamilies = O.words "harness/release-evidence harness/release-installation"
 -- The family command and the shared CLI both select the same deferred cases.
 -- The original named observation stream remains the independent campaign check.
-runFamilies : [] String -> IO ()
+runFamilies :: [] String -> IO ()
 runFamilies args = do
  let inventory = registry J.empty J.empty
  let available = S.map Case.id inventory
  if Selection.listing args then putStr (S.unlines available) else do
-  let familyMode = case args of { (:) "--families" _ -> true; _ -> false }
-  if familyMode then case Selection.choose available args of
-   Left error -> usage error
-   Right ((,) _ selected) -> runSelected (Runner.Options false false "" []) selected false
-  else case Runner.plan args inventory of
-   Left error -> usage error
-   Right ((,) options selected) ->
-    if Runner.listing options then finish (Runner.runOptions options inventory selected)
-    else runSelected options (S.map Case.id selected) (S.null (Runner.selectors options))
+  let familyMode = case args of { (:) "--families" _ -> True; _ -> False }
+  if familyMode
+    then case Selection.choose available args of
+      Left error -> usage error
+      Right ((,) _ selected) -> runSelected (Runner.Options False False "" []) selected False
+    else case Runner.plan args inventory of
+      Left error -> usage error
+      Right ((,) options selected) ->
+       if Runner.listing options
+         then finish (Runner.runOptions options inventory selected)
+         else runSelected options (S.map Case.id selected) (S.null (Runner.selectors options))
 
 usage message = do { putErr (message ++ "\n"); exitWith 2 }
 finish action = do { code <- action; if code == 0 then return () else exitWith code }
-reportOptions : Runner.Options -> IO Runner.Options
+reportOptions :: Runner.Options -> IO Runner.Options
 reportOptions options =
  if eqString (Runner.report options) "" then do
   path <- getEnv "MLF_TEST_CASE_REPORT"
@@ -173,7 +176,7 @@ recordFamily selected result =
   Selection.passed "harness" identity
   if eqString identity "harness/native-driver-cache" && S.elem eqString "harness/source-dependency-cache" selected then putStrLn "2 native cache regression checks passed" else return ()
  else return ()
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  mock <- getEnv "MLF_MOCK_COMPILER"

@@ -1,12 +1,13 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import Async.Process
 
-processTestFailure : forall a. String -> IO a
+processTestFailure :: forall a. String -> IO a
 processTestFailure message = do { putErr (message ++ "\n"); exitWith 1 }
-right : forall a. Either AsyncError a -> IO a
+right :: forall a. Either AsyncError a -> IO a
 right result = case result of { Right value -> ioReturn value; Left error -> processTestFailure (errorMessage error) }
-ready : ProcessScope -> ProcessHandle -> String -> IO ()
+ready :: ProcessScope -> ProcessHandle -> String -> IO ()
 ready scope handle path = do
  found <- fileExists path
  if found then ioReturn () else do

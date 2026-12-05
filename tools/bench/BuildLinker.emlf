@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S

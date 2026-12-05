@@ -1,4 +1,5 @@
-square : Int -> Int
+-- mlf:syntax mlf-haskell-v1
+square :: Int -> Int
 square n = n * n
 
 main = do

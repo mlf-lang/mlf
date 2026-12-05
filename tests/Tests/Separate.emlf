@@ -1,7 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Separate where
 -- Use standard classes for shared values and the test graph state action.
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as Map
@@ -27,7 +27,7 @@ import qualified Bootstrap.X.Type as T
 import Tests.Modules (modulePrograms, moduleRejections, ModuleRejection(..), moduleTypings, ModuleTyping(..), assertTypedModuleTarget)
 import Tests.System (withScratch)
 
-separatePrograms : ([] ( (Quint String PreludeMode ([] ((,) String String)) String String) ))
+separatePrograms :: ([] ( (Quint String PreludeMode ([] ((,) String String)) String String) ))
 separatePrograms = S.append legacySeparatePrograms ((:) (Quint "crate local and dictionary fresh names avoid user globals" ImplicitPrelude []
   "module Main where\ndata Box = Box Int\nseparateLocal0 = 39\nwantedDictionary0 = 2\nclass Add a where { add : a -> Int }\ninstance Add Int where { add x = x + wantedDictionary0 }\napply x = add x + separateLocal0\npatternValue (Box x) = apply x\nmain = printInt (patternValue (Box 1))\n" "42\n") [])
 
@@ -42,7 +42,7 @@ fixtureSpec entry noPrelude sources cache prelude = Fragment.pack
 
 cratePathSpec source cache prelude = fixtureSpec "Main" "true" [(,) "Main" source] cache prelude
 
-cratePaths : IO ()
+cratePaths :: IO ()
 cratePaths = do
   S.mapM_ (\path -> do
     spec <- H.right (Crate.decodeSpec (cratePathSpec path path path))
@@ -73,13 +73,13 @@ cratePaths = do
   let destination = "D:/cache/λ ;$(literal)"
   let move = (:) "/bin/mv" ((:) "-f" ((:) source ((:) destination [])))
   let moved = (:) host ((:) "move" ((:) "-f" ((:) source ((:) destination []))))
-  H.assert (S.eqList eqString (Host.argumentsFor true host move) moved) "Windows cache publication argv changed"
+  H.assert (S.eqList eqString (Host.argumentsFor True host move) moved) "Windows cache publication argv changed"
   let mkdir = (:) "/bin/mkdir" ((:) "-p" ((:) destination []))
   let made = (:) host ((:) "mkdir" ((:) "-p" ((:) destination [])))
-  H.assert (S.eqList eqString (Host.argumentsFor true host mkdir) made) "Windows cache directory argv changed"
-  H.assert (S.eqList eqString (Host.argumentsFor false host move) move) "POSIX cache command changed"
+  H.assert (S.eqList eqString (Host.argumentsFor True host mkdir) made) "Windows cache directory argv changed"
+  H.assert (S.eqList eqString (Host.argumentsFor False host move) move) "POSIX cache command changed"
   let compiler = ["D:/compiler/emlf.exe", "build", "--emit", "checked", source]
-  H.assert (S.eqList eqString (Host.argumentsFor true host compiler) compiler) "unrelated Windows executable was translated"
+  H.assert (S.eqList eqString (Host.argumentsFor True host compiler) compiler) "unrelated Windows executable was translated"
 
 readCrateObjects metadata = do
   loaded <- Artifact.loadInterfaces ((:) metadata [])
@@ -91,7 +91,7 @@ readCrateObjects metadata = do
 
 -- Every fixture is one compilation unit. Imports only establish source scopes;
 -- recursive declarations are inferred by the crate's declaration query graph.
-compileSeparateProgram : PreludeMode -> [] ((,) String String) -> String -> IO (Either String ([] Artifact.CrateObject))
+compileSeparateProgram :: PreludeMode -> [] ((,) String String) -> String -> IO (Either String ([] Artifact.CrateObject))
 compileSeparateProgram mode libraries source = withScratch (\directory -> do
   let inputs = Map.fromList compareString (S.map (\((,) name text) -> (,) name ((,) (directory ++ "/" ++ name ++ ".emlf") text)) libraries)
   let parsed = do
@@ -130,7 +130,7 @@ replaceFragmentTerm object term = case Fragment.objectInterface object of
 -- A closed object can contain an unused import parameter. Its scheme still
 -- must agree with the preceding definition; closed-term checking alone cannot
 -- catch the forged boundary below.
-forgeUnusedParameter : [] Fragment.UnitObject -> [] ((,) String XType) -> Either String ([] Fragment.UnitObject)
+forgeUnusedParameter :: [] Fragment.UnitObject -> [] ((,) String XType) -> Either String ([] Fragment.UnitObject)
 forgeUnusedParameter fragments earlier = case fragments of
   [] -> Left "fixture has no independently unused import parameter opportunity"
   (:) fragment rest ->
@@ -146,27 +146,27 @@ forgeUnusedParameter fragments earlier = case fragments of
         Right ((:) (replaceFragmentTerm fragment forged) rest)
 
 -- Compile and link the original divergent source, but never run the target.
-checkSeparateTyping : ModuleTyping -> (,) String (A.Test ())
+checkSeparateTyping :: ModuleTyping -> (,) String (A.Test ())
 checkSeparateTyping (ModuleTyping name libraries source expected) = (,) ("crate typing: " ++ name) do
   result <- A.liftIO (compileSeparateProgram ImplicitPrelude libraries source)
   objects <- A.right H.show result
   term <- A.right H.show (Artifact.linkObjects objects fixtureIdentity)
   assertTypedModuleTarget expected term
 
-stripPrefix : String -> String -> Maybe String
+stripPrefix :: String -> String -> Maybe String
 stripPrefix prefix text =
   let n = stringLength prefix in
   if stringLength text >= n && eqString (H.stringTake n text) prefix then Just (H.stringDrop n text) else Nothing
 
-matchesSlotDiagnostic : [] ((,) String String) -> String -> String -> String -> Bool
+matchesSlotDiagnostic :: [] ((,) String String) -> String -> String -> String -> Bool
 matchesSlotDiagnostic slots slot body message = case S.lookup eqString slot slots of
   Just path -> eqString message (path ++ ": " ++ body)
-  Nothing -> false
+  Nothing -> False
 
 -- Submit the fixture through the on-disk crate protocol. The module suite
 -- checks its in-memory loader; this suite checks the declared source slots,
 -- compiler rejection and absence of published interfaces and objects.
-crateRejection : ModuleRejection -> (,) String (A.Test ())
+crateRejection :: ModuleRejection -> (,) String (A.Test ())
 crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) ("crate rejects: " ++ name) do
   let entry = if eqString name "Prelude cannot be redefined" then "Prelude" else "Main"
   let exactReasons = [(,) "Prelude cannot be redefined" "Prelude and MLF.Primitive are built-in modules and cannot be redefined",
@@ -212,7 +212,7 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) 
         case S.lookup eqString name parseReasons of
           Just suffix -> case S.lookup eqString entry slots of
             Just path -> eqString message (path ++ suffix)
-            Nothing -> false
+            Nothing -> False
           Nothing -> case S.lookup eqString name exactReasons of
             Just expected -> eqString message expected
             Nothing -> case S.lookup eqString name slotExactReasons of
@@ -228,7 +228,7 @@ crateRejection (ModuleRejection name libraries source phase moduleReason) = (,) 
     Left message -> A.assert (matchesDiagnostic message) (name ++ ": unexpected crate diagnostic " ++ message)
   A.assert (S.not iface && S.not object) ("published rejected crate: " ++ name)
 
-separateCases : [] ((,) String (A.Test ()))
+separateCases :: [] ((,) String (A.Test ()))
 separateCases = S.append
   (S.map (\(Quint name mode libraries source _) -> (,) ("crate checking: " ++ name) do
     result <- A.liftIO (compileSeparateProgram mode libraries source)
@@ -274,7 +274,7 @@ separateCases = S.append
 
 -- Receipt reuse retains exact transport bytes, and raw callers still cross the
 -- independent checker. Test the growing environment invariant separately.
-checkedReceipts : A.Test ()
+checkedReceipts :: A.Test ()
 checkedReceipts = do
   checkedComposition
   let declarations = ((:) (DataDecl "Box" ((:) "a" []) ((:) (ConstructorDecl "Mk" ((:) (Parameter "a") [])) [])) [])
@@ -338,7 +338,7 @@ checkedReceipts = do
 
 -- Checked composition must derive syntax/types from opaque independent checks;
 -- the ordinary complete checker remains its separate correctness oracle.
-checkedComposition : A.Test ()
+checkedComposition :: A.Test ()
 checkedComposition = do
   let integer = XCon "Int" []
   let unit = XConstructor "()" []
@@ -377,5 +377,5 @@ checkedComposition = do
   harmlessOracle <- A.right H.show (Checked.check (Checked.term harmless))
   A.assert (T.alphaEq (Checked.typeOf harmless) (Checked.typeOf harmlessOracle)) "composition rejected or mistyped harmless datatype extension"
 
-pathCase : (,) String (A.Test ())
+pathCase :: (,) String (A.Test ())
 pathCase = (,) "crate paths and native cache commands" (A.liftIO cratePaths)

@@ -1,6 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 -- Independent Algorithm W; no imports of the compiler, graph solver or xMLF checker.
 module Tests.Oracle where
-import Prelude hiding (fail)
+import MLF.Primitive hiding (fail)
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as M
@@ -13,7 +14,7 @@ data WState = WState Int (IntMap Mono)
 data W a = W (WState -> Either String ((,) a WState))
 runW (W f) state = f state
 returnW x = W (\s -> Right ((,) x s))
-bindW : forall a b. W a -> (a -> W b) -> W b
+bindW :: forall a b. W a -> (a -> W b) -> W b
 bindW (W f) next = W (\s -> S.eitherBind (f s) (\((,) x changed) -> runW (next x) changed))
 instance Functor W where { fmap f action = bindW action (\x -> returnW (f x)) }
 instance Applicative W where {
@@ -22,32 +23,32 @@ instance Applicative W where {
 }
 instance Monad W where { (>>=) = bindW }
 -- Keep this oracle's explicit traversal and W kernels independent of compiler code.
-mapW : forall a b. (a -> W b) -> [] a -> W ([] b)
+mapW :: forall a b. (a -> W b) -> [] a -> W ([] b)
 mapW f xs = case xs of
  [] -> returnW []
  (:) x rest -> bindW (f x) (\y -> bindW (mapW f rest) (\ys -> returnW ((:) y ys)))
-get : W WState
+get :: W WState
 get = W (\s -> Right ((,) s s))
 put s = W (\old -> Right ((,) () s))
 fail message = W (\s -> Left message)
-apply : IntMap Mono -> Mono -> Mono
+apply :: IntMap Mono -> Mono -> Mono
 apply subst ty = case ty of
   Meta n -> case IM.lookup n subst of { Nothing -> ty; Just replacement -> apply subst replacement }
   Fun a b -> Fun (apply subst a) (apply subst b)
   _ -> ty
-free : Mono -> IntSet
+free :: Mono -> IntSet
 free (Meta n) = IS.singleton n
 free (Fun a b) = IS.union (free a) (free b)
 free _ = IS.empty
-equal : Mono -> Mono -> Bool
+equal :: Mono -> Mono -> Bool
 equal (Meta a) (Meta b) = a == b
 equal (Fun a b) (Fun c d) = equal a c && equal b d
-equal IntegerType IntegerType = true
-equal BooleanType BooleanType = true
-equal _ _ = false
-fresh : W Mono
+equal IntegerType IntegerType = True
+equal BooleanType BooleanType = True
+equal _ _ = False
+fresh :: W Mono
 fresh = do { WState n subst <- get; put (WState (n + 1) subst); return (Meta n) }
-unify : Mono -> Mono -> W ()
+unify :: Mono -> Mono -> W ()
 unify t u = do
   WState n subst <- get
   let a = apply subst t
@@ -57,7 +58,7 @@ unify t u = do
     (,) value (Meta i) -> if S.not (IS.member i (free value)) then put (WState n (IM.insert i value subst)) else fail "HM mismatch"
     (,) (Fun a b) (Fun c d) -> do { unify a c; unify b d }
     _ -> fail "HM mismatch"
-infer : Map String Scheme -> SExpr -> W Mono
+infer :: Map String Scheme -> SExpr -> W Mono
 infer env expression = case expression of
   SVar x -> case M.lookup compareString x env of
     Nothing -> fail "unbound"
@@ -89,8 +90,8 @@ infer env expression = case expression of
   _ -> fail "oracle accepts only unannotated terms"
 hmTypable expression = S.isRight (runW (infer M.empty expression) (WState 0 IM.empty))
 closedTerms limit = S.concatMap (\n -> terms n []) (S.range 1 limit)
-terms : Int -> [] String -> [] SExpr
-terms n env = if n == 1 then (:) (SIntLit 0) ((:) (SBoolLit true) (S.map SVar env)) else
+terms :: Int -> [] String -> [] SExpr
+terms n env = if n == 1 then (:) (SIntLit 0) ((:) (SBoolLit True) (S.map SVar env)) else
   let x = "x" ++ showInt (S.length env) in S.concat ((:) (S.map (SLam x Nothing) (terms (n - 1) ((:) x env)))
     ((:) (S.concatMap (\k -> S.concatMap (\a -> S.map (SApp a) (terms (n - 1 - k) env)) (terms k env)) (S.range 1 (n - 2)))
     ((:) (S.concatMap (\k -> S.concatMap (\a -> S.map (SLet x a) (terms (n - 1 - k) ((:) x env))) (terms k env)) (S.range 1 (n - 2))) [])))
@@ -100,7 +101,7 @@ generatedTerms count = S.map (\seed -> S.fst (gen (7 + remInt seed 19) [] seed))
 -- Keep the full seeded stream for archive reproduction; unit execution uses
 -- the first occurrence of each AST rather than repeating identical programs.
 termField text = showInt (stringLength text) ++ ":" ++ text
-termKey : SExpr -> String
+termKey :: SExpr -> String
 termKey expression = case expression of
  SVar name -> "v" ++ termField name
  SLam name Nothing body -> "l" ++ termField name ++ termField (termKey body)
@@ -109,7 +110,7 @@ termKey expression = case expression of
  SIntLit n -> "i" ++ termField (showInt n)
  SBoolLit b -> if b then "t" else "f"
  _ -> panic "annotated expression outside the independent HM generator"
-distinctTermCases : [] SExpr -> [] ((,) Int SExpr)
+distinctTermCases :: [] SExpr -> [] ((,) Int SExpr)
 distinctTermCases expressions =
  let add ((,,) position seen kept) expression =
        let key = termKey expression in
@@ -117,9 +118,9 @@ distinctTermCases expressions =
        seq next (if M.member compareString key seen then (,,) next seen kept
        else (,,) next (M.insert compareString key () seen) ((:) ((,) position expression) kept)) in
  case S.foldlStrict add ((,,) 1 M.empty []) expressions of { (,,) _ _ kept -> S.reverse kept }
-gen : Int -> [] String -> Int -> (,) SExpr Int
+gen :: Int -> [] String -> Int -> (,) SExpr Int
 gen n env seed = if n <= 1 then case pick (2 + S.length env) seed of
-  (,) i next -> (,) (if i == 0 then SIntLit 0 else if i == 1 then SBoolLit true else SVar (S.index env (i - 2))) next
+  (,) i next -> (,) (if i == 0 then SIntLit 0 else if i == 1 then SBoolLit True else SVar (S.index env (i - 2))) next
   else case (if n == 2 then (,) 0 seed else pick 3 seed) of
     (,) shape next -> let x = "x" ++ showInt (S.length env) in
       if shape == 0 then case gen (n - 1) ((:) x env) next of { (,) body final -> (,) (SLam x Nothing body) final } else

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Test.Adapter
  ( Attempt, Ownership(..), initial, plan, prepare, execute, collect, validate,
    beginCleanup, finishCleanup, seal, successful, cancel ) where
@@ -56,11 +57,11 @@ successful (Attempt stage primary owner cleanup evidence) = case evidence of
  ExecutionValidated -> case stage of
   Sealed -> case owner of
    Joined -> case primary of
-    Just result -> case cleanup of { Just O.Pass -> O.successful result; _ -> false }
-    _ -> false
-   _ -> false
-  _ -> false
- _ -> false
+    Just result -> case cleanup of { Just O.Pass -> O.successful result; _ -> False }
+    _ -> False
+   _ -> False
+  _ -> False
+ _ -> False
 -- Cancellation stops admission even during cleanup. Keep existing failures,
 -- but turn every previously successful primary into a cancellation outcome.
 cancel reason (Attempt stage primary owner cleanup evidence) =

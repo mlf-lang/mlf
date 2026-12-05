@@ -1,7 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.TestFramework where
--- Select the standard Monad used by shared Test.Assert.Test; retain guest syntax.
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.Json as J
@@ -33,7 +32,7 @@ probeCases = (:) (C.test "probe/first" "first failure" [] (A.fail "first failure
  ((:) (entry "probe/middle" "continued after failure" [])
  ((:) (C.test "probe/last" "last failure" [] (A.equal eqInt showInt "different numbers" 1 2)) []))
 
-checks : A.Test ()
+checks :: A.Test ()
 checks = do
  contractChecks
  assertionChecks
@@ -46,12 +45,12 @@ checks = do
  ok (S.eqList eqString (S.map (\entry -> S.fst (C.toLegacy entry)) Unions.cases) ((:) "size-biased set unions agree with independent sorted lists" []))
  A.liftIO (putStrLn "Test framework contracts passed")
 
-assertionChecks : A.Test ()
+assertionChecks :: A.Test ()
 assertionChecks = do
  -- The outer independent verifier inspects the original assertion results.
  success <- A.liftIO (A.run (do { n <- A.liftIO (return 41); A.equal eqInt showInt "addition" 42 (n + 1); return n }))
  case success of { Right n -> ok (n == 41); Left _ -> failed "successful assertion failed" }
- failure <- A.liftIO (A.run (do { A.assert false "short circuit"; A.liftIO (panic "failed assertion continued" :: IO ()) }))
+ failure <- A.liftIO (A.run (do { A.assert False "short circuit"; A.liftIO (panic "failed assertion continued" :: IO ()) }))
  case failure of { Left error -> ok (eqString (A.message error) "short circuit"); Right _ -> failed "failed assertion passed" }
  unequal <- A.liftIO (A.run (A.equal eqInt showInt "numbers" 7 9))
  case unequal of
@@ -60,7 +59,7 @@ assertionChecks = do
  conversion <- A.liftIO (A.run (A.right (\text -> "error: " ++ text) (Left "bad" :: Either String ())))
  case conversion of { Left error -> ok (eqString (A.message error) "error: bad"); Right _ -> failed "right accepted Left" }
 
-selectorChecks : A.Test ()
+selectorChecks :: A.Test ()
 selectorChecks = do
  selected [] sample (S.map C.id sample)
  selected ((:) "--filter" ((:) "empty" [])) sample ((:) "map/empty" ((:) "list/empty" []))
@@ -78,11 +77,11 @@ selectorChecks = do
  S.mapM_ (\identity -> rejected (R.plan [] ((:) (entry identity "bad" []) []))) ((:) "" ((:) "bad id" ((:) "bad\nidentity" [])))
  rejected (R.plan [] ((:) (entry "empty-name" "" []) []))
 
-resultChecks : A.Test ()
+resultChecks :: A.Test ()
 resultChecks = do
  results <- A.liftIO (R.execute probeCases)
  ok (S.eqList eqString (S.map R.identity results) (S.map C.id probeCases))
- ok (S.eqList H.eq (S.map R.passed results) ((:) false ((:) true ((:) false []))))
+ ok (S.eqList H.eq (S.map R.passed results) ((:) False ((:) True ((:) False []))))
  let escaped = "quote\" slash\\ newline\n NUL\0 λ😀"
  let weird = C.test "json/escaped" escaped ((:) escaped []) (A.fail escaped)
  encoded <- A.liftIO (R.execute ((:) weird []))
@@ -93,9 +92,9 @@ resultChecks = do
  ok (eqString (J.getText "expected" "" detail) "1" && eqString (J.getText "actual" "" detail) "2")
  summary <- assertRight (J.parse (R.summaryJson 5 3 results))
  ok (J.equal (J.get "executed" summary) (J.num 3) && J.equal (J.get "passed" summary) (J.num 1) &&
-  J.equal (J.get "failed" summary) (J.num 2) && J.getBool "complete" false summary && eqString (J.getText "scope" "" summary) "partial")
+  J.equal (J.get "failed" summary) (J.num 2) && J.getBool "complete" False summary && eqString (J.getText "scope" "" summary) "partial")
 
-legacyChecks : A.Test ()
+legacyChecks :: A.Test ()
 legacyChecks = do
  legacyCalls <- A.liftIO (newIntArray 1 0)
  let original = (,) "legacy label" (do
@@ -127,31 +126,31 @@ legacyChecks = do
  if after == 1 then return () else failed "legacy adaptation did not execute the action exactly once"
 
 -- These fault controls compare independent inputs and outcomes for the receipt evaluator.
-contractChecks : A.Test ()
+contractChecks :: A.Test ()
 contractChecks = do
  let accepted = Expectation.Accept Outcome.Runtime
  let negative = Expectation.Reject Outcome.TypeCheck "type-mismatch" 2
- let success = Expectation.Observation Outcome.Runtime (Expectation.Exit 0) "" true
- let rejection = Expectation.Observation Outcome.TypeCheck (Expectation.Exit 2) "type-mismatch" true
+ let success = Expectation.Observation Outcome.Runtime (Expectation.Exit 0) "" True
+ let rejection = Expectation.Observation Outcome.TypeCheck (Expectation.Exit 2) "type-mismatch" True
  ok (Outcome.successful (Expectation.match accepted success))
  ok (Outcome.successful (Expectation.match negative rejection))
  S.mapM_ (\observation -> ok (S.not (Outcome.successful (Expectation.match negative observation))))
-  ((:) (Expectation.Observation Outcome.Source (Expectation.Exit 2) "type-mismatch" true)
-  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Exit 1) "type-mismatch" true)
-  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Exit 2) "different-diagnostic" true)
-  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Exit 2) "type-mismatch" false)
-  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Signal 9) "type-mismatch" true)
-  ((:) (Expectation.Observation Outcome.TypeCheck Expectation.Deadline "type-mismatch" true)
-  ((:) (Expectation.Observation Outcome.TypeCheck Expectation.Interrupted "type-mismatch" true) [])))))))
+  ((:) (Expectation.Observation Outcome.Source (Expectation.Exit 2) "type-mismatch" True)
+  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Exit 1) "type-mismatch" True)
+  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Exit 2) "different-diagnostic" True)
+  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Exit 2) "type-mismatch" False)
+  ((:) (Expectation.Observation Outcome.TypeCheck (Expectation.Signal 9) "type-mismatch" True)
+  ((:) (Expectation.Observation Outcome.TypeCheck Expectation.Deadline "type-mismatch" True)
+  ((:) (Expectation.Observation Outcome.TypeCheck Expectation.Interrupted "type-mismatch" True) [])))))))
  S.mapM_ (\termination -> ok (S.not (Outcome.successful (Expectation.match accepted
-  (Expectation.Observation Outcome.Runtime termination "" true)))))
+  (Expectation.Observation Outcome.Runtime termination "" True)))))
   ((:) (Expectation.BadProtocol "bad event") ((:) (Expectation.Infrastructure "setup failed")
   ((:) (Expectation.Unavailable "missing tool") ((:) (Expectation.Skip "unsupported platform") []))))
  rejected (Expectation.validate (Expectation.Reject Outcome.TypeCheck "" 2))
  rejected (Expectation.validate (Expectation.Reject Outcome.TypeCheck "type-mismatch" 0))
  rejected (Expectation.validate (Expectation.ExpectSignal Outcome.Runtime "signal-control" 0))
  ok (Outcome.successful (Expectation.match (Expectation.ExpectSignal Outcome.Runtime "signal-control" 9)
-  (Expectation.Observation Outcome.Runtime (Expectation.Signal 9) "signal-control" true)))
+  (Expectation.Observation Outcome.Runtime (Expectation.Signal 9) "signal-control" True)))
  let one = D.Descriptor "contract/one" "one" 1 [] D.Required accepted
  let two = D.Descriptor "contract/two" "two" 1 [] D.Required negative
  let universe = (:) one ((:) two [])
@@ -168,48 +167,48 @@ contractChecks = do
  let first = (:) (Evidence.Started "contract/one") ((:) (Evidence.Finished "contract/one" success) [])
  let second = (:) (Evidence.Started "contract/two") ((:) (Evidence.Finished "contract/two" rejection) [])
  let events = S.append first second
- let receipt = Evidence.Receipt 2 binding events [] Evidence.CleanupSucceeded true
+ let receipt = Evidence.Receipt 2 binding events [] Evidence.CleanupSucceeded True
  full <- assertRight (Evidence.assess contract receipt)
  ok (Evidence.complete full && Evidence.passed full && Evidence.full full && Evidence.qualificationEligible full)
  partial <- assertRight (Evidence.assess (Evidence.PlanContract binding universe ((:) "contract/one" []) Evidence.FullQualification)
-  (Evidence.Receipt 2 binding first [] Evidence.CleanupSucceeded true))
+  (Evidence.Receipt 2 binding first [] Evidence.CleanupSucceeded True))
  ok (Evidence.complete partial && Evidence.passed partial && S.not (Evidence.full partial) && S.not (Evidence.qualificationEligible partial))
- pending <- assertRight (Evidence.assess contract (Evidence.Receipt 2 binding first [] Evidence.CleanupPending false))
+ pending <- assertRight (Evidence.assess contract (Evidence.Receipt 2 binding first [] Evidence.CleanupPending False))
  ok (S.not (Evidence.complete pending) && S.not (Evidence.passed pending) && S.not (Evidence.qualificationEligible pending))
- cleanupFailed <- assertRight (Evidence.assess contract (Evidence.Receipt 2 binding events [] (Evidence.CleanupFailed "release failed") true))
+ cleanupFailed <- assertRight (Evidence.assess contract (Evidence.Receipt 2 binding events [] (Evidence.CleanupFailed "release failed") True))
  ok (Evidence.complete cleanupFailed && S.not (Evidence.passed cleanupFailed) && S.not (Evidence.qualificationEligible cleanupFailed))
  let failed = (:) (Evidence.Started "contract/one") ((:) (Evidence.Finished "contract/one"
-  (Expectation.Observation Outcome.Runtime (Expectation.Exit 1) "assertion" true)) second)
- failure <- assertRight (Evidence.assess contract (Evidence.Receipt 2 binding failed [] Evidence.CleanupSucceeded true))
+  (Expectation.Observation Outcome.Runtime (Expectation.Exit 1) "assertion" True)) second)
+ failure <- assertRight (Evidence.assess contract (Evidence.Receipt 2 binding failed [] Evidence.CleanupSucceeded True))
  ok (Evidence.complete failure && Evidence.full failure && S.not (Evidence.passed failure))
  S.mapM_ (\bad -> rejected (Evidence.assess contract bad))
-  ((:) (Evidence.Receipt 1 binding events [] Evidence.CleanupSucceeded true)
-  ((:) (Evidence.Receipt 2 binding first [] Evidence.CleanupSucceeded true)
-  ((:) (Evidence.Receipt 2 binding events [] Evidence.CleanupPending true)
-  ((:) (Evidence.Receipt 2 binding (S.append events second) [] Evidence.CleanupSucceeded true)
-  ((:) (Evidence.Receipt 2 binding ((:) (Evidence.Finished "contract/one" success) events) [] Evidence.CleanupSucceeded true)
-  ((:) (Evidence.Receipt 2 binding ((:) (Evidence.Started "contract/unknown") events) [] Evidence.CleanupSucceeded true)
-  ((:) (Evidence.Receipt 2 binding events ((:) (Evidence.RawEvidence "raw.json" "old" "changed") []) Evidence.CleanupSucceeded true)
-  ((:) (Evidence.Receipt 2 (Evidence.Binding "run" "stale-attempt" (Evidence.identities binding)) events [] Evidence.CleanupSucceeded true)
-  ((:) (Evidence.Receipt 2 (Evidence.Binding "run" "attempt" (S.map (\((,) key value) -> (,) key (if eqString key "source" then "stale-source" else value)) (Evidence.identities binding))) events [] Evidence.CleanupSucceeded true) [])))))))))
+  ((:) (Evidence.Receipt 1 binding events [] Evidence.CleanupSucceeded True)
+  ((:) (Evidence.Receipt 2 binding first [] Evidence.CleanupSucceeded True)
+  ((:) (Evidence.Receipt 2 binding events [] Evidence.CleanupPending True)
+  ((:) (Evidence.Receipt 2 binding (S.append events second) [] Evidence.CleanupSucceeded True)
+  ((:) (Evidence.Receipt 2 binding ((:) (Evidence.Finished "contract/one" success) events) [] Evidence.CleanupSucceeded True)
+  ((:) (Evidence.Receipt 2 binding ((:) (Evidence.Started "contract/unknown") events) [] Evidence.CleanupSucceeded True)
+  ((:) (Evidence.Receipt 2 binding events ((:) (Evidence.RawEvidence "raw.json" "old" "changed") []) Evidence.CleanupSucceeded True)
+  ((:) (Evidence.Receipt 2 (Evidence.Binding "run" "stale-attempt" (Evidence.identities binding)) events [] Evidence.CleanupSucceeded True)
+  ((:) (Evidence.Receipt 2 (Evidence.Binding "run" "attempt" (S.map (\((,) key value) -> (,) key (if eqString key "source" then "stale-source" else value)) (Evidence.identities binding))) events [] Evidence.CleanupSucceeded True) [])))))))))
  let optional = D.Descriptor "contract/optional" "optional" 1 [] D.Optional accepted
  let optionalIds = (:) (D.id optional) []
  let skipped = (:) (Evidence.Started (D.id optional)) ((:) (Evidence.Finished (D.id optional)
-  (Expectation.Observation Outcome.Runtime (Expectation.Skip "platform unavailable") "" true)) [])
+  (Expectation.Observation Outcome.Runtime (Expectation.Skip "platform unavailable") "" True)) [])
  optionalResult <- assertRight (Evidence.assess (Evidence.PlanContract binding ((:) optional []) optionalIds Evidence.SelectedCoverage)
-  (Evidence.Receipt 2 binding skipped [] Evidence.CleanupSucceeded true))
+  (Evidence.Receipt 2 binding skipped [] Evidence.CleanupSucceeded True))
  ok (Evidence.complete optionalResult && Evidence.passed optionalResult && S.not (Evidence.qualificationEligible optionalResult))
  requiredResult <- assertRight (Evidence.assess (Evidence.PlanContract binding ((:) (D.Descriptor (D.id optional) "required" 1 [] D.Required accepted) []) optionalIds Evidence.SelectedCoverage)
-  (Evidence.Receipt 2 binding skipped [] Evidence.CleanupSucceeded true))
+  (Evidence.Receipt 2 binding skipped [] Evidence.CleanupSucceeded True))
  ok (Evidence.complete requiredResult && S.not (Evidence.passed requiredResult))
  v1 <- assertRight (J.parse (R.summaryJson 2 2 []))
- ok (S.not (J.getBool "complete" true v1))
+ ok (S.not (J.getBool "complete" True v1))
  let replacement = R.Result (entry "contract/substituted" "substituted valid ID" []) (Right ())
  substituted <- assertRight (J.parse (R.summaryJsonFor 1 ((:) (entry "contract/expected" "expected" []) []) ((:) replacement [])))
- ok (S.not (J.getBool "complete" true substituted))
+ ok (S.not (J.getBool "complete" True substituted))
  selectedOnly <- assertRight (Evidence.assess (Evidence.PlanContract binding universe ids Evidence.SelectedCoverage) receipt)
  ok (Evidence.complete selectedOnly && Evidence.passed selectedOnly && S.not (Evidence.full selectedOnly) && S.not (Evidence.qualificationEligible selectedOnly))
  let ineligible = D.Descriptor "contract/one" "physical partition" 1 ((:) "logical-scope:partial" ((:) "qualification:ineligible" [])) D.Required accepted
  shard <- assertRight (Evidence.assess (Evidence.PlanContract binding ((:) ineligible []) ((:) "contract/one" []) Evidence.FullQualification)
-  (Evidence.Receipt 2 binding first [] Evidence.CleanupSucceeded true))
+  (Evidence.Receipt 2 binding first [] Evidence.CleanupSucceeded True))
  ok (Evidence.complete shard && Evidence.passed shard && S.not (Evidence.full shard) && S.not (Evidence.qualificationEligible shard))

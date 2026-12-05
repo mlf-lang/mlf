@@ -1,6 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module CoreMain where
 import Bootstrap.Types
 import qualified Tests.Core as T
 import qualified Tests.CoreRunner as R
-main : IO ()
-main = R.main "core" true 747 ((:) ((,) "core/substring-adapter" []) T.families)
+main :: IO ()
+main = R.main "core" True 747 ((:) ((,) "core/substring-adapter" []) T.families)

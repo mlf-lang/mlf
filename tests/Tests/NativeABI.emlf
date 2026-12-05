@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.NativeABI where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -13,24 +14,24 @@ import qualified Package.Benchmark as B
 import qualified Tests.Bytes as Bytes
 -- Preserve the captured bytes. Only source compilation and interpretation
 -- may add dependency decisions to a program's stderr.
-sourceDiagnostics : String -> String -> IO String
+sourceDiagnostics :: String -> String -> IO String
 sourceDiagnostics directory input = do
  let output = directory ++ "/source.diagnostics"
  code <- O.exec "" (O.words "bash tools/testing/compiler-diagnostics.sh") input output (directory ++ "/filter.err") 60
  H.assert (code == 0) "could not read compiler diagnostics"
  readFile output
-capture : String -> [] String -> String -> IO ((,,) Int String String)
+capture :: String -> [] String -> String -> IO ((,,) Int String String)
 capture directory argv input = do
  code <- O.exec "" argv input (directory ++ "/out") (directory ++ "/err") 1800
  out <- readFile (directory ++ "/out")
  err <- readFile (directory ++ "/err")
  return ((,,) code out err)
-flags : String -> IO ([] String)
+flags :: String -> IO ([] String)
 flags directory = do
  (,,) code output errors <- capture directory (O.words "pkg-config --cflags --libs gmp") ""
  H.assert (code == 0 && eqString errors "") "GMP flags unavailable"
  return (O.words output)
-compile : String -> String -> [] String -> IO String
+compile :: String -> String -> [] String -> IO String
 compile directory source macros = do
  gmpOnly <- flags directory
  gc <- collectorFlags directory
@@ -38,17 +39,17 @@ compile directory source macros = do
  let binary = directory ++ "/probe"
  O.run "" (S.append (O.words "clang -O2 -std=c11 -Wall -Wextra -Werror -Iruntime") (S.append ((:) source ((:) "runtime/mlf_runtime.c" [])) (S.append macros (S.append gmp ((:) "-lm" ((:) "-o" ((:) binary [])))))))
  return binary
-check : String -> String -> String -> Int -> String -> String -> IO ()
+check :: String -> String -> String -> Int -> String -> String -> IO ()
 check directory binary mode status output errors = do
  (,,) code out err <- capture directory ((:) binary ((:) mode [])) ""
  H.assert (code == status && eqString out output && eqString err errors) ("native ABI " ++ mode ++ " mismatch: " ++ showInt code ++ out ++ err)
-st : IO ()
+st :: IO ()
 st = H.withScratch (\directory -> do
  binary <- compile directory "tests/native/runtime_st.c" []
  check directory binary "success" 0 "runtime ST: laziness, snapshots, repetition, nesting, WHNF, and GC passed\n" ""
  S.mapM_ (\((,) mode reason) -> check directory binary mode (if eqString mode "demand-poison" then 91 else 1) "" ((if eqString mode "demand-poison" then "" else "Runtime: ") ++ reason ++ "\n")) stErrors
  H.assert (S.length stErrors + 1 == 35) "ST ABI mode coverage changed")
-stErrors : [] ((,) String String)
+stErrors :: [] ((,) String String)
 stErrors = (:) ((,) "negative-size" "invalid array length") ((:) ((,) "huge-size" "invalid array length") ((:) ((,) "zero-read" "array index out of bounds") ((:) ((,) "negative-read" "array index out of bounds") ((:) ((,) "past-read" "array index out of bounds") ((:) ((,) "huge-read" "array index out of bounds") ((:) ((,) "negative-write" "array index out of bounds") ((:) ((,) "past-write" "array index out of bounds") ((:) ((,) "huge-write" "array index out of bounds") ((:) ((,) "ignored-invalid-read" "array index out of bounds") ((:) ((,) "io-as-st" "invalid value for runtime operation") ((:) ((,) "nested-io-as-st" "invalid value for runtime operation") ((:) ((,) "st-as-io" "invalid value for runtime operation") ((:) ((,) "int-array-as-st" "invalid value for runtime operation") ((:) ((,) "st-array-as-io" "invalid value for runtime operation") ((:) ((,) "null-return" "invalid environment write") ((:) ((,) "wrong-arity" "unary primitive arity mismatch") ((:) ((,) "demand-poison" "runtime ST: forced a lazy element") ((:) ((,) "cycle" "cyclic evaluation of a recursive binding") ((:) ((,) "direct-wrong-length" "invalid value for runtime operation") ((:) ((,) "direct-null-initial" "missing runtime value") ((:) ((,) "direct-null-stored" "missing runtime value") ((:) ((,) "direct-negative-size" "invalid array length") ((:) ((,) "direct-huge-size" "invalid array length") ((:) ((,) "direct-zero-read" "array index out of bounds") ((:) ((,) "direct-negative-read" "array index out of bounds") ((:) ((,) "direct-past-read" "array index out of bounds") ((:) ((,) "direct-huge-read" "array index out of bounds") ((:) ((,) "direct-negative-write" "array index out of bounds") ((:) ((,) "direct-past-write" "array index out of bounds") ((:) ((,) "direct-huge-write" "array index out of bounds") ((:) ((,) "direct-io-as-st" "invalid value for runtime operation") ((:) ((,) "direct-nested-io-as-st" "invalid value for runtime operation") ((:) ((,) "direct-int-array-as-st" "invalid value for runtime operation") ([]))))))))))))))))))))))))))))))))))
 -- Drop inherited collector options without discarding the dynamic library
 -- search path needed by a custom GMP or BDWGC installation.
@@ -63,7 +64,7 @@ gcDefaults directory binary mode overrides minimum maximum divisor = do
  let observed = V.integer (-1) (J.get "divisor" value)
  H.assert (code == 0 && eqString err "" && heap >= minimum && (maximum == 0 || heap <= maximum) && observed == divisor) ("GC defaults " ++ mode ++ " " ++ S.unwords overrides ++ ": " ++ out ++ err)
 
-allocation : IO ()
+allocation :: IO ()
 allocation = H.withScratch (\directory -> do
  binary <- compile directory "tests/native/runtime_allocation.c" []
  let initial = "GC_INITIAL_HEAP_SIZE=8388608"
@@ -81,29 +82,29 @@ allocation = H.withScratch (\directory -> do
   value <- H.right (J.parse out)
   H.assert (code == 0 && eqString err "" && V.integer 0 (J.get "constructor_arities" value) == 7 && V.integer 0 (J.get "field_evaluations" value) == 8 && V.integer 0 (J.get "zero_environments" value) == 4100 && V.integer (-1) (J.get "retained_bytes" value) >= 0 && V.integer 4194304 (J.get "retained_bytes" value) < 4194304) "constructor allocation accounting mismatch") (O.words "success no-interior incremental")
  S.mapM_ (\mode -> check directory binary mode 1 "" ("Runtime: " ++ (if eqString mode "unset-slot" then "invalid environment read" else "invalid constructor descriptor") ++ "\n")) (O.words "negative-tag short overflow unset-slot"))
-collectorFlags : String -> IO ([] String)
+collectorFlags :: String -> IO ([] String)
 collectorFlags directory = do
  prefix <- getEnv "MLF_GC_PREFIX"
  if eqString prefix "" then do
-  (,,) code out err <- capture directory (O.words "pkg-config --cflags --libs bdw-gc") ""
-  H.assert (code == 0) "BDWGC flags unavailable"
-  return (O.words out)
- else do
-  (,,) code system err <- capture directory (O.words "uname -s") ""
-  H.assert (code == 0) "platform query failed"
-  return ((:) ("-I" ++ prefix ++ "/include") ((:) (prefix ++ "/lib/libgc.a") (if eqString (O.trim system) "Linux" then (:) "-ldl" [] else [])))
+   (,,) code out err <- capture directory (O.words "pkg-config --cflags --libs bdw-gc") ""
+   H.assert (code == 0) "BDWGC flags unavailable"
+   return (O.words out)
+  else do
+   (,,) code system err <- capture directory (O.words "uname -s") ""
+   H.assert (code == 0) "platform query failed"
+   return ((:) ("-I" ++ prefix ++ "/include") ((:) (prefix ++ "/lib/libgc.a") (if eqString (O.trim system) "Linux" then (:) "-ldl" [] else [])))
 stringErrors = S.append
  (S.map (\mode -> (,) mode "string index out of bounds") (O.words "string-ascii-negative-index string-ascii-past-index string-ascii-huge-index string-empty-index string-mixed-negative-index string-mixed-past-index string-mixed-huge-index string-sparse-negative-index string-sparse-past-index string-sparse-huge-index"))
  (S.append (S.map (\mode -> (,) mode "string slice out of bounds") (O.words "string-ascii-negative-offset string-ascii-past-offset string-ascii-negative-count string-ascii-past-count string-ascii-huge-count string-empty-past-count string-mixed-negative-offset string-mixed-past-offset string-mixed-negative-count string-mixed-past-count string-mixed-huge-count string-sparse-past-offset string-sparse-past-count"))
  (S.map (\mode -> (,) mode "invalid Unicode scalar") (O.words "string-invalid-prefix string-invalid-surrogate-index string-invalid-surrogate-slice string-invalid-overlong string-invalid-truncated string-invalid-stray string-invalid-range string-invalid-after-nul")))
-values : IO ()
+values :: IO ()
 values = H.withScratch (\directory -> do
  let profiles = (:) [] ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) []))
  S.mapM_ (\macros -> do
   binary <- compile directory "tests/native/runtime_values.c" macros
   S.mapM_ (\mode -> check directory binary mode 0 "runtime values: sharing, lazy fields, recursive data, and spill boundaries passed\n" "") (O.words "success no-interior")
   S.mapM_ (\((,) mode reason) -> check directory binary mode 1 "" ("Runtime: " ++ reason ++ "\n")) (S.append stringErrors ((:) ((,) "capture-null-code" "missing native code") ((:) ((,) "capture-overflow" "environment too large") ((:) ((,) "negative-tag" "invalid constructor descriptor") ((:) ((,) "null-fields" "invalid constructor descriptor") ((:) ((,) "overapplication" "constructor overapplication") ((:) ((,) "field-bounds" "invalid environment read") (S.map (\mode -> (,) mode "cyclic evaluation of a recursive binding") (O.words "cycle-hole cycle-pair cycle-thunk")))))))))) profiles)
-compileLLVM : String -> String -> String -> [] String -> [] String -> IO String
+compileLLVM :: String -> String -> String -> [] String -> [] String -> IO String
 compileLLVM directory source runtime macros objects =
  llvmFrom "--emit-llvm" directory source runtime macros objects
 llvmFrom action directory source runtime macros objects = do
@@ -120,7 +121,7 @@ llvmFrom action directory source runtime macros objects = do
  let binary = directory ++ "/program"
  O.run "" (S.append ((:) "clang" ((:) "-O2" ((:) "-Wno-override-module" ((:) (directory ++ "/program.ll") ((:) object objects))))) (S.append gmp (S.append (O.words "-Iruntime -lm -o") ((:) binary []))))
  return binary
-rawConsole : IO ()
+rawConsole :: IO ()
 rawConsole = H.withScratch (\directory -> do
  let source = "do { a <- getByteLine; n <- lengthByteArray a; putBytes a 0 n; b <- getByteLine; m <- lengthByteArray b; putBytes b 0 m; end <- getByteLine; size <- lengthByteArray end; printInt size }"
  writeFile (directory ++ "/console.emlf") source
@@ -135,7 +136,7 @@ rawConsole = H.withScratch (\directory -> do
   err <- if eqString (S.head argv) compiler then sourceDiagnostics directory stderrPath else readFile stderrPath
   H.assert (code == 0 && S.eqList eqInt (Bytes.unpack out) (S.append (Bytes.unpack inputBytes) (B.textBytes "0\n")) && eqString err "") "raw console bytes or EOF changed") ((:) ((:) compiler ((:) "--run" ((:) (directory ++ "/console.emlf") []))) ((:) ((:) binary []) [])))
 
-allTables : IO ()
+allTables :: IO ()
 allTables = H.withScratch (\directory -> do
  binary <- compileLLVM directory "benchmarks/k-nucleotide/mlf/main.emlf" "runtime/mlf_runtime.c" (O.words "-DMLF_TABLE_AUDIT -Dmlf_run=mlf_original_run") ((:) "tests/native/benchmark_tables.c" [])
  S.mapM_ (\size -> do
@@ -161,7 +162,7 @@ treeNodeTag (XWithData declarations _) = do
   _ -> Left "expected a two-field Tree.Node"
 treeNodeTag _ = Left "missing checked Tree declaration"
 
-allTreeNodes : IO ()
+allTreeNodes :: IO ()
 allTreeNodes = H.withScratch (\directory -> do
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
  let target = directory ++ "/benchmark.xmlf"
@@ -177,7 +178,7 @@ allTreeNodes = H.withScratch (\directory -> do
   (,,) code out err <- capture directory ((:) binary []) (directory ++ "/input")
   let counts = S.map (\line -> readInt (S.last (O.words line))) (O.lines (B.binaryTrees size))
   H.assert (code == 0 && eqString (O.trim err) ("allocated_tree_nodes=" ++ showInt (S.sum counts)) && B.validateOutput "binary-trees" size (B.textBytes out)) "tree nodes were omitted or shortcut") ((:) 6 ((:) 7 ((:) 10 ((:) 16 [])))))
-generatedForce : IO ()
+generatedForce :: IO ()
 generatedForce = H.withScratch (\directory -> do
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
  gc <- collectorFlags directory
@@ -208,7 +209,7 @@ generatedForce = H.withScratch (\directory -> do
  if eqString old "" then unsetEnv "GC_INITIAL_HEAP_SIZE" else setEnv "GC_INITIAL_HEAP_SIZE" old
  )
 
-suite : [] ((,) String (IO ()))
+suite :: [] ((,) String (IO ()))
 suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
  ((:) ((,) "test_runtime_constructor_allocation_and_cleanup" allocation)
  ((:) ((,) "test_runtime_constructor_fields_and_update_spines" values)

@@ -1,11 +1,13 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.X.Syntax as X
 
-assert : Bool -> String -> IO ()
+assert :: Bool -> String -> IO ()
 assert good message = if good then ioReturn () else do
   putErr ("optimizer queries: " ++ message ++ "\n")
   exitWith 1
@@ -15,7 +17,7 @@ pair a b = XEApp (XEApp (XEConstructor "Pair") a) b
 
 function nodes = L.foldr (\n b -> XEAbs (name n) b) (XEVar (name 1)) (L.range 1 (nodes - 1))
 
-lets : XErased -> Int
+lets :: XErased -> Int
 lets expression = case expression of
   XEAbs n b -> lets b
   XEApp f a -> lets f + lets a

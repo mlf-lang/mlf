@@ -1,3 +1,5 @@
+-- mlf:syntax mlf-haskell-v1
 module CorpusMain where
+import MLF.Primitive
 import qualified Tests.Corpus as C
 main = do { directory <- getArg 0; C.main directory }

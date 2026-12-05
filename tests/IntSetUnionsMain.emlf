@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module IntSetUnionsMain where
 import qualified Test.Runner as Runner
 import qualified Tests.IntSetUnions as Unions

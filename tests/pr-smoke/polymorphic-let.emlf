@@ -1,1 +1,4 @@
-let id = \x -> x in if id true then id 42 else 0
+-- mlf:syntax mlf-haskell-v1
+import MLF.Primitive
+
+let id = \x -> x in if id True then id 42 else 0

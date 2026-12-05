@@ -1,8 +1,13 @@
+-- mlf:syntax mlf-haskell-v1
 -- Type-only counterexample. NEVER run this fixture or provide this signature.
 -- IO returns an already polymorphic CELL, admitting unrelated instantiations.
-data ModelCompletion a = ModelCompletion (a -> IO ()) (IO a);
-let newCompletion : IO (forall a. ModelCompletion a) = panic "invalid contract" in
-let resolve : forall a. ModelCompletion a -> a -> IO () = \(ModelCompletion write read) -> write in
-let observe : forall a. ModelCompletion a -> IO a = \(ModelCompletion write read) -> read in
-ioBind newCompletion (\(cell : forall a. ModelCompletion a) ->
-  ioBind (resolve cell 42) (\_ -> ioBind (observe cell) putStrLn))
+data ModelCompletion a = ModelCompletion (a -> IO ()) (IO a)
+
+let newCompletion :: IO (forall a. ModelCompletion a)
+    newCompletion = panic "invalid contract"
+    resolve :: forall a. ModelCompletion a -> a -> IO ()
+    resolve (ModelCompletion write read) = write
+    observe :: forall a. ModelCompletion a -> IO a
+    observe (ModelCompletion write read) = read
+  in ioBind newCompletion (\(cell :: forall a. ModelCompletion a) ->
+       ioBind (resolve cell 42) (\_ -> ioBind (observe cell) putStrLn))

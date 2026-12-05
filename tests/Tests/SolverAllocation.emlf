@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.SolverAllocation where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -8,7 +9,7 @@ import qualified Tests.Graph as Reference
 import qualified Tests.GraphSolver as R
 import qualified Tests.Helpers as H
 
-suite : [] ((,) String (IO ()))
+suite :: [] ((,) String (IO ()))
 suite = (:) ((,) "strict graph builder agrees with independent insertion" builders)
  ((:) ((,) "node forcing preserves arbitrary identities and lazy constructor fields" nodeDemand)
  ((:) ((,) "graph expansion preserves independent allocation and frontier identities" expansions) []))
@@ -18,14 +19,14 @@ checkBuilder count offset = do
  let expected = S.foldlStrict (\table ((,) key value) -> IM.insert key value table) IM.empty entries
  let actual = G.nodesFromDistinctAscList entries
  H.assert (IM.valid actual && IM.eqIntMap G.equalNode actual expected) "strict sorted graph construction changed nodes or map balance"
-builders : IO ()
+builders :: IO ()
 builders = do
  checkBuilder 0 0
  S.mapM_ (\count -> S.mapM_ (checkBuilder count) ((:) (-1152921504606846976) ((:) 0 ((:) 1152921504606846976 [])))) ((:) 1 ((:) 2 ((:) 3 ((:) 17 []))))
  checkBuilder 257 0
  checkBuilder 4096 0
 
-nodeDemand : IO ()
+nodeDemand :: IO ()
 nodeDemand = do
  let lazyNode = G.strictNode (Node (GCon "Lazy" (panic "forced constructor child list")) (Just (panic "forced optional binder contents")) Flexible)
  let lazyTable = G.nodesFromDistinctAscList ((:) ((,) 42 lazyNode) [])
@@ -39,7 +40,7 @@ nodeDemand = do
   ((:) (Node (GTyApp 0 4611686018427387921) (Just 7) Flexible)
   ((:) (Node (GGen 1152921504606846976) Nothing Flexible) [])))
 
-expansions : IO ()
+expansions :: IO ()
 expansions = S.mapM_ (\next -> S.mapM_ (\source -> do
  let original = Graph (G.nodes R.scopedGraph) (G.links R.scopedGraph) next
  (,) expected expectedGraph <- H.right (Reference.runBuild original (R.referenceExpand source 0))

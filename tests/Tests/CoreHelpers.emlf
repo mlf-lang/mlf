@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.CoreHelpers where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import qualified Test.Assert as A
 import Bootstrap.Types
 import Bootstrap.Compiler
@@ -17,58 +17,58 @@ import qualified Bootstrap.X.Parser as XP
 
 -- Solver controls inspect the low-level frontend's constraints directly. The
 -- public compiler returns the checked crate root rather than an internal graph.
-sourceConstraints : String -> String -> Either String Constraints
+sourceConstraints :: String -> String -> Either String Constraints
 sourceConstraints file source = do
  parsed <- parseProgram file source
  (,) _ ((,) lowered _) <- S.mapLeft prettyError (Frontend.lowerStandalone ImplicitPrelude parsed)
  Constraint.generateProgram lowered
 
-v : Int -> XType
+v :: Int -> XType
 v = (S.compose XVar XTyVar)
 
-allT : Int -> XType -> XType -> XType
+allT :: Int -> XType -> XType -> XType
 allT = (S.compose XForall XTyVar)
 
-int : XType
+int :: XType
 int = (XCon "Int" [])
 
-bool : XType
+bool :: XType
 bool = (XCon "Bool" [])
 
-identity : XType
+identity :: XType
 identity = (allT 0 XBot (XArrow (v 0) (v 0)))
 
-chooseId : XType
+chooseId :: XType
 chooseId = (allT 1 identity (XArrow (v 1) (v 1)))
 
-choosePrefix : String
+choosePrefix :: String
 choosePrefix = "let choose = ((\\x y -> x) : forall a. a -> a -> a) in let id = \\x -> x in "
 
-sameType : XType -> XType -> IO ()
+sameType :: XType -> XType -> IO ()
 sameType actual expected = A.orExit (assertSameType actual expected)
 
-compileOK : String -> IO Compilation
+compileOK :: String -> IO Compilation
 compileOK source = A.orExit (assertCompiled source)
 
-assertSameType : XType -> XType -> A.Test ()
+assertSameType :: XType -> XType -> A.Test ()
 assertSameType actual expected = (A.assert (T.alphaEq actual expected) (H.append "expected " (H.append (prettyType expected) (H.append ", got " (prettyType actual)))))
 
-assertCompiled : String -> A.Test Compilation
+assertCompiled :: String -> A.Test Compilation
 assertCompiled source = do { result <- (A.andThen (A.liftIO (compile "<test>" source)) (A.right H.show)); do { parsed <- (A.right H.show (XP.parseTerm "<generated xMLF>" (prettyTerm (compiledTerm result)))); do { (A.assert (H.eq (X.erase parsed) (X.erase (compiledTerm result))) "printed output changed erasure"); do { ty <- (A.right H.show (C.checkClosed parsed)); do { (assertSameType ty (inferredType result)); (return result) } } } } }
 
-hasType : String -> String -> XType -> (,) String (A.Test ())
+hasType :: String -> String -> XType -> (,) String (A.Test ())
 hasType label source ty = ((,) label (bind (assertCompiled source) (\r -> (assertSameType (inferredType r) ty))))
 
-accepts : String -> String -> (,) String (A.Test ())
+accepts :: String -> String -> (,) String (A.Test ())
 accepts label source = ((,) label (bind (assertCompiled source) (\ignored -> (return ()))))
 
-rejects : String -> String -> (,) String (A.Test ())
+rejects :: String -> String -> (,) String (A.Test ())
 rejects label source = ((,) label (do { compilationResult <- A.liftIO (compile "<test>" source); case compilationResult of { (Left (CompileError Inference _)) -> (return ()); (Left err) -> (A.fail (H.append "error at the wrong phase: " (H.show err))); (Right r) -> (A.fail (H.append "unexpected type: " (prettyType (inferredType r)))) } }))
 
-requireRejection : forall e a. Either e a -> A.Test ()
+requireRejection :: forall e a. Either e a -> A.Test ()
 requireRejection value = case value of
  Left _ -> A.succeed ()
  Right _ -> A.fail "unexpected success"
 
-stripComputations : XTerm -> XTerm
+stripComputations :: XTerm -> XTerm
 stripComputations t = (case t of { (XTypeApp a _) -> (stripComputations a); (XAbs n ty b) -> (XAbs n ty (stripComputations b)); (XApp a b) -> (XApp (stripComputations a) (stripComputations b)); (XTypeAbs a ty b) -> (XTypeAbs a ty (stripComputations b)); (XLet n a b) -> (XLet n (stripComputations a) (stripComputations b)); (XLetRec ds b) -> (XLetRec (S.concatMap (\((,,) n ty a) -> ((:) ((,,) n ty (stripComputations a)) [])) ds) (stripComputations b)); (XWithData ds b) -> (XWithData ds (stripComputations b)); (XCase a ty bs) -> (XCase (stripComputations a) ty (S.concatMap (\comprehension2 -> case comprehension2 of { (XAlternative p b) -> ((:) (XAlternative p (stripComputations b)) []); _ -> [] }) bs)); _ -> t })

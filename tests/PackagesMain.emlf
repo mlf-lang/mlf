@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module PackagesMain where
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
@@ -27,7 +28,7 @@ registry resolver build root = S.append (R.cases resolver)
 
 runPackages args = do
  let dummyResolver = R.Resolver "" ""
- let dummyBuild = P.Context "" "" "" "" false
+ let dummyBuild = P.Context "" "" "" "" False
  let inventory = registry dummyResolver dummyBuild ""
  case Runner.plan args inventory of
   Left error -> do { putErr (error ++ "\n"); exitWith 2 }
@@ -44,13 +45,14 @@ runPackages args = do
      let cases = registry resolver build root
      let chosen = S.filter (\entry -> S.elem eqString (C.id entry) identities) cases
      Runner.runOptions options cases chosen))
-    if code == 0 then do
-     if S.all (\entry -> S.elem eqString (C.id entry) identities) (R.cases dummyResolver) then putStrLn "22 package resolver tests passed" else return ()
-     if S.all (\entry -> S.elem eqString entry identities) (O.words "packages/build/local-cache packages/build/checked-crate packages/build/non-entry-body packages/build/native-pgo packages/build/shared-cache") then putStrLn "29 package integration cases passed" else return ()
-     Coverage.finish "packages"
-    else do { Coverage.flush; exitWith code }
+    if code == 0
+      then do
+        if S.all (\entry -> S.elem eqString (C.id entry) identities) (R.cases dummyResolver) then putStrLn "22 package resolver tests passed" else return ()
+        if S.all (\entry -> S.elem eqString entry identities) (O.words "packages/build/local-cache packages/build/checked-crate packages/build/non-entry-body packages/build/native-pgo packages/build/shared-cache") then putStrLn "29 package integration cases passed" else return ()
+        Coverage.finish "packages"
+      else do { Coverage.flush; exitWith code }
 
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  case args of

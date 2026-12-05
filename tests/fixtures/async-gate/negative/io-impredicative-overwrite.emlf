@@ -1,5 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Gate.CompletionInterface
-main = ioBind (newCompletion : IO (ModelCompletion (forall a. a -> a))) (\cell ->
+main = ioBind (newCompletion :: IO (ModelCompletion (forall a. a -> a))) (\cell ->
   ioBind (resolve cell (\x -> x + 1)) (\_ ->
-  ioBind (observe cell) (\(f : forall a. a -> a) -> putStrLn (f "wrong"))))
+  ioBind (observe cell) (\(f :: forall a. a -> a) -> putStrLn (f "wrong"))))

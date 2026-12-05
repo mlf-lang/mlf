@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -16,13 +17,13 @@ import qualified Test.Process as Process
 import qualified Test.NativeProcess as Native
 import qualified Async.Process as Async
 
-rejected : forall a. Either String a -> Bool
-rejected result = case result of { Left _ -> true; Right _ -> false }
+rejected :: forall a. Either String a -> Bool
+rejected result = case result of { Left _ -> True; Right _ -> False }
 check name condition = C.test ("lifecycle/" ++ name) name [] (A.assert condition name)
 fixtureFailure = do
  fixture <- Fixture.create "workspace" Fixture.Case Fixture.KeepFailures
  partial <- Fixture.acquire (O.InfrastructureError "setup") fixture
- Fixture.release false O.Pass partial
+ Fixture.release False O.Pass partial
 sealed join cleanup = do
  planned <- Adapter.plan Adapter.initial
  prepared <- Adapter.prepare O.Pass planned
@@ -32,9 +33,9 @@ sealed join cleanup = do
  cleaning <- Adapter.beginCleanup validated
  finished <- Adapter.finishCleanup join cleanup cleaning
  Adapter.seal finished
-accepted : Either String Adapter.Attempt -> Bool
-accepted result = case result of { Right attempt -> Adapter.successful attempt; Left _ -> false }
-leaseControl : Either String ()
+accepted :: Either String Adapter.Attempt -> Bool
+accepted result = case result of { Right attempt -> Adapter.successful attempt; Left _ -> False }
+leaseControl :: Either String ()
 leaseControl = do
  budget <- Resources.create Resources.serial
  first <- Resources.acquire "first" Resources.serial budget
@@ -78,7 +79,7 @@ rejectionValidationFailure = do
  cleaning <- Adapter.beginCleanup validated
  finished <- Adapter.finishCleanup Adapter.Joined O.Pass cleaning
  Adapter.seal finished
-signalNotRejection = case Native.validate (Expectation.Reject O.Runtime "signal" 137) O.Runtime "signal" true (Native.Completed (Async.Exited 137 0) O.Pass) of
+signalNotRejection = case Native.validate (Expectation.Reject O.Runtime "signal" 137) O.Runtime "signal" True (Native.Completed (Async.Exited 137 0) O.Pass) of
  (,) outcome _ -> S.not (O.successful outcome)
 summaryEntry = C.test "summary/expected" "expected" [] (A.succeed ())
 summaryOther = C.test "summary/other" "other" [] (A.succeed ())
@@ -90,7 +91,7 @@ cases =
  ( (:) (check "prepare-rejection-is-not-execution" (S.not (accepted prepareRejection)))
  ((:) (check "cancel-during-cleanup" (S.not (accepted cancelCleanup)))
  ((:) (check "rejection-still-needs-validation" (S.not (accepted rejectionValidationFailure)))
- ( (:) (check "compile-only-typecheck" (case Plan.validate compileOnlyValid of { Right () -> true; _ -> false }))
+ ( (:) (check "compile-only-typecheck" (case Plan.validate compileOnlyValid of { Right () -> True; _ -> False }))
  ((:) (check "compile-only-transitive-runtime" (rejected (Plan.validate compileOnlyLaundered)))
  ( (:) (check "execute-before-prepare" (rejected (Adapter.execute O.Pass Adapter.initial)))
  ((:) (check "unverified-join-cannot-seal" (rejected (sealed Adapter.Unverified O.Pass)))
@@ -98,9 +99,9 @@ cases =
  ((:) (check "join-failure-cannot-pass" (S.not (accepted (sealed (Adapter.JoinFailed "remaining child") O.Pass))))
  ((:) (check "normal-lifecycle" (accepted (sealed Adapter.Joined O.Pass)))
  ((:) (check "partial-setup-needs-join" (rejected fixtureFailure))
- ((:) (check "nested-budget" (case leaseControl of { Right () -> true; _ -> false }))
+ ((:) (check "nested-budget" (case leaseControl of { Right () -> True; _ -> False }))
  ((:) (check "unknown-capability" (rejected (Capability.check (Capability.Requirement "native" Capability.Required) [])))
- ((:) (check "required-capability" (case Capability.check (Capability.Requirement "native" Capability.Required) ((:) (Capability.Missing "native" "not installed") []) of { Right (O.Unsupported _) -> true; _ -> false }))
+ ((:) (check "required-capability" (case Capability.check (Capability.Requirement "native" Capability.Required) ((:) (Capability.Missing "native" "not installed") []) of { Right (O.Unsupported _) -> True; _ -> False }))
  ((:) (check "compile-only-execution" (rejected (Plan.validate compileOnly)))
  ((:) (check "display-limit" (rejected (Diagnostics.preview (0 - 1) "raw")))
  ((:) (check "native-unbounded-process" (S.not (Native.bounded (Async.command "child" [] "stdout" "stderr"))))

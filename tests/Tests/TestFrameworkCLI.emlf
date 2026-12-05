@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.TestFrameworkCLI where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -15,7 +16,7 @@ check directory binary name args expected = do
  readFile out
 summary records count failures scope = do
  let value = S.last records
- H.assert (eqString (J.getText "event" "" value) "summary" && J.getBool "complete" false value &&
+ H.assert (eqString (J.getText "event" "" value) "summary" && J.getBool "complete" False value &&
   J.equal (J.get "executed" value) (J.num count) && J.equal (J.get "failed" value) (J.num failures) &&
   J.equal (J.get "passed" value) (J.num (count - failures)) && eqString (J.getText "scope" "" value) scope) "CLI summary differs from executed cases"
  let executed = S.filter (\row -> eqString (J.getText "event" "" row) "case") records

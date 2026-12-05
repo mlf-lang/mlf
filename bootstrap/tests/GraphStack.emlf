@@ -1,5 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.IntMap as IM
@@ -10,7 +12,7 @@ import qualified Bootstrap.Graph.Solver as S
 -- Wide inputs expose deferred left-fold accumulators without requiring deep
 -- source types or a larger native stack. The old binding-index fold needs
 -- about 12 MiB of stack for this case and fails the ordinary 8 MiB native stack.
-buildGraph : Bool -> Int -> Graph
+buildGraph :: Bool -> Int -> Graph
 buildGraph scopes count =
   let root = G.mkNode (GGen 1) Nothing Flexible in
   let bottom = G.mkNode GBot (Just 0) Flexible in
@@ -18,7 +20,7 @@ buildGraph scopes count =
   let entries = (:) ((,) 0 root) ((:) ((,) 1 bottom) (L.map (\identity -> (,) identity leaf) (L.range 2 (count + 1)))) in
   G.mkGraph (IM.fromDistinctAscList entries) IM.empty (count + 2)
 
-checkFull : Bool -> Int -> IO ()
+checkFull :: Bool -> Int -> IO ()
 checkFull scopes count =
   let graph = buildGraph scopes count in
   case G.validateGraph graph of
@@ -34,9 +36,9 @@ checkFull scopes count =
           printInt (IM.size (S.scopeIntervals (S.scopeIndex solver)))
 
 main = do
-  let graph = buildGraph false 35000
+  let graph = buildGraph False 35000
   printInt (IM.size (G.nodes graph))
   printInt (L.length (IM.findWithDefault [] 0 (G.bindingChildrenMap graph)))
-  checkFull false 1000
-  checkFull true 1000
+  checkFull False 1000
+  checkFull True 1000
   putStrLn "graph stack: ok"

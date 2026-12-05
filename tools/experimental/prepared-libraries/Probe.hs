@@ -16,6 +16,7 @@ module Main where {
   import qualified Bootstrap.Classes as Classes;
   import qualified Bootstrap.Data as D;
   import qualified Bootstrap.Separate as Separate;
+  import qualified Bootstrap.CrateArtifact as Artifact;
   import qualified Bootstrap.PreparedLibraries as Prepared;
   import qualified MLF.PreparedLibraryData as Data;
   import qualified Bootstrap.X.Checked as Checked;
@@ -54,6 +55,19 @@ module Main where {
   ];
   declarations checked = case Checked.term checked of { XWithData ds _ -> ds; _ -> [] };
   data Result = Result Checked.CheckedTerm Bool (Map Modules.Entity String) (Map String String);
+  -- Private imported classes have checked dictionary layouts but no export in
+  -- the user's name map. Recover their exact artifact names from the defining
+  -- source declarations and the registry's module ownership.
+  preparedNames registry loaded compiled = let {
+    interfaces = concatMap (compose (map Prepared.libraryInterface) Prepared.libraryObjects) registry;
+    classes source = let { owner = Modules.moduleIdentity source } in concatMap (\iface ->
+      if elem eqString owner (Artifact.crateModules iface) then map (\klass -> let {
+        entity = Modules.Entity owner (Modules.className klass) Modules.Class
+      } in (,) entity (Artifact.definitionName (Artifact.crateId iface) entity)) (Modules.sourceClasses source)
+      else []) interfaces;
+    names = Prepared.nameMap compiled
+  } in if Prepared.reused compiled then M.union Modules.compareEntity names
+    (M.fromList Modules.compareEntity (concatMap classes (Modules.loadedSources loaded))) else names;
   compile route registry preludeMode loaded =
     if eqString route "ordinary" then do {
       outcome <- Compiler.compileLinked preludeMode (Modules.loadedSources loaded);
@@ -62,7 +76,7 @@ module Main where {
     } else if eqString route "prepared" then do {
       outcome <- Prepared.compileLoaded registry preludeMode loaded;
       ioReturn (mapEither (\compiled -> Result (Prepared.checkedTerm compiled) (Prepared.reused compiled)
-        (Prepared.nameMap compiled) (Prepared.dictionaryIdentities compiled)) outcome)
+        (preparedNames registry loaded compiled) (Prepared.dictionaryIdentities compiled)) outcome)
     } else ioReturn (Left (CompileError ModuleResolution "unknown qualification route"));
   -- Qualification-only corruptions of compiler-owned data. This probe is not
   -- an external registry loader and the production adapter exposes no variant.
@@ -122,7 +136,8 @@ module Main where {
           (nubBy eqString (append (M.keys D.primitiveKinds) (map D.datatypeName D.builtinDeclarations))))
         (map (\name -> (,) ((,) "constructor" name) (J.stringArray ["builtin", name]))
           (concatMap (compose (map D.constructorName) D.datatypeConstructors) D.builtinDeclarations));
-      classEntities = M.fromList compareString (map (\((,) entity actual) -> (,) actual entity)
+      classEntities = M.fromList compareString (concatMap (\((,) entity actual) ->
+        [(,) actual entity, (,) (Modules.displayEntity entity) entity])
         (filter (\((,) entity _) -> Modules.isRole Modules.Class entity) (M.toList names)))
     };
     dictionaryRows <- traverseEither (\((,) dictionary klass) ->

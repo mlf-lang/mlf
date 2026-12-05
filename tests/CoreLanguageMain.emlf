@@ -1,6 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module CoreLanguageMain where
 import Bootstrap.Types
 import qualified Tests.CoreLanguage as T
 import qualified Tests.CoreRunner as R
-main : IO ()
-main = R.main "core-language" false 385 T.families
+main :: IO ()
+main = R.main "core-language" False 385 T.families

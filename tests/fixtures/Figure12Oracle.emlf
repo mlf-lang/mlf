@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Figure12Oracle where
 import Bootstrap.Types
 import Bootstrap.Parser (parseExpr)
@@ -41,7 +42,7 @@ reject directory self name = do
  Test.assert (code == 1 && eqString printed "" &&
   eqString actual ("Runtime: Figure12 signature oracle received " ++ name ++ "\n")) (name ++ ": " ++ actual)
 
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  case args of

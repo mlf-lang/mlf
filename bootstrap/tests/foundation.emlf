@@ -1,4 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Map as M
@@ -8,43 +10,43 @@ import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Primitive as P
 
 data Link = Link (Map Int Link)
-recursiveValues : Map Int Link
+recursiveValues :: Map Int Link
 recursiveValues = M.singleton 1 (Link recursiveValues)
-expect : Bool -> String -> IO ()
+expect :: Bool -> String -> IO ()
 expect good label = if good then ioReturn () else panic ("foundation assertion: " ++ label)
-ints : [] Int
+ints :: [] Int
 ints = (:) 3 ((:) 1 ((:) 4 ((:) 1 ((:) 5 []))))
-listEquals : [] Int -> [] Int -> Bool
+listEquals :: [] Int -> [] Int -> Bool
 listEquals a b = L.eqList eqInt a b
-oraclePut : Int -> Int -> [] ((,) Int Int) -> [] ((,) Int Int)
+oraclePut :: Int -> Int -> [] ((,) Int Int) -> [] ((,) Int Int)
 oraclePut key value entries = case entries of
   [] -> (:) ((,) key value) []
   (:) ((,) k v) rest -> if key < k then (:) ((,) key value) entries else if key == k then (:) ((,) key value) rest else (:) ((,) k v) (oraclePut key value rest)
-oracleDelete : Int -> [] ((,) Int Int) -> [] ((,) Int Int)
+oracleDelete :: Int -> [] ((,) Int Int) -> [] ((,) Int Int)
 oracleDelete key entries = case entries of
   [] -> []
   (:) ((,) k v) rest -> if key == k then rest else (:) ((,) k v) (oracleDelete key rest)
-mapSteps : Int -> Int -> Map Int Int -> [] ((,) Int Int) -> Bool
-mapSteps remaining seed tree oracle = if remaining <= 0 then true else
+mapSteps :: Int -> Int -> Map Int Int -> [] ((,) Int Int) -> Bool
+mapSteps remaining seed tree oracle = if remaining <= 0 then True else
   let key = remInt seed 97 in
   let remove = remInt seed 3 == 0 in
   let updated = if remove then M.delete L.compareInt key tree else M.insert L.compareInt key (seed * 3) tree in
   let expected = if remove then oracleDelete key oracle else oraclePut key (seed * 3) oracle in
   let nextSeed = remInt (seed * 1103515245 + 12345) 2147483648 in
   M.valid L.compareInt updated && L.eqList (L.eqPair eqInt eqInt) (M.toList updated) expected && mapSteps (remaining - 1) nextSeed updated expected
-buildAscending : Int -> Map Int Int
+buildAscending :: Int -> Map Int Int
 buildAscending n = M.fromList L.compareInt (L.map (\i -> (,) i (i * 2)) (L.range 1 n))
-buildDescending : Int -> Map Int Int
+buildDescending :: Int -> Map Int Int
 buildDescending n = M.fromList L.compareInt (L.map (\i -> (,) i (i * 2)) (L.reverse (L.range 1 n)))
-deleteAll : [] Int -> Map Int Int -> Bool
+deleteAll :: [] Int -> Map Int Int -> Bool
 deleteAll keys tree = case keys of
   [] -> M.null tree
   (:) key rest -> let next = M.delete L.compareInt key tree in M.valid L.compareInt next && deleteAll rest next
-maybeNumbers : Maybe ([] Int)
+maybeNumbers :: Maybe ([] Int)
 maybeNumbers = L.mapM (\n -> if n > 0 then Just (n * 2) else Nothing) (L.range 1 5)
-eitherNumbers : Either String ([] Int)
+eitherNumbers :: Either String ([] Int)
 eitherNumbers = L.mapM (\n -> Right (n + 1)) (L.range 1 5)
-eitherStops : Either String ([] Int)
+eitherStops :: Either String ([] Int)
 eitherStops = L.traverseEither (\n -> if n == 3 then Left "stop" else if n > 3 then panic "Either traversed past failure" else Right n) (L.range 1 10)
 main = do
   expect (L.foldl (\acc n -> acc * 10 + n) 0 ints == 31415) "foldl order"
@@ -62,8 +64,8 @@ main = do
   expect (eqString (packStringFields ["", "a:β", "🌍"]) "0:3:a:β1:🌍") "scalar length-prefixed fields"
   expect (eqString (packStringFields []) "" && stringLength (packStringFields (L.replicate 32768 "λ")) == 98304) "empty and large field framing"
   expect (L.eqMaybe listEquals maybeNumbers (Just ((:) 2 ((:) 4 ((:) 6 ((:) 8 ((:) 10 []))))))) "Maybe Monad mapM"
-  expect (case eitherNumbers of {Left error -> false; Right result -> listEquals result (L.range 2 6)}) "Either Monad mapM"
-  expect (case eitherStops of {Left error -> eqString error "stop"; Right result -> false}) "Either short circuit"
+  expect (case eitherNumbers of {Left error -> False; Right result -> listEquals result (L.range 2 6)}) "Either Monad mapM"
+  expect (case eitherStops of {Left error -> eqString error "stop"; Right result -> False}) "Either short circuit"
   expect (M.valid L.compareInt (buildAscending 600) && M.valid L.compareInt (buildDescending 600)) "ordered insertion balance"
   expect (M.eqMap eqInt eqInt (buildAscending 600) (buildDescending 600)) "insertion order independence"
   expect (deleteAll (L.range 1 600) (buildDescending 600)) "ascending deletion balance"

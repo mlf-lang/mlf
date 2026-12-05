@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Message (Message(..), render) where
 
 data Message = Message String

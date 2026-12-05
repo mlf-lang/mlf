@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.TestCatalog where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.Json as J
@@ -10,7 +10,7 @@ import qualified Tests.Catalog as C
 import qualified Tests.Coverage as Coverage
 import qualified Tests.CorePartitions as CorePartitions
 
-rejected : forall a. Either String a -> A.Test ()
+rejected :: forall a. Either String a -> A.Test ()
 rejected value = case value of { Left _ -> return (); Right _ -> A.fail "invalid catalog, selection or partial coverage was accepted" }
 ids values = S.map C.identity values
 selected catalog arguments = do
@@ -179,23 +179,23 @@ matrixRowChecks = do
  let entries = (:) family []
  let rows names = S.mapIndexed (\index name -> J.Object ((:) ((,) "label" (J.str name)) ((:) ((,) "index" (J.num index)) ((:) ((,) "backends" (J.stringArray (O.words "interpreter llvm"))) [])))) names
  let correct = rows (O.words "A B C D")
- A.right (\message -> message) (C.validateMatrixRows false entries correct)
- rejected (C.validateMatrixRows false entries (rows (O.words "A A C D")))
- rejected (C.validateMatrixRows false entries (rows (O.words "A B C outside")))
- rejected (C.validateMatrixRows false entries (S.tail correct))
- rejected (C.validateMatrixRows false entries (S.reverse correct))
- rejected (C.validateMatrixRows false entries ((:) (J.set "index" (J.num 1) (S.head correct)) (S.tail correct)))
- rejected (C.validateMatrixRows false entries ((:) (J.set "backends" (J.stringArray ((:) "llvm" [])) (S.head correct)) (S.tail correct)))
+ A.right (\message -> message) (C.validateMatrixRows False entries correct)
+ rejected (C.validateMatrixRows False entries (rows (O.words "A A C D")))
+ rejected (C.validateMatrixRows False entries (rows (O.words "A B C outside")))
+ rejected (C.validateMatrixRows False entries (S.tail correct))
+ rejected (C.validateMatrixRows False entries (S.reverse correct))
+ rejected (C.validateMatrixRows False entries ((:) (J.set "index" (J.num 1) (S.head correct)) (S.tail correct)))
+ rejected (C.validateMatrixRows False entries ((:) (J.set "backends" (J.stringArray ((:) "llvm" [])) (S.head correct)) (S.tail correct)))
  repeated <- A.right (\message -> message) (J.parse "{\"evidence\":{\"rows\":4,\"labels\":[\"A\",\"B\",\"component\"],\"row_counts\":[1,3,0]}}")
- A.right (\message -> message) (C.validateMatrixRows false ((:) repeated []) (rows (O.words "A B B B")))
- rejected (C.validateMatrixRows false ((:) repeated []) (rows (O.words "A B B component")))
+ A.right (\message -> message) (C.validateMatrixRows False ((:) repeated []) (rows (O.words "A B B B")))
+ rejected (C.validateMatrixRows False ((:) repeated []) (rows (O.words "A B B component")))
  component <- A.right (\message -> message) (J.parse "{\"evidence\":{\"rows\":0,\"labels\":[\"component\"],\"row_counts\":[0]}}")
- A.right (\message -> message) (C.validateMatrixRows false ((:) component []) [])
- rejected (C.validateMatrixRows false ((:) component []) (rows ((:) "component" [])))
+ A.right (\message -> message) (C.validateMatrixRows False ((:) component []) [])
+ rejected (C.validateMatrixRows False ((:) component []) (rows ((:) "component" [])))
  port <- A.right (\message -> message) (J.parse "{\"fixture\":\"Probe\",\"evidence\":{\"rows\":1}}")
  let portRow = J.set "backends" (J.stringArray ((:) "llvm" [])) (S.head (rows ((:) "MLF compiler port: Probe" [])))
- A.right (\message -> message) (C.validateMatrixRows true ((:) port []) ((:) portRow []))
- rejected (C.validateMatrixRows true ((:) port []) ((:) (J.set "label" (J.str "MLF compiler port: other") portRow) []))
+ A.right (\message -> message) (C.validateMatrixRows True ((:) port []) ((:) portRow []))
+ rejected (C.validateMatrixRows True ((:) port []) ((:) (J.set "label" (J.str "MLF compiler port: other") portRow) []))
 
 inventoryChecks catalog inventory = do
  A.right (\message -> message) (C.validateInventory catalog inventory)
@@ -249,7 +249,7 @@ inventoryChecks catalog inventory = do
  let packaged = C.projection inventory "packages" (C.forUnit catalog "package-distribution")
  A.assert (S.length (J.getStrings "executions" packaged) == 28 && C.sameSet (J.getStrings "executions" packaged) releases && S.null (J.items (J.get "metrics" packaged)) && S.null (J.items (J.get "aliases" packaged))) "one package phase projected another phase's work"
 
-checks : A.Test ()
+checks :: A.Test ()
 checks = do
  -- The framework's CLI probe also runs from tests/, so retain both cwd forms.
  directory <- A.liftIO (canonicalPath ".")

@@ -1,5 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 -- Fresh deterministic inputs; expected types remain frozen independent oracle data.
 module Tests.Corpus where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
@@ -8,7 +10,7 @@ import qualified Tests.Helpers as H
 import qualified Tests.Oracle as W
 import qualified Tests.Figure12 as F
 import qualified Bootstrap.Kind as K
-prettyExpr : SExpr -> String
+prettyExpr :: SExpr -> String
 prettyExpr expression = case expression of
  SVar name -> name
  SLam name annotation body -> "(\\" ++ parameter name annotation ++ " -> " ++ prettyExpr body ++ ")"
@@ -18,14 +20,14 @@ prettyExpr expression = case expression of
  SIntLit n -> "(" ++ showInt n ++ ")"
  SBoolLit b -> if b then "true" else "false"
  _ -> panic "unsupported independent oracle AST"
-parameter : String -> Maybe SAnnotation -> String
+parameter :: String -> Maybe SAnnotation -> String
 parameter name annotation = case annotation of
  Nothing -> name
  Just a -> let delimiter = case a of { SAnnotation [] (SCon _ []) -> " :: "; _ -> " : " } in
   "(" ++ name ++ delimiter ++ prettyAnnotation a ++ ")"
-prettyAnnotation : SAnnotation -> String
+prettyAnnotation :: SAnnotation -> String
 prettyAnnotation (SAnnotation variables ty) = (if S.null variables then "" else "exists " ++ S.unwords variables ++ ". ") ++ prettySourceType ty
-prettySourceType : SType -> String
+prettySourceType :: SType -> String
 prettySourceType ty = case ty of
  STVar name -> name
  SBottom -> "bot"
@@ -36,7 +38,7 @@ prettySourceType ty = case ty of
  STypeApp f a -> "(" ++ prettySourceType f ++ " " ++ prettySourceType a ++ ")"
  SForall flag name bound body -> "(forall " ++ boundParameter flag name bound ++ ". " ++ prettySourceType body ++ ")"
  _ -> panic "qualified type outside annotation corpus"
-boundParameter : Flag -> String -> SType -> String
+boundParameter :: Flag -> String -> SType -> String
 boundParameter flag name bound = case (,) flag bound of
  (,) Flexible SBottom -> name
  _ -> "(" ++ name ++ (if S.eqFlag flag Flexible then " >= " else " = ") ++ prettySourceType bound ++ ")"
@@ -57,9 +59,9 @@ checkGenerated directory group expressions oracle manifest = do
   let text = prettyExpr expression ++ "\n"
   original <- readFile path
   H.assert (eqString original text) ("generated source changed: " ++ path)
-  H.assert (H.eq (oracle expression) (J.getBool "expected_accept" false row)) ("independent acceptance differs: " ++ path)) (S.zip selected expressions)
+  H.assert (H.eq (oracle expression) (J.getBool "expected_accept" False row)) ("independent acceptance differs: " ++ path)) (S.zip selected expressions)
 
-main : String -> IO ()
+main :: String -> IO ()
 main directory = do
  root <- canonicalPath "."
  let golden = root ++ "/tests/golden/parity"
@@ -74,12 +76,12 @@ main directory = do
   O.copy (root ++ "/" ++ path) (directory ++ "/repository/" ++ path)) (S.filter (J.has "original_path") manifest)
  checkGenerated directory "hm-exhaustive" (W.closedTerms 6) W.hmTypable manifest
  checkGenerated directory "hm-generated" (W.generatedTerms 5000) W.hmTypable manifest
- checkGenerated directory "annotations" annotationTerms (\_ -> true) manifest
+ checkGenerated directory "annotations" annotationTerms (\_ -> True) manifest
  S.mapM_ (\c -> do
   let identity = "figure12-" ++ F.caseId c
   let row = S.fromMaybe (panic "missing Figure12 corpus row") (S.find (\r -> eqString identity (J.getText "id" "" r)) manifest)
   text <- H.right (F.program c)
   original <- readFile (directory ++ "/" ++ J.getText "source_path" "" row)
   H.assert (eqString original (text ++ "\n")) ("Figure12 source changed: " ++ identity)
-  H.assert (H.eq (F.expectedAcceptance c) (J.getBool "expected_accept" false row)) "Figure12 acceptance changed") F.cases
+  H.assert (H.eq (F.expectedAcceptance c) (J.getBool "expected_accept" False row)) "Figure12 acceptance changed") F.cases
  putStrLn ("Parity corpus: " ++ showInt (S.length manifest) ++ " cases; generated inputs and independent acceptance checked")

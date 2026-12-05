@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.CoreModules where
-import Prelude hiding (listDirectory, Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive hiding (listDirectory)
 import qualified Test.Assert as A
 import Bootstrap.Types
 import qualified Tests.CoreRegistry as Registry
@@ -19,17 +19,17 @@ import Tests.Modules (moduleCases, fileCase, fileTests)
 import Tests.Separate (separateCases, pathCase, cratePaths)
 import Tests.StateTypes (stateTypeTests)
 
-reportText : String -> IO ()
+reportText :: String -> IO ()
 reportText message = do
  machine <- getEnv "MLF_TEST_CORE_JSON"
  if eqString machine "1" then putErr (message ++ "\n") else putStrLn message
 
-counted : forall a. String -> [] a -> (a -> A.Test ()) -> A.Test ()
+counted :: forall a. String -> [] a -> (a -> A.Test ()) -> A.Test ()
 counted metric inputs action = do
  S.mapM_ action inputs
  A.liftIO (Coverage.metric "core" metric (S.length inputs))
 
-oracleTest : A.Test ()
+oracleTest :: A.Test ()
 oracleTest = do
  let exhaustive = closedTerms 6
  let seeded = generatedTerms 5000
@@ -53,23 +53,23 @@ oracleTest = do
  A.liftIO (Coverage.metric "core" "hm-distinct-generated" (S.length unique))
  A.liftIO (Coverage.metric "core" "hm-typable" typed)
 
-annotationCorpus : A.Test ()
+annotationCorpus :: A.Test ()
 annotationCorpus = (let { identityExpr = (SLam "x" Nothing (SVar "x")) } in (let { identityType = (SForall Flexible "a" SBottom (SArrow (STVar "a") (STVar "a"))) } in (let { types = ((:) SBottom ((:) (SCon "Int" []) ((:) (SCon "Bool" []) ((:) identityType ((:) (SForall Flexible "a" SBottom (SCon "List" ((:) (STVar "a") []))) ((:) (SForall Flexible "a" identityType (SArrow (STVar "a") (STVar "a"))) [])))))) } in (let { nested = (H.append types (S.concatMap (\a -> (S.concatMap (\b -> ((:) (SArrow a b) [])) types)) types)) } in (let { programs = (S.concat (S.concatMap (\t -> ((:) ((:) (SAnn identityExpr (SAnnotation [] (SArrow t t))) ((:) (SLam "x" (Just (SAnnotation [] t)) (SVar "x")) ((:) (SLet "f" (SAnn identityExpr (SAnnotation [] (SArrow t t))) (SVar "f")) []))) [])) nested)) } in do { ((counted "annotation-executed" programs) (\e -> (A.andThen (A.liftIO (compileExpr e)) (\compilation -> case compilation of { (Left err) -> (A.fail (H.append "failed annotated identity " (H.append (H.show e) (H.append "\n" (H.show err))))); (Right r) -> do { parsed <- (A.right H.show (XP.parseTerm "<annotation xMLF>" (prettyTerm (compiledTerm r)))); do { ty <- (A.right H.show (C.checkClosed parsed)); (assertSameType ty (inferredType r)) } } })))); (A.liftIO (reportText (H.append "Annotations: " (H.append (H.show (H.length programs)) " typed programs")))) })))))
 
-examplesTest : IO ()
+examplesTest :: IO ()
 examplesTest = do { files <- (H.fmap (S.compose H.sort (S.filter (\section1 -> (H.contains ".emlf" section1)))) (listDirectory "examples")); do { (H.assert ((H.length files) >= 6) "example files are missing"); ((H.forM_ files) (\file -> (bind (bind (readFile (H.append "examples/" file)) compileOK) (\ignored -> (return ()))))) } }
 
-moduleActions : [] ((,) String Registry.Action)
+moduleActions :: [] ((,) String Registry.Action)
 moduleActions = S.map (\((,) label action) ->
  if eqString label (S.fst fileCase) then (,) label (Registry.Isolated fileTests)
  else (,) label (Registry.Recoverable action)) moduleCases
 
-separateActions : [] ((,) String Registry.Action)
+separateActions :: [] ((,) String Registry.Action)
 separateActions = S.map (\((,) label action) ->
  if eqString label (S.fst pathCase) then (,) label (Registry.Isolated cratePaths)
  else (,) label (Registry.Recoverable action)) separateCases
 
-families : [] ((,) String ([] ((,) String Registry.Action)))
+families :: [] ((,) String ([] ((,) String Registry.Action)))
 families =
  (:) ((,) "core/readability" (Registry.recoverable readabilityCases))
  ((:) ((,) "core/modules" (moduleActions))

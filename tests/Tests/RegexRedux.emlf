@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.RegexRedux where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -9,7 +10,7 @@ import qualified Tests.Coverage as Coverage
 
 -- Compile the measured source itself. These executions check the library and
 -- workload together against the independent scanner oracle, outside timing.
-main : IO ()
+main :: IO ()
 main = H.withScratch (\directory -> do
   compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
   H.assert (stringLength compiler > 0) "regex-redux test requires the selected compiler"
@@ -27,17 +28,17 @@ main = H.withScratch (\directory -> do
   H.assert (eqString (B.regexRedux pinnedInput) pinnedOutput) "independent regex-redux oracle disagrees with upstream"
   let adversarial = ">agggtaaa hidden\nagggtaaaagggtaaa\ntttacccttttaccct\ntHaNaNDcaNHaDHaSWaSaNaSa tBY\n<x><>||a|b|c||\n>last header without newline"
   let boundary = (:) "" ((:) (B.fasta 0) ((:) (B.fasta 1) ((:) (B.fasta 7) ((:) (B.fasta 31) ((:) pinnedInput ((:) adversarial []))))))
-  Coverage.mapCounted "harness" "regex-redux-native-executed" (runCase false directory ((:) binary [])) boundary
+  Coverage.mapCounted "harness" "regex-redux-native-executed" (runCase False directory ((:) binary [])) boundary
   Coverage.passed "harness" "test_regex_redux_measured_native_source_matches_independent_oracle"
   putStrLn "PASS test_regex_redux_measured_native_source_matches_independent_oracle"
   -- Small but non-vacuous cases exercise interpreted matching and replacement;
   -- the larger pinned fixture is checked by the native execution above.
   let interpreted = (:) compiler (S.append (O.words "-i libraries/mlf-foundation --run") ((:) source []))
-  Coverage.mapCounted "harness" "regex-redux-interpreted-executed" (runCase true directory interpreted) ((:) (B.fasta 1) ((:) adversarial []))
+  Coverage.mapCounted "harness" "regex-redux-interpreted-executed" (runCase True directory interpreted) ((:) (B.fasta 1) ((:) adversarial []))
   Coverage.passed "harness" "test_regex_redux_measured_interpreter_source_matches_independent_oracle"
   putStrLn "PASS test_regex_redux_measured_interpreter_source_matches_independent_oracle")
 
-runCase : Bool -> String -> [] String -> String -> IO ()
+runCase :: Bool -> String -> [] String -> String -> IO ()
 runCase fromSource directory command source = do
   let input = directory ++ "/input"
   writeFile input source

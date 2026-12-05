@@ -1,3 +1,5 @@
+-- mlf:syntax mlf-haskell-v1
+import MLF.Primitive
 first x y = x
 identity value = value
 plus first second = addInt first second

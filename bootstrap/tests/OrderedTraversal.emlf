@@ -1,5 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.IntMap as IM
@@ -7,25 +9,25 @@ import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Graph as G
 
 -- Frozen independent copy of the pre-optimization MLF implementation.
-oldVisit : Graph -> (,) IntSet ([] Int) -> Int -> (,) IntSet ([] Int)
+oldVisit :: Graph -> (,) IntSet ([] Int) -> Int -> (,) IntSet ([] Int)
 oldVisit graph ((,) seen order) original =
   let identity = G.resolve graph original in
   if IS.member identity seen then (,) seen order else
     case L.foldl (oldVisit graph) ((,) (IS.insert identity seen) order) (G.children (G.tag (G.nodeAt graph identity))) of
       (,) visited result -> (,) visited (L.append result ((:) identity []))
 
-sameIds : [] Int -> [] Int -> Bool
+sameIds :: [] Int -> [] Int -> Bool
 sameIds a b = L.eqList (\x y -> x == y) a b
-assert : Bool -> String -> IO ()
+assert :: Bool -> String -> IO ()
 assert condition message = if condition then ioReturn () else panic message
-forEach : forall a. (a -> IO ()) -> [] a -> IO ()
+forEach :: forall a. (a -> IO ()) -> [] a -> IO ()
 forEach action values = case values of
   [] -> ioReturn ()
   (:) value rest -> ioBind (action value) (\ignored -> forEach action rest)
-showIds : [] Int -> String
+showIds :: [] Int -> String
 showIds values = L.intercalate "," (L.map showInt values)
 
-graphFor : Int -> Graph
+graphFor :: Int -> Graph
 graphFor seed =
   let keys = L.range 0 6 in
   let edges = \n -> L.concatMap (\m -> if remInt (n * 13 + m * 17 + seed * (n + 1)) 97 < 29 then
@@ -34,12 +36,12 @@ graphFor seed =
   let aliases = L.concatMap (\n -> (:) ((,) (n + 100) n) ((:) ((,) (n + 200) (n + 100)) [])) keys in
   Graph (IM.fromList entries) (IM.fromList aliases) 300
 
-rename : (Int -> Int) -> Graph -> Graph
+rename :: (Int -> Int) -> Graph -> Graph
 rename f graph = Graph
   (IM.fromList (L.map (\entry -> case entry of { (,) n v -> (,) (f n) (Node (G.mapTag f (G.tag v)) (G.mapMaybeInt f (G.binder v)) (G.flag v)) }) (IM.toList (G.nodes graph))))
   (IM.fromList (L.map (\entry -> case entry of { (,) n p -> (,) (f n) (f p) }) (IM.toList (G.links graph)))) (f (G.nextId graph))
 
-preseen : Int -> Int -> [] Int
+preseen :: Int -> Int -> [] Int
 preseen mode root = case mode of
   0 -> []
   1 -> (:) root []
@@ -48,7 +50,7 @@ preseen mode root = case mode of
   4 -> L.range 0 6
   _ -> L.append (L.range 100 106) (L.range 200 206)
 
-checkRow : Int -> Int -> Int -> Graph -> (Int -> Int) -> Int -> Int -> IO ()
+checkRow :: Int -> Int -> Int -> Graph -> (Int -> Int) -> Int -> Int -> IO ()
 checkRow seed transform root graph move state prefixMode =
   let initial = IS.fromList (L.map move (preseen state root)) in
   let prefix = if prefixMode == 0 then [] else L.map move ((:) 999 ((:) 0 ((:) 999 []))) in
@@ -59,13 +61,13 @@ checkRow seed transform root graph move state prefixMode =
         if state == 0 && prefixMode == 0 then assert (sameIds newOrder (G.orderedBelow graph (move root))) "orderedBelow disagrees with orderedVisit" else ioReturn ()
         putStrLn (showInt seed ++ "/" ++ showInt transform ++ "/" ++ showInt root ++ "/" ++ showInt state ++ "/" ++ showInt prefixMode ++ "|" ++ showIds (IS.toList newSeen) ++ "|" ++ showIds newOrder)
 
-checkGraph : Int -> Int -> (Int -> Int) -> IO ()
+checkGraph :: Int -> Int -> (Int -> Int) -> IO ()
 checkGraph seed transform move =
   let graph = rename move (graphFor seed) in
   forEach (\root -> forEach (\state -> forEach (checkRow seed transform root graph move state) (L.range 0 1)) (L.range 0 5))
     (L.append (L.range 0 6) (L.append (L.range 100 106) (L.range 200 206)))
 
-checkDemandWith : (Graph -> (,) IntSet ([] Int) -> Int -> (,) IntSet ([] Int)) -> IO ()
+checkDemandWith :: (Graph -> (,) IntSet ([] Int) -> Int -> (,) IntSet ([] Int)) -> IO ()
 checkDemandWith visit = do
   let preseenGraph = Graph (panic "orderedVisit read nodes for an already seen root") IM.empty (panic "orderedVisit read nextId")
   case visit preseenGraph ((,) (IS.singleton 3) ((:) 41 (panic "orderedVisit forced the unused prefix tail"))) 3 of

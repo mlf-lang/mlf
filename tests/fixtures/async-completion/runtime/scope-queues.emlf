@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 main = do
   outer <- asyncScopeNew 1 4
   inner <- asyncScopeNew 1 4

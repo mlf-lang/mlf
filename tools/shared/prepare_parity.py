@@ -12,7 +12,9 @@ import re
 import shutil
 import subprocess
 
-from build import DEMAND_FLAGS, PACKAGES, package_records
+from build import (DEMAND_FLAGS, OPERATORS, PACKAGES, STRING_ESCAPE,
+                   block_end, inspect_source, keyword_at, package_records,
+                   qualified_module_name, quoted_end, source_trivia)
 from test_direct import (CommandRunner, authenticate_build, identified,
                          is_transferred_build, package_records_sha256,
                          verify_consumer_ghc_install, verify_file)
@@ -27,6 +29,23 @@ CORPUS = ('Tests.Helpers', 'Tests.Map', 'Tests.Set', 'Tests.Figure12',
 
 PRAGMA = ('{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, '
           'FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, KindSignatures #-}\n')
+MLF_HASKELL_PRAGMA = (
+    '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes, '
+    'FlexibleContexts, FlexibleInstances, MultiParamTypeClasses, OverloadedStrings, '
+    'KindSignatures, StarIsType #-}\n'
+    '{-# OPTIONS_GHC -Wno-star-is-type #-}\n'
+)
+ALLOWED_PRIMITIVE_HIDING = {
+    'Tests.Helpers': frozenset({'Eq', 'fail', 'fmap'}),
+    'Tests.Oracle': frozenset({'fail'}),
+}
+LEGACY_RESERVED_WORDS = frozenset({'true', 'false', 'Unit', 'rec'})
+MLF_HASKELL_SCAN = re.compile(
+    r'"|\{-|'
+    r"(?<![\w'])'(?:[^'\\\r\n]|\\(?:" + STRING_ESCAPE.pattern + r"))'|"
+    r'[' + re.escape(OPERATORS) + r']+|'
+    r"(?<![\w'])[A-Za-z_][A-Za-z0-9_']*(?![\w'])"
+)
 # Consume comments and strings whole before matching legacy boolean literals
 # and type annotations. In particular, keep embedded guest programs intact.
 TOKENS = re.compile(
@@ -51,7 +70,162 @@ def host_token(match):
     return token
 
 
+def parse_import_spec(source, open_pos):
+    """Consume a parenthesized import specification, skipping comments."""
+    depth = 1
+    cursor = open_pos + 1
+    parts = []
+    chunk_start = cursor
+    while cursor < len(source):
+        ch = source[cursor]
+        if source.startswith('{-', cursor):
+            parts.append(source[chunk_start:cursor])
+            cursor = block_end(source, cursor)
+            parts.append(' ')
+            chunk_start = cursor
+        elif source.startswith('--', cursor):
+            run_end = cursor
+            while run_end < len(source) and source[run_end] in OPERATORS:
+                run_end += 1
+            if set(source[cursor:run_end]) == {'-'}:
+                parts.append(source[chunk_start:cursor])
+                nl = source.find('\n', run_end)
+                cursor = len(source) if nl < 0 else nl + 1
+                parts.append(' ')
+                chunk_start = cursor
+            else:
+                cursor = run_end
+        elif ch == '(':
+            depth += 1
+            cursor += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                parts.append(source[chunk_start:cursor])
+                return ''.join(parts), cursor + 1
+            cursor += 1
+        else:
+            cursor += 1
+    raise ValueError('unterminated import specification')
+
+
+def column_at(source, pos):
+    return len(source[source.rfind('\n', 0, pos) + 1:pos].expandtabs(8))
+
+
+def import_clause_trivia(source, cursor, layout_col):
+    _, _, next_pos = source_trivia(source, cursor)
+    if '\n' in source[cursor:next_pos] and column_at(source, next_pos) <= layout_col:
+        return None
+    return next_pos
+
+
+def validate_mlf_haskell_parity_fixture(module, source, start):
+    """Enforce read-only mlf-haskell-v1 parity host invariants before verbatim GHC compilation."""
+    if start > 0 and source[start - 1] != '\n':
+        raise ValueError('expected a single module declaration for ' + module)
+    declaration = re.compile(r'^module[ \t]+' + re.escape(module) + r'[ \t]+where[ \t]*$', re.MULTILINE)
+    if len(declaration.findall(source)) != 1:
+        raise ValueError('expected a single module declaration for ' + module)
+    header = re.match(r'module[ \t]+' + re.escape(module) + r'[ \t]+where[ \t]*\n', source[start:])
+    if not header:
+        raise ValueError('expected a single module declaration for ' + module)
+    body_start = start + header.end()
+
+    _, _, first_body = source_trivia(source, body_start)
+    layout_col = column_at(source, first_body)
+    allowed_hiding = ALLOWED_PRIMITIVE_HIDING.get(module, frozenset())
+    has_direct_primitive = False
+    cursor = body_start
+    while cursor < len(source):
+        while cursor < len(source):
+            _, _, cursor = source_trivia(source, cursor)
+            if source.startswith(';', cursor):
+                cursor += 1
+            else:
+                break
+        if not keyword_at(source, cursor, 'import'):
+            break
+        next_cursor = import_clause_trivia(source, cursor + len('import'), layout_col)
+        if next_cursor is None:
+            raise ValueError('expected module name after import')
+        cursor = next_cursor
+        qualified = False
+        if keyword_at(source, cursor, 'qualified'):
+            qualified = True
+            next_cursor = import_clause_trivia(source, cursor + len('qualified'), layout_col)
+            if next_cursor is None:
+                raise ValueError('expected module name after import qualified')
+            cursor = next_cursor
+        imported, cursor = qualified_module_name(source, cursor, 'mlf-haskell-v1')
+        after_mod = import_clause_trivia(source, cursor, layout_col)
+        hiding = False
+        spec = None
+        if after_mod is not None:
+            cursor = after_mod
+            if keyword_at(source, cursor, 'as'):
+                next_cursor = import_clause_trivia(source, cursor + len('as'), layout_col)
+                if next_cursor is None:
+                    raise ValueError('expected alias module name after as')
+                _, cursor = qualified_module_name(source, next_cursor, 'mlf-haskell-v1')
+                after_as = import_clause_trivia(source, cursor, layout_col)
+            else:
+                after_as = cursor
+            if after_as is not None:
+                cursor = after_as
+                if keyword_at(source, cursor, 'hiding'):
+                    hiding = True
+                    next_cursor = import_clause_trivia(source, cursor + len('hiding'), layout_col)
+                    if next_cursor is None or not source.startswith('(', next_cursor):
+                        raise ValueError('expected import hiding list after hiding')
+                    cursor = next_cursor
+                if source.startswith('(', cursor):
+                    spec, cursor = parse_import_spec(source, cursor)
+        if imported == 'Prelude':
+            raise ValueError('legacy Prelude is outside mlf-haskell-v1; use MLF.Primitive')
+        if imported == 'MLF.Primitive':
+            if hiding:
+                entries = [item.strip() for item in spec.split(',')]
+                if not entries or any(not item or item not in allowed_hiding for item in entries):
+                    raise ValueError('disallowed MLF.Primitive hiding list for ' + module)
+            if not qualified:
+                if spec is not None and not hiding:
+                    raise ValueError('mlf-haskell-v1 parity fixture requires direct import MLF.Primitive without import list')
+                has_direct_primitive = True
+    if not has_direct_primitive:
+        raise ValueError('mlf-haskell-v1 parity fixture requires direct import MLF.Primitive')
+
+    pos = body_start
+    while match := MLF_HASKELL_SCAN.search(source, pos):
+        token = match[0]
+        if token == '"':
+            pos = quoted_end(source, match.start())
+        elif token == '{-':
+            pos = block_end(source, match.start())
+        elif token.startswith("'"):
+            pos = match.end()
+        elif token[0] in OPERATORS:
+            if token.startswith('--') and set(token) == {'-'}:
+                nl = source.find('\n', match.end())
+                pos = len(source) if nl < 0 else nl + 1
+            else:
+                pos = match.end()
+        else:
+            if token in LEGACY_RESERVED_WORDS:
+                raise ValueError('reserved legacy keyword in mlf-haskell-v1: ' + token)
+            pos = match.end()
+
+
 def host_source(module, source):
+    profile, start = inspect_source(Path(*module.split('.')).with_suffix('.emlf'), source)
+    if profile == 'mlf-haskell-v1':
+        # Parity host fixtures in mlf-haskell-v1 declare their own MLF.Primitive
+        # imports explicitly (matching shared-haskell-v1) and compile verbatim
+        # under GHC without source rewriting or synthetic import injection.
+        validate_mlf_haskell_parity_fixture(module, source, start)
+        return MLF_HASKELL_PRAGMA + source
+    if profile != 'legacy-emlf-v1':
+        raise ValueError('unsupported parity fixture syntax profile: ' + profile)
     source = re.sub(r'^import Prelude hiding .*\n', '', source, flags=re.MULTILINE)
     hidden = {'Tests.Helpers': ' hiding (Eq, fail, fmap)', 'Tests.Oracle': ' hiding (fail)'}
     imports = 'import MLF.Primitive' + hidden.get(module, '') + '\n'

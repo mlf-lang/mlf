@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.SeparateBackends where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -17,21 +18,21 @@ import qualified Bootstrap.X.Parser as XP
 import Tests.Modules ()
 import Tests.Separate (separatePrograms, compileSeparateProgram, fixtureIdentity)
 import Tests.System
-import Prelude hiding (listDirectory)
+import MLF.Primitive hiding (listDirectory)
 
-separateBackendTests : B.Backends -> [] ((,) String (IO ()))
+separateBackendTests :: B.Backends -> [] ((,) String (IO ()))
 separateBackendTests backends = S.append
   (S.map (\(Quint label mode libraries source expected) -> (,) ("crate runtime: " ++ label) do
     result <- compileSeparateProgram mode libraries source
     objects <- B.rightCase result
     term <- B.rightCase (Artifact.linkObjects objects fixtureIdentity)
-    observed <- execute backends IOEntry (Input "" false) term
+    observed <- execute backends IOEntry (Input "" False) term
     B.rightCase (outcome observed)
     B.assertCase (H.eq (output observed) expected) (H.show observed)) separatePrograms)
   (S.append (S.map (\fixture -> case fixture of {Quint label _ _ _ _ -> (,) ("crate CLI: " ++ label) (cliProgram backends fixture)}) separatePrograms)
     ((:) ((,) "crate runtime: source-free metadata and semantic invalidation" (cliTests backends)) []))
 
-selectedCompiler : IO String
+selectedCompiler :: IO String
 selectedCompiler = do
   configured <- lookupEnv "MLF_BOOTSTRAP_COMPILER"
   selected <- case configured of {Just candidate -> return candidate; Nothing -> B.failCase "Native crate tests require MLF_BOOTSTRAP_COMPILER"}
@@ -59,11 +60,11 @@ compileSpec compiler file prefix = do
   return ()
 runTarget backends expected text = do
   term <- B.rightCase (XP.parseTerm "<crate CLI>" text)
-  observed <- execute backends IOEntry (Input "" false) term
+  observed <- execute backends IOEntry (Input "" False) term
   B.rightCase (outcome observed)
   B.assertCase (H.eq (output observed) expected) (H.show observed)
 
-cliProgram : B.Backends -> Quint String PreludeMode ([] ((,) String String)) String String -> IO ()
+cliProgram :: B.Backends -> Quint String PreludeMode ([] ((,) String String)) String String -> IO ()
 cliProgram backends (Quint _ mode libraries source expected) = withScratch (\directory -> do
   compiler <- selectedCompiler
   root <- B.rightCase (parseModule "Main.emlf" source)
@@ -85,7 +86,7 @@ cliProgram backends (Quint _ mode libraries source expected) = withScratch (\dir
   target <- command compiler ((:) "--link-crate" ((:) (prefix ++ ".mlfci") []))
   runTarget backends expected target)
 
-cliTests : B.Backends -> IO ()
+cliTests :: B.Backends -> IO ()
 cliTests backends = withScratch (\directory -> do
   compiler <- selectedCompiler
   let source = directory ++ "/Library.emlf"
@@ -129,7 +130,7 @@ cliTests backends = withScratch (\directory -> do
   compileMain
   report <- J.read (mainPrefix ++ ".queries")
   let groups = J.values (J.get "groups" report)
-  B.assertCase (J.equal (J.get "inferred_groups" report) (J.num 0) && S.not (S.null groups) && S.all (J.getBool "cached" false) groups) "unchanged upstream semantic schemes invalidated downstream inference"
+  B.assertCase (J.equal (J.get "inferred_groups" report) (J.num 0) && S.not (S.null groups) && S.all (J.getBool "cached" False) groups) "unchanged upstream semantic schemes invalidated downstream inference"
   buildLibrary "\"changed type\""
   reject compiler ((:) "--link-crate" ((:) (mainPrefix ++ ".mlfci") [])) "stale crate dependency interface"
   _ <- bind (Storage.writeRawAtomic (prefix ++ ".mlfci") originalInterface) B.rightCase
@@ -145,7 +146,7 @@ cliTests backends = withScratch (\directory -> do
 
 -- Preserve the acquired binary snapshot for exact restoration. Corruption is
 -- appended to a separate byte array, never to decoded or re-encoded text.
-appendCorruption : ByteArray -> IO ByteArray
+appendCorruption :: ByteArray -> IO ByteArray
 appendCorruption original = do
   size <- lengthByteArray original
   B.assertCase (size > 0) "compiled object snapshot is empty"

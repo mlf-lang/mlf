@@ -1,3 +1,4 @@
-let choose = (\x y -> x) : forall a. a -> a -> a in
-let id = \x -> x in
-choose id
+-- mlf:syntax mlf-haskell-v1
+let choose = (\x y -> x) :: forall a. a -> a -> a
+    id = \x -> x
+ in choose id

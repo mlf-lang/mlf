@@ -1,6 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module CoreSolverMain where
 import Bootstrap.Types
 import qualified Tests.CoreSolver as T
 import qualified Tests.CoreRunner as R
-main : IO ()
-main = R.main "core-solver" false 34 T.families
+main :: IO ()
+main = R.main "core-solver" False 34 T.families

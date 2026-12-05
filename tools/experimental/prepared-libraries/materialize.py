@@ -98,7 +98,10 @@ def main() -> None:
                 return substitutions[match[1]]
             return re.sub(r"\{\{([^{}]+)\}\}", replace, text)
 
-        root.write_text(expand(fixture["source"]))
+        def write_module(path: Path, source: str) -> None:
+            path.write_text("-- mlf:syntax mlf-haskell-v1\n" + expand(source))
+
+        write_module(root, fixture["source"])
         inputs.add(root)
         sources = {row["module"]: dict(row) for row in selected}
         for module, text in fixture.get("extra_modules", {}).items():
@@ -106,7 +109,7 @@ def main() -> None:
                 raise ValueError("extra module shadows a frozen registry module")
             target = directory / "extra" / (module.replace(".", "/") + ".emlf")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(expand(text))
+            write_module(target, text)
             sources[module] = dict(module=module, source_path=str(target), buffer_path=str(target))
             inputs.add(target)
         mutated = set()

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.TestSourceCache where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
@@ -6,7 +7,7 @@ import qualified Package.OS as O
 import qualified Tests.TestSources as TS
 import qualified Tests.Basic as H
 
-assertFiles : J.Json -> [] String -> IO ()
+assertFiles :: J.Json -> [] String -> IO ()
 assertFiles inputs expected = do
  paths <- S.mapM canonicalPath expected
  let files = J.get "files" inputs
@@ -15,7 +16,7 @@ assertFiles inputs expected = do
   hash <- fileDigest path
   H.assert (eqString hash (J.getText path "" files)) "source cache dependency digest differs from the resolved file") paths
 
-main : IO ()
+main :: IO ()
 main = H.withScratch (\directory -> do
  let local = directory ++ "/entry"
  let first = directory ++ "/first"

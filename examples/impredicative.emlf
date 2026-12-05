@@ -1,3 +1,4 @@
-let id = \x -> x in
-let use = \(f : forall a. a -> a) -> f f in
-use id
+-- mlf:syntax mlf-haskell-v1
+let id = \x -> x
+    use = \(f :: forall a. a -> a) -> f f
+ in use id

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.BenchmarkSuite where
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
@@ -9,50 +10,50 @@ import qualified Package.Benchmark as B
 import qualified Tests.Basic as H
 import qualified Tests.Bytes as Bytes
 import qualified Tests.NativeABI as ABI
-check : String -> IO () -> IO ()
+check :: String -> IO () -> IO ()
 check label action = do { action; Coverage.passed "harness" label; putStrLn ("PASS " ++ label) }
-rejectOutput : String -> Int -> String -> IO ()
+rejectOutput :: String -> Int -> String -> IO ()
 rejectOutput name size wrong = H.assert (S.not (B.validateOutput name size (B.textBytes wrong))) ("bad benchmark output accepted: " ++ name)
-fixture : String -> J.Json -> J.Json
+fixture :: String -> J.Json -> J.Json
 fixture name manifest = S.fromMaybe (panic "missing benchmark workload") (S.find (\w -> eqString name (V.text "name" w)) (V.array "workloads" manifest))
 -- Each entry retains the original check and action. The final CLI case also
 -- retains its unlabelled invalid-configuration controls before family completion.
-cases : J.Json -> [] ((,) String (IO ()))
+cases :: J.Json -> [] ((,) String (IO ()))
 cases manifest = S.concat ((:) runnerContractCases ((:) (initialCases manifest) ((:) (provenanceCases manifest) ((:) (operationalCases manifest) ((:) buildFailureCases ((:) (S.map (\((,) label action) -> (,) label (check label action)) ABI.suite) []))))))
 
 -- These call the same domain operations as the real benchmark CLI. Local
 -- names, case syntax, helper order and runner formatting are not expectations.
-runnerContractCases : [] ((,) String (IO ()))
+runnerContractCases :: [] ((,) String (IO ()))
 runnerContractCases = S.map (\((,) label action) -> (,) label (check label action))
  ((:) ((,) "test_runner_modes_preserve_limits_and_reject_invalid_options" runnerOptionChecks)
  ((:) ((,) "test_runner_optional_package_maps_preserve_dependency_pins" runnerPackageChecks)
  ((:) ((,) "test_runner_reports_distinguish_correctness_from_performance" runnerReportChecks) [])))
 
-runnerOptionChecks : IO ()
+runnerOptionChecks :: IO ()
 runnerOptionChecks = do
  let expect arguments checkOnly limits selected = do
       (,,) actualMode actualLimits actualSelected <- H.right (B.runnerOptions arguments)
       expectedLimits <- H.right (J.parse limits)
       H.assert (H.eq actualMode checkOnly && J.equal actualLimits expectedLimits && S.eqList eqString actualSelected selected) "benchmark options changed meaning"
- expect [] false "{\"compilation\":5,\"runtime\":2}" []
- expect ((:) "--check-only" []) true "{\"compilation\":5,\"runtime\":2}" []
- expect (O.words "3.14159265358979 0.25 reverse-complement binary-trees") false "{\"compilation\":3.14159265358979,\"runtime\":0.25}" (O.words "reverse-complement binary-trees")
+ expect [] False "{\"compilation\":5,\"runtime\":2}" []
+ expect ((:) "--check-only" []) True "{\"compilation\":5,\"runtime\":2}" []
+ expect (O.words "3.14159265358979 0.25 reverse-complement binary-trees") False "{\"compilation\":3.14159265358979,\"runtime\":0.25}" (O.words "reverse-complement binary-trees")
  S.mapM_ (\arguments -> H.assert (S.isLeft (B.runnerOptions (O.words arguments))) ("invalid benchmark options accepted: " ++ arguments))
   ((:) "--unknown" ((:) "2" ((:) "--check-only binary-trees" ((:) "--check-only 5" ((:) "5 2 --check-only" ((:) "0 2" ((:) "NaN 2" ((:) "Infinity 2" ((:) "1 -2" ((:) "1 2 unknown" ((:) "1 2 binary-trees binary-trees" [])))))))))))
  calls <- newIntArray 2 0
  let mark index = do { n <- readIntArray calls index; writeIntArray calls index (n + 1) }
  let correctness = do { mark 0; return (J.str "correctness") }
  let measured = do { mark 1; return ((,) (J.str "measured") ((:) (J.str "timing") [])) }
- checked <- B.runWorkloadMode true correctness measured
+ checked <- B.runWorkloadMode True correctness measured
  firstCount <- readIntArray calls 0
  secondCount <- readIntArray calls 1
  H.assert (firstCount == 1 && secondCount == 0 && J.equal (S.fst checked) (J.str "correctness") && S.null (S.snd checked)) "correctness-only mode executed measurements"
- timed <- B.runWorkloadMode false correctness measured
+ timed <- B.runWorkloadMode False correctness measured
  firstCount <- readIntArray calls 0
  secondCount <- readIntArray calls 1
  H.assert (firstCount == 1 && secondCount == 1 && J.equal (S.fst timed) (J.str "measured") && J.equal (J.Array (S.snd timed)) (J.stringArray ((:) "timing" []))) "measured mode skipped or repeated its workload"
 
-runnerPackageChecks : IO ()
+runnerPackageChecks :: IO ()
 runnerPackageChecks = do
  absent <- H.right (B.packageRequirements ((:) J.empty []))
  H.assert (S.null absent) "absent optional package maps are not empty"
@@ -62,30 +63,30 @@ runnerPackageChecks = do
  first <- H.right (J.parse "{\"pkg_config\":{\"c\":[\"example\"],\"mlf\":[\"example\"]},\"pkg_config_versions\":{\"example\":\"1.2\"},\"pkg_config_headers\":{\"example\":[\"first.h\"]}}")
  second <- H.right (J.parse "{\"pkg_config\":{\"mlf\":[\"example\"]},\"pkg_config_versions\":{\"example\":\"1.2\"},\"pkg_config_headers\":{\"example\":[\"first.h\",\"second.h\"]}}")
  resolved <- H.right (B.packageRequirements ((:) first ((:) J.empty ((:) second []))))
- H.assert (case resolved of { (:) ((,,) name version headers) [] -> eqString name "example" && eqString version "1.2" && S.eqList eqString headers (O.words "first.h second.h"); _ -> false }) "package requirements lost pins, headers or deduplication"
+ H.assert (case resolved of { (:) ((,,) name version headers) [] -> eqString name "example" && eqString version "1.2" && S.eqList eqString headers (O.words "first.h second.h"); _ -> False }) "package requirements lost pins, headers or deduplication"
  withoutHeaders <- H.right (B.packageRequirements ((:) (V.remove "pkg_config_headers" first) []))
- H.assert (case withoutHeaders of { (:) ((,,) _ _ headers) [] -> S.null headers; _ -> false }) "absent header map is not empty"
+ H.assert (case withoutHeaders of { (:) ((,,) _ _ headers) [] -> S.null headers; _ -> False }) "absent header map is not empty"
  let wrongVersion = J.set "pkg_config_versions" (J.Object ((:) ((,) "example" (J.str "2.0")) [])) second
  H.assert (S.isLeft (B.packageRequirements ((:) first ((:) wrongVersion []))) && S.isLeft (B.packageRequirements ((:) (V.remove "pkg_config_versions" first) []))) "missing or conflicting package pin accepted"
  S.mapM_ (\field -> S.mapM_ (\wrong -> H.assert (S.isLeft (B.packageRequirements ((:) (J.set field wrong first) []))) ("malformed optional map accepted: " ++ field))
-   ((:) J.Null ((:) (J.str "wrong") ((:) (J.Array []) ((:) (J.Boolean false) ((:) (J.num 0) [])))))) (O.words "pkg_config pkg_config_versions pkg_config_headers")
+   ((:) J.Null ((:) (J.str "wrong") ((:) (J.Array []) ((:) (J.Boolean False) ((:) (J.num 0) [])))))) (O.words "pkg_config pkg_config_versions pkg_config_headers")
  S.mapM_ (\source -> do { malformed <- H.right (J.parse source); H.assert (S.isLeft (B.packageRequirements ((:) malformed []))) "malformed package map entry accepted" })
   ((:) "{\"pkg_config\":{\"c\":null}}" ((:) "{\"pkg_config\":{\"c\":[1]}}" ((:) "{\"pkg_config_versions\":{\"example\":1}}" ((:) "{\"pkg_config_headers\":{\"example\":\"header.h\"}}" ((:) "{\"pkg_config_headers\":{\"example\":[false]}}" [])))))
 
-runnerReportChecks : IO ()
+runnerReportChecks :: IO ()
 runnerReportChecks = do
  row <- H.right (J.parse "{\"benchmark\":\"fixture\",\"status\":\"correctness-passed\",\"check_inputs\":[1]}")
- correctness <- H.right (B.runnerReport true 7 ((:) row []) [])
+ correctness <- H.right (B.runnerReport True 7 ((:) row []) [])
  expected <- H.right (J.parse "{\"status\":\"correctness-passed\",\"implementation\":\"MLF\",\"runs\":0,\"benchmarks\":[{\"benchmark\":\"fixture\",\"status\":\"correctness-passed\",\"check_inputs\":[1]}],\"performance_checks\":[],\"mode\":\"check-only\",\"performance_checked\":false}")
  H.assert (J.equal correctness expected) "correctness-only report fabricated measurement claims"
  passed <- H.right (J.parse "{\"benchmark\":\"fixture\",\"passed\":true,\"mlf_over_c\":0.25}")
- measured <- H.right (B.runnerReport false 7 ((:) row []) ((:) passed []))
+ measured <- H.right (B.runnerReport False 7 ((:) row []) ((:) passed []))
  H.assert (eqString (V.text "status" measured) "passed" && V.int "runs" measured == 7 && J.equal (J.get "performance_checks" measured) (J.Array ((:) passed [])) && S.not (J.has "mode" measured) && S.not (J.has "performance_checked" measured)) "measured report lost its actual samples or claims"
- failed <- H.right (B.runnerReport false 7 ((:) row []) ((:) passed ((:) (J.set "passed" (J.Boolean false) passed) [])))
+ failed <- H.right (B.runnerReport False 7 ((:) row []) ((:) passed ((:) (J.set "passed" (J.Boolean False) passed) [])))
  H.assert (eqString (V.text "status" failed) "failed") "failed performance check reported success"
- H.assert (S.isLeft (B.runnerReport true 7 ((:) row []) ((:) passed []))) "correctness-only report accepted performance checks"
+ H.assert (S.isLeft (B.runnerReport True 7 ((:) row []) ((:) passed []))) "correctness-only report accepted performance checks"
 
-initialCases : J.Json -> [] ((,) String (IO ()))
+initialCases :: J.Json -> [] ((,) String (IO ()))
 initialCases manifest =
  (:) ((,) "test_performance_limits_apply_to_every_workload_and_include_boundary" (do
   check "test_performance_limits_apply_to_every_workload_and_include_boundary" (do
@@ -94,9 +95,9 @@ initialCases manifest =
    let rows = S.map (\name -> J.Object ((:) ((,) "benchmark" (J.str name)) ((:) ((,) "languages" entries) []))) V.workloads
    let targets = J.Object ((:) ((,) "compilation" (J.num 5)) ((:) ((,) "runtime" (J.num 2)) []))
    let checks = B.performanceChecks rows targets
-   H.assert (S.length V.workloads == 10 && S.length checks == 20 && S.all (J.getBool "passed" false) checks) "limits omitted a workload or excluded boundary"
+   H.assert (S.length V.workloads == 10 && S.length checks == 20 && S.all (J.getBool "passed" False) checks) "limits omitted a workload or excluded boundary"
    let slower = S.map (V.update (O.words "languages mlf runtime median_wall_seconds") (\_ -> J.num 3)) rows
-   H.assert (S.any (\check -> S.not (J.getBool "passed" true check)) (B.performanceChecks slower targets)) "above-limit timing passed")
+   H.assert (S.any (\check -> S.not (J.getBool "passed" True check)) (B.performanceChecks slower targets)) "above-limit timing passed")
  )) ((:) ((,) "test_invalid_performance_limits_fail_before_tools" (do
   check "test_invalid_performance_limits_fail_before_tools" (S.mapM_ (\value -> H.assert (S.not (B.validateLimits (J.Object ((:) ((,) "runtime" value) [])))) "invalid limit accepted") ((:) (J.num 0) ((:) (J.num (-1)) ((:) (J.Number "NaN") ((:) (J.Number "Infinity") [])))))
  )) ((:) ((,) "test_binary_tree_oracle_defaults" (do
@@ -194,11 +195,11 @@ initialCases manifest =
    S.mapM_ (rejectOutput "fannkuch-redux" 7) ((:) "-228\nPfannkuchen(7) = 16" ((:) "228\nPfannkuchen(7) = 15" ((:) "228\nPfannkuchen(8) = 16" ((:) "228 16" ((:) "" []))))))
  )) ([]))))))))))))))))))
 
-abs : Double -> Double
+abs :: Double -> Double
 abs x = if ltDouble x 0.0 then subDouble 0.0 x else x
 
 
-provenanceCases : J.Json -> [] ((,) String (IO ()))
+provenanceCases :: J.Json -> [] ((,) String (IO ()))
 provenanceCases manifest =
  (:) ((,) "test_vendored_adaptation_patches_reconstruct_build_sources" (do
   check "test_vendored_adaptation_patches_reconstruct_build_sources" (S.mapM_ (\work -> S.mapM_ (\((,) language info) ->
@@ -227,7 +228,7 @@ provenanceCases manifest =
  )) ([])))
 
 configuration = J.Object ((:) ((,) "runs" (J.num 5)) ((:) ((,) "timeout" (J.num 10)) ((:) ((,) "languages" (J.Object (S.map (\name -> (,) name J.empty) V.languages))) ((:) ((,) "maximum_mlf_c_ratios" (J.Object ((:) ((,) "compilation" (J.num 5)) ((:) ((,) "runtime" (J.num 2)) [])))) []))))
-operationalCases : J.Json -> [] ((,) String (IO ()))
+operationalCases :: J.Json -> [] ((,) String (IO ()))
 operationalCases manifest =
  (:) ((,) "test_native_compiler_identification_uses_public_cli_and_exact_binary" (do
   check "test_native_compiler_identification_uses_public_cli_and_exact_binary" (H.withScratch (\directory -> do
@@ -311,7 +312,7 @@ operationalCases manifest =
    let times n = J.Object ((:) ((,) "compilation" (J.Object ((:) ((,) "median_wall_seconds" (J.num n)) []))) [])
    let row = J.Object ((:) ((,) "benchmark" (J.str "binary-trees")) ((:) ((,) "languages" (J.Object ((:) ((,) "c" (times 2)) ((:) ((,) "mlf" (times 1)) [])))) []))
    let checks = B.performanceChecks ((:) row []) (J.Object ((:) ((,) "compilation" (J.num 5)) []))
-   H.assert (eqDouble (V.double 0.0 (J.get "mlf_over_c" (S.head checks))) 0.5 && J.getBool "passed" false (S.head checks)) "C-relative ratio was clamped" )
+   H.assert (eqDouble (V.double 0.0 (J.get "mlf_over_c" (S.head checks))) 0.5 && J.getBool "passed" False (S.head checks)) "C-relative ratio was clamped" )
  )) ((:) ((,) "test_failure_replaces_stale_success_and_no_measurement_starts" (do
   check "test_failure_replaces_stale_success_and_no_measurement_starts" (H.withScratch (\directory -> do
    let report = directory ++ "/report.json"
@@ -326,7 +327,7 @@ operationalCases manifest =
    calls <- newIntArray 1 0
    result <- B.runGuarded (directory ++ "/report.json") (mutation configuration) (do { writeIntArray calls 0 1; return (Right ()) })
    n <- readIntArray calls 0
-   H.assert (S.isLeft result && n == 0) "invalid CLI called tools") ((:) (J.set "runs" (J.num 0)) ((:) (J.set "timeout" (J.num 0)) ((:) (J.set "size" (J.num 0)) ((:) (\doc -> J.set "compile_only" (J.Boolean true) (J.set "runtime_only" (J.Boolean true) doc)) []))))))
+   H.assert (S.isLeft result && n == 0) "invalid CLI called tools") ((:) (J.set "runs" (J.num 0)) ((:) (J.set "timeout" (J.num 0)) ((:) (J.set "size" (J.num 0)) ((:) (\doc -> J.set "compile_only" (J.Boolean True) (J.set "runtime_only" (J.Boolean True) doc)) []))))))
   H.withScratch (\directory -> S.mapM_ (\config -> do
    calls <- newIntArray 1 0
    result <- B.runGuarded (directory ++ "/report.json") config (do { writeIntArray calls 0 1; return (Right ()) })
@@ -343,7 +344,7 @@ operationalCases manifest =
 
 -- A syscall may report EPERM even though the required process group exists.
 -- Exercise the real transport with that result injected, for both APIs.
-processGroupRace : String -> IO ()
+processGroupRace :: String -> IO ()
 processGroupRace directory = do
  let helper = directory ++ "/group-race"
  O.run "" (S.append (O.words "clang -O2 -std=c11 -Dsetpgid=mlf_test_setpgid tests/native/host_support.c tests/native/process_group_fixture.c -o") ((:) helper []))
@@ -360,20 +361,20 @@ processGroupRace directory = do
  H.assert (V.int "exit_code" sample == 0 && V.int "remaining_children" sample == 0) "pipeline process group cleanup failed"
  setEnv "MLF_TEST_HOST_SUPPORT" original
 
-buildFailureCases : [] ((,) String (IO ()))
+buildFailureCases :: [] ((,) String (IO ()))
 buildFailureCases = S.append splitRuntimeCases existingBuildFailureCases
 
 -- Each mock producer rendezvous with the other independent producers and
 -- writes distinct bytes. The link process consumes all three completed files;
 -- successful stage metadata alone cannot make these controls pass.
-splitRuntimeMode : String -> IO ()
+splitRuntimeMode :: String -> IO ()
 splitRuntimeMode mode = do
  unsetEnv "MLF_BENCH_STREAM_LINK"
  unsetEnv "MLF_BENCH_STREAM_LLVM"
  if eqString mode "ordinary" then return () else setEnv "MLF_BENCH_STREAM_LLVM" "1"
  if eqString mode "prestarted" then setEnv "MLF_BENCH_STREAM_LINK" "1" else return ()
 
-withSplitRuntime : (String -> String -> IO ()) -> IO ()
+withSplitRuntime :: (String -> String -> IO ()) -> IO ()
 withSplitRuntime action = H.withScratch (\directory -> do
  exe <- getExecutablePath
  let compiler = directory ++ "/mock"
@@ -388,7 +389,7 @@ withSplitRuntime action = H.withScratch (\directory -> do
  unsetEnv "MLF_BENCH_SPLIT_RUNTIME"
  unsetEnv "MLF_MOCK_BUILD")
 
-splitRuntimeCases : [] ((,) String (IO ()))
+splitRuntimeCases :: [] ((,) String (IO ()))
 splitRuntimeCases =
  (:) ((,) "test_split_runtime_compiles_independent_objects_before_linking" (do
   check "test_split_runtime_compiles_independent_objects_before_linking" (withSplitRuntime (\directory compiler ->
@@ -439,7 +440,7 @@ splitRuntimeCases =
      unsetEnv failure) (O.words "runtime runtime-supervisor")) (O.words "ordinary stream prestarted")))
  )) [])
 
-existingBuildFailureCases : [] ((,) String (IO ()))
+existingBuildFailureCases :: [] ((,) String (IO ()))
 existingBuildFailureCases =
  (:) ((,) "test_prestarted_link_waits_for_complete_objects_and_reaps_failed_producers" (do
   check "test_prestarted_link_waits_for_complete_objects_and_reaps_failed_producers" (H.withScratch (\directory -> do
@@ -516,7 +517,7 @@ existingBuildFailureCases =
     ran <- fileExists blocked
     let pid = V.int "pid" (S.head (V.array "stages" observed))
     group <- O.exec "" ((:) "/bin/sh" ((:) "-c" ((:) "kill -0 -\"$1\"" ((:) "check-group" ((:) (showInt pid) []))))) "" (directory ++ "/group.out") (directory ++ "/group.err") 5
-    H.assert (S.isLeft result && S.not ran && V.int "remaining_children" observed == 0 && group /= 0 && ltDouble (V.double 0.0 (J.get "wall_seconds" observed)) 3.0) "blocked FIFO leaked a process group or started its dependent stage") ((:) true ((:) false []))))
+    H.assert (S.isLeft result && S.not ran && V.int "remaining_children" observed == 0 && group /= 0 && ltDouble (V.double 0.0 (J.get "wall_seconds" observed)) 3.0) "blocked FIFO leaked a process group or started its dependent stage") ((:) True ((:) False []))))
  )) ((:) ((,) "test_llvm_emission_time_is_included_and_build_directory_is_fresh" (do
   check "test_llvm_emission_time_is_included_and_build_directory_is_fresh" (H.withScratch (\directory -> do
    exe <- getExecutablePath
@@ -557,7 +558,7 @@ existingBuildFailureCases =
     result <- B.runPipeline directory (if fails then 5.0 else 0.2) pipeline
     observed <- J.read (directory ++ "/pipeline.json")
     started <- fileExists blocked
-    H.assert (S.isLeft result && S.not started && V.int "remaining_children" observed == 0 && ltDouble (V.double 0.0 (J.get "wall_seconds" observed)) 3.0) "pipeline failure ran a dependent stage or leaked a child") ((:) true ((:) false []))))
+    H.assert (S.isLeft result && S.not started && V.int "remaining_children" observed == 0 && ltDouble (V.double 0.0 (J.get "wall_seconds" observed)) 3.0) "pipeline failure ran a dependent stage or leaked a child") ((:) True ((:) False []))))
  )) ((:) ((,) "test_native_driver_preserves_existing_executable_on_failure" (do
   check "test_native_driver_preserves_existing_executable_on_failure" (H.withScratch (\directory -> do
    compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"

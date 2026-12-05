@@ -1,5 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
 
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Map as M
@@ -10,35 +12,35 @@ import qualified Bootstrap.X.Check as C
 import qualified Bootstrap.X.Parser as P
 import qualified Bootstrap.X.Pretty as Pretty
 
-assert : Bool -> String -> IO ()
+assert :: Bool -> String -> IO ()
 assert good message = if good then ioReturn () else do
   putErr ("target port: " ++ message ++ "\n")
   exitWith 1
 
-acceptType : XTerm -> XType -> Bool
+acceptType :: XTerm -> XType -> Bool
 acceptType term expected = case C.checkClosed term of
-  Left _ -> false
+  Left _ -> False
   Right actual -> T.alphaEq actual expected
 
-reject : XTerm -> Bool
+reject :: XTerm -> Bool
 reject term = case C.checkClosed term of
-  Left _ -> true
-  Right _ -> false
+  Left _ -> True
+  Right _ -> False
 
-roundtrip : XTerm -> Bool
+roundtrip :: XTerm -> Bool
 roundtrip term = case P.parseTerm "<roundtrip>" (Pretty.prettyTerm term) of
-  Left _ -> false
+  Left _ -> False
   Right parsed -> X.equalErased (X.erase term) (X.erase parsed) && case C.checkClosed term of
     Left _ -> reject parsed
     Right expected -> acceptType parsed expected
 
 doubleRoundtrip bits = case P.parseTerm "<double roundtrip>" (Pretty.prettyTerm (XDoubleTerm (doubleFromBits bits))) of
   Right (XDoubleTerm actual) -> doubleToBits actual == bits
-  _ -> false
+  _ -> False
 
 rejectNonFinite bits = case P.parseTerm "<non-finite roundtrip>" (Pretty.prettyTerm (XDoubleTerm (doubleFromBits bits))) of
   Right (XDoubleTerm actual) -> doubleToBits actual == bits && reject (XDoubleTerm actual)
-  _ -> false
+  _ -> False
 
 intType = XCon "Int" []
 boolType = XCon "Bool" []
@@ -49,7 +51,7 @@ identity = XTypeAbs v XBot (XAbs n (XVar v) (XVarTerm n))
 identityType = XForall v XBot (XArrow (XVar v) (XVar v))
 constant = XIntTerm 42
 
-quantified : Int -> Int -> XType -> XType
+quantified :: Int -> Int -> XType -> XType
 quantified count offset body =
   if count == 0 then body else
     let next = XForall (XTyVar (offset + count)) XBot body in

@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Gate.CompletionInterface (ModelCompletion, newCompletion, resolve, observe) where
 
 -- Type-only model, deliberately not an implementation. Allocation is bottom.
@@ -5,11 +6,11 @@ module Gate.CompletionInterface (ModelCompletion, newCompletion, resolve, observ
 -- interface without introducing any unsafe conversion or primitive.
 data ModelCompletion a = ModelCompletion (a -> IO ()) (IO a)
 
-newCompletion : forall a. IO (ModelCompletion a)
+newCompletion :: forall a. IO (ModelCompletion a)
 newCompletion = panic "type-only completion allocation must not execute"
 
-resolve : forall a. ModelCompletion a -> a -> IO ()
+resolve :: forall a. ModelCompletion a -> a -> IO ()
 resolve (ModelCompletion write read) = write
 
-observe : forall a. ModelCompletion a -> IO a
+observe :: forall a. ModelCompletion a -> IO a
 observe (ModelCompletion write read) = read

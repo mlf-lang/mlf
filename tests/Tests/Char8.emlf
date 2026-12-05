@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.Char8 where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S

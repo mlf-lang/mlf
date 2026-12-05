@@ -1,6 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.PackageResolver where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Tests.Coverage as Coverage
 import qualified Bootstrap.Std as S
@@ -50,13 +50,13 @@ withResolver selected action = Sys.withScratch (\directory -> do
  if needsLeft then do { make r "left" "Left" ((:) ((,) "base" "../base") []) "import Base"; return () } else return ()
  action r)
 
-cases : Resolver -> [] C.Case
+cases :: Resolver -> [] C.Case
 cases r =
  let directory = root r in
  let tool = manager r in
  [ check "test_local_dependency_plan" (do
   app <- A.liftIO (make r "app" "App" ((:) ((,) "base" "../base") []) "import Base")
-  text <- plan r app true ""
+  text <- plan r app True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (J.equal (J.get "modules" doc) (J.stringArray ((:) "Base" ((:) "App" [])))) "package ordering changed")
  , check "test_dependency_paths_are_manifest_relative" (do
@@ -65,14 +65,14 @@ cases r =
   let away = Resolver (elsewhere ++ "/current") tool
   A.liftIO (O.mkdir (root away))
   ignored <- A.liftIO (make (Resolver elsewhere tool) "base" "Decoy" [] "")
-  text <- plan away app true ""
+  text <- plan away app True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (J.equal (J.get "modules" doc) (J.stringArray ((:) "Base" ((:) "Relative" [])))) "dependency resolved relative to the working directory")
  , check "test_diamond_and_canonical_symlink" (do
   A.liftIO (O.run "" ((:) "/bin/ln" ((:) "-s" ((:) (directory ++ "/base") ((:) (directory ++ "/base-link") [])))))
   right <- A.liftIO (make r "right" "Right" ((:) ((,) "base" "../base-link") []) "import Base")
   top <- A.liftIO (make r "diamond" "Diamond" ((:) ((,) "left" "../left") ((:) ((,) "right" "../right") [])) "import Left\nimport Right")
-  text <- plan r top true ""
+  text <- plan r top True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (S.length (J.values (J.get "packages" doc)) == 4) "diamond dependency duplicated"
   A.assert (J.equal (J.Array (S.map (J.get "name") (J.values (J.get "packages" doc)))) (J.stringArray ((:) "base" ((:) "left" ((:) "right" ((:) "diamond" [])))))) "diamond package ordering changed"
@@ -80,7 +80,7 @@ cases r =
  , check "test_package_cycle" (do
   a <- A.liftIO (make r "cycle-a" "CycleA" ((:) ((,) "cycle-b" "../cycle-b") []) "")
   b <- A.liftIO (make r "cycle-b" "CycleB" ((:) ((,) "cycle-a" "../cycle-a") []) "")
-  plan r a false "dependency cycle"
+  plan r a False "dependency cycle"
   first <- A.liftIO (canonicalPath a)
   second <- A.liftIO (canonicalPath b)
   error <- A.liftIO (readFile (directory ++ "/resolver-command.stderr"))
@@ -88,79 +88,79 @@ cases r =
  , check "test_symlink_dependency_cycle" (do
   a <- A.liftIO (make r "symlink-cycle" "Cycle" ((:) ((,) "symlink-cycle" "../cycle-alias") []) "")
   A.liftIO (O.run "" ((:) "/bin/ln" ((:) "-s" ((:) (directory ++ "/symlink-cycle") ((:) (directory ++ "/cycle-alias") [])))))
-  plan r a false "dependency cycle")
+  plan r a False "dependency cycle")
  , check "test_missing_dependency" (do
   a <- A.liftIO (make r "missing-dep" "Missing" ((:) ((,) "missing" "../does-not-exist") []) "")
-  plan r a false "canonical path")
+  plan r a False "canonical path")
  , check "test_dependency_key_must_match_identity" (do
   app <- A.liftIO (make r "bad-key" "BadKey" ((:) ((,) "wrong" "../base") []) "")
-  plan r app false "resolves to package base")
+  plan r app False "resolves to package base")
  , check "test_duplicate_module_and_package_identity" (do
   a <- A.liftIO (make r "same-a" "Shared" [] "")
   b <- A.liftIO (make r "same-b" "Shared" ((:) ((,) "same-a" "../same-a") []) "")
-  plan r b false "multiple packages"
+  plan r b False "multiple packages"
   A.liftIO (modify b (J.set "name" (J.str "same-a")))
-  plan r b false "multiple local paths")
+  plan r b False "multiple local paths")
  , check "test_direct_dependency_visibility" (do
   mid <- A.liftIO (make r "mid" "Mid" ((:) ((,) "base" "../base") []) "import Base")
   top <- A.liftIO (make r "top" "Top" ((:) ((,) "mid" "../mid") []) "import Base")
-  plan r top false "direct dependency")
+  plan r top False "direct dependency")
  , check "test_module_cycle" (do
   app <- A.liftIO (make r "module-cycle" "A" [] "import B")
   A.liftIO (writeFile (directory ++ "/module-cycle/B.emlf") "module B where\nimport A\ny = 2\n")
   A.liftIO (modify app (\doc -> J.set "library" (J.Object ((:) ((,) "modules" (J.Object ((:) ((,) "A" (J.str "Source.emlf")) ((:) ((,) "B" (J.str "B.emlf")) [])))) [])) doc))
-  text <- plan r app true ""
+  text <- plan r app True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (S.length (J.values (J.get "modules" doc)) == 2) "cyclic module discovery duplicated a namespace"
   A.assert (S.length (J.values (J.get "crates" doc)) == 1) "module cycle split one library into multiple compilation units")
  , check "test_manifest_module_identity" (do
   app <- A.liftIO (make r "wrong-module" "A" [] "")
   A.liftIO (modify app (J.set "library" (J.Object ((:) ((,) "modules" (J.Object ((:) ((,) "Other" (J.str "Source.emlf")) []))) []))))
-  plan r app false "manifest declares Other, source declares A")
+  plan r app False "manifest declares Other, source declares A")
  , check "test_source_escape_and_symlink" (do
   app <- A.liftIO (make r "escape" "A" [] "")
   A.liftIO (writeFile (directory ++ "/Outside.emlf") "module A where\nx = 1\n")
   A.liftIO (O.run "" ((:) "/bin/ln" ((:) "-s" ((:) (directory ++ "/Outside.emlf") ((:) (directory ++ "/escape/link.emlf") [])))))
   S.mapM_ (\name -> do
    A.liftIO (modify app (J.set "library" (J.Object ((:) ((,) "modules" (J.Object ((:) ((,) "A" (J.str name)) []))) []))))
-   plan r app false "outside package") ((:) "../Outside.emlf" ((:) "link.emlf" [])))
+   plan r app False "outside package") ((:) "../Outside.emlf" ((:) "link.emlf" [])))
  , check "test_lock_tracks_content" (do
   app <- A.liftIO (make r "locked" "Locked" [] "")
-  before <- plan r app true ""
+  before <- plan r app True ""
   A.liftIO (writeFile (directory ++ "/locked/Source.emlf") "module Locked where\nvalue = 2\n")
-  after <- plan r app true ""
+  after <- plan r app True ""
   A.assert (S.not (eqString before after)) "source edit did not affect plan"
-  command r app ((:) "lock" []) true ""
-  command r app ((:) "--locked" ((:) "plan" [])) true ""
+  command r app ((:) "lock" []) True ""
+  command r app ((:) "--locked" ((:) "plan" [])) True ""
   A.liftIO (writeFile (directory ++ "/locked/Source.emlf") "module Locked where\nvalue = 3\n")
-  command r app ((:) "--locked" ((:) "plan" [])) true ""
+  command r app ((:) "--locked" ((:) "plan" [])) True ""
   locked <- A.liftIO (fileExists (directory ++ "/locked/mlf.lock"))
   A.assert (S.not locked) "local graph wrote a dependency lock")
  , check "test_unknown_and_duplicate_fields" (do
   app <- A.liftIO (make r "unknown" "Unknown" [] "")
   A.liftIO (modify app (J.set "dependecies" J.empty))
-  plan r app false "unknown field"
+  plan r app False "unknown field"
   A.liftIO (writeFile app "{\"name\":\"a\",\"name\":\"b\"}")
-  plan r app false "duplicate JSON key")
+  plan r app False "duplicate JSON key")
  , check "test_invalid_manifest_shapes" (S.mapM_ (\mutation -> do
   app <- A.liftIO (make r "invalid" "Invalid" [] "")
   A.liftIO (modify app mutation)
-  plan r app false "") ((:) (J.set "format" (J.Boolean true)) ((:) (J.set "executables" (J.Object ((:) ((,) "a" J.Null) []))) ((:) (J.set "tests" (J.Object ((:) ((,) "a" (J.Object ((:) ((,) "command" (J.Array [])) []))) []))) ((:) (J.set "tests" (J.Object ((:) ((,) "a" (J.Object ((:) ((,) "main" (J.str "Source.emlf")) []))) []))) ((:) (J.set "dependencies" (J.Object ((:) ((,) "remote" (J.Object ((:) ((,) "url" (J.str "https://invalid.example")) []))) []))) []))))))
+  plan r app False "") ((:) (J.set "format" (J.Boolean True)) ((:) (J.set "executables" (J.Object ((:) ((,) "a" J.Null) []))) ((:) (J.set "tests" (J.Object ((:) ((,) "a" (J.Object ((:) ((,) "command" (J.Array [])) []))) []))) ((:) (J.set "tests" (J.Object ((:) ((,) "a" (J.Object ((:) ((,) "main" (J.str "Source.emlf")) []))) []))) ((:) (J.set "dependencies" (J.Object ((:) ((,) "remote" (J.Object ((:) ((,) "url" (J.str "https://invalid.example")) []))) []))) []))))))
  , check "test_real_parser_handles_multiline_imports_and_comments" (do
   base <- A.liftIO (make r "real" "Real.Library" [] "")
   app <- A.liftIO (make r "parser" "A" ((:) ((,) "real" "../real") []) "")
   A.liftIO (writeFile (directory ++ "/parser/Source.emlf") "{- module Fake where {- import Missing -} -}\nmodule A where {\nimport\n qualified\n Real.Library\n as Alias (value);\n-- import Ignored\nvalue = \"import Not.Real\" }\n")
-  text <- plan r app true ""
+  text <- plan r app True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (J.equal (J.get "modules" doc) (J.stringArray ((:) "Real.Library" ((:) "A" [])))) "parser treated comments or strings as imports")
  , check "test_truncated_source_rejected" (do
   app <- A.liftIO (make r "truncated" "Truncated" [] "")
-  S.mapM_ (\source -> do { A.liftIO (writeFile (directory ++ "/truncated/Source.emlf") source); plan r app false "" }) ((:) "{- open {- nested -}" ((:) "module Truncated where\nvalue = \"open" [])))
+  S.mapM_ (\source -> do { A.liftIO (writeFile (directory ++ "/truncated/Source.emlf") source); plan r app False "" }) ((:) "{- open {- nested -}" ((:) "module Truncated where\nvalue = \"open" [])))
  , check "test_json_unicode_and_invalid_tokens" (do
   app <- A.liftIO (make r "unicode" "Unicode" [] "")
   A.liftIO (O.move (directory ++ "/unicode/Source.emlf") (directory ++ "/unicode/λ😀.emlf"))
   A.liftIO (modify app (J.set "library" (J.Object ((:) ((,) "modules" (J.Object ((:) ((,) "Unicode" (J.str "λ😀.emlf")) []))) []))))
-  text <- plan r app true ""
+  text <- plan r app True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (J.has "λ😀.emlf" (J.get "sources" (S.head (J.values (J.get "packages" doc))))) "Unicode source path lost"
   -- Query reports contain thousands of records and long stable identities.
@@ -174,16 +174,16 @@ cases r =
   let groups = J.values (J.get "groups" parsed)
   A.assert (S.length groups == 2048 && J.equal (J.get "members" (S.last groups)) (J.stringArray ((:) member []))) "large JSON query records changed"
   A.assert (eqString (J.text (J.get "long" parsed)) longText && eqString (J.text (J.get "escaped" parsed)) "\"\\/\b\f\n\r\tλ😀") "JSON string chunks or escapes changed"
-  A.assert (J.equal (J.get "count" (S.head groups)) (J.Number "-12.5E+3") && J.equal (J.get "missing" (S.head groups)) J.Null && J.getBool "ok" false parsed && S.not (J.getBool "cached" true (S.last groups))) "JSON literal or number parsing changed"
+  A.assert (J.equal (J.get "count" (S.head groups)) (J.Number "-12.5E+3") && J.equal (J.get "missing" (S.head groups)) J.Null && J.getBool "ok" False parsed && S.not (J.getBool "cached" True (S.last groups))) "JSON literal or number parsing changed"
   roundtrip <- A.right (\message -> message) (J.parse (J.render parsed))
   A.assert (J.equal (J.get "long" roundtrip) (J.get "long" parsed) && J.equal (J.get "escaped" roundtrip) (J.get "escaped" parsed)) "long JSON string rendering changed"
   S.mapM_ (\((,) invalid expected) -> case J.parse invalid of {Left message -> A.assert (eqString message expected) "JSON error offset changed"; Right _ -> A.fail "invalid JSON was accepted"}) ((:) ((,) "{\"x\":\"\\ud800\"}" "invalid JSON at offset 7") ((:) ((,) "[1e+]" "invalid JSON at offset 1") ((:) ((,) "{\"x\":true,\"x\":false}" "duplicate JSON key: x") [])))
-  S.mapM_ (\text -> do { A.liftIO (writeFile app text); plan r app false "invalid JSON" }) ((:) "{\"format\":1,}" ((:) "{\"format\":01}" ((:) "{\"name\":\"\\ud800\"}" ((:) "[true,]" [])))))
+  S.mapM_ (\text -> do { A.liftIO (writeFile app text); plan r app False "invalid JSON" }) ((:) "{\"format\":1,}" ((:) "{\"format\":01}" ((:) "{\"name\":\"\\ud800\"}" ((:) "[true,]" [])))))
  , check "test_target_dependencies_default" (do
   app <- A.liftIO (make r "target-default" "Unused" ((:) ((,) "base" "../base") ((:) ((,) "left" "../left") [])) "")
   A.liftIO (writeFile (directory ++ "/target-default/Main.emlf") "module Main where\nimport Base\nimport Left\nmain = value\n")
   A.liftIO (modify app (\doc -> J.set "library" J.empty (J.set "executables" (J.Object ((:) ((,) "main" (J.Object ((:) ((,) "main" (J.str "Main.emlf")) []))) [])) doc)))
-  text <- plan r app true ""
+  text <- plan r app True ""
   doc <- A.right (\message -> message) (J.parse text)
   let target = S.last (J.values (J.get "crates" doc))
   A.assert (J.equal (J.get "dependencies" target) (J.stringArray ((:) "base/0.1.0/library" ((:) "left/0.1.0/library" [])))) "omitted target dependencies changed compatibility")
@@ -192,17 +192,17 @@ cases r =
   A.liftIO (writeFile (directory ++ "/target-selected/Main.emlf") "module Main where\nimport Base\nmain = value\n")
   let target = J.Object ((:) ((,) "main" (J.str "Main.emlf")) ((:) ((,) "dependencies" (J.stringArray ((:) "base" []))) []))
   A.liftIO (modify app (\doc -> J.set "library" J.empty (J.set "executables" (J.Object ((:) ((,) "main" target) [])) doc)))
-  text <- plan r app true ""
+  text <- plan r app True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (J.equal (J.get "dependencies" (S.last (J.values (J.get "crates" doc)))) (J.stringArray ((:) "base/0.1.0/library" []))) "target selected an unrelated package"
   A.liftIO (writeFile (directory ++ "/target-selected/Main.emlf") "module Main where\nimport Left\nmain = value\n")
-  plan r app false "selected direct dependency")
+  plan r app False "selected direct dependency")
  , check "test_target_dependencies_empty" (do
   app <- A.liftIO (make r "target-empty" "Unused" ((:) ((,) "base" "../base") []) "")
   A.liftIO (writeFile (directory ++ "/target-empty/Main.emlf") "module Main where\nmain = 1\n")
   let target = J.Object ((:) ((,) "main" (J.str "Main.emlf")) ((:) ((,) "dependencies" (J.Array [])) []))
   A.liftIO (modify app (\doc -> J.set "library" J.empty (J.set "executables" (J.Object ((:) ((,) "main" target) [])) doc)))
-  text <- plan r app true ""
+  text <- plan r app True ""
   doc <- A.right (\message -> message) (J.parse text)
   A.assert (J.equal (J.get "dependencies" (S.last (J.values (J.get "crates" doc)))) (J.Array [])) "explicit empty target dependencies inherited package dependencies")
  , check "test_target_dependencies_validation" (do
@@ -211,5 +211,5 @@ cases r =
   S.mapM_ (\((,) selected expected) -> do
    let target = J.Object ((:) ((,) "main" (J.str "Main.emlf")) ((:) ((,) "dependencies" selected) []))
    A.liftIO (modify app (\doc -> J.set "library" J.empty (J.set "executables" (J.Object ((:) ((,) "main" target) [])) doc)))
-   plan r app false expected) ((:) ((,) (J.stringArray ((:) "left" [])) "not a direct package dependency") ((:) ((,) (J.stringArray ((:) "base" ((:) "base" []))) "duplicate target dependency") ((:) ((,) (J.str "base") "expected JSON array") []))))
+   plan r app False expected) ((:) ((,) (J.stringArray ((:) "left" [])) "not a direct package dependency") ((:) ((,) (J.stringArray ((:) "base" ((:) "base" []))) "duplicate target dependency") ((:) ((,) (J.str "base") "expected JSON array") []))))
  ]

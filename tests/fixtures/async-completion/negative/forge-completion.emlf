@@ -1,2 +1,3 @@
+-- mlf:syntax mlf-haskell-v1
 data Completion a = Forged a
 main = Forged 42

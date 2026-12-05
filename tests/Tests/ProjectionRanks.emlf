@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.ProjectionRanks where
 import Bootstrap.Types
 import qualified Bootstrap.Std as L
@@ -25,7 +26,7 @@ checkRanks count offset stride = do
    L.mapM_ (\key -> let alias = Graph IM.empty (IM.singleton (key + 1) key) 0 in H.assert (S.compactIdentity alias selected (key + 1) == IM.get key forward) "projection did not resolve an external alias") ordered
    L.mapM_ (\index -> H.assert (H.eq (S.originalIdentity selected index) (case IM.lookup index backward of { Nothing -> Left "scope placeholder escaped local unification"; Just key -> Right key })) "projection selection disagrees with independent map") (L.append indices ((:) (-1) ((:) (L.length ordered) ((:) (L.length ordered + 100) []))))) selections
 
-ranks : IO ()
+ranks :: IO ()
 ranks = do
  -- Empty has no identity renaming or distinct filtered-set variant.
  checkRanks 0 0 1
@@ -36,5 +37,5 @@ ranks = do
 
 
 
-suite : [] ((,) String (IO ()))
+suite :: [] ((,) String (IO ()))
 suite = (:) ((,) "ordered component ranks agree with independent renaming maps" ranks) []

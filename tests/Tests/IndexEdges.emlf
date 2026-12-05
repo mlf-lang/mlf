@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 module Tests.IndexEdges where
 import Bootstrap.Types
 import qualified Tests.Helpers as H
@@ -22,10 +23,10 @@ check count offset mode = do
  let after = L.map (\n -> (,) (offset + n * 13) (if remInt mode 2 == 0 then node offset (mode + 1) n else G.mkNode (G.tag (node offset mode n)) (G.binder (node offset mode n)) Flexible)) (L.append kept ((:) count []))
  L.mapM_ (\pair -> case pair of { (,) first second -> do
   let graph = G.mkGraph (IM.fromList first) IM.empty (offset + (count + 2) * 13)
-  let initial = S.mkSolver graph (reference true first) (reference false first) (ScopeIndex IM.empty [])
+  let initial = S.mkSolver graph (reference True first) (reference False first) (ScopeIndex IM.empty [])
   let full = S.patchIndexedNodes initial first second
   let changed = case S.projectionChanges first second of (,,) removed added deleted -> S.patchIndexedNodes initial removed added
-  L.mapM_ (\result -> if same (S.structuralParents result) (reference true second) && same (S.bindingChildren result) (reference false second) then return () else panic "incremental edge patches disagree with independent reverse-edge enumeration") ((:) full ((:) changed [])) }) ((:) ((,) before after) ((:) ((,) after before) []))
+  L.mapM_ (\result -> if same (S.structuralParents result) (reference True second) && same (S.bindingChildren result) (reference False second) then return () else panic "incremental edge patches disagree with independent reverse-edge enumeration") ((:) full ((:) changed [])) }) ((:) ((,) before after) ((:) ((,) after before) []))
 transitions = do
  L.mapM_ (\count -> L.mapM_ (\offset -> L.mapM_ (check count offset) (L.range 0 7)) ((:) (-1152921504606846976) ((:) (-7) ((:) 0 ((:) 1152921504606846976 []))))) ((:) 0 ((:) 1 ((:) 2 ((:) 5 []))))
  L.mapM_ (\count -> L.mapM_ (check count 0) (L.range 0 7)) ((:) 17 ((:) 33 []))
@@ -36,7 +37,7 @@ transitions = do
 referenceEdges entries =
  let keys = L.nubBy eqInt (L.map L.fst entries) in
  IM.fromList (L.map (\key -> (,) key (IS.fromList (L.map L.snd (L.filter (\entry -> L.fst entry == key) entries)))) keys)
-indexSteps : Int -> Int -> Int -> Int -> [] ((,) Int Int) -> IntMap IntSet -> IO ()
+indexSteps :: Int -> Int -> Int -> Int -> [] ((,) Int Int) -> IntMap IntSet -> IO ()
 indexSteps limit offset seed step entries index = if step >= limit then return () else do
  let key = offset + remInt (step * 17 + seed * 13) 19
  let value = offset + remInt (step * 11 + seed) 7
@@ -47,7 +48,7 @@ indexSteps limit offset seed step entries index = if step >= limit then return (
 -- Explicit witnesses ensure shortened random sequences do not accidentally
 -- lose duplicate insertion, absent removal or final-bucket deletion coverage.
 editWitnesses offset = do
- let edits = (:) ((,,) false 1 2) ((:) ((,,) true 1 2) ((:) ((,,) true 1 2) ((:) ((,,) true 1 3) ((:) ((,,) false 1 2) ((:) ((,,) false 1 99) ((:) ((,,) false 1 3) ((:) ((,,) false 1 3) ((:) ((,,) true 2 4) ((:) ((,,) false 2 4) [])))))))))
+ let edits = (:) ((,,) False 1 2) ((:) ((,,) True 1 2) ((:) ((,,) True 1 2) ((:) ((,,) True 1 3) ((:) ((,,) False 1 2) ((:) ((,,) False 1 99) ((:) ((,,) False 1 3) ((:) ((,,) False 1 3) ((:) ((,,) True 2 4) ((:) ((,,) False 2 4) [])))))))))
  (,) entries index <- L.foldM (\((,) entries index) ((,,) adding a b) -> do
   let key = offset + a
   let value = offset + b

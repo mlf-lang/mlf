@@ -1,4 +1,6 @@
+-- mlf:syntax mlf-haskell-v1
 module Main where
+import MLF.Primitive
 import Bootstrap.Types
 import qualified Tests.StateCases as Cases
 import qualified Bootstrap.Std as L
@@ -9,16 +11,18 @@ import qualified Bootstrap.X.Check as Check
 import qualified Bootstrap.X.Type as T
 import qualified Bootstrap.X.Syntax as X
 
-fixtures : [] ((,) String String)
+fixtures :: [] ((,) String String)
 fixtures = L.map (\((,,,) label _ source _) -> (,) label source) Cases.stateTypeCases
 
 verify result = do
   parsed <- Parser.parseTerm "<roundtrip>" (XP.prettyTerm (C.compiledTerm result))
   ty <- Check.checkClosed parsed
-  if L.not (T.alphaEq ty (C.inferredType result)) then Left "xMLF roundtrip changed type"
-  else if L.not (X.equalErased (X.erase parsed) (X.erase (C.compiledTerm result))) then Left "xMLF roundtrip changed erasure"
-  else Right (C.sourceType result)
-report : (,) String String -> IO ()
+  if L.not (T.alphaEq ty (C.inferredType result))
+    then Left "xMLF roundtrip changed type"
+    else if L.not (X.equalErased (X.erase parsed) (X.erase (C.compiledTerm result)))
+      then Left "xMLF roundtrip changed erasure"
+      else Right (C.sourceType result)
+report :: (,) String String -> IO ()
 report ((,) name source) = do
   compilation <- C.compile "<fixture>" source
   putStrLn (name ++ "\t" ++ (case compilation of
@@ -26,9 +30,9 @@ report ((,) name source) = do
     Right result -> case verify result of
       Left err -> "FAILED\t" ++ err
       Right ty -> "ACCEPT\t" ++ ty))
-targetFixtures : [] ((,) String String)
+targetFixtures :: [] ((,) String String)
 targetFixtures = L.map (\((,,) label _ source) -> (,) label source) Cases.stateTargetCases
-reportTarget : (,) String String -> IO ()
+reportTarget :: (,) String String -> IO ()
 reportTarget ((,) name source) = putStrLn ("target-" ++ name ++ "\t" ++ (case Parser.parseTerm "<target>" source of
   Left error -> "PARSE\t" ++ error
   Right term -> case Check.checkClosed term of

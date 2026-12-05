@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 main = do
   scope <- asyncScopeNew 0 3
   cancelled <- asyncDelay scope 4294967295 (panic "cancelled timer fired")

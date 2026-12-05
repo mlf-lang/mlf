@@ -1,7 +1,5 @@
+-- mlf:syntax mlf-haskell-v1
 module Test.Plan where
--- Guest syntax explicitly selects the shared standard Monad used by Bootstrap.Std.
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
 import Bootstrap.Types hiding (Kind, Node)
 import qualified Bootstrap.Std as S
 import qualified Test.Capability as C
@@ -21,9 +19,9 @@ dependencies (Node _ _ value _ _ _) = value
 cases (Node _ _ _ value _ _) = value
 phase (Node _ _ _ _ value _) = value
 restriction (Node _ _ _ _ _ value) = value
-executes node = case kind node of { Execute -> true; _ -> false }
+executes node = case kind node of { Execute -> True; _ -> False }
 ensure condition message = if condition then Right () else Left message
-validateNodes : [] String -> [] String -> [] Node -> Either String ()
+validateNodes :: [] String -> [] String -> [] Node -> Either String ()
 validateNodes seen restricted nodes = case nodes of
  [] -> Right ()
  (:) node rest -> do
@@ -31,7 +29,7 @@ validateNodes seen restricted nodes = case nodes of
   ensure (S.all (\key -> S.elem eqString key seen) (dependencies node)) "plan dependency missing, cyclic or not ordered"
   ensure (S.length (dependencies node) == S.length (S.nubBy eqString (dependencies node))) "duplicate plan dependency"
   ensure (if executes node then S.not (S.null (cases node)) else S.null (cases node)) "only execute nodes may own nonempty case inventory"
-  let runtimeForbidden = (case restriction node of { CompileOnly -> true; MayExecute -> false }) || S.any (\key -> S.elem eqString key restricted) (dependencies node)
+  let runtimeForbidden = (case restriction node of { CompileOnly -> True; MayExecute -> False }) || S.any (\key -> S.elem eqString key restricted) (dependencies node)
   ensure (S.not (runtimeForbidden && O.equalPhase (phase node) O.Runtime)) "compile-only input cannot reach runtime execution"
   validateNodes ((:) (id node) seen) (if runtimeForbidden then (:) (id node) restricted else restricted) rest
 validate (Plan catalog inputs selected nodes requirements demand (Deadlines waiting running grace)) = do

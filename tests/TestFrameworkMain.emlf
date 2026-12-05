@@ -1,6 +1,5 @@
+-- mlf:syntax mlf-haskell-v1
 module TestFrameworkMain where
-import Prelude hiding (Monad, return, bind)
-import MLF.Primitive (Monad, return, bind)
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Package.OS as O
@@ -17,9 +16,9 @@ import qualified Tests.TestCatalog as CatalogChecks
 import qualified Tests.FamilySelectionChecks as FamilyChecks
 
 -- An IO loop, without spawned descendants, exercises the actual timeout path.
-spin : IO ()
+spin :: IO ()
 spin = do { value <- getEnv "MLF_TEST_CASE_WORK"; if stringLength value >= 0 then spin else ioReturn () }
-cleanCase : Bool -> A.Test ()
+cleanCase :: Bool -> A.Test ()
 cleanCase noisy = A.liftIO (do
  directory <- getEnv "MLF_TEST_CASE_WORK"
  O.require (stringLength directory > 0) "missing isolated case directory"
@@ -27,15 +26,15 @@ cleanCase noisy = A.liftIO (do
  O.require (S.not present) "isolated cases shared a working directory"
  writeFile (directory ++ "/marker") "executed"
  if noisy then do { putStrLn "isolated child output"; putErr "isolated child diagnostic\n" } else ioReturn ())
-isolatedCases : [] C.Case
+isolatedCases :: [] C.Case
 isolatedCases =
  (:) (C.test "isolation/assertion" "ordinary failed assertion" [] (A.fail "expected assertion failure"))
  ((:) (C.test "isolation/crash" "panic" [] (A.liftIO (panic "expected isolated panic" :: IO ())))
  ((:) (C.test "isolation/exit" "legacy process exit" [] (A.liftIO (exitWith 7)))
  ((:) (C.test "isolation/timeout" "nonterminating action" [] (A.liftIO spin))
- ((:) (C.test "isolation/noisy" "captured output" [] (cleanCase true))
- ((:) (C.test "isolation/clean" "continued with fresh state" [] (cleanCase false)) [])))))
-frameworkCases : String -> String -> [] C.Case
+ ((:) (C.test "isolation/noisy" "captured output" [] (cleanCase True))
+ ((:) (C.test "isolation/clean" "continued with fresh state" [] (cleanCase False)) [])))))
+frameworkCases :: String -> String -> [] C.Case
 frameworkCases directory unions =
  (:) (C.test "framework/contracts" "assertion, expectation and receipt contracts" ((:) "pure" []) T.checks)
  ((:) (C.test "framework/catalog-contracts" "catalog and family selection contracts" ((:) "pure" []) (do { CatalogChecks.checks; FamilyChecks.checks }))
@@ -58,20 +57,21 @@ runFramework full args directory unions = do
     code <- R.runOptionsObserved recordFramework options cases selected
     if code == 0 then Coverage.finish "test-framework" else do { Coverage.flush; exitWith code }
 
-main : IO ()
+main :: IO ()
 main = do
  args <- O.allArguments
  case args of
-  [] -> runFramework false (O.words "--tag pure") "" ""
+  [] -> runFramework False (O.words "--tag pure") "" ""
   (:) "--legacy-fail-probe" [] -> case C.toLegacy (C.test "probe/legacy" "legacy failure" [] (A.fail "legacy assertion failure")) of { (,) _ action -> action }
-  (:) "--verify-cli" ((:) directory ((:) unions rest)) -> runFramework true rest directory unions
+  (:) "--verify-cli" ((:) directory ((:) unions rest)) -> runFramework True rest directory unions
   (:) "--supervise" rest -> do { code <- P.run rest; exitWith code }
   (:) "--isolated-probe" rest -> do { code <- R.run rest isolatedCases; exitWith code }
   (:) "--discovery-crash-probe" _ -> exitWith 9
   (:) "--forged-report-probe" rest -> do
    (,) options _ <- case R.plan rest ((:) (C.test "forged/case" "forged completion" [] (A.succeed ())) []) of { Left message -> O.fatal message; Right value -> return value }
-   if R.listing options then do { code <- R.run rest ((:) (C.test "forged/case" "forged completion" [] (A.succeed ())) []); exitWith code }
-   else writeFile (R.report options) "{\"schema_version\":1,\"event\":\"start\",\"total\":1,\"selected\":1,\"scope\":\"full\",\"ids\":[\"forged/case\"]}\n"
+   if R.listing options
+     then do { code <- R.run rest ((:) (C.test "forged/case" "forged completion" [] (A.succeed ())) []); exitWith code }
+     else writeFile (R.report options) "{\"schema_version\":1,\"event\":\"start\",\"total\":1,\"selected\":1,\"scope\":\"full\",\"ids\":[\"forged/case\"]}\n"
   (:) "--probe" rest -> do { code <- R.run rest T.probeCases; exitWith code }
   (:) "--noisy-probe" rest -> do
    code <- R.run rest ((:) (C.test "probe/noisy" "stdout logging" [] (A.liftIO (putStrLn "test action output"))) [])
@@ -79,4 +79,4 @@ main = do
   (:) "--list-probe" rest -> do
    code <- R.run rest ((:) (C.test "probe/unexecuted" "listing must not execute" [] (A.liftIO (panic "listing executed an action" :: IO ()))) [])
    exitWith code
-  _ -> runFramework false args "" ""
+  _ -> runFramework False args "" ""

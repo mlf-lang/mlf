@@ -1,6 +1,7 @@
+-- mlf:syntax mlf-haskell-v1
 module BackendSuiteMain where
 import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Tests.BackendSuite as T
-main : IO ()
+main :: IO ()
 main = T.main
