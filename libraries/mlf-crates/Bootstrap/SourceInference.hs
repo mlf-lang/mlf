@@ -1493,22 +1493,27 @@ module Bootstrap.SourceInference where {
   -- the reservation of the individual group that uses them.
   data CheckedContracts = CheckedContracts DeclScope
     (Map (V.Index Declaration) SourceContract) (Map String SourceContract) (Maybe (Set String)) |
-    TrialChecked CheckedContracts | GroundDispatchChecked CheckedContracts;
+    TrialChecked CheckedContracts | GroundDispatchChecked CheckedContracts | LocalEvidenceChecked CheckedContracts;
   checkedScope (TrialChecked c) = checkedScope c;
   checkedScope (GroundDispatchChecked c) = checkedScope c;
+  checkedScope (LocalEvidenceChecked c) = checkedScope c;
   checkedScope (CheckedContracts scope _ _ _) = scope;
   checkedNamed (TrialChecked c) = checkedNamed c;
   checkedNamed (GroundDispatchChecked c) = checkedNamed c;
+  checkedNamed (LocalEvidenceChecked c) = checkedNamed c;
   checkedNamed (CheckedContracts _ _ contracts _) = contracts;
   checkedIndexed (TrialChecked c) = checkedIndexed c;
   checkedIndexed (GroundDispatchChecked c) = checkedIndexed c;
+  checkedIndexed (LocalEvidenceChecked c) = checkedIndexed c;
   checkedIndexed (CheckedContracts _ contracts _ _) = contracts;
   checkedReservation (TrialChecked c) = checkedReservation c;
   checkedReservation (GroundDispatchChecked c) = checkedReservation c;
+  checkedReservation (LocalEvidenceChecked c) = checkedReservation c;
   checkedReservation (CheckedContracts _ _ _ reserved) = reserved;
   contractSymbols = compose declSymbols checkedScope;
   checkedBinding (TrialChecked c) i = checkedBinding c i;
   checkedBinding (GroundDispatchChecked c) i = checkedBinding c i;
+  checkedBinding (LocalEvidenceChecked c) i = checkedBinding c i;
   checkedBinding (CheckedContracts scope byId _ _) i = case M.lookup compareDecl i byId of {
     Just value -> Right value;
     Nothing -> Left ("query dependency is not available: " ++ Dependency.symbolDisplay (declSymbols scope) i)
@@ -1522,6 +1527,7 @@ module Bootstrap.SourceInference where {
   };
   publishContracts (TrialChecked c) entries = publishContracts c entries;
   publishContracts (GroundDispatchChecked c) entries = publishContracts c entries;
+  publishContracts (LocalEvidenceChecked c) entries = publishContracts c entries;
   publishContracts (CheckedContracts scope byId named reserved) entries = let {
     decoded = map (\((,) i c) -> (,) (declName scope i) c) entries;
     reserve = \initial -> foldlStrict
@@ -1756,6 +1762,7 @@ module Bootstrap.SourceInference where {
                   prepare input = case input of {
                     TrialChecked _ -> Left "refined mixed members retain their inferred conventions";
                     GroundDispatchChecked _ -> Left "refined mixed members are already lowered";
+                    LocalEvidenceChecked _ -> Left "refined mixed members are already lowered";
                     _ -> member
                   }
                 } in (,) ids prepare
@@ -2063,21 +2070,34 @@ module Bootstrap.SourceInference where {
     } in closed ty;
     _ -> False
   };
+  -- Unsigned singleton local-evidence trials may discharge local obligations in
+  -- place only when ordinary finishUnsignedRoot / EvidenceBoundary.checkedPlan
+  -- would also compact every obligation away: zero residual top-level classes,
+  -- unprotected contract, and a ground (forall-free) result type matching
+  -- EvidenceBoundary.checkedPlan (hasForall expectedType -> KeepChecked).
+  localUnsignedDischarged result = case result of {
+    OpenFinalGroup _ [(,) _ (SourceContract ty [] False)] -> Boundary.ground ty;
+    _ -> False
+  };
   prepareWithChecked = prepareCheckedReading (Dependency.valueOccurrences True False);
   prepareCheckedReading references supplied owners selectBindings reserved knownOwner eligible (SourcePlan base graph count used _ _ supportProtection)
     contracts names original support overloads protected = do {
     let { memberOrder = mapOptional fst owners;
           trial = case supplied of { Just (TrialChecked _) -> True; _ -> False };
           ground = case supplied of { Just (GroundDispatchChecked _) -> True; _ -> False };
+          localEvidence = case supplied of { Just (LocalEvidenceChecked _) -> True; _ -> False };
           checked = case supplied of {
             Just (TrialChecked accepted) -> Just accepted;
             Just (GroundDispatchChecked accepted) -> Just accepted;
+            Just (LocalEvidenceChecked accepted) -> Just accepted;
             _ -> supplied
           };
           inventory = case checked of {
       Just current -> Classes.withCheckedClassContracts (checkedFacts current) base;
       Nothing -> Classes.withNamedClassContracts overloads protected base
     } };
+    ensure (not localEvidence || any (\((,,) _ _ rhs) -> Classes.hasUnsignedLocalEvidence inventory overloads rhs) original)
+      "source group has no unsigned local evidence";
     selected <- if ground then case original of {
       [((,,) name (Just signature) rhs)] -> if Surface.groundDispatchSignature signature then
         case inventory of { Classes.ClassInventory _ env _ _ _ _ _ _ _ -> do {
@@ -2145,7 +2165,7 @@ module Bootstrap.SourceInference where {
       outcome <- runFreshState
         (if null support && eligibleMember original then case selected of {
           (:) ((,,) name Nothing rhs) [] -> do {
-            let { lower = case checked of {
+            let { lower = if localEvidence then Classes.lowerUnsignedRootDirect else case checked of {
               Nothing -> Classes.lowerUnsignedRootReading;
               Just current -> if trial then Classes.lowerUnsignedRootWithDuplicates (checkedDuplicateArguments registry current) else Classes.lowerUnsignedRootReading
             } };
@@ -2191,10 +2211,11 @@ module Bootstrap.SourceInference where {
             } }
           };
           [(,,) name (Just annotation@(SAnnotation [] _)) rhs] -> do {
+            let { lower = if localEvidence then Classes.lowerUnsignedRootDirect else Classes.lowerUnsignedRootReading };
             lowered <- (case reserved of {
-              Nothing -> Classes.lowerUnsignedRootReading references
+              Nothing -> lower references
                 (\_ _ env suffix -> Classes.sourceEnvironmentNames env suffix) owner;
-              Just _ -> Classes.lowerUnsignedRootReading references Classes.sourceOwnedEnvironmentNames owner
+              Just _ -> lower references Classes.sourceOwnedEnvironmentNames owner
             }) inventory overloads protected name (SSignature rhs annotation);
             case lowered of { Classes.SourceRootLowering body labels _ protectedNow -> do {
               freshLift (ensure (null labels) "signed source root leaked ordinary obligations");
@@ -2209,11 +2230,14 @@ module Bootstrap.SourceInference where {
           };
           _ -> freshFail "invalid eligible source group"
         } else do {
+          when (localEvidence && any (\((,,) _ ann _) -> not (declaresConvention ann)) original)
+            (freshFail "local evidence trial skips unsigned multi-member groups");
           let { environmentNames = case reserved of {
             Nothing -> \_ _ env suffix -> Classes.sourceEnvironmentNames env suffix;
             Just _ -> Classes.sourceOwnedEnvironmentNames
           } };
-          lowered <- Classes.lowerSourceGroupUsingSlots environmentNames memberOrder inventory overloads protected selected;
+          let { lowerGroup = if localEvidence then Classes.lowerSourceGroupDirect else Classes.lowerSourceGroupUsingSlots };
+          lowered <- lowerGroup environmentNames memberOrder inventory overloads protected selected;
           case lowered of { (,) body specs -> do {
             values <- freshLift (Inference.extractLoweredDeclarations body);
             -- Source lowering produces the source members' evidence obligations.

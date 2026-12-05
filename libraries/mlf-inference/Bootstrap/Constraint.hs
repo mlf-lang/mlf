@@ -449,9 +449,16 @@ module Bootstrap.Constraint where {
   buildIn = buildInWithEvidence M.empty;
   -- Checked file imports that occur only in wanted inventories belong to the
   -- evidence namespace. All public builders begin with an empty inventory.
+  data WantedRoot a = WantedRoot Int Int Bool a;
+  wantedRootOuter (WantedRoot outer _ _ _) = outer;
+  wantedRootGen (WantedRoot _ local _ _) = local;
+  wantedRootImported (WantedRoot _ _ _ m) = m;
+  withCheckedRoot (WantedRoot outer _ _ m) = WantedRoot outer outer True m;
+  withLocalRoot next (WantedRoot outer _ checked m) =
+    if checked then WantedRoot outer outer True m else WantedRoot outer next False m;
   buildInWithEvidence imported datatypes typeScope parent env core =
     generalize parent (\gen root -> withBindingRoot gen (\scopeRoot ->
-      buildCoreUnderIn ((,) scopeRoot imported) datatypes typeScope env gen root core));
+      buildCoreUnderIn (WantedRoot scopeRoot scopeRoot False imported) datatypes typeScope env gen root core));
   generalize :: Maybe Int -> (Int -> Int -> Generate Form) -> Generate Typed;
   generalize parent makeForm = do {
     gen <- newNode (GGen (-1)) parent Flexible;
@@ -469,7 +476,7 @@ module Bootstrap.Constraint where {
     action (outermost graph gen)
   };
   buildUnder :: Int -> DataEnv -> Map String Int -> Int -> BindingEnv -> Core -> Generate Typed;
-  buildUnder root = buildUnderIn ((,) root M.empty);
+  buildUnder root = buildUnderIn (WantedRoot root root False M.empty);
   buildUnderIn scopeRoot datatypes typeScope parent env core =
     generalize (Just parent) (\gen root -> buildCoreUnderIn scopeRoot datatypes typeScope env gen root core);
   buildCore :: DataEnv ->
@@ -651,7 +658,7 @@ module Bootstrap.Constraint where {
     }) state);
   -- A complete first-order producer can prove that all of these distinct
   -- binders have one closed nominal predicate. Only their type is shared.
-  buildDictionaryPrefix common root = buildDictionaryPrefixIn common ((,) root M.empty);
+  buildDictionaryPrefix common root = buildDictionaryPrefixIn common (WantedRoot root root False M.empty);
   buildDictionaryPrefixIn common scopeRoot datatypes typeScope env gen root names body = let {
     bottom = newNode GBot (Just gen) Flexible;
     setTag tag = setNode root (Node tag (Just gen) Flexible);
@@ -688,7 +695,7 @@ module Bootstrap.Constraint where {
         return (FBindDictionaries (map (\((,,) _ name domain) -> (,) name domain) parameters) value proof)
       };
   buildCoreUnder :: Int -> DataEnv -> Map String Int -> BindingEnv -> Int -> Int -> Core -> Generate Form;
-  buildCoreUnder root = buildCoreUnderIn ((,) root M.empty);
+  buildCoreUnder root = buildCoreUnderIn (WantedRoot root root False M.empty);
   buildCoreUnderIn scopeRoot datatypes typeScope env gen root core =
     let {
       child = buildUnderIn scopeRoot datatypes typeScope gen
@@ -744,11 +751,14 @@ module Bootstrap.Constraint where {
           e <- edge (generalization body') result;
           return (FLambda name domain body' e)
         };
-      binding ref = bindingWith (termRefName ref) (bindTerm env ref) (withBoundRef ref);
-      bindingWith hint extend within a b =
+      binding isLocal ref = bindingWith isLocal (termRefName ref) (bindTerm env ref) (withBoundRef ref);
+      bindingWith isLocal hint extend within a b =
         do {
           name <- freshName hint;
-          a' <- child env a;
+          a' <- if isLocal
+            then generalize (Just gen) (\aGen aRoot ->
+              buildCoreUnderIn (withLocalRoot aGen scopeRoot) datatypes typeScope env aGen aRoot a)
+            else child env a;
           b' <- within (child (extend (Poly name (generalization a'))) b);
           e <- edge (generalization b') root;
           return (FBinding name a' b' e)
@@ -965,13 +975,13 @@ module Bootstrap.Constraint where {
         rest <- edge (generalization remaining) root;
         return (FIntStringCalls operator worker' value valueProof root arms remaining rest)
       };
-      explicit refs = liftResult (mapEither FEvidence (traverseEither (evidenceBindingIn (snd scopeRoot) env) refs));
-      wanted dictionary evidence =
+      explicit refs = liftResult (mapEither FEvidence (traverseEither (evidenceBindingIn (wantedRootImported scopeRoot) env) refs));
+      wanted owner dictionary evidence =
         do {
           resolved <- evidence;
           declaration <- liftResult (D.lookupDatatype datatypes dictionary);
           parameters <-
-            mapM (\parameter -> newNode (G.bottomTag (snd parameter)) (Just (fst scopeRoot)) Flexible)
+            mapM (\parameter -> newNode (G.bottomTag (snd parameter)) (Just owner) Flexible)
               (D.datatypeBinders declaration);
           let {
             ps = M.fromList compareString (zip (D.datatypeParameters declaration) parameters)
@@ -985,7 +995,7 @@ module Bootstrap.Constraint where {
     } in
     case core of {
       CLocalLambda binder body -> lambdaWith (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) body;
-      CLocalLet binder a b -> bindingWith (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) a b;
+      CLocalLet binder a b -> bindingWith True (binderSpelling binder) (\value -> bindLocal binder value env) (\work -> work) a b;
       CLocalUse binder -> readBinding (lookupLocal binder env) (failGenerate ("unbound variable: " ++ binderSpelling binder));
       CVar x -> variable (LexicalRef x);
       CGivenScope names body -> do {
@@ -998,7 +1008,7 @@ module Bootstrap.Constraint where {
       CBindDictionaries names body -> buildDictionaryPrefixIn Nothing scopeRoot datatypes typeScope env gen root names body;
       CDeclScope ids enclosed -> case (,) ids enclosed of {
         (,) [i] (CLam x body) -> lambda (DeclRef i x) body;
-        (,) [i] (CLet x a b) -> binding (DeclRef i x) a b;
+        (,) [i] (CLet x a b) -> binding False (DeclRef i x) a b;
         (,) slots (CRec defs body) -> if length slots == length defs
           then withDeclarationScope (buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root
             (zipWith (\i ((,,) n mode rhs) -> (,,) (DeclRef i (termRefName n)) mode rhs) slots defs) body)
@@ -1068,7 +1078,7 @@ module Bootstrap.Constraint where {
                 value <- case (,) key previous of {
                   (,) (Just ((,) c t)) (Just ((,,,) pc pt po old)) ->
                     if not (sameScopeOwner owner po) || not (eqString c pc && eqString t pt) then fresh else do {
-                      resolved <- resolveCandidateEnvironmentIn (snd scopeRoot) env gen candidates;
+                      resolved <- resolveCandidateEnvironmentIn (wantedRootImported scopeRoot) env gen candidates;
                       case (,) old resolved of {
                         (,) (Typed _ (FScopedEvidence (ResolvedCandidateEnvironment previous _)))
                             (ResolvedCandidateEnvironment actual _) ->
@@ -1152,13 +1162,13 @@ module Bootstrap.Constraint where {
           }) ordinary;
         _ -> ordinary
       };
-      CLet x a b -> binding (LexicalRef x) a b;
+      CLet x a b -> binding True (LexicalRef x) a b;
       CRec defs body -> buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root defs body;
-      CWanted dictionary candidates -> wanted dictionary
+      CWanted dictionary candidates -> wanted (wantedRootOuter scopeRoot) dictionary
         (explicit (map (\((,) role n) -> (,) role (LexicalRef n)) candidates));
-      CWantedRefs dictionary candidates -> wanted dictionary (explicit candidates);
-      CWantedScope dictionary environment -> wanted dictionary
-        (fmap FScopedEvidence (resolveCandidateEnvironmentIn (snd scopeRoot) env gen environment));
+      CWantedRefs dictionary candidates -> wanted (wantedRootOuter scopeRoot) dictionary (explicit candidates);
+      CWantedScope dictionary environment -> wanted (wantedRootGen scopeRoot) dictionary
+        (fmap FScopedEvidence (resolveCandidateEnvironmentIn (wantedRootImported scopeRoot) env gen environment));
       CChecked signature expression ->
         do {
           embedded <- embed datatypes typeScope signature;
@@ -1200,7 +1210,7 @@ module Bootstrap.Constraint where {
           target <- embed datatypes local expected;
           attach gen Rigid target;
           checked <-
-            buildUnderIn scopeRoot datatypes local gen env
+            buildUnderIn (withCheckedRoot scopeRoot) datatypes local gen env
               (desugar (SAnn (directed expected expression) (SAnnotation [] expected)));
           e <- edge (generalization checked) target;
           return
@@ -1386,7 +1396,7 @@ module Bootstrap.Constraint where {
                     [] ((,,) TermRef RecursiveMode Core) -> Core -> Generate Form;
   buildRecursive datatypes typeScope env gen root definitions body = withBindingRoot gen
     (\scopeRoot -> buildRecursiveUnder scopeRoot datatypes typeScope env gen root definitions body);
-  buildRecursiveUnder root = buildRecursiveUnderIn ((,) root M.empty);
+  buildRecursiveUnder root = buildRecursiveUnderIn (WantedRoot root root False M.empty);
   buildRecursiveUnderIn scopeRoot datatypes typeScope env gen root definitions body =
     do {
       let { signed = filter checkedRecursive definitions };
@@ -1430,7 +1440,7 @@ module Bootstrap.Constraint where {
   -- A batch contains only declaration SCCs with no dependency between
   -- members of distinct SCCs. Their pre-existing references must be closed
   -- declarations. Scope and type errors use the established per-SCC order.
-  inferRecursiveGroups root = inferRecursiveGroupsIn ((,) root M.empty);
+  inferRecursiveGroups root = inferRecursiveGroupsIn (WantedRoot root root False M.empty);
   inferRecursiveGroupsIn scopeRoot datatypes typeScope parent signedScope groups = let {
     build scope group = buildRecursiveGroupUnderIn scopeRoot datatypes typeScope scope parent group;
     plan scope group = planRecursiveGroupIn scopeRoot datatypes typeScope scope parent group;
@@ -1454,7 +1464,7 @@ module Bootstrap.Constraint where {
       }
     } in case batch of {
       (:) _ ((:) _ _) -> WithCandidates (\solveGraph memo state -> case state of {
-        Generation graph [] [] -> if not (closedRecursiveBatchIn (snd scopeRoot) graph scope batch)
+        Generation graph [] [] -> if not (closedRecursiveBatchIn (wantedRootImported scopeRoot) graph scope batch)
           then runWithSolver solveGraph memo sequential state
           else runWithSolver solveGraph memo together state;
         _ -> runWithSolver solveGraph memo sequential state
@@ -1647,14 +1657,14 @@ module Bootstrap.Constraint where {
                          Generate ((,) BindingEnv ([] ((,) TermRef RecursiveDefinition)));
   buildRecursiveGroup datatypes typeScope env parent definitions = withBindingRoot parent
     (\scopeRoot -> buildRecursiveGroupUnder scopeRoot datatypes typeScope env parent definitions);
-  buildRecursiveGroupUnder root = buildRecursiveGroupUnderIn ((,) root M.empty);
+  buildRecursiveGroupUnder root = buildRecursiveGroupUnderIn (WantedRoot root root False M.empty);
   buildRecursiveGroupUnderIn scopeRoot datatypes typeScope env parent definitions = do {
     pending <- planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions;
     flushGeneration;
     finishRecursiveGroupsUsing G.materializeSolvedExportBatch env parent [pending]
   };
   data PendingRecursive = PendingRecursive Int ([] ((,,,) TermRef XName Int Int)) ([] ((,) Typed Edge));
-  planRecursiveGroup root = planRecursiveGroupIn ((,) root M.empty);
+  planRecursiveGroup root = planRecursiveGroupIn (WantedRoot root root False M.empty);
   planRecursiveGroupIn scopeRoot datatypes typeScope env parent definitions =
     do {
       group <- newNode (GGen (-1)) (Just parent) Flexible;
@@ -1678,7 +1688,11 @@ module Bootstrap.Constraint where {
       };
       bodies <- mapM
         (\((,) ((,,,) declaration _ shared _) ((,,) _ _ rhs)) -> do {
-           let { buildBody = buildUnderIn scopeRoot datatypes typeScope group scope; ordinary = buildBody rhs };
+           let {
+             rhsRoot = case declaration of { DeclRef _ _ -> scopeRoot; _ -> withLocalRoot group scopeRoot };
+             buildBody = buildUnderIn rhsRoot datatypes typeScope group scope;
+             ordinary = buildBody rhs
+           };
            value <- case declaration of {
              DeclRef _ _ -> if not (hasLambdaPrefix 8 rhs) then ordinary else fileApplication (do {
                graph <- getGraph;
@@ -1831,7 +1845,7 @@ module Bootstrap.Constraint where {
                          Int -> Int -> PreparedBranch -> Generate Branch;
   buildPreparedBranch datatypes typeScope env gen root prepared = withBindingRoot gen
     (\scopeRoot -> buildPreparedBranchUnder scopeRoot datatypes typeScope env gen root prepared);
-  buildPreparedBranchUnder root = buildPreparedBranchUnderIn ((,) root M.empty);
+  buildPreparedBranchUnder root = buildPreparedBranchUnderIn (WantedRoot root root False M.empty);
   buildPreparedBranchUnderIn scopeRoot datatypes typeScope env gen root prepared =
     case prepared of {
       PreparedBranch pattern bindings body _ -> do {

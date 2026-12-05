@@ -47,12 +47,19 @@ module Bootstrap.CompilerCore where {
     Right ((,) constraints solved)
   });
   finishFileCompilation :: (,) SProgram (Map String String) -> Either CompileError Compilation;
-  finishFileCompilation = finishCompilationUsing C.generateAndSolveFileProgram;
-  finishCompilationUsing = finishSolvedCompilation E.prepareSolvedTypes;
+  finishFileCompilation = finishFileCompilationWith False;
+  finishFileCompilationWith :: Bool -> (,) SProgram (Map String String) -> Either CompileError Compilation;
+  finishFileCompilationWith groundOnly = finishCompilationUsingWith groundOnly C.generateAndSolveFileProgram;
+  finishCompilationUsing = finishCompilationUsingWith False;
+  finishCompilationUsingWith groundOnly = finishSolvedCompilationWith groundOnly E.prepareSolvedTypes;
   finishSolvedCompilation :: (Solver -> E.TypeContext) ->
     (SProgram -> Either String ((,) Constraints Solver)) ->
     (,) SProgram (Map String String) -> Either CompileError Compilation;
-  finishSolvedCompilation prepareTypes infer ((,) program names) =
+  finishSolvedCompilation = finishSolvedCompilationWith False;
+  finishSolvedCompilationWith :: Bool -> (Solver -> E.TypeContext) ->
+    (SProgram -> Either String ((,) Constraints Solver)) ->
+    (,) SProgram (Map String String) -> Either CompileError Compilation;
+  finishSolvedCompilationWith groundOnly prepareTypes infer ((,) program names) =
     case program of {
       SClassProgram _ _ _ _ ->
         Left (CompileError Inference "class translation did not produce a core program");
@@ -65,7 +72,7 @@ module Bootstrap.CompilerCore where {
           let {
             types = prepareTypes solved
           };
-          (,) checked _ <- finishCheckedRoot types
+          (,) checked _ <- finishCheckedRootWith groundOnly types
             (E.graphDatatypes (E.contextGraph types)) constraints solved declarations []
             Checked.check "elaboration changed the inferred type" "elaboration changed source erasure";
           Right (Compilation checked graph (Classes.prettyQualified names (Checked.typeOf checked)))
@@ -78,8 +85,13 @@ module Bootstrap.CompilerCore where {
     [] DataDecl -> [] ((,) XName XType) ->
     (XTerm -> Either String Checked.CheckedTerm) -> String -> String ->
     Either CompileError ((,) Checked.CheckedTerm XType);
-  finishCheckedRoot types datatypes constraints solved declarations parameters check typeError erasureError = do {
-    evidence <- atPhase Resolution (E.resolveWithinIn types datatypes M.empty (C.skeleton constraints));
+  finishCheckedRoot = finishCheckedRootWith False;
+  finishCheckedRootWith :: Bool -> E.TypeContext -> DataEnv -> Constraints -> Solver ->
+    [] DataDecl -> [] ((,) XName XType) ->
+    (XTerm -> Either String Checked.CheckedTerm) -> String -> String ->
+    Either CompileError ((,) Checked.CheckedTerm XType);
+  finishCheckedRootWith groundOnly types datatypes constraints solved declarations parameters check typeError erasureError = do {
+    evidence <- atPhase Resolution (E.resolveWithinUsing groundOnly types datatypes M.empty (C.skeleton constraints));
     body <- atPhase Elaboration
       (E.elaborateWithinIn types datatypes evidence solved M.empty (C.skeleton constraints));
     let {

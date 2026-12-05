@@ -556,10 +556,20 @@ module Bootstrap.Elaborate where {
   resolveEvidence graph typed = resolveEvidenceIn (prepareTypes graph) typed;
   resolveEvidenceIn context typed =
     resolveWithinIn context (graphDatatypes (contextGraph context)) M.empty typed;
+  groundEvidenceType :: XType -> Bool;
+  groundEvidenceType ty = case ty of {
+    XCon _ xs -> all groundEvidenceType xs;
+    XArrow a b -> groundEvidenceType a && groundEvidenceType b;
+    XApply a b -> groundEvidenceType a && groundEvidenceType b;
+    _ -> False
+  };
   resolveWithinIn :: TypeContext ->
                      DataEnv -> Map XTyVar XType -> Typed -> Either String (IntMap XTerm);
-  resolveWithinIn context datatypes outer typed =
-    resolveRequests context datatypes Nothing IM.empty IM.empty (evidenceRequests context outer [] typed []);
+  resolveWithinIn = resolveWithinUsing False;
+  resolveWithinUsing :: Bool -> TypeContext ->
+                        DataEnv -> Map XTyVar XType -> Typed -> Either String (IntMap XTerm);
+  resolveWithinUsing groundOnly context datatypes outer typed =
+    resolveRequests groundOnly context datatypes Nothing IM.empty IM.empty (evidenceRequests context outer [] typed []);
   -- The graph is immutable during resolution. Rows with the same identity
   -- and binding mode denote the same translated type. Check the whole
   -- ordered authorization, including target name hints used in artifacts.
@@ -570,16 +580,18 @@ module Bootstrap.Elaborate where {
   sameGraphCandidate _ _ = False;
   data EvidenceContext = EvidenceContext (Map XTyVar XType) ([] ((,,) EvidenceRole XName XType));
   data EvidenceInventory = ExplicitEvidence ([] EvidenceBinding) | ScopedEvidence ResolvedCandidateEnvironment;
-  resolveRequests context datatypes previous modules results requests = case requests of {
+  resolveRequests groundOnly context datatypes previous modules results requests = case requests of {
     [] -> Right results;
     (:) ((,,) gen (EvidenceContext env locals) inventory) rest -> let {
       wanted = referenceIn context (G.genRoot (contextGraph context) gen);
       finish answer lastScope scopes = case answer of {
         Left failure -> Left (Evidence.evidenceFailureMessage failure);
         Right term -> let { next = IM.insertWith (\_ old -> old) gen term results }
-          in seq next (resolveRequests context datatypes lastScope scopes next rest)
+          in seq next (resolveRequests groundOnly context datatypes lastScope scopes next rest)
       }
-    } in case inventory of {
+    } in if groundOnly && not (groundEvidenceType wanted)
+      then Left "local evidence trial requires ground dictionary evidence"
+      else case inventory of {
       -- Constraint generation allocates the token when it resolves this
       -- module's binding identities. The memo belongs to this solved graph.
       ScopedEvidence (ResolvedCandidateEnvironment token bindings) ->

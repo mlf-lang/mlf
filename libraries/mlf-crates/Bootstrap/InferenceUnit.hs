@@ -358,13 +358,14 @@ module Bootstrap.InferenceUnit where {
   -- The file pass supplies members lowered against one resolver snapshot.
   compileFileGroupIndexedWith = compileIndexedUsing finishFileGroup;
   finishFileGroup = finishFileGroupIn Nothing;
-  finishFileGroupIn known parameters externalTypes members lowered = let {
+  finishFileGroupIn = finishFileGroupWith False;
+  finishFileGroupWith groundOnly known parameters externalTypes members lowered = let {
     ordinary = do {
-      compiled <- compileGroupBodyWith Compiler.finishFileCompilation externalTypes lowered;
+      compiled <- compileGroupBodyWith (Compiler.finishFileCompilationWith groundOnly) externalTypes lowered;
       checkGroupBodyIn known members compiled
     };
     imported authenticated = do {
-      compiled <- Imported.finishFileImportsIn known authenticated lowered;
+      compiled <- Imported.finishFileImportsWith groundOnly known authenticated lowered;
       checkGroupBodyIn known members compiled
     }
   } in case Imported.fileImports parameters lowered of {
@@ -381,9 +382,11 @@ module Bootstrap.InferenceUnit where {
   data IndexedInferenceRoute = IndexedSpecialized | IndexedSignedGround |
     IndexedSignedRecursion | IndexedMixedForwarder | IndexedOrdinary;
   compileIndexedUsing = compileIndexedIn Nothing;
-  compileFileGroupIn = compileFileGroupRoutingIn (\_ fragment -> fragment);
-  compileFileGroupRoutingIn report env =
-    compileIndexedRoutingIn report (Just env) (finishFileGroupIn (Just env));
+  compileFileGroupIn = compileFileGroupWith False;
+  compileFileGroupWith groundOnly = compileFileGroupRoutingWith groundOnly (\_ fragment -> fragment);
+  compileFileGroupRoutingIn = compileFileGroupRoutingWith False;
+  compileFileGroupRoutingWith groundOnly report env =
+    compileIndexedRoutingIn report (Just env) (finishFileGroupWith groundOnly (Just env));
   compileIndexedIn = compileIndexedRoutingIn (\_ fragment -> fragment);
   compileIndexedRoutingIn report known finish bindMembers name parameters datatypes members =
     case signedApplicationGroupIn known parameters datatypes members of {

@@ -3,7 +3,7 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.ImportedRoot
-  (Compilation, fromCheckedWrapper, finishCompilation, finishSelected, fileImports, finishFileImports, finishFileImportsIn, checkedWrapper, inferredType, sourceType,
+  (Compilation, fromCheckedWrapper, finishCompilation, finishSelected, fileImports, finishFileImports, finishFileImportsIn, finishFileImportsWith, checkedWrapper, inferredType, sourceType,
    remove, finishLinked, materializeImports, materializeLinked, usedImportSignatures) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -302,7 +302,8 @@ module Bootstrap.ImportedRoot
   };
   finishUsing = finishUsingChecked Checked.check;
   finishUsingChecked = finishUsingSolver C.solvePrepared;
-  finishUsingSolver solveConstraints check generateInputs signatures ((,) program names) = case program of {
+  finishUsingSolver = finishUsingSolverWith False;
+  finishUsingSolverWith groundOnly solveConstraints check generateInputs signatures ((,) program names) = case program of {
     SClassProgram _ _ _ _ -> Left (CompileError Inference "class translation did not produce a core program");
     SProgram declarations _ -> do {
       generated <- Core.atPhase Inference (generateInputs program);
@@ -320,7 +321,7 @@ module Bootstrap.ImportedRoot
       });
       let { datatypes = if null kinds then E.graphDatatypes graph else
         D.withKinds (append kinds (mapMaybe E.nodeConstructorKind (IM.elems (G.nodes graph)))) };
-      (,) checked userType <- Core.finishCheckedRoot types datatypes constraints solved declarations parameters check
+      (,) checked userType <- Core.finishCheckedRootWith groundOnly types datatypes constraints solved declarations parameters check
         "direct import elaboration changed the inferred type" "direct import elaboration changed source erasure";
       Right (Compilation checked userType (Classes.prettyQualified names userType))
     }
@@ -348,8 +349,9 @@ module Bootstrap.ImportedRoot
   finishFileImports = finishFileImportsIn Nothing;
   -- Graph allocation order can occur in a later type or evidence error. Replay
   -- the entire checked file wrapper on rejection, through its original order.
-  finishFileImportsIn known inputs lowered = let {
-    run compact memo = finishFileImportsUsing compact known memo inputs lowered;
+  finishFileImportsIn = finishFileImportsWith False;
+  finishFileImportsWith groundOnly known inputs lowered = let {
+    run compact memo = finishFileImportsUsingWith groundOnly compact known memo inputs lowered;
     batches = C.BatchedEnvironments emptyScopeOwnerTable;
     original = case run False batches of {
       Right result -> Right result; Left _ -> run False (C.SharedEnvironments emptyScopeOwnerTable)
@@ -358,10 +360,11 @@ module Bootstrap.ImportedRoot
     Nothing -> original;
     Just _ -> case run True batches of { Right result -> Right result; Left _ -> original }
   };
-  finishFileImportsUsing compact known memo ((,) slots signatures) lowered = do {
+  finishFileImportsUsing = finishFileImportsUsingWith False;
+  finishFileImportsUsingWith groundOnly compact known memo ((,) slots signatures) lowered = do {
     let { check = case known of { Nothing -> Checked.check; Just env -> Open.checkClosedIn env } };
     result <- mapLeft Core.prettyError
-      (finishUsingSolver C.solveFileConstraints check (generateUsing compact known memo False slots signatures) signatures lowered);
+      (finishUsingSolverWith groundOnly C.solveFileConstraints check (generateUsing compact known memo False slots signatures) signatures lowered);
     let { parts = case Checked.term (checkedWrapper result) of {
       XWithData ds body -> (,) ds body; body -> (,) [] body
     } };
