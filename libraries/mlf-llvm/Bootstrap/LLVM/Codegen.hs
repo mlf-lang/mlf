@@ -501,9 +501,13 @@ module Bootstrap.LLVM.Codegen where {
               saved (L.zip params paramRegs)
           };
           prepared <- workerArguments scope f (L.map XEVar params);
-          let { operands = L.map pointer (L.append (L.fst prepared) (L.snd prepared)) };
-          result ("tail call ptr " ++ canonicalWorkerSymbol state name ++
-            "(" ++ L.intercalate ", " operands ++ ")")
+          let { operands = L.map pointer (L.append (L.fst prepared) (L.snd prepared));
+                target = canonicalWorkerSymbol state name };
+          -- One capture replaces %env in the worker's all-pointer signature.
+          -- Win64 may need to write a forced argument back to its incoming slot.
+          if L.null (A.captures f)
+          then result ("tail call ptr " ++ target ++ "(" ++ L.intercalate ", " operands ++ ")")
+          else mustTailPointer target operands
         });
         multiDescriptorNamed descName arity enter
       }

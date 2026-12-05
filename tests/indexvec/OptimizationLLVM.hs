@@ -470,6 +470,18 @@ multiApplyChecks = do
      not ("{ i64 2, ptr @mlf.multi." `isInfixOf` w4))
   let entries output = [takeWhile (/= "}") body | body@(start:_) <- tails (lines output),
                         "define private ptr @mlf.multi." `isPrefixOf` start]
+  let chooseLast = prim T.PIfThenElse [prim T.PEqInt [var 33,T.XEInt 0],var 1,T.XEInt 7]
+      forceStackArg = lams [1] (T.XELet (name 20) (lams [30,31,32,33] chooseLast) (var 20))
+  win4 <- ir forceStackArg
+  check "one capture and four arguments transfer the forced fifth pointer with musttail" True
+    (case entries win4 of
+       [body] -> any ("@mlf.force(ptr %a3)" `isInfixOf`) body &&
+                 any ("musttail call ptr @mlf.worker." `isInfixOf`) body
+       _ -> False)
+  check "capture-free entry keeps the unequal-arity tail call legal" True
+    (case entries w4 of
+       [body] -> any ("= tail call ptr @mlf.worker." `isInfixOf`) body
+       _ -> False)
   forM_ [w2,w4] $ \output -> do
     check "one bounded entry" 1 (length (entries output))
     forM_ (entries output) $ \body -> do
