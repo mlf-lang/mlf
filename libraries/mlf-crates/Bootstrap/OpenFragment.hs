@@ -6,7 +6,7 @@ module Bootstrap.OpenFragment
   (Environment, environment, environmentUsing, checkClosedIn, declarations, dataEnvironment, Fragment, check, fromChecked,
    parameters, body, bodyValue, storageValue, checkedStorageValue, bindings, usedParameters, context, fingerprint,
    normalize, withNameHints, encodeBody, encodeRaw, encodeCheckedRaw, decodeTrusted, decodeTrustedIds, decodeTrustedIdsFrom, audit, closedTerm, fresh, linkBody,
-   Package, makePackage, makeCheckedPackage, readPackage, readPackageProfiled, packageFragments, packageBytes,
+   Package, makePackage, makeCheckedPackage, readPackage, readPackageProfiled, readPackageWithLegacyMetadata, packageFragments, packageBytes,
    packageHash, packageMetadata, packageFamily, declarationValue, compatibilityIdentity,
    MetadataReceipt, makeMetadataReceipt, metadataReceiptHash, withMetadataReceipt, cachedMetadata) where {
   import MLF.Primitive;
@@ -1096,18 +1096,60 @@ module Bootstrap.OpenFragment
   -- Reading a recognized schema never retries a different parser.
   -- Both selected readers authenticate the complete original byte snapshot.
   readPackage = readPackageProfiled Nothing;
-  readPackageProfiled profile bytes expected compiler metadata allBindings allDeclarations = Host.phaseIO profile "validate_ms" (do {
+  readPackageProfiled profile bytes expected compiler metadata =
+    readPackageWithLegacyMetadata profile bytes expected compiler metadata Nothing;
+  readPackageWithLegacyMetadata profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations = Host.phaseIO profile "validate_ms" (do {
     schema <- packageSchema bytes;
     if schema == 8 || schema == 9 || schema == 10 || schema == 11
-    then readPackage8Profiled schema profile bytes expected compiler metadata allBindings allDeclarations
+    then readPackage8Profiled schema profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations
     else if schema == 7
-    then readPackage7Profiled profile bytes expected compiler metadata allBindings allDeclarations
+    then readPackage7Profiled profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations
     else ioReturn (Left "unsupported open crate schema; rebuild object")
   });
 
-  data PackageHeader8 = PackageHeader8 W.Graph
+  -- Read the association from the authenticated header. The caller
+  -- derives the complete expected text from the supplied interfaces. Every
+  -- schema still requires an exact match before admitting fragment references.
+  data AssociatedHeader = AssociatedHeader W.Graph String Int Int Int ([] Int);
+  readAssociatedHeader schema compiler metadata legacyMetadata decoded = case do {
+    graph <- decoded;
+    (,) header entries <- case W.graphRoots graph of {
+      (:) first rest -> if schema == 7 && not (null rest) then Left "open crate root count"
+                        else Right ((,) first rest);
+      [] -> Left "open crate root count"
+    };
+    node <- W.lookupGraphNode graph header;
+    case node of {
+      W.GNode tag [f,c,m,b,d,k] -> do {
+        ensure (tag == (if schema == 7 then 430 else 432)) "invalid open crate header";
+        format <- textAt graph f;
+        identity <- textAt graph c;
+        ensure (eqString format (if schema == 7 then packageFormat else applicationFormat schema) &&
+          eqString identity compiler) "open crate checker/compiler version mismatch; rebuild object";
+        association <- textAt graph m;
+        Right (AssociatedHeader graph association b d k entries)
+      };
+      _ -> Left "invalid open crate header"
+    }
+  } of {
+    Left message -> ioReturn (Left message);
+    Right header@(AssociatedHeader _ association _ _ _ _) ->
+      if eqString association metadata then ioReturn (Right header)
+      else case legacyMetadata of {
+        Nothing -> ioReturn (Left "open crate interface mismatch");
+        Just legacy -> do {
+          expected <- legacy;
+          ioReturn (do {
+            previous <- expected;
+            ensure (eqString association previous) "open crate interface mismatch";
+            Right header
+          })
+        }
+      }
+  };
+  data PackageHeader8 = PackageHeader8 W.Graph String
     ([] ((,) String String)) ([] ((,) String String)) ([] Int) Int (Maybe (IntMap Structure.TermPattern));
-  readPackage8Profiled schema profile bytes expected compiler metadata allBindings allDeclarations = do {
+  readPackage8Profiled schema profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations = do {
     auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT";
     digest <- byteArrayDigest bytes;
     if not (eqString digest expected)
@@ -1115,51 +1157,30 @@ module Bootstrap.OpenFragment
     else do {
       decoded <- Host.phaseIO profile "wire_decode_ms" (W.decodeGraphRootBounded
         (packageLimits schema) packageWorkLimit schema bytes);
+      header <- readAssociatedHeader schema compiler metadata legacyMetadata decoded;
       case do {
-        graph <- decoded;
-        roots <- case W.graphRoots graph of {
-          [] -> Left "open crate root count";
-          (:) header entries -> Right ((,) header entries)
+        AssociatedHeader graph metadata b d k entries <- header;
+        countNode <- W.lookupGraphNode graph k;
+        savedCount <- case countNode of {
+          W.GInt count -> Right count;
+          _ -> Left "invalid open crate fragment count"
         };
-        case roots of {
-          (,) header entries -> do {
-            value <- W.lookupGraphNode graph header;
-            case value of {
-              W.GNode 432 [f,c,m,b,d,k] -> do {
-                format <- textAt graph f;
-                identity <- textAt graph c;
-                association <- textAt graph m;
-                ensure (eqString format (applicationFormat schema) &&
-                  eqString identity compiler)
-                  "open crate checker/compiler version mismatch; rebuild object";
-                ensure (eqString association metadata)
-                  "open crate interface mismatch";
-                countNode <- W.lookupGraphNode graph k;
-                savedCount <- case countNode of {
-                  W.GInt count -> Right count;
-                  _ -> Left "invalid open crate fragment count"
-                };
-                count <- W.boundedLength
-                  (W.maxEdges W.defaultLimits - 1) entries;
-                ensure (savedCount == count)
-                  "open crate fragment count mismatch";
-                bindings <- referenceList graph b;
-                declarations <- referenceList graph d;
-                physical <- W.graphAdmittedWork graph;
-                ensure (physical >= 0 && physical <= packageWorkLimit) "open crate package-work accounting mismatch";
-                (,) plans available <- if schema >= 9 then do {
-                  prepared <- Structure.admitPatternsWith (schema >= 10) (schema == 11) graph (packageWorkLimit - physical);
-                  Right ((,) (Just (fst prepared)) (packageWorkLimit - physical - snd prepared))
-                } else Right ((,) Nothing (packageWorkLimit - physical));
-                seq available (Right (PackageHeader8 graph bindings declarations entries available plans))
-              };
-              _ -> Left "invalid open crate header"
-            }
-          }
-        }
+        count <- W.boundedLength
+          (W.maxEdges W.defaultLimits - 1) entries;
+        ensure (savedCount == count)
+          "open crate fragment count mismatch";
+        bindings <- referenceList graph b;
+        declarations <- referenceList graph d;
+        physical <- W.graphAdmittedWork graph;
+        ensure (physical >= 0 && physical <= packageWorkLimit) "open crate package-work accounting mismatch";
+        (,) plans available <- if schema >= 9 then do {
+          prepared <- Structure.admitPatternsWith (schema >= 10) (schema == 11) graph (packageWorkLimit - physical);
+          Right ((,) (Just (fst prepared)) (packageWorkLimit - physical - snd prepared))
+        } else Right ((,) Nothing (packageWorkLimit - physical));
+        seq available (Right (PackageHeader8 graph metadata bindings declarations entries available plans))
       } of {
         Left message -> ioReturn (Left message);
-        Right (PackageHeader8 graph references dataReferences entries remaining plans) -> do {
+        Right (PackageHeader8 graph metadata references dataReferences entries remaining plans) -> do {
           bs <- Host.phaseIO profile "reference_validate_ms" (validateReferencesBudget
             Structure.toXType allBindings references remaining M.empty);
           case bs of {
@@ -1428,30 +1449,21 @@ module Bootstrap.OpenFragment
   };
   -- Only an acquired immutable object snapshot, its paired interface checksum,
   -- and checked dependency metadata can restore final receipts. No AST enters.
-  readPackage7Profiled profile bytes expected compiler metadata allBindings allDeclarations = do {
+  readPackage7Profiled profile bytes expected compiler metadata legacyMetadata allBindings allDeclarations = do {
     auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT";
     digest <- byteArrayDigest bytes;
     if not (eqString digest expected) then ioReturn (Left "open crate SHA mismatch") else do {
       decoded <- Host.phaseIO profile "wire_decode_ms" (W.decodeGraph W.defaultLimits 7 bytes);
+      header <- readAssociatedHeader 7 compiler metadata legacyMetadata decoded;
       case do {
-        graph <- decoded;
-        root <- case W.graphRoots graph of { [r] -> Right r; _ -> Left "open crate root count" };
-        value <- W.lookupGraphNode graph root;
-        case value of {
-          W.GNode 430 [f,c,m,b,d,fs] -> do {
-            format <- textAt graph f; identity <- textAt graph c; association <- textAt graph m;
-            ensure (eqString format packageFormat && eqString identity compiler) "open crate checker/compiler version mismatch; rebuild object";
-            ensure (eqString association metadata) "open crate interface mismatch";
-            bindingRefs <- referenceList graph b;
-            declarations <- referenceList graph d;
-            entries <- nodeList graph fs;
-            Right ((,,,) graph bindingRefs declarations entries)
-          };
-          _ -> Left "invalid open crate header"
-        }
+        AssociatedHeader graph metadata b d fs _ <- header;
+        bindingRefs <- referenceList graph b;
+        declarations <- referenceList graph d;
+        entries <- nodeList graph fs;
+        Right ((,) metadata ((,,,) graph bindingRefs declarations entries))
       } of {
         Left e -> ioReturn (Left e);
-        Right ((,,,) graph bindingRefs declarations entries) -> do {
+        Right ((,) metadata ((,,,) graph bindingRefs declarations entries)) -> do {
           bs <- validateReferences Structure.toXType allBindings bindingRefs;
           ds <- validateReferences declarationValue allDeclarations declarations;
           ioReturn (do {

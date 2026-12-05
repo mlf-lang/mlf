@@ -156,6 +156,26 @@ normal metadata, object and import-boundary checks.
 Recorded dependency semantic fingerprints must still match: removing an export
 or changing a type, class, instance or namespace contract requires fresh consumer
 metadata. Implementation and private value changes leave that contract stable.
+Each new open object binds its own complete metadata. For dependencies it
+records the exported binding contracts. The compiler-owned Prelude keeps its
+complete versioned contract. Reading the object still checks each
+binding and declaration the compiled fragments use. Objects written with the
+earlier complete-dependency association differ from the public association
+whenever any dependency in the consumer's closure had non-exported bindings at
+write time (such as private definitions or internal lowered dictionaries), and
+retain that complete-closure check: after any dependency's private scheme
+changes—even in a sibling dependency that originally had no private
+bindings—rebuild such an old consumer once to switch to the public association.
+When every dependency in the closure at write time has its public dependency
+digest equal to its complete dependency digest (that is, no dependency has
+non-exported bindings; the compiler-owned Prelude uses its complete versioned
+contract in both), the complete and public associations coincide, so previous
+and current writers emit identical `.mlfco` bytes (retaining seed compatibility)
+and an updated reader matches the public association directly even if private
+schemes are later added or changed while the public interface stays unchanged.
+Use an updated reader for new consumer objects whose dependency closure contains
+private schemes. Seed readers accept the same bytes when every dependency in the
+closure has coincident complete and public digests.
 A fresh consumer can reuse its unchanged inference queries while recording the
 updated dependency contract.
 
