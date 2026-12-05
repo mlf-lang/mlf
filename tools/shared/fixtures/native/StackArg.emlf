@@ -1,0 +1,9 @@
+make : Int -> Int -> Int -> Int -> Int -> Int
+make cap =
+  let rec go a b c d =
+    ifThenElse (eqInt d 0) (addInt cap (addInt a (addInt b c))) (go a b c (subInt d 1))
+  in go
+main : IO ()
+main = do
+  f <- ioReturn (make (readInt "42"))
+  let r = f 1 2 3 4 in seq r (printInt r)

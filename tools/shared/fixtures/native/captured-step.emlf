@@ -1,0 +1,14 @@
+data Step = Next (Step -> Int -> Int -> Int -> Int)
+
+make : Int -> Step -> Int -> Int -> Int -> Int
+make cap =
+  let rec go s a b d =
+    ifThenElse (eqInt d 0) (addInt cap (addInt a b))
+      (ifThenElse (eqInt d 1) (go s a b 0) (case s of { Next f -> f s a b (subInt d 1) }))
+  in go
+
+main : IO ()
+main = do
+  argc <- getArgCount
+  f <- ioReturn (make (readInt "40"))
+  printInt (f (Next f) 1 1 (mulInt argc 16))
