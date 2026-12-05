@@ -17,7 +17,7 @@ module Bootstrap.LLVM.FunctionPolicy where {
     Facts name n loop True recursive allocations;
   pointerCall target (Facts name n loop tailCall recursive allocations) = let {
     allocates = startsWith "@mlf.allocate.thunk" target || startsWith "@mlf.construct." target ||
-      eqString target "@mlf_closure" || eqString target "@mlf_env_new";
+      eqString target "@mlf_closure" || eqString target "@mlf_closure_multi" || eqString target "@mlf_env_new";
     count = if allocates then allocations + 1 else allocations;
     self = recursive || eqString name target
   } in seq count (seq self (Facts name n loop tailCall self count));
@@ -32,6 +32,8 @@ module Bootstrap.LLVM.FunctionPolicy where {
           then " alwaysinline"
           else if startsWith "@mlf.code." name || startsWith "@mlf.curry." name
                then " noinline optnone"
+          else if startsWith "@mlf.multi." name
+               then " noinline"
           else if startsWith "@mlf.worker." name then let {
             boundary = keepWorker || instructionCount facts >= 64
           } in case workerBodyPolicy facts of {

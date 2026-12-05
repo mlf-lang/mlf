@@ -4,7 +4,7 @@ module OptimizationLLVM (run, main) where
 import Control.Monad (forM_, unless)
 import Control.Exception (ErrorCall, displayException, evaluate, try)
 import qualified Bootstrap.LLVM.StrictFields as Fields
-import Data.List (find, isInfixOf)
+import Data.List (find, isInfixOf, isPrefixOf, tails)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Codegen as Codegen
@@ -416,8 +416,96 @@ freeNameChecks = do
       (takeWhile (/= '\n') (displayException e))
     Right _ -> fail "accepted an undefined right operand"
 
+multiApplyChecks :: IO ()
+multiApplyChecks = do
+  let add a b = prim T.PAddInt [a,b]
+      sumVars (x:xs) = foldl add (var x) (map var xs)
+      sumVars [] = T.XEInt 0
+      lams ids body = foldr (T.XEAbs . name) body ids
+      apps f xs = foldl T.XEApp f xs
+      ir term = case Codegen.generatePreparedProgram True S.empty M.empty M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      irBox term = case Codegen.generatePreparedProgram True S.empty (M.fromList H.v_compareString [("Box",(17,1))]) M.empty term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      -- 1. Escaping 2/3/4-arg workers emit CLOSURE_MULTI with { i64, ptr } descriptor and register trampoline.
+      worker2 = lams [1] (T.XELet (name 20) (lams [30,31] (var 1)) (var 20))
+      worker4 = lams [1,2]
+        (T.XELet (name 20) (lams [30,31,32,33] (var 32)) (var 20))
+      -- 2. 1-arg and 5-arg workers stay on @mlf_closure without @mlf_closure_multi.
+      worker1 = lams [1] (T.XELet (name 20) (lams [30] (sumVars [1,30])) (var 20))
+      worker5 = lams [1] (T.XELet (name 20) (lams [30,31,32,33,34] (sumVars [1,30,31,32,33,34])) (var 20))
+      -- 3. Anonymous multi-arg XEAbs stays on @mlf_closure (zero multiCallbackDesc IR bloat).
+      anon2 = lams [1,2] (add (var 1) (var 2))
+      -- 4. Demanded 1/2/3/4/6-arg generic calls use register mlf_apply1..4 (no alloca / mlf_apply_n).
+      call1 = lams [1,2] (apps (var 1) [var 2])
+      call2 = lams [1,2,3] (apps (var 1) [var 2, var 3])
+      call3 = lams [1,2,3,4] (apps (var 1) [var 2, var 3, var 4])
+      call4 = lams [1,2,3,4,5] (apps (var 1) [var 2, var 3, var 4, var 5])
+      call6 = lams [1..7] (apps (var 1) (map var [2..7]))
+      -- 5. Suspended multi-arg call in a constructor field stays lazy via @mlf_application.
+      suspended2 = lams [1,2,3] (T.XEApp (T.XEConstructor "Box") (apps (var 1) [var 2, var 3]))
+  wide <- ir (lams [1,2] (T.XELet (name 20) (lams [30,31] (sumVars [1,2,30,31])) (var 20)))
+  w2 <- ir worker2
+  w4 <- ir worker4
+  w1 <- ir worker1
+  w5 <- ir worker5
+  a2 <- ir anon2
+  c1 <- ir call1
+  c2 <- ir call2
+  c3 <- ir call3
+  c4 <- ir call4
+  c6 <- ir call6
+  susp <- irBox suspended2
+  check "2-arg escaping worker emits @mlf_closure_multi with register trampoline" True
+    ("call ptr @mlf_closure_multi(" `isInfixOf` w2 &&
+     "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.multi." `isInfixOf` w2 &&
+     "(ptr %env, ptr %a0, ptr %a1) noinline {" `isInfixOf` w2)
+  check "4-arg escaping worker emits @mlf_closure_multi with register trampoline and no intermediate multi wrappers" True
+    ("call ptr @mlf_closure_multi(" `isInfixOf` w4 &&
+     "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&
+     "(ptr %env, ptr %a0, ptr %a1, ptr %a2, ptr %a3) noinline {" `isInfixOf` w4 &&
+     not ("{ i64 3, ptr @mlf.multi." `isInfixOf` w4) &&
+     not ("{ i64 2, ptr @mlf.multi." `isInfixOf` w4))
+  let entries output = [takeWhile (/= "}") body | body@(start:_) <- tails (lines output),
+                        "define private ptr @mlf.multi." `isPrefixOf` start]
+  forM_ [w2,w4] $ \output -> do
+    check "one bounded entry" 1 (length (entries output))
+    forM_ (entries output) $ \body -> do
+      let ops = drop 2 body
+      check "bounded entry instruction budget" True (length ops <= 5)
+      check "last instruction returns direct worker result" True
+        (case reverse ops of
+          ret:transfer:_ -> "tail call ptr @mlf.worker." `isInfixOf` transfer &&
+                            words ret == ["ret","ptr",head (words transfer)]
+          _ -> False)
+  check "wide captures fall back to ordinary closure" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` wide)
+  check "1-arg escaping worker stays on @mlf_closure" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` w1)
+  check "5-arg escaping worker stays on @mlf_closure" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` w5)
+  check "anonymous multi-arg XEAbs omits @mlf_closure_multi" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` a2)
+  check "demanded 1-arg generic call emits @mlf_apply1 without @mlf_application" True
+    ("call ptr @mlf_apply1(" `isInfixOf` c1 && not ("call ptr @mlf_application(" `isInfixOf` c1))
+  check "demanded 2-arg generic call emits @mlf_apply2 without @mlf_application" True
+    ("call ptr @mlf_apply2(" `isInfixOf` c2 && not ("call ptr @mlf_application(" `isInfixOf` c2))
+  check "demanded 3-arg generic call emits @mlf_apply3 without @mlf_application" True
+    ("call ptr @mlf_apply3(" `isInfixOf` c3 && not ("call ptr @mlf_application(" `isInfixOf` c3))
+  check "demanded 4-arg generic call emits @mlf_apply4 without @mlf_application" True
+    ("call ptr @mlf_apply4(" `isInfixOf` c4 && not ("call ptr @mlf_application(" `isInfixOf` c4))
+  check "demanded 6-arg generic call splits into @mlf_apply4 and @mlf_apply2 without alloca or @mlf_apply_n" True
+    ("call ptr @mlf_apply4(" `isInfixOf` c6 &&
+     "call ptr @mlf_apply2(" `isInfixOf` c6 &&
+     not ("alloca [" `isInfixOf` c6) &&
+     not ("mlf_apply_n" `isInfixOf` c6))
+  check "suspended multi-arg constructor field preserves lazy @mlf_application and omits @mlf_apply2" True
+    ("call ptr @mlf_application(" `isInfixOf` susp && not ("call ptr @mlf_apply2(" `isInfixOf` susp))
+
 run :: IO ()
-run = freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = multiApplyChecks >> freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
