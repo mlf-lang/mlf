@@ -246,7 +246,10 @@ module Bootstrap.ImportedRoot
     (Parameters.entries selected) (Parameters.namedEntries selected);
   generateWith = generateIn Nothing;
   generateIn = generateUsing False;
-  generateUsing compact known memo validateInput slots signatures program = let {
+  generateUsing compact known memo validateInput slots signatures program =
+    mapEither (\((,,,) constraints imports kinds _) -> (,,) constraints imports kinds)
+      (generateUsingWithCache compact known memo validateInput slots signatures program);
+  generateUsingWithCache compact known memo validateInput slots signatures program = let {
     validate graph = if validateInput then G.validateGraph graph else Right ()
   } in case program of {
     SClassProgram _ _ _ _ -> Left "class declarations must be translated before constraint generation";
@@ -259,10 +262,10 @@ module Bootstrap.ImportedRoot
       lowered <- Surface.lowerExpression expression;
       C.validateAnnotations datatypes lowered;
       if null signatures then do {
-        result <- C.startGeneration memo (C.build datatypes M.empty Nothing M.empty (C.desugar lowered));
-        case result of { (,) typed (C.Generation graph equalities steps) -> do {
+        result <- C.startGenerationWithCache memo (C.build datatypes M.empty Nothing M.empty (C.desugar lowered));
+        case result of { (,,) typed (C.Generation graph equalities steps) cache -> do {
           validate graph;
-          Right ((,,) (Constraints graph typed (reverse equalities) (reverse steps)) [] [])
+          Right ((,,,) (Constraints graph typed (reverse equalities) (reverse steps)) [] [] cache)
         } }
       } else case Parameters.prefix lowered of {
         Just ((,,) ids parameters inner) -> do {
@@ -274,11 +277,11 @@ module Bootstrap.ImportedRoot
             "direct import contract is not closed") signatures;
           definitions <- traverseEither parameter parameters;
           let { admitted = case (,) compact ids of { (,) True (Just actual) -> evidenceOnly actual signatures inner; _ -> M.empty } };
-          result <- C.startGeneration memo (buildImported admitted datatypes ids definitions inner);
+          result <- C.startGenerationWithCache memo (buildImported admitted datatypes ids definitions inner);
           case result of {
-            (,) ((,,) typed imports allocated) (C.Generation graph equalities steps) -> do {
+            (,,) ((,,) typed imports allocated) (C.Generation graph equalities steps) cache -> do {
               validate graph;
-              Right ((,,) (Constraints graph typed (reverse equalities) (reverse steps)) imports allocated)
+              Right ((,,,) (Constraints graph typed (reverse equalities) (reverse steps)) imports allocated cache)
             }
           }
         };
@@ -302,15 +305,20 @@ module Bootstrap.ImportedRoot
   };
   finishUsing = finishUsingChecked Checked.check;
   finishUsingChecked = finishUsingSolver C.solvePrepared;
-  finishUsingSolver = finishUsingSolverWith False;
-  finishUsingSolverWith groundOnly solveConstraints check generateInputs signatures ((,) program names) = case program of {
+  finishUsingSolver solveConstraints check generateInputs signatures lowered =
+    finishUsingCachedSolver (\_ -> solveConstraints) check
+      (\program -> mapEither (\((,,) c i k) -> (,,,) c i k C.NoFlushCache) (generateInputs program))
+      signatures lowered;
+  finishUsingCachedSolver = finishUsingCachedSolverWith False;
+  finishUsingCachedSolverWith groundOnly solveConstraints check generateInputs signatures ((,) program names) = case program of {
     SClassProgram _ _ _ _ -> Left (CompileError Inference "class translation did not produce a core program");
     SProgram declarations _ -> do {
       generated <- Core.atPhase Inference (generateInputs program);
-      let { constraints = case generated of { (,,) value _ _ -> value };
-            imports = case generated of { (,,) _ value _ -> value };
-            kinds = case generated of { (,,) _ _ value -> value } };
-      solved <- Core.atPhase Inference (solveConstraints constraints);
+      let { constraints = case generated of { (,,,) value _ _ _ -> value };
+            imports = case generated of { (,,,) _ value _ _ -> value };
+            kinds = case generated of { (,,,) _ _ value _ -> value };
+            cache = case generated of { (,,,) _ _ _ value -> value } };
+      solved <- Core.atPhase Inference (solveConstraints cache constraints);
       let { graph = Solver.solverGraph solved; types = E.prepareValidatedSolvedTypes solved };
       -- Check each declaration, including unused parameters, against the exact
       -- authenticated target contract after solving. Poly is intentionally the
@@ -364,7 +372,8 @@ module Bootstrap.ImportedRoot
   finishFileImportsUsingWith groundOnly compact known memo ((,) slots signatures) lowered = do {
     let { check = case known of { Nothing -> Checked.check; Just env -> Open.checkClosedIn env } };
     result <- mapLeft Core.prettyError
-      (finishUsingSolverWith groundOnly C.solveFileConstraints check (generateUsing compact known memo False slots signatures) signatures lowered);
+      (finishUsingCachedSolverWith groundOnly C.solveFileConstraintsWithCache check
+        (generateUsingWithCache compact known memo False slots signatures) signatures lowered);
     let { parts = case Checked.term (checkedWrapper result) of {
       XWithData ds body -> (,) ds body; body -> (,) [] body
     } };

@@ -2586,7 +2586,12 @@ module Bootstrap.Graph where {
   materializeCheckedExportBatch :: Int -> [] ((,,) Int Int Int) -> Graph ->
     Either String ((,) ([] ((,) Int (IntMap Int))) Graph);
   materializeCheckedExportBatch = materializeBatchUsing False;
-  -- The generation barrier calls this immediately after Solver.finish.
+  -- The generation barrier calls this on a solved pre-export graph (audited
+  -- immediately by Solver.finish on the non-incremental route, and audited
+  -- end-to-end by Solver.finishNormalized at the final solve on the
+  -- incremental file route). Every live node and alias of that graph already
+  -- precedes nextId and satisfies domination, so the batch validates only the
+  -- append-only export preconditions.
   materializeSolvedExportBatch = materializeBatchUsing True;
   materializeBatchUsing solved parent members graph = let {
     report closed item next = (,,) item next closed;
@@ -2605,14 +2610,18 @@ module Bootstrap.Graph where {
       IM.member (resolve graph source) (nodes graph) && destination < nextId graph &&
       IM.notMember destination (nodes graph) && IM.notMember destination (links graph);
     batched = do {
-      check (exportCounterValid graph && L.all frozen members)
+      check ((solved || exportCounterValid graph) && L.all frozen members)
         "recursive export requires a reserved destination and valid fresh counter";
-      (,,) items result closed <- copyAll False members graph;
-      if solved && closed then Right () else validateGraph result;
+      (,,) items result safe <- copyAll False members graph;
+      if solved && safe then Right () else validateGraph result;
       Right ((,) items result)
     }
-  } in case members of {
-    (:) _ ((:) _ _) -> case batched of {
+  } in case (,) solved members of {
+    (,) True ((:) _ _) -> case batched of {
+      Right result -> Right result;
+      Left _ -> ordinary
+    };
+    (,) False ((:) _ ((:) _ _)) -> case batched of {
       Right result -> Right result;
       Left _ -> ordinary
     };
@@ -2685,11 +2694,12 @@ module Bootstrap.Graph where {
                       } in
                       bindE (if audit then validateGraph exported else Right ())
                         (\verified ->
-                          -- A traversal with no external frontier copies the whole rooted
-                          -- structural graph bijectively. Existing type binders keep
-                          -- their paths. Every group-bound descendant is reachable from
-                          -- the new root, which binds it under the fresh destination Gen.
-                          Right (report (IM.size copies == IS.size visited)
+                          -- When source is group-bound (copied), every copied node
+                          -- stays inside destination -> parent. Domination in the
+                          -- valid pre-export graph guarantees any external child's
+                          -- binder is an ancestor of parent, so all graph invariants
+                          -- hold even across an external frontier.
+                          Right (report (IM.member source copies)
                             ((,) (copy source) copies) exported)))
              })
     };
