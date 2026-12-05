@@ -179,13 +179,67 @@ module Bootstrap.LLVM.Analysis where {
       (\f -> WorkerFunction (parameters f) (functionBody f) (S.toList captured)
         (strict f) (entrySummary f)) name table
   } in M.foldlWithKeyStrict publish fs (propagate M.empty (M.keys fs));
+  -- Split capture propagation: track crate-import captures in compact bitmapped
+  -- IntSet while keeping non-import captures in tiny Set XName.
+  captureFixedSplit :: IntSet -> Map XName WorkerFunction -> (,) (Map XName WorkerFunction) (Map XName IntSet);
+  captureFixedSplit importIds fs = let {
+    inputs = M.map
+      (\f -> (,) (S.toList (O.free (functionBody f))) (S.fromList O.compareName (parameters f)))
+      fs;
+    callers = M.foldlWithKeyStrict addCaller M.empty inputs;
+    addCaller index caller ((,) names _) = L.foldlStrict
+      (\tree name -> if M.member O.compareName name fs
+        then M.insertWith O.compareName L.append name [caller] tree else tree) index names;
+    neededSplit previous name = case M.lookup O.compareName name previous of {
+      Just pair -> pair;
+      Nothing ->
+        if IS.member (O.nameId name) importIds then (,) S.empty (IS.singleton (O.nameId name))
+        else if M.member O.compareName name fs then (,) S.empty IS.empty
+        else (,) (S.singleton name) IS.empty
+    };
+    unchanged previous name nonImps imps = case M.lookup O.compareName name previous of {
+      Just ((,) oldNon oldImp) -> S.eqSet O.eqName oldNon nonImps && IS.eqIntSet oldImp imps;
+      Nothing -> S.null nonImps && IS.null imps
+    };
+    combine acc ((,) n i) = case acc of {
+      (,) accN accI ->
+        let { nextN = if S.null n then accN else S.union O.compareName accN n;
+              nextI = if IS.null i then accI else IS.union accI i }
+        in seq nextN (seq nextI ((,) nextN nextI))
+    };
+    propagate previous pending = let {
+      update ((,) current dirty) name = case M.get O.compareName name inputs of {
+        (,) names parameterNames -> let {
+          merged = L.foldlStrict (\acc n -> combine acc (neededSplit previous n)) ((,) S.empty IS.empty) names;
+          nonImps = S.difference O.compareName (L.fst merged) parameterNames;
+          imps = L.snd merged
+        } in if unchanged previous name nonImps imps then (,) current dirty else let {
+          next = M.insert O.compareName name ((,) nonImps imps) current;
+          dependents = M.findWithDefault O.compareName [] name callers;
+          affected = L.foldlStrict (\set caller -> S.insert O.compareName caller set) dirty dependents
+        } in seq next (seq affected ((,) next affected))
+      }
+    } in case L.foldlStrict update ((,) previous S.empty) pending of {
+      (,) current dirty -> if S.null dirty then current else propagate current (S.toList dirty)
+    };
+    settled = propagate M.empty (M.keys fs);
+    publish ((,) accFs accImps) name ((,) nonImps imps) =
+      let {
+        nextFs = M.adjust O.compareName
+          (\f -> WorkerFunction (parameters f) (functionBody f) (S.toList nonImps) (strict f) (entrySummary f))
+          name accFs;
+        nextImps = if IS.null imps then accImps else M.insert O.compareName name imps accImps
+      } in seq nextFs (seq nextImps ((,) nextFs nextImps))
+  } in M.foldlWithKeyStrict publish ((,) fs M.empty) settled;
   -- A dependency is recorded when a saturated call reads its callee's
   -- summary. Later rounds can expose further calls in arguments and let
   -- bindings; add those edges before scheduling the next round.
   demandFixed :: Map XName WorkerFunction -> Map XName WorkerFunction;
-  demandFixed fs = let {
+  demandFixed = demandFixedWith S.empty;
+  demandFixedWith :: Set XName -> Map XName WorkerFunction -> Map XName WorkerFunction;
+  demandFixedWith staticImports fs = let {
     observe previous old = let {
-      observation = entryDemandUsing previous M.empty (functionBody old);
+      observation = entryDemandUsing staticImports previous M.empty (functionBody old);
       demand = restrictWorkerDemand old (observedValue observation);
       fresh = WorkerFunction (parameters old) (functionBody old) (captures old)
         (S.fromList O.compareName (demandNames demand)) demand;
@@ -281,7 +335,9 @@ module Bootstrap.LLVM.Analysis where {
   -- Let RHSs may be evaluated only at the next demand, not anywhere in a
   -- worker prefix: doing so could cross an earlier failure in that prefix.
   demanded :: Map XName WorkerFunction -> XErased -> Set XName;
-  demanded fs expression = case demandNames (entryDemand fs M.empty expression) of {
+  demanded = demandedWith S.empty;
+  demandedWith :: Set XName -> Map XName WorkerFunction -> XErased -> Set XName;
+  demandedWith staticImports fs expression = case demandNames (entryDemandUsing staticImports fs M.empty expression) of {
     (:) first rest -> S.singleton first;
     [] -> S.empty
   };
@@ -320,12 +376,14 @@ module Bootstrap.LLVM.Analysis where {
   -- its body with open names, independent of the emitter's current WHNF facts.
   data LetDemands = LetDemands EntryDemand (Maybe LetDemands);
   letBodyDemands :: Map XName WorkerFunction -> XErased -> LetDemands;
-  letBodyDemands fs term = case term of {
+  letBodyDemands = letBodyDemandsWith S.empty;
+  letBodyDemandsWith :: Set XName -> Map XName WorkerFunction -> XErased -> LetDemands;
+  letBodyDemandsWith staticImports fs term = case term of {
     XELet binder rhs body -> let {
-      rest = letBodyDemands fs body;
+      rest = letBodyDemandsWith staticImports fs body;
       entry = case rest of { LetDemands demand _ -> demand }
-    } in LetDemands (bindDemand binder (entryDemand fs M.empty rhs) entry) (Just rest);
-    _ -> LetDemands (entryDemand fs M.empty term) Nothing
+    } in LetDemands (bindDemand binder (entryDemandUsing staticImports fs M.empty rhs) entry) (Just rest);
+    _ -> LetDemands (entryDemandUsing staticImports fs M.empty term) Nothing
   };
   -- Substitute at the first force. A partial RHS cuts off later forces,
   -- and appendDemand removes repeated names shared with either neighbor.
@@ -365,14 +423,15 @@ module Bootstrap.LLVM.Analysis where {
     calledEntry name value = ObservedDemand (observedValue value) (S.insert O.compareName name (observedCalls value))
   };
   entryDemand :: Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
-  entryDemand = entryDemandUsing;
-  entryDemandUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryDemandUsing fs local expression = case expression of {
+  entryDemand = entryDemandUsing S.empty;
+  entryDemandUsing :: forall d. DemandOperations d => Set XName -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
+  entryDemandUsing staticImports fs local expression = case expression of {
     XEVar name ->
       if M.member O.compareName name fs then plainEntry [] True
       else case M.lookup O.compareName name local of {
         Just demand -> demand;
-        Nothing -> plainEntry ((:) name []) True
+        Nothing -> if S.member O.compareName name staticImports then plainEntry [] False
+          else plainEntry ((:) name []) True
       };
     XEInt _ -> plainEntry [] True;
     XEDouble _ -> plainEntry [] True;
@@ -384,76 +443,79 @@ module Bootstrap.LLVM.Analysis where {
     XELet name rhs body ->
       -- Lazy shared summaries preserve aliases without reanalyzing a closed
       -- RHS at each use or visiting an unused binding.
-      entryDemandUsing fs (M.insert O.compareName name (shareEntry (entryDemandUsing fs local rhs)) local) body;
+      entryDemandUsing staticImports fs
+        (M.insert O.compareName name (shareEntry (entryDemandUsing staticImports fs local rhs)) local) body;
     XELetRec bindings body ->
-      entryDemandUsing fs
+      entryDemandUsing staticImports fs
         (L.foldr (\binding rest -> case binding of {
           (,) name rhs -> M.insert O.compareName name (plainEntry [] False) rest
         }) local bindings) body;
     XECase subject ((:) (XErasedAlternative (XDefaultPattern optional) body) []) ->
       case optional of {
-        Nothing -> entryDemandUsing fs local body;
-        Just name -> entryDemandUsing fs
-          (M.insert O.compareName name (shareEntry (entryDemandUsing fs local subject)) local) body
+        Nothing -> entryDemandUsing staticImports fs local body;
+        Just name -> entryDemandUsing staticImports fs
+          (M.insert O.compareName name (shareEntry (entryDemandUsing staticImports fs local subject)) local) body
       };
-    XECase subject alternatives -> barrierEntry (entryDemandUsing fs local subject);
-    XEApp _ _ -> entryApplicationUsing fs local expression;
+    XECase subject alternatives -> barrierEntry (entryDemandUsing staticImports fs local subject);
+    XEApp _ _ -> entryApplicationUsing staticImports fs local expression;
     _ -> plainEntry [] False
   };
   entryArguments :: Map XName WorkerFunction -> Map XName EntryDemand -> [] XErased -> EntryDemand;
-  entryArguments = entryArgumentsUsing;
-  entryArgumentsUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> [] XErased -> d;
-  entryArgumentsUsing fs local arguments = case arguments of {
+  entryArguments = entryArgumentsUsing S.empty;
+  entryArgumentsUsing :: forall d. DemandOperations d => Set XName -> Map XName WorkerFunction -> Map XName d -> [] XErased -> d;
+  entryArgumentsUsing staticImports fs local arguments = case arguments of {
     [] -> plainEntry [] True;
-    (:) first rest -> appendEntry (entryDemandUsing fs local first) (entryArgumentsUsing fs local rest)
+    (:) first rest -> appendEntry (entryDemandUsing staticImports fs local first)
+      (entryArgumentsUsing staticImports fs local rest)
   };
   entryWorkerArgument :: Map XName WorkerFunction -> Map XName EntryDemand ->
                          WorkerFunction -> [] XErased -> XName -> EntryDemand;
-  entryWorkerArgument = entryWorkerArgumentUsing;
-  entryWorkerArgumentUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d ->
+  entryWorkerArgument = entryWorkerArgumentUsing S.empty;
+  entryWorkerArgumentUsing :: forall d. DemandOperations d => Set XName -> Map XName WorkerFunction -> Map XName d ->
                          WorkerFunction -> [] XErased -> XName -> d;
-  entryWorkerArgumentUsing fs local function arguments selected =
+  entryWorkerArgumentUsing staticImports fs local function arguments selected =
     case L.find (\binding -> O.eqName selected (L.fst binding))
            (L.zip (parameters function) arguments) of {
-      Just ((,) name argument) -> entryDemandUsing fs local argument;
+      Just ((,) name argument) -> entryDemandUsing staticImports fs local argument;
       Nothing ->
         if L.elem O.eqName selected (captures function)
-        then entryDemandUsing fs local (XEVar selected)
+        then entryDemandUsing staticImports fs local (XEVar selected)
         else plainEntry [] False
     };
   entryWorkerArguments :: Map XName WorkerFunction -> Map XName EntryDemand ->
                           WorkerFunction -> [] XErased -> [] XName -> EntryDemand;
-  entryWorkerArguments = entryWorkerArgumentsUsing;
-  entryWorkerArgumentsUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d ->
+  entryWorkerArguments = entryWorkerArgumentsUsing S.empty;
+  entryWorkerArgumentsUsing :: forall d. DemandOperations d => Set XName -> Map XName WorkerFunction -> Map XName d ->
                           WorkerFunction -> [] XErased -> [] XName -> d;
-  entryWorkerArgumentsUsing fs local function arguments names = case names of {
+  entryWorkerArgumentsUsing staticImports fs local function arguments names = case names of {
     [] -> plainEntry [] (demandComplete (entrySummary function));
     (:) first rest -> appendEntry
-      (entryWorkerArgumentUsing fs local function arguments first)
-      (entryWorkerArgumentsUsing fs local function arguments rest)
+      (entryWorkerArgumentUsing staticImports fs local function arguments first)
+      (entryWorkerArgumentsUsing staticImports fs local function arguments rest)
   };
   entryApplication :: Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
-  entryApplication = entryApplicationUsing;
-  entryApplicationUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryApplicationUsing fs local expression = case O.applications expression of {
+  entryApplication = entryApplicationUsing S.empty;
+  entryApplicationUsing :: forall d. DemandOperations d => Set XName -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
+  entryApplicationUsing staticImports fs local expression = case O.applications expression of {
     (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
-      barrierEntry (entryDemandUsing fs local condition);
+      barrierEntry (entryDemandUsing staticImports fs local condition);
     (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
-      appendEntry (entryDemandUsing fs local first) (entryDemandUsing fs local rest);
+      appendEntry (entryDemandUsing staticImports fs local first)
+        (entryDemandUsing staticImports fs local rest);
     (,) (XEPrimitive p) arguments ->
       if L.length arguments < P.primitiveArity p then plainEntry [] True
       else if L.length arguments /= P.primitiveArity p then plainEntry [] False
       else if L.not (P.primitiveStrict p) then plainEntry [] False
-      else let { demand = entryArgumentsUsing fs local arguments } in
+      else let { demand = entryArgumentsUsing staticImports fs local arguments } in
         if entryTotalPrimitive p then demand else barrierEntry demand;
     (,) (XEConstructor name) arguments -> plainEntry [] True;
     (,) (XEVar name) arguments -> case M.lookup O.compareName name fs of {
       Just function ->
         if L.length arguments < L.length (parameters function) then plainEntry [] True
         else if L.length arguments /= L.length (parameters function) then plainEntry [] False
-        else calledEntry name (entryWorkerArgumentsUsing fs local function arguments (entryOrder function));
-      Nothing -> barrierEntry (entryDemandUsing fs local (XEVar name))
+        else calledEntry name (entryWorkerArgumentsUsing staticImports fs local function arguments (entryOrder function));
+      Nothing -> barrierEntry (entryDemandUsing staticImports fs local (XEVar name))
     };
-    (,) function arguments -> barrierEntry (entryDemandUsing fs local function)
+    (,) function arguments -> barrierEntry (entryDemandUsing staticImports fs local function)
   }
 }

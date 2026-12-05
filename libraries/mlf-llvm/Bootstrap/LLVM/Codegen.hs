@@ -66,28 +66,137 @@ module Bootstrap.LLVM.Codegen where {
   generateProgram = generateWithWorkerAliases (\_ -> M.empty);
   generateWithWorkerAliases :: (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generateWithWorkerAliases = generateWorkerProgram False;
+  generateWithWorkerAliases aliases = generateWorkerProgram Nothing False aliases;
   -- Only prepared checked terms have canonical binders. Raw clients keep their
   -- established erased-term lowering and their original worker symbol policy.
   generatePreparedProgram :: Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generatePreparedProgram = generateWorkerProgram True recursiveWorkerAliases;
-  generateWorkerProgram :: Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
-    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generateWorkerProgram chains aliases closed names cs plans term =
+  generatePreparedProgram = generateWorkerProgram Nothing True recursiveWorkerAliases;
+  -- A native library with K >= 2 crate imports builds an exact-live DAG of
+  -- immutable heap bundles per saturated factory call. Every worker, closure,
+  -- thunk, or producer needing |S| >= 2 imports captures only B(S) (and never
+  -- retains any import outside S); entities needing |S| <= 1 capture directly.
+  -- Libraries with M == 0 bundles return Nothing so Library falls back to the
+  -- unchanged baseline path.
+  generatePreparedLibrary :: Int -> [] XName -> Map String ((,) Int Int) ->
+    XErased -> Either String (Maybe ((,) String ([] String)));
+  generatePreparedLibrary bundleBase imports cs body = let {
+    staticNames = S.fromList O.compareName imports
+  } in if S.null (S.intersection O.compareName staticNames (O.free body)) then Right Nothing else
+    case generateWorkerProgramWith (Just ((,) bundleBase imports)) True recursiveWorkerAliases False S.empty cs M.empty body of {
+      Left err -> Left err;
+      Right ((,) (Just finalTable) generated) ->
+        if bundleTableCount finalTable == 0 then Right Nothing else Right (Just generated);
+      Right ((,) Nothing generated) -> Right (Just generated)
+    };
+  generateWorkerProgram :: Maybe ((,) Int ([] XName)) -> Bool -> (Output -> Map XName XName) -> Bool -> Set String ->
+    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+  generateWorkerProgram staticConfig chains aliases closed names cs plans term =
+    case generateWorkerProgramWith staticConfig chains aliases closed names cs plans term of {
+      Left err -> Left err;
+      Right ((,) _ generated) -> Right generated
+    };
+  attachWorkerBundles :: Map XName A.WorkerFunction -> Map XName IntSet -> ImportBundleTable ->
+    (,) ImportBundleTable (Map XName A.WorkerFunction);
+  attachWorkerBundles nonImpFs workerImps table =
+    M.foldlWithKeyStrict
+      (\((,) accTable accFs) name imps -> let {
+        cnt = IS.size imps
+      } in if cnt == 0 then (,) accTable accFs
+      else if cnt == 1 then
+        case IS.toList imps of {
+          [onlyId] -> let {
+            impName = lookupImportXName accTable onlyId;
+            nextFs = M.adjust O.compareName
+              (\f -> A.WorkerFunction (A.parameters f) (A.functionBody f)
+                (S.toList (S.insert O.compareName impName (S.fromList O.compareName (A.captures f))))
+                (A.strict f) (A.entrySummary f))
+              name accFs
+          } in seq nextFs ((,) accTable nextFs);
+          _ -> (,) accTable accFs
+        }
+      else case internBundleIntSet imps accTable of {
+        (,) bname nextTable -> let {
+          nextFs = M.adjust O.compareName
+            (\f -> A.WorkerFunction (A.parameters f) (A.functionBody f)
+              (S.toList (S.insert O.compareName bname (S.fromList O.compareName (A.captures f))))
+              (A.strict f) (A.entrySummary f))
+            name accFs
+        } in seq nextFs ((,) nextTable nextFs)
+      })
+      ((,) table nonImpFs) workerImps;
+  preInternLambdas :: Map XName A.WorkerFunction -> Map XName (Maybe (Set XName)) -> ImportBundleTable -> ImportBundleTable;
+  preInternLambdas collapsedFs lamTable table =
+    M.foldlWithKeyStrict
+      (\acc binder entry -> case entry of {
+        Just names -> L.snd (collapseCollapsedSet (S.delete O.compareName binder (A.neededFree collapsedFs names)) acc);
+        Nothing -> acc
+      }) table lamTable;
+  finalizeProducerPlans :: ImportBundleTable -> Map XName V.ProducerPlan ->
+    (,) ImportBundleTable (Map XName V.ProducerPlan);
+  finalizeProducerPlans table plans =
+    M.foldlWithKeyStrict
+      (\((,) accTable accPlans) name plan ->
+        case plan of {
+          V.ProducerPlan w formal idx binder rhs rawCaptures pref def ->
+            case collapseCollapsedSet (S.fromList O.compareName rawCaptures) accTable of {
+              (,) collapsed nextTable ->
+                (,) nextTable
+                  (M.insert O.compareName name
+                    (V.ProducerPlan w formal idx binder rhs (S.toList collapsed) pref def) accPlans)
+            }
+        })
+      ((,) table M.empty) plans;
+  generateWorkerProgramWith :: Maybe ((,) Int ([] XName)) -> Bool -> (Output -> Map XName XName) -> Bool -> Set String ->
+    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Either String ((,) (Maybe ImportBundleTable) ((,) String ([] String)));
+  generateWorkerProgramWith staticConfig chains aliases closed names cs plans term =
     let {
-      fs = A.analyze term
+      lamTable = A.lambdaFreeTable term;
+      staticNames = case staticConfig of {
+        Nothing -> S.empty;
+        Just ((,) _ imports) -> S.fromList O.compareName imports
+      };
+      analyzed = case staticConfig of {
+        Nothing -> (,) Nothing (A.analyze term);
+        Just ((,) bundleBase imports) -> let {
+          table0 = emptyBundleTable bundleBase imports;
+          splitResult = A.captureFixedSplit (bundleStaticIds table0) (A.collect term);
+          attached = attachWorkerBundles (L.fst splitResult) (L.snd splitResult) table0;
+          t1 = L.fst attached;
+          fs1 = L.snd attached;
+          t2 = preInternLambdas fs1 lamTable t1;
+          fsDemanded = A.demandFixedWith staticNames fs1
+        } in seq (M.size fsDemanded) ((,) (Just t2) fsDemanded)
+      };
+      bundleTable0 = L.fst analyzed;
+      fs = L.snd analyzed;
+      ks = K.kernelsWithStaticImports staticNames fs;
+      rs = R.plan cs fs ks;
+      producerStatic = case staticConfig of {
+        Nothing -> Nothing;
+        Just ((,) bundleBase _) -> Just ((,) staticNames bundleBase)
+      };
+      rawProducers = V.planWithStaticImports producerStatic cs fs (S.union O.compareName ks (M.keysSet rs)) term;
+      producerStage = case bundleTable0 of {
+        Nothing -> seq (M.size rawProducers) ((,) Nothing rawProducers);
+        Just t -> case finalizeProducerPlans t rawProducers of {
+          (,) t' ps' -> seq (M.size ps') ((,) (Just t') ps')
+        }
+      };
+      bundleTable1 = L.fst producerStage;
+      finalProducers = L.snd producerStage;
+      baseScope = FunctionScope fs lamTable (Just (indexWorkerEscapes fs term));
+      functionScope = case bundleTable1 of {
+        Nothing -> baseScope;
+        Just t -> StaticImportScope t baseScope
+      }
     } in
-    let {
-      ks = K.kernels fs
-    } in
-    let {
-      rs = R.plan cs fs ks
-    } in
+    seq (M.size finalProducers) (seq (M.size fs) (
     let {
       output =
         Output 0 (emptyInstructions "") "entry" [] [] (ConstructorLayout cs plans)
-          (FunctionScope fs (A.lambdaFreeTable term) (Just (indexWorkerEscapes fs term)))
+          functionScope
           S.empty M.empty ks S.empty (K.collecting fs ks) M.empty
           True
           M.empty
@@ -99,33 +208,142 @@ module Bootstrap.LLVM.Codegen where {
              (F.infer (M.map L.snd cs) fs term))
           S.empty
           rs
-          (V.plan cs fs (S.union O.compareName ks (M.keysSet rs)) term) M.empty
+          finalProducers M.empty
     } in
     let { policy = if chains then withWorkers (S.insert compareString closureChainPolicy (workers output)) output
                    else output;
           canonical = aliases output;
           planned = if chains then withWorkerPadding (workerTailPadding output canonical) policy else policy;
-          initial = withCallbacks (workerSymbols canonical) planned } in
-    case runBuild (callback [] Nothing term) initial of {
+          initial = withCallbacks (workerSymbols canonical) planned;
+          entryAction = case staticConfig of {
+            Nothing -> callback [] Nothing term;
+            Just ((,) _ imports) -> emitStaticImportFactory (L.length imports) term
+          } } in
+    case runBuild entryAction initial of {
       Left error -> Left error;
       Right ((,) entry out) -> let {
+        finalTable = importBundleTable out;
         needs symbol = S.member compareString symbol (workers out);
         clearDeclaration = if needs clearSlotsIntrinsic
           then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
-        copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
+        copyDeclaration = if needs captureCopySymbol || (needs "@mlf.closure.chain" || needs "@mlf.import.build")
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
+          thunkCaptureDefinitions needs, closureChainDefinition needs, importBuildDefinition finalTable needs, forceDefinition]
       } in
         Right
-          ((,) entry
-             (L.concat
-                ((:) ((:) "declare ptr @mlf_thunk_new(ptr, i64)" runtimeDeclarations)
-                   (args4
-                      support
-                      aliasMetadata
-                      (L.reverse (constants out))
-                      (L.reverse (definitions out))))))
+          ((,) finalTable
+             ((,) entry
+                (L.concat
+                   ((:) ((:) "declare ptr @mlf_thunk_new(ptr, i64)" runtimeDeclarations)
+                      (args4
+                         support
+                         aliasMetadata
+                         (L.reverse (constants out))
+                         (L.reverse (definitions out)))))))
+    }));
+  emitStaticImportFactory :: Int -> XErased -> Build String;
+  emitStaticImportFactory count body = do {
+    entry <- fresh "@mlf.code.";
+    factory <- fresh "@mlf.code.";
+    terminal <- fresh "@mlf.code.";
+    bundles <- gets importBundleTable;
+    rootKey <- case bundles of {
+      Just table -> cgPure (rootPoolName table);
+      Nothing -> failure "LLVM missing import bundle table"
+    };
+    let {
+      envelope finalState resultVal = let {
+        mCount = case importBundleTable finalState of {
+          Just table -> bundleTableCount table;
+          Nothing -> 0
+        };
+        poolSlots = count + mCount;
+        onStack = poolSlots <= 4096;
+        allocLines = if onStack
+          then ["  %pool = alloca [" ++ showInt poolSlots ++ " x ptr], align 8"]
+          else ["  %pool.owner = call ptr @mlf_env_new(i64 " ++ showInt poolSlots ++ ")",
+                "  %pool = getelementptr i8, ptr %pool.owner, i64 8"];
+        initLines = if mCount > 0
+          then ["  call void @mlf.import.build(ptr %pool, ptr %env, ptr %arg)"]
+          else ["  %pool.src = getelementptr i8, ptr %env, i64 8",
+                "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %pool, ptr align 8 %pool.src, i64 " ++ showInt ((count - 1) * 8) ++ ", i1 false)",
+                "  %pool.last = getelementptr ptr, ptr %pool, i64 " ++ showInt (count - 1),
+                "  store ptr %arg, ptr %pool.last, align 8"];
+        clearLines = L.append
+          ["  call void @llvm.memset.p0.i64(ptr align 8 %pool, i8 0, i64 " ++ showInt (poolSlots * 8) ++ ", i1 true)"]
+          (if onStack then ["  ret ptr " ++ resultVal]
+           else ["  call void @mlf_gc_check(i64 1, ptr %pool.owner)", "  ret ptr " ++ resultVal])
+      } in (,) (L.append allocLines initLines) clearLines
+    };
+    definitionWithEnvelope terminal (args2 "ptr %env" "ptr %arg") envelope (do {
+      value <- evaluate (M.singleton rootKey (CGBinding "%pool" True)) body;
+      after <- gets importBundleTable;
+      let { mCount = case after of { Just table -> bundleTableCount table; Nothing -> 0 } };
+      modify (\state -> withWorkers
+        (S.insert compareString clearSlotsIntrinsic
+          (S.insert compareString captureCopySymbol
+            (if mCount > 0 then S.insert compareString "@mlf.import.build" (workers state) else workers state)))
+        state);
+      cgPure value
+    });
+    startClosureChain factory 0 (count - 1) terminal;
+    definition entry (args2 "ptr %env" "ptr %arg") (do {
+      unit <- lookupConstructor "()";
+      pair <- lookupConstructor "(,)";
+      closure <- call "@mlf_closure" (args2 (pointer factory) "ptr null");
+      constructorValue (L.fst pair) [immediate ((L.fst unit * 8) + 4), closure]
+    });
+    cgPure entry
+  };
+  lookupWorkerBinding :: Map XName CGBinding -> XName -> Build CGBinding;
+  lookupWorkerBinding scope name = do {
+    fs <- gets functions;
+    case M.lookup O.compareName name fs of {
+      Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
+      Just f -> do {
+        code <- wrapper name f;
+        env <- environment scope (A.captures f);
+        value <- call "@mlf_closure" (args2 (pointer code) (pointer env));
+        cgPure (CGBinding value True)
+      }
+    }
+  };
+  loadFromActiveScope :: ImportBundleTable -> Map XName CGBinding -> Either ((,) XName Int) Int -> Build CGBinding;
+  loadFromActiveScope table scope request =
+    case maxScopeEntry scope of {
+      Nothing -> failure "LLVM missing active import bundle in scope";
+      Just ((,) activeName activeBinding) ->
+        if isRootPoolName table activeName then do {
+          poolPtr <- bindingOperand activeBinding;
+          let { poolIndex = case request of {
+            Left ((,) _ impIdx) -> impIdx;
+            Right childBid -> bundleImportTotal table + childBid
+          } };
+          addr <- result ("getelementptr ptr, ptr " ++ poolPtr ++ ", i64 " ++ showInt poolIndex);
+          value <- result ("load ptr, ptr " ++ addr ++ ", align 8");
+          let { forced = case request of { Left _ -> False; Right _ -> True } };
+          cgPure (CGBinding value forced)
+        } else case bundleIdOf table activeName of {
+          Nothing -> failure ("LLVM unbound import identity outside bundle scope: " ++ showInt (O.nameId activeName));
+          Just parentBid -> do {
+            bundlePtr <- bindingOperand activeBinding;
+            case request of {
+              Left ((,) impName _) -> case lookupBundleImportSlot table parentBid impName of {
+                Nothing -> failure ("LLVM import not in active bundle: " ++ showInt (O.nameId impName));
+                Just slot -> do {
+                  value <- loadEnvironment bundlePtr slot;
+                  cgPure (CGBinding value False)
+                }
+              };
+              Right childBid -> do {
+                slot <- ensureChildBundleSlot parentBid childBid;
+                value <- loadEnvironment bundlePtr slot;
+                cgPure (CGBinding value True)
+              }
+            }
+          }
+        }
     };
   lookupName :: Map XName CGBinding -> XName -> Build CGBinding;
   lookupName scope name =
@@ -134,16 +352,16 @@ module Bootstrap.LLVM.Codegen where {
       Just value -> cgPure value;
       Nothing ->
         do {
-          fs <- gets functions;
-          case M.lookup O.compareName name fs of {
-            Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
-            Just f ->
-              do {
-                code <- wrapper name f;
-                env <- environment scope (A.captures f);
-                value <- call "@mlf_closure" (args2 (pointer code) (pointer env));
-                cgPure (CGBinding value True)
+          bundles <- gets importBundleTable;
+          case bundles of {
+            Just table -> case importIndexOf table name of {
+              Just impIdx -> loadFromActiveScope table scope (Left ((,) name impIdx));
+              Nothing -> case bundleIdOf table name of {
+                Just childBid -> loadFromActiveScope table scope (Right childBid);
+                Nothing -> lookupWorkerBinding scope name
               }
+            };
+            Nothing -> lookupWorkerBinding scope name
           }
         }
     };
@@ -271,6 +489,17 @@ module Bootstrap.LLVM.Codegen where {
   -- flow facts; primitive inlining is the remaining variable emission mode.
   -- Bound workers/producer recipes and recursive groups are deliberately
   -- ineligible: their global analyses are indexed by original binder identity.
+  scopeBundleTag :: Output -> Map XName Int -> [] String;
+  scopeBundleTag state scope = case importBundleTable state of {
+    Nothing -> [];
+    Just table -> case maxScopeEntry scope of {
+      Just ((,) bname bslot) -> case bundleIdOf table bname of {
+        Just bid -> ["bundle-scope", showInt bslot, showInt bid];
+        Nothing -> []
+      };
+      Nothing -> []
+    }
+  };
   callbackKey :: Output -> Bool -> [] XName -> Maybe XName -> XErased -> Maybe ([] String);
   callbackKey state private captured argument body =
     if O.remainingSize 128 body < 0 ||
@@ -284,10 +513,10 @@ module Bootstrap.LLVM.Codegen where {
         Just name -> callbackBind state scope name
       };
       fields <- callbackTerm state local body;
-      Just (L.append [if private then "clear" else "keep",
+      Just (L.concat [[if private then "clear" else "keep",
         if inlinePrimitives state then "inline" else "calls",
-        showInt (L.length captured), case argument of { Nothing -> "thunk"; Just _ -> "function" }]
-        fields)
+        showInt (L.length captured), case argument of { Nothing -> "thunk"; Just _ -> "function" }],
+        scopeBundleTag state scope, fields])
     };
   callbackBind :: Output -> Map XName Int -> XName -> Maybe (Map XName Int);
   callbackBind state scope name =
@@ -295,17 +524,32 @@ module Bootstrap.LLVM.Codegen where {
        M.member O.compareName name (producerPlans state)
     then Nothing
     else Just (M.insert O.compareName name (M.size scope) scope);
-  callbackVariable :: Map XName Int -> XName -> [] String;
-  callbackVariable scope name = case M.lookup O.compareName name scope of {
-    Just slot -> ["local", showInt slot];
-    Nothing -> ["global", showInt (O.nameId name)]
+  callbackVariable :: Output -> Map XName Int -> XName -> [] String;
+  callbackVariable state scope name = case importBundleTable state of {
+    Just table -> case bundleIdOf table name of {
+      Just bid -> case M.lookup O.compareName name scope of {
+        Just slot -> ["bundle-local", showInt slot, showInt bid];
+        Nothing -> ["bundle-child", showInt bid]
+      };
+      Nothing -> case M.lookup O.compareName name scope of {
+        Just slot -> ["local", showInt slot];
+        Nothing -> case importIndexOf table name of {
+          Just impIdx -> ["import", showInt impIdx];
+          Nothing -> ["global", showInt (O.nameId name)]
+        }
+      }
+    };
+    Nothing -> case M.lookup O.compareName name scope of {
+      Just slot -> ["local", showInt slot];
+      Nothing -> ["global", showInt (O.nameId name)]
+    }
   };
   callbackTerm :: Output -> Map XName Int -> XErased -> Maybe ([] String);
   callbackTerm state scope expression = case expression of {
     XEVar name -> case M.lookup O.compareName name (functions state) of {
-      Nothing -> Just (callbackVariable scope name);
+      Nothing -> Just (callbackVariable state scope name);
       Just worker -> Just (L.append ["worker", showInt (O.nameId name), showInt (L.length (A.captures worker))]
-        (L.concatMap (callbackVariable scope) (A.captures worker)))
+        (L.concatMap (callbackVariable state scope) (A.captures worker)))
     };
     XEAbs name body -> do {
       local <- callbackBind state scope name;
@@ -444,6 +688,95 @@ module Bootstrap.LLVM.Codegen where {
     "  %partial = tail call ptr @mlf_closure(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
+  chunkInts :: Int -> [] Int -> [] ([] Int);
+  chunkInts size values = case values of {
+    [] -> [];
+    _ -> (:) (L.take size values) (chunkInts size (L.drop size values))
+  };
+  formatI32Groups :: [] ([] Int) -> [] String;
+  formatI32Groups groups = case groups of {
+    [] -> [];
+    [only] -> ["  " ++ L.intercalate ", " (L.map (\n -> "i32 " ++ showInt n) only)];
+    (:) first rest -> (:) ("  " ++ L.intercalate ", " (L.map (\n -> "i32 " ++ showInt n) first) ++ ",")
+      (formatI32Groups rest)
+  };
+  emitI32Array :: String -> [] Int -> [] String;
+  emitI32Array symbol values =
+    L.concat [[symbol ++ " = private unnamed_addr constant [" ++ showInt (L.length values) ++ " x i32] ["],
+              formatI32Groups (chunkInts 16 values),
+              ["], align 4"]];
+  sortBundlesBySize :: [] ImportBundle -> [] ImportBundle;
+  sortBundlesBySize bundles = let {
+    add table b = IM.insertWith L.append (L.length (bundleImports b)) [b] table
+  } in L.concat (IM.elems (L.foldlStrict add IM.empty bundles));
+  importBuildDefinition :: Maybe ImportBundleTable -> (String -> Bool) -> [] String;
+  importBuildDefinition maybeTable needs = case maybeTable of {
+    Just table ->
+      if needs "@mlf.import.build" && bundleTableCount table > 0 then let {
+        kCount = bundleImportTotal table;
+        ordered = sortBundlesBySize (bundleTableEntries table);
+        mCount = L.length ordered;
+        dests = L.map (\b -> kCount + bundleId b) ordered;
+        bundleSrcs b = L.append
+          (L.map (\imp -> L.fromMaybe 0 (importIndexOf table imp)) (bundleImports b))
+          (L.map (\cbid -> kCount + cbid) (bundleChildren b));
+        srcLists = L.map bundleSrcs ordered;
+        counts = L.map L.length srcLists;
+        sources = L.concat srcLists;
+        totSources = L.length sources
+      } in L.concat [
+        emitI32Array "@mlf.import.dests" dests,
+        emitI32Array "@mlf.import.counts" counts,
+        emitI32Array "@mlf.import.sources" sources,
+        ["define private void @mlf.import.build(ptr %pool, ptr %parent, ptr %last) noinline {",
+         "entry:",
+         "  %src.init = getelementptr i8, ptr %parent, i64 8",
+         "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %pool, ptr align 8 %src.init, i64 " ++ showInt ((kCount - 1) * 8) ++ ", i1 false)",
+         "  %last.slot = getelementptr ptr, ptr %pool, i64 " ++ showInt (kCount - 1),
+         "  store ptr %last, ptr %last.slot, align 8",
+         "  br label %outer.cond",
+         "outer.cond:",
+         "  %i = phi i64 [ 0, %entry ], [ %i.next, %outer.latch ]",
+         "  %off = phi i64 [ 0, %entry ], [ %off.next, %outer.latch ]",
+         "  %done = icmp eq i64 %i, " ++ showInt mCount,
+         "  br i1 %done, label %exit, label %outer.body",
+         "outer.body:",
+         "  %dest.ptr = getelementptr [" ++ showInt mCount ++ " x i32], ptr @mlf.import.dests, i64 0, i64 %i",
+         "  %dest32 = load i32, ptr %dest.ptr, align 4",
+         "  %dest = zext i32 %dest32 to i64",
+         "  %cnt.ptr = getelementptr [" ++ showInt mCount ++ " x i32], ptr @mlf.import.counts, i64 0, i64 %i",
+         "  %cnt32 = load i32, ptr %cnt.ptr, align 4",
+         "  %cnt = zext i32 %cnt32 to i64",
+         "  %env = call ptr @mlf_env_new(i64 %cnt)",
+         "  %env.data = getelementptr i8, ptr %env, i64 8",
+         "  br label %inner.cond",
+         "inner.cond:",
+         "  %j = phi i64 [ 0, %outer.body ], [ %j.next, %inner.body ]",
+         "  %inner.done = icmp eq i64 %j, %cnt",
+         "  br i1 %inner.done, label %outer.latch, label %inner.body",
+         "inner.body:",
+         "  %sidx = add i64 %off, %j",
+         "  %src.iptr = getelementptr [" ++ showInt totSources ++ " x i32], ptr @mlf.import.sources, i64 0, i64 %sidx",
+         "  %src32 = load i32, ptr %src.iptr, align 4",
+         "  %src = zext i32 %src32 to i64",
+         "  %val.ptr = getelementptr ptr, ptr %pool, i64 %src",
+         "  %val = load ptr, ptr %val.ptr, align 8",
+         "  %dst.ptr = getelementptr ptr, ptr %env.data, i64 %j",
+         "  store ptr %val, ptr %dst.ptr, align 8, !tbaa !3",
+         "  %j.next = add i64 %j, 1",
+         "  br label %inner.cond",
+         "outer.latch:",
+         "  %pool.dst = getelementptr ptr, ptr %pool, i64 %dest",
+         "  store ptr %env, ptr %pool.dst, align 8",
+         "  %off.next = add i64 %off, %cnt",
+         "  %i.next = add i64 %i, 1",
+         "  br label %outer.cond",
+         "exit:",
+         "  ret void",
+         "}"]]
+      else [];
+    Nothing -> []
+  };
   clearSlotsIntrinsic :: String;
   clearSlotsIntrinsic = "@llvm.memset.p0.i64";
   clearPrivateSlots :: Int -> Build ();
@@ -642,8 +975,8 @@ module Bootstrap.LLVM.Codegen where {
     XConstructorPattern constructor ((:) optional []) -> case optional of {
       Nothing -> cgPure scope;
       Just name -> do {
-        fs <- gets functions;
-        if S.member O.compareName name (A.needed fs body) then do {
+        needed <- gets (\state -> neededRaw state body);
+        if S.member O.compareName name needed then do {
           facts <- gets constructorFacts;
           let { flags = M.findWithDefault compareString [] constructor facts };
           cgPure (M.insert O.compareName name (CGBinding payload (L.fromMaybe False (L.at 0 flags))) scope)
@@ -699,7 +1032,7 @@ module Bootstrap.LLVM.Codegen where {
     slots <- L.mapM (\n -> M.lookup O.compareName n scope) order;
     Just (L.concat [[showInt (L.length captured), showInt (L.length parameters),
       if A.demandComplete (A.entrySummary f) then "total" else "barrier", showInt (L.length slots)],
-      L.map showInt slots, fields])
+      scopeBundleTag state scope, L.map showInt slots, fields])
   };
   -- Only boxed worker calls are eligible. These are private functions whose
   -- only LLVM uses are direct calls. Producers and numeric kernels have
@@ -1548,9 +1881,9 @@ module Bootstrap.LLVM.Codegen where {
   suspendedGeneral :: Map XName CGBinding -> XErased -> Build String;
   suspendedGeneral scope expression =
     do {
-      fs <- gets functions;
+      needed <- neededNamesM expression;
       let {
-        captures = S.toList (A.needed fs expression)
+        captures = S.toList needed
       };
       let { width = L.length captures };
       known <- gets forcedValues;
@@ -1642,15 +1975,24 @@ module Bootstrap.LLVM.Codegen where {
   emitDemandedLet :: forall a. Maybe A.LetDemands -> Map XName A.WorkerFunction ->
     Map XName CGBinding -> XName -> XErased -> XErased ->
     (Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build a) -> Build a;
-  emitDemandedLet pending fs scope binder rhs body continue = let {
-    demands = case pending of { Just saved -> saved; Nothing -> A.letBodyDemands fs body }
-  } in case demands of { A.LetDemands entry rest -> do {
-    known <- gets forcedValues;
-    -- Skip only earlier forces that succeeded on this dominating path.
-    let { strict = nextDemandIs scope known binder (A.demandNames entry) };
-    value <- if strict then evaluate scope rhs else thunk scope rhs;
-    continue rest (M.insert O.compareName binder (CGBinding value strict) scope) body
-  } };
+  emitDemandedLet pending fs scope binder rhs body continue = do {
+    staticNames <- gets staticImportNames;
+    let {
+      demands = case pending of {
+        Just saved -> saved;
+        Nothing -> A.letBodyDemandsWith staticNames fs body
+      }
+    };
+    case demands of {
+      A.LetDemands entry rest -> do {
+        known <- gets forcedValues;
+        -- Skip only earlier forces that succeeded on this dominating path.
+        let { strict = nextDemandIs scope known binder (A.demandNames entry) };
+        value <- if strict then evaluate scope rhs else thunk scope rhs;
+        continue rest (M.insert O.compareName binder (CGBinding value strict) scope) body
+      }
+    }
+  };
   thunk :: Map XName CGBinding -> XErased -> Build String;
   thunk scope expression =
     case expression of {
@@ -1696,8 +2038,8 @@ module Bootstrap.LLVM.Codegen where {
   evaluateWithDemands skipped demands scope expression = do {
     prior <- gets emittedCount;
     if O.remainingSize 128 expression < 0 && prior >= 4097 then do {
-      fs <- gets functions;
-      let { names = S.toList (A.needed fs expression) };
+      needed <- neededNamesM expression;
+      let { names = S.toList needed };
       -- Loading an oversized environment could itself cross the instruction
       -- budget and re-outline the same expression indefinitely. Descend in the
       -- current function until the required capture set is small enough.
@@ -1751,7 +2093,7 @@ module Bootstrap.LLVM.Codegen where {
         };
       XEAbs n body ->
         do {
-          captures <- gets (\state -> callbackNames state n body);
+          captures <- callbackNamesM n body;
           code <- callback captures (Just n) body;
           env <- environment scope captures;
           call "@mlf_closure" (args2 (pointer code) (pointer env))
@@ -2135,13 +2477,10 @@ module Bootstrap.LLVM.Codegen where {
       XConstructorPattern c names ->
         do {
           constructor <- lookupConstructor c;
-          fs <- gets functions;
           facts <- gets constructorFacts;
+          needed <- gets (\state -> neededRaw state body);
           let {
             flags = M.findWithDefault compareString [] c facts
-          };
-          let {
-            needed = A.needed fs body
           };
           let {
             fields = L.filter (fieldNeeded needed) (L.zip (L.range 0 (L.length names - 1)) names)
@@ -2788,8 +3127,8 @@ module Bootstrap.LLVM.Codegen where {
   -- Keep the environment intact because the same IO action may run again.
   stateIOAction :: Map XName CGBinding -> XErased -> Build String;
   stateIOAction scope action = do {
-    fs <- gets functions;
-    let { captures = S.toList (A.needed fs action) };
+    needed <- neededNamesM action;
+    let { captures = S.toList needed };
     name <- fresh "@mlf.st.io.";
     definition name (args2 "ptr %env" "ptr %arg") (do {
       saved <- readEnvironment captures;

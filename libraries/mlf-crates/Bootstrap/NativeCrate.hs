@@ -863,7 +863,7 @@ module Bootstrap.NativeCrate
           case ABI.closedCrateTypes (physical c) checked of {
             Left reason -> Right (Left reason);
             Right () -> do {
-              chunks <- ABI.emitCrateLibrary (physical c) checked;
+              chunks <- ABI.emitCrateLibraryWithImports (length imports) (physical c) checked;
               Right (Right ((,) chunks c))
             }
           }

@@ -5,7 +5,7 @@
 module Bootstrap.LLVM.Library
   (ExportLayout, prepareLayout, prepareLayoutWithTypeNames, prepareLayoutIds, withTypeNames, identity, exports, declarations,
    reservedTypeNames, libraryTypeNames, libraryTerm,
-   exportProduct, exportProductType, projectExport, closedCrateTypes, emitCrateLibrary, emitCrateProgram, emitCrateExecutable, crateConstructorTags) where {
+   exportProduct, exportProductType, projectExport, closedCrateTypes, emitCrateLibrary, emitCrateLibraryWithImports, emitCrateProgram, emitCrateExecutable, crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -278,8 +278,50 @@ module Bootstrap.LLVM.Library
     Nothing -> Right ();
     Just name -> Left ("native crate uses an undeclared nominal type: " ++ name)
   };
+  peelLambdas :: Int -> XErased -> Maybe ((,) ([] XName) XErased);
+  peelLambdas remaining term =
+    if remaining == 0 then Just ((,) [] term)
+    else case term of {
+      XEAbs binder rest -> case peelLambdas (remaining - 1) rest of {
+        Just ((,) names body) -> Just ((,) ((:) binder names) body);
+        Nothing -> Nothing
+      };
+      _ -> Nothing
+    };
+  peelStaticImports :: Int -> XErased -> Either String ((,) ([] XName) XErased);
+  peelStaticImports count term = let {
+    extract factory = case peelLambdas count factory of {
+      Just ((,) names body) ->
+        if S.size (S.fromList Optimize.compareName names) == count
+        then Right ((,) names body)
+        else Left "native crate static import binders are not distinct";
+      Nothing -> Left "native crate static import factory arity mismatch"
+    }
+  } in case term of {
+    XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) factory -> extract factory;
+    XELet name factory (XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) (XEVar ref)) ->
+      if Optimize.eqName name ref then extract factory
+      else Left "native crate static import factory binding mismatch";
+    _ -> Left "native crate static import factory shape mismatch"
+  };
+  generateLibraryWithTags :: Int -> Map String ((,) Int Int) -> Checked.CheckedTerm ->
+    Either String ((,) String ([] String));
+  generateLibraryWithTags importCount cs checked =
+    if importCount <= 1 then generateWithTags cs checked
+    else do {
+      let { optimized = Optimize.optimizeChecked (X.erase (Checked.term checked)) };
+      (,) imports body <- peelStaticImports importCount optimized;
+      let { bundleBase = advanceIdentity 1 (Optimize.maxIdentity optimized) };
+      generated <- Codegen.generatePreparedLibrary bundleBase imports cs body;
+      case generated of {
+        Just output -> Right output;
+        Nothing -> Codegen.generatePreparedProgram False S.empty cs M.empty optimized
+      }
+    };
   emitCrateLibrary :: ExportLayout -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateLibrary layout checked = do {
+  emitCrateLibrary = emitCrateLibraryWithImports 0;
+  emitCrateLibraryWithImports :: Int -> ExportLayout -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateLibraryWithImports importCount layout checked = do {
     closedCrateTypes layout checked;
     case layout of {
       ExportLayout _ _ _ Nothing -> Right ();
@@ -294,7 +336,7 @@ module Bootstrap.LLVM.Library
     tags <- crateConstructorTags ds;
     case envelope layout of { Product _ ty paths -> do {
       ensure (T.alphaEq ty (Checked.typeOf checked)) "native crate export product type mismatch";
-      generated <- generateWithTags tags checked;
+      generated <- generateLibraryWithTags importCount tags checked;
       Right (chunks (concat [crateHeader, snd generated, [LLVM.abiDeclaration],
         libraryAdapter (crateSymbol layout) (length paths) (fst generated) paths]))
     } }
