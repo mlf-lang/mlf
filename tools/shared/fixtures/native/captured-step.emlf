@@ -1,0 +1,18 @@
+-- mlf:syntax mlf-haskell-v1
+import MLF.Primitive
+
+data Step = Next (Step -> Int -> Int -> Int -> Int)
+
+make :: Int -> Step -> Int -> Int -> Int -> Int
+make cap =
+  let go s a b d =
+        if eqInt d 0 then addInt cap (addInt a b)
+        else if eqInt d 1 then go s a b 0
+        else case s of { Next f -> f s a b (subInt d 1) }
+  in go
+
+main :: IO ()
+main = do
+  argc <- getArgCount
+  f <- ioReturn (make (readInt "40"))
+  printInt (f (Next f) 1 1 (mulInt argc 16))
