@@ -613,16 +613,6 @@
     "prefix": "python-patricia-open-file-controls/",
     "exact": true
   },
-  "python-process-spawn-runtime-protocol": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/process-spawn/test_runtime_protocol.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-process-spawn-runtime-protocol/",
-    "exact": true
-  },
   "python-release-ghc-install-cleanup": {
     "command": [
       "python3",

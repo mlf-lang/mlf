@@ -118,8 +118,7 @@ completed-event bodies. Only the full `unit` campaign produces a full aggregate
 `core.coverage.jsonl` and `core.families.jsonl`; an explicit selection of all Core
 families remains partial. The aggregate is revalidated against the reviewed
 747-check golden inventory and binds all child receipts rather than claiming a
-single Core binary. The optional legacy `core` executable preserves direct full
-execution, `--from`, family listing and family selection.
+single Core binary.
 
 `verification.json` retains every physical binary in `prepared_suite_targets`,
 including the `int-set-unions` CLI helper. `suite_builds` records each command,
@@ -247,13 +246,14 @@ executing tests:
 ./mlfpkg run compiler-tests -- catalog --format json
 ./mlfpkg run compiler-tests -- catalog --group runtime-library
 ./mlfpkg run compiler-tests -- catalog --campaign unit --oracle independent-reference
-./mlfpkg --manifest tests/mlf-package.json run core -- --list-families
+./mlfpkg --manifest tests/mlf-package.json run core-solver -- --list-families
 ```
 
-Each of `core`, `harness`, `backends` and `port` accepts `--list-families` without
-executing test actions, preparing targets or starting backend drivers. Direct
-suite execution accepts `--families ID...`; no arguments retain the original
-full behavior. Existing suite helper and legacy CLI modes remain available.
+Each Core shard (`core-crates`, `core-solver`, `core-language`, `core-modules`),
+`harness`, `backends` and `port` accepts `--list-families` without executing
+test actions, preparing targets or starting backend drivers. Direct suite
+execution accepts `--families ID...`; no arguments retain the original full
+behavior. Existing suite helper and legacy CLI modes remain available.
 
 Run focused families through the same build and assertion paths:
 

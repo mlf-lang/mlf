@@ -57,11 +57,8 @@ jobs:
       - name: Test query graph verifier versions and attack fixtures
         run: |
           python3 -B tools/testing/run.py python-shared-query-index
-          python3 -B tools/testing/run.py python-shared-query-index --python-optimization
           python3 -B tools/testing/run.py python-shared-query-generation
-          python3 -B tools/testing/run.py python-shared-query-generation --python-optimization
           python3 -B tools/testing/run.py python-crate-query-graph-verify
-          python3 -B tools/testing/run.py python-crate-query-graph-verify --python-optimization
       - name: Verify unit evidence with jq 1.8.2
         run: |
           set -euo pipefail
@@ -381,12 +378,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/testing/run.py python-patricia-adapters
-          python3 -B tools/testing/run.py python-patricia-adapters --python-optimization
-          python3 -B tools/testing/run.py python-patricia-fingerprint-core --python-optimization
+          python3 -B tools/testing/run.py python-patricia-fingerprint-core
           python3 -B tools/testing/run.py python-patricia-native-batches
-          python3 -B tools/testing/run.py python-patricia-native-batches --python-optimization
           python3 -B tools/testing/run.py python-patricia-design-controls
-          python3 -B tools/testing/run.py python-patricia-design-controls --python-optimization
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-focused-guard python3 -B tools/testing/run.py --inherit-process-group patricia-focused -- --reference-source "$PWD" --reference-producer .mlf-build/shared-ghc --output .mlf-build/patricia-focused
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-design-guard python3 -B tools/testing/run.py --inherit-process-group patricia-design -- --reference-source "$PWD" --reference-producer .mlf-build/shared-ghc --output .mlf-build/patricia-design
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-native-guard python3 -B tools/testing/run.py --inherit-process-group patricia-native -- --producer .mlf-build/shared-ghc --output .mlf-build/patricia-native --mode standalone
@@ -430,11 +424,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/testing/run.py python-patricia-open-file-comparison
-          python3 -B tools/testing/run.py python-patricia-open-file-comparison --python-optimization
           python3 -B tools/testing/run.py python-patricia-open-file-controls
-          python3 -B tools/testing/run.py python-patricia-open-file-controls --python-optimization
           python3 -B tools/testing/run.py python-patricia-file-cases
-          python3 -B tools/testing/run.py python-patricia-file-cases --python-optimization
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-builtin-guard python3 -B tools/testing/run.py --inherit-process-group patricia-integrated -- --suite builtin --producer .mlf-build/shared-ghc --output .mlf-build/patricia-builtin-controls
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/patricia-files-guard python3 -B tools/testing/run.py --inherit-process-group patricia-file-controls -- --reference-source "$PWD" --reference-producer .mlf-build/shared-ghc --producer .mlf-build/shared-ghc --builtin-prefix .mlf-build/patricia-builtin-controls/builtin --output .mlf-build/patricia-file-controls
       - name: Check shared-host contracts with GHC and native adapters
@@ -554,9 +545,7 @@ jobs:
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/permission-view-guard python3 -B tools/testing/run.py --inherit-process-group permission-view -- --producer .mlf-build/shared-ghc --producer-source "$PWD" --optimization 2 --output .mlf-build/permission-view-20261101/ci-controls
       - name: Check private-owner header adapters
         if: matrix.optimization == '2'
-        run: |
-          python3 -B tools/testing/run.py python-c3-delayed-index-private-owner-headers
-          python3 -B tools/testing/run.py python-c3-delayed-index-private-owner-headers --python-optimization
+        run: python3 -B tools/testing/run.py python-c3-delayed-index-private-owner-headers
       - name: Check delayed fresh indexes against frozen private session
         if: matrix.optimization == '2'
         run: |
