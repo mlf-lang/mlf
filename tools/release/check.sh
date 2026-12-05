@@ -58,7 +58,7 @@ python3 -B tools/testing/run.py --batch \
   release-prepared-verification \
   release-performance-a1-platform \
   release-performance-local-transaction \
-  python-patricia-fingerprint-core \
+  python-patricia \
   release-performance-inference-controls \
   release-io-action-controls \
   release-framework-controls \

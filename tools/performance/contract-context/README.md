@@ -11,8 +11,7 @@ From the repository root, with an authenticated ordinary producer and its source
 ```sh
 python3 -B tools/performance/contract-context/run_controls.py \
   --producer "$PRODUCER" --source "$PRODUCER_SOURCE" --output "$FRESH_OUTPUT"
-python3 -B tools/testing/run.py python-patricia-adapters
-python3 -B tools/testing/run.py python-patricia-adapters --python-optimization
+python3 -B tools/testing/run.py python-patricia
 python3 tools/testing/check_manifest_snapshot.py
 ```
 

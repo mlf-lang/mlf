@@ -5,7 +5,7 @@ controls against the current GHC-hosted compiler. With an existing GHC 9.14.1
 O2 producer, run the same suite from the repository root.
 
 ```sh
-python3 -B tools/testing/run.py patricia-integrated -- --suite p123 \
+python3 -B tools/performance/patricia/run_integrated.py --suite p123 \
   --producer .mlf-build/shared-ghc --output .mlf-build/crate-optimization-controls
 ```
 
