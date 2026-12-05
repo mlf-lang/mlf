@@ -36,7 +36,7 @@ function Assert-ReleaseSources([string]$Root, $Expected) {
         Assert-Release ($actual[$entry.Key] -eq $entry.Value) "Release source changed after qualification: $($entry.Key)"
     }
 }
-function Invoke-ReleaseCommand([string]$Executable, [string[]]$Arguments, [string]$Log, [string]$Directory, [switch]$StdoutOnly) {
+function Invoke-ReleaseCommand([string]$Executable, [string[]]$Arguments, [string]$Log, [string]$Directory, [switch]$StdoutOnly, [switch]$IsolateTestEvents) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -44,6 +44,11 @@ function Invoke-ReleaseCommand([string]$Executable, [string[]]$Arguments, [strin
     $start.RedirectStandardError = $true
     $start.WorkingDirectory = $Directory
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    if ($IsolateTestEvents) {
+        foreach ($name in 'MLF_TEST_SUITE','MLF_TEST_ID_PREFIX','MLF_TEST_EXACT','MLF_TEST_LIST','MLF_TEST_EVENTS') {
+            $null = $start.Environment.Remove($name)
+        }
+    }
     $process = [Diagnostics.Process]::Start($start)
     $output = $process.StandardOutput.ReadToEndAsync()
     $errors = $process.StandardError.ReadToEndAsync()

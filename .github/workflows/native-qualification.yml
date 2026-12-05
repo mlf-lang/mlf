@@ -562,10 +562,13 @@ jobs:
           name: sdk-smoke-linux-x64
           path: .mlf-build/release/smoke-framework*.json*
           retention-days: 14
-  windows:
+  windows-bootstrap:
     needs: [metadata, mac-bootstrap]
     runs-on: windows-2025
     timeout-minutes: 360
+    outputs:
+      artifact-id: ${{ steps.checkpoint.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     defaults:
       run:
         shell: pwsh
@@ -581,6 +584,72 @@ jobs:
         run: tools/release/setup-windows.ps1 -Output .mlf-build/windows-dependencies
       - name: Bootstrap and self-build both native Windows tools
         run: python -B tools/testing/run.py bootstrap-windows-llvm -- -Seed .mlf-build/portable-llvm -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-native
+      - name: Collect the native tools and their fixed-point inputs
+        id: pack
+        run: |
+          $root = '.mlf-build/windows-native'
+          $files = foreach ($stage in 'stage1','stage2') {
+            "$stage/build-report.json"
+            $report = Get-Content "$root/$stage/build-report.json" -Raw | ConvertFrom-Json
+            foreach ($name in 'emlf','mlfpkg') {
+              $targets = @($report.builds | Where-Object kind -eq "executable mlf-compiler:$name")
+              if ($targets.Count -ne 1 -or $targets[0].key -cnotmatch '^[0-9a-f]{64}$') { throw "Missing unique $stage/$name build" }
+              "$stage/bin/$name.exe"
+              "$stage/cache/$($targets[0].key)/program.exe"
+              "$stage/cache/$($targets[0].key)/program.ll"
+            }
+          }
+          $files += 'stage2/bin/mlf-host.exe','stage2/bin/mlf-build-runner.exe'
+          $archive = "$env:RUNNER_TEMP/windows-tools.tar"
+          tar -cf $archive -C $root @files
+          if ($LASTEXITCODE) { throw 'Could not archive both Windows stages' }
+          "sha256=$((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        id: checkpoint
+        with:
+          name: windows-bootstrap-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-tools.tar
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: windows-bootstrap-diagnostics
+          include-hidden-files: true
+          path: |
+            .mlf-build/test-framework/
+            .mlf-build/windows-native/**/*.json
+            .mlf-build/windows-native/**/*.log
+            .mlf-build/windows-native/**/*.err
+            .mlf-build/windows-native/**/*.stderr
+          retention-days: 14
+  windows:
+    needs: [metadata, windows-bootstrap]
+    runs-on: windows-2025
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.metadata.outputs.source }}
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.windows-bootstrap.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/windows-checkpoint
+      - name: Verify and restore both native Windows stages
+        env:
+          CHECKPOINT_SHA256: ${{ needs.windows-bootstrap.outputs.sha256 }}
+        run: |
+          $archive = "$env:RUNNER_TEMP/windows-checkpoint/windows-tools.tar"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:CHECKPOINT_SHA256) { throw 'Windows checkpoint digest mismatch' }
+          $root = New-Item -ItemType Directory -Path .mlf-build/windows-native -Force
+          tar -xf $archive -C $root.FullName
+          if ($LASTEXITCODE) { throw 'Could not restore the Windows bootstrap checkpoint' }
+      - name: Install pinned native Windows dependencies
+        run: tools/release/setup-windows.ps1 -Output .mlf-build/windows-dependencies
       - name: Qualify exact Windows candidate and independent oracles
         run: python -B tools/testing/run.py windows-release-qualification -- -Stage1 .mlf-build/windows-native/stage1 -Stage2 .mlf-build/windows-native/stage2 -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-evidence
       - name: Package and relocate Windows SDK
@@ -603,10 +672,6 @@ jobs:
             .mlf-build/windows-evidence/**/*.log
             .mlf-build/windows-evidence/**/*.err
             .mlf-build/windows-evidence/**/*.stderr
-            .mlf-build/windows-native/**/*.json
-            .mlf-build/windows-native/**/*.log
-            .mlf-build/windows-native/**/*.err
-            .mlf-build/windows-native/**/*.stderr
             .mlf-build/windows-release/smoke-framework*.json*
           retention-days: 14
   benchmark-game:

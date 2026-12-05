@@ -200,9 +200,28 @@ check('bootstrap-checkpoints', () => {
     const exporter = job(workflow, 'mac-bootstrap');
     assert.deepEqual(actionSteps(exporter, 'actions/upload-artifact').map(step => step.with.name),
       ['portable-llvm', 'mac-candidate', 'platform-bootstrap-diagnostics']);
-    for (const name of ['mac-prerequisites', 'linux-candidate', 'windows']) {
+    for (const name of ['mac-prerequisites', 'linux-candidate', 'windows-bootstrap']) {
       assert.deepEqual(list(job(workflow, name).needs), ['metadata', 'mac-bootstrap']);
     }
+    const bootstrap = job(workflow, 'windows-bootstrap'), windows = job(workflow, 'windows');
+    assert.deepEqual(list(windows.needs), ['metadata', 'windows-bootstrap']);
+    for (const stage of [bootstrap, windows]) {
+      assert.equal(stage['runs-on'], 'windows-2025');
+      assert.equal(stage['timeout-minutes'], 360);
+      assert.deepEqual(actionStep(stage, 'actions/checkout').with, {ref: '${{ needs.metadata.outputs.source }}'});
+    }
+    const archive = actionSteps(bootstrap, 'actions/upload-artifact').find(s => s.id === 'checkpoint');
+    assert.equal(archive.with['if-no-files-found'], 'error');
+    assert.equal(bootstrap.outputs['artifact-id'], '${{ steps.checkpoint.outputs.artifact-id }}');
+    assert.equal(bootstrap.outputs.sha256, '${{ steps.pack.outputs.sha256 }}');
+    const restore = actionStep(windows, 'actions/download-artifact');
+    assert.equal(restore.with['artifact-ids'], '${{ needs.windows-bootstrap.outputs.artifact-id }}');
+    const extract = commandStep(windows, 'tar -xf');
+    assert.equal(extract.env.CHECKPOINT_SHA256, '${{ needs.windows-bootstrap.outputs.sha256 }}');
+    const ordered = (stage, sequence) => sequence.map(step => steps(stage).indexOf(step));
+    const increasing = indices => indices.every((index, i) => index >= 0 && (!i || index > indices[i - 1]));
+    assert.ok(increasing(ordered(bootstrap, [commandStep(bootstrap, 'run.py bootstrap-windows-llvm'), commandStep(bootstrap, 'tar -cf'), archive])));
+    assert.ok(increasing(ordered(windows, [restore, extract, commandStep(windows, 'run.py windows-release-qualification'), commandStep(windows, 'package-windows.ps1')])));
   };
   verify(qualify);
   verify(reformatted(qualify));
