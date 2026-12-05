@@ -1222,7 +1222,7 @@ module Bootstrap.CrateGraph where {
   runGroupsWithOwner = runGroupsUsing Q.requiredDataIn;
   runGroupsUsing = runGroupsReading (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False);
   runGroupsReading = runCheckedGroups Nothing False;
-  data CheckedRoute = OrdinaryCheck | SharedArgumentCheck | GroupedRootCheck | GroundDispatchCheck;
+  data CheckedRoute = OrdinaryCheck | SharedArgumentCheck | GroupedRootCheck | GroundDispatchCheck | LocalEvidenceCheck;
   data CheckedStep = ReplayOrdinary |
     RefinedSteps ([] ((,) ([] (V.Index Declaration)) (Source.CheckedContracts -> Either String Source.PreparedGroup))) |
     CheckedStep ((,) (Maybe RebuiltHash) (Maybe RebuiltHash)) State;
@@ -1263,11 +1263,15 @@ module Bootstrap.CrateGraph where {
         -- Ordinary lowering can expand a row into many copies before inference.
         -- Keep it delayed until a candidate misses or its checked transaction
         -- asks to replay the original source and report its first diagnostic.
-        indexedSingleton = owned && Source.usesIndexedTerms (Source.checkedScope contracts) && length owners == 1;
-        selected = if indexedSingleton then case readGroup (Source.GroundDispatchChecked contracts) of {
-          Right candidate -> try GroundDispatchCheck candidate canonical;
+        indexedOwned = owned && Source.usesIndexedTerms (Source.checkedScope contracts);
+        localCandidate = if indexedOwned then case readGroup (Source.LocalEvidenceChecked contracts) of {
+          Right candidate -> try LocalEvidenceCheck candidate canonical;
           Left _ -> canonical
-        } else canonical
+        } else canonical;
+        selected = if indexedOwned && length owners == 1 then case readGroup (Source.GroundDispatchChecked contracts) of {
+          Right candidate -> try GroundDispatchCheck candidate localCandidate;
+          Left _ -> localCandidate
+        } else localCandidate
       } in do {
         result <- selected;
         case result of {
@@ -1283,7 +1287,11 @@ module Bootstrap.CrateGraph where {
   runOneCheckedGroup scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route ((,) slots prepared) =
     let { trial = case route of { OrdinaryCheck -> False; _ -> True };
           grouped = case route of { GroupedRootCheck -> True; _ -> False };
-          argumentTrial = case route of { SharedArgumentCheck -> True; _ -> False }
+          argumentTrial = case route of { SharedArgumentCheck -> True; _ -> False };
+          unsignedLocalTrial = case route of {
+            LocalEvidenceCheck -> isJust (Source.groupAuthority prepared);
+            _ -> False
+          }
     } in case state of {
       State session contracts (InferenceCaches contexts templates payloads contractHash preparedCache evidenceMemo) objects inferred reused reports statistics ->
         let { scope = Source.checkedScope contracts; names = map (Source.declName scope) owners } in do {
@@ -1362,7 +1370,7 @@ module Bootstrap.CrateGraph where {
                         inferStarted <- G.clock statistics;
                         let { hit = case cached of { Right _ -> True; Left _ -> False };
                           bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads);
-                          compiler = if owned then Inference.compileFileGroupIn env (bind Dependency.fileLastDeclarationOccurrences)
+                          compiler = if owned then Inference.compileFileGroupWith unsignedLocalTrial env (bind Dependency.fileLastDeclarationOccurrences)
                             else Inference.compileOpenGroupIndexedWith (bind declarationReads);
                           compile = compileIndexedMemoUsing compiler;
                           raw = case cached of {
@@ -1402,7 +1410,9 @@ module Bootstrap.CrateGraph where {
                                 case evidence of { Left e -> ioReturn (Left e); Right ((,,,) answers evidenceReads afterEvidence nextEvidenceMemo) ->
                                 case Source.completeOpenFinish contracts finish answers of {
                                 Left e -> rejectedStep trial e;
-                                Right completed@(Source.OpenFinalGroup body delta) -> if argumentTrial && not (Source.fullyDischarged completed)
+                                Right completed@(Source.OpenFinalGroup body delta) ->
+                                  if (argumentTrial && not (Source.fullyDischarged completed)) ||
+                                     (unsignedLocalTrial && not (Source.localUnsignedDischarged completed))
                                   then ioReturn (Right ReplayOrdinary) else do {
                                 let { final = Source.openFinalObject fragment body };
                                 demanded <- case Source.finalParameterIds slots contracts final of {
