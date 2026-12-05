@@ -108,8 +108,8 @@ Each link opens the original file at a fixed public revision.
 - [`docs/macos-async-rpath-source-transition.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/macos-async-rpath-source-transition.md)
 
 For current CI routing and required results, see [CI policy](ci.md).
-`release-async-change-scope` checks job selection and `release-pr-gate` checks
-required job outcomes. For the macOS dependency closure, the hosted builder
+`python-release` checks async job selection and `release-workflow-policy` checks
+required PR gate outcomes. For the macOS dependency closure, the hosted builder
 searches Mach-O `LC_RPATH` entries in order using the declaring loader and
 architecture. It skips an unused `$ORIGIN` entry and rejects an unsupported
 entry when the search reaches it. Run the registered control with

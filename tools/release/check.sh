@@ -36,55 +36,23 @@ fi
 
 python3 -B tools/testing/run.py --batch \
   release-metadata \
-  release-metadata-diff \
   benchmark-provenance \
   release-setup-macos \
   release-package-publishing \
-  release-smoke-receipts \
   release-fetch-seed \
-  release-seed-artifact \
-  release-pr-gate \
-  release-qualification-gate \
-  benchmark-gate-controls \
-  release-ci-policy \
-  python-testing-backend-shard \
-  python-testing-backend-suite-cache \
-  python-release-ghc-snapshot \
-  release-native-ci-partition \
-  release-macos-toolchain-workflow \
-  release-shared-provenance \
-  python-shared-darwin-toolchain \
-  release-generated-string-pool \
-  release-prepared-verification \
-  release-performance-a1-platform \
-  release-performance-local-transaction \
-  python-patricia \
-  release-performance-inference-controls \
-  release-io-action-controls \
-  release-framework-controls \
-  release-framework-policy \
-  release-source-field-controls \
-  release-parameter-field-controls \
-  release-watchdog-tests \
-  release-watchdog-output \
-  release-guest-framework-controls \
-  release-guest-state-controls \
-  release-tag-controls \
   release-shared-candidate \
   release-unit-evidence \
   release-tuple-list-qualification \
-  release-qualification-jobs \
-  release-source-smoke-diagnostics \
-  release-pr-smoke-cli-watchdog \
-  release-shared-bootstrap-dispatch \
-  release-native-manager-identity \
-  release-direct-source-smoke \
-  release-timed-shared-seed \
-  release-timed-async-bootstrap \
-  release-async-change-scope \
-  python-testing-manifest-snapshot \
-  python-indexvec-codec-output \
   release-manifest-snapshot \
-  release-core-registry-controls \
-  python-frozen-build-benchmark
+  release-qualification-controls \
+  release-source-smoke-controls \
+  release-bootstrap-controls \
+  release-workflow-policy \
+  python-release \
+  python-developer \
+  python-testing \
+  python-indexvec-codec-output \
+  python-shared-controls \
+  python-performance-controls \
+  python-patricia
 printf 'Release metadata and shell syntax passed for %s.\n' "$(cat VERSION)"

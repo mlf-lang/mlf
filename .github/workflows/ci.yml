@@ -48,8 +48,6 @@ jobs:
         run: |
           python3 -B tools/testing/run.py python-release-ghc-install-cleanup
           python3 -B tools/testing/run.py python-release-ghc-install-cleanup --python-optimization
-      - name: Test backend driver cache verification and recovery
-        run: python3 -B tools/testing/run.py python-testing-driver-cache
       - name: Test builtin generation evidence boundaries
         run: |
           python3 -B tools/testing/run.py python-shared-generate-builtin-evidence

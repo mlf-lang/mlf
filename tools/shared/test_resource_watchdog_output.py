@@ -3,26 +3,16 @@
 import errno
 import os
 from pathlib import Path
-import sys
 import tempfile
+import unittest
 from unittest import mock
 
 from resource_watchdog import output_bytes
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'testing'))
-import events
-
-def rejects(action, exception):
-    try:
-        action()
-    except exception:
-        return
-    raise AssertionError('expected ' + exception.__name__)
-
 
 def injected(root, error, after=None, names=()):
-    def walk(root, **kwargs):
-        yield str(root), list(names), []
+    def walk(walk_root, **kwargs):
+        yield str(walk_root), list(names), []
         if after:
             after()
         kwargs['onerror'](error)
@@ -30,59 +20,57 @@ def injected(root, error, after=None, names=()):
         return output_bytes(root)
 
 
-def check(label, action):
-    identity = 'release/watchdog-output/' + label
-    events.start(identity)
-    try:
-        action()
-    except Exception as error:
-        events.result(identity, 'fail', detail=str(error))
-        raise
-    events.result(identity, 'pass')
+class ResourceWatchdogOutputTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.basis = Path(temporary.name)
+        self.root = self.basis / 'watched'
+        self.root.mkdir()
+        (self.root / 'a').write_bytes(b'abc')
 
-
-def equals(actual, expected):
-    if actual != expected:
-        raise AssertionError(f'expected {expected} bytes, observed {actual}')
-
-
-def main():
-    with tempfile.TemporaryDirectory() as directory:
-        basis = Path(directory)
-        root = basis / 'watched'
-        root.mkdir()
-        (root / 'a').write_bytes(b'abc')
-        check('regular-bytes', lambda: equals(output_bytes(root), 3))
-
-        child = root / 'child'
+    def test_regular_bytes_and_named_vanish(self):
+        self.assertEqual(output_bytes(self.root), 3)
+        child = self.root / 'child'
         gone = FileNotFoundError(errno.ENOENT, 'gone', str(child))
-        check('named-vanish', lambda: equals(injected(root, gone, names=['child']), 0))
-        for label, error, names in (
+        self.assertEqual(injected(self.root, gone, names=['child']), 0)
+
+    def test_injected_walk_errors_propagate(self):
+        child = self.root / 'child'
+        gone = FileNotFoundError(errno.ENOENT, 'gone', str(child))
+        cases = (
             ('unlisted-vanish', gone, []),
             ('nested-path', FileNotFoundError(errno.ENOENT, 'gone', str(child / 'nested')), ['child']),
-            ('root', FileNotFoundError(errno.ENOENT, 'gone', str(root)), []),
-            ('outside', FileNotFoundError(errno.ENOENT, 'gone', str(basis / 'outside')), []),
-            ('dotdot', FileNotFoundError(errno.ENOENT, 'gone', str(root / '..' / 'outside')), []),
+            ('root', FileNotFoundError(errno.ENOENT, 'gone', str(self.root)), []),
+            ('outside', FileNotFoundError(errno.ENOENT, 'gone', str(self.basis / 'outside')), []),
+            ('dotdot', FileNotFoundError(errno.ENOENT, 'gone', str(self.root / '..' / 'outside')), []),
             ('wrong-errno', FileNotFoundError(errno.EACCES, 'wrong errno', str(child)), ['child']),
             ('permission', PermissionError(errno.EACCES, 'denied', str(child)), ['child']),
             ('not-directory', NotADirectoryError(errno.ENOTDIR, 'not directory', str(child)), ['child']),
             ('io', OSError(errno.EIO, 'io', str(child)), ['child']),
             ('no-filename', FileNotFoundError('no filename'), []),
-        ):
-            check(label, lambda: rejects(lambda: injected(root, error, names=names), type(error)))
+        )
+        for label, error, names in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(type(error)):
+                    injected(self.root, error, names=names)
 
-        check('absent-root', lambda: rejects(lambda: output_bytes(basis / 'absent'), FileNotFoundError))
-        regular = basis / 'file'
+    def test_absent_and_regular_file_roots_rejected(self):
+        with self.assertRaises(FileNotFoundError):
+            output_bytes(self.basis / 'absent')
+        regular = self.basis / 'file'
         regular.write_bytes(b'x')
-        check('file-root', lambda: rejects(lambda: output_bytes(regular), NotADirectoryError))
+        with self.assertRaises(NotADirectoryError):
+            output_bytes(regular)
 
-        # Root loss after the opening stat must not be suppressed as a child race.
-        lost = basis / 'lost'
+    def test_root_loss_and_replacement_during_walk_rejected(self):
+        lost = self.basis / 'lost'
         lost.mkdir()
         loss = FileNotFoundError(errno.ENOENT, 'gone', str(lost / 'child'))
-        check('root-vanished', lambda: rejects(
-            lambda: injected(lost, loss, lost.rmdir, names=['child']), FileNotFoundError))
-        changed = basis / 'changed'
+        with self.assertRaises(FileNotFoundError):
+            injected(lost, loss, lost.rmdir, names=['child'])
+
+        changed = self.basis / 'changed'
         changed.mkdir()
 
         def replace():
@@ -90,11 +78,11 @@ def main():
             changed.write_bytes(b'x')
 
         replacement = FileNotFoundError(errno.ENOENT, 'gone', str(changed / 'child'))
-        check('root-replaced', lambda: rejects(
-            lambda: injected(changed, replacement, replace, names=['child']), NotADirectoryError))
+        with self.assertRaises(NotADirectoryError):
+            injected(changed, replacement, replace, names=['child'])
 
-        # Use a real walk and rename after its first directory snapshot.
-        race = basis / 'race'
+    def test_rename_vanished_file_and_symlink_exclusion(self):
+        race = self.basis / 'race'
         work = race / 'work'
         work.mkdir(parents=True)
         (work / 'data').write_bytes(b'payload')
@@ -108,10 +96,10 @@ def main():
             yield from iterator
 
         with mock.patch.object(os, 'walk', rename_walk):
-            check('renamed-before-sample', lambda: equals(output_bytes(race), 0))
-        check('renamed-next-sample', lambda: equals(output_bytes(race), 7))
+            self.assertEqual(output_bytes(race), 0)
+        self.assertEqual(output_bytes(race), 7)
 
-        vanished = basis / 'vanished'
+        vanished = self.basis / 'vanished'
         vanished.mkdir()
         missing = vanished / 'gone'
         missing.write_bytes(b'x')
@@ -121,11 +109,11 @@ def main():
             yield str(path), [], ['gone']
 
         with mock.patch.object(os, 'walk', file_walk):
-            check('vanished-file', lambda: equals(output_bytes(vanished), 0))
-        (root / 'symlink').symlink_to(race, target_is_directory=True)
-        check('symlink-excluded', lambda: equals(output_bytes(root), 3))
-    print('PASS 20 deterministic output traversal controls; no compiler execution')
+            self.assertEqual(output_bytes(vanished), 0)
+
+        (self.root / 'symlink').symlink_to(race, target_is_directory=True)
+        self.assertEqual(output_bytes(self.root), 3)
 
 
 if __name__ == '__main__':
-    main()
+    unittest.main()

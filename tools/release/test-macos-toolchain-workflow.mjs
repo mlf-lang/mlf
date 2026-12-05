@@ -3,11 +3,11 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {projectAdapterCommands} from './workflow-test-adapters.mjs';
-import {releaseTestCase, releaseTestEvent} from './test-events.mjs';
+import {isMainModule, runRegisteredCases} from './test-events.mjs';
 import {readWorkflow, job, commandStep, actionStep, paths, clone, reformatted} from './workflow-model.mjs';
 import {shellCalls, successfulCalls, requireFailurePropagation, shellCommand} from './workflow-shell.mjs';
 
-const workflow = readWorkflow('macos-toolchain');
+const macWorkflow = () => readWorkflow('macos-toolchain');
 const provenance = value => job(value, 'provenance');
 const install = value => commandStep(provenance(value), 'curl');
 const build = value => commandStep(provenance(value), 'tools/shared/prepare_async_ghc.py');
@@ -117,29 +117,29 @@ brew() {
 };
 const suite = 'release-macos-toolchain-workflow';
 const prefix = 'release/macos-toolchain-workflow/';
-const cases = [
-  ['workflow', () => verify(workflow)],
-  ['equivalent-yaml-and-display-names', () => verify(reformatted(workflow))],
+export const cases = [
+  ['workflow', () => verify(macWorkflow())],
+  ['equivalent-yaml-and-display-names', () => verify(reformatted(macWorkflow()))],
   ['equivalent-shell-locals-and-receipt-predicate', () => {
-    const changed = clone(workflow);
+    const changed = clone(macWorkflow());
     install(changed).run = install(changed).run.replaceAll('archive', 'tarball').replaceAll('distribution', 'bindist');
     build(changed).run = build(changed).run.replace('.complete == true and .producer_host == "GHC"',
       '.producer_host == "GHC" and .complete');
     verify(changed);
   }],
-  ['required/runs-on%3A%20macos-26', () => reject(workflow, value => provenance(value)['runs-on'] = 'ubuntu-24.04')],
-  ['required/contents%3A%20read', () => reject(workflow, value => value.permissions.contents = 'write')],
-  ['required/timeout-minutes%3A%20120', () => reject(workflow, value => provenance(value)['timeout-minutes'] = 121)],
-  ['required/path-scope', () => reject(workflow, value => value.on.pull_request.paths.pop())],
-  ['required/841591f152085be605616682779341847d24fd56bd6d22ca61bb37ee32b50681', () => reject(workflow, value => install(value).run = install(value).run.replaceAll('841591f', '0000000'))],
-  ['required/if%3A%20always()', () => reject(workflow, value => actionStep(provenance(value), 'actions/upload-artifact').if = 'success()')],
-  ['required/.mlf-build%2Fasync-ghc%2F*.stderr', () => reject(workflow, value => {
+  ['required/runs-on%3A%20macos-26', () => reject(macWorkflow(), value => provenance(value)['runs-on'] = 'ubuntu-24.04')],
+  ['required/contents%3A%20read', () => reject(macWorkflow(), value => value.permissions.contents = 'write')],
+  ['required/timeout-minutes%3A%20120', () => reject(macWorkflow(), value => provenance(value)['timeout-minutes'] = 121)],
+  ['required/path-scope', () => reject(macWorkflow(), value => value.on.pull_request.paths.pop())],
+  ['required/841591f152085be605616682779341847d24fd56bd6d22ca61bb37ee32b50681', () => reject(macWorkflow(), value => install(value).run = install(value).run.replaceAll('841591f', '0000000'))],
+  ['required/if%3A%20always()', () => reject(macWorkflow(), value => actionStep(provenance(value), 'actions/upload-artifact').if = 'success()')],
+  ['required/.mlf-build%2Fasync-ghc%2F*.stderr', () => reject(macWorkflow(), value => {
     const upload = actionStep(provenance(value), 'actions/upload-artifact');
     upload.with.path = paths(upload).filter(path => !path.endsWith('*.stderr')).join('\n');
   })],
-  ['fail-open', () => reject(workflow, value => provenance(value)['continue-on-error'] = true)],
-  ['run-condition', () => reject(workflow, value => build(value).if = false)],
-  ['shell-failure', () => reject(workflow, value => {
+  ['fail-open', () => reject(macWorkflow(), value => provenance(value)['continue-on-error'] = true)],
+  ['run-condition', () => reject(macWorkflow(), value => build(value).if = false)],
+  ['shell-failure', () => reject(macWorkflow(), value => {
     const calls=successfulCalls(build(value).run,{commands:['python3','jq']});
     build(value).run='set +e\n'+calls.map(call=>shellCommand(call.argv)).join('\n')+'\ntrue';
   })],
@@ -150,24 +150,17 @@ for (const [label, alter] of [
   ['swallowed-provenance-failure', line => line + ' || :'],
 ]) {
   cases.push([label, () => {
+    const wf = macWorkflow();
     for (const identify of [install, build]) {
       const isInstall=identify===install;
-      const calls=successfulCalls(identify(workflow).run,isInstall?downloadOptions:{commands:['python3','jq']});
+      const calls=successfulCalls(identify(wf).run,isInstall?downloadOptions:{commands:['python3','jq']});
       const lines=calls.map(({argv})=>argv[0]==='shasum'
         ? shellCommand(['printf','%s',argv.at(-1)])+' | '+shellCommand(argv.slice(0,-1))
         : shellCommand(argv));
-      for (const index of isInstall?[1]:[0,1,2,3]) reject(workflow,value=>{
+      for (const index of isInstall?[1]:[0,1,2,3]) reject(wf,value=>{
         identify(value).run=lines.map((line,offset)=>index===offset?alter(line):line).join('\n');
       });
     }
   }]);
 }
-const exact = process.env.MLF_TEST_SUITE === suite ? process.env.MLF_TEST_EXACT : undefined;
-const plan = cases.map(([label]) => prefix + label).filter(id => !exact || exact === id);
-assert.ok(plan.length, 'Unknown macOS workflow case');
-if (process.argv.includes('--framework-list')) console.log(JSON.stringify(plan));
-else {
-  releaseTestEvent(suite, {plan});
-  for (const [label, action] of cases) if (!exact || exact === prefix + label) releaseTestCase(suite, prefix + label, action);
-  console.log(`macOS workflow semantics: ${plan.length} checks passed.`);
-}
+if (isMainModule(import.meta.url)) runRegisteredCases(suite, prefix, cases, 'macOS workflow semantics');
