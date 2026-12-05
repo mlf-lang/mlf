@@ -87,9 +87,9 @@ static void gc_start(void) {
 #endif
     mp_set_memory_functions(gc_integer_malloc,gc_integer_realloc,gc_integer_free);
 }
-/* Generated compact thunks share these traced small-object batches, indexed
- * by requested bytes / 16. A nonempty head proves initialization; debug heads
- * stay empty. */
+/* Generated compact thunks share these traced small-object batches when
+ * interior pointers are disabled (default), indexed by (requested bytes - 1) / 16.
+ * A nonempty head proves initialization; interior-pointer and debug heads stay empty. */
 void *mlf_compact_pending[17];
 #if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
 /* The batch API has no debugging allocator counterpart. */
@@ -159,7 +159,7 @@ static void gc_free(void *memory) {
 #include "khash.h"
 
 /* Export one epoch for the entire native layout and primitive contract. */
-void mlf_require_runtime_v6_abi(void) {}
+void mlf_require_runtime_v7_abi(void) {}
 
 typedef enum {
     HOLE, BUSY, INDIRECT, THUNK, APPLICATION, CLOSURE,
@@ -536,25 +536,28 @@ MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
     _Static_assert(offsetof(MlfValue, as.closure) + sizeof(((MlfValue *)0)->as.closure) == 24, "compact capture prefix ABI");
     _Static_assert(THUNK == 3 && offsetof(MlfValue, as.closure.code) == 8 && offsetof(MlfValue, as.closure.env) == 16 && sizeof(MlfEnv) == 8, "compact inline thunk ABI");
     size_t size = prefix + sizeof(MlfEnv) + (size_t)count * sizeof(MlfValue *);
-    MlfValue *result;
+    MlfValue *result = NULL;
 #if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
-    if (size <= 256) {
-        size_t index = size / 16;
+    if (size <= 256 && !gc_interior_pad) {
+        size_t index = (size - 1) / 16;
         result = mlf_compact_pending[index];
         if (!result) {
             gc_start();
-            size_t batch_size = index == 16 ? 256 : (index + 1) * 16 - 8;
-            result = GC_malloc_many(batch_size);
-            if (!result) result = GC_MALLOC(size);
-            if (!result) fail("out of memory");
+            if (!gc_interior_pad) {
+                result = GC_malloc_many((index + 1) * 16);
+                if (!result) result = GC_MALLOC(size);
+                if (!result) fail("out of memory");
+            }
         }
-        void *next = GC_NEXT(result);
-        mlf_compact_pending[index] = next;
-        GC_NEXT(result) = NULL;
-        GC_reachable_here(next);
-    } else
+        if (result) {
+            void *next = GC_NEXT(result);
+            mlf_compact_pending[index] = next;
+            GC_NEXT(result) = NULL;
+            GC_reachable_here(next);
+        }
+    }
 #endif
-        result = allocate(size);
+    if (!result) result = allocate(size);
     MlfEnv *env = (MlfEnv *)((unsigned char *)result + prefix);
     result->tag = THUNK;
     result->as.closure.code = code;

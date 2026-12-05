@@ -10,7 +10,7 @@
  * slots at byte 8. The boundary includes signed Int64, GMP Integer, unit
  * tag 1, tuple arities 2..64, stack frames and evidence, and primitive IDs
  * 0..137. Generated modules require this exact symbol. */
-void mlf_require_runtime_v6_abi(void);
+void mlf_require_runtime_v7_abi(void);
 
 typedef struct MlfValue MlfValue;
 typedef struct MlfEnv MlfEnv;
@@ -104,8 +104,9 @@ _Noreturn void mlf_match_failure(void);
 void mlf_set_args(int32_t argc, char **argv);
 int32_t mlf_run(MlfValue *root, int64_t is_io);
 
-/* Reserved for generated small captured thunks. These are the runtime's own
- * traced batches, indexed by requested bytes / 16; debug heads stay empty. */
+/* Reserved for generated small captured thunks. When interior pointers are
+ * disabled (default), these traced batches are indexed by (requested bytes - 1) / 16;
+ * interior-pointer and debug heads stay empty. */
 extern void *mlf_compact_pending[17];
 /* Reserved for generated constructor allocation. The caller initializes the
  * already-cleared object immediately; the heads are collector roots. */

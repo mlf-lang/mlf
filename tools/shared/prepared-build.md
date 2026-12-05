@@ -125,7 +125,7 @@ The `MLF-NATIVE-INSTALLATION-1` manifest contains a provider array and a separat
 runtime record, object and link-library hashes, target layout, Clang identity,
 and link arguments. Every provider uses the package linker's
 `MLF-NATIVE-CRATE-1` contract and `mlf-crate-boxed/1` ABI. Its `runtime_abi` must
-match the compiler's `mlf_require_runtime_v6_abi` link symbol. Existing
+match the compiler's `mlf_require_runtime_v7_abi` link symbol. Existing
 installations using the earlier fixed-library ABI must be rebuilt.
 
 The compiler authenticates the sealed inventory and required runtime/link

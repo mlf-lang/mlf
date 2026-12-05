@@ -62,7 +62,7 @@ int main(int argc,char **argv) {
     const char *mode=argv[1];
     if (!strcmp(mode,"no-interior")) GC_set_all_interior_pointers(0);
     GC_set_max_heap_size(8*1024*1024);
-    mlf_require_runtime_v6_abi();
+    mlf_require_runtime_v7_abi();
     if (!strcmp(mode,"success") || !strcmp(mode,"no-interior")) {
         int status=mlf_run(next(),1); need(status==0,"IO program failed");
         puts("runtime byte-array equality: 36 dynamic/saturated ABI, IO demand, exact-byte and GC cases passed");
