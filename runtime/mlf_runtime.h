@@ -15,6 +15,17 @@ void mlf_require_runtime_v6_abi(void);
 typedef struct MlfValue MlfValue;
 typedef struct MlfEnv MlfEnv;
 typedef MlfValue *(*MlfCode)(MlfEnv *, MlfValue *);
+typedef MlfValue *(*MlfMultiCode2)(MlfEnv *, MlfValue *, MlfValue *);
+typedef MlfValue *(*MlfMultiCode3)(MlfEnv *, MlfValue *, MlfValue *, MlfValue *);
+typedef MlfValue *(*MlfMultiCode4)(MlfEnv *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+typedef struct MlfMultiDesc {
+    uint64_t arity;
+    union {
+        MlfMultiCode2 enter2;
+        MlfMultiCode3 enter3;
+        MlfMultiCode4 enter4;
+    } enter;
+} MlfMultiDesc;
 typedef struct MlfRoots {
     struct MlfRoots *previous;
     uint64_t count;
@@ -39,6 +50,11 @@ MlfValue *mlf_env_get(MlfEnv *env, uint64_t index);
 MlfValue *mlf_thunk_new(MlfCode code, uint64_t count);
 MlfValue *mlf_thunk(MlfCode code, MlfEnv *env);
 MlfValue *mlf_closure(MlfCode code, MlfEnv *env);
+MlfValue *mlf_closure_multi(MlfCode code, MlfEnv *env, const MlfMultiDesc *desc);
+MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0);
+MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1);
+MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2);
+MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3);
 MlfValue *mlf_native_io(MlfCode code, MlfEnv *env);
 MlfValue *mlf_native_io_value(MlfCode code, MlfEnv *env);
 MlfValue *mlf_peek(MlfValue *value);
