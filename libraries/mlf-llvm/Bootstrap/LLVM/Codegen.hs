@@ -3424,15 +3424,16 @@ module Bootstrap.LLVM.Codegen where {
     "  ret ptr %value",
     "}"
   ];
-  -- Only positive capture counts up to 28 reach this helper. They use the
-  -- same rounded, traced allocation class as gc_malloc; captures start clear.
-  -- The slow path handles initialization, refill and debug allocations.
+  -- Only positive capture counts up to 28 reach this helper. When BDWGC
+  -- interior pointers are disabled (default), they use the same exact 16-byte
+  -- size class as gc_malloc: (32 + 8*count - 1) / 16 == (count + 3) >> 1.
+  -- The slow path handles initialization, refill, interior-pointer mode, and debug allocations.
   thunkAllocationDefinition :: [] String;
   thunkAllocationDefinition =
     (:) "@mlf_compact_pending = external global [17 x ptr]"
       ((:) "define private ptr @mlf.allocate.thunk(ptr %code, i64 %count) noinline {"
          ((:) "entry:"
-            ((:) "  %words = add i64 %count, 4"
+            ((:) "  %words = add i64 %count, 3"
                ((:) "  %index = lshr i64 %words, 1"
                   ((:)
                      "  %slot = getelementptr [17 x ptr], ptr @mlf_compact_pending, i64 0, i64 %index"
