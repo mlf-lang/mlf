@@ -60,7 +60,7 @@ inspect = do
   let ids = S.concatMap (\((,) _ entries) -> S.map S.snd entries) Registry.bindings
   let golden = J.strings (J.get "executions" (J.get "core" (J.get "suites" inventory)))
   assertLabels "all registered labels versus golden" (S.sortBy compareString golden) (S.sortBy compareString labels)
-  A.assert (S.length labels == 747 && S.length ids == S.length (S.nubBy eqString ids)) "aggregate count or stable ID uniqueness changed"
+  A.assert (S.length labels == 748 && S.length ids == S.length (S.nubBy eqString ids)) "aggregate count or stable ID uniqueness changed"
   checkActual catalog "core/typeclasses" Typeclasses.typeclassCases
   checkActual catalog "core/modules" Modules.moduleCases
   checkActual catalog "core/separate-compilation" Separate.separateCases
@@ -71,11 +71,12 @@ inspect = do
   A.assert (S.length Modules.moduleCases == 83 && S.length Separate.separateCases == 86) "actual changed module lists did not justify two added checks"
   countTarget catalog "core-solver" 34
   countTarget catalog "core-language" 385
-  countTarget catalog "core-crates" 27
+  countTarget catalog "core-crates" 28
   countTarget catalog "core-modules" 301
+  A.assert (34 + 385 + 28 + 301 == 748) "aggregate runner count derivation changed"
 
 registryCheck :: C.Case
-registryCheck = C.test "recursive-inference/inventory" "747 registered/catalog/golden labels and actual partition lists agree" ((:) "oracle:reviewed-inventory" []) inspect
+registryCheck = C.test "recursive-inference/inventory" "748 registered/catalog/golden labels and actual partition lists agree" ((:) "oracle:reviewed-inventory" []) inspect
 
 main :: IO ()
 main = Runner.main ((:) registryCheck [])

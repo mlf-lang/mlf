@@ -247,6 +247,11 @@
       "family": "core/checked-emission"
     },
     {
+      "id": "core/checked-emission/declaration-and-parameter-spines-preserve-semantics-at-6000-depth",
+      "name": "declaration and parameter spines preserve semantics at 6000+ depth",
+      "family": "core/checked-emission"
+    },
+    {
       "id": "core/checked-emission/checked-witness-and-compilation-constructors-are-private",
       "name": "checked witness and compilation constructors are private",
       "family": "core/checked-emission"

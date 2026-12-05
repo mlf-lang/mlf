@@ -74,8 +74,9 @@ bindings =
   (:) ((,) "checked emission agrees with raw independently checked emission" "core/checked-emission/checked-emission-agrees-with-raw-independently-checked-emission") (
   (:) ((,) "external xMLF emission still rejects malformed terms" "core/checked-emission/external-xmlf-emission-still-rejects-malformed-terms") (
   (:) ((,) "checked emission still enforces IO entry types" "core/checked-emission/checked-emission-still-enforces-io-entry-types") (
+  (:) ((,) "declaration and parameter spines preserve semantics at 6000+ depth" "core/checked-emission/declaration-and-parameter-spines-preserve-semantics-at-6000-depth") (
   (:) ((,) "checked witness and compilation constructors are private" "core/checked-emission/checked-witness-and-compilation-constructors-are-private") (
-  [])))))) (
+  []))))))) (
  (:) ((,) "core/solver-allocation" (
   (:) ((,) "strict graph builder agrees with independent insertion" "core/solver-allocation/strict-graph-builder-agrees-with-independent-insertion") (
   (:) ((,) "node forcing preserves arbitrary identities and lazy constructor fields" "core/solver-allocation/node-forcing-preserves-arbitrary-identities-and-lazy-constructor-fields") (
