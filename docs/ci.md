@@ -44,7 +44,7 @@ The `CI` workflow runs on every pull request, merge queue group and push to
 ## Reading the PR gate
 
 The aggregate runs even when a prerequisite fails. On an ordinary run,
-all 14 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml)
+all 15 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml)
 must report `success`. The gate requires three `verified: passed` receipts
 from `routine-checks`, `parity-checks` and `lifecycle-checks`. Each of the
 eight `shard_N` outputs must equal its shard number as a string.
@@ -72,6 +72,23 @@ checks. A manual `windows_runtime_only` run selects release metadata and the
 native Windows runtime job. Otherwise `full_validation` or `self_host` requests
 complete qualification. The skipped aggregate on every manual dispatch
 is named **Manual CI summary**, so it cannot satisfy the required **PR gate**.
+
+### Frozen cold build gate
+
+Ordinary PR and merge-queue runs compile the same frozen MLF compiler workload
+on one Ubuntu runner: direct GHC `-O2`, GHC-hosted MLF from the live base, and
+GHC-hosted MLF from the candidate. The hosted legs use the direct
+`emlf build --emit llvm --steps` path and Clang, not the package manager's
+production split scheduler or a native self-build.
+
+The [gate configuration](../tools/performance/frozen-build/config.json) allows
+the candidate at most 2% more GHC RTS allocation, 8% more peak RSS and 20%
+more wall time than the live base. All legs must be cold. The ratio to direct
+GHC is reported, not a pass/fail threshold. Look for `summary.md` and
+`report.json` in the run's `frozen-build-gate-evidence-<attempt>` artifact.
+On a push to `main`, the CI job delegates measurement to the separate
+[Frozen build benchmark workflow](../.github/workflows/frozen-build-benchmark.yml),
+which records direct GHC versus the current hosted compiler as a trend.
 
 ### Explicit PR async parity
 
