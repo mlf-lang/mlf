@@ -55,6 +55,7 @@ HOST_FIXTURES = {
     'partial-checked-materialization': 'PartialMaterializeImportsTests',
     'header-validation': 'HeaderValidationCurrent',
     'split-builtin-selection-controls': 'SplitBuiltinControls',
+    'unfolding-decode-controls': 'UnfoldingDecodeControls',
 }
 FRONTEND_CASE = 'installed-frontend-controls'
 SOURCE_CLI = 'source-root-cli'
@@ -184,6 +185,7 @@ def main():
                  FIXTURES / 'PartialMaterializeImportsTests.hs',
                  *header_validation_inputs(ROOT).values(), ROOT / 'tools/shared/header_validation_adapter.py',
                  FIXTURES / 'SplitBuiltinControls.hs',
+                 FIXTURES / 'UnfoldingDecodeControls.hs',
                  FIXTURES / 'native_library_runtime.c', ROOT / 'host/ghc/cbits/host.c',
                  ROOT / 'runtime/mlf_process_supervisor.c', clang, pkg_config, archive,
                  *runtime_sources, *sorted((ROOT / 'runtime').glob('*.h')),
@@ -242,7 +244,8 @@ def main():
                                for name in ['NativeBoundaryTests', 'NativeLibraryRuntime',
                                             'NativePrivateConstructors', 'MaterializeImportsTests',
                                             'PartialMaterializeImportsTests',
-                                            'SplitBuiltinControls']}
+                                            'SplitBuiltinControls',
+                                            'UnfoldingDecodeControls']}
             fixture_sources.update({name: header_dir / (name + '.hs')
                                     for name in ['HeaderValidationCurrent']})
             if args.frontend_source_root is not None:
@@ -328,6 +331,11 @@ def main():
                        expected=b'PASS recursive SCC atomicity, polymorphic and lazy semantics, selected/full checker parity, incoming dependencies and malformed fragment rejection\n',
                        timeout=120)
             passed('split-builtin-selection-controls')
+        if wants('unfolding-decode-controls'):
+            runner.run('unfolding-decode-controls', [executables['UnfoldingDecodeControls']],
+                       expected=b'PASS unfolding decode selective parity, pinned SHA/CRC32/bounds/compatibility/metadata controls and legacy fallback\n',
+                       timeout=120)
+            passed('unfolding-decode-controls')
         if native_selected:
             work = output / 'programs'
             private_work = output / 'private-programs'

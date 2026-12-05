@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+import struct
 import zlib
 from pathlib import Path
 
@@ -1284,3 +1285,169 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
             raise ValueError(f'tampered padded provider did not fail SHA check: {p_res.stderr!r}')
     finally:
         p_mlfco.write_bytes(p_orig)
+
+    # Fast-unfolding negative & fallback controls on real library-llvm (pinned
+    # schema-4 builtin-prelude + schema-8 provider) and emitPinned (unpinned
+    # builtin fallback):
+    cons_mlfci = Path(next(row['metadata'] for row in report['crates']
+                           if row['crate'] == 'b1-consumer/0.1.0/library'))
+    builtin_orig = req_builtin.read_bytes()
+    lib_pins = {str(req_builtin): sha(req_builtin), str(prov_mlfco): sha(prov_mlfco)}
+    lib_intact_contract = work / 'lib-builtin-intact.contract.json'
+    lib_intact_req = work / 'lib-builtin-intact.request.json'
+    lib_intact_req.write_text(json.dumps({
+        'format': 'mlf-native-request-v1', 'kind': 'library',
+        'identity': 'b' * 64, 'contract': str(lib_intact_contract),
+        'checked_closure': lib_pins,
+    }) + '\n')
+    lib_intact_res = runner.run('b1-lib-builtin-intact', [
+        compiler, 'build', '--emit', 'library-llvm', cons_mlfci,
+        '--native-request', lib_intact_req,
+    ])
+    if not lib_intact_res.stdout or not lib_intact_contract.exists():
+        raise ValueError('b1-lib-builtin-intact positive control failed')
+    if b'icmp eq i64' not in lib_intact_res.stdout or b'icmp slt i64' not in lib_intact_res.stdout:
+        raise ValueError('b1-lib-builtin-intact did not unfold pinned builtin/provider')
+
+    def flip_byte(data, pos):
+        buf = bytearray(data)
+        buf[pos] ^= 1
+        return bytes(buf)
+
+    # 1) Pinned schema-4 builtin-prelude tampered without updating pin -> SHA mismatch.
+    lib_tamper_contract = work / 'lib-builtin-tamper.contract.json'
+    lib_tamper_req = work / 'lib-builtin-tamper.request.json'
+    lib_tamper_req.write_text(json.dumps({
+        'format': 'mlf-native-request-v1', 'kind': 'library',
+        'identity': 'b' * 64, 'contract': str(lib_tamper_contract),
+        'checked_closure': lib_pins,
+    }) + '\n')
+    try:
+        req_builtin.write_bytes(flip_byte(builtin_orig, len(builtin_orig) - 5))
+        t_res = runner.run('b1-lib-builtin-tampered', [
+            compiler, 'build', '--emit', 'library-llvm', cons_mlfci,
+            '--native-request', lib_tamper_req,
+        ], status=1, expected=b'')
+        if lib_tamper_contract.exists() or b'checked object SHA-256 mismatch' not in t_res.stderr or str(req_builtin).encode() not in t_res.stderr:
+            raise ValueError(f'tampered pinned builtin did not fail SHA check: {t_res.stderr!r}')
+
+        # 2) Pinned schema-4 builtin-prelude wire CRC32 corruption with re-pinned SHA ->
+        #    Storage.decode 4 / decodeBinaryUnfoldingObject still fails closed.
+        lib_crc_contract = work / 'lib-builtin-crc.contract.json'
+        lib_crc_req = work / 'lib-builtin-crc.request.json'
+        lib_crc_req.write_text(json.dumps({
+            'format': 'mlf-native-request-v1', 'kind': 'library',
+            'identity': 'b' * 64, 'contract': str(lib_crc_contract),
+            'checked_closure': {**lib_pins, str(req_builtin): sha(req_builtin)},
+        }) + '\n')
+        runner.run('b1-lib-builtin-crc32', [
+            compiler, 'build', '--emit', 'library-llvm', cons_mlfci,
+            '--native-request', lib_crc_req,
+        ], status=1, expected=b'')
+        if lib_crc_contract.exists():
+            raise ValueError('CRC32-corrupted pinned builtin produced a contract')
+
+        # 3) Unpinned builtin-prelude fallback path in emitPinned still fails closed
+        #    when the on-disk builtin .mlfco is corrupted.
+        unpinned_bad_rep = work / 'unpinned-builtin-tampered.report.json'
+        unpinned_bad_req = work / 'unpinned-builtin-tampered.request.json'
+        unpinned_bad_req.write_text(json.dumps({**base_req, 'report': str(unpinned_bad_rep)}) + '\n')
+        runner.run('b1-unpinned-builtin-tampered', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', unpinned_bad_req,
+        ], status=1, expected=b'')
+        if unpinned_bad_rep.exists():
+            raise ValueError('corrupted unpinned builtin produced a report')
+
+        # 4) Truncated schema-4 builtin-prelude with re-pinned SHA -> bounds rejection.
+        req_builtin.write_bytes(builtin_orig[:32])
+        lib_trunc_contract = work / 'lib-builtin-trunc.contract.json'
+        lib_trunc_req = work / 'lib-builtin-trunc.request.json'
+        lib_trunc_req.write_text(json.dumps({
+            'format': 'mlf-native-request-v1', 'kind': 'library',
+            'identity': 'b' * 64, 'contract': str(lib_trunc_contract),
+            'checked_closure': {**lib_pins, str(req_builtin): sha(req_builtin)},
+        }) + '\n')
+        runner.run('b1-lib-builtin-truncated', [
+            compiler, 'build', '--emit', 'library-llvm', cons_mlfci,
+            '--native-request', lib_trunc_req,
+        ], status=1, expected=b'')
+        if lib_trunc_contract.exists():
+            raise ValueError('truncated pinned builtin produced a contract')
+
+        # 4b) Forged schema-4 builtin-prelude body with VALID wire CRC32, intact
+        #     embedded CrateInterface metadata/fingerprint, and re-pinned SHA ->
+        #     admitUnfoldingPrelude rejects the non-exact image and full
+        #     decodeBinaryObject rejects the forged body via checkUnit/fingerprint.
+        forged_body_pos = builtin_orig.find(b'mlfInternal_')
+        if forged_body_pos < 80:
+            raise ValueError('expected body-only mlfInternal_ symbol in builtin-prelude unit.mlfco')
+        forged_s4 = bytearray(builtin_orig)
+        forged_s4[forged_body_pos + 3] = ord('J')
+        forged_s4[76:80] = b'\x00\x00\x00\x00'
+        struct.pack_into('<I', forged_s4, 76, zlib.crc32(forged_s4) & 0xFFFFFFFF)
+        req_builtin.write_bytes(bytes(forged_s4))
+        lib_forged_contract = work / 'lib-builtin-forged-s4.contract.json'
+        lib_forged_req = work / 'lib-builtin-forged-s4.request.json'
+        lib_forged_req.write_text(json.dumps({
+            'format': 'mlf-native-request-v1', 'kind': 'library',
+            'identity': 'b' * 64, 'contract': str(lib_forged_contract),
+            'checked_closure': {**lib_pins, str(req_builtin): sha(req_builtin)},
+        }) + '\n')
+        runner.run('b1-lib-builtin-forged-schema4', [
+            compiler, 'build', '--emit', 'library-llvm', cons_mlfci,
+            '--native-request', lib_forged_req,
+        ], status=1, expected=b'')
+        if lib_forged_contract.exists():
+            raise ValueError('forged valid-CRC32 schema-4 builtin produced a contract')
+    finally:
+        req_builtin.write_bytes(builtin_orig)
+
+    # 5) Re-pinned open .mlfco with mutated bytes -> Open.readUnfoldingPackage
+    #    still fails closed on open crate SHA mismatch against .mlfci fingerprint.
+    open_repin_rep = work / 'open-repin.report.json'
+    open_repin_req = work / 'open-repin.request.json'
+    try:
+        prov_mlfco.write_bytes(flip_byte(original_bytes, len(original_bytes) - 4))
+        open_repin_req.write_text(json.dumps({
+            **base_req,
+            'checked_unfoldings': {
+                **base_req['checked_unfoldings'],
+                str(prov_mlfco): sha(prov_mlfco),
+            },
+            'report': str(open_repin_rep),
+        }) + '\n')
+        repin_res = runner.run('b1-open-repinned-mismatch', [
+            compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+            '--native-request', open_repin_req,
+        ], status=1, expected=b'')
+        if open_repin_rep.exists() or b'open crate SHA mismatch' not in repin_res.stderr:
+            raise ValueError(f're-pinned corrupted open .mlfco did not fail SHA check: {repin_res.stderr!r}')
+    finally:
+        prov_mlfco.write_bytes(original_bytes)
+
+    # 6) Explicit MLF_QUERY_SEMANTIC_AUDIT=1 must emit bit-identical LLVM on both
+    #    library-llvm and program emission while routing through full ordinary admission.
+    audit_lib_contract = work / 'lib-audit.contract.json'
+    audit_lib_req = work / 'lib-audit.request.json'
+    audit_lib_req.write_text(json.dumps({
+        'format': 'mlf-native-request-v1', 'kind': 'library',
+        'identity': 'b' * 64, 'contract': str(audit_lib_contract),
+        'checked_closure': lib_pins,
+    }) + '\n')
+    audit_lib_res = runner.run('b1-lib-semantic-audit', [
+        compiler, 'build', '--emit', 'library-llvm', cons_mlfci,
+        '--native-request', audit_lib_req,
+    ], overrides={'MLF_QUERY_SEMANTIC_AUDIT': '1'})
+    if audit_lib_res.stdout != lib_intact_res.stdout or not audit_lib_contract.exists():
+        raise ValueError('MLF_QUERY_SEMANTIC_AUDIT=1 library-llvm diverged from default mode')
+
+    audit_prog_rep = work / 'prog-audit.report.json'
+    audit_prog_req = work / 'prog-audit.request.json'
+    audit_prog_req.write_text(json.dumps({**base_req, 'report': str(audit_prog_rep)}) + '\n')
+    audit_prog_res = runner.run('b1-prog-semantic-audit', [
+        compiler, 'build', '--emit', 'llvm', '--interface', root_mlfci,
+        '--native-request', audit_prog_req,
+    ], overrides={'MLF_QUERY_SEMANTIC_AUDIT': '1'})
+    if audit_prog_res.stdout != intact_res.stdout or not audit_prog_rep.exists():
+        raise ValueError('MLF_QUERY_SEMANTIC_AUDIT=1 program llvm diverged from default mode')
