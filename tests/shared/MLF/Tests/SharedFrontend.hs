@@ -31,6 +31,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.Constraint as Constraint;
   import qualified Bootstrap.Elaborate as Elaborate;
   import qualified Bootstrap.Graph as Graph;
+  import qualified Bootstrap.Graph.Solver as Solver;
   import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.Data as Data;
   import qualified Bootstrap.Classes as Classes;
@@ -1881,6 +1882,192 @@ module MLF.Tests.SharedFrontend where {
       (IndependentType.alphaEq recursiveInt (C.inferredType result));
     groundLocalInt "qualified source given names do not capture evidence" (C.compiledTerm result) 14
   };
+  localEvidenceAndContinuationChecks :: IO ();
+  localEvidenceAndContinuationChecks = do {
+    let {
+      branchChain n = let {
+        step i = "  level" ++ (showInt i ++ (" z = if ltInt z " ++ (showInt i ++
+          (" then level" ++ (showInt (i - 1) ++ (" (addInt z " ++ (showInt i ++
+          (") else level" ++ (showInt (i - 1) ++ (" (subInt z " ++ (showInt i ++ ")")))))))))))
+      } in "hot start = let {\n  level0 z = if ltInt z 0 then stringLength \"a\" else stringLength \"bb\";\n" ++
+        (intercalate ";\n" (map step (range 1 n)) ++ ("\n} in level" ++ (showInt n ++ " start\nmain = hot 0")));
+      recursiveChain n = let {
+        step i = "  h" ++ (showInt i ++ (" k = if k == 0 then 1 else h" ++ (showInt i ++
+          (" (k - 1) + h" ++ (showInt (i - 1) ++ " 1")))))
+      } in "run base = let {\n  h0 k = if k == 0 then base else h0 (k - 1);\n" ++
+        (intercalate ";\n" (map step (range 1 n)) ++ ("\n} in h" ++ (showInt n ++ " 1\nmain = run 5")));
+      rejectsPhase label expectedPhase body = do {
+        compilation <- C.compile "Example.hs" (source body);
+        check label (case compilation of {
+          Left err -> expectedPhase (C.phase err);
+          Right _ -> False
+        })
+      };
+      isInference p = case p of { Inference -> True; _ -> False };
+      isResolution p = case p of { Resolution -> True; _ -> False };
+      equalSolver a b =
+        IM.eqIntMap Graph.equalNode (Graph.nodes (Solver.graph a)) (Graph.nodes (Solver.graph b)) &&
+        IM.eqIntMap eqInt (Graph.links (Solver.graph a)) (Graph.links (Solver.graph b)) &&
+        Graph.nextId (Solver.graph a) == Graph.nextId (Solver.graph b) &&
+        IM.eqIntMap IntSet.eqIntSet (Solver.structuralParents a) (Solver.structuralParents b) &&
+        IM.eqIntMap IntSet.eqIntSet (Solver.bindingChildren a) (Solver.bindingChildren b) &&
+        Solver.equalScopes (Solver.scopeIndex a) (Solver.scopeIndex b);
+      continuationParity = case (do {
+        let { p0 = Graph.newNode (GGen (0 - 1)) Nothing Flexible Graph.emptyGraph;
+              root = fst p0;
+              g0 = snd p0;
+              p1 = Graph.newNode (GCon "Int" []) (Just root) Flexible g0;
+              base = fst p1;
+              g1 = snd p1;
+              g2 = Graph.setNode root (Graph.mkNode (GGen base) Nothing Flexible) g1;
+              p2 = Graph.freshId g2;
+              reserved = fst p2;
+              g3 = snd p2 };
+        solved <- Solver.solveFileGraph g3 [] [];
+        let { g4 = Solver.solverGraph solved;
+              p3 = Graph.newNode (GGen (0 - 1)) (Just root) Flexible g4;
+              childGen = fst p3;
+              g5 = snd p3;
+              p4 = Graph.newNode (GArr base base) (Just childGen) Flexible g5;
+              childTy = fst p4;
+              g6 = snd p4;
+              g7 = Graph.setNode childGen (Graph.mkNode (GGen childTy) (Just root) Flexible) g6;
+              p5 = Graph.newNode (GCon "Bool" []) (Just reserved) Flexible g7;
+              expTy = fst p5;
+              g8 = snd p5;
+              g9 = Graph.setNode reserved (Graph.mkNode (GGen expTy) (Just root) Flexible) g8 };
+        inc <- Solver.prepareContinuation solved [reserved] g9;
+        full <- Solver.prepare g9;
+        let { badGraph = Graph.setNode reserved (Graph.mkNode (GGen (0 - 99)) (Just root) Flexible) g8 };
+        let { pad k g = if k <= 0 then g else snd (Graph.newNode GBot (Just root) Flexible (pad (k - 1) g));
+              bigGraph = pad 260 g3 };
+        bigSolved <- Solver.solveFileGraph bigGraph [] [];
+        let { bigBase = Solver.solverGraph bigSolved;
+              q0 = Graph.newNode (GGen (0 - 1)) Nothing Flexible bigBase;
+              extraRoot = fst q0;
+              q1 = Graph.newNode GBot (Just extraRoot) Flexible (snd q0);
+              twoRoots = Graph.setNode extraRoot (Graph.mkNode (GGen (fst q1)) Nothing Flexible) (snd q1);
+              expectOneRoot result = case result of {
+                Left msg -> eqString msg "graph must have one binding root";
+                Right _ -> False
+              };
+              sparseBase = Graph.mkGraph (Graph.nodes bigBase) (Graph.links bigBase) (Graph.nextId bigBase + 2000000);
+              s0 = Graph.newNode (GCon "Bool" []) (Just root) Flexible sparseBase;
+              sparseGraph = snd s0;
+              signedMap = IM.fromList
+                [(,) (0 - 100) 1, (,) (0 - 1) 2, (,) 0 3, (,) 1 4, (,) 64 5, (,) 256 6, (,) 2000000 7];
+              entriesFromOk =
+                eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom (0 - 200) signedMap) (IM.toAscList signedMap) &&
+                eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom (0 - 1) signedMap)
+                  [(,) (0 - 1) 2, (,) 0 3, (,) 1 4, (,) 64 5, (,) 256 6, (,) 2000000 7] &&
+                eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom 0 signedMap)
+                  [(,) 0 3, (,) 1 4, (,) 64 5, (,) 256 6, (,) 2000000 7] &&
+                eqList (eqPair eqInt eqInt) (Solver.mapEntriesFrom 65 signedMap) [(,) 256 6, (,) 2000000 7] &&
+                null (Solver.mapEntriesFrom 2000001 signedMap) };
+        sparseInc <- Solver.prepareContinuation bigSolved [] sparseGraph;
+        sparseCont <- Solver.continueFileGraph bigSolved [] sparseGraph [] [];
+        sparseFull <- Solver.prepare sparseGraph;
+        Right (equalSolver inc full &&
+          isLeft (Solver.prepareContinuation solved [reserved] badGraph) &&
+          expectOneRoot (Solver.prepare twoRoots) &&
+          expectOneRoot (Solver.prepareContinuation bigSolved [] twoRoots) &&
+          expectOneRoot (Solver.continueFileGraph bigSolved [] twoRoots [] []) &&
+          equalSolver sparseInc sparseFull &&
+          equalSolver sparseCont sparseFull &&
+          entriesFromOk)
+      }) of { Right ok -> ok; Left _ -> False }
+    };
+    checkIO "direct local evidence handles deep branching overloaded string fanout"
+      (evaluatesInt (branchChain 16) 2);
+    checkIO "direct local evidence and continuation handle multi-flush recursive local chain"
+      (evaluatesInt (recursiveChain 10) 15);
+    checkIO "polymorphic unsigned local helper used at two types falls back in signed root"
+      (evaluatesInt
+        ("f :: Int -> Int\n" ++
+         "f x = let { eqSame a b = a == b } in if eqSame x x && eqSame (\"ab\" :: String) (\"ab\" :: String) then 11 else 0\n" ++
+         "main = f 3")
+        11);
+    checkIO "polymorphic unsigned local helper used at two types falls back in unsigned root"
+      (evaluatesInt
+        ("f x = let { eqSame a b = a == b } in if eqSame x x && eqSame (\"ab\" :: String) (\"ab\" :: String) then 13 else 0\n" ++
+         "main = f 3")
+        13);
+    checkIO "polymorphic unsigned local IsString helper falls back for String and Char list"
+      (evaluatesInt
+        ("countChars :: [] Char -> Int\n" ++
+         "countChars xs = case xs of { [] -> 0; (:) _ rest -> addInt 1 (countChars rest) }\n" ++
+         "f :: Int -> Int\n" ++
+         "f _ = let { lit = \"abc\" } in addInt (stringLength (lit :: String)) (countChars (lit :: [] Char))\n" ++
+         "main = f 0")
+        6);
+    checkIO "unused ambiguous unsigned local binding falls back cleanly"
+      (evaluatesInt
+        ("f :: Int -> Int\n" ++
+         "f x = let { dead y = y == y } in addInt x 1\n" ++
+         "g x = let { dead y = y == y } in addInt x 2\n" ++
+         "main = addInt (f 10) (g 20)")
+        33);
+    checkIO "local given with skolem works inside unsigned local recursion"
+      (evaluatesInt
+        ("sameAny :: forall a. Eq a => a -> a -> Bool\n" ++
+         "sameAny x y = let { go k = if k == 0 then x == y else go (k - 1) } in go 2\n" ++
+         "main = if sameAny 4 4 && sameAny (\"hi\" :: String) (\"hi\" :: String) then 19 else 0")
+        19);
+    checkIO "nested signed local binding resets given scope cleanly"
+      (evaluatesInt
+        ("outer :: forall a. Eq a => a -> Int\n" ++
+         "outer x = let { inner :: Int -> Bool; inner n = let { h m = m == n } in h 5 } in if x == x && inner 5 then 23 else 0\n" ++
+         "main = outer (\"ok\" :: String)")
+        23);
+    checkIO "unsigned top-level function infers class constraint through unsigned local helper"
+      (evaluatesInt
+        ("sameViaLocal x = let { go y = y == x } in go x\n" ++
+         "main = if sameViaLocal 7 && sameViaLocal True then 29 else 0")
+        29);
+    checkIO "unsigned top-level function keeps overloaded string local polymorphic"
+      (evaluatesInt
+        ("sameLit x = let { val = \"ok\" } in x == val\n" ++
+         "main = if sameLit (\"ok\" :: String) && sameLit (textToChars \"ok\") then 31 else 0")
+        31);
+    rejectsPhase "ill-typed unsigned local binding preserves Inference error phase" isInference
+      ("f :: Int -> Int\nf x = let { h y = if y == 0 then (\"bad\" :: String) else 1 } in h x\nmain = f 1");
+    rejectsPhase "missing instance inside unsigned local binding preserves Resolution error phase" isResolution
+      ("data NoEq = NoEq Int\nf :: NoEq -> Bool\nf x = let { h y = y == x } in h x\nmain = if f (NoEq 1) then 1 else 0");
+    rejectsPhase "unsigned root with parametric local instance retains class constraint" isInference
+      ("data Box a = Box a\nclass Measure a where { measure :: a -> Int }\ninstance Measure (Box a) where { measure _ = 1 }\nf x = let { h y = measure (Box y) } in h x\nusePoly :: (forall a. a -> Int) -> Int\nusePoly g = g 1\nmain = usePoly f");
+    checkIO "unsigned polymorphic root with ground local dictionary exports exact baseline qualified type"
+      (do {
+        direct <- C.compile "Direct.hs"
+          (source "f x = if (1 :: Int) == (1 :: Int) then x else x\nmain = f");
+        local <- C.compile "Local.hs"
+          (source "f x = let { h y = y == (1 :: Int) } in if h 1 then x else x\nmain = f");
+        localRec <- C.compile "LocalRec.hs"
+          (source "f x = let { h i = if i == (0 :: Int) then x else h (subInt i 1) } in h 1\nmain = f");
+        ioReturn (case (,,) direct local localRec of {
+          (,,) (Right d) (Right l) (Right r) -> let {
+            tyVar = XTyVar 1;
+            plainPoly = XForall tyVar XBot (XArrow (XVar tyVar) (XVar tyVar))
+          } in IndependentType.alphaEq (C.inferredType l) (C.inferredType d) &&
+               IndependentType.alphaEq (C.inferredType r) (C.inferredType d) &&
+               not (IndependentType.alphaEq (C.inferredType l) plainPoly);
+          _ -> False
+        })
+      });
+    checkIO "unsigned root with parametric local instance still compiles and evaluates at distinct instantiations"
+      (evaluatesInt
+        ("data Box a = Box a\nclass Measure a where { measure :: a -> Int }\ninstance Measure (Box a) where { measure _ = 1 }\nf x = let { h y = measure (Box y) } in h x\nmain = addInt (f 1) (f True)")
+        2);
+    checkIO "uncalled parametric local instance matches baseline Int -> Int export"
+      (evaluatesInt
+        ("data Box a = Box a\nclass Measure a where { measure :: a -> Int }\ninstance Measure (Box a) where { measure _ = 1 }\nf n = let { h y = measure (Box y) } in addInt n 1\nuseInt :: (Int -> Int) -> Int\nuseInt g = g 1\nmain = useInt f")
+        2);
+    checkIO "mixed residual and local ground evidence compiles and evaluates cleanly"
+      (evaluatesInt
+        ("f x = let { h y = (y :: Int) == 0 } in if h 0 then x == x else False\nmain = if f 0 && f True then 37 else 0")
+        37);
+    check "incremental continuation matches full Solver.prepare and rejects invalid continuations"
+      continuationParity
+  };
   groundLocalLetCase label annotation strict route rhs expected use = do {
     let { members = [(,) (Index.fromInt 10) ((,,) "answer" annotation rhs)];
       bind = Surface.bindIndexedMembers };
@@ -2446,6 +2633,7 @@ module MLF.Tests.SharedFrontend where {
       formatterChecks;
       monomorphicGroupChecks;
       groundGroupChecks;
+      localEvidenceAndContinuationChecks;
       templateGroupChecks;
       sourceCandidateChecks;
       rebuiltHashChecks;
