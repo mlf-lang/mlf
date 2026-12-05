@@ -1,0 +1,148 @@
+{
+  "complete": true,
+  "public_parent": "77a1836006fa3739b3537db5d33aa4fd223ebdcf",
+  "public_tree": "8603e24869e06c1c23609ad8cb8f301e7adfaf4a",
+  "patch_sha256": "7c69573c721266ee275cca4b5a1b14d2414cd86762fd2d86783832f4e7d3f354",
+  "files": {
+    "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs": {
+      "before": "fe32bbc8e2a14a5e0ec25c66fb8fb4c12fd61643dc9da456ecc3b8e0bb0dd98d",
+      "after": "8d628e305a765f996eba11ec659f8dda94d656b242cec08273205a8216c90697",
+      "git_blob": "8b84f1b63eb006aeb023aa379b766cfd2ae90d8e"
+    },
+    "tests/indexvec/OptimizationLLVM.hs": {
+      "before": "1b46e2d0c23cf668bd326a91323d3cf50d68c19f972e2e138e6053bcc59f0bf7",
+      "after": "81e2672d411041c24347fb64cd95eba5c0dffe3e3c668c08faf80b7bc4069603",
+      "git_blob": "1d3020704e2bb18ae38f8da30027627d0a016e46"
+    }
+  },
+  "semantics": "Checked declaration factories enter the existing declaration-spine traversal under the original lambda scope. The existing cache compares complete RHS inputs and only retains results that consumed no fresh identifier. All prescribed rewrites and rounds remain.",
+  "current_77_qualification": {
+    "producer_setup": "python3 -B tools/shared/build.py --bootstrap-only --optimization 2 (GHC 9.14.1)",
+    "emlf": "68bce83d7d6ec82d9f2ba473217d5cb22a13d21ada43d061b79895d8a418734c",
+    "producer_receipt": "f6fc9caf37e48519d2fc0df79e5216f51ee2eaa2ba5df7830d091e99af07024b",
+    "builtin_identity": "builtin-source-v1:50537c507dfe428e3323e42e21114339e5f576df0e5c16278be5b5c865537de1",
+    "exact_builtin_regeneration": true,
+    "shared_modules": 152,
+    "unmodified_modules": 151,
+    "existing_Optimize_signatures_preserved": 252,
+    "new_helpers": {
+      "cachedFunctionBody": "IntMap StableRhs -> IntMap StableRhs -> XErased -> Fresh (UseTree, IntMap StableRhs)",
+      "longDeclarationFunction": "XErased -> Bool"
+    },
+    "own_library_checked_with_mlf": {
+      "crate": "mlf-llvm/0.3.0/library",
+      "modules": 15,
+      "changed_source": "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
+      "checked_source_sha256": "8d628e305a765f996eba11ec659f8dda94d656b242cec08273205a8216c90697",
+      "compiler_sha256": "68bce83d7d6ec82d9f2ba473217d5cb22a13d21ada43d061b79895d8a418734c",
+      "dependency_metadata_sha256": [
+        "9fac1c44875756c24e2455eaf15766b9dfb5a94f29c631de0136cf2db0274982",
+        "b663b466a0cb4230da534b9dd4758603563fc75ac87907622c61d145a486fa14",
+        "c348dd41b494c3905a9082f98a1110b578582bc5a12e8a6f169324f465cffac2"
+      ],
+      "builtin_metadata_sha256": "105ba90d987b540f3f429bc462b6d25eb34311388d16955314da28aa04598c82",
+      "inferred_groups": 872,
+      "reused_groups": 0,
+      "outputs": {
+        "unit.mlfci": "61a6a3527e9bef8dff03d17fe85adba97d5657c4a813aad4274a78f50d228deb",
+        "unit.mlfco": "d332e978215a8536c5101fc888fe2e7ff077c537d0dd0d749451daef3db86d5b",
+        "unit.queries": "5c7a449df3aaa844d0946196f673461f92507962c047b6e915f786b3a19d031d"
+      }
+    },
+    "registered": {
+      "suite": "tests/indexvec/OptimizationLLVM.hs",
+      "stdout": "LLVM ordered demand and capture controls passed",
+      "cases": 54,
+      "widths": [
+        15,
+        16,
+        17
+      ],
+      "wrappers": [
+        "lambda",
+        "constructor application",
+        "let-bound"
+      ],
+      "scope": "Repetitions use independent seeds. Test cache hits/misses across equal or changed variable hints, numeric binder shadowing, both zero signs and two different NaN payloads. Compare the ordinary checked pass with cached traversal on exact syntax, binder/use-map inventories and output Fresh. A real binder-copying RHS must advance Fresh and must stay out of the cache."
+    },
+    "supplementary_structure_oracle": "576 exact trees with equal Fresh seeds, child order, names and complete use maps; maximum 32 entries",
+    "supplementary_source_sha256": "d64e83b08326803f0a3aa526a8521a0f6d9344eb9b21b4340fed241656d4058e",
+    "frozen_checked_object_to_llvm": [
+      {
+        "lane": "stock",
+        "bytes": 79877568,
+        "llvm_sha256": "e5be7372db4fee071b513d1b1b49a758f3c747262cbbad58cf9bf6074b31a760",
+        "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+        "compiler_sha256": "20523ee0be400c93767c152fcd2dbc5c9a930305288f3123b6ce262ffe0334ae",
+        "producer_receipt": "4610e76fe94b904eb844669984dd51399b94f47deb12afae9461da85656555c8"
+      },
+      {
+        "lane": "candidate",
+        "bytes": 79877568,
+        "llvm_sha256": "e5be7372db4fee071b513d1b1b49a758f3c747262cbbad58cf9bf6074b31a760",
+        "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+        "compiler_sha256": "68bce83d7d6ec82d9f2ba473217d5cb22a13d21ada43d061b79895d8a418734c",
+        "producer_receipt": "f6fc9caf37e48519d2fc0df79e5216f51ee2eaa2ba5df7830d091e99af07024b"
+      }
+    ]
+  },
+  "earlier_hosted_four_legs": {
+    "fixture": "Frozen original-103, mlf-crates single-library checked object plus authenticated dependency closure",
+    "cpu": 27,
+    "compiler_host": "GHC 9.14.1 -O2",
+    "compiler_entry": "emlf build --emit library-llvm unit.mlfci --native-request request.json",
+    "input_mlfco": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+    "candidate_source": "8d628e305a765f996eba11ec659f8dda94d656b242cec08273205a8216c90697",
+    "candidate_patch": "e9bbfea64c7216d52cfb38e5ba3adc11cd9ef3a54469303bbe9acb11401df346",
+    "sequence": "ABBA",
+    "rows": [
+      {
+        "lane": "stock",
+        "leg": 0,
+        "wall": 19.12,
+        "cpu": 19.1,
+        "rss_kib": 450000,
+        "ir_sha256": "2e23bacde331b8755ee02336d1e1643bd600919124dac728b63475afbb649755",
+        "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+        "compiler_sha256": "1ed77a1caefefc62589637f94f9def64ee0292ae5da749e3997cabd0657c9957"
+      },
+      {
+        "lane": "candidate",
+        "leg": 1,
+        "wall": 16.04,
+        "cpu": 16.029999999999998,
+        "rss_kib": 441548,
+        "ir_sha256": "2e23bacde331b8755ee02336d1e1643bd600919124dac728b63475afbb649755",
+        "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+        "compiler_sha256": "374766890df3c9e3c3d61eb854a77016a55dcf5b4e9b0f00d36e1ecaec094e0a"
+      },
+      {
+        "lane": "candidate",
+        "leg": 2,
+        "wall": 16.81,
+        "cpu": 16.799999999999997,
+        "rss_kib": 441552,
+        "ir_sha256": "2e23bacde331b8755ee02336d1e1643bd600919124dac728b63475afbb649755",
+        "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+        "compiler_sha256": "374766890df3c9e3c3d61eb854a77016a55dcf5b4e9b0f00d36e1ecaec094e0a"
+      },
+      {
+        "lane": "stock",
+        "leg": 3,
+        "wall": 20.08,
+        "cpu": 20.080000000000002,
+        "rss_kib": 450000,
+        "ir_sha256": "2e23bacde331b8755ee02336d1e1643bd600919124dac728b63475afbb649755",
+        "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+        "compiler_sha256": "1ed77a1caefefc62589637f94f9def64ee0292ae5da749e3997cabd0657c9957"
+      }
+    ],
+    "ratio": {
+      "wall": 0.8380313017333096,
+      "cpu": 0.8379591820789336,
+      "rss_kib": 0.9812222222121567
+    },
+    "limits": "Measures checked object to emitted LLVM only. Correctness observed for this real input and closure. Synthetic equivalence, cold source to link and native compiler are outside this run."
+  },
+  "limits": "Timing covers only GHC-hosted checked-object to LLVM on the earlier b539ce34 production baseline, with identical candidate Optimize.hs bytes. The 77a18360 comparison verifies output bytes independently. The full native compiler and source-through-link speed are unmeasured for this delta."
+}

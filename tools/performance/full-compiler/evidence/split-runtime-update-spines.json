@@ -1,0 +1,134 @@
+{
+  "scope": "Native update-spine allocation during forcing. Single-library controls use the frozen103 foundation spec and a fixed compiler object set.",
+  "parent": "478ad6391382a172e6151dc0f58fc5eb0adfd219",
+  "compiler_objects_base": "5702a23e5eef24963e553e43aa6f188a33d8783c",
+  "runtime_sha256": {
+    "parent": "2a89a13a16725c99ccbf6b5b9a7260f49671b157d9f24be4849c98d7d728d23c",
+    "candidate": "2a1f585267184ad6e6f23370ef39ca4999607bfe3afbfa6e4f47226e8a434007"
+  },
+  "functional_controls": {
+    "flags": [
+      "-O0",
+      "-O2"
+    ],
+    "linked_force_probe_modes": [
+      "hole",
+      "indirection-cycle",
+      "null",
+      "success",
+      "thunk-cycle"
+    ],
+    "force_matrix_sha256": "6a5d73ba0d7d78fdc51f96ddf8b988336287d5d7dfd8263fa277c18a1eb54fe1",
+    "additional_fixture_modes": 98,
+    "additional_fixture_names": [
+      "runtime_allocation",
+      "runtime_byte_array_equal",
+      "runtime_inline_force",
+      "runtime_st",
+      "runtime_string_concat",
+      "runtime_string_fields",
+      "runtime_utf8_length",
+      "runtime_values"
+    ],
+    "observed_status_stdout_stderr_sha256": "3589abdc17293945ff0edd557dd067c961f040783f34c734c97aa8fc8a5f7306",
+    "allocator_retained_bytes_by_build": {
+      "runtime_allocation/no-interior/-O0/parent": 90112,
+      "runtime_allocation/incremental/-O0/parent": 81920,
+      "runtime_allocation/success/-O0/parent": 86016,
+      "runtime_allocation/no-interior/-O0/candidate": 81920,
+      "runtime_allocation/incremental/-O0/candidate": 73728,
+      "runtime_allocation/success/-O0/candidate": 81920,
+      "runtime_allocation/no-interior/-O2/parent": 77824,
+      "runtime_allocation/incremental/-O2/parent": 86016,
+      "runtime_allocation/success/-O2/parent": 86016,
+      "runtime_allocation/no-interior/-O2/candidate": 86016,
+      "runtime_allocation/incremental/-O2/candidate": 90112,
+      "runtime_allocation/success/-O2/candidate": 86016
+    },
+    "native_emlf_oracles": {
+      "parent": {
+        "commands": 12,
+        "raw_type_llvm_error_equal": true,
+        "receipt_sha256": "7faf7bc388b470063d77656ebc07a444d83d4392fbc37e9bce0d224254a35eb3"
+      },
+      "candidate": {
+        "commands": 12,
+        "raw_type_llvm_error_equal": true,
+        "receipt_sha256": "6d534bdff01343ab4cff19fc6e47f1db08a80db624b937b4de05377c27a09d91"
+      }
+    }
+  },
+  "frozen103_foundation": {
+    "cpu_affinity": [
+      5
+    ],
+    "stack_bytes": 8388608,
+    "original_spec_sha256": "c0be93611db430544b6b91b7c9e6dbe0cd754a10895c7c555557e3c66b1cc35f",
+    "instrumented_allocation": {
+      "parent": {
+        "allocated_bytes": 48059106656,
+        "heap_bytes_at_exit": 545718272,
+        "checked": {
+          "mlfci": "73ebee5332b64691d6ceda09effd08f84fafcb9a6b8c7355c31cc80b85bbeb2a",
+          "mlfco": "9ab1ba47ae197cc3067c4429733a621d886174dd23e463581231d1183d44690f"
+        },
+        "ordinary_emlf_sha256": "2609e6ea9b3301b3300ead541d8b16a951fd144226ebab80a90d611464d1e269",
+        "diagnostic_emlf_sha256": "43cf179f108c610f191436084f5061b01d3e3626d287d7d39cc35e382e4b87cc"
+      },
+      "candidate": {
+        "allocated_bytes": 48044400736,
+        "heap_bytes_at_exit": 554106880,
+        "checked": {
+          "mlfci": "73ebee5332b64691d6ceda09effd08f84fafcb9a6b8c7355c31cc80b85bbeb2a",
+          "mlfco": "9ab1ba47ae197cc3067c4429733a621d886174dd23e463581231d1183d44690f"
+        },
+        "ordinary_emlf_sha256": "735d61c28bfb43a8a9c52326334b4cb263ebe198502ec99e0ab0286f22bab2f8",
+        "diagnostic_emlf_sha256": "1dee9b60ec044328229be2c51c70243ff9e98374cf72be67f0d207217e63e409"
+      }
+    },
+    "interleaved_uninstrumented_runs": [
+      {
+        "leg": "parent",
+        "wall_seconds": 22.68218792999869,
+        "user_seconds": 22.03,
+        "system_seconds": 0.64,
+        "peak_rss_kib": 610024
+      },
+      {
+        "leg": "candidate",
+        "wall_seconds": 22.024293861999467,
+        "user_seconds": 21.31,
+        "system_seconds": 0.7,
+        "peak_rss_kib": 609988
+      },
+      {
+        "leg": "candidate",
+        "wall_seconds": 22.381947265001145,
+        "user_seconds": 21.64,
+        "system_seconds": 0.73,
+        "peak_rss_kib": 609804
+      },
+      {
+        "leg": "parent",
+        "wall_seconds": 23.0125070819995,
+        "user_seconds": 22.32,
+        "system_seconds": 0.67,
+        "peak_rss_kib": 610240
+      },
+      {
+        "leg": "parent",
+        "wall_seconds": 22.55514303700147,
+        "user_seconds": 21.89,
+        "system_seconds": 0.63,
+        "peak_rss_kib": 610024
+      },
+      {
+        "leg": "candidate",
+        "wall_seconds": 22.235671710999668,
+        "user_seconds": 21.51,
+        "system_seconds": 0.72,
+        "peak_rss_kib": 609744
+      }
+    ]
+  }
+}

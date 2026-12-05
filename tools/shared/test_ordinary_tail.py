@@ -20,6 +20,7 @@ from test_native_string_index import local_c_closure, require, resolve_tool
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tools/shared/fixtures/native/OrdinaryTail.emlf'
 PADDED = FIXTURE.with_name('PaddedTail.emlf')
+CONTINUATION = FIXTURE.with_name('ContinuationTail.emlf')
 GC_DRIVER = ROOT / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
 FORCE_DRIVER = GC_DRIVER.with_name('force_worker_gc.c')
 NONRETURNING = 'let rec { loop x = loop x } in do { putStrLn "forcing"; printInt (loop 0) }'
@@ -125,6 +126,7 @@ def main():
     record = {'complete': False, 'status': 'running', 'commands': [], 'inputs': {},
               'artifacts': {}, 'cases': [], 'gc_cases': [], 'nonreturning_cases': [], 'force_cases': [],
               'scope': 'ordinary boxed worker tail returns and retained heap graphs',
+              'continuation_cases': [],
               'full_corpus_qualification': False, 'native_toolchain_closure_complete': False,
               'compiler_source_provenance_authenticated': False}
 
@@ -139,7 +141,7 @@ def main():
         gc = args.gc_prefix.resolve(strict=True)
         archive = gc / 'lib/libgc.a'
         sources = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
+        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, CONTINUATION, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/test_native_string_index.py',
                   *sources, *sorted((gc / 'include').rglob('*.h'))]
@@ -185,6 +187,9 @@ define ptr @audit_force(ptr %operand) {
         divergent.write_bytes(runner.run('emit-nonreturning',
             [compiler, '--emit-llvm', '--expr', NONRETURNING], timeout=120).stdout)
         record['artifacts'][str(divergent)] = sha(divergent)
+        continuation_ir = output / 'continuation.ll'
+        continuation_ir.write_bytes(runner.run('emit-continuation',
+            [compiler, '--no-prelude', '--emit-llvm-gc', CONTINUATION], timeout=240).stdout)
         record['checked_optimizations'] = []
         for level in ['0', '2']:
             binary = output / ('native-O' + level)
@@ -193,6 +198,17 @@ define ptr @audit_force(ptr %operand) {
             for name, arguments, expected in cases():
                 runner.run(name + '-O' + level, [binary, *arguments], expected=expected, timeout=120)
                 record['cases'].append(name + '-O' + level)
+            continuation = output / ('continuation-O' + level)
+            runner.run('link-continuation-O' + level, [clang, '-O' + level, '-Wno-override-module',
+                       continuation_ir, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       '-o', continuation], timeout=120)
+            for mode in ('first', 'again'):
+                for count, stop, expected in [(0, 0, 701), (100000, 0, 701), (100000, 123, -123)]:
+                    name = f'continuation-{mode}-{count}-{stop}-O{level}'
+                    runner.run(name, [continuation, mode, str(count), str(stop)],
+                               expected=f'{expected}\n'.encode(), timeout=120)
+                    record['continuation_cases'].append(name)
+            record['artifacts'][str(continuation)] = sha(continuation)
             gc_binary = output / ('gc-O' + level)
             runner.run('link-gc-O' + level, [clang, '-O' + level, '-Wno-override-module',
                        '-I' + str(gc / 'include'), gc_llvm, GC_DRIVER, runtime, archive,
@@ -241,10 +257,11 @@ define ptr @audit_force(ptr %operand) {
             record['checked_optimizations'].append('native-o' + level)
             for path in [binary, gc_binary, divergent_binary]:
                 record['artifacts'][str(path)] = sha(path)
-        for path in [llvm, gc_llvm, force_llvm, padded, runtime]:
+        for path in [llvm, gc_llvm, force_llvm, padded, continuation_ir, runtime]:
             record['artifacts'][str(path)] = sha(path)
         require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
-                len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8,
+                len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8 and
+                len(record['continuation_cases']) == 12,
                 'execution inventory differs')
         record.update(complete=True, status='passed')
     except BaseException as error:
@@ -254,7 +271,7 @@ define ptr @audit_force(ptr %operand) {
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             require(sha(path) == digest, 'input/artifact changed: ' + path)
         save()
-    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning and 8 force controls)')
+    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force and 12 continuation controls)')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,167 @@
+{
+  "format": 1,
+  "scope": "Shared token validation and package graph construction on frozen 103",
+  "producer_source_commit": "1da49d32ab89390c18393c1cad3699fe4362c892",
+  "stack_bytes": 8388608,
+  "fixture": "n quoted tokens with an optional final malformed numeric boundary; the native scanner harnesses were built with the ordinary split package command",
+  "outcomes": [
+    {
+      "variant": "base",
+      "lines": 8,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "base",
+      "lines": 8,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "base",
+      "lines": 2048,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "base",
+      "lines": 2048,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "base",
+      "lines": 8192,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "base",
+      "lines": 8192,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "base",
+      "lines": 32768,
+      "malformed": false,
+      "exit_code": -11,
+      "oracle_pass": false
+    },
+    {
+      "variant": "base",
+      "lines": 32768,
+      "malformed": true,
+      "exit_code": -11,
+      "oracle_pass": false
+    },
+    {
+      "variant": "candidate",
+      "lines": 8,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "candidate",
+      "lines": 8,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "candidate",
+      "lines": 2048,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "candidate",
+      "lines": 2048,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "candidate",
+      "lines": 8192,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "candidate",
+      "lines": 8192,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "candidate",
+      "lines": 32768,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true
+    },
+    {
+      "variant": "candidate",
+      "lines": 32768,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true
+    }
+  ],
+  "small_token_checks": [
+    {
+      "input": "\"ok\"",
+      "stdout": "accepted"
+    },
+    {
+      "input": "A.b",
+      "stdout": "accepted"
+    },
+    {
+      "input": "A .b",
+      "stdout": "sample.hs: qualified names must not contain whitespace before the dot"
+    },
+    {
+      "input": "A. b",
+      "stdout": "sample.hs: qualified names must not contain whitespace after the dot"
+    },
+    {
+      "input": "42abc",
+      "stdout": "sample.hs: malformed numeric token boundary"
+    },
+    {
+      "input": "42abc A .b",
+      "stdout": "sample.hs: malformed numeric token boundary"
+    },
+    {
+      "input": "A .b 42abc",
+      "stdout": "sample.hs: qualified names must not contain whitespace before the dot"
+    },
+    {
+      "input": "_ Ok 42 ->",
+      "stdout": "accepted"
+    }
+  ],
+  "hosted_registry_check": "shared-frontend/shared-token-stack",
+  "full_frozen103": {
+    "command": "mlfpkg --manifest <frozen103>/mlf-package.json --locked plan",
+    "setup": "Diagnostic manager relinked with the modified frontend object. Other objects are identical to the hosted-built native manager.",
+    "preceding_scanner_change_exit": -11,
+    "combined_exit": 0,
+    "elapsed_seconds": 190.32204422199993,
+    "plan_stdout_and_stderr_match_hosted": true,
+    "plan_stdout_sha256": "4818a68662cbfec5021dd862db90aed31b7af84224387039c46c9885036c9a6c",
+    "source_manifest_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+    "manager_sha256": "335adc451721f2571108b8d05f8c4d9df907a4c5719c4875a3fc71d01f195c2b"
+  }
+}

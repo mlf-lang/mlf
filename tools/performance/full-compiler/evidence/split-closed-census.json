@@ -1,0 +1,63 @@
+{
+  "source": "10bd867c62fbe535b229d3cdbafd9cf8c8e4bf00",
+  "crate": "mlf-crates/0.3.0/library",
+  "checked_sha256": "91ca421b32555fdea4e7b1301c6590c36b96c8c7e8b9f7f87ecced993896426a",
+  "library_llvm_sha256": "cd0cb7e7457c4b2a65594e14558a468751b6806974e1b449fed349a50defccc6",
+  "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+  "scope": "Retained checked-library emission through the production package request. Each run matched the baseline LLVM bytes and decoded native contract. The timing starts after the checked inputs have been produced.",
+  "run_order": [
+    "parent",
+    "census",
+    "census",
+    "parent",
+    "census",
+    "parent"
+  ],
+  "samples": [
+    {
+      "lane": "parent",
+      "wall_seconds": 17.2,
+      "cpu_seconds": 17.09,
+      "rss_kib": 484232
+    },
+    {
+      "lane": "census",
+      "wall_seconds": 16.52,
+      "cpu_seconds": 16.51,
+      "rss_kib": 479680
+    },
+    {
+      "lane": "census",
+      "wall_seconds": 16.08,
+      "cpu_seconds": 16.01,
+      "rss_kib": 479684
+    },
+    {
+      "lane": "parent",
+      "wall_seconds": 16.52,
+      "cpu_seconds": 16.5,
+      "rss_kib": 484488
+    },
+    {
+      "lane": "census",
+      "wall_seconds": 16.35,
+      "cpu_seconds": 16.32,
+      "rss_kib": 479680
+    },
+    {
+      "lane": "parent",
+      "wall_seconds": 17.01,
+      "cpu_seconds": 16.98,
+      "rss_kib": 484228
+    }
+  ],
+  "controls": [
+    "PASS native schema and actual checked-wrapper negative controls; 0/1/2/65 export library terms independently checked",
+    "PASS native crate closed layouts, stable tags and collision rejection"
+  ],
+  "median_seconds": {
+    "parent": 17.01,
+    "census": 16.35
+  },
+  "other_interleaved_trials": "Three independent IntMap probes were interleaved in the measured sequence and are excluded from these two distributions."
+}

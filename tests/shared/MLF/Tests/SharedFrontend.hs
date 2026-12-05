@@ -2750,8 +2750,25 @@ module MLF.Tests.SharedFrontend where {
       else ioError error));
   frontendCase name label action =
     Case.test ("shared-frontend/" ++ name) label ["family:shared-frontend"] (recoverFrontend action);
+  sharedTokenStackChecks = do {
+    let {
+      double n text = if n == 0 then text else double (n - 1) (text ++ text);
+      text = double 15 "\"ok\"\n";
+      valid input = Lexer.scanValidatedSharedTokens "tokens.hs" input;
+      expected = "tokens.hs: malformed numeric token boundary"
+    };
+    check "many deferred token checks" (isRight (valid text));
+    check "last deferred token diagnostic" (case valid (text ++ "42abc") of {
+      Left err -> eqString err expected; Right _ -> False
+    });
+    check "raw token validation" (case Lexer.scanSourceTokens "tokens.hs" text of {
+      Right (Lexer.Scanned tokens _) -> isRight (Lexer.validateSharedTokens "tokens.hs" tokens);
+      Left _ -> False
+    })
+  };
   standard = [
     frontendCase "frontend" "parser, declarations and recursive inference" frontendChecks,
+    frontendCase "shared-token-stack" "long deferred token checks and diagnostics" sharedTokenStackChecks,
     frontendCase "native-first" "first native semantics group" nativeFirst,
     frontendCase "native-second" "second native semantics group" nativeSecond
   ];

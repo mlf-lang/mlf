@@ -1,0 +1,269 @@
+{
+  "parent": "fca4ccfa974872b908bfde5e757930a34f59c053",
+  "scope": "Specialize ground evidence inside the recursive xMLF checker by writing its inferred polymorphic type. The public helper keeps the admission payload universally quantified.",
+  "workload": {
+    "commit": "13751c08c807a64a5790381f4c14bb085f1da888",
+    "modules": 103,
+    "sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+    "package": "mlf-inference/0.3.0/library",
+    "stack_bytes": 8388608
+  },
+  "bootstrap": {
+    "exact": true,
+    "source_identity": "builtin-source-v1:2e62b3902b149f7995605880b4df004f2c3f06b4d50342dde65c84e51994f1e1",
+    "producer": "54f730a3e3f2a221ca8adab63922368d6c342bea7128b8e5f08ab41a7c8d75a9",
+    "builtin_sha256": "fd7963288c528797318c5f529532d5eed092f33a962d90699be38cd2b3c83711",
+    "commands": 18
+  },
+  "production_two_tools": {
+    "report": "994aec4a67785edee586e4c27d398eee99a41260bbbf4c45752ce5c292952fdf",
+    "strategies": [
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "emlf"
+      },
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "mlfpkg"
+      }
+    ],
+    "commands": 34,
+    "products": {
+      "emlf": "2609e6ea9b3301b3300ead541d8b16a951fd144226ebab80a90d611464d1e269",
+      "mlfpkg": "6f35dbb3cc91d71ecbec51d04765843e073228fa1f31749f20dcaac7cbcccb81"
+    }
+  },
+  "worker_operands": {
+    "parent": {
+      "ordinary_arguments": 5,
+      "ground_dictionary_parameters": 68,
+      "lexical_captures": 76,
+      "llvm_arguments": 149,
+      "production_llvm_sha256": "edc6d9347f2258eccc4aa6348bc0152da508acd8128fb0589d31bb2b923624fa"
+    },
+    "candidate": {
+      "ordinary_arguments": 5,
+      "ground_dictionary_parameters": 0,
+      "lexical_captures": 76,
+      "llvm_arguments": 81,
+      "production_llvm_sha256": "5daf90844fe6130648f0a0687dcbec0ac3d766376278c989a402b70f1a1bc716"
+    }
+  },
+  "checked_artifacts": {
+    "native": {
+      "mlfci": "4571a4c1e264541ad08562b4bf2adc8255981edeebe63597997fb0a4d7123af0",
+      "mlfco": "9bbeb6b44c81dc6a0a167a22c211c2f79947c9461c492a7dc2f2aa92c2c7bb82"
+    },
+    "host-control": {
+      "mlfci": "4571a4c1e264541ad08562b4bf2adc8255981edeebe63597997fb0a4d7123af0",
+      "mlfco": "9bbeb6b44c81dc6a0a167a22c211c2f79947c9461c492a7dc2f2aa92c2c7bb82"
+    }
+  },
+  "previous_outcome": "Signal 11 in xMLF checking with 23873 native stack frames. The same source, dependency paths and a fresh query cache now produce the same bytes as the hosted producer with the default 8 MiB stack.",
+  "host_graph_suite": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "fixture": {
+    "module": "tests/indexvec/XCheckerDepthChecks.hs",
+    "work_directory": ".mlf-build/issue67-registered-depth",
+    "manifest": {
+      "format": 1,
+      "name": "xchecker-depth",
+      "version": "0.3.0",
+      "dependencies": {
+        "mlf-language-core": {
+          "path": "../../libraries/mlf-language-core"
+        },
+        "mlf-xmlf": {
+          "path": "../../libraries/mlf-xmlf"
+        },
+        "mlf-foundation": {
+          "path": "../../libraries/mlf-foundation"
+        }
+      },
+      "executables": {
+        "xchecker-depth": {
+          "main": "Main.hs",
+          "modules": {
+            "XCheckerDepthChecks": "XCheckerDepthChecks.hs"
+          },
+          "dependencies": [
+            "mlf-language-core",
+            "mlf-xmlf",
+            "mlf-foundation"
+          ]
+        }
+      },
+      "source-syntax": "shared-haskell-v1"
+    },
+    "main": "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n             KindSignatures, FlexibleContexts, FlexibleInstances,\n             MultiParamTypeClasses, OverloadedStrings #-}\nmodule Main where {\n  import MLF.Primitive;\n  import Bootstrap.Types;\n  import qualified XCheckerDepthChecks;\n  main :: IO ();\n  main = do {\n    mode <- getArg 0; value <- getArg 1;\n    case XCheckerDepthChecks.run (readInt mode) (readInt value) of {\n      Left message -> panic message;\n      Right total -> printInt total\n    }\n  }\n}\n",
+    "shapes": [
+      "let",
+      "term-abstraction",
+      "type-abstraction",
+      "application"
+    ],
+    "expected": "The type of the let and application is Int. Each term or type abstraction contributes one arrow or quantifier. The helper accepts different admission payload types, discards a lazy success payload and preserves the first failed admission."
+  },
+  "observed": {
+    "ghc-candidate": {
+      "binary_sha256": "ee5da4f70056c249b2a0dd9920ee677289b57d3b1910ec6e083a745f99c8e263",
+      "depths": {
+        "let": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048,
+            4096,
+            8192
+          ],
+          "first_failure": null
+        },
+        "term-abstraction": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048,
+            4096,
+            8192
+          ],
+          "first_failure": null
+        },
+        "type-abstraction": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048,
+            4096,
+            8192
+          ],
+          "first_failure": null
+        },
+        "application": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048,
+            4096,
+            8192
+          ],
+          "first_failure": null
+        }
+      }
+    },
+    "native-candidate": {
+      "binary_sha256": "49b745fc9088cbc533d268d485f8bc526875a65c538ebcf3b4fe7cdbca2ba0fe",
+      "depths": {
+        "let": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048
+          ],
+          "first_failure": {
+            "depth": 4096,
+            "status": 139
+          }
+        },
+        "term-abstraction": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048
+          ],
+          "first_failure": {
+            "depth": 4096,
+            "status": 139
+          }
+        },
+        "type-abstraction": {
+          "passed": [
+            32,
+            256,
+            1024
+          ],
+          "first_failure": {
+            "depth": 2048,
+            "status": 139
+          }
+        },
+        "application": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048
+          ],
+          "first_failure": {
+            "depth": 4096,
+            "status": 139
+          }
+        }
+      }
+    },
+    "native-parent": {
+      "binary_sha256": "5bc0c34e4c1ee2b5739b8002cc582599c129f211f275109c07ab04b06453c383",
+      "depths": {
+        "let": {
+          "passed": [
+            32,
+            256,
+            1024
+          ],
+          "first_failure": {
+            "depth": 2048,
+            "status": 139
+          }
+        },
+        "term-abstraction": {
+          "passed": [
+            32,
+            256,
+            1024
+          ],
+          "first_failure": {
+            "depth": 2048,
+            "status": 139
+          }
+        },
+        "type-abstraction": {
+          "passed": [
+            32,
+            256,
+            1024
+          ],
+          "first_failure": {
+            "depth": 2048,
+            "status": 139
+          }
+        },
+        "application": {
+          "passed": [
+            32,
+            256,
+            1024,
+            2048
+          ],
+          "first_failure": {
+            "depth": 4096,
+            "status": 139
+          }
+        }
+      }
+    }
+  },
+  "next_native_job": {
+    "crate": "mlf-llvm",
+    "status": 139,
+    "stack_bytes": 8388608
+  },
+  "complete_native_target_timed": false
+}

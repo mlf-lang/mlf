@@ -62,6 +62,12 @@ main=do
      fresh=T.DataDecl "Fresh" [] [T.ConstructorDecl "MkFresh" []]
  assert "undeclared private nominal type rejected" (left (emitLibrary base hiddenSpine))
  assert "closed private nominal type admitted" (not (left (emitLibrary declared declaredSpine)))
+ let checkedDeclared = right (N.libraryTerm declared declaredSpine)
+     closedDeclared = right (N.closeCrateTypes declared checkedDeclared)
+ assert "closed evidence preserves library LLVM"
+   (map P.textToChars (right (N.emitClosedCrateLibrary closedDeclared)) ==
+    map P.textToChars (right (N.emitCrateLibrary declared checkedDeclared)))
+ assert "open type cannot produce closed evidence" (left (N.closeCrateTypes base checkedDeclared))
  assert "producer layout must match checked code" (left (N.emitCrateLibrary base (right (N.libraryTerm declared declaredSpine))))
  assert "fresh root datatype admitted" (not (left (N.emitCrateProgram [] (right (C.check (T.XWithData [fresh] (T.XConstructor "MkFresh" [])))))))
  let storedA=T.DataDecl "StoredA" [] [T.ConstructorDecl "MkStoredA" []]

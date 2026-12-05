@@ -190,6 +190,18 @@ module Bootstrap.IntMap where {
       if P.signBranch prefix then foldrTree action (foldrTree action result left) right
       else foldrTree action (foldrTree action result right) left
   };
+  -- Visit keys in the same signed order as foldrWithKey. Deciding each
+  -- subtree before entering the next bounds the pending calls by tree depth.
+  allWithKey :: forall a. (Int -> a -> Bool) -> IntMap a -> Bool;
+  allWithKey predicate (IntMap tree) = let {
+    visit current = case current of {
+      IntMapNil -> True;
+      IntMapTip key value -> predicate key value;
+      IntMapBin _ prefix left right -> if P.signBranch prefix
+        then if visit right then visit left else False
+        else if visit left then visit right else False
+    }
+  } in visit tree;
   foldrWithKey :: forall a b. (Int -> a -> b -> b) -> b -> IntMap a -> b;
   foldrWithKey action result (IntMap tree) = foldrTree action result tree;
   foldr :: forall a b. (a -> b -> b) -> b -> IntMap a -> b;
@@ -363,8 +375,33 @@ module Bootstrap.IntMap where {
   elemAtTree = Rank.mapEntryTree;
   elemAt :: forall a. Int -> IntMap a -> Maybe ((,) Int a);
   elemAt position (IntMap tree) = elemAtTree position tree;
+  data OrderedEntry a = EndEntries | NextEntry Int a ([] (IntMapTree a));
+  -- Visit leaves in the same signed order as foldrTree. The unvisited
+  -- subtrees form a stack bounded by the height of the Patricia trie.
+  nextEntry :: forall a. [] (IntMapTree a) -> OrderedEntry a;
+  nextEntry pending = case pending of {
+    [] -> EndEntries;
+    (:) tree rest -> case tree of {
+      IntMapNil -> nextEntry rest;
+      IntMapTip key value -> NextEntry key value rest;
+      IntMapBin _ prefix left right -> if P.signBranch prefix
+        then nextEntry ((:) right ((:) left rest))
+        else nextEntry ((:) left ((:) right rest))
+    }
+  };
   eqIntMap :: forall a. (a -> a -> Bool) -> IntMap a -> IntMap a -> Bool;
-  eqIntMap equal a b = size a == size b && L.eqList (L.eqPair eqInt equal) (toList a) (toList b);
+  eqIntMap equal (IntMap left) (IntMap right) = let {
+    compareEntries xs ys = case nextEntry xs of {
+      EndEntries -> case nextEntry ys of { EndEntries -> True; _ -> False };
+      NextEntry a x moreX -> case nextEntry ys of {
+        EndEntries -> False;
+        NextEntry b y moreY -> if eqInt a b then
+          if equal x y then compareEntries moreX moreY else False
+          else False
+      }
+    }
+  } in if eqInt (sizeTree left) (sizeTree right)
+       then compareEntries [left] [right] else False;
   -- Check one routing edge without evaluating a stored value or cached count.
   -- Recursing with this predicate proves that enumeration agrees with lookup;
   -- ascending leaves alone do not establish that for a Patricia tree.

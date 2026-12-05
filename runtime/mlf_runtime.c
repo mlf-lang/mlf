@@ -244,6 +244,11 @@ struct MlfValue {
     } as;
 };
 
+/* A demanded closure application in generated code uses this ABI. */
+_Static_assert(CLOSURE == 5, "compact closure tag ABI");
+_Static_assert(offsetof(MlfValue, as.closure.code) == 8, "compact closure code ABI");
+_Static_assert(offsetof(MlfValue, as.closure.env) == 16, "compact closure environment ABI");
+
 /* The compact code generator's guarded ASCII string path uses these fields.
  * It runs only after the operands have been evaluated at their original use. */
 _Static_assert(offsetof(MlfValue, as.string.length) == 8, "compact string length ABI");
@@ -1735,11 +1740,17 @@ static void memoize(MlfValue *old, MlfValue *entry) {
     old->as.indirect = entry;
 }
 
+/* A BUSY cell cannot be entered again. Its two payload words are available
+ * until memoization, so the cell can root the preceding update without a
+ * separate allocation or retaining its obsolete argument or environment. */
+static void link_update(MlfValue *cell, MlfValue *previous) {
+    cell->tag = BUSY;
+    cell->as.closure.env = NULL;
+    cell->as.indirect = previous;
+}
+
 static MlfValue *force(MlfValue *entry) {
-    /* Most evaluations update one thunk. Keep that root on the native stack
-     * and use the managed spill stack only for longer update spines. */
-    MlfValue *first_update = NULL;
-    Stack updates = {0};
+    MlfValue *updates = NULL;
     for (;;) {
         if (!entry) fail("missing runtime value");
         if (immediate(entry)) break;
@@ -1751,31 +1762,28 @@ static MlfValue *force(MlfValue *entry) {
             if (ready) { entry = ready; break; }
         }
         MlfValue *old = entry;
-        if (first_update) push(&updates, old);
-        else first_update = old;
-        old->tag = BUSY;
-        /* An entered thunk only needs its identity for the eventual update.
-         * Keeping its old environment on this spine retains every historical
-         * state until the whole computation returns. Live C operands protect
-         * the values still needed by the callback or application. */
+        MlfValue *previous = updates;
+        updates = old;
         if (tag == THUNK) {
             MlfCode code = old->as.closure.code;
             MlfEnv *env = old->as.closure.env;
-            memset(&old->as, 0, sizeof(old->as.closure));
+            link_update(old, previous);
             entry = code(env, NULL);
         } else if (tag == APPLICATION) {
             MlfValue *function = old->as.application.function;
             MlfValue *argument = old->as.application.argument;
-            memset(&old->as, 0, sizeof(old->as.closure));
+            link_update(old, previous);
             entry = apply(function, argument);
         } else {
             entry = old->as.indirect;
-            memset(&old->as, 0, sizeof(old->as.closure));
+            link_update(old, previous);
         }
     }
-    if (first_update) memoize(first_update, entry);
-    for (size_t i = 0; i < updates.count; ++i) memoize(updates.items[i], entry);
-    release_stack(&updates);
+    while (updates) {
+        MlfValue *previous = updates->as.indirect;
+        memoize(updates, entry);
+        updates = previous;
+    }
     return entry;
 }
 

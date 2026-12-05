@@ -91,10 +91,10 @@ module Package.Manifest where {
       O.require (O.starts (root ++ "/") path) ("source path outside package: " ++ path);
       ioReturn path
     };
-  readModule owner source =
-    do {
-      text <- readFile source;
-      case P.parseModule source text of {
+  readModule owner source = readModuleWithSyntax "" owner source;
+  readModuleWithSyntax expected owner source =
+    withSourceSyntax expected source
+      (\syntax text -> case P.parseModuleSelectedInPackage "main" syntax source text of {
         Left error -> O.fatal error;
         Right parsed ->
           case parsed of {
@@ -110,19 +110,23 @@ module Package.Manifest where {
                                })
                             imports))))
           }
-      }
-    };
+      });
   sourceSyntaxExpectation value fallback = J.getText "source-syntax" fallback value;
   validateSourceSyntax expected source =
+    withSourceSyntax expected source (\_ _ -> ioReturn ());
+  withSourceSyntax :: forall a. String -> String -> (SourceSyntax -> String -> IO a) -> IO a;
+  withSourceSyntax expected source action =
     do {
       O.require (S.elem eqString expected ((:) "" (O.words "legacy-emlf-v1 shared-haskell-v1")))
         "unsupported source-syntax; expected legacy-emlf-v1 or shared-haskell-v1";
       text <- readFile source;
       case Lexer.sourceSyntax source text of {
         Left error -> O.fatal error;
-        Right syntax ->
+        Right syntax -> do {
           O.require (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
-            (source ++ ": source-syntax does not match source marker")
+            (source ++ ": source-syntax does not match source marker");
+          action syntax text
+        }
       }
     };
   readModules root owner value = readModulesWithSyntax "" root owner value;
@@ -135,8 +139,7 @@ module Package.Manifest where {
            };
            O.require (validModule name) ("invalid or reserved module name: " ++ name);
            source <- localFile root (S.snd entry);
-           validateSourceSyntax expected source;
-           m <- readModule owner source;
+           m <- readModuleWithSyntax expected owner source;
            O.require (eqString name (moduleName m))
              ("manifest declares " ++ (name ++ (", source declares " ++ moduleName m)));
            ioReturn m

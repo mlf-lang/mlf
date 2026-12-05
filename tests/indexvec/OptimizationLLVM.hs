@@ -5,6 +5,7 @@ import Control.Monad (forM_, unless)
 import Control.Exception (ErrorCall, displayException, evaluate, try)
 import qualified Bootstrap.LLVM.StrictFields as Fields
 import Data.List (find, isInfixOf)
+import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Codegen as Codegen
@@ -390,6 +391,28 @@ fieldListChecks = do
       actualValue <- observe f (Fields.meetFieldRows rows)
       check "field-list demand and error order" expected actualValue
 
+checkedWitnessChecks :: IO ()
+checkedWitnessChecks = do
+  let application a b = T.XEApp (var a) (var b)
+      leaf = T.XEInt 0
+      alternative i = T.XErasedAlternative (T.XDefaultPattern (T.Just (name i)))
+      samples = [T.XEApp (application 1 2) (application 3 4),
+                 T.XEAbs (name 1) (T.XEApp (application 1 2) (var 3)),
+                 T.XELet (name 1) (application 1 2) (application 1 3),
+                 T.XELetRec [(name 1,application 2 3),(name 2,application 1 4)] (application 1 5),
+                 T.XECase (application 3 4) [alternative 3 (application 3 5),alternative 5 leaf],
+                 foldl T.XEApp (var 1) (replicate 80 leaf ++ [application 3 4]),
+                 foldr T.XEApp (application 3 4) (replicate 80 leaf)]
+  forM_ samples $ \term -> do
+    let tree = O.indexUses term
+    forM_ [O.useCounts tree, M.empty, M.fromList O.compareName [(name 2,1),(name 5,1)]] $ \outer -> do
+      let allWitnesses = O.negativeCallsIn outer tree
+          isOuter n = M.member O.compareName n outer
+      forM_ [0..6] $ \i ->
+        check "checked call witnesses agree with the complete scope-aware set"
+          (S.member O.compareName (name i) allWitnesses)
+          (O.negativeMemberWith True isOuter (name i) tree)
+
 freeNameChecks :: IO ()
 freeNameChecks = do
   let first = T.XEVar (T.XName 7 "first")
@@ -416,8 +439,96 @@ freeNameChecks = do
       (takeWhile (/= '\n') (displayException e))
     Right _ -> fail "accepted an undefined right operand"
 
+-- A checked pass has already assigned globally unique identities. Exercise
+-- colliding display names, and also compare repeated numeric identities in
+-- nested scopes against the independent, uncached traversal.
+factoryCacheChecks :: IO ()
+factoryCacheChecks = do
+  let refs = foldl T.XEApp (var 901)
+      named (T.XName i hint) = (i, H.unpack hint)
+      children tree = case O.useChildren tree of
+        O.UseLeaf -> ([], [])
+        O.UseAbs n b -> ([n], [b])
+        O.UseApp f a -> ([], [f,a])
+        O.UseLet n v b -> ([n], [v,b])
+        O.UseRec vs b -> (map fst vs, map snd vs ++ [b])
+        O.UseCase x as -> (concatMap (X.patternNames . fst) as, x : map snd as)
+      inventory tree =
+        let (ns,cs) = children tree
+            counts = [(named n, k) | (n,k) <- M.toList (O.useCounts tree)]
+            (vs,bits) = case O.useTerm tree of
+              T.XEDouble d -> ([], [castDoubleToWord64 d])
+              T.XEVar n -> ([n], [])
+              _ -> ([], [])
+        in (map named (ns ++ vs), bits, counts) : concatMap inventory cs
+      volatile = T.XELetRec [(name 71,T.XEAbs (name 72) (var 72))]
+                   (refs (replicate 20 (var 71)))
+      shape width hint bits =
+        let outer = T.XName 51 "outer"
+            inner = T.XName 51 hint
+            payload = T.XEDouble (castWord64ToDouble bits)
+            rhs i = T.XEAbs outer (T.XECase (var 900)
+              [T.XErasedAlternative (T.XConstructorPattern "K" [T.Just inner])
+                 (refs (replicate 40 (T.XEVar inner) ++ [T.XEInt i, payload])),
+               T.XErasedAlternative (T.XDefaultPattern T.Nothing) (T.XEVar outer)])
+            row i b | i == 0 = T.XELet (name i) volatile b
+                    | odd i = T.XELetRec [(name i, rhs i)] b
+                    | otherwise = T.XELet (name i) (rhs i) b
+            body = foldr row (refs (concat [[var i,var i] | i <- [0..width-1]])) [0..width-1]
+        in T.XEAbs (name 800) (T.XEAbs (name 801) body)
+      comparePass prev seed t = do
+        let (expected,end) = O.runFresh (O.passOwnedFor True t) seed
+            ((actualTree,cache),end') = O.runFresh (O.cachedDeclarationPass prev IM.empty t) seed
+        check "factory cache preserves fresh allocation" end end'
+        check "factory cache preserves erased terms" True (O.sameStableInput (O.useTerm expected) (O.useTerm actualTree))
+        check "factory cache preserves names, float bits and use counts" (inventory expected) (inventory actualTree)
+        pure cache
+      atom n = T.XEApp (T.XEConstructor "Box") n
+      wrappers = [id, atom, \f -> T.XELet (name 999) f (atom (var 999))]
+  forM_ [15,16,17] $ \width -> forM_ wrappers $ \wrap -> do
+    let t = shape width
+        go _ [] = pure ()
+        go prev ((seed,h,b):rest) = do
+          cache <- comparePass prev seed (wrap (t h b))
+          check "only a qualifying factory caches its stable declarations" (width >= 16) (IM.member 1 cache)
+          check "a fresh-consuming declaration is never cached" False (IM.member 0 cache)
+          go cache rest
+    go IM.empty [(1000,"inner",0), (2000,"renamed",0x8000000000000000),
+                 (3000,"renamed",0x7ff8000000000001), (4000,"renamed",0x7ff8000000000002),
+                 (5000,"inner",0x7ff8000000000002), (6000,"inner",0x7ff8000000000002)]
+  let ((_,cache),end) = O.runFresh (O.normalizeStableRhs IM.empty IM.empty (name 0) volatile) 7000
+  check "the uncached copy actually consumes identities" True (end > 7000 && IM.null cache)
+
+
+demandedApplicationChecks :: IO ()
+demandedApplicationChecks = do
+  let apply = T.XEApp
+      bind body = T.XEAbs (name 0) (T.XEAbs (name 1) body)
+      unknown = apply (var 0) (var 1)
+      boxed = apply (T.XEConstructor "Box") unknown
+      ir term = case Codegen.generate (M.fromList H.v_compareString [("Box",(17,1))]) term of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
+      demanded = "call ptr @mlf.force.application("
+      allocated = "call ptr @mlf_application("
+  single <- ir (bind unknown)
+  double <- ir (bind (apply unknown (var 1)))
+  suspended <- ir (bind boxed)
+  literal <- ir (T.XEInt 42)
+  branch <- ir (bind (T.XECase (var 0)
+    [T.XErasedAlternative (T.XConstructorPattern "Box" [T.Just (name 2)]) (apply (var 1) (var 2))]))
+  check "a selected callback can return its next application to the forcing loop" True
+    (isInfixOf allocated branch && not (isInfixOf demanded branch))
+  check "a demanded unknown call uses the closure entry" True (isInfixOf demanded single)
+  check "each demanded operand in a curried spine is applied" 2
+    (length (filter (isInfixOf demanded) (lines double)))
+  check "a suspended application still has its sharing cell" True (isInfixOf allocated suspended)
+  check "a lazy constructor does not enter its argument" False (isInfixOf demanded suspended)
+  check "a program without application omits the helper" False
+    (isInfixOf "define private ptr @mlf.force.application" literal)
+
 run :: IO ()
-run = freeNameChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = demandedApplicationChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"

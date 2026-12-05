@@ -244,95 +244,100 @@ module Bootstrap.SourceInference where {
       [] -> Left "source finalization result stack underflow";
       (:) value rest -> finalSyntaxTake (count - 1) rest ((:) value acc)
     };
+  -- Each step returns its pending work before the next task starts. This
+  -- keeps Either continuations local to one visit or close operation.
   finalSyntaxRun graph tasks values state = case tasks of {
     [] -> case values of {
       [result] -> Right result; _ -> Left "source finalization result stack mismatch"
     };
-    (:) task rest -> case task of {
-      FinalVisit identity original -> do {
+    (:) task rest -> case finalSyntaxStep graph task rest values state of {
+      Left problem -> Left problem;
+      Right ((,,) pending results following) -> finalSyntaxRun graph pending results following
+    }
+  };
+  finalSyntaxNext tasks values state = Right ((,,) tasks values state);
+  finalSyntaxStep graph task rest values state = case task of {
+    FinalVisit identity original -> do {
+      charged <- finalSyntaxCharge state;
+      case charged of { FinalSyntaxState _ memo _ _ _ ->
+        case M.lookup (comparePair compareInt compareInt)
+          ((,) (finalSyntaxShape original) identity) memo of {
+          Just result -> finalSyntaxNext rest
+            ((:) (finalSyntaxReuseOriginal identity original result) values) charged;
+          Nothing -> finalSyntaxVisit graph identity original
+            ((:) (FinalRemember (finalSyntaxShape original) identity) rest) values charged
+        }
+      }
+    };
+    FinalRemember shape identity -> case values of {
+      [] -> Left "source finalization memo stack underflow";
+      (:) result _ -> case state of { FinalSyntaxState entries memo count edges visits ->
+        let { following = M.insert (comparePair compareInt compareInt)
+          ((,) shape identity) result memo } in seq following
+        (finalSyntaxNext rest values (FinalSyntaxState entries following count edges visits))
+      }
+    };
+    FinalClose identity original references count -> do {
+      split <- finalSyntaxTake count values [];
+      built <- finalSyntaxBuild graph identity original references (fst split) state;
+      finalSyntaxNext rest ((:) (fst built) (snd split)) (snd built)
+    };
+    FinalBindingItems references bindings -> case (,) references bindings of {
+      (,) [] [] -> finalSyntaxNext rest values state;
+      (,) ((:) identity ids) ((:) binding more) -> finalSyntaxNext
+        ((:) (FinalVisit identity (FinalBinding binding)) ((:) (FinalBindingItems ids more) rest)) values state;
+      _ -> Left "source finalization paired binding list mismatch"
+    };
+    FinalAlternativeItems references alternatives -> case (,) references alternatives of {
+      (,) [] [] -> finalSyntaxNext rest values state;
+      (,) ((:) identity ids) ((:) alternative more) -> finalSyntaxNext
+        ((:) (FinalVisit identity (FinalAlternative alternative))
+          ((:) (FinalAlternativeItems ids more) rest)) values state;
+      _ -> Left "source finalization paired alternative list mismatch"
+    };
+    FinalChain identity original pending originals forest -> case pending of {
+      [] -> do {
+        finished <- finalSyntaxForest originals Nothing forest state;
+        before <- Wire.graphNodeDepth graph identity;
+        ensure (finalSyntaxDepth (fst finished) <= before)
+          "source finalization increased computation depth";
+        finalSyntaxNext rest ((:) (fst finished) values) (snd finished)
+      };
+      (:) ((,) current computation) more -> do {
         charged <- finalSyntaxCharge state;
-        case charged of { FinalSyntaxState _ memo _ _ _ ->
-          case M.lookup (comparePair compareInt compareInt)
-            ((,) (finalSyntaxShape original) identity) memo of {
-            Just result -> finalSyntaxRun graph rest
-              ((:) (finalSyntaxReuseOriginal identity original result) values) charged;
-            Nothing -> finalSyntaxVisit graph identity original
-              ((:) (FinalRemember (finalSyntaxShape original) identity) rest) values charged
-          }
+        case computation of {
+          XThen a b -> do {
+            references <- finalSyntaxNode graph current 58;
+            case references of {
+              [left, right] -> let {
+                following = M.insert (comparePair compareInt compareInt) ((,) left right)
+                  ((,) current computation) originals
+              } in seq following (finalSyntaxNext
+                ((:) (FinalChain identity original ((:) ((,) left a) ((:) ((,) right b) more))
+                  following forest) rest) values charged);
+              _ -> Left "source finalization XThen arity mismatch"
+            }
+          };
+          _ -> finalSyntaxNext
+            ((:) (FinalVisit current (FinalComputation computation))
+              ((:) (FinalChainAppend identity original more originals forest) rest)) values charged
         }
-      };
-      FinalRemember shape identity -> case values of {
-        [] -> Left "source finalization memo stack underflow";
-        (:) result _ -> case state of { FinalSyntaxState entries memo count edges visits ->
-          let { following = M.insert (comparePair compareInt compareInt)
-            ((,) shape identity) result memo } in seq following
-          (finalSyntaxRun graph rest values (FinalSyntaxState entries following count edges visits))
-        }
-      };
-      FinalClose identity original references count -> do {
-        split <- finalSyntaxTake count values [];
-        built <- finalSyntaxBuild graph identity original references (fst split) state;
-        finalSyntaxRun graph rest ((:) (fst built) (snd split)) (snd built)
-      };
-      FinalBindingItems references bindings -> case (,) references bindings of {
-        (,) [] [] -> finalSyntaxRun graph rest values state;
-        (,) ((:) identity ids) ((:) binding more) -> finalSyntaxRun graph
-          ((:) (FinalVisit identity (FinalBinding binding)) ((:) (FinalBindingItems ids more) rest)) values state;
-        _ -> Left "source finalization paired binding list mismatch"
-      };
-      FinalAlternativeItems references alternatives -> case (,) references alternatives of {
-        (,) [] [] -> finalSyntaxRun graph rest values state;
-        (,) ((:) identity ids) ((:) alternative more) -> finalSyntaxRun graph
-          ((:) (FinalVisit identity (FinalAlternative alternative))
-            ((:) (FinalAlternativeItems ids more) rest)) values state;
-        _ -> Left "source finalization paired alternative list mismatch"
-      };
-      FinalChain identity original pending originals forest -> case pending of {
-        [] -> do {
-          finished <- finalSyntaxForest originals Nothing forest state;
-          before <- Wire.graphNodeDepth graph identity;
-          ensure (finalSyntaxDepth (fst finished) <= before)
-            "source finalization increased computation depth";
-          finalSyntaxRun graph rest ((:) (fst finished) values) (snd finished)
-        };
-        (:) ((,) current computation) more -> do {
-          charged <- finalSyntaxCharge state;
-          case computation of {
-            XThen a b -> do {
-              references <- finalSyntaxNode graph current 58;
-              case references of {
-                [left, right] -> let {
-                  following = M.insert (comparePair compareInt compareInt) ((,) left right)
-                    ((,) current computation) originals
-                } in seq following (finalSyntaxRun graph
-                  ((:) (FinalChain identity original ((:) ((,) left a) ((:) ((,) right b) more))
-                    following forest) rest) values charged);
-                _ -> Left "source finalization XThen arity mismatch"
-              }
-            };
-            _ -> finalSyntaxRun graph
-              ((:) (FinalVisit current (FinalComputation computation))
-                ((:) (FinalChainAppend identity original more originals forest) rest)) values charged
-          }
-        }
-      };
-      FinalChainAppend identity original pending originals forest -> case values of {
-        [] -> Left "source finalization atom stack underflow";
-        (:) atom previous -> do {
-          appended <- finalSyntaxAppend originals atom forest state;
-          finalSyntaxRun graph ((:) (FinalChain identity original pending originals (fst appended)) rest)
-            previous (snd appended)
-        }
+      }
+    };
+    FinalChainAppend identity original pending originals forest -> case values of {
+      [] -> Left "source finalization atom stack underflow";
+      (:) atom previous -> do {
+        appended <- finalSyntaxAppend originals atom forest state;
+        finalSyntaxNext ((:) (FinalChain identity original pending originals (fst appended)) rest)
+          previous (snd appended)
       }
     }
   };
-  -- A leaf still validates its paired node before it schedules the close.
-  -- Re-enter the traversal directly so a leaf does not retain a continuation
-  -- for every later task in the work list.
+  -- Validate the paired node before scheduling its close.
   finalSyntaxLeaf graph identity original tag rest values state =
     case finalSyntaxNode graph identity tag of {
       Left problem -> Left problem;
-      Right references -> finalSyntaxRun graph
+      Right references -> finalSyntaxNext
         ((:) (FinalClose identity original references 0) rest) values state
     };
   finalSyntaxVisit graph identity original rest values state = case original of {
@@ -352,7 +357,7 @@ module Bootstrap.SourceInference where {
         XTypeApp body computation -> do {
           references <- finalSyntaxNode graph identity 74;
           case references of {
-            [a,b] -> finalSyntaxRun graph (append
+            [a,b] -> finalSyntaxNext (append
               [FinalVisit a (FinalTerm body), FinalVisit b (FinalComputation computation),
                 FinalClose identity original references 2] rest) values state;
             _ -> Left "source finalization XTypeApp arity mismatch"
@@ -362,7 +367,7 @@ module Bootstrap.SourceInference where {
         XLetRec bindings body -> do {
           references <- finalSyntaxNode graph identity 76;
           case references of {
-            [a,b] -> finalSyntaxRun graph (append
+            [a,b] -> finalSyntaxNext (append
               [FinalVisit a (FinalBindings bindings), FinalVisit b (FinalTerm body),
                 FinalClose identity original references 2] rest) values state;
             _ -> Left "source finalization XLetRec arity mismatch"
@@ -374,7 +379,7 @@ module Bootstrap.SourceInference where {
         XCase body _ alternatives -> do {
           references <- finalSyntaxNode graph identity 83;
           case references of {
-            [a,_,b] -> finalSyntaxRun graph (append
+            [a,_,b] -> finalSyntaxNext (append
               [FinalVisit a (FinalTerm body), FinalVisit b (FinalAlternatives alternatives),
                 FinalClose identity original references 2] rest) values state;
             _ -> Left "source finalization XCase arity mismatch"
@@ -387,19 +392,19 @@ module Bootstrap.SourceInference where {
         XInner child -> finalSyntaxComputationChild graph identity original 53 0 child rest values state;
         XOuter _ child -> finalSyntaxComputationChild graph identity original 54 1 child rest values state;
         XElim -> finalSyntaxLeaf graph identity original 55 rest values state; XIntro _ -> finalSyntaxLeaf graph identity original 56 rest values state; XIntroKind _ _ -> finalSyntaxLeaf graph identity original 57 rest values state;
-        XThen _ _ -> finalSyntaxRun graph
+        XThen _ _ -> finalSyntaxNext
           ((:) (FinalChain identity computation [(,) identity computation] M.empty []) rest) values state
       };
       FinalBinding ((,,) _ _ body) -> finalSyntaxTermChild graph identity original 3 2 body rest values state;
       FinalAlternative (XAlternative _ body) -> finalSyntaxTermChild graph identity original 92 1 body rest values state;
       FinalBindings bindings -> do {
         references <- finalSyntaxNode graph identity 1;
-        finalSyntaxRun graph ((:) (FinalBindingItems references bindings)
+        finalSyntaxNext ((:) (FinalBindingItems references bindings)
           ((:) (FinalClose identity original references (length references)) rest)) values state
       };
       FinalAlternatives alternatives -> do {
         references <- finalSyntaxNode graph identity 1;
-        finalSyntaxRun graph ((:) (FinalAlternativeItems references alternatives)
+        finalSyntaxNext ((:) (FinalAlternativeItems references alternatives)
           ((:) (FinalClose identity original references (length references)) rest)) values state
       }
     };
@@ -411,20 +416,20 @@ module Bootstrap.SourceInference where {
   finalSyntaxTermChild graph identity original tag position body rest values state = do {
     references <- finalSyntaxNode graph identity tag;
     child <- finalSyntaxReference references position;
-    finalSyntaxRun graph ((:) (FinalVisit child (FinalTerm body))
+    finalSyntaxNext ((:) (FinalVisit child (FinalTerm body))
       ((:) (FinalClose identity original references 1) rest)) values state
   };
   finalSyntaxComputationChild graph identity original tag position body rest values state = do {
     references <- finalSyntaxNode graph identity tag;
     child <- finalSyntaxReference references position;
-    finalSyntaxRun graph ((:) (FinalVisit child (FinalComputation body))
+    finalSyntaxNext ((:) (FinalVisit child (FinalComputation body))
       ((:) (FinalClose identity original references 1) rest)) values state
   };
   finalSyntaxTermPair graph identity original tag firstPosition a secondPosition b rest values state = do {
     references <- finalSyntaxNode graph identity tag;
     first <- finalSyntaxReference references firstPosition;
     second <- finalSyntaxReference references secondPosition;
-    finalSyntaxRun graph (append [FinalVisit first (FinalTerm a), FinalVisit second (FinalTerm b),
+    finalSyntaxNext (append [FinalVisit first (FinalTerm a), FinalVisit second (FinalTerm b),
       FinalClose identity original references 2] rest) values state
   };
   finalSyntaxBinding :: FinalSyntaxResult -> Either String ((,,) XName XType XTerm);

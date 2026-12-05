@@ -31,6 +31,10 @@ import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.EvidenceBoundary as EvidenceBoundary
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
+import qualified XCheckerDepthChecks
+import qualified DemandSaturationChecks
+import qualified MapComparisonChecks
+import qualified FinalSyntaxChecks
 import qualified ScopedCallChecks
 import qualified Bootstrap.Layout as Layout
 import qualified Bootstrap.Lexer as Lexer
@@ -3520,6 +3524,18 @@ lexicalRunChecks = do
           reference = any (\i -> take (length prefix) (drop i text) == prefix) [0..length text]
       check "parsed source hygiene conservatively detects every binder prefix"
         reference (Separate.sourceHasHygienePrefix (H.literal text))
+  forM_ [0..length prefix] $ \offset ->
+    forM_ ['s','e','a','l','x','界'] $ \c -> do
+      let before = replicate offset c ++ "separateLocas" ++ replicate offset c
+      check "a near miss cannot skip the next hygiene prefix" True
+        (Separate.sourceHasHygienePrefix (H.literal (before ++ prefix)))
+      check "a partial suffix at the end is insufficient" False
+        (Separate.sourceHasHygienePrefix (H.literal (before ++ init prefix)))
+  let large = replicate 131072 'l'
+  check "long shared module without a generated binder" False
+    (Separate.sourceHasHygienePrefix (H.literal large))
+  check "generated binder at the end of a long shared module" True
+    (Separate.sourceHasHygienePrefix (H.literal (large ++ prefix)))
   let captureBlocks _ _ braced = T.Right (Lexer.Scanned [] (Lexer.Token (if braced then "yes" else "no") 0 0 0 0))
   forM_ ["where","let","of","do","otherwise","loop","done","Where"] $ \word ->
     forM_ [" ","\t"," {- a -} "," -- x\n "] $ \space ->
@@ -3822,6 +3838,40 @@ nestedInstantiationChecks = do
   compareProof scheme (T.XThen (T.XInner (T.XBottom (wrap int))) (T.XOuter a T.XRefl))
   compareProof scheme (T.XThen (T.XInner (T.XBottom (via "Higher" int))) (error "forced later proof"))
   compareProof int (T.XInner (error "forced inner proof of non-quantifier"))
+
+denseGraphPlanChecks :: IO ()
+denseGraphPlanChecks = do
+  let shared = W.VNode 17 [W.VText "型λ😀",W.VBits (-3),W.VInt 7]
+      wide = W.VNode 99 [W.VNode 43 [W.VInt i,shared] | i <- [0..2047]]
+      roots = [wide,shared,wide]
+      require (T.Left reason) = fail (H.unpack reason)
+      require (T.Right value) = pure value
+      nodeShape node = case node of
+        W.GInt value -> (0,value,"",[])
+        W.GBits value -> (1,value,"",[])
+        W.GText value -> (2,0,H.unpack value,[])
+        W.GNode tag children -> (3,tag,"",children)
+      snapshot graph = do
+        nodes <- mapM (\i -> do
+          shape <- nodeShape <$> require (W.lookupGraphNode graph i)
+          depth <- require (W.graphNodeDepth graph i)
+          pure (shape,depth)) [0..W.graphNodeCount graph-1]
+        stats <- require (W.graphResourceStats graph)
+        expanded <- require (W.graphExpandedWork graph)
+        admitted <- require (W.graphAdmittedWork graph)
+        pure (W.graphRoots graph,nodes,expanded,admitted,
+              map ($ stats) [W.resourceBytes,W.resourceNodes,W.resourceEdges,W.resourceSymbols,
+                             W.resourceSymbolBytes,W.resourceDepth,W.resourceMaxSymbolBytes,
+                             W.resourceExpandedNodes,W.resourceExpandedTextBytes,W.resourceExpandedWork])
+  forM_ [W.defaultLimits,W.indexedTextLimits] $ \limits -> do
+    plan <- require (W.prepareGraphPlan limits roots)
+    planned <- require (W.realizeGraphPlan plan)
+    check "the planner shares distinct scalar and constructor entries" 4100 (W.graphNodeCount planned)
+    bytes <- W.encode limits 8 roots >>= require
+    decoded <- W.decodeGraph limits 8 bytes >>= require
+    expected <- snapshot decoded
+    actual <- snapshot planned
+    check "planned and decoded postorder IDs, values, depths and resource charges" expected actual
 
 applicationPatternChecks = do
   let named text fields = W.VNode 82 [W.VText text,W.VNode 1 fields]
@@ -4787,6 +4837,23 @@ main = do
   protectionChecks
   projectedBindingChecks
   fragmentFingerprintChecks
+  denseGraphPlanChecks
+  forM_ [0,1,2,3] $ \mode -> case MapComparisonChecks.run mode 16384 of
+    T.Left message -> fail (H.unpack message)
+    T.Right actual -> check "ordered IntMap and list comparison" 16384 actual
+  forM_ [(0,2048,0),(1,2048,2048),(2,512,512),(3,1024,0),(4,4096,0)] $ \(shape,depth,wanted) ->
+    case XCheckerDepthChecks.run shape depth of
+      T.Left message -> fail (H.unpack message)
+      T.Right actual -> check "nested xMLF term has the expected type" wanted actual
+  forM_ [1,31,512,8192] $ \width -> case DemandSaturationChecks.run width of
+    T.Left message -> fail (H.unpack message)
+    T.Right count -> check "class-demand fixed-point update count" (width + 17) count
+  forM_ [4,128,511,2048] $ \width -> case FinalSyntaxChecks.run width of
+    T.Left message -> fail (H.unpack message)
+    T.Right (total,diagnostic) -> do
+      check "finalization preserves every leaf of the addition tree" (div (width * (width - 1)) 2) total
+      check "finalization rejects a mismatched term before inspecting children"
+        "source finalization paired constructor mismatch" (H.unpack diagnostic)
   applicationPatternChecks
   nestedInstantiationChecks
   importConventionChecks

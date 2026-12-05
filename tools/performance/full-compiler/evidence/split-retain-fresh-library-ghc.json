@@ -1,0 +1,149 @@
+{
+  "complete": true,
+  "public_commit": "b539ce3497193131796d41def29c944554815278",
+  "measured_compiler_source_commit": "28f8326d56a341cf67c8a2669793428664679a98",
+  "compiler_source_equivalence": {
+    "identical_bootstrap_inputs": {
+      "shared_inputs": 152,
+      "host_inputs": 33,
+      "configuration_inputs": 19
+    },
+    "all_tree_differences": [
+      "tools/performance/a1-private-index/helper.py",
+      "tools/performance/full-compiler/evidence/split-44836398-cold-controls.json",
+      "tools/performance/full-compiler/evidence/split-retain-fresh-library.json"
+    ],
+    "helper_change": "Creates its lock directory before opening the same oracle lock."
+  },
+  "cpu": 27,
+  "nice": 0,
+  "stack_soft_bytes": 8388608,
+  "order": [
+    "GHC",
+    "MLF hosted",
+    "GHC"
+  ],
+  "workload_ref": "13751c08c807a64a5790381f4c14bb085f1da888",
+  "frozen_modules": 103,
+  "ghc_before": {
+    "producer": "GHC 9.14.1",
+    "cpu": 27,
+    "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+    "source_ref": "13751c08c807a64a5790381f4c14bb085f1da888",
+    "module_count": 103,
+    "wrapper_sha256": "72d926eedd4e5abc40b8f0bc925a39d20995397f0d4144b4abd932ef2aaa6d79",
+    "ghc_sha256": "b3f944ddf8e939b9bed1eeeb97d4b6a132288808b15e01da4d4f16dcff822ee5",
+    "primitive_package_sha256": "679f7a64ae5489ddcb0a2f39a8cb065eea93d7a9ad3c52131fd3d42c3ec13ec0",
+    "product_sha256": "ef96035094b08d4708b0a6397c1231f93144aece425f122ec7f7f43c8b5fe183",
+    "wall_seconds": 124.21541022699967,
+    "cpu_seconds": 101.833849,
+    "max_individual_process_rss_bytes": 1037471744,
+    "sampled_process_tree_peak_rss_bytes": 1091694592,
+    "sampler_result_sha256": "798ff5c8503d14416dbb2a6aa81784b62bdf509492b4fe02cf3e846497a87656",
+    "ghc_receipt_sha256": "64285db6681ecdd07658ca16a4f507e69405a2c6a69b3441c171cd164408b4d0",
+    "sampled_individual_rss_bytes": 1036947456,
+    "exact_emitted_obj_modules": 104,
+    "stage_receipt_sha256": "1d6b808d51ea5f0e2aac3c88a50c516a75e43443fe6ea5c326aae0160edbbc32"
+  },
+  "hosted": {
+    "source_commit": "28f8326d56a341cf67c8a2669793428664679a98",
+    "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+    "wall_seconds": 179.05889101600042,
+    "cpu_seconds": 176.736773,
+    "sampled_peak_individual_rss_bytes": 1017987072,
+    "sampled_process_tree_peak_rss_bytes": 1614925824,
+    "products": {
+      "emlf": "e0d70abeebf61415d5f6f5760e2b615ee22e4b4cc7bf14cd4a453056a99f9493"
+    },
+    "queries": {
+      "group_count": 6585,
+      "inferred_groups": 6585,
+      "reused_groups": 0
+    },
+    "cache_hits": 0
+  },
+  "ghc_after": {
+    "producer": "GHC 9.14.1",
+    "cpu": 27,
+    "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+    "source_ref": "13751c08c807a64a5790381f4c14bb085f1da888",
+    "module_count": 103,
+    "wrapper_sha256": "72d926eedd4e5abc40b8f0bc925a39d20995397f0d4144b4abd932ef2aaa6d79",
+    "ghc_sha256": "b3f944ddf8e939b9bed1eeeb97d4b6a132288808b15e01da4d4f16dcff822ee5",
+    "primitive_package_sha256": "679f7a64ae5489ddcb0a2f39a8cb065eea93d7a9ad3c52131fd3d42c3ec13ec0",
+    "product_sha256": "ef96035094b08d4708b0a6397c1231f93144aece425f122ec7f7f43c8b5fe183",
+    "wall_seconds": 130.47755396199864,
+    "cpu_seconds": 104.99462899999999,
+    "max_individual_process_rss_bytes": 1035374592,
+    "sampled_process_tree_peak_rss_bytes": 1305706496,
+    "sampler_result_sha256": "61b7a7c884d4b55eaffb45e8af6206edbc9245dc2235e77a6a168aa07d533677",
+    "ghc_receipt_sha256": "e1ec8f1ee3b877ec5c62b5bcc0afd7e105d227db18ce33fe0334965b4c3b5882",
+    "sampled_individual_rss_bytes": 1034850304,
+    "exact_emitted_obj_modules": 104,
+    "stage_receipt_sha256": "06b6666c4fee1ecb1a759a1a46383783c3770af20808f87afce2e565e4c58b4d"
+  },
+  "ghc_geometric_means": {
+    "wall_seconds": 127.30798439534398,
+    "cpu_seconds": 103.40216243095219,
+    "sampled_process_tree_peak_rss_bytes": 1193914871.5140748,
+    "sampled_peak_individual_rss_bytes": 1035898349.295734
+  },
+  "hosted_over_ghc": {
+    "wall_seconds": 1.4065016571148314,
+    "cpu_seconds": 1.7092173784858486,
+    "sampled_process_tree_peak_rss_bytes": 1.35263062931113,
+    "sampled_peak_individual_rss_bytes": 0.9827094257772384
+  },
+  "hosted_minus_ghc_mean": {
+    "wall_seconds": 51.75090662065644,
+    "cpu_seconds": 73.33461056904781,
+    "sampled_process_tree_peak_rss_bytes": 421010952.4859252,
+    "sampled_peak_individual_rss_bytes": -17911277.295734048
+  },
+  "semantic": [
+    {
+      "name": "ghc-before",
+      "receipt_sha256": "324b11e383a3145f124d08fad427d53371cd16c4b2597fad196f5299c8919fb4",
+      "commands": 12,
+      "raw_type_llvm_error_equal": true,
+      "authored_stdout": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+      "expected_exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "ghc-after",
+      "receipt_sha256": "df6f1597d6bc016418c654d7c5ebc2cccd5d8bf65062d19a763b99f2b73a75e1",
+      "commands": 12,
+      "raw_type_llvm_error_equal": true,
+      "authored_stdout": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+      "expected_exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "reproduction": "TMPDIR=\"$STUDY_TMP\" taskset -c 27 python3 -B \"$SOURCE/tools/performance/full-compiler/split_ghc.py\" --workload \"$FROZEN103/workload.json\" --ghc \"$GHC_9_14_1\" --package-db \"$FIXED_PRIMITIVE_DB\" --wrapper \"$SOURCE/host/ghc/app/emlf/Main.hs\" --cpu 27 --output \"$FRESH_ARM\"",
+  "scope": "The hosted compiler and manager were built from local commit 28f8326d with the same production sources as public b539ce34. These are GHC-hosted MLF timings on CPU27. Other logical cores may run independent work."
+}

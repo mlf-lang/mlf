@@ -115,7 +115,8 @@ module Bootstrap.LLVM.Codegen where {
         copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition]
+          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition,
+          if needs forcedApplicationSymbol then forcedApplicationDefinition else []]
       } in
         Right
           ((,) entry
@@ -372,6 +373,7 @@ module Bootstrap.LLVM.Codegen where {
       else callbackFreshWith evaluate private captured argument body
     };
     (,,) True Nothing _ -> callbackFreshWith evaluateSuspension private captured argument body;
+    (,,) False (Just _) _ -> callbackFreshWith continuationClosure private captured argument body;
     _ -> callbackFreshWith evaluate private captured argument body
   };
   closureChainPolicy :: String;
@@ -822,7 +824,7 @@ module Bootstrap.LLVM.Codegen where {
 
   emitWorkerAt :: String -> XName -> A.WorkerFunction -> Build String;
   emitWorkerAt = emitWorkerEntry Nothing;
-  emitWorkerEntry :: Maybe XName -> String -> XName -> A.WorkerFunction -> Build String;
+  emitWorkerEntry :: Maybe WorkerResume -> String -> XName -> A.WorkerFunction -> Build String;
   emitWorkerEntry deferred symbol name f =
     do {
       let {
@@ -1021,6 +1023,75 @@ module Bootstrap.LLVM.Codegen where {
       then Just f else Nothing;
     Nothing -> Nothing
   };
+  data WorkerResume = ReturnParameter XName | ReturnApplication;
+  -- The function and argument stay rooted in an ordinary lazy application.
+  -- Its consumer already owns the iterative force loop and the update chain.
+  returnApplication scope function argument = do {
+    f <- thunk scope function;
+    a <- thunk scope argument;
+    call "@mlf_application" (args2 (pointer f) (pointer a))
+  };
+  dynamicResult state expression = case O.applications expression of {
+    (,) (XEVar name) args -> L.not (L.null args) && (case M.lookup O.compareName name (functions state) of {
+      Nothing -> True;
+      Just f -> L.length args > L.length (A.parameters f)
+    });
+    _ -> False
+  };
+  continuationClosure scope expression = do {
+    state <- get;
+    let { selectable branch = case branch of {
+      XEVar _ -> True; XEApp _ _ -> dynamicResult state branch; _ -> False
+    } };
+    let { branch local body = case body of {
+      XEVar n -> do { binding <- lookupName local n; bindingOperand binding };
+      XEApp f a -> if dynamicResult state body then returnApplication local f a else evaluate local body;
+      _ -> evaluate local body
+    } };
+    case expression of {
+      XECase subject alts -> if L.any (\(XErasedAlternative _ body) -> selectable body) alts
+        then evaluateCase branch scope subject alts else evaluate scope expression;
+      XEApp f a -> case O.applications a of {
+        (,) (XEVar next) args -> case boxedTailTarget state next args of {
+          Just target -> if dynamicResult state expression then do {
+            resumes <- applicationResume state next target;
+            if resumes then returnApplication scope f a else evaluate scope expression
+          } else evaluate scope expression;
+          Nothing -> evaluate scope expression
+        };
+        _ -> evaluate scope expression
+      };
+      _ -> evaluate scope expression
+    }
+  };
+  -- A worker can pass a recursive call under a higher-order tail continuation.
+  -- Entering that call from a memoizing thunk can return the next application
+  -- to its existing evaluator. Ordinary boxed worker callers still receive WHNF.
+  hasRecursiveContinuation state self expression = let {
+    look = hasRecursiveContinuation state self
+  } in case expression of {
+    XELet n rhs body -> case body of {
+      XEVar v -> if O.eqName n v then look rhs else False; _ -> look body
+    };
+    XELetRec _ body -> look body;
+    XECase _ alts -> L.any (\(XErasedAlternative _ branch) -> look branch) alts;
+    _ -> case O.applications expression of {
+      (,) (XEPrimitive PIfThenElse) [_,yes,no] -> look yes || look no;
+      (,) (XEPrimitive PSeq) [_,next] -> look next;
+      _ -> dynamicResult state expression && O.occurrences 1 self expression > 0
+    }
+  };
+  applicationResume state name f = let {
+    symbol = canonicalWorkerSymbol state name;
+    yes = symbol ++ ".application.resume";
+    no = symbol ++ ".no.application.resume"
+  } in if S.member compareString yes (workers state) then cgPure True
+    else if S.member compareString no (workers state) then cgPure False
+    else if hasRecursiveContinuation state name (A.functionBody f) then cgPure True
+    else do {
+      modify (\s -> withWorkers (S.insert compareString no (workers s)) s);
+      cgPure False
+    };
   -- Ordinary boxed workers also need a real tail transfer at O0. Values and
   -- capture environments are heap objects; CGSlot operands load their values,
   -- never addresses in the caller's frame. An extra-arity transfer also
@@ -1047,10 +1118,11 @@ module Bootstrap.LLVM.Codegen where {
     finish = finishTransfer deferred arity Nothing
   } in case expression of {
     XEVar name -> case deferred of {
-      Just ((,,) _ parameter _) -> if O.eqName name parameter then do {
+      Just ((,,) _ (ReturnParameter parameter) _) -> if O.eqName name parameter then do {
         value <- thunk scope expression;
         emit ("  ret ptr " ++ value)
       } else finishOrdinaryValue scope expression;
+      Just ((,,) _ ReturnApplication _) -> do { value <- thunk scope expression; emit ("  ret ptr " ++ value) };
       Nothing -> finishOrdinaryValue scope expression
     };
     XELet n rhs body -> do {
@@ -1129,7 +1201,16 @@ module Bootstrap.LLVM.Codegen where {
             value <- mustTailPointer symbol (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))));
             emit ("  ret ptr " ++ value)
           };
-          Nothing -> finishOrdinaryValue scope expression
+          Nothing -> case deferred of {
+            Just ((,,) _ ReturnApplication _) -> case expression of {
+              XEApp f a -> if dynamicResult state expression then do {
+                value <- returnApplication scope f a;
+                emit ("  ret ptr " ++ value)
+              } else finishOrdinaryValue scope expression;
+              _ -> finishOrdinaryValue scope expression
+            };
+            _ -> finishOrdinaryValue scope expression
+          }
         }
       };
       _ -> finishOrdinaryValue scope expression
@@ -1465,19 +1546,18 @@ module Bootstrap.LLVM.Codegen where {
   -- Build memoizing application cells only from operands whose handles can
   -- be obtained without forcing a user computation. Saturated workers and
   -- primitives keep their ordinary specialized entry points.
-  cellOperands scope expression = case O.applications expression of {
+  cellOperands scope finish expression = case O.applications expression of {
     (,) head args -> let {
       inert term = case term of {
         XEVar _ -> True; XEInt _ -> True; XEBool _ -> True; XEString _ -> True;
         XEPrimitive p -> P.primitiveArity p > 0; _ -> False
       };
-      next f arg = do { a <- thunk scope arg; call "@mlf_application" (args2 (pointer f) (pointer a)) };
       prepare available = let {
         suffix = L.takeWhile inert (L.reverse (L.drop (L.length args - available) args));
         taken = L.length suffix;
         prefix = L.foldl XEApp head (L.take (L.length args - taken) args)
       } in if taken == 0 then cgPure Nothing else do {
-        f <- thunk scope prefix; value <- L.foldM next f (L.reverse suffix); cgPure (Just value)
+        f <- thunk scope prefix; value <- finish f (L.reverse suffix); cgPure (Just value)
       };
       offer arity = let { n = L.length args } in
         if arity == n then cgPure Nothing else prepare (if n < arity then n else n - arity)
@@ -1527,13 +1607,18 @@ module Bootstrap.LLVM.Codegen where {
     (,) (XEVar name) args -> do {
       state <- get;
       case boxedTailTarget state name args of {
-        Just f -> case deferredResultParameter name f of {
-          Just parameter -> do {
-            entry <- emitWorkerEntry (Just parameter) (canonicalWorkerSymbol state name ++ ".resume") name f;
+        Just f -> let {
+          enter mode suffix = do {
+            entry <- emitWorkerEntry (Just mode) (canonicalWorkerSymbol state name ++ suffix) name f;
             prepared <- workerArguments scope f args;
             call entry (padWorker state name (L.map pointer (L.append (L.fst prepared) (L.snd prepared))))
-          };
-          Nothing -> evaluate scope expression
+          }
+        } in case deferredResultParameter name f of {
+          Just parameter -> enter (ReturnParameter parameter) ".resume";
+          Nothing -> do {
+            yields <- applicationResume state name f;
+            if yields then enter ReturnApplication ".application.resume" else evaluate scope expression
+          }
         };
         Nothing -> evaluate scope expression
       }
@@ -1542,7 +1627,11 @@ module Bootstrap.LLVM.Codegen where {
   };
   suspended :: Map XName CGBinding -> XErased -> Build String;
   suspended scope expression = do {
-    planned <- cellOperands scope expression;
+    let { next f arg = do {
+      a <- thunk scope arg;
+      call "@mlf_application" (args2 (pointer f) (pointer a))
+    } };
+    planned <- cellOperands scope (L.foldM next) expression;
     case planned of { Nothing -> suspendedGeneral scope expression; Just cell -> cgPure cell }
   };
   suspendedGeneral :: Map XName CGBinding -> XErased -> Build String;
@@ -1578,7 +1667,7 @@ module Bootstrap.LLVM.Codegen where {
           Just (CGSlot _ _) -> Nothing;
           ready -> ready
         };
-        compact = if width <= 4 then L.mapM local captures else Nothing
+        compact = if width <= compactThunkWidth then L.mapM local captures else Nothing
       } in case compact of {
         -- Existing operands can be passed without emitting a load, closure
         -- or force. Their references stay live until the helper fills its slots.
@@ -3060,11 +3149,14 @@ module Bootstrap.LLVM.Codegen where {
       ((:) (number (P.primitiveCode p)) (L.map pointer values));
   genericApplication :: Map XName CGBinding -> XErased -> Build String;
   genericApplication scope expression = do {
-    planned <- cellOperands scope expression;
-    case planned of {
-      Just cell -> call "@mlf_force" (args1 (pointer cell));
-      Nothing -> genericOperands scope expression
-    }
+    -- Materialize all inert handles in source order before demanding the
+    -- function. Each intermediate application is used only by the next one.
+    let { demand f suffix = do {
+      arguments <- L.mapM (thunk scope) suffix;
+      L.foldM applyDemanded f arguments
+    } };
+    planned <- cellOperands scope demand expression;
+    case planned of { Just result -> cgPure result; Nothing -> genericOperands scope expression }
   };
   genericOperands scope expression =
     case expression of {
@@ -3072,13 +3164,43 @@ module Bootstrap.LLVM.Codegen where {
         do {
           function <- thunk scope f;
           argument <- thunk scope a;
-          app <- call "@mlf_application" (args2 (pointer function) (pointer argument));
-          -- Application cells take the runtime path even in the inline
-          -- force helper. Call it directly when this is known at emission.
-          call "@mlf_force" (args1 (pointer app))
+          applyDemanded function argument
         };
       _ -> failure "LLVM expected application"
     };
+  forcedApplicationSymbol :: String;
+  forcedApplicationSymbol = "@mlf.force.application";
+  applyDemanded function argument =
+    callPrivateHelper forcedApplicationSymbol (args2 (pointer function) (pointer argument));
+  -- A demanded application does not expose its update cell. Enter a ready
+  -- closure with its original lazy argument, then demand the returned value.
+  -- Primitive, constructor and invalid applications keep the runtime dispatch.
+  forcedApplicationDefinition :: [] String;
+  forcedApplicationDefinition =
+    ["define private ptr @mlf.force.application(ptr %function, ptr %argument) noinline {",
+     "entry:",
+     "  %ready = call ptr @mlf_force(ptr %function)",
+     "  %bits = ptrtoint ptr %ready to i64",
+     "  %kind = and i64 %bits, 7",
+     "  %heap = icmp eq i64 %kind, 0",
+     "  br i1 %heap, label %tagged, label %ordinary",
+     "tagged:",
+     "  %tag = load i32, ptr %ready, align 4",
+     "  %closure = icmp eq i32 %tag, 5",
+     "  br i1 %closure, label %enter, label %ordinary",
+     "enter:",
+     "  %code.slot = getelementptr i8, ptr %ready, i64 8",
+     "  %env.slot = getelementptr i8, ptr %ready, i64 16",
+     "  %code = load ptr, ptr %code.slot, align 8",
+     "  %env = load ptr, ptr %env.slot, align 8",
+     "  %returned = call ptr %code(ptr %env, ptr %argument)",
+     "  %result = tail call ptr @mlf_force(ptr %returned)",
+     "  ret ptr %result",
+     "ordinary:",
+     "  %cell = call ptr @mlf_application(ptr %ready, ptr %argument)",
+     "  %answer = tail call ptr @mlf_force(ptr %cell)",
+     "  ret ptr %answer",
+     "}"];
   -- Mirror the runtime's non-evaluating WHNF test for the compact layout.
   -- A single thunk can use its own update root directly. Mark it busy before
   -- calling, clear captures through its callback, then force and memoize its
@@ -3460,11 +3582,14 @@ module Bootstrap.LLVM.Codegen where {
                                                                      ((:) "  ret ptr %allocated"
                                                                         ((:) "}"
                                                                            [])))))))))))))))))))))));
+  -- Wider frames can use the existing bulk-copy path at eight captures.
+  compactThunkWidth :: Int;
+  compactThunkWidth = 7;
   thunkCaptureHelper :: Int -> String;
   thunkCaptureHelper width = "@mlf.allocate.thunk.fill." ++ showInt width;
   thunkCaptureDefinitions :: (String -> Bool) -> [] String;
   thunkCaptureDefinitions needs = L.concatMap (\width ->
-    if needs (thunkCaptureHelper width) then thunkCaptureDefinition width else []) [1,2,3,4];
+    if needs (thunkCaptureHelper width) then thunkCaptureDefinition width else []) (L.range 1 compactThunkWidth);
   -- The compact and runtime allocation paths both install the environment
   -- pointer. Load that pointer before writing capture slots in source order.
   thunkCaptureDefinition :: Int -> [] String;

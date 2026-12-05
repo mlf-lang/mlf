@@ -185,9 +185,8 @@ module Bootstrap.Parser where {
       validateProfileSelection syntax file source;
       parseModuleSelectedInPackage sourcePackage syntax file source
     };
-  -- Both callers have validated this immutable source against its profile:
-  -- discovery also checks the filename and marker, explicit selection checks
-  -- agreement with the marker. Do not repeat the complete source scan here.
+  -- Callers validate this immutable source against its profile before parsing.
+  -- Package manifests can pass the profile selected for these same source bytes.
   parseModuleSelectedInPackage sourcePackage syntax file source =
     do {
       tokens <- layoutTokensWithProfile syntax True file source;
