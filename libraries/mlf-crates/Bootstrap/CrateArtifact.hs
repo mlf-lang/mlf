@@ -3938,6 +3938,182 @@ module Bootstrap.CrateArtifact where {
       }
     }
   };
+  -- Decode a schema-4 builtin Prelude binary object ONLY after the caller
+  -- has independently authenticated every byte of both .mlfci and .mlfco
+  -- against the compiler's own build-time-verified Prelude images and
+  -- runtime-checked PreparedPrelude witness (never from request pins alone).
+  decodeVerifiedBuiltinUnfoldingObject :: CrateInterface -> W.Graph -> Either String CrateObject;
+  decodeVerifiedBuiltinUnfoldingObject expected graph = case W.graphRoots graph of {
+    [value] -> do {
+      fields <- Structure.fromGraphCrateObjectFields graph value;
+      case fields of { Structure.CrateObjectFields legacy metadata raw -> do {
+        actual <- fromBinaryInterfaceFields metadata;
+        ensure (eqString (crateId actual) (crateId expected)) "crate object identity mismatch";
+        ensure (eqString (crateObjectFingerprint actual) (crateObjectFingerprint expected))
+          "crate object checksum mismatch";
+        ensure (sameInterface actual expected) "crate object metadata mismatch";
+        Right (if legacy then LegacyCrateObject expected raw else CrateObject expected raw)
+      } }
+    };
+    _ -> Left "malformed binary crate object roots"
+  };
+
+  -- Per-loadUnfoldings memoization bound to ONE immutable, validated interface
+  -- closure (`supplied`). Because the cache owns its validated interface map,
+  -- callers cannot accidentally reuse memoized hashes across distinct graphs.
+  data UnfoldingCache = UnfoldingCache
+    (Map String CrateInterface)
+    (Maybe String)
+    (Map String String)
+    (Map String String)
+    (Map String ((,) String Int))
+    (Map String ((,) String Int));
+  prepareUnfoldingCache :: [] CrateInterface -> Either String UnfoldingCache;
+  prepareUnfoldingCache headers = do {
+    uniqueNames "supplied crate identity" (map crateId headers);
+    mapM_ validateInterface headers;
+    Right (UnfoldingCache (interfaceMap headers) Nothing M.empty M.empty M.empty M.empty)
+  };
+
+  data UnfoldingSource = UnfoldingObject CrateObject | UnfoldingOpen CrateInterface Open.UnfoldingPackage;
+
+  validateDependenciesCached :: Map String String -> Map String CrateInterface -> CrateInterface ->
+    Either String (Map String String);
+  validateDependenciesCached semCache interfaces iface =
+    foldEither (\cache dependency ->
+      case M.lookup compareString (dependencyId dependency) interfaces of {
+        Nothing -> Left ("missing crate dependency: " ++ dependencyId dependency);
+        Just actual -> do {
+          ensure (eqString (crateId actual) (dependencyId dependency))
+            "crate dependency identity mismatch";
+          let { key = Separate.pack [crateId actual, crateObjectFingerprint actual];
+                entry = case M.lookup compareString key cache of {
+                  Just saved -> (,) saved cache;
+                  Nothing -> let { computed = semanticFingerprint actual } in
+                    (,) computed (M.insert compareString key computed cache)
+                };
+                actualSem = fst entry;
+                nextCache = snd entry };
+          ensure (eqString (dependencySemantic dependency) actualSem)
+            ("stale crate dependency interface: " ++
+             (crateId iface ++
+              (" requires a different " ++
+               (dependencyId dependency ++ ("; recompile " ++ crateId iface)))));
+          Right nextCache
+        }
+      }) semCache (crateDependencies iface);
+
+  openMetadataCached :: Map String String -> CrateInterface -> IO (Either String ((,) String (Map String String)));
+  openMetadataCached metaCache iface = let { key = Separate.pack [crateId iface, crateObjectFingerprint iface] } in
+    case M.lookup compareString key metaCache of {
+      Just saved -> ioReturn (Right ((,) saved metaCache));
+      Nothing -> do {
+        hashed <- openMetadata iface;
+        ioReturn (mapEither (\digest -> (,) digest (M.insert compareString key digest metaCache)) hashed)
+      }
+    };
+
+  openPackageMetadataCached :: Map String String -> CrateInterface -> [] CrateInterface ->
+    IO (Either String ((,) String (Map String String)));
+  openPackageMetadataCached metaCache iface dependencies = do {
+    own <- openMetadataCached metaCache iface;
+    case own of {
+      Left e -> ioReturn (Left e);
+      Right ((,) ownHash cache1) -> let {
+        sorted = sortBy (\a b -> compareString (crateId a) (crateId b)) dependencies;
+        step cache acc rest = case rest of {
+          [] -> ioReturn (Right ((,) (Separate.pack ((:) ownHash (reverse acc))) cache));
+          (:) dep more -> do {
+            res <- openMetadataCached cache dep;
+            case res of {
+              Left e -> ioReturn (Left e);
+              Right ((,) h nextCache) -> step nextCache ((:) h acc) more
+            }
+          }
+        }
+      } in step cache1 [] sorted
+    }
+  };
+
+  -- Read unfolding entries from an object byte snapshot against the single
+  -- immutable admitted interface closure owned by `cache`:
+  -- - Generic schema-4, legacy-text, envelope, non-8..11 open schemas, and
+  --   MLF_QUERY_SEMANTIC_AUDIT=1 always take full ordinary admission.
+  -- - Schema 8..11 open packages in default mode keep full interface/dependency
+  --   association, provider-scoped dependency closure, reference type & layout
+  --   hashes, all-fragment header/ownership/inventory verification, and
+  --   selected-fragment stamp & context verification, returning a dedicated
+  --   read-only UnfoldingPackage without exposing partial Fragment values.
+  decodeOpenUnfoldingCached :: Set String -> UnfoldingCache ->
+    ByteArray -> CrateInterface -> IO (Either String ((,) UnfoldingSource UnfoldingCache));
+  decodeOpenUnfoldingCached wanted cache@(UnfoldingCache supplied cachedCompiler semCache metaCache typeCache declCache) bytes iface = let {
+    headers = M.elems supplied;
+    fullFallback nextCache = do {
+      loaded <- decodeObjectWithOpenReader Nothing (\input expected ->
+        decodeOpenObject input expected (openInterfaceDependencies headers expected)) iface bytes;
+      ioReturn (mapEither (\object -> (,) (UnfoldingObject object) nextCache) loaded)
+    }
+  } in do {
+    open <- Open.packageFamily bytes;
+    if not open then fullFallback cache else do {
+      auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT";
+      if eqString auditSetting "1" then fullFallback cache else do {
+        compResult <- case cachedCompiler of {
+          Just ready -> ioReturn (Right ready);
+          Nothing -> Open.compatibilityIdentity
+        };
+        case do {
+          compiler <- compResult;
+          case M.lookup compareString (crateId iface) supplied of {
+            Nothing -> validateInterface iface;
+            Just actual -> ensure (sameInterface actual iface)
+              "open crate supplied root metadata mismatch"
+          };
+          closure <- dependencyClosure supplied [crateId iface] [] (map dependencyId (crateDependencies iface));
+          imported <- validateOpenDependencies iface closure;
+          nextSem <- validateDependenciesCached semCache (interfaceMap imported) iface;
+          Right ((,,) compiler imported nextSem)
+        } of {
+          Left e -> ioReturn (Left e);
+          Right ((,,) compiler imported nextSem) -> do {
+            let { interfaces = (:) iface imported;
+                  depsOnly = filter (\i -> not (eqString (crateId i) (crateId iface))) interfaces };
+            metaResult <- openPackageMetadataCached metaCache iface depsOnly;
+            case metaResult of {
+              Left e -> ioReturn (Left e);
+              Right ((,) metadata nextMeta) -> do {
+                let { ownerScope i = Separate.pack [crateId i, crateObjectFingerprint i];
+                      providerBindings = M.fromList compareString (concatMap (\i -> let { scope = ownerScope i } in
+                        map (\((,) name ty) -> (,) name ((,) scope (Separate.normalType ty))) (crateBindings i)) interfaces);
+                      providerDeclarations = M.fromList compareString (concatMap (\i -> let { scope = ownerScope i } in
+                        map (\d -> (,) (D.datatypeName d) ((,) scope d)) (crateLoweredData i)) interfaces) };
+                fast <- Open.readUnfoldingPackage wanted bytes (crateObjectFingerprint iface) compiler metadata
+                  providerBindings providerDeclarations typeCache declCache;
+                case fast of {
+                  Left e -> ioReturn (Left e);
+                  Right ((,,) Nothing nextType nextDecl) ->
+                    fullFallback (UnfoldingCache supplied (Just compiler) nextSem nextMeta nextType nextDecl);
+                  Right ((,,) (Just pkg) nextType nextDecl) -> ioReturn (do {
+                    let { inventory = Open.unfoldingPackageInventory pkg;
+                          actual = concatMap snd inventory };
+                    mapM_ (\((,) owner binds) -> let {
+                      keys = sortStrings (map fst binds)
+                    } in ensure (openGroupOwnerMatches (crateId iface) keys owner)
+                      "open crate fragment owner mismatch") inventory;
+                    uniqueNames "open crate binding" (map fst actual);
+                    ensure (eqList Separate.sameSignature actual (crateBindings iface))
+                      "open crate ownership/type inventory mismatch";
+                    Right ((,) (UnfoldingOpen iface pkg)
+                      (UnfoldingCache supplied (Just compiler) nextSem nextMeta nextType nextDecl))
+                  })
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
   readObjectWithOpenReaderProfiled profile openReader path iface = Host.phaseIO profile "validate_ms" (do {
     raw <- Host.phaseIO profile "read_ms" (Storage.readRaw path);
     result <- case raw of {

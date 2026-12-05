@@ -4,7 +4,7 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.NativeCrate
   (Contract, nativeABI, contractIdentity, contractCrate, contractImports, contractExports,
-   contractTags, Unfolding, unfoldingRequests, tailUnfoldingRequests, collectUnfoldings, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
+   contractTags, Unfolding, unfoldingRequests, tailUnfoldingRequests, collectUnfoldings, collectUnfoldingsFrom, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -613,7 +613,19 @@ module Bootstrap.NativeCrate
   };
   collectUnfoldings :: Set String -> A.CrateObject -> Map String Unfolding -> Map String Unfolding;
   collectUnfoldings wanted object known = let {
-    iface = A.objectInterface object;
+    stripData expr = case expr of {
+      XWithData _ inner -> inner;
+      _ -> expr
+    };
+    entries = case object of {
+      A.OpenCrateObject _ package -> map (\row -> let { frag = snd row } in (,) (Open.parameters frag) (Open.body frag))
+        (Open.packageFragments package);
+      _ -> map (\unit -> Separate.splitParameters (stripData (Separate.objectBody unit))) (A.objectFragments object)
+    }
+  } in collectUnfoldingsFrom wanted (A.objectInterface object) entries known;
+  collectUnfoldingsFrom :: Set String -> A.CrateInterface -> [] ((,) ([] ((,) XName XType)) XTerm) ->
+    Map String Unfolding -> Map String Unfolding;
+  collectUnfoldingsFrom wanted iface entries known = let {
     usesBuiltin = eqString (A.crateId iface) A.builtinCrateIdentity ||
       any (\dep -> eqString (A.dependencyId dep) A.builtinCrateIdentity) (A.crateDependencies iface);
     initialPool = M.map (\(Unfolding _ rhs) -> rhs) known;
@@ -689,22 +701,10 @@ module Bootstrap.NativeCrate
       } in definitions ops params body afterSingle;
       _ -> state
     };
-    stripData expr = case expr of {
-      XWithData _ inner -> inner;
-      _ -> expr
-    };
     paramMap ps = IM.fromList (map (\((,) n _) -> (,) (X.nameId n) n) ps);
-    pass state = case object of {
-      A.OpenCrateObject _ package -> foldlStrict
-        (\acc row -> let { frag = snd row; ps = Open.parameters frag } in
-          definitions (builtinOpsFromParams usesBuiltin ps) (paramMap ps) (Open.body frag) acc)
-        state (Open.packageFragments package);
-      _ -> foldlStrict
-        (\acc unit -> case Separate.splitParameters (stripData (Separate.objectBody unit)) of {
-          (,) ps body -> definitions (builtinOpsFromParams usesBuiltin ps) (paramMap ps) body acc
-        })
-        state (A.objectFragments object)
-    };
+    pass state = foldlStrict
+      (\acc ((,) ps body) -> definitions (builtinOpsFromParams usesBuiltin ps) (paramMap ps) body acc)
+      state entries;
     fixpoint remaining state = if remaining <= 0 then state else let {
       next = pass state
     } in if M.size (fst next) == M.size (fst state) && M.size (snd next) == M.size (snd state)
