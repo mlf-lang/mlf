@@ -20,6 +20,8 @@ from test_native_string_index import local_c_closure, require, resolve_tool
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'tools/shared/fixtures/native/OrdinaryTail.emlf'
 PADDED = FIXTURE.with_name('PaddedTail.emlf')
+MULTI_STACK = FIXTURE.with_name('StackArg.emlf')
+CAPTURED_STEP = FIXTURE.with_name('captured-step.emlf')
 GC_DRIVER = ROOT / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
 FORCE_DRIVER = GC_DRIVER.with_name('force_worker_gc.c')
 NONRETURNING = 'let rec { loop x = loop x } in do { putStrLn "forcing"; printInt (loop 0) }'
@@ -68,6 +70,35 @@ def worker_edges(llvm):
     require(any(x['musttail'] and x['caller'] != x['callee'] for x in edges),
             'missing cross-worker tail control')
     return edges
+
+
+def check_win64_multi_transfer(runner, compiler, clang, fixture):
+    # Keep all five worker operands live so -O2 cannot discard the stack argument.
+    ir = runner.run('emit-' + fixture.stem, [compiler, '--emit-llvm-gc', fixture]).stdout.decode()
+    entries = re.findall(r'^define private ptr @(mlf\.multi\.\d+)\(([^)]+)\)[^\n]*\n(.*?)^\}',
+                         ir, re.M | re.S)
+    targets = [(entry, re.search(r'call ptr @(mlf\.worker\.\d+)\(', body))
+               for entry, params, body in entries
+               if params.count('ptr ') == 5 and '@mlf.force(ptr %a3)' in body]
+    require(len(targets) == 1 and targets[0][1], 'missing fourth-argument demand in multi entry')
+    entry, transfer = targets[0]
+    worker = transfer[1]
+    llvm = runner.output / (fixture.stem + '.ll')
+    llvm.write_text(ir)
+    runner.receipt['artifacts'][str(llvm)] = sha(llvm)
+    for level in ('0', '2'):
+        assembly = runner.run(fixture.stem + '-win64-O' + level,
+                              [clang, '--target=x86_64-w64-windows-gnu', '-Wno-override-module',
+                               '-S', '-O' + level, llvm, '-o', '-']).stdout.decode()
+        block = re.search(r'^\.L' + re.escape(entry) + r':[^\n]*\n(.*?)^[ \t]*# -- End function',
+                          assembly, re.M | re.S)
+        require(block is not None, 'missing Win64 multi entry at O' + level)
+        instructions = [line.split('#')[0].strip() for line in block[1].splitlines()
+                        if re.match(r'^[ \t]+[a-z]', line)]
+        target = r'\s+\.L' + re.escape(worker)
+        require(instructions and re.fullmatch(r'jmpq?' + target, instructions[-1]) and
+                not any(re.fullmatch(r'callq?' + target, ins) for ins in instructions),
+                'Win64 multi entry must end by jumping to its worker at O' + level)
 
 
 def check_padded_workers(llvm):
@@ -139,7 +170,7 @@ def main():
         gc = args.gc_prefix.resolve(strict=True)
         archive = gc / 'lib/libgc.a'
         sources = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
+        inputs = [compiler, clang, pkg, archive, FIXTURE, PADDED, MULTI_STACK, CAPTURED_STEP, GC_DRIVER, FORCE_DRIVER, Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/test_native_string_index.py',
                   *sources, *sorted((gc / 'include').rglob('*.h'))]
@@ -156,6 +187,8 @@ def main():
         llvm = output / 'program.ll'
         llvm.write_bytes(result.stdout)
         record['worker_edges'] = worker_edges(result.stdout.decode())
+        for fixture in (MULTI_STACK, CAPTURED_STEP):
+            check_win64_multi_transfer(runner, compiler, clang, fixture)
         gc_text, count = re.subn(r'(?m)^define i32 @main\(',
                                  'define i32 @tail_program_main(', result.stdout.decode())
         require(count == 1, 'GC harness could not isolate the native main symbol')
