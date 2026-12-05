@@ -6,7 +6,7 @@ array-length	ACCEPT	Int
 implicit-do	ACCEPT	Int
 implicit-return	ACCEPT	Int
 explicit-action-signature	ACCEPT	Int
-polymorphic-result	ACCEPT	forall a69. a69 -> a69
+polymorphic-result	ACCEPT	forall a13. a13 -> a13
 impredicative-array-functions	ACCEPT	Pair Int Bool
 nested-independent	ACCEPT	Int
 reuse-independent-allocation	ACCEPT	Int
@@ -19,7 +19,7 @@ primitive-shadowing	ACCEPT	Int
 qualified-prelude-import	ACCEPT	Int
 explicit-prelude-types	ACCEPT	Int
 opaque-existential-package	ACCEPT	Hidden
-opaque-parametric-callback	ACCEPT	(forall a266. STArray a266 Int -> Int) -> Int
+opaque-parametric-callback	ACCEPT	(forall a29. STArray a29 Int -> Int) -> Int
 escape-array	REJECT	Inference
 escape-through-bind	REJECT	Inference
 escape-through-data	REJECT	Inference

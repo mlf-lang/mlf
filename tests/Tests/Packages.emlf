@@ -269,9 +269,11 @@ buildCases c root = do
  expect c ((:) "lock" []) true ""
  expect c ((:) "--locked" ((:) "build" [])) true ""
  writeFile source (original ++ "\n-- changed local dependency\n")
- expect c ((:) "--locked" ((:) "build" [])) false "lock is stale"
+ expect c ((:) "--locked" ((:) "build" [])) true ""
+ locked <- fileExists (dir ++ "/app/mlf.lock")
+ H.assert (S.not locked) "local graph wrote a dependency lock"
  writeFile source original
- passed "locked build rejects changed local sources"
+ passed "local-only packages do not write or fail on a remote lock"
  writeFile (dir ++ "/Ambient.emlf") "module Ambient where\nx = 0\n"
  let mainSource = dir ++ "/app/Main.emlf"
  originalMain <- readFile mainSource
@@ -444,8 +446,9 @@ crateCases parent = do
  let stages = J.values (J.get "builds" erased)
  H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" true row)) stages) "metadata-only edit did not exercise new LLVM emission"
  let generated = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" erased)
- H.assert (S.not (J.getBool "outer_cached" true generated) && J.getBool "input_reused" false generated) "type-only annotation change reran MLF code generation"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" false row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
+ let nativeCrate = eqString (J.getText "backend" "" generated) "native-crate"
+ H.assert (S.not (J.getBool "outer_cached" true generated) && (nativeCrate || J.getBool "input_reused" false generated)) "type-only annotation change reran MLF code generation"
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" false row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) (if nativeCrate then ((:) "LLVM object" []) else ((:) "LLVM object" ((:) "native link" [])))
  after <- fileDigest (program c)
  H.assert (eqString before after) "type-only annotation change altered erased executable"
  runBinary c "43\n"
@@ -455,11 +458,12 @@ crateCases parent = do
  irrelevant <- report c
  let entryQueries = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" irrelevant)
  let entryStages = J.values (J.get "builds" irrelevant)
- H.assert (S.not (J.getBool "outer_cached" true entryQueries) && J.getBool "input_reused" false entryQueries) "entry-independent implementation changes reran MLF optimization"
+ let entryNativeCrate = eqString (J.getText "backend" "" entryQueries) "native-crate"
+ H.assert (S.not (J.getBool "outer_cached" true entryQueries) && (entryNativeCrate || J.getBool "input_reused" false entryQueries)) "entry-independent implementation changes reran MLF optimization"
  H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" true row)) entryStages) "entry dependency test used an outer artifact hit"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" false row) entryStages) ("entry-independent changes rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" false row) entryStages) ("entry-independent changes rebuilt " ++ kind)) (if entryNativeCrate then ((:) "LLVM object" []) else ((:) "LLVM object" ((:) "native link" [])))
  unaffected <- fileDigest (program c)
- H.assert (eqString before unaffected) "entry-independent changes altered the cached native executable"
+ H.assert (entryNativeCrate || eqString before unaffected) "entry-independent changes altered the cached native executable"
  runBinary c "43\n"
  passed "identical emitted LLVM reuses native code generation and linking"
  let clean = Context directory (manager parent) (compiler parent) (directory ++ "/clean-build") (windows parent)

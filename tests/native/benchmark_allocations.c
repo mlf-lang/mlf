@@ -4,9 +4,10 @@
 #include <inttypes.h>
 #include <stdio.h>
 
-/* LLVM boundary v3 reserves constructor tags 0..68. The benchmark
- * declares Tree first, with Nil then Node, so Node is the second user tag. */
-enum { TREE_NODE_CONSTRUCTOR_TAG = 69 + 1 };
+/* LLVM boundary v3 reserves constructor tags 0..68, and the compiler-owned
+ * shared Prelude (mlf:builtin-shared-haskell-v1) occupies the next 6 tags
+ * (69..74). The benchmark declares Tree first, with Nil (75) then Node (76). */
+enum { TREE_NODE_CONSTRUCTOR_TAG = 69 + 6 + 1 };
 static uint64_t tree_nodes;
 int32_t mlf_original_run(MlfValue *root, int64_t is_io);
 

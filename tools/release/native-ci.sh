@@ -11,7 +11,7 @@ case "$group" in
     ;;
 esac
 test "$#" -le 1 || { printf '%s\n' 'Expected one test group.' >&2; exit 2; }
-case "$group" in smoke|source-smoke|pr-smoke|extended-pr-smoke|unit|packages|self-host|parity|backends|port|port-prepare-StateTypes|port-prepare-SolverReuse|port-prepare-InferenceConformance|port-prepare-other) ;; *) exit 2 ;; esac
+case "$group" in smoke|source-smoke|pr-smoke|extended-pr-smoke|unit|packages|self-host|parity|backends|backends-shard-1|backends-shard-2|backends-shard-3|backends-shard-4|port|port-prepare-StateTypes|port-prepare-SolverReuse|port-prepare-InferenceConformance|port-prepare-other) ;; *) exit 2 ;; esac
 if [ "$group" = self-host ] && [ "${MLF_TEST_SUITE:-}" != self-host-native ]; then
   exec python3 -B tools/testing/run.py self-host-native
 fi
@@ -46,23 +46,38 @@ if [ "$group" = packages ]; then
   }
   llvm-profdata --version
 fi
-if [[ "$group" = port || "$group" = port-prepare-* ]]; then
-  case "$(uname -s)" in
-    Darwin) matrix_memory_bytes=$(sysctl -n hw.memsize) ;;
-    Linux) matrix_memory_bytes=$(awk '/^MemTotal:/ {printf "%.0f\n", $2 * 1024}' /proc/meminfo) ;;
-  esac
+case "$group" in
+  unit|packages|self-host|parity|backends|backends-shard-1|backends-shard-2|backends-shard-3|backends-shard-4|port|port-prepare-*)
+    case "$(uname -s)" in
+      Darwin) host_memory_bytes=$(sysctl -n hw.memsize 2>/dev/null || printf 0) ;;
+      Linux) host_memory_bytes=$(awk '/^MemTotal:/ {printf "%.0f\n", $2 * 1024}' /proc/meminfo 2>/dev/null || printf 0) ;;
+      *) host_memory_bytes=0 ;;
+    esac
+    # Small CI hosts (<= 8 GiB, e.g. hosted macos-26) swap-thrash under workflow-level
+    # GC_FREE_SPACE_DIVISOR=1 during heavy native compiler preparation and backend runs.
+    if [ "${host_memory_bytes:-0}" -gt 0 ] && [ "${host_memory_bytes:-0}" -le 8589934592 ]; then
+      export GC_FREE_SPACE_DIVISOR=4
+    fi
+    ;;
+esac
+if [[ "$group" = port || "$group" = port-prepare-* || "$group" = backends || "$group" = backends-shard-* ]]; then
+  matrix_memory_bytes=$host_memory_bytes
   if [ -z "${MLF_TEST_MATRIX_GC_DIVISOR:-}" ]; then
     # Native compiler workloads may need a larger collector allowance, before
     # accounting for its parent test process and the OS. Small CI hosts trade
     # extra collection work for a measured peak near 3.4 GB with divisor 4.
-    if [ "$matrix_memory_bytes" -le 8589934592 ]; then
+    if [ "${matrix_memory_bytes:-0}" -gt 0 ] && [ "$matrix_memory_bytes" -le 8589934592 ]; then
       export MLF_TEST_MATRIX_GC_DIVISOR=4
     else
       export MLF_TEST_MATRIX_GC_DIVISOR=1
     fi
   fi
   case "$MLF_TEST_MATRIX_GC_DIVISOR" in 1|2|4) ;; *) exit 2 ;; esac
-  printf 'Port matrix host memory: %s bytes; GC free-space divisor: %s\n' "$matrix_memory_bytes" "$MLF_TEST_MATRIX_GC_DIVISOR"
+  if [[ "$group" = port || "$group" = port-prepare-* ]]; then
+    printf 'Port matrix host memory: %s bytes; GC free-space divisor: %s\n' "$matrix_memory_bytes" "$MLF_TEST_MATRIX_GC_DIVISOR"
+  else
+    printf 'Backends matrix host memory: %s bytes; GC free-space divisor: %s\n' "$matrix_memory_bytes" "$MLF_TEST_MATRIX_GC_DIVISOR"
+  fi
 fi
 # Semantic smoke authenticates its direct GHC producer before exercising the CLI.
 if [[ "$group" = pr-smoke || "$group" = extended-pr-smoke || "$group" = source-smoke ]] &&
@@ -86,7 +101,7 @@ elif [ "$group" = smoke ]; then
   "$MLF_COMPILER" --type --expr '\x -> x'
   ./mlfpkg --compiler "$MLF_COMPILER" --runtime "$PWD/runtime/mlf_runtime.c" --manifest examples/packages/mlf-package.json --timeout 21600 test
 else
-  case "$group" in unit|packages|self-host|parity|backends|port|port-prepare-*) ;; *) exit 2 ;; esac
+  case "$group" in unit|packages|self-host|parity|backends|backends-shard-1|backends-shard-2|backends-shard-3|backends-shard-4|port|port-prepare-*) ;; *) exit 2 ;; esac
   # Native test commands retain their primary logs for the release evidence.
   # Follow those same files while tests run so CI also shows suite progress.
   mkdir -p .mlf-build/tests ".mlf-build/compiler-tests/$evidence_group"
@@ -94,7 +109,7 @@ else
   case "$group" in
     unit) suites='core core-crates core-solver core-language core-modules figure12 harness test-framework regex' ;;
     packages) suites='build-runner packages' ;;
-    backends|port) suites='compact-gc' ;;
+    backends|backends-shard-*|port) suites='compact-gc' ;;
     *) suites='' ;;
   esac
   for suite in $suites; do logs+=(".mlf-build/compiler-tests/$evidence_group/$suite.log"); done

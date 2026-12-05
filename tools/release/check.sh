@@ -43,6 +43,8 @@ run release-package-publishing
 run release-smoke-receipts
 run release-fetch-seed
 run release-seed-artifact
+run release-bootstrap-checkpoint
+run release-portable-llvm
 run release-pr-gate
 run release-qualification-gate
 run benchmark-gate-controls
