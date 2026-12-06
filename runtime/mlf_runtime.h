@@ -10,7 +10,8 @@
  * slots at byte 8. The boundary includes signed Int64, GMP Integer, unit
  * tag 1, tuple arities 2..64, stack frames and evidence, and primitive IDs
  * 0..137. Generated modules require this exact symbol. */
-void mlf_require_runtime_v6_abi(void);
+void mlf_require_runtime_v7_abi(void);
+void mlf_register_roots(void *low, void *high);
 
 typedef struct MlfValue MlfValue;
 typedef struct MlfEnv MlfEnv;

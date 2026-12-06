@@ -163,7 +163,13 @@ static void gc_free(void *memory) {
 #include "khash.h"
 
 /* Export one epoch for the entire native layout and primitive contract. */
-void mlf_require_runtime_v6_abi(void) {}
+void mlf_require_runtime_v7_abi(void) {}
+
+void mlf_register_roots(void *low, void *high) {
+    if (!low || !high || (uintptr_t)low >= (uintptr_t)high) return;
+    gc_start();
+    GC_add_roots(low, high);
+}
 
 typedef enum {
     HOLE, BUSY, INDIRECT, THUNK, APPLICATION, CLOSURE,
