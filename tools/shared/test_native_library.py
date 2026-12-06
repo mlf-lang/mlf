@@ -15,7 +15,7 @@ import shlex
 import sys
 from build import DEMAND_FLAGS, EXHAUSTIVENESS_FLAGS, PACKAGES
 from test_direct import CommandRunner, authenticate_build, sha
-from package_dependency_cli import check_package_dependencies
+from package_dependency_cli import check_package_dependencies, check_stage1b_mixed_laziness
 from source_root_cli import check_source_root, check_installed_root
 from test_native_string_index import local_c_closure, resolve_tool
 from header_validation_adapter import (input_paths as header_validation_inputs,
@@ -71,9 +71,11 @@ FRONTEND_OUTPUT = (b'Implicit.emlf accepted\nSubset.emlf accepted\nUserDatatype.
 
 def verify_root_shape(source, count):
     # A pointer to untraced malloc storage would fail this independent oracle.
-    required = [f'@{PREFIX}_root = private global ptr null, align 8',
-                f'@{PREFIX}_slots = private global [{count} x ptr] zeroinitializer, align 8',
+    globals_ty = f'{{ ptr, [0 x ptr], [{count} x ptr] }}'
+    required = [f'@{PREFIX}_globals = private global {globals_ty} zeroinitializer, align 8',
                 f'@{PREFIX}_state = private global i32 0, align 4',
+                'call void @mlf_register_roots(',
+                f'define ptr @{PREFIX}_init(ptr %imports)',
                 f'define ptr @{PREFIX}_get(i64 %index)',
                 f'%valid = icmp ult i64 %index, {count}']
     if any(fragment not in source for fragment in required):
@@ -295,6 +297,10 @@ def main():
             cli_root.mkdir()
             check_package_dependencies(CommandRunner(cli_root, output, record, save),
                                        producer_dir / 'bin', ROOT, clang, gc)
+            mixed_root = output / (PACKAGE_CLI + '-stage1b-mixed')
+            mixed_root.mkdir()
+            check_stage1b_mixed_laziness(CommandRunner(mixed_root, output, record, save),
+                                         producer_dir / 'bin', ROOT, clang, gc)
             passed(PACKAGE_CLI, native=True)
         if wants('checked-boundary-controls'):
             runner.run('checked-boundary-controls', [executables['NativeBoundaryTests']],

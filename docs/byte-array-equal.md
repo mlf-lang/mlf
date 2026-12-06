@@ -32,7 +32,7 @@ assignments, including `stringUtf8Length` at 136, remain unchanged. Primitive
 metadata, source name lookup, artifact encoding/decoding, interpreter action
 classification and native direct/dynamic application all use this identity.
 
-Generated native programs require `mlf_require_runtime_v6_abi`. The guard
+Generated native programs require `mlf_require_runtime_v7_abi`. The guard
 ensures that a program using the operation cannot silently link against a
 runtime that lacks it. Build the compiler, its builtin primitive interface and
 the native runtime together when adopting the new primitive.

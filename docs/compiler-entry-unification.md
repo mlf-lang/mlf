@@ -156,7 +156,7 @@ another native library or by checked IR without generating a second copy of the
 dependency. The ABI fixes the export order and boxed representation. User
 constructor tags derive from qualified names, with collisions checked across
 the full target. Both package libraries and installed libraries use
-`MLF-NATIVE-CRATE-1` contracts and the `mlf-crate-boxed/1` ABI. Both invoke
+`MLF-NATIVE-CRATE-1` contracts and the `mlf-crate-boxed/2` ABI. Both invoke
 `NativeCrate.emitLibrary` to produce objects and
 `CrateNativeCommand.emitDependencies` to select providers, compose checked
 fallbacks, emit the root, and revalidate selected objects.
