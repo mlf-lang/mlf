@@ -217,10 +217,18 @@ multiApply = H.withScratch (\directory -> do
   check directory binary "success" 0 "runtime multi-apply: CLOSURE_MULTI and register mlf_apply1..4 passed\n" ""
   S.mapM_ (\((,) mode reason) -> check directory binary mode 1 "" ("Runtime: " ++ reason ++ "\n")) ((:) ((,) "null-desc" "missing native multi-argument code") ((:) ((,) "bad-arity-1" "missing native multi-argument code") ((:) ((,) "bad-arity-5" "missing native multi-argument code") ((:) ((,) "null-enter" "missing native multi-argument code") ((:) ((,) "non-function" "application of a non-function") ((:) ((,) "null-fn" "missing runtime value") []))))))) profiles)
 
+directPrimCtor :: IO ()
+directPrimCtor = H.withScratch (\directory -> do
+ let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) ((:) (O.words "-O0 -DGC_DEBUG") []))))
+ S.mapM_ (\macros -> do
+  binary <- compile directory "tests/native/runtime_s1_direct_prim_ctor.c" macros
+  check directory binary "success" 0 "runtime s1 direct prim/ctor: all checks passed\n" ""
+  S.mapM_ (\((,) mode reason) -> check directory binary mode 1 "" ("Runtime: " ++ reason ++ "\n")) ((:) ((,) "over-prim-1" "application of a non-function") ((:) ((,) "over-prim-2" "application of a non-function") ((:) ((,) "over-prim-2-left-err" "missing runtime value") ((:) ((,) "over-ctor-1" "application of a non-function") ((:) ((,) "over-ctor-2" "application of a non-function") ((:) ((,) "over-ctor-3" "constructor overapplication") ((:) ((,) "over-ctor-3-from-pap" "constructor overapplication") ((:) ((,) "seq-first-poison" "missing runtime value") []))))))))) profiles)
+
 suite :: [] ((,) String (IO ()))
-suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
+suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
  ((:) ((,) "test_runtime_constructor_allocation_and_cleanup" allocation)
  ((:) ((,) "test_runtime_constructor_fields_and_update_spines" values)
  ((:) ((,) "test_real_console_raw_input_matches_native_bytes_and_eof" rawConsole)
  ((:) ((,) "test_mlf_counts_every_window_and_distinct_key_in_all_seven_tables" allTables)
- ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) [])))))))
+ ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) []))))))))

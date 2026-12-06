@@ -840,6 +840,32 @@ static MlfEnv *append(MlfEnv *env, MlfValue *entry) {
     return result;
 }
 
+static MlfEnv *append_many(MlfEnv *env, MlfValue *const *args, size_t count) {
+    if (count > SIZE_MAX - env->count) fail("too many arguments");
+    MlfEnv *result = mlf_env_new(env->count + count);
+    if (env->count) memcpy(result->slots, env->slots, env->count * sizeof(MlfValue *));
+    memcpy(result->slots + env->count, args, count * sizeof(MlfValue *));
+    return result;
+}
+
+static MlfValue *build_wide_constructor(int64_t identity, uint64_t arity,
+                                        MlfEnv *existing, MlfValue *const *args, size_t need) {
+    MlfValue *result = mlf_constructor_new(identity, arity);
+    MlfValue **tail = ((WideConstructor *)result)->remaining_fields;
+    size_t have = existing->count;
+    if (have > 0) {
+        result->as.constructor.fields = (MlfEnv *)existing->slots[0];
+        if (have > 1)
+            memcpy(tail, existing->slots + 1, (have - 1) * sizeof(MlfValue *));
+        memcpy(tail + (have - 1), args, need * sizeof(MlfValue *));
+    } else {
+        result->as.constructor.fields = (MlfEnv *)args[0];
+        if (need > 1)
+            memcpy(tail, args + 1, (need - 1) * sizeof(MlfValue *));
+    }
+    return result;
+}
+
 static int64_t unbox_integer(MlfValue *entry) {
     return integer_payload(expect(entry, INTEGER));
 }
@@ -1705,24 +1731,25 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     }
 }
 
+static const size_t primitive_arities[] = {
+    1,2,1,1,0,1,2,1,2,2,2,2,2,3,2,2,2,1,
+    2,2,2,2,1,2,2,1,2,2,2,3,1,2,2,3,1,2,2,3,1,1,3,0,0,2,3,2,
+    1,2,3,1,2,1,1,1,2,1,1,2,1,1,0,1,1,1,0,0,
+    1,2,1,2,2,3,1,
+    1,2,1,2,1,1,1,1,1,1, 2,1,3,2,3,2,1,1,1,2,3,2, 1,1,1,1,1,1,2,1, 0,2,1,2, 1,
+    2,2,2,2,2,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,2,2,2,1,1,1,3,1,1,2
+};
+_Static_assert(sizeof(primitive_arities) / sizeof(primitive_arities[0]) == PRIMITIVE_COUNT,
+               "primitive arity inventory mismatch");
+
 static MlfValue *primitive(Primitive p, MlfEnv *arguments) {
-    static const size_t arities[] = {
-        1,2,1,1,0,1,2,1,2,2,2,2,2,3,2,2,2,1,
-        2,2,2,2,1,2,2,1,2,2,2,3,1,2,2,3,1,2,2,3,1,1,3,0,0,2,3,2,
-        1,2,3,1,2,1,1,1,2,1,1,2,1,1,0,1,1,1,0,0,
-        1,2,1,2,2,3,1,
-        1,2,1,2,1,1,1,1,1,1, 2,1,3,2,3,2,1,1,1,2,3,2, 1,1,1,1,1,1,2,1, 0,2,1,2, 1,
-        2,2,2,2,2,1,1,1,1,1,2,2,2,2,2,2,2,1,1,1,2,2,2,1,1,1,3,1,1,2
-    };
-    _Static_assert(sizeof(arities) / sizeof(arities[0]) == PRIMITIVE_COUNT,
-                   "primitive arity inventory mismatch");
-    if (arguments->count < arities[p]) {
+    if (arguments->count < primitive_arities[p]) {
         MlfValue *result = value(PRIMITIVE);
         result->as.primitive.identity = p;
         result->as.primitive.arguments = arguments;
         return result;
     }
-    if (arguments->count != arities[p]) fail("primitive arity mismatch");
+    if (arguments->count != primitive_arities[p]) fail("primitive arity mismatch");
     return primitive_result(p, arguments->count > 0 ? arguments->slots[0] : NULL,
         arguments->count > 1 ? arguments->slots[1] : NULL,
         arguments->count > 2 ? arguments->slots[2] : NULL);
@@ -1733,20 +1760,32 @@ static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {
     switch (function->tag) {
     case CLOSURE: return function->as.closure.code(function->as.closure.env, argument);
     case CLOSURE_MULTI: return function->as.closure_multi.code(function->as.closure_multi.env, argument);
-    case PRIMITIVE:
-        return primitive(function->as.primitive.identity, append(function->as.primitive.arguments, argument));
+    case PRIMITIVE: {
+        Primitive p = function->as.primitive.identity;
+        MlfEnv *args = function->as.primitive.arguments;
+        size_t have = args->count;
+        size_t arity = primitive_arities[p];
+        if (have + 1 == arity) {
+            MlfValue *a = have > 0 ? args->slots[0] : argument;
+            MlfValue *b = have == 0 ? NULL : have == 1 ? argument : args->slots[1];
+            MlfValue *c = have == 2 ? argument : NULL;
+            return primitive_result(p, a, b, c);
+        }
+        return primitive(p, append(args, argument));
+    }
     case CONSTRUCTOR_WIDE: fail("constructor overapplication");
     case CONSTRUCTOR: {
-        if (function->as.constructor.fields->count >= (uint64_t)function->as.constructor.arity)
-            fail("constructor overapplication");
-        if (function->as.constructor.arity == 1) return mlf_constructor1(function->as.constructor.identity, argument);
-        if (function->as.constructor.arity == 2 && function->as.constructor.fields->count == 1)
-            return mlf_constructor2(function->as.constructor.identity, function->as.constructor.fields->slots[0], argument);
+        MlfEnv *fields = function->as.constructor.fields;
+        uint64_t arity = (uint64_t)function->as.constructor.arity;
+        if (fields->count >= arity) fail("constructor overapplication");
+        if (arity == 1) return mlf_constructor1(function->as.constructor.identity, argument);
+        if (arity == 2 && fields->count == 1)
+            return mlf_constructor2(function->as.constructor.identity, fields->slots[0], argument);
+        if (fields->count + 1 == arity)
+            return build_wide_constructor(function->as.constructor.identity, arity, fields, &argument, 1);
         MlfValue *result = value(CONSTRUCTOR);
         result->as.constructor = function->as.constructor;
-        result->as.constructor.fields = append(function->as.constructor.fields, argument);
-        if ((uint64_t)result->as.constructor.arity == result->as.constructor.fields->count)
-            return mlf_constructor_fields(result->as.constructor.identity,result->as.constructor.fields);
+        result->as.constructor.fields = append(fields, argument);
         return result;
     }
     default: fail("application of a non-function");
@@ -1829,6 +1868,53 @@ static inline MlfValue *force_fast(MlfValue *entry) {
     return force(entry);
 }
 
+static MlfValue *apply_primitive_many(MlfValue *function, MlfValue *const *args, size_t incoming) {
+    Primitive p = function->as.primitive.identity;
+    MlfEnv *existing = function->as.primitive.arguments;
+    size_t have = existing->count;
+    size_t arity = primitive_arities[p];
+    if (have >= arity) fail("primitive arity mismatch");
+    size_t need = arity - have;
+    if (incoming < need) {
+        MlfValue *result = value(PRIMITIVE);
+        result->as.primitive.identity = p;
+        result->as.primitive.arguments = append_many(existing, args, incoming);
+        return result;
+    }
+    MlfValue *a = have > 0 ? existing->slots[0] : args[0];
+    MlfValue *b = arity > 1 ? (have > 1 ? existing->slots[1] : args[1 - have]) : NULL;
+    MlfValue *c = arity > 2 ? (have > 2 ? existing->slots[2] : args[2 - have]) : NULL;
+    MlfValue *result = primitive_result(p, a, b, c);
+    size_t rem = incoming - need;
+    if (rem == 0) return force_fast(result);
+    if (rem == 1) return mlf_apply1(result, args[need]);
+    if (rem == 2) return mlf_apply2(result, args[need], args[need + 1]);
+    return mlf_apply3(result, args[need], args[need + 1], args[need + 2]);
+}
+
+static MlfValue *apply_constructor_many(MlfValue *function, MlfValue *const *args, size_t incoming) {
+    int64_t identity = function->as.constructor.identity;
+    uint64_t arity = (uint64_t)function->as.constructor.arity;
+    MlfEnv *existing = function->as.constructor.fields;
+    size_t have = existing->count;
+    if (have >= arity) fail("constructor overapplication");
+    uint64_t need = arity - have;
+    if (incoming < need) {
+        MlfValue *result = value(CONSTRUCTOR);
+        result->as.constructor.identity = identity;
+        result->as.constructor.arity = (int64_t)arity;
+        result->as.constructor.fields = append_many(existing, args, incoming);
+        return result;
+    }
+    MlfValue *built;
+    if (arity == 1) built = mlf_constructor1(identity, args[0]);
+    else if (arity == 2)
+        built = mlf_constructor2(identity, have ? existing->slots[0] : args[0], args[1 - have]);
+    else built = build_wide_constructor(identity, arity, existing, args, (size_t)need);
+    if (incoming > need) return apply_forced(built, args[need]);
+    return built;
+}
+
 MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
     MlfValue *current = force_fast(function);
     if (!immediate(current)) {
@@ -1842,12 +1928,22 @@ MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
 
 MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
     MlfValue *current = force_fast(function);
-    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
-        const MlfMultiDesc *desc = current->as.closure_multi.desc;
-        if (desc->arity == 2)
-            return force_fast(desc->enter.enter2(current->as.closure_multi.env, a0, a1));
-        current = current->as.closure_multi.code(current->as.closure_multi.env, a0);
-        return mlf_apply1(current, a1);
+    if (!immediate(current)) {
+        if (current->tag == CLOSURE_MULTI) {
+            const MlfMultiDesc *desc = current->as.closure_multi.desc;
+            if (desc->arity == 2)
+                return force_fast(desc->enter.enter2(current->as.closure_multi.env, a0, a1));
+            current = current->as.closure_multi.code(current->as.closure_multi.env, a0);
+            return mlf_apply1(current, a1);
+        }
+        if (current->tag == PRIMITIVE) {
+            MlfValue *args[2] = { a0, a1 };
+            return apply_primitive_many(current, args, 2);
+        }
+        if (current->tag == CONSTRUCTOR) {
+            MlfValue *args[2] = { a0, a1 };
+            return apply_constructor_many(current, args, 2);
+        }
     }
     current = apply_forced(current, a0);
     return mlf_apply1(current, a1);
@@ -1855,16 +1951,26 @@ MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
 
 MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
     MlfValue *current = force_fast(function);
-    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
-        const MlfMultiDesc *desc = current->as.closure_multi.desc;
-        if (desc->arity == 3)
-            return force_fast(desc->enter.enter3(current->as.closure_multi.env, a0, a1, a2));
-        if (desc->arity == 2) {
-            current = desc->enter.enter2(current->as.closure_multi.env, a0, a1);
-            return mlf_apply1(current, a2);
+    if (!immediate(current)) {
+        if (current->tag == CLOSURE_MULTI) {
+            const MlfMultiDesc *desc = current->as.closure_multi.desc;
+            if (desc->arity == 3)
+                return force_fast(desc->enter.enter3(current->as.closure_multi.env, a0, a1, a2));
+            if (desc->arity == 2) {
+                current = desc->enter.enter2(current->as.closure_multi.env, a0, a1);
+                return mlf_apply1(current, a2);
+            }
+            current = current->as.closure_multi.code(current->as.closure_multi.env, a0);
+            return mlf_apply2(current, a1, a2);
         }
-        current = current->as.closure_multi.code(current->as.closure_multi.env, a0);
-        return mlf_apply2(current, a1, a2);
+        if (current->tag == PRIMITIVE) {
+            MlfValue *args[3] = { a0, a1, a2 };
+            return apply_primitive_many(current, args, 3);
+        }
+        if (current->tag == CONSTRUCTOR) {
+            MlfValue *args[3] = { a0, a1, a2 };
+            return apply_constructor_many(current, args, 3);
+        }
     }
     current = apply_forced(current, a0);
     return mlf_apply2(current, a1, a2);
@@ -1872,17 +1978,27 @@ MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
 
 MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
     MlfValue *current = force_fast(function);
-    if (!immediate(current) && current->tag == CLOSURE_MULTI) {
-        const MlfMultiDesc *desc = current->as.closure_multi.desc;
-        if (desc->arity == 4)
-            return force_fast(desc->enter.enter4(current->as.closure_multi.env, a0, a1, a2, a3));
-        if (desc->arity == 3) {
-            current = desc->enter.enter3(current->as.closure_multi.env, a0, a1, a2);
-            return mlf_apply1(current, a3);
+    if (!immediate(current)) {
+        if (current->tag == CLOSURE_MULTI) {
+            const MlfMultiDesc *desc = current->as.closure_multi.desc;
+            if (desc->arity == 4)
+                return force_fast(desc->enter.enter4(current->as.closure_multi.env, a0, a1, a2, a3));
+            if (desc->arity == 3) {
+                current = desc->enter.enter3(current->as.closure_multi.env, a0, a1, a2);
+                return mlf_apply1(current, a3);
+            }
+            if (desc->arity == 2) {
+                current = desc->enter.enter2(current->as.closure_multi.env, a0, a1);
+                return mlf_apply2(current, a2, a3);
+            }
         }
-        if (desc->arity == 2) {
-            current = desc->enter.enter2(current->as.closure_multi.env, a0, a1);
-            return mlf_apply2(current, a2, a3);
+        if (current->tag == PRIMITIVE) {
+            MlfValue *args[4] = { a0, a1, a2, a3 };
+            return apply_primitive_many(current, args, 4);
+        }
+        if (current->tag == CONSTRUCTOR) {
+            MlfValue *args[4] = { a0, a1, a2, a3 };
+            return apply_constructor_many(current, args, 4);
         }
     }
     current = apply_forced(current, a0);
