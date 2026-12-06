@@ -351,6 +351,28 @@ Only the selected root package's tests execute; dependency test hooks are not
 run implicitly. As with running a local program, command tests execute the code
 in the package you selected.
 
+### Select a source syntax
+
+Source syntax is selected per file. An unmarked `.emlf` file uses
+`legacy-emlf-v1`. To opt a new `.emlf` file into the MLF Haskell-style
+syntax, start the file with this line, before its module header or code:
+
+```haskell
+-- mlf:syntax mlf-haskell-v1
+```
+
+This profile is separate from `shared-haskell-v1`, the profile required
+for `.hs` files shared with GHC. See the
+[shared implementation source guide](shared-source/README.md#contract)
+for that profile's constraints.
+
+The optional manifest field `"source-syntax"` checks the selected syntax;
+it does not select it. At package level it applies to library modules
+and is the default for executable and native test targets. A target can
+override it for its main file and private modules. If the expectation
+and the file's actual profile differ, the package manager rejects that
+source. The runtime `"profile"` field is independent of source syntax.
+
 ## Caching and locks
 
 `mlfpkg --manifest LIBRARY/mlf-package.json release DIRECTORY` exports a
