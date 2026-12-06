@@ -255,7 +255,12 @@ module Bootstrap.Standalone where {
   unavailableType scope name =
     if mlfScope scope then reject ("name is not in scope: " ++ name) else unchanged name;
   predicateName scope name =
-    if hasName name (localTypes scope) then localTypeName scope name
+    if eqString name "$MLF.Primitive.Eq"
+    then do {
+      renamed <- checked (Modules.bindingSpelling (scopeNames scope) (Modules.Entity "MLF.Primitive" "Eq" Modules.Class));
+      changed renamed
+    }
+    else if hasName name (localTypes scope) then localTypeName scope name
     else case facadeEntity scope Modules.Types name of {
       Nothing -> unavailableType scope name;
       Just entity -> if Modules.isRole Modules.Class entity || Modules.isRole Modules.ManagedConstraint entity
@@ -316,7 +321,9 @@ module Bootstrap.Standalone where {
     context' <- mapM (rewritePredicate scope) context;
     name' <- predicateName scope name;
     head' <- mapM (rewriteType scope) head;
-    methods' <- case if hasName name (localTypes scope) then Nothing else facadeEntity scope Modules.Types name of {
+    methods' <- case if eqString name "$MLF.Primitive.Eq"
+      then Just (Modules.Entity "MLF.Primitive" "Eq" Modules.Class)
+      else if hasName name (localTypes scope) then Nothing else facadeEntity scope Modules.Types name of {
       Just entity -> if Modules.isRole Modules.Class entity then do {
         defaults <- checked (Prelude.standardDefaults (Modules.spelling entity) methods);
         mapM (\((,) method body) -> do {

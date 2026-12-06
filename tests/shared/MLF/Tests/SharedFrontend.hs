@@ -3177,6 +3177,170 @@ module MLF.Tests.SharedFrontend where {
        isLeft (Artifact.validateInterface (iface ["Main", owner] [(,) "Main" [], (,) owner []] (entry "Main"))) &&
        isLeft (Artifact.validateInterface (iface ["Main", owner] [(,) "Main" [owner], (,) owner []] (entry owner))))
   };
+  mlfWaveF1aChecks :: IO ();
+  mlfWaveF1aChecks = do {
+    -- 1. Multi-name type signatures (mlf-haskell-v1 only)
+    mlfInt "x, y :: Int\nx = 10\ny = 32\nx + y" 42;
+    mlfInt "a, b :: Int\nb = 2\na = 40\na + b" 42;
+    mlfInt "id1, id2 :: forall a. a -> a\nid1 x = x\nid2 x = x\nid1 (id2 42)" 42;
+    mlfInt "f, g :: Int -> Int\nf 0 = 1\nf n = n\ng x = x + 1\nf 0 + f 40 + g 0" 42;
+    mlfScriptInt "(%%), (##) :: Int -> Int -> Int\nx %% y = x + y\nx ## y = x - y\n(50 ## 10) %% 2" 42;
+    mlfInt "let { x, y :: Int; x = 40; y = 2 } in x + y" 42;
+    mlfInt "let { x, y :: Int; (x, y) = (40, 2) } in x + y" 42;
+    mlfInt "f n = a + b where { a, b :: Int; a = n; b = 2 }\nf 40" 42;
+    mlfInt "case do { let { x, y :: Int; x = 40; y = 2 }; [x + y] } of { [n] -> n; _ -> 0 }" 42;
+    mlfInt "class PairOps a where { firstOp, secondOp :: a -> Int }\ninstance PairOps Int where { firstOp, secondOp :: Int -> Int; firstOp n = n + 1; secondOp n = n + 2 }\nfirstOp (20 :: Int) + secondOp (19 :: Int)" 42;
+    mlfTypeError "x, y :: Int\nx = 1\ny = True\nx";
+    check "multi-name signature negative cases"
+      (all (\s -> isLeft (mlfParse s))
+         ["x, x :: Int\nx = 1\n1",
+          "x, y :: Int\nx :: Int\nx = 1\ny = 2\nx",
+          "x, y :: Int\nx = 1\nx",
+          "let { x, y :: Int; (x, z) = (1, 2) } in x",
+          "let { x, x :: Int; (x, y) = (1, 2) } in x",
+          "let { f True = 1; x, y :: Int; f False = 0; (x, y) = (40, 1) } in f True + x + y",
+          "class C a where { f, f :: a -> Int }\n1",
+          "f True = 1\ng :: Int\nf False = 0\ng = 2\ng"]);
+    check "shared and legacy reject multi-name signatures"
+      (all reject
+         ["x, y :: Int\nx = 1\ny = 2\nmain = x + y",
+          "class C a where { f, g :: a -> Int }\nmain = 1",
+          "class C a where { f :: a -> Int }\ninstance C Int where { f :: Int -> Int; f n = n }\nmain = 1"] &&
+       isLeft (P.parseModule "Legacy.emlf" "x, y : Int\nx = 1\ny = 2\nmain = x + y"));
+
+    -- 2. deriving Eq / deriving (Eq) / deriving () (mlf-haskell-v1 only)
+    mlfInt "data Solo = Solo deriving Eq\nif Solo == Solo && (Solo /= Solo) == False then 42 else 0" 42;
+    unitStrict <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata Solo = Solo deriving Eq\nSolo == (panic \"boom\" :: Solo)");
+    case unitStrict of {
+      Left err -> check (C.prettyError err) False;
+      Right compiled -> do {
+        let { term = C.compiledTerm compiled };
+        state <- recursiveRight "derived Eq strict nullary data" (Runtime.prepare False term);
+        check "derived Eq forces both operands on nullary constructors"
+          (case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase term) of {
+             Left message -> eqString "boom" message;
+             _ -> False
+           })
+      }
+    };
+    mlfInt "data Color = Red | Green | Blue deriving Eq\nif Red == Red && Red /= Blue && (Green == Blue) == False then 42 else 0" 42;
+    mlfInt "data Pair a b = Pair a b deriving (Eq)\nif Pair 1 (\"hi\" :: String) == Pair 1 (\"hi\" :: String) && Pair 1 (\"a\" :: String) /= Pair 1 (\"b\" :: String) then 42 else 0" 42;
+    mlfInt "data Maybe2 a = None2 | Some2 a\n  deriving (Eq)\nif Some2 [1,2] == Some2 [1,2] && None2 /= Some2 [1] then 42 else 0" 42;
+    mlfInt "data Proxy a = Proxy deriving Eq\np1, p2 :: Proxy (Int -> Int)\np1 = Proxy\np2 = Proxy\nif p1 == p2 then 42 else 0" 42;
+    mlfInt "data HKProxy (f :: * -> *) = HKProxy deriving Eq\np1, p2 :: HKProxy []\np1 = HKProxy\np2 = HKProxy\nif p1 == p2 then 42 else 0" 42;
+    mlfInt "data Tree a = Leaf | Node a (Tree a) (Tree a) deriving Eq\nt1 = Node 1 (Node 2 Leaf Leaf) Leaf\nt2 = Node 1 (Node 2 Leaf Leaf) Leaf\nt3 = Node 1 Leaf (Node 2 Leaf Leaf)\nif t1 == t2 && t1 /= t3 then 42 else 0" 42;
+    mlfInt "data Even = EZ | ES Odd deriving Eq\ndata Odd = OS Even deriving Eq\nif ES (OS EZ) == ES (OS EZ) && ES (OS EZ) /= EZ then 42 else 0" 42;
+    mlfInt "data Pair a b = Pair a b deriving (MLF.Primitive.Eq)\nif Pair 1 (panic \"rhs\" :: Int) == Pair 2 (panic \"rhs2\" :: Int) then 0 else 42" 42;
+    mlfInt "data Tag = Tag deriving ()\n42" 42;
+    noEqTag <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata Tag = Tag deriving ()\nTag == Tag");
+    check "empty deriving () does not synthesize Eq"
+      (case noEqTag of {
+         Left err ->
+           let {
+             message = C.prettyError err;
+             missingInstance = "Resolution: no instance or given constraint for "
+           } in
+           recursiveStartsWith missingInstance message ||
+             recursiveStartsWith ("Verification: " ++ missingInstance) message;
+         Right _ -> False
+       });
+    noPreludeEq <- C.compileModulesWithPrelude NoImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive (Int, Bool)\nimport qualified MLF.Primitive as P\ndata Flag = On | Off deriving Eq\nif (P.==) On On then 42 else 0");
+    case noPreludeEq of {
+      Left err -> check ("NoImplicitPrelude deriving Eq: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "NoImplicitPrelude deriving Eq" (C.compiledTerm compiled) 42
+    };
+    hidingEq <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive hiding ((==))\ndata Flag = On | Off deriving Eq\nif On /= Off then 42 else 0");
+    case hidingEq of {
+      Left err -> check ("hiding (==) deriving Eq: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "hiding (==) deriving Eq" (C.compiledTerm compiled) 42
+    };
+    standaloneDerived <- C.compileWithPrelude ImplicitPrelude "StandaloneDerived.emlf"
+      (mlfHeader ++ "data Bit = B0 | B1 deriving Eq\nif B1 == B1 && B0 /= B1 then 42 else 0");
+    case standaloneDerived of {
+      Left err -> check ("standalone deriving Eq: " ++ C.prettyError err) False;
+      Right compiled -> groundLocalInt "standalone deriving Eq" (C.compiledTerm compiled) 42
+    };
+    -- Cross-crate sealed .mlfci round-trip for deriving Eq (zero MLFCI-5 change)
+    let {
+      parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+      producerMod = "module Palette where { data Color = Red | Green deriving Eq }";
+      clientMod = "module Main where { import Palette (Color(..)); main = if Red == Red && Red /= Green then 42 else 0 }"
+    };
+    paletteMod <- recursiveRight "parse deriving Eq producer" (parseMod "Palette" producerMod);
+    builtin <- recursiveRight "builtin dependency for deriving Eq" Artifact.builtinPrelude;
+    let { base = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    paletteBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "palette" "" [paletteMod] base;
+    paletteRoot <- recursiveRight "build deriving Eq interface" (mapLeft C.prettyError paletteBuilt);
+    let { paletteObj = Session.rootObject paletteRoot; paletteIface = Artifact.objectInterface paletteObj };
+    paletteEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields paletteIface)];
+    paletteBytes <- recursiveRight "seal deriving Eq interface" paletteEncoded;
+    paletteRead <- Artifact.decodeInterfaceBytes paletteBytes;
+    paletteAdmitted <- recursiveRight "admit deriving Eq interface" paletteRead;
+    check "sealed deriving Eq interface round-trip" (Artifact.sameInterface paletteIface paletteAdmitted);
+    clientParsed <- recursiveRight "parse deriving Eq client" (parseMod "Main" clientMod);
+    clientBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "client" "Main" [clientParsed]
+      ((,) "/palette.mlfci" paletteAdmitted : base);
+    clientRoot <- recursiveRight "compile deriving Eq client against sealed interface" (mapLeft C.prettyError clientBuilt);
+    linkedDerived <- recursiveRight "link deriving Eq across crates"
+      (Artifact.linkObjects [Session.rootObject clientRoot, paletteObj, builtin] "client");
+    groundLocalInt "cross-crate deriving Eq evaluation" linkedDerived 42;
+    check "deriving negative parse cases"
+      (all (\s -> isLeft (mlfParse s))
+         ["data T = T deriving Ord\n1",
+          "data T = T deriving Show\n1",
+          "data T = T deriving (Eq, Ord)\n1",
+          "data T = T deriving Unknown\n1",
+          "data T = T deriving (Eq, Eq)\n1",
+          "data Fn = Fn (Int -> Int) deriving Eq\n1",
+          "data Poly = Poly (forall a. a -> a) deriving Eq\n1",
+          "data Wrap (f :: * -> *) a = Wrap (f a) deriving Eq\n1"]);
+    missingFieldEq <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata NoEq = NoEq\ndata Box = Box NoEq deriving Eq\nBox NoEq == Box NoEq");
+    check "deriving Eq with non-Eq field fails Resolution"
+      (case missingFieldEq of {
+         Left (CompileError Resolution _) -> True;
+         _ -> False
+       });
+    duplicateDerivedEq <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata T = T deriving Eq\ninstance Eq T where { (==) _ _ = True }\nT == T");
+    check "duplicate manual and derived Eq instance is rejected"
+      (isLeft duplicateDerivedEq);
+    check "shared rejects deriving and legacy does not synthesize derived instances"
+      (reject "data T = T deriving Eq\nmain = 1" &&
+       case P.parseModule "Legacy.emlf" "data T = T deriving Eq\nmain = 1" of {
+         Right (SourceModule _ _ _ _ _ _ [] _ _ LegacyEmlfV1) -> True;
+         _ -> False
+       });
+
+    -- 3. Mixed Rank-2 annotated + pattern lambdas & static exhaustiveness
+    mlfInt "(\\(f :: forall a. a -> a) (x, y) -> if f True then f x + y else 0) (\\z -> z) (40, 2)" 42;
+    mlfInt "(\\(x, y) (f :: forall a. a -> a) -> if f True then f x + y else 0) (40, 2) (\\z -> z)" 42;
+    mlfInt "(\\(a, (b, c)) (f :: forall x. x -> x) (d, _) -> if f True then f a + b + c + d else 0) (10, (12, 8)) (\\z -> z) (12, panic \"unused\" :: Int)" 42;
+    mlfInt "data Box a = Box a\n(\\(Box x) (f :: forall a. a -> a) -> if f True then f x else 0) (Box 42) (\\z -> z)" 42;
+    mlfInt "(\\p@(a, b) (f :: forall x. x -> x) ~(c, d) -> if f True then f a + b + (case p of { (u, _) -> u }) else c + d) (20, 2) (\\z -> z) (panic \"lazy\" :: (Int, Int))" 42;
+    mlfInt "(\\_ (f :: forall a. a -> a) -> if f True then f 42 else 0) (panic \"ignored\" :: Int) (\\z -> z)" 42;
+    mlfInt "applyPair (f :: forall a. a -> a) (x, y) = if f True then f x + y else 0\napplyPair (\\z -> z) (40, 2)" 42;
+    refutableCtorLambda <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata Maybe a = Nothing | Just a\n(\\(Just x) -> x) (Just 1)");
+    check "refutable single-clause constructor lambda stays statically non-exhaustive"
+      (case refutableCtorLambda of {
+         Left (CompileError Inference message) -> recursiveStartsWith "non-exhaustive case; missing: Nothing" message;
+         _ -> False
+       });
+    refutableLitLambda <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\n(\\1 -> 42) 1");
+    check "refutable literal lambda stays statically non-exhaustive"
+      (case refutableLitLambda of {
+         Left (CompileError Inference message) -> eqString "non-exhaustive patterns" message;
+         _ -> False
+       });
+    check "duplicate binder across annotated and pattern lambda parameter is rejected"
+      (isLeft (mlfParse "\\(f :: Int) (f, y) -> f"))
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -3187,6 +3351,7 @@ module MLF.Tests.SharedFrontend where {
       mlfRangeChecks;
       mlfOperatorChecks;
       mlfOperatorInterfaceChecks;
+      mlfWaveF1aChecks;
       mlfIdentityChecks;
       mlfScopeChecks;
       mlfAuditChecks;
