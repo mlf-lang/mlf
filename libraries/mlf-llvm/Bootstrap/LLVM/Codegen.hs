@@ -156,21 +156,74 @@ module Bootstrap.LLVM.Codegen where {
                 Just f ->
                   do {
                     code <- wrapper name f;
-                    env <- environment scope (A.captures f);
                     current <- get;
+                    let { captures = A.captures f };
                     value <-
-                      if multiWorkerAvailable current name f
-                      then do {
-                        desc <- workerMultiDesc name f;
-                        call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
-                      }
-                      else call "@mlf_closure" (args2 (pointer code) (pointer env));
+                      if L.null captures then
+                        if multiWorkerAvailable current name f
+                        then do {
+                          desc <- workerMultiDesc name f;
+                          staticClosureMultiConstant code desc
+                        }
+                        else staticClosureConstant code
+                      else do {
+                        env <- closureEnvironment scope captures;
+                        if multiWorkerAvailable current name f
+                        then do {
+                          desc <- workerMultiDesc name f;
+                          call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
+                        }
+                        else call "@mlf_closure" (args2 (pointer code) (pointer env))
+                      };
                     cgPure (CGBinding value True)
                   }
               }
           }
         }
     };
+  staticClosureConstant :: String -> Build String;
+  staticClosureConstant code = do {
+    state <- get;
+    let { key = ["static-closure", code] };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        symbol <- fresh "@mlf.closure.const.";
+        let {
+          row =
+            symbol ++ " = private unnamed_addr constant { i32, i32, ptr, ptr } { i32 5, i32 0, ptr " ++
+            code ++ ", ptr null }, align 8"
+        };
+        modify (\current -> withConstants ((:) row (constants current))
+          (withCallbacks (M.insert (L.compareList compareString) key symbol (callbacks current)) current));
+        cgPure symbol
+      }
+    }
+  };
+  staticClosureMultiConstant :: String -> String -> Build String;
+  staticClosureMultiConstant code desc = do {
+    state <- get;
+    let { key = ["static-closure-multi", code, desc] };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        symbol <- fresh "@mlf.closure.const.";
+        let {
+          row =
+            symbol ++ " = private unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr " ++
+            code ++ ", ptr null, ptr " ++ desc ++ " }, align 8"
+        };
+        modify (\current -> withConstants ((:) row (constants current))
+          (withCallbacks (M.insert (L.compareList compareString) key symbol (callbacks current)) current));
+        cgPure symbol
+      }
+    }
+  };
+  closureEnvironment :: Map XName CGBinding -> [] XName -> Build String;
+  closureEnvironment scope names = case names of {
+    [only] -> do { binding <- lookupName scope only; bindingOperand binding };
+    _ -> environment scope names
+  };
   environment :: Map XName CGBinding -> [] XName -> Build String;
   environment scope names =
     if L.null names then cgPure "null" else do {
@@ -248,6 +301,11 @@ module Bootstrap.LLVM.Codegen where {
   };
   readEnvironment :: [] XName -> Build (Map XName CGBinding);
   readEnvironment = readCallbackEnvironment False;
+  readClosureEnvironment :: Bool -> [] XName -> Build (Map XName CGBinding);
+  readClosureEnvironment immutable names = case names of {
+    [only] -> cgPure (M.insert O.compareName only (CGBinding "%env" False) M.empty);
+    _ -> readCallbackEnvironment immutable names
+  };
   readCallbackEnvironment immutable names =
     do {
       let { width = L.length names };
@@ -404,7 +462,7 @@ module Bootstrap.LLVM.Codegen where {
   closureChainsEnabled :: Output -> Bool;
   closureChainsEnabled state = S.member compareString closureChainPolicy (workers state);
   useClosureChain :: Int -> Int -> Bool;
-  useClosureChain width stages = stages >= 2 && (width >= 4 || stages >= 4);
+  useClosureChain width stages = stages >= 2 && (width >= 4 || (width /= 1 && stages >= 4));
   -- Each accepted lambda adds just its supplied argument to the child's
   -- complete ordered captures. Stop at the first change of layout.
   extensionTail :: Output -> [] XName -> XName -> XErased -> (,,) ([] XName) XName XErased;
@@ -512,7 +570,7 @@ module Bootstrap.LLVM.Codegen where {
           formals = (:) "ptr %env" (L.map pointer paramRegs)
         };
         definition enter formals (do {
-          saved <- readEnvironment (A.captures f);
+          saved <- readClosureEnvironment False (A.captures f);
           let {
             scope = L.foldl
               (\acc entry -> case entry of {
@@ -547,6 +605,17 @@ module Bootstrap.LLVM.Codegen where {
       (L.zip (L.range 0 (L.length regs - 1)) regs);
     cgPure env
   };
+  packClosureRegisters :: [] String -> Build String;
+  packClosureRegisters regs = case regs of {
+    [only] -> cgPure only;
+    _ -> packRegisters regs
+  };
+  loadClosureRegisters :: Int -> Build ([] String);
+  loadClosureRegisters count = case count of {
+    0 -> cgPure [];
+    1 -> cgPure ["%env"];
+    _ -> L.mapM (loadEnvironment "%env") (L.range 0 (count - 1))
+  };
   multiLambdaEntry :: String -> Int -> Int -> Build String;
   multiLambdaEntry bodySym capCount remArity = do {
     enter <- fresh "@mlf.multi.";
@@ -555,7 +624,7 @@ module Bootstrap.LLVM.Codegen where {
       formals = (:) "ptr %env" (L.map pointer argRegs)
     };
     definition enter formals (do {
-      capRegs <- L.mapM (loadEnvironment "%env") (L.range 0 (capCount - 1));
+      capRegs <- loadClosureRegisters capCount;
       let { operands = L.map pointer (L.append capRegs argRegs) };
       if capCount == 1
       then mustTailPointer bodySym operands
@@ -569,7 +638,7 @@ module Bootstrap.LLVM.Codegen where {
     if remArity == 1 then do {
       sym <- fresh "@mlf.code.";
       definition sym (args2 "ptr %env" "ptr %arg") (do {
-        capRegs <- L.mapM (loadEnvironment "%env") (L.range 0 (capCount - 1));
+        capRegs <- loadClosureRegisters capCount;
         let {
           argOperands = L.map pointer (L.snoc capRegs "%arg");
           operands = if passNullEnv then (:) "ptr null" argOperands else argOperands
@@ -581,8 +650,8 @@ module Bootstrap.LLVM.Codegen where {
       nextCode <- multiLambdaStep passNullEnv bodySym (capCount + 1) (remArity - 1);
       sym <- fresh "@mlf.code.";
       definition sym (args2 "ptr %env" "ptr %arg") (do {
-        capRegs <- L.mapM (loadEnvironment "%env") (L.range 0 (capCount - 1));
-        env <- packRegisters (L.snoc capRegs "%arg");
+        capRegs <- loadClosureRegisters capCount;
+        env <- packClosureRegisters (L.snoc capRegs "%arg");
         call "@mlf_closure" (args2 (pointer nextCode) (pointer env))
       });
       cgPure sym
@@ -692,10 +761,11 @@ module Bootstrap.LLVM.Codegen where {
       name <- fresh "@mlf.code.";
       definition name (args2 "ptr %env" "ptr %arg")
         (do {
-           -- A single-entry callback can receive its one capture directly.
-           -- The runtime releases the thunk payload before entering its code.
+           -- A single-entry thunk or single-capture closure receives its one
+           -- capture directly in %env without an MlfEnv allocation.
            scope <- case (,,) private captures argument of {
              (,,) True [only] Nothing -> cgPure (M.insert O.compareName only (CGBinding "%env" False) M.empty);
+             (,,) False [only] (Just _) -> cgPure (M.insert O.compareName only (CGBinding "%env" False) M.empty);
              _ -> do {
                incoming <- readCallbackEnvironment (L.not private) captures;
                if private then clearPrivateSlots (L.length captures) else cgPure ();
@@ -1447,7 +1517,7 @@ module Bootstrap.LLVM.Codegen where {
           }
         else definition symbol (args2 "ptr %env" "ptr %arg")
           (do {
-             saved <- readEnvironment captured;
+             saved <- readClosureEnvironment False captured;
              let {
                scope = M.insert O.compareName arg (CGBinding "%arg" False) saved
              };
@@ -1456,7 +1526,7 @@ module Bootstrap.LLVM.Codegen where {
              else do {
                     next <- fresh "@mlf.curry.";
                     buildWrapper name f next (L.snoc captured arg) rest;
-                    env <- environment scope (L.snoc captured arg);
+                    env <- closureEnvironment scope (L.snoc captured arg);
                     call "@mlf_closure" (args2 (pointer next) (pointer env))
                   }
            })
@@ -2059,12 +2129,20 @@ module Bootstrap.LLVM.Codegen where {
           };
           if useMulti then do {
             pair <- multiLambdaPair captures params n body inner;
-            env <- environment scope captures;
-            call "@mlf_closure_multi" (args3 (pointer (L.fst pair)) (pointer env) (pointer (L.snd pair)))
+            if L.null captures
+            then staticClosureMultiConstant (L.fst pair) (L.snd pair)
+            else do {
+              env <- closureEnvironment scope captures;
+              call "@mlf_closure_multi" (args3 (pointer (L.fst pair)) (pointer env) (pointer (L.snd pair)))
+            }
           } else do {
             code <- callback captures (Just n) body;
-            env <- environment scope captures;
-            call "@mlf_closure" (args2 (pointer code) (pointer env))
+            if L.null captures
+            then staticClosureConstant code
+            else do {
+              env <- closureEnvironment scope captures;
+              call "@mlf_closure" (args2 (pointer code) (pointer env))
+            }
           }
         };
       XELet n rhs body ->
