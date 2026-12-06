@@ -180,6 +180,33 @@ def terminate_process_group(pgid: int, *, grace_seconds: float = 0.5) -> int:
     return len(initial)
 
 
+def read_meminfo_bytes() -> tuple[int, int]:
+    """Return (MemTotal_bytes, MemAvailable_bytes) from /proc/meminfo, or (0, 0)."""
+    total = 0
+    avail = 0
+    if sys.platform != 'linux' or not Path('/proc/meminfo').is_file():
+        return 0, 0
+    try:
+        for line in Path('/proc/meminfo').read_text(encoding='ascii', errors='replace').splitlines():
+            if line.startswith('MemTotal:'):
+                total = int(line.split()[1]) * 1024
+            elif line.startswith('MemAvailable:'):
+                avail = int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return total, avail
+
+
+def log_sys_headroom(tag: str, path: Path) -> None:
+    total, avail = read_meminfo_bytes()
+    disk_free = shutil.disk_usage(path).free
+    print(
+        f'  [sys:{tag}] MemAvailable={avail / (1024**2):.0f}/{total / (1024**2):.0f} MiB, '
+        f'disk_free={disk_free / (1024**3):.2f} GiB',
+        flush=True,
+    )
+
+
 def run_measured(
     name: str,
     argv: list[str],
@@ -191,9 +218,17 @@ def run_measured(
     wall_seconds: int,
     pin_cpu: int | None = None,
     disk_free_floor_bytes: int = 2 * 1024**3,
+    process_tree_rss_limit_bytes: int | None = None,
+    mem_available_floor_bytes: int = 2 * 1024**3,
 ) -> dict[str, Any]:
     """Run one command in its own session/process-group, measuring wall, CPU, and RSS."""
     argv_str = [str(x) for x in argv]
+    mem_total, mem_avail_start = read_meminfo_bytes()
+    if process_tree_rss_limit_bytes is None:
+        if mem_total > 0:
+            process_tree_rss_limit_bytes = min(int(11.5 * 1024**3), int(mem_total * 0.72))
+        else:
+            process_tree_rss_limit_bytes = int(11.5 * 1024**3)
     disk_free = shutil.disk_usage(cwd).free
     if disk_free < disk_free_floor_bytes:
         return {
@@ -215,10 +250,17 @@ def run_measured(
         os.setsid()
         if pin_cpu is not None and hasattr(os, 'sched_setaffinity'):
             os.sched_setaffinity(0, {pin_cpu})
+        if sys.platform == 'linux':
+            try:
+                with open('/proc/self/oom_score_adj', 'w', encoding='ascii') as f:
+                    f.write('500\n')
+            except OSError:
+                pass
 
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
     stderr_path.parent.mkdir(parents=True, exist_ok=True)
     sampled_peak_rss = 0
+    min_mem_avail = mem_avail_start
     reason: str | None = None
     start_ns = time.perf_counter_ns()
     usage = None
@@ -247,15 +289,31 @@ def run_measured(
                 rss = proc_group_rss_bytes(pgid)
                 if rss > sampled_peak_rss:
                     sampled_peak_rss = rss
+                _mt, cur_avail = read_meminfo_bytes()
+                if cur_avail > 0 and (min_mem_avail == 0 or cur_avail < min_mem_avail):
+                    min_mem_avail = cur_avail
+                if process_tree_rss_limit_bytes > 0 and rss > process_tree_rss_limit_bytes:
+                    reason = (
+                        f'process-tree RSS limit exceeded '
+                        f'({rss / (1024**2):.1f} MiB > {process_tree_rss_limit_bytes / (1024**2):.1f} MiB)'
+                    )
+                    break
+                if mem_available_floor_bytes > 0 and cur_avail > 0 and cur_avail < mem_available_floor_bytes:
+                    reason = (
+                        f'runner MemAvailable floor breached '
+                        f'({cur_avail / (1024**2):.1f} MiB < {mem_available_floor_bytes / (1024**2):.1f} MiB, '
+                        f'tree_rss={rss / (1024**2):.1f} MiB)'
+                    )
+                    break
                 if wall_seconds > 0 and elapsed >= wall_seconds:
                     reason = f'wall-time limit exceeded ({elapsed:.1f}s >= {wall_seconds}s)'
                     break
                 if shutil.disk_usage(cwd).free < disk_free_floor_bytes:
                     reason = 'disk free floor breached during execution'
                     break
-                time.sleep(0.1)
+                time.sleep(0.05)
             if reason is not None:
-                cleaned_descendants = terminate_process_group(pgid)
+                cleaned_descendants = terminate_process_group(pgid, grace_seconds=0.2)
                 try:
                     _, status, rusage = os.wait4(proc.pid, 0)
                     returncode = os.waitstatus_to_exitcode(status)
@@ -265,14 +323,14 @@ def run_measured(
                     proc.returncode = -signal.SIGKILL
                     returncode = -signal.SIGKILL
         except BaseException:
-            terminate_process_group(pgid)
+            terminate_process_group(pgid, grace_seconds=0.2)
             try:
                 os.wait4(proc.pid, 0)
             except ChildProcessError:
                 pass
             raise
         finally:
-            cleaned_descendants += terminate_process_group(pgid)
+            cleaned_descendants += terminate_process_group(pgid, grace_seconds=0.2)
 
     wall_s = (time.perf_counter_ns() - start_ns) / 1e9
     user_s = usage.ru_utime if usage is not None else 0.0
@@ -290,6 +348,7 @@ def run_measured(
         'cpu_seconds': round(user_s + sys_s, 6),
         'max_rss_bytes': max_rss_bytes,
         'sampled_process_tree_peak_rss_bytes': max(sampled_peak_rss, max_rss_bytes),
+        'min_mem_available_bytes': min_mem_avail,
         'cleaned_descendants': cleaned_descendants,
         'watchdog_reason': reason,
         'stdout': str(stdout_path),
@@ -560,7 +619,7 @@ def prepare_aihc_host_package(
     build_root = prep_dir / 'build-root'
     argv = [
         str(aihc),
-        '+RTS', '-N4', '-RTS',
+        '+RTS', '-N4', '-M10G', '-RTS',
         'install',
         str(pkg_dir),
         '--immutable',
@@ -774,7 +833,7 @@ def run_phase1_cell(
         temp_dirs_to_clean.append(build_root)
         argv = [
             str(aihc),
-            '+RTS', f'-N{jobs}', '-RTS',
+            '+RTS', f'-N{jobs}', '-M10G', '-RTS',
             'build',
             str(wrapper),
             *[arg for r in source_roots for arg in ('-i', r)],
@@ -1278,6 +1337,33 @@ def render_summary_md(report: dict[str, Any]) -> str:
     return '\n'.join(lines) + '\n'
 
 
+def _update_binary_determinism(report: dict[str, Any]) -> None:
+    phase1_by_id = {c['id']: c for c in report.get('phase1', [])}
+    opt_levels = [
+        ('ghc-O2', 'ghc-O2-j1', 'ghc-O2-j4'),
+        ('ghc-O0', 'ghc-O0-j1', 'ghc-O0-j4'),
+        ('aihc-O0', 'aihc-O0-j1', 'aihc-O0-j4'),
+        ('aihc-O1', 'aihc-O1-j1', 'aihc-O1-j4'),
+        ('aihc-O2', 'aihc-O2-j1', 'aihc-O2-j4'),
+    ]
+    det = {}
+    for pair_id, j1_id, j4_id in opt_levels:
+        j1_art = (phase1_by_id.get(j1_id) or {}).get('artifact') or {}
+        j4_art = (phase1_by_id.get(j4_id) or {}).get('artifact') or {}
+        j1_sha = j1_art.get('sha256')
+        j4_sha = j4_art.get('sha256')
+        det[pair_id] = {
+            'j1_id': j1_id,
+            'j4_id': j4_id,
+            'j1_sha256': j1_sha,
+            'j4_sha256': j4_sha,
+            'j1_bytes': j1_art.get('bytes'),
+            'j4_bytes': j4_art.get('bytes'),
+            'byte_identical': (j1_sha is not None and j1_sha == j4_sha),
+        }
+    report['binary_determinism'] = det
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
@@ -1285,6 +1371,7 @@ def main() -> int:
     parser.add_argument('--ghc', type=str, default='ghc')
     parser.add_argument('--aihc', type=str, required=True)
     parser.add_argument('--clang', type=str, default='clang')
+    parser.add_argument('--stage', choices=('all', 'setup', 'phase1-core', 'phase1-aihc-o2', 'phase2'), default='all')
     parser.add_argument('--phase1-timeout', type=int, default=1800)
     parser.add_argument('--phase2-timeout', type=int, default=1800)
     parser.add_argument('--setup-timeout', type=int, default=1200)
@@ -1303,94 +1390,123 @@ def main() -> int:
     config = load_json(args.config)
     prepare_workload, fused_plan, crate_cli, prepare_shapes = load_repo_modules()
 
-    job_start = time.monotonic()
-    host_info = collect_host_info(out_dir, ghc, aihc, clang)
-    frozen_root, workload, crate_rows, tree_sha = materialize_frozen_source(
-        ROOT, config, out_dir / 'frozen-source', prepare_workload, fused_plan
-    )
-
-    manifest = load_json(frozen_root / 'shared-sources.json')
-    source_roots = [str((frozen_root / r).resolve(strict=True)) for r in manifest['source_roots'] if r != 'host/ghc']
-    wrapper = (frozen_root / 'host/ghc/app/emlf/Main.hs').resolve(strict=True)
-
-    report: dict[str, Any] = {
-        'schema': REPORT_SCHEMA,
-        'started_at_utc': utc_now(),
-        'completed_at_utc': None,
-        'complete': False,
-        'host': host_info,
-        'frozen_source': {
-            'commit': config['frozen_source']['commit'],
-            'entry': workload['entry'],
-            'module_count': workload['module_count'],
-            'source_bytes': workload['source_bytes'],
-            'crate_count': len(crate_rows),
-            'workload_tree_sha256': tree_sha,
-            'source_roots': manifest['source_roots'],
-        },
-        'setup': {},
-        'phase1': [],
-        'binary_determinism': {},
-        'phase2': [],
-    }
-    save_json_atomic(report_path, report)
-
-    # ---- SETUP (untimed) ----
+    stage_start = time.monotonic()
+    frozen_dir = out_dir / 'frozen-source'
     setup_dir = out_dir / 'setup'
-    setup_dir.mkdir(parents=True, exist_ok=False)
-
-    print('=== [Setup] Compiling frozen native C runtime.o ===', flush=True)
-    cflags = prepare_shapes.runtime_cflags()
-    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'bdw-gc', 'gmp'], text=True))
-    runtime_obj = setup_dir / 'runtime.o'
-    subprocess.run(
-        prepare_shapes.runtime_command(clang, frozen_root, cflags, runtime_obj),
-        cwd=str(setup_dir),
-        env=clean_env(),
-        check=True,
-    )
-    report['setup']['runtime_obj'] = {'path': str(runtime_obj), 'sha256': sha256_file(runtime_obj), 'libs': libs}
-
-    print('=== [Setup] Preparing GHC mlf-shape-primitives (-O0, -O2) ===', flush=True)
-    ghc_pkg_dbs: dict[str, Path] = {}
-    report['setup']['ghc'] = {}
-    for opt in ('0', '2'):
-        info = prepare_ghc_host_package(
-            frozen_root=frozen_root,
-            ghc=ghc,
-            clang=clang,
-            opt=opt,
-            setup_dir=setup_dir / f'ghc-deps-O{opt}',
-        )
-        ghc_pkg_dbs[opt] = Path(info['package_db'])
-        report['setup']['ghc'][f'O{opt}'] = info
-    save_json_atomic(report_path, report)
-
-    print('=== [Setup] Preparing AIHC mlf-shape-primitives & Hackage deps (-O0, -O1, -O2) ===', flush=True)
     aihc_workspace = setup_dir / 'aihc-workspace'
     aihc_store = setup_dir / 'aihc-store'
-    aihc_workspace.mkdir()
-    aihc_store.mkdir()
-    aihc_pkg_dir = stage_aihc_host_package(frozen_root, aihc_workspace)
-    aihc_dep_ok: dict[str, bool] = {}
-    report['setup']['aihc'] = {}
-    for opt in ('0', '1', '2'):
-        print(f'  -> Installing AIHC dependencies at -O{opt} ...', flush=True)
-        info = prepare_aihc_host_package(
-            aihc=aihc,
-            pkg_dir=aihc_pkg_dir,
-            store_dir=aihc_store,
-            opt=opt,
-            prep_dir=setup_dir / f'aihc-prep-O{opt}',
-            wall_limit=args.setup_timeout,
+
+    run_setup = args.stage in ('all', 'setup')
+    run_p1_core = args.stage in ('all', 'phase1-core')
+    run_p1_o2 = args.stage in ('all', 'phase1-aihc-o2')
+    run_p2 = args.stage in ('all', 'phase2')
+
+    if run_setup:
+        host_info = collect_host_info(out_dir, ghc, aihc, clang)
+        frozen_root, workload, crate_rows, tree_sha = materialize_frozen_source(
+            ROOT, config, frozen_dir, prepare_workload, fused_plan
         )
-        aihc_dep_ok[opt] = info['ok']
-        report['setup']['aihc'][f'O{opt}'] = info
-        print(f"  -> AIHC setup -O{opt}: ok={info['ok']}, wall={info['wall_seconds']:.1f}s, exit={info['exit_code']}", flush=True)
+        manifest = load_json(frozen_root / 'shared-sources.json')
+        report: dict[str, Any] = {
+            'schema': REPORT_SCHEMA,
+            'started_at_utc': utc_now(),
+            'started_monotonic': stage_start,
+            'completed_at_utc': None,
+            'complete': False,
+            'host': host_info,
+            'frozen_source': {
+                'commit': config['frozen_source']['commit'],
+                'entry': workload['entry'],
+                'module_count': workload['module_count'],
+                'source_bytes': workload['source_bytes'],
+                'crate_count': len(crate_rows),
+                'workload_tree_sha256': tree_sha,
+                'source_roots': manifest['source_roots'],
+            },
+            'setup': {},
+            'phase1': [],
+            'binary_determinism': {},
+            'phase2': [],
+        }
         save_json_atomic(report_path, report)
 
-    # ---- PHASE 1: 5x2 Matrix ----
-    matrix = [
+        setup_dir.mkdir(parents=True, exist_ok=False)
+        log_sys_headroom('setup-start', out_dir)
+
+        print('=== [Setup] Compiling frozen native C runtime.o ===', flush=True)
+        cflags = prepare_shapes.runtime_cflags()
+        libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'bdw-gc', 'gmp'], text=True))
+        runtime_obj = setup_dir / 'runtime.o'
+        subprocess.run(
+            prepare_shapes.runtime_command(clang, frozen_root, cflags, runtime_obj),
+            cwd=str(setup_dir),
+            env=clean_env(),
+            check=True,
+        )
+        report['setup']['runtime_obj'] = {'path': str(runtime_obj), 'sha256': sha256_file(runtime_obj), 'libs': libs}
+
+        print('=== [Setup] Preparing GHC mlf-shape-primitives (-O0, -O2) ===', flush=True)
+        report['setup']['ghc'] = {}
+        for opt in ('0', '2'):
+            info = prepare_ghc_host_package(
+                frozen_root=frozen_root,
+                ghc=ghc,
+                clang=clang,
+                opt=opt,
+                setup_dir=setup_dir / f'ghc-deps-O{opt}',
+            )
+            report['setup']['ghc'][f'O{opt}'] = info
+        save_json_atomic(report_path, report)
+
+        print('=== [Setup] Preparing AIHC mlf-shape-primitives & Hackage deps (-O0, -O1, -O2) ===', flush=True)
+        aihc_workspace.mkdir()
+        aihc_store.mkdir()
+        aihc_pkg_dir = stage_aihc_host_package(frozen_root, aihc_workspace)
+        report['setup']['aihc'] = {}
+        for opt in ('0', '1', '2'):
+            log_sys_headroom(f'setup-aihc-O{opt}', out_dir)
+            print(f'  -> Installing AIHC dependencies at -O{opt} ...', flush=True)
+            info = prepare_aihc_host_package(
+                aihc=aihc,
+                pkg_dir=aihc_pkg_dir,
+                store_dir=aihc_store,
+                opt=opt,
+                prep_dir=setup_dir / f'aihc-prep-O{opt}',
+                wall_limit=args.setup_timeout,
+            )
+            report['setup']['aihc'][f'O{opt}'] = info
+            print(
+                f"  -> AIHC setup -O{opt}: ok={info['ok']}, wall={info['wall_seconds']:.1f}s, "
+                f"maxrss={info['max_rss_bytes'] / (1024**2):.1f} MiB, "
+                f"tree_rss={info['sampled_process_tree_peak_rss_bytes'] / (1024**2):.1f} MiB, "
+                f"exit={info['exit_code']}, watchdog={info['watchdog_reason']}",
+                flush=True,
+            )
+            save_json_atomic(report_path, report)
+        summary_path.write_text(render_summary_md(report), encoding='utf-8')
+    else:
+        report = load_json(report_path)
+        frozen_root = frozen_dir.resolve(strict=True)
+        workload = prepare_workload.freeze(frozen_root, config['frozen_source']['commit'])
+        crate_rows, _manifests = fused_plan.partition(frozen_root, workload)
+        manifest = load_json(frozen_root / 'shared-sources.json')
+
+    source_roots = [str((frozen_root / r).resolve(strict=True)) for r in manifest['source_roots'] if r != 'host/ghc']
+    wrapper = (frozen_root / 'host/ghc/app/emlf/Main.hs').resolve(strict=True)
+    ghc_pkg_dbs = {
+        opt: Path(report['setup']['ghc'][f'O{opt}']['package_db'])
+        for opt in ('0', '2')
+        if report['setup'].get('ghc', {}).get(f'O{opt}', {}).get('ok')
+    }
+    aihc_dep_ok = {
+        opt: bool(report['setup'].get('aihc', {}).get(f'O{opt}', {}).get('ok'))
+        for opt in ('0', '1', '2')
+    }
+    runtime_obj = Path(report['setup']['runtime_obj']['path'])
+    libs = list(report['setup']['runtime_obj']['libs'])
+
+    # ---- PHASE 1 ----
+    core_matrix = [
         {'id': 'ghc-O0-j1', 'compiler': 'ghc', 'opt': '0', 'jobs': 1},
         {'id': 'ghc-O0-j4', 'compiler': 'ghc', 'opt': '0', 'jobs': 4},
         {'id': 'ghc-O2-j1', 'compiler': 'ghc', 'opt': '2', 'jobs': 1},
@@ -1399,11 +1515,19 @@ def main() -> int:
         {'id': 'aihc-O0-j4', 'compiler': 'aihc', 'opt': '0', 'jobs': 4},
         {'id': 'aihc-O1-j1', 'compiler': 'aihc', 'opt': '1', 'jobs': 1},
         {'id': 'aihc-O1-j4', 'compiler': 'aihc', 'opt': '1', 'jobs': 4},
+    ]
+    o2_matrix = [
         {'id': 'aihc-O2-j1', 'compiler': 'aihc', 'opt': '2', 'jobs': 1},
         {'id': 'aihc-O2-j4', 'compiler': 'aihc', 'opt': '2', 'jobs': 4},
     ]
-    phase1_by_id: dict[str, dict[str, Any]] = {}
-    for cell in matrix:
+    cells_to_run: list[dict[str, Any]] = []
+    if run_p1_core:
+        cells_to_run.extend(core_matrix)
+    if run_p1_o2:
+        cells_to_run.extend(o2_matrix)
+
+    for cell in cells_to_run:
+        log_sys_headroom(f"before-{cell['id']}", out_dir)
         try:
             res = run_phase1_cell(
                 cell=cell,
@@ -1431,108 +1555,51 @@ def main() -> int:
                 'error': str(exc),
                 'traceback': traceback.format_exc()[-3000:],
             }
-        report['phase1'].append(res)
-        phase1_by_id[cell['id']] = res
+        # Replace existing entry if re-run, otherwise append
+        report['phase1'] = [x for x in report['phase1'] if x.get('id') != cell['id']] + [res]
+        _update_binary_determinism(report)
         save_json_atomic(report_path, report)
+        summary_path.write_text(render_summary_md(report), encoding='utf-8')
+        log_sys_headroom(f"after-{cell['id']}", out_dir)
 
-    # Check -j1 vs -j4 determinism for each of the 5 opt levels
-    opt_levels = [('ghc-O2', 'ghc-O2-j1', 'ghc-O2-j4'),
-                  ('ghc-O0', 'ghc-O0-j1', 'ghc-O0-j4'),
-                  ('aihc-O0', 'aihc-O0-j1', 'aihc-O0-j4'),
-                  ('aihc-O1', 'aihc-O1-j1', 'aihc-O1-j4'),
-                  ('aihc-O2', 'aihc-O2-j1', 'aihc-O2-j4')]
-    for pair_id, j1_id, j4_id in opt_levels:
-        j1_art = (phase1_by_id.get(j1_id) or {}).get('artifact') or {}
-        j4_art = (phase1_by_id.get(j4_id) or {}).get('artifact') or {}
-        j1_sha = j1_art.get('sha256')
-        j4_sha = j4_art.get('sha256')
-        report['binary_determinism'][pair_id] = {
-            'j1_id': j1_id,
-            'j4_id': j4_id,
-            'j1_sha256': j1_sha,
-            'j4_sha256': j4_sha,
-            'j1_bytes': j1_art.get('bytes'),
-            'j4_bytes': j4_art.get('bytes'),
-            'byte_identical': (j1_sha is not None and j1_sha == j4_sha),
-        }
-    save_json_atomic(report_path, report)
+    if run_p2:
+        phase1_by_id = {c['id']: c for c in report.get('phase1', [])}
+        opt_levels = [
+            ('ghc-O2', 'ghc-O2-j1', 'ghc-O2-j4'),
+            ('ghc-O0', 'ghc-O0-j1', 'ghc-O0-j4'),
+            ('aihc-O0', 'aihc-O0-j1', 'aihc-O0-j4'),
+            ('aihc-O1', 'aihc-O1-j1', 'aihc-O1-j4'),
+            ('aihc-O2', 'aihc-O2-j1', 'aihc-O2-j4'),
+        ]
+        _update_binary_determinism(report)
 
-    # ---- PHASE 2: Compiled emlf Runtime Comparison ----
-    # Pick reference inspector emlf (prefer ghc-O2-j1, fallback ghc-O2-j4, then any passing emlf)
-    ref_inspector: Path | None = None
-    for cand_id in ('ghc-O2-j1', 'ghc-O2-j4', 'ghc-O0-j1', 'ghc-O0-j4'):
-        c = phase1_by_id.get(cand_id)
-        if c and (c.get('smoke') or {}).get('all_passed') and (c.get('artifact') or {}).get('path'):
-            ref_inspector = Path(c['artifact']['path'])
-            break
+        ref_inspector: Path | None = None
+        for cand_id in ('ghc-O2-j1', 'ghc-O2-j4', 'ghc-O0-j1', 'ghc-O0-j4'):
+            c = phase1_by_id.get(cand_id)
+            if c and (c.get('smoke') or {}).get('all_passed') and (c.get('artifact') or {}).get('path'):
+                ref_inspector = Path(c['artifact']['path'])
+                break
 
-    primary_targets: list[tuple[str, str]] = []  # (pair_id, cell_id)
-    for pair_id, j1_id, j4_id in opt_levels:
-        c1 = phase1_by_id.get(j1_id)
-        c4 = phase1_by_id.get(j4_id)
-        if c1 and (c1.get('smoke') or {}).get('all_passed') and (c1.get('artifact') or {}).get('path'):
-            primary_targets.append((pair_id, j1_id))
-        elif c4 and (c4.get('smoke') or {}).get('all_passed') and (c4.get('artifact') or {}).get('path'):
-            primary_targets.append((pair_id, j4_id))
-
-    reference_p2: dict[str, Any] | None = None
-    p2_by_id: dict[str, dict[str, Any]] = {}
-    if ref_inspector is not None:
-        for idx, (_pair_id, cell_id) in enumerate(primary_targets):
-            emlf_path = Path(phase1_by_id[cell_id]['artifact']['path'])
-            is_ref = idx == 0
-            try:
-                p2 = run_phase2_cell(
-                    cell_id=cell_id,
-                    emlf_bin=emlf_path,
-                    ref_inspector_emlf=ref_inspector,
-                    frozen_root=frozen_root,
-                    workload=workload,
-                    crate_rows=crate_rows,
-                    clang=clang,
-                    runtime_obj=runtime_obj,
-                    libs=libs,
-                    out_dir=out_dir,
-                    fused_plan=fused_plan,
-                    crate_cli=crate_cli,
-                    prepare_shapes=prepare_shapes,
-                    wall_limit_llvm=args.phase2_timeout,
-                    reference=None if is_ref else reference_p2,
-                    keep_program_ll=is_ref,
-                )
-            except Exception as exc:
-                p2 = {
-                    'id': cell_id,
-                    'status': 'exception',
-                    'passed': False,
-                    'error': str(exc),
-                    'traceback': traceback.format_exc()[-3000:],
-                }
-            if is_ref and p2.get('passed'):
-                reference_p2 = p2
-            report['phase2'].append(p2)
-            p2_by_id[cell_id] = p2
-            save_json_atomic(report_path, report)
-
-        # Secondary check: if -j4 binary differs from -j1 and job budget is ample (< 200 min elapsed),
-        # also run -j4 on the full frozen cold-build if the -j1 leg finished in < 600s.
+        primary_targets: list[tuple[str, str]] = []
         for pair_id, j1_id, j4_id in opt_levels:
-            det = report['binary_determinism'][pair_id]
+            c1 = phase1_by_id.get(j1_id)
             c4 = phase1_by_id.get(j4_id)
-            p2_j1 = p2_by_id.get(j1_id)
-            elapsed_min = (time.monotonic() - job_start) / 60.0
-            if (
-                not det['byte_identical']
-                and j4_id not in p2_by_id
-                and c4 and c4.get('passed') and (c4.get('artifact') or {}).get('path')
-                and p2_j1 and p2_j1.get('passed')
-                and (p2_j1.get('total_wall_seconds') or 9999) < 600
-                and elapsed_min < 200.0
-            ):
-                emlf_path = Path(c4['artifact']['path'])
+            if c1 and (c1.get('smoke') or {}).get('all_passed') and (c1.get('artifact') or {}).get('path'):
+                primary_targets.append((pair_id, j1_id))
+            elif c4 and (c4.get('smoke') or {}).get('all_passed') and (c4.get('artifact') or {}).get('path'):
+                primary_targets.append((pair_id, j4_id))
+
+        reference_p2: dict[str, Any] | None = None
+        p2_by_id: dict[str, dict[str, Any]] = {}
+        started_at = dt.datetime.fromisoformat(report['started_at_utc'])
+        if ref_inspector is not None:
+            for idx, (_pair_id, cell_id) in enumerate(primary_targets):
+                log_sys_headroom(f'before-p2-{cell_id}', out_dir)
+                emlf_path = Path(phase1_by_id[cell_id]['artifact']['path'])
+                is_ref = idx == 0
                 try:
                     p2 = run_phase2_cell(
-                        cell_id=j4_id,
+                        cell_id=cell_id,
                         emlf_bin=emlf_path,
                         ref_inspector_emlf=ref_inspector,
                         frozen_root=frozen_root,
@@ -1546,38 +1613,91 @@ def main() -> int:
                         crate_cli=crate_cli,
                         prepare_shapes=prepare_shapes,
                         wall_limit_llvm=args.phase2_timeout,
-                        reference=reference_p2,
-                        keep_program_ll=False,
+                        reference=None if is_ref else reference_p2,
+                        keep_program_ll=is_ref,
                     )
                 except Exception as exc:
                     p2 = {
-                        'id': j4_id,
+                        'id': cell_id,
                         'status': 'exception',
                         'passed': False,
                         'error': str(exc),
                         'traceback': traceback.format_exc()[-3000:],
                     }
+                if is_ref and p2.get('passed'):
+                    reference_p2 = p2
                 report['phase2'].append(p2)
-                p2_by_id[j4_id] = p2
+                p2_by_id[cell_id] = p2
                 save_json_atomic(report_path, report)
+                summary_path.write_text(render_summary_md(report), encoding='utf-8')
+                log_sys_headroom(f'after-p2-{cell_id}', out_dir)
 
-    # Clean up kept reference program.ll at end
-    if reference_p2 is not None:
-        ref_ll = Path((reference_p2.get('artifacts') or {}).get('program_ll', {}).get('path', ''))
-        if ref_ll.is_file():
-            ref_ll.unlink(missing_ok=True)
+            # Secondary check: if -j4 binary differs from -j1 and job budget is ample (< 200 min elapsed),
+            # also run -j4 on the full frozen cold-build if the -j1 leg finished in < 600s.
+            for pair_id, j1_id, j4_id in opt_levels:
+                det = report['binary_determinism'][pair_id]
+                c4 = phase1_by_id.get(j4_id)
+                p2_j1 = p2_by_id.get(j1_id)
+                elapsed_min = (dt.datetime.now(dt.timezone.utc) - started_at).total_seconds() / 60.0
+                if (
+                    not det['byte_identical']
+                    and j4_id not in p2_by_id
+                    and c4 and (c4.get('smoke') or {}).get('all_passed') and (c4.get('artifact') or {}).get('path')
+                    and p2_j1 and p2_j1.get('passed')
+                    and (p2_j1.get('total_wall_seconds') or 9999) < 600
+                    and elapsed_min < 200.0
+                ):
+                    log_sys_headroom(f'before-p2-{j4_id}', out_dir)
+                    emlf_path = Path(c4['artifact']['path'])
+                    try:
+                        p2 = run_phase2_cell(
+                            cell_id=j4_id,
+                            emlf_bin=emlf_path,
+                            ref_inspector_emlf=ref_inspector,
+                            frozen_root=frozen_root,
+                            workload=workload,
+                            crate_rows=crate_rows,
+                            clang=clang,
+                            runtime_obj=runtime_obj,
+                            libs=libs,
+                            out_dir=out_dir,
+                            fused_plan=fused_plan,
+                            crate_cli=crate_cli,
+                            prepare_shapes=prepare_shapes,
+                            wall_limit_llvm=args.phase2_timeout,
+                            reference=reference_p2,
+                            keep_program_ll=False,
+                        )
+                    except Exception as exc:
+                        p2 = {
+                            'id': j4_id,
+                            'status': 'exception',
+                            'passed': False,
+                            'error': str(exc),
+                            'traceback': traceback.format_exc()[-3000:],
+                        }
+                    report['phase2'].append(p2)
+                    p2_by_id[j4_id] = p2
+                    save_json_atomic(report_path, report)
+                    summary_path.write_text(render_summary_md(report), encoding='utf-8')
+                    log_sys_headroom(f'after-p2-{j4_id}', out_dir)
 
-    report['completed_at_utc'] = utc_now()
-    report['total_job_wall_seconds'] = round(time.monotonic() - job_start, 3)
-    report['complete'] = True
-    save_json_atomic(report_path, report)
+        if reference_p2 is not None:
+            ref_ll = Path((reference_p2.get('artifacts') or {}).get('program_ll', {}).get('path', ''))
+            if ref_ll.is_file():
+                ref_ll.unlink(missing_ok=True)
 
-    summary_md = render_summary_md(report)
-    summary_path.write_text(summary_md, encoding='utf-8')
-    if args.step_summary is not None:
-        with args.step_summary.open('a', encoding='utf-8') as f:
-            f.write(summary_md)
-    print('\n' + summary_md, flush=True)
+        report['completed_at_utc'] = utc_now()
+        report['total_job_wall_seconds'] = round((dt.datetime.now(dt.timezone.utc) - started_at).total_seconds(), 3)
+        report['complete'] = True
+        save_json_atomic(report_path, report)
+
+        summary_md = render_summary_md(report)
+        summary_path.write_text(summary_md, encoding='utf-8')
+        if args.step_summary is not None:
+            with args.step_summary.open('a', encoding='utf-8') as f:
+                f.write(summary_md)
+        print('\n' + summary_md, flush=True)
     return 0
 
 

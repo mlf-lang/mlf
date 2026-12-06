@@ -41,25 +41,83 @@ jobs:
           echo "$RUNNER_TEMP/aihc-bin" >> "$GITHUB_PATH"
           lscpu
           free -h
+          swapon --show || true
           df -h
           ghc --version
           which hsc2hs
           "$RUNNER_TEMP/aihc-bin/aihc" --help
-      - name: Run fair same-runner AIHC vs GHC benchmark
+      - name: Stage 1 - Setup frozen source and pre-install dependencies
         shell: bash
         run: |
           set -euo pipefail
           python3 -B tools/performance/frozen-build/aihc_vs_ghc_fair_bench.py \
+            --stage setup \
             --config tools/performance/frozen-build/config.json \
             --output "$RUNNER_TEMP/aihc-vs-ghc-bench" \
             --ghc "$(command -v ghc)" \
             --aihc "$RUNNER_TEMP/aihc-bin/aihc" \
             --clang "$(command -v clang)" \
-            --phase1-timeout 1800 \
+            --setup-timeout 1200
+      - name: Stage 2 - Phase 1 core matrix (GHC -O0/-O2 & AIHC -O0/-O1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/performance/frozen-build/aihc_vs_ghc_fair_bench.py \
+            --stage phase1-core \
+            --config tools/performance/frozen-build/config.json \
+            --output "$RUNNER_TEMP/aihc-vs-ghc-bench" \
+            --ghc "$(command -v ghc)" \
+            --aihc "$RUNNER_TEMP/aihc-bin/aihc" \
+            --clang "$(command -v clang)" \
+            --phase1-timeout 1800
+      - name: Upload checkpoint after Phase 1 core
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: aihc-vs-ghc-checkpoint-core-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/aihc-vs-ghc-bench/report.json
+            ${{ runner.temp }}/aihc-vs-ghc-bench/summary.md
+            ${{ runner.temp }}/aihc-vs-ghc-bench/host-info.json
+            ${{ runner.temp }}/aihc-vs-ghc-bench/lscpu.txt
+      - name: Stage 3 - Phase 1 AIHC -O2 whole-program LTO
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/performance/frozen-build/aihc_vs_ghc_fair_bench.py \
+            --stage phase1-aihc-o2 \
+            --config tools/performance/frozen-build/config.json \
+            --output "$RUNNER_TEMP/aihc-vs-ghc-bench" \
+            --ghc "$(command -v ghc)" \
+            --aihc "$RUNNER_TEMP/aihc-bin/aihc" \
+            --clang "$(command -v clang)" \
+            --phase1-timeout 1800
+      - name: Upload checkpoint after Phase 1 full
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: aihc-vs-ghc-checkpoint-phase1-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/aihc-vs-ghc-bench/report.json
+            ${{ runner.temp }}/aihc-vs-ghc-bench/summary.md
+      - name: Stage 4 - Phase 2 compiled emlf runtime & equivalence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/performance/frozen-build/aihc_vs_ghc_fair_bench.py \
+            --stage phase2 \
+            --config tools/performance/frozen-build/config.json \
+            --output "$RUNNER_TEMP/aihc-vs-ghc-bench" \
+            --ghc "$(command -v ghc)" \
+            --aihc "$RUNNER_TEMP/aihc-bin/aihc" \
+            --clang "$(command -v clang)" \
             --phase2-timeout 1800 \
-            --setup-timeout 1200 \
             --step-summary "$GITHUB_STEP_SUMMARY"
-      - name: Upload raw benchmark receipts and logs
+      - name: Upload final raw benchmark receipts and logs
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
