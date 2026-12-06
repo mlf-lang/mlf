@@ -16,7 +16,7 @@ module Bootstrap.Parser where {
   import qualified Bootstrap.Std as SharedSyntax;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Map as M;
-  data Top = DataTop DataDecl | ClassTop SClassDecl | InstanceTop SInstanceDecl | ValueTop Value;
+  data Top = DataTop DataDecl ([] SInstanceDecl) | ClassTop SClassDecl | InstanceTop SInstanceDecl | ValueTop Value;
   data SharedStatement =
     SharedBind SPattern SExpr SourceSpan |
     SharedThen SExpr |
@@ -28,7 +28,9 @@ module Bootstrap.Parser where {
   data LocalBlock = NamedBlock ([] ((,,) String (Maybe SAnnotation) SExpr)) | PatternBlock ([] LocalDecl);
   data LocalDecl = LocalValue Value | LocalPattern SPattern SExpr;
   data Value =
-    Signature String SAnnotation | Equation String ([] SPattern) (Maybe SAnnotation) SExpr;
+    Signature String SAnnotation |
+    Signatures ([] String) SAnnotation |
+    Equation String ([] SPattern) (Maybe SAnnotation) SExpr;
   reservedWords :: [] String;
   reservedWords =
     (:) "data"
@@ -311,7 +313,7 @@ module Bootstrap.Parser where {
            declarations <- pMany (pBefore (topDeclarationWith rhs) separator);
            values <-
              pEither
-               (groupValues
+               (groupValuesWith (isMlfHaskellSyntax syntax)
                   (concatMap
                      (\d ->
                         case d of {
@@ -350,7 +352,7 @@ module Bootstrap.Parser where {
                      (concatMap
                         (\d ->
                            case d of {
-                             DataTop a -> (:) a [];
+                             DataTop a _ -> (:) a [];
                              _ -> []
                            })
                         declarations)
@@ -364,6 +366,7 @@ module Bootstrap.Parser where {
                      (concatMap
                         (\d ->
                            case d of {
+                             DataTop _ derived -> derived;
                              InstanceTop a -> (:) a [];
                              _ -> []
                            })
@@ -414,7 +417,7 @@ module Bootstrap.Parser where {
   topDeclaration = topDeclarationWith equationExpression;
   topDeclarationWith rhs =
     pChoices
-      ((:) (pMap DataTop dataDeclaration)
+      ((:) (pMap (\((,) decl derived) -> DataTop decl derived) dataDeclaration)
          ((:) (pMap ClassTop classDeclaration)
             ((:) (pMap InstanceTop instanceDeclaration)
                ((:) (pMap ValueTop (valueDeclarationWith rhs)) []))));
@@ -428,11 +431,14 @@ module Bootstrap.Parser where {
     pChoice
       (pTry
          (do {
-            name <- bindingName;
+            names <- byMlfHaskell (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
             annotationSymbol;
             ty <- annotation;
             pLook (pChoice (pToken ";") (pToken "}"));
-            pPure (Signature name ty)
+            case names of {
+              (:) name [] -> pPure (Signature name ty);
+              _ -> pPure (Signatures names ty)
+            }
           }))
       (equationWith rhs);
   equation :: Parser Value;
@@ -482,16 +488,113 @@ module Bootstrap.Parser where {
       }
     };
   groupValues :: [] Value -> Either String ([] ((,,) String (Maybe SAnnotation) SExpr));
-  groupValues declarations =
-    case collectValues Nothing declarations of {
-      Left e -> Left e;
-      Right values ->
+  groupValues = groupValuesWith False;
+  groupValuesWith :: Bool -> [] Value -> Either String ([] ((,,) String (Maybe SAnnotation) SExpr));
+  groupValuesWith separated declarations =
+    if separated
+    then groupMlfValues declarations
+    else case collectValues Nothing declarations of {
+           Left e -> Left e;
+           Right values ->
+             let {
+               names = map (\((,,) n _ _) -> n) values
+             } in
+             if (length names == Set.size (Set.fromList compareString names))
+             then Right values
+             else Left "function equations must be contiguous; duplicate value declaration"
+         };
+  signatureEntries :: Value -> [] ((,) String SAnnotation);
+  signatureEntries value =
+    case value of {
+      Signature n ty -> (:) ((,) n ty) [];
+      Signatures ns ty -> map (\n -> (,) n ty) ns;
+      Equation _ _ _ _ -> []
+    };
+  insertSignature :: Map String SAnnotation -> (,) String SAnnotation -> Either String (Map String SAnnotation);
+  insertSignature table ((,) n ty) =
+    if M.member compareString n table
+    then Left ("duplicate signature for " ++ n)
+    else Right (M.insert compareString n ty table);
+  groupMlfValues :: [] Value -> Either String ([] ((,,) String (Maybe SAnnotation) SExpr));
+  groupMlfValues declarations =
+    do {
+      let { entries = concatMap signatureEntries declarations };
+      signatures <- foldM insertSignature M.empty entries;
+      values <- collectMlfValues signatures declarations;
+      let {
+        names = map (\((,,) n _ _) -> n) values;
+        defined = Set.fromList compareString names
+      };
+      unless (length names == Set.size defined)
+        (Left "function equations must be contiguous; duplicate value declaration");
+      mapM_
+        (\((,) n _) ->
+           unless (Set.member compareString n defined)
+             (Left ("unexpected end of declarations; signature without a definition: " ++ n)))
+        entries;
+      Right values
+    };
+  collectMlfValues :: Map String SAnnotation ->
+                      [] Value -> Either String ([] ((,,) String (Maybe SAnnotation) SExpr));
+  collectMlfValues signatures values =
+    case values of {
+      [] -> Right [];
+      (:) (Signature _ _) rest -> collectMlfValues signatures rest;
+      (:) (Signatures _ _) rest -> collectMlfValues signatures rest;
+      (:) (Equation name args inline body) rest ->
         let {
-          names = map (\((,,) n _ _) -> n) values
+          ty =
+            case M.lookup compareString name signatures of {
+              Nothing -> Right inline;
+              Just signedType ->
+                case inline of {
+                  Just _ -> Left ("duplicate signature for " ++ name);
+                  Nothing -> Right (Just signedType)
+                }
+            }
         } in
-        if (length names == Set.size (Set.fromList compareString names))
-        then Right values
-        else Left "function equations must be contiguous; duplicate value declaration"
+        case ty of {
+          Left e -> Left e;
+          Right resultType ->
+            case span
+                   (\v ->
+                      case v of {
+                        Equation n _ _ _ -> eqString n name;
+                        _ -> False
+                      })
+                   rest of {
+              (,) more remaining ->
+                let {
+                  rows =
+                    (:) ((,) args body)
+                      (map
+                         (\v ->
+                            case v of {
+                              Equation _ ps _ rhs -> (,) ps rhs;
+                              _ -> (,) [] body
+                            })
+                         more)
+                } in
+                if any
+                     (\v ->
+                        case v of {
+                          Equation _ _ (Just _) _ -> True;
+                          _ -> False
+                        })
+                     more
+                then Left ("duplicate signature for " ++ name)
+                else if (not (null more) && null args)
+                     then Left "multiple equations require function parameters"
+                     else if any (\((,) ps _) -> (length ps /= length args)) rows
+                          then Left "function equations have different arities"
+                          else case collectMlfValues signatures remaining of {
+                                 Left e -> Left e;
+                                 Right suffix ->
+                                   Right
+                                     ((:) ((,,) name resultType (Surface.function rows)) suffix)
+                               }
+            }
+        }
     };
   collectValues :: Maybe ((,) String SAnnotation) ->
                    [] Value -> Either String ([] ((,,) String (Maybe SAnnotation) SExpr));
@@ -508,6 +611,7 @@ module Bootstrap.Parser where {
           Just _ -> Left ("duplicate signature for " ++ n);
           Nothing -> collectValues (Just ((,) n ty)) rest
         };
+      (:) (Signatures _ _) _ -> Left "multi-name signatures are outside shared-haskell-v1";
       (:) (Equation name args inline body) rest ->
         let {
           ty =
@@ -567,18 +671,21 @@ module Bootstrap.Parser where {
     };
   valueBlock :: Parser ([] ((,,) String (Maybe SAnnotation) SExpr));
   valueBlock =
-    pBind
-      (bySurface (pBraces (pSepEndBy1 valueDeclaration (pToken ";")))
-         (pChoice (pBraces (pSepEndBy1 valueDeclaration (pToken ";")))
-            (pMap (\v -> (:) v []) equation)))
-      (\values -> pEither (groupValues values));
+    do {
+      syntax <- pSourceSyntax;
+      values <-
+        bySurface (pBraces (pSepEndBy1 valueDeclaration (pToken ";")))
+          (pChoice (pBraces (pSepEndBy1 valueDeclaration (pToken ";")))
+             (pMap (\v -> (:) v []) equation));
+      pEither (groupValuesWith (isMlfHaskellSyntax syntax) values)
+    };
   localBlock :: Parser LocalBlock;
   localBlock = byMlfHaskell
     (do {
       declarations <- pBraces (pSepEndBy1 localDeclaration (pToken ";"));
       let { named = mapMaybe (\d -> case d of { LocalValue v -> Just v; _ -> Nothing }) declarations };
       if length declarations == length named
-      then pMap NamedBlock (pEither (groupValues named))
+      then pMap NamedBlock (pEither (groupValuesWith True named))
       else pPure (PatternBlock declarations)
     })
     (pMap NamedBlock valueBlock);
@@ -590,6 +697,7 @@ module Bootstrap.Parser where {
   });
   localNames declaration = case declaration of {
     LocalValue (Signature n _) -> [n];
+    LocalValue (Signatures ns _) -> ns;
     LocalValue (Equation n ps _ rhs) -> n : append (concatMap Surface.patternVariables ps) (Desugar.allNames rhs);
     LocalPattern p rhs -> append (Surface.patternVariables p) (Desugar.allNames rhs)
   };
@@ -601,18 +709,10 @@ module Bootstrap.Parser where {
     NamedBlock values -> Surface.bindValues values body;
     PatternBlock declarations -> runFresh (append (blockNames block) (Desugar.allNames body)) (do {
       -- Signatures of pattern variables belong to their projections. Keep
-      -- ordinary adjacent equations together when grouping the expanded rows.
-      let { signatures = concatMap (\d -> case d of {
-              LocalValue (Signature n ty) -> [(,) n ty]; _ -> []
-            }) declarations;
-            types = M.fromList compareString signatures };
-      when (length signatures /= M.size types) (freshFail "duplicate local signature");
+      -- ordinary adjacent equations and interleaved signatures intact when
+      -- grouping the expanded rows.
       rows <- mapM expandLocal declarations;
-      values <- freshLift (groupValues (concatMap fst rows));
-      let { names = Set.fromList compareString (map Surface.valueName values) };
-      unless (all (\entry -> Set.member compareString (fst entry) names) signatures)
-        (freshFail "local signature without a definition");
-      let { signed = map (\((,,) n _ rhs) -> (,,) n (M.lookup compareString n types) rhs) values };
+      signed <- freshLift (groupValuesWith True (concatMap fst rows));
       -- Instantiate even an unused matcher to check its type and dictionary
       -- obligations. Function arguments are lazy, so this never forces it.
       witness <- freshName "$patternWitness";
@@ -621,8 +721,7 @@ module Bootstrap.Parser where {
     })
   };
   expandLocal declaration = case declaration of {
-    LocalValue (Signature _ _) -> freshPure ((,) [] []);
-    LocalValue equation -> freshPure ((,) [equation] []);
+    LocalValue value -> freshPure ((,) [value] []);
     -- Local pattern bindings are already irrefutable. A bare wildcard has
     -- no projections, so instantiate its shared RHS directly in the witness.
     LocalPattern (SLazyPattern inner) rhs -> expandLocal (LocalPattern inner rhs);
@@ -695,21 +794,24 @@ module Bootstrap.Parser where {
       name <- upperIdentifier;
       params <- pSome parameter;
       pToken "where";
-      methods <-
+      methodGroups <-
         pBraces
           (pSepEndBy
              (do {
-                n <- bindingName;
+                names <- byMlfHaskell (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
                 annotationSymbol;
                 t <- typ;
-                pPure ((,) n t)
+                if length names == Set.size (Set.fromList compareString names)
+                then pPure (map (\n -> (,) n t) names)
+                else pFail "duplicate class method signature"
               })
              (pToken ";"));
-      pPure (SClassDecl name params supers methods)
+      pPure (SClassDecl name params supers (concat methodGroups))
     };
   instanceDeclaration :: Parser SInstanceDecl;
   instanceDeclaration =
     do {
+      syntax <- pSourceSyntax;
       pToken "instance";
       vars <- pOption [] (pThen (pToken "forall") (pBefore (pSome parameter) (pToken ".")));
       givens <- pOption [] context;
@@ -722,17 +824,18 @@ module Bootstrap.Parser where {
               (\declaration ->
                  case declaration of {
                    Signature _ _ -> True;
+                   Signatures _ _ -> True;
                    _ -> False
                  })
               declarations
          then pFail "instance signatures are outside shared-haskell-v1"
          else pPure ())
         (pPure ());
-      methods <- pEither (instanceMethods declarations);
+      methods <- pEither (instanceMethods (isMlfHaskellSyntax syntax) declarations);
       pPure (SInstanceDecl vars givens name headType methods)
     };
-  instanceMethods :: [] Value -> Either String ([] ((,) String SExpr));
-  instanceMethods declarations =
+  instanceMethods :: Bool -> [] Value -> Either String ([] ((,) String SExpr));
+  instanceMethods separated declarations =
     if all
          (\v ->
             case v of {
@@ -748,7 +851,7 @@ module Bootstrap.Parser where {
                    _ -> (,) "" (SVar "")
                  })
               declarations)
-    else case groupValues declarations of {
+    else case groupValuesWith separated declarations of {
            Left e -> Left e;
            Right values -> Right (map (\((,,) n a e) -> (,) n (annotateMaybe e a)) values)
          };
@@ -1697,7 +1800,7 @@ module Bootstrap.Parser where {
   declarationIdentifier :: Parser String;
   declarationIdentifier =
     pChoices ((:) upperIdentifier ((:) (pToken "True") ((:) (pToken "False") [])));
-  dataDeclaration :: Parser DataDecl;
+  dataDeclaration :: Parser ((,) DataDecl ([] SInstanceDecl));
   dataDeclaration =
     do {
       pToken "data";
@@ -1719,16 +1822,133 @@ module Bootstrap.Parser where {
              pPure (ConstructorDecl n fields)
            })
           (pToken "|");
-      pPure
-        (if all
-              (\((,) _ k) ->
-                 case k of {
-                   Star -> True;
-                   _ -> False
-                 })
-              parameters
-         then DataDecl name (map (\((,) n _) -> n) parameters) constructors
-         else DataDeclK name parameters constructors)
+      derivedNames <- byMlfHaskell derivingClause (pPure []);
+      let {
+        decl =
+          if all
+               (\((,) _ k) ->
+                  case k of {
+                    Star -> True;
+                    _ -> False
+                  })
+               parameters
+          then DataDecl name (map (\((,) n _) -> n) parameters) constructors
+          else DataDeclK name parameters constructors
+      };
+      derived <- pEither (buildDerivedInstances name parameters constructors derivedNames);
+      pPure ((,) decl derived)
+    };
+  derivingClause :: Parser ([] String);
+  derivingClause =
+    pOption []
+      (do {
+         pToken "deriving";
+         pChoice (pParens (pSepBy upperReference (pToken ",")))
+           (pMap (\n -> (:) n []) upperReference)
+       });
+  buildDerivedInstances :: String ->
+                           [] ((,) String Kind) ->
+                           [] ConstructorDecl ->
+                           [] String -> Either String ([] SInstanceDecl);
+  buildDerivedInstances name parameters constructors classes =
+    case classes of {
+      [] -> Right [];
+      _ ->
+        let {
+          normalize cls =
+            if (eqString cls "Eq" || eqString cls "MLF.Primitive.Eq")
+            then Right "Eq"
+            else Left ("deriving only supports Eq in mlf-haskell-v1; unsupported class: " ++ cls)
+        } in
+        do {
+          normalized <- traverseEither normalize classes;
+          if length normalized /= Set.size (Set.fromList compareString normalized)
+          then Left "duplicate derived class: Eq"
+          else do {
+                 inst <- deriveEqInstance name parameters constructors;
+                 Right ((:) inst [])
+               }
+        }
+    };
+  collectDerivedEqVars :: Map String Kind -> Field -> Either String ([] String);
+  collectDerivedEqVars kinds field =
+    case field of {
+      Parameter n ->
+        case M.lookup compareString n kinds of {
+          Nothing -> Right [];
+          Just Star -> Right ((:) n []);
+          Just _ -> Left ("cannot derive Eq for higher-kinded type parameter: " ++ n)
+        };
+      Applied _ fields -> mapEither concat (traverseEither (collectDerivedEqVars kinds) fields);
+      Application f a ->
+        do {
+          left <- collectDerivedEqVars kinds f;
+          right <- collectDerivedEqVars kinds a;
+          Right (append left right)
+        };
+      Function _ _ -> Left "cannot derive Eq for datatype with function or quantified field";
+      Quantified _ _ _ -> Left "cannot derive Eq for datatype with function or quantified field"
+    };
+  deriveEqInstance :: String ->
+                      [] ((,) String Kind) ->
+                      [] ConstructorDecl -> Either String SInstanceDecl;
+  deriveEqInstance name parameters constructors =
+    let {
+      kinds = M.fromList compareString parameters;
+      allFields = concatMap (\(ConstructorDecl _ fields) -> fields) constructors
+    } in
+    do {
+      referenced <- mapEither concat (traverseEither (collectDerivedEqVars kinds) allFields);
+      let {
+        usedSet = Set.fromList compareString referenced;
+        contextPreds =
+          concatMap
+            (\((,) param _) ->
+               if Set.member compareString param usedSet
+               then (:) (SPredicate "$MLF.Primitive.Eq" ((:) (STVar param) [])) []
+               else [])
+            parameters;
+        headType = SCon name (map (\((,) param _) -> STVar param) parameters);
+        method = derivedEqMethod constructors
+      };
+      Right
+        (SInstanceDecl parameters contextPreds "$MLF.Primitive.Eq" ((:) headType [])
+           ((:) ((,) "==" method) []))
+    };
+  derivedEqMethod :: [] ConstructorDecl -> SExpr;
+  derivedEqMethod constructors =
+    let {
+      single = length constructors == 1;
+      branch (ConstructorDecl ctor fields) =
+        let {
+          arity = length fields;
+          indices = if arity == 0 then [] else range 0 (arity - 1);
+          leftVars = map (\i -> "$eqL" ++ showInt i) indices;
+          rightVars = map (\i -> "$eqR" ++ showInt i) indices;
+          matchRight =
+            SAlternative (SConstructorPattern ctor (map Just rightVars))
+              (derivedEqFields (zip leftVars rightVars));
+          rightArms =
+            if single
+            then (:) matchRight []
+            else (:) matchRight ((:) (SAlternative (SDefaultPattern Nothing) (SBoolLit False)) [])
+        } in
+        SAlternative (SConstructorPattern ctor (map Just leftVars))
+          (SCase (SVar "$eqRight") rightArms)
+    } in
+    SLam "$eqLeft" Nothing (SLam "$eqRight" Nothing (SCase (SVar "$eqLeft") (map branch constructors)));
+  derivedEqFields :: [] ((,) String String) -> SExpr;
+  derivedEqFields pairs =
+    case pairs of {
+      [] -> SBoolLit True;
+      (:) ((,) l r) [] -> SApp (SApp (SVar "$MLF.Primitive.==") (SVar l)) (SVar r);
+      (:) ((,) l r) rest ->
+        SApp
+          (SApp
+             (SApp (SPrimitive PIfThenElse)
+                (SApp (SApp (SVar "$MLF.Primitive.==") (SVar l)) (SVar r)))
+             (derivedEqFields rest))
+          (SBoolLit False)
     };
   fieldType :: Parser Field;
   fieldType =

@@ -493,10 +493,21 @@ module Bootstrap.Surface where {
         } in
         if not (all (\((,) ps _) -> (length ps == arity)) rows)
         then freshFail "function equations have different arities"
-        else do {
-               names <- freshNames arity "matchValue";
-               body <- matching env (map SVar names) rows;
-               freshPure (foldr (\n b -> SLam n Nothing b) body names)
+        else case rows of {
+               (:) ((,) patterns rhs) [] ->
+                 if any hasAnnotatedPattern patterns
+                 then lowerSingleEquation env patterns rhs
+                 else do {
+                        names <- freshNames arity "matchValue";
+                        body <- matching env (map SVar names) rows;
+                        freshPure (foldr (\n b -> SLam n Nothing b) body names)
+                      };
+               _ ->
+                 do {
+                   names <- freshNames arity "matchValue";
+                   body <- matching env (map SVar names) rows;
+                   freshPure (foldr (\n b -> SLam n Nothing b) body names)
+                 }
              };
       SCase a branches ->
         do {
@@ -524,6 +535,69 @@ module Bootstrap.Surface where {
       SDo _ _ -> lower env (Desugar.desugarDo expression);
       _ -> freshPure expression
     };
+  hasAnnotatedPattern :: SPattern -> Bool;
+  hasAnnotatedPattern pattern =
+    case pattern of {
+      SAnnotatedPattern _ _ -> True;
+      SLocalAnnotatedPattern _ _ -> True;
+      _ -> False
+    };
+  data SingleParameter =
+    PlainParameter String (Maybe SAnnotation) |
+    LocalParameter Binder (Maybe SAnnotation);
+  wrapSingleParameter :: SingleParameter -> SExpr -> SExpr;
+  wrapSingleParameter param body =
+    case param of {
+      PlainParameter name annotation -> SLam name annotation body;
+      LocalParameter binder annotation -> SLocalLambda binder annotation body
+    };
+  -- Preserve rigid lambda annotations (e.g. Rank-2 parameters) when a
+  -- single-clause lambda or equation mixes annotated variables with pattern
+  -- parameters.
+  lowerSingleEquation :: DataEnv -> [] SPattern -> SExpr -> Fresh SExpr;
+  lowerSingleEquation env patterns rhs =
+    let {
+      names = concatMap patternVariables patterns;
+      slots = map (\(Binder i _) -> V.toInt i) (concatMap Desugar.equationBinders patterns)
+    } in
+    if (length names /= Set.size (Set.fromList compareString names) ||
+        length slots /= IS.size (IS.fromList slots))
+    then freshFail "duplicate pattern variable"
+    else do {
+           classified <-
+             mapM
+               (\pattern ->
+                  case pattern of {
+                    SDefaultPattern (Just n) ->
+                      freshPure ((,) (PlainParameter n Nothing) Nothing);
+                    SDefaultPattern Nothing ->
+                      do {
+                        name <- freshName "matchValue";
+                        freshPure ((,) (PlainParameter name Nothing) Nothing)
+                      };
+                    SAnnotatedPattern n annotation ->
+                      freshPure ((,) (PlainParameter n (Just annotation)) Nothing);
+                    SLocalVariablePattern binder ->
+                      freshPure ((,) (LocalParameter binder Nothing) Nothing);
+                    SLocalAnnotatedPattern binder annotation ->
+                      freshPure ((,) (LocalParameter binder (Just annotation)) Nothing);
+                    _ ->
+                      do {
+                        name <- freshName "matchValue";
+                        freshPure ((,) (PlainParameter name Nothing) (Just ((,) (SVar name) pattern)))
+                      }
+                  })
+               patterns;
+           let {
+             binders = map fst classified;
+             matched = catMaybes (map snd classified)
+           };
+           body <-
+             if null matched
+             then lower env rhs
+             else matching env (map fst matched) ((:) ((,) (map snd matched) rhs) []);
+           freshPure (foldr wrapSingleParameter body binders)
+         };
   -- A singleton declaration's complete, unqualified monotype fixes the
   -- scrutinee and the result of each terminal alternative. Other expression
   -- positions continue through ordinary lowering.

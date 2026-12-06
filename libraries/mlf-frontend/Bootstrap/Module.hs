@@ -1109,12 +1109,17 @@ module Bootstrap.Module where {
         };
       _ -> Right ty
     };
+  lookupClassEntity :: String -> Interface -> Either String Entity;
+  lookupClassEntity name env =
+    if eqString name "$MLF.Primitive.Eq"
+    then Right (Entity "MLF.Primitive" "Eq" Class)
+    else lookupEntity Types name env;
   resolvePredicate :: Bindings -> Interface -> SPredicate -> Either String SPredicate;
   resolvePredicate names env predicate =
     case predicate of {
       SPredicate name arguments ->
         do {
-          entity <- lookupEntity Types name env;
+          entity <- lookupClassEntity name env;
           unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name));
           when (isRole ManagedConstraint entity && not (null arguments))
             (Left "HasCallStack does not take type arguments");
@@ -1507,9 +1512,10 @@ module Bootstrap.Module where {
     (if shared then Just (sourceMethodVisible env) else Nothing) names env;
   renameInstanceWithMethods visibleMethods names env inst =
     do {
-      klass <- lookupEntity Types (instanceClass inst) env;
+      let { derivedPrimitive = eqString (instanceClass inst) "$MLF.Primitive.Eq" };
+      klass <- lookupClassEntity (instanceClass inst) env;
       unless (isRole Class klass) (Left ("not a class: " ++ instanceClass inst));
-      case visibleMethods of {
+      case if derivedPrimitive then Nothing else visibleMethods of {
         Nothing -> Right ();
         Just methods -> mapM_ (\method ->
           unless (Set.member compareEntity (Entity (owner klass) (fst method) (Method (spelling klass))) methods)
@@ -1752,7 +1758,7 @@ module Bootstrap.Module where {
                       mapM
                         (\inst ->
                            do {
-                             klass <- lookupEntity Types (instanceClass inst) env;
+                             klass <- lookupClassEntity (instanceClass inst) env;
                              Right
                                (map
                                   (\method ->
