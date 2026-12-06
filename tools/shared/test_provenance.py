@@ -61,20 +61,22 @@ class FrontendExecutionBudget(unittest.TestCase):
         optimizer = jobs['optimizer']
         for job in jobs.values():
             self.assertEqual(job['timeout-minutes'], 360)
-        base = ['ghc-o0', 'backends-suite']
+        base = ['ghc-o2', 'backends-suite']
         self.assertCountEqual(jobs['native']['needs'], base)
-        self.assertNotIn('needs', optimizer)
+        self.assertEqual(optimizer['needs'], 'ghc-o2')
         shards = []
         for name in ('native', 'native-parity', 'native-lifecycle'):
             for row in jobs[name]['strategy']['matrix']['include']:
                 shards.append((row['backend_shard'], row['optimization']))
-        self.assertCountEqual(shards, [(number, '0') for number in range(1, 9)])
+        self.assertCountEqual(shards, [(number, '2') for number in range(1, 9)])
         for role in ('parity', 'lifecycle'):
             self.assertCountEqual(jobs['native-' + role]['needs'], [*base, role + '-checks'])
         for role in ('routine', 'parity', 'lifecycle'):
-            self.assertEqual(jobs[role + '-checks']['needs'], 'ghc-o0')
-        self.assertEqual([(row['suite'], row['optimization']) for row in optimizer['strategy']['matrix']['include']],
-                         [('optimizer', '2')])
+            self.assertEqual(jobs[role + '-checks']['needs'], 'ghc-o2')
+        self.assertEqual([(row['suite'], row['optimization'], row['optimizer_shard'])
+                          for row in optimizer['strategy']['matrix']['include']],
+                         [('optimizer-' + shard, '2', shard)
+                          for shard in ('stdlib', 'patricia', 'graphs', 'shapes')])
 
     def test_ci_uses_one_authenticated_tuple_suite_owner(self):
         for job in self.smoke_jobs().values():
@@ -87,8 +89,8 @@ class FrontendExecutionBudget(unittest.TestCase):
                 for line in body.splitlines():
                     if 'tools/testing/run.py framework-direct -- ' in line:
                         owners.append((step.get('if'), line.split('--suite ', 1)[1]))
-            self.assertCountEqual(owners, [("matrix.preparation == 'routine'", 'all --suite-timeout 5400'),
-                                           ("matrix.suite == 'optimizer'", 'controls')])
+            self.assertCountEqual(owners, [("matrix.preparation == 'routine'", 'all --suite-timeout 900'),
+                                           ("matrix.optimizer_shard == 'shapes'", 'controls')])
 
     def test_unknown_or_untyped_optimization_is_rejected(self):
         for value in ['1', '', None, 0, 2, False, {}, {'optimization': '0'}]:

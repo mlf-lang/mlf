@@ -234,9 +234,10 @@ class SnapshotTests(unittest.TestCase):
     def test_each_variant_requires_its_successful_producer_on_the_exact_attempt(self):
         run = dict(id=10,run_attempt=2,head_sha='source')
         for kind,level,name in [('objects','0','Prepare shared GHC O0'),
-                                ('objects','2','Shared compiler source smoke (GHC O2, optimizer)'),
+                                ('objects','2','Prepare shared GHC O2'),
                                 ('suite','0','Prepare shared backend suite'),
-                                ('prefix','0','Shared compiler source smoke (GHC O2, optimizer)')]:
+                                ('suite','2','Prepare shared backend suite'),
+                                ('prefix','0','Prepare shared GHC O2')]:
             job = dict(name=name,id=88,run_id=10,run_attempt=2,head_sha='source',head_branch='main',
                        status='completed',conclusion='success')
             other = {**job,'id':89,'name':'Other platform','conclusion':'failure'}
@@ -281,26 +282,27 @@ class SnapshotTests(unittest.TestCase):
                                   PATH=str(tools) + os.pathsep + os.environ['PATH'], GITHUB_JOB='backends-suite',
                                   GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main',
                                   GITHUB_WORKFLOW_REF='mlf-lang/mlf/.github/workflows/ci.yml@refs/heads/main'))
-        family, source, key = snapshot.cache_keys('suite','0')
+        family, source, key = snapshot.cache_keys('suite','2')
+        self.assertNotEqual(snapshot.cache_family('suite','0'), family)
         with mock.patch.dict(os.environ, GITHUB_SHA='b'*40):
-            other = snapshot.cache_keys('suite','0')
+            other = snapshot.cache_keys('suite','2')
             self.assertEqual(other[0], family)
             self.assertNotEqual(other[1], source)
         with mock.patch.dict(os.environ, ImageVersion='changed'):
-            self.assertEqual(snapshot.cache_keys('suite','0'), (family, source, key))
+            self.assertEqual(snapshot.cache_keys('suite','2'), (family, source, key))
         without_image = {name: value for name, value in os.environ.items() if name != 'ImageVersion'}
         with mock.patch.dict(os.environ, without_image, clear=True):
-            self.assertEqual(snapshot.cache_keys('suite','0'), (family, source, key))
+            self.assertEqual(snapshot.cache_keys('suite','2'), (family, source, key))
         helper = tools / 'mlf-build-runner'
         helper.write_text('different')
-        self.assertNotEqual(snapshot.cache_family('suite','0'), family)
+        self.assertNotEqual(snapshot.cache_family('suite','2'), family)
         helper.write_text(helper.name)
 
         path = snapshot.archive_path('suite')
         with zipfile.ZipFile(path,'w') as archive:
             archive.writestr('manifest.json',json.dumps(dict(format=suite.FORMAT, context=suite.context())))
         self.start(mock.patch.dict(os.environ, CACHE_KEY=key, EXPECTED_SHA256=snapshot.digest(path)))
-        self.start(mock.patch.object(sys,'argv',['snapshot','authorize','suite','0']))
+        self.start(mock.patch.object(sys,'argv',['snapshot','authorize','suite','2']))
         authority = self.root / 'suite-authority.json'
         for change in (dict(GITHUB_JOB='optimizer'),dict(GITHUB_EVENT_NAME='pull_request'),
                        dict(GITHUB_REF='refs/heads/topic'),dict(GITHUB_WORKFLOW_REF='other workflow'),
@@ -317,7 +319,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(snapshot.needs_save('suite',source))
 
     def test_authority_issuance_is_restricted_to_the_named_main_job(self):
-        for kind,level,job in [('objects','0','ghc-o0'),('objects','2','optimizer'),('prefix','0','optimizer')]:
+        for kind,level,job in [('objects','0','ghc-o0'),('objects','2','ghc-o2'),('prefix','0','ghc-o2')]:
             snapshot.archive_path(kind).write_bytes(b'payload')
             authority = self.root / (kind+'-authority.json')
             env = dict(GITHUB_EVENT_NAME='push',GITHUB_REF='refs/heads/main',GITHUB_JOB=job,CACHE_KEY='key')

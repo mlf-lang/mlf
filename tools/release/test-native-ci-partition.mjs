@@ -95,29 +95,32 @@ function verifyPartition(value) {
 
   assert.ok(Object.keys(entry.strategy.matrix).every(key=>['include','exclude'].includes(key)));
   assert.deepEqual(entry.strategy.matrix.exclude || [],[]);
-  const optimizer=job(value,'optimizer'), upstream=job(value,'ghc-o0');
-  assert.deepEqual(new Set(list(entry.needs)),new Set(['ghc-o0','backends-suite']));
-  assert.deepEqual(list(job(value,'backends-suite').needs),['ghc-o0']);
-  assert.equal(optimizer.needs,undefined);
+  const optimizer=job(value,'optimizer'), upstreamO0=job(value,'ghc-o0'), upstream=job(value,'ghc-o2');
+  const optimizerShards=['stdlib','patricia','graphs','shapes'];
+  assert.deepEqual(new Set(list(entry.needs)),new Set(['ghc-o2','backends-suite']));
+  assert.deepEqual(list(job(value,'backends-suite').needs),['ghc-o2']);
+  assert.deepEqual(list(optimizer.needs),['ghc-o2']);
   assert.equal(optimizer.strategy['fail-fast'],false);
   assert.equal(optimizer['continue-on-error'],undefined);
   assert.equal(upstream.needs,undefined);
   assert.equal(upstream['continue-on-error'],undefined);
+  assert.equal(upstreamO0.needs,undefined);
+  assert.equal(upstreamO0['continue-on-error'],undefined);
   for (const [owner,shards] of Object.entries(shardJobs)) {
     const worker=job(value,owner);
     const role=owner.slice('native-'.length);
     const prerequisite=role && role+'-checks';
-    const expected=['ghc-o0','backends-suite',...(prerequisite?[prerequisite]:[])];
+    const expected=['ghc-o2','backends-suite',...(prerequisite?[prerequisite]:[])];
     assert.deepEqual(new Set(list(worker.needs)),new Set(expected));
     assert.deepEqual(worker.strategy.matrix.include.map(leg=>[leg.backend_shard,leg.suite,leg.optimization]).sort(),
-      shards.map(n=>[n,n===1?'routine':'backends-'+n,'0']).sort());
+      shards.map(n=>[n,n===1?'routine':'backends-'+n,'2']).sort());
     assert.deepEqual(Object.keys(worker.outputs).sort(),shards.map(n=>'shard_'+n).sort());
     if (!prerequisite) continue;
     const condition=worker.if.replace(/needs[.]([a-z]+-[a-z0-9-]+)/g,"needs['$1']");
     const jobStates=['success','failure','cancelled','skipped'];
     for (const producer of jobStates) for (const suite of jobStates) for (const prep of jobStates) {
       for (const receipt of ['passed','failed','',undefined]) for (const cancelled of [false,true]) {
-        const needs={'ghc-o0':{result:producer},'backends-suite':{result:suite},
+        const needs={'ghc-o2':{result:producer},'backends-suite':{result:suite},
           [prerequisite]:{result:prep,outputs:{verified:receipt}}};
         const success=()=>[producer,suite,prep].every(outcome=>outcome==='success');
         const usesStatus=/\b(?:success|failure|always|cancelled)\s*\(/.test(condition);
@@ -130,12 +133,14 @@ function verifyPartition(value) {
   }
   for (const role of preparationRoles) {
     const worker=job(value,role+'-checks');
-    assert.deepEqual(list(worker.needs),['ghc-o0']);
-    const [{suite,preparation,optimization,backend_shard}]=worker.strategy.matrix.include;
+    assert.deepEqual(list(worker.needs),['ghc-o2']);
+    const [{suite,preparation,optimization,backend_shard,optimizer_shard}]=worker.strategy.matrix.include;
     assert.equal(worker.strategy.matrix.include.length,1);
-    assert.deepEqual([suite,preparation,optimization,backend_shard],['checks-'+role,role,'0',0]);
+    assert.deepEqual([suite,preparation,optimization,backend_shard,optimizer_shard],['checks-'+role,role,'2',0,'']);
   }
-  assert.deepEqual(optimizer.strategy.matrix.include.map(leg=>[leg.suite,leg.optimization]),[['optimizer','2']]);
+  assert.deepEqual(optimizer.strategy.matrix.include.map(leg=>[leg.suite,leg.optimization,leg.optimizer_shard]),
+    optimizerShards.map(shard=>['optimizer-'+shard,'2',shard]));
+  assert.deepEqual(Object.keys(optimizer.outputs).sort(),optimizerShards.map(shard=>'optimizer_'+shard).sort());
   const legs=allLegs(value);
   for (const id of smokeJobs) {
     const worker=job(value,id);
@@ -143,24 +148,22 @@ function verifyPartition(value) {
     assert.deepEqual(worker.strategy.matrix.exclude || [],[]);
   }
   for (const event_name of ['pull_request','push','workflow_dispatch']) for (const windows_runtime_only of [false,true]) {
-    for (const id of ['native',...preparationRoles.map(role=>role+'-checks'),'optimizer']) {
+    for (const id of ['ghc-o0','ghc-o2','native',...preparationRoles.map(role=>role+'-checks'),'optimizer']) {
       assert.equal(selected(job(value,id),{github:{event_name,event:{pull_request:{labels:[]}}},inputs:{windows_runtime_only}}),
         event_name !== 'workflow_dispatch' || !windows_runtime_only);
     }
   }
   const install=actionStep(entry,'./.github/actions/shared-ghc-install');
-  const compile=command(value,'--bootstrap-only');
   const producer=command(value,'.producer_host ==');
   const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
-  const regeneration=command(value,'tools/shared/generate_builtin_evidence.py');
   const checkout=actionStep(entry,'actions/checkout');
   assert.equal(checkout.if,undefined);
-  for (const [installed,built,level] of [
-    [install,compile,'2'],
-    [actionStep(upstream,'./.github/actions/shared-ghc-install'),commandStep(upstream,'--bootstrap-only'),'0'],
-  ]) {
-    const owner=level==='2'?entry:upstream;
+  for (const [owner,level] of [[upstream,'2'],[upstreamO0,'0']]) {
+    const installed=actionStep(owner,'./.github/actions/shared-ghc-install');
+    const built=commandStep(owner,'--bootstrap-only');
+    const regeneration=commandStep(owner,'tools/shared/generate_builtin_evidence.py');
     assert.ok(owner.steps.indexOf(installed)<owner.steps.indexOf(built));
+    assert.ok(owner.steps.indexOf(built)<owner.steps.indexOf(regeneration));
     const restore=owner.steps.find(step=>step.with?.kind==='objects' && step.with?.operation==='restore');
     assert.ok(restore && owner.steps.indexOf(restore)<owner.steps.indexOf(built));
     for(const hit of ['true','false','']) {
@@ -172,55 +175,74 @@ function verifyPartition(value) {
       assert.deepEqual(calls,[{argv:hit==='true'?[...args,'--object-cache','/tmp/cache/prior-objects']:args}]);
       requireFailurePropagation(built.run,options,calls);
     }
+    for (const failed of [false,true]) for (const outcome of ['success','failure','skipped']) {
+      assert.equal(selected(regeneration,{steps:{[built.id]:{outcome}},failure:()=>failed}),failed && outcome==='failure');
+    }
+    const regenerationCalls=argvCalls(regeneration);
+    assert.equal(regenerationCalls.length,1);
+    const ownerSeconds=positive(owner['timeout-minutes'],'Job timeout')*60;
+    const regenStepSeconds=regeneration['timeout-minutes']===undefined?ownerSeconds:positive(regeneration['timeout-minutes'],'Step timeout')*60;
+    assert.ok(regenStepSeconds<=ownerSeconds);
+    const regenerationBudget=guard(regenerationCalls[0].argv,regenStepSeconds,true);
+    for (const [flag,expected] of [['--root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json']]) {
+      assert.equal(option(regenerationCalls[0].argv,flag),expected);
+    }
+    assert.ok(positive(option(regenerationCalls[0].argv,'--timeout'),'Generator timeout') < regenerationBudget,
+      'Generation must finish before its watchdog');
   }
-  assert.ok(entry.steps.indexOf(compile)<entry.steps.indexOf(regeneration));
   assert.ok(entry.steps.indexOf(receive)<entry.steps.indexOf(producer));
   assert.ok(entry.steps.indexOf(producer)<entry.steps.indexOf(command(value,'tools/performance/crate-query-graph/verify.py')));
   for (const leg of legs) {
-    assert.equal(selected(compile,{matrix:leg}),leg.optimization==='2');
-    assert.equal(selected(install,{matrix:leg}),leg.optimization==='2' || ['routine','parity'].includes(leg.preparation));
-    assert.equal(selected(receive,{matrix:leg}),leg.optimization==='0');
+    assert.equal(selected(install,{matrix:leg}),!!leg.optimizer_shard || ['routine','parity'].includes(leg.preparation));
+    assert.equal(selected(receive,{matrix:leg}),true);
     assert.equal(selected(producer,{matrix:leg}),true);
     const calls=argvCalls(producer,{matrix:leg},{commands:['jq']});
     assert.equal(calls.length,1);
     assert.deepEqual([calls[0].argv[0],calls[0].argv[1],calls[0].argv[3]],['jq','-e','.mlf-build/shared-ghc/receipt.json']);
     expectProducerQuery(calls[0].argv[2]);
     requireFailurePropagation(render(producer.run,{matrix:leg}),{commands:['jq']},calls);
-    for (const failed of [false,true]) for (const outcome of ['success','failure','skipped']) {
-      assert.equal(selected(regeneration,{...context(leg,{[compile.id]:outcome}),failure:()=>failed}),failed && outcome==='failure');
-    }
   }
-  const regenerationCalls=argvCalls(regeneration);
-  assert.equal(regenerationCalls.length,1);
-  const regenerationBudget=guard(regenerationCalls[0].argv,enclosingSeconds(value,regeneration),true);
-  for (const [flag,expected] of [['--root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json']]) {
-    assert.equal(option(regenerationCalls[0].argv,flag),expected);
-  }
-  assert.ok(positive(option(regenerationCalls[0].argv,'--timeout'),'Generator timeout') < regenerationBudget,
-    'Generation must finish before its watchdog');
   const routine=['tests/shared-host/run.py','tools/release/source-smoke.sh',
     'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
     'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py'];
-  const optimized=['tools/performance/patricia/run_integrated.py --suite p123','tools/performance/patricia/run_integrated.py --suite graph',
-    'tools/performance/patricia/run_integrated.py --suite validation','tools/performance/patricia/run_integrated.py --suite builtin',
-    'tools/performance/patricia/run_fingerprint.py','tools/performance/map-policy/run_controls.py',
-    'tools/performance/patricia/run_file_controls.py','tools/performance/patricia/run_controls.py','tools/performance/patricia/run_native.py',
-    'tools/performance/int64/run_llp64.py','tools/performance/int64/run_controls.py','tools/performance/crate-query-graph/verify.py',
-    'tools/performance/crate-query-graph/source_checks.py','tools/shared/test_source_context_cache.py','tools/shared/test_artifact_binary.py',
-    'tools/shared/test_recursive_managed.py','tools/shared/test_guest_framework.py','tools/shared/test_guest_state_laws.py',
-    'tools/shared/test_io_action_sharing.py','tools/shared/test_header_validation_adapter.py'];
+  const optimizedShards={
+    'tools/performance/patricia/run_integrated.py --suite p123':'patricia',
+    'tools/performance/patricia/run_integrated.py --suite graph':'patricia',
+    'tools/performance/patricia/run_integrated.py --suite validation':'patricia',
+    'tools/performance/patricia/run_integrated.py --suite builtin':'patricia',
+    'tools/performance/patricia/run_fingerprint.py':'patricia',
+    'tools/performance/patricia/run_file_controls.py':'patricia',
+    'tools/performance/patricia/run_controls.py':'patricia',
+    'tools/performance/patricia/run_native.py':'patricia',
+    'tools/performance/int64/run_llp64.py':'patricia',
+    'tools/performance/int64/run_controls.py':'patricia',
+    'tools/performance/map-policy/run_controls.py':'shapes',
+    'tools/performance/crate-query-graph/verify.py':'shapes',
+    'tools/performance/crate-query-graph/source_checks.py':'shapes',
+    'tools/shared/test_source_context_cache.py':'shapes',
+    'tools/shared/test_recursive_managed.py':'shapes',
+    'tools/shared/test_artifact_binary.py':'graphs',
+    'tools/shared/test_guest_framework.py':'graphs',
+    'tools/shared/test_guest_state_laws.py':'graphs',
+    'tools/shared/test_io_action_sharing.py':'graphs',
+    'tools/shared/test_header_validation_adapter.py':'graphs',
+  };
+  const optimized=Object.keys(optimizedShards);
   for (const leg of legs) {
     for (const name of routine) assert.equal(selected(command(value,name),{matrix:leg}),leg.preparation==='routine',name);
-    for (const name of optimized) assert.equal(selected(command(value,name),{matrix:leg}),String(leg.optimization)==='2',name);
-    if (!['checks-routine','optimizer'].includes(leg.suite)) continue;
-    const framework=command(value,'--output .mlf-build/framework-direct --suite '+(String(leg.optimization)==='0'?'all':'controls'));
+    for (const [name,shard] of Object.entries(optimizedShards)) {
+      assert.equal(selected(command(value,name),{matrix:leg}),leg.optimizer_shard===shard,name);
+    }
+    if (!['checks-routine','optimizer-shapes'].includes(leg.suite)) continue;
+    const isRoutine=leg.suite==='checks-routine';
+    const framework=command(value,'--output .mlf-build/framework-direct --suite '+(isRoutine?'all':'controls'));
     assert.equal(selected(framework,{matrix:leg}),true);
     const expected=['python3','tools/shared/test_framework_direct.py','--build-receipt','.mlf-build/shared-ghc/receipt.json',
-      '--output','.mlf-build/framework-direct','--suite',String(leg.optimization)==='0'?'all':'controls'];
+      '--output','.mlf-build/framework-direct','--suite',isRoutine?'all':'controls'];
     const calls=argvCalls(framework,{matrix:leg});
     assert.equal(calls.length,1);
     const argv=[...calls[0].argv];
-    if (String(leg.optimization)==='0') {
+    if (isRoutine) {
       assert.ok(positive(option(argv,'--suite-timeout'),'Framework timeout') < enclosingSeconds(value,framework),
         'The framework must finish before its enclosing timeout');
       argv.splice(argv.indexOf('--suite-timeout'),2);
@@ -232,7 +254,7 @@ function verifyPartition(value) {
     const step=command(value,script);
     const calls=argvCalls(step);
     for (const flags of [['-B'],['-O','-B']]) assert.equal(calls.filter(call=>JSON.stringify(call.argv)===JSON.stringify(['python3',...flags,script])).length,1);
-    for (const leg of legs) assert.equal(selected(step,{matrix:leg}),String(leg.optimization)==='2');
+    for (const leg of legs) assert.equal(selected(step,{matrix:leg}),leg.optimizer_shard==='graphs');
     assert.ok(entry.steps.indexOf(step) < entry.steps.indexOf(install));
   }
   const metadata=job(value,'metadata');
@@ -266,14 +288,14 @@ function verifyPartition(value) {
   for (const leg of legs) for (const cancelled of [false,true]) for (const state of states) {
     const enabled=!cancelled && state==='success';
     const ctx=context(leg,{[producer.id]:state,[campaign.id]:state,[drivers.id]:state,[receiveSuite.id]:state},cancelled);
-    assert.equal(selected(campaign,ctx),enabled && leg.optimization==='0');
+    assert.equal(selected(campaign,ctx),enabled && !leg.optimizer_shard);
     assert.equal(selected(parity,ctx),enabled && leg.preparation==='parity');
     assert.equal(selected(lifecycle,ctx),enabled && leg.preparation==='lifecycle');
     assert.ok(!drivers['continue-on-error']);
     assert.equal(selected(drivers,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(receiveSuite,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(backends,ctx),enabled && !!leg.backend_shard);
-    assert.equal(selected(indexvec,ctx),enabled && leg.optimization==='2');
+    assert.equal(selected(indexvec,ctx),enabled && leg.optimizer_shard==='graphs');
     for (const [step,prerequisite] of [[campaign,producer],[drivers,campaign],[parity,campaign],
                                       [lifecycle,campaign],[lifecycle,producer],[receiveSuite,campaign],[backends,receiveSuite],[backends,campaign]]) {
       if (state==='success') continue;
@@ -546,7 +568,7 @@ function verifyQualificationEvidence(value) {
 }
 function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
-  const names=['metadata','ghc-o0','backends-suite',...smokeJobs,'windows-runtime','build-runner','async-runtime','async-language','frozen-build-benchmark'];
+  const names=['metadata','ghc-o0','ghc-o2','backends-suite',...smokeJobs,'windows-runtime','build-runner','async-runtime','async-language','frozen-build-benchmark'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   for (const skipped of [false,true]) {
     const github={event_name:'pull_request',event:{pull_request:{labels:skipped?[{name:'ci:skip'}]:[]}}};
@@ -564,6 +586,7 @@ function verifyAggregate(value) {
     if (!skipped) {
       for (const [name,numbers] of Object.entries(shardJobs)) good[name].outputs=Object.fromEntries(numbers.map(n=>['shard_'+n,String(n)]));
       for (const role of preparationRoles) good[role+'-checks'].outputs={verified:'passed'};
+      good.optimizer.outputs={optimizer_stdlib:'stdlib',optimizer_patricia:'patricia',optimizer_graphs:'graphs',optimizer_shapes:'shapes'};
     }
     assert.equal(execute(good),0);
     for (const name of names) for (const status of statuses.filter(status=>status!==(skipped?'skipped':'success'))) {
@@ -574,15 +597,17 @@ function verifyAggregate(value) {
   }
 }
 function verifySharing(value) {
-  const upstream=job(value,'ghc-o0');
+  const upstreamO0=job(value,'ghc-o0');
+  const upstream=job(value,'ghc-o2');
   const entry=native(value);
   // Evaluate GitHub's hyphenated property names in the local JS expression model.
   const interpolate=(value,ctx)=>render(value.replace(/[.]([a-z]+-[a-z0-9-]+)/g,"['$1']"),ctx);
   const example={};
-  const pack=commandStep(upstream,'pack shared 0');
+  const pack=commandStep(upstream,'pack shared 2');
   const commands=argvCalls(pack,{},{commands:['cp','python3']}).map(call=>call.argv);
-  assert.deepEqual(commands.filter(argv=>argv[0]==='python3'),[['python3','-B','tools/release/ghc-snapshot.py','pack','shared','0']]);
-  assert.ok(!upstream.steps.some(step=>step.with?.kind==='prefix' && step.with?.operation==='save'));
+  assert.deepEqual(commands.filter(argv=>argv[0]==='python3'),[['python3','-B','tools/release/ghc-snapshot.py','pack','shared','2']]);
+  assert.ok(!upstreamO0.steps.some(step=>step.with?.kind==='prefix' && step.with?.operation==='save'));
+  assert.ok(upstream.steps.some(step=>step.with?.kind==='prefix' && step.with?.operation==='save'));
   example[pack.id]={outputs:{shared_digest:'shared-hash'}};
   const upload=upstream.steps.filter(step=>step.uses?.startsWith('actions/upload-artifact@') && !step.if);
   assert.equal(upload.length,1);
@@ -638,13 +663,13 @@ function verifySharing(value) {
   for (const outcome of ['success','failure','skipped']) for (const key of ['driver-key','']) {
     assert.equal(selected(driverSave,{steps:{[driverExport.id]:{outcome},[driverKey.id]:{outputs:{key}}}}),outcome==='success' && !!key);
   }
-  assert.deepEqual(mainRestore.with,{operation:'restore'});
-  assert.deepEqual(resolve(mainSave.with,{steps:suiteSteps}),{operation:'save','suite-digest':'suite-hash'});
+  assert.deepEqual(mainRestore.with,{operation:'restore',optimization:'2'});
+  assert.deepEqual(resolve(mainSave.with,{steps:suiteSteps}),{operation:'save',optimization:'2','suite-digest':'suite-hash'});
   assert.ok(!mainRestore.if);
   assert.ok(!scheduler.if && !scheduler['continue-on-error'] && !buildStep.if && !buildStep['continue-on-error']);
   const cacheDownload=actionStep(mainAction,'actions/cache/restore'),cacheSave=actionStep(mainAction,'actions/cache/save');
-  const cacheKeys=commandStep(mainAction,'keys suite 0'),cacheVerify=commandStep(mainAction,'restore suite 0');
-  const stage=commandStep(mainAction,'cp --'),authorize=commandStep(mainAction,'authorize suite 0');
+  const cacheKeys=commandStep(mainAction,'keys suite "$LEVEL"'),cacheVerify=commandStep(mainAction,'restore suite "$LEVEL"');
+  const stage=commandStep(mainAction,'cp --'),authorize=commandStep(mainAction,'authorize suite "$LEVEL"');
   const authority=actionStep(mainAction,'actions/upload-artifact');
   const mainOrder=[cacheKeys,cacheDownload,cacheVerify,stage,cacheSave,authorize,authority];
   assert.deepEqual(mainAction.steps,mainOrder);
@@ -654,15 +679,16 @@ function verifySharing(value) {
   assert.equal(cacheSave.uses,'actions/cache/save@'+cachePin);
   assert.equal(authority.uses,suiteUpload.uses);
   const cacheCtx={runner:{temp:'/workflow-test'},github:{token:'read-token',run_attempt:2},
-    inputs:{operation:'restore','suite-digest':'suite-hash'},
+    inputs:{operation:'restore',optimization:'2','suite-digest':'suite-hash'},
     steps:{keys:{outputs:{key:'exact',source:'matching-',family:'family-'}},restore:{outcome:'success',outputs:{'cache-matched-key':'matched'}}}};
   assert.deepEqual(resolve(cacheDownload.with,cacheCtx),{path:'/workflow-test/suite.zip',key:'exact','restore-keys':'matching-\nfamily-\n'});
   assert.deepEqual(resolve(cacheSave.with,cacheCtx),{path:'/workflow-test/suite.zip',key:'exact'});
   assert.equal(interpolate(authority.with.name,cacheCtx),'ghc-authority-suite-2');
   assert.equal(interpolate(authority.with.path,cacheCtx),'/workflow-test/suite-authority.json');
   assert.equal(interpolate(cacheKeys.env.OPERATION,cacheCtx),'restore');
-  assert.deepEqual(resolve(cacheVerify.env,cacheCtx),{MATCHED_KEY:'matched',GH_TOKEN:'read-token'});
-  assert.deepEqual(resolve(authorize.env,cacheCtx),{EXPECTED_SHA256:'suite-hash',CACHE_KEY:'exact'});
+  assert.equal(interpolate(cacheKeys.env.LEVEL,cacheCtx),'2');
+  assert.deepEqual(resolve(cacheVerify.env,cacheCtx),{MATCHED_KEY:'matched',GH_TOKEN:'read-token',LEVEL:'2'});
+  assert.deepEqual(resolve(authorize.env,cacheCtx),{EXPECTED_SHA256:'suite-hash',CACHE_KEY:'exact',LEVEL:'2'});
   for(const operation of ['restore','save']) for(const key of ['exact','']) for(const outcome of ['success','failure']) {
     assert.equal(selected(cacheDownload,{inputs:{operation},steps:{keys:{outcome,outputs:{key}}}}),operation==='restore' && outcome==='success' && !!key);
   }
@@ -686,7 +712,7 @@ function verifySharing(value) {
       }
     }
   }
-  const needs={'ghc-o0':{outputs},'backends-suite':{outputs:resolve(suite.outputs,{steps:suiteSteps})}};
+  const needs={'ghc-o2':{outputs},'backends-suite':{outputs:resolve(suite.outputs,{steps:suiteSteps})}};
   const env=resolve(entry.env,{needs});
   const suiteReceive=actionStep(entry,'./.github/actions/receive-backend-suite');
   const suiteInputs=resolve(suiteReceive.with,{env,needs});
@@ -719,7 +745,7 @@ function verifySharing(value) {
     assert.equal(calls[0].MLF_BUILD_RUNNER,toolset+'/mlf-build-runner');
     requireFailurePropagation(buildStep.run,buildOptions,calls);
     for (const [step,verb] of [[cacheKeys,'keys'],[cacheVerify,'restore'],[authorize,'authorize']]) {
-      assert.deepEqual(argvCalls(step),[{argv:['python3','-B','tools/release/ghc-snapshot.py',verb,'suite','0']}]);
+      assert.deepEqual(argvCalls(step,{},{env:{LEVEL:'2'}}),[{argv:['python3','-B','tools/release/ghc-snapshot.py',verb,'suite','2']}]);
     }
     assert.deepEqual(argvCalls(stage,{},{cwd:root,commands:['cp']}).map(c=>c.argv),[
       ['cp','--remove-destination','--no-target-directory','--','/workflow-test/backends-suite.zip','/workflow-test/suite.zip']]);
@@ -742,13 +768,13 @@ function verifySharing(value) {
   });
   const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
   assert.ok(!receive['continue-on-error']);
-  const inputs=resolve(receive.with,{env,matrix:{suite:'routine'}});
-  for (const id of smokeJobs.filter(id=>id!=='optimizer')) {
+  const inputs=resolve(receive.with,{env,matrix:{suite:'routine',optimizer_shard:'',preparation:''}});
+  for (const id of smokeJobs) {
     const worker=job(value,id);
-    const incoming=resolve(worker.env,{needs:id.endsWith('-checks')?{'ghc-o0':needs['ghc-o0']}:needs});
+    const incoming=resolve(worker.env,{needs:(id.endsWith('-checks') || id==='optimizer')?{'ghc-o2':needs['ghc-o2']}:needs});
     for (const matrix of worker.strategy.matrix.include) {
       const toolInputs=resolve(actionStep(worker,'./.github/actions/shared-ghc-receive').with,{env:incoming,matrix});
-      assert.deepEqual(toolInputs,{...inputs,install:['routine','parity'].includes(matrix.preparation)?'true':'false'});
+      assert.deepEqual(toolInputs,{...inputs,install:(matrix.optimizer_shard || ['routine','parity'].includes(matrix.preparation))?'true':'false'});
       if (matrix.backend_shard) assert.deepEqual(resolve(actionStep(worker,'./.github/actions/receive-backend-suite').with,{env:incoming}),suiteInputs);
     }
   }
@@ -756,14 +782,15 @@ function verifySharing(value) {
   const download=actionStep(action,'actions/download-artifact');
   assert.equal(interpolate(download.with['artifact-ids'],{inputs}),'shared-id');
   assert.ok(!download.if && !download['continue-on-error'] && !download.with['run-id']);
-  const unpack=commandStep(action,'unpack shared 0');
+  const unpack=commandStep(action,'unpack shared "$LEVEL"');
   assert.equal(interpolate(unpack.env.EXPECTED_SHA256,{inputs}),'shared-hash');
+  assert.equal(interpolate(unpack.env.LEVEL,{inputs}),'2');
   assert.ok(action.steps.indexOf(download)<action.steps.indexOf(unpack));
   assert.ok(!unpack.if && !unpack['continue-on-error']);
   for(const install of ['true','false']) {
-    const options={commands:['python3','cp','rm'],env:{LIVE_SDK:install,RUNNER_TEMP:'/tmp/cache'}};
+    const options={commands:['python3','cp','rm'],env:{LIVE_SDK:install,LEVEL:'2',RUNNER_TEMP:'/tmp/cache'}};
     const calls=argvCalls(unpack,{},options);
-    const argv=['python3','-B','tools/release/ghc-snapshot.py','unpack','shared','0'];
+    const argv=['python3','-B','tools/release/ghc-snapshot.py','unpack','shared','2'];
     assert.deepEqual(calls[0].argv,install==='true'?[...argv,'--check-installed']:argv);
     requireFailurePropagation(unpack.run,options,calls);
   }

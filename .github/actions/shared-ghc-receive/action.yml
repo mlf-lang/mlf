@@ -1,9 +1,13 @@
-name: Receive the O0 producer
+name: Receive the shared producer
 description: Restore the executable producer authorized by the upstream job
 inputs:
   install:
     description: Whether this consumer has its own verified installation
     required: true
+  optimization:
+    description: GHC optimization level of the upstream producer
+    required: false
+    default: '2'
   shared-id:
     required: true
     description: Current producer build artifact ID
@@ -24,7 +28,7 @@ runs:
       env:
         SHARED_ID: ${{ inputs.shared-id }}
       run: '[[ "$SHARED_ID" =~ ^[1-9][0-9]*$ ]]'
-    - name: Download the O0 producer and evidence
+    - name: Download the shared producer and evidence
       uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
       with:
         artifact-ids: ${{ inputs.shared-id }}
@@ -34,11 +38,12 @@ runs:
       env:
         EXPECTED_SHA256: ${{ inputs.shared-digest }}
         LIVE_SDK: ${{ inputs.install }}
+        LEVEL: ${{ inputs.optimization }}
       run: |
         if [[ "$LIVE_SDK" == true ]]; then
-          python3 -B tools/release/ghc-snapshot.py unpack shared 0 --check-installed
+          python3 -B tools/release/ghc-snapshot.py unpack shared "$LEVEL" --check-installed
         else
-          python3 -B tools/release/ghc-snapshot.py unpack shared 0
+          python3 -B tools/release/ghc-snapshot.py unpack shared "$LEVEL"
           cp .mlf-build/shared-ghc/ghc-install-cleanup.json .mlf-build/ghc-install-cleanup.json
         fi
         rm -f -- "$RUNNER_TEMP/shared.tar.gz"
