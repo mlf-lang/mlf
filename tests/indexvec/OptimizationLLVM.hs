@@ -520,6 +520,8 @@ demandedApplicationChecks = do
   check "a selected callback can return its next application to the forcing loop" True
     (isInfixOf allocated branch && not (isInfixOf demanded branch))
   check "a demanded unknown call uses the closure entry" True (isInfixOf demanded single)
+  check "demanded application fast-paths CLOSURE_MULTI (tag 41) alongside CLOSURE (tag 5)" True
+    ("icmp eq i32 %tag, 5" `isInfixOf` single && "icmp eq i32 %tag, 41" `isInfixOf` single)
   check "each demanded operand in a curried spine is applied" 2
     (length (filter (isInfixOf demanded) (lines double)))
   check "a suspended application still has its sharing cell" True (isInfixOf allocated suspended)
@@ -547,8 +549,12 @@ multiApplyChecks = do
       -- 2. 1-arg and 5-arg workers stay on @mlf_closure without @mlf_closure_multi.
       worker1 = lams [1] (T.XELet (name 20) (lams [30] (sumVars [1,30])) (var 20))
       worker5 = lams [1] (T.XELet (name 20) (lams [30,31,32,33,34] (sumVars [1,30,31,32,33,34])) (var 20))
-      -- 3. Anonymous multi-arg XEAbs stays on @mlf_closure (zero multiCallbackDesc IR bloat).
+      -- 3. Anonymous multi-arg XEAbs within arity 2..4 and width <= 1 emits CLOSURE_MULTI;
+      -- wider captures (width >= 2) or arity >= 5 stay on @mlf_closure.
       anon2 = lams [1,2] (add (var 1) (var 2))
+      anon2Cap1 = T.XEAbs (name 1) (T.XEApp (T.XEConstructor "Box") (lams [2,3] (sumVars [1,2,3])))
+      anon2Cap2 = T.XEAbs (name 1) (T.XELet (name 2) (add (var 1) (T.XEInt 1)) (lams [3,4] (sumVars [1,2,3,4])))
+      anon5 = lams [1,2,3,4,5] (sumVars [1,2,3,4,5])
       -- 4. Demanded 1/2/3/4/6-arg generic calls use register mlf_apply1..4 (no alloca / mlf_apply_n).
       call1 = lams [1,2] (apps (var 1) [var 2])
       call2 = lams [1,2,3] (apps (var 1) [var 2, var 3])
@@ -557,12 +563,16 @@ multiApplyChecks = do
       call6 = lams [1..7] (apps (var 1) (map var [2..7]))
       -- 5. Suspended multi-arg call in a constructor field stays lazy via @mlf_application.
       suspended2 = lams [1,2,3] (T.XEApp (T.XEConstructor "Box") (apps (var 1) [var 2, var 3]))
-  wide <- ir (lams [1,2] (T.XELet (name 20) (lams [30,31] (sumVars [1,2,30,31])) (var 20)))
+  wide <- ir (T.XEAbs (name 1) (T.XELet (name 2) (add (var 1) (T.XEInt 1)) (T.XELet (name 20) (lams [30,31] (prim T.PIfThenElse [prim T.PEqInt [var 30,T.XEInt 0],var 1,var 2])) (var 20))))
+  wide3 <- ir (T.XEAbs (name 1) (T.XELet (name 2) (add (var 1) (T.XEInt 1)) (T.XELet (name 20) (lams [30,31,32] (prim T.PIfThenElse [prim T.PEqInt [var 30,T.XEInt 0],var 1,var 2])) (var 20))))
   w2 <- ir worker2
   w4 <- ir worker4
   w1 <- ir worker1
   w5 <- ir worker5
   a2 <- ir anon2
+  a2c1 <- irBox anon2Cap1
+  a2c2 <- ir anon2Cap2
+  a5 <- ir anon5
   c1 <- ir call1
   c2 <- ir call2
   c3 <- ir call3
@@ -603,14 +613,30 @@ multiApplyChecks = do
           ret:transfer:_ -> "tail call ptr @mlf.worker." `isInfixOf` transfer &&
                             words ret == ["ret","ptr",head (words transfer)]
           _ -> False)
-  check "wide captures fall back to ordinary closure" False
-    ("call ptr @mlf_closure_multi(" `isInfixOf` wide)
+  check "2-capture 2-arg escaping worker fits Win64 register budget and emits @mlf_closure_multi" True
+    ("call ptr @mlf_closure_multi(" `isInfixOf` wide &&
+     case entries wide of
+       [body] -> any ("= tail call ptr @mlf.worker." `isInfixOf`) body
+       _ -> False)
+  check "wide captures exceeding 4 total args fall back to ordinary closure" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` wide3)
   check "1-arg escaping worker stays on @mlf_closure" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` w1)
   check "5-arg escaping worker stays on @mlf_closure" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` w5)
-  check "anonymous multi-arg XEAbs omits @mlf_closure_multi" False
-    ("call ptr @mlf_closure_multi(" `isInfixOf` a2)
+  check "0-capture 2-arg anonymous XEAbs emits @mlf_closure_multi with null env and direct descriptor" True
+    ("call ptr @mlf_closure_multi(" `isInfixOf` a2 &&
+     ", ptr null, ptr @mlf.multi.desc." `isInfixOf` a2 &&
+     "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.code." `isInfixOf` a2)
+  check "1-capture 2-arg anonymous XEAbs emits @mlf_closure_multi with musttail entry" True
+    ("call ptr @mlf_closure_multi(" `isInfixOf` a2c1 &&
+     case entries a2c1 of
+       [body] -> any ("musttail call ptr @mlf.code." `isInfixOf`) body
+       _ -> False)
+  check "2-capture anonymous XEAbs stays on @mlf_closure" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` a2c2)
+  check "5-arg anonymous XEAbs stays on @mlf_closure" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` a5)
   check "demanded 1-arg generic call emits @mlf_apply1 without @mlf_application" True
     ("call ptr @mlf_apply1(" `isInfixOf` c1 && not ("call ptr @mlf_application(" `isInfixOf` c1))
   check "demanded 2-arg generic call emits @mlf_apply2 without @mlf_application" True
