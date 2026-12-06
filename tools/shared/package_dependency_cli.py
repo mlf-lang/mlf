@@ -531,9 +531,13 @@ def verify_named_hotspot_workers(contract, llvm_text):
         if layout_m:
             cur = layouts[layout_m.group(0)]
             continue
-        closures = re.findall(r'call ptr @mlf_closure\(ptr (@mlf\.[a-z]+\.\d+)', body)
+        closures = re.findall(r'call ptr @mlf_closure(?:_multi)?\(ptr (@mlf\.[a-z]+\.\d+)', body)
         if len(closures) == 1 and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
             cur = closures[0]
+            continue
+        tails = re.findall(r'tail call ptr (@mlf\.[a-z]+\.\d+)\(', body)
+        if len(tails) == 1 and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
+            cur = tails[0]
             continue
         factory = body
         break
