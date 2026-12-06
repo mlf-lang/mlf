@@ -1,0 +1,82 @@
+name: AIHC vs GHC fair benchmark (D8)
+# Isolated single-runner fair comparison of GHC 9.14.1 (-O0/-O2, -j1/-j4) vs
+# AIHC v0.3.4 (-O0/-O1/-O2, -N1/-N4) on the pinned frozen MLF compiler closure
+# (108 shared modules + Main.hs), followed by compiled `emlf` runtime & output
+# SHA-256 equivalence verification.
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/aihc-vs-ghc-fair-bench-20261206]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: aihc-vs-ghc-fair-bench-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  fair-benchmark:
+    name: AIHC vs GHC fair benchmark (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned GHC 9.14.1 and host libraries
+        uses: ./.github/actions/shared-ghc-install
+      - name: Install pinned AIHC v0.3.4 and extra dev headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y libffi-dev zlib1g-dev
+          mkdir -p "$RUNNER_TEMP/aihc-bin"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/aihc.gz" \
+            https://github.com/ai-haskell-compiler/aihc/releases/download/v0.3.4/aihc-0.3.4-linux-amd64.gz
+          echo "969ad964af6b9b4dd749d12440e5036d1b1b37de89cc40632b0d775879ad906f  $RUNNER_TEMP/aihc.gz" | sha256sum -c -
+          gzip -dc "$RUNNER_TEMP/aihc.gz" > "$RUNNER_TEMP/aihc-bin/aihc"
+          chmod +x "$RUNNER_TEMP/aihc-bin/aihc"
+          rm -f "$RUNNER_TEMP/aihc.gz"
+          echo "$RUNNER_TEMP/aihc-bin" >> "$GITHUB_PATH"
+          lscpu
+          free -h
+          df -h
+          ghc --version
+          which hsc2hs
+          "$RUNNER_TEMP/aihc-bin/aihc" --help
+      - name: Run fair same-runner AIHC vs GHC benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/performance/frozen-build/aihc_vs_ghc_fair_bench.py \
+            --config tools/performance/frozen-build/config.json \
+            --output "$RUNNER_TEMP/aihc-vs-ghc-bench" \
+            --ghc "$(command -v ghc)" \
+            --aihc "$RUNNER_TEMP/aihc-bin/aihc" \
+            --clang "$(command -v clang)" \
+            --phase1-timeout 1800 \
+            --phase2-timeout 1800 \
+            --setup-timeout 1200 \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload raw benchmark receipts and logs
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: aihc-vs-ghc-fair-bench-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/aihc-vs-ghc-bench/report.json
+            ${{ runner.temp }}/aihc-vs-ghc-bench/summary.md
+            ${{ runner.temp }}/aihc-vs-ghc-bench/host-info.json
+            ${{ runner.temp }}/aihc-vs-ghc-bench/lscpu.txt
+            ${{ runner.temp }}/aihc-vs-ghc-bench/setup/**/*.log
+            ${{ runner.temp }}/aihc-vs-ghc-bench/setup/**/*.stdout
+            ${{ runner.temp }}/aihc-vs-ghc-bench/setup/**/*.stderr
+            ${{ runner.temp }}/aihc-vs-ghc-bench/phase1/**/*.stdout
+            ${{ runner.temp }}/aihc-vs-ghc-bench/phase1/**/*.stderr
+            ${{ runner.temp }}/aihc-vs-ghc-bench/phase2/**/*.stdout
+            ${{ runner.temp }}/aihc-vs-ghc-bench/phase2/**/*.stderr
+            ${{ runner.temp }}/aihc-vs-ghc-bench/phase2/**/*.queries
+            ${{ runner.temp }}/aihc-vs-ghc-bench/phase2/**/*.diff
