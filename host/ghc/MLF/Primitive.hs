@@ -6,8 +6,6 @@
 module MLF.Primitive
   ( Int, Integer, Bool(..), Double, Char, IO, IOError, String, ST, STArray, IOWorld, Functor(..), Applicative(..), Monad(..), MonadFail(..), IsString(..), Eq(..), IntArray, DoubleArray, ByteArray, IntTable, AsyncScope, Completion, AsyncSubscription
   , HasCallStack, CallStack, callStack, prettyCallStack
-  , MLFHasCallStack, MLFCallStack, MLFStackFrame(..), MLFStackEvidence(..)
-  , mlfEmptyCallStack, mlfPushCallStack, mlfPrettyCallStack, mlfIOErrorWithStack
   , textToChars, textFromChars, charCode, charFromCode
   , userError, ioError, catchIOError, ioeGetErrorString
   , ioReturn, ioBind, putStr, putStrLn, getLine, printInt, concatString, concatStringList, packStringFields
@@ -38,7 +36,6 @@ import GHC.Exts (RealWorld)
 import Data.String (IsString(..))
 import GHC.Stack (HasCallStack, CallStack, callStack, prettyCallStack)
 import System.IO.Error (ioError)
-import MLF.Host.Base (MLFHasCallStack, MLFCallStack, MLFStackFrame(..), MLFStackEvidence(..))
 import MLF.Host.Base (Int, Integer, Bool(..), Double, IO, String, ST, STArray)
 import MLF.Host.IO (IntArray, DoubleArray, ByteArray, IntTable)
 import MLF.Host.Async (AsyncScope, Completion, AsyncSubscription)
@@ -48,15 +45,6 @@ import qualified MLF.Host.Async as Async
 
 -- The standard classes above are imported unchanged, including the pinned
 -- MonadFail/ioError HasCallStack constraints and GHC.Stack public identities.
-mlfEmptyCallStack :: MLFCallStack
-mlfEmptyCallStack = Base.v_emptyCallStack
-mlfPushCallStack :: MLFStackFrame -> MLFCallStack -> MLFCallStack
-mlfPushCallStack = Base.v_pushCallStack
-mlfPrettyCallStack :: MLFCallStack -> [Char]
-mlfPrettyCallStack = Base.v_prettyCallStack
-mlfIOErrorWithStack :: IOError -> MLFCallStack -> IO a
-mlfIOErrorWithStack = IO.v_ioErrorWithStack
-
 textToChars :: String -> [Char]
 textToChars = Base.v_textToChars
 textFromChars :: [Char] -> String
