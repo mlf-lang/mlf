@@ -14,6 +14,11 @@ import re
 import shlex
 import subprocess
 
+try:
+    import resource
+except ImportError:
+    resource = None
+
 from test_direct import CommandRunner, authenticate_build, sha
 from test_native_string_index import local_c_closure, require, resolve_tool
 
@@ -26,6 +31,43 @@ CAPTURED_STEP = FIXTURE.with_name('captured-step.emlf')
 GC_DRIVER = ROOT / 'tools/shared/fixtures/native/ordinary_tail_gc.c'
 FORCE_DRIVER = GC_DRIVER.with_name('force_worker_gc.c')
 NONRETURNING = 'let rec { loop x = loop x } in do { putStrLn "forcing"; printInt (loop 0) }'
+MULTI_DEMAND = """data Box = Box (Int -> Int -> Int)
+
+applyOne box a b =
+  case box of {
+    Box f ->
+      let partial = f a in
+      partial b
+  }
+
+applyTwo box a b =
+  case box of {
+    Box f -> f a b
+  }
+
+loop box mode n acc =
+  if eqInt n 0 then acc
+  else
+    let delta = if eqString mode "partial" then applyOne box n 1 else applyTwo box n 1 in
+    let next = addInt acc delta in
+    seq next (loop box mode (subInt n 1) next)
+
+make0 dummy =
+  let f = \\x y -> addInt (mulInt x 2) y in
+  Box f
+
+make1 cap =
+  let f = \\x y -> addInt cap (addInt (mulInt x 2) y) in
+  Box f
+
+main = ioBind (getArg 0) (\\kind ->
+       ioBind (getArg 1) (\\mode ->
+       ioBind (getArg 2) (\\count ->
+       ioBind (getArg 3) (\\cap ->
+         let box = if eqString kind "zero" then make0 0 else make1 (readInt cap) in
+         printInt (loop box mode (readInt count) 0)))))
+"""
+EIGHT_MIB = 8 * 1024 * 1024
 
 
 def cases():
@@ -143,6 +185,37 @@ def observe_nonreturning(runner, binary):
             binary.name + ' did not remain live after reaching the recursive demand')
 
 
+def check_multi_closure_ir(ir):
+    require(re.search(r'call ptr @mlf_closure_multi\(ptr @mlf\.code\.\d+, ptr null, ptr @mlf\.multi\.desc\.\d+\)', ir),
+            'missing 0-capture CLOSURE_MULTI allocation')
+    require(re.search(r'call ptr @mlf_closure_multi\(ptr @mlf\.code\.\d+, ptr %\w+, ptr @mlf\.multi\.desc\.\d+\)', ir),
+            'missing 1-capture CLOSURE_MULTI allocation')
+    require('call ptr @mlf_apply1(' in ir and 'call ptr @mlf_apply2(' in ir,
+            'missing demanded single-arg and saturated multi-closure calls')
+    entries = re.findall(r'^define private ptr @(mlf\.multi\.\d+)\(([^)]+)\)[^\n]*\n(.*?)^\}',
+                         ir, re.M | re.S)
+    require(any('musttail call ptr @mlf.code.' in body for _, _, body in entries),
+            'missing musttail multi entry for 1-capture anonymous CLOSURE_MULTI')
+
+
+def run_bounded_stack(runner, name, command, expected, limit_bytes=EIGHT_MIB):
+    def bound():
+        if resource is None or not hasattr(resource, 'RLIMIT_STACK'):
+            return
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        target = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
+        if soft == resource.RLIM_INFINITY or soft > target:
+            resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
+
+    completed = subprocess.run([str(part) for part in command], cwd=runner.root,
+                               capture_output=True, timeout=120,
+                               preexec_fn=bound if resource is not None else None)
+    require(completed.returncode == 0 and completed.stdout == expected and completed.stderr == b'',
+            f'{name} failed under bounded 8 MiB stack: rc={completed.returncode} '
+            f'stdout={completed.stdout!r} stderr={completed.stderr!r}')
+    runner.receipt['multi_closure_cases'].append(name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', required=True)
@@ -157,7 +230,7 @@ def main():
     record = {'complete': False, 'status': 'running', 'commands': [], 'inputs': {},
               'artifacts': {}, 'cases': [], 'gc_cases': [], 'nonreturning_cases': [], 'force_cases': [],
               'scope': 'ordinary boxed worker tail returns and retained heap graphs',
-              'continuation_cases': [],
+              'continuation_cases': [], 'multi_closure_cases': [],
               'full_corpus_qualification': False, 'native_toolchain_closure_complete': False,
               'compiler_source_provenance_authenticated': False}
 
@@ -223,6 +296,13 @@ define ptr @audit_force(ptr %operand) {
         continuation_ir = output / 'continuation.ll'
         continuation_ir.write_bytes(runner.run('emit-continuation',
             [compiler, '--no-prelude', '--emit-llvm-gc', CONTINUATION], timeout=240).stdout)
+        multi_source = output / 'multi-demand.emlf'
+        multi_source.write_text(MULTI_DEMAND)
+        multi_ir_text = runner.run('emit-multi-demand',
+            [compiler, '--no-prelude', '--emit-llvm-gc', multi_source], timeout=240).stdout.decode()
+        check_multi_closure_ir(multi_ir_text)
+        multi_ir = output / 'multi-demand.ll'
+        multi_ir.write_text(multi_ir_text)
         record['checked_optimizations'] = []
         for level in ['0', '2']:
             binary = output / ('native-O' + level)
@@ -242,6 +322,17 @@ define ptr @audit_force(ptr %operand) {
                                expected=f'{expected}\n'.encode(), timeout=120)
                     record['continuation_cases'].append(name)
             record['artifacts'][str(continuation)] = sha(continuation)
+            multi_binary = output / ('multi-demand-O' + level)
+            runner.run('link-multi-demand-O' + level, [clang, '-O' + level, '-Wno-override-module',
+                       multi_ir, runtime, archive, *libraries, '-lm', '-lpthread', '-ldl',
+                       '-o', multi_binary], timeout=120)
+            for kind, cap, expected in [('zero', 0, 100000 * 100002), ('one', 7, 100000 * 100009)]:
+                for mode in ('partial', 'saturated'):
+                    name = f'multi-{kind}-{mode}-100000-O{level}'
+                    run_bounded_stack(runner, name,
+                                      [multi_binary, kind, mode, '100000', str(cap)],
+                                      f'{expected}\n'.encode())
+            record['artifacts'][str(multi_binary)] = sha(multi_binary)
             gc_binary = output / ('gc-O' + level)
             runner.run('link-gc-O' + level, [clang, '-O' + level, '-Wno-override-module',
                        '-I' + str(gc / 'include'), gc_llvm, GC_DRIVER, runtime, archive,
@@ -290,11 +381,11 @@ define ptr @audit_force(ptr %operand) {
             record['checked_optimizations'].append('native-o' + level)
             for path in [binary, gc_binary, divergent_binary]:
                 record['artifacts'][str(path)] = sha(path)
-        for path in [llvm, gc_llvm, force_llvm, padded, continuation_ir, runtime]:
+        for path in [llvm, gc_llvm, force_llvm, padded, continuation_ir, multi_source, multi_ir, runtime]:
             record['artifacts'][str(path)] = sha(path)
         require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
                 len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8 and
-                len(record['continuation_cases']) == 12,
+                len(record['continuation_cases']) == 12 and len(record['multi_closure_cases']) == 8,
                 'execution inventory differs')
         record.update(complete=True, status='passed')
     except BaseException as error:
@@ -304,7 +395,7 @@ define ptr @audit_force(ptr %operand) {
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             require(sha(path) == digest, 'input/artifact changed: ' + path)
         save()
-    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force and 12 continuation controls)')
+    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force, 12 continuation and 8 multi-closure controls)')
 
 
 if __name__ == '__main__':
