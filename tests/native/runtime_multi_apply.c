@@ -188,7 +188,7 @@ static const MlfMultiDesc bad_arity5_desc = { 5, { .enter2 = add2_multi } };
 static const MlfMultiDesc null_enter3_desc = { 3, { .enter3 = NULL } };
 
 int main(int argc, char **argv) {
-    mlf_require_runtime_v6_abi();
+    mlf_require_runtime_v7_abi();
     assert(sizeof(MlfMultiDesc) == 16);
     const char *mode = argc >= 2 ? argv[1] : "success";
     if (!strcmp(mode, "null-desc")) {

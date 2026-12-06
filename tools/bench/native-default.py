@@ -114,7 +114,7 @@ def main():
      if len(owners)!=len(set(owners)) or sorted(owners)!=sorted(selected) or not any(row['dependency']=='runtime' and row['mode']=='native' for row in decisions): raise ValueError('invalid selected dependency inventory '+name)
      installed={row['contract']['crate_id']:row for row in installation['providers']}
      objects=[{'path':row['path'],'sha256':row['sha256']} for row in providers]
-     if any(installed[row['dependency']]['object']!=objects[index] or installed[row['dependency']]['contract']['export_abi']!='mlf-crate-boxed/1' for index,row in enumerate(providers)): raise ValueError('selected provider contract differs '+name)
+     if any(installed[row['dependency']]['object']!=objects[index] or installed[row['dependency']]['contract']['export_abi']!='mlf-crate-boxed/2' for index,row in enumerate(providers)): raise ValueError('selected provider contract differs '+name)
      expected=[*objects,installation['runtime']]
      if receipt['link_objects']!=expected or any(sha(row['path'])!=row['sha256'] for row in expected): raise ValueError('native link input differs '+name)
      if [x['phase'] for x in cmds]!=['llvm','link'] or any(x['exit_code']!=0 for x in cmds): raise ValueError('invalid stages '+name)

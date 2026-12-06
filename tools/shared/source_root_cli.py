@@ -301,7 +301,7 @@ def check_installed_root(runner, compiler):
     receipt = work / 'native-build/receipt.json'
     installation = json.loads(runner.run('installed-info', [compiler, '--native-install-info']).stdout)
     require(installation['format'] == 'MLF-NATIVE-INSTALLATION-1'
-            and installation['export_abi'] == 'mlf-crate-boxed/1',
+            and installation['export_abi'] == 'mlf-crate-boxed/2',
             'installation does not use the generic native crate contract')
     runtime = installation['runtime']
     argv = [compiler, '-i', work]

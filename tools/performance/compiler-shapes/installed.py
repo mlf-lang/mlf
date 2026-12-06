@@ -431,7 +431,7 @@ def main():
                         and any(row["dependency"] == "runtime" and row["mode"] == "native"
                                 for row in receipt["dependency_modes"])
                         and all(installed[row["dependency"]]["object"] == objects[index]
-                                and installed[row["dependency"]]["contract"]["export_abi"] == "mlf-crate-boxed/1"
+                                and installed[row["dependency"]]["contract"]["export_abi"] == "mlf-crate-boxed/2"
                                 for index, row in enumerate(providers))
                         and all(sha(row["path"]) == row["sha256"]
                                 and receipt["commands"][1]["command"].count(row["path"]) == 1

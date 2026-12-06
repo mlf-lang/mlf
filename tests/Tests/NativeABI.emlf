@@ -225,10 +225,17 @@ directPrimCtor = H.withScratch (\directory -> do
   check directory binary "success" 0 "runtime s1 direct prim/ctor: all checks passed\n" ""
   S.mapM_ (\((,) mode reason) -> check directory binary mode 1 "" ("Runtime: " ++ reason ++ "\n")) ((:) ((,) "over-prim-1" "application of a non-function") ((:) ((,) "over-prim-2" "application of a non-function") ((:) ((,) "over-prim-2-left-err" "missing runtime value") ((:) ((,) "over-ctor-1" "application of a non-function") ((:) ((,) "over-ctor-2" "application of a non-function") ((:) ((,) "over-ctor-3" "constructor overapplication") ((:) ((,) "over-ctor-3-from-pap" "constructor overapplication") ((:) ((,) "seq-first-poison" "missing runtime value") []))))))))) profiles)
 
+staticRoots :: IO ()
+staticRoots = H.withScratch (\directory -> do
+ let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DGC_DEBUG_REPLACEMENT" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) []))))
+ S.mapM_ (\macros -> do
+  binary <- compile directory "tests/native/runtime_static_roots.c" macros
+  check directory binary "" 0 "runtime static roots: mlf_register_roots and env==NULL closures passed\n" "") profiles)
+
 suite :: [] ((,) String (IO ()))
-suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
+suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
  ((:) ((,) "test_runtime_constructor_allocation_and_cleanup" allocation)
  ((:) ((,) "test_runtime_constructor_fields_and_update_spines" values)
  ((:) ((,) "test_real_console_raw_input_matches_native_bytes_and_eof" rawConsole)
  ((:) ((,) "test_mlf_counts_every_window_and_distinct_key_in_all_seven_tables" allTables)
- ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) []))))))))
+ ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) [])))))))))

@@ -520,7 +520,8 @@ def verify_named_hotspot_workers(contract, llvm_text):
         m.group(1): m.group(2)
         for m in re.finditer(r'(@mlf\.curry\.layout\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+)', llvm_text)
     }
-    cur = '@mlf.code.1'
+    init_entry = re.search(r'%root = call ptr (@mlf\.[a-z]+\.\d+)\(ptr null, ptr null\)', llvm_text)
+    cur = init_entry.group(1) if init_entry else '@mlf.code.0'
     factory = None
     for _ in range(512):
         body = defs.get(cur)
@@ -1290,3 +1291,179 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
             raise ValueError(f'tampered padded provider did not fail SHA check: {p_res.stderr!r}')
     finally:
         p_mlfco.write_bytes(p_orig)
+
+
+def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):
+    """Exercise Stage 1B emitMixed (IR<->native) + Bomb 1 laziness, sibling panic & untaken branch."""
+    work = runner.root
+
+    def manifest(name, **fields):
+        directory = work / name
+        directory.mkdir(parents=True, exist_ok=True)
+        data = dict(format=1, name=name, version='0.1.0', **fields)
+        path = directory / 'mlf-package.json'
+        path.write_text(json.dumps(data, indent=2) + '\n')
+        return path
+
+    def check(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    runner_path = work / 'mlf-build-runner'
+    runner.run('stage1b-mixed-runner', [clang, '-O2', '-std=c11', root / 'runtime/mlf_build_runner.c',
+                                        '-o', runner_path])
+    compiler = tools / 'emlf'
+    manager = tools / 'mlfpkg'
+
+    def mlfpkg(label, source, cache, directory, *action):
+        return runner.run(
+            label,
+            [manager, '--manifest', source, '--compiler', compiler, '--clang', clang,
+             '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+             '--build-dir', directory, '--cache-dir', cache, '--jobs', '1', *action],
+            overrides={'MLF_BUILD_RUNNER': str(runner_path)},
+            timeout=300,
+        )
+
+    base_m = manifest('base', library={'modules': {'Base': 'Base.emlf'}})
+    (base_m.parent / 'Base.emlf').write_text(
+        'module Base (baseVal, baseBoom, baseAdd) where\n'
+        'baseVal :: Int\n'
+        'baseVal = 10\n'
+        'baseBoom :: Int\n'
+        'baseBoom = panic "base-boom"\n'
+        'baseAdd :: Int -> Int\n'
+        'baseAdd x = addInt x 3\n'
+    )
+    mid_m = manifest('mid', library={'modules': {'Mid': 'Mid.emlf'}},
+                     dependencies={'base': {'path': '../base'}})
+    (mid_m.parent / 'Mid.emlf').write_text(
+        'module Mid (midOk, midLazyAdd, midBoom) where\n'
+        'import qualified Base\n'
+        'midOk :: Int -> Int\n'
+        'midOk x = Base.baseAdd (addInt x Base.baseVal)\n'
+        'midLazyAdd :: Int\n'
+        'midLazyAdd = addInt Base.baseBoom 1\n'
+        'midBoom :: Int\n'
+        'midBoom = panic "mid-boom"\n'
+    )
+    top_m = manifest('top', library={'modules': {'Top': 'Top.emlf'}},
+                     dependencies={'mid': {'path': '../mid'}})
+    (top_m.parent / 'Top.emlf').write_text(
+        'module Top (topOk, topTriggerLazy, topBoom) where\n'
+        'import qualified Mid\n'
+        'topOk :: Int -> Int\n'
+        'topOk x = addInt (Mid.midOk x) 7\n'
+        'topTriggerLazy :: Int\n'
+        'topTriggerLazy = Mid.midLazyAdd\n'
+        'topBoom :: Int\n'
+        'topBoom = panic "top-boom"\n'
+    )
+    cold_m = manifest('cold', library={'modules': {'Cold': 'Cold.emlf'}},
+                      dependencies={'base': {'path': '../base'}})
+    (cold_m.parent / 'Cold.emlf').write_text(
+        'module Cold (coldVal, coldBoom) where\n'
+        'import qualified Base\n'
+        'coldVal :: Int\n'
+        'coldVal = addInt Base.baseVal 90\n'
+        'coldBoom :: Int\n'
+        'coldBoom = panic "cold-boom"\n'
+    )
+    app_m = manifest('app', executables={'probe': {'main': 'Main.emlf'}},
+                     dependencies={'base': {'path': '../base'}, 'mid': {'path': '../mid'},
+                                   'top': {'path': '../top'}, 'cold': {'path': '../cold'}})
+    (app_m.parent / 'Main.emlf').write_text(
+        'module Main where\n'
+        'import qualified Top\n'
+        'import qualified Cold\n'
+        'main = do\n'
+        '  n <- getArgCount\n'
+        '  if eqInt n 0\n'
+        '    then printInt (Top.topOk 5)\n'
+        '    else do\n'
+        '      mode <- getArg 0\n'
+        '      if eqString mode "cold"\n'
+        '        then printInt Cold.coldVal\n'
+        '        else if eqString mode "lazy-boom"\n'
+        '          then printInt Top.topTriggerLazy\n'
+        '          else printInt Top.topBoom\n'
+    )
+
+    cache = work / 'cache'
+    build_dir = work / 'build'
+
+    def verify(label, want):
+        mlfpkg(f'stage1b-{label}-build', app_m, cache, build_dir, 'build')
+        report = json.loads((build_dir / 'build-report.json').read_text())
+        check(report['complete'], f'stage1b-{label}: build incomplete')
+        modes = {r['dependency']: r['mode'] for r in report['dependency_modes'] if r['stage'] == 'link'}
+        for dep, mode in want.items():
+            check(modes.get(dep) == mode, f'stage1b-{label}: {dep} expected {mode}, got {modes}')
+        folder = Path(report['codegen'][0]['query_report']).parent
+        inventory = json.loads((folder / 'native-dependencies.json').read_text())
+        objects = {r['dependency']: Path(r['path']) for r in inventory['objects']}
+
+        exe = build_dir / 'bin/probe'
+        runner.run(f'stage1b-{label}-ok', [exe], expected=b'25\n')
+        runner.run(f'stage1b-{label}-cold', [exe, 'cold'], expected=b'100\n')
+        lb = runner.run(f'stage1b-{label}-lazy-boom', [exe, 'lazy-boom'], status=1, expected=b'')
+        check(b'base-boom' in lb.stderr, f'stage1b-{label}: lazy-boom stderr missing base-boom: {lb.stderr!r}')
+        tb = runner.run(f'stage1b-{label}-top-boom', [exe, 'top-boom'], status=1, expected=b'')
+        check(b'top-boom' in tb.stderr, f'stage1b-{label}: top-boom stderr missing top-boom: {tb.stderr!r}')
+        return objects
+
+    objs = verify('all-native', {
+        'base/0.1.0/library': 'native',
+        'mid/0.1.0/library': 'native',
+        'top/0.1.0/library': 'native',
+        'cold/0.1.0/library': 'native',
+    })
+    saved = {k: p.read_bytes() for k, p in objs.items()}
+
+    # Verify v7 static global import slot shape in emitted library LLVM of mid & top.
+    for dep in ('mid/0.1.0/library', 'top/0.1.0/library'):
+        ll_path = objs[dep].with_name('library.ll')
+        if ll_path.exists():
+            ll_text = ll_path.read_text()
+            check('_globals = private global ' in ll_text, f'{dep}: missing static _globals table')
+            check('call void @mlf_register_roots(' in ll_text, f'{dep}: missing mlf_register_roots')
+            check('_init(ptr %imports)' in ll_text, f'{dep}: missing v7 _init(ptr)')
+
+    # IR -> Native -> Native
+    objs['base/0.1.0/library'].write_bytes(b'forced-ir-fallback-base\n')
+    verify('ir-to-native', {
+        'base/0.1.0/library': 'ir',
+        'mid/0.1.0/library': 'native',
+        'top/0.1.0/library': 'native',
+        'cold/0.1.0/library': 'native',
+    })
+    objs['base/0.1.0/library'].write_bytes(saved['base/0.1.0/library'])
+
+    # Native -> IR -> Native
+    objs['mid/0.1.0/library'].write_bytes(b'forced-ir-fallback-mid\n')
+    verify('native-ir-native', {
+        'base/0.1.0/library': 'native',
+        'mid/0.1.0/library': 'ir',
+        'top/0.1.0/library': 'native',
+        'cold/0.1.0/library': 'native',
+    })
+
+    # IR -> IR -> Native
+    objs['base/0.1.0/library'].write_bytes(b'forced-ir-fallback-base\n')
+    verify('ir-ir-native', {
+        'base/0.1.0/library': 'ir',
+        'mid/0.1.0/library': 'ir',
+        'top/0.1.0/library': 'native',
+        'cold/0.1.0/library': 'native',
+    })
+    objs['base/0.1.0/library'].write_bytes(saved['base/0.1.0/library'])
+    objs['mid/0.1.0/library'].write_bytes(saved['mid/0.1.0/library'])
+
+    # Native -> Native -> IR
+    objs['top/0.1.0/library'].write_bytes(b'forced-ir-fallback-top\n')
+    verify('native-native-ir', {
+        'base/0.1.0/library': 'native',
+        'mid/0.1.0/library': 'native',
+        'top/0.1.0/library': 'ir',
+        'cold/0.1.0/library': 'native',
+    })
