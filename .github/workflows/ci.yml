@@ -133,7 +133,6 @@ jobs:
           include-hidden-files: true
           path: |
             .mlf-build/shared-ghc/receipt.json
-            .mlf-build/shared-ghc/ghc-install-cleanup.json
             .mlf-build/shared-ghc/*.log
             .mlf-build/builtin-generation-guard/
             .mlf-build/ghc-install-cleanup.json
@@ -243,7 +242,7 @@ jobs:
           export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
           "$toolset/mlfpkg" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" \
             --runtime "$PWD/runtime/mlf_runtime.c" --build-dir "$PWD/.mlf-build/compiler-tests/backends/selected/backends/suite-build" \
-            --cache-dir "$PWD/.mlf-build/cache" --timeout 21600 --jobs 1 build --target backends
+            --cache-dir "$PWD/.mlf-build/cache" --timeout 21600 --jobs 2 build --target backends
       - name: Authenticate and pack the backend suite
         id: suite_pack
         run: |
@@ -547,7 +546,7 @@ jobs:
             --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
       # backends-suite warms the content-addressed driver cache before any shard
-      # starts; each shard still verifies or builds drivers from its O0 tools.
+      # starts; each shard still verifies or builds drivers from its O2 tools.
       - name: Prepare and cache verified hosted backend drivers
         id: prepared_drivers
         if: >-
@@ -1163,7 +1162,7 @@ jobs:
           python3 -B tools/testing/run.py python-shared-prepare-async-ghc --python-optimization
       - name: Build and authenticate GHC-origin async tools
         if: steps.scope.outputs.required != 'false'
-        run: python3 -B tools/shared/prepare_async_ghc.py --build-dir .mlf-build/async-ghc --clang clang
+        run: python3 -B tools/shared/prepare_async_ghc.py --build-dir .mlf-build/async-ghc --clang clang --optimization 2
       - name: Qualify typed completions and structured process tasks
         if: steps.scope.outputs.required != 'false'
         run: |

@@ -62,7 +62,8 @@ def make_executable(path, content):
 class SharedTransferFixture:
     """Self-contained checkout, pinned GHC prefix, host toolchain, and O0 producer."""
 
-    def __init__(self, base):
+    def __init__(self, base, *, optimization='0'):
+        self.optimization = optimization
         self.base = Path(base).resolve()
         self.root = self.base / 'repo'
         self.runner_temp = self.base / 'runner-temp'
@@ -242,7 +243,7 @@ class SharedTransferFixture:
             'typecheck_only': False,
             'producer_host': 'GHC',
             'implementation_identity': 'MLF/shared-haskell-v1 GHC',
-            'optimization': '0',
+            'optimization': self.optimization,
             'flags': [
                 '-fpedantic-bottoms', '-fno-state-hack',
                 '-clear-package-db', '-global-package-db', '-no-user-package-db',
@@ -340,7 +341,7 @@ class SharedTransferFixture:
              mock.patch.object(snapshot, 'CLEANUP', self.root / '.mlf-build/ghc-install-cleanup.json'), \
              mock.patch.object(live_direct, 'ROOT', self.root), \
              mock.patch.dict(os.environ, self.ci_env(image='20261122.23.1'), clear=False):
-            snapshot.pack('shared', '0')
+            snapshot.pack('shared', self.optimization)
         archive = self.runner_temp / 'shared.tar.gz'
         archive_sha = direct.sha(archive)
         shutil.rmtree(self.shared_dir)
@@ -353,7 +354,7 @@ class SharedTransferFixture:
              mock.patch.object(snapshot, 'CLEANUP', self.root / '.mlf-build/ghc-install-cleanup.json'), \
              mock.patch.object(live_direct, 'ROOT', self.root), \
              mock.patch.dict(os.environ, env, clear=False):
-            snapshot.unpack('shared', '0', archive, archive_sha, check_installed=check_installed)
+            snapshot.unpack('shared', self.optimization, archive, archive_sha, check_installed=check_installed)
         return archive, archive_sha, env
 
 
@@ -731,6 +732,42 @@ class SharedTransferAuthTests(unittest.TestCase):
             self.assertFalse(transfer['check_installed'])
             producer = direct.authenticate_build(self.fixture.receipt_path, self.fixture.bin_dir, self.fixture.root)
             self.assertEqual(producer['optimization'], '0')
+
+    def test_cross_image_o2_transfer_and_parity_preparation_and_invalid_level_rejection(self):
+        with tempfile.TemporaryDirectory(prefix='mlf-shared-o2-transfer-test-') as tmp_o2:
+            o2_fixture = SharedTransferFixture(tmp_o2, optimization='2')
+            _, _, env = o2_fixture.pack_and_unpack_across_images(check_installed=True)
+            with mock.patch.dict(os.environ, env, clear=False):
+                producer = direct.authenticate_build(o2_fixture.receipt_path, o2_fixture.bin_dir, o2_fixture.root)
+                self.assertEqual(producer['optimization'], '2')
+                parity_out = o2_fixture.base / 'parity-o2'
+                seen_commands = []
+                real_run = parity_module.CommandRunner.run
+
+                def record_run(runner_self, name, command, **kwargs):
+                    seen_commands.append((name, list(map(str, command))))
+                    return real_run(runner_self, name, command, **kwargs)
+
+                with mock.patch.object(parity_module, 'ROOT', o2_fixture.root), \
+                     mock.patch.object(parity_module, 'authenticate_build',
+                                       lambda r, b: direct.authenticate_build(r, b, o2_fixture.root)), \
+                     mock.patch.object(parity_module.CommandRunner, 'run', record_run):
+                    parity_module.prepare(o2_fixture.receipt_path, parity_out)
+
+                parity_receipt = json.loads((parity_out / 'receipt.json').read_text(encoding='utf-8'))
+                self.assertTrue(parity_receipt['complete'])
+                self.assertEqual(parity_receipt['optimization'], '2')
+                ghc_commands = [cmd for name, cmd in seen_commands if name.startswith('compile-') or name.startswith('link-')]
+                self.assertTrue(ghc_commands)
+                for cmd in ghc_commands:
+                    self.assertIn('-O2', cmd)
+                    self.assertNotIn('-O0', cmd)
+
+                with mock.patch.object(parity_module, 'ROOT', o2_fixture.root), \
+                     mock.patch.object(parity_module, 'authenticate_build',
+                                       lambda r, b: {**producer, 'optimization': '1'}), \
+                     self.assertRaisesRegex(ValueError, 'GHC O0 or O2'):
+                    parity_module.prepare(o2_fixture.receipt_path, o2_fixture.base / 'parity-invalid-opt')
 
 
 def io_bytes(raw):
