@@ -23,7 +23,7 @@ const projected = value => {
 const composite = name => parseWorkflow(fs.readFileSync('.github/actions/'+name+'/action.yml','utf8')).runs;
 const native = value => job(value,'native');
 const preparationRoles=['routine','parity','lifecycle'];
-const shardJobs={native:[1,4,5,6,7,8],'native-parity':[2],'native-lifecycle':[3]};
+const shardJobs={native:[1,4],'native-parity':[2],'native-lifecycle':[3]};
 const smokeJobs=[...Object.keys(shardJobs),...preparationRoles.map(role=>role+'-checks'),'optimizer'];
 const allLegs=value=>smokeJobs.flatMap(id=>job(value,id).strategy.matrix.include);
 const command = (value, needle) => commandStep(native(value),needle);
@@ -95,7 +95,7 @@ function verifyPartition(value) {
 
   assert.ok(Object.keys(entry.strategy.matrix).every(key=>['include','exclude'].includes(key)));
   assert.deepEqual(entry.strategy.matrix.exclude || [],[]);
-  const optimizer=job(value,'optimizer'), upstreamO0=job(value,'ghc-o0'), upstream=job(value,'ghc-o2');
+  const optimizer=job(value,'optimizer'), upstream=job(value,'ghc-o2');
   const optimizerShards=['stdlib','patricia','graphs','shapes'];
   assert.deepEqual(new Set(list(entry.needs)),new Set(['ghc-o2','backends-suite']));
   assert.deepEqual(list(job(value,'backends-suite').needs),['ghc-o2']);
@@ -104,8 +104,7 @@ function verifyPartition(value) {
   assert.equal(optimizer['continue-on-error'],undefined);
   assert.equal(upstream.needs,undefined);
   assert.equal(upstream['continue-on-error'],undefined);
-  assert.equal(upstreamO0.needs,undefined);
-  assert.equal(upstreamO0['continue-on-error'],undefined);
+  assert.equal(value.jobs['ghc-o0'],undefined);
   for (const [owner,shards] of Object.entries(shardJobs)) {
     const worker=job(value,owner);
     const role=owner.slice('native-'.length);
@@ -147,10 +146,17 @@ function verifyPartition(value) {
     assert.ok(!worker['continue-on-error']);
     assert.deepEqual(worker.strategy.matrix.exclude || [],[]);
   }
-  for (const event_name of ['pull_request','push','workflow_dispatch']) for (const windows_runtime_only of [false,true]) {
-    for (const id of ['ghc-o0','ghc-o2','native',...preparationRoles.map(role=>role+'-checks'),'optimizer']) {
-      assert.equal(selected(job(value,id),{github:{event_name,event:{pull_request:{labels:[]}}},inputs:{windows_runtime_only}}),
+  for (const [event_name, labels] of [['pull_request', []], ['pull_request', [{name:'ci:full'}]], ['merge_group', []], ['push', []], ['workflow_dispatch', []]]) {
+    for (const windows_runtime_only of [false,true]) {
+      const fullAllowed = event_name === 'pull_request'
+        ? labels.some(l => l.name === 'ci:full')
+        : (event_name !== 'workflow_dispatch' || !windows_runtime_only);
+      assert.equal(selected(job(value,'native-runtime'),{github:{event_name,event:{pull_request:{labels}}},inputs:{windows_runtime_only}}),
         event_name !== 'workflow_dispatch' || !windows_runtime_only);
+      for (const id of ['ghc-o2','native',...preparationRoles.map(role=>role+'-checks'),'optimizer']) {
+        assert.equal(selected(job(value,id),{github:{event_name,event:{pull_request:{labels}}},inputs:{windows_runtime_only}}),
+          fullAllowed);
+      }
     }
   }
   const install=actionStep(entry,'./.github/actions/shared-ghc-install');
@@ -158,7 +164,7 @@ function verifyPartition(value) {
   const receive=actionStep(entry,'./.github/actions/shared-ghc-receive');
   const checkout=actionStep(entry,'actions/checkout');
   assert.equal(checkout.if,undefined);
-  for (const [owner,level] of [[upstream,'2'],[upstreamO0,'0']]) {
+  for (const [owner,level] of [[upstream,'2']]) {
     const installed=actionStep(owner,'./.github/actions/shared-ghc-install');
     const built=commandStep(owner,'--bootstrap-only');
     const regeneration=commandStep(owner,'tools/shared/generate_builtin_evidence.py');
@@ -568,10 +574,16 @@ function verifyQualificationEvidence(value) {
 }
 function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
-  const names=['metadata','ghc-o0','ghc-o2','backends-suite',...smokeJobs,'windows-runtime','build-runner','async-runtime','async-language','frozen-build-benchmark'];
+  const fastNames=new Set(['metadata','windows-runtime','native-runtime','async-language']);
+  const names=['metadata','ghc-o2','backends-suite',...smokeJobs,'windows-runtime','native-runtime','async-language','frozen-build-benchmark'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
-  for (const skipped of [false,true]) {
-    const github={event_name:'pull_request',event:{pull_request:{labels:skipped?[{name:'ci:skip'}]:[]}}};
+  const modes=[
+    ['fast',{event_name:'pull_request',event:{pull_request:{labels:[]}}}],
+    ['full',{event_name:'merge_group',event:{}}],
+    ['full',{event_name:'pull_request',event:{pull_request:{labels:[{name:'ci:full'}]}}}],
+    ['skipped',{event_name:'pull_request',event:{pull_request:{labels:[{name:'ci:skip'}]}}}],
+  ];
+  for (const [mode,github] of modes) {
     const candidates=gate.steps.filter(step=>selected(step,{github}));
     assert.equal(candidates.length,1);
     const statuses=['success','failure','cancelled','skipped','pending'];
@@ -582,22 +594,22 @@ function verifyAggregate(value) {
       assert.equal(result.error,undefined);
       return result.status;
     };
-    const good=Object.fromEntries(names.map(name=>[name,{result:skipped?'skipped':'success'}]));
-    if (!skipped) {
+    const expectedFor=name=>mode==='full'?'success':mode==='skipped'?'skipped':(fastNames.has(name)?'success':'skipped');
+    const good=Object.fromEntries(names.map(name=>[name,{result:expectedFor(name)}]));
+    if (mode==='full') {
       for (const [name,numbers] of Object.entries(shardJobs)) good[name].outputs=Object.fromEntries(numbers.map(n=>['shard_'+n,String(n)]));
       for (const role of preparationRoles) good[role+'-checks'].outputs={verified:'passed'};
       good.optimizer.outputs={optimizer_stdlib:'stdlib',optimizer_patricia:'patricia',optimizer_graphs:'graphs',optimizer_shapes:'shapes'};
     }
     assert.equal(execute(good),0);
-    for (const name of names) for (const status of statuses.filter(status=>status!==(skipped?'skipped':'success'))) {
-      assert.notEqual(execute({...good,[name]:{result:status}}),0,name+' '+status);
+    for (const name of names) for (const status of statuses.filter(status=>status!==expectedFor(name))) {
+      assert.notEqual(execute({...good,[name]:{result:status}}),0,mode+' '+name+' '+status);
     }
     const missing={...good};delete missing.native;assert.notEqual(execute(missing),0);
-    assert.notEqual(execute({...good,unexpected:{result:skipped?'skipped':'success'}}),0);
+    assert.notEqual(execute({...good,unexpected:{result:mode==='skipped'?'skipped':'success'}}),0);
   }
 }
 function verifySharing(value) {
-  const upstreamO0=job(value,'ghc-o0');
   const upstream=job(value,'ghc-o2');
   const entry=native(value);
   // Evaluate GitHub's hyphenated property names in the local JS expression model.
@@ -606,7 +618,6 @@ function verifySharing(value) {
   const pack=commandStep(upstream,'pack shared 2');
   const commands=argvCalls(pack,{},{commands:['cp','python3']}).map(call=>call.argv);
   assert.deepEqual(commands.filter(argv=>argv[0]==='python3'),[['python3','-B','tools/release/ghc-snapshot.py','pack','shared','2']]);
-  assert.ok(!upstreamO0.steps.some(step=>step.with?.kind==='prefix' && step.with?.operation==='save'));
   assert.ok(upstream.steps.some(step=>step.with?.kind==='prefix' && step.with?.operation==='save'));
   example[pack.id]={outputs:{shared_digest:'shared-hash'}};
   const upload=upstream.steps.filter(step=>step.uses?.startsWith('actions/upload-artifact@') && !step.if);
@@ -920,9 +931,9 @@ const cases=[
     const upload=actionStep(job(value,'parity-checks'),'actions/upload-artifact');
     upload.with.path=paths(upload).filter(pattern=>!pattern.endsWith('*.llvm.err')).join('\n');
   })],
-  ['mutation/optimizer-needs-o0',()=>mutate(workflow,value=>job(value,'optimizer').needs='ghc-o0')],
+  ['mutation/optimizer-needs-suite',()=>mutate(workflow,value=>job(value,'optimizer').needs='backends-suite')],
   ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.pop())],
-  ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[3].backend_shard=5)],
+  ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[1].backend_shard=1)],
   ['mutation/nonblocking%20failures',()=>mutate(workflow,value=>native(value)['continue-on-error']=true)],
   ['mutation/skipped-campaign',()=>mutate(workflow,value=>findAdapter(value,'direct-candidate').if=false)],
   ['mutation/swallowed-failure',()=>{

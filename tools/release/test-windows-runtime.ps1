@@ -129,6 +129,31 @@ try {
         Write-TestEvent @{id=$activeCase;status='pass';digests=$reproducible}
         $activeCase = $null
     }
+    if (Test-CaseSelected 'windows-runtime/llvm-win64-musttail') {
+        $activeCase = 'windows-runtime/llvm-win64-musttail'
+        Write-TestEvent @{start=$activeCase}
+        $musttailRuntimeObj = "$Output/musttail-runtime.o"
+        $musttailExe = "$Output/windows-musttail-smoke.exe"
+        $null = Invoke-ReleaseCommand $Clang @('-O2','-std=c11','-mno-incremental-linker-compatible',"-I$root/runtime","-I$NativePrefix/include",'-c',"$root/runtime/mlf_runtime.c",'-o',$musttailRuntimeObj) "$Output/llvm-win64-musttail-runtime-build.log" $root
+        $musttailArgs = @(
+            '-O2','-Wno-override-module','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',
+            "$root/tests/native/windows_musttail_smoke.ll",$musttailRuntimeObj,
+            "$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm',
+            '-o',$musttailExe
+        )
+        $null = Invoke-ReleaseCommand $Clang $musttailArgs "$Output/llvm-win64-musttail-build.log" $root
+        $text = Invoke-ReleaseCommand $musttailExe @() "$Output/llvm-win64-musttail.log" $Output
+        Assert-Release ($text -match 'Windows LLVM Win64 musttail smoke passed') 'Missing Win64 LLVM musttail smoke success marker'
+        $report.llvm_win64_musttail = @{
+            passed=$true
+            source_sha256=(Get-ReleaseHash "$root/tests/native/windows_musttail_smoke.ll")
+            binary_sha256=(Get-ReleaseHash $musttailExe)
+            log_sha256=(Get-ReleaseHash "$Output/llvm-win64-musttail.log")
+        }
+        Write-TestEvent @{id=$activeCase;status='pass';binary_sha256=$report.llvm_win64_musttail.binary_sha256}
+        $activeCase = $null
+        Write-Output 'Windows LLVM Win64 musttail smoke passed'
+    }
     if (Test-CaseSelected 'windows-runtime/path-guards') {
         $activeCase = 'windows-runtime/path-guards'
         Write-TestEvent @{start=$activeCase}

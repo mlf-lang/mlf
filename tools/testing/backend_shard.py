@@ -67,11 +67,12 @@ FAMILY_SECONDS = {
     "target-validation": 2,
     "tree-workload": 22,
 }
-# Under GHC O2, lifecycle-checks (~312s) finishes alongside backends-suite, so
-# shard 3 carries zero start offset. Shard 2 still waits on parity-checks
-# (~960s with a warm GHC prefix) while warm backends-suite finishes in ~60s,
-# delaying shard 2 by ~900s relative to shards 1 and 3-8.
-CAMPAIGN_SECONDS = (0, 900, 0, 0, 0, 0, 0, 0)
+# With 4 parallel workers per shard under GHC O2, 4 shards balance all 53
+# families well below the ~18m optimizer critical path while keeping PR CI
+# inside GitHub's 20-runner concurrent pool. Offsets reflect start delays of
+# shard 2 (after parity-checks) and shard 3 (after lifecycle-checks) in
+# sequential family-second units.
+CAMPAIGN_SECONDS = (0, 1200, 400, 0)
 BACKENDS = ("interpreter", "llvm")
 DEFAULT_MAX_WORKERS = 4
 
