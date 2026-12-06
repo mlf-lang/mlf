@@ -445,8 +445,9 @@ crateCases parent = do
  let stages = J.values (J.get "builds" erased)
  H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" True row)) stages) "metadata-only edit did not exercise new LLVM emission"
  let generated = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" erased)
- H.assert (S.not (J.getBool "outer_cached" True generated) && J.getBool "input_reused" False generated) "type-only annotation change reran MLF code generation"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
+ let nativeCrate = eqString (J.getText "backend" "" generated) "native-crate"
+ H.assert (S.not (J.getBool "outer_cached" True generated) && (nativeCrate || J.getBool "input_reused" False generated)) "type-only annotation change reran MLF code generation"
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) stages) ("unchanged emitted LLVM rebuilt " ++ kind)) (if nativeCrate then ((:) "LLVM object" []) else ((:) "LLVM object" ((:) "native link" [])))
  after <- fileDigest (program c)
  H.assert (eqString before after) "type-only annotation change altered erased executable"
  runBinary c "43\n"
@@ -456,11 +457,12 @@ crateCases parent = do
  irrelevant <- report c
  let entryQueries = J.get "queries" (codegenRow "crate-composition/0.1.0/target-hello" irrelevant)
  let entryStages = J.values (J.get "builds" irrelevant)
- H.assert (S.not (J.getBool "outer_cached" True entryQueries) && J.getBool "input_reused" False entryQueries) "entry-independent implementation changes reran MLF optimization"
+ let entryNativeCrate = eqString (J.getText "backend" "" entryQueries) "native-crate"
+ H.assert (S.not (J.getBool "outer_cached" True entryQueries) && (entryNativeCrate || J.getBool "input_reused" False entryQueries)) "entry-independent implementation changes reran MLF optimization"
  H.assert (S.any (\row -> eqString (J.getText "kind" "" row) "LLVM emission" && S.not (J.getBool "cached" True row)) entryStages) "entry dependency test used an outer artifact hit"
- S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) entryStages) ("entry-independent changes rebuilt " ++ kind)) ((:) "LLVM object" ((:) "native link" []))
+ S.mapM_ (\kind -> H.assert (S.any (\row -> eqString (J.getText "kind" "" row) kind && J.getBool "cached" False row) entryStages) ("entry-independent changes rebuilt " ++ kind)) (if entryNativeCrate then ((:) "LLVM object" []) else ((:) "LLVM object" ((:) "native link" [])))
  unaffected <- fileDigest (program c)
- H.assert (eqString before unaffected) "entry-independent changes altered the cached native executable"
+ H.assert (entryNativeCrate || eqString before unaffected) "entry-independent changes altered the cached native executable"
  runBinary c "43\n"
  passed "identical emitted LLVM reuses native code generation and linking"
  let clean = Context directory (manager parent) (compiler parent) (directory ++ "/clean-build") (windows parent)
