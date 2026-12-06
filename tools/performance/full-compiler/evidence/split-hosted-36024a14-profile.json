@@ -1,0 +1,313 @@
+{
+  "format": "split-hosted-frozen103-cpu-profile-v1",
+  "producer": "36024a1488f49df5288dc638bb507bd2f29ef4cd",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "affinity": [
+    5
+  ],
+  "jobs": 1,
+  "event": "cpu-clock:u",
+  "frequency_hz": 59,
+  "call_graph": "dwarf,4096",
+  "lost_samples": 0,
+  "method": "Independent instrumented execution of the production cold split compile and link, including its child processes. Each symbol percentage is a self sample percentage of the entire captured process tree.",
+  "profiled_wall_seconds": 144.47746657399966,
+  "perf_data_sha256": "fbdf0f4fbc468a77f6dfb317774d4099855bfd66929e1a322b84b69d3b55e7a9",
+  "gzipped_perf_data_bytes": 6272441,
+  "cache_hits": 0,
+  "inferred_groups": 6585,
+  "options": [
+    "perf record -e cpu-clock:u -F 59 --call-graph dwarf,4096",
+    "perf report --stdio --no-children"
+  ],
+  "top_self": [
+    {
+      "percent_of_entire_profile": 9.16,
+      "scope": "emlf emlf",
+      "symbol": "evacuate"
+    },
+    {
+      "percent_of_entire_profile": 3.89,
+      "scope": "mlfpkg mlfpkg",
+      "symbol": "build_sha_block"
+    },
+    {
+      "percent_of_entire_profile": 3.28,
+      "scope": "emlf emlf",
+      "symbol": "BootstrapziIntMap_lookupTreezuzdslookupTree1_info"
+    },
+    {
+      "percent_of_entire_profile": 2.19,
+      "scope": "emlf emlf",
+      "symbol": "stg_upd_frame_info+0xffffffffffdff023"
+    },
+    {
+      "percent_of_entire_profile": 1.55,
+      "scope": "emlf emlf",
+      "symbol": "scavenge_block"
+    },
+    {
+      "percent_of_entire_profile": 1.27,
+      "scope": "emlf emlf",
+      "symbol": "stg_gc_noregs"
+    },
+    {
+      "percent_of_entire_profile": 1.22,
+      "scope": "mlfpkg mlfpkg",
+      "symbol": "evacuate"
+    },
+    {
+      "percent_of_entire_profile": 0.9,
+      "scope": "emlf emlf",
+      "symbol": "BootstrapziIntMap_node_info"
+    },
+    {
+      "percent_of_entire_profile": 0.86,
+      "scope": "clang libLLVM.so.1",
+      "symbol": "llvm::PMDataManager::initializeAnalysisImpl(llvm::Pass*)"
+    },
+    {
+      "percent_of_entire_profile": 0.8,
+      "scope": "clang libc.so.6",
+      "symbol": "0x00000000000a9bc3"
+    },
+    {
+      "percent_of_entire_profile": 0.76,
+      "scope": "emlf emlf",
+      "symbol": "BootstrapziMap_balance_info"
+    },
+    {
+      "percent_of_entire_profile": 0.73,
+      "scope": "emlf emlf",
+      "symbol": "BootstrapziIntMap_lookupTree_info"
+    },
+    {
+      "percent_of_entire_profile": 0.57,
+      "scope": "emlf emlf",
+      "symbol": "build_sha_block"
+    },
+    {
+      "percent_of_entire_profile": 0.43,
+      "scope": "emlf emlf",
+      "symbol": "MLFziHostziBase_zdwcopyStringPieces_info"
+    },
+    {
+      "percent_of_entire_profile": 0.43,
+      "scope": "emlf emlf",
+      "symbol": "stg_BLACKHOLE_info+0xffffffffffdff000"
+    },
+    {
+      "percent_of_entire_profile": 0.42,
+      "scope": "clang libc.so.6",
+      "symbol": "0x00000000000abf5b"
+    }
+  ],
+  "by_process": {
+    "compiler": [
+      {
+        "percent_of_entire_profile": 9.16,
+        "scope": "emlf",
+        "symbol": "evacuate"
+      },
+      {
+        "percent_of_entire_profile": 3.28,
+        "scope": "emlf",
+        "symbol": "BootstrapziIntMap_lookupTreezuzdslookupTree1_info"
+      },
+      {
+        "percent_of_entire_profile": 2.19,
+        "scope": "emlf",
+        "symbol": "stg_upd_frame_info+0xffffffffffdff023"
+      },
+      {
+        "percent_of_entire_profile": 1.55,
+        "scope": "emlf",
+        "symbol": "scavenge_block"
+      },
+      {
+        "percent_of_entire_profile": 1.27,
+        "scope": "emlf",
+        "symbol": "stg_gc_noregs"
+      },
+      {
+        "percent_of_entire_profile": 0.9,
+        "scope": "emlf",
+        "symbol": "BootstrapziIntMap_node_info"
+      },
+      {
+        "percent_of_entire_profile": 0.76,
+        "scope": "emlf",
+        "symbol": "BootstrapziMap_balance_info"
+      },
+      {
+        "percent_of_entire_profile": 0.73,
+        "scope": "emlf",
+        "symbol": "BootstrapziIntMap_lookupTree_info"
+      },
+      {
+        "percent_of_entire_profile": 0.57,
+        "scope": "emlf",
+        "symbol": "build_sha_block"
+      },
+      {
+        "percent_of_entire_profile": 0.43,
+        "scope": "emlf",
+        "symbol": "MLFziHostziBase_zdwcopyStringPieces_info"
+      },
+      {
+        "percent_of_entire_profile": 0.43,
+        "scope": "emlf",
+        "symbol": "stg_BLACKHOLE_info+0xffffffffffdff000"
+      },
+      {
+        "percent_of_entire_profile": 0.39,
+        "scope": "emlf",
+        "symbol": "BootstrapziIntMap_foldrTree_info"
+      },
+      {
+        "percent_of_entire_profile": 0.37,
+        "scope": "emlf",
+        "symbol": "BootstrapziLLVMziOptimizze_usesName_info"
+      },
+      {
+        "percent_of_entire_profile": 0.36,
+        "scope": "emlf",
+        "symbol": "MLFziHostziBase_zdwvzucompareString_info"
+      },
+      {
+        "percent_of_entire_profile": 0.34,
+        "scope": "emlf",
+        "symbol": "BootstrapziXziSyntax_subterms_info"
+      },
+      {
+        "percent_of_entire_profile": 0.33,
+        "scope": "emlf",
+        "symbol": "BootstrapziStd_reverse1_info"
+      }
+    ],
+    "clang": [
+      {
+        "percent_of_entire_profile": 0.86,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::PMDataManager::initializeAnalysisImpl(llvm::Pass*)"
+      },
+      {
+        "percent_of_entire_profile": 0.8,
+        "scope": "libc.so.6",
+        "symbol": "0x00000000000a9bc3"
+      },
+      {
+        "percent_of_entire_profile": 0.42,
+        "scope": "libc.so.6",
+        "symbol": "0x00000000000abf5b"
+      },
+      {
+        "percent_of_entire_profile": 0.36,
+        "scope": "libc.so.6",
+        "symbol": "cfree"
+      },
+      {
+        "percent_of_entire_profile": 0.34,
+        "scope": "libc.so.6",
+        "symbol": "0x00000000000abf30"
+      },
+      {
+        "percent_of_entire_profile": 0.29,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::LiveVariables::HandlePhysRegKill(llvm::Register, llvm::MachineInstr*)"
+      },
+      {
+        "percent_of_entire_profile": 0.29,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::removeUnreachableBlocks(llvm::Function&, llvm::DomTreeUpdater*, llvm::MemorySSAUpdater*)"
+      },
+      {
+        "percent_of_entire_profile": 0.29,
+        "scope": "libc.so.6",
+        "symbol": "malloc"
+      },
+      {
+        "percent_of_entire_profile": 0.27,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::Value::getMetadataImpl(unsigned int) const"
+      },
+      {
+        "percent_of_entire_profile": 0.25,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::Constant::removeDeadConstantUsers() const"
+      },
+      {
+        "percent_of_entire_profile": 0.25,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::MachineInstr::addRegisterKilled(llvm::Register, llvm::TargetRegisterInfo const*, bool)"
+      },
+      {
+        "percent_of_entire_profile": 0.24,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::MachineInstr::addOperand(llvm::MachineFunction&, llvm::MachineOperand const&)"
+      },
+      {
+        "percent_of_entire_profile": 0.24,
+        "scope": "libLLVM.so.1",
+        "symbol": "0x0000000001ec0409"
+      },
+      {
+        "percent_of_entire_profile": 0.23,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::PMDataManager::recordAvailableAnalysis(llvm::Pass*)"
+      },
+      {
+        "percent_of_entire_profile": 0.22,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::GlobalOptPass::run(llvm::Module&, llvm::AnalysisManager<llvm::Module>&)"
+      },
+      {
+        "percent_of_entire_profile": 0.2,
+        "scope": "libLLVM.so.1",
+        "symbol": "llvm::LiveIntervalUnion::Query::collectInterferingVRegs(unsigned int)"
+      }
+    ],
+    "manager": [
+      {
+        "percent_of_entire_profile": 3.89,
+        "scope": "mlfpkg",
+        "symbol": "build_sha_block"
+      },
+      {
+        "percent_of_entire_profile": 1.22,
+        "scope": "mlfpkg",
+        "symbol": "evacuate"
+      },
+      {
+        "percent_of_entire_profile": 0.38,
+        "scope": "mlfpkg",
+        "symbol": "scavenge_block"
+      },
+      {
+        "percent_of_entire_profile": 0.33,
+        "scope": "mlfpkg",
+        "symbol": "stg_upd_frame_info+0xffffffffffdff023"
+      },
+      {
+        "percent_of_entire_profile": 0.25,
+        "scope": "libc.so.6",
+        "symbol": "0x0000000000188d91"
+      },
+      {
+        "percent_of_entire_profile": 0.22,
+        "scope": "mlfpkg",
+        "symbol": "BootstrapziIntMap_lookupTreezuzdslookupTree1_info"
+      },
+      {
+        "percent_of_entire_profile": 0.14,
+        "scope": "libc.so.6",
+        "symbol": "0x000000000018890e"
+      },
+      {
+        "percent_of_entire_profile": 0.13,
+        "scope": "mlfpkg",
+        "symbol": "BootstrapziData_identifierzuzdszdwidentifierTail_info"
+      }
+    ]
+  }
+}

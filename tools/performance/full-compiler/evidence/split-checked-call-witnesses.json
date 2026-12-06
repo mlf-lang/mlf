@@ -1,0 +1,215 @@
+{
+  "format": "checked-call-witness-comparison-v1",
+  "producer_baseline": "49b3598cb6176ba26663bb393e15f1f00d4be647",
+  "measured_candidate": "7a5bd6625342b590e1cbb8b4651cd0117ad19ca2",
+  "optimizer_source_git_blob": "49fcf8be0dc348b22fd66fbc99d8d1660c2ea41c",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "workload_modules": 103,
+  "cpu_affinity": [
+    5
+  ],
+  "jobs": 1,
+  "stack_bytes": 8388608,
+  "toolchain": "GHC 9.14.1 -O2 -j1; Clang 18 -O2",
+  "lexical_model_queries": 73824,
+  "library": {
+    "crate": "mlf-crates/0.3.0/library",
+    "checked_input_sha256": "3076554fabdaab474cb473e4dbae19ee6a096da1ee77ce8e1b3b0d07dd97cde3",
+    "llvm_sha256": "e5be7372db4fee071b513d1b1b49a758f3c747262cbbad58cf9bf6074b31a760",
+    "contract_sha256": "a98fda0ec0f75bbc1bb0a619e67aa3a72ffbf5511bf8ce5c940f1aed39b8b962",
+    "samples": [
+      {
+        "arm": "A",
+        "wall_seconds": 14.080432552000275,
+        "cpu_seconds": 14.0,
+        "peak_rss_kib": 457156
+      },
+      {
+        "arm": "B",
+        "wall_seconds": 13.563332055997307,
+        "cpu_seconds": 13.49,
+        "peak_rss_kib": 454340
+      },
+      {
+        "arm": "B",
+        "wall_seconds": 13.566934165999555,
+        "cpu_seconds": 13.489999999999998,
+        "peak_rss_kib": 454340
+      },
+      {
+        "arm": "A",
+        "wall_seconds": 14.16284843899848,
+        "cpu_seconds": 14.07,
+        "peak_rss_kib": 457156
+      },
+      {
+        "arm": "B",
+        "wall_seconds": 13.613487077996979,
+        "cpu_seconds": 13.559999999999999,
+        "peak_rss_kib": 454344
+      },
+      {
+        "arm": "A",
+        "wall_seconds": 14.165314656998817,
+        "cpu_seconds": 14.120000000000001,
+        "peak_rss_kib": 457160
+      },
+      {
+        "arm": "A",
+        "wall_seconds": 14.057895882000594,
+        "cpu_seconds": 13.98,
+        "peak_rss_kib": 457408
+      },
+      {
+        "arm": "B",
+        "wall_seconds": 13.50590111099882,
+        "cpu_seconds": 13.459999999999999,
+        "peak_rss_kib": 454084
+      }
+    ],
+    "geometric_mean_seconds": {
+      "A": 14.11654081602782,
+      "B": 13.562359908454821
+    }
+  },
+  "cold": {
+    "lane": "GHC-hosted compiler, multi-crate split DAG, native link",
+    "order": [
+      "ghc",
+      "hosted",
+      "candidate",
+      "candidate",
+      "hosted",
+      "ghc"
+    ],
+    "observations": [
+      {
+        "lane": "ghc",
+        "wall_seconds": 88.92489065900008,
+        "cpu_seconds": 87.588638,
+        "sampled_process_tree_peak_rss_bytes": 1017380864,
+        "sampler_result_sha256": "31c06325c3ba9f8c5b432a155e596bd22b34f0cf4791227af5f5c2778e667335"
+      },
+      {
+        "lane": "hosted",
+        "wall_seconds": 141.19211471699964,
+        "cpu_seconds": 139.2697,
+        "sampled_peak_individual_rss_bytes": 1009213440,
+        "sampled_process_tree_peak_rss_bytes": 1623855104,
+        "cache_hits": 0,
+        "cache_lookups": 24,
+        "queries": {
+          "group_count": 6585,
+          "inferred_groups": 6585,
+          "reused_groups": 0
+        },
+        "products": {
+          "emlf": "cddde416a5096b16932c81e444bd75612914a9fe6950475da307b289fb7087f1"
+        },
+        "sampler_result_sha256": "e10775c81fb0c26e1632067e41ceab27e392c9f6d36037346d5cdf408f124b75",
+        "semantic_sha256": "f30af9c45aa23db66ea38e9dda0b0cdbdeeb6cd9be8779843a3ad5d6357f20e9"
+      },
+      {
+        "lane": "candidate",
+        "wall_seconds": 139.46856392900008,
+        "cpu_seconds": 137.972417,
+        "sampled_peak_individual_rss_bytes": 1008951296,
+        "sampled_process_tree_peak_rss_bytes": 1619668992,
+        "cache_hits": 0,
+        "cache_lookups": 24,
+        "queries": {
+          "group_count": 6585,
+          "inferred_groups": 6585,
+          "reused_groups": 0
+        },
+        "products": {
+          "emlf": "cddde416a5096b16932c81e444bd75612914a9fe6950475da307b289fb7087f1"
+        },
+        "sampler_result_sha256": "f300f96d3f85115dc2e06d54eef839aa89ff77e6d19bdc748172d4e41c519786",
+        "semantic_sha256": "08e1373d0c7022ec95ddead9477fa7777347ef018ff4026cbbfecb36f09d6493"
+      },
+      {
+        "lane": "candidate",
+        "wall_seconds": 142.40770665699893,
+        "cpu_seconds": 140.471455,
+        "sampled_peak_individual_rss_bytes": 1008943104,
+        "sampled_process_tree_peak_rss_bytes": 1619652608,
+        "cache_hits": 0,
+        "cache_lookups": 24,
+        "queries": {
+          "group_count": 6585,
+          "inferred_groups": 6585,
+          "reused_groups": 0
+        },
+        "products": {
+          "emlf": "cddde416a5096b16932c81e444bd75612914a9fe6950475da307b289fb7087f1"
+        },
+        "sampler_result_sha256": "d31a46c5d74184af187dbaa6d67a6a31f07ce3553590b1621351056f0adb5d0b",
+        "semantic_sha256": "96fa7dce6bb28e3228466d7934c06b7973b554545ea253dd3ef9b7a42801851a"
+      },
+      {
+        "lane": "hosted",
+        "wall_seconds": 143.16563977400074,
+        "cpu_seconds": 141.658127,
+        "sampled_peak_individual_rss_bytes": 1008947200,
+        "sampled_process_tree_peak_rss_bytes": 1661665280,
+        "cache_hits": 0,
+        "cache_lookups": 24,
+        "queries": {
+          "group_count": 6585,
+          "inferred_groups": 6585,
+          "reused_groups": 0
+        },
+        "products": {
+          "emlf": "cddde416a5096b16932c81e444bd75612914a9fe6950475da307b289fb7087f1"
+        },
+        "sampler_result_sha256": "51a16ad57709a3751fd6918c6cc0d027411c80b4f6bca7fa1e159393296bc1ef",
+        "semantic_sha256": "59fbe2de01b3fbd89c48d26dc6893754c021b0f8e6545d1f9528ffb174821806"
+      },
+      {
+        "lane": "ghc",
+        "wall_seconds": 86.75979467999787,
+        "cpu_seconds": 85.868016,
+        "sampled_process_tree_peak_rss_bytes": 1269755904,
+        "sampler_result_sha256": "c7d31089f0827846878972349082ea49b4bef6fd62b3acf3f82647518c53ff3b"
+      }
+    ],
+    "geometric_mean_wall_seconds": {
+      "ghc": 87.83567188515215,
+      "hosted": 142.17545299559754,
+      "candidate": 140.93047342528138
+    },
+    "candidate_over_parent": 0.9912433578083644,
+    "candidate_over_ghc": 1.6044788000204782,
+    "semantic_control_commands_per_mlf_observation": 12
+  },
+  "interpretation": "The isolated library emits identical LLVM and exports in every observation. The whole-compiler ranges overlap; two cold observations per producer do not establish a repeatable end-to-end speedup. Native-producer execution is a separate endpoint.",
+  "source_series_sha256": "c7fb0f0a684f982fa591a360ef5bd438dd832cf2a60960494927c3cd99e0d8c0",
+  "source_library_receipt_sha256": "8ca8a645da271e2ac77bf9b0c7439351dc7d15ea4fdca00e8988b920908a65d5",
+  "warm": {
+    "wall_seconds": 6.54614765199949,
+    "cpu_seconds": 6.363304,
+    "sampled_peak_individual_rss_bytes": 221675520,
+    "sampled_process_tree_peak_rss_bytes": 421171200,
+    "cache_hits": 15,
+    "cache_lookups": 15,
+    "queries": {
+      "group_count": 6585,
+      "inferred_groups": 0,
+      "reused_groups": 6585
+    },
+    "products": {
+      "emlf": "cddde416a5096b16932c81e444bd75612914a9fe6950475da307b289fb7087f1"
+    },
+    "sampler_result_sha256": "9ccd33a8a35efd427cedd481aa2467aaeee6c31f0f1790ddb76330cbe1bc8e0f",
+    "cache_state": "warm",
+    "link_mode": "native"
+  },
+  "registered_scope_test": {
+    "registered_test": "OptimizationLLVM.run",
+    "test_source_sha256": "e0335d9dbd53806d55a862b787dad0dba1edd077611b989963956f8dcfe4acee",
+    "optimizer_sha256": "3d5c852036ee383c7f9306cd989f1cda57aeb121d5ee371233785b2ba643cb59",
+    "compiled_test_executable_sha256": "b2dc18d5687fd1eb28a15a40ebf28f7da0b5efb1d0556d9740672df97544e215",
+    "functional_log_sha256": "0abde0e929234c5da61a08e74d0a5bfbcbeb9b94952a16cf368681132692309a"
+  }
+}

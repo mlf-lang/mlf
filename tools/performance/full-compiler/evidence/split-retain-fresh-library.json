@@ -1,0 +1,1098 @@
+{
+  "complete": true,
+  "parent": "543829a3a746c5ae014fea339ae50f5d25699d02",
+  "candidate": "28f8326d56a341cf67c8a2669793428664679a98",
+  "producer": {
+    "parent": "543829a3a746c5ae014fea339ae50f5d25699d02",
+    "candidate": "28f8326d56a341cf67c8a2669793428664679a98",
+    "tree": "9ecaba260000e7cfde4ce3e253ca6f718b6384cd",
+    "patch_sha256": "5a9083c7b85e87d9963493f2308559766a2d360c16da6905a18f11d000be6468",
+    "builtin": "builtin-source-v1:01c56f9cd1a297a33aac1968763a41e3267563a6c18cb86f3fb674e53a81264b",
+    "producer_receipts": [
+      "349a91c1b1ec1e69ec0ad214d4525204f465247f08f98a4c0a8efde6409e8472",
+      "a7cb5e316ef7a1bd669b02b7fc2eea63e3389766a0071d275881f6f2d40a2769"
+    ],
+    "tools": {
+      "producer-543829a3": {
+        "emlf": "b976716fbfac8cc2a1b71d75b66f8d36644ab97c9007fc8c76ea11456675d986",
+        "mlfpkg": "fa63f2623dec72c32a1a3629827b7efc99c37930f67e6fc2878c9aaec9d4c14a"
+      },
+      "producer": {
+        "emlf": "1ed77a1caefefc62589637f94f9def64ee0292ae5da749e3997cabd0657c9957",
+        "mlfpkg": "0fa9fc1050029b0c0ff14d87b92ed198c7195a97f23e39c4f14bfe56eec6d6b5"
+      }
+    }
+  },
+  "patch_sha256": "5a9083c7b85e87d9963493f2308559766a2d360c16da6905a18f11d000be6468",
+  "affinity": [
+    27
+  ],
+  "ordinary": {
+    "cold": {
+      "combined": 2,
+      "file_library": 0,
+      "checked_only": 0,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.34176,
+        "library-prelude-greeting": 0.248314,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 1.146787,
+        "target-e-hello": 0.456569,
+        "emit-e-hello": 0.062055,
+        "object-e-hello": 0.099694,
+        "link-e-hello": 0.081527,
+        "assemble-e-hello": 0.04778
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "12f32d226ae20f900b0a5c86860cfd7af0a38e40d9c491737e5b9acc6da1f8bc",
+      "provider_hashes": {
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        },
+        "greeting/0.1.0/library": {
+          "library.ll": "6d14adc509c6e4e208db1b835f8c5b9b1c5112c60e460a4e122bbc659ee036fe",
+          "unit.o": "eba12d7d6f9332b12a9ed405b9806b9d0340d8078de4f5412cd2a8e22e33c7bd",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        }
+      }
+    },
+    "warm": {
+      "combined": 0,
+      "file_library": 0,
+      "checked_only": 0,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.037124,
+        "library-prelude-greeting": 0.036641,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 0.026937,
+        "target-e-hello": 0.038409,
+        "emit-e-hello": 0.045623,
+        "object-e-hello": 0.01771,
+        "link-e-hello": 0.04278,
+        "assemble-e-hello": 0.037456
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "ir",
+          "reason": "reused checked crate",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "ir",
+          "reason": "reused checked crate",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "12f32d226ae20f900b0a5c86860cfd7af0a38e40d9c491737e5b9acc6da1f8bc",
+      "provider_hashes": {
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        },
+        "greeting/0.1.0/library": {
+          "library.ll": "6d14adc509c6e4e208db1b835f8c5b9b1c5112c60e460a4e122bbc659ee036fe",
+          "unit.o": "eba12d7d6f9332b12a9ed405b9806b9d0340d8078de4f5412cd2a8e22e33c7bd",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        }
+      }
+    },
+    "reprime": {
+      "combined": 0,
+      "file_library": 1,
+      "checked_only": 0,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.033321,
+        "library-prelude-greeting": 0.122807,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 0.027056,
+        "target-e-hello": 0.041523,
+        "emit-e-hello": 0.04522,
+        "object-e-hello": 0.016657,
+        "link-e-hello": 0.042998,
+        "assemble-e-hello": 0.037102
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "ir",
+          "reason": "reused checked crate",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "ir",
+          "reason": "reused checked crate",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "12f32d226ae20f900b0a5c86860cfd7af0a38e40d9c491737e5b9acc6da1f8bc",
+      "provider_hashes": {
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        },
+        "greeting/0.1.0/library": {
+          "library.ll": "6d14adc509c6e4e208db1b835f8c5b9b1c5112c60e460a4e122bbc659ee036fe",
+          "unit.o": "eba12d7d6f9332b12a9ed405b9806b9d0340d8078de4f5412cd2a8e22e33c7bd",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        }
+      }
+    },
+    "old": {
+      "combined": 0,
+      "file_library": 2,
+      "checked_only": 2,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.357233,
+        "library-prelude-greeting": 0.27883,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 1.187358,
+        "target-e-hello": 0.441791,
+        "emit-e-hello": 0.061942,
+        "object-e-hello": 0.095183,
+        "link-e-hello": 0.088585,
+        "assemble-e-hello": 0.049445
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "12f32d226ae20f900b0a5c86860cfd7af0a38e40d9c491737e5b9acc6da1f8bc",
+      "provider_hashes": {
+        "greeting/0.1.0/library": {
+          "library.ll": "6d14adc509c6e4e208db1b835f8c5b9b1c5112c60e460a4e122bbc659ee036fe",
+          "unit.o": "eba12d7d6f9332b12a9ed405b9806b9d0340d8078de4f5412cd2a8e22e33c7bd",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        },
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        }
+      }
+    },
+    "ir": {
+      "combined": 0,
+      "file_library": 0,
+      "checked_only": 2,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.258868,
+        "library-prelude-greeting": 0.171313,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 1.16894,
+        "target-e-hello": 0.219339,
+        "emit-e-hello": 0.029124,
+        "object-e-hello": 0.040784,
+        "link-e-hello": 0.086516,
+        "assemble-e-hello": 0.048725
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        }
+      ],
+      "linked_sha256": "9909985f5c3a6d6de2602437b3c0a4e7667324e1c6193e5e7a3c4e2c89250f59",
+      "provider_hashes": {}
+    },
+    "tampered-proof": {
+      "combined": 2,
+      "file_library": 2,
+      "checked_only": 0,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.416489,
+        "library-prelude-greeting": 0.326345,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 1.167823,
+        "target-e-hello": 0.462113,
+        "emit-e-hello": 0.061659,
+        "object-e-hello": 0.043607,
+        "link-e-hello": 0.082839,
+        "assemble-e-hello": 0.049239
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "pinned native compiler digest mismatch",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "pinned native compiler digest mismatch",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "9909985f5c3a6d6de2602437b3c0a4e7667324e1c6193e5e7a3c4e2c89250f59",
+      "provider_hashes": {
+        "greeting/0.1.0/library": {
+          "library.ll": "6d14adc509c6e4e208db1b835f8c5b9b1c5112c60e460a4e122bbc659ee036fe",
+          "unit.o": "eba12d7d6f9332b12a9ed405b9806b9d0340d8078de4f5412cd2a8e22e33c7bd",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        },
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        }
+      }
+    },
+    "damaged-provider": {
+      "combined": 0,
+      "file_library": 0,
+      "checked_only": 0,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.031771,
+        "library-prelude-greeting": 0.03561,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 0.027704,
+        "target-e-hello": 0.4576,
+        "emit-e-hello": 0.05965,
+        "object-e-hello": 0.092172,
+        "link-e-hello": 0.089802,
+        "assemble-e-hello": 0.045075
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "ir",
+          "reason": "reused checked crate",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "ir",
+          "reason": "reused checked crate",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "native receipt differs from checked producer inputs, compiler contract or object digest",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "d41e388cfefcfe45cb807d95317101c359f444a8945de30cd4f666830b24d286",
+      "provider_hashes": {
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        },
+        "greeting/0.1.0/library": {
+          "library.ll": "6d14adc509c6e4e208db1b835f8c5b9b1c5112c60e460a4e122bbc659ee036fe",
+          "unit.o": "6be65446fbefb39c902e6933ca532bc91cf239098789bbaa6d82ae01d881ab2f",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        }
+      }
+    },
+    "changed-library": {
+      "combined": 1,
+      "file_library": 0,
+      "checked_only": 0,
+      "stdout": "Welcome, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.031125,
+        "library-prelude-greeting": 0.252023,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 0.025045,
+        "target-e-hello": 0.444748,
+        "emit-e-hello": 0.058425,
+        "object-e-hello": 0.015186,
+        "link-e-hello": 0.081425,
+        "assemble-e-hello": 0.047732
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "ir",
+          "reason": "reused checked crate",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "ba01e8c51be4f5a69f289c240b8e938988dd7fbb6ad15a38a50f4f8b7b642d5a",
+      "provider_hashes": {
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        },
+        "greeting/0.1.0/library": {
+          "library.ll": "ccb6017f59e3e8080e99c164a9832beccbdd45c578958eae96439c4b0e308e84",
+          "unit.o": "ae8382defa93d29263c8e3c2b472cce15d769754a1b6feb958af304a375cef65",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        }
+      }
+    },
+    "default": {
+      "combined": 2,
+      "file_library": 0,
+      "checked_only": 0,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.336897,
+        "library-prelude-greeting": 0.270745,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 1.236613,
+        "target-e-hello": 0.478549,
+        "emit-e-hello": 0.063763,
+        "object-e-hello": 0.102242,
+        "link-e-hello": 0.086762,
+        "assemble-e-hello": 0.049965
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "12f32d226ae20f900b0a5c86860cfd7af0a38e40d9c491737e5b9acc6da1f8bc",
+      "provider_hashes": {
+        "message/0.1.0/library": {
+          "library.ll": "fa89b44772844dba518fecd7affc53e7a2243293b183c3d6326801dcebde1115",
+          "unit.o": "6620cd89e548bc3d30ba17c28d851a8a9938c49c5687c49ed56af062407d4e10",
+          "contract.json": "c838b72b5553046d25efdf8a3f66fa3bda5c328ce5b71ce3f3e31fbb380edc05"
+        },
+        "greeting/0.1.0/library": {
+          "library.ll": "6d14adc509c6e4e208db1b835f8c5b9b1c5112c60e460a4e122bbc659ee036fe",
+          "unit.o": "eba12d7d6f9332b12a9ed405b9806b9d0340d8078de4f5412cd2a8e22e33c7bd",
+          "contract.json": "7850cf40994d85940c0760f8dd837d90d7f8ed08c39c3957f31d4c6793444258"
+        }
+      }
+    },
+    "empty-library": {
+      "combined": 2,
+      "file_library": 0,
+      "checked_only": 0,
+      "stdout": "Hello, local packages!\n",
+      "worker_cpu": {
+        "library-prelude-message": 0.29394,
+        "library-prelude-greeting": 0.247659,
+        "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2": 0.02776,
+        "target-e-hello": 0.45237,
+        "emit-e-hello": 0.059893,
+        "object-e-hello": 0.094189,
+        "link-e-hello": 0.081766,
+        "assemble-e-hello": 0.046343
+      },
+      "decisions": [
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "library-prelude-message",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "library-prelude-greeting",
+          "mode": "source",
+          "reason": "compiled package sources",
+          "stage": "check"
+        },
+        {
+          "dependency": "greeting/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "native",
+          "reason": "reachable export with a matching checked crate ABI",
+          "stage": "link"
+        },
+        {
+          "dependency": "message/0.1.0/library",
+          "job_id": "emit-e-hello",
+          "mode": "unused",
+          "reason": "no implementation required by the checked root",
+          "stage": "link"
+        },
+        {
+          "dependency": "mlf:builtin-shared-haskell-v1:15",
+          "job_id": "emit-e-hello",
+          "mode": "ir",
+          "reason": "compiler-owned checked Prelude",
+          "stage": "link"
+        }
+      ],
+      "linked_sha256": "7c508919ae508720b179b915c8ca072cb46825283b60146bbe6f1c9a60411e83",
+      "provider_hashes": {
+        "greeting/0.1.0/library": {
+          "library.ll": "fd9da5f50a41dabafb5c2d00e53534d892e345c4bf903e24e3dbfa6e9bdc017f",
+          "unit.o": "0645d9a591a9000522ab5b7a658f4d25b6e03db8d1f8b32840d1b1c51663ba8a",
+          "contract.json": "c4f8d65d4b597e74b1400fe6f3036cfc3ed149d0e398565a1cf2775d5fbc6edd"
+        },
+        "message/0.1.0/library": {
+          "library.ll": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "contract.json": "035338f8521a1b395a3f034592cd2517f1a0a9afec0b1c61e6b305b494e41b63"
+        }
+      }
+    }
+  },
+  "reported_closure": {
+    "cpu": 27,
+    "compiler_sha256": "1ed77a1caefefc62589637f94f9def64ee0292ae5da749e3997cabd0657c9957",
+    "incorrect_old_acceptance": false,
+    "cases": [
+      {
+        "case": "empty",
+        "exit": 0,
+        "stderr": "",
+        "llvm_bytes": 14818
+      },
+      {
+        "case": "valid-subset",
+        "exit": 0,
+        "stderr": "",
+        "llvm_bytes": 14818
+      },
+      {
+        "case": "valid-full",
+        "exit": 0,
+        "stderr": "",
+        "llvm_bytes": 14818
+      },
+      {
+        "case": "corrupt-dependency",
+        "exit": 1,
+        "stderr": "explicit pin does not match the retained library closure",
+        "llvm_bytes": 0
+      },
+      {
+        "case": "unknown-path",
+        "exit": 1,
+        "stderr": "explicit pin does not match the retained library closure",
+        "llvm_bytes": 0
+      },
+      {
+        "case": "unknown-null",
+        "exit": 1,
+        "stderr": "explicit pin does not match the retained library closure",
+        "llvm_bytes": 0
+      },
+      {
+        "case": "malformed",
+        "exit": 1,
+        "stderr": "invalid retained library pin map",
+        "llvm_bytes": 0
+      }
+    ]
+  },
+  "incorrect_old_acceptance": {
+    "cpu": 27,
+    "compiler_sha256": "dd13ea740d9cd26b78f78f1a91007942d12df07f50f09b9a4e5a9108defc7330",
+    "incorrect_old_acceptance": true,
+    "cases": [
+      {
+        "case": "corrupt-dependency",
+        "exit": 0,
+        "stderr": "",
+        "llvm_bytes": 14818
+      }
+    ]
+  },
+  "registered": {
+    "cold/cases-final/cold/build-report.json": {
+      "mode": "cold",
+      "exit": 0,
+      "stderr": ""
+    },
+    "cold/cases-final/default/build-report.json": {
+      "mode": "cold",
+      "exit": 0,
+      "stderr": ""
+    },
+    "cold/cases-final/old/build-report.json": {
+      "mode": "cold",
+      "exit": 0,
+      "stderr": ""
+    },
+    "cold/cases-final/ir/build-report.json": {
+      "mode": "cold",
+      "exit": 0,
+      "stderr": ""
+    },
+    "warm/cases-final/warm/build-report.json": {
+      "mode": "warm",
+      "exit": 0,
+      "stderr": ""
+    },
+    "pins/cases-final/cold/build-report.json": {
+      "mode": "pins",
+      "exit": 0,
+      "stderr": ""
+    },
+    "cold/missing-cold-emission.json": {
+      "mode": "cold",
+      "exit": 1,
+      "stderr": "cold package used unexpected compiler stages"
+    },
+    "warm/extra-warm-emission.json": {
+      "mode": "warm",
+      "exit": 1,
+      "stderr": "cached package build unnecessarily invoked the compiler"
+    }
+  },
+  "shared_source": "PASS shared syntax/name resolution: 152 modules",
+  "semantics": "A failed compiler process still fails the build. An unsupported contract, a stale closure report, a missing native provider and a rejected native digest retain their ordinary fallbacks.",
+  "full_frozen_103_first_pair": {
+    "format": "mlf-split-retained-library-cold-pair-v1",
+    "complete": true,
+    "pairs": 1,
+    "order": [
+      "stock",
+      "candidate"
+    ],
+    "workload": {
+      "source_ref": "13751c08c807a64a5790381f4c14bb085f1da888",
+      "modules": 103,
+      "sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b"
+    },
+    "measurement": {
+      "cpu": 27,
+      "nice": 0,
+      "jobs": 1,
+      "stack_soft_bytes": 8388608,
+      "sampling_interval_seconds": 0.2,
+      "compiler": "GHC-hosted emlf and mlfpkg built at -O2",
+      "native_backend": "LLVM / serial Clang -O2",
+      "strategy": "multi/split/native",
+      "boundary": "empty build and cache through checked source, LLVM, object compilation, final native link and package publication",
+      "note": "One pair on a dedicated logical CPU. Other eligible cores ran work on the shared host. Oracles run outside timing."
+    },
+    "stock": {
+      "source_commit": "543829a3a746c5ae014fea339ae50f5d25699d02",
+      "tool_sha256": {
+        "compiler": "b976716fbfac8cc2a1b71d75b66f8d36644ab97c9007fc8c76ea11456675d986",
+        "manager": "fa63f2623dec72c32a1a3629827b7efc99c37930f67e6fc2878c9aaec9d4c14a",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "78dce1dee99add6314861a6495f454a07d8f28f054a99a5b60f6d28989e34b36",
+        "runtime": "2a1f585267184ad6e6f23370ef39ca4999607bfe3afbfa6e4f47226e8a434007"
+      },
+      "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+      "cache_preexisting": false,
+      "cache_hits": 0,
+      "cache_lookups": 24,
+      "crates": 10,
+      "queries": {
+        "group_count": 6585,
+        "inferred_groups": 6585,
+        "reused_groups": 0
+      },
+      "checked_only_library_processes": 9,
+      "library_codegen_processes": 9,
+      "retained_library_processes": 0,
+      "wall_seconds": 185.38924895200034,
+      "cpu_seconds": 183.04957000000002,
+      "peak_individual_rss_bytes": 1017995264,
+      "peak_tree_rss_bytes": 1929277440,
+      "elf_sha256": "e0d70abeebf61415d5f6f5760e2b615ee22e4b4cc7bf14cd4a453056a99f9493",
+      "split_receipt_sha256": "938e0f37262706b61455d2f346b5c9cca9a0ac6b5672d04a06d53b6bf2a05b01",
+      "sampler_result_sha256": "905cb472701ce5429d8e5498d443639e7608e9f0e04814152944e0412eb36458",
+      "package_report_sha256": "56ffd5b830b1048e882e1ed3fc77e25ebc902d017f4aaa8af68202712e89d38e",
+      "oracle_receipt_sha256": "ecf37be19ea26b40c6b19189972679149366caace37d34bfceafd851a0c1d00f",
+      "raw_type_llvm_error_equal": true,
+      "authored_output": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+      "oracle": [
+        {
+          "compiler": "MLF",
+          "operation": "type",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "196047a6cd36784a43e7d64558a31ef635a513a24fd503486838bd3e430adcab"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "interpret",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "emit LLVM with GC",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "a1956980fdcbdf6db38902da406b37a1858ac0b364160c160568de3a07cc1f0f"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "Clang -O2 and native link",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "run native output",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "reject invalid source",
+          "exit_code": 1,
+          "logs": {
+            "stderr": "9a2b3e156f2499fcd2da588397ea902dc4785f23028cd0f8c06f133fba2d12b3",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "type",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "196047a6cd36784a43e7d64558a31ef635a513a24fd503486838bd3e430adcab"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "interpret",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "emit LLVM with GC",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "a1956980fdcbdf6db38902da406b37a1858ac0b364160c160568de3a07cc1f0f"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "Clang -O2 and native link",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "run native output",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "reject invalid source",
+          "exit_code": 1,
+          "logs": {
+            "stderr": "9a2b3e156f2499fcd2da588397ea902dc4785f23028cd0f8c06f133fba2d12b3",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        }
+      ]
+    },
+    "candidate": {
+      "source_commit": "28f8326d56a341cf67c8a2669793428664679a98",
+      "tool_sha256": {
+        "compiler": "1ed77a1caefefc62589637f94f9def64ee0292ae5da749e3997cabd0657c9957",
+        "manager": "0fa9fc1050029b0c0ff14d87b92ed198c7195a97f23e39c4f14bfe56eec6d6b5",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "78dce1dee99add6314861a6495f454a07d8f28f054a99a5b60f6d28989e34b36",
+        "runtime": "2a1f585267184ad6e6f23370ef39ca4999607bfe3afbfa6e4f47226e8a434007"
+      },
+      "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+      "cache_preexisting": false,
+      "cache_hits": 0,
+      "cache_lookups": 24,
+      "crates": 10,
+      "queries": {
+        "group_count": 6585,
+        "inferred_groups": 6585,
+        "reused_groups": 0
+      },
+      "checked_only_library_processes": 0,
+      "library_codegen_processes": 9,
+      "retained_library_processes": 9,
+      "wall_seconds": 170.8549004029992,
+      "cpu_seconds": 168.522842,
+      "peak_individual_rss_bytes": 1017995264,
+      "peak_tree_rss_bytes": 1743216640,
+      "elf_sha256": "e0d70abeebf61415d5f6f5760e2b615ee22e4b4cc7bf14cd4a453056a99f9493",
+      "split_receipt_sha256": "663d10aa5e2485c5cdbdcfa927c2563e5632d704eb060ebd1e96968e1197764a",
+      "sampler_result_sha256": "082edbaf3a9c5c5eaeac47843ebfc20d279a631db36d0de9fdab646d13367f59",
+      "package_report_sha256": "78979dc242771cc1ceb82666b58b88a5ae6ac84563c963b14679512b3f0987bf",
+      "oracle_receipt_sha256": "f280c48133ecf99fa1fb64f61709486ea324e9eb855f4e6d169f5522806171ad",
+      "raw_type_llvm_error_equal": true,
+      "authored_output": "42\n\u00e9\u03bb\u4e2d\ud83d\ude00\n4\n128512\nend\n",
+      "oracle": [
+        {
+          "compiler": "MLF",
+          "operation": "type",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "196047a6cd36784a43e7d64558a31ef635a513a24fd503486838bd3e430adcab"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "interpret",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "emit LLVM with GC",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "a1956980fdcbdf6db38902da406b37a1858ac0b364160c160568de3a07cc1f0f"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "Clang -O2 and native link",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "run native output",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "MLF",
+          "operation": "reject invalid source",
+          "exit_code": 1,
+          "logs": {
+            "stderr": "9a2b3e156f2499fcd2da588397ea902dc4785f23028cd0f8c06f133fba2d12b3",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "type",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "196047a6cd36784a43e7d64558a31ef635a513a24fd503486838bd3e430adcab"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "interpret",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "emit LLVM with GC",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "0085c74d618790ae40554f98fa86896a93cf051c6decc40c53260e7bc3939951",
+            "stdout": "a1956980fdcbdf6db38902da406b37a1858ac0b364160c160568de3a07cc1f0f"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "Clang -O2 and native link",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "run native output",
+          "exit_code": 0,
+          "logs": {
+            "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stdout": "690a1d644459ea29c471ed8f8d54df344960865de74b10b11d98433bece12704"
+          }
+        },
+        {
+          "compiler": "GHC",
+          "operation": "reject invalid source",
+          "exit_code": 1,
+          "logs": {
+            "stderr": "9a2b3e156f2499fcd2da588397ea902dc4785f23028cd0f8c06f133fba2d12b3",
+            "stdout": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        }
+      ]
+    },
+    "ratios_candidate_over_stock": {
+      "wall_seconds": 0.921600909269748,
+      "cpu_seconds": 0.9206404691363109,
+      "peak_individual_rss_bytes": 1.0,
+      "peak_tree_rss_bytes": 0.9035593346284089
+    },
+    "delta_candidate_minus_stock": {
+      "wall_seconds": -14.534348549001152,
+      "cpu_seconds": -14.52672800000002,
+      "peak_individual_rss_bytes": 0,
+      "peak_tree_rss_bytes": -186060800
+    },
+    "oracle_reference_elf_sha256": "ef96035094b08d4708b0a6397c1231f93144aece425f122ec7f7f43c8b5fe183",
+    "oracle_commands": 24,
+    "reproduction": {
+      "prerequisites": "Use the same 103 source files projected from the workload commit and recorded workload hash; use fresh nonoverlapping cache, build and output directories per arm. Build each producer through tools/shared/build.py --bootstrap-only --optimization 2. Create the common hosted runner with tools/shared/build_native_seed.py --hosted-only. Set MLF_GC_PREFIX and PKG_CONFIG_PATH for the same static libgc and Clang installation in both arms. Set STUDY_TMP to an existing shared temporary directory for this independent CPU experiment.",
+      "command_per_arm": "TMPDIR=\"$STUDY_TMP\" taskset -c 27 python3 -B \"$SOURCE/tools/performance/full-compiler/split_run.py\" --manifest \"$FROZEN103/mlf-package.json\" --compiler \"$PRODUCER/bin/emlf\" --manager \"$PRODUCER/bin/mlfpkg\" --runner \"$RUNNER\" --clang \"$CLANG\" --runtime \"$STOCK_SOURCE/runtime/mlf_runtime.c\" --cpu 27 --cache \"$ARM/cache\" --build-dir \"$ARM/products\" --output \"$ARM/cold\" --cache-state cold --target emlf",
+      "semantic_per_arm": "taskset -c 27 python3 -B \"$CANDIDATE_SOURCE/tools/performance/llvm-memory/check_native.py\" --mlf \"$ARM/products/bin/emlf\" --ghc \"$FROZEN103_GHC_PROGRAM\" --setup \"$FROZEN103_ABI5_SETUP\" --output \"$ARM/semantic\""
+    }
+  }
+}

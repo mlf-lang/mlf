@@ -102,10 +102,33 @@ module Main where {
       }
     }
   };
+  -- Distinct leaves yield 16,383 postorder entries and a depth of only 14.
+  planTree :: Int -> Int -> W.Value;
+  planTree lower width = if width == 1 then W.VInt lower else let { half = quotInt width 2 } in
+    W.VNode 7 [planTree lower half, planTree (lower + half) half];
+  inspectPlan :: IO ();
+  inspectPlan = do {
+    graph <- case W.planGraph W.defaultLimits [planTree 0 8192] of {
+      Left message -> panic message; Right graph -> ioReturn graph
+    };
+    printInt (W.graphNodeCount graph);
+    case W.graphRoots graph of {
+      [root] -> do {
+        printInt root;
+        case W.graphNodeDepth graph root of { Left e -> panic e; Right depth -> printInt depth };
+        case W.graphExpandedWork graph of { Left e -> panic e; Right work -> printInt work };
+        case W.lookupGraphNode graph root of {
+          Right (W.GNode 7 [a,b]) -> do { printInt a; printInt b };
+          _ -> panic "unexpected planned root"
+        }
+      };
+      _ -> panic "unexpected root count"
+    }
+  };
   main :: IO ();
   main = do {
     mode <- getArg 0;
-    if mode == "bench" || mode == "timed" then do {
+    if mode == "plan" then inspectPlan else if mode == "bench" || mode == "timed" then do {
       path <- getArg 1; schema <- getArg 2; count <- getArg 3;
       bytes <- load path;
       start <- if mode == "timed" then clock else ioReturn 0;

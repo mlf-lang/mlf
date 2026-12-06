@@ -95,7 +95,7 @@ for phase in initial cached; do
  cp "$work/build/build-report.json" "$work/$phase.build-report.json"
  jq -e '.complete == true and (.builds|length > 0)' "$work/$phase.build-report.json" >/dev/null || fail "$phase incomplete build report"
  if [ "$phase" = initial ]; then
-  jq -e 'all(.builds[]; .cached == false) and any(.builds[]; .kind | startswith("crate mlf-async/")) and any(.commands[]; .argv[1:4] == ["build","--emit","checked"])' "$work/$phase.build-report.json" >/dev/null || fail 'initial build did not compile fresh checked library crates'
+  jq -e 'all(.builds[]; .cached == false) and any(.builds[]; .kind | startswith("crate mlf-async/")) and any(.commands[]; .argv[1:4] == ["build","--emit","checked"] or .argv[1:4] == ["build","--emit","library-llvm"])' "$work/$phase.build-report.json" >/dev/null || fail 'initial build did not compile fresh checked library crates'
   binary_hash=$(sha256 "$work/build/bin/answer")
  else
   jq -e 'all(.builds[]; .cached == true)' "$work/$phase.build-report.json" >/dev/null || fail 'unchanged build missed cache'

@@ -1,0 +1,251 @@
+{
+  "frozen_target_modules": 103,
+  "source_route": {
+    "crate": "mlf-compiler/0.3.0/target-emlf",
+    "route": "source",
+    "reasons": []
+  },
+  "module_sha256": {
+    "MLF.BuiltinPreludeData": "75b409aae5552f69675ce17134ebdb04cd78ad24243d83727a51c8d29696edab",
+    "MLF.CrateNativeCommand": "4ef8055cd17603c06a8addf3df7b6308e7e9ecdd0c1c873766c1a4e428774ef8",
+    "MLF.Entry.Emlf": "122aed14848b60c96c5cbce6dc8c5a5f84935c2c1330fa629b3fac13cef41f02",
+    "MLF.NativeBuild": "7acf77dd6bdac8de1775ff14067fbb5b1b7b72b76b5cc446f9d36766d1ca0a85",
+    "MLF.PreparedCompiler": "4b43fe0c233ada2672c50f518e58ec798f422928b6de49c28604cbc3988d031f",
+    "MLF.PreparedLibraryData": "eececfa9f5b0ef2901e749b4a1798ac2cf78bea3378d9e33fcbc0a0ded94c6b1",
+    "MLF.PreparedNativeData": "55dc609cf3911b383589f47d2e043af74b48b816c16774c4be4038b922541d6f"
+  },
+  "prerequisite_interface_sha256": {
+    "7cb38c1277ee38a4dd6eeda8c63831e2e10f260f290ef3383c0262747bc527db": "91ca421b32555fdea4e7b1301c6590c36b96c8c7e8b9f7f87ecced993896426a",
+    "f4d0c77a7dc303d6db3e42d40b1fb6fd54dcc313b1ae27a68839827278d1bac4": "73ebee5332b64691d6ceda09effd08f84fafcb9a6b8c7355c31cc80b85bbeb2a",
+    "e13a9bdd38a8631c8ae12604af70d693070a2fa239ffccfe0ff0ab6a1a8095de": "3b3a30fe5e13a8d2fe8281fb5ee103dcfe56c2e67730b52ebf4668db24bd93ee",
+    "5c4d6dd123c7252500b06a25620fe2cd4e21067f852e134d44b4bed689394e19": "4571a4c1e264541ad08562b4bf2adc8255981edeebe63597997fb0a4d7123af0",
+    "737728b9e4a14df741ddd6b2a7bb65411a3b44cc19c5a372cad27353b93f4929": "a3c1f169818a9fc4dd242940156a7f38957702febf850da4b4df38bdab90586d",
+    "14cc05e6987ce998104210fbaffa26e3e2f5c0251180ee4aa0a7598749edf58a": "0da98779abd2a000b8a9ca198bc90fc48f6e57f7f872b3543fa3f56f69fb643b",
+    "afad5019f1e7d75578ceeed090f635f7b630c154e5aa90ca9a04d4e2deed3e62": "eb800c0f735d41a9873cff3a519337ebf1a2511f691c447b116845ec2d5c1b33",
+    "cb3b42b66a88cba1e26d033a213cd4c7388da860793e27bb93258c64a977f744": "94956985783f8cc10db648a4537ef27350c528476b637032eee314f14e803004",
+    "5d12b69cff753d548a79f1a6e8f042c2ce586df8193cefdd7f4d539f31f3d94a": "ab2de0446992fd15872f8465f558b355e73450818f3533acca1b206158c601b5"
+  },
+  "builtin_sha256": {
+    ".mlfci": "105ba90d987b540f3f429bc462b6d25eb34311388d16955314da28aa04598c82",
+    ".mlfco": "b810ac6ac70202031a9826a5f5a092ae92991088d74da221849f07e6418d01e7"
+  },
+  "native_emlf_sha256": "4c26d239cae5e1a48077631414a1f377766bf473033d52e35beb28c21308a683",
+  "independent_ghc_emlf_sha256": "02258101956a0d089bec1dcf5122dd347dfa750930ba5c35a180652272eeb7b8",
+  "executable_identities": {
+    "native": "MLF/shared-haskell-v1 native-MLF",
+    "host": "MLF/shared-haskell-v1 GHC"
+  },
+  "linux_stack_bytes": 8388608,
+  "normal_producer_sha256": "edd4868a7949d6d3e92bb44e8a0101e00b58667e2389a756c71bd40a3108d1b3",
+  "builtin_source_identity": "builtin-source-v1:01c56f9cd1a297a33aac1968763a41e3267563a6c18cb86f3fb674e53a81264b",
+  "compiler_modules": {
+    "Bootstrap.ClassDemand": "264fc41db3c834e362ae1d846b8fb2078500df7877b57135d652e4a555c5c90d",
+    "Bootstrap.IntMap": "082463dd0cc020f2f4bd3c841fdde8d73cf74080af4e28fd3b7fd04effbd9036"
+  },
+  "scope": "Frozen 103-module root checked after supplying the nine published prerequisite interfaces. Cold end-to-end compilation and linking are measured separately.",
+  "equal_native_and_hosted_root_sha256": {
+    "mlfco": "30006d70f5cd35d56b600f0fbd781bf47bd3df2b5859429900eb0f1726791dc6",
+    "mlfci": "004ad925fd2f012c9fcae176165c0bbf8260477aa0c1f38a2f749c35fbb0efee",
+    "queries": "625efa72130419e38a4135b0dbf8b2415a2541c42b545d3f92041987f0c5a450"
+  },
+  "differential": {
+    "assertions": 9880,
+    "generated_maps": 512,
+    "explicit_partial_and_malformed_maps": 8,
+    "predicates": 19,
+    "fixture_sha256": "1d9cef0d54f5d8641d3b3e6d4fc75367c0aaeda924d84d12327f9726244c224e"
+  },
+  "producer": {
+    "bootstrap_commands": 18,
+    "exact_builtin_regeneration": true,
+    "normal_build_commands": 34,
+    "strategies": [
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "emlf"
+      },
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "mlfpkg"
+      }
+    ]
+  },
+  "registered_shape": {
+    "native-parent": [
+      {
+        "size": 8,
+        "exit_status": 0,
+        "stdout": [
+          "8"
+        ]
+      },
+      {
+        "size": 512,
+        "exit_status": 0,
+        "stdout": [
+          "512"
+        ]
+      },
+      {
+        "size": 8192,
+        "exit_status": 0,
+        "stdout": [
+          "8192"
+        ]
+      },
+      {
+        "size": 16384,
+        "exit_status": 0,
+        "stdout": [
+          "16384"
+        ]
+      },
+      {
+        "size": 32768,
+        "exit_status": 0,
+        "stdout": [
+          "32768"
+        ]
+      },
+      {
+        "size": 65536,
+        "exit_status": 139,
+        "stdout": []
+      }
+    ],
+    "ghc-candidate": [
+      {
+        "size": 8,
+        "exit_status": 0,
+        "stdout": [
+          "8"
+        ]
+      },
+      {
+        "size": 512,
+        "exit_status": 0,
+        "stdout": [
+          "512"
+        ]
+      },
+      {
+        "size": 8192,
+        "exit_status": 0,
+        "stdout": [
+          "8192"
+        ]
+      },
+      {
+        "size": 16384,
+        "exit_status": 0,
+        "stdout": [
+          "16384"
+        ]
+      },
+      {
+        "size": 32768,
+        "exit_status": 0,
+        "stdout": [
+          "32768"
+        ]
+      },
+      {
+        "size": 65536,
+        "exit_status": 0,
+        "stdout": [
+          "65536"
+        ]
+      },
+      {
+        "size": 131072,
+        "exit_status": 0,
+        "stdout": [
+          "131072"
+        ]
+      }
+    ],
+    "native-candidate": [
+      {
+        "size": 8,
+        "exit_status": 0,
+        "stdout": [
+          "8"
+        ]
+      },
+      {
+        "size": 512,
+        "exit_status": 0,
+        "stdout": [
+          "512"
+        ]
+      },
+      {
+        "size": 8192,
+        "exit_status": 0,
+        "stdout": [
+          "8192"
+        ]
+      },
+      {
+        "size": 16384,
+        "exit_status": 0,
+        "stdout": [
+          "16384"
+        ]
+      },
+      {
+        "size": 32768,
+        "exit_status": 0,
+        "stdout": [
+          "32768"
+        ]
+      },
+      {
+        "size": 65536,
+        "exit_status": 0,
+        "stdout": [
+          "65536"
+        ]
+      },
+      {
+        "size": 131072,
+        "exit_status": 0,
+        "stdout": [
+          "131072"
+        ]
+      }
+    ]
+  },
+  "reproduction": "Run the registered ordered-key-predicate shape from tests/indexvec/MapComparisonChecks.hs through the ordinary native producer and independent GHC with an 8 MiB Linux stack. The full-compiler frozen103 cold series separately exercises all prerequisites and the final link.",
+  "query_result_audit": {
+    "complete": true,
+    "mlfqr_count": 291,
+    "index_rows_other_than_configuration_match": true,
+    "differing_configuration_fields": [
+      "compiler executable SHA-256"
+    ],
+    "payload_manifest_sha256": "097b5486c7f2e8b921cf8f7e57e91cb236b43ad3972781d6f274d6d45c811afa",
+    "generations": {
+      "native": {
+        "actual": "6e18e60fada9801c26ab2757877322bd8cc49f744d14344dc6f03869fe891620",
+        "normalized": "f55052b9dfa4db96428b03819c7a719d39f9fd434d3d3c3fde6d3735b7d23578",
+        "configuration": "30:mlf-compiler/0.3.0/target-emlf64:4c26d239cae5e1a48077631414a1f377766bf473033d52e35beb28c21308a68324:MLF-SOURCE-CRATE-QUERY-740:open-fragment-checker-1/finish-receipt-16:source"
+      },
+      "host": {
+        "actual": "71949754f9d817b511f7d9b124a7fe67008858fb1f8132e3063e83faacbc1757",
+        "normalized": "f55052b9dfa4db96428b03819c7a719d39f9fd434d3d3c3fde6d3735b7d23578",
+        "configuration": "30:mlf-compiler/0.3.0/target-emlf64:02258101956a0d089bec1dcf5122dd347dfa750930ba5c35a180652272eeb7b824:MLF-SOURCE-CRATE-QUERY-740:open-fragment-checker-1/finish-receipt-16:source"
+      },
+      "frozen": {
+        "actual": "58a9d737b20984bdd566719fded7cf908c80134b60aa3ce172e094c8edb2a043",
+        "normalized": "f55052b9dfa4db96428b03819c7a719d39f9fd434d3d3c3fde6d3735b7d23578",
+        "configuration": "30:mlf-compiler/0.3.0/target-emlf64:98dbdcb26b63a741856ff99c677efea654914b60c177ebc1113195777375dfbd24:MLF-SOURCE-CRATE-QUERY-740:open-fragment-checker-1/finish-receipt-16:source"
+      }
+    }
+  },
+  "graphs_suite": "1032 ordered SCC and reach comparisons, query DAG and package controls passed"
+}

@@ -3,7 +3,7 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module MLF.CrateNativeCommand
-  (Plan, programRequest, libraryRequest, emitLibrary, emitFile, emitRetained, nativeContract, nativeContractHeader,
+  (Plan, programRequest, libraryRequest, emitLibrary, emitLibraryUsing, recordedLibraryProof, emitFile, emitRetained, nativeContract, nativeContractHeader,
    Program, programChunks, programObjects, programDecisions, emitDependencies) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -168,9 +168,30 @@ module MLF.CrateNativeCommand
     J.Object _ -> L.foldM load SourceMap.empty rows;
     _ -> fatal "invalid checked unfolding pins"
   };
-  emitLibrary file identity report proof = do {
+  -- Bind a one-use retained emission to the very same checked files used by
+  -- native admission. Only the newly produced root is relocated on publication.
+  recordedLibraryProof report metadata rows supplied = do {
+    inputs <- ioBind (NativeArtifact.producerInputsFor J.empty rows) requireResult;
+    case L.lookup eqString metadata inputs of {
+      Nothing -> fatal "missing retained library root";
+      Just root -> do {
+        let { closure = J.get "checked_closure" root };
+        -- Recording a complete snapshot must preserve every caller constraint.
+        case supplied of {
+          J.Object pins ->
+            if L.all (\((,) path digest) -> J.has path closure && J.equal digest (J.get path closure)) pins
+            then ioReturn () else fatal "explicit pin does not match the retained library closure";
+          _ -> fatal "invalid retained library pin map"
+        };
+        J.write report (J.object [(,) "root" (J.str metadata), (,) "checked_closure" closure]);
+        ioReturn closure
+      }
+    }
+  };
+  emitLibrary file = emitLibraryUsing (CrateCodegen.loadNativeFile file);
+  emitLibraryUsing load identity report proof = do {
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
-    (,) rows root <- ioBind (CrateCodegen.loadNativeFile file) requireResult;
+    (,) rows root <- ioBind load requireResult;
     let { owner = Artifact.crateId (Artifact.objectInterface root) };
     templates <- loadUnfoldings proof SourceMap.empty rows root;
     result <- requireResult (NativeCrate.emitLibraryWithUnfoldings templates identity (L.map L.snd rows) root);

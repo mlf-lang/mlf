@@ -67,6 +67,14 @@ class FusedPlanTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             write_plan(output, rows, 'Main', '/fixed/builtin')
 
+    def test_production_id_preserves_crate_boundaries_and_edges(self):
+        historical, manifests = partition(self.root, self.workload)
+        matched, consumed = partition(self.root, self.workload, production_target=True)
+        self.assertEqual(manifests, consumed)
+        self.assertEqual(historical[-1]['id'], 'compiler/1/target-e-emlf')
+        self.assertEqual(matched[-1]['id'], 'compiler/1/target-emlf')
+        self.assertEqual(matched, [*historical[:-1], {**historical[-1], 'id': matched[-1]['id']}])
+
     def test_missing_module_rejected(self):
         self.add_source(self.root, 'Missing')
         with self.assertRaisesRegex(ValueError, 'entire frozen import closure'):

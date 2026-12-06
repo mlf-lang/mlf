@@ -56,6 +56,7 @@ def inventory(wire_cases):
         *[f"world/{backend}/{mode}" for backend in ("ghc", "llvm") for mode in ("success", *WORLD_FAILURES)],
         *["codec/native/" + case.name for _, case in wire_cases],
         *["codec/limits/" + name for name in ("max-depth", "excess-depth", "max-work", "excess-work")],
+        "codec/plan/dense-postorder",
         "codec/interpreter/selected-corpus",
         *[f"rejected/{name}/{backend}" for name, _, _ in COMPILE_NEGATIVES for backend in ("ghc", "mlf")],
     ]
@@ -268,6 +269,8 @@ def main():
         run([*codec_mlf, "--emit-llvm", codec], stdout=ir)
     run(["clang", "-O2", "-Wno-override-module", out / "codec.ll",
          ROOT / "runtime/mlf_runtime.c", *flags, "-lm", "-o", out / "codec-native"])
+    observe("codec/plan/dense-postorder", run, [out / "codec-native", "plan"],
+            expected=b"16383\n16382\n14\n16383\n8190\n16381\n")
     corpus_dir = out / "codec-corpus"
     corpus_dir.mkdir()
     native_output = {}

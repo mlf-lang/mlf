@@ -1,0 +1,196 @@
+{
+  "format": "split-native-warm-manager-sampling-v1",
+  "source": "320543ea6cc0d7952c60a184a7975cf5e5eab426",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "jobs": 1,
+  "linux_cpu": 5,
+  "stack_mib": 8,
+  "profiled_wall_seconds": 194.50450652399923,
+  "profiled_process_tree_cpu_seconds": 192.126437,
+  "sampled_process_tree_peak_rss_bytes": 1653207040,
+  "root_manager_sha256": "d71daa14e6e87678fee573b577f7064ac45fc4d6be0ff5a848cb4de14eff64c3",
+  "raw_perf_data_sha256": "82511791c4a428175f4dce92497d0557d930349c6d00245a20c59883fbf6dc3c",
+  "compressed_profile_bytes": 7684305,
+  "cache_hits": 15,
+  "queries": {
+    "group_count": 6585,
+    "inferred_groups": 0,
+    "reused_groups": 6585
+  },
+  "products": {
+    "emlf": "e0d70abeebf61415d5f6f5760e2b615ee22e4b4cc7bf14cd4a453056a99f9493"
+  },
+  "event": "cpu-clock:u at 59 Hz with DWARF call graphs",
+  "samples_by_window_start_seconds": {
+    "all": 7134,
+    "0": 1738,
+    "30": 1755,
+    "60": 1687,
+    "90": 305,
+    "150": 837,
+    "180": 812
+  },
+  "libraries": {
+    "mlf-frontend": {
+      "llvm_sha256": "dec2db691c608263af9582c72f845e781565727e106d8ab37cd85beca4353023",
+      "workers_sha256": "b3d71815cdd01af75ab00e74acc4b463fd5438c67a1c5196aa7fcfc06bf19744"
+    },
+    "mlf-package-core": {
+      "llvm_sha256": "b680bc228763b9c8cd4e3bdd350b116943537b9089387bb6f10fcab7da143f84",
+      "workers_sha256": "bc4622b07a6e264583b2c0adb546fe7720829ea4e036c7462300757572b1decf"
+    },
+    "mlf-foundation": {
+      "llvm_sha256": "761befb95e920aeeefda5b8a929dd1e5ebd0ea411603cb9ab7d2b3c07b3b16b9",
+      "workers_sha256": "e0e28b8e31ff7fbf27840dae04dd7c8a9c08b4f8cec8622d72e9f58f1516fd01"
+    }
+  },
+  "most_frequent_nearest_generated_workers": [
+    {
+      "worker": "unresolved",
+      "samples": 766,
+      "binder": null
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1094",
+      "samples": 724,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer18:sourceStringChunks5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.797",
+      "samples": 521,
+      "binder": "separateLocal15"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1079",
+      "samples": 429,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer16:scanSourceQuoted5:value0:"
+    },
+    {
+      "worker": "mlf-package-core/.Lmlf.worker.545",
+      "samples": 339,
+      "binder": "module_c1_mlf-package-core/0.3.0/library_12:Package.Json11:quoteChunks5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1201",
+      "samples": 332,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer21:sharedIdentifierFirst5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.5751",
+      "samples": 318,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parsec13:pSatisfyState5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.7578",
+      "samples": 295,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser20:applicationArguments5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.598",
+      "samples": 287,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer7:advance5:value0:"
+    },
+    {
+      "worker": "mlf-package-core/.Lmlf.worker.471",
+      "samples": 230,
+      "binder": "module_c1_mlf-package-core/0.3.0/library_12:Package.Json14:stringChunksAt5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1027",
+      "samples": 224,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer15:plainSharedChar5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.994",
+      "samples": 221,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer12:unescapedEnd5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1058",
+      "samples": 205,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer16:sourceEscapeCode5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1206",
+      "samples": 205,
+      "binder": "native"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1105",
+      "samples": 189,
+      "binder": "native"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.801",
+      "samples": 189,
+      "binder": "separateLocal17"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.6783",
+      "samples": 134,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_16:Bootstrap.Parser16:closesExpression5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.569",
+      "samples": 130,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer10:digitValue5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1043",
+      "samples": 108,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer14:sourceGapSpace5:value0:"
+    },
+    {
+      "worker": "mlf-foundation/.Lmlf.worker.712",
+      "samples": 87,
+      "binder": "module_c1_mlf-foundation/0.3.0/library_13:Bootstrap.Map6:lookup5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.982",
+      "samples": 76,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer12:decodeEscape5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1045",
+      "samples": 72,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer18:sourceEscapeDigits5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.763",
+      "samples": 71,
+      "binder": "separateLocal8"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.806",
+      "samples": 69,
+      "binder": "separateLocal23"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.587",
+      "samples": 63,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer7:isDigit5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1203",
+      "samples": 63,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer16:sharedIdentifier5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1029",
+      "samples": 62,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer14:plainSharedEnd5:value0:"
+    },
+    {
+      "worker": "mlf-frontend/.Lmlf.worker.1053",
+      "samples": 61,
+      "binder": "module_c1_mlf-frontend/0.3.0/library_15:Bootstrap.Lexer19:sourceEscapedNumber5:value0:"
+    }
+  ],
+  "worker_resolution": "Re-link the original manager with a link map; require identical executable bytes. Match generated worker symbols to the original object text. Recover source binders by generating the same library LLVM with binder annotations and require identical original LLVM bytes. Count the nearest identified generated frame for the manager PID only; descendants are excluded.",
+  "input_receipts": {
+    "manager_profile": "bd5f624b092c92eef496d3e90f8b0ac80625e9d2e1a0fe07a84d4f2a719bb1e3",
+    "source_resolution": "af7e9dfb2535eccf694975311a9c58c0fadb99df128711ff40559695cb467ba3",
+    "worker_resolution": "20ece6393d130e62f48d83e25654ef4ec64c516862d996d606025c2bb3adb032",
+    "split": "47355442d378da99bb6495ba0337572752f74c71183f860c6e6aae4df989a54f"
+  }
+}

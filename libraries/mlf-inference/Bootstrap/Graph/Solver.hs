@@ -487,20 +487,10 @@ module Bootstrap.Graph.Solver where {
   -- Exact map keys and recorded root sizes are checked, including forged maps.
   equalScopeLevel :: IntMap Int -> IntMap Int -> Bool;
   equalScopeLevel previous next =
-    ((IM.size previous == IM.size next) &&
-     equalScopeEntries previous (IM.toList previous) (IM.toList next));
+    IM.eqIntMap (\parent ancestor -> eqInt (IM.get parent previous) ancestor) previous next;
   equalScopeEntries :: IntMap Int -> [] ((,) Int Int) -> [] ((,) Int Int) -> Bool;
-  equalScopeEntries previous before after =
-    case before of {
-      [] -> L.null after;
-      (:) ((,) n parent) rest ->
-        case after of {
-          [] -> False;
-          (:) ((,) m ancestor) tail ->
-            ((n == m) &&
-             ((IM.get parent previous == ancestor) && equalScopeEntries previous rest tail))
-        }
-    };
+  equalScopeEntries previous = L.eqList
+    (L.eqPair eqInt (\parent ancestor -> eqInt (IM.get parent previous) ancestor));
   scopeLevelCount :: IntMap Int -> Int -> [] (IntMap Int) -> Bool;
   scopeLevelCount previous remaining levels =
     if (remaining == 0)

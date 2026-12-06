@@ -438,7 +438,7 @@ module Bootstrap.Std where {
       (:) x rest ->
         case ys of {
           [] -> False;
-          (:) y resty -> (eq x y && eqList eq rest resty)
+          (:) y resty -> if eq x y then eqList eq rest resty else False
         }
     };
   compareList :: forall a. (a -> a -> Int) -> [] a -> [] a -> Int;
@@ -544,11 +544,17 @@ module Bootstrap.Std where {
   isRight :: forall e a. Either e a -> Bool;
   isRight value = not (isLeft value);
   traverseEither :: forall a e b. (a -> Either e b) -> [] a -> Either e ([] b);
-  traverseEither f xs =
-    case xs of {
-      [] -> Right [];
-      (:) x rest -> bindEither (f x) (\y -> mapEither ((:) y) (traverseEither f rest))
-    };
+  -- The outer Either is known only after every effect succeeds. Accumulate
+  -- its lazy elements without retaining a continuation per list cell.
+  traverseEither f xs = let {
+    walk remaining results = case remaining of {
+      [] -> Right (reverse results);
+      (:) x rest -> case f x of {
+        Left message -> Left message;
+        Right value -> walk rest ((:) value results)
+      }
+    }
+  } in walk xs [];
   foldEither :: forall b a e. (b -> a -> Either e b) -> b -> [] a -> Either e b;
   foldEither f z xs =
     case xs of {
