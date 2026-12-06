@@ -2,7 +2,7 @@
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
-module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, emitEntry, emitEntryChunks, emitCheckedChunks, entryCode, runtimeAbi, abiDeclaration, abiCall, PreparedEntry, prepareChecked, prepareCheckedProfiled, emitPreparedChunks, preparedKey, checkedInputKey, crateInputKey, canonicalErasedKey) where {
+module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, ioType, dataConstructors, constructorEntry, entryConstructors, emitEntry, emitEntryChunks, emitCheckedChunks, entryCode, runtimeAbi, abiDeclaration, abiCall, rootsDeclaration, PreparedEntry, prepareChecked, prepareCheckedProfiled, emitPreparedChunks, preparedKey, checkedInputKey, crateInputKey, canonicalErasedKey) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
@@ -389,11 +389,13 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   -- Replace it whenever the boundary changes so old producers cannot link
   -- merely by requiring a subset of the current runtime's capabilities.
   runtimeAbi :: String;
-  runtimeAbi = "mlf_require_runtime_v6_abi";
+  runtimeAbi = "mlf_require_runtime_v7_abi";
   abiDeclaration :: String;
   abiDeclaration = "declare void @" ++ runtimeAbi ++ "()";
   abiCall :: String;
   abiCall = "  call void @" ++ runtimeAbi ++ "()";
+  rootsDeclaration :: String;
+  rootsDeclaration = "declare void @mlf_register_roots(ptr, ptr)";
   entryCode :: String -> Bool -> [] String;
   entryCode entry executeIO =
     [abiDeclaration, "define ptr @mlf_entry() {", abiCall,

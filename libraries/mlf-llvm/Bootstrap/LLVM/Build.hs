@@ -21,16 +21,68 @@ module Bootstrap.LLVM.Build where {
   data Scalar = Boxed String | Floating String;
   data NativeMode = General | UnboxedDouble | NonnegativeInt | SmallIndex;
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
+  data StaticBindings = NoStaticBindings
+    | StaticBindings IntSet (IntMap String) (IntMap ((,) String Int));
+  staticBindingsFrom :: IntMap String -> IntMap ((,) String Int) -> StaticBindings;
+  staticBindingsFrom globals factories =
+    if IM.null globals && IM.null factories then NoStaticBindings
+    else StaticBindings
+      (IS.union (IS.fromList (IM.keys globals)) (IS.fromList (IM.keys factories)))
+      globals
+      factories;
+  staticExcludedSet :: StaticBindings -> IntSet;
+  staticExcludedSet bindings = case bindings of {
+    NoStaticBindings -> IS.empty;
+    StaticBindings excluded _ _ -> excluded
+  };
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
-    | PaddedWorkerScope (IntMap Int) FunctionScope;
+    | PaddedWorkerScope (IntMap Int) FunctionScope
+    | StaticScope StaticBindings FunctionScope;
   workerPadding :: Output -> Int -> Int;
-  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = case scope of {
-    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes; _ -> 0
+  workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
+  scopePadding :: FunctionScope -> Int -> Int;
+  scopePadding scope key = case scope of {
+    PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
+    StaticScope _ inner -> scopePadding inner key;
+    _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
   withWorkerPadding sizes (Output a b c d e f scope h i j k l m n o p q r s t u v w) =
-    Output a b c d e f (PaddedWorkerScope sizes scope) h i j k l m n o p q r s t u v w;
+    Output a b c d e f (addScopePadding sizes scope) h i j k l m n o p q r s t u v w;
+  addScopePadding :: IntMap Int -> FunctionScope -> FunctionScope;
+  addScopePadding sizes scope = case scope of {
+    StaticScope bindings inner -> StaticScope bindings (addScopePadding sizes inner);
+    _ -> PaddedWorkerScope sizes scope
+  };
+  withStaticBindings :: StaticBindings -> Output -> Output;
+  withStaticBindings bindings state = case bindings of {
+    NoStaticBindings -> state;
+    _ -> case state of {
+      Output a b c d e f scope h i j k l m n o p q r s t u v w ->
+        Output a b c d e f (StaticScope bindings scope) h i j k l m n o p q r s t u v w
+    }
+  };
+  staticBindings :: Output -> StaticBindings;
+  staticBindings (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeStatic scope;
+  scopeStatic :: FunctionScope -> StaticBindings;
+  scopeStatic scope = case scope of {
+    StaticScope bindings _ -> bindings;
+    PaddedWorkerScope _ inner -> scopeStatic inner;
+    _ -> NoStaticBindings
+  };
+  staticExcluded :: Output -> IntSet;
+  staticExcluded state = staticExcludedSet (staticBindings state);
+  lookupStaticGlobal :: Output -> XName -> Maybe String;
+  lookupStaticGlobal state name = case staticBindings state of {
+    NoStaticBindings -> Nothing;
+    StaticBindings _ globals _ -> if IM.null globals then Nothing else IM.lookup (O.nameId name) globals
+  };
+  lookupCrateFactory :: Output -> XName -> Maybe ((,) String Int);
+  lookupCrateFactory state name = case staticBindings state of {
+    NoStaticBindings -> Nothing;
+    StaticBindings _ _ factories -> if IM.null factories then Nothing else IM.lookup (O.nameId name) factories
+  };
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
   data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
@@ -220,6 +272,7 @@ module Bootstrap.LLVM.Build where {
   functionMap :: FunctionScope -> Map XName A.WorkerFunction;
   functionMap (FunctionScope fs _ _) = fs;
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
+  functionMap (StaticScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
@@ -227,16 +280,23 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap :: Map XName A.WorkerFunction -> FunctionScope -> FunctionScope;
   replaceFunctionMap value (FunctionScope _ names _) = FunctionScope value names Nothing;
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
+  replaceFunctionMap value (StaticScope bindings scope) = StaticScope bindings (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
   workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
   escapeIndex (FunctionScope _ _ index) = index;
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
+  escapeIndex (StaticScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
-  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body = scopeNames scope binder body;
-  scopeNames :: FunctionScope -> XName -> XErased -> [] XName;
-  scopeNames (FunctionScope fs names _) binder body = S.toList (A.lambdaNeeded fs names binder body);
-  scopeNames (PaddedWorkerScope _ scope) binder body = scopeNames scope binder body;
+  callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
+    scopeNames (scopeStatic scope) scope binder body;
+  scopeNames :: StaticBindings -> FunctionScope -> XName -> XErased -> [] XName;
+  scopeNames bindings (FunctionScope fs names _) binder body = case bindings of {
+    NoStaticBindings -> S.toList (A.lambdaNeeded fs names binder body);
+    StaticBindings excluded _ _ -> S.toList (A.lambdaNeededExcluding excluded fs names binder body)
+  };
+  scopeNames bindings (PaddedWorkerScope _ scope) binder body = scopeNames bindings scope binder body;
+  scopeNames bindings (StaticScope _ scope) binder body = scopeNames bindings scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;

@@ -8,6 +8,7 @@ module Bootstrap.LLVM.LazyProducer where {
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.Set as S;
+  import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.LLVM.Analysis as A;
   import qualified Bootstrap.LLVM.Optimize as O;
   import qualified Bootstrap.LLVM.Argument as G;
@@ -220,13 +221,13 @@ module Bootstrap.LLVM.LazyProducer where {
     }
   };
   data RecipeSite = RecipeSite XName XErased ([] XName) DeferredCase;
-  recipeSite :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> XName -> Int ->
+  recipeSite :: IntSet -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> XName -> Int ->
                 XName -> XErased -> XErased -> Maybe RecipeSite;
-  recipeSite constructors functions name formal index binder rhs body =
+  recipeSite staticNames constructors functions name formal index binder rhs body =
     if (L.not (G.boundedTree 64 rhs && isSuspended rhs) ||
         (L.not (G.boundedNeeds functions rhs) || S.member O.compareName binder (A.demanded functions body)))
     then Nothing
-    else let { captures = S.toList (A.needed functions rhs) } in
+    else let { captures = S.toList (A.neededExcluding staticNames functions rhs) } in
       if ((L.length captures /= 2) ||
           (L.not (L.any (O.eqName formal) captures) || L.any (O.eqName binder) captures))
       then Nothing
@@ -237,31 +238,31 @@ module Bootstrap.LLVM.LazyProducer where {
       };
   -- Search only evaluated continuation structure below the force seam.
   -- Never descend into a let RHS, lambda, recursive group, call or field.
-  sites :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> XName -> Int -> XErased -> [] RecipeSite;
-  sites constructors functions name formal index expression = case expression of {
+  sites :: IntSet -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> XName -> Int -> XErased -> [] RecipeSite;
+  sites staticNames constructors functions name formal index expression = case expression of {
     XELet binder rhs body ->
-      let { rest = sites constructors functions name formal index body } in
-      case recipeSite constructors functions name formal index binder rhs body of {
+      let { rest = sites staticNames constructors functions name formal index body } in
+      case recipeSite staticNames constructors functions name formal index binder rhs body of {
         Nothing -> rest;
         Just site -> (:) site rest
       };
-    XECase subject branches -> L.concatMap (\(XErasedAlternative pattern body) -> sites constructors functions name formal index body) branches;
+    XECase subject branches -> L.concatMap (\(XErasedAlternative pattern body) -> sites staticNames constructors functions name formal index body) branches;
     _ -> case O.applications expression of {
       (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
-        L.append (sites constructors functions name formal index yes) (sites constructors functions name formal index no);
+        L.append (sites staticNames constructors functions name formal index yes) (sites staticNames constructors functions name formal index no);
       _ -> []
     }
   };
-  inferParameter :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> A.WorkerFunction ->
+  inferParameter :: IntSet -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> A.WorkerFunction ->
                     XName -> Int -> Maybe ProducerPlan;
-  inferParameter constructors functions name function formal index =
+  inferParameter staticNames constructors functions name function formal index =
     if S.member O.compareName formal (A.strict function) then Nothing
     else case inferPrefix constructors functions formal 4 (A.functionBody function) of {
       Nothing -> Nothing;
       Just certificate ->
         if (prefixCost certificate > 64) then Nothing
         else case forceExpressions certificate of {
-          (:) continuation [] -> case sites constructors functions name formal index continuation of {
+          (:) continuation [] -> case sites staticNames constructors functions name formal index continuation of {
             (:) (RecipeSite binder rhs captures deferred) [] ->
               Just (ProducerPlan name formal index binder rhs captures certificate deferred);
             _ -> Nothing
@@ -269,17 +270,17 @@ module Bootstrap.LLVM.LazyProducer where {
           _ -> Nothing
         }
     };
-  inferParameters :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> A.WorkerFunction ->
+  inferParameters :: IntSet -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> A.WorkerFunction ->
                      [] XName -> Int -> Maybe ProducerPlan;
-  inferParameters constructors functions name function remaining index = case remaining of {
+  inferParameters staticNames constructors functions name function remaining index = case remaining of {
     [] -> Nothing;
-    (:) formal rest -> case inferParameter constructors functions name function formal index of {
+    (:) formal rest -> case inferParameter staticNames constructors functions name function formal index of {
       Just result -> Just result;
-      Nothing -> inferParameters constructors functions name function rest (index + 1)
+      Nothing -> inferParameters staticNames constructors functions name function rest (index + 1)
     }
   };
-  infer :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> Maybe ProducerPlan;
-  infer constructors functions name =
+  infer :: IntSet -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> XName -> Maybe ProducerPlan;
+  infer staticNames constructors functions name =
     if (M.size functions > 4096) then Nothing
     else case M.lookup O.compareName name functions of {
       Nothing -> Nothing;
@@ -288,23 +289,23 @@ module Bootstrap.LLVM.LazyProducer where {
                   (G.boundedLength 16 (A.parameters function) && G.boundedLength 512 (A.captures function)))
         then Nothing
         else if L.not (G.canonicalSafe constructors functions name) then Nothing
-        else inferParameters constructors functions name function (A.parameters function) 0
+        else inferParameters staticNames constructors functions name function (A.parameters function) 0
     };
-  planVisit :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> Set XName ->
+  planVisit :: IntSet -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> Set XName ->
                [] ((,) XName A.WorkerFunction) -> Int -> Int -> Set XName -> Map XName ProducerPlan -> Map XName ProducerPlan;
-  planVisit constructors functions excluded entries attempts remainingNodes binders admitted =
+  planVisit staticNames constructors functions excluded entries attempts remainingNodes binders admitted =
     if ((attempts <= 0) || (M.size admitted >= 32)) then admitted
     else case entries of {
       [] -> admitted;
       (:) ((,) name function) rest ->
         if S.member O.compareName name excluded
-        then planVisit constructors functions excluded rest attempts remainingNodes binders admitted
-        else case infer constructors functions name of {
-          Nothing -> planVisit constructors functions excluded rest (attempts - 1) remainingNodes binders admitted;
+        then planVisit staticNames constructors functions excluded rest attempts remainingNodes binders admitted
+        else case infer staticNames constructors functions name of {
+          Nothing -> planVisit staticNames constructors functions excluded rest (attempts - 1) remainingNodes binders admitted;
           Just info -> let { cost = 512 - O.remainingSize 512 (A.functionBody function) } in
             if ((cost > remainingNodes) || S.member O.compareName (recipeBinder info) binders)
-            then planVisit constructors functions excluded rest (attempts - 1) remainingNodes binders admitted
-            else planVisit constructors functions excluded rest (attempts - 1) (remainingNodes - cost)
+            then planVisit staticNames constructors functions excluded rest (attempts - 1) remainingNodes binders admitted
+            else planVisit staticNames constructors functions excluded rest (attempts - 1) (remainingNodes - cost)
               (S.insert O.compareName (recipeBinder info) binders)
               (M.insert O.compareName name info admitted)
         }
@@ -314,7 +315,9 @@ module Bootstrap.LLVM.LazyProducer where {
   -- ST/IO/run/bind primitives. A dynamic state-worker cache is NOT a proof.
   -- No emitter-time inference, new modes, or cross-product clone discovery.
   plan :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> Set XName -> XErased -> Map XName ProducerPlan;
-  plan constructors functions excluded term =
+  plan = planExcluding IS.empty;
+  planExcluding :: IntSet -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> Set XName -> XErased -> Map XName ProducerPlan;
+  planExcluding staticNames constructors functions excluded term =
     if ((M.size functions > 4096) || L.not (G.boundedTree 262144 term)) then M.empty
-    else planVisit constructors functions excluded (M.toList functions) 256 8192 S.empty M.empty
+    else planVisit staticNames constructors functions excluded (M.toList functions) 256 8192 S.empty M.empty
 }
