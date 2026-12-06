@@ -28,7 +28,7 @@ module Bootstrap.NativeCrate
   import qualified Bootstrap.LLVM.Optimize as Optimize;
 
   nativeABI :: String;
-  nativeABI = "mlf-crate-boxed/1";
+  nativeABI = "mlf-crate-boxed/2";
   -- The public product slots and factory arguments both use stable symbol order.
   -- A library has one physical getter slot containing this pure factory.
   data Contract = Contract String ABI.ExportLayout ABI.ExportLayout ([] ((,) String XType))
@@ -906,7 +906,7 @@ module Bootstrap.NativeCrate
           case ABI.closeCrateTypes (physical c) checked of {
             Left reason -> Right (Left reason);
             Right closed -> do {
-              chunks <- ABI.emitClosedCrateLibrary closed;
+              chunks <- ABI.emitClosedCrateLibraryWithImports (length imports) closed;
               Right (Right ((,) chunks c))
             }
           }
@@ -1050,7 +1050,8 @@ module Bootstrap.NativeCrate
     if null selected then do {
       T.checkExecutableType (Checked.typeOf checked);
       LLVM.emitCheckedChunks False checked
-    } else ABI.emitCrateExecutable (map (\c -> (,) (physical c) (factoryKey c)) selected) checked
+    } else ABI.emitCrateExecutableWithFactories
+      (map (\c -> (,,) (physical c) (factoryKey c) (length (contractImports c))) selected) checked
     }))
   };
 

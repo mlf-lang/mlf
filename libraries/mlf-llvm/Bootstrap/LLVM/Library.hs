@@ -5,7 +5,7 @@
 module Bootstrap.LLVM.Library
   (ExportLayout, prepareLayout, prepareLayoutWithTypeNames, prepareLayoutIds, withTypeNames, identity, exports, declarations,
    reservedTypeNames, libraryTypeNames, libraryTerm,
-   exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes, emitClosedCrateLibrary, emitCrateLibrary, emitCrateProgram, emitCrateExecutable, crateConstructorTags) where {
+   exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes, emitClosedCrateLibrary, emitClosedCrateLibraryWithImports, emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories, crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -19,6 +19,7 @@ module Bootstrap.LLVM.Library
   import qualified Bootstrap.X.Syntax as X;
   import qualified Bootstrap.X.Type as T;
   import qualified Bootstrap.LLVM as LLVM;
+  import qualified Bootstrap.LLVM.Build as Build;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.LLVM.Optimize as Optimize;
 
@@ -287,9 +288,37 @@ module Bootstrap.LLVM.Library
     closed <- closeCrateTypes layout checked;
     emitClosedCrateLibrary closed
   };
+  unwrapFactoryWrapper :: XErased -> Either String XErased;
+  unwrapFactoryWrapper term = case term of {
+    XELet name rhs (XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) (XEVar used)) ->
+      if Optimize.eqName name used then Right rhs
+      else Left "native crate factory wrapper mismatch";
+    XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) rhs ->
+      Right rhs;
+    _ -> Left "native crate lost its factory product wrapper"
+  };
+  stripOuterAbs :: Int -> XErased -> Either String ((,) ([] XName) XErased);
+  stripOuterAbs count term =
+    if count <= 0 then Right ((,) [] term)
+    else case term of {
+      XEAbs binder body -> do {
+        (,) rest core <- stripOuterAbs (count - 1) body;
+        Right ((,) ((:) binder rest) core)
+      };
+      _ -> Left "native crate lost an outer import binder"
+    };
+  globalsType :: Int -> Int -> String;
+  globalsType importCount exportCount =
+    "{ ptr, [" ++ showInt importCount ++ " x ptr], [" ++ showInt exportCount ++ " x ptr] }";
+  importSlotExpr :: String -> Int -> Int -> Int -> String;
+  importSlotExpr prefix importCount exportCount index =
+    "getelementptr inbounds (" ++ globalsType importCount exportCount ++ ", ptr @" ++ prefix ++
+    "_globals, i32 0, i32 1, i64 " ++ showInt index ++ ")";
   -- The certificate keeps the checked body, its layout and its actual census together.
   emitClosedCrateLibrary :: ClosedCrate -> Either String ([] String);
-  emitClosedCrateLibrary (ClosedCrate layout checked names) = do {
+  emitClosedCrateLibrary = emitClosedCrateLibraryWithImports 0;
+  emitClosedCrateLibraryWithImports :: Int -> ClosedCrate -> Either String ([] String);
+  emitClosedCrateLibraryWithImports importCount (ClosedCrate layout checked names) = do {
     case layout of {
       ExportLayout _ _ _ Nothing -> Right ();
       ExportLayout _ _ _ (Just known) -> ensure
@@ -303,9 +332,21 @@ module Bootstrap.LLVM.Library
     tags <- crateConstructorTags ds;
     case envelope layout of { Product _ ty paths -> do {
       ensure (T.alphaEq ty (Checked.typeOf checked)) "native crate export product type mismatch";
-      generated <- generateWithTags tags checked;
-      Right (chunks (concat [crateHeader, snd generated, [LLVM.abiDeclaration],
-        libraryAdapter (crateSymbol layout) (length paths) (fst generated) paths]))
+      let { prefix = crateSymbol layout;
+            exportCount = length paths;
+            optimized = Optimize.optimizeChecked (X.erase (Checked.term checked)) };
+      unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
+      (,) importNames body <- stripOuterAbs importCount unwrapped;
+      let { effectivePaths = if importCount <= 0 then paths else [(,) 0 []];
+            live = if importCount <= 0 then S.empty else Optimize.free body;
+            indexed = zip (range 0 (importCount - 1)) importNames;
+            liveIndexed = filter (\((,) _ name) -> S.member Optimize.compareName name live) indexed;
+            staticMap = IM.fromList (map (\((,) i name) ->
+              (,) (Optimize.nameId name) (importSlotExpr prefix importCount exportCount i)) liveIndexed);
+            static = Build.staticBindingsFrom staticMap IM.empty };
+      generated <- Codegen.generatePreparedProgramWithStatic static False S.empty tags M.empty body;
+      Right (chunks (concat [crateHeader, snd generated, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
+        libraryAdapter prefix importCount exportCount (map fst liveIndexed) (fst generated) effectivePaths]))
     } }
   };
   crateParameters selected term ty = case selected of {
@@ -332,61 +373,119 @@ module Bootstrap.LLVM.Library
   emitCrateProgram = emitCrateRoot (\_ -> Right ());
   emitCrateExecutable :: [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateExecutable = emitCrateRoot T.checkExecutableType;
+  emitCrateExecutableWithFactories :: [] ((,,) ExportLayout String Int) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateExecutableWithFactories = emitCrateRootWithFactories T.checkExecutableType;
   emitCrateRoot :: (XType -> Either String ()) -> [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRoot validate selected checked = do {
-    let { parts = checkedParts checked; ds = fst parts; body = snd parts;
-          layouts = M.fromList compareString (map (\entry -> (,) (identity (fst entry)) (fst entry)) selected);
+  emitCrateRoot validate selected = emitCrateRootWithFactories validate (map (\((,) layout key) -> (,,) layout key 0) selected);
+  emitCrateRootWithFactories :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateRootWithFactories validate selected checked = do {
+    let { plain = map (\((,,) layout key _) -> (,) layout key) selected;
+          arities = map (\((,,) _ _ arity) -> arity) selected;
+          parts = checkedParts checked; ds = fst parts; body = snd parts;
+          layouts = M.fromList compareString (map (\entry -> (,) (identity (fst entry)) (fst entry)) plain);
           declarationsByName = M.fromList compareString (map (\d -> (,) (D.datatypeName d) (D.prettyDeclaration d)) ds);
           agrees d = case M.lookup compareString (D.datatypeName d) declarationsByName of {
             Nothing -> False; Just actual -> eqString actual (D.prettyDeclaration d)
           } };
-    ensure (length selected == S.size (S.fromList compareString (map snd selected)))
+    ensure (length plain == S.size (S.fromList compareString (map snd plain)))
       "duplicate native crate import";
     ensure (all (\layout -> all agrees (declarations layout)) (M.elems layouts))
       "native crate dependency datatype layout mismatch";
     tags <- crateConstructorTags ds;
-    (,) imports result <- crateParameters selected body (Checked.typeOf checked);
+    (,) imports result <- crateParameters plain body (Checked.typeOf checked);
     validate result;
-    generated <- generateWithTags tags checked;
-    Right (chunks (concat [crateHeader, snd generated,
-      rootAdapter (map crateSymbol (M.elems layouts)) (fst generated) imports (LLVM.ioType result)]))
+    let { optimized = Optimize.optimizeChecked (X.erase (Checked.term checked)) };
+    if all (\arity -> arity == 0) arities then do {
+      generated <- Codegen.generatePreparedProgram False S.empty tags M.empty optimized;
+      Right (chunks (concat [crateHeader, snd generated,
+        rootAdapter (map crateSymbol (M.elems layouts)) [] (fst generated) imports (LLVM.ioType result)]))
+    } else do {
+      (,) binders stripped <- stripOuterAbs (length plain) optimized;
+      let { rows = zip binders (zip imports arities);
+            split = partition (\((,) _ ((,) _ arity)) -> arity == 0) rows;
+            zeroRows = fst split;
+            factoryRows = snd split;
+            zeroImports = map (\((,) _ ((,) imp _)) -> imp) zeroRows;
+            getSymbols = S.toList (S.fromList compareString (map fst zeroImports));
+            initSymbols = S.toList (S.fromList compareString (map (\((,) _ ((,) ((,) sym _) _)) -> sym) factoryRows));
+            factoryMap = IM.fromList (map (\((,) binder ((,) ((,) sym _) arity)) ->
+              (,) (Optimize.nameId binder) ((,) sym arity)) factoryRows);
+            finalTerm = foldr XEAbs stripped (map fst zeroRows);
+            static = Build.staticBindingsFrom IM.empty factoryMap };
+      generated <- Codegen.generatePreparedProgramWithStatic static False S.empty tags M.empty finalTerm;
+      Right (chunks (concat [crateHeader, snd generated,
+        rootAdapter getSymbols initSymbols (fst generated) zeroImports (LLVM.ioType result)]))
+    }
   };
-  libraryAdapter :: String -> Int -> String -> [] ((,) Int ([] Int)) -> [] String;
-  libraryAdapter prefix count entry paths =
-    append ["@" ++ prefix ++ "_root = private global ptr null, align 8",
-      "@" ++ prefix ++ "_slots = private global [" ++ showInt count ++ " x ptr] zeroinitializer, align 8",
-      "@" ++ prefix ++ "_state = private global i32 0, align 4",
-      "declare void @llvm.trap()",
-      "define private void @" ++ prefix ++ "_init() {", "entry:",
-      "  %state = load i32, ptr @" ++ prefix ++ "_state",
-      "  switch i32 %state, label %cycle [ i32 0, label %start i32 2, label %done ]",
-      "cycle:", "  call void @llvm.trap()", "  unreachable", "start:",
-      "  store i32 1, ptr @" ++ prefix ++ "_state",
-      LLVM.abiCall,
-      "  %root = call ptr " ++ entry ++ "(ptr null, ptr null)",
-      "  store ptr %root, ptr @" ++ prefix ++ "_root, align 8"]
-      (append (concatMap (slotCode prefix count) paths)
-        ["  store i32 2, ptr @" ++ prefix ++ "_state", "  br label %done", "done:", "  ret void", "}",
-         "define ptr @" ++ prefix ++ "_get(i64 %index) {", "entry:",
-         "  call void @" ++ prefix ++ "_init()",
-         "  %valid = icmp ult i64 %index, " ++ showInt count,
-         "  br i1 %valid, label %read, label %invalid", "invalid:", "  call void @llvm.trap()", "  unreachable", "read:",
-         "  %slot = getelementptr [" ++ showInt count ++ " x ptr], ptr @" ++ prefix ++ "_slots, i64 0, i64 %index",
-         "  %value = load ptr, ptr %slot, align 8", "  ret ptr %value", "}"]);
-  slotCode :: String -> Int -> (,) Int ([] Int) -> [] String;
-  slotCode prefix count ((,) slot path) = let {
+  libraryAdapter :: String -> Int -> Int -> [] Int -> String -> [] ((,) Int ([] Int)) -> [] String;
+  libraryAdapter prefix importCount exportCount liveSlots entry paths = let {
+    gTy = globalsType importCount exportCount;
+    startCheck = if importCount <= 0 then []
+      else ["  %bad = icmp eq ptr %imports, null",
+            "  br i1 %bad, label %cycle, label %register",
+            "register:"];
+    copyImport i =
+      ["  %imp.src." ++ showInt i ++ " = getelementptr ptr, ptr %imports, i64 " ++ showInt i,
+       "  %imp.val." ++ showInt i ++ " = load ptr, ptr %imp.src." ++ showInt i ++ ", align 8",
+       "  %imp.dst." ++ showInt i ++ " = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++
+         "_globals, i32 0, i32 1, i64 " ++ showInt i,
+       "  store ptr %imp.val." ++ showInt i ++ ", ptr %imp.dst." ++ showInt i ++ ", align 8"];
+    getterEntry = if importCount <= 0
+      then ["  %initialized = call ptr @" ++ prefix ++ "_init(ptr null)",
+            "  %valid = icmp ult i64 %index, " ++ showInt exportCount,
+            "  br i1 %valid, label %read, label %invalid"]
+      else ["  %state = load i32, ptr @" ++ prefix ++ "_state, align 4",
+            "  %ready = icmp eq i32 %state, 2",
+            "  br i1 %ready, label %bounds, label %invalid",
+            "bounds:",
+            "  %valid = icmp ult i64 %index, " ++ showInt exportCount,
+            "  br i1 %valid, label %read, label %invalid"]
+  } in concat [
+      ["@" ++ prefix ++ "_globals = private global " ++ gTy ++ " zeroinitializer, align 8",
+       "@" ++ prefix ++ "_state = private global i32 0, align 4",
+       "declare void @llvm.trap()",
+       "define ptr @" ++ prefix ++ "_init(ptr %imports) {", "entry:",
+       "  %state = load i32, ptr @" ++ prefix ++ "_state, align 4",
+       "  switch i32 %state, label %cycle [ i32 0, label %start i32 2, label %done ]",
+       "cycle:", "  call void @llvm.trap()", "  unreachable", "start:"],
+      startCheck,
+      ["  store i32 1, ptr @" ++ prefix ++ "_state, align 4",
+       LLVM.abiCall,
+       "  %globals.end = getelementptr " ++ gTy ++ ", ptr @" ++ prefix ++ "_globals, i64 1",
+       "  call void @mlf_register_roots(ptr @" ++ prefix ++ "_globals, ptr %globals.end)"],
+      concatMap copyImport liveSlots,
+      ["  %root = call ptr " ++ entry ++ "(ptr null, ptr null)",
+       "  %root.slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++ "_globals, i32 0, i32 0",
+       "  store ptr %root, ptr %root.slot, align 8"],
+      concatMap (slotCode prefix gTy) paths,
+      ["  store i32 2, ptr @" ++ prefix ++ "_state, align 4",
+       "  br label %done",
+       "done:",
+       "  %out.slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++ "_globals, i32 0, i32 0",
+       "  %out = load ptr, ptr %out.slot, align 8",
+       "  ret ptr %out", "}",
+       "define ptr @" ++ prefix ++ "_get(i64 %index) {", "entry:"],
+      getterEntry,
+      ["invalid:", "  call void @llvm.trap()", "  unreachable", "read:",
+       "  %slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++ "_globals, i32 0, i32 2, i64 %index",
+       "  %value = load ptr, ptr %slot, align 8", "  ret ptr %value", "}"]
+    ];
+  slotCode :: String -> String -> (,) Int ([] Int) -> [] String;
+  slotCode prefix gTy ((,) slot path) = let {
     local = "%export" ++ showInt slot;
     steps = zipWith (\depth branch ->
       "  " ++ local ++ "_" ++ showInt depth ++ " = call ptr @mlf_field(ptr " ++
       (if depth == 0 then "%root" else local ++ "_" ++ showInt (depth - 1)) ++ ", i64 " ++ showInt branch ++ ")")
       (range 0 (length path - 1)) path;
     value = if null path then "%root" else local ++ "_" ++ showInt (length path - 1)
-  } in append steps ["  " ++ local ++ "_slot = getelementptr [" ++ showInt count ++ " x ptr], ptr @" ++ prefix ++
-      "_slots, i64 0, i64 " ++ showInt slot,
+  } in append steps ["  " ++ local ++ "_slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++
+      "_globals, i32 0, i32 2, i64 " ++ showInt slot,
       "  store ptr " ++ value ++ ", ptr " ++ local ++ "_slot, align 8"];
-  rootAdapter :: [] String -> String -> [] ((,) String Int) -> Bool -> [] String;
-  rootAdapter symbols entry imports executeIO =
-    concat [[LLVM.abiDeclaration], map (\prefix -> "declare ptr @" ++ prefix ++ "_get(i64)") symbols,
+  rootAdapter :: [] String -> [] String -> String -> [] ((,) String Int) -> Bool -> [] String;
+  rootAdapter getSymbols initSymbols entry imports executeIO =
+    concat [[LLVM.abiDeclaration],
+      map (\prefix -> "declare ptr @" ++ prefix ++ "_get(i64)") getSymbols,
+      map (\prefix -> "declare ptr @" ++ prefix ++ "_init(ptr)") initSymbols,
       ["define ptr @mlf_entry() {", "entry:",
        LLVM.abiCall,
        "  %wrapper = call ptr " ++ entry ++ "(ptr null, ptr null)"],

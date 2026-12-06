@@ -71,12 +71,19 @@ module Bootstrap.LLVM.Codegen where {
   -- established erased-term lowering and their original worker symbol policy.
   generatePreparedProgram :: Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generatePreparedProgram = generateWorkerProgram True recursiveWorkerAliases;
+  generatePreparedProgram = generateWorkerProgramWithStatic NoStaticBindings True recursiveWorkerAliases;
+  generatePreparedProgramWithStatic :: StaticBindings -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+  generatePreparedProgramWithStatic static = generateWorkerProgramWithStatic static True recursiveWorkerAliases;
   generateWorkerProgram :: Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generateWorkerProgram chains aliases closed names cs plans term =
+  generateWorkerProgram = generateWorkerProgramWithStatic NoStaticBindings;
+  generateWorkerProgramWithStatic :: StaticBindings -> Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+  generateWorkerProgramWithStatic static chains aliases closed names cs plans term =
     let {
-      fs = A.analyze term
+      excluded = staticExcludedSet static;
+      fs = A.analyzeExcluding excluded term
     } in
     let {
       ks = K.kernels fs
@@ -85,9 +92,11 @@ module Bootstrap.LLVM.Codegen where {
       rs = R.plan cs fs ks
     } in
     let {
+      baseScope = FunctionScope fs (A.lambdaFreeTable term) (Just (indexWorkerEscapes fs term));
+      scope = case static of { NoStaticBindings -> baseScope; _ -> StaticScope static baseScope };
       output =
         Output 0 (emptyInstructions "") "entry" [] [] (ConstructorLayout cs plans)
-          (FunctionScope fs (A.lambdaFreeTable term) (Just (indexWorkerEscapes fs term)))
+          scope
           S.empty M.empty ks S.empty (K.collecting fs ks) M.empty
           True
           M.empty
@@ -99,7 +108,7 @@ module Bootstrap.LLVM.Codegen where {
              (F.infer (M.map L.snd cs) fs term))
           S.empty
           rs
-          (V.plan cs fs (S.union O.compareName ks (M.keysSet rs)) term) M.empty
+          (V.planExcluding excluded cs fs (S.union O.compareName ks (M.keysSet rs)) term) M.empty
     } in
     let { policy = if chains then withWorkers (S.insert compareString closureChainPolicy (workers output)) output
                    else output;
@@ -135,22 +144,29 @@ module Bootstrap.LLVM.Codegen where {
       Just value -> cgPure value;
       Nothing ->
         do {
-          fs <- gets functions;
-          case M.lookup O.compareName name fs of {
-            Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
-            Just f ->
-              do {
-                code <- wrapper name f;
-                env <- environment scope (A.captures f);
-                state <- get;
-                value <-
-                  if multiWorkerAvailable state name f
-                  then do {
-                    desc <- workerMultiDesc name f;
-                    call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
+          state <- get;
+          case lookupStaticGlobal state name of {
+            Just slotAddr -> do {
+              value <- result ("load ptr, ptr " ++ slotAddr ++ ", align 8");
+              cgPure (CGBinding value False)
+            };
+            Nothing ->
+              case M.lookup O.compareName name (functions state) of {
+                Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
+                Just f ->
+                  do {
+                    code <- wrapper name f;
+                    env <- environment scope (A.captures f);
+                    current <- get;
+                    value <-
+                      if multiWorkerAvailable current name f
+                      then do {
+                        desc <- workerMultiDesc name f;
+                        call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
+                      }
+                      else call "@mlf_closure" (args2 (pointer code) (pointer env));
+                    cgPure (CGBinding value True)
                   }
-                  else call "@mlf_closure" (args2 (pointer code) (pointer env));
-                cgPure (CGBinding value True)
               }
           }
         }
@@ -1631,9 +1647,17 @@ module Bootstrap.LLVM.Codegen where {
       offer arity = let { n = L.length args } in
         if arity == n then cgPure Nothing else prepare (if n < arity then n else n - arity)
     } in if L.null args || L.not (L.null (L.drop 256 args)) then cgPure Nothing else case head of {
-      XEVar n -> do { fs <- gets functions; case M.lookup O.compareName n fs of {
-        Nothing -> prepare (L.length args); Just f -> offer (L.length (A.parameters f))
-      } };
+      XEVar n -> do {
+        state <- get;
+        case lookupCrateFactory state n of {
+          Just ((,) _ arity) ->
+            if L.length args == arity then cgPure Nothing
+            else failure "LLVM unsaturated crate factory";
+          Nothing -> case M.lookup O.compareName n (functions state) of {
+            Nothing -> prepare (L.length args); Just f -> offer (L.length (A.parameters f))
+          }
+        }
+      };
       XEPrimitive p -> offer (P.primitiveArity p);
       _ -> cgPure Nothing
     }
@@ -1706,9 +1730,9 @@ module Bootstrap.LLVM.Codegen where {
   suspendedGeneral :: Map XName CGBinding -> XErased -> Build String;
   suspendedGeneral scope expression =
     do {
-      fs <- gets functions;
+      state <- get;
       let {
-        captures = S.toList (A.needed fs expression)
+        captures = S.toList (A.neededExcluding (staticExcluded state) (functions state) expression)
       };
       let { width = L.length captures };
       known <- gets forcedValues;
@@ -1854,8 +1878,8 @@ module Bootstrap.LLVM.Codegen where {
   evaluateWithDemands skipped demands scope expression = do {
     prior <- gets emittedCount;
     if O.remainingSize 128 expression < 0 && prior >= 4097 then do {
-      fs <- gets functions;
-      let { names = S.toList (A.needed fs expression) };
+      state <- get;
+      let { names = S.toList (A.neededExcluding (staticExcluded state) (functions state) expression) };
       -- Loading an oversized environment could itself cross the instruction
       -- budget and re-outline the same expression indefinitely. Descend in the
       -- current function until the required capture set is small enough.
@@ -2946,8 +2970,8 @@ module Bootstrap.LLVM.Codegen where {
   -- Keep the environment intact because the same IO action may run again.
   stateIOAction :: Map XName CGBinding -> XErased -> Build String;
   stateIOAction scope action = do {
-    fs <- gets functions;
-    let { captures = S.toList (A.needed fs action) };
+    state <- get;
+    let { captures = S.toList (A.neededExcluding (staticExcluded state) (functions state) action) };
     name <- fresh "@mlf.st.io.";
     definition name (args2 "ptr %env" "ptr %arg") (do {
       saved <- readEnvironment captures;
@@ -2956,19 +2980,55 @@ module Bootstrap.LLVM.Codegen where {
     env <- environment scope captures;
     call "@mlf_native_io_value" (args2 (pointer name) (pointer env))
   };
+  emitCrateFactoryInit :: Map XName CGBinding -> String -> Int -> [] XErased -> Build String;
+  emitCrateFactoryInit scope prefix arity args = do {
+    let {
+      arrTy = "[" ++ showInt arity ++ " x ptr]";
+      invokeInit localScope = do {
+        buf <- result ("alloca " ++ arrTy ++ ", align 8");
+        values <- L.mapM (thunk localScope) args;
+        L.mapM_ (\((,) index value) -> do {
+          slot <- result ("getelementptr inbounds " ++ arrTy ++ ", ptr " ++ buf ++ ", i64 0, i64 " ++ showInt index);
+          emit ("  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8")
+        }) (L.zip (L.range 0 (arity - 1)) values);
+        call ("@" ++ prefix ++ "_init") (args1 (pointer buf))
+      }
+    };
+    current <- gets block;
+    if eqString current "entry" then invokeInit scope
+    else do {
+      state <- get;
+      let {
+        excluded = staticExcluded state;
+        fs = functions state;
+        captures = S.toList (S.unions O.compareName (L.map (A.neededExcluding excluded fs) args))
+      };
+      code <- callbackFreshWith (\local _ -> invokeInit local) False captures Nothing (XEInt 0);
+      env <- environment scope captures;
+      call code (args2 (pointer env) "ptr null")
+    }
+  };
   application :: Map XName CGBinding -> XErased -> Build String;
   -- Checked Bool values in WHNF use the canonical immediates 2 and 6.
   application scope expression =
     do {
-      fs <- gets functions;
+      state <- get;
+      let { fs = functions state };
       case O.applications expression of {
         (,) (XEVar n) args ->
-          case M.lookup O.compareName n fs of {
-            Just f ->
-              if (L.length args == L.length (A.parameters f))
-              then invoke scope n f args
-              else genericApplication scope expression;
-            Nothing -> genericApplication scope expression
+          case lookupCrateFactory state n of {
+            Just ((,) prefix arity) ->
+              if L.length args == arity
+              then emitCrateFactoryInit scope prefix arity args
+              else failure "LLVM unsaturated crate factory";
+            Nothing ->
+              case M.lookup O.compareName n fs of {
+                Just f ->
+                  if (L.length args == L.length (A.parameters f))
+                  then invoke scope n f args
+                  else genericApplication scope expression;
+                Nothing -> genericApplication scope expression
+              }
           };
         (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
           do {

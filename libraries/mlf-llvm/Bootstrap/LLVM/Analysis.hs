@@ -28,13 +28,24 @@ module Bootstrap.LLVM.Analysis where {
   entryOrder f = demandNames (entrySummary f);
   needed :: Map XName WorkerFunction -> XErased -> Set XName;
   needed functions expression = neededFree functions (O.free expression);
+  neededExcluding :: IntSet -> Map XName WorkerFunction -> XErased -> Set XName;
+  neededExcluding excluded functions expression =
+    if IS.null excluded then needed functions expression
+    else neededFreeExcluding excluded functions (O.free expression);
   neededFree functions names = S.unions O.compareName (L.map (neededName functions) (S.toList names));
+  neededFreeExcluding excluded functions names =
+    if IS.null excluded then neededFree functions names
+    else S.unions O.compareName (L.map (neededNameExcluding excluded functions) (S.toList names));
   neededName :: Map XName WorkerFunction -> XName -> Set XName;
   neededName functions name =
     case M.lookup O.compareName name functions of {
       Nothing -> S.singleton name;
       Just f -> S.fromList O.compareName (captures f)
     };
+  neededNameExcluding :: IntSet -> Map XName WorkerFunction -> XName -> Set XName;
+  neededNameExcluding excluded functions name =
+    if IS.member (O.nameId name) excluded then S.empty
+    else neededName functions name;
   children :: XErased -> [] XErased;
   children expression =
     case expression of {
@@ -106,6 +117,13 @@ module Bootstrap.LLVM.Analysis where {
       Just (Just names) -> neededFree functions names;
       _ -> needed functions body
     });
+  lambdaNeededExcluding excluded functions table binder body =
+    if IS.null excluded then lambdaNeeded functions table binder body
+    else S.delete O.compareName binder
+      (case M.lookup O.compareName binder table of {
+        Just (Just names) -> neededFreeExcluding excluded functions names;
+        _ -> neededExcluding excluded functions body
+      });
   sameNames :: [] XName -> [] XName -> Bool;
   sameNames a b =
     case a of {
@@ -135,15 +153,20 @@ module Bootstrap.LLVM.Analysis where {
   -- Bodies and parameters stay fixed during capture propagation. Cache their
   -- lexical free names once; each iteration only changes the capture lists.
   captureFixed :: Map XName WorkerFunction -> Map XName WorkerFunction;
-  captureFixed fs =
-    captureIndexed
+  captureFixed = captureFixedExcluding IS.empty;
+  captureFixedExcluding :: IntSet -> Map XName WorkerFunction -> Map XName WorkerFunction;
+  captureFixedExcluding excluded fs =
+    captureIndexedExcluding excluded
       (M.map
          (\f -> (,) (S.toList (O.free (functionBody f))) (S.fromList O.compareName (parameters f)))
          fs)
       fs;
   captureIndexed :: Map XName ((,) ([] XName) (Set XName)) ->
                     Map XName WorkerFunction -> Map XName WorkerFunction;
-  captureIndexed inputs fs = let {
+  captureIndexed = captureIndexedExcluding IS.empty;
+  captureIndexedExcluding :: IntSet -> Map XName ((,) ([] XName) (Set XName)) ->
+                    Map XName WorkerFunction -> Map XName WorkerFunction;
+  captureIndexedExcluding excluded inputs fs = let {
     callers = M.foldlWithKeyStrict addCaller M.empty inputs;
     addCaller index caller ((,) names _) = L.foldlStrict
       (\tree name -> if M.member O.compareName name fs
@@ -152,7 +175,7 @@ module Bootstrap.LLVM.Analysis where {
     -- captures; lexical names outside the worker table still capture themselves.
     neededSet previous name = case M.lookup O.compareName name previous of {
       Just captured -> captured;
-      Nothing -> neededName fs name
+      Nothing -> if IS.null excluded then neededName fs name else neededNameExcluding excluded fs name
     };
     unchanged previous name captured = case M.lookup O.compareName name previous of {
       Just old -> S.eqSet O.eqName old captured;
@@ -218,12 +241,17 @@ module Bootstrap.LLVM.Analysis where {
   workerDemand fs f = restrictWorkerDemand f (entryDemand fs M.empty (functionBody f));
   restrictWorkerDemand :: WorkerFunction -> EntryDemand -> EntryDemand;
   restrictWorkerDemand f demand = let {
-    allowed = S.fromList O.compareName (L.append (parameters f) (captures f))
+    allowed = S.fromList O.compareName (L.append (parameters f) (captures f));
+    split = L.span (\name -> S.member O.compareName name allowed) (demandNames demand)
   } in indexedDemand
-       (nameSequence (L.filter (\name -> S.member O.compareName name allowed) (demandNames demand)))
-       (demandComplete demand);
+       (nameSequence (L.fst split))
+       (demandComplete demand && L.null (L.snd split));
   analyze :: XErased -> Map XName WorkerFunction;
   analyze expression = demandFixed (captureFixed (collect expression));
+  analyzeExcluding :: IntSet -> XErased -> Map XName WorkerFunction;
+  analyzeExcluding excluded expression =
+    if IS.null excluded then analyze expression
+    else demandFixed (captureFixedExcluding excluded (collect expression));
   -- The prefix is an ordered sequence of variable forces, not an unordered
   -- eventual-strictness set. Complete means the expression reaches WHNF after
   -- these forces and certified total operations; otherwise the prefix stops
