@@ -1,0 +1,350 @@
+{
+  "parent_compiler": "10bd867c62fbe535b229d3cdbafd9cf8c8e4bf00",
+  "stack_bytes": 8388608,
+  "change": "Realize planner-admitted dense postorder entries in a fixed vector. The same node-level checks and lazy parsed-value representation serve the wire reader.",
+  "finite_probe": "Balanced binary tree of distinct integer leaves; two constructor edges per internal node. Roots, canonical child IDs, depth, expanded work and node count have closed-form independent expectations.",
+  "time_fields": "elapsed seconds, user CPU seconds, kernel CPU seconds, peak process RSS KiB; single functional checks, not performance benchmarks",
+  "split_native_observations": {
+    "ghc-candidate": {
+      "executable_sha256": "b05674c56fe6ad576df3933ca54b7b9d2376de0a0796f7b3ac3754a3d7933588",
+      "runs": [
+        {
+          "leaves": 4,
+          "returncode": 0,
+          "expected": [
+            7,
+            6,
+            3,
+            7,
+            2,
+            5
+          ],
+          "observed": [
+            7,
+            6,
+            3,
+            7,
+            2,
+            5
+          ],
+          "time": "0.00 0.00 0.00 5376",
+          "stderr": ""
+        },
+        {
+          "leaves": 2048,
+          "returncode": 0,
+          "expected": [
+            4095,
+            4094,
+            12,
+            4095,
+            2046,
+            4093
+          ],
+          "observed": [
+            4095,
+            4094,
+            12,
+            4095,
+            2046,
+            4093
+          ],
+          "time": "0.00 0.00 0.00 12544",
+          "stderr": ""
+        },
+        {
+          "leaves": 8192,
+          "returncode": 0,
+          "expected": [
+            16383,
+            16382,
+            14,
+            16383,
+            8190,
+            16381
+          ],
+          "observed": [
+            16383,
+            16382,
+            14,
+            16383,
+            8190,
+            16381
+          ],
+          "time": "0.02 0.00 0.00 34560",
+          "stderr": ""
+        },
+        {
+          "leaves": 16384,
+          "returncode": 0,
+          "expected": [
+            32767,
+            32766,
+            15,
+            32767,
+            16382,
+            32765
+          ],
+          "observed": [
+            32767,
+            32766,
+            15,
+            32767,
+            16382,
+            32765
+          ],
+          "time": "0.03 0.00 0.01 42752",
+          "stderr": ""
+        },
+        {
+          "leaves": 32768,
+          "returncode": 0,
+          "expected": [
+            65535,
+            65534,
+            16,
+            65535,
+            32766,
+            65533
+          ],
+          "observed": [
+            65535,
+            65534,
+            16,
+            65535,
+            32766,
+            65533
+          ],
+          "time": "0.07 0.02 0.01 53760",
+          "stderr": ""
+        }
+      ]
+    },
+    "native-candidate": {
+      "executable_sha256": "d58e1b4fd567f7ca5c551dd3378332d854f7fc33468637bb08e6adf784e9bd89",
+      "runs": [
+        {
+          "leaves": 4,
+          "returncode": 0,
+          "expected": [
+            7,
+            6,
+            3,
+            7,
+            2,
+            5
+          ],
+          "observed": [
+            7,
+            6,
+            3,
+            7,
+            2,
+            5
+          ],
+          "time": "0.00 0.00 0.00 15616",
+          "stderr": ""
+        },
+        {
+          "leaves": 2048,
+          "returncode": 0,
+          "expected": [
+            4095,
+            4094,
+            12,
+            4095,
+            2046,
+            4093
+          ],
+          "observed": [
+            4095,
+            4094,
+            12,
+            4095,
+            2046,
+            4093
+          ],
+          "time": "0.09 0.03 0.01 101120",
+          "stderr": ""
+        },
+        {
+          "leaves": 8192,
+          "returncode": 0,
+          "expected": [
+            16383,
+            16382,
+            14,
+            16383,
+            8190,
+            16381
+          ],
+          "observed": [
+            16383,
+            16382,
+            14,
+            16383,
+            8190,
+            16381
+          ],
+          "time": "0.49 0.10 0.14 366336",
+          "stderr": ""
+        },
+        {
+          "leaves": 16384,
+          "returncode": 0,
+          "expected": [
+            32767,
+            32766,
+            15,
+            32767,
+            16382,
+            32765
+          ],
+          "observed": [
+            32767,
+            32766,
+            15,
+            32767,
+            16382,
+            32765
+          ],
+          "time": "1.00 0.28 0.21 576512",
+          "stderr": ""
+        },
+        {
+          "leaves": 32768,
+          "returncode": 0,
+          "expected": [
+            65535,
+            65534,
+            16,
+            65535,
+            32766,
+            65533
+          ],
+          "observed": [
+            65535,
+            65534,
+            16,
+            65535,
+            32766,
+            65533
+          ],
+          "time": "1.55 0.54 0.19 576768",
+          "stderr": ""
+        }
+      ]
+    },
+    "native-parent": {
+      "executable_sha256": "4a3077695d859b398727df56ccfae27d0d68128a49593a73d5da84176a71b322",
+      "runs": [
+        {
+          "leaves": 4,
+          "returncode": 0,
+          "expected": [
+            7,
+            6,
+            3,
+            7,
+            2,
+            5
+          ],
+          "observed": [
+            7,
+            6,
+            3,
+            7,
+            2,
+            5
+          ],
+          "time": "0.00 0.00 0.00 15616",
+          "stderr": ""
+        },
+        {
+          "leaves": 2048,
+          "returncode": 0,
+          "expected": [
+            4095,
+            4094,
+            12,
+            4095,
+            2046,
+            4093
+          ],
+          "observed": [
+            4095,
+            4094,
+            12,
+            4095,
+            2046,
+            4093
+          ],
+          "time": "0.17 0.03 0.04 139008",
+          "stderr": ""
+        },
+        {
+          "leaves": 8192,
+          "returncode": 139,
+          "expected": [
+            16383,
+            16382,
+            14,
+            16383,
+            8190,
+            16381
+          ],
+          "observed": [],
+          "time": "5.80 0.20 0.45 492288",
+          "stderr": ""
+        }
+      ]
+    }
+  },
+  "registered_native_mode": {
+    "mode": "indexvec/codec/plan/dense-postorder",
+    "stack_limit": 8388608,
+    "registered_test_cases": 170,
+    "output": "16383\n16382\n14\n16383\n8190\n16381\n",
+    "exit_code": 0
+  },
+  "ghc_graphs": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "exact_bootstrap": {
+    "exact": true,
+    "source_identity": "builtin-source-v1:4790259929872faa8426d6bd7ca0dd6548e8332863d23d3575750ceff3451d23",
+    "producer": "00495c43fbc7598b9231f8920b29707913ff8f1659155d20c98988fc09d0552e",
+    "builtin_sha256": "78bcba834662cdd09663f05a227d1f2609b8c2a45b5399b784150d8536663b7e",
+    "commands": 18
+  },
+  "ordinary_two_tool_split": {
+    "report": "2f0895883c88958a5b66e7812b72d8121b08d8e40d9a945104a2806fdfaf6a9a",
+    "strategies": [
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "emlf"
+      },
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "mlfpkg"
+      }
+    ],
+    "commands": 34,
+    "products": {
+      "emlf": "4b3f75f3318c3326a0291d213d1b040e7a0ca33c8754f388c899fd47978a99b0",
+      "mlfpkg": "01c7d8179212ad8805b25d18789ca542119c9bda4a115cd313d0aa44df7a2c3e"
+    }
+  },
+  "actual_xmlf_replay": {
+    "target_module_count": 103,
+    "source_unchanged": true,
+    "parent_crashing_stack_frames": 68781,
+    "parent_materialization_worker_occurrences": 13737,
+    "candidate_crashing_stack_frames": 52886,
+    "candidate_hot_path": "Bootstrap.SourceInference.finalSyntaxRun task and continuation traversal",
+    "candidate_target_exit_signal": 11,
+    "full_native_endpoint_complete": false
+  }
+}

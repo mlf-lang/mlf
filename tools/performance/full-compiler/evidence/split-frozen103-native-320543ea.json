@@ -1,0 +1,199 @@
+{
+  "format": "split-native-frozen103-first-checkpoint-v1",
+  "source_commit": "320543ea6cc0d7952c60a184a7975cf5e5eab426",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "modules": 103,
+  "affinity": [
+    5
+  ],
+  "stack_bytes": 8388608,
+  "endpoint": "Ordinary multi-crate split compile and native link with the native emlf, mlfpkg and runner produced by the separate two-tool build. GHC 9.14.1 -O2 -j1 on the same frozen sources. Clang -O2.",
+  "measurement_scope": "One observation per lane. Other local work included archiving retired artifacts. This is a correctness and performance baseline; repeat matched cohorts for acceptance.",
+  "native": {
+    "tool_sha256": {
+      "compiler": "74241a289403bf5765fba2a59ba3675a6cfe88991075436eb58d22bde9632a69",
+      "manager": "d71daa14e6e87678fee573b577f7064ac45fc4d6be0ff5a848cb4de14eff64c3",
+      "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+      "runner": "78dce1dee99add6314861a6495f454a07d8f28f054a99a5b60f6d28989e34b36",
+      "runtime": "2a1f585267184ad6e6f23370ef39ca4999607bfe3afbfa6e4f47226e8a434007"
+    },
+    "products": {
+      "emlf": "e0d70abeebf61415d5f6f5760e2b615ee22e4b4cc7bf14cd4a453056a99f9493"
+    },
+    "wall_seconds": 2962.8199680569996,
+    "cpu_seconds": 2933.5765669999996,
+    "sampled_peak_individual_rss_bytes": 3693182976,
+    "sampled_process_tree_peak_rss_bytes": 7768993792,
+    "cache_lookups": 24,
+    "cache_hits": 0,
+    "queries": {
+      "group_count": 6585,
+      "inferred_groups": 6585,
+      "reused_groups": 0
+    },
+    "dependency_modes": [
+      {
+        "stage": "check",
+        "mode": "source",
+        "count": 9
+      },
+      {
+        "stage": "link",
+        "mode": "ir",
+        "count": 1
+      },
+      {
+        "stage": "link",
+        "mode": "native",
+        "count": 9
+      }
+    ],
+    "scheduler_tasks": [
+      {
+        "id": "library-prelude-mlf-foundation",
+        "wall_seconds": 34.982056906,
+        "cpu_seconds": 34.254156,
+        "peak_rss_bytes": 632983552,
+        "aggregate_peak_rss_bytes": 1228312576
+      },
+      {
+        "id": "library-prelude-mlf-language-core",
+        "wall_seconds": 20.979556019,
+        "cpu_seconds": 20.524037,
+        "peak_rss_bytes": 627752960,
+        "aggregate_peak_rss_bytes": 1222295552
+      },
+      {
+        "id": "library-prelude-mlf-frontend",
+        "wall_seconds": 186.069833194,
+        "cpu_seconds": 181.989349,
+        "peak_rss_bytes": 999940096,
+        "aggregate_peak_rss_bytes": 1594482688
+      },
+      {
+        "id": "library-prelude-mlf-xmlf",
+        "wall_seconds": 64.498176835,
+        "cpu_seconds": 63.143739,
+        "peak_rss_bytes": 649465856,
+        "aggregate_peak_rss_bytes": 1244270592
+      },
+      {
+        "id": "library-prelude-mlf-inference",
+        "wall_seconds": 391.044928659,
+        "cpu_seconds": 382.727603,
+        "peak_rss_bytes": 1507663872,
+        "aggregate_peak_rss_bytes": 2098798592
+      },
+      {
+        "id": "library-prelude-mlf-llvm",
+        "wall_seconds": 227.763531075,
+        "cpu_seconds": 222.224728,
+        "peak_rss_bytes": 2179436544,
+        "aggregate_peak_rss_bytes": 4897972224
+      },
+      {
+        "id": "library-prelude-mlf-crates",
+        "wall_seconds": 1254.37640607,
+        "cpu_seconds": 1226.715819,
+        "peak_rss_bytes": 3693182976,
+        "aggregate_peak_rss_bytes": 4287987712
+      },
+      {
+        "id": "library-prelude-mlf-interpreter",
+        "wall_seconds": 33.049661938,
+        "cpu_seconds": 32.393714,
+        "peak_rss_bytes": 629383168,
+        "aggregate_peak_rss_bytes": 1224187904
+      },
+      {
+        "id": "library-prelude-mlf-package-core",
+        "wall_seconds": 76.707958752,
+        "cpu_seconds": 75.288909,
+        "peak_rss_bytes": 639037440,
+        "aggregate_peak_rss_bytes": 1234104320
+      },
+      {
+        "id": "runtime-d97b47ee9914b3db7d6901a3ae58ca25cc635e0162de0a15de546d2cdac15dc2",
+        "wall_seconds": 2.006075244,
+        "cpu_seconds": 1.966385,
+        "peak_rss_bytes": 591134720,
+        "aggregate_peak_rss_bytes": 725348352
+      },
+      {
+        "id": "target-e-emlf",
+        "wall_seconds": 474.867219941,
+        "cpu_seconds": 465.552182,
+        "peak_rss_bytes": 2891259904,
+        "aggregate_peak_rss_bytes": 3527380992
+      },
+      {
+        "id": "emit-e-emlf",
+        "wall_seconds": 15.311830239,
+        "cpu_seconds": 14.98799,
+        "peak_rss_bytes": 624951296,
+        "aggregate_peak_rss_bytes": 624951296
+      },
+      {
+        "id": "object-e-emlf",
+        "wall_seconds": 6.493050563,
+        "cpu_seconds": 6.344433,
+        "peak_rss_bytes": 490733568,
+        "aggregate_peak_rss_bytes": 799195136
+      },
+      {
+        "id": "link-e-emlf",
+        "wall_seconds": 2.213155702,
+        "cpu_seconds": 2.099489,
+        "peak_rss_bytes": 591659008,
+        "aggregate_peak_rss_bytes": 743305216
+      },
+      {
+        "id": "assemble-e-emlf",
+        "wall_seconds": 1.96023896,
+        "cpu_seconds": 1.917789,
+        "peak_rss_bytes": 591921152,
+        "aggregate_peak_rss_bytes": 591659008
+      }
+    ],
+    "package_report_sha256": "6577f0e34209a9927e8ed6e8679632833ebdad0f50bbe1a374af932f9d93b2db",
+    "sampler_result_sha256": "422816c1519f23010a46ac77d7e4ab2836c2e46c4556a62f75147ab1a730605f"
+  },
+  "ghc": {
+    "producer": "GHC 9.14.1",
+    "cpu": 5,
+    "module_count": 103,
+    "wrapper_sha256": "72d926eedd4e5abc40b8f0bc925a39d20995397f0d4144b4abd932ef2aaa6d79",
+    "ghc_sha256": "b3f944ddf8e939b9bed1eeeb97d4b6a132288808b15e01da4d4f16dcff822ee5",
+    "primitive_package_sha256": "679f7a64ae5489ddcb0a2f39a8cb065eea93d7a9ad3c52131fd3d42c3ec13ec0",
+    "product_sha256": "ef96035094b08d4708b0a6397c1231f93144aece425f122ec7f7f43c8b5fe183",
+    "wall_seconds": 126.0519214479973,
+    "cpu_seconds": 121.623636,
+    "max_individual_process_rss_bytes": 1037303808,
+    "sampled_process_tree_peak_rss_bytes": 1276932096,
+    "sampler_result_sha256": "ffeffb7d7270e66c835659344137fd112bdcdc1a4414f8d58928f8311c1a0df2"
+  },
+  "native_over_ghc_wall": 23.50475846795648,
+  "semantic": {
+    "commands": 12,
+    "exit_codes": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1
+    ],
+    "raw_type_llvm_error_equal": true,
+    "receipt_sha256": "51125ec8c778d010371c08e155e0137224c685d36285de6e807366538ab8e458"
+  },
+  "raw_receipt_sha256": {
+    "native": "7d9a81bbf9980778d37e2c2a83a1bc771dab0147d265270a984bc54712e1dbb0",
+    "ghc": "59c734ee6e052a5c6935193f96d6d3c6742aa8902a7d50fcffd78dc2db152903"
+  }
+}

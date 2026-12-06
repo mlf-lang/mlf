@@ -134,7 +134,7 @@ module Bootstrap.ClassDemand where {
   selectedSlotCount :: Plan -> [] Int -> Either String Int;
   selectedSlotCount plan nodes =
     do {
-      values <- mapM (\n -> require "demand node" n (nodeSets plan)) nodes;
+      values <- traverseEither (\n -> require "demand node" n (nodeSets plan)) nodes;
       Right (IS.size (IS.unions values))
     };
   transitionCount :: Plan -> Int;
@@ -472,7 +472,7 @@ module Bootstrap.ClassDemand where {
       RefNode node -> Right (IM.get node values);
       InstantiateNode use node ->
         do {
-          targets <- mapM (instantiateIn universe use) (IS.toAscList (IM.get node values));
+          targets <- traverseEither (instantiateIn universe use) (IS.toAscList (IM.get node values));
           Right (IS.fromList targets)
         }
     };
@@ -482,26 +482,24 @@ module Bootstrap.ClassDemand where {
   saturateWith :: (IntMap IntSet -> Demand -> Either String IntSet) ->
     IntSet -> IntMap Demand -> IntMap IntSet -> IntSet -> IntMap IntSet -> Int ->
     Either String ((,) (IntMap IntSet) Int);
-  saturateWith evaluateNode admissible nodes dependents pending values updates =
-    case IS.minView pending of {
-      Nothing -> Right ((,) values updates);
-      Just ((,) identity rest) ->
-        do {
-          result <- evaluateNode values (IM.get identity nodes);
-          let { previous = IM.get identity values };
-          ensure (IS.isSubsetOf previous result)
-            "class demand: nonmonotone demand equation";
-          if IS.eqIntSet previous result
-          then saturateWith evaluateNode admissible nodes dependents rest values updates
-          else do {
-            ensure (IS.isSubsetOf result admissible)
-              "class demand: saturation escaped its immutable universe";
-            let { next = IM.insert identity result values };
-            let { work = IS.union rest (IM.get identity dependents) };
-            saturateWith evaluateNode admissible nodes dependents work next (updates + 1)
-          }
-        }
-    };
+  saturateWith evaluateNode admissible nodes dependents pending values updates = let {
+    loop work known changes = case IS.minView work of {
+      Nothing -> Right ((,) known (updates + changes));
+      Just ((,) identity rest) -> case evaluateNode known (IM.get identity nodes) of {
+        Left message -> Left message;
+        Right result -> let { previous = IM.get identity known } in
+          if not (IS.isSubsetOf previous result) then Left "class demand: nonmonotone demand equation"
+          -- Monotonicity proves that equal cardinalities mean equal sets.
+          else if IS.size previous == IS.size result then loop rest known changes
+          else if not (IS.isSubsetOf result admissible)
+            then Left "class demand: saturation escaped its immutable universe"
+          else let {
+            following = IS.union rest (IM.get identity dependents);
+            changed = changes + 1
+          } in seq changed (loop following (IM.insert identity result known) changed)
+      }
+    }
+  } in loop pending values 0;
   -- Without instantiation the seed universe is already complete. If each
   -- input precedes its output, the ascending saturation worklist visits
   -- every node once, after all its inputs have reached their final sets.
@@ -682,7 +680,7 @@ module Bootstrap.ClassDemand where {
       if IM.null seeds
       then Right (Plan emptyUniverse
         (IM.map (\_ -> IS.empty) nodes) 0)
-      else if IM.foldrWithKey (\n d rest -> orderedEquation n d && rest) True nodes
+      else if IM.allWithKey orderedEquation nodes
       then solveOrdered seeds nodes
       else do {
         let { dependents = dependentNodes nodes };

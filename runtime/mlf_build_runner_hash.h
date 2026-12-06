@@ -69,17 +69,25 @@ static void build_sha_blocks_x86(uint32_t h[8], const unsigned char *data, size_
 }
 #endif
 
-static void build_hash_internal(const unsigned char *bytes,size_t length,char hex[65]) {
-    uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-    size_t pos=0;
+/* Consume only complete blocks. Stream and buffer callers retain their own
+ * tails and length padding. Small inputs avoid the x86 feature query. */
+static size_t build_sha_full_blocks(uint32_t h[8], const unsigned char *bytes, size_t length) {
+    size_t complete = length - length % 64;
 #if defined(MLF_BUILD_X86_SHA256)
-    /* Query CPU features once per large buffer. Short fields use the scalar loop. */
     if (length >= 1024 && build_cpu_has_sha256()) {
-        build_sha_blocks_x86(h, bytes, length / 64);
-        pos = length - length % 64;
+        build_sha_blocks_x86(h, bytes, complete / 64);
+        return complete;
     }
 #endif
-    while(length-pos>=64) { build_sha_block(h,bytes+pos); pos+=64; }
+    for (size_t pos = 0; pos < complete; pos += 64) {
+        build_sha_block(h, bytes + pos);
+    }
+    return complete;
+}
+
+static void build_hash_internal(const unsigned char *bytes,size_t length,char hex[65]) {
+    uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    size_t pos = build_sha_full_blocks(h, bytes, length);
     unsigned char tail[128]={0}; size_t remaining=length-pos, size=remaining<56?64:128;
     memcpy(tail,bytes+pos,remaining); tail[remaining]=128;
     uint64_t bits=(uint64_t)length*8;

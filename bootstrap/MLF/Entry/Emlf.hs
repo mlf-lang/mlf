@@ -183,7 +183,23 @@ module MLF.Entry.Emlf where {
     (:) "--interface" rest -> emitInterfaceStage rest;
     _ -> compileCrateLLVMCommand False arguments
   };
+  emitCheckedLibrary spec prefix request report = do {
+    (,,) identity contract supplied <- NativeCommand.libraryRequest request;
+    compiled <- ioBind (CrateSession.compileInSession CrateSession.freshSession False
+      Prepared.installCompilerPrelude spec prefix) requireResult;
+    metadata <- canonicalPath (prefix ++ ".mlfci");
+    let { root = CrateSession.compiledObject compiled;
+          rows = L.snoc (CrateSession.compiledInterfaces compiled)
+            ((,) metadata (CrateArtifact.objectInterface root)) };
+    proof <- case report of { Nothing -> ioReturn supplied;
+      Just path -> NativeCommand.recordedLibraryProof path metadata rows supplied };
+    ioBind (NativeCommand.emitLibraryUsing (ioReturn (Right ((,) rows root))) identity contract proof) printChunks
+  };
   emitLibraryStage arguments = case arguments of {
+    [spec, "-o", prefix, "--native-request", request] ->
+      emitCheckedLibrary spec prefix request Nothing;
+    [spec, "-o", prefix, "--native-request", request, "--closure-report", report] ->
+      emitCheckedLibrary spec prefix request (Just report);
     [file, "--native-request", request] -> do {
       (,,) identity contract proof <- NativeCommand.libraryRequest request;
       ioBind (NativeCommand.emitLibrary file identity contract proof) printChunks
@@ -590,7 +606,7 @@ module MLF.Entry.Emlf where {
     "  emlf --xmlf-to-llvm [XMLF_FILE]            Write LLVM IR.\n\n" ++
     "Use emlf --version for the compiler version or emlf --help tools for stage and package commands.\n\n" ++
     -- Package managers and benchmark tools probe these exact words.
-    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request\n";
+    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1\n";
   toolsUsage :: String;
   toolsUsage =
     "Source and xMLF stages\n" ++
@@ -617,6 +633,7 @@ module MLF.Entry.Emlf where {
     "  emlf build --emit llvm --steps PLAN SPEC -o PREFIX\n" ++
     "  emlf build --emit llvm --interface FILE.mlfci [--cache DIR --query-report FILE]\n" ++
     "  emlf build --emit library-llvm FILE.mlfci --native-request FILE\n" ++
+    "  emlf build --emit library-llvm SPEC -o PREFIX --native-request FILE [--closure-report FILE]\n" ++
     "  emlf --show-crate FILE.mlfci\n" ++
     "  emlf --link-crate FILE.mlfci\n" ++
     "  emlf --run-crate FILE.mlfci [-- ARG ...]\n"

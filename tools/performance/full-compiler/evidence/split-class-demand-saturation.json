@@ -1,0 +1,300 @@
+{
+  "parent": "81a5770ca30585c468dc27c77585dd1df9e5d368",
+  "baseline_code": "aed5ee4d2dc1c2f7f755ee0e17b4c9f70784062d",
+  "frozen_target": "13751c08c807a64a5790381f4c14bb085f1da888",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "bootstrap": {
+    "exact": true,
+    "source_identity": "builtin-source-v1:8718ddab694799a04f6d0d386d0a8e0a2c7db64fa9f225f14b9dedb95ae7e7bc",
+    "producer": "f3c19340968157773ffa582480dd74c3c3b90467c1e6eae0a7ae8abfd8346b55",
+    "builtin_sha256": "b716f4066da50ce080ff7398e2c153e651fc4f9389dc4d66545639a4aae3fcf2",
+    "commands": 18
+  },
+  "ordinary_native": {
+    "report": "17bb06f89cb27f8d32b0d59a9eb527ecf8f0a1b744fd9545e545f914803fb441",
+    "strategies": [
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "emlf"
+      },
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "mlfpkg"
+      }
+    ],
+    "commands": 34,
+    "products": {
+      "emlf": "dbd3bb0690ebcc8ac0b3aeb73efdcdbe208606ee78f42a640dc824a7549b9f09",
+      "mlfpkg": "4e1e2993010df8971eb388f0f92c279bbfde5cff612516625895fe33ae5841a7"
+    }
+  },
+  "registered_checks": {
+    "ghc-candidate": {
+      "executable_sha256": "6d3355ebcafbd53e31c413c15f7c3af3325b419c02f542e571e8adc4962874f6",
+      "runs": [
+        {
+          "pending_nodes": 1,
+          "status": 0,
+          "answer": [
+            "18"
+          ]
+        },
+        {
+          "pending_nodes": 31,
+          "status": 0,
+          "answer": [
+            "48"
+          ]
+        },
+        {
+          "pending_nodes": 512,
+          "status": 0,
+          "answer": [
+            "529"
+          ]
+        },
+        {
+          "pending_nodes": 4096,
+          "status": 0,
+          "answer": [
+            "4113"
+          ]
+        },
+        {
+          "pending_nodes": 8192,
+          "status": 0,
+          "answer": [
+            "8209"
+          ]
+        },
+        {
+          "pending_nodes": 16384,
+          "status": 0,
+          "answer": [
+            "16401"
+          ]
+        }
+      ]
+    },
+    "native-candidate": {
+      "executable_sha256": "7a314d5fb4bbc6b3e63403e319eb21347e0d1c3a324a89bbbea5f49515fb21c5",
+      "runs": [
+        {
+          "pending_nodes": 1,
+          "status": 0,
+          "answer": [
+            "18"
+          ]
+        },
+        {
+          "pending_nodes": 31,
+          "status": 0,
+          "answer": [
+            "48"
+          ]
+        },
+        {
+          "pending_nodes": 512,
+          "status": 0,
+          "answer": [
+            "529"
+          ]
+        },
+        {
+          "pending_nodes": 4096,
+          "status": 0,
+          "answer": [
+            "4113"
+          ]
+        },
+        {
+          "pending_nodes": 8192,
+          "status": 0,
+          "answer": [
+            "8209"
+          ]
+        },
+        {
+          "pending_nodes": 16384,
+          "status": 0,
+          "answer": [
+            "16401"
+          ]
+        }
+      ]
+    },
+    "native-parent": {
+      "executable_sha256": "6cbf44d4c81a420db1a02bf5220a1b26724b265ce8a23fcd9ed4c4cece42b87c",
+      "runs": [
+        {
+          "pending_nodes": 1,
+          "status": 0,
+          "answer": [
+            "18"
+          ]
+        },
+        {
+          "pending_nodes": 31,
+          "status": 0,
+          "answer": [
+            "48"
+          ]
+        },
+        {
+          "pending_nodes": 512,
+          "status": 0,
+          "answer": [
+            "529"
+          ]
+        },
+        {
+          "pending_nodes": 4096,
+          "status": 0,
+          "answer": [
+            "4113"
+          ]
+        },
+        {
+          "pending_nodes": 8192,
+          "status": 139,
+          "answer": []
+        }
+      ]
+    }
+  },
+  "production_replays": {
+    "mlf-inference": {
+      "exit_code": 0,
+      "stack_mib": 256,
+      "hashes": {
+        "mlfco": "9bbeb6b44c81dc6a0a167a22c211c2f79947c9461c492a7dc2f2aa92c2c7bb82",
+        "mlfci": "4571a4c1e264541ad08562b4bf2adc8255981edeebe63597997fb0a4d7123af0"
+      },
+      "hosted_reference": {
+        "mlfci": "4571a4c1e264541ad08562b4bf2adc8255981edeebe63597997fb0a4d7123af0",
+        "mlfco": "9bbeb6b44c81dc6a0a167a22c211c2f79947c9461c492a7dc2f2aa92c2c7bb82"
+      },
+      "match": true
+    },
+    "mlf-xmlf": {
+      "exit_code": 0,
+      "stack_mib": 8,
+      "hashes": {
+        "mlfco": "fc7d59f3bd170ea5617ef46243099be85b12e9ae8dafd806eb301bbec6133310",
+        "mlfci": "ab2de0446992fd15872f8465f558b355e73450818f3533acca1b206158c601b5"
+      },
+      "hosted_reference": {
+        "mlfci": "ab2de0446992fd15872f8465f558b355e73450818f3533acca1b206158c601b5",
+        "mlfco": "fc7d59f3bd170ea5617ef46243099be85b12e9ae8dafd806eb301bbec6133310"
+      },
+      "match": true
+    }
+  },
+  "original_failure": {
+    "stack_bytes": 8388608,
+    "frames": 84505,
+    "saturateWith_worker_frames": 5743,
+    "stage": "frozen mlf-inference checked job",
+    "status": "signal 11"
+  },
+  "next_failure": {
+    "stack_bytes": 8388608,
+    "frames": 23873,
+    "sampled_xTerm_checker_workers": [
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.curry.16118",
+        "samples": 1840
+      },
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.worker.1213",
+        "samples": 1137
+      },
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.code.16737",
+        "samples": 1136
+      },
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.code.16734",
+        "samples": 1136
+      },
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.code.16596",
+        "samples": 1136
+      },
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.worker.1212",
+        "samples": 1136
+      },
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.worker.1457",
+        "samples": 704
+      },
+      {
+        "owner": "mlf-xmlf/0.3.0/library",
+        "symbol": ".Lmlf.worker.1212",
+        "samples": 704
+      }
+    ],
+    "stage": "frozen mlf-inference checked job",
+    "status": "signal 11 in the independent checked xMLF type checker"
+  },
+  "registered_fixture": {
+    "directory": ".mlf-build/issue67-registered-saturation",
+    "files": [
+      "Copy tests/indexvec/DemandSaturationChecks.hs into this directory."
+    ],
+    "main": "-- mlf:syntax shared-haskell-v1\n{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n             KindSignatures, FlexibleContexts, FlexibleInstances,\n             MultiParamTypeClasses, OverloadedStrings #-}\nmodule Main where {\n  import MLF.Primitive;\n  import Bootstrap.Types;\n  import qualified DemandSaturationChecks;\n  main :: IO ();\n  main = do {\n    value <- getArg 0;\n    case DemandSaturationChecks.run (readInt value) of {\n      Left message -> panic message;\n      Right total -> printInt total\n    }\n  }\n}\n",
+    "manifest": {
+      "format": 1,
+      "name": "saturation-probe",
+      "version": "0.3.0",
+      "dependencies": {
+        "mlf-inference": {
+          "path": "../../libraries/mlf-inference"
+        },
+        "mlf-foundation": {
+          "path": "../../libraries/mlf-foundation"
+        }
+      },
+      "executables": {
+        "saturation-probe": {
+          "main": "Main.hs",
+          "modules": {
+            "DemandSaturationChecks": "DemandSaturationChecks.hs"
+          },
+          "dependencies": [
+            "mlf-inference",
+            "mlf-foundation"
+          ]
+        }
+      },
+      "source-syntax": "shared-haskell-v1"
+    },
+    "build": [
+      "mlfpkg --manifest <fixture>/mlf-package.json lock",
+      "mlfpkg --manifest <fixture>/mlf-package.json --locked --jobs 1 build --crate-layout multi --schedule split --link-mode native --target saturation-probe"
+    ],
+    "arguments": [
+      1,
+      31,
+      512,
+      4096,
+      8192,
+      16384
+    ],
+    "oracle": "width + 17; traversal order, deferred payloads, first error, equal-cardinality nonmonotonicity and immutable-universe escape are checked by the fixture"
+  },
+  "hosted_graph_controls": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "scope": "Default-stack fixed-point and concrete Either traversal regression. The fifth full crate is byte-identical at the enlarged stack. Its default-stack checker still fails later. No end-to-end speedup is inferred."
+}

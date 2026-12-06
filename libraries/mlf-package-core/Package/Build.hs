@@ -360,6 +360,7 @@ module Package.Build where {
       let {
         identity =
           J.set "compiler-unified-build" (J.Boolean True) (J.set "implementation-identity" (J.str (O.trim implementation))
+            (J.set "compiler-retained-library" (J.Boolean (supports "retained-native-library-v1"))
             (J.set "compiler-fused-codegen" (J.Boolean fusedCodegen)
              (J.set "compiler-query-report" (J.Boolean True)
                (J.set "ir-flags" (J.stringArray irFlags)
@@ -370,7 +371,7 @@ module Package.Build where {
                                 ((:) ((,) "prefix" (J.str prefix))
                                    ((:) ((,) "dlls" dlls) []))))
                           baseIdentity
-                   else baseIdentity)))))
+                   else baseIdentity))))))
       };
       let {
         baseBuilder =
@@ -973,8 +974,8 @@ module Package.Build where {
   -- Keep query storage outside content-addressed crate artifacts so source edits
   -- can reuse checked declaration groups. Compiler identities isolate schemas.
   compileCrateResult = compileCrateResultUsing Nothing;
-  -- Only complete executable/test targets request emission. Library actions
-  -- and older seed compilers retain the checked-artifact-only interface.
+  -- Executables and tests retain their LLVM inside the checked artifact.
+  -- A native library transfers its LLVM to a separately admitted provider.
   compileTargetCrateResult b p kind codegenIdentity entry modules dependencies noPrelude =
     compileCrateResultUsing
       (if J.getBool "compiler-fused-codegen" False (tools b) && S.not (eqString entry "")
@@ -989,7 +990,8 @@ module Package.Build where {
       compileCrateResultUsing (Just ((,) codegenIdentity (S.filter eligibleNative rows)))
         b p kind entry modules dependencies noPrelude
     };
-  compileCrateResultUsing codegenIdentity b p kind entry modules dependencies noPrelude =
+  compileCrateResultUsing = compileCrateResultWithLibrary Nothing;
+  compileCrateResultWithLibrary retained codegenIdentity b p kind entry modules dependencies noPrelude =
     do {
       let {
         identity = M.crateIdentity p kind
@@ -1085,9 +1087,21 @@ module Package.Build where {
                writeFile (work ++ "/crate.spec") spec;
                case codegenIdentity of {
                  Nothing -> do {
-                   ignored <- capture b work
-                     [compiler b, "build", "--emit", "checked", work ++ "/crate.spec", "-o", work ++ "/unit"] "" "";
-                   ioReturn ()
+                   case retained of {
+                     Nothing -> do {
+                       ignored <- capture b work
+                         [compiler b, "build", "--emit", "checked", work ++ "/crate.spec", "-o", work ++ "/unit"] "" "";
+                       ioReturn ()
+                     };
+                     Just scratch -> do {
+                       symbol <- nativeSymbol b identity;
+                       options <- libraryRequestOptions scratch symbol J.empty;
+                       ignored <- capture b work (S.concat [
+                         [compiler b, "build", "--emit", "library-llvm", work ++ "/crate.spec", "-o", work ++ "/unit"],
+                         options, ["--closure-report", scratch ++ "/closure.json"]]) "" (scratch ++ "/library.ll");
+                       ioReturn ()
+                     }
+                   }
                  };
                  Just ((,) identity []) -> do {
                    codegen <- codegenDirectory b identity;
@@ -1179,9 +1193,19 @@ module Package.Build where {
   -- Materialization still runs on a cache hit to verify the pinned producer
   -- bundle and repair any damaged installed dependency before receipt reuse.
   libraryResult :: Builder -> M.Package -> [] String -> Bool -> IO J.Json;
-  libraryResult = libraryResultUsing True;
-  libraryResultUsing prime b p dependencies noPrelude = do {
-    result <- checkedLibraryResult b p dependencies noPrelude;
+  libraryResult = libraryResultIn Nothing True;
+  libraryResultUsing prime b p dependencies noPrelude =
+    if prime && supportsNativeCrates b && S.not (M.isRelease p) &&
+       J.getBool "compiler-retained-library" False (tools b)
+    then do {
+      scratch <- temporaryDirectory (directory b) (directory b ++ "/retained-library-");
+      result <- catchIOError (libraryResultIn (Just scratch) prime b p dependencies noPrelude)
+        (\error -> do { O.remove scratch; ioError error });
+      O.remove scratch;
+      ioReturn result
+    } else libraryResultIn Nothing prime b p dependencies noPrelude;
+  libraryResultIn retained prime b p dependencies noPrelude = do {
+    result <- checkedLibraryResultUsing retained b p dependencies noPrelude;
     let { released = M.isRelease p; cached = J.getBool "cached" False result;
           identity = M.crateIdentity p "library";
           metadata = importPath result ++ "/unit.mlfci" };
@@ -1190,12 +1214,13 @@ module Package.Build where {
       else if cached then Mode.Decision identity Mode.CheckedIR "reused checked crate"
       else Mode.Decision identity Mode.Source "compiled package sources");
     if prime && supportsNativeCrates b && S.not released
-      then ensureNativeLibrary b metadata cached else ioReturn ();
+      then ensureNativeLibraryUsing retained b metadata cached else ioReturn ();
     ioReturn result
   };
-  checkedLibraryResult b p dependencies noPrelude =
+  checkedLibraryResult = checkedLibraryResultUsing Nothing;
+  checkedLibraryResultUsing retained b p dependencies noPrelude =
     if S.not (M.isRelease p)
-    then compileCrateResult b p "library" "" (M.packageModules p) dependencies noPrelude
+    then compileCrateResultWithLibrary retained Nothing b p "library" "" (M.packageModules p) dependencies noPrelude
     else do {
            let {
              digest = J.getText "release-sha256" "" (M.packageData p)
@@ -1381,7 +1406,8 @@ module Package.Build where {
     case result of { Left message -> O.fatal message; Right inputs -> ioReturn inputs }
   };
   primeNativeLibrary b metadata = ensureNativeLibrary b metadata False;
-  ensureNativeLibrary b metadata cached = do {
+  ensureNativeLibrary = ensureNativeLibraryUsing Nothing;
+  ensureNativeLibraryUsing retained b metadata cached = do {
     inputs <- nativeLibraryInputs b metadata;
     -- An IR-only build can already have published the checked crate. Build a
     -- missing native provider on demand; an existing damaged provider still
@@ -1390,9 +1416,30 @@ module Package.Build where {
       key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs);
       directoryExists (cacheDirectory b ++ "/" ++ key)
     } else ioReturn False;
-    if existing then ioReturn () else buildNativeLibrary b metadata inputs
+    if existing then ioReturn () else buildNativeLibraryUsing retained b metadata inputs
   };
-  buildNativeLibrary b metadata inputs = do {
+  libraryRequestOptions work identity closure = nativeRequest work (J.object
+    [(,) "kind" (J.str "library"), (,) "identity" (J.str identity),
+     (,) "contract" (J.str (work ++ "/contract.json")), (,) "checked_closure" closure]);
+  -- This proof lives in a fresh worker-private directory. Rebind only the
+  -- root's two staging paths; every dependency path and digest stays exact.
+  retainedLibraryMatches scratch metadata inputs = do {
+    report <- readProofJson (scratch ++ "/closure.json");
+    ir <- fileExists (scratch ++ "/library.ll");
+    contract <- fileExists (scratch ++ "/contract.json");
+    case report of {
+      Just saved@(J.Object _) -> let {
+        root = case J.get "root" saved of { J.String path -> path; _ -> "" };
+        relocate path = if eqString path metadata then root
+          else if eqString path (Artifact.objectPath metadata) then Artifact.objectPath root else path;
+        expected = J.Object (S.map (\((,) path digest) -> (,) (relocate path) digest)
+          (J.items (J.get "checked_closure" inputs)))
+      } in ioReturn (ir && contract && Host.absolutePath root && J.equal expected (J.get "checked_closure" saved));
+      _ -> ioReturn False
+    }
+  };
+  buildNativeLibrary = buildNativeLibraryUsing Nothing;
+  buildNativeLibraryUsing retained b metadata inputs = do {
     identity <- nativeSymbol b (J.getText "crate_id" "" inputs);
     let { validate path = do {
       checked <- Native.admit path inputs identity;
@@ -1400,10 +1447,19 @@ module Package.Build where {
     } };
     ignored <- cachedCheckedResult b nativeLibraryKind inputs validate (\work -> do {
       let { ir = work ++ "/library.ll"; contract = work ++ "/contract.json" };
-      options <- nativeRequest work (J.object [(,) "kind" (J.str "library"),
-        (,) "identity" (J.str identity), (,) "contract" (J.str contract),
-        (,) "checked_closure" (J.get "checked_closure" inputs)]);
-      emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
+      options <- libraryRequestOptions work identity (J.get "checked_closure" inputs);
+      let { fromFile = do {
+        emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
+        ioReturn ()
+      } };
+      case retained of {
+        Nothing -> fromFile;
+        Just scratch -> do {
+          same <- retainedLibraryMatches scratch metadata inputs;
+          if same then do { O.move (scratch ++ "/library.ll") ir; O.move (scratch ++ "/contract.json") contract }
+          else fromFile
+        }
+      };
       status <- J.read contract;
       if eqString (J.getText "status" "" status) "eligible" then do {
         compiled <- capture b work (S.append ((:) (clang b) (llvmObjectFlags b J.empty))

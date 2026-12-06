@@ -7,6 +7,7 @@ module Bootstrap.NativeCrate
    contractTags, Unfolding, unfoldingRequests, tailUnfoldingRequests, collectUnfoldings, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
   import MLF.Primitive;
   import Bootstrap.Types;
+  import qualified Bootstrap.Primitive as P;
   import Bootstrap.Std;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IntMap as IM;
@@ -80,7 +81,26 @@ module Bootstrap.NativeCrate
   numberImports signatures = zipWith (\i ((,) key ty) -> (,) key ((,) (XName i (C.targetNameHint key)) ty))
     (range 0 (length signatures - 1)) signatures;
   closeBodies state entry = foldEither (\rest spine -> Separate.graft spine rest) entry (A.fragmentBodies state);
-  bindParameters rows body = foldr (\((,) _ ((,) name ty)) rest -> XAbs name ty rest) body rows;
+  -- Keep the native factory's parameter order and types. A positively
+  -- identified provider function can also replace a partial or first-class
+  -- import. Freshen its binders before adding it to this factory.
+  bindParameters :: Map String Unfolding -> Int -> [] ((,) String ((,) XName XType)) -> XTerm -> (,) Int XTerm;
+  bindParameters templates serial rows body = let {
+    bind ((,,) next parameters scoped) ((,) key ((,) name ty)) =
+      case M.lookup compareString key templates of {
+        Just (Unfolding _ (Just PrimitiveParameter) rhs) -> let { unused = XName next "nativePrimitiveArgument" }
+          in (,,) (advanceIdentity next 1) ((:) ((,) unused ty) parameters)
+            (XLet name rhs scoped);
+        Just (Unfolding _ (Just FunctionParameter) rhs) -> let {
+          unused = XName next "nativeFunctionArgument";
+          fresh = Separate.freshObject (advanceIdentity next 1) rhs
+        } in (,,) (fst fresh) ((:) ((,) unused ty) parameters) (XLet name (snd fresh) scoped);
+        _ -> (,,) next ((:) ((,) name ty) parameters) scoped
+      }
+  } in case foldlStrict bind ((,,) serial [] body) rows of {
+    (,,) end parameters scoped -> (,) end
+      (foldlStrict (\rest ((,) name ty) -> XAbs name ty rest) scoped parameters)
+  };
   -- Inspect the tail of each recursive declaration. Discovery on an open
   -- fragment and rewriting on the linked (freshened) term use the same walk.
   -- The two projections are lazy: discovery needs no rebuilt syntax, and
@@ -90,7 +110,10 @@ module Bootstrap.NativeCrate
     UnfoldingSelector |
     UnfoldingDictionary |
     UnfoldingSmallPure Int;
-  data Unfolding = Unfolding UnfoldingKind XTerm;
+  data ParameterKind = PrimitiveParameter | FunctionParameter;
+  -- A checked export can support both saturated calls in a mixed program
+  -- and replacement of its whole ABI parameter in a library factory.
+  data Unfolding = Unfolding (Maybe UnfoldingKind) (Maybe ParameterKind) XTerm;
   hasLetRec :: XErased -> Bool;
   hasLetRec expr = case expr of {
     XEAbs _ body -> hasLetRec body;
@@ -616,8 +639,8 @@ module Bootstrap.NativeCrate
     iface = A.objectInterface object;
     usesBuiltin = eqString (A.crateId iface) A.builtinCrateIdentity ||
       any (\dep -> eqString (A.dependencyId dep) A.builtinCrateIdentity) (A.crateDependencies iface);
-    initialPool = M.map (\(Unfolding _ rhs) -> rhs) known;
-    admit ops params n selfType rawRhs ((,) pool found) = let {
+    initialPool = M.map (\(Unfolding _ _ rhs) -> rhs) known;
+    admit exported ops params n selfType rawRhs ((,) pool found) = let {
       key = X.nameHint n
     } in if M.member compareString key found then (,) pool found else let {
       rhs = lowerBuiltinPrimitives ops IS.empty rawRhs;
@@ -626,7 +649,7 @@ module Bootstrap.NativeCrate
       selfRecursive = S.member X.compareName n freeVars;
       isClassSelector sel = case IM.lookup (X.nameId sel) params of {
         Just pName -> case M.lookup compareString (X.nameHint pName) found of {
-          Just (Unfolding UnfoldingSelector _) -> isClassSelectorKey (X.nameHint pName);
+          Just (Unfolding (Just UnfoldingSelector) _ _) -> isClassSelectorKey (X.nameHint pName);
           _ -> False
         };
         Nothing -> False
@@ -657,13 +680,10 @@ module Bootstrap.NativeCrate
         selector = not selfRecursive && S.null freeVars && Optimize.remainingSize 32 erased >= 0 &&
           isClassSelectorKey key && isDictionarySelector erased;
         baseDict = dictVal && S.null externalFree && Optimize.remainingSize 256 (X.erase closed) >= 0;
-        foundNext = if selector
-          then M.insert compareString key (Unfolding UnfoldingSelector closed) found
-          else if baseDict
-          then M.insert compareString key (Unfolding UnfoldingDictionary closed) found
-          else if not (S.member compareString key wanted) then found
-          else if dictVal
-          then M.insert compareString key (Unfolding UnfoldingDictionary closed) found
+        siteKind = if selector then Just UnfoldingSelector
+          else if baseDict then Just UnfoldingDictionary
+          else if not (S.member compareString key wanted) then Nothing
+          else if dictVal then Just UnfoldingDictionary
           else if not selfRecursive && Optimize.remainingSize 48 erased >= 0 then let {
             parts = X.lambdas (stripCoercion erased);
             arity = length (fst parts);
@@ -671,22 +691,39 @@ module Bootstrap.NativeCrate
             smallPure = arity >= 1 && not (hasLetRec (snd parts)) &&
               Optimize.remainingSize 24 erased >= 0 &&
               Optimize.remainingSize 96 (X.erase closed) >= 0
-          } in if smallPure
-               then M.insert compareString key (Unfolding (UnfoldingSmallPure arity) closed) found
-               else if not (IS.null forwarded)
-               then M.insert compareString key (Unfolding (UnfoldingForward arity forwarded) closed) found
-               else found
-          else found
+          } in if smallPure then Just (UnfoldingSmallPure arity)
+               else if IS.null forwarded then Nothing else Just (UnfoldingForward arity forwarded)
+          else Nothing;
+        -- Closing dependencies or lowering imported builtins can enable a
+        -- call-site template. A whole parameter requires the original export
+        -- to be a positive-arity primitive or an already closed tiny lambda.
+        exportedValue = case IM.lookup (X.nameId n) exported of {
+          Just public -> if not (eqString public key) then Nothing else case rawRhs of {
+            XPrimitive p [] -> if P.primitiveArity p > 0 then Just PrimitiveParameter else Nothing;
+            XAbs _ _ _ -> let { original = X.erase rawRhs } in
+              if Optimize.remainingSize 12 original >= 0 && S.null (Optimize.free original)
+              then Just FunctionParameter else Nothing;
+            _ -> Nothing
+          };
+          Nothing -> Nothing
+        };
+        parameterKind = case siteKind of {
+          Nothing -> exportedValue;
+          Just (UnfoldingSmallPure _) -> exportedValue;
+          _ -> Nothing
+        };
+        foundNext = if isJust siteKind || isJust parameterKind
+          then M.insert compareString key (Unfolding siteKind parameterKind closed) found else found
       } in (,) poolNext foundNext
     };
-    definitions ops params term state = case term of {
-      XWithData _ body -> definitions ops params body state;
-      XLet n rhs body -> definitions ops params body (admit ops params n Nothing rhs state);
-      XLetRec [(,,) n ty rhs] body -> definitions ops params body (admit ops params n (Just ty) rhs state);
+    definitions exported ops params term state = case term of {
+      XWithData _ body -> definitions exported ops params body state;
+      XLet n rhs body -> definitions exported ops params body (admit exported ops params n Nothing rhs state);
+      XLetRec [(,,) n ty rhs] body -> definitions exported ops params body (admit exported ops params n (Just ty) rhs state);
       XLetRec defs body -> let {
         groupParams = foldlStrict (\acc ((,,) n _ _) -> IM.insert (X.nameId n) n acc) params defs;
-        afterSingle = foldlStrict (\seen ((,,) n ty rhs) -> admit ops groupParams n (Just ty) rhs seen) state defs
-      } in definitions ops params body afterSingle;
+        afterSingle = foldlStrict (\seen ((,,) n ty rhs) -> admit exported ops groupParams n (Just ty) rhs seen) state defs
+      } in definitions exported ops params body afterSingle;
       _ -> state
     };
     stripData expr = case expr of {
@@ -694,29 +731,33 @@ module Bootstrap.NativeCrate
       _ -> expr
     };
     paramMap ps = IM.fromList (map (\((,) n _) -> (,) (X.nameId n) n) ps);
-    pass state = case object of {
-      A.OpenCrateObject _ package -> foldlStrict
-        (\acc row -> let { frag = snd row; ps = Open.parameters frag } in
-          definitions (builtinOpsFromParams usesBuiltin ps) (paramMap ps) (Open.body frag) acc)
-        state (Open.packageFragments package);
-      _ -> foldlStrict
-        (\acc unit -> case Separate.splitParameters (stripData (Separate.objectBody unit)) of {
-          (,) ps body -> definitions (builtinOpsFromParams usesBuiltin ps) (paramMap ps) body acc
-        })
-        state (A.objectFragments object)
+    bindingIds rows = IM.fromList (map (\((,) n _) -> (,) (X.nameId n) (X.nameHint n)) rows);
+    fragment exported ps body = (,,,) exported (builtinOpsFromParams usesBuiltin ps) (paramMap ps) body;
+    openFragment ((,) _ frag) = fragment (bindingIds (Open.bindings frag)) (Open.parameters frag) (Open.body frag);
+    unitFragment unit = let {
+      declared = M.fromList compareString (Separate.unitBindings (Separate.objectInterface unit));
+      exported = case bindEither (Separate.objectChecked unit) Checked.declarationBindings of {
+        Right rows -> bindingIds (filter (\row -> M.member compareString (X.nameHint (fst row)) declared) rows);
+        Left _ -> IM.empty
+      }
+    } in case Separate.splitParameters (stripData (Separate.objectBody unit)) of {
+      (,) ps body -> fragment exported ps body
     };
+    fragments = case object of {
+      A.OpenCrateObject _ package -> map openFragment (Open.packageFragments package);
+      _ -> map unitFragment (A.objectFragments object)
+    };
+    pass state = foldlStrict (\acc ((,,,) exported ops params body) -> definitions exported ops params body acc) state fragments;
     fixpoint remaining state = if remaining <= 0 then state else let {
       next = pass state
     } in if M.size (fst next) == M.size (fst state) && M.size (snd next) == M.size (snd state)
          then next else fixpoint (remaining - 1) next
   } in snd (fixpoint 4 ((,) initialPool known));
-  -- Retain each original ABI parameter for partial/higher-order uses.
-  -- Saturated selector and small-pure calls rewrite everywhere; larger
-  -- forwarders rewrite only at recursive tail sites.
-  withUnfoldings templates protected serial bindings body = let {
-    prepare ((,,,) next aliases dictAliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
-      Nothing -> (,,,) next aliases dictAliases defs;
-      Just (Unfolding kind rhs) -> let {
+  -- A factory that will install the whole parameter needs no second alias
+  -- for its call sites. A mixed program may use only the call-site proof.
+  withUnfoldings templates factory protected serial bindings body = let {
+    prepare acc@((,,,) next aliases dictAliases defs) ((,) key ((,) name ty)) = case M.lookup compareString key templates of {
+      Just (Unfolding (Just kind) parameter rhs) -> if factory && isJust parameter then acc else let {
         alias = XName next "nativeUnfolding";
         fresh = Separate.freshObject (advanceIdentity next 1) rhs;
         nextDicts = case kind of {
@@ -724,7 +765,8 @@ module Bootstrap.NativeCrate
           _ -> dictAliases
         }
       } in (,,,) (fst fresh) (IM.insert (X.nameId name) ((,) alias kind) aliases) nextDicts
-        ((:) ((,,) alias ty (snd fresh)) defs)
+        ((:) ((,,) alias ty (snd fresh)) defs);
+      _ -> acc
     }
   } in if M.null templates then (,) serial body else case foldlStrict prepare ((,,,) serial IM.empty IM.empty []) bindings of {
     (,,,) end aliases dictAliases defs -> if IM.null aliases then (,) serial body else let {
@@ -852,18 +894,19 @@ module Bootstrap.NativeCrate
           state <- A.linkIndexedCrate index Nothing layouts start target;
           spine <- closeBodies state (XConstructor "()" []);
           let { lowered = lowerBuiltinPrimitives (builtinOps byName imports) IS.empty spine;
-                inlined = withUnfoldings templates IS.empty (A.fragmentSerial state) imports lowered;
+                inlined = withUnfoldings templates True IS.empty (A.fragmentSerial state) imports lowered;
                 split = splitExportedWrappers (A.fragmentBindings state) (fst inlined) (snd inlined) };
           product <- ABI.exportProduct (products c) (snd (snd split));
           body <- Separate.graft (fst (snd split)) product;
-          let { worker = bindParameters imports body;
-                name = XName (fst split) (factoryKey c) };
+          let { factory = bindParameters templates (fst split) imports body;
+                worker = snd factory;
+                name = XName (fst factory) (factoryKey c) };
           outer <- ABI.exportProduct (physical c) (M.singleton (factoryKey c) ((,) name (factoryType c)));
           checked <- Checked.check (XWithData ds (XLet name worker outer));
-          case ABI.closedCrateTypes (physical c) checked of {
+          case ABI.closeCrateTypes (physical c) checked of {
             Left reason -> Right (Left reason);
-            Right () -> do {
-              chunks <- ABI.emitCrateLibrary (physical c) checked;
+            Right closed -> do {
+              chunks <- ABI.emitClosedCrateLibrary closed;
               Right (Right ((,) chunks c))
             }
           }
@@ -1000,7 +1043,7 @@ module Bootstrap.NativeCrate
     let { linkedBindings = M.toList (A.fragmentBindings linked);
           protected = IS.fromList (map (\((,) _ ((,) n _)) -> X.nameId n) linkedBindings);
           lowered = lowerBuiltinPrimitives (builtinOps byName linkedBindings) protected body;
-          inlined = if M.null templates then lowered else snd (withUnfoldings templates protected (A.fragmentSerial linked)
+          inlined = if M.null templates then lowered else snd (withUnfoldings templates False protected (A.fragmentSerial linked)
             linkedBindings lowered);
           wrapped = foldr (\((,) c name) rest -> XAbs name (factoryType c) rest) inlined numbered };
     checked <- Checked.check (XWithData (A.fragmentData linked) wrapped);

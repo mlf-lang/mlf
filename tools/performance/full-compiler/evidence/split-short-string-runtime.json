@@ -1,0 +1,82 @@
+{
+  "input_compiler_commit": "10bd867c62fbe535b229d3cdbafd9cf8c8e4bf00",
+  "reference_runtime_sha256": "49dece26f77348a772f26744fcde7c9e27b5a9939018df32bb5dcb8e34a20dac",
+  "candidate_runtime_sha256": "d02f189f61302d9083886c54d141cdecef3ab37163e0c423a5654a0cc1c09c0f",
+  "programs": {
+    "parent": "2089f3e7e62ea76056fe485d53f425160e63eb6e6790e269afdb853daf636ff8",
+    "candidate": "3a8d0cfee28d8ac6b470e79a02000277c360cc462dbe5a7634526a278ce02f0a"
+  },
+  "expected": {
+    "mlfci": "4c006db773e4d2abbde68cf9daa2eee6876ef44f8817712aba87676d3b177264",
+    "mlfco": "9ab1ba47ae197cc3067c4429733a621d886174dd23e463581231d1183d44690f"
+  },
+  "direct_checks": 100,
+  "results": [
+    {
+      "variant": "parent",
+      "wall_seconds": 21.94,
+      "cpu_seconds": 21.92,
+      "peak_rss_kib": 613564
+    },
+    {
+      "variant": "candidate",
+      "wall_seconds": 20.96,
+      "cpu_seconds": 20.95,
+      "peak_rss_kib": 601856
+    },
+    {
+      "variant": "candidate",
+      "wall_seconds": 19.87,
+      "cpu_seconds": 19.87,
+      "peak_rss_kib": 601600
+    },
+    {
+      "variant": "parent",
+      "wall_seconds": 20.4,
+      "cpu_seconds": 20.4,
+      "peak_rss_kib": 614068
+    },
+    {
+      "variant": "parent",
+      "wall_seconds": 20.79,
+      "cpu_seconds": 20.78,
+      "peak_rss_kib": 613472
+    },
+    {
+      "variant": "candidate",
+      "wall_seconds": 20.45,
+      "cpu_seconds": 20.44,
+      "peak_rss_kib": 601600
+    }
+  ],
+  "scope": "Only the runtime object of the ordinary native emlf producer was changed. Both producers checked the same full foundation crate with separate empty query directories, at the default Linux stack limit.",
+  "cpu": 5,
+  "stack_bytes": 8388608,
+  "semantic_controls": {
+    "runs_by_both_variants": 100,
+    "candidate_runs": 50,
+    "optimizations": [
+      "-O0",
+      "-O2"
+    ],
+    "test_programs": [
+      "runtime_string_concat.c",
+      "runtime_string_fields.c"
+    ],
+    "cases": "Success, disabled arbitrary interior pointers, dropped headers retaining bytes, GC stress, Unicode, embedded NUL, error order and overflow diagnostics.",
+    "raw_checks_sha256": "76c955900c02f3a81140ef119023e3057289b82218b6d38526a583db5336b26b"
+  },
+  "runtime_source_sha256": "2a89a13a16725c99ccbf6b5b9a7260f49671b157d9f24be4849c98d7d728d23c",
+  "medians": {
+    "parent": {
+      "wall_seconds": 20.79,
+      "cpu_seconds": 20.78,
+      "peak_rss_kib": 613564
+    },
+    "candidate": {
+      "wall_seconds": 20.45,
+      "cpu_seconds": 20.44,
+      "peak_rss_kib": 601600
+    }
+  }
+}

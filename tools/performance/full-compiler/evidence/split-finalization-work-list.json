@@ -1,0 +1,267 @@
+{
+  "parent": "96249bf4cce7b22150df81ba90a72d898eb64546",
+  "stack_limit_bytes": 8388608,
+  "workload": "Frozen 103 checked mlf-xmlf library action using the original production crate spec, fresh query directories",
+  "linked_stage1_native": {
+    "mlfci": "e75206f2eca94472ee31b04b1e9c108c269b223f76862d215db82d3e0987f2b0",
+    "mlfco": "fc7d59f3bd170ea5617ef46243099be85b12e9ae8dafd806eb301bbec6133310"
+  },
+  "hosted_control": {
+    "mlfci": "e75206f2eca94472ee31b04b1e9c108c269b223f76862d215db82d3e0987f2b0",
+    "mlfco": "fc7d59f3bd170ea5617ef46243099be85b12e9ae8dafd806eb301bbec6133310"
+  },
+  "bootstrap": {
+    "exact": true,
+    "source_identity": "builtin-source-v1:927266a56d1b6476cd633d4c9aa9fea9ee940474bb5eb0e47e8d20e4d64483c8",
+    "producer": "e89b7b19dbe64790a6770701327642e2b6a60396f2e186f8662aad6d4ac2e752",
+    "builtin_sha256": "8478bd016112cdeb720e1d7e435eca28ff7134b6af415a0a7ea3ed806614345a",
+    "commands": 18
+  },
+  "production_two_tool_link": {
+    "report": "0f95e99529880e973226b997726c8c2665bbee8801ebee0545881a256befbef3",
+    "strategies": [
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "emlf"
+      },
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "mlfpkg"
+      }
+    ],
+    "commands": 34,
+    "products": {
+      "emlf": "931a67f8a3a7067519d475b2944b55b63eb0724c6ca34237fc337a483d7cd9c4",
+      "mlfpkg": "04b63a8c35568826cc0f42c32341c7b55b051a0954458c12c2adad6e37dfc84d"
+    }
+  },
+  "former_stack_frames": 52886,
+  "regression": "tests/indexvec/FinalSyntaxChecks.hs. Build a balanced integer addition tree with distinct leaves. Check the root identity, sum and first diagnostic for mismatched graph input.",
+  "observations": {
+    "ghc-candidate": {
+      "executable_sha256": "22dfe0f098c8b83faccbe8265e54da4f261577b7c972aee4f3fbc5e2961da4f7",
+      "runs": [
+        {
+          "leaves": 4,
+          "returncode": 0,
+          "expected": [
+            "6",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "6",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.00 0.00 0.00 6656",
+          "stderr": ""
+        },
+        {
+          "leaves": 128,
+          "returncode": 0,
+          "expected": [
+            "8128",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "8128",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.00 0.00 0.00 9728",
+          "stderr": ""
+        },
+        {
+          "leaves": 511,
+          "returncode": 0,
+          "expected": [
+            "130305",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "130305",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.01 0.00 0.00 20736",
+          "stderr": ""
+        },
+        {
+          "leaves": 2048,
+          "returncode": 0,
+          "expected": [
+            "2096128",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "2096128",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.03 0.01 0.00 41472",
+          "stderr": ""
+        },
+        {
+          "leaves": 4096,
+          "returncode": 0,
+          "expected": [
+            "8386560",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "8386560",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.07 0.03 0.01 49920",
+          "stderr": ""
+        }
+      ]
+    },
+    "native-candidate": {
+      "executable_sha256": "4d363734b0cd69ed1e761e99afb9a7a34098d6f7c0c83ed1dc6d7317d9169a5c",
+      "runs": [
+        {
+          "leaves": 4,
+          "returncode": 0,
+          "expected": [
+            "6",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "6",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.00 0.00 0.00 17152",
+          "stderr": ""
+        },
+        {
+          "leaves": 128,
+          "returncode": 0,
+          "expected": [
+            "8128",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "8128",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.07 0.02 0.02 100864",
+          "stderr": ""
+        },
+        {
+          "leaves": 511,
+          "returncode": 0,
+          "expected": [
+            "130305",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "130305",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.41 0.10 0.14 429824",
+          "stderr": ""
+        },
+        {
+          "leaves": 2048,
+          "returncode": 0,
+          "expected": [
+            "2096128",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "2096128",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "1.20 0.59 0.14 576768",
+          "stderr": ""
+        },
+        {
+          "leaves": 4096,
+          "returncode": 0,
+          "expected": [
+            "8386560",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "8386560",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "2.37 1.31 0.13 576768",
+          "stderr": ""
+        }
+      ]
+    },
+    "native-parent": {
+      "executable_sha256": "ea09b302028c841e9d1b5dc4d3fe41a86a0b7d171cc666dc8ec3db6666b1bf74",
+      "runs": [
+        {
+          "leaves": 4,
+          "returncode": 0,
+          "expected": [
+            "6",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "6",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.01 0.00 0.00 17152",
+          "stderr": ""
+        },
+        {
+          "leaves": 128,
+          "returncode": 0,
+          "expected": [
+            "8128",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "8128",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.13 0.03 0.05 103936",
+          "stderr": ""
+        },
+        {
+          "leaves": 511,
+          "returncode": 0,
+          "expected": [
+            "130305",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [
+            "130305",
+            "source finalization paired constructor mismatch"
+          ],
+          "time": "0.60 0.15 0.21 443136",
+          "stderr": ""
+        },
+        {
+          "leaves": 2048,
+          "returncode": 139,
+          "expected": [
+            "2096128",
+            "source finalization paired constructor mismatch"
+          ],
+          "observed": [],
+          "time": "6.93 0.29 0.44 584704",
+          "stderr": ""
+        }
+      ]
+    }
+  },
+  "observation_time_fields": [
+    "wall seconds",
+    "user seconds",
+    "system seconds",
+    "max individual RSS KiB"
+  ],
+  "time_scope": "single functional trials, not a matched end-to-end performance comparison",
+  "host_graph_tests": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "preceding_graph_change_indexvec": {
+    "cases": 170,
+    "exit_code": 0
+  },
+  "complete_native_target_timed": false
+}

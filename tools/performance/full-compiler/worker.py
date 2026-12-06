@@ -50,7 +50,11 @@ def main():
                                    '-o', out/'unit'], out/'unit.ll')
             run('llvm-to-object', [setup['clang'], '-O2', '-Wno-override-module', '-c',
                                    out/'unit.ll', '-o', out/'unit.o'])
-            run('native-link', [setup['clang'], '-O2', out/'unit.o', setup['runtime'], *setup['libs'],
+            runtime = setup['runtime']
+            if 'runtime_compile_argv' in job:
+                run('runtime-object', job['runtime_compile_argv'])
+                runtime = out / 'runtime.o'
+            run('native-link', [setup['clang'], '-O2', out/'unit.o', runtime, *setup['libs'],
                                 '-lm', '-lpthread', '-ldl', '-o', out/'program'])
             save(True)
             return

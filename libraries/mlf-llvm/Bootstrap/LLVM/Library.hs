@@ -5,7 +5,7 @@
 module Bootstrap.LLVM.Library
   (ExportLayout, prepareLayout, prepareLayoutWithTypeNames, prepareLayoutIds, withTypeNames, identity, exports, declarations,
    reservedTypeNames, libraryTypeNames, libraryTerm,
-   exportProduct, exportProductType, projectExport, closedCrateTypes, emitCrateLibrary, emitCrateProgram, emitCrateExecutable, crateConstructorTags) where {
+   exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes, emitClosedCrateLibrary, emitCrateLibrary, emitCrateProgram, emitCrateExecutable, crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -270,21 +270,30 @@ module Bootstrap.LLVM.Library
     "source_filename = \"emlf-native-crate\"", ""];
   -- Independently compiled bodies must not reinterpret an open nominal type
   -- when another crate adds a datatype with that name.
-  closedCrateTypes :: ExportLayout -> Checked.CheckedTerm -> Either String ();
-  closedCrateTypes layout checked = let {
+  data ClosedCrate = ClosedCrate ExportLayout Checked.CheckedTerm ([] String);
+  closeCrateTypes :: ExportLayout -> Checked.CheckedTerm -> Either String ClosedCrate;
+  closeCrateTypes layout checked = let {
+    names = checkedTypeNames layout checked;
     declared = S.fromList compareString (append (M.keys D.primitiveKinds)
       (map D.datatypeName (append D.builtinDeclarations (declarations layout))))
-  } in case find (\name -> not (S.member compareString name declared)) (checkedTypeNames layout checked) of {
-    Nothing -> Right ();
+  } in case find (\name -> not (S.member compareString name declared)) names of {
+    Nothing -> Right (ClosedCrate layout checked names);
     Just name -> Left ("native crate uses an undeclared nominal type: " ++ name)
   };
+  closedCrateTypes :: ExportLayout -> Checked.CheckedTerm -> Either String ();
+  closedCrateTypes layout checked = mapEither (\_ -> ()) (closeCrateTypes layout checked);
   emitCrateLibrary :: ExportLayout -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateLibrary layout checked = do {
-    closedCrateTypes layout checked;
+    closed <- closeCrateTypes layout checked;
+    emitClosedCrateLibrary closed
+  };
+  -- The certificate keeps the checked body, its layout and its actual census together.
+  emitClosedCrateLibrary :: ClosedCrate -> Either String ([] String);
+  emitClosedCrateLibrary (ClosedCrate layout checked names) = do {
     case layout of {
       ExportLayout _ _ _ Nothing -> Right ();
       ExportLayout _ _ _ (Just known) -> ensure
-        (eqList eqString (S.toList known) (checkedTypeNames layout checked))
+        (eqList eqString (S.toList known) names)
         "native crate type-name census differs from actual checked code"
     };
     let { ds = fst (checkedParts checked) };

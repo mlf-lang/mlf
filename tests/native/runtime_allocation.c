@@ -308,11 +308,45 @@ static MlfValue *spine_step(MlfEnv *env, MlfValue *ignored) {
     require(GC_get_heap_size() - GC_get_free_bytes() <= 4 * 1024 * 1024, "spine retained obsolete captures");
     return mlf_integer("42");
 }
+static unsigned application_calls;
+
+static MlfValue *counted_identity(MlfEnv *env, MlfValue *argument) {
+    (void)env;
+    ++application_calls;
+    return argument;
+}
+
+/* The bottom thunk collects while the mixed application and hole spine is
+ * being updated. Forcing aliases later must find the same memoized result. */
+static void collected_aliases(void) {
+    MlfValue *leaf = mlf_constructor1(19, mlf_integer("37"));
+    MlfEnv *env = mlf_env_new(1);
+    mlf_env_set(env, 0, leaf);
+    MlfValue *bottom = mlf_thunk(counted, env);
+    MlfValue *chain = bottom;
+    MlfValue *middle = NULL;
+    MlfValue *id = mlf_closure(counted_identity, NULL);
+    unsigned previous = calls;
+    for (unsigned i = 0; i < 2048; ++i) {
+        MlfValue *hole = mlf_hole();
+        mlf_fill(hole, chain);
+        chain = mlf_application(id, hole);
+        if (i == 1024) middle = chain;
+    }
+    require(mlf_force(chain) == leaf, "collected update spine changed");
+    GC_gcollect();
+    require(mlf_force(middle) == leaf, "middle alias lost its update");
+    require(mlf_force(bottom) == leaf, "bottom alias lost its update");
+    require(calls == previous + 1 && application_calls == 2048,
+            "forcing an alias repeated an evaluated call");
+}
+
 static int gc_spine(void) {
     require(mlf_truth(mlf_eq_int(mlf_force(new_step()), mlf_integer("42"))), "spine changed its result");
     MlfValue *cycle = mlf_hole();
     mlf_fill(cycle, mlf_constructor1(17, cycle));
     require(mlf_tag(mlf_field(mlf_force(cycle), 0)) == 17, "spine changed a recursive data cycle");
+    collected_aliases();
     puts("GC spine: captures, result and recursive cycle passed");
     return 0;
 }

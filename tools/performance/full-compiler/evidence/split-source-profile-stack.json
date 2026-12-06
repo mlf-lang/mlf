@@ -1,0 +1,267 @@
+{
+  "format": 1,
+  "source_commit": "1da49d32ab89390c18393c1cad3699fe4362c892",
+  "focused_case": "Bootstrap.Lexer.sourceSyntax via the production frontend crate",
+  "initial_trace": "The default-stack native manager repeatedly entered frontend worker 1123 while planning frozen103. Retained local symbols mapped the identical linked text to validateSharedSource. Generated symbols with binder hints reproduced the original frontend LLVM.",
+  "stack_bytes": 8388608,
+  "fixture": "Approved shared prologue, then n declarations of a string literal followed by a block comment. The negative case adds an invalid line comment after the last declaration.",
+  "runs": [
+    {
+      "variant": "base",
+      "lines": 8,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "9375edab9d9fad0a04e56cbe0991eb3cdf3f01953c84048cd33451ecf05ef364"
+    },
+    {
+      "variant": "base",
+      "lines": 8,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "2a939d264e1cf70e109a49a1d0e70b5c8a1d53e2524b93c4efe189b0520f0b36"
+    },
+    {
+      "variant": "base",
+      "lines": 2048,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "a51108587c921ea8c982feca4513fe23f60d952170d1f948d8a41157181e5b18"
+    },
+    {
+      "variant": "base",
+      "lines": 2048,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "e9f576505b2bd4bdfffdb62d8fc5f526b420c75fa054adb585da32809e83526f"
+    },
+    {
+      "variant": "base",
+      "lines": 8192,
+      "malformed": false,
+      "exit_code": -11,
+      "oracle_pass": false,
+      "source_sha256": "f6f9d3a45152fbd866b9809cb9ad02ca2aa6ae778a316f7b7b9818ece56608fc"
+    },
+    {
+      "variant": "base",
+      "lines": 8192,
+      "malformed": true,
+      "exit_code": -11,
+      "oracle_pass": false,
+      "source_sha256": "ba172a11c129d82352c65bc1c1e7972e2cee871fd8c96101502cf8685bf6432d"
+    },
+    {
+      "variant": "base",
+      "lines": 32768,
+      "malformed": false,
+      "exit_code": -11,
+      "oracle_pass": false,
+      "source_sha256": "c22274714164b02bc013847e8dbb7889cafaa3c0a953cb3fdccd8938d0bbea40"
+    },
+    {
+      "variant": "base",
+      "lines": 32768,
+      "malformed": true,
+      "exit_code": -11,
+      "oracle_pass": false,
+      "source_sha256": "e3c7a3790a5379951caa731a542d3908b29b55cea27fc73dd539b200b55fe53d"
+    },
+    {
+      "variant": "candidate",
+      "lines": 8,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "9375edab9d9fad0a04e56cbe0991eb3cdf3f01953c84048cd33451ecf05ef364"
+    },
+    {
+      "variant": "candidate",
+      "lines": 8,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "2a939d264e1cf70e109a49a1d0e70b5c8a1d53e2524b93c4efe189b0520f0b36"
+    },
+    {
+      "variant": "candidate",
+      "lines": 2048,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "a51108587c921ea8c982feca4513fe23f60d952170d1f948d8a41157181e5b18"
+    },
+    {
+      "variant": "candidate",
+      "lines": 2048,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "e9f576505b2bd4bdfffdb62d8fc5f526b420c75fa054adb585da32809e83526f"
+    },
+    {
+      "variant": "candidate",
+      "lines": 8192,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "f6f9d3a45152fbd866b9809cb9ad02ca2aa6ae778a316f7b7b9818ece56608fc"
+    },
+    {
+      "variant": "candidate",
+      "lines": 8192,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "ba172a11c129d82352c65bc1c1e7972e2cee871fd8c96101502cf8685bf6432d"
+    },
+    {
+      "variant": "candidate",
+      "lines": 32768,
+      "malformed": false,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "c22274714164b02bc013847e8dbb7889cafaa3c0a953cb3fdccd8938d0bbea40"
+    },
+    {
+      "variant": "candidate",
+      "lines": 32768,
+      "malformed": true,
+      "exit_code": 0,
+      "oracle_pass": true,
+      "source_sha256": "e3c7a3790a5379951caa731a542d3908b29b55cea27fc73dd539b200b55fe53d"
+    }
+  ],
+  "small_error_cases": [
+    {
+      "name": "nested-comment",
+      "accepted": true,
+      "stdout": "shared-haskell-v1"
+    },
+    {
+      "name": "unterminated-comment",
+      "accepted": false,
+      "stdout": "sample.hs:5:25: unterminated comment"
+    },
+    {
+      "name": "unterminated-string",
+      "accepted": false,
+      "stdout": "sample.hs:5:27: unterminated string"
+    },
+    {
+      "name": "bad-escape",
+      "accepted": false,
+      "stdout": "sample.hs:5:23: unknown string escape"
+    },
+    {
+      "name": "late-pragma",
+      "accepted": false,
+      "stdout": "sample.hs:5:18: shared pragmas must occur in the prologue"
+    },
+    {
+      "name": "marker-twice",
+      "accepted": false,
+      "stdout": "sample.hs:2:1: duplicate source syntax marker"
+    },
+    {
+      "name": "whitespace",
+      "accepted": false,
+      "stdout": "sample.hs:5:19: shared source requires LF and spaces-only whitespace"
+    },
+    {
+      "name": "spaces-in-literal",
+      "accepted": true,
+      "stdout": "shared-haskell-v1"
+    }
+  ],
+  "registered_family": "shared_profile_comments",
+  "registered_shape": [
+    {
+      "size": 8,
+      "producer": "hosted",
+      "status": 0,
+      "wall_seconds": 0.11526370600040536,
+      "ir_sha256": "14996289d5ffcbbe3358aab05b6b79797c89b2334ce685d55e2bdf68848f5f11",
+      "answers": [
+        "-1",
+        "0",
+        "7"
+      ]
+    },
+    {
+      "size": 8,
+      "producer": "base",
+      "status": 0,
+      "wall_seconds": 1.1191388500001267,
+      "ir_sha256": "14996289d5ffcbbe3358aab05b6b79797c89b2334ce685d55e2bdf68848f5f11",
+      "answers": [
+        "-1",
+        "0",
+        "7"
+      ]
+    },
+    {
+      "size": 8,
+      "producer": "candidate",
+      "status": 0,
+      "wall_seconds": 0.9958331479997469,
+      "ir_sha256": "14996289d5ffcbbe3358aab05b6b79797c89b2334ce685d55e2bdf68848f5f11",
+      "answers": [
+        "-1",
+        "0",
+        "7"
+      ]
+    },
+    {
+      "size": 8192,
+      "producer": "hosted",
+      "status": 0,
+      "wall_seconds": 0.11729625999987547,
+      "ir_sha256": "14996289d5ffcbbe3358aab05b6b79797c89b2334ce685d55e2bdf68848f5f11",
+      "answers": [
+        "-1",
+        "0",
+        "7"
+      ]
+    },
+    {
+      "size": 8192,
+      "producer": "base",
+      "status": -11,
+      "wall_seconds": 7.496699750000062,
+      "error": ""
+    },
+    {
+      "size": 8192,
+      "producer": "candidate",
+      "status": 0,
+      "wall_seconds": 1.3199948750002477,
+      "ir_sha256": "14996289d5ffcbbe3358aab05b6b79797c89b2334ce685d55e2bdf68848f5f11",
+      "answers": [
+        "-1",
+        "0",
+        "7"
+      ]
+    }
+  ],
+  "standalone_compiler_setup": "Diagnostic native executables relink the original tool objects with the freshly rebuilt frontend crate. The separate scanner fixture builds via the public package manager on each source tree.",
+  "registered_ghc_control_and_split_diagnostic": {
+    "ghc_seconds": 0.5207634520002102,
+    "ghc_outputs": [
+      -1,
+      0,
+      7
+    ],
+    "split_build_complete": false,
+    "failed_actions": [
+      {
+        "job": "target-e-comments",
+        "command_exit": 139
+      }
+    ]
+  },
+  "full_native_package_plan_default_stack": -11
+}

@@ -1,0 +1,127 @@
+{
+  "format": 1,
+  "source_commit": "1da49d32ab89390c18393c1cad3699fe4362c892",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "workload": "frozen103",
+  "phase": "package plan only",
+  "argv": [
+    "mlfpkg",
+    "--manifest",
+    "<same frozen projection>/mlf-package.json",
+    "--locked",
+    "plan"
+  ],
+  "affinity_cpu": 7,
+  "environment": "Linux WSL2, i9-14900K; a native profiling run on CPU 5 overlapped every sample",
+  "producer": "GHC 9.14.1 -O2",
+  "median_seconds": {
+    "base": 1.756663137500027,
+    "candidate": 1.6288636820002012
+  },
+  "candidate_over_base": 0.9272487406539981,
+  "trials": [
+    {
+      "variant": "base",
+      "wall_seconds": 1.8435295649999262,
+      "status": 0
+    },
+    {
+      "variant": "candidate",
+      "wall_seconds": 1.6238246290001825,
+      "status": 0
+    },
+    {
+      "variant": "candidate",
+      "wall_seconds": 1.6217463289999614,
+      "status": 0
+    },
+    {
+      "variant": "base",
+      "wall_seconds": 1.7851922300001206,
+      "status": 0
+    },
+    {
+      "variant": "candidate",
+      "wall_seconds": 1.6339027350002198,
+      "status": 0
+    },
+    {
+      "variant": "base",
+      "wall_seconds": 1.7281340449999334,
+      "status": 0
+    },
+    {
+      "variant": "base",
+      "wall_seconds": 1.7212517120001394,
+      "status": 0
+    },
+    {
+      "variant": "candidate",
+      "wall_seconds": 1.6449432659999275,
+      "status": 0
+    }
+  ],
+  "identical_plan_stdout": true,
+  "identical_plan_stderr": true,
+  "manager_sha256": {
+    "base": "926224e58d8e1f4328073bf8d5e109712542798233cb63c28792dbfa4ac0c4b4",
+    "candidate": "344c9d700764621524e7a826e18b3da1c64953134fb3a15a6b67eed256c49e64"
+  },
+  "parser_cases": [
+    {
+      "case": "selected-shared",
+      "exit_status": 0
+    },
+    {
+      "case": "inferred-shared",
+      "exit_status": 0
+    },
+    {
+      "case": "selected-legacy",
+      "exit_status": 0
+    },
+    {
+      "case": "inferred-legacy",
+      "exit_status": 0
+    },
+    {
+      "case": "marker-mismatch",
+      "exit_status": 1
+    },
+    {
+      "case": "invalid-profile",
+      "exit_status": 1
+    },
+    {
+      "case": "tab-in-body",
+      "exit_status": 1
+    },
+    {
+      "case": "invalid-declaration",
+      "exit_status": 1
+    },
+    {
+      "case": "wrong-module",
+      "exit_status": 1
+    },
+    {
+      "case": "missing-import",
+      "exit_status": 1
+    }
+  ],
+  "matched_exit_stdout_and_stderr": true,
+  "small_native_split_fixture": {
+    "base": {
+      "stdout": "42\n",
+      "sha256": "834cfe506e4ff4b451ea4022f795fcf1fc60c697688e0ef804d90a1c762562e7",
+      "cache_hits": 0,
+      "tasks": 7
+    },
+    "candidate": {
+      "stdout": "42\n",
+      "sha256": "834cfe506e4ff4b451ea4022f795fcf1fc60c697688e0ef804d90a1c762562e7",
+      "cache_hits": 0,
+      "tasks": 7
+    }
+  }
+}

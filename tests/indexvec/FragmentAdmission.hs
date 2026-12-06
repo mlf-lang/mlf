@@ -55,7 +55,7 @@ main = do
   reject "missing contract" (readFinal body hash "compiler" "metadata" (M.delete P.compareString "a" types))
   reject "wrong version" (readFinal body hash "other" "metadata" types)
   reject "wrong object owner" (readFinal body hash "compiler" "other" types)
-  [header@(W.VNode 432 [_,compiler,meta,bindings,ds,W.VInt 1]),
+  [header@(W.VNode 432 [format,compiler,meta,bindings,ds,W.VInt 1]),
     W.VNode 401 [n,h,layouts,W.VNode 1 params,t,bs,used]]
     <- W.decode W.defaultLimits 8 body >>= ok
   let final changed = W.VNode 401 [n,h,layouts,W.VNode 1 changed,t,bs,used]
@@ -76,6 +76,47 @@ main = do
         tryParams "final wrong order" (reverse params)
   checkSchema 8 roots8
   checkSchema 7 roots7
+  let orderedLabels = ["z","a","m"] ++ ["row-" ++ show i | i <- [1..125 :: Int]]
+      oneRow (i,label) = do
+        let name = H.literal ("owned-" ++ label)
+        value <- ok (O.check env [] (T.XLet (T.XName i name) (T.XIntTerm i) (T.XConstructor "()" [])))
+        pure ((H.literal label,value),(name,int))
+      checkOrder input = do
+        rows <- mapM oneRow (zip [1..] input)
+        written <- O.makePackage "compiler" "metadata" (map fst rows) >>= ok
+        restored <- readFinal (O.packageBytes written) (O.packageHash written) "compiler" "metadata"
+          (M.fromList P.compareString (map snd rows)) >>= ok
+        let views = map (\(label,value) -> (H.unpack label,H.unpack (O.fingerprint value)))
+        unless (views (O.packageFragments restored) == views (map fst rows))
+          (error "restored fragment order or fingerprints changed")
+  checkOrder []
+  checkOrder orderedLabels
+  let row name stamp layout parameters term bindingsField usedField =
+        W.VNode 401 [name,stamp,layout,W.VNode 1 parameters,term,bindingsField,usedField]
+      checkRows entries = do
+        let hdr = W.VNode 432 [format,compiler,meta,bindings,ds,W.VInt (fromIntegral (length entries))]
+        blob <- Store.encode 8 (hdr:entries) >>= ok
+        sha <- P.byteArrayDigest blob
+        readFinal blob sha "compiler" "metadata" types
+      first label wanted rows = checkRows rows >>= \result -> case result of
+        T.Left actual | H.unpack actual == wanted -> pure ()
+        T.Left actual -> error (label ++ ": " ++ H.unpack actual)
+        T.Right _ -> error (label ++ " accepted")
+      badBody = W.VNode 999 []
+      missingLayout = W.VNode 1 [W.VText "absent"]
+      earlyBadBody = row n h layouts params badBody bs used
+      second = W.VText "second"
+      badStamp = W.VText "wrong stamp"
+  first "stamp shape before duplicate" "expected open fragment text"
+    [earlyBadBody,row n (W.VInt 0) missingLayout [] t bs used]
+  first "duplicate before data and bodies" "duplicate open crate fragment"
+    [earlyBadBody,row n h missingLayout [] t bs used]
+  first "missing data before rejected parameters and bodies" "open crate datatype reference out of scope"
+    [earlyBadBody,row second h missingLayout (params ++ params) t bs used]
+  first "bad binders before earlier stamp" "duplicate open crate binding reference"
+    [row n badStamp layouts params t bs used,row second h layouts (params ++ params) t bs used]
+  first "first restored stamp" "open crate fragment fingerprint mismatch"
+    [row n badStamp layouts params t bs used,row second h layouts params t bs used]
   putStrLn "raw and final fragment admission controls passed"
   where sameNames xs ys = map view xs == map view ys
         view (T.XName i n) = (i,H.unpack n)
