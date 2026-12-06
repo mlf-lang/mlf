@@ -53,10 +53,13 @@ input, 512 MiB initial heap and exact output/trace checks:
 | 2 | 455.84 s | 4.44 GB |
 | 4 | 621.53 s | 3.42 GB |
 
-The direct native test command keeps divisor 1 by default. The release
-`native-ci.sh port` wrapper selects divisor 4 only on hosts with at most 8 GiB
-of physical memory, to leave room for the parent test process and operating
-system. This is a memory tradeoff, not an isolated CPU speedup. Larger hosts keep
+The direct native test command keeps divisor 1 by default. On hosts with at most
+8 GiB of physical memory, the release `native-ci.sh` wrapper selects divisor 2
+for `port-prepare-*` shards (measured peak RSS ~4.16-4.19 GiB on `StateTypes`
+and `InferenceConformance`, avoiding both 7+ GiB swap thrashing at divisor 1
+and >6h GC thrashing at divisor 4) and divisor 4 for `port` and `backends*`
+matrix jobs, to leave room for the parent test process and operating system.
+This is a memory tradeoff, not an isolated CPU speedup. Larger hosts keep
 divisor 1. An explicit `MLF_TEST_MATRIX_GC_DIVISOR=1`, `2` or `4` overrides the
 selection. Both runtime layouts retain their prescribed initial heaps; the
 native verification report records the actual initial heap and divisor for

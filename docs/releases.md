@@ -182,8 +182,8 @@ performance gates are not claimed as Windows qualification. Each archive
 retains the exact source/tool hashes and platform evidence.
 
 The PR semantic smoke reuses the direct GHC producer. Release qualification
-builds a native seed from it. Historical benchmark comparisons still authenticate
-their own [.env pin](../.github/benchmark-baseline-macos.env).
+builds a native seed from it. The Complete Benchmark Game compares C directly
+against the authenticated current candidate compiler.
 
 The **Native release** manual entry delegates to the same three-platform
 workflow, so it cannot publish a macOS-only release. Historical macOS previews
@@ -289,7 +289,7 @@ shows how the self-host group imports the candidate and starts its fresh rebuild
 | Where | Suite | Arguments after `--` | Evidence to inspect |
 | --- | --- | --- | --- |
 | macOS | `bootstrap-macos-native` | `.mlf-build/bootstrap-stage1` | Seed identity, native manager rebuild, fresh candidate, runner and timing/RSS report. For timing an older checkout, the helper uses that checkout's async bootstrap script. |
-| Linux | `bootstrap-linux-llvm` | `.mlf-build/portable-llvm .mlf-build/linux-bootstrap .mlf-build` | Portable LLVM checksums, linked seed, native manager and candidate build. |
+| Linux | `bootstrap-linux-llvm` | `.mlf-build/portable-llvm .mlf-build/linux-bootstrap .mlf-build` | Portable per-crate LLVM manifest and checksums, linked seed, native manager and candidate build. |
 | POSIX self-host | `self-host-native` | None. Use the qualified candidate environment. | Check the producer chain, fresh build, LLVM and compiler binary fixed points. To test rejection, set `MLF_BUILD_REPORT` to an unrelated candidate's report in an isolated run. |
 | Windows bootstrap | `bootstrap-windows-llvm` | `-Seed .mlf-build/portable-llvm -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-native` | Native seed and both stage reports. |
 | Windows qualification | `windows-release-qualification` | `-Stage1 .mlf-build/windows-native/stage1 -Stage2 .mlf-build/windows-native/stage2 -NativePrefix $env:MLF_NATIVE_PREFIX -Clang $env:MLF_CLANG -Output .mlf-build/windows-evidence` | LLVM fixed points for both tools, each published executable against its own build artifact, stage 2 producer hashes, runtime, packages and parity. For a negative control, substitute an unrelated stage and retain its failure and unreached cases. |

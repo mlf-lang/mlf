@@ -11,14 +11,14 @@ import qualified Package.Build as Build
 import qualified Package.Verification as V
 
 data BenchCompiler = BenchCompiler String String String String
-data Context = Context String BenchCompiler BenchCompiler String ([] String) ([] String) J.Json Int
-out (Context d _ _ _ _ _ _ _) = d
-compilerFor (Context _ current previous _ _ _ _ _) language = if eqString language "mlf" then current else previous
-clang (Context _ _ _ c _ _ _ _) = c
-flags (Context _ _ _ _ fs _ _ _) = fs
-collector (Context _ _ _ _ _ gc _ _) = gc
-packages (Context _ _ _ _ _ _ ps _) = ps
-runs (Context _ _ _ _ _ _ _ n) = n
+data Context = Context String BenchCompiler String ([] String) ([] String) J.Json Int
+out (Context d _ _ _ _ _ _) = d
+compilerFor (Context _ current _ _ _ _ _) _ = current
+clang (Context _ _ c _ _ _ _) = c
+flags (Context _ _ _ fs _ _ _) = fs
+collector (Context _ _ _ _ gc _ _) = gc
+packages (Context _ _ _ _ _ ps _) = ps
+runs (Context _ _ _ _ _ _ n) = n
 packageFlags c work language = S.concatMap (\name -> J.getStrings "flags" (J.get name (packages c))) (J.getStrings language (J.getObject "pkg_config" work))
 right :: forall a. Either String a -> IO a
 right result = case result of { Left message -> O.fatal message; Right a -> return a }
@@ -130,11 +130,11 @@ compareOutput work expected actual check
     b <- fileDigest actual
     check (eqString a b) "runtime bytes differ from validated C"
 
--- Both modes share exactly the existing fresh three-language correctness path.
+-- Both modes share exactly the fresh C/MLF correctness path.
 correctness c work directory check = do
  let sizes = S.map (V.integer 0) (V.array "check_inputs" work)
  -- The installed comparison already consumes this checked input path.
- -- All three executables get the same immutable bytes in separate processes.
+ -- Both executables get the same immutable bytes in separate processes.
  inputs <- S.mapM (\size -> do
   shared <- input c work (directory ++ "/checks/mlf/" ++ showInt size) size
   return ((,) size shared)) sizes
@@ -142,7 +142,7 @@ correctness c work directory check = do
  builds <- S.mapM (\language -> do
   (,) binary _ <- build c work language (directory ++ "/warmup/" ++ language)
   validate c work language binary (directory ++ "/checks/" ++ language) inputs check
-  return ((,) language binary)) (O.words "c baseline mlf")
+  return ((,) language binary)) (O.words "c mlf")
  let fixtureSize = V.int "fixture_input" work
  if S.elem (==) fixtureSize sizes
    then do
@@ -176,7 +176,7 @@ workload c work checkCorrectness checkPerformance afterCorrectness = do
  stdin <- input c work directory (V.int "default_input" work)
  _ <- execute c work "c" (S.snd (S.head builds)) (directory ++ "/reference") (V.int "default_input" work) stdin
  samples <- S.mapM (\index -> do
-  let order = if remInt index 2 == 0 then O.words "c baseline mlf" else O.words "mlf baseline c"
+  let order = if remInt index 2 == 0 then O.words "c mlf" else O.words "mlf c"
   entries <- S.mapM (\language -> do
    let scratch = directory ++ "/sample-" ++ showInt index ++ "/" ++ language
    (,) binary compiled <- build c work language (scratch ++ "/build")
@@ -195,10 +195,10 @@ workload c work checkCorrectness checkPerformance afterCorrectness = do
    let record = row ((:) (pair "compilation" compiled) ((:) (pair "runtime" runtime) ((:) (pair "binary_sha256" (J.str hash)) ((:) (pair "artifacts_sha256" artifacts) []))))
    return ((,) language record)) order
   return (row entries)) (S.range 1 (runs c))
- let languages = row (S.map (\language -> (,) language (row (S.map (\dimension -> (,) dimension (summary (S.map (\sample -> J.get dimension (J.get language sample)) samples))) (O.words "compilation runtime")))) (O.words "c baseline mlf"))
+ let languages = row (S.map (\language -> (,) language (row (S.map (\dimension -> (,) dimension (summary (S.map (\sample -> J.get dimension (J.get language sample)) samples))) (O.words "compilation runtime")))) (O.words "c mlf"))
  hash <- fileDigest stdin
  let binaryRecord sample language = let entry = J.get language sample in (,) language (row (two (pair "binary_sha256" (J.get "binary_sha256" entry)) (pair "artifacts_sha256" (J.get "artifacts_sha256" entry))))
- let binaries = S.map (\sample -> row (S.map (binaryRecord sample) (O.words "c baseline mlf"))) samples
+ let binaries = S.map (\sample -> row (S.map (binaryRecord sample) (O.words "c mlf"))) samples
  return (J.set "binary_samples" (J.Array binaries) (row ((:) (pair "benchmark" (J.str name)) ((:) (pair "input" (J.num (V.int "default_input" work))) ((:) (pair "stdin_sha256" (J.str hash)) (one (pair "languages" languages)))))))
 
 runWorkload c checkOnly limits eventPath selected work = do
@@ -227,7 +227,7 @@ runWorkload c checkOnly limits eventPath selected work = do
 main = do
  args <- O.allArguments
  case args of
-  (:) compiler ((:) before ((:) output ((:) count ((:) cc options)))) -> do
+  (:) compiler ((:) output ((:) count ((:) cc options))) -> do
    (,,) cliCheckOnly limits selected <- right (B.runnerOptions options)
    suite <- getEnv "MLF_TEST_SUITE"
    let registered = eqString suite "benchmark-game" || eqString suite "application-benchmarks"
@@ -244,20 +244,13 @@ main = do
    O.mkdir output
    directory <- canonicalPath output
    candidate <- canonicalPath compiler
-   baseline <- canonicalPath before
    clang <- canonicalPath cc
    backendSetting <- getEnv "MLF_BENCH_MLF_CLANG"
    backend <- canonicalPath (if eqString backendSetting "" then clang else backendSetting)
-   baselineBackendSetting <- getEnv "MLF_BENCH_BASELINE_CLANG"
-   baselineBackend <- canonicalPath (if eqString baselineBackendSetting "" then backend else baselineBackendSetting)
    runtime <- canonicalPath "runtime/mlf_runtime.c"
-   baselineRuntimeSetting <- getEnv "MLF_BENCH_BASELINE_RUNTIME"
-   baselineRuntime <- if eqString baselineRuntimeSetting "" then return runtime else canonicalPath baselineRuntimeSetting
    split <- getEnv "MLF_BENCH_SPLIT_RUNTIME"
    O.require (eqString split "" || eqString split "1") "invalid split runtime setting"
-   hasSupervisor <- fileExists (O.join (O.parent baselineRuntime) "mlf_process_supervisor.c")
    let current = BenchCompiler candidate backend runtime split
-   let previousCompiler = BenchCompiler baseline baselineBackend baselineRuntime (if hasSupervisor then split else "")
    let n = readInt count
    O.require (n >= 3 && remInt n 2 == 1) "use an odd number of samples, at least three"
    let report = directory ++ "/results.json"
@@ -291,17 +284,17 @@ main = do
     return ((,) name identity)) requirements
    let nativePackages = row packageEntries
    J.write (directory ++ "/native-dependencies.json") nativePackages
-   let c = Context directory current previousCompiler clang (Build.flags gmp) gc nativePackages n
+   let c = Context directory current clang (Build.flags gmp) gc nativePackages n
    if S.any usesFasta workloads
      then O.run "" ((:) clang (S.append (O.words "-O3 benchmarks/fasta/c/upstream.c -lm -o") (one (directory ++ "/fasta-generator"))))
      else return ()
-   let files = S.append ((:) candidate ((:) baseline ((:) clang (O.words "benchmarks/manifest.json tools/bench/Main.emlf")))) (S.concatMap (\w -> S.map (\l -> V.text l (J.get "sources" w)) (O.words "c mlf")) (V.array "workloads" manifest))
+   let files = S.append ((:) candidate ((:) clang (O.words "benchmarks/manifest.json tools/bench/Main.emlf"))) (S.concatMap (\w -> S.map (\l -> V.text l (J.get "sources" w)) (O.words "c mlf")) (V.array "workloads" manifest))
    runner <- getExecutablePath
-   let dependencies = S.append (S.append ((:) runner ((:) backend (one baselineBackend))) (S.map S.fst (S.append (J.items (J.get "headers" gcIdentity)) (J.items (J.get "libraries" gcIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf-package.json")
-   runtimeInputs <- S.mapM runtimeFiles (S.nubBy eqString (two runtime baselineRuntime))
-   let extraFiles = S.append (S.concat runtimeInputs) (S.append (S.concatMap (\entry -> B.benchmarkPackageFiles (S.snd entry)) packageEntries) (S.concatMap (J.getStrings "mlf_dependencies") workloads))
+   let dependencies = S.append (S.append (two runner backend) (S.map S.fst (S.append (J.items (J.get "headers" gcIdentity)) (J.items (J.get "libraries" gcIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf-package.json")
+   runtimeInputs <- runtimeFiles runtime
+   let extraFiles = S.append runtimeInputs (S.append (S.concatMap (\entry -> B.benchmarkPackageFiles (S.snd entry)) packageEntries) (S.concatMap (J.getStrings "mlf_dependencies") workloads))
    fingerprints <- S.mapM (\path -> do { hash <- fileDigest path; return ((,) path hash) }) (S.nubBy eqString (S.append extraFiles (S.append files dependencies)))
-   buildEnvironment <- S.mapM (\name -> do { value <- getEnv name; return ((,) name (J.str value)) }) (O.words "MLF_BENCH_SPLIT_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_STREAM_LINK MLF_BENCH_MLF_CLANG MLF_BENCH_BASELINE_CLANG MLF_BENCH_BASELINE_RUNTIME")
+   buildEnvironment <- S.mapM (\name -> do { value <- getEnv name; return ((,) name (J.str value)) }) (O.words "MLF_BENCH_SPLIT_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_STREAM_LINK MLF_BENCH_MLF_CLANG")
    observed <- S.mapM (runWorkload c checkOnly limits eventPath exact) workloads
    let rows = S.map S.fst observed
    integrity <- B.checkIntegrity fingerprints
@@ -311,8 +304,8 @@ main = do
    summary <- right (B.runnerReport checkOnly n rows checks)
    let result = J.set "native_dependencies" nativePackages (J.set "limits" limits (J.set "workload_selection" (J.stringArray (S.map (V.text "name") workloads)) (J.set "fingerprints" (row (S.map (\((,) path hash) -> (,) path (J.str hash)) fingerprints)) summary)))
    let recorded = J.set "build_environment" (row buildEnvironment) result
-   let runtimes = row (two (pair "mlf" (J.str runtime)) (pair "baseline" (J.str baselineRuntime)))
+   let runtimes = row (one (pair "mlf" (J.str runtime)))
    J.write report (J.set "runtimes" runtimes recorded)
    O.require passed "performance limits exceeded; see results.json"
    putStrLn (if checkOnly then "All " ++ showInt (S.length rows) ++ " workloads passed correctness checks; performance was not measured." else "All " ++ showInt (S.length rows) ++ " selected workloads pass the requested compilation and runtime limits.")
-  _ -> O.fatal "bench COMPILER BASELINE OUTPUT RUNS CLANG [MAX_COMPILE MAX_RUNTIME [WORKLOAD...] | --check-only] (run from repository root)"
+  _ -> O.fatal "bench COMPILER OUTPUT RUNS CLANG [MAX_COMPILE MAX_RUNTIME [WORKLOAD...] | --check-only] (run from repository root)"

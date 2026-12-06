@@ -4,4 +4,4 @@ import Bootstrap.Types
 import qualified Tests.Core as T
 import qualified Tests.CoreRunner as R
 main :: IO ()
-main = R.main "core" True 747 ((:) ((,) "core/substring-adapter" []) T.families)
+main = R.main "core" True 748 ((:) ((,) "core/substring-adapter" []) T.families)

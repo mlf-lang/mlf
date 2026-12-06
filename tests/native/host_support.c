@@ -14,6 +14,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 extern char **environ;
 static double now(void) {
   struct timespec t;
@@ -30,6 +33,50 @@ static char *field(char **cursor, char *end) {
   *cursor = zero + 1;
   return value;
 }
+/* All stage leaders have been waited for. Linux reparents their orphaned
+ * descendants to this single-threaded helper, including helpers that created
+ * their own process group. Only signal children that we still own; they cannot
+ * have their PIDs reused until our next wait. */
+#ifdef __linux__
+static int cleanup_stages(const pid_t *pids, long count) {
+  (void)pids;
+  (void)count;
+  double deadline = now() + 2.0;
+  for (;;) {
+    pid_t child = waitpid(-1, NULL, WNOHANG);
+    if (child > 0 || (child < 0 && errno == EINTR)) continue;
+    if (child < 0) return errno == ECHILD ? 0 : -1;
+    if (now() >= deadline) return -1;
+    FILE *children = fopen("/proc/thread-self/children", "r");
+    if (!children) return -1;
+    long pid;
+    while (fscanf(children, "%ld", &pid) == 1)
+      if (pid > 0) (void)kill((pid_t)pid, SIGKILL);
+    int failed = ferror(children);
+    fclose(children);
+    if (failed) return -1;
+    struct timespec pause = {0, 1000000};
+    nanosleep(&pause, NULL);
+  }
+}
+#else
+static void reap_group(pid_t pid) {
+  if (pid <= 0) return;
+  double deadline = now() + 2.0;
+  for (;;) {
+    if (kill(-pid, SIGKILL) < 0 && errno == ESRCH) return;
+    if (kill(-pid, 0) < 0 && errno == ESRCH) return;
+    if (now() >= deadline) return;
+    struct timespec pause = {0, 1000000};
+    nanosleep(&pause, NULL);
+  }
+}
+static int cleanup_stages(const pid_t *pids, long count) {
+  for (long i = 0; i < count; ++i) if (pids[i]) (void)kill(-pids[i], SIGKILL);
+  for (long i = 0; i < count; ++i) if (pids[i]) reap_group(pids[i]);
+  return 0;
+}
+#endif
 /* Dependencies are supplied by the native MLF caller. Validate the complete
  * acyclic specification before starting any children. No compiler policy here. */
 static int group(double bound, const char *specification, int pipeline) {
@@ -120,7 +167,7 @@ static int group(double bound, const char *specification, int pipeline) {
     }
     if (remaining) { struct timespec pause = {0, 1000000}; nanosleep(&pause, NULL); }
   }
-  for (long i = 0; i < count; ++i) if (pids[i]) (void)kill(-pids[i], SIGKILL);
+  if (cleanup_stages(pids, count)) return 71;
   int status;
   int children = waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD ? 0 : 1;
   printf("{\"exit_code\":%d,\"wall_seconds\":%.9f,\"remaining_children\":%d,\"maximum_parallel_compilers\":%d,\"stages\":[", failure, now() - start, children, maximum);
@@ -132,6 +179,9 @@ static int group(double bound, const char *specification, int pipeline) {
   puts("]}"); free(bytes); return 0;
 }
 int main(int argc, char **argv) {
+#ifdef __linux__
+  if (argc >= 2 && strcmp(argv[1], "env-names") && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) return 71;
+#endif
   if (argc == 4 && !strcmp(argv[1], "group")) return group(strtod(argv[2], NULL), argv[3], 0);
   if (argc == 4 && !strcmp(argv[1], "pipeline")) return group(strtod(argv[2], NULL), argv[3], 1);
   if (argc == 2 && strcmp(argv[1], "env-names") == 0) {
@@ -175,8 +225,8 @@ int main(int argc, char **argv) {
     struct timespec pause = {0, 1000000};
     nanosleep(&pause, NULL);
   }
-  /* Reap the measured leader, and stop any surviving descendants. */
-  (void)kill(-pid, SIGKILL);
+  /* The measured leader has exited. Stop and reap its remaining descendants. */
+  if (cleanup_stages(&pid, 1)) return 71;
   int code = timed_out ? 124 : interrupted ? 128 + interrupted :
     WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 #ifdef __APPLE__

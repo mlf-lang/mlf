@@ -18,16 +18,13 @@ try {
     $Clang = (Resolve-Path -LiteralPath $Clang).Path
     $Output = [IO.Path]::GetFullPath($Output)
     Assert-Release (!(Test-Path -LiteralPath $Output)) 'Use a fresh native bootstrap directory'
-    $checksums = @(Get-Content -LiteralPath "$Seed/SHA256SUMS")
-    Assert-Release ($checksums.Count -eq 2) 'Expected exactly two checked LLVM seed files'
-    foreach ($name in @('emlf','mlfpkg')) {
-        $line = @($checksums | Where-Object { $_ -match "^[0-9a-f]{64}  $name\.ll$" })
-        Assert-Release ($line.Count -eq 1) "Missing unique $name LLVM checksum"
-        Assert-Release ((Get-ReleaseHash "$Seed/$name.ll") -eq $line[0].Substring(0,64)) "Invalid $name seed LLVM"
-    }
-    Write-ReleaseTestEvent $suite $testCase pass @{checksums=$checksums}
+    $portable = Read-PortableLlvmSeed $Seed
+    $manifest = $portable['manifest']
+    $checksums = $portable['checksums']
+    Write-ReleaseTestEvent $suite $testCase pass @{checksums=$checksums;manifest_format=$manifest['format'];libraries=$portable['libraries'].Count}
     $testCase = 'bootstrap/windows/native-seed'
     New-Item -ItemType Directory -Path "$Output/seed/bin" -Force | Out-Null
+    New-Item -ItemType Directory -Path "$Output/seed/objects" -Force | Out-Null
     $env:MLF_NATIVE_PREFIX = $NativePrefix
     $env:MLF_CLANG = $Clang
     $env:MLF_GC_PREFIX = $NativePrefix
@@ -41,11 +38,28 @@ try {
     $protocol = Invoke-ReleaseCommand "$Output/seed/bin/mlf-build-runner.exe" @('--protocol-version') "$Output/seed/build-runner-protocol.log" $root
     Assert-Release ($protocol.Trim() -eq '1') 'Unsupported build runner protocol'
     foreach ($file in @('libgmp-10.dll','libgc-1.dll','libwinpthread-1.dll')) { Copy-Item -LiteralPath "$NativePrefix/bin/$file" -Destination "$Output/seed/bin" }
+    $libObjects = @{}
+    foreach ($lib in $portable['libraries']) {
+        $id = $lib['identity']
+        $libIr = Join-Path $Seed 'libraries' "$id.ll"
+        $libObj = "$Output/seed/objects/$id.o"
+        $compileArgs = @('-O2','-Wno-override-module','-mno-incremental-linker-compatible','-c') + $irFlags + @($libIr,'-o',$libObj)
+        $null = Invoke-ReleaseCommand $Clang $compileArgs "$Output/seed/objects/$id.compile.log" $root
+        $libObjects[$lib['path']] = $libObj
+    }
     foreach ($name in @('emlf','mlfpkg')) {
-        $arguments = @('-O2','-Wno-override-module','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp') + $irFlags + @("$Seed/$name.ll","$Output/seed/runtime.o","$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm','-Wl,--stack,268435456','-o',"$Output/seed/bin/$name.exe")
+        $toolObj = "$Output/seed/objects/$name.o"
+        $compileArgs = @('-O2','-Wno-override-module','-mno-incremental-linker-compatible','-c') + $irFlags + @("$Seed/$name.ll",'-o',$toolObj)
+        $null = Invoke-ReleaseCommand $Clang $compileArgs "$Output/seed/$name-compile.log" $root
+        $toolLibObjects = @()
+        foreach ($libRel in $portable['tools'][$name]['libraries']) {
+            $toolLibObjects += $libObjects[$libRel]
+        }
+        $arguments = @('-O2','-Wno-override-module','-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp') + @($toolObj) + $toolLibObjects + @("$Output/seed/runtime.o","$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm','-Wl,--stack,268435456','-o',"$Output/seed/bin/$name.exe")
         $null = Invoke-ReleaseCommand $Clang $arguments "$Output/seed/$name-link.log" $root
     }
     Copy-Item -LiteralPath "$Seed/SHA256SUMS" -Destination "$Output/seed/LLVM-SHA256SUMS"
+    Copy-Item -LiteralPath "$Seed/manifest.json" -Destination "$Output/seed/LLVM-MANIFEST.json"
     $compiler = "$Output/seed/bin/emlf.exe"
     $manager = "$Output/seed/bin/mlfpkg.exe"
     foreach ($tool in @($compiler, $manager)) {

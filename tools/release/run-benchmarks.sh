@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Complete measured C / baseline / candidate comparison. Never reuse test
+# Complete measured C / candidate comparison. Never reuse test
 # verdicts or benchmark outputs, and never convert a failed limit into success.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
@@ -25,27 +25,20 @@ finish() {
 trap finish EXIT
 candidate=$PWD/.mlf-build/bin/emlf
 manager=$PWD/.mlf-build/bin/mlfpkg
-# Fetching a comparison baseline must not overwrite the selected candidate in
-# GITHUB_ENV. The published archive, source and both tools have source pins.
-GITHUB_ENV= tools/release/fetch-seed.sh "$output/baseline" .github/benchmark-baseline-macos.env
-source .github/benchmark-baseline-macos.env
-baseline_bundle=$output/baseline/mlf-$MLF_SEED_VERSION-macos-arm64
-baseline=$baseline_bundle/libexec/emlf
-baseline_runtime=$baseline_bundle/runtime/mlf_runtime.c
-test -f "$baseline_runtime"
-# Retain the input digests immediately after verifying and extracting the archive.
-for file in "$baseline_bundle"/runtime/*.{c,h}; do
+candidate_runtime=$PWD/runtime/mlf_runtime.c
+test -f "$candidate_runtime"
+# Retain candidate runtime source digests before building or measuring.
+for file in "$PWD"/runtime/*.{c,h}; do
   if [ -f "$file" ]; then shasum -a 256 "$file"; fi
-done > "$output/baseline-runtime.sha256"
+done > "$output/candidate-runtime.sha256"
 llvm=$(brew --prefix llvm)
 lld=$(brew --prefix lld)
 clang=$llvm/bin/clang
 test "$(pkg-config --modversion libpcre2-8)" = "$(jq -er '.workloads[] | select(.name == "regex-redux") | .pkg_config_versions["libpcre2-8"]' benchmarks/manifest.json)"
 # Exercise compact-GC support before spending time on the benchmark driver.
-"$baseline" --emit-llvm-gc examples/io-hello.emlf > "$output/baseline-smoke.ll"
-test -s "$output/baseline-smoke.ll"
+"$candidate" --emit-llvm-gc examples/io-hello.emlf > "$output/candidate-smoke.ll"
+test -s "$output/candidate-smoke.ll"
 cp .mlf-build/shared-candidate/manifest.json "$output/candidate-manifest.json"
-cp .github/benchmark-baseline-macos.env "$output/baseline.env"
 cp .github/macos-dependencies.env "$output/toolchain.env"
 cp benchmarks/manifest.json "$output/workloads.json"
 sw_vers > "$output/os.txt"
@@ -53,7 +46,7 @@ uname -a >> "$output/os.txt"
 sysctl -n hw.model hw.ncpu hw.memsize > "$output/hardware.txt"
 "$clang" --version > "$output/clang.txt"
 # Each helper is built by the final native manager and final native compiler.
-# Both compiler variants use the same generic optimized LLVM/link transport;
+# Candidate MLF uses the generic optimized LLVM/link transport;
 # C always invokes real Clang with the unchanged manifest flags.
 tools/release/time-command.sh "$output/timing" prepare \
   "$manager" --manifest tools/bench/mlf-package.json --compiler "$candidate" \
@@ -67,16 +60,16 @@ node tools/bench/configure-backend.cjs "$clang" "$llvm/bin/opt" "$lld/bin/ld64.l
 # independent correctness sizes and the unchanged measured default inputs.
 # Save failure status only to permit verification/evidence collection, then fail.
 status=0
-MLF_BENCH_BASELINE_RUNTIME="$baseline_runtime" MLF_BENCH_MLF_CLANG="$output/backend/clang-mlf" MLF_BENCH_STREAM_LLVM=1 MLF_BENCH_STREAM_LINK=1 \
+MLF_BENCH_MLF_CLANG="$output/backend/clang-mlf" MLF_BENCH_STREAM_LLVM=1 MLF_BENCH_STREAM_LINK=1 \
   tools/release/time-command.sh "$output/timing" measurements \
-  "$output/driver/bin/bench" "$candidate" "$baseline" "$output/results" 7 "$clang" 3 2 \
+  "$output/driver/bin/bench" "$candidate" "$output/results" 7 "$clang" 3 2 \
   > "$output/benchmark.log" 2>&1 || status=$?
 cat "$output/benchmark.log"
 # Even a failed benchmark must not mutate any selected tool or source input.
 tools/release/shared-candidate.sh verify
-shasum -a 256 -c "$output/baseline-runtime.sha256"
+shasum -a 256 -c "$output/candidate-runtime.sha256"
 node tools/release/verify-benchmarks.mjs "$output/results/results.json" benchmarks/manifest.json \
-  "$candidate" "$baseline" "$clang" "$output/backend" "$output/llvm-backend" "$output/linker-helper"
+  "$candidate" "$clang" "$output/backend" "$output/llvm-backend" "$output/linker-helper"
 test "$status" -eq 0
 jq -n --arg source "$(git rev-parse HEAD)" --arg run "${GITHUB_RUN_ID:-}" \
   '{complete:true,status:"passed",source:$source,run:$run,workloads:10,runs:7,limits:{compilation:3,runtime:2}}' > "$output/gate.json"

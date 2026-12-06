@@ -71,28 +71,3 @@ grep -Fq 'Unsupported seed platform: unsupported' "$scratch/failure.log"
 checks=$((checks + 1))
 release_pass
 printf '%s seed fetch platform/pin checks passed.\n' "$checks"
-
-# Use the benchmark pin and original inputs in an isolated repository layout.
-repo="$scratch/repository"
-pin="$root/.github/benchmark-baseline-macos.env"
-. "$pin"
-archive="mlf-$MLF_SEED_VERSION-$MLF_SEED_PLATFORM.tar.gz"
-baseline="$repo/benchmarks/baselines/v$MLF_SEED_VERSION"
-mkdir -p "$repo/tools/release" "$baseline"
-cp tools/release/fetch-seed.sh "$repo/tools/release/"
-inputs="$root/benchmarks/baselines/v$MLF_SEED_VERSION"
-cp "$inputs/$archive" "$inputs/SHA256SUMS" "$baseline/"
-export GITHUB_ENV=''
-release_begin release/seed-fetch/benchmark/accepted
-"$repo/tools/release/fetch-seed.sh" "$scratch/benchmark-ok" "$pin"
-release_pass
-release_begin release/seed-fetch/benchmark/corrupt-archive
-printf 'X' | dd of="$baseline/$archive" bs=1 count=1 conv=notrunc 2>/dev/null
-if "$repo/tools/release/fetch-seed.sh" "$scratch/benchmark-corrupt" "$pin"; then exit 1; fi
-test ! -e "$scratch/benchmark-corrupt/${archive%.tar.gz}"
-release_pass
-release_begin release/seed-fetch/benchmark/missing-archive
-rm "$baseline/$archive"
-if "$repo/tools/release/fetch-seed.sh" "$scratch/benchmark-missing" "$pin"; then exit 1; fi
-test ! -e "$scratch/benchmark-missing/${archive%.tar.gz}"
-release_pass
