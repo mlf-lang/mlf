@@ -1,0 +1,514 @@
+{
+  "format": "matched-split-query-phases-v1",
+  "producer_revision": "49b3598cb6176ba26663bb393e15f1f00d4be647",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "cpu": 5,
+  "jobs": 1,
+  "root": "mlf-compiler/0.3.0/target-emlf",
+  "target_groups": 6585,
+  "matched_inventory": "split-hosted-frozen103-matched-root.json",
+  "instrumented_runs": [
+    {
+      "route": "split-native",
+      "profiled_wall_seconds": 133.4776863340012,
+      "profiled_cpu_seconds": 131.96938799999998,
+      "product_sha256": "cddde416a5096b16932c81e444bd75612914a9fe6950475da307b289fb7087f1",
+      "sum_of_crate_ms": {
+        "graph_ms": 3083,
+        "load_ms": 9,
+        "infer_ms": 27406,
+        "finish_ms": 2935,
+        "output_ms": 3719,
+        "publish_ms": 1622
+      },
+      "crates": {
+        "mlf-compiler/0.3.0/target-emlf": {
+          "ms": {
+            "graph_ms": 480,
+            "load_ms": 0,
+            "infer_ms": 991,
+            "finish_ms": 165,
+            "output_ms": 379,
+            "publish_ms": 101
+          },
+          "phase_sha256": "eca33d7765da9193ecdee74d45872208a21e540f1f7d672c215a0a3e3258da6f",
+          "interface_semantic_fingerprint": "2080737322-645134041"
+        },
+        "mlf-package-core/0.3.0/library": {
+          "ms": {
+            "graph_ms": 66,
+            "load_ms": 2,
+            "infer_ms": 200,
+            "finish_ms": 90,
+            "output_ms": 195,
+            "publish_ms": 31
+          },
+          "phase_sha256": "c731df383937a46c523e726292183bccfe648237fc68dd3ca6ccc241df5149fd",
+          "interface_semantic_fingerprint": "60600055-1757714039"
+        },
+        "mlf-interpreter/0.3.0/library": {
+          "ms": {
+            "graph_ms": 52,
+            "load_ms": 0,
+            "infer_ms": 283,
+            "finish_ms": 23,
+            "output_ms": 72,
+            "publish_ms": 16
+          },
+          "phase_sha256": "ccbee69fd959fca03d28a68461893176602910773956f5e2ee4fc13539a49cb6",
+          "interface_semantic_fingerprint": "1389559600-1297723605"
+        },
+        "mlf-crates/0.3.0/library": {
+          "ms": {
+            "graph_ms": 1251,
+            "load_ms": 4,
+            "infer_ms": 11812,
+            "finish_ms": 1828,
+            "output_ms": 1562,
+            "publish_ms": 935
+          },
+          "phase_sha256": "a91644c755c6f1b741bd03537ada6062c25436d7cd282847bf78c41f206f193f",
+          "interface_semantic_fingerprint": "1172086564-792159200"
+        },
+        "mlf-llvm/0.3.0/library": {
+          "ms": {
+            "graph_ms": 384,
+            "load_ms": 0,
+            "infer_ms": 4761,
+            "finish_ms": 110,
+            "output_ms": 349,
+            "publish_ms": 169
+          },
+          "phase_sha256": "9653e7e1e45e4f6642f0c76869a915ec328eea3819992a44cfaa018d1e0c180b",
+          "interface_semantic_fingerprint": "1257957057-447390437"
+        },
+        "mlf-inference/0.3.0/library": {
+          "ms": {
+            "graph_ms": 386,
+            "load_ms": 1,
+            "infer_ms": 5647,
+            "finish_ms": 380,
+            "output_ms": 529,
+            "publish_ms": 184
+          },
+          "phase_sha256": "08415d26b40df1c042bfafc9ecb84d4075742eba8ca08068afa6f0c9c145eed5",
+          "interface_semantic_fingerprint": "337776106-539811088"
+        },
+        "mlf-xmlf/0.3.0/library": {
+          "ms": {
+            "graph_ms": 72,
+            "load_ms": 0,
+            "infer_ms": 1008,
+            "finish_ms": 65,
+            "output_ms": 136,
+            "publish_ms": 25
+          },
+          "phase_sha256": "a7b50e09a05a26ee8fbba73926030e135e3c321a7a0aac5b906a3235eb1e01d8",
+          "interface_semantic_fingerprint": "789520753-1082328704"
+        },
+        "mlf-frontend/0.3.0/library": {
+          "ms": {
+            "graph_ms": 263,
+            "load_ms": 2,
+            "infer_ms": 2202,
+            "finish_ms": 227,
+            "output_ms": 346,
+            "publish_ms": 116
+          },
+          "phase_sha256": "a90093f1aa9e47f2646baf1c7210cf58d6b4980600c5306d12bbd567327ccc13",
+          "interface_semantic_fingerprint": "839681972-199630641"
+        },
+        "mlf-language-core/0.3.0/library": {
+          "ms": {
+            "graph_ms": 41,
+            "load_ms": 0,
+            "infer_ms": 80,
+            "finish_ms": 10,
+            "output_ms": 38,
+            "publish_ms": 11
+          },
+          "phase_sha256": "266570bc31eeadddda0dfa5a042da0a0073aead55643df525b957e1703a29d9c",
+          "interface_semantic_fingerprint": "1373617090-54788859"
+        },
+        "mlf-foundation/0.3.0/library": {
+          "ms": {
+            "graph_ms": 88,
+            "load_ms": 0,
+            "infer_ms": 422,
+            "finish_ms": 37,
+            "output_ms": 113,
+            "publish_ms": 34
+          },
+          "phase_sha256": "f6bf2ac4a4be6e9d531f7c6bbd753b34ec6298081d7588354948d5b600f9817b",
+          "interface_semantic_fingerprint": "1425970078-1444446867"
+        }
+      }
+    },
+    {
+      "route": "split-ir",
+      "profiled_wall_seconds": 112.93426868700044,
+      "profiled_cpu_seconds": 111.37119999999999,
+      "product_sha256": "6cc309a1cb97b6533bd05ec0c19c3e7487e1a1a8378d7a20669ffff98ffd239b",
+      "sum_of_crate_ms": {
+        "graph_ms": 3018,
+        "load_ms": 4,
+        "infer_ms": 27379,
+        "finish_ms": 2848,
+        "output_ms": 3665,
+        "publish_ms": 1579
+      },
+      "crates": {
+        "mlf-compiler/0.3.0/target-emlf": {
+          "ms": {
+            "graph_ms": 469,
+            "load_ms": 0,
+            "infer_ms": 982,
+            "finish_ms": 162,
+            "output_ms": 369,
+            "publish_ms": 95
+          },
+          "phase_sha256": "d3b3456f47fa0ebdf8eedab45037c2a36a94111017dc854ff0b0a9960bc15f2f",
+          "interface_semantic_fingerprint": "2080737322-645134041"
+        },
+        "mlf-package-core/0.3.0/library": {
+          "ms": {
+            "graph_ms": 67,
+            "load_ms": 1,
+            "infer_ms": 199,
+            "finish_ms": 95,
+            "output_ms": 189,
+            "publish_ms": 31
+          },
+          "phase_sha256": "56e2b6e3e2fefe09647883eaaac85a7d366c08fd75c6b67a8953a2c681c313a9",
+          "interface_semantic_fingerprint": "60600055-1757714039"
+        },
+        "mlf-interpreter/0.3.0/library": {
+          "ms": {
+            "graph_ms": 48,
+            "load_ms": 0,
+            "infer_ms": 275,
+            "finish_ms": 35,
+            "output_ms": 77,
+            "publish_ms": 17
+          },
+          "phase_sha256": "960fc1c9a895b6a7874b3fde59e49b58d81397a2738b612de211a483a3708814",
+          "interface_semantic_fingerprint": "1389559600-1297723605"
+        },
+        "mlf-crates/0.3.0/library": {
+          "ms": {
+            "graph_ms": 1207,
+            "load_ms": 1,
+            "infer_ms": 11496,
+            "finish_ms": 1773,
+            "output_ms": 1519,
+            "publish_ms": 892
+          },
+          "phase_sha256": "d887d08372c235988a933b731fffc93decac9836e4c381bb443f98c178351d81",
+          "interface_semantic_fingerprint": "1172086564-792159200"
+        },
+        "mlf-llvm/0.3.0/library": {
+          "ms": {
+            "graph_ms": 326,
+            "load_ms": 0,
+            "infer_ms": 4887,
+            "finish_ms": 110,
+            "output_ms": 354,
+            "publish_ms": 166
+          },
+          "phase_sha256": "ed242a86282a11f50ae0c9a9766bb2a855e6704be3c5d52dabaa0e620f1a4b35",
+          "interface_semantic_fingerprint": "1257957057-447390437"
+        },
+        "mlf-inference/0.3.0/library": {
+          "ms": {
+            "graph_ms": 416,
+            "load_ms": 1,
+            "infer_ms": 5661,
+            "finish_ms": 346,
+            "output_ms": 507,
+            "publish_ms": 181
+          },
+          "phase_sha256": "386ac194db3dd51563907582f94edfbd4e94fa9ec279f4ffa2459ee6f6d9ebdf",
+          "interface_semantic_fingerprint": "337776106-539811088"
+        },
+        "mlf-xmlf/0.3.0/library": {
+          "ms": {
+            "graph_ms": 82,
+            "load_ms": 0,
+            "infer_ms": 1053,
+            "finish_ms": 66,
+            "output_ms": 136,
+            "publish_ms": 29
+          },
+          "phase_sha256": "3ca8848bd1e0a8bb43e19a09d6d863b2259d124df7584293f88bbf0e36cdba2b",
+          "interface_semantic_fingerprint": "789520753-1082328704"
+        },
+        "mlf-frontend/0.3.0/library": {
+          "ms": {
+            "graph_ms": 288,
+            "load_ms": 1,
+            "infer_ms": 2307,
+            "finish_ms": 217,
+            "output_ms": 358,
+            "publish_ms": 123
+          },
+          "phase_sha256": "a95fe95cfa5dc446a97a10707399778b662ff938af1d8bfe337a9c53fa733050",
+          "interface_semantic_fingerprint": "839681972-199630641"
+        },
+        "mlf-language-core/0.3.0/library": {
+          "ms": {
+            "graph_ms": 39,
+            "load_ms": 0,
+            "infer_ms": 70,
+            "finish_ms": 7,
+            "output_ms": 38,
+            "publish_ms": 10
+          },
+          "phase_sha256": "7daeac54e6f74719f6ab6117b5901f2978bf7e40c587b700e475ffb93652e56a",
+          "interface_semantic_fingerprint": "1373617090-54788859"
+        },
+        "mlf-foundation/0.3.0/library": {
+          "ms": {
+            "graph_ms": 76,
+            "load_ms": 0,
+            "infer_ms": 449,
+            "finish_ms": 37,
+            "output_ms": 118,
+            "publish_ms": 35
+          },
+          "phase_sha256": "dfde83b8ca72ceb4d4ecb1d6ae1c875a9bec8f400b3b53d9f7e9672734999c50",
+          "interface_semantic_fingerprint": "1425970078-1444446867"
+        }
+      }
+    },
+    {
+      "route": "direct-steps",
+      "profiled_wall_seconds": 92.71139252800276,
+      "profiled_cpu_seconds": 91.562959,
+      "product_sha256": "6cc309a1cb97b6533bd05ec0c19c3e7487e1a1a8378d7a20669ffff98ffd239b",
+      "sum_of_crate_ms": {
+        "graph_ms": 3220,
+        "load_ms": 3,
+        "infer_ms": 26670,
+        "finish_ms": 2848,
+        "output_ms": 3907,
+        "publish_ms": 1653
+      },
+      "crates": {
+        "mlf-compiler/0.3.0/target-emlf": {
+          "ms": {
+            "graph_ms": 584,
+            "load_ms": 0,
+            "infer_ms": 924,
+            "finish_ms": 151,
+            "output_ms": 466,
+            "publish_ms": 111
+          },
+          "phase_sha256": "a40be640e9c600b4ce30a6c71ae7078849debdc1e49a1bfc172fe1958099bd37",
+          "interface_semantic_fingerprint": "2080737322-645134041"
+        },
+        "mlf-package-core/0.3.0/library": {
+          "ms": {
+            "graph_ms": 77,
+            "load_ms": 0,
+            "infer_ms": 209,
+            "finish_ms": 71,
+            "output_ms": 197,
+            "publish_ms": 77
+          },
+          "phase_sha256": "9a88555c41e986947e26d54b90d47c1ea3805db5ecd2ec8b213df0c2d90d0731",
+          "interface_semantic_fingerprint": "60600055-1757714039"
+        },
+        "mlf-interpreter/0.3.0/library": {
+          "ms": {
+            "graph_ms": 53,
+            "load_ms": 0,
+            "infer_ms": 260,
+            "finish_ms": 29,
+            "output_ms": 99,
+            "publish_ms": 49
+          },
+          "phase_sha256": "3090165821130479a49e3ef7ccf140498303edfbd9430dc7006934312791599c",
+          "interface_semantic_fingerprint": "1389559600-1297723605"
+        },
+        "mlf-crates/0.3.0/library": {
+          "ms": {
+            "graph_ms": 1296,
+            "load_ms": 1,
+            "infer_ms": 11232,
+            "finish_ms": 1774,
+            "output_ms": 1561,
+            "publish_ms": 882
+          },
+          "phase_sha256": "6182ebd754a96aa859241a395efe8b28424c209e203c3d80eb6507215c13fbcd",
+          "interface_semantic_fingerprint": "1172086564-792159200"
+        },
+        "mlf-llvm/0.3.0/library": {
+          "ms": {
+            "graph_ms": 282,
+            "load_ms": 0,
+            "infer_ms": 4627,
+            "finish_ms": 106,
+            "output_ms": 357,
+            "publish_ms": 171
+          },
+          "phase_sha256": "0382af3af3dcf187023a48eed1582406f09b0d5313acb0d5faa278d72ff3445e",
+          "interface_semantic_fingerprint": "1257957057-447390437"
+        },
+        "mlf-inference/0.3.0/library": {
+          "ms": {
+            "graph_ms": 440,
+            "load_ms": 1,
+            "infer_ms": 5691,
+            "finish_ms": 355,
+            "output_ms": 546,
+            "publish_ms": 174
+          },
+          "phase_sha256": "ef1065202543c10cfe328e11efd0bde85203e3e6387fef7ffb5990cb90d500a9",
+          "interface_semantic_fingerprint": "337776106-539811088"
+        },
+        "mlf-xmlf/0.3.0/library": {
+          "ms": {
+            "graph_ms": 85,
+            "load_ms": 0,
+            "infer_ms": 1108,
+            "finish_ms": 56,
+            "output_ms": 155,
+            "publish_ms": 34
+          },
+          "phase_sha256": "bd87ed58eb6b67c6b830d7d7ba8b67366aed3e771d1308439d52b9fab74c5680",
+          "interface_semantic_fingerprint": "789520753-1082328704"
+        },
+        "mlf-frontend/0.3.0/library": {
+          "ms": {
+            "graph_ms": 291,
+            "load_ms": 0,
+            "infer_ms": 2137,
+            "finish_ms": 265,
+            "output_ms": 355,
+            "publish_ms": 111
+          },
+          "phase_sha256": "7ebf9c1b63eaccf56013a20e3a974a5c5e5e109faaf0964d8cdb567b7ea09fda",
+          "interface_semantic_fingerprint": "839681972-199630641"
+        },
+        "mlf-language-core/0.3.0/library": {
+          "ms": {
+            "graph_ms": 33,
+            "load_ms": 0,
+            "infer_ms": 72,
+            "finish_ms": 6,
+            "output_ms": 41,
+            "publish_ms": 12
+          },
+          "phase_sha256": "4326839ecdf23c0e4546339182fea05ca04f45382cc716748d0374b20e908826",
+          "interface_semantic_fingerprint": "1373617090-54788859"
+        },
+        "mlf-foundation/0.3.0/library": {
+          "ms": {
+            "graph_ms": 79,
+            "load_ms": 1,
+            "infer_ms": 410,
+            "finish_ms": 35,
+            "output_ms": 130,
+            "publish_ms": 32
+          },
+          "phase_sha256": "591cfe69bb2e14387eeb81ab874a47b73f60e3d6b9bf52b66dee3b9647ea33c4",
+          "interface_semantic_fingerprint": "1425970078-1444446867"
+        }
+      }
+    }
+  ],
+  "uninstrumented_runs": [
+    {
+      "ordinal": 1,
+      "route": "split-native",
+      "wall_seconds": 136.32947222300209,
+      "measured_steps_seconds": {
+        "library": 114.47031225500001,
+        "target": 11.123531011,
+        "runtime": 1.087837796,
+        "emit": 0.493882831,
+        "object": 4.496305331,
+        "link": 0.33730098,
+        "assemble": 0.236339165
+      },
+      "outside_measured_steps_seconds": 4.083962854002067
+    },
+    {
+      "ordinal": 2,
+      "route": "split-ir",
+      "wall_seconds": 114.57581064199985,
+      "measured_steps_seconds": {
+        "library": 48.221752465,
+        "target": 35.378014666,
+        "runtime": 0.992436008,
+        "emit": 0.203961495,
+        "object": 25.417449391,
+        "link": 0.289230046,
+        "assemble": 0.358167071
+      },
+      "outside_measured_steps_seconds": 3.714799499999856
+    },
+    {
+      "ordinal": 3,
+      "route": "direct-steps",
+      "wall_seconds": 95.61592114599989,
+      "measured_steps_seconds": {
+        "compile-and-emit": 68.81871116399998,
+        "llvm-object": 25.438580221001757,
+        "runtime-object": 0.9808736740014865,
+        "native-link": 0.14661380699908477
+      },
+      "outside_measured_steps_seconds": 0.2311422799975844
+    },
+    {
+      "ordinal": 4,
+      "route": "direct-steps",
+      "wall_seconds": 96.69602977799877,
+      "measured_steps_seconds": {
+        "compile-and-emit": 69.31540094899901,
+        "llvm-object": 25.798138472000574,
+        "runtime-object": 0.9860003260000667,
+        "native-link": 0.14210960600030376
+      },
+      "outside_measured_steps_seconds": 0.45438042499881703
+    },
+    {
+      "ordinal": 5,
+      "route": "split-ir",
+      "wall_seconds": 114.81020145399816,
+      "measured_steps_seconds": {
+        "library": 48.438436299,
+        "target": 35.42582176,
+        "runtime": 1.008204368,
+        "emit": 0.208635109,
+        "object": 25.208160675,
+        "link": 0.287891284,
+        "assemble": 0.359732053
+      },
+      "outside_measured_steps_seconds": 3.8733199059981587
+    },
+    {
+      "ordinal": 6,
+      "route": "split-native",
+      "wall_seconds": 133.6528956439979,
+      "measured_steps_seconds": {
+        "library": 112.042178502,
+        "target": 10.763451543,
+        "runtime": 1.00684204,
+        "emit": 0.506512924,
+        "object": 4.491257276,
+        "link": 0.559068532,
+        "assemble": 0.233528706
+      },
+      "outside_measured_steps_seconds": 4.050056120997908
+    }
+  ],
+  "verification": {
+    "shared_crates": 10,
+    "matching_ordered_group_ids_and_members_for_each_route": true,
+    "source_profile_receipt_sha256": "beeb73650c05f620eda66aba873c4dd2901ba844c10366ffef9b4bc2256ac95a",
+    "source_timing_series_sha256": "e1491c12350b44bbc15110a8233a3f4f0118931a6de924cabff9696e08b16a8e"
+  },
+  "method": "Set MLF_QUERY_PROFILE=1 for one additional cold linked run per route. Retain each .query-profile and sibling .queries. Match the declared crate ID and ordered group IDs and members against the uninstrumented direct run. Sum the six counters over those ten unique crates. The separate uninstrumented rows group scheduler-reported single-worker durations by task kind or the direct worker stages. The library and target tasks include package and artifact work within each task.",
+  "interpretation": "Split/IR and direct totaled 38.493 s and 38.301 s in the six query regions. The root whole-program object compilation was about 25 s on both routes. The uninstrumented split/IR library and target tasks together took 83.60-83.87 s. Direct source-to-LLVM took 68.82-69.32 s. This bounds further profiling of package, artifact and retained-compiler work. Individual causes within those intervals remain unmeasured."
+}

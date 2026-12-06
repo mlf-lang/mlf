@@ -129,6 +129,15 @@ installedCommands scratch bin = S.mapM_ (\name -> do
 
 installationChecks :: J.Json -> J.Json -> IO ()
 installationChecks evidence manifest = do
+ H.assert (eqString (O.replace "aa" "X" "aaaaa") "XXa" &&
+   eqString (O.replace "" "ignored" "λ😀") "λ😀" &&
+   eqString (O.replaceAt "😀λ" "!" "x😀λ😀" 1) "!😀" &&
+   eqString (O.replaceAt "x" "y" "x" 2) "" &&
+   eqString (O.replace "x" "" "xyxx") "y") "literal replacement or scalar start changed"
+ let block = S.foldlStrict (\text _ -> text ++ text) "abcdefgh" (S.range 1 13)
+ let sparse = block ++ ("λ😀" ++ (block ++ ("λ😀" ++ block)))
+ H.assert (eqString (O.replace "zz" "!" block) block &&
+   eqString (O.replace "λ😀" "!" sparse) (block ++ ("!" ++ (block ++ ("!" ++ block))))) "long literal replacement changed"
  H.withScratch (\directory -> do
   report <- fixture directory evidence manifest
   checked <- V.verify directory

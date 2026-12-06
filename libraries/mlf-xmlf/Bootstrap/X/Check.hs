@@ -398,6 +398,10 @@ module Bootstrap.X.Check where {
     Just ((,) width selected) -> if complete width rows then project selected 0 Nothing rows else ordinary;
     Nothing -> ordinary
   };
+  inferWithConstructors :: forall a. DataEnv -> XEnv ->
+    (XName -> Maybe ((,) (Either String a) VariableInstantiation)) ->
+    (String -> Maybe (([] XType) -> Either String XType)) ->
+    XTerm -> Either String XType;
   inferWithConstructors ds env applications constructors term =
     case term of {
       XVarTerm x ->
@@ -518,10 +522,10 @@ module Bootstrap.X.Check where {
   wrapSpineFrames :: [] SpineFrame -> XType -> XType;
   wrapSpineFrames revFrames result = case revFrames of {
     [] -> result;
-    (:) frame rest -> case frame of {
-      ArrowFrame arg -> wrapSpineFrames rest (XArrow arg result);
-      ForallFrame a bound -> wrapSpineFrames rest (XForall a bound result)
-    }
+    (:) frame rest -> let { wrapped = case frame of {
+      ArrowFrame arg -> XArrow arg result;
+      ForallFrame a bound -> XForall a bound result
+    } } in seq wrapped (wrapSpineFrames rest wrapped)
   };
   inferSpine :: DataEnv -> XEnv -> [] SpineFrame -> XTerm -> Either String XType;
   inferSpine ds env revFrames source = case source of {

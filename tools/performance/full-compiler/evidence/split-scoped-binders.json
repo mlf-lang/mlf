@@ -1,0 +1,489 @@
+{
+  "parent": "5702a23e5eef24963e553e43aa6f188a33d8783c",
+  "scope": "Bounded native checking of scoped xMLF term, type, let and letrec binders",
+  "stack_limit_bytes": 8388608,
+  "bootstrap": {
+    "exact": true,
+    "source_identity": "builtin-source-v1:2075670c4c6b84197b97346ccf8495dfecb50b5f93dd49cae34931396d98186e",
+    "producer": "63688c6b11404215e232c0763133ff91b02a6d1a05f66f8bf3708ba04b72b39a",
+    "builtin_sha256": "40fb42f84602acf1435dde193c68b3ffca13206d4ef17def79d61becb8cc8255",
+    "commands": 18
+  },
+  "production_two_tools": {
+    "report": "6388be6508c35c10113cf8074705501ca276f6d93ab6a0664bcf16d0b26d019f",
+    "strategies": [
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "emlf"
+      },
+      {
+        "crate-layout": "multi",
+        "link-mode": "native",
+        "schedule": "split",
+        "target": "mlfpkg"
+      }
+    ],
+    "commands": 34,
+    "products": {
+      "emlf": "4696ab53018f11ccca3066dc31d387a6f5f35b4ac2208fe7994fb1c7ee15bfde",
+      "mlfpkg": "5ec3fe7c04564bd1600c2de6c7b59e341fd27f81fe926c1dbcd3904564f3ec02"
+    }
+  },
+  "graphs": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "fixture": "tests/indexvec/XCheckerDepthChecks.hs",
+  "fixture_schema": [
+    "shape",
+    "depth",
+    "exit_status"
+  ],
+  "fixture_results": {
+    "ghc-candidate": {
+      "executable_sha256": "675c4e40526e4c3cacb20cd835db7b3cc19de87d7a1be092db64248c89aeb39b",
+      "runs": [
+        [
+          "let",
+          32,
+          0
+        ],
+        [
+          "let",
+          256,
+          0
+        ],
+        [
+          "let",
+          1024,
+          0
+        ],
+        [
+          "let",
+          2048,
+          0
+        ],
+        [
+          "let",
+          4096,
+          0
+        ],
+        [
+          "let",
+          8192,
+          0
+        ],
+        [
+          "term-abstraction",
+          32,
+          0
+        ],
+        [
+          "term-abstraction",
+          256,
+          0
+        ],
+        [
+          "term-abstraction",
+          1024,
+          0
+        ],
+        [
+          "term-abstraction",
+          2048,
+          0
+        ],
+        [
+          "term-abstraction",
+          4096,
+          0
+        ],
+        [
+          "term-abstraction",
+          8192,
+          0
+        ],
+        [
+          "type-abstraction",
+          32,
+          0
+        ],
+        [
+          "type-abstraction",
+          256,
+          0
+        ],
+        [
+          "type-abstraction",
+          1024,
+          0
+        ],
+        [
+          "type-abstraction",
+          2048,
+          0
+        ],
+        [
+          "type-abstraction",
+          4096,
+          0
+        ],
+        [
+          "type-abstraction",
+          8192,
+          0
+        ],
+        [
+          "application",
+          32,
+          0
+        ],
+        [
+          "application",
+          256,
+          0
+        ],
+        [
+          "application",
+          1024,
+          0
+        ],
+        [
+          "application",
+          2048,
+          0
+        ],
+        [
+          "application",
+          4096,
+          0
+        ],
+        [
+          "application",
+          8192,
+          0
+        ],
+        [
+          "mixed-binders",
+          32,
+          0
+        ],
+        [
+          "mixed-binders",
+          256,
+          0
+        ],
+        [
+          "mixed-binders",
+          1024,
+          0
+        ],
+        [
+          "mixed-binders",
+          2048,
+          0
+        ],
+        [
+          "mixed-binders",
+          4096,
+          0
+        ],
+        [
+          "mixed-binders",
+          8192,
+          0
+        ]
+      ]
+    },
+    "native-candidate": {
+      "executable_sha256": "f5b55ad40534c847503886540301a4ab067a6b9bd67befd7b87f7aafa9bca087",
+      "runs": [
+        [
+          "let",
+          32,
+          0
+        ],
+        [
+          "let",
+          256,
+          0
+        ],
+        [
+          "let",
+          1024,
+          0
+        ],
+        [
+          "let",
+          2048,
+          0
+        ],
+        [
+          "let",
+          4096,
+          0
+        ],
+        [
+          "let",
+          8192,
+          0
+        ],
+        [
+          "term-abstraction",
+          32,
+          0
+        ],
+        [
+          "term-abstraction",
+          256,
+          0
+        ],
+        [
+          "term-abstraction",
+          1024,
+          0
+        ],
+        [
+          "term-abstraction",
+          2048,
+          0
+        ],
+        [
+          "term-abstraction",
+          4096,
+          0
+        ],
+        [
+          "term-abstraction",
+          8192,
+          0
+        ],
+        [
+          "type-abstraction",
+          32,
+          0
+        ],
+        [
+          "type-abstraction",
+          256,
+          0
+        ],
+        [
+          "type-abstraction",
+          1024,
+          0
+        ],
+        [
+          "type-abstraction",
+          2048,
+          0
+        ],
+        [
+          "type-abstraction",
+          4096,
+          0
+        ],
+        [
+          "type-abstraction",
+          8192,
+          0
+        ],
+        [
+          "application",
+          32,
+          0
+        ],
+        [
+          "application",
+          256,
+          0
+        ],
+        [
+          "application",
+          1024,
+          0
+        ],
+        [
+          "application",
+          2048,
+          0
+        ],
+        [
+          "application",
+          4096,
+          139
+        ],
+        [
+          "mixed-binders",
+          32,
+          0
+        ],
+        [
+          "mixed-binders",
+          256,
+          0
+        ],
+        [
+          "mixed-binders",
+          1024,
+          0
+        ],
+        [
+          "mixed-binders",
+          2048,
+          0
+        ],
+        [
+          "mixed-binders",
+          4096,
+          0
+        ],
+        [
+          "mixed-binders",
+          8192,
+          0
+        ]
+      ]
+    },
+    "native-parent": {
+      "executable_sha256": "1f71221ae7a3b7394644200252563f52f783593aaa77961364c474fcdc171335",
+      "runs": [
+        [
+          "let",
+          32,
+          0
+        ],
+        [
+          "let",
+          256,
+          0
+        ],
+        [
+          "let",
+          1024,
+          0
+        ],
+        [
+          "let",
+          2048,
+          0
+        ],
+        [
+          "let",
+          4096,
+          139
+        ],
+        [
+          "term-abstraction",
+          32,
+          0
+        ],
+        [
+          "term-abstraction",
+          256,
+          0
+        ],
+        [
+          "term-abstraction",
+          1024,
+          0
+        ],
+        [
+          "term-abstraction",
+          2048,
+          0
+        ],
+        [
+          "term-abstraction",
+          4096,
+          139
+        ],
+        [
+          "type-abstraction",
+          32,
+          0
+        ],
+        [
+          "type-abstraction",
+          256,
+          0
+        ],
+        [
+          "type-abstraction",
+          1024,
+          0
+        ],
+        [
+          "type-abstraction",
+          2048,
+          139
+        ],
+        [
+          "application",
+          32,
+          0
+        ],
+        [
+          "application",
+          256,
+          0
+        ],
+        [
+          "application",
+          1024,
+          0
+        ],
+        [
+          "application",
+          2048,
+          0
+        ],
+        [
+          "application",
+          4096,
+          139
+        ],
+        [
+          "mixed-binders",
+          32,
+          0
+        ],
+        [
+          "mixed-binders",
+          256,
+          0
+        ],
+        [
+          "mixed-binders",
+          1024,
+          0
+        ],
+        [
+          "mixed-binders",
+          2048,
+          0
+        ],
+        [
+          "mixed-binders",
+          4096,
+          139
+        ]
+      ]
+    }
+  },
+  "validation": [
+    "The mixed shape observes the original domain, quantified identity, binder order and terminal type.",
+    "The registered tests cover polymorphic admissions, cross-scope uses, first rejection and lazy unreachable fields.",
+    "Both generations still fail at 4096 applications in the separate nested-application control."
+  ],
+  "next_frozen_failure": {
+    "workload": "frozen103",
+    "crate": "mlf-llvm",
+    "parent_signal": 11,
+    "candidate_signal": 11,
+    "full_stack_parent_frames": 130339,
+    "parent_worker": "Bootstrap.Graph.Solver.equalScopeEntries",
+    "parent_worker_frames": 14380,
+    "parent_named_llvm_sha256": "dec46aac62d124a43cbe077a0e6dfc42d396760d514ae686a7003983fcece142"
+  },
+  "complete_native_target_timed": false
+}

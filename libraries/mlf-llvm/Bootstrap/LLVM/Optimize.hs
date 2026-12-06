@@ -1662,10 +1662,15 @@ module Bootstrap.LLVM.Optimize where {
   -- counts to visit only paths where that particular name can survive.
   negativeMember :: Map XName Int -> XName -> UseTree -> Bool;
   negativeMember outer = negativeMemberUsing (\name -> M.member compareName name outer);
-  negativeMemberUsing outer target tree =
-    usesName target tree && (case useChildren tree of {
+  negativeMemberUsing outer target tree = negativeMemberWith False outer target tree;
+  -- A free name in a checked abstraction is free in its body. In an
+  -- application or an unshadowed let, a miss on one child proves that the
+  -- other contains it. Carry this fact down long spines without looking up
+  -- the same free name in every enclosing Patricia tree.
+  negativeMemberWith checked outer target tree = let {
+    walk present branch = (present || usesName target branch) && (case useChildren branch of {
       UseLeaf -> False;
-      UseAbs _ body -> negativeMemberUsing outer target body;
+      UseAbs _ body -> walk checked body;
       UseApp function argument -> let {
         headWitness = case useTerm argument of {
           XEVar name -> eqName name target || (case useTerm function of {
@@ -1674,15 +1679,20 @@ module Bootstrap.LLVM.Optimize where {
           });
           _ -> case useTerm function of { XEVar called -> eqName called target; _ -> False }
         }
-      } in headWitness || negativeMemberUsing outer target function || negativeMemberUsing outer target argument;
-      UseLet name value body -> negativeMemberUsing outer target value ||
-        (L.not (eqName name target) && negativeMemberUsing outer target body);
-      UseRec bindings body -> negativeMemberUsing outer target body ||
-        L.any (\entry -> negativeMemberUsing outer target (L.snd entry)) bindings;
-      UseCase subject alternatives -> negativeMemberUsing outer target subject ||
+      } in headWitness || siblings function argument;
+      UseLet name value body ->
+        if checked then if eqName name target then walk True value else siblings value body
+        else walk False value || (L.not (eqName name target) && walk False body);
+      UseRec bindings body -> walk False body || L.any (\entry -> walk False (L.snd entry)) bindings;
+      UseCase subject alternatives -> walk False subject ||
         L.any (\entry -> L.not (L.any (eqName target) (X.patternNames (L.fst entry))) &&
-          negativeMemberUsing outer target (L.snd entry)) alternatives
+          walk False (L.snd entry)) alternatives
     });
+    siblings left right =
+      if checked then if usesName target left then walk True left || walk False right
+                      else walk True right
+      else walk False left || walk False right
+  } in walk False tree;
   -- Keep exact counts through three occurrences, with four meaning "many".
   -- This extra root summary leaves the public UseTree's 0/1/many contract
   -- unchanged. It is built once at a boundary, then updated by substitution.
@@ -1870,10 +1880,10 @@ module Bootstrap.LLVM.Optimize where {
     };
   afterUseBinding name value uses prior target = L.min 4
     ((if eqName name target then 0 else prior target) + uses * checkedUseCount value target);
-  beginChecked body = CheckedPending (beginPending body) (\wanted -> negativeMemberUsing (\name -> usesName name body) wanted body)
+  beginChecked body = CheckedPending (beginPending body) (\wanted -> negativeMemberWith True (\name -> usesName name body) wanted body)
     (checkedUseCount body);
   afterCallBinding name value previous wanted =
-    (L.not (eqName wanted name) && previous wanted) || negativeMemberUsing (\name -> usesName name value) wanted value;
+    (L.not (eqName wanted name) && previous wanted) || negativeMemberWith True (\name -> usesName name value) wanted value;
   -- Keep the original exported full witness set. The checked pass asks about
   -- one binder at a time and can issue that exact query without building it.
   delayCheckedLet name value pending = do {
@@ -2254,6 +2264,27 @@ module Bootstrap.LLVM.Optimize where {
     (,) (XEDouble a) (XEDouble b) -> doubleToBits a == doubleToBits b;
     _ -> X.equalErased left right
   };
+  longDeclarationFunction expression = let {
+    enough remaining term = if remaining <= 0 then True else case term of {
+      XELet _ _ body -> enough (remaining - 1) body;
+      XELetRec rows body -> enough (remaining - L.length rows) body;
+      _ -> False
+    };
+    afterArguments term = case term of {
+      XEAbs _ body -> afterArguments body;
+      _ -> enough 16 term
+    }
+  } in case expression of { XEAbs _ body -> afterArguments body; _ -> False };
+  -- Follow the normal postorder and rewrite of each lambda. The cache only
+  -- records complete RHS results for which the fresh counter did not advance.
+  cachedFunctionBody previous current expression = case expression of {
+    XEAbs name body -> do {
+      (,) normalized cache <- cachedFunctionBody previous current body;
+      result <- rewriteUsedFor True (useAbs name normalized);
+      freshPure ((,) result cache)
+    };
+    _ -> cachedDeclarationPass previous current expression
+  };
   normalizeStableRhs :: IntMap StableRhs -> IntMap StableRhs -> XName -> XErased ->
     Fresh ((,) UseTree (IntMap StableRhs));
   normalizeStableRhs previous current name value = let {
@@ -2268,7 +2299,8 @@ module Bootstrap.LLVM.Optimize where {
       then save normalized (StableRhs value normalized)
       else freshPure ((,) normalized current)
     }
-  } in case IM.lookup identity previous of {
+  } in if longDeclarationFunction value then cachedFunctionBody previous current value
+    else case IM.lookup identity previous of {
     Just entry@(StableRhs input normalized) -> if sameStableInput input value
       then save normalized entry else normalize;
     Nothing -> normalize
@@ -2286,6 +2318,14 @@ module Bootstrap.LLVM.Optimize where {
   cachedDeclarationPass :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     Fresh ((,) UseTree (IntMap StableRhs));
   cachedDeclarationPass previous current expression = case expression of {
+    XEAbs _ _ -> if longDeclarationFunction expression then cachedFunctionBody previous current expression
+      else do { normalized <- passOwnedFor True expression; freshPure ((,) normalized current) };
+    XEApp function argument -> if longDeclarationFunction argument then do {
+      fn <- passOwnedFor True function;
+      (,) arg cache <- cachedFunctionBody previous current argument;
+      result <- rewriteUsedFor True (useApp fn arg);
+      freshPure ((,) result cache)
+    } else do { normalized <- passOwnedFor True expression; freshPure ((,) normalized current) };
     XELet _ _ _ -> do {
       (,) pending cached <- cachedDeclarationSpine previous current expression;
       freshPure ((,) (materializePendingWith True (checkedBody pending)) cached)

@@ -1,0 +1,58 @@
+{
+  "format": "split-portable-source-projection-v1",
+  "base": "2ef95f6e8b64c3c39e645d290e6a5edf8328ee41",
+  "platforms": [
+    {
+      "system": "Linux",
+      "python": "3.12.3",
+      "locale_encoding": "UTF-8"
+    },
+    {
+      "system": "Windows",
+      "python": "3.14.0",
+      "locale_encoding": "cp936"
+    }
+  ],
+  "inputs": "Exact Git blobs with core.autocrlf=false on both platforms.",
+  "inventory": "SHA-256 of UTF-8 JSON mapping every projected POSIX-relative path to its file SHA-256, with sorted keys and comma/colon separators.",
+  "checked_scripts": {
+    "crate_workload.py": "f11dfeaf4e613af178a732390a616790668389b03f675297ca2318b1782ecb68",
+    "prepare_workload.py": "78fc0aa3e649e7b682b63a53e3d2c6faa2e88d21d17ab713c9a891432d136222",
+    "split_workload.py": "1b39e70bb4340f03b206b9fb0dba02569acae503b41b10c77c71efd577c6f946"
+  },
+  "workloads": [
+    {
+      "name": "target-frozen103",
+      "source": "13751c08c807a64a5790381f4c14bb085f1da888",
+      "module_count": 103,
+      "manifest_count": 10,
+      "total_files": 114,
+      "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+      "byte_inventory_sha256": "df1e3cb84aecda927ea4a67ce5fa3c282ef7ff7ff31b5151500c27e4b68aead4"
+    },
+    {
+      "name": "target-frozen108",
+      "source": "67261eb15c88d3f88dc1d0906e71467cb5f3a9b3",
+      "module_count": 108,
+      "manifest_count": 10,
+      "total_files": 119,
+      "workload_sha256": "8ef2c9cca550d9384f3abe66728249126379b78c9ffbfec5898364f8e5808efd",
+      "byte_inventory_sha256": "7ce0f94bd3a3a869d470ce39bbe20c1169f662bba37d0f24bc7aaf5872279a8d"
+    },
+    {
+      "name": "target-current-127f915c",
+      "source": "127f915c4e665f6f1206cbdb773d91ec2e353827",
+      "module_count": 108,
+      "manifest_count": 10,
+      "total_files": 119,
+      "workload_sha256": "69336c2834da22374de75c3a95b8ca455541dd58bf13d0311d06963a4afd967c",
+      "byte_inventory_sha256": "e2a42b8166d6b2298f0891beb7309307ce3eac192c7313109e5d791c2286aa1c"
+    }
+  ],
+  "reproduction": [
+    "Check out each source revision with Git newline conversion disabled. Run the updated projection utility on Linux and Windows against the same source tree.",
+    "python tools/performance/full-compiler/split_workload.py --source TARGET_CHECKOUT --output NEW_PROJECTION",
+    "Compare every relative path and file SHA-256 across the two projections, including the package manifests and workload.json.",
+    "From tools/performance/full-compiler, run python -m unittest test_split_workload test_fused_plan."
+  ]
+}

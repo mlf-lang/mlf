@@ -1,0 +1,65 @@
+{
+  "format": "mlf-split-native-foundation-check-v1",
+  "producer_base": "5abcecf3e0be4c819f22ae67a6049ef335f5e09a",
+  "frozen_target": "13751c08c807a64a5790381f4c14bb085f1da888",
+  "flags": {
+    "linux_cpu": 5,
+    "stack_limit_bytes": 8388608,
+    "clang": [
+      "-O2"
+    ]
+  },
+  "baseline": {
+    "command": "mlfpkg --locked build -j1 with split, multi, native and target emlf",
+    "manager_returncode": 1,
+    "failed_job": "library-prelude-mlf-foundation",
+    "worker_exit_status": 139,
+    "wall_seconds": 138.07543869600022,
+    "cpu_seconds": 131.684317,
+    "sampled_tree_peak_rss_bytes": 1996554240,
+    "minimum_host_available_bytes": 47386423296,
+    "report_sha256": "b03b07d7a9d318f1ee7820c24c1700352ac1dc19e10c0e3fbb9c276142a71fa7",
+    "gdb_frame_counts": {
+      ".Lmlf.code.11031": 10,
+      ".Lmlf.force.enter": 19,
+      ".Lmlf.code.11111": 9,
+      ".Lmlf.allocate.thunk.fill.2": 1,
+      ".Lmlf.code.2138": 1,
+      ".Lmlf.code.9944": 1,
+      ".Lmlf.code.9915": 9,
+      ".Lmlf.worker.1198": 9,
+      ".Lmlf.code.10209": 9
+    }
+  },
+  "matched_check": {
+    "procedure": "Keep the two-tool build and its checked dependencies fixed. Recheck Bootstrap.Separate in the stage-one mlf-crates library, emit LLVM through the pinned native request, compile with Clang -O2, and relink only that library into emlf. Run native and hosted emlf build --emit checked on the original foundation specification with separate empty query directories.",
+    "native_abi_contract_equal": true,
+    "unmodified_native_emlf_sha256": "8f5a2bc36d0c5ef40cd9dcaf09517a8b5b403b564efd5fc6fef2b18be7c50873",
+    "native_emlf_sha256": "688a647fa8218c1da8599de2569b827c48554203fd359f296133bd3fa50d1d54",
+    "hosted_emlf_sha256": "eadf917813e4f2cdbe248dbc45cd4b2844f8635feac2c27441f7cea2a6a28107",
+    "library_source_sha256": "c2ebce5c3098645c7edb638be897abed7d82af801bb4bcae14d32399f60e9b97",
+    "emitted_library_llvm_sha256": "6a7891847feb60ef56ddc8835164f40b364650a7fb69a6c1963e271433183e6a",
+    "outputs": {
+      "native": {
+        "mlfci": "4c006db773e4d2abbde68cf9daa2eee6876ef44f8817712aba87676d3b177264",
+        "mlfco": "9ab1ba47ae197cc3067c4429733a621d886174dd23e463581231d1183d44690f"
+      },
+      "control": {
+        "mlfci": "4c006db773e4d2abbde68cf9daa2eee6876ef44f8817712aba87676d3b177264",
+        "mlfco": "9ab1ba47ae197cc3067c4429733a621d886174dd23e463581231d1183d44690f"
+      }
+    },
+    "native": {
+      "wall_seconds": 20.19,
+      "cpu_seconds": 20.17,
+      "peak_individual_rss_kib": 613984
+    },
+    "control": {
+      "wall_seconds": 0.88,
+      "cpu_seconds": 0.87,
+      "peak_individual_rss_kib": 96000
+    }
+  },
+  "regression_tests": "1032 ordered SCC and reach comparisons, query DAG and package controls passed",
+  "scope": "The candidate result covers the first scheduled dependency. A new complete native cold build is required for the end-to-end comparison."
+}

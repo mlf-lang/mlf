@@ -182,6 +182,40 @@ withContext action = Sys.withScratch (\dir -> do
  windows <- O.isWindows
  action (Context dir manager compiler (dir ++ "/build output") windows))
 
+-- Recording a complete library closure cannot override a caller-supplied
+-- object pin. Run the real CLI for both the matching and mismatching cases.
+retainedLibraryPins c saved = do
+ let metadata = J.getText "metadata" "" (crateRow "message/0.1.0/library" saved)
+ let object = Artifact.objectPath metadata
+ digest <- fileDigest object
+ wrong <- fileDigest metadata
+ H.assert (S.not (eqString digest wrong)) "fixture checked body and metadata have the same digest"
+ let tool = J.get "compiler" (J.get "toolchain" saved)
+ let builtin = output c ++ "/cache/.queries/builtin-prelude/" ++ J.getText "sha256" "" tool ++ "/unit"
+ let check label pin good = do
+      let dir = work c ++ "/retained-pin-" ++ label
+      O.mkdir (dir ++ "/queries")
+      let spec = dir ++ "/crate.spec"
+      let source = work c ++ "/app/greeting/Greeting.emlf"
+      writeFile spec (B.pack ["MLF-CRATE-1", "greeting/0.1.0/library", "", "false", B.pack [B.pack ["Greeting", source]], B.pack [metadata], dir ++ "/queries", builtin])
+      let contract = dir ++ "/contract.json"
+      let proof = dir ++ "/closure.json"
+      let request = dir ++ "/request.json"
+      J.write request (obj [field "format" (text "mlf-native-request-v1"), field "kind" (text "library"), field "identity" (text digest), field "contract" (text contract), field "checked_closure" (obj [field object (text pin)])])
+      code <- O.exec dir [compiler c, "build", "--emit", "library-llvm", spec, "-o", dir ++ "/unit", "--native-request", request, "--closure-report", proof] "" (dir ++ "/library.ll") (dir ++ "/stderr") 1800
+      if good then do
+       H.assert (code == 0) "matching retained library pin was rejected"
+       actual <- J.read proof
+       H.assert (J.equal (J.get object (J.get "checked_closure" actual)) (text digest)) "recorded dependency pin changed"
+       else do
+        err <- readFile (dir ++ "/stderr")
+        llvm <- readFile (dir ++ "/library.ll")
+        hasContract <- fileExists contract
+        hasProof <- fileExists proof
+        H.assert (code /= 0 && H.contains "explicit pin" err && eqString llvm "" && S.not hasContract && S.not hasProof) "mismatching retained library pin produced native output"
+ check "valid" digest True
+ check "invalid" wrong False
+
 buildCases :: Context -> String -> IO ()
 buildCases c root = do
  let dir = work c
@@ -191,7 +225,13 @@ buildCases c root = do
  initial <- report c
  H.assert (S.all (\row -> S.not (J.getBool "cached" True row)) (J.values (J.get "builds" initial))) "first package build reused an artifact"
  let fused = J.getBool "compiler-fused-codegen" False (J.get "toolchain" initial)
- H.assert (S.not fused || (S.length (compilerCommands "llvm" initial) == 1 && S.length (compilerCommands "checked" initial) == 2 && S.null (compilerCommands "interface" initial))) "cold executable did not use one fused invocation while preserving library compilation"
+ let strategy = S.head (J.values (J.get "build_strategies" initial))
+ let retained = J.getBool "compiler-retained-library" False (J.get "toolchain" initial) && eqString (J.getText "link-mode" "" strategy) "native"
+ let libraries = compilerCommands "library-llvm" initial
+ let checked = compilerCommands "checked" initial
+ let libraryRoute = if retained then S.null checked && S.length libraries == 2 && S.all (\row -> S.elem eqString "--closure-report" (J.getStrings "argv" row)) libraries else S.length checked == 2
+ H.assert (S.not fused || (S.length (compilerCommands "llvm" initial) == 1 && libraryRoute && S.null (compilerCommands "interface" initial))) "cold package used unexpected compiler stages"
+ if retained then retainedLibraryPins c initial else ioReturn ()
  H.assert (S.not fused || S.all (\row -> eqString (J.getText "cache_source" "" (J.get "queries" row)) "retained-root") (J.values (J.get "codegen" initial))) "cold emission did not consume its retained checked-root result"
  S.mapM_ (\row -> do
   detailed <- J.read (J.getText "query_report" "" row)
@@ -202,7 +242,7 @@ buildCases c root = do
  expect c ((:) "build" []) True ""
  cached <- report c
  H.assert (S.all (J.getBool "cached" False) (J.values (J.get "builds" cached))) "unchanged package build missed cache"
- H.assert (S.all (\flag -> S.null (compilerCommands flag cached)) ["checked", "llvm", "interface"]) "cached package build unnecessarily invoked the compiler"
+ H.assert (S.all (\flag -> S.null (compilerCommands flag cached)) ["checked", "llvm", "interface", "library-llvm"]) "cached package build unnecessarily invoked the compiler"
  H.assert (S.all (\row -> let queries = J.get "queries" row in J.getBool "outer_cached" False queries && J.equal (J.get "inferred_groups" queries) (J.num 0) && J.equal (J.get "reused_groups" queries) (J.get "group_count" queries)) (J.values (J.get "crates" cached))) "outer artifact hits did not normalize query summary counters"
  H.assert (S.all (\row -> let validation = J.get "validation" row in J.getBool "outer_cached" False validation && S.not (J.getBool "root_checked" True validation) && J.equal (J.get "checked_objects" validation) (J.num 0) && J.equal (J.get "reused_objects" validation) (J.get "object_count" validation)) (J.values (J.get "crates" cached))) "outer artifact hits misreported independent object checks"
  passed "content-addressed no-op build"

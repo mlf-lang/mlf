@@ -73,6 +73,8 @@ def main():
     p.add_argument('--checked-prefix',type=Path);p.add_argument('--reference-prefix',type=Path)
     p.add_argument('--fused-plan', action='store_true',
                    help='Use the single-CPU native comparison with package library boundaries.')
+    p.add_argument('--match-split-endpoint', action='store_true',
+                   help='Use the production executable crate identity and compile its runtime inside the timed direct link.')
     p.add_argument('--audit-guard',action='store_true',help='Log existing guard kill attempts; resource limits and kill behavior are unchanged.')
     p.add_argument('--wall-seconds', type=int, default=DEFAULT_WALL_SECONDS,
                    help='Wall-time limit per endpoint (default: %(default)s seconds).')
@@ -82,6 +84,8 @@ def main():
         p.error('--wall-seconds must be positive')
     if a.fused_plan and (a.lane not in ('mlf-native', 'ghc-native') or a.reference_prefix or a.checked_prefix):
         p.error('--fused-plan requires a fresh native lane without a staged checked prefix')
+    if a.match_split_endpoint and (not a.fused_plan or a.lane != 'mlf-native'):
+        p.error('--match-split-endpoint requires --fused-plan and --lane mlf-native')
     w=json.loads(a.workload.read_text());setup=json.loads(a.setup.read_text());out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     hp=ROOT/'tools/performance/a1-private-index/helper.py';H=types.ModuleType('guard');H.__file__=str(hp);exec(compile(hp.read_bytes(),str(hp),'exec'),H.__dict__)
     limits={'address_space_per_process_bytes':6*1024**3,'disk_free_floor_bytes':5*1024**3,'host_available_floor_bytes':3*1024**3,'max_work_bytes':4*1024**3,'process_tree_rss_bytes':5*1024**3,'wall_seconds':a.wall_seconds}
@@ -108,6 +112,15 @@ def main():
                     path = Path(str(reference) + suffix)
                     inputs[str(path)] = H.sha(path)
             job={'lane':a.lane,'output':str(out),'setup':setup,'producer':str(a.producer.resolve()),'source_roots':roots,'wrapper':str(wrapper)}
+            if a.match_split_endpoint:
+                from prepare import runtime_command
+                producer_source = a.producer_source.resolve()
+                job['runtime_compile_argv'] = runtime_command(setup['clang'], producer_source,
+                                                             setup['runtime_cflags'], out / 'runtime.o')
+                runtime_inputs = [path for path in sorted((producer_source / 'runtime').iterdir())
+                                  if path.suffix in {'.c', '.h'} and path.is_file()]
+                runtime_inputs.append(HERE.parent / 'compiler-shapes/prepare.py')
+                inputs.update({str(p): H.sha(p) for p in runtime_inputs})
             if a.lane.startswith('mlf-'):
                 job['crate_cli'] = crate_cli.detect(a.producer / 'bin/emlf')
             if a.fused_plan:
@@ -120,8 +133,8 @@ def main():
                 job['cpu'] = min(os.sched_getaffinity(0))
                 job['fused_plan'] = True
                 record.update(cpu=job['cpu'], endpoint='crate-plan-v1')
-                rows, manifests = fused_plan.partition(source, w)
-                pinned = [HERE/'fused_plan.py', *manifests, Path(setup['ghc']).resolve(),
+                rows, manifests = fused_plan.partition(source, w, production_target=a.match_split_endpoint)
+                pinned = [HERE/'fused_plan.py', HERE/'crate_workload.py', *manifests, Path(setup['ghc']).resolve(),
                           Path(setup['clang']).resolve(), Path(setup['runtime']),
                           *(Path(setup['builtin'] + ext) for ext in ('.mlfci', '.mlfco'))]
                 if a.lane == 'mlf-native':
@@ -143,6 +156,12 @@ def main():
             cmd=[sys.executable,'-B',ROOT/'tools/performance/process-spawn/with_scope.py',sys.executable,'-B',HERE/'worker.py','--job',out/'job.json']
             result=H.Runner(out,limits).run(cmd,source,out/'command',timed=True);record['commands'].append(result);save()
             stages=H.load(out/'stages.json');H.require(stages['complete'] and all(x['exit_code']==0 for x in stages['stages']),'complete endpoint stages');record['stages']=stages['stages']
+            if a.match_split_endpoint:
+                H.require([stage['name'] for stage in stages['stages']] ==
+                          ['source-to-llvm', 'llvm-to-object', 'runtime-object', 'native-link'],
+                          'fresh runtime compilation before linking')
+                record['runtime_object_sha256'] = H.sha(out / 'runtime.o')
+                record['root_crate'] = crates[-1]['id']
             if a.fused_plan:
                 H.require(stages['cpu_affinity'] == [job['cpu']], 'worker and descendants pinned to the selected CPU')
             if a.fused_plan and a.lane == 'mlf-native':

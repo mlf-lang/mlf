@@ -1,0 +1,330 @@
+{
+  "format": "mlf-native-checked-crate-source-workers-v1",
+  "allocation_profile": {
+    "path": "tools/performance/full-compiler/evidence/split-native-checked-crate-allocation-profile.json",
+    "sha256": "0c894e85bde0dc166d8463b480852f1b065c8f01c2c23a565a41c68b550b67f5",
+    "producer": "1cb4194de9a4f059729b9a51a7e74eeebbf16770",
+    "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+    "native_elf_sha256": "f036058457bf8e037f0d4f4e47d8f84c28758a6f11856f916fc3a2c1ff74f265",
+    "perf_data_sha256": "92e26fe30165d12c99589d440bf910cb58121b308ff7703b98c26acc54b13db5"
+  },
+  "samples": {
+    "all_samples": 8254,
+    "collector_self_samples": 5703,
+    "definition": "For each collector self sample, walk outward to the first generated .worker.N frame. A worker may appear above other generated callbacks or runtime operations. The counts measure sampled time within those stacks. Workers with local hints retain their linker names.",
+    "largest_25": [
+      {
+        "worker": "mlf-inference/.Lmlf.worker.3157",
+        "source_module": "Bootstrap.Graph",
+        "binding": "validateGraph",
+        "gc_samples": 413
+      },
+      {
+        "worker": null,
+        "gc_samples": 331
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.6376",
+        "source_module": "Bootstrap.Bitstream",
+        "binding": "planOne",
+        "gc_samples": 264
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.1307",
+        "source_module": "Bootstrap.Separate",
+        "binding": "canonicalFingerprintBlock",
+        "gc_samples": 196
+      },
+      {
+        "worker": "mlf-language-core/.Lmlf.worker.152",
+        "source_module": "Bootstrap.Data",
+        "binding": "identifierTail",
+        "gc_samples": 194
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.6037",
+        "local_hint": "separateLocal75",
+        "gc_samples": 129
+      },
+      {
+        "worker": "mlf-inference/.Lmlf.worker.3665",
+        "source_module": "Bootstrap.Graph",
+        "binding": "rebind",
+        "gc_samples": 119
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.6354",
+        "source_module": "Bootstrap.Bitstream",
+        "binding": "planEntry",
+        "gc_samples": 99
+      },
+      {
+        "worker": "mlf-foundation/.Lmlf.worker.1806",
+        "source_module": "Bootstrap.IntTree",
+        "binding": "nomatch",
+        "gc_samples": 95
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.6312",
+        "source_module": "Bootstrap.Bitstream",
+        "binding": "internNodeKey",
+        "gc_samples": 91
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.27140",
+        "local_hint": "separateLocal7",
+        "gc_samples": 80
+      },
+      {
+        "worker": "mlf-foundation/.Lmlf.worker.1751",
+        "source_module": "Bootstrap.IntMap",
+        "binding": "lookupTree",
+        "gc_samples": 79
+      },
+      {
+        "worker": "mlf-xmlf/.Lmlf.worker.285",
+        "source_module": "Bootstrap.X.Type",
+        "binding": "kindIn",
+        "gc_samples": 77
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.1333",
+        "source_module": "Bootstrap.Separate",
+        "binding": "canonicalFingerprintText",
+        "gc_samples": 74
+      },
+      {
+        "worker": "mlf-foundation/.Lmlf.worker.718",
+        "source_module": "Bootstrap.Map",
+        "binding": "lookup",
+        "gc_samples": 71
+      },
+      {
+        "worker": "mlf-inference/.Lmlf.worker.10717",
+        "source_module": "Bootstrap.Elaborate",
+        "binding": "elaborateWithinScoped",
+        "gc_samples": 70
+      },
+      {
+        "worker": "mlf-foundation/.Lmlf.worker.2016",
+        "source_module": "Bootstrap.IntSet",
+        "binding": "foldBitmap",
+        "gc_samples": 67
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.6185",
+        "source_module": "Bootstrap.Bitstream",
+        "binding": "planText",
+        "gc_samples": 66
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.16379",
+        "local_hint": "separateLocal21",
+        "gc_samples": 64
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.16664",
+        "source_module": "Bootstrap.Bitstream",
+        "binding": "packedField",
+        "gc_samples": 61
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.5999",
+        "source_module": "Bootstrap.Bitstream",
+        "binding": "tryAtom",
+        "gc_samples": 61
+      },
+      {
+        "worker": "mlf-foundation/.Lmlf.worker.529",
+        "source_module": "Bootstrap.Map",
+        "binding": "insertWith",
+        "gc_samples": 55
+      },
+      {
+        "worker": "mlf-xmlf/.Lmlf.worker.902",
+        "source_module": "Bootstrap.X.Syntax",
+        "binding": "equalName",
+        "gc_samples": 53
+      },
+      {
+        "worker": "mlf-crates/.Lmlf.worker.6245",
+        "source_module": "Bootstrap.Bitstream",
+        "binding": "compareEntry",
+        "gc_samples": 51
+      },
+      {
+        "worker": "mlf-xmlf/.Lmlf.worker.199",
+        "source_module": "Bootstrap.X.Type",
+        "binding": "compareTyVar",
+        "gc_samples": 50
+      }
+    ],
+    "remaining_samples": 2793,
+    "checked_object_code": {
+      "mlf-crates": {
+        "llvm_sha256": "ec66af90603230647bee7985602f933e6d33383f581724379a96766c79aabb80",
+        "metadata_sha256": "15793647206d6d8ab9a662ebd469f7cf402df59c5502d0250f47135d9556dd5f"
+      },
+      "mlf-foundation": {
+        "llvm_sha256": "1e3dc5c5117145aa30103046fc308f7a57c54c75ccef64dd6e393fbd2cad7776",
+        "metadata_sha256": "3a3557f895500f599a950ba821508a6ae27d0b33cb9b3a47d979e302e642d6a2"
+      },
+      "mlf-inference": {
+        "llvm_sha256": "101a6b77300f5eea998b50f945206c7646f4c8826ecd5738e294637b904bef1b",
+        "metadata_sha256": "72c39222ec613248a80f7fcf44cae7519a6f97b346c969323a3dae50a8944512"
+      },
+      "mlf-language-core": {
+        "llvm_sha256": "d289d1d7ee28fed00d30deda7e29b8caf5b2bb7eb1e7dc2a923db021589b7000",
+        "metadata_sha256": "5623bf61a6114841a4fcac4e8916b71b4f28bcccde7dd453828114ac2327252f"
+      },
+      "mlf-xmlf": {
+        "llvm_sha256": "48bd3c8f30f0cfaf27de56626ef6a7a46cf831afb760725425b6d76cc3399980",
+        "metadata_sha256": "3d8b7aed1daeeb0a056367ca33def4e2a791ce3946a4dc94885b839d5984f48a"
+      }
+    }
+  },
+  "graph_population": {
+    "compiler": "GHC-hosted diagnostic build of the same producer sources",
+    "source_path": "libraries/mlf-inference/Bootstrap/Graph.hs",
+    "source_sha256": "c59f150dd753b7e18df67d6ea0509e35ef45277949abb46f58bbf955eab5e11b",
+    "checked_output_same_path_oracle": {
+      "checked": {
+        "mlfci": "2940e1365c4496be3c6ef490e2008043d1be3f47eb61e013f147a7c72a9a4e33",
+        "mlfco": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+        "queries": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0"
+      },
+      "payloads": 3214,
+      "query_set_sha256": "e24dd3c7e73fea9aa45184ad66aa71edbc38e5e5ce21cd62c711c1072e6ee87a"
+    },
+    "dense_calls": 5759,
+    "sparse_calls": 0,
+    "node_visits": 3224283,
+    "max_nodes": 64917,
+    "sum_dense_key_spans": 5561777,
+    "nodes_by_graph_size": {
+      "1025+": {
+        "calls": 603,
+        "nodes": 2627924
+      },
+      "17-64": {
+        "calls": 944,
+        "nodes": 35533
+      },
+      "2-4": {
+        "calls": 725,
+        "nodes": 2218
+      },
+      "257-1024": {
+        "calls": 782,
+        "nodes": 415856
+      },
+      "5-16": {
+        "calls": 1741,
+        "nodes": 15493
+      },
+      "65-256": {
+        "calls": 964,
+        "nodes": 127259
+      }
+    },
+    "definition": "One observation per demanded validateGraph dispatch. Node visits sum the live nodes at dispatch. A key span is high minus low plus one. Both the diagnostic and untouched producer used identical input and output paths and empty query directories for the exact output comparison.",
+    "compiler_shapes": {
+      "rank2_arguments-8": {
+        "calls": {
+          "dense": 22
+        },
+        "nodes": {
+          "dense": 1498
+        },
+        "max_nodes": 425,
+        "source": "2c8de700badf2ef528829eb469f36197cfe5cd331ee170887bafb1c2cbcf2ab8"
+      },
+      "rank2_arguments-32": {
+        "calls": {
+          "dense": 58
+        },
+        "nodes": {
+          "dense": 4078
+        },
+        "max_nodes": 1553,
+        "source": "5bcd938f05b7d1b279b316737ce29c19ef2bba923149795dde5c68746d353886"
+      },
+      "nested_poly_types-8": {
+        "calls": {},
+        "nodes": {},
+        "max_nodes": 0,
+        "source": "6762bd77bb76fe04d9341878e1478c3d6f7d19f7141ef665b4d63e55f08b3014"
+      },
+      "nested_poly_types-32": {
+        "calls": {},
+        "nodes": {},
+        "max_nodes": 0,
+        "source": "0db860d9a3728ad316274f2a8e52a3a18c34761d631234cbb967ae1650398384"
+      },
+      "recursive_ring-8": {
+        "calls": {},
+        "nodes": {},
+        "max_nodes": 0,
+        "source": "fb92c64f340dd73d1c93c387e178b6b8e18b9bbaa3f2a19a8fd1d523d4e3388e"
+      },
+      "recursive_ring-32": {
+        "calls": {},
+        "nodes": {},
+        "max_nodes": 0,
+        "source": "d1615a08543f5e5e53d3f851cbbcb1fdc2df8b2759e231ab89e0a4d7071087c2"
+      },
+      "local_recursive_checks-8": {
+        "calls": {
+          "dense": 44
+        },
+        "nodes": {
+          "dense": 28437
+        },
+        "max_nodes": 4882,
+        "source": "5bed63203711d255d8ca9746a1352958a4c8a39215665fedd575f64d907f2788"
+      },
+      "local_recursive_checks-32": {
+        "calls": {
+          "dense": 44
+        },
+        "nodes": {
+          "dense": 203928
+        },
+        "max_nodes": 40033,
+        "source": "dd1bff291210c3b65cd214ffd2dee278852f2af956b4e0c21844c14b4ea6f615"
+      },
+      "ordinary_monadic_fold-8": {
+        "calls": {
+          "dense": 43
+        },
+        "nodes": {
+          "dense": 5672
+        },
+        "max_nodes": 1674,
+        "source": "0738fe096a8192e8e72e5f549fa513419231611ad78beb93361370f44a74b9c6"
+      },
+      "ordinary_monadic_fold-32": {
+        "calls": {
+          "dense": 43
+        },
+        "nodes": {
+          "dense": 5672
+        },
+        "max_nodes": 1674,
+        "source": "124a16b0b1b86a91c75b08decdb1c6f13c3e31f81c7afd6c37b89921b13cfdd9"
+      }
+    }
+  },
+  "source_receipts_sha256": {
+    "sampled_worker_table": "8a4037a4c749429113ce00ee1921cdcbc57b81854e7dc79a8b91698d7f5db370",
+    "emitted_worker_names": "4938836f3045fa8587d49d1927ad89483bed118dcb1035c5b98274d761580166",
+    "graph_and_shapes": "2b87a737746f6ca69b861e7b032d86634462e6244343cf28efb012dbed0a7aa5"
+  },
+  "reproduction": [
+    "Use the referenced allocation receipt to reconstruct the producer, frozen target, checked-crate inputs, perf data and address mapping. Repeat the cold split build of both tools and verify the linked emlf hash.",
+    "In a diagnostic GHC-only overlay of Bootstrap.LLVM.Codegen, trace the XName numeric identity and unpacked hint in workerSymbol while returning the original string. In Bootstrap.LLVM.Optimize, retain the old XName hint when allocating a fresh identity while renaming local and recursive binders. Preserve the original identity sequence.",
+    "For each named owner, rerun emlf build --emit library-llvm METADATA --native-request REQUEST with a disposable contract output. Hash the entire emitted LLVM stream and compare it byte for byte with the ordinary split build before using the traced names. Use the source identity hints only in the owning crate.",
+    "For a separate GHC-only build, add a Debug.Trace.trace wrapper to the two branches of Bootstrap.Graph.validateGraph. On each demanded branch record the route returned by denseBounds, IM.size (nodes graph), IM.size (links graph), and the dense key span or zero for sparse. Return the ordinary validation result. Run emlf build --emit checked on the frozen mlf-crates request and compare all checked outputs and the sorted query payload digests with the untouched GHC-hosted producer at the same paths.",
+    "Generate the five listed families at sizes 8 and 32 with tools/performance/compiler-shapes/generate.py. Check each Main against the same prepared builtin via the checked-crate endpoint. For every shape compare checked interface and object hashes with the untouched producer at the same paths. These inputs measure dispatch population; they do not measure compilation speed."
+  ]
+}

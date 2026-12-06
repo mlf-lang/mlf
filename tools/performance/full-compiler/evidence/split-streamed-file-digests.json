@@ -1,0 +1,185 @@
+{
+  "baseline": "36024a1488f49df5288dc638bb507bd2f29ef4cd",
+  "cpu": 5,
+  "compiler": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+  "flags": [
+    "-O2",
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror"
+  ],
+  "cases": [
+    {
+      "artifact": "de3ed49081bcf8efaec8874b08242c948ddb7f9b3c0cf9efb74d270ce19ecad8/library.ll",
+      "bytes": 81694264,
+      "sha256": "2e23bacde331b8755ee02336d1e1643bd600919124dac728b63475afbb649755",
+      "mode": "file",
+      "repeats_per_leg": 2,
+      "legs": [
+        {
+          "arm": "A",
+          "wall_seconds": 0.1946918705000371,
+          "cpu_seconds": 0.1943789999999999
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.04518395850004708,
+          "cpu_seconds": 0.044888500000000026
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.04528933999995388,
+          "cpu_seconds": 0.04500000000000018
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.19938156149987663,
+          "cpu_seconds": 0.19291699999999992
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.045321724499899574,
+          "cpu_seconds": 0.04502799999999976
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.19657649249984388,
+          "cpu_seconds": 0.19620150000000003
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.19700550800007477,
+          "cpu_seconds": 0.1966769999999999
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.04485988050009837,
+          "cpu_seconds": 0.04456150000000031
+        }
+      ],
+      "baseline_over_candidate": 4.359879522990181,
+      "geometric_mean_wall_seconds": {
+        "A": 0.1969067890516267,
+        "B": 0.04516335554992127
+      }
+    },
+    {
+      "artifact": "73a87a7569bd69b67478eceefc951c18f8d01a66551a2e1da2c983ecf142bda0/unit.mlfco",
+      "bytes": 4257185,
+      "sha256": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+      "mode": "file",
+      "repeats_per_leg": 8,
+      "legs": [
+        {
+          "arm": "A",
+          "wall_seconds": 0.010551959249994525,
+          "cpu_seconds": 0.010334500000000031
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.0025735582499919474,
+          "cpu_seconds": 0.002438125000000013
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.0025387476250102736,
+          "cpu_seconds": 0.002401249999999952
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.010718472874998497,
+          "cpu_seconds": 0.010470624999999997
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.002622593375008364,
+          "cpu_seconds": 0.0024818749999999737
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.0106356151250111,
+          "cpu_seconds": 0.010383625000000007
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.010682520624982317,
+          "cpu_seconds": 0.010449500000000042
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.0026256412500060833,
+          "cpu_seconds": 0.002488124999999952
+        }
+      ],
+      "baseline_over_candidate": 4.110982453166285,
+      "geometric_mean_wall_seconds": {
+        "A": 0.010646959275238224,
+        "B": 0.002589881955598696
+      }
+    },
+    {
+      "artifact": "73a87a7569bd69b67478eceefc951c18f8d01a66551a2e1da2c983ecf142bda0/unit.mlfco",
+      "bytes": 4257185,
+      "sha256": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+      "mode": "bytes",
+      "repeats_per_leg": 8,
+      "legs": [
+        {
+          "arm": "A",
+          "wall_seconds": 0.0034421937500042077,
+          "cpu_seconds": 0.0032839999999999397
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.003499850374964808,
+          "cpu_seconds": 0.0033478750000000695
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.003597707374979109,
+          "cpu_seconds": 0.003404749999999984
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.0037146464999864293,
+          "cpu_seconds": 0.003528125000000014
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.0035309584999936305,
+          "cpu_seconds": 0.0033743749999999434
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.003496724374997484,
+          "cpu_seconds": 0.0033335000000000864
+        },
+        {
+          "arm": "A",
+          "wall_seconds": 0.003739860624989433,
+          "cpu_seconds": 0.0035623749999999996
+        },
+        {
+          "arm": "B",
+          "wall_seconds": 0.0035234650000006695,
+          "cpu_seconds": 0.003354749999999976
+        }
+      ],
+      "baseline_over_candidate": 1.0164427743456126,
+      "geometric_mean_wall_seconds": {
+        "A": 0.003595981139640763,
+        "B": 0.003537809732531043
+      }
+    }
+  ],
+  "method": "Single vCPU. Real admitted crate cache files, resident after independent SHA-256 verification. A is the parent tree and B the candidate tree. Each reported leg includes repeated executions of the same host probe; time per hash includes opening and reading the file.",
+  "probe": "tests/shared-host/DigestProbe.c linked with runtime/mlf_process_supervisor.c; use file path for streaming or --bytes file for the byte-array control.",
+  "correctness": "tests/shared-host/test-digest.py passed independently with Clang 18 and GCC. Both native dispatch and forced portable paths match hashlib for file and byte-array inputs. Negative controls cover missing files, directories and embedded NULs.",
+  "raw_study_sha256": "94723a2f3344237d2c72798351f47877115c8d4dde8a952e6272db95700f7e75",
+  "positive_inputs_per_variant": 18,
+  "candidate_source_tree": "5dd553d30d0f3b7eaa94324e2600fef9b7985b0c",
+  "published_code_commit": "7a1887a3228f022f4d6f9fa11aa9d42274b08b73",
+  "published_source_tree": "a4c67845d5ac775780e0cdd6d7189f7e23bb9a03",
+  "source_equivalence": "The exact measured tree 5dd553d30d0f3b7eaa94324e2600fef9b7985b0c differs from the published source only in the three upstream CI test/handoff files from #97."
+}

@@ -125,30 +125,36 @@ def check_package_dependencies(runner, tools, root, clang, gc):
 
     branch = manifest('branch', library={'modules': {'Branch': 'Branch.emlf'}})
     (branch.parent / 'Branch.emlf').write_text(
-        'module Branch (choose) where\nchoose p x y = if p then x else y\n')
+        'module Branch (choose, chooseLast, remainder) where\n'
+        'choose p x y = if p then x else y\nchooseLast p x y = if p then y else x\n'
+        'remainder = remInt\n')
     walk = manifest('walk', library={'modules': {'Walk': 'Walk.emlf'}},
                     dependencies={'branch': {'path': '../branch'}})
     (walk.parent / 'Walk.emlf').write_text(
-        'module Walk (walk) where\nimport Branch (choose)\n'
+        'module Walk (walk, nested, offset) where\nimport Branch (choose, chooseLast, remainder)\n'
+        'offset n = remainder (subInt n 19) 7\n'
         'walk n = choose (ltInt 0 n) (walk (subInt n 1)) '
-        '(choose (eqInt n 0) 13 (quotInt 1 n))\n')
+        '(choose (eqInt n 0) 13 (quotInt 1 n))\n'
+        'nested n = choose (ltInt 0 n) '
+        '(chooseLast (eqInt n 1) (nested (subInt n 1)) 29) (quotInt 1 n)\n')
     probe = manifest('tail-probe', executables={'probe': {'main': 'Main.emlf'}},
                      dependencies={'walk': {'path': '../walk'}})
     (probe.parent / 'Main.emlf').write_text(
-        'module Main where\nimport Walk (walk)\nmain = printInt (walk 50000)\n')
+        'module Main where\nimport Walk (walk, nested, offset)\n'
+        'main = printInt (addInt (addInt (walk 50000) (nested 100000)) (offset 17))\n')
     output = work / 'tail-build'
     result = json.loads(package('tail-wrapper-build', probe, shared, output, 'build').read_text())
-    runner.run('tail-wrapper-execute', [output / 'bin/probe'], expected=b'13\n')
-    # This tiny consumer owns one recursive function. A correct answer alone
-    # can also be produced by a stack-growing indirect application.
+    runner.run('tail-wrapper-execute', [output / 'bin/probe'], expected=b'40\n')
+    # Both recursive workers must compile to bounded native tail calls.
     inventory = Path(result['codegen'][0]['query_report']).parent / 'native-plan.json'
     provider = next(dep for dep in json.loads(inventory.read_text())['dependencies']
                     if dep['crate_id'] == 'walk/0.1.0/library')
     llvm = Path(provider['object']['path']).with_name('library.ll').read_text()
     workers = re.findall(r'^define private ptr (@mlf\.worker\.\d+)\([^\n]*\{\n(.*?)^\}',
                          llvm, re.MULTILINE | re.DOTALL)
-    check(any('musttail call ptr ' + name + '(' in body for name, body in workers),
-          'cross-crate branch wrapper hid the recursive worker tail call')
+    check(sum('musttail call ptr ' + name + '(' in body for name, body in workers) >= 2,
+          'a cross-crate branch wrapper hid a recursive worker tail call')
+    check('srem i64' in llvm, 'the imported remainder was left as an opaque factory argument')
 
     # Shared-Haskell-v1 native crates resolve (||) and (&&) to MLF.Primitive.
     # Verify chained recursive calls become O(1)-stack musttail workers while

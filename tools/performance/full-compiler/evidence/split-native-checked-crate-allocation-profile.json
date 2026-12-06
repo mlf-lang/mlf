@@ -1,0 +1,849 @@
+{
+  "format": "mlf-native-checked-crate-allocation-profile-v1",
+  "public_performance_change": "c568c5be8a92b90a0b0caf9647415b81137630b6",
+  "measured_producer": "1cb4194de9a4f059729b9a51a7e74eeebbf16770",
+  "target_revision": "13751c08c807a64a5790381f4c14bb085f1da888",
+  "workload_sha256": "b39af1babdf892172d4e7d52c7d5dcaae3745528eb7b92145e549b63a585a84b",
+  "workload": "frozen 103-module emlf target",
+  "action": {
+    "crate": "mlf-crates/0.3.0/library",
+    "module_count": 25,
+    "modules": [
+      {
+        "module": "Bootstrap.ArtifactStorage",
+        "sha256": "25c3e91db7e1084d5b967fbc63bbb058dcc01996f71575f4e62eda40c33aeca8"
+      },
+      {
+        "module": "Bootstrap.ArtifactStructure",
+        "sha256": "4ca2d1a68905bde0cf7293ab310678fe08e65d49cee54a8bf4a03207373896c0"
+      },
+      {
+        "module": "Bootstrap.Bitstream",
+        "sha256": "bbf11212701fac17dd95508ddeb6c58c45d24b67218ded97e9d1beffede214b5"
+      },
+      {
+        "module": "Bootstrap.BuiltinPreludeContext",
+        "sha256": "9a0ce32d9ce0b4138a73f4baa4c25ea596e89a3ba2ee6f4c3f43bd63623d6bee"
+      },
+      {
+        "module": "Bootstrap.BuiltinPreludeLiteral",
+        "sha256": "33793b15dda50dabb9ebc1584b1fa1257201b859dbd9a29cd0d1415e0d65d23b"
+      },
+      {
+        "module": "Bootstrap.Compiler",
+        "sha256": "0cbd61da6dade620fabd4214e7e1d3778765cb16234d7e58cb67bed031486b24"
+      },
+      {
+        "module": "Bootstrap.Crate",
+        "sha256": "2a2fbadc0a4aa32e1c9aca5be345057e7e8e78ea11617a64f352163e65524bf5"
+      },
+      {
+        "module": "Bootstrap.CrateArtifact",
+        "sha256": "f2d42cc00fe9b69ef3f7304f1987c9c315664457ba0b993b2f4bb8ac595728d1"
+      },
+      {
+        "module": "Bootstrap.CrateCodegen",
+        "sha256": "afcd392bcec11f03bbd1263368069d6eb11fea0ee2072b2fd689777510983ba0"
+      },
+      {
+        "module": "Bootstrap.CrateGraph",
+        "sha256": "ff10a6aa9b3218a0e10c49e0221b16f6c9428bf66a257a6f9add436fcae9a249"
+      },
+      {
+        "module": "Bootstrap.CrateQuery",
+        "sha256": "b074d04015995588efca3421638d6eec9198b6b4dfb3bac92a303bea3036e1ce"
+      },
+      {
+        "module": "Bootstrap.CrateSession",
+        "sha256": "c281b935f8e9a223c023d726214720af33d90740981aae3957de5bb7835b12b8"
+      },
+      {
+        "module": "Bootstrap.GroundProofEdit",
+        "sha256": "e7580feea8179e4436617e24f97037be8de28be217af57b475fe0e8d0d8c1e67"
+      },
+      {
+        "module": "Bootstrap.ImportParameters",
+        "sha256": "e6f840d764e3f07f74fa532b151f8cfb890b7ddb0d1035e062cac299da460954"
+      },
+      {
+        "module": "Bootstrap.ImportedRoot",
+        "sha256": "bb5ff37e4e824b125ea63dd971cf4f79d715f0100657360ae181e6ad52a0521b"
+      },
+      {
+        "module": "Bootstrap.InferenceUnit",
+        "sha256": "9686e9fdfef3603729201161caa472bb0caf89bca027ac11dd0d7b492f08978d"
+      },
+      {
+        "module": "Bootstrap.NativeCrate",
+        "sha256": "42df8b7bc763c82936e479b30e4664e20c3161f62f00018fc0e1956d1c75ccc6"
+      },
+      {
+        "module": "Bootstrap.OpenFragment",
+        "sha256": "bef7ce8723989bf4624a63ace7d7294eb3b03bc31fda9d39d618e6bd7efcc71b"
+      },
+      {
+        "module": "Bootstrap.PreparedLibraries",
+        "sha256": "adb3f76602a3eea585f68a4fc55cfaebd0e3555b0f805fbf78f2b2be63a8b4a5"
+      },
+      {
+        "module": "Bootstrap.QueryGraph",
+        "sha256": "1b44d2f9bea78e0e0ed20f910217e94c17200a0a60cce5144559ba13dc1b4d17"
+      },
+      {
+        "module": "Bootstrap.Separate",
+        "sha256": "e411214e91111f6b634f49f9cba8eb5017829aee1e4253a9d4ea261703a05e72"
+      },
+      {
+        "module": "Bootstrap.SourceCrate",
+        "sha256": "8ec31986675b25fe7d194579255d1a99e050db0bea787466def889b678feebc2"
+      },
+      {
+        "module": "Bootstrap.SourceEquality",
+        "sha256": "af43f781e5068e8447dd0fc81a817243004902908008c6edaf2715324bd8f7f8"
+      },
+      {
+        "module": "Bootstrap.SourceInference",
+        "sha256": "bb7d471d56196f276727eab85a87c02ece8573c61f8951da72000eb5a534a021"
+      },
+      {
+        "module": "Bootstrap.SourceUnit",
+        "sha256": "0986afe240f8e8624e9f289cf65a0b18a90676fc58819d362faef97bc1cac82f"
+      }
+    ],
+    "checked_dependencies": {
+      "mlf-foundation.mlfci": "41b5fa24b6bf337e70371420ba9183dbb0dca277030c56bec24fa313abb8bcd3",
+      "mlf-foundation.mlfco": "9ab1ba47ae197cc3067c4429733a621d886174dd23e463581231d1183d44690f",
+      "mlf-language-core.mlfci": "f28b93f1d2578ad5de6c6085c039d5fe2a05381aceb85df3cf4e4c3371a3f5cf",
+      "mlf-language-core.mlfco": "97335d585b69eab01489a92210561c796b0c79caa3188f56f9e193def85a3c5b",
+      "mlf-frontend.mlfci": "603820d9ef4665f6e54c2592607c1bda8b1b63c68fe1baaaea442e77486bd54a",
+      "mlf-frontend.mlfco": "5700abf66d039e4c472078fc488289bfc5a369137db86ecdd1d581706a51fb51",
+      "mlf-xmlf.mlfci": "582875bc5f1ab5081b3b97c9fc80b9c4c4b04dabf3877c9e3df19d33d3492139",
+      "mlf-xmlf.mlfco": "fc7d59f3bd170ea5617ef46243099be85b12e9ae8dafd806eb301bbec6133310",
+      "mlf-inference.mlfci": "5d95f0c3fe631ca2a90e5fff9fe6511a9668ba1c20263b77dad0d4a95b29b634",
+      "mlf-inference.mlfco": "9bbeb6b44c81dc6a0a167a22c211c2f79947c9461c492a7dc2f2aa92c2c7bb82",
+      "mlf-llvm.mlfci": "c12f7b53e4adf6e56749d02ee5208d846e7d30d7ec617edd3c341fe5919828bf",
+      "mlf-llvm.mlfco": "90c7f50a404d5f58869b75b95b7756fb4047248328fc38c99373f0b762d58cc2"
+    },
+    "canonical_builtin": {
+      "mlfci": "105ba90d987b540f3f429bc462b6d25eb34311388d16955314da28aa04598c82",
+      "mlfco": "b810ac6ac70202031a9826a5f5a092ae92991088d74da221849f07e6418d01e7"
+    }
+  },
+  "environment": {
+    "cpu": "one pinned Linux virtual CPU (5), Intel Core i9-14900K host",
+    "jobs": 1,
+    "stack_mib": 8,
+    "clang": "18, -O2",
+    "execution": "normal production emlf build --emit checked"
+  },
+  "timings": {
+    "hosted": {
+      "wall_seconds": 18.2,
+      "user_seconds": 17.46,
+      "system_seconds": 0.71,
+      "peak_rss_kib": 697040,
+      "compiler_sha256": "cbb35bff9c9147ab872486dfa30029e0cf9b6807c65023b61a3e047058ff100f"
+    },
+    "native": {
+      "wall_seconds": 437.61,
+      "user_seconds": 434.43,
+      "system_seconds": 3.1,
+      "peak_rss_kib": 2974200,
+      "compiler_sha256": "f036058457bf8e037f0d4f4e47d8f84c28758a6f11856f916fc3a2c1ff74f265"
+    },
+    "counted_native": {
+      "wall_seconds": 441.7,
+      "user_seconds": 438.31,
+      "system_seconds": 3.34,
+      "peak_rss_kib": 2953916,
+      "compiler_sha256": "25ebc020d048e3240a880630caaaad038bd8f90ff4749002b0b603f21faf829f"
+    }
+  },
+  "outputs": {
+    "profile_pair": {
+      "checked": {
+        "mlfci": "71637b48746085aff6fceb4021aa66df03d0490eda371e932781204f404acd91",
+        "mlfco": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+        "queries": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0"
+      },
+      "payloads": 3214,
+      "query_set_sha256": "e24dd3c7e73fea9aa45184ad66aa71edbc38e5e5ce21cd62c711c1072e6ee87a"
+    },
+    "census_pair": {
+      "checked": {
+        "mlfci": "bd12fb39779df0c8e4d74cf85792a7dbe9c6e4ef8a5708a60b4dc569456b36fd",
+        "mlfco": "bb324a1b0ff024e2aa5987776d5d730c526367fe7231ef773cf134c5c277926b",
+        "queries": "6019636bdaa1a24621230490a964796a648afbe78eca95ec55a2a235fcb58ad0"
+      },
+      "payloads": 3214,
+      "query_set_sha256": "e24dd3c7e73fea9aa45184ad66aa71edbc38e5e5ce21cd62c711c1072e6ee87a"
+    },
+    "comparison": "All three checked files and the query-payload set matched within each hosted/native pair. The independent replays also agree on the object bytes and the complete query-payload set."
+  },
+  "profile": {
+    "event": "cpu-clock:u at 19 Hz, DWARF call chains with 4096 stack bytes",
+    "samples": 8254,
+    "collector_self_samples": 5703,
+    "collector_self_fraction": 0.6909377271625878,
+    "self_top": [
+      [
+        "GC_header_cache_miss",
+        1696
+      ],
+      [
+        "GC_mark_from",
+        1563
+      ],
+      [
+        "[unknown]",
+        1386
+      ],
+      [
+        "GC_reclaim_generic",
+        716
+      ],
+      [
+        "GC_push_contents_hdr.isra.0",
+        541
+      ],
+      [
+        "GC_generic_malloc_many",
+        407
+      ],
+      [
+        "force",
+        342
+      ],
+      [
+        "GC_apply_to_all_blocks",
+        142
+      ],
+      [
+        "mlf_env_new",
+        132
+      ],
+      [
+        "GC_mark_some",
+        128
+      ],
+      [
+        "frame_dummy",
+        103
+      ],
+      [
+        "mlf_force",
+        97
+      ],
+      [
+        "GC_build_fl",
+        93
+      ],
+      [
+        "GC_find_header",
+        72
+      ],
+      [
+        "mlf_closure",
+        67
+      ],
+      [
+        "mlf_application",
+        61
+      ],
+      [
+        "primitive_result",
+        60
+      ],
+      [
+        "integer_binary",
+        59
+      ],
+      [
+        "GC_clear_stack_inner",
+        57
+      ],
+      [
+        "GC_unmap_old",
+        44
+      ],
+      [
+        "GC_clear_hdr_marks",
+        42
+      ],
+      [
+        "mlf_thunk",
+        35
+      ],
+      [
+        "GC_install_header",
+        34
+      ],
+      [
+        "GC_allochblk_nth",
+        33
+      ],
+      [
+        "compare_string",
+        28
+      ],
+      [
+        "GC_reclaim_block",
+        25
+      ],
+      [
+        "mlf_prim2",
+        21
+      ],
+      [
+        "mlf_run",
+        19
+      ],
+      [
+        "GC_remove_from_fl_at",
+        19
+      ],
+      [
+        "string_indices",
+        14
+      ]
+    ],
+    "inclusive_stack_classifications": {
+      "nearest_generated_owner_gc": [
+        [
+          "mlf-crates",
+          1779
+        ],
+        [
+          "mlf-foundation",
+          1443
+        ],
+        [
+          "mlf-inference",
+          1145
+        ],
+        [
+          "mlf-xmlf",
+          477
+        ],
+        [
+          "emlf",
+          333
+        ],
+        [
+          "mlf-frontend",
+          229
+        ],
+        [
+          "mlf-language-core",
+          218
+        ],
+        [
+          "(no mapped generated frame)",
+          79
+        ]
+      ],
+      "nearest_generated_entry_gc": [
+        [
+          "mlf-crates/.Lmlf.allocate.thunk.fill.2",
+          210
+        ],
+        [
+          "mlf-foundation/.Lmlf.force.application",
+          129
+        ],
+        [
+          "mlf-crates/.Lmlf.allocate.thunk.fill.3",
+          98
+        ],
+        [
+          "emlf/.Lmlf.code.10638",
+          92
+        ],
+        [
+          "mlf-inference/.Lmlf.closure.chain",
+          88
+        ],
+        [
+          "mlf-foundation/.Lmlf.construct.2",
+          86
+        ],
+        [
+          "(no mapped generated frame)/(unknown)",
+          79
+        ],
+        [
+          "mlf-inference/.Lmlf.allocate.thunk.fill.2",
+          79
+        ],
+        [
+          "mlf-foundation/.Lmlf.construct.wide",
+          76
+        ],
+        [
+          "mlf-crates/.Lmlf.allocate.thunk.fill.4",
+          76
+        ],
+        [
+          "emlf/.Lmlf.code.10715",
+          74
+        ],
+        [
+          "mlf-foundation/.Lmlf.allocate.thunk.fill.2",
+          74
+        ],
+        [
+          "mlf-crates/.Lmlf.closure.chain",
+          73
+        ],
+        [
+          "emlf/.Lmlf.code.2862",
+          65
+        ],
+        [
+          "mlf-crates/.Lmlf.code.21033",
+          65
+        ],
+        [
+          "mlf-crates/.Lmlf.allocate.thunk.fill.7",
+          60
+        ],
+        [
+          "mlf-foundation/.Lmlf.allocate.thunk.fill.7",
+          59
+        ],
+        [
+          "mlf-inference/.Lmlf.allocate.thunk.fill.3",
+          59
+        ],
+        [
+          "mlf-crates/.Lmlf.construct.wide",
+          58
+        ],
+        [
+          "mlf-foundation/.Lmlf.code.64212",
+          58
+        ],
+        [
+          "mlf-frontend/.Lmlf.closure.chain",
+          54
+        ],
+        [
+          "mlf-foundation/.Lmlf.worker.718",
+          54
+        ],
+        [
+          "mlf-foundation/.Lmlf.allocate.thunk.fill.4",
+          50
+        ],
+        [
+          "mlf-xmlf/.Lmlf.closure.chain",
+          49
+        ],
+        [
+          "mlf-foundation/.Lmlf.worker.1751",
+          47
+        ]
+      ],
+      "nearest_named_runtime": [
+        [
+          "mlf_thunk_new",
+          1950
+        ],
+        [
+          "mlf_env_new",
+          1484
+        ],
+        [
+          "mlf_application",
+          487
+        ],
+        [
+          "force",
+          457
+        ],
+        [
+          "mlf_closure",
+          427
+        ],
+        [
+          "mlf_constructor_allocate",
+          375
+        ],
+        [
+          "mlf_thunk",
+          171
+        ],
+        [
+          "(unresolved)",
+          123
+        ],
+        [
+          "mlf_pack_string_fields",
+          90
+        ],
+        [
+          "mlf_primitive",
+          33
+        ],
+        [
+          "mlf_st_new_array",
+          32
+        ],
+        [
+          "mlf_concat_string_list",
+          31
+        ],
+        [
+          "primitive_result",
+          17
+        ],
+        [
+          "mlf_constructor",
+          8
+        ],
+        [
+          "mlf_run",
+          7
+        ],
+        [
+          "mlf_bytes_from_string",
+          7
+        ],
+        [
+          "value",
+          4
+        ]
+      ],
+      "runtime_by_generated_owner_gc": [
+        [
+          "mlf_thunk_new / mlf-crates",
+          900
+        ],
+        [
+          "mlf_env_new / mlf-foundation",
+          398
+        ],
+        [
+          "mlf_env_new / mlf-inference",
+          360
+        ],
+        [
+          "mlf_thunk_new / mlf-foundation",
+          309
+        ],
+        [
+          "mlf_thunk_new / mlf-inference",
+          303
+        ],
+        [
+          "mlf_env_new / mlf-crates",
+          267
+        ],
+        [
+          "mlf_thunk_new / mlf-xmlf",
+          232
+        ],
+        [
+          "mlf_constructor_allocate / mlf-foundation",
+          197
+        ],
+        [
+          "mlf_application / mlf-crates",
+          196
+        ],
+        [
+          "force / mlf-inference",
+          195
+        ],
+        [
+          "mlf_closure / mlf-foundation",
+          181
+        ],
+        [
+          "mlf_env_new / emlf",
+          176
+        ],
+        [
+          "mlf_application / mlf-foundation",
+          164
+        ],
+        [
+          "mlf_closure / emlf",
+          149
+        ],
+        [
+          "mlf_env_new / mlf-xmlf",
+          145
+        ],
+        [
+          "force / mlf-foundation",
+          138
+        ],
+        [
+          "mlf_thunk_new / mlf-language-core",
+          135
+        ],
+        [
+          "mlf_constructor_allocate / mlf-crates",
+          108
+        ],
+        [
+          "mlf_env_new / mlf-frontend",
+          105
+        ],
+        [
+          "mlf_pack_string_fields / mlf-crates",
+          90
+        ],
+        [
+          "mlf_thunk / mlf-crates",
+          74
+        ],
+        [
+          "mlf_thunk_new / mlf-frontend",
+          71
+        ],
+        [
+          "mlf_application / mlf-inference",
+          69
+        ],
+        [
+          "force / mlf-crates",
+          66
+        ],
+        [
+          "(unresolved) / (no mapped generated frame)",
+          65
+        ]
+      ],
+      "gc_alloc_entry": [
+        [
+          "GC_malloc_many",
+          4947
+        ],
+        [
+          "GC_malloc_kind_global",
+          397
+        ],
+        [
+          "GC_malloc_kind",
+          279
+        ],
+        [
+          "(other or unwound)",
+          66
+        ],
+        [
+          "GC_realloc",
+          11
+        ],
+        [
+          "GC_generic_malloc_many",
+          2
+        ],
+        [
+          "GC_malloc",
+          1
+        ]
+      ],
+      "generated_self_owner": [
+        [
+          "mlf-foundation",
+          477
+        ],
+        [
+          "mlf-crates",
+          397
+        ],
+        [
+          "mlf-inference",
+          237
+        ],
+        [
+          "mlf-xmlf",
+          108
+        ],
+        [
+          "emlf",
+          103
+        ],
+        [
+          "mlf-frontend",
+          59
+        ],
+        [
+          "mlf-language-core",
+          45
+        ]
+      ]
+    },
+    "raw_perf_sha256": "92e26fe30165d12c99589d440bf910cb58121b308ff7703b98c26acc54b13db5",
+    "exact_elf_sha256": "f036058457bf8e037f0d4f4e47d8f84c28758a6f11856f916fc3a2c1ff74f265",
+    "private_symbol_table_sha256": "015c57227ea3964a6920ba2883c9d100680d6dd24d0f6f01db8f6a5e7d6e83aa",
+    "relinked_objects_sha256": {
+      "emlf": "754ab52c3c06e508d13d6c7b75661af098ecfb8fa8bedb1cc9a19f1041e569f0",
+      "mlf-crates": "0c40438950a0cf7f01bd2fd17adeeb1a159584316fee39703cd85750deca157a",
+      "mlf-foundation": "2d4c6a0b5b1d1b5e5d375c30a61d734ef3c1e10c8a7c11174782d058b4ba0ac3",
+      "mlf-frontend": "2d757d1cdd47ffbf58597b032b60e303484d290a11c5b18be0d810f8f29e779a",
+      "mlf-inference": "5fd467d97db41419d50ce23dd27ac934a00e280bde54113e7268bafb29055104",
+      "mlf-interpreter": "896119418fdd62d960074b9607000fccf9cd65f1515d631f237ff845e6cf9b42",
+      "mlf-language-core": "b1a59ccabd169f21cd734529ef87a65fb74ae73a821f317210dd7726a2b6a29c",
+      "mlf-llvm": "5e4e9905fcc00448d0b0d2d1c1d85f0f07594ac951a95c7ebf9181a028bb30e8",
+      "mlf-package-core": "e06b2a7b8b1faf038992e6d5159b296bb50e6707ff5fb3083c6291d80256a24d",
+      "mlf-xmlf": "0e9f4df9a6ff7f092f47bd0cf5852311ac1cc555181c4c1f305be02ad2cafb3a",
+      "runtime": "0e05970b628f06c83d9bf6649d3d87f1d67b5a873381b944349aaae567fdc853"
+    }
+  },
+  "allocation_census": {
+    "counters": {
+      "gc_total_allocated_bytes": 587037072816,
+      "heap_bytes_at_exit": 2759786496,
+      "free_bytes_at_exit": 515866624,
+      "unmapped_bytes_at_exit": 0,
+      "allocated_since_collection_bytes": 1523094496,
+      "gc_number_at_exit": 812,
+      "full_gc_elapsed_ms": 225030,
+      "time_measurement_started": 1,
+      "closures": 1924885056,
+      "suspensions": 895035869,
+      "applications": 2092053126
+    },
+    "histograms": {
+      "env_width": {
+        "total": 1912111229,
+        "bins": {
+          "1": 1155085845,
+          "2": 131959742,
+          "3": 221842335,
+          "4": 66918823,
+          "5": 81554010,
+          "6": 35848328,
+          "7": 23162790,
+          "8": 6098493,
+          "9": 8290504,
+          "10": 16273229,
+          "11": 8925076,
+          "12": 15463071,
+          "13": 3332001,
+          "14": 9025249,
+          "15": 1900183,
+          "16": 13095001,
+          "17": 1111873,
+          "18": 5272298,
+          "19": 6082203,
+          "20": 26212724,
+          "21": 1231017,
+          "22": 776408,
+          "23": 11390910,
+          "24": 4156218,
+          "25": 2659437,
+          "26": 1826522,
+          "27": 1524561,
+          "28": 984133,
+          "29": 580499,
+          "30": 3097567,
+          "31": 1331156,
+          "32": 3118020,
+          "33": 41981003
+        },
+        "overflow_index": 33
+      },
+      "thunk_new_width": {
+        "total": 87018259,
+        "bins": {
+          "2": 17084730,
+          "3": 9050592,
+          "4": 8988281,
+          "5": 6074841,
+          "6": 3007768,
+          "7": 2845687,
+          "8": 2836123,
+          "9": 1051272,
+          "10": 725323,
+          "11": 781467,
+          "12": 635510,
+          "13": 804211,
+          "14": 72349,
+          "15": 446009,
+          "16": 389757,
+          "17": 339405,
+          "18": 891285,
+          "19": 180345,
+          "20": 125261,
+          "21": 93420,
+          "22": 109017,
+          "23": 21414,
+          "24": 37635,
+          "25": 16162,
+          "26": 68752,
+          "27": 39129,
+          "28": 104328,
+          "29": 1056488,
+          "30": 326335,
+          "31": 212335,
+          "32": 2870973,
+          "33": 25732055
+        },
+        "overflow_index": 33
+      },
+      "constructor_allocate_width": {
+        "total": 15931277,
+        "bins": {
+          "1": 2736760,
+          "2": 7452574,
+          "3": 1996776,
+          "4": 1625887,
+          "5": 1921638,
+          "6": 130270,
+          "7": 15105,
+          "8": 46003,
+          "9": 4477,
+          "10": 416,
+          "12": 1170,
+          "13": 2,
+          "16": 199
+        },
+        "overflow_index": 33
+      },
+      "malloc_many_size_div_16": {
+        "total": 173719488,
+        "bins": {
+          "0": 161953,
+          "1": 77037690,
+          "2": 23678042,
+          "3": 32235359,
+          "4": 18519890,
+          "5": 6731815,
+          "6": 4812204,
+          "7": 1997621,
+          "8": 2026939,
+          "9": 826022,
+          "10": 2213350,
+          "11": 1179252,
+          "12": 1053115,
+          "13": 427486,
+          "14": 214819,
+          "15": 400217,
+          "16": 203714
+        },
+        "overflow_index": 65
+      }
+    },
+    "probe_sha256": "2f9b4f125dfb55341baa131aff242e9fb4eac05e41c79b3f71dc8f014f6a5ff8",
+    "notes": "GNU link wrappers count calls originating outside the defining object on the single mutator thread. Inline allocations and calls resolved inside the runtime object do not cross these wrappers. GC byte totals cover the collector. GC measurement begins after the first traced batch allocation. The final heap size is recorded at exit; peak RSS is measured independently by time."
+  },
+  "receipts_sha256": {
+    "profile": "20c3811cec698f274b3b47e58afb73d81b167aca9071c0f3a26acebfbaf7a167",
+    "resolved_stacks": "d910ea794bdda11dd050032ed0ea9b7e289790888113dc5499e9da8d25174a76",
+    "object_reproduction": "63aae89cff8ac3e2386d961b04e8d2cc3c850b0ce2df7ed4e1a51ddfb3023734",
+    "allocation_replay": "957f7036183489b0df35eb89a521e54b9a7b4c33cb706db32fab3698cb688d3f"
+  },
+  "reproduction": [
+    "Build both native tools with the public demanded-application change on the ordinary split DAG, jobs=1, Linux CPU 5, Clang -O2. Verify the exact ELF and link inputs listed here before mapping sample PCs.",
+    "Build the frozen 103-module target using its recorded crate topology. Preserve the checked interfaces and objects of all six mlf-crates predecessors, its canonical builtin, and the original path spellings embedded in the artifacts.",
+    "For each producer independently use empty query and output directories. Run emlf build --emit checked CRATE.spec -o OUT/unit. Compare the interface, object, query report and the sorted basename/digest set for every .mlfqr file.",
+    "Record perf record -e cpu-clock:u -F 19 --call-graph dwarf,4096 around the native command. Reproduce the original link with -Wl,-Map and verify the ELF hash. Obtain private symbols by recompiling the original LLVM with -Wa,-L and verifying each object .text digest. Resolve addresses relative to the executable mapping.",
+    "For the independent census compile trace-native-allocations.c with Clang -O2 and the matching runtime / BDWGC headers. Relink the exact stock objects, adding the probe and GNU --wrap for each of its seven external symbols. Set MLF67_GC_CENSUS to a fresh output JSON path. Repeat the checked action against an independent hosted oracle."
+  ],
+  "interpretation": "A single production checked-crate action. Stack samples classify time; intercepted calls classify external calls. The cumulative byte counter describes allocation traffic, while RSS measures residency. Whole-compiler cold, warm, and two-tool acceptance must be evaluated independently."
+}
