@@ -1,0 +1,19 @@
+name: Nightly native qualification
+on:
+  schedule:
+    # 18:00 UTC = 02:00 Asia/Shanghai daily low-traffic window
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: nightly-qualification
+  cancel-in-progress: false
+jobs:
+  qualification:
+    name: Nightly complete native qualification
+    uses: ./.github/workflows/native-qualification.yml
+    with:
+      source: ${{ github.sha }}
+      build_packages: false
