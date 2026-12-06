@@ -45,7 +45,7 @@ jobs:
           python3 -B tools/testing/run.py python-shared-source-prologue --python-optimization
       - name: Check manifest snapshots on standalone dispatch
         if: github.event_name == 'workflow_dispatch'
-        run: python3 -B tools/testing/run.py python-testing-manifest-snapshot
+        run: python3 -B tools/testing/run.py python-testing
       - name: Format isolated copies and compare current parser ASTs
         run: python3 -B tools/testing/run.py formatter-compatibility -- --output .mlf-build/formatter-compatibility
       - name: Preserve receipts and diagnostics

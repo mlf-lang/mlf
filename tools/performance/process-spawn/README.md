@@ -87,8 +87,7 @@ compiles and runs against the selected SDK and OS, exercising the public spawn
 file-action API when available. Its result chooses the expected cwd-spawn or
 fork-fallback observations; source formatting and unrelated header changes do
 not choose the behavior. All fault, eligibility, inherited-state and real child
-controls remain. Run `python3 -B tools/performance/process-spawn/test_runtime_protocol.py`
-for the capability/observed-state parser controls on any host with Python.
+controls remain.
 
 The controls include 20 new and 27 retained syscall/fault/order cases, 12
 additional real-command parity executions, 40 retained transport executions,

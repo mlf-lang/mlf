@@ -315,6 +315,8 @@ def execute(suite, spec, args, extra):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?")
+    parser.add_argument("--batch", nargs="+", metavar="SUITE",
+                        help="run multiple registered suites in one catalog load")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--exact")
     parser.add_argument("--report")
@@ -330,6 +332,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         catalog = read_catalog()
+        if args.batch is not None:
+            if args.suite is not None or args.list or args.exact is not None or args.report is not None or extra:
+                raise ValueError("--batch cannot combine with a positional suite, --list, --exact, --report, or extra arguments")
+            unknown = [name for name in args.batch if name not in catalog]
+            if unknown:
+                raise ValueError(f"unknown suite in batch: {unknown[0]}")
+            for name in args.batch:
+                code = execute(name, catalog[name], args, [])
+                if code != 0:
+                    return code
+            return 0
         if args.suite is None and args.list and not extra:
             print(json.dumps(sorted(catalog)))
             return 0

@@ -346,108 +346,19 @@
     },
     "exact": true
   },
-  "patricia-design": {
+  "patricia-controls": {
     "command": [
       "python3",
       "-B",
-      "tools/performance/patricia/run_design_controls.py"
+      "tools/performance/patricia/run_suite.py"
     ],
     "kind": "receipt",
-    "prefix": "patricia-design/",
+    "prefix": "patricia-controls/",
     "receipt": {
       "output": "--output",
       "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-file-controls": {
-    "kind": "receipt",
-    "prefix": "patricia-file-controls/",
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_file_controls.py"
-    ],
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-fingerprint": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_fingerprint.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-fingerprint/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "file": "checks/receipt.json",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-focused": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_controls.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-focused/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-integrated": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_integrated.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-integrated/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-native": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_native.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-native/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
+      "id": "id",
+      "verdict": "passed",
       "plan": "planned_checks"
     },
     "exact": true,
@@ -533,6 +444,16 @@
     "prefix": "python-full-compiler-contract/",
     "exact": true
   },
+  "python-indexvec-codec-output": {
+    "command": [
+      "python3",
+      "-B",
+      "tests/indexvec/test_codec_output.py"
+    ],
+    "kind": "unittest",
+    "prefix": "python-indexvec-codec-output/",
+    "exact": true
+  },
   "python-map-policy-prepare-map-policy": {
     "command": [
       "python3",
@@ -543,84 +464,20 @@
     "prefix": "python-map-policy-prepare-map-policy/",
     "exact": true
   },
-  "python-patricia-adapters": {
+  "python-patricia": {
     "command": [
       "python3",
       "-B",
-      "tools/performance/patricia/test_runtime_adapters.py"
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tools/performance/patricia",
+      "-t",
+      "tools/performance/patricia"
     ],
     "kind": "unittest",
-    "prefix": "python-patricia-adapters/",
-    "exact": true
-  },
-  "python-patricia-design-controls": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_design_controls.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-design-controls/",
-    "exact": true
-  },
-  "python-patricia-file-cases": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_file_cases.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-file-cases/",
-    "exact": true
-  },
-  "python-patricia-fingerprint-core": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_fingerprint_core.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-fingerprint-core/",
-    "exact": true
-  },
-  "python-patricia-native-batches": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_native_batches.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-native-batches/",
-    "exact": true
-  },
-  "python-patricia-open-file-comparison": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_open_file_comparison.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-open-file-comparison/",
-    "exact": true
-  },
-  "python-patricia-open-file-controls": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_open_file_controls.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-open-file-controls/",
-    "exact": true
-  },
-  "python-process-spawn-runtime-protocol": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/process-spawn/test_runtime_protocol.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-process-spawn-runtime-protocol/",
+    "prefix": "python-patricia/",
     "exact": true
   },
   "python-release-ghc-install-cleanup": {
@@ -631,16 +488,6 @@
     ],
     "kind": "unittest",
     "prefix": "python-release-ghc-install-cleanup/",
-    "exact": true
-  },
-  "python-release-ghc-snapshot": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/release/test-ghc-snapshot.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-release-ghc-snapshot/",
     "exact": true
   },
   "python-shared-artifact-binary-modular": {
@@ -794,54 +641,20 @@
     "prefix": "python-shared-utf8-batch-worker/",
     "exact": true
   },
-  "python-testing-backend-shard": {
+  "python-testing": {
     "command": [
       "python3",
       "-B",
-      "tools/testing/test_backend_shard.py"
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tools/testing",
+      "-t",
+      "tools/testing"
     ],
     "kind": "unittest",
-    "prefix": "python-testing-backend-shard/",
-    "exact": true
-  },
-  "python-testing-backend-suite-cache": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/testing/test_backend_suite_cache.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-testing-backend-suite-cache/",
-    "exact": true
-  },
-  "python-testing-driver-cache": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/testing/test_driver_cache.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-testing-driver-cache/",
-    "exact": true
-  },
-  "python-indexvec-codec-output": {
-    "command": [
-      "python3",
-      "-B",
-      "tests/indexvec/test_codec_output.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-indexvec-codec-output/",
-    "exact": true
-  },
-  "python-testing-manifest-snapshot": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/testing/test_manifest_snapshot.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-testing-manifest-snapshot/",
+    "prefix": "python-testing/",
     "exact": true
   },
   "query-graph-acceptance": {

@@ -340,9 +340,7 @@ One further check verifies that the source wrapper needs no native build
 dependencies and still blocks forbidden tools:
 
 ```sh
-tools/release/test-smoke-receipts.sh
-tools/release/test-source-smoke-diagnostics.sh
-tools/release/test-pr-smoke-cli-watchdog.sh
+python3 -B tools/testing/run.py release-source-smoke-controls
 ```
 
 Four additional supervision checks exercise successful completion, failed
@@ -381,13 +379,14 @@ six full root groups and release qualification are unchanged.
 
 ### Release and workflow controls
 
-`tools/release/check.sh` runs `release-ci-policy`, `release-native-ci-partition`,
-`release-macos-toolchain-workflow`, `release-setup-macos` and
-`release-unit-evidence`. For a focused check of the [hosted matrix](#required-compiler-source-coverage),
-run the schedule case against the checkout workflow.
+`tools/release/check.sh` runs `release-workflow-policy`, `release-setup-macos`,
+`release-source-smoke-controls`, `release-bootstrap-controls`,
+`release-qualification-controls` and `release-unit-evidence`. For a focused
+check of the [hosted matrix](#required-compiler-source-coverage), run the
+schedule case against the checkout workflow.
 
 ```sh
-python3 -B tools/testing/run.py release-native-ci-partition --exact release/native-ci-partition/schedule
+python3 -B tools/testing/run.py release-workflow-policy --exact release/workflow-policy/native-ci-partition/schedule
 ```
 
 The metadata job also runs `release-unit-evidence` with jq 1.8.2 first on
@@ -404,7 +403,7 @@ list the corpus with `python3 -B tools/testing/run.py formatter-compatibility --
 Run `python3 -B tools/testing/run.py formatter-compatibility --exact formatter/control/parser-rejection`
 to exercise that control alone.
 The [developer checks](../CONTRIBUTING.md) expose their own selectors, for example
-`python3 -B tools/dev.py check-tools --suite release-developer-process --list`.
+`python3 -B tools/dev.py check-tools --suite python-developer --list`.
 
 ## Timing and evidence
 

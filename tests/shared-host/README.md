@@ -10,7 +10,7 @@ Run on the qualified Linux x86_64 / GHC 9.14.1 environment:
 
 ```sh
 PATH=/workspace/shared/mlf-toolchain/bin:$PATH \
-python3 -B tools/testing/run.py shared-host-adapter -- \
+python3 -B tests/shared-host/run.py \
   /workspace/shared/mlf-ghcup/.ghcup/ghc/9.14.1/bin/ghc \
   --gc-root /workspace/shared/mlf-toolchain/gc --output .mlf-build/shared-host-adapter
 ```

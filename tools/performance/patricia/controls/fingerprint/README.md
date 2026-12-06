@@ -1,6 +1,6 @@
 # Int64 fingerprint controls
 
-These are the directly compiled control programs for `patricia-fingerprint`.
+These are the directly compiled control programs for the `fingerprint` stage of `patricia-controls`.
 `Oracle.hs` supplies independent literal arithmetic and demand behavior;
 `Probe.hs` calls the current public primitives; `Tests.hs` compares the two using
 the retained finite inputs, exception ordering and bounded divergence checks.

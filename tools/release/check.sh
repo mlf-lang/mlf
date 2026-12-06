@@ -34,60 +34,25 @@ if [ "$#" -ne 0 ]; then
   exit 2
 fi
 
-run() { python3 -B tools/testing/run.py "$@"; }
-run release-metadata
-run release-metadata-diff
-run benchmark-provenance
-run release-setup-macos
-run release-package-publishing
-run release-smoke-receipts
-run release-fetch-seed
-run release-seed-artifact
-run release-pr-gate
-run release-qualification-gate
-run benchmark-gate-controls
-run release-ci-policy
-run python-testing-backend-shard
-run python-testing-backend-suite-cache
-run python-testing-backend-suite-cache --python-optimization
-run python-release-ghc-snapshot
-run release-native-ci-partition
-run release-macos-toolchain-workflow
-run release-shared-provenance
-run python-shared-darwin-toolchain
-run python-shared-darwin-toolchain --python-optimization
-run release-generated-string-pool
-run release-prepared-verification
-run release-performance-a1-platform
-run release-performance-local-transaction
-run python-patricia-fingerprint-core
-run release-performance-inference-controls
-run release-io-action-controls
-run release-framework-controls
-run release-framework-policy
-run release-source-field-controls
-run release-parameter-field-controls
-run release-watchdog-tests
-run release-watchdog-output
-run release-guest-framework-controls
-run release-guest-state-controls
-run release-tag-controls
-run release-shared-candidate
-run release-unit-evidence
-run release-tuple-list-qualification
-run release-qualification-jobs
-run release-source-smoke-diagnostics
-run release-pr-smoke-cli-watchdog
-run release-shared-bootstrap-dispatch
-run release-native-manager-identity
-run release-direct-source-smoke
-run release-timed-shared-seed
-run release-timed-async-bootstrap
-run release-async-change-scope
-run python-testing-manifest-snapshot
-run python-indexvec-codec-output
-run release-manifest-snapshot
-run release-core-registry-controls
-run python-frozen-build-benchmark
-run python-frozen-build-benchmark --python-optimization
+python3 -B tools/testing/run.py --batch \
+  release-metadata \
+  benchmark-provenance \
+  release-setup-macos \
+  release-package-publishing \
+  release-fetch-seed \
+  release-shared-candidate \
+  release-unit-evidence \
+  release-tuple-list-qualification \
+  release-manifest-snapshot \
+  release-qualification-controls \
+  release-source-smoke-controls \
+  release-bootstrap-controls \
+  release-workflow-policy \
+  python-release \
+  python-developer \
+  python-testing \
+  python-indexvec-codec-output \
+  python-shared-controls \
+  python-performance-controls \
+  python-patricia
 printf 'Release metadata and shell syntax passed for %s.\n' "$(cat VERSION)"

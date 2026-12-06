@@ -11,7 +11,13 @@ export function parseWorkflow(text) {
   assert.equal(result.status, 0, result.stderr || String(result.error));
   return JSON.parse(result.stdout);
 }
-export const readWorkflow = name => parseWorkflow(fs.readFileSync(`.github/workflows/${name}.yml`, 'utf8'));
+const workflowCache = new Map();
+export function readWorkflow(name) {
+  if (!workflowCache.has(name)) {
+    workflowCache.set(name, parseWorkflow(fs.readFileSync(`.github/workflows/${name}.yml`, 'utf8')));
+  }
+  return clone(workflowCache.get(name));
+}
 export const job = (workflow, name) => {
   assert.ok(workflow.jobs?.[name], `Missing ${name} job`);
   return workflow.jobs[name];

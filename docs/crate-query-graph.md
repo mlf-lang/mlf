@@ -397,7 +397,7 @@ artifact ABI、checker 规则版本和实际 builtin 字典；它与 query 缓�
 `{"crate":...,"route":"source","reasons":[]}`；`LoweredScript` 跳过该审计行。
 
 兼容入口的保留范围与退出条件如下（不与普通生产路径混淆）：
-- `Bootstrap.Crate.prepareCrate` / `PreparedCrate` / `compilePrepared*` 生产调用点为 0，仅保留服务三处强契约/历史 oracle 测试：`tools/performance/patricia/controls/files/FileControls.hs`（`patricia-file-controls` 强校验 `MLFCO-2` closed-object 基线与 schema8 Session 对照）、`tools/shared/fixtures/item4/SourceFieldLayouts.hs`（`source-field-layouts` 55 项固定契约含显式回退与 closed fragment 校验）及 `tests/indexvec/DeclQueryControls.hs` 的 `legacyCrate`。彻底退役前须在独立清理 PR 中同步迁移上述两项强制 CI 门禁契约。
+- `Bootstrap.Crate.prepareCrate` / `PreparedCrate` / `compilePrepared*` 生产调用点为 0，仅保留服务三处强契约/历史 oracle 测试：`tools/performance/patricia/controls/files/FileControls.hs`（`patricia-controls` `files` 阶段强校验 `MLFCO-2` closed-object 基线与 schema8 Session 对照）、`tools/shared/fixtures/item4/SourceFieldLayouts.hs`（`source-field-layouts` 55 项固定契约含显式回退与 closed fragment 校验）及 `tests/indexvec/DeclQueryControls.hs` 的 `legacyCrate`。彻底退役前须在独立清理 PR 中同步迁移上述两项强制 CI 门禁契约。
 - `Bootstrap.CrateQuery.compileSourceGroups` / `compileParsedSourceGroups` / `compileLoweredFileGroups` / `compileGroups` 与 `Bootstrap.SourceInference.prepareSourcePlan` / `sourcePlanWith` / `indexedPlan` 保留用于独立单测、缓存与对比控件（如 `SourceSCC`、`SourceContextCache`、`P3Controls`、`DeclQueryControls`、`CrateQueries`）。
 - `Bootstrap.CrateSession` 中未导出的旧组执行/发布重复实现（原 `runSourceGroups*` / `compileParsedSourceGroups` / `compileLoweredGroup*`）已移除；其私有求解器辅助入口（`finishCompilation`、`openPreparedSession`、`solvePrepared`、`solveGenerated` 等）仅保留供 `patricia` graph/validation CI 门禁通过 `private_module_view` 检验。
 

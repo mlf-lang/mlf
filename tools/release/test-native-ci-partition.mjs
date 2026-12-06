@@ -7,12 +7,12 @@ import {isDeepStrictEqual} from 'node:util';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {projectAdapterCommands} from './workflow-test-adapters.mjs';
-import {releaseTestCase, releaseTestEvent} from './test-events.mjs';
+import {isMainModule, runRegisteredCases} from './test-events.mjs';
 import {parseWorkflow, readWorkflow, job, steps, commandStep, actionStep, paths, list, selected,
   render, expression, clone, reformatted} from './workflow-model.mjs';
 import {shellCalls, successfulCalls, requireFailurePropagation} from './workflow-shell.mjs';
 
-const workflow = readWorkflow('ci');
+const ciWorkflow = () => readWorkflow('ci');
 const projected = value => {
   const copy = clone(value);
   for (const entry of Object.values(copy.jobs)) for (const step of steps(entry)) {
@@ -201,10 +201,7 @@ function verifyPartition(value) {
   const routine=['tests/shared-host/run.py','tools/release/source-smoke.sh',
     'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
     'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py'];
-  const optimized=['tools/performance/patricia/run_integrated.py --suite p123','tools/performance/patricia/run_integrated.py --suite graph',
-    'tools/performance/patricia/run_integrated.py --suite validation','tools/performance/patricia/run_integrated.py --suite builtin',
-    'tools/performance/patricia/run_fingerprint.py','tools/performance/map-policy/run_controls.py',
-    'tools/performance/patricia/run_file_controls.py','tools/performance/patricia/run_controls.py','tools/performance/patricia/run_native.py',
+  const optimized=['tools/performance/patricia/run_suite.py','tools/performance/map-policy/run_controls.py',
     'tools/performance/int64/run_llp64.py','tools/performance/int64/run_controls.py','tools/performance/crate-query-graph/verify.py',
     'tools/performance/crate-query-graph/source_checks.py','tools/shared/test_source_context_cache.py','tools/shared/test_artifact_binary.py',
     'tools/shared/test_recursive_managed.py','tools/shared/test_guest_framework.py','tools/shared/test_guest_state_laws.py',
@@ -365,10 +362,7 @@ function verifyDirect(value) {
   requireFailurePropagation(step.run,options,calls);
 }
 function verifyGuarded(value) {
-  const names=['tools/performance/patricia/run_integrated.py --suite p123','tools/performance/patricia/run_integrated.py --suite graph',
-    'tools/performance/patricia/run_integrated.py --suite validation','tools/performance/patricia/run_integrated.py --suite builtin',
-    'tools/performance/patricia/run_fingerprint.py','tools/performance/patricia/run_file_controls.py',
-    'tools/performance/patricia/run_controls.py','tools/performance/patricia/run_native.py','tools/performance/int64/run_llp64.py',
+  const names=['tools/performance/patricia/run_suite.py','tools/performance/int64/run_llp64.py',
     'tools/performance/int64/run_controls.py','tools/performance/crate-query-graph/verify.py','tools/performance/crate-query-graph/source_checks.py',
     'tools/shared/test_artifact_binary.py'];
   for (const step of new Set(names.map(name=>command(value,name)))) {
@@ -383,7 +377,11 @@ function verifyGuarded(value) {
       if (script==='tools/performance/int64/run_controls.py') {
         assert.deepEqual(matches.map(call=>option(call.argv,'--suite')).sort(),['host','legacy','native']);
       }
-      if (script==='tools/performance/patricia/run_native.py') assert.equal(option(matches[0].argv,'--mode'),'standalone');
+      if (script==='tools/performance/patricia/run_suite.py') {
+        assert.equal(option(matches[0].argv,'--mode'),'standalone');
+        assert.equal(option(matches[0].argv,'--producer'),'.mlf-build/shared-ghc');
+        assert.equal(option(matches[0].argv,'--source'),process.cwd());
+      }
       if (script==='tools/shared/test_artifact_binary.py') {
         for (const [flag,expected] of [['--source-root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json'],
           ['--gc-prefix',process.cwd()+'/.mlf-build/io-action-gc'],['--partial-write-sink','/dev/full']]) assert.equal(option(matches[0].argv,flag),expected);
@@ -566,10 +564,25 @@ function verifyAggregate(value) {
       for (const role of preparationRoles) good[role+'-checks'].outputs={verified:'passed'};
     }
     assert.equal(execute(good),0);
-    for (const name of names) for (const status of statuses.filter(status=>status!==(skipped?'skipped':'success'))) {
-      assert.notEqual(execute({...good,[name]:{result:status}}),0,name+' '+status);
+    assert.notEqual(execute({}),0);
+    for (const name of names) {
+      for (const status of statuses.filter(status=>status!==(skipped?'skipped':'success'))) {
+        assert.notEqual(execute({...good,[name]:{...good[name],result:status}}),0,name+' '+status);
+      }
+      const missing={...good};delete missing[name];assert.notEqual(execute(missing),0,name+' missing');
     }
-    const missing={...good};delete missing.native;assert.notEqual(execute(missing),0);
+    if (!skipped) {
+      for (const [owner,numbers] of Object.entries(shardJobs)) for (const n of numbers) {
+        const missingShard={...good[owner].outputs};delete missingShard['shard_'+n];
+        assert.notEqual(execute({...good,[owner]:{...good[owner],outputs:missingShard}}),0,`shard_${n} missing`);
+        assert.notEqual(execute({...good,[owner]:{...good[owner],outputs:{...good[owner].outputs,['shard_'+n]:String((n%8)+1)}}}),0,`shard_${n} substituted`);
+      }
+      for (const role of preparationRoles) {
+        const owner=role+'-checks';
+        assert.notEqual(execute({...good,[owner]:{result:'success',outputs:{}}}),0,owner+' missing verified');
+        assert.notEqual(execute({...good,[owner]:{result:'success',outputs:{verified:'failed'}}}),0,owner+' wrong verified');
+      }
+    }
     assert.notEqual(execute({...good,unexpected:{result:skipped?'skipped':'success'}}),0);
   }
 }
@@ -811,17 +824,17 @@ const changeOption=(step,flag,replacement)=>{
   const pattern=new RegExp(`(${token}\\s+)(?:"[^"\\n]*"|'[^'\\n]*'|[^\\s;]+)`,'g');
   step.run=step.run.replace(/\\\n/g,'').replace(pattern,(_,prefix)=>prefix+replacement);
 };
-const cases=[
-  ['schedule',()=>verify(workflow)],
+export const cases=[
+  ['schedule',()=>verify(ciWorkflow())],
   ['qualification-evidence-transport',()=>verifyQualificationEvidence(qualificationAction())],
   ['mutation/qualification-discovery-deleted',()=>{
     const value=qualificationAction();
     collectionStep(value).run+="\nfind .mlf-build/release-evidence -name '*.inventory.json' -delete\n";
     assert.throws(()=>verifyQualificationEvidence(value),/Retain qualification evidence:/);
   }],
-  ['equivalent-yaml-and-display-names',()=>verify(reformatted(workflow))],
+  ['equivalent-yaml-and-display-names',()=>verify(reformatted(ciWorkflow()))],
   ['equivalent-shell-locals',()=>{
-    const changed=clone(workflow);
+    const changed=clone(ciWorkflow());
     native(changed).strategy.matrix.exclude=[];
     const direct=findAdapter(changed,'direct-candidate');
     direct.run='# python3 -B tools/shared/test_direct.py is retired\n'+direct.run;
@@ -844,7 +857,7 @@ const cases=[
     verify(changed);
   }],
   ['valid-policy-tuning-and-output-location',()=>{
-    const value=projected(workflow);
+    const value=projected(ciWorkflow());
     native(value)['timeout-minutes']-=1;
     const framework=command(value,'--suite all');
     const frameworkCall=argvCalls(framework)[0].argv;
@@ -862,44 +875,44 @@ const cases=[
   }],
   // A few invariant defects exercise the policy checks. Each baseline shell
   // validator already injects failures into the real commands it records.
-  ['mutation/wrong-producer-artifact',()=>mutate(workflow,value=>{
+  ['mutation/wrong-producer-artifact',()=>mutate(ciWorkflow(),value=>{
     const receive=actionStep(native(value),'./.github/actions/shared-ghc-receive');
     receive.with['shared-id']=receive.with['shared-digest'];
   },verifySharing)],
-  ['mutation/wrong-suite-artifact',()=>mutate(workflow,value=>{
+  ['mutation/wrong-suite-artifact',()=>mutate(ciWorkflow(),value=>{
     const receive=actionStep(native(value),'./.github/actions/receive-backend-suite');
     receive.with['suite-id']=receive.with['suite-digest'];
   },verifySharing)],
-  ['mutation/routine-waits-for-suite',()=>mutate(workflow,value=>job(value,'routine-checks').needs='backends-suite')],
-  ['mutation/unrelated-shards-wait-for-parity',()=>mutate(workflow,value=>native(value).needs.push('parity-checks'))],
-  ['mutation/parity-shard-missing-prerequisite',()=>mutate(workflow,value=>job(value,'native-parity').needs.pop())],
-  ['mutation/upload-failure-hides-selection',()=>mutate(workflow,value=>{
+  ['mutation/routine-waits-for-suite',()=>mutate(ciWorkflow(),value=>job(value,'routine-checks').needs='backends-suite')],
+  ['mutation/unrelated-shards-wait-for-parity',()=>mutate(ciWorkflow(),value=>native(value).needs.push('parity-checks'))],
+  ['mutation/parity-shard-missing-prerequisite',()=>mutate(ciWorkflow(),value=>job(value,'native-parity').needs.pop())],
+  ['mutation/upload-failure-hides-selection',()=>mutate(ciWorkflow(),value=>{
     job(value,'native-parity').if="needs['parity-checks'].outputs.verified == 'passed'";
   })],
-  ['mutation/suite-warms-drivers-before-pack',()=>mutate(workflow,value=>{
+  ['mutation/suite-warms-drivers-before-pack',()=>mutate(ciWorkflow(),value=>{
     const suite=job(value,'backends-suite');
     const idx=suite.steps.findIndex(step=>step.uses==='./.github/actions/prepare-backend-drivers');
     const [step]=suite.steps.splice(idx,1);
     const packIdx=suite.steps.findIndex(s=>(s.run || '').includes('backend_suite_cache.py pack'));
     suite.steps.splice(packIdx,0,step);
   },verifySharing)],
-  ['mutation/driver-failure-hides-selection',()=>mutate(workflow,value=>{
+  ['mutation/driver-failure-hides-selection',()=>mutate(ciWorkflow(),value=>{
     const entry=native(value);
     const receive=actionStep(entry,'./.github/actions/receive-backend-suite');
     const drivers=actionStep(entry,'./.github/actions/prepare-backend-drivers');
     receive.if='!cancelled() && matrix.backend_shard > 0 && steps.'+drivers.id+".outcome == 'success'";
   })],
-  ['mutation/dropped-parity-diagnostics',()=>mutate(workflow,value=>{
+  ['mutation/dropped-parity-diagnostics',()=>mutate(ciWorkflow(),value=>{
     const upload=actionStep(job(value,'parity-checks'),'actions/upload-artifact');
     upload.with.path=paths(upload).filter(pattern=>!pattern.endsWith('*.llvm.err')).join('\n');
   })],
-  ['mutation/optimizer-needs-o0',()=>mutate(workflow,value=>job(value,'optimizer').needs='ghc-o0')],
-  ['mutation/missing%20shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include.pop())],
-  ['mutation/duplicate-shard',()=>mutate(workflow,value=>native(value).strategy.matrix.include[3].backend_shard=5)],
-  ['mutation/nonblocking%20failures',()=>mutate(workflow,value=>native(value)['continue-on-error']=true)],
-  ['mutation/skipped-campaign',()=>mutate(workflow,value=>findAdapter(value,'direct-candidate').if=false)],
+  ['mutation/optimizer-needs-o0',()=>mutate(ciWorkflow(),value=>job(value,'optimizer').needs='ghc-o0')],
+  ['mutation/missing%20shard',()=>mutate(ciWorkflow(),value=>native(value).strategy.matrix.include.pop())],
+  ['mutation/duplicate-shard',()=>mutate(ciWorkflow(),value=>native(value).strategy.matrix.include[3].backend_shard=5)],
+  ['mutation/nonblocking%20failures',()=>mutate(ciWorkflow(),value=>native(value)['continue-on-error']=true)],
+  ['mutation/skipped-campaign',()=>mutate(ciWorkflow(),value=>findAdapter(value,'direct-candidate').if=false)],
   ['mutation/swallowed-failure',()=>{
-    const value=projected(workflow),needle='tools/shared/run_direct.py';
+    const value=projected(ciWorkflow()),needle='tools/shared/run_direct.py';
     const step=command(value,needle);
     step.run=step.run.replace(/\\\n\s*/g,' ');
     const line=step.run.split('\n').find(line=>line.includes(needle));
@@ -907,17 +920,9 @@ const cases=[
     step.run=step.run.replace(line,line+' || :');
     assert.throws(()=>verifyDirect(value));
   }],
-  ['mutation/missing-budget',()=>mutate(workflow,value=>delete native(value)['timeout-minutes'])],
-  ['mutation/artifact%20collision',()=>mutate(workflow,value=>actionStep(native(value),'actions/upload-artifact').with.name='shared')],
-  ['mutation/artifact-success-only',()=>mutate(workflow,value=>actionStep(native(value),'actions/upload-artifact').if='success()')],
-  ['mutation/aggregate%20missing%20matrix',()=>mutate(workflow,value=>job(value,'pr-gate').needs=job(value,'pr-gate').needs.filter(name=>name!=='native'))],
+  ['mutation/missing-budget',()=>mutate(ciWorkflow(),value=>delete native(value)['timeout-minutes'])],
+  ['mutation/artifact%20collision',()=>mutate(ciWorkflow(),value=>actionStep(native(value),'actions/upload-artifact').with.name='shared')],
+  ['mutation/artifact-success-only',()=>mutate(ciWorkflow(),value=>actionStep(native(value),'actions/upload-artifact').if='success()')],
+  ['mutation/aggregate%20missing%20matrix',()=>mutate(ciWorkflow(),value=>job(value,'pr-gate').needs=job(value,'pr-gate').needs.filter(name=>name!=='native'))],
 ];
-const exact=process.env.MLF_TEST_SUITE===suite?process.env.MLF_TEST_EXACT:undefined;
-const chosen=cases.filter(([label])=>!exact||prefix+label===exact);
-assert.ok(chosen.length,'Unknown CI partition case');
-if(process.argv.includes('--framework-list')) console.log(JSON.stringify(chosen.map(([label])=>prefix+label)));
-else {
-  releaseTestEvent(suite,{plan:chosen.map(([label])=>prefix+label)});
-  for(const [label,run] of chosen) releaseTestCase(suite,prefix+label,run);
-  console.log(`Native CI behavioral partition: ${chosen.length} checks passed.`);
-}
+if (isMainModule(import.meta.url)) runRegisteredCases(suite, prefix, cases, 'Native CI behavioral partition');

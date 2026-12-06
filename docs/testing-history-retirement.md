@@ -86,6 +86,13 @@ link-time rejection in both mismatch directions.
 The [Map balance experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/map-balance), [source cache studies](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/source-query-context),
 [validation reuse experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/validation-reuse) and [offline artifact prototype](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/experimental/artifact-representation)
 are available at the last commit containing their full reproduction material.
+Unreferenced prelude prototypes (`tools/experimental/installed-prelude` and
+`tools/experimental/prepared-prelude`), completed `tools/performance/` study
+directories (`pr55-optimizations`, `owned-reservation`, `foundation-query`,
+`owned-source-context`, `source-fingerprints`, `integer-compare`,
+`crate-prelude`, `source-key-builtins`, and `dense-decode`), and superseded
+`full-compiler` and `crate-query-graph` JSON snapshots are archived at commit
+`301e9d4ee20435084f2d7c7a11c34a4dd0e02a38`.
 The source cache controls install an unsupported record at a current address,
 check exactly one group is inferred again and verify that the following run is warm.
 
@@ -101,8 +108,8 @@ Each link opens the original file at a fixed public revision.
 - [`docs/macos-async-rpath-source-transition.md`](https://github.com/mlf-lang/mlf/blob/ed7b2f65045e440c7aaba968090a2cdd758d0c58/docs/macos-async-rpath-source-transition.md)
 
 For current CI routing and required results, see [CI policy](ci.md).
-`release-async-change-scope` checks job selection and `release-pr-gate` checks
-required job outcomes. For the macOS dependency closure, the hosted builder
+`python-release` checks async job selection and `release-workflow-policy` checks
+required PR gate outcomes. For the macOS dependency closure, the hosted builder
 searches Mach-O `LC_RPATH` entries in order using the declaring loader and
 architecture. It skips an unused `$ORIGIN` entry and rejects an unsupported
 entry when the search reaches it. Run the registered control with

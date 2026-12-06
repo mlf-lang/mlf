@@ -83,13 +83,6 @@
     "list_args": ["--framework-list"],
     "exact": true
   },
-  "benchmark-gate-controls": {
-    "kind": "events",
-    "prefix": "benchmark-gate-controls/",
-    "command": ["node", "tools/release/test-benchmark-gate.mjs"],
-    "list_args": ["--framework-list"],
-    "exact": true
-  },
   "benchmark-provenance": {
     "kind": "events",
     "prefix": "benchmark-provenance/",

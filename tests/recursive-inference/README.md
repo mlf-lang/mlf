@@ -79,18 +79,6 @@ all six direct-module checks, but was deliberately interrupted (exit 130) while
 compiling its first saved-crate builtin prelude, after this exact host route
 passed. The host result is **not** represented as completion of that guest run.
 
-`RecursiveModuleCompatibility.emlf` registers the inventory assertion, the
-canonical query assertion, and the six module and six crate actions with the
-shared framework. The query, module, and crate actions keep their Core IDs. Run it with the same compiler source roots as
-the discovery command, add `-i tests/recursive-inference`, and set
-`MLF_TEST_WORK` to an existing writable project-local absolute directory. It
-can be very slow because the compiler is interpreted while producing builtin
-crate artifacts. This driver does not invoke program execution/native tests.
-
-`TypeclassCompatibility.emlf` runs the `core/typeclasses` registry through
-the guest compiler. Run it with `emlf --run` and the shared source roots above.
-It retains the typeclass labels and IDs from Core.
-
 ## PR22 canonical-source integration
 
 The ordered 739 → 742 recursion migration remains historical evidence, not a
