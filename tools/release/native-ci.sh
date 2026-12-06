@@ -55,8 +55,19 @@ case "$group" in
     esac
     # Small CI hosts (<= 8 GiB, e.g. hosted macos-26) swap-thrash under workflow-level
     # GC_FREE_SPACE_DIVISOR=1 during heavy native compiler preparation and backend runs.
+    # For port-prepare-*, divisor 4 triggers excessive stop-the-world GC on StateTypes
+    # and InferenceConformance (>6h timeout). Divisor 2 keeps peak RSS at 4.16-4.19 GiB
+    # (~46 min without paging on 23.5 GiB Linux; on 7 GiB hosted macos-26, compression/
+    # paging stretches StateTypes to 4h11m51s and InferenceConformance to 5h02m45s,
+    # with SolverReuse at 21m11s and other at 51m25s, all passing within the 6h limit).
+    # preparePortTarget (tests/Tests/CompilerTests.hs) hashes GC_FREE_SPACE_DIVISOR into
+    # its cache key, so `port` must share divisor 2 with `port-prepare-*` to hit all 25
+    # imported prepared targets instead of rebuilding them from scratch.
     if [ "${host_memory_bytes:-0}" -gt 0 ] && [ "${host_memory_bytes:-0}" -le 8589934592 ]; then
-      export GC_FREE_SPACE_DIVISOR=4
+      case "$group" in
+        port|port-prepare-*) export GC_FREE_SPACE_DIVISOR=2 ;;
+        *) export GC_FREE_SPACE_DIVISOR=4 ;;
+      esac
     fi
     ;;
 esac
@@ -65,9 +76,14 @@ if [[ "$group" = port || "$group" = port-prepare-* || "$group" = backends || "$g
   if [ -z "${MLF_TEST_MATRIX_GC_DIVISOR:-}" ]; then
     # Native compiler workloads may need a larger collector allowance, before
     # accounting for its parent test process and the OS. Small CI hosts trade
-    # extra collection work for a measured peak near 3.4 GB with divisor 4.
+    # extra collection work for a measured peak near 3.4 GB with divisor 4 on
+    # backends*, and near 4.2 GiB with divisor 2 on port/port-prepare-* (which
+    # must match so `port` reuses all 25 prepared targets via shared-port.sh).
     if [ "${matrix_memory_bytes:-0}" -gt 0 ] && [ "$matrix_memory_bytes" -le 8589934592 ]; then
-      export MLF_TEST_MATRIX_GC_DIVISOR=4
+      case "$group" in
+        port|port-prepare-*) export MLF_TEST_MATRIX_GC_DIVISOR=2 ;;
+        *) export MLF_TEST_MATRIX_GC_DIVISOR=4 ;;
+      esac
     else
       export MLF_TEST_MATRIX_GC_DIVISOR=1
     fi
