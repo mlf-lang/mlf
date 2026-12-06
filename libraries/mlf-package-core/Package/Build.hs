@@ -1518,8 +1518,8 @@ module Package.Build where {
     missing reason = ioReturn (missingNative id reason)
   } in if S.not (supportsNativeCrates b) then missing
       (J.getText "native-crate-unavailable" "compiler lacks native crate support" (tools b))
-    else if S.not (S.null (J.items profile)) then missing "target uses whole-program native PGO"
     else if eqString id Artifact.builtinCrateIdentity then missing "compiler-owned checked Prelude"
+    else if S.not (S.null (J.items profile)) then missing "target uses whole-program native PGO"
     else if O.starts (cacheDirectory b ++ "/.releases/") metadata then missing "pinned checked release"
     else do {
       let { inputs = S.fromMaybe (panic "missing native producer inputs") (S.lookup eqString metadata prepared) };

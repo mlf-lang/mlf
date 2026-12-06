@@ -30,6 +30,17 @@ static char *field(char **cursor, char *end) {
   *cursor = zero + 1;
   return value;
 }
+static void reap_group(pid_t pid) {
+  if (pid <= 0) return;
+  double deadline = now() + 2.0;
+  for (;;) {
+    if (kill(-pid, SIGKILL) < 0 && errno == ESRCH) return;
+    if (kill(-pid, 0) < 0 && errno == ESRCH) return;
+    if (now() >= deadline) return;
+    struct timespec pause = {0, 1000000};
+    nanosleep(&pause, NULL);
+  }
+}
 /* Dependencies are supplied by the native MLF caller. Validate the complete
  * acyclic specification before starting any children. No compiler policy here. */
 static int group(double bound, const char *specification, int pipeline) {
@@ -121,6 +132,7 @@ static int group(double bound, const char *specification, int pipeline) {
     if (remaining) { struct timespec pause = {0, 1000000}; nanosleep(&pause, NULL); }
   }
   for (long i = 0; i < count; ++i) if (pids[i]) (void)kill(-pids[i], SIGKILL);
+  for (long i = 0; i < count; ++i) if (pids[i]) reap_group(pids[i]);
   int status;
   int children = waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD ? 0 : 1;
   printf("{\"exit_code\":%d,\"wall_seconds\":%.9f,\"remaining_children\":%d,\"maximum_parallel_compilers\":%d,\"stages\":[", failure, now() - start, children, maximum);
@@ -176,7 +188,7 @@ int main(int argc, char **argv) {
     nanosleep(&pause, NULL);
   }
   /* Reap the measured leader, and stop any surviving descendants. */
-  (void)kill(-pid, SIGKILL);
+  reap_group(pid);
   int code = timed_out ? 124 : interrupted ? 128 + interrupted :
     WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 #ifdef __APPLE__
