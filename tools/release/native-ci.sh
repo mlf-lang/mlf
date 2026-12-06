@@ -46,11 +46,22 @@ if [ "$group" = packages ]; then
   }
   llvm-profdata --version
 fi
+case "$group" in
+  unit|packages|self-host|parity|backends|port|port-prepare-*)
+    case "$(uname -s)" in
+      Darwin) host_memory_bytes=$(sysctl -n hw.memsize 2>/dev/null || printf 0) ;;
+      Linux) host_memory_bytes=$(awk '/^MemTotal:/ {printf "%.0f\n", $2 * 1024}' /proc/meminfo 2>/dev/null || printf 0) ;;
+      *) host_memory_bytes=0 ;;
+    esac
+    # Small CI hosts (<= 8 GiB, e.g. hosted macos-26) swap-thrash under workflow-level
+    # GC_FREE_SPACE_DIVISOR=1 during heavy native compiler preparation and backend runs.
+    if [ "${host_memory_bytes:-0}" -gt 0 ] && [ "${host_memory_bytes:-0}" -le 8589934592 ]; then
+      export GC_FREE_SPACE_DIVISOR=4
+    fi
+    ;;
+esac
 if [[ "$group" = port || "$group" = port-prepare-* ]]; then
-  case "$(uname -s)" in
-    Darwin) matrix_memory_bytes=$(sysctl -n hw.memsize) ;;
-    Linux) matrix_memory_bytes=$(awk '/^MemTotal:/ {printf "%.0f\n", $2 * 1024}' /proc/meminfo) ;;
-  esac
+  matrix_memory_bytes=$host_memory_bytes
   if [ -z "${MLF_TEST_MATRIX_GC_DIVISOR:-}" ]; then
     # Native compiler workloads may need a larger collector allowance, before
     # accounting for its parent test process and the OS. Small CI hosts trade
