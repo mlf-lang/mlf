@@ -250,7 +250,7 @@ def download(route, output):
 
 def variant(kind, level):
     if kind == 'suite':
-        require(level == '0', 'backend suite requires O0')
+        require(level in ('0', '2'), 'backend suite requires O0 or O2')
         return 'suite'
     require(kind in ('objects', 'prefix'), 'unsupported cross-run cache')
     return 'prefix' if kind == 'prefix' else 'objects-O' + level
@@ -262,7 +262,7 @@ def producer(kind, level):
         return 'backends-suite', 'Prepare shared backend suite'
     if name == 'objects-O0':
         return 'ghc-o0', 'Prepare shared GHC O0'
-    return 'optimizer', 'Shared compiler source smoke (GHC O2, optimizer)'
+    return 'ghc-o2', 'Prepare shared GHC O2'
 
 
 def completed_producer(base, run, kind, level):
@@ -320,6 +320,7 @@ def cache_family(kind, level):
             del fields[name]
         commands = dict(suite.tool_commands(), runner=suite.runner())
         fields['format'] = suite.FORMAT
+        fields['optimization'] = level
         fields['tools'] = {name: suite.tool_identity(command) for name, command in commands.items()}
         fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         return f'mlf-backends-suite-v1-{fingerprint}-'
@@ -451,8 +452,8 @@ def main():
     args = parser.parse_args()
     started = time.monotonic()
     if args.kind == 'suite':
-        require(args.level == '0' and args.action in ('restore', 'keys', 'authorize'),
-                'use the current manager report and backend_suite_cache.py to pack the O0 suite')
+        require(args.level in ('0', '2') and args.action in ('restore', 'keys', 'authorize'),
+                'use the current manager report and backend_suite_cache.py to pack the suite')
     if args.action == 'keys':
         try:
             family, source, key = cache_keys(args.kind, args.level)
@@ -478,7 +479,7 @@ def main():
             repo = os.environ['GITHUB_REPOSITORY']
             require(os.environ['GITHUB_WORKFLOW_REF'] == f'{repo}/.github/workflows/ci.yml@refs/heads/main',
                     'only main CI may issue suite authority')
-            require(key == cache_keys('suite', '0')[2] and seal == os.environ['EXPECTED_SHA256'],
+            require(key == cache_keys('suite', args.level)[2] and seal == os.environ['EXPECTED_SHA256'],
                     'suite candidate differs from current run key or packed digest')
             with zipfile.ZipFile(path) as archive:
                 manifest = json.loads(archive.read('manifest.json'))

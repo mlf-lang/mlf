@@ -357,6 +357,16 @@
       "release/pr-gate/labeled/ghc-o0/success",
       "release/pr-gate/labeled/ghc-o0/pending",
       "release/pr-gate/labeled/ghc-o0/missing",
+      "release/pr-gate/normal/ghc-o2/failure",
+      "release/pr-gate/normal/ghc-o2/cancelled",
+      "release/pr-gate/normal/ghc-o2/skipped",
+      "release/pr-gate/normal/ghc-o2/pending",
+      "release/pr-gate/normal/ghc-o2/missing",
+      "release/pr-gate/labeled/ghc-o2/failure",
+      "release/pr-gate/labeled/ghc-o2/cancelled",
+      "release/pr-gate/labeled/ghc-o2/success",
+      "release/pr-gate/labeled/ghc-o2/pending",
+      "release/pr-gate/labeled/ghc-o2/missing",
       "release/pr-gate/normal/backends-suite/failure",
       "release/pr-gate/normal/backends-suite/cancelled",
       "release/pr-gate/normal/backends-suite/skipped",
@@ -452,7 +462,15 @@
       "release/pr-gate/normal/shard-7/missing",
       "release/pr-gate/normal/shard-7/substituted",
       "release/pr-gate/normal/shard-8/missing",
-      "release/pr-gate/normal/shard-8/substituted"
+      "release/pr-gate/normal/shard-8/substituted",
+      "release/pr-gate/normal/optimizer-stdlib/missing",
+      "release/pr-gate/normal/optimizer-stdlib/substituted",
+      "release/pr-gate/normal/optimizer-patricia/missing",
+      "release/pr-gate/normal/optimizer-patricia/substituted",
+      "release/pr-gate/normal/optimizer-graphs/missing",
+      "release/pr-gate/normal/optimizer-graphs/substituted",
+      "release/pr-gate/normal/optimizer-shapes/missing",
+      "release/pr-gate/normal/optimizer-shapes/substituted"
     ]
   },
   "release-qualification-gate": {

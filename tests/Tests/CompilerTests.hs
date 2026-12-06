@@ -2492,20 +2492,21 @@ module Tests.CompilerTests where {
       else do {
         receipt <- J.read path;
         let {
-          product = J.getObject "emlf" (J.getObject "outputs" receipt)
+          product = J.getObject "emlf" (J.getObject "outputs" receipt);
+          opt = J.getText "optimization" "" receipt
         };
         O.require (eqString (O.trim identity) "MLF/shared-haskell-v1 GHC" &&
           J.getBool "complete" False receipt && S.not (J.getBool "typecheck_only" True receipt) &&
           eqString (J.getText "producer_host" "" receipt) "GHC" &&
-          eqString (J.getText "optimization" "" receipt) "0" &&
+          (eqString opt "0" || eqString opt "2") &&
           eqString (J.getText "sha256" "" product) hash &&
           eqString (J.getText "path" "" product) (compiler c))
-          "parity requires an authenticated GHC -O0 compiler";
+          "parity requires an authenticated GHC -O0 or -O2 compiler";
         receiptHash <- fileDigest path;
         record c "parity_producer" (B.info
           [ (,) "identity" (J.str (O.trim identity))
           , (,) "compiler_sha256" (J.str hash)
-          , (,) "optimization" (J.str "0")
+          , (,) "optimization" (J.str opt)
           , (,) "build_receipt_sha256" (J.str receiptHash)
           ])
       }

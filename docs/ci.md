@@ -44,10 +44,12 @@ The `CI` workflow runs on every pull request, merge queue group and push to
 ## Reading the PR gate
 
 The aggregate runs even when a prerequisite fails. On an ordinary run,
-all 15 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml)
+all 16 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml)
 must report `success`. The gate requires three `verified: passed` receipts
-from `routine-checks`, `parity-checks` and `lifecycle-checks`. Each of the
-eight `shard_N` outputs must equal its shard number as a string.
+from `routine-checks`, `parity-checks` and `lifecycle-checks`, each of the
+eight `shard_N` outputs equal to its shard number as a string, and each of the
+four `optimizer_<shard>` outputs (`stdlib`, `patricia`, `graphs`, `shapes`)
+equal to its shard name.
 
 Maintainers can apply `ci:skip` to a PR. The gate then requires the same set
 of jobs to report `skipped` and records the skip in the run summary. A green
@@ -127,31 +129,35 @@ repository branch protection.
 
 ## Required compiler source coverage
 
-CI runs the source harness from the authenticated direct GHC build. After
-the O0 producer finishes, three jobs run the routine, parity, and native
-lifecycle checks alongside the shared backend suite build. The routine and
-parity checks install the GHC SDK they use. Each job keeps its own reports
-in `source-smoke-evidence-ghc-O0-checks-<role>`, including reports available
-after a failure. After packing, uploading and publishing the backend suite,
-`backends-suite` optionally warms the content-addressed driver cache
-(`backend-drivers-v2-*`, keyed on the transitive driver package sources, C
-runtime/headers, trace source, native environment, host toolchain and O0
+CI runs the source harness from the authenticated direct GHC build. The
+parallel `ghc-o0` job keeps direct `-O0` compilation and builtin freshness
+coverage without blocking downstream jobs. After the shared `ghc-o2` producer
+finishes, three jobs run the routine, parity, and native lifecycle checks
+alongside the shared backend suite build and four balanced `optimizer` shards
+(`optimizer-stdlib`, `optimizer-patricia`, `optimizer-graphs`,
+`optimizer-shapes`). The routine, parity and optimizer jobs install the GHC SDK
+they use and authenticate the transferred O2 producer against it. Each job
+keeps its own reports in `source-smoke-evidence-ghc-O2-<suite>`, including
+reports available after a failure. After packing, uploading and publishing the
+backend suite, `backends-suite` optionally warms the content-addressed driver
+cache (`backend-drivers-v2-*`, keyed on the transitive driver package sources,
+C runtime/headers, trace source, native environment, host toolchain and O2
 producer binaries) before any shard starts. This optional warm step can fail
 independently of the backend suite build.
 
-GHC O0 shards select disjoint backend families in catalog order. Shard 2
+GHC O2 shards select disjoint backend families in catalog order. Shard 2
 requires the successful parity receipt and shard 3 requires the lifecycle
 receipt. Each preparation records its result before uploading evidence.
 If that upload alone fails, the corresponding shard can still run for
 diagnostics, and the failed preparation job fails the PR gate. A failed
 campaign or a cancelled run blocks the corresponding shard. Shards 1,
-4, 5, 6, 7, and 8 start after O0 and the shared suite finish.
+4, 5, 6, 7, and 8 start after `ghc-o2` and the shared suite finish.
 That preserves backend diagnostics on shard 1 if an independent routine
-check fails. GHC O2 runs its optimizer profile independently. Each shard
-publishes its output only after reconciling case IDs, labels and both
-observations for every catalog coordinate.
+check fails. The four `optimizer` shards run their partitioned O2 checks in
+parallel after `ghc-o2` finishes. Each backend and optimizer shard publishes
+its output only after completing its verified selection.
 
-The backend suite producer receives the current run's GHC O0 tools and builds
+The backend suite producer receives the current run's GHC O2 tools and builds
 the native `backends` target once. Before the manager invocation it can import
 entries from a prior successful `Prepare shared backend suite` job on a push to
 `main`. The restore verifies the producing run, attempt, job, cache key and

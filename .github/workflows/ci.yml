@@ -94,9 +94,6 @@ jobs:
       (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    outputs:
-      shared_id: ${{ steps.shared_upload.outputs.artifact-id }}
-      shared_digest: ${{ steps.pack.outputs.shared_digest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -122,19 +119,6 @@ jobs:
         timeout-minutes: 16
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 900 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 16 --disk-free-mib 4096 .mlf-build/builtin-generation-guard python3 -B tools/shared/generate_builtin_evidence.py --root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/builtin-generation-guard/results --timeout 600
-      - id: pack
-        name: Authenticate and pack the O0 producer
-        run: |
-          cp .mlf-build/ghc-install-cleanup.json .mlf-build/shared-ghc/ghc-install-cleanup.json
-          python3 -B tools/release/ghc-snapshot.py pack shared 0
-      - id: shared_upload
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: ghc-O0-shared-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/shared.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 2
       - uses: ./.github/actions/shared-ghc-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -154,9 +138,80 @@ jobs:
             .mlf-build/builtin-generation-guard/
             .mlf-build/ghc-install-cleanup.json
             .mlf-build/ghc-cache-restore-*.json
+  ghc-o2:
+    name: Prepare shared GHC O2${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    if: *shared_scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      shared_id: ${{ steps.shared_upload.outputs.artifact-id }}
+      shared_digest: ${{ steps.pack.outputs.shared_digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2 # Keep the first parent for current compiler comparisons.
+      - uses: ./.github/actions/shared-ghc-install
+      - name: Restore verified module candidates for O2
+        id: objects
+        uses: ./.github/actions/shared-ghc-cache
+        with:
+          kind: objects
+          operation: restore
+          optimization: '2'
+      - name: Build the O2 producer
+        id: compile
+        env:
+          VERIFIED_OBJECTS: ${{ steps.objects.outputs.hit }}
+        run: |
+          objects=()
+          if [[ "$VERIFIED_OBJECTS" == true ]]; then objects+=(--object-cache "$RUNNER_TEMP/prior-objects"); fi
+          python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir .mlf-build/shared-ghc "${objects[@]}"
+      - name: Preserve actual builtin generation after freshness failure
+        if: failure() && steps.compile.outcome == 'failure'
+        timeout-minutes: 16
+        run: |
+          python3 -B tools/shared/resource_watchdog.py --seconds 900 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 16 --disk-free-mib 4096 .mlf-build/builtin-generation-guard python3 -B tools/shared/generate_builtin_evidence.py --root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/builtin-generation-guard/results --timeout 600
+      - id: pack
+        name: Authenticate and pack the O2 producer
+        run: |
+          cp .mlf-build/ghc-install-cleanup.json .mlf-build/shared-ghc/ghc-install-cleanup.json
+          python3 -B tools/release/ghc-snapshot.py pack shared 2
+      - id: shared_upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ghc-O2-shared-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - uses: ./.github/actions/shared-ghc-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          kind: objects
+          operation: save
+          optimization: '2'
+      - uses: ./.github/actions/shared-ghc-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          kind: prefix
+          operation: save
+          optimization: '0'
+      - name: Retain producer failure evidence
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ghc-O2-producer-diagnostics-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .mlf-build/shared-ghc/receipt.json
+            .mlf-build/shared-ghc/ghc-install-cleanup.json
+            .mlf-build/shared-ghc/*.log
+            .mlf-build/builtin-generation-guard/
+            .mlf-build/ghc-install-cleanup.json
+            .mlf-build/ghc-cache-restore-*.json
   backends-suite:
     name: Prepare shared backend suite${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
-    needs: ghc-o0
+    needs: ghc-o2
     if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -169,8 +224,9 @@ jobs:
       - uses: ./.github/actions/shared-ghc-receive
         with:
           install: 'false'
-          shared-id: ${{ needs.ghc-o0.outputs.shared_id }}
-          shared-digest: ${{ needs.ghc-o0.outputs.shared_digest }}
+          optimization: '2'
+          shared-id: ${{ needs.ghc-o2.outputs.shared_id }}
+          shared-digest: ${{ needs.ghc-o2.outputs.shared_digest }}
       - name: Build the backend suite scheduler
         run: |
           . tools/release/native-environment.sh
@@ -179,6 +235,7 @@ jobs:
         uses: ./.github/actions/main-backend-suite-cache
         with:
           operation: restore
+          optimization: '2'
       - name: Build shared backend suite
         run: |
           . tools/release/native-environment.sh
@@ -206,6 +263,7 @@ jobs:
         uses: ./.github/actions/main-backend-suite-cache
         with:
           operation: save
+          optimization: '2'
           suite-digest: ${{ steps.suite_pack.outputs.suite_digest }}
       - name: Warm verified hosted backend drivers
         continue-on-error: true
@@ -222,13 +280,13 @@ jobs:
             .mlf-build/compiler-tests/backends/selected/backends/suite-build/invocations/**/commands/*.stderr
   native:
     name: &smoke_name Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
-    needs: [ghc-o0, backends-suite]
+    needs: [ghc-o2, backends-suite]
     env: &native_inputs
       SUITE_ID: ${{ needs.backends-suite.outputs.suite_id }}
       SUITE_DIGEST: ${{ needs.backends-suite.outputs.suite_digest }}
       SUITE_ATTEMPT: ${{ needs.backends-suite.outputs.suite_attempt }}
-      SHARED_ID: ${{ needs.ghc-o0.outputs.shared_id }}
-      SHARED_DIGEST: ${{ needs.ghc-o0.outputs.shared_digest }}
+      SHARED_ID: ${{ needs.ghc-o2.outputs.shared_id }}
+      SHARED_DIGEST: ${{ needs.ghc-o2.outputs.shared_digest }}
     if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -244,80 +302,52 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - optimization: '0'
+          - optimization: '2'
             suite: routine
             backend_shard: 1
             preparation: ''
-          - optimization: '0'
+            optimizer_shard: ''
+          - optimization: '2'
             suite: backends-4
             backend_shard: 4
             preparation: ''
-          - optimization: '0'
+            optimizer_shard: ''
+          - optimization: '2'
             suite: backends-5
             backend_shard: 5
             preparation: ''
-          - optimization: '0'
+            optimizer_shard: ''
+          - optimization: '2'
             suite: backends-6
             backend_shard: 6
             preparation: ''
-          - optimization: '0'
+            optimizer_shard: ''
+          - optimization: '2'
             suite: backends-7
             backend_shard: 7
             preparation: ''
-          - optimization: '0'
+            optimizer_shard: ''
+          - optimization: '2'
             suite: backends-8
             backend_shard: 8
             preparation: ''
+            optimizer_shard: ''
     steps: &smoke_steps
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 2 # Keep the first parent for current compiler comparisons.
       - name: Check modular artifact source inputs before compiling
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: |
           python3 -B tools/testing/run.py python-shared-artifact-binary-modular
           python3 -B tools/testing/run.py python-shared-artifact-binary-modular --python-optimization
       - uses: ./.github/actions/shared-ghc-install
-        if: matrix.optimization == '2' || matrix.preparation == 'routine' || matrix.preparation == 'parity'
-      - name: Restore verified module candidates for O2
-        id: objects
-        if: matrix.optimization == '2'
-        uses: ./.github/actions/shared-ghc-cache
-        with:
-          kind: objects
-          operation: restore
-          optimization: '2'
-      - name: Build the O2 producer
-        id: compile
-        if: matrix.optimization == '2'
-        env:
-          VERIFIED_OBJECTS: ${{ steps.objects.outputs.hit }}
-        run: |
-          objects=()
-          if [[ "$VERIFIED_OBJECTS" == true ]]; then objects+=(--object-cache "$RUNNER_TEMP/prior-objects"); fi
-          python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir .mlf-build/shared-ghc "${objects[@]}"
-      - name: Preserve actual builtin generation after freshness failure
-        if: failure() && steps.compile.outcome == 'failure'
-        timeout-minutes: 16
-        run: |
-          python3 -B tools/shared/resource_watchdog.py --seconds 900 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 16 --disk-free-mib 4096 .mlf-build/builtin-generation-guard python3 -B tools/shared/generate_builtin_evidence.py --root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/builtin-generation-guard/results --timeout 600
-      - uses: ./.github/actions/shared-ghc-cache
-        if: matrix.optimization == '2' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          kind: objects
-          operation: save
-          optimization: '2'
-      - uses: ./.github/actions/shared-ghc-cache
-        if: matrix.optimization == '2' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          kind: prefix
-          operation: save
-          optimization: '0'
+        if: matrix.optimizer_shard != '' || matrix.preparation == 'routine' || matrix.preparation == 'parity'
       - id: received
         uses: ./.github/actions/shared-ghc-receive
-        if: matrix.optimization == '0'
         with:
-          install: ${{ (matrix.preparation == 'routine' || matrix.preparation == 'parity') && 'true' || 'false' }}
+          install: ${{ (matrix.optimizer_shard != '' || matrix.preparation == 'routine' || matrix.preparation == 'parity') && 'true' || 'false' }}
+          optimization: '2'
           shared-id: ${{ env.SHARED_ID }}
           shared-digest: ${{ env.SHARED_DIGEST }}
       - name: Require the selected executable producer
@@ -326,41 +356,41 @@ jobs:
           jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
       # The CLI writes query graphs; retained legacy .mlfq API controls remain below.
       - name: Check query graph fingerprints and publication recovery
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 600 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 100 --disk-free-mib 4096 .mlf-build/source-ich-guard python3 -B tools/testing/run.py --inherit-process-group query-graph-acceptance -- .mlf-build/shared-ghc/bin/emlf .mlf-build/source-ich-guard/results
       - name: Check source query graph and lowered fallback
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 600 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 100 --disk-free-mib 4096 .mlf-build/source-graph-guard python3 -B tools/testing/run.py --inherit-process-group source-query-api -- .mlf-build/shared-ghc/receipt.json .mlf-build/source-graph-guard/results
       - name: Check source cache reuse, invalidation and recovery
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 100 --disk-free-mib 4096 .mlf-build/source-context-cache-guard python3 -B tools/testing/run.py --inherit-process-group source-context-cache -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/source-context-cache-guard/results
       - name: Qualify optimized host demand and framework CLI contracts
-        if: matrix.suite == 'optimizer'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/testing/run.py framework-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/framework-direct --suite controls
       - name: Check recursive managed evidence and source-group contracts
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py recursive-managed -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/recursive-managed
       - name: Check known parameter-field projection graph invariants
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py parameter-field-graph -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/parameter-field-graph
       - name: Check source field normalization and exact imported layouts
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py source-field-layouts -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/source-field-layouts
       - name: Check shared-value specialization admission and lazy semantics
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py common-calls -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/common-calls
       - name: Check callback code sharing and capture identity boundaries
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/testing/run.py callback-sharing -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/callback-sharing
       - name: Check compiler shape benchmark contract
-        if: matrix.suite == 'optimizer'
+        if: matrix.optimizer_shard == 'shapes'
         run: python3 -B tools/dev.py check-tools
       - name: Compile thirteen shapes at size 8 against GHC and the Git baseline
-        if: matrix.suite == 'optimizer'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/testing/run.py compiler-shapes --report .mlf-build/test-framework/compiler-shapes-smoke.json -- all \
             --workdir .mlf-build/compiler-shapes-smoke --cohort pr-size-8 \
@@ -371,13 +401,13 @@ jobs:
             --family irregular_literal_table --family nested_poly_types --family rank2_callbacks --family decoder_pipeline
           cat .mlf-build/compiler-shapes-smoke/results/pr-size-8/summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Check inferred constructor writers with both compilers
-        if: matrix.suite == 'optimizer'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/testing/run.py compiler-shapes-correctness --exact compiler-shapes/correctness/inferred_constructor_writers-8 -- \
             --setup .mlf-build/compiler-shapes-smoke/setup/setup.json --output .mlf-build/compiler-shapes-writer-smoke \
             --family inferred_constructor_writers --size 8
       - name: Check Int64 arithmetic and Patricia boundaries
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'patricia'
         run: |
           set -euo pipefail
           python3 -B tools/testing/run.py python-patricia-adapters
@@ -395,38 +425,38 @@ jobs:
             python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 ".mlf-build/int64-$suite-guard" python3 -B tools/testing/run.py --inherit-process-group int64-controls -- --suite "$suite" --producer .mlf-build/shared-ghc --output ".mlf-build/int64-$suite" --gc-prefix /usr --gmp-prefix /usr --gc-library "$(pkg-config --variable=libdir bdw-gc)/libgc.a"
           done
       - name: Check complete datatype context reuse against the named query model
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/datatype-context-guard python3 -B tools/testing/run.py --inherit-process-group datatype-context -- --producer .mlf-build/shared-ghc --output .mlf-build/datatype-context
       - name: Check contract encoding reuse against the named query model
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/contract-context-guard python3 -B tools/testing/run.py --inherit-process-group contract-context -- --producer .mlf-build/shared-ghc --output .mlf-build/contract-context
       - name: Check owned source views and reservations against frozen paths
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/owned-source-context-guard python3 -B tools/testing/run.py --inherit-process-group owned-source-context -- --producer .mlf-build/shared-ghc --output .mlf-build/owned-source-context
       - name: Check finite P1-P3, A1 and F1 correctness
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'patricia'
         run: |
           set -euo pipefail
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/crate-optimization-guard python3 -B tools/testing/run.py --inherit-process-group patricia-integrated -- --suite p123 --producer .mlf-build/shared-ghc --output .mlf-build/crate-optimization-controls
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/a1-integrated-guard python3 -B tools/testing/run.py --inherit-process-group patricia-integrated -- --suite graph --producer .mlf-build/shared-ghc --output .mlf-build/a1-integrated-controls
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/f1-integrated-guard python3 -B tools/testing/run.py --inherit-process-group patricia-fingerprint -- --producer .mlf-build/shared-ghc --output .mlf-build/f1-integrated-controls
       - name: Check Map balance tree and demand semantics
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           set -euo pipefail
           MAP_POLICY_SOURCE="$PWD" python3 -B tools/testing/run.py python-map-policy-prepare-map-policy
           MAP_POLICY_SOURCE="$PWD" python3 -B tools/testing/run.py python-map-policy-prepare-map-policy --python-optimization
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/map-balance-guard python3 -B tools/testing/run.py --inherit-process-group map-policy -- --source "$PWD" --producer .mlf-build/shared-ghc --output .mlf-build/map-balance-controls
       - name: Check generated graph validation boundary
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'patricia'
         run: |
           set -euo pipefail
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/validation-reuse-guard python3 -B tools/testing/run.py --inherit-process-group patricia-integrated -- --suite validation --producer .mlf-build/shared-ghc --output .mlf-build/validation-reuse-controls
       - name: Check canonical builtin and retained file cases
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'patricia'
         run: |
           set -euo pipefail
           python3 -B tools/testing/run.py python-patricia-open-file-comparison
@@ -475,10 +505,10 @@ jobs:
       - name: Qualify hosted TupleList and framework contracts
         if: matrix.preparation == 'routine'
         run: |
-          python3 -B tools/testing/run.py framework-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/framework-direct --suite all --suite-timeout 5400
+          python3 -B tools/testing/run.py framework-direct -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/framework-direct --suite all --suite-timeout 900
       - name: Build shared hosted campaign tools
         id: hosted_campaign_tools
-        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimization == '0' }}
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimizer_shard == '' }}
         run: |
           clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o .mlf-build/shared-ghc/bin/mlf-build-runner
       - name: Exercise compiler build strategies with hosted tools
@@ -545,37 +575,37 @@ jobs:
           python3 -B tools/testing/backend_shard.py '${{ matrix.backend_shard }}' "$toolset" \
             "$PWD/.mlf-build/compiler-tests/backends" "$PWD/.mlf-build/cache"
       - name: Check batched inlining against frozen optimizer
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/batch-replacement-guard python3 -B tools/testing/run.py --inherit-process-group batch-replacement -- --producer .mlf-build/shared-ghc --output .mlf-build/batch-replacement-20261101/ci-controls
       - name: Check permission-view reuse and graph results
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/permission-view-guard python3 -B tools/testing/run.py --inherit-process-group permission-view -- --producer .mlf-build/shared-ghc --producer-source "$PWD" --optimization 2 --output .mlf-build/permission-view-20261101/ci-controls
       - name: Check private-owner header adapters
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/testing/run.py python-c3-delayed-index-private-owner-headers
           python3 -B tools/testing/run.py python-c3-delayed-index-private-owner-headers --python-optimization
       - name: Check delayed fresh indexes against frozen private session
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/c3-delayed-index-guard python3 -B tools/testing/run.py --inherit-process-group delayed-index -- --producer .mlf-build/shared-ghc --producer-source "$PWD" --optimization 2 --output .mlf-build/c3-delayed-index-20261101/ci-controls
       - name: Check fresh survivor merge against frozen C3 and independent model
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/c3-survivors-guard python3 -B tools/testing/run.py --inherit-process-group fresh-survivors -- --producer .mlf-build/shared-ghc --producer-source "$PWD" --optimization 2 --output .mlf-build/c3-survivors-20261101/ci-controls
       - name: Check private projection views against frozen session and independent model
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'shapes'
         run: |
           python3 -B tools/testing/run.py python-full-compiler-contract
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/full-compiler-guard python3 -B tools/testing/run.py --inherit-process-group private-projection-views -- --producer .mlf-build/shared-ghc --producer-source "$PWD" --optimization 2 --output .mlf-build/full-compiler-20261101/ci-controls
       - name: Check Unicode scalar indexing, slicing and host bounds errors
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: |
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/llvm-memory-guard python3 -B tools/testing/run.py --inherit-process-group llvm-unicode-memory -- --producer .mlf-build/shared-ghc --optimization 2 --output .mlf-build/llvm-memory-20261102/ci-controls
       - name: Check lazy IO action specialization with native execution
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: |
           set -euo pipefail
           sudo apt-get install -y libgc-dev
@@ -589,41 +619,56 @@ jobs:
           dpkg-query -W libgc-dev > "$prefix/dependency-version.txt"
           python3 -B tools/testing/run.py io-action-sharing -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/io-action-sharing --clang clang --gc-prefix "$prefix"
       - name: Check binary artifact codecs and real native storage
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: |
           set -euo pipefail
           test -f "$PWD/.mlf-build/io-action-gc/lib/libgc.a"
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 640 --disk-free-mib 4096 .mlf-build/artifact-binary-guard python3 -B tools/testing/run.py --inherit-process-group artifact-binary-native -- --source-root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --clang clang --gc-prefix "$PWD/.mlf-build/io-action-gc" --partial-write-sink /dev/full --output .mlf-build/artifact-binary-guard/results
       - name: Check fixed native library boundaries and lazy exports
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: |
           set -euo pipefail
           python3 -B tools/testing/run.py python-shared-header-validation-adapter
           python3 -B tools/testing/run.py python-shared-header-validation-adapter --python-optimization
           python3 -B tools/testing/run.py native-library -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/native-library --clang clang --gc-prefix .mlf-build/io-action-gc
       - name: Build and check the default installed standard library
-        if: matrix.suite == 'optimizer'
+        if: matrix.optimizer_shard == 'stdlib'
         run: |
           set -euo pipefail
-          sudo apt-get install -y pkg-config
+          sudo apt-get install -y libgc-dev pkg-config
+          prefix="$PWD/.mlf-build/io-action-gc"
+          mkdir -p "$prefix/include" "$prefix/lib"
+          cp /usr/include/gc.h "$prefix/include/gc.h"
+          cp -R /usr/include/gc "$prefix/include/gc"
+          archive="$(cc -print-file-name=libgc.a)"
+          test -f "$archive"
+          cp "$archive" "$prefix/lib/libgc.a"
+          dpkg-query -W libgc-dev > "$prefix/dependency-version.txt"
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/shared/build.py --optimization 2 --build-dir .mlf-build/stdlib-default
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/testing/run.py installed-native-library -- \
             --build-receipt .mlf-build/stdlib-default/receipt.json \
-            --output .mlf-build/stdlib-default-controls --clang clang --gc-prefix .mlf-build/io-action-gc \
+            --output .mlf-build/stdlib-default-controls --clang clang --gc-prefix "$prefix" \
             --frontend-source-root .mlf-build/stdlib-default/sources/libraries/mlf-foundation
           # The prior suite has exited before this owned installation is mutated.
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/testing/run.py native-install-verification
       - name: Check actual MLF mixed-framework source acceptance
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: python3 -B tools/testing/run.py guest-framework -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/guest-framework-source
       - name: Check actual-import guest Graph and Oracle laws
-        if: matrix.optimization == '2'
+        if: matrix.optimizer_shard == 'graphs'
         run: python3 -B tools/testing/run.py guest-state-laws -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/guest-state-laws
       # Retain the codec failure without blocking independent hosted checks.
       - name: Check typed dependency graphs across the host, interpreter and LLVM
-        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimization == '2' }}
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && matrix.optimizer_shard == 'graphs' }}
         run: |
           python3 -B tools/testing/run.py indexvec -- --compiler .mlf-build/shared-ghc/bin/emlf --output .mlf-build/indexvec-controls
+      - name: Record completed optimizer shard
+        id: optimizer_result
+        if: matrix.optimizer_shard != ''
+        env:
+          SHARD: ${{ matrix.optimizer_shard }}
+        run: |
+          echo "optimizer_${SHARD}=${SHARD}" >> "$GITHUB_OUTPUT"
       - name: Record completed preparation
         id: preparation_result
         if: matrix.preparation != ''
@@ -858,26 +903,27 @@ jobs:
             .mlf-build/guest-state-laws/**/*.stderr
   routine-checks:
     name: *smoke_name
-    needs: ghc-o0
+    needs: ghc-o2
     if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env: &preparation_inputs
-      SHARED_ID: ${{ needs.ghc-o0.outputs.shared_id }}
-      SHARED_DIGEST: ${{ needs.ghc-o0.outputs.shared_digest }}
+      SHARED_ID: ${{ needs.ghc-o2.outputs.shared_id }}
+      SHARED_DIGEST: ${{ needs.ghc-o2.outputs.shared_digest }}
     outputs: &preparation_outputs
       verified: ${{ steps.preparation_result.outputs.verified }}
     strategy:
       matrix:
         include:
-          - optimization: '0'
+          - optimization: '2'
             suite: checks-routine
             preparation: routine
             backend_shard: 0
+            optimizer_shard: ''
     steps: *smoke_steps
   parity-checks:
     name: *smoke_name
-    needs: ghc-o0
+    needs: ghc-o2
     if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -886,14 +932,15 @@ jobs:
     strategy:
       matrix:
         include:
-          - optimization: '0'
+          - optimization: '2'
             suite: checks-parity
             preparation: parity
             backend_shard: 0
+            optimizer_shard: ''
     steps: *smoke_steps
   lifecycle-checks:
     name: *smoke_name
-    needs: ghc-o0
+    needs: ghc-o2
     if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -902,16 +949,17 @@ jobs:
     strategy:
       matrix:
         include:
-          - optimization: '0'
+          - optimization: '2'
             suite: checks-lifecycle
             preparation: lifecycle
             backend_shard: 0
+            optimizer_shard: ''
     steps: *smoke_steps
   native-parity:
     name: *smoke_name
-    needs: [ghc-o0, backends-suite, parity-checks]
+    needs: [ghc-o2, backends-suite, parity-checks]
     if: >-
-      ${{ !cancelled() && needs['ghc-o0'].result == 'success' && needs['backends-suite'].result == 'success' &&
+      ${{ !cancelled() && needs['ghc-o2'].result == 'success' && needs['backends-suite'].result == 'success' &&
       (needs['parity-checks'].result == 'success' || needs['parity-checks'].result == 'failure') &&
       needs['parity-checks'].outputs.verified == 'passed' }}
     runs-on: ubuntu-24.04
@@ -922,16 +970,17 @@ jobs:
     strategy:
       matrix:
         include:
-          - optimization: '0'
+          - optimization: '2'
             suite: backends-2
             backend_shard: 2
             preparation: ''
+            optimizer_shard: ''
     steps: *smoke_steps
   native-lifecycle:
     name: *smoke_name
-    needs: [ghc-o0, backends-suite, lifecycle-checks]
+    needs: [ghc-o2, backends-suite, lifecycle-checks]
     if: >-
-      ${{ !cancelled() && needs['ghc-o0'].result == 'success' && needs['backends-suite'].result == 'success' &&
+      ${{ !cancelled() && needs['ghc-o2'].result == 'success' && needs['backends-suite'].result == 'success' &&
       (needs['lifecycle-checks'].result == 'success' || needs['lifecycle-checks'].result == 'failure') &&
       needs['lifecycle-checks'].outputs.verified == 'passed' }}
     runs-on: ubuntu-24.04
@@ -942,24 +991,48 @@ jobs:
     strategy:
       matrix:
         include:
-          - optimization: '0'
+          - optimization: '2'
             suite: backends-3
             backend_shard: 3
             preparation: ''
+            optimizer_shard: ''
     steps: *smoke_steps
   optimizer:
     name: *smoke_name
+    needs: ghc-o2
     if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env: *preparation_inputs
+    outputs:
+      optimizer_stdlib: ${{ steps.optimizer_result.outputs.optimizer_stdlib }}
+      optimizer_patricia: ${{ steps.optimizer_result.outputs.optimizer_patricia }}
+      optimizer_graphs: ${{ steps.optimizer_result.outputs.optimizer_graphs }}
+      optimizer_shapes: ${{ steps.optimizer_result.outputs.optimizer_shapes }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - optimization: '2'
-            suite: optimizer
+            suite: optimizer-stdlib
             preparation: ''
             backend_shard: 0
+            optimizer_shard: stdlib
+          - optimization: '2'
+            suite: optimizer-patricia
+            preparation: ''
+            backend_shard: 0
+            optimizer_shard: patricia
+          - optimization: '2'
+            suite: optimizer-graphs
+            preparation: ''
+            backend_shard: 0
+            optimizer_shard: graphs
+          - optimization: '2'
+            suite: optimizer-shapes
+            preparation: ''
+            backend_shard: 0
+            optimizer_shard: shapes
     steps: *smoke_steps
   build-runner:
     name: Native build runner (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
@@ -1242,8 +1315,8 @@ jobs:
     # A skipped manual job must not satisfy the required check on the same SHA.
     name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity') && 'Unrelated PR label' || 'PR gate' }}
     if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity')
-    # Matrix status covers job failures. The outputs identify the backend selections that finished.
-    needs: [metadata, ghc-o0, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, build-runner, async-runtime, async-language, frozen-build-benchmark]
+    # Matrix status covers job failures. The outputs identify the backend and optimizer selections that finished.
+    needs: [metadata, ghc-o0, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, build-runner, async-runtime, async-language, frozen-build-benchmark]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1253,7 +1326,7 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
@@ -1263,12 +1336,13 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "success")
             and all(."routine-checks", ."parity-checks", ."lifecycle-checks"; .outputs == {"verified":"passed"})
             and (.native.outputs == {"shard_1":"1", "shard_4":"4", "shard_5":"5", "shard_6":"6", "shard_7":"7", "shard_8":"8"})
             and (."native-parity".outputs == {"shard_2":"2"})
             and (."native-lifecycle".outputs == {"shard_3":"3"})
+            and (.optimizer.outputs == {"optimizer_graphs":"graphs", "optimizer_patricia":"patricia", "optimizer_shapes":"shapes", "optimizer_stdlib":"stdlib"})
           ' <<< "$CHECKS"
   qualification:
     name: Complete main qualification

@@ -21,10 +21,10 @@ process.on('uncaughtExceptionMonitor', error => {
 });
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release'),
   frozenBench = readWorkflow('frozen-build-benchmark');
-const requiredJobs = ['metadata', 'ghc-o0', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
+const requiredJobs = ['metadata', 'ghc-o0', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
   'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime',
   'async-language', 'frozen-build-benchmark'];
-const context = github => ({github, matrix: {optimization: '0', suite: 'routine', os: 'ubuntu-24.04'}});
+const context = github => ({github, matrix: {optimization: '2', suite: 'routine', os: 'ubuntu-24.04'}});
 
 check('concurrency', () => {
   const verify = workflow => {
@@ -145,7 +145,9 @@ check('hosted-guest', () => {
   for (const path of expected) assert.ok(paths(upload).includes('.mlf-build/'+path));
   for (const adapter of ['guest-framework','guest-state-laws']) {
     const step = commandStep(native,'tools/testing/run.py '+adapter+' --');
-    for (const optimization of ['0','2']) assert.equal(selected(step,{matrix:{optimization}}),optimization === '2');
+    for (const optimizer_shard of ['','stdlib','patricia','graphs','shapes']) {
+      assert.equal(selected(step,{matrix:{optimizer_shard}}),optimizer_shard === 'graphs');
+    }
   }
 });
 check('resource-and-output-bounds', () => {

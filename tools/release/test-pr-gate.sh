@@ -25,13 +25,14 @@ check() {
   checks=$((checks + 1))
   release_pass
 }
-required=(metadata native ghc-o0 backends-suite optimizer windows-runtime build-runner async-runtime async-language
+required=(metadata native ghc-o0 ghc-o2 backends-suite optimizer windows-runtime build-runner async-runtime async-language
           frozen-build-benchmark routine-checks parity-checks lifecycle-checks native-parity native-lifecycle)
 base=$(printf '%s\n' "${required[@]}" | jq -Rn '[inputs | {key:.,value:{result:"success"}}] | from_entries')
 base=$(jq '
   .native.outputs={shard_1:"1",shard_4:"4",shard_5:"5",shard_6:"6",shard_7:"7",shard_8:"8"}
   | .["native-parity"].outputs={shard_2:"2"}
   | .["native-lifecycle"].outputs={shard_3:"3"}
+  | .optimizer.outputs={optimizer_stdlib:"stdlib",optimizer_patricia:"patricia",optimizer_graphs:"graphs",optimizer_shapes:"shapes"}
   | (.["routine-checks","parity-checks","lifecycle-checks"].outputs)={verified:"passed"}' <<< "$base")
 skipped=$(jq 'map_values({result:"skipped"})' <<< "$base")
 check normal/complete pass "$success_filter" "$base"
@@ -59,6 +60,11 @@ for shard in 1 2 3 4 5 6 7 8; do
   esac
   check "normal/shard-$shard/missing" fail "$success_filter" "$(jq --arg owner "$owner" --arg k "$key" 'del(.[$owner].outputs[$k])' <<< "$base")"
   check "normal/shard-$shard/substituted" fail "$success_filter" "$(jq --arg owner "$owner" --arg k "$key" --arg other "$((shard % 8 + 1))" '.[$owner].outputs[$k]=$other' <<< "$base")"
+done
+for shard in stdlib patricia graphs shapes; do
+  key="optimizer_$shard"
+  check "normal/optimizer-$shard/missing" fail "$success_filter" "$(jq --arg k "$key" 'del(.optimizer.outputs[$k])' <<< "$base")"
+  check "normal/optimizer-$shard/substituted" fail "$success_filter" "$(jq --arg k "$key" '.optimizer.outputs[$k]="other"' <<< "$base")"
 done
 for role in routine parity lifecycle; do
   owner="$role-checks"

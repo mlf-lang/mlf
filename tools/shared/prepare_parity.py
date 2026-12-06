@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the existing parity fixtures with an authenticated GHC O0 producer."""
+"""Build the existing parity fixtures with an authenticated GHC O0 or O2 producer."""
 
 from __future__ import annotations
 
@@ -303,7 +303,7 @@ def prepare(build_receipt, output):
     output.mkdir(parents=True, exist_ok=False)
     record = {
         'format': 1, 'complete': False, 'producer_host': 'GHC',
-        'implementation_identity': IDENTITY, 'optimization': '0', 'commands': [],
+        'implementation_identity': IDENTITY, 'optimization': None, 'commands': [],
         'build_receipt': str(build_receipt), 'sources': {}, 'outputs': {},
     }
 
@@ -319,8 +319,9 @@ def prepare(build_receipt, output):
         record['build_receipt_sha256'] = producer_identity['sha256']
         transferred = is_transferred_build(build_receipt)
         producer = authenticate_build(build_receipt, build / 'bin')
-        if producer['optimization'] != '0':
-            raise ValueError('parity fixtures require the authenticated GHC O0 producer')
+        if producer['optimization'] not in ('0', '2'):
+            raise ValueError('parity fixtures require an authenticated GHC O0 or O2 producer')
+        record['optimization'] = producer['optimization']
         objects = producer.get('object_inputs', {})
         verify_objects(build, objects)
         record['object_inputs'] = objects
@@ -333,7 +334,7 @@ def prepare(build_receipt, output):
         record['compiled_objects'] = []
 
         flags = ['-XHaskell2010', '-package-env', '-', '-clear-package-db', '-global-package-db',
-                 '-no-user-package-db', '-hide-all-packages', '-O0', *DEMAND_FLAGS]
+                 '-no-user-package-db', '-hide-all-packages', '-O' + producer['optimization'], *DEMAND_FLAGS]
         for package in PACKAGES:
             flags.extend(['-package', package])
         ghc, cc = record['local_ghc']['ghc']['path'], record['local_cc']['path']
