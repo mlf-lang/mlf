@@ -1,13 +1,13 @@
 name: Frozen build benchmark
 # Track cold-build compilation cost of the pinned frozen MLF compiler closure on
-# main (ghc -O2 vs current main GHC-hosted -O2 emlf) on the same ubuntu-24.04 runner.
+# main (ghc -O2, current GHC-hosted MLF, and current Native MLF) on one runner.
 on:
   push:
     branches: [main]
   workflow_dispatch:
     inputs:
       mode:
-        description: Benchmark mode (trend = ghc vs HEAD; compare = ghc vs live base vs HEAD)
+        description: Hosted mode (trend = ghc vs HEAD; compare adds live base); both include Native HEAD
         type: choice
         default: trend
         options:
@@ -21,13 +21,14 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: frozen-build-benchmark-${{ github.ref }}
+  # Keep each main revision, including pending runs during a burst of merges.
+  group: frozen-build-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
   cancel-in-progress: false
 jobs:
   benchmark:
-    name: Frozen dual cold build trend (GHC O2 vs hosted MLF)
+    name: Frozen cold build trend (GHC O2, hosted MLF, native MLF)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -55,6 +56,7 @@ jobs:
           args=(
             run
             --mode "$BENCH_MODE"
+            --include-native
             --producer .mlf-build/shared-ghc
             --config tools/performance/frozen-build/config.json
             --output .mlf-build/frozen-build-benchmark
@@ -77,6 +79,16 @@ jobs:
             .mlf-build/frozen-build-benchmark/**/*.stderr
             .mlf-build/frozen-build-benchmark/cold-a-ghc/ghc.stdout
             .mlf-build/frozen-build-benchmark/setup/base-producer-build.log
+            .mlf-build/frozen-build-benchmark/setup/native/native-producer.json
+            .mlf-build/frozen-build-benchmark/setup/native/native-producer-build.json
+            .mlf-build/frozen-build-benchmark/setup/native/native-producer-build.stdout
+            .mlf-build/frozen-build-benchmark/setup/native/seed/bootstrap.json
+            .mlf-build/frozen-build-benchmark/setup/native/seed/build-report.json
+            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/native-cold-build.json
+            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/native-cold-build.stdout
+            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/source/**/*.json
+            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/products/**/*.json
+            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/cache/**/*.queries
       - name: Trigger mlf-perf benchmark dispatch
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:

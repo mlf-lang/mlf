@@ -39,6 +39,20 @@ def prepare(source, output, revision):
     subprocess.run(['git', '-C', source, 'ls-files', '--error-unmatch', '--', *inputs],
                    stdout=subprocess.DEVNULL, check=True)
     subprocess.run(['git', '-C', source, 'diff', '--quiet', revision, '--', *inputs], check=True)
+    return project(source, output, frozen, rows, paths)
+
+
+def project(source, output, frozen, rows, paths):
+    """Project an already authenticated closure, including a git-archive snapshot.
+
+    The caller authenticates the manifest/source inventory before this operation;
+    every selected source is checked again while copying. ``prepare`` retains
+    its tracked-file and clean-revision checks for the standalone CLI.
+    """
+    source = source.resolve(strict=True)
+    output = output.resolve()
+    if output.is_relative_to(source):
+        raise ValueError('prepare the frozen package outside the source checkout')
     manifests = {path: json.loads(path.read_bytes()) for path in paths}
     ownership = {}
     for row in rows:

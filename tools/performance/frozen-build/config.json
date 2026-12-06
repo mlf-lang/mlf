@@ -14,6 +14,15 @@
     "jobs": 1,
     "endpoint": "crate-plan-v1"
   },
+  "native": {
+    "endpoint": "production-split-native-v1",
+    "setup_wall_seconds": 5400,
+    "wall_limit_seconds": 7200,
+    "process_tree_rss_limit_mib": 10240,
+    "address_space_limit_mib": 6144,
+    "disk_free_floor_mib": 3072,
+    "gc_free_space_divisor": 1
+  },
   "gate": {
     "max_rts_allocated_regression_pct": 2.0,
     "max_peak_rss_regression_pct": 8.0,

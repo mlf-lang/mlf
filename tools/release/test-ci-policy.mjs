@@ -232,7 +232,18 @@ check('native-and-publishing', () => {
   const benchCi = job(ci, 'frozen-build-benchmark');
   const benchMain = job(frozenBench, 'benchmark');
   commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
-  commandStep(benchMain, 'tools/performance/frozen-build/benchmark.py');
+  const mainRun = commandStep(benchMain, 'tools/performance/frozen-build/benchmark.py');
+  for (const mode of ['trend', 'compare']) {
+    const calls = successfulCalls(mainRun.run, {
+      env: {BENCH_MODE: mode, BASE_REF: '', GITHUB_STEP_SUMMARY: '/step-summary'},
+    });
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].argv.includes('--include-native'), 'Main and manual trends always measure Native MLF');
+    assert.equal(calls[0].argv[calls[0].argv.indexOf('--mode') + 1], mode);
+  }
+  const trendGroup = run_id => render(frozenBench.concurrency.group,
+    {github: {ref: 'refs/heads/main', run_id, run_attempt: 1}});
+  assert.notEqual(trendGroup(1), trendGroup(2), 'Later main pushes must not replace pending measurements');
   for (const [event_name, labels] of [['pull_request', []], ['pull_request', [{name:'ci:full'}]], ['merge_group', []], ['push', []], ['workflow_dispatch', []]]) {
     for (const windows_runtime_only of [false, true]) {
       const expected = event_name === 'pull_request'

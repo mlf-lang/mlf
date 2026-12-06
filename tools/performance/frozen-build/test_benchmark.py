@@ -1358,5 +1358,92 @@ class DynamicRelinkTest(unittest.TestCase):
             self.assertGreater(parsed['bytes_allocated'], 0)
 
 
+class NativeTrendIntegrationTest(unittest.TestCase):
+    def sample(self):
+        config = sample_config()
+        config['native'] = {'endpoint': 'production-split-native-v1'}
+        report = sample_compare_report()
+        report['mode'] = 'trend'
+        report['native_requested'] = True
+        report['native_producer'] = {
+            'source_commit': report['head_sha'],
+            'identity': 'MLF/shared-haskell-v1 native-MLF',
+            'setup_wall_seconds': 42.0,
+        }
+        report['cold_build_head_native_mlf'] = {
+            'passed': True, 'commit_sha': report['head_sha'],
+            'endpoint': 'production-split-native-v1', 'schedule': 'split',
+            'crate_layout': 'multi', 'link_mode': 'native', 'jobs': 1,
+            'crate_count': 10, 'fresh_groups': 6600, 'reused_groups': 0, 'cache_hits': 0,
+            'wall_seconds': 600.0, 'cpu_seconds': 599.0, 'peak_rss_bytes': 3_500_000_000,
+            'artifacts': {
+                'emlf': {'bytes': 18_000_000, 'sha256': '6' * 64},
+                'llvm': {'count': 10, 'bytes': 100_000_000, 'sha256': '7' * 64},
+            },
+            'gc': {
+                'measurement': 'GC_PRINT_STATS', 'allocation_is_lower_bound': True,
+                'observed_allocated_bytes_at_collections': 700_000_000_000,
+                'collection_count': 1000, 'stream_count': 26,
+                'complete_collection_seconds': 240.0, 'world_stopped_seconds': 215.0,
+            },
+            'cli_checks': {'version': 'emlf 0.3.0', 'implementation_identity': 'MLF/shared-haskell-v1 native-MLF'},
+        }
+        report['ratios'].update(head_native_mlf_over_ghc_wall=3.333333, head_native_mlf_over_ghc_cpu=3.422857)
+        return config, report
+
+    def test_native_is_opt_in_for_existing_pr_gate(self):
+        parser = benchmark.build_parser()
+        args = parser.parse_args(['run', '--producer', 'hosted', '--output', 'fresh'])
+        self.assertFalse(args.include_native)
+        args = parser.parse_args(['run', '--mode', 'trend', '--include-native', '--producer', 'hosted', '--output', 'fresh'])
+        self.assertTrue(args.include_native)
+        self.assertTrue(benchmark.evaluate_gate(sample_compare_report(), sample_config())['passed'])
+
+    def test_native_timing_is_observational_and_summary_explains_measurements(self):
+        config, report = self.sample()
+        report['cold_build_head_native_mlf']['wall_seconds'] *= 10
+        report['ratios']['head_native_mlf_over_ghc_wall'] *= 10
+        evaluation = benchmark.evaluate_gate(report, config)
+        self.assertTrue(evaluation['passed'], evaluation['failures'])
+        summary = benchmark.render_markdown_summary(report, config, evaluation)
+        for text in ('Cold Build C', 'production split', 'lower bound', 'excluded', 'wait4', 'different metrics'):
+            self.assertIn(text, summary)
+
+    def test_requested_native_leg_cannot_silently_disappear(self):
+        config, report = self.sample()
+        del report['cold_build_head_native_mlf']
+        evaluation = benchmark.evaluate_gate(report, config)
+        self.assertFalse(evaluation['passed'])
+        self.assertIn('cold_build_native_contract_failed', [row['code'] for row in evaluation['failures']])
+
+    def test_wrong_producer_warm_cache_and_incomplete_metrics_fail(self):
+        config, good = self.sample()
+        controls = [
+            ('commit_sha', 'a' * 40), ('reused_groups', 1), ('cache_hits', 1),
+            ('crate_count', 9), ('jobs', 2), ('schedule', 'fused'),
+            ('link_mode', 'ir'), ('peak_rss_bytes', None), ('gc', {}),
+        ]
+        for field, value in controls:
+            with self.subTest(field=field):
+                report = copy.deepcopy(good)
+                report['cold_build_head_native_mlf'][field] = value
+                self.assertFalse(benchmark.evaluate_gate(report, config)['passed'])
+        report = copy.deepcopy(good)
+        report['native_producer']['source_commit'] = config['frozen_source']['commit']
+        self.assertFalse(benchmark.evaluate_gate(report, config)['passed'])
+
+    def test_native_ratio_must_be_present(self):
+        config, report = self.sample()
+        del report['ratios']['head_native_mlf_over_ghc_wall']
+        self.assertFalse(benchmark.evaluate_gate(report, config)['passed'])
+
+
+def load_tests(loader, tests, pattern):
+    # Keep the established release-suite entry point and all existing test IDs.
+    import test_native
+    tests.addTests(loader.loadTestsFromModule(test_native))
+    return tests
+
+
 if __name__ == '__main__':
     unittest.main()
