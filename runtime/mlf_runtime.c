@@ -58,7 +58,9 @@ static void *gc_integer_realloc(void *memory, size_t old_size, size_t size) {
     return result;
 }
 static void gc_integer_free(void *memory, size_t size) { (void)size; GC_FREE(memory); }
+#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
 static size_t gc_interior_pad;
+#endif
 static void gc_start(void) {
     static int initialized;
     if (initialized) return;
@@ -71,7 +73,9 @@ static void gc_start(void) {
         GC_set_all_interior_pointers(0);
     gc_register_layout();
     GC_INIT();
+#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
     gc_interior_pad = GC_get_all_interior_pointers() ? 1 : 0;
+#endif
 #if !defined(GC_FREE_SPACE_DIVISOR)
     if (!getenv("GC_FREE_SPACE_DIVISOR")) GC_set_free_space_divisor(1);
 #endif
