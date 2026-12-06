@@ -90,7 +90,37 @@ GHC is reported, not a pass/fail threshold. Look for `summary.md` and
 `report.json` in the run's `frozen-build-gate-evidence-<attempt>` artifact.
 On a push to `main`, the CI job delegates measurement to the separate
 [Frozen build benchmark workflow](../.github/workflows/frozen-build-benchmark.yml),
-which records direct GHC versus the current hosted compiler as a trend.
+which records three cold builds on the same runner and pinned CPU:
+
+| Leg | Compiler running the build | Build route |
+| --- | --- | --- |
+| A | GHC 9.14.1 `-O2` | Direct cold GHC build |
+| B | Current GHC-hosted MLF `-O2` | Direct planned LLVM emission and Clang `-O2` |
+| C | Current Native MLF `emlf` and `mlfpkg` | Production `split` / `multi` / `native`, `--jobs 1` |
+
+All three use the same frozen 108-module, 10-crate source closure pinned in
+`config.json`. The workflow enables C with `--include-native`, builds its native
+producer from the checked-out main revision before measurement, and excludes
+that preparation from the timed cold build. It never uses B's frozen-source
+output as the current compiler. C starts with empty package and query caches;
+its report verifies the producer, strategy, all fresh groups, zero cache hits,
+and the published executable. A/B and C use different build routes, so their
+ratios describe complete workflows rather than isolating code-generation speed.
+
+C records wall time, CPU time, kernel `wait4` peak RSS, LLVM and executable
+sizes, and BDWGC collection statistics. Allocation observed by `GC_PRINT_STATS`
+is explicitly a lower bound: allocation after a process's last collection is
+not included. Raw GC logs, build reports, producer receipts, `summary.md`, and
+`report.json` are retained in the 90-day `frozen-build-trend-<run>-<attempt>`
+artifact. Sampled process-tree RSS is separate because shared pages after a
+`fork()` can be counted more than once.
+
+Every push to `main`, including a merged PR, runs this workflow automatically;
+manual dispatch also includes C. Runs have distinct concurrency groups so a
+later merge does not replace a pending measurement. Native setup and measurement
+have separate timeout and resource budgets, without changing the existing
+hosted PR regression thresholds. C's performance is observational; its build,
+coldness, provenance, and report contracts still must pass.
 
 ### Explicit PR async parity
 

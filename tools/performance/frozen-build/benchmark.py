@@ -22,6 +22,9 @@ Modes:
   trend (push to main / workflow_dispatch in frozen-build-benchmark.yml):
     1. Cold Build A (`ghc -O2`): cold-compile frozen MLF source.
     2. Cold Build B (`HEAD` GHC-hosted -O2 emlf): cold-compile frozen MLF source.
+    3. With --include-native, Cold Build C (`HEAD` native emlf + mlfpkg):
+       cold-compile the same frozen closure through the production split scheduler.
+       Prepare the current checkout's native producer outside the timed window.
     Enforces build/coldness/contract checks and emits Markdown + JSON trends.
 """
 from __future__ import annotations
@@ -1443,6 +1446,55 @@ def _mlf_contract_ok(run: dict[str, Any], require_zero_reused: bool) -> tuple[bo
     return ok, detail
 
 
+def _native_contract_ok(run: dict[str, Any], report: dict[str, Any], config: dict[str, Any]) -> tuple[bool, str]:
+    """Native timing is observational, but missing evidence must fail closed."""
+    artifacts = run.get('artifacts') if isinstance(run.get('artifacts'), dict) else {}
+    llvm = artifacts.get('llvm') if isinstance(artifacts.get('llvm'), dict) else {}
+    gc = run.get('gc') if isinstance(run.get('gc'), dict) else {}
+    producer = report.get('native_producer') if isinstance(report.get('native_producer'), dict) else {}
+    identity_ok = (
+        run.get('commit_sha') == report.get('head_sha')
+        and producer.get('source_commit') == report.get('head_sha')
+        and producer.get('identity') == 'MLF/shared-haskell-v1 native-MLF'
+    )
+    route_ok = (
+        run.get('endpoint') == config.get('native', {}).get('endpoint') == 'production-split-native-v1'
+        and run.get('schedule') == 'split'
+        and run.get('crate_layout') == 'multi'
+        and run.get('link_mode') == 'native'
+        and run.get('jobs') == 1
+        and run.get('crate_count') == config['frozen_source']['crate_count']
+    )
+    cold_ok = (
+        _is_pos_int(run.get('fresh_groups'))
+        and _is_nonneg_int(run.get('reused_groups')) and run['reused_groups'] == 0
+        and _is_nonneg_int(run.get('cache_hits')) and run['cache_hits'] == 0
+    )
+    artifacts_ok = _artifact_ok(artifacts.get('emlf')) and _artifact_ok(llvm) and _is_pos_int(llvm.get('count'))
+    metrics_ok = (
+        _is_pos_number(run.get('wall_seconds'))
+        and _is_pos_number(run.get('cpu_seconds'))
+        and _is_pos_int(run.get('peak_rss_bytes'))
+    )
+    gc_ok = (
+        gc.get('measurement') == 'GC_PRINT_STATS'
+        and gc.get('allocation_is_lower_bound') is True
+        and _is_pos_int(gc.get('observed_allocated_bytes_at_collections'))
+        and _is_pos_int(gc.get('collection_count'))
+        and _is_pos_int(gc.get('stream_count'))
+        and _is_pos_number(gc.get('complete_collection_seconds'))
+        and _is_pos_number(gc.get('world_stopped_seconds'))
+    )
+    cli_ok = _cli_contract_ok(run, 'MLF/shared-haskell-v1 native-MLF')
+    ok = run.get('passed') is True and all((identity_ok, route_ok, cold_ok, artifacts_ok, metrics_ok, gc_ok, cli_ok))
+    detail = (
+        f"passed={run.get('passed')}, identity_ok={identity_ok}, route_ok={route_ok}, "
+        f"cold_ok={cold_ok}, artifacts_ok={artifacts_ok}, metrics_ok={metrics_ok}, "
+        f"gc_ok={gc_ok}, cli_ok={cli_ok}"
+    )
+    return ok, detail
+
+
 def evaluate_gate(report: dict[str, Any], config: dict[str, Any], *, mode: str | None = None) -> dict[str, Any]:
     """Deterministically evaluate hard gate rules for compare or trend mode."""
     if config.get('schema') != CONFIG_SCHEMA:
@@ -1505,12 +1557,29 @@ def evaluate_gate(report: dict[str, Any], config: dict[str, Any], *, mode: str |
     if not head_ok:
         failures.append({'code': 'cold_build_head_contract_failed', 'message': head_detail})
 
+    native_requested = report.get('native_requested', False)
+    if not isinstance(native_requested, bool):
+        failures.append({'code': 'invalid_native_requested', 'message': 'native_requested must be a boolean'})
+    if native_requested or 'cold_build_head_native_mlf' in report:
+        cold_native = report.get('cold_build_head_native_mlf')
+        native_ok, native_detail = _native_contract_ok(
+            cold_native if isinstance(cold_native, dict) else {}, report, config,
+        )
+        checks.append({
+            'name': 'cold_build_native_contract', 'kind': 'hard_gate',
+            'status': 'pass' if native_ok else 'fail', 'detail': native_detail,
+        })
+        if not native_ok:
+            failures.append({'code': 'cold_build_native_contract_failed', 'message': native_detail})
+
     # Required ratio keys check (completeness guard; ratio magnitudes stay observational)
     required_ratio_keys = [
         'head_hosted_mlf_over_ghc_wall',
         'head_hosted_mlf_over_ghc_cpu',
         'head_hosted_mlf_frontend_over_ghc_wall',
     ]
+    if native_requested or 'cold_build_head_native_mlf' in report:
+        required_ratio_keys.extend(['head_native_mlf_over_ghc_wall', 'head_native_mlf_over_ghc_cpu'])
     if effective_mode == 'compare':
         required_ratio_keys.extend([
             'base_hosted_mlf_over_ghc_wall',
@@ -1704,6 +1773,7 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
     cold_a = report.get('cold_build_a_ghc') if isinstance(report.get('cold_build_a_ghc'), dict) else {}
     cold_base = report.get('cold_build_base_hosted_mlf') if isinstance(report.get('cold_build_base_hosted_mlf'), dict) else {}
     cold_head = report.get('cold_build_head_hosted_mlf') if isinstance(report.get('cold_build_head_hosted_mlf'), dict) else {}
+    cold_native = report.get('cold_build_head_native_mlf') if isinstance(report.get('cold_build_head_native_mlf'), dict) else {}
     ratios = report.get('ratios') if isinstance(report.get('ratios'), dict) else {}
     gate_cfg = config.get('gate') if isinstance(config.get('gate'), dict) else {}
     mode = evaluation.get('mode', report.get('mode', 'compare'))
@@ -1760,12 +1830,38 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         ])
     else:
         lines.extend([
-            '### Dual Same-Machine Cold Build Trend (`ghc -O2` vs `main` Hosted MLF)',
+            '### Same-Machine Cold Build Trend (A: GHC, B: Hosted MLF)',
             '',
             '| Cold Build | Wall (s) | CPU (s) | Peak RSS | RTS Allocated | RTS Max Live | Ratio vs GHC | Fresh Work |',
             '| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
             f"| **A. `ghc -O2` (frozen)** | {_fmt_num(cold_a.get('wall_seconds'))} | {_fmt_num(cold_a.get('cpu_seconds'))} | {fmt_mib(cold_a.get('peak_rss_bytes'))} | {fmt_gib(a_rts.get('bytes_allocated'))} | {fmt_mib(a_rts.get('max_live_bytes'))} | 1.000x | {cold_a.get('fresh_shared_modules', 0)} modules + Main ({cold_a.get('reused_modules', 0)} reused) |",
             f"| **B. `main` hosted MLF** | {_fmt_num(cold_head.get('wall_seconds'))} | {_fmt_num(cold_head.get('cpu_seconds'))} | {fmt_mib(cold_head.get('peak_rss_bytes'))} | {fmt_gib(head_rts.get('bytes_allocated'))} | {fmt_mib(head_rts.get('max_live_bytes'))} | {_fmt_num(ratios.get('head_hosted_mlf_over_ghc_wall'), '.3f', 'x')} | {cold_head.get('fresh_groups', 0)} groups ({cold_head.get('reused_groups', 0)} reused) |",
+            '',
+        ])
+
+    if report.get('native_requested') or cold_native:
+        gc = cold_native.get('gc', {})
+        native_artifacts = cold_native.get('artifacts', {})
+        native_bin = native_artifacts.get('emlf', {})
+        native_ll = native_artifacts.get('llvm', {})
+        native_setup = report.get('native_producer', {})
+        lines.extend([
+            '### Cold Build C — Native MLF (production split)',
+            '',
+            'C uses the current checkout\'s native `emlf` and `mlfpkg` on the same frozen source, '
+            'with `--schedule split --crate-layout multi --link-mode native --jobs 1`. '
+            'Native producer preparation is excluded from C\'s time.',
+            '',
+            '| Wall (s) | CPU (s) | Kernel peak RSS | BDWGC observed allocation | GC complete (s) | World-stop (s) | Ratio vs GHC |',
+            '| ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+            f"| {_fmt_num(cold_native.get('wall_seconds'))} | {_fmt_num(cold_native.get('cpu_seconds'))} | {fmt_mib(cold_native.get('peak_rss_bytes'))} | {fmt_gib(gc.get('observed_allocated_bytes_at_collections'))} | {_fmt_num(gc.get('complete_collection_seconds'))} | {_fmt_num(gc.get('world_stopped_seconds'))} | {_fmt_num(ratios.get('head_native_mlf_over_ghc_wall'), '.3f', 'x')} |",
+            '',
+            f"- **Coldness**: {cold_native.get('crate_count', '?')} crates, {cold_native.get('fresh_groups', '?')} fresh groups, {cold_native.get('reused_groups', '?')} reused groups, {cold_native.get('cache_hits', '?')} cache hits.",
+            f"- **Native producer setup** (excluded): {_fmt_num(native_setup.get('setup_wall_seconds'), '.2f', 's')}, source `{str(native_setup.get('source_commit', '?'))[:12]}`.",
+            f"- **Unique LLVM**: {_fmt_int(native_ll.get('count'))} files / {_fmt_int(native_ll.get('bytes'))} bytes; **published emlf**: {_fmt_int(native_bin.get('bytes'))} bytes, SHA-256 `{native_bin.get('sha256', '')}`.",
+            '- **Allocation accounting**: BDWGC `GC_PRINT_STATS` sums observed allocation at collection boundaries; it is a lower bound that excludes allocation after each process\'s last collection. Raw per-process logs are retained. GHC RTS and BDWGC allocation are different metrics.',
+            '- **Memory accounting**: kernel `wait4` peak RSS is the headline metric. Sampled process-tree RSS is retained separately and can double-count shared pages after `fork()`.',
+            '- **Comparability**: B uses the direct planned LLVM path; C includes the production split package scheduler. Ratios describe these complete build routes, not an isolated compiler backend speedup. Native timings do not change the PR allocation/RSS/wall regression thresholds.',
             '',
         ])
 
@@ -1833,6 +1929,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         'schema': REPORT_SCHEMA,
         'timestamp_utc': dt.datetime.now(dt.timezone.utc).isoformat(),
         'mode': args.mode,
+        'native_requested': args.include_native,
         'head_sha': head_sha,
         'base_sha': base_info['base_sha'] if base_info else None,
         'base_source': base_info['source'] if base_info else None,
@@ -1906,6 +2003,18 @@ def cmd_run(args: argparse.Namespace) -> int:
             crate_cli=crate_cli,
             prepare_shapes=prepare_shapes,
         )
+
+        native_module = None
+        native_setup = None
+        if args.include_native:
+            native_module = load_module(HERE / 'native.py', 'mlf_frozen_native')
+            native_setup = native_module.prepare_native_producer(
+                benchmark=sys.modules[__name__], repo_root=repo_root,
+                producer=head_producer, setup_dir=setup_root / 'native', clang=clang,
+                config=config, pin_cpu=pin_cpu,
+            )
+            report['native_producer'] = native_setup
+            save_json_atomic(report_path, report)
 
         base_producer: Path | None = None
         base_receipt_before: str | None = None
@@ -2008,6 +2117,25 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         report['cold_build_head_hosted_mlf'] = cold_head
 
+        cold_native = None
+        if args.include_native:
+            assert native_module is not None and native_setup is not None
+            save_json_atomic(report_path, report)
+            cold_native = native_module.run_cold_build_native_mlf(
+                benchmark=sys.modules[__name__], repo_root=repo_root, head_sha=head_sha,
+                frozen_root=frozen_root, workload=workload, crate_rows=crate_rows,
+                native_setup=native_setup,
+                cold_dir=ensure_cold_directory(output / 'cold-c-head-native-mlf', 'cold-c-head-native-mlf'),
+                config=config, pin_cpu=pin_cpu,
+            )
+            report['cold_build_head_native_mlf'] = cold_native
+            save_json_atomic(report_path, report)
+            print(
+                f"COLD-C native MLF ({head_sha[:12]}, production split): "
+                f"wall={cold_native['wall_seconds']:.2f}s cpu={cold_native['cpu_seconds']:.2f}s "
+                f"peak_rss={fmt_mib(cold_native['peak_rss_bytes'])}", flush=True,
+            )
+
         # 7. Verify frozen source and producers remained completely untouched.
         for path_str, expected_digest in frozen_pins.items():
             if sha256_file(Path(path_str)) != expected_digest:
@@ -2023,6 +2151,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             'head_hosted_mlf_over_ghc_cpu': round(cold_head['cpu_seconds'] / cold_a['cpu_seconds'], 6),
             'head_hosted_mlf_frontend_over_ghc_wall': round(cold_head['stages'][0]['wall_seconds'] / cold_a['wall_seconds'], 6),
         }
+        if cold_native is not None:
+            ratios.update({
+                'head_native_mlf_over_ghc_wall': round(cold_native['wall_seconds'] / cold_a['wall_seconds'], 6),
+                'head_native_mlf_over_ghc_cpu': round(cold_native['cpu_seconds'] / cold_a['cpu_seconds'], 6),
+            })
         if cold_base is not None:
             ratios.update({
                 'base_hosted_mlf_over_ghc_wall': round(cold_base['wall_seconds'] / cold_a['wall_seconds'], 6),
@@ -2110,6 +2243,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_p = sub.add_parser('run', help='Execute same-machine cold builds and evaluate gate')
     run_p.add_argument('--mode', choices=('compare', 'trend'), default='compare')
+    run_p.add_argument('--include-native', action='store_true',
+                       help='Also measure HEAD native emlf/mlfpkg on the production split path (main trend)')
     run_p.add_argument('--producer', type=Path, required=True, help='Authenticated HEAD GHC O2 producer directory')
     run_p.add_argument('--base-producer', type=Path, default=None, help='Optional pre-built authenticated base O2 producer')
     run_p.add_argument('--base-ref', default=None, help='Explicit base git ref/SHA (overrides CI event detection)')
