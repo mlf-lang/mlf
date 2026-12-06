@@ -55,8 +55,14 @@ case "$group" in
     esac
     # Small CI hosts (<= 8 GiB, e.g. hosted macos-26) swap-thrash under workflow-level
     # GC_FREE_SPACE_DIVISOR=1 during heavy native compiler preparation and backend runs.
+    # For port-prepare-*, divisor 4 triggers excessive stop-the-world GC on StateTypes
+    # and InferenceConformance (>6h timeout), while divisor 2 keeps peak RSS around
+    # 4.16-4.19 GiB (~2.8 GiB headroom on 7 GiB hosts) and finishes in ~46 min.
     if [ "${host_memory_bytes:-0}" -gt 0 ] && [ "${host_memory_bytes:-0}" -le 8589934592 ]; then
-      export GC_FREE_SPACE_DIVISOR=4
+      case "$group" in
+        port-prepare-*) export GC_FREE_SPACE_DIVISOR=2 ;;
+        *) export GC_FREE_SPACE_DIVISOR=4 ;;
+      esac
     fi
     ;;
 esac
@@ -65,9 +71,13 @@ if [[ "$group" = port || "$group" = port-prepare-* || "$group" = backends || "$g
   if [ -z "${MLF_TEST_MATRIX_GC_DIVISOR:-}" ]; then
     # Native compiler workloads may need a larger collector allowance, before
     # accounting for its parent test process and the OS. Small CI hosts trade
-    # extra collection work for a measured peak near 3.4 GB with divisor 4.
+    # extra collection work for a measured peak near 3.4 GB with divisor 4 on
+    # backends/port, and near 4.2 GiB with divisor 2 on port-prepare-*.
     if [ "${matrix_memory_bytes:-0}" -gt 0 ] && [ "$matrix_memory_bytes" -le 8589934592 ]; then
-      export MLF_TEST_MATRIX_GC_DIVISOR=4
+      case "$group" in
+        port-prepare-*) export MLF_TEST_MATRIX_GC_DIVISOR=2 ;;
+        *) export MLF_TEST_MATRIX_GC_DIVISOR=4 ;;
+      esac
     else
       export MLF_TEST_MATRIX_GC_DIVISOR=1
     fi
