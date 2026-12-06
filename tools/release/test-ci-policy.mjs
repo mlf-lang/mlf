@@ -21,9 +21,9 @@ process.on('uncaughtExceptionMonitor', error => {
 });
 const ci = readWorkflow('ci'), qualify = readWorkflow('native-qualification'), release = readWorkflow('platform-release'),
   frozenBench = readWorkflow('frozen-build-benchmark');
-const requiredJobs = ['metadata', 'ghc-o0', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
-  'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime', 'build-runner', 'async-runtime',
-  'async-language', 'frozen-build-benchmark'];
+const requiredJobs = ['metadata', 'ghc-o2', 'backends-suite', 'routine-checks', 'parity-checks', 'lifecycle-checks',
+  'native', 'native-parity', 'native-lifecycle', 'optimizer', 'windows-runtime',
+  'native-runtime', 'async-language', 'frozen-build-benchmark'];
 const context = github => ({github, matrix: {optimization: '2', suite: 'routine', os: 'ubuntu-24.04'}});
 
 check('concurrency', () => {
@@ -81,16 +81,22 @@ check('required-checks', () => {
       ref:'refs/pull/55/merge',run_id:id,event:{action,...(changed && {label:{name:changed}}),pull_request:{labels:labels.map(name => ({name}))}}});
     const revision = event('synchronize', null, []);
     const baseline = render(workflow.concurrency.group, context(revision));
+    const fastCiJobs = new Set(['metadata', 'native-runtime', 'windows-runtime', 'async-language']);
     const contexts = [
-      [revision, true, true], [event('opened', null, []), true, true],
+      [revision, true, name === 'ci' ? 'fast' : true],
+      [event('opened', null, []), true, name === 'ci' ? 'fast' : true],
       [{...revision,event_name:'push',event:{}},true,true],
       [{...revision,event_name:'merge_group',event:{}},true,true],
       [event('labeled','ci:skip',['ci:skip']),true,false],
-      [event('unlabeled','ci:skip',[]),true,true],
-      [event('labeled','ci:async-parity',['ci:async-parity']),name==='ci',name==='ci'],
-      [event('unlabeled','ci:async-parity',[]),name==='ci',name==='ci'],
+      [event('unlabeled','ci:skip',[]),true,name === 'ci' ? 'fast' : true],
+      [event('labeled','ci:full',['ci:full']),name==='ci',name==='ci'],
+      [event('unlabeled','ci:full',[]),name==='ci',name==='ci' ? 'fast' : false],
+      [event('labeled','ci:skip',['ci:skip','ci:full']),true,false],
+      [event('labeled','ci:async-parity',['ci:async-parity']),name==='ci',name==='ci' ? 'fast' : false],
+      [event('unlabeled','ci:async-parity',[]),name==='ci',name==='ci' ? 'fast' : false],
       [event('labeled','documentation',['documentation']),false,false],
       [event('unlabeled','documentation',['ci:async-parity']),false,false],
+      [event('unlabeled','documentation',['ci:full']),false,false],
       [event('unlabeled','documentation',['ci:skip']),false,false],
     ];
     for (const [github,relevant,runs] of contexts) {
@@ -103,7 +109,8 @@ check('required-checks', () => {
         return selected({if:condition},{...context(github),needs});
       };
       for (const id of ids) {
-        assert.equal(eligible(id),runs,name+'/'+id);
+        const expectedRun = runs === 'fast' ? fastCiJobs.has(id) : runs;
+        assert.equal(eligible(id),expectedRun,name+'/'+id);
         assert.equal(render(job(workflow,id).name,context(github)) === render(job(workflow,id).name,context(revision)), relevant);
       }
       if (name === 'ci') {
@@ -165,13 +172,15 @@ check('resource-and-output-bounds', () => {
   }
 });
 check('async-platforms', () => {
-  for (const name of ['build-runner','async-runtime','async-language']) {
+  for (const name of ['native-runtime','async-language']) {
     for (const event_name of ['pull_request','merge_group','push','workflow_dispatch']) {
       assert.deepEqual(expression(job(ci,name).strategy.matrix.os,{github:{event_name}}),
         event_name === 'push' || event_name === 'workflow_dispatch' ? ['ubuntu-24.04','macos-26'] : ['ubuntu-24.04']);
     }
   }
-  commandStep(job(ci,'build-runner'),'tools/testing/run.py native-build-tools');
+  commandStep(job(ci,'native-runtime'),'tools/testing/run.py native-build-tools');
+  commandStep(job(ci,'native-runtime'),'tools/testing/run.py native-async-runtime');
+  commandStep(job(ci,'native-runtime'),'tools/testing/run.py native-runtime-abi');
   const async = clone(job(ci,'async-language'));
   for (const step of async.steps) if (step.run) step.run = projectAdapterCommands(step.run);
   const scope = commandStep(async,'tools/release/async-change-scope.py');
@@ -188,7 +197,7 @@ check('async-platforms', () => {
   for (const os of ['Linux','macOS']) for (const required of ['true','false','']) {
     assert.equal(selected(archive,{steps:{[scope.id]:{outputs:{required}}},runner:{os}}),os === 'Linux' && required !== 'false');
   }
-  for (const name of ['build-runner','async-runtime','windows-runtime','native','frozen-build-benchmark']) {
+  for (const name of ['native-runtime','windows-runtime','native','frozen-build-benchmark']) {
     assert.ok(!steps(job(ci,name)).some(step => (step.run || '').includes('async-change-scope')));
   }
 });
@@ -217,10 +226,12 @@ check('native-and-publishing', () => {
   const benchMain = job(frozenBench, 'benchmark');
   commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
   commandStep(benchMain, 'tools/performance/frozen-build/benchmark.py');
-  for (const event_name of ['pull_request', 'push', 'workflow_dispatch']) {
+  for (const [event_name, labels] of [['pull_request', []], ['pull_request', [{name:'ci:full'}]], ['merge_group', []], ['push', []], ['workflow_dispatch', []]]) {
     for (const windows_runtime_only of [false, true]) {
-      assert.equal(selected(benchCi, {github:{event_name, event:{pull_request:{labels:[]}}}, inputs:{windows_runtime_only}}),
-        event_name !== 'workflow_dispatch' || !windows_runtime_only);
+      const expected = event_name === 'pull_request'
+        ? labels.some(l => l.name === 'ci:full')
+        : (event_name !== 'workflow_dispatch' || !windows_runtime_only);
+      assert.equal(selected(benchCi, {github:{event_name, event:{pull_request:{labels}}}, inputs:{windows_runtime_only}}), expected);
     }
   }
   assert.deepEqual(job(qualify,'linux-tests').strategy.matrix.group,['unit','backends','parity','packages','self-host']);

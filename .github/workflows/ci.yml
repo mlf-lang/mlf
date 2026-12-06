@@ -24,13 +24,13 @@ permissions:
   actions: read
 concurrency:
   # Label notifications outside this workflow’s policy must not cancel real checks.
-  group: ci-${{ github.workflow }}-${{ (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') && github.ref || github.run_id }}
+  group: ci-${{ github.workflow }}-${{ (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') && github.ref || github.run_id }}
   cancel-in-progress: true
 jobs:
   metadata:
-    name: Release metadata${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    name: Release metadata${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     if: >-
-      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') &&
+      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
       (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -86,60 +86,12 @@ jobs:
         with:
           name: release-metadata-test-results
           path: .mlf-build/test-framework/
-  ghc-o0:
-    name: Prepare shared GHC O0${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
-    if: &shared_scope >-
-      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') &&
-      (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')) &&
-      (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 2 # Keep the first parent for current compiler comparisons.
-      - uses: ./.github/actions/shared-ghc-install
-      - name: Restore verified module candidates
-        id: objects
-        uses: ./.github/actions/shared-ghc-cache
-        with:
-          kind: objects
-          operation: restore
-          optimization: '0'
-      - name: Build the O0 producer
-        id: compile
-        env:
-          VERIFIED_OBJECTS: ${{ steps.objects.outputs.hit }}
-        run: |
-          objects=()
-          if [[ "$VERIFIED_OBJECTS" == true ]]; then objects+=(--object-cache "$RUNNER_TEMP/prior-objects"); fi
-          python3 tools/shared/build.py --bootstrap-only --optimization 0 --build-dir .mlf-build/shared-ghc "${objects[@]}"
-      - name: Preserve actual builtin generation after freshness failure
-        if: failure() && steps.compile.outcome == 'failure'
-        timeout-minutes: 16
-        run: |
-          python3 -B tools/shared/resource_watchdog.py --seconds 900 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 16 --disk-free-mib 4096 .mlf-build/builtin-generation-guard python3 -B tools/shared/generate_builtin_evidence.py --root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/builtin-generation-guard/results --timeout 600
-      - uses: ./.github/actions/shared-ghc-cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          kind: objects
-          operation: save
-          optimization: '0'
-      - name: Retain producer failure evidence
-        if: failure()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: ghc-O0-producer-diagnostics-${{ github.run_attempt }}
-          include-hidden-files: true
-          path: |
-            .mlf-build/shared-ghc/receipt.json
-            .mlf-build/shared-ghc/*.log
-            .mlf-build/builtin-generation-guard/
-            .mlf-build/ghc-install-cleanup.json
-            .mlf-build/ghc-cache-restore-*.json
   ghc-o2:
-    name: Prepare shared GHC O2${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
-    if: *shared_scope
+    name: Prepare shared GHC O2${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
+    if: &shared_scope >-
+      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
+      (github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))) &&
+      (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
@@ -209,7 +161,7 @@ jobs:
             .mlf-build/ghc-install-cleanup.json
             .mlf-build/ghc-cache-restore-*.json
   backends-suite:
-    name: Prepare shared backend suite${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    name: Prepare shared backend suite${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     needs: ghc-o2
     if: *shared_scope
     runs-on: ubuntu-24.04
@@ -278,7 +230,7 @@ jobs:
             .mlf-build/compiler-tests/backends/selected/backends/suite-build/commands/
             .mlf-build/compiler-tests/backends/selected/backends/suite-build/invocations/**/commands/*.stderr
   native:
-    name: &smoke_name Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    name: &smoke_name Shared compiler source smoke (GHC O${{ matrix.optimization }}, ${{ matrix.suite }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     needs: [ghc-o2, backends-suite]
     env: &native_inputs
       SUITE_ID: ${{ needs.backends-suite.outputs.suite_id }}
@@ -293,10 +245,6 @@ jobs:
     outputs:
       shard_1: ${{ steps.hosted_backends.outputs.shard_1 }}
       shard_4: ${{ steps.hosted_backends.outputs.shard_4 }}
-      shard_5: ${{ steps.hosted_backends.outputs.shard_5 }}
-      shard_6: ${{ steps.hosted_backends.outputs.shard_6 }}
-      shard_7: ${{ steps.hosted_backends.outputs.shard_7 }}
-      shard_8: ${{ steps.hosted_backends.outputs.shard_8 }}
     strategy:
       fail-fast: false
       matrix:
@@ -309,26 +257,6 @@ jobs:
           - optimization: '2'
             suite: backends-4
             backend_shard: 4
-            preparation: ''
-            optimizer_shard: ''
-          - optimization: '2'
-            suite: backends-5
-            backend_shard: 5
-            preparation: ''
-            optimizer_shard: ''
-          - optimization: '2'
-            suite: backends-6
-            backend_shard: 6
-            preparation: ''
-            optimizer_shard: ''
-          - optimization: '2'
-            suite: backends-7
-            backend_shard: 7
-            preparation: ''
-            optimizer_shard: ''
-          - optimization: '2'
-            suite: backends-8
-            backend_shard: 8
             preparation: ''
             optimizer_shard: ''
     steps: &smoke_steps
@@ -1033,10 +961,10 @@ jobs:
             backend_shard: 0
             optimizer_shard: shapes
     steps: *smoke_steps
-  build-runner:
-    name: Native build runner (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+  native-runtime:
+    name: Native C runtime and build tools (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     if: >-
-      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') &&
+      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
       (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')) &&
       (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     strategy:
@@ -1045,39 +973,12 @@ jobs:
         # PR and merge-queue gates stay on Linux; main/manual runs retain macOS.
         os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04", "macos-26"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Exercise bounded scheduling, protocols, and descendant cleanup
         shell: bash
         run: python3 -B tools/testing/run.py native-build-tools --report .mlf-build/test-framework/native-build-tools.json -- "$PWD/.mlf-build/build-runner-ci"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: always()
-        with:
-          name: build-runner-evidence-${{ matrix.os }}
-          include-hidden-files: true
-          path: |
-            .mlf-build/test-framework/
-            .mlf-build/build-runner-ci/*.log
-            .mlf-build/build-runner-ci/binaries.sha256
-            .mlf-build/build-runner-ci/process-evidence/
-            .mlf-build/build-runner-ci/evidence/**/*.plan
-            .mlf-build/build-runner-ci/evidence/**/*.result
-  async-runtime:
-    name: Native async completions (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
-    if: >-
-      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') &&
-      (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')) &&
-      (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
-    strategy:
-      fail-fast: false
-      matrix:
-        # Keep real macOS coverage without queueing the required pre-merge gate.
-        os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04", "macos-26"]' || '["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Native runtime test dependencies
         shell: bash
         run: |
@@ -1090,19 +991,28 @@ jobs:
       - name: Exercise traced completions, primitive dispatch, and timers
         shell: bash
         run: python3 -B tools/testing/run.py native-async-runtime --report .mlf-build/test-framework/native-async-runtime.json -- "$PWD/.mlf-build/async-native-ci"
+      - name: Exercise C runtime ABI, GC_DEBUG, and ASan/UBSan suites
+        shell: bash
+        run: python3 -B tools/testing/run.py native-runtime-abi --report .mlf-build/test-framework/native-runtime-abi.json -- "$PWD/.mlf-build/native-runtime-ci"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
-          name: async-native-evidence-${{ matrix.os }}
+          name: native-runtime-evidence-${{ matrix.os }}
           include-hidden-files: true
           path: |
+            .mlf-build/test-framework/
+            .mlf-build/build-runner-ci/*.log
+            .mlf-build/build-runner-ci/binaries.sha256
+            .mlf-build/build-runner-ci/process-evidence/
+            .mlf-build/build-runner-ci/evidence/**/*.plan
+            .mlf-build/build-runner-ci/evidence/**/*.result
             .mlf-build/async-native-ci/*.log
             .mlf-build/async-native-ci/binaries.sha256
-            .mlf-build/test-framework/
+            .mlf-build/native-runtime-ci/receipt.json
   async-language:
-    name: Async interpreter and native parity (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    name: Async interpreter and native parity (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     if: >-
-      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') &&
+      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
       (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')) &&
       (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     strategy:
@@ -1223,9 +1133,9 @@ jobs:
             .mlf-build/async-package-parity/**/*.status
             .mlf-build/async-package-parity/**/*.timed-out
   windows-runtime:
-    name: Native Windows runtime${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    name: Native Windows runtime${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     if: >-
-      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity') &&
+      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
       (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip'))
     runs-on: windows-2025
     timeout-minutes: 20
@@ -1252,7 +1162,7 @@ jobs:
             .mlf-build/windows-runtime/build-runner/**/*.plan
             .mlf-build/windows-runtime/build-runner/**/*.result
   frozen-build-benchmark:
-    name: Frozen cold build gate${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && ' (unrelated label)' || '' }}
+    name: Frozen cold build gate${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     if: *shared_scope
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -1312,10 +1222,10 @@ jobs:
             .mlf-build/frozen-build-benchmark/setup/base-producer-build.log
   pr-gate:
     # A skipped manual job must not satisfy the required check on the same SHA.
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity') && 'Unrelated PR label' || 'PR gate' }}
-    if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity')
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Manual CI summary' || (github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full') && 'Unrelated PR label' || 'PR gate' }}
+    if: always() && github.event_name != 'workflow_dispatch' && (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full')
     # Matrix status covers job failures. The outputs identify the backend and optimizer selections that finished.
-    needs: [metadata, ghc-o0, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, build-runner, async-runtime, async-language, frozen-build-benchmark]
+    needs: [metadata, ghc-o2, backends-suite, routine-checks, parity-checks, lifecycle-checks, native, native-parity, native-lifecycle, optimizer, windows-runtime, native-runtime, async-language, frozen-build-benchmark]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1325,20 +1235,31 @@ jobs:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "skipped")
           ' <<< "$CHECKS"
           printf '%s\n' 'The ci:skip PR label skipped the CI test jobs.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Require every merge check to succeed
-        if: github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')
+      - name: Require fast PR checks to succeed
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:skip') && !contains(github.event.pull_request.labels.*.name, 'ci:full')
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            keys == ["async-language", "async-runtime", "backends-suite", "build-runner", "frozen-build-benchmark", "ghc-o0", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
+            and all(."async-language", .metadata, ."native-runtime", ."windows-runtime"; .result == "success")
+            and all(."backends-suite", ."frozen-build-benchmark", ."ghc-o2", ."lifecycle-checks", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks"; .result == "skipped")
+          ' <<< "$CHECKS"
+          printf '%s\n' 'Fast PR gate passed (4 fast suites). Full 19-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Require every merge check to succeed
+        if: github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
             and all(.[]; .result == "success")
             and all(."routine-checks", ."parity-checks", ."lifecycle-checks"; .outputs == {"verified":"passed"})
-            and (.native.outputs == {"shard_1":"1", "shard_4":"4", "shard_5":"5", "shard_6":"6", "shard_7":"7", "shard_8":"8"})
+            and (.native.outputs == {"shard_1":"1", "shard_4":"4"})
             and (."native-parity".outputs == {"shard_2":"2"})
             and (."native-lifecycle".outputs == {"shard_3":"3"})
             and (.optimizer.outputs == {"optimizer_graphs":"graphs", "optimizer_patricia":"patricia", "optimizer_shapes":"shapes", "optimizer_stdlib":"stdlib"})

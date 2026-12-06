@@ -1,0 +1,41 @@
+name: PR cache cleanup
+on:
+  pull_request_target:
+    types: [closed]
+permissions:
+  actions: write
+concurrency:
+  group: cache-cleanup-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    name: Clean closed PR caches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Safe pull_request_target: never checks out PR code and uses only the
+      # integer pull request number so fork PR caches clean up without 403s.
+      - name: Delete GitHub Actions caches for this closed PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          case "$PR_NUMBER" in ''|*[!0-9]*) echo "Invalid PR number: $PR_NUMBER" >&2; exit 2 ;; esac
+          pr_ref="refs/pull/$PR_NUMBER/merge"
+          ids=$(gh api --paginate "repos/$REPO/actions/caches?ref=$pr_ref&per_page=100" --jq '.actions_caches[].id')
+          deleted=0
+          missing=0
+          for id in $ids; do
+            err=""
+            if err=$(gh api -X DELETE "repos/$REPO/actions/caches/$id" 2>&1); then
+              deleted=$((deleted + 1))
+            elif printf '%s' "$err" | grep -q 'HTTP 404'; then
+              missing=$((missing + 1))
+            else
+              printf '%s\n' "$err" >&2
+              exit 1
+            fi
+          done
+          printf 'Deleted %d cache(s) (%d already evicted) for %s\n' "$deleted" "$missing" "$pr_ref"
