@@ -56,7 +56,7 @@ class FrontendExecutionBudget(unittest.TestCase):
                  'parity-checks', 'lifecycle-checks', 'optimizer')
         return {name: jobs[name] for name in names}
 
-    def test_ci_partitions_o0_with_bounded_jobs(self):
+    def test_ci_partitions_o2_with_bounded_jobs(self):
         jobs = self.smoke_jobs()
         optimizer = jobs['optimizer']
         for job in jobs.values():

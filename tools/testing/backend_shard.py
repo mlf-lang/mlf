@@ -4,71 +4,80 @@ import argparse
 import json
 import os
 from pathlib import Path
+import resource
 import subprocess
+import sys
+import time
 
 
-# Weights are mean wall seconds from GitHub-hosted O0 runs 46680972283 (#90)
-# and 46694621117 (#91); see docs/ci.md.
+# Weights are elapsed wall seconds from GitHub-hosted GHC O2 run 47658640088
+# (PR #146); see docs/ci.md.
 FAMILY_SECONDS = {
-    "boolean-lowering": 164,
-    "byte-input-runtime": 345,
-    "byte-io-failure": 44,
-    "byte-language": 96,
-    "byte-runtime": 1171,
-    "byte-specialization": 885,
-    "byte-target-validation": 51,
-    "byte-workloads": 129,
-    "constructor-projection": 372,
-    "crate-cli": 344,
-    "crate-invalidation": 28,
-    "crate-linking": 750,
-    "dna-workloads": 265,
-    "environment-slots": 191,
-    "example-corpus": 218,
-    "force-reuse": 154,
-    "guards": 328,
-    "higher-order-specialization": 463,
-    "io-failures": 88,
-    "io-language": 310,
-    "io-monad-laws": 248,
-    "io-runtime": 885,
-    "io-target-validation": 17,
-    "module-cli": 13,
-    "module-execution": 307,
-    "native-arithmetic-boundaries": 8,
-    "native-optimization": 354,
-    "numeric-failures": 1318,
-    "numeric-language": 51,
-    "numeric-runtime": 980,
-    "numeric-specialization": 720,
+    "boolean-lowering": 68,
+    "byte-input-runtime": 130,
+    "byte-io-failure": 16,
+    "byte-language": 1,
+    "byte-runtime": 450,
+    "byte-specialization": 288,
+    "byte-target-validation": 1,
+    "byte-workloads": 94,
+    "constructor-projection": 124,
+    "crate-cli": 70,
+    "crate-invalidation": 4,
+    "crate-linking": 240,
+    "dna-workloads": 118,
+    "environment-slots": 64,
+    "example-corpus": 112,
+    "force-reuse": 62,
+    "guards": 94,
+    "higher-order-specialization": 174,
+    "io-failures": 30,
+    "io-language": 169,
+    "io-monad-laws": 84,
+    "io-runtime": 268,
+    "io-target-validation": 2,
+    "module-cli": 4,
+    "module-execution": 118,
+    "native-arithmetic-boundaries": 4,
+    "native-optimization": 134,
+    "numeric-failures": 330,
+    "numeric-language": 10,
+    "numeric-runtime": 338,
+    "numeric-specialization": 246,
     "numeric-target-validation": 2,
-    "numeric-workloads": 246,
-    "prelude-import-equivalence": 164,
-    "prelude-language": 369,
-    "prelude-runtime": 437,
-    "primitive-failures": 715,
-    "primitive-host-io": 453,
-    "primitive-language": 122,
-    "primitive-runtime": 1774,
-    "snake": 116,
-    "state-runtime": 1490,
-    "state-workers": 141,
-    "strict-fields": 49,
-    "strict-wrappers": 123,
-    "surface-language": 981,
-    "table-language": 75,
-    "table-runtime": 403,
-    "table-specialization": 192,
-    "target-runtime-input": 199,
-    "target-semantics": 61,
+    "numeric-workloads": 104,
+    "prelude-import-equivalence": 6,
+    "prelude-language": 131,
+    "prelude-runtime": 150,
+    "primitive-failures": 236,
+    "primitive-host-io": 134,
+    "primitive-language": 38,
+    "primitive-runtime": 794,
+    "snake": 30,
+    "state-runtime": 510,
+    "state-workers": 56,
+    "strict-fields": 16,
+    "strict-wrappers": 28,
+    "surface-language": 428,
+    "table-language": 7,
+    "table-runtime": 150,
+    "table-specialization": 40,
+    "target-runtime-input": 60,
+    "target-semantics": 32,
     "target-validation": 2,
-    "tree-workload": 28,
+    "tree-workload": 22,
 }
-# Shards 2 and 3 wait on parity-checks (~1326s) and lifecycle-checks (~1944s)
-# while warm backends-suite finishes in ~330s, delaying their warm-suite starts
-# by ~996s and ~1614s relative to shards 1 and 4-8.
-CAMPAIGN_SECONDS = (0, 996, 1614, 0, 0, 0, 0, 0)
+# Under GHC O2, lifecycle-checks (~312s) finishes alongside backends-suite, so
+# shard 3 carries zero start offset. Shard 2 still waits on parity-checks
+# (~960s with a warm GHC prefix) while warm backends-suite finishes in ~60s,
+# delaying shard 2 by ~900s relative to shards 1 and 3-8.
+CAMPAIGN_SECONDS = (0, 900, 0, 0, 0, 0, 0, 0)
 BACKENDS = ("interpreter", "llvm")
+DEFAULT_MAX_WORKERS = 4
+
+
+def family_weight(family):
+    return FAMILY_SECONDS[family["id"].removeprefix("backends/")]
 
 
 def partition(families):
@@ -84,6 +93,36 @@ def partition(families):
     # Preserve catalog order within each selection passed to compiler-tests.
     return [[family for name, family in by_name.items() if assignment[name] == index]
             for index in range(len(loads))]
+
+
+def partition_workers(families, max_workers):
+    if type(max_workers) is not int or max_workers < 1:
+        raise ValueError("Worker count must be a positive integer")
+    if not families:
+        raise ValueError("Shard must contain at least one backend family")
+    worker_count = min(max_workers, len(families))
+    loads = [0] * worker_count
+    assignment = {}
+    for family in sorted(families, key=family_weight, reverse=True):
+        index = min(range(worker_count), key=loads.__getitem__)
+        assignment[family["id"]] = index
+        loads[index] += family_weight(family)
+    # Preserve catalog order within every worker's family selection.
+    return [[family for family in families if assignment[family["id"]] == index]
+            for index in range(worker_count)]
+
+
+def default_jobs():
+    configured = os.environ.get("MLF_BACKEND_SHARD_JOBS")
+    if configured is None or configured == "":
+        return min(DEFAULT_MAX_WORKERS, max(1, os.cpu_count() or 1))
+    try:
+        jobs = int(configured)
+    except ValueError as exc:
+        raise ValueError(f"Invalid MLF_BACKEND_SHARD_JOBS: {configured!r}") from exc
+    if jobs < 1 or jobs > 8:
+        raise ValueError("MLF_BACKEND_SHARD_JOBS must be between 1 and 8")
+    return jobs
 
 
 def case_inventory(families):
@@ -142,27 +181,115 @@ def verify_execution(directory, expected, total):
     return pairs
 
 
+def child_peak_rss_mib():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    # Linux reports ru_maxrss in KiB; macOS reports bytes.
+    if sys.platform == "darwin":
+        return usage / (1024 * 1024)
+    return usage / 1024
+
+
+def worker_command(toolset, group, worker_dir, cache_dir):
+    options = [arg for family in group for arg in ("--family", family["id"])]
+    return [toolset / "compiler-tests", "select", *options,
+            "--manager", toolset / "mlfpkg", "--compiler", toolset / "emlf",
+            "--build-dir", worker_dir, "--cache-dir", cache_dir]
+
+
+def execute_shard(selected, toolset, build_dir, cache_dir, total_cases, jobs):
+    groups = partition_workers(selected, jobs)
+    expected = case_inventory(selected)
+    (cache_dir / ".locks").mkdir(parents=True, exist_ok=True)
+    if len(groups) == 1:
+        subprocess.run(worker_command(toolset, groups[0], build_dir, cache_dir), check=True)
+        pairs = verify_execution(build_dir / "selected/backends", expected, total_cases)
+        return len(groups), pairs
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    launched = []
+    started = time.monotonic()
+    try:
+        for index, group in enumerate(groups, 1):
+            worker_dir = build_dir / f"worker-{index}"
+            log_path = build_dir / f"worker-{index}.log"
+            cmd = worker_command(toolset, group, worker_dir, cache_dir)
+            stream = log_path.open("wb")
+            try:
+                proc = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
+            except BaseException:
+                stream.close()
+                raise
+            launched.append((index, group, worker_dir, log_path, cmd, stream, proc))
+
+        failures = []
+        for index, group, worker_dir, log_path, cmd, stream, proc in launched:
+            code = proc.wait()
+            stream.close()
+            family_ids = ", ".join(family["id"].removeprefix("backends/") for family in group)
+            print(f"Worker {index}/{len(groups)} exited {code} ({family_ids})", flush=True)
+            if code != 0:
+                failures.append((index, code, log_path, cmd))
+    finally:
+        for _, _, _, _, _, stream, proc in launched:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if not stream.closed:
+                stream.close()
+
+    if failures:
+        for index, code, log_path, _ in failures:
+            print(f"=== Worker {index} failed with exit code {code} ({log_path}) ===", file=sys.stderr)
+            if log_path.is_file():
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                for line in lines[-80:]:
+                    print(line, file=sys.stderr)
+        _, code, _, cmd = failures[0]
+        raise subprocess.CalledProcessError(code, cmd)
+
+    covered = {}
+    total_pairs = 0
+    for index, group, worker_dir, _, _, _, _ in launched:
+        worker_expected = case_inventory(group)
+        if not covered.keys().isdisjoint(worker_expected):
+            raise ValueError(f"Worker {index} overlaps another worker's backend cases")
+        total_pairs += verify_execution(worker_dir / "selected/backends", worker_expected, total_cases)
+        covered.update(worker_expected)
+
+    if covered != expected:
+        raise ValueError("Combined worker verification differs from the shard case inventory")
+    elapsed = time.monotonic() - started
+    print(f"Parallel shard execution completed in {elapsed:.1f}s across {len(groups)} workers "
+          f"(peak single-child RSS {child_peak_rss_mib():.1f} MiB)", flush=True)
+    return len(groups), total_pairs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shard", type=int, choices=range(1, len(CAMPAIGN_SECONDS) + 1))
     parser.add_argument("toolset", type=Path)
     parser.add_argument("build_dir", type=Path)
     parser.add_argument("cache_dir", type=Path)
+    parser.add_argument("--jobs", type=int, default=None,
+                        help="Concurrent compiler-tests workers within this shard (1-8)")
     args = parser.parse_args()
+    jobs = default_jobs() if args.jobs is None else args.jobs
+    if jobs < 1 or jobs > 8:
+        raise ValueError("--jobs must be between 1 and 8")
     catalog = json.loads(Path("tests/test-catalog.json").read_text())
     families = [family for family in catalog["families"] if family["unit"] == "backends"]
     inventory = case_inventory(families)
     if len(inventory) != 541 or sum(count for _, count in inventory.values()) != 599:
         raise ValueError("Hosted backend contract requires 541 distinct cases and 599 paired rows")
     selected = partition(families)[args.shard - 1]
-    options = [arg for family in selected for arg in ("--family", family["id"])]
-    subprocess.run([args.toolset / "compiler-tests", "select", *options,
-                    "--manager", args.toolset / "mlfpkg", "--compiler", args.toolset / "emlf",
-                    "--build-dir", args.build_dir, "--cache-dir", args.cache_dir], check=True)
-
     expected = case_inventory(selected)
-    pairs = verify_execution(args.build_dir / "selected/backends", expected, len(inventory))
-    print(f"Verified shard {args.shard}: {len(selected)} families, {len(expected)} cases, {pairs} paired rows")
+    workers, pairs = execute_shard(selected, args.toolset, args.build_dir, args.cache_dir, len(inventory), jobs)
+    print(f"Verified shard {args.shard}: {len(selected)} families, {len(expected)} cases, "
+          f"{pairs} paired rows ({workers} workers)")
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"shard_{args.shard}={args.shard}", file=output)

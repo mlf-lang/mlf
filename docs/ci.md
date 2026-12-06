@@ -188,16 +188,20 @@ The 53 backend families split `backends/primitive-runtime` into
 `backends/primitive-host-io`, and split `backends/numeric-runtime` into
 `backends/numeric-runtime` and `backends/numeric-failures`, preserving the
 exact 541 distinct fixtures and 599 paired interpreter/LLVM rows.
-Family weights use mean elapsed wall time from the archived O0 case logs and
-interpreter/LLVM observation timestamps of completed GitHub-hosted runs
-[46680972283](https://github.com/mlf-lang/mlf/actions/runs/46680972283) and
-[46694621117](https://github.com/mlf-lang/mlf/actions/runs/46694621117).
-Because routine, parity and lifecycle checks run in separate jobs, shards 1 and
-4–8 carry zero campaign offset, while shards 2 and 3 carry warm-suite start
-offsets (996s and 1614s) corresponding to the gap between `parity-checks` /
-`lifecycle-checks` and a warm `backends-suite` restore. Compare whole-job
-durations after changing the partition, including cold builds, warm suite cache
-reuse and shard start dependencies.
+Family weights use elapsed wall time from completed GitHub-hosted GHC O2 run
+[47658640088](https://github.com/mlf-lang/mlf/actions/runs/47658640088)
+(PR #146). Because `lifecycle-checks` now finishes alongside `backends-suite`
+under GHC O2, shards 1 and 3–8 carry zero campaign offset, while shard 2
+carries a 900-second warm-suite start offset matching the gap between
+`parity-checks` and a warm `backends-suite` restore. Within each shard runner,
+`tools/testing/backend_shard.py` schedules up to four concurrent
+`compiler-tests select` workers (in disjoint `--build-dir` directories sharing
+the file-locked `--cache-dir`) and verifies the disjoint union of all 541 cases
+and 599 paired observations before publishing its shard output. `backends-suite`
+builds the shared target with `--jobs 2`, and `async-language` prepares its
+GHC-origin async tools with `--optimization 2` (matching `macos-toolchain.yml`).
+Compare whole-job durations after changing the partition, including cold builds,
+warm suite cache reuse and shard start dependencies.
 
 Five fixed cases exercise:
 
@@ -397,7 +401,7 @@ python3 -B tools/testing/run.py release-native-ci-partition --exact release/nati
 ```
 
 The metadata job also runs `release-unit-evidence` with jq 1.8.2 first on
-`PATH`. The O0 `routine-checks` job runs the build-receipt regression against its
+`PATH`. The O2 `routine-checks` job runs the build-receipt regression against its
 own GHC-built helper:
 
 ```sh
@@ -417,7 +421,7 @@ The [developer checks](../CONTRIBUTING.md) expose their own selectors, for examp
 Currently, `routine-checks` runs the authenticated compiled `source-smoke`
 runner inside its 360-minute job limit (installing the pinned GHC SDK, with a
 900-second command watchdog for `source-smoke`) and uploads
-`source-smoke-evidence-ghc-O0-checks-routine`.
+`source-smoke-evidence-ghc-O2-checks-routine`.
 
 The historical **Compiler source smoke** observations below come from earlier
 revisions of the standalone interpreted-harness job as its setup evolved (from
@@ -483,7 +487,7 @@ controlled benchmark. The 16m49s run predates integration of package-distributio
 support. It is not a timing measurement of the new required source check or of
 the complete native and package validation jobs.
 
-`routine-checks` uploads `source-smoke-evidence-ghc-O0-checks-routine` on
+`routine-checks` uploads `source-smoke-evidence-ghc-O2-checks-routine` on
 success or failure (the earlier standalone job uploaded
 `source-smoke-evidence`): source, tool and output hashes, logs, emitted
 targets and its completion receipt under `.mlf-build/source-smoke/`. `host.log`

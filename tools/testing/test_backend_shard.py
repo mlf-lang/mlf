@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
 """Check the hosted partition and its per-case backend evidence."""
 import json
+import os
 from pathlib import Path
 import re
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from backend_shard import CAMPAIGN_SECONDS, FAMILY_SECONDS, case_inventory, partition, verify_execution
+from backend_shard import (
+    CAMPAIGN_SECONDS,
+    FAMILY_SECONDS,
+    case_inventory,
+    default_jobs,
+    execute_shard,
+    partition,
+    partition_workers,
+    verify_execution,
+)
 
 
 class HostedBackendTests(unittest.TestCase):
@@ -31,6 +45,31 @@ class HostedBackendTests(unittest.TestCase):
             seen.update(cases)
         self.assertEqual(seen, original)
         self.assertEqual(sum(n for _, n in seen.values()), 599)
+
+    def test_worker_partition_preserves_catalog_order_and_disjoint_coverage(self):
+        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        families = [family for family in catalog["families"] if family["unit"] == "backends"]
+        catalog_order = {family["id"]: idx for idx, family in enumerate(families)}
+        for shard_group in partition(families):
+            shard_ids = [family["id"] for family in shard_group]
+            for max_workers in (1, 2, 4, 8):
+                workers = partition_workers(shard_group, max_workers)
+                self.assertEqual(len(workers), min(max_workers, len(shard_group)))
+                seen_ids = []
+                for worker in workers:
+                    self.assertTrue(worker)
+                    ids = [family["id"] for family in worker]
+                    self.assertEqual(ids, sorted(ids, key=catalog_order.__getitem__))
+                    seen_ids.extend(ids)
+                self.assertEqual(sorted(seen_ids, key=catalog_order.__getitem__), shard_ids)
+
+    def test_default_jobs_validation(self):
+        with mock.patch.dict(os.environ, {"MLF_BACKEND_SHARD_JOBS": "3"}, clear=False):
+            self.assertEqual(default_jobs(), 3)
+        for bad in ("0", "9", "-1", "two"):
+            with self.subTest(bad=bad), mock.patch.dict(os.environ, {"MLF_BACKEND_SHARD_JOBS": bad}, clear=False):
+                with self.assertRaises(ValueError):
+                    default_jobs()
 
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -80,6 +119,95 @@ class HostedBackendTests(unittest.TestCase):
         self.write_observation(2, "llvm")
         with self.assertRaises(ValueError):
             self.verify()
+
+    def _make_fake_toolset(self, root, catalog_families, *, fail_family=None, drop_case=False):
+        toolset = root / "toolset"
+        toolset.mkdir()
+        for name in ("mlfpkg", "emlf"):
+            p = toolset / name
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        spec_path = root / "families.json"
+        spec_path.write_text(json.dumps({
+            "families": {f["id"]: f for f in catalog_families},
+            "fail_family": fail_family,
+            "drop_case": drop_case,
+        }))
+        runner = toolset / "compiler-tests"
+        runner.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"spec = json.loads(Path({str(spec_path)!r}).read_text())\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == 'select'\n"
+            "fams = []\n"
+            "build_dir = None\n"
+            "i = 1\n"
+            "while i < len(args):\n"
+            "    if args[i] == '--family':\n"
+            "        fams.append(args[i + 1]); i += 2\n"
+            "    elif args[i] == '--build-dir':\n"
+            "        build_dir = Path(args[i + 1]); i += 2\n"
+            "    else:\n"
+            "        i += 2\n"
+            "if spec['fail_family'] in fams:\n"
+            "    print('forced worker failure', file=sys.stderr)\n"
+            "    sys.exit(7)\n"
+            "out = build_dir / 'selected/backends'\n"
+            "mat = out / 'matrix-compact-gc'\n"
+            "mat.mkdir(parents=True, exist_ok=True)\n"
+            "cases = [{'event': 'start', 'total': 541}]\n"
+            "rows = []\n"
+            "row_idx = 0\n"
+            "for fid in fams:\n"
+            "    ev = spec['families'][fid]['evidence']\n"
+            "    for label, count in zip(ev['labels'], ev['row_counts']):\n"
+            "        suffix = ''.join(c if c.isascii() and (c.isalnum() or c in '.-') else f'_{ord(c)}_' for c in label)\n"
+            "        cid = fid + '/' + suffix\n"
+            "        cases.append({'event': 'case', 'status': 'passed', 'id': cid, 'name': label})\n"
+            "        for coord in range(count):\n"
+            "            rows.append({'index': row_idx, 'label': label, 'backends': ['interpreter', 'llvm']})\n"
+            "            for b in ('interpreter', 'llvm'):\n"
+            "                (mat / f'case-{row_idx}-{b}.observation.json').write_text(json.dumps({\n"
+            "                    'case_id': cid, 'coordinate': coord, 'backend': b, 'label': label, 'status': 'observed'\n"
+            "                }))\n"
+            "            row_idx += 1\n"
+            "if spec['drop_case'] and len(cases) > 1:\n"
+            "    cases.pop()\n"
+            "(out / 'compact-gc.cases.jsonl').write_text(''.join(json.dumps(r) + '\\n' for r in cases))\n"
+            "(mat / 'rows.jsonl').write_text(''.join(json.dumps(r) + '\\n' for r in rows))\n"
+        )
+        runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
+        return toolset
+
+    def test_parallel_execute_shard_verifies_and_fails_closed(self):
+        catalog = json.loads(Path("tests/test-catalog.json").read_text())
+        families = [family for family in catalog["families"] if family["unit"] == "backends"]
+        shard2 = partition(families)[1]
+        expected_pairs = sum(f["evidence"]["rows"] for f in shard2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toolset = self._make_fake_toolset(root, shard2)
+            cache_dir = root / "cache"
+            build_dir = root / "build"
+            workers, pairs = execute_shard(shard2, toolset, build_dir, cache_dir, 541, jobs=3)
+            self.assertEqual(workers, min(3, len(shard2)))
+            self.assertEqual(pairs, expected_pairs)
+            self.assertTrue((cache_dir / ".locks").is_dir())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toolset = self._make_fake_toolset(root, shard2, fail_family=shard2[0]["id"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                execute_shard(shard2, toolset, root / "build", root / "cache", 541, jobs=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toolset = self._make_fake_toolset(root, shard2, drop_case=True)
+            with self.assertRaisesRegex(ValueError, "Executed backend cases differ"):
+                execute_shard(shard2, toolset, root / "build", root / "cache", 541, jobs=3)
 
 
 if __name__ == "__main__":

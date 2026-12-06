@@ -740,7 +740,7 @@ function verifySharing(value) {
     const calls=argvCalls(buildStep,{},buildOptions);
     assert.deepEqual(calls.map(call=>call.argv),[
       ['mlfpkg','--manifest',root+'/tests/mlf-package.json','--compiler',toolset+'/emlf','--runtime',root+'/runtime/mlf_runtime.c',
-        '--build-dir',buildRoot,'--cache-dir',cache,'--timeout','21600','--jobs','1','build','--target','backends'],
+        '--build-dir',buildRoot,'--cache-dir',cache,'--timeout','21600','--jobs','2','build','--target','backends'],
     ]);
     assert.equal(calls[0].MLF_BUILD_RUNNER,toolset+'/mlf-build-runner');
     requireFailurePropagation(buildStep.run,buildOptions,calls);
