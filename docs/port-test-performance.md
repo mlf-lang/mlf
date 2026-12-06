@@ -53,10 +53,20 @@ input, 512 MiB initial heap and exact output/trace checks:
 | 2 | 455.84 s | 4.44 GB |
 | 4 | 621.53 s | 3.42 GB |
 
-The direct native test command keeps divisor 1 by default. The release
-`native-ci.sh port` wrapper selects divisor 4 only on hosts with at most 8 GiB
-of physical memory, to leave room for the parent test process and operating
-system. This is a memory tradeoff, not an isolated CPU speedup. Larger hosts keep
+The direct native test command keeps divisor 1 by default. On hosts with at most
+8 GiB of physical memory, the release `native-ci.sh` wrapper selects divisor 2
+for both `port` and `port-prepare-*` shards (which must share the same divisor
+because `preparePortTarget` hashes `GC_FREE_SPACE_DIVISOR` into its cache key,
+so `port` hits all 25/25 targets imported by `shared-port.sh`) and divisor 4 for
+`backends*` matrix jobs, to leave room for the parent test process and operating
+system. Under divisor 2, `StateTypes` and `InferenceConformance` peak at
+4.16-4.19 GiB RSS (finishing in ~46 min without paging on a 23.5 GiB Linux
+host); on 7 GiB hosted `macos-26` runners, macOS memory compression and paging
+still stretch those two heavy shards (`SolverReuse` 21m11s, `other` 51m25s,
+`StateTypes` 4h11m51s, `InferenceConformance` 5h02m45s), while avoiding both
+7+ GiB OOM/swap collapse at divisor 1 and >6h GC-thrashing timeouts at divisor 4
+so all four preparation shards pass within the 6h job limit.
+This is a memory tradeoff, not an isolated CPU speedup. Larger hosts keep
 divisor 1. An explicit `MLF_TEST_MATRIX_GC_DIVISOR=1`, `2` or `4` overrides the
 selection. Both runtime layouts retain their prescribed initial heaps; the
 native verification report records the actual initial heap and divisor for

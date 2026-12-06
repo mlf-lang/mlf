@@ -445,5 +445,50 @@ check('native-and-publishing', () => {
     assert.equal(selected(standalone,{github:{event_name}}),event_name==='workflow_dispatch');
   }
   assert.deepEqual(list(job(release,'publish').needs),['metadata','qualification']);
+  const divTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'mlf-native-ci-divisor-'));
+  try {
+    // Regression guard: preparePortTarget hashes GC_FREE_SPACE_DIVISOR into its cache key,
+    // so `port` and `port-prepare-*` must pick identical divisors on <= 8 GiB hosts.
+    const fakeBin = path.join(divTemp, 'fake-bin');
+    fs.mkdirSync(path.join(divTemp, 'tools/release'), {recursive: true});
+    fs.mkdirSync(path.join(divTemp, '.mlf-build/bin'), {recursive: true});
+    fs.mkdirSync(fakeBin, {recursive: true});
+    fs.copyFileSync('tools/release/native-ci.sh', path.join(divTemp, 'tools/release/native-ci.sh'));
+    fs.chmodSync(path.join(divTemp, 'tools/release/native-ci.sh'), 0o755);
+    for (const rel of ['tools/release/native-environment.sh', 'tools/release/qualification-jobs.sh']) {
+      fs.writeFileSync(path.join(divTemp, rel), ':\n', {mode: 0o644});
+    }
+    for (const rel of ['tools/release/shared-candidate.sh', 'mlfpkg']) {
+      fs.writeFileSync(path.join(divTemp, rel), '#!/bin/sh\nexit 0\n', {mode: 0o755});
+    }
+    fs.writeFileSync(path.join(fakeBin, 'uname'), '#!/bin/sh\necho Darwin\n', {mode: 0o755});
+    fs.writeFileSync(path.join(fakeBin, 'sysctl'), '#!/bin/sh\necho "$FAKE_MEM_BYTES"\n', {mode: 0o755});
+    fs.writeFileSync(path.join(divTemp, '.mlf-build/bin/compiler-tests'),
+      '#!/bin/sh\nprintf "%s %s %s\n" "$1" "${GC_FREE_SPACE_DIVISOR:-}" "${MLF_TEST_MATRIX_GC_DIVISOR:-}" > "$CAPTURE_FILE"\n',
+      {mode: 0o755});
+    const probeDivisor = (group, memBytes) => {
+      const cap = path.join(divTemp, `cap-${group}-${memBytes}.txt`);
+      const env = {...process.env, PATH: fakeBin + path.delimiter + process.env.PATH,
+        FAKE_MEM_BYTES: String(memBytes), CAPTURE_FILE: cap, MLF_CI_SHARED_CANDIDATE: '1',
+        MLF_COMPILER: '/fake/emlf', MLF_PACKAGE_MANAGER: '/fake/mlfpkg', GC_FREE_SPACE_DIVISOR: '1'};
+      delete env.MLF_TEST_MATRIX_GC_DIVISOR;
+      delete env.MLF_SOURCE_SMOKE_RUNNER;
+      delete env.MLF_TEST_RUNTIME_PROFILE;
+      execFileSync('bash', [path.join(divTemp, 'tools/release/native-ci.sh'), group], {env, stdio: 'pipe'});
+      const [g, gc, matrix] = fs.readFileSync(cap, 'utf8').trim().split(' ');
+      assert.equal(g, group);
+      return {gc, matrix};
+    };
+    const smallPort = probeDivisor('port', 7516192768);
+    assert.deepEqual(smallPort, {gc: '2', matrix: '2'});
+    for (const shard of ['StateTypes', 'SolverReuse', 'InferenceConformance', 'other']) {
+      assert.deepEqual(probeDivisor('port-prepare-' + shard, 7516192768), smallPort);
+    }
+    assert.deepEqual(probeDivisor('backends-shard-1', 7516192768), {gc: '4', matrix: '4'});
+    assert.deepEqual(probeDivisor('port', 17179869184), {gc: '1', matrix: '1'});
+    assert.deepEqual(probeDivisor('port-prepare-StateTypes', 17179869184), {gc: '1', matrix: '1'});
+  } finally {
+    fs.rmSync(divTemp, {recursive: true, force: true});
+  }
 });
 console.log('PR/main/release workflow semantics passed.');
