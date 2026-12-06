@@ -315,9 +315,8 @@ demandFixedChecks = do
     check "demand worklist preserves each worker's ordered prefix, hints, completeness and strict set"
       (Map.toList (Map.map facts expected)) [(O.nameId k, facts f) | (k,f) <- result]
 
--- The raw argument is a value only for the single-entry, one-capture case.
--- Repeated occurrences use one capture. A second capture and a re-enterable
--- callback still need their normal environments.
+-- Single-capture private thunks and single-capture reusable closures pass their
+-- one capture directly in %env. Two or more captures still use an MlfEnv.
 privateCaptureChecks :: IO ()
 privateCaptureChecks = do
   let boxed t = T.XEApp (T.XEConstructor "Box") t
@@ -327,18 +326,27 @@ privateCaptureChecks = do
         T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
       one = T.XEAbs (name 1) (boxed (multiply (var 1) (var 1)))
       two = T.XEAbs (name 1) (T.XEAbs (name 2) (boxed (multiply (var 1) (var 2))))
-      reusable = T.XEAbs (name 1) (T.XEAbs (name 2) (multiply (var 1) (var 2)))
-      direct line = "call ptr @mlf_thunk(ptr @mlf.code." `isInfixOf` line &&
-                    ", ptr %" `isInfixOf` line
+      reusableOne = T.XEAbs (name 1) (T.XEAbs (name 2) (multiply (var 1) (var 2)))
+      reusableTwo = T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3) (multiply (multiply (var 1) (var 2)) (var 3))))
+      directThunk line = "call ptr @mlf_thunk(ptr @mlf.code." `isInfixOf` line &&
+                         ", ptr %" `isInfixOf` line
+      directClosure line = "call ptr @mlf_closure(ptr @mlf.code." `isInfixOf` line &&
+                           ", ptr %" `isInfixOf` line
   a <- ir one
   b <- ir two
-  c <- ir reusable
-  check "one private capture can be the callback argument" True (any direct (lines a))
+  c1 <- ir reusableOne
+  c2 <- ir reusableTwo
+  check "one private capture can be the callback argument" True (any directThunk (lines a))
   check "two private captures use separate slots" True
     ("call ptr @mlf.allocate.thunk.fill.2(ptr @mlf.code." `isInfixOf` b)
-  check "reusable function reads a capture slot" True
-    ("getelementptr i8, ptr %env, i64 8" `isInfixOf` c)
-  check "reusable function does not use the private thunk convention" False (any direct (lines c))
+  check "one-capture reusable closure passes capture directly without MlfEnv" True
+    (any directClosure (lines c1) &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` c1) &&
+     not ("getelementptr i8, ptr %env, i64 8" `isInfixOf` c1))
+  check "reusable function does not use the private thunk convention" False (any directThunk (lines c1))
+  check "two-capture reusable closure reads capture slots from MlfEnv" True
+    ("getelementptr i8, ptr %env, i64 8" `isInfixOf` c2 &&
+     "getelementptr i8, ptr %env, i64 16" `isInfixOf` c2)
 
 fieldRecordChecks :: IO ()
 fieldRecordChecks = do
@@ -579,12 +587,16 @@ multiApplyChecks = do
   c4 <- ir call4
   c6 <- ir call6
   susp <- irBox suspended2
-  check "2-arg escaping worker emits @mlf_closure_multi with register trampoline" True
+  check "2-arg escaping worker emits @mlf_closure_multi with register trampoline and direct single capture" True
     ("call ptr @mlf_closure_multi(" `isInfixOf` w2 &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.multi." `isInfixOf` w2 &&
      "(ptr %env, ptr %a0, ptr %a1) noinline {" `isInfixOf` w2)
-  check "4-arg escaping worker emits @mlf_closure_multi with register trampoline and no intermediate multi wrappers" True
-    ("call ptr @mlf_closure_multi(" `isInfixOf` w4 &&
+  check "4-arg capture-free escaping worker emits static .rodata CLOSURE_MULTI constant with align 8" True
+    ("private unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` w4 &&
+     ", ptr null, ptr @mlf.multi.desc." `isInfixOf` w4 &&
+     "}, align 8" `isInfixOf` w4 &&
+     not ("call ptr @mlf_closure_multi(" `isInfixOf` w4) &&
      "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&
      "(ptr %env, ptr %a0, ptr %a1, ptr %a2, ptr %a3) noinline {" `isInfixOf` w4 &&
      not ("{ i64 3, ptr @mlf.multi." `isInfixOf` w4) &&
@@ -620,23 +632,51 @@ multiApplyChecks = do
        _ -> False)
   check "wide captures exceeding 4 total args fall back to ordinary closure" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` wide3)
-  check "1-arg escaping worker stays on @mlf_closure" False
-    ("call ptr @mlf_closure_multi(" `isInfixOf` w1)
-  check "5-arg escaping worker stays on @mlf_closure" False
-    ("call ptr @mlf_closure_multi(" `isInfixOf` w5)
-  check "0-capture 2-arg anonymous XEAbs emits @mlf_closure_multi with null env and direct descriptor" True
-    ("call ptr @mlf_closure_multi(" `isInfixOf` a2 &&
+  check "1-arg 1-capture escaping worker stays on direct-env @mlf_closure without @mlf_env_new(1)" True
+    (not ("call ptr @mlf_closure_multi(" `isInfixOf` w1) &&
+     "call ptr @mlf_closure(" `isInfixOf` w1 &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w1))
+  check "5-arg 1-capture escaping worker avoids @mlf.closure.chain on width=1 direct env" True
+    (not ("call ptr @mlf_closure_multi(" `isInfixOf` w5) &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w5) &&
+     not ("@mlf.closure.chain(ptr %env, ptr %arg, i64 1," `isInfixOf` w5))
+  check "0-capture 2-arg anonymous XEAbs emits static .rodata CLOSURE_MULTI constant with align 8" True
+    ("private unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.code." `isInfixOf` a2 &&
      ", ptr null, ptr @mlf.multi.desc." `isInfixOf` a2 &&
+     "}, align 8" `isInfixOf` a2 &&
+     not ("call ptr @mlf_closure_multi(" `isInfixOf` a2) &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` a2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.code." `isInfixOf` a2)
-  check "1-capture 2-arg anonymous XEAbs emits @mlf_closure_multi with musttail entry" True
+  check "1-capture 2-arg anonymous XEAbs emits direct-env @mlf_closure_multi with musttail entry and zero load from %env" True
     ("call ptr @mlf_closure_multi(" `isInfixOf` a2c1 &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` a2c1) &&
      case entries a2c1 of
-       [body] -> any ("musttail call ptr @mlf.code." `isInfixOf`) body
+       [body] -> any ("musttail call ptr @mlf.code." `isInfixOf`) body &&
+                 not (any ("getelementptr i8, ptr %env" `isInfixOf`) body)
        _ -> False)
   check "2-capture anonymous XEAbs stays on @mlf_closure" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` a2c2)
-  check "5-arg anonymous XEAbs stays on @mlf_closure" False
-    ("call ptr @mlf_closure_multi(" `isInfixOf` a5)
+  check "5-arg 0-capture anonymous XEAbs emits static .rodata CLOSURE constant and preserves width=0 closure chain" True
+    ("private unnamed_addr constant { i32, i32, ptr, ptr } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` a5 &&
+     ", ptr null }, align 8" `isInfixOf` a5 &&
+     "@mlf.closure.chain(ptr %env, ptr %arg, i64 0," `isInfixOf` a5 &&
+     not ("call ptr @mlf_closure_multi(" `isInfixOf` a5))
+  anon5Cap1 <- irBox (T.XEAbs (name 1) (T.XEApp (T.XEConstructor "Box") (lams [2,3,4,5,6] (sumVars [1,2,3,4,5,6]))))
+  check "5-arg 1-capture anonymous XEAbs excludes width=1 from @mlf.closure.chain and skips @mlf_env_new(1)" True
+    (not ("@mlf.closure.chain(ptr %env, ptr %arg, i64 1," `isInfixOf` anon5Cap1) &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` anon5Cap1))
+  anon1Zero <- ir (T.XEAbs (name 1) (add (var 1) (T.XEInt 1)))
+  check "1-arg 0-capture anonymous XEAbs emits static .rodata CLOSURE constant without @mlf_closure" True
+    ("private unnamed_addr constant { i32, i32, ptr, ptr } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` anon1Zero &&
+     ", ptr null }, align 8" `isInfixOf` anon1Zero &&
+     not ("call ptr @mlf_closure(" `isInfixOf` anon1Zero))
+  worker2Zero <- ir (T.XELet (name 20) (lams [30,31] (add (var 30) (var 31))) (var 20))
+  check "0-capture 2-arg worker emits static .rodata CLOSURE_MULTI and direct 0->1 curry without @mlf_env_new(1)" True
+    ("private unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` worker2Zero &&
+     ", ptr null, ptr @mlf.multi.desc." `isInfixOf` worker2Zero &&
+     "call ptr @mlf_closure(ptr @mlf.curry." `isInfixOf` worker2Zero &&
+     ", ptr %arg)" `isInfixOf` worker2Zero &&
+     not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` worker2Zero))
   check "demanded 1-arg generic call emits @mlf_apply1 without @mlf_application" True
     ("call ptr @mlf_apply1(" `isInfixOf` c1 && not ("call ptr @mlf_application(" `isInfixOf` c1))
   check "demanded 2-arg generic call emits @mlf_apply2 without @mlf_application" True

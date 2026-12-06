@@ -186,10 +186,12 @@ def observe_nonreturning(runner, binary):
 
 
 def check_multi_closure_ir(ir):
-    require(re.search(r'call ptr @mlf_closure_multi\(ptr @mlf\.code\.\d+, ptr null, ptr @mlf\.multi\.desc\.\d+\)', ir),
-            'missing 0-capture CLOSURE_MULTI allocation')
+    require(re.search(r'@mlf\.closure\.const\.\d+ = private unnamed_addr constant \{ i32, i32, ptr, ptr, ptr \} \{ i32 41, i32 0, ptr @mlf\.code\.\d+, ptr null, ptr @mlf\.multi\.desc\.\d+ \}, align 8', ir),
+            'missing 0-capture static .rodata CLOSURE_MULTI constant')
     require(re.search(r'call ptr @mlf_closure_multi\(ptr @mlf\.code\.\d+, ptr %\w+, ptr @mlf\.multi\.desc\.\d+\)', ir),
-            'missing 1-capture CLOSURE_MULTI allocation')
+            'missing 1-capture direct-env CLOSURE_MULTI allocation')
+    require('call ptr @mlf_env_new(i64 1)' not in ir,
+            'unexpected mlf_env_new(1) when single-capture closures use direct %env')
     require('call ptr @mlf_apply1(' in ir and 'call ptr @mlf_apply2(' in ir,
             'missing demanded single-arg and saturated multi-closure calls')
     entries = re.findall(r'^define private ptr @(mlf\.multi\.\d+)\(([^)]+)\)[^\n]*\n(.*?)^\}',
