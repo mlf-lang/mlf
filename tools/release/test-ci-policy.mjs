@@ -329,16 +329,13 @@ check('hosted-guest', () => {
 });
 check('resource-and-output-bounds', () => {
   const upload = actionStep(job(ci,'native'),'actions/upload-artifact');
-  for (const root of ['crate-optimization','a1-integrated','f1-integrated']) {
-    assert.ok(paths(upload).includes(`.mlf-build/${root}-guard/`));
-    for (const suffix of ['json','stdout','stderr']) assert.ok(paths(upload).includes(`.mlf-build/${root}-controls/**/*.${suffix}`));
-  }
+  assert.ok(paths(upload).includes('.mlf-build/patricia-controls-guard/'));
   for (const root of ['patricia-*','int64-*','llp64-*']) for (const suffix of ['**/*.json','**/stdout','**/stderr','**/*.hs']) {
     assert.ok(paths(upload).includes(`.mlf-build/${root}/${suffix}`));
   }
-  for (const path of ['a1-integrated-controls/**/stdout','a1-integrated-controls/**/stderr','a1-integrated-controls/**/*.hs',
-    'f1-integrated-controls/**/source/Probe.dump-*','f1-integrated-controls/actual-source/Separate.dump-*']) {
-    assert.ok(paths(upload).includes('.mlf-build/'+path));
+  for (const suffix of ['**/*.stdout','**/*.stderr','**/*.mlfci','**/*.mlfco','**/*.queries','**/*.spec',
+    '**/*.xterm-v6.bin','**/source/Probe.dump-*','**/actual-source/Separate.dump-*']) {
+    assert.ok(paths(upload).includes(`.mlf-build/patricia-*/${suffix}`));
   }
 });
 check('async-platforms', () => {

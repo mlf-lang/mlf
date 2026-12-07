@@ -1,7 +1,7 @@
 # Int64 and Patricia collection qualification
 
 2026-10-31. V7 passed its frozen local acceptance rule and all declared current
-qualification gates. [Compact results and evidence pins](../tools/performance/patricia/results-20261031.json)
+qualification gates. Compact results and evidence pins archived in Git history
 retain the 24 ordinary timings, summaries, source identities and receipt hashes.
 Raw outputs remain under `.mlf-build/patricia-20261031` in the qualification worktree.
 
