@@ -184,7 +184,7 @@ module MLF.Entry.Emlf where {
     _ -> compileCrateLLVMCommand False arguments
   };
   emitCheckedLibrary spec prefix request report = do {
-    (,,) identity contract supplied <- NativeCommand.libraryRequest request;
+    (,,,) identity contract supplied providers <- NativeCommand.libraryRequest request;
     compiled <- ioBind (CrateSession.compileInSession CrateSession.freshSession False
       Prepared.installCompilerPrelude spec prefix) requireResult;
     metadata <- canonicalPath (prefix ++ ".mlfci");
@@ -192,8 +192,8 @@ module MLF.Entry.Emlf where {
           rows = L.snoc (CrateSession.compiledInterfaces compiled)
             ((,) metadata (CrateArtifact.objectInterface root)) };
     proof <- case report of { Nothing -> ioReturn supplied;
-      Just path -> NativeCommand.recordedLibraryProof path metadata rows supplied };
-    ioBind (NativeCommand.emitLibraryUsing (ioReturn (Right ((,) rows root))) identity contract proof) printChunks
+      Just path -> NativeCommand.recordedLibraryProof path metadata rows supplied providers };
+    ioBind (NativeCommand.emitLibraryUsing (ioReturn (Right ((,) rows root))) identity contract proof providers) printChunks
   };
   emitLibraryStage arguments = case arguments of {
     [spec, "-o", prefix, "--native-request", request] ->
@@ -201,8 +201,8 @@ module MLF.Entry.Emlf where {
     [spec, "-o", prefix, "--native-request", request, "--closure-report", report] ->
       emitCheckedLibrary spec prefix request (Just report);
     [file, "--native-request", request] -> do {
-      (,,) identity contract proof <- NativeCommand.libraryRequest request;
-      ioBind (NativeCommand.emitLibrary file identity contract proof) printChunks
+      (,,,) identity contract proof providers <- NativeCommand.libraryRequest request;
+      ioBind (NativeCommand.emitLibrary file identity contract proof providers) printChunks
     };
     _ -> fatal crateUsage
   };

@@ -4,7 +4,11 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.NativeCrate
   (Contract, nativeABI, contractIdentity, contractCrate, contractImports, contractExports,
-   contractTags, Unfolding, unfoldingRequests, tailUnfoldingRequests, collectUnfoldings, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary, emitProgramFromInterfaces) where {
+   contractTags, contractDirectWorkers, contractDirectImports,
+   DirectProviderWorker(..), DirectImportUse(..),
+   Unfolding, unfoldingRequests, tailUnfoldingRequests, collectUnfoldings,
+   emitLibraryWithDirect, emitLibraryWithUnfoldings, emitLibraryFromObjects, emitLibrary,
+   emitProgramFromInterfaces, emitProgramFromInterfacesWithDirect) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Primitive as P;
@@ -24,22 +28,31 @@ module Bootstrap.NativeCrate
   import qualified Bootstrap.X.Syntax as X;
   import qualified Bootstrap.X.Traversal as Traversal;
   import qualified Bootstrap.LLVM as LLVM;
+  import qualified Bootstrap.LLVM.Build as Build;
+  import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.LLVM.Library as ABI;
   import qualified Bootstrap.LLVM.Optimize as Optimize;
 
   nativeABI :: String;
   nativeABI = "mlf-crate-boxed/2";
+  data DirectProviderWorker = DirectProviderWorker String String Int Int ([] Int);
+  data DirectImportUse = DirectImportUse String String Int Int Int ([] Int);
   -- The public product slots and factory arguments both use stable symbol order.
   -- A library has one physical getter slot containing this pure factory.
   data Contract = Contract String ABI.ExportLayout ABI.ExportLayout ([] ((,) String XType))
-    ([] ((,) String ((,) Int Int)));
-  contractIdentity (Contract _ layout _ _ _) = ABI.identity layout;
-  contractCrate (Contract crate _ _ _ _) = crate;
-  contractImports (Contract _ _ _ imports _) = imports;
-  contractExports (Contract _ logical _ _ _) = map (\((,,) key _ ty) -> (,) key ty) (ABI.exports logical);
-  contractTags (Contract _ _ _ _ tags) = tags;
-  products (Contract _ logical _ _ _) = logical;
-  physical (Contract _ _ factory _ _) = factory;
+    ([] ((,) String ((,) Int Int))) ([] Codegen.DirectWorkerExport) ([] DirectImportUse);
+  contractIdentity (Contract _ layout _ _ _ _ _) = ABI.identity layout;
+  contractCrate (Contract crate _ _ _ _ _ _) = crate;
+  contractImports (Contract _ _ _ imports _ _ _) = imports;
+  contractExports (Contract _ logical _ _ _ _ _) = map (\((,,) key _ ty) -> (,) key ty) (ABI.exports logical);
+  contractTags (Contract _ _ _ _ tags _ _) = tags;
+  contractDirectWorkers (Contract _ _ _ _ _ workers _) = workers;
+  contractDirectImports (Contract _ _ _ _ _ _ directImports) = directImports;
+  withContractDirect :: [] Codegen.DirectWorkerExport -> [] DirectImportUse -> Contract -> Contract;
+  withContractDirect workers directImports (Contract crate logical factory imports tags _ _) =
+    Contract crate logical factory imports tags workers directImports;
+  products (Contract _ logical _ _ _ _ _) = logical;
+  physical (Contract _ _ factory _ _ _ _) = factory;
   factoryKey c = "mlf_crate_factory_" ++ contractIdentity c;
   factoryType c = foldr (\row rest -> XArrow (snd row) rest) (ABI.exportProductType (products c)) (contractImports c);
   requireKey key table = maybe (Left ("missing checked crate binding: " ++ key)) Right (M.lookup compareString key table);
@@ -75,7 +88,7 @@ module Bootstrap.NativeCrate
           ty = foldr (\row rest -> XArrow (snd row) rest) (ABI.exportProductType logical) imports };
     factory <- ABI.prepareLayout identity [(,,) key key ty] ds;
     tags <- ABI.crateConstructorTags ds;
-    Right (Contract crate logical factory imports (M.toList tags))
+    Right (Contract crate logical factory imports (M.toList tags) [] [])
   };
   emptyState serial bindings ds = A.FragmentState serial bindings [] ds S.empty;
   numberImports signatures = zipWith (\i ((,) key ty) -> (,) key ((,) (XName i (C.targetNameHint key)) ty))
@@ -880,7 +893,8 @@ module Bootstrap.NativeCrate
     add known source = collectUnfoldings wanted source known;
     templates = if S.null wanted then M.empty else foldlStrict add M.empty objects
   } in emitLibraryWithUnfoldings templates identity (map A.objectInterface objects) object;
-  emitLibraryWithUnfoldings templates identity headers object = do {
+  emitLibraryWithUnfoldings templates = emitLibraryWithDirect templates M.empty;
+  emitLibraryWithDirect templates directProviders identity headers object = do {
     let { target = A.objectInterface object; crate = A.crateId target };
     context <- prepareContext headers [object] crate;
     case context of { A.EnvelopeKnownObjects ordered byName _ _ layouts -> do {
@@ -890,7 +904,24 @@ module Bootstrap.NativeCrate
         Right c -> do {
           let { imports = numberImports (contractImports c);
                 ds = ABI.declarations (products c);
-                start = emptyState (length imports) (M.fromDistinctAscList imports) ds };
+                start = emptyState (length imports) (M.fromDistinctAscList imports) ds;
+                external = filter (\i -> not (eqString crate (A.crateId i))) ordered;
+                ownerByKey = M.fromList compareString
+                  (concatMap (\i -> map (\b -> (,) (fst b) (A.crateId i)) (A.crateBindings i)) external);
+                matchedDirect = mapMaybe (\((,) impSlot ((,) key _)) ->
+                  case M.lookup compareString key directProviders of {
+                    Nothing -> Nothing;
+                    Just (DirectProviderWorker pCrate pId pSlot arity order) ->
+                      case M.lookup compareString key ownerByKey of {
+                        Just actualOwner -> if eqString actualOwner pCrate then let {
+                          sym = "@mlf_crate_" ++ pId ++ "_w_" ++ showInt pSlot
+                        } in Just ((,,) impSlot (Build.DirectWorker sym arity order)
+                              (DirectImportUse pCrate pId pSlot impSlot arity order))
+                        else Nothing;
+                        Nothing -> Nothing
+                      }
+                  }) (indexed (contractImports c));
+                directByImport = IM.fromList (map (\((,,) impSlot dw _) -> (,) impSlot dw) matchedDirect) };
           state <- A.linkIndexedCrate index Nothing layouts start target;
           spine <- closeBodies state (XConstructor "()" []);
           let { lowered = lowerBuiltinPrimitives (builtinOps byName imports) IS.empty spine;
@@ -906,8 +937,14 @@ module Bootstrap.NativeCrate
           case ABI.closeCrateTypes (physical c) checked of {
             Left reason -> Right (Left reason);
             Right closed -> do {
-              chunks <- ABI.emitClosedCrateLibraryWithImports (length imports) closed;
-              Right (Right ((,) chunks c))
+              (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithDirect
+                (length imports) (length (contractExports c)) (null imports) directByImport closed;
+              let { usedImports = mapMaybe (\((,,) _ dw use) ->
+                      if S.member compareString
+                        (Build.directWorkerDeclaration (Build.directWorkerSymbol dw) (Build.directWorkerArity dw))
+                        usedDecls
+                      then Just use else Nothing) matchedDirect };
+              Right (Right ((,) chunks (withContractDirect exportedDirect usedImports c)))
             }
           }
         }
@@ -1050,8 +1087,49 @@ module Bootstrap.NativeCrate
     if null selected then do {
       T.checkExecutableType (Checked.typeOf checked);
       LLVM.emitCheckedChunks False checked
-    } else ABI.emitCrateExecutableWithFactories
-      (map (\c -> (,,) (physical c) (factoryKey c) (length (contractImports c))) selected) checked
+    } else let {
+      workerTable c = IM.fromList (map (\dw -> (,) (Codegen.directExportSlot dw)
+        ((,) (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw))) (contractDirectWorkers c));
+      selectedWorkers = M.fromList compareString
+        (map (\c -> (,) (contractCrate c) ((,) (contractIdentity c) (workerTable c))) selected);
+      addFallback acc@((,,,) nextIdx stubsBySym stubsRev byFactory) consumer
+        (DirectImportUse pCrate pId pSlot impSlot arity order) =
+        case M.lookup compareString pCrate selectedWorkers of {
+          Just ((,) actualId workers) ->
+            case IM.lookup pSlot workers of {
+              Just ((,) wArity wOrder) ->
+                if eqString actualId pId && wArity == arity && eqList (\a b -> a == b) wOrder order
+                then Right acc
+                else Left ("native direct worker ABI mismatch: " ++ contractCrate consumer ++ " expects " ++ pCrate);
+              Nothing -> Left ("missing native direct worker: " ++ contractCrate consumer ++ " expects " ++ pCrate)
+            };
+          Nothing -> let {
+            sym = "@mlf_crate_" ++ pId ++ "_w_" ++ showInt pSlot;
+            consumerPrefix = "mlf_crate_" ++ contractIdentity consumer;
+            addEntry idx tbl = let {
+              prev = M.findWithDefault compareString [] consumerPrefix tbl;
+              nextList = (:) ((,) impSlot idx) prev
+            } in seq nextList (M.insert compareString consumerPrefix nextList tbl)
+          } in case M.lookup compareString sym stubsBySym of {
+            Just idx -> let { nextByFactory = addEntry idx byFactory } in
+              seq nextByFactory (Right ((,,,) nextIdx stubsBySym stubsRev nextByFactory));
+            Nothing -> let {
+              next = nextIdx + 1;
+              nextStubsBySym = M.insert compareString sym nextIdx stubsBySym;
+              nextStubsRev = (:) ((,) sym arity) stubsRev;
+              nextByFactory = addEntry nextIdx byFactory
+            } in seq next (seq nextStubsBySym (seq nextStubsRev (seq nextByFactory
+              (Right ((,,,) next nextStubsBySym nextStubsRev nextByFactory)))))
+          }
+        }
+    } in do {
+      (,,,) _ _ stubsRev byFactory <- foldEither
+        (\acc c -> foldEither (\st use -> addFallback st c use) acc (contractDirectImports c))
+        ((,,,) 0 M.empty [] M.empty) selected;
+      ABI.emitCrateExecutableWithDirectFallbacks
+        (map (\c -> (,,) (physical c) (factoryKey c) (length (contractImports c))) selected)
+        (reverse stubsRev) (M.map reverse byFactory) checked
+    }
     }))
   };
 
@@ -1141,25 +1219,56 @@ module Bootstrap.NativeCrate
   emitProgramFromInterfaces :: Map String Unfolding -> (Contract -> Either String ()) -> [] ((,,) String String ([] String)) ->
     [] A.CrateInterface -> [] A.CrateObject -> String ->
     Either String (Either ([] ((,) String String)) ((,) ([] String) ([] ((,,) String String String))));
-  emitProgramFromInterfaces templates verify requests headers objects root = do {
+  emitProgramFromInterfaces templates verify requests =
+    emitProgramFromInterfacesWithDirect templates verify
+      (map (\((,,) crate identity keys) -> (,,,) crate identity keys ((,) [] [])) requests);
+  emitProgramFromInterfacesWithDirect :: Map String Unfolding -> (Contract -> Either String ()) ->
+    [] ((,,,) String String ([] String) ((,) ([] Codegen.DirectWorkerExport) ([] DirectImportUse))) ->
+    [] A.CrateInterface -> [] A.CrateObject -> String ->
+    Either String (Either ([] ((,) String String)) ((,) ([] String) ([] ((,,) String String String))));
+  emitProgramFromInterfacesWithDirect templates verify requests headers objects root = do {
     context <- prepareContext headers objects root;
     case context of { A.EnvelopeKnownObjects ordered byName objectMap _ _ -> do {
       let { closure = S.fromList compareString (map A.crateId ordered);
             actual = mapMaybe (\i -> M.lookup compareString (A.crateId i) objectMap) ordered;
-            owners = map (\((,,) crate _ _) -> crate) requests;
+            owners = map (\((,,,) crate _ _ _) -> crate) requests;
             ownerCounts = multiplicities owners;
-            identities = multiplicities (map (\((,,) _ identity _) -> identity) requests);
-            admit ((,,) crate identity keys) = do {
+            identities = multiplicities (map (\((,,,) _ identity _ _) -> identity) requests);
+            admit ((,,,) crate identity keys ((,) directWorkers directImports)) = do {
               ensure (not (eqString crate root) && S.member compareString crate closure)
                 "candidate is outside the root's dependencies";
               uniqueRequest crate identity ownerCounts identities;
-              c <- describeInterface byName crate identity keys;
+              base <- describeInterface byName crate identity keys;
+              let { c = withContractDirect directWorkers directImports base };
               verify c;
               Right c
             };
             choices = zip owners (map admit requests);
-            eligible = admittedContracts choices;
-            rejections = rejectionReasons choices };
+            rawEligible = admittedContracts choices;
+            rawRejections = rejectionReasons choices;
+            eligibleWorkers = M.fromList compareString (map (\c -> (,) (contractCrate c)
+              ((,) (contractIdentity c) (IM.fromList (map (\dw -> (,) (Codegen.directExportSlot dw)
+                ((,) (Codegen.directExportArity dw) (Codegen.directExportStrictOrder dw)))
+                (contractDirectWorkers c))))) rawEligible);
+            directImportMismatch (DirectImportUse pCrate pId pSlot _ arity order) =
+              case M.lookup compareString pCrate eligibleWorkers of {
+                Nothing -> Nothing;
+                Just ((,) actualId workers) -> case IM.lookup pSlot workers of {
+                  Just ((,) wArity wOrder) ->
+                    if eqString actualId pId && wArity == arity && eqList (\a b -> a == b) wOrder order
+                    then Nothing
+                    else Just ("native direct worker ABI mismatch with " ++ pCrate);
+                  Nothing -> Just ("missing native direct worker in " ++ pCrate)
+                }
+              };
+            splitDirect ((,) keptRev rejs) c = case mapMaybe directImportMismatch (contractDirectImports c) of {
+              [] -> let { nextKept = (:) c keptRev } in seq nextKept ((,) nextKept rejs);
+              (:) reason _ -> let { nextRejs = M.insert compareString (contractCrate c) reason rejs } in
+                seq nextRejs ((,) keptRev nextRejs)
+            };
+            filtered = foldlStrict splitDirect ((,) [] rawRejections) rawEligible;
+            eligible = reverse (fst filtered);
+            rejections = snd filtered };
       index <- A.openIndex ordered actual;
       selectProgram (emitMixed templates context index root) objectMap eligible rejections (reportOwners owners root ordered)
     } }

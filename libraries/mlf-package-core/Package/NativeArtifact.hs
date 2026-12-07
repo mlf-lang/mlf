@@ -168,6 +168,75 @@ module Package.NativeArtifact where {
     _ -> False
   };
 
+  allDigits :: String -> Int -> Int -> Bool;
+  allDigits text idx len =
+    if idx >= len then True
+    else let { c = stringCodeAt text idx } in
+      c >= 48 && c <= 57 && allDigits text (idx + 1) len;
+  naturalValue :: J.Json -> Maybe Int;
+  naturalValue value = case value of {
+    J.Number text -> let { len = stringLength text } in
+      if len > 0 && len < 11 && allDigits text 0 len then Just (readInt text) else Nothing;
+    _ -> Nothing
+  };
+  validStrictOrder :: Int -> [] Int -> [] J.Json -> Bool;
+  validStrictOrder arity seen items = case items of {
+    [] -> True;
+    (:) item rest -> case naturalValue item of {
+      Just idx -> idx < arity && S.not (S.elem (\a b -> a == b) idx seen) &&
+        validStrictOrder arity ((:) idx seen) rest;
+      Nothing -> False
+    }
+  };
+  validDirectWorkers :: Int -> J.Json -> Bool;
+  validDirectWorkers exportCount value = let {
+    walk prev rows = case rows of {
+      [] -> True;
+      (:) row rest -> case row of {
+        J.Object _ -> case (,) (naturalValue (J.get "slot" row)) (naturalValue (J.get "arity" row)) of {
+          (,) (Just slot) (Just arity) ->
+            slot > prev && slot < exportCount && arity >= 1 &&
+            (case J.get "strict_order" row of {
+              J.Array items -> validStrictOrder arity [] items;
+              _ -> False
+            }) && walk slot rest;
+          _ -> False
+        };
+        _ -> False
+      }
+    }
+  } in case value of {
+    J.Null -> True;
+    J.Array rows -> walk (-1) rows;
+    _ -> False
+  };
+  validDirectImports :: Int -> J.Json -> Bool;
+  validDirectImports importCount value = let {
+    walk prev rows = case rows of {
+      [] -> True;
+      (:) row rest -> case row of {
+        J.Object _ -> nonempty (J.get "crate" row) &&
+          Release.validDigest (J.getText "identity" "" row) &&
+          (case (,,) (naturalValue (J.get "slot" row)) (naturalValue (J.get "import_slot" row))
+            (naturalValue (J.get "arity" row)) of {
+            (,,) (Just _) (Just impSlot) (Just arity) ->
+              impSlot > prev && impSlot < importCount && arity >= 1 &&
+              (case J.get "strict_order" row of {
+                J.Null -> True;
+                J.Array items -> validStrictOrder arity [] items;
+                _ -> False
+              }) && walk impSlot rest;
+            _ -> False
+          });
+        _ -> False
+      }
+    }
+  } in case value of {
+    J.Null -> True;
+    J.Array rows -> walk (-1) rows;
+    _ -> False
+  };
+
   validateContract :: String -> String -> String -> J.Json -> Either String J.Json;
   validateContract runtime identity symbol contract = case contract of {
     J.Object _ -> do {
@@ -177,7 +246,9 @@ module Package.NativeArtifact where {
         J.equal (J.get key contract) (J.str value)) expected) "native compiler contract identity or ABI mismatch";
       case J.get "status" contract of {
         J.String "eligible" -> S.ensure (validSlots (J.get "exports" contract) &&
-          validSlots (J.get "imports" contract) && validTags (J.get "constructor_tags" contract))
+          validSlots (J.get "imports" contract) && validTags (J.get "constructor_tags" contract) &&
+          validDirectWorkers (S.length (J.values (J.get "exports" contract))) (J.get "direct_workers" contract) &&
+          validDirectImports (S.length (J.values (J.get "imports" contract))) (J.get "direct_imports" contract))
           "invalid native export, import or constructor layout";
         J.String "unsupported" -> S.ensure (nonempty (J.get "reason" contract)) "missing native eligibility reason";
         _ -> Left "invalid native compiler contract status"

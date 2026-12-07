@@ -5,7 +5,10 @@
 module Bootstrap.LLVM.Library
   (ExportLayout, prepareLayout, prepareLayoutWithTypeNames, prepareLayoutIds, withTypeNames, identity, exports, declarations,
    reservedTypeNames, libraryTypeNames, libraryTerm,
-   exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes, emitClosedCrateLibrary, emitClosedCrateLibraryWithImports, emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories, crateConstructorTags) where {
+   exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes,
+   emitClosedCrateLibrary, emitClosedCrateLibraryWithImports, emitClosedCrateLibraryWithDirect,
+   emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories,
+   emitCrateExecutableWithDirectFallbacks, crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -317,11 +320,132 @@ module Bootstrap.LLVM.Library
   importSlotExpr prefix importCount exportCount index =
     "getelementptr inbounds (" ++ globalsType importCount exportCount ++ ", ptr @" ++ prefix ++
     "_globals, i32 0, i32 1, i64 " ++ showInt index ++ ")";
+  maxErasedNameId :: XErased -> Int;
+  maxErasedNameId root = let {
+    patMax acc pat = case pat of {
+      XConstructorPattern _ fields -> foldlStrict (\m opt -> case opt of {
+        Nothing -> m; Just n -> max m (Optimize.nameId n)
+      }) acc fields;
+      XDefaultPattern (Just n) -> max acc (Optimize.nameId n);
+      XDefaultPattern Nothing -> acc
+    };
+    go acc todo = case todo of {
+      [] -> acc;
+      (:) term rest -> case term of {
+        XEVar n -> let { next = max acc (Optimize.nameId n) } in seq next (go next rest);
+        XEAbs n body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) body rest));
+        XEApp f a -> go acc ((:) f ((:) a rest));
+        XELet n rhs body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) rhs ((:) body rest)));
+        XELetRec defs body -> let {
+          next = foldlStrict (\m ((,) n _) -> max m (Optimize.nameId n)) acc defs;
+          more = foldlStrict (\xs ((,) _ rhs) -> (:) rhs xs) ((:) body rest) defs
+        } in seq next (go next more);
+        XECase scrutinee arms -> let {
+          next = foldlStrict (\m (XErasedAlternative p _) -> patMax m p) acc arms;
+          more = foldlStrict (\xs (XErasedAlternative _ b) -> (:) b xs) ((:) scrutinee rest) arms
+        } in seq next (go next more);
+        _ -> go acc rest
+      }
+    }
+  } in go 0 [root];
+  data SpineFrame = FrameLet XName XErased | FrameLetRec ([] ((,) XName XErased));
+  unwindSpine :: [] SpineFrame -> XErased -> (,) ([] SpineFrame) XErased;
+  unwindSpine frames term = case term of {
+    XELet n rhs body -> unwindSpine ((:) (FrameLet n rhs) frames) body;
+    XELetRec defs body -> unwindSpine ((:) (FrameLetRec defs) frames) body;
+    _ -> (,) frames term
+  };
+  rewrapSpine :: [] SpineFrame -> XErased -> XErased;
+  rewrapSpine frames core = foldlStrict (\body frame -> case frame of {
+    FrameLet n rhs -> XELet n rhs body;
+    FrameLetRec defs -> XELetRec defs body
+  }) core frames;
+  liftProductTree :: Int -> Int -> Int -> [] ((,) XName XErased) -> [] ((,) Int XName) -> XErased ->
+    Maybe ((,,,) Int ([] ((,) XName XErased)) ([] ((,) Int XName)) XErased);
+  liftProductTree next slotStart count lifted slots tree =
+    if count <= 0 then Just ((,,,) next lifted slots tree)
+    else if count == 1 then case tree of {
+      XEVar v -> Just ((,,,) next lifted ((:) ((,) slotStart v) slots) tree);
+      XEAbs _ _ -> let {
+        freshName = XName next ("direct_export_" ++ showInt slotStart);
+        nextId = next + 1
+      } in seq nextId (Just ((,,,) nextId ((:) ((,) freshName tree) lifted)
+        ((:) ((,) slotStart freshName) slots) (XEVar freshName)));
+      _ -> Just ((,,,) next lifted slots tree)
+    } else case tree of {
+      XEApp (XEApp (XEConstructor "(,)") left) right -> let {
+        middle = count / 2
+      } in do {
+        (,,,) next1 lifted1 slots1 left' <- liftProductTree next slotStart middle lifted slots left;
+        (,,,) next2 lifted2 slots2 right' <- liftProductTree next1 (slotStart + middle) (count - middle) lifted1 slots1 right;
+        Just ((,,,) next2 lifted2 slots2 (XEApp (XEApp (XEConstructor "(,)") left') right'))
+      };
+      _ -> Nothing
+    };
+  liftLogicalProduct :: Int -> Int -> XErased -> (,,,) Int ([] ((,) XName XErased)) XErased ([] ((,) Int XName));
+  liftLogicalProduct startId logicalCount expr = case unwindSpine [] expr of {
+    (,) frames core -> case core of {
+      XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) tree ->
+        case liftProductTree startId 0 logicalCount [] [] tree of {
+          Nothing -> (,,,) startId [] expr [];
+          Just ((,,,) nextOut liftedRev slotsRev tree') -> let {
+            pairCore = XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) tree'
+          } in if null frames then (,,,) nextOut liftedRev pairCore (reverse slotsRev)
+          else let {
+            withLifted = foldlStrict (\rest ((,) n rhs) -> XELet n rhs rest) pairCore liftedRev
+          } in (,,,) nextOut [] (rewrapSpine frames withLifted) (reverse slotsRev)
+        };
+      _ -> (,,,) startId [] expr []
+    }
+  };
+  replaceFrameLet :: XName -> (XErased -> (,) XErased ([] ((,) Int XName))) ->
+    [] SpineFrame -> [] SpineFrame -> Maybe ((,) ([] SpineFrame) ([] ((,) Int XName)));
+  replaceFrameLet target transform seen pending = case pending of {
+    [] -> Nothing;
+    (:) frame rest -> case frame of {
+      FrameLet n rhs -> if Optimize.eqName n target then
+        case transform rhs of {
+          (,) rhs' slots -> Just ((,) (append (reverse seen) ((:) (FrameLet n rhs') rest)) slots)
+        }
+        else replaceFrameLet target transform ((:) frame seen) rest;
+      _ -> replaceFrameLet target transform ((:) frame seen) rest
+    }
+  };
+  liftExportLeaves :: Int -> Bool -> XErased -> (,) XErased ([] ((,) Int XName));
+  liftExportLeaves logicalCount hasOuterFactory body =
+    if logicalCount <= 0 then (,) body [] else let {
+      startId = maxErasedNameId body + 1;
+      applyLogical expr = case liftLogicalProduct startId logicalCount expr of {
+        (,,,) _ liftedRev expr' slots ->
+          (,) (foldlStrict (\rest ((,) n rhs) -> XELet n rhs rest) expr' liftedRev) slots
+      }
+    } in if not hasOuterFactory then applyLogical body else case unwindSpine [] body of {
+      (,) outerFrames outerCore -> case outerCore of {
+        XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) inner -> case inner of {
+          XEVar factoryName -> case replaceFrameLet factoryName applyLogical [] outerFrames of {
+            Nothing -> (,) body [];
+            Just ((,) frames' slots) -> (,) (rewrapSpine frames' outerCore) slots
+          };
+          _ -> case liftLogicalProduct startId logicalCount inner of {
+            (,,,) _ liftedRev inner' slots -> let {
+              wrappedOuter = XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) inner';
+              withLifted = foldlStrict (\rest ((,) n rhs) -> XELet n rhs rest) wrappedOuter liftedRev
+            } in (,) (rewrapSpine outerFrames withLifted) slots
+          }
+        };
+        _ -> (,) body []
+      }
+    };
   -- The certificate keeps the checked body, its layout and its actual census together.
   emitClosedCrateLibrary :: ClosedCrate -> Either String ([] String);
   emitClosedCrateLibrary = emitClosedCrateLibraryWithImports 0;
   emitClosedCrateLibraryWithImports :: Int -> ClosedCrate -> Either String ([] String);
-  emitClosedCrateLibraryWithImports importCount (ClosedCrate layout checked names) = do {
+  emitClosedCrateLibraryWithImports importCount closed =
+    mapEither (\((,,) output _ _) -> output)
+      (emitClosedCrateLibraryWithDirect importCount 0 False IM.empty closed);
+  emitClosedCrateLibraryWithDirect :: Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
+    Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
+  emitClosedCrateLibraryWithDirect importCount logicalExportCount hasOuterFactory directByImport (ClosedCrate layout checked names) = do {
     case layout of {
       ExportLayout _ _ _ Nothing -> Right ();
       ExportLayout _ _ _ (Just known) -> ensure
@@ -339,18 +463,27 @@ module Bootstrap.LLVM.Library
             exportCount = length paths;
             optimized = Optimize.optimizeChecked (X.erase (Checked.term checked)) };
       unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
-      (,) importNames body <- stripOuterAbs importCount unwrapped;
-      let { effectivePaths = if importCount <= 0 then paths else [(,) 0 []];
+      (,) importNames rawBody <- stripOuterAbs importCount unwrapped;
+      let { lifted = liftExportLeaves logicalExportCount hasOuterFactory rawBody;
+            body = fst lifted;
+            exportSlots = snd lifted;
+            effectivePaths = if importCount <= 0 then paths else [(,) 0 []];
             live = if importCount <= 0 then S.empty else Optimize.free body;
             indexed = zip (range 0 (importCount - 1)) importNames;
             liveIndexed = filter (\((,) _ name) -> S.member Optimize.compareName name live) indexed;
             staticMap = IM.fromList (map (\((,) i name) ->
               (,) (Optimize.nameId name) (importSlotExpr prefix importCount exportCount i)) liveIndexed);
-            static = Build.staticBindingsFrom staticMap IM.empty;
+            directMap = IM.fromList (mapMaybe (\((,) i name) -> case IM.lookup i directByImport of {
+              Nothing -> Nothing;
+              Just dw -> Just ((,) (Optimize.nameId name) dw)
+            }) liveIndexed);
+            static = Build.staticBindingsWithDirect staticMap IM.empty directMap IM.empty;
             plans = crateFamilyPlans tags ds };
-      generated <- Codegen.generatePreparedProgramWithStatic static False S.empty tags plans body;
-      Right (chunks (concat [crateHeader, snd generated, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
-        libraryAdapter prefix importCount exportCount (map fst liveIndexed) (fst generated) effectivePaths]))
+      (,,,) entry llvm exportedDirect usedDirect <-
+        Codegen.generatePreparedProgramWithDirect static prefix exportSlots False S.empty tags plans body;
+      Right ((,,) (chunks (concat [crateHeader, llvm, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
+        libraryAdapter prefix importCount exportCount (map fst liveIndexed) entry effectivePaths]))
+        exportedDirect usedDirect)
     } }
   };
   crateParameters selected term ty = case selected of {
@@ -378,11 +511,18 @@ module Bootstrap.LLVM.Library
   emitCrateExecutable :: [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateExecutable = emitCrateRoot T.checkExecutableType;
   emitCrateExecutableWithFactories :: [] ((,,) ExportLayout String Int) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateExecutableWithFactories = emitCrateRootWithFactories T.checkExecutableType;
+  emitCrateExecutableWithFactories selected =
+    emitCrateExecutableWithDirectFallbacks selected [] M.empty;
+  emitCrateExecutableWithDirectFallbacks :: [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateExecutableWithDirectFallbacks = emitCrateRootWithDirectFallbacks T.checkExecutableType;
   emitCrateRoot :: (XType -> Either String ()) -> [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateRoot validate selected = emitCrateRootWithFactories validate (map (\((,) layout key) -> (,,) layout key 0) selected);
   emitCrateRootWithFactories :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRootWithFactories validate selected checked = do {
+  emitCrateRootWithFactories validate selected = emitCrateRootWithDirectFallbacks validate selected [] M.empty;
+  emitCrateRootWithDirectFallbacks :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateRootWithDirectFallbacks validate selected fallbackStubs factoryFallbacks checked = do {
     let { plain = map (\((,,) layout key _) -> (,) layout key) selected;
           arities = map (\((,,) _ _ arity) -> arity) selected;
           parts = checkedParts checked; ds = fst parts; body = snd parts;
@@ -403,7 +543,7 @@ module Bootstrap.LLVM.Library
     if all (\arity -> arity == 0) arities then do {
       generated <- Codegen.generatePreparedProgram False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,
-        rootAdapter (map crateSymbol (M.elems layouts)) [] (fst generated) imports (LLVM.ioType result)]))
+        rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)]))
     } else do {
       (,) binders stripped <- stripOuterAbs (length plain) optimized;
       let { rows = zip binders (zip imports arities);
@@ -415,11 +555,16 @@ module Bootstrap.LLVM.Library
             initSymbols = S.toList (S.fromList compareString (map (\((,) _ ((,) ((,) sym _) _)) -> sym) factoryRows));
             factoryMap = IM.fromList (map (\((,) binder ((,) ((,) sym _) arity)) ->
               (,) (Optimize.nameId binder) ((,) sym arity)) factoryRows);
+            fallbackMap = IM.fromList (mapMaybe (\((,) binder ((,) ((,) sym _) _)) ->
+              case M.lookup compareString sym factoryFallbacks of {
+                Nothing -> Nothing;
+                Just pairs -> if null pairs then Nothing else Just ((,) (Optimize.nameId binder) pairs)
+              }) factoryRows);
             finalTerm = foldr XEAbs stripped (map fst zeroRows);
-            static = Build.staticBindingsFrom IM.empty factoryMap };
+            static = Build.staticBindingsWithDirect IM.empty factoryMap IM.empty fallbackMap };
       generated <- Codegen.generatePreparedProgramWithStatic static False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,
-        rootAdapter getSymbols initSymbols (fst generated) zeroImports (LLVM.ioType result)]))
+        rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))
     }
   };
   libraryAdapter :: String -> Int -> Int -> [] Int -> String -> [] ((,) Int ([] Int)) -> [] String;
@@ -486,14 +631,55 @@ module Bootstrap.LLVM.Library
   } in append steps ["  " ++ local ++ "_slot = getelementptr inbounds " ++ gTy ++ ", ptr @" ++ prefix ++
       "_globals, i32 0, i32 2, i64 " ++ showInt slot,
       "  store ptr " ++ value ++ ", ptr " ++ local ++ "_slot, align 8"];
-  rootAdapter :: [] String -> [] String -> String -> [] ((,) String Int) -> Bool -> [] String;
-  rootAdapter getSymbols initSymbols entry imports executeIO =
-    concat [[LLVM.abiDeclaration],
+  fallbackStubCode :: Int -> (,) String Int -> [] String;
+  fallbackStubCode idx ((,) sym arity) = let {
+    paramRegs = map (\i -> "%p" ++ showInt i) (range 0 (arity - 1));
+    formals = intercalate ", " (map (\r -> "ptr " ++ r) paramRegs);
+    applyStep isFinal fn regIdx args = let {
+      prefix = if isFinal then "tail call ptr " else "call ptr "
+    } in case args of {
+      [] -> (,) fn [];
+      [a0] -> let { out = "%r" ++ showInt regIdx } in
+        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply1(ptr " ++ fn ++ ", ptr " ++ a0 ++ ")"];
+      [a0, a1] -> let { out = "%r" ++ showInt regIdx } in
+        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply2(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ")"];
+      [a0, a1, a2] -> let { out = "%r" ++ showInt regIdx } in
+        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply3(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ", ptr " ++ a2 ++ ")"];
+      [a0, a1, a2, a3] -> let { out = "%r" ++ showInt regIdx } in
+        (,) out ["  " ++ out ++ " = " ++ prefix ++ "@mlf_apply4(ptr " ++ fn ++ ", ptr " ++ a0 ++ ", ptr " ++ a1 ++ ", ptr " ++ a2 ++ ", ptr " ++ a3 ++ ")"];
+      _ -> let {
+        first = applyStep False fn regIdx (take 4 args);
+        rest = applyStep isFinal (fst first) (regIdx + 1) (drop 4 args)
+      } in (,) (fst rest) (append (snd first) (snd rest))
+    };
+    applied = applyStep True "%fn" 0 paramRegs
+  } in concat [
+    ["define ptr " ++ sym ++ "(" ++ formals ++ ") {",
+     "entry:",
+     "  %fb.slot = getelementptr ptr, ptr @mlf_direct_fallback, i64 " ++ showInt idx,
+     "  %fn = load ptr, ptr %fb.slot, align 8"],
+    snd applied,
+    ["  ret ptr " ++ fst applied, "}"]
+  ];
+  rootAdapter :: [] String -> [] String -> [] ((,) String Int) -> String -> [] ((,) String Int) -> Bool -> [] String;
+  rootAdapter getSymbols initSymbols fallbackStubs entry imports executeIO = let {
+    fbCount = length fallbackStubs;
+    fbGlobals = if fbCount == 0 then [] else
+      [LLVM.rootsDeclaration,
+       "@mlf_direct_fallback = private global [" ++ showInt fbCount ++ " x ptr] zeroinitializer, align 8"];
+    fbRegister = if fbCount == 0 then [] else
+      ["  %fb.end = getelementptr [" ++ showInt fbCount ++ " x ptr], ptr @mlf_direct_fallback, i64 1",
+       "  call void @mlf_register_roots(ptr @mlf_direct_fallback, ptr %fb.end)"];
+    fbDefs = concat (zipWith fallbackStubCode (range 0 (fbCount - 1)) fallbackStubs)
+  } in
+    concat [[LLVM.abiDeclaration], fbGlobals,
       map (\prefix -> "declare ptr @" ++ prefix ++ "_get(i64)") getSymbols,
       map (\prefix -> "declare ptr @" ++ prefix ++ "_init(ptr)") initSymbols,
+      fbDefs,
       ["define ptr @mlf_entry() {", "entry:",
-       LLVM.abiCall,
-       "  %wrapper = call ptr " ++ entry ++ "(ptr null, ptr null)"],
+       LLVM.abiCall],
+      fbRegister,
+      ["  %wrapper = call ptr " ++ entry ++ "(ptr null, ptr null)"],
       concat (zipWith (\index ((,) prefix slot) ->
         ["  %import" ++ showInt index ++ " = call ptr @" ++ prefix ++ "_get(i64 " ++ showInt slot ++ ")",
          "  %apply" ++ showInt index ++ " = call ptr @mlf_application(ptr " ++

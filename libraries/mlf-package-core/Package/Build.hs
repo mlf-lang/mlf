@@ -1800,7 +1800,8 @@ module Package.Build where {
                      Just slot -> do {
                        scratch <- lazyScratch b slot;
                        symbol <- nativeSymbol b identity;
-                       options <- libraryRequestOptions scratch symbol J.empty;
+                       providers <- directProvidersForMetadata b (S.map (\path -> path ++ "/unit.mlfci") dependencies);
+                       options <- libraryRequestOptions scratch symbol J.empty providers;
                        ignored <- capture b work (S.concat [
                          [compiler b, "build", "--emit", "library-llvm", work ++ "/crate.spec", "-o", work ++ "/unit"],
                          options, ["--closure-report", scratch ++ "/closure.json"]]) "" (scratch ++ "/library.ll");
@@ -2149,8 +2150,21 @@ module Package.Build where {
   };
   primeNativeLibrary b metadata = ensureNativeLibrary b metadata False;
   ensureNativeLibrary = ensureNativeLibraryUsing Nothing;
+  withDirectProvidersDigest :: J.Json -> J.Json -> J.Json;
+  withDirectProvidersDigest digest inputs = case digest of {
+    J.Null -> inputs;
+    _ -> J.set "direct_providers_sha256" digest inputs
+  };
   ensureNativeLibraryUsing retained b metadata cached = do {
-    inputs <- nativeLibraryInputs b metadata;
+    loadedIface <- cachedReadInterface b metadata;
+    let { depPaths = case loadedIface of {
+      Right iface -> S.map Artifact.dependencyPath (Artifact.crateDependencies iface);
+      Left _ -> []
+    } };
+    providers <- directProvidersForMetadata b depPaths;
+    providersDigest <- directProvidersDigest providers;
+    baseInputs <- nativeLibraryInputs b metadata;
+    let { inputs = withDirectProvidersDigest providersDigest baseInputs };
     -- An IR-only build can already have published the checked crate. Build a
     -- missing native provider on demand; an existing damaged provider still
     -- goes through ordinary checked-IR fallback during artifact admission.
@@ -2158,14 +2172,60 @@ module Package.Build where {
       key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs);
       directoryExists (cacheDirectory b ++ "/" ++ key)
     } else ioReturn False;
-    if existing then ioReturn () else buildNativeLibraryUsing retained b metadata inputs
+    if existing then ioReturn () else buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest
   };
-  libraryRequestOptions work identity closure = nativeRequest work (J.object
-    [(,) "kind" (J.str "library"), (,) "identity" (J.str identity),
-     (,) "contract" (J.str (work ++ "/contract.json")), (,) "checked_closure" closure]);
+  directProvidersFromChoices :: [] J.Json -> J.Json;
+  directProvidersFromChoices rows = let {
+    slotNum value = case value of { J.Number text -> readInt text; _ -> 0 - 1 };
+    mergeWorkers exports directRows = case directRows of {
+      [] -> [];
+      (:) dw restDw -> let { target = slotNum (J.get "slot" dw) } in case exports of {
+        [] -> [];
+        (:) expRow restExp -> let { expSlot = slotNum (J.get "slot" expRow) } in
+          if expSlot < target then mergeWorkers restExp directRows
+          else if expSlot == target then (:) (J.object [
+            (,) "key" (J.get "key" expRow),
+            (,) "slot" (J.get "slot" dw),
+            (,) "arity" (J.get "arity" dw),
+            (,) "strict_order" (J.get "strict_order" dw)]) (mergeWorkers restExp restDw)
+          else mergeWorkers exports restDw
+      }
+    };
+    provider row = if S.not (eligibleNative row) then Nothing else let {
+      contract = J.get "contract" row;
+      directRows = case J.get "direct_workers" contract of { J.Array items -> items; _ -> [] };
+      workers = if S.null directRows then []
+        else mergeWorkers (J.values (J.get "exports" contract)) directRows
+    } in if S.null workers then Nothing else Just (J.object [
+      (,) "crate_id" (J.get "crate_id" row),
+      (,) "identity" (J.get "identity" row),
+      (,) "workers" (J.array workers)]);
+    providers = S.mapMaybe provider rows
+  } in if S.null providers then J.Null else J.array providers;
+  directProvidersForMetadata :: Builder -> [] String -> IO J.Json;
+  directProvidersForMetadata b paths =
+    if S.null paths || S.not (supportsNativeCrates b) then ioReturn J.Null
+    else do {
+      rows <- nativeChoices b J.empty paths;
+      ioReturn (directProvidersFromChoices rows)
+    };
+  directProvidersDigest :: J.Json -> IO J.Json;
+  directProvidersDigest providers = case providers of {
+    J.Null -> ioReturn J.Null;
+    _ -> do {
+      digest <- ioBind (byteArrayFromString (J.render providers)) byteArrayDigest;
+      ioReturn (J.str digest)
+    }
+  };
+  libraryRequestOptions work identity closure providers = let {
+    base = J.object
+      [(,) "kind" (J.str "library"), (,) "identity" (J.str identity),
+       (,) "contract" (J.str (work ++ "/contract.json")), (,) "checked_closure" closure];
+    full = case providers of { J.Null -> base; _ -> J.set "direct_providers" providers base }
+  } in nativeRequest work full;
   -- This proof lives in a fresh worker-private directory. Rebind only the
   -- root's two staging paths; every dependency path and digest stays exact.
-  retainedLibraryMatches scratch metadata inputs = do {
+  retainedLibraryMatches scratch metadata inputs providersDigest = do {
     report <- readProofJson (scratch ++ "/closure.json");
     ir <- fileExists (scratch ++ "/library.ll");
     contract <- fileExists (scratch ++ "/contract.json");
@@ -2176,12 +2236,25 @@ module Package.Build where {
           else if eqString path (Artifact.objectPath metadata) then Artifact.objectPath root else path;
         expected = J.Object (S.map (\((,) path digest) -> (,) (relocate path) digest)
           (J.items (J.get "checked_closure" inputs)))
-      } in ioReturn (ir && contract && Host.absolutePath root && J.equal expected (J.get "checked_closure" saved));
+      } in ioReturn (ir && contract && Host.absolutePath root &&
+        J.equal expected (J.get "checked_closure" saved) &&
+        J.equal providersDigest (J.get "direct_providers_sha256" saved));
       _ -> ioReturn False
     }
   };
   buildNativeLibrary = buildNativeLibraryUsing Nothing;
   buildNativeLibraryUsing retained b metadata inputs = do {
+    loadedIface <- cachedReadInterface b metadata;
+    let { depPaths = case loadedIface of {
+      Right iface -> S.map Artifact.dependencyPath (Artifact.crateDependencies iface);
+      Left _ -> []
+    } };
+    providers <- directProvidersForMetadata b depPaths;
+    providersDigest <- directProvidersDigest providers;
+    buildNativeLibraryWithProviders retained b metadata (withDirectProvidersDigest providersDigest inputs)
+      providers providersDigest
+  };
+  buildNativeLibraryWithProviders retained b metadata inputs providers providersDigest = do {
     identity <- nativeSymbol b (J.getText "crate_id" "" inputs);
     let { validate path = do {
       checked <- Native.admitWith (cachedDigestFile b) (cachedReadJsonEither b) path inputs identity;
@@ -2189,15 +2262,15 @@ module Package.Build where {
     } };
     ignored <- cachedCheckedResult b nativeLibraryKind inputs validate (\work -> do {
       let { ir = work ++ "/library.ll"; contract = work ++ "/contract.json" };
-      options <- libraryRequestOptions work identity (J.get "checked_closure" inputs);
       let { fromFile = do {
+        options <- libraryRequestOptions work identity (J.get "checked_closure" inputs) providers;
         emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
         ioReturn ()
       } };
       case retained of {
         Nothing -> fromFile;
         Just scratch -> do {
-          same <- retainedLibraryMatches scratch metadata inputs;
+          same <- retainedLibraryMatches scratch metadata inputs providersDigest;
           if same then do { O.move (scratch ++ "/library.ll") ir; O.move (scratch ++ "/contract.json") contract }
           else fromFile
         }
@@ -2322,7 +2395,7 @@ module Package.Build where {
     };
   cachedNativeObject :: String -> String -> J.Json -> String -> IO (Either String J.Json);
   cachedNativeObject = cachedNativeObjectUsing Native.readJson Native.digestFile fileDigest;
-  nativeChoice b profile graphRows prepared ((,) metadata iface) = let {
+  nativeChoiceWithInputs b profile graphRows inputs ((,) metadata iface) = let {
     id = Artifact.crateId iface;
     missing reason = ioReturn (missingNative id reason)
   } in if S.not (supportsNativeCrates b) then missing
@@ -2331,7 +2404,6 @@ module Package.Build where {
     else if S.not (S.null (J.items profile)) then missing "target uses whole-program native PGO"
     else if O.starts (cacheDirectory b ++ "/.releases/") metadata then missing "pinned checked release"
     else do {
-      let { inputs = S.fromMaybe (panic "missing native producer inputs") (S.lookup eqString metadata prepared) };
       identity <- nativeSymbol b id;
       key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs);
       checked <- cachedNativeObjectWith b (cacheDirectory b ++ "/" ++ key) key inputs identity;
@@ -2346,13 +2418,46 @@ module Package.Build where {
     case loaded of {
       Left message -> O.fatal message;
       Right rows -> do {
-        prepared <- if supportsNativeCrates b && S.null (J.items profile)
+        let { canNative = supportsNativeCrates b && S.null (J.items profile) };
+        prepared <- if canNative
           then Native.producerInputsForWith (cachedDigestFile b) (J.get "native-crate-target" (tools b)) rows
           else ioReturn (Right []);
         case prepared of {
           Left message -> O.fatal message;
-          Right inputs -> S.mapM (nativeChoice b profile rows inputs)
-            (S.sortBy (\a c -> compareString (Artifact.crateId (S.snd a)) (Artifact.crateId (S.snd c))) rows)
+          Right baseInputsList -> let {
+            baseInputsMap = Map.fromList compareString baseInputsList;
+            depMaps = S.foldlStrict (\acc ((,) _ iface) -> let {
+              cid = Artifact.crateId iface;
+              direct = S.map Artifact.dependencyId (Artifact.crateDependencies iface);
+              trans = S.foldlStrict (\m d -> Map.union compareString m
+                (Map.insert compareString d () (Map.findWithDefault compareString Map.empty d acc)))
+                Map.empty direct
+            } in seq trans (Map.insert compareString cid trans acc)) Map.empty rows;
+            step ((,) chosenById chosenRev) row@((,) metadata iface) = let {
+              cid = Artifact.crateId iface
+            } in do {
+              inputs <- if S.not canNative || eqString cid Artifact.builtinCrateIdentity ||
+                  O.starts (cacheDirectory b ++ "/.releases/") metadata
+                then ioReturn J.Null
+                else let {
+                  baseInputs = S.fromMaybe (panic "missing native producer inputs")
+                    (Map.lookup compareString metadata baseInputsMap);
+                  trans = Map.findWithDefault compareString Map.empty cid depMaps;
+                  depChoices = S.mapMaybe (\((,) d _) -> Map.lookup compareString d chosenById) (Map.toList trans);
+                  providers = directProvidersFromChoices depChoices
+                } in do {
+                  digest <- directProvidersDigest providers;
+                  ioReturn (withDirectProvidersDigest digest baseInputs)
+                };
+              choice <- nativeChoiceWithInputs b profile rows inputs row;
+              let { nextMap = Map.insert compareString cid choice chosenById;
+                    nextRev = (:) ((,) cid choice) chosenRev };
+              seq nextMap (seq nextRev (ioReturn ((,) nextMap nextRev)))
+            }
+          } in do {
+            (,) _ chosenRev <- S.foldM step ((,) Map.empty []) rows;
+            ioReturn (S.map S.snd (S.sortBy (\a c -> compareString (S.fst a) (S.fst c)) chosenRev))
+          }
         }
       }
     }

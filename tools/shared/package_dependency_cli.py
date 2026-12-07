@@ -361,6 +361,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
     check_alpha_wrapper_artifacts(runner, compiler)
     check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path)
     check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path)
+    check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path)
 
 
 def check_pinned_link(runner, compiler, dep, package, linked, expected):
@@ -1322,6 +1323,455 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
         p_mlfco.write_bytes(p_orig)
 
 
+def check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path):
+    """Exercise cross-crate direct multi-arg workers, Mode 1B strictOrder,
+    anonymous XEAbs export lifting, saturated lazy thunks, oversaturated/HO
+    fallback, on-demand declare, special-convention wrapper forwarding, and
+    mixed IR-fallback stub bridging without recompiling consumers."""
+    work = runner.root / 'direct-workers'
+    work.mkdir()
+    shared_hdr = ('-- mlf:syntax shared-haskell-v1\n'
+                  '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n'
+                  '             KindSignatures, FlexibleContexts, FlexibleInstances,\n'
+                  '             MultiParamTypeClasses, OverloadedStrings #-}\n')
+
+    def write_pkg(name, body_files, deps=None, exe=None):
+        pdir = work / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        meta = dict(format=1, name=name, version='0.1.0')
+        if exe:
+            meta['executables'] = {exe: {'main': list(body_files.keys())[0]}}
+        else:
+            meta['library'] = {'modules': {k.rsplit('.', 1)[0]: k for k in body_files}}
+        if deps:
+            meta['dependencies'] = deps
+        mpath = pdir / 'mlf-package.json'
+        mpath.write_text(json.dumps(meta, indent=2) + '\n')
+        for fname, src in body_files.items():
+            (pdir / fname).write_text(src)
+        return mpath
+
+    write_pkg('dw-lib', {
+        'DwLib.hs': shared_hdr + (
+            'module DwLib (Opt(..), strictSecond, strictOrderRev, sumDown, makeAdder,\n'
+            '              specialOpt, unusedWorker) where {\n'
+            '  import MLF.Primitive;\n'
+            '  data Opt a = NoneOpt | SomeOpt a;\n'
+            '  -- Forces arg 1 first; arg 0 stays lazy when arg 1 <= 0.\n'
+            '  strictSecond :: Int -> Int -> Int;\n'
+            '  strictSecond x n = let {\n'
+            '    go k acc = if k <= 0 then acc else go (k - 1) (acc + 1)\n'
+            '  } in if n <= 0 then 42 else go n x;\n'
+            '  -- Forces arg 1 strictly BEFORE arg 0.\n'
+            '  strictOrderRev :: Int -> Int -> Int;\n'
+            '  strictOrderRev a b = let {\n'
+            '    step k s = if k <= 0 then s else step (k - 1) (s + 2);\n'
+            '    total = b + a\n'
+            '  } in if total == (0 - 999999) then 0 else step 6 (total + b);\n'
+            '  -- Recursive 2-arg export exercising leaf lifting & lazy saturated thunk.\n'
+            '  sumDown :: Int -> Int -> Int;\n'
+            '  sumDown acc n = if n <= 0 then acc else sumDown (acc + n) (n - 1);\n'
+            '  -- Arity-2 returning a closure for oversaturated + HO tests.\n'
+            '  makeAdder :: Int -> Int -> Int -> Int;\n'
+            '  makeAdder a b = let {\n'
+            '    base = let { loop k s = if k <= 0 then s else loop (k - 1) (s + 1) } in loop a b\n'
+            '  } in \\c -> base + c;\n'
+            '  -- Result-plan candidate returning algebraic constructor.\n'
+            '  specialOpt :: Int -> Int -> Opt Int;\n'
+            '  specialOpt a b = let {\n'
+            '    go k s = if k <= 0 then if s == 0 then NoneOpt else SomeOpt s else go (k - 1) (s + 1)\n'
+            '  } in go a b;\n'
+            '  unusedWorker :: Int -> Int -> Int;\n'
+            '  unusedWorker x y = let {\n'
+            '    go k s = if k <= 0 then s else go (k - 1) (s + 3)\n'
+            '  } in go x y\n'
+            '}\n'
+        )
+    })
+
+    write_pkg('dw-mid', {
+        'DwMid.hs': shared_hdr + (
+            'module DwMid (runAll, runOrderPanic, runLazyArg0) where {\n'
+            '  import MLF.Primitive;\n'
+            '  import qualified DwLib as L;\n'
+            '  apply2 :: (Int -> Int -> Int) -> Int -> Int -> Int;\n'
+            '  apply2 f x y = f x y;\n'
+            '  apply1 :: (Int -> Int) -> Int -> Int;\n'
+            '  apply1 f x = f x;\n'
+            '  unwrapOpt :: L.Opt Int -> Int;\n'
+            '  unwrapOpt o = case o of { L.NoneOpt -> 0; L.SomeOpt v -> v };\n'
+            '  runLazyArg0 :: Int;\n'
+            '  runLazyArg0 = L.strictSecond (panic "arg0-should-stay-lazy") 0;\n'
+            '  runOrderPanic :: Int;\n'
+            '  runOrderPanic = L.strictOrderRev (panic "first-arg-boom") (panic "second-arg-boom");\n'
+            '  runAll :: Int -> Int;\n'
+            '  runAll k = let {\n'
+            '    -- Saturated lazy thunk (cellOperands)\n'
+            '    lazyPair = (,) (L.sumDown 0 k) (L.strictSecond (panic "unused-lazy") 0);\n'
+            '    s1 = case lazyPair of { (,) a b -> a + b };\n'
+            '    -- Oversaturated call (multiGenericApplication splitArity)\n'
+            '    s2 = L.makeAdder 10 20 12;\n'
+            '    -- Undersaturated partial + higher-order escape\n'
+            '    partial = L.strictSecond 5;\n'
+            '    s3 = apply1 partial 3 + apply2 L.sumDown 1 4;\n'
+            '    -- Special-convention constructor-returning worker\n'
+            '    s4 = unwrapOpt (L.specialOpt 3 4) + unwrapOpt (L.specialOpt 0 0);\n'
+            '    -- Reverse strictOrder normal value\n'
+            '    s5 = L.strictOrderRev 1 3\n'
+            '  } in s1 + s2 + s3 + s4 + s5\n'
+            '}\n'
+        )
+    }, deps={'dw-lib': {'path': '../dw-lib'}})
+
+    app_m = write_pkg('dw-app', {
+        'Main.hs': shared_hdr + (
+            'module Main where {\n'
+            '  import MLF.Primitive;\n'
+            '  import qualified DwMid as M;\n'
+            '  main :: IO ();\n'
+            '  main = do {\n'
+            '    n <- getArgCount;\n'
+            '    if n == 0 then printInt (M.runAll 10)\n'
+            '    else do {\n'
+            '      mode <- getArg 0;\n'
+            '      if eqString mode "lazy0" then printInt M.runLazyArg0\n'
+            '      else printInt M.runOrderPanic\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+        )
+    }, deps={'dw-mid': {'path': '../dw-mid'}, 'dw-lib': {'path': '../dw-lib'}}, exe='dw-app')
+
+    cdir = work / 'cache'
+    bdir = work / 'build'
+
+    def run_build(label):
+        runner.run(label, [
+            manager, '--manifest', app_m, '--compiler', compiler, '--clang', clang,
+            '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+            '--build-dir', bdir, '--cache-dir', cdir, '--jobs', '1', 'build',
+        ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=240)
+        return json.loads((bdir / 'build-report.json').read_text())
+
+    def check_exe(label):
+        exe = bdir / 'bin/dw-app'
+        # s1 = (55 + 42) = 97; s2 = 42; s3 = 8 + 11 = 19; s4 = 7 + 0 = 7; s5 = 19 => 184
+        runner.run(f'{label}-all', [exe], expected=b'184\n')
+        runner.run(f'{label}-lazy0', [exe, 'lazy0'], expected=b'42\n')
+        op = runner.run(f'{label}-order', [exe, 'order'], status=1, expected=b'')
+        if b'second-arg-boom' not in op.stderr or b'first-arg-boom' in op.stderr:
+            raise ValueError(f'{label}: strictOrder evaluation violated: {op.stderr!r}')
+
+    rep = run_build('dw-all-native')
+    folder = Path(rep['codegen'][0]['query_report']).parent
+    inv = json.loads((folder / 'native-dependencies.json').read_text())
+    objs = verify_native_link_inventory('dw-all-native', rep, inv, ('dw-lib/0.1.0/library', 'dw-mid/0.1.0/library'))
+
+    lib_contract = json.loads(Path(objs['dw-lib/0.1.0/library']['path']).with_name('contract.json').read_text())
+    mid_contract = json.loads(Path(objs['dw-mid/0.1.0/library']['path']).with_name('contract.json').read_text())
+    mid_ll = Path(objs['dw-mid/0.1.0/library']['path']).with_name('library.ll').read_text()
+
+    if lib_contract.get('export_abi') != 'mlf-crate-boxed/2':
+        raise ValueError(f'direct workers changed export_abi: {lib_contract.get("export_abi")}')
+    lib_slots = {e['slot']: e['key'] for e in lib_contract['exports']}
+    lib_dw = {lib_slots[d['slot']]: d for d in lib_contract.get('direct_workers', [])}
+
+    def find_dw(suffix):
+        matches = [(k, v) for k, v in lib_dw.items() if suffix in k]
+        if len(matches) != 1:
+            raise ValueError(f'expected unique direct_worker matching {suffix}, got {matches}')
+        return matches[0][1]
+
+    ss = find_dw('strictSecond')
+    sr = find_dw('strictOrderRev')
+    sd = find_dw('sumDown')
+    uw = find_dw('unusedWorker')
+    if ss['arity'] != 2 or ss['strict_order'] != [1]:
+        raise ValueError(f'unexpected strictSecond direct_worker metadata: {ss}')
+    if sr['arity'] != 2 or sr['strict_order'] != [1, 0]:
+        raise ValueError(f'unexpected strictOrderRev direct_worker metadata: {sr}')
+    if sd['arity'] != 2 or sd['strict_order'] != [1]:
+        raise ValueError(f'unexpected sumDown direct_worker metadata: {sd}')
+
+    lib_prefix = 'mlf_crate_' + lib_contract['identity']
+    mid_direct_imports = mid_contract.get('direct_imports', [])
+    if not mid_direct_imports:
+        raise ValueError('dw-mid recorded no direct_imports')
+    di_by_slot = {d['slot']: d for d in mid_direct_imports if d['crate'] == 'dw-lib/0.1.0/library'}
+    if di_by_slot.get(ss['slot'], {}).get('strict_order') != [1]:
+        raise ValueError(f'dw-mid direct_imports missing strict_order [1] for strictSecond: {di_by_slot}')
+    if di_by_slot.get(sr['slot'], {}).get('strict_order') != [1, 0]:
+        raise ValueError(f'dw-mid direct_imports missing strict_order [1, 0] for strictOrderRev: {di_by_slot}')
+    if f'declare ptr @{lib_prefix}_w_{ss["slot"]}(ptr, ptr)' not in mid_ll:
+        raise ValueError('dw-mid did not declare called direct worker strictSecond')
+    if f'call ptr @{lib_prefix}_w_{ss["slot"]}(' not in mid_ll:
+        raise ValueError('dw-mid did not directly call strictSecond')
+    if f'@{lib_prefix}_w_{uw["slot"]}(' in mid_ll:
+        raise ValueError('dw-mid declared unused direct worker (violates on-demand declare)')
+
+    check_exe('dw-all-native')
+
+    # Explicit @mlf_direct_fallback bridge test: reuse dw-mid's cached native unit.o
+    # (which directly calls dw-lib's workers) while dropping dw-lib from native-plan.json!
+    import hashlib
+
+    def file_sha256(p):
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+    orig_plan_path = folder / 'native-plan.json'
+    orig_target_path = folder / 'native-target.json'
+    orig_plan = json.loads(orig_plan_path.read_text())
+    stub_dir = work / 'stub-bridge'
+    stub_dir.mkdir()
+    no_lib_plan = dict(orig_plan)
+    no_lib_plan['dependencies'] = [d for d in orig_plan['dependencies'] if d['crate_id'] != 'dw-lib/0.1.0/library']
+    no_lib_plan_path = stub_dir / 'native-plan.json'
+    no_lib_plan_path.write_text(json.dumps(no_lib_plan) + '\n')
+    no_lib_req_path = stub_dir / 'native-request.json'
+    no_lib_req_path.write_text(json.dumps({
+        'format': 'mlf-native-request-v1',
+        'kind': 'program',
+        'dependencies': str(no_lib_plan_path),
+        'sha256': file_sha256(no_lib_plan_path),
+        'target': str(orig_target_path),
+        'report': str(stub_dir / 'native-dependencies.json'),
+    }) + '\n')
+    stub_ll = stub_dir / 'program.ll'
+    emitted_stub = runner.run('dw-stub-emit', [
+        compiler, 'build', '--emit', 'llvm', '--interface', rep['codegen'][0]['metadata'],
+        '--native-request', no_lib_req_path,
+    ], timeout=120)
+    stub_ll.write_bytes(emitted_stub.stdout)
+    stub_ll_text = stub_ll.read_text()
+    if '@mlf_direct_fallback' not in stub_ll_text:
+        raise ValueError('expected @mlf_direct_fallback bridge stubs when dw-lib falls back to IR')
+    stub_obj = stub_dir / 'program.o'
+    stub_exe = stub_dir / 'dw-app-stub'
+    runner.run('dw-stub-compile', [clang, '-O2', '-Wno-override-module', '-c', stub_ll, '-o', stub_obj])
+    link_cmd = next(c for c in rep['commands'] if c.get('job_id') == 'link-e-dw-app')
+    lib_obj_resolved = str(Path(objs['dw-lib/0.1.0/library']['path']).resolve())
+    stub_link_argv = []
+    skip_next = False
+    for tok in link_cmd['argv']:
+        if skip_next:
+            stub_link_argv.append(str(stub_exe))
+            skip_next = False
+        elif tok == '-o':
+            stub_link_argv.append(tok)
+            skip_next = True
+        elif tok.endswith('/program.o'):
+            stub_link_argv.append(str(stub_obj))
+        elif Path(tok).exists() and str(Path(tok).resolve()) == lib_obj_resolved:
+            continue
+        else:
+            stub_link_argv.append(tok)
+    runner.run('dw-stub-link', stub_link_argv)
+    runner.run('dw-stub-all', [stub_exe], expected=b'184\n')
+    runner.run('dw-stub-lazy0', [stub_exe, 'lazy0'], expected=b'42\n')
+    op_stub = runner.run('dw-stub-order', [stub_exe, 'order'], status=1, expected=b'')
+    if b'second-arg-boom' not in op_stub.stderr or b'first-arg-boom' in op_stub.stderr:
+        raise ValueError(f'dw-stub: strictOrder evaluation violated: {op_stub.stderr!r}')
+
+    # Mixed IR fallback via mlfpkg: corrupt dw-lib unit.o -> dw-lib falls back to IR, dw-mid stays native.
+    lib_obj = Path(objs['dw-lib/0.1.0/library']['path'])
+    saved_obj = lib_obj.read_bytes()
+    try:
+        lib_obj.write_bytes(b'corrupted-dw-lib-for-direct-fallback-test\n')
+        fb_rep = run_build('dw-ir-fallback')
+        fb_modes = {r['dependency']: r['mode'] for r in fb_rep['dependency_modes'] if r['stage'] == 'link'}
+        if fb_modes.get('dw-lib/0.1.0/library') != 'ir' or fb_modes.get('dw-mid/0.1.0/library') != 'native':
+            raise ValueError(f'dw-ir-fallback unexpected modes: {fb_modes}')
+        check_exe('dw-ir-fallback')
+    finally:
+        lib_obj.write_bytes(saved_obj)
+
+    # 3-crate A -> B -> C cache-key invalidation + link-time ABI mismatch rejection test:
+    # Build 1 (A=IR): B.callA derives strict_order=[], C caches against B_1.
+    # Build 2 (A=native): B.callA derives strict_order=[1]; C must NOT hit stale B_1 cache.
+    # Link rejection: hand-assembled plan pairing B_2 (strict_order=[1]) + stale C_1 ([]) must reject C_1 to IR.
+    up_work = work / 'upgrade-abc'
+    up_work.mkdir()
+
+    def write_up(name, body_files, deps=None, exe=None):
+        pdir = up_work / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        meta = dict(format=1, name=name, version='0.1.0')
+        if exe:
+            meta['executables'] = {exe: {'main': list(body_files.keys())[0]}}
+        else:
+            meta['library'] = {'modules': {k.rsplit('.', 1)[0]: k for k in body_files}}
+        if deps:
+            meta['dependencies'] = deps
+        mpath = pdir / 'mlf-package.json'
+        mpath.write_text(json.dumps(meta, indent=2) + '\n')
+        for fname, src in body_files.items():
+            (pdir / fname).write_text(src)
+        return mpath
+
+    write_up('up-a', {
+        'UpA.hs': shared_hdr + (
+            'module UpA (strictA) where {\n'
+            '  import MLF.Primitive;\n'
+            '  strictA :: Int -> Int -> Int;\n'
+            '  strictA x y = let {\n'
+            '    go k s = if k <= 0 then s else go (k - 1) (s + 1)\n'
+            '  } in if y <= 0 then 42 else go y x\n'
+            '}\n'
+        )
+    })
+    write_up('up-b', {
+        'UpB.hs': shared_hdr + (
+            'module UpB (callA) where {\n'
+            '  import MLF.Primitive;\n'
+            '  import qualified UpA as A;\n'
+            '  callA :: Int -> Int -> Int;\n'
+            '  callA a b = let {\n'
+            '    r = A.strictA a b;\n'
+            '    go k s = if k <= 0 then s else go (k - 1) (s + 1)\n'
+            '  } in if r == (0 - 99999) then 0 else go 3 r\n'
+            '}\n'
+        )
+    }, deps={'up-a': {'path': '../up-a'}})
+    write_up('up-c', {
+        'UpC.hs': shared_hdr + (
+            'module UpC (runVal, runLazy, runOrder) where {\n'
+            '  import MLF.Primitive;\n'
+            '  import qualified UpB as B;\n'
+            '  runVal :: Int -> Int -> Int;\n'
+            '  runVal x y = let {\n'
+            '    go k s = if k <= 0 then s else go (k - 1) (s + 1)\n'
+            '  } in go 1 (B.callA x y);\n'
+            '  runLazy :: Int;\n'
+            '  runLazy = B.callA (panic "up-c-lazy0") 0;\n'
+            '  runOrder :: Int;\n'
+            '  runOrder = B.callA (panic "up-c-arg0") (panic "up-c-arg1")\n'
+            '}\n'
+        )
+    }, deps={'up-b': {'path': '../up-b'}})
+    up_app = write_up('up-app', {
+        'Main.hs': shared_hdr + (
+            'module Main where {\n'
+            '  import MLF.Primitive;\n'
+            '  import qualified UpC as C;\n'
+            '  main :: IO ();\n'
+            '  main = do {\n'
+            '    n <- getArgCount;\n'
+            '    if n == 0 then printInt (C.runVal 10 3)\n'
+            '    else do {\n'
+            '      mode <- getArg 0;\n'
+            '      if eqString mode "lazy" then printInt C.runLazy\n'
+            '      else printInt C.runOrder\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+        )
+    }, deps={'up-a': {'path': '../up-a'}, 'up-b': {'path': '../up-b'}, 'up-c': {'path': '../up-c'}}, exe='up-app')
+
+    up_cache = up_work / 'cache'
+    up_build = up_work / 'build'
+
+    def run_up(label):
+        runner.run(label, [
+            manager, '--manifest', up_app, '--compiler', compiler, '--clang', clang,
+            '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+            '--build-dir', up_build, '--cache-dir', up_cache, '--jobs', '1', 'build',
+        ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=240)
+        return json.loads((up_build / 'build-report.json').read_text())
+
+    def check_up_exe(label):
+        exe = up_build / 'bin/up-app'
+        # strictA 10 3 = 13 -> callA = 16 -> runVal = 17; runLazy = 42 + 3 = 45
+        runner.run(f'{label}-val', [exe], expected=b'17\n')
+        runner.run(f'{label}-lazy', [exe, 'lazy'], expected=b'45\n')
+        op_u = runner.run(f'{label}-order', [exe, 'order'], status=1, expected=b'')
+        if b'up-c-arg1' not in op_u.stderr or b'up-c-arg0' in op_u.stderr:
+            raise ValueError(f'{label}: up-c strictOrder violated: {op_u.stderr!r}')
+
+    # Seed up-a native cache, then corrupt up-a and clear up-b/up-c caches for Build 1 (A=IR).
+    seed_rep = run_up('up-seed')
+    seed_folder = Path(seed_rep['codegen'][0]['query_report']).parent
+    seed_inv = json.loads((seed_folder / 'native-dependencies.json').read_text())
+    seed_objs = verify_native_link_inventory('up-seed', seed_rep, seed_inv,
+                                             ('up-a/0.1.0/library', 'up-b/0.1.0/library', 'up-c/0.1.0/library'))
+    a_obj = Path(seed_objs['up-a/0.1.0/library']['path'])
+    saved_a = a_obj.read_bytes()
+    shutil.rmtree(Path(seed_objs['up-b/0.1.0/library']['path']).parent)
+    shutil.rmtree(Path(seed_objs['up-c/0.1.0/library']['path']).parent)
+    a_obj.write_bytes(b'corrupted-up-a-build1\n')
+
+    # Build 1: A=IR -> B builds with callA strict_order=[], C caches against B_1.
+    b1_rep = run_up('up-build1-a-ir')
+    b1_modes = {r['dependency']: r['mode'] for r in b1_rep['dependency_modes'] if r['stage'] == 'link'}
+    if b1_modes.get('up-a/0.1.0/library') != 'ir' or b1_modes.get('up-b/0.1.0/library') != 'native' or b1_modes.get('up-c/0.1.0/library') != 'native':
+        raise ValueError(f'up-build1 unexpected modes: {b1_modes}')
+    b1_folder = Path(b1_rep['codegen'][0]['query_report']).parent
+    b1_plan = json.loads((b1_folder / 'native-plan.json').read_text())
+    b1_inv = json.loads((b1_folder / 'native-dependencies.json').read_text())
+    b1_objs = {r['dependency']: Path(r['path']) for r in b1_inv['objects']}
+    b1_b_contract = json.loads(b1_objs['up-b/0.1.0/library'].with_name('contract.json').read_text())
+    b1_c_contract = json.loads(b1_objs['up-c/0.1.0/library'].with_name('contract.json').read_text())
+    b1_calla = b1_b_contract['direct_workers'][0]
+    if b1_calla['strict_order'] != []:
+        raise ValueError(f'up-build1 expected B.callA strict_order=[], got {b1_calla}')
+    if b1_c_contract['direct_imports'][0]['strict_order'] != []:
+        raise ValueError(f'up-build1 expected C direct_imports strict_order=[], got {b1_c_contract["direct_imports"]}')
+    c1_pinned = next(d for d in b1_plan['dependencies'] if d['crate_id'] == 'up-c/0.1.0/library')
+    check_up_exe('up-build1')
+
+    # Build 2: restore A=native -> B rebuilds with strict_order=[1] and C MUST miss stale B_1 cache!
+    a_obj.write_bytes(saved_a)
+    b2_rep = run_up('up-build2-a-native')
+    b2_modes = {r['dependency']: r['mode'] for r in b2_rep['dependency_modes'] if r['stage'] == 'link'}
+    if any(b2_modes.get(k) != 'native' for k in ('up-a/0.1.0/library', 'up-b/0.1.0/library', 'up-c/0.1.0/library')):
+        raise ValueError(f'up-build2 unexpected modes: {b2_modes}')
+    b2_folder = Path(b2_rep['codegen'][0]['query_report']).parent
+    b2_plan = json.loads((b2_folder / 'native-plan.json').read_text())
+    b2_inv = json.loads((b2_folder / 'native-dependencies.json').read_text())
+    b2_objs = {r['dependency']: Path(r['path']) for r in b2_inv['objects']}
+    if b2_objs['up-c/0.1.0/library'] == b1_objs['up-c/0.1.0/library']:
+        raise ValueError('up-build2 stale cache hit: C reused B_1 unit.o after B strict_order changed!')
+    b2_b_contract = json.loads(b2_objs['up-b/0.1.0/library'].with_name('contract.json').read_text())
+    b2_c_contract = json.loads(b2_objs['up-c/0.1.0/library'].with_name('contract.json').read_text())
+    if b2_b_contract['direct_workers'][0]['strict_order'] != [1]:
+        raise ValueError(f'up-build2 expected B.callA strict_order=[1], got {b2_b_contract["direct_workers"]}')
+    if b2_c_contract['direct_imports'][0]['strict_order'] != [1]:
+        raise ValueError(f'up-build2 expected C direct_imports strict_order=[1], got {b2_c_contract["direct_imports"]}')
+    check_up_exe('up-build2')
+
+    # Link-time ABI verification test: hand-assemble plan pairing B_2 (strict_order=[1]) + stale C_1 ([]).
+    # NativeCrate must reject stale C_1 to Checked-IR while keeping A and B_2 native!
+    mis_dir = up_work / 'mismatch-link'
+    mis_dir.mkdir()
+    mis_plan = dict(b2_plan)
+    mis_plan['dependencies'] = [
+        c1_pinned if d['crate_id'] == 'up-c/0.1.0/library' else d
+        for d in b2_plan['dependencies']
+    ]
+    mis_plan_path = mis_dir / 'native-plan.json'
+    mis_plan_path.write_text(json.dumps(mis_plan) + '\n')
+    mis_report = mis_dir / 'native-dependencies.json'
+    mis_req_path = mis_dir / 'native-request.json'
+    mis_req_path.write_text(json.dumps({
+        'format': 'mlf-native-request-v1',
+        'kind': 'program',
+        'dependencies': str(mis_plan_path),
+        'sha256': file_sha256(mis_plan_path),
+        'target': str(b2_folder / 'native-target.json'),
+        'report': str(mis_report),
+    }) + '\n')
+    runner.run('up-mismatch-reject', [
+        compiler, 'build', '--emit', 'llvm', '--interface', b2_rep['codegen'][0]['metadata'],
+        '--native-request', mis_req_path,
+    ], timeout=120)
+    mis_inv = json.loads(mis_report.read_text())
+    mis_modes = {r['dependency']: r['mode'] for r in mis_inv['dependency_modes']}
+    mis_reasons = {r['dependency']: r.get('reason', '') for r in mis_inv['dependency_modes']}
+    if mis_modes.get('up-a/0.1.0/library') != 'native' or mis_modes.get('up-b/0.1.0/library') != 'native':
+        raise ValueError(f'up-mismatch-reject wrongly demoted provider A/B: {mis_modes}')
+    if mis_modes.get('up-c/0.1.0/library') != 'ir' or 'direct worker ABI mismatch' not in mis_reasons.get('up-c/0.1.0/library', ''):
+        raise ValueError(f'up-mismatch-reject failed to reject mismatched consumer C_1 to ir: {mis_modes} {mis_reasons}')
+
+
 def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):
     """Exercise Stage 1B emitMixed (IR<->native) + Bomb 1 laziness, sibling panic & untaken branch."""
     work = runner.root
@@ -1460,12 +1910,14 @@ def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):
 
     # IR -> Native -> Native
     objs['base/0.1.0/library'].write_bytes(b'forced-ir-fallback-base\n')
-    verify('ir-to-native', {
+    ir_native_objs = verify('ir-to-native', {
         'base/0.1.0/library': 'ir',
         'mid/0.1.0/library': 'native',
         'top/0.1.0/library': 'native',
         'cold/0.1.0/library': 'native',
     })
+    ir_native_mid = ir_native_objs['mid/0.1.0/library']
+    saved_ir_mid = ir_native_mid.read_bytes() if ir_native_mid != objs['mid/0.1.0/library'] else None
     objs['base/0.1.0/library'].write_bytes(saved['base/0.1.0/library'])
 
     # Native -> IR -> Native
@@ -1479,6 +1931,8 @@ def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):
 
     # IR -> IR -> Native
     objs['base/0.1.0/library'].write_bytes(b'forced-ir-fallback-base\n')
+    if saved_ir_mid is not None:
+        ir_native_mid.write_bytes(b'forced-ir-fallback-mid-ir-base\n')
     verify('ir-ir-native', {
         'base/0.1.0/library': 'ir',
         'mid/0.1.0/library': 'ir',
@@ -1487,6 +1941,8 @@ def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):
     })
     objs['base/0.1.0/library'].write_bytes(saved['base/0.1.0/library'])
     objs['mid/0.1.0/library'].write_bytes(saved['mid/0.1.0/library'])
+    if saved_ir_mid is not None:
+        ir_native_mid.write_bytes(saved_ir_mid)
 
     # Native -> Native -> IR
     objs['top/0.1.0/library'].write_bytes(b'forced-ir-fallback-top\n')

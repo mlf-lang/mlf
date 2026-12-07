@@ -7,6 +7,7 @@ module Bootstrap.LLVM.Analysis where {
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
+  import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.Set as S;
   import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Primitive as P;
@@ -206,9 +207,11 @@ module Bootstrap.LLVM.Analysis where {
   -- summary. Later rounds can expose further calls in arguments and let
   -- bindings; add those edges before scheduling the next round.
   demandFixed :: Map XName WorkerFunction -> Map XName WorkerFunction;
-  demandFixed fs = let {
+  demandFixed = demandFixedWith IM.empty;
+  demandFixedWith :: IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName WorkerFunction;
+  demandFixedWith direct fs = let {
     observe previous old = let {
-      observation = entryDemandUsing previous M.empty (functionBody old);
+      observation = entryDemandUsingWith direct previous M.empty (functionBody old);
       demand = restrictWorkerDemand old (observedValue observation);
       fresh = WorkerFunction (parameters old) (functionBody old) (captures old)
         (S.fromList O.compareName (demandNames demand)) demand;
@@ -249,9 +252,13 @@ module Bootstrap.LLVM.Analysis where {
   analyze :: XErased -> Map XName WorkerFunction;
   analyze expression = demandFixed (captureFixed (collect expression));
   analyzeExcluding :: IntSet -> XErased -> Map XName WorkerFunction;
-  analyzeExcluding excluded expression =
-    if IS.null excluded then analyze expression
-    else demandFixed (captureFixedExcluding excluded (collect expression));
+  analyzeExcluding excluded expression = analyzeWithDirect excluded IM.empty expression;
+  analyzeWithDirect :: IntSet -> IntMap ((,) Int ([] Int)) -> XErased -> Map XName WorkerFunction;
+  analyzeWithDirect excluded direct expression =
+    let {
+      collected = collect expression;
+      captured = if IS.null excluded then captureFixed collected else captureFixedExcluding excluded collected
+    } in demandFixedWith direct captured;
   -- The prefix is an ordered sequence of variable forces, not an unordered
   -- eventual-strictness set. Complete means the expression reaches WHNF after
   -- these forces and certified total operations; otherwise the prefix stops
@@ -354,12 +361,14 @@ module Bootstrap.LLVM.Analysis where {
   -- its body with open names, independent of the emitter's current WHNF facts.
   data LetDemands = LetDemands EntryDemand (Maybe LetDemands);
   letBodyDemands :: Map XName WorkerFunction -> XErased -> LetDemands;
-  letBodyDemands fs term = case term of {
+  letBodyDemands = letBodyDemandsWith IM.empty;
+  letBodyDemandsWith :: IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> XErased -> LetDemands;
+  letBodyDemandsWith direct fs term = case term of {
     XELet binder rhs body -> let {
-      rest = letBodyDemands fs body;
+      rest = letBodyDemandsWith direct fs body;
       entry = case rest of { LetDemands demand _ -> demand }
-    } in LetDemands (bindDemand binder (entryDemand fs M.empty rhs) entry) (Just rest);
-    _ -> LetDemands (entryDemand fs M.empty term) Nothing
+    } in LetDemands (bindDemand binder (entryDemandWith direct fs M.empty rhs) entry) (Just rest);
+    _ -> LetDemands (entryDemandWith direct fs M.empty term) Nothing
   };
   -- Substitute at the first force. A partial RHS cuts off later forces,
   -- and appendDemand removes repeated names shared with either neighbor.
@@ -399,9 +408,13 @@ module Bootstrap.LLVM.Analysis where {
     calledEntry name value = ObservedDemand (observedValue value) (S.insert O.compareName name (observedCalls value))
   };
   entryDemand :: Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
-  entryDemand = entryDemandUsing;
+  entryDemand = entryDemandWith IM.empty;
+  entryDemandWith :: IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
+  entryDemandWith = entryDemandUsingWith;
   entryDemandUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryDemandUsing fs local expression = case expression of {
+  entryDemandUsing = entryDemandUsingWith IM.empty;
+  entryDemandUsingWith :: forall d. DemandOperations d => IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
+  entryDemandUsingWith direct fs local expression = case expression of {
     XEVar name ->
       if M.member O.compareName name fs then plainEntry [] True
       else case M.lookup O.compareName name local of {
@@ -418,41 +431,46 @@ module Bootstrap.LLVM.Analysis where {
     XELet name rhs body ->
       -- Lazy shared summaries preserve aliases without reanalyzing a closed
       -- RHS at each use or visiting an unused binding.
-      entryDemandUsing fs (M.insert O.compareName name (shareEntry (entryDemandUsing fs local rhs)) local) body;
+      entryDemandUsingWith direct fs (M.insert O.compareName name (shareEntry (entryDemandUsingWith direct fs local rhs)) local) body;
     XELetRec bindings body ->
-      entryDemandUsing fs
+      entryDemandUsingWith direct fs
         (L.foldr (\binding rest -> case binding of {
           (,) name rhs -> M.insert O.compareName name (plainEntry [] False) rest
         }) local bindings) body;
     XECase subject ((:) (XErasedAlternative (XDefaultPattern optional) body) []) ->
       case optional of {
-        Nothing -> entryDemandUsing fs local body;
-        Just name -> entryDemandUsing fs
-          (M.insert O.compareName name (shareEntry (entryDemandUsing fs local subject)) local) body
+        Nothing -> entryDemandUsingWith direct fs local body;
+        Just name -> entryDemandUsingWith direct fs
+          (M.insert O.compareName name (shareEntry (entryDemandUsingWith direct fs local subject)) local) body
       };
-    XECase subject alternatives -> barrierEntry (entryDemandUsing fs local subject);
-    XEApp _ _ -> entryApplicationUsing fs local expression;
+    XECase subject alternatives -> barrierEntry (entryDemandUsingWith direct fs local subject);
+    XEApp _ _ -> entryApplicationUsingWith direct fs local expression;
     _ -> plainEntry [] False
   };
   entryArguments :: Map XName WorkerFunction -> Map XName EntryDemand -> [] XErased -> EntryDemand;
   entryArguments = entryArgumentsUsing;
   entryArgumentsUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> [] XErased -> d;
-  entryArgumentsUsing fs local arguments = case arguments of {
+  entryArgumentsUsing = entryArgumentsUsingWith IM.empty;
+  entryArgumentsUsingWith :: forall d. DemandOperations d => IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> [] XErased -> d;
+  entryArgumentsUsingWith direct fs local arguments = case arguments of {
     [] -> plainEntry [] True;
-    (:) first rest -> appendEntry (entryDemandUsing fs local first) (entryArgumentsUsing fs local rest)
+    (:) first rest -> appendEntry (entryDemandUsingWith direct fs local first) (entryArgumentsUsingWith direct fs local rest)
   };
   entryWorkerArgument :: Map XName WorkerFunction -> Map XName EntryDemand ->
                          WorkerFunction -> [] XErased -> XName -> EntryDemand;
   entryWorkerArgument = entryWorkerArgumentUsing;
   entryWorkerArgumentUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d ->
                          WorkerFunction -> [] XErased -> XName -> d;
-  entryWorkerArgumentUsing fs local function arguments selected =
+  entryWorkerArgumentUsing = entryWorkerArgumentUsingWith IM.empty;
+  entryWorkerArgumentUsingWith :: forall d. DemandOperations d => IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d ->
+                         WorkerFunction -> [] XErased -> XName -> d;
+  entryWorkerArgumentUsingWith direct fs local function arguments selected =
     case L.find (\binding -> O.eqName selected (L.fst binding))
            (L.zip (parameters function) arguments) of {
-      Just ((,) name argument) -> entryDemandUsing fs local argument;
+      Just ((,) name argument) -> entryDemandUsingWith direct fs local argument;
       Nothing ->
         if L.elem O.eqName selected (captures function)
-        then entryDemandUsing fs local (XEVar selected)
+        then entryDemandUsingWith direct fs local (XEVar selected)
         else plainEntry [] False
     };
   entryWorkerArguments :: Map XName WorkerFunction -> Map XName EntryDemand ->
@@ -460,34 +478,56 @@ module Bootstrap.LLVM.Analysis where {
   entryWorkerArguments = entryWorkerArgumentsUsing;
   entryWorkerArgumentsUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d ->
                           WorkerFunction -> [] XErased -> [] XName -> d;
-  entryWorkerArgumentsUsing fs local function arguments names = case names of {
+  entryWorkerArgumentsUsing = entryWorkerArgumentsUsingWith IM.empty;
+  entryWorkerArgumentsUsingWith :: forall d. DemandOperations d => IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d ->
+                          WorkerFunction -> [] XErased -> [] XName -> d;
+  entryWorkerArgumentsUsingWith direct fs local function arguments names = case names of {
     [] -> plainEntry [] (demandComplete (entrySummary function));
     (:) first rest -> appendEntry
-      (entryWorkerArgumentUsing fs local function arguments first)
-      (entryWorkerArgumentsUsing fs local function arguments rest)
+      (entryWorkerArgumentUsingWith direct fs local function arguments first)
+      (entryWorkerArgumentsUsingWith direct fs local function arguments rest)
+  };
+  entryDirectArguments :: forall d. DemandOperations d => IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction ->
+                          Map XName d -> [] XErased -> [] Int -> d;
+  entryDirectArguments direct fs local arguments order = case order of {
+    [] -> plainEntry [] False;
+    (:) idx rest -> case L.at idx arguments of {
+      Just arg -> appendEntry (entryDemandUsingWith direct fs local arg)
+        (entryDirectArguments direct fs local arguments rest);
+      Nothing -> plainEntry [] False
+    }
   };
   entryApplication :: Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
   entryApplication = entryApplicationUsing;
   entryApplicationUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryApplicationUsing fs local expression = case O.applications expression of {
+  entryApplicationUsing = entryApplicationUsingWith IM.empty;
+  entryApplicationUsingWith :: forall d. DemandOperations d => IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
+  entryApplicationUsingWith direct fs local expression = case O.applications expression of {
     (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
-      barrierEntry (entryDemandUsing fs local condition);
+      barrierEntry (entryDemandUsingWith direct fs local condition);
     (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
-      appendEntry (entryDemandUsing fs local first) (entryDemandUsing fs local rest);
+      appendEntry (entryDemandUsingWith direct fs local first) (entryDemandUsingWith direct fs local rest);
     (,) (XEPrimitive p) arguments ->
       if L.length arguments < P.primitiveArity p then plainEntry [] True
       else if L.length arguments /= P.primitiveArity p then plainEntry [] False
       else if L.not (P.primitiveStrict p) then plainEntry [] False
-      else let { demand = entryArgumentsUsing fs local arguments } in
+      else let { demand = entryArgumentsUsingWith direct fs local arguments } in
         if entryTotalPrimitive p then demand else barrierEntry demand;
     (,) (XEConstructor name) arguments -> plainEntry [] True;
     (,) (XEVar name) arguments -> case M.lookup O.compareName name fs of {
       Just function ->
         if L.length arguments < L.length (parameters function) then plainEntry [] True
         else if L.length arguments /= L.length (parameters function) then plainEntry [] False
-        else calledEntry name (entryWorkerArgumentsUsing fs local function arguments (entryOrder function));
-      Nothing -> barrierEntry (entryDemandUsing fs local (XEVar name))
+        else calledEntry name (entryWorkerArgumentsUsingWith direct fs local function arguments (entryOrder function));
+      Nothing -> if IM.null direct then barrierEntry (entryDemandUsingWith direct fs local (XEVar name))
+        else case IM.lookup (O.nameId name) direct of {
+          Just ((,) arity order) ->
+            if L.length arguments < arity then plainEntry [] True
+            else if L.length arguments /= arity then plainEntry [] False
+            else entryDirectArguments direct fs local arguments order;
+          Nothing -> barrierEntry (entryDemandUsingWith direct fs local (XEVar name))
+        }
     };
-    (,) function arguments -> barrierEntry (entryDemandUsing fs local function)
+    (,) function arguments -> barrierEntry (entryDemandUsingWith direct fs local function)
   }
 }
