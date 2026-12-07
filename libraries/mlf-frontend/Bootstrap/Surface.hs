@@ -365,13 +365,18 @@ module Bootstrap.Surface where {
   bindSingle ((,,) name annotation rhs) continuation =
     SLet name (case annotation of { Nothing -> rhs; Just t -> SSignature rhs t }) continuation;
   lowerSurface :: SProgram -> Either String SProgram;
-  lowerSurface program = do {
+  lowerSurface = lowerSurfaceWithNewtypes Set.empty;
+  lowerSurfaceWithNewtypes :: Set String -> SProgram -> Either String SProgram;
+  lowerSurfaceWithNewtypes newtypes program = do {
     env <- D.validateDeclarations (case program of { SProgram ds _ -> ds; SClassProgram ds _ _ _ -> ds });
-    lowerSurfaceIn env program
+    lowerSurfaceInWithNewtypes newtypes env program
   };
-  lowerSurfaceIn env program =
+  lowerSurfaceIn :: DataEnv -> SProgram -> Either String SProgram;
+  lowerSurfaceIn = lowerSurfaceInWithNewtypes Set.empty;
+  lowerSurfaceInWithNewtypes :: Set String -> DataEnv -> SProgram -> Either String SProgram;
+  lowerSurfaceInWithNewtypes newtypes env program =
     case program of {
-      SProgram ds e -> mapEither (SProgram ds) (lowerExpressionWithData env e);
+      SProgram ds e -> mapEither (SProgram ds) (lowerExpressionWithNewtypes newtypes env e);
       SClassProgram ds cs instances e ->
         do {
           lowered <-
@@ -379,28 +384,96 @@ module Bootstrap.Surface where {
               (\(SInstanceDecl vars context name types methods) ->
                  do {
                    ms <-
-                     traverseEither (\((,) n value) -> mapEither ((,) n) (lowerExpressionWithData env value))
+                     traverseEither (\((,) n value) -> mapEither ((,) n) (lowerExpressionWithNewtypes newtypes env value))
                        methods;
                    Right (SInstanceDecl vars context name types ms)
                  })
               instances;
-          body <- lowerExpressionWithData env e;
+          body <- lowerExpressionWithNewtypes newtypes env e;
           Right (SClassProgram ds cs lowered body)
         }
     };
   lowerExpression :: SExpr -> Either String SExpr;
   lowerExpression = lowerExpressionWithData D.emptyDataEnv;
   lowerExpressionWithData :: DataEnv -> SExpr -> Either String SExpr;
-  lowerExpressionWithData env original =
-    if surfaceCore original then Right original else do {
+  lowerExpressionWithData = lowerExpressionWithNewtypes Set.empty;
+  lowerExpressionWithNewtypes :: Set String -> DataEnv -> SExpr -> Either String SExpr;
+  lowerExpressionWithNewtypes newtypes env original =
+    if surfaceCoreWithNewtypes newtypes original then Right original else do {
       shared <- Desugar.lowerSharedDo env original;
       -- lowerSharedDo also expands every legacy do block it visits.
-      runFresh (Desugar.allNames shared) (lower env shared)
+      runFresh (Desugar.allNames shared) (lowerWithNewtypes newtypes env shared)
     };
   -- These forms need no pattern compilation or fresh names. Preserve the
   -- existing tree, including its declaration IDs, name hints and source spans.
   -- Flat cases already have their lowered shape. Other patterns, equations
   -- and do blocks enter the ordinary lowering path.
+  isNewtypePattern :: Set String -> SPattern -> Bool;
+  isNewtypePattern newtypes pattern =
+    case pattern of {
+      SConstructorPattern c _ -> Set.member compareString c newtypes;
+      SLocalConstructorPattern c _ -> Set.member compareString c newtypes;
+      SNestedPattern c _ -> Set.member compareString c newtypes;
+      _ -> False
+    };
+  isIdentityNewtypeUnwrap :: Set String -> [] SAlternative -> Bool;
+  isIdentityNewtypeUnwrap newtypes alternatives =
+    case alternatives of {
+      (:) (SAlternative (SConstructorPattern c ((:) (Just p) [])) (SVar q)) [] ->
+        Set.member compareString c newtypes && eqString p q;
+      (:) (SAlternative (SLocalConstructorPattern c ((:) (Just (Binder i1 _)) [])) (SLocalUse (Binder i2 _))) [] ->
+        Set.member compareString c newtypes && V.toInt i1 == V.toInt i2;
+      _ -> False
+    };
+  surfaceCoreWithNewtypes :: Set String -> SExpr -> Bool;
+  surfaceCoreWithNewtypes newtypes expression =
+    if Set.null newtypes
+    then surfaceCore expression
+    else let { go = surfaceCoreWithNewtypes newtypes } in
+         case expression of {
+           SDeclScope _ body -> go body;
+           SSourceDefinition body -> go body;
+           SCallSite _ _ body -> go body;
+           SLam _ _ body -> go body;
+           SBindDictionaries _ body -> go body;
+           SApp f x -> go f && go x;
+           SApplyDictionaries _ _ -> True;
+           SLet _ rhs body -> go rhs && go body;
+           SAnn body _ -> go body;
+           SSignature body _ -> go body;
+           SChecked _ body -> go body;
+           SLocalRec ds body -> all (\((,,) _ _ rhs) -> go rhs) ds && go body;
+           SLetRec ds body -> all (\((,,) _ _ rhs) -> go rhs) ds && go body;
+           SCase scrutinee alternatives -> go scrutinee &&
+             all (\(SAlternative pattern body) -> flatPattern pattern && go body) alternatives &&
+             (not (any (\(SAlternative pattern _) -> isNewtypePattern newtypes pattern) alternatives) ||
+              isIdentityNewtypeUnwrap newtypes alternatives);
+           SEquations _ -> False;
+           SDo _ _ -> False;
+           SSharedBind _ _ _ _ _ -> False;
+           SInfixChain _ _ -> False;
+           SLeftSection _ _ -> False;
+           SRightSection _ _ -> False;
+           SUnaryNeg _ -> False;
+           SRecordConstruct _ _ -> False;
+           SRecordUpdate _ _ -> False;
+           SGuard _ _ _ -> False;
+           SGuardFail -> False;
+           SFixityScope _ _ -> False;
+           SLocalLambda _ _ body -> go body; SLocalLet _ a b -> go a && go b; SLocalUse _ -> True;
+           SGlobal _ _ -> True;
+           SWantedScope _ _ -> True;
+           SGivenScope _ body -> go body;
+           SWantedRefs _ _ -> True;
+           SVar _ -> True;
+           SConstructor _ -> True;
+           SIntLit _ -> True;
+           SDoubleLit _ -> True;
+           SBoolLit _ -> True;
+           SStringLit _ -> True;
+           SPrimitive _ -> True;
+           SWanted _ _ -> True
+         };
   surfaceCore :: SExpr -> Bool;
   surfaceCore expression = case expression of {
     SDeclScope _ body -> surfaceCore body;
@@ -454,13 +527,18 @@ module Bootstrap.Surface where {
       _ -> False
     };
   lower :: DataEnv -> SExpr -> Fresh SExpr;
-  lower env expression =
+  lower = lowerWithNewtypes Set.empty;
+  lowerWithNewtypes :: Set String -> DataEnv -> SExpr -> Fresh SExpr;
+  lowerWithNewtypes newtypes env expression =
+    let {
+      go = lowerWithNewtypes newtypes env
+    } in
     case expression of {
-      SDeclScope ids body -> do { b <- lower env body; freshPure (SDeclScope ids b) };
-      SGivenScope names body -> do { b <- lower env body; freshPure (SGivenScope names b) };
-      SBindDictionaries names body -> do { b <- lower env body; freshPure (SBindDictionaries names b) };
-      SSourceDefinition body -> do { b <- lower env body; freshPure (SSourceDefinition b) };
-      SCallSite name location body -> do { b <- lower env body; freshPure (SCallSite name location b) };
+      SDeclScope ids body -> do { b <- go body; freshPure (SDeclScope ids b) };
+      SGivenScope names body -> do { b <- go body; freshPure (SGivenScope names b) };
+      SBindDictionaries names body -> do { b <- go body; freshPure (SBindDictionaries names b) };
+      SSourceDefinition body -> do { b <- go body; freshPure (SSourceDefinition b) };
+      SCallSite name location body -> do { b <- go body; freshPure (SCallSite name location b) };
       SSharedBind _ _ _ _ _ -> freshFail "internal error: shared do escaped metadata lowering";
       SInfixChain _ _ -> freshFail "infix chain escaped frontend lowering";
       SLeftSection _ _ -> freshFail "left operator section escaped frontend lowering";
@@ -469,43 +547,43 @@ module Bootstrap.Surface where {
       SRecordConstruct _ _ -> freshFail "record construction escaped frontend lowering";
       SRecordUpdate _ _ -> freshFail "record update escaped frontend lowering";
       SGuard _ _ _ -> do {
-        lowered <- lowerGuardRhs env expression;
+        lowered <- lowerGuardRhsWithNewtypes newtypes env expression;
         resolveGuardRhs Nothing lowered
       };
       SGuardFail -> freshFail "non-exhaustive patterns";
       SFixityScope _ _ -> freshFail "local fixity scope escaped frontend lowering";
-      SLocalLambda binder a body -> fmap (SLocalLambda binder a) (lower env body);
-      SLocalLet binder rhs body -> do { value <- lower env rhs; fmap (SLocalLet binder value) (lower env body) };
+      SLocalLambda binder a body -> fmap (SLocalLambda binder a) (go body);
+      SLocalLet binder rhs body -> do { value <- go rhs; fmap (SLocalLet binder value) (go body) };
       SLam n a b ->
         do {
-          body <- lower env b;
+          body <- go b;
           freshPure (SLam n a body)
         };
       SApp a b ->
         do {
-          f <- lower env a;
-          x <- lower env b;
+          f <- go a;
+          x <- go b;
           freshPure (SApp f x)
         };
       SLet n a b ->
         do {
-          value <- lower env a;
-          body <- lower env b;
+          value <- go a;
+          body <- go b;
           freshPure (SLet n value body)
         };
       SAnn a ty ->
         do {
-          value <- lower env a;
+          value <- go a;
           freshPure (SAnn value ty)
         };
       SSignature a ty ->
         do {
-          value <- lower env a;
+          value <- go a;
           freshPure (SSignature value ty)
         };
       SLocalRec defs body -> do {
-        ds <- mapM (\((,,) b mode rhs) -> fmap ((,,) b mode) (lower env rhs)) defs;
-        fmap (SLocalRec ds) (lower env body)
+        ds <- mapM (\((,,) b mode rhs) -> fmap ((,,) b mode) (go rhs)) defs;
+        fmap (SLocalRec ds) (go body)
       };
       SLetRec definitions body ->
         do {
@@ -513,16 +591,16 @@ module Bootstrap.Surface where {
             mapM
               (\((,,) n mode a) ->
                  do {
-                   value <- lower env a;
+                   value <- go a;
                    freshPure ((,,) n mode value)
                  })
               definitions;
-          b <- lower env body;
+          b <- go body;
           freshPure (SLetRec ds b)
         };
       SChecked ty a ->
         do {
-          value <- lower env a;
+          value <- go a;
           freshPure (SChecked ty value)
         };
       SEquations [] -> freshFail "function has no equations";
@@ -538,29 +616,32 @@ module Bootstrap.Surface where {
         else case rows of {
                (:) ((,) patterns rhs) [] ->
                  if any hasAnnotatedPattern patterns
-                 then lowerSingleEquation env patterns rhs
+                 then lowerSingleEquationWithNewtypes newtypes env patterns rhs
                  else do {
                         names <- freshNames arity "matchValue";
-                        body <- matching env (map SVar names) rows;
+                        body <- matchingForWithNewtypes Nothing newtypes env (map SVar names) rows;
                         freshPure (foldr (\n b -> SLam n Nothing b) body names)
                       };
                _ ->
                  do {
                    names <- freshNames arity "matchValue";
-                   body <- matching env (map SVar names) rows;
+                   body <- matchingForWithNewtypes Nothing newtypes env (map SVar names) rows;
                    freshPure (foldr (\n b -> SLam n Nothing b) body names)
                  }
              };
       SCase a branches ->
         do {
-          value <- lower env a;
-          if all (\(SAlternative p b) -> flatPattern p && not (hasGuardedRhs b)) branches
+          value <- go a;
+          if all (\(SAlternative p b) -> flatPattern p && not (hasGuardedRhs b)) branches &&
+             (Set.null newtypes ||
+              not (any (\(SAlternative p _) -> isNewtypePattern newtypes p) branches) ||
+              isIdentityNewtypeUnwrap newtypes branches)
           then do {
                  lowered <-
                    mapM
                      (\(SAlternative p b) ->
                         do {
-                          body <- lower env b;
+                          body <- go b;
                           freshPure (SAlternative p body)
                         })
                      branches;
@@ -569,12 +650,12 @@ module Bootstrap.Surface where {
           else do {
                  name <- freshName "matchValue";
                  body <-
-                   matching env ((:) (SVar name) [])
+                   matchingForWithNewtypes Nothing newtypes env ((:) (SVar name) [])
                      (map (\(SAlternative p b) -> (,) ((:) p []) b) branches);
                  freshPure (SLet name value body)
                }
         };
-      SDo _ _ -> lower env (Desugar.desugarDo expression);
+      SDo _ _ -> go (Desugar.desugarDo expression);
       _ -> freshPure expression
     };
   hasAnnotatedPattern :: SPattern -> Bool;
@@ -597,7 +678,9 @@ module Bootstrap.Surface where {
   -- single-clause lambda or equation mixes annotated variables with pattern
   -- parameters.
   lowerSingleEquation :: DataEnv -> [] SPattern -> SExpr -> Fresh SExpr;
-  lowerSingleEquation env patterns rhs =
+  lowerSingleEquation = lowerSingleEquationWithNewtypes Set.empty;
+  lowerSingleEquationWithNewtypes :: Set String -> DataEnv -> [] SPattern -> SExpr -> Fresh SExpr;
+  lowerSingleEquationWithNewtypes newtypes env patterns rhs =
     let {
       names = concatMap patternVariables patterns;
       slots = map (\(Binder i _) -> V.toInt i) (concatMap Desugar.equationBinders patterns)
@@ -636,8 +719,8 @@ module Bootstrap.Surface where {
            };
            body <-
              if null matched
-             then lower env rhs
-             else matching env (map fst matched) ((:) ((,) (map snd matched) rhs) []);
+             then lowerWithNewtypes newtypes env rhs
+             else matchingForWithNewtypes Nothing newtypes env (map fst matched) ((:) ((,) (map snd matched) rhs) []);
            freshPure (foldr wrapSingleParameter body binders)
          };
   -- A singleton declaration's complete, unqualified monotype fixes the
@@ -749,7 +832,8 @@ module Bootstrap.Surface where {
   data MatchRow = MatchRow ([] SPattern) SExpr Int;
   matching :: DataEnv -> [] SExpr -> [] ((,) ([] SPattern) SExpr) -> Fresh SExpr;
   matching = matchingFor Nothing;
-  matchingFor mode env values equations =
+  matchingFor mode = matchingForWithNewtypes mode Set.empty;
+  matchingForWithNewtypes mode newtypes env values equations =
     if any
          (\((,) patterns _) ->
             let {
@@ -765,11 +849,11 @@ module Bootstrap.Surface where {
              mapM
                (\((,) i ((,) ps b)) ->
                   do {
-                    body <- if hasGuardedRhs b then lowerGuardRhs env b else lower env b;
+                    body <- if hasGuardedRhs b then lowerGuardRhsWithNewtypes newtypes env b else lowerWithNewtypes newtypes env b;
                     freshPure (MatchRow ps body i)
                   })
                (zip (range 0 (length equations - 1)) equations);
-           boundValueShared1 <- matrix mode env values rows;
+           boundValueShared1 <- matrixWithNewtypes mode newtypes env values rows;
            case boundValueShared1 of {
              (,) body used ->
                do {
@@ -813,10 +897,12 @@ module Bootstrap.Surface where {
   rowPatterns :: MatchRow -> [] SPattern;
   rowPatterns (MatchRow ps _ _) = ps;
   matrix :: Maybe SType -> DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  matrix mode env values rows = let {
+  matrix mode = matrixWithNewtypes mode Set.empty;
+  matrixWithNewtypes :: Maybe SType -> Set String -> DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
+  matrixWithNewtypes mode newtypes env values rows = let {
     ordinary = do {
-      normalized <- mapM (normalizeRow env values) rows;
-      matrixReady mode env values normalized
+      normalized <- mapM (normalizeRowWithNewtypes newtypes env values) rows;
+      matrixReadyWithNewtypes mode newtypes env values normalized
     };
     bareTail (MatchRow patterns body index) = case patterns of {
       (:) (SDefaultPattern Nothing) rest -> Just (MatchRow rest body index);
@@ -826,25 +912,29 @@ module Bootstrap.Surface where {
     (,) ((:) _ rest) ((:) _ _) -> case mapM bareTail rows of {
       -- Every row ignores this column. Source binders, generated constructor
       -- fields, row order and fresh names remain owned by their original arms.
-      Just shorter -> matrix mode env rest shorter;
+      Just shorter -> matrixWithNewtypes mode newtypes env rest shorter;
       Nothing -> ordinary
     };
     _ -> ordinary
   };
   normalizeRow :: DataEnv -> [] SExpr -> MatchRow -> Fresh MatchRow;
-  normalizeRow env values (MatchRow patterns body rowIndex) = do {
+  normalizeRow = normalizeRowWithNewtypes Set.empty;
+  normalizeRowWithNewtypes :: Set String -> DataEnv -> [] SExpr -> MatchRow -> Fresh MatchRow;
+  normalizeRowWithNewtypes newtypes env values (MatchRow patterns body rowIndex) = do {
     result <- foldM
       (\((,) done b) ((,) value pattern) -> do {
-        normalized <- normalizePattern env value pattern b;
+        normalized <- normalizePatternWithNewtypes newtypes env value pattern b;
         case normalized of { (,) p rhs -> freshPure ((,) ((:) p done) rhs) }
       }) ((,) [] body) (zip values patterns);
     case result of { (,) ps b -> freshPure (MatchRow (reverse ps) b rowIndex) }
   };
   normalizePattern :: DataEnv -> SExpr -> SPattern -> SExpr -> Fresh ((,) SPattern SExpr);
-  normalizePattern env value pattern body = case pattern of {
-    SLocalAsPattern binder inner -> normalizePattern env value inner (SLocalLet binder value body);
-    SAsPattern name inner -> normalizePattern env value inner (SLet name value body);
-    SLazyPattern inner -> do { b <- lazyPatternBindings env value inner body; freshPure ((,) wild b) };
+  normalizePattern = normalizePatternWithNewtypes Set.empty;
+  normalizePatternWithNewtypes :: Set String -> DataEnv -> SExpr -> SPattern -> SExpr -> Fresh ((,) SPattern SExpr);
+  normalizePatternWithNewtypes newtypes env value pattern body = case pattern of {
+    SLocalAsPattern binder inner -> normalizePatternWithNewtypes newtypes env value inner (SLocalLet binder value body);
+    SAsPattern name inner -> normalizePatternWithNewtypes newtypes env value inner (SLet name value body);
+    SLazyPattern inner -> do { b <- lazyPatternBindingsWithNewtypes newtypes env value inner body; freshPure ((,) wild b) };
     _ -> freshPure ((,) pattern body)
   };
   -- Keep the binding for each delayed projection paired with the reference
@@ -866,8 +956,8 @@ module Bootstrap.Surface where {
   packPatternVariables :: [] String -> SExpr;
   packPatternVariables variables = foldr (\n rest -> SApp (SApp (SConstructor "(,)") (SVar n)) rest)
     (SConstructor "()") variables;
-  lazyPatternBindings :: DataEnv -> SExpr -> SPattern -> SExpr -> Fresh SExpr;
-  lazyPatternBindings env value pattern body =
+  lazyPatternBindingsWithNewtypes :: Set String -> DataEnv -> SExpr -> SPattern -> SExpr -> Fresh SExpr;
+  lazyPatternBindingsWithNewtypes newtypes env value pattern body =
     if isVariable pattern then freshPure (bindPattern value pattern body)
     -- Even a lazy pattern with no bindings constrains the scrutinee type and
     -- required dictionaries. Retain let-polymorphism for projected payloads,
@@ -887,7 +977,7 @@ module Bootstrap.Surface where {
         fallback = if cannotFail then [] else
           (:) (SAlternative wild (SApp (SPrimitive PPanic) (SStringLit "Irrefutable pattern failed"))) []
       };
-      matched <- lower env (SCase value ((:) (SAlternative pattern packed) fallback));
+      matched <- lowerWithNewtypes newtypes env (SCase value ((:) (SAlternative pattern packed) fallback));
       bindings <- mapM (\((,) i n) -> do {
         projection <- lazyProjection i (SVar name);
         freshPure ((,) n projection)
@@ -947,52 +1037,57 @@ module Bootstrap.Surface where {
     SApp (SLocalLambda _ Nothing body) _ -> guardCanFail body;
     _ -> False
   };
-  lowerGuardRhs :: DataEnv -> SExpr -> Fresh SExpr;
-  lowerGuardRhs env expression = case expression of {
-    SGuard cond body fallback -> do {
-      c <- lower env cond;
-      b <- lower env body;
-      f <- lowerGuardRhs env fallback;
-      freshPure (SGuard c b f)
+  lowerGuardRhsWithNewtypes :: Set String -> DataEnv -> SExpr -> Fresh SExpr;
+  lowerGuardRhsWithNewtypes newtypes env expression =
+    let {
+      go = lowerWithNewtypes newtypes env;
+      goGuard = lowerGuardRhsWithNewtypes newtypes env
+    } in
+    case expression of {
+      SGuard cond body fallback -> do {
+        c <- go cond;
+        b <- go body;
+        f <- goGuard fallback;
+        freshPure (SGuard c b f)
+      };
+      SGuardFail -> freshPure SGuardFail;
+      SLet n rhs body -> do {
+        value <- go rhs;
+        fmap (SLet n value) (goGuard body)
+      };
+      SLocalLet binder rhs body -> do {
+        value <- go rhs;
+        fmap (SLocalLet binder value) (goGuard body)
+      };
+      SLetRec definitions body -> do {
+        ds <- mapM (\((,,) n mode a) -> fmap ((,,) n mode) (go a)) definitions;
+        fmap (SLetRec ds) (goGuard body)
+      };
+      SLocalRec definitions body -> do {
+        ds <- mapM (\((,,) b mode a) -> fmap ((,,) b mode) (go a)) definitions;
+        fmap (SLocalRec ds) (goGuard body)
+      };
+      SDeclScope ids body -> fmap (SDeclScope ids) (goGuard body);
+      SGivenScope names body -> fmap (SGivenScope names) (goGuard body);
+      SBindDictionaries names body -> fmap (SBindDictionaries names) (goGuard body);
+      SSourceDefinition body -> fmap SSourceDefinition (goGuard body);
+      SCallSite n location body -> fmap (SCallSite n location) (goGuard body);
+      SApp (SLam witness Nothing body) arg ->
+        if hasGuardedRhs body
+        then do {
+          a <- go arg;
+          b <- goGuard body;
+          freshPure (SApp (SLam witness Nothing b) a)
+        } else go expression;
+      SApp (SLocalLambda witness Nothing body) arg ->
+        if hasGuardedRhs body
+        then do {
+          a <- go arg;
+          b <- goGuard body;
+          freshPure (SApp (SLocalLambda witness Nothing b) a)
+        } else go expression;
+      _ -> go expression
     };
-    SGuardFail -> freshPure SGuardFail;
-    SLet n rhs body -> do {
-      value <- lower env rhs;
-      fmap (SLet n value) (lowerGuardRhs env body)
-    };
-    SLocalLet binder rhs body -> do {
-      value <- lower env rhs;
-      fmap (SLocalLet binder value) (lowerGuardRhs env body)
-    };
-    SLetRec definitions body -> do {
-      ds <- mapM (\((,,) n mode a) -> fmap ((,,) n mode) (lower env a)) definitions;
-      fmap (SLetRec ds) (lowerGuardRhs env body)
-    };
-    SLocalRec definitions body -> do {
-      ds <- mapM (\((,,) b mode a) -> fmap ((,,) b mode) (lower env a)) definitions;
-      fmap (SLocalRec ds) (lowerGuardRhs env body)
-    };
-    SDeclScope ids body -> fmap (SDeclScope ids) (lowerGuardRhs env body);
-    SGivenScope names body -> fmap (SGivenScope names) (lowerGuardRhs env body);
-    SBindDictionaries names body -> fmap (SBindDictionaries names) (lowerGuardRhs env body);
-    SSourceDefinition body -> fmap SSourceDefinition (lowerGuardRhs env body);
-    SCallSite n location body -> fmap (SCallSite n location) (lowerGuardRhs env body);
-    SApp (SLam witness Nothing body) arg ->
-      if hasGuardedRhs body
-      then do {
-        a <- lower env arg;
-        b <- lowerGuardRhs env body;
-        freshPure (SApp (SLam witness Nothing b) a)
-      } else lower env expression;
-    SApp (SLocalLambda witness Nothing body) arg ->
-      if hasGuardedRhs body
-      then do {
-        a <- lower env arg;
-        b <- lowerGuardRhs env body;
-        freshPure (SApp (SLocalLambda witness Nothing b) a)
-      } else lower env expression;
-    _ -> lower env expression
-  };
   resolveGuardRhs :: Maybe SExpr -> SExpr -> Fresh SExpr;
   resolveGuardRhs fallbackExpr expression = case expression of {
     SGuard cond body next ->
@@ -1048,8 +1143,8 @@ module Bootstrap.Surface where {
       if hasGuardedRhs body then SApp (SLocalLambda witness Nothing (mapGuardLeaves f body)) arg else f expression;
     _ -> f expression
   };
-  matrixReady :: Maybe SType -> DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  matrixReady mode env values rows =
+  matrixReadyWithNewtypes :: Maybe SType -> Set String -> DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
+  matrixReadyWithNewtypes mode newtypes env values rows =
     case rows of {
       [] -> freshFail "non-exhaustive patterns";
       (:) (MatchRow firstPatterns firstBody firstIndex) restRows ->
@@ -1060,7 +1155,7 @@ module Bootstrap.Surface where {
                   then case restRows of {
                          [] -> freshFail "non-exhaustive patterns";
                          _ -> do {
-                           boundFallback <- matrix mode env values restRows;
+                           boundFallback <- matrixWithNewtypes mode newtypes env values restRows;
                            case boundFallback of {
                              (,) fallbackExpr usedRest -> do {
                                failName <- freshName "guardFallback";
@@ -1112,22 +1207,22 @@ module Bootstrap.Surface where {
                   } in
                   case head patterns of {
                     SLocalConstructorPattern _ _ ->
-                      constructorsMatrix mode env column value values rows patterns defaults;
+                      constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults;
                     SConstructorPattern _ _ ->
-                      constructorsMatrix mode env column value values rows patterns defaults;
+                      constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults;
                     SNestedPattern _ _ ->
-                      constructorsMatrix mode env column value values rows patterns defaults;
+                      constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults;
                     SBoolPattern _ ->
                       if not (all isBool patterns)
                       then freshFail "mixed literal pattern types"
                       else do {
                              boundValueShared3 <-
-                               literalBranch mode env column values rows (SBoolPattern True);
+                               literalBranchWithNewtypes mode newtypes env column values rows (SBoolPattern True);
                              case boundValueShared3 of {
                                (,) yes usedYes ->
                                  do {
                                    boundValueShared2 <-
-                                     literalBranch mode env column values rows (SBoolPattern False);
+                                     literalBranchWithNewtypes mode newtypes env column values rows (SBoolPattern False);
                                    case boundValueShared2 of {
                                      (,) no usedNo ->
                                        do {
@@ -1139,17 +1234,17 @@ module Bootstrap.Surface where {
                              }
                            };
                     SIntPattern _ ->
-                      literalMatrix mode env column values rows defaults patterns isInt (SPrimitive PEqInt)
+                      literalMatrixWithNewtypes mode newtypes env column values rows defaults patterns isInt (SPrimitive PEqInt)
                         (\p ->
                            case p of {
                              SIntPattern n -> SIntLit n;
                              _ -> value
                            });
-                    SIndexedStringPattern _ _ _ -> overloadedStringMatrix mode env column values rows;
+                    SIndexedStringPattern _ _ _ -> overloadedStringMatrixWithNewtypes mode newtypes env column values rows;
                     SOverloadedStringPattern _ _ _ ->
-                      overloadedStringMatrix mode env column values rows;
+                      overloadedStringMatrixWithNewtypes mode newtypes env column values rows;
                     SStringPattern _ ->
-                      literalMatrix mode env column values rows defaults patterns isString (SPrimitive PEqString)
+                      literalMatrixWithNewtypes mode newtypes env column values rows defaults patterns isString (SPrimitive PEqString)
                         (\p ->
                            case p of {
                              SStringPattern s -> SStringLit s;
@@ -1171,12 +1266,12 @@ module Bootstrap.Surface where {
         }) names
     }
   };
-  constructorsMatrix :: Maybe SType -> DataEnv -> Int ->
+  constructorsMatrixWithNewtypes :: Maybe SType -> Set String -> DataEnv -> Int ->
                         SExpr ->
                         [] SExpr ->
                         [] MatchRow ->
                         [] SPattern -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  constructorsMatrix mode env column value values rows patterns defaults =
+  constructorsMatrixWithNewtypes mode newtypes env column value values rows patterns defaults =
     if not
          (all
             (\p ->
@@ -1198,31 +1293,73 @@ module Bootstrap.Surface where {
                        })
                     patterns)
            };
-           branches <- mapM (constructorBranch mode env column value values rows patterns) names;
-           fallback <-
-             if (null defaults || completeConstructorFamily env names)
-             then freshPure []
-             else do {
-                    boundValueShared4 <- matrix mode env (replace column [] values) defaults;
-                    case boundValueShared4 of {
-                      (,) body used ->
-                        do {
-                          freshPure
-                            ((:) ((,) (SAlternative (SDefaultPattern Nothing) body) used) [])
-                        }
-                    }
-                  };
-           let {
-             alternatives = append branches fallback
-           };
-           freshPure ((,) (SCase value (map fst alternatives)) (concatMap snd alternatives))
+           case names of {
+             (:) ctor [] ->
+               if Set.member compareString ctor newtypes
+               then let {
+                      arities =
+                        concatMap
+                          (\p ->
+                             case constructor p of {
+                               Just ((,) n ps) -> if eqString ctor n then (:) (length ps) [] else [];
+                               Nothing -> []
+                             })
+                          patterns
+                    } in
+                    if not (all (eqInt 1) arities)
+                    then freshFail ("constructor pattern arity mismatch: " ++ ctor)
+                    else do {
+                           unwrapped <- freshName "newtypeValue";
+                           payload <- freshName "newtypeField";
+                           witness <- freshName "newtypeWitness";
+                           let {
+                             specialized = concatMap (specializeRow column value ctor 1) rows
+                           };
+                           matched <- matrixWithNewtypes mode newtypes env (replace column ((:) (SVar unwrapped) []) values) specialized;
+                           case matched of {
+                             (,) body used ->
+                               let {
+                                 unwrapExpr = SCase value ((:) (SAlternative (SConstructorPattern ctor ((:) (Just payload) [])) (SVar payload)) [])
+                               } in
+                               freshPure ((,) (SLet unwrapped unwrapExpr (SApp (SLam witness Nothing body) (SVar unwrapped))) used)
+                           }
+                         }
+               else constructorsMatrixOrdinary mode newtypes env column value values rows patterns defaults names;
+             _ -> constructorsMatrixOrdinary mode newtypes env column value values rows patterns defaults names
+           }
          };
-  constructorBranch :: Maybe SType -> DataEnv -> Int ->
+  constructorsMatrixOrdinary :: Maybe SType -> Set String -> DataEnv -> Int ->
+                        SExpr ->
+                        [] SExpr ->
+                        [] MatchRow ->
+                        [] SPattern -> [] MatchRow -> [] String -> Fresh ((,) SExpr ([] Int));
+  constructorsMatrixOrdinary mode newtypes env column value values rows patterns defaults names =
+    do {
+      branches <- mapM (constructorBranchWithNewtypes mode newtypes env column value values rows patterns) names;
+      fallback <-
+        if (null defaults || completeConstructorFamily env names)
+        then freshPure []
+        else do {
+               boundValueShared4 <- matrixWithNewtypes mode newtypes env (replace column [] values) defaults;
+               case boundValueShared4 of {
+                 (,) body used ->
+                   do {
+                     freshPure
+                       ((:) ((,) (SAlternative (SDefaultPattern Nothing) body) used) [])
+                   }
+               }
+             };
+      let {
+        alternatives = append branches fallback
+      };
+      freshPure ((,) (SCase value (map fst alternatives)) (concatMap snd alternatives))
+    };
+  constructorBranchWithNewtypes :: Maybe SType -> Set String -> DataEnv -> Int ->
                        SExpr ->
                        [] SExpr ->
                        [] MatchRow ->
                        [] SPattern -> String -> Fresh ((,) SAlternative ([] Int));
-  constructorBranch mode env column value values rows patterns name =
+  constructorBranchWithNewtypes mode newtypes env column value values rows patterns name =
     let {
       arities =
         concatMap
@@ -1243,7 +1380,7 @@ module Bootstrap.Surface where {
                let {
                  specialized = concatMap (specializeRow column value name arity) rows
                };
-               boundValueShared5 <- matrix mode env (replace column (map SVar names) values) specialized;
+               boundValueShared5 <- matrixWithNewtypes mode newtypes env (replace column (map SVar names) values) specialized;
                case boundValueShared5 of {
                  (,) body used ->
                    do {
@@ -1303,16 +1440,16 @@ module Bootstrap.Surface where {
     ScalarString x -> case b of { ScalarString y -> eqString x y; _ -> False };
     CharString x -> case b of { CharString y -> eqList eqInt x y; _ -> False }
   };
-  overloadedStringMatrix :: Maybe SType -> DataEnv -> Int -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
-  overloadedStringMatrix mode env column values rows =
+  overloadedStringMatrixWithNewtypes :: Maybe SType -> Set String -> DataEnv -> Int -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
+  overloadedStringMatrixWithNewtypes mode newtypes env column values rows =
     case rows of {
       [] -> freshFail "non-exhaustive patterns";
       (:) (MatchRow patterns body rowIndex) rest ->
         let { compareLiteral text equality conversion = do {
-            fallbackResult <- matrix mode env values rest;
+            fallbackResult <- matrixWithNewtypes mode newtypes env values rest;
             case fallbackResult of {
               (,) fallback usedRest -> do {
-                let { check yes no = matrix mode env values
+                let { check yes no = matrixWithNewtypes mode newtypes env values
                         ((:) (MatchRow (replace column ((:) wild []) patterns) yes rowIndex)
                           ((:) (MatchRow (replicate (length values) wild) no (-1)) []));
                       condition = SApp (SApp (referenceExpr equality) (index values column))
@@ -1404,12 +1541,12 @@ module Bootstrap.Surface where {
         };
       _ -> False
     };
-  literalBranch :: Maybe SType -> DataEnv -> Int -> [] SExpr -> [] MatchRow -> SPattern -> Fresh ((,) SExpr ([] Int));
-  literalBranch mode env column values rows literal =
+  literalBranchWithNewtypes :: Maybe SType -> Set String -> DataEnv -> Int -> [] SExpr -> [] MatchRow -> SPattern -> Fresh ((,) SExpr ([] Int));
+  literalBranchWithNewtypes mode newtypes env column values rows literal =
     let {
       value = index values column
     } in
-    matrix mode env (replace column [] values)
+    matrixWithNewtypes mode newtypes env (replace column [] values)
       (concatMap
          (\(MatchRow ps b i) ->
             let {
@@ -1419,22 +1556,22 @@ module Bootstrap.Surface where {
             then (:) (MatchRow (replace column [] ps) (bindPattern value p b) i) []
             else [])
          rows);
-  literalMatrix :: Maybe SType -> DataEnv -> Int ->
+  literalMatrixWithNewtypes :: Maybe SType -> Set String -> DataEnv -> Int ->
                    [] SExpr ->
                    [] MatchRow ->
                    [] MatchRow ->
                    [] SPattern ->
                    (SPattern -> Bool) ->
                    SExpr -> (SPattern -> SExpr) -> Fresh ((,) SExpr ([] Int));
-  literalMatrix mode env column values rows defaults patterns predicate equality literalValue =
+  literalMatrixWithNewtypes mode newtypes env column values rows defaults patterns predicate equality literalValue =
     if not (all predicate patterns)
     then freshFail "mixed literal pattern types"
     else do {
-           fallback <- matrix mode env (replace column [] values) defaults;
+           fallback <- matrixWithNewtypes mode newtypes env (replace column [] values) defaults;
            foldM
              (\((,) rest used) pattern ->
                 do {
-                  boundValueShared6 <- literalBranch mode env column values rows pattern;
+                  boundValueShared6 <- literalBranchWithNewtypes mode newtypes env column values rows pattern;
                   case boundValueShared6 of {
                     (,) body nextUsed ->
                       do {

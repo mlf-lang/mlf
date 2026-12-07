@@ -2891,8 +2891,8 @@ module MLF.Tests.SharedFrontend where {
       ["f a = a\n  %% 2", "f a = a %%\n  2"] &&
       all (\s -> isLeft (mlfParse s)) ["f a = a\n%% 2","f a = a %%\n2"]);
     check "source-only declaration boundary"
-      (all (\s -> isLeft (mlfParse s)) ["newtype N = N Int","data R = R { field :: Int }"] &&
-       all reject ["infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int"]);
+      (all (\s -> isLeft (mlfParse s)) ["data R = R { field :: Int }"] &&
+       all reject ["infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N Int"]);
     check "shared operators and fixities stay fixed" (all reject
       ["main = (1 +)","main = (+ 1)","a %% b = a","main = f . g","main = a <> b","main = a <$> b"]);
     let { lib = M.singleton "Ops" ((,) "Ops.emlf" (mlfHeader ++ "module Ops where { x %% y = x - y; (.) f g x = f (g x) }"));
@@ -3959,6 +3959,319 @@ module MLF.Tests.SharedFrontend where {
     check "compileProgram retains resolved infix AST when no Prelude rewrite is needed"
       (case primCompiled of { Right _ -> True; Left _ -> False })
   };
+  mlfWaveF2Pr3Checks :: IO ();
+  mlfWaveF2Pr3Checks = let {
+    parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+    compileWith mode mods text = C.compileModulesWithPrelude mode mods "Main.emlf" (mlfHeader ++ text);
+    containsText needle haystack =
+      let {
+        nLen = stringLength needle;
+        hLen = stringLength haystack;
+        scan i =
+          if i + nLen > hLen then False
+          else if Lexer.textStartsAt haystack i needle then True
+          else scan (i + 1)
+      } in scan 0;
+    expectPhase label mode mods text wantPhase needle = do {
+      result <- compileWith mode mods text;
+      case result of {
+        Left (CompileError p message) ->
+          check (label ++ " (" ++ message ++ ")")
+            (eqString (showPhase p) (showPhase wantPhase) &&
+             (eqString needle "" || containsText needle message));
+        Right _ -> check (label ++ " unexpectedly succeeded") False
+      }
+    };
+    showPhase p = case p of {
+      Parsing -> "Parsing";
+      ModuleResolution -> "ModuleResolution";
+      Inference -> "Inference";
+      _ -> "Other"
+    };
+    expectTermPanic label term needle = do {
+      state <- recursiveRight (label ++ " runtime data") (Runtime.prepare False term);
+      case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase term) of {
+        Left msg -> check (label ++ " (got: " ++ msg ++ ")") (eqString needle "" || containsText needle msg);
+        Right _ -> check (label ++ " unexpectedly succeeded instead of panicking") False
+      }
+    };
+    mlfPanic label text needle = do {
+      result <- compileWith ImplicitPrelude M.empty text;
+      case result of {
+        Left err -> check (label ++ " failed to compile: " ++ C.prettyError err) False;
+        Right compiled -> expectTermPanic label (C.compiledTerm compiled) needle
+      }
+    }
+  } in do {
+    -- 1. H2010 newtype bottom laws (all 6 core laws + nested/as/guard/do/let/Rank-2/recursive)
+    mlfScriptInt "newtype N = MkN Int\ncase panic \"bot\" of { MkN _ -> 42 }" 42;
+    mlfScriptInt "newtype N = MkN Int\ncase MkN (panic \"bot\") of { MkN _ -> 42 }" 42;
+    mlfPanic "seq (MkN (panic \"bot\")) diverges"
+      "newtype N = MkN Int\nseq (MkN (panic \"bot\")) 1" "bot";
+    mlfScriptInt "newtype N = MkN Int\nseq (MkN 1) 42" 42;
+    mlfPanic "case panic of { MkN 0 -> 1; _ -> 2 } diverges"
+      "newtype N = MkN Int\ncase panic \"bot\" of { MkN 0 -> 1; _ -> 2 }" "bot";
+    mlfScriptInt "newtype N = MkN Int\ncase MkN 1 of { MkN 0 -> 1; _ -> 42 }" 42;
+    mlfScriptInt "data Maybe a = Nothing | Just a\nnewtype N = MkN Int\ncase Just (panic \"bot\") of { Just (MkN _) -> 42; Nothing -> 0 }" 42;
+    mlfScriptInt "newtype N2 = N2 Int\nnewtype N1 = N1 N2\ncase panic \"bot\" of { N1 (N2 _) -> 42 }" 42;
+    mlfScriptInt "newtype N = MkN Int\ncase panic \"bot\" of { p@(MkN _) -> 42 }" 42;
+    mlfScriptInt "newtype N = MkN Int\nf (MkN x) | False = x\nf _ = 42\nf (panic \"bot\")" 42;
+    mlfScriptInt "newtype N = MkN Int\nf (MkN _) = 42\nf (panic \"bot\")" 42;
+    mlfScriptInt "newtype N = MkN Int\nlet { MkN _ = panic \"bot\" } in 42" 42;
+    mlfScriptInt
+      ("data Id a = Id a\nnewtype N = MkN Int\n" ++
+       "instance Functor Id where { fmap f (Id x) = Id (f x) }\n" ++
+       "instance Applicative Id where { pure = Id; (<*>) (Id f) (Id x) = Id (f x) }\n" ++
+       "instance Monad Id where { (>>=) (Id x) f = f x }\n" ++
+       "case (do { MkN _ <- Id (panic \"bot\"); pure 42 }) of { Id n -> n }") 42;
+    mlfScriptInt
+      ("newtype N = MkN Int\n" ++
+       "(\\(MkN _) (f :: forall a. a -> a) -> f 42) (panic \"bot\") (\\x -> x)") 42;
+    mlfScriptInt
+      ("newtype N = MkN Int\n" ++
+       "let f = MkN in case f (panic \"bot\") of { MkN _ -> 42 }") 42;
+    mlfPanic "first-class newtype constructor forces argument under seq"
+      "newtype N = MkN Int\nlet f = MkN in seq (f (panic \"bot\")) 1" "bot";
+    mlfScriptInt
+      ("newtype Loop = Loop Loop\n" ++
+       "let x = Loop x in case x of { Loop _ -> 42 }") 42;
+    mlfScriptInt
+      ("newtype Flag = Flag Bool\n" ++
+       "f x = case x of { Flag True -> 42; Flag False -> 0 }\n" ++
+       "f (Flag True)") 42;
+    expectPhase "non-exhaustive newtype match rejected" ImplicitPrelude M.empty
+      "newtype Flag = Flag Bool\nf x = case x of { Flag True -> 1 }\nf (Flag True)" Inference "non-exhaustive";
+
+    -- 2. Strict fields (!T) semantics (lazy vs strict, partial WHNF, higher-order, evaluation order)
+    mlfScriptInt "data P a b = P !a b\ncase P 42 (panic \"lazy\") of { P a _ -> a }" 42;
+    mlfPanic "strict field forces argument on saturated construction"
+      "data P a b = P !a b\ncase P (panic \"strict\") 2 of { P _ b -> b }" "strict";
+    mlfScriptInt "data P a b = P !a b\nseq (P (panic \"strict\")) 42" 42;
+    mlfPanic "first-class strict constructor forces argument"
+      "data Box a = Box !a\nlet mk = Box in case mk (panic \"ho-strict\") of { Box _ -> 1 }" "ho-strict";
+    mlfScriptInt
+      ("data Box a = Box !a\n" ++
+       "myMap f [] = []\n" ++
+       "myMap f (x : xs) = f x : myMap f xs\n" ++
+       "let xs = myMap Box [42, panic \"elem2\"] in case xs of { (Box n : _) -> n; _ -> 0 }") 42;
+    mlfPanic "strict constructor inside map forces second element on demand"
+      ("data Box a = Box !a\n" ++
+       "myMap f [] = []\n" ++
+       "myMap f (x : xs) = f x : myMap f xs\n" ++
+       "let xs = myMap Box [1, panic \"elem2\"] in case xs of { (_ : Box n : _) -> n; _ -> 0 }") "elem2";
+    mlfPanic "multi-strict constructor forces left-to-right"
+      "data Pair2 = Pair2 !Int !Int\ncase Pair2 (panic \"first\") (panic \"second\") of { Pair2 _ _ -> 0 }" "first";
+    mlfScriptInt
+      ("data EitherS a b = LeftS !a | RightS b\n" ++
+       "case RightS (panic \"lazy-r\") of { LeftS _ -> 0; RightS _ -> 42 }") 42;
+    mlfPanic "strict constructor in multi-constructor ADT forces payload"
+      ("data EitherS a b = LeftS !a | RightS b\n" ++
+       "case LeftS (panic \"strict-l\") of { LeftS _ -> 0; RightS _ -> 42 }") "strict-l";
+    mlfScriptInt
+      ("data Maybe a = Nothing | Just a\n" ++
+       "data Wrap a = Wrap !(Maybe a)\n" ++
+       "case Wrap (Just 42) of { Wrap (Just n) -> n; _ -> 0 }") 42;
+
+    -- 3. Type interactions: Rank-2 fields, unused quantifier, DataDeclK, deriving Eq, type synonyms, NoImplicitPrelude, private newtype
+    mlfScriptInt "newtype Poly = Poly (forall a. a -> a)\ncase Poly (\\x -> x) of { Poly f -> f 42 }" 42;
+    mlfScriptInt "data StrictPoly = StrictPoly !(forall a. a -> a) Int\ncase StrictPoly (\\x -> x) 42 of { StrictPoly f n -> f n }" 42;
+    mlfScriptInt "newtype Unused = Unused (forall a. Int)\ncase Unused 42 of { Unused n -> n }" 42;
+    mlfScriptInt
+      ("data Maybe a = Nothing | Just a\n" ++
+       "newtype Fix (f :: * -> *) = Fix (f (Fix f))\n" ++
+       "case Fix (Just (Fix Nothing)) of { Fix (Just (Fix Nothing)) -> 42; _ -> 0 }") 42;
+    mlfScriptInt
+      ("data Maybe a = Nothing | Just a\n" ++
+       "data HKStrict (f :: * -> *) a = HKStrict !(f a)\n" ++
+       "case HKStrict (Just 42) of { HKStrict (Just n) -> n; _ -> 0 }") 42;
+    mlfScriptInt
+      ("newtype Age = Age Int deriving Eq\n" ++
+       "if Age 42 == Age 42 && Age 1 /= Age 2 then 42 else 0") 42;
+    mlfScriptInt
+      ("data Point = Point !Int !Int deriving Eq\n" ++
+       "if Point 1 2 == Point 1 2 && Point 1 2 /= Point 1 3 then 42 else 0") 42;
+    mlfScriptInt
+      ("type MyInt = Int\n" ++
+       "newtype Age = Age MyInt\n" ++
+       "data Box = Box !MyInt\n" ++
+       "case (Age 20, Box 22) of { (Age a, Box b) -> a + b }") 42;
+    noPrelStrict <- compileWith NoImplicitPrelude M.empty
+      "newtype N a = MkN a\ndata B a = B !a\ncase (MkN 42, B 1) of { (MkN a, B _) -> a }";
+    case noPrelStrict of {
+      Right compiled -> groundLocalInt "NoImplicitPrelude newtype and strict field" (C.compiledTerm compiled) 42;
+      Left err -> check ("NoImplicitPrelude newtype and strict field: " ++ C.prettyError err) False
+    };
+    let {
+      privMod = unlines
+        [ "module PrivMod (run) where"
+        , "newtype Secret = Secret Int"
+        , "run :: Int"
+        , "run = case panic \"bot\" of { Secret _ -> 42 }"
+        ]
+    };
+    privCompiled <- compileWith ImplicitPrelude (M.fromList compareString [(,) "PrivMod" ((,) "PrivMod.emlf" (mlfHeader ++ privMod))])
+      "import PrivMod\nrun";
+    case privCompiled of {
+      Right compiled -> groundLocalInt "private unexported newtype remains lazy" (C.compiledTerm compiled) 42;
+      Left err -> check ("private unexported newtype remains lazy: " ++ C.prettyError err) False
+    };
+
+    -- 4. PR 2 P2-1 regression: synonym RHS with forall under outer forall avoids capture even when subst is empty
+    mlfScriptInt
+      ("type Poly = forall a. a -> a\n" ++
+       "f :: forall a. a -> Poly -> a\n" ++
+       "f x g = g x\n" ++
+       "f 42 (\\y -> y)") 42;
+
+    -- 5. Negative parse rejections (H2010 4.2.1 / 4.2.3 & syntax isolation)
+    expectPhase "newtype with strict bang rejected" ImplicitPrelude M.empty
+      "newtype N = MkN !Int\n1" Parsing "strictness annotations are not allowed";
+    expectPhase "newtype with multiple constructors rejected" ImplicitPrelude M.empty
+      "newtype N = A Int | B Int\n1" Parsing "exactly one constructor";
+    expectPhase "newtype with zero fields rejected" ImplicitPrelude M.empty
+      "newtype N = MkN\n1" Parsing "exactly one field";
+    expectPhase "newtype with two fields rejected" ImplicitPrelude M.empty
+      "newtype N = MkN Int Int\n1" Parsing "one field";
+    expectPhase "strictness bang inside nested type argument rejected" ImplicitPrelude M.empty
+      "data Maybe a = Nothing | Just a\ndata T = T (Maybe !Int)\n1" Parsing "";
+    expectPhase "strictness bang in type synonym rejected" ImplicitPrelude M.empty
+      "type S = !Int\n1" Parsing "";
+    check "shared-haskell-v1 rejects newtype and strict field bang"
+      (reject "newtype N = MkN Int\nmain = 1" &&
+       reject "data S = S !Int\nmain = 1");
+    check "legacy syntax never interprets newtype as mlf-haskell-v1 declaration"
+      (case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nnewtype 1\n" of {
+        Right m -> isEmptySourceFrontendDecls (Modules.sourceFrontendDecls m);
+        Left _ -> False
+      });
+
+    -- 6. Three-crate sealed .mlfci/.mlfco round-trip (CrateA -> CrateB -> CrateC)
+    pBuiltin <- recursiveRight "prepare builtin prelude for PR 3 crates" Artifact.builtinPrelude;
+    let {
+      pBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+      crateASrc = unlines
+        [ "module CrateA (Age(..), StrictBox(..), StrictPair(..), Hidden, mkHidden) where"
+        , "newtype Age = Age Int"
+        , "data StrictBox a = StrictBox !a"
+        , "data StrictPair a b = StrictPair !a b"
+        , "newtype Hidden = Hidden Int"
+        , "newtype Priv = Priv Int"
+        , "mkHidden :: Int -> Hidden"
+        , "mkHidden n = Hidden n"
+        ];
+      crateBSrc = unlines
+        [ "module CrateB (Age(..), StrictBox(..), StrictPair(..)) where"
+        , "import CrateA"
+        ];
+      crateCLazySrc = unlines
+        [ "module Main where"
+        , "import CrateB"
+        , "myMap f [] = []"
+        , "myMap f (x : xs) = f x : myMap f xs"
+        , "main = let"
+        , "  a = case panic \"bot\" of { Age _ -> 10 }"
+        , "  b = case Age (panic \"bot\") of { Age _ -> 10 }"
+        , "  c = seq (Age 1) 10"
+        , "  d = seq (StrictPair (panic \"ok-whnf\")) 10"
+        , "  xs = myMap StrictBox [2, panic \"unused\"]"
+        , "  e = case xs of { (StrictBox n : _) -> n; _ -> 0 }"
+        , "  in a + b + c + d + e"
+        ];
+      crateCNewtypeSeqPanicSrc = unlines
+        [ "module Main where"
+        , "import CrateB"
+        , "main = seq (Age (panic \"cross-nt-bot\")) 1"
+        ];
+      crateCStrictPanicSrc = unlines
+        [ "module Main where"
+        , "import CrateB"
+        , "main = case StrictBox (panic \"cross-strict-bot\") of { StrictBox _ -> 1 }"
+        ]
+    };
+    modA <- recursiveRight "parse PR 3 CrateA" (parseMod "CrateA" crateASrc);
+    builtA <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateA" "" [modA] pBase;
+    rootA <- recursiveRight "compile PR 3 CrateA" (mapLeft C.prettyError builtA);
+    let {
+      objA = Session.rootObject rootA;
+      ifaceA = Artifact.objectInterface objA;
+      frontA = Artifact.crateFrontend ifaceA
+    };
+    check "CrateA MLFCI-6 exports only exported-ctor newtypes and strict fields (no Hidden/Priv leakage)"
+      (length (Modules.frontendNewtypes frontA) == 1 &&
+       length (Modules.frontendStrictFields frontA) == 2);
+    textA <- recursiveRight "textual MLFCI-6 round-trip for PR 3 CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
+    check "PR 3 CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
+    wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
+    wireA <- recursiveRight "wire encode PR 3 CrateA" wireAEncoded;
+    readBackA <- Artifact.decodeInterfaceBytes wireA;
+    admittedA <- recursiveRight "wire decode PR 3 CrateA" readBackA;
+    check "PR 3 CrateA wire metadata round-trip matches" (Artifact.sameInterface ifaceA admittedA);
+    modB <- recursiveRight "parse PR 3 CrateB" (parseMod "CrateB" crateBSrc);
+    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB" "" [modB] ((,) "/crateA.mlfci" admittedA : pBase);
+    rootB <- recursiveRight "compile PR 3 CrateB" (mapLeft C.prettyError builtB);
+    let { objB = Session.rootObject rootB; ifaceB = Artifact.objectInterface objB };
+    let {
+      crateCDeps = [(,) "/crateB.mlfci" ifaceB, (,) "/crateA.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)]
+    };
+    modCLazy <- recursiveRight "parse PR 3 CrateC lazy" (parseMod "Main" crateCLazySrc);
+    builtCLazy <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateCLazy" "Main" [modCLazy] crateCDeps;
+    rootCLazy <- recursiveRight "compile PR 3 CrateC lazy" (mapLeft C.prettyError builtCLazy);
+    linkedCLazy <- recursiveRight "link PR 3 CrateC lazy"
+      (Artifact.linkObjects [Session.rootObject rootCLazy, objB, objA, pBuiltin] "crateCLazy");
+    groundLocalInt "3-crate sealed newtype bottom laws & strict WHNF/map" linkedCLazy 42;
+    modCNtPanic <- recursiveRight "parse PR 3 CrateC newtype seq panic" (parseMod "Main" crateCNewtypeSeqPanicSrc);
+    builtCNtPanic <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateCNtPanic" "Main" [modCNtPanic] crateCDeps;
+    rootCNtPanic <- recursiveRight "compile PR 3 CrateC newtype seq panic" (mapLeft C.prettyError builtCNtPanic);
+    linkedCNtPanic <- recursiveRight "link PR 3 CrateC newtype seq panic"
+      (Artifact.linkObjects [Session.rootObject rootCNtPanic, objB, objA, pBuiltin] "crateCNtPanic");
+    expectTermPanic "3-crate sealed seq (Age (panic)) diverges" linkedCNtPanic "cross-nt-bot";
+    modCStrictPanic <- recursiveRight "parse PR 3 CrateC strict panic" (parseMod "Main" crateCStrictPanicSrc);
+    builtCStrictPanic <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateCStrictPanic" "Main" [modCStrictPanic] crateCDeps;
+    rootCStrictPanic <- recursiveRight "compile PR 3 CrateC strict panic" (mapLeft C.prettyError builtCStrictPanic);
+    linkedCStrictPanic <- recursiveRight "link PR 3 CrateC strict panic"
+      (Artifact.linkObjects [Session.rootObject rootCStrictPanic, objB, objA, pBuiltin] "crateCStrictPanic");
+    expectTermPanic "3-crate sealed StrictBox (panic) diverges" linkedCStrictPanic "cross-strict-bot";
+
+    -- 7. Persistent FileQueries incremental cache invalidation across data <-> newtype toggle (pattern-only consumer)
+    let {
+      toggleCacheDir = "/tmp/mlf-shared-frontend-pr3-newtype-cache";
+      toggleDataSrc = unlines
+        [ "module Main where"
+        , "data ToggleN = ToggleMkN Int"
+        , "f :: ToggleN -> Int"
+        , "f x = case x of { ToggleMkN _ -> 42 }"
+        , "main = f (panic \"toggle-bot\")"
+        ];
+      toggleNewtypeSrc = unlines
+        [ "module Main where"
+        , "newtype ToggleN = ToggleMkN Int"
+        , "f :: ToggleN -> Int"
+        , "f x = case x of { ToggleMkN _ -> 42 }"
+        , "main = f (panic \"toggle-bot\")"
+        ]
+    };
+    _ <- Query.cacheCommand ["/bin/rm", "-rf", toggleCacheDir];
+    modToggleData1 <- recursiveRight "parse cache toggle data 1" (parseMod "Main" toggleDataSrc);
+    builtToggleData1 <- Session.compileSourceRoot (Session.FileQueries toggleCacheDir) ImplicitPrelude "cacheToggle" "Main" [modToggleData1] pBase;
+    rootToggleData1 <- recursiveRight "compile cache toggle data 1" (mapLeft C.prettyError builtToggleData1);
+    linkedToggleData1 <- recursiveRight "link cache toggle data 1"
+      (Artifact.linkObjects [Session.rootObject rootToggleData1, pBuiltin] "cacheToggle");
+    expectTermPanic "persistent cache initial data ToggleN is strict" linkedToggleData1 "toggle-bot";
+    modToggleNt <- recursiveRight "parse cache toggle newtype" (parseMod "Main" toggleNewtypeSrc);
+    builtToggleNt <- Session.compileSourceRoot (Session.FileQueries toggleCacheDir) ImplicitPrelude "cacheToggle" "Main" [modToggleNt] pBase;
+    rootToggleNt <- recursiveRight "compile cache toggle newtype" (mapLeft C.prettyError builtToggleNt);
+    linkedToggleNt <- recursiveRight "link cache toggle newtype"
+      (Artifact.linkObjects [Session.rootObject rootToggleNt, pBuiltin] "cacheToggle");
+    groundLocalInt "persistent cache invalidates data -> newtype toggle" linkedToggleNt 42;
+    modToggleData2 <- recursiveRight "parse cache toggle data 2" (parseMod "Main" toggleDataSrc);
+    builtToggleData2 <- Session.compileSourceRoot (Session.FileQueries toggleCacheDir) ImplicitPrelude "cacheToggle" "Main" [modToggleData2] pBase;
+    rootToggleData2 <- recursiveRight "compile cache toggle data 2" (mapLeft C.prettyError builtToggleData2);
+    linkedToggleData2 <- recursiveRight "link cache toggle data 2"
+      (Artifact.linkObjects [Session.rootObject rootToggleData2, pBuiltin] "cacheToggle");
+    expectTermPanic "persistent cache invalidates newtype -> data toggle" linkedToggleData2 "toggle-bot";
+    _ <- Query.cacheCommand ["/bin/rm", "-rf", toggleCacheDir];
+    ioReturn ()
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -3973,6 +4286,7 @@ module MLF.Tests.SharedFrontend where {
       mlfWaveF1bGuardChecks;
       mlfWaveF2Pr1Checks;
       mlfWaveF2Pr2Checks;
+      mlfWaveF2Pr3Checks;
       mlfIdentityChecks;
       mlfScopeChecks;
       mlfAuditChecks;

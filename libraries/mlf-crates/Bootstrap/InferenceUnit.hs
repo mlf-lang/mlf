@@ -323,21 +323,28 @@ module Bootstrap.InferenceUnit where {
   -- A script exports the type of its final expression at its use site.
   -- Inferring it inside an unused let can default an otherwise free
   -- instance argument to bot before the expression is generalized.
-  compileNamedOpenGroup scriptEntry name dependencies datatypes members = case (,) scriptEntry members of {
+  compileNamedOpenGroup = compileNamedOpenGroupWithNewtypes S.empty;
+  compileNamedOpenGroupWithNewtypes newtypes scriptEntry name dependencies datatypes members = case (,) scriptEntry members of {
     (,) (Just entry) [((,,) n Nothing rhs)] -> if eqString n entry then do {
-      (,) externalTypes lowered <- prepareNamedBody dependencies datatypes members rhs;
+      (,) externalTypes lowered <- prepareNamedBodyWithNewtypes newtypes dependencies datatypes members rhs;
       (,,) declarations parameters body <- compileGroupBody externalTypes lowered;
       let { fresh = 1 + Separate.maximumTermIdentity
               (foldl (\largest pair -> max largest (X.nameId (fst pair))) 0 parameters) body };
       checkGroupBody members ((,,) declarations parameters (XLet (XName fresh entry) body (XConstructor "()" [])))
-    } else compileOpenGroup name dependencies datatypes members;
-    _ -> compileOpenGroup name dependencies datatypes members
+    } else compileOpenGroupWithNewtypes newtypes name dependencies datatypes members;
+    _ -> compileOpenGroupWithNewtypes newtypes name dependencies datatypes members
   };
-  prepareNamedGroup dependencies datatypes members = do {
+  compileOpenGroupWithNewtypes newtypes name dependencies datatypes members = do {
+    (,) externalTypes lowered <- prepareNamedGroupWithNewtypes newtypes dependencies datatypes members;
+    finishOpenGroup externalTypes members lowered
+  };
+  prepareNamedGroup = prepareNamedGroupWithNewtypes S.empty;
+  prepareNamedGroupWithNewtypes newtypes dependencies datatypes members = do {
       body <- Surface.bindValues members (SConstructor "()");
-      prepareNamedBody dependencies datatypes members body
+      prepareNamedBodyWithNewtypes newtypes dependencies datatypes members body
   };
-  prepareNamedBody dependencies datatypes members body = do {
+  prepareNamedBody = prepareNamedBodyWithNewtypes S.empty;
+  prepareNamedBodyWithNewtypes newtypes dependencies datatypes members body = do {
       ensure (not (null members)) "cannot infer an empty declaration group";
       externalTypes <- foldM mergeExternal M.empty (concatMap Separate.unitBindings dependencies);
       traverseEither
@@ -350,11 +357,12 @@ module Bootstrap.InferenceUnit where {
         -- source qualifications here would insert the managed argument twice.
         externals = M.map (Separate.sourceSchemeIn M.empty False) externalTypes
       };
-      lowered <- Classes.lowerSeparateClasses externals [] (SProgram datatypes body);
+      lowered <- Classes.lowerSeparateClassesUsing (Surface.lowerSurfaceWithNewtypes newtypes) M.empty externals [] (SProgram datatypes body);
       Right ((,) externalTypes lowered)
   };
   compileOpenGroupIndexed = compileOpenGroupIndexedWith Surface.bindIndexedMembers;
-  compileOpenGroupIndexedWith = compileIndexedUsing (\_ -> finishOpenGroupWith Compiler.finishCompilation);
+  compileOpenGroupIndexedWith = compileOpenGroupIndexedWithNewtypes S.empty;
+  compileOpenGroupIndexedWithNewtypes newtypes = compileIndexedUsingWithNewtypes newtypes (\_ -> finishOpenGroupWith Compiler.finishCompilation);
   -- The file pass supplies members lowered against one resolver snapshot.
   compileFileGroupIndexedWith = compileIndexedUsing finishFileGroup;
   finishFileGroup = finishFileGroupIn Nothing;
@@ -381,24 +389,30 @@ module Bootstrap.InferenceUnit where {
   -- checked fragment, not from a second attempt against the same source.
   data IndexedInferenceRoute = IndexedSpecialized | IndexedSignedGround |
     IndexedSignedRecursion | IndexedMixedForwarder | IndexedOrdinary;
-  compileIndexedUsing = compileIndexedIn Nothing;
+  compileIndexedUsing = compileIndexedUsingWithNewtypes S.empty;
+  compileIndexedUsingWithNewtypes newtypes = compileIndexedInWithNewtypes newtypes Nothing;
   compileFileGroupIn = compileFileGroupWith False;
-  compileFileGroupWith groundOnly = compileFileGroupRoutingWith groundOnly (\_ fragment -> fragment);
+  compileFileGroupWith groundOnly = compileFileGroupWithNewtypes S.empty groundOnly;
+  compileFileGroupWithNewtypes newtypes groundOnly = compileFileGroupRoutingWithNewtypes newtypes groundOnly (\_ fragment -> fragment);
   compileFileGroupRoutingIn = compileFileGroupRoutingWith False;
-  compileFileGroupRoutingWith groundOnly report env =
-    compileIndexedRoutingIn report (Just env) (finishFileGroupWith groundOnly (Just env));
-  compileIndexedIn = compileIndexedRoutingIn (\_ fragment -> fragment);
-  compileIndexedRoutingIn report known finish bindMembers name parameters datatypes members =
+  compileFileGroupRoutingWith groundOnly = compileFileGroupRoutingWithNewtypes S.empty groundOnly;
+  compileFileGroupRoutingWithNewtypes newtypes groundOnly report env =
+    compileIndexedRoutingInWithNewtypes newtypes report (Just env) (finishFileGroupWith groundOnly (Just env));
+  compileIndexedIn = compileIndexedInWithNewtypes S.empty;
+  compileIndexedInWithNewtypes newtypes = compileIndexedRoutingInWithNewtypes newtypes (\_ fragment -> fragment);
+  compileIndexedRoutingIn = compileIndexedRoutingInWithNewtypes S.empty;
+  compileIndexedRoutingInWithNewtypes newtypes report known finish bindMembers name parameters datatypes members =
     case signedApplicationGroupIn known parameters datatypes members of {
       Right fragment -> Right (report IndexedSpecialized fragment);
-      Left _ -> compileElaboratedRoutingIn report known finish bindMembers parameters datatypes members
+      Left _ -> compileElaboratedRoutingInWithNewtypes newtypes report known finish bindMembers parameters datatypes members
     };
   compileElaboratedGroup = compileElaboratedGroupWith Surface.bindIndexedMembers;
   compileElaboratedGroupWith = compileElaboratedUsing (\_ -> finishOpenGroupWith Compiler.finishCompilation);
   compileElaboratedUsing = compileElaboratedIn Nothing;
   compileElaboratedIn = compileElaboratedRoutingIn (\_ fragment -> fragment);
-  compileElaboratedRoutingIn report known finish bindMembers parameters datatypes members = do {
-    (,) externalTypes lowered <- prepareIndexedGroupIn known bindMembers parameters datatypes members;
+  compileElaboratedRoutingIn = compileElaboratedRoutingInWithNewtypes S.empty;
+  compileElaboratedRoutingInWithNewtypes newtypes report known finish bindMembers parameters datatypes members = do {
+    (,) externalTypes lowered <- prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members;
     case monomorphicIndexedIn known parameters members lowered of {
       Right fragment -> Right (report IndexedSpecialized fragment);
       Left _ -> case signedDataGroupIn known parameters members lowered of {
@@ -2617,7 +2631,8 @@ module Bootstrap.InferenceUnit where {
   };
   prepareIndexedGroup = prepareIndexedGroupWith Surface.bindIndexedMembers;
   prepareIndexedGroupWith = prepareIndexedGroupIn Nothing;
-  prepareIndexedGroupIn known bindMembers parameters datatypes members = do {
+  prepareIndexedGroupIn = prepareIndexedGroupInWithNewtypes S.empty;
+  prepareIndexedGroupInWithNewtypes newtypes known bindMembers parameters datatypes members = do {
     ensure (not (null members)) "cannot infer an empty declaration group";
     let { parameterIds = M.fromList compareString (map (\((,,) i n _) -> (,) n i) parameters) };
     externalTypes <- foldM mergeExternal M.empty (map (\((,,) _ n ty) -> (,) n ty) parameters);
@@ -2629,10 +2644,10 @@ module Bootstrap.InferenceUnit where {
     body <- bindMembers (map (factorUnaryMember parameters) members) (SConstructor "()");
     let { externals = M.map (Separate.sourceSchemeIn M.empty False) externalTypes };
     let { lower program = case known of {
-      Nothing -> Surface.lowerSurface program;
+      Nothing -> Surface.lowerSurfaceWithNewtypes newtypes program;
       Just _ -> do {
         env <- Open.environmentUsing known datatypes;
-        Surface.lowerSurfaceIn (Open.dataEnvironment env) program
+        Surface.lowerSurfaceInWithNewtypes newtypes (Open.dataEnvironment env) program
       }
     } };
     lowered <- Classes.lowerSeparateClassesUsing lower M.empty externals [] (SProgram datatypes body);

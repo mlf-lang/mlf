@@ -8,6 +8,7 @@ module Bootstrap.CrateGraph where {
   import Bootstrap.Types;
   import Bootstrap.Std;
   import qualified Bootstrap.Map as M;
+  import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.Data as D;
   import qualified Bootstrap.Separate as Separate;
@@ -303,17 +304,27 @@ module Bootstrap.CrateGraph where {
         }
       }
   };
-  demandInputs scope initial ids declarations session = do {
+  demandInputs newtypes scope initial ids declarations session = do {
     bindings <- demandBindings scope initial ids session;
     case bindings of { Left e -> ioReturn (Left e); Right ready ->
-      recordDatatypes (filter (\d -> not (M.member compareString (datatypeKey (D.datatypeName d)) (G.currentNodes ready))) declarations) ready }
+      recordDatatypes newtypes (filter (\d -> not (M.member compareString (datatypeKey (D.datatypeName d)) (G.currentNodes ready))) declarations) ready }
   };
-  recordDatatypes values session = case values of {
+  datatypeInputValue newtypes declaration =
+    let {
+      base = Open.declarationValue declaration;
+      isNewtype =
+        not (Set.null newtypes) &&
+        case D.datatypeConstructors declaration of {
+          (:) ctor [] -> Set.member compareString (D.constructorName ctor) newtypes;
+          _ -> False
+        }
+    } in if isNewtype then W.VNode 428 [base] else base;
+  recordDatatypes newtypes values session = case values of {
     [] -> ioReturn (Right session);
     (:) declaration rest -> do {
-      let { wanted = datatypeKey (D.datatypeName declaration); value = Open.declarationValue declaration };
+      let { wanted = datatypeKey (D.datatypeName declaration); value = datatypeInputValue newtypes declaration };
       recorded <- recordInput wanted value session;
-      case recorded of { Left e -> ioReturn (Left e); Right final -> recordDatatypes rest final }
+      case recorded of { Left e -> ioReturn (Left e); Right final -> recordDatatypes newtypes rest final }
     }
   };
   requireNodes wanted session = traverseEither (\identity ->
@@ -1141,7 +1152,7 @@ module Bootstrap.CrateGraph where {
       Right ((,,,) plan inventory checked steps)
     } of {
       Left e -> ioReturn (Left e);
-      Right ((,,,) plan inventory checked steps) -> startGroupWith Nothing begin owned occurrences declarationReads selectData verify crateId compilerHash
+      Right ((,,,) plan inventory checked steps) -> startGroupWith (Source.planNewtypes plan) Nothing begin owned occurrences declarationReads selectData verify crateId compilerHash
         "source" inventory (Source.planData plan) checked steps
     };
   -- The already-lowered fallback has no unsigned-root evidence finalization.
@@ -1197,15 +1208,15 @@ module Bootstrap.CrateGraph where {
     };
     Right ((,,) inventory checked (map (\ids -> (,) ids (prepare ids)) grouped))
   } of { Left e -> ioReturn (Left e); Right ((,,) inventory checked steps) ->
-    startGroupWith scriptEntry begin False (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False)
+    startGroupWith Set.empty scriptEntry begin False (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False)
       Q.requiredDataIn verify crateId compilerHash (case scriptEntry of { Nothing -> "lowered"; Just _ -> "script-expression" }) inventory datatypes checked steps
   };
   start = startWithData Q.requiredDataIn;
   startWithData = startUsing (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False);
   startUsing = startGroupUsing False;
   startGroupUsing owned occurrences declarationReads selectData verify crateId compilerHash directory =
-    startGroupWith Nothing (openFileQueries directory) owned occurrences declarationReads selectData verify crateId compilerHash;
-  startGroupWith scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do {
+    startGroupWith Set.empty Nothing (openFileQueries directory) owned occurrences declarationReads selectData verify crateId compilerHash;
+  startGroupWith newtypes scriptEntry begin owned occurrences declarationReads selectData verify crateId compilerHash flavor inventory datatypes contracts groups = do {
         statistics <- G.profile;
         graphStarted <- G.clock statistics;
         auditSetting <- getEnv "MLF_QUERY_SEMANTIC_AUDIT";
@@ -1214,14 +1225,14 @@ module Bootstrap.CrateGraph where {
         case started of { Left e -> ioReturn (Left e); Right session -> do {
           let { initial = Source.checkedIndexed contracts };
           G.elapsed statistics 0 graphStarted;
-          runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify (eqString auditSetting "1") (Separate.compactOpenGroupName crateId) inventory initial ((,) Nothing Nothing) groups
+          runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify (eqString auditSetting "1") (Separate.compactOpenGroupName crateId) inventory initial ((,) Nothing Nothing) groups
             (State session contracts (InferenceCaches M.empty M.empty M.empty Nothing Nothing Nothing) [] 0 0 [] statistics)
         } }
     };
   runGroups verify audit crateId = runGroupsWithOwner verify audit (Separate.compactOpenGroupName crateId);
   runGroupsWithOwner = runGroupsUsing Q.requiredDataIn;
   runGroupsUsing = runGroupsReading (Dependency.valueOccurrences True) (Dependency.valueOccurrences True False);
-  runGroupsReading = runCheckedGroups Nothing False;
+  runGroupsReading = runCheckedGroups Set.empty Nothing False;
   data CheckedRoute = OrdinaryCheck | SharedArgumentCheck | GroupedRootCheck | GroundDispatchCheck | LocalEvidenceCheck;
   data CheckedStep = ReplayOrdinary |
     RefinedSteps ([] ((,) ([] (V.Index Declaration)) (Source.CheckedContracts -> Either String Source.PreparedGroup))) |
@@ -1230,12 +1241,12 @@ module Bootstrap.CrateGraph where {
   -- errors remain errors on both paths. A rejected step never returns its
   -- session or its pending raw/evidence payloads to the caller.
   rejectedStep trial message = if trial then ioReturn (Right ReplayOrdinary) else ioReturn (Left message);
-  runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes groups state = case groups of {
+  runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes groups state = case groups of {
     [] -> ioReturn (Right state);
     (:) ((,) owners prepare) rest -> case state of {
       State _ contracts _ _ _ _ _ _ -> let {
         readGroup input = bindEither (prepare input) (Source.slotPreparedWith (occurrences False) contracts owners);
-        step = runOneCheckedGroup scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state;
+        step = runOneCheckedGroup newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state;
         try route candidate fallback = do {
           result <- step route candidate;
           case result of { Right ReplayOrdinary -> fallback; _ -> ioReturn result }
@@ -1277,14 +1288,14 @@ module Bootstrap.CrateGraph where {
         case result of {
           Left e -> ioReturn (Left e);
           Right ReplayOrdinary -> ioReturn (Left "ordinary checking requested a replay");
-          Right (RefinedSteps steps) -> runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes (append steps rest) state;
-          Right (CheckedStep hashes next) -> runCheckedGroups scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
+          Right (RefinedSteps steps) -> runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes (append steps rest) state;
+          Right (CheckedStep hashes next) -> runCheckedGroups newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial hashes rest next
         }
       }
     }
   };
 
-  runOneCheckedGroup scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route ((,) slots prepared) =
+  runOneCheckedGroup newtypes scriptEntry owned occurrences declarationReads selectData verify audit groupName inventory initial scopeHashes owners state route ((,) slots prepared) =
     let { trial = case route of { OrdinaryCheck -> False; _ -> True };
           grouped = case route of { GroupedRootCheck -> True; _ -> False };
           argumentTrial = case route of { SharedArgumentCheck -> True; _ -> False };
@@ -1301,7 +1312,7 @@ module Bootstrap.CrateGraph where {
               rawKey = groupKey InferQuery slots };
             graphStarted <- G.clock statistics;
             source <- do {
-              demanded <- demandInputs scope initial (append (Source.candidateIds slots) (Source.parameterIds slots)) declarations session;
+              demanded <- demandInputs newtypes scope initial (append (Source.candidateIds slots) (Source.parameterIds slots)) declarations session;
               case demanded of { Left e -> ioReturn (Left e); Right current ->
                 preparedInputFor owned (Q.referenceTableReading (occurrences True)) preparedCache slots prepared current }
             };
@@ -1370,8 +1381,8 @@ module Bootstrap.CrateGraph where {
                         inferStarted <- G.clock statistics;
                         let { hit = case cached of { Right _ -> True; Left _ -> False };
                           bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads);
-                          compiler = if owned then Inference.compileFileGroupWith unsignedLocalTrial env (bind Dependency.fileLastDeclarationOccurrences)
-                            else Inference.compileOpenGroupIndexedWith (bind declarationReads);
+                          compiler = if owned then Inference.compileFileGroupWithNewtypes newtypes unsignedLocalTrial env (bind Dependency.fileLastDeclarationOccurrences)
+                            else Inference.compileOpenGroupIndexedWithNewtypes newtypes (bind declarationReads);
                           compile = compileIndexedMemoUsing compiler;
                           raw = case cached of {
                             Right fragment -> Right ((,) fragment templates);
@@ -1385,7 +1396,7 @@ module Bootstrap.CrateGraph where {
                                   members <- indexed;
                                   compile (Left reason) templates group currentParameters declarations members
                                 }
-                              } else mapEither (\fragment -> (,) fragment templates) (Inference.compileNamedOpenGroup scriptEntry group
+                              } else mapEither (\fragment -> (,) fragment templates) (Inference.compileNamedOpenGroupWithNewtypes newtypes scriptEntry group
                                 [Q.dependencyInterface (Source.groupBindings prepared)] declarations (Source.groupMembers prepared));
                               restored <- if grouped then Source.restoreRootDictionarySpine prepared (fst inferredResult)
                                 else Right (fst inferredResult);

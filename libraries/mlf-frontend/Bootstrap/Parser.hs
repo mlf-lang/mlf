@@ -17,7 +17,8 @@ module Bootstrap.Parser where {
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Map as M;
   data Top =
-    DataTop DataDecl ([] SInstanceDecl) |
+    DataTop DataDecl ([] SInstanceDecl) ([] ((,) String ([] Bool))) |
+    NewtypeTop DataDecl ([] SInstanceDecl) ((,) String String) |
     ClassTop SClassDecl ([] FixityDecl) |
     InstanceTop SInstanceDecl |
     ValueTop Value |
@@ -364,10 +365,26 @@ module Bootstrap.Parser where {
                       _ -> []
                     })
                  declarations;
+             newtypes =
+               concatMap
+                 (\d ->
+                    case d of {
+                      NewtypeTop _ _ pair -> (:) pair [];
+                      _ -> []
+                    })
+                 declarations;
+             strictFields =
+               concatMap
+                 (\d ->
+                    case d of {
+                      DataTop _ _ stricts -> stricts;
+                      _ -> []
+                    })
+                 declarations;
              frontendDecls =
-               if (null fixities && null synonyms)
+               if (null fixities && (null synonyms && (null newtypes && null strictFields)))
                then emptySourceFrontendDecls
-               else SourceFrontendDecls fixities synonyms [] [] [] []
+               else SourceFrontendDecls fixities synonyms newtypes strictFields [] []
            };
            if (hasHeader && hasBody)
            then pFail "named modules contain declarations only; define main for the entry point"
@@ -385,7 +402,8 @@ module Bootstrap.Parser where {
                      (concatMap
                         (\d ->
                            case d of {
-                             DataTop a _ -> (:) a [];
+                             DataTop a _ _ -> (:) a [];
+                             NewtypeTop a _ _ -> (:) a [];
                              _ -> []
                            })
                         declarations)
@@ -399,7 +417,8 @@ module Bootstrap.Parser where {
                      (concatMap
                         (\d ->
                            case d of {
-                             DataTop _ derived -> derived;
+                             DataTop _ derived _ -> derived;
+                             NewtypeTop _ derived _ -> derived;
                              InstanceTop a -> (:) a [];
                              _ -> []
                            })
@@ -451,12 +470,15 @@ module Bootstrap.Parser where {
   topDeclaration = topDeclarationWith equationExpression;
   topDeclarationWith rhs =
     pChoices
-      ((:) (pMap (\((,) decl derived) -> DataTop decl derived) dataDeclaration)
-         ((:) (pMap (\((,) decl fs) -> ClassTop decl fs) classDeclaration)
-            ((:) (pMap InstanceTop instanceDeclaration)
-               ((:) (byMlfHaskell (pMap TypeTop typeSynonymDeclaration) (pFail "type synonyms are outside shared-haskell-v1"))
-                  ((:) (byMlfHaskell (pMap FixityTop fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
-                     ((:) (pMap ValueTop (valueDeclarationWith rhs)) []))))));
+      ((:) (pMap (\((,,) decl derived stricts) -> DataTop decl derived stricts) dataDeclaration)
+         ((:) (byMlfHaskell
+                 (pMap (\((,,) decl derived pair) -> NewtypeTop decl derived pair) newtypeDeclaration)
+                 (pFail "newtype declarations are outside shared-haskell-v1"))
+            ((:) (pMap (\((,) decl fs) -> ClassTop decl fs) classDeclaration)
+               ((:) (pMap InstanceTop instanceDeclaration)
+                  ((:) (byMlfHaskell (pMap TypeTop typeSynonymDeclaration) (pFail "type synonyms are outside shared-haskell-v1"))
+                     ((:) (byMlfHaskell (pMap FixityTop fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
+                        ((:) (pMap ValueTop (valueDeclarationWith rhs)) [])))))));
   fixityDeclaration :: Parser FixityDecl;
   fixityDeclaration =
     do {
@@ -1949,7 +1971,16 @@ module Bootstrap.Parser where {
   declarationIdentifier :: Parser String;
   declarationIdentifier =
     pChoices ((:) upperIdentifier ((:) (pToken "True") ((:) (pToken "False") [])));
-  dataDeclaration :: Parser ((,) DataDecl ([] SInstanceDecl));
+  fieldWithStrict :: Parser ((,) Bool Field);
+  fieldWithStrict =
+    byMlfHaskell
+      (do {
+         strict <- pOption False (pMap (\_ -> True) (pToken "!"));
+         field <- fieldAtom;
+         pPure ((,) strict field)
+       })
+      (pMap ((,) False) fieldAtom);
+  dataDeclaration :: Parser ((,,) DataDecl ([] SInstanceDecl) ([] ((,) String ([] Bool))));
   dataDeclaration =
     do {
       pToken "data";
@@ -1963,14 +1994,22 @@ module Bootstrap.Parser where {
       then pFail ("unexpected reserved word " ++ next)
       else pPure ();
       pToken "=";
-      constructors <-
+      constructorRows <-
         pSepBy1
           (do {
              n <- declarationIdentifier;
-             fields <- pMany fieldAtom;
-             pPure (ConstructorDecl n fields)
+             fields <- pMany fieldWithStrict;
+             let {
+               bits = map fst fields;
+               strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else []
+             };
+             pPure ((,) (ConstructorDecl n (map snd fields)) strictEntry)
            })
           (pToken "|");
+      let {
+        constructors = map fst constructorRows;
+        strictFields = concatMap snd constructorRows
+      };
       derivedNames <- byMlfHaskell derivingClause (pPure []);
       let {
         decl =
@@ -1985,7 +2024,45 @@ module Bootstrap.Parser where {
           else DataDeclK name parameters constructors
       };
       derived <- pEither (buildDerivedInstances name parameters constructors derivedNames);
-      pPure ((,) decl derived)
+      pPure ((,,) decl derived strictFields)
+    };
+  newtypeDeclaration :: Parser ((,,) DataDecl ([] SInstanceDecl) ((,) String String));
+  newtypeDeclaration =
+    do {
+      pToken "newtype";
+      name <- declarationIdentifier;
+      parameters <- pMany parameter;
+      state <- pState;
+      let {
+        next = tokenText (stateToken state)
+      };
+      if elem eqString next reservedWords
+      then pFail ("unexpected reserved word " ++ next)
+      else pPure ();
+      pToken "=";
+      ctor <- declarationIdentifier;
+      bang <- pOptional (pToken "!");
+      when (isJust bang) (pFail "strictness annotations are not allowed in newtype declarations");
+      field <- pChoice fieldAtom (pFail "newtype constructor requires exactly one field");
+      pChoice
+        (pLook (pChoices ((:) (pToken "deriving") ((:) (pToken ";") ((:) (pToken "}") [])))))
+        (pFail "newtype declarations must have exactly one constructor with one field");
+      derivedNames <- derivingClause;
+      let {
+        constructors = (:) (ConstructorDecl ctor ((:) field [])) [];
+        decl =
+          if all
+               (\((,) _ k) ->
+                  case k of {
+                    Star -> True;
+                    _ -> False
+                  })
+               parameters
+          then DataDecl name (map (\((,) n _) -> n) parameters) constructors
+          else DataDeclK name parameters constructors
+      };
+      derived <- pEither (buildDerivedInstances name parameters constructors derivedNames);
+      pPure ((,,) decl derived ((,) name ctor))
     };
   derivingClause :: Parser ([] String);
   derivingClause =
