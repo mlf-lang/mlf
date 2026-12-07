@@ -7,11 +7,46 @@ module Package.OS where {
   import Bootstrap.Types;
   import qualified Bootstrap.Std as S;
   import qualified Bootstrap.Host as Host;
+  data CaughtError = FatalError String | RawIOError IOError;
+  fatalPrefix :: String;
+  fatalPrefix = "MLF_FATAL_ERROR:";
+  restoreCatchFatal :: String -> IO ();
+  restoreCatchFatal previous =
+    if eqString previous ""
+    then unsetEnv "MLF_INTERNAL_CATCH_FATAL"
+    else setEnv "MLF_INTERNAL_CATCH_FATAL" previous;
   fatal :: forall a. String -> IO a;
   fatal message =
     do {
-      putErr ("mlfpkg: " ++ (message ++ "\n"));
-      exitWith 1
+      catching <- getEnv "MLF_INTERNAL_CATCH_FATAL";
+      if eqString catching "1"
+      then ioError (userError (textToChars (fatalPrefix ++ message)))
+      else do {
+             putErr ("mlfpkg: " ++ (message ++ "\n"));
+             exitWith 1
+           }
+    };
+  catchAnyFatal :: forall a. IO a -> IO (Either CaughtError a);
+  catchAnyFatal action =
+    do {
+      previous <- getEnv "MLF_INTERNAL_CATCH_FATAL";
+      setEnv "MLF_INTERNAL_CATCH_FATAL" "1";
+      catchIOError
+        (do {
+           value <- action;
+           restoreCatchFatal previous;
+           ioReturn (Right value)
+         })
+        (\error ->
+           do {
+             restoreCatchFatal previous;
+             let {
+               message = textFromChars (ioeGetErrorString error)
+             };
+             if starts fatalPrefix message
+             then ioReturn (Left (FatalError (drop (stringLength fatalPrefix) message)))
+             else ioReturn (Left (RawIOError error))
+           })
     };
   require condition message = if condition then ioReturn () else fatal message;
   starts prefix text =
@@ -186,6 +221,7 @@ module Package.OS where {
       }
     }
   };
+  exec :: String -> [] String -> String -> String -> String -> Int -> IO Int;
   exec cwd argv input output errors timeout =
     do {
       require ((timeout > 0) && (timeout <= 2147483647)) "invalid process timeout";
@@ -195,8 +231,19 @@ module Package.OS where {
         "NUL in process argument";
       timed <- timedArguments argv;
       command <- hostArguments timed;
-      runProcess cwd
-        (pack ((:) (showInt timeout) ((:) input ((:) output ((:) errors command)))))
+      previous <- getEnv "MLF_INTERNAL_CATCH_FATAL";
+      if eqString previous "" then ioReturn () else unsetEnv "MLF_INTERNAL_CATCH_FATAL";
+      code <-
+        catchIOError
+          (runProcess cwd
+             (pack ((:) (showInt timeout) ((:) input ((:) output ((:) errors command))))))
+          (\error ->
+             do {
+               restoreCatchFatal previous;
+               ioError error
+             });
+      restoreCatchFatal previous;
+      ioReturn code
     };
   run cwd argv =
     do {
@@ -236,7 +283,13 @@ module Package.OS where {
         "invalid temporary directory";
       ioReturn path
     };
-  mkdir path = run "" ((:) "/bin/mkdir" ((:) "-p" ((:) path [])));
+  mkdir path =
+    do {
+      present <- directoryExists path;
+      if present
+      then ioReturn ()
+      else run "" ((:) "/bin/mkdir" ((:) "-p" ((:) path [])))
+    };
   copy source destination =
     do {
       mkdir (parent destination);
