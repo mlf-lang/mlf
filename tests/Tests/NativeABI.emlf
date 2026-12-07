@@ -246,10 +246,96 @@ nursery = H.withScratch (\directory -> do
   profileBinary <- compile directory "tests/native/runtime_nursery.c" macros
   runNursery directory profileBinary (O.words "MLF_GC_VERIFY=1")) profiles)
 
+intBitwiseInline :: IO ()
+intBitwiseInline = H.withScratch (\directory -> do
+ compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
+ gc <- collectorFlags directory
+ gmp <- flags directory
+ let sourcePath = directory ++ "/probe.emlf"
+ let program = S.unlines
+      [ "-- mlf:syntax mlf-haskell-v1"
+      , "module Main where"
+      , "import MLF.Primitive"
+      , "dynInt :: String -> Int"
+      , "dynInt s = readInt s"
+      , "showBool :: Bool -> String"
+      , "showBool b = if b then \"1\" else \"0\""
+      , "joinLines :: [] String -> String"
+      , "joinLines xs = case xs of"
+      , "  [] -> \"\""
+      , "  (:) a rest -> a ++ \"\\n\" ++ joinLines rest"
+      , "mapList :: forall a b. (a -> b) -> [] a -> [] b"
+      , "mapList f xs = case xs of"
+      , "  [] -> []"
+      , "  (:) a rest -> (:) (f a) (mapList f rest)"
+      , "concatMapList :: forall a b. (a -> [] b) -> [] a -> [] b"
+      , "concatMapList f xs = case xs of"
+      , "  [] -> []"
+      , "  (:) a rest -> appendList (f a) (concatMapList f rest)"
+      , "appendList :: forall a. [] a -> [] a -> [] a"
+      , "appendList xs ys = case xs of"
+      , "  [] -> ys"
+      , "  (:) a rest -> (:) a (appendList rest ys)"
+      , "vals :: [] Int"
+      , "vals = mapList dynInt [\"0\",\"1\",\"-1\",\"2\",\"-2\",\"-3\",\"4611686018427387903\",\"-4611686018427387904\",\"4611686018427387904\",\"-4611686018427387905\",\"9223372036854775807\",\"-9223372036854775808\"]"
+      , "shifts :: [] Int"
+      , "shifts = mapList dynInt [\"0\",\"1\",\"2\",\"31\",\"61\",\"62\",\"63\",\"64\",\"100\"]"
+      , "pairRow :: Int -> Int -> String"
+      , "pairRow a b ="
+      , "  showBool (unsignedLtInt a b) ++ \",\" ++"
+      , "  showInt (andInt a b) ++ \",\" ++"
+      , "  showInt (orInt a b) ++ \",\" ++"
+      , "  showInt (xorInt a b)"
+      , "shiftRow :: Int -> Int -> String"
+      , "shiftRow a s ="
+      , "  showInt (shiftLInt a s) ++ \",\" ++"
+      , "  showInt (shiftRInt a s) ++ \",\" ++"
+      , "  showInt (unsignedShiftRInt a s)"
+      , "bitRow :: Int -> String"
+      , "bitRow a ="
+      , "  showInt (countLeadingZerosInt a) ++ \",\" ++"
+      , "  showInt (countTrailingZerosInt a) ++ \",\" ++"
+      , "  showInt (popCountInt a)"
+      , "main :: IO ()"
+      , "main = do"
+      , "  let xs = vals"
+      , "  let ss = shifts"
+      , "  putStr (joinLines (concatMapList (\\a -> mapList (\\b -> pairRow a b) xs) xs))"
+      , "  putStr (joinLines (concatMapList (\\a -> mapList (\\s -> shiftRow a s) ss) xs))"
+      , "  putStr (joinLines (mapList bitRow xs))"
+      ]
+ writeFile sourcePath program
+ (,,) iCode iOut iErr <- capture directory [compiler, "--run", sourcePath] ""
+ iDiag <- sourceDiagnostics directory iErr
+ H.assert (iCode == 0 && eqString iDiag "" && S.length (O.lines iOut) == 264) ("bitwise interpreter probe failed: " ++ showInt iCode ++ iDiag)
+ (,,) eCode llOut eErr <- capture directory [compiler, "--emit-llvm-gc", sourcePath] ""
+ eDiag <- sourceDiagnostics directory eErr
+ H.assert (eCode == 0 && eqString eDiag "") ("bitwise LLVM emit failed: " ++ eDiag)
+ O.require (H.contains "icmp ult i64" llOut && H.contains "xor i64" llOut && H.contains "lshr i64" llOut && H.contains "@llvm.ctlz.i64" llOut && H.contains "@llvm.cttz.i64" llOut && H.contains "@llvm.ctpop.i64" llOut) "missing inlined bitwise/shift/unsignedLt/bitcount LLVM instructions"
+ let llPath = directory ++ "/probe.ll"
+ let binPath = directory ++ "/probe"
+ writeFile llPath llOut
+ let libraries = S.append gc (S.append gmp ((:) "-lm" []))
+ O.run "" (S.append (O.words "clang -O2 -std=c11 -Wno-override-module -Iruntime") (S.append ["runtime/mlf_runtime.c", llPath] (S.append libraries ["-o", binPath])))
+ (,,) nCode nOut nErr <- capture directory [binPath] ""
+ H.assert (nCode == 0 && eqString nErr "" && eqString nOut iOut) ("native inline bitwise/shift/unsignedLt/bitcount diverged from interpreter: code=" ++ showInt nCode ++ " err=" ++ nErr)
+ S.mapM_ (\op -> do
+  let errSrc = directory ++ "/neg-" ++ op ++ ".emlf"
+  let errLl = directory ++ "/neg-" ++ op ++ ".ll"
+  let errBin = directory ++ "/neg-" ++ op
+  writeFile errSrc ("-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport MLF.Primitive\nmain :: IO ()\nmain = printInt (" ++ op ++ " (readInt \"1\") (readInt \"-1\"))\n")
+  (,,) ec eo ee <- capture directory [compiler, "--emit-llvm-gc", errSrc] ""
+  ed <- sourceDiagnostics directory ee
+  H.assert (ec == 0 && eqString ed "") ("negative shift emit failed: " ++ op ++ ed)
+  writeFile errLl eo
+  O.run "" (S.append (O.words "clang -O2 -std=c11 -Wno-override-module -Iruntime") (S.append ["runtime/mlf_runtime.c", errLl] (S.append libraries ["-o", errBin])))
+  (,,) rc ro re <- capture directory [errBin] ""
+  H.assert (rc == 1 && eqString ro "" && eqString re "Runtime: integer shift overflow\n") ("negative shift error mismatch for " ++ op ++ ": " ++ showInt rc ++ re)) (O.words "shiftLInt shiftRInt unsignedShiftRInt"))
+
 suite :: [] ((,) String (IO ()))
-suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_nursery_poison_guard_and_inline_bump" nursery) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
+suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_nursery_poison_guard_and_inline_bump" nursery) ((:) ((,) "test_inline_int_bitwise_shift_unsigned_lt_and_bit_counts" intBitwiseInline) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
  ((:) ((,) "test_runtime_constructor_allocation_and_cleanup" allocation)
  ((:) ((,) "test_runtime_constructor_fields_and_update_spines" values)
  ((:) ((,) "test_real_console_raw_input_matches_native_bytes_and_eof" rawConsole)
  ((:) ((,) "test_mlf_counts_every_window_and_distinct_key_in_all_seven_tables" allTables)
- ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) []))))))))))
+ ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) [])))))))))))

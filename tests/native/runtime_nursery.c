@@ -731,6 +731,48 @@ static NOINLINE void test15_old_gc_hard_cap_under_fsd1(void) {
             "heap grew unexpectedly despite MLF_OLD_GC_CAP_MB hard cap");
 }
 
+static NOINLINE void test16_static_primitive_table_align16_and_verify2(void) {
+    /* Verify 0-arg PRIMITIVE static table:
+     * - 16-byte aligned pointers for all regular primitives (ABI v9 Bit-3 ready)
+     * - zero heap/nursery allocation (pointer identity across repeated calls)
+     * - immutable under partial & saturated application and minor GC VERIFY=2. */
+    MlfValue *add1 = mlf_primitive(8);   /* ADD_INT */
+    MlfValue *add2 = mlf_primitive(8);
+    MlfValue *ult1 = mlf_primitive(128); /* UNSIGNED_LT_INT */
+    MlfValue *ult2 = mlf_primitive(128);
+    MlfValue *shl1 = mlf_primitive(110); /* SHIFT_LINT */
+    require(add1 == add2 && ult1 == ult2, "0-arg PRIMITIVE must return canonical static entry");
+    require(((uintptr_t)add1 & 15u) == 0u && ((uintptr_t)ult1 & 15u) == 0u &&
+            ((uintptr_t)shl1 & 15u) == 0u,
+            "0-arg PRIMITIVE static entry must be 16-byte aligned");
+    if (mlf_nursery_span > 0) {
+        uintptr_t p = (uintptr_t)add1;
+        require(!(p >= mlf_nursery_base && p < mlf_nursery_base + mlf_nursery_span),
+                "0-arg PRIMITIVE must reside outside nursery");
+    }
+    /* Store static PRIMITIVE pointers in both roots and nursery objects across minor GC. */
+    g_roots[20] = add1;
+    g_roots[21] = ult1;
+    MlfValue *holder = mlf_constructor2(701, add1, ult1);
+    g_roots[22] = holder;
+    mlf_nursery_collect_for_test();
+    require(g_roots[20] == add1 && g_roots[21] == ult1,
+            "static PRIMITIVE root changed across minor GC");
+    require(mlf_field(g_roots[22], 0) == add1 && mlf_field(g_roots[22], 1) == ult1,
+            "static PRIMITIVE field changed across minor GC");
+    /* Partial application must allocate a fresh PRIMITIVE without mutating static table. */
+    MlfValue *add7 = mlf_apply1(add1, mk_small(7));
+    require(add7 != add1, "partial application must not mutate static PRIMITIVE");
+    require(rd_small(mlf_apply1(add7, mk_small(35))) == 42, "partial static PRIMITIVE apply failed");
+    require(rd_small(mlf_apply2(add1, mk_small(19), mk_small(23))) == 42,
+            "saturated static PRIMITIVE apply failed");
+    require(mlf_apply2(ult1, mk_small(0), mk_small(-1)) == (MlfValue *)(uintptr_t)6u,
+            "static UNSIGNED_LT_INT apply failed");
+    g_roots[20] = NULL;
+    g_roots[21] = NULL;
+    g_roots[22] = NULL;
+}
+
 int main(void) {
     mlf_require_runtime_v8_abi();
     mlf_register_roots(&g_roots[0], &g_roots[32]);
@@ -749,6 +791,7 @@ int main(void) {
     test13_inline_bump_protocol();
     test14_deep_stack_pin_saturation();
     test15_old_gc_hard_cap_under_fsd1();
+    test16_static_primitive_table_align16_and_verify2();
     puts("runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed");
     return 0;
 }
