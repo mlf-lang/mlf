@@ -21,8 +21,14 @@ module Bootstrap.LLVM.Kernel where {
       PSubInt -> True;
       PMulInt -> True;
       PAndInt -> True;
+      POrInt -> True;
+      PXorInt -> True;
       PEqInt -> True;
       PLtInt -> True;
+      PUnsignedLtInt -> True;
+      PCountLeadingZerosInt -> True;
+      PCountTrailingZerosInt -> True;
+      PPopCountInt -> True;
       PIfThenElse -> True;
       PAddDouble -> True;
       PSubDouble -> True;

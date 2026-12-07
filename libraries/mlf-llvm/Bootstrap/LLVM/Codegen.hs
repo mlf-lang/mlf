@@ -1970,8 +1970,14 @@ module Bootstrap.LLVM.Codegen where {
     PAddInt -> True;
     PSubInt -> True;
     PAndInt -> True;
+    POrInt -> True;
+    PXorInt -> True;
     PEqInt -> True;
     PLtInt -> True;
+    PUnsignedLtInt -> True;
+    PCountLeadingZerosInt -> True;
+    PCountTrailingZerosInt -> True;
+    PPopCountInt -> True;
     -- The readiness check requires the condition and both branches to be
     -- total; evaluation still enters only the selected branch.
     PIfThenElse -> True;
@@ -3422,6 +3428,13 @@ module Bootstrap.LLVM.Codegen where {
                  PRemInt -> N.numericProduct p a b;
                  PEqInt -> N.numericInteger p a b;
                  PLtInt -> N.numericInteger p a b;
+                 PUnsignedLtInt -> N.numericUnsignedLt a b;
+                 PAndInt -> N.numericBitwise p a b;
+                 POrInt -> N.numericBitwise p a b;
+                 PXorInt -> N.numericBitwise p a b;
+                 PShiftLInt -> N.numericShift p a b;
+                 PShiftRInt -> N.numericShift p a b;
+                 PUnsignedShiftRInt -> N.numericShift p a b;
                  PAddDouble -> doubleOperation p a b;
                  PSubDouble -> doubleOperation p a b;
                  PMulDouble -> doubleOperation p a b;
@@ -3443,6 +3456,9 @@ module Bootstrap.LLVM.Codegen where {
                  PPackStringFields -> call "@mlf_pack_string_fields" (args1 (pointer a));
                  PStringLength -> call "@mlf_string_length" (args1 (pointer a));
                  PStringUtf8Length -> call "@mlf_string_utf8_length" (args1 (pointer a));
+                 PCountLeadingZerosInt -> N.numericBitCount p a;
+                 PCountTrailingZerosInt -> N.numericBitCount p a;
+                 PPopCountInt -> N.numericBitCount p a;
                  PSqrtDouble ->
                    do {
                      x <- loadAt "double" a 8;
@@ -3853,10 +3869,16 @@ module Bootstrap.LLVM.Codegen where {
                                                                                                                                                                      ((:)
                                                                                                                                                                         "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"
                                                                                                                                                                         ((:)
-                                                                                                                                                                           "declare i32 @mlf_run(ptr, i64)"
+                                                                                                                                                                           "declare i64 @llvm.ctlz.i64(i64, i1)"
                                                                                                                                                                            ((:)
-                                                                                                                                                                              ""
-                                                                                                                                                                              []))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+                                                                                                                                                                              "declare i64 @llvm.cttz.i64(i64, i1)"
+                                                                                                                                                                              ((:)
+                                                                                                                                                                                 "declare i64 @llvm.ctpop.i64(i64)"
+                                                                                                                                                                                 ((:)
+                                                                                                                                                                                    "declare i32 @mlf_run(ptr, i64)"
+                                                                                                                                                                                    ((:)
+                                                                                                                                                                                       ""
+                                                                                                                                                                                       [])))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
   -- Share allocation and constructor initialization instead of duplicating
   -- them at each construction site. Managed field parameters remain live
   -- across allocation until the initialized object contains those fields.

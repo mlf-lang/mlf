@@ -318,8 +318,14 @@ module Bootstrap.LLVM.Analysis where {
     PAddInt -> True;
     PSubInt -> True;
     PAndInt -> True;
+    POrInt -> True;
+    PXorInt -> True;
     PEqInt -> True;
     PLtInt -> True;
+    PUnsignedLtInt -> True;
+    PCountLeadingZerosInt -> True;
+    PCountTrailingZerosInt -> True;
+    PPopCountInt -> True;
     _ -> False
   };
   barrierAfter :: EntryDemand -> EntryDemand;
