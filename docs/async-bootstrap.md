@@ -8,6 +8,26 @@ typed completion, and records the pair and its C scheduler in `async-tools.json`
 python3 -B tools/shared/prepare_async_ghc.py --build-dir .mlf-build/async-ghc
 ```
 
+On Linux CI, a caller that has already received the current run's authenticated
+shared O2 producer can prepare the same async pair without rebuilding GHC tools:
+
+```sh
+# After shared-ghc-receive (install: true, optimization: 2), with SHARED_DIGEST
+# from the issuing job. The consumer directory must not already exist.
+python3 -B tools/shared/prepare_async_ghc.py --reuse-shared-o2 --optimization 2 \
+  --clang clang --build-dir .mlf-build/async-ghc
+```
+
+This opt-in requires the checked consumer GHC installation, an exact match for
+the selected C compiler and recorded toolchain files, and a valid transfer for
+this checkout, platform and run. It copies only the verified compiler and
+manager; the C runner build, protocol, identity, process and completion checks
+still run locally. The async proof points to the original producer receipt.
+Without the option the existing independent build is unchanged. Do not select
+reuse when the producing job is not scheduled or uses a different compiler
+(e.g. system `cc` versus LLVM 19 Clang). Once selected, invalid or missing
+evidence fails the job. The CI workflow does not yet select this route.
+
 For a **native** compiler at the established POSIX `stage2` path, run:
 
 ```sh

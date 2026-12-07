@@ -25,11 +25,35 @@ def authenticator(root):
     return module
 
 
-def prepare(root, output, clang, optimization="0"):
+def shared_o2(auth, root, receipt, cc):
+    # No local-receipt fallback: the CI receiver must have checked the exact
+    # run/source/platform/archive and compared the installed SDK before this.
+    producer = auth.authenticate_transferred_build(receipt, receipt.parent / 'bin', root)
+    transfer = json.loads((receipt.parent / auth.TRANSFER_RECEIPT).read_text())
+    if producer['optimization'] != '2' or transfer['check_installed'] is not True:
+        raise ValueError('async reuse requires a transferred O2 producer with a checked SDK')
+    # Transfer authentication permits different host images for ordinary
+    # consumers. Here we are substituting for a fresh build with this Clang.
+    auth.verify_file(producer['cc'], cc)
+    for path, digest in producer['toolchain']['files'].items():
+        auth.verify_file({'path': path, 'sha256': digest})
+    return producer
+
+
+def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
     root, output = root.resolve(strict=True), output.resolve()
     if output == root or root.is_relative_to(output):
         raise ValueError('build directory must not contain the checkout')
-    output.mkdir(parents=True, exist_ok=True)
+    shared = root / '.mlf-build/shared-ghc'
+    if reuse_shared_o2:
+        if (sys.platform != 'linux' or os.environ.get('RUNNER_OS') != 'Linux'
+                or optimization != '2'):
+            raise ValueError('shared async reuse is only supported on Linux at O2')
+        if shared.resolve() != shared or output.is_relative_to(shared) or shared.is_relative_to(output):
+            raise ValueError('async output must be separate from the shared producer')
+    # The transferred pair is copied into a new consumer-owned bin directory;
+    # never mix it with stale local receipts or overwrite the authenticated input.
+    output.mkdir(parents=True, exist_ok=not reuse_shared_o2)
     proof_path = output / 'async-tools.json'
     proof = {'format': 1, 'complete': False, 'producer_host': 'GHC',
              'implementation_identity': IDENTITY, 'commands': []}
@@ -71,10 +95,33 @@ def prepare(root, output, clang, optimization="0"):
         if expected is not None and (stdout.read_bytes() != expected or diagnostics):
             raise ValueError(label + ' capability or identity mismatch')
 
-    run('build', [sys.executable, '-B', root / 'tools/shared/build.py', '--bootstrap-only',
-                 '--optimization', optimization, '--cc', cc, '--build-dir', output], 18000)
-    receipt, binaries = output / 'receipt.json', output / 'bin'
-    producer = auth.authenticate_build(receipt, binaries, root)
+    binaries = output / 'bin'
+    receipt = (shared if reuse_shared_o2 else output) / 'receipt.json'
+
+    def authenticate():
+        if reuse_shared_o2:
+            return shared_o2(auth, root, receipt, cc)
+        return auth.authenticate_build(receipt, binaries, root)
+
+    if reuse_shared_o2:
+        transfer = shared / auth.TRANSFER_RECEIPT
+        inputs[str(transfer)] = auth.identified(transfer)
+        producer = authenticate()
+        binaries.mkdir()
+        tools = {}
+        for name in ('emlf', 'mlfpkg'):
+            source = producer['outputs'][name]
+            target = binaries / name
+            shutil.copy2(source['path'], target)
+            tools[name] = {'path': str(target), 'sha256': source['sha256']}
+            inputs[str(target)] = tools[name]
+        proof.update(route='shared-o2', archive_sha256=os.environ['SHARED_DIGEST'])
+    else:
+        run('build', [sys.executable, '-B', root / 'tools/shared/build.py', '--bootstrap-only',
+                     '--optimization', optimization, '--cc', cc, '--build-dir', output], 18000)
+        producer = authenticate()
+        tools = producer['outputs']
+        proof['route'] = 'local-build'
     if producer.get('optimization') != optimization:
         raise ValueError(f'async parity requested the O{optimization} GHC producer')
     receipt_identity = auth.identified(receipt)
@@ -91,7 +138,7 @@ def prepare(root, output, clang, optimization="0"):
             (IDENTITY + '\n').encode())
     run('process-capability', [binaries / 'emlf', '--run', '--expr', PROCESS], 60, b'1\n')
     run('completion-capability', [binaries / 'emlf', '--run', '--expr', COMPLETION], 60, b'41\n')
-    auth.authenticate_build(receipt, binaries, root)
+    authenticate()
     auth.verify_file(receipt_identity)
     unchanged()
     auth.verify_file(runner_identity)
@@ -101,7 +148,7 @@ def prepare(root, output, clang, optimization="0"):
     temporary_runner.replace(runner)
     proof.update(producer_receipt=receipt_identity, inputs=inputs, optimization=optimization,
                  runner=auth.identified(runner), runner_protocol_version=1,
-                 compiler=producer['outputs']['emlf'], manager=producer['outputs']['mlfpkg'],
+                 compiler=tools['emlf'], manager=tools['mlfpkg'],
                  complete=True)
     save()
     return proof
@@ -112,8 +159,11 @@ def main():
     parser.add_argument('--build-dir', type=Path, default=ROOT / '.mlf-build/async-ghc')
     parser.add_argument('--clang', default=os.environ.get('CC', 'clang'))
     parser.add_argument('--optimization', choices=('0', '2'), default='0')
+    parser.add_argument('--reuse-shared-o2', action='store_true',
+                        help='use a current-run, SDK-checked Linux shared O2 transfer; requires a new build directory')
     options = parser.parse_args()
-    prepare(ROOT, options.build_dir, options.clang, options.optimization)
+    prepare(ROOT, options.build_dir, options.clang, options.optimization,
+            reuse_shared_o2=options.reuse_shared_o2)
 
 
 if __name__ == '__main__':
