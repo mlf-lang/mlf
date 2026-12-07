@@ -1,2 +1,0 @@
--- mlf:syntax mlf-haskell-v1
-let mlfCallStack = 42 in mlfCallStack
