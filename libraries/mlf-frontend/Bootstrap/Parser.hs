@@ -455,7 +455,7 @@ module Bootstrap.Parser where {
   equationRhs rhs = do {
     body <- pChoice (pThen (pToken "=") rhs)
       (pBySyntax (pFail "guarded equations are outside shared-haskell-v1; use ordinary if/case")
-        (guardedBranches "="));
+        (byMlfHaskell (mlfGuardedBranches "=") (guardedBranches "=")));
     equationWhere body
   };
   equationWhere body = byMlfHaskell (pOption body (do {
@@ -1176,6 +1176,23 @@ module Bootstrap.Parser where {
       (:) ((,) (Just condition) body) rest ->
         mapEither (conditional condition body) (guarded rest)
     };
+  -- In mlf-haskell-v1, equation and case-alternative guards parse every
+  -- condition (including otherwise) as an ordinary Boolean expression and emit
+  -- SGuard/SGuardFail so Module/Standalone resolution and Surface pattern
+  -- compilation handle shadowing, cross-clause fallthrough and exhaustiveness.
+  mlfGuardBranch :: String -> Parser ((,) SExpr SExpr);
+  mlfGuardBranch delimiter =
+    do {
+      pToken "|";
+      condition <- expr;
+      pSatisfy (eqString delimiter) (delimiter ++ " after guard condition");
+      body <- expr;
+      pPure ((,) condition body)
+    };
+  mlfGuardedBranches :: String -> Parser SExpr;
+  mlfGuardedBranches delimiter =
+    pMap (foldr (\((,) condition body) rest -> SGuard condition body rest) SGuardFail)
+      (pSome (mlfGuardBranch delimiter));
   letExpr :: Parser SExpr;
   letExpr =
     do {
@@ -1217,7 +1234,7 @@ module Bootstrap.Parser where {
     do {
       pattern <- patternP;
       let { plain = pThen (pToken "->") expr };
-      value <- byMlfHaskell (pChoice plain (guardedBranches "->")) plain;
+      value <- byMlfHaskell (pChoice plain (mlfGuardedBranches "->")) plain;
       pPure (SAlternative pattern value)
     };
   patternP :: Parser SPattern;

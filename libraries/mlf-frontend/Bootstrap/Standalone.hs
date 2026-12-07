@@ -452,7 +452,9 @@ module Bootstrap.Standalone where {
       unchanged (SSharedBind pattern' action' continuation' binding' failure')
     };
     SGuard cond body fallback -> do {
-      cond' <- rewriteExpr scope bound cond;
+      cond' <- if isUnshadowedPrimitiveOtherwise scope bound cond
+        then changed (SBoolLit True)
+        else rewriteExpr scope bound cond;
       body' <- rewriteExpr scope bound body;
       fallback' <- rewriteExpr scope bound fallback;
       unchanged (SGuard cond' body' fallback')
@@ -466,6 +468,25 @@ module Bootstrap.Standalone where {
     SRecordUpdate _ _ -> reject "record update must be lowered before standalone compilation";
     SFixityScope _ _ -> reject "local fixity scopes must be resolved before standalone compilation";
     _ -> unchanged expression
+  };
+  stripGuardCallSite :: SExpr -> SExpr;
+  stripGuardCallSite expr = case expr of {
+    SCallSite _ _ inner -> stripGuardCallSite inner;
+    _ -> expr
+  };
+  isUnshadowedPrimitiveOtherwise :: Scope -> Set String -> SExpr -> Bool;
+  isUnshadowedPrimitiveOtherwise scope bound cond = case stripGuardCallSite cond of {
+    SVar name ->
+      if hasName name bound || hasName name (localTerms scope)
+      then False
+      else case facadeEntity scope Modules.Terms name of {
+        Just entity ->
+          eqString (Modules.owner entity) "MLF.Primitive" &&
+          eqString (Modules.spelling entity) "otherwise" &&
+          Modules.isRole Modules.Value entity;
+        Nothing -> False
+      };
+    _ -> False
   };
   rewriteRecursiveMode :: Scope -> RecursiveMode -> Rewrite RecursiveMode;
   rewriteRecursiveMode scope mode = case mode of {

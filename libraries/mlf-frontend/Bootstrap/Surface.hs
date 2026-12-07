@@ -468,8 +468,11 @@ module Bootstrap.Surface where {
       SUnaryNeg _ -> freshFail "unary negation escaped frontend lowering";
       SRecordConstruct _ _ -> freshFail "record construction escaped frontend lowering";
       SRecordUpdate _ _ -> freshFail "record update escaped frontend lowering";
-      SGuard _ _ _ -> freshFail "guard expression escaped surface lowering";
-      SGuardFail -> freshFail "guard failure escaped surface lowering";
+      SGuard _ _ _ -> do {
+        lowered <- lowerGuardRhs env expression;
+        resolveGuardRhs Nothing lowered
+      };
+      SGuardFail -> freshFail "non-exhaustive patterns";
       SFixityScope _ _ -> freshFail "local fixity scope escaped frontend lowering";
       SLocalLambda binder a body -> fmap (SLocalLambda binder a) (lower env body);
       SLocalLet binder rhs body -> do { value <- lower env rhs; fmap (SLocalLet binder value) (lower env body) };
@@ -551,7 +554,7 @@ module Bootstrap.Surface where {
       SCase a branches ->
         do {
           value <- lower env a;
-          if all (\(SAlternative p _) -> flatPattern p) branches
+          if all (\(SAlternative p b) -> flatPattern p && not (hasGuardedRhs b)) branches
           then do {
                  lowered <-
                    mapM
@@ -762,7 +765,7 @@ module Bootstrap.Surface where {
              mapM
                (\((,) i ((,) ps b)) ->
                   do {
-                    body <- lower env b;
+                    body <- if hasGuardedRhs b then lowerGuardRhs env b else lower env b;
                     freshPure (MatchRow ps body i)
                   })
                (zip (range 0 (length equations - 1)) equations);
@@ -900,19 +903,189 @@ module Bootstrap.Surface where {
     freshPure (SCase value ((:)
       (SAlternative (SConstructorPattern "(,)" ((:) (Just first) ((:) (Just rest) []))) selected) []))
   };
+  stripGuardCallSite :: SExpr -> SExpr;
+  stripGuardCallSite expression = case expression of {
+    SCallSite _ _ inner -> stripGuardCallSite inner;
+    _ -> expression
+  };
+  isAlwaysTrueGuard :: SExpr -> Bool;
+  isAlwaysTrueGuard cond = case stripGuardCallSite cond of {
+    SBoolLit True -> True;
+    _ -> False
+  };
+  hasGuardedRhs :: SExpr -> Bool;
+  hasGuardedRhs expression = case expression of {
+    SGuard _ _ _ -> True;
+    SGuardFail -> True;
+    SLet _ _ body -> hasGuardedRhs body;
+    SLocalLet _ _ body -> hasGuardedRhs body;
+    SLetRec _ body -> hasGuardedRhs body;
+    SLocalRec _ body -> hasGuardedRhs body;
+    SDeclScope _ body -> hasGuardedRhs body;
+    SGivenScope _ body -> hasGuardedRhs body;
+    SBindDictionaries _ body -> hasGuardedRhs body;
+    SSourceDefinition body -> hasGuardedRhs body;
+    SCallSite _ _ body -> hasGuardedRhs body;
+    SApp (SLam _ Nothing body) _ -> hasGuardedRhs body;
+    SApp (SLocalLambda _ Nothing body) _ -> hasGuardedRhs body;
+    _ -> False
+  };
+  guardCanFail :: SExpr -> Bool;
+  guardCanFail expression = case expression of {
+    SGuard cond _ fallback -> if isAlwaysTrueGuard cond then False else guardCanFail fallback;
+    SGuardFail -> True;
+    SLet _ _ body -> guardCanFail body;
+    SLocalLet _ _ body -> guardCanFail body;
+    SLetRec _ body -> guardCanFail body;
+    SLocalRec _ body -> guardCanFail body;
+    SDeclScope _ body -> guardCanFail body;
+    SGivenScope _ body -> guardCanFail body;
+    SBindDictionaries _ body -> guardCanFail body;
+    SSourceDefinition body -> guardCanFail body;
+    SCallSite _ _ body -> guardCanFail body;
+    SApp (SLam _ Nothing body) _ -> guardCanFail body;
+    SApp (SLocalLambda _ Nothing body) _ -> guardCanFail body;
+    _ -> False
+  };
+  lowerGuardRhs :: DataEnv -> SExpr -> Fresh SExpr;
+  lowerGuardRhs env expression = case expression of {
+    SGuard cond body fallback -> do {
+      c <- lower env cond;
+      b <- lower env body;
+      f <- lowerGuardRhs env fallback;
+      freshPure (SGuard c b f)
+    };
+    SGuardFail -> freshPure SGuardFail;
+    SLet n rhs body -> do {
+      value <- lower env rhs;
+      fmap (SLet n value) (lowerGuardRhs env body)
+    };
+    SLocalLet binder rhs body -> do {
+      value <- lower env rhs;
+      fmap (SLocalLet binder value) (lowerGuardRhs env body)
+    };
+    SLetRec definitions body -> do {
+      ds <- mapM (\((,,) n mode a) -> fmap ((,,) n mode) (lower env a)) definitions;
+      fmap (SLetRec ds) (lowerGuardRhs env body)
+    };
+    SLocalRec definitions body -> do {
+      ds <- mapM (\((,,) b mode a) -> fmap ((,,) b mode) (lower env a)) definitions;
+      fmap (SLocalRec ds) (lowerGuardRhs env body)
+    };
+    SDeclScope ids body -> fmap (SDeclScope ids) (lowerGuardRhs env body);
+    SGivenScope names body -> fmap (SGivenScope names) (lowerGuardRhs env body);
+    SBindDictionaries names body -> fmap (SBindDictionaries names) (lowerGuardRhs env body);
+    SSourceDefinition body -> fmap SSourceDefinition (lowerGuardRhs env body);
+    SCallSite n location body -> fmap (SCallSite n location) (lowerGuardRhs env body);
+    SApp (SLam witness Nothing body) arg ->
+      if hasGuardedRhs body
+      then do {
+        a <- lower env arg;
+        b <- lowerGuardRhs env body;
+        freshPure (SApp (SLam witness Nothing b) a)
+      } else lower env expression;
+    SApp (SLocalLambda witness Nothing body) arg ->
+      if hasGuardedRhs body
+      then do {
+        a <- lower env arg;
+        b <- lowerGuardRhs env body;
+        freshPure (SApp (SLocalLambda witness Nothing b) a)
+      } else lower env expression;
+    _ -> lower env expression
+  };
+  resolveGuardRhs :: Maybe SExpr -> SExpr -> Fresh SExpr;
+  resolveGuardRhs fallbackExpr expression = case expression of {
+    SGuard cond body next ->
+      if isAlwaysTrueGuard cond
+      then case next of {
+             SGuardFail -> freshPure body;
+             _ -> freshFail "unreachable guard branch"
+           }
+      else do {
+             rest <- resolveGuardRhs fallbackExpr next;
+             freshPure (choose cond body rest)
+           };
+    SGuardFail ->
+      case fallbackExpr of {
+        Just failRef -> freshPure failRef;
+        Nothing -> freshFail "non-exhaustive patterns"
+      };
+    SLet n rhs body -> fmap (SLet n rhs) (resolveGuardRhs fallbackExpr body);
+    SLocalLet binder rhs body -> fmap (SLocalLet binder rhs) (resolveGuardRhs fallbackExpr body);
+    SLetRec definitions body -> fmap (SLetRec definitions) (resolveGuardRhs fallbackExpr body);
+    SLocalRec definitions body -> fmap (SLocalRec definitions) (resolveGuardRhs fallbackExpr body);
+    SDeclScope ids body -> fmap (SDeclScope ids) (resolveGuardRhs fallbackExpr body);
+    SGivenScope names body -> fmap (SGivenScope names) (resolveGuardRhs fallbackExpr body);
+    SBindDictionaries names body -> fmap (SBindDictionaries names) (resolveGuardRhs fallbackExpr body);
+    SSourceDefinition body -> fmap SSourceDefinition (resolveGuardRhs fallbackExpr body);
+    SCallSite n location body -> fmap (SCallSite n location) (resolveGuardRhs fallbackExpr body);
+    SApp (SLam witness Nothing body) arg ->
+      if hasGuardedRhs body
+      then fmap (\b -> SApp (SLam witness Nothing b) arg) (resolveGuardRhs fallbackExpr body)
+      else freshPure expression;
+    SApp (SLocalLambda witness Nothing body) arg ->
+      if hasGuardedRhs body
+      then fmap (\b -> SApp (SLocalLambda witness Nothing b) arg) (resolveGuardRhs fallbackExpr body)
+      else freshPure expression;
+    _ -> freshPure expression
+  };
+  mapGuardLeaves :: (SExpr -> SExpr) -> SExpr -> SExpr;
+  mapGuardLeaves f expression = case expression of {
+    SGuard cond body fallback -> SGuard cond (f body) (mapGuardLeaves f fallback);
+    SGuardFail -> SGuardFail;
+    SLet n rhs body -> SLet n rhs (mapGuardLeaves f body);
+    SLocalLet binder rhs body -> SLocalLet binder rhs (mapGuardLeaves f body);
+    SLetRec definitions body -> SLetRec definitions (mapGuardLeaves f body);
+    SLocalRec definitions body -> SLocalRec definitions (mapGuardLeaves f body);
+    SDeclScope ids body -> SDeclScope ids (mapGuardLeaves f body);
+    SGivenScope names body -> SGivenScope names (mapGuardLeaves f body);
+    SBindDictionaries names body -> SBindDictionaries names (mapGuardLeaves f body);
+    SSourceDefinition body -> SSourceDefinition (mapGuardLeaves f body);
+    SCallSite n location body -> SCallSite n location (mapGuardLeaves f body);
+    SApp (SLam witness Nothing body) arg ->
+      if hasGuardedRhs body then SApp (SLam witness Nothing (mapGuardLeaves f body)) arg else f expression;
+    SApp (SLocalLambda witness Nothing body) arg ->
+      if hasGuardedRhs body then SApp (SLocalLambda witness Nothing (mapGuardLeaves f body)) arg else f expression;
+    _ -> f expression
+  };
   matrixReady :: Maybe SType -> DataEnv -> [] SExpr -> [] MatchRow -> Fresh ((,) SExpr ([] Int));
   matrixReady mode env values rows =
     case rows of {
       [] -> freshFail "non-exhaustive patterns";
-      (:) (MatchRow firstPatterns firstBody firstIndex) _ ->
+      (:) (MatchRow firstPatterns firstBody firstIndex) restRows ->
         if any (\row -> (length (rowPatterns row) /= length values)) rows
         then freshFail "function equations have different arities"
         else if all isVariable firstPatterns
-             then freshPure
-                    ((,)
-                       (foldr (\((,) value pattern) b -> bindPattern value pattern b) firstBody
-                          (zip values firstPatterns))
-                       ((:) firstIndex []))
+             then if guardCanFail firstBody
+                  then case restRows of {
+                         [] -> freshFail "non-exhaustive patterns";
+                         _ -> do {
+                           boundFallback <- matrix mode env values restRows;
+                           case boundFallback of {
+                             (,) fallbackExpr usedRest -> do {
+                               failName <- freshName "guardFallback";
+                               guardedBody <- resolveGuardRhs (Just (SVar failName)) firstBody;
+                               let {
+                                 bound =
+                                   foldr (\((,) value pattern) b -> bindPattern value pattern b)
+                                     guardedBody (zip values firstPatterns)
+                               };
+                               freshPure ((,) (SLet failName fallbackExpr bound) ((:) firstIndex usedRest))
+                             }
+                           }
+                         }
+                       }
+                  else do {
+                         resolvedBody <-
+                           if hasGuardedRhs firstBody
+                           then resolveGuardRhs Nothing firstBody
+                           else freshPure firstBody;
+                         freshPure
+                           ((,)
+                              (foldr (\((,) value pattern) b -> bindPattern value pattern b) resolvedBody
+                                 (zip values firstPatterns))
+                              ((:) firstIndex []))
+                       }
              else let {
                     column = length (takeWhile isVariable firstPatterns)
                   } in
@@ -1146,18 +1319,26 @@ module Bootstrap.Surface where {
                                 (SApp (referenceExpr conversion) (sourceStringExpression text));
                       used items = append (filter (\i -> i /= (-1)) items) usedRest;
                       empty = SConstructor "[]";
-                      single = SApp (SApp (SConstructor ":") body) empty;
+                      single = mapGuardLeaves (\leaf -> SApp (SApp (SConstructor ":") leaf) empty) body;
                       remaining = replace column [wild] patterns;
                       -- Synthetic rows already carry the cheap miss marker.
                       direct = all isVariable remaining || case rest of {
                         [MatchRow _ _ i] -> i < 0;
                         _ -> False
                       }
-                } in if direct then do {
-                    result <- check body fallback;
-                    case result of { (,) matched seen ->
-                      freshPure ((,) (choose condition matched fallback) (used seen)) }
-                  } else case mode of {
+                } in if direct then
+                    if guardCanFail body
+                    then do {
+                      failName <- freshName "stringMatchFallback";
+                      result <- check body (SVar failName);
+                      case result of { (,) matched seen ->
+                        freshPure ((,) (SLet failName fallback (choose condition matched (SVar failName))) (used seen)) }
+                    } else do {
+                      result <- check body fallback;
+                      case result of { (,) matched seen ->
+                        freshPure ((,) (choose condition matched fallback) (used seen)) }
+                    }
+                  else case mode of {
                     Just ty -> do {
                       n <- freshName "matchFallback";
                       ignored <- freshName "matchUnused";
