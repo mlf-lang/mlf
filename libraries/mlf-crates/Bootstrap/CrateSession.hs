@@ -443,7 +443,10 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
       };
       validateExport entity = if Artifact.isPrimitiveEntity entity || not (elem eqString (Modules.owner entity) modules)
         then Right () else case Modules.role entity of {
-          Modules.Value -> validateOwned entity owners; Modules.Method _ -> validateOwned entity methods; _ -> Right ()
+          Modules.Value -> validateOwned entity owners;
+          Modules.Method _ -> validateOwned entity methods;
+          Modules.FieldSelector _ -> validateOwned entity owners;
+          _ -> Right ()
         };
       project ((,) i ((,) name ty)) = do {
         checked <- Source.checkedBinding contracts i;

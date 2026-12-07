@@ -17,13 +17,17 @@ module Bootstrap.Parser where {
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Map as M;
   data Top =
-    DataTop DataDecl ([] SInstanceDecl) ([] ((,) String ([] Bool))) |
-    NewtypeTop DataDecl ([] SInstanceDecl) ((,) String String) |
-    ClassTop SClassDecl ([] FixityDecl) |
+    DataTop DataDecl ([] SInstanceDecl) ([] ((,) String ([] Bool))) ([] RecordFieldDecl) |
+    NewtypeTop DataDecl ([] SInstanceDecl) ((,) String String) ([] RecordFieldDecl) |
+    ClassTop SClassDecl ([] FixityDecl) ([] ((,,) String String SExpr)) |
     InstanceTop SInstanceDecl |
     ValueTop Value |
     TypeTop TypeSynonymDecl |
     FixityTop FixityDecl;
+  data ClassBodyItem =
+    ClassFixityItem FixityDecl |
+    ClassSigItem ([] ((,) String SType)) |
+    ClassDefaultItem Value;
   data SharedStatement =
     SharedBind SPattern SExpr SourceSpan |
     SharedThen SExpr |
@@ -353,7 +357,7 @@ module Bootstrap.Parser where {
                  (\d ->
                     case d of {
                       FixityTop f -> (:) f [];
-                      ClassTop _ fs -> fs;
+                      ClassTop _ fs _ -> fs;
                       _ -> []
                     })
                  declarations;
@@ -369,7 +373,7 @@ module Bootstrap.Parser where {
                concatMap
                  (\d ->
                     case d of {
-                      NewtypeTop _ _ pair -> (:) pair [];
+                      NewtypeTop _ _ pair _ -> (:) pair [];
                       _ -> []
                     })
                  declarations;
@@ -377,14 +381,31 @@ module Bootstrap.Parser where {
                concatMap
                  (\d ->
                     case d of {
-                      DataTop _ _ stricts -> stricts;
+                      DataTop _ _ stricts _ -> stricts;
+                      _ -> []
+                    })
+                 declarations;
+             recordFields =
+               concatMap
+                 (\d ->
+                    case d of {
+                      DataTop _ _ _ recs -> recs;
+                      NewtypeTop _ _ _ recs -> recs;
+                      _ -> []
+                    })
+                 declarations;
+             classDefaults =
+               concatMap
+                 (\d ->
+                    case d of {
+                      ClassTop _ _ defs -> defs;
                       _ -> []
                     })
                  declarations;
              frontendDecls =
-               if (null fixities && (null synonyms && (null newtypes && null strictFields)))
+               if (null fixities && (null synonyms && (null newtypes && (null strictFields && (null recordFields && null classDefaults)))))
                then emptySourceFrontendDecls
-               else SourceFrontendDecls fixities synonyms newtypes strictFields [] []
+               else SourceFrontendDecls fixities synonyms newtypes strictFields recordFields classDefaults
            };
            if (hasHeader && hasBody)
            then pFail "named modules contain declarations only; define main for the entry point"
@@ -402,23 +423,23 @@ module Bootstrap.Parser where {
                      (concatMap
                         (\d ->
                            case d of {
-                             DataTop a _ _ -> (:) a [];
-                             NewtypeTop a _ _ -> (:) a [];
+                             DataTop a _ _ _ -> (:) a [];
+                             NewtypeTop a _ _ _ -> (:) a [];
                              _ -> []
                            })
                         declarations)
                      (concatMap
                         (\d ->
                            case d of {
-                             ClassTop a _ -> (:) a [];
+                             ClassTop a _ _ -> (:) a [];
                              _ -> []
                            })
                         declarations)
                      (concatMap
                         (\d ->
                            case d of {
-                             DataTop _ derived _ -> derived;
-                             NewtypeTop _ derived _ -> derived;
+                             DataTop _ derived _ _ -> derived;
+                             NewtypeTop _ derived _ _ -> derived;
                              InstanceTop a -> (:) a [];
                              _ -> []
                            })
@@ -470,11 +491,11 @@ module Bootstrap.Parser where {
   topDeclaration = topDeclarationWith equationExpression;
   topDeclarationWith rhs =
     pChoices
-      ((:) (pMap (\((,,) decl derived stricts) -> DataTop decl derived stricts) dataDeclaration)
+      ((:) (pMap (\((,,,) decl derived stricts recs) -> DataTop decl derived stricts recs) dataDeclaration)
          ((:) (byMlfHaskell
-                 (pMap (\((,,) decl derived pair) -> NewtypeTop decl derived pair) newtypeDeclaration)
+                 (pMap (\((,,,) decl derived pair recs) -> NewtypeTop decl derived pair recs) newtypeDeclaration)
                  (pFail "newtype declarations are outside shared-haskell-v1"))
-            ((:) (pMap (\((,) decl fs) -> ClassTop decl fs) classDeclaration)
+            ((:) (pMap (\((,,) decl fs defs) -> ClassTop decl fs defs) classDeclaration)
                ((:) (pMap InstanceTop instanceDeclaration)
                   ((:) (byMlfHaskell (pMap TypeTop typeSynonymDeclaration) (pFail "type synonyms are outside shared-haskell-v1"))
                      ((:) (byMlfHaskell (pMap FixityTop fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
@@ -923,7 +944,19 @@ module Bootstrap.Parser where {
       then pPure (map (\n -> (,) n t) names)
       else pFail "duplicate class method signature"
     };
-  classDeclaration :: Parser ((,) SClassDecl ([] FixityDecl));
+  checkContiguousClassDefaults :: Set String -> Maybe String -> [] ClassBodyItem -> Either String ();
+  checkContiguousClassDefaults seen active list =
+    case list of {
+      [] -> Right ();
+      (:) (ClassDefaultItem (Equation m _ _ _)) rest ->
+        if eqMaybe eqString active (Just m)
+        then checkContiguousClassDefaults seen active rest
+        else if Set.member compareString m seen
+             then Left ("duplicate or non-contiguous default method equations for " ++ m)
+             else checkContiguousClassDefaults (Set.insert compareString m seen) (Just m) rest;
+      (:) _ rest -> checkContiguousClassDefaults seen Nothing rest
+    };
+  classDeclaration :: Parser ((,,) SClassDecl ([] FixityDecl) ([] ((,,) String String SExpr)));
   classDeclaration =
     do {
       pToken "class";
@@ -935,18 +968,47 @@ module Bootstrap.Parser where {
         pBraces
           (pSepEndBy
              (byMlfHaskell
-                (pChoice (pMap Right fixityDeclaration) (pMap Left classMethodGroup))
-                (pMap Left classMethodGroup))
+                (pChoices
+                   ((:) (pMap ClassFixityItem fixityDeclaration)
+                      ((:) (pTry (pMap ClassSigItem classMethodGroup))
+                         ((:) (pMap ClassDefaultItem valueDeclaration) []))))
+                (pMap ClassSigItem classMethodGroup))
              (pToken ";"));
       let {
-        methods = concat (concatMap (\item -> case item of { Left ms -> (:) ms []; Right _ -> [] }) items);
-        fixities = concatMap (\item -> case item of { Right f -> (:) f []; Left _ -> [] }) items
+        methods = concat (concatMap (\item -> case item of { ClassSigItem ms -> (:) ms []; _ -> [] }) items);
+        fixities = concatMap (\item -> case item of { ClassFixityItem f -> (:) f []; _ -> [] }) items;
+        defaultValues = concatMap (\item -> case item of { ClassDefaultItem v -> (:) v []; _ -> [] }) items;
+        methodSet = Set.fromList compareString (map fst methods)
       };
       when (not (null fixities))
         (pEither
            (validateFixityGroup ("fixity declaration in class " ++ (name ++ " for undeclared method: "))
-              (Set.fromList compareString (map fst methods)) fixities));
-      pPure ((,) (SClassDecl name params supers methods) fixities)
+              methodSet fixities));
+      defaults <-
+        if null defaultValues
+        then pPure []
+        else do {
+               when
+                 (any
+                    (\v ->
+                       case v of {
+                         Signature _ _ -> True;
+                         Signatures _ _ -> True;
+                         _ -> False
+                       })
+                    defaultValues)
+                 (pFail ("malformed signature in class " ++ name));
+               pEither (checkContiguousClassDefaults Set.empty Nothing items);
+               grouped <- pEither (groupValuesWith True defaultValues);
+               pEither
+                 (mapM
+                    (\((,,) m _ e) ->
+                       if Set.member compareString m methodSet
+                       then Right ((,,) name m e)
+                       else Left ("default method in class " ++ (name ++ (" for undeclared method: " ++ m))))
+                    grouped)
+             };
+      pPure ((,,) (SClassDecl name params supers methods) fixities defaults)
     };
   instanceDeclaration :: Parser SInstanceDecl;
   instanceDeclaration =
@@ -1407,6 +1469,7 @@ module Bootstrap.Parser where {
          (do {
             name <- sourceOrMetadata
               (pChoice upperReference (pTry canonicalPatternName)) upperReference;
+            byMlfHaskell (pNot pExplicitOpenBrace) (pPure ());
             fields <- pMany patternAtom;
             sourceOrMetadata (pPure (constructorPattern (sharedSourceName name) fields)) (pPure (constructorPattern name fields))
           }))
@@ -1488,8 +1551,26 @@ module Bootstrap.Parser where {
             ((:) (bySurface (pMap (\b -> SConstructorPattern (sharedSourceName (if b then "True" else "False")) []) booleanLiteral) (pMap SBoolPattern booleanLiteral))
                ((:) (pMap (\text -> SOverloadedStringPattern text "$MLF.Primitive.==" "$MLF.Primitive.fromString") sourceStringLiteral)
                ((:) (bySurface (pMap SIntPattern naturalLiteral) (pMap SIntPattern (pTry integerLiteral)))
-                  ((:) (pMap (\n -> SConstructorPattern (sharedSourceName n) []) upperReference)
-                     ((:) (pMap SDefaultPattern patternField) [])))))));
+                  ((:) (byMlfHaskell
+                          (do {
+                             con <- pTry (do { c <- upperReference; pExplicitOpenBrace; pPure c });
+                             fields <-
+                               pSepBy
+                                 (do {
+                                    f <- lowerReference;
+                                    pToken "=";
+                                    p <- patternP;
+                                    pPure ((,) f p)
+                                  })
+                                 (pToken ",");
+                             pToken "}";
+                             if length fields == Set.size (Set.fromList compareString (map fst fields))
+                             then pPure (SRecordPattern (sharedSourceName con) fields)
+                             else pFail "duplicate field in record pattern"
+                           })
+                          (pFail "record patterns are outside shared-haskell-v1"))
+                     ((:) (pMap (\n -> SConstructorPattern (sharedSourceName n) []) upperReference)
+                        ((:) (pMap SDefaultPattern patternField) []))))))));
   legacyPatternAtom :: Parser SPattern;
   legacyPatternAtom =
     pChoices
@@ -1557,8 +1638,76 @@ module Bootstrap.Parser where {
       then pMap (\ds -> (:) (SDoLetRec ds) []) (pEither (Surface.recursiveValues values))
       else pPure (map (\((,,) n a e) -> SDoLet n a e) values)
     };
+  isVirtualToken :: Token -> Bool;
+  isVirtualToken (Token _ sl sc el ec) = sl == el && sc == ec;
+  pExplicitOpenBrace :: Parser String;
+  pExplicitOpenBrace =
+    do {
+      tok <- referenceToken;
+      if eqString (tokenText tok) "{" && not (isVirtualToken tok)
+      then pToken "{"
+      else pFail "explicit '{'"
+    };
+  recordExprBinding :: Parser ((,) String SExpr);
+  recordExprBinding =
+    do {
+      field <- lowerReference;
+      pToken "=";
+      value <- expr;
+      pPure ((,) field value)
+    };
+  recordExprBindings :: Bool -> Parser ([] ((,) String SExpr));
+  recordExprBindings allowEmpty =
+    do {
+      fields <-
+        if allowEmpty
+        then pSepBy recordExprBinding (pToken ",")
+        else pSepBy1 recordExprBinding (pToken ",");
+      if length fields == Set.size (Set.fromList compareString (map fst fields))
+      then pPure fields
+      else pFail "duplicate field in record expression"
+    };
+  mlfRecordSuffixes :: Bool -> SExpr -> Parser SExpr;
+  mlfRecordSuffixes allowConstruct base =
+    do {
+      next <- referenceToken;
+      if eqString (tokenText next) "{" && not (isVirtualToken next)
+      then do {
+             pToken "{";
+             nextBase <-
+               case if allowConstruct then base else SIntLit 0 of {
+                 SConstructor con ->
+                   do {
+                     fields <- recordExprBindings True;
+                     pToken "}";
+                     pPure (SRecordConstruct con fields)
+                   };
+                 _ ->
+                   do {
+                     fields <- recordExprBindings False;
+                     pToken "}";
+                     pPure (SRecordUpdate base fields)
+                   }
+               };
+             mlfRecordSuffixes False nextBase
+           }
+      else pPure base
+    };
+  mlfAtom :: Parser SExpr;
+  mlfAtom =
+    do {
+      tok <- referenceToken;
+      let {
+        t = tokenText tok;
+        bareCtor =
+          stringLength t > 0 &&
+          let { c = stringCodeAt t 0 } in c >= 65 && c <= 90
+      };
+      base <- sharedAtom;
+      mlfRecordSuffixes bareCtor base
+    };
   atom :: Parser SExpr;
-  atom = sourceOrMetadata sharedAtom legacyAtom;
+  atom = sourceOrMetadata (byMlfHaskell mlfAtom sharedAtom) legacyAtom;
   sharedAtom :: Parser SExpr;
   -- An ordinary lower-case identifier can only succeed as a reference.
   -- Keep the full alternative ordering for reserved words and failed parses.
@@ -1980,7 +2129,18 @@ module Bootstrap.Parser where {
          pPure ((,) strict field)
        })
       (pMap ((,) False) fieldAtom);
-  dataDeclaration :: Parser ((,,) DataDecl ([] SInstanceDecl) ([] ((,) String ([] Bool))));
+  recordFieldDeclGroup :: Bool -> Parser ([] ((,,) String Bool Field));
+  recordFieldDeclGroup allowStrict =
+    do {
+      names <- pSepBy1 lowerIdentifier (pToken ",");
+      annotationSymbol;
+      strict <- pOption False (pMap (\_ -> True) (pToken "!"));
+      when (strict && not allowStrict)
+        (pFail "strictness annotations are not allowed in newtype declarations");
+      ty <- if strict then fieldAtom else fieldType;
+      pPure (map (\n -> (,,) n strict ty) names)
+    };
+  dataDeclaration :: Parser ((,,,) DataDecl ([] SInstanceDecl) ([] ((,) String ([] Bool))) ([] RecordFieldDecl));
   dataDeclaration =
     do {
       pToken "data";
@@ -1998,17 +2158,46 @@ module Bootstrap.Parser where {
         pSepBy1
           (do {
              n <- declarationIdentifier;
-             fields <- pMany fieldWithStrict;
-             let {
-               bits = map fst fields;
-               strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else []
-             };
-             pPure ((,) (ConstructorDecl n (map snd fields)) strictEntry)
+             byMlfHaskell
+               (pChoice
+                  (do {
+                     pExplicitOpenBrace;
+                     groups <- pSepBy (recordFieldDeclGroup True) (pToken ",");
+                     pToken "}";
+                     let {
+                       entries = concat groups;
+                       fnames = map (\((,,) f _ _) -> f) entries;
+                       bits = map (\((,,) _ s _) -> s) entries;
+                       fields = map (\((,,) _ _ t) -> t) entries;
+                       strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else [];
+                       recEntry = (:) (RecordFieldDecl name n fnames) []
+                     };
+                     if length fnames == Set.size (Set.fromList compareString fnames)
+                     then pPure ((,,) (ConstructorDecl n fields) strictEntry recEntry)
+                     else pFail ("duplicate record field in constructor " ++ n)
+                   })
+                  (do {
+                     fields <- pMany fieldWithStrict;
+                     let {
+                       bits = map fst fields;
+                       strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else []
+                     };
+                     pPure ((,,) (ConstructorDecl n (map snd fields)) strictEntry [])
+                   }))
+               (do {
+                  fields <- pMany fieldWithStrict;
+                  let {
+                    bits = map fst fields;
+                    strictEntry = if any (\b -> b) bits then (:) ((,) n bits) [] else []
+                  };
+                  pPure ((,,) (ConstructorDecl n (map snd fields)) strictEntry [])
+                })
            })
           (pToken "|");
       let {
-        constructors = map fst constructorRows;
-        strictFields = concatMap snd constructorRows
+        constructors = map (\((,,) c _ _) -> c) constructorRows;
+        strictFields = concatMap (\((,,) _ s _) -> s) constructorRows;
+        recordFields = concatMap (\((,,) _ _ r) -> r) constructorRows
       };
       derivedNames <- byMlfHaskell derivingClause (pPure []);
       let {
@@ -2024,9 +2213,9 @@ module Bootstrap.Parser where {
           else DataDeclK name parameters constructors
       };
       derived <- pEither (buildDerivedInstances name parameters constructors derivedNames);
-      pPure ((,,) decl derived strictFields)
+      pPure ((,,,) decl derived strictFields recordFields)
     };
-  newtypeDeclaration :: Parser ((,,) DataDecl ([] SInstanceDecl) ((,) String String));
+  newtypeDeclaration :: Parser ((,,,) DataDecl ([] SInstanceDecl) ((,) String String) ([] RecordFieldDecl));
   newtypeDeclaration =
     do {
       pToken "newtype";
@@ -2041,9 +2230,24 @@ module Bootstrap.Parser where {
       else pPure ();
       pToken "=";
       ctor <- declarationIdentifier;
-      bang <- pOptional (pToken "!");
-      when (isJust bang) (pFail "strictness annotations are not allowed in newtype declarations");
-      field <- pChoice fieldAtom (pFail "newtype constructor requires exactly one field");
+      (,) field recordFields <-
+        pChoice
+          (do {
+             pExplicitOpenBrace;
+             groups <- pSepBy (recordFieldDeclGroup False) (pToken ",");
+             pToken "}";
+             case concat groups of {
+               (:) ((,,) fname _ fty) [] ->
+                 pPure ((,) fty ((:) (RecordFieldDecl name ctor ((:) fname [])) []));
+               _ -> pFail "newtype record constructor requires exactly one field"
+             }
+           })
+          (do {
+             bang <- pOptional (pToken "!");
+             when (isJust bang) (pFail "strictness annotations are not allowed in newtype declarations");
+             f <- pChoice fieldAtom (pFail "newtype constructor requires exactly one field");
+             pPure ((,) f [])
+           });
       pChoice
         (pLook (pChoices ((:) (pToken "deriving") ((:) (pToken ";") ((:) (pToken "}") [])))))
         (pFail "newtype declarations must have exactly one constructor with one field");
@@ -2062,7 +2266,7 @@ module Bootstrap.Parser where {
           else DataDeclK name parameters constructors
       };
       derived <- pEither (buildDerivedInstances name parameters constructors derivedNames);
-      pPure ((,,) decl derived ((,) name ctor))
+      pPure ((,,,) decl derived ((,) name ctor) recordFields)
     };
   derivingClause :: Parser ([] String);
   derivingClause =

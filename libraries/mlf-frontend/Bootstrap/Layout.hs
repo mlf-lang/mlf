@@ -95,14 +95,14 @@ module Bootstrap.Layout where {
             if not (isMlfHaskellSyntax syntax) && eqString (tokenText t) "rec"
             then (:) t (arrange syntax frames (Just (AfterLet (tokenEndLine t))) (Just t) ts finish)
             else if eqString (tokenText t) "{"
-                 then (:) t (nextToken syntax t ts finish (pushToken syntax t frames))
+                 then (:) t (nextToken syntax t ts finish ((:) (Explicit "{") frames))
                  else if (isHaskellSurfaceSyntax syntax || tokenLine t > line)
                       then opened syntax LayoutBindings frames previous t ts finish
                       else normal syntax frames previous t ts finish;
           Just (Open kind) ->
             if eqString (tokenText t) "{"
             then (:) t (nextToken syntax t ts finish (case kind of {
-              LayoutDo -> Explicit "do" : frames; _ -> pushToken syntax t frames
+              LayoutDo -> Explicit "do" : frames; _ -> Explicit "{" : frames
             }))
             else opened syntax kind frames previous t ts finish;
           Nothing -> normal syntax frames previous t ts finish
@@ -201,7 +201,7 @@ module Bootstrap.Layout where {
       else case stringCodeAt text 0 of {
         40 -> continue ((:) (Explicit text) stack);
         91 -> continue ((:) (Explicit text) stack);
-        123 -> continue ((:) (Explicit text) stack);
+        123 -> continue ((:) (Explicit (if isMlfHaskellSyntax syntax then "record" else text)) stack);
         41 -> close "("; 93 -> close "["; 125 -> close "{";
         44 -> normalLayout syntax stack previous token rest finish;
         _ -> continue stack
@@ -277,8 +277,10 @@ module Bootstrap.Layout where {
     let {
       text = tokenText token
     } in
-    if (eqString text "(" || (eqString text "[" || eqString text "{"))
+    if (eqString text "(" || eqString text "[")
     then (:) (Explicit text) frames
+    else if eqString text "{"
+         then (:) (Explicit (if isMlfHaskellSyntax syntax then "record" else text)) frames
     else if eqString text "let"
          then (:) (Marker LetMark (tokenColumn token)) frames
          else if eqString text "if"
@@ -448,7 +450,7 @@ module Bootstrap.Layout where {
         };
       _ -> Nothing
     };
-  closesDelimiter actual wanted = eqString actual wanted || (eqString actual "do" && eqString wanted "{");
+  closesDelimiter actual wanted = eqString actual wanted || ((eqString actual "do" || eqString actual "record") && eqString wanted "{");
   closeExplicit :: String -> [] Frame -> (,) String ([] Frame);
   closeExplicit wanted frames =
     case searchExplicit wanted frames of {
@@ -478,7 +480,7 @@ module Bootstrap.Layout where {
   searchCollection frames =
     case frames of {
       (:) (Explicit delimiter) _ ->
-        if (eqString delimiter "(" || eqString delimiter "[")
+        if (eqString delimiter "(" || (eqString delimiter "[" || eqString delimiter "record"))
         then Just ((,) "" frames)
         else Nothing;
       (:) (Layout _ _) rest ->

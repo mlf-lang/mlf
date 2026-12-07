@@ -11,6 +11,7 @@ module Bootstrap.Module where {
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Data as D;
+  import qualified Bootstrap.Kind as Kind;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.Parser as Parser;
   import qualified Bootstrap.Surface as Surface;
@@ -40,6 +41,10 @@ module Bootstrap.Module where {
   sourceNewtypes (SourceFrontendDecls _ _ xs _ _ _) = xs;
   sourceStrictFields :: SourceFrontendDecls -> [] ((,) String ([] Bool));
   sourceStrictFields (SourceFrontendDecls _ _ _ xs _ _) = xs;
+  sourceRecordFields :: SourceFrontendDecls -> [] RecordFieldDecl;
+  sourceRecordFields (SourceFrontendDecls _ _ _ _ xs _) = xs;
+  sourceClassDefaults :: SourceFrontendDecls -> [] ((,,) String String SExpr);
+  sourceClassDefaults (SourceFrontendDecls _ _ _ _ _ xs) = xs;
   isBuiltinModule name = (eqString name "Prelude" || eqString name "MLF.Primitive");
   -- A script is an entry, never a named import. This owner cannot be spelled
   -- by the source module grammar. Public source spans still use Main.
@@ -373,7 +378,22 @@ module Bootstrap.Module where {
       (Map Entity Fixity)
       (Map String TypeSynonymDecl)
       (Map String (V.Index Declaration))
-      (Set String);
+      (Set String)
+      (Map String ((,) String ([] String)))
+      (Map String ((,) Int ([] ((,) String ([] String)))))
+      (Map String ([] Bool))
+      (Map String Int)
+      (Map String ([] ((,,) String (V.Index Declaration) (V.Index Declaration))));
+  data OwnFrontendTables =
+    OwnFrontendTables
+      (Map String ([] ((,) Entity Fixity)))
+      (Map String ([] ((,) Entity TypeSynonymDecl)))
+      (Map String ([] ((,,) Entity ([] Entity) ((,,) String String String))))
+      (Map String ([] ((,,) Entity ([] Entity) ((,,) String String ([] String)))))
+      (Map String ([] ((,) Entity ((,,) String String String))))
+      (Map String ([] ((,,) Entity ([] Entity) ((,,) String ([] Bool) String))));
+  emptyOwnFrontendTables :: OwnFrontendTables;
+  emptyOwnFrontendTables = OwnFrontendTables M.empty M.empty M.empty M.empty M.empty M.empty;
   builtinEntityFixities :: Map Entity Fixity;
   builtinEntityFixities =
     M.fromList compareEntity
@@ -399,15 +419,26 @@ module Bootstrap.Module where {
         (,) (Entity "MLF.Primitive" ">>" (Method "Monad")) (InfixLeft 1),
         (,) (Entity "MLF.Primitive" "$" Value) (InfixRight 0) ];
   emptyFrontendContext :: FrontendContext;
-  emptyFrontendContext = FrontendContext builtinEntityFixities M.empty M.empty Set.empty;
+  emptyFrontendContext =
+    FrontendContext builtinEntityFixities M.empty M.empty Set.empty M.empty M.empty M.empty M.empty M.empty;
   contextFixities :: FrontendContext -> Map Entity Fixity;
-  contextFixities (FrontendContext fs _ _ _) = fs;
+  contextFixities (FrontendContext fs _ _ _ _ _ _ _ _) = fs;
   contextSynonyms :: FrontendContext -> Map String TypeSynonymDecl;
-  contextSynonyms (FrontendContext _ ss _ _) = ss;
+  contextSynonyms (FrontendContext _ ss _ _ _ _ _ _ _) = ss;
   contextWrappers :: FrontendContext -> Map String (V.Index Declaration);
-  contextWrappers (FrontendContext _ _ ws _) = ws;
+  contextWrappers (FrontendContext _ _ ws _ _ _ _ _ _) = ws;
   contextNewtypes :: FrontendContext -> Set String;
-  contextNewtypes (FrontendContext _ _ _ ns) = ns;
+  contextNewtypes (FrontendContext _ _ _ ns _ _ _ _ _) = ns;
+  contextRecordCtors :: FrontendContext -> Map String ((,) String ([] String));
+  contextRecordCtors (FrontendContext _ _ _ _ rs _ _ _ _) = rs;
+  contextTypeRecords :: FrontendContext -> Map String ((,) Int ([] ((,) String ([] String))));
+  contextTypeRecords (FrontendContext _ _ _ _ _ trs _ _ _) = trs;
+  contextStrictFields :: FrontendContext -> Map String ([] Bool);
+  contextStrictFields (FrontendContext _ _ _ _ _ _ sfs _ _) = sfs;
+  contextCtorArities :: FrontendContext -> Map String Int;
+  contextCtorArities (FrontendContext _ _ _ _ _ _ _ cas _) = cas;
+  contextClassDefaults :: FrontendContext -> Map String ([] ((,,) String (V.Index Declaration) (V.Index Declaration)));
+  contextClassDefaults (FrontendContext _ _ _ _ _ _ _ _ cds) = cds;
   data Interface = Interface (Map ((,) ModuleSpace String) (Set Entity));
   data Names = Names (Map Entity String);
   data Renamed = Renamed Dependency.Symbols ([] DataDecl) ([] (R.Class Declaration))
@@ -721,10 +752,18 @@ module Bootstrap.Module where {
             (sourceClasses source)
       };
       let {
-        synonymEntities = map (\(TypeSynonymDecl n _ _) -> entity n TypeSynonym) synonyms
+        synonymEntities = map (\(TypeSynonymDecl n _ _) -> entity n TypeSynonym) synonyms;
+        recordDecls = sourceRecordFields (sourceFrontendDecls source);
+        recordFieldEntities =
+          if null recordDecls
+          then []
+          else map (\((,) tyName fname) -> entity fname (FieldSelector tyName))
+                 (nubBy (eqPair eqString eqString)
+                    (concatMap (\(RecordFieldDecl tyName _ fnames) -> map (\f -> (,) tyName f) fnames)
+                       recordDecls))
       };
       let {
-        entries = append values (append datatypes (append classes synonymEntities))
+        entries = append values (append datatypes (append classes (append synonymEntities recordFieldEntities)))
       };
       -- The interface map uses the exact namespace/spelling key needed by
       -- duplicate admission. Reuse it instead of a second inventory scan.
@@ -1157,12 +1196,17 @@ module Bootstrap.Module where {
           (sourceInstances source)
     } in
     let {
-      synonyms = map (\(TypeSynonymDecl n _ _) -> n) (sourceTypeSynonyms (sourceFrontendDecls source))
+      decls = sourceFrontendDecls source;
+      synonyms = map (\(TypeSynonymDecl n _ _) -> n) (sourceTypeSynonyms decls);
+      recFields = concatMap (\(RecordFieldDecl _ _ fs) -> fs) (sourceRecordFields decls);
+      defBodies = concatMap (\((,,) _ _ e) -> Desugar.allNames e) (sourceClassDefaults decls)
     } in
     append datatypes
       (append classes
          (append synonyms
-            (append values (append methods (maybe [] Desugar.allNames (sourceBody source))))));
+            (append recFields
+               (append defBodies
+                  (append values (append methods (maybe [] Desugar.allNames (sourceBody source))))))));
   chooseName :: Set String -> String -> Int -> (,) String Int;
   chooseName used prefix index =
     let {
@@ -1591,34 +1635,50 @@ module Bootstrap.Module where {
       (V.indices (Dependency.symbolNodes symbols)));
     others = M.fromDistinctAscList (map (\((,) e n) -> (,) e (OtherName n)) (snd parts))
   } in Bindings symbols (M.union compareEntity slots others);
-  resolveNamesWithKeyAndExternals :: (Entity -> String) -> Names -> [] String -> (,) Bindings (Map String (V.Index Declaration));
-  resolveNamesWithKeyAndExternals stable allocated@(Names entries) externalWrappers =
-    if null externalWrappers
+  resolveNamesWithKeyAndExternals :: (Entity -> String) ->
+                                     Names ->
+                                     [] String ->
+                                     [] ((,) String String) ->
+                                     (,) Bindings (Map String (V.Index Declaration));
+  resolveNamesWithKeyAndExternals stable allocated@(Names entries) externalWrappers externalMethods =
+    if (null externalWrappers && null externalMethods)
     then (,) (resolveNamesWithKey stable allocated) M.empty
     else let {
       isTerm entry = case role (fst entry) of { Value -> True; Method _ -> True; FieldSelector _ -> True; _ -> False };
       parts = partition isTerm (M.toList entries);
       terms = fst parts;
       localNames = Set.fromList compareString (map snd terms);
-      uniqueExternals =
+      uniqueWrappers =
         filter (\w -> not (Set.member compareString w localNames))
           (Set.toList (Set.fromList compareString externalWrappers));
+      wrapperSet = Set.fromList compareString uniqueWrappers;
+      uniqueMethods =
+        filter (\((,) m _) -> not (Set.member compareString m localNames || Set.member compareString m wrapperSet))
+          (nubBy (\a b -> eqString (fst a) (fst b)) externalMethods);
       termRows = map (\((,) e n) -> (,,,) n (stable e) (displayEntity e) (case role e of { Method _ -> True; _ -> False })) terms;
-      extRows = map (\w -> (,,,) w w w False) uniqueExternals;
-      base = Dependency.symbolsWithLabels (append termRows extRows);
+      wrapperRows = map (\w -> (,,,) w w w False) uniqueWrappers;
+      methodRows = map (\((,) m _) -> (,,,) m m m True) uniqueMethods;
+      base = Dependency.symbolsWithLabels (append termRows (append wrapperRows methodRows));
       allIndices = V.indices (Dependency.symbolNodes base);
-      termIndices = take (length terms) allIndices;
-      extIndices = drop (length terms) allIndices;
+      termCount = length terms;
+      wrapperCount = length uniqueWrappers;
+      termIndices = take termCount allIndices;
+      wrapperIndices = take wrapperCount (drop termCount allIndices);
+      extMethodIndices = drop (termCount + wrapperCount) allIndices;
       methodOwner ((,) ((,) entity _) i) = case role entity of {
         Method className -> let { klass = Entity (owner entity) className Class } in
           Just ((,) i (M.findWithDefault compareEntity (stable klass) klass entries));
         _ -> Nothing
       };
-      symbols = Dependency.withMethodOwners base (mapMaybe methodOwner (zip terms termIndices));
+      extMethodOwners = zipWith (\i ((,) _ cls) -> (,) i cls) extMethodIndices uniqueMethods;
+      symbols = Dependency.withMethodOwners base (append (mapMaybe methodOwner (zip terms termIndices)) extMethodOwners);
       slots = M.fromDistinctAscList (zipWith (\entry i -> (,) (fst entry) (TermSlot i)) terms termIndices);
       others = M.fromDistinctAscList (map (\((,) e n) -> (,) e (OtherName n)) (snd parts));
-      extSlotMap = M.fromList compareString (zip uniqueExternals extIndices)
-    } in (,) (Bindings symbols (M.union compareEntity slots others)) extSlotMap;
+      localSlotMap = M.fromList compareString (zip (map snd terms) termIndices);
+      wrapperSlotMap = M.fromList compareString (zip uniqueWrappers wrapperIndices);
+      methodSlotMap = M.fromList compareString (zip (map fst uniqueMethods) extMethodIndices);
+      allSlotMap = M.union compareString localSlotMap (M.union compareString wrapperSlotMap methodSlotMap)
+    } in (,) (Bindings symbols (M.union compareEntity slots others)) allSlotMap;
   bindingSymbols (Bindings symbols _) = symbols;
   bindingText symbols binding = case binding of {
     TermSlot i -> Dependency.symbolName symbols i; OtherName name -> name
@@ -1646,14 +1706,17 @@ module Bootstrap.Module where {
     Boolean b -> Right (R.BoolLit b);
     _ -> Left ("not a data constructor: " ++ label entity)
   };
+  constructorByCanonical :: FrontendContext -> String -> R.Expr Declaration;
+  constructorByCanonical ctx cname =
+    case M.lookup compareString cname (contextWrappers ctx) of {
+      Just slot -> R.Global slot;
+      Nothing -> R.Constructor cname
+    };
   constructorIn :: FrontendContext -> Bindings -> Entity -> Either String (R.Expr Declaration);
   constructorIn ctx bindings entity = case role entity of {
     Constructor _ -> do {
       cname <- bindingSpelling bindings entity;
-      case M.lookup compareString cname (contextWrappers ctx) of {
-        Just slot -> Right (R.Global slot);
-        Nothing -> Right (R.Constructor cname)
-      }
+      Right (constructorByCanonical ctx cname)
     };
     Boolean b -> Right (R.BoolLit b);
     _ -> Left ("not a data constructor: " ++ label entity)
@@ -1690,6 +1753,33 @@ module Bootstrap.Module where {
     } else case M.lookup compareString name bound of {
       Just binder -> Right (R.LocalHook binder);
       Nothing -> bindEither (lookupEntity Terms name env) (hookVariable bindings)
+    };
+  builtinConstructorArity :: String -> Maybe Int;
+  builtinConstructorArity name =
+    if (eqString name "()" || eqString name "[]")
+    then Just 0
+    else if eqString name ":"
+         then Just 2
+         else let { len = stringLength name } in
+              if (len >= 3 && (stringCodeAt name 0 == 40 && stringCodeAt name (len - 1) == 41))
+              then if all (\i -> stringCodeAt name i == 44) (range 1 (len - 2))
+                   then Just (len - 1)
+                   else Nothing
+              else Nothing;
+  validateRecordFieldFor :: Interface -> String -> String -> String -> [] String -> String -> Either String String;
+  validateRecordFieldFor env ctorOwner tySpelling con declaredFields fieldRef =
+    do {
+      fEntity <- lookupEntity Terms fieldRef env;
+      case role fEntity of {
+        FieldSelector parentTy ->
+          if (eqString (owner fEntity) ctorOwner && eqString parentTy tySpelling)
+          then let { fname = spelling fEntity } in
+               if elem eqString fname declaredFields
+               then Right fname
+               else Left ("field " ++ (fieldRef ++ (" does not belong to constructor " ++ con)))
+          else Left ("field " ++ (fieldRef ++ (" does not belong to constructor " ++ con)));
+        _ -> Left ("not a record field: " ++ fieldRef)
+      }
     };
   resolvePattern = resolvePatternWith emptyFrontendContext;
   resolvePatternWith ctx bindings env bound pattern = let {
@@ -1734,7 +1824,58 @@ module Bootstrap.Module where {
     SIntPattern n -> return (R.IntPattern n); SStringPattern t -> return (R.StringPattern t);
     SBoolPattern b -> return (R.BoolPattern b);
     SInfixPatternChain _ _ -> Fresh.freshFail "infix pattern chains must be resolved before name resolution";
-    SRecordPattern _ _ -> Fresh.freshFail "record patterns must be lowered before name resolution"
+    SRecordPattern con fields ->
+      if D.sourceBuiltinConstructor con
+      then if not (null fields)
+           then Fresh.freshFail ("constructor " ++ (con ++ " has no record fields"))
+           else case builtinConstructorArity con of {
+                  Just arity -> return (R.ConstructorPattern con (replicate arity Nothing));
+                  Nothing -> Fresh.freshFail ("unknown constructor in record pattern: " ++ con)
+                }
+      else do {
+             ctorEntity <- Fresh.freshLift (lookupEntity Terms con env);
+             case role ctorEntity of {
+               Boolean b ->
+                 if null fields
+                 then return (R.BoolPattern b)
+                 else Fresh.freshFail ("constructor " ++ (con ++ " has no record fields"));
+               Constructor tySpelling ->
+                 do {
+                   canonicalCtor <- Fresh.freshLift (bindingSpelling bindings ctorEntity);
+                   case M.lookup compareString canonicalCtor (contextRecordCtors ctx) of {
+                     Just ((,) _ declaredFields) ->
+                       do {
+                         resolvedFields <-
+                           mapM
+                             (\((,) f patExpr) ->
+                                do {
+                                  fname <- Fresh.freshLift (validateRecordFieldFor env (owner ctorEntity) tySpelling con declaredFields f);
+                                  p' <- child patExpr;
+                                  return ((,) fname p')
+                                })
+                             fields;
+                         if length resolvedFields /= Set.size (Set.fromList compareString (map fst resolvedFields))
+                         then Fresh.freshFail ("duplicate field in record pattern for " ++ con)
+                         else let {
+                                patMap = M.fromList compareString resolvedFields;
+                                orderedPats = map (\fn -> M.findWithDefault compareString (R.DefaultPattern Nothing) fn patMap) declaredFields
+                              } in
+                              if null orderedPats
+                              then return (R.ConstructorPattern canonicalCtor [])
+                              else return (R.NestedPattern canonicalCtor orderedPats)
+                       };
+                     Nothing ->
+                       if not (null fields)
+                       then Fresh.freshFail ("constructor " ++ (con ++ " has no record fields"))
+                       else case M.lookup compareString canonicalCtor (contextCtorArities ctx) of {
+                              Just arity -> return (R.ConstructorPattern canonicalCtor (replicate arity Nothing));
+                              Nothing -> Fresh.freshFail ("unknown constructor arity in record pattern: " ++ con)
+                            }
+                   }
+                 };
+               _ -> Fresh.freshFail ("not a constructor pattern: " ++ con)
+             }
+           }
   };
   lookupOpFixity :: Interface -> Map Entity Fixity -> Map String Fixity -> SInfixItem -> Either String Fixity;
   lookupOpFixity env entityFixities localFixities (SInfixItem op isCon _) =
@@ -2200,8 +2341,179 @@ module Bootstrap.Module where {
     SLeftSection _ _ -> Fresh.freshFail "operator sections must be resolved before name resolution";
     SRightSection _ _ -> Fresh.freshFail "operator sections must be resolved before name resolution";
     SUnaryNeg _ -> Fresh.freshFail "unary negation must be resolved before name resolution";
-    SRecordConstruct _ _ -> Fresh.freshFail "record construction must be lowered before name resolution";
-    SRecordUpdate _ _ -> Fresh.freshFail "record update must be lowered before name resolution";
+    SRecordConstruct con fields ->
+      if D.sourceBuiltinConstructor con
+      then if not (null fields)
+           then Fresh.freshFail ("constructor " ++ (con ++ " has no record fields"))
+           else case builtinConstructorArity con of {
+                  Just arity ->
+                    let {
+                      panics = replicate arity (R.App (R.Prim PPanic) (R.StringLit ("uninitialized field in " ++ con)))
+                    } in return (foldl R.App (R.Constructor con) panics);
+                  Nothing -> Fresh.freshFail ("unknown constructor in record construction: " ++ con)
+                }
+      else do {
+             ctorEntity <- Fresh.freshLift (lookupEntity Terms con env);
+             case role ctorEntity of {
+               Boolean b ->
+                 if null fields
+                 then return (R.BoolLit b)
+                 else Fresh.freshFail ("constructor " ++ (con ++ " has no record fields"));
+               Constructor tySpelling ->
+                 do {
+                   canonicalCtor <- Fresh.freshLift (bindingSpelling bindings ctorEntity);
+                   ctorExpr <- Fresh.freshLift (constructorIn ctx bindings ctorEntity);
+                   case M.lookup compareString canonicalCtor (contextRecordCtors ctx) of {
+                     Just ((,) _ declaredFields) ->
+                       do {
+                         resolvedFields <-
+                           mapM
+                             (\((,) f rhsExpr) ->
+                                do {
+                                  fname <- Fresh.freshLift (validateRecordFieldFor env (owner ctorEntity) tySpelling con declaredFields f);
+                                  e' <- child rhsExpr;
+                                  return ((,) fname e')
+                                })
+                             fields;
+                         if length resolvedFields /= Set.size (Set.fromList compareString (map fst resolvedFields))
+                         then Fresh.freshFail ("duplicate field in record construction for " ++ con)
+                         else do {
+                                let {
+                                  valMap = M.fromList compareString resolvedFields;
+                                  strictBits =
+                                    M.findWithDefault compareString
+                                      (replicate (length declaredFields) False)
+                                      canonicalCtor
+                                      (contextStrictFields ctx)
+                                };
+                                args <-
+                                  mapM
+                                    (\((,) fn isStrict) ->
+                                       case M.lookup compareString fn valMap of {
+                                         Just e' -> return e';
+                                         Nothing ->
+                                           if isStrict
+                                           then Fresh.freshFail ("missing strict record field " ++ (fn ++ (" in constructor " ++ con)))
+                                           else return (R.App (R.Prim PPanic) (R.StringLit ("uninitialized record field: " ++ fn)))
+                                       })
+                                    (zip declaredFields strictBits);
+                                return (foldl R.App ctorExpr args)
+                              }
+                       };
+                     Nothing ->
+                       if not (null fields)
+                       then Fresh.freshFail ("constructor " ++ (con ++ " has no record fields"))
+                       else case M.lookup compareString canonicalCtor (contextCtorArities ctx) of {
+                              Just arity ->
+                                let {
+                                  strictBits =
+                                    M.findWithDefault compareString
+                                      (replicate arity False)
+                                      canonicalCtor
+                                      (contextStrictFields ctx)
+                                } in
+                                if any (\b -> b) strictBits
+                                then Fresh.freshFail ("missing strict field in constructor " ++ con)
+                                else return (foldl R.App ctorExpr (replicate arity (R.App (R.Prim PPanic) (R.StringLit ("uninitialized field in " ++ con)))));
+                              Nothing -> Fresh.freshFail ("unknown constructor arity in record construction: " ++ con)
+                            }
+                   }
+                 };
+               _ -> Fresh.freshFail ("not a data constructor: " ++ con)
+             }
+           };
+    SRecordUpdate target fields ->
+      if null fields
+      then Fresh.freshFail "record update requires at least one field"
+      else do {
+             resolvedUpdates <-
+               mapM
+                 (\((,) f rhsExpr) ->
+                    do {
+                      fEntity <- Fresh.freshLift (lookupEntity Terms f env);
+                      ownerPair <-
+                        case role fEntity of {
+                          FieldSelector parentTy -> return ((,) (owner fEntity) parentTy);
+                          _ -> Fresh.freshFail ("not a record field: " ++ f)
+                        };
+                      let { fname = spelling fEntity };
+                      e' <- child rhsExpr;
+                      valBinder <- newBinder ("recVal_" ++ fname);
+                      return ((,) ownerPair ((,,) fname valBinder e'))
+                    })
+                 fields;
+             case resolvedUpdates of {
+               [] -> Fresh.freshFail "record update requires at least one field";
+               (:) ((,) firstOwnerPair _) _ ->
+                 if any (\((,) op _) -> not (eqPair eqString eqString op firstOwnerPair)) resolvedUpdates
+                 then Fresh.freshFail "record update mixes fields from different datatypes"
+                 else let {
+                        updatedRows = map snd resolvedUpdates;
+                        updatedNames = map (\((,,) fn _ _) -> fn) updatedRows
+                      } in
+                      if length updatedNames /= Set.size (Set.fromList compareString updatedNames)
+                      then Fresh.freshFail "duplicate field in record update"
+                      else do {
+                             let { firstOwner = fst firstOwnerPair; firstTy = snd firstOwnerPair };
+                             canonicalTy <- Fresh.freshLift (bindingSpelling bindings (Entity firstOwner firstTy Datatype));
+                             (,) totalCtors ctorRecords <-
+                               case M.lookup compareString canonicalTy (contextTypeRecords ctx) of {
+                                 Just info -> return info;
+                                 Nothing -> Fresh.freshFail ("not a record datatype: " ++ firstTy)
+                               };
+                             let {
+                               matching =
+                                 filter
+                                   (\((,) _ declFields) -> all (\fn -> elem eqString fn declFields) updatedNames)
+                                   ctorRecords
+                             };
+                             if null matching
+                             then Fresh.freshFail ("no constructor of " ++ (firstTy ++ " contains all updated fields"))
+                             else do {
+                                    target' <- child target;
+                                    let {
+                                      updatedBinderMap =
+                                        M.fromList compareString (map (\((,,) fn b _) -> (,) fn b) updatedRows)
+                                    };
+                                    arms <-
+                                      mapM
+                                        (\((,) canonicalCtor declFields) ->
+                                           do {
+                                             slotPairs <-
+                                               mapM
+                                                 (\fn ->
+                                                    case M.lookup compareString fn updatedBinderMap of {
+                                                      Just newB -> return ((,) Nothing (R.Local newB));
+                                                      Nothing ->
+                                                        do {
+                                                          oldB <- newBinder ("rec_" ++ fn);
+                                                          return ((,) (Just oldB) (R.Local oldB))
+                                                        }
+                                                    })
+                                                 declFields;
+                                             let {
+                                               armPat = R.ConstructorPattern canonicalCtor (map fst slotPairs);
+                                               armBody = foldl R.App (constructorByCanonical ctx canonicalCtor) (map snd slotPairs)
+                                             };
+                                             return ((,) armPat armBody)
+                                           })
+                                        matching;
+                                    let {
+                                      finalArms =
+                                        if length matching < totalCtors
+                                        then append arms
+                                               ((:) ((,) (R.DefaultPattern Nothing)
+                                                       (R.App (R.Prim PPanic) (R.StringLit ("record update failed for " ++ firstTy)))) [])
+                                        else arms
+                                    };
+                                    return
+                                      (foldr (\((,,) _ b rhs') body -> R.Let b rhs' body)
+                                         (R.Case target' finalArms)
+                                         updatedRows)
+                                  }
+                           }
+             }
+           };
     SFixityScope _ _ -> Fresh.freshFail "local fixity scopes must be resolved before name resolution";
     SSourceDefinition b -> fmap R.SourceDefinition (child b);
     SCallSite display loc b -> fmap (resolvedCallSite display loc) (child b);
@@ -2398,9 +2710,21 @@ module Bootstrap.Module where {
       };
       context <- mapM (resolvePredicateIn ctx avoid names env) (instanceContext inst);
       name <- bindingSpelling names klass;
+      let {
+        suppliedIds = Set.fromList compareInt (map (\((,) i _) -> V.toInt i) methods);
+        filledDefaults =
+          if eqString (owner klass) "MLF.Primitive"
+          then []
+          else mapMaybe
+                 (\((,,) _ methodSlot defaultSlot) ->
+                    if Set.member compareInt (V.toInt methodSlot) suppliedIds
+                    then Nothing
+                    else Just ((,) methodSlot (R.Global defaultSlot)))
+                 (M.findWithDefault compareString [] name (contextClassDefaults ctx))
+      };
       mapM_ (checkInstanceHeadNotSynonym env) (instanceHead inst);
       head <- mapM (resolveTypeIn ctx avoid names env) (instanceHead inst);
-      Right (R.Instance (instanceVariables inst) context name head methods)
+      Right (R.Instance (instanceVariables inst) context name head (append methods filledDefaults))
     };
   buildWrapperAnnotation :: DataDecl -> ConstructorDecl -> SAnnotation;
   buildWrapperAnnotation decl (ConstructorDecl _ fields) =
@@ -2470,6 +2794,202 @@ module Bootstrap.Module where {
            stBindings <- mapM (\((,) ctorName bits) -> buildOne "$strict$" ctorName bits) stricts;
            Right (append ntBindings stBindings)
          };
+  fieldAlphaEqAt :: Int -> Map String Int -> Map String Int -> Field -> Field -> Bool;
+  fieldAlphaEqAt depth env1 env2 f1 f2 =
+    case (,) f1 f2 of {
+      (,) (Parameter x) (Parameter y) ->
+        case (,) (M.lookup compareString x env1) (M.lookup compareString y env2) of {
+          (,) (Just i) (Just j) -> i == j;
+          (,) Nothing Nothing -> eqString x y;
+          _ -> False
+        };
+      (,) (Function a1 b1) (Function a2 b2) ->
+        (fieldAlphaEqAt depth env1 env2 a1 a2 && fieldAlphaEqAt depth env1 env2 b1 b2);
+      (,) (Applied c1 fs1) (Applied c2 fs2) ->
+        (eqString c1 c2 && (length fs1 == length fs2 && all (\((,) a b) -> fieldAlphaEqAt depth env1 env2 a b) (zip fs1 fs2)));
+      (,) (Application a1 b1) (Application a2 b2) ->
+        (fieldAlphaEqAt depth env1 env2 a1 a2 && fieldAlphaEqAt depth env1 env2 b1 b2);
+      (,) (Quantified v1 k1 b1) (Quantified v2 k2 b2) ->
+        (Kind.eqKind k1 k2 &&
+         fieldAlphaEqAt (depth + 1)
+           (M.insert compareString v1 depth env1)
+           (M.insert compareString v2 depth env2)
+           b1 b2);
+      _ -> False
+    };
+  fieldAlphaEq :: Field -> Field -> Bool;
+  fieldAlphaEq = fieldAlphaEqAt 0 M.empty M.empty;
+  findFieldIndex :: String -> Int -> [] String -> Maybe Int;
+  findFieldIndex wanted index names =
+    case names of {
+      [] -> Nothing;
+      (:) n rest -> if eqString wanted n then Just index else findFieldIndex wanted (index + 1) rest
+    };
+  buildSelectorAnnotation :: DataDecl -> Field -> SAnnotation;
+  buildSelectorAnnotation decl fieldTy =
+    let {
+      binders = D.datatypeBinders decl;
+      avoid = Set.fromList compareString (map fst binders);
+      dataTy = SCon (D.datatypeName decl) (map (\((,) v _) -> STVar v) binders);
+      retTy = substSType avoid M.empty (fieldToSType fieldTy);
+      polyTy =
+        foldr
+          (\((,) v k) body ->
+             SForall Flexible v (if Kind.eqKind k Star then SBottom else SBottomKind k) body)
+          (SArrow dataTy retTy)
+          binders
+    } in SAnnotation [] polyTy;
+  buildSelectorBody :: String -> [] ((,,) String Int ([] String)) -> Either String (R.Expr Declaration);
+  buildSelectorBody fname ctors =
+    Fresh.runFreshFrom Set.empty
+      (do {
+         recBinder <- newBinder "record";
+         arms <-
+           mapM
+             (\((,,) canonicalCtor arity ctorFields) ->
+                case findFieldIndex fname 0 ctorFields of {
+                  Just idx ->
+                    do {
+                      valBinder <- newBinder "field";
+                      let {
+                        slots =
+                          if arity == 0
+                          then []
+                          else map (\i -> if i == idx then Just valBinder else Nothing) (range 0 (arity - 1))
+                      };
+                      return ((,) (R.ConstructorPattern canonicalCtor slots) (R.Local valBinder))
+                    };
+                  Nothing ->
+                    return
+                      ((,) (R.ConstructorPattern canonicalCtor (replicate arity Nothing))
+                         (R.App (R.Prim PPanic) (R.StringLit ("record field " ++ (fname ++ " is not present in constructor")))))
+                })
+             ctors;
+         return (R.Lam recBinder Nothing (R.Case (R.Local recBinder) arms))
+       });
+  buildModuleSelectors :: Bindings -> SourceModule -> [] DataDecl -> Either String ([] Dependency.Bound);
+  buildModuleSelectors names source resolvedDatatypes =
+    let {
+      recs = sourceRecordFields (sourceFrontendDecls source)
+    } in
+    if null recs
+    then Right []
+    else let {
+           modName = moduleIdentity source;
+           recByCtor = M.fromList compareString (map (\(RecordFieldDecl _ c fs) -> (,) c fs) recs);
+           buildDatatypeSelectors ((,) origDecl resDecl) =
+             let {
+               origTyName = D.datatypeName origDecl;
+               ctorPairs = zip (D.datatypeConstructors origDecl) (D.datatypeConstructors resDecl);
+               ctorInfos =
+                 map
+                   (\((,) origCtor resCtor) ->
+                      let {
+                        origCtorName = D.constructorName origCtor;
+                        resCtorName = D.constructorName resCtor;
+                        resFields = map D.canonicalSourceField (D.constructorFields resCtor);
+                        fnames = M.findWithDefault compareString [] origCtorName recByCtor
+                      } in (,,,) resCtorName (length resFields) fnames (zip fnames resFields))
+                   ctorPairs;
+               uniqueFields = nubBy eqString (concatMap (\((,,,) _ _ fnames _) -> fnames) ctorInfos);
+               armMeta = map (\((,,,) cname arity fnames _) -> (,,) cname arity fnames) ctorInfos
+             } in
+             if null uniqueFields
+             then Right []
+             else mapM
+                    (\fname ->
+                       let {
+                         fieldTypes =
+                           concatMap
+                             (\((,,,) _ _ _ pairs) ->
+                                mapMaybe (\((,) fn fty) -> if eqString fn fname then Just fty else Nothing) pairs)
+                             ctorInfos
+                       } in
+                       case fieldTypes of {
+                         [] -> Left ("missing field type for record selector: " ++ fname);
+                         (:) firstTy restTys ->
+                           if not (all (fieldAlphaEq firstTy) restTys)
+                           then Left ("conflicting types for record field " ++ (fname ++ (" in datatype " ++ origTyName)))
+                           else do {
+                                  slot <- termId names (Entity modName fname (FieldSelector origTyName));
+                                  body <- buildSelectorBody fname armMeta;
+                                  Right (Dependency.Bound slot (Just (buildSelectorAnnotation resDecl firstTy)) body)
+                                }
+                       })
+                    uniqueFields
+         } in
+         mapEither concat (mapM buildDatatypeSelectors (zip (sourceDatatypes source) resolvedDatatypes));
+  peelMethodScheme :: SType -> (,,) ([] ((,,) Flag String SType)) ([] SPredicate) SType;
+  peelMethodScheme ty =
+    case ty of {
+      SForall flag v bound body ->
+        case peelMethodScheme body of {
+          (,,) vars preds res -> (,,) ((:) ((,,) flag v bound) vars) preds res
+        };
+      SQualified preds body -> (,,) [] preds body;
+      _ -> (,,) [] [] ty
+    };
+  buildClassDefaultAnnotation :: String -> [] ((,) String Kind) -> SType -> SAnnotation;
+  buildClassDefaultAnnotation canonicalCls clsParams resolvedMethodTy =
+    let {
+      clsParamNames = map fst clsParams;
+      clsParamSet = Set.fromList compareString clsParamNames;
+      safeMethodTy = substSType clsParamSet M.empty resolvedMethodTy;
+      clsPred = SPredicate canonicalCls (map (\((,) v _) -> STVar v) clsParams)
+    } in
+    case peelMethodScheme safeMethodTy of {
+      (,,) methodVars methodPreds bodyTy ->
+        let {
+          boundNames = append clsParamNames (map (\((,,) _ v _) -> v) methodVars);
+          freeExtra = Parser.freeTypeNames boundNames safeMethodTy;
+          clsQuantifiers =
+            map (\((,) v k) -> (,,) Flexible v (if Kind.eqKind k Star then SBottom else SBottomKind k)) clsParams;
+          extraQuantifiers = map (\v -> (,,) Flexible v SBottom) freeExtra;
+          allQuantifiers = append clsQuantifiers (append extraQuantifiers methodVars);
+          allPreds = (:) clsPred methodPreds;
+          dmTy =
+            foldr (\((,,) flag v bound) rest -> SForall flag v bound rest)
+              (SQualified allPreds bodyTy)
+              allQuantifiers
+        } in SAnnotation [] dmTy
+    };
+  buildModuleClassDefaults :: (Bindings -> Interface -> SExpr -> Either String (R.Expr Declaration)) ->
+                              Bindings ->
+                              Interface ->
+                              SourceModule ->
+                              [] (R.Class Declaration) -> Either String ([] Dependency.Bound);
+  buildModuleClassDefaults readExpr names env source resolvedClasses =
+    let {
+      defs = sourceClassDefaults (sourceFrontendDecls source)
+    } in
+    if null defs
+    then Right []
+    else let {
+           modName = moduleIdentity source;
+           methodMap =
+             M.fromList (comparePair compareString compareString)
+               (concatMap
+                  (\((,) origCls (R.Class canonicalCls clsParams _ resMethods)) ->
+                     zipWith
+                       (\((,) origMethodName _) ((,) _ resMethodTy) ->
+                          (,) ((,) (className origCls) origMethodName) ((,,) canonicalCls clsParams resMethodTy))
+                       (classMethods origCls)
+                       resMethods)
+                  (zip (sourceClasses source) resolvedClasses))
+         } in
+         mapM
+           (\((,,) origClsName origMethodName defaultExpr) ->
+              case M.lookup (comparePair compareString compareString) ((,) origClsName origMethodName) methodMap of {
+                Nothing -> Left ("default method for undeclared class method: " ++ (origClsName ++ ("." ++ origMethodName)));
+                Just ((,,) canonicalCls clsParams resolvedMethodTy) ->
+                  do {
+                    dmSlot <- termId names (Entity modName ("$dm$" ++ (origClsName ++ ("$" ++ origMethodName))) Value);
+                    dmBody <- readExpr names env defaultExpr;
+                    let { dmAnn = buildClassDefaultAnnotation canonicalCls clsParams resolvedMethodTy };
+                    Right (Dependency.Bound dmSlot (Just dmAnn) dmBody)
+                  }
+              })
+           defs;
   renameModule = renameModuleWith resolveExpr;
   renameModuleWith readExpr = renameModuleIn emptyFrontendContext (\_ _ -> readExpr);
   renameModuleIn ctx readExprFor names local env source = do {
@@ -2486,10 +3006,18 @@ module Bootstrap.Module where {
       mapEither (Dependency.Bound i a) (readExpr names env expression)
     }) (sourceValues source);
     wrappers <- buildModuleWrappers names source ds;
+    selectors <- buildModuleSelectors names source ds;
+    defaults <- buildModuleClassDefaults readExpr names env source cs;
     body <- case sourceBody source of {
       Nothing -> Right Nothing; Just expression -> mapEither Just (readExpr names env expression)
     };
-    Right (Renamed (bindingSymbols names) ds cs instances (append values wrappers) body)
+    let {
+      allBindings =
+        if (null wrappers && (null selectors && null defaults))
+        then values
+        else append values (append wrappers (append selectors defaults))
+    };
+    Right (Renamed (bindingSymbols names) ds cs instances allBindings body)
   };
   renamedSymbols (Renamed symbols _ _ _ _ _) = symbols;
   renamedDatatypes (Renamed _ ds _ _ _ _) = ds;
@@ -2524,16 +3052,54 @@ module Bootstrap.Module where {
   resolveOneWith = resolveModuleUsingWithFrontend (\_ source env _ renamed _ -> Right (Resolved source env renamed));
   resolveModuleUsing complete =
     resolveModuleUsingWithFrontend (\names source env exported renamed _ -> complete names source env exported renamed)
-      emptyFrontendContext ((,,,) M.empty M.empty M.empty M.empty);
+      emptyFrontendContext emptyOwnFrontendTables;
   resolveModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveExprIn);
   resolveFileModuleUsing complete =
     resolveFileModuleUsingWithFrontend (\names source env exported renamed _ -> complete names source env exported renamed)
-      emptyFrontendContext ((,,,) M.empty M.empty M.empty M.empty);
+      emptyFrontendContext emptyOwnFrontendTables;
   resolveFileModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveFileExprIn);
   resolveModuleWith rename complete =
     resolveModuleWithIn (\_ -> rename) (\b s e ex r _ -> complete b s e ex r)
-      emptyFrontendContext ((,,,) M.empty M.empty M.empty M.empty);
-  resolveModuleWithIn renameIn complete ctx ((,,,) ownFixitiesByModule ownSynonymsByModule ownNewtypesByModule ownStrictsByModule) mode names localMap exports source =
+      emptyFrontendContext emptyOwnFrontendTables;
+  moduleFrontendFor :: OwnFrontendTables -> String -> Set Entity -> FrontendMetadata;
+  moduleFrontendFor (OwnFrontendTables ownFixities ownSynonyms ownNewtypes ownRecords ownClassDefaults ownStricts) modName exportedSet =
+    let {
+      modFixities =
+        filter (\((,) entity _) -> Set.member compareEntity entity exportedSet)
+          (M.findWithDefault compareString [] modName ownFixities);
+      modSynonyms =
+        mapMaybe
+          (\((,) entity decl) ->
+             if Set.member compareEntity entity exportedSet then Just decl else Nothing)
+          (M.findWithDefault compareString [] modName ownSynonyms);
+      ctorVisible ctorEntity fieldEntities =
+        Set.member compareEntity ctorEntity exportedSet ||
+        any (\fe -> Set.member compareEntity fe exportedSet) fieldEntities;
+      modNewtypes =
+        mapMaybe
+          (\((,,) entity fieldEntities entry) ->
+             if ctorVisible entity fieldEntities then Just entry else Nothing)
+          (M.findWithDefault compareString [] modName ownNewtypes);
+      modRecords =
+        mapMaybe
+          (\((,,) entity fieldEntities entry) ->
+             if ctorVisible entity fieldEntities then Just entry else Nothing)
+          (M.findWithDefault compareString [] modName ownRecords);
+      modClassDefaults =
+        mapMaybe
+          (\((,) entity entry) ->
+             if Set.member compareEntity entity exportedSet then Just entry else Nothing)
+          (M.findWithDefault compareString [] modName ownClassDefaults);
+      modStricts =
+        mapMaybe
+          (\((,,) entity fieldEntities entry) ->
+             if ctorVisible entity fieldEntities then Just entry else Nothing)
+          (M.findWithDefault compareString [] modName ownStricts)
+    } in
+    if (null modFixities && (null modSynonyms && (null modNewtypes && (null modRecords && (null modClassDefaults && null modStricts)))))
+    then emptyFrontendMetadata
+    else FrontendMetadata modFixities modSynonyms modNewtypes modRecords modClassDefaults modStricts;
+  resolveModuleWithIn renameIn complete ctx ownTables mode names localMap exports source =
     do {
       let { modName = moduleIdentity source };
       local <-
@@ -2551,54 +3117,28 @@ module Bootstrap.Module where {
         mapLeft (\message -> (sourcePath source ++ (": " ++ message)))
           (renameIn ctx names local env source);
       let {
-        exportedSet = visible exported;
-        modFixities =
-          filter (\((,) entity _) -> Set.member compareEntity entity exportedSet)
-            (M.findWithDefault compareString [] modName ownFixitiesByModule);
-        modSynonyms =
-          mapMaybe
-            (\((,) entity decl) ->
-               if Set.member compareEntity entity exportedSet then Just decl else Nothing)
-            (M.findWithDefault compareString [] modName ownSynonymsByModule);
-        modNewtypes =
-          mapMaybe
-            (\((,) entity entry) ->
-               if Set.member compareEntity entity exportedSet then Just entry else Nothing)
-            (M.findWithDefault compareString [] modName ownNewtypesByModule);
-        modStricts =
-          mapMaybe
-            (\((,) entity entry) ->
-               if Set.member compareEntity entity exportedSet then Just entry else Nothing)
-            (M.findWithDefault compareString [] modName ownStrictsByModule);
-        modFrontend =
-          if (null modFixities && (null modSynonyms && (null modNewtypes && null modStricts)))
-          then emptyFrontendMetadata
-          else FrontendMetadata modFixities modSynonyms modNewtypes [] [] modStricts
+        modFrontend = moduleFrontendFor ownTables modName (visible exported)
       };
       complete names source env exported renamed modFrontend
     };
   prepareCrateFrontend :: PreludeMode ->
                           FrontendMetadata ->
+                          [] DataDecl ->
                           Map String (V.Index Declaration) ->
                           Bindings ->
                           Map String Interface ->
                           Map String Interface ->
                           [] SourceModule ->
-                          Either String
-                            ((,,) FrontendContext
-                               ((,,,)
-                                  (Map String ([] ((,) Entity Fixity)))
-                                  (Map String ([] ((,) Entity TypeSynonymDecl)))
-                                  (Map String ([] ((,) Entity ((,,) String String String))))
-                                  (Map String ([] ((,) Entity ((,,) String ([] Bool) String)))))
-                               FrontendMetadata);
-  prepareCrateFrontend mode externalFrontend extSlotMap bindings localMap exports modules =
+                          Either String ((,,) FrontendContext OwnFrontendTables FrontendMetadata);
+  prepareCrateFrontend mode externalFrontend externalData slotByName bindings localMap exports modules =
     let {
       hasLocalFrontend =
-        any (\source -> not (isEmptySourceFrontendDecls (sourceFrontendDecls source))) modules
+        any (\source -> not (isEmptySourceFrontendDecls (sourceFrontendDecls source))) modules;
+      hasMlfSyntax =
+        any (\source -> Lexer.isMlfHaskellSyntax (sourceSyntax source)) modules
     } in
-    if (not hasLocalFrontend && isEmptyFrontendMetadata externalFrontend)
-    then Right ((,,) emptyFrontendContext ((,,,) M.empty M.empty M.empty M.empty) emptyFrontendMetadata)
+    if (not hasLocalFrontend && (not hasMlfSyntax && isEmptyFrontendMetadata externalFrontend))
+    then Right ((,,) emptyFrontendContext emptyOwnFrontendTables emptyFrontendMetadata)
     else do {
            let {
              collectModuleFixities source =
@@ -2701,12 +3241,20 @@ module Bootstrap.Module where {
                             })
                     externalSynonyms
                     (M.toList rawLocals);
+           let {
+             typeFieldEntitiesFor source =
+               M.fromListWith compareString append
+                 (map (\(RecordFieldDecl tyName _ fnames) ->
+                         (,) tyName (map (\f -> Entity (moduleIdentity source) f (FieldSelector tyName)) fnames))
+                    (sourceRecordFields (sourceFrontendDecls source)))
+           };
            ownNewtypeRows <-
              mapM
                (\source ->
                   let {
                     modName = moduleIdentity source;
-                    nts = sourceNewtypes (sourceFrontendDecls source)
+                    nts = sourceNewtypes (sourceFrontendDecls source);
+                    fieldEntitiesByType = typeFieldEntitiesFor source
                   } in
                   if null nts
                   then Right ((,) modName [])
@@ -2718,13 +3266,14 @@ module Bootstrap.Module where {
                                   let {
                                     tyEntity = Entity modName tyName Datatype;
                                     ctorEntity = Entity modName ctorName (Constructor tyName);
-                                    wrapperEntity = Entity modName ("$newtype$" ++ ctorName) Value
+                                    wrapperEntity = Entity modName ("$newtype$" ++ ctorName) Value;
+                                    typeFields = M.findWithDefault compareString [] tyName fieldEntitiesByType
                                   };
                                   canonicalTy <- bindingSpelling bindings tyEntity;
                                   canonicalCtor <- bindingSpelling bindings ctorEntity;
                                   wrapperName <- bindingSpelling bindings wrapperEntity;
                                   wrapperSlot <- termId bindings wrapperEntity;
-                                  Right ((,,) ctorEntity ((,,) canonicalTy canonicalCtor wrapperName) ((,) canonicalCtor wrapperSlot))
+                                  Right ((,,,) ctorEntity typeFields ((,,) canonicalTy canonicalCtor wrapperName) ((,) canonicalCtor wrapperSlot))
                                 })
                              nts;
                          Right ((,) modName entries)
@@ -2735,7 +3284,8 @@ module Bootstrap.Module where {
                (\source ->
                   let {
                     modName = moduleIdentity source;
-                    sts = sourceStrictFields (sourceFrontendDecls source)
+                    sts = sourceStrictFields (sourceFrontendDecls source);
+                    fieldEntitiesByType = typeFieldEntitiesFor source
                   } in
                   if null sts
                   then Right ((,) modName [])
@@ -2750,21 +3300,107 @@ module Bootstrap.Module where {
                              (\((,) ctorName bits) ->
                                 do {
                                   ctorEntity <- lookupEntity Terms ctorName local;
-                                  let { wrapperEntity = Entity modName ("$strict$" ++ ctorName) Value };
+                                  let {
+                                    wrapperEntity = Entity modName ("$strict$" ++ ctorName) Value;
+                                    typeFields =
+                                      case role ctorEntity of {
+                                        Constructor tyName -> M.findWithDefault compareString [] tyName fieldEntitiesByType;
+                                        _ -> []
+                                      }
+                                  };
                                   canonicalCtor <- bindingSpelling bindings ctorEntity;
                                   wrapperName <- bindingSpelling bindings wrapperEntity;
                                   wrapperSlot <- termId bindings wrapperEntity;
-                                  Right ((,,) ctorEntity ((,,) canonicalCtor bits wrapperName) ((,) canonicalCtor wrapperSlot))
+                                  Right ((,,,) ctorEntity typeFields ((,,) canonicalCtor bits wrapperName) ((,) canonicalCtor wrapperSlot))
                                 })
                              sts;
                          Right ((,) modName entries)
                        })
                modules;
+           ownRecordRows <-
+             mapM
+               (\source ->
+                  let {
+                    modName = moduleIdentity source;
+                    recs = sourceRecordFields (sourceFrontendDecls source);
+                    fieldEntitiesByType = typeFieldEntitiesFor source
+                  } in
+                  if null recs
+                  then Right ((,) modName [])
+                  else do {
+                         entries <-
+                           mapM
+                             (\(RecordFieldDecl tyName ctorName fnames) ->
+                                do {
+                                  let {
+                                    tyEntity = Entity modName tyName Datatype;
+                                    ctorEntity = Entity modName ctorName (Constructor tyName);
+                                    typeFields = M.findWithDefault compareString [] tyName fieldEntitiesByType
+                                  };
+                                  canonicalTy <- bindingSpelling bindings tyEntity;
+                                  canonicalCtor <- bindingSpelling bindings ctorEntity;
+                                  Right ((,,) ctorEntity typeFields ((,,) canonicalTy canonicalCtor fnames))
+                                })
+                             recs;
+                         Right ((,) modName entries)
+                       })
+               modules;
+           ownClassDefaultRows <-
+             mapM
+               (\source ->
+                  let {
+                    modName = moduleIdentity source;
+                    defs = sourceClassDefaults (sourceFrontendDecls source)
+                  } in
+                  if null defs
+                  then Right ((,) modName [])
+                  else do {
+                         entries <-
+                           mapM
+                             (\((,,) clsName methodName _) ->
+                                do {
+                                  let {
+                                    clsEntity = Entity modName clsName Class;
+                                    methodEntity = Entity modName methodName (Method clsName);
+                                    dmEntity = Entity modName ("$dm$" ++ (clsName ++ ("$" ++ methodName))) Value
+                                  };
+                                  canonicalCls <- bindingSpelling bindings clsEntity;
+                                  canonicalMethod <- bindingSpelling bindings methodEntity;
+                                  methodSlot <- termId bindings methodEntity;
+                                  dmName <- bindingSpelling bindings dmEntity;
+                                  dmSlot <- termId bindings dmEntity;
+                                  Right ((,,) clsEntity ((,,) canonicalCls canonicalMethod dmName) ((,) canonicalCls ((,,) canonicalMethod methodSlot dmSlot)))
+                                })
+                             defs;
+                         Right ((,) modName entries)
+                       })
+               modules;
+           localDataMetaRows <-
+             mapM
+               (\source ->
+                  let { modName = moduleIdentity source } in
+                  mapM
+                    (\decl ->
+                       do {
+                         let { tyName = D.datatypeName decl };
+                         canonicalTy <- bindingSpelling bindings (Entity modName tyName Datatype);
+                         ctors <-
+                           mapM
+                             (\ctor ->
+                                do {
+                                  canonicalCtor <- bindingSpelling bindings (Entity modName (D.constructorName ctor) (Constructor tyName));
+                                  Right ((,) canonicalCtor (length (D.constructorFields ctor)))
+                                })
+                             (D.datatypeConstructors decl);
+                         Right ((,) ((,) canonicalTy (length ctors)) ctors)
+                       })
+                    (sourceDatatypes source))
+               modules;
            let {
-             lookupExternalSlot wrapperName =
-               case M.lookup compareString wrapperName extSlotMap of {
+             lookupExternalSlot slotName =
+               case M.lookup compareString slotName slotByName of {
                  Just slot -> Right slot;
-                 Nothing -> Left ("missing external frontend wrapper slot: " ++ wrapperName)
+                 Nothing -> Left ("missing external frontend slot: " ++ slotName)
                }
            };
            extNewtypeWrappers <-
@@ -2777,19 +3413,34 @@ module Bootstrap.Module where {
                (\((,,) canonicalCtor _ wrapperName) ->
                   mapEither ((,) canonicalCtor) (lookupExternalSlot wrapperName))
                (frontendStrictFields externalFrontend);
+           extClassDefaultEntries <-
+             mapM
+               (\((,,) canonicalCls canonicalMethod dmName) ->
+                  do {
+                    methodSlot <- lookupExternalSlot canonicalMethod;
+                    dmSlot <- lookupExternalSlot dmName;
+                    Right ((,) canonicalCls ((,,) canonicalMethod methodSlot dmSlot))
+                  })
+               (frontendClassDefaults externalFrontend);
            let {
              ownNewtypesByModule =
                M.fromList compareString
-                 (map (\((,) m rows) -> (,) m (map (\((,,) e entry _) -> (,) e entry) rows))
+                 (map (\((,) m rows) -> (,) m (map (\((,,,) e fs entry _) -> (,,) e fs entry) rows))
                     (filter (\p -> not (null (snd p))) ownNewtypeRows));
              ownStrictsByModule =
                M.fromList compareString
-                 (map (\((,) m rows) -> (,) m (map (\((,,) e entry _) -> (,) e entry) rows))
+                 (map (\((,) m rows) -> (,) m (map (\((,,,) e fs entry _) -> (,,) e fs entry) rows))
                     (filter (\p -> not (null (snd p))) ownStrictRows));
+             ownRecordsByModule =
+               M.fromList compareString (filter (\p -> not (null (snd p))) ownRecordRows);
+             ownClassDefaultsByModule =
+               M.fromList compareString
+                 (map (\((,) m rows) -> (,) m (map (\((,,) e entry _) -> (,) e entry) rows))
+                    (filter (\p -> not (null (snd p))) ownClassDefaultRows));
              localWrapperPairs =
                append
-                 (concatMap (\((,) _ rows) -> map (\((,,) _ _ pair) -> pair) rows) ownNewtypeRows)
-                 (concatMap (\((,) _ rows) -> map (\((,,) _ _ pair) -> pair) rows) ownStrictRows);
+                 (concatMap (\((,) _ rows) -> map (\((,,,) _ _ _ pair) -> pair) rows) ownNewtypeRows)
+                 (concatMap (\((,) _ rows) -> map (\((,,,) _ _ _ pair) -> pair) rows) ownStrictRows);
              allWrappers =
                M.union compareString
                  (M.fromList compareString localWrapperPairs)
@@ -2797,8 +3448,54 @@ module Bootstrap.Module where {
              allNewtypeCtors =
                Set.fromList compareString
                  (append
-                    (concatMap (\((,) _ rows) -> map (\((,,) _ ((,,) _ c _) _) -> c) rows) ownNewtypeRows)
+                    (concatMap (\((,) _ rows) -> map (\((,,,) _ _ ((,,) _ c _) _) -> c) rows) ownNewtypeRows)
                     (map (\((,,) _ c _) -> c) (frontendNewtypes externalFrontend)));
+             allStrictMap =
+               M.union compareString
+                 (M.fromList compareString
+                    (concatMap (\((,) _ rows) -> map (\((,,,) _ _ ((,,) c bits _) _) -> (,) c bits) rows) ownStrictRows))
+                 (M.fromList compareString
+                    (map (\((,,) c bits _) -> (,) c bits) (frontendStrictFields externalFrontend)));
+             allRecordEntries =
+               append
+                 (concatMap (\((,) _ rows) -> map (\((,,) _ _ entry) -> entry) rows) ownRecordRows)
+                 (frontendRecords externalFrontend);
+             allRecordCtors =
+               M.fromList compareString
+                 (map (\((,,) ty ctor fs) -> (,) ctor ((,) ty fs)) allRecordEntries);
+             recordsByType =
+               M.fromListWith compareString append
+                 (map (\((,,) ty ctor fs) -> (,) ty ((:) ((,) ctor fs) [])) allRecordEntries);
+             flatLocalData = concat localDataMetaRows;
+             localTypeCtorCounts = map fst flatLocalData;
+             externalTypeCtorCounts =
+               map (\d -> (,) (D.datatypeName d) (length (D.datatypeConstructors d))) externalData;
+             allTypeCtorCounts =
+               M.union compareString
+                 (M.fromList compareString localTypeCtorCounts)
+                 (M.fromList compareString externalTypeCtorCounts);
+             allTypeRecords =
+               M.mapWithKey
+                 (\ty recCtors ->
+                    let {
+                      total = M.findWithDefault compareString (length recCtors) ty allTypeCtorCounts
+                    } in (,) total recCtors)
+                 recordsByType;
+             localCtorArities = concatMap snd flatLocalData;
+             externalCtorArities =
+               concatMap
+                 (\d -> map (\c -> (,) (D.constructorName c) (length (D.constructorFields c))) (D.datatypeConstructors d))
+                 externalData;
+             allCtorArities =
+               M.union compareString
+                 (M.fromList compareString localCtorArities)
+                 (M.fromList compareString externalCtorArities);
+             localClassDefaultEntries =
+               concatMap (\((,) _ rows) -> map (\((,,) _ _ entry) -> entry) rows) ownClassDefaultRows;
+             allClassDefaults =
+               M.fromListWith compareString append
+                 (map (\((,) cls item) -> (,) cls ((:) item []))
+                    (append localClassDefaultEntries extClassDefaultEntries));
              ownSynonymsByModule =
                M.fromListWith compareString append
                  (map
@@ -2808,6 +3505,14 @@ module Bootstrap.Module where {
                          Just decl -> (,) modName ((:) ((,) entity decl) [])
                        })
                     flatRaw);
+             ownTables =
+               OwnFrontendTables
+                 ownFixitiesByModule
+                 ownSynonymsByModule
+                 ownNewtypesByModule
+                 ownRecordsByModule
+                 ownClassDefaultsByModule
+                 ownStrictsByModule;
              exportedByModule source =
                let { modName = moduleIdentity source } in
                do {
@@ -2821,37 +3526,23 @@ module Bootstrap.Module where {
                    then Right local
                    else scope mode exports source local;
                  exported <- exportsFor mode source local env;
-                 let {
-                   exportedSet = visible exported;
-                   modFixities =
-                     filter (\((,) entity _) -> Set.member compareEntity entity exportedSet)
-                       (M.findWithDefault compareString [] modName ownFixitiesByModule);
-                   modSynonyms =
-                     mapMaybe
-                       (\((,) entity decl) ->
-                          if Set.member compareEntity entity exportedSet then Just decl else Nothing)
-                       (M.findWithDefault compareString [] modName ownSynonymsByModule);
-                   modNewtypes =
-                     mapMaybe
-                       (\((,) entity entry) ->
-                          if Set.member compareEntity entity exportedSet then Just entry else Nothing)
-                       (M.findWithDefault compareString [] modName ownNewtypesByModule);
-                   modStricts =
-                     mapMaybe
-                       (\((,) entity entry) ->
-                          if Set.member compareEntity entity exportedSet then Just entry else Nothing)
-                       (M.findWithDefault compareString [] modName ownStrictsByModule)
-                 };
-                 Right
-                   (if (null modFixities && (null modSynonyms && (null modNewtypes && null modStricts)))
-                    then emptyFrontendMetadata
-                    else FrontendMetadata modFixities modSynonyms modNewtypes [] [] modStricts)
+                 Right (moduleFrontendFor ownTables modName (visible exported))
                }
            };
            exportedFrontends <- mapM exportedByModule modules;
            Right
-             ((,,) (FrontendContext allFixities expandedSynonyms allWrappers allNewtypeCtors)
-                ((,,,) ownFixitiesByModule ownSynonymsByModule ownNewtypesByModule ownStrictsByModule)
+             ((,,)
+                (FrontendContext
+                   allFixities
+                   expandedSynonyms
+                   allWrappers
+                   allNewtypeCtors
+                   allRecordCtors
+                   allTypeRecords
+                   allStrictMap
+                   allCtorArities
+                   allClassDefaults)
+                ownTables
                 (mergeFrontendMetadata exportedFrontends))
          };
   -- External-only modules are leaf vertices. Publish only owners from the
@@ -2909,8 +3600,16 @@ module Bootstrap.Module where {
                                          FrontendMetadata ->
                                          (Entity -> String) ->
                                          [] SourceModule -> Either String ResolvedCrate;
-  resolveCrateDefinitionsWithFrontend mode external externalFrontend definition supplied =
-    resolveWithTermKeyUsing (resolvePlanWithKeyWithFrontend externalFrontend) mode external definition definition supplied;
+  resolveCrateDefinitionsWithFrontend mode external externalFrontend =
+    resolveCrateDefinitionsWithFrontendData mode external externalFrontend [];
+  resolveCrateDefinitionsWithFrontendData :: PreludeMode ->
+                                             Map String Interface ->
+                                             FrontendMetadata ->
+                                             [] DataDecl ->
+                                             (Entity -> String) ->
+                                             [] SourceModule -> Either String ResolvedCrate;
+  resolveCrateDefinitionsWithFrontendData mode external externalFrontend externalData definition supplied =
+    resolveWithTermKeyUsing (resolvePlanWithKeyWithFrontendData externalFrontend externalData) mode external definition definition supplied;
   resolveWithTermKey = resolveWithTermKeyUsing resolvePlanWithKey;
   resolveWithTermKeyUsing finish mode external mangle stable supplied = do {
     plan <- prepareCrateResolution mode external supplied;
@@ -3025,19 +3724,33 @@ module Bootstrap.Module where {
                   })
                modules;
            let {
-             allEntities =
+             baseEntities =
                Set.unions compareEntity
                  ((:) (visible primitiveScope)
                     (append (map (\entry -> visible (snd entry)) localEntries)
                        (append (map visible (M.elems external))
-                          ((:) (Set.fromList compareEntity (concat methodEntities)) []))))
+                          ((:) (Set.fromList compareEntity (concat methodEntities)) []))));
+             selectorParents =
+               mapMaybe
+                 (\entity ->
+                    case role entity of {
+                      FieldSelector tyName -> Just (Entity (owner entity) tyName Datatype);
+                      _ -> Nothing
+                    })
+                 (Set.toList baseEntities);
+             allEntities =
+               if null selectorParents
+               then baseEntities
+               else Set.union compareEntity baseEntities (Set.fromList compareEntity selectorParents)
            };
            Right (CrateResolution mode modules localMap exports allEntities)
          };
   resolveCratePlan allocate = resolvePlanWithKey allocate termIdentity;
   resolvePlanWithKey = resolvePlanWithKeyWithFrontend emptyFrontendMetadata;
   resolvePlanWithKeyWithFrontend externalFrontend =
-    resolveModuleRowsWithFrontend externalFrontend resolveOneWith fullResolutionWithFrontend;
+    resolvePlanWithKeyWithFrontendData externalFrontend [];
+  resolvePlanWithKeyWithFrontendData externalFrontend externalData =
+    resolveModuleRowsWithFrontendData externalFrontend externalData resolveOneWith fullResolutionWithFrontend;
   fullResolution mode modules bindings resolved =
     fullResolutionWithFrontend mode modules bindings resolved emptyFrontendMetadata Set.empty;
   fullResolutionWithFrontend mode modules bindings resolved frontend newtypes =
@@ -3058,8 +3771,9 @@ module Bootstrap.Module where {
            modName = moduleIdentity source;
            decls = sourceFrontendDecls source;
            ntEntities = map (\((,) _ ctor) -> Entity modName ("$newtype$" ++ ctor) Value) (sourceNewtypes decls);
-           stEntities = map (\((,) ctor _) -> Entity modName ("$strict$" ++ ctor) Value) (sourceStrictFields decls)
-         } in append ntEntities stEntities)
+           stEntities = map (\((,) ctor _) -> Entity modName ("$strict$" ++ ctor) Value) (sourceStrictFields decls);
+           dmEntities = map (\((,,) cls m _) -> Entity modName ("$dm$" ++ (cls ++ ("$" ++ m))) Value) (sourceClassDefaults decls)
+         } in append ntEntities (append stEntities dmEntities))
       modules;
   externalWrapperNames :: FrontendMetadata -> [] String;
   externalWrapperNames meta =
@@ -3067,23 +3781,33 @@ module Bootstrap.Module where {
     then []
     else append
            (map (\((,,) _ _ w) -> w) (frontendNewtypes meta))
-           (map (\((,,) _ _ w) -> w) (frontendStrictFields meta));
-  resolveModuleRowsWithFrontend externalFrontend resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do {
+           (append
+              (map (\((,,) _ _ w) -> w) (frontendStrictFields meta))
+              (map (\((,,) _ _ w) -> w) (frontendClassDefaults meta)));
+  externalDefaultMethods :: FrontendMetadata -> [] ((,) String String);
+  externalDefaultMethods meta =
+    if isEmptyFrontendMetadata meta
+    then []
+    else map (\((,,) cls m _) -> (,) m cls) (frontendClassDefaults meta);
+  resolveModuleRowsWithFrontend externalFrontend =
+    resolveModuleRowsWithFrontendData externalFrontend [];
+  resolveModuleRowsWithFrontendData externalFrontend externalData resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do {
            let {
              extraLocal = localWrapperEntities modules;
              entities =
                if null extraLocal
                then allEntities
                else Set.union compareEntity allEntities (Set.fromList compareEntity extraLocal);
-             extWrappers = externalWrapperNames externalFrontend
+             extWrappers = externalWrapperNames externalFrontend;
+             extMethods = externalDefaultMethods externalFrontend
            };
-           case resolveNamesWithKeyAndExternals stable (allocate modules entities) extWrappers of {
-             (,) bindings extSlotMap -> do {
+           case resolveNamesWithKeyAndExternals stable (allocate modules entities) extWrappers extMethods of {
+             (,) bindings slotByName -> do {
                let { symbols = bindingSymbols bindings };
                ensure (M.size (Dependency.symbolKeyIndex symbols) == V.count (Dependency.symbolNodes symbols))
                  "duplicate stable declaration identity";
                (,,) ctx ownTables crateFrontend <-
-                 prepareCrateFrontend mode externalFrontend extSlotMap bindings localMap exports modules;
+                 prepareCrateFrontend mode externalFrontend externalData slotByName bindings localMap exports modules;
                resolved <- mapM (resolve ctx ownTables mode bindings localMap exports) modules;
                Right (complete mode modules bindings resolved crateFrontend (contextNewtypes ctx))
              }

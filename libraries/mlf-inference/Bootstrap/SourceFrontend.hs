@@ -19,13 +19,56 @@ module Bootstrap.SourceFrontend
   -- Source normalization and class lowering are shared frontend operations.
   -- They do not own inference: every public source/AST compiler is a crate
   -- request, while group and builtin kernels use CompilerCore directly.
-  standalone (SourceModule _ name _ imports _ classes _ values _ syntax frontendDecls) =
+  patternHasRecords :: SPattern -> Bool;
+  patternHasRecords pattern = case pattern of {
+    SRecordPattern _ _ -> True;
+    SNestedPattern _ ps -> L.any patternHasRecords ps;
+    SAsPattern _ inner -> patternHasRecords inner;
+    SLazyPattern inner -> patternHasRecords inner;
+    SInfixPatternChain first items -> patternHasRecords first || L.any (\((,) _ p) -> patternHasRecords p) items;
+    _ -> False
+  };
+  stmtHasRecords :: SStatement -> Bool;
+  stmtHasRecords stmt = case stmt of {
+    SDoBind p e -> patternHasRecords p || exprHasRecords e;
+    SDoLet _ _ e -> exprHasRecords e;
+    SDoLetRec ds -> L.any (\((,,) _ _ e) -> exprHasRecords e) ds;
+    SDoThen e -> exprHasRecords e
+  };
+  exprHasRecords :: SExpr -> Bool;
+  exprHasRecords expr = case expr of {
+    SRecordConstruct _ _ -> True;
+    SRecordUpdate _ _ -> True;
+    SLam _ _ b -> exprHasRecords b;
+    SApp f a -> exprHasRecords f || exprHasRecords a;
+    SLet _ a b -> exprHasRecords a || exprHasRecords b;
+    SLetRec ds b -> L.any (\((,,) _ _ e) -> exprHasRecords e) ds || exprHasRecords b;
+    SAnn e _ -> exprHasRecords e;
+    SSignature e _ -> exprHasRecords e;
+    SCase s arms -> exprHasRecords s || L.any (\(SAlternative p b) -> patternHasRecords p || exprHasRecords b) arms;
+    SEquations rows -> L.any (\((,) ps b) -> L.any patternHasRecords ps || exprHasRecords b) rows;
+    SDo stmts result -> L.any stmtHasRecords stmts || exprHasRecords result;
+    SSharedBind p a b bind fail -> patternHasRecords p || exprHasRecords a || exprHasRecords b || exprHasRecords bind || exprHasRecords fail;
+    SGuard c b f -> exprHasRecords c || exprHasRecords b || exprHasRecords f;
+    SInfixChain first items -> exprHasRecords first || L.any (\((,) _ e) -> exprHasRecords e) items;
+    SLeftSection e _ -> exprHasRecords e;
+    SRightSection _ e -> exprHasRecords e;
+    SUnaryNeg e -> exprHasRecords e;
+    SFixityScope _ b -> exprHasRecords b;
+    SSourceDefinition b -> exprHasRecords b;
+    SCallSite _ _ b -> exprHasRecords b;
+    _ -> False
+  };
+  standalone (SourceModule _ name _ imports _ classes instances values body syntax frontendDecls) =
     case name of {
       -- The module resolver gives exported values and methods artifact-safe
       -- identities. A script can own symbolic declarations just like a module.
       Nothing -> L.null imports && isEmptySourceFrontendDecls frontendDecls && L.not (Lexer.isMlfHaskellSyntax syntax &&
         (L.any (\v -> Lexer.mlfValueOperator (Modules.valueName v)) values ||
-         L.any (\c -> L.any (\m -> Lexer.mlfValueOperator (L.fst m)) (Modules.classMethods c)) classes));
+         L.any (\c -> L.any (\m -> Lexer.mlfValueOperator (L.fst m)) (Modules.classMethods c)) classes ||
+         L.any (\((,,) _ _ e) -> exprHasRecords e) values ||
+         L.any (\i -> L.any (\((,) _ e) -> exprHasRecords e) (Modules.instanceMethods i)) instances ||
+         L.maybe False exprHasRecords body));
       Just _ -> False
     };
   lowerSourceProgram imports lower program = do {

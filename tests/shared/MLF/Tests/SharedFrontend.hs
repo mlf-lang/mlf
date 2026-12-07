@@ -2891,8 +2891,7 @@ module MLF.Tests.SharedFrontend where {
       ["f a = a\n  %% 2", "f a = a %%\n  2"] &&
       all (\s -> isLeft (mlfParse s)) ["f a = a\n%% 2","f a = a %%\n2"]);
     check "source-only declaration boundary"
-      (all (\s -> isLeft (mlfParse s)) ["data R = R { field :: Int }"] &&
-       all reject ["infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N Int"]);
+      (all reject ["data R = R { field :: Int }","infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N Int"]);
     check "shared operators and fixities stay fixed" (all reject
       ["main = (1 +)","main = (+ 1)","a %% b = a","main = f . g","main = a <> b","main = a <$> b"]);
     let { lib = M.singleton "Ops" ((,) "Ops.emlf" (mlfHeader ++ "module Ops where { x %% y = x - y; (.) f g x = f (g x) }"));
@@ -4272,6 +4271,407 @@ module MLF.Tests.SharedFrontend where {
     _ <- Query.cacheCommand ["/bin/rm", "-rf", toggleCacheDir];
     ioReturn ()
   };
+  mlfWaveF2Pr4Checks :: IO ();
+  mlfWaveF2Pr4Checks = let {
+    parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+    compileWith mode mods body =
+      C.compileModulesWithPrelude mode mods "Main.emlf" (mlfHeader ++ body);
+    containsText needle haystack =
+      let {
+        nLen = stringLength needle;
+        hLen = stringLength haystack;
+        scan i =
+          if i + nLen > hLen then False
+          else if Lexer.textStartsAt haystack i needle then True
+          else scan (i + 1)
+      } in scan 0;
+    expectTermPanic label term expected = do {
+      state <- recursiveRight (label ++ " prepare") (Runtime.prepare False term);
+      check label
+        (case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase term) of {
+          Left message -> eqString expected "" || containsText expected message;
+          Right _ -> False
+        })
+    };
+    expectPanic label body expected = do {
+      result <- compileWith ImplicitPrelude M.empty body;
+      case result of {
+        Left err -> check (label ++ " unexpected compile error: " ++ C.prettyError err) False;
+        Right compiled -> expectTermPanic label (C.compiledTerm compiled) expected
+      }
+    };
+    expectPhase label mode mods body wantPhase wantSub = do {
+      result <- compileWith mode mods body;
+      check label
+        (case result of {
+          Left err ->
+            let {
+              phaseOk = case (,) (C.phase err) wantPhase of {
+                (,) Parsing Parsing -> True;
+                (,) ModuleResolution ModuleResolution -> True;
+                (,) Inference Inference -> True;
+                _ -> False
+              }
+            } in phaseOk && (eqString wantSub "" || containsText wantSub (C.diagnostic err));
+          Right _ -> False
+        })
+    }
+  } in do {
+    -- 1. Record declarations, selectors, construction, patterns, updates, and layout
+    mlfScriptInt
+      ("data Point = Point { px, py :: !Int, plabel :: String } deriving Eq\n" ++
+       "data EmptyRec = EmptyRec {}\n" ++
+       "p1 = Point { py = 10 * 2, px = 20 + 2, plabel = \"ok\" }\n" ++
+       "p2 = Point 22 20 \"ok\"\n" ++
+       "e = EmptyRec {}\n" ++
+       "if p1 == p2 then case e of { EmptyRec {} -> px p1 + py p1 } else 0") 42;
+    mlfScriptInt
+      ("data Point = Point { px, py :: !Int, plabel :: String }\n" ++
+       "p = Point { px = 42, py = 0 }\n" ++
+       "px p") 42;
+    expectPanic "record missing lazy field panics when demanded"
+      ("data Point = Point { px :: !Int, plabel :: Int }\n" ++
+       "p = Point { px = 1 }\n" ++
+       "plabel p") "uninitialized record field";
+    expectPhase "record missing strict field rejected at compile time" ImplicitPrelude M.empty
+      "data Point = Point { px :: !Int, py :: Int }\nPoint { py = 1 }"
+      ModuleResolution "missing strict record field";
+    mlfScriptInt
+      ("type MyInt = Int\n" ++
+       "data Shape = Circle { sTag :: Int, sRad :: MyInt, sPoly :: forall a. a -> a }\n" ++
+       "           | Rect   { sTag :: MyInt, sW, sH :: Int, sPoly :: forall b. b -> b }\n" ++
+       "           | EmptyShape\n" ++
+       "c = Circle { sTag = 10, sRad = 12, sPoly = \\x -> x }\n" ++
+       "r = Rect { sTag = 20, sW = 3, sH = 4, sPoly = \\y -> y }\n" ++
+       "sPoly c (sTag c + sRad c) + sPoly r (sTag r)") 42;
+    expectPanic "selector panics on constructor lacking field"
+      ("data Shape = Circle { sRad :: Int } | EmptyShape\n" ++
+       "sRad EmptyShape") "is not present in constructor";
+    mlfScriptInt
+      ("data Mix = Rec { mx :: Int, my :: Int } | Plain Int\n" ++
+       "r1 = Rec { mx = 1, my = 2 }\n" ++
+       "r2 = r1 { mx = 40 }\n" ++
+       "mx r2 + my r2") 42;
+    expectPanic "record update panics on non-matching constructor without forcing RHS"
+      ("data Mix = Rec { mx :: Int } | Plain Int\n" ++
+       "case (Plain 1) { mx = panic \"unused-rhs\" } of { Rec n -> n; Plain n -> n }")
+      "record update failed";
+
+    -- 2. Newtype records (H2010 3.15.2 / 3.15.3)
+    mlfScriptInt
+      ("newtype Age = Age { unAge :: Int } deriving Eq\n" ++
+       "a = Age { unAge = 40 }\n" ++
+       "b = a { unAge = 42 }\n" ++
+       "if a /= b && (case Age {} of { Age _ -> True }) && (case (panic \"bot\" :: Age) of { Age { unAge = _ } -> True }) && (case (panic \"bot\" :: Age) of { Age {} -> True }) then unAge ((panic \"bot2\" :: Age) { unAge = 42 }) else 0") 42;
+    expectPanic "newtype Age {} diverges under seq"
+      ("newtype Age = Age { unAge :: Int }\n" ++
+       "seq (Age {}) 1") "uninitialized record field";
+    expectPanic "newtype update with bottom RHS diverges under seq"
+      ("newtype Age = Age { unAge :: Int }\n" ++
+       "seq ((panic \"bot\" :: Age) { unAge = panic \"new-bot\" }) 1") "new-bot";
+
+    -- 3. Polymorphic update, chaining, precedence, patterns, non-record C {}, and Layout.hs Explicit "record"
+    mlfScriptInt
+      ("data Box a b = Box { bval :: a, btag :: b }\n" ++
+       "b1 :: Box Int Int\n" ++
+       "b1 = Box { bval = 1, btag = 10 }\n" ++
+       "b2 :: Box Bool Int\n" ++
+       "b2 = b1 { bval = True } { btag = 42 }\n" ++
+       "if bval b2 then btag b2 else 0") 42;
+    mlfScriptInt
+      ("data Point = Point { px :: Int, py :: Int }\n" ++
+       "data Outer = Outer { oInner :: Point, oExtra :: Int }\n" ++
+       "getX Point { px = x } = x\n" ++
+       "p = Point { px = 1, py = 2 }\n" ++
+       "o = Outer { oInner = p { px = 30 }, oExtra = 12 }\n" ++
+       "a = getX p { px = 42 }\n" ++
+       "b = case o of { Outer { oInner = Point { px = x }, oExtra = e } -> x + e }\n" ++
+       "c = case p of { q@(Point { py = y }) -> px q + y }\n" ++
+       "d = case (panic \"lazy-rec\" :: Point) of { ~(Point { px = _ }) -> 42 }\n" ++
+       "if a == 42 && b == 42 && c == 3 && d == 42 then 42 else 0") 42;
+    mlfScriptInt
+      ("data Foo = Foo Int\n" ++
+       "data Bar = Bar Int Int\n" ++
+       "a = case Foo {} of { Foo {} -> 20 }\n" ++
+       "b = case Bar 1 2 of { Bar {} -> 22 }\n" ++
+       "a + b") 42;
+    mlfScriptInt
+      ("data Maybe a = Nothing | Just a\n" ++
+       "data HKRec (f :: * -> *) a = HKRec { hkVal :: f a }\n" ++
+       "r = HKRec { hkVal = Just 42 }\n" ++
+       "case hkVal r of { Just n -> n; Nothing -> 0 }") 42;
+    mlfScriptInt
+      ("data PairR = PairR { ra :: Int, rb :: Int }\n" ++
+       "p = PairR { ra = case 1 of\n" ++
+       "              1 -> 40\n" ++
+       "              _ -> 0, rb = 2 }\n" ++
+       "ra p + rb p") 42;
+    explicitBraceMod <- compileWith ImplicitPrelude M.empty
+      ("module Main where {\n" ++
+       "  f = a + b\n" ++
+       "    where\n" ++
+       "      a, b :: Int\n" ++
+       "      a = 40\n" ++
+       "      b = 2\n" ++
+       "  ; main = f\n" ++
+       "}");
+    case explicitBraceMod of {
+      Right compiled -> groundLocalInt "explicit module brace preserves comma in nested implicit where" (C.compiledTerm compiled) 42;
+      Left err -> check ("explicit module brace + nested where: " ++ C.prettyError err) False
+    };
+
+    -- 4. Record negative cases & visibility isolation
+    expectPhase "duplicate field in record constructor declaration rejected" ImplicitPrelude M.empty
+      "data R = R { a :: Int, a :: Int }\n1" Parsing "duplicate record field";
+    expectPhase "conflicting shared field types rejected" ImplicitPrelude M.empty
+      "data R = A { x :: Int } | B { x :: Bool }\n1" ModuleResolution "conflicting types for record field";
+    expectPhase "duplicate field across datatypes rejected" ImplicitPrelude M.empty
+      "data R1 = R1 { x :: Int }\ndata R2 = R2 { x :: Int }\n1" ModuleResolution "duplicate declaration";
+    expectPhase "field colliding with top-level value rejected" ImplicitPrelude M.empty
+      "data R = R { x :: Int }\nx = 1\n1" ModuleResolution "duplicate declaration";
+    expectPhase "duplicate field in record construction rejected" ImplicitPrelude M.empty
+      "data R = R { a :: Int }\nR { a = 1, a = 2 }" Parsing "duplicate field";
+    expectPhase "duplicate field in record pattern rejected" ImplicitPrelude M.empty
+      "data R = R { a :: Int }\ncase R 1 of { R { a = x, a = y } -> x + y }" Parsing "duplicate field";
+    expectPhase "empty record update rejected" ImplicitPrelude M.empty
+      "data R = R { a :: Int }\nr = R 1\nr {}" Parsing "";
+    expectPhase "record update mixing datatypes rejected" ImplicitPrelude M.empty
+      "data R1 = R1 { a :: Int }\ndata R2 = R2 { b :: Int }\n(R1 1) { a = 2, b = 3 }"
+      ModuleResolution "different datatypes";
+    expectPhase "record update with disjoint constructors rejected" ImplicitPrelude M.empty
+      "data R = A { a :: Int } | B { b :: Int }\n(A 1) { a = 2, b = 3 }"
+      ModuleResolution "contains all updated fields";
+    expectPhase "newtype record with strict bang rejected" ImplicitPrelude M.empty
+      "newtype N = MkN { unN :: !Int }\n1" Parsing "strictness annotations are not allowed";
+    expectPhase "newtype record with two fields rejected" ImplicitPrelude M.empty
+      "newtype N = MkN { a :: Int, b :: Int }\n1" Parsing "exactly one field";
+    expectPhase "newtype record with zero fields rejected" ImplicitPrelude M.empty
+      "newtype N = MkN {}\n1" Parsing "exactly one field";
+    let {
+      qualMod = M.fromList compareString [(,) "QRec" ((,) "QRec.emlf" (mlfHeader ++ "module QRec (R(..), mkR) where { data R = R { a :: Int }; mkR = R { a = 40 } }"))]
+    };
+    qualRecOk <- compileWith ImplicitPrelude qualMod
+      "import qualified QRec as Q\nQ.a (Q.R { Q.a = 40 } { Q.a = 42 })";
+    case qualRecOk of {
+      Right compiled -> groundLocalInt "qualified record construct + chained update + selector" (C.compiledTerm compiled) 42;
+      Left err -> check ("qualified record construct + update: " ++ C.prettyError err) False
+    };
+    qualVarUpd <- compileWith ImplicitPrelude qualMod
+      "import qualified QRec as Q\nQ.a (Q.mkR { Q.a = 42 })";
+    case qualVarUpd of {
+      Right compiled -> groundLocalInt "qualified record variable update" (C.compiledTerm compiled) 42;
+      Left err -> check ("qualified record variable update: " ++ C.prettyError err) False
+    };
+    expectPhase "qualified + unqualified duplicate field in construct rejected" ImplicitPrelude qualMod
+      "import QRec\nR { a = 1, QRec.a = 2 }" ModuleResolution "duplicate field";
+    expectPhase "qualified + unqualified duplicate field in update rejected" ImplicitPrelude qualMod
+      "import QRec\n(R 1) { a = 2, QRec.a = 3 }" ModuleResolution "duplicate field";
+    expectPhase "qualified + unqualified duplicate field in pattern rejected" ImplicitPrelude qualMod
+      "import QRec\ncase R 1 of { R { a = x, QRec.a = y } -> x + y }" ModuleResolution "duplicate field";
+    check "shared-haskell-v1 rejects record expressions and patterns"
+      (reject "data R = R Int\nmain = R { a = 1 }" &&
+       reject "data R = R Int\nf (R { a = x }) = x\nmain = 1" &&
+       reject "data R = R Int\nmain = (R 1) { a = 2 }");
+
+    -- 5. Class default methods (H2010 4.3.1)
+    mlfScriptInt
+      ("class Greet a where\n" ++
+       "  greet :: a -> Int\n" ++
+       "  greet _ = 40\n" ++
+       "  greet2 :: a -> Int\n" ++
+       "  greet2 x = greet x + 2\n" ++
+       "instance Greet Int where {}\n" ++
+       "instance Greet Bool where\n" ++
+       "  greet _ = 10\n" ++
+       "if greet2 (0 :: Int) == 42 && greet2 True == 12 then 42 else 0") 42;
+    mlfScriptInt
+      ("class MyEq a where\n" ++
+       "  myEq, myNeq :: a -> a -> Bool\n" ++
+       "  myEq x y = if myNeq x y then False else True\n" ++
+       "  myNeq x y = if myEq x y then False else True\n" ++
+       "instance MyEq Int where\n" ++
+       "  myEq = (==)\n" ++
+       "instance MyEq Bool where\n" ++
+       "  myNeq a b = a /= b\n" ++
+       "if myNeq (1 :: Int) 2 && myEq True True && (myEq (1 :: Int) 2 == False) then 42 else 0") 42;
+    mlfScriptInt
+      ("class Eq a => Tagged a where\n" ++
+       "  tag :: a -> Int\n" ++
+       "  sameTag :: a -> a -> Bool\n" ++
+       "  sameTag x y = x == y && tag x == tag y\n" ++
+       "instance Tagged Int where\n" ++
+       "  tag n = n + 1\n" ++
+       "if sameTag (5 :: Int) 5 && (sameTag (5 :: Int) 6 == False) then 42 else 0") 42;
+    mlfScriptInt
+      ("class Combine a where\n" ++
+       "  combine :: forall b. a -> b -> a\n" ++
+       "  combine x _ = x\n" ++
+       "instance Combine Int where {}\n" ++
+       "combine (42 :: Int) (\"ok\" :: String)") 42;
+    mlfScriptInt
+      ("class Eq a => OpClass a where\n" ++
+       "  infixl 6 <+>\n" ++
+       "  (<+>) :: a -> a -> a\n" ++
+       "  x <+> y = x\n" ++
+       "  step :: a -> a -> a\n" ++
+       "  step x y\n" ++
+       "    | x == y = x <+> y\n" ++
+       "    | otherwise = bonus\n" ++
+       "    where bonus = x <+> y <+> x\n" ++
+       "instance OpClass Int where\n" ++
+       "  x <+> y = x + y\n" ++
+       "instance OpClass Bool where {}\n" ++
+       "if True <+> False then step (14 :: Int) 14 + step (4 :: Int) 6 else 0") 42;
+    mlfScriptInt
+      ("class HasWrap (f :: * -> *) where\n" ++
+       "  wrap :: forall a. a -> f a\n" ++
+       "  wrapInt :: Int -> f Int\n" ++
+       "  wrapInt n = wrap n\n" ++
+       "data Box a = Box a\n" ++
+       "instance HasWrap Box where\n" ++
+       "  wrap = Box\n" ++
+       "case wrapInt 42 of { Box n -> n }") 42;
+    mlfScriptInt
+      ("class MultiC a b where\n" ++
+       "  combine2 :: a -> b -> Int\n" ++
+       "  combine2 _ _ = 42\n" ++
+       "instance MultiC Int Bool where {}\n" ++
+       "combine2 (1 :: Int) True") 42;
+    mlfScriptInt
+      ("class TraceC a where\n" ++
+       "  traceVal :: HasCallStack => a -> Int\n" ++
+       "  traceVal _ = 42\n" ++
+       "instance TraceC Int where {}\n" ++
+       "traceVal (1 :: Int)") 42;
+    noPrelDef <- compileWith NoImplicitPrelude M.empty
+      ("class Only a where\n" ++
+       "  pick :: a -> a\n" ++
+       "  pick x = x\n" ++
+       "data Unit1 = Unit1\n" ++
+       "instance Only Unit1 where {}\n" ++
+       "case pick Unit1 of { Unit1 -> 42 }");
+    case noPrelDef of {
+      Right compiled -> groundLocalInt "NoImplicitPrelude class default method" (C.compiledTerm compiled) 42;
+      Left err -> check ("NoImplicitPrelude class default method: " ++ C.prettyError err) False
+    };
+    expectPhase "class default for undeclared method rejected" ImplicitPrelude M.empty
+      "class C a where { m :: a -> Int; ghost x = 1 }\n1" Parsing "undeclared method";
+    expectPhase "duplicate class default method rejected" ImplicitPrelude M.empty
+      "class C a where { m :: a -> Int; m x = 1; n :: a -> Int; m x = 2 }\n1" Parsing "";
+    expectPhase "missing non-default method still rejected" ImplicitPrelude M.empty
+      "class C a where { req :: a -> Int; opt :: a -> Int; opt _ = 1 }\ninstance C Int where {}\nopt (1 :: Int)"
+      Inference "missing";
+    check "shared-haskell-v1 rejects class default methods"
+      (reject "class C a where { m :: a -> Int; m x = 1 }\nmain = 1");
+
+    -- 6. Three-crate sealed .mlfci/.mlfco round-trip (records + visibility + partial/abstract class defaults)
+    pBuiltin <- recursiveRight "prepare builtin prelude for PR 4 crates" Artifact.builtinPrelude;
+    let {
+      pBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+      crateASrc = unlines
+        [ "module CrateA (Rec(..), HiddenCtor(hf), mkHC, OnlyCtor(OC), NRec(unNR), mkNR, Score(baseScore), useScore, AutoC, useAuto) where"
+        , "data Rec = R1 { rf1 :: !Int, rf2 :: Int } | R2 { rf1 :: !Int, rg :: Bool } | RPlain Int"
+        , "data HiddenCtor = HC { hf :: !Int, hl :: Int }"
+        , "mkHC :: Int -> Int -> HiddenCtor"
+        , "mkHC a b = HC a b"
+        , "data OnlyCtor = OC { ocf :: Int }"
+        , "newtype NRec = MkNR { unNR :: Int }"
+        , "mkNR :: Int -> NRec"
+        , "mkNR n = MkNR n"
+        , "data PrivRec = PrivRec { pf :: Int }"
+        , "class Score a where"
+        , "  baseScore :: a -> Int"
+        , "  bonusScore :: a -> Int"
+        , "  bonusScore x = baseScore x + 10"
+        , "useScore :: forall a. Score a => a -> Int"
+        , "useScore x = bonusScore x"
+        , "class AutoC a where"
+        , "  autoVal :: a -> Int"
+        , "  autoVal _ = 12"
+        , "useAuto :: forall a. AutoC a => a -> Int"
+        , "useAuto x = autoVal x"
+        , "class PrivC a where"
+        , "  pv :: a -> Int"
+        , "  pv _ = 1"
+        ];
+      crateBSrc = unlines
+        [ "module CrateB (Rec(..), HiddenCtor(hf), mkHC, OnlyCtor(OC), NRec(unNR), mkNR, Score(baseScore), useScore, AutoC, useAuto) where"
+        , "import CrateA"
+        ];
+      crateCMainSrc = unlines
+        [ "module Main where"
+        , "import CrateB"
+        , "instance Score Int where"
+        , "  baseScore n = n"
+        , "instance AutoC Int where {}"
+        , "main = let"
+        , "  r = R1 { rf1 = 5, rf2 = 1 }"
+        , "  r' = r { rf1 = 10 }"
+        , "  h = (mkHC 1 2) { hf = 5 }"
+        , "  ocOk = case OC {} of { OC {} -> 5 }"
+        , "  nr = unNR ((panic \"bot\" :: NRec) { unNR = 10 })"
+        , "  sc = useScore (0 :: Int)"
+        , "  au = useAuto (0 :: Int)"
+        , "  in rf1 r' + hf h + ocOk + nr + sc + au - 10"
+        ];
+      crateCStrictUpdatePanicSrc = unlines
+        [ "module Main where"
+        , "import CrateB"
+        , "main = hf ((mkHC 1 2) { hf = panic \"cross-rec-strict\" })"
+        ];
+      crateCOnlyCtorFieldRejectedSrc = unlines
+        [ "module Main where"
+        , "import CrateB"
+        , "main = OC { ocf = 1 }"
+        ]
+    };
+    modA <- recursiveRight "parse PR 4 CrateA" (parseMod "CrateA" crateASrc);
+    builtA <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateA4" "" [modA] pBase;
+    rootA <- recursiveRight "compile PR 4 CrateA" (mapLeft C.prettyError builtA);
+    let {
+      objA = Session.rootObject rootA;
+      ifaceA = Artifact.objectInterface objA;
+      frontA = Artifact.crateFrontend ifaceA
+    };
+    check "CrateA MLFCI-6 exports exact visible records, stricts, newtypes, and class defaults (no PrivRec/PrivC leakage)"
+      (length (Modules.frontendRecords frontA) == 5 &&
+       length (Modules.frontendClassDefaults frontA) == 2 &&
+       length (Modules.frontendNewtypes frontA) == 1 &&
+       length (Modules.frontendStrictFields frontA) == 3);
+    textA <- recursiveRight "textual MLFCI-6 round-trip for PR 4 CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
+    check "PR 4 CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
+    wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
+    wireA <- recursiveRight "wire encode PR 4 CrateA" wireAEncoded;
+    readBackA <- Artifact.decodeInterfaceBytes wireA;
+    admittedA <- recursiveRight "wire decode PR 4 CrateA" readBackA;
+    check "PR 4 CrateA wire metadata round-trip matches" (Artifact.sameInterface ifaceA admittedA);
+    modB <- recursiveRight "parse PR 4 CrateB" (parseMod "CrateB" crateBSrc);
+    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB4" "" [modB] ((,) "/crateA4.mlfci" admittedA : pBase);
+    rootB <- recursiveRight "compile PR 4 CrateB" (mapLeft C.prettyError builtB);
+    let { objB = Session.rootObject rootB; ifaceB = Artifact.objectInterface objB };
+    let {
+      crateCDeps = [(,) "/crateB4.mlfci" ifaceB, (,) "/crateA4.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)]
+    };
+    modCMain <- recursiveRight "parse PR 4 CrateC main" (parseMod "Main" crateCMainSrc);
+    builtCMain <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateC4Main" "Main" [modCMain] crateCDeps;
+    rootCMain <- recursiveRight "compile PR 4 CrateC main" (mapLeft C.prettyError builtCMain);
+    linkedCMain <- recursiveRight "link PR 4 CrateC main"
+      (Artifact.linkObjects [Session.rootObject rootCMain, objB, objA, pBuiltin] "crateC4Main");
+    groundLocalInt "3-crate sealed records + hidden-ctor update + abstract/partial class defaults" linkedCMain 42;
+    modCPanic <- recursiveRight "parse PR 4 CrateC strict hidden-ctor update panic" (parseMod "Main" crateCStrictUpdatePanicSrc);
+    builtCPanic <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateC4Panic" "Main" [modCPanic] crateCDeps;
+    rootCPanic <- recursiveRight "compile PR 4 CrateC strict hidden-ctor update panic" (mapLeft C.prettyError builtCPanic);
+    linkedCPanic <- recursiveRight "link PR 4 CrateC strict hidden-ctor update panic"
+      (Artifact.linkObjects [Session.rootObject rootCPanic, objB, objA, pBuiltin] "crateC4Panic");
+    expectTermPanic "3-crate sealed hidden-ctor strict update forces !T" linkedCPanic "cross-rec-strict";
+    modCReject <- recursiveRight "parse PR 4 CrateC OnlyCtor unexported field" (parseMod "Main" crateCOnlyCtorFieldRejectedSrc);
+    builtCReject <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateC4Reject" "Main" [modCReject] crateCDeps;
+    check "3-crate sealed R(OC) rejects unexported field in OC { ocf = 1 }"
+      (case builtCReject of {
+        Left err -> case C.phase err of { ModuleResolution -> True; _ -> False };
+        Right _ -> False
+      })
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -4287,6 +4687,7 @@ module MLF.Tests.SharedFrontend where {
       mlfWaveF2Pr1Checks;
       mlfWaveF2Pr2Checks;
       mlfWaveF2Pr3Checks;
+      mlfWaveF2Pr4Checks;
       mlfIdentityChecks;
       mlfScopeChecks;
       mlfAuditChecks;
