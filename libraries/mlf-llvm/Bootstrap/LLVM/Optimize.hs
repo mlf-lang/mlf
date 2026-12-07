@@ -942,24 +942,33 @@ module Bootstrap.LLVM.Optimize where {
                                 XErased -> IntMap ConstructorFact;
   collectConstructorFactsInt allowCallableFields arities known expression =
     let {
-      go = collectConstructorFactsInt allowCallableFields arities
+      go current term =
+        seq current
+          (case term of {
+             XEAbs _ body -> go current body;
+             XEApp fn arg ->
+               let { afterFn = go current fn } in
+               seq afterFn (go afterFn arg);
+             XELet name rhs body ->
+               let {
+                 after = constructorFactInt allowCallableFields arities current ((,) name rhs);
+                 afterRhs = seq after (go after rhs)
+               } in
+               seq afterRhs (go afterRhs body);
+             XELetRec ds body ->
+               let {
+                 after = L.foldlStrict (constructorFactInt allowCallableFields arities) current ds;
+                 afterDefs = seq after (L.foldlStrict (\acc ((,) _ rhs) -> go acc rhs) after ds)
+               } in
+               seq afterDefs (go afterDefs body);
+             XECase subject branches ->
+               let { afterSubject = go current subject } in
+               seq afterSubject
+                 (L.foldlStrict (\acc (XErasedAlternative _ body) -> go acc body) afterSubject branches);
+             _ -> current
+           })
     } in
-    case expression of {
-      XEAbs _ body -> go known body;
-      XEApp fn arg -> go (go known fn) arg;
-      XELet name rhs body ->
-        let { after = constructorFactInt allowCallableFields arities known ((,) name rhs) } in
-        go (go after rhs) body;
-      XELetRec ds body ->
-        let {
-          after = L.foldlStrict (constructorFactInt allowCallableFields arities) known ds;
-          afterDefs = L.foldlStrict (\acc ((,) _ rhs) -> go acc rhs) after ds
-        } in
-        go afterDefs body;
-      XECase subject branches ->
-        L.foldlStrict (\acc (XErasedAlternative _ body) -> go acc body) (go known subject) branches;
-      _ -> known
-    };
+    go known expression;
   constructorFact :: Bool -> Map String (Maybe Int) ->
                      Map XName ConstructorFact ->
                      (,) XName XErased -> Map XName ConstructorFact;
@@ -1867,44 +1876,73 @@ module Bootstrap.LLVM.Optimize where {
      else IM.allWithKey (\key _ -> IM.notMember key left) right);
   materializeBodyInt :: IntMap ([] UseTree) -> UseTree -> (,) UseTree (IntMap ([] UseTree));
   materializeBodyInt replacements tree =
-    if intMapDisjoint replacements (countIndex tree) then (,) tree replacements else
-    case useChildren tree of {
-      UseLeaf -> case useTerm tree of {
-        XEVar name -> let { key = nameId name } in case IM.lookup key replacements of {
-          Just ((:) value rest) -> materializeBodyInt
-            (if L.null rest then IM.delete key replacements else IM.insert key rest replacements) value;
-          _ -> (,) tree replacements
-        };
-        _ -> (,) tree replacements
-      };
-      UseAbs name body -> let { next = materializeBodyInt replacements body }
-        in (,) (useAbs name (L.fst next)) (L.snd next);
-      UseApp function argument -> let {
-        first = materializeBodyInt replacements function;
-        next = materializeBodyInt (L.snd first) argument
-      } in (,) (useApp (L.fst first) (L.fst next)) (L.snd next);
-      UseLet name value body -> let {
-        first = materializeBodyInt replacements value;
-        next = materializeBodyInt (L.snd first) body
-      } in (,) (useLet name (L.fst first) (L.fst next)) (L.snd next);
-      UseRec bindings body -> let {
-        first = materializePairsInt replacements bindings;
-        next = materializeBodyInt (L.snd first) body
-      } in (,) (useRec (L.fst first) (L.fst next)) (L.snd next);
-      UseCase subject alternatives -> let {
-        first = materializeBodyInt replacements subject;
-        next = materializePairsInt (L.snd first) alternatives
-      } in (,) (useCase (L.fst first) (L.fst next)) (L.snd next)
-    };
+    seq replacements
+      (if intMapDisjoint replacements (countIndex tree)
+       then (,) tree replacements
+       else case useChildren tree of {
+         UseLeaf ->
+           case useTerm tree of {
+             XEVar name ->
+               let { key = nameId name } in
+               case IM.lookup key replacements of {
+                 Just ((:) value rest) ->
+                   let {
+                     nextRep =
+                       if L.null rest then IM.delete key replacements else IM.insert key rest replacements
+                   } in
+                   seq nextRep (materializeBodyInt nextRep value);
+                 _ -> (,) tree replacements
+               };
+             _ -> (,) tree replacements
+           };
+         UseAbs name body ->
+           case materializeBodyInt replacements body of {
+             (,) nextBody nextRep -> (,) (useAbs name nextBody) nextRep
+           };
+         UseApp function argument ->
+           case materializeBodyInt replacements function of {
+             (,) fn rem1 ->
+               case materializeBodyInt rem1 argument of {
+                 (,) arg rem2 -> (,) (useApp fn arg) rem2
+               }
+           };
+         UseLet name value body ->
+           case materializeBodyInt replacements value of {
+             (,) val rem1 ->
+               case materializeBodyInt rem1 body of {
+                 (,) rest rem2 -> (,) (useLet name val rest) rem2
+               }
+           };
+         UseRec bindings body ->
+           case materializePairsInt replacements bindings of {
+             (,) nextBindings rem1 ->
+               case materializeBodyInt rem1 body of {
+                 (,) rest rem2 -> (,) (useRec nextBindings rest) rem2
+               }
+           };
+         UseCase subject alternatives ->
+           case materializeBodyInt replacements subject of {
+             (,) subj rem1 ->
+               case materializePairsInt rem1 alternatives of {
+                 (,) alts rem2 -> (,) (useCase subj alts) rem2
+               }
+           }
+       });
   materializePairsInt :: forall a. IntMap ([] UseTree) -> [] ((,) a UseTree) ->
     (,) ([] ((,) a UseTree)) (IntMap ([] UseTree));
-  materializePairsInt replacements entries = case entries of {
-    [] -> (,) [] replacements;
-    (:) ((,) key value) rest -> let {
-      first = materializeBodyInt replacements value;
-      next = materializePairsInt (L.snd first) rest
-    } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
-  };
+  materializePairsInt replacements entries =
+    let {
+      go rem remaining acc =
+        seq rem
+          (case remaining of {
+             [] -> (,) (L.reverse acc) rem;
+             (:) ((,) key value) rest ->
+               case materializeBodyInt rem value of {
+                 (,) val rem1 -> go rem1 rest ((:) ((,) key val) acc)
+               }
+           })
+    } in
+    go replacements entries [];
   materializePending :: PendingBody -> UseTree;
   materializePending = materializePendingWith False;
   materializePendingWith checked (PendingBody body replacements _ _) =
@@ -1994,25 +2032,45 @@ module Bootstrap.LLVM.Optimize where {
       nextAdded = IM.delete boundId added
     } in
     seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded));
+  addStatsFromCounts :: (Int -> Bool) -> (,) Int UseTree ->
+                        IntMap ([] ((,) Int UseTree)) -> IntMap UseCount ->
+                        IntMap ([] ((,) Int UseTree));
+  addStatsFromCounts skip entry initial (IntMap countTree) =
+    let {
+      single = (:) entry [];
+      addKey acc varId =
+        if skip varId
+        then acc
+        else let {
+               updated =
+                 case IM.lookup varId acc of {
+                   Nothing -> IM.insert varId single acc;
+                   Just old ->
+                     let { nextList = (:) entry old } in
+                     seq nextList (IM.insert varId nextList acc)
+                 }
+             } in
+             seq updated updated;
+      walk acc tree =
+        seq acc
+          (case tree of {
+             IntMapNil -> acc;
+             IntMapTip varId _ -> addKey acc varId;
+             IntMapBin _ _ left right ->
+               let { afterLeft = walk acc left } in
+               seq afterLeft (walk afterLeft right)
+           })
+    } in
+    walk initial countTree;
   updateStats :: Int -> Int -> UseTree -> CheckedStats -> CheckedStats;
   updateStats boundId uses tree (CheckedStats base removed added) =
-    let {
-      nextRemoved = IS.insert boundId removed;
-      cleared = IM.delete boundId added;
-      entry = (,) uses tree;
-      single = (:) entry [];
-      prepend _ old = (:) entry old;
-      nextAdded =
-        if IM.null (countIndex tree)
-        then cleared
-        else IM.foldlWithKey
-               (\acc varId _ ->
-                  let { updated = IM.insertWith prepend varId single acc } in
-                  seq updated updated)
-               cleared
-               (countIndex tree)
-    } in
-    seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded));
+    seq uses
+      (let {
+         nextRemoved = IS.insert boundId removed;
+         cleared = IM.delete boundId added;
+         nextAdded = addStatsFromCounts (\_ -> False) ((,) uses tree) cleared (countIndex tree)
+       } in
+       seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded)));
   updateStatsRec :: [] ((,) XName UseTree) -> CheckedStats -> CheckedStats;
   updateStatsRec bindings (CheckedStats base removed added) =
     case bindings of {
@@ -2022,20 +2080,7 @@ module Bootstrap.LLVM.Optimize where {
           boundId = nameId name;
           nextRemoved = IS.insert boundId removed;
           cleared = IM.delete boundId added;
-          entry = (,) 1 tree;
-          single = (:) entry [];
-          prepend _ old = (:) entry old;
-          nextAdded =
-            if IM.null (countIndex tree)
-            then cleared
-            else IM.foldlWithKey
-                   (\acc varId _ ->
-                      if varId == boundId
-                      then acc
-                      else let { updated = IM.insertWith prepend varId single acc } in
-                           seq updated updated)
-                   cleared
-                   (countIndex tree)
+          nextAdded = addStatsFromCounts (\varId -> varId == boundId) ((,) 1 tree) cleared (countIndex tree)
         } in
         seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded));
       _ ->
@@ -2044,19 +2089,7 @@ module Bootstrap.LLVM.Optimize where {
           nextRemoved = IS.union bound removed;
           cleared = L.foldlStrict (\acc ((,) name _) -> IM.delete (nameId name) acc) added bindings;
           addBinding acc ((,) _ tree) =
-            let {
-              entry = (,) 1 tree;
-              single = (:) entry [];
-              prepend _ old = (:) entry old
-            } in
-            IM.foldlWithKey
-              (\current varId _ ->
-                 if IS.member varId bound
-                 then current
-                 else let { updated = IM.insertWith prepend varId single current } in
-                      seq updated updated)
-              acc
-              (countIndex tree);
+            addStatsFromCounts (\varId -> IS.member varId bound) ((,) 1 tree) acc (countIndex tree);
           nextAdded = L.foldlStrict addBinding cleared bindings
         } in
         seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded))
@@ -2153,149 +2186,249 @@ module Bootstrap.LLVM.Optimize where {
   statsRemoved (CheckedStats _ removed _) = removed;
   materializeSpineTree :: IntMap SpineReplacement -> UseTree -> (,) UseTree (IntMap SpineReplacement);
   materializeSpineTree replacements tree =
-    if intMapDisjoint replacements (countIndex tree) then (,) tree replacements else
-    case useChildren tree of {
-      UseLeaf -> case useTerm tree of {
-        XEVar name -> let { key = nameId name } in case IM.lookup key replacements of {
-          Just (RepeatReplacement value) -> materializeSpineTree replacements value;
-          Just (QueuedReplacements ((:) value rest)) -> materializeSpineTree
-            (if L.null rest then IM.delete key replacements
-             else IM.insert key (QueuedReplacements rest) replacements) value;
-          _ -> (,) tree replacements
-        };
-        _ -> (,) tree replacements
-      };
-      UseAbs name body -> let { next = materializeSpineTree replacements body }
-        in (,) (useAbs name (L.fst next)) (L.snd next);
-      UseApp function argument -> let {
-        first = materializeSpineTree replacements function;
-        next = materializeSpineTree (L.snd first) argument
-      } in (,) (useApp (L.fst first) (L.fst next)) (L.snd next);
-      UseLet name value body -> let {
-        first = materializeSpineTree replacements value;
-        next = materializeSpineTree (L.snd first) body
-      } in (,) (useLet name (L.fst first) (L.fst next)) (L.snd next);
-      UseRec bindings body -> let {
-        first = materializeSpinePairs replacements bindings;
-        next = materializeSpineTree (L.snd first) body
-      } in (,) (useRec (L.fst first) (L.fst next)) (L.snd next);
-      UseCase subject alternatives -> let {
-        first = materializeSpineTree replacements subject;
-        next = materializeSpinePairs (L.snd first) alternatives
-      } in (,) (useCase (L.fst first) (L.fst next)) (L.snd next)
-    };
+    seq replacements
+      (if intMapDisjoint replacements (countIndex tree)
+       then (,) tree replacements
+       else case useChildren tree of {
+         UseLeaf ->
+           case useTerm tree of {
+             XEVar name ->
+               let { key = nameId name } in
+               case IM.lookup key replacements of {
+                 Just (RepeatReplacement value) -> materializeSpineTree replacements value;
+                 Just (QueuedReplacements ((:) value rest)) ->
+                   let {
+                     nextRep =
+                       if L.null rest
+                       then IM.delete key replacements
+                       else IM.insert key (QueuedReplacements rest) replacements
+                   } in
+                   seq nextRep (materializeSpineTree nextRep value);
+                 _ -> (,) tree replacements
+               };
+             _ -> (,) tree replacements
+           };
+         UseAbs name body ->
+           case materializeSpineTree replacements body of {
+             (,) nextBody nextRep -> (,) (useAbs name nextBody) nextRep
+           };
+         UseApp function argument ->
+           case materializeSpineTree replacements function of {
+             (,) fn rem1 ->
+               case materializeSpineTree rem1 argument of {
+                 (,) arg rem2 -> (,) (useApp fn arg) rem2
+               }
+           };
+         UseLet name value body ->
+           case materializeSpineTree replacements value of {
+             (,) val rem1 ->
+               case materializeSpineTree rem1 body of {
+                 (,) rest rem2 -> (,) (useLet name val rest) rem2
+               }
+           };
+         UseRec bindings body ->
+           case materializeSpinePairs replacements bindings of {
+             (,) nextBindings rem1 ->
+               case materializeSpineTree rem1 body of {
+                 (,) rest rem2 -> (,) (useRec nextBindings rest) rem2
+               }
+           };
+         UseCase subject alternatives ->
+           case materializeSpineTree replacements subject of {
+             (,) subj rem1 ->
+               case materializeSpinePairs rem1 alternatives of {
+                 (,) alts rem2 -> (,) (useCase subj alts) rem2
+               }
+           }
+       });
   materializeSpinePairs :: forall a. IntMap SpineReplacement -> [] ((,) a UseTree) ->
     (,) ([] ((,) a UseTree)) (IntMap SpineReplacement);
-  materializeSpinePairs replacements entries = case entries of {
-    [] -> (,) [] replacements;
-    (:) ((,) key value) rest -> let {
-      first = materializeSpineTree replacements value;
-      next = materializeSpinePairs (L.snd first) rest
-    } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
-  };
+  materializeSpinePairs replacements entries =
+    let {
+      go rem remaining acc =
+        seq rem
+          (case remaining of {
+             [] -> (,) (L.reverse acc) rem;
+             (:) ((,) key value) rest ->
+               case materializeSpineTree rem value of {
+                 (,) val rem1 -> go rem1 rest ((:) ((,) key val) acc)
+               }
+           })
+    } in
+    go replacements entries [];
   materializeTreeToTerm :: IntMap SpineReplacement -> UseTree -> (,) XErased (IntMap SpineReplacement);
   materializeTreeToTerm replacements tree =
-    if intMapDisjoint replacements (countIndex tree) then (,) (useTerm tree) replacements else
-    case useChildren tree of {
-      UseLeaf -> case useTerm tree of {
-        XEVar name -> let { key = nameId name } in case IM.lookup key replacements of {
-          Just (RepeatReplacement value) -> materializeTreeToTerm replacements value;
-          Just (QueuedReplacements ((:) value rest)) -> materializeTreeToTerm
-            (if L.null rest then IM.delete key replacements
-             else IM.insert key (QueuedReplacements rest) replacements) value;
-          _ -> (,) (useTerm tree) replacements
-        };
-        _ -> (,) (useTerm tree) replacements
-      };
-      UseAbs name body -> let { next = materializeTreeToTerm replacements body }
-        in (,) (XEAbs name (L.fst next)) (L.snd next);
-      UseApp function argument -> let {
-        first = materializeTreeToTerm replacements function;
-        next = materializeTreeToTerm (L.snd first) argument
-      } in (,) (XEApp (L.fst first) (L.fst next)) (L.snd next);
-      UseLet name value body -> let {
-        first = materializeTreeToTerm replacements value;
-        next = materializeTreeToTerm (L.snd first) body
-      } in (,) (XELet name (L.fst first) (L.fst next)) (L.snd next);
-      UseRec bindings body -> let {
-        first = materializePairsToTerm replacements bindings;
-        next = materializeTreeToTerm (L.snd first) body
-      } in (,) (XELetRec (L.fst first) (L.fst next)) (L.snd next);
-      UseCase subject alternatives -> let {
-        first = materializeTreeToTerm replacements subject;
-        next = materializeAltsToTerm (L.snd first) alternatives
-      } in (,) (XECase (L.fst first) (L.fst next)) (L.snd next)
-    };
+    seq replacements
+      (if intMapDisjoint replacements (countIndex tree)
+       then (,) (useTerm tree) replacements
+       else case useChildren tree of {
+         UseLeaf ->
+           case useTerm tree of {
+             XEVar name ->
+               let { key = nameId name } in
+               case IM.lookup key replacements of {
+                 Just (RepeatReplacement value) -> materializeTreeToTerm replacements value;
+                 Just (QueuedReplacements ((:) value rest)) ->
+                   let {
+                     nextRep =
+                       if L.null rest
+                       then IM.delete key replacements
+                       else IM.insert key (QueuedReplacements rest) replacements
+                   } in
+                   seq nextRep (materializeTreeToTerm nextRep value);
+                 _ -> (,) (useTerm tree) replacements
+               };
+             _ -> (,) (useTerm tree) replacements
+           };
+         UseAbs name body ->
+           case materializeTreeToTerm replacements body of {
+             (,) nextBody nextRep -> (,) (XEAbs name nextBody) nextRep
+           };
+         UseApp function argument ->
+           case materializeTreeToTerm replacements function of {
+             (,) fn rem1 ->
+               case materializeTreeToTerm rem1 argument of {
+                 (,) arg rem2 -> (,) (XEApp fn arg) rem2
+               }
+           };
+         UseLet name value body ->
+           case materializeTreeToTerm replacements value of {
+             (,) val rem1 ->
+               case materializeTreeToTerm rem1 body of {
+                 (,) rest rem2 -> (,) (XELet name val rest) rem2
+               }
+           };
+         UseRec bindings body ->
+           case materializePairsToTerm replacements bindings of {
+             (,) nextBindings rem1 ->
+               case materializeTreeToTerm rem1 body of {
+                 (,) rest rem2 -> (,) (XELetRec nextBindings rest) rem2
+               }
+           };
+         UseCase subject alternatives ->
+           case materializeTreeToTerm replacements subject of {
+             (,) subj rem1 ->
+               case materializeAltsToTerm rem1 alternatives of {
+                 (,) alts rem2 -> (,) (XECase subj alts) rem2
+               }
+           }
+       });
   materializePairsToTerm :: IntMap SpineReplacement -> [] ((,) XName UseTree) ->
     (,) ([] ((,) XName XErased)) (IntMap SpineReplacement);
-  materializePairsToTerm replacements entries = case entries of {
-    [] -> (,) [] replacements;
-    (:) ((,) key value) rest -> let {
-      first = materializeTreeToTerm replacements value;
-      next = materializePairsToTerm (L.snd first) rest
-    } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
-  };
+  materializePairsToTerm replacements entries =
+    let {
+      go rem remaining acc =
+        seq rem
+          (case remaining of {
+             [] -> (,) (L.reverse acc) rem;
+             (:) ((,) key value) rest ->
+               case materializeTreeToTerm rem value of {
+                 (,) val rem1 -> go rem1 rest ((:) ((,) key val) acc)
+               }
+           })
+    } in
+    go replacements entries [];
   materializeAltsToTerm :: IntMap SpineReplacement -> [] ((,) XPattern UseTree) ->
     (,) ([] XErasedAlternative) (IntMap SpineReplacement);
-  materializeAltsToTerm replacements entries = case entries of {
-    [] -> (,) [] replacements;
-    (:) ((,) pattern value) rest -> let {
-      first = materializeTreeToTerm replacements value;
-      next = materializeAltsToTerm (L.snd first) rest
-    } in (,) ((:) (XErasedAlternative pattern (L.fst first)) (L.fst next)) (L.snd next)
-  };
+  materializeAltsToTerm replacements entries =
+    let {
+      go rem remaining acc =
+        seq rem
+          (case remaining of {
+             [] -> (,) (L.reverse acc) rem;
+             (:) ((,) pattern value) rest ->
+               case materializeTreeToTerm rem value of {
+                 (,) val rem1 -> go rem1 rest ((:) (XErasedAlternative pattern val) acc)
+               }
+           })
+    } in
+    go replacements entries [];
   data CheckedSpine = CheckedSpine UseTree ([] SpineFrame) (IntMap SpineReplacement) CheckedStats Bool;
+  data BuiltTermFrame = BuiltTermLet XName XErased | BuiltTermRec ([] ((,) XName XErased));
   beginSpine :: UseTree -> CheckedSpine;
   beginSpine body = CheckedSpine body [] IM.empty (beginStats body) False;
+  rebuildSpineFrames :: UseTree -> [] SpineFrame -> UseTree;
+  rebuildSpineFrames body revFrames =
+    L.foldlStrict
+      (\acc frame ->
+         let {
+           next =
+             case frame of {
+               FrameLet name value -> useLet name value acc;
+               FrameRec bindings -> useRec bindings acc
+             }
+         } in
+         seq (countIndex next) next)
+      body
+      revFrames;
   materializeFrames :: IntMap SpineReplacement -> [] SpineFrame -> UseTree -> (,) UseTree (IntMap SpineReplacement);
   materializeFrames replacements frames base =
-    case frames of {
-      [] -> materializeSpineTree replacements base;
-      (:) (FrameLet name value) rest ->
-        let {
-          first = materializeSpineTree replacements value;
-          next = materializeFrames (L.snd first) rest base
-        } in
-        (,) (useLet name (L.fst first) (L.fst next)) (L.snd next);
-      (:) (FrameRec bindings) rest ->
-        let {
-          first = materializeSpinePairs replacements bindings;
-          next = materializeFrames (L.snd first) rest base
-        } in
-        (,) (useRec (L.fst first) (L.fst next)) (L.snd next)
-    };
+    let {
+      go rem remaining acc =
+        seq rem
+          (case remaining of {
+             [] ->
+               case materializeSpineTree rem base of {
+                 (,) body remFinal -> (,) (rebuildSpineFrames body acc) remFinal
+               };
+             (:) (FrameLet name value) rest ->
+               case materializeSpineTree rem value of {
+                 (,) val rem1 -> go rem1 rest ((:) (FrameLet name val) acc)
+               };
+             (:) (FrameRec bindings) rest ->
+               case materializeSpinePairs rem bindings of {
+                 (,) nextBindings rem1 -> go rem1 rest ((:) (FrameRec nextBindings) acc)
+               }
+           })
+    } in
+    go replacements frames [];
   materializeSpine :: CheckedSpine -> UseTree;
   materializeSpine (CheckedSpine base frames replacements _ _) =
     if IM.null replacements
-    then L.foldr (\frame body -> case frame of {
-           FrameLet name value -> useLet name value body;
-           FrameRec bindings -> useRec bindings body
-         }) base frames
+    then rebuildSpineFrames base (L.reverse frames)
     else L.fst (materializeFrames replacements frames base);
+  rebuildTermFrames :: XErased -> [] BuiltTermFrame -> XErased;
+  rebuildTermFrames body revFrames =
+    L.foldlStrict
+      (\acc frame ->
+         case frame of {
+           BuiltTermLet name value -> XELet name value acc;
+           BuiltTermRec bindings -> XELetRec bindings acc
+         })
+      body
+      revFrames;
   materializeFramesTerm :: IntMap SpineReplacement -> [] SpineFrame -> UseTree -> (,) XErased (IntMap SpineReplacement);
   materializeFramesTerm replacements frames base =
-    case frames of {
-      [] -> materializeTreeToTerm replacements base;
-      (:) (FrameLet name value) rest ->
-        let {
-          first = materializeTreeToTerm replacements value;
-          next = materializeFramesTerm (L.snd first) rest base
-        } in
-        (,) (XELet name (L.fst first) (L.fst next)) (L.snd next);
-      (:) (FrameRec bindings) rest ->
-        let {
-          first = materializePairsToTerm replacements bindings;
-          next = materializeFramesTerm (L.snd first) rest base
-        } in
-        (,) (XELetRec (L.fst first) (L.fst next)) (L.snd next)
-    };
+    let {
+      go rem remaining acc =
+        seq rem
+          (case remaining of {
+             [] ->
+               case materializeTreeToTerm rem base of {
+                 (,) body remFinal -> (,) (rebuildTermFrames body acc) remFinal
+               };
+             (:) (FrameLet name value) rest ->
+               case materializeTreeToTerm rem value of {
+                 (,) val rem1 -> go rem1 rest ((:) (BuiltTermLet name val) acc)
+               };
+             (:) (FrameRec bindings) rest ->
+               case materializePairsToTerm rem bindings of {
+                 (,) nextBindings rem1 -> go rem1 rest ((:) (BuiltTermRec nextBindings) acc)
+               }
+           })
+    } in
+    go replacements frames [];
   materializeSpineTerm :: CheckedSpine -> XErased;
   materializeSpineTerm (CheckedSpine base frames replacements _ _) =
     if IM.null replacements
-    then L.foldr (\frame body -> case frame of {
-           FrameLet name value -> XELet name (useTerm value) body;
-           FrameRec bindings -> XELetRec (L.map (\((,) n v) -> (,) n (useTerm v)) bindings) body
-         }) (useTerm base) frames
+    then L.foldlStrict
+           (\acc frame ->
+              case frame of {
+                FrameLet name value -> XELet name (useTerm value) acc;
+                FrameRec bindings -> XELetRec (L.map (\((,) n v) -> (,) n (useTerm v)) bindings) acc
+              })
+           (useTerm base)
+           (L.reverse frames)
     else L.fst (materializeFramesTerm replacements frames base);
   spineCannotSinkSingleUse :: XName -> CheckedSpine -> Bool;
   spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _) =
@@ -2429,7 +2562,7 @@ module Bootstrap.LLVM.Optimize where {
             else fallback;
           _ ->
             let { exactUses = statsExactCount stats name } in
-            freshPure (queueEntry (RepeatReplacement value) exactUses value False)
+            seq exactUses (freshPure (queueEntry (RepeatReplacement value) exactUses value False))
         }
       else fallback
     else if uses == 1 then
@@ -2493,7 +2626,8 @@ module Bootstrap.LLVM.Optimize where {
               exactUses = statsExactCount stats name
             } in
             if exactUses == 0
-            then queueExpandableBindings rest (CheckedSpine base frames replacements (maskStats nid stats) legacy)
+            then let { nextStats = maskStats nid stats } in
+                 seq nextStats (queueExpandableBindings rest (CheckedSpine base frames replacements nextStats legacy))
             else case term of {
               XEAbs _ _ -> do {
                 copies <- traverseFresh (\_ -> copyInt IM.empty term) (L.range 1 exactUses);
@@ -2624,11 +2758,14 @@ module Bootstrap.LLVM.Optimize where {
       }
       else if uses < 2 || L.not (branchesToFreeValues value) then ordinary
       else let {
-        retained = IndexedCheckedPending
-          (PendingBody (useLet name value body) replacements
-            (mergePendingUses (M.delete compareName name counts) (limitedUses value))
-            (S.union compareName (S.delete compareName name calls) (negativeCalls value)))
-          (updateStats (nameId name) 1 value stats)
+        nextStats = updateStats (nameId name) 1 value stats;
+        retained =
+          seq nextStats
+            (IndexedCheckedPending
+               (PendingBody (useLet name value body) replacements
+                  (mergePendingUses (M.delete compareName name counts) (limitedUses value))
+                  (S.union compareName (S.delete compareName name calls) (negativeCalls value)))
+               nextStats)
       } in if statsWitness stats name then freshPure retained else do {
         shared <- specializeSharedValue name value (materializePendingWith True pending);
         freshPure (case shared of { Just result -> beginChecked result; Nothing -> retained })
@@ -2724,31 +2861,57 @@ module Bootstrap.LLVM.Optimize where {
       freshPure (begin result)
     }
   };
+  foldSpineSteps :: [] SpineFrame -> CheckedSpine -> Int -> (,) CheckedSpine Int;
+  foldSpineSteps steps spine seed =
+    seq spine
+      (seq seed
+         (case steps of {
+            [] -> (,) spine seed;
+            (:) (FrameLet name normalized) rest ->
+              case runFresh (delayCheckedSpine name normalized spine) seed of {
+                (,) next after -> foldSpineSteps rest next after
+              };
+            (:) (FrameRec values) rest ->
+              case runFresh (delayCheckedRecSpine values spine) seed of {
+                (,) next after -> foldSpineSteps rest next after
+              }
+          }));
+  collectSpineChecked :: XErased -> [] SpineFrame -> Int -> (,) CheckedSpine Int;
+  collectSpineChecked expression revSteps seed =
+    seq seed
+      (case expression of {
+         XELet name value body ->
+           case runFresh (passOwnedFor True value) seed of {
+             (,) normalized seed1 ->
+               case useChildren normalized of {
+                 UseAbs _ _ ->
+                   case runFresh (shareLocalConditional name body) seed1 of {
+                     (,) following seed2 ->
+                       collectSpineChecked following ((:) (FrameLet name normalized) revSteps) seed2
+                   };
+                 _ ->
+                   collectSpineChecked body ((:) (FrameLet name normalized) revSteps) seed1
+               }
+           };
+         XELetRec bindings body ->
+           case runFresh
+                  (traverseFresh
+                     (\((,) name value) -> do {
+                        result <- passOwnedFor True value;
+                        freshPure ((,) name result)
+                      })
+                     bindings)
+                  seed of {
+             (,) values seed1 ->
+               collectSpineChecked body ((:) (FrameRec values) revSteps) seed1
+           };
+         _ ->
+           case runFresh (passOwnedFor True expression) seed of {
+             (,) result seed1 -> foldSpineSteps revSteps (beginSpine result) seed1
+           }
+       });
   passSpineChecked :: XErased -> Fresh CheckedSpine;
-  passSpineChecked expression = case expression of {
-    XELet name value body -> do {
-      normalized <- passOwnedFor True value;
-      following <- case useChildren normalized of {
-        UseAbs _ _ -> shareLocalConditional name body;
-        _ -> freshPure body
-      };
-      spine <- passSpineChecked following;
-      delayCheckedSpine name normalized spine
-    };
-    XELetRec bindings body -> do {
-      values <- traverseFresh
-        (\((,) name value) -> do {
-          result <- passOwnedFor True value;
-          freshPure ((,) name result)
-        }) bindings;
-      spine <- passSpineChecked body;
-      delayCheckedRecSpine values spine
-    };
-    _ -> do {
-      result <- passOwnedFor True expression;
-      freshPure (beginSpine result)
-    }
-  };
+  passSpineChecked expression = Fresh (\seed -> collectSpineChecked expression [] seed);
   passOwnedRaw :: XErased -> Fresh UseTree;
   passOwnedRaw = passOwnedFor False;
   passOwnedFor checked expression = case expression of {
@@ -2870,32 +3033,41 @@ module Bootstrap.LLVM.Optimize where {
   collectSpecializationDefinitions acc expression =
     let {
       insertIfMissing key value current =
-        if IM.member key current then current else IM.insert key value current
+        if IM.member key current then current else IM.insert key value current;
+      go current term =
+        seq current
+          (case term of {
+             XEAbs _ body -> go current body;
+             XEApp fn arg ->
+               let { afterFn = go current fn } in
+               seq afterFn (go afterFn arg);
+             XELet name value body ->
+               let {
+                 withLocal = insertIfMissing (nameId name) value current;
+                 afterValue = seq withLocal (go withLocal value)
+               } in
+               seq afterValue (go afterValue body);
+             XELetRec ds body ->
+               let {
+                 withLocal =
+                   L.foldlStrict
+                     (\table ((,) name value) ->
+                        if IM.member (nameId name) current
+                        then table
+                        else IM.insert (nameId name) value table)
+                     current
+                     ds;
+                 afterDefs = seq withLocal (L.foldlStrict (\table ((,) _ value) -> go table value) withLocal ds)
+               } in
+               seq afterDefs (go afterDefs body);
+             XECase subject branches ->
+               let { afterSubject = go current subject } in
+               seq afterSubject
+                 (L.foldlStrict (\table (XErasedAlternative _ body) -> go table body) afterSubject branches);
+             _ -> current
+           })
     } in
-    case expression of {
-      XEAbs _ body -> collectSpecializationDefinitions acc body;
-      XEApp fn arg -> collectSpecializationDefinitions (collectSpecializationDefinitions acc fn) arg;
-      XELet name value body ->
-        let { withLocal = insertIfMissing (nameId name) value acc } in
-        collectSpecializationDefinitions (collectSpecializationDefinitions withLocal value) body;
-      XELetRec ds body ->
-        let {
-          withLocal =
-            L.foldr
-              (\((,) name value) current ->
-                 if IM.member (nameId name) acc then current
-                 else insertIfMissing (nameId name) value current)
-              acc
-              ds;
-          afterDefs = L.foldlStrict (\current ((,) _ value) -> collectSpecializationDefinitions current value) withLocal ds
-        } in
-        collectSpecializationDefinitions afterDefs body;
-      XECase subject branches ->
-        L.foldlStrict (\current (XErasedAlternative _ body) -> collectSpecializationDefinitions current body)
-          (collectSpecializationDefinitions acc subject)
-          branches;
-      _ -> acc
-    };
+    go acc expression;
   staticCallbackInt :: IntMap XErased -> XErased -> Bool;
   staticCallbackInt definitions expression =
     case expression of {
@@ -3166,30 +3338,45 @@ module Bootstrap.LLVM.Optimize where {
       freshPure ((,) (useTerm normalized) cached)
     }
   };
+  collectCachedDeclarationSpine :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
+    [] SpineFrame -> Int -> (,) ((,) CheckedSpine (IntMap StableRhs)) Int;
+  collectCachedDeclarationSpine previous current expression revSteps seed =
+    seq current
+      (seq seed
+         (case expression of {
+            XELet name value body ->
+              case runFresh (normalizeStableRhs previous current name value) seed of {
+                (,) ((,) normalized found) seed1 ->
+                  case useChildren normalized of {
+                    UseAbs _ _ ->
+                      case runFresh (shareLocalConditional name body) seed1 of {
+                        (,) following seed2 ->
+                          collectCachedDeclarationSpine previous found following
+                            ((:) (FrameLet name normalized) revSteps) seed2
+                      };
+                    _ ->
+                      collectCachedDeclarationSpine previous found body
+                        ((:) (FrameLet name normalized) revSteps) seed1
+                  }
+              };
+            XELetRec bindings body ->
+              case runFresh (stableBindingGroup previous current bindings) seed of {
+                (,) ((,) normalized found) seed1 ->
+                  collectCachedDeclarationSpine previous found body
+                    ((:) (FrameRec normalized) revSteps) seed1
+              };
+            _ ->
+              case runFresh (cachedDeclarationPass previous current expression) seed of {
+                (,) ((,) result cached) seed1 ->
+                  case foldSpineSteps revSteps (beginSpine result) seed1 of {
+                    (,) finalSpine seed2 -> (,) ((,) finalSpine cached) seed2
+                  }
+              }
+          }));
   cachedDeclarationSpine :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     Fresh ((,) CheckedSpine (IntMap StableRhs));
-  cachedDeclarationSpine previous current expression = case expression of {
-    XELet name value body -> do {
-      (,) normalized found <- normalizeStableRhs previous current name value;
-      following <- case useChildren normalized of {
-        UseAbs _ _ -> shareLocalConditional name body;
-        _ -> freshPure body
-      };
-      (,) spine cached <- cachedDeclarationSpine previous found following;
-      result <- delayCheckedSpine name normalized spine;
-      freshPure ((,) result cached)
-    };
-    XELetRec bindings body -> do {
-      (,) normalized found <- stableBindingGroup previous current bindings;
-      (,) spine cached <- cachedDeclarationSpine previous found body;
-      result <- delayCheckedRecSpine normalized spine;
-      freshPure ((,) result cached)
-    };
-    _ -> do {
-      (,) result cached <- cachedDeclarationPass previous current expression;
-      freshPure ((,) (beginSpine result) cached)
-    }
-  };
+  cachedDeclarationSpine previous current expression =
+    Fresh (\seed -> collectCachedDeclarationSpine previous current expression [] seed);
   -- No projection can start in a subtree without a case whose original
   -- scrutinee names a known constructor. A later case can become eligible
   -- after a child rewrite, so any positive probe uses the full traversal.
@@ -3246,49 +3433,81 @@ module Bootstrap.LLVM.Optimize where {
   };
   freeIds :: IntSet -> IntSet -> XErased -> IntSet;
   freeIds bound acc expression =
-    case expression of {
-      XEVar n ->
-        let { key = nameId n } in
-        if IS.member key bound then acc else IS.insert key acc;
-      XEAbs n body -> freeIds (IS.insert (nameId n) bound) acc body;
-      XEApp fn arg -> freeIds bound (freeIds bound acc fn) arg;
-      XELet n rhs body ->
-        freeIds (IS.insert (nameId n) bound) (freeIds bound acc rhs) body;
-      XELetRec ds body ->
-        let {
-          inside = L.foldlStrict (\known ((,) name _) -> IS.insert (nameId name) known) bound ds;
-          afterBody = freeIds inside acc body
-        } in
-        L.foldlStrict (\known ((,) _ rhs) -> freeIds inside known rhs) afterBody ds;
-      XECase subject branches ->
-        L.foldlStrict
-          (\known (XErasedAlternative pattern body) ->
-             let { inside = L.foldlStrict (\scope name -> IS.insert (nameId name) scope) bound (X.patternNames pattern) } in
-             freeIds inside known body)
-          (freeIds bound acc subject)
-          branches;
-      _ -> acc
-    };
+    seq bound
+      (seq acc
+         (case expression of {
+            XEVar n ->
+              let { key = nameId n } in
+              if IS.member key bound then acc else IS.insert key acc;
+            XEAbs n body ->
+              let { inside = IS.insert (nameId n) bound } in
+              seq inside (freeIds inside acc body);
+            XEApp fn arg ->
+              let { afterFn = freeIds bound acc fn } in
+              seq afterFn (freeIds bound afterFn arg);
+            XELet n rhs body ->
+              let {
+                afterRhs = freeIds bound acc rhs;
+                inside = IS.insert (nameId n) bound
+              } in
+              seq afterRhs (seq inside (freeIds inside afterRhs body));
+            XELetRec ds body ->
+              let {
+                inside = L.foldlStrict (\known ((,) name _) -> IS.insert (nameId name) known) bound ds;
+                afterDefs = seq inside (L.foldlStrict (\known ((,) _ rhs) -> freeIds inside known rhs) acc ds)
+              } in
+              seq afterDefs (freeIds inside afterDefs body);
+            XECase subject branches ->
+              let { afterSubject = freeIds bound acc subject } in
+              seq afterSubject
+                (L.foldlStrict
+                   (\known (XErasedAlternative pattern body) ->
+                      let {
+                        inside = L.foldlStrict (\scope name -> IS.insert (nameId name) scope) bound (X.patternNames pattern)
+                      } in
+                      seq inside (freeIds inside known body))
+                   afterSubject
+                   branches);
+            _ -> acc
+          }));
   liveDeclarationSpineIds :: XErased -> (,) XErased IntSet;
-  liveDeclarationSpineIds expression = case expression of {
-    XELet name rhs rest -> case liveDeclarationSpineIds rest of {
-      (,) body live ->
-        let { key = nameId name } in
-        if IS.member key live
-        then (,) (XELet name rhs body) (freeIds IS.empty (IS.delete key live) rhs)
-        else (,) body live
-    };
-    XELetRec bindings rest -> case liveDeclarationSpineIds rest of {
-      (,) body live ->
-        if L.any (\((,) name _) -> IS.member (nameId name) live) bindings
-        then let {
-          bound = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty bindings;
-          used = L.foldlStrict (\names ((,) _ rhs) -> freeIds bound names rhs) (IS.difference live bound) bindings
-        } in (,) (XELetRec bindings body) used
-        else (,) body live
-    };
-    _ -> (,) expression (freeIds IS.empty IS.empty expression)
-  };
+  liveDeclarationSpineIds expression =
+    let {
+      collect term revFrames =
+        case term of {
+          XELet name rhs rest -> collect rest ((:) (BuiltTermLet name rhs) revFrames);
+          XELetRec bindings rest -> collect rest ((:) (BuiltTermRec bindings) revFrames);
+          _ ->
+            let { live = freeIds IS.empty IS.empty term } in
+            seq live (rebuild revFrames term live)
+        };
+      rebuild remaining body live =
+        seq live
+          (case remaining of {
+             [] -> (,) body live;
+             (:) (BuiltTermLet name rhs) rest ->
+               let { key = nameId name } in
+               if IS.member key live
+               then let {
+                      remainingLive = IS.delete key live;
+                      nextLive = seq remainingLive (freeIds IS.empty remainingLive rhs)
+                    } in
+                    seq nextLive (rebuild rest (XELet name rhs body) nextLive)
+               else rebuild rest body live;
+             (:) (BuiltTermRec bindings) rest ->
+               if L.any (\((,) name _) -> IS.member (nameId name) live) bindings
+               then let {
+                      bound = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty bindings;
+                      remainingLive = seq bound (IS.difference live bound);
+                      used =
+                        seq remainingLive
+                          (L.foldlStrict (\names ((,) _ rhs) -> freeIds bound names rhs) remainingLive bindings)
+                    } in
+                    seq used (rebuild rest (XELetRec bindings body) used)
+               else rebuild rest body live
+           })
+    } in
+    collect expression [];
   -- Find references still needed by the entry before copying its declaration
   -- spine. A nonrecursive RHS is in the outer scope. A recursive group binds
   -- its names in every RHS and in the continuation. Any reference from the
