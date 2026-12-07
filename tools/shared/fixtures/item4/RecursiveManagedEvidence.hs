@@ -264,6 +264,8 @@ consumedMembers = concat
   [[ member name (consumedBody classes)
    , (Primitive.concatString name "Use", T.Just (T.SAnnotation [] int),
        apply name [number 42])
+   , member (Primitive.concatString name "UseCaller") (variable (Primitive.concatString name "Use"))
+   , member (Primitive.concatString name "Unsigned") (apply name [number 42])
    ]
   | (name, classes) <- consumedCases]
 
@@ -375,17 +377,24 @@ closeFragment datatypes terms parameters body =
       (_, bindings) = foldl bind (first, []) parameters
   in T.XWithData datatypes (foldr (\(name, value) -> T.XLet name value) body bindings)
 
-collect terms object = do
+datatypeName (T.DataDecl name _ _) = name
+datatypeName (T.DataDeclK name _ _) = name
+
+mergeDatatypes existing extra =
+  existing ++ [d | d <- extra, all (\e -> datatypeName e /= datatypeName d) existing]
+
+collect (seenDatatypes, terms) object = do
   let (datatypes, term) = case Separate.objectTerm object of
         T.XWithData ds body -> (ds, body)
         body -> ([], body)
+      allDatatypes = mergeDatatypes seenDatatypes datatypes
       (parameters, core) = Separate.splitParameters term
   new <- mapM (\(name, ty) -> do
     let binder = findBinding name core
-        closed = closeFragment datatypes terms parameters (replaceTail core (T.XVarTerm binder))
+        closed = closeFragment allDatatypes terms parameters (replaceTail core (T.XVarTerm binder))
     checkedTarget ("linked source export " ++ Host.unpack name) ty closed
     pure (name, closed)) (Separate.unitBindings (Separate.objectInterface object))
-  pure (terms ++ new)
+  pure (allDatatypes, terms ++ new)
 
 contractSnapshot contracts =
   [(name, Pretty.prettyType (Source.contractType contract),
@@ -442,7 +451,7 @@ sourceChecks cache = do
       (Source.contractClasses contract == ["Tag"])
     assert ("consumed managed expression preserves protection: " ++ Host.unpack name)
       (Source.contractProtected contract)
-  terms <- foldM collect [] objects
+  (_, terms) <- foldM collect ([], []) objects
   forM_ ["plainUse", "mutualUse", "qualifiedUse", "qualifiedMutualUse", "successorUse"] $ \name -> do
     value <- evaluate (lookupTerm terms name)
     assert ("recursive source runtime: " ++ Host.unpack name)
@@ -456,13 +465,24 @@ sourceChecks cache = do
       (case value of Runtime.RInteger 42 -> True; _ -> False)
   forM_ consumedCases $ \(name, _) -> do
     let use = Primitive.concatString name "Use"
-    assert ("consumed expression successor has closed source ABI: " ++ Host.unpack use)
+        useCaller = Primitive.concatString name "UseCaller"
+        unsignedUse = Primitive.concatString name "Unsigned"
+    assert ("consumed expression signed successor has closed source ABI: " ++ Host.unpack use)
       (null (Source.contractClasses (lookupContract contracts use)))
-    assert ("consumed expression successor retains protection: " ++ Host.unpack use)
-      (Source.contractProtected (lookupContract contracts use))
+    assert ("consumed expression explicit non-managed signature stops protection propagation: " ++ Host.unpack use)
+      (not (Source.contractProtected (lookupContract contracts use)))
+    assert ("caller of explicit non-managed signature remains unprotected: " ++ Host.unpack useCaller)
+      (not (Source.contractProtected (lookupContract contracts useCaller))
+        && null (Source.contractClasses (lookupContract contracts useCaller)))
+    assert ("consumed expression unsigned successor retains protection: " ++ Host.unpack unsignedUse)
+      (Source.contractProtected (lookupContract contracts unsignedUse)
+        && Source.contractClasses (lookupContract contracts unsignedUse) == ["Tag"])
     value <- evaluate (lookupTerm terms use)
     assert ("consumed expression successor runtime: " ++ Host.unpack use)
       (case value of Runtime.RInteger 42 -> True; _ -> False)
+    callerValue <- evaluate (lookupTerm terms useCaller)
+    assert ("caller of explicit non-managed signature runtime: " ++ Host.unpack useCaller)
+      (case callerValue of Runtime.RInteger 42 -> True; _ -> False)
   (warmObjects, warm, warmContracts) <- Query.compileSourceGroups "recursive-managed-evidence"
     (Host.literal cache) [] Map.empty plan >>= expect "warm recursive source groups"
   assert "warm source groups reuse every raw object"

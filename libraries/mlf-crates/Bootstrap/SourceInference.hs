@@ -2219,20 +2219,20 @@ module Bootstrap.SourceInference where {
                 (Just (RootAuthority name labels protectedNow typed marked)) contracts)
             } }
           };
-          [(,,) name (Just annotation@(SAnnotation [] _)) rhs] -> do {
+          [(,,) name (Just annotation@(SAnnotation [] ty)) rhs] -> do {
             let { lower = if localEvidence then Classes.lowerUnsignedRootDirect else Classes.lowerUnsignedRootReading };
             lowered <- (case reserved of {
               Nothing -> lower references
                 (\_ _ env suffix -> Classes.sourceEnvironmentNames env suffix) owner;
               Just _ -> lower references Classes.sourceOwnedEnvironmentNames owner
             }) inventory overloads protected name (SSignature rhs annotation);
-            case lowered of { Classes.SourceRootLowering body labels _ protectedNow -> do {
+            case lowered of { Classes.SourceRootLowering body labels _ _ -> do {
               freshLift (ensure (null labels) "signed source root leaked ordinary obligations");
               case body of {
                 SSignature value translated ->
                   freshPure (makePreparedUsing selectBindings original
                     [(,,) name (Just translated) value] registry
-                    [(,,) name [] protectedNow] Nothing contracts);
+                    [(,,) name [] (Classes.managedType ty)] Nothing contracts);
                 _ -> freshFail "signed source root lost its explicit signature"
               }
             } }
@@ -2289,6 +2289,29 @@ module Bootstrap.SourceInference where {
   data FinalGroup = FinalGroup Separate.UnitObject (Map String SourceContract);
   finalGroupObject (FinalGroup object _) = object;
   finalGroupContracts (FinalGroup _ contracts) = contracts;
+  usesDictionaryType :: Map String String -> SType -> Bool;
+  usesDictionaryType registry ty =
+    let {
+      dictionaries = M.elems registry;
+      walk t = case t of {
+        SCon name args -> elem eqString name dictionaries || any walk args;
+        SArrow a b -> walk a || walk b;
+        STypeApp a b -> walk a || walk b;
+        SForall _ _ bound body -> walk bound || walk body;
+        SQualified _ body -> walk body;
+        _ -> False
+      }
+    } in walk ty;
+  memberExplicitUnmanaged :: PreparedGroup -> String -> Bool;
+  memberExplicitUnmanaged prepared name =
+    case find (\((,,) n _ _) -> eqString n name) (groupOriginal prepared) of {
+      Just ((,,) _ (Just (SAnnotation [] ty)) _) ->
+        not (Classes.managedType ty) && not (usesDictionaryType (groupRegistry prepared) ty);
+      _ -> False
+    };
+  exportedMemberProtection :: PreparedGroup -> String -> Bool -> Bool -> Bool;
+  exportedMemberProtection prepared name plannedProtected usedProtected =
+    plannedProtected || (usedProtected && not (memberExplicitUnmanaged prepared name));
   finishGroup :: PreparedGroup -> Separate.UnitObject -> Either String FinalGroup;
   finishGroup prepared object = finishSourceUnit prepared (Unit.pending object);
   finishSourceUnit prepared input = do {
@@ -2311,7 +2334,8 @@ module Bootstrap.SourceInference where {
         contracts <- traverseEither
           (\((,) name ty) -> case find (\((,,) n _ _) -> eqString n name) (groupContracts prepared) of {
             Nothing -> Left "final source group lacks calling-convention metadata";
-            Just ((,,) _ classes protected) -> Right ((,) name (SourceContract ty classes (protected || usedProtected)))
+            Just ((,,) _ classes protected) -> Right ((,) name (SourceContract ty classes
+              (exportedMemberProtection prepared name protected usedProtected)))
           }) (Separate.unitBindings (Separate.objectInterface object));
         finalized <- snd admitted;
         Right (FinalGroup finalized (M.fromList compareString contracts))
@@ -2739,10 +2763,18 @@ module Bootstrap.SourceInference where {
       Nothing -> do {
         specs <- traverseEither (\((,,) n classes protected) -> mapEither
           (\i -> (,) i ((,) classes protected)) (requireDecl scope n)) (groupContracts prepared);
-        let { byOwner = M.fromList compareDecl specs };
+        let { byOwner = M.fromList compareDecl specs;
+              isSource i = case scope of {
+                DeclScope _ _ _ _ (ResolvedOrigin (Classes.ClassInventory _ _ _ visibility _ _ _ _ _)) ->
+                  isJust (Dependency.lookupSourceScope visibility i);
+                _ -> True
+              } };
         contracts <- traverseEither (\((,) i ty) -> case M.lookup compareDecl i byOwner of {
             Nothing -> Left "final source group lacks calling-convention metadata";
-            Just ((,) classes protected) -> Right ((,) i (SourceContract ty classes (protected || usedProtected)))
+            Just ((,) classes protected) -> Right ((,) i (SourceContract ty classes
+              (if isSource i
+               then exportedMemberProtection prepared (declName scope i) protected usedProtected
+               else (protected || usedProtected))))
           }) owners;
         case owners of {
           [(,) owner _] -> if usedProtected then Right (ReadyOpenFinish (OpenFinalGroup KeepRawBody contracts)) else do {

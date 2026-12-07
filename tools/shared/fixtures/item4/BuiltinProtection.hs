@@ -20,7 +20,10 @@ main=do
      classes=concatMap (Mod.renamedClasses.Mod.resolvedContents) modules
      ds=concatMap (Mod.renamedDatatypes.Mod.resolvedContents) modules
  instances<-mapM (\(n,(_,i))->do c<-expect(Sep.closeInstance values i);pure(B.literal("instance"++show n),c)) (zip [0::Int ..] (Mod.resolvedCrateInstances resolution))
- let extra=[("direct",T.Nothing,T.SVar "$MLF.Stack.callStack"),("transitive",T.Nothing,T.SVar "direct"),("shadow",T.Nothing,T.SLam "direct" T.Nothing(T.SVar "direct")),("plain",T.Nothing,T.SIntLit 42),("id",T.Nothing,T.SLam "x" T.Nothing(T.SVar "x")),("fst",T.Nothing,T.SLam "p" T.Nothing(T.SCase(T.SVar "p")[T.SAlternative(T.SConstructorPattern "(,)" [T.Just "x",T.Just "y"])(T.SVar "x")])),("snd",T.Nothing,T.SLam "p" T.Nothing(T.SCase(T.SVar "p")[T.SAlternative(T.SConstructorPattern "(,)" [T.Just "x",T.Just "y"])(T.SVar "y")]))]
+ let int=T.SCon "Int" []
+     managedInt=T.SQualified [T.SPredicate "MLFHasCallStack" []] int
+     ioErrorRef=T.SVar (Sep.stableName (Mod.Entity "MLF.Primitive" "ioError" Mod.Value))
+     extra=[("direct",T.Nothing,T.SVar "$MLF.Stack.callStack"),("transitive",T.Nothing,T.SVar "direct"),("signedBoundary",T.Just(T.SAnnotation [] int),T.SLet "ignored" (T.SVar "direct") (T.SIntLit 1)),("signedCaller",T.Nothing,T.SVar "signedBoundary"),("ioErrorBoundary",T.Just(T.SAnnotation [] (T.SArrow int int)),T.SLam "x" T.Nothing (T.SLet "ignored" ioErrorRef (T.SVar "x"))),("ioErrorBoundaryCaller",T.Nothing,T.SApp (T.SVar "ioErrorBoundary") (T.SIntLit 1)),("ioErrorAlias",T.Nothing,ioErrorRef),("ioErrorAliasCaller",T.Nothing,T.SVar "ioErrorAlias"),("explicitManaged",T.Just(T.SAnnotation [] managedInt),T.SLet "ignored" (T.SVar "direct") (T.SIntLit 2)),("explicitManagedCaller",T.Nothing,T.SVar "explicitManaged"),("shadow",T.Nothing,T.SLam "direct" T.Nothing(T.SVar "direct")),("plain",T.Nothing,T.SIntLit 42),("id",T.Nothing,T.SLam "x" T.Nothing(T.SVar "x")),("fst",T.Nothing,T.SLam "p" T.Nothing(T.SCase(T.SVar "p")[T.SAlternative(T.SConstructorPattern "(,)" [T.Just "x",T.Just "y"])(T.SVar "x")])),("snd",T.Nothing,T.SLam "p" T.Nothing(T.SCase(T.SVar "p")[T.SAlternative(T.SConstructorPattern "(,)" [T.Just "x",T.Just "y"])(T.SVar "y")]))]
      allValues=values++extra
  body<-expect(Surface.bindValues allValues(T.SConstructor "()"))
  let config=T.Just(M.empty,map fst instances)
@@ -31,8 +34,8 @@ main=do
      name n=Sep.stableName(Mod.Entity "MLF.Primitive" n Mod.Value)
  mapM_ (\n->check(B.unpack n++" ordinary builtin") (not(flag(name n)))) ["otherwise","negate"]
  check "callStack protected" (flag "mlfCallStack")
- mapM_ (\n->check(B.unpack n++" protected") (flag n)) ["direct","transitive"]
- mapM_ (\n->check(B.unpack n++" ordinary") (not(flag n))) ["shadow","plain","id","fst","snd"]
+ mapM_ (\n->check(B.unpack n++" protected") (flag n)) ["direct","transitive","ioErrorAlias","ioErrorAliasCaller","explicitManaged","explicitManagedCaller"]
+ mapM_ (\n->check(B.unpack n++" ordinary") (not(flag n))) ["signedBoundary","signedCaller","ioErrorBoundary","ioErrorBoundaryCaller","shadow","plain","id","fst","snd"]
  let method n cls=Sep.stableName(Mod.Entity "MLF.Primitive" n(Mod.Method cls))
  check "Eq selector ordinary" (not(flag(B.literal ("select_" ++ B.unpack(method "==" "Eq")))))
  check "IsString selector ordinary" (not(flag(B.literal ("select_" ++ B.unpack(method "fromString" "IsString")))))

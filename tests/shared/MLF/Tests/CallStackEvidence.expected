@@ -14,6 +14,7 @@ PASS managed method evidence passes target checker
 PASS local accessor spelling is not captured
 PASS unsigned does not infer stack
 PASS explicit no-stack boundary
+PASS explicit no-stack boundary preserves own frame for unsigned caller
 PASS explicit qualified forwarding
 PASS custom fail sees method given
 PASS patterned do carries its own origin
