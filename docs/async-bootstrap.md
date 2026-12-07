@@ -15,18 +15,44 @@ shared O2 producer can prepare the same async pair without rebuilding GHC tools:
 # After shared-ghc-receive (install: true, optimization: 2), with SHARED_DIGEST
 # from the issuing job. The consumer directory must not already exist.
 python3 -B tools/shared/prepare_async_ghc.py --reuse-shared-o2 --optimization 2 \
-  --clang clang --build-dir .mlf-build/async-ghc
+  --producer-cc /usr/bin/cc --clang clang --build-dir .mlf-build/async-ghc
 ```
 
 This opt-in requires the checked consumer GHC installation, an exact match for
-the selected C compiler and recorded toolchain files, and a valid transfer for
-this checkout, platform and run. It copies only the verified compiler and
+the selected producer C compiler and recorded toolchain files, and a valid
+transfer for this checkout, platform and run. It copies only the verified compiler and
 manager; the C runner build, protocol, identity, process and completion checks
 still run locally. The async proof points to the original producer receipt.
 Without the option the existing independent build is unchanged. Do not select
-reuse when the producing job is not scheduled or uses a different compiler
-(e.g. system `cc` versus LLVM 19 Clang). Once selected, invalid or missing
-evidence fails the job. The CI workflow does not yet select this route.
+reuse when the producing job is not scheduled or uses a different producer
+compiler. `--producer-cc` selects the compiler for the GHC host C inputs, or
+the expected identity for a transferred pair. It defaults to `--clang`, which
+still selects Clang for the local C runner. Once reuse is selected, invalid
+or missing evidence fails the job.
+
+### Linux CI admission pilot
+
+On a non-skipped PR carrying **both** `ci:full` and `ci:async-parity`, two
+Linux jobs select `/usr/bin/cc` for the GHC host C inputs, matching the shared
+O2 job's default. The shared producer and all other consumers keep their
+normal toolchain and cache contract. The parity preparation job already
+receives this run's producer and checks its own installed SDK. Its async
+probe additionally requires the receipt's resolved producer CC and complete
+recorded toolchain to match this runner. LLVM 19 Clang still builds the local
+C runner. In `async-o2-pilot/async-tools.json`, look for `complete: true`,
+`route: shared-o2`, the source archive digest, producer CC and runner Clang
+identities, both binary hashes, the runner protocol and both capability probes.
+A missing or incompatible expected transfer fails; there is no build fallback.
+
+The independent Linux async build uses the same producer CC when the pilot is
+enabled, but still uses LLVM 19 Clang for the local C runner and its native
+async tests. It runs **all** completion, process, task and checked-package
+checks. Its `async-ghc/async-tools.json` records `route: local-build`. The
+pilot tests admission, not replacement of those suites or a timing win.
+Compare exact-head steps, tool identities, cache state and both receipts
+before changing the default route. No new job, event trigger or Linux-to-macOS
+dependency is added. Either label alone, merge groups, main pushes and manual
+runs retain their existing paths.
 
 For a **native** compiler at the established POSIX `stage2` path, run:
 

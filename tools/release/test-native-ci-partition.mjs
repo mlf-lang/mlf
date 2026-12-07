@@ -174,9 +174,49 @@ function verifyPartition(value) {
     assert.ok(owner.steps.indexOf(built)<owner.steps.indexOf(regeneration));
     const restore=owner.steps.find(step=>step.with?.kind==='objects' && step.with?.operation==='restore');
     assert.ok(restore && owner.steps.indexOf(restore)<owner.steps.indexOf(built));
-    for(const hit of ['true','false','']) {
+    assert.ok(!steps(owner).some(step => step.run?.includes('clang-19')));
+    const consumerPilot=commandStep(entry,'--reuse-shared-o2');
+    const installConsumer=commandStep(entry,'apt-get install -y clang-19');
+    const independent=commandStep(job(value,'async-language'),'tools/shared/prepare_async_ghc.py');
+    assert.ok(entry.steps.indexOf(installConsumer)<entry.steps.indexOf(receive));
+    assert.ok(entry.steps.indexOf(receive)<entry.steps.indexOf(consumerPilot));
+    for (const event_name of ['pull_request','push','merge_group','workflow_dispatch']) {
+      for (const labels of [[],['ci:async-parity'],['ci:full'],['ci:full','ci:async-parity']]) {
+        const github={event_name,event:{pull_request:{labels:labels.map(name=>({name}))}}};
+        const pilot=render(value.env.ASYNC_O2_PILOT,{github});
+        const active=event_name==='pull_request' && labels.length===2;
+        assert.equal(pilot,String(active)); // ci:skip is enforced by the enclosing job.
+        const env={ASYNC_O2_PILOT:pilot};
+        for (const matrix of allLegs(value)) for (const step of [consumerPilot,installConsumer]) {
+          assert.equal(selected(step,{env,matrix}),active && matrix.preparation==='parity');
+        }
+      }
+    }
+    const pilotCC=value.env.ASYNC_O2_PILOT_PRODUCER_CC;
+    const runnerClang='/usr/lib/llvm-19/bin/clang';
+    assert.equal(pilotCC,'/usr/bin/cc');
+    const installArgs={commands:['sudo']};
+    const installCalls=argvCalls(installConsumer,{},installArgs);
+    assert.deepEqual(installCalls,[{argv:['sudo','apt-get','install','-y','clang-19']}]);
+    requireFailurePropagation(installConsumer.run,installArgs,installCalls);
+    const pilotEnv={env:{ASYNC_O2_PILOT_PRODUCER_CC:pilotCC}};
+    const prep=argvCalls(consumerPilot,{},pilotEnv);
+    assert.deepEqual(prep,[{argv:['python3','-B','tools/shared/prepare_async_ghc.py','--reuse-shared-o2',
+      '--optimization','2','--clang',runnerClang,'--producer-cc',pilotCC,'--build-dir','.mlf-build/async-o2-pilot']}]);
+    requireFailurePropagation(consumerPilot.run,pilotEnv,prep);
+    for (const os of ['Linux','macOS']) for (const pilot of ['true','false']) {
+      const options={env:{...pilotEnv.env,RUNNER_OS:os,ASYNC_O2_PILOT:pilot}};
+      const calls=argvCalls(independent,{},options);
+      assert.deepEqual(calls,[{argv:['python3','-B','tools/shared/prepare_async_ghc.py',
+        '--build-dir','.mlf-build/async-ghc','--clang','clang','--optimization','2',
+        ...(os==='Linux' && pilot==='true'?['--producer-cc',pilotCC]:[])]}]);
+      requireFailurePropagation(independent.run,options,calls);
+    }
+    const pilotEvidence=actionStep(entry,'actions/upload-artifact');
+    assert.ok(paths(pilotEvidence).includes('.mlf-build/async-o2-pilot/async-tools.json'));
+    for(const hit of ['true','false','']) for(const pilot of ['true','false']) {
       const actual=render(built.env.VERIFIED_OBJECTS,{steps:{[restore.id]:{outputs:{hit}}}});
-      const options={env:{RUNNER_TEMP:'/tmp/cache',VERIFIED_OBJECTS:actual},commands:['python3']};
+      const options={env:{RUNNER_TEMP:'/tmp/cache',VERIFIED_OBJECTS:actual,ASYNC_O2_PILOT:pilot},commands:['python3']};
       const calls=argvCalls(built,{},options);
       const args=['python3','tools/shared/build.py','--bootstrap-only','--optimization',level,
         '--build-dir','.mlf-build/shared-ghc'];

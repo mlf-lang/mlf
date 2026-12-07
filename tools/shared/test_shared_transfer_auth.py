@@ -787,7 +787,7 @@ class AsyncO2TransferTests(unittest.TestCase):
         with mock.patch.object(self.fixture, 'mutate_consumer_host_toolchain'):
             return self.fixture.pack_and_unpack_across_images(check_installed=checked)[2]
 
-    def execute(self, env, command, *, cc=None, output=None):
+    def execute(self, env, command, *, cc=None, producer_cc=None, output=None):
         f = self.fixture
         # The synthetic producer pinned the verifier at its actual repository
         # path, so use the very same real authenticator as pack/unpack above.
@@ -795,18 +795,19 @@ class AsyncO2TransferTests(unittest.TestCase):
              mock.patch.dict(os.environ, env), mock.patch.object(sys, 'platform', 'linux'), \
              mock.patch.object(subprocess, 'run', side_effect=command):
             return self.prepare.prepare(f.root, output or self.output, str(cc or f.cc_bin), '2',
-                                        reuse_shared_o2=True)
+                                        producer_cc=producer_cc, reuse_shared_o2=True)
 
     def test_checked_transfer_skips_ghc_and_runs_all_async_probes_on_local_copies(self):
         env = self.receive()
         f = self.fixture
         calls = []
+        runner_clang = make_executable(f.base / 'runner-clang', 'local runner compiler')
 
         def command(argv, **kw):
             label = Path(kw['stdout'].name).stem
             calls.append(label)
             if label == 'runner-build':
-                self.assertEqual(Path(argv[0]), f.cc_bin)
+                self.assertEqual(Path(argv[0]), runner_clang)
                 Path(argv[-1]).write_bytes(b'local C runner')
             elif label == 'runner-protocol':
                 kw['stdout'].write(b'1\n')
@@ -817,9 +818,11 @@ class AsyncO2TransferTests(unittest.TestCase):
                 kw['stdout'].write((self.prepare.IDENTITY + '\n').encode() if label.endswith('-identity')
                                    else {'process-capability': b'1\n', 'completion-capability': b'41\n'}[label])
             return subprocess.CompletedProcess(argv, 0)
-        receipt = self.execute(env, command)
+        receipt = self.execute(env, command, cc=runner_clang, producer_cc=str(f.cc_bin))
         self.assertTrue(receipt['complete'])
         self.assertEqual(receipt['route'], 'shared-o2')
+        self.assertEqual(receipt['producer_cc'], direct.identified(f.cc_bin))
+        self.assertEqual(receipt['runner_clang'], direct.identified(runner_clang))
         self.assertEqual(receipt['archive_sha256'], env['SHARED_DIGEST'])
         self.assertEqual(receipt['producer_receipt'], direct.identified(f.receipt_path))
         self.assertEqual(receipt['manager'], direct.identified(self.output / 'bin/mlfpkg'))
@@ -840,6 +843,10 @@ class AsyncO2TransferTests(unittest.TestCase):
             with self.subTest(i=i), self.assertRaises(ValueError):
                 self.execute(context, AssertionError('unexpected subprocess'), cc=cc, output=out)
             self.assertFalse(json.loads((out / 'async-tools.json').read_text())['complete'])
+        wrong_cc = make_executable(f.base / 'wrong-producer-cc', 'other compiler')
+        with self.assertRaisesRegex(ValueError, 'producer resolved a different input'):
+            self.execute(env, AssertionError('unexpected subprocess'), producer_cc=str(wrong_cc),
+                         output=self.output.with_name('wrong-producer-cc'))
         f.ar_bin.write_bytes(b'different archive tool')
         with self.assertRaisesRegex(ValueError, 'producer input changed'):
             self.execute(env, AssertionError('unexpected subprocess'))

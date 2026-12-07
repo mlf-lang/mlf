@@ -25,7 +25,7 @@ def authenticator(root):
     return module
 
 
-def shared_o2(auth, root, receipt, cc):
+def shared_o2(auth, root, receipt, producer_cc):
     # No local-receipt fallback: the CI receiver must have checked the exact
     # run/source/platform/archive and compared the installed SDK before this.
     producer = auth.authenticate_transferred_build(receipt, receipt.parent / 'bin', root)
@@ -33,14 +33,14 @@ def shared_o2(auth, root, receipt, cc):
     if producer['optimization'] != '2' or transfer['check_installed'] is not True:
         raise ValueError('async reuse requires a transferred O2 producer with a checked SDK')
     # Transfer authentication permits different host images for ordinary
-    # consumers. Here we are substituting for a fresh build with this Clang.
-    auth.verify_file(producer['cc'], cc)
+    # consumers. This route substitutes for a fresh build with the same host CC.
+    auth.verify_file(producer['cc'], producer_cc)
     for path, digest in producer['toolchain']['files'].items():
         auth.verify_file({'path': path, 'sha256': digest})
     return producer
 
 
-def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
+def prepare(root, output, clang, optimization="0", *, producer_cc=None, reuse_shared_o2=False):
     root, output = root.resolve(strict=True), output.resolve()
     if output == root or root.is_relative_to(output):
         raise ValueError('build directory must not contain the checkout')
@@ -68,10 +68,14 @@ def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
     selected = shutil.which(clang)
     if selected is None:
         raise ValueError('selected Clang not found')
-    cc = Path(selected).resolve(strict=True)
+    runner_clang = Path(selected).resolve(strict=True)
+    selected_cc = shutil.which(producer_cc) if producer_cc is not None else selected
+    if selected_cc is None:
+        raise ValueError('selected GHC producer C compiler not found')
+    build_cc = Path(selected_cc).resolve(strict=True)
     inputs = {str(path): auth.identified(path) for path in [
         root / 'runtime/mlf_build_runner.c', root / 'tools/shared/prepare_async_ghc.py',
-        root / 'tools/shared/test_direct.py', cc]}
+        root / 'tools/shared/test_direct.py', runner_clang, build_cc]}
 
     def unchanged():
         for item in inputs.values():
@@ -100,8 +104,10 @@ def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
 
     def authenticate():
         if reuse_shared_o2:
-            return shared_o2(auth, root, receipt, cc)
-        return auth.authenticate_build(receipt, binaries, root)
+            return shared_o2(auth, root, receipt, build_cc)
+        producer = auth.authenticate_build(receipt, binaries, root)
+        auth.verify_file(producer['cc'], build_cc)
+        return producer
 
     if reuse_shared_o2:
         transfer = shared / auth.TRANSFER_RECEIPT
@@ -118,7 +124,7 @@ def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
         proof.update(route='shared-o2', archive_sha256=os.environ['SHARED_DIGEST'])
     else:
         run('build', [sys.executable, '-B', root / 'tools/shared/build.py', '--bootstrap-only',
-                     '--optimization', optimization, '--cc', cc, '--build-dir', output], 18000)
+                     '--optimization', optimization, '--cc', build_cc, '--build-dir', output], 18000)
         producer = authenticate()
         tools = producer['outputs']
         proof['route'] = 'local-build'
@@ -129,7 +135,7 @@ def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
     runner = binaries / 'mlf-build-runner'
     temporary_runner = binaries / 'mlf-build-runner.new'
     # The runner is a C adjunct, never a new entry in the GHC outputs manifest.
-    run('runner-build', [cc, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
+    run('runner-build', [runner_clang, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
                         root / 'runtime/mlf_build_runner.c', '-o', temporary_runner], 120)
     run('runner-protocol', [temporary_runner, '--protocol-version'], 30, b'1\n')
     runner_identity = auth.identified(temporary_runner)
@@ -147,6 +153,7 @@ def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
         auth.verify_file(command['stderr'])
     temporary_runner.replace(runner)
     proof.update(producer_receipt=receipt_identity, inputs=inputs, optimization=optimization,
+                 producer_cc=inputs[str(build_cc)], runner_clang=inputs[str(runner_clang)],
                  runner=auth.identified(runner), runner_protocol_version=1,
                  compiler=tools['emlf'], manager=tools['mlfpkg'],
                  complete=True)
@@ -157,13 +164,16 @@ def prepare(root, output, clang, optimization="0", *, reuse_shared_o2=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, default=ROOT / '.mlf-build/async-ghc')
-    parser.add_argument('--clang', default=os.environ.get('CC', 'clang'))
+    parser.add_argument('--clang', default=os.environ.get('CC', 'clang'),
+                        help='Clang for the local C runner')
+    parser.add_argument('--producer-cc',
+                        help='expected C compiler for the GHC host inputs; defaults to --clang')
     parser.add_argument('--optimization', choices=('0', '2'), default='0')
     parser.add_argument('--reuse-shared-o2', action='store_true',
                         help='use a current-run, SDK-checked Linux shared O2 transfer; requires a new build directory')
     options = parser.parse_args()
     prepare(ROOT, options.build_dir, options.clang, options.optimization,
-            reuse_shared_o2=options.reuse_shared_o2)
+            producer_cc=options.producer_cc, reuse_shared_o2=options.reuse_shared_o2)
 
 
 if __name__ == '__main__':

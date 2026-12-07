@@ -19,6 +19,11 @@ on:
         description: Run only the native Windows runtime regressions
         type: boolean
         default: false
+# Opt-in paired qualification, not the production async route. Existing labels
+# select the cohort without adding an event or making macOS depend on Linux.
+env:
+  ASYNC_O2_PILOT: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') && contains(github.event.pull_request.labels.*.name, 'ci:async-parity') }}
+  ASYNC_O2_PILOT_PRODUCER_CC: /usr/bin/cc
 permissions:
   contents: read
   actions: read
@@ -296,6 +301,9 @@ jobs:
           python3 -B tools/testing/run.py python-shared-artifact-binary-modular --python-optimization
       - uses: ./.github/actions/shared-ghc-install
         if: matrix.optimizer_shard != '' || matrix.preparation == 'routine' || matrix.preparation == 'parity'
+      - name: Install Clang for the local async pilot runner
+        if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
+        run: sudo apt-get install -y clang-19
       - id: received
         uses: ./.github/actions/shared-ghc-receive
         with:
@@ -307,6 +315,12 @@ jobs:
         id: shared_build
         run: |
           jq -e '.complete == true and .producer_host == "GHC" and .typecheck_only == false' .mlf-build/shared-ghc/receipt.json
+      # This Linux lane already receives the exact current-run producer and
+      # verifies its installed SDK. Do not make the independent async job wait.
+      - name: Qualify the transferred async tool pair alongside the independent build
+        if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
+        run: |
+          python3 -B tools/shared/prepare_async_ghc.py --reuse-shared-o2 --optimization 2 --clang /usr/lib/llvm-19/bin/clang --producer-cc "$ASYNC_O2_PILOT_PRODUCER_CC" --build-dir .mlf-build/async-o2-pilot
       # The CLI writes query graphs; retained legacy .mlfq API controls remain below.
       - name: Check query graph fingerprints and publication recovery
         if: matrix.optimizer_shard == 'shapes'
@@ -718,6 +732,9 @@ jobs:
             .mlf-build/pr-smoke/hosted/bootstrap.json
             .mlf-build/pr-smoke/cli/result.json
             .mlf-build/pr-smoke/packages/*.json
+            .mlf-build/async-o2-pilot/async-tools.json
+            .mlf-build/async-o2-pilot/*.stdout
+            .mlf-build/async-o2-pilot/*.stderr
             .mlf-build/shared-host-contracts/receipt.json
             .mlf-build/shared-host-contracts/*.log
             .mlf-build/shared-host-contracts/*.stderr
@@ -1043,7 +1060,12 @@ jobs:
           python3 -B tools/testing/run.py python-shared-prepare-async-ghc --python-optimization
       - name: Build and authenticate GHC-origin async tools
         if: steps.scope.outputs.required != 'false'
-        run: python3 -B tools/shared/prepare_async_ghc.py --build-dir .mlf-build/async-ghc --clang clang --optimization 2
+        run: |
+          producer_cc=()
+          if [[ "$RUNNER_OS" == Linux && "$ASYNC_O2_PILOT" == true ]]; then
+            producer_cc+=(--producer-cc "$ASYNC_O2_PILOT_PRODUCER_CC")
+          fi
+          python3 -B tools/shared/prepare_async_ghc.py --build-dir .mlf-build/async-ghc --clang clang --optimization 2 "${producer_cc[@]}"
       - name: Qualify typed completions and structured process tasks
         if: steps.scope.outputs.required != 'false'
         run: |

@@ -20,7 +20,7 @@ class Preparation(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.output = self.root / 'build'
-        for name in ('runtime/mlf_build_runner.c', 'tools/shared/prepare_async_ghc.py', 'tools/clang'):
+        for name in ('runtime/mlf_build_runner.c', 'tools/shared/prepare_async_ghc.py', 'tools/clang', 'tools/cc'):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture\n')
@@ -53,8 +53,9 @@ class Preparation(unittest.TestCase):
             names = ['emlf', 'mlfpkg'] + ['fixture-' + str(i) for i in range(11)]
             for name in names:
                 (binaries / name).write_text(name)
-            self.producer = {'optimization': argv[argv.index('--optimization') + 1], 'outputs': {
-                name: self.auth.identified(binaries / name) for name in names}}
+            self.producer = {'optimization': argv[argv.index('--optimization') + 1],
+                             'cc': self.auth.identified(argv[argv.index('--cc') + 1]),
+                             'outputs': {name: self.auth.identified(binaries / name) for name in names}}
             (self.output / 'receipt.json').write_text(json.dumps(self.producer))
         elif label == 'runner-build':
             Path(argv[-1]).write_text('runner')
@@ -80,12 +81,16 @@ class Preparation(unittest.TestCase):
             raise subprocess.TimeoutExpired(argv, 1)
         return subprocess.CompletedProcess(argv, 1 if self.bad == 'exit' else 0)
 
-    def execute(self):
+    def execute(self, *, producer_cc=None):
+        def which(name):
+            path = self.root / 'tools' / name
+            return str(path) if path.is_file() else None
+
         with patch.object(prepare, 'authenticator', return_value=self.auth), \
              patch.object(self.auth, 'authenticate_build', side_effect=self.authenticate), \
-             patch.object(prepare.shutil, 'which', return_value=str(self.root / 'tools/clang')), \
+             patch.object(prepare.shutil, 'which', side_effect=which), \
              patch.object(prepare.subprocess, 'run', side_effect=self.command):
-            return prepare.prepare(self.root, self.output, 'clang')
+            return prepare.prepare(self.root, self.output, 'clang', producer_cc=producer_cc)
 
     def fails(self):
         self.output.mkdir(exist_ok=True)
@@ -107,6 +112,20 @@ class Preparation(unittest.TestCase):
         self.assertEqual(self.calls[1][1:6], ['-O2', '-std=c11', '-Wall', '-Wextra', '-Werror'])
         self.assertEqual(len(self.calls), 7)
         self.assertEqual(result['producer_receipt'], self.auth.identified(self.output / 'receipt.json'))
+
+    def test_distinct_producer_compiler_only_changes_the_ghc_host_inputs(self):
+        result = self.execute(producer_cc='cc')
+        self.assertTrue(result['complete'])
+        self.assertEqual(self.calls[0][self.calls[0].index('--cc') + 1], str(self.root / 'tools/cc'))
+        self.assertEqual(self.calls[1][0], str(self.root / 'tools/clang'))
+        self.assertEqual(result['producer_cc'], self.auth.identified(self.root / 'tools/cc'))
+        self.assertEqual(result['runner_clang'], self.auth.identified(self.root / 'tools/clang'))
+
+    def test_missing_producer_compiler_never_runs_clang_fallback(self):
+        with self.assertRaisesRegex(ValueError, 'selected GHC producer C compiler not found'):
+            self.execute(producer_cc='missing')
+        self.assertEqual(self.calls, [])
+        self.assertFalse(json.loads((self.output / 'async-tools.json').read_text())['complete'])
 
     def test_fail_closed_for_command_and_authentication_failures(self):
         for bad in ['exit', 'timeout', 'stderr', 'runner-protocol', 'emlf-identity',
