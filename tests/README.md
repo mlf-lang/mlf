@@ -575,9 +575,8 @@ The required Linux native job and Windows runtime job execute both. `main`
 pushes and non-Windows-only manual CI additionally execute the same native
 probes on macOS.
 
-On ordinary PRs, the required Linux `async-language` job runs only its policy
-selector by default (recording `parity_execution: not-executed`; see
-[CI policy](../docs/ci.md)). When parity is selected (via `ci:async-parity`,
+On ordinary PRs, the Linux `async-language` job is skipped by default (see
+[CI policy](../docs/ci.md)). When parity is selected (via `ci:async-parity`, `ci:full`,
 merge queue, `main` push, or non-Windows-only manual CI), CI builds the
 checkout's GHC-hosted `.mlf-build/async-ghc/bin/emlf` and `mlfpkg` via
 `tools/shared/prepare_async_ghc.py` alongside a separately C-compiled

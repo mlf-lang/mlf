@@ -34,8 +34,18 @@ class Selection(unittest.TestCase):
         self.assertEqual(result["reason"], "pull-request-explicit-opt-in")
         self.assertEqual(result["parity_execution"], "required")
 
+    def test_full_pr_requires_parity_without_async_only_label(self):
+        for names in (["ci:full"], ["ci:full", "ci:async-parity"],
+                      ["ci:async-parity", "ci:full"]):
+            with self.subTest(names=names):
+                result = scope.decide(".", "pull_request", event([{"name": n} for n in names]), SHA)
+                self.assertTrue(result["required"])
+                self.assertTrue(result["complete"])
+                self.assertEqual(result["reason"], "pull-request-full")
+                self.assertEqual(result["parity_execution"], "required")
+
     def test_unrelated_or_similar_labels_do_not_opt_in(self):
-        for name in ("bug", "ci:async-parity-extra", "CI:ASYNC-PARITY", " ci:async-parity"):
+        for name in ("bug", "ci:async-parity-extra", "CI:ASYNC-PARITY", " ci:async-parity", "ci:full-extra", " ci:full"):
             self.assertFalse(scope.decide(".", "pull_request", event([{"name": name}]), SHA)["required"])
 
     def test_main_manual_queue_and_unknown_events_keep_coverage(self):
@@ -65,6 +75,29 @@ class Selection(unittest.TestCase):
         opted["pull_request"]["labels"] = [{"name": "ci:async-parity"}]
         self.assertEqual([scope.decide(".", "pull_request", v, SHA)["required"]
                           for v in (value, opted, value)], [False, True, False])
+
+    def test_scheduled_job_never_succeeds_with_nonexecution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for labels, expected_rc in (([], 1), ([{"name": "ci:full"}], 0),
+                                        ([{"name": "ci:async-parity"}], 0),
+                                        ([{"name": "ci:full"}, {}], 1)):
+                with self.subTest(labels=labels):
+                    source, receipt, output = root / "event", root / "decision", root / "output"
+                    source.write_text(json.dumps(event(labels)))
+                    output.write_text("")
+                    run = subprocess.run(["python3", str(SCRIPT), "--expect-required",
+                                          "--event-name", "pull_request", "--event-path", str(source),
+                                          "--checkout-sha", SHA, "--output", str(receipt),
+                                          "--github-output", str(output)], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, expected_rc)
+                    decision = json.loads(receipt.read_text())
+                    self.assertEqual(decision["required"], expected_rc == 0)
+                    self.assertEqual(decision["parity_execution"],
+                                     "required" if expected_rc == 0 else "not-executed")
+                    self.assertEqual(output.read_text(), "required=true\n" if expected_rc == 0 else "")
+                    if expected_rc:
+                        self.assertIn("NOT EXECUTED", run.stderr)
 
     def test_cli_receipt_and_output_match_for_skip_opt_in_and_invalid(self):
         with tempfile.TemporaryDirectory() as temp:

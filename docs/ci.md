@@ -54,9 +54,9 @@ equal to its shard name.
 Maintainers can apply `ci:skip` to a PR. The gate then requires the same set
 of jobs to report `skipped` and records the skip in the run summary. A green
 **PR gate** confirms only the skip. CI skips the entire `async-language`
-job, including its selector, even when `ci:async-parity` is present.
+job, including its selector, even when `ci:async-parity` or `ci:full` is present.
 
-Adding or removing either CI label cancels an in-progress run in the PR ref's
+Adding or removing any of these three CI labels cancels an in-progress run in the PR ref's
 `CI` group. Removing `ci:skip` starts normal checks with the remaining labels.
 Other label changes use a group per run and skip the aggregate as **Unrelated
 PR label**. The [formatter](../.github/workflows/formatter-compatibility.yml)
@@ -126,16 +126,15 @@ coldness, provenance, and report contracts still must pass.
 
 Expensive async interpreter/native parity is off for ordinary PRs by default,
 including compiler, runtime and async changes. Add the `ci:async-parity` label to
-explicitly request it. Opt-in runs the
+explicitly request it, or use `ci:full` to run it with the full suite. Opt-in runs the
 campaign even for documentation-only changes. Main pushes, merge queues and
 non-Windows-only manual runs retain async coverage. Fast runtime, build-runner,
 metadata and source-smoke checks are unchanged.
 
-On a normal PR run the required `async-language` job runs its selector.
-Malformed or missing PR event/commit/label metadata fails the cheap selector
-without executing parity; the strict aggregate then fails.
-A successful opt-out records `parity_execution: not-executed` and lets the job
-pass with the expensive steps skipped. See [the exact policy](ci-async-policy.md).
+By default the workflow skips the entire `async-language` job on PRs.
+When the workflow schedules it, the job runs its selector. Malformed or missing
+PR metadata, or a decision of `parity_execution: not-executed`, fails the
+scheduled job before parity and fails the aggregate. See [the exact policy](ci-async-policy.md).
 The older dated change-scope census is historical; its checker reports current
 selector identities separately and requires the current policy controls.
 

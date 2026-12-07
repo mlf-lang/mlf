@@ -92,7 +92,9 @@ check('required-checks', () => {
       [event('unlabeled','ci:skip',[]),true,name === 'ci' ? 'fast' : true],
       [event('labeled','ci:full',['ci:full']),name==='ci',name==='ci'],
       [event('unlabeled','ci:full',[]),name==='ci',name==='ci' ? 'fast' : false],
+      [event('labeled','ci:full',['ci:async-parity','ci:full']),name==='ci',name==='ci'],
       [event('labeled','ci:skip',['ci:skip','ci:full']),true,false],
+      [event('labeled','ci:skip',['ci:skip','ci:full','ci:async-parity']),true,false],
       [event('labeled','ci:async-parity',['ci:async-parity']),name==='ci',name==='ci' ? 'fast-async' : false],
       [event('unlabeled','ci:async-parity',[]),name==='ci',name==='ci' ? 'fast' : false],
       [event('labeled','documentation',['documentation']),false,false],
@@ -192,6 +194,8 @@ check('async-platforms', () => {
   for (const step of async.steps) if (step.run) step.run = projectAdapterCommands(step.run);
   const scope = commandStep(async,'tools/release/async-change-scope.py');
   assert.ok(scope.id);
+  const [scopeCall] = successfulCalls(scope.run);
+  assert.ok(scopeCall.argv.includes('--expect-required'), 'admitted async jobs must not silently opt out');
   const commands = ['tools/shared/prepare_async_ghc.py','tests/fixtures/async-completion/check.sh',
     'tools/release/test-async-process.sh','tools/release/test-async-task.sh','tools/release/test-async-package.sh'];
   for (const command of commands) {
