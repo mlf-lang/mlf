@@ -398,7 +398,55 @@ module Bootstrap.Separate where {
         freshPure (SGuard c b f)
       };
       SGuardFail -> freshPure SGuardFail;
-      SFixityScope fixities body -> do { b <- walk env body; freshPure (SFixityScope fixities b) };
+      SFixityScope fixities body ->
+        let {
+          spine scope expr =
+            case expr of {
+              SLet n a b ->
+                do {
+                  inner <- hygieneBind scope ((:) n []);
+                  let { n' = hygieneName inner n };
+                  x <- walk scope a;
+                  (,) renamed y <- spine inner b;
+                  freshPure ((,) (M.insert compareString n n' renamed) (SLet n' x y))
+                };
+              SLetRec ds b ->
+                do {
+                  let { names = map (\((,,) n _ _) -> n) ds };
+                  inner <- hygieneBind scope names;
+                  definitions <-
+                    mapM
+                      (\((,,) n mode a) ->
+                         do {
+                           x <- walk inner a;
+                           freshPure ((,,) (hygieneName inner n) mode x)
+                         })
+                      ds;
+                  (,) renamed y <- spine inner b;
+                  let {
+                    renamed' =
+                      foldlStrict (\m n -> M.insert compareString n (hygieneName inner n) m) renamed names
+                  };
+                  freshPure ((,) renamed' (SLetRec definitions y))
+                };
+              _ ->
+                do {
+                  b <- walk scope expr;
+                  freshPure ((,) M.empty b)
+                }
+            }
+        } in
+        do {
+          (,) renamed b <- spine env body;
+          let {
+            fixities' =
+              map
+                (\(FixityDecl f ops) ->
+                   FixityDecl f (map (\op -> M.findWithDefault compareString op op renamed) ops))
+                fixities
+          };
+          freshPure (SFixityScope fixities' b)
+        };
       SWanted dict candidates -> freshPure (SWanted dict
         (map (\((,) role name) -> (,) role (hygieneName env name)) candidates));
       SDo _ _ -> walk env (Desugar.desugarDo expression);

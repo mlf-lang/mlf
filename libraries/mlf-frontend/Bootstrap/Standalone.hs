@@ -96,12 +96,123 @@ module Bootstrap.Standalone where {
       }
     }
   };
+  patternHasDeferredFixity :: SPattern -> Bool;
+  patternHasDeferredFixity pattern = case pattern of {
+    SInfixPatternChain _ _ -> True;
+    SNestedPattern _ ps -> any patternHasDeferredFixity ps;
+    SAsPattern _ p -> patternHasDeferredFixity p;
+    SLazyPattern p -> patternHasDeferredFixity p;
+    SLocalAsPattern _ p -> patternHasDeferredFixity p;
+    SRecordPattern _ fields -> any (\((,) _ p) -> patternHasDeferredFixity p) fields;
+    _ -> False
+  };
+  exprHasDeferredFixity :: SExpr -> Bool;
+  exprHasDeferredFixity expr = case expr of {
+    SInfixChain _ _ -> True;
+    SLeftSection _ _ -> True;
+    SRightSection _ _ -> True;
+    SUnaryNeg _ -> True;
+    SFixityScope _ _ -> True;
+    SLam _ _ body -> exprHasDeferredFixity body;
+    SLocalLambda _ _ body -> exprHasDeferredFixity body;
+    SBindDictionaries _ body -> exprHasDeferredFixity body;
+    SApp f a -> exprHasDeferredFixity f || exprHasDeferredFixity a;
+    SLet _ rhs body -> exprHasDeferredFixity rhs || exprHasDeferredFixity body;
+    SLocalLet _ rhs body -> exprHasDeferredFixity rhs || exprHasDeferredFixity body;
+    SAnn v _ -> exprHasDeferredFixity v;
+    SSignature v _ -> exprHasDeferredFixity v;
+    SCase scrut alts ->
+      exprHasDeferredFixity scrut ||
+      any (\(SAlternative p b) -> patternHasDeferredFixity p || exprHasDeferredFixity b) alts;
+    SEquations rows ->
+      any (\((,) ps b) -> any patternHasDeferredFixity ps || exprHasDeferredFixity b) rows;
+    SLetRec defs body ->
+      any (\((,,) _ _ rhs) -> exprHasDeferredFixity rhs) defs || exprHasDeferredFixity body;
+    SLocalRec defs body ->
+      any (\((,,) _ _ rhs) -> exprHasDeferredFixity rhs) defs || exprHasDeferredFixity body;
+    SDo stmts result ->
+      any stmtHasDeferredFixity stmts || exprHasDeferredFixity result;
+    SChecked _ v -> exprHasDeferredFixity v;
+    SSourceDefinition v -> exprHasDeferredFixity v;
+    SCallSite _ _ v -> exprHasDeferredFixity v;
+    SDeclScope _ v -> exprHasDeferredFixity v;
+    SGivenScope _ v -> exprHasDeferredFixity v;
+    SSharedBind p a c b f ->
+      patternHasDeferredFixity p || exprHasDeferredFixity a || exprHasDeferredFixity c ||
+      exprHasDeferredFixity b || exprHasDeferredFixity f;
+    SGuard c b f ->
+      exprHasDeferredFixity c || exprHasDeferredFixity b || exprHasDeferredFixity f;
+    SRecordConstruct _ fields -> any (\((,) _ e) -> exprHasDeferredFixity e) fields;
+    SRecordUpdate target fields ->
+      exprHasDeferredFixity target || any (\((,) _ e) -> exprHasDeferredFixity e) fields;
+    _ -> False
+  };
+  stmtHasDeferredFixity :: SStatement -> Bool;
+  stmtHasDeferredFixity stmt = case stmt of {
+    SDoBind p rhs -> patternHasDeferredFixity p || exprHasDeferredFixity rhs;
+    SDoThen rhs -> exprHasDeferredFixity rhs;
+    SDoLet _ _ rhs -> exprHasDeferredFixity rhs;
+    SDoLetRec defs -> any (\((,,) _ _ rhs) -> exprHasDeferredFixity rhs) defs
+  };
+  programHasDeferredFixity :: SProgram -> Bool;
+  programHasDeferredFixity program = case program of {
+    SProgram _ body -> exprHasDeferredFixity body;
+    SClassProgram _ _ instances body ->
+      any (\(SInstanceDecl _ _ _ _ methods) -> any (\((,) _ rhs) -> exprHasDeferredFixity rhs) methods) instances ||
+      exprHasDeferredFixity body
+  };
+  resolveStandaloneFixity :: PreludeMode -> Modules.Interface -> SProgram -> Either String SProgram;
+  resolveStandaloneFixity mode env program =
+    let {
+      parts = Prelude.programParts program;
+      datatypes = case parts of { (,,,) value _ _ _ -> value };
+      classes = case parts of { (,,,) _ value _ _ -> value };
+      localEntities =
+        append
+          (concatMap (\decl ->
+            map (\ctor ->
+              Modules.Entity Modules.scriptOwner (D.constructorName ctor) (Modules.Constructor (D.datatypeName decl)))
+              (D.datatypeConstructors decl)) datatypes)
+          (concatMap (\cls ->
+            map (\((,) method _) ->
+              Modules.Entity Modules.scriptOwner method (Modules.Method (Modules.className cls)))
+              (Modules.classMethods cls)) classes);
+      localEnv = Modules.interface localEntities;
+      baseEnv = case mode of {
+        ImplicitPrelude -> Modules.union env (Modules.qualify "MLF.Primitive" env);
+        NoImplicitPrelude -> Modules.emptyInterface
+      };
+      fixityEnv =
+        Modules.Interface
+          (M.union Modules.compareKey (Modules.interfaceMap localEnv) (Modules.interfaceMap baseEnv));
+      fixExpr = Modules.resolveFixityExpr fixityEnv Modules.builtinEntityFixities;
+      fixInstance (SInstanceDecl vars ctx cls headTy methods) =
+        mapEither (SInstanceDecl vars ctx cls headTy)
+          (mapM (\((,) name rhs) -> mapEither ((,) name) (fixExpr rhs)) methods)
+    } in
+    case program of {
+      SProgram datatypes' body -> mapEither (SProgram datatypes') (fixExpr body);
+      SClassProgram datatypes' classes' instances body -> do {
+        instances' <- mapM fixInstance instances;
+        body' <- fixExpr body;
+        Right (SClassProgram datatypes' classes' instances' body')
+      }
+    };
   normalizeWithScope = normalizeRoot LegacyEmlfV1;
   normalizeRoot :: SourceSyntax -> Bool -> PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
   normalizeRoot syntax wholeScope mode original = do {
     (,,) names env builtin <- Modules.standaloneBuiltinScope (programNames original);
-    root <- rewriteRootForProfile syntax mode names env original;
-    if not (rewrittenNeeded root) then Right Nothing else do {
+    let { resolveFixity = Lexer.isMlfHaskellSyntax syntax || programHasDeferredFixity original };
+    prepared <-
+      if resolveFixity
+      then resolveStandaloneFixity mode env original
+      else Right original;
+    root <- rewriteRootForProfile syntax mode names env prepared;
+    if not (rewrittenNeeded root)
+    then Right (if resolveFixity
+                then Just ((,,) Set.empty (rewrittenProgram root) M.empty)
+                else Nothing)
+    else do {
       let {
         rewritten = rewrittenProgram root;
         parts = Prelude.programParts rewritten;

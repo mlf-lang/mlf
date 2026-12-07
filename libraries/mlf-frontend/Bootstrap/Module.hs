@@ -32,6 +32,10 @@ module Bootstrap.Module where {
   sourceBody (SourceModule _ _ _ _ _ _ _ _ body _ _) = body;
   sourceSyntax (SourceModule _ _ _ _ _ _ _ _ _ syntax _) = syntax;
   sourceFrontendDecls (SourceModule _ _ _ _ _ _ _ _ _ _ decls) = decls;
+  sourceFixities :: SourceFrontendDecls -> [] FixityDecl;
+  sourceFixities (SourceFrontendDecls xs _ _ _ _ _) = xs;
+  sourceTypeSynonyms :: SourceFrontendDecls -> [] TypeSynonymDecl;
+  sourceTypeSynonyms (SourceFrontendDecls _ xs _ _ _ _) = xs;
   isBuiltinModule name = (eqString name "Prelude" || eqString name "MLF.Primitive");
   -- A script is an entry, never a named import. This owner cannot be spelled
   -- by the source module grammar. Public source spans still use Main.
@@ -343,13 +347,62 @@ module Bootstrap.Module where {
   frontendClassDefaults (FrontendMetadata _ _ _ _ xs _) = xs;
   frontendStrictFields :: FrontendMetadata -> [] ((,,) String ([] Bool) String);
   frontendStrictFields (FrontendMetadata _ _ _ _ _ xs) = xs;
+  mergeFrontendMetadata :: [] FrontendMetadata -> FrontendMetadata;
+  mergeFrontendMetadata items =
+    let {
+      nonEmpty = filter (\m -> not (isEmptyFrontendMetadata m)) items
+    } in
+    case nonEmpty of {
+      [] -> emptyFrontendMetadata;
+      (:) single [] -> single;
+      _ ->
+        FrontendMetadata
+          (concatMap frontendFixities nonEmpty)
+          (concatMap frontendTypeSynonyms nonEmpty)
+          (concatMap frontendNewtypes nonEmpty)
+          (concatMap frontendRecords nonEmpty)
+          (concatMap frontendClassDefaults nonEmpty)
+          (concatMap frontendStrictFields nonEmpty)
+    };
+  data FrontendContext = FrontendContext (Map Entity Fixity) (Map String TypeSynonymDecl);
+  builtinEntityFixities :: Map Entity Fixity;
+  builtinEntityFixities =
+    M.fromList compareEntity
+      [ (,) (Entity "MLF.Primitive" "*" Value) (InfixLeft 7),
+        (,) (Entity "MLF.Primitive" "/" Value) (InfixLeft 7),
+        (,) (Entity "MLF.Primitive" "%" Value) (InfixLeft 7),
+        (,) (Entity "MLF.Primitive" "+" Value) (InfixLeft 6),
+        (,) (Entity "MLF.Primitive" "-" Value) (InfixLeft 6),
+        (,) (Entity "MLF.Primitive" "++" Value) (InfixRight 5),
+        (,) (Entity "MLF.Primitive" "==" (Method "Eq")) (InfixNone 4),
+        (,) (Entity "MLF.Primitive" "/=" (Method "Eq")) (InfixNone 4),
+        (,) (Entity "MLF.Primitive" "<" Value) (InfixNone 4),
+        (,) (Entity "MLF.Primitive" "<=" Value) (InfixNone 4),
+        (,) (Entity "MLF.Primitive" ">" Value) (InfixNone 4),
+        (,) (Entity "MLF.Primitive" ">=" Value) (InfixNone 4),
+        (,) (Entity "MLF.Primitive" "<$" (Method "Functor")) (InfixLeft 4),
+        (,) (Entity "MLF.Primitive" "<*>" (Method "Applicative")) (InfixLeft 4),
+        (,) (Entity "MLF.Primitive" "*>" (Method "Applicative")) (InfixLeft 4),
+        (,) (Entity "MLF.Primitive" "<*" (Method "Applicative")) (InfixLeft 4),
+        (,) (Entity "MLF.Primitive" "&&" Value) (InfixRight 3),
+        (,) (Entity "MLF.Primitive" "||" Value) (InfixRight 2),
+        (,) (Entity "MLF.Primitive" ">>=" (Method "Monad")) (InfixLeft 1),
+        (,) (Entity "MLF.Primitive" ">>" (Method "Monad")) (InfixLeft 1),
+        (,) (Entity "MLF.Primitive" "$" Value) (InfixRight 0) ];
+  emptyFrontendContext :: FrontendContext;
+  emptyFrontendContext = FrontendContext builtinEntityFixities M.empty;
+  contextFixities :: FrontendContext -> Map Entity Fixity;
+  contextFixities (FrontendContext fs _) = fs;
+  contextSynonyms :: FrontendContext -> Map String TypeSynonymDecl;
+  contextSynonyms (FrontendContext _ ss) = ss;
   data Interface = Interface (Map ((,) ModuleSpace String) (Set Entity));
   data Names = Names (Map Entity String);
   data Renamed = Renamed Dependency.Symbols ([] DataDecl) ([] (R.Class Declaration))
     ([] (R.Instance Declaration)) ([] Dependency.Bound) (Maybe (R.Expr Declaration));
   data Resolved = Resolved SourceModule Interface Renamed;
-  data ResolvedCrate = ResolvedCrate Bindings ([] Resolved) (Map String IntSet) (Map String (Set String));
-  resolvedCrateBindings (ResolvedCrate bindings _ _ _) = bindings;
+  data ResolvedCrate = ResolvedCrate Bindings ([] Resolved) (Map String IntSet) (Map String (Set String)) FrontendMetadata;
+  resolvedCrateBindings (ResolvedCrate bindings _ _ _ _) = bindings;
+  resolvedCrateFrontend (ResolvedCrate _ _ _ _ frontend) = frontend;
   resolvedCrateNames crate = bindingNames (resolvedCrateBindings crate);
   displayEntity entity = if eqString (owner entity) "Prelude" then spelling entity else label entity;
   -- Named consumers (including type and dictionary errors) format their
@@ -381,7 +434,7 @@ module Bootstrap.Module where {
     } in M.union compareString (M.fromList compareString (concatMap local (M.toList names))) display;
     _ -> display
   };
-  resolvedCrateModules (ResolvedCrate _ modules _ _) = modules;
+  resolvedCrateModules (ResolvedCrate _ modules _ _ _) = modules;
   resolvedInstanceRows crate = concatMap (\entry ->
     map (\inst -> (,) (moduleIdentity (resolvedSource entry)) inst) (resolvedInstances (resolvedContents entry)))
     (resolvedCrateModules crate);
@@ -392,19 +445,19 @@ module Bootstrap.Module where {
     (scopeOf (moduleIdentity (resolvedSource entry)))) modules;
   resolvedScopeRows modules scopeOf = concatMap (\((,) ids scope) -> map (\i -> (,) i scope) ids)
     (resolvedScopeGroups modules scopeOf);
-  resolvedValueScopesIn (ResolvedCrate bindings _ masks _) modules =
+  resolvedValueScopesIn (ResolvedCrate bindings _ masks _ _) modules =
     Dependency.indexedScopeGroups (bindingSymbols bindings)
       (resolvedScopeGroups modules (\name -> M.get compareString name masks));
-  resolvedModuleScopesIn crate@(ResolvedCrate bindings _ masks _) modules =
+  resolvedModuleScopesIn crate@(ResolvedCrate bindings _ masks _ _) modules =
     Dependency.indexedModuleScopes (bindingSymbols bindings) (map (\entry -> (,)
       (moduleIdentity (resolvedSource entry))
       (map Dependency.boundId (renamedBindings (resolvedContents entry)))) modules)
       (map fst (resolvedInstanceRows crate)) (\name -> M.get compareString name masks);
   resolvedCrateValueScopes crate = resolvedValueScopesIn crate (resolvedCrateModules crate);
-  resolvedCrateInstanceScopes (ResolvedCrate _ modules masks _) = concatMap (\entry ->
+  resolvedCrateInstanceScopes (ResolvedCrate _ modules masks _ _) = concatMap (\entry ->
     map (\_ -> M.get compareString (moduleIdentity (resolvedSource entry)) masks)
       (resolvedInstances (resolvedContents entry))) modules;
-  resolvedCrateReach (ResolvedCrate _ _ _ reach) = reach;
+  resolvedCrateReach (ResolvedCrate _ _ _ reach _) = reach;
   boundIn crate modules = Dependency.BoundValues (bindingSymbols (resolvedCrateBindings crate))
     (concatMap (compose renamedBindings resolvedContents) modules);
   owner (Entity name _ _) = name;
@@ -569,10 +622,63 @@ module Bootstrap.Module where {
       when (elem eqString n booleans) (Left (owner ++ ": cannot redefine a primitive constructor: " ++ n)))
       (D.datatypeConstructors declaration)
   });
+  validateSynonymRhs :: String -> SType -> Either String ();
+  validateSynonymRhs name ty =
+    case ty of {
+      STVar _ -> Right ();
+      SBottom -> Left ("bottom type (bot) is not allowed in type synonym " ++ name);
+      SBottomKind _ -> Left ("bottom type (bot) is not allowed in type synonym " ++ name);
+      SArrow a b ->
+        do {
+          validateSynonymRhs name a;
+          validateSynonymRhs name b
+        };
+      SCon _ args -> mapM_ (validateSynonymRhs name) args;
+      STypeApp f a ->
+        do {
+          validateSynonymRhs name f;
+          validateSynonymRhs name a
+        };
+      SQualified _ _ -> Left ("qualified types (=>) are not allowed in type synonym " ++ name);
+      SForall flag _ bound body ->
+        do {
+          case (,) flag bound of {
+            (,) Flexible SBottom -> Right ();
+            (,) Flexible (SBottomKind _) -> Right ();
+            _ -> validateSynonymRhs name bound
+          };
+          validateSynonymRhs name body
+        }
+    };
+  validateLocalTypeSynonyms :: String -> [] TypeSynonymDecl -> Either String ();
+  validateLocalTypeSynonyms owner =
+    mapM_
+      (\(TypeSynonymDecl name params rhs) ->
+         do {
+           let {
+             booleans = ["True", "False"];
+             paramNames = map fst params
+           };
+           when (elem eqString name primitiveTypeNames)
+             (Left (owner ++ ": cannot redefine a primitive type: " ++ name));
+           when (elem eqString name booleans)
+             (Left (owner ++ ": reserved type synonym name"));
+           unless (length paramNames == Set.size (Set.fromList compareString paramNames))
+             (Left (owner ++ ": duplicate type synonym parameter in " ++ name));
+           case Parser.freeTypeNames paramNames rhs of {
+             [] -> Right ();
+             (:) v _ -> Left (owner ++ ": unbound type variable in type synonym " ++ (name ++ (": " ++ v)))
+           };
+           validateSynonymRhs name rhs
+         });
   locals :: SourceModule -> Either String Interface;
   locals source =
     do {
       validateLocalDatatypes (moduleIdentity source) (sourceDatatypes source);
+      let {
+        synonyms = sourceTypeSynonyms (sourceFrontendDecls source)
+      };
+      when (not (null synonyms)) (validateLocalTypeSynonyms (moduleIdentity source) synonyms);
       let {
         entity = Entity (moduleIdentity source)
       };
@@ -601,7 +707,10 @@ module Bootstrap.Module where {
             (sourceClasses source)
       };
       let {
-        entries = append values (append datatypes classes)
+        synonymEntities = map (\(TypeSynonymDecl n _ _) -> entity n TypeSynonym) synonyms
+      };
+      let {
+        entries = append values (append datatypes (append classes synonymEntities))
       };
       -- The interface map uses the exact namespace/spelling key needed by
       -- duplicate admission. Reuse it instead of a second inventory scan.
@@ -725,6 +834,8 @@ module Bootstrap.Module where {
   selectType env name members =
     do {
       ty <- lookupEntity Types name env;
+      when (isRole TypeSynonym ty && case members of { Abstract -> False; _ -> True })
+        (Left ("type synonym cannot use a member list: " ++ name));
       let {
         children =
           Set.toList
@@ -1031,9 +1142,13 @@ module Bootstrap.Module where {
                (instanceMethods inst))
           (sourceInstances source)
     } in
+    let {
+      synonyms = map (\(TypeSynonymDecl n _ _) -> n) (sourceTypeSynonyms (sourceFrontendDecls source))
+    } in
     append datatypes
       (append classes
-         (append values (append methods (maybe [] Desugar.allNames (sourceBody source)))));
+         (append synonyms
+            (append values (append methods (maybe [] Desugar.allNames (sourceBody source))))));
   chooseName :: Set String -> String -> Int -> (,) String Int;
   chooseName used prefix index =
     let {
@@ -1105,6 +1220,216 @@ module Bootstrap.Module where {
       Nothing -> Left ("missing module identity: " ++ label entity);
       Just name -> Right name
     };
+  collectTypeAppSpine :: SType -> (,) SType ([] SType);
+  collectTypeAppSpine ty = collectTypeAppSpineInto ty [];
+  collectTypeAppSpineInto :: SType -> [] SType -> (,) SType ([] SType);
+  collectTypeAppSpineInto ty args =
+    case ty of {
+      STypeApp f a -> collectTypeAppSpineInto f ((:) a args);
+      SCon name inner -> (,) (SCon name []) (append inner args);
+      _ -> (,) ty args
+    };
+  stypeFreeVars :: SType -> Set String;
+  stypeFreeVars ty = Set.fromList compareString (Parser.freeTypeNames [] ty);
+  freshTypeVar :: Set String -> String -> String;
+  freshTypeVar avoid base = freshTypeVarAt avoid base 0;
+  freshTypeVarAt :: Set String -> String -> Int -> String;
+  freshTypeVarAt avoid base index =
+    let {
+      candidate = (base ++ showInt index)
+    } in
+    if Set.member compareString candidate avoid
+    then freshTypeVarAt avoid base (index + 1)
+    else candidate;
+  substSType :: Set String -> Map String SType -> SType -> SType;
+  substSType avoid subst ty =
+    if M.null subst
+    then ty
+    else case ty of {
+           STVar n -> M.findWithDefault compareString ty n subst;
+           SBottom -> SBottom;
+           SBottomKind k -> SBottomKind k;
+           SArrow a b -> SArrow (substSType avoid subst a) (substSType avoid subst b);
+           SCon c args -> SCon c (map (substSType avoid subst) args);
+           STypeApp f a -> Parser.applyType (substSType avoid subst f) (substSType avoid subst a);
+           SQualified ps body ->
+             SQualified
+               (map (\(SPredicate c args) -> SPredicate c (map (substSType avoid subst) args)) ps)
+               (substSType avoid subst body);
+           SForall flag v bound body ->
+             let {
+               bound' = substSType avoid subst bound;
+               substBody = M.delete compareString v subst;
+               substFree = Set.unions compareString (map stypeFreeVars (M.elems substBody));
+               needsRename = (Set.member compareString v substFree || Set.member compareString v avoid)
+             } in
+             if needsRename
+             then let {
+                    allAvoid =
+                      Set.union compareString avoid
+                        (Set.union compareString substFree
+                           (Set.union compareString (stypeFreeVars body)
+                              (Set.fromList compareString (M.keys subst))));
+                    v' = freshTypeVar allAvoid v;
+                    avoid' = Set.insert compareString v' allAvoid;
+                    body' = substSType avoid' (M.insert compareString v (STVar v') substBody) body
+                  } in SForall flag v' bound' body'
+             else SForall flag v bound' (substSType (Set.insert compareString v avoid) substBody body)
+         };
+  resolveTypeDfsList :: Bindings ->
+                        Map String ((,,) String Interface TypeSynonymDecl) ->
+                        Interface ->
+                        Set String ->
+                        Set String ->
+                        Map String TypeSynonymDecl ->
+                        [] SType -> Either String ((,) ([] SType) (Map String TypeSynonymDecl));
+  resolveTypeDfsList bindings rawLocals env avoid visiting expanded types =
+    case types of {
+      [] -> Right ((,) [] expanded);
+      (:) t rest ->
+        do {
+          (,) t' exp1 <- resolveTypeDfs bindings rawLocals env avoid visiting expanded t;
+          (,) rest' exp2 <- resolveTypeDfsList bindings rawLocals env avoid visiting exp1 rest;
+          Right ((,) ((:) t' rest') exp2)
+        }
+    };
+  resolvePredicateDfs :: Bindings ->
+                         Map String ((,,) String Interface TypeSynonymDecl) ->
+                         Interface ->
+                         Set String ->
+                         Set String ->
+                         Map String TypeSynonymDecl ->
+                         SPredicate -> Either String ((,) SPredicate (Map String TypeSynonymDecl));
+  resolvePredicateDfs bindings rawLocals env avoid visiting expanded (SPredicate name arguments) =
+    do {
+      entity <- lookupClassEntity name env;
+      unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name));
+      when (isRole ManagedConstraint entity && not (null arguments))
+        (Left "HasCallStack does not take type arguments");
+      name' <- bindingSpelling bindings entity;
+      (,) arguments' exp1 <- resolveTypeDfsList bindings rawLocals env avoid visiting expanded arguments;
+      Right ((,) (SPredicate name' arguments') exp1)
+    };
+  resolveTypeDfs :: Bindings ->
+                    Map String ((,,) String Interface TypeSynonymDecl) ->
+                    Interface ->
+                    Set String ->
+                    Set String ->
+                    Map String TypeSynonymDecl ->
+                    SType -> Either String ((,) SType (Map String TypeSynonymDecl));
+  resolveTypeDfs bindings rawLocals env avoid visiting expanded ty =
+    case ty of {
+      SArrow a b ->
+        do {
+          (,) a' exp1 <- resolveTypeDfs bindings rawLocals env avoid visiting expanded a;
+          (,) b' exp2 <- resolveTypeDfs bindings rawLocals env avoid visiting exp1 b;
+          Right ((,) (SArrow a' b') exp2)
+        };
+      SForall flag variable bound body ->
+        do {
+          (,) bound' exp1 <- resolveTypeDfs bindings rawLocals env avoid visiting expanded bound;
+          (,) body' exp2 <-
+            resolveTypeDfs bindings rawLocals env (Set.insert compareString variable avoid)
+              visiting exp1 body;
+          Right ((,) (SForall flag variable bound' body') exp2)
+        };
+      SQualified predicates body ->
+        do {
+          let {
+            step ((,) acc exp0) pred =
+              do {
+                (,) pred' exp1 <- resolvePredicateDfs bindings rawLocals env avoid visiting exp0 pred;
+                Right ((,) ((:) pred' acc) exp1)
+              }
+          };
+          (,) revPreds exp1 <- foldM step ((,) [] expanded) predicates;
+          (,) body' exp2 <- resolveTypeDfs bindings rawLocals env avoid visiting exp1 body;
+          Right ((,) (SQualified (reverse revPreds) body') exp2)
+        };
+      SCon _ _ -> resolveTypeAppDfs bindings rawLocals env avoid visiting expanded ty;
+      STypeApp _ _ -> resolveTypeAppDfs bindings rawLocals env avoid visiting expanded ty;
+      _ -> Right ((,) ty expanded)
+    };
+  resolveTypeAppDfs :: Bindings ->
+                       Map String ((,,) String Interface TypeSynonymDecl) ->
+                       Interface ->
+                       Set String ->
+                       Set String ->
+                       Map String TypeSynonymDecl ->
+                       SType -> Either String ((,) SType (Map String TypeSynonymDecl));
+  resolveTypeAppDfs bindings rawLocals env avoid visiting expanded ty =
+    case collectTypeAppSpine ty of {
+      (,) headTy spineArgs ->
+        do {
+          (,) args' exp1 <- resolveTypeDfsList bindings rawLocals env avoid visiting expanded spineArgs;
+          case headTy of {
+            SCon constructor [] ->
+              if D.sourceBuiltinType constructor
+              then Right ((,) (SCon constructor args') exp1)
+              else do {
+                     entity <- lookupEntity Types constructor env;
+                     if (isRole Class entity || isRole ManagedConstraint entity)
+                     then Left ("class used as a type constructor: " ++ constructor)
+                     else if isRole TypeSynonym entity
+                          then do {
+                                 target <- bindingSpelling bindings entity;
+                                 when (Set.member compareString target visiting)
+                                   (Left ("cyclic type synonym: " ++ constructor));
+                                 (,) decl exp2 <-
+                                   case M.lookup compareString target exp1 of {
+                                     Just found -> Right ((,) found exp1);
+                                     Nothing ->
+                                       case M.lookup compareString target rawLocals of {
+                                         Nothing -> Left ("missing type synonym definition: " ++ label entity);
+                                         Just ((,,) modPath synEnv (TypeSynonymDecl _ synParams synRhs)) ->
+                                           do {
+                                             (,) expandedRhs expInner <-
+                                               mapLeft (\message -> (modPath ++ (": " ++ message)))
+                                                 (resolveTypeDfs bindings rawLocals synEnv
+                                                    (Set.fromList compareString (map fst synParams))
+                                                    (Set.insert compareString target visiting)
+                                                    exp1
+                                                    synRhs);
+                                             let { finished = TypeSynonymDecl target synParams expandedRhs };
+                                             Right ((,) finished (M.insert compareString target finished expInner))
+                                           }
+                                       }
+                                   };
+                                 case decl of {
+                                   TypeSynonymDecl _ params rhs ->
+                                     let { arity = length params } in
+                                     if length args' < arity
+                                     then Left
+                                            ("partially applied type synonym " ++
+                                             (constructor ++
+                                              (": expects " ++
+                                               (showInt arity ++
+                                                (" arguments, got " ++ showInt (length args'))))))
+                                     else case splitAt arity args' of {
+                                            (,) usedArgs extraArgs ->
+                                              let {
+                                                subst =
+                                                  M.fromList compareString
+                                                    (zip (map fst params) usedArgs);
+                                                substituted = substSType avoid subst rhs
+                                              } in
+                                              Right ((,) (foldl Parser.applyType substituted extraArgs) exp2)
+                                          }
+                                 }
+                               }
+                          else do {
+                                 renamed <- bindingSpelling bindings entity;
+                                 Right ((,) (SCon renamed args') exp1)
+                               }
+                   };
+            _ ->
+              do {
+                (,) head' exp2 <- resolveTypeDfs bindings rawLocals env avoid visiting exp1 headTy;
+                Right ((,) (foldl Parser.applyType head' args') exp2)
+              }
+          }
+        }
+    };
   resolveType :: Bindings -> Interface -> SType -> Either String SType;
   resolveType names env ty =
     case ty of {
@@ -1148,6 +1473,12 @@ module Bootstrap.Module where {
         };
       _ -> Right ty
     };
+  resolveTypeIn :: FrontendContext -> Set String -> Bindings -> Interface -> SType -> Either String SType;
+  resolveTypeIn ctx avoid names env ty =
+    if M.null (contextSynonyms ctx)
+    then resolveType names env ty
+    else mapEither fst
+           (resolveTypeDfs names M.empty env avoid Set.empty (contextSynonyms ctx) ty);
   lookupClassEntity :: String -> Interface -> Either String Entity;
   lookupClassEntity name env =
     if eqString name "$MLF.Primitive.Eq"
@@ -1167,29 +1498,60 @@ module Bootstrap.Module where {
           Right (SPredicate name' arguments')
         }
     };
+  resolvePredicateIn :: FrontendContext -> Set String -> Bindings -> Interface -> SPredicate -> Either String SPredicate;
+  resolvePredicateIn ctx avoid names env predicate =
+    if M.null (contextSynonyms ctx)
+    then resolvePredicate names env predicate
+    else case predicate of {
+           SPredicate name arguments ->
+             do {
+               entity <- lookupClassEntity name env;
+               unless (isRole Class entity || isRole ManagedConstraint entity) (Left ("not a class: " ++ name));
+               when (isRole ManagedConstraint entity && not (null arguments))
+                 (Left "HasCallStack does not take type arguments");
+               name' <- bindingSpelling names entity;
+               arguments' <- mapM (resolveTypeIn ctx avoid names env) arguments;
+               Right (SPredicate name' arguments')
+             }
+         };
   resolveAnnotation names env annotation =
+    resolveAnnotationIn emptyFrontendContext Set.empty names env annotation;
+  resolveAnnotationIn :: FrontendContext -> Set String -> Bindings -> Interface -> SAnnotation -> Either String SAnnotation;
+  resolveAnnotationIn ctx avoid names env annotation =
     case annotation of {
       SAnnotation variables ty ->
         do {
-          ty' <- resolveType names env ty;
+          let {
+            avoid' =
+              if null variables
+              then avoid
+              else Set.union compareString avoid (Set.fromList compareString variables)
+          };
+          ty' <- resolveTypeIn ctx avoid' names env ty;
           Right (SAnnotation variables ty')
         }
     };
   resolveOptionalAnnotation names env annotation =
+    resolveOptionalAnnotationIn emptyFrontendContext Set.empty names env annotation;
+  resolveOptionalAnnotationIn :: FrontendContext -> Set String -> Bindings -> Interface -> Maybe SAnnotation -> Either String (Maybe SAnnotation);
+  resolveOptionalAnnotationIn ctx avoid names env annotation =
     case annotation of {
       Nothing -> Right Nothing;
       Just value ->
         do {
-          value' <- resolveAnnotation names env value;
+          value' <- resolveAnnotationIn ctx avoid names env value;
           Right (Just value')
         }
     };
   resolveRecursiveMode :: Bindings -> Interface -> RecursiveMode -> Either String RecursiveMode;
   resolveRecursiveMode names env mode =
+    resolveRecursiveModeIn emptyFrontendContext Set.empty names env mode;
+  resolveRecursiveModeIn :: FrontendContext -> Set String -> Bindings -> Interface -> RecursiveMode -> Either String RecursiveMode;
+  resolveRecursiveModeIn ctx avoid names env mode =
     case mode of {
       InferRecursive -> Right InferRecursive;
       CheckRecursive annotation ->
-        mapEither CheckRecursive (resolveAnnotation names env annotation)
+        mapEither CheckRecursive (resolveAnnotationIn ctx avoid names env annotation)
     };
   -- Names is the name-based allocator/ABI interface. Only Bindings is retained
   -- by resolution. A term entity owns a slot; its spelling lives in Symbols.
@@ -1275,8 +1637,9 @@ module Bootstrap.Module where {
       Just binder -> Right (R.LocalHook binder);
       Nothing -> bindEither (lookupEntity Terms name env) (hookVariable bindings)
     };
-  resolvePattern bindings env bound pattern = let {
-    child = resolvePattern bindings env bound;
+  resolvePattern = resolvePatternWith emptyFrontendContext;
+  resolvePatternWith ctx bindings env bound pattern = let {
+    child = resolvePatternWith ctx bindings env bound;
     constructorName name = if D.sourceBuiltinConstructor name then Right name else do {
       entity <- lookupEntity Terms name env;
       case role entity of { Constructor _ -> bindingSpelling bindings entity; _ -> Left ("not a constructor pattern: " ++ name) }
@@ -1311,7 +1674,7 @@ module Bootstrap.Module where {
       n <- Fresh.freshLift (constructorName name); fmap (R.NestedPattern n) (mapM child patterns)
     };
     SAnnotatedPattern n ty -> do {
-      binder <- newBinder n; fmap (R.AnnotatedPattern binder) (Fresh.freshLift (resolveAnnotation bindings env ty))
+      binder <- newBinder n; fmap (R.AnnotatedPattern binder) (Fresh.freshLift (resolveAnnotationIn ctx Set.empty bindings env ty))
     };
     SDefaultPattern n -> fmap R.DefaultPattern (optionalBinder n);
     SIntPattern n -> return (R.IntPattern n); SStringPattern t -> return (R.StringPattern t);
@@ -1319,12 +1682,317 @@ module Bootstrap.Module where {
     SInfixPatternChain _ _ -> Fresh.freshFail "infix pattern chains must be resolved before name resolution";
     SRecordPattern _ _ -> Fresh.freshFail "record patterns must be lowered before name resolution"
   };
-  resolveExpr = resolveExprUsing (resolveApplicationIn (Just M.empty));
-  resolveFileExpr = resolveExprUsing
+  lookupOpFixity :: Interface -> Map Entity Fixity -> Map String Fixity -> SInfixItem -> Either String Fixity;
+  lookupOpFixity env entityFixities localFixities (SInfixItem op isCon _) =
+    if isCon
+    then if eqString op ":"
+         then Right (InfixRight 5)
+         else do {
+                entity <- lookupEntity Terms op env;
+                Right (M.findWithDefault compareEntity (InfixLeft 9) entity entityFixities)
+              }
+    else case M.lookup compareString op localFixities of {
+           Just f -> Right f;
+           Nothing ->
+             do {
+               entity <- lookupEntity Terms op env;
+               Right (M.findWithDefault compareEntity (InfixLeft 9) entity entityFixities)
+             }
+         };
+  resolveFixityPattern :: Interface -> Map Entity Fixity -> SPattern -> Either String SPattern;
+  resolveFixityPattern env entityFixities pattern =
+    let {
+      walk = resolveFixityPattern env entityFixities;
+      lookupPat op =
+        if eqString op ":"
+        then Right (InfixRight 5)
+        else do {
+               entity <- lookupEntity Terms op env;
+               Right (M.findWithDefault compareEntity (InfixLeft 9) entity entityFixities)
+             };
+      parsePatHead enclosing first rest =
+        do {
+          first' <- walk first;
+          parsePatTail enclosing first' rest
+        };
+      parsePatTail enclosing left rest =
+        case rest of {
+          [] -> Right ((,) left []);
+          (:) ((,) op nextHead) more ->
+            do {
+              fixity <- lookupPat op;
+              shift <- Parser.bindsToRight enclosing fixity;
+              if shift
+              then do {
+                     (,) right after <- parsePatHead fixity nextHead more;
+                     parsePatTail enclosing (Parser.constructorPattern op ((:) left ((:) right []))) after
+                   }
+              else Right ((,) left rest)
+            }
+        }
+    } in
+    case pattern of {
+      SNestedPattern name patterns -> mapEither (SNestedPattern name) (mapM walk patterns);
+      SAsPattern name inner -> mapEither (SAsPattern name) (walk inner);
+      SLazyPattern inner -> mapEither SLazyPattern (walk inner);
+      SInfixPatternChain first items ->
+        do {
+          (,) result leftover <- parsePatHead (InfixLeft (-1)) first items;
+          unless (null leftover) (Left "malformed infix pattern chain");
+          Right result
+        };
+      SRecordPattern con fields ->
+        mapEither (SRecordPattern con) (mapM (\((,) f p) -> mapEither ((,) f) (walk p)) fields);
+      _ -> Right pattern
+    };
+  makeSection :: Bool -> SExpr -> SExpr -> Either String SExpr;
+  makeSection isLeft operandExpr opExpr =
+    Fresh.runFresh (append (Desugar.allNames operandExpr) (Desugar.allNames opExpr))
+      (do {
+         arg <- Fresh.freshName "section";
+         let { apply a b = SApp (SApp opExpr a) b };
+         Fresh.freshPure (SLam arg Nothing (if isLeft then apply operandExpr (SVar arg) else apply (SVar arg) operandExpr))
+       });
+  resolveMlfInfixExpr :: Interface -> Map Entity Fixity -> SExpr -> Either String SExpr;
+  resolveMlfInfixExpr = resolveFixityExpr;
+  resolveFixityExpr :: Interface -> Map Entity Fixity -> SExpr -> Either String SExpr;
+  resolveFixityExpr env entityFixities expression =
+    let {
+      pat = resolveFixityPattern env entityFixities;
+      insertDefault m n = M.insert compareString n (InfixLeft 9) m;
+      insertDefaults m ns = foldlStrict insertDefault m ns;
+      consumePending pending local names =
+        foldlStrict
+          (\((,) loc rem) n ->
+             case M.lookup compareString n rem of {
+               Just f -> (,) (M.insert compareString n f loc) (M.delete compareString n rem);
+               Nothing -> (,) (M.insert compareString n (InfixLeft 9) loc) rem
+             })
+          ((,) local pending)
+          names;
+      walk local pending expr =
+        let {
+          sub = walk local M.empty;
+          parseInfixHead enclosing first rest =
+            case first of {
+              SUnaryNeg inner ->
+                if Parser.precedence enclosing < 6
+                then do {
+                       (,,) value _ remaining <- parseInfixHead (InfixLeft 6) inner rest;
+                       parseInfixTail enclosing (Parser.negateOperand value) (Just (InfixLeft 6)) remaining
+                     }
+                else Left "prefix minus requires parentheses after this operator";
+              _ ->
+                do {
+                  first' <- sub first;
+                  parseInfixTail enclosing first' Nothing rest
+                }
+            };
+          parseInfixTail enclosing left topFixity rest =
+            case rest of {
+              [] -> Right ((,,) left topFixity []);
+              (:) ((,) item nextHead) more ->
+                do {
+                  fixity <- lookupOpFixity env entityFixities local item;
+                  shift <- Parser.bindsToRight enclosing fixity;
+                  if shift
+                  then do {
+                         (,,) right _ after <- parseInfixHead fixity nextHead more;
+                         let { combined = SApp (SApp (Parser.infixItemExpr item) left) right };
+                         parseInfixTail enclosing combined (Just fixity) after
+                       }
+                  else Right ((,,) left topFixity rest)
+                }
+            };
+          checkLeftSectionTop secFixity mTop =
+            case mTop of {
+              Nothing -> Right ();
+              Just topF ->
+                case Parser.bindsToRight topF secFixity of {
+                  Right False -> Right ();
+                  Right True -> Left "ambiguous or lower-precedence operator in left section; add parentheses";
+                  Left err -> Left err
+                }
+            }
+        } in
+        case expr of {
+          SFixityScope decls body ->
+            let {
+              newPending =
+                M.fromList compareString
+                  (concatMap (\(FixityDecl f ops) -> map (\op -> (,) op f) ops) decls)
+            } in walk local newPending body;
+          SLet name rhs body ->
+            do {
+              rhs' <- sub rhs;
+              case consumePending pending local ((:) name []) of {
+                (,) local' pending' ->
+                  do {
+                    body' <- walk local' pending' body;
+                    Right (SLet name rhs' body')
+                  }
+              }
+            };
+          SLetRec defs body ->
+            case consumePending pending local (map (\((,,) n _ _) -> n) defs) of {
+              (,) local' pending' ->
+                do {
+                  defs' <-
+                    mapM
+                      (\((,,) n mode rhs) ->
+                         do {
+                           rhs' <- walk local' M.empty rhs;
+                           Right ((,,) n mode rhs')
+                         })
+                      defs;
+                  body' <- walk local' pending' body;
+                  Right (SLetRec defs' body')
+                }
+            };
+          SLam n a b ->
+            do {
+              b' <- walk (insertDefault local n) M.empty b;
+              Right (SLam n a b')
+            };
+          SApp f a ->
+            do {
+              f' <- sub f;
+              a' <- sub a;
+              Right (SApp f' a')
+            };
+          SAnn a t -> mapEither (\v -> SAnn v t) (sub a);
+          SSignature a t -> mapEither (\v -> SSignature v t) (sub a);
+          SCase scrut arms ->
+            do {
+              scrut' <- sub scrut;
+              arms' <-
+                mapM
+                  (\(SAlternative p b) ->
+                     do {
+                       p' <- pat p;
+                       b' <- walk (insertDefaults local (Surface.lexicalPatternVariables p')) M.empty b;
+                       Right (SAlternative p' b')
+                     })
+                  arms;
+              Right (SCase scrut' arms')
+            };
+          SEquations rows ->
+            mapEither SEquations
+              (mapM
+                 (\((,) ps b) ->
+                    do {
+                      ps' <- mapM pat ps;
+                      b' <- walk (insertDefaults local (concatMap Surface.lexicalPatternVariables ps')) M.empty b;
+                      Right ((,) ps' b')
+                    })
+                 rows);
+          SSharedBind p action cont bind fail ->
+            do {
+              p' <- pat p;
+              action' <- sub action;
+              cont' <- walk (insertDefaults local (Surface.lexicalPatternVariables p')) M.empty cont;
+              bind' <- sub bind;
+              fail' <- sub fail;
+              Right (SSharedBind p' action' cont' bind' fail')
+            };
+          SGuard cond body fallback ->
+            do {
+              cond' <- sub cond;
+              body' <- sub body;
+              fallback' <- sub fallback;
+              Right (SGuard cond' body' fallback')
+            };
+          SGuardFail -> Right SGuardFail;
+          SInfixChain inner [] -> sub inner;
+          SInfixChain first items ->
+            do {
+              (,,) result _ leftover <- parseInfixHead (InfixLeft (-1)) first items;
+              unless (null leftover) (Left "malformed infix expression");
+              Right result
+            };
+          SUnaryNeg inner ->
+            do {
+              (,,) result _ leftover <- parseInfixHead (InfixLeft (-1)) (SUnaryNeg inner) [];
+              unless (null leftover) (Left "malformed unary negation expression");
+              Right result
+            };
+          SLeftSection lhs item ->
+            do {
+              secFixity <- lookupOpFixity env entityFixities local item;
+              let { opExpr = Parser.infixItemExpr item };
+              leftExpr <-
+                case lhs of {
+                  SInfixChain inner ((:) firstItem more) ->
+                    do {
+                      (,,) resolved topFixity leftover <- parseInfixHead (InfixLeft (-1)) inner ((:) firstItem more);
+                      unless (null leftover) (Left "malformed infix expression in left section");
+                      checkLeftSectionTop secFixity topFixity;
+                      Right resolved
+                    };
+                  SUnaryNeg inner ->
+                    do {
+                      (,,) resolved topFixity _ <- parseInfixHead (InfixLeft (-1)) (SUnaryNeg inner) [];
+                      checkLeftSectionTop secFixity topFixity;
+                      Right resolved
+                    };
+                  _ -> sub lhs
+                };
+              makeSection True leftExpr opExpr
+            };
+          SRightSection item rhs ->
+            do {
+              secFixity <- lookupOpFixity env entityFixities local item;
+              let { opExpr = Parser.infixItemExpr item };
+              rightExpr <-
+                case rhs of {
+                  SInfixChain inner ((:) firstItem more) ->
+                    do {
+                      (,,) resolved _ leftover <- parseInfixHead secFixity inner ((:) firstItem more);
+                      if null leftover
+                      then Right resolved
+                      else Left "ambiguous or lower-precedence operator in right section; add parentheses"
+                    };
+                  SUnaryNeg inner ->
+                    do {
+                      (,,) resolved _ _ <- parseInfixHead secFixity (SUnaryNeg inner) [];
+                      Right resolved
+                    };
+                  _ -> sub rhs
+                };
+              makeSection False rightExpr opExpr
+            };
+          SRecordConstruct con fields ->
+            mapEither (SRecordConstruct con) (mapM (\((,) f e) -> mapEither ((,) f) (sub e)) fields);
+          SRecordUpdate target fields ->
+            do {
+              target' <- sub target;
+              fields' <- mapM (\((,) f e) -> mapEither ((,) f) (sub e)) fields;
+              Right (SRecordUpdate target' fields')
+            };
+          SDeclScope ids b -> mapEither (SDeclScope ids) (sub b);
+          SGivenScope gs b -> mapEither (SGivenScope gs) (sub b);
+          SBindDictionaries ds b -> mapEither (SBindDictionaries ds) (sub b);
+          SSourceDefinition b -> mapEither SSourceDefinition (sub b);
+          SCallSite display loc b -> mapEither (SCallSite display loc) (sub b);
+          SChecked ty b -> mapEither (SChecked ty) (sub b);
+          SDo _ _ -> sub (Desugar.desugarDo expr);
+          _ -> Right expr
+        }
+    } in walk M.empty M.empty expression;
+  resolveExpr = resolveExprIn emptyFrontendContext False;
+  resolveFileExpr = resolveFileExprIn emptyFrontendContext False;
+  resolveExprIn ctx mlfFixity = resolveExprUsingWith ctx mlfFixity (resolveApplicationIn (Just M.empty));
+  resolveFileExprIn ctx mlfFixity = resolveExprUsingWith ctx mlfFixity
     (resolveApplicationsWith R.fileLeaf R.fileApplication R.fileApplicationPair (resolvedSiteWith R.fileCallSite) (Just M.empty));
-  resolveExprUsing application bindings env expression = Fresh.runFreshFrom Set.empty
-    (resolveBoundUsing application bindings env M.empty
-      (if Surface.surfaceCore expression then expression else Desugar.desugarDo expression));
+  resolveExprUsing application = resolveExprUsingWith emptyFrontendContext False application;
+  resolveExprUsingWith ctx mlfFixity application bindings env expression =
+    let {
+      normalized = if Surface.surfaceCore expression then expression else Desugar.desugarDo expression
+    } in
+    do {
+      fixed <- if mlfFixity then resolveFixityExpr env (contextFixities ctx) normalized else Right normalized;
+      Fresh.runFreshFrom Set.empty (resolveBoundUsingWith ctx application bindings env M.empty fixed)
+    };
   entryExpr crate entry = let { source = resolvedSource entry } in
     moduleEntryExpr (resolvedCrateBindings crate) (moduleIdentity source)
       (any (\value -> eqString (valueName value) "main") (sourceValues source))
@@ -1412,8 +2080,9 @@ module Bootstrap.Module where {
     supplied <- mapM newBinder (Set.toList names);
     resolveBoundUsing (resolveApplicationIn (Just M.empty)) bindings env (extendBinders M.empty supplied) expression
   });
-  resolveBoundUsing application bindings env bound expression = let {
-    walk = resolveBoundUsing application bindings env; child = walk bound; pat = resolvePattern bindings env bound;
+  resolveBoundUsing = resolveBoundUsingWith emptyFrontendContext;
+  resolveBoundUsingWith ctx application bindings env bound expression = let {
+    walk = resolveBoundUsingWith ctx application bindings env; child = walk bound; pat = resolvePatternWith ctx bindings env bound;
     under ps = extendBinders bound (concatMap R.patternBinders ps)
   } in case expression of {
     SVar name -> Fresh.freshLift (
@@ -1436,20 +2105,20 @@ module Bootstrap.Module where {
     SIntLit n -> return (R.IntLit n); SDoubleLit n -> return (R.DoubleLit n);
     SStringLit s -> return (R.StringLit s); SBoolLit b -> return (R.BoolLit b); SPrimitive p -> return (R.Prim p);
     SLam n a b -> do {
-      ty <- Fresh.freshLift (resolveOptionalAnnotation bindings env a); binder <- newBinder n;
+      ty <- Fresh.freshLift (resolveOptionalAnnotationIn ctx Set.empty bindings env a); binder <- newBinder n;
       fmap (R.Lam binder ty) (walk (extendBinders bound [binder]) b)
     };
     SApp a b -> application child a b;
     SApplyDictionaries _ _ -> Fresh.freshFail "dictionary applications are reserved for class translation";
     SBindDictionaries _ _ -> Fresh.freshFail "dictionary binders are reserved for class translation";
     SLet n a b -> do { v <- child a; binder <- newBinder n; fmap (R.Let binder v) (walk (extendBinders bound [binder]) b) };
-    SAnn a t -> do { v <- child a; fmap (R.Ann v) (Fresh.freshLift (resolveAnnotation bindings env t)) };
-    SSignature a t -> do { v <- child a; fmap (R.Signature v) (Fresh.freshLift (resolveAnnotation bindings env t)) };
+    SAnn a t -> do { v <- child a; fmap (R.Ann v) (Fresh.freshLift (resolveAnnotationIn ctx Set.empty bindings env t)) };
+    SSignature a t -> do { v <- child a; fmap (R.Signature v) (Fresh.freshLift (resolveAnnotationIn ctx Set.empty bindings env t)) };
     SLetRec defs b -> do {
       binders <- mapM (\((,,) n _ _) -> newBinder n) defs;
       let { local = extendBinders bound binders };
       ds <- mapM (\((,) binder ((,,) _ mode value)) -> do {
-        m <- Fresh.freshLift (resolveRecursiveMode bindings env mode);
+        m <- Fresh.freshLift (resolveRecursiveModeIn ctx Set.empty bindings env mode);
         fmap ((,,) binder m) (walk local value)
       }) (zip binders defs);
       fmap (R.LetRec ds) (walk local b)
@@ -1516,6 +2185,41 @@ module Bootstrap.Module where {
       entity <- lookupEntity namespace name local;
       bindingSpelling names entity
     };
+  fieldToSType :: Field -> SType;
+  fieldToSType field =
+    case field of {
+      Parameter n -> STVar n;
+      Function a b -> SArrow (fieldToSType a) (fieldToSType b);
+      Applied c fs -> SCon c (map fieldToSType fs);
+      Application f a -> STypeApp (fieldToSType f) (fieldToSType a);
+      Quantified v k body ->
+        SForall Flexible v (case k of { Star -> SBottom; _ -> SBottomKind k }) (fieldToSType body)
+    };
+  stypeToField :: SType -> Either String Field;
+  stypeToField ty =
+    case ty of {
+      STVar n -> Right (Parameter n);
+      SArrow a b ->
+        do {
+          a' <- stypeToField a;
+          b' <- stypeToField b;
+          Right (Function a' b')
+        };
+      SCon c args -> mapEither (Applied c) (mapM stypeToField args);
+      STypeApp f a ->
+        do {
+          f' <- stypeToField f;
+          a' <- stypeToField a;
+          Right (Application f' a')
+        };
+      SForall Flexible v SBottom body -> mapEither (Quantified v Star) (stypeToField body);
+      SForall Flexible v (SBottomKind k) body -> mapEither (Quantified v k) (stypeToField body);
+      SForall Rigid _ _ _ -> Left "rigid quantifier from type synonym is not allowed in datatype field";
+      SForall Flexible _ _ _ -> Left "bounded quantifier from type synonym is not allowed in datatype field";
+      SQualified _ _ -> Left "qualified type is not allowed in datatype field";
+      SBottom -> Left "bottom type is not allowed in datatype field";
+      SBottomKind _ -> Left "bottom type is not allowed in datatype field"
+    };
   resolveField :: Bindings -> Interface -> Field -> Either String Field;
   resolveField names env field =
     case field of {
@@ -1550,39 +2254,70 @@ module Bootstrap.Module where {
           Right (Quantified variable kind body')
         }
     };
-  renameDatatype names local env declaration =
+  resolveFieldIn :: FrontendContext -> Set String -> Bindings -> Interface -> Field -> Either String Field;
+  resolveFieldIn ctx avoid names env field =
+    if M.null (contextSynonyms ctx)
+    then resolveField names env field
+    else do {
+           resolved <- resolveTypeIn ctx avoid names env (fieldToSType field);
+           stypeToField resolved
+         };
+  renameDatatype = renameDatatypeIn emptyFrontendContext;
+  renameDatatypeIn ctx names local env declaration =
     do {
       name <- ownName names local Types (D.datatypeName declaration);
+      let {
+        avoid = Set.fromList compareString (map fst (D.datatypeBinders declaration))
+      };
       constructors <-
         mapM
           (\constructor ->
              do {
                name' <- ownName names local Terms (D.constructorName constructor);
-               fields <- mapM (resolveField names env) (D.constructorFields constructor);
+               fields <- mapM (resolveFieldIn ctx avoid names env) (D.constructorFields constructor);
                Right (ConstructorDecl name' fields)
              })
           (D.datatypeConstructors declaration);
       Right (DataDeclK name (D.datatypeBinders declaration) constructors)
     };
-  renameClass names local env klass =
+  renameClass = renameClassIn emptyFrontendContext;
+  renameClassIn ctx names local env klass =
     do {
       name <- ownName names local Types (className klass);
-      supers <- mapM (resolvePredicate names env) (superclasses klass);
+      let {
+        avoid = Set.fromList compareString (map fst (classParameters klass))
+      };
+      supers <- mapM (resolvePredicateIn ctx avoid names env) (superclasses klass);
       methods <-
         mapM
           (\method ->
              do {
                entity <- lookupEntity Terms (fst method) local;
                name' <- termId names entity;
-               ty <- resolveType names env (snd method);
+               ty <- resolveTypeIn ctx avoid names env (snd method);
                Right ((,) name' ty)
              })
           (classMethods klass);
       Right (R.Class name (classParameters klass) supers methods)
     };
+  checkInstanceHeadNotSynonym :: Interface -> SType -> Either String ();
+  checkInstanceHeadNotSynonym env headTy =
+    case fst (collectTypeAppSpine headTy) of {
+      SCon headName _ ->
+        if D.sourceBuiltinType headName
+        then Right ()
+        else do {
+               entity <- lookupEntity Types headName env;
+               when (isRole TypeSynonym entity)
+                 (Left ("type synonym is not allowed as outermost instance head: " ++ headName))
+             };
+      _ -> Right ()
+    };
   renameInstance shared names env = renameInstanceWithMethods
     (if shared then Just (sourceMethodVisible env) else Nothing) names env;
   renameInstanceWithMethods visibleMethods names env inst =
+    renameInstanceWithMethodsIn emptyFrontendContext resolveExpr visibleMethods names env inst;
+  renameInstanceWithMethodsIn ctx readExpr visibleMethods names env inst =
     do {
       let { derivedPrimitive = eqString (instanceClass inst) "$MLF.Primitive.Eq" };
       klass <- lookupClassEntity (instanceClass inst) env;
@@ -1600,26 +2335,32 @@ module Bootstrap.Module where {
              do {
                name <-
                  termId names (Entity (owner klass) (fst method) (Method (spelling klass)));
-               body <- resolveExpr names env (snd method);
+               body <- readExpr names env (snd method);
                Right ((,) name body)
              })
           originals;
-      context <- mapM (resolvePredicate names env) (instanceContext inst);
+      let {
+        avoid = Set.fromList compareString (map fst (instanceVariables inst))
+      };
+      context <- mapM (resolvePredicateIn ctx avoid names env) (instanceContext inst);
       name <- bindingSpelling names klass;
-      head <- mapM (resolveType names env) (instanceHead inst);
+      mapM_ (checkInstanceHeadNotSynonym env) (instanceHead inst);
+      head <- mapM (resolveTypeIn ctx avoid names env) (instanceHead inst);
       Right (R.Instance (instanceVariables inst) context name head methods)
     };
   renameModule = renameModuleWith resolveExpr;
-  renameModuleWith readExpr names local env source = do {
-    ds <- mapM (renameDatatype names local env) (sourceDatatypes source);
-    cs <- mapM (renameClass names local env) (sourceClasses source);
+  renameModuleWith readExpr = renameModuleIn emptyFrontendContext (\_ _ -> readExpr);
+  renameModuleIn ctx readExprFor names local env source = do {
+    let { readExpr = readExprFor ctx (Lexer.isMlfHaskellSyntax (sourceSyntax source)) };
+    ds <- mapM (renameDatatypeIn ctx names local env) (sourceDatatypes source);
+    cs <- mapM (renameClassIn ctx names local env) (sourceClasses source);
     -- Every instance in this module sees the same imports and local declarations.
     let { methods = if Lexer.isHaskellSurfaceSyntax (sourceSyntax source) then Just (sourceMethodVisible env) else Nothing };
-    instances <- mapM (renameInstanceWithMethods methods names env) (sourceInstances source);
+    instances <- mapM (renameInstanceWithMethodsIn ctx readExpr methods names env) (sourceInstances source);
     values <- mapM (\((,,) original annotation expression) -> do {
       entity <- lookupEntity Terms original local;
       i <- termId names entity;
-      a <- resolveOptionalAnnotation names env annotation;
+      a <- resolveOptionalAnnotationIn ctx Set.empty names env annotation;
       mapEither (Dependency.Bound i a) (readExpr names env expression)
     }) (sourceValues source);
     body <- case sourceBody source of {
@@ -1657,27 +2398,219 @@ module Bootstrap.Module where {
     };
   -- Run the original strict selectors after the namespace fixed point. This
   -- preserves private-name, missing-member and conflicting-export diagnostics.
-  resolveOneWith = resolveModuleUsing (\_ source env _ renamed -> Right (Resolved source env renamed));
-  resolveModuleUsing = resolveModuleWith renameModule;
-  resolveFileModuleUsing = resolveModuleWith (renameModuleWith resolveFileExpr);
-  resolveModuleWith rename complete mode names localMap exports source =
+  resolveOneWith = resolveModuleUsingWithFrontend (\_ source env _ renamed _ -> Right (Resolved source env renamed));
+  resolveModuleUsing complete =
+    resolveModuleUsingWithFrontend (\names source env exported renamed _ -> complete names source env exported renamed)
+      emptyFrontendContext ((,) M.empty M.empty);
+  resolveModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveExprIn);
+  resolveFileModuleUsing complete =
+    resolveFileModuleUsingWithFrontend (\names source env exported renamed _ -> complete names source env exported renamed)
+      emptyFrontendContext ((,) M.empty M.empty);
+  resolveFileModuleUsingWithFrontend = resolveModuleWithIn (\ctx -> renameModuleIn ctx resolveFileExprIn);
+  resolveModuleWith rename complete =
+    resolveModuleWithIn (\_ -> rename) (\b s e ex r _ -> complete b s e ex r)
+      emptyFrontendContext ((,) M.empty M.empty);
+  resolveModuleWithIn renameIn complete ctx ((,) ownFixitiesByModule ownSynonymsByModule) mode names localMap exports source =
     do {
+      let { modName = moduleIdentity source };
       local <-
-        case M.lookup compareString (moduleIdentity source) localMap of {
+        case M.lookup compareString modName localMap of {
           Nothing -> Left "missing module declarations";
           Just env -> Right env
         };
       env <-
-        if eqString (moduleIdentity source) "MLF.Primitive"
+        if eqString modName "MLF.Primitive"
         then Right local
         else scope mode exports source local;
       exported <- exportsFor mode source local env;
       validateSharedIdentities source env exported;
       renamed <-
         mapLeft (\message -> (sourcePath source ++ (": " ++ message)))
-          (rename names local env source);
-      complete names source env exported renamed
+          (renameIn ctx names local env source);
+      let {
+        exportedSet = visible exported;
+        modFixities =
+          filter (\((,) entity _) -> Set.member compareEntity entity exportedSet)
+            (M.findWithDefault compareString [] modName ownFixitiesByModule);
+        modSynonyms =
+          mapMaybe
+            (\((,) entity decl) ->
+               if Set.member compareEntity entity exportedSet then Just decl else Nothing)
+            (M.findWithDefault compareString [] modName ownSynonymsByModule);
+        modFrontend =
+          if (null modFixities && null modSynonyms)
+          then emptyFrontendMetadata
+          else FrontendMetadata modFixities modSynonyms [] [] [] []
+      };
+      complete names source env exported renamed modFrontend
     };
+  prepareCrateFrontend :: PreludeMode ->
+                          FrontendMetadata ->
+                          Bindings ->
+                          Map String Interface ->
+                          Map String Interface ->
+                          [] SourceModule ->
+                          Either String
+                            ((,,,) FrontendContext
+                               (Map String ([] ((,) Entity Fixity)))
+                               (Map String ([] ((,) Entity TypeSynonymDecl)))
+                               FrontendMetadata);
+  prepareCrateFrontend mode externalFrontend bindings localMap exports modules =
+    let {
+      hasLocalFrontend =
+        any (\source -> not (isEmptySourceFrontendDecls (sourceFrontendDecls source))) modules
+    } in
+    if (not hasLocalFrontend && isEmptyFrontendMetadata externalFrontend)
+    then Right ((,,,) emptyFrontendContext M.empty M.empty emptyFrontendMetadata)
+    else do {
+           let {
+             collectModuleFixities source =
+               let {
+                 modName = moduleIdentity source;
+                 fixDecls = sourceFixities (sourceFrontendDecls source)
+               } in
+               if null fixDecls
+               then Right ((,) modName [])
+               else do {
+                      local <-
+                        case M.lookup compareString modName localMap of {
+                          Nothing -> Left "missing module declarations";
+                          Just env -> Right env
+                        };
+                      let {
+                        addOp acc fixity op =
+                          do {
+                            let { prec = Parser.precedence fixity };
+                            when (prec < 0 || prec > 9) (Left "fixity precedence must be between 0 and 9");
+                            entity <-
+                              mapLeft (\_ -> ("fixity declaration for undeclared operator: " ++ op))
+                                (lookupEntity Terms op local);
+                            when (M.member compareEntity entity acc)
+                              (Left ("duplicate fixity declaration for " ++ op));
+                            Right (M.insert compareEntity entity fixity acc)
+                          };
+                        addDecl acc (FixityDecl fixity ops) = foldM (\m op -> addOp m fixity op) acc ops
+                      };
+                      entries <-
+                        mapLeft (\message -> (sourcePath source ++ (": " ++ message)))
+                          (foldM addDecl M.empty fixDecls);
+                      Right ((,) modName (M.toList entries))
+                    }
+           };
+           fixityRows <- mapM collectModuleFixities modules;
+           let {
+             ownFixitiesByModule = M.fromList compareString (filter (\p -> not (null (snd p))) fixityRows);
+             ownFixityEntries = concatMap snd fixityRows;
+             externalFixityMap = M.fromList compareEntity (frontendFixities externalFrontend);
+             ownFixityMap = M.fromList compareEntity ownFixityEntries;
+             allFixities =
+               M.union compareEntity ownFixityMap
+                 (M.union compareEntity externalFixityMap builtinEntityFixities);
+             externalSynonyms =
+               M.fromList compareString
+                 (map (\d@(TypeSynonymDecl n _ _) -> (,) n d) (frontendTypeSynonyms externalFrontend))
+           };
+           rawSynonymRows <-
+             mapM
+               (\source ->
+                  let {
+                    modName = moduleIdentity source;
+                    syns = sourceTypeSynonyms (sourceFrontendDecls source)
+                  } in
+                  if null syns
+                  then Right []
+                  else do {
+                         local <-
+                           case M.lookup compareString modName localMap of {
+                             Nothing -> Left "missing module declarations";
+                             Just env -> Right env
+                           };
+                         env <-
+                           if eqString modName "MLF.Primitive"
+                           then Right local
+                           else scope mode exports source local;
+                         mapM
+                           (\decl@(TypeSynonymDecl name _ _) ->
+                              do {
+                                let { entity = Entity modName name TypeSynonym };
+                                canonical <- bindingSpelling bindings entity;
+                                Right ((,) canonical ((,,,) modName entity (sourcePath source) ((,) env decl)))
+                              })
+                           syns
+                       })
+               modules;
+           let {
+             flatRaw = concat rawSynonymRows;
+             rawLocals =
+               M.fromList compareString
+                 (map (\((,) canonical ((,,,) _ _ path ((,) env decl))) -> (,) canonical ((,,) path env decl)) flatRaw)
+           };
+           expandedSynonyms <-
+             if M.null rawLocals
+             then Right externalSynonyms
+             else foldM
+                    (\acc ((,) canonical ((,,) path synEnv (TypeSynonymDecl _ synParams synRhs))) ->
+                       if M.member compareString canonical acc
+                       then Right acc
+                       else do {
+                              (,) expandedRhs expInner <-
+                                mapLeft (\message -> (path ++ (": " ++ message)))
+                                  (resolveTypeDfs bindings rawLocals synEnv
+                                     (Set.fromList compareString (map fst synParams))
+                                     (Set.singleton canonical)
+                                     acc
+                                     synRhs);
+                              Right (M.insert compareString canonical (TypeSynonymDecl canonical synParams expandedRhs) expInner)
+                            })
+                    externalSynonyms
+                    (M.toList rawLocals);
+           let {
+             ownSynonymsByModule =
+               M.fromListWith compareString append
+                 (map
+                    (\((,) canonical ((,,,) modName entity _ _)) ->
+                       case M.lookup compareString canonical expandedSynonyms of {
+                         Nothing -> panic "missing expanded local type synonym";
+                         Just decl -> (,) modName ((:) ((,) entity decl) [])
+                       })
+                    flatRaw);
+             exportedByModule source =
+               let { modName = moduleIdentity source } in
+               do {
+                 local <-
+                   case M.lookup compareString modName localMap of {
+                     Nothing -> Left "missing module declarations";
+                     Just env -> Right env
+                   };
+                 env <-
+                   if eqString modName "MLF.Primitive"
+                   then Right local
+                   else scope mode exports source local;
+                 exported <- exportsFor mode source local env;
+                 let {
+                   exportedSet = visible exported;
+                   modFixities =
+                     filter (\((,) entity _) -> Set.member compareEntity entity exportedSet)
+                       (M.findWithDefault compareString [] modName ownFixitiesByModule);
+                   modSynonyms =
+                     mapMaybe
+                       (\((,) entity decl) ->
+                          if Set.member compareEntity entity exportedSet then Just decl else Nothing)
+                       (M.findWithDefault compareString [] modName ownSynonymsByModule)
+                 };
+                 Right
+                   (if (null modFixities && null modSynonyms)
+                    then emptyFrontendMetadata
+                    else FrontendMetadata modFixities modSynonyms [] [] [] [])
+               }
+           };
+           exportedFrontends <- mapM exportedByModule modules;
+           Right
+             ((,,,) (FrontendContext allFixities expandedSynonyms)
+                ownFixitiesByModule
+                ownSynonymsByModule
+                (mergeFrontendMetadata exportedFrontends))
+         };
   -- External-only modules are leaf vertices. Publish only owners from the
   -- input table, using the existing name sets required by crate interfaces.
   moduleReach :: Map String (Set String) -> Map String (Set String);
@@ -1727,7 +2660,14 @@ module Bootstrap.Module where {
   -- The artifact producer supplies the defining crate/module/role encoding.
   -- Source-only clients can choose colliding display names independently.
   resolveCrateDefinitions mode external definition supplied =
-    resolveWithTermKey mode external definition definition supplied;
+    resolveCrateDefinitionsWithFrontend mode external emptyFrontendMetadata definition supplied;
+  resolveCrateDefinitionsWithFrontend :: PreludeMode ->
+                                         Map String Interface ->
+                                         FrontendMetadata ->
+                                         (Entity -> String) ->
+                                         [] SourceModule -> Either String ResolvedCrate;
+  resolveCrateDefinitionsWithFrontend mode external externalFrontend definition supplied =
+    resolveWithTermKeyUsing (resolvePlanWithKeyWithFrontend externalFrontend) mode external definition definition supplied;
   resolveWithTermKey = resolveWithTermKeyUsing resolvePlanWithKey;
   resolveWithTermKeyUsing finish mode external mangle stable supplied = do {
     plan <- prepareCrateResolution mode external supplied;
@@ -1852,20 +2792,30 @@ module Bootstrap.Module where {
            Right (CrateResolution mode modules localMap exports allEntities)
          };
   resolveCratePlan allocate = resolvePlanWithKey allocate termIdentity;
-  resolvePlanWithKey = resolveModuleRows resolveOneWith fullResolution;
+  resolvePlanWithKey = resolvePlanWithKeyWithFrontend emptyFrontendMetadata;
+  resolvePlanWithKeyWithFrontend externalFrontend =
+    resolveModuleRowsWithFrontend externalFrontend resolveOneWith fullResolutionWithFrontend;
   fullResolution mode modules bindings resolved =
+    fullResolutionWithFrontend mode modules bindings resolved emptyFrontendMetadata;
+  fullResolutionWithFrontend mode modules bindings resolved frontend =
     let { instances = concatMap (\entry -> map (\inst -> (,) (moduleIdentity (resolvedSource entry)) inst)
              (resolvedInstances (resolvedContents entry))) resolved;
           reach = crateReach mode modules;
           scopes = M.fromList compareString (map (\source -> let { name = moduleIdentity source } in
-            (,) name (candidateScope reach instances name)) modules) } in ResolvedCrate bindings resolved scopes reach;
-  resolveModuleRows resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do {
+            (,) name (candidateScope reach instances name)) modules) } in ResolvedCrate bindings resolved scopes reach frontend;
+  resolveModuleRows resolve complete =
+    resolveModuleRowsWithFrontend emptyFrontendMetadata
+      (\_ _ mode bindings localMap exports source -> resolve mode bindings localMap exports source)
+      (\mode modules bindings resolved _ -> complete mode modules bindings resolved);
+  resolveModuleRowsWithFrontend externalFrontend resolve complete allocate stable (CrateResolution mode modules localMap exports allEntities) = do {
            let { bindings = resolveNamesWithKey stable (allocate modules allEntities);
                  symbols = bindingSymbols bindings };
            ensure (M.size (Dependency.symbolKeyIndex symbols) == V.count (Dependency.symbolNodes symbols))
              "duplicate stable declaration identity";
-           resolved <- mapM (resolve mode bindings localMap exports) modules;
-           Right (complete mode modules bindings resolved)
+           (,,,) ctx ownFixities ownSynonyms crateFrontend <-
+             prepareCrateFrontend mode externalFrontend bindings localMap exports modules;
+           resolved <- mapM (resolve ctx ((,) ownFixities ownSynonyms) mode bindings localMap exports) modules;
+           Right (complete mode modules bindings resolved crateFrontend)
          };
   linkModules :: PreludeMode -> [] SourceModule -> Either String LinkedModule;
   linkModules mode supplied = mapEither fst (linkModulesUsing Surface.bindResolvedExpr Surface.closeResolvedInstance mode supplied);

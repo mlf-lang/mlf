@@ -8,7 +8,7 @@ module Bootstrap.Layout where {
   import Bootstrap.Std;
   import Bootstrap.Lexer;
   data LayoutKind = LayoutTop | LayoutBlock | LayoutBindings | LayoutGuards | LayoutExpression | LayoutDo;
-  data LayoutMark = LetMark | IfMark | CaseMark;
+  data LayoutMark = LetMark | IfMark | CaseMark | FixityMark;
   data Frame = Layout LayoutKind Int | Explicit String | Marker LayoutMark Int;
   data Pending = Open LayoutKind | AfterLet Int;
   layoutTokens :: Bool -> String -> String -> Either String Scanned;
@@ -285,14 +285,21 @@ module Bootstrap.Layout where {
               then (:) (Marker IfMark (tokenColumn token)) frames
               else if (isHaskellSurfaceSyntax syntax && eqString text "case")
                    then (:) (Marker CaseMark (tokenColumn token)) frames
-                   else frames;
+                   else if (isMlfHaskellSyntax syntax && elem eqString text ["infix","infixl","infixr"])
+                        then (:) (Marker FixityMark (tokenColumn token)) frames
+                        else frames;
+  dropFixity :: [] Frame -> [] Frame;
+  dropFixity frames = case frames of {
+    (:) (Marker FixityMark _) rest -> dropFixity rest;
+    _ -> frames
+  };
   -- An equation's where can immediately follow the final statement or
   -- alternative of an implicit RHS block, even on the same source line.
-  closeRhsBlocks frames = case frames of {
+  closeRhsBlocks frames = case dropFixity frames of {
     (:) (Layout LayoutExpression _) rest -> closeRhsBlock rest;
     (:) (Layout LayoutDo _) rest -> closeRhsBlock rest;
     (:) (Layout LayoutGuards _) rest -> closeRhsBlock rest;
-    _ -> (,) "" frames
+    cleaned -> (,) "" cleaned
   };
   closeRhsBlock rest = case closeRhsBlocks rest of {
     (,) prefix outer -> (,) ("}" ++ prefix) outer
@@ -326,6 +333,10 @@ module Bootstrap.Layout where {
                  ((not continued || guardSeparator kind text) && not (eqString previous ";" || eqString previous "{")))
              then (,) ";" frames
              else (,) "" frames;
+      (:) (Marker FixityMark indent) rest ->
+        if ((column <= indent) && not (eqString previous ","))
+        then offside text column False previous rest
+        else (,) "" frames;
       (:) (Marker _ indent) rest ->
         if ((column <= indent) && not continued)
         then offside text column continued previous rest
@@ -336,11 +347,11 @@ module Bootstrap.Layout where {
     LayoutGuards -> eqString text "|";
     _ -> False
   };
-  writtenSeparator syntax frames following = case frames of {
+  writtenSeparator syntax frames following = case dropFixity frames of {
     (:) (Layout LayoutBindings _) ((:) (Marker LetMark _) outer) ->
       if isMlfHaskellSyntax syntax && inDoBlock outer && not (nextLocalDeclaration following)
-      then (,) "}" outer else closeGuardSeparator frames;
-    _ -> closeGuardSeparator frames
+      then (,) "}" outer else closeGuardSeparator (dropFixity frames);
+    cleaned -> closeGuardSeparator cleaned
   };
   inDoBlock frames = case frames of {
     (:) (Layout LayoutDo _) _ -> True;
@@ -352,7 +363,10 @@ module Bootstrap.Layout where {
   -- skipping balanced pattern delimiters and stopping at the next offside.
   nextLocalDeclaration tokens = case tokens of {
     [] -> False;
-    (:) first _ -> let {
+    (:) first _ ->
+      if elem eqString (tokenText first) ["infix","infixl","infixr"]
+      then True
+      else let {
       headTokens depth input = case input of {
         [] -> False;
         (:) t rest -> let { s = tokenText t } in
@@ -406,6 +420,11 @@ module Bootstrap.Layout where {
       CaseMark ->
         case b of {
           CaseMark -> True;
+          _ -> False
+        };
+      FixityMark ->
+        case b of {
+          FixityMark -> True;
           _ -> False
         }
     };

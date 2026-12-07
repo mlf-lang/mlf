@@ -2664,15 +2664,33 @@ module MLF.Tests.SharedFrontend where {
     mlfInt "(-1 + 2) + (- 1)" 0;
     mlfInt "(-) 1 4" (-3);
     mlfTypeError "(\\x -> -x) (2.5 :: Double)";
-    let { parseExpr = P.parseExprWithProfile MlfHaskellV1 "script.emlf" };
-    check "prefix minus encloses multiplication" (case parseExpr "-x * y" of {
+    let {
+      parseExpr = P.parseExprWithProfile MlfHaskellV1 "script.emlf";
+      primScope = case Modules.standaloneBuiltinScope [] of {
+        Right ((,,) _ env _) -> env;
+        Left _ -> Modules.emptyInterface
+      };
+      resolveMlfExpr text = do {
+        parsed <- parseExpr text;
+        Modules.resolveMlfInfixExpr
+          (Modules.union primScope
+             (Modules.interface [Modules.Entity "Test" "x" Modules.Value, Modules.Entity "Test" "y" Modules.Value]))
+          Modules.builtinEntityFixities parsed
+      }
+    };
+    check "prefix minus encloses multiplication" (case resolveMlfExpr "-x * y" of {
       Right (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SApp (SApp (SCallSite "*" _ _) _) _)) -> True;
       _ -> False });
-    check "negative Double literal keeps its sign bit" (case parseExpr "-0.0" of {
+    check "parenthesized prefix minus stays inside multiplication" (case resolveMlfExpr "(-x) * y" of {
+      Right (SApp (SApp (SCallSite "*" _ _) (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) _)) _) -> True;
+      _ -> False });
+    check "negative Double literal keeps its sign bit" (case resolveMlfExpr "-0.0" of {
       Right (SDoubleLit d) -> doubleToBits d == (-9223372036854775808); _ -> False });
-    check "negative fractional exponent" (case parseExpr "-2.5e-2" of {
+    check "negative fractional exponent" (case resolveMlfExpr "-2.5e-2" of {
       Right (SDoubleLit d) -> eqDouble d (negateDouble 0.025); _ -> False });
-    check "prefix sign boundaries" (all (\text -> isLeft (parseExpr text)) ["x * -y","x + -y","+1"]);
+    check "prefix sign boundaries"
+      (all (\text -> isLeft (resolveMlfExpr text)) ["x * -y","x + -y","- - x","+1"] &&
+       all (\text -> isRight (resolveMlfExpr text)) ["x * (-y)","x + (-y)","- (- x)","x $ -y","x == -1"]);
     check "shared prefix minus boundary" (all reject ["main = -1","main = (-2.5)","main = (-1, 2)"])
   };
   mlfWhereChecks = do {
@@ -2768,22 +2786,41 @@ module MLF.Tests.SharedFrontend where {
     check "shared bounded ranges remain excluded" (all reject ["main = [1..3]","main = [1,3..5]"])
   };
   mlfFixityChecks = let {
-    -- Independently tabulate the contract, then inspect the parser tree for
-    -- every pair. A negative direction associates left, zero is non-associative.
+    -- Independently tabulate the contract, then inspect the post-resolution
+    -- tree for every pair. A negative direction associates left, zero is
+    -- non-associative.
     levels = [(,,) 9 1 ["."],(,,) 9 (-1) ["%%"],(,,) 7 (-1) ["*","/","%"],
       (,,) 6 (-1) ["+","-"],(,,) 6 1 ["<>"],(,,) 5 1 [":","++"],
       (,,) 4 0 ["==","/=","<","<=",">",">="],(,,) 4 (-1) ["<$>","<*>","<$","*>","<*"],
       (,,) 3 1 ["&&"],(,,) 2 1 ["||"],(,,) 1 (-1) [">>=",">>"],(,,) 0 1 ["$"]];
     operators = concatMap (\((,,) p d ns) -> map (\n -> (,,) (p :: Int) (d :: Int) n) ns) levels;
+    primScope = case Modules.standaloneBuiltinScope [] of {
+      Right ((,,) _ env _) -> env;
+      Left _ -> Modules.emptyInterface
+    };
+    customDot = Modules.Entity "Test" "." Modules.Value;
+    customPct = Modules.Entity "Test" "%%" Modules.Value;
+    customSemi = Modules.Entity "Test" "<>" Modules.Value;
+    customFmap = Modules.Entity "Test" "<$>" Modules.Value;
+    testEnv = Modules.union primScope
+      (Modules.interface [customDot, customPct, customSemi, customFmap,
+        Modules.Entity "Test" "a" Modules.Value,
+        Modules.Entity "Test" "b" Modules.Value,
+        Modules.Entity "Test" "c" Modules.Value]);
+    testFixities = M.union Modules.compareEntity
+      (M.fromList Modules.compareEntity
+         [(,) customDot (InfixRight 9), (,) customSemi (InfixRight 6), (,) customFmap (InfixLeft 4)])
+      Modules.builtinEntityFixities;
     agrees ((,,) p d op) ((,,) q e next) = let {
       expected = if p > q then (-1) else if p < q then 1 else if d == e then d else 0
-    } in case P.parseExprWithProfile MlfHaskellV1 "fixity" ("a " ++ op ++ " b " ++ next ++ " c") of {
+    } in case bindEither (P.parseExprWithProfile MlfHaskellV1 "fixity" ("a " ++ op ++ " b " ++ next ++ " c"))
+           (Modules.resolveMlfInfixExpr testEnv testFixities) of {
       Left _ -> expected == 0;
       Right (SApp (SApp _ (SApp (SApp _ _) _)) _) -> expected == (-1);
       Right (SApp (SApp _ _) (SApp (SApp _ _) _)) -> expected == 1;
       _ -> False
     }
-  } in check "fixed MLF operator table and all pairwise associativity conflicts"
+  } in check "scoped MLF operator table and all pairwise associativity conflicts"
     (all (\a -> all (agrees a) operators) operators);
   mlfOperatorChecks = do {
     mlfFixityChecks;
@@ -2793,7 +2830,8 @@ module MLF.Tests.SharedFrontend where {
     mlfScriptInt "a %% b = a - b\n(%%) 10 1 %% 2" 7;
     mlfInt "(.) f g x = f (g x)\n((+ 2) . (10 -)) 3" 9;
     mlfInt "let { section0 = 40 } in (section0 +) 2" 42;
-    mlfInt "let { (+) a b = a - b } in (10 + 3) - ((+) 10 3) + ((10 +) 3)" (-7);
+    mlfInt "let { (+) a b = a - b } in (10 + 3) - ((+) 10 3) + ((10 +) 3)" 7;
+    mlfInt "let { infixl 6 +; (+) a b = a - b } in (10 + 3) - ((+) 10 3) + ((10 +) 3)" (-7);
     mlfInt "let { (-) a b = 100 } in (\\x -> -x) 2" (-2);
     mlfInt "case ((: []) 2, (1 :) []) of { ([a],[b]) -> a+b; _ -> 0 }" 3;
     mlfInt "(1 * 2 +) 40" 42;
@@ -2808,22 +2846,53 @@ module MLF.Tests.SharedFrontend where {
     check "number-dot adjacency stays confined to MLF"
       (all (\s -> isLeft (Lexer.scanValidatedSharedTokens "Example.hs" s))
          ["1.x","1. x","(1.)","1.5.x"] && isLeft (mlfParse "main = 1x"));
-    let { parseExpr = P.parseExprWithProfile MlfHaskellV1 "p" };
-    check "qualified operator span and dotted leaf" (case parseExpr "f M.. g" of {
+    let {
+      parseExpr = P.parseExprWithProfile MlfHaskellV1 "p";
+      primScope = case Modules.standaloneBuiltinScope [] of {
+        Right ((,,) _ env _) -> env;
+        Left _ -> Modules.emptyInterface
+      };
+      mDot = Modules.Entity "M" "." Modules.Value;
+      mPct = Modules.Entity "M" "%%" Modules.Value;
+      tDot = Modules.Entity "Test" "." Modules.Value;
+      tPct = Modules.Entity "Test" "%%" Modules.Value;
+      tSemi = Modules.Entity "Test" "<>" Modules.Value;
+      tFmap = Modules.Entity "Test" "<$>" Modules.Value;
+      checkEnv = Modules.union primScope
+        (Modules.union
+           (Modules.qualify "M" (Modules.interface [mDot, mPct]))
+           (Modules.interface [tDot, tPct, tSemi, tFmap,
+             Modules.Entity "Test" "a" Modules.Value, Modules.Entity "Test" "b" Modules.Value,
+             Modules.Entity "Test" "c" Modules.Value, Modules.Entity "Test" "f" Modules.Value,
+             Modules.Entity "Test" "g" Modules.Value, Modules.Entity "Test" "x" Modules.Value]));
+      checkFixities = M.union Modules.compareEntity
+        (M.fromList Modules.compareEntity
+           [(,) tDot (InfixRight 9), (,) mDot (InfixRight 9),
+            (,) tSemi (InfixRight 6), (,) tFmap (InfixLeft 4)])
+        Modules.builtinEntityFixities;
+      resolveExpr text = bindEither (parseExpr text) (Modules.resolveMlfInfixExpr checkEnv checkFixities)
+    };
+    check "qualified operator span and dotted leaf" (case resolveExpr "f M.. g" of {
       Right (SApp (SApp (SCallSite "." (SourceSpan _ _ "p" 1 3 1 6) (SVar "M..")) _) _) -> True; _ -> False });
-    check "prefix and section preserve the actual operator spelling" (case (,) (parseExpr "(A.B.<.>)") (parseExpr "(M.%% 3)") of {
+    check "prefix and section preserve the actual operator spelling" (case (,) (parseExpr "(A.B.<.>)") (resolveExpr "(M.%% 3)") of {
       (,) (Right (SCallSite "<.>" (SourceSpan _ _ _ 1 2 1 9) (SVar "A.B.<.>")))
         (Right (SLam _ _ (SApp (SApp (SCallSite "%%" (SourceSpan _ _ _ 1 2 1 6) (SVar "M.%%")) _) _))) -> True; _ -> False });
     check "ordinary and qualified dots" (all (\s -> isRight (parseExpr s))
       ["Just . f", "M.f", "(M.<$>)","(M..)","x M.<$> y","(1 M.%%)","((1+2) *)"]);
-    check "ambiguous operators and malformed sections" (all (\s -> isLeft (parseExpr s))
-      ["a <> b + c","a + b <> c","a < b < c","a <$> b == c","a . b %% c",
-       "(1 + 2 *)","(* 1 + 2)","(->)","(=>)","(..)","(:+:)","a `mod` b"]);
+    check "ambiguous operators and malformed sections"
+      (all (\s -> isLeft (resolveExpr s))
+         ["a <> b + c","a + b <> c","a < b < c","a <$> b == c","a . b %% c",
+          "(1 + 2 *)","(* 1 + 2)","(- x *)","(* - x)","(+ 1 + 2)","(1 : 2 :)","(1 == 2 ==)"] &&
+       all (\s -> isRight (resolveExpr s))
+         ["((1 + 2) *)","(* (1 + 2))","((- x) *)","(- x +)","(* (- x))","($ - x)","(+ 1 * 2)","(++ \"a\" ++ \"b\")","(1 * 2 +)"] &&
+       all (\s -> isLeft (parseExpr s))
+         ["(->)","(=>)","(..)","(:+:)","a `mod` b"]);
     check "operator layout continuations" (all (\s -> isRight (mlfParse s))
       ["f a = a\n  %% 2", "f a = a %%\n  2"] &&
       all (\s -> isLeft (mlfParse s)) ["f a = a\n%% 2","f a = a %%\n2"]);
-    check "source-only declaration boundary" (all (\s -> isLeft (mlfParse s))
-      ["infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int","newtype N = N Int","data R = R { field :: Int }"]);
+    check "source-only declaration boundary"
+      (all (\s -> isLeft (mlfParse s)) ["newtype N = N Int","data R = R { field :: Int }"] &&
+       all reject ["infixl 6 %%","infixr 9 .","infix 4 <>","type Alias = Int"]);
     check "shared operators and fixities stay fixed" (all reject
       ["main = (1 +)","main = (+ 1)","a %% b = a","main = f . g","main = a <> b","main = a <$> b"]);
     let { lib = M.singleton "Ops" ((,) "Ops.emlf" (mlfHeader ++ "module Ops where { x %% y = x - y; (.) f g x = f (g x) }"));
@@ -3628,6 +3697,268 @@ module MLF.Tests.SharedFrontend where {
       (reject "f x | x > 0 = 1 | otherwise = 2\nmain = f 1" &&
        isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nchoose x | x > 0 = x\nmain = choose 1\n"))
   };
+  mlfWaveF2Pr2Checks :: IO ();
+  mlfWaveF2Pr2Checks = let {
+    parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+    compileWith mode mods text = C.compileModulesWithPrelude mode mods "Main.emlf" (mlfHeader ++ text);
+    containsText needle haystack =
+      let {
+        nLen = stringLength needle;
+        hLen = stringLength haystack;
+        scan i =
+          if i + nLen > hLen then False
+          else if Lexer.textStartsAt haystack i needle then True
+          else scan (i + 1)
+      } in scan 0;
+    expectPhase label mode mods text wantPhase needle = do {
+      result <- compileWith mode mods text;
+      case result of {
+        Left (CompileError p message) ->
+          check (label ++ " (" ++ message ++ ")")
+            (eqString (showPhase p) (showPhase wantPhase) &&
+             (eqString needle "" || containsText needle message));
+        Right _ -> check (label ++ " unexpectedly succeeded") False
+      }
+    };
+    showPhase p = case p of {
+      Parsing -> "Parsing";
+      ModuleResolution -> "ModuleResolution";
+      Inference -> "Inference";
+      _ -> "Other"
+    }
+  } in do {
+    -- 1. Scoped top-level, class, where, let, do-let and list-comp-let fixities (including offside layout)
+    mlfScriptInt "infixr 6 <+>\na <+> b = a - b\n10 <+> 5 <+> 1" 6;
+    mlfScriptInt "infixl 6 <+>\na <+> b = a - b\n10 <+> 5 <+> 1" 4;
+    mlfScriptInt "infixr <+>\na <+> b = a - b\n10 <+> 5 <+> 1" 6;
+    mlfScriptInt "infixl 6 <+>,\n  <*>\na <+> b = a - b\na <*> b = a + b\n10 <+> 5 <*> 2" 7;
+    mlfScriptInt "infixr 5 <+>\na <+> b = a - b\n10 - 6 <+> 2 <+> 1" 3;
+    mlfScriptInt "infixr 7 <+>\na <+> b = a - b\n10 - 6 <+> 2 <+> 1" 5;
+    mlfScriptInt "class Combine a where\n  infixr 6 <+>\n  (<+>) :: a -> a -> a\ninstance Combine Int where\n  a <+> b = a - b\n(10 :: Int) <+> 5 <+> 1" 6;
+    mlfScriptInt "f x = 10 <+> 5 <+> x\n  where\n    infixr 6 <+>\n    a <+> b = a - b\nf 1" 6;
+    mlfScriptInt "f x | 10 <+> 5 <+> x == 6 = 42 | otherwise = 0\n  where\n    infixr 6 <+>\n    a <+> b = a - b\nf 1" 42;
+    mlfScriptInt "main = let\n  infixr 6 <+>\n  a <+> b = a - b\n  in 10 <+> 5 <+> 1\nmain" 6;
+    mlfScriptInt "main = let\n  a <+> b = a - b\n  infixr 6 <+>\n  in 10 <+> 5 <+> 1\nmain" 6;
+    mlfScriptInt "let { infixr 6 <+>; ((<+>), y) = (\\a b -> a - b, 1) } in 10 <+> 5 <+> y" 6;
+    mlfScriptInt "data Id a = Id a\ninstance Functor Id where { fmap f (Id x) = Id (f x) }\ninstance Applicative Id where { pure = Id; (<*>) (Id f) (Id x) = Id (f x) }\ninstance Monad Id where { (>>=) (Id x) f = f x }\ncase (do\n  let\n    infixr 6 <+>\n    a <+> b = a - b\n  pure (10 <+> 5 <+> 1)) of { Id n -> n }" 6;
+    mlfScriptInt "data Id a = Id a\ninstance Functor Id where { fmap f (Id x) = Id (f x) }\ninstance Applicative Id where { pure = Id; (<*>) (Id f) (Id x) = Id (f x) }\ninstance Monad Id where { (>>=) (Id x) f = f x }\ncase (do { let { infixr 6 <+>; a <+> b = a - b }; pure (10 <+> 5 <+> 1) }) of { Id n -> n }" 6;
+    mlfScriptInt "data Id a = Id a\ninstance Functor Id where { fmap f (Id x) = Id (f x) }\ninstance Applicative Id where { pure = Id; (<*>) (Id f) (Id x) = Id (f x) }\ninstance Monad Id where { (>>=) (Id x) f = f x }\ncase (do\n  let a <+> b = a - b; infixr 6 <+>\n  pure (10 <+> 5 <+> 1)) of { Id n -> n }" 6;
+    mlfScriptInt "case [10 <+> 5 <+> x | x <- [1], let { infixr 6 <+>; a <+> b = a - b }] of { [n] -> n; _ -> 0 }" 6;
+
+    -- 2. P0-1: pendingFixities isolation across nested lets + local shadowing resets to InfixLeft 9
+    mlfScriptInt
+      ("main = let\n" ++
+       "  infixr 6 <+>\n" ++
+       "  x = let { (<+>) p q = p - q } in 10 <+> 5 <+> 1\n" ++
+       "  a <+> b = a - b\n" ++
+       "  in (10 <+> 5 <+> 1) * 10 + x\nmain") 64;
+    mlfScriptInt
+      ("infixr 6 <+>\n" ++
+       "a <+> b = a - b\n" ++
+       "outerVal = 10 <+> 5 <+> 1\n" ++
+       "innerLet = let { (<+>) a b = a - b } in 10 <+> 5 <+> 1\n" ++
+       "innerLam = (\\(<+>) -> 10 <+> 5 <+> 1) (\\a b -> a - b)\n" ++
+       "outerVal * 100 + innerLet * 10 + innerLam") 644;
+    mlfScriptInt "let { infixl 5 -; (-) a b = subInt a b } in 10 - 5" 5;
+    noPrelLocal <- compileWith NoImplicitPrelude M.empty "data Tree a = Leaf a | Node (Tree a) (Tree a)\nlet { infixr 6 <+>; a <+> b = Node a b } in case Leaf 10 <+> Leaf 5 <+> Leaf 1 of { Node (Leaf a) (Node (Leaf _) (Leaf _)) -> a; _ -> 0 }";
+    case noPrelLocal of {
+      Right compiled -> groundLocalInt "headless standalone NoImplicitPrelude local infixr + ADT" (C.compiledTerm compiled) 10;
+      Left err -> check ("headless standalone NoImplicitPrelude local infixr + ADT: " ++ C.prettyError err) False
+    };
+    mlfScriptInt "data Pair a b = Pair a b\nlet { f x = 10 <+> 5 <+> x where { infixr 6 <+>; a <+> b = a - b } } in case Pair (f 1) 0 of { Pair n _ -> n }" 6;
+
+    -- 3. Invalid fixity declarations rejected (H2010 4.4.2)
+    expectPhase "fixity precedence > 9 rejected" ImplicitPrelude M.empty "infixl 10 <+>\na <+> b = a\n1 <+> 2" Parsing "between 0 and 9";
+    expectPhase "negative fixity precedence rejected" ImplicitPrelude M.empty "infixl -1 <+>\na <+> b = a\n1 <+> 2" Parsing "between 0 and 9";
+    expectPhase "duplicate top-level fixity rejected" ImplicitPrelude M.empty "infixl 6 <+>\ninfixr 6 <+>\na <+> b = a\n1 <+> 2" ModuleResolution "duplicate fixity";
+    expectPhase "duplicate class + top-level fixity rejected" ImplicitPrelude M.empty
+      "class C a where { infixl 6 <+>; (<+>) :: a -> a -> a }\ninfixr 6 <+>\ninstance C Int where { a <+> b = a }\n(1 :: Int) <+> 2" ModuleResolution "duplicate fixity";
+    expectPhase "class fixity for non-method rejected" ImplicitPrelude M.empty
+      "a <+> b = a\nclass C a where { infixl 6 <+>; f :: a -> a }\n1 <+> 2" Parsing "undeclared method";
+    expectPhase "orphan top-level fixity for imported operator rejected" ImplicitPrelude M.empty
+      "infixr 6 +\n1 + 2" ModuleResolution "undeclared operator";
+    expectPhase "orphan top-level fixity for list cons rejected" ImplicitPrelude M.empty
+      "infixl 5 :\n1 : []" ModuleResolution "undeclared operator";
+    expectPhase "orphan local fixity rejected" ImplicitPrelude M.empty
+      "let { infixl 6 <+>; x = 1 } in x" Parsing "undeclared local operator";
+    expectPhase "duplicate local fixity rejected" ImplicitPrelude M.empty
+      "let { infixl 6 <+>; infixr 6 <+>; a <+> b = a } in 1 <+> 2" Parsing "duplicate fixity";
+    expectPhase "fixity in instance declaration rejected" ImplicitPrelude M.empty
+      "class C a where { (<+>) :: a -> a -> a }\ninstance C Int where { infixr 6 <+>; a <+> b = a }\n(1 :: Int) <+> 2" Parsing "instance";
+    expectPhase "non-associative custom operator chain rejected" ImplicitPrelude M.empty
+      "infix 4 ===\na === b = a == b\n1 === 2 === 3" ModuleResolution "ambiguous";
+    expectPhase "equal-precedence mixed associativity rejected" ImplicitPrelude M.empty
+      "infixl 6 <+>\ninfixr 6 <*>\na <+> b = a + b\na <*> b = a * b\n1 <+> 2 <*> 3" ModuleResolution "ambiguous";
+
+    -- 4. SInfixPatternChain resolution check
+    let {
+      patChain = SInfixPatternChain (SDefaultPattern (Just "a"))
+        [(,) ":" (SDefaultPattern (Just "b")), (,) ":" (SDefaultPattern (Just "xs"))]
+    };
+    check "SInfixPatternChain resolves right-associatively for :"
+      (case Modules.resolveFixityPattern Modules.emptyInterface Modules.builtinEntityFixities patChain of {
+        Right (SNestedPattern ":" [SDefaultPattern (Just "a"), SConstructorPattern ":" [Just "b", Just "xs"]]) -> True;
+        _ -> False
+      });
+
+    -- 5. Type synonyms: basic, higher-kinded, over-application, diamond, Datatype Field + deriving Eq, alpha-renaming
+    mlfScriptInt "type IntAlias = Int\nf :: IntAlias -> IntAlias\nf x = x + 1\nf 41" 42;
+    mlfScriptInt "type Pair a = (a, a)\nsumPair :: Pair Int -> Int\nsumPair (a, b) = a + b\nsumPair (20, 22)" 42;
+    mlfScriptInt "type Apply (f :: * -> *) a = f a\ndata Box a = Box a\nunbox :: Apply Box Int -> Int\nunbox (Box n) = n\nunbox (Box 42)" 42;
+    mlfScriptInt "type Id a = a\ndata Maybe a = Nothing | Just a\nf :: Id Maybe Int -> Int\nf (Just n) = n\nf Nothing = 0\nf (Just 42)" 42;
+    mlfScriptInt "type Pair2 = (,)\nf :: Pair2 Int Int -> Int\nf (a, b) = a + b\nf (12, 30)" 42;
+    mlfScriptInt "type A = Int\ntype B = (A, A)\ntype C = (B, B)\nf :: C -> Int\nf ((a, b), (c, d)) = a + b + c + d\nf ((10, 11), (12, 9))" 42;
+    mlfScriptInt "type MyInt = Int\ntype Pair a = (a, a)\ndata Wrap a = Wrap MyInt (Pair a) deriving Eq\nif Wrap 1 (2, 3) == Wrap 1 (2, 3) then (if Wrap 1 (2, 3) == Wrap 1 (2, 4) then 0 else 42) else 0" 42;
+    mlfScriptInt "type Endo a = a -> a\ntype Poly = forall a. a -> a\ndata Runner a = Runner (Endo a) Poly\nrun :: Runner Int -> Int\nrun (Runner f g) = f (g 40)\nrun (Runner (\\x -> x + 2) (\\y -> y))" 42;
+    mlfScriptInt "type ApplyTo a = forall b. (a -> b) -> b\nwrap :: forall b. b -> ApplyTo b\nwrap x = \\k -> k x\nwrap 41 (\\n -> n + 1)" 42;
+    mlfScriptInt "type Bounded a = forall (b >= a). b -> a\nuseBounded :: forall b. b -> Bounded b\nuseBounded x = \\_ -> x\nuseBounded (42 :: Int) (0 :: Int)" 42;
+    mlfScriptInt "type MyInt = Int\nf (x :: MyInt) = x + 1\n(\\ (y :: MyInt) -> f y) 41" 42;
+
+    -- 6. Type synonym negative rules (cycles, partial application, MLF 5 hard rules, member lists)
+    expectPhase "direct type synonym cycle rejected" ImplicitPrelude M.empty
+      "type Loop = [Loop]\n42" ModuleResolution "cyclic type synonym";
+    expectPhase "mutual type synonym cycle rejected" ImplicitPrelude M.empty
+      "type A = B\ntype B = A\n42" ModuleResolution "cyclic type synonym";
+    expectPhase "partial application of type synonym rejected" ImplicitPrelude M.empty
+      "type Pair a b = (a, b)\ndata Proxy (f :: * -> *) = Proxy\nx :: Proxy (Pair Int)\nx = Proxy\n42" ModuleResolution "partially applied";
+    expectPhase "H2010 partial synonym as arg to another synonym rejected" ImplicitPrelude M.empty
+      "type Apply2 (f :: * -> * -> *) x y = f x y\ntype Pair a b = (a, b)\nf :: Apply2 Pair Int Int -> Int\nf (a, b) = a + b\nf (1, 2)" ModuleResolution "partially applied";
+    expectPhase "qualified type (=>) in type synonym RHS rejected" ImplicitPrelude M.empty
+      "type EqFun a = Eq a => a -> Bool\n42" ModuleResolution "qualified types";
+    expectPhase "standalone bot in type synonym RHS rejected" ImplicitPrelude M.empty
+      "type BotAlias = bot\n42" ModuleResolution "bottom type";
+    expectPhase "rigid bot bound in type synonym RHS rejected" ImplicitPrelude M.empty
+      "type RigidBot = forall (a = bot). a\n42" ModuleResolution "bottom type";
+    expectPhase "exists in type synonym RHS rejected" ImplicitPrelude M.empty
+      "type Ex = exists a. a\n42" Parsing "";
+    expectPhase "unbound type variable in type synonym RHS rejected" ImplicitPrelude M.empty
+      "type Bad a = b\n42" ModuleResolution "unbound type variable";
+    expectPhase "bounded forall from type synonym in DataDecl Field rejected" ImplicitPrelude M.empty
+      "type Bnd = forall (a >= Int -> Int). a -> a\ndata Box = Box Bnd\n42" ModuleResolution "bounded quantifier";
+    expectPhase "rigid forall from type synonym in DataDecl Field rejected" ImplicitPrelude M.empty
+      "type Rig = forall (a = Int). a -> a\ndata Box = Box Rig\n42" ModuleResolution "rigid quantifier";
+    expectPhase "bare type synonym as outermost instance head rejected" ImplicitPrelude M.empty
+      "type PairInt = (Int, Int)\nclass Tag a where { tag :: a -> Int }\ninstance Tag PairInt where { tag _ = 1 }\n42" ModuleResolution "outermost instance head";
+    expectPhase "type synonym export with (..) member list rejected" ImplicitPrelude M.empty
+      "module M (Alias(..)) where\ntype Alias = Int\nmain = 1" ModuleResolution "member list";
+    expectPhase "type synonym import with (..) member list rejected" ImplicitPrelude
+      (M.singleton "Def" ((,) "Def.emlf" (mlfHeader ++ "module Def (Alias) where\ntype Alias = Int\n")))
+      "module Main where\nimport Def (Alias(..))\nmain = 1" ModuleResolution "member list";
+    expectPhase "cross-module mutual type synonym cycle in same crate rejected" ImplicitPrelude
+      (M.singleton "CycB" ((,) "CycB.emlf" (mlfHeader ++ "module CycB where\nimport Main\ntype B = A\n")))
+      "module Main where\nimport CycB\ntype A = B\nmain = 1" ModuleResolution "cyclic type synonym";
+
+    -- 7. Cross-crate sealed .mlfci/.mlfco round-trip: A -> B (re-export) -> C (client) + private hiding + cross-crate instance head rejection
+    let {
+      crateASrc =
+        "module CrateA (Alias, Pair, (<+>), Combine(..), usePriv) where\n" ++
+        "import MLF.Primitive\n" ++
+        "type Priv = Int\n" ++
+        "type Alias = Priv\n" ++
+        "type Pair a = (a, a)\n" ++
+        "infixr 6 <+>\n" ++
+        "a <+> b = a - b\n" ++
+        "infixr 6 <^>\n" ++
+        "a <^> b = a - b\n" ++
+        "class Combine a where\n" ++
+        "  infixr 7 <**>\n" ++
+        "  (<**>) :: a -> a -> a\n" ++
+        "instance Combine Int where\n" ++
+        "  a <**> b = a - b\n" ++
+        "usePriv :: Alias -> Int\n" ++
+        "usePriv x = 10 <^> 5 <^> x\n";
+      crateBSrc =
+        "module CrateB (module CrateA) where\n" ++
+        "import CrateA\n";
+      crateCSrc =
+        "module Main where\n" ++
+        "import MLF.Primitive\n" ++
+        "import CrateB (Alias, Pair, (<+>), Combine(..), usePriv)\n" ++
+        "addPair :: Pair Alias -> Alias\n" ++
+        "addPair (a, b) = a + b\n" ++
+        "main = addPair (10 <+> 5 <+> 1, 10 <**> 5 <**> 1) + usePriv 1 + 24\n";
+      badInstSrc =
+        "module Main where\n" ++
+        "import CrateB (Alias)\n" ++
+        "class Tag a where { tag :: a -> Int }\n" ++
+        "instance Tag Alias where { tag x = x }\n" ++
+        "main = 1\n"
+    };
+    pBuiltin <- recursiveRight "builtin dependency for PR 2" Artifact.builtinPrelude;
+    let { pBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)] };
+    modA <- recursiveRight "parse CrateA" (parseMod "CrateA" crateASrc);
+    builtA <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateA" "" [modA] pBase;
+    rootA <- recursiveRight "compile CrateA" (mapLeft C.prettyError builtA);
+    let { objA = Session.rootObject rootA; ifaceA = Artifact.objectInterface objA; frontA = Artifact.crateFrontend ifaceA };
+    check "CrateA exports only public fixities and expanded public type synonyms"
+      (length (Modules.frontendFixities frontA) == 2 &&
+       length (Modules.frontendTypeSynonyms frontA) == 2 &&
+       not (any (\((,) e _) -> eqString (Modules.spelling e) "<^>") (Modules.frontendFixities frontA)));
+    textA <- recursiveRight "textual MLFCI-6 round-trip for CrateA" (Artifact.decodeInterface (Artifact.encodeInterface ifaceA));
+    check "CrateA textual metadata round-trip matches" (Artifact.sameInterface ifaceA textA);
+    wireAEncoded <- Storage.encode 3 [Structure.toStoredCrateInterfaceFields (Artifact.binaryInterfaceFields ifaceA)];
+    wireA <- recursiveRight "wire encode CrateA" wireAEncoded;
+    readBackA <- Artifact.decodeInterfaceBytes wireA;
+    admittedA <- recursiveRight "wire decode CrateA" readBackA;
+    check "CrateA wire metadata round-trip matches" (Artifact.sameInterface ifaceA admittedA);
+    modB <- recursiveRight "parse CrateB" (parseMod "CrateB" crateBSrc);
+    builtB <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateB" "" [modB] ((,) "/crateA.mlfci" admittedA : pBase);
+    rootB <- recursiveRight "compile CrateB" (mapLeft C.prettyError builtB);
+    let { objB = Session.rootObject rootB; ifaceB = Artifact.objectInterface objB };
+    modC <- recursiveRight "parse CrateC" (parseMod "Main" crateCSrc);
+    builtC <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "crateC" "Main" [modC]
+      [(,) "/crateB.mlfci" ifaceB, (,) "/crateA.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+    rootC <- recursiveRight "compile CrateC against transitive sealed imports" (mapLeft C.prettyError builtC);
+    linkedC <- recursiveRight "link CrateC -> CrateB -> CrateA"
+      (Artifact.linkObjects [Session.rootObject rootC, objB, objA, pBuiltin] "crateC");
+    groundLocalInt "transitive cross-crate fixities and type synonyms" linkedC 42;
+    modBadInst <- recursiveRight "parse cross-crate synonym instance" (parseMod "Main" badInstSrc);
+    badInstBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "badInst" "Main" [modBadInst]
+      [(,) "/crateB.mlfci" ifaceB, (,) "/crateA.mlfci" admittedA, (,) "/builtin/prelude.mlfci" (Artifact.objectInterface pBuiltin)];
+    check "cross-crate bare synonym as outermost instance head rejected"
+      (case badInstBuilt of {
+        Left (CompileError ModuleResolution msg) -> containsText "outermost instance head" msg;
+        _ -> False
+      });
+
+    -- 8. Legacy and shared syntax isolation
+    check "legacy syntax never interprets infix* or type as mlf-haskell-v1 declarations"
+      ((case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ninfixl 6 + 1\n" of {
+          Right m -> isEmptySourceFrontendDecls (Modules.sourceFrontendDecls m);
+          Left _ -> False
+        }) &&
+       (case P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\ntype T = Int\n1\n" of {
+          Right m -> isEmptySourceFrontendDecls (Modules.sourceFrontendDecls m);
+          Left _ -> False
+        }));
+    check "shared-haskell-v1 rejects top-level/local fixity and type synonym declarations"
+      (reject "infixl 6 +\nmain = 1" &&
+       reject "type T = Int\nmain = 1" &&
+       reject "main = let { infixl 6 <+>; a <+> b = a } in 1");
+
+    -- 9. Direct parseProgram -> compileProgram on mlf-haskell-v1 scripts (e.g. Snake rule checks)
+    let {
+      snakeStyleSrc = unlines
+        [ "-- mlf:syntax mlf-haskell-v1"
+        , "data Pair a b = Pair a b"
+        , "data Maybe a = Nothing | Just a"
+        , "f x y = if x == 1 && y == 2 then Pair x (y + 39) else Pair 0 0"
+        , "main = case f 1 2 of { Pair a b -> a + b }"
+        ];
+      primOnlySrc = unlines
+        [ "-- mlf:syntax mlf-haskell-v1"
+        , "main = 20 + 22"
+        ]
+    };
+    snakeProg <- recursiveRight "parseProgram mlf-haskell-v1 with local data & infix" (P.parseProgram "SnakeStyle.emlf" snakeStyleSrc);
+    snakeCompiled <- C.compileProgram snakeProg;
+    check "compileProgram resolves deferred mlf-haskell-v1 infix chains"
+      (case snakeCompiled of { Right _ -> True; Left _ -> False });
+    primProg <- recursiveRight "parseProgram primitive-only mlf-haskell-v1 script" (P.parseProgram "PrimOnly.emlf" primOnlySrc);
+    primCompiled <- C.compileProgram primProg;
+    check "compileProgram retains resolved infix AST when no Prelude rewrite is needed"
+      (case primCompiled of { Right _ -> True; Left _ -> False })
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -3641,6 +3972,7 @@ module MLF.Tests.SharedFrontend where {
       mlfWaveF1aChecks;
       mlfWaveF1bGuardChecks;
       mlfWaveF2Pr1Checks;
+      mlfWaveF2Pr2Checks;
       mlfIdentityChecks;
       mlfScopeChecks;
       mlfAuditChecks;
