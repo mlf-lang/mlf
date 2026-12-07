@@ -36,7 +36,7 @@ int main(int argc,char **argv){
  MlfValue *bottom=mlf_thunk(bad,NULL);
  MlfValue *err=mlf_prim1(USER_ERROR,bottom);
  MlfValue *action=mlf_prim2(IO_ERROR_WITH_STACK,err,bottom);
- assert(force(action)->tag==ACTION);
+ assert(mlf_untag(force(action))->tag==ACTION);
  assert(mlf_run(mlf_prim2(CATCH_IO_ERROR,action,mlf_closure(ignore,NULL)),1)==0);
  MlfEnv *fields=mlf_env_new(8);for(int i=0;i<8;i++)mlf_env_set(fields,i,bottom);
  MlfValue *lazy=mlf_prim2(PUSH_CALL_STACK,mlf_constructor_fields(7,fields),empty);

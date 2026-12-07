@@ -36,7 +36,7 @@ int main(int argc,char **argv) {
  /* Construction, pure return, and catching must not force a bottom message. */
  MlfValue *bottom=mlf_thunk(panic_thunk,NULL);
  MlfValue *unused=mlf_prim1(IO_ERROR,bottom);
- assert(force(unused)->tag==ACTION);
+ assert(mlf_untag(force(unused))->tag==ACTION);
  assert(mlf_run(ret(bottom),1)==0);
  action=mlf_prim2(CATCH_IO_ERROR,mlf_prim1(IO_ERROR,mlf_prim1(USER_ERROR,bottom)),mlf_closure(ignore,NULL));
  assert(mlf_run(action,1)==0);

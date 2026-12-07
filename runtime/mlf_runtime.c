@@ -133,6 +133,7 @@ static inline void mlf_wb_slot(void *owner, MlfValue **slot, MlfValue *val) {
 #define MLF_COMPLETION_WB_SLOT(owner, slot, val) mlf_wb_slot((owner), (slot), (val))
 #include "mlf_completion.h"
 static void gc_register_layout(void);
+static void gc_verify_static_alignment(void);
 static void nursery_init(void);
 static void *gc_integer_malloc(size_t size) {
     void *memory = GC_MALLOC_ATOMIC(size ? size : 1);
@@ -178,6 +179,7 @@ static void gc_start(void) {
     }
 #endif
     mp_set_memory_functions(gc_integer_malloc,gc_integer_realloc,gc_integer_free);
+    gc_verify_static_alignment();
     nursery_init();
 }
 #if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
@@ -334,8 +336,10 @@ KHASH_INIT(mlf_int, MlfValue *, MlfValue *, 1, integer_hash, integer_equal)
 #define tagged_equal(a,b) ((a) == (b))
 KHASH_INIT(mlf_tagged, MlfValue *, MlfValue *, 1, tagged_hash, tagged_equal)
 
-struct MlfValue {
-    Tag tag;
+typedef struct MlfObj MlfObj;
+
+struct MlfObj {
+    MLF_ALIGNAS(16) Tag tag;
     union {
         MlfValue *indirect;
         struct { MlfCode code; MlfEnv *env; } closure;
@@ -352,7 +356,13 @@ struct MlfValue {
         struct { MlfValue *array, *index, *entry; } array_write;
         int boolean;
         struct { size_t length; char *bytes; size_t *indices; } string;
-        struct { int64_t identity, arity; MlfEnv *fields; } constructor;
+        struct {
+            int64_t identity, arity;
+            union {
+                MlfEnv *fields;
+                MlfValue *wide_first;
+            };
+        } constructor;
         struct { int64_t identity; MlfValue *fields[2]; } packed;
         struct { Primitive identity; MlfEnv *arguments; } primitive;
         struct { Primitive operation; MlfValue *first, *second; } action;
@@ -362,28 +372,41 @@ struct MlfValue {
     } as;
 };
 
+/* Opaque external handle (MlfValue *) vs internal raw header (MlfObj *) boundary.
+ * Struct MlfValue is intentionally never defined so direct field dereference on
+ * MlfValue * fails at compile time. In ABI v8 (Commit 1), the tag/untag helpers
+ * are zero-overhead identity conversions; ABI v9 (Commit 2) enables Bit-3 WHNF
+ * canonical pointer tagging (base + 8) here. */
+static inline int is_immediate(const MlfValue *v) { return ((uintptr_t)v & 7u) != 0u; }
+static inline int is_whnf_fast(const MlfValue *v) { return ((uintptr_t)v & 7u) != 0u; }
+static inline MlfObj *mlf_untag(MlfValue *v) { return (MlfObj *)v; }
+static inline const MlfObj *mlf_untag_const(const MlfValue *v) { return (const MlfObj *)v; }
+static inline MlfValue *mlf_tag_whnf(MlfObj *o) { return (MlfValue *)o; }
+static inline MlfValue *mlf_tag_whnf_const(const MlfObj *o) { return (MlfValue *)(uintptr_t)o; }
+static inline MlfValue *mlf_tag_deferred(MlfObj *o) { return (MlfValue *)o; }
+
 /* A demanded closure application in generated code uses this ABI. */
 _Static_assert(CLOSURE == 5, "compact closure tag ABI");
 _Static_assert(CLOSURE_MULTI == 41, "compact multi-argument closure tag ABI");
-_Static_assert(offsetof(MlfValue, as.closure.code) == 8, "compact closure code ABI");
-_Static_assert(offsetof(MlfValue, as.closure.env) == 16, "compact closure environment ABI");
+_Static_assert(offsetof(MlfObj, as.closure.code) == 8, "compact closure code ABI");
+_Static_assert(offsetof(MlfObj, as.closure.env) == 16, "compact closure environment ABI");
 
 /* The compact code generator's guarded ASCII string path uses these fields.
  * It runs only after the operands have been evaluated at their original use. */
-_Static_assert(offsetof(MlfValue, as.string.length) == 8, "compact string length ABI");
-_Static_assert(offsetof(MlfValue, as.string.bytes) == 16, "compact string bytes ABI");
-_Static_assert(offsetof(MlfValue, as.string.indices) == 24, "compact string indices ABI");
+_Static_assert(offsetof(MlfObj, as.string.length) == 8, "compact string length ABI");
+_Static_assert(offsetof(MlfObj, as.string.bytes) == 16, "compact string bytes ABI");
+_Static_assert(offsetof(MlfObj, as.string.indices) == 24, "compact string indices ABI");
 
-/* Wide compact constructors keep MlfValue as their first real subobject.
- * Field zero uses its final pointer slot; the remaining fields follow it. */
+/* Wide compact constructors keep MlfObj as their first real subobject.
+ * Field zero uses its final pointer slot (wide_first); remaining fields follow. */
 typedef struct {
-    MlfValue value;
+    MlfObj value;
     MlfValue *remaining_fields[];
 } WideConstructor;
 _Static_assert(offsetof(WideConstructor, remaining_fields) == 32, "compact wide tail ABI");
-static MlfValue *wide_field(MlfValue *value, uint64_t index) {
-    return index ? ((WideConstructor *)value)->remaining_fields[index - 1]
-                 : (MlfValue *)value->as.constructor.fields;
+static MlfValue *wide_field(const MlfObj *value, uint64_t index) {
+    return index ? ((const WideConstructor *)value)->remaining_fields[index - 1]
+                 : value->as.constructor.wide_first;
 }
 
 static void gc_register_layout(void) {
@@ -393,22 +416,22 @@ static void gc_register_layout(void) {
      * Register before initialization/allocation; when GC_DEBUG or
      * GC_DEBUG_REPLACEMENT is enabled, account for collector debug headers. */
 #if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
-    GC_debug_register_displacement(sizeof(MlfValue));
+    GC_debug_register_displacement(sizeof(MlfObj));
     /* Generated field views can outlive the value pointer itself. */
-    GC_debug_register_displacement(offsetof(MlfValue, as.constructor.fields));
+    GC_debug_register_displacement(offsetof(MlfObj, as.constructor.fields));
 #else
-    GC_REGISTER_DISPLACEMENT(sizeof(MlfValue));
+    GC_REGISTER_DISPLACEMENT(sizeof(MlfObj));
     /* Generated field views can outlive the value pointer itself. */
-    GC_REGISTER_DISPLACEMENT(offsetof(MlfValue, as.constructor.fields));
+    GC_REGISTER_DISPLACEMENT(offsetof(MlfObj, as.constructor.fields));
 #endif
 }
 
 #define MLF_STACK_INLINE_CAP 16
 typedef struct Stack {
-    void **items;
+    MlfValue **items;
     size_t count, capacity;
     struct Stack *next;
-    void *inline_items[MLF_STACK_INLINE_CAP];
+    MlfValue *inline_items[MLF_STACK_INLINE_CAP];
 } Stack;
 /* Register auxiliary stacks so fatal IO/black-hole errors also release them. */
 static Stack *active_stacks;
@@ -491,48 +514,48 @@ void mlf_set_args(int32_t argc, char **argv) {
  * from aligned heap pointers. Integers outside the signed 63-bit range keep
  * their arbitrary-precision GMP representation. */
 _Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8, "native runtime requires a 64-bit ABI");
-_Static_assert(_Alignof(MlfValue) >= 8, "native tagged pointer alignment");
+_Static_assert(_Alignof(MlfObj) == 16, "native 16-byte object alignment");
+_Static_assert(sizeof(MlfObj) == 32 && sizeof(MlfObj) % 16 == 0, "managed value size ABI");
 _Static_assert(sizeof(Tag) == 4 && INDIRECT == 2 && CLOSURE == 5 &&
                HOLE < CLOSURE && BUSY < CLOSURE && THUNK < CLOSURE && APPLICATION < CLOSURE,
                "generated WHNF test tag ABI");
-_Static_assert(offsetof(MlfValue, tag) == 0 && offsetof(MlfValue, as.indirect) == 8,
+_Static_assert(offsetof(MlfObj, tag) == 0 && offsetof(MlfObj, as.indirect) == 8,
                "compact generated WHNF test offsets");
 _Static_assert(BUSY == 1 && INDIRECT == 2 && THUNK == 3 && CLOSURE == 5, "compact force tag ABI");
-_Static_assert(offsetof(MlfValue, tag) == 0 && offsetof(MlfValue, as.closure.code) == 8 && offsetof(MlfValue, as.closure.env) == 16, "compact force payload ABI");
-_Static_assert(offsetof(MlfValue, as.packed.identity) == 8, "constructor identity ABI");
-_Static_assert(offsetof(MlfValue, as.packed.fields) == 16, "constructor field ABI");
-_Static_assert(offsetof(MlfValue, as.constructor.fields) == 24, "general constructor environment ABI");
+_Static_assert(offsetof(MlfObj, tag) == 0 && offsetof(MlfObj, as.closure.code) == 8 && offsetof(MlfObj, as.closure.env) == 16, "compact force payload ABI");
+_Static_assert(offsetof(MlfObj, as.packed.identity) == 8, "constructor identity ABI");
+_Static_assert(offsetof(MlfObj, as.packed.fields) == 16, "constructor field ABI");
+_Static_assert(offsetof(MlfObj, as.constructor.fields) == 24 &&
+               offsetof(MlfObj, as.constructor.wide_first) == 24, "general constructor environment ABI");
 _Static_assert(offsetof(MlfEnv, slots) == 8, "environment slots ABI");
-_Static_assert(offsetof(MlfValue, as.floating) == 8, "Double payload ABI");
-_Static_assert(offsetof(MlfValue, as.int_array.length) == 8 &&
-               offsetof(MlfValue, as.double_array.length) == 8 &&
-               offsetof(MlfValue, as.byte_array.length) == 8, "array length ABI");
-_Static_assert(offsetof(MlfValue, as.int_array.cells) == 16 &&
-               offsetof(MlfValue, as.double_array.cells) == 16 &&
-               offsetof(MlfValue, as.byte_array.cells) == 16, "array storage ABI");
-_Static_assert(sizeof(MlfValue) == 32, "managed value size ABI");
+_Static_assert(offsetof(MlfObj, as.floating) == 8, "Double payload ABI");
+_Static_assert(offsetof(MlfObj, as.int_array.length) == 8 &&
+               offsetof(MlfObj, as.double_array.length) == 8 &&
+               offsetof(MlfObj, as.byte_array.length) == 8, "array length ABI");
+_Static_assert(offsetof(MlfObj, as.int_array.cells) == 16 &&
+               offsetof(MlfObj, as.double_array.cells) == 16 &&
+               offsetof(MlfObj, as.byte_array.cells) == 16, "array storage ABI");
 _Static_assert(CLOSURE_MULTI > CLOSURE, "multi-argument closure WHNF tag ABI");
-_Static_assert(offsetof(MlfValue, as.closure_multi.code) == 8 &&
-               offsetof(MlfValue, as.closure_multi.env) == 16 &&
-               offsetof(MlfValue, as.closure_multi.desc) == 24,
+_Static_assert(offsetof(MlfObj, as.closure_multi.code) == 8 &&
+               offsetof(MlfObj, as.closure_multi.env) == 16 &&
+               offsetof(MlfObj, as.closure_multi.desc) == 24,
                "multi-argument closure payload ABI");
 _Static_assert(sizeof(MlfMultiDesc) == 16 &&
                offsetof(MlfMultiDesc, arity) == 0 &&
                offsetof(MlfMultiDesc, enter) == 8,
                "multi-argument descriptor ABI");
-_Static_assert(STRING == 8 && offsetof(MlfValue, as.string.length) == 8 &&
-               offsetof(MlfValue, as.string.bytes) == 16 &&
-               offsetof(MlfValue, as.string.indices) == 24, "compact static string ABI");
+_Static_assert(STRING == 8 && offsetof(MlfObj, as.string.length) == 8 &&
+               offsetof(MlfObj, as.string.bytes) == 16 &&
+               offsetof(MlfObj, as.string.indices) == 24, "compact static string ABI");
 _Static_assert(sizeof(MlfRoots) == 24, "native roots ABI");
 #define SMALL_MIN (-(INT64_C(1) << 62))
 #define SMALL_MAX ((INT64_C(1) << 62) - 1)
-static int immediate(const void *p) { return ((uintptr_t)p & 7) != 0; }
 static int small_integer(const MlfValue *p) { return ((uintptr_t)p & 1) != 0; }
 static int64_t small_value(const MlfValue *p) { return (int64_t)(intptr_t)p >> 1; }
 static MlfValue *small(int64_t n) { return (MlfValue *)(uintptr_t)(((uint64_t)n << 1) | 1); }
 /* Both immediate and boxed language Ints carry exactly 64 signed bits. */
 static int64_t integer_payload(const MlfValue *p) {
-    return small_integer(p) ? small_value(p) : p->as.fixed_integer;
+    return small_integer(p) ? small_value(p) : mlf_untag_const(p)->as.fixed_integer;
 }
 /* This conversion is defined even where an unsigned-to-signed cast is not. */
 static int64_t integer_bits(uint64_t bits) {
@@ -620,7 +643,7 @@ enum {
 
 enum {
     FRESH_OLD_ENV = 1,
-    FRESH_OLD_THUNK_COMPACT = 2,
+    FRESH_OLD_COMPACT_ENV = 2,
     FRESH_OLD_CONSTRUCTOR_1 = 3,
     FRESH_OLD_CONSTRUCTOR_2 = 4,
     FRESH_OLD_CONSTRUCTOR_WIDE = 5,
@@ -631,7 +654,7 @@ enum {
 enum {
     WORK_VALUE = 1,
     WORK_ENV = 2,
-    WORK_THUNK_COMPACT = 3
+    WORK_COMPACT_ENV = 3
 };
 
 typedef struct NurseryBlock {
@@ -651,8 +674,18 @@ typedef struct RemSlotVec {
     size_t count, cap;
 } RemSlotVec;
 
+typedef struct RemEnv {
+    void *owner;
+    MlfEnv **slot;
+} RemEnv;
+
+typedef struct RemEnvVec {
+    RemEnv *data;
+    size_t count, cap;
+} RemEnvVec;
+
 typedef struct RemTableVec {
-    MlfValue **data;
+    MlfObj **data;
     size_t count, cap;
 } RemTableVec;
 
@@ -730,6 +763,7 @@ static void *nursery_stack_bottom;
 static GC_push_other_roots_proc prev_push_other_roots;
 
 static RemSlotVec remset, remset_next;
+static RemEnvVec remset_env, remset_env_next;
 static RemTableVec remset_tables, remset_tables_next;
 static FreshOldVec remset_fresh_old, remset_fresh_old_next;
 static WorkVec evac_worklist;
@@ -848,6 +882,22 @@ static void remset_push_vec(RemSlotVec *vec, void *owner, MlfValue **slot) {
     vec->data[vec->count++] = (RemSlot){owner, slot};
 }
 
+static void remset_env_push_vec(RemEnvVec *vec, void *owner, MlfEnv **slot) {
+    size_t scan = vec->count < 8 ? vec->count : 8;
+    for (size_t i = 0; i < scan; ++i) {
+        RemEnv *prev = &vec->data[vec->count - 1 - i];
+        if (prev->owner == owner && prev->slot == slot) return;
+    }
+    if (vec->count == vec->cap) {
+        size_t ncap = vec->cap ? vec->cap * 2 : 256;
+        RemEnv *ndata = (RemEnv *)raw_realloc(vec->data, ncap * sizeof(RemEnv));
+        if (!ndata) fail("out of memory");
+        vec->data = ndata;
+        vec->cap = ncap;
+    }
+    vec->data[vec->count++] = (RemEnv){owner, slot};
+}
+
 void mlf_wb_slot_slow(void *owner, MlfValue **slot, MlfValue *val) {
     if (MLF_UNLIKELY(!nursery_enabled)) return;
     if (is_movable_or_pinned_nursery_ptr(val) && !in_nursery(owner)) {
@@ -856,14 +906,14 @@ void mlf_wb_slot_slow(void *owner, MlfValue **slot, MlfValue *val) {
     }
 }
 
-static void remset_tables_push_vec(RemTableVec *vec, MlfValue *table) {
+static void remset_tables_push_vec(RemTableVec *vec, MlfObj *table) {
     size_t scan = vec->count < 8 ? vec->count : 8;
     for (size_t i = 0; i < scan; ++i) {
         if (vec->data[vec->count - 1 - i] == table) return;
     }
     if (vec->count == vec->cap) {
         size_t ncap = vec->cap ? vec->cap * 2 : 64;
-        MlfValue **ndata = (MlfValue **)raw_realloc(vec->data, ncap * sizeof(MlfValue *));
+        MlfObj **ndata = (MlfObj **)raw_realloc(vec->data, ncap * sizeof(MlfObj *));
         if (!ndata) fail("out of memory");
         vec->data = ndata;
         vec->cap = ncap;
@@ -871,7 +921,7 @@ static void remset_tables_push_vec(RemTableVec *vec, MlfValue *table) {
     vec->data[vec->count++] = table;
 }
 
-static inline void mlf_wb_table(MlfValue *table, MlfValue *key, MlfValue *val) {
+static inline void mlf_wb_table(MlfObj *table, MlfValue *key, MlfValue *val) {
     if (MLF_UNLIKELY(nursery_enabled &&
                      (is_movable_or_pinned_nursery_ptr(key) ||
                       is_movable_or_pinned_nursery_ptr(val)))) {
@@ -943,6 +993,9 @@ static void GC_CALLBACK mlf_push_nursery_roots(void) {
         }
         if (remset.count) {
             GC_push_all_eager(remset.data, remset.data + remset.count);
+        }
+        if (remset_env.count) {
+            GC_push_all_eager(remset_env.data, remset_env.data + remset_env.count);
         }
         if (remset_tables.count) {
             GC_push_all_eager(remset_tables.data, remset_tables.data + remset_tables.count);
@@ -1228,128 +1281,190 @@ static inline void *nursery_promote_alloc(size_t sz) {
     return dst;
 }
 
-static void *evacuate_nursery_ptr(void *p) {
+static inline void nursery_verify_env_not_embedded(const MlfEnv *env) {
+    if (MLF_UNLIKELY(nursery_verify >= 1 && env &&
+                     !is_immediate((const MlfValue *)env) &&
+                     is_nursery_ptr(env) &&
+                     ((uintptr_t)env & 15u) == 8u &&
+                     (nursery_read_u64(env) >> 32) == ENV_EMBEDDED_TAG)) {
+        fprintf(stderr, "MLF_GC_VERIFY FAIL: escaped ENV_EMBEDDED_TAG %p\n", (const void *)env);
+        abort();
+    }
+}
+
+/* Evacuate a compact THUNK/BUSY/CLOSURE with an embedded MlfEnv at +24.
+ * Returns the untagged Old-Gen MlfObj * base; writes canonical forwarding
+ * pointer to src+8 and untagged (dst+24) MlfEnv * to src+32. */
+static MlfObj *evacuate_raw_compact(MlfObj *src, Tag tag) {
+    size_t count = (size_t)(nursery_read_u64((const char *)src + 24) & 0xFFFFFFFFu);
+    size_t sz = 24 + sizeof(MlfEnv) + count * sizeof(MlfValue *);
+    MlfObj *dst = (MlfObj *)nursery_promote_alloc(sz);
+    memcpy(dst, src, sz);
+    if (tag == THUNK || tag == CLOSURE) {
+        dst->as.closure.env = (MlfEnv *)((char *)dst + 24);
+    }
+    MlfValue *canon_dst = (tag == CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
+    nursery_write_u64(src, (uint64_t)FWD_TAG << 32);
+    nursery_write_ptr((char *)src + 8, canon_dst);
+    nursery_write_u64((char *)src + 24, (uint64_t)FWD_TAG << 32);
+    nursery_write_ptr((char *)src + 32, (char *)dst + 24);
+    work_push(dst, WORK_COMPACT_ENV);
+    return dst;
+}
+
+static MlfValue *evacuate_value_ptr(MlfValue *p) {
+    if (!p || is_immediate(p) || !is_nursery_ptr(p)) return p;
     size_t idx = nursery_block_index(p);
     uint8_t st = nursery_block_state[idx];
     if (st == BLOCK_PINNED || st == BLOCK_TENURED) return p;
 
-    uint64_t w0 = nursery_read_u64(p);
+    MlfObj *raw = mlf_untag(p);
+    uint64_t w0 = nursery_read_u64(raw);
     uint32_t hi = (uint32_t)(w0 >> 32);
 
     if (hi == FWD_TAG) {
-        return nursery_read_ptr((const char *)p + 8);
-    }
-    if (hi == ENV_STANDALONE_TAG) {
-        size_t count = (size_t)(w0 & 0xFFFFFFFFu);
-        size_t sz = sizeof(MlfEnv) + count * sizeof(MlfValue *);
-        MlfEnv *dst = (MlfEnv *)nursery_promote_alloc(sz);
-        memcpy(dst, p, sz);
-        nursery_write_u64(p, (uint64_t)FWD_TAG << 32);
-        nursery_write_ptr((char *)p + 8, dst);
-        work_push(dst, WORK_ENV);
-        return dst;
-    }
-    if (hi == ENV_EMBEDDED_TAG) {
-        MlfValue *base = (MlfValue *)((char *)p - 24);
-        MlfValue *new_base = (MlfValue *)evacuate_nursery_ptr(base);
-        return (char *)new_base + 24;
+        return (MlfValue *)nursery_read_ptr((const char *)raw + 8);
     }
     if (MLF_UNLIKELY(hi != 0)) {
-        fprintf(stderr, "Runtime: FATAL corrupt nursery word0=0x%016" PRIx64 " at %p\n", w0, p);
+        fprintf(stderr, "Runtime: FATAL corrupt nursery value word0=0x%016" PRIx64 " at %p (raw %p)\n",
+                w0, (void *)p, (void *)raw);
         abort();
     }
 
     Tag tag = (Tag)(uint32_t)w0;
     if (tag == INDIRECT) {
-        void *cur = p;
+        MlfValue *cur = p;
         size_t hops = 0;
-        while (is_nursery_ptr(cur) && hops < 64) {
+        while (cur && hops < 64) {
+            if (is_immediate(cur) || is_whnf_fast(cur)) break;
+            if (!is_nursery_ptr(cur)) break;
             size_t cidx = nursery_block_index(cur);
             uint8_t cst = nursery_block_state[cidx];
             if (cst == BLOCK_PINNED || cst == BLOCK_TENURED) break;
-            uint64_t cw0 = nursery_read_u64(cur);
+            MlfObj *craw = mlf_untag(cur);
+            uint64_t cw0 = nursery_read_u64(craw);
             if ((cw0 >> 32) != 0 || (Tag)(uint32_t)cw0 != INDIRECT) break;
-            MlfValue *next = ((MlfValue *)cur)->as.indirect;
+            MlfValue *next = craw->as.indirect;
             if (!next || next == cur) break;
             cur = next;
             ++hops;
         }
         if (cur != p && hops < 64) {
-            void *target = is_nursery_ptr(cur) ? evacuate_nursery_ptr(cur) : cur;
-            nursery_write_u64(p, (uint64_t)FWD_TAG << 32);
-            nursery_write_ptr((char *)p + 8, target);
+            MlfValue *target = evacuate_value_ptr(cur);
+            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)raw + 8, target);
             return target;
         }
     }
 
-    if ((tag == THUNK || tag == BUSY) &&
-        ((nursery_read_u64((const char *)p + 24) >> 32) == ENV_EMBEDDED_TAG)) {
-        MlfValue *src = (MlfValue *)p;
-        size_t count = (size_t)(nursery_read_u64((const char *)p + 24) & 0xFFFFFFFFu);
-        size_t sz = 24 + sizeof(MlfEnv) + count * sizeof(MlfValue *);
-        MlfValue *dst = (MlfValue *)nursery_promote_alloc(sz);
-        memcpy(dst, src, sz);
-        if (tag == THUNK) dst->as.closure.env = (MlfEnv *)((char *)dst + 24);
-        nursery_write_u64(src, (uint64_t)FWD_TAG << 32);
-        nursery_write_ptr((char *)src + 8, dst);
-        nursery_write_u64((char *)src + 24, (uint64_t)FWD_TAG << 32);
-        nursery_write_ptr((char *)src + 32, (char *)dst + 24);
-        work_push(dst, WORK_THUNK_COMPACT);
-        return dst;
+    if ((tag == THUNK || tag == BUSY || tag == CLOSURE) &&
+        ((nursery_read_u64((const char *)raw + 24) >> 32) == ENV_EMBEDDED_TAG)) {
+        MlfObj *dst = evacuate_raw_compact(raw, tag);
+        return (tag == CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
     }
 
     if (tag == CONSTRUCTOR_WIDE) {
-        MlfValue *src = (MlfValue *)p;
-        size_t arity = (size_t)src->as.constructor.arity;
+        size_t arity = (size_t)raw->as.constructor.arity;
         size_t sz = sizeof(WideConstructor) + (arity - 1) * sizeof(MlfValue *);
-        MlfValue *dst = (MlfValue *)nursery_promote_alloc(sz);
-        memcpy(dst, src, sz);
-        nursery_write_u64(src, (uint64_t)FWD_TAG << 32);
-        nursery_write_ptr((char *)src + 8, dst);
+        MlfObj *dst = (MlfObj *)nursery_promote_alloc(sz);
+        memcpy(dst, raw, sz);
+        MlfValue *canon = mlf_tag_whnf(dst);
+        nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+        nursery_write_ptr((char *)raw + 8, canon);
         work_push(dst, WORK_VALUE);
-        return dst;
+        return canon;
     }
 
     if (tag == STRING) {
-        MlfValue *src = (MlfValue *)p;
-        if (src->as.string.bytes == (char *)src + sizeof(MlfValue)) {
+        if (raw->as.string.bytes == (char *)raw + sizeof(MlfObj)) {
             /* Nursery-only STRING_INLINE: split back on promotion into a traced
              * old-gen STRING header (so BDWGC traces lazy as.string.indices)
              * plus an independent pointer-free atomic byte buffer. */
-            size_t len = src->as.string.length;
-            MlfValue *dst = (MlfValue *)nursery_promote_alloc(sizeof(MlfValue));
+            size_t len = raw->as.string.length;
+            MlfObj *dst = (MlfObj *)nursery_promote_alloc(sizeof(MlfObj));
             char *buf = (char *)gc_malloc_atomic(len + 1u);
             if (!buf) fail("out of memory");
             nursery_stats.promoted_bytes += len + 1u;
-            memcpy(buf, src->as.string.bytes, len + 1u);
+            memcpy(buf, raw->as.string.bytes, len + 1u);
             dst->tag = STRING;
             dst->as.string.length = len;
             dst->as.string.bytes = buf;
-            dst->as.string.indices = src->as.string.indices;
-            nursery_write_u64(src, (uint64_t)FWD_TAG << 32);
-            nursery_write_ptr((char *)src + 8, dst);
-            return dst;
+            dst->as.string.indices = raw->as.string.indices;
+            MlfValue *canon = mlf_tag_whnf(dst);
+            nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)raw + 8, canon);
+            return canon;
         }
     }
 
     size_t sz = value_alloc_size(tag);
-    MlfValue *dst = (MlfValue *)nursery_promote_alloc(sz);
-    memcpy(dst, p, sz);
-    nursery_write_u64(p, (uint64_t)FWD_TAG << 32);
-    nursery_write_ptr((char *)p + 8, dst);
+    MlfObj *dst = (MlfObj *)nursery_promote_alloc(sz);
+    memcpy(dst, raw, sz);
+    MlfValue *canon = (tag >= CLOSURE) ? mlf_tag_whnf(dst) : mlf_tag_deferred(dst);
+    nursery_write_u64(raw, (uint64_t)FWD_TAG << 32);
+    nursery_write_ptr((char *)raw + 8, canon);
     work_push(dst, WORK_VALUE);
-    return dst;
+    return canon;
 }
 
-/* 16-slot FIFO Nursery child-pointer prefetch ring: hides L3/DRAM latency
- * on the random w0 header load inside evacuate_nursery_ptr(). */
+static MlfEnv *evacuate_env_ptr(MlfEnv *e) {
+    if (!e || !is_nursery_ptr(e)) return e;
+    size_t idx = nursery_block_index(e);
+    uint8_t st = nursery_block_state[idx];
+    if (st == BLOCK_PINNED || st == BLOCK_TENURED) return e;
+
+    uint64_t w0 = nursery_read_u64(e);
+    uint32_t hi = (uint32_t)(w0 >> 32);
+
+    if (hi == FWD_TAG) {
+        return (MlfEnv *)nursery_read_ptr((const char *)e + 8);
+    }
+    if (hi == ENV_STANDALONE_TAG) {
+        size_t count = (size_t)(w0 & 0xFFFFFFFFu);
+        size_t sz = sizeof(MlfEnv) + count * sizeof(MlfValue *);
+        MlfEnv *dst = (MlfEnv *)nursery_promote_alloc(sz);
+        memcpy(dst, e, sz);
+        nursery_write_u64(e, (uint64_t)FWD_TAG << 32);
+        nursery_write_ptr((char *)e + 8, dst);
+        work_push(dst, WORK_ENV);
+        return dst;
+    }
+    if (hi == ENV_EMBEDDED_TAG) {
+        MlfObj *base = (MlfObj *)((char *)e - 24);
+        uint64_t bw0 = nursery_read_u64(base);
+        uint32_t bhi = (uint32_t)(bw0 >> 32);
+        MlfObj *new_base;
+        if (bhi == FWD_TAG) {
+            new_base = mlf_untag((MlfValue *)nursery_read_ptr((const char *)base + 8));
+        } else if (MLF_LIKELY(bhi == 0)) {
+            Tag btag = (Tag)(uint32_t)bw0;
+            if (MLF_UNLIKELY(btag != THUNK && btag != BUSY && btag != CLOSURE)) {
+                fprintf(stderr, "Runtime: FATAL corrupt compact host tag %d at %p\n",
+                        (int)btag, (void *)base);
+                abort();
+            }
+            new_base = evacuate_raw_compact(base, btag);
+        } else {
+            fprintf(stderr, "Runtime: FATAL corrupt compact host word0=0x%016" PRIx64 " at %p\n",
+                    bw0, (void *)base);
+            abort();
+        }
+        return (MlfEnv *)((char *)new_base + 24);
+    }
+    fprintf(stderr, "Runtime: FATAL corrupt nursery env word0=0x%016" PRIx64 " at %p\n",
+            w0, (void *)e);
+    abort();
+}
+
+/* 16-slot FIFO Nursery child-pointer prefetch ring (MlfValue * channel):
+ * hides L3/DRAM latency on the random w0 header load inside evacuate_value_ptr(). */
 #define MLF_PF_RING_SIZE 16u
 #define MLF_PF_RING_MASK (MLF_PF_RING_SIZE - 1u)
 
 typedef struct PfSlot {
     void *owner;
-    void *slot;
-    void *target;
+    MlfValue **slot;
+    MlfValue *target;
 } PfSlot;
 
 static PfSlot pf_ring[MLF_PF_RING_SIZE];
@@ -1359,10 +1474,10 @@ static size_t pf_tail;
 static inline void pf_process_one(void) {
     PfSlot e = pf_ring[pf_tail & MLF_PF_RING_MASK];
     ++pf_tail;
-    void *nv = evacuate_nursery_ptr(e.target);
-    memcpy(e.slot, &nv, sizeof nv);
+    MlfValue *nv = evacuate_value_ptr(e.target);
+    *e.slot = nv;
     if (e.owner && is_pinned_nursery_ptr(nv)) {
-        remset_push_vec(&remset_next, e.owner, (MlfValue **)e.slot);
+        remset_push_vec(&remset_next, e.owner, e.slot);
     }
 }
 
@@ -1372,12 +1487,13 @@ static inline void pf_drain_all(void) {
     }
 }
 
-static inline void trace_raw_slot(void *owner, void *slot, void *v) {
+static inline void trace_value_slot(void *owner, MlfValue **slot) {
+    MlfValue *v = *slot;
     if (!is_nursery_ptr(v)) return;
     uint8_t st = nursery_block_state[nursery_block_index(v)];
     if (MLF_UNLIKELY(st == BLOCK_PINNED || st == BLOCK_TENURED)) {
         if (owner && st == BLOCK_PINNED) {
-            remset_push_vec(&remset_next, owner, (MlfValue **)slot);
+            remset_push_vec(&remset_next, owner, slot);
         }
         return;
     }
@@ -1389,14 +1505,64 @@ static inline void trace_raw_slot(void *owner, void *slot, void *v) {
     ++pf_head;
 }
 
-static inline void trace_slot(void *owner, MlfValue **slot) {
-    trace_raw_slot(owner, slot, *slot);
+static inline void trace_env_slot(void *owner, MlfEnv **slot) {
+    MlfEnv *e = *slot;
+    if (!is_nursery_ptr(e)) return;
+    MlfEnv *ne = evacuate_env_ptr(e);
+    *slot = ne;
+    if (owner && is_pinned_nursery_ptr(ne)) {
+        remset_env_push_vec(&remset_env_next, owner, slot);
+    }
+}
+
+/* Used for non-self-embedded env slots of THUNK / CLOSURE / NATIVE_IO /
+ * NATIVE_IO_VALUE / CLOSURE_MULTI. Valid contents are NULL, single-capture
+ * MlfValue * (immediate / Bit-3 WHNF / deferred), or 16B-aligned
+ * ENV_STANDALONE_TAG. Because ENV_EMBEDDED_TAG never escapes, (e & 15) == 8
+ * is strictly a single-capture WHNF MlfValue *. */
+static inline void trace_closure_env_or_value_slot(void *owner, MlfEnv **slot) {
+    MlfEnv *e = *slot;
+    if (!e || is_immediate((const MlfValue *)e)) return;
+    if (((uintptr_t)e & 15u) == 8u) {
+        trace_value_slot(owner, (MlfValue **)slot);
+        return;
+    }
+    if (!is_nursery_ptr(e)) return;
+    uint8_t st = nursery_block_state[nursery_block_index(e)];
+    uint32_t hi = (uint32_t)(nursery_read_u64(e) >> 32);
+    if (hi == ENV_STANDALONE_TAG) {
+        if (st == BLOCK_PINNED || st == BLOCK_TENURED) {
+            if (owner && st == BLOCK_PINNED) {
+                remset_env_push_vec(&remset_env_next, owner, slot);
+            }
+            return;
+        }
+        trace_env_slot(owner, slot);
+    } else if (hi == 0u) {
+        trace_value_slot(owner, (MlfValue **)slot);
+    } else if (hi == FWD_TAG) {
+        /* Canonical forwarding slot already holds final encoding for both
+         * MlfValue* and MlfEnv*. If an INDIRECT folded to a BLOCK_PINNED
+         * target, retain the slot in remset_next. */
+        MlfValue *nv = (MlfValue *)nursery_read_ptr((const char *)e + 8);
+        *slot = (MlfEnv *)nv;
+        if (owner && nv && !is_immediate(nv) && is_nursery_ptr(nv)) {
+            uint8_t nst = nursery_block_state[nursery_block_index(nv)];
+            if (nst == BLOCK_PINNED) {
+                remset_push_vec(&remset_next, owner, (MlfValue **)slot);
+            }
+        }
+    } else {
+        fprintf(stderr, "Runtime: FATAL corrupt closure env word0 hi=0x%x at %p\n",
+                hi, (void *)e);
+        abort();
+    }
 }
 
 static void trace_env(void *owner, MlfEnv *e) {
     size_t n = env_count(e);
     for (size_t i = 0; i < n; ++i) {
-        trace_slot(owner, &e->slots[i]);
+        trace_value_slot(owner, &e->slots[i]);
     }
 }
 
@@ -1404,14 +1570,14 @@ static void trace_env(void *owner, MlfEnv *e) {
  * When in_pinned_nursery != 0, owner == NULL and obj has >= 32B zero-padded
  * Nursery storage so checking +24 for ENV_EMBEDDED_TAG (P0-5 singleTransfer)
  * is strictly in-bounds. When in_pinned_nursery == 0, owner == v (Old-Gen
- * base) and compact thunks are handled via WORK_THUNK_COMPACT. */
-static void trace_value_common(void *owner, MlfValue *v, int in_pinned_nursery) {
+ * base) and compact thunks/closures are handled via WORK_COMPACT_ENV. */
+static void trace_value_common(void *owner, MlfObj *v, int in_pinned_nursery) {
     switch (v->tag) {
     case HOLE:
         break;
     case BUSY:
     case INDIRECT:
-        trace_slot(owner, &v->as.indirect);
+        trace_value_slot(owner, &v->as.indirect);
         if (in_pinned_nursery &&
             ((nursery_read_u64((const char *)v + 24) >> 32) == ENV_EMBEDDED_TAG)) {
             trace_env(owner, (MlfEnv *)((char *)v + 24));
@@ -1422,46 +1588,51 @@ static void trace_value_common(void *owner, MlfValue *v, int in_pinned_nursery) 
             ((nursery_read_u64((const char *)v + 24) >> 32) == ENV_EMBEDDED_TAG)) {
             trace_env(owner, (MlfEnv *)((char *)v + 24));
         } else {
-            trace_slot(owner, (MlfValue **)&v->as.closure.env);
+            trace_closure_env_or_value_slot(owner, &v->as.closure.env);
         }
         break;
     case CLOSURE:
     case NATIVE_IO:
     case NATIVE_IO_VALUE:
-        trace_slot(owner, (MlfValue **)&v->as.closure.env);
+        if (in_pinned_nursery &&
+            ((nursery_read_u64((const char *)v + 24) >> 32) == ENV_EMBEDDED_TAG)) {
+            trace_env(owner, (MlfEnv *)((char *)v + 24));
+        } else {
+            trace_closure_env_or_value_slot(owner, &v->as.closure.env);
+        }
         break;
     case CLOSURE_MULTI:
-        trace_slot(owner, (MlfValue **)&v->as.closure_multi.env);
+        trace_closure_env_or_value_slot(owner, &v->as.closure_multi.env);
         break;
     case APPLICATION:
     case CALL_STACK:
-        trace_slot(owner, &v->as.application.function);
-        trace_slot(owner, &v->as.application.argument);
+        trace_value_slot(owner, &v->as.application.function);
+        trace_value_slot(owner, &v->as.application.argument);
         break;
     case PRIMITIVE:
     case ST_ACTION:
     case ASYNC_ACTION:
-        trace_slot(owner, (MlfValue **)&v->as.primitive.arguments);
+        trace_env_slot(owner, &v->as.primitive.arguments);
         break;
     case ACTION:
-        trace_slot(owner, &v->as.action.first);
-        trace_slot(owner, &v->as.action.second);
+        trace_value_slot(owner, &v->as.action.first);
+        trace_value_slot(owner, &v->as.action.second);
         break;
     case CONSTRUCTOR:
-        trace_slot(owner, (MlfValue **)&v->as.constructor.fields);
+        trace_env_slot(owner, &v->as.constructor.fields);
         break;
     case CONSTRUCTOR_1:
-        trace_slot(owner, &v->as.packed.fields[0]);
+        trace_value_slot(owner, &v->as.packed.fields[0]);
         break;
     case CONSTRUCTOR_2:
-        trace_slot(owner, &v->as.packed.fields[0]);
-        trace_slot(owner, &v->as.packed.fields[1]);
+        trace_value_slot(owner, &v->as.packed.fields[0]);
+        trace_value_slot(owner, &v->as.packed.fields[1]);
         break;
     case CONSTRUCTOR_WIDE: {
         size_t arity = (size_t)v->as.constructor.arity;
-        if (arity > 0) trace_slot(owner, (MlfValue **)&v->as.constructor.fields);
+        if (arity > 0) trace_value_slot(owner, &v->as.constructor.wide_first);
         MlfValue **rem = ((WideConstructor *)v)->remaining_fields;
-        for (size_t i = 1; i < arity; ++i) trace_slot(owner, &rem[i - 1]);
+        for (size_t i = 1; i < arity; ++i) trace_value_slot(owner, &rem[i - 1]);
         break;
     }
     case WRITE_INT_ACTION:
@@ -1470,15 +1641,15 @@ static void trace_value_common(void *owner, MlfValue *v, int in_pinned_nursery) 
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
-        trace_slot(owner, &v->as.array_write.array);
-        trace_slot(owner, &v->as.array_write.index);
-        trace_slot(owner, &v->as.array_write.entry);
+        trace_value_slot(owner, &v->as.array_write.array);
+        trace_value_slot(owner, &v->as.array_write.index);
+        trace_value_slot(owner, &v->as.array_write.entry);
         break;
     case IO_ERROR_VALUE:
     case IO_CATCH_FRAME:
     case IO_ASYNC_FINISH_FRAME:
     case IO_HANDLER_FRAME:
-        trace_slot(owner, &v->as.indirect);
+        trace_value_slot(owner, &v->as.indirect);
         break;
     case STRING:
     case INTEGER:
@@ -1536,37 +1707,53 @@ static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(void) {
     }
 }
 
-static void verify_ptr_not_evacuated(const void *p, const char *where) {
-    if (!is_nursery_ptr(p)) return;
-    size_t idx = nursery_block_index(p);
+static void verify_value_not_evacuated(const MlfValue *p, const char *where) {
+    if (!p || is_immediate(p)) return;
+    if (is_nursery_ptr(p)) {
+        size_t idx = nursery_block_index(p);
+        uint8_t st = nursery_block_state[idx];
+        if (st != BLOCK_PINNED && st != BLOCK_TENURED) {
+            fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): dangling nursery value %p in block %zu (state=%u)\n",
+                    where, (const void *)p, idx, (unsigned)st);
+            abort();
+        }
+    }
+}
+
+static void verify_env_not_evacuated(const MlfEnv *e, const char *where) {
+    if (!e || !is_nursery_ptr(e)) return;
+    size_t idx = nursery_block_index(e);
     uint8_t st = nursery_block_state[idx];
     if (st != BLOCK_PINNED && st != BLOCK_TENURED) {
-        fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): dangling nursery ptr %p in block %zu (state=%u)\n",
-                where, p, idx, (unsigned)st);
+        fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): dangling nursery env %p in block %zu (state=%u)\n",
+                where, (const void *)e, idx, (unsigned)st);
         abort();
     }
 }
 
 static void nursery_verify_invariants(void) {
     for (size_t i = 0; i < remset.count; ++i) {
-        verify_ptr_not_evacuated(*remset.data[i].slot, "remset");
+        verify_value_not_evacuated(*remset.data[i].slot, "remset");
+    }
+    for (size_t i = 0; i < remset_env.count; ++i) {
+        verify_env_not_evacuated(*remset_env.data[i].slot, "remset_env");
     }
     for (size_t i = 0; i < remset_tables.count; ++i) {
-        MlfValue *table = remset_tables.data[i];
+        MlfObj *table = remset_tables.data[i];
         if (table->tag == SMALL_INT_TABLE) {
             khash_t(mlf_tagged) *t = table->as.small_table;
             for (khiter_t it = kh_begin(t); it != kh_end(t); ++it) {
                 if (kh_exist(t, it)) {
-                    verify_ptr_not_evacuated(kh_key(t, it), "remset_tables.small.key");
-                    verify_ptr_not_evacuated(kh_val(t, it), "remset_tables.small.val");
+                    verify_value_not_evacuated(kh_key(t, it), "remset_tables.small.key");
+                    verify_value_not_evacuated(kh_val(t, it), "remset_tables.small.val");
                 }
             }
         } else if (table->tag == INT_TABLE) {
             khash_t(mlf_int) *t = table->as.int_table;
             for (khiter_t it = kh_begin(t); it != kh_end(t); ++it) {
                 if (kh_exist(t, it)) {
-                    verify_ptr_not_evacuated(kh_key(t, it), "remset_tables.int.key");
-                    verify_ptr_not_evacuated(kh_val(t, it), "remset_tables.int.val");
+                    verify_value_not_evacuated(kh_key(t, it), "remset_tables.int.key");
+                    verify_value_not_evacuated(kh_val(t, it), "remset_tables.int.val");
                 }
             }
         }
@@ -1576,33 +1763,33 @@ static void nursery_verify_invariants(void) {
         switch (f.kind) {
         case FRESH_OLD_ENV: {
             MlfEnv *e = (MlfEnv *)f.owner;
-            for (size_t j = 0; j < f.count; ++j) verify_ptr_not_evacuated(e->slots[j], "fresh_old.env");
+            for (size_t j = 0; j < f.count; ++j) verify_value_not_evacuated(e->slots[j], "fresh_old.env");
             break;
         }
-        case FRESH_OLD_THUNK_COMPACT: {
-            MlfValue *v = (MlfValue *)f.owner;
-            if (v->tag == BUSY || v->tag == INDIRECT) verify_ptr_not_evacuated(v->as.indirect, "fresh_old.thunk.ind");
+        case FRESH_OLD_COMPACT_ENV: {
+            MlfObj *v = (MlfObj *)f.owner;
+            if (v->tag == BUSY || v->tag == INDIRECT) verify_value_not_evacuated(v->as.indirect, "fresh_old.compact.ind");
             MlfEnv *e = (MlfEnv *)((char *)v + 24);
-            for (size_t j = 0; j < f.count; ++j) verify_ptr_not_evacuated(e->slots[j], "fresh_old.thunk.env");
+            for (size_t j = 0; j < f.count; ++j) verify_value_not_evacuated(e->slots[j], "fresh_old.compact.env");
             break;
         }
         case FRESH_OLD_CONSTRUCTOR_1:
-            verify_ptr_not_evacuated(((MlfValue *)f.owner)->as.packed.fields[0], "fresh_old.c1");
+            verify_value_not_evacuated(((MlfObj *)f.owner)->as.packed.fields[0], "fresh_old.c1");
             break;
         case FRESH_OLD_CONSTRUCTOR_2:
-            verify_ptr_not_evacuated(((MlfValue *)f.owner)->as.packed.fields[0], "fresh_old.c2.0");
-            verify_ptr_not_evacuated(((MlfValue *)f.owner)->as.packed.fields[1], "fresh_old.c2.1");
+            verify_value_not_evacuated(((MlfObj *)f.owner)->as.packed.fields[0], "fresh_old.c2.0");
+            verify_value_not_evacuated(((MlfObj *)f.owner)->as.packed.fields[1], "fresh_old.c2.1");
             break;
         case FRESH_OLD_CONSTRUCTOR_WIDE: {
-            MlfValue *v = (MlfValue *)f.owner;
-            if (f.count > 0) verify_ptr_not_evacuated(v->as.constructor.fields, "fresh_old.cw.0");
+            MlfObj *v = (MlfObj *)f.owner;
+            if (f.count > 0) verify_value_not_evacuated(v->as.constructor.wide_first, "fresh_old.cw.0");
             MlfValue **rem = ((WideConstructor *)v)->remaining_fields;
-            for (size_t j = 1; j < f.count; ++j) verify_ptr_not_evacuated(rem[j - 1], "fresh_old.cw.rem");
+            for (size_t j = 1; j < f.count; ++j) verify_value_not_evacuated(rem[j - 1], "fresh_old.cw.rem");
             break;
         }
         case FRESH_OLD_ARRAY_CELLS: {
             MlfValue **cells = (MlfValue **)f.owner;
-            for (size_t j = 0; j < f.count; ++j) verify_ptr_not_evacuated(cells[j], "fresh_old.arr");
+            for (size_t j = 0; j < f.count; ++j) verify_value_not_evacuated(cells[j], "fresh_old.arr");
             break;
         }
         case FRESH_OLD_VALUE:
@@ -1613,13 +1800,13 @@ static void nursery_verify_invariants(void) {
     for (size_t i = 0; i < static_root_count; ++i) {
         MlfValue **p = (MlfValue **)static_root_ranges[i].low;
         MlfValue **end = (MlfValue **)static_root_ranges[i].high;
-        for (; p < end; ++p) verify_ptr_not_evacuated(*p, "static_roots");
+        for (; p < end; ++p) verify_value_not_evacuated(*p, "static_roots");
     }
     for (Stack *s = active_stacks; s; s = s->next) {
-        for (size_t i = 0; i < s->count; ++i) verify_ptr_not_evacuated(s->items[i], "active_stacks");
+        for (size_t i = 0; i < s->count; ++i) verify_value_not_evacuated(s->items[i], "active_stacks");
     }
     for (MlfRoots *r = native_roots; r; r = r->previous) {
-        for (uint64_t i = 0; i < r->count; ++i) verify_ptr_not_evacuated(r->values[i], "native_roots");
+        for (uint64_t i = 0; i < r->count; ++i) verify_value_not_evacuated(r->values[i], "native_roots");
     }
     for (size_t b = 0; b < nursery_block_count; ++b) {
         uint8_t st = nursery_block_state[b];
@@ -1698,6 +1885,7 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
     }
 
     remset_next.count = 0;
+    remset_env_next.count = 0;
     remset_tables_next.count = 0;
     remset_fresh_old_next.count = 0;
     evac_worklist.count = 0;
@@ -1709,45 +1897,49 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
         MlfValue **p = (MlfValue **)static_root_ranges[i].low;
         MlfValue **end = (MlfValue **)static_root_ranges[i].high;
         for (; p < end; ++p) {
-            trace_slot(NULL, p);
+            trace_value_slot(NULL, p);
         }
     }
 
     /* 2. Active continuation stacks (inline + raw_realloc overflow) */
     for (Stack *s = active_stacks; s; s = s->next) {
         for (size_t i = 0; i < s->count; ++i) {
-            trace_raw_slot(NULL, &s->items[i], s->items[i]);
+            trace_value_slot(NULL, &s->items[i]);
         }
     }
 
     /* 3. Explicit native root frames */
     for (MlfRoots *r = native_roots; r; r = r->previous) {
         for (uint64_t i = 0; i < r->count; ++i) {
-            trace_slot(NULL, &r->values[i]);
+            trace_value_slot(NULL, &r->values[i]);
         }
     }
 
     /* 4. Old -> Nursery remembered slots (retain ONLY transient BLOCK_PINNED targets) */
     for (size_t i = 0; i < remset.count; ++i) {
         RemSlot e = remset.data[i];
-        trace_slot(e.owner, e.slot);
+        trace_value_slot(e.owner, e.slot);
+    }
+    for (size_t i = 0; i < remset_env.count; ++i) {
+        RemEnv e = remset_env.data[i];
+        trace_env_slot(e.owner, e.slot);
     }
 
     /* 5. Old-Gen khash wrappers (remset_tables) */
     for (size_t i = 0; i < remset_tables.count; ++i) {
-        MlfValue *table = remset_tables.data[i];
+        MlfObj *table = remset_tables.data[i];
         int still_pinned = 0;
         if (table->tag == SMALL_INT_TABLE) {
             khash_t(mlf_tagged) *t = table->as.small_table;
             for (khiter_t it = kh_begin(t); it != kh_end(t); ++it) {
                 if (!kh_exist(t, it)) continue;
                 if (is_nursery_ptr(kh_key(t, it))) {
-                    MlfValue *nk = (MlfValue *)evacuate_nursery_ptr(kh_key(t, it));
+                    MlfValue *nk = evacuate_value_ptr(kh_key(t, it));
                     kh_key(t, it) = nk;
                     if (is_pinned_nursery_ptr(nk)) still_pinned = 1;
                 }
                 if (is_nursery_ptr(kh_val(t, it))) {
-                    MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(kh_val(t, it));
+                    MlfValue *nv = evacuate_value_ptr(kh_val(t, it));
                     kh_val(t, it) = nv;
                     if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
                 }
@@ -1757,12 +1949,12 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             for (khiter_t it = kh_begin(t); it != kh_end(t); ++it) {
                 if (!kh_exist(t, it)) continue;
                 if (is_nursery_ptr(kh_key(t, it))) {
-                    MlfValue *nk = (MlfValue *)evacuate_nursery_ptr(kh_key(t, it));
+                    MlfValue *nk = evacuate_value_ptr(kh_key(t, it));
                     kh_key(t, it) = nk;
                     if (is_pinned_nursery_ptr(nk)) still_pinned = 1;
                 }
                 if (is_nursery_ptr(kh_val(t, it))) {
-                    MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(kh_val(t, it));
+                    MlfValue *nv = evacuate_value_ptr(kh_val(t, it));
                     kh_val(t, it) = nv;
                     if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
                 }
@@ -1781,17 +1973,17 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             for (size_t j = 0; j < f.count; ++j) {
                 MlfValue *v = e->slots[j];
                 if (is_nursery_ptr(v)) {
-                    MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(v);
+                    MlfValue *nv = evacuate_value_ptr(v);
                     e->slots[j] = nv;
                     if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
                 }
             }
             break;
         }
-        case FRESH_OLD_THUNK_COMPACT: {
-            MlfValue *v = (MlfValue *)f.owner;
+        case FRESH_OLD_COMPACT_ENV: {
+            MlfObj *v = (MlfObj *)f.owner;
             if ((v->tag == BUSY || v->tag == INDIRECT) && is_nursery_ptr(v->as.indirect)) {
-                MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(v->as.indirect);
+                MlfValue *nv = evacuate_value_ptr(v->as.indirect);
                 v->as.indirect = nv;
                 if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
             }
@@ -1799,7 +1991,7 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             for (size_t j = 0; j < f.count; ++j) {
                 MlfValue *s = e->slots[j];
                 if (is_nursery_ptr(s)) {
-                    MlfValue *ns = (MlfValue *)evacuate_nursery_ptr(s);
+                    MlfValue *ns = evacuate_value_ptr(s);
                     e->slots[j] = ns;
                     if (is_pinned_nursery_ptr(ns)) still_pinned = 1;
                 }
@@ -1807,19 +1999,19 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             break;
         }
         case FRESH_OLD_CONSTRUCTOR_1: {
-            MlfValue *v = (MlfValue *)f.owner;
+            MlfObj *v = (MlfObj *)f.owner;
             if (is_nursery_ptr(v->as.packed.fields[0])) {
-                MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(v->as.packed.fields[0]);
+                MlfValue *nv = evacuate_value_ptr(v->as.packed.fields[0]);
                 v->as.packed.fields[0] = nv;
                 if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
             }
             break;
         }
         case FRESH_OLD_CONSTRUCTOR_2: {
-            MlfValue *v = (MlfValue *)f.owner;
+            MlfObj *v = (MlfObj *)f.owner;
             for (size_t j = 0; j < 2; ++j) {
                 if (is_nursery_ptr(v->as.packed.fields[j])) {
-                    MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(v->as.packed.fields[j]);
+                    MlfValue *nv = evacuate_value_ptr(v->as.packed.fields[j]);
                     v->as.packed.fields[j] = nv;
                     if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
                 }
@@ -1827,16 +2019,16 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             break;
         }
         case FRESH_OLD_CONSTRUCTOR_WIDE: {
-            MlfValue *v = (MlfValue *)f.owner;
-            if (f.count > 0 && is_nursery_ptr(v->as.constructor.fields)) {
-                MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(v->as.constructor.fields);
-                v->as.constructor.fields = (MlfEnv *)nv;
+            MlfObj *v = (MlfObj *)f.owner;
+            if (f.count > 0 && is_nursery_ptr(v->as.constructor.wide_first)) {
+                MlfValue *nv = evacuate_value_ptr(v->as.constructor.wide_first);
+                v->as.constructor.wide_first = nv;
                 if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
             }
             MlfValue **rem = ((WideConstructor *)v)->remaining_fields;
             for (size_t j = 1; j < f.count; ++j) {
                 if (is_nursery_ptr(rem[j - 1])) {
-                    MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(rem[j - 1]);
+                    MlfValue *nv = evacuate_value_ptr(rem[j - 1]);
                     rem[j - 1] = nv;
                     if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
                 }
@@ -1848,7 +2040,7 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             for (size_t j = 0; j < f.count; ++j) {
                 MlfValue *v = cells[j];
                 if (is_nursery_ptr(v)) {
-                    MlfValue *nv = (MlfValue *)evacuate_nursery_ptr(v);
+                    MlfValue *nv = evacuate_value_ptr(v);
                     cells[j] = nv;
                     if (is_pinned_nursery_ptr(nv)) still_pinned = 1;
                 }
@@ -1856,7 +2048,7 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             break;
         }
         case FRESH_OLD_VALUE: {
-            trace_value_common(f.owner, (MlfValue *)f.owner, 0);
+            trace_value_common(f.owner, (MlfObj *)f.owner, 0);
             break;
         }
         }
@@ -1880,7 +2072,7 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
                 if (hi == ENV_STANDALONE_TAG) {
                     trace_env(NULL, (MlfEnv *)obj);
                 } else if (hi == 0) {
-                    trace_value_common(NULL, (MlfValue *)obj, 1);
+                    trace_value_common(NULL, (MlfObj *)obj, 1);
                 }
             }
         }
@@ -1893,19 +2085,23 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
             WorkItem item = evac_worklist.data[work_i++];
             if (item.kind == WORK_ENV) {
                 trace_env(item.obj, (MlfEnv *)item.obj);
-            } else if (item.kind == WORK_THUNK_COMPACT) {
-                MlfValue *v = (MlfValue *)item.obj;
-                if (v->tag == BUSY || v->tag == INDIRECT) trace_slot(v, &v->as.indirect);
+            } else if (item.kind == WORK_COMPACT_ENV) {
+                MlfObj *v = (MlfObj *)item.obj;
+                if (v->tag == BUSY || v->tag == INDIRECT) trace_value_slot(v, &v->as.indirect);
                 trace_env(v, (MlfEnv *)((char *)v + 24));
             } else {
-                trace_value_common(item.obj, (MlfValue *)item.obj, 0);
+                trace_value_common(item.obj, (MlfObj *)item.obj, 0);
             }
         }
         pf_drain_all();
     }
+    /* Clear static .bss prefetch ring so BDWGC does not conservatively retain
+     * stale promoted Old-Gen owners after minor GC completes. */
+    memset(pf_ring, 0, sizeof(pf_ring));
 
     /* 9. Swap double-buffered remembered sets */
     { RemSlotVec tmp = remset; remset = remset_next; remset_next = tmp; remset_next.count = 0; }
+    { RemEnvVec tmp = remset_env; remset_env = remset_env_next; remset_env_next = tmp; remset_env_next.count = 0; }
     { RemTableVec tmp = remset_tables; remset_tables = remset_tables_next; remset_tables_next = tmp; remset_tables_next.count = 0; }
     { FreshOldVec tmp = remset_fresh_old; remset_fresh_old = remset_fresh_old_next; remset_fresh_old_next = tmp; remset_fresh_old_next.count = 0; }
 
@@ -2063,7 +2259,7 @@ static void *nursery_alloc(size_t size) {
 static void *nursery_alloc_string_inline(size_t len) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     if (MLF_UNLIKELY(!nursery_enabled)) return NULL;
-    size_t total = sizeof(MlfValue) + len + 1u;
+    size_t total = sizeof(MlfObj) + len + 1u;
     size_t aligned = (total + 15u) & ~(size_t)15u;
     if (MLF_UNLIKELY(aligned > nursery_max_obj)) return NULL;
     if (MLF_UNLIKELY(!mlf_nursery_fast.cursor ||
@@ -2076,8 +2272,8 @@ static void *nursery_alloc_string_inline(size_t len) {
     blk->bump = mlf_nursery_fast.cursor;
     size_t granule = (size_t)(p - blk->start) >> MLF_NURSERY_GRANULE_SHIFT;
     blk->start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
-    memset(p, 0, sizeof(MlfValue));
-    size_t tail_off = sizeof(MlfValue) + len;
+    memset(p, 0, sizeof(MlfObj));
+    size_t tail_off = sizeof(MlfObj) + len;
     memset(p + tail_off, 0, aligned - tail_off);
     return p;
 }
@@ -2088,7 +2284,7 @@ void mlf_nursery_collect_for_test(void) {
     if (nursery_enabled) nursery_minor_gc();
 }
 
-static void push(Stack *stack, void *item) {
+static void push(Stack *stack, MlfValue *item) {
     if (stack->count == stack->capacity) {
         if (!stack->items) {
             stack->next = active_stacks;
@@ -2098,17 +2294,17 @@ static void push(Stack *stack, void *item) {
             nursery_note_stack_inline();
         } else if (stack->items == stack->inline_items) {
             size_t capacity = 64;
-            void **items = (void **)raw_malloc(capacity * sizeof(void *));
+            MlfValue **items = (MlfValue **)raw_malloc(capacity * sizeof(MlfValue *));
             if (!items) fail("out of memory");
-            memcpy(items, stack->inline_items, stack->count * sizeof(void *));
+            memcpy(items, stack->inline_items, stack->count * sizeof(MlfValue *));
             memset(stack->inline_items, 0, sizeof(stack->inline_items));
             stack->items = items;
             stack->capacity = capacity;
             nursery_note_stack_overflow();
         } else {
             size_t capacity = stack->capacity * 2;
-            if (capacity < stack->capacity || capacity > SIZE_MAX / sizeof(void *)) fail("stack too large");
-            void **items = (void **)raw_realloc(stack->items, capacity * sizeof(void *));
+            if (capacity < stack->capacity || capacity > SIZE_MAX / sizeof(MlfValue *)) fail("stack too large");
+            MlfValue **items = (MlfValue **)raw_realloc(stack->items, capacity * sizeof(MlfValue *));
             if (!items) fail("out of memory");
             stack->items = items;
             stack->capacity = capacity;
@@ -2133,9 +2329,9 @@ static inline size_t value_alloc_size(Tag tag) {
     case CONSTRUCTOR_1: case INT_ARRAY: case DOUBLE_ARRAY: case BYTE_ARRAY:
     case INT_TABLE: case SMALL_INT_TABLE: case ST_ARRAY:
     case ASYNC_SCOPE: case COMPLETION: case ASYNC_SUBSCRIPTION: case ASYNC_ACTION:
-        return offsetof(MlfValue, as) + 2 * sizeof(void *);
+        return offsetof(MlfObj, as) + 2 * sizeof(void *);
     default:
-        return sizeof(MlfValue);
+        return sizeof(MlfObj);
     }
 }
 
@@ -2151,32 +2347,32 @@ static inline int tag_nursery_eligible(Tag tag) {
     }
 }
 
-static MlfValue *value_uninit(Tag tag) {
+static MlfObj *value_uninit(Tag tag) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     size_t sz = value_alloc_size(tag);
-    MlfValue *result = NULL;
+    MlfObj *result = NULL;
     int eligible = nursery_enabled && tag_nursery_eligible(tag);
     if (eligible) {
-        result = (MlfValue *)nursery_alloc_uninit(sz);
+        result = (MlfObj *)nursery_alloc_uninit(sz);
     }
     if (!result) {
-        result = (MlfValue *)allocate(sz);
+        result = (MlfObj *)allocate(sz);
         if (eligible) nursery_register_fresh_old(result, FRESH_OLD_VALUE, 0);
     }
     nursery_write_u64(result, (uint64_t)(uint32_t)tag);
     return result;
 }
 
-static MlfValue *value(Tag tag) {
+static MlfObj *value(Tag tag) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     size_t sz = value_alloc_size(tag);
-    MlfValue *result = NULL;
+    MlfObj *result = NULL;
     int eligible = nursery_enabled && tag_nursery_eligible(tag);
     if (eligible) {
-        result = (MlfValue *)nursery_alloc(sz);
+        result = (MlfObj *)nursery_alloc(sz);
     }
     if (!result) {
-        result = (MlfValue *)allocate(sz);
+        result = (MlfObj *)allocate(sz);
         if (eligible) nursery_register_fresh_old(result, FRESH_OLD_VALUE, 0);
     }
     result->tag = tag;
@@ -2216,10 +2412,11 @@ MlfValue *mlf_env_get(MlfEnv *env, uint64_t index) {
 
 static MlfValue *code_value(Tag tag, MlfCode code, MlfEnv *env) {
     if (!code) fail("missing native code");
-    MlfValue *result = value_uninit(tag);
+    nursery_verify_env_not_embedded(env);
+    MlfObj *result = value_uninit(tag);
     result->as.closure.code = code;
     result->as.closure.env = env;
-    return result;
+    return (tag >= CLOSURE) ? mlf_tag_whnf(result) : mlf_tag_deferred(result);
 }
 
 /* The generated single-entry callback consumes and clears this private
@@ -2230,22 +2427,22 @@ MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
     if (!code) fail("missing native code");
     if (!count) return code_value(THUNK, code, NULL);
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
-    if (count > UINT32_MAX || count > (SIZE_MAX - sizeof(MlfValue) - sizeof(MlfEnv)) / sizeof(MlfValue *))
+    if (count > UINT32_MAX || count > (SIZE_MAX - sizeof(MlfObj) - sizeof(MlfEnv)) / sizeof(MlfValue *))
         fail("environment too large");
     /* Captures follow the closure payload. The unused third union word
      * belongs to the environment count in compact allocations. The existing
      * displacement registration at byte 24 also covers this environment. */
-    const size_t prefix = offsetof(MlfValue, as.closure) + sizeof(((MlfValue *)0)->as.closure);
-    _Static_assert(offsetof(MlfValue, as.closure) + sizeof(((MlfValue *)0)->as.closure) == 24, "compact capture prefix ABI");
-    _Static_assert(THUNK == 3 && offsetof(MlfValue, as.closure.code) == 8 && offsetof(MlfValue, as.closure.env) == 16 && sizeof(MlfEnv) == 8, "compact inline thunk ABI");
+    const size_t prefix = offsetof(MlfObj, as.closure) + sizeof(((MlfObj *)0)->as.closure);
+    _Static_assert(offsetof(MlfObj, as.closure) + sizeof(((MlfObj *)0)->as.closure) == 24, "compact capture prefix ABI");
+    _Static_assert(THUNK == 3 && offsetof(MlfObj, as.closure.code) == 8 && offsetof(MlfObj, as.closure.env) == 16 && sizeof(MlfEnv) == 8, "compact inline thunk ABI");
     size_t size = prefix + sizeof(MlfEnv) + (size_t)count * sizeof(MlfValue *);
-    MlfValue *result = NULL;
+    MlfObj *result = NULL;
     if (nursery_enabled && size <= nursery_max_obj) {
-        result = (MlfValue *)nursery_alloc(size);
+        result = (MlfObj *)nursery_alloc(size);
     }
     if (!result) {
-        result = (MlfValue *)allocate(size);
-        if (nursery_enabled) nursery_register_fresh_old(result, FRESH_OLD_THUNK_COMPACT, (size_t)count);
+        result = (MlfObj *)allocate(size);
+        if (nursery_enabled) nursery_register_fresh_old(result, FRESH_OLD_COMPACT_ENV, (size_t)count);
     }
     MlfEnv *env = (MlfEnv *)((unsigned char *)result + prefix);
     result->tag = THUNK;
@@ -2253,50 +2450,53 @@ MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
     result->as.closure.env = env;
     env->count = env_make_count(ENV_EMBEDDED_TAG, (size_t)count);
 
-    return result;
+    return mlf_tag_deferred(result);
 }
 
 MlfValue *mlf_thunk(MlfCode code, MlfEnv *env) { return code_value(THUNK, code, env); }
 MlfValue *mlf_closure(MlfCode code, MlfEnv *env) { return code_value(CLOSURE, code, env); }
 MlfValue *mlf_closure_multi(MlfCode code, MlfEnv *env, const MlfMultiDesc *desc) {
     if (!code || !desc) fail("missing native multi-argument code");
+    nursery_verify_env_not_embedded(env);
     switch (desc->arity) {
     case 2: if (!desc->enter.enter2) fail("missing native multi-argument code"); break;
     case 3: if (!desc->enter.enter3) fail("missing native multi-argument code"); break;
     case 4: if (!desc->enter.enter4) fail("missing native multi-argument code"); break;
     default: fail("missing native multi-argument code");
     }
-    MlfValue *result = value_uninit(CLOSURE_MULTI);
+    MlfObj *result = value_uninit(CLOSURE_MULTI);
     result->as.closure_multi.code = code;
     result->as.closure_multi.env = env;
     result->as.closure_multi.desc = desc;
-    return result;
+    return mlf_tag_whnf(result);
 }
 MlfValue *mlf_native_io(MlfCode code, MlfEnv *env) { return code_value(NATIVE_IO, code, env); }
 MlfValue *mlf_native_io_value(MlfCode code, MlfEnv *env) { return code_value(NATIVE_IO_VALUE, code, env); }
-MlfValue *mlf_hole(void) { return value(HOLE); }
+MlfValue *mlf_hole(void) { return mlf_tag_deferred(value(HOLE)); }
 
 void mlf_fill(MlfValue *hole, MlfValue *entry) {
-    if (!hole || hole->tag != HOLE || !entry) fail("invalid recursive binding");
-    hole->tag = INDIRECT;
-    hole->as.indirect = entry;
-    mlf_wb_slot(hole, &hole->as.indirect, entry);
+    if (!hole || is_immediate(hole) || !entry) fail("invalid recursive binding");
+    MlfObj *h = mlf_untag(hole);
+    if (h->tag != HOLE) fail("invalid recursive binding");
+    h->tag = INDIRECT;
+    h->as.indirect = entry;
+    mlf_wb_slot(h, &h->as.indirect, entry);
 }
 
 MlfValue *mlf_application(MlfValue *function, MlfValue *argument) {
-    MlfValue *result = value_uninit(APPLICATION);
+    MlfObj *result = value_uninit(APPLICATION);
     result->as.application.function = function;
     result->as.application.argument = argument;
-    return result;
+    return mlf_tag_deferred(result);
 }
 
 static MlfValue *fixed_integer(int64_t n) {
     if (n >= SMALL_MIN && n <= SMALL_MAX) return small(n);
-    MlfValue *result = allocate_raw_uninit(sizeof(*result));
+    MlfObj *result = allocate_raw_uninit(sizeof(*result));
     memset(result, 0, sizeof(*result));
     result->tag = INTEGER;
     result->as.fixed_integer = n;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 MlfValue *mlf_integer(const char *decimal) {
@@ -2317,11 +2517,11 @@ static MlfValue *big_integer(const char *decimal) {
     errno = 0;
     int64_t n = strtoll(decimal, &end, 10);
     if (!errno && end != decimal && !*end && n >= SMALL_MIN && n <= SMALL_MAX) return small(n);
-    MlfValue *result = value(BIG_INTEGER);
+    MlfObj *result = value(BIG_INTEGER);
     mpz_init(result->as.integer);
     if (mpz_set_str(result->as.integer, decimal, 10)) fail("invalid integer literal");
 
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 MlfValue *mlf_boolean(int64_t boolean) {
@@ -2329,11 +2529,11 @@ MlfValue *mlf_boolean(int64_t boolean) {
 }
 
 MlfValue *mlf_double(double n) {
-    MlfValue *result = allocate_raw_uninit(sizeof(*result));
+    MlfObj *result = allocate_raw_uninit(sizeof(*result));
     memset(result, 0, sizeof(*result));
     result->tag = DOUBLE;
     result->as.floating = n;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 /* Zero-allocation .rodata static singletons for empty and 1-byte strings.
@@ -2341,7 +2541,7 @@ MlfValue *mlf_double(double n) {
  * nor generated code ever mutates these read-only objects. Non-ASCII 1-byte
  * entries keep indices=NULL and fail validation in valid_utf8() without write. */
 static const char mlf_static_empty_bytes[1] = {0};
-static MLF_ALIGNAS(16) const MlfValue mlf_static_empty_string = {
+static const MlfObj mlf_static_empty_string = {
     .tag = STRING,
     .as.string = { 0u, (char *)mlf_static_empty_bytes, &mlf_ascii_string_indices }
 };
@@ -2364,7 +2564,7 @@ static const char mlf_static_byte_chars[256][2] = {
 #define MLF_SBYTE_V4(b) MLF_SBYTE_V1((b)+0), MLF_SBYTE_V1((b)+1), MLF_SBYTE_V1((b)+2), MLF_SBYTE_V1((b)+3)
 #define MLF_SBYTE_V16(b) MLF_SBYTE_V4((b)+0), MLF_SBYTE_V4((b)+4), MLF_SBYTE_V4((b)+8), MLF_SBYTE_V4((b)+12)
 #define MLF_SBYTE_V64(b) MLF_SBYTE_V16((b)+0), MLF_SBYTE_V16((b)+16), MLF_SBYTE_V16((b)+32), MLF_SBYTE_V16((b)+48)
-static MLF_ALIGNAS(16) const MlfValue mlf_static_byte_strings[256] = {
+static const MlfObj mlf_static_byte_strings[256] = {
     MLF_SBYTE_V64(0), MLF_SBYTE_V64(64), MLF_SBYTE_V64(128), MLF_SBYTE_V64(192)
 };
 #undef MLF_SBYTE_V64
@@ -2372,18 +2572,18 @@ static MLF_ALIGNAS(16) const MlfValue mlf_static_byte_strings[256] = {
 #undef MLF_SBYTE_V4
 #undef MLF_SBYTE_V1
 
-static MlfValue *alloc_string_storage(size_t length) {
+static MlfObj *alloc_string_storage(size_t length) {
     if (length >= 2u && length <= MLF_STRING_INLINE_MAX) {
-        MlfValue *inline_str = (MlfValue *)nursery_alloc_string_inline(length);
+        MlfObj *inline_str = (MlfObj *)nursery_alloc_string_inline(length);
         if (inline_str) {
             inline_str->tag = STRING;
             inline_str->as.string.length = length;
-            inline_str->as.string.bytes = (char *)inline_str + sizeof(MlfValue);
+            inline_str->as.string.bytes = (char *)inline_str + sizeof(MlfObj);
             inline_str->as.string.indices = NULL;
             return inline_str;
         }
     }
-    MlfValue *result = value(STRING);
+    MlfObj *result = value(STRING);
     result->as.string.length = length;
     result->as.string.bytes = allocate_raw_uninit(length + 1u);
     result->as.string.indices = NULL;
@@ -2392,18 +2592,18 @@ static MlfValue *alloc_string_storage(size_t length) {
 
 MlfValue *mlf_string(const char *bytes, uint64_t length) {
     if (length >= SIZE_MAX) fail("string too large");
-    if (length == 0) return (MlfValue *)&mlf_static_empty_string;
-    if (length == 1) return (MlfValue *)&mlf_static_byte_strings[(unsigned char)bytes[0]];
-    MlfValue *result = alloc_string_storage((size_t)length);
+    if (length == 0) return mlf_tag_whnf_const(&mlf_static_empty_string);
+    if (length == 1) return mlf_tag_whnf_const(&mlf_static_byte_strings[(unsigned char)bytes[0]]);
+    MlfObj *result = alloc_string_storage((size_t)length);
     memcpy(result->as.string.bytes, bytes, (size_t)length);
     result->as.string.bytes[length] = 0;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 /* Slow-path constructor allocator for generated code: handles nursery refill,
  * oversized constructors (> 512 B), disabled-nursery builds, and audit hooks. */
 _Static_assert(CONSTRUCTOR_1 == 12 && CONSTRUCTOR_2 == 13 && CONSTRUCTOR_WIDE == 28, "compact constructor tag ABI");
-_Static_assert(offsetof(MlfValue, as.packed.identity) == 8 && offsetof(MlfValue, as.packed.fields) == 16, "compact packed constructor ABI");
+_Static_assert(offsetof(MlfObj, as.packed.identity) == 8 && offsetof(MlfObj, as.packed.fields) == 16, "compact packed constructor ABI");
 void *mlf_constructor_allocate(int64_t identity, uint64_t count) {
     if (identity < 0 || count == 0 || count > INT64_MAX ||
         count > (SIZE_MAX - 24) / sizeof(void *))
@@ -2426,53 +2626,9 @@ void *mlf_constructor_allocate(int64_t identity, uint64_t count) {
     return result;
 }
 
-MlfValue *mlf_constructor(int64_t identity, int64_t arity) {
-    if (identity < 0 || arity < 0) fail("invalid constructor descriptor");
-    if (!arity && identity < (INT64_C(1) << 60)) {
-        CONSTRUCTED(identity);
-        return (MlfValue *)(uintptr_t)(((uint64_t)identity << 3) | 4);
-    }
-    MlfValue *result = value(CONSTRUCTOR);
-    result->as.constructor.identity = identity;
-    result->as.constructor.arity = arity;
-    result->as.constructor.fields = mlf_env_new(0);
-    return result;
-}
-
-MlfValue *mlf_constructor1(int64_t identity, MlfValue *a) {
-    MlfValue *result = value_uninit(CONSTRUCTOR_1);
-    result->as.packed.identity = identity;
-    result->as.packed.fields[0] = a;
-    CONSTRUCTED(identity);
-    return result;
-}
-
-MlfValue *mlf_constructor2(int64_t identity, MlfValue *a, MlfValue *b) {
-    MlfValue *result = value_uninit(CONSTRUCTOR_2);
-    result->as.packed.identity = identity;
-    result->as.packed.fields[0] = a;
-    result->as.packed.fields[1] = b;
-    CONSTRUCTED(identity);
-    return result;
-}
-
-MlfValue *mlf_constructor_fields(int64_t identity, MlfEnv *fields) {
-    if (identity < 0 || !fields) fail("invalid constructor descriptor");
-    size_t n = env_count(fields);
-    if (n > INT64_MAX) fail("invalid constructor descriptor");
-    if (!n) return mlf_constructor(identity, 0);
-    if (n == 1) return mlf_constructor1(identity, fields->slots[0]);
-    if (n == 2) return mlf_constructor2(identity, fields->slots[0], fields->slots[1]);
-    MlfValue *result = mlf_constructor_new(identity, n);
-    result->as.constructor.fields = (MlfEnv *)fields->slots[0];
-    memcpy(((WideConstructor *)result)->remaining_fields, fields->slots + 1,
-           (n - 1) * sizeof(MlfValue *));
-    return result;
-}
-
-MlfValue *mlf_constructor_new(int64_t identity, uint64_t count) {
+static MlfObj *alloc_constructor_new(int64_t identity, uint64_t count) {
     if (identity < 0 || count < 3 || count > INT64_MAX ||
-        count > (SIZE_MAX - sizeof(MlfValue) - sizeof(MlfEnv)) / sizeof(MlfValue *))
+        count > (SIZE_MAX - sizeof(MlfObj) - sizeof(MlfEnv)) / sizeof(MlfValue *))
         fail("invalid constructor descriptor");
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     size_t sz = sizeof(WideConstructor) + (count - 1) * sizeof(MlfValue *);
@@ -2485,7 +2641,7 @@ MlfValue *mlf_constructor_new(int64_t identity, uint64_t count) {
         if (nursery_enabled)
             nursery_register_fresh_old(&allocation->value, FRESH_OLD_CONSTRUCTOR_WIDE, (size_t)count);
     }
-    MlfValue *result = &allocation->value;
+    MlfObj *result = &allocation->value;
     result->tag = CONSTRUCTOR_WIDE;
     result->as.constructor.identity = identity;
     result->as.constructor.arity = (int64_t)count;
@@ -2494,17 +2650,64 @@ MlfValue *mlf_constructor_new(int64_t identity, uint64_t count) {
     return result;
 }
 
+MlfValue *mlf_constructor(int64_t identity, int64_t arity) {
+    if (identity < 0 || arity < 0) fail("invalid constructor descriptor");
+    if (!arity && identity < (INT64_C(1) << 60)) {
+        CONSTRUCTED(identity);
+        return (MlfValue *)(uintptr_t)(((uint64_t)identity << 3) | 4);
+    }
+    MlfObj *result = value(CONSTRUCTOR);
+    result->as.constructor.identity = identity;
+    result->as.constructor.arity = arity;
+    result->as.constructor.fields = mlf_env_new(0);
+    return mlf_tag_whnf(result);
+}
+
+MlfValue *mlf_constructor1(int64_t identity, MlfValue *a) {
+    MlfObj *result = value_uninit(CONSTRUCTOR_1);
+    result->as.packed.identity = identity;
+    result->as.packed.fields[0] = a;
+    CONSTRUCTED(identity);
+    return mlf_tag_whnf(result);
+}
+
+MlfValue *mlf_constructor2(int64_t identity, MlfValue *a, MlfValue *b) {
+    MlfObj *result = value_uninit(CONSTRUCTOR_2);
+    result->as.packed.identity = identity;
+    result->as.packed.fields[0] = a;
+    result->as.packed.fields[1] = b;
+    CONSTRUCTED(identity);
+    return mlf_tag_whnf(result);
+}
+
+MlfValue *mlf_constructor_fields(int64_t identity, MlfEnv *fields) {
+    if (identity < 0 || !fields) fail("invalid constructor descriptor");
+    size_t n = env_count(fields);
+    if (n > INT64_MAX) fail("invalid constructor descriptor");
+    if (!n) return mlf_constructor(identity, 0);
+    if (n == 1) return mlf_constructor1(identity, fields->slots[0]);
+    if (n == 2) return mlf_constructor2(identity, fields->slots[0], fields->slots[1]);
+    MlfObj *result = alloc_constructor_new(identity, n);
+    result->as.constructor.wide_first = fields->slots[0];
+    memcpy(((WideConstructor *)result)->remaining_fields, fields->slots + 1,
+           (n - 1) * sizeof(MlfValue *));
+    return mlf_tag_whnf(result);
+}
+
+MlfValue *mlf_constructor_new(int64_t identity, uint64_t count) {
+    return mlf_tag_whnf(alloc_constructor_new(identity, count));
+}
+
 static MlfValue *action(Primitive operation, MlfValue *first, MlfValue *second) {
-    MlfValue *result = value_uninit(ACTION);
-    nursery_write_u64((char *)result + offsetof(MlfValue, as.action.operation),
+    MlfObj *result = value_uninit(ACTION);
+    nursery_write_u64((char *)result + offsetof(MlfObj, as.action.operation),
                       (uint64_t)(uint32_t)operation);
     result->as.action.first = first;
     result->as.action.second = second;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
-_Static_assert(sizeof(MlfValue) % 16 == 0, "static primitive table 16-byte element alignment");
-MLF_ALIGNAS(16) static MlfValue static_primitives[PRIMITIVE_COUNT];
+static MlfObj static_primitives[PRIMITIVE_COUNT];
 static int static_primitives_initialized;
 
 static void init_static_primitives(void) {
@@ -2516,34 +2719,62 @@ static void init_static_primitives(void) {
     static_primitives_initialized = 1;
 }
 
+static void gc_verify_static_alignment(void) {
+    if (((uintptr_t)&static_empty_env & 15u) != 0u ||
+        ((uintptr_t)&mlf_static_empty_string & 15u) != 0u) {
+        fprintf(stderr, "Runtime: FATAL static singleton alignment violation\n");
+        abort();
+    }
+    for (size_t i = 0; i < 256u; ++i) {
+        if (((uintptr_t)&mlf_static_byte_strings[i] & 15u) != 0u) {
+            fprintf(stderr, "Runtime: FATAL mlf_static_byte_strings[%zu] alignment violation\n", i);
+            abort();
+        }
+    }
+    for (int i = 0; i < PRIMITIVE_COUNT; ++i) {
+        if (((uintptr_t)&static_primitives[i] & 15u) != 0u) {
+            fprintf(stderr, "Runtime: FATAL static_primitives[%d] alignment violation\n", i);
+            abort();
+        }
+    }
+}
+
 MlfValue *mlf_primitive(int64_t identity) {
     if (identity < 0 || identity >= PRIMITIVE_COUNT) fail("unknown primitive");
-    if (identity == EMPTY_CALL_STACK) return value(CALL_STACK);
+    if (identity == EMPTY_CALL_STACK) return mlf_tag_whnf(value(CALL_STACK));
     if (identity == GET_LINE || identity == GET_BYTE_LINE || identity == NEW_INT_TABLE || identity == GET_ARG_COUNT ||
         identity == GET_EXECUTABLE_PATH || identity == GET_CONTENTS)
         return action((Primitive)identity, NULL, NULL);
     if (MLF_UNLIKELY(!static_primitives_initialized)) init_static_primitives();
-    return &static_primitives[identity];
+    return mlf_tag_whnf(&static_primitives[identity]);
 }
 
 static MlfValue *force(MlfValue *entry);
-static MlfValue *expect(MlfValue *entry, Tag tag) {
+static MlfValue *expect_value(MlfValue *entry, Tag tag) {
     MlfValue *result = mlf_force(entry);
-    if (immediate(result)) {
+    if (is_immediate(result)) {
         if (((tag == INTEGER || tag == BIG_INTEGER) && small_integer(result)) ||
             (tag == MLF_BOOLEAN && boolean_value(result)) ||
             (tag == CONSTRUCTOR && nullary(result))) return result;
         fail("invalid value for runtime operation");
     }
-    if (tag == CONSTRUCTOR && (result->tag == CONSTRUCTOR_1 || result->tag == CONSTRUCTOR_2 || result->tag == CONSTRUCTOR_WIDE)) return result;
-    if (tag == INT_TABLE && result->tag == SMALL_INT_TABLE) return result;
-    if (result->tag != tag) fail("invalid value for runtime operation");
+    MlfObj *obj = mlf_untag(result);
+    if (tag == CONSTRUCTOR && (obj->tag == CONSTRUCTOR_1 || obj->tag == CONSTRUCTOR_2 || obj->tag == CONSTRUCTOR_WIDE)) return result;
+    if (tag == INT_TABLE && obj->tag == SMALL_INT_TABLE) return result;
+    if (obj->tag != tag) fail("invalid value for runtime operation");
     return result;
 }
 
+static MlfObj *expect(MlfValue *entry, Tag tag) {
+    MlfValue *result = expect_value(entry, tag);
+    if (is_immediate(result)) fail("invalid value for runtime operation");
+    return mlf_untag(result);
+}
+
 int64_t mlf_tag(MlfValue *entry) {
-    MlfValue *result = expect(entry, CONSTRUCTOR);
-    if (nullary(result)) return (int64_t)((uintptr_t)result >> 3);
+    MlfValue *val = expect_value(entry, CONSTRUCTOR);
+    if (nullary(val)) return (int64_t)((uintptr_t)val >> 3);
+    MlfObj *result = mlf_untag(val);
     if (result->tag == CONSTRUCTOR_1 || result->tag == CONSTRUCTOR_2) return result->as.packed.identity;
     if (result->tag == CONSTRUCTOR_WIDE) return result->as.constructor.identity;
     if ((uint64_t)result->as.constructor.arity != env_count(result->as.constructor.fields))
@@ -2552,8 +2783,9 @@ int64_t mlf_tag(MlfValue *entry) {
 }
 
 MlfValue *mlf_field(MlfValue *entry, uint64_t index) {
-    MlfValue *result = expect(entry, CONSTRUCTOR);
-    if (nullary(result)) fail("invalid environment read");
+    MlfValue *val = expect_value(entry, CONSTRUCTOR);
+    if (nullary(val)) fail("invalid environment read");
+    MlfObj *result = mlf_untag(val);
     if (result->tag == CONSTRUCTOR_1 || result->tag == CONSTRUCTOR_2) {
         if (index >= (uint64_t)(result->tag == CONSTRUCTOR_1 ? 1 : 2)) fail("invalid environment read");
         return result->as.packed.fields[index];
@@ -2574,10 +2806,12 @@ _Noreturn void mlf_bounds_failure(void) { fail("array index out of bounds"); }
  * deliberately not followed here). A miss uses the ordinary lazy worker. */
 MlfValue *mlf_peek(MlfValue *entry) {
     if (!entry) return NULL;
-    if (immediate(entry) || entry->tag >= CLOSURE) return entry;
-    if (entry->tag == INDIRECT) {
-        MlfValue *next = entry->as.indirect;
-        if (next && (immediate(next) || next->tag >= CLOSURE)) return next;
+    if (is_whnf_fast(entry)) return entry;
+    MlfObj *obj = mlf_untag(entry);
+    if (obj->tag >= CLOSURE) return entry;
+    if (obj->tag == INDIRECT) {
+        MlfValue *next = obj->as.indirect;
+        if (next && (is_whnf_fast(next) || mlf_untag(next)->tag >= CLOSURE)) return next;
     }
     return NULL;
 }
@@ -2602,24 +2836,24 @@ static MlfEnv *append_many(MlfEnv *env, MlfValue *const *args, size_t count) {
 
 static MlfValue *build_wide_constructor(int64_t identity, uint64_t arity,
                                         MlfEnv *existing, MlfValue *const *args, size_t need) {
-    MlfValue *result = mlf_constructor_new(identity, arity);
+    MlfObj *result = alloc_constructor_new(identity, arity);
     MlfValue **tail = ((WideConstructor *)result)->remaining_fields;
     size_t have = env_count(existing);
     if (have > 0) {
-        result->as.constructor.fields = (MlfEnv *)existing->slots[0];
+        result->as.constructor.wide_first = existing->slots[0];
         if (have > 1)
             memcpy(tail, existing->slots + 1, (have - 1) * sizeof(MlfValue *));
         memcpy(tail + (have - 1), args, need * sizeof(MlfValue *));
     } else {
-        result->as.constructor.fields = (MlfEnv *)args[0];
+        result->as.constructor.wide_first = args[0];
         if (need > 1)
             memcpy(tail, args + 1, (need - 1) * sizeof(MlfValue *));
     }
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 static int64_t unbox_integer(MlfValue *entry) {
-    return integer_payload(expect(entry, INTEGER));
+    return integer_payload(expect_value(entry, INTEGER));
 }
 static MlfValue *show_integer(MlfValue *entry) {
     int64_t n = unbox_integer(entry);
@@ -2664,7 +2898,7 @@ MlfValue *mlf_sub_int(MlfValue *a, MlfValue *b) { return integer_binary(SUB_INT,
 MlfValue *mlf_eq_int(MlfValue *a, MlfValue *b) { return integer_binary(EQ_INT,a,b); }
 MlfValue *mlf_lt_int(MlfValue *a, MlfValue *b) { return integer_binary(LT_INT,a,b); }
 static MlfValue *read_integer(MlfValue *entry) {
-    MlfValue *s = expect(entry, STRING);
+    MlfObj *s = expect(entry, STRING);
     size_t n = s->as.string.length, i = 0;
     const char *bytes = s->as.string.bytes;
     if (n && (bytes[0] == '-' || bytes[0] == '+')) ++i;
@@ -2674,12 +2908,13 @@ static MlfValue *read_integer(MlfValue *entry) {
 }
 
 static MlfValue *show_big_integer(MlfValue *entry) {
-    MlfValue *integer = expect(entry, BIG_INTEGER);
-    if (small_integer(integer)) {
+    MlfValue *val = expect_value(entry, BIG_INTEGER);
+    if (small_integer(val)) {
         char text[32];
-        int length = snprintf(text, sizeof(text), "%" PRId64, small_value(integer));
+        int length = snprintf(text, sizeof(text), "%" PRId64, small_value(val));
         return mlf_string(text, (uint64_t)length);
     }
+    MlfObj *integer = mlf_untag(val);
     size_t capacity = mpz_sizeinbase(integer->as.integer, 10) + 3;
     char *buffer = allocate(capacity);
     mpz_get_str(buffer, 10, integer->as.integer);
@@ -2690,7 +2925,7 @@ static MlfValue *show_big_integer(MlfValue *entry) {
 
 /* The result is the newest managed allocation. A small result need not
  * retain a dead GMP allocation until the next IO collection. */
-static MlfValue *compact_big_integer(MlfValue *result) {
+static MlfValue *compact_big_integer(MlfObj *result) {
     if (mpz_fits_slong_p(result->as.integer)) {
         int64_t n = mpz_get_si(result->as.integer);
         if (n >= SMALL_MIN && n <= SMALL_MAX) {
@@ -2701,20 +2936,21 @@ static MlfValue *compact_big_integer(MlfValue *result) {
         }
     }
 
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 static MlfValue *big_integer_operation(MlfValue *a, MlfValue *b, int subtract) {
-    a = expect(a, BIG_INTEGER); b = expect(b, BIG_INTEGER);
+    a = expect_value(a, BIG_INTEGER); b = expect_value(b, BIG_INTEGER);
     if (small_integer(a) && small_integer(b)) {
         int64_t n = subtract ? small_value(a) - small_value(b) : small_value(a) + small_value(b);
         if (n >= SMALL_MIN && n <= SMALL_MAX) return small(n);
     }
-    MlfValue *result = value(BIG_INTEGER);
+    MlfObj *result = value(BIG_INTEGER);
     mpz_init(result->as.integer);
     if (!small_integer(a) && !small_integer(b)) {
-        if (subtract) mpz_sub(result->as.integer,a->as.integer,b->as.integer);
-        else mpz_add(result->as.integer,a->as.integer,b->as.integer);
+        MlfObj *oa = mlf_untag(a), *ob = mlf_untag(b);
+        if (subtract) mpz_sub(result->as.integer,oa->as.integer,ob->as.integer);
+        else mpz_add(result->as.integer,oa->as.integer,ob->as.integer);
     } else if (small_integer(a) && small_integer(b)) {
         mpz_set_si(result->as.integer,small_value(a));
         int64_t n = small_value(b);
@@ -2722,7 +2958,7 @@ static MlfValue *big_integer_operation(MlfValue *a, MlfValue *b, int subtract) {
         if (n >= 0) mpz_add_ui(result->as.integer,result->as.integer,(uint64_t)n);
         else mpz_sub_ui(result->as.integer,result->as.integer,(uint64_t)-n);
     } else {
-        MlfValue *big = small_integer(a) ? b : a;
+        MlfObj *big = mlf_untag(small_integer(a) ? b : a);
         int64_t n = small_value(small_integer(a) ? a : b);
         if (subtract && !small_integer(a)) n = -n;
         if (subtract && small_integer(a)) {
@@ -2738,8 +2974,8 @@ static MlfValue *big_integer_operation(MlfValue *a, MlfValue *b, int subtract) {
 
 
 static MlfValue *big_integer_extended(Primitive p, MlfValue *a, MlfValue *b) {
-    a = expect(a, BIG_INTEGER); b = expect(b, BIG_INTEGER);
-    if ((p == QUOT_INTEGER || p == REM_INTEGER) && (small_integer(b) ? small_value(b) == 0 : mpz_sgn(b->as.integer) == 0))
+    a = expect_value(a, BIG_INTEGER); b = expect_value(b, BIG_INTEGER);
+    if ((p == QUOT_INTEGER || p == REM_INTEGER) && (small_integer(b) ? small_value(b) == 0 : mpz_sgn(mlf_untag(b)->as.integer) == 0))
         fail("integer division by zero");
     if (small_integer(a) && small_integer(b)) {
         int64_t x = small_value(a), y = small_value(b), n;
@@ -2751,7 +2987,7 @@ static MlfValue *big_integer_extended(Primitive p, MlfValue *a, MlfValue *b) {
             if (n >= SMALL_MIN && n <= SMALL_MAX) return small(n);
         }
     }
-    MlfValue *result = value(BIG_INTEGER);
+    MlfObj *result = value(BIG_INTEGER);
     mpz_init(result->as.integer);
     if (p == MUL_INTEGER && (small_integer(a) || small_integer(b))) {
         MlfValue *big = small_integer(a) ? b : a;
@@ -2759,16 +2995,16 @@ static MlfValue *big_integer_extended(Primitive p, MlfValue *a, MlfValue *b) {
         if (small_integer(big)) {
             mpz_set_si(result->as.integer,small_value(big));
             mpz_mul_si(result->as.integer,result->as.integer,n);
-        } else mpz_mul_si(result->as.integer,big->as.integer,n);
+        } else mpz_mul_si(result->as.integer,mlf_untag(big)->as.integer,n);
     } else {
         /* GMP accepts immutable operand pointers. Only immediate operands
          * need a temporary, avoiding two full bignum copies per operation. */
         mpz_t left, right;
         mpz_srcptr x, y;
         if (small_integer(a)) { mpz_init_set_si(left,small_value(a)); x = left; }
-        else x = a->as.integer;
+        else x = mlf_untag(a)->as.integer;
         if (small_integer(b)) { mpz_init_set_si(right,small_value(b)); y = right; }
-        else y = b->as.integer;
+        else y = mlf_untag(b)->as.integer;
         if (p == MUL_INTEGER) mpz_mul(result->as.integer,x,y);
         else if (p == QUOT_INTEGER) mpz_tdiv_q(result->as.integer,x,y);
         else mpz_tdiv_r(result->as.integer,x,y);
@@ -2779,7 +3015,7 @@ static MlfValue *big_integer_extended(Primitive p, MlfValue *a, MlfValue *b) {
 }
 
 static MlfValue *read_big_integer(MlfValue *entry) {
-    MlfValue *s = expect(entry, STRING);
+    MlfObj *s = expect(entry, STRING);
     size_t n = s->as.string.length, i = 0;
     const char *bytes = s->as.string.bytes;
     if (n && (bytes[0] == '-' || bytes[0] == '+')) ++i;
@@ -2791,29 +3027,30 @@ static MlfValue *read_big_integer(MlfValue *entry) {
 }
 
 static int big_integer_compare(MlfValue *a, MlfValue *b) {
-    a = expect(a, BIG_INTEGER); b = expect(b, BIG_INTEGER);
+    a = expect_value(a, BIG_INTEGER); b = expect_value(b, BIG_INTEGER);
     if (small_integer(a) && small_integer(b)) return (small_value(a) > small_value(b)) - (small_value(a) < small_value(b));
     if (small_integer(a)) {
-        int order = mpz_cmp_si(b->as.integer, (int64_t)small_value(a));
+        int order = mpz_cmp_si(mlf_untag(b)->as.integer, (int64_t)small_value(a));
         return (order < 0) - (order > 0);
     }
-    if (small_integer(b)) return mpz_cmp_si(a->as.integer, (int64_t)small_value(b));
-    return mpz_cmp(a->as.integer, b->as.integer);
+    if (small_integer(b)) return mpz_cmp_si(mlf_untag(a)->as.integer, (int64_t)small_value(b));
+    return mpz_cmp(mlf_untag(a)->as.integer, mlf_untag(b)->as.integer);
 }
 
 
 static MlfValue *int_to_integer(MlfValue *entry) {
-    entry = expect(entry, INTEGER);
+    entry = expect_value(entry, INTEGER);
     if (small_integer(entry)) return entry;
-    MlfValue *result = value(BIG_INTEGER);
-    mpz_init_set_si(result->as.integer,entry->as.fixed_integer);
-    return result;
+    MlfObj *result = value(BIG_INTEGER);
+    mpz_init_set_si(result->as.integer,mlf_untag(entry)->as.fixed_integer);
+    return mlf_tag_whnf(result);
 }
 static MlfValue *integer_to_int(MlfValue *entry) {
-    entry = expect(entry, BIG_INTEGER);
+    entry = expect_value(entry, BIG_INTEGER);
     if (small_integer(entry)) return entry;
-    uint64_t bits = mpz_get_ui(entry->as.integer);
-    if (mpz_sgn(entry->as.integer) < 0) bits = UINT64_C(0) - bits;
+    MlfObj *obj = mlf_untag(entry);
+    uint64_t bits = mpz_get_ui(obj->as.integer);
+    if (mpz_sgn(obj->as.integer) < 0) bits = UINT64_C(0) - bits;
     return fixed_integer(integer_bits(bits));
 }
 static MlfValue *integer_bit_count(Primitive p, MlfValue *entry) {
@@ -2824,8 +3061,8 @@ static MlfValue *integer_bit_count(Primitive p, MlfValue *entry) {
 }
 
 int64_t mlf_truth(MlfValue *entry) {
-    MlfValue *b = expect(entry, MLF_BOOLEAN);
-    return boolean_value(b) ? ((uintptr_t)b == 6) : b->as.boolean;
+    MlfValue *b = expect_value(entry, MLF_BOOLEAN);
+    return boolean_value(b) ? ((uintptr_t)b == 6) : mlf_untag(b)->as.boolean;
 }
 
 static uint64_t bounded_integer(MlfValue *entry, uint64_t limit, const char *error) {
@@ -2843,14 +3080,14 @@ uint8_t mlf_byte(MlfValue *entry) {
 double mlf_int_to_double(MlfValue *entry) { return (double)unbox_integer(entry); }
 static double big_integer_to_double(MlfValue *entry) {
     /* Decimal conversion rounds to nearest, unlike mpz_get_d's truncation. */
-    MlfValue *decimal = show_big_integer(entry);
+    MlfObj *decimal = mlf_untag(show_big_integer(entry));
     return strtod(decimal->as.string.bytes,NULL);
 }
 
 static MlfValue *format_double(MlfValue *places, MlfValue *entry) {
     /* Match the strict left-to-right arguments of saturated generated calls,
      * including when the primitive escapes and is applied by the runtime. */
-    places = expect(places,INTEGER);
+    places = expect_value(places,INTEGER);
     double n = unbox_double(entry);
     int precision = (int)bounded_integer(places,17,"Double precision must be between 0 and 17");
     if (isnan(n)) return mlf_string("NaN",3);
@@ -2864,11 +3101,11 @@ static MlfValue *format_double(MlfValue *places, MlfValue *entry) {
 }
 
 static MlfValue *array_write_action(Tag tag, MlfValue *a, MlfValue *i, MlfValue *x) {
-    MlfValue *result = value_uninit(tag);
+    MlfObj *result = value_uninit(tag);
     result->as.array_write.array = a;
     result->as.array_write.index = i;
     result->as.array_write.entry = x;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 /* The private index slot retains the generated string ABI. ASCII needs only
@@ -2879,7 +3116,7 @@ static MlfValue *array_write_action(Tag tag, MlfValue *a, MlfValue *i, MlfValue 
  * the address, but must not read or modify the sentinel's contents. */
 size_t mlf_ascii_string_indices;
 #define ascii_string_indices mlf_ascii_string_indices
-static size_t *string_indices(MlfValue *text) {
+static size_t *string_indices(MlfObj *text) {
     if (text->as.string.indices) return text->as.string.indices;
     const unsigned char *bytes = (const unsigned char *)text->as.string.bytes;
     size_t length = text->as.string.length, count = 0;
@@ -2930,7 +3167,7 @@ static size_t *string_indices(MlfValue *text) {
     return indices;
 }
 
-static size_t string_index_count(MlfValue *text, size_t *indices) {
+static size_t string_index_count(MlfObj *text, size_t *indices) {
     return indices == &ascii_string_indices ? text->as.string.length :
         indices[0] == SIZE_MAX ? indices[1] : indices[0];
 }
@@ -2952,18 +3189,18 @@ static size_t string_byte_offset(size_t *indices, size_t scalar) {
     return scalar + indices[5];
 }
 
-static size_t string_length(MlfValue *text) {
+static size_t string_length(MlfObj *text) {
     return string_index_count(text,string_indices(text));
 }
 
 static MlfValue *string_code_at(MlfValue *text, MlfValue *index) {
-    text = expect(text,STRING);
-    index = expect(index,INTEGER);
-    size_t *indices = string_indices(text);
-    size_t count = string_index_count(text,indices);
+    MlfObj *t = expect(text,STRING);
+    index = expect_value(index,INTEGER);
+    size_t *indices = string_indices(t);
+    size_t count = string_index_count(t,indices);
     if (!count) fail("string index out of bounds");
     size_t i = (size_t)bounded_integer(index,count-1,"string index out of bounds");
-    const unsigned char *bytes = (const unsigned char *)text->as.string.bytes;
+    const unsigned char *bytes = (const unsigned char *)t->as.string.bytes;
     if (indices == &ascii_string_indices) return small((int64_t)bytes[i]);
     size_t position = string_byte_offset(indices,i), end = string_byte_offset(indices,i+1);
     unsigned scalar = bytes[position++];
@@ -2980,10 +3217,10 @@ MlfValue *mlf_string_length(MlfValue *text) {
  * asks for scalar length before byte length; that established cache is reused.
  * Standalone calls retain the same Unicode validation as stringLength. */
 MlfValue *mlf_string_utf8_length(MlfValue *text) {
-    text = expect(text, STRING);
-    if (text->as.string.length > INT64_MAX) fail("string too large");
-    (void)string_indices(text);
-    return small((int64_t)text->as.string.length);
+    MlfObj *t = expect(text, STRING);
+    if (t->as.string.length > INT64_MAX) fail("string too large");
+    (void)string_indices(t);
+    return small((int64_t)t->as.string.length);
 }
 
 MlfValue *mlf_string_code_at(MlfValue *text, MlfValue *index) {
@@ -2991,25 +3228,26 @@ MlfValue *mlf_string_code_at(MlfValue *text, MlfValue *index) {
 }
 
 static MlfValue *string_slice(MlfValue *text, MlfValue *offset, MlfValue *count) {
-    text = expect(text,STRING);
-    offset = expect(offset,INTEGER);
-    count = expect(count,INTEGER);
-    size_t *indices = string_indices(text);
-    size_t scalars = string_index_count(text,indices);
+    MlfObj *t = expect(text,STRING);
+    offset = expect_value(offset,INTEGER);
+    count = expect_value(count,INTEGER);
+    size_t *indices = string_indices(t);
+    size_t scalars = string_index_count(t,indices);
     size_t start = (size_t)bounded_integer(offset,scalars,"string slice out of bounds");
     size_t length = (size_t)bounded_integer(count,scalars-start,"string slice out of bounds");
     if (indices == &ascii_string_indices) {
-        MlfValue *result = mlf_string(text->as.string.bytes + start,length);
-        GC_reachable_here(text);
-        if (result->as.string.indices != &ascii_string_indices) {
-            result->as.string.indices = &ascii_string_indices;
+        MlfValue *result = mlf_string(t->as.string.bytes + start,length);
+        GC_reachable_here(t);
+        MlfObj *res_obj = mlf_untag(result);
+        if (res_obj->as.string.indices != &ascii_string_indices) {
+            res_obj->as.string.indices = &ascii_string_indices;
         }
         return result;
     }
     size_t first = string_byte_offset(indices,start);
     size_t last = string_byte_offset(indices,start+length);
-    MlfValue *result = mlf_string(text->as.string.bytes + first,last-first);
-    GC_reachable_here(text);
+    MlfValue *result = mlf_string(t->as.string.bytes + first,last-first);
+    GC_reachable_here(t);
     return result;
 }
 
@@ -3047,7 +3285,7 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
         return mlf_string("", 0);
     }
     if (tag != SOURCE_CONS) fail("expected canonical string list");
-    roots[1] = expect(mlf_field(roots[0], 0), STRING);
+    roots[1] = expect_value(mlf_field(roots[0], 0), STRING);
     roots[2] = mlf_field(roots[0], 1);
     if (mlf_tag(roots[2]) == SOURCE_NIL) {
         MlfValue *result = roots[1];
@@ -3062,7 +3300,7 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
     roots[2] = roots[0];
     while ((tag = mlf_tag(roots[2])) != SOURCE_NIL) {
         if (tag != SOURCE_CONS) fail("expected canonical string list");
-        MlfValue *piece = expect(mlf_field(roots[2], 0), STRING);
+        MlfObj *piece = expect(mlf_field(roots[2], 0), STRING);
         if (piece->as.string.length >= SIZE_MAX - length) fail("string too large");
         length += piece->as.string.length;
         roots[2] = mlf_field(roots[2], 1);
@@ -3070,13 +3308,13 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
 
     if (length == 0) {
         mlf_roots_leave(&frame);
-        return (MlfValue *)&mlf_static_empty_string;
+        return mlf_tag_whnf_const(&mlf_static_empty_string);
     }
     if (length == 1) {
         unsigned char byte = 0;
         roots[2] = roots[0];
         while (mlf_tag(roots[2]) != SOURCE_NIL) {
-            MlfValue *piece = expect(mlf_field(roots[2], 0), STRING);
+            MlfObj *piece = expect(mlf_field(roots[2], 0), STRING);
             if (piece->as.string.length) {
                 byte = (unsigned char)piece->as.string.bytes[0];
                 break;
@@ -3084,20 +3322,20 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
             roots[2] = mlf_field(roots[2], 1);
         }
         mlf_roots_leave(&frame);
-        return (MlfValue *)&mlf_static_byte_strings[byte];
+        return mlf_tag_whnf_const(&mlf_static_byte_strings[byte]);
     }
 
-    roots[3] = alloc_string_storage(length);
+    roots[3] = mlf_tag_whnf(alloc_string_storage(length));
     size_t offset = 0;
     roots[2] = roots[0];
     while (mlf_tag(roots[2]) != SOURCE_NIL) {
-        MlfValue *piece = expect(mlf_field(roots[2], 0), STRING);
+        MlfObj *piece = expect(mlf_field(roots[2], 0), STRING);
         if (piece->as.string.length)
-            memcpy(roots[3]->as.string.bytes + offset, piece->as.string.bytes, piece->as.string.length);
+            memcpy(mlf_untag(roots[3])->as.string.bytes + offset, piece->as.string.bytes, piece->as.string.length);
         offset += piece->as.string.length;
         roots[2] = mlf_field(roots[2], 1);
     }
-    roots[3]->as.string.bytes[length] = 0;
+    mlf_untag(roots[3])->as.string.bytes[length] = 0;
     GC_reachable_here(roots[0]);
     MlfValue *result = roots[3];
     mlf_roots_leave(&frame);
@@ -3121,10 +3359,11 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
     int64_t tag;
     while ((tag = mlf_tag(roots[1])) != SOURCE_NIL) {
         if (tag != SOURCE_CONS) fail("expected canonical string list");
-        roots[3] = expect(mlf_field(roots[1], 0), STRING);
-        size_t count = string_length(roots[3]);
+        roots[3] = expect_value(mlf_field(roots[1], 0), STRING);
+        MlfObj *field_obj = mlf_untag(roots[3]);
+        size_t count = string_length(field_obj);
         size_t extra = decimal_size(count) + 1;
-        size_t bytes = roots[3]->as.string.length;
+        size_t bytes = field_obj->as.string.length;
         if (extra > INT64_MAX - scalars || count > INT64_MAX - scalars - extra ||
             extra > INT64_MAX - length || bytes > INT64_MAX - length - extra)
             fail("string too large");
@@ -3134,25 +3373,27 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
     }
     if (length == 0) {
         mlf_roots_leave(&frame);
-        return (MlfValue *)&mlf_static_empty_string;
+        return mlf_tag_whnf_const(&mlf_static_empty_string);
     }
-    roots[2] = alloc_string_storage(length);
+    roots[2] = mlf_tag_whnf(alloc_string_storage(length));
     size_t offset = 0;
     roots[1] = roots[0];
     while (mlf_tag(roots[1]) != SOURCE_NIL) {
-        roots[3] = expect(mlf_field(roots[1], 0), STRING);
-        size_t count = string_length(roots[3]), digits = decimal_size(count);
-        char *target = roots[2]->as.string.bytes + offset;
+        roots[3] = expect_value(mlf_field(roots[1], 0), STRING);
+        MlfObj *field_obj = mlf_untag(roots[3]);
+        MlfObj *out_obj = mlf_untag(roots[2]);
+        size_t count = string_length(field_obj), digits = decimal_size(count);
+        char *target = out_obj->as.string.bytes + offset;
         target[digits] = ':';
         size_t position = digits;
         do { target[--position] = (char)('0' + count % 10); count /= 10; } while (count);
         offset += digits + 1;
-        if (roots[3]->as.string.length)
-            memcpy(roots[2]->as.string.bytes + offset, roots[3]->as.string.bytes, roots[3]->as.string.length);
-        offset += roots[3]->as.string.length;
+        if (field_obj->as.string.length)
+            memcpy(out_obj->as.string.bytes + offset, field_obj->as.string.bytes, field_obj->as.string.length);
+        offset += field_obj->as.string.length;
         roots[1] = mlf_field(roots[1], 1);
     }
-    roots[2]->as.string.bytes[length] = 0;
+    mlf_untag(roots[2])->as.string.bytes[length] = 0;
     GC_reachable_here(roots[0]);
     MlfValue *result = roots[2];
     mlf_roots_leave(&frame);
@@ -3163,7 +3404,7 @@ static MlfValue *text_chars_step(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
     MlfValue *text = mlf_env_get(env, 0);
     uint64_t index = bounded_integer(mlf_env_get(env, 1), INT64_MAX, "text index overflow");
-    if (index == string_length(text)) return mlf_constructor(SOURCE_NIL, 0);
+    if (index == string_length(mlf_untag(text))) return mlf_constructor(SOURCE_NIL, 0);
     MlfEnv *next = mlf_env_new(2);
     mlf_env_set(next, 0, text);
     mlf_env_set(next, 1, small((int64_t)index + 1));
@@ -3172,7 +3413,7 @@ static MlfValue *text_chars_step(MlfEnv *env, MlfValue *ignored) {
 }
 static MlfValue *text_to_chars(MlfValue *text) {
     MlfEnv *env = mlf_env_new(2);
-    mlf_env_set(env, 0, expect(text, STRING));
+    mlf_env_set(env, 0, expect_value(text, STRING));
     mlf_env_set(env, 1, small(0));
     return text_chars_step(env, NULL);
 }
@@ -3181,7 +3422,7 @@ static MlfValue *text_from_chars(MlfValue *chars) {
     char *bytes = allocate(capacity);
     while (mlf_tag(chars) != SOURCE_NIL) {
         if (mlf_tag(chars) != SOURCE_CONS) fail("expected canonical character list");
-        MlfValue *piece = string_from_code(mlf_field(chars, 0));
+        MlfObj *piece = mlf_untag(string_from_code(mlf_field(chars, 0)));
         size_t n = piece->as.string.length;
         if (size > SIZE_MAX - n) fail("string too large");
         if (size + n > capacity) {
@@ -3202,11 +3443,11 @@ static MlfValue *text_from_chars(MlfValue *chars) {
  * is not a new ordinary class dictionary and does not simulate machine stacks. */
 static MlfValue *push_call_stack(MlfValue *frame, MlfValue *stack) {
     if (mlf_tag(frame) != SOURCE_STACK_FRAME) fail("expected source stack frame");
-    stack = expect(stack, CALL_STACK);
-    MlfValue *result = value(CALL_STACK);
+    stack = expect_value(stack, CALL_STACK);
+    MlfObj *result = value(CALL_STACK);
     result->as.application.function = frame;
     result->as.application.argument = stack;
-    return result;
+    return mlf_tag_whnf(result);
 }
 static MlfValue *chars_append_step(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
@@ -3228,12 +3469,13 @@ static void source_coordinates(MlfValue *frame) {
     /* GHC SrcLoc's four machine-Int fields are strict once its location is
      * demanded, even though the end coordinates are not pretty-printed. */
     for (unsigned i = 4; i < 8; ++i) {
-        (void)expect(mlf_field(frame, i), INTEGER);
+        (void)expect_value(mlf_field(frame, i), INTEGER);
     }
 }
 static MlfValue *stack_segment(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
-    MlfValue *stack = expect(mlf_env_get(env, 0), CALL_STACK);
+    MlfValue *stack_val = expect_value(mlf_env_get(env, 0), CALL_STACK);
+    MlfObj *stack = mlf_untag(stack_val);
     MlfValue *frame = stack->as.application.function;
     if (!frame) return mlf_constructor(SOURCE_NIL, 0);
     unsigned part = (unsigned)bounded_integer(mlf_env_get(env, 1), 12, "invalid stack segment");
@@ -3257,15 +3499,15 @@ static MlfValue *stack_segment(MlfEnv *env, MlfValue *ignored) {
     default: text = mlf_field(frame, 2); break;
     }
     MlfEnv *next = mlf_env_new(2);
-    mlf_env_set(next, 0, stack);
+    mlf_env_set(next, 0, stack_val);
     mlf_env_set(next, 1, small((int64_t)part + 1));
     return chars_append(text_to_chars(text), mlf_thunk(stack_segment, next));
 }
 static MlfValue *pretty_call_stack(MlfValue *stack) {
-    stack = expect(stack, CALL_STACK);
-    if (!stack->as.application.function) return mlf_constructor(SOURCE_NIL, 0);
+    MlfValue *stack_val = expect_value(stack, CALL_STACK);
+    if (!mlf_untag(stack_val)->as.application.function) return mlf_constructor(SOURCE_NIL, 0);
     MlfEnv *env = mlf_env_new(2);
-    mlf_env_set(env, 0, stack);
+    mlf_env_set(env, 0, stack_val);
     mlf_env_set(env, 1, small(0));
     const char *header = "CallStack (from HasCallStack):";
     return force(chars_append(text_to_chars(mlf_string(header, strlen(header))),
@@ -3280,7 +3522,7 @@ static void write_diagnostic_chars(MlfValue *chars) {
         unsigned code = (unsigned)bounded_integer(ch, 0x10ffff, "invalid Char codepoint");
         if (code >= 0xd800 && code <= 0xdfff) fprintf(stderr, "\\u%04x", code);
         else {
-            MlfValue *piece = string_from_code(ch);
+            MlfObj *piece = mlf_untag(string_from_code(ch));
             fwrite(piece->as.string.bytes, 1, piece->as.string.length, stderr);
         }
         chars = mlf_field(chars, 1);
@@ -3313,18 +3555,18 @@ static _Noreturn void uncaught_io_error(MlfValue *error, MlfValue *stack, MlfVal
 }
 
 static MlfValue *compare_string(MlfValue *a, MlfValue *b) {
-    a = expect(a,STRING); b = expect(b,STRING);
-    size_t left = a->as.string.length, right = b->as.string.length;
-    int order = memcmp(a->as.string.bytes,b->as.string.bytes,left < right ? left : right);
+    MlfObj *oa = expect(a,STRING), *ob = expect(b,STRING);
+    size_t left = oa->as.string.length, right = ob->as.string.length;
+    int order = memcmp(oa->as.string.bytes,ob->as.string.bytes,left < right ? left : right);
     if (!order) order = (left > right) - (left < right);
     return small((order > 0) - (order < 0));
 }
 
 static int decimal_digit(char c) { return c >= '0' && c <= '9'; }
 static MlfValue *read_double(MlfValue *text) {
-    text = expect(text,STRING);
-    const char *s = text->as.string.bytes;
-    size_t n = text->as.string.length, i = 0, start;
+    MlfObj *t = expect(text,STRING);
+    const char *s = t->as.string.bytes;
+    size_t n = t->as.string.length, i = 0, start;
     if (i < n && (s[i] == '-' || s[i] == '+')) ++i;
     start = i;
     while (i < n && decimal_digit(s[i])) ++i;
@@ -3360,23 +3602,26 @@ static MlfValue *double_from_bits(MlfValue *entry) {
 
 /* State actions are immutable descriptions, distinct from IO. Stored operands
  * remain lazy until the local executor needs their sizes, indices or arrays. */
-static MlfValue *st_action(Primitive operation, size_t count,
-                           MlfValue *first, MlfValue *second, MlfValue *third) {
+static MlfValue *tagged_action(Tag tag, Primitive operation, size_t count,
+                               MlfValue *first, MlfValue *second, MlfValue *third) {
     MlfEnv *arguments = mlf_env_new(count);
     if (count > 0) mlf_env_set(arguments,0,first);
     if (count > 1) mlf_env_set(arguments,1,second);
     if (count > 2) mlf_env_set(arguments,2,third);
-    MlfValue *result = value(ST_ACTION);
+    MlfObj *result = value(tag);
     result->as.primitive.identity = operation;
     result->as.primitive.arguments = arguments;
-    return result;
+    return mlf_tag_whnf(result);
+}
+
+static MlfValue *st_action(Primitive operation, size_t count,
+                           MlfValue *first, MlfValue *second, MlfValue *third) {
+    return tagged_action(ST_ACTION, operation, count, first, second, third);
 }
 
 static MlfValue *async_action(Primitive operation, size_t count,
                               MlfValue *a, MlfValue *b, MlfValue *c) {
-    MlfValue *result = st_action(operation, count, a, b, c);
-    result->tag = ASYNC_ACTION;
-    return result;
+    return tagged_action(ASYNC_ACTION, operation, count, a, b, c);
 }
 
 static MlfValue *run_st(MlfValue *root);
@@ -3412,7 +3657,7 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case PUT_BYTES: return array_write_action(PUT_BYTES_ACTION,a,b,c);
     case WRITE_INT_TABLE: return array_write_action(WRITE_TABLE_ACTION,a,b,c);
     case BYTE_ARRAY_CRC32: return array_write_action(CRC32_ACTION,a,b,c);
-    case EMPTY_CALL_STACK: return value(CALL_STACK);
+    case EMPTY_CALL_STACK: return mlf_tag_whnf(value(CALL_STACK));
     case PUSH_CALL_STACK: return push_call_stack(a, b);
     case PRETTY_CALL_STACK: return pretty_call_stack(a);
     case TEXT_TO_CHARS: return text_to_chars(a);
@@ -3422,25 +3667,26 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case CHAR_CODE: case CHAR_FROM_CODE:
         return small((int64_t)bounded_integer(a, 0x10ffff, "invalid Char codepoint"));
     case USER_ERROR: {
-        MlfValue *error = value(IO_ERROR_VALUE);
+        MlfObj *error = value(IO_ERROR_VALUE);
         error->as.indirect = a;
-        return error;
+        return mlf_tag_whnf(error);
     }
     case IO_ERROR_STRING: return force(expect(a, IO_ERROR_VALUE)->as.indirect);
     case SHOW_INT: return show_integer(a);
     case CONCAT_STRING: {
-        a = expect(a, STRING); b = expect(b, STRING);
-        size_t left = a->as.string.length, right = b->as.string.length;
+        MlfValue *va = expect_value(a, STRING), *vb = expect_value(b, STRING);
+        MlfObj *oa = mlf_untag(va), *ob = mlf_untag(vb);
+        size_t left = oa->as.string.length, right = ob->as.string.length;
         if (right >= SIZE_MAX - left) fail("string too large");
-        if (!left) return b;
-        if (!right) return a;
-        MlfValue *result = alloc_string_storage(left + right);
-        memcpy(result->as.string.bytes, a->as.string.bytes, left);
-        memcpy(result->as.string.bytes + left, b->as.string.bytes, right);
+        if (!left) return vb;
+        if (!right) return va;
+        MlfObj *result = alloc_string_storage(left + right);
+        memcpy(result->as.string.bytes, oa->as.string.bytes, left);
+        memcpy(result->as.string.bytes + left, ob->as.string.bytes, right);
         result->as.string.bytes[left + right] = 0;
-        GC_reachable_here(a);
-        GC_reachable_here(b);
-        return result;
+        GC_reachable_here(oa);
+        GC_reachable_here(ob);
+        return mlf_tag_whnf(result);
     }
     case ADD_INT: return mlf_add_int(a,b);
     case SUB_INT: return mlf_sub_int(a,b);
@@ -3469,12 +3715,13 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case DOUBLE_TO_BITS: return double_to_bits(a);
     case DOUBLE_FROM_BITS: return double_from_bits(a);
     case SEQ: (void)force(a); return b;
-    case PANIC:
-        a = expect(a,STRING);
+    case PANIC: {
+        MlfObj *oa = expect(a,STRING);
         fprintf(stderr,"Runtime: ");
-        for (size_t i = 0; i < a->as.string.length; ++i) fprintf(stderr,"%c",(unsigned char)a->as.string.bytes[i]);
+        for (size_t i = 0; i < oa->as.string.length; ++i) fprintf(stderr,"%c",(unsigned char)oa->as.string.bytes[i]);
         fprintf(stderr,"\n");
         cleanup(); exit(1);
+    }
     case ADD_DOUBLE: case SUB_DOUBLE: case MUL_DOUBLE: case DIV_DOUBLE: case EQ_DOUBLE: case LT_DOUBLE: {
         double x = unbox_double(a);
         double y = unbox_double(b);
@@ -3493,10 +3740,11 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case EQ_INT: return mlf_eq_int(a,b);
     case LT_INT: return mlf_lt_int(a,b);
     case UNSIGNED_LT_INT: return integer_binary(p,a,b);
-    case EQ_STRING:
-        a = expect(a, STRING); b = expect(b, STRING);
-        return mlf_boolean(a->as.string.length == b->as.string.length &&
-            !memcmp(a->as.string.bytes, b->as.string.bytes, a->as.string.length));
+    case EQ_STRING: {
+        MlfObj *oa = expect(a, STRING), *ob = expect(b, STRING);
+        return mlf_boolean(oa->as.string.length == ob->as.string.length &&
+            !memcmp(oa->as.string.bytes, ob->as.string.bytes, oa->as.string.length));
+    }
     case IF_THEN_ELSE:
         return mlf_truth(a) ? b : c;
     default: fail("unknown primitive");
@@ -3517,10 +3765,10 @@ _Static_assert(sizeof(primitive_arities) / sizeof(primitive_arities[0]) == PRIMI
 static MlfValue *primitive(Primitive p, MlfEnv *arguments) {
     size_t n = env_count(arguments);
     if (n < primitive_arities[p]) {
-        MlfValue *result = value(PRIMITIVE);
+        MlfObj *result = value(PRIMITIVE);
         result->as.primitive.identity = p;
         result->as.primitive.arguments = arguments;
-        return result;
+        return mlf_tag_whnf(result);
     }
     if (n != primitive_arities[p]) fail("primitive arity mismatch");
     return primitive_result(p, n > 0 ? arguments->slots[0] : NULL,
@@ -3529,13 +3777,14 @@ static MlfValue *primitive(Primitive p, MlfEnv *arguments) {
 }
 
 static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {
-    if (immediate(function)) fail("application of a non-function");
-    switch (function->tag) {
-    case CLOSURE: return function->as.closure.code(function->as.closure.env, argument);
-    case CLOSURE_MULTI: return function->as.closure_multi.code(function->as.closure_multi.env, argument);
+    if (is_immediate(function)) fail("application of a non-function");
+    MlfObj *fn = mlf_untag(function);
+    switch (fn->tag) {
+    case CLOSURE: return fn->as.closure.code(fn->as.closure.env, argument);
+    case CLOSURE_MULTI: return fn->as.closure_multi.code(fn->as.closure_multi.env, argument);
     case PRIMITIVE: {
-        Primitive p = function->as.primitive.identity;
-        MlfEnv *args = function->as.primitive.arguments;
+        Primitive p = fn->as.primitive.identity;
+        MlfEnv *args = fn->as.primitive.arguments;
         size_t have = env_count(args);
         size_t arity = primitive_arities[p];
         if (have + 1 == arity) {
@@ -3548,19 +3797,19 @@ static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {
     }
     case CONSTRUCTOR_WIDE: fail("constructor overapplication");
     case CONSTRUCTOR: {
-        MlfEnv *fields = function->as.constructor.fields;
-        uint64_t arity = (uint64_t)function->as.constructor.arity;
+        MlfEnv *fields = fn->as.constructor.fields;
+        uint64_t arity = (uint64_t)fn->as.constructor.arity;
         size_t have = env_count(fields);
         if (have >= arity) fail("constructor overapplication");
-        if (arity == 1) return mlf_constructor1(function->as.constructor.identity, argument);
+        if (arity == 1) return mlf_constructor1(fn->as.constructor.identity, argument);
         if (arity == 2 && have == 1)
-            return mlf_constructor2(function->as.constructor.identity, fields->slots[0], argument);
+            return mlf_constructor2(fn->as.constructor.identity, fields->slots[0], argument);
         if (have + 1 == arity)
-            return build_wide_constructor(function->as.constructor.identity, arity, fields, &argument, 1);
-        MlfValue *result = value(CONSTRUCTOR);
-        result->as.constructor = function->as.constructor;
+            return build_wide_constructor(fn->as.constructor.identity, arity, fields, &argument, 1);
+        MlfObj *result = value(CONSTRUCTOR);
+        result->as.constructor = fn->as.constructor;
         result->as.constructor.fields = append(fields, argument);
-        return result;
+        return mlf_tag_whnf(result);
     }
     default: fail("application of a non-function");
     }
@@ -3573,7 +3822,7 @@ static MlfValue *apply(MlfValue *function, MlfValue *argument) {
 /* Follow tail applications/indirections iteratively and update every thunk
  * on the spine. BUSY catches recursive demand, including x = x cycles.
  */
-static void memoize(MlfValue *old, MlfValue *entry) {
+static void memoize(MlfObj *old, MlfValue *entry) {
     old->tag = INDIRECT;
     /* The collector scans the whole union, so discard obsolete closure
      * environments and application arguments after memoizing the result. */
@@ -3585,27 +3834,29 @@ static void memoize(MlfValue *old, MlfValue *entry) {
 /* A BUSY cell cannot be entered again. Its two payload words are available
  * until memoization, so the cell can root the preceding update without a
  * separate allocation or retaining its obsolete argument or environment. */
-static void link_update(MlfValue *cell, MlfValue *previous) {
+static void link_update(MlfObj *cell, MlfObj *previous) {
     cell->tag = BUSY;
     cell->as.closure.env = NULL;
-    cell->as.indirect = previous;
-    mlf_wb_slot(cell, &cell->as.indirect, previous);
+    MlfValue *prev_val = previous ? mlf_tag_deferred(previous) : NULL;
+    cell->as.indirect = prev_val;
+    mlf_wb_slot(cell, &cell->as.indirect, prev_val);
 }
 
 static MlfValue *force(MlfValue *entry) {
-    MlfValue *updates = NULL;
+    MlfObj *updates = NULL;
     for (;;) {
         if (!entry) fail("missing runtime value");
-        if (immediate(entry)) break;
-        Tag tag = entry->tag;
+        if (is_whnf_fast(entry)) break;
+        MlfObj *obj = mlf_untag(entry);
+        Tag tag = obj->tag;
         if (tag == HOLE || tag == BUSY) fail("cyclic evaluation of a recursive binding");
         if (tag != THUNK && tag != APPLICATION && tag != INDIRECT) break;
         if (tag == INDIRECT) {
             MlfValue *ready = mlf_peek(entry);
             if (ready) { entry = ready; break; }
         }
-        MlfValue *old = entry;
-        MlfValue *previous = updates;
+        MlfObj *old = obj;
+        MlfObj *previous = updates;
         updates = old;
         if (tag == THUNK) {
             MlfCode code = old->as.closure.code;
@@ -3623,7 +3874,8 @@ static MlfValue *force(MlfValue *entry) {
         }
     }
     while (updates) {
-        MlfValue *previous = updates->as.indirect;
+        MlfValue *prev_val = updates->as.indirect;
+        MlfObj *previous = prev_val ? mlf_untag(prev_val) : NULL;
         memoize(updates, entry);
         updates = previous;
     }
@@ -3638,16 +3890,18 @@ MlfValue *mlf_force(MlfValue *entry) {
 
 static inline MlfValue *force_fast(MlfValue *entry) {
     if (entry) {
-        if (immediate(entry) || entry->tag >= CLOSURE) return entry;
-        if (entry->tag == INDIRECT) {
-            MlfValue *next = entry->as.indirect;
-            if (next && (immediate(next) || next->tag >= CLOSURE)) return next;
+        if (is_whnf_fast(entry)) return entry;
+        MlfObj *obj = mlf_untag(entry);
+        if (obj->tag >= CLOSURE) return entry;
+        if (obj->tag == INDIRECT) {
+            MlfValue *next = obj->as.indirect;
+            if (next && (is_whnf_fast(next) || mlf_untag(next)->tag >= CLOSURE)) return next;
         }
     }
     return force(entry);
 }
 
-static MlfValue *apply_primitive_many(MlfValue *function, MlfValue *const *args, size_t incoming) {
+static MlfValue *apply_primitive_many(MlfObj *function, MlfValue *const *args, size_t incoming) {
     Primitive p = function->as.primitive.identity;
     MlfEnv *existing = function->as.primitive.arguments;
     size_t have = env_count(existing);
@@ -3655,10 +3909,10 @@ static MlfValue *apply_primitive_many(MlfValue *function, MlfValue *const *args,
     if (have >= arity) fail("primitive arity mismatch");
     size_t need = arity - have;
     if (incoming < need) {
-        MlfValue *result = value(PRIMITIVE);
+        MlfObj *result = value(PRIMITIVE);
         result->as.primitive.identity = p;
         result->as.primitive.arguments = append_many(existing, args, incoming);
-        return result;
+        return mlf_tag_whnf(result);
     }
     MlfValue *a = have > 0 ? existing->slots[0] : args[0];
     MlfValue *b = arity > 1 ? (have > 1 ? existing->slots[1] : args[1 - have]) : NULL;
@@ -3671,7 +3925,7 @@ static MlfValue *apply_primitive_many(MlfValue *function, MlfValue *const *args,
     return mlf_apply3(result, args[need], args[need + 1], args[need + 2]);
 }
 
-static MlfValue *apply_constructor_many(MlfValue *function, MlfValue *const *args, size_t incoming) {
+static MlfValue *apply_constructor_many(MlfObj *function, MlfValue *const *args, size_t incoming) {
     int64_t identity = function->as.constructor.identity;
     uint64_t arity = (uint64_t)function->as.constructor.arity;
     MlfEnv *existing = function->as.constructor.fields;
@@ -3679,11 +3933,11 @@ static MlfValue *apply_constructor_many(MlfValue *function, MlfValue *const *arg
     if (have >= arity) fail("constructor overapplication");
     uint64_t need = arity - have;
     if (incoming < need) {
-        MlfValue *result = value(CONSTRUCTOR);
+        MlfObj *result = value(CONSTRUCTOR);
         result->as.constructor.identity = identity;
         result->as.constructor.arity = (int64_t)arity;
         result->as.constructor.fields = append_many(existing, args, incoming);
-        return result;
+        return mlf_tag_whnf(result);
     }
     MlfValue *built;
     if (arity == 1) built = mlf_constructor1(identity, args[0]);
@@ -3696,32 +3950,34 @@ static MlfValue *apply_constructor_many(MlfValue *function, MlfValue *const *arg
 
 MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
     MlfValue *current = force_fast(function);
-    if (!immediate(current)) {
-        if (current->tag == CLOSURE)
-            return force_fast(current->as.closure.code(current->as.closure.env, a0));
-        if (current->tag == CLOSURE_MULTI)
-            return force_fast(current->as.closure_multi.code(current->as.closure_multi.env, a0));
+    if (!is_immediate(current)) {
+        MlfObj *fn = mlf_untag(current);
+        if (fn->tag == CLOSURE)
+            return force_fast(fn->as.closure.code(fn->as.closure.env, a0));
+        if (fn->tag == CLOSURE_MULTI)
+            return force_fast(fn->as.closure_multi.code(fn->as.closure_multi.env, a0));
     }
     return force_fast(apply_forced(current, a0));
 }
 
 MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
     MlfValue *current = force_fast(function);
-    if (!immediate(current)) {
-        if (current->tag == CLOSURE_MULTI) {
-            const MlfMultiDesc *desc = current->as.closure_multi.desc;
+    if (!is_immediate(current)) {
+        MlfObj *fn = mlf_untag(current);
+        if (fn->tag == CLOSURE_MULTI) {
+            const MlfMultiDesc *desc = fn->as.closure_multi.desc;
             if (desc->arity == 2)
-                return force_fast(desc->enter.enter2(current->as.closure_multi.env, a0, a1));
-            current = current->as.closure_multi.code(current->as.closure_multi.env, a0);
+                return force_fast(desc->enter.enter2(fn->as.closure_multi.env, a0, a1));
+            current = fn->as.closure_multi.code(fn->as.closure_multi.env, a0);
             return mlf_apply1(current, a1);
         }
-        if (current->tag == PRIMITIVE) {
+        if (fn->tag == PRIMITIVE) {
             MlfValue *args[2] = { a0, a1 };
-            return apply_primitive_many(current, args, 2);
+            return apply_primitive_many(fn, args, 2);
         }
-        if (current->tag == CONSTRUCTOR) {
+        if (fn->tag == CONSTRUCTOR) {
             MlfValue *args[2] = { a0, a1 };
-            return apply_constructor_many(current, args, 2);
+            return apply_constructor_many(fn, args, 2);
         }
     }
     current = apply_forced(current, a0);
@@ -3730,25 +3986,26 @@ MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
 
 MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2) {
     MlfValue *current = force_fast(function);
-    if (!immediate(current)) {
-        if (current->tag == CLOSURE_MULTI) {
-            const MlfMultiDesc *desc = current->as.closure_multi.desc;
+    if (!is_immediate(current)) {
+        MlfObj *fn = mlf_untag(current);
+        if (fn->tag == CLOSURE_MULTI) {
+            const MlfMultiDesc *desc = fn->as.closure_multi.desc;
             if (desc->arity == 3)
-                return force_fast(desc->enter.enter3(current->as.closure_multi.env, a0, a1, a2));
+                return force_fast(desc->enter.enter3(fn->as.closure_multi.env, a0, a1, a2));
             if (desc->arity == 2) {
-                current = desc->enter.enter2(current->as.closure_multi.env, a0, a1);
+                current = desc->enter.enter2(fn->as.closure_multi.env, a0, a1);
                 return mlf_apply1(current, a2);
             }
-            current = current->as.closure_multi.code(current->as.closure_multi.env, a0);
+            current = fn->as.closure_multi.code(fn->as.closure_multi.env, a0);
             return mlf_apply2(current, a1, a2);
         }
-        if (current->tag == PRIMITIVE) {
+        if (fn->tag == PRIMITIVE) {
             MlfValue *args[3] = { a0, a1, a2 };
-            return apply_primitive_many(current, args, 3);
+            return apply_primitive_many(fn, args, 3);
         }
-        if (current->tag == CONSTRUCTOR) {
+        if (fn->tag == CONSTRUCTOR) {
             MlfValue *args[3] = { a0, a1, a2 };
-            return apply_constructor_many(current, args, 3);
+            return apply_constructor_many(fn, args, 3);
         }
     }
     current = apply_forced(current, a0);
@@ -3757,27 +4014,28 @@ MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
 
 MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a2, MlfValue *a3) {
     MlfValue *current = force_fast(function);
-    if (!immediate(current)) {
-        if (current->tag == CLOSURE_MULTI) {
-            const MlfMultiDesc *desc = current->as.closure_multi.desc;
+    if (!is_immediate(current)) {
+        MlfObj *fn = mlf_untag(current);
+        if (fn->tag == CLOSURE_MULTI) {
+            const MlfMultiDesc *desc = fn->as.closure_multi.desc;
             if (desc->arity == 4)
-                return force_fast(desc->enter.enter4(current->as.closure_multi.env, a0, a1, a2, a3));
+                return force_fast(desc->enter.enter4(fn->as.closure_multi.env, a0, a1, a2, a3));
             if (desc->arity == 3) {
-                current = desc->enter.enter3(current->as.closure_multi.env, a0, a1, a2);
+                current = desc->enter.enter3(fn->as.closure_multi.env, a0, a1, a2);
                 return mlf_apply1(current, a3);
             }
             if (desc->arity == 2) {
-                current = desc->enter.enter2(current->as.closure_multi.env, a0, a1);
+                current = desc->enter.enter2(fn->as.closure_multi.env, a0, a1);
                 return mlf_apply2(current, a2, a3);
             }
         }
-        if (current->tag == PRIMITIVE) {
+        if (fn->tag == PRIMITIVE) {
             MlfValue *args[4] = { a0, a1, a2, a3 };
-            return apply_primitive_many(current, args, 4);
+            return apply_primitive_many(fn, args, 4);
         }
-        if (current->tag == CONSTRUCTOR) {
+        if (fn->tag == CONSTRUCTOR) {
             MlfValue *args[4] = { a0, a1, a2, a3 };
-            return apply_constructor_many(current, args, 4);
+            return apply_constructor_many(fn, args, 4);
         }
     }
     current = apply_forced(current, a0);
@@ -3863,7 +4121,7 @@ void mlf_gc_check(uint64_t count, MlfValue **values) {
 }
 
 static void write_string(MlfValue *entry, int newline) {
-    MlfValue *text = expect(entry, STRING);
+    MlfObj *text = expect(entry, STRING);
     size_t size = text->as.string.length;
     if (fwrite(text->as.string.bytes, 1, size, stdout) != size ||
         (newline && fputc('\n', stdout) == EOF) || fflush(stdout) == EOF)
@@ -3890,40 +4148,40 @@ static int valid_utf8(const unsigned char *bytes, size_t length) {
 }
 
 static const char *file_path(MlfValue *entry) {
-    entry = expect(entry,STRING);
-    if (memchr(entry->as.string.bytes,0,entry->as.string.length)) fail("file path contains NUL");
-    return entry->as.string.bytes;
+    MlfObj *obj = expect(entry,STRING);
+    if (memchr(obj->as.string.bytes,0,obj->as.string.length)) fail("file path contains NUL");
+    return obj->as.string.bytes;
 }
 
 #include "mlf_byte_file.h"
 #include "mlf_build_runner_hash.h"
 static MlfValue *byte_array_crc32(MlfValue *bytes, MlfValue *zero_start, MlfValue *zero_count) {
-    bytes = expect(bytes, BYTE_ARRAY);
-    size_t length = bytes->as.byte_array.length;
+    MlfObj *b = expect(bytes, BYTE_ARRAY);
+    size_t length = b->as.byte_array.length;
     size_t start = bounded_integer(zero_start, length, "invalid CRC zero range");
     size_t count = bounded_integer(zero_count, length-start, "invalid CRC zero range");
-    return small(mlf_crc32_zeros(bytes->as.byte_array.cells, length, start, count));
+    return small(mlf_crc32_zeros(b->as.byte_array.cells, length, start, count));
 }
 static MlfValue *byte_array_digest(MlfValue *bytes) {
-    bytes = expect(bytes, BYTE_ARRAY);
+    MlfObj *b = expect(bytes, BYTE_ARRAY);
     char hex[65];
-    build_hash(bytes->as.byte_array.cells, bytes->as.byte_array.length, hex);
+    build_hash(b->as.byte_array.cells, b->as.byte_array.length, hex);
     return mlf_string(hex, 64);
 }
 static MlfValue *byte_array_equal(MlfValue *left, MlfValue *right) {
-    left = expect(left, BYTE_ARRAY);
-    right = expect(right, BYTE_ARRAY);
-    size_t length = left->as.byte_array.length;
-    return mlf_boolean(length == right->as.byte_array.length &&
-        (!length || memcmp(left->as.byte_array.cells, right->as.byte_array.cells, length) == 0));
+    MlfObj *l = expect(left, BYTE_ARRAY);
+    MlfObj *r = expect(right, BYTE_ARRAY);
+    size_t length = l->as.byte_array.length;
+    return mlf_boolean(length == r->as.byte_array.length &&
+        (!length || memcmp(l->as.byte_array.cells, r->as.byte_array.cells, length) == 0));
 }
 static MlfValue *read_byte_file_or_error(MlfValue *name, MlfValue *bound) {
-    name = expect(name, STRING);
+    MlfObj *nobj = expect(name, STRING);
     int64_t limit = unbox_integer(bound);
     unsigned char *bytes = NULL; size_t length = 0;
-    const char *error = mlf_byte_file_read(name->as.string.bytes,
-        name->as.string.length, limit, &bytes, &length);
-    MlfValue *array = value(BYTE_ARRAY);
+    const char *error = mlf_byte_file_read(nobj->as.string.bytes,
+        nobj->as.string.length, limit, &bytes, &length);
+    MlfObj *array = value(BYTE_ARRAY);
     array->as.byte_array.length = length;
     array->as.byte_array.cells = NULL;
     unsigned char *cells = allocate_raw_uninit(length ? length : 1);
@@ -3932,21 +4190,22 @@ static MlfValue *read_byte_file_or_error(MlfValue *name, MlfValue *bound) {
     array->as.byte_array.cells = cells;
     free(bytes);
     /* Data.builtinDeclarations: tombstone0, unit1, nil2, cons3, tuple2=4. */
-    return mlf_constructor2(4, mlf_string(error, strlen(error)), array);
+    return mlf_constructor2(4, mlf_string(error, strlen(error)), mlf_tag_whnf(array));
 }
 static MlfValue *write_byte_file_or_error(MlfValue *name, MlfValue *bytes) {
     MlfValue *roots[2] = {NULL, NULL};
     MlfRoots frame;
     mlf_roots_enter(&frame, 2, roots);
-    roots[0] = expect(name, STRING);
+    roots[0] = expect_value(name, STRING);
     /* Validate path before demanding the array, matching the GHC adapter. */
-    if (memchr(roots[0]->as.string.bytes, 0, roots[0]->as.string.length)) {
+    if (memchr(mlf_untag(roots[0])->as.string.bytes, 0, mlf_untag(roots[0])->as.string.length)) {
         mlf_roots_leave(&frame);
         return mlf_string("file path contains NUL", 22);
     }
-    roots[1] = expect(bytes, BYTE_ARRAY);
-    const char *error = mlf_byte_file_write(roots[0]->as.string.bytes,
-        roots[0]->as.string.length, roots[1]->as.byte_array.cells, roots[1]->as.byte_array.length);
+    roots[1] = expect_value(bytes, BYTE_ARRAY);
+    MlfObj *nobj = mlf_untag(roots[0]), *bobj = mlf_untag(roots[1]);
+    const char *error = mlf_byte_file_write(nobj->as.string.bytes,
+        nobj->as.string.length, bobj->as.byte_array.cells, bobj->as.byte_array.length);
     GC_reachable_here(roots[0]);
     GC_reachable_here(roots[1]);
     mlf_roots_leave(&frame);
@@ -3983,18 +4242,19 @@ static void write_file(MlfValue *name, MlfValue *contents) {
     MlfValue *roots[2] = {NULL, NULL};
     MlfRoots frame;
     mlf_roots_enter(&frame, 2, roots);
-    roots[0] = expect(name, STRING);
-    if (memchr(roots[0]->as.string.bytes, 0, roots[0]->as.string.length)) {
+    roots[0] = expect_value(name, STRING);
+    if (memchr(mlf_untag(roots[0])->as.string.bytes, 0, mlf_untag(roots[0])->as.string.length)) {
         mlf_roots_leave(&frame);
         fail("file path contains NUL");
     }
-    roots[1] = expect(contents, STRING);
-    FILE *file = fopen(roots[0]->as.string.bytes, "wb");
+    roots[1] = expect_value(contents, STRING);
+    MlfObj *nobj = mlf_untag(roots[0]), *cobj = mlf_untag(roots[1]);
+    FILE *file = fopen(nobj->as.string.bytes, "wb");
     if (!file) {
         mlf_roots_leave(&frame);
         fail("IO error: file write failed");
     }
-    int failed = fwrite(roots[1]->as.string.bytes, 1, roots[1]->as.string.length, file) != roots[1]->as.string.length;
+    int failed = fwrite(cobj->as.string.bytes, 1, cobj->as.string.length, file) != cobj->as.string.length;
     if (fclose(file)) failed = 1;
     GC_reachable_here(roots[0]);
     GC_reachable_here(roots[1]);
@@ -4100,7 +4360,7 @@ static MLF_NOINLINE MlfValue *read_contents(void) {
 }
 
 static MlfValue *get_argument(MlfValue *entry) {
-    entry = expect(entry,INTEGER);
+    entry = expect_value(entry,INTEGER);
     if (!argument_count) fail("argument index out of bounds");
     uint64_t i = bounded_integer(entry,(uint64_t)argument_count-1,"argument index out of bounds");
     const char *s = argument_values[i];
@@ -4110,8 +4370,8 @@ static MlfValue *get_argument(MlfValue *entry) {
 }
 
 static void write_error(MlfValue *entry) {
-    entry = expect(entry,STRING);
-    if (fwrite(entry->as.string.bytes,1,entry->as.string.length,stderr) != entry->as.string.length || fflush(stderr) == EOF)
+    MlfObj *s = expect(entry,STRING);
+    if (fwrite(s->as.string.bytes,1,s->as.string.length,stderr) != s->as.string.length || fflush(stderr) == EOF)
         fail("IO error: output failed");
 }
 
@@ -4132,14 +4392,14 @@ static MlfValue *read_line(void) {
 MlfValue *mlf_get_byte_line(void) {
     ssize_t length = getline(&byte_line_buffer,&byte_line_capacity,stdin);
     if (length < 0 && !feof(stdin)) fail("IO error: byte input failed");
-    MlfValue *result = value(BYTE_ARRAY);
+    MlfObj *result = value(BYTE_ARRAY);
     size_t count = length < 0 ? 0 : (size_t)length;
     result->as.byte_array.length = count;
     unsigned char *cells = allocate_raw_uninit(count ? count : 1);
     if (length > 0) memcpy(cells,byte_line_buffer,(size_t)length);
     else cells[0] = 0;
     result->as.byte_array.cells = cells;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 static MlfValue *table_key(MlfValue *key) {
@@ -4147,7 +4407,7 @@ static MlfValue *table_key(MlfValue *key) {
     return n >= SMALL_MIN && n <= SMALL_MAX ? small(n) : key;
 }
 
-static void promote_table(MlfValue *table) {
+static void promote_table(MlfObj *table) {
     khash_t(mlf_tagged) *old = table->as.small_table;
     khash_t(mlf_int) *next = kh_init(mlf_int);
     if (!next) fail("out of memory");
@@ -4164,45 +4424,46 @@ static void promote_table(MlfValue *table) {
 }
 
 MlfValue *mlf_read_int_table(MlfValue *table, MlfValue *key) {
-    table = expect(table,INT_TABLE);
-    key = table_key(expect(key,INTEGER));
-    if (table->tag == SMALL_INT_TABLE) {
+    MlfObj *tbl = expect(table,INT_TABLE);
+    key = table_key(expect_value(key,INTEGER));
+    if (tbl->tag == SMALL_INT_TABLE) {
         if (!small_integer(key)) return small(0);
-        khash_t(mlf_tagged) *t = table->as.small_table;
+        khash_t(mlf_tagged) *t = tbl->as.small_table;
         khiter_t i = kh_get(mlf_tagged,t,key);
         return i == kh_end(t) ? small(0) : kh_val(t,i);
     }
-    khash_t(mlf_int) *t = table->as.int_table;
+    khash_t(mlf_int) *t = tbl->as.int_table;
     khiter_t i = kh_get(mlf_int,t,key);
     return i == kh_end(t) ? small(0) : kh_val(t,i);
 }
 
 MlfValue *mlf_write_int_table(MlfValue *table, MlfValue *key, MlfValue *entry) {
-    table = expect(table,INT_TABLE);
-    key = table_key(expect(key,INTEGER));
-    entry = expect(entry,INTEGER);
-    if (table->tag == SMALL_INT_TABLE) {
+    MlfValue *tbl_val = expect_value(table,INT_TABLE);
+    MlfObj *tbl = mlf_untag(tbl_val);
+    key = table_key(expect_value(key,INTEGER));
+    entry = expect_value(entry,INTEGER);
+    if (tbl->tag == SMALL_INT_TABLE) {
         if (small_integer(key)) {
-            khash_t(mlf_tagged) *t = table->as.small_table;
+            khash_t(mlf_tagged) *t = tbl->as.small_table;
             if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
             int inserted;
             khiter_t i = kh_put(mlf_tagged,t,key,&inserted);
             if (inserted < 0) fail("out of memory");
             kh_val(t,i) = entry;
-            mlf_wb_table(table, key, entry);
-            TABLE_WRITTEN(table,inserted);
+            mlf_wb_table(tbl, key, entry);
+            TABLE_WRITTEN(tbl_val,inserted);
             return mlf_constructor(1,0);
         }
-        promote_table(table);
+        promote_table(tbl);
     }
-    khash_t(mlf_int) *t = table->as.int_table;
+    khash_t(mlf_int) *t = tbl->as.int_table;
     if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
     int inserted;
     khiter_t i = kh_put(mlf_int,t,key,&inserted);
     if (inserted < 0) fail("out of memory");
     kh_val(t,i) = entry;
-    mlf_wb_table(table, key, entry);
-    TABLE_WRITTEN(table,inserted);
+    mlf_wb_table(tbl, key, entry);
+    TABLE_WRITTEN(tbl_val,inserted);
     return mlf_constructor(1,0);
 }
 
@@ -4217,10 +4478,11 @@ static inline MlfValue *add_evaluated_integers(MlfValue *a, MlfValue *b) {
  * already evaluated, like the compiler's direct array loads. Return the
  * immutable previous value so later uses retain snapshot semantics. */
 MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
+    MlfObj *tbl = mlf_untag(table);
     key = table_key(key);
-    if (table->tag == SMALL_INT_TABLE) {
+    if (tbl->tag == SMALL_INT_TABLE) {
         if (small_integer(key)) {
-            khash_t(mlf_tagged) *t = table->as.small_table;
+            khash_t(mlf_tagged) *t = tbl->as.small_table;
             /* Repeated updates need neither the insertion bookkeeping nor
              * a resize. Keep the library's full insertion path for misses. */
             int inserted = 0;
@@ -4233,13 +4495,13 @@ MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
             MlfValue *old = inserted ? small(0) : kh_val(t,i);
             MlfValue *sum = add_evaluated_integers(old,delta);
             kh_val(t,i) = sum;
-            mlf_wb_table(table, key, sum);
+            mlf_wb_table(tbl, key, sum);
             TABLE_WRITTEN(table,inserted);
             return old;
         }
-        promote_table(table);
+        promote_table(tbl);
     }
-    khash_t(mlf_int) *t = table->as.int_table;
+    khash_t(mlf_int) *t = tbl->as.int_table;
     if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
     int inserted;
     khiter_t i = kh_put(mlf_int,t,key,&inserted);
@@ -4247,13 +4509,13 @@ MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
     MlfValue *old = inserted ? small(0) : kh_val(t,i);
     MlfValue *sum = add_evaluated_integers(old,delta);
     kh_val(t,i) = sum;
-    mlf_wb_table(table, key, sum);
+    mlf_wb_table(tbl, key, sum);
     TABLE_WRITTEN(table,inserted);
     return old;
 }
 
 static size_t array_index(MlfValue *index, size_t length) {
-    index = expect(index,INTEGER);
+    index = expect_value(index,INTEGER);
     if (!length) fail("array index out of bounds");
     return (size_t)bounded_integer(index,length-1,"array index out of bounds");
 }
@@ -4262,29 +4524,29 @@ MlfValue *mlf_st_new_array(MlfValue *size, MlfValue *initial) {
     size_t count = (size_t)bounded_integer(size,
         INT64_MAX / sizeof(MlfValue *),"invalid array length");
     if (!initial) fail("missing runtime value");
-    MlfValue *result = value(ST_ARRAY);
+    MlfObj *result = value(ST_ARRAY);
     result->as.int_array.length = count;
     result->as.int_array.cells = NULL;
     result->as.int_array.cells = allocate(count ? count * sizeof(MlfValue *) : 1);
     for (size_t i = 0; i < count; ++i) result->as.int_array.cells[i] = initial;
     if (count && is_movable_or_pinned_nursery_ptr(initial))
         nursery_register_fresh_old(result->as.int_array.cells, FRESH_OLD_ARRAY_CELLS, count);
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 MlfValue *mlf_st_read_array(MlfValue *array, MlfValue *index) {
-    array = expect(array,ST_ARRAY);
-    size_t i = array_index(index,array->as.int_array.length);
+    MlfObj *arr = expect(array,ST_ARRAY);
+    size_t i = array_index(index,arr->as.int_array.length);
     /* Snapshot now. A deferred lookup would observe a later write. */
-    return array->as.int_array.cells[i];
+    return arr->as.int_array.cells[i];
 }
 
 MlfValue *mlf_st_write_array(MlfValue *array, MlfValue *index, MlfValue *entry) {
-    array = expect(array,ST_ARRAY);
-    size_t i = array_index(index,array->as.int_array.length);
+    MlfObj *arr = expect(array,ST_ARRAY);
+    size_t i = array_index(index,arr->as.int_array.length);
     if (!entry) fail("missing runtime value");
-    array->as.int_array.cells[i] = entry;
-    mlf_wb_slot(array->as.int_array.cells, &array->as.int_array.cells[i], entry);
+    arr->as.int_array.cells[i] = entry;
+    mlf_wb_slot(arr->as.int_array.cells, &arr->as.int_array.cells[i], entry);
     return mlf_constructor(1,0);
 }
 
@@ -4297,10 +4559,10 @@ static MlfValue *snapshot_lookup(MlfEnv *cells, MlfValue *index) {
 }
 
 MlfValue *mlf_st_freeze_array(MlfValue *array) {
-    array = expect(array, ST_ARRAY);
-    size_t count = array->as.int_array.length;
+    MlfObj *arr = expect(array, ST_ARRAY);
+    size_t count = arr->as.int_array.length;
     MlfEnv *cells = mlf_env_new(count);
-    memcpy(cells->slots, array->as.int_array.cells, count * sizeof(MlfValue *));
+    memcpy(cells->slots, arr->as.int_array.cells, count * sizeof(MlfValue *));
     return mlf_closure(snapshot_lookup, cells);
 }
 
@@ -4312,7 +4574,7 @@ static MlfValue *run_st(MlfValue *root) {
     Stack continuations = {0};
     MlfValue *current = root;
     for (;;) {
-        MlfValue *operation = expect(current,ST_ACTION);
+        MlfObj *operation = expect(current,ST_ACTION);
         MlfEnv *arguments = operation->as.primitive.arguments;
         MlfValue *result;
         switch (operation->as.primitive.identity) {
@@ -4356,75 +4618,76 @@ MlfValue *mlf_new_array(int64_t p, MlfValue *size, MlfValue *initial) {
     size_t n = (size_t)bounded_integer(size,INT64_MAX / 8,"invalid array length");
     if (p == NEW_BYTE_ARRAY) {
         uint8_t x = mlf_byte(initial);
-        MlfValue *result = value(BYTE_ARRAY);
+        MlfObj *result = value(BYTE_ARRAY);
         result->as.byte_array.length = n;
         result->as.byte_array.cells = NULL;
         unsigned char *cells = allocate_raw_uninit(n ? n : 1);
         if (n) memset(cells,x,n);
         else cells[0] = 0;
         result->as.byte_array.cells = cells;
-        return result;
+        return mlf_tag_whnf(result);
     }
     if (p == NEW_INT_ARRAY) {
-        initial = expect(initial,INTEGER);
-        MlfValue *result = value(INT_ARRAY);
+        initial = expect_value(initial,INTEGER);
+        MlfObj *result = value(INT_ARRAY);
         result->as.int_array.length = n;
         result->as.int_array.cells = NULL;
         result->as.int_array.cells = allocate(n ? n * sizeof(MlfValue *) : 1);
         for (size_t i = 0; i < n; ++i) result->as.int_array.cells[i] = initial;
         if (n && is_movable_or_pinned_nursery_ptr(initial))
             nursery_register_fresh_old(result->as.int_array.cells, FRESH_OLD_ARRAY_CELLS, n);
-        return result;
+        return mlf_tag_whnf(result);
     }
     double x = unbox_double(initial);
-    MlfValue *result = value(DOUBLE_ARRAY);
+    MlfObj *result = value(DOUBLE_ARRAY);
     result->as.double_array.length = n;
     result->as.double_array.cells = NULL;
     double *cells = allocate_raw_uninit(n ? n * sizeof(double) : 1);
     if (n) for (size_t i = 0; i < n; ++i) cells[i] = x;
     else ((unsigned char *)cells)[0] = 0;
     result->as.double_array.cells = cells;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
-static MlfValue *write_array(MlfValue *operation) {
+static MlfValue *write_array(MlfValue *operation_val) {
+    MlfObj *operation = mlf_untag(operation_val);
     MlfValue *a = operation->as.array_write.array;
     MlfValue *i = operation->as.array_write.index;
     MlfValue *x = operation->as.array_write.entry;
     if (operation->tag == WRITE_INT_ACTION) {
-        a = expect(a,INT_ARRAY);
-        size_t index = array_index(i,a->as.int_array.length);
-        MlfValue *val = expect(x,INTEGER);
-        a->as.int_array.cells[index] = val;
-        mlf_wb_slot(a->as.int_array.cells, &a->as.int_array.cells[index], val);
+        MlfObj *arr = expect(a,INT_ARRAY);
+        size_t index = array_index(i,arr->as.int_array.length);
+        MlfValue *val = expect_value(x,INTEGER);
+        arr->as.int_array.cells[index] = val;
+        mlf_wb_slot(arr->as.int_array.cells, &arr->as.int_array.cells[index], val);
     } else if (operation->tag == WRITE_BYTE_ACTION) {
-        a = expect(a,BYTE_ARRAY);
-        size_t index = array_index(i,a->as.byte_array.length);
-        a->as.byte_array.cells[index] = mlf_byte(x);
+        MlfObj *arr = expect(a,BYTE_ARRAY);
+        size_t index = array_index(i,arr->as.byte_array.length);
+        arr->as.byte_array.cells[index] = mlf_byte(x);
     } else {
-        a = expect(a,DOUBLE_ARRAY);
-        size_t index = array_index(i,a->as.double_array.length);
-        a->as.double_array.cells[index] = unbox_double(x);
+        MlfObj *arr = expect(a,DOUBLE_ARRAY);
+        size_t index = array_index(i,arr->as.double_array.length);
+        arr->as.double_array.cells[index] = unbox_double(x);
     }
     return mlf_constructor(1,0);
 }
 
 MlfValue *mlf_bytes_from_string(MlfValue *text) {
-    text = expect(text,STRING);
-    size_t length = text->as.string.length;
+    MlfObj *t = expect(text,STRING);
+    size_t length = t->as.string.length;
     if (length > INT64_MAX / 8) fail("invalid array length");
-    MlfValue *result = value(BYTE_ARRAY);
+    MlfObj *result = value(BYTE_ARRAY);
     result->as.byte_array.length = length;
     result->as.byte_array.cells = NULL;
     unsigned char *cells = allocate_raw_uninit(length ? length : 1);
-    if (length) memcpy(cells,text->as.string.bytes,length);
+    if (length) memcpy(cells,t->as.string.bytes,length);
     else cells[0] = 0;
     result->as.byte_array.cells = cells;
-    return result;
+    return mlf_tag_whnf(result);
 }
 
 MlfValue *mlf_put_bytes(MlfValue *array, MlfValue *start, MlfValue *size) {
-    MlfValue *a = expect(array,BYTE_ARRAY);
+    MlfObj *a = expect(array,BYTE_ARRAY);
     size_t length = a->as.byte_array.length;
     size_t offset = (size_t)bounded_integer(start,length,"byte slice out of bounds");
     size_t count = (size_t)bounded_integer(size,length-offset,"byte slice out of bounds");
@@ -4434,11 +4697,12 @@ MlfValue *mlf_put_bytes(MlfValue *array, MlfValue *start, MlfValue *size) {
 }
 
 MlfValue *mlf_new_int_table(void) {
-    MlfValue *result = value(SMALL_INT_TABLE);
+    MlfObj *result = value(SMALL_INT_TABLE);
     result->as.small_table = kh_init(mlf_tagged);
     if (!result->as.small_table) fail("out of memory");
-    TABLE_CREATED(result);
-    return result;
+    MlfValue *val = mlf_tag_whnf(result);
+    TABLE_CREATED(val);
+    return val;
 }
 
 /* Shared monotonic metadata bridge for native and interpreted timers. Each
@@ -4459,28 +4723,28 @@ static void async_pause_ms(uint32_t milliseconds) {
 
 /* Completion handles never contain user-visible numeric identities. */
 static MlfValue *async_scope_value(MlfCompletionScope *scope) {
-    MlfValue *result = value(ASYNC_SCOPE);
+    MlfObj *result = value(ASYNC_SCOPE);
     result->as.async_scope = scope;
-    return result;
+    return mlf_tag_whnf(result);
 }
 static MlfValue *async_cell_value(MlfCompletion *cell) {
-    MlfValue *result = value(COMPLETION);
+    MlfObj *result = value(COMPLETION);
     result->as.completion = cell;
-    return result;
+    return mlf_tag_whnf(result);
 }
 static MlfValue *async_subscription_value(MlfCompletionResume *resume,
                                          MlfCompletionStatus rejected) {
     if (rejected == MLF_COMPLETION_NO_MEMORY) fail("out of memory");
-    MlfValue *result = value(ASYNC_SUBSCRIPTION);
+    MlfObj *result = value(ASYNC_SUBSCRIPTION);
     result->as.subscription.resume = resume;
     result->as.subscription.rejected = rejected;
-    return result;
+    return mlf_tag_whnf(result);
 }
 static MlfCompletionStatus async_subscription_status(MlfValue *entry) {
-    entry = expect(entry, ASYNC_SUBSCRIPTION);
-    if (entry->as.subscription.rejected != MLF_COMPLETION_OK)
-        return entry->as.subscription.rejected;
-    MlfCompletionResume *resume = entry->as.subscription.resume;
+    MlfObj *sub = expect(entry, ASYNC_SUBSCRIPTION);
+    if (sub->as.subscription.rejected != MLF_COMPLETION_OK)
+        return sub->as.subscription.rejected;
+    MlfCompletionResume *resume = sub->as.subscription.resume;
     if (resume->owner->closed) return MLF_COMPLETION_CLOSED;
     if (resume->state >= MLF_RESUME_CONSUMED) return MLF_COMPLETION_CONSUMED;
     return MLF_COMPLETION_OK;
@@ -4488,9 +4752,9 @@ static MlfCompletionStatus async_subscription_status(MlfValue *entry) {
 /* Executor frames are distinct from user continuations. Both normal return
  * and typed-error unwind reset async dispatch state; arbitrary panic is fatal. */
 static MlfValue *io_frame(Tag tag, MlfValue *payload) {
-    MlfValue *frame = value(tag);
+    MlfObj *frame = value(tag);
     frame->as.indirect = payload;
-    return frame;
+    return mlf_tag_whnf(frame);
 }
 
 int32_t mlf_run(MlfValue *root, int64_t is_io) {
@@ -4498,9 +4762,10 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
     Stack continuations = {0};
     MlfValue *current = root;
     for (;;) {
-        MlfValue *operation = force(current);
+        MlfValue *op_val = force(current);
+        MlfObj *operation = is_immediate(op_val) ? NULL : mlf_untag(op_val);
         MlfValue *result;
-        if (!immediate(operation) && operation->tag == ASYNC_ACTION) {
+        if (operation && operation->tag == ASYNC_ACTION) {
             MlfEnv *arguments = operation->as.primitive.arguments;
             MlfValue *a = mlf_env_get(arguments, 0);
             switch (operation->as.primitive.identity) {
@@ -4581,7 +4846,7 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
             }
             case ASYNC_WAIT: {
                 MlfCompletionScope *scope = expect(a, ASYNC_SCOPE)->as.async_scope;
-                MlfValue *limit_value = expect(mlf_env_get(arguments, 1), INTEGER);
+                MlfValue *limit_value = expect_value(mlf_env_get(arguments, 1), INTEGER);
                 int indefinite = small_integer(limit_value) && small_value(limit_value) == -1;
                 uint64_t limit = indefinite ? 0 : bounded_integer(limit_value, UINT32_MAX,
                                                                   "invalid async wait");
@@ -4621,34 +4886,34 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
             default: fail("invalid async action");
             }
         } else
-        if (!immediate(operation) && operation->tag == NATIVE_IO) {
+        if (operation && operation->tag == NATIVE_IO) {
             current = operation->as.closure.code(operation->as.closure.env,NULL);
             continue;
         }
-        else if (!immediate(operation) && operation->tag == NATIVE_IO_VALUE) {
+        else if (operation && operation->tag == NATIVE_IO_VALUE) {
             result = operation->as.closure.code(operation->as.closure.env,NULL);
         }
-        else if (!immediate(operation) && operation->tag == PUT_BYTES_ACTION) {
+        else if (operation && operation->tag == PUT_BYTES_ACTION) {
             result = mlf_put_bytes(operation->as.array_write.array,operation->as.array_write.index,
                                    operation->as.array_write.entry);
-        } else if (!immediate(operation) && operation->tag == CRC32_ACTION) {
+        } else if (operation && operation->tag == CRC32_ACTION) {
             result = byte_array_crc32(operation->as.array_write.array, operation->as.array_write.index,
                                      operation->as.array_write.entry);
-        } else if (!immediate(operation) && operation->tag == WRITE_TABLE_ACTION) {
+        } else if (operation && operation->tag == WRITE_TABLE_ACTION) {
             result = mlf_write_int_table(operation->as.array_write.array,operation->as.array_write.index,
                                          operation->as.array_write.entry);
-        } else if (!immediate(operation) && (operation->tag == WRITE_INT_ACTION ||
+        } else if (operation && (operation->tag == WRITE_INT_ACTION ||
                    operation->tag == WRITE_DOUBLE_ACTION || operation->tag == WRITE_BYTE_ACTION)) {
-            result = write_array(operation);
+            result = write_array(op_val);
         } else {
-        operation = expect(operation,ACTION);
+        operation = expect(op_val,ACTION);
         switch (operation->as.action.operation) {
         case CATCH_IO_ERROR:
             push(&continuations, io_frame(IO_CATCH_FRAME, operation->as.action.second));
             current = operation->as.action.first;
             continue;
         case IO_ERROR: case IO_ERROR_WITH_STACK: {
-            MlfValue *error = expect(operation->as.action.first, IO_ERROR_VALUE);
+            MlfValue *error = expect_value(operation->as.action.first, IO_ERROR_VALUE);
             MlfValue *stack = operation->as.action.operation == IO_ERROR_WITH_STACK
                 ? operation->as.action.second : NULL;
             MlfValue *contexts = mlf_constructor(SOURCE_NIL, 0);
@@ -4656,13 +4921,16 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
             while (continuations.count) {
                 MlfValue *frame = continuations.items[--continuations.count];
                 continuations.items[continuations.count] = NULL;
-                if (!immediate(frame) && frame->tag == IO_ASYNC_FINISH_FRAME)
-                    expect(frame->as.indirect, ASYNC_SCOPE)->as.async_scope->dispatching = 0;
-                else if (!immediate(frame) && frame->tag == IO_HANDLER_FRAME)
-                    contexts = mlf_constructor2(SOURCE_CONS, frame->as.indirect, contexts);
-                else if (!immediate(frame) && frame->tag == IO_CATCH_FRAME) {
-                    handler = frame->as.indirect;
-                    break;
+                if (!is_immediate(frame)) {
+                    MlfObj *fobj = mlf_untag(frame);
+                    if (fobj->tag == IO_ASYNC_FINISH_FRAME)
+                        expect(fobj->as.indirect, ASYNC_SCOPE)->as.async_scope->dispatching = 0;
+                    else if (fobj->tag == IO_HANDLER_FRAME)
+                        contexts = mlf_constructor2(SOURCE_CONS, fobj->as.indirect, contexts);
+                    else if (fobj->tag == IO_CATCH_FRAME) {
+                        handler = fobj->as.indirect;
+                        break;
+                    }
                 }
             }
             if (!handler) uncaught_io_error(error, stack, contexts);
@@ -4728,17 +4996,17 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
             result = mlf_new_array(operation->as.action.operation,operation->as.action.first,operation->as.action.second);
             break;
         case READ_INT_ARRAY: {
-            MlfValue *a = expect(operation->as.action.first,INT_ARRAY);
+            MlfObj *a = expect(operation->as.action.first,INT_ARRAY);
             size_t i = array_index(operation->as.action.second,a->as.int_array.length);
             result = a->as.int_array.cells[i]; break;
         }
         case READ_DOUBLE_ARRAY: {
-            MlfValue *a = expect(operation->as.action.first,DOUBLE_ARRAY);
+            MlfObj *a = expect(operation->as.action.first,DOUBLE_ARRAY);
             size_t i = array_index(operation->as.action.second,a->as.double_array.length);
             result = mlf_double(a->as.double_array.cells[i]); break;
         }
         case READ_BYTE_ARRAY: {
-            MlfValue *a = expect(operation->as.action.first,BYTE_ARRAY);
+            MlfObj *a = expect(operation->as.action.first,BYTE_ARRAY);
             size_t i = array_index(operation->as.action.second,a->as.byte_array.length);
             result = small(a->as.byte_array.cells[i]); break;
         }
@@ -4757,11 +5025,14 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
         while (continuations.count) {
             MlfValue *frame = continuations.items[--continuations.count];
             continuations.items[continuations.count] = NULL;
-            if (!immediate(frame) && (frame->tag == IO_CATCH_FRAME || frame->tag == IO_HANDLER_FRAME)) continue;
-            if (!immediate(frame) && frame->tag == IO_ASYNC_FINISH_FRAME) {
-                expect(frame->as.indirect, ASYNC_SCOPE)->as.async_scope->dispatching = 0;
-                result = small(MLF_COMPLETION_OK);
-                continue;
+            if (!is_immediate(frame)) {
+                MlfObj *fobj = mlf_untag(frame);
+                if (fobj->tag == IO_CATCH_FRAME || fobj->tag == IO_HANDLER_FRAME) continue;
+                if (fobj->tag == IO_ASYNC_FINISH_FRAME) {
+                    expect(fobj->as.indirect, ASYNC_SCOPE)->as.async_scope->dispatching = 0;
+                    result = small(MLF_COMPLETION_OK);
+                    continue;
+                }
             }
             next = frame;
             break;

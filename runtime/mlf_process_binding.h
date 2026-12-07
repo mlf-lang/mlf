@@ -84,7 +84,7 @@ static void mlf_ps_reply_outcome(MlfProcessReply *r, const mlf_process_outcome *
     mlf_ps_reply_int(r,o->cancel_reason);
 }
 static MLF_NOINLINE MlfValue *mlf_process_request(MlfValue *request) {
-    MlfValue *text = expect(request,STRING);
+    MlfObj *text = expect(request,STRING);
     MlfProcessReply reply = {{0},0};
     mlf_process_status status = MLF_PROCESS_INVALID_ARGUMENT;
     char **fields = NULL, *copy = NULL;

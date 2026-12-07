@@ -9,7 +9,7 @@ int main(int argc,char **argv) {
   } else if(argc==2 && !strcmp(argv[1],"contents-byte-line")) {
     (void)read_contents();
     MlfValue *bytes=mlf_get_byte_line();
-    printf("%zu\n",bytes->as.byte_array.length);
+    printf("%zu\n",mlf_untag_const(bytes)->as.byte_array.length);
   } else return 2;
   cleanup(); return 0;
 }
