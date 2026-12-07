@@ -994,7 +994,47 @@ module Bootstrap.CrateQuery where {
       SRecordUpdate e fields -> SRecordUpdate (child e) (map (\((,) f v) -> (,) f (child v)) fields);
       SGuard cond body fallback -> SGuard (child cond) (child body) (child fallback);
       SGuardFail -> SGuardFail;
-      SFixityScope fixities body -> SFixityScope fixities (child body);
+      SFixityScope fixities body ->
+        let {
+          spine scope d expr =
+            case expr of {
+              SLet n a b ->
+                let { name = ("local:" ++ showInt d) } in
+                case spine (M.insert compareString n name scope) (d + 1) b of {
+                  (,) renamed y ->
+                    (,) (M.insert compareString n name renamed)
+                      (SLet name (go slots givens scope d a) y)
+                };
+              SLetRec definitions b ->
+                let {
+                  names = map (\((,,) n _ _) -> n) definitions;
+                  inner = canonicalScope "local:" scope d names;
+                  nextDepth = (d + length names)
+                } in
+                case spine inner nextDepth b of {
+                  (,) renamed y ->
+                    let {
+                      renamed' =
+                        foldlStrict (\m n -> M.insert compareString n (canonicalLexical inner n) m) renamed names
+                    } in
+                    (,) renamed'
+                      (SLetRec
+                         (map (canonicalRecursiveWithScopes sharedScopes derived observable slots projected givens rank inner nextDepth types typeDepth) definitions)
+                         y)
+                };
+              _ -> (,) M.empty (go slots givens scope d expr)
+            }
+        } in
+        case spine env depth body of {
+          (,) renamed b ->
+            let {
+              fixities' =
+                map
+                  (\(FixityDecl f ops) ->
+                     FixityDecl f (map (\op -> M.findWithDefault compareString op op renamed) ops))
+                  fixities
+            } in SFixityScope fixities' b
+        };
       SDo _ _ -> child (Desugar.desugarDo expression);
       SLetRec definitions body ->
         let {

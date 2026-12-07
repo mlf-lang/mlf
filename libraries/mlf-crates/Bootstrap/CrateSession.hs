@@ -472,7 +472,8 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     };
     let { iface = Artifact.CrateInterface (specIdentity spec) dependencies modules exports reach
       ownData ownClasses ownInstances
-      layouts (map fst output) entry "pending" (map snd output) Modules.emptyFrontendMetadata };
+      layouts (map fst output) entry "pending" (map snd output)
+      (Modules.mergeFrontendMetadata (map Crate.compilationFrontend resolved)) };
     Artifact.validateInterface iface;
     Right iface
   };
@@ -515,7 +516,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     symbols = Dependency.symbols (map (\n -> (,) n False) membersByName);
     ids = V.indices (Dependency.symbolNodes symbols);
     moduleRow slot = Crate.CompilationModule owner (Modules.Renamed symbols [] [] [] [] Nothing)
-      (Right (R.Global slot)) (Right Modules.emptyInterface);
+      (Right (R.Global slot)) (Right Modules.emptyInterface) Modules.emptyFrontendMetadata;
     -- Script lowering admits exactly these dependency interfaces. Keep that
     -- scope when the checked entry is instantiated, so its imported class
     -- dictionaries remain visible after the source declarations are split.

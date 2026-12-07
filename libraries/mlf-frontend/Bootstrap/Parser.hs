@@ -16,7 +16,13 @@ module Bootstrap.Parser where {
   import qualified Bootstrap.Std as SharedSyntax;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Map as M;
-  data Top = DataTop DataDecl ([] SInstanceDecl) | ClassTop SClassDecl | InstanceTop SInstanceDecl | ValueTop Value;
+  data Top =
+    DataTop DataDecl ([] SInstanceDecl) |
+    ClassTop SClassDecl ([] FixityDecl) |
+    InstanceTop SInstanceDecl |
+    ValueTop Value |
+    TypeTop TypeSynonymDecl |
+    FixityTop FixityDecl;
   data SharedStatement =
     SharedBind SPattern SExpr SourceSpan |
     SharedThen SExpr |
@@ -25,8 +31,10 @@ module Bootstrap.Parser where {
     ListGenerator SPattern SExpr |
     ListGuard SExpr |
     ListLet LocalBlock;
-  data LocalBlock = NamedBlock ([] ((,,) String (Maybe SAnnotation) SExpr)) | PatternBlock ([] LocalDecl);
-  data LocalDecl = LocalValue Value | LocalPattern SPattern SExpr;
+  data LocalBlock =
+    NamedBlock ([] FixityDecl) ([] ((,,) String (Maybe SAnnotation) SExpr)) |
+    PatternBlock ([] FixityDecl) ([] LocalDecl);
+  data LocalDecl = LocalValue Value | LocalPattern SPattern SExpr | LocalFixity FixityDecl;
   data Value =
     Signature String SAnnotation |
     Signatures ([] String) SAnnotation |
@@ -338,6 +346,29 @@ module Bootstrap.Parser where {
                  Nothing -> False
                }
            };
+           let {
+             fixities =
+               concatMap
+                 (\d ->
+                    case d of {
+                      FixityTop f -> (:) f [];
+                      ClassTop _ fs -> fs;
+                      _ -> []
+                    })
+                 declarations;
+             synonyms =
+               concatMap
+                 (\d ->
+                    case d of {
+                      TypeTop s -> (:) s [];
+                      _ -> []
+                    })
+                 declarations;
+             frontendDecls =
+               if (null fixities && null synonyms)
+               then emptySourceFrontendDecls
+               else SourceFrontendDecls fixities synonyms [] [] [] []
+           };
            if (hasHeader && hasBody)
            then pFail "named modules contain declarations only; define main for the entry point"
            else pPure
@@ -361,7 +392,7 @@ module Bootstrap.Parser where {
                      (concatMap
                         (\d ->
                            case d of {
-                             ClassTop a -> (:) a [];
+                             ClassTop a _ -> (:) a [];
                              _ -> []
                            })
                         declarations)
@@ -376,7 +407,7 @@ module Bootstrap.Parser where {
                      values
                      body
                      syntax
-                     emptySourceFrontendDecls)
+                     frontendDecls)
          })
     };
   separator :: Parser String;
@@ -421,15 +452,60 @@ module Bootstrap.Parser where {
   topDeclarationWith rhs =
     pChoices
       ((:) (pMap (\((,) decl derived) -> DataTop decl derived) dataDeclaration)
-         ((:) (pMap ClassTop classDeclaration)
+         ((:) (pMap (\((,) decl fs) -> ClassTop decl fs) classDeclaration)
             ((:) (pMap InstanceTop instanceDeclaration)
-               ((:) (pMap ValueTop (valueDeclarationWith rhs)) []))));
+               ((:) (byMlfHaskell (pMap TypeTop typeSynonymDeclaration) (pFail "type synonyms are outside shared-haskell-v1"))
+                  ((:) (byMlfHaskell (pMap FixityTop fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
+                     ((:) (pMap ValueTop (valueDeclarationWith rhs)) []))))));
+  fixityDeclaration :: Parser FixityDecl;
+  fixityDeclaration =
+    do {
+      assoc <-
+        pChoices
+          ((:) (pThen (pToken "infixl") (pPure InfixLeft))
+             ((:) (pThen (pToken "infixr") (pPure InfixRight))
+                ((:) (pThen (pToken "infix") (pPure InfixNone)) [])));
+      neg <- pOptional (pTry (pThen (pToken "-") naturalLiteral));
+      when (isJust neg) (pFail "fixity precedence must be between 0 and 9");
+      prec <-
+        pOption 9
+          (do {
+             n <- naturalLiteral;
+             if (n >= 0 && n <= 9)
+             then pPure n
+             else pFail "fixity precedence must be between 0 and 9"
+           });
+      ops <- pSepBy1 (pChoice mlfOperatorName (pToken ":")) (pToken ",");
+      pLook (pChoice (pToken ";") (pToken "}"));
+      pPure (FixityDecl (assoc prec) ops)
+    };
+  typeSynonymDeclaration :: Parser TypeSynonymDecl;
+  typeSynonymDeclaration =
+    do {
+      pToken "type";
+      name <- declarationIdentifier;
+      parameters <- pMany parameter;
+      let { paramNames = map fst parameters };
+      unless (length paramNames == Set.size (Set.fromList compareString paramNames))
+        (pFail ("duplicate type synonym parameter in " ++ name));
+      pToken "=";
+      rhs <- typ;
+      pPure (TypeSynonymDecl name parameters rhs)
+    };
+  validateFixityGroup :: String -> Set String -> [] FixityDecl -> Either String ();
+  validateFixityGroup context declared fixities =
+    let {
+      checkOp seen op =
+        if Set.member compareString op seen
+        then Left ("duplicate fixity declaration for " ++ op)
+        else if not (Set.member compareString op declared)
+             then Left (context ++ op)
+             else Right (Set.insert compareString op seen);
+      checkDecl seen (FixityDecl _ ops) = foldM checkOp seen ops
+    } in mapEither (\_ -> ()) (foldM checkDecl Set.empty fixities);
   valueDeclaration :: Parser Value;
   valueDeclaration = valueDeclarationWith equationExpression;
-  valueDeclarationWith rhs = byMlfHaskell (pChoice (do {
-    pSatisfy (\word -> elem eqString word ["infix","infixl","infixr"]) "fixity declaration";
-    pFail "fixity declarations are outside mlf-haskell-v1"
-  }) (namedValueDeclaration rhs)) (namedValueDeclaration rhs);
+  valueDeclarationWith rhs = namedValueDeclaration rhs;
   namedValueDeclaration rhs =
     pChoice
       (pTry
@@ -686,44 +762,70 @@ module Bootstrap.Parser where {
   localBlock = byMlfHaskell
     (do {
       declarations <- pBraces (pSepEndBy1 localDeclaration (pToken ";"));
-      let { named = mapMaybe (\d -> case d of { LocalValue v -> Just v; _ -> Nothing }) declarations };
-      if length declarations == length named
-      then pMap NamedBlock (pEither (groupValuesWith True named))
-      else pPure (PatternBlock declarations)
+      let {
+        fixities = mapMaybe (\d -> case d of { LocalFixity f -> Just f; _ -> Nothing }) declarations;
+        nonFixity = filter (\d -> case d of { LocalFixity _ -> False; _ -> True }) declarations;
+        named = mapMaybe (\d -> case d of { LocalValue v -> Just v; _ -> Nothing }) nonFixity;
+        boundNames =
+          Set.fromList compareString
+            (concatMap
+               (\d ->
+                  case d of {
+                    LocalValue (Equation n _ _ _) -> (:) n [];
+                    LocalPattern p _ -> Surface.patternVariables p;
+                    _ -> []
+                  })
+               nonFixity)
+      };
+      when (not (null fixities))
+        (pEither (validateFixityGroup "fixity declaration for undeclared local operator: " boundNames fixities));
+      if length nonFixity == length named
+      then pMap (NamedBlock fixities) (pEither (groupValuesWith True named))
+      else pPure (PatternBlock fixities nonFixity)
     })
-    (pMap NamedBlock valueBlock);
-  localDeclaration = pChoice (pMap LocalValue valueDeclaration) (do {
-    pattern <- patternP;
-    pToken "=";
-    rhs <- expr;
-    pMap (LocalPattern pattern) (equationWhere rhs)
-  });
+    (pMap (NamedBlock []) valueBlock);
+  localDeclaration =
+    pChoice
+      (byMlfHaskell (pMap LocalFixity fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
+      (pChoice (pMap LocalValue valueDeclaration) (do {
+        pattern <- patternP;
+        pToken "=";
+        rhs <- expr;
+        pMap (LocalPattern pattern) (equationWhere rhs)
+      }));
   localNames declaration = case declaration of {
     LocalValue (Signature n _) -> [n];
     LocalValue (Signatures ns _) -> ns;
     LocalValue (Equation n ps _ rhs) -> n : append (concatMap Surface.patternVariables ps) (Desugar.allNames rhs);
-    LocalPattern p rhs -> append (Surface.patternVariables p) (Desugar.allNames rhs)
+    LocalPattern p rhs -> append (Surface.patternVariables p) (Desugar.allNames rhs);
+    LocalFixity (FixityDecl _ ops) -> ops
   };
   blockNames block = case block of {
-    NamedBlock values -> concatMap (\((,,) n _ rhs) -> n : Desugar.allNames rhs) values;
-    PatternBlock declarations -> concatMap localNames declarations
+    NamedBlock _ values -> concatMap (\((,,) n _ rhs) -> n : Desugar.allNames rhs) values;
+    PatternBlock _ declarations -> concatMap localNames declarations
   };
+  wrapFixityScope :: [] FixityDecl -> SExpr -> SExpr;
+  wrapFixityScope fixities expression =
+    if null fixities then expression else SFixityScope fixities expression;
   bindBlock block body = case block of {
-    NamedBlock values -> Surface.bindValues values body;
-    PatternBlock declarations -> runFresh (append (blockNames block) (Desugar.allNames body)) (do {
-      -- Signatures of pattern variables belong to their projections. Keep
-      -- ordinary adjacent equations and interleaved signatures intact when
-      -- grouping the expanded rows.
-      rows <- mapM expandLocal declarations;
-      signed <- freshLift (groupValuesWith True (concatMap fst rows));
-      -- Instantiate even an unused matcher to check its type and dictionary
-      -- obligations. Function arguments are lazy, so this never forces it.
-      witness <- freshName "$patternWitness";
-      let { checked = foldr (\n b -> SApp (SLam witness Nothing b) (SVar n)) body (concatMap snd rows) };
-      freshLift (Surface.bindValues signed checked)
-    })
+    NamedBlock fixities values -> mapEither (wrapFixityScope fixities) (Surface.bindValues values body);
+    PatternBlock fixities declarations ->
+      mapEither (wrapFixityScope fixities)
+        (runFresh (append (blockNames block) (Desugar.allNames body)) (do {
+          -- Signatures of pattern variables belong to their projections. Keep
+          -- ordinary adjacent equations and interleaved signatures intact when
+          -- grouping the expanded rows.
+          rows <- mapM expandLocal declarations;
+          signed <- freshLift (groupValuesWith True (concatMap fst rows));
+          -- Instantiate even an unused matcher to check its type and dictionary
+          -- obligations. Function arguments are lazy, so this never forces it.
+          witness <- freshName "$patternWitness";
+          let { checked = foldr (\n b -> SApp (SLam witness Nothing b) (SVar n)) body (concatMap snd rows) };
+          freshLift (Surface.bindValues signed checked)
+        }))
   };
   expandLocal declaration = case declaration of {
+    LocalFixity _ -> freshPure ((,) [] []);
     LocalValue value -> freshPure ((,) [value] []);
     -- Local pattern bindings are already irrefutable. A bare wildcard has
     -- no projections, so instantiate its shared RHS directly in the witness.
@@ -789,7 +891,17 @@ module Bootstrap.Parser where {
       (pBefore
          (pChoice (pParens (pSepBy1 predicate (pToken ","))) (pMap (\p -> (:) p []) predicate))
          (pToken "=>"));
-  classDeclaration :: Parser SClassDecl;
+  classMethodGroup :: Parser ([] ((,) String SType));
+  classMethodGroup =
+    do {
+      names <- byMlfHaskell (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
+      annotationSymbol;
+      t <- typ;
+      if length names == Set.size (Set.fromList compareString names)
+      then pPure (map (\n -> (,) n t) names)
+      else pFail "duplicate class method signature"
+    };
+  classDeclaration :: Parser ((,) SClassDecl ([] FixityDecl));
   classDeclaration =
     do {
       pToken "class";
@@ -797,19 +909,22 @@ module Bootstrap.Parser where {
       name <- upperIdentifier;
       params <- pSome parameter;
       pToken "where";
-      methodGroups <-
+      items <-
         pBraces
           (pSepEndBy
-             (do {
-                names <- byMlfHaskell (pSepBy1 bindingName (pToken ",")) (pMap (\n -> (:) n []) bindingName);
-                annotationSymbol;
-                t <- typ;
-                if length names == Set.size (Set.fromList compareString names)
-                then pPure (map (\n -> (,) n t) names)
-                else pFail "duplicate class method signature"
-              })
+             (byMlfHaskell
+                (pChoice (pMap Right fixityDeclaration) (pMap Left classMethodGroup))
+                (pMap Left classMethodGroup))
              (pToken ";"));
-      pPure (SClassDecl name params supers (concat methodGroups))
+      let {
+        methods = concat (concatMap (\item -> case item of { Left ms -> (:) ms []; Right _ -> [] }) items);
+        fixities = concatMap (\item -> case item of { Right f -> (:) f []; Left _ -> [] }) items
+      };
+      when (not (null fixities))
+        (pEither
+           (validateFixityGroup ("fixity declaration in class " ++ (name ++ " for undeclared method: "))
+              (Set.fromList compareString (map fst methods)) fixities));
+      pPure ((,) (SClassDecl name params supers methods) fixities)
     };
   instanceDeclaration :: Parser SInstanceDecl;
   instanceDeclaration =
@@ -821,7 +936,18 @@ module Bootstrap.Parser where {
       name <- upperReference;
       headType <- pSome typeAtom;
       pToken "where";
-      declarations <- pBraces (pSepEndBy valueDeclaration (pToken ";"));
+      declarations <-
+        pBraces
+          (pSepEndBy
+             (byMlfHaskell
+                (pChoice
+                   (do {
+                      pSatisfy (\word -> elem eqString word ["infix","infixl","infixr"]) "fixity declaration";
+                      pFail "fixity declarations are not allowed in instance declarations"
+                    })
+                   valueDeclaration)
+                valueDeclaration)
+             (pToken ";"));
       pBySyntax
         (if any
               (\declaration ->
@@ -916,7 +1042,7 @@ module Bootstrap.Parser where {
   expr :: Parser SExpr;
   expr = do {
     start <- pState;
-    e <- byMlfHaskell (mlfInfixExpr (InfixLeft (-1))) (bySurface sharedApplyExpr disjunction);
+    e <- byMlfHaskell mlfFlatInfixExpr (bySurface sharedApplyExpr disjunction);
     expressionAnnotation start e
   };
   expressionAnnotation start e = pOption e (do {
@@ -1202,8 +1328,11 @@ module Bootstrap.Parser where {
       pToken "in";
       body <- expr;
       case block of {
-        NamedBlock values -> bySurface (pEither (Surface.bindValues values body)) (bindLocal recursive values body);
-        PatternBlock _ -> pEither (bindBlock block body)
+        NamedBlock fixities values ->
+          bySurface
+            (pEither (mapEither (wrapFixityScope fixities) (Surface.bindValues values body)))
+            (bindLocal recursive values body);
+        PatternBlock _ _ -> pEither (bindBlock block body)
       }
     };
   lambda :: Parser SExpr;
@@ -2408,7 +2537,14 @@ module Bootstrap.Parser where {
   };
   parenthesizedOperatorReference :: Parser SExpr;
   parenthesizedOperatorReference = pBind
-    (pBefore operatorReferenceSpan (pLook (pToken ")"))) referenceAt;
+    (pBefore operatorReferenceSpan (pLook (pToken ")")))
+    (\((,) location name) -> do {
+      syntax <- pSourceSyntax;
+      case syntax of {
+        MetadataSyntax -> pPure (SVar name);
+        _ -> pPure (SCallSite (operatorLeaf name) location (SVar name))
+      }
+    });
   bindingName :: Parser String;
   bindingName = pChoice (sourceOrMetadata lowerIdentifier
     (pChoices [lowerIdentifier, pToken "exists", pToken "bot"])) (pParens
@@ -2461,64 +2597,113 @@ module Bootstrap.Parser where {
       (,) (InfixRight _) (InfixRight _) -> Right True;
       _ -> Left "ambiguous operators of equal precedence; add parentheses"
     };
-  mlfOperator = pChoice (pThen (pToken ":") (pPure ((,) (InfixRight 5) (SConstructor ":"))))
-    (do {
-      (,) location ((,) name leaf) <- pWithSpan (operatorReferenceWith
-        (\prefixes op -> (,) (qualifiedName prefixes op) op) mlfOperatorName);
-      pPure ((,) (operatorFixity leaf) (SCallSite leaf location (SVar name)))
-    });
-  mlfInfixExpr :: Fixity -> Parser SExpr;
-  mlfInfixExpr = mlfInfixExprWith False;
-  mlfInfixExprWith section enclosing = do {
-    first <- pChoice (pThen (pToken "-") (if precedence enclosing < 6
-      then pMap negateOperand (mlfInfixExpr (InfixLeft 6))
-      else pFail "prefix minus requires parentheses after this operator")) operand;
-    mlfInfixTail section enclosing first
-  };
+  mlfInfixItem :: Parser SInfixItem;
+  mlfInfixItem =
+    pChoice
+      (pThen (pToken ":") (pPure (SInfixItem ":" True Nothing)))
+      (do {
+         (,) location name <- operatorReferenceSpan;
+         pPure (SInfixItem name False (Just location))
+       });
+  operatorLeaf :: String -> String;
+  operatorLeaf name = operatorLeafAt name 0 (stringLength name);
+  operatorLeafAt :: String -> Int -> Int -> String;
+  operatorLeafAt name start size =
+    if (start < size && U.isUpper (stringCodeAt name start))
+    then case findQualifierDot name (start + 1) size of {
+           Just dot -> operatorLeafAt name (dot + 1) size;
+           Nothing -> stringSlice name start (size - start)
+         }
+    else stringSlice name start (size - start);
+  findQualifierDot :: String -> Int -> Int -> Maybe Int;
+  findQualifierDot name i size =
+    if (i >= size)
+    then Nothing
+    else let { c = stringCodeAt name i } in
+         if (c == 46)
+         then Just i
+         else if (U.isAlphaNum c || (c == 95 || c == 39))
+              then findQualifierDot name (i + 1) size
+              else Nothing;
+  infixItemExpr :: SInfixItem -> SExpr;
+  infixItemExpr (SInfixItem name isCon span) =
+    if isCon
+    then SConstructor name
+    else case span of {
+           Nothing -> SVar name;
+           Just location -> SCallSite (operatorLeaf name) location (SVar name)
+         };
+  mlfSignedOperand :: Parser SExpr;
+  mlfSignedOperand =
+    pChoice (pThen (pToken "-") (pMap SUnaryNeg mlfSignedOperand)) operand;
+  buildInfixChain :: SExpr -> [] ((,) SInfixItem SExpr) -> SExpr;
+  buildInfixChain first items =
+    case items of {
+      [] -> first;
+      _ -> SInfixChain first items
+    };
+  parenthesizeInfix :: SExpr -> SExpr;
+  parenthesizeInfix value =
+    case value of {
+      SUnaryNeg _ -> SInfixChain value [];
+      SInfixChain _ ((:) _ _) -> SInfixChain value [];
+      _ -> value
+    };
+  mlfFlatInfixExpr :: Parser SExpr;
+  mlfFlatInfixExpr =
+    do {
+      first <- mlfSignedOperand;
+      items <- pMany (do {
+        item <- pTry mlfInfixItem;
+        rhs <- mlfSignedOperand;
+        pPure ((,) item rhs)
+      });
+      pPure (buildInfixChain first items)
+    };
+  mlfFlatInfixTailWithSection :: SExpr -> [] ((,) SInfixItem SExpr) -> Parser (Either SExpr SExpr);
+  mlfFlatInfixTailWithSection first acc =
+    do {
+      next <- pOptional (pTry mlfInfixItem);
+      case next of {
+        Nothing -> pPure (Right (buildInfixChain first (reverse acc)));
+        Just item ->
+          pChoice
+            (pThen (pLook (pToken ")"))
+               (pPure (Left (SLeftSection (buildInfixChain first (reverse acc)) item))))
+            (do {
+               rhs <- mlfSignedOperand;
+               mlfFlatInfixTailWithSection first ((:) ((,) item rhs) acc)
+             })
+      }
+    };
   negateOperand value = case value of {
     SDoubleLit d -> SDoubleLit (SharedSyntax.negateDouble d);
     _ -> negateValue value
   };
-  mlfInfixTail section enclosing left = do {
-    next <- pOptional (pLook (pTry mlfOperator));
-    case next of {
-      Nothing -> pPure left;
-      Just ((,) fixity operator) -> do {
-        shift <- pEither (bindsToRight enclosing fixity);
-        if shift then do {
-          mlfOperator;
-          let { ordinary = do {
-            right <- mlfInfixExpr fixity;
-            mlfInfixTail section enclosing (SApp (SApp operator left) right)
-          } };
-          if section then pChoice (pThen (pLook (pToken ")")) (operatorSection True left operator)) ordinary
-          else ordinary
-        } else pPure left
-      }
-    }
-  };
-  operatorSection left value operator = pEither (runFresh
-    (append (Desugar.allNames value) (Desugar.allNames operator)) (do {
-      arg <- freshName "section";
-      let { apply a b = SApp (SApp operator a) b };
-      freshPure (SLam arg Nothing (if left then apply value (SVar arg) else apply (SVar arg) value))
-    }));
   mlfParenthesizedAtom = pChoices [
     pThen (pLook (pToken ")")) (pPure (SConstructor "()")),
     pBind (pSome (pToken ",")) (\cs -> pMap SConstructor (sourceTupleName (1 + length cs))),
-    pMap snd (pTry (pBefore mlfOperator (pLook (pToken ")")))),
+    pMap infixItemExpr (pTry (pBefore mlfInfixItem (pLook (pToken ")")))),
     pThen (pNot (pToken "-")) (do {
-      (,) fixity operator <- pTry mlfOperator;
-      right <- mlfInfixExpr fixity;
+      item <- pTry mlfInfixItem;
+      right <- mlfFlatInfixExpr;
       pLook (pToken ")");
-      operatorSection False right operator
+      pPure (SRightSection item right)
     }),
     do {
       start <- pState;
-      first <- mlfInfixExprWith True (InfixLeft (-1));
-      annotated <- expressionAnnotation start first;
-      rest <- collectionRest ")" expr;
-      sourceTupleValue (SConstructor "()") (\n fields -> foldl SApp (SConstructor n) fields) (annotated : rest)
+      first <- mlfSignedOperand;
+      part <- mlfFlatInfixTailWithSection first [];
+      case part of {
+        Left sectionExpr -> pPure sectionExpr;
+        Right raw -> do {
+          annotated <- expressionAnnotation start raw;
+          rest <- collectionRest ")" expr;
+          if null rest
+          then pPure (parenthesizeInfix annotated)
+          else sourceTupleValue (SConstructor "()") (\n fields -> foldl SApp (SConstructor n) fields) (annotated : rest)
+        }
+      }
     }];
   sharedApplyExpr :: Parser SExpr;
   sharedApplyExpr = pChainr sharedBindExpr (sharedOperatorParser ["$"]);
