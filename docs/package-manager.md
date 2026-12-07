@@ -392,6 +392,12 @@ satisfy undeclared imports. Libraries compile in crate dependency order;
 modules within a crate resolve together without a compilation order. Downstream
 inference reads metadata only. Final linking checks the implementation objects.
 
+The package cache and checked-object linker answer different questions. A
+private dependency change can cause a package cache miss without invalidating
+a consumer's checked object at link time. See
+[crate artifact compatibility](crate-compilation.md#artifacts) for the public
+dependency contract and when an older consumer must be rebuilt.
+
 The outer artifact cache records source content, dependency metadata/objects,
 compiler and build-tool identities, runtime sources, native library fingerprints,
 and options. `--cache-dir DIR` shares these verified artifacts between build
