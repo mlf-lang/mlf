@@ -86,6 +86,12 @@ link-time rejection in both mismatch directions.
 The [Map balance experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/map-balance), [source cache studies](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/source-query-context),
 [validation reuse experiment](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/performance/validation-reuse) and [offline artifact prototype](https://github.com/mlf-lang/mlf/tree/8e1591fd7bb3ca552ccb046fa32ac053cc72330d/tools/experimental/artifact-representation)
 are available at the last commit containing their full reproduction material.
+Unreferenced prelude prototypes (`tools/experimental/installed-prelude` and
+`tools/experimental/prepared-prelude`), completed `tools/performance/` study
+directories (`pr55-optimizations`, `owned-reservation`, `owned-source-context`,
+`source-fingerprints`, `integer-compare`, `crate-prelude`, and `dense-decode`),
+and superseded `full-compiler` and `crate-query-graph` JSON snapshots are
+archived at commit `b4029e47a74e40efe99308fb568e5598c04211da`.
 The source cache controls install an unsupported record at a current address,
 check exactly one group is inferred again and verify that the following run is warm.
 
