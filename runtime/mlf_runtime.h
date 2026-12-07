@@ -129,4 +129,17 @@ extern void *mlf_compact_pending[17];
 extern void *mlf_constructor_pending[33];
 void *mlf_constructor_allocate(int64_t identity, uint64_t count);
 
+/* Bartlett block-structured bump nursery bounds, fast allocation state, and
+ * cold write-barrier slow path shared with generated LLVM code. */
+typedef struct MlfNurseryFast {
+    char *cursor;
+    char *limit;
+    char *block_start;
+    uint64_t *start_bits;
+} MlfNurseryFast;
+extern MlfNurseryFast mlf_nursery_fast;
+extern uintptr_t mlf_nursery_base;
+extern uintptr_t mlf_nursery_span;
+void mlf_wb_slot_slow(void *owner, MlfValue **slot, MlfValue *val);
+
 #endif

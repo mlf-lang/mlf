@@ -13,6 +13,17 @@
 #include <stddef.h>
 #include <string.h>
 
+static inline void mlf_completion_wb_slot(void *owner, MlfValue **slot, MlfValue *val) {
+    if ((((uintptr_t)val & 7u) == 0u) &&
+        ((uintptr_t)val - mlf_nursery_base) < mlf_nursery_span &&
+        ((uintptr_t)owner - mlf_nursery_base) >= mlf_nursery_span) {
+        mlf_wb_slot_slow(owner, slot, val);
+    }
+}
+#ifndef MLF_COMPLETION_WB_SLOT
+#define MLF_COMPLETION_WB_SLOT(owner, slot, val) mlf_completion_wb_slot((owner), (slot), (val))
+#endif
+
 typedef struct MlfCompletionScope MlfCompletionScope;
 typedef struct MlfCompletion MlfCompletion;
 typedef struct MlfCompletionResume MlfCompletionResume;
@@ -106,12 +117,14 @@ static inline MlfCompletionStatus mlf_completion_resolve(MlfCompletionScope *sco
     /* Commit before making any callback ready. Resolution allocates nothing
      * and cannot fail due to capacity: registration already reserved slots. */
     cell->result = result;
+    MLF_COMPLETION_WB_SLOT(cell, &cell->result, result);
     cell->state = MLF_CELL_RESOLVED;
     MlfCompletionResume *resume = cell->waiting_head;
     cell->waiting_head = cell->waiting_tail = NULL;
     while (resume) {
         MlfCompletionResume *next = resume->wait_next;
         resume->result = result;
+        MLF_COMPLETION_WB_SLOT(resume, &resume->result, result);
         mlf_completion_append_ready(scope, resume);
         resume = next;
     }
@@ -140,12 +153,14 @@ static inline MlfCompletionStatus mlf_completion_subscribe(MlfCompletionScope *s
     resume->owner = scope;
     resume->cell = cell;
     resume->continuation = continuation;
+    MLF_COMPLETION_WB_SLOT(resume, &resume->continuation, continuation);
     resume->all_next = scope->all_callbacks;
     if (scope->all_callbacks) scope->all_callbacks->all_prev = resume;
     scope->all_callbacks = resume;
     ++scope->callbacks;
     if (cell->state == MLF_CELL_RESOLVED) {
         resume->result = cell->result;
+        MLF_COMPLETION_WB_SLOT(resume, &resume->result, cell->result);
         mlf_completion_append_ready(scope, resume);
     } else {
         resume->wait_prev = cell->waiting_tail;
@@ -167,6 +182,7 @@ static inline MlfCompletionStatus mlf_completion_enqueue(MlfCompletionScope *sco
     resume->owner = scope;
     resume->is_action = 1;
     resume->continuation = action;
+    MLF_COMPLETION_WB_SLOT(resume, &resume->continuation, action);
     resume->all_next = scope->all_callbacks;
     if (scope->all_callbacks) scope->all_callbacks->all_prev = resume;
     scope->all_callbacks = resume;
