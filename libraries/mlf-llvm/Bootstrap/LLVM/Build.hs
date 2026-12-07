@@ -460,52 +460,44 @@ module Bootstrap.LLVM.Build where {
       FunctionInstructions slot lines facts forwarded -> let {
         updated = Policy.instruction facts;
         register = "%" ++ showInt slot;
-        line = concatStringList ["  ", register, " = ", expression];
+        line = "  " ++ register ++ " = " ++ expression;
         next = L.advanceIdentity slot 1;
         -- Keep module symbols stable when an instruction switches to a local slot.
         after = withSerial (L.advanceIdentity (serial state) 1)
           (withInstructions (FunctionInstructions next ((:) line lines) updated forwarded) state)
       } in seq updated (seq next (seq after (Right ((,) register after))))
     });
-  appendCommaSeparated :: [] String -> [] String -> [] String;
-  appendCommaSeparated items tail =
-    case items of {
-      [] -> tail;
-      (:) first rest -> (:) first (L.foldr (\item more -> (:) ", " ((:) item more)) tail rest)
-    };
-  appendLines :: [] String -> [] String -> [] String;
-  appendLines lines tail = L.foldr (\line rest -> (:) line ((:) "\n" rest)) tail lines;
   call :: String -> [] String -> Build String;
   call name arguments = callTyped "ptr" name arguments;
   callTyped :: String -> String -> [] String -> Build String;
   callTyped ty name arguments = do {
     if eqString ty "ptr" then markInstruction (Policy.pointerCall name) else cgPure ();
-    result (concatStringList ((:) "call " ((:) ty ((:) " " ((:) name ((:) "(" (appendCommaSeparated arguments [")"])))))))
+    result ("call " ++ (ty ++ (" " ++ (name ++ ("(" ++ (L.intercalate ", " arguments ++ ")"))))))
   };
   pointer :: String -> String;
   pointer value = ("ptr " ++ value);
   number :: Int -> String;
   number value = ("i64 " ++ showInt value);
   immediate :: Int -> String;
-  immediate value = concatStringList ["inttoptr (i64 ", showInt value, " to ptr)"];
+  immediate value = ("inttoptr (i64 " ++ (showInt value ++ " to ptr)"));
   -- Environments use exact layouts shared by their producer and callback.
   -- Loading or storing a known slot does not evaluate its lazy field pointer.
   environmentSlot :: String -> Int -> Build String;
   environmentSlot env index =
     do {
-      result (concatStringList ["getelementptr i8, ptr ", env, ", i64 ", showInt (8 + (8 * index))])
+      result ("getelementptr i8, ptr " ++ (env ++ (", i64 " ++ showInt (8 + (8 * index)))))
     };
   loadEnvironment :: String -> Int -> Build String;
   loadEnvironment env index =
     do {
       address <- environmentSlot env index;
-      result (concatStringList ["load ptr, ptr ", address, ", align 8, !tbaa !3"])
+      result ("load ptr, ptr " ++ (address ++ ", align 8, !tbaa !3"))
     };
   storeEnvironment :: String -> Int -> String -> Build ();
   storeEnvironment env index value =
     do {
       address <- environmentSlot env index;
-      emit (concatStringList ["  store ptr ", value, ", ptr ", address, ", align 8, !tbaa !3"])
+      emit ("  store ptr " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !3"))))
     };
   -- Store all fields at saturation without evaluating their lazy pointers.
   -- Both ordinary workers and numeric regions use the same constructor ABI.
@@ -598,7 +590,8 @@ module Bootstrap.LLVM.Build where {
       captures <- gets captureUses;
       collectors <- gets collectingKernels;
       let {
-        collectingWorker = isCollectingWorker collectors name
+        collectingWorker =
+          L.any (\n -> eqString (showInt (O.nameId n)) (symbolIdentity name)) (S.toList collectors)
       };
       let {
         attributes = Policy.attributes (largeWorkerModule saved) keepWorker collectingWorker name facts;
@@ -609,17 +602,14 @@ module Bootstrap.LLVM.Build where {
           then (:) "  call void @llvm.sideeffect()" code else code
       };
       let {
-        bodyChunks = appendLines (framePrologue captures) (appendLines workerCode ["}\n"]);
         text =
-          concatStringList
-            ((:) "define private "
-               ((:) ty
-                  ((:) " "
-                     ((:) name
-                        ((:) "("
-                           (appendCommaSeparated args
-                              ((:) ")"
-                                 ((:) attributes ((:) " {\nentry:\n" bodyChunks)))))))))
+          L.unlines
+            (L.append
+               (args2
+                  ("define private " ++ (ty ++ (" " ++
+                   (name ++ ("(" ++ (L.intercalate ", " args ++ (")" ++ (attributes ++ " {"))))))))
+                  "entry:")
+               (L.append (framePrologue captures) (L.snoc workerCode "}")))
       };
       -- Store the completed function text while its instruction stream is local.
       seq text (modify
@@ -634,42 +624,6 @@ module Bootstrap.LLVM.Build where {
     };
   startsWith :: String -> String -> Bool;
   startsWith = Policy.startsWith;
-  parseIdentity :: String -> Maybe Int;
-  parseIdentity text =
-    let {
-      len = stringLength text;
-      digits index acc =
-        if index == len
-        then Just acc
-        else let { c = stringCodeAt text index } in
-             if c >= 48 && c <= 57
-             then let { next = (acc * 10) + (c - 48) } in seq next (digits (index + 1) next)
-             else Nothing
-    } in
-    if len == 0
-    then Nothing
-    else if stringCodeAt text 0 == 45
-         then if len == 1
-              then Nothing
-              else case digits 1 0 of {
-                     Just n ->
-                       let { value = 0 - n } in
-                       if eqString (showInt value) text then Just value else Nothing;
-                     Nothing -> Nothing
-                   }
-         else case digits 0 0 of {
-                Just n -> if eqString (showInt n) text then Just n else Nothing;
-                Nothing -> Nothing
-              };
-  isCollectingWorker :: Set XName -> String -> Bool;
-  isCollectingWorker collectors name =
-    if S.null collectors || L.not (startsWith "@mlf.numeric." name)
-       || startsWith "@mlf.numeric.entry." name
-    then False
-    else case parseIdentity (symbolIdentity name) of {
-           Just identity -> S.member O.compareName (XName identity "") collectors;
-           Nothing -> False
-         };
   symbolIdentity :: String -> String;
   symbolIdentity name = if (stringLength name < 13) then "" else symbolIdentityAt name 13 13;
   symbolIdentityAt :: String -> Int -> Int -> String;
@@ -768,8 +722,8 @@ module Bootstrap.LLVM.Build where {
   loadAt :: String -> String -> Int -> Build String;
   loadAt ty value offset =
     do {
-      address <- result (concatStringList ["getelementptr i8, ptr ", value, ", i64 ", showInt offset]);
-      result (concatStringList ["load ", ty, ", ptr ", address, ", align 8, !tbaa !3"])
+      address <- result ("getelementptr i8, ptr " ++ (value ++ (", i64 " ++ showInt offset)));
+      result ("load " ++ (ty ++ (", ptr " ++ (address ++ ", align 8, !tbaa !3"))))
     };
   arrayView :: String -> Build ((,) String String);
   arrayView array =
@@ -881,31 +835,8 @@ module Bootstrap.LLVM.Build where {
   hex :: Int -> String;
   hex n = let { rest = unsignedShiftRInt n 4; digit = hexDigit (andInt n 15) } in
     if rest == 0 then digit else hex rest ++ digit;
-  hexByteTable :: String;
-  hexByteTable =
-    concatStringList
-      [ "\\00\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0a\\0b\\0c\\0d\\0e\\0f"
-      , "\\10\\11\\12\\13\\14\\15\\16\\17\\18\\19\\1a\\1b\\1c\\1d\\1e\\1f"
-      , "\\20\\21\\22\\23\\24\\25\\26\\27\\28\\29\\2a\\2b\\2c\\2d\\2e\\2f"
-      , "\\30\\31\\32\\33\\34\\35\\36\\37\\38\\39\\3a\\3b\\3c\\3d\\3e\\3f"
-      , "\\40\\41\\42\\43\\44\\45\\46\\47\\48\\49\\4a\\4b\\4c\\4d\\4e\\4f"
-      , "\\50\\51\\52\\53\\54\\55\\56\\57\\58\\59\\5a\\5b\\5c\\5d\\5e\\5f"
-      , "\\60\\61\\62\\63\\64\\65\\66\\67\\68\\69\\6a\\6b\\6c\\6d\\6e\\6f"
-      , "\\70\\71\\72\\73\\74\\75\\76\\77\\78\\79\\7a\\7b\\7c\\7d\\7e\\7f"
-      , "\\80\\81\\82\\83\\84\\85\\86\\87\\88\\89\\8a\\8b\\8c\\8d\\8e\\8f"
-      , "\\90\\91\\92\\93\\94\\95\\96\\97\\98\\99\\9a\\9b\\9c\\9d\\9e\\9f"
-      , "\\a0\\a1\\a2\\a3\\a4\\a5\\a6\\a7\\a8\\a9\\aa\\ab\\ac\\ad\\ae\\af"
-      , "\\b0\\b1\\b2\\b3\\b4\\b5\\b6\\b7\\b8\\b9\\ba\\bb\\bc\\bd\\be\\bf"
-      , "\\c0\\c1\\c2\\c3\\c4\\c5\\c6\\c7\\c8\\c9\\ca\\cb\\cc\\cd\\ce\\cf"
-      , "\\d0\\d1\\d2\\d3\\d4\\d5\\d6\\d7\\d8\\d9\\da\\db\\dc\\dd\\de\\df"
-      , "\\e0\\e1\\e2\\e3\\e4\\e5\\e6\\e7\\e8\\e9\\ea\\eb\\ec\\ed\\ee\\ef"
-      , "\\f0\\f1\\f2\\f3\\f4\\f5\\f6\\f7\\f8\\f9\\fa\\fb\\fc\\fd\\fe\\ff"
-      ];
   hexByte :: Int -> String;
-  hexByte n =
-    if n >= 0 && n < 256
-    then stringSlice hexByteTable (n * 3) 3
-    else ("\\" ++ ((if (n < 16) then "0" else "") ++ hex n));
+  hexByte n = ("\\" ++ ((if (n < 16) then "0" else "") ++ hex n));
   repeatString :: Int -> String -> String;
   repeatString n value = if (n <= 0) then "" else (value ++ repeatString (n - 1) value);
   doubleLiteral :: Double -> String;
@@ -930,63 +861,27 @@ module Bootstrap.LLVM.Build where {
                           (args4 (240 + quotInt n 262144) (128 + remInt (quotInt n 4096) 64)
                              (128 + remInt (quotInt n 64) 64)
                              (128 + remInt n 64));
-  encodeStringHex :: String -> Int -> Int -> Int -> [] String -> Either String ((,) Int ([] String));
-  encodeStringHex text index len count chunks =
-    if index == len
-    then Right ((,) count (L.reverse ((:) "\", align 1" ((:) "\\00" chunks))))
-    else let {
-           n = stringCodeAt text index;
-           nextIndex = index + 1
-         } in
-         if ((n < 0) || ((n > 1114111) || ((n >= 55296) && (n <= 57343))))
-         then Left "LLVM string contains an invalid Unicode scalar"
-         else if n < 128
-              then let { nextCount = count + 1 } in
-                   seq nextCount (encodeStringHex text nextIndex len nextCount ((:) (hexByte n) chunks))
-              else if n < 2048
-                   then let {
-                          nextCount = count + 2;
-                          b0 = 192 + quotInt n 64;
-                          b1 = 128 + remInt n 64
-                        } in
-                        seq nextCount
-                          (encodeStringHex text nextIndex len nextCount
-                             ((:) (hexByte b1) ((:) (hexByte b0) chunks)))
-                   else if n < 65536
-                        then let {
-                               nextCount = count + 3;
-                               b0 = 224 + quotInt n 4096;
-                               b1 = 128 + remInt (quotInt n 64) 64;
-                               b2 = 128 + remInt n 64
-                             } in
-                             seq nextCount
-                               (encodeStringHex text nextIndex len nextCount
-                                  ((:) (hexByte b2) ((:) (hexByte b1) ((:) (hexByte b0) chunks))))
-                        else let {
-                               nextCount = count + 4;
-                               b0 = 240 + quotInt n 262144;
-                               b1 = 128 + remInt (quotInt n 4096) 64;
-                               b2 = 128 + remInt (quotInt n 64) 64;
-                               b3 = 128 + remInt n 64
-                             } in
-                             seq nextCount
-                               (encodeStringHex text nextIndex len nextCount
-                                  ((:) (hexByte b3)
-                                     ((:) (hexByte b2) ((:) (hexByte b1) ((:) (hexByte b0) chunks)))));
   stringConstant :: String -> Build ((,) String Int);
   stringConstant text =
     do {
-      (,) byteCount hexChunks <- liftBuild (encodeStringHex text 0 (stringLength text) 0 []);
+      encoded <-
+        liftBuild
+          (L.traverseEither (\index -> utf8 (stringCodeAt text index))
+             (L.range 0 (stringLength text - 1)));
+      let {
+        bytes = L.concat encoded
+      };
       name <- fresh "@mlf.bytes.";
       let {
         textNext =
-          concatStringList
-            ((:) name
-               ((:) " = private unnamed_addr constant ["
-                  ((:) (showInt (byteCount + 1)) ((:) " x i8] c\"" hexChunks))))
+          (name ++
+           (" = private unnamed_addr constant [" ++
+            (showInt (L.length bytes + 1) ++
+             (" x i8] c\"" ++
+              (L.concatStrings (L.map hexByte (L.snoc bytes 0)) ++ "\", align 1")))))
       };
       modify (\state -> withConstants ((:) textNext (constants state)) state);
-      cgPure ((,) name byteCount)
+      cgPure ((,) name (L.length bytes))
     };
   literalInteger :: Int -> Build String;
   -- A literal in the compact range is a proven immediate on this path.
