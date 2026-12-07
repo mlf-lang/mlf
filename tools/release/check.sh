@@ -36,6 +36,7 @@ if [ "${1:-}" = --fast-pr ]; then
   run release-harness-inventory
   run release-pr-gate
   run release-ci-policy
+  run release-async-change-scope
   run release-native-ci-partition
   run python-testing-backend-shard
   run release-shared-provenance

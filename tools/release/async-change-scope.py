@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Select expensive async parity; a policy decision is never a test result.
 
-PRs opt in with the maintainer-applied ci:async-parity label. Main pushes,
+PRs opt in with ci:async-parity or the full-suite ci:full label. Main pushes,
 manual dispatches and merge-queue events retain full async coverage. Invalid
 or incomplete PR metadata fails the cheap selector without running parity.
 """
@@ -13,6 +13,7 @@ import re
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 OPT_IN_LABEL = "ci:async-parity"
+FULL_LABEL = "ci:full"
 
 
 def decide(repo, event_name, event, checkout_sha):
@@ -33,10 +34,12 @@ def decide(repo, event_name, event, checkout_sha):
                 isinstance(label, dict) and isinstance(label.get("name"), str)
                 for label in labels):
             raise ValueError("missing or invalid PR label metadata")
-        opted_in = any(label["name"] == OPT_IN_LABEL for label in labels)
-        result.update(base_sha=base, head_sha=head, required=opted_in,
-                      reason="pull-request-explicit-opt-in" if opted_in else "pull-request-default-opt-out",
-                      parity_execution="required" if opted_in else "not-executed")
+        names = {label["name"] for label in labels}
+        required = FULL_LABEL in names or OPT_IN_LABEL in names
+        reason = ("pull-request-full" if FULL_LABEL in names else
+                  "pull-request-explicit-opt-in" if required else "pull-request-default-opt-out")
+        result.update(base_sha=base, head_sha=head, required=required, reason=reason,
+                      parity_execution="required" if required else "not-executed")
     except (KeyError, TypeError, ValueError) as error:
         result.update(complete=False, required=False, parity_execution="not-executed",
                       reason="invalid-pull-request-opt-in-metadata", detail=str(error)[:500])
@@ -45,6 +48,8 @@ def decide(repo, event_name, event, checkout_sha):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-required", action="store_true",
+                        help="fail if the scheduled job would skip its parity checks")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""))
     parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH", ""))
@@ -65,12 +70,15 @@ def main():
     if not result["complete"]:
         print(json.dumps(result, sort_keys=True))
         raise SystemExit("Invalid PR opt-in metadata: async parity was NOT EXECUTED.")
+    if args.expect_required and not result["required"]:
+        print(json.dumps(result, sort_keys=True))
+        raise SystemExit("Scheduled async job disagrees with selector: parity was NOT EXECUTED.")
     if args.github_output:
         with open(args.github_output, "a") as stream:
             stream.write("required=" + str(result["required"]).lower() + "\n")
     print(json.dumps(result, sort_keys=True))
     if not result["required"]:
-        print("Async language parity was NOT EXECUTED: PR default opt-out; add ci:async-parity to opt in.")
+        print("Async language parity was NOT EXECUTED: PR default opt-out; add ci:async-parity or ci:full to opt in.")
 
 
 if __name__ == "__main__":
