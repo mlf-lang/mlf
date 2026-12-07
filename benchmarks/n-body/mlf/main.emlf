@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 -- Five-body scalar simulation, matching nbody-gcc-1. Each body occupies
 -- seven contiguous DoubleArray cells: x,y,z,vx,vy,vz,mass. All integration,
 -- pair iteration, momentum correction and energy calculation are MLF code.
@@ -12,7 +13,7 @@ set b i field x = writeDoubleArray b (i + field) x
 
 norm2 x y z = addDouble (addDouble (mulDouble x x) (mulDouble y y)) (mulDouble z z)
 
-initialize : DoubleArray -> IO ()
+initialize :: DoubleArray -> IO ()
 initialize b = do
   set b 0 6 solarMass
   set b 7 0 4.84143144246472090e+00
@@ -44,7 +45,7 @@ initialize b = do
   set b 28 5 (mulDouble (-9.51592254519715870e-05) year)
   set b 28 6 (mulDouble 5.15138902046611451e-05 solarMass)
 
-offset : DoubleArray -> Int -> Double -> Double -> Double -> IO ()
+offset :: DoubleArray -> Int -> Double -> Double -> Double -> IO ()
 offset b i px py pz =
   if i == 35 then do
     set b 0 3 (divDouble (subDouble 0.0 px) solarMass)
@@ -58,7 +59,7 @@ offset b i px py pz =
     offset b (i + 7) (addDouble px (mulDouble vx mass))
       (addDouble py (mulDouble vy mass)) (addDouble pz (mulDouble vz mass))
 
-pairEnergy : DoubleArray -> Int -> Int -> Double -> IO Double
+pairEnergy :: DoubleArray -> Int -> Int -> Double -> IO Double
 pairEnergy b i j e =
   if j == 35 then return e
   else do
@@ -73,7 +74,7 @@ pairEnergy b i j e =
     let distance = sqrtDouble (norm2 (subDouble x x2) (subDouble y y2) (subDouble z z2))
     pairEnergy b i (j + 7) (subDouble e (divDouble (mulDouble m m2) distance))
 
-energy : DoubleArray -> Int -> Double -> IO Double
+energy :: DoubleArray -> Int -> Double -> IO Double
 energy b i e =
   if i == 35 then return e
   else do
@@ -84,7 +85,7 @@ energy b i e =
     potential <- pairEnergy b i (i + 7) (addDouble e (mulDouble (mulDouble 0.5 mass) (norm2 vx vy vz)))
     energy b (i + 7) potential
 
-pairs : DoubleArray -> Int -> Int -> IO ()
+pairs :: DoubleArray -> Int -> Int -> IO ()
 pairs b i j =
   if j == 35 then return ()
   else do
@@ -115,14 +116,14 @@ pairs b i j =
     set b j 5 (addDouble vz2 (mulDouble (mulDouble dz m) mag))
     pairs b i (j + 7)
 
-velocities : DoubleArray -> Int -> IO ()
+velocities :: DoubleArray -> Int -> IO ()
 velocities b i =
   if i == 35 then return ()
   else do
     pairs b i (i + 7)
     velocities b (i + 7)
 
-positions : DoubleArray -> Int -> IO ()
+positions :: DoubleArray -> Int -> IO ()
 positions b i =
   if i == 35 then return ()
   else do
@@ -137,7 +138,7 @@ positions b i =
     set b i 2 (addDouble z (mulDouble 0.01 vz))
     positions b (i + 7)
 
-advance : DoubleArray -> Int -> IO ()
+advance :: DoubleArray -> Int -> IO ()
 advance b n =
   if n == 0 then return ()
   else do
