@@ -5,6 +5,7 @@ import qualified Bootstrap.Std as S
 import qualified Package.OS as O
 import qualified Package.Json as J
 import qualified Package.Build as B
+import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Tests.Basic as H
 import qualified Tests.Packages as P
 
@@ -142,6 +143,33 @@ edgeCases parent = do
  H.assert (S.length tasks == 11 && S.any (\task -> eqString (identity task) "target-e-test-foo") tasks && S.any (\task -> eqString (identity task) "target-t-test-foo") tasks && S.length (rows "tests" tested) == 2 && S.all (J.getBool "passed" False) (rows "tests" tested)) "executable and native test target names collided"
  runBinary collision "test-foo" "42\n"
 
+tamperBeforeFinish parent = do
+ let directory = P.work parent ++ "/tamper-before-finish"
+ O.mkdir (directory ++ "/app/base")
+ let c = P.Context directory (P.manager parent) (P.compiler parent) (directory ++ "/build") (P.windows parent)
+ let cache = directory ++ "/cache"
+ let helperSource = directory ++ "/tamper.c"
+ let helperBin = P.exe c (directory ++ "/tamper")
+ writeFile helperSource "#include <stdio.h>\nint main(int argc, char **argv) { if (argc != 2) return 2; FILE *f = fopen(argv[1], \"wb\"); if (!f) return 3; fputs(\"tampered-after-schedule\", f); return fclose(f) ? 4 : 0; }\n"
+ O.run directory ((:) "clang" ((:) helperSource ((:) "-o" ((:) helperBin []))))
+ writeFile (directory ++ "/app/base/mlf-package.json") "{\"format\":1,\"name\":\"base\",\"version\":\"0.1.0\",\"library\":{\"modules\":{\"Base\":\"Base.emlf\"}}}"
+ writeFile (directory ++ "/app/base/Base.emlf") "module Base where\nvalue = 42\n"
+ writeFile (directory ++ "/app/Main.emlf") "module Main where\nimport Base\nmain = printInt value\n"
+ let baseManifest = J.Object ((:) ((,) "format" (J.num 1)) ((:) ((,) "name" (J.str "tamper-finish")) ((:) ((,) "version" (J.str "0.1.0")) ((:) ((,) "dependencies" (J.Object ((:) ((,) "base" (J.Object ((:) ((,) "path" (J.str "base")) []))) []))) ((:) ((,) "executables" (J.Object ((:) ((,) "app" (J.Object ((:) ((,) "main" (J.str "Main.emlf")) []))) []))) [])))))
+ J.write (directory ++ "/app/mlf-package.json") baseManifest
+ P.expect c (arguments cache 1) True ""
+ warm <- P.report c
+ let baseRow = P.crateRow "base/0.1.0/library" warm
+ let mlfciPath = J.getText "metadata" "" baseRow
+ let mlfcoPath = Artifact.objectPath mlfciPath
+ S.mapM_ (\targetPath -> do
+  let testEntry = J.Object ((:) ((,) "requires" (J.stringArray ((:) "app" []))) ((:) ((,) "command" (J.stringArray ((:) helperBin ((:) targetPath [])))) []))
+  J.write (directory ++ "/app/mlf-package.json") (J.set "tests" (J.Object ((:) ((,) "tamper" testEntry) [])) baseManifest)
+  P.expect c ((:) "--cache-dir" ((:) cache ((:) "--jobs" ((:) "1" ((:) "test" []))))) False "changed during build/test"
+  rejected <- P.report c
+  H.assert (S.not (J.getBool "complete" True rejected)) ("post-schedule tamper before finish marked complete: " ++ targetPath)
+  P.expect c (arguments cache 1) True "") ((:) mlfcoPath ((:) mlfciPath []))
+
 integration :: IO ()
 integration = H.withScratch (\directory -> do
  manager <- getEnv "MLF_PACKAGE_MANAGER"
@@ -166,6 +194,22 @@ integration = H.withScratch (\directory -> do
   H.assert (S.all (J.getBool "cached" False) (rows "builds" saved)) "warm scheduler invocation rebuilt an artifact"
   S.mapM_ (\name -> runBinary parallel name "42\n") (O.words "normal bare")) ((:) 2 ((:) 4 []))
  writeFile (directory ++ "/app/left/Left.emlf") "module Left where\nimport Base\nleft : Int\nleft = true\n"
+ P.expect serial (arguments cache 1) False ""
+ failedSerial <- P.report serial
+ preservedSerial <- digests serial
+ let outcomeSerial = S.head (rows "scheduler_results" failedSerial)
+ let tasksSerial = rows "tasks" outcomeSerial
+ H.assert (S.not (J.getBool "complete" True failedSerial) && integer "jobs" outcomeSerial == 1 && integer "exit_code" outcomeSerial /= 0 && S.any (\task -> eqString (J.getText "state" "" task) "failed") tasksSerial && S.any (\task -> eqString (J.getText "state" "" task) "blocked") tasksSerial && J.equal (J.Object original) (J.Object preservedSerial)) "serial --jobs 1 failed invocation published binaries or skipped failed/blocked tracking"
+ let failedCommands = S.filter (\row -> S.not (J.equal (J.get "exit_code" row) (J.num 0))) (rows "commands" failedSerial)
+ H.assert (S.not (S.null failedCommands)) "serial --jobs 1 failed invocation did not record failing compiler command"
+ S.mapM_ (\row -> do
+  let outPath = J.getText "stdout" "" row
+  let errPath = J.getText "stderr" "" row
+  outExists <- fileExists outPath
+  errExists <- fileExists errPath
+  H.assert (outExists && errExists) ("serial --jobs 1 failed command lost stdout/stderr file on disk: " ++ outPath ++ " / " ++ errPath)
+  outContent <- readFile outPath
+  H.assert (eqString outContent "") ("serial --jobs 1 failed compiler command wrote non-empty stdout: " ++ outContent)) failedCommands
  P.expect serial (arguments cache 4) False ""
  failed <- P.report serial
  preserved <- digests serial
@@ -177,8 +221,9 @@ integration = H.withScratch (\directory -> do
  checkGraph 4 recovered
  H.assert (J.equal (keys initial) (keys recovered)) "failed invocation poisoned the recoverable cache"
  retained <- hashEvidence (evidencePaths initial)
- let directories = S.map invocationDirectory ((:) initial ((:) failed ((:) recovered [])))
- H.assert (S.length (S.nubBy eqString directories) == 3 && J.equal evidence retained) "later invocations reused worker paths or overwrote earlier plan, context or receipts"
+ let directories = S.map invocationDirectory ((:) initial ((:) failedSerial ((:) failed ((:) recovered []))))
+ H.assert (S.length (S.nubBy eqString directories) == 4 && J.equal evidence retained) "later invocations reused worker paths or overwrote earlier plan, context or receipts"
  concurrentCache serial
  edgeCases serial
+ tamperBeforeFinish serial
  putStrLn "Build scheduler integration tests passed")

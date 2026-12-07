@@ -86,16 +86,19 @@ module Package.NativeArtifact where {
 
   -- The admitted graph is dependency-first. Hash each checked pair once for
   -- the whole target and union already computed proofs through diamond imports.
-  producerInputsFor :: J.Json -> [] ((,) String Artifact.CrateInterface) -> IO (Either String ([] ((,) String J.Json)));
-  producerInputsFor target interfaces = collectInputs target M.empty [] interfaces;
-  collectInputs :: J.Json -> Map String (Map String J.Json) -> [] ((,) String J.Json) ->
+  producerInputsForWith :: (String -> IO (Either String String)) -> J.Json ->
     [] ((,) String Artifact.CrateInterface) -> IO (Either String ([] ((,) String J.Json)));
-  collectInputs target done results interfaces = case interfaces of {
+  producerInputsForWith digest target interfaces = collectInputsWith digest target M.empty [] interfaces;
+  producerInputsFor :: J.Json -> [] ((,) String Artifact.CrateInterface) -> IO (Either String ([] ((,) String J.Json)));
+  producerInputsFor target interfaces = producerInputsForWith digestFile target interfaces;
+  collectInputsWith :: (String -> IO (Either String String)) -> J.Json -> Map String (Map String J.Json) ->
+    [] ((,) String J.Json) -> [] ((,) String Artifact.CrateInterface) -> IO (Either String ([] ((,) String J.Json)));
+  collectInputsWith digest target done results interfaces = case interfaces of {
     [] -> ioReturn (Right (S.reverse results));
     (:) ((,) path iface) rest -> do {
       let { object = Artifact.objectPath path; identity = Artifact.crateId iface };
-      metadataHash <- digestFile path;
-      bodyHash <- digestFile object;
+      metadataHash <- digest path;
+      bodyHash <- digest object;
       let { checked = do {
         metadata <- metadataHash;
         body <- bodyHash;
@@ -108,18 +111,19 @@ module Package.NativeArtifact where {
       } };
       case checked of {
         Left message -> ioReturn (Left message);
-        Right proof -> collectInputs target (M.insert compareString identity proof done)
+        Right proof -> collectInputsWith digest target (M.insert compareString identity proof done)
           ((:) ((,) path (producerInputsFromProof target identity (J.Object (M.toList proof)))) results) rest
       }
     }
   };
-  producerInputs :: J.Json -> String -> IO (Either String J.Json);
-  producerInputs target metadata = do {
-    loaded <- Artifact.loadInterfaces [metadata];
+  producerInputsWith :: ([] String -> IO (Either String ([] ((,) String Artifact.CrateInterface)))) ->
+    (String -> IO (Either String String)) -> J.Json -> String -> IO (Either String J.Json);
+  producerInputsWith load digest target metadata = do {
+    loaded <- load [metadata];
     case loaded of {
       Left message -> ioReturn (Left message);
       Right interfaces -> do {
-        inputs <- producerInputsFor target interfaces;
+        inputs <- producerInputsForWith digest target interfaces;
         path <- canonicalPath metadata;
         ioReturn (S.bindEither inputs (\rows -> case S.lookup eqString path rows of {
           Nothing -> Left ("missing native producer root: " ++ metadata);
@@ -128,6 +132,8 @@ module Package.NativeArtifact where {
       }
     }
   };
+  producerInputs :: J.Json -> String -> IO (Either String J.Json);
+  producerInputs target metadata = producerInputsWith Artifact.loadInterfaces digestFile target metadata;
 
   nonempty :: J.Json -> Bool;
   nonempty value = case value of { J.String text -> stringLength text > 0; _ -> False };
@@ -193,25 +199,26 @@ module Package.NativeArtifact where {
   -- The driver's content-addressed artifact action owns the directory, performs
   -- atomic publication and verifies its file stamp. Derive paths from that
   -- directory; no serialized receipt can redirect the linker to another file.
-  artifactReceipt :: String -> J.Json -> String -> IO (Either String ((,) J.Json J.Json));
-  artifactReceipt directory inputs symbol = do {
+  artifactReceiptWith :: (String -> IO (Either String String)) -> (String -> IO (Either String J.Json)) ->
+    String -> J.Json -> String -> IO (Either String ((,) J.Json J.Json));
+  artifactReceiptWith digest readManifest directory inputs symbol = do {
     let { manifest = directory ++ "/contract.json"; object = directory ++ "/unit.o";
           identity = J.getText "crate_id" "" inputs;
           runtime = J.getText "runtime_abi" "" (J.get "target" inputs) };
-    parsed <- readJson manifest;
+    parsed <- readManifest manifest;
     case S.bindEither parsed (validateContract runtime identity symbol) of {
       Left message -> ioReturn (Left message);
       Right contract -> do {
-        contractHash <- digestFile manifest;
+        contractHash <- digest manifest;
         let { eligible = J.equal (J.get "status" contract) (J.str "eligible") };
-        objectHash <- if eligible then digestFile object else ioReturn (Right "");
+        objectHash <- if eligible then digest object else ioReturn (Right "");
         ioReturn (do {
-          digest <- contractHash;
+          digestValue <- contractHash;
           machine <- objectHash;
           S.ensure (S.not eligible || S.not (eqString machine "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
             "native library object is empty";
           let { common = [(,) "status" (J.get "status" contract), (,) "crate_id" (J.str identity),
-                           (,) "identity" (J.str symbol), (,) "contract_sha256" (J.str digest)];
+                           (,) "identity" (J.str symbol), (,) "contract_sha256" (J.str digestValue)];
                 evidence = if eligible then [(,) "sha256" (J.str machine)] else [(,) "reason" (J.get "reason" contract)];
                 fields = S.append common evidence;
                 receipt = J.Object (S.append [(,) "format" (J.str "MLF-NATIVE-ARTIFACT-1"), (,) "inputs" inputs] fields);
@@ -221,6 +228,8 @@ module Package.NativeArtifact where {
       }
     }
   };
+  artifactReceipt :: String -> J.Json -> String -> IO (Either String ((,) J.Json J.Json));
+  artifactReceipt directory inputs symbol = artifactReceiptWith digestFile readJson directory inputs symbol;
 
   publish :: String -> J.Json -> String -> IO (Either String J.Json);
   publish directory inputs symbol = do {
@@ -238,13 +247,14 @@ module Package.NativeArtifact where {
       }
     }
   };
-  admit :: String -> J.Json -> String -> IO (Either String J.Json);
-  admit directory inputs symbol = do {
-    saved <- readJson (directory ++ "/native.json");
+  admitWith :: (String -> IO (Either String String)) -> (String -> IO (Either String J.Json)) ->
+    String -> J.Json -> String -> IO (Either String J.Json);
+  admitWith digest readManifest directory inputs symbol = do {
+    saved <- readManifest (directory ++ "/native.json");
     case saved of {
       Left message -> ioReturn (Left message);
       Right receipt -> do {
-        result <- artifactReceipt directory inputs symbol;
+        result <- artifactReceiptWith digest readManifest directory inputs symbol;
         ioReturn (S.bindEither result (\((,) expected selection) -> do {
           S.ensure (J.equal receipt expected) "native receipt differs from checked producer inputs, compiler contract or object digest";
           Right selection
@@ -252,6 +262,8 @@ module Package.NativeArtifact where {
       }
     }
   };
+  admit :: String -> J.Json -> String -> IO (Either String J.Json);
+  admit directory inputs symbol = admitWith digestFile readJson directory inputs symbol;
 
   data Pinned = Pinned String String (Maybe ((,) String String)) (Either String ((,) J.Json ((,) String String)));
   pinnedCrate :: Pinned -> String;
