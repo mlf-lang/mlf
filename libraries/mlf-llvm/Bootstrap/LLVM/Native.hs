@@ -32,7 +32,7 @@ module Bootstrap.LLVM.Native where {
             Just x -> cgPure x;
             Nothing ->
               do {
-                x <- loadAt "double" v 8;
+                x <- loadWhnfAt "double" v 8;
                 modify
                   (\state ->
                      withUnboxedDoubles (M.insert compareString v x (unboxedDoubles state)) state);

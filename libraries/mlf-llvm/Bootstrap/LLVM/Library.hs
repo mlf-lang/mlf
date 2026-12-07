@@ -446,7 +446,7 @@ module Bootstrap.LLVM.Library
             "  %valid = icmp ult i64 %index, " ++ showInt exportCount,
             "  br i1 %valid, label %read, label %invalid"]
   } in concat [
-      ["@" ++ prefix ++ "_globals = private global " ++ gTy ++ " zeroinitializer, align 8",
+      ["@" ++ prefix ++ "_globals = private global " ++ gTy ++ " zeroinitializer, align 16",
        "@" ++ prefix ++ "_state = private global i32 0, align 4",
        "declare void @llvm.trap()",
        "define ptr @" ++ prefix ++ "_init(ptr %imports) {", "entry:",

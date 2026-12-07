@@ -186,7 +186,7 @@ def observe_nonreturning(runner, binary):
 
 
 def check_multi_closure_ir(ir):
-    require(re.search(r'@mlf\.closure\.const\.\d+ = private unnamed_addr constant \{ i32, i32, ptr, ptr, ptr \} \{ i32 41, i32 0, ptr @mlf\.code\.\d+, ptr null, ptr @mlf\.multi\.desc\.\d+ \}, align 8', ir),
+    require(re.search(r'@mlf\.closure\.const\.\d+ = private local_unnamed_addr constant \{ i32, i32, ptr, ptr, ptr \} \{ i32 41, i32 0, ptr @mlf\.code\.\d+, ptr null, ptr @mlf\.multi\.desc\.\d+ \}, align 16', ir),
             'missing 0-capture static .rodata CLOSURE_MULTI constant')
     require(re.search(r'call ptr @mlf_closure_multi\(ptr @mlf\.code\.\d+, ptr %\w+, ptr @mlf\.multi\.desc\.\d+\)', ir),
             'missing 1-capture direct-env CLOSURE_MULTI allocation')

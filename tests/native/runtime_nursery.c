@@ -39,6 +39,14 @@ static inline int64_t rd_small(MlfValue *v) {
     return (int64_t)(intptr_t)v >> 1;
 }
 
+static inline void *untag_val(MlfValue *v) {
+    return (void *)((uintptr_t)v & ~(uintptr_t)15u);
+}
+
+static inline MlfValue *tag_whnf_raw(void *base) {
+    return (MlfValue *)((char *)base + 8);
+}
+
 static inline void *rd_ptr_at(const void *base, size_t offset) {
     void *p = NULL;
     memcpy(&p, (const char *)base + offset, sizeof p);
@@ -111,7 +119,7 @@ static NOINLINE void test2_env_and_rodata(void) {
     churn_nursery(80000);
     GC_gcollect();
     churn_nursery(50000);
-    MlfEnv *e = (MlfEnv *)rd_ptr_at(g_roots[1], 16);
+    MlfEnv *e = (MlfEnv *)rd_ptr_at(untag_val(g_roots[1]), 16);
     require(mlf_tag(mlf_env_get(e, 0)) == 21, "env slot 0 tag");
     require(rd_small(mlf_field(mlf_env_get(e, 0), 0)) == 101, "env slot 0 value");
     require(mlf_tag(mlf_env_get(e, 1)) == 22, "env slot 1 tag");
@@ -137,7 +145,7 @@ static NOINLINE void setup_st_array(void) {
 static NOINLINE void write_st_array_both_paths(void) {
     MlfValue *arr = g_roots[2];
     mlf_st_write_array(arr, mk_small(100), mlf_constructor2(34, mk_small(11), mk_small(22)));
-    MlfValue **cells = (MlfValue **)rd_ptr_at(arr, 16);
+    MlfValue **cells = (MlfValue **)rd_ptr_at(untag_val(arr), 16);
     MlfValue *v = mlf_constructor2(35, mk_small(33), mk_small(44));
     cells[200] = v;
     mlf_wb_slot_slow(cells, &cells[200], v);
@@ -309,9 +317,10 @@ static NOINLINE void setup_large_fresh_old(void) {
     g_roots[10] = big_th;
 
     MlfValue *big_cw = mlf_constructor_new(82, 200);
-    wr_ptr_at(big_cw, 24, mlf_constructor1(83, mk_small(1000)));
+    void *big_cw_base = untag_val(big_cw);
+    wr_ptr_at(big_cw_base, 24, mlf_constructor1(83, mk_small(1000)));
     for (int i = 1; i < 200; ++i) {
-        wr_ptr_at(big_cw, 32 + (size_t)(i - 1) * sizeof(void *), mlf_constructor1(83, mk_small(1000 + i)));
+        wr_ptr_at(big_cw_base, 32 + (size_t)(i - 1) * sizeof(void *), mlf_constructor1(83, mk_small(1000 + i)));
     }
     g_roots[11] = big_cw;
 }
@@ -322,7 +331,7 @@ static NOINLINE void test8_large_fresh_old(void) {
     GC_gcollect();
     churn_nursery(50000);
 
-    MlfEnv *e = (MlfEnv *)rd_ptr_at(g_roots[9], 16);
+    MlfEnv *e = (MlfEnv *)rd_ptr_at(untag_val(g_roots[9]), 16);
     for (int i = 0; i < 200; ++i) {
         require(rd_small(mlf_field(mlf_env_get(e, (uint64_t)i), 0)) == i, "large fresh old env");
     }
@@ -534,6 +543,7 @@ static NOINLINE void test13_inline_bump_protocol(void) {
         memcpy(mem1, &tag1, sizeof tag1);
         memcpy((char *)mem1 + 8, &id1, sizeof id1);
         wr_ptr_at(mem1, 16, mk_small(i));
+        MlfValue *c1_val = tag_whnf_raw(mem1);
 
         /* Pre-allocate captured slot values BEFORE inline bump allocation so
          * zero allocation can occur between bump and slot initialization
@@ -557,8 +567,8 @@ static NOINLINE void test13_inline_bump_protocol(void) {
             th = mlf_thunk_new(inline_thunk_sum_cb, 3);
         }
         MlfEnv *tenv = (MlfEnv *)rd_ptr_at(th, 16);
-        wr_ptr_at(tenv, 8, mem1);
-        wr_ptr_at(tenv, 16, mem1);
+        wr_ptr_at(tenv, 8, c1_val);
+        wr_ptr_at(tenv, 16, c1_val);
         wr_ptr_at(tenv, 24, c132);
 
         /* 3. Inline CONSTRUCTOR_2 (32 B) chaining list */
@@ -570,7 +580,7 @@ static NOINLINE void test13_inline_bump_protocol(void) {
         memcpy((char *)mem2 + 8, &id2, sizeof id2);
         wr_ptr_at(mem2, 16, th);
         wr_ptr_at(mem2, 24, list);
-        list = (MlfValue *)mem2;
+        list = tag_whnf_raw(mem2);
     }
     g_roots[17] = list;
     list = NULL;
@@ -743,9 +753,9 @@ static NOINLINE void test16_static_primitive_table_align16_and_verify2(void) {
     MlfValue *ult2 = mlf_primitive(128);
     MlfValue *shl1 = mlf_primitive(110); /* SHIFT_LINT */
     require(add1 == add2 && ult1 == ult2, "0-arg PRIMITIVE must return canonical static entry");
-    require(((uintptr_t)add1 & 15u) == 0u && ((uintptr_t)ult1 & 15u) == 0u &&
-            ((uintptr_t)shl1 & 15u) == 0u,
-            "0-arg PRIMITIVE static entry must be 16-byte aligned");
+    require(((uintptr_t)add1 & 15u) == 8u && ((uintptr_t)ult1 & 15u) == 8u &&
+            ((uintptr_t)shl1 & 15u) == 8u,
+            "0-arg PRIMITIVE static entry must carry canonical Bit-3 WHNF tag (base + 8)");
     if (mlf_nursery_span > 0) {
         uintptr_t p = (uintptr_t)add1;
         require(!(p >= mlf_nursery_base && p < mlf_nursery_base + mlf_nursery_span),
@@ -807,20 +817,20 @@ static NOINLINE void setup_inline_strings_in_roots(void) {
 
     if (mlf_nursery_span != 0) {
         require(test_in_nursery(s_pre), "short UTF-8 string should allocate in nursery");
-        require(rd_ptr_at(s_pre, 16) == (char *)s_pre + 32,
+        require(rd_ptr_at(untag_val(s_pre), 16) == (char *)untag_val(s_pre) + 32,
                 "short UTF-8 string should use Nursery STRING_INLINE");
         require(test_in_nursery(s256), "256B string should allocate in nursery");
-        require(rd_ptr_at(s256, 16) == (char *)s256 + 32,
+        require(rd_ptr_at(untag_val(s256), 16) == (char *)untag_val(s256) + 32,
                 "256B boundary string should use Nursery STRING_INLINE");
-        require(rd_ptr_at(s257, 16) != (char *)s257 + 32,
+        require(rd_ptr_at(untag_val(s257), 16) != (char *)untag_val(s257) + 32,
                 "257B string must NOT use Nursery STRING_INLINE");
     }
 
     /* Populate lazy indices on s_pre BEFORE promotion while still in Nursery. */
     require(rd_small(mlf_string_length(s_pre)) == 16, "pre-promotion UTF-8 scalar length");
-    require(rd_ptr_at(s_pre, 24) != NULL && rd_ptr_at(s_pre, 24) != &mlf_ascii_string_indices,
+    require(rd_ptr_at(untag_val(s_pre), 24) != NULL && rd_ptr_at(untag_val(s_pre), 24) != &mlf_ascii_string_indices,
             "pre-promotion UTF-8 indices should be materialized");
-    require(rd_ptr_at(s_post, 24) == NULL, "s_post indices should remain lazy before promotion");
+    require(rd_ptr_at(untag_val(s_post), 24) == NULL, "s_post indices should remain lazy before promotion");
 
     g_roots[20] = s_pre;
     g_roots[21] = s_post;
@@ -865,9 +875,9 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
     MlfValue *e0 = mlf_string("", 0);
     MlfValue *e0_null = mlf_string(NULL, 0);
     require(e0 == e0_null, "empty string must return canonical .rodata singleton");
-    require(((uintptr_t)e0 & 15u) == 0u, "empty static string must be 16-byte aligned");
-    require(!test_in_nursery(e0) && GC_base(e0) == NULL, "empty static string must not heap-allocate");
-    require(rd_ptr_at(e0, 24) == &mlf_ascii_string_indices, "empty static string must pre-bind ASCII indices");
+    require(((uintptr_t)e0 & 15u) == 8u, "empty static string must carry canonical Bit-3 WHNF tag");
+    require(!test_in_nursery(e0) && GC_base(untag_val(e0)) == NULL, "empty static string must not heap-allocate");
+    require(rd_ptr_at(untag_val(e0), 24) == &mlf_ascii_string_indices, "empty static string must pre-bind ASCII indices");
     require(rd_small(mlf_string_length(e0)) == 0 && rd_small(mlf_string_utf8_length(e0)) == 0,
             "empty static string length");
 
@@ -876,17 +886,17 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
         MlfValue *s1 = mlf_string(&ch, 1);
         MlfValue *s2 = mlf_string(&ch, 1);
         require(s1 == s2, "1B string must return canonical .rodata singleton");
-        require(((uintptr_t)s1 & 15u) == 0u, "1B static string must be 16-byte aligned");
-        require(!test_in_nursery(s1) && GC_base(s1) == NULL, "1B static string must not heap-allocate");
-        const char *bp = (const char *)rd_ptr_at(s1, 16);
+        require(((uintptr_t)s1 & 15u) == 8u, "1B static string must carry canonical Bit-3 WHNF tag");
+        require(!test_in_nursery(s1) && GC_base(untag_val(s1)) == NULL, "1B static string must not heap-allocate");
+        const char *bp = (const char *)rd_ptr_at(untag_val(s1), 16);
         require((unsigned char)bp[0] == b && bp[1] == 0, "1B static string bytes/NUL");
         if (b < 0x80u) {
-            require(rd_ptr_at(s1, 24) == &mlf_ascii_string_indices,
+            require(rd_ptr_at(untag_val(s1), 24) == &mlf_ascii_string_indices,
                     "1B ASCII static string must pre-bind ASCII indices");
             require(rd_small(mlf_string_length(s1)) == 1, "1B ASCII length");
             require(rd_small(mlf_string_code_at(s1, mk_small(0))) == (int64_t)b, "1B ASCII code_at");
         } else {
-            require(rd_ptr_at(s1, 24) == NULL, "1B non-ASCII static string must keep NULL indices");
+            require(rd_ptr_at(untag_val(s1), 24) == NULL, "1B non-ASCII static string must keep NULL indices");
         }
     }
 
@@ -916,15 +926,15 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
     MlfValue *p_257 = g_roots[23];
     require(!test_in_nursery(p_pre) && !test_in_nursery(p_post) && !test_in_nursery(p_256),
             "promoted STRING_INLINE must move to old-gen");
-    const char *pre_bytes = (const char *)rd_ptr_at(p_pre, 16);
-    const char *post_bytes = (const char *)rd_ptr_at(p_post, 16);
-    const char *b256 = (const char *)rd_ptr_at(p_256, 16);
-    const char *b257 = (const char *)rd_ptr_at(p_257, 16);
-    require(!test_in_nursery(pre_bytes) && pre_bytes != (const char *)p_pre + 32,
+    const char *pre_bytes = (const char *)rd_ptr_at(untag_val(p_pre), 16);
+    const char *post_bytes = (const char *)rd_ptr_at(untag_val(p_post), 16);
+    const char *b256 = (const char *)rd_ptr_at(untag_val(p_256), 16);
+    const char *b257 = (const char *)rd_ptr_at(untag_val(p_257), 16);
+    require(!test_in_nursery(pre_bytes) && pre_bytes != (const char *)untag_val(p_pre) + 32,
             "promoted STRING_INLINE must split bytes out of header");
-    require(!test_in_nursery(post_bytes) && post_bytes != (const char *)p_post + 32,
+    require(!test_in_nursery(post_bytes) && post_bytes != (const char *)untag_val(p_post) + 32,
             "promoted lazy STRING_INLINE must split bytes out of header");
-    require(!test_in_nursery(b256) && b256 != (const char *)p_256 + 32,
+    require(!test_in_nursery(b256) && b256 != (const char *)untag_val(p_256) + 32,
             "promoted 256B STRING_INLINE must split bytes out of header");
     require(b256[0] == 'S' && b256[255] == 'E' && b256[256] == 0, "promoted 256B string bytes");
     require(b257[0] == 'B' && b257[256] == 'Z' && b257[257] == 0, "promoted 257B string bytes");
@@ -933,11 +943,11 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
     if (mlf_nursery_span != 0) {
         int atomic_kind = GC_get_kind_and_size(GC_MALLOC_ATOMIC(32), NULL);
         int traced_kind = GC_get_kind_and_size(GC_MALLOC(32), NULL);
-        require(GC_get_kind_and_size(p_pre, NULL) == traced_kind,
+        require(GC_get_kind_and_size(untag_val(p_pre), NULL) == traced_kind,
                 "promoted STRING header MUST be traced (not atomic) to retain indices");
         require(GC_get_kind_and_size((void *)pre_bytes, NULL) == atomic_kind,
                 "promoted STRING bytes MUST be in atomic heap");
-        require(GC_get_kind_and_size(p_post, NULL) == traced_kind,
+        require(GC_get_kind_and_size(untag_val(p_post), NULL) == traced_kind,
                 "promoted lazy STRING header MUST be traced");
         require(GC_get_kind_and_size((void *)post_bytes, NULL) == atomic_kind,
                 "promoted lazy STRING bytes MUST be in atomic heap");
@@ -975,11 +985,11 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
     require(c_empty_l == p_pre && c_empty_r == p_pre, "CONCAT_STRING empty identity");
     MlfValue *c_short = mlf_prim2(6, mlf_string("foo-", 4), mlf_string("bar", 3));
     if (mlf_nursery_span != 0) {
-        require(test_in_nursery(c_short) && rd_ptr_at(c_short, 16) == (char *)c_short + 32,
+        require(test_in_nursery(c_short) && rd_ptr_at(untag_val(c_short), 16) == (char *)untag_val(c_short) + 32,
                 "short CONCAT_STRING should allocate Nursery STRING_INLINE");
     }
     require(rd_small(mlf_string_length(c_short)) == 7 &&
-            memcmp(rd_ptr_at(c_short, 16), "foo-bar", 8) == 0, "short CONCAT_STRING contents");
+            memcmp(rd_ptr_at(untag_val(c_short), 16), "foo-bar", 8) == 0, "short CONCAT_STRING contents");
 
     g_roots[20] = NULL;
     g_roots[21] = NULL;
@@ -1045,10 +1055,11 @@ static NOINLINE MlfValue *build_prefetch_dag(size_t width) {
         mlf_env_set(e, 1, shared);
         MlfValue *cl = mlf_closure(w4_a3_dummy_cb, e);
         MlfValue *w = mlf_constructor_new(163, 4);
-        wr_ptr_at(w, 24, c1);
-        wr_ptr_at(w, 32, app);
-        wr_ptr_at(w, 40, cl);
-        wr_ptr_at(w, 48, hole);
+        void *wb = untag_val(w);
+        wr_ptr_at(wb, 24, c1);
+        wr_ptr_at(wb, 32, app);
+        wr_ptr_at(wb, 40, cl);
+        wr_ptr_at(wb, 48, hole);
         list = mlf_constructor2(164, w, list);
     }
     return list;
@@ -1086,11 +1097,16 @@ static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
     MlfValue *volatile pin_app = mlf_application(pin_clos, pin_c1);
 
     MlfValue *objs[4] = { pin_thunk, pin_clos, pin_c1, pin_app };
+    require(((uintptr_t)pin_thunk & 15u) == 0u && ((uintptr_t)pin_app & 15u) == 0u,
+            "deferred THUNK/APPLICATION must remain untagged (base + 0)");
+    require(((uintptr_t)pin_clos & 15u) == 8u && ((uintptr_t)pin_c1 & 15u) == 8u,
+            "WHNF CLOSURE/CONSTRUCTOR_1 must carry Bit-3 tag (base + 8)");
     if (mlf_nursery_span != 0) {
         for (int i = 0; i < 4; ++i) {
+            void *base = untag_val(objs[i]);
             uint64_t w0 = 0, w24 = 0;
-            memcpy(&w0, objs[i], sizeof w0);
-            memcpy(&w24, (const char *)objs[i] + 24, sizeof w24);
+            memcpy(&w0, base, sizeof w0);
+            memcpy(&w24, (const char *)base + 24, sizeof w24);
             require((uint32_t)(w0 >> 32) == 0u, "value_uninit word0 high-32 must be zero");
             require(w24 == 0u, "24B value_uninit trailing +24 word must be zero (D13 Iron Rule)");
         }
@@ -1126,7 +1142,7 @@ static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
                 "prefetch DAG c1 payload");
         require(mlf_tag(sh) == 161 && rd_small(mlf_field(sh, 0)) == 77 &&
                 rd_small(mlf_field(sh, 1)) == 88, "prefetch DAG INDIRECT shared target");
-        MlfEnv *ce = (MlfEnv *)rd_ptr_at(cl, 16);
+        MlfEnv *ce = (MlfEnv *)rd_ptr_at(untag_val(cl), 16);
         require(mlf_env_get(ce, 0) == c1 && mlf_env_get(ce, 1) == sh,
                 "prefetch DAG diamond pointer identity");
         cur = mlf_field(cur, 1);
@@ -1136,7 +1152,7 @@ static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
 }
 
 int main(void) {
-    mlf_require_runtime_v8_abi();
+    mlf_require_runtime_v9_abi();
     mlf_register_roots(&g_roots[0], &g_roots[32]);
     test1_deep_list();
     test2_env_and_rodata();

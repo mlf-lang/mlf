@@ -593,10 +593,10 @@ multiApplyChecks = do
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.multi." `isInfixOf` w2 &&
      "(ptr %env, ptr %a0, ptr %a1) noinline {" `isInfixOf` w2)
-  check "4-arg capture-free escaping worker emits static .rodata CLOSURE_MULTI constant with align 8" True
-    ("private unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` w4 &&
+  check "4-arg capture-free escaping worker emits static .rodata CLOSURE_MULTI constant with align 16" True
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` w4 &&
      ", ptr null, ptr @mlf.multi.desc." `isInfixOf` w4 &&
-     "}, align 8" `isInfixOf` w4 &&
+     "}, align 16" `isInfixOf` w4 &&
      not ("call ptr @mlf_closure_multi(" `isInfixOf` w4) &&
      "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&
      "(ptr %env, ptr %a0, ptr %a1, ptr %a2, ptr %a3) noinline {" `isInfixOf` w4 &&
@@ -641,10 +641,10 @@ multiApplyChecks = do
     (not ("call ptr @mlf_closure_multi(" `isInfixOf` w5) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w5) &&
      not ("@mlf.closure.chain(ptr %env, ptr %arg, i64 1," `isInfixOf` w5))
-  check "0-capture 2-arg anonymous XEAbs emits static .rodata CLOSURE_MULTI constant with align 8" True
-    ("private unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.code." `isInfixOf` a2 &&
+  check "0-capture 2-arg anonymous XEAbs emits static .rodata CLOSURE_MULTI constant with align 16" True
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.code." `isInfixOf` a2 &&
      ", ptr null, ptr @mlf.multi.desc." `isInfixOf` a2 &&
-     "}, align 8" `isInfixOf` a2 &&
+     "}, align 16" `isInfixOf` a2 &&
      not ("call ptr @mlf_closure_multi(" `isInfixOf` a2) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` a2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.code." `isInfixOf` a2)
@@ -658,8 +658,8 @@ multiApplyChecks = do
   check "2-capture anonymous XEAbs stays on @mlf_closure" False
     ("call ptr @mlf_closure_multi(" `isInfixOf` a2c2)
   check "5-arg 0-capture anonymous XEAbs emits static .rodata CLOSURE constant and preserves width=0 closure chain" True
-    ("private unnamed_addr constant { i32, i32, ptr, ptr } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` a5 &&
-     ", ptr null }, align 8" `isInfixOf` a5 &&
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, i64 } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` a5 &&
+     ", ptr null, i64 0 }, align 16" `isInfixOf` a5 &&
      "@mlf.closure.chain(ptr %env, ptr %arg, i64 0," `isInfixOf` a5 &&
      not ("call ptr @mlf_closure_multi(" `isInfixOf` a5))
   anon5Cap1 <- irBox (T.XEAbs (name 1) (T.XEApp (T.XEConstructor "Box") (lams [2,3,4,5,6] (sumVars [1,2,3,4,5,6]))))
@@ -668,13 +668,14 @@ multiApplyChecks = do
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` anon5Cap1))
   anon1Zero <- ir (T.XEAbs (name 1) (add (var 1) (T.XEInt 1)))
   check "1-arg 0-capture anonymous XEAbs emits static .rodata CLOSURE constant without @mlf_closure" True
-    ("private unnamed_addr constant { i32, i32, ptr, ptr } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` anon1Zero &&
-     ", ptr null }, align 8" `isInfixOf` anon1Zero &&
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, i64 } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` anon1Zero &&
+     ", ptr null, i64 0 }, align 16" `isInfixOf` anon1Zero &&
      not ("call ptr @mlf_closure(" `isInfixOf` anon1Zero))
   worker2Zero <- ir (T.XELet (name 20) (lams [30,31] (add (var 30) (var 31))) (var 20))
   check "0-capture 2-arg worker emits static .rodata CLOSURE_MULTI and direct 0->1 curry without @mlf_env_new(1)" True
-    ("private unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` worker2Zero &&
+    ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` worker2Zero &&
      ", ptr null, ptr @mlf.multi.desc." `isInfixOf` worker2Zero &&
+     "}, align 16" `isInfixOf` worker2Zero &&
      "call ptr @mlf_closure(ptr @mlf.curry." `isInfixOf` worker2Zero &&
      ", ptr %arg)" `isInfixOf` worker2Zero &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` worker2Zero))

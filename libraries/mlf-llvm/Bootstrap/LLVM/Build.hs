@@ -765,10 +765,23 @@ module Bootstrap.LLVM.Build where {
          withScalarRanges
            (M.insertWith compareString rangeIntersection value bounds (scalarRanges state))
            state);
-  loadAt :: String -> String -> Int -> Build String;
-  loadAt ty value offset =
-    do {
-      address <- result (concatStringList ["getelementptr i8, ptr ", value, ", i64 ", showInt offset]);
+  loadWhnfAt :: String -> String -> Int -> Build String;
+  loadWhnfAt ty value offset =
+    let {
+      effective = offset - 8
+    } in
+    if effective == 0
+    then result (concatStringList ["load ", ty, ", ptr ", value, ", align 8, !tbaa !3"])
+    else do {
+      address <- result (concatStringList ["getelementptr inbounds i8, ptr ", value, ", i64 ", showInt effective]);
+      result (concatStringList ["load ", ty, ", ptr ", address, ", align 8, !tbaa !3"])
+    };
+  loadRawAt :: String -> String -> Int -> Build String;
+  loadRawAt ty value offset =
+    if offset == 0
+    then result (concatStringList ["load ", ty, ", ptr ", value, ", align 8, !tbaa !3"])
+    else do {
+      address <- result (concatStringList ["getelementptr inbounds i8, ptr ", value, ", i64 ", showInt offset]);
       result (concatStringList ["load ", ty, ", ptr ", address, ", align 8, !tbaa !3"])
     };
   arrayView :: String -> Build ((,) String String);
@@ -779,8 +792,8 @@ module Bootstrap.LLVM.Build where {
         Just view -> cgPure view;
         Nothing ->
           do {
-            len <- loadAt "i64" array 8;
-            cells <- loadAt "ptr" array 16;
+            len <- loadWhnfAt "i64" array 8;
+            cells <- loadWhnfAt "ptr" array 16;
             let {
               view = (,) len cells
             };
@@ -797,7 +810,7 @@ module Bootstrap.LLVM.Build where {
       bits <- result ("ptrtoint ptr " ++ (value ++ " to i64"));
       low <- result ("and i64 " ++ (bits ++ ", 7"));
       nullary <- result ("icmp eq i64 " ++ (low ++ ", 4"));
-      choose "i64" nullary (result ("lshr i64 " ++ (bits ++ ", 3"))) (loadAt "i64" value 8)
+      choose "i64" nullary (result ("lshr i64 " ++ (bits ++ ", 3"))) (loadWhnfAt "i64" value 8)
     };
   integerOperation :: Primitive -> String -> String -> Build String;
   integerOperation p a b =
@@ -849,8 +862,8 @@ module Bootstrap.LLVM.Build where {
   doubleOperation :: Primitive -> String -> String -> Build String;
   doubleOperation p a b =
     do {
-      x <- loadAt "double" a 8;
-      y <- loadAt "double" b 8;
+      x <- loadWhnfAt "double" a 8;
+      y <- loadWhnfAt "double" b 8;
       if ((P.primitiveCode p == 23) || (P.primitiveCode p == 24))
       then do {
              comparison <-
@@ -1028,8 +1041,8 @@ module Bootstrap.LLVM.Build where {
                    do {
                      address <-
                        result
-                         ("getelementptr i8, ptr " ++
-                          (value ++ (", i64 " ++ showInt (24 + (8 * index)))));
+                         ("getelementptr inbounds i8, ptr " ++
+                          (value ++ (", i64 " ++ showInt (16 + (8 * index)))));
                      emit
                        ("  store ptr " ++
                         (field ++ (", ptr " ++ (address ++ ", align 8, !tbaa !3"))))

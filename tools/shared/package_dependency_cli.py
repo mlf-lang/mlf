@@ -539,7 +539,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
         if len(closures) == 1 and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
             cur = closures[0]
             continue
-        ret_const = re.findall(r'ret ptr (@mlf\.closure\.const\.\d+)', body)
+        ret_const = re.findall(r'ret ptr (?:getelementptr inbounds \(i8, ptr )?(@mlf\.closure\.const\.\d+)', body)
         if len(ret_const) == 1 and ret_const[0] in const_closures and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
             cur = const_closures[ret_const[0]]
             continue
@@ -561,18 +561,24 @@ def verify_named_hotspot_workers(contract, llvm_text):
     for line in factory.splitlines():
         s = line.strip()
         m_pair = re.match(
-            r'^(%\S+) = call ptr @mlf\.construct\.2\(i64 4, ptr (%\S+|@mlf\.closure\.const\.\d+|inttoptr \([^)]+\)), ptr (%\S+|@mlf\.closure\.const\.\d+)\)$',
+            r'^(%\S+) = call ptr @mlf\.construct\.2\(i64 4, ptr (%\S+|@mlf\.closure\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.closure\.const\.\d+, i64 8\)|inttoptr \([^)]+\)), ptr (%\S+|@mlf\.closure\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.closure\.const\.\d+, i64 8\))\)$',
             s)
         if m_pair:
-            pairs[m_pair.group(1)] = (m_pair.group(2), m_pair.group(3))
+            def norm_const(tok):
+                mc = re.search(r'@mlf\.closure\.const\.\d+', tok)
+                return mc.group(0) if mc else tok
+            pairs[m_pair.group(1)] = (norm_const(m_pair.group(2)), norm_const(m_pair.group(3)))
             continue
-        m_gep = re.match(r'^(%\S+) = getelementptr i8, ptr (%\S+), i64 \d+$', s)
+        m_gep = re.match(r'^(%\S+) = getelementptr (?:inbounds )?i8, ptr (%\S+), i64 \d+$', s)
         if m_gep:
             ssa_deps[m_gep.group(1)] = {m_gep.group(2)}
             continue
-        m_store = re.match(r'^store ptr (%\S+), ptr (%\S+),', s)
+        m_store = re.match(r'^store ptr (%\S+|getelementptr inbounds \(i8, ptr @mlf\.closure\.const\.\d+, i64 8\)), ptr (%\S+),', s)
         if m_store:
             val, ptr = m_store.group(1), m_store.group(2)
+            mc = re.search(r'@mlf\.closure\.const\.\d+', val)
+            if mc:
+                val = mc.group(0)
             base = next(iter(ssa_deps.get(ptr, (ptr,))))
             env_stores.setdefault(base, set()).add(val)
             continue

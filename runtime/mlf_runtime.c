@@ -268,7 +268,7 @@ static void gc_free(void *memory) {
 #include "khash.h"
 
 /* Export one epoch for the entire native layout and primitive contract. */
-void mlf_require_runtime_v8_abi(void) {}
+void mlf_require_runtime_v9_abi(void) {}
 
 static void nursery_register_static_roots(void *low, void *high);
 
@@ -374,16 +374,43 @@ struct MlfObj {
 
 /* Opaque external handle (MlfValue *) vs internal raw header (MlfObj *) boundary.
  * Struct MlfValue is intentionally never defined so direct field dereference on
- * MlfValue * fails at compile time. In ABI v8 (Commit 1), the tag/untag helpers
- * are zero-overhead identity conversions; ABI v9 (Commit 2) enables Bit-3 WHNF
- * canonical pointer tagging (base + 8) here. */
+ * MlfValue * fails at compile time. ABI v9 enables canonical Bit-3 WHNF pointer
+ * tagging (base + 8): any immediate (bits & 7 != 0) or WHNF heap object
+ * (base + 8, bits & 15 == 8) satisfies (bits & 15) != 0, while NULL and deferred
+ * objects (HOLE/BUSY/INDIRECT/THUNK/APPLICATION) have (bits & 15) == 0. */
+static int nursery_verify;
 static inline int is_immediate(const MlfValue *v) { return ((uintptr_t)v & 7u) != 0u; }
-static inline int is_whnf_fast(const MlfValue *v) { return ((uintptr_t)v & 7u) != 0u; }
-static inline MlfObj *mlf_untag(MlfValue *v) { return (MlfObj *)v; }
-static inline const MlfObj *mlf_untag_const(const MlfValue *v) { return (const MlfObj *)v; }
-static inline MlfValue *mlf_tag_whnf(MlfObj *o) { return (MlfValue *)o; }
-static inline MlfValue *mlf_tag_whnf_const(const MlfObj *o) { return (MlfValue *)(uintptr_t)o; }
-static inline MlfValue *mlf_tag_deferred(MlfObj *o) { return (MlfValue *)o; }
+static inline int is_whnf_fast(const MlfValue *v) { return ((uintptr_t)v & 15u) != 0u; }
+static inline MlfObj *mlf_untag(MlfValue *v) {
+    return (MlfObj *)((char *)v - ((uintptr_t)v & 8u));
+}
+static inline const MlfObj *mlf_untag_const(const MlfValue *v) {
+    return (const MlfObj *)((const char *)v - ((uintptr_t)v & 8u));
+}
+static inline MlfValue *mlf_tag_whnf(MlfObj *o) {
+    if (MLF_UNLIKELY(nursery_verify >= 1 && (((uintptr_t)o & 15u) != 0u || o->tag < CLOSURE))) {
+        fprintf(stderr, "MLF_GC_VERIFY FAIL: mlf_tag_whnf invalid obj %p (tag=%u)\n",
+                (const void *)o, (unsigned)o->tag);
+        abort();
+    }
+    return (MlfValue *)((char *)o + 8);
+}
+static inline MlfValue *mlf_tag_whnf_const(const MlfObj *o) {
+    if (MLF_UNLIKELY(nursery_verify >= 1 && (((uintptr_t)o & 15u) != 0u || o->tag < CLOSURE))) {
+        fprintf(stderr, "MLF_GC_VERIFY FAIL: mlf_tag_whnf_const invalid obj %p (tag=%u)\n",
+                (const void *)o, (unsigned)o->tag);
+        abort();
+    }
+    return (MlfValue *)(uintptr_t)((const char *)o + 8);
+}
+static inline MlfValue *mlf_tag_deferred(MlfObj *o) {
+    if (MLF_UNLIKELY(nursery_verify >= 1 && (((uintptr_t)o & 15u) != 0u || o->tag >= CLOSURE))) {
+        fprintf(stderr, "MLF_GC_VERIFY FAIL: mlf_tag_deferred invalid obj %p (tag=%u)\n",
+                (const void *)o, (unsigned)o->tag);
+        abort();
+    }
+    return (MlfValue *)o;
+}
 
 /* A demanded closure application in generated code uses this ABI. */
 _Static_assert(CLOSURE == 5, "compact closure tag ABI");
@@ -416,10 +443,12 @@ static void gc_register_layout(void) {
      * Register before initialization/allocation; when GC_DEBUG or
      * GC_DEBUG_REPLACEMENT is enabled, account for collector debug headers. */
 #if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
+    GC_debug_register_displacement(8);
     GC_debug_register_displacement(sizeof(MlfObj));
     /* Generated field views can outlive the value pointer itself. */
     GC_debug_register_displacement(offsetof(MlfObj, as.constructor.fields));
 #else
+    GC_REGISTER_DISPLACEMENT(8);
     GC_REGISTER_DISPLACEMENT(sizeof(MlfObj));
     /* Generated field views can outlive the value pointer itself. */
     GC_REGISTER_DISPLACEMENT(offsetof(MlfObj, as.constructor.fields));
@@ -600,6 +629,10 @@ static void *allocate(size_t size) {
     nursery_maybe_flush_for_old_alloc(size);
     void *memory = calloc(1, size);
     if (!memory) fail("out of memory");
+    if (MLF_UNLIKELY(nursery_verify >= 1 && size >= sizeof(MlfObj) && ((uintptr_t)memory & 15u) != 0u)) {
+        fprintf(stderr, "MLF_GC_VERIFY FAIL: allocate(%zu) returned unaligned %p\n", size, memory);
+        abort();
+    }
     return memory;
 }
 
@@ -1277,6 +1310,10 @@ static void nursery_init(void) {
 static inline void *nursery_promote_alloc(size_t sz) {
     void *dst = gc_malloc(sz);
     if (!dst) fail("out of memory");
+    if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)dst & 15u) != 0u)) {
+        fprintf(stderr, "MLF_GC_VERIFY FAIL: nursery_promote_alloc(%zu) returned unaligned %p\n", sz, dst);
+        abort();
+    }
     nursery_stats.promoted_bytes += sz;
     return dst;
 }
@@ -1287,8 +1324,12 @@ static inline void nursery_verify_env_not_embedded(const MlfEnv *env) {
                      is_nursery_ptr(env) &&
                      ((uintptr_t)env & 15u) == 8u &&
                      (nursery_read_u64(env) >> 32) == ENV_EMBEDDED_TAG)) {
-        fprintf(stderr, "MLF_GC_VERIFY FAIL: escaped ENV_EMBEDDED_TAG %p\n", (const void *)env);
-        abort();
+        const NurseryBlock *blk = &nursery_blocks[nursery_block_index(env)];
+        size_t gran = (size_t)(((const char *)env - 8) - blk->start) >> MLF_NURSERY_GRANULE_SHIFT;
+        if ((blk->start_bits[gran >> 6] & ((uint64_t)1u << (gran & 63u))) == 0u) {
+            fprintf(stderr, "MLF_GC_VERIFY FAIL: escaped ENV_EMBEDDED_TAG %p\n", (const void *)env);
+            abort();
+        }
     }
 }
 
@@ -1715,6 +1756,23 @@ static void verify_value_not_evacuated(const MlfValue *p, const char *where) {
         if (st != BLOCK_PINNED && st != BLOCK_TENURED) {
             fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): dangling nursery value %p in block %zu (state=%u)\n",
                     where, (const void *)p, idx, (unsigned)st);
+            abort();
+        }
+        const MlfObj *raw = mlf_untag_const(p);
+        int has_bit3 = (((uintptr_t)p & 8u) != 0u);
+        int is_whnf = (raw->tag >= CLOSURE);
+        if (MLF_UNLIKELY(has_bit3 != is_whnf)) {
+            fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): Bit-3 tag mismatch on nursery %p (raw=%p tag=%u bit3=%d)\n",
+                    where, (const void *)p, (const void *)raw, (unsigned)raw->tag, has_bit3);
+            abort();
+        }
+    } else if (GC_base((void *)mlf_untag_const(p)) != NULL) {
+        const MlfObj *raw = mlf_untag_const(p);
+        int has_bit3 = (((uintptr_t)p & 8u) != 0u);
+        int is_whnf = (raw->tag >= CLOSURE);
+        if (MLF_UNLIKELY(has_bit3 != is_whnf)) {
+            fprintf(stderr, "MLF_GC_VERIFY FAIL (%s): Bit-3 tag mismatch on old-gen %p (raw=%p tag=%u bit3=%d)\n",
+                    where, (const void *)p, (const void *)raw, (unsigned)raw->tag, has_bit3);
             abort();
         }
     }
@@ -2805,13 +2863,12 @@ _Noreturn void mlf_bounds_failure(void) { fail("array index out of bounds"); }
  * from completed evaluation (recursive holes may form cycles, so they are
  * deliberately not followed here). A miss uses the ordinary lazy worker. */
 MlfValue *mlf_peek(MlfValue *entry) {
+    if (MLF_LIKELY(is_whnf_fast(entry))) return entry;
     if (!entry) return NULL;
-    if (is_whnf_fast(entry)) return entry;
     MlfObj *obj = mlf_untag(entry);
-    if (obj->tag >= CLOSURE) return entry;
     if (obj->tag == INDIRECT) {
         MlfValue *next = obj->as.indirect;
-        if (next && (is_whnf_fast(next) || mlf_untag(next)->tag >= CLOSURE)) return next;
+        if (MLF_LIKELY(is_whnf_fast(next))) return next;
     }
     return NULL;
 }
@@ -3889,13 +3946,12 @@ MlfValue *mlf_force(MlfValue *entry) {
 }
 
 static inline MlfValue *force_fast(MlfValue *entry) {
+    if (MLF_LIKELY(is_whnf_fast(entry))) return entry;
     if (entry) {
-        if (is_whnf_fast(entry)) return entry;
         MlfObj *obj = mlf_untag(entry);
-        if (obj->tag >= CLOSURE) return entry;
         if (obj->tag == INDIRECT) {
             MlfValue *next = obj->as.indirect;
-            if (next && (is_whnf_fast(next) || mlf_untag(next)->tag >= CLOSURE)) return next;
+            if (MLF_LIKELY(is_whnf_fast(next))) return next;
         }
     }
     return force(entry);

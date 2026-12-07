@@ -86,15 +86,20 @@ static MlfValue *wide(unsigned arity) {
     return mlf_constructor_fields(73, env);
 }
 
+static unsigned char *base_of(MlfValue *entry) {
+    return (unsigned char *)((uintptr_t)entry & ~(uintptr_t)15u);
+}
+
 static void general_fields(MlfValue *entry, MlfValue **expected, unsigned count) {
     /* Use the public generated-code ABI, independently of runtime accessors.
      * memcpy avoids adding alignment or C aliasing assumptions to the test. */
     MlfEnv *env;
     uint32_t tag;
-    memcpy(&tag, entry, sizeof tag);
+    unsigned char *base = base_of(entry);
+    memcpy(&tag, base, sizeof tag);
     require(tag == 9 || tag == 28, "unexpected general constructor tag");
-    if (tag == 28) env = (MlfEnv *)((unsigned char *)entry + 24);
-    else memcpy(&env, (const unsigned char *)entry + 24, sizeof env);
+    if (tag == 28) env = (MlfEnv *)(base + 24);
+    else memcpy(&env, base + 24, sizeof env);
     for (unsigned i = 0; i < count; ++i) {
         MlfValue *field;
         memcpy(&field, (const unsigned char *)env + (tag == 28 ? 0 : 8) + 8 * i, sizeof field);
@@ -213,7 +218,7 @@ static void private_thunks(void) {
 
 static size_t *string_index_storage(MlfValue *entry) {
     size_t *indices;
-    memcpy(&indices, (const unsigned char *)entry + 24, sizeof indices);
+    memcpy(&indices, base_of(entry) + 24, sizeof indices);
     return indices;
 }
 
@@ -379,7 +384,8 @@ static void string_failure(const char *mode) {
 /* The generated compact string ABI permits writable static values. Their
  * Unicode index must remain rooted even when no evaluated MLF value owns it. */
 static struct LiteralString {
-    int32_t tag, padding;
+    _Alignas(16) int32_t tag;
+    int32_t padding;
     uint64_t length;
     const unsigned char *bytes;
     size_t *indices;
@@ -389,11 +395,11 @@ static struct LiteralString {
   nul_literal = {8, 0, 3, (const unsigned char *)"a\0b", NULL},
   empty_literal = {8, 0, 0, (const unsigned char *)"", NULL};
 static void static_strings(void) {
-    MlfValue *unicode = (MlfValue *)&unicode_literal;
-    MlfValue *sparse = (MlfValue *)&sparse_literal;
-    MlfValue *ascii = (MlfValue *)&ascii_literal;
-    MlfValue *nul = (MlfValue *)&nul_literal;
-    MlfValue *empty = (MlfValue *)&empty_literal;
+    MlfValue *unicode = (MlfValue *)((char *)&unicode_literal + 8);
+    MlfValue *sparse = (MlfValue *)((char *)&sparse_literal + 8);
+    MlfValue *ascii = (MlfValue *)((char *)&ascii_literal + 8);
+    MlfValue *nul = (MlfValue *)((char *)&nul_literal + 8);
+    MlfValue *empty = (MlfValue *)((char *)&empty_literal + 8);
     for (unsigned pass = 0; pass < 3; ++pass) {
         require(mlf_prim1(46, unicode) == mlf_integer("2"), "static Unicode length changed");
         require(mlf_prim2(47, unicode, mlf_integer("0")) == mlf_integer("955"), "static Unicode first scalar changed");
@@ -449,7 +455,7 @@ static MlfValue *generated_constructor(int64_t identity, size_t count) {
         MlfValue *entry = mlf_constructor1(900, mlf_integer("71"));
         memcpy((char *)memory + offset + 8 * i, &entry, sizeof entry);
     }
-    return memory;
+    return (MlfValue *)((char *)memory + 8);
 }
 static void inline_constructors(void) {
     static const size_t widths[] = {1, 2, 3, 4, 5, 17, 28, 29, 30, 31, 32, 61, 62, 513};
@@ -483,8 +489,9 @@ static void inline_constructors(void) {
 static void check_bytes(MlfValue *array, const unsigned char *expected, size_t count) {
     size_t length;
     unsigned char *cells;
-    memcpy(&length, (unsigned char *)array + 8, sizeof length);
-    memcpy(&cells, (unsigned char *)array + 16, sizeof cells);
+    unsigned char *base = base_of(array);
+    memcpy(&length, base + 8, sizeof length);
+    memcpy(&cells, base + 16, sizeof cells);
     require(length == count, "raw line length changed");
     require(!memcmp(cells, expected, count), "retained raw line changed");
 }

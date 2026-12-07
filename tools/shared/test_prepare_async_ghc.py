@@ -194,8 +194,8 @@ class CurrentAsyncAbiGuard(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('check_async_abi', path)
         self.abi = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.abi)
-        self.declaration = b'declare void @mlf_require_runtime_v8_abi()'
-        self.call = b'  call void @mlf_require_runtime_v8_abi()'
+        self.declaration = b'declare void @mlf_require_runtime_v9_abi()'
+        self.call = b'  call void @mlf_require_runtime_v9_abi()'
         self.valid = b'\n'.join([self.declaration, b'define ptr @mlf_entry() {',
                                  self.call, b'  ret ptr null', b'}', b''])
 
@@ -208,8 +208,8 @@ class CurrentAsyncAbiGuard(unittest.TestCase):
                 with self.subTest(line=line, replacement=replacement), self.assertRaises(ValueError):
                     self.abi.check(self.valid.replace(line, replacement))
         for altered in (
-            self.valid.replace(b'runtime_v8', b'haskell_boundary_v4'),
-            self.valid.replace(b'runtime_v8', b'runtime_v7'),
+            self.valid.replace(b'runtime_v9', b'haskell_boundary_v4'),
+            self.valid.replace(b'runtime_v9', b'runtime_v8'),
             self.valid.replace(b'define ptr @mlf_entry()', b'define ptr @unrelated()'),
             self.valid.replace(self.call, b'  %root = call ptr @evaluate()\n' + self.call),
             self.valid + self.declaration + b'\n',
