@@ -227,27 +227,34 @@ module Bootstrap.LLVM.Optimize where {
           freshPure ((:) value tail)
         }
     };
+  nameMapToIntMap :: forall a. Map XName a -> IntMap a;
+  nameMapToIntMap entries =
+    if M.null entries
+    then IM.empty
+    else IM.fromList (L.map (\((,) key value) -> (,) (nameId key) value) (M.toList entries));
   copy :: Map XName XErased -> XErased -> Fresh XErased;
-  copy env expression =
+  copy env expression = copyInt (nameMapToIntMap env) expression;
+  copyInt :: IntMap XErased -> XErased -> Fresh XErased;
+  copyInt env expression =
     case expression of {
-      XEVar n -> freshPure (M.findWithDefault compareName expression n env);
+      XEVar n -> freshPure (IM.findWithDefault expression (nameId n) env);
       XEAbs n b ->
         do {
           renamed <- freshName;
-          body <- copy (M.insert compareName n (XEVar renamed) env) b;
+          body <- copyInt (IM.insert (nameId n) (XEVar renamed) env) b;
           freshPure (XEAbs renamed body)
         };
       XEApp f a ->
         do {
-          function <- copy env f;
-          argument <- copy env a;
+          function <- copyInt env f;
+          argument <- copyInt env a;
           freshPure (XEApp function argument)
         };
       XELet n a b ->
         do {
           renamed <- freshName;
-          value <- copy env a;
-          body <- copy (M.insert compareName n (XEVar renamed) env) b;
+          value <- copyInt env a;
+          body <- copyInt (IM.insert (nameId n) (XEVar renamed) env) b;
           freshPure (XELet renamed value body)
         };
       XELetRec ds b ->
@@ -255,60 +262,66 @@ module Bootstrap.LLVM.Optimize where {
           names <- traverseFresh (\ignored -> freshName) ds;
           let {
             local =
-              M.union compareName
-                (M.fromList compareName
-                   (L.zipWith
-                      (\entry n ->
-                         case entry of {
-                           (,) old a -> (,) old (XEVar n)
-                         })
-                      ds
-                      names))
+              L.foldlStrict
+                (\acc ((,) ((,) old _) renamed) -> IM.insert (nameId old) (XEVar renamed) acc)
                 env
+                (L.zip ds names)
           };
-          bindings <- traverseFresh (copyRecursive local) (L.zip names ds);
-          body <- copy local b;
+          bindings <- traverseFresh (copyRecursiveInt local) (L.zip names ds);
+          body <- copyInt local b;
           freshPure (XELetRec bindings body)
         };
       XECase a branches ->
         do {
-          subject <- copy env a;
-          alternatives <- traverseFresh (copyAlternative env) branches;
+          subject <- copyInt env a;
+          alternatives <- traverseFresh (copyAlternativeInt env) branches;
           freshPure (XECase subject alternatives)
         };
       _ -> freshPure expression
     };
-  copyRecursive :: Map XName XErased ->
-                   (,) XName ((,) XName XErased) -> Fresh ((,) XName XErased);
-  copyRecursive env ((,) name ((,) old value)) =
+  copyRecursiveInt :: IntMap XErased ->
+                      (,) XName ((,) XName XErased) -> Fresh ((,) XName XErased);
+  copyRecursiveInt env ((,) name ((,) old value)) =
     do {
-      copied <- copy env value;
+      copied <- copyInt env value;
       freshPure ((,) name copied)
     };
-  copyAlternative :: Map XName XErased -> XErasedAlternative -> Fresh XErasedAlternative;
-  copyAlternative env (XErasedAlternative pattern body) =
+  copyAlternativeInt :: IntMap XErased -> XErasedAlternative -> Fresh XErasedAlternative;
+  copyAlternativeInt env (XErasedAlternative pattern body) =
     do {
-      names <- traverseFresh (\ignored -> freshName) (X.patternNames pattern);
+      let { bound = X.patternNames pattern };
+      names <- traverseFresh (\ignored -> freshName) bound;
       let {
-        renaming = M.fromList compareName (L.zip (X.patternNames pattern) names)
-      };
-      let {
+        pairs = L.zip bound names;
+        renaming =
+          L.foldlStrict (\acc ((,) old renamed) -> IM.insert (nameId old) renamed acc)
+            IM.empty pairs;
+        local =
+          L.foldlStrict (\acc ((,) old renamed) -> IM.insert (nameId old) (XEVar renamed) acc)
+            env pairs;
         patternNext =
           case pattern of {
-            XDefaultPattern name -> XDefaultPattern (renameMaybe renaming name);
+            XDefaultPattern name -> XDefaultPattern (renameMaybeInt renaming name);
             XConstructorPattern c fields ->
-              XConstructorPattern c (L.map (renameMaybe renaming) fields)
+              XConstructorPattern c (L.map (renameMaybeInt renaming) fields)
           }
       };
-      result <- copy (M.union compareName (M.map XEVar renaming) env) body;
+      result <- copyInt local body;
       freshPure (XErasedAlternative patternNext result)
     };
-  renameMaybe :: Map XName XName -> Maybe XName -> Maybe XName;
-  renameMaybe renaming optional =
+  renameMaybeInt :: IntMap XName -> Maybe XName -> Maybe XName;
+  renameMaybeInt renaming optional =
     case optional of {
       Nothing -> Nothing;
-      Just name -> Just (M.findWithDefault compareName name name renaming)
+      Just name -> Just (IM.findWithDefault name (nameId name) renaming)
     };
+  copyRecursive :: Map XName XErased ->
+                   (,) XName ((,) XName XErased) -> Fresh ((,) XName XErased);
+  copyRecursive env entry = copyRecursiveInt (nameMapToIntMap env) entry;
+  copyAlternative :: Map XName XErased -> XErasedAlternative -> Fresh XErasedAlternative;
+  copyAlternative env alternative = copyAlternativeInt (nameMapToIntMap env) alternative;
+  renameMaybe :: Map XName XName -> Maybe XName -> Maybe XName;
+  renameMaybe renaming optional = renameMaybeInt (nameMapToIntMap renaming) optional;
   children :: (XErased -> Fresh XErased) -> XErased -> Fresh XErased;
   children f expression =
     case expression of {
@@ -374,7 +387,7 @@ module Bootstrap.LLVM.Optimize where {
   reduceIdentity normalized = case normalized of {
     XEApp (XEAbs n (XEVar other)) argument ->
       if eqName n other then freshPure argument else freshPure normalized;
-    XELet n (XEVar a) b -> copy (M.singleton n (XEVar a)) b;
+    XELet n (XEVar a) b -> copyInt (IM.singleton (nameId n) (XEVar a)) b;
     _ -> freshPure normalized
   };
   -- The checked identity pass can contract a let that returns its RHS.
@@ -523,8 +536,9 @@ module Bootstrap.LLVM.Optimize where {
   } in fmap constructorTerm (visit tree);
   -- The identity pass has already resolved erased coercions and local aliases
   -- in the RHS. Record composition only for the exact three-binder body.
-  checkedFunctionUse known rhs = case rhs of {
-    XEVar name -> M.lookup compareName name known;
+  checkedFunctionUseInt :: IntMap UnaryConstructorUse -> XErased -> Maybe UnaryConstructorUse;
+  checkedFunctionUseInt known rhs = case rhs of {
+    XEVar name -> IM.lookup (nameId name) known;
     XEAbs outer (XEAbs inner (XEAbs input (XEApp (XEVar f) (XEApp (XEVar g) (XEVar x))))) ->
       if eqName outer f && eqName inner g && eqName input x &&
          L.not (eqName outer inner || eqName outer input || eqName inner input)
@@ -536,15 +550,17 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> Nothing
   };
+  checkedFunctionUse known rhs = checkedFunctionUseInt (nameMapToIntMap known) rhs;
   -- Only a saturated composition becomes f (g x). Each callback and the
   -- argument stay in the same demand position, even for a partial callback.
   -- Consecutive integer translations add in the language's wrapping Int ring.
-  applyComposed known function argument = case function of {
-    XEApp (XEApp (XEVar name) outer) inner -> case M.lookup compareName name known of {
-      Just ComposesFunctions -> applyComposed known outer (applyComposed known inner argument);
+  applyComposedInt :: IntMap UnaryConstructorUse -> XErased -> XErased -> XErased;
+  applyComposedInt known function argument = case function of {
+    XEApp (XEApp (XEVar name) outer) inner -> case IM.lookup (nameId name) known of {
+      Just ComposesFunctions -> applyComposedInt known outer (applyComposedInt known inner argument);
       _ -> XEApp function argument
     };
-    XEVar name -> case M.lookup compareName name known of {
+    XEVar name -> case IM.lookup (nameId name) known of {
       Just (TranslatesBy amount) -> case argument of {
         XEApp (XEApp (XEPrimitive PAddInt) base) (XEInt offset) -> translated (amount + offset) base;
         _ -> translated amount argument
@@ -553,25 +569,28 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> XEApp function argument
   };
-  checkedIdentities known expression = case expression of {
+  applyComposed known function argument = applyComposedInt (nameMapToIntMap known) function argument;
+  checkedIdentitiesInt :: IntMap UnaryConstructorUse -> XErased -> Fresh XErased;
+  checkedIdentitiesInt known expression = case expression of {
     XELet name value body -> do {
-      rhs <- constructorIdentities known value;
-      let { following = case checkedFunctionUse known rhs of {
-        Just role -> M.insert compareName name role known; Nothing -> known
+      rhs <- constructorIdentitiesInt known value;
+      let { following = case checkedFunctionUseInt known rhs of {
+        Just role -> IM.insert (nameId name) role known; Nothing -> known
       } };
-      result <- checkedIdentities following body;
+      result <- checkedIdentitiesInt following body;
       reduceCheckedIdentity (XELet name rhs result)
     };
     XELetRec [(,) name value] body -> do {
-      rhs <- constructorIdentities known value;
+      rhs <- constructorIdentitiesInt known value;
       result <- case constructorFold name rhs of {
-        Just rules -> checkedIdentities (M.insert compareName name (FoldsConstructors rules) known) body;
-        Nothing -> constructorIdentities known body
+        Just rules -> checkedIdentitiesInt (IM.insert (nameId name) (FoldsConstructors rules) known) body;
+        Nothing -> constructorIdentitiesInt known body
       };
       freshPure (XELetRec [(,) name rhs] result)
     };
-    _ -> constructorIdentities known expression
+    _ -> constructorIdentitiesInt known expression
   };
+  checkedIdentities known expression = checkedIdentitiesInt (nameMapToIntMap known) expression;
   -- Copies made while eliminating aliases on a declaration spine overlap.
   -- Reserve each copy's original fresh interval. A surrounding copy replaces
   -- its local names, so only the lexically composed substitution survives.
@@ -585,18 +604,18 @@ module Bootstrap.LLVM.Optimize where {
     XEAbs _ b -> 1 + termBinders b;
     XEApp f a -> termBinders f + termBinders a;
     XELet _ a b -> 1 + termBinders a + termBinders b;
-    XELetRec ds b -> L.foldl (\total p -> total + 1 + termBinders (L.snd p)) (termBinders b) ds;
-    XECase a bs -> L.foldl (\total (XErasedAlternative pat rhs) ->
+    XELetRec ds b -> L.foldlStrict (\total p -> total + 1 + termBinders (L.snd p)) (termBinders b) ds;
+    XECase a bs -> L.foldlStrict (\total (XErasedAlternative pat rhs) ->
       total + L.length (X.patternNames pat) + termBinders rhs) (termBinders a) bs;
     _ -> 0
   };
   aliasTerm :: XErased -> AliasSpine;
   aliasTerm expr = AliasSpine (termBinders expr) (AliasTerm expr);
-  planConstructorSpine :: Map XName UnaryConstructorUse -> XErased -> Fresh AliasSpine;
-  planConstructorSpine known expression = case expression of {
+  planConstructorSpineInt :: IntMap UnaryConstructorUse -> XErased -> Fresh AliasSpine;
+  planConstructorSpineInt known expression = case expression of {
     XELet name value body -> do {
-      rhs <- constructorApplications known value;
-      rest <- planConstructorSpine known body;
+      rhs <- constructorApplicationsInt known value;
+      rest <- planConstructorSpineInt known body;
       case rest of {
         AliasSpine _ (AliasTerm (XEVar returned)) ->
           freshPure (aliasTerm (if eqName name returned then rhs else XEVar returned));
@@ -609,39 +628,42 @@ module Bootstrap.LLVM.Optimize where {
     };
     XELetRec bindings body -> do {
       values <- traverseFresh (\((,) name value) -> do {
-        rhs <- constructorApplications known value; freshPure ((,) name rhs)
+        rhs <- constructorApplicationsInt known value; freshPure ((,) name rhs)
       }) bindings;
-      rest <- planConstructorSpine known body;
-      let { width = L.foldl (\total p -> total + 1 + termBinders (L.snd p)) (spineWidth rest) values };
+      rest <- planConstructorSpineInt known body;
+      let { width = L.foldlStrict (\total p -> total + 1 + termBinders (L.snd p)) (spineWidth rest) values };
       freshPure (AliasSpine width (AliasRec values rest))
     };
-    _ -> do { result <- constructorApplications known expression; freshPure (aliasTerm result) }
+    _ -> do { result <- constructorApplicationsInt known expression; freshPure (aliasTerm result) }
   };
-  copySpine :: Map XName XErased -> AliasSpine -> Fresh XErased;
-  copySpine env (AliasSpine _ node) = case node of {
-    AliasTerm expr -> copy env expr;
+  planConstructorSpine :: Map XName UnaryConstructorUse -> XErased -> Fresh AliasSpine;
+  planConstructorSpine known expression = planConstructorSpineInt (nameMapToIntMap known) expression;
+  copySpineInt :: IntMap XErased -> AliasSpine -> Fresh XErased;
+  copySpineInt env (AliasSpine _ node) = case node of {
+    AliasTerm expr -> copyInt env expr;
     AliasLet name value rest -> do {
-      next <- freshName; rhs <- copy env value;
-      body <- copySpine (M.insert compareName name (XEVar next) env) rest;
+      next <- freshName; rhs <- copyInt env value;
+      body <- copySpineInt (IM.insert (nameId name) (XEVar next) env) rest;
       freshPure (XELet next rhs body)
     };
     AliasRec bindings rest -> do {
       names <- traverseFresh (\_ -> freshName) bindings;
-      let { local = M.union compareName (M.fromList compareName
-        (L.zipWith (\p n -> (,) (L.fst p) (XEVar n)) bindings names)) env };
-      values <- traverseFresh (copyRecursive local) (L.zip names bindings);
-      body <- copySpine local rest;
+      let { local = L.foldlStrict (\acc ((,) ((,) old _) n) -> IM.insert (nameId old) (XEVar n) acc) env (L.zip bindings names) };
+      values <- traverseFresh (copyRecursiveInt local) (L.zip names bindings);
+      body <- copySpineInt local rest;
       freshPure (XELetRec values body)
     };
-    AliasCopy _ name target rest -> let { value = M.findWithDefault compareName (XEVar target) target env } in
-      copySpine (M.insert compareName name value env) rest
+    AliasCopy _ name target rest -> let { value = IM.findWithDefault (XEVar target) (nameId target) env } in
+      copySpineInt (IM.insert (nameId name) value env) rest
   };
+  copySpine :: Map XName XErased -> AliasSpine -> Fresh XErased;
+  copySpine env spine = copySpineInt (nameMapToIntMap env) spine;
   finishSpine :: AliasSpine -> XErased;
   finishSpine (AliasSpine _ node) = case node of {
     AliasTerm expr -> expr;
     AliasLet name value rest -> XELet name value (finishSpine rest);
     AliasRec bindings rest -> XELetRec bindings (finishSpine rest);
-    AliasCopy seed name target rest -> L.fst (runFresh (copySpine (M.singleton name (XEVar target)) rest) seed)
+    AliasCopy seed name target rest -> L.fst (runFresh (copySpineInt (IM.singleton (nameId name) (XEVar target)) rest) seed)
   };
   longConstructorSpine :: Int -> XErased -> Bool;
   longConstructorSpine count expr = if count == 0 then True else case expr of {
@@ -649,21 +671,25 @@ module Bootstrap.LLVM.Optimize where {
     XELetRec _ rest -> longConstructorSpine (count - 1) rest;
     _ -> False
   };
-  ownedConstructorApplications :: Map XName UnaryConstructorUse -> XErased -> Fresh XErased;
-  ownedConstructorApplications known expr =
+  ownedConstructorApplicationsInt :: IntMap UnaryConstructorUse -> XErased -> Fresh XErased;
+  ownedConstructorApplicationsInt known expr =
     if longConstructorSpine 64 expr then Fresh (\seed ->
-      if seed > maxIdentity expr then case runFresh (planConstructorSpine known expr) seed of {
+      if seed > maxIdentity expr then case runFresh (planConstructorSpineInt known expr) seed of {
         (,) spine after -> (,) (finishSpine spine) after
-      } else runFresh (constructorApplications known expr) seed)
-    else constructorApplications known expr;
-  constructorIdentities known expression = if M.null known
-    then identitiesWith reduceCheckedIdentity expression else ownedConstructorApplications known expression;
+      } else runFresh (constructorApplicationsInt known expr) seed)
+    else constructorApplicationsInt known expr;
+  ownedConstructorApplications :: Map XName UnaryConstructorUse -> XErased -> Fresh XErased;
+  ownedConstructorApplications known expr = ownedConstructorApplicationsInt (nameMapToIntMap known) expr;
+  constructorIdentitiesInt :: IntMap UnaryConstructorUse -> XErased -> Fresh XErased;
+  constructorIdentitiesInt known expression = if IM.null known
+    then identitiesWith reduceCheckedIdentity expression else ownedConstructorApplicationsInt known expression;
+  constructorIdentities known expression = constructorIdentitiesInt (nameMapToIntMap known) expression;
   -- Inspect only partial applications built from checked composition roles
   -- and variables. Their ordinary child pass preserves the input syntax and
   -- seed. Callback roles are needed only when the erased result is demanded.
-  translationChain :: Map XName UnaryConstructorUse -> XErased -> Maybe (Maybe Int);
-  translationChain known function = let {
-    amount name = case M.lookup compareName name known of {
+  translationChainInt :: IntMap UnaryConstructorUse -> XErased -> Maybe (Maybe Int);
+  translationChainInt known function = let {
+    amount name = case IM.lookup (nameId name) known of {
       Just (TranslatesBy n) -> Just n; _ -> Nothing
     };
     combine outer rest = case amount outer of {
@@ -673,7 +699,7 @@ module Bootstrap.LLVM.Optimize where {
       Nothing -> Nothing
     };
     walk operator = case operator of {
-      XEApp (XEApp (XEVar name) (XEVar outer)) inner -> case M.lookup compareName name known of {
+      XEApp (XEApp (XEVar name) (XEVar outer)) inner -> case IM.lookup (nameId name) known of {
         Just ComposesFunctions -> case walk inner of {
           Just rest -> Just (combine outer rest); Nothing -> Nothing
         };
@@ -683,14 +709,17 @@ module Bootstrap.LLVM.Optimize where {
       _ -> Nothing
     }
   } in walk function;
-  constructorApplications known expression = Fresh (\seed -> let {
-    ordinary = runFresh (ordinaryConstructorApplications known expression) seed
+  translationChain :: Map XName UnaryConstructorUse -> XErased -> Maybe (Maybe Int);
+  translationChain known function = translationChainInt (nameMapToIntMap known) function;
+  constructorApplicationsInt :: IntMap UnaryConstructorUse -> XErased -> Fresh XErased;
+  constructorApplicationsInt known expression = Fresh (\seed -> let {
+    ordinary = runFresh (ordinaryConstructorApplicationsInt known expression) seed
   } in case expression of {
-    XEApp function@(XEApp (XEApp (XEVar _) _) _) argument -> case translationChain known function of {
+    XEApp function@(XEApp (XEApp (XEVar _) _) _) argument -> case translationChainInt known function of {
       Just summary -> let {
         result = case summary of {
           Just amount -> translated amount argument;
-          Nothing -> applyComposed known function argument
+          Nothing -> applyComposedInt known function argument
         }
       } in case argument of {
         XEVar _ -> (,) result seed; XEInt _ -> (,) result seed; _ -> ordinary
@@ -699,13 +728,15 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> ordinary
   });
-  ordinaryConstructorApplications known expression = do {
-    term <- children (constructorApplications known) expression;
+  constructorApplications known expression = constructorApplicationsInt (nameMapToIntMap known) expression;
+  ordinaryConstructorApplicationsInt :: IntMap UnaryConstructorUse -> XErased -> Fresh XErased;
+  ordinaryConstructorApplicationsInt known expression = do {
+    term <- children (constructorApplicationsInt known) expression;
     case term of {
-      XEApp (XEVar function) argument -> case M.lookup compareName function known of {
+      XEApp (XEVar function) argument -> case IM.lookup (nameId function) known of {
         Just (FoldsConstructors rules) -> freshPure (L.fromMaybe term (foldKnownConstructor rules argument));
         Just (SelectsField wanted) -> case argument of {
-          XEApp (XEVar build) field -> case M.lookup compareName build known of {
+          XEApp (XEVar build) field -> case IM.lookup (nameId build) known of {
             Just (BuildsField actual) -> freshPure (if eqString wanted actual then field else term);
             _ -> freshPure term
           };
@@ -716,12 +747,14 @@ module Bootstrap.LLVM.Optimize where {
       XEApp (XEApp (XEPrimitive PAddInt) left) right ->
         freshPure (L.fromMaybe term (combineIntSummands left right));
       XEApp function argument -> case function of {
-        XEApp (XEApp (XEVar _) _) _ -> freshPure (applyComposed known function argument);
+        XEApp (XEApp (XEVar _) _) _ -> freshPure (applyComposedInt known function argument);
         _ -> reduceCheckedIdentity term
       };
       _ -> reduceCheckedIdentity term
     }
   };
+  ordinaryConstructorApplications known expression =
+    ordinaryConstructorApplicationsInt (nameMapToIntMap known) expression;
   fixedPoints :: XErased -> Fresh XErased;
   fixedPoints expression =
     case expression of {
@@ -892,6 +925,41 @@ module Bootstrap.LLVM.Optimize where {
     XEAbs _ _ -> if remainingSize 24 field >= 0 then Just field else Nothing;
     _ -> fmap XEPrimitive (staticPrimitive field)
   };
+  constructorFactInt :: Bool -> Map String (Maybe Int) ->
+                        IntMap ConstructorFact ->
+                        (,) XName XErased -> IntMap ConstructorFact;
+  constructorFactInt allowCallableFields arities known ((,) name rhs) =
+    case constructorValue arities rhs of {
+      Just ((,) c fields) ->
+        if L.all smallValue fields then IM.insert (nameId name) (SmallConstructor c fields) known
+        else if allowCallableFields then let { slots = L.map callableField fields } in
+          if L.any L.isJust slots then IM.insert (nameId name) (CallableFields c slots) known else known
+        else known;
+      Nothing -> known
+    };
+  collectConstructorFactsInt :: Bool -> Map String (Maybe Int) ->
+                                IntMap ConstructorFact ->
+                                XErased -> IntMap ConstructorFact;
+  collectConstructorFactsInt allowCallableFields arities known expression =
+    let {
+      go = collectConstructorFactsInt allowCallableFields arities
+    } in
+    case expression of {
+      XEAbs _ body -> go known body;
+      XEApp fn arg -> go (go known fn) arg;
+      XELet name rhs body ->
+        let { after = constructorFactInt allowCallableFields arities known ((,) name rhs) } in
+        go (go after rhs) body;
+      XELetRec ds body ->
+        let {
+          after = L.foldlStrict (constructorFactInt allowCallableFields arities) known ds;
+          afterDefs = L.foldlStrict (\acc ((,) _ rhs) -> go acc rhs) after ds
+        } in
+        go afterDefs body;
+      XECase subject branches ->
+        L.foldlStrict (\acc (XErasedAlternative _ body) -> go acc body) (go known subject) branches;
+      _ -> known
+    };
   constructorFact :: Bool -> Map String (Maybe Int) ->
                      Map XName ConstructorFact ->
                      (,) XName XErased -> Map XName ConstructorFact;
@@ -919,22 +987,22 @@ module Bootstrap.LLVM.Optimize where {
     L.foldlStrict (collectConstructorFacts allowCallableFields arities) after (subterms expression);
   constructorFacts :: Map String (Maybe Int) -> XErased -> Map XName ConstructorFact;
   constructorFacts arities expression = collectConstructorFacts False arities M.empty expression;
-  projectConstructors :: Map XName ConstructorFact -> XErased -> Fresh XErased;
+  projectConstructorsInt :: IntMap ConstructorFact -> XErased -> Fresh XErased;
   -- Small lifted values may have inlined back into fields. Freshen any
   -- copied binders so repeated projections keep global identities unique.
-  projectConstructors facts expression =
+  projectConstructorsInt facts expression =
     do {
-      normalized <- children (projectConstructors facts) expression;
+      normalized <- children (projectConstructorsInt facts) expression;
       case normalized of {
         XECase (XEVar name) branches ->
-          case M.lookup compareName name facts of {
+          case IM.lookup (nameId name) facts of {
             Just (CallableFields c slots) -> case selectedField c slots branches of {
-              Just (Just field) -> copy M.empty field;
+              Just (Just field) -> copyInt IM.empty field;
               _ -> freshPure normalized
             };
             Just (SmallConstructor c args) ->
               case selectConstructor c args branches of {
-                Just selected -> copy M.empty selected;
+                Just selected -> copyInt IM.empty selected;
                 Nothing -> freshPure normalized
               };
             Nothing -> freshPure normalized
@@ -942,6 +1010,8 @@ module Bootstrap.LLVM.Optimize where {
         _ -> freshPure normalized
       }
     };
+  projectConstructors :: Map XName ConstructorFact -> XErased -> Fresh XErased;
+  projectConstructors facts expression = projectConstructorsInt (nameMapToIntMap facts) expression;
   -- A saturated constructor may have a large sibling field. A projection
   -- selecting one field never evaluates its siblings.
   selectedField :: forall a. String -> [] a -> [] XErasedAlternative -> Maybe a;
@@ -1031,12 +1101,21 @@ module Bootstrap.LLVM.Optimize where {
   -- Identity comparison on these maps needs only the numeric binder key.
   -- Retain the representative name for callers that inspect useCounts.
   mergeCountIndex :: IntMap UseCount -> IntMap UseCount -> IntMap UseCount;
-  mergeCountIndex left right = let {
-    merge (UseCount name a) (UseCount _ b) = UseCount name (addUses a b)
-  } in if IM.size left <= IM.size right then IM.unionWith merge left right
-    else IM.unionWith merge right left;
+  mergeCountIndex left right =
+    if IM.null left
+    then right
+    else if IM.null right
+         then left
+         else let {
+                merge first@(UseCount name a) (UseCount _ b) =
+                  if a >= 2
+                  then first
+                  else let { total = addUses a b } in seq total (UseCount name total)
+              } in
+              if IM.size left <= IM.size right then IM.unionWith merge left right
+              else IM.unionWith merge right left;
   dropCountIndex :: [] XName -> IntMap UseCount -> IntMap UseCount;
-  dropCountIndex names counts = L.foldl (\current name -> IM.delete (nameId name) current) counts names;
+  dropCountIndex names counts = L.foldlStrict (\current name -> IM.delete (nameId name) current) counts names;
   useAbs :: XName -> UseTree -> UseTree;
   useAbs name body =
     IndexedUses (XEAbs name (useTerm body)) (IM.delete (nameId name) (countIndex body))
@@ -1058,7 +1137,7 @@ module Bootstrap.LLVM.Optimize where {
       (XELetRec (L.map (\((,) name value) -> (,) name (useTerm value)) bindings) (useTerm body))
       (dropCountIndex (L.map L.fst bindings) counts)
       (UseRec bindings body);
-  bindingCountIndex bindings body = L.foldl
+  bindingCountIndex bindings body = L.foldlStrict
     (\current binding -> mergeCountIndex current (countIndex (L.snd binding))) (countIndex body) bindings;
   -- Inlining a shared lambda with two free occurrences can multiply both
   -- incoming and outgoing dependencies at every layer. A linear wrapper
@@ -1075,7 +1154,7 @@ module Bootstrap.LLVM.Optimize where {
   useCase subject alternatives =
     let {
       counts =
-        L.foldl
+        L.foldlStrict
           (\current ((,) pattern body) ->
              mergeCountIndex current (dropCountIndex (X.patternNames pattern) (countIndex body)))
           (countIndex subject)
@@ -1158,7 +1237,7 @@ module Bootstrap.LLVM.Optimize where {
            XEVar actual ->
              if eqName name actual
              then do {
-                    copied <- copy M.empty value;
+                    copied <- copyInt IM.empty value;
                     freshPure (indexUses copied)
                   }
              else freshPure tree;
@@ -1456,7 +1535,7 @@ module Bootstrap.LLVM.Optimize where {
                         XEVar other ->
                           if eqName r other
                           then do {
-                                 replaced <- copy (M.singleton r (XEVar name)) (useTerm rhs);
+                                 replaced <- copyInt (IM.singleton (nameId r) (XEVar name)) (useTerm rhs);
                                  freshPure (useRec ((:) ((,) name (indexUses replaced)) []) body)
                                }
                           else freshPure tree;
@@ -1518,26 +1597,27 @@ module Bootstrap.LLVM.Optimize where {
       };
       UseRec bindings body ->
         let {
-          group = S.fromList compareName (L.map L.fst bindings);
-          counts = bindingCountIndex bindings body
-        } in
-        let {
+          group = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty bindings;
+          counts = bindingCountIndex bindings body;
+          freeOfGroup value = IM.allWithKey (\k _ -> IS.notMember k group) (countIndex value);
           expandable =
             L.filter
               (\((,) name value) ->
                  (smallValue (useTerm value) &&
                   (L.not checked || L.not (branchesToFreeValues value) ||
                    (case IM.lookup (nameId name) counts of { Just (UseCount _ n) -> n < 2; Nothing -> True })) &&
-                  S.null (S.intersection compareName (free (useTerm value)) group)))
+                  freeOfGroup value))
               bindings
         } in
-        let {
-          names = S.fromList compareName (L.map L.fst expandable)
-        } in
-        let {
-          keep = L.filter (\((,) name _) -> L.not (S.member compareName name names)) bindings
-        } in
-        substituteUsedBindings (if L.null keep then body else useRec keep body) expandable;
+        if L.null bindings
+        then freshPure body
+        else if L.null expandable
+        then freshPure tree
+        else let {
+               names = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty expandable;
+               keep = L.filter (\((,) name _) -> IS.notMember (nameId name) names) bindings
+             } in
+             substituteUsedBindings (if L.null keep then body else useRec keep body) expandable;
       UseCase subject ((:) ((,) (XDefaultPattern optional) body) []) ->
         freshPure (useMaybeLet optional subject body);
       UseCase subject branches ->
@@ -1779,10 +1859,58 @@ module Bootstrap.LLVM.Optimize where {
       next = materializePairsWith checked (L.snd first) rest
     } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
   };
+  intMapDisjoint :: forall a b. IntMap a -> IntMap b -> Bool;
+  intMapDisjoint left right =
+    IM.null left || IM.null right ||
+    (if IM.size left <= IM.size right
+     then IM.allWithKey (\key _ -> IM.notMember key right) left
+     else IM.allWithKey (\key _ -> IM.notMember key left) right);
+  materializeBodyInt :: IntMap ([] UseTree) -> UseTree -> (,) UseTree (IntMap ([] UseTree));
+  materializeBodyInt replacements tree =
+    if intMapDisjoint replacements (countIndex tree) then (,) tree replacements else
+    case useChildren tree of {
+      UseLeaf -> case useTerm tree of {
+        XEVar name -> let { key = nameId name } in case IM.lookup key replacements of {
+          Just ((:) value rest) -> materializeBodyInt
+            (if L.null rest then IM.delete key replacements else IM.insert key rest replacements) value;
+          _ -> (,) tree replacements
+        };
+        _ -> (,) tree replacements
+      };
+      UseAbs name body -> let { next = materializeBodyInt replacements body }
+        in (,) (useAbs name (L.fst next)) (L.snd next);
+      UseApp function argument -> let {
+        first = materializeBodyInt replacements function;
+        next = materializeBodyInt (L.snd first) argument
+      } in (,) (useApp (L.fst first) (L.fst next)) (L.snd next);
+      UseLet name value body -> let {
+        first = materializeBodyInt replacements value;
+        next = materializeBodyInt (L.snd first) body
+      } in (,) (useLet name (L.fst first) (L.fst next)) (L.snd next);
+      UseRec bindings body -> let {
+        first = materializePairsInt replacements bindings;
+        next = materializeBodyInt (L.snd first) body
+      } in (,) (useRec (L.fst first) (L.fst next)) (L.snd next);
+      UseCase subject alternatives -> let {
+        first = materializeBodyInt replacements subject;
+        next = materializePairsInt (L.snd first) alternatives
+      } in (,) (useCase (L.fst first) (L.fst next)) (L.snd next)
+    };
+  materializePairsInt :: forall a. IntMap ([] UseTree) -> [] ((,) a UseTree) ->
+    (,) ([] ((,) a UseTree)) (IntMap ([] UseTree));
+  materializePairsInt replacements entries = case entries of {
+    [] -> (,) [] replacements;
+    (:) ((,) key value) rest -> let {
+      first = materializeBodyInt replacements value;
+      next = materializePairsInt (L.snd first) rest
+    } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
+  };
   materializePending :: PendingBody -> UseTree;
   materializePending = materializePendingWith False;
   materializePendingWith checked (PendingBody body replacements _ _) =
-    if M.null replacements then body else L.fst (materializeBodyWith checked replacements body);
+    if M.null replacements then body
+    else if checked then L.fst (materializeBodyInt (nameMapToIntMap replacements) body)
+    else L.fst (materializeBodyWith False replacements body);
   queueSubstitution :: XName -> [] UseTree -> Int -> PendingBody -> PendingBody;
   queueSubstitution name copies uses (PendingBody body replacements counts calls) =
     let { replacement = L.head copies } in
@@ -1811,7 +1939,7 @@ module Bootstrap.LLVM.Optimize where {
     } in
     if eligible
     then do {
-      copies <- traverseFresh (\_ -> copy M.empty (useTerm value)) (L.range 1 uses);
+      copies <- traverseFresh (\_ -> copyInt IM.empty (useTerm value)) (L.range 1 uses);
       freshPure (queue (L.map indexUses copies) uses)
     }
     else do {
@@ -1852,12 +1980,585 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> sequenceSingleAction name value body
   };
+  -- Index queued and retained trees by their free binder identities so
+  -- checked spine queries visit only trees that actually mention a binder.
+  data SpineReplacement = RepeatReplacement UseTree | QueuedReplacements ([] UseTree);
+  data SpineFrame = FrameLet XName UseTree | FrameRec ([] ((,) XName UseTree));
+  data CheckedStats = CheckedStats UseTree IntSet (IntMap ([] ((,) Int UseTree)));
+  beginStats :: UseTree -> CheckedStats;
+  beginStats body = CheckedStats body IS.empty IM.empty;
+  maskStats :: Int -> CheckedStats -> CheckedStats;
+  maskStats boundId (CheckedStats base removed added) =
+    let {
+      nextRemoved = IS.insert boundId removed;
+      nextAdded = IM.delete boundId added
+    } in
+    seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded));
+  updateStats :: Int -> Int -> UseTree -> CheckedStats -> CheckedStats;
+  updateStats boundId uses tree (CheckedStats base removed added) =
+    let {
+      nextRemoved = IS.insert boundId removed;
+      cleared = IM.delete boundId added;
+      entry = (,) uses tree;
+      single = (:) entry [];
+      prepend _ old = (:) entry old;
+      nextAdded =
+        if IM.null (countIndex tree)
+        then cleared
+        else IM.foldlWithKey
+               (\acc varId _ ->
+                  let { updated = IM.insertWith prepend varId single acc } in
+                  seq updated updated)
+               cleared
+               (countIndex tree)
+    } in
+    seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded));
+  updateStatsRec :: [] ((,) XName UseTree) -> CheckedStats -> CheckedStats;
+  updateStatsRec bindings (CheckedStats base removed added) =
+    case bindings of {
+      [] -> CheckedStats base removed added;
+      (:) ((,) name tree) [] ->
+        let {
+          boundId = nameId name;
+          nextRemoved = IS.insert boundId removed;
+          cleared = IM.delete boundId added;
+          entry = (,) 1 tree;
+          single = (:) entry [];
+          prepend _ old = (:) entry old;
+          nextAdded =
+            if IM.null (countIndex tree)
+            then cleared
+            else IM.foldlWithKey
+                   (\acc varId _ ->
+                      if varId == boundId
+                      then acc
+                      else let { updated = IM.insertWith prepend varId single acc } in
+                           seq updated updated)
+                   cleared
+                   (countIndex tree)
+        } in
+        seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded));
+      _ ->
+        let {
+          bound = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty bindings;
+          nextRemoved = IS.union bound removed;
+          cleared = L.foldlStrict (\acc ((,) name _) -> IM.delete (nameId name) acc) added bindings;
+          addBinding acc ((,) _ tree) =
+            let {
+              entry = (,) 1 tree;
+              single = (:) entry [];
+              prepend _ old = (:) entry old
+            } in
+            IM.foldlWithKey
+              (\current varId _ ->
+                 if IS.member varId bound
+                 then current
+                 else let { updated = IM.insertWith prepend varId single current } in
+                      seq updated updated)
+              acc
+              (countIndex tree);
+          nextAdded = L.foldlStrict addBinding cleared bindings
+        } in
+        seq nextRemoved (seq nextAdded (CheckedStats base nextRemoved nextAdded))
+    };
+  exactUseCount :: XName -> UseTree -> Int;
+  exactUseCount target tree =
+    let { known = useCount target tree } in
+    if known < 2 then known else
+      case useChildren tree of {
+        UseLeaf -> known;
+        UseAbs _ body -> exactUseCount target body;
+        UseApp function argument -> exactUseCount target function + exactUseCount target argument;
+        UseLet bound value body ->
+          let { first = exactUseCount target value } in
+          if eqName target bound then first else first + exactUseCount target body;
+        UseRec bindings body ->
+          L.foldlStrict (\count entry -> count + exactUseCount target (L.snd entry))
+            (exactUseCount target body) bindings;
+        UseCase subject alternatives ->
+          L.foldlStrict
+            (\count entry ->
+               if L.any (eqName target) (X.patternNames (L.fst entry))
+               then count
+               else count + exactUseCount target (L.snd entry))
+            (exactUseCount target subject) alternatives
+      };
+  statsExactCount :: CheckedStats -> XName -> Int;
+  statsExactCount (CheckedStats base removed added) target =
+    let {
+      tid = nameId target;
+      baseUses = if IS.member tid removed then 0 else exactUseCount target base;
+      addEntries total entries =
+        case entries of {
+          [] -> total;
+          (:) ((,) multiplicity tree) rest ->
+            let {
+              contribution =
+                case IM.lookup tid (countIndex tree) of {
+                  Nothing -> 0;
+                  Just (UseCount _ count) ->
+                    if count <= 1 then count else exactUseCount target tree
+                };
+              next = total + (multiplicity * contribution)
+            } in
+            seq next (addEntries next rest)
+        }
+    } in
+    case IM.lookup tid added of {
+      Nothing -> baseUses;
+      Just entries -> addEntries baseUses entries
+    };
+  statsCount :: CheckedStats -> XName -> Int;
+  statsCount (CheckedStats base removed added) target =
+    let {
+      tid = nameId target;
+      baseUses = if IS.member tid removed then 0 else checkedUseCount base target;
+      addEntries total entries =
+        if total >= 4 then 4
+        else case entries of {
+          [] -> total;
+          (:) ((,) multiplicity tree) rest ->
+            let {
+              contribution =
+                case IM.lookup tid (countIndex tree) of {
+                  Nothing -> 0;
+                  Just (UseCount _ count) ->
+                    if count <= 1 then count
+                    else if multiplicity >= 2 then 2
+                    else checkedUseCount tree target
+                };
+              next = L.min 4 (total + (multiplicity * contribution))
+            } in
+            seq next (addEntries next rest)
+        }
+    } in
+    if baseUses >= 4 then 4
+    else case IM.lookup tid added of {
+      Nothing -> baseUses;
+      Just entries -> addEntries baseUses entries
+    };
+  statsWitness :: CheckedStats -> XName -> Bool;
+  statsWitness (CheckedStats base removed added) target =
+    let {
+      tid = nameId target;
+      inAdded =
+        case IM.lookup tid added of {
+          Nothing -> False;
+          Just entries ->
+            L.any (\((,) _ tree) -> negativeMemberWith True (\n -> usesName n tree) target tree) entries
+        }
+    } in
+    inAdded || (L.not (IS.member tid removed) && negativeMemberWith True (\n -> usesName n base) target base);
+  statsRemoved :: CheckedStats -> IntSet;
+  statsRemoved (CheckedStats _ removed _) = removed;
+  materializeSpineTree :: IntMap SpineReplacement -> UseTree -> (,) UseTree (IntMap SpineReplacement);
+  materializeSpineTree replacements tree =
+    if intMapDisjoint replacements (countIndex tree) then (,) tree replacements else
+    case useChildren tree of {
+      UseLeaf -> case useTerm tree of {
+        XEVar name -> let { key = nameId name } in case IM.lookup key replacements of {
+          Just (RepeatReplacement value) -> materializeSpineTree replacements value;
+          Just (QueuedReplacements ((:) value rest)) -> materializeSpineTree
+            (if L.null rest then IM.delete key replacements
+             else IM.insert key (QueuedReplacements rest) replacements) value;
+          _ -> (,) tree replacements
+        };
+        _ -> (,) tree replacements
+      };
+      UseAbs name body -> let { next = materializeSpineTree replacements body }
+        in (,) (useAbs name (L.fst next)) (L.snd next);
+      UseApp function argument -> let {
+        first = materializeSpineTree replacements function;
+        next = materializeSpineTree (L.snd first) argument
+      } in (,) (useApp (L.fst first) (L.fst next)) (L.snd next);
+      UseLet name value body -> let {
+        first = materializeSpineTree replacements value;
+        next = materializeSpineTree (L.snd first) body
+      } in (,) (useLet name (L.fst first) (L.fst next)) (L.snd next);
+      UseRec bindings body -> let {
+        first = materializeSpinePairs replacements bindings;
+        next = materializeSpineTree (L.snd first) body
+      } in (,) (useRec (L.fst first) (L.fst next)) (L.snd next);
+      UseCase subject alternatives -> let {
+        first = materializeSpineTree replacements subject;
+        next = materializeSpinePairs (L.snd first) alternatives
+      } in (,) (useCase (L.fst first) (L.fst next)) (L.snd next)
+    };
+  materializeSpinePairs :: forall a. IntMap SpineReplacement -> [] ((,) a UseTree) ->
+    (,) ([] ((,) a UseTree)) (IntMap SpineReplacement);
+  materializeSpinePairs replacements entries = case entries of {
+    [] -> (,) [] replacements;
+    (:) ((,) key value) rest -> let {
+      first = materializeSpineTree replacements value;
+      next = materializeSpinePairs (L.snd first) rest
+    } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
+  };
+  materializeTreeToTerm :: IntMap SpineReplacement -> UseTree -> (,) XErased (IntMap SpineReplacement);
+  materializeTreeToTerm replacements tree =
+    if intMapDisjoint replacements (countIndex tree) then (,) (useTerm tree) replacements else
+    case useChildren tree of {
+      UseLeaf -> case useTerm tree of {
+        XEVar name -> let { key = nameId name } in case IM.lookup key replacements of {
+          Just (RepeatReplacement value) -> materializeTreeToTerm replacements value;
+          Just (QueuedReplacements ((:) value rest)) -> materializeTreeToTerm
+            (if L.null rest then IM.delete key replacements
+             else IM.insert key (QueuedReplacements rest) replacements) value;
+          _ -> (,) (useTerm tree) replacements
+        };
+        _ -> (,) (useTerm tree) replacements
+      };
+      UseAbs name body -> let { next = materializeTreeToTerm replacements body }
+        in (,) (XEAbs name (L.fst next)) (L.snd next);
+      UseApp function argument -> let {
+        first = materializeTreeToTerm replacements function;
+        next = materializeTreeToTerm (L.snd first) argument
+      } in (,) (XEApp (L.fst first) (L.fst next)) (L.snd next);
+      UseLet name value body -> let {
+        first = materializeTreeToTerm replacements value;
+        next = materializeTreeToTerm (L.snd first) body
+      } in (,) (XELet name (L.fst first) (L.fst next)) (L.snd next);
+      UseRec bindings body -> let {
+        first = materializePairsToTerm replacements bindings;
+        next = materializeTreeToTerm (L.snd first) body
+      } in (,) (XELetRec (L.fst first) (L.fst next)) (L.snd next);
+      UseCase subject alternatives -> let {
+        first = materializeTreeToTerm replacements subject;
+        next = materializeAltsToTerm (L.snd first) alternatives
+      } in (,) (XECase (L.fst first) (L.fst next)) (L.snd next)
+    };
+  materializePairsToTerm :: IntMap SpineReplacement -> [] ((,) XName UseTree) ->
+    (,) ([] ((,) XName XErased)) (IntMap SpineReplacement);
+  materializePairsToTerm replacements entries = case entries of {
+    [] -> (,) [] replacements;
+    (:) ((,) key value) rest -> let {
+      first = materializeTreeToTerm replacements value;
+      next = materializePairsToTerm (L.snd first) rest
+    } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
+  };
+  materializeAltsToTerm :: IntMap SpineReplacement -> [] ((,) XPattern UseTree) ->
+    (,) ([] XErasedAlternative) (IntMap SpineReplacement);
+  materializeAltsToTerm replacements entries = case entries of {
+    [] -> (,) [] replacements;
+    (:) ((,) pattern value) rest -> let {
+      first = materializeTreeToTerm replacements value;
+      next = materializeAltsToTerm (L.snd first) rest
+    } in (,) ((:) (XErasedAlternative pattern (L.fst first)) (L.fst next)) (L.snd next)
+  };
+  data CheckedSpine = CheckedSpine UseTree ([] SpineFrame) (IntMap SpineReplacement) CheckedStats Bool;
+  beginSpine :: UseTree -> CheckedSpine;
+  beginSpine body = CheckedSpine body [] IM.empty (beginStats body) False;
+  materializeFrames :: IntMap SpineReplacement -> [] SpineFrame -> UseTree -> (,) UseTree (IntMap SpineReplacement);
+  materializeFrames replacements frames base =
+    case frames of {
+      [] -> materializeSpineTree replacements base;
+      (:) (FrameLet name value) rest ->
+        let {
+          first = materializeSpineTree replacements value;
+          next = materializeFrames (L.snd first) rest base
+        } in
+        (,) (useLet name (L.fst first) (L.fst next)) (L.snd next);
+      (:) (FrameRec bindings) rest ->
+        let {
+          first = materializeSpinePairs replacements bindings;
+          next = materializeFrames (L.snd first) rest base
+        } in
+        (,) (useRec (L.fst first) (L.fst next)) (L.snd next)
+    };
+  materializeSpine :: CheckedSpine -> UseTree;
+  materializeSpine (CheckedSpine base frames replacements _ _) =
+    if IM.null replacements
+    then L.foldr (\frame body -> case frame of {
+           FrameLet name value -> useLet name value body;
+           FrameRec bindings -> useRec bindings body
+         }) base frames
+    else L.fst (materializeFrames replacements frames base);
+  materializeFramesTerm :: IntMap SpineReplacement -> [] SpineFrame -> UseTree -> (,) XErased (IntMap SpineReplacement);
+  materializeFramesTerm replacements frames base =
+    case frames of {
+      [] -> materializeTreeToTerm replacements base;
+      (:) (FrameLet name value) rest ->
+        let {
+          first = materializeTreeToTerm replacements value;
+          next = materializeFramesTerm (L.snd first) rest base
+        } in
+        (,) (XELet name (L.fst first) (L.fst next)) (L.snd next);
+      (:) (FrameRec bindings) rest ->
+        let {
+          first = materializePairsToTerm replacements bindings;
+          next = materializeFramesTerm (L.snd first) rest base
+        } in
+        (,) (XELetRec (L.fst first) (L.fst next)) (L.snd next)
+    };
+  materializeSpineTerm :: CheckedSpine -> XErased;
+  materializeSpineTerm (CheckedSpine base frames replacements _ _) =
+    if IM.null replacements
+    then L.foldr (\frame body -> case frame of {
+           FrameLet name value -> XELet name (useTerm value) body;
+           FrameRec bindings -> XELetRec (L.map (\((,) n v) -> (,) n (useTerm v)) bindings) body
+         }) (useTerm base) frames
+    else L.fst (materializeFramesTerm replacements frames base);
+  spineCannotSinkSingleUse :: XName -> CheckedSpine -> Bool;
+  spineCannotSinkSingleUse name (CheckedSpine base frames replacements _ _) =
+    let {
+      walk remaining =
+        case remaining of {
+          [] ->
+            if intMapDisjoint replacements (countIndex base)
+            then L.not (singleUseIOPath name False base || singleUseBranchPath name False base)
+            else False;
+          (:) (FrameRec _) _ -> True;
+          (:) (FrameLet _ val) rest ->
+            if L.not (intMapDisjoint replacements (countIndex val))
+            then False
+            else if usesName name val
+                 then L.not (singleUseIOPath name False val)
+                 else walk rest
+        }
+    } in
+    walk frames;
+  delayCheckedSpine :: XName -> UseTree -> CheckedSpine -> Fresh CheckedSpine;
+  delayCheckedSpine name value spine@(CheckedSpine base frames replacements stats legacy) =
+    let {
+      term = useTerm value;
+      nid = nameId name;
+      noShadowFor curRep curStats =
+        IS.notMember nid (statsRemoved curStats) && L.not (usesName name value)
+        && intMapDisjoint curRep (countIndex value);
+      noShadow = noShadowFor replacements stats;
+      uses = if IM.null replacements && L.null frames then useCount name base else statsCount stats name;
+      queueEntryOn curBase curFrames curRep curStats entry count repTree nextLegacy =
+        let {
+          nextReplacements = IM.insert nid entry curRep;
+          nextStats = updateStats nid count repTree curStats
+        } in
+        seq nextReplacements (seq nextStats (CheckedSpine curBase curFrames nextReplacements nextStats nextLegacy));
+      queueEntry entry count repTree nextLegacy =
+        queueEntryOn base frames replacements stats entry count repTree nextLegacy;
+      retainFrameOn curBase curFrames curRep curStats curLegacy =
+        let { nextStats = updateStats nid 1 value curStats } in
+        seq nextStats (CheckedSpine curBase ((:) (FrameLet name value) curFrames) curRep nextStats curLegacy);
+      retainFrame = retainFrameOn base frames replacements stats legacy;
+      floatLetFrameOn curBase curFrames curRep curStats curLegacy inner a b =
+        let {
+          stats1 = updateStats nid 1 b curStats;
+          stats2 = updateStats (nameId inner) 1 a stats1
+        } in
+        seq stats2
+          (CheckedSpine curBase ((:) (FrameLet inner a) ((:) (FrameLet name b) curFrames)) curRep stats2 curLegacy);
+      floatLetFrame inner a b = floatLetFrameOn base frames replacements stats legacy inner a b;
+      fallbackOn curSpine = do {
+        let { materialized = materializeSpine curSpine };
+        result <- rewriteUsed (useLet name value materialized);
+        freshPure (beginSpine result)
+      };
+      fallback = fallbackOn spine;
+      isSmall = smallValue term;
+      constructorValue = case term of {
+        XEApp _ _ -> isSmall;
+        _ -> False
+      };
+      afterMoveNothing curSpine@(CheckedSpine curBase curFrames curRep curStats curLegacy) =
+        let {
+          curNoShadow = noShadowFor curRep curStats
+        } in
+        if isSmall then
+          if curNoShadow then
+            case term of {
+              XEAbs _ _ ->
+                if statsWitness curStats name
+                then do {
+                  copied <- copyInt IM.empty term;
+                  let { indexed = indexUses copied };
+                  freshPure (queueEntryOn curBase curFrames curRep curStats
+                    (QueuedReplacements [indexed]) 1 indexed True)
+                }
+                else fallbackOn curSpine;
+              _ -> freshPure (queueEntryOn curBase curFrames curRep curStats
+                (RepeatReplacement value) 1 value False)
+            }
+          else fallbackOn curSpine
+        else case term of {
+          XEAbs _ _ ->
+            if curNoShadow && statsWitness curStats name
+            then do {
+              copied <- copyInt IM.empty term;
+              let { indexed = indexUses copied };
+              freshPure (queueEntryOn curBase curFrames curRep curStats
+                (QueuedReplacements [indexed]) 1 indexed True)
+            }
+            else fallbackOn curSpine;
+          _ ->
+            if curNoShadow && spineCannotSinkSingleUse name curSpine
+            then case useChildren value of {
+              UseLet inner a b ->
+                if IS.notMember (nameId inner) (statsRemoved curStats)
+                then freshPure (floatLetFrameOn curBase curFrames curRep curStats curLegacy inner a b)
+                else fallbackOn curSpine;
+              UseRec [_] _ -> fallbackOn curSpine;
+              _ -> freshPure (retainFrameOn curBase curFrames curRep curStats curLegacy)
+            }
+            else fallbackOn curSpine
+        }
+    } in
+    if uses == 0 then freshPure spine
+    else if uses == 1 && constructorValue then
+      if noShadow then freshPure (queueEntry (RepeatReplacement value) 1 value True)
+      else fallback
+    else if uses == 1 && L.not legacy && L.null frames then
+      if IM.null replacements then
+        case moveSingleUse name value base of {
+          Just result -> freshPure (beginSpine result);
+          Nothing -> afterMoveNothing spine
+        }
+      else let { materialized = materializeSpine spine } in
+        case moveSingleUse name value materialized of {
+          Just result -> freshPure (beginSpine result);
+          Nothing -> afterMoveNothing (beginSpine materialized)
+        }
+    else if isSmall && (uses < 2 || L.not (branchesToFreeValues value)) then
+      if noShadow then
+        case term of {
+          XEAbs _ _ ->
+            if statsWitness stats name
+            then do {
+              let { exactUses = statsExactCount stats name };
+              copies <- traverseFresh (\_ -> copyInt IM.empty term) (L.range 1 exactUses);
+              let { indexed = L.map indexUses copies };
+              freshPure (queueEntry (QueuedReplacements indexed) exactUses (L.head indexed) (exactUses < 4))
+            }
+            else fallback;
+          _ ->
+            let { exactUses = statsExactCount stats name } in
+            freshPure (queueEntry (RepeatReplacement value) exactUses value False)
+        }
+      else fallback
+    else if uses == 1 then
+      case term of {
+        XEAbs _ _ ->
+          if noShadow && statsWitness stats name
+          then do {
+            copied <- copyInt IM.empty term;
+            let { indexed = indexUses copied };
+            freshPure (queueEntry (QueuedReplacements [indexed]) 1 indexed True)
+          }
+          else fallback;
+        _ ->
+          if noShadow && spineCannotSinkSingleUse name spine
+          then case useChildren value of {
+            UseLet inner a b ->
+              if IS.notMember (nameId inner) (statsRemoved stats)
+              then freshPure (floatLetFrame inner a b)
+              else fallback;
+            UseRec [_] _ -> fallback;
+            _ -> freshPure retainFrame
+          }
+          else fallback
+      }
+    else
+      -- uses >= 2 and not smallValue (or branchesToFreeValues)
+      case useChildren value of {
+        UseAbs _ _ ->
+          if statsWitness stats name
+          then if noShadow
+               then freshPure retainFrame
+               else freshPure (beginSpine (useLet name value (materializeSpine spine)))
+          else do {
+            let { materialized = materializeSpine spine };
+            shared <- specializeSharedValue name value materialized;
+            freshPure (case shared of {
+              Just result -> beginSpine result;
+              Nothing -> beginSpine (useLet name value materialized)
+            })
+          };
+        UseLet inner a b ->
+          if noShadow && IS.notMember (nameId inner) (statsRemoved stats)
+          then freshPure (floatLetFrame inner a b)
+          else fallback;
+        UseRec [_] _ -> fallback;
+        _ ->
+          if noShadow
+          then freshPure retainFrame
+          else fallback
+      };
+  queueExpandableBindings :: [] ((,) XName UseTree) -> CheckedSpine -> Fresh CheckedSpine;
+  queueExpandableBindings items spine =
+    case items of {
+      [] -> freshPure spine;
+      (:) ((,) name value) rest ->
+        case spine of {
+          CheckedSpine base frames replacements stats legacy ->
+            let {
+              nid = nameId name;
+              term = useTerm value;
+              exactUses = statsExactCount stats name
+            } in
+            if exactUses == 0
+            then queueExpandableBindings rest (CheckedSpine base frames replacements (maskStats nid stats) legacy)
+            else case term of {
+              XEAbs _ _ -> do {
+                copies <- traverseFresh (\_ -> copyInt IM.empty term) (L.range 1 exactUses);
+                let {
+                  indexed = L.map indexUses copies;
+                  nextReplacements = IM.insert nid (QueuedReplacements indexed) replacements;
+                  nextStats = updateStats nid exactUses (L.head indexed) stats
+                };
+                seq nextReplacements (seq nextStats
+                  (queueExpandableBindings rest (CheckedSpine base frames nextReplacements nextStats legacy)))
+              };
+              _ ->
+                let {
+                  nextReplacements = IM.insert nid (RepeatReplacement value) replacements;
+                  nextStats = updateStats nid exactUses value stats
+                } in
+                seq nextReplacements (seq nextStats
+                  (queueExpandableBindings rest (CheckedSpine base frames nextReplacements nextStats legacy)))
+            }
+        }
+    };
+  delayCheckedRecSpine :: [] ((,) XName UseTree) -> CheckedSpine -> Fresh CheckedSpine;
+  delayCheckedRecSpine bindings spine@(CheckedSpine base frames replacements stats legacy) =
+    if L.null bindings
+    then freshPure spine
+    else let {
+      removed = statsRemoved stats;
+      shadowed = L.any (\((,) name value) ->
+        IS.member (nameId name) removed || L.not (intMapDisjoint replacements (countIndex value))) bindings;
+      group = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty bindings;
+      freeOfGroup value = IM.allWithKey (\k _ -> IS.notMember k group) (countIndex value);
+      bindingUses name = L.foldlStrict (\acc ((,) _ v) -> acc + useCount name v) 0 bindings;
+      isExpandable ((,) name value) =
+        smallValue (useTerm value) &&
+        (L.not (branchesToFreeValues value) || (statsCount stats name + bindingUses name < 2)) &&
+        freeOfGroup value;
+      expandable = L.filter isExpandable bindings
+    } in
+    if shadowed
+    then do {
+      let { materialized = materializeSpine spine };
+      result <- rewriteUsedFor True (useRec bindings materialized);
+      freshPure (beginSpine result)
+    }
+    else if L.null expandable
+         then let { nextStats = updateStatsRec bindings stats } in
+              seq nextStats (freshPure (CheckedSpine base ((:) (FrameRec bindings) frames) replacements nextStats legacy))
+         else let {
+                names = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty expandable;
+                keep = L.filter (\((,) name _) -> IS.notMember (nameId name) names) bindings;
+                withKeep =
+                  if L.null keep
+                  then CheckedSpine base frames replacements stats False
+                  else let { nextStats = updateStatsRec keep stats } in
+                       seq nextStats (CheckedSpine base ((:) (FrameRec keep) frames) replacements nextStats legacy)
+              } in
+              queueExpandableBindings expandable withKeep;
   -- Preserve a shared binding without forcing the substitutions queued for
   -- the rest of the declaration spine. Its RHS is outside the binder scope.
   data CheckedPending = CheckedPending PendingBody (XName -> Bool) (XName -> Int)
-    | ClosedCheckedPending PendingBody IntSet (XName -> Bool) (XName -> Int);
+    | ClosedCheckedPending PendingBody IntSet (XName -> Bool) (XName -> Int)
+    | IndexedCheckedPending PendingBody CheckedStats;
   checkedBody (CheckedPending body _ _) = body;
   checkedBody (ClosedCheckedPending body _ _ _) = body;
+  checkedBody (IndexedCheckedPending body _) = body;
   checkedUseCount tree name = boundedUseCount 4 name tree;
   -- Existing counts distinguish zero, one and two-or-more free occurrences
   -- at every subtree. Only an unmet budget above two needs any traversal.
@@ -1872,16 +2573,15 @@ module Bootstrap.LLVM.Optimize where {
       UseApp function argument -> appendCount (boundedUseCount limit target function) argument;
       UseLet bound value body -> let { first = boundedUseCount limit target value } in
         if eqName target bound then first else appendCount first body;
-      UseRec bindings body -> L.foldl
+      UseRec bindings body -> L.foldlStrict
         (\count entry -> appendCount count (L.snd entry)) (boundedUseCount limit target body) bindings;
-      UseCase subject alternatives -> L.foldl
+      UseCase subject alternatives -> L.foldlStrict
         (\count entry -> if L.any (eqName target) (X.patternNames (L.fst entry))
           then count else appendCount count (L.snd entry)) (boundedUseCount limit target subject) alternatives
     };
   afterUseBinding name value uses prior target = L.min 4
     ((if eqName name target then 0 else prior target) + uses * checkedUseCount value target);
-  beginChecked body = CheckedPending (beginPending body) (\wanted -> negativeMemberWith True (\name -> usesName name body) wanted body)
-    (checkedUseCount body);
+  beginChecked body = IndexedCheckedPending (beginPending body) (beginStats body);
   afterCallBinding name value previous wanted =
     (L.not (eqName wanted name) && previous wanted) || negativeMemberWith True (\name -> usesName name value) wanted value;
   -- Keep the original exported full witness set. The checked pass asks about
@@ -1896,7 +2596,43 @@ module Bootstrap.LLVM.Optimize where {
     CheckedPending pending witnessed countOf ->
       delayCheckedWith name value state pending IS.empty witnessed countOf;
     ClosedCheckedPending pending removed witnessed countOf ->
-      delayCheckedWith name value state pending removed witnessed countOf
+      delayCheckedWith name value state pending removed witnessed countOf;
+    IndexedCheckedPending pending stats ->
+      delayCheckedIndexed name value state pending stats
+  };
+  delayCheckedIndexed name value state pending stats = case pending of {
+    PendingBody body replacements counts calls ->
+      let {
+        uses = if M.null replacements then useCount name body else statsCount stats name;
+        queue copies count =
+          let {
+            replacement = L.head copies;
+            next = queueSubstitution name copies count pending;
+            nextStats = updateStats (nameId name) count replacement stats
+          } in
+          seq nextStats (IndexedCheckedPending next nextStats);
+        ordinary = delayLetWith True name value pending (statsCount stats name) (statsWitness stats) queue beginChecked;
+        constructorValue = case useTerm value of {
+          XEApp _ _ -> smallValue (useTerm value); _ -> False
+        }
+      } in
+      if uses == 0 then freshPure state
+      else if uses == 1 && constructorValue then freshPure (queue [value] 1)
+      else if uses == 1 && M.null replacements then case moveSingleUse name value body of {
+        Just result -> freshPure (beginChecked result);
+        Nothing -> ordinary
+      }
+      else if uses < 2 || L.not (branchesToFreeValues value) then ordinary
+      else let {
+        retained = IndexedCheckedPending
+          (PendingBody (useLet name value body) replacements
+            (mergePendingUses (M.delete compareName name counts) (limitedUses value))
+            (S.union compareName (S.delete compareName name calls) (negativeCalls value)))
+          (updateStats (nameId name) 1 value stats)
+      } in if statsWitness stats name then freshPure retained else do {
+        shared <- specializeSharedValue name value (materializePendingWith True pending);
+        freshPure (case shared of { Just result -> beginChecked result; Nothing -> retained })
+      }
   };
   delayCheckedWith name value state pending removed previousWitness previousCount = case pending of {
     PendingBody body replacements counts calls ->
@@ -1988,13 +2724,59 @@ module Bootstrap.LLVM.Optimize where {
       freshPure (begin result)
     }
   };
+  passSpineChecked :: XErased -> Fresh CheckedSpine;
+  passSpineChecked expression = case expression of {
+    XELet name value body -> do {
+      normalized <- passOwnedFor True value;
+      following <- case useChildren normalized of {
+        UseAbs _ _ -> shareLocalConditional name body;
+        _ -> freshPure body
+      };
+      spine <- passSpineChecked following;
+      delayCheckedSpine name normalized spine
+    };
+    XELetRec bindings body -> do {
+      values <- traverseFresh
+        (\((,) name value) -> do {
+          result <- passOwnedFor True value;
+          freshPure ((,) name result)
+        }) bindings;
+      spine <- passSpineChecked body;
+      delayCheckedRecSpine values spine
+    };
+    _ -> do {
+      result <- passOwnedFor True expression;
+      freshPure (beginSpine result)
+    }
+  };
   passOwnedRaw :: XErased -> Fresh UseTree;
   passOwnedRaw = passOwnedFor False;
   passOwnedFor checked expression = case expression of {
-    XELet _ _ _ -> do {
-      pending <- passPendingFor checked expression;
-      freshPure (materializePendingWith checked pending)
-    };
+    XELet _ _ _ ->
+      if checked
+      then do {
+        spine <- passSpineChecked expression;
+        freshPure (materializeSpine spine)
+      }
+      else do {
+        pending <- passPendingFor False expression;
+        freshPure (materializePendingWith False pending)
+      };
+    XELetRec bindings body ->
+      if checked
+      then do {
+        spine <- passSpineChecked expression;
+        freshPure (materializeSpine spine)
+      }
+      else do {
+        values <- traverseFresh
+          (\((,) name value) -> do {
+            result <- passOwnedFor False value;
+            freshPure ((,) name result)
+          }) bindings;
+        result <- passOwnedFor False body;
+        rewriteUsedFor False (useRec values result)
+      };
     _ -> do {
       normalized <- case expression of {
         XEAbs name body -> do {
@@ -2005,15 +2787,6 @@ module Bootstrap.LLVM.Optimize where {
           a <- passOwnedFor checked function;
           b <- passOwnedFor checked argument;
           freshPure (useApp a b)
-        };
-        XELetRec bindings body -> do {
-          values <- traverseFresh
-            (\((,) name value) -> do {
-              result <- passOwnedFor checked value;
-              freshPure ((,) name result)
-            }) bindings;
-          result <- passOwnedFor checked body;
-          freshPure (useRec values result)
         };
         XECase subject alternatives -> do {
           value <- passOwnedFor checked subject;
@@ -2068,10 +2841,10 @@ module Bootstrap.LLVM.Optimize where {
     then freshPure expression
     else do {
            let {
-             facts = constructorFacts arities expression
+             facts = collectConstructorFactsInt False arities IM.empty expression
            };
            projected <-
-             if M.null facts then freshPure expression else projectConstructors facts expression;
+             if IM.null facts then freshPure expression else projectConstructorsInt facts expression;
            next <- pass projected;
            if X.equalErased expression next
            then freshPure expression
@@ -2093,14 +2866,44 @@ module Bootstrap.LLVM.Optimize where {
         }
     } in
     M.unions compareName ((:) local (L.map specializationDefinitions (subterms expression)));
-  staticCallback :: Map XName XErased -> XErased -> Bool;
-  staticCallback definitions expression =
+  collectSpecializationDefinitions :: IntMap XErased -> XErased -> IntMap XErased;
+  collectSpecializationDefinitions acc expression =
+    let {
+      insertIfMissing key value current =
+        if IM.member key current then current else IM.insert key value current
+    } in
+    case expression of {
+      XEAbs _ body -> collectSpecializationDefinitions acc body;
+      XEApp fn arg -> collectSpecializationDefinitions (collectSpecializationDefinitions acc fn) arg;
+      XELet name value body ->
+        let { withLocal = insertIfMissing (nameId name) value acc } in
+        collectSpecializationDefinitions (collectSpecializationDefinitions withLocal value) body;
+      XELetRec ds body ->
+        let {
+          withLocal =
+            L.foldr
+              (\((,) name value) current ->
+                 if IM.member (nameId name) acc then current
+                 else insertIfMissing (nameId name) value current)
+              acc
+              ds;
+          afterDefs = L.foldlStrict (\current ((,) _ value) -> collectSpecializationDefinitions current value) withLocal ds
+        } in
+        collectSpecializationDefinitions afterDefs body;
+      XECase subject branches ->
+        L.foldlStrict (\current (XErasedAlternative _ body) -> collectSpecializationDefinitions current body)
+          (collectSpecializationDefinitions acc subject)
+          branches;
+      _ -> acc
+    };
+  staticCallbackInt :: IntMap XErased -> XErased -> Bool;
+  staticCallbackInt definitions expression =
     case expression of {
       XEAbs n b -> (remainingSize 64 expression >= 0);
       _ ->
         case applications expression of {
           (,) (XEVar n) args ->
-            case M.lookup compareName n definitions of {
+            case IM.lookup (nameId n) definitions of {
               Nothing -> False;
               Just rhs ->
                 case lambdas rhs of {
@@ -2112,6 +2915,8 @@ module Bootstrap.LLVM.Optimize where {
           _ -> False
         }
     };
+  staticCallback :: Map XName XErased -> XErased -> Bool;
+  staticCallback definitions expression = staticCallbackInt (nameMapToIntMap definitions) expression;
   appliedParameter :: XName -> XErased -> Bool;
   appliedParameter parameter expression =
     case applications expression of {
@@ -2125,10 +2930,10 @@ module Bootstrap.LLVM.Optimize where {
   -- of the argument itself. Inspect only projections proved by the concrete
   -- constructor at this call site. Keep the original shared binding in the
   -- clone so that other fields, and any uses as data, retain their demand.
-  staticParameterUse definitions formal actual body =
-    (staticCallback definitions actual && appliedParameter formal body) ||
+  staticParameterUseInt definitions formal actual body =
+    (staticCallbackInt definitions actual && appliedParameter formal body) ||
     (case actual of {
-      XEVar name -> case M.lookup compareName name definitions of {
+      XEVar name -> case IM.lookup (nameId name) definitions of {
         Just rhs -> case applications rhs of {
           (,) (XEConstructor tag) fields -> let {
             visit term = case applications term of {
@@ -2146,30 +2951,33 @@ module Bootstrap.LLVM.Optimize where {
       };
       _ -> False
     });
+  staticParameterUse definitions formal actual body =
+    staticParameterUseInt (nameMapToIntMap definitions) formal actual body;
   specializeHigherOrder :: XErased -> Fresh XErased;
   specializeHigherOrder expression =
     do {
       seed <- freshSeed;
-      specializeVisit (L.advanceIdentity seed 16384) (specializationDefinitions expression) expression
+      specializeVisitInt (L.advanceIdentity seed 16384)
+        (collectSpecializationDefinitions IM.empty expression) expression
     };
-  specializeVisit :: Int -> Map XName XErased -> XErased -> Fresh XErased;
-  specializeVisit limit definitions expression =
+  specializeVisitInt :: Int -> IntMap XErased -> XErased -> Fresh XErased;
+  specializeVisitInt limit definitions expression =
     do {
-      normalized <- children (specializeVisit limit definitions) expression;
+      normalized <- children (specializeVisitInt limit definitions) expression;
       used <- freshSeed;
       case applications normalized of {
         (,) (XEVar name) ((:) callback args) ->
           if (used >= limit)
           then freshPure normalized
-          else case M.lookup compareName name definitions of {
+          else case IM.lookup (nameId name) definitions of {
                  Nothing -> freshPure normalized;
                  Just rhs ->
                    case lambdas rhs of {
                      (,) ((:) first ((:) next rest)) body ->
                        if ((L.length args == (1 + L.length rest)) &&
                            ((remainingSize 128 rhs >= 0) &&
-                            (staticParameterUse definitions first callback body &&
-                             S.member compareName name (free body))))
+                            (staticParameterUseInt definitions first callback body &&
+                             (occurrences 1 name body /= 0))))
                        then specializeCall name rhs callback args
                        else freshPure normalized;
                      _ -> freshPure normalized
@@ -2178,13 +2986,16 @@ module Bootstrap.LLVM.Optimize where {
         _ -> freshPure normalized
       }
     };
+  specializeVisit :: Int -> Map XName XErased -> XErased -> Fresh XErased;
+  specializeVisit limit definitions expression =
+    specializeVisitInt limit (nameMapToIntMap definitions) expression;
   specializeCall :: XName -> XErased -> XErased -> [] XErased -> Fresh XErased;
   -- Rename the original parameter scopes before inserting the callback,
   -- whose free names belong to this call site's enclosing scope.
   specializeCall name rhs callback arguments =
     do {
       specialized <- freshName;
-      copied <- copy M.empty rhs;
+      copied <- copyInt IM.empty rhs;
       case lambdas copied of {
         (,) ((:) key parameters) body ->
           do {
@@ -2212,7 +3023,7 @@ module Bootstrap.LLVM.Optimize where {
   specializeOther :: XName -> XName -> XName -> Int -> XErased -> XErased -> Fresh XErased;
   specializeOther original specialized key arity callback expression =
     case expression of {
-      XEVar name -> if eqName name key then copy M.empty callback else freshPure expression;
+      XEVar name -> if eqName name key then copyInt IM.empty callback else freshPure expression;
       _ -> children (specializeBody original specialized key arity callback) expression
     };
   iterationsOwned :: Map String (Maybe Int) -> Int -> XErased -> Fresh XErased;
@@ -2222,10 +3033,10 @@ module Bootstrap.LLVM.Optimize where {
     then freshPure expression
     else do {
            let {
-             facts = constructorFacts arities expression
+             facts = collectConstructorFactsInt False arities IM.empty expression
            };
            projected <-
-             if M.null facts then freshPure expression else projectConstructors facts expression;
+             if IM.null facts then freshPure expression else projectConstructorsInt facts expression;
            next <- passOwnedUsing checked projected;
            if X.equalErased expression next
            then freshPure expression
@@ -2327,22 +3138,36 @@ module Bootstrap.LLVM.Optimize where {
       freshPure ((,) result cache)
     } else do { normalized <- passOwnedFor True expression; freshPure ((,) normalized current) };
     XELet _ _ _ -> do {
-      (,) pending cached <- cachedDeclarationSpine previous current expression;
-      freshPure ((,) (materializePendingWith True (checkedBody pending)) cached)
+      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      freshPure ((,) (materializeSpine spine) cached)
     };
-    XELetRec bindings body -> do {
-      (,) normalized found <- stableBindingGroup previous current bindings;
-      (,) following cached <- cachedDeclarationPass previous found body;
-      result <- rewriteUsedFor True (useRec normalized following);
-      freshPure ((,) result cached)
+    XELetRec _ _ -> do {
+      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      freshPure ((,) (materializeSpine spine) cached)
     };
     _ -> do {
       result <- passOwnedFor True expression;
       freshPure ((,) result current)
     }
   };
+  cachedDeclarationTerm :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
+    Fresh ((,) XErased (IntMap StableRhs));
+  cachedDeclarationTerm previous current expression = case expression of {
+    XELet _ _ _ -> do {
+      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      freshPure ((,) (materializeSpineTerm spine) cached)
+    };
+    XELetRec _ _ -> do {
+      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      freshPure ((,) (materializeSpineTerm spine) cached)
+    };
+    _ -> do {
+      (,) normalized cached <- cachedDeclarationPass previous current expression;
+      freshPure ((,) (useTerm normalized) cached)
+    }
+  };
   cachedDeclarationSpine :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
-    Fresh ((,) CheckedPending (IntMap StableRhs));
+    Fresh ((,) CheckedSpine (IntMap StableRhs));
   cachedDeclarationSpine previous current expression = case expression of {
     XELet name value body -> do {
       (,) normalized found <- normalizeStableRhs previous current name value;
@@ -2350,38 +3175,46 @@ module Bootstrap.LLVM.Optimize where {
         UseAbs _ _ -> shareLocalConditional name body;
         _ -> freshPure body
       };
-      (,) pending cached <- cachedDeclarationSpine previous found following;
-      result <- delayCheckedPending name normalized pending;
+      (,) spine cached <- cachedDeclarationSpine previous found following;
+      result <- delayCheckedSpine name normalized spine;
+      freshPure ((,) result cached)
+    };
+    XELetRec bindings body -> do {
+      (,) normalized found <- stableBindingGroup previous current bindings;
+      (,) spine cached <- cachedDeclarationSpine previous found body;
+      result <- delayCheckedRecSpine normalized spine;
       freshPure ((,) result cached)
     };
     _ -> do {
       (,) result cached <- cachedDeclarationPass previous current expression;
-      freshPure ((,) (beginChecked result) cached)
+      freshPure ((,) (beginSpine result) cached)
     }
   };
   -- No projection can start in a subtree without a case whose original
   -- scrutinee names a known constructor. A later case can become eligible
   -- after a child rewrite, so any positive probe uses the full traversal.
-  hasConstructorProjection :: Map XName ConstructorFact -> XErased -> Bool;
-  hasConstructorProjection facts expression = let { visit = hasConstructorProjection facts } in
+  hasConstructorProjectionInt :: IntMap ConstructorFact -> XErased -> Bool;
+  hasConstructorProjectionInt facts expression = let { visit = hasConstructorProjectionInt facts } in
     case expression of {
       XEAbs _ body -> visit body;
       XEApp function argument -> visit function || visit argument;
       XELet _ value body -> visit value || visit body;
       XELetRec bindings body -> L.any (\((,) _ value) -> visit value) bindings || visit body;
       XECase subject alternatives -> (case subject of {
-          XEVar name -> M.member compareName name facts;
+          XEVar name -> IM.member (nameId name) facts;
           _ -> visit subject
         }) || L.any (\(XErasedAlternative _ body) -> visit body) alternatives;
       _ -> False
     };
-  projectDeclarationSpine :: Map XName ConstructorFact -> XErased -> Fresh XErased;
-  projectDeclarationSpine facts expression = let {
-    project value = if hasConstructorProjection facts value then projectConstructors facts value else freshPure value
+  hasConstructorProjection :: Map XName ConstructorFact -> XErased -> Bool;
+  hasConstructorProjection facts expression = hasConstructorProjectionInt (nameMapToIntMap facts) expression;
+  projectDeclarationSpineInt :: IntMap ConstructorFact -> XErased -> Fresh XErased;
+  projectDeclarationSpineInt facts expression = let {
+    project value = if hasConstructorProjectionInt facts value then projectConstructorsInt facts value else freshPure value
   } in case expression of {
     XELet name value body -> do {
       rhs <- project value;
-      rest <- projectDeclarationSpine facts body;
+      rest <- projectDeclarationSpineInt facts body;
       freshPure (XELet name rhs rest)
     };
     XELetRec bindings body -> do {
@@ -2389,21 +3222,73 @@ module Bootstrap.LLVM.Optimize where {
         projected <- project value;
         freshPure ((,) name projected)
       }) bindings;
-      rest <- projectDeclarationSpine facts body;
+      rest <- projectDeclarationSpineInt facts body;
       freshPure (XELetRec rhs rest)
     };
     _ -> project expression
   };
-  stableDeclarationIterations :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> XErased -> Fresh XErased;
-  stableDeclarationIterations arities count previous expression = if count == 0
-    then freshPure expression else do {
-      let { facts = collectConstructorFacts True arities M.empty expression };
-      projected <- if M.null facts then freshPure expression else projectDeclarationSpine facts expression;
-      (,) normalized cached <- cachedDeclarationPass previous IM.empty projected;
-      let { next = useTerm normalized };
-      if X.equalErased expression next then freshPure expression
-      else stableDeclarationIterations arities (count - 1) cached next
+  projectDeclarationSpine :: Map XName ConstructorFact -> XErased -> Fresh XErased;
+  projectDeclarationSpine facts expression = projectDeclarationSpineInt (nameMapToIntMap facts) expression;
+  stableDeclarationIterationsCached :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> XErased ->
+    Fresh ((,,) XErased (IntMap StableRhs) Bool);
+  stableDeclarationIterationsCached arities count previous expression = if count == 0
+    then freshPure ((,,) expression previous False) else do {
+      let { facts = collectConstructorFactsInt True arities IM.empty expression };
+      projected <- if IM.null facts then freshPure expression else projectDeclarationSpineInt facts expression;
+      (,) next cached <- cachedDeclarationTerm previous IM.empty projected;
+      if X.equalErased expression next then freshPure ((,,) expression cached True)
+      else stableDeclarationIterationsCached arities (count - 1) cached next
     };
+  stableDeclarationIterations :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> XErased -> Fresh XErased;
+  stableDeclarationIterations arities count previous expression = do {
+    (,,) result _ _ <- stableDeclarationIterationsCached arities count previous expression;
+    freshPure result
+  };
+  freeIds :: IntSet -> IntSet -> XErased -> IntSet;
+  freeIds bound acc expression =
+    case expression of {
+      XEVar n ->
+        let { key = nameId n } in
+        if IS.member key bound then acc else IS.insert key acc;
+      XEAbs n body -> freeIds (IS.insert (nameId n) bound) acc body;
+      XEApp fn arg -> freeIds bound (freeIds bound acc fn) arg;
+      XELet n rhs body ->
+        freeIds (IS.insert (nameId n) bound) (freeIds bound acc rhs) body;
+      XELetRec ds body ->
+        let {
+          inside = L.foldlStrict (\known ((,) name _) -> IS.insert (nameId name) known) bound ds;
+          afterBody = freeIds inside acc body
+        } in
+        L.foldlStrict (\known ((,) _ rhs) -> freeIds inside known rhs) afterBody ds;
+      XECase subject branches ->
+        L.foldlStrict
+          (\known (XErasedAlternative pattern body) ->
+             let { inside = L.foldlStrict (\scope name -> IS.insert (nameId name) scope) bound (X.patternNames pattern) } in
+             freeIds inside known body)
+          (freeIds bound acc subject)
+          branches;
+      _ -> acc
+    };
+  liveDeclarationSpineIds :: XErased -> (,) XErased IntSet;
+  liveDeclarationSpineIds expression = case expression of {
+    XELet name rhs rest -> case liveDeclarationSpineIds rest of {
+      (,) body live ->
+        let { key = nameId name } in
+        if IS.member key live
+        then (,) (XELet name rhs body) (freeIds IS.empty (IS.delete key live) rhs)
+        else (,) body live
+    };
+    XELetRec bindings rest -> case liveDeclarationSpineIds rest of {
+      (,) body live ->
+        if L.any (\((,) name _) -> IS.member (nameId name) live) bindings
+        then let {
+          bound = L.foldlStrict (\acc ((,) name _) -> IS.insert (nameId name) acc) IS.empty bindings;
+          used = L.foldlStrict (\names ((,) _ rhs) -> freeIds bound names rhs) (IS.difference live bound) bindings
+        } in (,) (XELetRec bindings body) used
+        else (,) body live
+    };
+    _ -> (,) expression (freeIds IS.empty IS.empty expression)
+  };
   -- Find references still needed by the entry before copying its declaration
   -- spine. A nonrecursive RHS is in the outer scope. A recursive group binds
   -- its names in every RHS and in the continuation. Any reference from the
@@ -2497,7 +3382,7 @@ module Bootstrap.LLVM.Optimize where {
   optimizeOwnedUsing = optimizeLetSharing False;
   optimizeLetSharing checked cleanInput expression =
     do {
-      unique <- copy M.empty (if checked then L.fst (liveDeclarationSpine expression) else expression);
+      unique <- copyInt IM.empty (if checked then L.fst (liveDeclarationSpineIds expression) else expression);
       shared <- if checked then shareFallthrough unique else freshPure unique;
       clean <- cleanInput shared;
       recursive <- fixedPoints clean;
@@ -2505,11 +3390,24 @@ module Bootstrap.LLVM.Optimize where {
         arities = constructorArities recursive
       };
       lifted <- liftConstructorFieldsFor checked arities recursive;
-      let { iterate = if checked then stableDeclarationIterations arities 16 IM.empty
-        else iterationsOwnedFor False arities 16 };
-      simple <- iterate lifted;
-      specialized <- specializeHigherOrder simple;
-      result <- iterate specialized;
+      result <- if checked
+        then do {
+          (,,) simple cached converged <- stableDeclarationIterationsCached arities 16 IM.empty lifted;
+          beforeSpec <- freshSeed;
+          specialized <- specializeHigherOrder simple;
+          afterSpec <- freshSeed;
+          if converged && beforeSpec == afterSpec
+          then freshPure specialized
+          else do {
+            (,,) final _ _ <- stableDeclarationIterationsCached arities 16 cached specialized;
+            freshPure final
+          }
+        }
+        else do {
+          simple <- iterationsOwnedFor False arities 16 lifted;
+          specialized <- specializeHigherOrder simple;
+          iterationsOwnedFor False arities 16 specialized
+        };
       if checked then scopeSharedCalls False IM.empty result else freshPure result
     };
   -- The consumer of this private recursive worker can observe constructor
@@ -2998,27 +3896,32 @@ module Bootstrap.LLVM.Optimize where {
   -- keep the ordinary optimizer path.
   addIterationCounts a b =
     if a <= 2147483647 - b then Just (a + b) else Nothing;
-  iterationBody summaries step argument expression = case expression of {
+  iterationBodyInt :: IntMap Int -> XName -> XName -> XErased -> Maybe Int;
+  iterationBodyInt summaries step argument expression = case expression of {
     XEVar name -> if eqName name argument then Just 0 else Nothing;
-    XEApp (XEVar name) value -> if eqName name step then case iterationBody summaries step argument value of {
+    XEApp (XEVar name) value -> if eqName name step then case iterationBodyInt summaries step argument value of {
       Just count -> addIterationCounts 1 count; Nothing -> Nothing
     } else Nothing;
     XEApp (XEApp (XEVar name) (XEVar callback)) value ->
-      if eqName callback step then case M.lookup compareName name summaries of {
-        Just count -> case iterationBody summaries step argument value of {
+      if eqName callback step then case IM.lookup (nameId name) summaries of {
+        Just count -> case iterationBodyInt summaries step argument value of {
           Just rest -> addIterationCounts count rest; Nothing -> Nothing
         };
         Nothing -> Nothing
       } else Nothing;
     _ -> Nothing
   };
-  iterationSummary summaries expression = case expression of {
+  iterationBody summaries step argument expression =
+    iterationBodyInt (nameMapToIntMap summaries) step argument expression;
+  iterationSummaryInt :: IntMap Int -> XErased -> Maybe Int;
+  iterationSummaryInt summaries expression = case expression of {
     XEAbs step (XEAbs argument body) ->
       if eqName step argument then Nothing else
-        iterationBody (M.delete compareName step (M.delete compareName argument summaries)) step argument body;
-    XEVar name -> M.lookup compareName name summaries;
+        iterationBodyInt (IM.delete (nameId step) (IM.delete (nameId argument) summaries)) step argument body;
+    XEVar name -> IM.lookup (nameId name) summaries;
     _ -> Nothing
   };
+  iterationSummary summaries expression = iterationSummaryInt (nameMapToIntMap summaries) expression;
   data IterationStep = IntegerTranslation Int | BooleanNegation;
   iterationStep expression = case expression of {
     XEAbs parameter body -> case applications body of {
@@ -3034,8 +3937,9 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> Nothing
   };
-  reduceIteration summaries expression = case applications expression of {
-    (,) (XEVar name) [callback,argument] -> case M.lookup compareName name summaries of {
+  reduceIterationInt :: IntMap Int -> XErased -> XErased;
+  reduceIterationInt summaries expression = case applications expression of {
+    (,) (XEVar name) [callback,argument] -> case IM.lookup (nameId name) summaries of {
       Nothing -> expression;
       Just count -> if count == 0 then argument else case iterationStep callback of {
         Just (IntegerTranslation amount) ->
@@ -3050,39 +3954,43 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> expression
   };
-  simplifyIterations summaries expression = case expression of {
-    XEAbs name body -> XEAbs name (simplifyIterations (M.delete compareName name summaries) body);
-    XEApp function argument -> reduceIteration summaries
-      (XEApp (simplifyIterations summaries function) (simplifyIterations summaries argument));
+  reduceIteration summaries expression = reduceIterationInt (nameMapToIntMap summaries) expression;
+  simplifyIterationsInt :: IntMap Int -> XErased -> XErased;
+  simplifyIterationsInt summaries expression = case expression of {
+    XEAbs name body -> XEAbs name (simplifyIterationsInt (IM.delete (nameId name) summaries) body);
+    XEApp function argument -> reduceIterationInt summaries
+      (XEApp (simplifyIterationsInt summaries function) (simplifyIterationsInt summaries argument));
     XELet name value body -> let {
-      normalized = simplifyIterations summaries value;
-      following = case iterationSummary summaries normalized of {
-        Just count -> M.insert compareName name count summaries;
-        Nothing -> M.delete compareName name summaries
+      normalized = simplifyIterationsInt summaries value;
+      following = case iterationSummaryInt summaries normalized of {
+        Just count -> IM.insert (nameId name) count summaries;
+        Nothing -> IM.delete (nameId name) summaries
       }
-    } in XELet name normalized (simplifyIterations following body);
+    } in XELet name normalized (simplifyIterationsInt following body);
     XELetRec bindings body -> let {
-      scope = L.foldl (\current entry -> M.delete compareName (L.fst entry) current) summaries bindings
-    } in XELetRec (L.map (\((,) name value) -> (,) name (simplifyIterations scope value)) bindings)
-      (simplifyIterations scope body);
-    XECase subject alternatives -> XECase (simplifyIterations summaries subject)
+      scope = L.foldlStrict (\current entry -> IM.delete (nameId (L.fst entry)) current) summaries bindings
+    } in XELetRec (L.map (\((,) name value) -> (,) name (simplifyIterationsInt scope value)) bindings)
+      (simplifyIterationsInt scope body);
+    XECase subject alternatives -> XECase (simplifyIterationsInt summaries subject)
       (L.map (\(XErasedAlternative pattern body) -> XErasedAlternative pattern
-        (simplifyIterations (L.foldl (\current name -> M.delete compareName name current)
+        (simplifyIterationsInt (L.foldlStrict (\current name -> IM.delete (nameId name) current)
           summaries (X.patternNames pattern)) body)) alternatives);
     _ -> expression
   };
+  simplifyIterations summaries expression = simplifyIterationsInt (nameMapToIntMap summaries) expression;
   -- Normalize one complete first-order integer expression before the checked
   -- optimizer copies its declaration spine. A summary retains its one demanded
   -- binder even when its coefficient wraps to zero. A unary field can pass
   -- through only a matching constructor and selector proven in this scope.
-  affineField facts expression = let {
-    child = affineField facts;
+  affineFieldInt :: IntMap UnaryConstructorUse -> XErased -> Maybe ((,,) XName Int Int);
+  affineFieldInt facts expression = let {
+    child = affineFieldInt facts;
     offset n arg = fmap (\((,,) name factor c) -> (,,) name factor (c + n)) (child arg);
     times n arg = fmap (\((,,) name factor c) -> (,,) name (factor * n) (c * n)) (child arg)
   } in case expression of {
     XEVar name -> Just ((,,) name 1 0);
-    XEApp (XEVar select) (XEApp (XEVar build) arg) -> case M.lookup compareName select facts of {
-      Just (SelectsField wanted) -> case M.lookup compareName build facts of {
+    XEApp (XEVar select) (XEApp (XEVar build) arg) -> case IM.lookup (nameId select) facts of {
+      Just (SelectsField wanted) -> case IM.lookup (nameId build) facts of {
         Just (BuildsField actual) -> if eqString wanted actual then child arg else Nothing;
         _ -> Nothing
       };
@@ -3106,6 +4014,7 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> Nothing
   };
+  affineField facts expression = affineFieldInt (nameMapToIntMap facts) expression;
   -- Shared checked declarations can contain erased identity coercions and
   -- local aliases. Resolve only aliases of the sole argument. Each alias RHS
   -- sees its outer scope, and a matching field return sees the pattern scope.
@@ -3146,8 +4055,9 @@ module Bootstrap.LLVM.Optimize where {
     } in position (arity - 1) (L.reverse parameters);
     _ -> Nothing
   };
-  projectApplication facts original = case applications original of {
-    (,) (XEVar name) arguments -> case M.lookup compareName name facts of {
+  projectApplicationInt :: IntMap UnaryConstructorUse -> XErased -> Maybe XErased;
+  projectApplicationInt facts original = case applications original of {
+    (,) (XEVar name) arguments -> case IM.lookup (nameId name) facts of {
       Just (ProjectsArgument arity index) -> case L.splitAt arity arguments of {
         (,) prefix rest -> if L.length prefix == arity then case L.drop index prefix of {
           (:) argument _ -> Just (L.foldl XEApp argument rest);
@@ -3158,6 +4068,7 @@ module Bootstrap.LLVM.Optimize where {
     };
     _ -> Nothing
   };
+  projectApplication facts original = projectApplicationInt (nameMapToIntMap facts) original;
   data ScopedInput a = OtherInput | LambdaInput XName a |
     LetInput XName a a | RecursiveInput XName a a | ApplicationInput a a;
   erasedScope term = case term of {
@@ -3175,11 +4086,15 @@ module Bootstrap.LLVM.Optimize where {
     XApp fn arg -> ApplicationInput fn arg;
     _ -> OtherInput
   };
-  foldScopedFields = foldScopedUsing erasedScope L.id foldKnownConstructor;
-  eraseScopedFields = foldScopedUsing typedScope X.erase foldTypedConstructor;
+  foldScopedFieldsInt = foldScopedUsingInt erasedScope L.id foldKnownConstructor;
+  eraseScopedFieldsInt = foldScopedUsingInt typedScope X.erase foldTypedConstructor;
+  foldScopedFields facts expression = foldScopedFieldsInt (nameMapToIntMap facts) expression;
+  eraseScopedFields facts expression = eraseScopedFieldsInt (nameMapToIntMap facts) expression;
+  foldScopedUsing inspect erase foldArgument facts expression =
+    foldScopedUsingInt inspect erase foldArgument (nameMapToIntMap facts) expression;
   -- Follow declaration scopes on the input representation. A successful
   -- constructor fold only erases fields that survive in the resulting term.
-  foldScopedUsing inspect erase foldArgument = let {
+  foldScopedUsingInt inspect erase foldArgument = let {
     visit facts expression = let { original = erase expression } in case inspect expression of {
       LetInput name value body -> let {
         normalized = visit facts value;
@@ -3188,107 +4103,114 @@ module Bootstrap.LLVM.Optimize where {
           Nothing -> scopedUnaryUse (erase value)
         };
         following = case role of {
-          Just found -> M.insert compareName name found facts;
-          Nothing -> M.delete compareName name facts
+          Just found -> IM.insert (nameId name) found facts;
+          Nothing -> IM.delete (nameId name) facts
         }
       } in XELet name normalized (visit following body);
       RecursiveInput name value body -> let { rhs = erase value } in case constructorFold name rhs of {
         Just rules -> XELetRec [(,) name rhs]
-          (visit (M.insert compareName name (FoldsConstructors rules) facts) body);
+          (visit (IM.insert (nameId name) (FoldsConstructors rules) facts) body);
         Nothing -> original
       };
-      LambdaInput name body -> XEAbs name (visit (M.delete compareName name facts) body);
-      ApplicationInput fn arg -> let {
-        affine = case affineField facts original of {
+      LambdaInput name body -> XEAbs name (visit (IM.delete (nameId name) facts) body);
+      ApplicationInput _ arg -> let {
+        affine = case affineFieldInt facts original of {
           Just ((,,) name factor offset) -> affineIntTerm name factor offset;
           Nothing -> original
         };
-        ordinary = case erase fn of {
-          XEVar name -> case M.lookup compareName name facts of {
+        ordinary = case original of {
+          XEApp (XEVar name) _ -> case IM.lookup (nameId name) facts of {
             Just (FoldsConstructors rules) -> L.fromMaybe original (foldArgument rules arg);
             _ -> affine
           };
           _ -> affine
         }
-      } in if M.null facts then original else L.fromMaybe ordinary (projectApplication facts original);
+      } in if IM.null facts then original else L.fromMaybe ordinary (projectApplicationInt facts original);
       OtherInput -> original
     }
   } in visit;
   -- This extra algebraic pass is for finite checked programs. Its rewrites
   -- introduce no binders and preserve evaluation of the single input value.
-  optimizeChecked expression = optimizeAfterFields (foldScopedFields M.empty expression);
-  optimizeCheckedTerm term = compactRecursiveArguments (optimizeAfterFields (eraseScopedFields M.empty term));
-  optimizeAfterFields expression = optimizeOwnedWith (optimizeLetSharing True (checkedIdentities M.empty))
-    (simplifyIterations M.empty (simplifyTranslations M.empty expression));
+  optimizeChecked expression = optimizeAfterFields (foldScopedFieldsInt IM.empty expression);
+  optimizeCheckedTerm term = compactRecursiveArguments (optimizeAfterFields (eraseScopedFieldsInt IM.empty term));
+  optimizeAfterFields expression = optimizeOwnedWith (optimizeLetSharing True (checkedIdentitiesInt IM.empty))
+    (simplifyIterationsInt IM.empty (simplifyTranslationsInt IM.empty expression));
   -- A translation evaluates its one Int input once and adds a constant in
   -- the language's wrapping Int64 ring. Retain every unknown/effectful body.
   -- Summaries follow resolved binder identities and never cross shadowing.
-  translationBody summaries parameter expression = case expression of {
+  translationBodyInt :: IntMap Int -> XName -> XErased -> Maybe Int;
+  translationBodyInt summaries parameter expression = case expression of {
     XEVar name -> if eqName name parameter then Just 0 else Nothing;
-    XEApp (XEVar name) value -> case M.lookup compareName name summaries of {
-      Just amount -> fmap (\rest -> amount + rest) (translationBody summaries parameter value);
+    XEApp (XEVar name) value -> case IM.lookup (nameId name) summaries of {
+      Just amount -> fmap (\rest -> amount + rest) (translationBodyInt summaries parameter value);
       Nothing -> Nothing
     };
     XEApp (XEApp (XEPrimitive PAddInt) value) (XEInt amount) ->
-      fmap (\rest -> rest + amount) (translationBody summaries parameter value);
+      fmap (\rest -> rest + amount) (translationBodyInt summaries parameter value);
     XEApp (XEApp (XEPrimitive PAddInt) (XEInt amount)) value ->
-      fmap (\rest -> amount + rest) (translationBody summaries parameter value);
+      fmap (\rest -> amount + rest) (translationBodyInt summaries parameter value);
     XEApp (XEApp (XEPrimitive PSubInt) value) (XEInt amount) ->
-      fmap (\rest -> rest - amount) (translationBody summaries parameter value);
+      fmap (\rest -> rest - amount) (translationBodyInt summaries parameter value);
     _ -> Nothing
   };
-  translationSummary summaries expression = case expression of {
-    XEAbs parameter body -> translationBody (M.delete compareName parameter summaries) parameter body;
-    XEVar name -> M.lookup compareName name summaries;
+  translationBody summaries parameter expression =
+    translationBodyInt (nameMapToIntMap summaries) parameter expression;
+  translationSummaryInt :: IntMap Int -> XErased -> Maybe Int;
+  translationSummaryInt summaries expression = case expression of {
+    XEAbs parameter body -> translationBodyInt (IM.delete (nameId parameter) summaries) parameter body;
+    XEVar name -> IM.lookup (nameId name) summaries;
     _ -> Nothing
   };
+  translationSummary summaries expression = translationSummaryInt (nameMapToIntMap summaries) expression;
   translated amount argument = if amount == 0 then argument
     else XEApp (XEApp (XEPrimitive PAddInt) argument) (XEInt amount);
-  simplifyTranslations summaries expression = case expression of {
-    XEAbs name body -> let { scope = M.delete compareName name summaries } in
-      XEAbs name (case translationBody scope name body of {
+  simplifyTranslationsInt :: IntMap Int -> XErased -> XErased;
+  simplifyTranslationsInt summaries expression = case expression of {
+    XEAbs name body -> let { scope = IM.delete (nameId name) summaries } in
+      XEAbs name (case translationBodyInt scope name body of {
         Just amount -> translated amount (XEVar name);
-        Nothing -> simplifyTranslations scope body
+        Nothing -> simplifyTranslationsInt scope body
       });
     XEApp function argument -> let {
-      value = simplifyTranslations summaries argument;
-      normalized = simplifyTranslations summaries function
+      value = simplifyTranslationsInt summaries argument;
+      normalized = simplifyTranslationsInt summaries function
     } in case normalized of {
-      XEVar name -> case M.lookup compareName name summaries of {
+      XEVar name -> case IM.lookup (nameId name) summaries of {
         Just amount -> translated amount value; Nothing -> XEApp normalized value
       };
       _ -> XEApp normalized value
     };
     XELet name value body -> let {
-      normalized = simplifyTranslations summaries value;
-      following = case translationSummary summaries normalized of {
-        Just amount -> M.insert compareName name amount summaries;
-        Nothing -> M.delete compareName name summaries
+      normalized = simplifyTranslationsInt summaries value;
+      following = case translationSummaryInt summaries normalized of {
+        Just amount -> IM.insert (nameId name) amount summaries;
+        Nothing -> IM.delete (nameId name) summaries
       }
-    } in XELet name normalized (simplifyTranslations following body);
+    } in XELet name normalized (simplifyTranslationsInt following body);
     XELetRec bindings body -> let {
-      scope = L.foldl (\current entry -> M.delete compareName (L.fst entry) current) summaries bindings
-    } in XELetRec (L.map (\((,) name value) -> (,) name (simplifyTranslations scope value)) bindings)
-      (simplifyTranslations scope body);
-    XECase subject alternatives -> XECase (simplifyTranslations summaries subject)
+      scope = L.foldlStrict (\current entry -> IM.delete (nameId (L.fst entry)) current) summaries bindings
+    } in XELetRec (L.map (\((,) name value) -> (,) name (simplifyTranslationsInt scope value)) bindings)
+      (simplifyTranslationsInt scope body);
+    XECase subject alternatives -> XECase (simplifyTranslationsInt summaries subject)
       (L.map (\(XErasedAlternative pattern body) -> XErasedAlternative pattern
-        (simplifyTranslations (L.foldl (\current name -> M.delete compareName name current)
+        (simplifyTranslationsInt (L.foldlStrict (\current name -> IM.delete (nameId name) current)
           summaries (X.patternNames pattern)) body)) alternatives);
     _ -> expression
   };
+  simplifyTranslations summaries expression = simplifyTranslationsInt (nameMapToIntMap summaries) expression;
   optimizeOwned :: XErased -> XErased;
   optimizeOwned = optimizeOwnedWith optimizeOwnedWork;
   optimizeOwnedWith work expression =
     case runFresh (work expression) (L.advanceIdentity 1 (maxIdentity expression)) of {
       (,) normalized seed ->
-        case runFresh (copy M.empty normalized) 0 of {
+        case runFresh (copyInt IM.empty normalized) 0 of {
           (,) result next -> result
         }
     };
   optimizeWork :: XErased -> Fresh XErased;
   optimizeWork expression =
     do {
-      unique <- copy M.empty expression;
+      unique <- copyInt IM.empty expression;
       clean <- identities unique;
       recursive <- fixedPoints clean;
       let {
@@ -3303,7 +4225,7 @@ module Bootstrap.LLVM.Optimize where {
   optimize expression =
     case runFresh (optimizeWork expression) (L.advanceIdentity 1 (maxIdentity expression)) of {
       (,) normalized seed ->
-        case runFresh (copy M.empty normalized) 0 of {
+        case runFresh (copyInt IM.empty normalized) 0 of {
           (,) result next -> result
         }
     }
