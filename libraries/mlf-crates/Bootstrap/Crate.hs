@@ -330,40 +330,42 @@ module Bootstrap.Crate where {
     };
   prepareCrate = prepareCrateUsing (Source.resolvedPlanParts Source.indexedRoute) compatibilityPlan (\mode external externalFrontend definition sources -> do {
     full <- Modules.resolveCrateDefinitionsWithFrontend mode external externalFrontend definition sources;
-    let { row item = CompilationModule (Modules.moduleIdentity (Modules.resolvedSource item))
+    let { row ((,) isFirst item) = CompilationModule (Modules.moduleIdentity (Modules.resolvedSource item))
             (Modules.resolvedContents item) (Modules.entryExpr full item) (Modules.resolvedExports mode item)
-            Modules.emptyFrontendMetadata;
-          inputs = CompilationModules (Modules.resolvedCrateBindings full) (map row (Modules.resolvedCrateModules full))
+            (if isFirst then Modules.resolvedCrateFrontend full else Modules.emptyFrontendMetadata);
+          resolvedRows = Modules.resolvedCrateModules full;
+          inputs = CompilationModules (Modules.resolvedCrateBindings full)
+            (map row (zip ((:) True (replicate (length resolvedRows) False)) resolvedRows))
             (Modules.resolvedCrateReach full)
     };
-    Right ((,) inputs (\ds cs instances ((,) lowered route) entry reach ->
+    Right ((,,) inputs (Modules.resolvedCrateNewtypes full) (\ds cs instances ((,) lowered route) entry reach ->
       PreparedCrate full ds cs instances lowered entry reach (Source.routePlan route)))
   });
-  compatibilityPlan conventions body graph imported ds cs instances closed scopes visibility = do {
-    (,) route legacy <- Source.sourcePlanFromBody conventions body graph imported ds cs instances closed scopes visibility;
+  compatibilityPlan newtypes conventions body graph imported ds cs instances closed scopes visibility = do {
+    (,) route legacy <- Source.sourcePlanFromBodyWithNewtypes newtypes conventions body graph imported ds cs instances closed scopes visibility;
     case route of {
       Source.LoweredRoute _ -> mapEither (\lowered -> (,) lowered route) legacy;
       Source.SourceRoute _ -> Right ((,) (case legacy of { Right lowered -> lowered; Left message -> panic message }) route)
     }
   };
-  prepareFileCrate finish = prepareCrateUsing Source.fileEdgePlanParts Source.filePlanFromBody (resolveFileCrate finish);
-  prepareFileCratePhased finish = prepareCratePhasedUsing Source.fileEdgePlanParts Source.filePlanFromBody (resolveFileCrate finish);
+  prepareFileCrate finish = prepareCrateUsing Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrate finish);
+  prepareFileCratePhased finish = prepareCratePhasedUsing Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrate finish);
   resolveFileCrate finish mode external externalFrontend definition sources = let {
     capture bindings source env exported renamed frontend = let {
       owner = Modules.moduleIdentity source;
       hasMain = any (\v -> eqString (Modules.valueName v) "main") (Modules.sourceValues source);
       entry = Modules.moduleEntryExpr bindings owner hasMain env renamed
     } in seq owner (seq hasMain (Right (CompilationModule owner renamed entry (Right exported) frontend)));
-    collect selected original bindings units _ = let {
+    collect selected original bindings units _ newtypes = let {
       reach = Modules.crateReach selected original;
       result = CompilationModules bindings units reach
-    } in seq (M.foldlWithKeyStrict (\_ name reachable -> seq name (seq (Set.size reachable) ())) () reach) ((,) result (finish result));
+    } in seq (M.foldlWithKeyStrict (\_ name reachable -> seq name (seq (Set.size reachable) ())) () reach) ((,,) result newtypes (finish result));
     run = Modules.resolveModuleRowsWithFrontend externalFrontend (Modules.resolveFileModuleUsingWithFrontend capture) collect
   } in Modules.resolveWithTermKeyUsing run mode external definition definition sources;
   prepareCrateUsing partsFor buildPlan resolve spec interfaces sources = mapLeft (\(CompileError _ message) -> message)
     (prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources);
   prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources = do {
-      (,) inputs@(CompilationModules table resolved ownedReach) complete <- mapLeft (CompileError ModuleResolution) (do {
+      (,,) inputs@(CompilationModules table resolved ownedReach) allNewtypes complete <- mapLeft (CompileError ModuleResolution) (do {
         traverseEither
           (\source ->
              ensure
@@ -489,7 +491,7 @@ module Bootstrap.Crate where {
               let { closeLocal = Surface.closeIndexedInstance (Surface.helperEdgeScope edges) };
               local <- traverseEither (\((,) metadata row) -> mapEither ((,) (fst (snd metadata))) (closeLocal (snd row)))
                 (zip localInstances localRows);
-              buildPlan conventions body (snd parts) imported allData allClasses (map snd instances)
+              buildPlan allNewtypes conventions body (snd parts) imported allData allClasses (map snd instances)
                 (append importedInstances local) valueScopes (map (\((,) owner _) -> candidates owner) instances)
             });
             Right

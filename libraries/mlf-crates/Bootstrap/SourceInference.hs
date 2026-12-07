@@ -1266,6 +1266,7 @@ module Bootstrap.SourceInference where {
   planNames plan = case planInventory plan of {
     Classes.ClassInventory _ _ _ _ _ _ _ names _ -> names
   };
+  planNewtypes plan = Classes.inventoryNewtypes (planInventory plan);
   sourceName ((,,) name _ _) = name;
   sourceRhs ((,,) _ _ rhs) = rhs;
   isCopied :: SExpr -> Bool;
@@ -1326,8 +1327,10 @@ module Bootstrap.SourceInference where {
     };
     body = do { groups <- sourceGroups; Surface.bindResolvedGroups SDeclScope (V.at indexed) (SConstructor "()") groups }
   } in (,) body graph;
-  filePlanFromBody = buildPlanFromBody (\_ _ _ _ plan graph -> plan graph);
-  sourcePlanFromBody conventions body makeGraph externals datatypes classes instances closedInstances = let {
+  filePlanFromBody = filePlanFromBodyWithNewtypes Set.empty;
+  filePlanFromBodyWithNewtypes newtypes = buildPlanFromBodyWithNewtypes newtypes (\_ _ _ _ plan graph -> plan graph);
+  sourcePlanFromBody = sourcePlanFromBodyWithNewtypes Set.empty;
+  sourcePlanFromBodyWithNewtypes newtypes conventions body makeGraph externals datatypes classes instances closedInstances = let {
     finish surface inventory count used plan graph = let {
       generation = Classes.inventoryDeclarations inventory;
       lowered = if Classes.plainSeparateBody conventions externals classes closedInstances surface
@@ -1335,9 +1338,10 @@ module Bootstrap.SourceInference where {
         else mapEither (\((,,) result _ _) -> result) (runFreshState (Classes.finishClassesBody inventory surface) count used);
       legacy = do { result <- lowered; Inference.collectLoweredDeclarations externals generation result }
     } in (,) (mapRoute plan graph) legacy
-  } in buildPlanFromBody finish conventions body makeGraph externals datatypes classes instances closedInstances;
-  buildPlanFromBody finish conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do {
-    prepared <- Classes.withClassScopesAndImports conventions externals (map fst closedInstances)
+  } in buildPlanFromBodyWithNewtypes newtypes finish conventions body makeGraph externals datatypes classes instances closedInstances;
+  buildPlanFromBody = buildPlanFromBodyWithNewtypes Set.empty;
+  buildPlanFromBodyWithNewtypes newtypes finish conventions body makeGraph externals datatypes classes instances closedInstances valueScopes instanceScopes = do {
+    prepared <- Classes.withClassScopesAndImportsWithNewtypes newtypes conventions externals (map fst closedInstances)
       valueScopes instanceScopes
       (SClassProgram datatypes classes (map snd closedInstances) body)
       (\surface inventory -> Fresh (\count used -> Right ((,,) ((,,,) surface inventory count used) count used)));

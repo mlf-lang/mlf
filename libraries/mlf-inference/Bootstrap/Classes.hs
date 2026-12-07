@@ -559,8 +559,10 @@ module Bootstrap.Classes where {
     withClassScopesAndImports M.empty externals instanceNames valueScopes instanceScopes original
       (\_ inventory -> action inventory);
   withClassScopesAndImports conventions externals instanceNames valueScopes instanceScopes original action =
+    withClassScopesAndImportsWithNewtypes S.empty conventions externals instanceNames valueScopes instanceScopes original action;
+  withClassScopesAndImportsWithNewtypes newtypes conventions externals instanceNames valueScopes instanceScopes original action =
     do {
-      surface <- Surface.lowerSurface (case original of {
+      surface <- Surface.lowerSurfaceWithNewtypes newtypes (case original of {
         SProgram ds body -> SClassProgram ds [] [] body;
         _ -> original
       });
@@ -569,7 +571,7 @@ module Bootstrap.Classes where {
           withValidatedClasses (Just ((,) externals instanceNames)) S.empty M.empty
             (Just instanceScopes) ds declarations instances body
             (\base classes -> do {
-              inventory <- prepareClassesWithHeaders (declaredHeaders body) conventions (Just ((,) externals instanceNames)) S.empty
+              inventory <- prepareClassesWithHeadersAndNewtypes newtypes (declaredHeaders body) conventions (Just ((,) externals instanceNames)) S.empty
                 valueScopes (Just instanceScopes) ds instances base classes;
               action body inventory
             });
@@ -612,17 +614,19 @@ module Bootstrap.Classes where {
     ClassSupports (Map String String) (Map String SType);
   data ClassSupports = ClassSupports ([] ((,,) String SAnnotation SExpr)) (Maybe Dependency.GeneratedTable)
     (Dependency.ValueScopes ([] ((,) EvidenceRole (V.Index Declaration)))) (Map String ([] String))
-    (Dependency.ValueScopes WantedScope) (IntMap DeferredMethod);
+    (Dependency.ValueScopes WantedScope) (IntMap DeferredMethod) (Set String);
   data DeferredMethod = DeferredMethod ([] (V.Index Declaration)) ([] TermRef)
     (IntMap ([] String) -> Fresh ((,,) String SAnnotation SExpr));
-  hasDeferredMethod (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods) _ _) i = IM.member (V.toInt i) methods;
-  deferredEdges (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods) _ _) i =
+  hasDeferredMethod (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods _) _ _) i = IM.member (V.toInt i) methods;
+  deferredEdges (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ methods _) _ _) i =
     case IM.lookup (V.toInt i) methods of {
       Just (DeferredMethod peers candidates _) -> (,) (I.fromList (map V.toInt peers)) candidates;
       Nothing -> (,) I.empty []
     };
-  supportDefinitions (ClassSupports defs _ _ _ _ _) = defs;
-  inventoryDeclarations (ClassInventory _ _ _ _ _ _ (ClassSupports _ table _ _ _ _) _ _) = table;
+  supportDefinitions (ClassSupports defs _ _ _ _ _ _) = defs;
+  inventoryDeclarations (ClassInventory _ _ _ _ _ _ (ClassSupports _ table _ _ _ _ _) _ _) = table;
+  inventoryNewtypes :: ClassInventory -> Set String;
+  inventoryNewtypes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ _ _ _ newtypes) _ _) = newtypes;
   withCheckedClassContracts read inventory = attachClassContracts True (\_ -> read) inventory;
   attachClassContracts checked reader inventory@(ClassInventory ds env infos scopes candidates methods supports names externals) =
     case Dependency.scopeContext scopes of {
@@ -632,7 +636,7 @@ module Bootstrap.Classes where {
           context = Just (Dependency.ClassContext table checked (reader table))
         } in ClassInventory ds env infos (Dependency.withScopeContext context scopes) candidates methods supports names externals
     };
-  inventoryWantedScopes (ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ wanted _) _ _) =
+  inventoryWantedScopes (ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ wanted _ _) _ _) =
     Dependency.withScopeContext (Dependency.scopeContext scopes) wanted;
   -- Compatibility callers supply named schemes. Admit their finite map once.
   withNamedClassContracts overloads protected = attachClassContracts False (\table -> let {
@@ -642,7 +646,7 @@ module Bootstrap.Classes where {
     };
     facts = M.foldlWithKeyStrict bind IM.empty overloads
   } in \i -> IM.lookup (V.toInt i) facts);
-  inventoryCandidateScopes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ scopes _ _ _) _ _) = scopes;
+  inventoryCandidateScopes (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ scopes _ _ _ _) _ _) = scopes;
   inventoryCandidateIds inventory i = fromMaybe [] (Dependency.scopeAt (inventoryCandidateScopes inventory) i);
   prepareClassesBody :: Maybe ((,) (Map String SType) ([] String)) ->
                         Set String -> Map String IntSet -> Maybe ([] IntSet) ->
@@ -677,7 +681,8 @@ module Bootstrap.Classes where {
     headers = visit IM.empty expression
   } in seq headers (\i -> IM.lookup (V.toInt i) headers);
   prepareClassesWithImports = prepareClassesWithHeaders (\_ -> Nothing);
-  prepareClassesWithHeaders signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
+  prepareClassesWithHeaders = prepareClassesWithHeadersAndNewtypes S.empty;
+  prepareClassesWithHeadersAndNewtypes newtypes signature conventions config imported valueIndices instanceIndices datatypes instances base classes =
     seq signature (do {
       entries <-
         mapM
@@ -848,7 +853,7 @@ module Bootstrap.Classes where {
         }
       };
       freshPure (ClassInventory (append datatypes dictionaries) ds infos valueScopes
-        globalCandidates baseMethodEnv (ClassSupports localBindings generation candidateIds conventions wantedScopes deferred) display externalSchemes)
+        globalCandidates baseMethodEnv (ClassSupports localBindings generation candidateIds conventions wantedScopes deferred newtypes) display externalSchemes)
     });
   lowerClassesBody :: Maybe ((,) (Map String SType) ([] String)) ->
                       Set String ->
@@ -868,7 +873,7 @@ module Bootstrap.Classes where {
   finishClassesBody :: ClassInventory -> SExpr ->
                        Fresh ((,) SProgram (Map String String));
   finishClassesBody (ClassInventory datatypes ds infos valueScopes globalCandidates
-                     baseMethodEnv (ClassSupports originalBindings generation _ conventions wantedScopes deferred) display externalSchemes) body =
+                     baseMethodEnv (ClassSupports originalBindings generation _ conventions wantedScopes deferred _) display externalSchemes) body =
     do {
       let { methodEnv = withImportedOverloads conventions externalSchemes baseMethodEnv };
       let { available = wantedIn generation (Just GlobalScope) globalCandidates };
@@ -980,7 +985,7 @@ module Bootstrap.Classes where {
     Nothing -> freshPure row
   };
   prepareMethodRows inventory local rows = case inventory of {
-    ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ _ deferred) _ _ -> let {
+    ClassInventory _ _ _ scopes _ _ (ClassSupports _ _ _ _ _ deferred _) _ _ -> let {
       read i = case IM.lookup (V.toInt i) local of {
         Just classes -> Right classes;
         Nothing -> case Dependency.scopeContract scopes i of {
@@ -1032,7 +1037,7 @@ module Bootstrap.Classes where {
   lowerUnsignedRootUsing directLocal duplicates references environmentNames owner
     inventory@(ClassInventory _ ds infos valueScopes _ baseMethodEnv _ _ _) overloads protected name original =
     do {
-      body <- freshLift (Surface.lowerExpressionWithData ds original);
+      body <- freshLift (Surface.lowerExpressionWithNewtypes (inventoryNewtypes inventory) ds original);
       candidates <- freshLift
         (case (case owner of { Nothing -> Dependency.lookupScope name valueScopes; Just i -> Dependency.scopeAt valueScopes i }) of {
           Nothing -> Left "source root has no authenticated definition scope";
@@ -1112,13 +1117,13 @@ module Bootstrap.Classes where {
             Right ((,) (map (\((,) i m) -> DeclRef i (Surface.valueName m)) owned) original)
           }
         });
-        surface <- freshLift (Surface.lowerExpressionWithData ds original);
+        surface <- freshLift (Surface.lowerExpressionWithNewtypes (inventoryNewtypes inventory) ds original);
         let { environment = M.union compareString overloads methods };
         let { declared = M.fromList compareString (map (\((,,) name annotation rhs) ->
           (,) name ((,) name (sourceDeclaredClasses annotation rhs))) members) };
         protection <- freshLift (traverseEither
           (\((,,) _ annotation rhs) -> do {
-            normalized <- Surface.lowerExpressionWithData ds rhs;
+            normalized <- Surface.lowerExpressionWithNewtypes (inventoryNewtypes inventory) ds rhs;
             Right ((case annotation of {
               Just (SAnnotation _ ty) -> managedType ty;
               Nothing -> False
@@ -1248,7 +1253,7 @@ module Bootstrap.Classes where {
     Either String (Map String Bool);
   inventoryProtection = inventoryProtectionWith Nothing;
   inventoryProtectionWith resolvedRefs (ClassInventory _ ds infos _ _ methods
-    (ClassSupports supports assigned _ _ _ _) _ externals)
+    (ClassSupports supports assigned _ _ _ _ newtypes) _ externals)
     importedProtection instances members = do {
       ensure (all (\name -> M.member compareString name importedProtection) (M.keys externals))
         "imported source protection inventory is incomplete";
@@ -1260,7 +1265,7 @@ module Bootstrap.Classes where {
         "source protection binding overlaps generated support";
       sourceNodes <- traverseEither
         (\((,,) name annotation rhs) -> do {
-          body <- Surface.lowerExpressionWithData ds rhs;
+          body <- Surface.lowerExpressionWithNewtypes newtypes ds rhs;
           Right ((,,) name (case annotation of {
             Nothing -> False; Just (SAnnotation _ ty) -> managedType ty
           }) ((:) body []))
@@ -1268,7 +1273,7 @@ module Bootstrap.Classes where {
       instanceNodes <- traverseEither
         (\((,) name instanceDecl) -> do {
           info <- lookupInfo infos (instanceClass instanceDecl);
-          bodies <- traverseEither (\method -> Surface.lowerExpressionWithData ds (snd method))
+          bodies <- traverseEither (\method -> Surface.lowerExpressionWithNewtypes newtypes ds (snd method))
             (instanceMethods instanceDecl);
           let { direct = case info of {
             Info declaration _ _ _ _ -> any (\method -> managedType (snd method))
@@ -1394,7 +1399,7 @@ module Bootstrap.Classes where {
     Just classes -> classes;
     Nothing -> case scheme ty of { (,,) _ ps _ -> map (\(SPredicate c _) -> c) ps }
   };
-  inventoryImportedClasses (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ conventions _ _) _ _) =
+  inventoryImportedClasses (ClassInventory _ _ _ _ _ _ (ClassSupports _ _ _ conventions _ _ _) _ _) =
     importedClasses conventions;
   selectCandidates :: [] String ->
                       [] ((,) EvidenceRole String) -> IntSet -> [] ((,) EvidenceRole String);
