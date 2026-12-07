@@ -6,8 +6,6 @@ module Package.Scheduler where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as S;
-  import qualified Bootstrap.Map as Map;
-  import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Host as Host;
   import qualified Bootstrap.Dependency as D;
   import qualified Bootstrap.IndexVec as V;
@@ -281,14 +279,6 @@ module Package.Scheduler where {
         ("invalid worker result: " ++ identity);
       ioReturn value
     };
-  checkedArtifactWith :: B.Builder -> String -> J.Json -> IO String;
-  checkedArtifactWith b identity result = do {
-    let { artifact = B.artifactPath result };
-    O.require (O.absolute artifact) "worker returned a relative artifact";
-    valid <- B.cachedValidActionResult b result;
-    O.require valid ("worker artifact failed validation: " ++ identity);
-    ioReturn (B.importPath result)
-  };
   checkedArtifact :: String -> J.Json -> IO String;
   checkedArtifact identity result = do {
     let { artifact = B.artifactPath result };
@@ -296,11 +286,6 @@ module Package.Scheduler where {
     valid <- B.validActionResult result;
     O.require valid ("worker artifact failed validation: " ++ identity);
     ioReturn (B.importPath result)
-  };
-  artifactOfWith :: B.Builder -> String -> String -> String -> IO String;
-  artifactOfWith b directory invocation identity = do {
-    value <- readResult directory invocation identity;
-    checkedArtifactWith b identity (J.get "result" value)
   };
   artifactOf directory invocation identity = do {
     value <- readResult directory invocation identity;
@@ -330,8 +315,8 @@ module Package.Scheduler where {
       [crate] -> do {
         O.require (S.eqList eqString (J.getStrings "dependencies" selected) [J.getText "crate" "" selected])
           "LLVM emission requires its declared target crate";
-        metadata <- B.cachedFileDigest b (crate ++ "/unit.mlfci");
-        object <- B.cachedFileDigest b (crate ++ "/unit.mlfco");
+        metadata <- fileDigest (crate ++ "/unit.mlfci");
+        object <- fileDigest (crate ++ "/unit.mlfco");
         let { identity = J.getText "identity" "" selected };
         if closed then B.emitCrateResult b identity crate metadata object
           else if ir then B.emitCrateResultUsing b identity crate metadata object (Just [])
@@ -358,21 +343,21 @@ module Package.Scheduler where {
               (J.values (J.getOr "modules" (J.Array []) job)) } in
     (:) (M.packagePath (M.rootPackage graph)) (S.concatMap files jobs);
   executeLLVMPlan :: B.Builder -> [] J.Json -> IO String;
-  executeLLVMPlan b jobs = B.withScheduleCache b (do {
+  executeLLVMPlan b jobs = do {
     let { run done job = do {
       dependencies <- S.mapM (\identity -> case S.lookup eqString identity done of {
         Nothing -> O.fatal ("missing target prerequisite: " ++ identity);
-        Just result -> checkedArtifactWith b identity result
+        Just result -> checkedArtifact identity result
       }) (J.getStrings "dependencies" job);
       result <- runCompileJob b job dependencies;
       ioReturn ((:) ((,) (jobId job) result) done)
     } };
     completed <- S.foldM run [] jobs;
     case completed of {
-      (:) ((,) identity result) _ -> checkedArtifactWith b identity result;
+      (:) ((,) identity result) _ -> checkedArtifact identity result;
       [] -> O.fatal "empty LLVM target plan"
     }
-  });
+  };
   -- The package supervisor and direct emlf builds run the same actions. They
   -- differ only in where their verified predecessor receipts come from.
   executeAction b gc dependency selected = do {
@@ -402,13 +387,13 @@ module Package.Scheduler where {
   splitJobs link jobs = S.map (\selected -> if isCompileJob selected
     then J.set "link-mode" (J.str link) selected else selected) jobs;
   executeSplitTarget :: B.Builder -> String -> J.Json -> Bool -> IO J.Json;
-  executeSplitTarget b name target native = B.withScheduleCache b (do {
+  executeSplitTarget b name target native = do {
     jobs <- planTarget b [] (request name target True);
     gc <- B.gcFlags b;
     let { run done selected = do {
       let { identity = jobId selected;
             dependency key = case S.lookup eqString key done of {
-              Just result -> checkedArtifactWith b key result;
+              Just result -> checkedArtifact key result;
               Nothing -> O.fatal ("missing target prerequisite: " ++ key)
             } };
       start <- Host.phaseClock;
@@ -422,7 +407,7 @@ module Package.Scheduler where {
       Just result -> ioReturn result;
       Nothing -> O.fatal "split plan did not assemble the requested target"
     }
-  });
+  };
   -- Reading every predecessor manifest is part of the worker contract even
   -- for non-crate actions. No worker infers readiness from file existence.
   worker contextPath invocation identity =
@@ -453,32 +438,15 @@ module Package.Scheduler where {
           B.Builder graph (J.get "config" context) directory (J.get "tools" context)
             (J.get "initial" context)
       };
-      b <- B.isolateBuffered base private;
-      outcome <-
-        O.catchAnyFatal
-          (executeAction b (J.get "gc" context) (artifactOfWith b directory invocation) selected);
-      case outcome of {
-        Left (O.FatalError message) ->
-          do {
-            B.flushReport b;
-            O.fatal message
-          };
-        Left (O.RawIOError error) ->
-          do {
-            B.flushReport b;
-            ioError error
-          };
-        Right result ->
-          do {
-            report <- B.flushAndReadReport b;
-            J.write (resultPath directory identity)
-              (B.info
-                 ((:) ((,) "complete" (J.Boolean True))
-                    ((:) ((,) "id" (J.str identity))
-                       ((:) ((,) "invocation_id" (J.str invocation))
-                          ((:) ((,) "result" result) ((:) ((,) "report" report) []))))))
-          }
-      }
+      b <- B.isolate base private;
+      result <- executeAction b (J.get "gc" context) (artifactOf directory invocation) selected;
+      report <- J.read (B.reportPath b);
+      J.write (resultPath directory identity)
+        (B.info
+           ((:) ((,) "complete" (J.Boolean True))
+              ((:) ((,) "id" (J.str identity))
+                 ((:) ((,) "invocation_id" (J.str invocation))
+                    ((:) ((,) "result" result) ((:) ((,) "report" report) []))))))
     };
   transportTask manager directory invocation timeout selected =
     let {
@@ -517,429 +485,187 @@ module Package.Scheduler where {
         "incompatible mlf-build-runner protocol (expected 1)";
       ioReturn identity
     };
-  mergeReportWith :: Bool -> B.Builder -> String -> J.Json -> IO ();
-  mergeReportWith emitModes b identity report =
+  mergeReport b identity report =
     S.mapM_
       (\((,) key value) ->
          if S.elem eqString key (O.words "commands builds crates releases codegen native_inputs dependency_modes")
          then S.mapM_ (\row -> do {
-                if emitModes && eqString key "dependency_modes"
-                then Mode.emit (B.savedDecision row)
-                else ioReturn ();
+                if eqString key "dependency_modes" then Mode.emit (B.savedDecision row) else ioReturn ();
                 B.record b key (J.set "job_id" (J.str identity) row)
               }) (J.values value)
          else ioReturn ())
       (J.items report);
-  mergeReport b identity report = mergeReportWith True b identity report;
-  secondsJson :: Int -> J.Json;
-  secondsJson ms =
-    let {
-      clamped = S.max 0 ms;
-      whole = quotInt clamped 1000;
-      frac = remInt clamped 1000;
-      pad = if frac < 10 then "00" else if frac < 100 then "0" else ""
-    } in
-    J.Number (showInt whole ++ ("." ++ (pad ++ showInt frac)));
-  taskJson :: String -> String -> Int -> Int -> Int -> J.Json;
-  taskJson identity state exitCode startedMs finishedMs =
-    B.info
-      ((:) ((,) "id" (J.str identity))
-         ((:) ((,) "state" (J.str state))
-            ((:) ((,) "exit_code" (J.num exitCode))
-               ((:) ((,) "pid" (J.num 0))
-                  ((:) ((,) "started_seconds" (secondsJson startedMs))
-                     ((:) ((,) "finished_seconds" (secondsJson finishedMs))
-                        ((:) ((,) "wall_seconds" (secondsJson (S.max 0 (finishedMs - startedMs))))
-                           ((:) ((,) "cpu_seconds" (secondsJson 0))
-                              ((:) ((,) "peak_rss_bytes" (J.num 0))
-                                 ((:) ((,) "aggregate_peak_rss_bytes" (J.num 0)) []))))))))));
-  propagateBlocked :: [] J.Json -> Set String -> Map String J.Json -> Map String J.Json;
-  propagateBlocked jobs blockedSet taskStates =
-    let {
-      step =
-        S.foldl
-          (\((,) changed ((,) bSet tMap)) row ->
-             let {
-               identity = jobId row
-             } in
-             if Map.member compareString identity tMap
-             then (,) changed ((,) bSet tMap)
-             else if S.any (\dep -> Set.member compareString dep bSet) (J.getStrings "dependencies" row)
-                  then (,) True
-                         ((,) (Set.insert compareString identity bSet)
-                            (Map.insert compareString identity (taskJson identity "blocked" 125 0 0) tMap))
-                  else (,) changed ((,) bSet tMap))
-          ((,) False ((,) blockedSet taskStates))
-          jobs
-    } in
-    case step of {
-      (,) True ((,) nextBlocked nextTasks) -> propagateBlocked jobs nextBlocked nextTasks;
-      (,) False ((,) _ nextTasks) ->
-        S.foldl
-          (\tMap row ->
-             let {
-               identity = jobId row
-             } in
-             if Map.member compareString identity tMap
-             then tMap
-             else Map.insert compareString identity (taskJson identity "cancelled" 125 0 0) tMap)
-          nextTasks
-          jobs
-    };
-  data InProcessState =
-    InProcessState
-      (Map String J.Json)
-      (Map String J.Json)
-      (Map String J.Json)
-      (Set String)
-      Int
-      Bool;
-  runInProcessLoop :: B.Builder -> J.Json -> String -> String -> [] J.Json ->
-    Int -> InProcessState -> IO InProcessState;
-  runInProcessLoop b gc directory invocation jobs t0 state@(InProcessState doneResults doneReports taskStates succeeded lastEnd failed) =
-    if failed || (Map.size taskStates == S.length jobs)
-    then ioReturn state
-    else case S.find
-                (\row ->
-                   S.not (Map.member compareString (jobId row) taskStates) &&
-                   S.all (\dep -> Set.member compareString dep succeeded)
-                     (J.getStrings "dependencies" row))
-                jobs of {
-           Nothing -> O.fatal "cyclic or unresolved build plan dependency";
-           Just selected ->
-             do {
-               let {
-                 identity = jobId selected;
-                 private = jobDirectory directory identity
-               };
-               s0 <- Host.phaseClock;
-               let {
-                 startedMs = S.max lastEnd (s0 - t0)
-               };
-               w <- B.isolateWithCache b private;
-               let {
-                 dependency key =
-                   case Map.lookup compareString key doneResults of {
-                     Just prev -> checkedArtifactWith w key prev;
-                     Nothing -> O.fatal ("missing target prerequisite: " ++ key)
-                   }
-               };
-               outcome <- O.catchAnyFatal (executeAction w gc dependency selected);
-               e0 <- Host.phaseClock;
-               let {
-                 finishedMs = S.max startedMs (e0 - t0)
-               };
-               case outcome of {
-                 Right result ->
-                   do {
-                     report <- B.flushAndReadReport w;
-                     J.write (resultPath directory identity)
-                       (B.info
-                          ((:) ((,) "complete" (J.Boolean True))
-                             ((:) ((,) "id" (J.str identity))
-                                ((:) ((,) "invocation_id" (J.str invocation))
-                                   ((:) ((,) "result" result) ((:) ((,) "report" report) []))))));
-                     runInProcessLoop b gc directory invocation jobs t0
-                       (InProcessState
-                          (Map.insert compareString identity result doneResults)
-                          (Map.insert compareString identity report doneReports)
-                          (Map.insert compareString identity
-                             (taskJson identity "succeeded" 0 startedMs finishedMs) taskStates)
-                          (Set.insert compareString identity succeeded)
-                          finishedMs
-                          False)
-                   };
-                 Left caught ->
-                   do {
-                     report <- B.flushAndReadReport w;
-                     let {
-                       errText =
-                         case caught of {
-                           O.FatalError message -> ("mlfpkg: " ++ (message ++ "\n"));
-                           O.RawIOError error -> (textFromChars (ioeGetErrorString error) ++ "\n")
-                         }
-                     };
-                     writeFile (private ++ "/worker.stderr") errText;
-                     let {
-                       withFailed =
-                         Map.insert compareString identity
-                           (taskJson identity "failed" 1 startedMs finishedMs)
-                           taskStates;
-                       finalTasks =
-                         propagateBlocked jobs (Set.insert compareString identity Set.empty) withFailed
-                     };
-                     ioReturn
-                       (InProcessState doneResults
-                          (Map.insert compareString identity report doneReports)
-                          finalTasks succeeded finishedMs True)
-                   }
-               }
-             }
-         };
-  executeInProcess :: B.Builder -> J.Json -> J.Json -> String -> String -> String -> String ->
-    [] J.Json -> [] J.Json -> IO ([] ((,) String String));
-  executeInProcess b helper gc directory invocation digest resultFile jobs requests =
-    do {
-      t0 <- Host.phaseClock;
-      InProcessState doneResults doneReports finalTasks _ lastEnd failed <-
-        runInProcessLoop b gc directory invocation jobs t0
-          (InProcessState Map.empty Map.empty Map.empty Set.empty 0 False);
-      tEnd <- Host.phaseClock;
-      let {
-        totalWall = S.max lastEnd (tEnd - t0);
-        maxParallel = if S.null jobs then 0 else 1;
-        orderedTasks = S.map (\row -> Map.get compareString (jobId row) finalTasks) jobs;
-        outcome =
-          B.info
-            ((:) ((,) "protocol_version" (J.num 1))
-               ((:) ((,) "invocation_id" (J.str invocation))
-                  ((:) ((,) "plan_digest" (J.str digest))
-                     ((:) ((,) "complete" (J.Boolean True))
-                        ((:) ((,) "exit_code" (J.num (if failed then 1 else 0)))
-                           ((:) ((,) "jobs" (J.num 1))
-                              ((:) ((,) "maximum_parallel_jobs" (J.num maxParallel))
-                                 ((:) ((,) "wall_seconds" (secondsJson totalWall))
-                                    ((:) ((,) "aggregate_peak_rss_bytes" (J.num 0))
-                                       ((:) ((,) "memory_sample_interval_seconds" (J.Number "0.05"))
-                                          ((:) ((,) "tasks" (J.Array orderedTasks)) [])))))))))))
-      };
-      J.write resultFile outcome;
-      B.record b "scheduler_results" outcome;
-      S.mapM_
-        (\row ->
-           case Map.lookup compareString (jobId row) doneReports of {
-             Just report -> mergeReportWith False b (jobId row) report;
-             Nothing -> ioReturn ()
-           })
-        jobs;
-      if failed
-      then do {
-             failures <-
-               S.mapM
-                 (\row ->
-                    if eqString (J.getText "state" "" row) "failed"
-                    then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
-                    else ioReturn "")
-                 orderedTasks;
-             O.fatal ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)))
-           }
-      else do {
-             actualHelper <- fileDigest (J.getText "path" "" helper);
-             O.require (eqString actualHelper (J.getText "sha256" "" helper))
-               "build runner changed during invocation";
-             S.mapM_
-               (\row ->
-                  do {
-                    let {
-                      identity = jobId row
-                    };
-                    case Map.lookup compareString identity doneResults of {
-                      Just res ->
-                        do {
-                          _ <- checkedArtifactWith b identity res;
-                          ioReturn ()
-                        };
-                      Nothing -> O.fatal ("invalid worker result: " ++ identity)
-                    }
-                  })
-               jobs;
-             S.mapM
-               (\selected ->
-                  do {
-                    let {
-                      name = J.getText "name" "" selected;
-                      assemblyId = ("assemble-" ++ requestKey selected)
-                    };
-                    artifact <-
-                      case Map.lookup compareString assemblyId doneResults of {
-                        Just res -> checkedArtifactWith b assemblyId res;
-                        Nothing -> artifactOfWith b directory invocation assemblyId
-                      };
-                    if J.getBool "publish" False selected
-                    then B.queuePublication b name artifact
-                    else ioReturn ();
-                    ioReturn ((,) (requestKey selected) artifact)
-                  })
-               requests
-           }
-    };
   -- A killed coordinator releases its lock before every descendant is reaped.
   -- Fresh paths keep late writes from those workers out of the next build.
   execute b buildExecutables libraryOnly requests =
-    B.withBufferedReport b
-      (B.withScheduleCache b
-         (do {
-         let {
-           limit = J.getText "jobs" "1" (B.config b)
-         };
-         let {
-           timeout = J.getText "timeout" "1800" (B.config b)
-         };
-         O.require (positive limit) "--jobs must be a positive integer";
-         O.require (positive timeout) "--timeout must be a positive integer";
-         helper <- runner b;
-         setEnv "MLF_BUILD_RUNNER" (J.getText "path" "" helper);
-         gc <- if S.null requests then ioReturn J.empty else B.gcFlags b;
-         let { strategy = hasStrategy (B.config b) };
-         O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target";
-         let { config = B.config b;
-               delegated = buildExecutables && S.not libraryOnly &&
-                 (eqString (J.getText "schedule" "split" config) "fused" ||
-                  eqString (J.getText "crate-layout" "multi" config) "single");
-               explicitNative = eqString (J.getText "link-mode" "" config) "native" };
-         O.require (S.not explicitNative || (B.supportsNativeCrates b &&
-           S.all (\selected -> S.null (J.items (B.pgoForTarget b (M.rootPackage (B.graph b))
-             (J.getText "name" "" selected)))) requests))
-           "native crate linking requires a compatible target without whole-program PGO";
-         if buildExecutables
-         then S.mapM_ (\selected -> B.record b "build_strategies"
-           (J.set "target" (J.get "name" selected) (effectiveStrategy b selected))) requests else ioReturn ();
-         planned <- if delegated then ioReturn (S.map (planJob b) requests) else do {
-           detailed <- planTargets b [] requests;
-           ioReturn (if J.has "link-mode" config then splitJobs (J.getText "link-mode" "" config) detailed else detailed)
-         };
-         let {
-           jobs =
-             if libraryOnly
-             then libraryJobs (B.graph b) (M.rootPackage (B.graph b)) J.empty
-             else planned
-         };
-         nonce <-
-           B.raw (B.directory b) ((:) (J.getText "path" "" helper) ((:) "--new-invocation-id" []));
-         O.require (B.validDigest (J.str (O.trim nonce)))
-           "build runner returned invalid invocation identity";
-         let {
-           directory = (B.directory b ++ ("/invocations/" ++ O.trim nonce))
-         };
-         present <- fileExists directory;
-         existing <- directoryExists directory;
-         O.require (S.not (present || existing)) "build runner reused an invocation identity";
-         O.mkdir directory;
-         S.mapM_ (\row -> O.mkdir (jobDirectory directory (jobId row))) jobs;
-         let {
-           context =
-             J.set "nonce" (J.str (O.trim nonce))
-               (B.info
-                  ((:) ((,) "format" (J.num 1))
-                     ((:) ((,) "graph" (graphJson (B.graph b)))
-                        ((:) ((,) "config" (B.config b))
-                           ((:) ((,) "tools" (B.tools b))
-                              ((:) ((,) "initial" (B.initial b))
-                                 ((:) ((,) "gc" gc) ((:) ((,) "jobs" (J.Array jobs)) []))))))))
-         };
-         let {
-           contextPath = (directory ++ "/context.json")
-         };
-         J.write contextPath context;
-         invocation <- fileDigest contextPath;
-         manager <- getExecutablePath;
-         let {
-           header =
-             (:) "MLF_BUILD_PLAN"
-               ((:) "1" ((:) invocation ((:) limit ((:) (showInt (S.length jobs)) []))))
-         };
-         let {
-           transport =
-             O.pack
-               (S.append header
-                  (S.concatMap (transportTask manager directory invocation timeout) jobs))
-         };
-         let {
-           planPath = (directory ++ "/plan.bin")
-         };
-         let {
-           resultFile = (directory ++ "/runner-result.json")
-         };
-         writeFile planPath transport;
-         digest <- fileDigest planPath;
-         B.record b "scheduler"
-           (J.set "invocation_id" (J.str invocation)
-              (B.info
-                 ((:) ((,) "helper" helper)
-                    ((:) ((,) "plan" (J.str planPath))
-                       ((:) ((,) "plan_digest" (J.str digest))
-                          ((:) ((,) "jobs" (J.Array jobs)) []))))));
-         if (readInt limit == 1) && S.not delegated
-         then executeInProcess b helper gc directory invocation digest resultFile jobs requests
-         else do {
-                code <-
-                  O.exec directory ((:) (J.getText "path" "" helper) ((:) planPath ((:) resultFile [])))
-                    ""
-                    (directory ++ "/runner.stdout")
-                    (directory ++ "/runner.stderr")
-                    (S.min 2147483647 ((readInt timeout * S.max 1 (S.length jobs)) + 60));
-                present <- fileExists resultFile;
-                O.require present ("build runner did not produce a result; see " ++ directory);
-                outcome <- J.read resultFile;
-                O.require
-                  (J.equal (J.get "protocol_version" outcome) (J.num 1) &&
-                   (J.getBool "complete" False outcome &&
-                    (eqString (J.getText "invocation_id" "" outcome) invocation &&
-                     (eqString (J.getText "plan_digest" "" outcome) digest &&
-                      J.equal (J.get "jobs" outcome) (J.num (readInt limit))))))
-                  "invalid or stale build runner result";
-                let {
-                  states = J.values (J.get "tasks" outcome)
-                };
-                O.require
-                  ((S.length states == S.length jobs) &&
-                   J.equal (J.stringArray (S.map jobId states)) (J.stringArray (S.map jobId jobs)))
-                  "incomplete or reordered build runner result";
-                B.record b "scheduler_results" outcome;
-                S.mapM_
-                  (\row ->
-                     do {
-                       let {
-                         identity = jobId row
-                       };
-                       reportPresent <- fileExists (jobDirectory directory identity ++ "/build-report.json");
-                       if reportPresent
-                       then do {
-                              report <- J.read (jobDirectory directory identity ++ "/build-report.json");
-                              mergeReport b identity report
-                            }
-                       else ioReturn ()
-                     })
-                  jobs;
-                failures <-
-                  S.mapM
-                    (\row ->
-                       if eqString (J.getText "state" "" row) "failed"
-                       then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
-                       else ioReturn "")
-                    states;
-                O.require
-                  ((code == 0) &&
-                   (J.equal (J.get "exit_code" outcome) (J.num 0) &&
-                    S.all
-                      (\row ->
-                         (eqString (J.getText "state" "" row) "succeeded" &&
-                          J.equal (J.get "exit_code" row) (J.num 0)))
-                      states))
-                  ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)));
-                actualHelper <- fileDigest (J.getText "path" "" helper);
-                O.require (eqString actualHelper (J.getText "sha256" "" helper))
-                  "build runner changed during invocation";
-                S.mapM_
-                  (\row ->
-                     do {
-                       ignored <- artifactOfWith b directory invocation (jobId row);
-                       ioReturn ()
-                     })
-                  jobs;
-                S.mapM
-                  (\selected ->
-                     do {
-                       let {
-                         name = J.getText "name" "" selected
-                       };
-                       artifact <- artifactOfWith b directory invocation ("assemble-" ++ requestKey selected);
-                       if J.getBool "publish" False selected
-                       then B.queuePublication b name artifact
-                       else ioReturn ();
-                       ioReturn ((,) (requestKey selected) artifact)
-                     })
-                  requests
-              }
-         }))
+    do {
+      let {
+        limit = J.getText "jobs" "1" (B.config b)
+      };
+      let {
+        timeout = J.getText "timeout" "1800" (B.config b)
+      };
+      O.require (positive limit) "--jobs must be a positive integer";
+      O.require (positive timeout) "--timeout must be a positive integer";
+      helper <- runner b;
+      setEnv "MLF_BUILD_RUNNER" (J.getText "path" "" helper);
+      gc <- if S.null requests then ioReturn J.empty else B.gcFlags b;
+      let { strategy = hasStrategy (B.config b) };
+      O.require (S.not (strategy && libraryOnly)) "a strategy build requires an executable target";
+      let { config = B.config b;
+            delegated = buildExecutables && S.not libraryOnly &&
+              (eqString (J.getText "schedule" "split" config) "fused" ||
+               eqString (J.getText "crate-layout" "multi" config) "single");
+            explicitNative = eqString (J.getText "link-mode" "" config) "native" };
+      O.require (S.not explicitNative || (B.supportsNativeCrates b &&
+        S.all (\selected -> S.null (J.items (B.pgoForTarget b (M.rootPackage (B.graph b))
+          (J.getText "name" "" selected)))) requests))
+        "native crate linking requires a compatible target without whole-program PGO";
+      if buildExecutables
+      then S.mapM_ (\selected -> B.record b "build_strategies"
+        (J.set "target" (J.get "name" selected) (effectiveStrategy b selected))) requests else ioReturn ();
+      planned <- if delegated then ioReturn (S.map (planJob b) requests) else do {
+        detailed <- planTargets b [] requests;
+        ioReturn (if J.has "link-mode" config then splitJobs (J.getText "link-mode" "" config) detailed else detailed)
+      };
+      let {
+        jobs =
+          if libraryOnly
+          then libraryJobs (B.graph b) (M.rootPackage (B.graph b)) J.empty
+          else planned
+      };
+      nonce <-
+        B.raw (B.directory b) ((:) (J.getText "path" "" helper) ((:) "--new-invocation-id" []));
+      O.require (B.validDigest (J.str (O.trim nonce)))
+        "build runner returned invalid invocation identity";
+      let {
+        directory = (B.directory b ++ ("/invocations/" ++ O.trim nonce))
+      };
+      present <- fileExists directory;
+      existing <- directoryExists directory;
+      O.require (S.not (present || existing)) "build runner reused an invocation identity";
+      O.mkdir directory;
+      S.mapM_ (\row -> O.mkdir (jobDirectory directory (jobId row))) jobs;
+      let {
+        context =
+          J.set "nonce" (J.str (O.trim nonce))
+            (B.info
+               ((:) ((,) "format" (J.num 1))
+                  ((:) ((,) "graph" (graphJson (B.graph b)))
+                     ((:) ((,) "config" (B.config b))
+                        ((:) ((,) "tools" (B.tools b))
+                           ((:) ((,) "initial" (B.initial b))
+                              ((:) ((,) "gc" gc) ((:) ((,) "jobs" (J.Array jobs)) []))))))))
+      };
+      let {
+        contextPath = (directory ++ "/context.json")
+      };
+      J.write contextPath context;
+      invocation <- fileDigest contextPath;
+      manager <- getExecutablePath;
+      let {
+        header =
+          (:) "MLF_BUILD_PLAN"
+            ((:) "1" ((:) invocation ((:) limit ((:) (showInt (S.length jobs)) []))))
+      };
+      let {
+        transport =
+          O.pack
+            (S.append header
+               (S.concatMap (transportTask manager directory invocation timeout) jobs))
+      };
+      let {
+        planPath = (directory ++ "/plan.bin")
+      };
+      let {
+        resultFile = (directory ++ "/runner-result.json")
+      };
+      writeFile planPath transport;
+      digest <- fileDigest planPath;
+      B.record b "scheduler"
+        (J.set "invocation_id" (J.str invocation)
+           (B.info
+              ((:) ((,) "helper" helper)
+                 ((:) ((,) "plan" (J.str planPath))
+                    ((:) ((,) "plan_digest" (J.str digest))
+                       ((:) ((,) "jobs" (J.Array jobs)) []))))));
+      code <-
+        O.exec directory ((:) (J.getText "path" "" helper) ((:) planPath ((:) resultFile [])))
+          ""
+          (directory ++ "/runner.stdout")
+          (directory ++ "/runner.stderr")
+          (S.min 2147483647 ((readInt timeout * S.max 1 (S.length jobs)) + 60));
+      present <- fileExists resultFile;
+      O.require present ("build runner did not produce a result; see " ++ directory);
+      outcome <- J.read resultFile;
+      O.require
+        (J.equal (J.get "protocol_version" outcome) (J.num 1) &&
+         (J.getBool "complete" False outcome &&
+          (eqString (J.getText "invocation_id" "" outcome) invocation &&
+           (eqString (J.getText "plan_digest" "" outcome) digest &&
+            J.equal (J.get "jobs" outcome) (J.num (readInt limit))))))
+        "invalid or stale build runner result";
+      let {
+        states = J.values (J.get "tasks" outcome)
+      };
+      O.require
+        ((S.length states == S.length jobs) &&
+         J.equal (J.stringArray (S.map jobId states)) (J.stringArray (S.map jobId jobs)))
+        "incomplete or reordered build runner result";
+      B.record b "scheduler_results" outcome;
+      S.mapM_
+        (\row ->
+           do {
+             let {
+               identity = jobId row
+             };
+             reportPresent <- fileExists (jobDirectory directory identity ++ "/build-report.json");
+             if reportPresent
+             then do {
+                    report <- J.read (jobDirectory directory identity ++ "/build-report.json");
+                    mergeReport b identity report
+                  }
+             else ioReturn ()
+           })
+        jobs;
+      failures <-
+        S.mapM
+          (\row ->
+             if eqString (J.getText "state" "" row) "failed"
+             then O.readOptional (jobDirectory directory (jobId row) ++ "/worker.stderr")
+             else ioReturn "")
+          states;
+      O.require
+        ((code == 0) &&
+         (J.equal (J.get "exit_code" outcome) (J.num 0) &&
+          S.all
+            (\row ->
+               (eqString (J.getText "state" "" row) "succeeded" &&
+                J.equal (J.get "exit_code" row) (J.num 0)))
+            states))
+        ("build actions failed; see " ++ (resultFile ++ ("\n" ++ S.concatStrings failures)));
+      actualHelper <- fileDigest (J.getText "path" "" helper);
+      O.require (eqString actualHelper (J.getText "sha256" "" helper))
+        "build runner changed during invocation";
+      S.mapM_
+        (\row ->
+           do {
+             ignored <- artifactOf directory invocation (jobId row);
+             ioReturn ()
+           })
+        jobs;
+      S.mapM
+        (\selected ->
+           do {
+             let {
+               name = J.getText "name" "" selected
+             };
+             artifact <- artifactOf directory invocation ("assemble-" ++ requestKey selected);
+             if J.getBool "publish" False selected
+             then B.queuePublication b name artifact
+             else ioReturn ();
+             ioReturn ((,) (requestKey selected) artifact)
+           })
+        requests
+    }
 }

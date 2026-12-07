@@ -7,10 +7,7 @@ module Package.Build where {
   import Bootstrap.Types;
   import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Std as S;
-  import qualified Bootstrap.Map as Map;
   import qualified Bootstrap.CrateArtifact as Artifact;
-  import qualified Bootstrap.ArtifactStorage as Storage;
-  import qualified Bootstrap.Bitstream as Bytes;
   import qualified Bootstrap.Host as Host;
   import qualified Package.OS as O;
   import qualified Package.Json as J;
@@ -18,67 +15,19 @@ module Package.Build where {
   import qualified Package.DependencyMode as Mode;
   import qualified Package.NativeArtifact as Native;
   import qualified Package.Release as R;
-  data ReportBuffer = ReportBuffer Bool (Maybe J.Json);
-  data CachedNative = CachedNative String J.Json J.Json;
-  data ScheduleCache =
-    ScheduleCache
-      (Map String String)
-      (Map String J.Json)
-      (Map String Artifact.CrateInterface)
-      (Map String Bool)
-      (Map String ((,) String String))
-      (Map String CachedNative);
-  emptyScheduleCache :: ScheduleCache;
-  emptyScheduleCache =
-    ScheduleCache Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty;
-  data Builder =
-    Builder M.PackageGraph J.Json String J.Json J.Json |
-    ActiveBuilder M.PackageGraph J.Json String J.Json J.Json
-      (STArray IOWorld ReportBuffer) (STArray IOWorld (Maybe ScheduleCache));
+  data Builder = Builder M.PackageGraph J.Json String J.Json J.Json;
   config :: Builder -> J.Json;
-  config b =
-    case b of {
-      Builder _ c _ _ _ -> c;
-      ActiveBuilder _ c _ _ _ _ _ -> c
-    };
+  config (Builder _ c _ _ _) = c;
   graph :: Builder -> M.PackageGraph;
-  graph b =
-    case b of {
-      Builder g _ _ _ _ -> g;
-      ActiveBuilder g _ _ _ _ _ _ -> g
-    };
+  graph (Builder g _ _ _ _) = g;
   directory :: Builder -> String;
-  directory b =
-    case b of {
-      Builder _ _ d _ _ -> d;
-      ActiveBuilder _ _ d _ _ _ _ -> d
-    };
+  directory (Builder _ _ d _ _) = d;
   cacheDirectory :: Builder -> String;
   cacheDirectory b = J.getText "cache-dir" (directory b ++ "/cache") (config b);
   tools :: Builder -> J.Json;
-  tools b =
-    case b of {
-      Builder _ _ _ t _ -> t;
-      ActiveBuilder _ _ _ t _ _ _ -> t
-    };
+  tools (Builder _ _ _ t _) = t;
   initial :: Builder -> J.Json;
-  initial b =
-    case b of {
-      Builder _ _ _ _ s -> s;
-      ActiveBuilder _ _ _ _ s _ _ -> s
-    };
-  reportSlot :: Builder -> Maybe (STArray IOWorld ReportBuffer);
-  reportSlot b =
-    case b of {
-      Builder _ _ _ _ _ -> Nothing;
-      ActiveBuilder _ _ _ _ _ slot _ -> Just slot
-    };
-  cacheSlot :: Builder -> Maybe (STArray IOWorld (Maybe ScheduleCache));
-  cacheSlot b =
-    case b of {
-      Builder _ _ _ _ _ -> Nothing;
-      ActiveBuilder _ _ _ _ _ _ slot -> Just slot
-    };
+  initial (Builder _ _ _ _ s) = s;
   root :: Builder -> String;
   root b = M.packageRoot (M.rootPackage (graph b));
   compiler :: Builder -> String;
@@ -87,502 +36,11 @@ module Package.Build where {
   clang b = J.getText "path" "" (J.get "clang" (tools b));
   reportPath :: Builder -> String;
   reportPath b = (directory b ++ "/build-report.json");
-  readReport :: Builder -> IO J.Json;
-  readReport b =
-    case reportSlot b of {
-      Nothing -> J.read (reportPath b);
-      Just slot ->
-        do {
-          state <- stToIO (readSTArray slot 0);
-          case state of {
-            ReportBuffer _ (Just doc) -> ioReturn doc;
-            ReportBuffer _ Nothing -> J.read (reportPath b)
-          }
-        }
-    };
   record :: Builder -> String -> J.Json -> IO ();
   record b key value =
-    case reportSlot b of {
-      Nothing ->
-        do {
-          report <- J.read (reportPath b);
-          J.write (reportPath b) (J.add key value report)
-        };
-      Just slot ->
-        do {
-          state <- stToIO (readSTArray slot 0);
-          case state of {
-            ReportBuffer _ (Just doc) ->
-              stToIO (writeSTArray slot 0 (ReportBuffer True (Just (J.add key value doc))));
-            ReportBuffer _ Nothing ->
-              do {
-                report <- J.read (reportPath b);
-                J.write (reportPath b) (J.add key value report)
-              }
-          }
-        }
-    };
-  flushReport :: Builder -> IO ();
-  flushReport b =
-    case reportSlot b of {
-      Nothing -> ioReturn ();
-      Just slot ->
-        do {
-          state <- stToIO (readSTArray slot 0);
-          case state of {
-            ReportBuffer True (Just doc) ->
-              do {
-                J.write (reportPath b) doc;
-                stToIO (writeSTArray slot 0 (ReportBuffer False (Just doc)))
-              };
-            _ -> ioReturn ()
-          }
-        }
-    };
-  flushAndReadReport :: Builder -> IO J.Json;
-  flushAndReadReport b =
-    case reportSlot b of {
-      Nothing -> J.read (reportPath b);
-      Just slot ->
-        do {
-          state <- stToIO (readSTArray slot 0);
-          case state of {
-            ReportBuffer True (Just doc) ->
-              do {
-                J.write (reportPath b) doc;
-                stToIO (writeSTArray slot 0 (ReportBuffer False (Just doc)));
-                ioReturn doc
-              };
-            ReportBuffer False (Just doc) -> ioReturn doc;
-            ReportBuffer _ Nothing -> J.read (reportPath b)
-          }
-        }
-    };
-  withBufferedReport :: forall a. Builder -> IO a -> IO a;
-  withBufferedReport b action =
-    case reportSlot b of {
-      Nothing -> action;
-      Just slot ->
-        do {
-          state <- stToIO (readSTArray slot 0);
-          case state of {
-            ReportBuffer _ (Just _) -> action;
-            ReportBuffer _ Nothing ->
-              do {
-                doc <- J.read (reportPath b);
-                stToIO (writeSTArray slot 0 (ReportBuffer False (Just doc)));
-                result <- O.catchAnyFatal action;
-                after <- stToIO (readSTArray slot 0);
-                case after of {
-                  ReportBuffer True (Just updated) -> J.write (reportPath b) updated;
-                  _ -> ioReturn ()
-                };
-                stToIO (writeSTArray slot 0 (ReportBuffer False Nothing));
-                case result of {
-                  Right value -> ioReturn value;
-                  Left (O.FatalError message) -> O.fatal message;
-                  Left (O.RawIOError error) -> ioError error
-                }
-              }
-          }
-        }
-    };
-  withScheduleCache :: forall a. Builder -> IO a -> IO a;
-  withScheduleCache b action =
-    case cacheSlot b of {
-      Nothing -> action;
-      Just slot ->
-        do {
-          existing <- stToIO (readSTArray slot 0);
-          case existing of {
-            Just _ -> action;
-            Nothing ->
-              do {
-                stToIO (writeSTArray slot 0 (Just emptyScheduleCache));
-                result <- O.catchAnyFatal action;
-                stToIO (writeSTArray slot 0 Nothing);
-                case result of {
-                  Right value -> ioReturn value;
-                  Left (O.FatalError message) -> O.fatal message;
-                  Left (O.RawIOError error) -> ioError error
-                }
-              }
-          }
-        }
-    };
-  withFreshScheduleCache :: forall a. Builder -> IO a -> IO a;
-  withFreshScheduleCache b action =
-    case cacheSlot b of {
-      Nothing -> action;
-      Just slot ->
-        do {
-          stToIO (writeSTArray slot 0 (Just emptyScheduleCache));
-          result <- O.catchAnyFatal action;
-          stToIO (writeSTArray slot 0 Nothing);
-          case result of {
-            Right value -> ioReturn value;
-            Left (O.FatalError message) -> O.fatal message;
-            Left (O.RawIOError error) -> ioError error
-          }
-        }
-    };
-  keepNotPrefix :: forall v. String -> Map String v -> Map String v;
-  keepNotPrefix prefix table =
-    let {
-      slash = (prefix ++ "/")
-    } in
-    Map.fromList compareString
-      (S.filter (\((,) key _) -> S.not (eqString key prefix || O.starts slash key))
-         (Map.toList table));
-  evictCachePrefix :: Builder -> String -> IO ();
-  evictCachePrefix b prefix =
-    case cacheSlot b of {
-      Nothing -> ioReturn ();
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> ioReturn ();
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              stToIO
-                (writeSTArray slot 0
-                   (Just
-                      (ScheduleCache (keepNotPrefix prefix digests) (keepNotPrefix prefix jsons)
-                         (keepNotPrefix prefix ifaces) (keepNotPrefix prefix closures)
-                         (keepNotPrefix prefix sources) (keepNotPrefix prefix natives))))
-          }
-        }
-    };
-  seedArtifactCache :: Builder -> String -> J.Json -> IO ();
-  seedArtifactCache b destination stamp =
-    case cacheSlot b of {
-      Nothing -> ioReturn ();
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> ioReturn ();
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              do {
-                let {
-                  nextDigests =
-                    case J.get "files" stamp of {
-                      J.Object entries ->
-                        S.foldl
-                          (\acc ((,) rel value) ->
-                             case value of {
-                               J.String h ->
-                                 if validDigest value
-                                 then Map.insert compareString (destination ++ ("/" ++ rel)) h acc
-                                 else acc;
-                               _ -> acc
-                             })
-                          digests
-                          entries;
-                      _ -> digests
-                    };
-                  nextJsons = Map.insert compareString (destination ++ "/artifact.json") stamp jsons
-                };
-                stToIO
-                  (writeSTArray slot 0
-                     (Just (ScheduleCache nextDigests nextJsons ifaces closures sources natives)))
-              }
-          }
-        }
-    };
-  cachedFileDigestMaybe :: Builder -> String -> IO (Maybe String);
-  cachedFileDigestMaybe b path =
-    let {
-      direct =
-        do {
-          present <- fileExists path;
-          if present
-          then do {
-                 digest <- fileDigest path;
-                 ioReturn (if validDigest (J.str digest) then Just digest else Nothing)
-               }
-          else ioReturn Nothing
-        }
-    } in
-    case cacheSlot b of {
-      Nothing -> direct;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> direct;
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              case Map.lookup compareString path digests of {
-                Just digest -> ioReturn (Just digest);
-                Nothing ->
-                  do {
-                    present <- fileExists path;
-                    if S.not present
-                    then ioReturn Nothing
-                    else do {
-                           digest <- fileDigest path;
-                           if validDigest (J.str digest)
-                           then do {
-                                  stToIO
-                                    (writeSTArray slot 0
-                                       (Just
-                                          (ScheduleCache
-                                             (Map.insert compareString path digest digests)
-                                             jsons ifaces closures sources natives)));
-                                  ioReturn (Just digest)
-                                }
-                           else ioReturn Nothing
-                         }
-                  }
-              }
-          }
-        }
-    };
-  cachedFileDigest :: Builder -> String -> IO String;
-  cachedFileDigest b path =
-    case cacheSlot b of {
-      Nothing -> fileDigest path;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> fileDigest path;
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              case Map.lookup compareString path digests of {
-                Just digest -> ioReturn digest;
-                Nothing ->
-                  do {
-                    digest <- fileDigest path;
-                    if validDigest (J.str digest)
-                    then stToIO
-                           (writeSTArray slot 0
-                              (Just
-                                 (ScheduleCache (Map.insert compareString path digest digests)
-                                    jsons ifaces closures sources natives)))
-                    else ioReturn ();
-                    ioReturn digest
-                  }
-              }
-          }
-        }
-    };
-  cachedDigestFile :: Builder -> String -> IO (Either String String);
-  cachedDigestFile b path =
     do {
-      found <- cachedFileDigestMaybe b path;
-      case found of {
-        Just digest -> ioReturn (Right digest);
-        Nothing ->
-          do {
-            present <- fileExists path;
-            ioReturn
-              (Left
-                 (if present
-                  then ("cannot hash artifact file: " ++ path)
-                  else ("missing artifact file: " ++ path)))
-          }
-      }
-    };
-  cachedReadJsonMaybe :: Builder -> String -> IO (Maybe J.Json);
-  cachedReadJsonMaybe b path =
-    case cacheSlot b of {
-      Nothing -> readProofJson path;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> readProofJson path;
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              case Map.lookup compareString path jsons of {
-                Just value -> ioReturn (Just value);
-                Nothing ->
-                  do {
-                    parsed <- readProofJson path;
-                    case parsed of {
-                      Nothing -> ioReturn Nothing;
-                      Just value ->
-                        do {
-                          stToIO
-                            (writeSTArray slot 0
-                               (Just
-                                  (ScheduleCache digests (Map.insert compareString path value jsons)
-                                     ifaces closures sources natives)));
-                          ioReturn (Just value)
-                        }
-                    }
-                  }
-              }
-          }
-        }
-    };
-  cachedReadJsonEither :: Builder -> String -> IO (Either String J.Json);
-  cachedReadJsonEither b path =
-    case cacheSlot b of {
-      Nothing -> Native.readJson path;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> Native.readJson path;
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              case Map.lookup compareString path jsons of {
-                Just value -> ioReturn (Right value);
-                Nothing ->
-                  do {
-                    parsed <- Native.readJson path;
-                    case parsed of {
-                      Left message -> ioReturn (Left message);
-                      Right value ->
-                        do {
-                          stToIO
-                            (writeSTArray slot 0
-                               (Just
-                                  (ScheduleCache digests (Map.insert compareString path value jsons)
-                                     ifaces closures sources natives)));
-                          ioReturn (Right value)
-                        }
-                    }
-                  }
-              }
-          }
-        }
-    };
-  cachedReadJson :: Builder -> String -> IO J.Json;
-  cachedReadJson b path =
-    case cacheSlot b of {
-      Nothing -> J.read path;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> J.read path;
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              case Map.lookup compareString path jsons of {
-                Just value -> ioReturn value;
-                Nothing ->
-                  do {
-                    value <- J.read path;
-                    stToIO
-                      (writeSTArray slot 0
-                         (Just
-                            (ScheduleCache digests (Map.insert compareString path value jsons)
-                               ifaces closures sources natives)));
-                    ioReturn value
-                  }
-              }
-          }
-        }
-    };
-  cachedReadInterface :: Builder -> String -> IO (Either String Artifact.CrateInterface);
-  cachedReadInterface b path =
-    case cacheSlot b of {
-      Nothing -> Artifact.readInterface path;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> Artifact.readInterface path;
-            Just (ScheduleCache digests jsons ifaces closures sources natives) ->
-              case Map.lookup compareString path ifaces of {
-                Just iface -> ioReturn (Right iface);
-                Nothing ->
-                  do {
-                    decoded <- Artifact.readInterface path;
-                    case decoded of {
-                      Left message -> ioReturn (Left message);
-                      Right iface ->
-                        do {
-                          stToIO
-                            (writeSTArray slot 0
-                               (Just
-                                  (ScheduleCache digests jsons
-                                     (Map.insert compareString path iface ifaces)
-                                     closures sources natives)));
-                          ioReturn (Right iface)
-                        }
-                    }
-                  }
-              }
-          }
-        }
-    };
-  cachedLoadInterfaces :: Builder -> [] String -> IO (Either String ([] ((,) String Artifact.CrateInterface)));
-  cachedLoadInterfaces b paths =
-    Artifact.loadGraphReading Nothing (cachedReadInterface b) [] [] paths;
-  cachedSourceMeta :: Builder -> String -> IO ((,) String String);
-  cachedSourceMeta b path =
-    let {
-      compute =
-        do {
-          raw <- Storage.readRaw path;
-          (,) hash text <-
-            case raw of {
-              Right bytes ->
-                do {
-                  decoded <- Bytes.strictUtf8 Storage.maxBytes bytes;
-                  case decoded of {
-                    Right content ->
-                      do {
-                        digest <- byteArrayDigest bytes;
-                        ioReturn ((,) digest content)
-                      };
-                    Left _ ->
-                      do {
-                        digest <- fileDigest path;
-                        content <- readFile path;
-                        ioReturn ((,) digest content)
-                      }
-                  }
-                };
-              Left _ ->
-                do {
-                  digest <- fileDigest path;
-                  content <- readFile path;
-                  ioReturn ((,) digest content)
-                }
-            };
-          syntax <-
-            case Lexer.sourceSyntax path text of {
-              Left error -> O.fatal error;
-              Right value -> ioReturn (Lexer.sourceSyntaxName value)
-            };
-          ioReturn ((,) hash syntax)
-        }
-    } in
-    case cacheSlot b of {
-      Nothing -> compute;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> compute;
-            Just (ScheduleCache _ _ _ _ sources _) ->
-              case Map.lookup compareString path sources of {
-                Just pair -> ioReturn pair;
-                Nothing ->
-                  do {
-                    pair@((,) hash _) <- compute;
-                    after <- stToIO (readSTArray slot 0);
-                    case after of {
-                      Just (ScheduleCache d2 j2 i2 c2 s2 n2) ->
-                        let {
-                          d3 =
-                            if validDigest (J.str hash)
-                            then Map.insert compareString path hash d2
-                            else d2
-                        } in
-                        stToIO
-                          (writeSTArray slot 0
-                             (Just
-                                (ScheduleCache d3 j2 i2 c2
-                                   (Map.insert compareString path pair s2) n2)));
-                      Nothing -> ioReturn ()
-                    };
-                    ioReturn pair
-                  }
-              }
-          }
-        }
+      report <- J.read (reportPath b);
+      J.write (reportPath b) (J.add key value report)
     };
   recordDependencyMode b stage decision = do {
     let { value = J.set "stage" (J.str stage) (Mode.json decision) };
@@ -603,23 +61,19 @@ module Package.Build where {
   obj1 k v = J.Object ((:) ((,) k v) []);
   obj2 :: String -> J.Json -> String -> J.Json -> J.Json;
   obj2 k v l w = J.Object ((:) ((,) k v) ((:) ((,) l w) []));
-  hashFilesUsing :: (String -> IO String) -> [] String -> IO J.Json;
-  hashFilesUsing digest paths =
+  hashFiles :: [] String -> IO J.Json;
+  hashFiles paths =
     do {
       rows <-
         S.mapM
           (\path ->
              do {
-               hash <- digest path;
+               hash <- fileDigest path;
                ioReturn ((,) path (J.str hash))
              })
           (S.sortBy compareString (S.nubBy eqString paths));
       ioReturn (J.Object rows)
     };
-  hashFilesWith :: Builder -> [] String -> IO J.Json;
-  hashFilesWith b = hashFilesUsing (cachedFileDigest b);
-  hashFiles :: [] String -> IO J.Json;
-  hashFiles = hashFilesUsing fileDigest;
   tool :: String -> IO J.Json;
   tool name =
     do {
@@ -942,10 +396,8 @@ module Package.Build where {
       let { toolchain = case nativeTarget of {
               Left reason -> J.set "native-crate-unavailable" (J.str reason) identity;
               Right target -> J.set "native-crate-target" target identity
-            } };
-      rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing));
-      cSlot <- stToIO (newSTArray 1 Nothing);
-      let { b = ActiveBuilder g (config baseBuilder) buildDirectory toolchain snapshot rSlot cSlot };
+            };
+            b = Builder g (config baseBuilder) buildDirectory toolchain snapshot };
       J.write (reportPath b)
         (J.set "cache_directory" (J.str cache)
            (info
@@ -962,40 +414,18 @@ module Package.Build where {
   -- Workers inherit the coordinator's resolved graph and input snapshot. Each
   -- action gets its own report, command numbering and fingerprint scratch files.
   -- Only the coordinator merges these reports or publishes executable names.
-  initialWorkerReport :: J.Json;
-  initialWorkerReport =
-    info
-      ((:) ((,) "complete" (J.Boolean False))
-         ((:) ((,) "commands" (J.Array [])) ((:) ((,) "builds" (J.Array [])) [])));
   isolate :: Builder -> String -> IO Builder;
   isolate b path =
     do {
       O.mkdir (path ++ "/commands");
-      rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing));
-      cSlot <- stToIO (newSTArray 1 Nothing);
       let {
-        worker = ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot
+        worker = Builder (graph b) (config b) path (tools b) (initial b)
       };
-      J.write (reportPath worker) initialWorkerReport;
+      J.write (reportPath worker)
+        (info
+           ((:) ((,) "complete" (J.Boolean False))
+              ((:) ((,) "commands" (J.Array [])) ((:) ((,) "builds" (J.Array [])) []))));
       ioReturn worker
-    };
-  isolateBuffered :: Builder -> String -> IO Builder;
-  isolateBuffered b path =
-    do {
-      rSlot <- stToIO (newSTArray 1 (ReportBuffer True (Just initialWorkerReport)));
-      cSlot <- stToIO (newSTArray 1 (Just emptyScheduleCache));
-      ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot)
-    };
-  isolateWithCache :: Builder -> String -> IO Builder;
-  isolateWithCache b path =
-    do {
-      rSlot <- stToIO (newSTArray 1 (ReportBuffer True (Just initialWorkerReport)));
-      cSlot <-
-        case cacheSlot b of {
-          Just shared -> ioReturn shared;
-          Nothing -> stToIO (newSTArray 1 (Just emptyScheduleCache))
-        };
-      ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot)
     };
   reportKeys :: [] String;
   reportKeys =
@@ -1006,14 +436,13 @@ module Package.Build where {
       reportKeys;
   mergeReports :: Builder -> [] Builder -> IO ();
   mergeReports b workers =
-    withBufferedReport b
-      (S.mapM_
-         (\worker ->
-            do {
-              saved <- readReport worker;
-              mergeReport b saved
-            })
-         workers);
+    S.mapM_
+      (\worker ->
+         do {
+           saved <- J.read (reportPath worker);
+           mergeReport b saved
+         })
+      workers;
   artifactPath :: J.Json -> String;
   artifactPath result = J.getText "artifact" "" result;
   -- Released roots keep their canonical installed paths so a directly selected
@@ -1023,8 +452,7 @@ module Package.Build where {
   capture :: Builder -> String -> [] String -> String -> String -> IO String;
   capture b cwd argv input output =
     do {
-      O.mkdir (directory b ++ "/commands");
-      report <- readReport b;
+      report <- J.read (reportPath b);
       let {
         stem =
           (directory b ++ ("/commands/" ++ showInt (S.length (J.values (J.get "commands" report)))))
@@ -1036,27 +464,15 @@ module Package.Build where {
         errors = (stem ++ ".stderr")
       };
       code <- O.exec cwd argv input result errors (readInt (J.getText "timeout" "1800" (config b)));
-      recordedStdout <-
-        if (code /= 0) && S.not (eqString output "")
-        then do {
-               let {
-                 saved = (stem ++ ".stdout")
-               };
-               present <- fileExists result;
-               if present then O.copy result saved else writeFile saved "";
-               ioReturn saved
-             }
-        else ioReturn result;
       record b "commands"
         (info
            ((:) ((,) "argv" (J.stringArray argv))
               ((:) ((,) "cwd" (J.str cwd))
                  ((:) ((,) "exit_code" (J.num code))
-                    ((:) ((,) "stdout" (J.str recordedStdout))
+                    ((:) ((,) "stdout" (J.str result))
                        ((:) ((,) "stderr" (J.str errors)) []))))));
       if (code /= 0)
       then do {
-             flushReport b;
              error <- readFile errors;
              O.fatal
                ("command failed (" ++
@@ -1140,19 +556,17 @@ module Package.Build where {
         (windowsFiles b)
     };
   fingerprint :: Builder -> J.Json -> IO String;
-  fingerprint _ value =
-    let {
-      payload =
-        (J.render
-           (obj2 "semantic-schema"
-              (J.str (Lexer.frontendSemanticVersion ++ ("/" ++ Lexer.builtinInterfaceVersion)))
-              "value"
-              value) ++
-         "\n")
-    } in
-    ioBind (byteArrayFromString payload) byteArrayDigest;
-  validFilesWith :: (String -> IO (Maybe String)) -> String -> J.Json -> IO Bool;
-  validFilesWith digest destination saved =
+  fingerprint b value =
+    do {
+      J.write (directory b ++ "/fingerprint.json")
+        (obj2 "semantic-schema"
+           (J.str (Lexer.frontendSemanticVersion ++ ("/" ++ Lexer.builtinInterfaceVersion)))
+           "value"
+           value);
+      fileDigest (directory b ++ "/fingerprint.json")
+    };
+  validFiles :: String -> J.Json -> IO Bool;
+  validFiles destination saved =
     do {
       checks <-
         S.mapM
@@ -1165,66 +579,45 @@ module Package.Build where {
                    (O.drivePath path || S.elem eqString ".." (O.split 47 (O.normalize path))))
                then ioReturn False
                else do {
-                      found <- digest (destination ++ ("/" ++ path));
-                      case found of {
-                        Just actual -> ioReturn (eqString actual (J.text (S.snd entry)));
-                        Nothing -> ioReturn False
-                      }
+                      present <- fileExists (destination ++ ("/" ++ path));
+                      if present
+                      then do {
+                             actual <- fileDigest (destination ++ ("/" ++ path));
+                             ioReturn (eqString actual (J.text (S.snd entry)))
+                           }
+                      else ioReturn False
                     }
              })
           (J.items saved);
       ioReturn (S.not (S.null checks) && S.and checks)
     };
-  validFiles :: String -> J.Json -> IO Bool;
-  validFiles =
-    validFilesWith
-      (\path ->
-         do {
-           present <- fileExists path;
-           if present
-           then do {
-                  actual <- fileDigest path;
-                  ioReturn (Just actual)
-                }
-           else ioReturn Nothing
-         });
-  cachedValidFiles :: Builder -> String -> J.Json -> IO Bool;
-  cachedValidFiles b = validFilesWith (cachedFileDigestMaybe b);
-  cacheValidWith :: (String -> IO (Maybe J.Json)) -> (String -> IO (Maybe String)) ->
-    String -> String -> IO Bool;
-  cacheValidWith readStamp digest destination key =
-    do {
-      parsed <- readStamp (destination ++ "/artifact.json");
-      case parsed of {
-        Nothing -> ioReturn False;
-        Just value ->
-          case value of {
-            J.Object _ ->
-              if J.equal (J.get "key" value) (J.str key)
-              then case J.get "files" value of {
-                     J.Object _ -> validFilesWith digest destination (J.get "files" value);
-                     _ -> ioReturn False
-                   }
-              else ioReturn False;
-            _ -> ioReturn False
-          }
-      }
-    };
   cacheValid :: String -> String -> IO Bool;
-  cacheValid =
-    cacheValidWith readProofJson
-      (\path ->
-         do {
-           present <- fileExists path;
-           if present
-           then do {
-                  actual <- fileDigest path;
-                  ioReturn (Just actual)
-                }
-           else ioReturn Nothing
-         });
-  cachedCacheValid :: Builder -> String -> String -> IO Bool;
-  cachedCacheValid b = cacheValidWith (cachedReadJsonMaybe b) (cachedFileDigestMaybe b);
+  cacheValid destination key =
+    do {
+      let {
+        stamp = (destination ++ "/artifact.json")
+      };
+      present <- fileExists stamp;
+      if S.not present
+      then ioReturn False
+      else do {
+             text <- readFile stamp;
+             case J.parse text of {
+               Left _ -> ioReturn False;
+               Right value ->
+                 case value of {
+                   J.Object _ ->
+                     if J.equal (J.get "key" value) (J.str key)
+                     then case J.get "files" value of {
+                            J.Object _ -> validFiles destination (J.get "files" value);
+                            _ -> ioReturn False
+                          }
+                     else ioReturn False;
+                   _ -> ioReturn False
+                 }
+             }
+           }
+    };
   cached :: Builder -> String -> J.Json -> (String -> IO ()) -> IO String;
   cached b kind inputs action = cachedChecked b kind inputs (\_ -> ioReturn True) action;
   cachedChecked :: Builder ->
@@ -1259,18 +652,16 @@ module Package.Build where {
                        (String -> IO ()) -> String -> String -> IO J.Json;
   cachedWhileLocked b kind inputs validate action key destination =
     do {
-      ownValid <- cachedCacheValid b destination key;
+      ownValid <- cacheValid destination key;
       reusable <- if ownValid then validate destination else ioReturn False;
       if reusable
       then ioReturn ()
       else do {
-             evictCachePrefix b destination;
              putErr ("Building " ++ (kind ++ "\n"));
              work <- temporaryDirectory (directory b) (destination ++ ".work-");
              -- A rejected compile must neither publish a partial artifact nor
              -- retain a lock in a caller that recovers and continues testing.
              catchIOError (action work) (\error -> do {
-               evictCachePrefix b work;
                O.remove work;
                ioError error
              });
@@ -1284,18 +675,12 @@ module Package.Build where {
                     })
                  paths;
              O.require (S.not (S.null hashes)) (kind ++ " produced no artifacts");
-             let {
-               stampDoc =
-                 info
-                   ((:) ((,) "key" (J.str key))
-                      ((:) ((,) "inputs" inputs) ((:) ((,) "files" (J.Object hashes)) [])))
-             };
-             J.write (work ++ "/artifact.json") stampDoc;
+             J.write (work ++ "/artifact.json")
+               (info
+                  ((:) ((,) "key" (J.str key))
+                     ((:) ((,) "inputs" inputs) ((:) ((,) "files" (J.Object hashes)) []))));
              O.remove destination;
-             O.move work destination;
-             evictCachePrefix b work;
-             evictCachePrefix b destination;
-             seedArtifactCache b destination stampDoc
+             O.move work destination
            };
       let {
         row =
@@ -1303,7 +688,7 @@ module Package.Build where {
             ((:) ((,) "kind" (J.str kind))
                ((:) ((,) "key" (J.str key)) ((:) ((,) "cached" (J.Boolean reusable)) [])))
       };
-      stamp <- cachedReadJson b (destination ++ "/artifact.json");
+      stamp <- J.read (destination ++ "/artifact.json");
       record b "builds" row;
       ioReturn
         (J.set "artifact" (J.str destination)
@@ -1335,48 +720,6 @@ module Package.Build where {
              validDependencyFiles saved
            }
     };
-  cachedValidCrateClosure :: Builder -> String -> IO Bool;
-  cachedValidCrateClosure b destination =
-    case cacheSlot b of {
-      Nothing -> validCrateClosure destination;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> validCrateClosure destination;
-            Just (ScheduleCache _ _ _ closures _ _) ->
-              case Map.lookup compareString destination closures of {
-                Just True -> ioReturn True;
-                _ ->
-                  do {
-                    parsed <- cachedReadJsonMaybe b (destination ++ "/dependency-files.json");
-                    case parsed of {
-                      Nothing -> ioReturn False;
-                      Just saved ->
-                        do {
-                          ok <- cachedValidDependencyFiles b saved;
-                          if ok
-                          then do {
-                                 after <- stToIO (readSTArray slot 0);
-                                 case after of {
-                                   Just (ScheduleCache d j i c s n) ->
-                                     stToIO
-                                       (writeSTArray slot 0
-                                          (Just
-                                             (ScheduleCache d j i
-                                                (Map.insert compareString destination True c) s n)));
-                                   Nothing -> ioReturn ()
-                                 };
-                                 ioReturn True
-                               }
-                          else ioReturn False
-                        }
-                    }
-                  }
-              }
-          }
-        }
-    };
   validDigest value =
     case value of {
       J.String digest ->
@@ -1400,8 +743,7 @@ module Package.Build where {
          S.all (\((,) path digest) -> (Host.absolutePath path && validDigest digest)) entries);
       _ -> False
     };
-  validDependencyFilesWith :: (String -> IO (Maybe String)) -> J.Json -> IO Bool;
-  validDependencyFilesWith digest saved =
+  validDependencyFiles saved =
     case saved of {
       J.Object entries ->
         do {
@@ -1412,11 +754,13 @@ module Package.Build where {
                    S.mapM
                      (\((,) path expected) ->
                         do {
-                          found <- digest path;
-                          case found of {
-                            Nothing -> ioReturn False;
-                            Just actual -> ioReturn (J.equal expected (J.str actual))
-                          }
+                          present <- fileExists path;
+                          if S.not present
+                          then ioReturn False
+                          else do {
+                                 actual <- fileDigest path;
+                                 ioReturn (J.equal expected (J.str actual))
+                               }
                         })
                      entries;
                  ioReturn (S.and matches)
@@ -1424,21 +768,6 @@ module Package.Build where {
         };
       _ -> ioReturn False
     };
-  validDependencyFiles saved =
-    validDependencyFilesWith
-      (\path ->
-         do {
-           present <- fileExists path;
-           if S.not present
-           then ioReturn Nothing
-           else do {
-                  actual <- fileDigest path;
-                  ioReturn (Just actual)
-                }
-         })
-      saved;
-  cachedValidDependencyFiles :: Builder -> J.Json -> IO Bool;
-  cachedValidDependencyFiles b saved = validDependencyFilesWith (cachedFileDigestMaybe b) saved;
   -- A diamond may name one verified file repeatedly, but conflicting SHA256
   -- claims must never be combined into a proof. Reject malformed receipts too.
   mergeDependencyProof left right =
@@ -1483,29 +812,27 @@ module Package.Build where {
         };
       _ -> False
     };
-  verifiedDependencyProofUsing :: (String -> IO (Maybe J.Json)) -> (String -> String -> IO Bool) ->
-    (String -> IO Bool) -> (String -> IO String) -> String -> IO J.Json;
-  verifiedDependencyProofUsing readJsonFile checkCache checkClosure digest artifact =
+  verifiedDependencyProof artifact =
     do {
-      saved <- readJsonFile (artifact ++ "/artifact.json");
+      saved <- readProofJson (artifact ++ "/artifact.json");
       case saved of {
         Nothing -> ioReturn J.empty;
         Just stamp ->
           if S.not (Host.absolutePath artifact && validProofStamp artifact stamp)
           then ioReturn J.empty
           else do {
-                 ownValid <- checkCache artifact (O.base artifact);
+                 ownValid <- cacheValid artifact (O.base artifact);
                  if S.not ownValid
                  then ioReturn J.empty
                  else do {
-                        receipt <- readJsonFile (artifact ++ "/dependency-files.json");
+                        receipt <- readProofJson (artifact ++ "/dependency-files.json");
                         case receipt of {
                           Nothing -> ioReturn J.empty;
                           Just transitive ->
                             if S.not (validDependencyShape transitive)
                             then ioReturn J.empty
                             else do {
-                                   closureValid <- checkClosure artifact;
+                                   closureValid <- validCrateClosure artifact;
                                    if S.not closureValid
                                    then ioReturn J.empty
                                    else do {
@@ -1513,7 +840,7 @@ module Package.Build where {
                                             files = J.get "files" stamp
                                           };
                                           receiptHash <-
-                                            digest (artifact ++ "/dependency-files.json");
+                                            fileDigest (artifact ++ "/dependency-files.json");
                                           if S.not
                                                (J.equal (J.get "dependency-files.json" files)
                                                   (J.str receiptHash))
@@ -1534,49 +861,29 @@ module Package.Build where {
                }
       }
     };
-  verifiedDependencyProofWith :: Builder -> String -> IO J.Json;
-  verifiedDependencyProofWith b =
-    verifiedDependencyProofUsing (cachedReadJsonMaybe b) (cachedCacheValid b)
-      (cachedValidCrateClosure b) (cachedFileDigest b);
-  verifiedDependencyProof :: String -> IO J.Json;
-  verifiedDependencyProof =
-    verifiedDependencyProofUsing readProofJson cacheValid validCrateClosure fileDigest;
   -- Check every claimed path, including transitive paths outside the
   -- metadata graph we are about to consume. A changed proof falls back to
   -- independent decoding rather than authorizing a stale cached check.
-  dependencyProofsUsing :: (String -> IO J.Json) -> (J.Json -> IO Bool) -> [] String -> IO J.Json;
-  dependencyProofsUsing verifyProof checkFiles artifacts =
+  dependencyProofs artifacts =
     do {
-      saved <- S.mapM verifyProof artifacts;
+      saved <- S.mapM verifiedDependencyProof artifacts;
       case S.foldEither mergeDependencyProof J.empty saved of {
         Left message -> O.fatal message;
         Right proof ->
           do {
-            guarded <- checkFiles proof;
+            guarded <- validDependencyFiles proof;
             ioReturn (if guarded then proof else J.empty)
           }
       }
     };
-  dependencyProofsWith :: Builder -> [] String -> IO J.Json;
-  dependencyProofsWith b =
-    dependencyProofsUsing (verifiedDependencyProofWith b) (cachedValidDependencyFiles b);
-  dependencyProofs :: [] String -> IO J.Json;
-  dependencyProofs = dependencyProofsUsing verifiedDependencyProof validDependencyFiles;
-  provenCrateFilesUsing :: (J.Json -> IO Bool) -> J.Json -> String -> IO Bool;
-  provenCrateFilesUsing checkFiles proof metadata =
+  provenCrateFiles proof metadata =
     let {
       object = Artifact.objectPath metadata
     } in
     if S.not (validDependencyShape proof && (J.has metadata proof && J.has object proof))
     then ioReturn False
-    else checkFiles (obj2 metadata (J.get metadata proof) object (J.get object proof));
-  provenCrateFilesWith :: Builder -> J.Json -> String -> IO Bool;
-  provenCrateFilesWith b = provenCrateFilesUsing (cachedValidDependencyFiles b);
-  provenCrateFiles :: J.Json -> String -> IO Bool;
-  provenCrateFiles = provenCrateFilesUsing validDependencyFiles;
-  checkCrateObjectsUsing :: (J.Json -> String -> IO Bool) -> String -> J.Json ->
-    [] ((,) String Artifact.CrateInterface) -> IO ((,) Bool J.Json);
-  checkCrateObjectsUsing checkProven ownMetadata proof interfaces =
+    else validDependencyFiles (obj2 metadata (J.get metadata proof) object (J.get object proof));
+  checkCrateObjects ownMetadata proof interfaces =
     do {
       checked <-
         S.mapM
@@ -1585,7 +892,7 @@ module Package.Build where {
                reused <-
                  if eqString metadata ownMetadata
                  then ioReturn False
-                 else checkProven proof metadata;
+                 else provenCrateFiles proof metadata;
                if reused
                then ioReturn ((,) True True)
                else do {
@@ -1616,26 +923,16 @@ module Package.Build where {
       };
       ioReturn ((,) (S.all S.fst checked) report)
     };
-  checkCrateObjectsWith :: Builder -> String -> J.Json -> [] ((,) String Artifact.CrateInterface) ->
-    IO ((,) Bool J.Json);
-  checkCrateObjectsWith b = checkCrateObjectsUsing (provenCrateFilesWith b);
-  checkCrateObjects :: String -> J.Json -> [] ((,) String Artifact.CrateInterface) ->
-    IO ((,) Bool J.Json);
-  checkCrateObjects = checkCrateObjectsUsing provenCrateFiles;
-  saveCrateClosureUsing :: ([] String -> IO (Either String ([] ((,) String Artifact.CrateInterface)))) ->
-    ([] String -> IO J.Json) ->
-    (String -> J.Json -> [] ((,) String Artifact.CrateInterface) -> IO ((,) Bool J.Json)) ->
-    ([] String -> IO J.Json) -> String -> [] String -> IO ();
-  saveCrateClosureUsing loadIfaces loadProofs checkObjects hashAll destination directArtifacts =
+  saveCrateClosure destination directArtifacts =
     do {
-      loaded <- loadIfaces ((:) (destination ++ "/unit.mlfci") []);
+      loaded <- Artifact.loadInterfaces ((:) (destination ++ "/unit.mlfci") []);
       case loaded of {
         Left message -> O.fatal ("invalid generated crate dependency closure: " ++ message);
         Right interfaces ->
           do {
-            proof <- loadProofs directArtifacts;
+            proof <- dependencyProofs directArtifacts;
             ownMetadata <- canonicalPath (destination ++ "/unit.mlfci");
-            boundValueShared2 <- checkObjects ownMetadata proof interfaces;
+            boundValueShared2 <- checkCrateObjects ownMetadata proof interfaces;
             case boundValueShared2 of {
               (,) checked validation ->
                 do {
@@ -1647,7 +944,7 @@ module Package.Build where {
                       S.filter (\((,) path _) -> S.not (eqString path ownMetadata)) interfaces
                   };
                   hashes <-
-                    hashAll
+                    hashFiles
                       (S.concatMap
                          (\((,) path _) -> (:) path ((:) (Artifact.objectPath path) []))
                          dependencies);
@@ -1658,13 +955,6 @@ module Package.Build where {
           }
       }
     };
-  saveCrateClosureWith :: Builder -> String -> [] String -> IO ();
-  saveCrateClosureWith b =
-    saveCrateClosureUsing (cachedLoadInterfaces b) (dependencyProofsWith b)
-      (checkCrateObjectsWith b) (hashFilesWith b);
-  saveCrateClosure :: String -> [] String -> IO ();
-  saveCrateClosure =
-    saveCrateClosureUsing Artifact.loadInterfaces dependencyProofs checkCrateObjects hashFiles;
   -- Keep declaration identities in the immutable compiler query report. Build
   -- actions repeatedly read their own report, so embed only the bounded summary.
   crateQuerySummary saved =
@@ -1713,7 +1003,13 @@ module Package.Build where {
         S.mapM
           (\m ->
              do {
-               (,) hash syntax <- cachedSourceMeta b (M.moduleSource m);
+               hash <- fileDigest (M.moduleSource m);
+               text <- readFile (M.moduleSource m);
+               syntax <-
+                 case Lexer.sourceSyntax (M.moduleSource m) text of {
+                   Left error -> O.fatal error;
+                   Right value -> ioReturn (Lexer.sourceSyntaxName value)
+                 };
                ioReturn
                  ((,) (M.moduleName m)
                     (J.set "syntax" (J.str syntax)
@@ -1724,8 +1020,8 @@ module Package.Build where {
         S.mapM
           (\artifact ->
              do {
-               metadata <- cachedFileDigest b (artifact ++ "/unit.mlfci");
-               object <- cachedFileDigest b (artifact ++ "/unit.mlfco");
+               metadata <- fileDigest (artifact ++ "/unit.mlfci");
+               object <- fileDigest (artifact ++ "/unit.mlfco");
                ioReturn
                  (info
                     ((:) ((,) "path" (J.str (artifact ++ "/unit.mlfci")))
@@ -1767,7 +1063,7 @@ module Package.Build where {
       O.mkdir queries;
       O.mkdir (O.parent builtin);
       result <-
-        cachedCheckedResult b ("crate " ++ identity) inputs (cachedValidCrateClosure b)
+        cachedCheckedResult b ("crate " ++ identity) inputs validCrateClosure
           (\work ->
              do {
                let {
@@ -1797,8 +1093,7 @@ module Package.Build where {
                          [compiler b, "build", "--emit", "checked", work ++ "/crate.spec", "-o", work ++ "/unit"] "" "";
                        ioReturn ()
                      };
-                     Just slot -> do {
-                       scratch <- lazyScratch b slot;
+                     Just scratch -> do {
                        symbol <- nativeSymbol b identity;
                        options <- libraryRequestOptions scratch symbol J.empty;
                        ignored <- capture b work (S.concat [
@@ -1835,8 +1130,7 @@ module Package.Build where {
                       O.require present ("compiler did not produce crate artifact " ++ extension)
                     })
                  (O.words ".mlfci .mlfco .queries");
-               evictCachePrefix b (O.parent builtin);
-               saveCrateClosureWith b work dependencies;
+               saveCrateClosure work dependencies;
                detailed <- J.read (work ++ "/unit.queries");
                J.write (work ++ "/unit.query-summary.json") (crateQuerySummary detailed);
                O.remove (work ++ "/crate.spec")
@@ -1844,8 +1138,8 @@ module Package.Build where {
       let {
         artifact = artifactPath result
       };
-      saved <- cachedReadJson b (artifact ++ "/unit.query-summary.json");
-      validation <- cachedReadJson b (artifact ++ "/unit.validation.json");
+      saved <- J.read (artifact ++ "/unit.query-summary.json");
+      validation <- J.read (artifact ++ "/unit.validation.json");
       let {
         reused = J.getBool "cached" False result
       };
@@ -1898,39 +1192,16 @@ module Package.Build where {
   -- ordinary artifact receipt so workers and final validation use one contract.
   -- Materialization still runs on a cache hit to verify the pinned producer
   -- bundle and repair any damaged installed dependency before receipt reuse.
-  lazyScratch :: Builder -> STArray IOWorld (Maybe String) -> IO String;
-  lazyScratch b slot =
-    do {
-      existing <- stToIO (readSTArray slot 0);
-      case existing of {
-        Just path -> ioReturn path;
-        Nothing ->
-          do {
-            path <- temporaryDirectory (directory b) (directory b ++ "/retained-library-");
-            stToIO (writeSTArray slot 0 (Just path));
-            ioReturn path
-          }
-      }
-    };
-  cleanupLazyScratch :: STArray IOWorld (Maybe String) -> IO ();
-  cleanupLazyScratch slot =
-    do {
-      existing <- stToIO (readSTArray slot 0);
-      case existing of {
-        Just path -> O.remove path;
-        Nothing -> ioReturn ()
-      }
-    };
   libraryResult :: Builder -> M.Package -> [] String -> Bool -> IO J.Json;
   libraryResult = libraryResultIn Nothing True;
   libraryResultUsing prime b p dependencies noPrelude =
     if prime && supportsNativeCrates b && S.not (M.isRelease p) &&
        J.getBool "compiler-retained-library" False (tools b)
     then do {
-      slot <- stToIO (newSTArray 1 Nothing);
-      result <- catchIOError (libraryResultIn (Just slot) prime b p dependencies noPrelude)
-        (\error -> do { cleanupLazyScratch slot; ioError error });
-      cleanupLazyScratch slot;
+      scratch <- temporaryDirectory (directory b) (directory b ++ "/retained-library-");
+      result <- catchIOError (libraryResultIn (Just scratch) prime b p dependencies noPrelude)
+        (\error -> do { O.remove scratch; ioError error });
+      O.remove scratch;
       ioReturn result
     } else libraryResultIn Nothing prime b p dependencies noPrelude;
   libraryResultIn retained prime b p dependencies noPrelude = do {
@@ -1943,15 +1214,7 @@ module Package.Build where {
       else if cached then Mode.Decision identity Mode.CheckedIR "reused checked crate"
       else Mode.Decision identity Mode.Source "compiled package sources");
     if prime && supportsNativeCrates b && S.not released
-      then do {
-             scratch <-
-               case retained of {
-                 Nothing -> ioReturn Nothing;
-                 Just slot -> stToIO (readSTArray slot 0)
-               };
-             ensureNativeLibraryUsing scratch b metadata cached
-           }
-      else ioReturn ();
+      then ensureNativeLibraryUsing retained b metadata cached else ioReturn ();
     ioReturn result
   };
   checkedLibraryResult = checkedLibraryResultUsing Nothing;
@@ -1969,14 +1232,10 @@ module Package.Build where {
              R.materializePinned (M.packageRoot p) digest (cacheDirectory b)
                (J.getText "sha256" "" (J.get "compiler" (tools b)))
                noPrelude;
-           evictCachePrefix b (O.parent path);
-           evictCachePrefix b
-             (cacheDirectory b ++
-              ("/.queries/builtin-prelude/" ++ J.getText "sha256" "" (J.get "compiler" (tools b))));
            current <- fileDigest (M.packagePath p);
            O.require (eqString current digest) "release manifest SHA-256 changed during import";
-           metadata <- cachedFileDigest b (path ++ "/unit.mlfci");
-           object <- cachedFileDigest b (path ++ "/unit.mlfco");
+           metadata <- fileDigest (path ++ "/unit.mlfci");
+           object <- fileDigest (path ++ "/unit.mlfco");
            let {
              inputs =
                info
@@ -1989,7 +1248,7 @@ module Package.Build where {
                                    ((:) ((,) "object" (J.str object)) [])))))))
            };
            result <-
-             cachedCheckedResult b ("release " ++ identity) inputs (cachedValidCrateClosure b)
+             cachedCheckedResult b ("release " ++ identity) inputs validCrateClosure
                (\work ->
                   do {
                     O.copy (path ++ "/unit.mlfci") (work ++ "/unit.mlfci");
@@ -1998,7 +1257,7 @@ module Package.Build where {
                     copiedObject <- fileDigest (work ++ "/unit.mlfco");
                     O.require (eqString metadata copiedMetadata && eqString object copiedObject)
                       "installed release changed during import";
-                    saveCrateClosureWith b work [];
+                    saveCrateClosure work [];
                     closure <- J.read (work ++ "/dependency-files.json");
                     let {
                       installed =
@@ -2143,8 +1402,7 @@ module Package.Build where {
   -- admission receipt independently bind the producer, layout and all bodies.
   nativeSymbol b crate = fingerprint b (obj2 "crate" (J.str crate) "export-abi" (J.str Native.exportAbi));
   nativeLibraryInputs b metadata = do {
-    result <- Native.producerInputsWith (cachedLoadInterfaces b) (cachedDigestFile b)
-      (J.get "native-crate-target" (tools b)) metadata;
+    result <- Native.producerInputs (J.get "native-crate-target" (tools b)) metadata;
     case result of { Left message -> O.fatal message; Right inputs -> ioReturn inputs }
   };
   primeNativeLibrary b metadata = ensureNativeLibrary b metadata False;
@@ -2184,7 +1442,7 @@ module Package.Build where {
   buildNativeLibraryUsing retained b metadata inputs = do {
     identity <- nativeSymbol b (J.getText "crate_id" "" inputs);
     let { validate path = do {
-      checked <- Native.admitWith (cachedDigestFile b) (cachedReadJsonEither b) path inputs identity;
+      checked <- Native.admit path inputs identity;
       ioReturn (S.either (\_ -> False) (\_ -> True) checked)
     } };
     ignored <- cachedCheckedResult b nativeLibraryKind inputs validate (\work -> do {
@@ -2229,99 +1487,32 @@ module Package.Build where {
     };
     _ -> Left "invalid native producer receipt"
   };
-  cachedNativeObjectUsing :: (String -> IO (Either String J.Json)) ->
-    (String -> IO (Either String String)) -> (String -> IO String) ->
-    String -> String -> J.Json -> String -> IO (Either String J.Json);
-  cachedNativeObjectUsing readJsonFile digestFileFn fileDigestFn dir key inputs symbol =
-    do {
-      let { stamp = dir ++ "/artifact.json" };
-      parsed <- readJsonFile stamp;
-      case parsed of {
-        Left message ->
-          do {
-            present <- fileExists stamp;
-            if S.not present
-            then ioReturn (Left "no cached native object")
-            else ioReturn (Left message)
-          };
-        Right stampValue ->
-          case nativeStampFiles key inputs stampValue of {
+  cachedNativeObject dir key inputs symbol = do {
+    let { stamp = dir ++ "/artifact.json" };
+    present <- fileExists stamp;
+    if S.not present then ioReturn (Left "no cached native object") else do {
+      parsed <- Native.readJson stamp;
+      case S.bindEither parsed (nativeStampFiles key inputs) of {
+        Left message -> ioReturn (Left message);
+        Right files -> do {
+          checked <- Native.admit dir inputs symbol;
+          case checked of {
             Left message -> ioReturn (Left message);
-            Right files ->
-              do {
-                checked <- Native.admitWith digestFileFn readJsonFile dir inputs symbol;
-                case checked of {
-                  Left message -> ioReturn (Left message);
-                  Right row ->
-                    do {
-                      receipt <- fileDigestFn (dir ++ "/native.json");
-                      ioReturn
-                        (do {
-                           S.ensure
-                             (J.equal (J.get "native.json" files) (J.str receipt) &&
-                              J.equal (J.get "contract.json" files) (J.get "contract_sha256" row) &&
-                              (if eligibleNative row
-                               then J.equal (J.get "unit.o" files) (J.get "sha256" row)
-                               else S.not (J.has "unit.o" files)))
-                             "cached native artifact failed validation";
-                           Right row
-                         })
-                    }
-                }
-              }
-          }
-      }
-    };
-  cachedNativeObjectWith :: Builder -> String -> String -> J.Json -> String -> IO (Either String J.Json);
-  cachedNativeObjectWith b dir key inputs symbol =
-    let {
-      check =
-        cachedNativeObjectUsing (cachedReadJsonEither b) (cachedDigestFile b)
-          (cachedFileDigest b) dir key inputs symbol
-    } in
-    case cacheSlot b of {
-      Nothing -> cachedNativeObject dir key inputs symbol;
-      Just slot ->
-        do {
-          active <- stToIO (readSTArray slot 0);
-          case active of {
-            Nothing -> cachedNativeObject dir key inputs symbol;
-            Just (ScheduleCache _ _ _ _ _ natives) ->
-              case Map.lookup compareString dir natives of {
-                Just (CachedNative cachedKey cachedInputs row) ->
-                  if (eqString cachedKey key &&
-                      (J.equal cachedInputs inputs &&
-                       eqString (J.getText "identity" "" row) symbol))
-                  then ioReturn (Right row)
-                  else check;
-                Nothing ->
-                  do {
-                    result <- check;
-                    case result of {
-                      Right row ->
-                        do {
-                          after <- stToIO (readSTArray slot 0);
-                          case after of {
-                            Just (ScheduleCache d j i c s n) ->
-                              stToIO
-                                (writeSTArray slot 0
-                                   (Just
-                                      (ScheduleCache d j i c s
-                                         (Map.insert compareString dir
-                                            (CachedNative key inputs row) n))));
-                            Nothing -> ioReturn ()
-                          };
-                          ioReturn (Right row)
-                        };
-                      Left message -> ioReturn (Left message)
-                    }
-                  }
-              }
+            Right row -> do {
+              receipt <- fileDigest (dir ++ "/native.json");
+              ioReturn (do {
+                S.ensure (J.equal (J.get "native.json" files) (J.str receipt) &&
+                  J.equal (J.get "contract.json" files) (J.get "contract_sha256" row) &&
+                  (if eligibleNative row then J.equal (J.get "unit.o" files) (J.get "sha256" row)
+                   else S.not (J.has "unit.o" files))) "cached native artifact failed validation";
+                Right row
+              })
+            }
           }
         }
-    };
-  cachedNativeObject :: String -> String -> J.Json -> String -> IO (Either String J.Json);
-  cachedNativeObject = cachedNativeObjectUsing Native.readJson Native.digestFile fileDigest;
+      }
+    }
+  };
   nativeChoice b profile graphRows prepared ((,) metadata iface) = let {
     id = Artifact.crateId iface;
     missing reason = ioReturn (missingNative id reason)
@@ -2334,7 +1525,7 @@ module Package.Build where {
       let { inputs = S.fromMaybe (panic "missing native producer inputs") (S.lookup eqString metadata prepared) };
       identity <- nativeSymbol b id;
       key <- fingerprint b (obj2 "kind" (J.str nativeLibraryKind) "inputs" inputs);
-      checked <- cachedNativeObjectWith b (cacheDirectory b ++ "/" ++ key) key inputs identity;
+      checked <- cachedNativeObject (cacheDirectory b ++ "/" ++ key) key inputs identity;
       case checked of {
         Left message -> missing message;
         Right row -> ioReturn (if eligibleNative row
@@ -2342,12 +1533,12 @@ module Package.Build where {
       }
     };
   nativeChoices b profile paths = do {
-    loaded <- cachedLoadInterfaces b paths;
+    loaded <- Artifact.loadInterfaces paths;
     case loaded of {
       Left message -> O.fatal message;
       Right rows -> do {
         prepared <- if supportsNativeCrates b && S.null (J.items profile)
-          then Native.producerInputsForWith (cachedDigestFile b) (J.get "native-crate-target" (tools b)) rows
+          then Native.producerInputsFor (J.get "native-crate-target" (tools b)) rows
           else ioReturn (Right []);
         case prepared of {
           Left message -> O.fatal message;
@@ -2388,31 +1579,32 @@ module Package.Build where {
   validRetainedEmission b crate metadataHash objectHash =
     validRetainedFor b crate metadataHash objectHash [];
   validRetainedFor b crate metadataHash objectHash native = do {
-    parsed <- cachedReadJsonMaybe b (crate ++ "/artifact.json");
-    case parsed of {
-      Nothing -> ioReturn False;
-      Just stamp -> do {
-        let { inputs = J.get "inputs" stamp; files = J.get "files" stamp };
-        let { nativeMode = S.not (S.null native);
-              basis = if nativeMode then eqString (J.getText "emission" "" inputs) "retained-native-root-v1" &&
-                J.equal (J.get "native-plan" inputs) (J.Array (S.map nativeChoiceKey native))
-              else eqString (J.getText "emission" "" inputs) "retained-root-v1" };
-        if S.not (basis &&
-                J.equal (J.get "compiler" inputs) (J.get "compiler" (tools b)) &&
-                eqString (J.getText "unit.mlfci" "" files) metadataHash &&
-                eqString (J.getText "unit.mlfco" "" files) objectHash)
-        then ioReturn False else do {
-          matches <- S.mapM (\name -> do {
-            let { expected = J.get name files; path = crate ++ "/" ++ name };
-            if S.not (validDigest expected) then ioReturn False else do {
-              actual <- cachedFileDigestMaybe b path;
-              case actual of {
-                Nothing -> ioReturn False;
-                Just digest -> ioReturn (J.equal expected (J.str digest))
+    stampExists <- fileExists (crate ++ "/artifact.json");
+    if S.not stampExists then ioReturn False else do {
+      text <- readFile (crate ++ "/artifact.json");
+      case J.parse text of {
+        Left _ -> ioReturn False;
+        Right stamp -> do {
+          let { inputs = J.get "inputs" stamp; files = J.get "files" stamp };
+          let { nativeMode = S.not (S.null native);
+                basis = if nativeMode then eqString (J.getText "emission" "" inputs) "retained-native-root-v1" &&
+                  J.equal (J.get "native-plan" inputs) (J.Array (S.map nativeChoiceKey native))
+                else eqString (J.getText "emission" "" inputs) "retained-root-v1" };
+          if S.not (basis &&
+                  J.equal (J.get "compiler" inputs) (J.get "compiler" (tools b)) &&
+                  eqString (J.getText "unit.mlfci" "" files) metadataHash &&
+                  eqString (J.getText "unit.mlfco" "" files) objectHash)
+          then ioReturn False else do {
+            matches <- S.mapM (\name -> do {
+              let { expected = J.get name files; path = crate ++ "/" ++ name };
+              present <- fileExists path;
+              if S.not (present && validDigest expected) then ioReturn False else do {
+                actual <- fileDigest path;
+                ioReturn (J.equal expected (J.str actual))
               }
-            }
-          }) ["retained.ll", if nativeMode then "retained-native-report.json" else "retained-codegen-query.json"];
-          ioReturn (S.and matches)
+            }) ["retained.ll", if nativeMode then "retained-native-report.json" else "retained-codegen-query.json"];
+            ioReturn (S.and matches)
+          }
         }
       }
     }
@@ -2425,7 +1617,7 @@ module Package.Build where {
   emitCrateResult b targetIdentity crate metadataHash objectHash =
     emitCrateResultUsing b targetIdentity crate metadataHash objectHash Nothing;
   emitPackageCrate b targetIdentity crate metadataHash objectHash profile = do {
-    loaded <- cachedReadInterface b (crate ++ "/unit.mlfci");
+    loaded <- Artifact.readInterface (crate ++ "/unit.mlfci");
     case loaded of {
       Left message -> O.fatal message;
       Right iface -> do {
@@ -2542,7 +1734,7 @@ module Package.Build where {
       let {
         artifact = artifactPath result
       };
-      saved <- cachedReadJson b (artifact ++ "/codegen-query.json");
+      saved <- J.read (artifact ++ "/codegen-query.json");
       let {
         reused = J.getBool "cached" False result
       };
@@ -2577,7 +1769,7 @@ module Package.Build where {
       case choices of {
         Nothing -> ioReturn ();
         Just _ -> do {
-          inventory <- cachedReadJson b (artifact ++ "/native-dependencies.json");
+          inventory <- J.read (artifact ++ "/native-dependencies.json");
           S.mapM_ (S.compose (recordDependencyMode b "link") savedDecision)
             (J.values (J.get "dependency_modes" inventory))
         }
@@ -2597,7 +1789,7 @@ module Package.Build where {
   nativeLLVMObjectWithPgoResult :: Builder -> String -> J.Json -> IO J.Json;
   nativeLLVMObjectWithPgoResult b emitted profile =
     do {
-      digest <- cachedFileDigest b (emitted ++ "/program.ll");
+      digest <- fileDigest (emitted ++ "/program.ll");
       let {
         options = llvmObjectFlags b profile
       };
@@ -2634,8 +1826,7 @@ module Package.Build where {
   linkNativeWithPgoResult :: Builder -> String -> String -> J.Json -> J.Json -> IO J.Json;
   linkNativeWithPgoResult b llvm runtime gc profile =
     linkNativeObjects b llvm runtime gc profile [];
-  verifyNativeLinkWith :: (J.Json -> IO Bool) -> Builder -> [] J.Json -> IO ();
-  verifyNativeLinkWith checkFiles b objects = do {
+  verifyNativeLink b objects = do {
     let { paths = S.map (J.getText "path" "") objects };
     O.require (S.length paths == S.length (S.nubBy eqString paths)) "duplicate native library object";
     S.mapM_ (\row -> do {
@@ -2643,27 +1834,23 @@ module Package.Build where {
       O.require (eqString path (cacheDirectory b ++ ("/" ++ (key ++ "/unit.o"))) &&
         validDigest (J.str key) && validDigest (J.get "sha256" row) && validDigest (J.get "contract_sha256" row))
         "invalid native link artifact";
-      valid <- checkFiles (obj2 path (J.get "sha256" row)
+      valid <- validDependencyFiles (obj2 path (J.get "sha256" row)
         (dir ++ "/contract.json") (J.get "contract_sha256" row));
       O.require valid ("native crate library changed before publication: " ++ path)
     }) objects
   };
-  verifyNativeLink b objects = verifyNativeLinkWith validDependencyFiles b objects;
-  cachedVerifyNativeLink b objects = verifyNativeLinkWith (cachedValidDependencyFiles b) b objects;
   linkPackageResult b llvm runtime emitted gc profile = do {
-    inventory <- cachedReadJson b (emitted ++ "/native-dependencies.json");
+    inventory <- J.read (emitted ++ "/native-dependencies.json");
     let { objects = J.values (J.get "objects" inventory) };
-    cachedVerifyNativeLink b objects;
+    verifyNativeLink b objects;
     result <- linkNativeObjects b llvm runtime gc profile objects;
-    if J.getBool "cached" False result
-    then ioReturn ()
-    else verifyNativeLink b objects;
+    verifyNativeLink b objects;
     ioReturn result
   };
   linkNativeObjects b llvm runtime gc profile objects =
     do {
-      llvmHash <- cachedFileDigest b (llvm ++ "/program.o");
-      runtimeHash <- cachedFileDigest b (runtime ++ "/runtime.o");
+      llvmHash <- fileDigest (llvm ++ "/program.o");
+      runtimeHash <- fileDigest (runtime ++ "/runtime.o");
       let {
         libraries =
           S.append (J.getStrings "flags" (J.get "gmp" (tools b))) (J.getStrings "flags" gc)
@@ -2741,8 +1928,8 @@ module Package.Build where {
             compilation <- compilePackageTarget b p ("target-" ++ name)
               (M.crateIdentity p ("target-" ++ name)) entry ms dependencies noPrelude profile;
             let { crate = artifactPath compilation };
-            metadataHash <- cachedFileDigest b (crate ++ "/unit.mlfci");
-            objectHash <- cachedFileDigest b (crate ++ "/unit.mlfco");
+            metadataHash <- fileDigest (crate ++ "/unit.mlfci");
+            objectHash <- fileDigest (crate ++ "/unit.mlfco");
             emission <-
               emitPackageCrate b (M.crateIdentity p ("target-" ++ name)) crate metadataHash
                 objectHash profile;
@@ -2768,11 +1955,11 @@ module Package.Build where {
   -- Preserve both the metadata's object sibling and the fixed-point IR record.
   assembleTargetResult b p name target crate emitted linked profile =
     do {
-      metadataHash <- cachedFileDigest b (crate ++ "/unit.mlfci");
-      objectHash <- cachedFileDigest b (crate ++ "/unit.mlfco");
-      binaryHash <- cachedFileDigest b (executable b (linked ++ "/program"));
-      llvmHash <- cachedFileDigest b (emitted ++ "/program.ll");
-      nativeInventory <- cachedFileDigest b (emitted ++ "/native-dependencies.json");
+      metadataHash <- fileDigest (crate ++ "/unit.mlfci");
+      objectHash <- fileDigest (crate ++ "/unit.mlfco");
+      binaryHash <- fileDigest (executable b (linked ++ "/program"));
+      llvmHash <- fileDigest (emitted ++ "/program.ll");
+      nativeInventory <- fileDigest (emitted ++ "/native-dependencies.json");
       let {
         inputs =
           info
@@ -2787,7 +1974,7 @@ module Package.Build where {
       result <-
         cachedCheckedResult b ("executable " ++ (M.packageName p ++ (":" ++ name)))
           (pgoInputs profile (J.set "native-dependencies" (J.str nativeInventory) inputs))
-          (cachedValidCrateClosure b)
+          validCrateClosure
           (\work ->
              do {
                O.copy (crate ++ "/unit.mlfci") (work ++ "/unit.mlfci");
@@ -2803,7 +1990,7 @@ module Package.Build where {
   queuePublication :: Builder -> String -> String -> IO ();
   queuePublication b name artifact =
     do {
-      stamp <- cachedReadJson b (artifact ++ "/artifact.json");
+      stamp <- J.read (artifact ++ "/artifact.json");
       record b "pending-publications"
         (J.set "name" (J.str name)
            (J.set "binary" (J.str (executable b (artifact ++ "/program")))
@@ -2813,9 +2000,8 @@ module Package.Build where {
   -- A worker receipt fixes the bytes that the invocation consumed. Comparing
   -- it with the current artifact stamp also rejects a replacement whose own
   -- checksums are internally consistent but differ from the completed action.
-  validActionResultWith :: (String -> String -> IO Bool) -> (String -> IO (Maybe J.Json)) ->
-    (String -> IO Bool) -> J.Json -> IO Bool;
-  validActionResultWith checkCache readJsonFile checkClosure result =
+  validActionResult :: J.Json -> IO Bool;
+  validActionResult result =
     do {
       let {
         artifact = artifactPath result
@@ -2828,35 +2014,25 @@ module Package.Build where {
             (validDigest (J.str key) && eqString (O.base artifact) key))
       then ioReturn False
       else do {
-             own <- checkCache artifact key;
+             own <- cacheValid artifact key;
              if S.not own
              then ioReturn False
              else do {
-                    savedStamp <- readJsonFile (artifact ++ "/artifact.json");
-                    case savedStamp of {
-                      Nothing -> ioReturn False;
-                      Just stamp ->
-                        if S.not (J.equal (J.get "files" result) (J.get "files" stamp))
-                        then ioReturn False
-                        else do {
-                               imported <- validImportResultWith readJsonFile result;
-                               if S.not imported
-                               then ioReturn False
-                               else if (J.has "metadata" result || J.has "binary" result)
-                                    then checkClosure artifact
-                                    else ioReturn True
-                             }
-                    }
+                    stamp <- J.read (artifact ++ "/artifact.json");
+                    if S.not (J.equal (J.get "files" result) (J.get "files" stamp))
+                    then ioReturn False
+                    else do {
+                           imported <- validImportResult result;
+                           if S.not imported
+                           then ioReturn False
+                           else if (J.has "metadata" result || J.has "binary" result)
+                                then validCrateClosure artifact
+                                else ioReturn True
+                         }
                   }
            }
     };
-  validActionResult :: J.Json -> IO Bool;
-  validActionResult = validActionResultWith cacheValid readProofJson validCrateClosure;
-  cachedValidActionResult :: Builder -> J.Json -> IO Bool;
-  cachedValidActionResult b =
-    validActionResultWith (cachedCacheValid b) (cachedReadJsonMaybe b) (cachedValidCrateClosure b);
-  validImportResultWith :: (String -> IO (Maybe J.Json)) -> J.Json -> IO Bool;
-  validImportResultWith readJsonFile result =
+  validImportResult result =
     if S.not (J.has "import_artifact" result)
     then ioReturn True
     else do {
@@ -2868,7 +2044,7 @@ module Package.Build where {
                  eqString (J.getText "metadata" "" result) (path ++ "/unit.mlfci"))
            then ioReturn False
            else do {
-                  saved <- readJsonFile (artifactPath result ++ "/dependency-files.json");
+                  saved <- readProofJson (artifactPath result ++ "/dependency-files.json");
                   case saved of {
                     Nothing -> ioReturn False;
                     Just proof ->
@@ -2888,15 +2064,14 @@ module Package.Build where {
                   }
                 }
          };
-  validImportResult result = validImportResultWith readProofJson result;
-  validateWorkerResultsUsing :: (String -> IO String) -> (J.Json -> IO Bool) -> J.Json -> IO ();
-  validateWorkerResultsUsing digest checkAction scheduled =
+  validateWorkerResults :: J.Json -> IO ();
+  validateWorkerResults scheduled =
     do {
       let {
         directory = O.parent (J.getText "plan" "" scheduled)
       };
-      invocation <- digest (directory ++ "/context.json");
-      planDigest <- digest (J.getText "plan" "" scheduled);
+      invocation <- fileDigest (directory ++ "/context.json");
+      planDigest <- fileDigest (J.getText "plan" "" scheduled);
       O.require
         (eqString invocation (J.getText "invocation_id" "" scheduled) &&
          eqString planDigest (J.getText "plan_digest" "" scheduled))
@@ -2913,16 +2088,11 @@ module Package.Build where {
                 (eqString (J.getText "id" "" saved) identity &&
                  eqString (J.getText "invocation_id" "" saved) invocation))
                ("worker receipt changed during build/test: " ++ identity);
-             valid <- checkAction (J.get "result" saved);
+             valid <- validActionResult (J.get "result" saved);
              O.require valid ("worker artifact changed during build/test: " ++ identity)
            })
         (J.values (J.get "jobs" scheduled))
     };
-  validateWorkerResultsWith :: Builder -> J.Json -> IO ();
-  validateWorkerResultsWith b =
-    validateWorkerResultsUsing (cachedFileDigest b) (cachedValidActionResult b);
-  validateWorkerResults :: J.Json -> IO ();
-  validateWorkerResults = validateWorkerResultsUsing fileDigest validActionResult;
   -- Published names form one transaction, including shared DLLs and the manager's
   -- helper. Backups remain until every rename succeeds. Recovery runs under the
   -- build-directory lock before a later command overwrites its report.
@@ -3262,81 +2432,57 @@ module Package.Build where {
                   ioReturn False
                 }
          };
-  verifyHashesUsing :: (String -> IO String) -> J.Json -> IO ();
-  verifyHashesUsing digest values =
+  verifyHashes :: J.Json -> IO ();
+  verifyHashes values =
     S.mapM_
       (\entry ->
          do {
-           actual <- digest (S.fst entry);
+           actual <- fileDigest (S.fst entry);
            O.require (eqString actual (J.text (S.snd entry)))
              ("input changed during build/test: " ++ S.fst entry)
          })
       (J.items values);
-  verifyHashesWith :: Builder -> J.Json -> IO ();
-  verifyHashesWith b = verifyHashesUsing (cachedFileDigest b);
-  verifyHashes :: J.Json -> IO ();
-  verifyHashes = verifyHashesUsing fileDigest;
   finish :: Builder -> IO ();
   -- Validate the whole set before replacing any published name. Command tests
   -- run after scheduling and may have changed an artifact or its closure.
   finish b =
-    withFreshScheduleCache b
-      (do {
-         report <- validateInCurrentPass b;
-         let {
-           publications = J.values (J.getOr "pending-publications" (J.Array []) report)
-         };
-         S.mapM_
-           (\row ->
-              do {
-                valid <- cachedValidActionResult b row;
-                O.require valid
-                  ("queued executable changed during build/test: " ++ J.getText "name" "" row);
-                let {
-                  files = J.get "files" row
-                };
-                O.require
-                  (S.all (\name -> J.has name files)
-                     ((:) (O.base (executable b "program")) (windowsFiles b)))
-                  "queued executable is missing a publication file"
-              })
-           publications;
-         files <- publicationFiles b report publications;
-         published <- publishFilesUsing (directory b) publicationMove files;
-         O.require published "publication failed; previous executables restored";
-         completeWithReport b report
-       });
-  completeWithReport :: Builder -> J.Json -> IO ();
-  completeWithReport b report =
     do {
+      validate b;
+      report <- J.read (reportPath b);
       let {
-        done = J.set "complete" (J.Boolean True) report
+        publications = J.values (J.getOr "pending-publications" (J.Array []) report)
       };
-      J.write (reportPath b) done;
-      case reportSlot b of {
-        Nothing -> ioReturn ();
-        Just slot -> stToIO (writeSTArray slot 0 (ReportBuffer False Nothing))
-      }
+      S.mapM_
+        (\row ->
+           do {
+             valid <- validActionResult row;
+             O.require valid
+               ("queued executable changed during build/test: " ++ J.getText "name" "" row);
+             let {
+               files = J.get "files" row
+             };
+             O.require
+               (S.all (\name -> J.has name files)
+                  ((:) (O.base (executable b "program")) (windowsFiles b)))
+               "queued executable is missing a publication file"
+           })
+        publications;
+      files <- publicationFiles b report publications;
+      published <- publishFilesUsing (directory b) publicationMove files;
+      O.require published "publication failed; previous executables restored";
+      complete b
     };
   complete :: Builder -> IO ();
   complete b =
     do {
-      report <- readReport b;
-      completeWithReport b report
+      report <- J.read (reportPath b);
+      J.write (reportPath b) (J.set "complete" (J.Boolean True) report)
     };
   verifyInputs :: Builder -> IO ();
   verifyInputs b = validate b;
   validate :: Builder -> IO ();
   validate b =
-    withFreshScheduleCache b
-      (do {
-         _ <- validateInCurrentPass b;
-         ioReturn ()
-       });
-  validateInCurrentPass :: Builder -> IO J.Json;
-  validateInCurrentPass b =
     do {
-      flushReport b;
       verifyPgo (J.getObject "native-pgo" (config b));
       snapshot <- M.snapshot (graph b);
       O.require (J.equal snapshot (initial b))
@@ -3347,35 +2493,35 @@ module Package.Build where {
              let {
                identity = J.get key (tools b)
              };
-             actual <- cachedFileDigest b (J.getText "path" "" identity);
+             actual <- fileDigest (J.getText "path" "" identity);
              O.require (eqString actual (J.getText "sha256" "" identity))
                (key ++ " changed during build/test")
            })
         (O.words "compiler clang pkg-config manager");
-      verifyHashesWith b (J.get "runtime" (tools b));
-      verifyHashesWith b (J.get "libraries" (J.get "gmp" (tools b)));
-      verifyHashesWith b (J.get "headers" (J.get "gmp" (tools b)));
+      verifyHashes (J.get "runtime" (tools b));
+      verifyHashes (J.get "libraries" (J.get "gmp" (tools b)));
+      verifyHashes (J.get "headers" (J.get "gmp" (tools b)));
       if J.has "windows" (tools b)
       then do {
-             verifyHashesWith b (J.get "dlls" (J.get "windows" (tools b)));
+             verifyHashes (J.get "dlls" (J.get "windows" (tools b)));
              let {
                helper = J.get "helper" (J.get "windows" (tools b))
              };
-             actual <- cachedFileDigest b (J.getText "path" "" helper);
+             actual <- fileDigest (J.getText "path" "" helper);
              O.require (eqString actual (J.getText "sha256" "" helper))
                "Windows host helper changed during build/test"
            }
       else ioReturn ();
-      report <- readReport b;
+      report <- J.read (reportPath b);
       S.mapM_ (\row -> if J.has "native_report" row then do {
-        saved <- cachedReadJson b (J.getText "native_report" "" row);
-        cachedVerifyNativeLink b (J.values (J.get "objects" saved))
+        saved <- J.read (J.getText "native_report" "" row);
+        verifyNativeLink b (J.values (J.get "objects" saved))
       } else ioReturn ()) (J.values (J.getOr "codegen" (J.Array []) report));
       S.mapM_
         (\value ->
            do {
-             verifyHashesWith b (J.get "libraries" value);
-             verifyHashesWith b (J.get "headers" value)
+             verifyHashes (J.get "libraries" value);
+             verifyHashes (J.get "headers" value)
            })
         (J.values (J.getOr "native_inputs" (J.Array []) report));
       S.mapM_
@@ -3384,12 +2530,11 @@ module Package.Build where {
              let {
                helper = J.get "helper" row
              };
-             actual <- cachedFileDigest b (J.getText "path" "" helper);
+             actual <- fileDigest (J.getText "path" "" helper);
              O.require (eqString actual (J.getText "sha256" "" helper))
                "build runner changed during build/test"
            })
         (J.values (J.getOr "scheduler" (J.Array []) report));
-      S.mapM_ (validateWorkerResultsWith b) (J.values (J.getOr "scheduler" (J.Array []) report));
-      ioReturn report
+      S.mapM_ validateWorkerResults (J.values (J.getOr "scheduler" (J.Array []) report))
     }
 }
