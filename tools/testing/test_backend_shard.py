@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -137,7 +138,8 @@ class HostedBackendTests(unittest.TestCase):
         runner = toolset / "compiler-tests"
         runner.write_text(
             f"#!{sys.executable}\n"
-            "import json, sys\n"
+            "import json, sys, time\n"
+            "started = time.monotonic_ns()\n"
             "from pathlib import Path\n"
             f"spec = json.loads(Path({str(spec_path)!r}).read_text())\n"
             "args = sys.argv[1:]\n"
@@ -174,6 +176,9 @@ class HostedBackendTests(unittest.TestCase):
             "                    'case_id': cid, 'coordinate': coord, 'backend': b, 'label': label, 'status': 'observed'\n"
             "                }))\n"
             "            row_idx += 1\n"
+            "(out / 'verification.json').write_text(json.dumps({'complete': True, 'family_reports': {\n"
+            "    'backends:compact-gc': {'result': {'ids': spec.get('reported_families', fams)}}}}))\n"
+            "(build_dir / 'inner-clock').write_text(str(time.monotonic_ns() - started))\n"
             "if spec['drop_case'] and len(cases) > 1:\n"
             "    cases.pop()\n"
             "(out / 'compact-gc.cases.jsonl').write_text(''.join(json.dumps(r) + '\\n' for r in cases))\n"
@@ -181,6 +186,52 @@ class HostedBackendTests(unittest.TestCase):
         )
         runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
         return toolset
+
+    def test_family_timing_cli_runs_and_verifies_one_fresh_selection(self):
+        root = self.directory
+        family = "backends/io-monad-laws"
+        families = json.loads(Path("tests/test-catalog.json").read_text())["families"]
+        toolset = self._make_fake_toolset(root, [f for f in families if f["id"] == family])
+        script = Path(__file__).with_name("time_backend_family.py")
+
+        def invoke(directory, *, requested=family):
+            return subprocess.run([sys.executable, "-B", script, requested, toolset, directory, root / "cache"],
+                                  capture_output=True, text=True)
+
+        output = root / "sample"
+        started = time.monotonic_ns()
+        result = invoke(output)
+        outer = time.monotonic_ns() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sidecar = output / "family-command-timing.json"
+        original = sidecar.read_bytes()
+        sample = json.loads(original)
+        self.assertEqual((sample["family"], sample["cases"], sample["paired_rows"]), (family, 3, 6))
+        self.assertEqual(sample["boundary"], "single-family-compiler-tests-select-process")
+        inner = int((output / "build/inner-clock").read_text())
+        self.assertGreater(inner, 0)
+        self.assertGreaterEqual(sample["wall_ns"], inner)
+        self.assertLessEqual(sample["wall_ns"], outer)
+        receipt = (output / sample["verification"]).read_bytes()
+        self.assertEqual(sample["verification_sha256"], hashlib.sha256(receipt).hexdigest())
+        self.assertNotEqual(invoke(output).returncode, 0)
+        self.assertEqual(sidecar.read_bytes(), original)
+
+        unknown = root / "unknown"
+        self.assertNotEqual(invoke(unknown, requested="not-a-family").returncode, 0)
+        self.assertFalse(unknown.exists())
+        spec_file = root / "families.json"
+        spec = json.loads(spec_file.read_text())
+        for name, change, code in (("failed", {"fail_family": family}, 7),
+                                   ("incomplete", {"drop_case": True}, 1),
+                                   ("wrong-family", {"reported_families": ["backends/snake"]}, 1)):
+            spec_file.write_text(json.dumps({**spec, **change}))
+            output = root / name
+            result = invoke(output)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertFalse((output / "family-command-timing.json").exists())
+            if name == "incomplete":
+                self.assertTrue((output / "build/selected/backends/compact-gc.cases.jsonl").exists())
 
     def test_parallel_execute_shard_verifies_and_fails_closed(self):
         catalog = json.loads(Path("tests/test-catalog.json").read_text())
