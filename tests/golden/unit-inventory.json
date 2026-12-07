@@ -826,6 +826,7 @@
         "test_runtime_multi_apply_preserves_dispatch_and_fallbacks",
         "test_runtime_direct_prim_ctor_dispatch",
         "test_runtime_static_roots_and_null_env_closures",
+        "test_runtime_nursery_poison_guard_and_inline_bump",
         "test_runtime_state_actions_preserve_laziness_and_roots",
         "test_runtime_constructor_allocation_and_cleanup",
         "test_runtime_constructor_fields_and_update_spines",

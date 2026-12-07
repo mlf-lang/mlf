@@ -395,7 +395,38 @@ def run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
             run_probe(binary, [mode], profile, expected_code=1, expected_out="", expected_err=f"Runtime: {reason}\n")
             checks += 1
 
-    # 2. asan-ubsan: exercise gc-spine + all 4 error paths under ASan+UBSan
+    # 2. Also verify nursery-disabled (MLF_NURSERY=0) retention & gc-spine on compact
+    run_probe(
+        compact_bin,
+        ["gc-spine"],
+        "compact",
+        expected_code=0,
+        expected_out="GC spine: captures, result and recursive cycle passed\n",
+        expected_err="",
+        overrides={"GC_INITIAL_HEAP_SIZE": "8388608", "MLF_NURSERY": "0"},
+        strip_gc=True,
+    )
+    checks += 1
+    res = subprocess.run(
+        [str(compact_bin), "success"],
+        capture_output=True,
+        text=True,
+        env=sanitize_env("compact", overrides={"MLF_NURSERY": "0"}),
+        timeout=120,
+    )
+    if res.returncode != 0 or res.stderr:
+        raise AssertionError(f"runtime_allocation success [compact MLF_NURSERY=0] failed: {res.returncode} {res.stdout} {res.stderr}")
+    data = json.loads(res.stdout)
+    if not (
+        data["constructor_arities"] == 7
+        and data["field_evaluations"] == 8
+        and data["zero_environments"] == 4100
+        and 0 <= data["retained_bytes"] < 4194304
+    ):
+        raise AssertionError(f"runtime_allocation success [compact MLF_NURSERY=0] accounting mismatch: {data}")
+    checks += 1
+
+    # 3. asan-ubsan: exercise gc-spine + all 4 error paths under ASan+UBSan
     # (retention modes enforce an 8 MiB hard BDWGC heap cap that ASan frame padding exceeds).
     asan_bin = link_test(clang, "tests/native/runtime_allocation.c", "asan-ubsan", runtime_objs["asan-ubsan"], out_dir, dep_cflags, dep_libs)
     run_probe(
@@ -412,6 +443,51 @@ def run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     for mode, reason in ALLOCATION_ERRORS:
         run_probe(asan_bin, [mode], "asan-ubsan", expected_code=1, expected_out="", expected_err=f"Runtime: {reason}\n")
         checks += 1
+    return checks
+
+
+def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
+    checks = 0
+    expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
+    compact_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs)
+    for overrides in (
+        {"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "1", "MLF_GC_VERIFY": "2"},
+        {"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
+        {"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "4", "MLF_GC_VERIFY": "2"},
+        {"MLF_NURSERY": "0"},
+        {"MLF_NURSERY_MB": "1", "MLF_OLD_GC_CAP_MB": "16", "GC_FREE_SPACE_DIVISOR": "1", "MLF_GC_VERIFY": "2"},
+        {"MLF_NURSERY_MB": "1", "MLF_OLD_GC_CAP_MB": "64", "MLF_GC_VERIFY": "2"},
+    ):
+        run_probe(compact_bin, [], "compact", expected_code=0, expected_out=expected_out, expected_err="", overrides=overrides)
+        checks += 1
+
+    for profile in ("o0", "debug", "debug-replacement", "audit"):
+        binary = link_test(clang, "tests/native/runtime_nursery.c", profile, runtime_objs[profile], out_dir, dep_cflags, dep_libs)
+        run_probe(
+            binary,
+            [],
+            profile,
+            expected_code=0,
+            expected_out=expected_out,
+            expected_err="",
+            overrides={"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
+        )
+        checks += 1
+
+    asan_bin = link_test(clang, "tests/native/runtime_nursery.c", "asan-ubsan", runtime_objs["asan-ubsan"], out_dir, dep_cflags, dep_libs)
+    # Default under ASan: nursery auto-disabled (safe fallback); forced mode tests MLF_NO_ASAN + UBSan + PROT_NONE.
+    run_probe(asan_bin, [], "asan-ubsan", expected_code=0, expected_out=expected_out, expected_err="")
+    checks += 1
+    run_probe(
+        asan_bin,
+        [],
+        "asan-ubsan",
+        expected_code=0,
+        expected_out=expected_out,
+        expected_err="",
+        overrides={"MLF_NURSERY_FORCE_ASAN": "1", "MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
+    )
+    checks += 1
     return checks
 
 
@@ -460,6 +536,14 @@ CASES = [
         "native-runtime/allocation",
         "tests/native/runtime_allocation.c",
         ("compact", "debug", "asan-ubsan"),
+        None,
+        None,
+        None,
+    ),
+    (
+        "native-runtime/nursery",
+        "tests/native/runtime_nursery.c",
+        ("compact", "o0", "debug", "debug-replacement", "audit", "asan-ubsan"),
         None,
         None,
         None,
@@ -530,6 +614,8 @@ def main():
         try:
             if case_id == "native-runtime/allocation":
                 checks = run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs)
+            elif case_id == "native-runtime/nursery":
+                checks = run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs)
             else:
                 checks = run_standard_modes(
                     clang, out_dir, dep_cflags, dep_libs, runtime_objs,

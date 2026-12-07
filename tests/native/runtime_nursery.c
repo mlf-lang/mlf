@@ -1,0 +1,754 @@
+/* Bartlett block-structured bump nursery stress and contract suite.
+ * Exercises conservative stack pinning, iterative evacuation, write barriers
+ * (remset, khash, ST_ARRAY, mlf_completion, MlfRoots, singleTransfer BUSY,
+ * direct-slot THUNK, fresh-old >max_obj, active_stacks inline/overflow,
+ * BLOCK_TENURED promotion, and v8 inline mlf_nursery_fast bump protocol). */
+#include "mlf_runtime.h"
+#include "mlf_completion.h"
+#include <gc/gc.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void mlf_nursery_collect_for_test(void);
+
+#if defined(MLF_ALLOCATION_AUDIT)
+static size_t nursery_audit_ctors;
+void mlf_bench_constructed_node(int64_t identity) {
+    (void)identity;
+    ++nursery_audit_ctors;
+}
+#endif
+
+static void require(int condition, const char *message) {
+    if (!condition) {
+        fprintf(stderr, "runtime nursery: %s\n", message);
+        exit(90);
+    }
+}
+
+static inline MlfValue *mk_small(int64_t n) {
+    return (MlfValue *)(uintptr_t)(((uint64_t)n << 1) | 1u);
+}
+
+static inline int64_t rd_small(MlfValue *v) {
+    require(((uintptr_t)v & 1u) == 1u, "expected small tagged integer");
+    return (int64_t)(intptr_t)v >> 1;
+}
+
+static inline void *rd_ptr_at(const void *base, size_t offset) {
+    void *p = NULL;
+    memcpy(&p, (const char *)base + offset, sizeof p);
+    return p;
+}
+
+static inline void wr_ptr_at(void *base, size_t offset, void *p) {
+    memcpy((char *)base + offset, &p, sizeof p);
+}
+
+static MlfValue *g_roots[32];
+
+#if defined(__GNUC__) || defined(__clang__)
+#define NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOINLINE __declspec(noinline)
+#else
+#define NOINLINE
+#endif
+
+static NOINLINE void churn_nursery(size_t iters) {
+    for (size_t i = 0; i < iters; ++i) {
+        MlfValue *a = mlf_constructor1(1, mk_small((int64_t)i));
+        MlfValue *b = mlf_constructor2(2, a, mk_small((int64_t)(i + 1)));
+        (void)b;
+    }
+}
+
+/* --- Test 1: 50K deep linked list evacuation (iterative worklist, 0 stack overflow) --- */
+static NOINLINE void build_deep_list(size_t n) {
+    MlfValue *cur = mlf_constructor(0, 0);
+    for (size_t i = 0; i < n; ++i) {
+        MlfValue *elem = mlf_constructor1(10, mk_small((int64_t)i));
+        cur = mlf_constructor2(11, elem, cur);
+    }
+    g_roots[0] = cur;
+}
+
+static NOINLINE void test1_deep_list(void) {
+    const size_t N = 50000;
+    build_deep_list(N);
+    churn_nursery(120000);
+    GC_gcollect();
+    churn_nursery(80000);
+    MlfValue *cur = g_roots[0];
+    for (size_t i = N; i > 0; --i) {
+        require(mlf_tag(cur) == 11, "deep list cons tag");
+        MlfValue *elem = mlf_field(cur, 0);
+        require(mlf_tag(elem) == 10, "deep list elem tag");
+        require(rd_small(mlf_field(elem, 0)) == (int64_t)(i - 1), "deep list elem value");
+        cur = mlf_field(cur, 1);
+    }
+    require(mlf_tag(cur) == 0, "deep list nil tag");
+    g_roots[0] = NULL;
+}
+
+/* --- Test 2: MlfEnv high-32 self-describing tag + .rodata %layout descriptor slot --- */
+static const struct { const char *name; uint64_t arity; } k_rodata_layout = { "chain", 3 };
+
+static NOINLINE void setup_env_and_rodata(void) {
+    MlfEnv *e = mlf_env_new(3);
+    mlf_env_set(e, 0, mlf_constructor1(21, mk_small(101)));
+    mlf_env_set(e, 1, mlf_constructor1(22, mk_small(202)));
+    mlf_env_set(e, 2, (MlfValue *)(uintptr_t)&k_rodata_layout);
+    g_roots[1] = mlf_closure((MlfCode)(uintptr_t)0x1000, e);
+}
+
+static NOINLINE void test2_env_and_rodata(void) {
+    setup_env_and_rodata();
+    churn_nursery(80000);
+    GC_gcollect();
+    churn_nursery(50000);
+    MlfEnv *e = (MlfEnv *)rd_ptr_at(g_roots[1], 16);
+    require(mlf_tag(mlf_env_get(e, 0)) == 21, "env slot 0 tag");
+    require(rd_small(mlf_field(mlf_env_get(e, 0), 0)) == 101, "env slot 0 value");
+    require(mlf_tag(mlf_env_get(e, 1)) == 22, "env slot 1 tag");
+    require(rd_small(mlf_field(mlf_env_get(e, 1), 0)) == 202, "env slot 1 value");
+    require((const void *)mlf_env_get(e, 2) == (const void *)&k_rodata_layout, "rodata layout pointer");
+    g_roots[1] = NULL;
+}
+
+/* --- Test 3: ST_ARRAY batch THUNK sharing + inline WB + large freeze --- */
+static int g_st_thunk_evals;
+static MlfValue *st_shared_thunk_cb(MlfEnv *env, MlfValue *arg) {
+    (void)env;
+    (void)arg;
+    ++g_st_thunk_evals;
+    return mlf_constructor1(33, mk_small(777));
+}
+
+static NOINLINE void setup_st_array(void) {
+    MlfValue *th = mlf_thunk(st_shared_thunk_cb, NULL);
+    g_roots[2] = mlf_st_new_array(mk_small(500), th);
+}
+
+static NOINLINE void write_st_array_both_paths(void) {
+    MlfValue *arr = g_roots[2];
+    mlf_st_write_array(arr, mk_small(100), mlf_constructor2(34, mk_small(11), mk_small(22)));
+    MlfValue **cells = (MlfValue **)rd_ptr_at(arr, 16);
+    MlfValue *v = mlf_constructor2(35, mk_small(33), mk_small(44));
+    cells[200] = v;
+    mlf_wb_slot_slow(cells, &cells[200], v);
+}
+
+static NOINLINE void test3_st_array_and_freeze(void) {
+    g_st_thunk_evals = 0;
+    setup_st_array();
+    churn_nursery(80000);
+    GC_gcollect();
+    MlfValue *v0 = mlf_force(mlf_st_read_array(g_roots[2], mk_small(0)));
+    MlfValue *v499 = mlf_force(mlf_st_read_array(g_roots[2], mk_small(499)));
+    require(g_st_thunk_evals == 1, "st array shared thunk evaluated more than once");
+    require(mlf_tag(v0) == 33 && rd_small(mlf_field(v0, 0)) == 777, "st array slot 0");
+    require(mlf_tag(v499) == 33 && rd_small(mlf_field(v499, 0)) == 777, "st array slot 499");
+
+    write_st_array_both_paths();
+    churn_nursery(80000);
+    GC_gcollect();
+    MlfValue *v100 = mlf_st_read_array(g_roots[2], mk_small(100));
+    MlfValue *v200 = mlf_st_read_array(g_roots[2], mk_small(200));
+    require(mlf_tag(v100) == 34 && rd_small(mlf_field(v100, 0)) == 11 && rd_small(mlf_field(v100, 1)) == 22, "st array write helper");
+    require(mlf_tag(v200) == 35 && rd_small(mlf_field(v200, 0)) == 33 && rd_small(mlf_field(v200, 1)) == 44, "st array inline wb");
+
+    g_roots[3] = mlf_st_freeze_array(g_roots[2]);
+    g_roots[2] = NULL;
+    churn_nursery(80000);
+    GC_gcollect();
+    MlfValue *f200 = mlf_apply1(g_roots[3], mk_small(200));
+    require(mlf_tag(f200) == 35 && rd_small(mlf_field(f200, 1)) == 44, "frozen st array");
+    g_roots[3] = NULL;
+}
+
+/* --- Test 4: remset owner liveness across Major GC + khash resize/promote_table --- */
+static NOINLINE void create_dead_remset_owner(void) {
+    MlfValue *dead_arr = mlf_st_new_array(mk_small(64), mk_small(0));
+    for (int i = 0; i < 64; ++i) {
+        mlf_st_write_array(dead_arr, mk_small(i), mlf_constructor1(40, mk_small(i)));
+    }
+}
+
+static NOINLINE void test4_remset_uaf_and_khash(void) {
+    create_dead_remset_owner();
+    GC_gcollect();
+    GC_gcollect();
+    mlf_nursery_collect_for_test();
+    GC_gcollect();
+
+    g_roots[4] = mlf_new_int_table();
+    for (int64_t k = 0; k < 2000; ++k) {
+        mlf_write_int_table(g_roots[4], mk_small(k), mk_small(k * 3 + 7));
+        if ((k % 400) == 0) {
+            churn_nursery(20000);
+            GC_gcollect();
+        }
+    }
+    MlfValue *half = mk_small(INT64_C(1) << 61);
+    MlfValue *wide = mlf_add_int(half, half);
+    mlf_write_int_table(g_roots[4], wide, mk_small(99999));
+    churn_nursery(50000);
+    GC_gcollect();
+    require(rd_small(mlf_read_int_table(g_roots[4], wide)) == 99999, "promoted int table wide key");
+    for (int64_t k = 0; k < 2000; k += 137) {
+        require(rd_small(mlf_read_int_table(g_roots[4], mk_small(k))) == k * 3 + 7, "int table small key");
+    }
+    g_roots[4] = NULL;
+}
+
+/* --- Test 5: strings and raw atomic buffers across Nursery churn --- */
+static NOINLINE void test5_strings_and_raw_buffers(void) {
+    MlfValue *list = mlf_constructor(2, 0);
+    for (int i = 0; i < 100; ++i) {
+        MlfValue *s = mlf_string("hello-nursery-", 14);
+        list = mlf_constructor2(3, s, list);
+    }
+    g_roots[5] = list;
+    churn_nursery(60000);
+    GC_gcollect();
+    MlfValue *joined = mlf_concat_string_list(g_roots[5]);
+    require(rd_small(mlf_string_length(joined)) == 1400, "concat string list length");
+    g_roots[5] = NULL;
+}
+
+/* --- Test 6: singleTransfer compact THUNK BUSY with live +24 MlfEnv --- */
+static MlfValue *single_transfer_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *c0 = mlf_env_get(env, 0);
+    mlf_env_set(env, 0, mlf_constructor(0, 0));
+    churn_nursery(100000);
+    mlf_nursery_collect_for_test();
+    MlfValue *c2 = mlf_env_get(env, 2);
+    MlfValue *c3 = mlf_env_get(env, 3);
+    require(mlf_tag(c0) == 60 && rd_small(mlf_field(c0, 0)) == 600, "single transfer slot 0");
+    require(mlf_tag(c2) == 62 && rd_small(mlf_field(c2, 0)) == 602, "single transfer slot 2");
+    require(mlf_tag(c3) == 63 && rd_small(mlf_field(c3, 0)) == 603, "single transfer slot 3");
+    return mlf_constructor2(69, c2, c3);
+}
+
+static NOINLINE void setup_single_transfer(void) {
+    MlfValue *t = mlf_thunk_new(single_transfer_cb, 4);
+    MlfEnv *env = (MlfEnv *)rd_ptr_at(t, 16);
+    mlf_env_set(env, 0, mlf_constructor1(60, mk_small(600)));
+    mlf_env_set(env, 1, mlf_constructor1(61, mk_small(601)));
+    mlf_env_set(env, 2, mlf_constructor1(62, mk_small(602)));
+    mlf_env_set(env, 3, mlf_constructor1(63, mk_small(603)));
+    g_roots[6] = t;
+}
+
+static NOINLINE void test6_single_transfer_busy(void) {
+    setup_single_transfer();
+    MlfValue *res = mlf_force(g_roots[6]);
+    require(mlf_tag(res) == 69, "single transfer result tag");
+    require(rd_small(mlf_field(mlf_field(res, 0), 0)) == 602, "single transfer result 0");
+    require(rd_small(mlf_field(mlf_field(res, 1), 0)) == 603, "single transfer result 1");
+    g_roots[6] = NULL;
+}
+
+/* --- Test 7: 1-capture direct-slot THUNK (direct MlfValue* and immediate) --- */
+static MlfValue *direct_val_cap_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    MlfValue *direct = (MlfValue *)env;
+    require(mlf_tag(direct) == 71, "direct slot tag");
+    return mlf_field(direct, 0);
+}
+
+static MlfValue *imm_cap_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    return (MlfValue *)env;
+}
+
+static NOINLINE void setup_direct_slot_thunks(void) {
+    MlfValue *cap = mlf_constructor1(71, mk_small(7171));
+    g_roots[7] = mlf_thunk(direct_val_cap_cb, (MlfEnv *)cap);
+    g_roots[8] = mlf_thunk(imm_cap_cb, (MlfEnv *)mk_small(7272));
+}
+
+static NOINLINE void test7_direct_slot_thunk(void) {
+    setup_direct_slot_thunks();
+    churn_nursery(80000);
+    GC_gcollect();
+    churn_nursery(40000);
+    require(rd_small(mlf_force(g_roots[7])) == 7171, "direct value thunk");
+    require(rd_small(mlf_force(g_roots[8])) == 7272, "direct immediate thunk");
+    g_roots[7] = g_roots[8] = NULL;
+}
+
+/* --- Test 8: >max_obj direct Old-Gen inline-init paths (remset_fresh_old) --- */
+static MlfValue *big_thunk_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    int64_t sum = 0;
+    for (uint64_t i = 0; i < 200; ++i) {
+        sum += rd_small(mlf_field(mlf_env_get(env, i), 0));
+    }
+    return mk_small(sum);
+}
+
+static NOINLINE void setup_large_fresh_old(void) {
+    MlfEnv *big_env = mlf_env_new(200);
+    for (int i = 0; i < 200; ++i) {
+        wr_ptr_at(big_env, 8 + (size_t)i * sizeof(void *), mlf_constructor1(80, mk_small(i)));
+    }
+    g_roots[9] = mlf_closure((MlfCode)(uintptr_t)0x2000, big_env);
+
+    MlfValue *big_th = mlf_thunk_new(big_thunk_cb, 200);
+    MlfEnv *tenv = (MlfEnv *)rd_ptr_at(big_th, 16);
+    for (int i = 0; i < 200; ++i) {
+        wr_ptr_at(tenv, 8 + (size_t)i * sizeof(void *), mlf_constructor1(81, mk_small(i + 1)));
+    }
+    g_roots[10] = big_th;
+
+    MlfValue *big_cw = mlf_constructor_new(82, 200);
+    wr_ptr_at(big_cw, 24, mlf_constructor1(83, mk_small(1000)));
+    for (int i = 1; i < 200; ++i) {
+        wr_ptr_at(big_cw, 32 + (size_t)(i - 1) * sizeof(void *), mlf_constructor1(83, mk_small(1000 + i)));
+    }
+    g_roots[11] = big_cw;
+}
+
+static NOINLINE void test8_large_fresh_old(void) {
+    setup_large_fresh_old();
+    churn_nursery(100000);
+    GC_gcollect();
+    churn_nursery(50000);
+
+    MlfEnv *e = (MlfEnv *)rd_ptr_at(g_roots[9], 16);
+    for (int i = 0; i < 200; ++i) {
+        require(rd_small(mlf_field(mlf_env_get(e, (uint64_t)i), 0)) == i, "large fresh old env");
+    }
+    require(rd_small(mlf_force(g_roots[10])) == 200 * 201 / 2, "large fresh old thunk");
+    for (uint64_t i = 0; i < 200; ++i) {
+        require(rd_small(mlf_field(mlf_field(g_roots[11], i), 0)) == (int64_t)(1000 + i), "large fresh old wide ctor");
+    }
+    g_roots[9] = g_roots[10] = g_roots[11] = NULL;
+}
+
+/* --- Test 9: Cyclic HOLE (Old->Nursery mlf_fill) + Old THUNK memoize WB --- */
+static MlfValue *old_thunk_returns_nursery_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    return mlf_constructor2(91, mk_small(901), mk_small(902));
+}
+
+static NOINLINE void setup_old_hole_and_thunk(void) {
+    g_roots[12] = mlf_hole();
+    g_roots[13] = mlf_thunk(old_thunk_returns_nursery_cb, NULL);
+}
+
+static NOINLINE void fill_old_hole_with_nursery_cycle(void) {
+    MlfValue *node = mlf_constructor2(90, mk_small(42), g_roots[12]);
+    mlf_fill(g_roots[12], node);
+}
+
+static NOINLINE void test9_cycles_and_memoize_wb(void) {
+    setup_old_hole_and_thunk();
+    churn_nursery(80000);
+    fill_old_hole_with_nursery_cycle();
+    (void)mlf_force(g_roots[13]);
+    churn_nursery(80000);
+    GC_gcollect();
+
+    MlfValue *cur = g_roots[12];
+    for (int i = 0; i < 500; ++i) {
+        cur = mlf_force(cur);
+        require(mlf_tag(cur) == 90 && rd_small(mlf_field(cur, 0)) == 42, "cyclic hole node");
+        cur = mlf_field(cur, 1);
+    }
+    MlfValue *m = mlf_force(g_roots[13]);
+    require(mlf_tag(m) == 91 && rd_small(mlf_field(m, 0)) == 901 && rd_small(mlf_field(m, 1)) == 902, "memoized old thunk");
+    g_roots[12] = g_roots[13] = NULL;
+}
+
+/* --- Test 10: active_stacks inline(16) + raw_realloc overflow across Minor & Major GC --- */
+static MlfValue *st_cont_cb(MlfEnv *env, MlfValue *acc) {
+    MlfValue *delta = mlf_env_get(env, 0);
+    int64_t a = rd_small(mlf_force(acc));
+    int64_t d = rd_small(mlf_field(delta, 0));
+    if ((a % 25) == 0) {
+        churn_nursery(15000);
+        GC_gcollect();
+    }
+    return mlf_prim1(66, mk_small(a + d));
+}
+
+static NOINLINE MlfValue *build_deep_st(int depth) {
+    MlfValue *act = mlf_prim1(66, mk_small(0));
+    for (int i = 1; i <= depth; ++i) {
+        MlfEnv *e = mlf_env_new(1);
+        mlf_env_set(e, 0, mlf_constructor1(100, mk_small(i)));
+        MlfValue *k = mlf_closure(st_cont_cb, e);
+        act = mlf_prim2(67, act, k);
+    }
+    return act;
+}
+
+static NOINLINE void test10_active_stacks_overflow(void) {
+    MlfValue *act = build_deep_st(120);
+    MlfValue *res = mlf_execute_st_lazy(act);
+    require(rd_small(mlf_force(res)) == 120 * 121 / 2, "deep st continuation sum");
+}
+
+/* --- Test 11: Transitive Old <- Evacuated(A) -> Pinned(P) + mlf_completion + MlfRoots --- */
+static NOINLINE void test11_transitive_helper(MlfValue *pinned_p) {
+    churn_nursery(5000);
+    MlfValue *a = mlf_constructor1(111, pinned_p);
+    g_roots[14] = a;
+    a = NULL;
+    mlf_nursery_collect_for_test();
+    require(mlf_tag(pinned_p) == 110, "pinned child survived gc1");
+}
+
+static NOINLINE void setup_pinned_and_evac(void) {
+    MlfValue *p = mlf_constructor1(110, mk_small(11011));
+    test11_transitive_helper(p);
+}
+
+static NOINLINE void test11_transitive_and_completion_and_roots(void) {
+    setup_pinned_and_evac();
+    churn_nursery(100000);
+    GC_gcollect();
+    churn_nursery(50000);
+    require(mlf_tag(g_roots[14]) == 111, "evacuated parent tag");
+    MlfValue *inner = mlf_field(g_roots[14], 0);
+    require(mlf_tag(inner) == 110 && rd_small(mlf_field(inner, 0)) == 11011, "unpinned child evacuated");
+    g_roots[14] = NULL;
+
+    MlfCompletionScope *scope = mlf_completion_scope_new(16, 16);
+    MlfCompletion *cell = NULL;
+    require(mlf_completion_new(scope, &cell) == MLF_COMPLETION_OK, "completion new");
+    MlfCompletionResume *r1 = NULL, *r2 = NULL, *r3 = NULL;
+    require(mlf_completion_subscribe(scope, cell, mlf_constructor1(112, mk_small(12)), &r1) == MLF_COMPLETION_OK, "completion sub");
+    require(mlf_completion_enqueue(scope, mlf_constructor1(113, mk_small(13)), &r2) == MLF_COMPLETION_OK, "completion enq");
+    require(mlf_completion_delay(scope, 100, mlf_constructor1(114, mk_small(14)), &r3) == MLF_COMPLETION_OK, "completion delay");
+    require(mlf_completion_resolve(scope, cell, mlf_constructor1(115, mk_small(15))) == MLF_COMPLETION_OK, "completion resolve");
+    churn_nursery(80000);
+    GC_gcollect();
+    churn_nursery(40000);
+    require(mlf_tag(cell->result) == 115 && rd_small(mlf_field(cell->result, 0)) == 15, "completion cell result");
+    require(mlf_tag(r1->continuation) == 112 && rd_small(mlf_field(r1->continuation, 0)) == 12, "completion r1 cont");
+    require(mlf_tag(r1->result) == 115 && rd_small(mlf_field(r1->result, 0)) == 15, "completion r1 result");
+    require(mlf_tag(r2->continuation) == 113 && rd_small(mlf_field(r2->continuation, 0)) == 13, "completion r2 cont");
+    require(mlf_tag(r3->continuation) == 114 && rd_small(mlf_field(r3->continuation, 0)) == 14, "completion r3 cont");
+    mlf_completion_scope_close(scope);
+
+    MlfValue *rooted[2] = { mlf_constructor1(116, mk_small(16)), mlf_constructor1(117, mk_small(17)) };
+    MlfRoots frame;
+    mlf_roots_enter(&frame, 2, rooted);
+    churn_nursery(60000);
+    GC_gcollect();
+    require(mlf_tag(rooted[0]) == 116 && rd_small(mlf_field(rooted[0], 0)) == 16, "mlf_roots slot 0");
+    require(mlf_tag(rooted[1]) == 117 && rd_small(mlf_field(rooted[1], 0)) == 17, "mlf_roots slot 1");
+    mlf_roots_leave(&frame);
+}
+
+/* --- Test 12: BLOCK_TENURED (Tenured->Young memoize & Old->Tenured remset drop) --- */
+static MlfValue *tenured_thunk_returns_young_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    MlfValue *inner = mlf_constructor1(121, mk_small(12121));
+    return mlf_constructor2(122, inner, mk_small(12222));
+}
+
+static NOINLINE void test12_block_tenured_helper(MlfValue *tenured_thunk, MlfValue *tenured_val) {
+    for (int r = 0; r < 18; ++r) {
+        churn_nursery(3000);
+        mlf_nursery_collect_for_test();
+    }
+    g_roots[15] = mlf_st_new_array(mk_small(64), tenured_val);
+    MlfValue *res = mlf_force(tenured_thunk);
+    require(mlf_tag(res) == 122, "tenured thunk immediate result");
+    g_roots[16] = tenured_thunk;
+    res = NULL;
+    churn_nursery(80000);
+    GC_gcollect();
+    churn_nursery(60000);
+}
+
+static NOINLINE void test12_block_tenured(void) {
+    MlfValue *t_thunk = mlf_thunk(tenured_thunk_returns_young_cb, NULL);
+    MlfValue *t_val = mlf_constructor1(120, mk_small(12012));
+    test12_block_tenured_helper(t_thunk, t_val);
+    t_thunk = NULL;
+    t_val = NULL;
+    churn_nursery(100000);
+    GC_gcollect();
+    churn_nursery(60000);
+
+    MlfValue *v0 = mlf_st_read_array(g_roots[15], mk_small(0));
+    MlfValue *v63 = mlf_st_read_array(g_roots[15], mk_small(63));
+    require(mlf_tag(v0) == 120 && rd_small(mlf_field(v0, 0)) == 12012, "old->tenured slot 0");
+    require(mlf_tag(v63) == 120 && rd_small(mlf_field(v63, 0)) == 12012, "old->tenured slot 63");
+
+    MlfValue *memo = mlf_force(g_roots[16]);
+    require(mlf_tag(memo) == 122, "tenured->young memo tag");
+    require(mlf_tag(mlf_field(memo, 0)) == 121, "tenured->young inner tag");
+    require(rd_small(mlf_field(mlf_field(memo, 0), 0)) == 12121, "tenured->young inner val");
+    require(rd_small(mlf_field(memo, 1)) == 12222, "tenured->young second val");
+    g_roots[15] = g_roots[16] = NULL;
+}
+
+/* --- Test 13: v8 inline mlf_nursery_fast constructor + compact thunk bump protocol --- */
+static MlfValue *inline_thunk_sum_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    int64_t sum = 0;
+    for (uint64_t i = 0; i < 3; ++i) {
+        sum += rd_small(mlf_field(mlf_env_get(env, i), 0));
+    }
+    return mk_small(sum);
+}
+
+static void *inline_bump_try(size_t size, size_t *hits) {
+    if (size > 512) return NULL;
+    size_t aligned = (size + 15u) & ~(size_t)15u;
+    char *cur = mlf_nursery_fast.cursor;
+    char *lim = mlf_nursery_fast.limit;
+    if (!cur || (size_t)(lim - cur) < aligned) return NULL;
+    mlf_nursery_fast.cursor = cur + aligned;
+    size_t gran = (size_t)(cur - mlf_nursery_fast.block_start) >> 4;
+    mlf_nursery_fast.start_bits[gran >> 6] |= (uint64_t)1u << (gran & 63u);
+    uint64_t zero = 0;
+    memcpy(cur + aligned - 8, &zero, sizeof zero);
+    ++(*hits);
+    return cur;
+}
+
+static NOINLINE void test13_inline_bump_protocol(void) {
+    size_t inline_hits = 0;
+    MlfValue *list = mlf_constructor(0, 0);
+    for (int i = 0; i < 2000; ++i) {
+        /* 1. Inline CONSTRUCTOR_1 (24 B -> 32 B aligned, trailing 8 B cleared) */
+        void *mem1 = inline_bump_try(24, &inline_hits);
+        if (!mem1) mem1 = mlf_constructor_allocate(131, 1);
+        uint64_t tag1 = 12u;
+        int64_t id1 = 131;
+        memcpy(mem1, &tag1, sizeof tag1);
+        memcpy((char *)mem1 + 8, &id1, sizeof id1);
+        wr_ptr_at(mem1, 16, mk_small(i));
+
+        /* Pre-allocate captured slot values BEFORE inline bump allocation so
+         * zero allocation can occur between bump and slot initialization
+         * (matching generated LLVM @mlf.allocate.thunk -> storeCaptureNames). */
+        MlfValue *c132 = mlf_constructor1(132, mk_small(10));
+
+        /* 2. Inline compact 3-capture THUNK (56 B -> 64 B aligned, ENV_EMBEDDED_TAG) */
+        void *tmem = inline_bump_try(32 + 3 * 8, &inline_hits);
+        MlfValue *th = NULL;
+        if (tmem) {
+            uint64_t th_tag = 3u;
+            uint64_t env_word = ((uint64_t)0x454E5602u << 32) | 3u;
+            memcpy(tmem, &th_tag, sizeof th_tag);
+            MlfCode fn = inline_thunk_sum_cb;
+            memcpy((char *)tmem + 8, &fn, sizeof fn);
+            void *envp = (char *)tmem + 24;
+            memcpy((char *)tmem + 16, &envp, sizeof envp);
+            memcpy(envp, &env_word, sizeof env_word);
+            th = (MlfValue *)tmem;
+        } else {
+            th = mlf_thunk_new(inline_thunk_sum_cb, 3);
+        }
+        MlfEnv *tenv = (MlfEnv *)rd_ptr_at(th, 16);
+        wr_ptr_at(tenv, 8, mem1);
+        wr_ptr_at(tenv, 16, mem1);
+        wr_ptr_at(tenv, 24, c132);
+
+        /* 3. Inline CONSTRUCTOR_2 (32 B) chaining list */
+        void *mem2 = inline_bump_try(32, &inline_hits);
+        if (!mem2) mem2 = mlf_constructor_allocate(133, 2);
+        uint64_t tag2 = 13u;
+        int64_t id2 = 133;
+        memcpy(mem2, &tag2, sizeof tag2);
+        memcpy((char *)mem2 + 8, &id2, sizeof id2);
+        wr_ptr_at(mem2, 16, th);
+        wr_ptr_at(mem2, 24, list);
+        list = (MlfValue *)mem2;
+    }
+    g_roots[17] = list;
+    list = NULL;
+    churn_nursery(80000);
+    GC_gcollect();
+    churn_nursery(40000);
+
+    MlfValue *cur = g_roots[17];
+    for (int i = 1999; i >= 0; --i) {
+        require(mlf_tag(cur) == 133, "inline list cons tag");
+        MlfValue *th = mlf_field(cur, 0);
+        require(rd_small(mlf_force(th)) == (int64_t)(2 * i + 10), "inline thunk sum mismatch");
+        cur = mlf_field(cur, 1);
+    }
+    require(mlf_tag(cur) == 0, "inline list nil tag");
+    g_roots[17] = NULL;
+
+    if (mlf_nursery_span == 0) {
+        require(inline_hits == 0, "disabled nursery unexpectedly allowed inline bump");
+        require(mlf_nursery_fast.cursor == NULL && mlf_nursery_fast.limit == NULL,
+                "disabled nursery left fast pointers non-null");
+    } else {
+        require(inline_hits > 5000, "inline nursery bump hit rate unexpectedly low");
+    }
+}
+
+/* --- Test 14: Deep-stack 100% pin saturation bypass & post-unwind recovery --- */
+static NOINLINE void scrub_stack_16kb(void) {
+    volatile unsigned char buf[16384];
+    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = 0;
+}
+
+static NOINLINE size_t pin_all_blocks_and_allocate(void) {
+    MlfValue * volatile stack_pins[1024];
+    for (size_t i = 0; i < 1024; ++i) stack_pins[i] = NULL;
+
+    mlf_nursery_collect_for_test();
+    size_t pinned_n = 0;
+    for (size_t i = 0; i < 1024; ++i) {
+        MlfValue *pin = mlf_constructor1(140, mk_small((int64_t)i));
+        stack_pins[pinned_n++] = pin;
+        char *cur_blk = mlf_nursery_fast.block_start;
+        if (!cur_blk) break;
+        for (int pad = 0; pad < 256 && mlf_nursery_fast.block_start == cur_blk; ++pad) {
+            (void)mlf_constructor2(142, mk_small(pad), mk_small((int64_t)i));
+        }
+        if (!mlf_nursery_fast.block_start) break;
+    }
+
+    /* Trigger minor GC while every block is pinned on this stack frame. */
+    mlf_nursery_collect_for_test();
+    require(mlf_nursery_fast.cursor == NULL && mlf_nursery_fast.limit == NULL,
+            "saturated nursery must enter old-gen bypass mode");
+
+    /* Allocate >1 MiB (32,000 objects, crossing multiple bypass cooldown windows)
+     * while 100% of nursery blocks remain pinned; link Old-Gen bypass objects
+     * directly to pinned nursery targets to stress remset_fresh_old + remset. */
+    MlfValue *list = mlf_constructor(0, 0);
+    for (int i = 0; i < 2000; ++i) {
+        for (int j = 0; j < 15; ++j) {
+            (void)mlf_constructor2(143, mk_small(i), mk_small(j));
+        }
+        MlfValue *pinned_ref = stack_pins[(size_t)i % pinned_n];
+        list = mlf_constructor2(141, pinned_ref, list);
+    }
+    g_roots[18] = list;
+
+    for (size_t i = 0; i < pinned_n; ++i) {
+        MlfValue *v = stack_pins[i];
+        require(mlf_tag(v) == 140 && rd_small(mlf_field(v, 0)) == (int64_t)i,
+                "pinned stack object corrupted during saturation bypass");
+    }
+    return pinned_n;
+}
+
+static NOINLINE void test14_deep_stack_pin_saturation(void) {
+    if (mlf_nursery_span == 0 || mlf_nursery_span > 2u * 1024u * 1024u) {
+        return;
+    }
+    size_t pinned_n = pin_all_blocks_and_allocate();
+    require(pinned_n >= 128, "expected to pin nursery blocks to saturation");
+
+    /* Unwind and scrub dead stack words, then verify automatic recovery from
+     * bypass cooldown back to fast bump-pointer nursery allocation. */
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    churn_nursery(40000);
+    GC_gcollect();
+    mlf_nursery_collect_for_test();
+
+    /* Prime an active block and verify inline bump works again. */
+    (void)mlf_constructor1(144, mk_small(1));
+    size_t recovered_hits = 0;
+    for (int i = 0; i < 16; ++i) {
+        void *mem = inline_bump_try(32, &recovered_hits);
+        if (mem) {
+            uint64_t tag = 12u;
+            int64_t id = 145;
+            memcpy(mem, &tag, sizeof tag);
+            memcpy((char *)mem + 8, &id, sizeof id);
+            wr_ptr_at(mem, 16, mk_small(i));
+        }
+    }
+    require(recovered_hits > 0, "nursery failed to recover from saturation bypass after unwind");
+
+    /* Verify all 2,000 Old-Gen bypass nodes and their evacuated targets survived. */
+    MlfValue *cur = g_roots[18];
+    for (int i = 1999; i >= 0; --i) {
+        require(mlf_tag(cur) == 141, "saturation bypass list node tag");
+        MlfValue *target = mlf_field(cur, 0);
+        require(mlf_tag(target) == 140 &&
+                    rd_small(mlf_field(target, 0)) == (int64_t)((size_t)i % pinned_n),
+                "evacuated saturation target mismatch");
+        cur = mlf_field(cur, 1);
+    }
+    require(mlf_tag(cur) == 0, "saturation bypass list nil tag");
+    g_roots[18] = NULL;
+}
+
+/* --- Test 15: MLF_OLD_GC_CAP_MB hard cap triggers Major GC under GC_FREE_SPACE_DIVISOR=1 --- */
+static NOINLINE void promote_one_batch_to_old(size_t nodes) {
+    MlfValue *list = mlf_constructor(0, 0);
+    for (size_t i = 0; i < nodes; ++i) {
+        list = mlf_constructor2(150, mk_small((int64_t)i), list);
+    }
+    g_roots[19] = list;
+    list = NULL;
+    mlf_nursery_collect_for_test();
+    g_roots[19] = NULL;
+}
+
+static NOINLINE void test15_old_gc_hard_cap_under_fsd1(void) {
+    if (mlf_nursery_span == 0) return;
+    const char *cap_env = getenv("MLF_OLD_GC_CAP_MB");
+    if (!cap_env || !cap_env[0]) return;
+    long cap_mb = strtol(cap_env, NULL, 10);
+    if (cap_mb != 16) return;
+    size_t cap_bytes = (size_t)cap_mb * 1024u * 1024u;
+    if (GC_get_heap_size() < cap_bytes * 4u) {
+        (void)GC_expand_hp(cap_bytes * 4u);
+    }
+    size_t heap = GC_get_heap_size();
+    require(heap >= cap_bytes * 4u, "failed to expand BDWGC heap for FSD=1 hard-cap test");
+
+    GC_set_free_space_divisor(1);
+    GC_gcollect();
+    unsigned long gc_before = (unsigned long)GC_get_gc_no();
+    /* Promote ~1.5x cap_bytes (24 MiB, well below >=64 MiB heap) in ~640 KiB
+     * batches via minor GC evacuation so BDWGC cannot defer collection until
+     * bytes_since_gc >= heap under GC_FREE_SPACE_DIVISOR=1. */
+    size_t batches = (cap_bytes * 3u) / (2u * 20000u * 32u) + 4u;
+    for (size_t b = 0; b < batches; ++b) {
+        promote_one_batch_to_old(20000u);
+    }
+    unsigned long gc_after = (unsigned long)GC_get_gc_no();
+    require(gc_after > gc_before,
+            "MLF_OLD_GC_CAP_MB hard cap did not trigger Major GC under GC_FREE_SPACE_DIVISOR=1");
+    require(GC_get_heap_size() <= heap + cap_bytes,
+            "heap grew unexpectedly despite MLF_OLD_GC_CAP_MB hard cap");
+}
+
+int main(void) {
+    mlf_require_runtime_v8_abi();
+    mlf_register_roots(&g_roots[0], &g_roots[32]);
+    test1_deep_list();
+    test2_env_and_rodata();
+    test3_st_array_and_freeze();
+    test4_remset_uaf_and_khash();
+    test5_strings_and_raw_buffers();
+    test6_single_transfer_busy();
+    test7_direct_slot_thunk();
+    test8_large_fresh_old();
+    test9_cycles_and_memoize_wb();
+    test10_active_stacks_overflow();
+    test11_transitive_and_completion_and_roots();
+    test12_block_tenured();
+    test13_inline_bump_protocol();
+    test14_deep_stack_pin_saturation();
+    test15_old_gc_hard_cap_under_fsd1();
+    puts("runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed");
+    return 0;
+}

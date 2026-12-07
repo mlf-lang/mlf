@@ -154,6 +154,57 @@ try {
         $activeCase = $null
         Write-Output 'Windows LLVM Win64 musttail smoke passed'
     }
+    if (Test-CaseSelected 'windows-runtime/nursery') {
+        $activeCase = 'windows-runtime/nursery'
+        Write-TestEvent @{start=$activeCase}
+        $nurseryExe = "$Output/runtime-nursery.exe"
+        $nurseryArgs = @(
+            '-O2','-std=c11','-Wall','-Wextra','-Werror',
+            '-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',
+            "-I$root/runtime","-I$NativePrefix/include",
+            "$root/tests/native/runtime_nursery.c","$root/runtime/mlf_runtime.c",
+            "$NativePrefix/lib/libgc.dll.a","$NativePrefix/lib/libgmp.dll.a",'-lshell32','-lm',
+            '-o',$nurseryExe
+        )
+        $null = Invoke-ReleaseCommand $Clang $nurseryArgs "$Output/nursery-build.log" $root
+        $savedNurseryEnv = @{
+            MLF_NURSERY = $env:MLF_NURSERY
+            MLF_NURSERY_MB = $env:MLF_NURSERY_MB
+            MLF_NURSERY_BLOCK_KB = $env:MLF_NURSERY_BLOCK_KB
+            MLF_GC_VERIFY = $env:MLF_GC_VERIFY
+        }
+        $nurseryLogs = [ordered]@{}
+        try {
+            foreach ($mode in @(
+                @{name='2kb-verify2'; env=@{MLF_NURSERY=$null; MLF_NURSERY_MB='1'; MLF_NURSERY_BLOCK_KB='2'; MLF_GC_VERIFY='2'}},
+                @{name='4kb-verify2'; env=@{MLF_NURSERY=$null; MLF_NURSERY_MB='1'; MLF_NURSERY_BLOCK_KB='4'; MLF_GC_VERIFY='2'}},
+                @{name='disabled';    env=@{MLF_NURSERY='0';   MLF_NURSERY_MB=$null; MLF_NURSERY_BLOCK_KB=$null; MLF_GC_VERIFY=$null}}
+            )) {
+                foreach ($entry in $mode.env.GetEnumerator()) {
+                    if ($null -eq $entry.Value) { Remove-Item "Env:$($entry.Key)" -ErrorAction SilentlyContinue }
+                    else { Set-Item "Env:$($entry.Key)" $entry.Value }
+                }
+                $logPath = "$Output/nursery-$($mode.name).log"
+                $text = Invoke-ReleaseCommand $nurseryExe @() $logPath $Output
+                Assert-Release ($text -match 'runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed') "Missing nursery success marker ($($mode.name))"
+                $nurseryLogs[$mode.name] = Get-ReleaseHash $logPath
+            }
+        } finally {
+            foreach ($entry in $savedNurseryEnv.GetEnumerator()) {
+                if ($null -eq $entry.Value) { Remove-Item "Env:$($entry.Key)" -ErrorAction SilentlyContinue }
+                else { Set-Item "Env:$($entry.Key)" $entry.Value }
+            }
+        }
+        $report.nursery = @{
+            passed=$true
+            source_sha256=(Get-ReleaseHash "$root/tests/native/runtime_nursery.c")
+            binary_sha256=(Get-ReleaseHash $nurseryExe)
+            logs=$nurseryLogs
+        }
+        Write-TestEvent @{id=$activeCase;status='pass';binary_sha256=$report.nursery.binary_sha256}
+        $activeCase = $null
+        Write-Output 'Windows native nursery poison/guard-page tests passed'
+    }
     if (Test-CaseSelected 'windows-runtime/path-guards') {
         $activeCase = 'windows-runtime/path-guards'
         Write-TestEvent @{start=$activeCase}
