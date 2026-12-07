@@ -72,7 +72,7 @@ FRONTEND_OUTPUT = (b'Implicit.emlf accepted\nSubset.emlf accepted\nUserDatatype.
 def verify_root_shape(source, count):
     # A pointer to untraced malloc storage would fail this independent oracle.
     globals_ty = f'{{ ptr, [0 x ptr], [{count} x ptr] }}'
-    required = [f'@{PREFIX}_globals = private global {globals_ty} zeroinitializer, align 8',
+    required = [f'@{PREFIX}_globals = private global {globals_ty} zeroinitializer, align 16',
                 f'@{PREFIX}_state = private global i32 0, align 4',
                 'call void @mlf_register_roots(',
                 f'define ptr @{PREFIX}_init(ptr %imports)',

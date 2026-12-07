@@ -51,7 +51,7 @@ def compiled_closure(fixture, before, build_log, suite):
         closure.add(input_key(path if path.is_absolute() else ROOT / path))
     return closure
 
-GUARD = 'mlf_require_runtime_v8_abi'
+GUARD = 'mlf_require_runtime_v9_abi'
 PREVIOUS_GUARD = 'mlf_require_runtime_v7_abi'
 EXPECTED = 'roundtrip λ😀\n65\n0\ncaught λ😀\nDONE\n'
 

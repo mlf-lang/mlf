@@ -26,9 +26,14 @@ static MlfValue *counted(MlfEnv *env, MlfValue *argument) {
     return mlf_env_get(env, 0);
 }
 
-/* Use the public generated-code layout, independently of the accessors. */
+/* Use the public generated-code layout, independently of the accessors.
+ * ABI v9 WHNF pointers carry Bit-3 tag (raw + 8). */
+static void *base_of(MlfValue *value) {
+    return (void *)((uintptr_t)value & ~(uintptr_t)15u);
+}
+
 static unsigned char *fields_of(MlfValue *value) {
-    return (unsigned char *)value + 24;
+    return (unsigned char *)base_of(value) + 24;
 }
 
 static MlfValue *field_at(unsigned char *fields, size_t index) {
@@ -159,8 +164,8 @@ __attribute__((noinline)) static void install_displaced_roots(void ***w24, void 
     MlfValue *b = mlf_constructor_new(18, 4);
     *w24 = alloc_weak(a);
     *w32 = alloc_weak(b);
-    disp24_root = (unsigned char *)a + 24;
-    disp32_root = (unsigned char *)b + 32;
+    disp24_root = (unsigned char *)base_of(a) + 24;
+    disp32_root = (unsigned char *)base_of(b) + 32;
 }
 
 __attribute__((noinline)) static void clobber_stack(void) {
@@ -206,24 +211,24 @@ static void check_granules_and_atomic(int expect_no_interior) {
         int atomic_kind = GC_get_kind_and_size(GC_MALLOC_ATOMIC(32), NULL);
         int traced_kind = GC_get_kind_and_size(GC_MALLOC(32), NULL);
         require(atomic_kind != traced_kind, "collector atomic and traced kinds should differ");
-        require(GC_size(d) == 32, "DOUBLE should fit in a 32-byte atomic granule");
-        require(GC_get_kind_and_size(d, NULL) == atomic_kind, "DOUBLE should use atomic heap");
-        require(GC_size(bi) == 32, "boxed Int should fit in a 32-byte atomic granule");
-        require(GC_get_kind_and_size(bi, NULL) == atomic_kind, "boxed Int should use atomic heap");
+        require(GC_size(base_of(d)) == 32, "DOUBLE should fit in a 32-byte atomic granule");
+        require(GC_get_kind_and_size(base_of(d), NULL) == atomic_kind, "DOUBLE should use atomic heap");
+        require(GC_size(base_of(bi)) == 32, "boxed Int should fit in a 32-byte atomic granule");
+        require(GC_get_kind_and_size(base_of(bi), NULL) == atomic_kind, "boxed Int should use atomic heap");
         require(GC_base(e0) == NULL, "empty environment should not heap-allocate");
         if (mlf_nursery_span == 0) {
-            require(GC_size(s) == 32, "STRING header should fit in a 32-byte granule");
-            require(GC_get_kind_and_size(s, NULL) == traced_kind, "STRING header should stay traced");
-            require(GC_size(c2) == 32, "CONSTRUCTOR_2 should fit in a 32-byte granule");
-            require(GC_get_kind_and_size(c2, NULL) == traced_kind, "CONSTRUCTOR_2 should stay traced");
+            require(GC_size(base_of(s)) == 32, "STRING header should fit in a 32-byte granule");
+            require(GC_get_kind_and_size(base_of(s), NULL) == traced_kind, "STRING header should stay traced");
+            require(GC_size(base_of(c2)) == 32, "CONSTRUCTOR_2 should fit in a 32-byte granule");
+            require(GC_get_kind_and_size(base_of(c2), NULL) == traced_kind, "CONSTRUCTOR_2 should stay traced");
             require(GC_size(ca2) == 32, "compact 2-field constructor should fit in 32 bytes");
             require(GC_size(ca3) == 48, "compact 3-field constructor should fit in 48 bytes");
             require(GC_size(e1) == 16, "1-slot environment should fit in a 16-byte granule");
             require(GC_get_kind_and_size(e1, NULL) == traced_kind, "MlfEnv should stay traced");
             require(GC_size(e3) == 32, "3-slot environment should fit in a 32-byte granule");
         } else {
-            require(((uintptr_t)s - mlf_nursery_base) < mlf_nursery_span, "STRING header should allocate in nursery");
-            require(((uintptr_t)c2 - mlf_nursery_base) < mlf_nursery_span, "CONSTRUCTOR_2 should allocate in nursery");
+            require(((uintptr_t)base_of(s) - mlf_nursery_base) < mlf_nursery_span, "STRING header should allocate in nursery");
+            require(((uintptr_t)base_of(c2) - mlf_nursery_base) < mlf_nursery_span, "CONSTRUCTOR_2 should allocate in nursery");
             require(((uintptr_t)ca2 - mlf_nursery_base) < mlf_nursery_span, "compact 2-field constructor should allocate in nursery");
             require(((uintptr_t)ca3 - mlf_nursery_base) < mlf_nursery_span, "compact 3-field constructor should allocate in nursery");
             require(((uintptr_t)e1 - mlf_nursery_base) < mlf_nursery_span, "1-slot environment should allocate in nursery");

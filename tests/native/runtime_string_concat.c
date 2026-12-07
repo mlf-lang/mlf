@@ -59,12 +59,17 @@ static MlfValue *event(MlfValue *value, unsigned id) {
     return mlf_thunk(event_value, env);
 }
 
+static const char *untag_str(MlfValue *text) {
+    return (const char *)((uintptr_t)text & ~(uintptr_t)15u);
+}
+
 static void check_bytes(MlfValue *text, const void *expected, size_t length) {
     size_t actual;
     const char *bytes;
     text = mlf_force(text);
-    memcpy(&actual, (const char *)text + 8, sizeof actual);
-    memcpy(&bytes, (const char *)text + 16, sizeof bytes);
+    const char *base = untag_str(text);
+    memcpy(&actual, base + 8, sizeof actual);
+    memcpy(&bytes, base + 16, sizeof bytes);
     require(actual == length, "byte length changed");
     require(!memcmp(bytes, expected, length), "joined bytes changed");
     require(bytes[length] == 0, "String terminator missing");
@@ -80,7 +85,7 @@ static void retain_bytes(void) {
     for (size_t j = 0; j < sizeof input; ++j) input[j] = (char)(j % 127);
     for (size_t i = 0; i < sizeof retained_sizes / sizeof retained_sizes[0]; ++i) {
         MlfValue *text = mlf_string(input, retained_sizes[i]);
-        memcpy(&retained_bytes[i], (const char *)text + 16, sizeof retained_bytes[i]);
+        memcpy(&retained_bytes[i], untag_str(text) + 16, sizeof retained_bytes[i]);
     }
 }
 
@@ -189,11 +194,13 @@ static void stress(void) {
  * Lengths below intentionally exceed real storage; overflow must stop before
  * a single byte is copied from them. */
 static struct StaticString {
-    uint32_t tag, padding;
+    _Alignas(16) uint32_t tag;
+    uint32_t padding;
     size_t length;
     const char *bytes;
     size_t *indices;
 } huge = {8, 0, SIZE_MAX - 1, "", NULL};
+static inline MlfValue *huge_val(void) { return (MlfValue *)((char *)&huge + 8); }
 
 int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
@@ -203,7 +210,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "success") || !strcmp(mode, "no-interior")) {
         ordinary();
         check_retained_bytes();
-        require(mlf_concat_string_list(cons((MlfValue *)&huge, nil())) == (MlfValue *)&huge,
+        require(mlf_concat_string_list(cons(huge_val(), nil())) == huge_val(),
                 "singleton inspected an unused byte length");
         stress();
         puts("runtime concat: bytes, scalar indices, sharing, order, ABI, and GC passed");
@@ -224,13 +231,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "wrong-head"))
         (void)mlf_concat_string_list(cons(number(0), nil()));
     else if (!strcmp(mode, "overflow-total"))
-        (void)mlf_prim1(CONCAT_STRING_LIST, cons((MlfValue *)&huge, cons(mlf_string("x", 1), nil())));
+        (void)mlf_prim1(CONCAT_STRING_LIST, cons(huge_val(), cons(mlf_string("x", 1), nil())));
     else if (!strcmp(mode, "overflow-wrap")) {
         huge.length = SIZE_MAX - 2;
         (void)mlf_force(mlf_application(mlf_primitive(CONCAT_STRING_LIST),
-            cons((MlfValue *)&huge, cons(mlf_string("xyz", 3), nil()))));
+            cons(huge_val(), cons(mlf_string("xyz", 3), nil()))));
     } else if (!strcmp(mode, "overflow-before-tail"))
-        (void)mlf_concat_string_list(cons((MlfValue *)&huge,
+        (void)mlf_concat_string_list(cons(huge_val(),
             cons(mlf_string("x", 1), poison("unneeded-tail"))));
     else require(0, "unknown probe mode");
     fputs("runtime concat: invalid operation unexpectedly succeeded\n", stderr);

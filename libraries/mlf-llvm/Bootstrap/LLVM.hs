@@ -389,7 +389,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   -- Replace it whenever the boundary changes so old producers cannot link
   -- merely by requiring a subset of the current runtime's capabilities.
   runtimeAbi :: String;
-  runtimeAbi = "mlf_require_runtime_v8_abi";
+  runtimeAbi = "mlf_require_runtime_v9_abi";
   abiDeclaration :: String;
   abiDeclaration = "declare void @" ++ runtimeAbi ++ "()";
   abiCall :: String;

@@ -63,8 +63,9 @@ static void check_bytes(MlfValue *text, const void *expected, size_t length) {
     size_t actual;
     const char *bytes;
     text = mlf_force(text);
-    memcpy(&actual, (const char *)text + 8, sizeof actual);
-    memcpy(&bytes, (const char *)text + 16, sizeof bytes);
+    const char *base = (const char *)((uintptr_t)text & ~(uintptr_t)15u);
+    memcpy(&actual, base + 8, sizeof actual);
+    memcpy(&bytes, base + 16, sizeof bytes);
     require(actual == length, "byte length changed");
     require(!memcmp(bytes, expected, length), "joined bytes changed");
     require(bytes[length] == 0, "String terminator missing");
@@ -158,11 +159,13 @@ static void stress(void) {
  * a single byte is copied from them. */
 static size_t huge_indices[] = {0, 0};
 static struct StaticString {
-    uint32_t tag, padding;
+    _Alignas(16) uint32_t tag;
+    uint32_t padding;
     size_t length;
     const char *bytes;
     size_t *indices;
 } huge = {8, 0, INT64_MAX - 1, "", huge_indices};
+static inline MlfValue *huge_val(void) { return (MlfValue *)((char *)&huge + 8); }
 
 int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
@@ -190,17 +193,17 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "wrong-head"))
         (void)mlf_pack_string_fields(cons(number(0), nil()));
     else if (!strcmp(mode, "overflow-total"))
-        (void)mlf_prim1(PACK_STRING_FIELDS, cons((MlfValue *)&huge, cons(mlf_string("x", 1), nil())));
+        (void)mlf_prim1(PACK_STRING_FIELDS, cons(huge_val(), cons(mlf_string("x", 1), nil())));
     else if (!strcmp(mode, "overflow-wrap")) {
         huge.length = INT64_MAX - 2;
         (void)mlf_force(mlf_application(mlf_primitive(PACK_STRING_FIELDS),
-            cons((MlfValue *)&huge, cons(mlf_string("xyz", 3), nil()))));
+            cons(huge_val(), cons(mlf_string("xyz", 3), nil()))));
     } else if (!strcmp(mode, "overflow-scalars")) {
         huge.length = 0;
         huge_indices[0] = INT64_MAX;
-        (void)mlf_pack_string_fields(cons((MlfValue *)&huge, poison("unneeded-tail")));
+        (void)mlf_pack_string_fields(cons(huge_val(), poison("unneeded-tail")));
     } else if (!strcmp(mode, "overflow-before-tail"))
-        (void)mlf_pack_string_fields(cons((MlfValue *)&huge, poison("unneeded-tail")));
+        (void)mlf_pack_string_fields(cons(huge_val(), poison("unneeded-tail")));
     else require(0, "unknown probe mode");
     fputs("runtime fields: invalid operation unexpectedly succeeded\n", stderr);
     return 92;

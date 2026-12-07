@@ -109,21 +109,23 @@ wideConstructor = (let { wide = (XCon "Wide" []) } in (let { declaration = (Data
 numericConstructorSource :: String
 numericConstructorSource = (H.append "data Five = Five Int Int Int Int Int; let make = \\n -> ioReturn " (H.append "(Five n (addInt n 1) (addInt n 2) (addInt n 3) (addInt n 6)) in " (H.append "do { first <- make 6; second <- make 7; " (H.append "case first of { Five a b c d e -> printInt (addInt a (addInt b (addInt c (addInt d e)))) }; " "case second of { Five a b c d e -> printInt (addInt a (addInt b (addInt c (addInt d e)))) } }"))))
 
--- Wide constructor field four is at 24 + 4*8. Count accesses to that
--- constructor, separately from the required load of a coallocated thunk's
--- environment at byte 16. No other constructor field may be read.
+-- Wide constructor field four is at 16 + 4*8 = 48 from the Bit-3 WHNF tagged
+-- pointer (raw + 8), while constructor identity is loaded directly at offset 0.
+-- Count accesses to that constructor, separately from the required load of a
+-- coallocated thunk's environment at byte 16. No other constructor field may be read.
 compactLastField :: String -> Bool
 compactLastField llvm =
  let instructions = S.map OS.words (H.lines llvm) in
- let addresses = S.filter (\parts -> S.length parts == 8 && eqString (S.index parts 2) "getelementptr" && eqString (S.index parts 3) "i8," && eqString (S.index parts 6) "i64") instructions in
- let selected = S.filter (\parts -> eqString (S.last parts) "56") addresses in
+ let addresses = S.filter (\parts -> S.length parts == 9 && eqString (S.index parts 2) "getelementptr" && eqString (S.index parts 3) "inbounds" && eqString (S.index parts 4) "i8," && eqString (S.index parts 7) "i64") instructions in
+ let selected = S.filter (\parts -> eqString (S.last parts) "48") addresses in
  case selected of
   (:) field [] ->
-   let base = S.index field 5 in
-   let fromValue = S.filter (\parts -> eqString (S.index parts 5) base) addresses in
+   let base = S.index field 6 in
+   let fromValue = S.filter (\parts -> eqString (S.index parts 6) base) addresses in
    let address = S.head field ++ "," in
    let reads = S.filter (\parts -> S.length parts > 5 && eqString (S.index parts 2) "load" && eqString (S.index parts 3) "ptr," && eqString (S.index parts 5) address) instructions in
-   S.eqList eqString (S.map S.last fromValue) (OS.words "8 56") && S.length reads == 1
+   let tagReads = S.filter (\parts -> S.length parts > 5 && eqString (S.index parts 2) "load" && eqString (S.index parts 3) "i64," && eqString (S.index parts 5) base) instructions in
+   S.eqList eqString (S.map S.last fromValue) (OS.words "48") && S.length reads == 1 && S.length tagReads == 1
   _ -> False
 
 rawFiveCode :: XTerm -> IO String

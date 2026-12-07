@@ -76,7 +76,7 @@ def main():
         manifest.update(exports=['large schema'], declarations=['layout'], constructor_tags=['tags'])
         manifest['runtime_abi'] = 'mlf_require_runtime_v7_abi'
         rejects('prior runtime ABI', lambda: N.runtime_contract(manifest))
-        manifest['runtime_abi'] = 'mlf_require_runtime_v8_abi'
+        manifest['runtime_abi'] = 'mlf_require_runtime_v9_abi'
         contract = N.runtime_contract(manifest)
         require(set(contract) == set(fields), 'unexpected compact contract fields')
         require(all(contract[field] == manifest[field] for field in fields), 'compact contract changed a field value')
@@ -93,7 +93,7 @@ def main():
         for index, owner in enumerate(('alpha', 'beta', 'gamma')):
             eligible = owner != 'beta'
             contract = {'format': 'MLF-NATIVE-CRATE-1', 'export_abi': 'mlf-crate-boxed/2',
-                        'runtime_abi': 'mlf_require_runtime_v8_abi', 'crate_id': owner,
+                        'runtime_abi': 'mlf_require_runtime_v9_abi', 'crate_id': owner,
                         'identity': 'abc'[index] * 64,
                         'status': 'eligible' if eligible else 'unsupported'}
             if eligible:
@@ -102,7 +102,7 @@ def main():
                 contract['reason'] = 'fixture requires checked IR'
             providers.append({'contract': contract, 'llvm': f'library-{index}.ll' if eligible else None})
         metadata = {'format': 'MLF-NATIVE-INSTALLATION-1', 'export_abi': 'mlf-crate-boxed/2',
-                    'runtime_abi': 'mlf_require_runtime_v8_abi', 'providers': providers}
+                    'runtime_abi': 'mlf_require_runtime_v9_abi', 'providers': providers}
         require(N.provider_rows(metadata) == providers, 'provider rows or order changed')
         outputs = set(N.output_names(metadata))
         require({'library-0.ll', 'library-0.o', 'library-2.ll', 'library-2.o', 'runtime.o'} <= outputs, 'eligible provider outputs missing')

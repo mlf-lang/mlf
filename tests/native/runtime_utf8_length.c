@@ -39,7 +39,7 @@ static void check(const unsigned char *bytes, size_t size, size_t scalars) {
     GC_reachable_here(text);
 }
 static struct StaticString {
-    uint32_t tag,padding; size_t length; const char *bytes; size_t *indices;
+    _Alignas(16) uint32_t tag; uint32_t padding; size_t length; const char *bytes; size_t *indices;
 } huge={8,0,(size_t)INT64_MAX+1,"",NULL};
 int main(int argc,char **argv) {
     need(argc==2,"expected mode"); const char *mode=argv[1];
@@ -57,7 +57,7 @@ int main(int argc,char **argv) {
     }
     if (!strcmp(mode,"bottom")) (void)mlf_string_utf8_length(thunk(poison,mlf_string("text-first",10)));
     else if (!strcmp(mode,"wrong-type")) (void)mlf_string_utf8_length(mlf_integer("1"));
-    else if (!strcmp(mode,"overflow")) (void)mlf_string_utf8_length((MlfValue *)&huge);
+    else if (!strcmp(mode,"overflow")) (void)mlf_string_utf8_length((MlfValue *)((char *)&huge + 8));
     else if (!strcmp(mode,"invalid-utf8")) {
         static const unsigned char invalid[]={0xc0,0xaf};
         (void)mlf_string_utf8_length(mlf_string((const char *)invalid,sizeof invalid));
