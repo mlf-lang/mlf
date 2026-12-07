@@ -1022,6 +1022,119 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
             "setEnv cross-GC value mismatch");
 }
 
+/* --- Test 18: W4-0A3 nursery_alloc_uninit tail-8B zeroing (D13 Iron Rule)
+ * and 16-slot FIFO Nursery child-pointer prefetch ring + compact state[] --- */
+static MlfValue *w4_a3_dummy_cb(MlfEnv *env, MlfValue *arg) {
+    (void)arg;
+    return mlf_env_get(env, 0);
+}
+
+static NOINLINE MlfValue *build_prefetch_dag(size_t width) {
+    /* Build a high-fanout diamond DAG (>16 children per wave, mixed tags,
+     * INDIRECT chains, and shared subgraphs) to wrap the 16-slot prefetch ring
+     * hundreds of times and exercise partial tail drains. */
+    MlfValue *shared = mlf_constructor2(161, mk_small(77), mk_small(88));
+    MlfValue *hole = mlf_hole();
+    mlf_fill(hole, shared);
+    MlfValue *list = mlf_constructor(0, 0);
+    for (size_t i = 0; i < width; ++i) {
+        MlfValue *c1 = mlf_constructor1(162, mk_small((int64_t)i));
+        MlfValue *app = mlf_application(c1, hole);
+        MlfEnv *e = mlf_env_new(2);
+        mlf_env_set(e, 0, c1);
+        mlf_env_set(e, 1, shared);
+        MlfValue *cl = mlf_closure(w4_a3_dummy_cb, e);
+        MlfValue *w = mlf_constructor_new(163, 4);
+        wr_ptr_at(w, 24, c1);
+        wr_ptr_at(w, 32, app);
+        wr_ptr_at(w, 40, cl);
+        wr_ptr_at(w, 48, hole);
+        list = mlf_constructor2(164, w, list);
+    }
+    return list;
+}
+
+static NOINLINE void setup_prefetch_dag_in_root(size_t width) {
+    churn_nursery(256);
+    g_roots[24] = build_prefetch_dag(width);
+}
+
+static NOINLINE void seed_embedded_env_tags_and_evacuate(void) {
+    /* Populate nursery blocks with compact mlf_thunk_new objects (which write
+     * ENV_EMBEDDED_TAG at byte +24), then evacuate so those blocks become free
+     * and get reused by 24B value_uninit objects (THUNK/CONSTRUCTOR_1/etc.). */
+    for (int i = 0; i < 4000; ++i) {
+        MlfValue *t = mlf_thunk_new(w4_a3_dummy_cb, 2);
+        MlfEnv *e = (MlfEnv *)rd_ptr_at(t, 16);
+        mlf_env_set(e, 0, mk_small(i));
+        mlf_env_set(e, 1, mk_small(i + 1));
+    }
+    mlf_nursery_collect_for_test();
+}
+
+static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
+    /* 1. D13 Iron Rule: 24B value_uninit objects MUST clear bytes [+4..+7] and
+     * [+24..+31] even when allocated into reused blocks (stale ENV_EMBEDDED_TAG)
+     * or MLF_GC_VERIFY=1 (0xDE poison). */
+    seed_embedded_env_tags_and_evacuate();
+
+    MlfEnv *env = mlf_env_new(1);
+    mlf_env_set(env, 0, mk_small(1600));
+    MlfValue *volatile pin_thunk = mlf_thunk(w4_a3_dummy_cb, env);
+    MlfValue *volatile pin_clos = mlf_closure(w4_a3_dummy_cb, env);
+    MlfValue *volatile pin_c1 = mlf_constructor1(160, mk_small(1601));
+    MlfValue *volatile pin_app = mlf_application(pin_clos, pin_c1);
+
+    MlfValue *objs[4] = { pin_thunk, pin_clos, pin_c1, pin_app };
+    if (mlf_nursery_span != 0) {
+        for (int i = 0; i < 4; ++i) {
+            uint64_t w0 = 0, w24 = 0;
+            memcpy(&w0, objs[i], sizeof w0);
+            memcpy(&w24, (const char *)objs[i] + 24, sizeof w24);
+            require((uint32_t)(w0 >> 32) == 0u, "value_uninit word0 high-32 must be zero");
+            require(w24 == 0u, "24B value_uninit trailing +24 word must be zero (D13 Iron Rule)");
+        }
+    }
+    /* Minor GC walks the pinned block via trace_value_common(NULL, obj, 1),
+     * checking +24 on pin_thunk for ENV_EMBEDDED_TAG. */
+    mlf_nursery_collect_for_test();
+    require(rd_small(mlf_force(pin_thunk)) == 1600, "pinned 24B thunk force after minor GC");
+    require(mlf_tag(pin_c1) == 160 && rd_small(mlf_field(pin_c1, 0)) == 1601,
+            "pinned 24B constructor1 intact");
+    /* Force pin_thunk -> now INDIRECT in pinned block; another minor GC checks +24 again! */
+    mlf_nursery_collect_for_test();
+    require(rd_small(mlf_force(pin_thunk)) == 1600, "pinned INDIRECT 24B thunk survived second minor GC");
+
+    /* 2. 16-slot FIFO prefetch ring stress + diamond sharing + INDIRECT + pinned target */
+    const size_t W = 2500;
+    setup_prefetch_dag_in_root(W);
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    churn_nursery(40000);
+    GC_gcollect();
+    mlf_nursery_collect_for_test();
+
+    MlfValue *cur = g_roots[24];
+    for (size_t i = W; i > 0; --i) {
+        require(mlf_tag(cur) == 164, "prefetch DAG list node tag");
+        MlfValue *w = mlf_field(cur, 0);
+        require(mlf_tag(w) == 163, "prefetch DAG wide node tag");
+        MlfValue *c1 = mlf_field(w, 0);
+        MlfValue *cl = mlf_field(w, 2);
+        MlfValue *sh = mlf_force(mlf_field(w, 3));
+        require(mlf_tag(c1) == 162 && rd_small(mlf_field(c1, 0)) == (int64_t)(i - 1),
+                "prefetch DAG c1 payload");
+        require(mlf_tag(sh) == 161 && rd_small(mlf_field(sh, 0)) == 77 &&
+                rd_small(mlf_field(sh, 1)) == 88, "prefetch DAG INDIRECT shared target");
+        MlfEnv *ce = (MlfEnv *)rd_ptr_at(cl, 16);
+        require(mlf_env_get(ce, 0) == c1 && mlf_env_get(ce, 1) == sh,
+                "prefetch DAG diamond pointer identity");
+        cur = mlf_field(cur, 1);
+    }
+    require(mlf_tag(cur) == 0, "prefetch DAG list nil tag");
+    g_roots[24] = NULL;
+}
+
 int main(void) {
     mlf_require_runtime_v8_abi();
     mlf_register_roots(&g_roots[0], &g_roots[32]);
@@ -1042,6 +1155,7 @@ int main(void) {
     test15_old_gc_hard_cap_under_fsd1();
     test16_static_primitive_table_align16_and_verify2();
     test17_string_static_inline_promotion_and_io();
+    test18_uninit_tail_zero_and_prefetch_ring();
     puts("runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed");
     return 0;
 }
