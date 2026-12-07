@@ -110,7 +110,7 @@ static MlfValue *null_env_multi2_fallback(MlfEnv *env, MlfValue *a) {
 }
 
 int main(void) {
-    mlf_require_runtime_v7_abi();
+    mlf_require_runtime_v8_abi();
 
     /* Edge-case no-ops must not crash */
     mlf_register_roots(NULL, NULL);

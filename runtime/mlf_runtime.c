@@ -178,10 +178,6 @@ static void gc_start(void) {
     mp_set_memory_functions(gc_integer_malloc,gc_integer_realloc,gc_integer_free);
     nursery_init();
 }
-/* Generated compact thunks share these traced small-object batches, indexed
- * by requested bytes / 16. A nonempty head proves initialization; debug heads
- * stay empty. */
-void *mlf_compact_pending[17];
 #if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
 /* The batch API has no debugging allocator counterpart. */
 static void *gc_malloc(size_t size) { gc_start(); return GC_MALLOC(size ? size : 1); }
@@ -248,7 +244,16 @@ static void gc_free(void *memory) {
         fprintf(stderr, "Runtime: FATAL gc_free called on nursery pointer %p\n", memory);
         abort();
     }
-    if (GC_base(memory)) GC_FREE(memory); else free(memory);
+    if (GC_base(memory)) {
+#if defined(GC_DEBUG_REPLACEMENT) && !defined(GC_DEBUG)
+        /* Under GC_DEBUG_REPLACEMENT without GC_DEBUG, GC_MALLOC produces debug
+         * objects while GC_MALLOC_ATOMIC produces plain objects and GC_FREE
+         * expands to plain GC_free; let the collector reclaim both safely. */
+        return;
+#else
+        GC_FREE(memory);
+#endif
+    } else free(memory);
 }
 #define malloc(size) gc_malloc(size)
 #define calloc(count,size) gc_calloc(count,size)
@@ -259,7 +264,7 @@ static void gc_free(void *memory) {
 #include "khash.h"
 
 /* Export one epoch for the entire native layout and primitive contract. */
-void mlf_require_runtime_v7_abi(void) {}
+void mlf_require_runtime_v8_abi(void) {}
 
 static void nursery_register_static_roots(void *low, void *high);
 
@@ -564,7 +569,10 @@ static _Noreturn void fail(const char *message) {
     exit(1);
 }
 
+static void nursery_maybe_flush_for_old_alloc(size_t size);
+
 static void *allocate(size_t size) {
+    nursery_maybe_flush_for_old_alloc(size);
     void *memory = calloc(1, size);
     if (!memory) fail("out of memory");
     return memory;
@@ -574,6 +582,7 @@ static void *allocate(size_t size) {
  * BDWGC memory so short strings, byte arrays and index tables are never
  * conservatively scanned during mark phases. */
 static void *allocate_raw_uninit(size_t size) {
+    nursery_maybe_flush_for_old_alloc(size);
     void *memory = gc_malloc_atomic(size);
     if (!memory) fail("out of memory");
     return memory;
@@ -705,7 +714,9 @@ static unsigned nursery_tenure_streak = 16u;
 static size_t nursery_tenured_blocks;
 static size_t nursery_tenured_cap;
 static size_t nursery_old_gc_cap_bytes = 256u * 1024u * 1024u;
+static size_t nursery_old_bytes_since_minor;
 static size_t nursery_bypass_remaining;
+static int nursery_in_gc;
 static int nursery_initialized;
 static int nursery_enabled;
 static int nursery_verify;
@@ -726,6 +737,22 @@ static NurseryStats nursery_stats;
 
 static inline size_t value_alloc_size(Tag tag);
 static MLF_NOINLINE void nursery_minor_gc(void);
+
+/* Bound generational nepotism: when large old-gen allocations (Strings,
+ * ByteArrays, BigInts) outpace nursery bump pressure, flush dead nursery
+ * wrappers before BDWGC marks so obsolete old-gen buffers are reclaimed. */
+static void nursery_maybe_flush_for_old_alloc(size_t size) {
+    if (!nursery_enabled || nursery_in_gc || nursery_bypass_remaining > 0) return;
+    nursery_old_bytes_since_minor += size;
+    size_t heap = GC_get_heap_size();
+    size_t limit = heap / 4u;
+    if (limit < 1024u * 1024u) limit = 1024u * 1024u;
+    if (limit > 16u * 1024u * 1024u) limit = 16u * 1024u * 1024u;
+    if (MLF_UNLIKELY(nursery_old_bytes_since_minor >= limit &&
+                     nursery_active_idx != SIZE_MAX)) {
+        nursery_minor_gc();
+    }
+}
 
 static inline size_t nursery_block_index(const void *p) {
     return ((uintptr_t)p - mlf_nursery_base) >> nursery_block_shift;
@@ -1564,6 +1591,8 @@ static inline void nursery_close_active_block(void) {
 static MLF_NOINLINE void nursery_minor_gc(void) {
     double t0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
 
+    nursery_in_gc = 1;
+    nursery_old_bytes_since_minor = 0;
     nursery_close_active_block();
 
     GC_disable();
@@ -1846,6 +1875,7 @@ static MLF_NOINLINE void nursery_minor_gc(void) {
     nursery_stats.total_blocks_sum += occupied_blocks ? occupied_blocks : nursery_block_count;
     if (nursery_stats_enabled) nursery_stats.minor_gc_ms += nursery_now_ms() - t0;
 
+    nursery_in_gc = 0;
     GC_enable();
 
     /* Trigger BDWGC old-gen collection at a capped watermark
@@ -2191,13 +2221,10 @@ MlfValue *mlf_string(const char *bytes, uint64_t length) {
     return result;
 }
 
-/* Only generated compact constructors use these batches. In debug/audit
- * builds the heads stay empty, routing every allocation through the public
- * allocator or audit hook. Each index denotes the exact requested word count.
- * GC_malloc_many adjusts padding for the active interior-pointer setting. */
+/* Slow-path constructor allocator for generated code: handles nursery refill,
+ * oversized constructors (> 512 B), disabled-nursery builds, and audit hooks. */
 _Static_assert(CONSTRUCTOR_1 == 12 && CONSTRUCTOR_2 == 13 && CONSTRUCTOR_WIDE == 28, "compact constructor tag ABI");
 _Static_assert(offsetof(MlfValue, as.packed.identity) == 8 && offsetof(MlfValue, as.packed.fields) == 16, "compact packed constructor ABI");
-void *mlf_constructor_pending[33];
 void *mlf_constructor_allocate(int64_t identity, uint64_t count) {
     if (identity < 0 || count == 0 || count > INT64_MAX ||
         count > (SIZE_MAX - 24) / sizeof(void *))

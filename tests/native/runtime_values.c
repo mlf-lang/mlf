@@ -420,19 +420,28 @@ void mlf_bench_constructed_node(int64_t identity) {
 }
 #endif
 
-/* Independently exercise the emitted allocation protocol, including its last
- * size class, the first oversized object, and debug/audit refill fallbacks. */
+/* Independently exercise the emitted v8 inline nursery bump-pointer protocol,
+ * including its 512-byte inline limit, oversized slow-path fallback, trailing
+ * padding clear, and audit builds where mlf_nursery_fast stays disabled. */
 static MlfValue *generated_constructor(int64_t identity, size_t count) {
     size_t offset = count <= 2 ? 16 : 24;
     size_t bytes = offset + 8 * count;
-    void *memory = bytes <= 256 ? mlf_constructor_pending[bytes / 8] : NULL;
-    if (memory) {
-        void *next;
-        memcpy(&next, memory, sizeof next);
-        mlf_constructor_pending[bytes / 8] = next;
-    } else memory = mlf_constructor_allocate(identity, count);
-    uint32_t kind = count == 1 ? 12 : count == 2 ? 13 : 28;
-    memset(memory, 0, 8);
+    void *memory = NULL;
+    if (bytes <= 512) {
+        size_t aligned = (bytes + 15u) & ~(size_t)15u;
+        char *cur = mlf_nursery_fast.cursor;
+        char *lim = mlf_nursery_fast.limit;
+        if (cur && (size_t)(lim - cur) >= aligned) {
+            mlf_nursery_fast.cursor = cur + aligned;
+            size_t gran = (size_t)(cur - mlf_nursery_fast.block_start) >> 4;
+            mlf_nursery_fast.start_bits[gran >> 6] |= (uint64_t)1u << (gran & 63u);
+            uint64_t zero = 0;
+            memcpy(cur + aligned - 8, &zero, sizeof zero);
+            memory = cur;
+        }
+    }
+    if (!memory) memory = mlf_constructor_allocate(identity, count);
+    uint64_t kind = count == 1 ? 12u : count == 2 ? 13u : 28u;
     memcpy(memory, &kind, sizeof kind);
     memcpy((char *)memory + 8, &identity, 8);
     if (count > 2) memcpy((char *)memory + 16, &count, 8);
@@ -443,7 +452,7 @@ static MlfValue *generated_constructor(int64_t identity, size_t count) {
     return memory;
 }
 static void inline_constructors(void) {
-    static const size_t widths[] = {1, 2, 3, 4, 5, 17, 28, 29, 30, 31, 32, 513};
+    static const size_t widths[] = {1, 2, 3, 4, 5, 17, 28, 29, 30, 31, 32, 61, 62, 513};
     for (size_t i = 0; i < sizeof widths / sizeof widths[0]; ++i) {
         size_t count = widths[i];
 #if defined(MLF_ALLOCATION_AUDIT)
@@ -462,8 +471,8 @@ static void inline_constructors(void) {
         }
 #if defined(MLF_ALLOCATION_AUDIT)
         require(constructor_audits == before + 140 * (count + 1), "inline constructor audit coverage");
-        for (size_t head = 0; head < 33; ++head)
-            require(mlf_constructor_pending[head] == NULL, "audited constructor bypassed hook");
+        require(mlf_nursery_fast.cursor == NULL && mlf_nursery_fast.limit == NULL,
+                "audited constructor enabled nursery fast path");
 #endif
     }
 }

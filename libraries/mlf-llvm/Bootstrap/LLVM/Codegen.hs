@@ -124,7 +124,7 @@ module Bootstrap.LLVM.Codegen where {
         copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
         support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, forceDefinition,
+          thunkCaptureDefinitions needs, closureChainDefinition needs, writeBarrierDefinition, forceDefinition,
           if needs forcedApplicationSymbol then forcedApplicationDefinition else []]
       } in
         Right
@@ -489,7 +489,8 @@ module Bootstrap.LLVM.Codegen where {
   closureChainDefinition needs = if needs "@mlf.closure.chain" then [
     "define private ptr @mlf.closure.chain.next(ptr %env, ptr %arg) {",
     "entry:",
-    "  %size = load i64, ptr %env, align 8",
+    "  %raw = load i64, ptr %env, align 8",
+    "  %size = and i64 %raw, 4294967295",
     "  %width = sub i64 %size, 1",
     "  %slot = getelementptr ptr, ptr %env, i64 %size",
     "  %layout = load ptr, ptr %slot, align 8",
@@ -2741,6 +2742,11 @@ module Bootstrap.LLVM.Codegen where {
                                         ("  store ptr " ++
                                          (entry ++
                                           (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
+                                      emit
+                                        ("  call void @mlf.wb.slot(ptr " ++
+                                         (cells ++
+                                          (", ptr " ++
+                                           (address ++ (", ptr " ++ (entry ++ ")"))))));
                                       cgPure (immediate 12)
                                     };
                                   _ -> failure "LLVM missing state array value"
@@ -3652,8 +3658,34 @@ module Bootstrap.LLVM.Codegen where {
       "  %canonical = call ptr @mlf_force(ptr %returned)",
       "  store i32 2, ptr %value, align 4",
       "  store ptr %canonical, ptr %code.slot, align 8",
+      "  call void @mlf.wb.slot(ptr %value, ptr %code.slot, ptr %canonical)",
       "  ret ptr %canonical",
       "}"]];
+  writeBarrierDefinition :: [] String;
+  writeBarrierDefinition =
+    ["define private void @mlf.wb.slot(ptr %owner, ptr %slot, ptr %val) {",
+     "entry:",
+     "  %v = ptrtoint ptr %val to i64",
+     "  %low = and i64 %v, 7",
+     "  %imm = icmp ne i64 %low, 0",
+     "  br i1 %imm, label %done, label %check_val",
+     "check_val:",
+     "  %base = load i64, ptr @mlf_nursery_base, align 8",
+     "  %span = load i64, ptr @mlf_nursery_span, align 8",
+     "  %voff = sub i64 %v, %base",
+     "  %vnurs = icmp ult i64 %voff, %span",
+     "  br i1 %vnurs, label %check_owner, label %done",
+     "check_owner:",
+     "  %o = ptrtoint ptr %owner to i64",
+     "  %ooff = sub i64 %o, %base",
+     "  %onurs = icmp ult i64 %ooff, %span",
+     "  br i1 %onurs, label %done, label %slow",
+     "slow:",
+     "  tail call void @mlf_wb_slot_slow(ptr %owner, ptr %slot, ptr %val)",
+     "  ret void",
+     "done:",
+     "  ret void",
+     "}"];
   forceReadyBlocks :: [] String;
   forceReadyBlocks =
     L.append ["entry:",
@@ -3712,6 +3744,10 @@ module Bootstrap.LLVM.Codegen where {
   runtimeDeclarations :: [] String;
   runtimeDeclarations =
     L.append ["declare void @llvm.sideeffect()", "declare ptr @mlf_st_freeze_array(ptr)", "@mlf_ascii_string_indices = external global i64",
+      "@mlf_nursery_base = external global i64",
+      "@mlf_nursery_span = external global i64",
+      "@mlf_nursery_fast = external global { ptr, ptr, ptr, ptr }",
+      "declare void @mlf_wb_slot_slow(ptr, ptr, ptr)",
       "declare ptr @mlf_string_utf8_length(ptr)",
       "declare ptr @mlf_string_length(ptr)", "declare ptr @mlf_string_code_at(ptr, ptr)",
       "declare ptr @mlf_concat_string_list(ptr)",
@@ -3876,23 +3912,43 @@ module Bootstrap.LLVM.Codegen where {
   ];
   constructorAllocator :: [] String;
   constructorAllocator = [
-    "@mlf_constructor_pending = external global [33 x ptr]",
     "declare ptr @mlf_constructor_allocate(i64, i64)",
-    "define private ptr @mlf.allocate.constructor(i64 %identity, i64 %count, i64 %size) noinline {",
+    "define private ptr @mlf.allocate.constructor(i64 %identity, i64 %count, i64 %size) {",
     "entry:",
-    "  %small = icmp ule i64 %size, 256",
-    "  br i1 %small, label %batch, label %slow",
-    "batch:",
-    "  %index = lshr i64 %size, 3",
-    "  %slot = getelementptr [33 x ptr], ptr @mlf_constructor_pending, i64 0, i64 %index",
-    "  %value = load ptr, ptr %slot, align 8",
-    "  %empty = icmp eq ptr %value, null",
-    "  br i1 %empty, label %slow, label %ready",
+    "  %small = icmp ule i64 %size, 512",
+    "  br i1 %small, label %fast_check, label %slow",
+    "fast_check:",
+    "  %sz_pad = add i64 %size, 15",
+    "  %aligned = and i64 %sz_pad, -16",
+    "  %cur = load ptr, ptr @mlf_nursery_fast, align 8",
+    "  %lim_p = getelementptr i8, ptr @mlf_nursery_fast, i64 8",
+    "  %lim = load ptr, ptr %lim_p, align 8",
+    "  %cur_i = ptrtoint ptr %cur to i64",
+    "  %lim_i = ptrtoint ptr %lim to i64",
+    "  %avail = sub i64 %lim_i, %cur_i",
+    "  %fits = icmp uge i64 %avail, %aligned",
+    "  br i1 %fits, label %ready, label %slow",
     "ready:",
-    "  %next = load ptr, ptr %value, align 8",
-    "  store ptr %next, ptr %slot, align 8",
-    "  store i64 0, ptr %value, align 8",
-    "  ret ptr %value",
+    "  %next = getelementptr i8, ptr %cur, i64 %aligned",
+    "  store ptr %next, ptr @mlf_nursery_fast, align 8",
+    "  %blk_p = getelementptr i8, ptr @mlf_nursery_fast, i64 16",
+    "  %blk = load ptr, ptr %blk_p, align 8",
+    "  %blk_i = ptrtoint ptr %blk to i64",
+    "  %off = sub i64 %cur_i, %blk_i",
+    "  %gran = lshr i64 %off, 4",
+    "  %widx = lshr i64 %gran, 6",
+    "  %bidx = and i64 %gran, 63",
+    "  %mask = shl i64 1, %bidx",
+    "  %bits_pp = getelementptr i8, ptr @mlf_nursery_fast, i64 24",
+    "  %bits_p = load ptr, ptr %bits_pp, align 8",
+    "  %word_p = getelementptr i64, ptr %bits_p, i64 %widx",
+    "  %old_w = load i64, ptr %word_p, align 8",
+    "  %new_w = or i64 %old_w, %mask",
+    "  store i64 %new_w, ptr %word_p, align 8",
+    "  %tail_o = sub i64 %aligned, 8",
+    "  %tail_p = getelementptr i8, ptr %cur, i64 %tail_o",
+    "  store i64 0, ptr %tail_p, align 8",
+    "  ret ptr %cur",
     "slow:",
     "  %allocated = call ptr @mlf_constructor_allocate(i64 %identity, i64 %count)",
     "  ret ptr %allocated",
@@ -3903,7 +3959,7 @@ module Bootstrap.LLVM.Codegen where {
     "define private ptr @mlf.construct.1(i64 %identity, ptr %a) noinline {",
     "entry:",
     "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 1, i64 24)",
-    "  store i32 12, ptr %value, align 4",
+    "  store i64 12, ptr %value, align 8",
     "  %id = getelementptr i8, ptr %value, i64 8",
     "  store i64 %identity, ptr %id, align 8",
     "  %first = getelementptr i8, ptr %value, i64 16",
@@ -3916,7 +3972,7 @@ module Bootstrap.LLVM.Codegen where {
     "define private ptr @mlf.construct.2(i64 %identity, ptr %a, ptr %b) noinline {",
     "entry:",
     "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 2, i64 32)",
-    "  store i32 13, ptr %value, align 4",
+    "  store i64 13, ptr %value, align 8",
     "  %id = getelementptr i8, ptr %value, i64 8",
     "  store i64 %identity, ptr %id, align 8",
     "  %first = getelementptr i8, ptr %value, i64 16",
@@ -3933,7 +3989,7 @@ module Bootstrap.LLVM.Codegen where {
     "  %fields = mul i64 %count, 8",
     "  %size = add i64 %fields, 24",
     "  %value = call ptr @mlf.allocate.constructor(i64 %identity, i64 %count, i64 %size)",
-    "  store i32 28, ptr %value, align 4",
+    "  store i64 28, ptr %value, align 8",
     "  %id = getelementptr i8, ptr %value, i64 8",
     "  store i64 %identity, ptr %id, align 8",
     "  %arity = getelementptr i8, ptr %value, i64 16",
@@ -3941,42 +3997,59 @@ module Bootstrap.LLVM.Codegen where {
     "  ret ptr %value",
     "}"
   ];
-  -- Only positive capture counts up to 28 reach this helper. They use the
-  -- same rounded, traced allocation class as gc_malloc; captures start clear.
-  -- The slow path handles initialization, refill and debug allocations.
+  -- Only positive capture counts up to 28 reach this helper (size <= 256B <= 512B).
+  -- Fast path bumps the active nursery block directly, sets start_bits, clears trailing
+  -- 8-byte alignment padding, and writes the 64-bit THUNK header + embedded env count.
   thunkAllocationDefinition :: [] String;
-  thunkAllocationDefinition =
-    (:) "@mlf_compact_pending = external global [17 x ptr]"
-      ((:) "define private ptr @mlf.allocate.thunk(ptr %code, i64 %count) noinline {"
-         ((:) "entry:"
-            ((:) "  %words = add i64 %count, 4"
-               ((:) "  %index = lshr i64 %words, 1"
-                  ((:)
-                     "  %slot = getelementptr [17 x ptr], ptr @mlf_compact_pending, i64 0, i64 %index"
-                     ((:) "  %value = load ptr, ptr %slot, align 8"
-                        ((:) "  %empty = icmp eq ptr %value, null"
-                           ((:) "  br i1 %empty, label %slow, label %ready"
-                              ((:) "ready:"
-                                 ((:) "  %next = load ptr, ptr %value, align 8"
-                                    ((:) "  store ptr %next, ptr %slot, align 8"
-                                       ((:) "  store i64 3, ptr %value, align 8"
-                                          ((:) "  %function = getelementptr i8, ptr %value, i64 8"
-                                             ((:) "  store ptr %code, ptr %function, align 8"
-                                                ((:)
-                                                   "  %environment = getelementptr i8, ptr %value, i64 24"
-                                                   ((:)
-                                                      "  %capture = getelementptr i8, ptr %value, i64 16"
-                                                      ((:)
-                                                         "  store ptr %environment, ptr %capture, align 8"
-                                                         ((:)
-                                                            "  store i64 %count, ptr %environment, align 8"
-                                                            ((:) "  ret ptr %value"
-                                                               ((:) "slow:"
-                                                                  ((:)
-                                                                     "  %allocated = call ptr @mlf_thunk_new(ptr %code, i64 %count)"
-                                                                     ((:) "  ret ptr %allocated"
-                                                                        ((:) "}"
-                                                                           [])))))))))))))))))))))));
+  thunkAllocationDefinition = [
+    "define private ptr @mlf.allocate.thunk(ptr %code, i64 %count) {",
+    "entry:",
+    "  %cap_bytes = shl i64 %count, 3",
+    "  %size = add i64 %cap_bytes, 32",
+    "  %sz_pad = add i64 %size, 15",
+    "  %aligned = and i64 %sz_pad, -16",
+    "  %cur = load ptr, ptr @mlf_nursery_fast, align 8",
+    "  %lim_p = getelementptr i8, ptr @mlf_nursery_fast, i64 8",
+    "  %lim = load ptr, ptr %lim_p, align 8",
+    "  %cur_i = ptrtoint ptr %cur to i64",
+    "  %lim_i = ptrtoint ptr %lim to i64",
+    "  %avail = sub i64 %lim_i, %cur_i",
+    "  %fits = icmp uge i64 %avail, %aligned",
+    "  br i1 %fits, label %ready, label %slow",
+    "ready:",
+    "  %next = getelementptr i8, ptr %cur, i64 %aligned",
+    "  store ptr %next, ptr @mlf_nursery_fast, align 8",
+    "  %blk_p = getelementptr i8, ptr @mlf_nursery_fast, i64 16",
+    "  %blk = load ptr, ptr %blk_p, align 8",
+    "  %blk_i = ptrtoint ptr %blk to i64",
+    "  %off = sub i64 %cur_i, %blk_i",
+    "  %gran = lshr i64 %off, 4",
+    "  %widx = lshr i64 %gran, 6",
+    "  %bidx = and i64 %gran, 63",
+    "  %mask = shl i64 1, %bidx",
+    "  %bits_pp = getelementptr i8, ptr @mlf_nursery_fast, i64 24",
+    "  %bits_p = load ptr, ptr %bits_pp, align 8",
+    "  %word_p = getelementptr i64, ptr %bits_p, i64 %widx",
+    "  %old_w = load i64, ptr %word_p, align 8",
+    "  %new_w = or i64 %old_w, %mask",
+    "  store i64 %new_w, ptr %word_p, align 8",
+    "  %tail_o = sub i64 %aligned, 8",
+    "  %tail_p = getelementptr i8, ptr %cur, i64 %tail_o",
+    "  store i64 0, ptr %tail_p, align 8",
+    "  store i64 3, ptr %cur, align 8",
+    "  %function = getelementptr i8, ptr %cur, i64 8",
+    "  store ptr %code, ptr %function, align 8",
+    "  %environment = getelementptr i8, ptr %cur, i64 24",
+    "  %capture = getelementptr i8, ptr %cur, i64 16",
+    "  store ptr %environment, ptr %capture, align 8",
+    "  %tagged = or i64 %count, 4994023603390382080",
+    "  store i64 %tagged, ptr %environment, align 8",
+    "  ret ptr %cur",
+    "slow:",
+    "  %allocated = call ptr @mlf_thunk_new(ptr %code, i64 %count)",
+    "  ret ptr %allocated",
+    "}"
+  ];
   -- Wider frames can use the existing bulk-copy path at eight captures.
   compactThunkWidth :: Int;
   compactThunkWidth = 7;

@@ -89,7 +89,7 @@ static int str_eq(MlfValue *a, const char *lit) {
 }
 
 int main(int argc, char **argv) {
-    mlf_require_runtime_v7_abi();
+    mlf_require_runtime_v8_abi();
     const char *mode = argc >= 2 ? argv[1] : "success";
 
     /* Error-parity negative modes (checked by harness against baseline stderr). */

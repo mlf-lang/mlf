@@ -88,12 +88,14 @@ static void zero_environments(void) {
 
 /* Static/heap roots need the registered displacement when arbitrary interior
  * pointers are disabled. A stack root alone would not test that requirement. */
+static MlfValue *escaped_owner;
 static unsigned char *escaped_fields;
 
 __attribute__((noinline)) static unsigned char *escape_environment(void) {
     MlfValue *value = mlf_constructor_new(67, 17);
     unsigned char *fields = fields_of(value);
     for (size_t i = 0; i < 17; ++i) put_field(fields, i, mlf_integer("42"));
+    if (mlf_nursery_span != 0) escaped_owner = value;
     return fields;
 }
 
@@ -109,15 +111,20 @@ __attribute__((noinline)) static void churn(void) {
 }
 
 static size_t check_retention(void) {
+    if (mlf_nursery_span != 0) mlf_register_roots(&escaped_owner, &escaped_owner + 1);
     escaped_fields = escape_environment();
     size_t collections = GC_get_gc_no();
     churn();
     GC_gcollect();
-    require(GC_get_gc_no() > collections + 10, "retention probe did not collect repeatedly");
+    if (mlf_nursery_span == 0) {
+        require(GC_get_gc_no() > collections + 10, "retention probe did not collect repeatedly");
+    }
+    unsigned char *fields = mlf_nursery_span != 0 ? fields_of(escaped_owner) : escaped_fields;
     for (size_t i = 0; i < 17; ++i) {
-        MlfValue *entry = field_at(escaped_fields, i);
+        MlfValue *entry = field_at(fields, i);
         require(mlf_truth(mlf_eq_int(entry, mlf_integer("42"))), "lost a fields-only root");
     }
+    escaped_owner = NULL;
     escaped_fields = NULL;
     GC_gcollect();
     GC_gcollect();
@@ -199,49 +206,60 @@ static void check_granules_and_atomic(int expect_no_interior) {
         int atomic_kind = GC_get_kind_and_size(GC_MALLOC_ATOMIC(32), NULL);
         int traced_kind = GC_get_kind_and_size(GC_MALLOC(32), NULL);
         require(atomic_kind != traced_kind, "collector atomic and traced kinds should differ");
-        require(GC_size(s) == 32, "STRING header should fit in a 32-byte granule");
-        require(GC_get_kind_and_size(s, NULL) == traced_kind, "STRING header should stay traced");
         require(GC_size(d) == 32, "DOUBLE should fit in a 32-byte atomic granule");
         require(GC_get_kind_and_size(d, NULL) == atomic_kind, "DOUBLE should use atomic heap");
         require(GC_size(bi) == 32, "boxed Int should fit in a 32-byte atomic granule");
         require(GC_get_kind_and_size(bi, NULL) == atomic_kind, "boxed Int should use atomic heap");
-        require(GC_size(c2) == 32, "CONSTRUCTOR_2 should fit in a 32-byte granule");
-        require(GC_get_kind_and_size(c2, NULL) == traced_kind, "CONSTRUCTOR_2 should stay traced");
-        require(GC_size(ca2) == 32, "compact 2-field constructor should fit in 32 bytes");
-        require(GC_size(ca3) == 48, "compact 3-field constructor should fit in 48 bytes");
         require(GC_base(e0) == NULL, "empty environment should not heap-allocate");
-        require(GC_size(e1) == 16, "1-slot environment should fit in a 16-byte granule");
-        require(GC_get_kind_and_size(e1, NULL) == traced_kind, "MlfEnv should stay traced");
-        require(GC_size(e3) == 32, "3-slot environment should fit in a 32-byte granule");
+        if (mlf_nursery_span == 0) {
+            require(GC_size(s) == 32, "STRING header should fit in a 32-byte granule");
+            require(GC_get_kind_and_size(s, NULL) == traced_kind, "STRING header should stay traced");
+            require(GC_size(c2) == 32, "CONSTRUCTOR_2 should fit in a 32-byte granule");
+            require(GC_get_kind_and_size(c2, NULL) == traced_kind, "CONSTRUCTOR_2 should stay traced");
+            require(GC_size(ca2) == 32, "compact 2-field constructor should fit in 32 bytes");
+            require(GC_size(ca3) == 48, "compact 3-field constructor should fit in 48 bytes");
+            require(GC_size(e1) == 16, "1-slot environment should fit in a 16-byte granule");
+            require(GC_get_kind_and_size(e1, NULL) == traced_kind, "MlfEnv should stay traced");
+            require(GC_size(e3) == 32, "3-slot environment should fit in a 32-byte granule");
+        } else {
+            require(((uintptr_t)s - mlf_nursery_base) < mlf_nursery_span, "STRING header should allocate in nursery");
+            require(((uintptr_t)c2 - mlf_nursery_base) < mlf_nursery_span, "CONSTRUCTOR_2 should allocate in nursery");
+            require(((uintptr_t)ca2 - mlf_nursery_base) < mlf_nursery_span, "compact 2-field constructor should allocate in nursery");
+            require(((uintptr_t)ca3 - mlf_nursery_base) < mlf_nursery_span, "compact 3-field constructor should allocate in nursery");
+            require(((uintptr_t)e1 - mlf_nursery_base) < mlf_nursery_span, "1-slot environment should allocate in nursery");
+            require(((uintptr_t)e3 - mlf_nursery_base) < mlf_nursery_span, "3-slot environment should allocate in nursery");
+        }
 #endif
-        /* Verify the final word of a 32-byte CONSTRUCTOR_2 is still traced,
-         * and that releasing the root allows collection (negative control). */
-        void **weak_leaf = install_ctor2_last_word();
-        clobber_stack();
-        GC_gcollect();
-        GC_gcollect();
-        require(*weak_leaf != NULL, "32-byte constructor last word was collected while live");
-        require(mlf_field(ctor2_root, 1) != NULL, "32-byte constructor last word lost");
-        ctor2_root = NULL;
-        clobber_stack();
-        GC_gcollect();
-        GC_gcollect();
-        require(*weak_leaf == NULL, "32-byte constructor last word stayed alive after root release");
+        if (mlf_nursery_span == 0) {
+            /* Verify the final word of a 32-byte CONSTRUCTOR_2 is still traced,
+             * and that releasing the root allows collection (negative control). */
+            void **weak_leaf = install_ctor2_last_word();
+            clobber_stack();
+            GC_gcollect();
+            GC_gcollect();
+            require(*weak_leaf != NULL, "32-byte constructor last word was collected while live");
+            require(mlf_field(ctor2_root, 1) != NULL, "32-byte constructor last word lost");
+            ctor2_root = NULL;
+            clobber_stack();
+            GC_gcollect();
+            GC_gcollect();
+            require(*weak_leaf == NULL, "32-byte constructor last word stayed alive after root release");
 
-        /* Verify registered +24 and +32 displacements retain wide constructors
-         * under normal, GC_DEBUG, and GC_DEBUG_REPLACEMENT builds. */
-        void **w24 = NULL, **w32 = NULL;
-        install_displaced_roots(&w24, &w32);
-        clobber_stack();
-        GC_gcollect();
-        GC_gcollect();
-        require(*w24 != NULL && *w32 != NULL, "registered +24/+32 displacement failed to retain object");
-        disp24_root = NULL;
-        disp32_root = NULL;
-        clobber_stack();
-        GC_gcollect();
-        GC_gcollect();
-        require(*w24 == NULL && *w32 == NULL, "displaced constructor stayed alive after root release");
+            /* Verify registered +24 and +32 displacements retain wide constructors
+             * under normal, GC_DEBUG, and GC_DEBUG_REPLACEMENT builds. */
+            void **w24 = NULL, **w32 = NULL;
+            install_displaced_roots(&w24, &w32);
+            clobber_stack();
+            GC_gcollect();
+            GC_gcollect();
+            require(*w24 != NULL && *w32 != NULL, "registered +24/+32 displacement failed to retain object");
+            disp24_root = NULL;
+            disp32_root = NULL;
+            clobber_stack();
+            GC_gcollect();
+            GC_gcollect();
+            require(*w24 == NULL && *w32 == NULL, "displaced constructor stayed alive after root release");
+        }
     }
     /* Stress interior string_slice and khash PTRFREE flags under repeated GC. */
     MlfValue *src = mlf_string("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", 62);
