@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 -- The Benchmarks Game regex-redux workload. All matching and replacement use
 -- the reusable MLF regex engine, including FASTA cleanup and the five ordered
 -- substitutions. The correctness oracle is a separate implementation.
@@ -6,12 +7,12 @@ import Bootstrap.Types
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Regex as R
 
-regex : String -> R.Regex
+regex :: String -> R.Regex
 regex pattern = case R.compile pattern of
   Left message -> panic message
   Right compiled -> compiled
 
-patterns : [] String
+patterns :: [] String
 patterns = (:) "agggtaaa|tttaccct"
   ((:) "[cgt]gggtaaa|tttaccc[acg]"
   ((:) "a[act]ggtaaa|tttacc[agt]t"
@@ -22,14 +23,14 @@ patterns = (:) "agggtaaa|tttaccct"
   ((:) "agggta[cgt]a|t[acg]taccct"
   ((:) "agggtaa[cgt]|[acg]ttaccct" []))))))))
 
-substitutions : [] ((,) String String)
+substitutions :: [] ((,) String String)
 substitutions = (:) ((,) "tHa[Nt]" "<4>")
   ((:) ((,) "aND|caN|Ha[DS]|WaS" "<3>")
   ((:) ((,) "a[NSt]|BY" "<2>")
   ((:) ((,) "<[^>]*>" "|")
   ((:) ((,) "\\|[^|][^|]*\\|" "-") []))))
 
-main : IO ()
+main :: IO ()
 main = do
   source <- getContents
   let originalLength = stringLength source

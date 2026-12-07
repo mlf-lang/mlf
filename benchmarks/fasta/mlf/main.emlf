@@ -1,3 +1,4 @@
+-- mlf:syntax mlf-haskell-v1
 -- Copy ALU, then generate both random sequences with one continuous LCG.
 -- General byte arrays buffer 1024 complete 60-column lines per output action.
 
@@ -5,7 +6,7 @@ minimum a b = if a < b then a else b
 
 chunkBytes n = n + (n + 59) / 60
 
-cumulative : DoubleArray -> Int -> Int -> IO ()
+cumulative :: DoubleArray -> Int -> Int -> IO ()
 cumulative probabilities length i =
   if i < length then do
     previous <- readDoubleArray probabilities (i - 1)
@@ -14,14 +15,14 @@ cumulative probabilities length i =
     cumulative probabilities length (i + 1)
   else return ()
 
-search : ByteArray -> DoubleArray -> DoubleArray -> Int -> Int -> IO Int
+search :: ByteArray -> DoubleArray -> DoubleArray -> Int -> Int -> IO Int
 search alphabet probabilities random lo hi =
   if lo + 1 < hi then do
     let middle = (lo + hi) / 2
     p <- readDoubleArray probabilities middle
     r <- readDoubleArray random 0
     if ltDouble r p then search alphabet probabilities random lo middle
-    else search alphabet probabilities random middle hi
+      else search alphabet probabilities random middle hi
   else readByteArray alphabet hi
 
 select alphabet probabilities random length = do
@@ -31,7 +32,7 @@ select alphabet probabilities random length = do
 
 -- Force the changing counters at saturation to keep loop arguments
 -- evaluated without changing any output work.
-repeatFill : ByteArray -> ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> IO Int
+repeatFill :: ByteArray -> ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> IO Int
 repeatFill source out length count i index column offset =
   let
     counters = i + (index + (column + offset))
@@ -52,7 +53,7 @@ repeatFill source out length count i index column offset =
         repeatFill source out length count (i + 1) next (column + 1) (offset + 1)
   else return 0
 
-repeatChunks : ByteArray -> ByteArray -> Int -> Int -> Int -> IO ()
+repeatChunks :: ByteArray -> ByteArray -> Int -> Int -> Int -> IO ()
 repeatChunks source out length remaining index =
   if remaining == 0 then return ()
   else do
@@ -61,7 +62,7 @@ repeatChunks source out length remaining index =
     putBytes out 0 (chunkBytes count)
     repeatChunks source out length (remaining - count) next
 
-randomFill : ByteArray -> DoubleArray -> IntArray -> DoubleArray -> ByteArray -> Int -> Int -> Int -> Int -> Int -> IO ()
+randomFill :: ByteArray -> DoubleArray -> IntArray -> DoubleArray -> ByteArray -> Int -> Int -> Int -> Int -> Int -> IO ()
 randomFill alphabet probabilities seed random out length count i column offset =
   let
     counters = i + (column + offset)
@@ -81,7 +82,7 @@ randomFill alphabet probabilities seed random out length count i column offset =
         randomFill alphabet probabilities seed random out length count (i + 1) (column + 1) (offset + 1)
   else return ()
 
-randomChunks : ByteArray -> DoubleArray -> IntArray -> DoubleArray -> ByteArray -> Int -> Int -> IO ()
+randomChunks :: ByteArray -> DoubleArray -> IntArray -> DoubleArray -> ByteArray -> Int -> Int -> IO ()
 randomChunks alphabet probabilities seed random out length remaining =
   if remaining == 0 then return ()
   else do
