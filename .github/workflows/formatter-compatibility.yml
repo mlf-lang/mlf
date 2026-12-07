@@ -2,21 +2,18 @@ name: Formatter compatibility
 on:
   push:
     branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+  schedule:
+    # Daily at 18:15 UTC (02:15 CST) for parser/formatter regression coverage.
+    - cron: '15 18 * * *'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  # Label notifications outside this workflow’s policy must not cancel real checks.
-  group: formatter-compatibility-${{ (!github.event.label || github.event.label.name == 'ci:skip') && github.ref || github.run_id }}
+  group: formatter-compatibility-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   formatter-compatibility:
-    name: Safe Ormolu 0.9.0.0 / current parser${{ github.event.label && github.event.label.name != 'ci:skip' && ' (unrelated label)' || '' }}
-    if: >-
-      (!github.event.label || github.event.label.name == 'ci:skip') &&
-      (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip'))
+    name: Safe Ormolu 0.9.0.0 / current parser
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -29,8 +29,22 @@ if [ "${1:-}" = --metadata-only ]; then
   release_pass
   exit
 fi
+if [ "${1:-}" = --fast-pr ]; then
+  run() { python3 -B tools/testing/run.py "$@"; }
+  run release-metadata
+  run release-metadata-diff
+  run release-pr-gate
+  run release-ci-policy
+  run release-native-ci-partition
+  run python-testing-backend-shard
+  run release-shared-provenance
+  run python-testing-manifest-snapshot
+  run release-manifest-snapshot
+  printf 'Fast PR metadata, policy, and provenance checks passed for %s.\n' "$(cat VERSION)"
+  exit
+fi
 if [ "$#" -ne 0 ]; then
-  printf 'Usage: %s\n' "$0" >&2
+  printf 'Usage: %s [--metadata-only|--fast-pr]\n' "$0" >&2
   exit 2
 fi
 
