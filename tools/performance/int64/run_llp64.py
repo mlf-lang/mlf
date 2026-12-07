@@ -58,7 +58,7 @@ def main():
             probe=out/'width-probe.c'
             probe.write_text('#include "llp64-runtime.c"\n'
                 'static void require(int ok,const char *message) { if(!ok) { fprintf(stderr,"%s\\n",message); exit(90); } }\n'
-                'static int eq(MlfValue *s,const char *e) { return s->as.string.length==strlen(e) && !memcmp(s->as.string.bytes,e,strlen(e)); }\n'
+                'static int eq(MlfValue *s,const char *e) { const MlfObj *o = mlf_untag_const(s); return o->as.string.length==strlen(e) && !memcmp(o->as.string.bytes,e,strlen(e)); }\n'
                 '#include "numeric_width_contract.h"\n'
                 'int main(void) { check_numeric_widths(); puts("PASS shared Windows numeric-width controls"); return 0; }\n')
             common=[clang,'-O2','-std=c11','-Wall','-Wextra','-Werror',*flags,'-I'+str(ROOT/'runtime')]

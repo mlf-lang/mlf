@@ -30,6 +30,7 @@
 typedef struct MlfValue {
   union { struct { const char *bytes; size_t length; } string; int64_t integer; } as;
 } MlfValue;
+typedef MlfValue MlfObj;
 #define STRING 1
 static jmp_buf host_failure;
 static const char *host_error;

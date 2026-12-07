@@ -18,15 +18,15 @@ static MlfValue *os_getEnv(MlfValue *name) {
     MlfValue *result=mlf_string(text,strlen(text)); free(text); return result;
 }
 static MlfValue *os_setEnv(MlfValue *name, MlfValue *contents) {
-    name=expect(name,STRING);
-    if (memchr(name->as.string.bytes,0,name->as.string.length)) fail("file path contains NUL");
-    if (!name->as.string.length || memchr(name->as.string.bytes,'=',name->as.string.length)) fail("IO error: setEnv failed");
-    contents=expect(contents,STRING);
-    if (memchr(contents->as.string.bytes,0,contents->as.string.length)) fail("file path contains NUL");
-    wchar_t *wide=mlf_wide(name->as.string.bytes), *value=mlf_wide(contents->as.string.bytes);
+    MlfObj *name_obj=expect(name,STRING);
+    if (memchr(name_obj->as.string.bytes,0,name_obj->as.string.length)) fail("file path contains NUL");
+    if (!name_obj->as.string.length || memchr(name_obj->as.string.bytes,'=',name_obj->as.string.length)) fail("IO error: setEnv failed");
+    MlfObj *contents_obj=expect(contents,STRING);
+    if (memchr(contents_obj->as.string.bytes,0,contents_obj->as.string.length)) fail("file path contains NUL");
+    wchar_t *wide=mlf_wide(name_obj->as.string.bytes), *value=mlf_wide(contents_obj->as.string.bytes);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(name);
-    GC_reachable_here(contents);
+    GC_reachable_here(name_obj);
+    GC_reachable_here(contents_obj);
 #endif
     int failed=!wide || !value || _wputenv_s(wide,value);
     /* The CRT treats an empty value as deletion. Win32 preserves emptiness. */
@@ -136,17 +136,17 @@ static HANDLE mlf_windows_redirect(const char *path, int stream) {
     free(wide); return result;
 }
 static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *specification) {
-    directory=expect(directory,STRING);
-    if (memchr(directory->as.string.bytes,0,directory->as.string.length)) fail("file path contains NUL");
-    specification=expect(specification,STRING);
-    size_t length=specification->as.string.length, count=0;
-    const char *text=specification->as.string.bytes;
+    MlfObj *dir_obj=expect(directory,STRING);
+    if (memchr(dir_obj->as.string.bytes,0,dir_obj->as.string.length)) fail("file path contains NUL");
+    MlfObj *spec_obj=expect(specification,STRING);
+    size_t length=spec_obj->as.string.length, count=0;
+    const char *text=spec_obj->as.string.bytes;
     if (!length || text[length-1]) fail("IO error: invalid process specification");
     for (size_t i=0; i<length; ++i) if (!text[i]) ++count;
     if (count<5) fail("IO error: invalid process specification");
     char **parts=allocate((count+1)*sizeof(char *)); size_t j=0;
-    const char *cwd=directory->as.string.bytes;
-    text=specification->as.string.bytes;
+    const char *cwd=dir_obj->as.string.bytes;
+    text=spec_obj->as.string.bytes;
     parts[j++]=(char *)text;
     for (size_t i=0; i+1<length; ++i) if (!text[i]) parts[j++]=(char *)text+i+1;
     parts[count]=NULL;
@@ -188,8 +188,8 @@ cleanup:
     for (int i=0;i<3;++i) if (streams[i]!=INVALID_HANDLE_VALUE && (i!=2 || streams[2]!=streams[1])) CloseHandle(streams[i]);
     free(line); free(working); free(parts);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(directory);
-    GC_reachable_here(specification);
+    GC_reachable_here(dir_obj);
+    GC_reachable_here(spec_obj);
 #endif
     return small(code);
 }

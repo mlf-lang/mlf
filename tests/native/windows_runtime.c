@@ -7,7 +7,8 @@ static void require(int ok, const char *message) {
 }
 static MlfValue *text(const char *s) { return mlf_string(s,strlen(s)); }
 static int eq(MlfValue *s, const char *expected) {
-    return s->as.string.length==strlen(expected) && !memcmp(s->as.string.bytes,expected,strlen(expected));
+    const MlfObj *o = mlf_untag_const(s);
+    return o->as.string.length==strlen(expected) && !memcmp(o->as.string.bytes,expected,strlen(expected));
 }
 #include "numeric_width_contract.h"
 static MlfValue *packed(const char **fields) {
@@ -48,24 +49,25 @@ static void long_paths(MlfValue *self) {
     require(eq(os_fileDigest(text(file)),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),"long file digest");
     host_command("copy",file,copied);
     require(eq(read_file(text(copied)),"abc"),"long file copy");
-    MlfValue *items=os_listDirectory(text(directory));
+    MlfObj *items=mlf_untag(os_listDirectory(text(directory)));
     int found=0;
     for (size_t i=0;i<items->as.string.length;i+=strlen(items->as.string.bytes+i)+1)
         if (!strcmp(items->as.string.bytes+i,"data \xce\xbb.mlfq")) found=1;
     require(found,"long directory enumeration");
     MlfValue *canonical=canonical_path(text(file));
-    require(strncmp(canonical->as.string.bytes,"//?/",4)!=0,"canonical path leaks extended namespace");
+    const MlfObj *canonical_obj=mlf_untag_const(canonical);
+    require(strncmp(canonical_obj->as.string.bytes,"//?/",4)!=0,"canonical path leaks extended namespace");
     require(eq(read_file(canonical),"abc"),"long canonical path roundtrip");
     /* A relative directory link must keep its target identity, and deleting
      * the link must never traverse the referenced directory. */
     host_command("link",".",alias);
-    require(eq(canonical_path(text(alias)),canonical_path(text(directory))->as.string.bytes),"long junction identity");
+    require(eq(canonical_path(text(alias)),mlf_untag_const(canonical_path(text(directory)))->as.string.bytes),"long junction identity");
     host_command("remove",alias,NULL);
     require(mlf_truth(file_exists(text(file))),"junction removal traversed target");
     host_command("link","data \xce\xbb.mlfq",alias);
-    require(eq(canonical_path(text(alias)),canonical->as.string.bytes),"long file symlink identity");
+    require(eq(canonical_path(text(alias)),canonical_obj->as.string.bytes),"long file symlink identity");
     host_command("remove",alias,NULL);
-    const char *fields[]={"10","",output,errors,self->as.string.bytes,"--echo","long path \xce\xbb",NULL};
+    const char *fields[]={"10","",output,errors,mlf_untag_const(self)->as.string.bytes,"--echo","long path \xce\xbb",NULL};
     require(small_value(os_runProcess(text(""),packed(fields)))==0,"long process redirects");
     require(eq(read_file(text(output)),"long path \xce\xbb\n") && eq(read_file(text(errors)),"error\n"),"long redirect contents");
     MlfValue *lock=os_acquireFileLock(text(lockpath));
@@ -106,24 +108,25 @@ int main(int argc, char **argv) {
     os_unsetEnv(text("MLF_WINDOWS_TEST"));
     require(eq(os_getEnv(text("MLF_WINDOWS_TEST")),""),"unset environment");
     MlfValue *self=executable_path();
-    const char *fields[]={"10","","windows-argv.out","windows-argv.err",self->as.string.bytes,"--echo","a b","a\"b","tail\\","","\xce\xbb",NULL};
+    const char *self_bytes=mlf_untag_const(self)->as.string.bytes;
+    const char *fields[]={"10","","windows-argv.out","windows-argv.err",self_bytes,"--echo","a b","a\"b","tail\\","","\xce\xbb",NULL};
     require(small_value(os_runProcess(text(""),packed(fields)))==0,"process success");
     require(eq(read_file(text("windows-argv.out")),"a b\na\"b\ntail\\\n\n\xce\xbb\n"),"argument quoting and UTF-8");
     require(eq(read_file(text("windows-argv.err")),"error\n"),"stderr redirect");
     fields[2]="windows-merged.out"; fields[3]=fields[2];
     require(small_value(os_runProcess(text(""),packed(fields)))==0,"merged redirects");
-    MlfValue *merged=read_file(text(fields[2]));
+    MlfObj *merged=mlf_untag(read_file(text(fields[2])));
     require(strstr(merged->as.string.bytes,"error\n")!=NULL && strstr(merged->as.string.bytes,"a b\n")!=NULL,"shared output descriptor");
     const char *missing[]={"5","","","","mlf-nonexistent-test-command-75c9",NULL};
     require(small_value(os_runProcess(text(""),packed(missing)))==127,"missing executable status");
-    const char *sleeping[]={"1","","","",self->as.string.bytes,"--sleep",NULL};
+    const char *sleeping[]={"1","","","",self_bytes,"--sleep",NULL};
     require(small_value(os_runProcess(text(""),packed(sleeping)))==124,"process timeout");
-    const char *tree[]={"1","","","",self->as.string.bytes,"--tree","windows-descendant.txt",NULL};
+    const char *tree[]={"1","","","",self_bytes,"--tree","windows-descendant.txt",NULL};
     require(small_value(os_runProcess(text(""),packed(tree)))==124,"process tree timeout");
     Sleep(2300);
     require(!mlf_truth(file_exists(text("windows-descendant.txt"))),"timed-out descendant survived");
     MlfValue *lock=os_acquireFileLock(text("windows-test.lock"));
-    char *lockargs[]={self->as.string.bytes,"--lock","windows-test.lock","windows-lock.out",NULL};
+    char *lockargs[]={(char *)self_bytes,"--lock","windows-test.lock","windows-lock.out",NULL};
     wchar_t *line=mlf_windows_command(lockargs); STARTUPINFOW startup={0}; startup.cb=sizeof(startup); PROCESS_INFORMATION child={0};
     require(CreateProcessW(NULL,line,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child),"spawn lock contender"); free(line);
     require(WaitForSingleObject(child.hProcess,300)==WAIT_TIMEOUT,"lock contender did not block");

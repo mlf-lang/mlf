@@ -41,14 +41,14 @@ static MlfValue *os_setEnv(MlfValue *name, MlfValue *contents) {
      * must not choose which panic or path-validation failure is observed.
      * Extract raw byte pointers only after both operands are forced so a
      * Nursery inline string cannot move while its bytes pointer is held. */
-    name = expect(name, STRING);
-    if (memchr(name->as.string.bytes, 0, name->as.string.length)) fail("file path contains NUL");
-    contents = expect(contents, STRING);
-    if (memchr(contents->as.string.bytes, 0, contents->as.string.length)) fail("file path contains NUL");
-    int rc = setenv(name->as.string.bytes, contents->as.string.bytes, 1);
+    MlfObj *name_obj = expect(name, STRING);
+    if (memchr(name_obj->as.string.bytes, 0, name_obj->as.string.length)) fail("file path contains NUL");
+    MlfObj *contents_obj = expect(contents, STRING);
+    if (memchr(contents_obj->as.string.bytes, 0, contents_obj->as.string.length)) fail("file path contains NUL");
+    int rc = setenv(name_obj->as.string.bytes, contents_obj->as.string.bytes, 1);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(name);
-    GC_reachable_here(contents);
+    GC_reachable_here(name_obj);
+    GC_reachable_here(contents_obj);
 #endif
     if (rc) fail("IO error: setEnv failed");
     return mlf_constructor(1,0);
@@ -104,17 +104,17 @@ static MlfValue *os_releaseFileLock(MlfValue *handle) {
  * stderr file, executable, arguments. Empty redirections inherit streams;
  * equal nonempty stdout/stderr paths share one descriptor. No shell is used. */
 static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *specification) {
-    directory = expect(directory, STRING);
-    if (memchr(directory->as.string.bytes, 0, directory->as.string.length)) fail("file path contains NUL");
-    specification = expect(specification, STRING);
-    size_t length = specification->as.string.length, count = 0;
-    const char *text = specification->as.string.bytes;
+    MlfObj *dir_obj = expect(directory, STRING);
+    if (memchr(dir_obj->as.string.bytes, 0, dir_obj->as.string.length)) fail("file path contains NUL");
+    MlfObj *spec_obj = expect(specification, STRING);
+    size_t length = spec_obj->as.string.length, count = 0;
+    const char *text = spec_obj->as.string.bytes;
     if (!length || text[length-1]) fail("IO error: invalid process specification");
     for (size_t i=0; i<length; ++i) if (!text[i]) ++count;
     if (count < 5) fail("IO error: invalid process specification");
     char **parts = allocate((count+1)*sizeof(char *));
-    const char *cwd = directory->as.string.bytes;
-    text = specification->as.string.bytes;
+    const char *cwd = dir_obj->as.string.bytes;
+    text = spec_obj->as.string.bytes;
     size_t j=0; parts[j++] = (char *)text;
     for (size_t i=0; i+1<length; ++i) if (!text[i]) parts[j++] = (char *)text+i+1;
     parts[count] = NULL;
@@ -186,8 +186,8 @@ static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *speci
     }
     free(parts);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(directory);
-    GC_reachable_here(specification);
+    GC_reachable_here(dir_obj);
+    GC_reachable_here(spec_obj);
 #endif
     struct timespec start,now,pause = {0,10000000};
     if (clock_gettime(CLOCK_MONOTONIC,&start)) { kill(-pid,SIGKILL); kill(pid,SIGKILL); waitpid(pid,NULL,0); fail("IO error: runProcess failed"); }
