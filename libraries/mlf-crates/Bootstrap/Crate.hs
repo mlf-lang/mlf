@@ -328,8 +328,8 @@ module Bootstrap.Crate where {
       Just root -> Modules.rootDisplayNames root (Modules.bindingNames table) display;
       Nothing -> display
     };
-  prepareCrate = prepareCrateUsing (Source.resolvedPlanParts Source.indexedRoute) compatibilityPlan (\mode external externalFrontend definition sources -> do {
-    full <- Modules.resolveCrateDefinitionsWithFrontend mode external externalFrontend definition sources;
+  prepareCrate = prepareCrateUsing (Source.resolvedPlanParts Source.indexedRoute) compatibilityPlan (\mode external externalFrontend externalData definition sources -> do {
+    full <- Modules.resolveCrateDefinitionsWithFrontendData mode external externalFrontend externalData definition sources;
     let { row ((,) isFirst item) = CompilationModule (Modules.moduleIdentity (Modules.resolvedSource item))
             (Modules.resolvedContents item) (Modules.entryExpr full item) (Modules.resolvedExports mode item)
             (if isFirst then Modules.resolvedCrateFrontend full else Modules.emptyFrontendMetadata);
@@ -350,7 +350,7 @@ module Bootstrap.Crate where {
   };
   prepareFileCrate finish = prepareCrateUsing Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrate finish);
   prepareFileCratePhased finish = prepareCratePhasedUsing Source.fileEdgePlanParts Source.filePlanFromBodyWithNewtypes (resolveFileCrate finish);
-  resolveFileCrate finish mode external externalFrontend definition sources = let {
+  resolveFileCrate finish mode external externalFrontend externalData definition sources = let {
     capture bindings source env exported renamed frontend = let {
       owner = Modules.moduleIdentity source;
       hasMain = any (\v -> eqString (Modules.valueName v) "main") (Modules.sourceValues source);
@@ -360,7 +360,7 @@ module Bootstrap.Crate where {
       reach = Modules.crateReach selected original;
       result = CompilationModules bindings units reach
     } in seq (M.foldlWithKeyStrict (\_ name reachable -> seq name (seq (Set.size reachable) ())) () reach) ((,,) result newtypes (finish result));
-    run = Modules.resolveModuleRowsWithFrontend externalFrontend (Modules.resolveFileModuleUsingWithFrontend capture) collect
+    run = Modules.resolveModuleRowsWithFrontendData externalFrontend externalData (Modules.resolveFileModuleUsingWithFrontend capture) collect
   } in Modules.resolveWithTermKeyUsing run mode external definition definition sources;
   prepareCrateUsing partsFor buildPlan resolve spec interfaces sources = mapLeft (\(CompileError _ message) -> message)
     (prepareCratePhasedUsing partsFor buildPlan resolve spec interfaces sources);
@@ -378,7 +378,8 @@ module Bootstrap.Crate where {
           sources;
         external <- externalNamespaces (specDependencies spec) interfaces;
         let {
-          externalFrontend = Modules.mergeFrontendMetadata (map (compose Artifact.crateFrontend snd) interfaces)
+          externalFrontend = Modules.mergeFrontendMetadata (map (compose Artifact.crateFrontend snd) interfaces);
+          externalData = concatMap (compose Artifact.crateData snd) interfaces
         };
         owners <- moduleOwners (specIdentity spec) sources interfaces;
         let {
@@ -391,7 +392,7 @@ module Bootstrap.Crate where {
                 (M.findWithDefault compareString encodedDefault (Modules.owner entity) encodedOwners)
                 entity
         };
-        resolve (specMode spec) external externalFrontend mangle sources
+        resolve (specMode spec) external externalFrontend externalData mangle sources
       });
       let { symbols = Modules.bindingSymbols table;
             ownBindings = Dependency.BoundValues symbols (concatMap compilationBindings resolved) };
