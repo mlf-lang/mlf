@@ -10,7 +10,7 @@ from artifact_binary_reference import Invalid, MAGIC, read_document, physical_in
 
 CONTRACT_PATH = Path(__file__).with_name('artifact_structure_contract.json')
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding='utf-8'))
-ALIASES = {'Modules.Role':'Role', 'Modules.Entity':'Entity'}
+ALIASES = {'Modules.Role':'Role', 'Modules.Entity':'Entity', 'Modules.FrontendMetadata':'FrontendMetadata'}
 SCHEMAS = {}
 for family, tag, constructor, fields in CONTRACT['schema_fields']:
     SCHEMAS.setdefault(ALIASES.get(family,family), {})[tag] = tuple(fields)

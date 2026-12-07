@@ -174,7 +174,7 @@ module Tests.TupleList where {
         expected = DataDecl "Box" (one "a") (one (ConstructorDecl "Box" fields))
       };
       case actual of {
-        SourceModule _ _ _ _ ((:) declaration []) _ _ _ _ _ ->
+        SourceModule _ _ _ _ ((:) declaration []) _ _ _ _ _ _ ->
           require (Equality.eqDataDecl declaration expected) "tuple/list datatype fields";
         _ -> fatal "missing datatype fields"
       }

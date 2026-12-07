@@ -130,14 +130,15 @@ module Bootstrap.PreparedLibraryLiteral (rawLibrary, rawLibraryPieces) where {
   };
   interfaceValue :: Artifact.CrateInterface -> W.Value;
   interfaceValue value = case value of {
-    Artifact.CrateInterface a b c d e f g h i j k l m -> W.VNode 242
+    Artifact.CrateInterface a b c d e f g h i j k l m n -> W.VNode 242
       [Q.toText a, Q.toList (Q.toTriple Q.toText Q.toText Q.toText) b,
        Q.toList Q.toText c, Q.toList (Q.toPair Q.toText (Q.toList Q.toEntity)) d,
        Q.toList (Q.toPair Q.toText (Q.toList Q.toText)) e,
        Q.toList Q.toDataDecl f, Q.toList Q.toSClassDecl g,
        Q.toList (Q.toPair Q.toText Q.toSInstanceDecl) h,
        Q.toList Q.toDataDecl i, Q.toList (Q.toPair Q.toText Q.toXType) j,
-       Q.toText k, Q.toText l, Q.toList (Q.toPair Q.toText Q.toBool) m]
+       Q.toText k, Q.toText l, Q.toList (Q.toPair Q.toText Q.toBool) m,
+       Q.toFrontendMetadata n]
   };
   fragmentValue :: Separate.UnitObject -> W.Value;
   fragmentValue value = W.VNode 241

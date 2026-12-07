@@ -121,7 +121,7 @@ module Bootstrap.ArtifactStructure where {
   };
   -- Neutral model avoids a dependency cycle with Bootstrap.CrateArtifact.
   data CrateInterfaceFields =
-    CrateInterfaceFields String ([] ((,,) String String String)) ([] String) ([] ((,) String ([] Modules.Entity))) ([] ((,) String ([] String))) ([] DataDecl) ([] SClassDecl) ([] ((,) String SInstanceDecl)) ([] DataDecl) ([] ((,) String XType)) String String ([] ((,) String Bool));
+    CrateInterfaceFields String ([] ((,,) String String String)) ([] String) ([] ((,) String ([] Modules.Entity))) ([] ((,) String ([] String))) ([] DataDecl) ([] SClassDecl) ([] ((,) String SInstanceDecl)) ([] DataDecl) ([] ((,) String XType)) String String ([] ((,) String Bool)) Modules.FrontendMetadata;
   -- Neutral model avoids a dependency cycle with Bootstrap.CrateArtifact.
   -- First field is True for LegacyCrateObject and False for CrateObject.
   data CrateObjectFields =
@@ -483,6 +483,15 @@ module Bootstrap.ArtifactStructure where {
     SSourceDefinition x0 -> W.VNode 138 [toSExpr x0];
     SCallSite x0 x1 x2 -> W.VNode 139 [toText x0, toSourceSpan x1, toSExpr x2];
     SSharedBind x0 x1 x2 x3 x4 -> W.VNode 140 [toSPattern x0, toSExpr x1, toSExpr x2, toSExpr x3, toSExpr x4];
+    SInfixChain x0 x1 -> W.VNode 141 [toSExpr x0, (toList (toPair toSInfixItem toSExpr)) x1];
+    SLeftSection x0 x1 -> W.VNode 142 [toSExpr x0, toSInfixItem x1];
+    SRightSection x0 x1 -> W.VNode 143 [toSInfixItem x0, toSExpr x1];
+    SUnaryNeg x0 -> W.VNode 144 [toSExpr x0];
+    SRecordConstruct x0 x1 -> W.VNode 145 [toText x0, (toList (toPair toText toSExpr)) x1];
+    SRecordUpdate x0 x1 -> W.VNode 146 [toSExpr x0, (toList (toPair toText toSExpr)) x1];
+    SGuard x0 x1 x2 -> W.VNode 147 [toSExpr x0, toSExpr x1, toSExpr x2];
+    SGuardFail -> W.VNode 148 [];
+    SFixityScope x0 x1 -> W.VNode 149 [(toList toFixityDecl) x0, toSExpr x1];
     SLocalLambda x0 x1 x2 -> W.VNode 260 [toBinder x0, (toMaybe toSAnnotation) x1, toSExpr x2];
     SLocalLet x0 x1 x2 -> W.VNode 261 [toBinder x0, toSExpr x1, toSExpr x2];
     SLocalRec x0 x1 -> W.VNode 262 [(toList (toTriple toBinder toRecursiveMode toSExpr)) x0, toSExpr x1];
@@ -510,6 +519,8 @@ module Bootstrap.ArtifactStructure where {
     SBoolPattern x0 -> W.VNode 157 [toBool x0];
     SAsPattern x0 x1 -> W.VNode 158 [toText x0, toSPattern x1];
     SLazyPattern x0 -> W.VNode 159 [toSPattern x0];
+    SInfixPatternChain x0 x1 -> W.VNode 165 [toSPattern x0, (toList (toPair toText toSPattern)) x1];
+    SRecordPattern x0 x1 -> W.VNode 166 [toText x0, (toList (toPair toText toSPattern)) x1];
     SLocalConstructorPattern x0 x1 -> W.VNode 271 [toText x0, (toList (toMaybe toBinder)) x1];
     SLocalVariablePattern x0 -> W.VNode 272 [toBinder x0];
     SLocalAnnotatedPattern x0 x1 -> W.VNode 273 [toBinder x0, toSAnnotation x1];
@@ -567,7 +578,9 @@ module Bootstrap.ArtifactStructure where {
     Modules.BuiltinType -> W.VNode 185 [];
     Modules.Primitive x0 -> W.VNode 186 [toPrimitive x0];
     Modules.Boolean x0 -> W.VNode 187 [toBool x0];
-    Modules.ManagedConstraint -> W.VNode 188 []
+    Modules.ManagedConstraint -> W.VNode 188 [];
+    Modules.TypeSynonym -> W.VNode 190 [];
+    Modules.FieldSelector x0 -> W.VNode 191 [toText x0]
   };
   fromRole :: W.Value -> Either String Modules.Role;
   fromRole value = S.bindEither (decodeValue ShapeRole value) expectRole;
@@ -623,9 +636,60 @@ module Bootstrap.ArtifactStructure where {
   fromImport :: W.Value -> Either String Import;
   fromImport value = S.bindEither (decodeValue ShapeImport value) expectImport;
 
+  toFixity :: Fixity -> W.Value;
+  toFixity value = case value of {
+    InfixLeft x0 -> W.VNode 221 [toInt x0];
+    InfixRight x0 -> W.VNode 222 [toInt x0];
+    InfixNone x0 -> W.VNode 223 [toInt x0]
+  };
+  fromFixity :: W.Value -> Either String Fixity;
+  fromFixity value = S.bindEither (decodeValue ShapeFixity value) expectFixity;
+
+  toTypeSynonymDecl :: TypeSynonymDecl -> W.Value;
+  toTypeSynonymDecl value = case value of {
+    TypeSynonymDecl x0 x1 x2 -> W.VNode 224 [toText x0, (toList (toPair toText toKind)) x1, toSType x2]
+  };
+  fromTypeSynonymDecl :: W.Value -> Either String TypeSynonymDecl;
+  fromTypeSynonymDecl value = S.bindEither (decodeValue ShapeTypeSynonymDecl value) expectTypeSynonymDecl;
+
+  toSInfixItem :: SInfixItem -> W.Value;
+  toSInfixItem value = case value of {
+    SInfixItem x0 x1 x2 -> W.VNode 225 [toText x0, toBool x1, (toMaybe toSourceSpan) x2]
+  };
+  fromSInfixItem :: W.Value -> Either String SInfixItem;
+  fromSInfixItem value = S.bindEither (decodeValue ShapeSInfixItem value) expectSInfixItem;
+
+  toFixityDecl :: FixityDecl -> W.Value;
+  toFixityDecl value = case value of {
+    FixityDecl x0 x1 -> W.VNode 226 [toFixity x0, (toList toText) x1]
+  };
+  fromFixityDecl :: W.Value -> Either String FixityDecl;
+  fromFixityDecl value = S.bindEither (decodeValue ShapeFixityDecl value) expectFixityDecl;
+
+  toRecordFieldDecl :: RecordFieldDecl -> W.Value;
+  toRecordFieldDecl value = case value of {
+    RecordFieldDecl x0 x1 x2 -> W.VNode 227 [toText x0, toText x1, (toList toText) x2]
+  };
+  fromRecordFieldDecl :: W.Value -> Either String RecordFieldDecl;
+  fromRecordFieldDecl value = S.bindEither (decodeValue ShapeRecordFieldDecl value) expectRecordFieldDecl;
+
+  toSourceFrontendDecls :: SourceFrontendDecls -> W.Value;
+  toSourceFrontendDecls value = case value of {
+    SourceFrontendDecls x0 x1 x2 x3 x4 x5 -> W.VNode 228 [(toList toFixityDecl) x0, (toList toTypeSynonymDecl) x1, (toList (toPair toText toText)) x2, (toList (toPair toText (toList toBool))) x3, (toList toRecordFieldDecl) x4, (toList (toTriple toText toText toSExpr)) x5]
+  };
+  fromSourceFrontendDecls :: W.Value -> Either String SourceFrontendDecls;
+  fromSourceFrontendDecls value = S.bindEither (decodeValue ShapeSourceFrontendDecls value) expectSourceFrontendDecls;
+
+  toFrontendMetadata :: Modules.FrontendMetadata -> W.Value;
+  toFrontendMetadata value = case value of {
+    Modules.FrontendMetadata x0 x1 x2 x3 x4 x5 -> W.VNode 220 [(toList (toPair toEntity toFixity)) x0, (toList toTypeSynonymDecl) x1, (toList (toTriple toText toText toText)) x2, (toList (toTriple toText toText (toList toText))) x3, (toList (toTriple toText toText toText)) x4, (toList (toTriple toText (toList toBool) toText)) x5]
+  };
+  fromFrontendMetadata :: W.Value -> Either String Modules.FrontendMetadata;
+  fromFrontendMetadata value = S.bindEither (decodeValue ShapeFrontendMetadata value) expectFrontendMetadata;
+
   toSourceModule :: SourceModule -> W.Value;
   toSourceModule value = case value of {
-    SourceModule x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 -> W.VNode 213 [toText x0, (toMaybe toText) x1, (toMaybe (toList toExport)) x2, (toList toImport) x3, (toList toDataDecl) x4, (toList toSClassDecl) x5, (toList toSInstanceDecl) x6, (toList (toTriple toText (toMaybe toSAnnotation) toSExpr)) x7, (toMaybe toSExpr) x8, toSourceSyntax x9]
+    SourceModule x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 -> W.VNode 213 [toText x0, (toMaybe toText) x1, (toMaybe (toList toExport)) x2, (toList toImport) x3, (toList toDataDecl) x4, (toList toSClassDecl) x5, (toList toSInstanceDecl) x6, (toList (toTriple toText (toMaybe toSAnnotation) toSExpr)) x7, (toMaybe toSExpr) x8, toSourceSyntax x9, toSourceFrontendDecls x10]
   };
   fromSourceModule :: W.Value -> Either String SourceModule;
   fromSourceModule value = S.bindEither (decodeValue ShapeSourceModule value) expectSourceModule;
@@ -649,15 +713,15 @@ module Bootstrap.ArtifactStructure where {
   toCrateInterfaceFields = encodeCrateInterfaceFields toXType;
   toStoredCrateInterfaceFields = encodeCrateInterfaceFields toStoredXType;
   encodeCrateInterfaceFields encodeType value = case value of {
-    CrateInterfaceFields x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 -> W.VNode 242 [toText x0, (toList (toTriple toText toText toText)) x1, (toList toText) x2, (toList (toPair toText (toList toEntity))) x3, (toList (toPair toText (toList toText))) x4, (toList toDataDecl) x5, (toList toSClassDecl) x6, (toList (toPair toText toInterfaceInstance)) x7, (toList toDataDecl) x8, (toList (toPair toText encodeType)) x9, toText x10, toText x11, (toList (toPair toText toBool)) x12]
+    CrateInterfaceFields x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 -> W.VNode 242 [toText x0, (toList (toTriple toText toText toText)) x1, (toList toText) x2, (toList (toPair toText (toList toEntity))) x3, (toList (toPair toText (toList toText))) x4, (toList toDataDecl) x5, (toList toSClassDecl) x6, (toList (toPair toText toInterfaceInstance)) x7, (toList toDataDecl) x8, (toList (toPair toText encodeType)) x9, toText x10, toText x11, (toList (toPair toText toBool)) x12, toFrontendMetadata x13]
   };
   -- Share the ordinary encoding's field values, but let metadata receipts
   -- keep binding types in their compact typed form. Splitting at field 9 keeps
   -- comparison in wire order; excluded instance bodies stay outside the key.
-  crateMetadataParts fields@(CrateInterfaceFields _ _ _ _ _ _ _ _ _ bindings _ _ _) =
+  crateMetadataParts fields@(CrateInterfaceFields _ _ _ _ _ _ _ _ _ bindings _ _ _ _) =
     let { value = toCrateInterfaceFields fields } in case value of {
-      W.VNode _ [a,b,c,d,e,f,g,h,i,_,k,l,m] ->
-        (,,,) value [a,b,c,d,e,f,g,h,i] bindings [k,l,m];
+      W.VNode _ [a,b,c,d,e,f,g,h,i,_,k,l,m,n] ->
+        (,,,) value [a,b,c,d,e,f,g,h,i] bindings [k,l,m,n];
       _ -> panic "invalid internal crate interface encoding"
     };
   -- Exact equality of the structural encoding, including constructor tags,
@@ -1064,6 +1128,13 @@ module Bootstrap.ArtifactStructure where {
     ShapeTermRef |
     ShapeScopeOwner |
     ShapeCandidateEnvironment |
+    ShapeFrontendMetadata |
+    ShapeFixity |
+    ShapeTypeSynonymDecl |
+    ShapeSInfixItem |
+    ShapeFixityDecl |
+    ShapeRecordFieldDecl |
+    ShapeSourceFrontendDecls |
     ShapeList DecodeShape |
     ShapePair DecodeShape DecodeShape |
     ShapeTriple DecodeShape DecodeShape DecodeShape |
@@ -1118,6 +1189,13 @@ module Bootstrap.ArtifactStructure where {
     DecodedTermRef TermRef |
     DecodedScopeOwner ScopeOwner |
     DecodedCandidateEnvironment CandidateEnvironment |
+    DecodedFrontendMetadata Modules.FrontendMetadata |
+    DecodedFixity Fixity |
+    DecodedTypeSynonymDecl TypeSynonymDecl |
+    DecodedSInfixItem SInfixItem |
+    DecodedFixityDecl FixityDecl |
+    DecodedRecordFieldDecl RecordFieldDecl |
+    DecodedSourceFrontendDecls SourceFrontendDecls |
     DecodedList ([] Decoded) |
     DecodedPair Decoded Decoded |
     DecodedTriple Decoded Decoded Decoded |
@@ -1182,6 +1260,13 @@ module Bootstrap.ArtifactStructure where {
     ShapeTermRef -> 46;
     ShapeScopeOwner -> 47;
     ShapeCandidateEnvironment -> 48;
+    ShapeFrontendMetadata -> 49;
+    ShapeFixity -> 50;
+    ShapeTypeSynonymDecl -> 51;
+    ShapeSInfixItem -> 52;
+    ShapeFixityDecl -> 53;
+    ShapeRecordFieldDecl -> 54;
+    ShapeSourceFrontendDecls -> 55;
     ShapeList _ -> 1001;
     ShapePair _ _ -> 1002;
     ShapeTriple _ _ _ -> 1003;
@@ -1468,9 +1553,9 @@ module Bootstrap.ArtifactStructure where {
   };
   inspectInput :: DecodeShape -> Int -> DecodeInput -> Either String DecodeView;
   inspectInput shape remaining input = let {
-    -- Only a list shape has variable arity. No closed constructor exceeds 13
+    -- Only a list shape has variable arity. No closed constructor exceeds 14
     -- fields, so malformed wide fixed-arity nodes are rejected before copying.
-    arityLimit = case shape of { ShapeList _ -> W.maxEdges W.defaultLimits; _ -> 13 };
+    arityLimit = case shape of { ShapeList _ -> W.maxEdges W.defaultLimits; _ -> 14 };
     width = S.min remaining arityLimit
   } in case input of {
     StoredInput graph plans index -> case (,) shape (IM.lookup index plans) of {
@@ -1965,6 +2050,55 @@ module Bootstrap.ArtifactStructure where {
   };
   fromGraphCandidateEnvironment :: W.Graph -> Int -> Either String CandidateEnvironment;
   fromGraphCandidateEnvironment graph index = S.bindEither (decodeGraphValue ShapeCandidateEnvironment graph index) expectCandidateEnvironment;
+  expectFrontendMetadata :: Decoded -> Either String Modules.FrontendMetadata;
+  expectFrontendMetadata value = case value of {
+    DecodedFrontendMetadata result -> Right result;
+    _ -> malformed "typed FrontendMetadata result"
+  };
+  fromGraphFrontendMetadata :: W.Graph -> Int -> Either String Modules.FrontendMetadata;
+  fromGraphFrontendMetadata graph index = S.bindEither (decodeGraphValue ShapeFrontendMetadata graph index) expectFrontendMetadata;
+  expectFixity :: Decoded -> Either String Fixity;
+  expectFixity value = case value of {
+    DecodedFixity result -> Right result;
+    _ -> malformed "typed Fixity result"
+  };
+  fromGraphFixity :: W.Graph -> Int -> Either String Fixity;
+  fromGraphFixity graph index = S.bindEither (decodeGraphValue ShapeFixity graph index) expectFixity;
+  expectTypeSynonymDecl :: Decoded -> Either String TypeSynonymDecl;
+  expectTypeSynonymDecl value = case value of {
+    DecodedTypeSynonymDecl result -> Right result;
+    _ -> malformed "typed TypeSynonymDecl result"
+  };
+  fromGraphTypeSynonymDecl :: W.Graph -> Int -> Either String TypeSynonymDecl;
+  fromGraphTypeSynonymDecl graph index = S.bindEither (decodeGraphValue ShapeTypeSynonymDecl graph index) expectTypeSynonymDecl;
+  expectSInfixItem :: Decoded -> Either String SInfixItem;
+  expectSInfixItem value = case value of {
+    DecodedSInfixItem result -> Right result;
+    _ -> malformed "typed SInfixItem result"
+  };
+  fromGraphSInfixItem :: W.Graph -> Int -> Either String SInfixItem;
+  fromGraphSInfixItem graph index = S.bindEither (decodeGraphValue ShapeSInfixItem graph index) expectSInfixItem;
+  expectFixityDecl :: Decoded -> Either String FixityDecl;
+  expectFixityDecl value = case value of {
+    DecodedFixityDecl result -> Right result;
+    _ -> malformed "typed FixityDecl result"
+  };
+  fromGraphFixityDecl :: W.Graph -> Int -> Either String FixityDecl;
+  fromGraphFixityDecl graph index = S.bindEither (decodeGraphValue ShapeFixityDecl graph index) expectFixityDecl;
+  expectRecordFieldDecl :: Decoded -> Either String RecordFieldDecl;
+  expectRecordFieldDecl value = case value of {
+    DecodedRecordFieldDecl result -> Right result;
+    _ -> malformed "typed RecordFieldDecl result"
+  };
+  fromGraphRecordFieldDecl :: W.Graph -> Int -> Either String RecordFieldDecl;
+  fromGraphRecordFieldDecl graph index = S.bindEither (decodeGraphValue ShapeRecordFieldDecl graph index) expectRecordFieldDecl;
+  expectSourceFrontendDecls :: Decoded -> Either String SourceFrontendDecls;
+  expectSourceFrontendDecls value = case value of {
+    DecodedSourceFrontendDecls result -> Right result;
+    _ -> malformed "typed SourceFrontendDecls result"
+  };
+  fromGraphSourceFrontendDecls :: W.Graph -> Int -> Either String SourceFrontendDecls;
+  fromGraphSourceFrontendDecls graph index = S.bindEither (decodeGraphValue ShapeSourceFrontendDecls graph index) expectSourceFrontendDecls;
   expectList :: forall a. (Decoded -> Either String a) -> Decoded -> Either String ([] a);
   expectList decode value = case value of {
     DecodedList values -> expectListAt decode values [];
@@ -2625,6 +2759,51 @@ module Bootstrap.ArtifactStructure where {
             scheduleFields remaining 140 [(,) ShapeSPattern x0, (,) ShapeSExpr x1, (,) ShapeSExpr x2, (,) ShapeSExpr x3, (,) ShapeSExpr x4] rest values memo;
           _ -> malformed "SSharedBind arity"
         }
+        else if tag == 141 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 141 [(,) ShapeSExpr x0, (,) (ShapeList (ShapePair ShapeSInfixItem ShapeSExpr)) x1] rest values memo;
+          _ -> malformed "SInfixChain arity"
+        }
+        else if tag == 142 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 142 [(,) ShapeSExpr x0, (,) ShapeSInfixItem x1] rest values memo;
+          _ -> malformed "SLeftSection arity"
+        }
+        else if tag == 143 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 143 [(,) ShapeSInfixItem x0, (,) ShapeSExpr x1] rest values memo;
+          _ -> malformed "SRightSection arity"
+        }
+        else if tag == 144 then case fields of {
+          [x0] ->
+            scheduleFields remaining 144 [(,) ShapeSExpr x0] rest values memo;
+          _ -> malformed "SUnaryNeg arity"
+        }
+        else if tag == 145 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 145 [(,) ShapeText x0, (,) (ShapeList (ShapePair ShapeText ShapeSExpr)) x1] rest values memo;
+          _ -> malformed "SRecordConstruct arity"
+        }
+        else if tag == 146 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 146 [(,) ShapeSExpr x0, (,) (ShapeList (ShapePair ShapeText ShapeSExpr)) x1] rest values memo;
+          _ -> malformed "SRecordUpdate arity"
+        }
+        else if tag == 147 then case fields of {
+          [x0, x1, x2] ->
+            scheduleFields remaining 147 [(,) ShapeSExpr x0, (,) ShapeSExpr x1, (,) ShapeSExpr x2] rest values memo;
+          _ -> malformed "SGuard arity"
+        }
+        else if tag == 148 then case fields of {
+          [] ->
+            scheduleFields remaining 148 [] rest values memo;
+          _ -> malformed "SGuardFail arity"
+        }
+        else if tag == 149 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 149 [(,) (ShapeList ShapeFixityDecl) x0, (,) ShapeSExpr x1] rest values memo;
+          _ -> malformed "SFixityScope arity"
+        }
         else if tag == 260 then case fields of {
           [x0, x1, x2] ->
             scheduleFields remaining 260 [(,) ShapeBinder x0, (,) (ShapeMaybe ShapeSAnnotation) x1, (,) ShapeSExpr x2] rest values memo;
@@ -2734,6 +2913,16 @@ module Bootstrap.ArtifactStructure where {
           [x0] ->
             scheduleFields remaining 159 [(,) ShapeSPattern x0] rest values memo;
           _ -> malformed "SLazyPattern arity"
+        }
+        else if tag == 165 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 165 [(,) ShapeSPattern x0, (,) (ShapeList (ShapePair ShapeText ShapeSPattern)) x1] rest values memo;
+          _ -> malformed "SInfixPatternChain arity"
+        }
+        else if tag == 166 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 166 [(,) ShapeText x0, (,) (ShapeList (ShapePair ShapeText ShapeSPattern)) x1] rest values memo;
+          _ -> malformed "SRecordPattern arity"
         }
         else if tag == 271 then case fields of {
           [x0, x1] ->
@@ -2875,6 +3064,16 @@ module Bootstrap.ArtifactStructure where {
             scheduleFields remaining 188 [] rest values memo;
           _ -> malformed "Modules.ManagedConstraint arity"
         }
+        else if tag == 190 then case fields of {
+          [] ->
+            scheduleFields remaining 190 [] rest values memo;
+          _ -> malformed "Modules.TypeSynonym arity"
+        }
+        else if tag == 191 then case fields of {
+          [x0] ->
+            scheduleFields remaining 191 [(,) ShapeText x0] rest values memo;
+          _ -> malformed "Modules.FieldSelector arity"
+        }
         else malformed "Role tag";
       _ -> malformed "Role"
     };
@@ -2985,8 +3184,8 @@ module Bootstrap.ArtifactStructure where {
     ShapeSourceModule -> case value of {
       ViewNode tag fields ->
         if tag == 213 then case fields of {
-          [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9] ->
-            scheduleFields remaining 213 [(,) ShapeText x0, (,) (ShapeMaybe ShapeText) x1, (,) (ShapeMaybe (ShapeList ShapeExport)) x2, (,) (ShapeList ShapeImport) x3, (,) (ShapeList ShapeDataDecl) x4, (,) (ShapeList ShapeSClassDecl) x5, (,) (ShapeList ShapeSInstanceDecl) x6, (,) (ShapeList (ShapeTriple ShapeText (ShapeMaybe ShapeSAnnotation) ShapeSExpr)) x7, (,) (ShapeMaybe ShapeSExpr) x8, (,) ShapeSourceSyntax x9] rest values memo;
+          [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10] ->
+            scheduleFields remaining 213 [(,) ShapeText x0, (,) (ShapeMaybe ShapeText) x1, (,) (ShapeMaybe (ShapeList ShapeExport)) x2, (,) (ShapeList ShapeImport) x3, (,) (ShapeList ShapeDataDecl) x4, (,) (ShapeList ShapeSClassDecl) x5, (,) (ShapeList ShapeSInstanceDecl) x6, (,) (ShapeList (ShapeTriple ShapeText (ShapeMaybe ShapeSAnnotation) ShapeSExpr)) x7, (,) (ShapeMaybe ShapeSExpr) x8, (,) ShapeSourceSyntax x9, (,) ShapeSourceFrontendDecls x10] rest values memo;
           _ -> malformed "SourceModule arity"
         }
         else malformed "SourceModule tag";
@@ -3020,8 +3219,8 @@ module Bootstrap.ArtifactStructure where {
     ShapeCrateInterfaceFields -> case value of {
       ViewNode tag fields ->
         if tag == 242 then case fields of {
-          [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12] ->
-            scheduleFields remaining 242 [(,) ShapeText x0, (,) (ShapeList (ShapeTriple ShapeText ShapeText ShapeText)) x1, (,) (ShapeList ShapeText) x2, (,) (ShapeList (ShapePair ShapeText (ShapeList ShapeEntity))) x3, (,) (ShapeList (ShapePair ShapeText (ShapeList ShapeText))) x4, (,) (ShapeList ShapeDataDecl) x5, (,) (ShapeList ShapeSClassDecl) x6, (,) (ShapeList (ShapePair ShapeText ShapeInterfaceInstance)) x7, (,) (ShapeList ShapeDataDecl) x8, (,) (ShapeList (ShapePair ShapeText ShapeXType)) x9, (,) ShapeText x10, (,) ShapeText x11, (,) (ShapeList (ShapePair ShapeText ShapeBool)) x12] rest values memo;
+          [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13] ->
+            scheduleFields remaining 242 [(,) ShapeText x0, (,) (ShapeList (ShapeTriple ShapeText ShapeText ShapeText)) x1, (,) (ShapeList ShapeText) x2, (,) (ShapeList (ShapePair ShapeText (ShapeList ShapeEntity))) x3, (,) (ShapeList (ShapePair ShapeText (ShapeList ShapeText))) x4, (,) (ShapeList ShapeDataDecl) x5, (,) (ShapeList ShapeSClassDecl) x6, (,) (ShapeList (ShapePair ShapeText ShapeInterfaceInstance)) x7, (,) (ShapeList ShapeDataDecl) x8, (,) (ShapeList (ShapePair ShapeText ShapeXType)) x9, (,) ShapeText x10, (,) ShapeText x11, (,) (ShapeList (ShapePair ShapeText ShapeBool)) x12, (,) ShapeFrontendMetadata x13] rest values memo;
           _ -> malformed "CrateInterfaceFields arity"
         }
         else malformed "CrateInterfaceFields tag";
@@ -3106,6 +3305,83 @@ module Bootstrap.ArtifactStructure where {
         scheduleFields remaining 257 [(,) ShapeScopeOwner x0, (,) (ShapeList (ShapePair ShapeEvidenceRole ShapeTermRef)) x1] rest values memo
         else malformed "CandidateEnvironment tag";
       _ -> malformed "CandidateEnvironment"
+    };
+    ShapeFrontendMetadata -> case value of {
+      ViewNode tag fields ->
+        if tag == 220 then case fields of {
+          [x0, x1, x2, x3, x4, x5] ->
+            scheduleFields remaining 220 [(,) (ShapeList (ShapePair ShapeEntity ShapeFixity)) x0, (,) (ShapeList ShapeTypeSynonymDecl) x1, (,) (ShapeList (ShapeTriple ShapeText ShapeText ShapeText)) x2, (,) (ShapeList (ShapeTriple ShapeText ShapeText (ShapeList ShapeText))) x3, (,) (ShapeList (ShapeTriple ShapeText ShapeText ShapeText)) x4, (,) (ShapeList (ShapeTriple ShapeText (ShapeList ShapeBool) ShapeText)) x5] rest values memo;
+          _ -> malformed "Modules.FrontendMetadata arity"
+        }
+        else malformed "FrontendMetadata tag";
+      _ -> malformed "FrontendMetadata"
+    };
+    ShapeFixity -> case value of {
+      ViewNode tag fields ->
+        if tag == 221 then case fields of {
+          [x0] -> scheduleFields remaining 221 [(,) ShapeInt x0] rest values memo;
+          _ -> malformed "InfixLeft arity"
+        }
+        else if tag == 222 then case fields of {
+          [x0] -> scheduleFields remaining 222 [(,) ShapeInt x0] rest values memo;
+          _ -> malformed "InfixRight arity"
+        }
+        else if tag == 223 then case fields of {
+          [x0] -> scheduleFields remaining 223 [(,) ShapeInt x0] rest values memo;
+          _ -> malformed "InfixNone arity"
+        }
+        else malformed "Fixity tag";
+      _ -> malformed "Fixity"
+    };
+    ShapeTypeSynonymDecl -> case value of {
+      ViewNode tag fields ->
+        if tag == 224 then case fields of {
+          [x0, x1, x2] ->
+            scheduleFields remaining 224 [(,) ShapeText x0, (,) (ShapeList (ShapePair ShapeText ShapeKind)) x1, (,) ShapeSType x2] rest values memo;
+          _ -> malformed "TypeSynonymDecl arity"
+        }
+        else malformed "TypeSynonymDecl tag";
+      _ -> malformed "TypeSynonymDecl"
+    };
+    ShapeSInfixItem -> case value of {
+      ViewNode tag fields ->
+        if tag == 225 then case fields of {
+          [x0, x1, x2] ->
+            scheduleFields remaining 225 [(,) ShapeText x0, (,) ShapeBool x1, (,) (ShapeMaybe ShapeSourceSpan) x2] rest values memo;
+          _ -> malformed "SInfixItem arity"
+        }
+        else malformed "SInfixItem tag";
+      _ -> malformed "SInfixItem"
+    };
+    ShapeFixityDecl -> case value of {
+      ViewNode tag fields ->
+        if tag == 226 then case fields of {
+          [x0, x1] ->
+            scheduleFields remaining 226 [(,) ShapeFixity x0, (,) (ShapeList ShapeText) x1] rest values memo;
+          _ -> malformed "FixityDecl arity"
+        }
+        else malformed "FixityDecl tag";
+      _ -> malformed "FixityDecl"
+    };
+    ShapeRecordFieldDecl -> case value of {
+      ViewNode tag fields ->
+        if tag == 227 then case fields of {
+          [x0, x1, x2] ->
+            scheduleFields remaining 227 [(,) ShapeText x0, (,) ShapeText x1, (,) (ShapeList ShapeText) x2] rest values memo;
+          _ -> malformed "RecordFieldDecl arity"
+        }
+        else malformed "RecordFieldDecl tag";
+      _ -> malformed "RecordFieldDecl"
+    };
+    ShapeSourceFrontendDecls -> case value of {
+      ViewNode tag fields ->
+        if tag == 228 then case fields of {
+          [x0, x1, x2, x3, x4, x5] ->
+            scheduleFields remaining 228 [(,) (ShapeList ShapeFixityDecl) x0, (,) (ShapeList ShapeTypeSynonymDecl) x1, (,) (ShapeList (ShapePair ShapeText ShapeText)) x2, (,) (ShapeList (ShapePair ShapeText (ShapeList ShapeBool))) x3, (,) (ShapeList ShapeRecordFieldDecl) x4, (,) (ShapeList (ShapeTriple ShapeText ShapeText ShapeSExpr)) x5] rest values memo;
+          _ -> malformed "SourceFrontendDecls arity"
+        }
+        else malformed "SourceFrontendDecls tag";
+      _ -> malformed "SourceFrontendDecls"
     }
   };
   assembleDecoded :: Int -> [] Decoded -> Either String Decoded;
@@ -3819,6 +4095,74 @@ module Bootstrap.ArtifactStructure where {
       };
       _ -> malformed "typed SSharedBind assembly"
     }
+    else if tag == 141 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSExpr x0;
+        y1 <- (expectList (expectPair expectSInfixItem expectSExpr)) x1;
+        Right (DecodedSExpr (SInfixChain y0 y1))
+      };
+      _ -> malformed "typed SInfixChain assembly"
+    }
+    else if tag == 142 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSExpr x0;
+        y1 <- expectSInfixItem x1;
+        Right (DecodedSExpr (SLeftSection y0 y1))
+      };
+      _ -> malformed "typed SLeftSection assembly"
+    }
+    else if tag == 143 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSInfixItem x0;
+        y1 <- expectSExpr x1;
+        Right (DecodedSExpr (SRightSection y0 y1))
+      };
+      _ -> malformed "typed SRightSection assembly"
+    }
+    else if tag == 144 then case fields of {
+      [x0] -> do {
+        y0 <- expectSExpr x0;
+        Right (DecodedSExpr (SUnaryNeg y0))
+      };
+      _ -> malformed "typed SUnaryNeg assembly"
+    }
+    else if tag == 145 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectText x0;
+        y1 <- (expectList (expectPair expectText expectSExpr)) x1;
+        Right (DecodedSExpr (SRecordConstruct y0 y1))
+      };
+      _ -> malformed "typed SRecordConstruct assembly"
+    }
+    else if tag == 146 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSExpr x0;
+        y1 <- (expectList (expectPair expectText expectSExpr)) x1;
+        Right (DecodedSExpr (SRecordUpdate y0 y1))
+      };
+      _ -> malformed "typed SRecordUpdate assembly"
+    }
+    else if tag == 147 then case fields of {
+      [x0, x1, x2] -> do {
+        y0 <- expectSExpr x0;
+        y1 <- expectSExpr x1;
+        y2 <- expectSExpr x2;
+        Right (DecodedSExpr (SGuard y0 y1 y2))
+      };
+      _ -> malformed "typed SGuard assembly"
+    }
+    else if tag == 148 then case fields of {
+      [] -> Right (DecodedSExpr SGuardFail);
+      _ -> malformed "typed SGuardFail assembly"
+    }
+    else if tag == 149 then case fields of {
+      [x0, x1] -> do {
+        y0 <- (expectList expectFixityDecl) x0;
+        y1 <- expectSExpr x1;
+        Right (DecodedSExpr (SFixityScope y0 y1))
+      };
+      _ -> malformed "typed SFixityScope assembly"
+    }
     else if tag == 150 then case fields of {
       [x0, x1] -> do {
         y0 <- expectText x0;
@@ -3894,6 +4238,22 @@ module Bootstrap.ArtifactStructure where {
         Right (DecodedSPattern (SLazyPattern y0))
       };
       _ -> malformed "typed SLazyPattern assembly"
+    }
+    else if tag == 165 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectSPattern x0;
+        y1 <- (expectList (expectPair expectText expectSPattern)) x1;
+        Right (DecodedSPattern (SInfixPatternChain y0 y1))
+      };
+      _ -> malformed "typed SInfixPatternChain assembly"
+    }
+    else if tag == 166 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectText x0;
+        y1 <- (expectList (expectPair expectText expectSPattern)) x1;
+        Right (DecodedSPattern (SRecordPattern y0 y1))
+      };
+      _ -> malformed "typed SRecordPattern assembly"
     }
     else if tag == 160 then case fields of {
       [x0, x1] -> do {
@@ -4011,6 +4371,17 @@ module Bootstrap.ArtifactStructure where {
       [] -> Right (DecodedRole Modules.ManagedConstraint);
       _ -> malformed "typed Modules.ManagedConstraint assembly"
     }
+    else if tag == 190 then case fields of {
+      [] -> Right (DecodedRole Modules.TypeSynonym);
+      _ -> malformed "typed Modules.TypeSynonym assembly"
+    }
+    else if tag == 191 then case fields of {
+      [x0] -> do {
+        y0 <- expectText x0;
+        Right (DecodedRole (Modules.FieldSelector y0))
+      };
+      _ -> malformed "typed Modules.FieldSelector assembly"
+    }
     else if tag == 189 then case fields of {
       [x0, x1, x2] -> do {
         y0 <- expectText x0;
@@ -4102,7 +4473,7 @@ module Bootstrap.ArtifactStructure where {
       _ -> malformed "typed Import assembly"
     }
     else if tag == 213 then case fields of {
-      [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9] -> do {
+      [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10] -> do {
         y0 <- expectText x0;
         y1 <- (expectMaybe expectText) x1;
         y2 <- (expectMaybe (expectList expectExport)) x2;
@@ -4113,7 +4484,8 @@ module Bootstrap.ArtifactStructure where {
         y7 <- (expectList (expectTriple expectText (expectMaybe expectSAnnotation) expectSExpr)) x7;
         y8 <- (expectMaybe expectSExpr) x8;
         y9 <- expectSourceSyntax x9;
-        Right (DecodedSourceModule (SourceModule y0 y1 y2 y3 y4 y5 y6 y7 y8 y9))
+        y10 <- expectSourceFrontendDecls x10;
+        Right (DecodedSourceModule (SourceModule y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 y10))
       };
       _ -> malformed "typed SourceModule assembly"
     }
@@ -4150,7 +4522,7 @@ module Bootstrap.ArtifactStructure where {
       _ -> malformed "typed Separate.UnitInterface assembly"
     }
     else if tag == 242 then case fields of {
-      [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12] -> do {
+      [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13] -> do {
         y0 <- expectText x0;
         y1 <- (expectList (expectTriple expectText expectText expectText)) x1;
         y2 <- (expectList expectText) x2;
@@ -4164,7 +4536,8 @@ module Bootstrap.ArtifactStructure where {
         y10 <- expectText x10;
         y11 <- expectText x11;
         y12 <- (expectList (expectPair expectText expectBool)) x12;
-        Right (DecodedCrateInterfaceFields (CrateInterfaceFields y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 y10 y11 y12))
+        y13 <- expectFrontendMetadata x13;
+        Right (DecodedCrateInterfaceFields (CrateInterfaceFields y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 y10 y11 y12 y13))
       };
       _ -> malformed "typed CrateInterfaceFields assembly"
     }
@@ -4266,6 +4639,77 @@ module Bootstrap.ArtifactStructure where {
         Right (DecodedCandidateEnvironment (CandidateEnvironment y0 y1))
       };
       _ -> malformed "typed CandidateEnvironment assembly"
+    }
+    else if tag == 220 then case fields of {
+      [x0, x1, x2, x3, x4, x5] -> do {
+        y0 <- (expectList (expectPair expectEntity expectFixity)) x0;
+        y1 <- (expectList expectTypeSynonymDecl) x1;
+        y2 <- (expectList (expectTriple expectText expectText expectText)) x2;
+        y3 <- (expectList (expectTriple expectText expectText (expectList expectText))) x3;
+        y4 <- (expectList (expectTriple expectText expectText expectText)) x4;
+        y5 <- (expectList (expectTriple expectText (expectList expectBool) expectText)) x5;
+        Right (DecodedFrontendMetadata (Modules.FrontendMetadata y0 y1 y2 y3 y4 y5))
+      };
+      _ -> malformed "typed Modules.FrontendMetadata assembly"
+    }
+    else if tag == 221 then case fields of {
+      [x0] -> do { y0 <- expectInt x0; Right (DecodedFixity (InfixLeft y0)) };
+      _ -> malformed "typed InfixLeft assembly"
+    }
+    else if tag == 222 then case fields of {
+      [x0] -> do { y0 <- expectInt x0; Right (DecodedFixity (InfixRight y0)) };
+      _ -> malformed "typed InfixRight assembly"
+    }
+    else if tag == 223 then case fields of {
+      [x0] -> do { y0 <- expectInt x0; Right (DecodedFixity (InfixNone y0)) };
+      _ -> malformed "typed InfixNone assembly"
+    }
+    else if tag == 224 then case fields of {
+      [x0, x1, x2] -> do {
+        y0 <- expectText x0;
+        y1 <- (expectList (expectPair expectText expectKind)) x1;
+        y2 <- expectSType x2;
+        Right (DecodedTypeSynonymDecl (TypeSynonymDecl y0 y1 y2))
+      };
+      _ -> malformed "typed TypeSynonymDecl assembly"
+    }
+    else if tag == 225 then case fields of {
+      [x0, x1, x2] -> do {
+        y0 <- expectText x0;
+        y1 <- expectBool x1;
+        y2 <- (expectMaybe expectSourceSpan) x2;
+        Right (DecodedSInfixItem (SInfixItem y0 y1 y2))
+      };
+      _ -> malformed "typed SInfixItem assembly"
+    }
+    else if tag == 226 then case fields of {
+      [x0, x1] -> do {
+        y0 <- expectFixity x0;
+        y1 <- (expectList expectText) x1;
+        Right (DecodedFixityDecl (FixityDecl y0 y1))
+      };
+      _ -> malformed "typed FixityDecl assembly"
+    }
+    else if tag == 227 then case fields of {
+      [x0, x1, x2] -> do {
+        y0 <- expectText x0;
+        y1 <- expectText x1;
+        y2 <- (expectList expectText) x2;
+        Right (DecodedRecordFieldDecl (RecordFieldDecl y0 y1 y2))
+      };
+      _ -> malformed "typed RecordFieldDecl assembly"
+    }
+    else if tag == 228 then case fields of {
+      [x0, x1, x2, x3, x4, x5] -> do {
+        y0 <- (expectList expectFixityDecl) x0;
+        y1 <- (expectList expectTypeSynonymDecl) x1;
+        y2 <- (expectList (expectPair expectText expectText)) x2;
+        y3 <- (expectList (expectPair expectText (expectList expectBool))) x3;
+        y4 <- (expectList expectRecordFieldDecl) x4;
+        y5 <- (expectList (expectTriple expectText expectText expectSExpr)) x5;
+        Right (DecodedSourceFrontendDecls (SourceFrontendDecls y0 y1 y2 y3 y4 y5))
+      };
+      _ -> malformed "typed SourceFrontendDecls assembly"
     }
     else if tag == 260 then case fields of {
       [x0, x1, x2] -> do {

@@ -4,7 +4,8 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.Resolved
   (Expr(Global, Local, CallStack, Constructor, Prim, IntLit, DoubleLit, BoolLit, StringLit,
-        Lam, App, Let, Ann, Signature, Case, Equations, LetRec, SourceDefinition, CallSite, SharedBind),
+        Lam, App, Let, Ann, Signature, Case, Equations, LetRec, SourceDefinition, CallSite, SharedBind,
+        Guard, GuardFail),
    Pattern(..), StringHook(..), patternBinders, Class(..), Instance(..), references, exprRefs, patternRefs,
    namedExpr, indexedExpr, indexedMember, projectExpr, namedPattern, indexedPattern, projectPattern,
    namedClass, namedInstance, relocateLocals, fileLeaf, fileApplication, fileApplicationPair, fileCallSite) where {
@@ -27,7 +28,8 @@ module Bootstrap.Resolved
     Equations ([] ((,) ([] (Pattern d)) (Expr d))) |
     LetRec ([] ((,,) Binder RecursiveMode (Expr d))) (Expr d) |
     SourceDefinition (Expr d) | CallSite String SourceSpan (Expr d) |
-    SharedBind (Pattern d) (Expr d) (Expr d) (Expr d) (Expr d) | SlotFree SExpr;
+    SharedBind (Pattern d) (Expr d) (Expr d) (Expr d) (Expr d) |
+    Guard (Expr d) (Expr d) (Expr d) | GuardFail | SlotFree SExpr;
   data StringHook d = GlobalHook (V.Index d) | LocalHook Binder | PrimitiveHook Primitive;
   data Pattern d =
     ConstructorPattern String ([] (Maybe Binder)) | DefaultPattern (Maybe Binder) |
@@ -83,7 +85,9 @@ module Bootstrap.Resolved
     Equations rows -> foldr (\((,) ps b) more -> foldr patternRefs (exprRefs b more) ps) rest rows;
     LetRec defs b -> foldr (\((,,) _ _ x) more -> exprRefs x more) (exprRefs b rest) defs;
     SourceDefinition b -> exprRefs b rest; CallSite _ _ b -> exprRefs b rest;
-    SharedBind p a b bind fail -> patternRefs p (exprRefs a (exprRefs b (exprRefs bind (exprRefs fail rest))))
+    SharedBind p a b bind fail -> patternRefs p (exprRefs a (exprRefs b (exprRefs bind (exprRefs fail rest))));
+    Guard cond body fallback -> exprRefs cond (exprRefs body (exprRefs fallback rest));
+    GuardFail -> rest
   };
   patternBinders pattern = case pattern of {
     AsPattern binder p -> (:) binder (patternBinders p); LazyPattern p -> patternBinders p;
@@ -157,6 +161,10 @@ module Bootstrap.Resolved
       q <- pattern p; x <- visit a; y <- visit b; z <- visit binding;
       fmap (SharedBind q x y z) (visit failure)
     };
+    Guard cond body fallback -> do {
+      c <- visit cond; b <- visit body; fmap (Guard c b) (visit fallback)
+    };
+    GuardFail -> Fresh.freshPure GuardFail;
     _ -> Fresh.freshPure term
   };
 
@@ -192,6 +200,8 @@ module Bootstrap.Resolved
     CallSite _ _ body -> exprPrimitiveHooks body acc;
     SharedBind p a b bind fail -> patternPrimitiveHooks p
       (exprPrimitiveHooks a (exprPrimitiveHooks b (exprPrimitiveHooks bind (exprPrimitiveHooks fail acc))));
+    Guard cond body fallback -> exprPrimitiveHooks cond (exprPrimitiveHooks body (exprPrimitiveHooks fallback acc));
+    GuardFail -> acc;
     _ -> acc
   };
   hookSpellings :: forall d. (V.Index d -> String) -> StringHook d -> [] String -> [] String;
@@ -233,6 +243,8 @@ module Bootstrap.Resolved
     CallSite _ _ body -> exprSpellings name body acc;
     SharedBind p a b bind fail -> patternSpellings name p
       (exprSpellings name a (exprSpellings name b (exprSpellings name bind (exprSpellings name fail acc))));
+    Guard cond body fallback -> exprSpellings name cond (exprSpellings name body (exprSpellings name fallback acc));
+    GuardFail -> acc;
     _ -> acc
   };
   binderSlot :: Binder -> Int;
@@ -271,6 +283,8 @@ module Bootstrap.Resolved
     CallSite _ _ body -> exprUsedSlots body acc;
     SharedBind p a b bind fail -> patternUsedSlots p
       (exprUsedSlots a (exprUsedSlots b (exprUsedSlots bind (exprUsedSlots fail acc))));
+    Guard cond body fallback -> exprUsedSlots cond (exprUsedSlots body (exprUsedSlots fallback acc));
+    GuardFail -> acc;
     _ -> acc
   };
   assignPrimitiveAliases :: [] String -> [] Primitive -> Int -> [] ((,) Primitive String);
@@ -462,7 +476,9 @@ module Bootstrap.Resolved
       CallSite n loc body -> SCallSite n loc (child body);
       SharedBind p a b bind fail -> case projectPat env used env ((,) [] []) p of {
         (,,,) p' nextUsed nextEnv _ -> SSharedBind p' (child a) (walk nextUsed nextEnv b) (child bind) (child fail)
-      }
+      };
+      Guard cond body fallback -> SGuard (child cond) (child body) (child fallback);
+      GuardFail -> SGuardFail
     }
   } in foldr (\((,) p alias) rest -> SLet alias (SPrimitive p) rest) (walk used0 [] root) assigned;
   indexedLocal name types term = let {
@@ -541,6 +557,11 @@ module Bootstrap.Resolved
         f <- local method; e <- local failure;
         return (SSharedBind pattern a b f e)
       };
+      Guard cond body fallback -> do {
+        c <- local cond; b <- local body; f <- local fallback;
+        return (SGuard c b f)
+      };
+      GuardFail -> Just SGuardFail;
       SourceDefinition body -> mapOptional SSourceDefinition (local body);
       CallSite n position body -> mapOptional (SCallSite n position) (local body);
       App f x -> case local f of { Nothing -> Nothing; Just fun -> mapOptional (SApp fun) (local x) };
@@ -560,7 +581,9 @@ module Bootstrap.Resolved
       Equations rows -> SEquations (map (\((,) ps b) -> (,) (map pattern ps) (child b)) rows);
       LetRec defs b -> SLetRec (map (\((,,) n mode x) -> (,,) (binderSpelling n) mode (child x)) defs) (child b);
       SourceDefinition b -> SSourceDefinition (child b); CallSite n loc b -> SCallSite n loc (child b);
-      SharedBind p a b bind fail -> SSharedBind (pattern p) (child a) (child b) (child bind) (child fail)
+      SharedBind p a b bind fail -> SSharedBind (pattern p) (child a) (child b) (child bind) (child fail);
+      Guard cond body fallback -> SGuard (child cond) (child body) (child fallback);
+      GuardFail -> SGuardFail
     }
   } in child;
   hookNameWith :: forall d. (V.Index d -> String) -> (Primitive -> String) -> StringHook d -> String;

@@ -50,6 +50,15 @@ sourceSize expression = 1 + (case expression of
   SSourceDefinition body -> sourceSize body
   SCallSite _ _ body -> sourceSize body
   SSharedBind _ action body binding failure -> sourceSize action + sourceSize body + sourceSize binding + sourceSize failure
+  SInfixChain first items -> sourceSize first + sumBy (\entry -> case entry of (,) _ rhs -> sourceSize rhs) items
+  SLeftSection lhs _ -> sourceSize lhs
+  SRightSection _ rhs -> sourceSize rhs
+  SUnaryNeg inner -> sourceSize inner
+  SRecordConstruct _ fields -> sumBy (\entry -> case entry of (,) _ val -> sourceSize val) fields
+  SRecordUpdate base fields -> sourceSize base + sumBy (\entry -> case entry of (,) _ val -> sourceSize val) fields
+  SGuard cond thn els -> sourceSize cond + sourceSize thn + sourceSize els
+  SGuardFail -> 0
+  SFixityScope _ body -> sourceSize body
   _ -> 0)
 
 statementSize : SStatement -> Int
@@ -63,7 +72,7 @@ instanceSize : SInstanceDecl -> Int
 instanceSize (SInstanceDecl _ _ _ _ methods) = sumBy (\entry -> case entry of (,) _ body -> sourceSize body) methods
 
 moduleSize : SourceModule -> Int
-moduleSize (SourceModule _ _ _ imports declarations classes instances definitions body _) =
+moduleSize (SourceModule _ _ _ imports declarations classes instances definitions body _ _) =
   L.length imports + L.length declarations + L.length classes + sumBy instanceSize instances +
     sumBy (\definition -> case definition of (,,) _ _ rhs -> sourceSize rhs) definitions +
     (case body of Nothing -> 0; Just expression -> sourceSize expression)

@@ -7,6 +7,7 @@ import Data.Char (chr)
 import Data.Word (Word32)
 import qualified BinaryP2WriterControls as Binary
 import qualified Bootstrap.CrateArtifact as A
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.Separate as S
 import qualified Bootstrap.Types as T
 import qualified FingerprintReference as Reference
@@ -80,14 +81,14 @@ admission = do
       changed slot value = withChecksum (replaceAt slot value (init fields))
       invalid = [S.pack (init fields ++ ["wrong-checksum"]), H.literal ("0" ++ H.unpack (S.pack fields)),
                  H.literal (init (H.unpack (S.pack fields))), S.pack (fields ++ ["extra"]),
-                 changed 0 "MLFCI-4", changed 1 "", changed 11 "", changed 3 "07:Fixture",
+                 changed 0 "MLFCI-4", changed 0 "MLFCI-5", changed 1 "", changed 11 "", changed 3 "07:Fixture",
                  changed 3 (S.pack ["Fixture","Fixture"]), changed 4 "", changed 5 "",
                  changed 6 "injected = 1", changed 12 (S.pack [S.pack ["x","maybe"]]),
                  changed 12 (S.pack [S.pack ["x","true"]])]
   forM_ invalid $ \value -> check "reject malformed metadata" (case A.decodeInterface value of T.Left _ -> True; T.Right _ -> False)
   let sortedIface = A.CrateInterface "sorting" [] ["Zeta","Alpha"] [("Zeta",[]),("Alpha",[])]
         [("Zeta",[]),("Alpha",[])] [] [] [] [] [("z",T.XCon "Int" []),("a",T.XCon "String" [])] "" "body"
-        [("z",True),("a",False)]
+        [("z",True),("a",False)] Modules.emptyFrontendMetadata
       sorted = init (unpack (A.encodeInterface sortedIface))
   forM_ [3,9,12] $ \slot -> do
     let bad = withChecksum (replaceAt slot (S.pack (reverse (unpack (sorted !! slot)))) sorted)

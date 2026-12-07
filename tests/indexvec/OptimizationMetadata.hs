@@ -10,6 +10,7 @@ import System.IO (hClose, openBinaryTempFile)
 import qualified Bootstrap.BuiltinPreludeLiteral as Literal
 import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateSession as Session
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.Separate as Separate
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Types as T
@@ -75,7 +76,7 @@ run = bracket temporary cleanup $ \path -> do
 graphChecks :: FilePath -> IO ()
 graphChecks scratch = bracket (createDirectory scratch >> canonicalizePath scratch) removeDirectoryRecursive $ \dir -> do
   let file name = H.literal (dir ++ "/" ++ name ++ ".mlfci")
-      iface name deps = Artifact.CrateInterface (H.literal name) deps [] [] [] [] [] [] [] [] "" "object" []
+      iface name deps = Artifact.CrateInterface (H.literal name) deps [] [] [] [] [] [] [] [] "" "object" [] Modules.emptyFrontendMetadata
       save name value = writeFile (H.unpack (file name)) (H.unpack (Artifact.encodeInterface value))
       dep name value = (Artifact.crateId value, file name, Artifact.semanticFingerprint value)
       load done names = do

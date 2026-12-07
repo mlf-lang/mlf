@@ -224,7 +224,7 @@ module Package.Release where {
              })
           (Artifact.crateDependencies iface);
       case iface of {
-        Artifact.CrateInterface identity _ modules exports imports datatypes classes instances layouts bindings entry fingerprint protection ->
+        Artifact.CrateInterface identity _ modules exports imports datatypes classes instances layouts bindings entry fingerprint protection frontend ->
           Right
             (Artifact.CrateInterface identity dependencies modules exports imports datatypes classes
                instances
@@ -232,7 +232,8 @@ module Package.Release where {
                bindings
                entry
                fingerprint
-               protection)
+               protection
+               frontend)
       }
     };
   relocateObject locations object =

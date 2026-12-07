@@ -77,7 +77,7 @@ def current_dependency_decoded(raw):
     # reexports across modules are allowed. Aggregate repeated module rows so
     # splitting one container cannot bypass duplicate/conflicting binding checks.
     seen_by_module = {}
-    for module, entities in (fields(row, 2, 2) for row in items(fields(values[0], 242, 13)[3])):
+    for module, entities in (fields(row, 2, 2) for row in items(fields(values[0], 242, 14)[3])):
         seen = seen_by_module.setdefault(text(module), set())
         for entity in items(entities):
             owner, spelling, role = fields(entity, 189, 3)
@@ -225,7 +225,7 @@ def declaration_hash_value(value):
             for c in items(constructors)))
 
 def interface_association(iface):
-    fs = list(fields(iface, 242, 13))
+    fs = list(fields(iface, 242, 14))
     fs[1] = sequence(node(3, fields(d, 3, 3)[0], string(''), fields(d, 3, 3)[2])
                      for d in items(fs[1]))
     fs[11] = string('open-object')
@@ -540,16 +540,16 @@ def _compare(closed_files, open_files, dependency_interfaces,
     oi = decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields')
     closed = fields(decoded(closed_files['.mlfco'], 4, 'CrateObjectFields'), 243, 3)
     open_schema, opened = open_document(open_files['.mlfco'])
-    cf, of = fields(ci, 242, 13), fields(oi, 242, 13)
+    cf, of = fields(ci, 242, 14), fields(oi, 242, 14)
     require(closed[0] == node(6), 'expected ordinary nonlegacy closed family')
     require(closed[1] == ci, 'closed embedded/paired interface mismatch')
-    require(all(cf[i] == of[i] for i in range(13) if i != 11), 'complete interface content changed')
+    require(all(cf[i] == of[i] for i in range(14) if i != 11), 'complete interface content changed')
     require(text(of[11]) == hashlib.sha256(open_files['.mlfco']).hexdigest(), 'actual open object SHA mismatch')
     require(text(opened[0]) == OPEN_FORMATS[open_schema], 'wrong open package family')
     compatibility = compatibility_identity()
     require(text(opened[1]) == compatibility, 'wrong checker/compiler compatibility identity')
     dependencies = [current_dependency_decoded(raw) for raw in dependency_interfaces]
-    depmap = keyed([(text(fields(i, 242, 13)[0]), i) for i in dependencies], 'dependency interface identity')
+    depmap = keyed([(text(fields(i, 242, 14)[0]), i) for i in dependencies], 'dependency interface identity')
     rootid = text(of[0])
     require(rootid not in depmap, 'root included in imported interface closure')
     pending = [text(fields(x, 3, 3)[0]) for x in items(of[1])]
@@ -560,16 +560,16 @@ def _compare(closed_files, open_files, dependency_interfaces,
         if key in reached:
             continue
         reached.add(key)
-        pending.extend(text(fields(x, 3, 3)[0]) for x in items(fields(depmap[key], 242, 13)[1]))
+        pending.extend(text(fields(x, 3, 3)[0]) for x in items(fields(depmap[key], 242, 14)[1]))
     require(reached == set(depmap), 'extra dependency interface outside closure')
     association = pack([interface_association(oi)] +
         [interface_association(depmap[key]) for key in sorted(depmap)])
     require(text(opened[2]) == association, 'complete interface association mismatch')
     interfaces = [oi, *dependencies]
     types = keyed([(text(k), v) for i in interfaces for k, v in
-                   (fields(x, 2, 2) for x in items(fields(i, 242, 13)[9]))], 'binding ownership')
+                   (fields(x, 2, 2) for x in items(fields(i, 242, 14)[9]))], 'binding ownership')
     declarations = keyed([(text(fields(d, arity=3)[0]), d) for i in interfaces
-                          for d in items(fields(i, 242, 13)[8])], 'datatype ownership')
+                          for d in items(fields(i, 242, 14)[8])], 'datatype ownership')
     binding_refs = [fields(x, 2, 2) for x in items(opened[3])]
     data_refs = [fields(x, 2, 2) for x in items(opened[4])]
     def references(refs, available, encode, label):
@@ -678,7 +678,7 @@ def make_native_negatives(closed_files, open_files):
     iface = decoded(open_files['.mlfci'], 3, 'CrateInterfaceFields')
     def changed_open(value):
         raw = open_bytes(open_schema, value)
-        fs = list(fields(iface, 242, 13))
+        fs = list(fields(iface, 242, 14))
         fs[11] = string(hashlib.sha256(raw).hexdigest())
         return {'.mlfci': tree_document([node(242, *fs)], 3), '.mlfco': raw}
     fs = list(opened)
@@ -706,7 +706,7 @@ def make_native_negatives(closed_files, open_files):
     used = changed_open(used_fields)
     ci = decoded(closed_files['.mlfci'], 3, 'CrateInterfaceFields')
     co = list(fields(decoded(closed_files['.mlfco'], 4, 'CrateObjectFields'), 243, 3))
-    cif = list(fields(ci, 242, 13))
+    cif = list(fields(ci, 242, 14))
     cif[11] = string(text(cif[11]) + ':c4-corrupt-checksum')
     corrupt_interface = node(242, *cif)
     co[1] = corrupt_interface

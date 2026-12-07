@@ -67,14 +67,14 @@ module MLF.Tests.SharedFrontend where {
     };
   atomNameCase = case (,) (parse "main = true") (parse "main = True") of {
     (,) (Right (SourceModule _ _ _ _ _ _ _ [((,,) _ _
-          (SCallSite label (SourceSpan _ _ _ 5 8 5 12) (SVar variable)))] _ _))
-        (Right (SourceModule _ _ _ _ _ _ _ [((,,) _ _ (SConstructor constructor))] _ _)) ->
+          (SCallSite label (SourceSpan _ _ _ 5 8 5 12) (SVar variable)))] _ _ _))
+        (Right (SourceModule _ _ _ _ _ _ _ [((,,) _ _ (SConstructor constructor))] _ _ _)) ->
       eqString variable "true" && eqString label variable && eqString constructor "$MLF.Source.True";
     _ -> False
   };
   openSymbolOrder = let {
     iface names = Artifact.CrateInterface "crate" [] [] [] [] [] [] [] []
-      (map (\n -> (,) n (XCon "Int" [])) names) "" "" []
+      (map (\n -> (,) n (XCon "Int" [])) names) "" "" [] Modules.emptyFrontendMetadata
   } in case (,) (Artifact.openIndex [iface ["z","a"]] [])
                 (Artifact.openIndex [iface ["x"],iface ["x"]] []) of {
     (,) (Right (Artifact.OpenIndex ids _ _ _)) (Left message) ->
@@ -97,7 +97,7 @@ module MLF.Tests.SharedFrontend where {
     case parse "main = let { x = y; y = 3 } in x" of {
       Right (SourceModule _ _ _ _ _ _ _ ((:) ((,,) _ _ (SLet y (SIntLit 3)
         (SLet x (SCallSite yLabel (SourceSpan yPackage yModule yFile 5 18 5 19) (SVar reference))
-          (SCallSite xLabel (SourceSpan xPackage xModule xFile 5 32 5 33) (SVar result))))) []) _ SharedHaskellV1) ->
+          (SCallSite xLabel (SourceSpan xPackage xModule xFile 5 32 5 33) (SVar result))))) []) _ SharedHaskellV1 _) ->
         eqString y "y" && eqString x "x" && eqString reference "y" && eqString result "x" &&
         eqString yLabel "y" && eqString xLabel "x" &&
         eqString yPackage "main" && eqString xPackage "main" &&
@@ -113,7 +113,7 @@ module MLF.Tests.SharedFrontend where {
           (SApp (SCallSite continuationLabel _ (SVar continuation)) (SCallSite resultLabel _ (SVar result)))
           (SVar bindMethod)
           (SApp (SCallSite failureLabel _ (SVar failureMethod))
-            (SApp (SPrimitive PTextToChars) (SStringLit message))))) []) _ SharedHaskellV1) ->
+            (SApp (SPrimitive PTextToChars) (SStringLit message))))) []) _ SharedHaskellV1 _) ->
         eqString constructor "Just" && eqString valueConstructor "Just" &&
         eqString binder "x" && eqString result "x" && eqString resultLabel "x" &&
         eqString action "ioReturn" && eqString actionLabel "ioReturn" &&
@@ -125,7 +125,7 @@ module MLF.Tests.SharedFrontend where {
     };
   fixedDo =
     case parse "main = let { bind = 7 } in do { value <- ioReturn 3; ioReturn value }" of {
-      Right (SourceModule _ _ _ _ _ _ _ ((:) ((,,) _ _ expression) []) _ _) ->
+      Right (SourceModule _ _ _ _ _ _ _ ((:) ((,,) _ _ expression) []) _ _ _) ->
         elem eqString "$MLF.Primitive.>>=" (Surface.freeNames expression);
       _ -> False
     };
@@ -137,7 +137,7 @@ module MLF.Tests.SharedFrontend where {
   mixedGraph =
     case parse "main = Support.answer" of {
       Left _ -> False;
-      Right (SourceModule path name exports _ ds cs instances values body syntax) ->
+      Right (SourceModule path name exports _ ds cs instances values body syntax frontend) ->
         let {
           root =
             SourceModule path name exports
@@ -149,6 +149,7 @@ module MLF.Tests.SharedFrontend where {
               values
               body
               syntax
+              frontend
         } in
         case Modules.loadModuleMap
                (M.singleton "Support"
@@ -163,7 +164,7 @@ module MLF.Tests.SharedFrontend where {
   importedHook =
     case parse "main = 1" of {
       Left _ -> False;
-      Right (SourceModule path name exports _ ds cs instances values body syntax) ->
+      Right (SourceModule path name exports _ ds cs instances values body syntax frontend) ->
         let {
           root =
             SourceModule path name exports
@@ -175,6 +176,7 @@ module MLF.Tests.SharedFrontend where {
               values
               body
               syntax
+              frontend
         } in
         case P.parseModule "Bad.emlf" "module Bad where\nfromInteger x = x\n" of {
           Left _ -> False;
@@ -1521,10 +1523,10 @@ module MLF.Tests.SharedFrontend where {
   -- Compare maintained parser trees, using explicit braces as the layout
   -- oracle. Only call-site positions are erased for these value-only cases;
   -- signatures, binding order, shadowing and recursive groups stay exact.
-  layoutValueModule (SourceModule file name exports imports ds cs instances values body syntax) =
+  layoutValueModule (SourceModule file name exports imports ds cs instances values body syntax frontend) =
     SourceModule file name exports imports ds cs instances
       (map (\((,,) n a e) -> (,,) n a (Classes.eraseCallSites e)) values)
-      body syntax;
+      body syntax frontend;
   sameLayout left right = case (,) (parse left) (parse right) of {
     (,) (Right a) (Right b) -> SourceEquality.eqSourceModule (layoutValueModule a) (layoutValueModule b);
     _ -> False
@@ -2333,7 +2335,8 @@ module MLF.Tests.SharedFrontend where {
     let { entry = Artifact.definitionName "entry-control" (Modules.Entity "Main" "<crate-entry>" Modules.Value);
       plain = XCon "Int" []; legacy = XForall (XTyVar 1) XBot plain;
       iface = \bindings -> Artifact.CrateInterface "entry-control" [] ["Main"] [(,) "Main" []]
-        [(,) "Main" []] [] [] [] [] bindings entry "checked" (map (\binding -> (,) (fst binding) False) bindings);
+        [(,) "Main" []] [] [] [] [] bindings entry "checked" (map (\binding -> (,) (fst binding) False) bindings)
+        Modules.emptyFrontendMetadata;
       bindings = [(,) entry plain, (,) "select_legacy" legacy];
       available = M.fromList compareString [(,) entry ((,) (XName 0 "main") plain),
         (,) "select_legacy" ((,) (XName 2 "legacy") legacy)];
@@ -2479,7 +2482,7 @@ module MLF.Tests.SharedFrontend where {
       equation name = P.Equation name [] Nothing (SIntLit 1);
       declarations ns = map (\name -> (,,) name Nothing (SIntLit 1)) ns;
       moduleFor ns ds cs = SourceModule "Inventory.hs" (Just "Inventory") Nothing
-        [] ds cs [] (declarations ns) Nothing SharedHaskellV1;
+        [] ds cs [] (declarations ns) Nothing SharedHaskellV1 emptySourceFrontendDecls;
       duplicate result = case result of {
         Left message -> eqString message "Inventory: duplicate declaration";
         Right _ -> False
@@ -2498,7 +2501,7 @@ module MLF.Tests.SharedFrontend where {
       });
     let { open = Just (SAnnotation ["a"] (STVar "a"));
           raw rhs = SourceModule "Inventory.hs" (Just "Inventory") Nothing [] [] [] []
-            [(,,) "f" open rhs] Nothing SharedHaskellV1 };
+            [(,,) "f" open rhs] Nothing SharedHaskellV1 emptySourceFrontendDecls };
     check "preconstructed recursive group requires a closed signature"
       (case P.validateSharedModule (raw (SVar "f")) of {
         Left message -> eqString message "recursive definition f requires an explicit closed signature";
@@ -2968,7 +2971,7 @@ module MLF.Tests.SharedFrontend where {
       isLeft (Lexer.sourceSyntax "M.emlf" "x = \"\\q\"") &&
       isLeft (Lexer.sourceSyntax "M.emlf" (mlfHeader ++ "x = \"gap\\\n\\\" -- mlf:syntax mlf-haskell-v1\n")));
     check "headless imports remain explicit" (case mlfParse "data T = T\nT" of {
-      Right (SourceModule _ Nothing Nothing [] _ _ _ _ (Just _) MlfHaskellV1) -> True; _ -> False
+      Right (SourceModule _ Nothing Nothing [] _ _ _ _ (Just _) MlfHaskellV1 _) -> True; _ -> False
     });
     check "MLF annotation binder shapes" (case P.parseAnnotationWithProfile MlfHaskellV1
       "exists x. forall (a >= bot) (b = x) (f :: * -> *). a" of {
@@ -2986,11 +2989,11 @@ module MLF.Tests.SharedFrontend where {
       isLeft (P.parseModuleWithProfile MetadataSyntax "M.emlf" "1"));
     check "nested prologue comments and marker-shaped strings" (case
       P.parseModule "M.emlf" ("{- {- -- mlf:syntax legacy-emlf-v1 -} -}\n" ++ mlfHeader ++ "\"-- mlf:syntax bad\"") of {
-        Right (SourceModule _ _ _ _ _ _ _ _ _ MlfHaskellV1) -> True; _ -> False
+        Right (SourceModule _ _ _ _ _ _ _ _ _ MlfHaskellV1 _) -> True; _ -> False
       });
     check "leading spaces before an MLF marker" (isRight (P.parseModule "M.emlf" (" \n  " ++ mlfHeader ++ "1")));
     check "unmarked emlf remains legacy" (case P.parseModule "M.emlf" "true" of {
-      Right (SourceModule _ _ _ _ _ _ _ _ _ LegacyEmlfV1) -> True; _ -> False
+      Right (SourceModule _ _ _ _ _ _ _ _ _ LegacyEmlfV1 _) -> True; _ -> False
     });
     let { late = "true\n-- mlf:syntax mlf-haskell-v1\n" };
     check "misplaced marker is rejected by module, selector and package identity"
@@ -3003,7 +3006,7 @@ module MLF.Tests.SharedFrontend where {
   };
   mlfIdentityChecks = let {
     profiles = [(,) LegacyEmlfV1 200, (,) SharedHaskellV1 201, (,) MetadataSyntax 202, (,) MlfHaskellV1 216];
-    source name syntax = SourceModule "same.emlf" (Just name) Nothing [] [] [] [] [] Nothing syntax;
+    source name syntax = SourceModule "same.emlf" (Just name) Nothing [] [] [] [] [] Nothing syntax emptySourceFrontendDecls;
     key deps root = SourceCrate.sourceProfileKey (append deps [source "Main" root]);
     graphRead reader node = do {
       graph <- Wire.planGraph Wire.defaultLimits [node];
@@ -3037,15 +3040,21 @@ module MLF.Tests.SharedFrontend where {
     check "complete new-profile source module round-trips" (moduleMatches (Structure.fromSourceModule tree) &&
       moduleMatches (graphRead Structure.fromGraphSourceModule tree));
     case tree of {
-      Wire.VNode tag fields -> let { malformed = Wire.VNode tag (append (take 9 fields) [Wire.VNode 217 []]) } in
-        check "source module rejects a malformed final syntax field" (isLeft (Structure.fromSourceModule malformed) &&
-          isLeft (graphRead Structure.fromGraphSourceModule malformed));
+      Wire.VNode tag fields -> let {
+        malformedSyntax = Wire.VNode tag (append (take 9 fields) (append [Wire.VNode 217 []] (drop 10 fields)));
+        malformedFrontend = Wire.VNode tag (append (take 10 fields) [Wire.VNode 229 []])
+      } in do {
+        check "source module rejects a malformed syntax field" (isLeft (Structure.fromSourceModule malformedSyntax) &&
+          isLeft (graphRead Structure.fromGraphSourceModule malformedSyntax));
+        check "source module rejects a malformed frontend declarations field" (isLeft (Structure.fromSourceModule malformedFrontend) &&
+          isLeft (graphRead Structure.fromGraphSourceModule malformedFrontend))
+      };
       _ -> check "expected source module node" False
     };
     case BuiltinContext.prepareFresh "syntax-test" of {
       Right (BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts
-             ((:) (SourceModule path owner exports imports ds cs ins bs body _) more)) -> let {
-        witness = SourceModule path owner exports imports ds cs ins bs body MlfHaskellV1;
+             ((:) (SourceModule path owner exports imports ds cs ins bs body _ frontend) more)) -> let {
+        witness = SourceModule path owner exports imports ds cs ins bs body MlfHaskellV1 frontend;
         altered = BuiltinContext.RawPrelude ident count iface term available serial names env values protected contracts ((:) witness more)
       } in check "changing only the builtin witness profile invalidates preparation"
         (case BuiltinContext.checkCompilerPrelude altered of {
@@ -3139,7 +3148,7 @@ module MLF.Tests.SharedFrontend where {
     iface names reach entryName = let {
       bindings = if eqString entryName "" then [] else [(,) entryName (XCon "Int" [])]
     } in Artifact.CrateInterface "script-test" [] names (map (\n -> (,) n []) names) reach [] [] [] []
-      bindings entryName "checked" (map (\b -> (,) (fst b) False) bindings)
+      bindings entryName "checked" (map (\b -> (,) (fst b) False) bindings) Modules.emptyFrontendMetadata
   } in do {
     case P.parseModule "Root.emlf" direct of {
       Left message -> check message False;
@@ -3312,7 +3321,7 @@ module MLF.Tests.SharedFrontend where {
     check "shared rejects deriving and legacy does not synthesize derived instances"
       (reject "data T = T deriving Eq\nmain = 1" &&
        case P.parseModule "Legacy.emlf" "data T = T deriving Eq\nmain = 1" of {
-         Right (SourceModule _ _ _ _ _ _ [] _ _ LegacyEmlfV1) -> True;
+         Right (SourceModule _ _ _ _ _ _ [] _ _ LegacyEmlfV1 _) -> True;
          _ -> False
        });
 
@@ -3341,6 +3350,159 @@ module MLF.Tests.SharedFrontend where {
     check "duplicate binder across annotated and pattern lambda parameter is rejected"
       (isLeft (mlfParse "\\(f :: Int) (f, y) -> f"))
   };
+  mlfWaveF2Pr1Checks :: IO ();
+  mlfWaveF2Pr1Checks = let {
+    crateName = "wave-f2-pr1";
+    defName entity = Artifact.definitionName crateName entity;
+    boxEntity = Modules.Entity "M" "Box" Modules.Datatype;
+    boxCtorEntity = Modules.Entity "M" "Box" (Modules.Constructor "Box");
+    maybeEntity = Modules.Entity "M" "Maybe2" Modules.Datatype;
+    nothingCtorEntity = Modules.Entity "M" "Nothing2" (Modules.Constructor "Maybe2");
+    justCtorEntity = Modules.Entity "M" "Just2" (Modules.Constructor "Maybe2");
+    classEntity = Modules.Entity "M" "C" Modules.Class;
+    methodEntity = Modules.Entity "M" "m" (Modules.Method "C");
+    synEntity = Modules.Entity "M" "Alias" Modules.TypeSynonym;
+    fieldEntity = Modules.Entity "M" "unBox" (Modules.FieldSelector "Box");
+    valEntity = Modules.Entity "M" "op" Modules.Value;
+    boxTyName = defName boxEntity;
+    boxCtorName = defName boxCtorEntity;
+    maybeTyName = defName maybeEntity;
+    nothingCtorName = defName nothingCtorEntity;
+    justCtorName = defName justCtorEntity;
+    className = defName classEntity;
+    methodName = defName methodEntity;
+    synName = defName synEntity;
+    fieldName = defName fieldEntity;
+    valName = defName valEntity;
+    wrapperNewtype = defName (Modules.Entity "M" "$newtype_Box" Modules.Value);
+    wrapperDefault = defName (Modules.Entity "M" "$default_C_m" Modules.Value);
+    wrapperStrict = defName (Modules.Entity "M" "$strict_Box" Modules.Value);
+    boxDecl = DataDecl boxTyName ["a"] [ConstructorDecl boxCtorName [Parameter "a"]];
+    maybeDecl = DataDecl maybeTyName ["a"]
+      [ConstructorDecl nothingCtorName [], ConstructorDecl justCtorName [Parameter "a"]];
+    classDecl = SClassDecl className [(,) "a" Star] []
+      [(,) methodName (SArrow (STVar "a") (STVar "a"))];
+    intTy = XCon "Int" [];
+    synTypes =
+      [ STVar "a"
+      , SBottom
+      , SBottomKind Star
+      , SBottomKind (KArrow Star Star)
+      , SArrow (STVar "a") (SCon "Int" [])
+      , STypeApp (SCon "[]" []) (STVar "a")
+      , SCon "()" []
+      , SCon "[]" [STVar "a"]
+      , SCon "(,)" [STVar "a", SCon "Int" []]
+      , SForall Flexible "b" SBottom (STVar "b")
+      , SForall Rigid "c" (SBottomKind Star) (STVar "c")
+      , SQualified [SPredicate "Eq" [STVar "a"]] (STVar "a")
+      ];
+    richMeta = Modules.FrontendMetadata
+      [(,) valEntity (InfixLeft 0), (,) boxCtorEntity (InfixRight 5), (,) fieldEntity (InfixNone 9)]
+      ((:) (TypeSynonymDecl synName [(,) "a" Star] (SCon "Box" [STVar "a"]))
+        (zipWith (\i ty -> TypeSynonymDecl ("Syn" ++ showInt i) [(,) "a" Star] ty) (range 0 11) synTypes))
+      [(,,) boxTyName boxCtorName wrapperNewtype]
+      [(,,) boxTyName boxCtorName ["unBox"]]
+      [(,,) className methodName wrapperDefault]
+      [(,,) boxCtorName [True] wrapperStrict];
+    bindings =
+      [(,) valName intTy
+      ,(,) fieldName intTy
+      ,(,) wrapperNewtype intTy
+      ,(,) wrapperDefault intTy
+      ,(,) wrapperStrict intTy];
+    protection = map (\pair -> (,) (fst pair) False) bindings;
+    mkIface exports meta = Artifact.CrateInterface crateName [] ["M"]
+      [(,) "M" exports] [(,) "M" []] [boxDecl, maybeDecl] [classDecl] [] [boxDecl, maybeDecl]
+      bindings "" "checked" protection meta;
+    emptyIface = mkIface [boxEntity, boxCtorEntity, valEntity] Modules.emptyFrontendMetadata;
+    richIface = mkIface [boxEntity, boxCtorEntity, synEntity, fieldEntity, valEntity] richMeta;
+    envelopeParity iface = case Artifact.envelopeSemanticFingerprint Artifact.crateEnvelopeLimits Artifact.envelopeEmptyRenderBudget iface of {
+      Right ((,) _ digest) -> eqString digest (Artifact.semanticFingerprint iface);
+      Left _ -> False
+    };
+    graphFieldsRoundTrip iface = let {
+      value = Structure.toCrateInterfaceFields (Artifact.binaryInterfaceFields iface)
+    } in case (,) (bindEither (Structure.fromCrateInterfaceFields value) Artifact.fromBinaryInterfaceFields) (do {
+      graph <- Wire.planGraph Wire.defaultLimits [value];
+      case Wire.graphRoots graph of {
+        [root] -> bindEither (Structure.fromGraphCrateInterfaceFields graph root) Artifact.fromBinaryInterfaceFields;
+        _ -> Left "expected single root"
+      }
+    }) of {
+      (,) (Right a) (Right b) ->
+        eqString (Artifact.encodeInterface a) (Artifact.encodeInterface iface) &&
+        eqString (Artifact.encodeInterface b) (Artifact.encodeInterface iface);
+      _ -> False
+    };
+    nonEmptySourceDecls = SourceFrontendDecls
+      [FixityDecl (InfixLeft 6) ["+"]] [] [] [] [] [];
+    sharedWith expr pat decls = SourceModule "Check.hs" (Just "Check") Nothing [] [] [] []
+      [(,,) "f" Nothing (SCase expr [SAlternative pat (SIntLit 1)])] Nothing SharedHaskellV1 decls;
+    newExprs =
+      [ SInfixChain (SIntLit 1) [(,) (SInfixItem "+" False Nothing) (SIntLit 2)]
+      , SLeftSection (SIntLit 1) (SInfixItem "+" False Nothing)
+      , SRightSection (SInfixItem "+" False Nothing) (SIntLit 2)
+      , SUnaryNeg (SIntLit 1)
+      , SRecordConstruct "Box" [(,) "unBox" (SIntLit 1)]
+      , SRecordUpdate (SVar "r") [(,) "unBox" (SIntLit 1)]
+      , SGuard (SBoolLit True) (SIntLit 1) SGuardFail
+      , SGuardFail
+      , SFixityScope [FixityDecl (InfixLeft 6) ["+"]] (SIntLit 1)
+      ];
+    newPatterns =
+      [ SInfixPatternChain (SDefaultPattern Nothing) [(,) ":" (SDefaultPattern Nothing)]
+      , SRecordPattern "Box" [(,) "unBox" (SDefaultPattern Nothing)]
+      ]
+  } in do {
+    check "Role TypeSynonym and FieldSelector metadata"
+      (Modules.roleCode Modules.TypeSynonym == 9 &&
+       Modules.roleCode (Modules.FieldSelector "Box") == 10 &&
+       Modules.compareSpace (Modules.space synEntity) Modules.Types == 0 &&
+       Modules.compareSpace (Modules.space fieldEntity) Modules.Terms == 0 &&
+       isNothing (Modules.parent synEntity) &&
+       (case Modules.parent fieldEntity of { Just ((,) o dt) -> eqString o "M" && eqString dt "Box"; Nothing -> False }) &&
+       (case Separate.decodeEntity (Separate.entityEncoding synEntity) of { Right e -> Modules.compareEntity e synEntity == 0; Left _ -> False }) &&
+       (case Separate.decodeEntity (Separate.entityEncoding fieldEntity) of { Right e -> Modules.compareEntity e fieldEntity == 0; Left _ -> False }));
+    check "MLFCI-6 text round-trip preserves non-empty FrontendMetadata"
+      (case Artifact.decodeInterface (Artifact.encodeInterface richIface) of {
+        Right restored -> eqString (Artifact.encodeInterface restored) (Artifact.encodeInterface richIface);
+        Left _ -> False
+      });
+    check "MLFCI-6 binary VNode 242/220 tree and graph round-trip"
+      (graphFieldsRoundTrip emptyIface && graphFieldsRoundTrip richIface);
+    check "semanticFingerprint matches envelopeSemanticFingerprint on empty and non-empty FrontendMetadata"
+      (envelopeParity emptyIface && envelopeParity richIface &&
+       not (eqString (Artifact.semanticFingerprint emptyIface) (Artifact.semanticFingerprint richIface)));
+    check "validateInterface accepts valid empty and non-empty FrontendMetadata and exports"
+      (isRight (Artifact.validateInterface emptyIface) && isRight (Artifact.validateInterface richIface));
+    check "validateInterface rejects undeclared TypeSynonym export"
+      (isLeft (Artifact.validateInterface (mkIface [boxEntity, synEntity] Modules.emptyFrontendMetadata)));
+    check "validateInterface rejects out-of-range fixity precedence"
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(,) valEntity (InfixLeft (0 - 1))] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(,) valEntity (InfixRight 10)] [] [] [] [] []))));
+    check "validateInterface rejects duplicate fixities and missing wrapper bindings"
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [(,) valEntity (InfixLeft 5), (,) valEntity (InfixRight 5)] [] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(,,) boxTyName boxCtorName "missing"] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(,,) className methodName "missing"] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(,,) boxCtorName [True] "missing"]))));
+    check "validateInterface rejects multi-constructor newtype, duplicate synonym params, and undeclared class defaults"
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [(,,) maybeTyName justCtorName wrapperNewtype] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [(,) "a" Star, (,) "a" Star] (STVar "a")] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [TypeSynonymDecl synName [(,) "" Star] (SCon "Int" [])] [] [] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(,,) "MissingClass" methodName wrapperDefault] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [(,,) className "missingMethod" wrapperDefault] []))));
+    check "validateInterface rejects strictBits and record field arity mismatches"
+      (isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [] [] [(,,) boxCtorName [True, False] wrapperStrict]))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(,,) boxTyName boxCtorName ["a", "b"]] [] []))) &&
+       isLeft (Artifact.validateInterface (mkIface [] (Modules.FrontendMetadata [] [] [] [(,,) boxTyName boxCtorName ["a", "a"]] [] []))));
+    check "standaloneProgram rejects non-empty SourceFrontendDecls"
+      (isLeft (P.standaloneProgram (SourceModule "Script.emlf" Nothing Nothing [] [] [] [] [] (Just (SIntLit 1)) MlfHaskellV1 nonEmptySourceDecls)));
+    check "validateSharedModule rejects non-empty SourceFrontendDecls and new surface AST nodes"
+      (isLeft (P.validateSharedModule (sharedWith (SIntLit 1) (SDefaultPattern Nothing) nonEmptySourceDecls)) &&
+       all (\e -> isLeft (P.validateSharedModule (sharedWith e (SDefaultPattern Nothing) emptySourceFrontendDecls))) newExprs &&
+       all (\p -> isLeft (P.validateSharedModule (sharedWith (SIntLit 1) p emptySourceFrontendDecls))) newPatterns)
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -3352,6 +3514,7 @@ module MLF.Tests.SharedFrontend where {
       mlfOperatorChecks;
       mlfOperatorInterfaceChecks;
       mlfWaveF1aChecks;
+      mlfWaveF2Pr1Checks;
       mlfIdentityChecks;
       mlfScopeChecks;
       mlfAuditChecks;

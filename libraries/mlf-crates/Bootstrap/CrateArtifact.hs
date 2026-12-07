@@ -53,25 +53,26 @@ module Bootstrap.CrateArtifact where {
                                                                                                                                                           DataDecl) ([]
                                                                                                                                                                      ((,)
                                                                                                                                                                       String
-                                                                                                                                                                      XType)) String String ([] ((,) String Bool));
+                                                                                                                                                                      XType)) String String ([] ((,) String Bool)) Modules.FrontendMetadata;
   data CrateObject =
     CrateObject CrateInterface ([] Separate.UnitObject) |
     LegacyCrateObject CrateInterface ([] Separate.UnitObject) |
     EnvelopeCrateObject Bool CrateInterface ([] Separate.UnitObject) |
     OpenCrateObject CrateInterface Open.Package;
-  crateId (CrateInterface n _ _ _ _ _ _ _ _ _ _ _ _) = n;
-  crateDependencies (CrateInterface _ ds _ _ _ _ _ _ _ _ _ _ _) = ds;
-  crateModules (CrateInterface _ _ ms _ _ _ _ _ _ _ _ _ _) = ms;
-  crateExports (CrateInterface _ _ _ es _ _ _ _ _ _ _ _ _) = es;
-  crateImports (CrateInterface _ _ _ _ is _ _ _ _ _ _ _ _) = is;
-  crateData (CrateInterface _ _ _ _ _ ds _ _ _ _ _ _ _) = ds;
-  crateClasses (CrateInterface _ _ _ _ _ _ cs _ _ _ _ _ _) = cs;
-  crateInstances (CrateInterface _ _ _ _ _ _ _ is _ _ _ _ _) = is;
-  crateLoweredData (CrateInterface _ _ _ _ _ _ _ _ ds _ _ _ _) = ds;
-  crateBindings (CrateInterface _ _ _ _ _ _ _ _ _ bs _ _ _) = bs;
-  crateEntry (CrateInterface _ _ _ _ _ _ _ _ _ _ e _ _) = e;
-  crateObjectFingerprint (CrateInterface _ _ _ _ _ _ _ _ _ _ _ h _) = h;
-  crateProtection (CrateInterface _ _ _ _ _ _ _ _ _ _ _ _ protection) = protection;
+  crateId (CrateInterface n _ _ _ _ _ _ _ _ _ _ _ _ _) = n;
+  crateDependencies (CrateInterface _ ds _ _ _ _ _ _ _ _ _ _ _ _) = ds;
+  crateModules (CrateInterface _ _ ms _ _ _ _ _ _ _ _ _ _ _) = ms;
+  crateExports (CrateInterface _ _ _ es _ _ _ _ _ _ _ _ _ _) = es;
+  crateImports (CrateInterface _ _ _ _ is _ _ _ _ _ _ _ _ _) = is;
+  crateData (CrateInterface _ _ _ _ _ ds _ _ _ _ _ _ _ _) = ds;
+  crateClasses (CrateInterface _ _ _ _ _ _ cs _ _ _ _ _ _ _) = cs;
+  crateInstances (CrateInterface _ _ _ _ _ _ _ is _ _ _ _ _ _) = is;
+  crateLoweredData (CrateInterface _ _ _ _ _ _ _ _ ds _ _ _ _ _) = ds;
+  crateBindings (CrateInterface _ _ _ _ _ _ _ _ _ bs _ _ _ _) = bs;
+  crateEntry (CrateInterface _ _ _ _ _ _ _ _ _ _ e _ _ _) = e;
+  crateObjectFingerprint (CrateInterface _ _ _ _ _ _ _ _ _ _ _ h _ _) = h;
+  crateProtection (CrateInterface _ _ _ _ _ _ _ _ _ _ _ _ protection _) = protection;
+  crateFrontend (CrateInterface _ _ _ _ _ _ _ _ _ _ _ _ _ frontend) = frontend;
   objectInterface (CrateObject i _) = i;
   objectInterface (LegacyCrateObject i _) = i;
   objectInterface (EnvelopeCrateObject _ i _) = i;
@@ -210,8 +211,24 @@ module Bootstrap.CrateArtifact where {
             Just (concatStringList [prefix, showInt (stringLength name), exportedColonTag, Separate.compactName name,
               exportedMethodTag, showInt (stringLength parent), exportedColonTag, Separate.compactName parent])
         };
+      Modules.FieldSelector _ ->
+        let { owner = Modules.owner entity } in
+        if eqString owner exportedPreludeOwner || eqString owner exportedPrimitiveOwner ||
+           M.member compareString owner ownerPrefixes
+        then Just (definitionNameEncoded encodedCrate entity)
+        else Nothing;
       _ -> Nothing
     };
+  frontendWrapperNames :: Modules.FrontendMetadata -> [] String;
+  frontendWrapperNames frontend =
+    if Modules.isEmptyFrontendMetadata frontend then []
+    else append (map (\((,,) _ _ wrapper) -> wrapper) (Modules.frontendNewtypes frontend))
+      (append (map (\((,,) _ _ wrapper) -> wrapper) (Modules.frontendClassDefaults frontend))
+        (map (\((,,) _ _ wrapper) -> wrapper) (Modules.frontendStrictFields frontend)));
+  addFrontendWrapperNames :: Modules.FrontendMetadata -> Set String -> Set String;
+  addFrontendWrapperNames frontend base =
+    if Modules.isEmptyFrontendMetadata frontend then base
+    else foldlStrict (\seen name -> Set.insert compareString name seen) base (frontendWrapperNames frontend);
   exportedBindingNames :: CrateInterface -> Set String;
   exportedBindingNames iface =
     if null (crateBindings iface) && null (crateProtection iface) then Set.empty else
@@ -229,8 +246,237 @@ module Bootstrap.CrateArtifact where {
             }
           }
         } in go acc entities;
-      names = foldlStrict collectModule [] (crateExports iface)
+      names = foldlStrict collectModule (frontendWrapperNames (crateFrontend iface)) (crateExports iface)
     } in Set.fromList compareString names;
+  fixityAssoc :: Fixity -> String;
+  fixityAssoc fixity = case fixity of {
+    InfixLeft _ -> "L";
+    InfixRight _ -> "R";
+    InfixNone _ -> "N"
+  };
+  fixityPrec :: Fixity -> Int;
+  fixityPrec fixity = case fixity of {
+    InfixLeft p -> p;
+    InfixRight p -> p;
+    InfixNone p -> p
+  };
+  decodeFixityPrec :: String -> Either String Int;
+  decodeFixityPrec text =
+    if eqString text "0" then Right 0
+    else if eqString text "1" then Right 1
+    else if eqString text "2" then Right 2
+    else if eqString text "3" then Right 3
+    else if eqString text "4" then Right 4
+    else if eqString text "5" then Right 5
+    else if eqString text "6" then Right 6
+    else if eqString text "7" then Right 7
+    else if eqString text "8" then Right 8
+    else if eqString text "9" then Right 9
+    else Left "malformed crate fixity precedence";
+  encodeFrontendKind :: Kind -> String;
+  encodeFrontendKind k = case k of {
+    Star -> Separate.pack ["*"];
+    KArrow a b -> Separate.pack ["->", encodeFrontendKind a, encodeFrontendKind b]
+  };
+  decodeFrontendKind :: String -> Either String Kind;
+  decodeFrontendKind text = do {
+    fields <- Separate.unpack text;
+    case fields of {
+      ["*"] -> Right Star;
+      ["->", a, b] -> do { k1 <- decodeFrontendKind a; k2 <- decodeFrontendKind b; Right (KArrow k1 k2) };
+      _ -> Left "malformed crate frontend kind"
+    }
+  };
+  encodeFrontendSType :: SType -> String;
+  encodeFrontendSType ty = case ty of {
+    STVar n -> Separate.pack ["v", n];
+    SBottom -> Separate.pack ["b"];
+    SBottomKind k -> Separate.pack ["bk", encodeFrontendKind k];
+    SArrow a b -> Separate.pack ["->", encodeFrontendSType a, encodeFrontendSType b];
+    SCon c ts -> Separate.pack ["c", c, Separate.pack (map encodeFrontendSType ts)];
+    STypeApp a b -> Separate.pack ["@", encodeFrontendSType a, encodeFrontendSType b];
+    SForall flag n bound body -> Separate.pack
+      ["f", case flag of { Flexible -> "flex"; Rigid -> "rigid" }, n,
+       encodeFrontendSType bound, encodeFrontendSType body];
+    SQualified ps b -> Separate.pack
+      ["q", Separate.pack (map (\(SPredicate c ts) ->
+         Separate.pack [c, Separate.pack (map encodeFrontendSType ts)]) ps), encodeFrontendSType b]
+  };
+  decodeFrontendSType :: String -> Either String SType;
+  decodeFrontendSType text = do {
+    fields <- Separate.unpack text;
+    case fields of {
+      ["v", n] -> Right (STVar n);
+      ["b"] -> Right SBottom;
+      ["bk", k] -> mapEither SBottomKind (decodeFrontendKind k);
+      ["->", a, b] -> do { t1 <- decodeFrontendSType a; t2 <- decodeFrontendSType b; Right (SArrow t1 t2) };
+      ["c", c, ts] -> do {
+        rawTs <- Separate.unpack ts;
+        parsed <- traverseEither decodeFrontendSType rawTs;
+        Right (SCon c parsed)
+      };
+      ["@", a, b] -> do { t1 <- decodeFrontendSType a; t2 <- decodeFrontendSType b; Right (STypeApp t1 t2) };
+      ["f", flagText, n, bound, body] -> do {
+        flag <- if eqString flagText "flex" then Right Flexible
+          else if eqString flagText "rigid" then Right Rigid
+          else Left "malformed crate frontend quantifier flag";
+        b1 <- decodeFrontendSType bound;
+        b2 <- decodeFrontendSType body;
+        Right (SForall flag n b1 b2)
+      };
+      ["q", psText, body] -> do {
+        rawPs <- Separate.unpack psText;
+        ps <- traverseEither (\entry -> do {
+          parts <- Separate.unpack entry;
+          case parts of {
+            [c, argsText] -> do {
+              rawArgs <- Separate.unpack argsText;
+              args <- traverseEither decodeFrontendSType rawArgs;
+              Right (SPredicate c args)
+            };
+            _ -> Left "malformed crate frontend predicate"
+          }
+        }) rawPs;
+        b <- decodeFrontendSType body;
+        Right (SQualified ps b)
+      };
+      _ -> Left "malformed crate frontend type"
+    }
+  };
+  compareStringPair :: (,) String String -> (,) String String -> Int;
+  compareStringPair ((,) a1 b1) ((,) a2 b2) =
+    let { c = compareString a1 a2 } in if c /= 0 then c else compareString b1 b2;
+  compareStringTriple :: (,,) String String String -> (,,) String String String -> Int;
+  compareStringTriple ((,,) a1 b1 c1) ((,,) a2 b2 c2) =
+    let { c = compareStringPair ((,) a1 b1) ((,) a2 b2) } in if c /= 0 then c else compareString c1 c2;
+  sortFrontendFixities :: [] ((,) Modules.Entity Fixity) -> [] ((,) Modules.Entity Fixity);
+  sortFrontendFixities = sortBy (\a b -> compareString (Separate.entityEncoding (fst a)) (Separate.entityEncoding (fst b)));
+  sortFrontendSynonyms :: [] TypeSynonymDecl -> [] TypeSynonymDecl;
+  sortFrontendSynonyms = sortBy (\(TypeSynonymDecl a _ _) (TypeSynonymDecl b _ _) -> compareString a b);
+  sortFrontendNewtypes :: [] ((,,) String String String) -> [] ((,,) String String String);
+  sortFrontendNewtypes = sortBy compareStringTriple;
+  sortFrontendRecords :: [] ((,,) String String ([] String)) -> [] ((,,) String String ([] String));
+  sortFrontendRecords = sortBy (\((,,) t1 c1 _) ((,,) t2 c2 _) -> compareStringPair ((,) t1 c1) ((,) t2 c2));
+  sortFrontendDefaults :: [] ((,,) String String String) -> [] ((,,) String String String);
+  sortFrontendDefaults = sortBy compareStringTriple;
+  sortFrontendStricts :: [] ((,,) String ([] Bool) String) -> [] ((,,) String ([] Bool) String);
+  sortFrontendStricts = sortBy (\((,,) c1 _ _) ((,,) c2 _ _) -> compareString c1 c2);
+  emptyEncodedFrontendMetadata :: String;
+  emptyEncodedFrontendMetadata = Separate.pack ["", "", "", "", "", ""];
+  encodeFrontendMetadata :: Modules.FrontendMetadata -> String;
+  encodeFrontendMetadata meta =
+    if Modules.isEmptyFrontendMetadata meta then emptyEncodedFrontendMetadata
+    else case meta of {
+      Modules.FrontendMetadata fixities syns newtypes records defaults stricts ->
+        Separate.pack
+          [Separate.pack (map (\((,) entity f) -> Separate.pack [Separate.entityEncoding entity, fixityAssoc f, showInt (fixityPrec f)]) (sortFrontendFixities fixities)),
+           Separate.pack (map (\(TypeSynonymDecl n ps rhs) -> Separate.pack [n, Separate.pack (map (\((,) p k) -> Separate.pack [p, encodeFrontendKind k]) ps), encodeFrontendSType rhs]) (sortFrontendSynonyms syns)),
+           Separate.pack (map (\((,,) ty ctor w) -> Separate.pack [ty, ctor, w]) (sortFrontendNewtypes newtypes)),
+           Separate.pack (map (\((,,) ty ctor fs) -> Separate.pack [ty, ctor, Separate.pack fs]) (sortFrontendRecords records)),
+           Separate.pack (map (\((,,) cls m w) -> Separate.pack [cls, m, w]) (sortFrontendDefaults defaults)),
+           Separate.pack (map (\((,,) ctor bits w) -> Separate.pack [ctor, Separate.pack (map (\b -> if b then "true" else "false") bits), w]) (sortFrontendStricts stricts))]
+    };
+  decodeFrontendMetadata :: String -> Either String Modules.FrontendMetadata;
+  decodeFrontendMetadata text =
+    if eqString text emptyEncodedFrontendMetadata then Right Modules.emptyFrontendMetadata
+    else do {
+      sections <- Separate.unpack text;
+      case sections of {
+        [rawFixities, rawSyns, rawNewtypes, rawRecords, rawDefaults, rawStricts] -> do {
+          fixityEntries <- Separate.unpack rawFixities;
+          fixities <- traverseEither (\entry -> do {
+            parts <- Separate.unpack entry;
+            case parts of {
+              [rawEntity, assoc, precText] -> do {
+                entity <- Separate.decodeEntity rawEntity;
+                prec <- decodeFixityPrec precText;
+                fixity <- if eqString assoc "L" then Right (InfixLeft prec)
+                  else if eqString assoc "R" then Right (InfixRight prec)
+                  else if eqString assoc "N" then Right (InfixNone prec)
+                  else Left "malformed crate fixity associativity";
+                Right ((,) entity fixity)
+              };
+              _ -> Left "malformed crate fixity entry"
+            }
+          }) fixityEntries;
+          synEntries <- Separate.unpack rawSyns;
+          syns <- traverseEither (\entry -> do {
+            parts <- Separate.unpack entry;
+            case parts of {
+              [n, rawParams, rawRhs] -> do {
+                paramEntries <- Separate.unpack rawParams;
+                params <- traverseEither (\pEntry -> do {
+                  pParts <- Separate.unpack pEntry;
+                  case pParts of {
+                    [pName, kText] -> mapEither ((,) pName) (decodeFrontendKind kText);
+                    _ -> Left "malformed crate type synonym parameter"
+                  }
+                }) paramEntries;
+                rhs <- decodeFrontendSType rawRhs;
+                Right (TypeSynonymDecl n params rhs)
+              };
+              _ -> Left "malformed crate type synonym entry"
+            }
+          }) synEntries;
+          newtypeEntries <- Separate.unpack rawNewtypes;
+          newtypes <- traverseEither (\entry -> do {
+            parts <- Separate.unpack entry;
+            case parts of {
+              [ty, ctor, w] -> Right ((,,) ty ctor w);
+              _ -> Left "malformed crate newtype entry"
+            }
+          }) newtypeEntries;
+          recordEntries <- Separate.unpack rawRecords;
+          records <- traverseEither (\entry -> do {
+            parts <- Separate.unpack entry;
+            case parts of {
+              [ty, ctor, rawFields] -> do {
+                fs <- Separate.unpack rawFields;
+                Right ((,,) ty ctor fs)
+              };
+              _ -> Left "malformed crate record entry"
+            }
+          }) recordEntries;
+          defaultEntries <- Separate.unpack rawDefaults;
+          defaults <- traverseEither (\entry -> do {
+            parts <- Separate.unpack entry;
+            case parts of {
+              [cls, m, w] -> Right ((,,) cls m w);
+              _ -> Left "malformed crate class default entry"
+            }
+          }) defaultEntries;
+          strictEntries <- Separate.unpack rawStricts;
+          stricts <- traverseEither (\entry -> do {
+            parts <- Separate.unpack entry;
+            case parts of {
+              [ctor, rawBits, w] -> do {
+                bitTexts <- Separate.unpack rawBits;
+                bits <- traverseEither (\flag ->
+                  if eqString flag "true" then Right True
+                  else if eqString flag "false" then Right False
+                  else Left "malformed crate strictness bit") bitTexts;
+                Right ((,,) ctor bits w)
+              };
+              _ -> Left "malformed crate strict field entry"
+            }
+          }) strictEntries;
+          Right (Modules.FrontendMetadata fixities syns newtypes records defaults stricts)
+        };
+        _ -> Left "malformed crate frontend metadata"
+      }
+    };
+  eqFrontendMetadata :: Modules.FrontendMetadata -> Modules.FrontendMetadata -> Bool;
+  eqFrontendMetadata a b =
+    if Modules.isEmptyFrontendMetadata a && Modules.isEmptyFrontendMetadata b then True
+    else case (,) a b of {
+      (,) (Modules.FrontendMetadata a0 a1 a2 a3 a4 a5) (Modules.FrontendMetadata b0 b1 b2 b3 b4 b5) ->
+        eqList (eqPair (\x y -> Modules.compareEntity x y == 0) Equality.eqFixity) a0 b0 &&
+        eqList Equality.eqTypeSynonymDecl a1 b1 &&
+        eqList (Equality.eqTriple eqString eqString eqString) a2 b2 &&
+        eqList (Equality.eqTriple eqString eqString (eqList eqString)) a3 b3 &&
+        eqList (Equality.eqTriple eqString eqString eqString) a4 b4 &&
+        eqList (Equality.eqTriple eqString (eqList Equality.eqBool) eqString) a5 b5
+    };
   semanticFingerprint iface =
     let {
       exported = concatMap snd (crateExports iface);
@@ -241,7 +487,7 @@ module Bootstrap.CrateArtifact where {
     } in
     let {
       fields =
-        (:) "MLF-CRATE-SEMANTICS-5"
+        (:) "MLF-CRATE-SEMANTICS-6"
           ((:) (crateId iface)
              ((:) (encodeExports (crateExports iface))
                 ((:) (encodeImports (crateImports iface))
@@ -257,7 +503,8 @@ module Bootstrap.CrateArtifact where {
         (filter (\entry -> Set.member compareString (fst entry) publicNames) (crateProtection iface)))
         ((:) (Separate.pack (if any (\entity -> not (elem eqString (Modules.owner entity) (crateModules iface))) exported
           then map (\((,,) name _ semantic) -> Separate.pack [name, semantic])
-            (sortDependencies (crateDependencies iface)) else [])) []))));
+            (sortDependencies (crateDependencies iface)) else []))
+          ((:) (encodeFrontendMetadata (crateFrontend iface)) [])))));
   encodeProtection values = Separate.pack (map
     (\((,) name protected) -> Separate.pack [name, if protected then "true" else "false"])
     (sortPairs values));
@@ -276,9 +523,9 @@ module Bootstrap.CrateArtifact where {
     }) fields
   };
   interfaceFields iface =
-    snoc (rawInterfaceFields iface) (encodeProtection (crateProtection iface));
+    append (rawInterfaceFields iface) [encodeProtection (crateProtection iface), encodeFrontendMetadata (crateFrontend iface)];
   rawInterfaceFields iface =
-    (:) "MLFCI-5"
+    (:) "MLFCI-6"
       ((:) (crateId iface)
          ((:) (Separate.pack (map encodeDependency (sortDependencies (crateDependencies iface))))
             ((:) (Separate.pack (sortStrings (crateModules iface)))
@@ -322,7 +569,8 @@ module Bootstrap.CrateArtifact where {
       eqList (pairs Structure.sameEncodedXType) (crateBindings a) (crateBindings b) &&
       eqString (crateEntry a) (crateEntry b) &&
       eqString (crateObjectFingerprint a) (crateObjectFingerprint b) &&
-      eqList (pairs Equality.eqBool) (crateProtection a) (crateProtection b)
+      eqList (pairs Equality.eqBool) (crateProtection a) (crateProtection b) &&
+      eqFrontendMetadata (crateFrontend a) (crateFrontend b)
   } in identical || sameInterface a b;
   decodeDependency text =
     do {
@@ -417,14 +665,16 @@ module Bootstrap.CrateArtifact where {
     (\i -> case (,) role (V.at roles i) of {
       (,) PublishedValue PublishedValue -> True; (,) PublishedMethod PublishedMethod -> True; _ -> False
     }) (M.findWithDefault compareString [] key slots);
-  data ExportInventory = ExportInventory ExportTerms (Set String) (Set String) (Set String);
+  data ExportInventory = ExportInventory ExportTerms (Set String) (Set String) (Set String) (Set String);
   exportInventory iface = ExportInventory (exportTerms iface)
     (Set.fromList compareString (map D.datatypeName (crateData iface)))
     (Set.fromList compareString (map Classes.className (crateClasses iface)))
     (Set.fromList compareString
-       (concatMap (\d -> map D.constructorName (D.datatypeConstructors d)) (crateData iface)));
+       (concatMap (\d -> map D.constructorName (D.datatypeConstructors d)) (crateData iface)))
+    (if Modules.isEmptyFrontendMetadata (crateFrontend iface) then Set.empty
+     else Set.fromList compareString (map (\(TypeSynonymDecl n _ _) -> n) (Modules.frontendTypeSynonyms (crateFrontend iface))));
   validateOwnExport iface = validateOwnExportNamed (definitionName (crateId iface)) iface;
-  validateOwnExportNamed nameOf iface (ExportInventory terms datatypes classes constructors) entity =
+  validateOwnExportNamed nameOf iface (ExportInventory terms datatypes classes constructors typeSynonyms) entity =
     if (isPrimitiveEntity entity || not (elem eqString (Modules.owner entity) (crateModules iface)))
     then Right ()
     else do {
@@ -439,11 +689,92 @@ module Bootstrap.CrateArtifact where {
                  Modules.Class -> Set.member compareString name classes;
                  Modules.Constructor _ -> Set.member compareString name constructors;
                  Modules.Method _ -> hasExportTerm terms name PublishedMethod;
+                 Modules.TypeSynonym -> Set.member compareString name typeSynonyms;
+                 Modules.FieldSelector _ -> hasExportTerm terms name PublishedValue;
                  _ -> False
                }
            };
            ensure declared ("crate exports an undeclared entity: " ++ Modules.label entity)
          };
+  validateFrontendMetadata :: CrateInterface -> Set String -> Either String ();
+  validateFrontendMetadata iface bindingSet =
+    let { frontend = crateFrontend iface } in
+    if Modules.isEmptyFrontendMetadata frontend then Right ()
+    else case frontend of {
+      Modules.FrontendMetadata fixities syns newtypes records defaults stricts -> do {
+        ensure (length fixities == Set.size (Set.fromList Modules.compareEntity (map fst fixities)))
+          "duplicate crate fixity entry";
+        traverseEither (\((,) _ fixity) ->
+          let { prec = fixityPrec fixity } in
+          ensure (prec >= 0 && prec <= 9) "crate fixity precedence out of range") fixities;
+        uniqueNames "type synonym" (map (\(TypeSynonymDecl n _ _) -> n) syns);
+        traverseEither (\(TypeSynonymDecl n params _) -> do {
+          ensure (stringLength n > 0) "empty crate type synonym name";
+          traverseEither (\((,) p _) -> ensure (stringLength p > 0) "empty crate type synonym parameter") params;
+          uniqueNames ("type synonym parameter for " ++ n) (map fst params)
+        }) syns;
+        uniqueNames "newtype" (map (\((,,) ty _ _) -> ty) newtypes);
+        let {
+          ctorArities = M.fromList compareString
+            (concatMap (\d -> let { ctorCount = length (D.datatypeConstructors d) } in
+              map (\c -> (,) (D.constructorName c) ((,,) (D.datatypeName d) (length (D.constructorFields c)) ctorCount))
+                (D.datatypeConstructors d)) (crateData iface))
+        };
+        traverseEither (\((,,) ty ctor wrapper) -> do {
+          ensure (stringLength ty > 0 && stringLength ctor > 0 && stringLength wrapper > 0)
+            "incomplete crate newtype entry";
+          ensure (Set.member compareString wrapper bindingSet)
+            ("crate newtype wrapper is not an owned binding: " ++ wrapper);
+          case M.lookup compareString ctor ctorArities of {
+            Just ((,,) ownerTy arity ctorCount) -> ensure (eqString ownerTy ty && arity == 1 && ctorCount == 1)
+              ("crate newtype constructor arity mismatch: " ++ ctor);
+            Nothing -> Left ("crate newtype constructor not declared: " ++ ctor)
+          }
+        }) newtypes;
+        let { recordKeys = map (\((,,) ty ctor _) -> Separate.pack [ty, ctor]) records };
+        uniqueNames "record" recordKeys;
+        traverseEither (\((,,) ty ctor fields) -> do {
+          ensure (stringLength ty > 0 && stringLength ctor > 0) "incomplete crate record entry";
+          uniqueNames ("record field for " ++ ctor) fields;
+          traverseEither (\f -> ensure (stringLength f > 0) "empty crate record field name") fields;
+          case M.lookup compareString ctor ctorArities of {
+            Just ((,,) ownerTy arity _) -> ensure (eqString ownerTy ty && length fields == arity)
+              ("crate record field count mismatch: " ++ ctor);
+            Nothing -> Left ("crate record constructor not declared: " ++ ctor)
+          }
+        }) records;
+        let {
+          classMethods = M.fromList compareString
+            (map (\klass -> (,) (Classes.className klass)
+              (Set.fromList compareString (map fst (Classes.classMethods klass)))) (crateClasses iface));
+          defaultKeys = map (\((,,) cls m _) -> Separate.pack [cls, m]) defaults
+        };
+        uniqueNames "class default" defaultKeys;
+        traverseEither (\((,,) cls m wrapper) -> do {
+          ensure (stringLength cls > 0 && stringLength m > 0 && stringLength wrapper > 0)
+            "incomplete crate class default entry";
+          ensure (Set.member compareString wrapper bindingSet)
+            ("crate class default binding is not an owned binding: " ++ wrapper);
+          case M.lookup compareString cls classMethods of {
+            Just methods -> ensure (Set.member compareString m methods)
+              ("crate class default method not declared: " ++ m);
+            Nothing -> Left ("crate class default class not declared: " ++ cls)
+          }
+        }) defaults;
+        uniqueNames "strict constructor" (map (\((,,) ctor _ _) -> ctor) stricts);
+        traverseEither (\((,,) ctor bits wrapper) -> do {
+          ensure (stringLength ctor > 0 && stringLength wrapper > 0) "incomplete crate strict field entry";
+          ensure (Set.member compareString wrapper bindingSet)
+            ("crate strict wrapper is not an owned binding: " ++ wrapper);
+          case M.lookup compareString ctor ctorArities of {
+            Just ((,,) _ arity _) -> ensure (length bits == arity)
+              ("crate strict field arity mismatch: " ++ ctor);
+            Nothing -> Left ("crate strict constructor not declared: " ++ ctor)
+          }
+        }) stricts;
+        Right ()
+      }
+    };
   builtinCrateIdentity :: String;
   builtinCrateIdentity = "mlf:builtin-shared-haskell-v1:15";
   validateBuiltinOwnership iface =
@@ -520,6 +851,7 @@ module Bootstrap.CrateArtifact where {
         (eqString (crateEntry iface) "" ||
          Set.member compareString (crateEntry iface) bindingSet)
         "crate entry is not an owned binding";
+      validateFrontendMetadata iface bindingSet;
       if eqString (crateEntry iface) ""
       then Right ()
       else mapEither (\_ -> ()) (entryOwner iface)
@@ -529,8 +861,8 @@ module Bootstrap.CrateArtifact where {
     fields <- Separate.unpack input;
     case fields of {
       [tag, identity, deps, modules, exports, imports, metadata, instanceNames,
-       layouts, bindings, entry, bodyHash, protectionField, checksum] -> do {
-        ensure (eqString tag "MLFCI-5") "unsupported crate metadata epoch (expected MLFCI-5)";
+       layouts, bindings, entry, bodyHash, protectionField, frontendField, checksum] -> do {
+        ensure (eqString tag "MLFCI-6") "unsupported crate metadata epoch (expected MLFCI-6)";
         ensure (eqString checksum (Separate.fingerprint (Separate.pack (interfacePrefix fields))))
           "crate metadata checksum mismatch";
         dependencies <- bindEither (Separate.unpack deps) (traverseEither decodeDependency);
@@ -544,6 +876,7 @@ module Bootstrap.CrateArtifact where {
         names <- Separate.unpack instanceNames;
         schemes <- decodeBindings bindings;
         protection <- decodeProtection protectionField;
+        frontend <- decodeFrontendMetadata frontendField;
         ensure (length names == length (Modules.sourceInstances source))
           "crate instance metadata count mismatch";
         ensure (null (Modules.sourceValues source) && null (Modules.sourceImports source) &&
@@ -553,7 +886,7 @@ module Bootstrap.CrateArtifact where {
         let { iface = CrateInterface identity dependencies owned exported reach
           (Modules.sourceDatatypes source) (Modules.sourceClasses source)
           (zip names (map Separate.stripInstance (Modules.sourceInstances source)))
-          (Modules.sourceDatatypes lowered) schemes entry bodyHash protection };
+          (Modules.sourceDatatypes lowered) schemes entry bodyHash protection frontend };
         validateInterface iface;
         -- The checksum above authenticates the decoded prefix. Full canonical
         -- byte equality below also requires that prefix to equal interfaceFields;
@@ -564,7 +897,7 @@ module Bootstrap.CrateArtifact where {
           "noncanonical crate metadata";
         Right iface
       };
-      _ -> Left "unsupported or malformed crate metadata (expected MLFCI-5)"
+      _ -> Left "unsupported or malformed crate metadata (expected MLFCI-6)"
     }
   };
   interfacePrefix :: [] String -> [] String;
@@ -732,8 +1065,8 @@ module Bootstrap.CrateArtifact where {
       EnvelopeCrateObject legacy _ fragments -> if legacy then legacyFragmentFingerprint fragments else fragmentFingerprint fragments;
       OpenCrateObject _ package -> Open.packageHash package
     };
-  withObjectFingerprint (CrateInterface n deps modules exports imports ds cs instances lowered bindings entry _ protection) digest =
-    CrateInterface n deps modules exports imports ds cs instances lowered bindings entry digest protection;
+  withObjectFingerprint (CrateInterface n deps modules exports imports ds cs instances lowered bindings entry _ protection frontend) digest =
+    CrateInterface n deps modules exports imports ds cs instances lowered bindings entry digest protection frontend;
   -- Derive the binary object's checksum from exact canonical field summaries.
   -- Compatibility callers can still demand the pooled text independently.
   makeObjectWithPayload :: CrateInterface -> [] Separate.UnitObject -> (,) CrateObject String;
@@ -908,6 +1241,7 @@ module Bootstrap.CrateArtifact where {
             ""
             "pending"
             bindingProtection
+            Modules.emptyFrontendMetadata
       };
       let {
         object = makeObject iface ((:) (Separate.UnitObject fragmentInterface term) [])
@@ -1939,11 +2273,11 @@ module Bootstrap.CrateArtifact where {
   };
   linkObjects objects root = mapEither Checked.term (linkCheckedObjects objects root);
   binaryInterfaceFields :: CrateInterface -> Structure.CrateInterfaceFields;
-  binaryInterfaceFields (CrateInterface a b c d e f g h i j k l m) =
-    Structure.CrateInterfaceFields a b c d e f g h i j k l m;
+  binaryInterfaceFields (CrateInterface a b c d e f g h i j k l m n) =
+    Structure.CrateInterfaceFields a b c d e f g h i j k l m n;
   fromBinaryInterfaceFields :: Structure.CrateInterfaceFields -> Either String CrateInterface;
-  fromBinaryInterfaceFields (Structure.CrateInterfaceFields a b c d e f g h i j k l m) = do {
-    let { iface = CrateInterface a b c d e f g h i j k l m };
+  fromBinaryInterfaceFields (Structure.CrateInterfaceFields a b c d e f g h i j k l m n) = do {
+    let { iface = CrateInterface a b c d e f g h i j k l m n };
     _ <- traverseEither (\((,,) name path semantic) ->
       ensure (stringLength name > 0 && stringLength semantic > 0 && Host.absolutePath path)
         "crate dependency metadata path must be absolute") b;
@@ -2392,8 +2726,8 @@ module Bootstrap.CrateArtifact where {
       "crate envelope fragment count mismatch";
     Right ()
   };
-  envelopeRawInterface (Structure.CrateInterfaceFields a b c d e f g h i j k l m) =
-    CrateInterface a b c d e f g h i j k l m;
+  envelopeRawInterface (Structure.CrateInterfaceFields a b c d e f g h i j k l m n) =
+    CrateInterface a b c d e f g h i j k l m n;
   envelopeRawList graph index = do {
     decoded <- Structure.decodeGraphValue (Structure.ShapeList Structure.ShapeRawUnitObject) graph index;
     Structure.expectList Structure.expectRawUnitObject decoded
@@ -3500,6 +3834,41 @@ module Bootstrap.CrateArtifact where {
     (append (concatMap (\declaration -> [Storage.V2Declaration declaration,Storage.V2Text "\n"]) (sortData declarations))
       (append (concatMap (\klass -> [Storage.V2Class klass,Storage.V2Text "\n"]) (sortClasses classes))
         (concatMap (\entry -> [Storage.V2Instance (snd entry),Storage.V2Text "\n"]) (sortPairs instances))));
+  v2EncodeFrontendKind :: Kind -> Storage.V2RenderTask;
+  v2EncodeFrontendKind k = case k of {
+    Star -> Storage.V2Pack [Storage.V2Text "*"];
+    KArrow a b -> Storage.V2Pack [Storage.V2Text "->", v2EncodeFrontendKind a, v2EncodeFrontendKind b]
+  };
+  v2EncodeFrontendSType :: SType -> Storage.V2RenderTask;
+  v2EncodeFrontendSType ty = case ty of {
+    STVar n -> Storage.V2Pack [Storage.V2Text "v", Storage.V2Text n];
+    SBottom -> Storage.V2Pack [Storage.V2Text "b"];
+    SBottomKind k -> Storage.V2Pack [Storage.V2Text "bk", v2EncodeFrontendKind k];
+    SArrow a b -> Storage.V2Pack [Storage.V2Text "->", v2EncodeFrontendSType a, v2EncodeFrontendSType b];
+    SCon c ts -> Storage.V2Pack [Storage.V2Text "c", Storage.V2Text c, Storage.V2Pack (map v2EncodeFrontendSType ts)];
+    STypeApp a b -> Storage.V2Pack [Storage.V2Text "@", v2EncodeFrontendSType a, v2EncodeFrontendSType b];
+    SForall flag n bound body -> Storage.V2Pack
+      [Storage.V2Text "f", Storage.V2Text (case flag of { Flexible -> "flex"; Rigid -> "rigid" }),
+       Storage.V2Text n, v2EncodeFrontendSType bound, v2EncodeFrontendSType body];
+    SQualified ps b -> Storage.V2Pack
+      [Storage.V2Text "q", Storage.V2Pack (map (\(SPredicate c ts) ->
+         Storage.V2Pack [Storage.V2Text c, Storage.V2Pack (map v2EncodeFrontendSType ts)]) ps), v2EncodeFrontendSType b]
+  };
+  envelopeFrontendMetadataTask :: Modules.FrontendMetadata -> Storage.V2RenderTask;
+  envelopeFrontendMetadataTask meta =
+    if Modules.isEmptyFrontendMetadata meta then Storage.V2Text emptyEncodedFrontendMetadata
+    else case meta of {
+      Modules.FrontendMetadata fixities syns newtypes records defaults stricts ->
+        Storage.V2Pack
+          [Storage.V2Pack (map (\((,) entity f) -> Storage.V2Pack
+             [Storage.V2Entity entity, Storage.V2Text (fixityAssoc f), Storage.V2Text (showInt (fixityPrec f))]) (sortFrontendFixities fixities)),
+           Storage.V2Pack (map (\(TypeSynonymDecl n ps rhs) -> Storage.V2Pack
+             [Storage.V2Text n, Storage.V2Pack (map (\((,) p k) -> Storage.V2Pack [Storage.V2Text p, v2EncodeFrontendKind k]) ps), v2EncodeFrontendSType rhs]) (sortFrontendSynonyms syns)),
+           Storage.V2Pack (map (\((,,) ty ctor w) -> Storage.V2Pack [Storage.V2Text ty, Storage.V2Text ctor, Storage.V2Text w]) (sortFrontendNewtypes newtypes)),
+           Storage.V2Pack (map (\((,,) ty ctor fs) -> Storage.V2Pack [Storage.V2Text ty, Storage.V2Text ctor, Storage.V2Pack (map Storage.V2Text fs)]) (sortFrontendRecords records)),
+           Storage.V2Pack (map (\((,,) cls m w) -> Storage.V2Pack [Storage.V2Text cls, Storage.V2Text m, Storage.V2Text w]) (sortFrontendDefaults defaults)),
+           Storage.V2Pack (map (\((,,) ctor bits w) -> Storage.V2Pack [Storage.V2Text ctor, Storage.V2Pack (map (\b -> Storage.V2Text (if b then "true" else "false")) bits), Storage.V2Text w]) (sortFrontendStricts stricts))]
+    };
   envelopeSemanticTask iface keyedExports publicNames =
     let {
       exported = concatMap (map fst) (map snd keyedExports);
@@ -3517,18 +3886,19 @@ module Bootstrap.CrateArtifact where {
       dependencies = Storage.V2Pack (if any (\entity -> not (elem eqString (Modules.owner entity) (crateModules iface))) exported
         then map (\((,,) name _ semantic) -> Storage.V2Pack [Storage.V2Text name,Storage.V2Text semantic])
           (sortDependencies (crateDependencies iface)) else [])
-    } in Storage.V2Pack [Storage.V2Text "MLF-CRATE-SEMANTICS-5",Storage.V2Text (crateId iface),exports,imports,
+    } in Storage.V2Pack [Storage.V2Text "MLF-CRATE-SEMANTICS-6",Storage.V2Text (crateId iface),exports,imports,
       envelopeSourceMetadataTask (crateData iface) (crateClasses iface) (crateInstances iface),
       Storage.V2Pack (map (compose Storage.V2Text fst) (sortPairs (crateInstances iface))),
-      layouts,bindings,protection,dependencies];
+      layouts,bindings,protection,dependencies,envelopeFrontendMetadataTask (crateFrontend iface)];
   envelopeSemanticFingerprint limits budget iface = do {
     keyed <- envelopeExportKeys limits budget (crateExports iface) [];
     case keyed of { (,) afterKeys exports -> do {
       identity <- envelopeEncodedIdentity limits afterKeys (crateId iface);
       case identity of { (,) afterIdentity encodedIdentity -> do {
         names <- envelopePublicNames limits afterIdentity encodedIdentity (concatMap snd exports) [];
-        case names of { (,) afterNames publicNames -> do {
-          let { task = envelopeSemanticTask iface exports publicNames };
+        case names of { (,) afterNames exportedNames -> do {
+          let { publicNames = addFrontendWrapperNames (crateFrontend iface) exportedNames;
+                task = envelopeSemanticTask iface exports publicNames };
           bounds <- Storage.v2Measure (envelopeMaxRender limits) (envelopeMaxRender limits) task;
           charged <- envelopeChargeRender limits 2 bounds afterNames;
           summary <- Storage.v2Render bounds task;
@@ -4107,9 +4477,9 @@ module Bootstrap.CrateArtifact where {
   -- Physical metadata paths are relocatable. The exact semantic interface,
   -- including contracts and ownership, is bound independently of those paths.
   openMetadataFields iface = binaryInterfaceFields (case iface of {
-      CrateInterface n deps ms es is ds cs ins layouts bs entry _ protected ->
+      CrateInterface n deps ms es is ds cs ins layouts bs entry _ protected frontend ->
         CrateInterface n (map (\((,,) key _ semantic) -> (,,) key "" semantic) deps)
-          ms es is ds cs ins layouts bs entry "open-object" protected
+          ms es is ds cs ins layouts bs entry "open-object" protected frontend
     });
   openMetadataValue iface = Structure.toCrateInterfaceFields (openMetadataFields iface);
   openMetadata iface = QueryGraph.hashValue (openMetadataValue iface);
@@ -4121,10 +4491,10 @@ module Bootstrap.CrateArtifact where {
     -- its complete versioned contract and the existing digest unchanged.
     if eqString (crateId iface) builtinCrateIdentity then openMetadata iface
     else case iface of {
-      CrateInterface n deps ms es is ds cs ins layouts bs entry fingerprint protected ->
+      CrateInterface n deps ms es is ds cs ins layouts bs entry fingerprint protected frontend ->
         let { names = exportedBindingNames iface; exported pair = Set.member compareString (fst pair) names } in
         openMetadata (CrateInterface n deps ms es is ds cs ins layouts
-          (filter exported bs) entry fingerprint (filter exported protected))
+          (filter exported bs) entry fingerprint (filter exported protected) frontend)
     };
   dependencyAssociation root dependencies metadata = do {
     imported <- mapM metadata (sortBy (\a b -> compareString (crateId a) (crateId b)) dependencies);

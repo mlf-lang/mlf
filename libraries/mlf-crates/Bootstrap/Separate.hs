@@ -185,6 +185,11 @@ module Bootstrap.Separate where {
       SAsPattern n pattern -> SAsPattern (hygieneName env n) (hygienePattern outer env pattern);
       SLocalAsPattern binder pattern -> SLocalAsPattern binder (hygienePattern outer env pattern);
       SLazyPattern pattern -> SLazyPattern (hygienePattern outer env pattern);
+      SInfixPatternChain first items ->
+        SInfixPatternChain (hygienePattern outer env first)
+          (map (\((,) op pat) -> (,) op (hygienePattern outer env pat)) items);
+      SRecordPattern con fields ->
+        SRecordPattern con (map (\((,) f pat) -> (,) f (hygienePattern outer env pat)) fields);
       _ -> p
     };
   -- A binder-free application keeps the local name supply unchanged. Resolve
@@ -362,6 +367,38 @@ module Bootstrap.Separate where {
           freshPure (SSharedBind (hygienePattern env scope pattern) action2 continuation2 bindMethod2 failure2)
         };
       SChecked ty body -> do { inner <- walk env body; freshPure (SChecked ty inner) };
+      SInfixChain first items -> do {
+        a <- walk env first;
+        bs <- mapM (\((,) (SInfixItem op isCon span) rhs) -> do {
+          y <- walk env rhs;
+          freshPure ((,) (SInfixItem (if isCon then op else hygieneName env op) isCon span) y)
+        }) items;
+        freshPure (SInfixChain a bs)
+      };
+      SLeftSection e (SInfixItem op isCon span) -> do {
+        x <- walk env e;
+        freshPure (SLeftSection x (SInfixItem (if isCon then op else hygieneName env op) isCon span))
+      };
+      SRightSection (SInfixItem op isCon span) e -> do {
+        x <- walk env e;
+        freshPure (SRightSection (SInfixItem (if isCon then op else hygieneName env op) isCon span) x)
+      };
+      SUnaryNeg e -> do { x <- walk env e; freshPure (SUnaryNeg x) };
+      SRecordConstruct con fields -> do {
+        fs <- mapM (\((,) f e) -> do { y <- walk env e; freshPure ((,) f y) }) fields;
+        freshPure (SRecordConstruct con fs)
+      };
+      SRecordUpdate e fields -> do {
+        x <- walk env e;
+        fs <- mapM (\((,) f v) -> do { y <- walk env v; freshPure ((,) f y) }) fields;
+        freshPure (SRecordUpdate x fs)
+      };
+      SGuard cond body fallback -> do {
+        c <- walk env cond; b <- walk env body; f <- walk env fallback;
+        freshPure (SGuard c b f)
+      };
+      SGuardFail -> freshPure SGuardFail;
+      SFixityScope fixities body -> do { b <- walk env body; freshPure (SFixityScope fixities b) };
       SWanted dict candidates -> freshPure (SWanted dict
         (map (\((,) role name) -> (,) role (hygieneName env name)) candidates));
       SDo _ _ -> walk env (Desugar.desugarDo expression);
@@ -510,7 +547,7 @@ module Bootstrap.Separate where {
         then True else scan (end + IM.findWithDefault width code shifts)
     } in scan last
   } in contains;
-  cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body syntax) =
+  cleanSourceWith clean (SourceModule path name exports imports ds cs is vs body syntax (SourceFrontendDecls fixities syns newtypes stricts records defaults)) =
     do {
       values <- traverseEither (\((,,) n a e) -> mapEither ((,,) n a) (clean e)) vs;
       instances <-
@@ -526,7 +563,9 @@ module Bootstrap.Separate where {
           Nothing -> Right Nothing;
           Just e -> mapEither Just (clean e)
         };
-      Right (SourceModule path name exports imports ds cs instances values body2 syntax)
+      defaults2 <- traverseEither (\((,,) cls m e) -> mapEither ((,,) cls m) (clean e)) defaults;
+      Right (SourceModule path name exports imports ds cs instances values body2 syntax
+        (SourceFrontendDecls fixities syns newtypes stricts records defaults2))
     };
   valueClosure :: Map String ((,,) String (Maybe SAnnotation) SExpr) ->
                   Set String -> [] String -> Set String;
@@ -898,7 +937,9 @@ module Bootstrap.Separate where {
           Modules.Method p -> (,) "method" p;
           Modules.BuiltinType -> (,) "builtin" "";
           Modules.Primitive p -> (,) "primitive" (Primitive.primitiveName p);
-          Modules.Boolean b -> (,) "bool" (if b then "true" else "false")
+          Modules.Boolean b -> (,) "bool" (if b then "true" else "false");
+          Modules.TypeSynonym -> (,) "type-synonym" "";
+          Modules.FieldSelector p -> (,) "field-selector" p
         }
     } in
     pack ((:) owner ((:) name ((:) (fst result) ((:) (snd result) []))));
@@ -939,7 +980,11 @@ module Bootstrap.Separate where {
                                                       else if eqString arg "false"
                                                            then Right (Modules.Boolean False)
                                                            else Left "unknown interface entity role"
-                                                 else Left "unknown interface entity role";
+                                                 else if MLF.Primitive.eqString matchValueShared9 "type-synonym"
+                                                      then noEntityArg Modules.TypeSynonym arg
+                                                      else if MLF.Primitive.eqString matchValueShared9 "field-selector"
+                                                           then Right (Modules.FieldSelector arg)
+                                                           else Left "unknown interface entity role";
             case role of {
               Modules.ManagedConstraint ->
                 ensure (eqString owner "MLF.Primitive" && eqString name "HasCallStack")

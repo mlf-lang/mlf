@@ -93,8 +93,23 @@ module Bootstrap.CrateQuery where {
         [encodeSourceString s,encodeHookRef equal,encodeHookRef conversion];
       SOverloadedStringPattern s equal fromString ->
         node "overloaded-string-pattern" ((:) (encodeSourceString s) ((:) equal ((:) fromString [])));
-      SBoolPattern b -> node "boolean-pattern" ((:) (boolean b) [])
+      SBoolPattern b -> node "boolean-pattern" ((:) (boolean b) []);
+      SInfixPatternChain first items ->
+        node "infix-pattern-chain" [encodePattern first, list (\((,) op p) -> node "infix-pat-item" [op, encodePattern p]) items];
+      SRecordPattern con fields ->
+        node "record-pattern" [con, list (\((,) f p) -> node "record-pat-field" [f, encodePattern p]) fields]
     };
+  encodeFixity :: Fixity -> String;
+  encodeFixity fixity = case fixity of {
+    InfixLeft p -> node "infixl" [showInt p];
+    InfixRight p -> node "infixr" [showInt p];
+    InfixNone p -> node "infix" [showInt p]
+  };
+  encodeFixityDecl :: FixityDecl -> String;
+  encodeFixityDecl (FixityDecl fixity ops) = node "fixity-decl" [encodeFixity fixity, list id ops];
+  encodeInfixItem :: SInfixItem -> String;
+  encodeInfixItem (SInfixItem op isCon span) =
+    node "infix-item" [op, boolean isCon, optional encodeSourceSpan span];
   encodeRole :: EvidenceRole -> String;
   encodeRole role =
     case role of {
@@ -168,7 +183,19 @@ module Bootstrap.CrateQuery where {
       SEquations rows -> if Desugar.hasEquationBinders rows then nested (Desugar.namedLocalFunction expression) else form "equations" [leaf (list encodeEquation rows)];
       SLetRec definitions body -> form "letrec" [leaf (list encodeRecursive definitions),nested body];
       SWanted dictionary candidates -> form "wanted" [leaf dictionary,leaf (list encodeCandidate candidates)];
-      SChecked ty body -> form "checked" [leaf (encodeType ty),nested body]
+      SChecked ty body -> form "checked" [leaf (encodeType ty),nested body];
+      SInfixChain first items -> form "infix-chain"
+        [nested first, leaf (list (\((,) op rhs) -> node "infix-rhs" [encodeInfixItem op, encodeExpression rhs]) items)];
+      SLeftSection e op -> form "left-section" [nested e, leaf (encodeInfixItem op)];
+      SRightSection op e -> form "right-section" [leaf (encodeInfixItem op), nested e];
+      SUnaryNeg e -> form "unary-neg" [nested e];
+      SRecordConstruct con fields -> form "record-construct"
+        [leaf con, leaf (list (\((,) f e) -> node "record-field" [f, encodeExpression e]) fields)];
+      SRecordUpdate e fields -> form "record-update"
+        [nested e, leaf (list (\((,) f v) -> node "record-field" [f, encodeExpression v]) fields)];
+      SGuard cond body fallback -> form "guard" [nested cond, nested body, nested fallback];
+      SGuardFail -> form "guard-fail" [];
+      SFixityScope fixities body -> form "fixity-scope" [leaf (list encodeFixityDecl fixities), nested body]
     };
   encodeAlternative :: SAlternative -> String;
   encodeAlternative (SAlternative pattern body) =
@@ -264,7 +291,19 @@ module Bootstrap.CrateQuery where {
     SEquations rows -> if Desugar.hasEquationBinders rows then child (Desugar.namedLocalFunction expression) else keyNode "equations" [keyList (equationKey child) rows];
     SLetRec definitions body -> keyNode "letrec" [keyList (recursiveKey child) definitions, child body];
     SWanted dictionary candidates -> keyNode "wanted" [KeyText dictionary, scope candidates];
-    SChecked ty body -> keyNode "checked" [KeyText (encodeType ty), child body]
+    SChecked ty body -> keyNode "checked" [KeyText (encodeType ty), child body];
+    SInfixChain first items -> keyNode "infix-chain"
+      [child first, keyList (\((,) op rhs) -> keyNode "infix-rhs" [KeyText (encodeInfixItem op), child rhs]) items];
+    SLeftSection e op -> keyNode "left-section" [child e, KeyText (encodeInfixItem op)];
+    SRightSection op e -> keyNode "right-section" [KeyText (encodeInfixItem op), child e];
+    SUnaryNeg e -> keyNode "unary-neg" [child e];
+    SRecordConstruct con fields -> keyNode "record-construct"
+      [KeyText con, keyList (\((,) f e) -> keyNode "record-field" [KeyText f, child e]) fields];
+    SRecordUpdate e fields -> keyNode "record-update"
+      [child e, keyList (\((,) f v) -> keyNode "record-field" [KeyText f, child v]) fields];
+    SGuard cond body fallback -> keyNode "guard" [child cond, child body, child fallback];
+    SGuardFail -> keyNode "guard-fail" [];
+    SFixityScope fixities body -> keyNode "fixity-scope" [KeyText (list encodeFixityDecl fixities), child body]
   };
   alternativeKey child (SAlternative pattern body) =
     keyNode "alternative" [KeyText (encodePattern pattern), child body];
@@ -696,6 +735,10 @@ module Bootstrap.CrateQuery where {
       SAsPattern n inner ->
         SAsPattern (canonicalLexical boundEnv n) (nested inner);
       SLazyPattern inner -> SLazyPattern (nested inner);
+      SInfixPatternChain first items ->
+        SInfixPatternChain (nested first) (map (\((,) op p) -> (,) op (nested p)) items);
+      SRecordPattern con fields ->
+        SRecordPattern con (map (\((,) f p) -> (,) f (nested p)) fields);
       _ -> pattern
     };
   canonicalExpression = canonicalExpressionWith (\i -> i);
@@ -776,6 +819,15 @@ module Bootstrap.CrateQuery where {
       SLetRec defs b -> next seen (foldr (\((,,) _ _ r) acc -> (:) r acc) ((:) b rest) defs);
       SLocalRec defs b -> next seen (foldr (\((,,) _ _ r) acc -> (:) r acc) ((:) b rest) defs);
       SSharedBind _ a c m f -> visit seen a ((:) c ((:) m ((:) f rest)));
+      SInfixChain first items -> visit seen first (foldr (\((,) _ rhs) acc -> (:) rhs acc) rest items);
+      SLeftSection e _ -> visit seen e rest;
+      SRightSection _ e -> visit seen e rest;
+      SUnaryNeg e -> visit seen e rest;
+      SRecordConstruct _ fields -> next seen (foldr (\((,) _ e) acc -> (:) e acc) rest fields);
+      SRecordUpdate e fields -> visit seen e (foldr (\((,) _ v) acc -> (:) v acc) rest fields);
+      SGuard cond body fallback -> visit seen cond ((:) body ((:) fallback rest));
+      SGuardFail -> next seen rest;
+      SFixityScope _ body -> visit seen body rest;
       SDo stmts b -> next seen (foldr statementBody ((:) b rest) stmts);
       _ -> next seen rest
     }
@@ -820,6 +872,9 @@ module Bootstrap.CrateQuery where {
         SAnnotatedPattern name _ -> bindName state name;
         SConstructorPattern _ names -> foldlStrict bindName state (catMaybes names);
         SNestedPattern _ patterns -> foldlStrict bindPattern state patterns;
+        SInfixPatternChain first items ->
+          foldlStrict (\st ((,) _ p) -> bindPattern st p) (bindPattern state first) items;
+        SRecordPattern _ fields -> foldlStrict (\st ((,) _ p) -> bindPattern st p) state fields;
         _ -> state
       };
       bindPatterns = foldlStrict bindPattern ((,,,) slots env M.empty depth);
@@ -927,6 +982,19 @@ module Bootstrap.CrateQuery where {
         SAlternative canonicalPat canonicalCont ->
           SSharedBind canonicalPat (child action) canonicalCont (child bindMethod) (child failure)
       };
+      SInfixChain first items ->
+        SInfixChain (child first) (map (\((,) (SInfixItem op isCon span) rhs) ->
+          (,) (SInfixItem (if isCon then op else canonicalLexical env op) isCon span) (child rhs)) items);
+      SLeftSection e (SInfixItem op isCon span) ->
+        SLeftSection (child e) (SInfixItem (if isCon then op else canonicalLexical env op) isCon span);
+      SRightSection (SInfixItem op isCon span) e ->
+        SRightSection (SInfixItem (if isCon then op else canonicalLexical env op) isCon span) (child e);
+      SUnaryNeg e -> SUnaryNeg (child e);
+      SRecordConstruct con fields -> SRecordConstruct con (map (\((,) f e) -> (,) f (child e)) fields);
+      SRecordUpdate e fields -> SRecordUpdate (child e) (map (\((,) f v) -> (,) f (child v)) fields);
+      SGuard cond body fallback -> SGuard (child cond) (child body) (child fallback);
+      SGuardFail -> SGuardFail;
+      SFixityScope fixities body -> SFixityScope fixities (child body);
       SDo _ _ -> child (Desugar.desugarDo expression);
       SLetRec definitions body ->
         let {

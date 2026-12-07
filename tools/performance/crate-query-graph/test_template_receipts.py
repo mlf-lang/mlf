@@ -104,7 +104,8 @@ def write_fixture(root, f):
         *((k, nodes[k]['sha']) for k in final_keys)], payload=None)
     nodes[pack(['Binding', f['owner']])] = dict(sha=contract, reads=[(finish_key, finish)], payload=None)
     interface = [s('fixture'), l(), l(), l(), l(), l(), l(), l(), l(),
-        l(*(n(2, s(k), ty) for k, ty in f['types'].items())), s(''), s(''), l()]
+        l(*(n(2, s(k), ty) for k, ty in f['types'].items())), s(''), s(''), l(),
+        n(220, l(), l(), l(), l(), l(), l())]
     opened = [s('MLF-OPEN-CRATE-2/checker-1'), s('compiler'), s('metadata'), l(), l(), l(final)]
     prefix.with_suffix('.mlfci').write_bytes(tree_document([n(242, *interface)], 3))
     prefix.with_suffix('.mlfco').write_bytes(open_bytes(8, opened))
@@ -465,7 +466,7 @@ class TemplateReceiptTests(unittest.TestCase):
             f = fixture(); prefix, _, _ = write_fixture(Path(temp), f)
             pair = tuple(prefix.with_suffix(ext).read_bytes() for ext in ('.mlfci', '.mlfco'))
             corrupted = wrong_template_stamp(pair, f['group'])
-            before, after = [list(fields(read_document(x, 3).values()[0], 242, 13)) for x in (pair[0], corrupted[0])]
+            before, after = [list(fields(read_document(x, 3).values()[0], 242, 14)) for x in (pair[0], corrupted[0])]
             before[11] = after[11]
             self.assertEqual(before, after)
             self.assertEqual(after[11], s(h(corrupted[1])))

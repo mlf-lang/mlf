@@ -697,7 +697,9 @@ module Bootstrap.ArtifactStorage where {
       Modules.Method parent -> [V2Text "method", V2Text parent];
       Modules.BuiltinType -> [V2Text "builtin", V2Text ""];
       Modules.Primitive primitive -> [V2Text "primitive", V2Text (P.primitiveName primitive)];
-      Modules.Boolean boolean -> [V2Text "bool", V2Text (if boolean then "true" else "false")]
+      Modules.Boolean boolean -> [V2Text "bool", V2Text (if boolean then "true" else "false")];
+      Modules.TypeSynonym -> [V2Text "type-synonym", V2Text ""];
+      Modules.FieldSelector parent -> [V2Text "field-selector", V2Text parent]
     }} in [V2Pack ((:) (V2Text owner) ((:) (V2Text name) fields))];
   v2InterfaceParts :: Bool -> Separate.UnitInterface -> [] V2RenderTask;
   v2InterfaceParts includeFingerprint iface = let { fields = [

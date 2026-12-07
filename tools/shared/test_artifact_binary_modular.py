@@ -190,9 +190,10 @@ class ModularControls(unittest.TestCase):
         n, text, seq = O.node, O.string, O.sequence
         ty = n(44, text('Int'), seq([]))
         name = n(31, ('int', 1), text('value'))
+        empty_frontend = n(220, seq([]), seq([]), seq([]), seq([]), seq([]), seq([]))
         interface = n(242, text('fixture'), seq([]), seq([text('Main')]),
                       seq([]), seq([]), seq([]), seq([]), seq([]), seq([]),
-                      seq([n(2, text('value'), ty)]), text('value'), text(''), seq([]))
+                      seq([n(2, text('value'), ty)]), text('value'), text(''), seq([]), empty_frontend)
         body = n(75, name, n(77, ('int', 41)), n(82, text('()'), seq([])))
         fragment = n(401, text('g'), text('0-1'), seq([]), seq([]), body,
                      seq([name]), seq([]))
@@ -216,6 +217,46 @@ class ModularControls(unittest.TestCase):
             malformed = next(row for row in O.mutation_cases(pair) if row[0] == 'wrong-open-fragment-stamp')
             with self.assertRaisesRegex(O.OpenPairError, '^malformed open fragment stamp$'):
                 O.inspect_pair(malformed[1], [])
+            if schema == 8:
+                altered_fields = list(O.fields(interface, 242, 14))
+                altered_fields[13] = n(220, seq([]), seq([]),
+                                       seq([n(3, text('Box'), text('Box'), text('wrap'))]),
+                                       seq([]), seq([]), seq([]))
+                altered_iface = n(242, *altered_fields)
+                altered_opened = list(opened)
+                altered_opened[2] = text(O.pack([O.interface_association(altered_iface)]))
+                altered_pair = O.repinned((O.tree_document([altered_iface], 3), b''),
+                                          O.open_bytes(schema, altered_opened))
+                with self.assertRaisesRegex(O.OpenPairError, 'retained audit changed complete interface semantics'):
+                    O.compare_retained_audit(pair, altered_pair, [])
+                closed_iface = n(242, *(list(O.fields(interface, 242, 14))[:11] +
+                                        [text('closed-fp')] +
+                                        list(O.fields(interface, 242, 14))[12:]))
+                closed_unit = n(241, n(240, text('g'), seq([]), seq([]), seq([]), seq([]), seq([]),
+                                       seq([n(2, text('value'), ty)]), text('unit-fp')),
+                                n(84, seq([]), body))
+                closed_pair = (O.tree_document([closed_iface], 3),
+                               O.tree_document([n(243, n(6), closed_iface, seq([closed_unit]))], 4))
+                with self.assertRaisesRegex(O.OpenPairError, 'complete companion interface content changed'):
+                    O.compare_companion(closed_pair, altered_pair, [], altered_pair, (b'', b''), (b'', b''))
+                unit_body = 'let value = 41 in ()'
+                unit_header = O.pack(['MLFI-4', 'g', '', '', '', '', '', O.legacy_fingerprint(unit_body)])
+                unit_record = O.pack(['', '', O.pack(['MLFF-2', unit_header, unit_body])])
+                legacy_payload = O.pack(['', O.pack([unit_record])])
+                legacy_mf = ['MLFCI-6', 'fixture', '', '', '', '', '', '', '', '', 'value',
+                             O.legacy_fingerprint(legacy_payload), '', O.pack([''] * 6)]
+                legacy_mf.append(O.legacy_fingerprint(O.pack(legacy_mf)))
+                legacy_meta = O.pack(legacy_mf)
+                legacy_obj = O.pack(['MLFCO-2', 'fixture', O.legacy_fingerprint(legacy_meta), legacy_payload])
+                legacy_pair = (legacy_meta.encode('utf-8'), legacy_obj.encode('utf-8'))
+                parsed_legacy = O.legacy_fingerprint_values(legacy_pair)
+                self.assertEqual(parsed_legacy['identity'], 'fixture')
+                self.assertEqual(len(parsed_legacy['units']), 1)
+                mutated_legacy = O.legacy_fingerprint_mutations(legacy_pair)
+                self.assertEqual(len(mutated_legacy), 4)
+                for label, damaged_legacy, expected_err in mutated_legacy:
+                    with self.subTest(legacy_mutation=label), self.assertRaisesRegex(O.OpenPairError, expected_err):
+                        O.legacy_fingerprint_values(damaged_legacy)
 
     def test_both_stamp_schemas_require_all_three_actual_readers(self):
         expected = {backend + '-' + case

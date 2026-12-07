@@ -355,9 +355,9 @@ def compare_retained_audit(original, audited, dependency_interfaces):
     before = inspect_pair(original, dependency_interfaces)
     after = inspect_pair(audited, dependency_interfaces)
     require(after['schema'] in (8, 9, 10, 11), 'retained audit writer must emit a current open schema')
-    left = fields(before['interface'], 242, 13)
-    right = fields(after['interface'], 242, 13)
-    require(all(syntax_equal(left[i], right[i]) for i in range(13) if i != 11),
+    left = fields(before['interface'], 242, 14)
+    right = fields(after['interface'], 242, 14)
+    require(all(syntax_equal(left[i], right[i]) for i in range(14) if i != 11),
             'retained audit changed complete interface semantics')
     # Only the wire-family marker and paired object digest may change in 7 -> 8.
     # This includes every ordered final field and every verified reference hash.
@@ -459,7 +459,7 @@ def declaration_hash_value(value):
             for c in items(constructors)))
 
 def interface_association(iface):
-    fs = list(fields(iface, 242, 13))
+    fs = list(fields(iface, 242, 14))
     fs[1] = sequence(node(3, fields(d, 3, 3)[0], string(''), fields(d, 3, 3)[2])
                      for d in items(fs[1]))
     fs[11] = string('open-object')
@@ -581,13 +581,13 @@ def inspect_pair(pair, dependency_interfaces):
 def _inspect_pair(pair, dependency_interfaces):
     require(type(pair) is tuple and len(pair) == 2, 'complete open artifact pair')
     interface = decoded(pair[0], 3, 'CrateInterfaceFields')
-    header = fields(interface, 242, 13)
+    header = fields(interface, 242, 14)
     schema, document, opened, logical_work = checked_open_document(pair[1])
     require(text(header[11]) == hashlib.sha256(pair[1]).hexdigest(), 'open object SHA mismatch')
     require(text(opened[0]) == OPEN_FORMATS[schema], 'wrong open package family')
     require(text(opened[1]) == compatibility_identity(), 'wrong open compatibility identity')
     dependencies = [decoded(raw, 3, 'CrateInterfaceFields') for raw in dependency_interfaces]
-    by_name = keyed([(text(fields(value, 242, 13)[0]), value) for value in dependencies],
+    by_name = keyed([(text(fields(value, 242, 14)[0]), value) for value in dependencies],
                     'dependency interface identity')
     root = text(header[0])
     require(root not in by_name, 'open root included among dependencies')
@@ -598,7 +598,7 @@ def _inspect_pair(pair, dependency_interfaces):
         if identity in reached:
             return
         visiting.add(identity)
-        for row in items(fields(by_name[identity], 242, 13)[1]):
+        for row in items(fields(by_name[identity], 242, 14)[1]):
             visit(text(fields(row, 3, 3)[0]))
         visiting.remove(identity)
         reached.add(identity)
@@ -610,10 +610,10 @@ def _inspect_pair(pair, dependency_interfaces):
     require(text(opened[2]) == expected_association, 'open complete interface association')
     interfaces = [interface, *dependencies]
     types = keyed([(text(key), value) for iface in interfaces for key, value in
-                   (fields(row, 2, 2) for row in items(fields(iface, 242, 13)[9]))],
+                   (fields(row, 2, 2) for row in items(fields(iface, 242, 14)[9]))],
                   'binding ownership')
     declarations = keyed([(text(fields(value, arity=3)[0]), value) for iface in interfaces
-                          for value in items(fields(iface, 242, 13)[8])], 'datatype ownership')
+                          for value in items(fields(iface, 242, 14)[8])], 'datatype ownership')
     wire_work = sum(document.expanded_work[index] for index in document.roots)
     wire_work += logical_work
     reference_work = 0
@@ -715,9 +715,9 @@ def legacy_fingerprint_values(legacy_pair):
     require(len(legacy_pair) == 2 and all(isinstance(raw, bytes) for raw in legacy_pair),
             'actual complete legacy pair bytes')
     metadata, object_text = (raw.decode('utf-8') for raw in legacy_pair)
-    mf = legacy_fields(metadata, 14)
-    require(mf[0] == 'MLFCI-5', 'genuine legacy metadata family')
-    require(mf[13] == legacy_fingerprint(pack(mf[:13])), 'legacy metadata fingerprint mismatch')
+    mf = legacy_fields(metadata, 15)
+    require(mf[0] == 'MLFCI-6', 'genuine legacy metadata family')
+    require(mf[14] == legacy_fingerprint(pack(mf[:14])), 'legacy metadata fingerprint mismatch')
     obj = legacy_fields(object_text, 4)
     require(obj[0] == 'MLFCO-2', 'genuine complete legacy pooled object family')
     require(obj[1] == mf[1], 'legacy object identity mismatch')
@@ -769,7 +769,7 @@ def closed_fingerprint_mutations(closed_pair, legacy_pair):
     expected = legacy_fingerprint_values(legacy_pair)
     digest = expected['crate_fingerprint']
     def changed_pair(changed_units, crate_digest):
-        cf = list(fields(ci, 242, 13))
+        cf = list(fields(ci, 242, 14))
         cf[11] = string(crate_digest)
         metadata = node(242, *cf)
         return (tree_document([metadata], 3),
@@ -796,13 +796,13 @@ def closed_fingerprint_mutations(closed_pair, legacy_pair):
 def legacy_fingerprint_mutations(legacy_pair):
     """Checksum-only text damage, with enclosing checksum/framing recomputation."""
     metadata, object_text = (raw.decode('utf-8') for raw in legacy_pair)
-    original_mf, original_obj = legacy_fields(metadata, 14), legacy_fields(object_text, 4)
+    original_mf, original_obj = legacy_fields(metadata, 15), legacy_fields(object_text, 4)
     def different(value):
         return '0-0' if value != '0-0' else '0-1'
     def rebuilt(mf, obj):
         return pack(mf).encode('utf-8'), pack(obj).encode('utf-8')
     mf, obj = list(original_mf), list(original_obj)
-    mf[13] = different(mf[13])
+    mf[14] = different(mf[14])
     # Bind the object to the changed metadata so only its self-checksum fails.
     obj[2] = legacy_fingerprint(pack(mf))
     cases = [('legacy-metadata-fingerprint', rebuilt(mf, obj),
@@ -813,7 +813,7 @@ def legacy_fingerprint_mutations(legacy_pair):
                   'legacy interface fingerprint mismatch'))
     mf, obj = list(original_mf), list(original_obj)
     mf[11] = different(mf[11])
-    mf[13] = legacy_fingerprint(pack(mf[:13]))
+    mf[14] = legacy_fingerprint(pack(mf[:14]))
     obj[2] = legacy_fingerprint(pack(mf))
     cases.append(('legacy-pooled-fingerprint', rebuilt(mf, obj),
                   'legacy pooled fingerprint mismatch'))
@@ -832,7 +832,7 @@ def legacy_fingerprint_mutations(legacy_pair):
         mf, obj = list(original_mf), list(original_obj)
         obj[3] = pack([pool, pack(changed_records)])
         mf[11] = legacy_fingerprint(obj[3])
-        mf[13] = legacy_fingerprint(pack(mf[:13]))
+        mf[14] = legacy_fingerprint(pack(mf[:14]))
         obj[2] = legacy_fingerprint(pack(mf))
         cases.append(('legacy-contextual-body-fingerprint-' + str(index), rebuilt(mf, obj),
                       'legacy contextual body fingerprint mismatch'))
@@ -849,10 +849,10 @@ def compare_companion(closed_pair, open_pair, dependency_interfaces, audited_pai
     observed = inspect_pair(open_pair, dependency_interfaces)
     ci = decoded(closed_pair[0], 3, 'CrateInterfaceFields')
     closed = fields(decoded(closed_pair[1], 4, 'CrateObjectFields'), 243, 3)
-    cf, of = fields(ci, 242, 13), fields(observed['interface'], 242, 13)
+    cf, of = fields(ci, 242, 14), fields(observed['interface'], 242, 14)
     require(closed[0] == node(6), 'ordinary closed companion required')
     require(closed[1] == ci, 'closed embedded interface differs from paired interface')
-    require(all(cf[index] == of[index] for index in range(13) if index != 11),
+    require(all(cf[index] == of[index] for index in range(14) if index != 11),
             'complete companion interface content changed')
     legacy = legacy_fingerprint_values(legacy_pair)
     require(legacy['identity'] == text(cf[0]), 'closed/legacy crate identity')
@@ -902,7 +902,7 @@ def compare_companion(closed_pair, open_pair, dependency_interfaces, audited_pai
 
 
 def repinned(pair, body):
-    values = list(fields(decoded(pair[0], 3, 'CrateInterfaceFields'), 242, 13))
+    values = list(fields(decoded(pair[0], 3, 'CrateInterfaceFields'), 242, 14))
     values[11] = string(hashlib.sha256(body).hexdigest())
     return tree_document([node(242, *values)], 3), body
 
@@ -1151,7 +1151,7 @@ def independent_controls(pair, closed_pair, dependency_interfaces, audited_pair,
             raise OpenPairError('independent open negative accepted: ' + label)
     # Shape/context negatives have no production error-string dependency.
     require(bool(dependency_interfaces), 'real seed must include its canonical builtin')
-    extra_fields = list(fields(decoded(dependency_interfaces[0], 3, 'CrateInterfaceFields'), 242, 13))
+    extra_fields = list(fields(decoded(dependency_interfaces[0], 3, 'CrateInterfaceFields'), 242, 14))
     extra_fields[0] = string('independent-unreachable-crate')
     extra_fields[1] = sequence([])
     extra = tree_document([node(242, *extra_fields)], 3)

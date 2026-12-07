@@ -21,16 +21,17 @@ module Bootstrap.Module where {
   import qualified Bootstrap.Dependency as Dependency;
   import qualified Bootstrap.Resolved as R;
   import qualified Bootstrap.IndexVec as V;
-  sourcePath (SourceModule path _ _ _ _ _ _ _ _ _) = path;
-  sourceModuleName (SourceModule _ name _ _ _ _ _ _ _ _) = name;
-  sourceExports (SourceModule _ _ exports _ _ _ _ _ _ _) = exports;
-  sourceImports (SourceModule _ _ _ imports _ _ _ _ _ _) = imports;
-  sourceDatatypes (SourceModule _ _ _ _ ds _ _ _ _ _) = ds;
-  sourceClasses (SourceModule _ _ _ _ _ cs _ _ _ _) = cs;
-  sourceInstances (SourceModule _ _ _ _ _ _ instances _ _ _) = instances;
-  sourceValues (SourceModule _ _ _ _ _ _ _ values _ _) = values;
-  sourceBody (SourceModule _ _ _ _ _ _ _ _ body _) = body;
-  sourceSyntax (SourceModule _ _ _ _ _ _ _ _ _ syntax) = syntax;
+  sourcePath (SourceModule path _ _ _ _ _ _ _ _ _ _) = path;
+  sourceModuleName (SourceModule _ name _ _ _ _ _ _ _ _ _) = name;
+  sourceExports (SourceModule _ _ exports _ _ _ _ _ _ _ _) = exports;
+  sourceImports (SourceModule _ _ _ imports _ _ _ _ _ _ _) = imports;
+  sourceDatatypes (SourceModule _ _ _ _ ds _ _ _ _ _ _) = ds;
+  sourceClasses (SourceModule _ _ _ _ _ cs _ _ _ _ _) = cs;
+  sourceInstances (SourceModule _ _ _ _ _ _ instances _ _ _ _) = instances;
+  sourceValues (SourceModule _ _ _ _ _ _ _ values _ _ _) = values;
+  sourceBody (SourceModule _ _ _ _ _ _ _ _ body _ _) = body;
+  sourceSyntax (SourceModule _ _ _ _ _ _ _ _ _ syntax _) = syntax;
+  sourceFrontendDecls (SourceModule _ _ _ _ _ _ _ _ _ _ decls) = decls;
   isBuiltinModule name = (eqString name "Prelude" || eqString name "MLF.Primitive");
   -- A script is an entry, never a named import. This owner cannot be spelled
   -- by the source module grammar. Public source spans still use Main.
@@ -311,8 +312,37 @@ module Bootstrap.Module where {
     BuiltinType |
     Primitive Primitive |
     Boolean Bool |
-    ManagedConstraint;
+    ManagedConstraint |
+    TypeSynonym |
+    FieldSelector String;
   data Entity = Entity String String Role;
+  data FrontendMetadata =
+    FrontendMetadata
+      ([] ((,) Entity Fixity))
+      ([] TypeSynonymDecl)
+      ([] ((,,) String String String))
+      ([] ((,,) String String ([] String)))
+      ([] ((,,) String String String))
+      ([] ((,,) String ([] Bool) String));
+  emptyFrontendMetadata :: FrontendMetadata;
+  emptyFrontendMetadata = FrontendMetadata [] [] [] [] [] [];
+  isEmptyFrontendMetadata :: FrontendMetadata -> Bool;
+  isEmptyFrontendMetadata meta = case meta of {
+    FrontendMetadata [] [] [] [] [] [] -> True;
+    _ -> False
+  };
+  frontendFixities :: FrontendMetadata -> [] ((,) Entity Fixity);
+  frontendFixities (FrontendMetadata xs _ _ _ _ _) = xs;
+  frontendTypeSynonyms :: FrontendMetadata -> [] TypeSynonymDecl;
+  frontendTypeSynonyms (FrontendMetadata _ xs _ _ _ _) = xs;
+  frontendNewtypes :: FrontendMetadata -> [] ((,,) String String String);
+  frontendNewtypes (FrontendMetadata _ _ xs _ _ _) = xs;
+  frontendRecords :: FrontendMetadata -> [] ((,,) String String ([] String));
+  frontendRecords (FrontendMetadata _ _ _ xs _ _) = xs;
+  frontendClassDefaults :: FrontendMetadata -> [] ((,,) String String String);
+  frontendClassDefaults (FrontendMetadata _ _ _ _ xs _) = xs;
+  frontendStrictFields :: FrontendMetadata -> [] ((,,) String ([] Bool) String);
+  frontendStrictFields (FrontendMetadata _ _ _ _ _ xs) = xs;
   data Interface = Interface (Map ((,) ModuleSpace String) (Set Entity));
   data Names = Names (Map Entity String);
   data Renamed = Renamed Dependency.Symbols ([] DataDecl) ([] (R.Class Declaration))
@@ -341,7 +371,7 @@ module Bootstrap.Module where {
   -- Module identities stay qualified in artifacts. Only the anonymous source
   -- root's own nominal declarations have lexical names in source diagnostics.
   rootDisplayNames root (Names names) display = case root of {
-    SourceModule _ Nothing _ _ _ _ _ _ _ MlfHaskellV1 -> let {
+    SourceModule _ Nothing _ _ _ _ _ _ _ MlfHaskellV1 _ -> let {
       local ((,) entity canonical) = if eqString (owner entity) (moduleIdentity root)
         then case role entity of {
           Datatype -> [(,) canonical (spelling entity)];
@@ -386,6 +416,7 @@ module Bootstrap.Module where {
       Class -> Types;
       BuiltinType -> Types;
       ManagedConstraint -> Types;
+      TypeSynonym -> Types;
       _ -> Terms
     };
   spaceCode :: ModuleSpace -> Int;
@@ -403,6 +434,8 @@ module Bootstrap.Module where {
   roleCode (Primitive _) = 6;
   roleCode (Boolean _) = 7;
   roleCode ManagedConstraint = 8;
+  roleCode TypeSynonym = 9;
+  roleCode (FieldSelector _) = 10;
   compareRole a b =
     let {
       first = compareInt (roleCode a) (roleCode b)
@@ -418,6 +451,11 @@ module Bootstrap.Module where {
            Method name ->
              case b of {
                Method other -> compareString name other;
+               _ -> 0
+             };
+           FieldSelector name ->
+             case b of {
+               FieldSelector other -> compareString name other;
                _ -> 0
              };
            Primitive p ->
@@ -447,6 +485,7 @@ module Bootstrap.Module where {
     case role entity of {
       Constructor name -> Just ((,) (owner entity) name);
       Method name -> Just ((,) (owner entity) name);
+      FieldSelector name -> Just ((,) (owner entity) name);
       Boolean _ -> Just ((,) "Prelude" "Bool");
       _ -> Nothing
     };
@@ -503,7 +542,7 @@ module Bootstrap.Module where {
     SourceModule "<Prelude>" (Just "Prelude")
       (Just ((:) (ExportModule "MLF.Primitive") []))
       ((:) (Import "MLF.Primitive" False Nothing Everything) [])
-      [] [] [] [] Nothing LegacyEmlfV1;
+      [] [] [] [] Nothing LegacyEmlfV1 emptySourceFrontendDecls;
   -- These are ordinary bindings with the same fixities and class identities as
   -- the GHC facade. Primitive nominal types retain their stable runtime identity.
   sharedPrimitiveEntities =
@@ -520,7 +559,7 @@ module Bootstrap.Module where {
       Prelude.sharedClasses Prelude.sharedInstances
       (append ((:) ((,,) "$" Nothing apply) Prelude.stackFacadeValues)
         (filter (\((,,) name _ _) -> not (eqString name "==" || eqString name "/="))
-((:) ((,,) "otherwise" Nothing (SBoolLit True)) ((:) ((,,) "implementationHost" Nothing (SStringLit "native-MLF")) ((:) ((,,) "bind" Nothing (SVar "$MLF.Primitive.>>=")) ((:) ((,,) "negate" Nothing (SLam "$x" Nothing (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SVar "$x")))) ((:) ((,,) "+" Nothing (SPrimitive PAddInt)) ((:) ((,,) "-" Nothing (SPrimitive PSubInt)) ((:) ((,,) "*" Nothing (SPrimitive PMulInt)) ((:) ((,,) "/" Nothing (SPrimitive PQuotInt)) ((:) ((,,) "%" Nothing (SPrimitive PRemInt)) ((:) ((,,) "==" Nothing (SPrimitive PEqInt)) ((:) ((,,) "<" Nothing (SPrimitive PLtInt)) ((:) ((,,) "++" Nothing (SPrimitive PConcatString)) ((:) ((,,) "/=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PEqInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "<=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a")))))) ((:) ((,,) ">" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a"))))) ((:) ((,,) ">=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "&&" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SVar "$b") (SBoolLit False))))) ((:) ((,,) "||" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SBoolLit True) (SVar "$b"))))) ([]))))))))))))))))))))) Nothing LegacyEmlfV1;
+((:) ((,,) "otherwise" Nothing (SBoolLit True)) ((:) ((,,) "implementationHost" Nothing (SStringLit "native-MLF")) ((:) ((,,) "bind" Nothing (SVar "$MLF.Primitive.>>=")) ((:) ((,,) "negate" Nothing (SLam "$x" Nothing (SApp (SApp (SPrimitive PSubInt) (SIntLit 0)) (SVar "$x")))) ((:) ((,,) "+" Nothing (SPrimitive PAddInt)) ((:) ((,,) "-" Nothing (SPrimitive PSubInt)) ((:) ((,,) "*" Nothing (SPrimitive PMulInt)) ((:) ((,,) "/" Nothing (SPrimitive PQuotInt)) ((:) ((,,) "%" Nothing (SPrimitive PRemInt)) ((:) ((,,) "==" Nothing (SPrimitive PEqInt)) ((:) ((,,) "<" Nothing (SPrimitive PLtInt)) ((:) ((,,) "++" Nothing (SPrimitive PConcatString)) ((:) ((,,) "/=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PEqInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "<=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a")))))) ((:) ((,,) ">" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (SApp (SApp (SPrimitive PLtInt) (SVar "$b")) (SVar "$a"))))) ((:) ((,,) ">=" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.notValue (SApp (SApp (SPrimitive PLtInt) (SVar "$a")) (SVar "$b")))))) ((:) ((,,) "&&" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SVar "$b") (SBoolLit False))))) ((:) ((,,) "||" Nothing (SLam "$a" Nothing (SLam "$b" Nothing (Parser.conditional (SVar "$a") (SBoolLit True) (SVar "$b"))))) ([]))))))))))))))))))))) Nothing LegacyEmlfV1 emptySourceFrontendDecls;
   validateLocalDatatypes :: String -> [] DataDecl -> Either String ();
   validateLocalDatatypes owner = mapM_ (\declaration -> do {
     let { name = D.datatypeName declaration; booleans = ["True", "False"] };
@@ -1159,11 +1198,11 @@ module Bootstrap.Module where {
   -- Standalone source has no crate ABI. Use the defining module, spelling
   -- and method owner regardless of allocation order or display spelling.
   termIdentity entity = let { field n = showInt (stringLength n) ++ (":" ++ n);
-    member = case role entity of { Method klass -> "m" ++ field klass; _ -> "v" }
+    member = case role entity of { Method klass -> "m" ++ field klass; FieldSelector dtype -> "f" ++ field dtype; _ -> "v" }
   } in member ++ (field (owner entity) ++ field (spelling entity));
   resolveNames = resolveNamesWithKey termIdentity;
   resolveNamesWithKey stable (Names allocated) = let {
-    isTerm entry = case role (fst entry) of { Value -> True; Method _ -> True; _ -> False };
+    isTerm entry = case role (fst entry) of { Value -> True; Method _ -> True; FieldSelector _ -> True; _ -> False };
     parts = partition isTerm (M.toList allocated); terms = fst parts;
     base = Dependency.symbolsWithLabels (map (\((,) e n) -> (,,,) n (stable e) (displayEntity e) (case role e of { Method _ -> True; _ -> False })) terms);
     methodOwner ((,) ((,) entity _) i) = case role entity of {
@@ -1195,6 +1234,7 @@ module Bootstrap.Module where {
     Value -> if eqString (owner entity) "MLF.Primitive" && eqString (spelling entity) "callStack"
              then Right R.CallStack else mapEither R.Global (termId bindings entity);
     Method _ -> mapEither R.Global (termId bindings entity);
+    FieldSelector _ -> mapEither R.Global (termId bindings entity);
     _ -> Left ("not a function or value: " ++ label entity)
   };
   constructor bindings entity = case role entity of {
@@ -1216,6 +1256,7 @@ module Bootstrap.Module where {
              then Left ("not a string pattern hook: " ++ label entity)
              else mapEither R.GlobalHook (termId bindings entity);
     Method _ -> mapEither R.GlobalHook (termId bindings entity);
+    FieldSelector _ -> mapEither R.GlobalHook (termId bindings entity);
     _ -> Left ("not a function or value: " ++ label entity)
   };
   resolveHook bindings env bound name =
@@ -1274,7 +1315,9 @@ module Bootstrap.Module where {
     };
     SDefaultPattern n -> fmap R.DefaultPattern (optionalBinder n);
     SIntPattern n -> return (R.IntPattern n); SStringPattern t -> return (R.StringPattern t);
-    SBoolPattern b -> return (R.BoolPattern b)
+    SBoolPattern b -> return (R.BoolPattern b);
+    SInfixPatternChain _ _ -> Fresh.freshFail "infix pattern chains must be resolved before name resolution";
+    SRecordPattern _ _ -> Fresh.freshFail "record patterns must be lowered before name resolution"
   };
   resolveExpr = resolveExprUsing (resolveApplicationIn (Just M.empty));
   resolveFileExpr = resolveExprUsing
@@ -1424,6 +1467,17 @@ module Bootstrap.Module where {
       q <- pat p; x <- child a; y <- walk (under [q]) b; z <- child bind; f <- child fail;
       return (R.SharedBind q x y z f)
     };
+    SGuard cond body fallback -> do {
+      c <- child cond; b <- child body; fmap (R.Guard c b) (child fallback)
+    };
+    SGuardFail -> return R.GuardFail;
+    SInfixChain _ _ -> Fresh.freshFail "infix chains must be resolved before name resolution";
+    SLeftSection _ _ -> Fresh.freshFail "operator sections must be resolved before name resolution";
+    SRightSection _ _ -> Fresh.freshFail "operator sections must be resolved before name resolution";
+    SUnaryNeg _ -> Fresh.freshFail "unary negation must be resolved before name resolution";
+    SRecordConstruct _ _ -> Fresh.freshFail "record construction must be lowered before name resolution";
+    SRecordUpdate _ _ -> Fresh.freshFail "record update must be lowered before name resolution";
+    SFixityScope _ _ -> Fresh.freshFail "local fixity scopes must be resolved before name resolution";
     SSourceDefinition b -> fmap R.SourceDefinition (child b);
     SCallSite display loc b -> fmap (resolvedCallSite display loc) (child b);
     SDo _ _ -> child (Desugar.desugarDo expression);

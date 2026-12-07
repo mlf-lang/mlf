@@ -1156,7 +1156,7 @@ module Bootstrap.Lexer where {
   };
   -- Cache consumers must bind this semantic identity as well as raw source bytes.
   frontendSemanticVersion :: String;
-  frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/12";
+  frontendSemanticVersion = "mlf-frontend/shared-haskell-v1/13";
   builtinInterfaceVersion :: String;
   builtinInterfaceVersion = "mlf-primitive/shared-haskell-v1/18";
   primitiveAbi :: String;

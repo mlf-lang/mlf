@@ -44,13 +44,13 @@ def main():
         runner.run('link', [producer['ghc']['path'], *flags, '-rtsopts=ignoreAll', output / 'Main.o',
                    *objects, build / 'host.o', build / 'supervisor.o', '-o', output / 'controls'], timeout=120)
         runner.run('controls', [output / 'controls'],
-                   expected=b'PASS metadata cases=483; 4 receipt comparisons/case; canonical projection/digest; exact IDs/tags; excluded-body demand; prefix/binding/suffix demand; absent-receipt demand; manifest rejection; finite limits\n', timeout=120)
+                   expected=b'PASS metadata cases=562; 4 receipt comparisons/case; canonical projection/digest; exact IDs/tags; excluded-body demand; prefix/binding/suffix demand; absent-receipt demand; manifest rejection; finite limits\n', timeout=120)
         for path, digest in record['inputs'].items():
             if sha(path) != digest:
                 raise ValueError('test input changed: ' + path)
         authenticate_build(receipt, build / 'bin')
         record.update(complete=True, control_binary_sha256=sha(output / 'controls'))
-        print('PASS metadata cases=483; 4 receipt comparisons/case; canonical projection/digest; exact IDs/tags; excluded-body demand; prefix/binding/suffix demand; absent-receipt demand; manifest rejection; finite limits')
+        print('PASS metadata cases=562; 4 receipt comparisons/case; canonical projection/digest; exact IDs/tags; excluded-body demand; prefix/binding/suffix demand; absent-receipt demand; manifest rejection; finite limits')
     except BaseException as error:
         record['error'] = {'type': type(error).__name__, 'message': str(error)}
         raise

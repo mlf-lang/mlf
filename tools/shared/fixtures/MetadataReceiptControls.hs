@@ -40,7 +40,7 @@ sourceTypes = [STVar "a",SBottom,SBottomKind Star,SBottomKind (KArrow Star Star)
   SQualified [SPredicate "Eq" [STVar "a"]] (STVar "a")]
 roles = [M.Value,M.Datatype,M.Class,M.Constructor "Box",M.Method "Eq",
   M.BuiltinType,M.Primitive PAddInt,M.Primitive PPanic,M.Boolean B.False,
-  M.Boolean B.True,M.ManagedConstraint]
+  M.Boolean B.True,M.ManagedConstraint,M.TypeSynonym,M.FieldSelector "Box"]
 decls = [DataDecl "Tree" ["a"] [ConstructorDecl "Leaf" [Parameter "a"]],
   DataDeclK "Box" [("a",Star)] [ConstructorDecl "Box" [
     Function (Parameter "a") (Applied "Int" []),
@@ -50,14 +50,22 @@ klass = SClassDecl "C" [("a",Star),("f",KArrow Star Star)]
   [SPredicate "Eq" [STVar "a"]] [("method",t) | t <- sourceTypes]
 instanceWith expression = SInstanceDecl [("a",Star)] [SPredicate "C" [STVar "a"]]
   "C" sourceTypes [("first",expression),("second",SVar "other")]
+frontendSample = M.FrontendMetadata
+  [(M.Entity "Main" "+" M.Value,InfixLeft 6)]
+  [TypeSynonymDecl "Alias" [("a",Star)] (SCon "Box" [STVar "a"])]
+  [("Wrap","Wrap","wrap_wrapper")]
+  [("Box","Box",["unBox"])]
+  [("C","method","default_C_method")]
+  [("Box",[B.True],"strict_Box")]
 base = A.CrateInterfaceFields "crate" [("dep","wire-hash","semantic-hash")]
   ["One","Two"] [("Exports",[M.Entity "Owner" "name" role | role <- roles])]
   [("Reach",["First","Second"])] decls [klass] [("Owner",instanceWith (SIntLit 1))]
   (P.reverse decls) [("binding",t) | t <- types] "entry" "open-object" [("hidden",B.True),("public",B.False)]
-withInstances instances (A.CrateInterfaceFields a b c d e f g _ i j k l m) =
-  A.CrateInterfaceFields a b c d e f g instances i j k l m
-withBindings bindings (A.CrateInterfaceFields a b c d e f g h i _ k l m) =
-  A.CrateInterfaceFields a b c d e f g h i bindings k l m
+  frontendSample
+withInstances instances (A.CrateInterfaceFields a b c d e f g _ i j k l m n) =
+  A.CrateInterfaceFields a b c d e f g instances i j k l m n
+withBindings bindings (A.CrateInterfaceFields a b c d e f g h i _ k l m n) =
+  A.CrateInterfaceFields a b c d e f g h i bindings k l m n
 -- Mutate the generic wire model, then independently decode admitted cases.
 -- This reaches every scalar and nested field without reproducing the typed
 -- comparator's dispatch, and retains order and duplicate-list counterexamples.
@@ -88,10 +96,10 @@ packageFor fields = do
   package <- O.makePackage "fixture" (Sep.pack [digest]) [] >>= right
   retained <- right (O.withMetadataReceipt receipt package)
   P.pure (receipt,package,retained,digest)
-withName name (A.CrateInterfaceFields _ b c d e f g h i j k l m) =
-  A.CrateInterfaceFields name b c d e f g h i j k l m
-withEntry entry (A.CrateInterfaceFields a b c d e f g h i j _ l m) =
-  A.CrateInterfaceFields a b c d e f g h i j entry l m
+withName name (A.CrateInterfaceFields _ b c d e f g h i j k l m n) =
+  A.CrateInterfaceFields name b c d e f g h i j k l m n
+withEntry entry (A.CrateInterfaceFields a b c d e f g h i j _ l m n) =
+  A.CrateInterfaceFields a b c d e f g h i j entry l m n
 main = do
   let cases = base : admitted
   forM_ (P.zip [0 :: P.Int ..] cases) $ \(i,fields) -> do

@@ -35,7 +35,7 @@ module MLF.Entry.BuiltinPrelude where {
        "module MLF.BuiltinPreludeData (builtin, builtinObject, interfaceImage, objectImage, interfaceOctets, objectOctets) where {\n",
        "  import MLF.Primitive; import Bootstrap.Types;\n",
        "  import Bootstrap.CrateArtifact (CrateInterface(..));\n",
-       "  import Bootstrap.Module (Role(..), Entity(..), ModuleSpace(..), Interface(..), Names(..));\n",
+       "  import Bootstrap.Module (Role(..), Entity(..), ModuleSpace(..), Interface(..), Names(..), FrontendMetadata(..));\n",
        "  import Bootstrap.SourceInference (SourceContract(..));\n",
        "  import Bootstrap.BuiltinPreludeContext (RawPrelude(..));\n",
        "  builtin :: RawPrelude;\n  builtin = ", snd pieces, ";\n", fst pieces,

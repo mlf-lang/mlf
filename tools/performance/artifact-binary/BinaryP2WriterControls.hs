@@ -18,6 +18,7 @@ import qualified Bootstrap.CrateArtifact as A
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as Structure
 import qualified Bootstrap.Bitstream as Wire
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Separate as S
 import qualified MLF.Host.Base as H
@@ -27,7 +28,7 @@ import qualified FingerprintReference as Reference
 
 base :: H.String -> A.CrateInterface
 base identity = A.CrateInterface identity [] ["Fixture"] [("Fixture",[])]
-  [("Fixture",[])] [] [] [] [] [] "" "pending" []
+  [("Fixture",[])] [] [] [] [] [] "" "pending" [] Modules.emptyFrontendMetadata
 
 declA, declB :: T.DataDecl
 declA = T.DataDecl "Alpha" [] [T.ConstructorDecl "A" []]

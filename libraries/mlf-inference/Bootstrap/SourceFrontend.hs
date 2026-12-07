@@ -19,11 +19,11 @@ module Bootstrap.SourceFrontend
   -- Source normalization and class lowering are shared frontend operations.
   -- They do not own inference: every public source/AST compiler is a crate
   -- request, while group and builtin kernels use CompilerCore directly.
-  standalone (SourceModule _ name _ imports _ classes _ values _ syntax) =
+  standalone (SourceModule _ name _ imports _ classes _ values _ syntax frontendDecls) =
     case name of {
       -- The module resolver gives exported values and methods artifact-safe
       -- identities. A script can own symbolic declarations just like a module.
-      Nothing -> L.null imports && L.not (Lexer.isMlfHaskellSyntax syntax &&
+      Nothing -> L.null imports && isEmptySourceFrontendDecls frontendDecls && L.not (Lexer.isMlfHaskellSyntax syntax &&
         (L.any (\v -> Lexer.mlfValueOperator (Modules.valueName v)) values ||
          L.any (\c -> L.any (\m -> Lexer.mlfValueOperator (L.fst m)) (Modules.classMethods c)) classes));
       Just _ -> False

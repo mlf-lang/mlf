@@ -55,7 +55,7 @@ def main():
     relocated = out.with_name(out.name + '-relocated')
     out.rename(relocated)
     for path in relocated.rglob('*.mlfci'):
-        fields = list(node(read(path, 3), 242, 13))
+        fields = list(node(read(path, 3), 242, 14))
         rewritten = []
         for dep in items(fields[1]):
             identity, location, digest = node(dep, 3, 3)

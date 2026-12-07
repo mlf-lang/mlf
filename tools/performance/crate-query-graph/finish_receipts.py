@@ -87,7 +87,7 @@ def check_receipts(prefix, cache, nodes):
     results = cache_directory(cache) / "results"
     groups = json.loads(prefix.with_suffix(".queries").read_text())["groups"]
     objects, stored_bodies = package_bodies(prefix.with_suffix(".mlfco").read_bytes())
-    interface = value_node(read(prefix.with_suffix(".mlfci"), 3), 242, 13)
+    interface = value_node(read(prefix.with_suffix(".mlfci"), 3), 242, 14)
     types = {text(name): ty for name, ty in (value_node(b, 2, 2) for b in list_values(interface[9]))}
     retained = rewritten = 0
     template_groups = []

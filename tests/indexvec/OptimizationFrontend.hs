@@ -175,7 +175,7 @@ moduleChecks = do
         (T.SCallSite "++" (spanAt 5 19 25) (T.SVar "$MLF.Infix.M.N.++"))
         (variable 5 "left" 14 18)) (variable 5 "right" 26 31)
   case Parser.parseModuleWithProfileInPackage "span-package" T.SharedHaskellV1 "Operators.hs" (H.literal shared) of
-    T.Right (T.SourceModule _ _ _ _ _ _ _ values _ _) -> do
+    T.Right (T.SourceModule _ _ _ _ _ _ _ values _ _ _) -> do
       let binding wanted = [body | (name,_,body) <- values, Prim.eqString name wanted]
       case (binding "prefix",binding "infixValue") of
         ([prefix],[infixValue]) -> do

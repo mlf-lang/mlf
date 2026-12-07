@@ -86,7 +86,7 @@ module Main where {
     "import Bootstrap.PreparedLibraries (RawLibrary(..), LibrarySource(..), LibraryObject(..));",
     "import Bootstrap.CrateArtifact (CrateObject(..), CrateInterface(..));",
     "import Bootstrap.Separate (UnitObject(..), UnitInterface(..));",
-    "import Bootstrap.Module (Entity(..), Role(..), Interface(..), Names(..), ModuleSpace(..));",
+    "import Bootstrap.Module (Entity(..), Role(..), Interface(..), Names(..), ModuleSpace(..), FrontendMetadata(..));",
     "libraries :: [] RawLibrary;",
     "libraries = [" ++ snd pieces ++ "];",
     fst pieces,

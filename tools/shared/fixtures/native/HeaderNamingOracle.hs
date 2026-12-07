@@ -33,12 +33,15 @@ roleFields role = case role of
  M.BuiltinType -> ("builtin","")
  M.Primitive p -> ("primitive",chars (Primitive.primitiveName p))
  M.Boolean b -> ("bool",if b then "true" else "false")
+ M.TypeSynonym -> ("type-synonym","")
+ M.FieldSelector parent -> ("field-selector",chars parent)
 upper role = case role of
  M.Datatype -> True
  M.Class -> True
  M.ManagedConstraint -> True
  M.Constructor _ -> True
  M.BuiltinType -> True
+ M.TypeSynonym -> True
  _ -> False
 builtin role = case role of { M.BuiltinType -> True; _ -> False }
 canonical owner spelling role = owner == "Prelude" && case role of
@@ -108,7 +111,7 @@ controls = do
  forM_ branches $ \(entity,want) -> do
   need "retained branch independent golden" (exact want (currentName "crate" entity))
   need "retained branch actual golden" (exact want (A.definitionName "crate" entity))
- let roles = [M.Value,M.Datatype,M.Class,M.ManagedConstraint,M.Constructor "T",M.Constructor "U",M.Method "T",M.Method "U"]
+ let roles = [M.Value,M.Datatype,M.Class,M.ManagedConstraint,M.Constructor "T",M.Constructor "U",M.Method "T",M.Method "U",M.TypeSynonym,M.FieldSelector "T",M.FieldSelector "U"]
      entities = [M.Entity owner "x" role | owner <- ["U","V"], role <- roles]
  forM_ entities $ \entity ->
   need "full role parent and owner oracle" (P.eqString (currentName "crate" entity) (A.definitionName "crate" entity))

@@ -37,8 +37,15 @@ deriving instance Show T.XComputation
 deriving instance Show T.XTerm
 deriving instance Show T.XPattern
 deriving instance Show T.XAlternative
+deriving instance Show T.Fixity
+deriving instance Show T.TypeSynonymDecl
+deriving instance Show T.SInfixItem
+deriving instance Show T.FixityDecl
+deriving instance Show T.RecordFieldDecl
+deriving instance Show T.SourceFrontendDecls
 deriving instance Show M.Role
 deriving instance Show M.Entity
+deriving instance Show M.FrontendMetadata
 deriving instance Show A.CrateInterface
 deriving instance Show O.UnitInterface
 
@@ -55,7 +62,7 @@ main = case A.builtinPrelude of
     putStrLn "import MLF.Primitive; import Bootstrap.Types;"
     putStrLn "import Bootstrap.CrateArtifact (CrateObject(..), CrateInterface(..));"
     putStrLn "import Bootstrap.Separate (UnitObject(..), UnitInterface(..));"
-    putStrLn "import Bootstrap.Module (Role(..), Entity(..));"
+    putStrLn "import Bootstrap.Module (Role(..), Entity(..), FrontendMetadata(..));"
     putStrLn "builtin :: CrateObject;"
     putStrLn ("builtin = CrateObject (" ++ show (A.objectInterface object) ++ ") [" ++
       intercalate "," (map fragment (A.objectFragments object)) ++ "] }")

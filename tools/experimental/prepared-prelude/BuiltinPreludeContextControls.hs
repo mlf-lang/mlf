@@ -75,60 +75,60 @@ withWitness :: (SourceModule -> SourceModule) -> Fields -> Fields
 withWitness change f = f { sourceWitnesses = changePrimitiveWitness change (sourceWitnesses f) }
 
 changeBody :: SourceModule -> SourceModule
-changeBody (SourceModule path name exports imports datatypes classes instances values body syntax) =
+changeBody (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
   case values of
     [] -> error "canonical primitive witness must contain a source binding"
     (n, annotation, _) : rest -> SourceModule path name exports imports datatypes classes instances
-      ((n, annotation, SIntLit 736274) : rest) body syntax
+      ((n, annotation, SIntLit 736274) : rest) body syntax frontend
 
 changeClass :: SourceModule -> SourceModule
-changeClass (SourceModule path name exports imports datatypes classes instances values body syntax) =
+changeClass (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
   case classes of
     [] -> error "canonical primitive witness must contain a class"
     SClassDecl n parameters parents methods : rest ->
       SourceModule path name exports imports datatypes
         (SClassDecl n parameters parents (("staleMethod", SCon "Int" []) : methods) : rest)
-        instances values body syntax
+        instances values body syntax frontend
 
 changeInstance :: SourceModule -> SourceModule
-changeInstance (SourceModule path name exports imports datatypes classes instances values body syntax) =
+changeInstance (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
   case instances of
     [] -> error "canonical primitive witness must contain an instance"
     SInstanceDecl variables predicates n arguments methods : rest ->
       SourceModule path name exports imports datatypes classes
         (SInstanceDecl variables predicates n arguments (("staleMethod", SIntLit 8) : methods) : rest)
-        values body syntax
+        values body syntax frontend
 
 withSpan :: SourceSpan -> SourceModule -> SourceModule
-withSpan span (SourceModule path name exports imports datatypes classes instances values body syntax) =
+withSpan span (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
   SourceModule path name exports imports datatypes classes instances values
-    (Just (SCallSite "witnessSpan" span (SIntLit 1))) syntax
+    (Just (SCallSite "witnessSpan" span (SIntLit 1))) syntax frontend
 
 changeSyntax :: SourceModule -> SourceModule
-changeSyntax (SourceModule path name exports imports datatypes classes instances values body syntax) =
+changeSyntax (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
   let changed = case syntax of SharedHaskellV1 -> MetadataSyntax; _ -> SharedHaskellV1
-  in SourceModule path name exports imports datatypes classes instances values body changed
+  in SourceModule path name exports imports datatypes classes instances values body changed frontend
 
 changePath :: SourceModule -> SourceModule
-changePath (SourceModule path name exports imports datatypes classes instances values body syntax) =
-  SourceModule (path P.++ ".stale") name exports imports datatypes classes instances values body syntax
+changePath (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
+  SourceModule (path P.++ ".stale") name exports imports datatypes classes instances values body syntax frontend
 
 changeModuleName :: SourceModule -> SourceModule
-changeModuleName (SourceModule path _ exports imports datatypes classes instances values body syntax) =
-  SourceModule path (Just "Stale.Primitive") exports imports datatypes classes instances values body syntax
+changeModuleName (SourceModule path _ exports imports datatypes classes instances values body syntax frontend) =
+  SourceModule path (Just "Stale.Primitive") exports imports datatypes classes instances values body syntax frontend
 
 changeExports :: SourceModule -> SourceModule
-changeExports (SourceModule path name _ imports datatypes classes instances values body syntax) =
-  SourceModule path name (Just [ExportValue "staleExport"]) imports datatypes classes instances values body syntax
+changeExports (SourceModule path name _ imports datatypes classes instances values body syntax frontend) =
+  SourceModule path name (Just [ExportValue "staleExport"]) imports datatypes classes instances values body syntax frontend
 
 changeImports :: SourceModule -> SourceModule
-changeImports (SourceModule path name exports imports datatypes classes instances values body syntax) =
+changeImports (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
   SourceModule path name exports (Import "Stale.Dependency" True (Just "Stale") (Only []) : imports)
-    datatypes classes instances values body syntax
+    datatypes classes instances values body syntax frontend
 
 changeData :: SourceModule -> SourceModule
-changeData (SourceModule path name exports imports datatypes classes instances values body syntax) =
-  SourceModule path name exports imports (DataDecl "StaleData" [] [] : datatypes) classes instances values body syntax
+changeData (SourceModule path name exports imports datatypes classes instances values body syntax frontend) =
+  SourceModule path name exports imports (DataDecl "StaleData" [] [] : datatypes) classes instances values body syntax frontend
 
 changeNames :: Modules.Names -> Modules.Names
 changeNames (Modules.Names names) = case M.toList names of

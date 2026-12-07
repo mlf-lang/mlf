@@ -20,7 +20,8 @@ def iface(checksum):
     return N(242, S('fixture'), L([]), L([S('Main')]), L([]), L([]),
              L([]), L([]), L([]), L([data]),
              L([N(2, S('main'), TY), N(2, S('unused'), TY)]),
-             S('main'), S(checksum), L([]))
+             S('main'), S(checksum), L([]),
+             N(220, L([]), L([]), L([]), L([]), L([]), L([])))
 
 def linked(one=101, two=102):
     return N(84, L([]), N(75, X(one, 'main'), N(77, I(7)),
@@ -43,7 +44,7 @@ def fixture(schema=7):
         units.append(N(241, header, N(84, L([explicit]), closed)))
         fragments.append(N(401, S(group), S('native-audited-receipt'), L([S('Box')]),
                            L(params), body, L([own]), L(uses)))
-    simple = C.items(C.fields(ci, 242, 13)[8])[0]
+    simple = C.items(C.fields(ci, 242, 14)[8])[0]
     package = N(430, S({7: 'MLF-OPEN-CRATE-1/checker-1', 8: 'MLF-OPEN-CRATE-2/checker-1'}[schema]), S(C.compatibility_identity()),
         S(C.pack([C.interface_association(ci)])),
         L([N(2, S(key), S(C.fingerprint(TY))) for key in ['main', 'unused']]),
@@ -63,7 +64,7 @@ def refresh(package, interface=None, schema=7):
     raw = C.tree_document([package], 7) if schema == 7 else C.tree_document(
         [N(432, *fs[:5], I(len(fragments))), *fragments], 8)
     interface = iface('') if interface is None else interface
-    fields = list(C.fields(interface, 242, 13))
+    fields = list(C.fields(interface, 242, 14))
     fields[11] = S(hashlib.sha256(raw).hexdigest())
     return {'.mlfco': raw, '.mlfci': C.tree_document([N(242, *fields)], 3)}
 
@@ -118,6 +119,19 @@ class ComparatorControls(unittest.TestCase):
         self.assertTrue(result['all_original_fragment_bodies_exact'])
         self.assertEqual(result['linked']['changed_identity_pairs'], [(101,111),(102,112)])
         self.assertEqual([g['all_star_representation_pairs'] for g in result['groups']], [1,1])
+
+    def test_rejects_frontend_metadata_divergence(self):
+        data = copy.deepcopy(self.data)
+        schema, package = fixture_package(data['open_files']['.mlfco'])
+        altered_fields = list(C.fields(C.decoded(data['open_files']['.mlfci'], 3), 242, 14))
+        altered_fields[13] = N(220, L([]), L([]), L([N(3, S('Box'), S('Box'), S('wrap'))]),
+                               L([]), L([]), L([]))
+        altered_iface = N(242, *altered_fields)
+        package_fields = list(C.fields(package, 430, 6))
+        package_fields[2] = S(C.pack([C.interface_association(altered_iface)]))
+        data['open_files'] = refresh(N(430, *package_fields), altered_iface, schema=schema)
+        data['audited_open_files'] = dict(data['open_files'])
+        self.rejects(data, 'complete interface content changed')
     def test_positive_external_scheme_alpha_and_negative_capture(self):
         v = lambda x: N(30, I(x))
         a = N(46, v(4), N(41), N(43, N(40,v(4)), N(40,v(4))))
@@ -209,7 +223,7 @@ class ComparatorControls(unittest.TestCase):
     def test_interface_content_changed(self):
         data = copy.deepcopy(self.data)
         schema, root = fixture_package(data['open_files']['.mlfco'])
-        fields = list(C.fields(C.decoded(data['open_files']['.mlfci'],3),242,13))
+        fields = list(C.fields(C.decoded(data['open_files']['.mlfci'],3),242,14))
         fields[2] = L([S('Other')])
         data['open_files'] = refresh(root,N(242,*fields),schema=schema)
         data['audited_open_files'] = dict(data['open_files'])
@@ -256,14 +270,14 @@ class ComparatorControls(unittest.TestCase):
         negatives=C.make_native_negatives(self.data['closed_files'],self.data['open_files'])
         self.assertEqual(len(negatives),3)
         for case in negatives[:2]:
-            files=case['open_files'];fields=C.fields(C.decoded(files['.mlfci'],3),242,13)
+            files=case['open_files'];fields=C.fields(C.decoded(files['.mlfci'],3),242,14)
             self.assertEqual(C.text(fields[11]),hashlib.sha256(files['.mlfco']).hexdigest())
         old=negatives[2]['closed_files'];ci=C.decoded(old['.mlfci'],3)
         self.assertEqual(C.fields(C.decoded(old['.mlfco'],4),243,3)[1],ci)
         self.assertNotEqual(old,self.data['closed_files'])
         self.assertEqual(negatives[2]['expected_helper_exit'],1)
     def test_nonstar_declaration_is_not_erased(self):
-        simple=C.items(C.fields(iface('x'),242,13)[8])[0]
+        simple=C.items(C.fields(iface('x'),242,14)[8])[0]
         fs=list(C.fields(simple,26,3));fs[1]=L([N(2,S('a'),N(11,N(10),N(10)))])
         with self.assertRaises(C.ComparisonError):
             C.same_declaration(simple,N(27,*fs))
@@ -310,7 +324,7 @@ class RootPackageComparatorControls(ComparatorControls):
         roots = list(C.read_document(data['open_files']['.mlfco'], 8).values())
         callback(roots)
         raw = C.tree_document(roots, schema)
-        ci = list(C.fields(C.decoded(data['open_files']['.mlfci'], 3), 242, 13))
+        ci = list(C.fields(C.decoded(data['open_files']['.mlfci'], 3), 242, 14))
         ci[11] = S(hashlib.sha256(raw).hexdigest())
         data['open_files'] = {'.mlfco': raw, '.mlfci': C.tree_document([N(242, *ci)], 3)}
         data['audited_open_files'] = dict(data['open_files'])
@@ -404,7 +418,7 @@ class RootPackageComparatorControls(ComparatorControls):
                 changed.extend((group, field) for field in range(7) if aa[field] != bb[field])
             self.assertEqual(changed, [(0, 1)] if index == 0 else [(1, 6)])
             self.assertEqual(C.tree_document(roots, 8), files['.mlfco'])
-            ci = C.fields(C.decoded(files['.mlfci'], 3), 242, 13)
+            ci = C.fields(C.decoded(files['.mlfci'], 3), 242, 14)
             self.assertEqual(C.text(ci[11]), hashlib.sha256(files['.mlfco']).hexdigest())
         self.assertEqual(negatives[2]['open_files'], self.data['open_files'])
 
@@ -470,7 +484,7 @@ class CurrentDependencyV13Controls(unittest.TestCase):
                  N(186, N(32, I(code))) if role is None else role)
 
     def dependency(self, rows):
-        fs = list(C.fields(iface('metadata'), 242, 13))
+        fs = list(C.fields(iface('metadata'), 242, 14))
         fs[3] = L([N(2, S(module), L(entities)) for module, entities in rows])
         return C.tree_document([N(242, *fs)], 3)
 
@@ -579,7 +593,7 @@ class CurrentDependencyV13Controls(unittest.TestCase):
         # Synthetic native-helper preconditions only, not a native admission
         # claim. Exercise the entire comparator in both retained wire families.
         dep_fields = list(C.fields(C.decoded(self.dependency(
-            [('MLF.Primitive', [self.entity(136)])]), 3), 242, 13))
+            [('MLF.Primitive', [self.entity(136)])]), 3), 242, 14))
         dep_fields[0] = S('primitive-dependency')
         dep_fields[2] = L([S('MLF.Primitive')])
         dep_fields[8] = L([])  # No duplicate ownership of the root's Box type.
@@ -590,7 +604,7 @@ class CurrentDependencyV13Controls(unittest.TestCase):
         C.current_dependency_decoded(dependency_bytes)
         for schema in (7, 8):
             data = fixture(schema)
-            root_fields = list(C.fields(C.decoded(data['closed_files']['.mlfci'], 3), 242, 13))
+            root_fields = list(C.fields(C.decoded(data['closed_files']['.mlfci'], 3), 242, 14))
             root_fields[1] = L([N(3, S('primitive-dependency'),
                                      S('synthetic-dependency-receipt'), S('synthetic-source-identity'))])
             root = N(242, *root_fields)

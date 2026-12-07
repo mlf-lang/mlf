@@ -178,7 +178,7 @@
     },
     {
       "type": "SExpr",
-      "constructors": 21,
+      "constructors": 30,
       "tags": [
         120,
         121,
@@ -200,12 +200,21 @@
         137,
         138,
         139,
-        140
+        140,
+        141,
+        142,
+        143,
+        144,
+        145,
+        146,
+        147,
+        148,
+        149
       ]
     },
     {
       "type": "SPattern",
-      "constructors": 10,
+      "constructors": 12,
       "tags": [
         150,
         151,
@@ -216,7 +225,9 @@
         156,
         157,
         158,
-        159
+        159,
+        165,
+        166
       ]
     },
     {
@@ -259,7 +270,7 @@
     },
     {
       "type": "Modules.Role",
-      "constructors": 9,
+      "constructors": 11,
       "tags": [
         180,
         181,
@@ -269,7 +280,9 @@
         185,
         186,
         187,
-        188
+        188,
+        190,
+        191
       ]
     },
     {
@@ -336,6 +349,57 @@
       "tags": [
         214,
         215
+      ]
+    },
+    {
+      "type": "Modules.FrontendMetadata",
+      "constructors": 1,
+      "tags": [
+        220
+      ]
+    },
+    {
+      "type": "Fixity",
+      "constructors": 3,
+      "tags": [
+        221,
+        222,
+        223
+      ]
+    },
+    {
+      "type": "TypeSynonymDecl",
+      "constructors": 1,
+      "tags": [
+        224
+      ]
+    },
+    {
+      "type": "SInfixItem",
+      "constructors": 1,
+      "tags": [
+        225
+      ]
+    },
+    {
+      "type": "FixityDecl",
+      "constructors": 1,
+      "tags": [
+        226
+      ]
+    },
+    {
+      "type": "RecordFieldDecl",
+      "constructors": 1,
+      "tags": [
+        227
+      ]
+    },
+    {
+      "type": "SourceFrontendDecls",
+      "constructors": 1,
+      "tags": [
+        228
       ]
     }
   ],
@@ -717,6 +781,42 @@
       "SSharedBind"
     ],
     [
+      141,
+      "SInfixChain"
+    ],
+    [
+      142,
+      "SLeftSection"
+    ],
+    [
+      143,
+      "SRightSection"
+    ],
+    [
+      144,
+      "SUnaryNeg"
+    ],
+    [
+      145,
+      "SRecordConstruct"
+    ],
+    [
+      146,
+      "SRecordUpdate"
+    ],
+    [
+      147,
+      "SGuard"
+    ],
+    [
+      148,
+      "SGuardFail"
+    ],
+    [
+      149,
+      "SFixityScope"
+    ],
+    [
       150,
       "SConstructorPattern"
     ],
@@ -777,6 +877,14 @@
       "SDoLetRec"
     ],
     [
+      165,
+      "SInfixPatternChain"
+    ],
+    [
+      166,
+      "SRecordPattern"
+    ],
+    [
       170,
       "SPredicate"
     ],
@@ -831,6 +939,14 @@
     [
       189,
       "Modules.Entity"
+    ],
+    [
+      190,
+      "Modules.TypeSynonym"
+    ],
+    [
+      191,
+      "Modules.FieldSelector"
     ],
     [
       200,
@@ -899,6 +1015,42 @@
     [
       216,
       "MlfHaskellV1"
+    ],
+    [
+      220,
+      "Modules.FrontendMetadata"
+    ],
+    [
+      221,
+      "InfixLeft"
+    ],
+    [
+      222,
+      "InfixRight"
+    ],
+    [
+      223,
+      "InfixNone"
+    ],
+    [
+      224,
+      "TypeSynonymDecl"
+    ],
+    [
+      225,
+      "SInfixItem"
+    ],
+    [
+      226,
+      "FixityDecl"
+    ],
+    [
+      227,
+      "RecordFieldDecl"
+    ],
+    [
+      228,
+      "SourceFrontendDecls"
     ],
     [
       240,
@@ -2764,7 +2916,8 @@
           "maybe",
           "SExpr"
         ],
-        "SourceSyntax"
+        "SourceSyntax",
+        "SourceFrontendDecls"
       ]
     ],
     [
@@ -2922,7 +3075,8 @@
             "String",
             "Bool"
           ]
-        ]
+        ],
+        "FrontendMetadata"
       ]
     ],
     [
@@ -2943,9 +3097,344 @@
       216,
       "MlfHaskellV1",
       []
+    ],
+    [
+      "Fixity",
+      221,
+      "InfixLeft",
+      [
+        "Int"
+      ]
+    ],
+    [
+      "Fixity",
+      222,
+      "InfixRight",
+      [
+        "Int"
+      ]
+    ],
+    [
+      "Fixity",
+      223,
+      "InfixNone",
+      [
+        "Int"
+      ]
+    ],
+    [
+      "TypeSynonymDecl",
+      224,
+      "TypeSynonymDecl",
+      [
+        "String",
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            "Kind"
+          ]
+        ],
+        "SType"
+      ]
+    ],
+    [
+      "SInfixItem",
+      225,
+      "SInfixItem",
+      [
+        "String",
+        "Bool",
+        [
+          "maybe",
+          "SourceSpan"
+        ]
+      ]
+    ],
+    [
+      "FixityDecl",
+      226,
+      "FixityDecl",
+      [
+        "Fixity",
+        [
+          "list",
+          "String"
+        ]
+      ]
+    ],
+    [
+      "RecordFieldDecl",
+      227,
+      "RecordFieldDecl",
+      [
+        "String",
+        "String",
+        [
+          "list",
+          "String"
+        ]
+      ]
+    ],
+    [
+      "SourceFrontendDecls",
+      228,
+      "SourceFrontendDecls",
+      [
+        [
+          "list",
+          "FixityDecl"
+        ],
+        [
+          "list",
+          "TypeSynonymDecl"
+        ],
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            "String"
+          ]
+        ],
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            [
+              "list",
+              "Bool"
+            ]
+          ]
+        ],
+        [
+          "list",
+          "RecordFieldDecl"
+        ],
+        [
+          "list",
+          [
+            "triple",
+            "String",
+            "String",
+            "SExpr"
+          ]
+        ]
+      ]
+    ],
+    [
+      "Modules.FrontendMetadata",
+      220,
+      "Modules.FrontendMetadata",
+      [
+        [
+          "list",
+          [
+            "pair",
+            "Entity",
+            "Fixity"
+          ]
+        ],
+        [
+          "list",
+          "TypeSynonymDecl"
+        ],
+        [
+          "list",
+          [
+            "triple",
+            "String",
+            "String",
+            "String"
+          ]
+        ],
+        [
+          "list",
+          [
+            "triple",
+            "String",
+            "String",
+            [
+              "list",
+              "String"
+            ]
+          ]
+        ],
+        [
+          "list",
+          [
+            "triple",
+            "String",
+            "String",
+            "String"
+          ]
+        ],
+        [
+          "list",
+          [
+            "triple",
+            "String",
+            [
+              "list",
+              "Bool"
+            ],
+            "String"
+          ]
+        ]
+      ]
+    ],
+    [
+      "SExpr",
+      141,
+      "SInfixChain",
+      [
+        "SExpr",
+        [
+          "list",
+          [
+            "pair",
+            "SInfixItem",
+            "SExpr"
+          ]
+        ]
+      ]
+    ],
+    [
+      "SExpr",
+      142,
+      "SLeftSection",
+      [
+        "SExpr",
+        "SInfixItem"
+      ]
+    ],
+    [
+      "SExpr",
+      143,
+      "SRightSection",
+      [
+        "SInfixItem",
+        "SExpr"
+      ]
+    ],
+    [
+      "SExpr",
+      144,
+      "SUnaryNeg",
+      [
+        "SExpr"
+      ]
+    ],
+    [
+      "SExpr",
+      145,
+      "SRecordConstruct",
+      [
+        "String",
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            "SExpr"
+          ]
+        ]
+      ]
+    ],
+    [
+      "SExpr",
+      146,
+      "SRecordUpdate",
+      [
+        "SExpr",
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            "SExpr"
+          ]
+        ]
+      ]
+    ],
+    [
+      "SExpr",
+      147,
+      "SGuard",
+      [
+        "SExpr",
+        "SExpr",
+        "SExpr"
+      ]
+    ],
+    [
+      "SExpr",
+      148,
+      "SGuardFail",
+      []
+    ],
+    [
+      "SExpr",
+      149,
+      "SFixityScope",
+      [
+        [
+          "list",
+          "FixityDecl"
+        ],
+        "SExpr"
+      ]
+    ],
+    [
+      "SPattern",
+      165,
+      "SInfixPatternChain",
+      [
+        "SPattern",
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            "SPattern"
+          ]
+        ]
+      ]
+    ],
+    [
+      "SPattern",
+      166,
+      "SRecordPattern",
+      [
+        "String",
+        [
+          "list",
+          [
+            "pair",
+            "String",
+            "SPattern"
+          ]
+        ]
+      ]
+    ],
+    [
+      "Modules.Role",
+      190,
+      "Modules.TypeSynonym",
+      []
+    ],
+    [
+      "Modules.Role",
+      191,
+      "Modules.FieldSelector",
+      [
+        "String"
+      ]
     ]
   ],
   "crate_object_legacy_flag": "first field Bool; True=LegacyCrateObject, False=CrateObject",
-  "neutral_crate_interface_fields": 13,
+  "neutral_crate_interface_fields": 14,
   "unit_interface_fields": 8
 }

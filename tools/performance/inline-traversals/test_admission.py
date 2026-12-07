@@ -76,15 +76,15 @@ class AdmissionControls(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='closure-admission-', dir=scratch) as directory:
             directory = Path(directory)
             dependency, root = directory / 'dependency.mlfci', directory / 'root.mlfci'
-            dependency.write_text(pack(['MLFCI-5', 'dependency', ''] + [''] * 11))
-            root.write_text(pack(['MLFCI-5', 'root', pack([pack(['dependency', str(dependency), 'semantic'])])] + [''] * 11))
+            dependency.write_text(pack(['MLFCI-6', 'dependency', ''] + [''] * 12))
+            root.write_text(pack(['MLFCI-6', 'root', pack([pack(['dependency', str(dependency), 'semantic'])])] + [''] * 12))
             for path in (dependency, root):
                 path.with_suffix('.mlfco').write_bytes(b'fixture object')
             pins, graph = run.checked_closure([root])
             self.assertEqual(set(pins), {str(path) for path in
                              (root, dependency, root.with_suffix('.mlfco'), dependency.with_suffix('.mlfco'))})
             self.assertEqual(graph, {str(root): [str(dependency)], str(dependency): []})
-            dependency.write_text(pack(['MLFCI-5', 'dependency', pack([pack(['root', str(root), 'semantic'])])] + [''] * 11))
+            dependency.write_text(pack(['MLFCI-6', 'dependency', pack([pack(['root', str(root), 'semantic'])])] + [''] * 12))
             with self.assertRaisesRegex(ValueError, 'cyclic'):
                 run.checked_closure([root])
 

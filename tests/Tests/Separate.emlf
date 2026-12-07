@@ -122,8 +122,8 @@ closedFixtureObject objects = case S.find (\object -> H.eq (Artifact.crateId (Ar
     _ <- A.right H.show (Artifact.linkObjects (replaceFixture closed objects) fixtureIdentity)
     return closed
 replaceFixture object objects = S.map (\old -> if H.eq (Artifact.crateId (Artifact.objectInterface old)) fixtureIdentity then object else old) objects
-setCrateBindings (Artifact.CrateInterface a b c d e f g h i _ k l protection) bindings = Artifact.CrateInterface a b c d e f g h i bindings k l protection
-setCrateLayouts (Artifact.CrateInterface a b c d e f g h _ j k l protection) layouts = Artifact.CrateInterface a b c d e f g h layouts j k l protection
+setCrateBindings (Artifact.CrateInterface a b c d e f g h i _ k l protection frontend) bindings = Artifact.CrateInterface a b c d e f g h i bindings k l protection frontend
+setCrateLayouts (Artifact.CrateInterface a b c d e f g h _ j k l protection frontend) layouts = Artifact.CrateInterface a b c d e f g h layouts j k l protection frontend
 replaceFragmentTerm object term = case Fragment.objectInterface object of
   Fragment.UnitInterface a b c d e f g _ -> Fragment.UnitObject (Fragment.UnitInterface a b c d e f g (Fragment.fingerprint (Pretty.prettyTerm term))) term
 
@@ -241,7 +241,7 @@ separateCases = S.append
       (S.map crateRejection moduleRejections)
       (S.map checkSeparateTyping moduleTypings))
     ((:) pathCase
-    ((:) ((,) "crate metadata version rejection" (expect "MLFCI-5" (Artifact.decodeInterface "7:MLFCI-9")))
+    ((:) ((,) "crate metadata version rejection" (expect "MLFCI-6" (Artifact.decodeInterface "7:MLFCI-9")))
     ((:) ((,) "crate object binding schemes are independently checked" do
       checkedReceipts
       result <- A.liftIO (compileSeparateProgram NoImplicitPrelude [] "module Main where\nmain = printInt 42\n")

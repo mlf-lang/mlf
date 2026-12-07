@@ -85,8 +85,23 @@ module NamedQueryModel where {
       SStringPattern s -> node "string-pattern" ((:) s []);
       SOverloadedStringPattern s equal fromString ->
         node "overloaded-string-pattern" ((:) (encodeSourceString s) ((:) equal ((:) fromString [])));
-      SBoolPattern b -> node "boolean-pattern" ((:) (boolean b) [])
+      SBoolPattern b -> node "boolean-pattern" ((:) (boolean b) []);
+      SInfixPatternChain first items ->
+        node "infix-pattern-chain" [encodePattern first, list (\((,) op p) -> node "infix-pat-item" [op, encodePattern p]) items];
+      SRecordPattern con fields ->
+        node "record-pattern" [con, list (\((,) f p) -> node "record-pat-field" [f, encodePattern p]) fields]
     };
+  encodeFixity :: Fixity -> String;
+  encodeFixity fixity = case fixity of {
+    InfixLeft p -> node "infixl" [showInt p];
+    InfixRight p -> node "infixr" [showInt p];
+    InfixNone p -> node "infix" [showInt p]
+  };
+  encodeFixityDecl :: FixityDecl -> String;
+  encodeFixityDecl (FixityDecl fixity ops) = node "fixity-decl" [encodeFixity fixity, list id ops];
+  encodeInfixItem :: SInfixItem -> String;
+  encodeInfixItem (SInfixItem op isCon span) =
+    node "infix-item" [op, boolean isCon, optional encodeSourceSpan span];
   encodeRole :: EvidenceRole -> String;
   encodeRole role =
     case role of {
@@ -144,7 +159,19 @@ module NamedQueryModel where {
     SEquations rows -> keyNode "equations" [keyList (equationKey scope) rows];
     SLetRec definitions body -> keyNode "letrec" [keyList (recursiveKey scope) definitions, child body];
     SWanted dictionary candidates -> keyNode "wanted" [KeyText dictionary, scope candidates];
-    SChecked ty body -> keyNode "checked" [KeyText (encodeType ty), child body]
+    SChecked ty body -> keyNode "checked" [KeyText (encodeType ty), child body];
+    SInfixChain first items -> keyNode "infix-chain"
+      [child first, keyList (\((,) op rhs) -> keyNode "infix-rhs" [KeyText (encodeInfixItem op), child rhs]) items];
+    SLeftSection e op -> keyNode "left-section" [child e, KeyText (encodeInfixItem op)];
+    SRightSection op e -> keyNode "right-section" [KeyText (encodeInfixItem op), child e];
+    SUnaryNeg e -> keyNode "unary-neg" [child e];
+    SRecordConstruct con fields -> keyNode "record-construct"
+      [KeyText con, keyList (\((,) f e) -> keyNode "record-field" [KeyText f, child e]) fields];
+    SRecordUpdate e fields -> keyNode "record-update"
+      [child e, keyList (\((,) f v) -> keyNode "record-field" [KeyText f, child v]) fields];
+    SGuard cond body fallback -> keyNode "guard" [child cond, child body, child fallback];
+    SGuardFail -> keyNode "guard-fail" [];
+    SFixityScope fixities body -> keyNode "fixity-scope" [KeyText (list encodeFixityDecl fixities), child body]
   };
   alternativeKey :: ([] ((,) EvidenceRole String) -> SourceKey) -> SAlternative -> SourceKey;
   alternativeKey scope (SAlternative pattern body) =
@@ -354,6 +381,11 @@ module NamedQueryModel where {
       SAsPattern n pattern ->
         SAsPattern (canonicalReference env n) (canonicalPattern env types typeDepth pattern);
       SLazyPattern pattern -> SLazyPattern (canonicalPattern env types typeDepth pattern);
+      SInfixPatternChain first items ->
+        SInfixPatternChain (canonicalPattern env types typeDepth first)
+          (map (\((,) op p) -> (,) op (canonicalPattern env types typeDepth p)) items);
+      SRecordPattern con fields ->
+        SRecordPattern con (map (\((,) f p) -> (,) f (canonicalPattern env types typeDepth p)) fields);
       _ -> pattern
     };
   canonicalExpression :: Map String String -> Int -> Map String String -> Int -> SExpr -> SExpr;
@@ -460,6 +492,19 @@ module NamedQueryModel where {
           (canonicalExpression env depth (canonicalScope "type:" types typeDepth names)
              (typeDepth + length names)
              body);
+      SInfixChain first items ->
+        SInfixChain (child first) (map (\((,) (SInfixItem op isCon span) rhs) ->
+          (,) (SInfixItem (if isCon then op else canonicalReference env op) isCon span) (child rhs)) items);
+      SLeftSection e (SInfixItem op isCon span) ->
+        SLeftSection (child e) (SInfixItem (if isCon then op else canonicalReference env op) isCon span);
+      SRightSection (SInfixItem op isCon span) e ->
+        SRightSection (SInfixItem (if isCon then op else canonicalReference env op) isCon span) (child e);
+      SUnaryNeg e -> SUnaryNeg (child e);
+      SRecordConstruct con fields -> SRecordConstruct con (map (\((,) f e) -> (,) f (child e)) fields);
+      SRecordUpdate e fields -> SRecordUpdate (child e) (map (\((,) f v) -> (,) f (child v)) fields);
+      SGuard cond body fallback -> SGuard (child cond) (child body) (child fallback);
+      SGuardFail -> SGuardFail;
+      SFixityScope fixities body -> SFixityScope fixities (child body);
       _ -> expression
     };
   canonicalRecursive :: Map String String ->

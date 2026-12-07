@@ -319,8 +319,52 @@ module Bootstrap.BuiltinPreludeLiteral where {
     SSourceDefinition body -> application "SSourceDefinition" [sourceExpression body];
     SCallSite n location body -> application "SCallSite" [string n, sourceSpan location, sourceExpression body];
     SSharedBind pattern action binding failure continuation -> application "SSharedBind"
-      [sourcePattern pattern, sourceExpression action, sourceExpression binding, sourceExpression failure, sourceExpression continuation]
+      [sourcePattern pattern, sourceExpression action, sourceExpression binding, sourceExpression failure, sourceExpression continuation];
+    SInfixChain first items -> application "SInfixChain"
+      [sourceExpression first, list (pair infixItemLiteral sourceExpression) items];
+    SLeftSection e op -> application "SLeftSection" [sourceExpression e, infixItemLiteral op];
+    SRightSection op e -> application "SRightSection" [infixItemLiteral op, sourceExpression e];
+    SUnaryNeg e -> application "SUnaryNeg" [sourceExpression e];
+    SRecordConstruct con fields -> application "SRecordConstruct"
+      [string con, list (pair string sourceExpression) fields];
+    SRecordUpdate e fields -> application "SRecordUpdate"
+      [sourceExpression e, list (pair string sourceExpression) fields];
+    SGuard cond body fallback -> application "SGuard"
+      [sourceExpression cond, sourceExpression body, sourceExpression fallback];
+    SGuardFail -> "SGuardFail";
+    SFixityScope fixities body -> application "SFixityScope"
+      [list fixityDeclLiteral fixities, sourceExpression body]
   };
+  fixityLiteral :: Fixity -> String;
+  fixityLiteral value = case value of {
+    InfixLeft p -> application "InfixLeft" [integer p];
+    InfixRight p -> application "InfixRight" [integer p];
+    InfixNone p -> application "InfixNone" [integer p]
+  };
+  typeSynonymDeclLiteral :: TypeSynonymDecl -> String;
+  typeSynonymDeclLiteral (TypeSynonymDecl n params ty) =
+    application "TypeSynonymDecl" [string n, list (pair string kind) params, sourceType ty];
+  infixItemLiteral :: SInfixItem -> String;
+  infixItemLiteral (SInfixItem op isCon span) =
+    application "SInfixItem" [string op, boolean isCon, maybe sourceSpan span];
+  fixityDeclLiteral :: FixityDecl -> String;
+  fixityDeclLiteral (FixityDecl f ops) =
+    application "FixityDecl" [fixityLiteral f, list string ops];
+  recordFieldDeclLiteral :: RecordFieldDecl -> String;
+  recordFieldDeclLiteral (RecordFieldDecl ty con fields) =
+    application "RecordFieldDecl" [string ty, string con, list string fields];
+  sourceFrontendDeclsLiteral :: SourceFrontendDecls -> String;
+  sourceFrontendDeclsLiteral (SourceFrontendDecls fixities syns newtypes stricts records defaults) =
+    application "SourceFrontendDecls"
+      [list fixityDeclLiteral fixities, list typeSynonymDeclLiteral syns,
+       list (pair string string) newtypes, list (pair string (list boolean)) stricts,
+       list recordFieldDeclLiteral records, list (triple string string sourceExpression) defaults];
+  frontendMetadataLiteral :: Modules.FrontendMetadata -> String;
+  frontendMetadataLiteral (Modules.FrontendMetadata fixities syns newtypes records defaults stricts) =
+    application "FrontendMetadata"
+      [list (pair entity fixityLiteral) fixities, list typeSynonymDeclLiteral syns,
+       list (triple string string string) newtypes, list (triple string string (list string)) records,
+       list (triple string string string) defaults, list (triple string (list boolean) string) stricts];
   sourceString :: SourceString -> String;
   sourceString value = case value of {
     ScalarString text -> application "ScalarString" [string text];
@@ -343,7 +387,11 @@ module Bootstrap.BuiltinPreludeLiteral where {
       [sourceString literal, string equality, string conversion];
     SBoolPattern b -> application "SBoolPattern" [boolean b];
     SAsPattern n body -> application "SAsPattern" [string n, sourcePattern body];
-    SLazyPattern body -> application "SLazyPattern" [sourcePattern body]
+    SLazyPattern body -> application "SLazyPattern" [sourcePattern body];
+    SInfixPatternChain first items -> application "SInfixPatternChain"
+      [sourcePattern first, list (pair string sourcePattern) items];
+    SRecordPattern con fields -> application "SRecordPattern"
+      [string con, list (pair string sourcePattern) fields]
   };
   sourceAlternative :: SAlternative -> String;
   sourceAlternative value = case value of {
@@ -409,12 +457,12 @@ module Bootstrap.BuiltinPreludeLiteral where {
   };
   sourceModule :: SourceModule -> String;
   sourceModule value = case value of {
-    SourceModule file n exports imports declarations classes instances values body syntax ->
+    SourceModule file n exports imports declarations classes instances values body syntax frontendDecls ->
       application "SourceModule"
         [string file, maybe string n, maybe (list sourceExport) exports, list sourceImport imports,
          list declaration declarations, list sourceClass classes, list sourceInstance instances,
          list (triple string (maybe annotation) sourceExpression) values,
-         maybe sourceExpression body, sourceSyntax syntax]
+         maybe sourceExpression body, sourceSyntax syntax, sourceFrontendDeclsLiteral frontendDecls]
   };
   variable :: XTyVar -> String;
   variable value = case value of { XTyVar identity -> application "XTyVar" [integer identity] };
@@ -483,7 +531,9 @@ module Bootstrap.BuiltinPreludeLiteral where {
     Modules.BuiltinType -> "BuiltinType";
     Modules.Primitive p -> application "Primitive" [primitive p];
     Modules.Boolean b -> application "Boolean" [boolean b];
-    Modules.ManagedConstraint -> "ManagedConstraint"
+    Modules.ManagedConstraint -> "ManagedConstraint";
+    Modules.TypeSynonym -> "TypeSynonym";
+    Modules.FieldSelector parent -> application "FieldSelector" [string parent]
   };
   entity :: Modules.Entity -> String;
   entity value = case value of {
@@ -505,12 +555,12 @@ module Bootstrap.BuiltinPreludeLiteral where {
   interface :: Artifact.CrateInterface -> String;
   interface value = case value of {
     Artifact.CrateInterface identity dependencies modules exports imports declarations classes instances
-      lowered bindings entry fingerprint protection -> application "CrateInterface"
+      lowered bindings entry fingerprint protection frontend -> application "CrateInterface"
       [string identity, list (triple string string string) dependencies, list string modules,
        list (pair string (list entity)) exports, list (pair string (list string)) imports,
        list declaration declarations, list sourceClass classes, list (pair string sourceInstance) instances,
        list declaration lowered, list (pair string typeLiteral) bindings, string entry,
-       string fingerprint, list (pair string boolean) protection]
+       string fingerprint, list (pair string boolean) protection, frontendMetadataLiteral frontend]
   };
   rawPrelude :: Context.RawPrelude -> String;
   rawPrelude value = case value of {

@@ -219,6 +219,11 @@ module Bootstrap.Types where {
     [] -> case environment of { CandidateEnvironment _ candidates -> candidates };
     (:) given rest -> (:) ((,) GivenEvidence (LexicalRef given)) (wantedScopeRefs rest environment)
   };
+  data Fixity = InfixLeft Int | InfixRight Int | InfixNone Int;
+  data TypeSynonymDecl = TypeSynonymDecl String ([] ((,) String Kind)) SType;
+  data SInfixItem = SInfixItem String Bool (Maybe SourceSpan);
+  data FixityDecl = FixityDecl Fixity ([] String);
+  data RecordFieldDecl = RecordFieldDecl String String ([] String);
   data SExpr =
     SLocalLambda Binder (Maybe SAnnotation) SExpr | SLocalLet Binder SExpr SExpr | SLocalUse Binder |
     SGlobal (V.Index Declaration) String |
@@ -250,7 +255,16 @@ module Bootstrap.Types where {
     SChecked SType SExpr |
     SSourceDefinition SExpr |
     SCallSite String SourceSpan SExpr |
-    SSharedBind SPattern SExpr SExpr SExpr SExpr;
+    SSharedBind SPattern SExpr SExpr SExpr SExpr |
+    SInfixChain SExpr ([] ((,) SInfixItem SExpr)) |
+    SLeftSection SExpr SInfixItem |
+    SRightSection SInfixItem SExpr |
+    SUnaryNeg SExpr |
+    SRecordConstruct String ([] ((,) String SExpr)) |
+    SRecordUpdate SExpr ([] ((,) String SExpr)) |
+    SGuard SExpr SExpr SExpr |
+    SGuardFail |
+    SFixityScope ([] FixityDecl) SExpr;
   data SourceString = ScalarString String | CharString ([] Int);
   data SPattern =
     SConstructorPattern String ([] (Maybe String)) |
@@ -264,7 +278,9 @@ module Bootstrap.Types where {
     SIndexedStringPattern SourceString TermRef TermRef |
     SBoolPattern Bool |
     SAsPattern String SPattern | SLocalAsPattern Binder SPattern |
-    SLazyPattern SPattern;
+    SLazyPattern SPattern |
+    SInfixPatternChain SPattern ([] ((,) String SPattern)) |
+    SRecordPattern String ([] ((,) String SPattern));
   data SAlternative = SAlternative SPattern SExpr;
   data SStatement =
     SDoBind SPattern SExpr |
@@ -283,6 +299,21 @@ module Bootstrap.Types where {
     SProgram ([] DataDecl) SExpr |
     SClassProgram ([] DataDecl) ([] SClassDecl) ([] SInstanceDecl) SExpr;
   data SourceSyntax = LegacyEmlfV1 | SharedHaskellV1 | MetadataSyntax | MlfHaskellV1;
+  data SourceFrontendDecls =
+    SourceFrontendDecls
+      ([] FixityDecl)
+      ([] TypeSynonymDecl)
+      ([] ((,) String String))
+      ([] ((,) String ([] Bool)))
+      ([] RecordFieldDecl)
+      ([] ((,,) String String SExpr));
+  emptySourceFrontendDecls :: SourceFrontendDecls;
+  emptySourceFrontendDecls = SourceFrontendDecls [] [] [] [] [] [];
+  isEmptySourceFrontendDecls :: SourceFrontendDecls -> Bool;
+  isEmptySourceFrontendDecls decls = case decls of {
+    SourceFrontendDecls [] [] [] [] [] [] -> True;
+    _ -> False
+  };
   data SourceModule =
     SourceModule String (Maybe String) (Maybe ([] Export)) ([] Import) ([] DataDecl) ([]
                                                                                             SClassDecl) ([]
@@ -292,7 +323,7 @@ module Bootstrap.Types where {
                                                                                                                           (Maybe
                                                                                                                            SAnnotation)
                                                                                                                           SExpr)) (Maybe
-                                                                                                                                   SExpr) SourceSyntax;
+                                                                                                                                   SExpr) SourceSyntax SourceFrontendDecls;
   data Import = Import String Bool (Maybe String) Selection;
   data Selection = Everything | Only ([] Export) | Hiding ([] Export);
   data Export = ExportValue String | ExportType String Members | ExportModule String;

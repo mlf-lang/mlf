@@ -177,7 +177,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
         if schema == 7:
             # Open admission authenticates the paired object SHA before parsing.
             # Rebind it so this control reaches the actual version check.
-            fields=list(typed.value_node(typed.inspect_artifact(binary_pair[0],3).values()[0],242,13))
+            fields=list(typed.value_node(typed.inspect_artifact(binary_pair[0],3).values()[0],242,14))
             fields[11]=typed.s(sha(damaged))
             (bad/'unit.mlfci').write_bytes(ref.tree_document([typed.n(242,*fields)],schema=3))
         family='interface' if schema==3 else 'object'
@@ -255,7 +255,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
     def interface_summary(pair,dependencies=()):
         metadata,body=pair
         if metadata.startswith(ref.MAGIC):
-            fields=typed.value_node(typed.inspect_artifact(metadata,3).values()[0],242,13)
+            fields=typed.value_node(typed.inspect_artifact(metadata,3).values()[0],242,14)
             schema=int.from_bytes(body[16:20],'little')
             if schema in (7,8):
                 return opened.inspect_pair(pair,list(dependencies))['summary']
@@ -267,7 +267,7 @@ def run_integration(fixture,output,run,record,typed,ref,shared_fixtures,selectio
                     'modules':[typed.text(x) for x in typed.list_values(fields[2])],'entry':typed.text(fields[10])}
         require(not body.startswith(ref.MAGIC),'legacy pair must have two text artifacts')
         fields=typed.unpack(metadata.decode('utf-8','strict'))
-        require(len(fields)==14 and fields[0]=='MLFCI-5','exact legacy interface framing')
+        require(len(fields)==15 and fields[0]=='MLFCI-6','exact legacy interface framing')
         object_fields=typed.unpack(body.decode('utf-8','strict'))
         require(len(object_fields)==4 and object_fields[0]=='MLFCO-2' and object_fields[1]==fields[1],
                 'exact complete projected legacy object framing/identity')
