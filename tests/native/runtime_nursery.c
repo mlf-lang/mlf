@@ -1151,6 +1151,271 @@ static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
     g_roots[24] = NULL;
 }
 
+/* --- Test 19: W4-1 ABI v9 Bit-3 WHNF tagging, GC_REGISTER_DISPLACEMENT(8)
+ * (normal + GC_DEBUG + GC_DEBUG_REPLACEMENT), CLOSURE_COMPACT (w=2..7 + w=200),
+ * w=1 direct WHNF capture with ENV_EMBEDDED_TAG-shaped +8 payload, and mixed
+ * pinned/remset/INDIRECT-folding/STRING_INLINE promotion under VERIFY=2 --- */
+static MlfValue *v9_direct_ctor_cb(MlfEnv *env, MlfValue *arg) {
+    MlfValue *c = (MlfValue *)env;
+    return mk_small(rd_small(mlf_field(c, 0)) + rd_small(mlf_force(arg)));
+}
+
+static MlfValue *v9_compact_closure_cb(MlfEnv *env, MlfValue *arg) {
+    size_t n = (size_t)(*(const uint64_t *)env & 0xFFFFFFFFu);
+    int64_t sum = rd_small(mlf_force(arg));
+    for (size_t i = 0; i < n; ++i) {
+        MlfValue *slot = mlf_force(mlf_env_get(env, i));
+        if (((uintptr_t)slot & 1u) != 0u) {
+            sum += rd_small(slot);
+        } else {
+            uint32_t tag = 0;
+            memcpy(&tag, untag_val(slot), sizeof tag);
+            if (tag == 8u) { /* STRING */
+                sum += rd_small(mlf_string_length(slot));
+            } else if (tag == 10u) { /* PRIMITIVE (ADD_INT) */
+                sum += rd_small(mlf_apply2(slot, mk_small(10), mk_small(20)));
+            } else { /* CONSTRUCTOR_1 / CONSTRUCTOR_2 */
+                sum += rd_small(mlf_force(mlf_field(slot, 0)));
+            }
+        }
+    }
+    return mk_small(sum);
+}
+
+static MlfValue *v9_zero_cap_cb(MlfEnv *env, MlfValue *arg) {
+    require(env == NULL, "0-capture mlf_closure_new env must be NULL");
+    return mk_small(rd_small(mlf_force(arg)) + 100);
+}
+
+static MlfValue *v9_thunk_leaf_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)ignored;
+    return mk_small(rd_small(mlf_env_get(env, 0)) + rd_small(mlf_env_get(env, 1)));
+}
+
+static MlfValue *v9_multi2_enter(MlfEnv *env, MlfValue *a, MlfValue *b) {
+    (void)env;
+    return mk_small(rd_small(mlf_force(a)) + rd_small(mlf_force(b)));
+}
+
+static const MlfMultiDesc v9_multi2_valid_desc = { 2, { .enter2 = v9_multi2_enter } };
+
+static NOINLINE void alloc_v9_displacement8_in_root(void) {
+    churn_nursery(256);
+    g_roots[25] = mlf_constructor2(191, mlf_string("disp8-retained", 14), mk_small(1919));
+}
+
+static NOINLINE void **setup_v9_displacement8_target(void) {
+    alloc_v9_displacement8_in_root();
+    if (mlf_nursery_span != 0) {
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        churn_nursery(2000);
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+    }
+    MlfValue *old_v = g_roots[25];
+    require(!test_in_nursery(old_v), "displacement-8 target should be in BDWGC old-gen");
+    require(((uintptr_t)old_v & 15u) == 8u, "promoted displacement-8 target must retain Bit-3 tag");
+    void *base_from_tagged = GC_base(old_v);
+    void *base_from_raw = GC_base(untag_val(old_v));
+    require(base_from_tagged != NULL && base_from_tagged == base_from_raw,
+            "GC_REGISTER_DISPLACEMENT(8) must resolve tagged Bit-3 WHNF pointer to exact BDWGC base");
+    void **weak = (void **)GC_MALLOC_ATOMIC(sizeof(void *));
+    require(weak != NULL, "displacement-8 weak link alloc failed");
+    *weak = old_v;
+    require(GC_GENERAL_REGISTER_DISAPPEARING_LINK(weak, base_from_tagged) == GC_SUCCESS,
+            "displacement-8 disappearing link registration failed");
+    return weak;
+}
+
+static NOINLINE void test19_v9_pinned_and_evac_helper(MlfValue *pinned_c2) {
+    churn_nursery(256);
+    /* 1. D5 edge-case regression: Nursery WHNF CONSTRUCTOR_1 whose +8 identity
+     * word has upper 32 bits == ENV_EMBEDDED_TAG (0x454E5602), passed as a w=1
+     * direct capture into mlf_closure(). Must NOT false-trigger VERIFY! */
+    MlfValue *magic_ctor = mlf_constructor1((int64_t)UINT64_C(0x454E560200000005), mk_small(99));
+    require(((uintptr_t)magic_ctor & 15u) == 8u, "magic_ctor must carry Bit-3 WHNF tag");
+    g_roots[26] = mlf_closure(v9_direct_ctor_cb, (MlfEnv *)magic_ctor);
+
+    /* 2. Compact CLOSURE_COMPACT for every w = 2..7 (mixing mlf_closure_new
+     * and inline nursery bump protocol, capturing Nursery, Pinned, INDIRECT->STRING_INLINE,
+     * THUNK_COMPACT, static .rodata PRIMITIVE, and 1B static STRING). */
+    MlfValue *s_inline = mlf_string("v9-compact", 10);
+    MlfValue *h1 = mlf_hole();
+    MlfValue *h2 = mlf_hole();
+    mlf_fill(h1, s_inline);
+    mlf_fill(h2, h1);
+
+    MlfValue *th_comp = mlf_thunk_new(v9_thunk_leaf_cb, 2);
+    require(((uintptr_t)th_comp & 15u) == 0u, "THUNK_COMPACT must remain untagged (base + 0)");
+    MlfEnv *th_env = (MlfEnv *)rd_ptr_at(th_comp, 16);
+    mlf_env_set(th_env, 0, mk_small(4));
+    mlf_env_set(th_env, 1, mk_small(6));
+
+    MlfValue *caps_pool[7] = {
+        mlf_constructor1(192, mk_small(10)),
+        pinned_c2,
+        h2,
+        th_comp,
+        mlf_primitive(8),
+        mlf_string("X", 1),
+        mk_small(19)
+    };
+
+    MlfValue *list = mlf_constructor(0, 0);
+    size_t dummy_hits = 0;
+    for (size_t w = 2; w <= 7; ++w) {
+        MlfValue *cl = NULL;
+        if ((w & 1u) == 0u) {
+            cl = mlf_closure_new(v9_compact_closure_cb, w);
+        } else {
+            void *cmem = inline_bump_try(32u + w * 8u, &dummy_hits);
+            if (cmem) {
+                uint64_t cl_tag = 5u;
+                uint64_t env_word = ((uint64_t)0x454E5602u << 32) | (uint64_t)w;
+                memcpy(cmem, &cl_tag, sizeof cl_tag);
+                MlfCode fn = v9_compact_closure_cb;
+                memcpy((char *)cmem + 8, &fn, sizeof fn);
+                void *envp = (char *)cmem + 24;
+                memcpy((char *)cmem + 16, &envp, sizeof envp);
+                memcpy(envp, &env_word, sizeof env_word);
+                cl = tag_whnf_raw(cmem);
+            } else {
+                cl = mlf_closure_new(v9_compact_closure_cb, w);
+            }
+        }
+        require(((uintptr_t)cl & 15u) == 8u, "CLOSURE_COMPACT must carry Bit-3 WHNF tag");
+        MlfEnv *cenv = (MlfEnv *)rd_ptr_at(untag_val(cl), 16);
+        for (size_t j = 0; j < w; ++j) {
+            wr_ptr_at(cenv, 8u + j * 8u, caps_pool[j]);
+        }
+        list = mlf_constructor2(193, cl, list);
+    }
+    g_roots[27] = list;
+
+    /* 3. Oversized Old-Gen mlf_closure_new(w=200) -> FRESH_OLD_COMPACT_ENV */
+    MlfValue *big_cl = mlf_closure_new(v9_compact_closure_cb, 200);
+    require(((uintptr_t)big_cl & 15u) == 8u, "large Old-Gen mlf_closure_new must carry Bit-3 tag");
+    MlfEnv *big_env = (MlfEnv *)rd_ptr_at(untag_val(big_cl), 16);
+    for (size_t i = 0; i < 200; ++i) {
+        wr_ptr_at(big_env, 8u + i * 8u, mlf_constructor1(194, mk_small((int64_t)(i + 1))));
+    }
+    g_roots[28] = big_cl;
+
+    /* 4. Pinned Nursery CLOSURE_COMPACT held on stack across Minor GC */
+    MlfValue *volatile pinned_cl = mlf_closure_new(v9_compact_closure_cb, 3);
+    MlfEnv *penv = (MlfEnv *)rd_ptr_at(untag_val(pinned_cl), 16);
+    wr_ptr_at(penv, 8u, caps_pool[0]);
+    wr_ptr_at(penv, 16u, pinned_c2);
+    wr_ptr_at(penv, 24u, h2);
+    mlf_nursery_collect_for_test();
+    require(rd_small(mlf_apply1(pinned_cl, mk_small(5))) == 45,
+            "pinned CLOSURE_COMPACT result mismatch after Minor GC");
+    require(mlf_tag(pinned_c2) == 195 && rd_small(mlf_field(pinned_c2, 0)) == 20,
+            "pinned child corrupted across Minor GC");
+}
+
+static NOINLINE void verify_v9_disp8_alive(void **weak_disp8) {
+    require(*weak_disp8 != NULL, "GC_REGISTER_DISPLACEMENT(8) failed to retain Bit-3 tagged WHNF root");
+    require(mlf_tag(g_roots[25]) == 191 && rd_small(mlf_field(g_roots[25], 1)) == 1919 &&
+            rd_small(mlf_string_length(mlf_field(g_roots[25], 0))) == 14,
+            "displacement-8 retained object payload corrupted");
+}
+
+static NOINLINE void test19_check_bit3_tags(void) {
+    /* 1. Canonical Bit-3 WHNF tagging & mlf_peek contract across object kinds */
+    MlfValue *whnf_samples[] = {
+        mlf_closure(v9_zero_cap_cb, NULL),
+        mlf_closure_new(v9_zero_cap_cb, 0),
+        mlf_closure_multi(v9_zero_cap_cb, NULL, &v9_multi2_valid_desc),
+        mlf_constructor1(190, mk_small(1)),
+        mlf_constructor2(190, mk_small(1), mk_small(2)),
+        mlf_constructor_new(190, 4),
+        mlf_string("", 0),
+        mlf_string("A", 1),
+        mlf_string("v9-short", 8),
+        mlf_double(3.25),
+        mlf_integer("9223372036854775807"),
+        mlf_primitive(8),
+        mlf_st_new_array(mk_small(2), mk_small(0))
+    };
+    for (size_t i = 0; i < sizeof whnf_samples / sizeof whnf_samples[0]; ++i) {
+        MlfValue *v = whnf_samples[i];
+        require(((uintptr_t)v & 15u) == 8u, "WHNF heap object must have (ptr & 15) == 8");
+        require(mlf_peek(v) == v, "mlf_peek must return WHNF object directly");
+    }
+    MlfValue *deferred_samples[] = {
+        mlf_hole(),
+        mlf_thunk(v9_zero_cap_cb, NULL),
+        mlf_thunk_new(v9_thunk_leaf_cb, 2),
+        mlf_application(whnf_samples[0], mk_small(1))
+    };
+    for (size_t i = 0; i < sizeof deferred_samples / sizeof deferred_samples[0]; ++i) {
+        MlfValue *v = deferred_samples[i];
+        require(((uintptr_t)v & 15u) == 0u, "deferred heap object must have (ptr & 15) == 0");
+        require(mlf_peek(v) == NULL, "mlf_peek must return NULL on deferred object");
+    }
+    require(rd_small(mlf_apply1(whnf_samples[1], mk_small(7))) == 107,
+            "0-capture mlf_closure_new apply mismatch");
+}
+
+static NOINLINE void test19_abi_v9_bit3_displacement_and_compact_closures(void) {
+    test19_check_bit3_tags();
+    scrub_stack_16kb();
+
+    /* 2. GC_REGISTER_DISPLACEMENT(8) retention + negative control across 3x GC_gcollect */
+    void **weak_disp8 = setup_v9_displacement8_target();
+    for (int r = 0; r < 3; ++r) {
+        scrub_stack_16kb();
+        churn_nursery(20000);
+        (void)GC_clear_stack(NULL);
+        GC_gcollect();
+    }
+    verify_v9_disp8_alive(weak_disp8);
+    g_roots[25] = NULL;
+    for (int r = 0; r < 3; ++r) {
+        scrub_stack_16kb();
+        (void)GC_clear_stack(NULL);
+        GC_gcollect();
+    }
+    require(*weak_disp8 == NULL, "displacement-8 target stayed alive after root release");
+
+    /* 3. CLOSURE_COMPACT (w=2..7 + w=200) + w=1 magic payload + mixed pinned/INDIRECT/THUNK_COMPACT */
+    MlfValue *pinned_c2 = mlf_constructor2(195, mk_small(20), mk_small(21));
+    test19_v9_pinned_and_evac_helper(pinned_c2);
+    pinned_c2 = NULL;
+
+    scrub_stack_16kb();
+    churn_nursery(80000);
+    GC_gcollect();
+    mlf_nursery_collect_for_test();
+    churn_nursery(40000);
+    GC_gcollect();
+
+    require(rd_small(mlf_apply1(g_roots[26], mk_small(1))) == 100,
+            "w=1 magic ENV_EMBEDDED_TAG-shaped WHNF capture failed after GC");
+
+    /* Expected sums for w=7 down to 2 (list is reversed):
+     * caps_pool contributions: [10, 20, 10, 10, 30, 1, 19] -> prefix sums:
+     * w=2: 30, w=3: 40, w=4: 50, w=5: 80, w=6: 81, w=7: 100; plus arg=5 */
+    static const int64_t expected_sums[6] = { 105, 86, 85, 55, 45, 35 };
+    MlfValue *cur = g_roots[27];
+    for (int idx = 0; idx < 6; ++idx) {
+        require(mlf_tag(cur) == 193, "compact closure list tag");
+        MlfValue *cl = mlf_field(cur, 0);
+        require(((uintptr_t)cl & 15u) == 8u, "promoted CLOSURE_COMPACT must retain Bit-3 tag");
+        require(rd_small(mlf_apply1(cl, mk_small(5))) == expected_sums[idx],
+                "promoted CLOSURE_COMPACT result mismatch");
+        cur = mlf_field(cur, 1);
+    }
+    require(mlf_tag(cur) == 0, "compact closure list nil");
+
+    require(rd_small(mlf_apply1(g_roots[28], mk_small(7))) == 200 * 201 / 2 + 7,
+            "large Old-Gen mlf_closure_new(w=200) result mismatch");
+
+    g_roots[26] = g_roots[27] = g_roots[28] = NULL;
+}
+
 int main(void) {
     mlf_require_runtime_v9_abi();
     mlf_register_roots(&g_roots[0], &g_roots[32]);
@@ -1172,6 +1437,7 @@ int main(void) {
     test16_static_primitive_table_align16_and_verify2();
     test17_string_static_inline_promotion_and_io();
     test18_uninit_tail_zero_and_prefetch_ring();
+    test19_abi_v9_bit3_displacement_and_compact_closures();
     puts("runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed");
     return 0;
 }

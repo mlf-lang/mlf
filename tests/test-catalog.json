@@ -3645,6 +3645,35 @@
       }
     },
     {
+      "id": "harness/abi-v9-bit3-whnf-compact-closure-and-inline-bump-parity",
+      "unit": "harness",
+      "name": "ABI v9 Bit-3 WHNF tagging, compact closure and inline bump parity",
+      "group": "code-generation",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "differential",
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_abi_v9_bit3_whnf_compact_closure_and_inline_bump_parity"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
       "id": "harness/runtime-constructor-fields-and-update-spines",
       "unit": "harness",
       "name": "runtime constructor fields and update spines",

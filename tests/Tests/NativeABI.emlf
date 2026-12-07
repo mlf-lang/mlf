@@ -332,10 +332,90 @@ intBitwiseInline = H.withScratch (\directory -> do
   (,,) rc ro re <- capture directory [errBin] ""
   H.assert (rc == 1 && eqString ro "" && eqString re "Runtime: integer shift overflow\n") ("negative shift error mismatch for " ++ op ++ ": " ++ showInt rc ++ re)) (O.words "shiftLInt shiftRInt unsignedShiftRInt"))
 
+abiV9Parity :: IO ()
+abiV9Parity = H.withScratch (\directory -> do
+ compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
+ gc <- collectorFlags directory
+ gmp <- flags directory
+ let sourcePath = directory ++ "/v9.emlf"
+ let program = S.unlines
+      [ "-- mlf:syntax mlf-haskell-v1"
+      , "module Main where"
+      , "import MLF.Primitive"
+      , "data Wide = Wide Int Int Int Int Int String Double"
+      , "data Bundle = Bundle Int (Int -> Int) (Int -> Int) (Int -> Int -> Int) Wide"
+      , "staticInc :: Int -> Int"
+      , "staticInc x = x + 1"
+      , "makeBundle :: Int -> Int -> Int -> Int -> Int -> Bundle"
+      , "makeBundle a b c d e ="
+      , "  let c1 = \\x -> a + x"
+      , "      c2 = \\x -> a + b + x"
+      , "      c5 = \\x -> a + b + c + d + e + x"
+      , "      cm = \\x y -> a + x + y"
+      , "      w = Wide a b c d e (\"v9-\" ++ showInt (c1 10)) (addDouble (intToDouble a) (intToDouble b))"
+      , "      t = c1 1 + c2 2 + c5 3 + staticInc e"
+      , "  in Bundle t c2 c5 cm w"
+      , "applyDyn :: (Int -> Int) -> Int -> Int"
+      , "applyDyn f x = f x"
+      , "sumLoop :: Int -> (Int -> Int) -> Int -> Int"
+      , "sumLoop n f acc = if n == 0 then acc else sumLoop (n - 1) f (acc + f n)"
+      , "main :: IO ()"
+      , "main = do"
+      , "  n <- ioReturn (readInt \"3\")"
+      , "  b <- ioReturn (makeBundle n (n + 1) (n + 2) (n + 3) (n + 4))"
+      , "  cmDyn <- ioReturn (\\x y -> n + x + y)"
+      , "  case b of"
+      , "    Bundle t c2 c5 cm w -> case w of"
+      , "      Wide f0 _ _ _ f4 s dbl -> do"
+      , "        printInt t"
+      , "        printInt (applyDyn c2 100)"
+      , "        printInt (applyDyn c5 200)"
+      , "        printInt (cm 7 8 + cmDyn 9 10)"
+      , "        printInt (f0 + f4)"
+      , "        putStrLn s"
+      , "        putStrLn (formatDouble 2 dbl)"
+      , "        printInt (sumLoop 40 c5 0)"
+      ]
+ writeFile sourcePath program
+ (,,) iCode iOut iErr <- capture directory [compiler, "--run", sourcePath] ""
+ iDiag <- sourceDiagnostics directory (directory ++ "/err")
+ H.assert (iCode == 0 && eqString iDiag "") ("ABI v9 interpreter probe failed: " ++ showInt iCode ++ iErr)
+ (,,) eCode llOut eErr <- capture directory [compiler, "--emit-llvm-gc", sourcePath] ""
+ eDiag <- sourceDiagnostics directory (directory ++ "/err")
+ H.assert (eCode == 0 && eqString eDiag "") ("ABI v9 LLVM emit failed: " ++ eErr)
+ O.require
+  (H.contains "mlf_require_runtime_v9_abi" llOut &&
+   S.not (H.contains "mlf_require_runtime_v8_abi" llOut) &&
+   S.not (H.contains "@mlf.force.heap" llOut) &&
+   H.contains "define private ptr @mlf.force(ptr %value) {" llOut &&
+   H.contains "define private ptr @mlf.force.deferred(ptr %value) cold noinline {" llOut &&
+   H.contains "!prof !5" llOut &&
+   H.contains "and i64 %bits, 15" llOut &&
+   H.contains "private local_unnamed_addr constant" llOut &&
+   H.contains "align 16" llOut &&
+   H.contains "getelementptr inbounds (i8, ptr @mlf.closure.const." llOut &&
+   H.contains "@mlf.closure.capture.5(" llOut &&
+   H.contains "@mlf.closure.inline(" llOut &&
+   H.contains "@mlf.closure.multi.inline(" llOut &&
+   H.contains "@mlf.thunk.inline(" llOut &&
+   H.contains "@mlf.application.inline(" llOut)
+  "missing ABI v9 Bit-3 WHNF / compact closure / inline bump LLVM contracts"
+ let llPath = directory ++ "/v9.ll"
+ writeFile llPath llOut
+ let libraries = S.append gc (S.append gmp ((:) "-lm" []))
+ S.mapM_ (\((,) tag macros) -> do
+  let binPath = directory ++ "/v9-" ++ tag
+  O.run "" (S.append (O.words "clang -O2 -std=c11 -Wno-override-module -Iruntime") (S.append macros (S.append ["runtime/mlf_runtime.c", llPath] (S.append libraries ["-o", binPath]))))
+  S.mapM_ (\overrides -> do
+   (,,) nCode nOut nErr <- capture directory (S.append ((:) "env" overrides) [binPath]) ""
+   H.assert (nCode == 0 && eqString nErr "" && eqString nOut iOut) ("ABI v9 native parity mismatch (" ++ tag ++ " " ++ S.unwords overrides ++ "): code=" ++ showInt nCode ++ " err=" ++ nErr))
+   [O.words "MLF_GC_VERIFY=2", O.words "MLF_NURSERY=0"])
+  [(,) "compact" [], (,) "debug" ["-DGC_DEBUG"]])
+
 suite :: [] ((,) String (IO ()))
-suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_nursery_poison_guard_and_inline_bump" nursery) ((:) ((,) "test_inline_int_bitwise_shift_unsigned_lt_and_bit_counts" intBitwiseInline) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
+suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_nursery_poison_guard_and_inline_bump" nursery) ((:) ((,) "test_inline_int_bitwise_shift_unsigned_lt_and_bit_counts" intBitwiseInline) ((:) ((,) "test_abi_v9_bit3_whnf_compact_closure_and_inline_bump_parity" abiV9Parity) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
  ((:) ((,) "test_runtime_constructor_allocation_and_cleanup" allocation)
  ((:) ((,) "test_runtime_constructor_fields_and_update_spines" values)
  ((:) ((,) "test_real_console_raw_input_matches_native_bytes_and_eof" rawConsole)
  ((:) ((,) "test_mlf_counts_every_window_and_distinct_key_in_all_seven_tables" allTables)
- ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) [])))))))))))
+ ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) []))))))))))))
