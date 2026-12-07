@@ -1305,6 +1305,28 @@ static void *evacuate_ptr(void *p) {
         return dst;
     }
 
+    if (tag == STRING) {
+        MlfValue *src = (MlfValue *)p;
+        if (src->as.string.bytes == (char *)src + sizeof(MlfValue)) {
+            /* Nursery-only STRING_INLINE: split back on promotion into a traced
+             * old-gen STRING header (so BDWGC traces lazy as.string.indices)
+             * plus an independent pointer-free atomic byte buffer. */
+            size_t len = src->as.string.length;
+            MlfValue *dst = (MlfValue *)nursery_promote_alloc(sizeof(MlfValue));
+            char *buf = (char *)gc_malloc_atomic(len + 1u);
+            if (!buf) fail("out of memory");
+            nursery_stats.promoted_bytes += len + 1u;
+            memcpy(buf, src->as.string.bytes, len + 1u);
+            dst->tag = STRING;
+            dst->as.string.length = len;
+            dst->as.string.bytes = buf;
+            dst->as.string.indices = src->as.string.indices;
+            nursery_write_u64(src, (uint64_t)FWD_TAG << 32);
+            nursery_write_ptr((char *)src + 8, dst);
+            return dst;
+        }
+    }
+
     size_t sz = value_alloc_size(tag);
     MlfValue *dst = (MlfValue *)nursery_promote_alloc(sz);
     memcpy(dst, p, sz);
@@ -1973,6 +1995,30 @@ static void *nursery_alloc(size_t size) {
     return p;
 }
 
+#define MLF_STRING_INLINE_MAX 256u
+
+static void *nursery_alloc_string_inline(size_t len) {
+    if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
+    if (MLF_UNLIKELY(!nursery_enabled)) return NULL;
+    size_t total = sizeof(MlfValue) + len + 1u;
+    size_t aligned = (total + 15u) & ~(size_t)15u;
+    if (MLF_UNLIKELY(aligned > nursery_max_obj)) return NULL;
+    if (MLF_UNLIKELY(!mlf_nursery_fast.cursor ||
+                     (size_t)(mlf_nursery_fast.limit - mlf_nursery_fast.cursor) < aligned)) {
+        if (!nursery_acquire_block(aligned)) return NULL;
+    }
+    char *p = mlf_nursery_fast.cursor;
+    mlf_nursery_fast.cursor = p + aligned;
+    NurseryBlock *blk = &nursery_blocks[nursery_active_idx];
+    blk->bump = mlf_nursery_fast.cursor;
+    size_t granule = (size_t)(p - blk->start) >> MLF_NURSERY_GRANULE_SHIFT;
+    blk->start_bits[granule >> 6] |= (uint64_t)1u << (granule & 63u);
+    memset(p, 0, sizeof(MlfValue));
+    size_t tail_off = sizeof(MlfValue) + len;
+    memset(p + tail_off, 0, aligned - tail_off);
+    return p;
+}
+
 /* Deterministic test hooks for C-level poison/pinning verification suites. */
 void mlf_nursery_collect_for_test(void) {
     gc_start();
@@ -2211,13 +2257,66 @@ MlfValue *mlf_double(double n) {
     return result;
 }
 
+/* Zero-allocation .rodata static singletons for empty and 1-byte strings.
+ * ASCII entries pre-bind &mlf_ascii_string_indices so neither string_indices()
+ * nor generated code ever mutates these read-only objects. Non-ASCII 1-byte
+ * entries keep indices=NULL and fail validation in valid_utf8() without write. */
+static const char mlf_static_empty_bytes[1] = {0};
+static MLF_ALIGNAS(16) const MlfValue mlf_static_empty_string = {
+    .tag = STRING,
+    .as.string = { 0u, (char *)mlf_static_empty_bytes, &mlf_ascii_string_indices }
+};
+
+#define MLF_SBYTE_C1(b) { (char)(unsigned char)(b), 0 }
+#define MLF_SBYTE_C4(b) MLF_SBYTE_C1((b)+0), MLF_SBYTE_C1((b)+1), MLF_SBYTE_C1((b)+2), MLF_SBYTE_C1((b)+3)
+#define MLF_SBYTE_C16(b) MLF_SBYTE_C4((b)+0), MLF_SBYTE_C4((b)+4), MLF_SBYTE_C4((b)+8), MLF_SBYTE_C4((b)+12)
+#define MLF_SBYTE_C64(b) MLF_SBYTE_C16((b)+0), MLF_SBYTE_C16((b)+16), MLF_SBYTE_C16((b)+32), MLF_SBYTE_C16((b)+48)
+static const char mlf_static_byte_chars[256][2] = {
+    MLF_SBYTE_C64(0), MLF_SBYTE_C64(64), MLF_SBYTE_C64(128), MLF_SBYTE_C64(192)
+};
+#undef MLF_SBYTE_C64
+#undef MLF_SBYTE_C16
+#undef MLF_SBYTE_C4
+#undef MLF_SBYTE_C1
+
+#define MLF_SBYTE_V1(b) \
+    { .tag = STRING, .as.string = { 1u, (char *)mlf_static_byte_chars[(b)], \
+        ((b) < 0x80 ? &mlf_ascii_string_indices : NULL) } }
+#define MLF_SBYTE_V4(b) MLF_SBYTE_V1((b)+0), MLF_SBYTE_V1((b)+1), MLF_SBYTE_V1((b)+2), MLF_SBYTE_V1((b)+3)
+#define MLF_SBYTE_V16(b) MLF_SBYTE_V4((b)+0), MLF_SBYTE_V4((b)+4), MLF_SBYTE_V4((b)+8), MLF_SBYTE_V4((b)+12)
+#define MLF_SBYTE_V64(b) MLF_SBYTE_V16((b)+0), MLF_SBYTE_V16((b)+16), MLF_SBYTE_V16((b)+32), MLF_SBYTE_V16((b)+48)
+static MLF_ALIGNAS(16) const MlfValue mlf_static_byte_strings[256] = {
+    MLF_SBYTE_V64(0), MLF_SBYTE_V64(64), MLF_SBYTE_V64(128), MLF_SBYTE_V64(192)
+};
+#undef MLF_SBYTE_V64
+#undef MLF_SBYTE_V16
+#undef MLF_SBYTE_V4
+#undef MLF_SBYTE_V1
+
+static MlfValue *alloc_string_storage(size_t length) {
+    if (length >= 2u && length <= MLF_STRING_INLINE_MAX) {
+        MlfValue *inline_str = (MlfValue *)nursery_alloc_string_inline(length);
+        if (inline_str) {
+            inline_str->tag = STRING;
+            inline_str->as.string.length = length;
+            inline_str->as.string.bytes = (char *)inline_str + sizeof(MlfValue);
+            inline_str->as.string.indices = NULL;
+            return inline_str;
+        }
+    }
+    MlfValue *result = value(STRING);
+    result->as.string.length = length;
+    result->as.string.bytes = allocate_raw_uninit(length + 1u);
+    result->as.string.indices = NULL;
+    return result;
+}
+
 MlfValue *mlf_string(const char *bytes, uint64_t length) {
     if (length >= SIZE_MAX) fail("string too large");
-    MlfValue *result = value(STRING);
-    result->as.string.length = (size_t)length;
-    result->as.string.bytes = allocate_raw_uninit((size_t)length + 1);
-    result->as.string.indices = NULL;
-    if (length) memcpy(result->as.string.bytes, bytes, (size_t)length);
+    if (length == 0) return (MlfValue *)&mlf_static_empty_string;
+    if (length == 1) return (MlfValue *)&mlf_static_byte_strings[(unsigned char)bytes[0]];
+    MlfValue *result = alloc_string_storage((size_t)length);
+    memcpy(result->as.string.bytes, bytes, (size_t)length);
     result->as.string.bytes[length] = 0;
     return result;
 }
@@ -2822,7 +2921,9 @@ static MlfValue *string_slice(MlfValue *text, MlfValue *offset, MlfValue *count)
     if (indices == &ascii_string_indices) {
         MlfValue *result = mlf_string(text->as.string.bytes + start,length);
         GC_reachable_here(text);
-        result->as.string.indices = &ascii_string_indices;
+        if (result->as.string.indices != &ascii_string_indices) {
+            result->as.string.indices = &ascii_string_indices;
+        }
         return result;
     }
     size_t first = string_byte_offset(indices,start);
@@ -2887,10 +2988,26 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
         roots[2] = mlf_field(roots[2], 1);
     }
 
-    roots[3] = value(STRING);
-    roots[3]->as.string.length = length;
-    roots[3]->as.string.bytes = allocate_raw_uninit(length + 1);
-    roots[3]->as.string.indices = NULL;
+    if (length == 0) {
+        mlf_roots_leave(&frame);
+        return (MlfValue *)&mlf_static_empty_string;
+    }
+    if (length == 1) {
+        unsigned char byte = 0;
+        roots[2] = roots[0];
+        while (mlf_tag(roots[2]) != SOURCE_NIL) {
+            MlfValue *piece = expect(mlf_field(roots[2], 0), STRING);
+            if (piece->as.string.length) {
+                byte = (unsigned char)piece->as.string.bytes[0];
+                break;
+            }
+            roots[2] = mlf_field(roots[2], 1);
+        }
+        mlf_roots_leave(&frame);
+        return (MlfValue *)&mlf_static_byte_strings[byte];
+    }
+
+    roots[3] = alloc_string_storage(length);
     size_t offset = 0;
     roots[2] = roots[0];
     while (mlf_tag(roots[2]) != SOURCE_NIL) {
@@ -2935,10 +3052,11 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
         scalars += extra + count;
         roots[1] = mlf_field(roots[1], 1);
     }
-    roots[2] = value(STRING);
-    roots[2]->as.string.length = length;
-    roots[2]->as.string.bytes = allocate_raw_uninit(length + 1);
-    roots[2]->as.string.indices = NULL;
+    if (length == 0) {
+        mlf_roots_leave(&frame);
+        return (MlfValue *)&mlf_static_empty_string;
+    }
+    roots[2] = alloc_string_storage(length);
     size_t offset = 0;
     roots[1] = roots[0];
     while (mlf_tag(roots[1]) != SOURCE_NIL) {
@@ -3234,13 +3352,14 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
         a = expect(a, STRING); b = expect(b, STRING);
         size_t left = a->as.string.length, right = b->as.string.length;
         if (right >= SIZE_MAX - left) fail("string too large");
-        MlfValue *result = value(STRING);
-        result->as.string.length = left + right;
-        result->as.string.bytes = allocate_raw_uninit(left + right + 1);
-        result->as.string.indices = NULL;
-        if (left) memcpy(result->as.string.bytes, a->as.string.bytes, left);
-        if (right) memcpy(result->as.string.bytes + left, b->as.string.bytes, right);
+        if (!left) return b;
+        if (!right) return a;
+        MlfValue *result = alloc_string_storage(left + right);
+        memcpy(result->as.string.bytes, a->as.string.bytes, left);
+        memcpy(result->as.string.bytes + left, b->as.string.bytes, right);
         result->as.string.bytes[left + right] = 0;
+        GC_reachable_here(a);
+        GC_reachable_here(b);
         return result;
     }
     case ADD_INT: return mlf_add_int(a,b);
@@ -3736,13 +3855,21 @@ static MlfValue *read_byte_file_or_error(MlfValue *name, MlfValue *bound) {
     return mlf_constructor2(4, mlf_string(error, strlen(error)), array);
 }
 static MlfValue *write_byte_file_or_error(MlfValue *name, MlfValue *bytes) {
-    name = expect(name, STRING);
+    MlfValue *roots[2] = {NULL, NULL};
+    MlfRoots frame;
+    mlf_roots_enter(&frame, 2, roots);
+    roots[0] = expect(name, STRING);
     /* Validate path before demanding the array, matching the GHC adapter. */
-    if (memchr(name->as.string.bytes, 0, name->as.string.length))
+    if (memchr(roots[0]->as.string.bytes, 0, roots[0]->as.string.length)) {
+        mlf_roots_leave(&frame);
         return mlf_string("file path contains NUL", 22);
-    bytes = expect(bytes, BYTE_ARRAY);
-    const char *error = mlf_byte_file_write(name->as.string.bytes,
-        name->as.string.length, bytes->as.byte_array.cells, bytes->as.byte_array.length);
+    }
+    roots[1] = expect(bytes, BYTE_ARRAY);
+    const char *error = mlf_byte_file_write(roots[0]->as.string.bytes,
+        roots[0]->as.string.length, roots[1]->as.byte_array.cells, roots[1]->as.byte_array.length);
+    GC_reachable_here(roots[0]);
+    GC_reachable_here(roots[1]);
+    mlf_roots_leave(&frame);
     return mlf_string(error, strlen(error));
 }
 
@@ -3773,12 +3900,25 @@ static MLF_NOINLINE MlfValue *read_file(MlfValue *entry) {
 }
 
 static void write_file(MlfValue *name, MlfValue *contents) {
-    const char *path = file_path(name);
-    contents = expect(contents,STRING);
-    FILE *file = fopen(path,"wb");
-    if (!file) fail("IO error: file write failed");
-    int failed = fwrite(contents->as.string.bytes,1,contents->as.string.length,file) != contents->as.string.length;
+    MlfValue *roots[2] = {NULL, NULL};
+    MlfRoots frame;
+    mlf_roots_enter(&frame, 2, roots);
+    roots[0] = expect(name, STRING);
+    if (memchr(roots[0]->as.string.bytes, 0, roots[0]->as.string.length)) {
+        mlf_roots_leave(&frame);
+        fail("file path contains NUL");
+    }
+    roots[1] = expect(contents, STRING);
+    FILE *file = fopen(roots[0]->as.string.bytes, "wb");
+    if (!file) {
+        mlf_roots_leave(&frame);
+        fail("IO error: file write failed");
+    }
+    int failed = fwrite(roots[1]->as.string.bytes, 1, roots[1]->as.string.length, file) != roots[1]->as.string.length;
     if (fclose(file)) failed = 1;
+    GC_reachable_here(roots[0]);
+    GC_reachable_here(roots[1]);
+    mlf_roots_leave(&frame);
     if (failed) fail("IO error: file write failed");
 }
 

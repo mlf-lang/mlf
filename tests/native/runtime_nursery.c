@@ -6,6 +6,7 @@
 #include "mlf_runtime.h"
 #include "mlf_completion.h"
 #include <gc/gc.h>
+#include <gc/gc_mark.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -773,6 +774,254 @@ static NOINLINE void test16_static_primitive_table_align16_and_verify2(void) {
     g_roots[22] = NULL;
 }
 
+/* --- Test 17: W4-0A2 .rodata 0/1B strings, Nursery-only STRING_INLINE,
+ * promotion split (traced header + atomic bytes), lazy indices zero-UAF,
+ * and write_file / setEnv cross-GC safety under MLF_GC_VERIFY=2 --- */
+static int test_in_nursery(const void *p) {
+    return mlf_nursery_span != 0 &&
+           ((uintptr_t)p - mlf_nursery_base) < mlf_nursery_span;
+}
+
+static const char *const k_w4_utf8_sample = "\xCE\xB1\xCE\xB2\xCE\xB3-nursery-\xF0\x9F\x9A\x80-ok";
+/* Scalars: 0x03B1, 0x03B2, 0x03B3, '-', 'n','u','r','s','e','r','y','-', 0x1F680, '-', 'o', 'k' = 16 scalars */
+static const int64_t k_w4_utf8_scalars[16] = {
+    0x03B1, 0x03B2, 0x03B3, '-', 'n', 'u', 'r', 's', 'e', 'r', 'y', '-', 0x1F680, '-', 'o', 'k'
+};
+
+static NOINLINE void setup_inline_strings_in_roots(void) {
+    /* Advance past any 2 KB nursery block shared with caller -O0 stack locals
+     * so s_pre/s_post/s256 land in a fresh block that is guaranteed unpinned. */
+    churn_nursery(256);
+    size_t ulen = strlen(k_w4_utf8_sample);
+    MlfValue *s_pre = mlf_string(k_w4_utf8_sample, ulen);
+    MlfValue *s_post = mlf_string(k_w4_utf8_sample, ulen);
+    char buf256[256];
+    memset(buf256, 'A', sizeof buf256);
+    buf256[0] = 'S';
+    buf256[255] = 'E';
+    MlfValue *s256 = mlf_string(buf256, 256);
+    char buf257[257];
+    memset(buf257, 'B', sizeof buf257);
+    buf257[256] = 'Z';
+    MlfValue *s257 = mlf_string(buf257, 257);
+
+    if (mlf_nursery_span != 0) {
+        require(test_in_nursery(s_pre), "short UTF-8 string should allocate in nursery");
+        require(rd_ptr_at(s_pre, 16) == (char *)s_pre + 32,
+                "short UTF-8 string should use Nursery STRING_INLINE");
+        require(test_in_nursery(s256), "256B string should allocate in nursery");
+        require(rd_ptr_at(s256, 16) == (char *)s256 + 32,
+                "256B boundary string should use Nursery STRING_INLINE");
+        require(rd_ptr_at(s257, 16) != (char *)s257 + 32,
+                "257B string must NOT use Nursery STRING_INLINE");
+    }
+
+    /* Populate lazy indices on s_pre BEFORE promotion while still in Nursery. */
+    require(rd_small(mlf_string_length(s_pre)) == 16, "pre-promotion UTF-8 scalar length");
+    require(rd_ptr_at(s_pre, 24) != NULL && rd_ptr_at(s_pre, 24) != &mlf_ascii_string_indices,
+            "pre-promotion UTF-8 indices should be materialized");
+    require(rd_ptr_at(s_post, 24) == NULL, "s_post indices should remain lazy before promotion");
+
+    g_roots[20] = s_pre;
+    g_roots[21] = s_post;
+    g_roots[22] = s256;
+    g_roots[23] = s257;
+}
+
+static char g_wf_tmp_path[128];
+
+static MlfValue *wf_path_thunk_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    return mlf_string(g_wf_tmp_path, strlen(g_wf_tmp_path));
+}
+
+static MlfValue *wf_contents_gc_thunk_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    churn_nursery(80000);
+    mlf_nursery_collect_for_test();
+    GC_gcollect();
+    return mlf_string("w4-0a2-write-file-cross-gc-ok\n", 30);
+}
+
+static MlfValue *setenv_key_thunk_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    return mlf_string("MLF_W4_0A2_TEST_ENV", 19);
+}
+
+static MlfValue *setenv_val_gc_thunk_cb(MlfEnv *env, MlfValue *ignored) {
+    (void)env;
+    (void)ignored;
+    churn_nursery(60000);
+    mlf_nursery_collect_for_test();
+    GC_gcollect();
+    return mlf_string("cross-gc-env-value-ok", 21);
+}
+
+static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
+    /* 1. .rodata 0B & 1B static singletons (zero allocation, 16B aligned, no .rodata writes) */
+    MlfValue *e0 = mlf_string("", 0);
+    MlfValue *e0_null = mlf_string(NULL, 0);
+    require(e0 == e0_null, "empty string must return canonical .rodata singleton");
+    require(((uintptr_t)e0 & 15u) == 0u, "empty static string must be 16-byte aligned");
+    require(!test_in_nursery(e0) && GC_base(e0) == NULL, "empty static string must not heap-allocate");
+    require(rd_ptr_at(e0, 24) == &mlf_ascii_string_indices, "empty static string must pre-bind ASCII indices");
+    require(rd_small(mlf_string_length(e0)) == 0 && rd_small(mlf_string_utf8_length(e0)) == 0,
+            "empty static string length");
+
+    for (unsigned b = 0; b < 256u; ++b) {
+        char ch = (char)(unsigned char)b;
+        MlfValue *s1 = mlf_string(&ch, 1);
+        MlfValue *s2 = mlf_string(&ch, 1);
+        require(s1 == s2, "1B string must return canonical .rodata singleton");
+        require(((uintptr_t)s1 & 15u) == 0u, "1B static string must be 16-byte aligned");
+        require(!test_in_nursery(s1) && GC_base(s1) == NULL, "1B static string must not heap-allocate");
+        const char *bp = (const char *)rd_ptr_at(s1, 16);
+        require((unsigned char)bp[0] == b && bp[1] == 0, "1B static string bytes/NUL");
+        if (b < 0x80u) {
+            require(rd_ptr_at(s1, 24) == &mlf_ascii_string_indices,
+                    "1B ASCII static string must pre-bind ASCII indices");
+            require(rd_small(mlf_string_length(s1)) == 1, "1B ASCII length");
+            require(rd_small(mlf_string_code_at(s1, mk_small(0))) == (int64_t)b, "1B ASCII code_at");
+        } else {
+            require(rd_ptr_at(s1, 24) == NULL, "1B non-ASCII static string must keep NULL indices");
+        }
+    }
+
+    /* string_slice on ASCII returning 0B or 1B must NOT write to .rodata */
+    MlfValue *abc = mlf_string("abc", 3);
+    MlfValue *sl0 = mlf_prim3(48, abc, mk_small(1), mk_small(0)); /* STRING_SLICE */
+    MlfValue *sl1 = mlf_prim3(48, abc, mk_small(1), mk_small(1)); /* STRING_SLICE */
+    require(sl0 == e0, "ASCII slice len 0 should reuse static empty string");
+    require(sl1 == mlf_string("b", 1), "ASCII slice len 1 should reuse static 1B string");
+
+    /* mlf_concat_string_list yielding 0B and 1B returns static singletons */
+    MlfValue *empty_pair = mlf_constructor2(3, e0, mlf_constructor2(3, e0, mlf_constructor(2, 0)));
+    require(mlf_concat_string_list(empty_pair) == e0, "concat_string_list len 0 static singleton");
+    MlfValue *one_pair = mlf_constructor2(3, e0, mlf_constructor2(3, mlf_string("x", 1), mlf_constructor(2, 0)));
+    require(mlf_concat_string_list(one_pair) == mlf_string("x", 1), "concat_string_list len 1 static singleton");
+
+    /* 2. Nursery STRING_INLINE promotion split + traced header / atomic bytes + indices zero-UAF */
+    setup_inline_strings_in_roots();
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    churn_nursery(60000);
+    mlf_nursery_collect_for_test();
+
+    MlfValue *p_pre = g_roots[20];
+    MlfValue *p_post = g_roots[21];
+    MlfValue *p_256 = g_roots[22];
+    MlfValue *p_257 = g_roots[23];
+    require(!test_in_nursery(p_pre) && !test_in_nursery(p_post) && !test_in_nursery(p_256),
+            "promoted STRING_INLINE must move to old-gen");
+    const char *pre_bytes = (const char *)rd_ptr_at(p_pre, 16);
+    const char *post_bytes = (const char *)rd_ptr_at(p_post, 16);
+    const char *b256 = (const char *)rd_ptr_at(p_256, 16);
+    const char *b257 = (const char *)rd_ptr_at(p_257, 16);
+    require(!test_in_nursery(pre_bytes) && pre_bytes != (const char *)p_pre + 32,
+            "promoted STRING_INLINE must split bytes out of header");
+    require(!test_in_nursery(post_bytes) && post_bytes != (const char *)p_post + 32,
+            "promoted lazy STRING_INLINE must split bytes out of header");
+    require(!test_in_nursery(b256) && b256 != (const char *)p_256 + 32,
+            "promoted 256B STRING_INLINE must split bytes out of header");
+    require(b256[0] == 'S' && b256[255] == 'E' && b256[256] == 0, "promoted 256B string bytes");
+    require(b257[0] == 'B' && b257[256] == 'Z' && b257[257] == 0, "promoted 257B string bytes");
+
+#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT) && !defined(MLF_ALLOCATION_AUDIT) && !defined(__SANITIZE_ADDRESS__)
+    if (mlf_nursery_span != 0) {
+        int atomic_kind = GC_get_kind_and_size(GC_MALLOC_ATOMIC(32), NULL);
+        int traced_kind = GC_get_kind_and_size(GC_MALLOC(32), NULL);
+        require(GC_get_kind_and_size(p_pre, NULL) == traced_kind,
+                "promoted STRING header MUST be traced (not atomic) to retain indices");
+        require(GC_get_kind_and_size((void *)pre_bytes, NULL) == atomic_kind,
+                "promoted STRING bytes MUST be in atomic heap");
+        require(GC_get_kind_and_size(p_post, NULL) == traced_kind,
+                "promoted lazy STRING header MUST be traced");
+        require(GC_get_kind_and_size((void *)post_bytes, NULL) == atomic_kind,
+                "promoted lazy STRING bytes MUST be in atomic heap");
+    }
+#endif
+
+    /* Materialize indices on p_post AFTER promotion, then aggressively churn
+     * atomic heap + Major GC to prove BDWGC traces indices on both headers. */
+    require(rd_small(mlf_string_length(p_post)) == 16, "post-promotion UTF-8 scalar length");
+    for (int r = 0; r < 64; ++r) {
+        void *junk = GC_MALLOC_ATOMIC(131072);
+        memset(junk, 0x5A, 131072);
+    }
+    GC_gcollect();
+    GC_gcollect();
+    for (int i = 0; i < 16; ++i) {
+        require(rd_small(mlf_string_code_at(p_pre, mk_small(i))) == k_w4_utf8_scalars[i],
+                "pre-promotion indices corrupted after Major GC");
+        require(rd_small(mlf_string_code_at(p_post, mk_small(i))) == k_w4_utf8_scalars[i],
+                "post-promotion indices corrupted after Major GC");
+    }
+
+    /* 3. Pinned Nursery STRING_INLINE survives Minor + Major GC with lazy indices */
+    MlfValue *volatile pinned_s = mlf_string(k_w4_utf8_sample, strlen(k_w4_utf8_sample));
+    mlf_nursery_collect_for_test();
+    require(rd_small(mlf_string_length(pinned_s)) == 16, "pinned inline string length");
+    GC_gcollect();
+    GC_gcollect();
+    require(rd_small(mlf_string_code_at(pinned_s, mk_small(12))) == 0x1F680,
+            "pinned inline string emoji scalar after Major GC");
+
+    /* 4. CONCAT_STRING short inline & empty identity paths */
+    MlfValue *c_empty_l = mlf_prim2(6, e0, p_pre);
+    MlfValue *c_empty_r = mlf_prim2(6, p_pre, e0);
+    require(c_empty_l == p_pre && c_empty_r == p_pre, "CONCAT_STRING empty identity");
+    MlfValue *c_short = mlf_prim2(6, mlf_string("foo-", 4), mlf_string("bar", 3));
+    if (mlf_nursery_span != 0) {
+        require(test_in_nursery(c_short) && rd_ptr_at(c_short, 16) == (char *)c_short + 32,
+                "short CONCAT_STRING should allocate Nursery STRING_INLINE");
+    }
+    require(rd_small(mlf_string_length(c_short)) == 7 &&
+            memcmp(rd_ptr_at(c_short, 16), "foo-bar", 8) == 0, "short CONCAT_STRING contents");
+
+    g_roots[20] = NULL;
+    g_roots[21] = NULL;
+    g_roots[22] = NULL;
+    g_roots[23] = NULL;
+
+    /* 5. write_file & setEnv cross-GC hazard regression:
+     * arg0 thunk returns Nursery STRING_INLINE, arg1 thunk triggers Minor+Major GC
+     * (evacuating & PROT_NONE-protecting arg0's original block) before IO runs. */
+    const char *tmp_dir = getenv("TMPDIR");
+#if defined(_WIN32)
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = getenv("TEMP");
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = ".";
+#else
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
+#endif
+    snprintf(g_wf_tmp_path, sizeof g_wf_tmp_path, "%s/mlf_w4_0a2_wf_%lx.txt",
+             tmp_dir, (unsigned long)(uintptr_t)&tmp_dir);
+    (void)remove(g_wf_tmp_path);
+
+    MlfValue *wf_act = mlf_prim2(57, /* WRITE_FILE */
+                                 mlf_thunk(wf_path_thunk_cb, NULL),
+                                 mlf_thunk(wf_contents_gc_thunk_cb, NULL));
+    require(mlf_run(wf_act, 1) == 0, "write_file cross-GC action failed");
+    FILE *fp = fopen(g_wf_tmp_path, "rb");
+    require(fp != NULL, "write_file cross-GC did not create output file");
+    char got[64];
+    size_t nread = fread(got, 1, sizeof got, fp);
+    fclose(fp);
+    (void)remove(g_wf_tmp_path);
+    require(nread == 30 && memcmp(got, "w4-0a2-write-file-cross-gc-ok\n", 30) == 0,
+            "write_file cross-GC output contents mismatch");
+
+    MlfValue *env_act = mlf_prim2(74, /* SET_ENV */
+                                  mlf_thunk(setenv_key_thunk_cb, NULL),
+                                  mlf_thunk(setenv_val_gc_thunk_cb, NULL));
+    require(mlf_run(env_act, 1) == 0, "setEnv cross-GC action failed");
+    const char *env_got = getenv("MLF_W4_0A2_TEST_ENV");
+    require(env_got != NULL && strcmp(env_got, "cross-gc-env-value-ok") == 0,
+            "setEnv cross-GC value mismatch");
+}
+
 int main(void) {
     mlf_require_runtime_v8_abi();
     mlf_register_roots(&g_roots[0], &g_roots[32]);
@@ -792,6 +1041,7 @@ int main(void) {
     test14_deep_stack_pin_saturation();
     test15_old_gc_hard_cap_under_fsd1();
     test16_static_primitive_table_align16_and_verify2();
+    test17_string_static_inline_promotion_and_io();
     puts("runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed");
     return 0;
 }

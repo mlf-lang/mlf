@@ -18,9 +18,16 @@ static MlfValue *os_getEnv(MlfValue *name) {
     MlfValue *result=mlf_string(text,strlen(text)); free(text); return result;
 }
 static MlfValue *os_setEnv(MlfValue *name, MlfValue *contents) {
-    const char *key=file_path(name);
-    if (!*key || strchr(key,'=')) fail("IO error: setEnv failed");
-    wchar_t *wide=mlf_wide(key), *value=mlf_wide(file_path(contents));
+    name=expect(name,STRING);
+    if (memchr(name->as.string.bytes,0,name->as.string.length)) fail("file path contains NUL");
+    if (!name->as.string.length || memchr(name->as.string.bytes,'=',name->as.string.length)) fail("IO error: setEnv failed");
+    contents=expect(contents,STRING);
+    if (memchr(contents->as.string.bytes,0,contents->as.string.length)) fail("file path contains NUL");
+    wchar_t *wide=mlf_wide(name->as.string.bytes), *value=mlf_wide(contents->as.string.bytes);
+#if defined(MLF_RUNTIME_H)
+    GC_reachable_here(name);
+    GC_reachable_here(contents);
+#endif
     int failed=!wide || !value || _wputenv_s(wide,value);
     /* The CRT treats an empty value as deletion. Win32 preserves emptiness. */
     if (!failed && !*value) failed=!SetEnvironmentVariableW(wide,L"");
@@ -129,14 +136,18 @@ static HANDLE mlf_windows_redirect(const char *path, int stream) {
     free(wide); return result;
 }
 static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *specification) {
-    const char *cwd=file_path(directory);
+    directory=expect(directory,STRING);
+    if (memchr(directory->as.string.bytes,0,directory->as.string.length)) fail("file path contains NUL");
     specification=expect(specification,STRING);
     size_t length=specification->as.string.length, count=0;
     const char *text=specification->as.string.bytes;
     if (!length || text[length-1]) fail("IO error: invalid process specification");
     for (size_t i=0; i<length; ++i) if (!text[i]) ++count;
     if (count<5) fail("IO error: invalid process specification");
-    char **parts=allocate((count+1)*sizeof(char *)); size_t j=0; parts[j++]=(char *)text;
+    char **parts=allocate((count+1)*sizeof(char *)); size_t j=0;
+    const char *cwd=directory->as.string.bytes;
+    text=specification->as.string.bytes;
+    parts[j++]=(char *)text;
     for (size_t i=0; i+1<length; ++i) if (!text[i]) parts[j++]=(char *)text+i+1;
     parts[count]=NULL;
     char *end; errno=0; long seconds=strtol(parts[0],&end,10);
@@ -175,6 +186,11 @@ cleanup:
     if (process.hProcess) CloseHandle(process.hProcess);
     if (job) CloseHandle(job);
     for (int i=0;i<3;++i) if (streams[i]!=INVALID_HANDLE_VALUE && (i!=2 || streams[2]!=streams[1])) CloseHandle(streams[i]);
-    free(line); free(working); free(parts); return small(code);
+    free(line); free(working); free(parts);
+#if defined(MLF_RUNTIME_H)
+    GC_reachable_here(directory);
+    GC_reachable_here(specification);
+#endif
+    return small(code);
 }
 #endif
