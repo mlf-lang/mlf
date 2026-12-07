@@ -535,7 +535,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
         if layout_m:
             cur = layouts[layout_m.group(0)]
             continue
-        closures = re.findall(r'call ptr @mlf_closure(?:_multi)?\(ptr (@mlf\.[a-z]+\.\d+)', body)
+        closures = re.findall(r'call ptr @(?:mlf_closure(?:_multi)?|mlf\.closure\.(?:inline|multi\.inline|capture\.\d+))\(ptr (@mlf\.[a-z]+\.\d+)', body)
         if len(closures) == 1 and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
             cur = closures[0]
             continue
@@ -1014,7 +1014,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     trans_ll = Path(objs['b1-transitive/0.1.0/library']['path']).with_name('library.ll').read_text()
     if 'icmp slt i64' not in trans_ll or 'icmp eq i64' not in trans_ll:
         raise ValueError('b1-transitive did not unfold isLeq via transitive builtin closure')
-    if 'call ptr @mlf_application(' in trans_ll:
+    if 'call ptr @mlf_application(' in trans_ll or 'call ptr @mlf.application.inline(' in trans_ll:
         raise ValueError('b1-transitive still emits @mlf_application after unfolding isLeq')
 
     # Verify b1-consumer unfolded non-tail (==) and isLeq into bare integer comparisons
@@ -1027,6 +1027,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     loop_workers = [w for w, body in cons_workers
                     if f'musttail call ptr {w}(' in body
                     and '@mlf_application(' not in body
+                    and '@mlf.application.inline(' not in body
                     and 'icmp eq i64' in body
                     and 'icmp slt i64' in body]
     if not loop_workers:

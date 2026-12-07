@@ -49,6 +49,7 @@ MlfValue *mlf_env_get(MlfEnv *env, uint64_t index);
  * slot before publishing the thunk. The callback loads, then clears its slots
  * before evaluating its body. Environment pointer: byte 16. */
 MlfValue *mlf_thunk_new(MlfCode code, uint64_t count);
+MlfValue *mlf_closure_new(MlfCode code, uint64_t count);
 MlfValue *mlf_thunk(MlfCode code, MlfEnv *env);
 MlfValue *mlf_closure(MlfCode code, MlfEnv *env);
 MlfValue *mlf_closure_multi(MlfCode code, MlfEnv *env, const MlfMultiDesc *desc);

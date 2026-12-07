@@ -329,9 +329,9 @@ privateCaptureChecks = do
       two = T.XEAbs (name 1) (T.XEAbs (name 2) (boxed (multiply (var 1) (var 2))))
       reusableOne = T.XEAbs (name 1) (T.XEAbs (name 2) (multiply (var 1) (var 2)))
       reusableTwo = T.XEAbs (name 1) (T.XEAbs (name 2) (T.XEAbs (name 3) (multiply (multiply (var 1) (var 2)) (var 3))))
-      directThunk line = "call ptr @mlf_thunk(ptr @mlf.code." `isInfixOf` line &&
+      directThunk line = "call ptr @mlf.thunk.inline(ptr @mlf.code." `isInfixOf` line &&
                          ", ptr %" `isInfixOf` line
-      directClosure line = "call ptr @mlf_closure(ptr @mlf.code." `isInfixOf` line &&
+      directClosure line = "call ptr @mlf.closure.inline(ptr @mlf.code." `isInfixOf` line &&
                            ", ptr %" `isInfixOf` line
   a <- ir one
   b <- ir two
@@ -519,7 +519,7 @@ demandedApplicationChecks = do
         T.Left why -> fail (H.unpack why)
         T.Right (_,chunks) -> pure (unlines (map H.unpack chunks))
       demanded = "call ptr @mlf.force.application("
-      allocated = "call ptr @mlf_application("
+      allocated = "call ptr @mlf.application.inline("
   single <- ir (bind unknown)
   double <- ir (bind (apply unknown (var 1)))
   suspended <- ir (bind boxed)
@@ -588,8 +588,8 @@ multiApplyChecks = do
   c4 <- ir call4
   c6 <- ir call6
   susp <- irBox suspended2
-  check "2-arg escaping worker emits @mlf_closure_multi with register trampoline and direct single capture" True
-    ("call ptr @mlf_closure_multi(" `isInfixOf` w2 &&
+  check "2-arg escaping worker emits @mlf.closure.multi.inline with register trampoline and direct single capture" True
+    ("call ptr @mlf.closure.multi.inline(" `isInfixOf` w2 &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.multi." `isInfixOf` w2 &&
      "(ptr %env, ptr %a0, ptr %a1) noinline {" `isInfixOf` w2)
@@ -598,6 +598,7 @@ multiApplyChecks = do
      ", ptr null, ptr @mlf.multi.desc." `isInfixOf` w4 &&
      "}, align 16" `isInfixOf` w4 &&
      not ("call ptr @mlf_closure_multi(" `isInfixOf` w4) &&
+     not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` w4) &&
      "private unnamed_addr constant { i64, ptr } { i64 4, ptr @mlf.multi." `isInfixOf` w4 &&
      "(ptr %env, ptr %a0, ptr %a1, ptr %a2, ptr %a3) noinline {" `isInfixOf` w4 &&
      not ("{ i64 3, ptr @mlf.multi." `isInfixOf` w4) &&
@@ -626,19 +627,21 @@ multiApplyChecks = do
           ret:transfer:_ -> "tail call ptr @mlf.worker." `isInfixOf` transfer &&
                             words ret == ["ret","ptr",head (words transfer)]
           _ -> False)
-  check "2-capture 2-arg escaping worker fits Win64 register budget and emits @mlf_closure_multi" True
-    ("call ptr @mlf_closure_multi(" `isInfixOf` wide &&
+  check "2-capture 2-arg escaping worker fits Win64 register budget and emits @mlf.closure.multi.inline" True
+    ("call ptr @mlf.closure.multi.inline(" `isInfixOf` wide &&
      case entries wide of
        [body] -> any ("= tail call ptr @mlf.worker." `isInfixOf`) body
        _ -> False)
   check "wide captures exceeding 4 total args fall back to ordinary closure" False
-    ("call ptr @mlf_closure_multi(" `isInfixOf` wide3)
-  check "1-arg 1-capture escaping worker stays on direct-env @mlf_closure without @mlf_env_new(1)" True
+    ("call ptr @mlf_closure_multi(" `isInfixOf` wide3 || "call ptr @mlf.closure.multi.inline(" `isInfixOf` wide3)
+  check "1-arg 1-capture escaping worker stays on direct-env @mlf.closure.inline without @mlf_env_new(1)" True
     (not ("call ptr @mlf_closure_multi(" `isInfixOf` w1) &&
-     "call ptr @mlf_closure(" `isInfixOf` w1 &&
+     not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` w1) &&
+     "call ptr @mlf.closure.inline(" `isInfixOf` w1 &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w1))
   check "5-arg 1-capture escaping worker avoids @mlf.closure.chain on width=1 direct env" True
     (not ("call ptr @mlf_closure_multi(" `isInfixOf` w5) &&
+     not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` w5) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` w5) &&
      not ("@mlf.closure.chain(ptr %env, ptr %arg, i64 1," `isInfixOf` w5))
   check "0-capture 2-arg anonymous XEAbs emits static .rodata CLOSURE_MULTI constant with align 16" True
@@ -646,54 +649,57 @@ multiApplyChecks = do
      ", ptr null, ptr @mlf.multi.desc." `isInfixOf` a2 &&
      "}, align 16" `isInfixOf` a2 &&
      not ("call ptr @mlf_closure_multi(" `isInfixOf` a2) &&
+     not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` a2) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` a2) &&
      "private unnamed_addr constant { i64, ptr } { i64 2, ptr @mlf.code." `isInfixOf` a2)
-  check "1-capture 2-arg anonymous XEAbs emits direct-env @mlf_closure_multi with musttail entry and zero load from %env" True
-    ("call ptr @mlf_closure_multi(" `isInfixOf` a2c1 &&
+  check "1-capture 2-arg anonymous XEAbs emits direct-env @mlf.closure.multi.inline with musttail entry and zero load from %env" True
+    ("call ptr @mlf.closure.multi.inline(" `isInfixOf` a2c1 &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` a2c1) &&
      case entries a2c1 of
        [body] -> any ("musttail call ptr @mlf.code." `isInfixOf`) body &&
                  not (any ("getelementptr i8, ptr %env" `isInfixOf`) body)
        _ -> False)
-  check "2-capture anonymous XEAbs stays on @mlf_closure" False
-    ("call ptr @mlf_closure_multi(" `isInfixOf` a2c2)
+  check "2-capture anonymous XEAbs stays on ordinary/compact closure" False
+    ("call ptr @mlf_closure_multi(" `isInfixOf` a2c2 || "call ptr @mlf.closure.multi.inline(" `isInfixOf` a2c2)
   check "5-arg 0-capture anonymous XEAbs emits static .rodata CLOSURE constant and preserves width=0 closure chain" True
     ("private local_unnamed_addr constant { i32, i32, ptr, ptr, i64 } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` a5 &&
      ", ptr null, i64 0 }, align 16" `isInfixOf` a5 &&
      "@mlf.closure.chain(ptr %env, ptr %arg, i64 0," `isInfixOf` a5 &&
-     not ("call ptr @mlf_closure_multi(" `isInfixOf` a5))
+     not ("call ptr @mlf_closure_multi(" `isInfixOf` a5) &&
+     not ("call ptr @mlf.closure.multi.inline(" `isInfixOf` a5))
   anon5Cap1 <- irBox (T.XEAbs (name 1) (T.XEApp (T.XEConstructor "Box") (lams [2,3,4,5,6] (sumVars [1,2,3,4,5,6]))))
   check "5-arg 1-capture anonymous XEAbs excludes width=1 from @mlf.closure.chain and skips @mlf_env_new(1)" True
     (not ("@mlf.closure.chain(ptr %env, ptr %arg, i64 1," `isInfixOf` anon5Cap1) &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` anon5Cap1))
   anon1Zero <- ir (T.XEAbs (name 1) (add (var 1) (T.XEInt 1)))
-  check "1-arg 0-capture anonymous XEAbs emits static .rodata CLOSURE constant without @mlf_closure" True
+  check "1-arg 0-capture anonymous XEAbs emits static .rodata CLOSURE constant without @mlf.closure.inline" True
     ("private local_unnamed_addr constant { i32, i32, ptr, ptr, i64 } { i32 5, i32 0, ptr @mlf.code." `isInfixOf` anon1Zero &&
      ", ptr null, i64 0 }, align 16" `isInfixOf` anon1Zero &&
-     not ("call ptr @mlf_closure(" `isInfixOf` anon1Zero))
+     not ("call ptr @mlf_closure(" `isInfixOf` anon1Zero) &&
+     not ("call ptr @mlf.closure.inline(" `isInfixOf` anon1Zero))
   worker2Zero <- ir (T.XELet (name 20) (lams [30,31] (add (var 30) (var 31))) (var 20))
   check "0-capture 2-arg worker emits static .rodata CLOSURE_MULTI and direct 0->1 curry without @mlf_env_new(1)" True
     ("private local_unnamed_addr constant { i32, i32, ptr, ptr, ptr } { i32 41, i32 0, ptr @mlf.curry." `isInfixOf` worker2Zero &&
      ", ptr null, ptr @mlf.multi.desc." `isInfixOf` worker2Zero &&
      "}, align 16" `isInfixOf` worker2Zero &&
-     "call ptr @mlf_closure(ptr @mlf.curry." `isInfixOf` worker2Zero &&
+     "call ptr @mlf.closure.inline(ptr @mlf.curry." `isInfixOf` worker2Zero &&
      ", ptr %arg)" `isInfixOf` worker2Zero &&
      not ("call ptr @mlf_env_new(i64 1)" `isInfixOf` worker2Zero))
   check "demanded 1-arg generic call emits @mlf_apply1 without @mlf_application" True
-    ("call ptr @mlf_apply1(" `isInfixOf` c1 && not ("call ptr @mlf_application(" `isInfixOf` c1))
+    ("call ptr @mlf_apply1(" `isInfixOf` c1 && not ("call ptr @mlf_application(" `isInfixOf` c1) && not ("call ptr @mlf.application.inline(" `isInfixOf` c1))
   check "demanded 2-arg generic call emits @mlf_apply2 without @mlf_application" True
-    ("call ptr @mlf_apply2(" `isInfixOf` c2 && not ("call ptr @mlf_application(" `isInfixOf` c2))
+    ("call ptr @mlf_apply2(" `isInfixOf` c2 && not ("call ptr @mlf_application(" `isInfixOf` c2) && not ("call ptr @mlf.application.inline(" `isInfixOf` c2))
   check "demanded 3-arg generic call emits @mlf_apply3 without @mlf_application" True
-    ("call ptr @mlf_apply3(" `isInfixOf` c3 && not ("call ptr @mlf_application(" `isInfixOf` c3))
+    ("call ptr @mlf_apply3(" `isInfixOf` c3 && not ("call ptr @mlf_application(" `isInfixOf` c3) && not ("call ptr @mlf.application.inline(" `isInfixOf` c3))
   check "demanded 4-arg generic call emits @mlf_apply4 without @mlf_application" True
-    ("call ptr @mlf_apply4(" `isInfixOf` c4 && not ("call ptr @mlf_application(" `isInfixOf` c4))
+    ("call ptr @mlf_apply4(" `isInfixOf` c4 && not ("call ptr @mlf_application(" `isInfixOf` c4) && not ("call ptr @mlf.application.inline(" `isInfixOf` c4))
   check "demanded 6-arg generic call splits into @mlf_apply4 and @mlf_apply2 without alloca or @mlf_apply_n" True
     ("call ptr @mlf_apply4(" `isInfixOf` c6 &&
      "call ptr @mlf_apply2(" `isInfixOf` c6 &&
      not ("alloca [" `isInfixOf` c6) &&
      not ("mlf_apply_n" `isInfixOf` c6))
-  check "suspended multi-arg constructor field preserves lazy @mlf_application and omits @mlf_apply2" True
-    ("call ptr @mlf_application(" `isInfixOf` susp && not ("call ptr @mlf_apply2(" `isInfixOf` susp))
+  check "suspended multi-arg constructor field preserves lazy @mlf.application.inline and omits @mlf_apply2" True
+    ("call ptr @mlf.application.inline(" `isInfixOf` susp && not ("call ptr @mlf_apply2(" `isInfixOf` susp))
 
 checkedSpineChecks :: IO ()
 checkedSpineChecks = do

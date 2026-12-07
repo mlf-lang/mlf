@@ -17,6 +17,7 @@ module Bootstrap.LLVM.FunctionPolicy where {
     Facts name n loop True recursive allocations;
   pointerCall target (Facts name n loop tailCall recursive allocations) = let {
     allocates = startsWith "@mlf.allocate.thunk" target || startsWith "@mlf.construct." target ||
+      startsWith "@mlf.closure." target ||
       eqString target "@mlf_closure" || eqString target "@mlf_closure_multi" || eqString target "@mlf_env_new";
     count = if allocates then allocations + 1 else allocations;
     self = recursive || eqString name target
