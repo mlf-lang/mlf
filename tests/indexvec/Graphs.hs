@@ -3941,6 +3941,64 @@ applicationPatternChecks = do
   case expectedWire of
     Left why -> fail why
     Right _ -> pure ()
+  -- Nullary fast path (tag 0/1/127 vs general tag 128), exact 80B CRC32 floor,
+  -- symbol varint/zeroChunks boundaries, prefix checksum isolation, and malformed
+  -- encodeTables layout/symbol guard controls.
+  let sameValue (W.VInt a) (W.VInt b) = a == b
+      sameValue (W.VBits a) (W.VBits b) = a == b
+      sameValue (W.VText a) (W.VText b) = H.v_eqString a b
+      sameValue (W.VNode t1 cs1) (W.VNode t2 cs2) =
+        t1 == t2 && length cs1 == length cs2 && and (zipWith sameValue cs1 cs2)
+      sameValue _ _ = False
+      sameValues xs ys = length xs == length ys && and (zipWith sameValue xs ys)
+      nullaryRoots = [W.VNode 0 [], W.VNode 1 [], W.VNode 127 [], W.VNode 128 []]
+  nullaryBytes <- W.encode W.defaultLimits 8 nullaryRoots >>= \r -> case r of
+    T.Left why -> fail (H.unpack why)
+    T.Right bs -> pure bs
+  nullaryDecoded <- W.decode W.defaultLimits 8 nullaryBytes
+  case nullaryDecoded of
+    T.Left why -> fail (H.unpack why)
+    T.Right vals -> check "nullary ENode fast-path tags 0/1/127 and general 128 round-trip"
+      True (sameValues nullaryRoots vals)
+  minBytes <- W.encode W.defaultLimits 8 [] >>= \r -> case r of
+    T.Left why -> fail (H.unpack why)
+    T.Right bs -> pure bs
+  minLen <- Prim.lengthByteArray minBytes
+  check "empty wire graph hits exact 80-byte CRC32 minimum" 80 minLen
+  minCrcFast <- Prim.byteArrayCRC32 minBytes 76 4
+  minCrcRef <- W.checksum minBytes 80
+  check "80-byte byteArrayCRC32 matches legacy checksum" minCrcRef minCrcFast
+  -- Prefix checksum must ignore trailing bytes past declared size (< 1024 B).
+  paddedBytes <- Prim.newByteArray (minLen + 5) 255
+  forM_ [0 .. minLen - 1] $ \idx -> Prim.readByteArray minBytes idx >>= Prim.writeByteArray paddedBytes idx
+  paddedPrefixCrc <- W.checksum paddedBytes minLen
+  check "prefix checksum over padded array matches exact 80-byte CRC" minCrcRef paddedPrefixCrc
+  -- Symbol lengths spanning zeroSmall (1/2/3) + node payload crossing 4096B zeroChunks boundary.
+  let symBoundaryRoots =
+        [ W.VText (H.literal (replicate n 'a')) | n <- [0, 1, 127, 128, 16384] ] ++
+        [ W.VNode (fromIntegral (i `mod` 130)) [W.VInt (fromIntegral i)] | i <- [0 .. 1200 :: Int] ]
+  symWire <- W.encode W.defaultLimits 8 symBoundaryRoots >>= \r -> case r of
+    T.Left why -> fail (H.unpack why)
+    T.Right bs -> pure bs
+  symDecoded <- W.decode W.defaultLimits 8 symWire
+  case symDecoded of
+    T.Left why -> fail (H.unpack why)
+    T.Right vals -> check "zeroSmall and multi-chunk zeroChunks (>4096B) round-trip cleanly"
+      True (sameValues symBoundaryRoots vals)
+  -- Malformed Layout/Tables passed directly to exported encodeTables must fall back
+  -- cleanly to measured-size mismatch instead of panicking in encodeTablesOwned.
+  let W.Layout t0 sc sl nc no0 nl ec rc ro0 rl nw sw = expectedLayout
+      badNodeOffsetLayout = W.Layout (t0 + 4) sc sl nc (no0 + 1) nl ec rc (ro0 + 1) rl nw sw
+      badTotalLayout = W.Layout (t0 + 4) sc sl nc no0 nl ec rc ro0 rl nw sw
+      badSymTables = W.Tables [W.Symbol "AB" 1]
+        [W.EText 0,W.ENode 1 [],W.ENode 82 [0,1],W.EInt 4,W.ENode 11 [3],
+         W.ENode 72 [2,4],W.ENode 13 [5,4,1,2,5]] [6,5,1] 1 7 3 10
+  forM_ [("nodeOffset mismatch", badNodeOffsetLayout, expectedTables),
+         ("total > rootEnd", badTotalLayout, expectedTables),
+         ("mismatched symbol byte size", expectedLayout, badSymTables)] $ \(label, badLayout, badTables) -> do
+    res <- encoded (W.encodeTables 8 badLayout badTables)
+    check ("malformed encodeTables rejects safely: " ++ label)
+      (Left "binary encoder internal measured-size mismatch") res
   forM_ [W.encode W.defaultLimits 8 testRoots,
          W.encodeRootsWithAtoms Structure.termAtomShapes W.defaultLimits 30 8 testRoots] $ \action -> do
     bytes <- encoded action
