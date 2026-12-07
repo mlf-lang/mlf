@@ -77,10 +77,10 @@ allocation = H.withScratch (\directory -> do
  gcDefaults directory binary "gc-api-cap" [] 1 8388608 1
  (,,) spineCode spineOut spineErr <- gcCapture directory binary "gc-spine" [initial]
  H.assert (spineCode == 0 && eqString spineOut "GC spine: captures, result and recursive cycle passed\n" && eqString spineErr "") ("GC spine: " ++ spineOut ++ spineErr)
- S.mapM_ (\mode -> do
-  (,,) code out err <- capture directory ((:) binary ((:) mode [])) ""
+ S.mapM_ (\overrides -> S.mapM_ (\mode -> do
+  (,,) code out err <- capture directory (S.append ((:) "env" overrides) ((:) binary ((:) mode []))) ""
   value <- H.right (J.parse out)
-  H.assert (code == 0 && eqString err "" && V.integer 0 (J.get "constructor_arities" value) == 7 && V.integer 0 (J.get "field_evaluations" value) == 8 && V.integer 0 (J.get "zero_environments" value) == 4100 && V.integer (-1) (J.get "retained_bytes" value) >= 0 && V.integer 4194304 (J.get "retained_bytes" value) < 4194304) "constructor allocation accounting mismatch") (O.words "success no-interior incremental")
+  H.assert (code == 0 && eqString err "" && V.integer 0 (J.get "constructor_arities" value) == 7 && V.integer 0 (J.get "field_evaluations" value) == 8 && V.integer 0 (J.get "zero_environments" value) == 4100 && V.integer (-1) (J.get "retained_bytes" value) >= 0 && V.integer 4194304 (J.get "retained_bytes" value) < 4194304) "constructor allocation accounting mismatch") (O.words "success no-interior incremental")) ((:) [] ((:) ((:) "MLF_NURSERY=0" []) []))
  S.mapM_ (\mode -> check directory binary mode 1 "" ("Runtime: " ++ (if eqString mode "unset-slot" then "invalid environment read" else "invalid constructor descriptor") ++ "\n")) (O.words "negative-tag short overflow unset-slot"))
 collectorFlags :: String -> IO ([] String)
 collectorFlags directory = do
@@ -232,10 +232,24 @@ staticRoots = H.withScratch (\directory -> do
   binary <- compile directory "tests/native/runtime_static_roots.c" macros
   check directory binary "" 0 "runtime static roots: mlf_register_roots and env==NULL closures passed\n" "") profiles)
 
+runNursery :: String -> String -> [] String -> IO ()
+runNursery directory binary overrides = do
+ (,,) code out err <- capture directory (S.append ((:) "env" overrides) ((:) binary [])) ""
+ H.assert (code == 0 && eqString out "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n" && eqString err "") ("runtime nursery mismatch: " ++ showInt code ++ out ++ err)
+
+nursery :: IO ()
+nursery = H.withScratch (\directory -> do
+ binary <- compile directory "tests/native/runtime_nursery.c" []
+ S.mapM_ (\overrides -> runNursery directory binary overrides) ((:) (O.words "MLF_GC_VERIFY=2 MLF_NURSERY_BLOCK_KB=2") ((:) (O.words "MLF_GC_VERIFY=2 MLF_NURSERY_BLOCK_KB=1") ((:) (O.words "MLF_GC_VERIFY=2 MLF_NURSERY_BLOCK_KB=4") ((:) (O.words "MLF_NURSERY=0") []))))
+ let profiles = (:) ((:) "-O0" []) ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DGC_DEBUG_REPLACEMENT" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) [])))
+ S.mapM_ (\macros -> do
+  profileBinary <- compile directory "tests/native/runtime_nursery.c" macros
+  runNursery directory profileBinary (O.words "MLF_GC_VERIFY=1")) profiles)
+
 suite :: [] ((,) String (IO ()))
-suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
+suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_nursery_poison_guard_and_inline_bump" nursery) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)
  ((:) ((,) "test_runtime_constructor_allocation_and_cleanup" allocation)
  ((:) ((,) "test_runtime_constructor_fields_and_update_spines" values)
  ((:) ((,) "test_real_console_raw_input_matches_native_bytes_and_eof" rawConsole)
  ((:) ((,) "test_mlf_counts_every_window_and_distinct_key_in_all_seven_tables" allTables)
- ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) [])))))))))
+ ((:) ((,) "test_mlf_allocates_every_tree_node" allTreeNodes) []))))))))))

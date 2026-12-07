@@ -126,6 +126,7 @@ static MlfValue *stress_tail(MlfEnv *env, MlfValue *ignored) {
 }
 
 static void stress(void) {
+    mlf_register_roots(&kept, &kept + 1);
     size_t before = GC_get_gc_no();
     MlfEnv *env = mlf_env_new(1);
     mlf_env_set(env, 0, number(0));

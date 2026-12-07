@@ -3587,6 +3587,34 @@
       }
     },
     {
+      "id": "harness/runtime-nursery-poison-guard-and-inline-bump",
+      "unit": "harness",
+      "name": "runtime nursery poison guard and inline bump",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_runtime_nursery_poison_guard_and_inline_bump"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
       "id": "harness/runtime-constructor-fields-and-update-spines",
       "unit": "harness",
       "name": "runtime constructor fields and update spines",
