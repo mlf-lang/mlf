@@ -81,7 +81,8 @@ check('required-checks', () => {
       ref:'refs/pull/55/merge',run_id:id,event:{action,...(changed && {label:{name:changed}}),pull_request:{labels:labels.map(name => ({name}))}}});
     const revision = event('synchronize', null, []);
     const baseline = render(workflow.concurrency.group, context(revision));
-    const fastCiJobs = new Set(['metadata', 'native-runtime', 'windows-runtime', 'async-language']);
+    const fastCiJobs = new Set(['metadata', 'ghc-o2', 'native-runtime', 'windows-runtime']);
+    const fastAsyncCiJobs = new Set([...fastCiJobs, 'async-language']);
     const contexts = [
       [revision, true, name === 'ci' ? 'fast' : true],
       [event('opened', null, []), true, name === 'ci' ? 'fast' : true],
@@ -92,7 +93,7 @@ check('required-checks', () => {
       [event('labeled','ci:full',['ci:full']),name==='ci',name==='ci'],
       [event('unlabeled','ci:full',[]),name==='ci',name==='ci' ? 'fast' : false],
       [event('labeled','ci:skip',['ci:skip','ci:full']),true,false],
-      [event('labeled','ci:async-parity',['ci:async-parity']),name==='ci',name==='ci' ? 'fast' : false],
+      [event('labeled','ci:async-parity',['ci:async-parity']),name==='ci',name==='ci' ? 'fast-async' : false],
       [event('unlabeled','ci:async-parity',[]),name==='ci',name==='ci' ? 'fast' : false],
       [event('labeled','documentation',['documentation']),false,false],
       [event('unlabeled','documentation',['ci:async-parity']),false,false],
@@ -109,7 +110,8 @@ check('required-checks', () => {
         return selected({if:condition},{...context(github),needs});
       };
       for (const id of ids) {
-        const expectedRun = runs === 'fast' ? fastCiJobs.has(id) : runs;
+        const expectedRun = runs === 'fast' ? fastCiJobs.has(id)
+          : runs === 'fast-async' ? fastAsyncCiJobs.has(id) : runs;
         assert.equal(eligible(id),expectedRun,name+'/'+id);
         assert.equal(render(job(workflow,id).name,context(github)) === render(job(workflow,id).name,context(revision)), relevant);
       }
@@ -121,13 +123,18 @@ check('required-checks', () => {
     assert.notEqual(render(workflow.concurrency.group,context(event('labeled','docs',['docs'],11))),
       render(workflow.concurrency.group,context(event('unlabeled','docs',[],12))));
   };
-  for (const [name,ids] of [['ci',requiredJobs],['formatter-compatibility',['formatter-compatibility']],
+  for (const [name,ids] of [['ci',requiredJobs],
     ['macos-toolchain',['provenance']],['macos-dependencies',['producer']]]) {
     const workflow = readWorkflow(name);
     verifyRouting(name, workflow, ids); verifyRouting(name,reformatted(workflow),ids);
     const changed = clone(workflow); changed.concurrency.group = '${{ github.ref }}';
     assert.throws(() => verifyRouting(name,changed,ids));
   }
+  const formatter = readWorkflow('formatter-compatibility');
+  assert.equal(formatter.on.pull_request, undefined);
+  assert.deepEqual(formatter.on.push.branches, ['main']);
+  assert.ok(Array.isArray(formatter.on.schedule) && formatter.on.schedule.length === 1);
+  assert.ok('workflow_dispatch' in formatter.on);
   const verifyDependencyArtifact = workflow => {
     const producer = job(workflow,'producer'), consumer = job(workflow,'consumer');
     const upload = actionSteps(producer,'actions/upload-artifact').filter(step => step.with.name === 'pinned-macos-dependency-hashes');

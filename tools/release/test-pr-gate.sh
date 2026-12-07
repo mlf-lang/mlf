@@ -38,8 +38,8 @@ check() {
   checks=$((checks + 1))
   release_pass
 }
-fast_jobs=(metadata native-runtime windows-runtime async-language)
-heavy_jobs=(ghc-o2 backends-suite routine-checks parity-checks lifecycle-checks native native-parity native-lifecycle optimizer frozen-build-benchmark)
+fast_jobs=(metadata ghc-o2 native-runtime windows-runtime)
+heavy_jobs=(async-language backends-suite routine-checks parity-checks lifecycle-checks native native-parity native-lifecycle optimizer frozen-build-benchmark)
 required=("${fast_jobs[@]}" "${heavy_jobs[@]}")
 base=$(printf '%s\n' "${required[@]}" | jq -Rn '[inputs | {key:.,value:{result:"success"}}] | from_entries')
 base=$(jq '
@@ -49,10 +49,13 @@ base=$(jq '
   | .optimizer.outputs={optimizer_stdlib:"stdlib",optimizer_patricia:"patricia",optimizer_graphs:"graphs",optimizer_shapes:"shapes"}
   | (.["routine-checks","parity-checks","lifecycle-checks"].outputs)={verified:"passed"}' <<< "$base")
 fast_base=$(jq '
-  .["ghc-o2","backends-suite","routine-checks","parity-checks","lifecycle-checks","native","native-parity","native-lifecycle","optimizer","frozen-build-benchmark"] = {result:"skipped"}' <<< "$base")
+  .["async-language","backends-suite","routine-checks","parity-checks","lifecycle-checks","native","native-parity","native-lifecycle","optimizer","frozen-build-benchmark"] = {result:"skipped"}' <<< "$base")
+fast_async_base=$(jq '.["async-language"] = {result:"success"}' <<< "$fast_base")
 skipped=$(jq 'map_values({result:"skipped"})' <<< "$base")
 check normal/complete pass "$full_filter" "$base"
-check fast/complete pass "$fast_filter" "$fast_base"
+ASYNC_OPT_IN=false check fast/complete pass "$fast_filter" "$fast_base"
+ASYNC_OPT_IN=true check fast/async-opt-in/complete pass "$fast_filter" "$fast_async_base"
+ASYNC_OPT_IN=true check fast/async-opt-in/skipped fail "$fast_filter" "$fast_base"
 check labeled/complete pass "$skipped_filter" "$skipped"
 for name in "${required[@]}"; do
   for result in failure cancelled skipped pending; do

@@ -43,18 +43,27 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/workflow-tests"
           "$RUNNER_TEMP/workflow-tests/bin/python" -m pip install --disable-pip-version-check -r tools/testing/requirements.txt
           echo "$RUNNER_TEMP/workflow-tests/bin" >> "$GITHUB_PATH"
-      - run: tools/release/check.sh
+      - name: Run fast PR metadata, policy, and provenance checks
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+        run: tools/release/check.sh --fast-pr
+      - name: Run full release metadata and control suites
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+        run: tools/release/check.sh
       - name: Test pinned GHC install-input cleanup guards
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         run: |
           python3 -B tools/testing/run.py python-release-ghc-install-cleanup
           python3 -B tools/testing/run.py python-release-ghc-install-cleanup --python-optimization
       - name: Test backend driver cache verification and recovery
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         run: python3 -B tools/testing/run.py python-testing-driver-cache
       - name: Test builtin generation evidence boundaries
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         run: |
           python3 -B tools/testing/run.py python-shared-generate-builtin-evidence
           python3 -B tools/testing/run.py python-shared-generate-builtin-evidence --python-optimization
       - name: Test query graph verifier versions and attack fixtures
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         run: |
           python3 -B tools/testing/run.py python-shared-query-index
           python3 -B tools/testing/run.py python-shared-query-index --python-optimization
@@ -63,6 +72,7 @@ jobs:
           python3 -B tools/testing/run.py python-crate-query-graph-verify
           python3 -B tools/testing/run.py python-crate-query-graph-verify --python-optimization
       - name: Verify unit evidence with jq 1.8.2
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
         run: |
           set -euo pipefail
           jq --version
@@ -88,9 +98,9 @@ jobs:
           path: .mlf-build/test-framework/
   ghc-o2:
     name: Prepare shared GHC O2${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
-    if: &shared_scope >-
+    if: >-
       (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
-      (github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))) &&
+      (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')) &&
       (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -135,6 +145,17 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
+      - name: Run fast PR compiler, package, and language feature smoke
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+        run: |
+          set -euo pipefail
+          clang -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner"
+          tools/release/pr-smoke-cli.sh "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/fast-pr-smoke/cli"
+          MLF_BUILD_RUNNER="$PWD/.mlf-build/shared-ghc/bin/mlf-build-runner" \
+            tools/release/pr-smoke-packages.sh "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/shared-ghc/bin/mlfpkg" "$PWD/.mlf-build/fast-pr-smoke/packages"
+          python3 -B tools/testing/run.py fast-language-smoke \
+            --report .mlf-build/test-framework/fast-language-smoke.json \
+            -- "$PWD/.mlf-build/shared-ghc/bin/emlf" "$PWD/.mlf-build/fast-pr-smoke/examples"
       - uses: ./.github/actions/shared-ghc-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -160,10 +181,15 @@ jobs:
             .mlf-build/builtin-generation-guard/
             .mlf-build/ghc-install-cleanup.json
             .mlf-build/ghc-cache-restore-*.json
+            .mlf-build/fast-pr-smoke/
+            .mlf-build/test-framework/
   backends-suite:
     name: Prepare shared backend suite${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     needs: ghc-o2
-    if: *shared_scope
+    if: &shared_scope >-
+      (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
+      (github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))) &&
+      (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     outputs:
@@ -1013,7 +1039,7 @@ jobs:
     name: Async interpreter and native parity (${{ matrix.os }})${{ github.event.label && github.event.label.name != 'ci:skip' && github.event.label.name != 'ci:async-parity' && github.event.label.name != 'ci:full' && ' (unrelated label)' || '' }}
     if: >-
       (!github.event.label || github.event.label.name == 'ci:skip' || github.event.label.name == 'ci:async-parity' || github.event.label.name == 'ci:full') &&
-      (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'ci:skip')) &&
+      (github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && (contains(github.event.pull_request.labels.*.name, 'ci:full') || contains(github.event.pull_request.labels.*.name, 'ci:async-parity')))) &&
       (github.event_name != 'workflow_dispatch' || !inputs.windows_runtime_only)
     strategy:
       fail-fast: false
@@ -1243,13 +1269,15 @@ jobs:
         if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:skip') && !contains(github.event.pull_request.labels.*.name, 'ci:full')
         env:
           CHECKS: ${{ toJSON(needs) }}
+          ASYNC_OPT_IN: ${{ contains(github.event.pull_request.labels.*.name, 'ci:async-parity') }}
         run: |
           jq -e '
             keys == ["async-language", "backends-suite", "frozen-build-benchmark", "ghc-o2", "lifecycle-checks", "metadata", "native", "native-lifecycle", "native-parity", "native-runtime", "optimizer", "parity-checks", "routine-checks", "windows-runtime"]
-            and all(."async-language", .metadata, ."native-runtime", ."windows-runtime"; .result == "success")
-            and all(."backends-suite", ."frozen-build-benchmark", ."ghc-o2", ."lifecycle-checks", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks"; .result == "skipped")
+            and all(."ghc-o2", .metadata, ."native-runtime", ."windows-runtime"; .result == "success")
+            and (if env.ASYNC_OPT_IN == "true" then ."async-language".result == "success" else ."async-language".result == "skipped" end)
+            and all(."backends-suite", ."frozen-build-benchmark", ."lifecycle-checks", .native, ."native-lifecycle", ."native-parity", .optimizer, ."parity-checks", ."routine-checks"; .result == "skipped")
           ' <<< "$CHECKS"
-          printf '%s\n' 'Fast PR gate passed (4 fast suites). Full 19-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Fast PR gate passed (GHC build + language smoke, C runtime/ASan, Windows runtime, fast metadata/policy). Full 19-job suite runs in Merge Queue or when labeled ci:full.' >> "$GITHUB_STEP_SUMMARY"
       - name: Require every merge check to succeed
         if: github.event_name != 'pull_request' || (!contains(github.event.pull_request.labels.*.name, 'ci:skip') && contains(github.event.pull_request.labels.*.name, 'ci:full'))
         env:

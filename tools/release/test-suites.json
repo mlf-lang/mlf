@@ -472,9 +472,9 @@
       "release/pr-gate/fast/windows-runtime/pending",
       "release/pr-gate/fast/async-language/failure",
       "release/pr-gate/fast/async-language/cancelled",
-      "release/pr-gate/fast/async-language/skipped",
+      "release/pr-gate/fast/async-language/success",
       "release/pr-gate/fast/async-language/pending",
-      "release/pr-gate/fast/ghc-o2/success",
+      "release/pr-gate/fast/ghc-o2/skipped",
       "release/pr-gate/fast/ghc-o2/failure",
       "release/pr-gate/fast/ghc-o2/cancelled",
       "release/pr-gate/fast/ghc-o2/pending",
@@ -515,7 +515,9 @@
       "release/pr-gate/fast/frozen-build-benchmark/cancelled",
       "release/pr-gate/fast/frozen-build-benchmark/pending",
       "release/pr-gate/fast/empty",
-      "release/pr-gate/fast/additional-job"
+      "release/pr-gate/fast/additional-job",
+      "release/pr-gate/fast/async-opt-in/complete",
+      "release/pr-gate/fast/async-opt-in/skipped"
     ]
   },
   "release-qualification-gate": {

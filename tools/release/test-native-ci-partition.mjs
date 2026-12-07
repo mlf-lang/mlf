@@ -151,9 +151,11 @@ function verifyPartition(value) {
       const fullAllowed = event_name === 'pull_request'
         ? labels.some(l => l.name === 'ci:full')
         : (event_name !== 'workflow_dispatch' || !windows_runtime_only);
-      assert.equal(selected(job(value,'native-runtime'),{github:{event_name,event:{pull_request:{labels}}},inputs:{windows_runtime_only}}),
-        event_name !== 'workflow_dispatch' || !windows_runtime_only);
-      for (const id of ['ghc-o2','native',...preparationRoles.map(role=>role+'-checks'),'optimizer']) {
+      for (const id of ['ghc-o2','native-runtime']) {
+        assert.equal(selected(job(value,id),{github:{event_name,event:{pull_request:{labels}}},inputs:{windows_runtime_only}}),
+          event_name !== 'workflow_dispatch' || !windows_runtime_only);
+      }
+      for (const id of ['native',...preparationRoles.map(role=>role+'-checks'),'optimizer']) {
         assert.equal(selected(job(value,id),{github:{event_name,event:{pull_request:{labels}}},inputs:{windows_runtime_only}}),
           fullAllowed);
       }
@@ -574,11 +576,13 @@ function verifyQualificationEvidence(value) {
 }
 function verifyAggregate(value) {
   const gate=job(value,'pr-gate');
-  const fastNames=new Set(['metadata','windows-runtime','native-runtime','async-language']);
+  const fastNames=new Set(['metadata','ghc-o2','windows-runtime','native-runtime']);
+  const fastAsyncNames=new Set([...fastNames,'async-language']);
   const names=['metadata','ghc-o2','backends-suite',...smokeJobs,'windows-runtime','native-runtime','async-language','frozen-build-benchmark'];
   assert.deepEqual(new Set(list(gate.needs)),new Set(names));
   const modes=[
     ['fast',{event_name:'pull_request',event:{pull_request:{labels:[]}}}],
+    ['fast-async',{event_name:'pull_request',event:{pull_request:{labels:[{name:'ci:async-parity'}]}}}],
     ['full',{event_name:'merge_group',event:{}}],
     ['full',{event_name:'pull_request',event:{pull_request:{labels:[{name:'ci:full'}]}}}],
     ['skipped',{event_name:'pull_request',event:{pull_request:{labels:[{name:'ci:skip'}]}}}],
@@ -590,11 +594,13 @@ function verifyAggregate(value) {
     const execute=results=>{
       const result=spawnSync('/bin/bash',['-e','-c',candidates[0].run],{encoding:'utf8',timeout:5000,
         env:{PATH:process.env.PATH,GITHUB_STEP_SUMMARY:'/dev/null',...Object.fromEntries(
-          Object.entries(candidates[0].env || {}).map(([name,value])=>[name,render(value,{needs:results})]))}});
+          Object.entries(candidates[0].env || {}).map(([name,value])=>[name,render(value,{github,needs:results})]))}});
       assert.equal(result.error,undefined);
       return result.status;
     };
-    const expectedFor=name=>mode==='full'?'success':mode==='skipped'?'skipped':(fastNames.has(name)?'success':'skipped');
+    const expectedFor=name=>mode==='full'?'success':mode==='skipped'?'skipped'
+      :mode==='fast-async'?(fastAsyncNames.has(name)?'success':'skipped')
+      :(fastNames.has(name)?'success':'skipped');
     const good=Object.fromEntries(names.map(name=>[name,{result:expectedFor(name)}]));
     if (mode==='full') {
       for (const [name,numbers] of Object.entries(shardJobs)) good[name].outputs=Object.fromEntries(numbers.map(n=>['shard_'+n,String(n)]));

@@ -130,6 +130,34 @@
     ],
     "exact": true
   },
+  "fast-language-smoke": {
+    "kind": "events",
+    "command": [
+      "python3",
+      "-B",
+      "tools/testing/fast-language-smoke.py"
+    ],
+    "ids": [
+      "fast-language-smoke/pure/identity",
+      "fast-language-smoke/pure/choose-id",
+      "fast-language-smoke/pure/impredicative",
+      "fast-language-smoke/pure/self-application",
+      "fast-language-smoke/pure/let-polymorphism",
+      "fast-language-smoke/pure/partial-annotation",
+      "fast-language-smoke/pure/maybe",
+      "fast-language-smoke/pure/polymorphic-data",
+      "fast-language-smoke/pure/recursive-data",
+      "fast-language-smoke/pure/contextual-instance",
+      "fast-language-smoke/pure/multiparameter",
+      "fast-language-smoke/pure/monad-maybe",
+      "fast-language-smoke/pure/monad-state-do",
+      "fast-language-smoke/io/monad-io",
+      "fast-language-smoke/io/io-hello",
+      "fast-language-smoke/io/modules-main",
+      "fast-language-smoke/runtime-feature-matrix"
+    ],
+    "exact": true
+  },
   "native-async-runtime": {
     "kind": "events",
     "command": [
