@@ -16,6 +16,7 @@ module MLF.CrateNativeCommand
   import qualified Bootstrap.CrateCodegen as CrateCodegen;
   import qualified Bootstrap.NativeCrate as NativeCrate;
   import qualified Bootstrap.LLVM as LLVM;
+  import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.X.Pretty as Pretty;
   import qualified Package.DependencyMode as DependencyMode;
   import qualified Package.NativeArtifact as NativeArtifact;
@@ -49,7 +50,7 @@ module MLF.CrateNativeCommand
     requireResult (do {
       identity <- NativeArtifact.pinText "identity" request;
       contract <- NativeArtifact.pinText "contract" request;
-      Right ((,,) identity contract (J.getObject "checked_closure" request))
+      Right ((,,,) identity contract (J.getObject "checked_closure" request) (J.get "direct_providers" request))
     })
   };
   nativeContractHeader owner identity = J.object [
@@ -61,11 +62,100 @@ module MLF.CrateNativeCommand
     bindings rows = J.array (L.mapIndexed binding rows);
     tag ((,) name ((,) index arity)) = J.object [
       (,) "name" (J.str name), (,) "tag" (J.num index), (,) "arity" (J.num arity)];
-    header = nativeContractHeader (NativeCrate.contractCrate contract) (NativeCrate.contractIdentity contract)
-  } in J.set "status" (J.str "eligible")
-    (J.set "constructor_tags" (J.array (L.map tag (NativeCrate.contractTags contract)))
-      (J.set "imports" (bindings (NativeCrate.contractImports contract))
-        (J.set "exports" (bindings (NativeCrate.contractExports contract)) header)));
+    directWorker dw = J.object [
+      (,) "slot" (J.num (Codegen.directExportSlot dw)),
+      (,) "arity" (J.num (Codegen.directExportArity dw)),
+      (,) "strict_order" (J.array (L.map J.num (Codegen.directExportStrictOrder dw)))];
+    directImport (NativeCrate.DirectImportUse crate depId slot impSlot arity order) = J.object [
+      (,) "crate" (J.str crate), (,) "identity" (J.str depId),
+      (,) "slot" (J.num slot), (,) "import_slot" (J.num impSlot),
+      (,) "arity" (J.num arity), (,) "strict_order" (J.array (L.map J.num order))];
+    header = nativeContractHeader (NativeCrate.contractCrate contract) (NativeCrate.contractIdentity contract);
+    base = J.set "status" (J.str "eligible")
+      (J.set "constructor_tags" (J.array (L.map tag (NativeCrate.contractTags contract)))
+        (J.set "imports" (bindings (NativeCrate.contractImports contract))
+          (J.set "exports" (bindings (NativeCrate.contractExports contract)) header)));
+    workers = NativeCrate.contractDirectWorkers contract;
+    directImports = NativeCrate.contractDirectImports contract;
+    withWorkers = if L.null workers then base else J.set "direct_workers" (J.array (L.map directWorker workers)) base
+  } in if L.null directImports then withWorkers
+    else J.set "direct_imports" (J.array (L.map directImport directImports)) withWorkers;
+  parseNatural :: J.Json -> Either String Int;
+  parseNatural value = case value of {
+    J.Number text -> if stringLength text > 0 && stringLength text < 11 &&
+      L.all (\i -> let { c = stringCodeAt text i } in c >= 48 && c <= 57) (L.range 0 (stringLength text - 1))
+      then Right (readInt text) else Left "invalid natural number in direct worker metadata";
+    _ -> Left "expected natural number in direct worker metadata"
+  };
+  parseStrictOrder :: Int -> J.Json -> Either String ([] Int);
+  parseStrictOrder arity value = case value of {
+    J.Array items -> do {
+      indices <- L.traverseEither parseNatural items;
+      L.ensure (L.all (\i -> i < arity) indices &&
+        L.length indices == L.length (L.nubBy (\a b -> a == b) indices))
+        "invalid direct worker strict_order";
+      Right indices
+    };
+    _ -> Left "invalid direct worker strict_order"
+  };
+  parseDirectProviders :: J.Json -> Either String (Map String NativeCrate.DirectProviderWorker);
+  parseDirectProviders value = case value of {
+    J.Null -> Right SourceMap.empty;
+    J.Array providers -> let {
+      parseWorker crate depId row = do {
+        key <- NativeArtifact.pinText "key" row;
+        slot <- parseNatural (J.get "slot" row);
+        arity <- parseNatural (J.get "arity" row);
+        L.ensure (arity >= 1) "invalid direct worker arity";
+        order <- parseStrictOrder arity (J.get "strict_order" row);
+        Right ((,) key (NativeCrate.DirectProviderWorker crate depId slot arity order))
+      };
+      parseProvider row = do {
+        crate <- NativeArtifact.pinText "crate_id" row;
+        depId <- NativeArtifact.pinText "identity" row;
+        L.ensure (CrateCodegen.validDigest depId) "invalid direct provider identity";
+        case J.get "workers" row of {
+          J.Array ws -> L.traverseEither (parseWorker crate depId) ws;
+          _ -> Left "invalid direct provider workers"
+        }
+      }
+    } in do {
+      groups <- L.traverseEither parseProvider providers;
+      Right (SourceMap.fromList compareString (L.concat groups))
+    };
+    _ -> Left "invalid direct_providers array"
+  };
+  parseDirectWorkers :: J.Json -> Either String ([] Codegen.DirectWorkerExport);
+  parseDirectWorkers saved = case J.get "direct_workers" saved of {
+    J.Null -> Right [];
+    J.Array rows -> L.traverseEither (\row -> do {
+      slot <- parseNatural (J.get "slot" row);
+      arity <- parseNatural (J.get "arity" row);
+      L.ensure (arity >= 1) "invalid direct worker arity";
+      order <- parseStrictOrder arity (J.get "strict_order" row);
+      Right (Codegen.DirectWorkerExport slot arity order)
+    }) rows;
+    _ -> Left "invalid direct_workers array"
+  };
+  parseDirectImports :: J.Json -> Either String ([] NativeCrate.DirectImportUse);
+  parseDirectImports saved = case J.get "direct_imports" saved of {
+    J.Null -> Right [];
+    J.Array rows -> L.traverseEither (\row -> do {
+      crate <- NativeArtifact.pinText "crate" row;
+      depId <- NativeArtifact.pinText "identity" row;
+      L.ensure (CrateCodegen.validDigest depId) "invalid direct import identity";
+      slot <- parseNatural (J.get "slot" row);
+      impSlot <- parseNatural (J.get "import_slot" row);
+      arity <- parseNatural (J.get "arity" row);
+      L.ensure (arity >= 1) "invalid direct import arity";
+      order <- case J.get "strict_order" row of {
+        J.Null -> Right [];
+        other -> parseStrictOrder arity other
+      };
+      Right (NativeCrate.DirectImportUse crate depId slot impSlot arity order)
+    }) rows;
+    _ -> Left "invalid direct_imports array"
+  };
   -- A package build already pins these exact implementation bytes in its
   -- native cache key. Old requests keep their header-only behavior.
   maxNonTailUnfoldingBytes :: Int;
@@ -170,7 +260,7 @@ module MLF.CrateNativeCommand
   };
   -- Bind a one-use retained emission to the very same checked files used by
   -- native admission. Only the newly produced root is relocated on publication.
-  recordedLibraryProof report metadata rows supplied = do {
+  recordedLibraryProof report metadata rows supplied providers = do {
     inputs <- ioBind (NativeArtifact.producerInputsFor J.empty rows) requireResult;
     case L.lookup eqString metadata inputs of {
       Nothing -> fatal "missing retained library root";
@@ -183,18 +273,27 @@ module MLF.CrateNativeCommand
             then ioReturn () else fatal "explicit pin does not match the retained library closure";
           _ -> fatal "invalid retained library pin map"
         };
-        J.write report (J.object [(,) "root" (J.str metadata), (,) "checked_closure" closure]);
+        let { base = J.object [(,) "root" (J.str metadata), (,) "checked_closure" closure] };
+        saved <- case providers of {
+          J.Null -> ioReturn base;
+          _ -> do {
+            digest <- ioBind (byteArrayFromString (J.render providers)) byteArrayDigest;
+            ioReturn (J.set "direct_providers_sha256" (J.str digest) base)
+          }
+        };
+        J.write report saved;
         ioReturn closure
       }
     }
   };
   emitLibrary file = emitLibraryUsing (CrateCodegen.loadNativeFile file);
-  emitLibraryUsing load identity report proof = do {
+  emitLibraryUsing load identity report proof providersJson = do {
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
+    providers <- requireResult (parseDirectProviders providersJson);
     (,) rows root <- ioBind load requireResult;
     let { owner = Artifact.crateId (Artifact.objectInterface root) };
     templates <- loadUnfoldings proof SourceMap.empty rows root;
-    result <- requireResult (NativeCrate.emitLibraryWithUnfoldings templates identity (L.map L.snd rows) root);
+    result <- requireResult (NativeCrate.emitLibraryWithDirect templates providers identity (L.map L.snd rows) root);
     case result of {
       Left reason -> do {
         J.write report (J.set "status" (J.str "unsupported")
@@ -271,14 +370,25 @@ module MLF.CrateNativeCommand
           findPin crate = SourceMap.lookup compareString crate byCrate;
           request pin = let { contract = NativeArtifact.pinnedContract pin;
                               keys = L.either (\_ -> []) (\saved -> L.map (J.getText "key" "")
-                                (J.values (J.get "imports" saved))) contract } in
-            (,,) (NativeArtifact.pinnedCrate pin) (NativeArtifact.pinnedIdentity pin) keys;
+                                (J.values (J.get "imports" saved))) contract;
+                              directWorkers = L.either (\_ -> []) L.id (L.bindEither contract parseDirectWorkers);
+                              directImports = L.either (\_ -> []) L.id (L.bindEither contract parseDirectImports) } in
+            (,,,) (NativeArtifact.pinnedCrate pin) (NativeArtifact.pinnedIdentity pin) keys
+              ((,) directWorkers directImports);
           requests = L.map request pins;
+          stripDirect value = case value of {
+            J.Object rows -> J.Object (L.filter (\((,) k _) ->
+              L.not (eqString k "direct_workers" || eqString k "direct_imports")) rows);
+            other -> other
+          };
           verify expected = case findPin (NativeCrate.contractCrate expected) of {
             Nothing -> Left "missing native provider pin";
             Just pin -> do {
               contract <- NativeArtifact.pinnedContract pin;
-              L.ensure (J.equal contract (nativeContract expected)) "native producer contract differs from checked interface layouts"
+              _ <- parseDirectWorkers contract;
+              _ <- parseDirectImports contract;
+              L.ensure (J.equal (stripDirect contract) (stripDirect (nativeContract expected)))
+                "native producer contract differs from checked interface layouts"
             }
           };
           -- A combined ABI failure may admit several fallback choices. Load
@@ -308,7 +418,7 @@ module MLF.CrateNativeCommand
             }
           };
           run bodies loadedCrates = do {
-            case NativeCrate.emitProgramFromInterfaces templates verify requests headers bodies root of {
+            case NativeCrate.emitProgramFromInterfacesWithDirect templates verify requests headers bodies root of {
               Left message -> ioReturn (Left message);
               Right step -> case step of {
               Right ((,) chunks decisions) -> do {

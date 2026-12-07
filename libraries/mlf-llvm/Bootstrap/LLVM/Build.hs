@@ -21,19 +21,40 @@ module Bootstrap.LLVM.Build where {
   data Scalar = Boxed String | Floating String;
   data NativeMode = General | UnboxedDouble | NonnegativeInt | SmallIndex;
   data WorkerEscapes = WorkerEscapes IntSet IntSet IntSet;
+  data DirectWorker = DirectWorker String Int ([] Int);
+  directWorkerSymbol :: DirectWorker -> String;
+  directWorkerSymbol (DirectWorker symbol _ _) = symbol;
+  directWorkerArity :: DirectWorker -> Int;
+  directWorkerArity (DirectWorker _ arity _) = arity;
+  directWorkerStrictOrder :: DirectWorker -> [] Int;
+  directWorkerStrictOrder (DirectWorker _ _ order) = order;
   data StaticBindings = NoStaticBindings
-    | StaticBindings IntSet (IntMap String) (IntMap ((,) String Int));
+    | StaticBindings IntSet (IntMap String) (IntMap ((,) String Int))
+      (IntMap DirectWorker) (IntMap ([] ((,) Int Int)));
   staticBindingsFrom :: IntMap String -> IntMap ((,) String Int) -> StaticBindings;
-  staticBindingsFrom globals factories =
-    if IM.null globals && IM.null factories then NoStaticBindings
+  staticBindingsFrom globals factories = staticBindingsWithDirect globals factories IM.empty IM.empty;
+  staticBindingsWithDirect :: IntMap String -> IntMap ((,) String Int) ->
+    IntMap DirectWorker -> IntMap ([] ((,) Int Int)) -> StaticBindings;
+  staticBindingsWithDirect globals factories direct fallbacks =
+    if IM.null globals && IM.null factories && IM.null direct && IM.null fallbacks then NoStaticBindings
     else StaticBindings
-      (IS.union (IS.fromList (IM.keys globals)) (IS.fromList (IM.keys factories)))
+      (IS.union (IS.fromList (IM.keys globals))
+        (IS.union (IS.fromList (IM.keys factories)) (IS.fromList (IM.keys direct))))
       globals
-      factories;
+      factories
+      direct
+      fallbacks;
   staticExcludedSet :: StaticBindings -> IntSet;
   staticExcludedSet bindings = case bindings of {
     NoStaticBindings -> IS.empty;
-    StaticBindings excluded _ _ -> excluded
+    StaticBindings excluded _ _ _ _ -> excluded
+  };
+  directWorkerDemandsFrom :: StaticBindings -> IntMap ((,) Int ([] Int));
+  directWorkerDemandsFrom bindings = case bindings of {
+    NoStaticBindings -> IM.empty;
+    StaticBindings _ _ _ direct _ ->
+      if IM.null direct then IM.empty
+      else IM.map (\dw -> (,) (directWorkerArity dw) (directWorkerStrictOrder dw)) direct
   };
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
@@ -76,13 +97,35 @@ module Bootstrap.LLVM.Build where {
   lookupStaticGlobal :: Output -> XName -> Maybe String;
   lookupStaticGlobal state name = case staticBindings state of {
     NoStaticBindings -> Nothing;
-    StaticBindings _ globals _ -> if IM.null globals then Nothing else IM.lookup (O.nameId name) globals
+    StaticBindings _ globals _ _ _ -> if IM.null globals then Nothing else IM.lookup (O.nameId name) globals
   };
   lookupCrateFactory :: Output -> XName -> Maybe ((,) String Int);
   lookupCrateFactory state name = case staticBindings state of {
     NoStaticBindings -> Nothing;
-    StaticBindings _ _ factories -> if IM.null factories then Nothing else IM.lookup (O.nameId name) factories
+    StaticBindings _ _ factories _ _ -> if IM.null factories then Nothing else IM.lookup (O.nameId name) factories
   };
+  lookupDirectWorker :: Output -> XName -> Maybe DirectWorker;
+  lookupDirectWorker state name = case staticBindings state of {
+    NoStaticBindings -> Nothing;
+    StaticBindings _ _ _ direct _ -> if IM.null direct then Nothing else IM.lookup (O.nameId name) direct
+  };
+  lookupFactoryFallbacks :: Output -> XName -> [] ((,) Int Int);
+  lookupFactoryFallbacks state name = case staticBindings state of {
+    NoStaticBindings -> [];
+    StaticBindings _ _ _ _ fallbacks ->
+      if IM.null fallbacks then [] else IM.findWithDefault [] (O.nameId name) fallbacks
+  };
+  directWorkerDemands :: Output -> IntMap ((,) Int ([] Int));
+  directWorkerDemands state = directWorkerDemandsFrom (staticBindings state);
+  directWorkerDeclaration :: String -> Int -> String;
+  directWorkerDeclaration symbol arity =
+    "declare ptr " ++ symbol ++ "(" ++ L.intercalate ", " (L.replicate arity "ptr") ++ ")";
+  recordDirectWorkerCall :: String -> Int -> Build ();
+  recordDirectWorkerCall symbol arity = let {
+    decl = directWorkerDeclaration symbol arity
+  } in modify (\state -> let { known = workers state } in
+    if S.member compareString decl known then state
+    else withWorkers (S.insert compareString decl known) state);
   data CaseDispatch = SingleCase | HeapCases | ImmediateCases | BinaryCase Int Int;
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
   data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
@@ -293,7 +336,7 @@ module Bootstrap.LLVM.Build where {
   scopeNames :: StaticBindings -> FunctionScope -> XName -> XErased -> [] XName;
   scopeNames bindings (FunctionScope fs names _) binder body = case bindings of {
     NoStaticBindings -> S.toList (A.lambdaNeeded fs names binder body);
-    StaticBindings excluded _ _ -> S.toList (A.lambdaNeededExcluding excluded fs names binder body)
+    StaticBindings excluded _ _ _ _ -> S.toList (A.lambdaNeededExcluding excluded fs names binder body)
   };
   scopeNames bindings (PaddedWorkerScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (StaticScope _ scope) binder body = scopeNames bindings scope binder body;
@@ -577,12 +620,23 @@ module Bootstrap.LLVM.Build where {
          value <- body;
          emit ("  ret " ++ (ty ++ (" " ++ value)))
        });
+  publicDefinition :: String -> [] String -> Build String -> Build ();
+  publicDefinition name args body =
+    publicDefinitionBody name args
+      (do {
+         value <- body;
+         emit ("  ret ptr " ++ value)
+       });
+  publicDefinitionBody :: String -> [] String -> Build () -> Build ();
+  publicDefinitionBody name args body = definitionBodyWithLinkage "define " False "ptr" name args body;
   definitionBody :: String -> [] String -> Build () -> Build ();
   definitionBody name args body = definitionBodyTyped "ptr" name args body;
   definitionBodyTyped :: String -> String -> [] String -> Build () -> Build ();
   definitionBodyTyped = definitionBodyWithPolicy False;
   definitionBodyWithPolicy :: Bool -> String -> String -> [] String -> Build () -> Build ();
-  definitionBodyWithPolicy keepWorker ty name args body =
+  definitionBodyWithPolicy = definitionBodyWithLinkage "define private ";
+  definitionBodyWithLinkage :: String -> Bool -> String -> String -> [] String -> Build () -> Build ();
+  definitionBodyWithLinkage linkage keepWorker ty name args body =
     do {
       saved <- get;
       modify
@@ -612,7 +666,7 @@ module Bootstrap.LLVM.Build where {
         bodyChunks = appendLines (framePrologue captures) (appendLines workerCode ["}\n"]);
         text =
           concatStringList
-            ((:) "define private "
+            ((:) linkage
                ((:) ty
                   ((:) " "
                      ((:) name

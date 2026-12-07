@@ -67,6 +67,13 @@ module Bootstrap.LLVM.Codegen where {
   generateWithWorkerAliases :: (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
   generateWithWorkerAliases = generateWorkerProgram False;
+  data DirectWorkerExport = DirectWorkerExport Int Int ([] Int);
+  directExportSlot :: DirectWorkerExport -> Int;
+  directExportSlot (DirectWorkerExport slot _ _) = slot;
+  directExportArity :: DirectWorkerExport -> Int;
+  directExportArity (DirectWorkerExport _ arity _) = arity;
+  directExportStrictOrder :: DirectWorkerExport -> [] Int;
+  directExportStrictOrder (DirectWorkerExport _ _ order) = order;
   -- Only prepared checked terms have canonical binders. Raw clients keep their
   -- established erased-term lowering and their original worker symbol policy.
   generatePreparedProgram :: Bool -> Set String -> Map String ((,) Int Int) ->
@@ -75,15 +82,28 @@ module Bootstrap.LLVM.Codegen where {
   generatePreparedProgramWithStatic :: StaticBindings -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
   generatePreparedProgramWithStatic static = generateWorkerProgramWithStatic static True recursiveWorkerAliases;
+  generatePreparedProgramWithDirect :: StaticBindings -> String -> [] ((,) Int XName) ->
+    Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
+    XErased -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+  generatePreparedProgramWithDirect static prefix exportSlots =
+    generateWorkerProgramWithDirect static prefix exportSlots True recursiveWorkerAliases;
   generateWorkerProgram :: Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
   generateWorkerProgram = generateWorkerProgramWithStatic NoStaticBindings;
   generateWorkerProgramWithStatic :: StaticBindings -> Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
   generateWorkerProgramWithStatic static chains aliases closed names cs plans term =
+    L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
+      (generateWorkerProgramWithDirect static "" [] chains aliases closed names cs plans term);
+  generateWorkerProgramWithDirect :: StaticBindings -> String -> [] ((,) Int XName) ->
+    Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+  generateWorkerProgramWithDirect static directPrefix directExports chains aliases closed names cs plans term =
     let {
       excluded = staticExcludedSet static;
-      fs = A.analyzeExcluding excluded term
+      directDemands = directWorkerDemandsFrom static;
+      fs = A.analyzeWithDirect excluded directDemands term
     } in
     let {
       ks = K.kernels fs
@@ -114,11 +134,18 @@ module Bootstrap.LLVM.Codegen where {
                    else output;
           canonical = aliases output;
           planned = if chains then withWorkerPadding (workerTailPadding output canonical) policy else policy;
-          initial = withCallbacks (workerSymbols canonical) planned } in
-    case runBuild (callback [] Nothing term) initial of {
+          initial = withCallbacks (workerSymbols canonical) planned;
+          run = do {
+            entry <- callback [] Nothing term;
+            exported <- if eqString directPrefix "" || L.null directExports then cgPure []
+              else emitDirectWorkerExports directPrefix directExports;
+            cgPure ((,) entry exported)
+          } } in
+    case runBuild run initial of {
       Left error -> Left error;
-      Right ((,) entry out) -> let {
+      Right ((,) ((,) entry exported) out) -> let {
         needs symbol = S.member compareString symbol (workers out);
+        usedDirect = S.filter (startsWith "declare ptr @mlf_crate_") (workers out);
         clearDeclaration = if needs clearSlotsIntrinsic
           then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
         copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
@@ -128,7 +155,7 @@ module Bootstrap.LLVM.Codegen where {
         needsBump32 = needsClosureInline || needs "@mlf.closure.multi.inline" ||
           needs "@mlf.thunk.inline" || needsApplicationInline;
         needsClosureAllocate = L.any (\w -> needs (closureCaptureHelper w)) (L.range 2 compactClosureWidth);
-        support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs,
+        support = L.concat [clearDeclaration, copyDeclaration, S.toList usedDirect, constructorDefinitions needs,
           bump32Definition needsBump32, closureInlineDefinition needsClosureInline,
           closureMultiInlineDefinition (needs "@mlf.closure.multi.inline"),
           thunkInlineDefinition (needs "@mlf.thunk.inline"),
@@ -139,7 +166,7 @@ module Bootstrap.LLVM.Codegen where {
           if needs forcedApplicationSymbol then forcedApplicationDefinition else []]
       } in
         Right
-          ((,) entry
+          ((,,,) entry
              (L.concat
                 ((:) ((:) "declare ptr @mlf_thunk_new(ptr, i64)"
                         ((:) "declare ptr @mlf_closure_new(ptr, i64)" runtimeDeclarations))
@@ -147,8 +174,60 @@ module Bootstrap.LLVM.Codegen where {
                       support
                       aliasMetadata
                       (L.reverse (constants out))
-                      (L.reverse (definitions out))))))
+                      (L.reverse (definitions out)))))
+             exported
+             usedDirect)
     };
+  emitDirectWorkerExports :: String -> [] ((,) Int XName) -> Build ([] DirectWorkerExport);
+  emitDirectWorkerExports prefix entries = let {
+    emitOne acc ((,) slot name) = do {
+      state <- get;
+      case M.lookup O.compareName name (functions state) of {
+        Nothing -> cgPure acc;
+        Just f -> let {
+          params = A.parameters f;
+          arity = L.length params
+        } in if L.not (L.null (A.captures f)) || arity <= 0 then cgPure acc else do {
+          let {
+            paramIdx = M.fromList O.compareName (L.zip params (L.range 0 (arity - 1)));
+            resolved = L.mapM (\p -> M.lookup O.compareName p paramIdx) (A.entryOrder f);
+            order = case resolved of {
+              Just indices -> if L.length indices == IS.size (IS.fromList indices) then indices else [];
+              Nothing -> []
+            };
+            allStrict = L.length order == L.length (A.entryOrder f);
+            canDirectMustTail = allStrict &&
+              L.not (S.member O.compareName name (numericKernels state)) &&
+              L.not (M.member O.compareName name (resultPlans state)) &&
+              L.not (M.member O.compareName name (producerPlans state)) &&
+              workerPadding state (O.nameId name) == 0;
+            symbol = "@" ++ prefix ++ "_w_" ++ showInt slot;
+            paramRegs = L.map (\i -> "%p" ++ showInt i) (L.range 0 (arity - 1));
+            formals = L.map pointer paramRegs
+          };
+          if canDirectMustTail then do {
+            target <- worker name f;
+            publicDefinitionBody symbol formals (do {
+              value <- mustTailPointer target (L.map pointer paramRegs);
+              emit ("  ret ptr " ++ value)
+            })
+          } else do {
+            let {
+              strictSet = IS.fromList order;
+              scope = M.fromList O.compareName (L.zipWith
+                (\((,) idx p) reg -> (,) p (CGBinding reg (IS.member idx strictSet)))
+                (L.zip (L.range 0 (arity - 1)) params) paramRegs)
+            };
+            publicDefinition symbol formals (invoke scope name f (L.map XEVar params))
+          };
+          cgPure ((:) (DirectWorkerExport slot arity order) acc)
+        }
+      }
+    }
+  } in do {
+    reversed <- L.foldM emitOne [] entries;
+    cgPure (L.reverse reversed)
+  };
   lookupName :: Map XName CGBinding -> XName -> Build CGBinding;
   lookupName scope name =
     case M.lookup O.compareName name scope of {
@@ -1860,8 +1939,11 @@ module Bootstrap.LLVM.Codegen where {
           Just ((,) _ arity) ->
             if L.length args == arity then cgPure Nothing
             else failure "LLVM unsaturated crate factory";
-          Nothing -> case M.lookup O.compareName n (functions state) of {
-            Nothing -> prepare (L.length args); Just f -> offer (L.length (A.parameters f))
+          Nothing -> case lookupDirectWorker state n of {
+            Just dw -> offer (directWorkerArity dw);
+            Nothing -> case M.lookup O.compareName n (functions state) of {
+              Nothing -> prepare (L.length args); Just f -> offer (L.length (A.parameters f))
+            }
           }
         }
       };
@@ -2037,15 +2119,31 @@ module Bootstrap.LLVM.Codegen where {
   emitDemandedLet :: forall a. Maybe A.LetDemands -> Map XName A.WorkerFunction ->
     Map XName CGBinding -> XName -> XErased -> XErased ->
     (Maybe A.LetDemands -> Map XName CGBinding -> XErased -> Build a) -> Build a;
-  emitDemandedLet pending fs scope binder rhs body continue = let {
-    demands = case pending of { Just saved -> saved; Nothing -> A.letBodyDemands fs body }
-  } in case demands of { A.LetDemands entry rest -> do {
-    known <- gets forcedValues;
-    -- Skip only earlier forces that succeeded on this dominating path.
-    let { strict = nextDemandIs scope known binder (A.demandNames entry) };
-    value <- if strict then evaluate scope rhs else thunk scope rhs;
-    continue rest (M.insert O.compareName binder (CGBinding value strict) scope) body
-  } };
+  emitDemandedLet pending fs scope binder rhs body continue = do {
+    state <- get;
+    let {
+      demands = case pending of {
+        Just saved -> saved;
+        Nothing -> A.letBodyDemandsWith (directWorkerDemands state) fs body
+      };
+      isFactory = case O.applications rhs of {
+        (,) (XEVar n) args -> case lookupCrateFactory state n of {
+          Just ((,) _ arity) -> L.length args == arity;
+          Nothing -> False
+        };
+        _ -> False
+      }
+    };
+    case demands of { A.LetDemands entry rest -> do {
+      known <- gets forcedValues;
+      -- Skip only earlier forces that succeeded on this dominating path.
+      -- Crate factories only register roots and store unforced thunks; initializing
+      -- them in dependency order ensures direct cross-crate workers see ready globals.
+      let { strict = isFactory || nextDemandIs scope known binder (A.demandNames entry) };
+      value <- if strict then evaluate scope rhs else thunk scope rhs;
+      continue rest (M.insert O.compareName binder (CGBinding value strict) scope) body
+    } }
+  };
   thunk :: Map XName CGBinding -> XErased -> Build String;
   thunk scope expression =
     case expression of {
@@ -3221,8 +3319,9 @@ module Bootstrap.LLVM.Codegen where {
     env <- environment scope captures;
     call "@mlf_native_io_value" (args2 (pointer name) (pointer env))
   };
-  emitCrateFactoryInit :: Map XName CGBinding -> String -> Int -> [] XErased -> Build String;
-  emitCrateFactoryInit scope prefix arity args = do {
+  emitCrateFactoryInit :: Map XName CGBinding -> XName -> String -> Int -> [] XErased -> Build String;
+  emitCrateFactoryInit scope factoryName prefix arity args = do {
+    fallbacks <- gets (\state -> lookupFactoryFallbacks state factoryName);
     let {
       arrTy = "[" ++ showInt arity ++ " x ptr]";
       invokeInit localScope = do {
@@ -3232,6 +3331,13 @@ module Bootstrap.LLVM.Codegen where {
           slot <- result ("getelementptr inbounds " ++ arrTy ++ ", ptr " ++ buf ++ ", i64 0, i64 " ++ showInt index);
           emit ("  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8")
         }) (L.zip (L.range 0 (arity - 1)) values);
+        L.mapM_ (\((,) importSlot fallbackIdx) -> case L.at importSlot values of {
+          Nothing -> failure "LLVM invalid direct fallback import slot";
+          Just value -> do {
+            fbSlot <- result ("getelementptr ptr, ptr @mlf_direct_fallback, i64 " ++ showInt fallbackIdx);
+            emit ("  store ptr " ++ value ++ ", ptr " ++ fbSlot ++ ", align 8")
+          }
+        }) fallbacks;
         call ("@" ++ prefix ++ "_init") (args1 (pointer buf))
       }
     };
@@ -3249,6 +3355,23 @@ module Bootstrap.LLVM.Codegen where {
       call code (args2 (pointer env) "ptr null")
     }
   };
+  invokeDirectWorker :: Map XName CGBinding -> DirectWorker -> [] XErased -> Build String;
+  invokeDirectWorker scope dw args = do {
+    let { sym = directWorkerSymbol dw; arity = directWorkerArity dw; order = directWorkerStrictOrder dw };
+    recordDirectWorkerCall sym arity;
+    prepared <- L.foldM (\known idx -> case L.at idx args of {
+      Nothing -> failure "LLVM invalid direct worker strict index";
+      Just argument -> do {
+        value <- evaluate scope argument;
+        cgPure (IM.insert idx value known)
+      }
+    }) IM.empty order;
+    values <- L.mapM (\((,) idx argument) -> case IM.lookup idx prepared of {
+      Just value -> cgPure value;
+      Nothing -> thunk scope argument
+    }) (L.zip (L.range 0 (arity - 1)) args);
+    call sym (L.map pointer values)
+  };
   application :: Map XName CGBinding -> XErased -> Build String;
   -- Checked Bool values in WHNF use the canonical immediates 2 and 6.
   application scope expression =
@@ -3260,15 +3383,22 @@ module Bootstrap.LLVM.Codegen where {
           case lookupCrateFactory state n of {
             Just ((,) prefix arity) ->
               if L.length args == arity
-              then emitCrateFactoryInit scope prefix arity args
+              then emitCrateFactoryInit scope n prefix arity args
               else failure "LLVM unsaturated crate factory";
             Nothing ->
-              case M.lookup O.compareName n fs of {
-                Just f ->
-                  if (L.length args == L.length (A.parameters f))
-                  then invoke scope n f args
+              case lookupDirectWorker state n of {
+                Just dw ->
+                  if L.length args == directWorkerArity dw
+                  then invokeDirectWorker scope dw args
                   else genericApplication scope expression;
-                Nothing -> genericApplication scope expression
+                Nothing ->
+                  case M.lookup O.compareName n fs of {
+                    Just f ->
+                      if (L.length args == L.length (A.parameters f))
+                      then invoke scope n f args
+                      else genericApplication scope expression;
+                    Nothing -> genericApplication scope expression
+                  }
               }
           };
         (,) (XEPrimitive PIfThenElse) ((:) c ((:) a ((:) b []))) ->
@@ -3550,16 +3680,20 @@ module Bootstrap.LLVM.Codegen where {
       (,) head args ->
         if L.null args then ordinaryGenericApplication scope expression
         else do {
-          fs <- gets functions;
+          state <- get;
           let {
+            fs = functions state;
             splitArity arity =
               if arity > 0 && L.length args > arity
               then (,) (L.foldl XEApp head (L.take arity args)) (L.drop arity args)
               else (,) head args;
             plan = case head of {
-              XEVar n -> case M.lookup O.compareName n fs of {
-                Just f -> splitArity (L.length (A.parameters f));
-                Nothing -> (,) head args
+              XEVar n -> case lookupDirectWorker state n of {
+                Just dw -> splitArity (directWorkerArity dw);
+                Nothing -> case M.lookup O.compareName n fs of {
+                  Just f -> splitArity (L.length (A.parameters f));
+                  Nothing -> (,) head args
+                }
               };
               XEPrimitive p -> splitArity (P.primitiveArity p);
               _ -> (,) head args
