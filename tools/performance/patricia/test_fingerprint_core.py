@@ -189,8 +189,12 @@ class QualificationControls(unittest.TestCase):
             self.stages.append('actual-separate')
             return {'only_Separate_recompiled': True}
 
-        self.probe = self.enterContext(patch.object(fingerprint, 'run_probe', side_effect=probe))
-        self.separate = self.enterContext(patch.object(fingerprint, 'run_separate', side_effect=separate))
+        p_probe = patch.object(fingerprint, 'run_probe', side_effect=probe)
+        p_separate = patch.object(fingerprint, 'run_separate', side_effect=separate)
+        self.probe = p_probe.start()
+        self.addCleanup(p_probe.stop)
+        self.separate = p_separate.start()
+        self.addCleanup(p_separate.stop)
 
     def qualify(self, planned):
         return fingerprint.qualify(self.guard, self.source, self.producer, self.out,

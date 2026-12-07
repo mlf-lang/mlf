@@ -346,108 +346,19 @@
     },
     "exact": true
   },
-  "patricia-design": {
+  "patricia-controls": {
     "command": [
       "python3",
       "-B",
-      "tools/performance/patricia/run_design_controls.py"
+      "tools/performance/patricia/run_suite.py"
     ],
     "kind": "receipt",
-    "prefix": "patricia-design/",
+    "prefix": "patricia-controls/",
     "receipt": {
       "output": "--output",
       "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-file-controls": {
-    "kind": "receipt",
-    "prefix": "patricia-file-controls/",
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_file_controls.py"
-    ],
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-fingerprint": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_fingerprint.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-fingerprint/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "file": "checks/receipt.json",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-focused": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_controls.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-focused/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-integrated": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_integrated.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-integrated/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
-      "plan": "planned_checks"
-    },
-    "exact": true,
-    "list_args": [
-      "--framework-list"
-    ]
-  },
-  "patricia-native": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/run_native.py"
-    ],
-    "kind": "receipt",
-    "prefix": "patricia-native/",
-    "receipt": {
-      "output": "--output",
-      "cases": "checks",
+      "id": "id",
+      "verdict": "passed",
       "plan": "planned_checks"
     },
     "exact": true,
@@ -543,74 +454,20 @@
     "prefix": "python-map-policy-prepare-map-policy/",
     "exact": true
   },
-  "python-patricia-adapters": {
+  "python-patricia": {
     "command": [
       "python3",
       "-B",
-      "tools/performance/patricia/test_runtime_adapters.py"
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "tools/performance/patricia",
+      "-t",
+      "tools/performance/patricia"
     ],
     "kind": "unittest",
-    "prefix": "python-patricia-adapters/",
-    "exact": true
-  },
-  "python-patricia-design-controls": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_design_controls.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-design-controls/",
-    "exact": true
-  },
-  "python-patricia-file-cases": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_file_cases.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-file-cases/",
-    "exact": true
-  },
-  "python-patricia-fingerprint-core": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_fingerprint_core.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-fingerprint-core/",
-    "exact": true
-  },
-  "python-patricia-native-batches": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_native_batches.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-native-batches/",
-    "exact": true
-  },
-  "python-patricia-open-file-comparison": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_open_file_comparison.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-open-file-comparison/",
-    "exact": true
-  },
-  "python-patricia-open-file-controls": {
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/patricia/test_open_file_controls.py"
-    ],
-    "kind": "unittest",
-    "prefix": "python-patricia-open-file-controls/",
+    "prefix": "python-patricia/",
     "exact": true
   },
   "python-process-spawn-runtime-protocol": {

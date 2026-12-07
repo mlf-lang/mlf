@@ -214,14 +214,7 @@ function verifyPartition(value) {
     'tools/shared/run_direct.py','tools/shared/test_figure12_direct.py','tools/release/test-tuple-list.sh',
     'tools/release/native-ci.sh pr-smoke','tools/shared/test_build_strategies.py'];
   const optimizedShards={
-    'tools/performance/patricia/run_integrated.py --suite p123':'patricia',
-    'tools/performance/patricia/run_integrated.py --suite graph':'patricia',
-    'tools/performance/patricia/run_integrated.py --suite validation':'patricia',
-    'tools/performance/patricia/run_integrated.py --suite builtin':'patricia',
-    'tools/performance/patricia/run_fingerprint.py':'patricia',
-    'tools/performance/patricia/run_file_controls.py':'patricia',
-    'tools/performance/patricia/run_controls.py':'patricia',
-    'tools/performance/patricia/run_native.py':'patricia',
+    'tools/performance/patricia/run_suite.py':'patricia',
     'tools/performance/int64/run_llp64.py':'patricia',
     'tools/performance/int64/run_controls.py':'patricia',
     'tools/performance/map-policy/run_controls.py':'shapes',
@@ -395,10 +388,7 @@ function verifyDirect(value) {
   requireFailurePropagation(step.run,options,calls);
 }
 function verifyGuarded(value) {
-  const names=['tools/performance/patricia/run_integrated.py --suite p123','tools/performance/patricia/run_integrated.py --suite graph',
-    'tools/performance/patricia/run_integrated.py --suite validation','tools/performance/patricia/run_integrated.py --suite builtin',
-    'tools/performance/patricia/run_fingerprint.py','tools/performance/patricia/run_file_controls.py',
-    'tools/performance/patricia/run_controls.py','tools/performance/patricia/run_native.py','tools/performance/int64/run_llp64.py',
+  const names=['tools/performance/patricia/run_suite.py','tools/performance/int64/run_llp64.py',
     'tools/performance/int64/run_controls.py','tools/performance/crate-query-graph/verify.py','tools/performance/crate-query-graph/source_checks.py',
     'tools/shared/test_artifact_binary.py'];
   for (const step of new Set(names.map(name=>command(value,name)))) {
@@ -413,7 +403,11 @@ function verifyGuarded(value) {
       if (script==='tools/performance/int64/run_controls.py') {
         assert.deepEqual(matches.map(call=>option(call.argv,'--suite')).sort(),['host','legacy','native']);
       }
-      if (script==='tools/performance/patricia/run_native.py') assert.equal(option(matches[0].argv,'--mode'),'standalone');
+      if (script==='tools/performance/patricia/run_suite.py') {
+        assert.equal(option(matches[0].argv,'--mode'),'standalone');
+        assert.equal(option(matches[0].argv,'--producer'),'.mlf-build/shared-ghc');
+        assert.equal(option(matches[0].argv,'--source'),process.cwd());
+      }
       if (script==='tools/shared/test_artifact_binary.py') {
         for (const [flag,expected] of [['--source-root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json'],
           ['--gc-prefix',process.cwd()+'/.mlf-build/io-action-gc'],['--partial-write-sink','/dev/full']]) assert.equal(option(matches[0].argv,flag),expected);

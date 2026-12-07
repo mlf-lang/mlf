@@ -13,6 +13,10 @@ The tests do not describe the old BST shape contract as unchanged.
 
 ## Retained independent controls
 
+`run_suite.py` (`patricia-controls`) dispatches all nine GHC-hosted and native
+Patricia control stages under a unified receipt, while `python-patricia`
+discovers and runs all Python unit controls in this directory.
+
 `run_controls.py` checks both optimization levels against independent
 `Data.IntMap`/`Data.IntSet` models and an independent bit/routing model. The
 kind-routing controls include malformed five-node prefix trees which would
@@ -185,7 +189,7 @@ Full retained graph/P1/P2/P3/file/native controls and fresh compiler-task raw-by
 checks remain required. Small ordinary A/B screens qualify this design change;
 they do not establish an isolated data-structure speedup.
 
-The [2026-10-31 design qualification](index-design-results.json) passed the
+The 2026-10-31 design qualification (archived in Git history) passed the
 retained controls, twelve installed direct commands, and the fresh 711/0
 compiler task with independent raw-byte equality. The three compiled paths
 also exercise 35 explicit rank-view checks, including lazy payloads. The
