@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Controls for cross-image shared-GHC transfer authentication across O0 consumers."""
+"""Controls for cross-image shared-GHC transfer authentication for O0 and O2 consumers."""
 from __future__ import annotations
 
 import copy
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -768,6 +769,98 @@ class SharedTransferAuthTests(unittest.TestCase):
                                        lambda r, b: {**producer, 'optimization': '1'}), \
                      self.assertRaisesRegex(ValueError, 'GHC O0 or O2'):
                     parity_module.prepare(o2_fixture.receipt_path, o2_fixture.base / 'parity-invalid-opt')
+
+
+class AsyncO2TransferTests(unittest.TestCase):
+    """Real snapshot pack, unpack and authentication; only async subprocesses are fixtures."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='mlf-async-o2-transfer-')
+        self.addCleanup(tmp.cleanup)
+        self.fixture = f = SharedTransferFixture(tmp.name, optimization='2')
+        path = 'tools/shared/prepare_async_ghc.py'
+        self.prepare = load_module('async_transfer_target', f.write_repo_file(path, (ROOT / path).read_text()))
+        self.output = f.root / '.mlf-build/async-ghc'
+
+    def receive(self, *, checked=True):
+        # The existing transfer fixture normally varies the host-side linker and
+        # compiler between images. Exercise an exact toolchain match first.
+        with mock.patch.object(self.fixture, 'mutate_consumer_host_toolchain'):
+            return self.fixture.pack_and_unpack_across_images(check_installed=checked)[2]
+
+    def execute(self, env, command, *, cc=None, output=None):
+        f = self.fixture
+        # The synthetic producer pinned the verifier at its actual repository
+        # path, so use the very same real authenticator as pack/unpack above.
+        with mock.patch.object(self.prepare, 'authenticator', return_value=direct), \
+             mock.patch.dict(os.environ, env), mock.patch.object(sys, 'platform', 'linux'), \
+             mock.patch.object(subprocess, 'run', side_effect=command):
+            return self.prepare.prepare(f.root, output or self.output, str(cc or f.cc_bin), '2',
+                                        reuse_shared_o2=True)
+
+    def test_checked_transfer_skips_ghc_and_runs_all_async_probes_on_local_copies(self):
+        env = self.receive()
+        f = self.fixture
+        calls = []
+
+        def command(argv, **kw):
+            label = Path(kw['stdout'].name).stem
+            calls.append(label)
+            if label == 'runner-build':
+                self.assertEqual(Path(argv[0]), f.cc_bin)
+                Path(argv[-1]).write_bytes(b'local C runner')
+            elif label == 'runner-protocol':
+                kw['stdout'].write(b'1\n')
+            else:
+                binary = Path(argv[0])
+                self.assertEqual(binary.parent, self.output / 'bin')
+                self.assertEqual(direct.sha(binary), f.receipt['outputs'][binary.name]['sha256'])
+                kw['stdout'].write((self.prepare.IDENTITY + '\n').encode() if label.endswith('-identity')
+                                   else {'process-capability': b'1\n', 'completion-capability': b'41\n'}[label])
+            return subprocess.CompletedProcess(argv, 0)
+        receipt = self.execute(env, command)
+        self.assertTrue(receipt['complete'])
+        self.assertEqual(receipt['route'], 'shared-o2')
+        self.assertEqual(receipt['archive_sha256'], env['SHARED_DIGEST'])
+        self.assertEqual(receipt['producer_receipt'], direct.identified(f.receipt_path))
+        self.assertEqual(receipt['manager'], direct.identified(self.output / 'bin/mlfpkg'))
+        self.assertEqual(calls, ['runner-build', 'runner-protocol', 'emlf-identity', 'mlfpkg-identity',
+                                 'process-capability', 'completion-capability'])
+        self.assertFalse((f.bin_dir / 'mlf-build-runner').exists())
+        self.assertFalse((self.output / 'receipt.json').exists())
+
+    def test_invalid_transfer_or_different_toolchain_never_runs_a_command(self):
+        env = self.receive()
+        f = self.fixture
+        fixtures = [(dict(env, SHARED_DIGEST='f' * 64), f.cc_bin),
+                    (dict(env, GITHUB_SHA='dead' * 10), f.cc_bin),
+                    (dict(env, RUNNER_ARCH='ARM64'), f.cc_bin),
+                    (env, make_executable(f.base / 'other-clang', 'other compiler'))]
+        for i, (context, cc) in enumerate(fixtures):
+            out = self.output.with_name('reject-' + str(i))
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                self.execute(context, AssertionError('unexpected subprocess'), cc=cc, output=out)
+            self.assertFalse(json.loads((out / 'async-tools.json').read_text())['complete'])
+        f.ar_bin.write_bytes(b'different archive tool')
+        with self.assertRaisesRegex(ValueError, 'producer input changed'):
+            self.execute(env, AssertionError('unexpected subprocess'))
+
+    def test_other_optimization_and_overlapping_directories_are_rejected(self):
+        self.fixture.optimization = self.fixture.receipt['optimization'] = '0'
+        self.fixture.write_receipt()
+        env = self.receive()
+        for out in (self.fixture.shared_dir, self.fixture.shared_dir / 'child', self.fixture.shared_dir.parent):
+            with self.subTest(out=out), self.assertRaisesRegex(ValueError, 'separate'):
+                self.execute(env, AssertionError('unexpected subprocess'), output=out)
+        with self.assertRaisesRegex(ValueError, 'transferred O2 producer'):
+            self.execute(env, AssertionError('unexpected subprocess'))
+
+    def test_unchecked_sdk_and_missing_transfer_do_not_fall_back_to_a_build(self):
+        env = self.receive(checked=False)
+        with self.assertRaisesRegex(ValueError, 'checked SDK'):
+            self.execute(env, AssertionError('unexpected subprocess'))
+        (self.fixture.shared_dir / direct.TRANSFER_RECEIPT).unlink()
+        with self.assertRaises((FileNotFoundError, ValueError)):
+            self.execute(env, AssertionError('unexpected subprocess'), output=self.output.with_name('missing'))
 
 
 def io_bytes(raw):

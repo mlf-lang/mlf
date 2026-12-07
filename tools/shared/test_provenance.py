@@ -34,6 +34,7 @@ transfer_controls = load('test_shared_transfer_auth')
 # Keep these finite failure controls on the existing release metadata gate.
 BuiltinPreludeVerification = builtin_controls.BuiltinPreludeVerification
 SharedTransferAuthTests = transfer_controls.SharedTransferAuthTests
+AsyncO2TransferTests = transfer_controls.AsyncO2TransferTests
 
 
 class FrontendExecutionBudget(unittest.TestCase):
