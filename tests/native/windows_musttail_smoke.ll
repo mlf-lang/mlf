@@ -6,7 +6,7 @@ declare ptr @mlf_integer(ptr)
 declare ptr @mlf_constructor2(i32, ptr, ptr)
 declare ptr @mlf_field(ptr, i64)
 declare ptr @mlf_force(ptr)
-declare void @mlf_require_runtime_v7_abi()
+declare void @mlf_require_runtime_v8_abi()
 declare i32 @puts(ptr)
 
 @str_42 = private unnamed_addr constant [3 x i8] c"42\00"
@@ -47,7 +47,7 @@ finish:
 
 define i32 @main() {
 entry:
-  call void @mlf_require_runtime_v7_abi()
+  call void @mlf_require_runtime_v8_abi()
   %v42 = call ptr @mlf_integer(ptr @str_42)
   %v99 = call ptr @mlf_integer(ptr @str_99)
   %pair = call ptr @mlf_constructor2(i32 7, ptr %v42, ptr %v99)

@@ -297,7 +297,7 @@ pure evaluation. Pointer-bearing values, environments and arrays are traced;
 GMP limbs use atomic collector allocations. The runtime requires a 64-bit ABI.
 Both default LLVM commands and their `-gc` aliases emit this single ABI; link
 GMP, BDWGC and libm. The compiler and installed native libraries require
-`mlf_require_runtime_v7_abi`. Rebuild LLVM and native objects produced by an
+`mlf_require_runtime_v8_abi`. Rebuild LLVM and native objects produced by an
 earlier compiler before linking them against the current runtime.
 See [the migration record](docs/compact-only.md) for dependencies and validation.
 

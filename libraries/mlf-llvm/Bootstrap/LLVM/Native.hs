@@ -1060,12 +1060,12 @@ module Bootstrap.LLVM.Native where {
                      ("getelementptr " ++
                       ((if byteArray then "i8" else "i64") ++
                        (", ptr " ++ (cells ++ (", i64 " ++ i)))));
-                 executeArrayCell p values address
+                 executeArrayCell p values cells address
                }
       }
     };
-  executeArrayCell :: Primitive -> [] Scalar -> String -> Build Scalar;
-  executeArrayCell p values address =
+  executeArrayCell :: Primitive -> [] Scalar -> String -> String -> Build Scalar;
+  executeArrayCell p values cells address =
     case p of {
       PReadByteArray ->
         do {
@@ -1104,6 +1104,9 @@ module Bootstrap.LLVM.Native where {
         do {
           value <- boxed (L.index values 2);
           emit ("  store ptr " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
+          emit
+            ("  call void @mlf.wb.slot(ptr " ++
+             (cells ++ (", ptr " ++ (address ++ (", ptr " ++ (value ++ ")"))))));
           cgPure (Boxed (immediate 12))
         }
     };

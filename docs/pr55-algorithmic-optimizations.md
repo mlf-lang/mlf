@@ -85,7 +85,7 @@ at the same path, even with a file of the same length. Reuse therefore checks
 the bytes read from the current file. For larger regular files the reader uses
 the open file's observed length to size its buffer and still reads through EOF.
 
-Generated LLVM requires `mlf_require_runtime_v7_abi`, preventing linkage
+Generated LLVM requires `mlf_require_runtime_v8_abi`, preventing linkage
 against a runtime without the new primitive. The builtin Prelude was generated
 from the actual checked producer and then independently regenerated and compared
 by the normal build gate. All six maintained package locks were refreshed and
