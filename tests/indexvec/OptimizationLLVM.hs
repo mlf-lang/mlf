@@ -921,6 +921,81 @@ intMapProjectionChecks = do
   check "stableDeclarationIterations eliminates projected Wrap/Pair cases" True
     (X.equalErased expectedFolded
       (fst (O.runFresh (O.stableDeclarationIterations arities 4 IM.empty projProgram) 400)))
+  -- Deep declaration spine strictness regression (prevents thunk-chain stack/mark-stack blowup on native emlf).
+  let deepN = 2000 :: H.Int
+      deepSpine =
+        foldr
+          (\i rest ->
+             T.XELet (name i)
+               (if i == 1 then pair (T.XEInt 1) (T.XEInt 2)
+                else if i `mod` 10 == 0 then box (var (i - 1))
+                else prim T.PAddInt [var (i - 1), T.XEInt 1])
+               rest)
+          (var deepN)
+          [1 .. deepN]
+      deepFacts = O.collectConstructorFactsInt True arities IM.empty deepSpine
+      deepSpecs = O.collectSpecializationDefinitions IM.empty deepSpine
+      deepFree = O.freeIds IS.empty IS.empty deepSpine
+      (deepLiveTerm, deepLiveIds) = O.liveDeclarationSpineIds deepSpine
+      deepChecked = O.optimizeChecked (T.XELet (name 1) (T.XEInt 40) (T.XELet (name 2) (T.XEInt 2) (prim T.PAddInt [var 1, var 2])))
+      deepRecSpine =
+        foldr
+          (\i rest ->
+             T.XELetRec
+               [(name i, prim T.PAddInt [if i == 1 then var 9001 else var (i - 1), var 9002])]
+               rest)
+          (var 1000)
+          [1 .. 1000 :: H.Int]
+      deepRecFree = O.freeIds IS.empty IS.empty deepRecSpine
+      deepMaterializeFrames =
+        map
+          (\i ->
+             O.FrameLet
+               (name i)
+               (O.indexUses
+                  (if i == 1
+                     then prim T.PAddInt [var 9001, var 9002]
+                     else prim T.PAddInt [var (i - 1), if i `mod` 2 == 0 then var 9003 else var 9002])))
+          [1 .. deepN]
+      deepMaterializeSpine =
+        case O.beginSpine (O.indexUses (prim T.PAddInt [var deepN, var 9001])) of
+          O.CheckedSpine base _ reps stats legacy ->
+            O.CheckedSpine base deepMaterializeFrames reps stats legacy
+      deepMaterialized = O.materializeSpine deepMaterializeSpine
+      deepMaterializedCounts = O.countIndex deepMaterialized
+      deepCheckedMatProgram =
+        T.XELet
+          (name 9000)
+          (T.XEAbs (name 9010) (prim T.PAddInt [var 9010, var 9001]))
+          (foldr
+             (\i rest ->
+                T.XELet (name i)
+                  (if i == 1 then T.XEApp (var 9000) (var 9002)
+                   else if i == deepN then T.XEApp (var 9000) (prim T.PAddInt [var (i - 1), var 9003])
+                   else prim T.PAddInt [var (i - 1), T.XEInt 1])
+                  rest)
+             (var deepN)
+             [1 .. deepN])
+      deepCheckedMat = O.optimizeChecked deepCheckedMatProgram
+      deepCheckedMatFree = O.freeIds IS.empty IS.empty deepCheckedMat
+  check "deep spine collectConstructorFactsInt finds all boxed facts" 201 (IM.size deepFacts)
+  check "deep spine collectSpecializationDefinitions indexes every let" deepN (IM.size deepSpecs)
+  check "deep spine freeIds finds no free names on closed spine" True (IS.null deepFree)
+  check "deep XELetRec spine freeIds preserves external free ids" True
+    (IS.size deepRecFree == 2 && IS.member 9001 deepRecFree && IS.member 9002 deepRecFree)
+  check "deep spine liveDeclarationSpineIds keeps closed spine live" True (IS.null deepLiveIds && O.sameStableInput deepSpine deepLiveTerm)
+  check "checked spine folds atomic lets with forced exactUses" True
+    (X.equalErased (prim T.PAddInt [T.XEInt 40, T.XEInt 2]) deepChecked)
+  check "deep materializeSpine forces non-empty countIndex across all frames" True
+    (IM.size deepMaterializedCounts == 3
+       && IM.member 9001 deepMaterializedCounts
+       && IM.member 9002 deepMaterializedCounts
+       && IM.member 9003 deepMaterializedCounts)
+  check "optimizeChecked materializes deep shared-lambda spine with non-empty free counts" True
+    (IS.size deepCheckedMatFree == 3
+       && IS.member 9001 deepCheckedMatFree
+       && IS.member 9002 deepCheckedMatFree
+       && IS.member 9003 deepCheckedMatFree)
 
 buildHelperChecks :: IO ()
 buildHelperChecks = do
