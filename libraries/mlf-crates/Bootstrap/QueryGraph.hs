@@ -488,7 +488,7 @@ module Bootstrap.QueryGraph where {
         written <- publishValues failpoint path (M.toList pending);
         closure <- case written of {
           Left e -> ioReturn (Left e);
-          Right _ -> verifyPayloadsAfter path (S.fromList compareString (M.keys pending)) (M.elems nodes)
+          Right _ -> verifyPayloadsWithPending path pending S.empty (M.elems nodes)
         };
         case closure of { Left e -> ioReturn (Left e); Right _ -> case generation of {
           Nothing -> ioReturn (Right False);
@@ -549,10 +549,17 @@ module Bootstrap.QueryGraph where {
   moveResults :: String -> String -> [] ((,) String String) -> IO (Either String ());
   moveResults failpoint directory paths = case paths of {
     [] -> ioReturn (Right ());
-    (:) first rest -> do {
+    _ -> do {
       -- The native Windows helper accepts one source and an exact target file;
       -- POSIX mv also accepts multiple sources followed by their target directory.
       windows <- Host.isWindows;
+      moveResultsMode windows failpoint directory paths
+    }
+  };
+  moveResultsMode :: Bool -> String -> String -> [] ((,) String String) -> IO (Either String ());
+  moveResultsMode windows failpoint directory paths = case paths of {
+    [] -> ioReturn (Right ());
+    (:) first rest -> do {
       let { batch = if windows then (,) [first] rest else moveBatch 32768 64 paths;
         absolute path = if Host.absolutePath path then path else "./" ++ path;
         destinations = if windows then [absolute (snd first)] else ["results"] };
@@ -564,7 +571,7 @@ module Bootstrap.QueryGraph where {
       if code /= 0 then ioReturn (Left "cannot publish query result batch") else
         if eqString failpoint "after-result-batch"
           then ioReturn (Left "query publication interrupted after a result batch")
-          else moveResults failpoint directory (snd batch)
+          else moveResultsMode windows failpoint directory (snd batch)
     }
   };
   data QueryId = QueryId;
@@ -609,18 +616,23 @@ module Bootstrap.QueryGraph where {
         (\_ -> visit rows marks (V.at rows i) ((:) ((,) i siblings) parents))
     })
   };
-  verifyPayloadsAfter :: String -> Set String -> [] QueryNode -> IO (Either String ());
-  verifyPayloadsAfter directory checked nodes = case nodes of {
+  verifyPayloadsWithPending :: String -> Map String ByteArray -> Set String -> [] QueryNode -> IO (Either String ());
+  verifyPayloadsWithPending directory pending checked nodes = case nodes of {
     [] -> ioReturn (Right ());
     (:) node rest -> case nodePayload node of {
-      Nothing -> verifyPayloadsAfter directory checked rest;
-      Just digest -> if S.member compareString digest checked then verifyPayloadsAfter directory checked rest else do {
-        actual <- existingHash (payloadPath directory digest);
-        if eqString actual digest then verifyPayloadsAfter directory (S.insert compareString digest checked) rest
-        else ioReturn (Left "query publication has a missing/corrupt retained result")
-      }
+      Nothing -> verifyPayloadsWithPending directory pending checked rest;
+      Just digest -> if M.member compareString digest pending || S.member compareString digest checked
+        then verifyPayloadsWithPending directory pending checked rest else do {
+          actual <- existingHash (payloadPath directory digest);
+          if eqString actual digest
+            then let { nextChecked = S.insert compareString digest checked } in
+              seq nextChecked (verifyPayloadsWithPending directory pending nextChecked rest)
+            else ioReturn (Left "query publication has a missing/corrupt retained result")
+        }
     }
   };
+  verifyPayloadsAfter :: String -> Set String -> [] QueryNode -> IO (Either String ());
+  verifyPayloadsAfter directory checked nodes = verifyPayloadsWithPending directory M.empty checked nodes;
   existingHash path = do {
     exists <- fileExists path;
     if exists then fileDigest path else ioReturn ""

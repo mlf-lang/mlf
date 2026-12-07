@@ -769,18 +769,43 @@ module Bootstrap.Separate where {
         let { nextB = (((b * 131) + code) % 2147483629) } in
         seq nextA (seq nextB (fingerprintChars rest nextA nextB))
     };
+  -- Exact shift-fold modular reduction for the two canonical rolling-hash primes.
+  -- modFingerprintA handles nonnegative x < 2^62 (max single fold < 2 * (2^31 - 1));
+  -- modFingerprintB handles nonnegative x < 2^60 (two folds < 2 * (2^31 - 19)).
+  modFingerprintA :: Int -> Int;
+  modFingerprintA x = let {
+    t = unsignedShiftRInt x 31 + andInt x 2147483647
+  } in if t >= 2147483647 then t - 2147483647 else t;
+  modFingerprintB :: Int -> Int;
+  modFingerprintB x = let {
+    t1 = unsignedShiftRInt x 31 * 19 + andInt x 2147483647;
+    t2 = unsignedShiftRInt t1 31 * 19 + andInt t1 2147483647
+  } in if t2 >= 2147483629 then t2 - 2147483629 else t2;
+  canonicalSeed :: Int -> Int -> Bool;
+  canonicalSeed a b = a >= 0 && a < 2147483647 && b >= 0 && b < 2147483629;
+  canonicalFingerprintStateLoop :: [] Char -> Int -> Int -> (,) Int Int;
+  canonicalFingerprintStateLoop chars a b = case chars of {
+    (:) c0 ((:) c1 ((:) c2 ((:) c3 rest))) -> let {
+      x0 = charCode c0; x1 = charCode c1; x2 = charCode c2; x3 = charCode c3;
+      nextA = modFingerprintA (a * 1172642095 + x0 * 780718649 + x1 * 8261507 + x2 * 65599 + x3);
+      nextB = modFingerprintB (b * 294499921 + x0 * 2248091 + x1 * 17161 + x2 * 131 + x3)
+    } in seq nextA (seq nextB (canonicalFingerprintStateLoop rest nextA nextB));
+    _ -> fingerprintStateChars chars a b
+  };
   -- Group four scalar steps for the canonical seeds. Each coefficient is
   -- reduced modulo its original prime. Even the largest possible state
   -- times coefficient plus three Unicode scalars times coefficients fits Int64.
   -- The exported signed-seed and indexed recurrences retain their old domain.
-  canonicalFingerprintState chars a b = case chars of {
-    (:) c0 ((:) c1 ((:) c2 ((:) c3 rest))) -> let {
-      x0 = charCode c0; x1 = charCode c1; x2 = charCode c2; x3 = charCode c3;
-      nextA = (a * 1172642095 + x0 * 780718649 + x1 * 8261507 + x2 * 65599 + x3) % 2147483647;
-      nextB = (b * 294499921 + x0 * 2248091 + x1 * 17161 + x2 * 131 + x3) % 2147483629
-    } in seq nextA (seq nextB (canonicalFingerprintState rest nextA nextB));
-    _ -> fingerprintStateChars chars a b
-  };
+  canonicalFingerprintState chars a b =
+    if canonicalSeed a b then seq a (seq b (canonicalFingerprintStateLoop chars a b))
+    else case chars of {
+      (:) c0 ((:) c1 ((:) c2 ((:) c3 rest))) -> let {
+        x0 = charCode c0; x1 = charCode c1; x2 = charCode c2; x3 = charCode c3;
+        nextA = (a * 1172642095 + x0 * 780718649 + x1 * 8261507 + x2 * 65599 + x3) % 2147483647;
+        nextB = (b * 294499921 + x0 * 2248091 + x1 * 17161 + x2 * 131 + x3) % 2147483629
+      } in seq nextA (seq nextB (canonicalFingerprintState rest nextA nextB));
+      _ -> fingerprintStateChars chars a b
+    };
   canonicalFingerprintText text index size a b =
     if index == 0 && size > 1024 && size == stringLength text && size /= stringUtf8Length text
     then fingerprintBlocks text 0 size a b else canonicalFingerprintBlock text index size a b;
@@ -794,13 +819,41 @@ module Bootstrap.Separate where {
         then canonicalFingerprintBlock block 0 count a b
         else canonicalFingerprintState (textToChars block) a b
     } in case states of {
-      (,) nextA nextB -> seq nextA (seq nextB (fingerprintBlocks text (index + count) size nextA nextB))
+      (,) nextA nextB -> let { nextIndex = index + count } in
+        seq nextIndex (seq nextA (seq nextB (fingerprintBlocks text nextIndex size nextA nextB)))
     };
+  canonicalFingerprintTailAscii :: String -> Int -> Int -> Int -> Int -> (,) Int Int;
+  canonicalFingerprintTailAscii text i size ha hb =
+    if i == size then (,) ha hb else let {
+      x = stringCodeAt text i
+    } in if x < 128 then let {
+      nextI = i + 1;
+      nextA = modFingerprintA (ha * 65599 + x);
+      nextB = modFingerprintB (hb * 131 + x)
+    } in seq nextI (seq nextA (seq nextB (canonicalFingerprintTailAscii text nextI size nextA nextB)))
+    else canonicalFingerprintStateLoop (textToChars (stringSlice text i (size - i))) ha hb;
+  canonicalFingerprintBlockLoop :: String -> Int -> Int -> Int -> Int -> (,) Int Int;
+  canonicalFingerprintBlockLoop text i size ha hb =
+    if size - i < 4 then
+      if i >= 0 && i <= size && size <= stringLength text
+      then canonicalFingerprintTailAscii text i size ha hb
+      else canonicalFingerprintStateLoop (textToChars (stringSlice text i (size - i))) ha hb
+    else let {
+      x0 = stringCodeAt text i; x1 = stringCodeAt text (i + 1);
+      x2 = stringCodeAt text (i + 2); x3 = stringCodeAt text (i + 3)
+    } in if x0 < 128 && x1 < 128 && x2 < 128 && x3 < 128 then let {
+      nextI = i + 4;
+      nextA = modFingerprintA (ha * 1172642095 + x0 * 780718649 + x1 * 8261507 + x2 * 65599 + x3);
+      nextB = modFingerprintB (hb * 294499921 + x0 * 2248091 + x1 * 17161 + x2 * 131 + x3)
+    } in seq nextI (seq nextA (seq nextB (canonicalFingerprintBlockLoop text nextI size nextA nextB)))
+    else canonicalFingerprintStateLoop (textToChars (stringSlice text i (size - i))) ha hb;
   -- ASCII fields are common in artifacts. Read four scalars directly without
   -- allocating a character-list cell for each byte. On the first non-ASCII
   -- block, stream just the remaining suffix so Unicode stays a linear scan.
   canonicalFingerprintBlock text index size a b =
-    if size - index < 4 then canonicalFingerprintState
+    if canonicalSeed a b
+    then seq index (seq size (seq a (seq b (canonicalFingerprintBlockLoop text index size a b))))
+    else if size - index < 4 then canonicalFingerprintState
       (textToChars (stringSlice text index (size - index))) a b
     else let {
       x0 = stringCodeAt text index; x1 = stringCodeAt text (index + 1);

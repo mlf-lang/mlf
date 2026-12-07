@@ -1287,6 +1287,7 @@ module Bootstrap.Bitstream (
     node tag arity = orInt 3 (orInt (shiftLInt tag 2) (shiftLInt arity 10))
   } in case entry of {
     ENode tag children -> if unsignedLtInt tag 128 then case children of {
+      [] -> field 18 (node tag 0);
       [a,b] -> if nodeWidth <= 19 then let {
         mask = shiftLInt 1 nodeWidth - 1;
         refs = orInt (andInt a mask) (shiftLInt b nodeWidth)
@@ -1337,22 +1338,36 @@ module Bootstrap.Bitstream (
   encodeTables schema geometry tables = case geometry of {
     Layout total _ _ _ nodeOffset _ _ _ rootOffset _ nodeWidth symbolWidth ->
       case tables of {
-        Tables symbols entries roots _ _ _ _ -> do {
-          bytes <- newByteArray total 0;
-          headerEnd <- putHeader bytes schema geometry;
-          symbolEnd <- putSymbols bytes 640 symbols;
-          nodeEnd <- putEntries bytes (nodeOffset * 8) nodeWidth symbolWidth entries;
-          rootEnd <- putReferences bytes (rootOffset * 8) nodeWidth roots;
-          if headerEnd /= 640 || symbolEnd /= nodeOffset * 8 ||
-             bytesForBits nodeEnd /= rootOffset || bytesForBits rootEnd /= total
-          then ioReturn (Left "binary encoder internal measured-size mismatch") else do {
-            crc <- checksum bytes total;
-            end <- putBits bytes 608 32 crc;
-            ioReturn (Right bytes)
+        Tables symbols entries roots _ _ _ _ ->
+          if total >= rootOffset && rootOffset >= nodeOffset && nodeOffset >= 80 &&
+             nodeWidth >= 0 && nodeWidth <= 56 && symbolWidth >= 0 && symbolWidth <= 54 &&
+             ownedSymbolsMatch 80 symbols nodeOffset
+          then encodeTablesOwned schema geometry tables
+          else do {
+            bytes <- newByteArray total 0;
+            headerEnd <- putHeader bytes schema geometry;
+            symbolEnd <- putSymbols bytes 640 symbols;
+            nodeEnd <- putEntries bytes (nodeOffset * 8) nodeWidth symbolWidth entries;
+            rootEnd <- putReferences bytes (rootOffset * 8) nodeWidth roots;
+            if headerEnd /= 640 || symbolEnd /= nodeOffset * 8 ||
+               bytesForBits nodeEnd /= rootOffset || bytesForBits rootEnd /= total
+            then ioReturn (Left "binary encoder internal measured-size mismatch") else do {
+              crc <- if total >= 80 then byteArrayCRC32 bytes 76 4 else checksum bytes total;
+              end <- putBits bytes 608 32 crc;
+              ioReturn (Right bytes)
+            }
           }
-        }
       }
   };
+  ownedSymbolsMatch :: Int -> [] Symbol -> Int -> Bool;
+  ownedSymbolsMatch offset symbols expected = seq offset (case symbols of {
+    [] -> offset == expected;
+    (:) (Symbol text size) rest ->
+      if size >= 0 && size == stringUtf8Length text then let {
+        next = offset + varBytes size + size
+      } in if next <= expected then ownedSymbolsMatch next rest expected else False
+      else False
+  });
 
   encodeTablesOwned :: Int -> Layout -> Tables -> IO (Either String ByteArray);
   encodeTablesOwned schema geometry tables = case geometry of {
@@ -1361,7 +1376,7 @@ module Bootstrap.Bitstream (
         Tables symbols entries roots _ _ _ _ -> do {
           let { bulk = total <= 4194304 };
           bytes <- if bulk then byteArrayFromString (concatStringList
-            ((:) (zeroText 80) (append (symbolChunks symbols) [zeroText (total - nodeOffset)])))
+            ((:) zero80 (symbolChunks symbols (zeroChunks (total - nodeOffset)))))
             else newByteArray total 0;
           headerEnd <- putHeader bytes schema geometry;
           symbolEnd <- if bulk then putOwnedSymbolSizes bytes 640 symbols
@@ -1373,7 +1388,7 @@ module Bootstrap.Bitstream (
           then ioReturn (Left "binary encoder internal measured-size mismatch") else do {
             -- This private plan owns an array of exactly total bytes. The raw
             -- checksum entry still supports caller-specified prefix lengths.
-            crc <- if total >= 1024 then byteArrayCRC32 bytes 76 4 else checksum bytes total;
+            crc <- if total >= 80 then byteArrayCRC32 bytes 76 4 else checksum bytes total;
             end <- putBits bytes 608 32 crc;
             ioReturn (Right bytes)
           }
@@ -1382,15 +1397,36 @@ module Bootstrap.Bitstream (
   };
 
   -- A completed plan owns valid scalar text and its exact UTF-8 lengths.
-  -- Encode that text in one bulk conversion, leaving zero-filled slots for
-  -- the binary header, lengths and nodes. Bound the extra temporary text to
-  -- 4 MiB; larger plans retain the streaming writer and its allocation bound.
-  zeroText count = if count == 0 then "" else if count == 1 then stringFromCode 0
+  -- Encode that text in one bulk conversion using shared zero-byte chunks so
+  -- neither symbol prefixes nor node padding allocate intermediate strings.
+  zeroText :: Int -> String;
+  zeroText count = if count <= 0 then "" else if count == 1 then stringFromCode 0
     else let { half = zeroText (count / 2); both = half ++ half }
       in if count % 2 == 0 then both else both ++ stringFromCode 0;
-  symbolChunks symbols = case symbols of {
-    [] -> [];
-    (:) (Symbol text size) rest -> (:) (zeroText (varBytes size)) ((:) text (symbolChunks rest))
+  zero1 :: String;
+  zero1 = zeroText 1;
+  zero2 :: String;
+  zero2 = zeroText 2;
+  zero3 :: String;
+  zero3 = zeroText 3;
+  zero4 :: String;
+  zero4 = zeroText 4;
+  zero80 :: String;
+  zero80 = zeroText 80;
+  zero4096 :: String;
+  zero4096 = zeroText 4096;
+  zeroSmall :: Int -> String;
+  zeroSmall count = case count of {
+    0 -> ""; 1 -> zero1; 2 -> zero2; 3 -> zero3; 4 -> zero4; _ -> zeroText count
+  };
+  zeroChunks :: Int -> [] String;
+  zeroChunks remaining = if remaining <= 0 then []
+    else if remaining >= 4096 then (:) zero4096 (zeroChunks (remaining - 4096))
+    else [stringSlice zero4096 0 remaining];
+  symbolChunks :: [] Symbol -> [] String -> [] String;
+  symbolChunks symbols tailChunks = case symbols of {
+    [] -> tailChunks;
+    (:) (Symbol text size) rest -> (:) (zeroSmall (varBytes size)) ((:) text (symbolChunks rest tailChunks))
   };
   -- Symbol prefixes begin on a byte boundary in the completed owned layout.
   putOwnedSymbolSizes bytes position symbols = case symbols of {
@@ -2164,7 +2200,8 @@ module Bootstrap.Bitstream (
   -- prefix checksums can also operate on a portion of a larger byte array.
   checkedGraphTables :: [] String -> Limits -> Int -> ByteArray -> Int -> Layout -> Int -> IO (Either String Graph);
   checkedGraphTables hints limits aggregate bytes size geometry expectedCRC = seq hints (do {
-    actual <- if size >= 1024 then byteArrayCRC32 bytes 76 4 else checksum bytes size;
+    actualLen <- lengthByteArray bytes;
+    actual <- if size >= 80 && size == actualLen then byteArrayCRC32 bytes 76 4 else checksum bytes size;
     if actual /= expectedCRC then ioReturn (Left "binary checksum mismatch")
     else decodeGraphTables hints limits aggregate bytes geometry
   });

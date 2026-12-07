@@ -1761,7 +1761,8 @@ module Bootstrap.CrateQuery where {
           else do {
             _ <- W.putText bytes (offset * 8) digest 0;
             size <- lengthByteArray bytes;
-            crc <- W.checksum bytes size; _ <- W.putBits bytes 608 32 crc;
+            crc <- if size >= 80 then byteArrayCRC32 bytes 76 4 else W.checksum bytes size;
+            _ <- W.putBits bytes 608 32 crc;
             ioReturn (Right bytes)
           }
       }
