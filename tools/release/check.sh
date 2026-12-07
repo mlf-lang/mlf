@@ -33,6 +33,7 @@ if [ "${1:-}" = --fast-pr ]; then
   run() { python3 -B tools/testing/run.py "$@"; }
   run release-metadata
   run release-metadata-diff
+  run release-harness-inventory
   run release-pr-gate
   run release-ci-policy
   run release-native-ci-partition
@@ -51,6 +52,7 @@ fi
 run() { python3 -B tools/testing/run.py "$@"; }
 run release-metadata
 run release-metadata-diff
+run release-harness-inventory
 run benchmark-provenance
 run release-setup-macos
 run release-package-publishing

@@ -29,13 +29,36 @@ jobs:
         run: |
           set -euo pipefail
           case "$PR_NUMBER" in ''|*[!0-9]*) echo "Invalid PR number: $PR_NUMBER" >&2; exit 2 ;; esac
+          gh_api_retry() {
+            local attempt=1 rc=0 err="" out_file="" err_file=""
+            out_file=$(mktemp)
+            err_file=$(mktemp)
+            while :; do
+              if gh api "$@" >"$out_file" 2>"$err_file"; then
+                cat "$out_file"
+                rm -f "$out_file" "$err_file"
+                return 0
+              else
+                rc=$?
+              fi
+              err=$(cat "$err_file")
+              if [ "$attempt" -lt 3 ] && printf '%s' "$err" | grep -qiE 'HTTP 50[0234]|HTTP 429|timeout|connection reset|EOF'; then
+                sleep $((attempt * 2))
+                attempt=$((attempt + 1))
+                continue
+              fi
+              printf '%s\n' "$err" >&2
+              rm -f "$out_file" "$err_file"
+              return "$rc"
+            done
+          }
           pr_ref="refs/pull/$PR_NUMBER/merge"
-          ids=$(gh api --paginate "repos/$REPO/actions/caches?ref=$pr_ref&per_page=100" --jq '.actions_caches[].id')
+          ids=$(gh_api_retry --paginate "repos/$REPO/actions/caches?ref=$pr_ref&per_page=100" --jq '.actions_caches[].id')
           deleted=0
           missing=0
           for id in $ids; do
             err=""
-            if err=$(gh api -X DELETE "repos/$REPO/actions/caches/$id" 2>&1); then
+            if err=$(gh_api_retry -X DELETE "repos/$REPO/actions/caches/$id" 2>&1); then
               deleted=$((deleted + 1))
             elif printf '%s' "$err" | grep -q 'HTTP 404'; then
               missing=$((missing + 1))
@@ -60,23 +83,47 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          refs=$(gh api --paginate "repos/$REPO/actions/caches?per_page=100" --jq '.actions_caches[].ref' \
-            | grep -E '^refs/pull/[0-9]+/merge$' | sort -u || true)
+          gh_api_retry() {
+            local attempt=1 rc=0 err="" out_file="" err_file=""
+            out_file=$(mktemp)
+            err_file=$(mktemp)
+            while :; do
+              if gh api "$@" >"$out_file" 2>"$err_file"; then
+                cat "$out_file"
+                rm -f "$out_file" "$err_file"
+                return 0
+              else
+                rc=$?
+              fi
+              err=$(cat "$err_file")
+              if [ "$attempt" -lt 3 ] && printf '%s' "$err" | grep -qiE 'HTTP 50[0234]|HTTP 429|timeout|connection reset|EOF'; then
+                sleep $((attempt * 2))
+                attempt=$((attempt + 1))
+                continue
+              fi
+              printf '%s\n' "$err" >&2
+              rm -f "$out_file" "$err_file"
+              return "$rc"
+            done
+          }
+          refs=$(gh_api_retry --paginate "repos/$REPO/actions/caches?per_page=100" \
+            --jq '.actions_caches[].ref | select(type == "string" and test("^refs/pull/[0-9]+/merge$"))' \
+            | sort -u)
           deleted=0
           missing=0
           checked=0
           for pr_ref in $refs; do
             pr_num=${pr_ref#refs/pull/}
             pr_num=${pr_num%/merge}
-            state=$(gh api "repos/$REPO/pulls/$pr_num" --jq '.state')
+            state=$(gh_api_retry "repos/$REPO/pulls/$pr_num" --jq '.state')
             checked=$((checked + 1))
             if [ "$state" != "closed" ]; then
               continue
             fi
-            ids=$(gh api --paginate "repos/$REPO/actions/caches?ref=$pr_ref&per_page=100" --jq '.actions_caches[].id')
+            ids=$(gh_api_retry --paginate "repos/$REPO/actions/caches?ref=$pr_ref&per_page=100" --jq '.actions_caches[].id')
             for id in $ids; do
               err=""
-              if err=$(gh api -X DELETE "repos/$REPO/actions/caches/$id" 2>&1); then
+              if err=$(gh_api_retry -X DELETE "repos/$REPO/actions/caches/$id" 2>&1); then
                 deleted=$((deleted + 1))
               elif printf '%s' "$err" | grep -q 'HTTP 404'; then
                 missing=$((missing + 1))
