@@ -2058,9 +2058,10 @@ static MlfValue *value(Tag tag) {
     return result;
 }
 
+MLF_ALIGNAS(16) static MlfEnv static_empty_env = {0};
+
 MlfEnv *mlf_env_new(uint64_t count) {
-    static MlfEnv empty_env = {0};
-    if (!count) return &empty_env;
+    if (!count) return &static_empty_env;
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     if (count > UINT32_MAX || count > (SIZE_MAX - sizeof(MlfEnv)) / sizeof(MlfValue *))
         fail("environment too large");
@@ -2323,16 +2324,27 @@ static MlfValue *action(Primitive operation, MlfValue *first, MlfValue *second) 
     return result;
 }
 
+_Static_assert(sizeof(MlfValue) % 16 == 0, "static primitive table 16-byte element alignment");
+MLF_ALIGNAS(16) static MlfValue static_primitives[PRIMITIVE_COUNT];
+static int static_primitives_initialized;
+
+static void init_static_primitives(void) {
+    for (int i = 0; i < PRIMITIVE_COUNT; ++i) {
+        static_primitives[i].tag = PRIMITIVE;
+        static_primitives[i].as.primitive.identity = (Primitive)i;
+        static_primitives[i].as.primitive.arguments = &static_empty_env;
+    }
+    static_primitives_initialized = 1;
+}
+
 MlfValue *mlf_primitive(int64_t identity) {
     if (identity < 0 || identity >= PRIMITIVE_COUNT) fail("unknown primitive");
     if (identity == EMPTY_CALL_STACK) return value(CALL_STACK);
     if (identity == GET_LINE || identity == GET_BYTE_LINE || identity == NEW_INT_TABLE || identity == GET_ARG_COUNT ||
         identity == GET_EXECUTABLE_PATH || identity == GET_CONTENTS)
         return action((Primitive)identity, NULL, NULL);
-    MlfValue *result = value(PRIMITIVE);
-    result->as.primitive.identity = (Primitive)identity;
-    result->as.primitive.arguments = mlf_env_new(0);
-    return result;
+    if (MLF_UNLIKELY(!static_primitives_initialized)) init_static_primitives();
+    return &static_primitives[identity];
 }
 
 static MlfValue *force(MlfValue *entry);
