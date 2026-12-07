@@ -139,9 +139,11 @@ def check_win64_multi_transfer(runner, compiler, clang, fixture):
         instructions = [line.split('#')[0].strip() for line in block[1].splitlines()
                         if re.match(r'^[ \t]+[a-z]', line)]
         target = r'\s+\.L' + re.escape(worker)
-        require(instructions and re.fullmatch(r'jmpq?' + target, instructions[-1]) and
-                not any(re.fullmatch(r'callq?' + target, ins) for ins in instructions),
-                'Win64 multi entry must end by jumping to its worker at O' + level)
+        require(instructions and
+                any(re.fullmatch(r'jmpq?' + target, ins) for ins in instructions) and
+                not any(re.fullmatch(r'callq?' + target, ins) for ins in instructions) and
+                not any(re.fullmatch(r'retq?', ins) for ins in instructions),
+                'Win64 multi entry must tail-jump to its worker without calling or returning at O' + level)
 
 
 def check_padded_workers(llvm):
@@ -188,7 +190,7 @@ def observe_nonreturning(runner, binary):
 def check_multi_closure_ir(ir):
     require(re.search(r'@mlf\.closure\.const\.\d+ = private local_unnamed_addr constant \{ i32, i32, ptr, ptr, ptr \} \{ i32 41, i32 0, ptr @mlf\.code\.\d+, ptr null, ptr @mlf\.multi\.desc\.\d+ \}, align 16', ir),
             'missing 0-capture static .rodata CLOSURE_MULTI constant')
-    require(re.search(r'call ptr @mlf_closure_multi\(ptr @mlf\.code\.\d+, ptr %\w+, ptr @mlf\.multi\.desc\.\d+\)', ir),
+    require(re.search(r'call ptr @(?:mlf_closure_multi|mlf\.closure\.multi\.inline)\(ptr @mlf\.code\.\d+, ptr %\w+, ptr @mlf\.multi\.desc\.\d+\)', ir),
             'missing 1-capture direct-env CLOSURE_MULTI allocation')
     require('call ptr @mlf_env_new(i64 1)' not in ir,
             'unexpected mlf_env_new(1) when single-capture closures use direct %env')

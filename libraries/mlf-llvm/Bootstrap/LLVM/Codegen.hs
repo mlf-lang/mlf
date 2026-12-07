@@ -123,14 +123,26 @@ module Bootstrap.LLVM.Codegen where {
           then ["declare void " ++ clearSlotsIntrinsic ++ "(ptr, i8, i64, i1 immarg)"] else [];
         copyDeclaration = if needs captureCopySymbol || needs "@mlf.closure.chain"
           then ["declare void " ++ captureCopySymbol ++ "(ptr, ptr, i64, i1 immarg)"] else [];
-        support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs, thunkAllocationDefinition,
-          thunkCaptureDefinitions needs, closureChainDefinition needs, writeBarrierDefinition, forceDefinition,
+        needsClosureInline = needs "@mlf.closure.inline" || needs "@mlf.closure.chain";
+        needsApplicationInline = needs "@mlf.application.inline" || needs forcedApplicationSymbol;
+        needsBump32 = needsClosureInline || needs "@mlf.closure.multi.inline" ||
+          needs "@mlf.thunk.inline" || needsApplicationInline;
+        needsClosureAllocate = L.any (\w -> needs (closureCaptureHelper w)) (L.range 2 compactClosureWidth);
+        support = L.concat [clearDeclaration, copyDeclaration, constructorDefinitions needs,
+          bump32Definition needsBump32, closureInlineDefinition needsClosureInline,
+          closureMultiInlineDefinition (needs "@mlf.closure.multi.inline"),
+          thunkInlineDefinition (needs "@mlf.thunk.inline"),
+          applicationInlineDefinition needsApplicationInline,
+          closureAllocationDefinition needsClosureAllocate, closureCaptureDefinitions needs,
+          thunkAllocationDefinition, thunkCaptureDefinitions needs, closureChainDefinition needs,
+          writeBarrierDefinition, forceDefinition,
           if needs forcedApplicationSymbol then forcedApplicationDefinition else []]
       } in
         Right
           ((,) entry
              (L.concat
-                ((:) ((:) "declare ptr @mlf_thunk_new(ptr, i64)" runtimeDeclarations)
+                ((:) ((:) "declare ptr @mlf_thunk_new(ptr, i64)"
+                        ((:) "declare ptr @mlf_closure_new(ptr, i64)" runtimeDeclarations))
                    (args4
                       support
                       aliasMetadata
@@ -166,15 +178,13 @@ module Bootstrap.LLVM.Codegen where {
                           staticClosureMultiConstant code desc
                         }
                         else staticClosureConstant code
-                      else do {
+                      else if multiWorkerAvailable current name f
+                      then do {
                         env <- closureEnvironment scope captures;
-                        if multiWorkerAvailable current name f
-                        then do {
-                          desc <- workerMultiDesc name f;
-                          call "@mlf_closure_multi" (args3 (pointer code) (pointer env) (pointer desc))
-                        }
-                        else call "@mlf_closure" (args2 (pointer code) (pointer env))
-                      };
+                        desc <- workerMultiDesc name f;
+                        callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code) (pointer env) (pointer desc))
+                      }
+                      else emitClosure scope code captures;
                     cgPure (CGBinding value True)
                   }
               }
@@ -221,6 +231,15 @@ module Bootstrap.LLVM.Codegen where {
       }
     }
   };
+  emitClosure :: Map XName CGBinding -> String -> [] XName -> Build String;
+  emitClosure scope code captures = let { width = L.length captures } in
+    if width >= 2 && width <= compactClosureWidth then do {
+      values <- L.mapM (\name -> do { binding <- lookupName scope name; bindingOperand binding }) captures;
+      callCompactAllocation (closureCaptureHelper width) ((:) (pointer code) (L.map pointer values))
+    } else do {
+      env <- closureEnvironment scope captures;
+      callPrivateHelper "@mlf.closure.inline" (args2 (pointer code) (pointer env))
+    };
   closureEnvironment :: Map XName CGBinding -> [] XName -> Build String;
   closureEnvironment scope names = case names of {
     [only] -> do { binding <- lookupName scope only; bindingOperand binding };
@@ -522,12 +541,12 @@ module Bootstrap.LLVM.Codegen where {
     "  br i1 %last, label %finish, label %continue",
     "finish:",
     "  %terminal = load ptr, ptr %layout, align 8",
-    "  %final = tail call ptr @mlf_closure(ptr %terminal, ptr %next)",
+    "  %final = tail call ptr @mlf.closure.inline(ptr %terminal, ptr %next)",
     "  ret ptr %final",
     "continue:",
     "  %descriptor = getelementptr ptr, ptr %destination, i64 %count",
     "  store ptr %layout, ptr %descriptor, align 8",
-    "  %partial = tail call ptr @mlf_closure(ptr @mlf.closure.chain.next, ptr %next)",
+    "  %partial = tail call ptr @mlf.closure.inline(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
   multiDescriptorNamed :: String -> Int -> String -> Build String;
@@ -654,8 +673,13 @@ module Bootstrap.LLVM.Codegen where {
       sym <- fresh "@mlf.code.";
       definition sym (args2 "ptr %env" "ptr %arg") (do {
         capRegs <- loadClosureRegisters capCount;
-        env <- packClosureRegisters (L.snoc capRegs "%arg");
-        call "@mlf_closure" (args2 (pointer nextCode) (pointer env))
+        let { nextRegs = L.snoc capRegs "%arg"; nextWidth = L.length nextRegs };
+        if nextWidth >= 2 && nextWidth <= compactClosureWidth
+        then callCompactAllocation (closureCaptureHelper nextWidth) ((:) (pointer nextCode) (L.map pointer nextRegs))
+        else do {
+          env <- packClosureRegisters nextRegs;
+          callPrivateHelper "@mlf.closure.inline" (args2 (pointer nextCode) (pointer env))
+        }
       });
       cgPure sym
     };
@@ -1298,7 +1322,7 @@ module Bootstrap.LLVM.Codegen where {
   returnApplication scope function argument = do {
     f <- thunk scope function;
     a <- thunk scope argument;
-    call "@mlf_application" (args2 (pointer f) (pointer a))
+    callPrivateHelper "@mlf.application.inline" (args2 (pointer f) (pointer a))
   };
   dynamicResult state expression = case O.applications expression of {
     (,) (XEVar name) args -> L.not (L.null args) && (case M.lookup O.compareName name (functions state) of {
@@ -1529,8 +1553,7 @@ module Bootstrap.LLVM.Codegen where {
              else do {
                     next <- fresh "@mlf.curry.";
                     buildWrapper name f next (L.snoc captured arg) rest;
-                    env <- closureEnvironment scope (L.snoc captured arg);
-                    call "@mlf_closure" (args2 (pointer next) (pointer env))
+                    emitClosure scope next (L.snoc captured arg)
                   }
            })
       }
@@ -1906,7 +1929,7 @@ module Bootstrap.LLVM.Codegen where {
   suspended scope expression = do {
     let { next f arg = do {
       a <- thunk scope arg;
-      call "@mlf_application" (args2 (pointer f) (pointer a))
+      callPrivateHelper "@mlf.application.inline" (args2 (pointer f) (pointer a))
     } };
     planned <- cellOperands scope (L.foldM next) expression;
     case planned of { Nothing -> suspendedGeneral scope expression; Just cell -> cgPure cell }
@@ -1923,20 +1946,20 @@ module Bootstrap.LLVM.Codegen where {
       if width >= 16 && sameImmutableFrame scope known width 0 captures then do {
         code <- callback captures Nothing expression;
         env <- useIncomingFrame;
-        call "@mlf_thunk" (args2 (pointer code) (pointer env))
+        callPrivateHelper "@mlf.thunk.inline" (args2 (pointer code) (pointer env))
       } else do {
       code <- if width >= 16 then optionalFrameCallback captures expression
         else callbackWithClear True captures Nothing expression;
       needsFrame <- if width < 16 then cgPure False else gets (\state -> S.member compareString (code ++ ".forwards.frame") (workers state));
       if needsFrame then do {
         env <- environment scope captures;
-        call "@mlf_thunk" (args2 (pointer code) (pointer env))
+        callPrivateHelper "@mlf.thunk.inline" (args2 (pointer code) (pointer env))
       } else case captures of {
-        [] -> call "@mlf_thunk" (args2 (pointer code) (pointer "null"));
+        [] -> callPrivateHelper "@mlf.thunk.inline" (args2 (pointer code) (pointer "null"));
         [only] -> do {
           binding <- lookupName scope only;
           value <- bindingOperand binding;
-          call "@mlf_thunk" (args2 (pointer code) (pointer value))
+          callPrivateHelper "@mlf.thunk.inline" (args2 (pointer code) (pointer value))
         };
         _ -> let {
         width = L.length captures;
@@ -2142,16 +2165,13 @@ module Bootstrap.LLVM.Codegen where {
             then staticClosureMultiConstant (L.fst pair) (L.snd pair)
             else do {
               env <- closureEnvironment scope captures;
-              call "@mlf_closure_multi" (args3 (pointer (L.fst pair)) (pointer env) (pointer (L.snd pair)))
+              callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer (L.fst pair)) (pointer env) (pointer (L.snd pair)))
             }
           } else do {
             code <- callback captures (Just n) body;
             if L.null captures
             then staticClosureConstant code
-            else do {
-              env <- closureEnvironment scope captures;
-              call "@mlf_closure" (args2 (pointer code) (pointer env))
-            }
+            else emitClosure scope code captures
           }
         };
       XELet n rhs body ->
@@ -2613,7 +2633,7 @@ module Bootstrap.LLVM.Codegen where {
                     do {
                       continuation <- thunk scope next;
                       following <-
-                        call "@mlf_application" (args2 (pointer continuation) (pointer value));
+                        callPrivateHelper "@mlf.application.inline" (args2 (pointer continuation) (pointer value));
                       call "@mlf_execute_st_lazy" (args1 (pointer following))
                     }
                 }
@@ -3611,7 +3631,7 @@ module Bootstrap.LLVM.Codegen where {
      "  %result = tail call ptr @mlf.force(ptr %returned)",
      "  ret ptr %result",
      "ordinary:",
-     "  %cell = call ptr @mlf_application(ptr %ready, ptr %argument)",
+     "  %cell = call ptr @mlf.application.inline(ptr %ready, ptr %argument)",
      "  %answer = tail call ptr @mlf_force(ptr %cell)",
      "  ret ptr %answer",
      "}"];
@@ -3620,11 +3640,16 @@ module Bootstrap.LLVM.Codegen where {
   -- satisfies (bits & 15) != 0 without a memory read or null check.
   -- NULL and deferred cells (HOLE/BUSY/INDIRECT/THUNK/APPLICATION) have bits & 15 == 0
   -- and share the cold deferred path.
+  -- Leave @mlf.force without alwaysinline/noinline so LLVM -O2 inlines the
+  -- 4-instruction Bit-3 fast path into hot non-optnone callers while leaving
+  -- optnone functions untouched (preventing AlwaysInliner CFG/RSS blowup).
+  -- Mark @mlf.force.deferred cold noinline with 2000:1 branch weights so slow
+  -- paths stay out of line and register spills sink to cold blocks.
   forceDefinition :: [] String;
   forceDefinition = L.concat
-    [["define private ptr @mlf.force(ptr %value) noinline {"],
+    [["define private ptr @mlf.force(ptr %value) {"],
      forceReadyBlocks,
-     ["define private ptr @mlf.force.deferred(ptr %value) noinline {",
+     ["define private ptr @mlf.force.deferred(ptr %value) cold noinline {",
       "entry:",
       "  %null = icmp eq ptr %value, null",
       "  br i1 %null, label %slow, label %tagged",
@@ -3681,7 +3706,7 @@ module Bootstrap.LLVM.Codegen where {
      "  %bits = ptrtoint ptr %value to i64",
      "  %kind = and i64 %bits, 15",
      "  %ready = icmp ne i64 %kind, 0",
-     "  br i1 %ready, label %done, label %deferred",
+     "  br i1 %ready, label %done, label %deferred, !prof !5",
      "done:",
      "  ret ptr %value",
      "deferred:",
@@ -3718,7 +3743,9 @@ module Bootstrap.LLVM.Codegen where {
     (:) "!0 = !{!\"MLF storage\"}"
       ((:) "!1 = !{!\"managed object\", !0}"
          ((:) "!2 = !{!\"array cells\", !0}"
-            ((:) "!3 = !{!1, !1, i64 0}" ((:) "!4 = !{!2, !2, i64 0}" []))));
+            ((:) "!3 = !{!1, !1, i64 0}"
+               ((:) "!4 = !{!2, !2, i64 0}"
+                  ((:) "!5 = !{!\"branch_weights\", i32 2000, i32 1}" [])))));
   runtimeDeclarations :: [] String;
   runtimeDeclarations =
     L.append ["declare void @llvm.sideeffect()", "declare ptr @mlf_st_freeze_array(ptr)", "@mlf_ascii_string_indices = external global i64",
@@ -4064,5 +4091,205 @@ module Bootstrap.LLVM.Codegen where {
      "  %env = load ptr, ptr %env.slot, align 8, !tbaa !3"],
     L.concatMap store indices,
     ["  ret ptr %thunk", "}"]
+  ];
+  -- Shared 32-byte nursery fast-path bump used by inline closure, multi-closure,
+  -- thunk, and application helpers. Returns null when the slow runtime path is needed.
+  bump32Definition :: Bool -> [] String;
+  bump32Definition needed = if L.not needed then [] else [
+    "define private ptr @mlf.bump.32() {",
+    "entry:",
+    "  %cur = load ptr, ptr @mlf_nursery_fast, align 8",
+    "  %lim_p = getelementptr i8, ptr @mlf_nursery_fast, i64 8",
+    "  %lim = load ptr, ptr %lim_p, align 8",
+    "  %cur_i = ptrtoint ptr %cur to i64",
+    "  %lim_i = ptrtoint ptr %lim to i64",
+    "  %avail = sub i64 %lim_i, %cur_i",
+    "  %fits = icmp uge i64 %avail, 32",
+    "  br i1 %fits, label %ready, label %slow",
+    "ready:",
+    "  %next = getelementptr i8, ptr %cur, i64 32",
+    "  store ptr %next, ptr @mlf_nursery_fast, align 8",
+    "  %blk_p = getelementptr i8, ptr @mlf_nursery_fast, i64 16",
+    "  %blk = load ptr, ptr %blk_p, align 8",
+    "  %blk_i = ptrtoint ptr %blk to i64",
+    "  %off = sub i64 %cur_i, %blk_i",
+    "  %gran = lshr i64 %off, 4",
+    "  %widx = lshr i64 %gran, 6",
+    "  %bidx = and i64 %gran, 63",
+    "  %mask = shl i64 1, %bidx",
+    "  %bits_pp = getelementptr i8, ptr @mlf_nursery_fast, i64 24",
+    "  %bits_p = load ptr, ptr %bits_pp, align 8",
+    "  %word_p = getelementptr i64, ptr %bits_p, i64 %widx",
+    "  %old_w = load i64, ptr %word_p, align 8",
+    "  %new_w = or i64 %old_w, %mask",
+    "  store i64 %new_w, ptr %word_p, align 8",
+    "  ret ptr %cur",
+    "slow:",
+    "  ret ptr null",
+    "}"
+  ];
+  closureInlineDefinition :: Bool -> [] String;
+  closureInlineDefinition needed = if L.not needed then [] else [
+    "define private ptr @mlf.closure.inline(ptr %code, ptr %env) noinline {",
+    "entry:",
+    "  %cur = call ptr @mlf.bump.32()",
+    "  %ok = icmp ne ptr %cur, null",
+    "  br i1 %ok, label %ready, label %slow",
+    "ready:",
+    "  store i64 5, ptr %cur, align 8",
+    "  %p1 = getelementptr i8, ptr %cur, i64 8",
+    "  store ptr %code, ptr %p1, align 8",
+    "  %p2 = getelementptr i8, ptr %cur, i64 16",
+    "  store ptr %env, ptr %p2, align 8",
+    "  %p3 = getelementptr i8, ptr %cur, i64 24",
+    "  store i64 0, ptr %p3, align 8",
+    "  %tagged = getelementptr inbounds i8, ptr %cur, i64 8",
+    "  ret ptr %tagged",
+    "slow:",
+    "  %allocated = tail call ptr @mlf_closure(ptr %code, ptr %env)",
+    "  ret ptr %allocated",
+    "}"
+  ];
+  closureMultiInlineDefinition :: Bool -> [] String;
+  closureMultiInlineDefinition needed = if L.not needed then [] else [
+    "define private ptr @mlf.closure.multi.inline(ptr %code, ptr %env, ptr %desc) noinline {",
+    "entry:",
+    "  %cur = call ptr @mlf.bump.32()",
+    "  %ok = icmp ne ptr %cur, null",
+    "  br i1 %ok, label %ready, label %slow",
+    "ready:",
+    "  store i64 41, ptr %cur, align 8",
+    "  %p1 = getelementptr i8, ptr %cur, i64 8",
+    "  store ptr %code, ptr %p1, align 8",
+    "  %p2 = getelementptr i8, ptr %cur, i64 16",
+    "  store ptr %env, ptr %p2, align 8",
+    "  %p3 = getelementptr i8, ptr %cur, i64 24",
+    "  store ptr %desc, ptr %p3, align 8",
+    "  %tagged = getelementptr inbounds i8, ptr %cur, i64 8",
+    "  ret ptr %tagged",
+    "slow:",
+    "  %allocated = tail call ptr @mlf_closure_multi(ptr %code, ptr %env, ptr %desc)",
+    "  ret ptr %allocated",
+    "}"
+  ];
+  thunkInlineDefinition :: Bool -> [] String;
+  thunkInlineDefinition needed = if L.not needed then [] else [
+    "define private ptr @mlf.thunk.inline(ptr %code, ptr %env) noinline {",
+    "entry:",
+    "  %cur = call ptr @mlf.bump.32()",
+    "  %ok = icmp ne ptr %cur, null",
+    "  br i1 %ok, label %ready, label %slow",
+    "ready:",
+    "  store i64 3, ptr %cur, align 8",
+    "  %p1 = getelementptr i8, ptr %cur, i64 8",
+    "  store ptr %code, ptr %p1, align 8",
+    "  %p2 = getelementptr i8, ptr %cur, i64 16",
+    "  store ptr %env, ptr %p2, align 8",
+    "  %p3 = getelementptr i8, ptr %cur, i64 24",
+    "  store i64 0, ptr %p3, align 8",
+    "  ret ptr %cur",
+    "slow:",
+    "  %allocated = tail call ptr @mlf_thunk(ptr %code, ptr %env)",
+    "  ret ptr %allocated",
+    "}"
+  ];
+  applicationInlineDefinition :: Bool -> [] String;
+  applicationInlineDefinition needed = if L.not needed then [] else [
+    "define private ptr @mlf.application.inline(ptr %fn, ptr %arg) noinline {",
+    "entry:",
+    "  %cur = call ptr @mlf.bump.32()",
+    "  %ok = icmp ne ptr %cur, null",
+    "  br i1 %ok, label %ready, label %slow",
+    "ready:",
+    "  store i64 4, ptr %cur, align 8",
+    "  %p1 = getelementptr i8, ptr %cur, i64 8",
+    "  store ptr %fn, ptr %p1, align 8",
+    "  %p2 = getelementptr i8, ptr %cur, i64 16",
+    "  store ptr %arg, ptr %p2, align 8",
+    "  %p3 = getelementptr i8, ptr %cur, i64 24",
+    "  store i64 0, ptr %p3, align 8",
+    "  ret ptr %cur",
+    "slow:",
+    "  %allocated = tail call ptr @mlf_application(ptr %fn, ptr %arg)",
+    "  ret ptr %allocated",
+    "}"
+  ];
+  -- Compact multi-capture closure allocator (w = 2..7), mirroring @mlf.allocate.thunk.
+  -- Returns canonical Bit-3 WHNF tagged pointer (raw + 8).
+  closureAllocationDefinition :: Bool -> [] String;
+  closureAllocationDefinition needed = if L.not needed then [] else [
+    "define private ptr @mlf.allocate.closure(ptr %code, i64 %count) {",
+    "entry:",
+    "  %cap_bytes = shl i64 %count, 3",
+    "  %size = add i64 %cap_bytes, 32",
+    "  %sz_pad = add i64 %size, 15",
+    "  %aligned = and i64 %sz_pad, -16",
+    "  %cur = load ptr, ptr @mlf_nursery_fast, align 8",
+    "  %lim_p = getelementptr i8, ptr @mlf_nursery_fast, i64 8",
+    "  %lim = load ptr, ptr %lim_p, align 8",
+    "  %cur_i = ptrtoint ptr %cur to i64",
+    "  %lim_i = ptrtoint ptr %lim to i64",
+    "  %avail = sub i64 %lim_i, %cur_i",
+    "  %fits = icmp uge i64 %avail, %aligned",
+    "  br i1 %fits, label %ready, label %slow",
+    "ready:",
+    "  %next = getelementptr i8, ptr %cur, i64 %aligned",
+    "  store ptr %next, ptr @mlf_nursery_fast, align 8",
+    "  %blk_p = getelementptr i8, ptr @mlf_nursery_fast, i64 16",
+    "  %blk = load ptr, ptr %blk_p, align 8",
+    "  %blk_i = ptrtoint ptr %blk to i64",
+    "  %off = sub i64 %cur_i, %blk_i",
+    "  %gran = lshr i64 %off, 4",
+    "  %widx = lshr i64 %gran, 6",
+    "  %bidx = and i64 %gran, 63",
+    "  %mask = shl i64 1, %bidx",
+    "  %bits_pp = getelementptr i8, ptr @mlf_nursery_fast, i64 24",
+    "  %bits_p = load ptr, ptr %bits_pp, align 8",
+    "  %word_p = getelementptr i64, ptr %bits_p, i64 %widx",
+    "  %old_w = load i64, ptr %word_p, align 8",
+    "  %new_w = or i64 %old_w, %mask",
+    "  store i64 %new_w, ptr %word_p, align 8",
+    "  %tail_o = sub i64 %aligned, 8",
+    "  %tail_p = getelementptr i8, ptr %cur, i64 %tail_o",
+    "  store i64 0, ptr %tail_p, align 8",
+    "  store i64 5, ptr %cur, align 8",
+    "  %function = getelementptr i8, ptr %cur, i64 8",
+    "  store ptr %code, ptr %function, align 8",
+    "  %environment = getelementptr i8, ptr %cur, i64 24",
+    "  %capture = getelementptr i8, ptr %cur, i64 16",
+    "  store ptr %environment, ptr %capture, align 8",
+    "  %tagged_env = or i64 %count, 4994023603390382080",
+    "  store i64 %tagged_env, ptr %environment, align 8",
+    "  %tagged = getelementptr inbounds i8, ptr %cur, i64 8",
+    "  ret ptr %tagged",
+    "slow:",
+    "  %allocated = call ptr @mlf_closure_new(ptr %code, i64 %count)",
+    "  ret ptr %allocated",
+    "}"
+  ];
+  compactClosureWidth :: Int;
+  compactClosureWidth = 7;
+  closureCaptureHelper :: Int -> String;
+  closureCaptureHelper width = "@mlf.closure.capture." ++ showInt width;
+  closureCaptureDefinitions :: (String -> Bool) -> [] String;
+  closureCaptureDefinitions needs = L.concatMap (\width ->
+    if needs (closureCaptureHelper width) then closureCaptureDefinition width else []) (L.range 2 compactClosureWidth);
+  closureCaptureDefinition :: Int -> [] String;
+  closureCaptureDefinition width = let {
+    indices = L.range 1 width;
+    name prefix i = prefix ++ showInt i;
+    formals = L.intercalate ", " ((:) "ptr %code" (L.map (\i -> pointer (name "%capture" i)) indices));
+    store i = let { slot = name "%slot" i; value = name "%capture" i } in [
+      "  " ++ slot ++ " = getelementptr i8, ptr %env, i64 " ++ showInt (8 * i),
+      "  store ptr " ++ value ++ ", ptr " ++ slot ++ ", align 8, !tbaa !3"
+    ]
+  } in L.concat [
+    ["define private ptr " ++ closureCaptureHelper width ++ "(" ++ formals ++ ") noinline {",
+     "entry:",
+     "  %closure = call ptr @mlf.allocate.closure(ptr %code, i64 " ++ showInt width ++ ")",
+     "  %env.slot = getelementptr inbounds i8, ptr %closure, i64 8",
+     "  %env = load ptr, ptr %env.slot, align 8, !tbaa !3"],
+    L.concatMap store indices,
+    ["  ret ptr %closure", "}"]
   ]
 }

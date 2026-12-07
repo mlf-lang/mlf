@@ -790,7 +790,7 @@ module Bootstrap.LLVM.Native where {
                               L.foldM
                                 (\f a ->
                                    do {
-                                     app <- call "@mlf_application" (args2 (pointer f) (pointer a));
+                                     app <- callPrivateHelper "@mlf.application.inline" (args2 (pointer f) (pointer a));
                                      forceValue app
                                    })
                                 initial

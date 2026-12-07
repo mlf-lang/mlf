@@ -2481,9 +2481,7 @@ static MlfValue *code_value(Tag tag, MlfCode code, MlfEnv *env) {
  * environment before evaluating its body. Clearing is essential: after the
  * thunk is entered, its update root otherwise keeps every captured value
  * alive through this shared allocation, even after the union is cleared. */
-MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
-    if (!code) fail("missing native code");
-    if (!count) return code_value(THUNK, code, NULL);
+static MlfObj *alloc_compact_code_value(Tag tag, MlfCode code, uint64_t count) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
     if (count > UINT32_MAX || count > (SIZE_MAX - sizeof(MlfObj) - sizeof(MlfEnv)) / sizeof(MlfValue *))
         fail("environment too large");
@@ -2492,7 +2490,7 @@ MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
      * displacement registration at byte 24 also covers this environment. */
     const size_t prefix = offsetof(MlfObj, as.closure) + sizeof(((MlfObj *)0)->as.closure);
     _Static_assert(offsetof(MlfObj, as.closure) + sizeof(((MlfObj *)0)->as.closure) == 24, "compact capture prefix ABI");
-    _Static_assert(THUNK == 3 && offsetof(MlfObj, as.closure.code) == 8 && offsetof(MlfObj, as.closure.env) == 16 && sizeof(MlfEnv) == 8, "compact inline thunk ABI");
+    _Static_assert(THUNK == 3 && CLOSURE == 5 && offsetof(MlfObj, as.closure.code) == 8 && offsetof(MlfObj, as.closure.env) == 16 && sizeof(MlfEnv) == 8, "compact inline closure/thunk ABI");
     size_t size = prefix + sizeof(MlfEnv) + (size_t)count * sizeof(MlfValue *);
     MlfObj *result = NULL;
     if (nursery_enabled && size <= nursery_max_obj) {
@@ -2503,12 +2501,23 @@ MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
         if (nursery_enabled) nursery_register_fresh_old(result, FRESH_OLD_COMPACT_ENV, (size_t)count);
     }
     MlfEnv *env = (MlfEnv *)((unsigned char *)result + prefix);
-    result->tag = THUNK;
+    result->tag = tag;
     result->as.closure.code = code;
     result->as.closure.env = env;
     env->count = env_make_count(ENV_EMBEDDED_TAG, (size_t)count);
+    return result;
+}
 
-    return mlf_tag_deferred(result);
+MlfValue *mlf_thunk_new(MlfCode code, uint64_t count) {
+    if (!code) fail("missing native code");
+    if (!count) return code_value(THUNK, code, NULL);
+    return mlf_tag_deferred(alloc_compact_code_value(THUNK, code, count));
+}
+
+MlfValue *mlf_closure_new(MlfCode code, uint64_t count) {
+    if (!code) fail("missing native code");
+    if (!count) return code_value(CLOSURE, code, NULL);
+    return mlf_tag_whnf(alloc_compact_code_value(CLOSURE, code, count));
 }
 
 MlfValue *mlf_thunk(MlfCode code, MlfEnv *env) { return code_value(THUNK, code, env); }
