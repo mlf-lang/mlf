@@ -70,5 +70,5 @@ their scheduler. A retry clears the previous public paths before checking inputs
 
 The timed current-source route records the seed preparation separately in
 `current-seed/bootstrap.json`. The native manager rebuild and checked root build
-retain their timing and RSS gates. `test-timed-shared-seed.sh` checks rejection
+retain their timing and RSS gates. `test-bootstrap-controls.sh` checks rejection
 of an obsolete explicit seed before tool publication.

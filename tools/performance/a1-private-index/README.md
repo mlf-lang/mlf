@@ -10,7 +10,7 @@ and producer authentication. Run its platform tests and the shared builder's
 toolchain discovery tests from the repository root.
 
 ```sh
-python3 -B tools/testing/run.py release-performance-a1-platform
+python3 -B tools/testing/run.py python-performance-controls
 ```
 
 ## Historical A1 experiment

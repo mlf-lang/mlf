@@ -64,80 +64,13 @@ def verify_result(returncode, stdout, stderr):
 
 
 def self_test():
-    import sys
+    import unittest
+    import test_parameter_field_graph_controls
 
-    sys.path.insert(0, str(ROOT / 'tools/testing'))
-    import events
-
-    def check(label, action):
-        identity = 'release/parameter-field-controls/' + label.lower().replace(' ', '-')
-        events.start(identity)
-        try:
-            action()
-        except Exception as error:
-            events.result(identity, 'fail', detail=str(error))
-            raise
-        events.result(identity, 'pass')
-
-    def rejects(action, label):
-        try:
-            action()
-        except ValueError:
-            return
-        raise AssertionError('accepted ' + label)
-
-    # Fixed independent wire oracle, not generated from EXPECTED_CHECKS or the
-    # Haskell fixture. Mutating the gate's inventory must not redefine success.
-    fixed = b"""PASS rigid root-local quantifier is eligible
-PASS authored copy map and full expected graph
-PASS original nodes and captured skolem remain unchanged
-PASS indexed materialization matches authored graph and rebuilt indexes
-PASS sealed case and shared step evaluator agree
-PASS flexible same-shape lower bound remains shared
-PASS abstract rigid skolem remains shared
-PASS inert constant-bound prefix remains shared
-PASS nested-rank-only quantifier remains shared
-PASS flexible bottom remains shared
-PASS rigid bottom copies exactly its root
-PASS missing non-Gen and replayed destinations reject
-PASS internally captured nominal skolem is never copied
-PASS invalid later descriptor rejects the whole case
-PASS malformed binder cycle rejects before traversal
-PASS high alias fresh-counter forgery rejects
-PASS no-op case does not conceal malformed indexes
-PASS higher-kinded local variables preserve kind and identity sharing
-field projection graph: passed (18 authored checks)
-"""
-    check('complete output', lambda: verify_result(0, fixed, b''))
-    lines = fixed.splitlines(keepends=True)
-    mutations = [
-        ('missing observation', b''.join(lines[:-2] + lines[-1:])),
-        ('extra observation', fixed + b'PASS unauthorized observation\n'),
-        ('duplicate observation', b''.join(lines[:1] + lines)),
-        ('reordered observations', b''.join([lines[1], lines[0]] + lines[2:])),
-        ('partial output', lines[0]),
-        ('missing banner', b''.join(lines[:-1])),
-        ('wrong banner', fixed.replace(b'18 authored checks', b'17 authored checks')),
-        ('diagnostic stdout', fixed + b'warning: incomplete\n'),
-        ('invalid UTF-8', b'\xff'),
-        ('CRLF output', fixed.replace(b'\n', b'\r\n')),
-        ('missing terminal newline', fixed[:-1]),
-    ]
-    for label, changed in mutations:
-        check(label, lambda: rejects(lambda: verify_result(0, changed, b''), label))
-    for label, status, stderr in [('nonzero-exit', 1, b''), ('signal', -9, b''), ('stderr', 0, b'warning\n')]:
-        check(label, lambda: rejects(lambda: verify_result(status, fixed, stderr), label))
-
-    def rejects_altered_inventory():
-        original = EXPECTED_CHECKS[:]
-        try:
-            EXPECTED_CHECKS.reverse()
-            rejects(lambda: verify_inventory(fixed), 'altered oracle inventory')
-        finally:
-            EXPECTED_CHECKS[:] = original
-
-    check('different-oracle', rejects_altered_inventory)
-    print('parameter field graph runner: passed (16 fixed-output controls)')
+    suite = unittest.defaultTestLoader.loadTestsFromModule(test_parameter_field_graph_controls)
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    if not result.wasSuccessful():
+        raise SystemExit(1)
 
 
 def main():
