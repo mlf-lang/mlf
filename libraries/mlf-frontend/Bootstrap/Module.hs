@@ -1468,7 +1468,9 @@ module Bootstrap.Module where {
       return (R.SharedBind q x y z f)
     };
     SGuard cond body fallback -> do {
-      c <- child cond; b <- child body; fmap (R.Guard c b) (child fallback)
+      c <- if isUnshadowedPrimitiveOtherwise bound env cond then return (R.BoolLit True) else child cond;
+      b <- child body;
+      fmap (R.Guard c b) (child fallback)
     };
     SGuardFail -> return R.GuardFail;
     SInfixChain _ _ -> Fresh.freshFail "infix chains must be resolved before name resolution";
@@ -1492,6 +1494,22 @@ module Bootstrap.Module where {
     SWantedScope _ _ -> Fresh.freshFail "dictionary holes are reserved for dictionary translation";
     SWantedRefs _ _ -> Fresh.freshFail "dictionary holes are reserved for dictionary translation";
     SWanted _ _ -> Fresh.freshFail "dictionary holes are reserved for dictionary translation"
+  };
+  stripGuardCallSite :: SExpr -> SExpr;
+  stripGuardCallSite expr = case expr of {
+    SCallSite _ _ inner -> stripGuardCallSite inner;
+    _ -> expr
+  };
+  isUnshadowedPrimitiveOtherwise :: Map String Binder -> Interface -> SExpr -> Bool;
+  isUnshadowedPrimitiveOtherwise bound env cond = case stripGuardCallSite cond of {
+    SVar name ->
+      if M.member compareString name bound
+      then False
+      else case lookupEntity Terms name env of {
+        Right entity -> eqString (owner entity) "MLF.Primitive" && eqString (spelling entity) "otherwise" && isRole Value entity;
+        Left _ -> False
+      };
+    _ -> False
   };
   ownName names local namespace name =
     do {

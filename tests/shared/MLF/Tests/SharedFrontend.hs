@@ -2914,8 +2914,6 @@ module MLF.Tests.SharedFrontend where {
       "main = if | True -> 1\n        | otherwise -> 2",
       "f (:) = 1", "\\(%%) (%%) -> 1", "let { ((%%),(%%)) = (addInt,addInt) } in 1",
       "\\(->) -> 1", "\\(%% :: Int -> Int -> Int) -> 1",
-      "f n | n > 0 = 1", "case 1 of { n | n > 0 -> 2 }",
-      "case 1 of { n | otherwise -> 2 | otherwise -> 3 }",
       "f = 1\n{-# LANGUAGE GADTs #-}", "import Prelude\n1", "import MLF.Host.Base\n1", "main = 1\n-- mlf:syntax mlf-haskell-v1"];
     check "empty guard-if reports missing otherwise" (case mlfParse "if {}" of {
       Left message -> recursiveEndsWith "guard block requires a final otherwise branch" message;
@@ -3340,6 +3338,13 @@ module MLF.Tests.SharedFrontend where {
          Left (CompileError Inference message) -> recursiveStartsWith "non-exhaustive case; missing: Nothing" message;
          _ -> False
        });
+    refutableRank2CtorLambda <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "import MLF.Primitive\ndata Maybe a = Nothing | Just a\n(\\(f :: forall a. a -> a) (Just x) -> f x) (\\z -> z) (Just 1)");
+    check "Rank-2 annotated + refutable constructor lambda stays statically non-exhaustive"
+      (case refutableRank2CtorLambda of {
+         Left (CompileError Inference message) -> recursiveStartsWith "non-exhaustive case; missing: Nothing" message;
+         _ -> False
+       });
     refutableLitLambda <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
       (mlfHeader ++ "import MLF.Primitive\n(\\1 -> 42) 1");
     check "refutable literal lambda stays statically non-exhaustive"
@@ -3503,6 +3508,126 @@ module MLF.Tests.SharedFrontend where {
        all (\e -> isLeft (P.validateSharedModule (sharedWith e (SDefaultPattern Nothing) emptySourceFrontendDecls))) newExprs &&
        all (\p -> isLeft (P.validateSharedModule (sharedWith (SIntLit 1) p emptySourceFrontendDecls))) newPatterns)
   };
+  mlfWaveF1bGuardChecks :: IO ();
+  mlfWaveF1bGuardChecks = let {
+    compileScript mode text = C.compileModulesWithPrelude mode M.empty "script.emlf" (mlfHeader ++ text);
+    compileMlf text = compileScript ImplicitPrelude ("import MLF.Primitive\n" ++ text);
+    expectFail label mode text expectedPhase expectedSub = do {
+      result <- compileScript mode text;
+      check label (case result of {
+        Left (CompileError p message) -> eqString (showPhase p) (showPhase expectedPhase) && recursiveStartsWith expectedSub message;
+        Right _ -> False
+      })
+    };
+    showPhase p = case p of {
+      Parsing -> "Parsing";
+      ModuleResolution -> "ModuleResolution";
+      Inference -> "Inference";
+      Resolution -> "Resolution";
+      _ -> "Other"
+    };
+    parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text)
+  } in do {
+    -- 1. Cross-clause equation guard fallthrough (single & multi-arg, Module + Standalone paths)
+    mlfInt "f x | x > 10 = 100 | x > 0 = x\nf 0 = 42\nf _ = 0\nf 20 + f 5 + f 0 + f (-3) - 105" 42;
+    mlfScriptInt "f x | x > 10 = 100 | x > 0 = x\nf 0 = 42\nf _ = 0\nf 0" 42;
+    mlfInt "g x y | x > 0 = x + y\ng 0 y = y\ng _ _ = 7\ng 10 2 + g 0 23 + g (-1) 99" 42;
+
+    -- 2. Constructor + guard fallthrough (to sibling constructor, wildcard, and complete-family + wildcard)
+    mlfInt "data Maybe a = Nothing | Just a\nh (Just x) | x > 0 = x\nh (Just _) = 10\nh Nothing = 20\nh (Just 12) + h (Just (-1)) + h Nothing" 42;
+    mlfInt "data Maybe a = Nothing | Just a\nh (Just x) | x > 0 = x\nh _ = 20\nh (Just 2) + h (Just (-1)) + h Nothing" 42;
+    mlfInt "data Maybe a = Nothing | Just a\nh (Just x) | x > 0 = x\nh Nothing = 10\nh _ = 30\nh (Just 2) + h Nothing + h (Just (-5))" 42;
+
+    -- 3. Guarded case alternatives with flat patterns (bypassing flat SCase fast path)
+    mlfInt "data Maybe a = Nothing | Just a\ncase Just (-3) of { Just n | n > 0 -> n; Just _ -> 42; Nothing -> 0 }" 42;
+    mlfInt "case 0 of { n | n > 0 -> 1; _ -> 42 }" 42;
+    mlfScriptInt "case 0 of { n | n > 0 -> 1; _ -> 42 }" 42;
+
+    -- 4. Clause-scoped where (value & pattern bindings): zero leakage & lazy fallback / lazy where
+    mlfInt "y = 40\nf x | ok = y where { y = x + 1; ok = y > 10 }\nf x = y + x\nf 2" 42;
+    mlfInt "f x | a > 0 = a + b where { (a, b) = (x, 2) }\nf _ = 42\nf 40 + f 0 - 42" 42;
+    mlfInt "f x | x > 0 = 42\nf _ = panic \"fallback evaluated eagerly\"\nf 1" 42;
+    mlfInt "f x | x > 0 = y where { y = panic \"unused where evaluated eagerly\" }\nf _ = 42\nf 0" 42;
+
+    -- 5. Ordinary shadowable otherwise (parameter, let, standalone top-level, module top-level, qualified)
+    mlfInt "f otherwise | otherwise = 10\nf _ = 32\nf True + f False" 42;
+    mlfInt "let { otherwise = False } in case 1 of { _ | otherwise -> 1; _ -> 42 }" 42;
+    mlfInt "let { otherwise = False } in case 1 of { _ | otherwise -> 1 | MLF.Primitive.otherwise -> 42 }" 42;
+    mlfScriptInt "otherwise = False\nf x | otherwise = 1\nf _ = 42\nf 0" 42;
+    mlfScriptInt "f x | otherwise = x\nf 42" 42;
+    mlfScriptInt "module Main where\nimport MLF.Primitive hiding (otherwise)\notherwise = False\nf x | otherwise = 1\nf _ = 42\nmain = f 0" 42;
+    mlfScriptInt "module Main where\nimport qualified MLF.Primitive as P\nf x | x P.> 0 = x | P.otherwise = 42\nmain = f 0" 42;
+
+    -- 6. Overloaded string patterns + guarded fallthrough (1-arg direct and 2-arg non-direct)
+    mlfInt "f :: String -> Int\nf \"a\" | False = 1\nf \"a\" = 42\nf _ = 0\nf \"a\"" 42;
+    mlfInt "data Maybe a = Nothing | Just a\ng :: String -> Maybe Int -> Int\ng \"a\" (Just x) | x > 0 = x\ng _ _ = 20\ng \"a\" (Just 2) + g \"a\" (Just (-1)) + g \"b\" (Just 9)" 42;
+
+    -- 7. As-pattern (@) and lazy pattern (~) with guarded fallthrough
+    mlfInt "f p@(a, b) | a > 0 = (case p of { (u, _) -> u }) + b\nf _ = 20\nf (20, 2) + f (0, 99)" 42;
+    mlfInt "g ~(a, b) | a > 0 = b\ng _ = 20\ng (1, 22) + g (0, panic \"lazy unused\")" 42;
+
+    -- 8. Nested guarded case inside guarded equation (inner fallthrough stays inner)
+    mlfInt "f x | x >= 0 = case x of { n | n > 10 -> 100; _ -> 42 }\nf _ = 0\nf 5 + f (-1)" 42;
+
+    -- 9. Polymorphic guarded fallthrough, Rank-2 annotated parameter with guard, and guarded instance methods
+    mlfInt "pick flag | flag = (\\x -> x)\npick _ = (\\y -> y)\nif pick False True then pick True 42 else 0" 42;
+    mlfInt "apply (f :: forall a. a -> a) (x, y) | x > 0 = f x + y | otherwise = f y\napply (\\z -> z) (20, 2) + apply (\\z -> z) (0, 20)" 42;
+    mlfInt "data Maybe a = Nothing | Just a\nclass Eval a where { eval :: a -> Int }\ninstance Eval (Maybe Int) where { eval (Just n) | n > 0 = n; eval _ = 42 }\neval (Just (-5))" 42;
+    mlfInt "let { step n | n > 0 = n; step _ = 42 } in step (-1)" 42;
+
+    -- 10. Static exhaustiveness rejections (parseable H2010, rejected statically, zero runtime PPanic)
+    check "unguarded-fallback-free equations/cases parse in mlf-haskell-v1"
+      (isRight (mlfParse "f n | n > 0 = 1") &&
+       isRight (mlfParse "case 1 of { n | n > 0 -> 2 }") &&
+       isRight (mlfParse "case 1 of { n | otherwise -> 2 | otherwise -> 3 }"));
+    expectFail "single-clause guard without fallback is statically non-exhaustive"
+      ImplicitPrelude "import MLF.Primitive\nf n | n > 0 = 1\nf 1" Inference "non-exhaustive patterns";
+    expectFail "guarded case without fallback is statically non-exhaustive"
+      ImplicitPrelude "import MLF.Primitive\ncase 1 of { n | n > 0 -> 2 }" Inference "non-exhaustive patterns";
+    expectFail "constructor guard without fallback for same constructor is non-exhaustive"
+      ImplicitPrelude "import MLF.Primitive\ndata Maybe a = Nothing | Just a\nf (Just x) | x > 0 = x\nf Nothing = 0\nf (Just 1)" Inference "non-exhaustive patterns";
+    expectFail "shadowed otherwise does not satisfy static exhaustiveness"
+      ImplicitPrelude "import MLF.Primitive\nlet { otherwise = False } in case 1 of { _ | otherwise -> 1 }" Inference "non-exhaustive patterns";
+    expectFail "NoImplicitPrelude rejects unbound otherwise in module guard"
+      NoImplicitPrelude "module Main where\nf x | otherwise = 1\nmain = f 0" ModuleResolution "";
+    expectFail "NoImplicitPrelude rejects unbound otherwise in standalone guard"
+      NoImplicitPrelude "f x | otherwise = 1\nf 0" ModuleResolution "";
+
+    -- 11. Unreachable guard / clause & non-Bool annotated guard rejections
+    expectFail "guard after unshadowed otherwise is unreachable"
+      ImplicitPrelude "import MLF.Primitive\ncase 1 of { n | otherwise -> 2 | otherwise -> 3 }" Inference "unreachable guard branch";
+    expectFail "guard after literal True is unreachable"
+      ImplicitPrelude "import MLF.Primitive\nf x | True = 1 | x > 0 = 2\nf 1" Inference "unreachable guard branch";
+    expectFail "clause after total guarded clause is unreachable"
+      ImplicitPrelude "import MLF.Primitive\nf x | x > 0 = 1 | otherwise = 2\nf _ = 3\nf 1" Inference "unreachable pattern or function equation";
+    badGuardAnn <- compileMlf "f x | (otherwise :: Int) = 1 | otherwise = 2\nf 0";
+    check "annotated non-Bool otherwise guard is rejected at Inference"
+      (case badGuardAnn of { Left (CompileError Inference _) -> True; _ -> False });
+
+    -- 12. Cross-crate sealed .mlfci/.mlfco round-trip for fallthrough guards + where
+    let {
+      guardLib = "module GuardLib where\nclassify x | ok = y where { y = x + 1; ok = y > 10 }\nclassify 0 = 42\nclassify _ = 7\n";
+      guardClient = "module Main where\nimport GuardLib (classify)\nmain = classify 15 + classify 0 + classify (-1) - 23\n"
+    };
+    gLibParsed <- recursiveRight "parse guard producer crate" (parseMod "GuardLib" guardLib);
+    gBuiltin <- recursiveRight "builtin dependency for guards" Artifact.builtinPrelude;
+    let { gBase = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface gBuiltin)] };
+    gLibBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "guardlib" "" [gLibParsed] gBase;
+    gLibRoot <- recursiveRight "compile guard producer crate" (mapLeft C.prettyError gLibBuilt);
+    let { gLibObj = Session.rootObject gLibRoot; gLibIface = Artifact.objectInterface gLibObj };
+    gClientParsed <- recursiveRight "parse guard client crate" (parseMod "Main" guardClient);
+    gClientBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "guardclient" "Main" [gClientParsed]
+      ((,) "/guardlib.mlfci" gLibIface : gBase);
+    gClientRoot <- recursiveRight "compile guard client crate" (mapLeft C.prettyError gClientBuilt);
+    gLinked <- recursiveRight "link cross-crate fallthrough guards"
+      (Artifact.linkObjects [Session.rootObject gClientRoot, gLibObj, gBuiltin] "guardclient");
+    groundLocalInt "cross-crate fallthrough guards evaluation" gLinked 42;
+
+    -- 13. Shared & legacy syntax boundaries remain intact
+    check "shared syntax still rejects guarded equations and legacy keeps parse-time otherwise rule"
+      (reject "f x | x > 0 = 1 | otherwise = 2\nmain = f 1" &&
+       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nchoose x | x > 0 = x\nmain = choose 1\n"))
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -3514,6 +3639,7 @@ module MLF.Tests.SharedFrontend where {
       mlfOperatorChecks;
       mlfOperatorInterfaceChecks;
       mlfWaveF1aChecks;
+      mlfWaveF1bGuardChecks;
       mlfWaveF2Pr1Checks;
       mlfIdentityChecks;
       mlfScopeChecks;
