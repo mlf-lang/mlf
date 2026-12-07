@@ -3446,6 +3446,90 @@
       }
     },
     {
+      "id": "harness/runtime-multi-apply-preserves-dispatch-and-fallbacks",
+      "unit": "harness",
+      "name": "runtime multi-apply preserves dispatch and fallbacks",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_runtime_multi_apply_preserves_dispatch_and_fallbacks"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
+      "id": "harness/runtime-direct-prim-ctor-dispatch",
+      "unit": "harness",
+      "name": "runtime direct prim and constructor dispatch",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_runtime_direct_prim_ctor_dispatch"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
+      "id": "harness/runtime-static-roots-and-null-env-closures",
+      "unit": "harness",
+      "name": "runtime static roots and null-env closures",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_runtime_static_roots_and_null_env_closures"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
       "id": "harness/runtime-state-actions-preserve-laziness-and-roots",
       "unit": "harness",
       "name": "runtime state actions preserve laziness and roots",
