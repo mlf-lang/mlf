@@ -2,6 +2,7 @@
 module Main where
 import Prelude
 import Control.Monad (unless,forM_)
+import Data.List (isInfixOf)
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Checked as C
 import qualified Bootstrap.X.Type as Ty
@@ -89,4 +90,52 @@ main=do
    (consumer [T.DataDecl "StoredA" [] [T.ConstructorDecl "MkStoredA" [T.Applied "Int" []]],storedB])))
  assert "constructor collision rejected" (left (N.crateConstructorTags
    [storedA,storedB,T.DataDecl "Collision" [] [T.ConstructorDecl "MkStoredA" []]]))
+ let one = T.DataDecl "One" [] [T.ConstructorDecl "MkOne" [T.Applied "Int" []]]
+     opt = T.DataDecl "Opt" [] [T.ConstructorDecl "NoneOpt" [],T.ConstructorDecl "SomeOpt" [T.Applied "Int" []]]
+     tri = T.DataDecl "Tri" [] [T.ConstructorDecl "TriA" [],T.ConstructorDecl "TriB" [],T.ConstructorDecl "TriC" []]
+     both = T.DataDecl "Both" [] [T.ConstructorDecl "LeftBox" [T.Applied "Int" []],T.ConstructorDecl "RightBox" [T.Applied "Int" []]]
+     caseFn ty alts = T.XAbs (name 10 "v") ty (T.XCase (T.XVarTerm (name 10 "v")) int alts)
+     alt c fs rhs = T.XAlternative (T.XConstructorPattern c fs) rhs
+     oneFn = caseFn (T.XCon "One" []) [alt "MkOne" [T.Just (name 11 "a")] (T.XVarTerm (name 11 "a"))]
+     optFn = caseFn (T.XCon "Opt" [])
+       [alt "NoneOpt" [] (T.XIntTerm 0),alt "SomeOpt" [T.Just (name 12 "a")] (T.XVarTerm (name 12 "a"))]
+     triFn = caseFn (T.XCon "Tri" [])
+       [alt "TriA" [] (T.XIntTerm 1),alt "TriB" [] (T.XIntTerm 2),alt "TriC" [] (T.XIntTerm 3)]
+     bothFn = caseFn (T.XCon "Both" [])
+       [alt "LeftBox" [T.Just (name 13 "a")] (T.XVarTerm (name 13 "a")),
+        alt "RightBox" [T.Just (name 14 "b")] (T.XVarTerm (name 14 "b"))]
+     triDefaultFn = caseFn (T.XCon "Tri" [])
+       [alt "TriA" [] (T.XIntTerm 1),T.XAlternative (T.XDefaultPattern T.Nothing) (T.XIntTerm 0)]
+     userCode s = case break ("define private ptr @mlf.code." `isInfixOf`) (lines s) of
+       (_,rest) -> unlines rest
+     emitLibCase d ty fn = let
+       l = right (N.prepareLayout identity [("f","f",T.XArrow ty int)] [d])
+       sp = right (C.appendSpine C.emptySpine (right (C.check (T.XWithData [d] (T.XLet (name 0 "f") fn unit)))))
+       in userCode (concatMap P.textToChars (right (emitLibrary l sp)))
+     emitRootCase d fn = userCode (concatMap P.textToChars
+       (right (N.emitCrateProgram [] (right (C.check (T.XWithData [d] fn))))))
+     noGeneric s = not (", 7\n" `isInfixOf` s) && not ("lshr i64 " `isInfixOf` s)
+     libOne = emitLibCase one (T.XCon "One" []) oneFn
+     libOpt = emitLibCase opt (T.XCon "Opt" []) optFn
+     libTri = emitLibCase tri (T.XCon "Tri" []) triFn
+     libBoth = emitLibCase both (T.XCon "Both" []) bothFn
+     libTriDefault = emitLibCase tri (T.XCon "Tri" []) triDefaultFn
+     rootOpt = emitRootCase opt optFn
+     rootBoth = emitRootCase both bothFn
+     ioUnit = T.XCon "IO" [T.XCon "()" []]
+     impLayout = right (N.prepareLayout identity [("f","f",T.XArrow int (T.XCon "Opt" []))] [opt])
+     factoryCaseBody = T.XAbs (name 20 "f") (T.XArrow int (T.XCon "Opt" []))
+       (T.XCase (T.XApp (T.XVarTerm (name 20 "f")) (T.XIntTerm 1)) ioUnit
+         [alt "NoneOpt" [] (T.XApp (T.XPrimitive T.PPrintInt []) (T.XIntTerm 0)),
+          alt "SomeOpt" [T.Just (name 21 "a")] (T.XApp (T.XPrimitive T.PPrintInt []) (T.XVarTerm (name 21 "a")))])
+     rootFactoryOpt = userCode (concatMap P.textToChars
+       (right (N.emitCrateExecutableWithFactories [(impLayout,"f",1)] (right (C.check (T.XWithData [opt] factoryCaseBody))))))
+ assert "library SingleCase specializes dispatch" (noGeneric libOne && not ("switch i64 " `isInfixOf` libOne))
+ assert "library BinaryCase specializes dispatch" (noGeneric libOpt && "icmp eq ptr " `isInfixOf` libOpt && not ("switch i64 " `isInfixOf` libOpt))
+ assert "library ImmediateCases specializes dispatch" (noGeneric libTri && "ptrtoint ptr " `isInfixOf` libTri && "switch i64 " `isInfixOf` libTri)
+ assert "library HeapCases specializes dispatch" (noGeneric libBoth && "load i64, ptr " `isInfixOf` libBoth && "switch i64 " `isInfixOf` libBoth)
+ assert "library default alternative retains generic tag dispatch" (", 7\n" `isInfixOf` libTriDefault && "lshr i64 " `isInfixOf` libTriDefault)
+ assert "root BinaryCase specializes dispatch" (noGeneric rootOpt && "icmp eq ptr " `isInfixOf` rootOpt && not ("switch i64 " `isInfixOf` rootOpt))
+ assert "root HeapCases specializes dispatch" (noGeneric rootBoth && "load i64, ptr " `isInfixOf` rootBoth && "switch i64 " `isInfixOf` rootBoth)
+ assert "root factory BinaryCase specializes dispatch" (noGeneric rootFactoryOpt && "icmp eq ptr " `isInfixOf` rootFactoryOpt && not ("switch i64 " `isInfixOf` rootFactoryOpt))
  putStrLn "PASS native crate closed layouts, stable tags and collision rejection"
