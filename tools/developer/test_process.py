@@ -53,6 +53,8 @@ def fixture(role, root):
         with mock.patch.object(subprocess, 'Popen', interrupt_before_return):
             return process.run_build(args('leader', root), root)
     else:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_DFL)
         return process.run_build(args('leader', root), root)
 
 
@@ -68,14 +70,17 @@ def check_tools_fixture(root, script):
     (root / 'tests/test-catalog.json').write_text(json.dumps({
         'external_adapters': ['tools/developer/fixture-suites.json'],
     }))
-    names = ('commands', 'process')
+    entries = (
+        ('python-developer', 'commands'),
+        ('compiler-shapes-contract', 'process'),
+    )
     (suite / 'fixture-suites.json').write_text(json.dumps({
-        f'release-developer-{name}': {
+        suite_name: {
             'command': ['python3', '-B', f'tools/developer/test_{name}.py'],
             'kind': 'exit',
             'ids': [f'fixture/{name}'],
         }
-        for name in names
+        for suite_name, name in entries
     }))
     shutil.copyfile(SCRIPT.parents[1] / 'dev.py', tools / 'dev.py')
     shutil.copyfile(process.__file__, suite / 'process.py')
@@ -116,14 +121,14 @@ class BuildProcessTests(unittest.TestCase):
                 check_tools_fixture(root, script + 'fixture("leader", Path.cwd())\n')
                 if phase != 'run':
                     (root / 'tools/developer/fixture-suites.json').write_text(json.dumps({
-                        'release-developer-commands': {
+                        'python-developer': {
                             'command': ['python3', 'tools/developer/test_commands.py'],
                             'kind': 'receipt', 'prefix': 'fixture/', 'list_args': ['--list'],
                             'receipt': {'output': '--output', 'cases': 'cases'},
                         }}))
                 record = root / 'report.json'
                 cli = subprocess.Popen([sys.executable, root / 'tools/testing/run.py',
-                                        'release-developer-commands', '--report', record,
+                                        'python-developer', '--report', record,
                                         *(['--list'] if phase == 'list' else [])],
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 try:

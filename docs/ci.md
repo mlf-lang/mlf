@@ -378,9 +378,7 @@ One further check verifies that the source wrapper needs no native build
 dependencies and still blocks forbidden tools:
 
 ```sh
-tools/release/test-smoke-receipts.sh
-tools/release/test-source-smoke-diagnostics.sh
-tools/release/test-pr-smoke-cli-watchdog.sh
+tools/release/test-source-smoke-controls.sh
 ```
 
 Four additional supervision checks exercise successful completion, failed
@@ -442,7 +440,7 @@ list the corpus with `python3 -B tools/testing/run.py formatter-compatibility --
 Run `python3 -B tools/testing/run.py formatter-compatibility --exact formatter/control/parser-rejection`
 to exercise that control alone.
 The [developer checks](../CONTRIBUTING.md) expose their own selectors, for example
-`python3 -B tools/dev.py check-tools --suite release-developer-process --list`.
+`python3 -B tools/dev.py check-tools --suite python-developer --list`.
 
 ## Timing and evidence
 

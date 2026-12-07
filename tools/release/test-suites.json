@@ -229,31 +229,6 @@
       "release/package-publishing/damaged-asset"
     ]
   },
-  "release-smoke-receipts": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-smoke-receipts.sh"
-    ],
-    "ids": [
-      "release/smoke-receipts/source-smoke/wrapper-args",
-      "release/smoke-receipts/source-smoke/runtime-profile",
-      "release/smoke-receipts/source-smoke/native-environment",
-      "release/smoke-receipts/source-smoke/direct-args",
-      "release/smoke-receipts/source-smoke/missing-seed",
-      "release/smoke-receipts/pr-smoke/wrapper-args",
-      "release/smoke-receipts/pr-smoke/runtime-profile",
-      "release/smoke-receipts/pr-smoke/native-environment",
-      "release/smoke-receipts/pr-smoke/direct-args",
-      "release/smoke-receipts/pr-smoke/missing-seed",
-      "release/smoke-receipts/extended-pr-smoke/wrapper-args",
-      "release/smoke-receipts/extended-pr-smoke/runtime-profile",
-      "release/smoke-receipts/extended-pr-smoke/native-environment",
-      "release/smoke-receipts/extended-pr-smoke/direct-args",
-      "release/smoke-receipts/extended-pr-smoke/missing-seed",
-      "release/smoke-receipts/no-native-dependencies"
-    ]
-  },
   "release-fetch-seed": {
     "kind": "events",
     "command": [
@@ -526,117 +501,6 @@
       "release/pr-gate/fast/async-opt-in/skipped"
     ]
   },
-  "release-qualification-gate": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-qualification-gate.sh"
-    ],
-    "ids": [
-      "release/qualification-gate/complete",
-      "release/qualification-gate/benchmark-game/failure",
-      "release/qualification-gate/benchmark-game/cancelled",
-      "release/qualification-gate/benchmark-game/skipped",
-      "release/qualification-gate/benchmark-game/pending",
-      "release/qualification-gate/benchmark-game/missing",
-      "release/qualification-gate/linux-candidate/failure",
-      "release/qualification-gate/linux-candidate/cancelled",
-      "release/qualification-gate/linux-candidate/skipped",
-      "release/qualification-gate/linux-candidate/pending",
-      "release/qualification-gate/linux-candidate/missing",
-      "release/qualification-gate/linux-port/failure",
-      "release/qualification-gate/linux-port/cancelled",
-      "release/qualification-gate/linux-port/skipped",
-      "release/qualification-gate/linux-port/pending",
-      "release/qualification-gate/linux-port/missing",
-      "release/qualification-gate/linux-port-preparation/failure",
-      "release/qualification-gate/linux-port-preparation/cancelled",
-      "release/qualification-gate/linux-port-preparation/skipped",
-      "release/qualification-gate/linux-port-preparation/pending",
-      "release/qualification-gate/linux-port-preparation/missing",
-      "release/qualification-gate/linux-tests/failure",
-      "release/qualification-gate/linux-tests/cancelled",
-      "release/qualification-gate/linux-tests/skipped",
-      "release/qualification-gate/linux-tests/pending",
-      "release/qualification-gate/linux-tests/missing",
-      "release/qualification-gate/mac-bootstrap-manager/failure",
-      "release/qualification-gate/mac-bootstrap-manager/cancelled",
-      "release/qualification-gate/mac-bootstrap-manager/skipped",
-      "release/qualification-gate/mac-bootstrap-manager/pending",
-      "release/qualification-gate/mac-bootstrap-manager/missing",
-      "release/qualification-gate/mac-bootstrap-root/failure",
-      "release/qualification-gate/mac-bootstrap-root/cancelled",
-      "release/qualification-gate/mac-bootstrap-root/skipped",
-      "release/qualification-gate/mac-bootstrap-root/pending",
-      "release/qualification-gate/mac-bootstrap-root/missing",
-      "release/qualification-gate/mac-bootstrap/failure",
-      "release/qualification-gate/mac-bootstrap/cancelled",
-      "release/qualification-gate/mac-bootstrap/skipped",
-      "release/qualification-gate/mac-bootstrap/pending",
-      "release/qualification-gate/mac-bootstrap/missing",
-      "release/qualification-gate/mac-port/failure",
-      "release/qualification-gate/mac-port/cancelled",
-      "release/qualification-gate/mac-port/skipped",
-      "release/qualification-gate/mac-port/pending",
-      "release/qualification-gate/mac-port/missing",
-      "release/qualification-gate/mac-port-preparation/failure",
-      "release/qualification-gate/mac-port-preparation/cancelled",
-      "release/qualification-gate/mac-port-preparation/skipped",
-      "release/qualification-gate/mac-port-preparation/pending",
-      "release/qualification-gate/mac-port-preparation/missing",
-      "release/qualification-gate/mac-prerequisites/failure",
-      "release/qualification-gate/mac-prerequisites/cancelled",
-      "release/qualification-gate/mac-prerequisites/skipped",
-      "release/qualification-gate/mac-prerequisites/pending",
-      "release/qualification-gate/mac-prerequisites/missing",
-      "release/qualification-gate/mac-started/failure",
-      "release/qualification-gate/mac-started/cancelled",
-      "release/qualification-gate/mac-started/skipped",
-      "release/qualification-gate/mac-started/pending",
-      "release/qualification-gate/mac-started/missing",
-      "release/qualification-gate/mac-tests/failure",
-      "release/qualification-gate/mac-tests/cancelled",
-      "release/qualification-gate/mac-tests/skipped",
-      "release/qualification-gate/mac-tests/pending",
-      "release/qualification-gate/mac-tests/missing",
-      "release/qualification-gate/mac-unit/failure",
-      "release/qualification-gate/mac-unit/cancelled",
-      "release/qualification-gate/mac-unit/skipped",
-      "release/qualification-gate/mac-unit/pending",
-      "release/qualification-gate/mac-unit/missing",
-      "release/qualification-gate/metadata/failure",
-      "release/qualification-gate/metadata/cancelled",
-      "release/qualification-gate/metadata/skipped",
-      "release/qualification-gate/metadata/pending",
-      "release/qualification-gate/metadata/missing",
-      "release/qualification-gate/windows/failure",
-      "release/qualification-gate/windows/cancelled",
-      "release/qualification-gate/windows/skipped",
-      "release/qualification-gate/windows/pending",
-      "release/qualification-gate/windows/missing",
-      "release/qualification-gate/empty",
-      "release/qualification-gate/additional-job"
-    ]
-  },
-  "release-qualification-jobs": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-qualification-jobs.sh"
-    ],
-    "ids": [
-      "release/qualification-jobs/default",
-      "release/qualification-jobs/linux-parallel",
-      "release/qualification-jobs/low-memory",
-      "release/qualification-jobs/darwin-parallel",
-      "release/qualification-jobs/darwin-serial",
-      "release/qualification-jobs/invalid/0",
-      "release/qualification-jobs/invalid/3",
-      "release/qualification-jobs/invalid/-1",
-      "release/qualification-jobs/invalid/02",
-      "release/qualification-jobs/invalid/invalid"
-    ]
-  },
   "release-shared-candidate": {
     "kind": "events",
     "command": [
@@ -700,110 +564,6 @@
       "release/unit-evidence/rehashed-registry/duplicate",
       "release/unit-evidence/rehashed-registry/missing",
       "release/unit-evidence/rehashed-registry/total"
-    ]
-  },
-  "release-shared-bootstrap-dispatch": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-shared-bootstrap-dispatch.sh"
-    ],
-    "ids": [
-      "release/shared-bootstrap-dispatch/shared-dispatch",
-      "release/shared-bootstrap-dispatch/current-async-capabilities",
-      "release/shared-bootstrap-dispatch/source-change-and-retry",
-      "release/shared-bootstrap-dispatch/released-seed",
-      "release/shared-bootstrap-dispatch/producer/native-MLF",
-      "release/shared-bootstrap-dispatch/producer/GHC",
-      "release/shared-bootstrap-dispatch/legacy-dispatch"
-    ]
-  },
-  "release-timed-async-bootstrap": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-timed-async-bootstrap.sh"
-    ],
-    "ids": [
-      "release/timed-bootstrap-controls/primitive/success",
-      "release/timed-bootstrap-controls/primitive/transition-failed",
-      "release/timed-bootstrap-controls/primitive/bad-capability",
-      "release/timed-bootstrap-controls/primitive/bad-hash",
-      "release/timed-bootstrap-controls/primitive/missing-helper",
-      "release/timed-bootstrap-controls/primitive/root-failed",
-      "release/timed-bootstrap-controls/primitive/rss",
-      "release/timed-bootstrap-controls/shared/success",
-      "release/timed-bootstrap-controls/shared/transition-failed",
-      "release/timed-bootstrap-controls/shared/missing-compiler",
-      "release/timed-bootstrap-controls/shared/nonexecutable-compiler",
-      "release/timed-bootstrap-controls/shared/root-failed",
-      "release/timed-bootstrap-controls/shared/rss"
-    ]
-  },
-  "release-direct-source-smoke": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-direct-source-smoke.sh"
-    ],
-    "ids": [
-      "release/direct-source-smoke/authenticated",
-      "release/direct-source-smoke/incomplete",
-      "release/direct-source-smoke/source-path",
-      "release/direct-source-smoke/runner-hash",
-      "release/direct-source-smoke/missing-host-inputs",
-      "release/direct-source-smoke/missing-flags",
-      "release/direct-source-smoke/changed-source",
-      "release/direct-source-smoke/native-route"
-    ]
-  },
-  "release-source-smoke-diagnostics": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-source-smoke-diagnostics.sh"
-    ],
-    "ids": [
-      "release/source-smoke-diagnostics/success",
-      "release/source-smoke-diagnostics/timeout",
-      "release/source-smoke-diagnostics/progress",
-      "release/source-smoke-diagnostics/telemetry"
-    ]
-  },
-  "release-pr-smoke-cli-watchdog": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-pr-smoke-cli-watchdog.sh"
-    ],
-    "ids": [
-      "release/pr-cli-watchdog/initial",
-      "release/pr-cli-watchdog/grace"
-    ]
-  },
-  "release-native-manager-identity": {
-    "kind": "events",
-    "command": [
-      "bash",
-      "tools/release/test-native-manager-identity.sh"
-    ],
-    "ids": [
-      "release/native-manager-identity/reject-GHC",
-      "release/native-manager-identity/reject-unknown",
-      "release/native-manager-identity/actual-ghc",
-      "release/native-manager-identity/reject-nonnative-output",
-      "release/native-manager-identity/accept-native"
-    ],
-    "allow_skip": true
-  },
-  "release-timed-shared-seed": {
-    "kind": "exit",
-    "command": [
-      "bash",
-      "tools/release/test-timed-shared-seed.sh"
-    ],
-    "ids": [
-      "release/bootstrap/reject-obsolete-explicit-seed"
     ]
   },
   "release-tag-controls": {
@@ -909,28 +669,6 @@
     "allow_skip": true,
     "exact": true
   },
-  "release-developer-commands": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/developer/test_commands.py"
-    ],
-    "prefix": "release-developer-commands/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-developer-process": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/developer/test_process.py"
-    ],
-    "prefix": "release-developer-process/",
-    "allow_skip": true,
-    "exact": true
-  },
   "release-shared-provenance": {
     "kind": "unittest",
     "command": [
@@ -939,138 +677,6 @@
       "tools/shared/test_provenance.py"
     ],
     "prefix": "release-shared-provenance/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-generated-string-pool": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_generated_string_pool.py"
-    ],
-    "prefix": "release-generated-string-pool/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-prepared-verification": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_prepared_verification.py"
-    ],
-    "prefix": "release-prepared-verification/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-performance-a1-platform": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/a1-private-index/test_platform.py"
-    ],
-    "prefix": "release-performance-a1-platform/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-performance-local-transaction": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/performance/c4-local-transaction/test_controls.py"
-    ],
-    "prefix": "release-performance-local-transaction/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-performance-inference-controls": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_perf_inference.py"
-    ],
-    "prefix": "release-performance-inference-controls/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-io-action-controls": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_io_action_sharing_controls.py"
-    ],
-    "prefix": "release-io-action-controls/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-framework-controls": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_framework_controls.py"
-    ],
-    "prefix": "release-framework-controls/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-framework-policy": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_framework_policy.py"
-    ],
-    "prefix": "release-framework-policy/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-source-field-controls": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_source_field_layout_controls.py"
-    ],
-    "prefix": "release-source-field-controls/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-watchdog-tests": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_resource_watchdog.py"
-    ],
-    "prefix": "release-watchdog-tests/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-guest-framework-controls": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_guest_framework_controls.py"
-    ],
-    "prefix": "release-guest-framework-controls/",
-    "allow_skip": true,
-    "exact": true
-  },
-  "release-guest-state-controls": {
-    "kind": "unittest",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_guest_state_laws_controls.py"
-    ],
-    "prefix": "release-guest-state-controls/",
     "allow_skip": true,
     "exact": true
   },
@@ -1117,63 +723,6 @@
       "release/tuple-list-qualification/post-auth-failure"
     ],
     "exact": true
-  },
-  "release-watchdog-output": {
-    "kind": "events",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_resource_watchdog_output.py"
-    ],
-    "ids": [
-      "release/watchdog-output/regular-bytes",
-      "release/watchdog-output/named-vanish",
-      "release/watchdog-output/unlisted-vanish",
-      "release/watchdog-output/nested-path",
-      "release/watchdog-output/root",
-      "release/watchdog-output/outside",
-      "release/watchdog-output/dotdot",
-      "release/watchdog-output/wrong-errno",
-      "release/watchdog-output/permission",
-      "release/watchdog-output/not-directory",
-      "release/watchdog-output/io",
-      "release/watchdog-output/no-filename",
-      "release/watchdog-output/absent-root",
-      "release/watchdog-output/file-root",
-      "release/watchdog-output/root-vanished",
-      "release/watchdog-output/root-replaced",
-      "release/watchdog-output/renamed-before-sample",
-      "release/watchdog-output/renamed-next-sample",
-      "release/watchdog-output/vanished-file",
-      "release/watchdog-output/symlink-excluded"
-    ]
-  },
-  "release-parameter-field-controls": {
-    "kind": "events",
-    "command": [
-      "python3",
-      "-B",
-      "tools/shared/test_parameter_field_graph.py",
-      "--self-test"
-    ],
-    "ids": [
-      "release/parameter-field-controls/complete-output",
-      "release/parameter-field-controls/missing-observation",
-      "release/parameter-field-controls/extra-observation",
-      "release/parameter-field-controls/duplicate-observation",
-      "release/parameter-field-controls/reordered-observations",
-      "release/parameter-field-controls/partial-output",
-      "release/parameter-field-controls/missing-banner",
-      "release/parameter-field-controls/wrong-banner",
-      "release/parameter-field-controls/diagnostic-stdout",
-      "release/parameter-field-controls/invalid-utf-8",
-      "release/parameter-field-controls/crlf-output",
-      "release/parameter-field-controls/missing-terminal-newline",
-      "release/parameter-field-controls/nonzero-exit",
-      "release/parameter-field-controls/signal",
-      "release/parameter-field-controls/stderr",
-      "release/parameter-field-controls/different-oracle"
-    ]
   },
   "release-qualification-check": {
     "kind": "exit",
@@ -1231,6 +780,99 @@
       "tools/performance/frozen-build/test_benchmark.py"
     ],
     "prefix": "frozen-build-benchmark/",
+    "exact": true
+  },
+  "release-qualification-controls": {
+    "kind": "events",
+    "command": [
+      "bash",
+      "tools/release/test-qualification-controls.sh"
+    ],
+    "prefix": "release/qualification-controls/",
+    "exact": true,
+    "list_args": [
+      "--framework-list"
+    ]
+  },
+  "release-source-smoke-controls": {
+    "kind": "events",
+    "command": [
+      "bash",
+      "tools/release/test-source-smoke-controls.sh"
+    ],
+    "prefix": "release/source-smoke-controls/",
+    "exact": true,
+    "list_args": [
+      "--framework-list"
+    ]
+  },
+  "release-bootstrap-controls": {
+    "kind": "events",
+    "command": [
+      "bash",
+      "tools/release/test-bootstrap-controls.sh"
+    ],
+    "prefix": "release/bootstrap-controls/",
+    "allow_skip": true,
+    "exact": true,
+    "list_args": [
+      "--framework-list"
+    ]
+  },
+  "python-developer": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/developer/test_commands.py",
+      "tools/developer/test_process.py"
+    ],
+    "prefix": "python-developer/",
+    "allow_skip": true,
+    "exact": true
+  },
+  "python-performance-controls": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/performance/a1-private-index/test_platform.py",
+      "tools/performance/c4-local-transaction/test_controls.py"
+    ],
+    "prefix": "python-performance-controls/",
+    "allow_skip": true,
+    "exact": true
+  },
+  "python-shared-controls": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_framework_controls.py",
+      "tools/shared/test_framework_policy.py",
+      "tools/shared/test_generated_string_pool.py",
+      "tools/shared/test_guest_framework_controls.py",
+      "tools/shared/test_guest_state_laws_controls.py",
+      "tools/shared/test_io_action_sharing_controls.py",
+      "tools/shared/test_parameter_field_graph_controls.py",
+      "tools/shared/test_perf_inference.py",
+      "tools/shared/test_prepared_verification.py",
+      "tools/shared/test_resource_watchdog.py",
+      "tools/shared/test_resource_watchdog_output.py",
+      "tools/shared/test_source_field_layout_controls.py"
+    ],
+    "prefix": "python-shared-controls/",
+    "allow_skip": true,
+    "exact": true
+  },
+  "python-testing-run-batch": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/testing/test_run_batch.py"
+    ],
+    "prefix": "python-testing-run-batch/",
     "exact": true
   }
 }

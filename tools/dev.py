@@ -68,7 +68,7 @@ def applications(args):
 
 
 def check_tools(args):
-    suites = ['release-developer-commands', 'release-developer-process']
+    suites = ['python-developer']
     if sys.platform in ('linux', 'darwin'):
         suites.extend(('compiler-shapes-contract', 'compiler-shapes-sweep',
                        'compiler-shapes-cancellation', 'compiler-shapes-data-shapes',

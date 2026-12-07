@@ -30,18 +30,19 @@ if [ "${1:-}" = --metadata-only ]; then
   exit
 fi
 if [ "${1:-}" = --fast-pr ]; then
-  run() { python3 -B tools/testing/run.py "$@"; }
-  run release-metadata
-  run release-metadata-diff
-  run release-harness-inventory
-  run release-pr-gate
-  run release-ci-policy
-  run release-async-change-scope
-  run release-native-ci-partition
-  run python-testing-backend-shard
-  run release-shared-provenance
-  run python-testing-manifest-snapshot
-  run release-manifest-snapshot
+  python3 -B tools/testing/run.py --batch \
+    release-metadata \
+    release-metadata-diff \
+    release-harness-inventory \
+    release-pr-gate \
+    release-ci-policy \
+    release-async-change-scope \
+    release-native-ci-partition \
+    python-testing-backend-shard \
+    python-testing-run-batch \
+    release-shared-provenance \
+    python-testing-manifest-snapshot \
+    release-manifest-snapshot
   printf 'Fast PR metadata, policy, and provenance checks passed for %s.\n' "$(cat VERSION)"
   exit
 fi
@@ -50,63 +51,47 @@ if [ "$#" -ne 0 ]; then
   exit 2
 fi
 
-run() { python3 -B tools/testing/run.py "$@"; }
-run release-metadata
-run release-metadata-diff
-run release-harness-inventory
-run benchmark-provenance
-run release-setup-macos
-run release-package-publishing
-run release-smoke-receipts
-run release-fetch-seed
-run release-seed-artifact
-run release-bootstrap-checkpoint
-run release-portable-llvm
-run release-pr-gate
-run release-qualification-gate
-run benchmark-gate-controls
-run release-ci-policy
-run python-testing-backend-shard
-run python-testing-backend-suite-cache
-run python-testing-backend-suite-cache --python-optimization
-run python-release-ghc-snapshot
-run release-native-ci-partition
-run release-macos-toolchain-workflow
-run release-shared-provenance
-run python-shared-darwin-toolchain
-run python-shared-darwin-toolchain --python-optimization
-run release-generated-string-pool
-run release-prepared-verification
-run release-performance-a1-platform
-run release-performance-local-transaction
-run python-patricia
-run release-performance-inference-controls
-run release-io-action-controls
-run release-framework-controls
-run release-framework-policy
-run release-source-field-controls
-run release-parameter-field-controls
-run release-watchdog-tests
-run release-watchdog-output
-run release-guest-framework-controls
-run release-guest-state-controls
-run release-tag-controls
-run release-shared-candidate
-run release-unit-evidence
-run release-tuple-list-qualification
-run release-qualification-jobs
-run release-source-smoke-diagnostics
-run release-pr-smoke-cli-watchdog
-run release-shared-bootstrap-dispatch
-run release-native-manager-identity
-run release-direct-source-smoke
-run release-timed-shared-seed
-run release-timed-async-bootstrap
-run release-async-change-scope
-run python-testing-manifest-snapshot
-run python-indexvec-codec-output
-run release-manifest-snapshot
-run release-core-registry-controls
-run python-frozen-build-benchmark
-run python-frozen-build-benchmark --python-optimization
+python3 -B tools/testing/run.py --batch \
+  release-metadata \
+  release-metadata-diff \
+  release-harness-inventory \
+  benchmark-provenance \
+  release-setup-macos \
+  release-package-publishing \
+  release-fetch-seed \
+  release-seed-artifact \
+  release-bootstrap-checkpoint \
+  release-portable-llvm \
+  release-pr-gate \
+  benchmark-gate-controls \
+  release-ci-policy \
+  python-testing-backend-shard \
+  python-testing-backend-suite-cache \
+  python-testing-run-batch \
+  python-release-ghc-snapshot \
+  release-native-ci-partition \
+  release-macos-toolchain-workflow \
+  release-shared-provenance \
+  python-shared-darwin-toolchain \
+  python-developer \
+  python-performance-controls \
+  python-patricia \
+  python-shared-controls \
+  release-tag-controls \
+  release-shared-candidate \
+  release-unit-evidence \
+  release-tuple-list-qualification \
+  release-qualification-controls \
+  release-source-smoke-controls \
+  release-bootstrap-controls \
+  release-async-change-scope \
+  python-testing-manifest-snapshot \
+  python-indexvec-codec-output \
+  release-manifest-snapshot \
+  release-core-registry-controls \
+  python-frozen-build-benchmark
+python3 -B tools/testing/run.py --python-optimization --batch \
+  python-testing-backend-suite-cache \
+  python-shared-darwin-toolchain \
+  python-frozen-build-benchmark
 printf 'Release metadata and shell syntax passed for %s.\n' "$(cat VERSION)"
