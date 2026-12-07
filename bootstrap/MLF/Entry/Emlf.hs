@@ -545,16 +545,52 @@ module MLF.Entry.Emlf where {
       Left message -> fatal message;
       Right chunks -> printChunks chunks
     };
-  printChunks :: [] String -> IO ();
-  printChunks chunks =
+  printChunkBatchSize :: Int;
+  printChunkBatchSize = 65536;
+  batchChunks :: Int -> [] String -> [] String;
+  batchChunks limit chunks = batchChunksAcc limit [] 0 chunks;
+  batchChunksAcc :: Int -> [] String -> Int -> [] String -> [] String;
+  batchChunksAcc limit buffered bufferedBytes chunks =
+    case chunks of {
+      [] ->
+        case buffered of {
+          [] -> [];
+          _ -> (:) (concatStringList (L.reverse buffered)) []
+        };
+      (:) chunk rest ->
+        let {
+          size = stringLength chunk
+        } in
+        if size == 0
+        then batchChunksAcc limit buffered bufferedBytes rest
+        else if size >= limit
+             then let {
+                    tailBatches = (:) chunk (batchChunksAcc limit [] 0 rest)
+                  } in
+                  case buffered of {
+                    [] -> tailBatches;
+                    _ -> (:) (concatStringList (L.reverse buffered)) tailBatches
+                  }
+             else if bufferedBytes + size >= limit
+                  then (:) (concatStringList (L.reverse ((:) chunk buffered)))
+                         (batchChunksAcc limit [] 0 rest)
+                  else let {
+                         nextBytes = bufferedBytes + size
+                       } in
+                       seq nextBytes (batchChunksAcc limit ((:) chunk buffered) nextBytes rest)
+    };
+  printRawChunks :: [] String -> IO ();
+  printRawChunks chunks =
     case chunks of {
       [] -> ioReturn ();
       (:) chunk rest ->
         do {
           putStr chunk;
-          printChunks rest
+          printRawChunks rest
         }
     };
+  printChunks :: [] String -> IO ();
+  printChunks chunks = printRawChunks (batchChunks printChunkBatchSize chunks);
   runtimePath :: IO String;
   runtimePath =
     do {

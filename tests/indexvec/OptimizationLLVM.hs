@@ -8,6 +8,7 @@ import Data.List (find, isInfixOf, isPrefixOf, tails)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
+import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Optimize as O
@@ -693,8 +694,283 @@ multiApplyChecks = do
   check "suspended multi-arg constructor field preserves lazy @mlf_application and omits @mlf_apply2" True
     ("call ptr @mlf_application(" `isInfixOf` susp && not ("call ptr @mlf_apply2(" `isInfixOf` susp))
 
+checkedSpineChecks :: IO ()
+checkedSpineChecks = do
+  let refs = foldl T.XEApp (var 901)
+      named (T.XName i hint) = (i, H.unpack hint)
+      children tree = case O.useChildren tree of
+        O.UseLeaf -> ([], [])
+        O.UseAbs n b -> ([n], [b])
+        O.UseApp f a -> ([], [f, a])
+        O.UseLet n v b -> ([n], [v, b])
+        O.UseRec vs b -> (map fst vs, map snd vs ++ [b])
+        O.UseCase x as -> (concatMap (X.patternNames . fst) as, x : map snd as)
+      inventory tree =
+        let (ns, cs) = children tree
+            counts = [(named n, k) | (n, k) <- M.toList (O.useCounts tree)]
+            (vs, bits) = case O.useTerm tree of
+              T.XEDouble d -> ([], [castDoubleToWord64 d])
+              T.XEVar n -> ([n], [])
+              _ -> ([], [])
+        in (map named (ns ++ vs), bits, counts) : concatMap inventory cs
+      compareSpine label seed term = do
+        let (pending, endLegacy) = O.runFresh (O.passPendingFor True term) seed
+            legacyTree = O.materializePendingWith True pending
+            (expected, end) = O.runFresh (O.passOwnedFor True term) seed
+            ((actualTree, _), end') = O.runFresh (O.cachedDeclarationPass IM.empty IM.empty term) seed
+            ((actualTerm, _), end'') = O.runFresh (O.cachedDeclarationTerm IM.empty IM.empty term) seed
+        check (label ++ ": passOwnedFor matches legacy passPendingFor fresh seed") endLegacy end
+        check (label ++ ": passOwnedFor matches legacy passPendingFor erased term") True
+          (O.sameStableInput (O.useTerm legacyTree) (O.useTerm expected))
+        check (label ++ ": passOwnedFor matches legacy passPendingFor inventory")
+          (inventory legacyTree) (inventory expected)
+        check (label ++ ": cachedDeclarationPass preserves fresh allocation") endLegacy end'
+        check (label ++ ": cachedDeclarationTerm preserves fresh allocation") endLegacy end''
+        check (label ++ ": cachedDeclarationPass preserves erased term") True
+          (O.sameStableInput (O.useTerm legacyTree) (O.useTerm actualTree))
+        check (label ++ ": cachedDeclarationTerm preserves erased term") True
+          (O.sameStableInput (O.useTerm legacyTree) actualTerm)
+        check (label ++ ": cachedDeclarationPass preserves names, float bits and use counts")
+          (inventory legacyTree) (inventory actualTree)
+      -- 1. Small lambda with branchesToFreeValues used twice must NOT be inlined.
+      smallBranchingLam = T.XEAbs (name 301) (T.XECase (var 900)
+        [T.XErasedAlternative (T.XConstructorPattern "K" []) (var 901),
+         T.XErasedAlternative (T.XDefaultPattern T.Nothing) (var 301)])
+      -- 2. Shared lambda hitting specializeSharedValue Nothing (ordinary) and Just (constant arg).
+      ordinarySharedLam = T.XEAbs (name 302) (prim T.PAddInt [var 302, prim T.PMulInt [var 302, T.XEInt 3]])
+      specializableLam = T.XEAbs (name 303) (T.XEAbs (name 304)
+        (prim T.PAddInt [T.XEApp (var 303) (var 304), T.XEApp (var 303) (T.XEInt 5)]))
+      -- 3. Let-floated RHS (UseLet) + singleton XELetRec + mutually recursive XELetRec + single-use IO/branch/pure.
+      floatedRhs = T.XELet (name 401) (prim T.PAddInt [var 900, T.XEInt 1])
+                     (prim T.PMulInt [var 401, var 401])
+      ioVal = prim T.PIOReturn [prim T.PAddInt [var 900, T.XEInt 2]]
+      branchOnlyVal = prim T.PAddInt [var 900, T.XEInt 3]
+      sinkableVal = prim T.PAddInt [var 900, T.XEInt 4]
+      interleaved =
+        T.XELet (name 1) smallBranchingLam $
+        T.XELet (name 2) floatedRhs $
+        T.XELetRec [(name 3, T.XEAbs (name 31) (T.XEApp (var 3) (var 31)))] $
+        T.XELet (name 4) ordinarySharedLam $
+        T.XELet (name 5) specializableLam $
+        T.XELetRec [(name 6, T.XEAbs (name 61) (T.XEApp (var 7) (var 61))),
+                    (name 7, T.XEAbs (name 71) (T.XEApp (var 6) (var 71)))] $
+        T.XELet (name 8) ioVal $
+        T.XELet (name 9) branchOnlyVal $
+        T.XELet (name 10) sinkableVal $
+        T.XELet (name 11) (T.XEAbs (name 111) (prim T.PAddInt [var 111, T.XEInt 7])) $
+        refs [T.XEApp (var 1) (T.XEInt 1), T.XEApp (var 1) (T.XEInt 2),
+              var 2, var 2,
+              T.XEApp (var 3) (T.XEInt 0),
+              T.XEApp (var 4) (T.XEInt 10), T.XEApp (var 4) (T.XEInt 20),
+              T.XEApp (T.XEApp (var 5) (var 11)) (T.XEInt 1),
+              T.XEApp (T.XEApp (var 5) (var 11)) (T.XEInt 2),
+              T.XEApp (var 6) (T.XEInt 3),
+              prim T.PIOBind [var 8, T.XEAbs (name 81) (var 81)],
+              prim T.PIfThenElse [var 900, var 9, T.XEInt 0],
+              prim T.PAddInt [var 10, T.XEInt 9]]
+  compareSpine "interleaved CheckedSpine" 5000 interleaved
+  compareSpine "wrapped factory CheckedSpine" 6000 (T.XEAbs (name 800) interleaved)
+  -- P0 regression: moveSingleUse (case + sequenceSingleAction) preceded by atomic let k = 10 or letrec k = 10.
+  let moveCaseAtomic =
+        T.XELet (name 1) (prim T.PIfThenElse [var 900, T.XEConstructor "True", T.XEConstructor "False"]) $
+        T.XELet (name 2) (T.XEInt 10) $
+        T.XECase (var 1)
+          [T.XErasedAlternative (T.XConstructorPattern "True" []) (var 2),
+           T.XErasedAlternative (T.XConstructorPattern "False" []) (T.XEInt 0)]
+      moveCaseRecAtomic =
+        T.XELet (name 1) (prim T.PIfThenElse [var 900, T.XEConstructor "True", T.XEConstructor "False"]) $
+        T.XELetRec [(name 2, T.XEInt 10)] $
+        T.XECase (var 1)
+          [T.XErasedAlternative (T.XConstructorPattern "True" []) (var 2),
+           T.XErasedAlternative (T.XConstructorPattern "False" []) (T.XEInt 0)]
+      moveSeqAtomic =
+        T.XELet (name 1) (prim T.PIOBind [var 900, T.XEAbs (name 10) (T.XEApp (var 901) (var 10))]) $
+        T.XELet (name 2) (T.XEInt 10) $
+        prim T.PIOBind [T.XEApp (var 902) (var 2), T.XEAbs (name 20) (var 1)]
+  compareSpine "moveSingleUse case after atomic let" 7000 moveCaseAtomic
+  compareSpine "moveSingleUse case after atomic letrec" 7100 moveCaseRecAtomic
+  compareSpine "sequenceSingleAction after atomic let" 7200 moveSeqAtomic
+  let ((seqTerm, _), seqEnd) = O.runFresh (O.cachedDeclarationTerm IM.empty IM.empty moveSeqAtomic) 7200
+  check "sequenceSingleAction after atomic let consumes zero fresh seeds" 7200 seqEnd
+  check "moveSingleUse case after atomic let folds in one round" True
+    (X.equalErased (prim T.PIfThenElse [var 900, T.XEInt 10, T.XEInt 0])
+      (fst (fst (O.runFresh (O.cachedDeclarationTerm IM.empty IM.empty moveCaseAtomic) 7000))))
+  check "sequenceSingleAction folds into direct bind continuation" True
+    (X.equalErased
+      (prim T.PIOBind [T.XEApp (var 902) (T.XEInt 10),
+        T.XEAbs (name 20) (prim T.PIOBind [var 900, T.XEAbs (name 10) (T.XEApp (var 901) (var 10))])])
+      seqTerm)
+  -- P1-1 + shadowing regressions: duplicate binder IDs and self-referencing non-recursive lets.
+  let shadowSingleUse =
+        T.XELet (name 1) (T.XEInt 10) $
+        T.XELet (name 2) (prim T.PAddInt [var 1, var 1]) $
+        T.XELet (name 1) (T.XEInt 20) $
+        prim T.PAddInt [var 2, var 1]
+      shadowRetained =
+        T.XELet (name 1) (T.XEInt 10) $
+        T.XELet (name 2) (prim T.PAddInt [var 1, var 1]) $
+        T.XELet (name 1) (T.XEInt 20) $
+        prim T.PAddInt [prim T.PAddInt [var 2, var 2], var 1]
+      selfRefPair =
+        T.XELet (name 1) (T.XEApp (T.XEConstructor "Box") (var 1)) $
+        T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 1)) (var 1)
+      selfRefSingleCall =
+        T.XELet (name 1) (T.XEApp (T.XEConstructor "Box") (var 1)) $
+        T.XEApp (var 900) (var 1)
+      selfRefSingleCase =
+        T.XELet (name 1) (T.XEApp (T.XEConstructor "Box") (var 1)) $
+        T.XECase (var 1) [T.XErasedAlternative (T.XConstructorPattern "Box" [T.Just (name 2)]) (var 2)]
+  compareSpine "shadowed binder with single-use middle let" 7300 shadowSingleUse
+  compareSpine "shadowed binder with retained multi-use middle let" 7400 shadowRetained
+  compareSpine "self-referencing small constructor used twice" 7500 selfRefPair
+  compareSpine "self-referencing small constructor used once in call" 7600 selfRefSingleCall
+  compareSpine "self-referencing small constructor used once in case" 7700 selfRefSingleCase
+  -- P1-2 regression: empty XELetRec [] body must be eliminated.
+  let emptyRecStandalone = T.XELetRec [] (var 900)
+      emptyRecInSpine = T.XELet (name 1) (T.XEInt 5) (T.XELetRec [] (prim T.PAddInt [var 1, var 900]))
+  compareSpine "empty XELetRec standalone" 7800 emptyRecStandalone
+  compareSpine "empty XELetRec in declaration spine" 7900 emptyRecInSpine
+  check "empty XELetRec standalone eliminates wrapper" True
+    (X.equalErased (var 900)
+      (fst (fst (O.runFresh (O.cachedDeclarationTerm IM.empty IM.empty emptyRecStandalone) 7800))))
+  -- XELetRec with branchesToFreeValues == True (uses == 1 expandable vs uses == 2 retained).
+  let recBranch1 =
+        T.XELetRec [(name 1, smallBranchingLam),
+                    (name 2, T.XEAbs (name 21) (T.XEApp (var 2) (var 21)))] $
+        prim T.PAddInt [T.XEApp (var 1) (T.XEInt 1), T.XEApp (var 2) (T.XEInt 2)]
+      recBranch2 =
+        T.XELetRec [(name 1, smallBranchingLam),
+                    (name 2, T.XEAbs (name 21) (T.XEApp (var 2) (var 21)))] $
+        prim T.PAddInt [prim T.PAddInt [T.XEApp (var 1) (T.XEInt 1), T.XEApp (var 1) (T.XEInt 2)],
+                        T.XEApp (var 2) (T.XEInt 3)]
+  compareSpine "XELetRec expandable branchesToFreeValues (1 use)" 8000 recBranch1
+  compareSpine "XELetRec retained branchesToFreeValues (2 uses)" 8100 recBranch2
+  -- 4. StableRhs reuse & invalidation across specializeHigherOrder agrees with fresh cold cache.
+  let stableRow i b = T.XELet (name i)
+        (T.XEAbs (name (2000 + i)) (refs (replicate 35 (var (2000 + i)) ++ [T.XEInt i]))) b
+      -- Binding 19 is > 31 nodes (so it is cached in StableRhs) AND contains a higher-order call
+      -- rewritten by specializeHigherOrder, exercising StableRhs cache invalidation.
+      hoCallerRhs = T.XEAbs (name 2019)
+        (refs (replicate 35 (var 2019) ++
+               [T.XEApp (T.XEApp (var 102) (T.XEAbs (name 2020) (prim T.PAddInt [var 2020, T.XEInt 1]))) (var 2019),
+                T.XEApp (T.XEApp (var 102) (T.XEAbs (name 2021) (prim T.PAddInt [var 2021, T.XEInt 2]))) (T.XEInt 9)]))
+      hoWorker = T.XEAbs (name 103) (T.XEAbs (name 104)
+        (prim T.PIfThenElse
+          [prim T.PEqInt [var 104, T.XEInt 0],
+           T.XEInt 0,
+           prim T.PAddInt
+             [T.XEApp (var 103) (var 104),
+              T.XEApp (T.XEApp (var 102) (var 103)) (prim T.PSubInt [var 104, T.XEInt 1])]]))
+      hoBody =
+        T.XELetRec [(name 102, hoWorker)] $
+        T.XELet (name 19) hoCallerRhs $
+        refs (concat [[T.XEApp (var i) (T.XEInt i), T.XEApp (var i) (T.XEInt (i + 1))] | i <- [1..18]] ++
+              [T.XEApp (var 19) (T.XEInt 8), T.XEApp (var 19) (T.XEInt 11)])
+      hoProgram = foldr stableRow hoBody [1..18]
+      ((simple, cached, _), seed1) = O.runFresh (O.stableDeclarationIterationsCached M.empty 16 IM.empty hoProgram) 9000
+      (specialized, seed2) = O.runFresh (O.specializeHigherOrder simple) seed1
+      ((warmFinal, _, _), seedWarm) = O.runFresh (O.stableDeclarationIterationsCached M.empty 16 cached specialized) seed2
+      (coldFinal, seedCold) = O.runFresh (O.stableDeclarationIterations M.empty 16 IM.empty specialized) seed2
+  check "hoCallerRhs (>31 nodes) is cached in StableRhs before specializeHigherOrder" True (IM.member 19 cached)
+  check "specializeHigherOrder actually rewrites the program containing the cached RHS" False
+    (O.sameStableInput simple specialized)
+  check "reused StableRhs cache matches cold cache after specializeHigherOrder (seed)" seedCold seedWarm
+  check "reused StableRhs cache matches cold cache after specializeHigherOrder (term)" True
+    (O.sameStableInput coldFinal warmFinal)
+
+intMapProjectionChecks :: IO ()
+intMapProjectionChecks = do
+  let arities = M.fromList H.v_compareString [("Wrap", T.Just 1), ("Pair", T.Just 2)]
+      box x = T.XEApp (T.XEConstructor "Wrap") x
+      pair x y = T.XEApp (T.XEApp (T.XEConstructor "Pair") x) y
+      -- Constructor alias + projection + shadowing by identical nameId in inner let.
+      projProgram =
+        T.XELet (name 1) (pair (T.XEInt 10) (T.XEInt 20)) $
+        T.XELet (name 2) (box (var 1)) $
+        T.XELet (name 3) (T.XEAbs (name 30) (box (var 30))) $
+        T.XELet (name 4) (T.XEApp (var 3) (T.XEInt 7)) $
+        T.XECase (var 2)
+          [T.XErasedAlternative (T.XConstructorPattern "Wrap" [T.Just (name 5)])
+             (T.XECase (var 5)
+                [T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (name 6), T.Just (name 7)])
+                   (T.XELet (name 1) (T.XEInt 99) (prim T.PAddInt [var 6, prim T.PAddInt [var 7, var 1]]))])]
+      factsInt = O.collectConstructorFactsInt True arities IM.empty projProgram
+      factsMap = M.fromList O.compareName [(name k, v) | (k, v) <- IM.toList factsInt]
+      (projected, end1) = O.runFresh (O.projectDeclarationSpine factsMap projProgram) 100
+      (projectedInt, end2) = O.runFresh (O.projectDeclarationSpineInt factsInt projProgram) 100
+      (directProj, dEnd1) = O.runFresh (O.projectConstructors factsMap projProgram) 150
+      (directProjInt, dEnd2) = O.runFresh (O.projectConstructorsInt factsInt projProgram) 150
+      (owned1, oEnd1) = O.runFresh (O.ownedConstructorApplications M.empty projProgram) 200
+      (owned2, oEnd2) = O.runFresh (O.ownedConstructorApplicationsInt IM.empty projProgram) 200
+      (ident1, iEnd1) = O.runFresh (O.checkedIdentities M.empty projProgram) 300
+      (ident2, iEnd2) = O.runFresh (O.checkedIdentitiesInt IM.empty projProgram) 300
+      optimized = O.optimizeChecked projProgram
+      expectedFolded = prim T.PAddInt [T.XEInt 10, prim T.PAddInt [T.XEInt 20, T.XEInt 99]]
+  check "collectConstructorFactsInt discovers both Pair and Wrap facts" 2 (IM.size factsInt)
+  check "projectDeclarationSpine Map wrapper matches IntMap core (seed)" end1 end2
+  check "projectDeclarationSpine Map wrapper matches IntMap core (term)" True (O.sameStableInput projected projectedInt)
+  check "projectConstructors Map wrapper matches IntMap core (seed)" dEnd1 dEnd2
+  check "projectConstructors Map wrapper matches IntMap core (term)" True (O.sameStableInput directProj directProjInt)
+  check "ownedConstructorApplications Map wrapper matches IntMap core (seed)" oEnd1 oEnd2
+  check "ownedConstructorApplications Map wrapper matches IntMap core (term)" True (O.sameStableInput owned1 owned2)
+  check "checkedIdentities Map wrapper matches IntMap core (seed)" iEnd1 iEnd2
+  check "checkedIdentities Map wrapper matches IntMap core (term)" True (O.sameStableInput ident1 ident2)
+  check "hasConstructorProjection detects projected constructor case" True (O.hasConstructorProjection factsMap projProgram)
+  check "optimizeChecked eliminates projected Wrap/Pair cases without clobbering shadowed inner binder" True
+    (X.equalErased expectedFolded optimized)
+  check "stableDeclarationIterations eliminates projected Wrap/Pair cases" True
+    (X.equalErased expectedFolded
+      (fst (O.runFresh (O.stableDeclarationIterations arities 4 IM.empty projProgram) 400)))
+
+buildHelperChecks :: IO ()
+buildHelperChecks = do
+  let toMaybe T.Nothing = Nothing
+      toMaybe (T.Just x) = Just x
+      validIds :: [(String, H.Int)]
+      validIds = [("0", 0), ("42", 42), ("-1", -1), ("-7", -7),
+                  (show (maxBound :: H.Int), maxBound),
+                  (show (minBound :: H.Int), minBound)]
+      invalidIds = ["", "-", "-0", "01", "-01", "+1", "12a", "abc",
+                    "9223372036854775808", "-9223372036854775809",
+                    "18446744073709551616", "99999999999999999999999"]
+  forM_ validIds $ \(s, expected) ->
+    check ("parseIdentity valid " ++ s) (Just expected) (toMaybe (B.parseIdentity (H.literal s)))
+  forM_ invalidIds $ \s ->
+    check ("parseIdentity invalid " ++ s) Nothing (toMaybe (B.parseIdentity (H.literal s)))
+  let collectors = S.fromList O.compareName [name 42, name (-7), name (minBound :: H.Int)]
+      emptyC = S.empty
+  check "isCollectingWorker empty collectors" False (B.isCollectingWorker emptyC "@mlf.numeric.42")
+  check "isCollectingWorker exact id" True (B.isCollectingWorker collectors "@mlf.numeric.42")
+  check "isCollectingWorker suffixed worker" True (B.isCollectingWorker collectors "@mlf.numeric.42.loop")
+  check "isCollectingWorker negative id" True (B.isCollectingWorker collectors "@mlf.numeric.-7.step")
+  check "isCollectingWorker minBound id" True
+    (B.isCollectingWorker collectors (H.literal ("@mlf.numeric." ++ show (minBound :: H.Int) ++ ".loop")))
+  check "isCollectingWorker excludes numeric entry" False (B.isCollectingWorker collectors "@mlf.numeric.entry.42")
+  check "isCollectingWorker excludes non-numeric worker" False (B.isCollectingWorker collectors "@mlf.worker.42")
+  check "isCollectingWorker rejects non-member id" False (B.isCollectingWorker collectors "@mlf.numeric.99")
+  check "isCollectingWorker rejects leading zero" False (B.isCollectingWorker collectors "@mlf.numeric.042")
+  check "isCollectingWorker rejects non-integer" False (B.isCollectingWorker collectors "@mlf.numeric.abc")
+  let hexDigit d = "0123456789abcdef" !! fromIntegral d
+      refHex n = ['\\', hexDigit (n `div` 16), hexDigit (n `mod` 16)]
+  forM_ [0..255 :: H.Int] $ \b ->
+    check ("hexByte " ++ show b) (refHex b) (H.unpack (B.hexByte b))
+  let encode s = case B.encodeStringHex (H.literal s) 0 (fromIntegral (length s)) 0 [] of
+        T.Left why -> Left (H.unpack why)
+        T.Right (len, chunks) -> Right (len, concatMap H.unpack chunks)
+  check "encodeStringHex empty" (Right (0, "\\00\", align 1")) (encode "")
+  check "encodeStringHex ASCII + NUL" (Right (3, "\\41\\00\\0a\\00\", align 1")) (encode "A\0\n")
+  check "encodeStringHex 2-byte UTF-8" (Right (2, "\\c3\\a9\\00\", align 1")) (encode "\x00e9")
+  check "encodeStringHex 3-byte UTF-8" (Right (3, "\\e4\\b8\\ad\\00\", align 1")) (encode "\x4e2d")
+  check "encodeStringHex 4-byte UTF-8" (Right (4, "\\f0\\9f\\98\\80\\00\", align 1")) (encode "\x1f600")
+  case Codegen.generate M.empty (T.XEString (H.literal "A\x00e9\x4e2d\x1f600")) of
+    T.Left why -> fail (H.unpack why)
+    T.Right (_, chunks) ->
+      let ir = unlines (map H.unpack chunks) in
+      check "stringConstant emits exact UTF-8 hex array" True
+        ("= private unnamed_addr constant [11 x i8] c\"\\41\\c3\\a9\\e4\\b8\\ad\\f0\\9f\\98\\80\\00\", align 1" `isInfixOf` ir)
+
 run :: IO ()
-run = demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
