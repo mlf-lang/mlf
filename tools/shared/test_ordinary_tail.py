@@ -342,11 +342,16 @@ define ptr @audit_force(ptr %operand) {
                        '-I' + str(gc / 'include'), gc_llvm, GC_DRIVER, runtime, archive,
                        *libraries, '-lm', '-lpthread', '-ldl', '-o', gc_binary], timeout=120)
             result = runner.run('collect-O' + level, [gc_binary, 'gc', '65536', '17'],
-                                timeout=120, overrides={'GC_INITIAL_HEAP_SIZE': '16777216',
+                                timeout=120, overrides={'MLF_NURSERY': '0',
+                                                       'GC_INITIAL_HEAP_SIZE': '16777216',
                                                        'GC_FREE_SPACE_DIVISOR': '64'})
             match = re.fullmatch(rb'382110\ncollections=(\d+)\n', result.stdout)
             require(match is not None and int(match[1]) > 0,
                     'GC control has wrong value or no observed collection')
+            nursery_gc = runner.run('collect-nursery-O' + level, [gc_binary, 'gc', '65536', '17'],
+                                    timeout=120, overrides={'MLF_GC_VERIFY': '2'})
+            require(re.fullmatch(rb'382110\ncollections=\d+\n', nursery_gc.stdout) is not None,
+                    'nursery GC control produced wrong value')
             record['gc_cases'].append({'optimization': level, 'collections': int(match[1]),
                                        'interior_pointers': False})
             mixed_binary = output / ('mixed-O' + level)
@@ -356,10 +361,17 @@ define ptr @audit_force(ptr %operand) {
             for steps, expected in [('65536', '11'), ('65537', '13')]:
                 name = 'mixed-' + steps + '-O' + level
                 obs = runner.run(name, [mixed_binary, steps, 'xyz'], timeout=120,
-                                 overrides={'GC_INITIAL_HEAP_SIZE': '1048576', 'GC_FREE_SPACE_DIVISOR': '64'})
+                                 overrides={'MLF_NURSERY': '0',
+                                            'GC_INITIAL_HEAP_SIZE': '1048576',
+                                            'GC_FREE_SPACE_DIVISOR': '64'})
                 result = re.fullmatch(rb'(\d+)\ncollections=(\d+)\n', obs.stdout)
                 require(result and result[1].decode() == expected and int(result[2]) > 0,
                         'mixed-arity tail transfer lost a live value or failed to collect')
+                obs_n = runner.run(name + '-nursery', [mixed_binary, steps, 'xyz'], timeout=120,
+                                   overrides={'MLF_GC_VERIFY': '2'})
+                res_n = re.fullmatch(rb'(\d+)\ncollections=\d+\n', obs_n.stdout)
+                require(res_n and res_n[1].decode() == expected,
+                        'mixed-arity tail transfer lost a live value under nursery VERIFY=2')
                 record['cases'].append(name)
             record['artifacts'][str(mixed_binary)] = sha(mixed_binary)
             divergent_binary = output / ('nonreturning-O' + level)
