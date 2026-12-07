@@ -8,7 +8,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 contract = json.loads((HERE/'artifact_structure_contract.json').read_text())
 rows = contract['schema_fields']
-alias = {'Modules.Role':'Role','Modules.Entity':'Entity'}
+alias = {'Modules.Role':'Role','Modules.Entity':'Entity','Modules.FrontendMetadata':'FrontendMetadata'}
 def norm(t): return alias.get(t,t)
 def constructor(name):
     if name.startswith('Modules.'): return 'M.'+name.split('.')[1]

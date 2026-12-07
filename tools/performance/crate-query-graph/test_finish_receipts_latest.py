@@ -62,7 +62,8 @@ def authored(root, shared=True, finish=False, spine=False, split_public=False):
         nodes[finish_key] = dict(sha=fh, reads=leading, payload=None)
         nodes[binding_key]['reads'] = [(finish_key, fh)]
     interface = [s('fixture'), l(), l(), l(), l(), l(), l(), l(), l(),
-                 l(n(2, s(member), ty)), s(''), s(''), l(n(2, s(member), n(7)))]
+                 l(n(2, s(member), ty)), s(''), s(''), l(n(2, s(member), n(7))),
+                 n(220, l(), l(), l(), l(), l(), l())]
     final = n(401, s(group), s('10-20'), l(), l(), public_body, l(binder), l())
     opened = [s('MLF-OPEN-CRATE-5/checker-1' if spine else 'MLF-OPEN-CRATE-2/checker-1'), s('compiler'), s('metadata'), l(), l(), l(final)]
     prefix.with_suffix('.mlfci').write_bytes(tree_document([n(242, *interface)], 3))

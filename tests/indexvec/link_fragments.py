@@ -42,7 +42,7 @@ def check_diamond(run, work, compiler):
     copied = work / "Shared-second.mlfci"
     shutil.copyfile(shared, copied)
     shutil.copyfile(shared.with_suffix(".mlfco"), copied.with_suffix(".mlfco"))
-    fields = list(value_node(read_document(saved, 3).values()[0], 242, 13))
+    fields = list(value_node(read_document(saved, 3).values()[0], 242, 14))
     dependencies = []
     for entry in list_values(fields[1]):
         key, path, digest = value_node(entry, 3, 3)

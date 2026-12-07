@@ -140,8 +140,8 @@ linkedInt label objects root = do
 -- fragments and exact layouts, without asking that adapter to re-infer them.
 libraryView object =
   let iface = case A.objectInterface object of
-        A.CrateInterface identity deps modules exports reach ds cs instances lowered bindings _ digest protection ->
-          A.CrateInterface identity deps modules exports reach ds cs instances lowered bindings "" digest protection
+        A.CrateInterface identity deps modules exports reach ds cs instances lowered bindings _ digest protection frontend ->
+          A.CrateInterface identity deps modules exports reach ds cs instances lowered bindings "" digest protection frontend
   in A.makeObject iface (A.objectFragments object)
 linkedLibrary label dependencies object expectedLayouts = do
   let root = libraryView object
@@ -211,7 +211,7 @@ legacyCrate retainMethodQuantifier = do
         entity owner "legacyMethod" (Modules.Method "LegacyTag")]
       iface = A.CrateInterface identity [] [owner] [(owner,exports)] [(owner,[])]
         [declaration] [klass] [] layouts bindings "" "pending"
-        [(name,False) | (name,_) <- bindings]
+        [(name,False) | (name,_) <- bindings] Modules.emptyFrontendMetadata
       object = A.makeObject iface [fragment]
   void (right "legacy interface validation" (A.validateInterface (A.objectInterface object)))
   void (right "legacy class ABI reconstruction" (A.validateLayouts [A.objectInterface object]))
@@ -229,7 +229,7 @@ forgeryChecks base check selected = do
         in U.UnitObject iface term
       crate header lowered fragments = A.makeObject
         (A.CrateInterface "item4:source-fields:forged" [] [] [] [] [header] [] []
-          [lowered] [] "" "pending" []) fragments
+          [lowered] [] "" "pending" [] Modules.emptyFrontendMetadata) fragments
   check "checked-layout key retains dead quantifiers"
     (Q.queryKey "forged" "compiler" [] [] [quantified] /=
       Q.queryKey "forged" "compiler" [] [] [canonical])

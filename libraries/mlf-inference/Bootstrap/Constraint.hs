@@ -403,6 +403,15 @@ module Bootstrap.Constraint where {
       SSourceDefinition _ -> panic "source definition provenance escaped class lowering";
       SCallSite _ _ _ -> panic "source call site escaped class lowering";
       SSharedBind _ _ _ _ _ -> panic "shared pattern bind escaped surface lowering";
+      SInfixChain _ _ -> panic "infix chain escaped frontend lowering";
+      SLeftSection _ _ -> panic "left operator section escaped frontend lowering";
+      SRightSection _ _ -> panic "right operator section escaped frontend lowering";
+      SUnaryNeg _ -> panic "unary negation escaped frontend lowering";
+      SRecordConstruct _ _ -> panic "record construction escaped frontend lowering";
+      SRecordUpdate _ _ -> panic "record update escaped frontend lowering";
+      SGuard _ _ _ -> panic "guard expression escaped surface lowering";
+      SGuardFail -> panic "guard failure escaped surface lowering";
+      SFixityScope _ _ -> panic "local fixity scope escaped frontend lowering";
       SWanted dictionary candidates -> CWanted dictionary candidates;
       SChecked ty body -> CChecked ty body
     };
@@ -2134,6 +2143,15 @@ module Bootstrap.Constraint where {
       SSourceDefinition _ -> Left "source definition provenance escaped class lowering";
       SCallSite _ _ _ -> Left "source call site escaped class lowering";
       SSharedBind _ _ _ _ _ -> Left "shared pattern bind escaped surface lowering";
+      SInfixChain _ _ -> Left "infix chain escaped frontend lowering";
+      SLeftSection _ _ -> Left "left operator section escaped frontend lowering";
+      SRightSection _ _ -> Left "right operator section escaped frontend lowering";
+      SUnaryNeg _ -> Left "unary negation escaped frontend lowering";
+      SRecordConstruct _ _ -> Left "record construction escaped frontend lowering";
+      SRecordUpdate _ _ -> Left "record update escaped frontend lowering";
+      SGuard _ _ _ -> Left "guard expression escaped surface lowering";
+      SGuardFail -> Left "guard failure escaped surface lowering";
+      SFixityScope _ _ -> Left "local fixity scope escaped frontend lowering";
       SLocalRec defs body -> validateIn datatypes scope (SLetRec
         (map (\((,,) b mode value) -> (,,) (binderSpelling b) mode value) defs) body);
       SLetRec definitions body ->

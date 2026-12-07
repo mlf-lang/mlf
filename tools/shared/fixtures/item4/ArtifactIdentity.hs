@@ -60,6 +60,7 @@ oldTag tag wire = case U.unpack wire of
 key ds = Q.queryKey "crate" "compiler" [] [] ds
 crate cs = A.CrateInterface "test:artifact" [] [] [] [] (list [family []]) cs []
   (list [family []]) bindings "" "test-object" (S.map (\((,) n _) -> (,) n False) bindings)
+  M.emptyFrontendMetadata
 canonicalFamily = T.DataDecl "Envelope" [] (list [T.ConstructorDecl "Envelope"
   (list [T.Applied "[]" (list [T.Applied "Char" []]), T.Applied "()" [],
          T.Applied "(,)" (list [T.Applied "Int" [], T.Applied "Char" []])])])
@@ -192,14 +193,46 @@ checks compiledSource =
   , ("class signatures and superclass roundtrip", roundtrip (iface classes []))
   , ("canonical crate metadata roundtrip", case A.decodeInterface (A.encodeInterface (crate classes)) of
         T.Right rt -> same (A.encodeInterface rt) (A.encodeInterface (crate classes)); _ -> False)
-  , ("semantic fingerprint uses v5 namespace", let
-      empty = A.CrateInterface "empty" [] [] [] [] [] [] [] [] [] "" "object" []
+  , ("semantic fingerprint uses v6 namespace", let
+      empty = A.CrateInterface "empty" [] [] [] [] [] [] [] [] [] "" "object" [] M.emptyFrontendMetadata
       fingerprint tag = U.fingerprint (U.pack (list [tag,"empty",A.encodeExports [],
-        A.encodeImports [],A.sourceMetadata [] [] [],U.pack [],"",A.encodeBindings [],A.encodeProtection [],U.pack []]))
-      in same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-5")
-         && not (same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-4")))
+        A.encodeImports [],A.sourceMetadata [] [] [],U.pack [],"",A.encodeBindings [],A.encodeProtection [],U.pack [],
+        A.encodeFrontendMetadata M.emptyFrontendMetadata]))
+      in same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-6")
+         && not (same (A.semanticFingerprint empty) (fingerprint "MLF-CRATE-SEMANTICS-5")))
+  , ("MLFCI-6 non-empty FrontendMetadata roundtrip covers all SType forms", let
+      synonymTypes =
+        [ T.STVar "a"
+        , T.SBottom
+        , T.SBottomKind T.Star
+        , T.SBottomKind (T.KArrow T.Star T.Star)
+        , T.SArrow (T.STVar "a") (T.SCon "Int" [])
+        , T.STypeApp (T.SCon "[]" []) (T.STVar "a")
+        , T.SCon "()" []
+        , T.SCon "[]" (list [T.STVar "a"])
+        , T.SCon "(,)" (list [T.STVar "a", T.SCon "Int" []])
+        , T.SForall T.Flexible "b" T.SBottom (T.STVar "b")
+        , T.SForall T.Rigid "c" (T.SBottomKind T.Star) (T.STVar "c")
+        , T.SQualified (list [T.SPredicate "Eq" (list [T.STVar "a"])]) (T.STVar "a")
+        ]
+      synonyms = zipWith (\i t -> T.TypeSynonymDecl (B.literal ("Syn" ++ show i)) (list [(,) "a" T.Star]) t) [0::Int ..] synonymTypes
+      meta = M.FrontendMetadata
+        (list [(,) (M.Entity "M" "+" M.Value) (T.InfixLeft 6),
+               (,) (M.Entity "M" ":" (M.Constructor "[]")) (T.InfixRight 5),
+               (,) (M.Entity "M" "==" (M.Method "Eq")) (T.InfixNone 4)])
+        (list synonyms)
+        (list [(,,) "Box" "Box" "value0"])
+        (list [(,,) "Box" "Box" (list ["unBox"])])
+        (list [(,,) "Eq" "==" "value0"])
+        (list [(,,) "Box" (list [True]) "value0"])
+      c0 = A.CrateInterface "test:frontend-meta" [] [] [] [] (list [family []]) classes []
+        (list [family []]) bindings "" "test-object" (S.map (\((,) n _) -> (,) n False) bindings) meta
+      in case A.decodeInterface (A.encodeInterface c0) of
+        T.Right rt -> same (A.encodeInterface rt) (A.encodeInterface c0)
+          && same (A.semanticFingerprint rt) (A.semanticFingerprint c0)
+        T.Left _ -> False)
   , ("all pre-v4 module formats rejected", all (\tag -> isLeft (U.decodeInterface (oldTag (B.literal tag) (U.encodeInterface (iface [] []))))) ["MLFI-1","MLFI-2","MLFI-3"])
-  , ("all pre-v5 crate formats rejected", all (\tag -> isLeft (A.decodeInterface (oldTag (B.literal tag) (A.encodeInterface (crate []))))) ["MLFCI-1","MLFCI-2","MLFCI-3","MLFCI-4"])
+  , ("all pre-v6 crate formats rejected", all (\tag -> isLeft (A.decodeInterface (oldTag (B.literal tag) (A.encodeInterface (crate []))))) ["MLFCI-1","MLFCI-2","MLFCI-3","MLFCI-4","MLFCI-5"])
   , ("constructor family changes query key", not (same (key (list [family []]))
       (key (list [family [T.ConstructorDecl "Empty" []]]))))
   , ("nested field type changes query key", not (same (key (list [family []]))

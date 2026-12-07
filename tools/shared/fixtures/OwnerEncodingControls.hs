@@ -45,7 +45,9 @@ main = do
   let roles = [(M.Value,"value","",False), (M.Datatype,"data","",True),
                (M.Class,"class","",True), (M.Constructor "Pair","constructor","Pair",True),
                (M.Method "Tag","method","Tag",False),
-               (M.ManagedConstraint,"managed-constraint","",True)]
+               (M.ManagedConstraint,"managed-constraint","",True),
+               (M.TypeSynonym,"type-synonym","",True),
+               (M.FieldSelector "Pair","field-selector","Pair",False)]
   forM_ ["", "crate", "crate/λ", "9:a\NUL😀", "otherz_"] $ \crate -> do
     forM_ ["Main", "A.B", "模块", "z_", ""] $ \owner ->
       forM_ ["x", "f0", "+", "λ", "z3az", "", "a_b"] $ \spelling ->

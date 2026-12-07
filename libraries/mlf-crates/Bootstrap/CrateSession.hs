@@ -472,7 +472,7 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
     };
     let { iface = Artifact.CrateInterface (specIdentity spec) dependencies modules exports reach
       ownData ownClasses ownInstances
-      layouts (map fst output) entry "pending" (map snd output) };
+      layouts (map fst output) entry "pending" (map snd output) Modules.emptyFrontendMetadata };
     Artifact.validateInterface iface;
     Right iface
   };

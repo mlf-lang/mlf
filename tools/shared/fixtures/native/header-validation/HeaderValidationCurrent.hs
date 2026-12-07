@@ -36,7 +36,7 @@ main=do
    assert "datatype and constructor tables equal full ordered construction"
     (sameEntries Equal.eqDataDecl (Table.toList types) (Table.toList previousTypes) &&
      sameEntries sameConstructor (Table.toList constructors) (Table.toList previousCtors))
- let roles=[M.Value,M.Datatype,M.Class,M.Constructor "T",M.Method "C",M.BuiltinType,M.Primitive T.PAddInt,M.Primitive T.PSubInt,M.Boolean True,M.Boolean False,M.ManagedConstraint]
+ let roles=[M.Value,M.Datatype,M.Class,M.Constructor "T",M.Method "C",M.BuiltinType,M.Primitive T.PAddInt,M.Primitive T.PSubInt,M.Boolean True,M.Boolean False,M.ManagedConstraint,M.TypeSynonym,M.FieldSelector "T"]
      originals=M.primitiveEntities++M.sharedPrimitiveEntities
      entities=originals++[M.Entity owner name role|owner<-["Prelude","MLF.Primitive","User","模块"],name<-["addInt","CallStack","True","x","λ😀"],role<-roles]
  forM_ entities $ \e->assert "primitive membership preserves complete entity identity" (A.isPrimitiveEntity e==any (\p->M.compareEntity p e==0) originals)
@@ -45,7 +45,7 @@ main=do
   assert "ordinary export naming is byte exact" (P.eqString expected (A.definitionName identity e))
   assert "cached encoded prefix is byte exact" (P.eqString expected (A.definitionNameEncoded (N.encoded identity) e))
  let fake=M.Entity "Own" "addInt" (M.Primitive T.PAddInt)
-     iface=A.CrateInterface "id" [] ["Own"] [("Own",[fake])] [("Own",["Own"])] [] [] [] [] [] "" "fingerprint" []
+     iface=A.CrateInterface "id" [] ["Own"] [("Own",[fake])] [("Own",["Own"])] [] [] [] [] [] "" "fingerprint" [] M.emptyFrontendMetadata
  assert "forged primitive export still rejected" (case A.validateInterface iface of {T.Left _->True; _->False})
  N.controls
  putStrLn "PASS header duplicate errors, entity identity, Unicode naming and forged primitive rejection"

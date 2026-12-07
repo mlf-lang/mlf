@@ -1117,7 +1117,7 @@ packageChecks = do
   check "legacy identifier suffixes encode Unicode scalar offsets"
     [scalarSuffix s i | (s,i) <- suffixes]
     [H.unpack (Separate.encodedFrom (H.literal s) (fromIntegral i)) | (s,i) <- suffixes]
-  let builtin ident modules = Artifact.CrateInterface ident [] modules [] [] [] [] [] [] [] "" "" []
+  let builtin ident modules = Artifact.CrateInterface ident [] modules [] [] [] [] [] [] [] "" "" [] Modules.emptyFrontendMetadata
       identityCheck iface = case Artifact.validateBuiltinOwnership iface of
         T.Left message -> Left (H.unpack message)
         T.Right _ -> Right ()
@@ -1126,7 +1126,7 @@ packageChecks = do
   check "preceding builtin identity rejected" (Left "stale or forged builtin crate identity")
     (identityCheck (builtin "mlf:builtin-shared-haskell-v1:12" ["MLF.Primitive","Prelude"]))
   let bogus = builtin "wrong" ["Prelude","MLF.Primitive"]
-      source = T.SourceModule "Shared.hs" (T.Just "Shared") T.Nothing [] [] [] [] [] T.Nothing T.SharedHaskellV1
+      source = T.SourceModule "Shared.hs" (T.Just "Shared") T.Nothing [] [] [] [] [] T.Nothing T.SharedHaskellV1 T.emptySourceFrontendDecls
       noLoad _ = error "invalid dependency reached the loader or installer"
       spec = Crate.CrateSpec "example" "" T.NoImplicitPrelude [] [] "cache" "prelude"
   existing <- Crate.withPreludeLoading noLoad noLoad spec [source] [("bogus.mlfci",bogus)]
@@ -1144,7 +1144,7 @@ packageChecks = do
     [(H.unpack k, map H.unpack (S.toList ns)) | (k,ns) <- M.toList (Modules.moduleReach direct)]
 
 methodOwnerChecks = do
-  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.LegacyEmlfV1
+  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.LegacyEmlfV1 T.emptySourceFrontendDecls
       right (T.Right value) = pure value
       right (T.Left message) = fail (H.unpack message)
   source <- right (Parser.parseModule "Owner.emlf" (H.literal (unlines ["module Owner where","class Inspect a where { inspect : a -> Bool }",
@@ -1869,7 +1869,7 @@ resolverChecks = do
     (True,True,True) (moduleOf 1 /= Nothing,moduleOf 1 == moduleOf 4,moduleOf 1 /= moduleOf 0)
   check "unnamed positional masks retain the caller's fallback" (Nothing :: Maybe String)
     (case D.lookupInstanceScope visibility 0 of { T.Nothing -> Nothing; T.Just _ -> Just "unexpected owner" })
-  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.LegacyEmlfV1
+  let primitive = T.SourceModule "<MLF.Primitive>" (T.Just "MLF.Primitive") T.Nothing [] [] [] [] [] T.Nothing T.LegacyEmlfV1 T.emptySourceFrontendDecls
   ownerModules <- mapM parsed
     [("Api","module Api where\nclass Inspect a where { inspect : a -> Bool }\n"),
      ("Only","module Only () where\nimport Api\ninstance Inspect Int where { inspect x = true }\ninstance Inspect Bool where { inspect x = x }\n"),

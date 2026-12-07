@@ -46,7 +46,7 @@ parseFile logical physical = do
     T.Right parsed -> pure parsed
 
 moduleImports :: T.SourceModule -> [T.Import]
-moduleImports (T.SourceModule _ _ _ imports _ _ _ _ _ _) = imports
+moduleImports (T.SourceModule _ _ _ imports _ _ _ _ _ _ _) = imports
 
 -- Ormolu sorts import declarations, selections and explicit member lists.
 -- Match multisets at each level, preserving duplicate counts and identities.
@@ -83,10 +83,19 @@ sameImportItem (T.ExportType name (T.Members xs)) (T.ExportType name2 (T.Members
 sameImportItem x y = Equality.eqExport x y
 
 normalizeModule :: T.SourceModule -> T.SourceModule
-normalizeModule (T.SourceModule _ name exports _ datatypes classes instances values body syntax) =
+normalizeModule (T.SourceModule _ name exports _ datatypes classes instances values body syntax frontendDecls) =
   T.SourceModule (Host.literal "") name exports [] datatypes classes
     (map normalizeInstance instances) (map normalizeValue values)
-    (mapMaybe normalizeExpr body) syntax
+    (mapMaybe normalizeExpr body) syntax (normalizeFrontendDecls frontendDecls)
+
+normalizeFrontendDecls :: T.SourceFrontendDecls -> T.SourceFrontendDecls
+normalizeFrontendDecls (T.SourceFrontendDecls fixities synonyms newtypes strictFields recordFields classDefaults) =
+  T.SourceFrontendDecls fixities synonyms newtypes strictFields recordFields
+    [(cls, method, normalizeExpr body) | (cls, method, body) <- classDefaults]
+
+normalizeInfixItem :: T.SInfixItem -> T.SInfixItem
+normalizeInfixItem (T.SInfixItem op isCon spanOpt) =
+  T.SInfixItem op isCon (mapMaybe normalizeSpan spanOpt)
 
 normalizeInstance :: T.SInstanceDecl -> T.SInstanceDecl
 normalizeInstance (T.SInstanceDecl variables context name arguments methods) =
@@ -145,6 +154,22 @@ normalizeExpr expression = case expression of
   T.SSharedBind pattern action continuation method failure ->
     T.SSharedBind pattern (normalizeExpr action) (normalizeExpr continuation)
       (normalizeExpr method) (normalizeExpr failure)
+  T.SInfixChain headExpr items ->
+    T.SInfixChain (normalizeExpr headExpr)
+      [(normalizeInfixItem item, normalizeExpr rhs) | (item, rhs) <- items]
+  T.SLeftSection lhs item ->
+    T.SLeftSection (normalizeExpr lhs) (normalizeInfixItem item)
+  T.SRightSection item rhs ->
+    T.SRightSection (normalizeInfixItem item) (normalizeExpr rhs)
+  T.SUnaryNeg inner -> T.SUnaryNeg (normalizeExpr inner)
+  T.SRecordConstruct ctor fields ->
+    T.SRecordConstruct ctor [(field, normalizeExpr val) | (field, val) <- fields]
+  T.SRecordUpdate base fields ->
+    T.SRecordUpdate (normalizeExpr base) [(field, normalizeExpr val) | (field, val) <- fields]
+  T.SGuard cond thn els ->
+    T.SGuard (normalizeExpr cond) (normalizeExpr thn) (normalizeExpr els)
+  T.SGuardFail -> T.SGuardFail
+  T.SFixityScope fixities body -> T.SFixityScope fixities (normalizeExpr body)
 
 normalizeStatement :: T.SStatement -> T.SStatement
 normalizeStatement statement = case statement of

@@ -98,7 +98,7 @@ module Package.Manifest where {
         Left error -> O.fatal error;
         Right parsed ->
           case parsed of {
-            SourceModule _ _ _ imports _ _ _ _ _ _ ->
+            SourceModule _ _ _ imports _ _ _ _ _ _ _ ->
               ioReturn
                 (Module (P.moduleIdentity parsed) owner source
                    (S.nubBy eqString

@@ -8,6 +8,7 @@ import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as B
 import qualified Bootstrap.Data as D
 import qualified Bootstrap.Separate as U
+import qualified Bootstrap.Module as Modules
 import qualified Bootstrap.CrateArtifact as A
 import qualified Bootstrap.X.Checked as C
 import qualified Bootstrap.X.Syntax as X
@@ -26,7 +27,7 @@ name n text=T.XName n text
 var n text=T.XVarTerm(name n text)
 app=T.XApp
 prim p args=foldl app (T.XPrimitive p []) args
-iface key deps binds=A.CrateInterface key deps [] [] [] [] [] [] [] binds "" "pending" [(k,False)|(k,_)<-binds]
+iface key deps binds=A.CrateInterface key deps [] [] [] [] [] [] [] binds "" "pending" [(k,False)|(k,_)<-binds] Modules.emptyFrontendMetadata
 fragment key binds term=U.UnitObject (U.UnitInterface key [] [] [] [] [] binds (U.fingerprint(Pretty.prettyTerm term))) term
 object key deps binds term=A.makeObject(iface key deps binds)[fragment (P.textFromChars("Original"++P.textToChars(U.encoded key))) binds term]
 empty=(A.FragmentState 0 M.empty [] [] S.empty,T.Right C.emptySpine)

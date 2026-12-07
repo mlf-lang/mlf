@@ -3682,7 +3682,7 @@ p0AuditRegressions directory = do
         (i1 == 2 && r1 == 0 && i2 == 0 && r2 == 2 && i3 == 2 && r3 == 0 && b1 == b2 && b2 == b3 && not (null b1))
     let mkMod mName imps cls insts vals body =
           T.SourceModule (fromString (HostText.unpack mName ++ ".emlf")) (T.Just mName) T.Nothing imps [] cls insts
-            [(n, T.Nothing, e) | (n, e) <- vals] body T.LegacyEmlfV1
+            [(n, T.Nothing, e) | (n, e) <- vals] body T.LegacyEmlfV1 T.emptySourceFrontendDecls
         libMod = mkMod "LibA11" [] [] [] [(sentinel, T.SIntLit 35)] T.Nothing
         libPrimMod = mkMod "LibA11P" [] [] [] [("$MLF.Primitive.free-local:x", T.SIntLit 35)] T.Nothing
         impLib sel = T.Import "LibA11" False T.Nothing sel
@@ -3769,7 +3769,7 @@ p0AuditRegressions directory = do
         hygEq <- expect (Separate.hygiene eqBody)
         cleaned <- expect (Separate.cleanSource srcMod)
         cleanedParsed <- expect (Separate.cleanParsedSource srcMod)
-        let modBody m = case m of { T.SourceModule _ _ _ _ _ _ _ _ (T.Just b) _ -> b; _ -> T.SIntLit 0 }
+        let modBody m = case m of { T.SourceModule _ _ _ _ _ _ _ _ (T.Just b) _ _ -> b; _ -> T.SIntLit 0 }
         check ("Slice A11 Separate.hygiene/cleanSource keep string-pattern hooks in outer scope " ++ show (legacyHook, truthVal))
           (evalSeparate [] caseBody == wantVal &&
            evalSeparate [] hygCase == wantVal &&
@@ -4082,7 +4082,7 @@ p0AuditRegressions directory = do
                   else matchExpr
                 withConv = T.SLet "conv" (T.SLam "s" T.Nothing (T.SIntLit 7)) body
                 root = extraLet falseFn withConv
-            in T.SourceModule "Main.emlf" (T.Just "Main") T.Nothing [qPrimImport] [] [] [] [] (T.Just root) T.LegacyEmlfV1
+            in T.SourceModule "Main.emlf" (T.Just "Main") T.Nothing [qPrimImport] [] [] [] [] (T.Just root) T.LegacyEmlfV1 T.emptySourceFrontendDecls
           evalLinkedProg lm lower = case Classes.canonicalSourceProgram Set.empty (Modules.linkedProgram lm) of
             T.Left err -> Left (HostText.unpack err)
             T.Right modCanonical -> case lower modCanonical of
@@ -4157,7 +4157,7 @@ p0AuditRegressions directory = do
                      T.SAlternative (T.SDefaultPattern T.Nothing) (T.SIntLit 11)])
                   idBind (T.SAnn (T.SIntLit 0) (T.SAnnotation [] (T.STVar "a")))
             in T.SourceModule "Main.emlf" (T.Just "Main") T.Nothing [qPrimImport] [] [] [] []
-              (T.Just (T.SLet "textFromChars" badConv body)) T.LegacyEmlfV1
+              (T.Just (T.SLet "textFromChars" badConv body)) T.LegacyEmlfV1 T.emptySourceFrontendDecls
       mQualLocalW <- rtMod mQualLocal
       mQualFallbackW <- rtMod mQualFallback
       mConvShadowW <- rtMod mConvShadow
@@ -4401,7 +4401,7 @@ p0AuditRegressions directory = do
               (T.SCase (T.SStringLit "x")
                 [T.SAlternative (T.SOverloadedStringPattern (T.CharString [120]) "P.eqString" "P.textFromChars") (T.SVar "answer"),
                  T.SAlternative (T.SDefaultPattern T.Nothing) (T.SIntLit 11)])))
-            T.LegacyEmlfV1
+            T.LegacyEmlfV1 T.emptySourceFrontendDecls
           maxSlotCheck = case Modules.resolveSourceRoot T.NoImplicitPrelude [maxSlotMod] of
             T.Left _ -> False
             T.Right crate ->

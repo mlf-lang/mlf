@@ -39,8 +39,8 @@ module Main where {
       Right _ -> fatal (label ++ ": invalid graph accepted")
     }
   };
-  withBody (SourceModule path name exports imports datatypes classes instances values _ syntax) =
-    SourceModule path name exports imports datatypes classes instances values (Just (SIntLit 1)) syntax;
+  withBody (SourceModule path name exports imports datatypes classes instances values _ syntax frontend) =
+    SourceModule path name exports imports datatypes classes instances values (Just (SIntLit 1)) syntax frontend;
   syntheticBodyControl = do {
     root <- require (payload "Root" (source "Root" ["A"]));
     parsed <- require (Parser.parseModule "A.emlf" (source "A" []));

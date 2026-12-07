@@ -728,6 +728,9 @@ module Bootstrap.Std where {
     SLocalAsPattern _ inner -> evidencePattern matches inner;
     SLazyPattern inner -> evidencePattern matches inner;
     SNestedPattern _ fields -> any (evidencePattern matches) fields;
+    SInfixPatternChain first rest ->
+      evidencePattern matches first || any (\((,) _ p) -> evidencePattern matches p) rest;
+    SRecordPattern _ fields -> any (\((,) _ p) -> evidencePattern matches p) fields;
     _ -> False
   };
   evidenceAnnotation :: (SType -> Bool) -> Maybe SAnnotation -> Bool;
@@ -742,6 +745,10 @@ module Bootstrap.Std where {
     SDoBind pat e -> evidencePattern matches pat || evidenceExpression matches e;
     SDoLet _ ann e -> evidenceAnnotation matches ann || evidenceExpression matches e;
     SDoLetRec defs -> any (\((,,) _ mode e) -> evidenceRecursive matches mode e) defs
+  };
+  evidenceInfixItem :: SInfixItem -> Bool;
+  evidenceInfixItem item = case item of {
+    SInfixItem name isCon _ -> not isCon && eqString name stackIntrinsic
   };
   evidenceExpression :: (SType -> Bool) -> SExpr -> Bool;
   evidenceExpression matches expression = let { visit = evidenceExpression matches } in case expression of {
@@ -765,6 +772,15 @@ module Bootstrap.Std where {
     SDo stmts body -> any (evidenceStatement matches) stmts || visit body;
     SSharedBind p action body method failure -> evidencePattern matches p || any visit [action, body, method, failure];
     SEquations rows -> any (\((,) ps rhs) -> any (evidencePattern matches) ps || visit rhs) rows;
+    SInfixChain first rest -> visit first || any (\((,) op rhs) -> evidenceInfixItem op || visit rhs) rest;
+    SLeftSection e op -> visit e || evidenceInfixItem op;
+    SRightSection op e -> evidenceInfixItem op || visit e;
+    SUnaryNeg e -> visit e;
+    SRecordConstruct _ fields -> any (\((,) _ e) -> visit e) fields;
+    SRecordUpdate e fields -> visit e || any (\((,) _ v) -> visit v) fields;
+    SGuard cond body fallback -> visit cond || visit body || visit fallback;
+    SGuardFail -> False;
+    SFixityScope _ body -> visit body;
     _ -> False
   };
   fallbackSpan :: SourceSpan;
@@ -784,6 +800,8 @@ module Bootstrap.Std where {
     SLocalAsPattern _ p -> patternHooks p;
     SLazyPattern p -> patternHooks p;
     SNestedPattern _ ps -> concatMap patternHooks ps;
+    SInfixPatternChain first rest -> append (patternHooks first) (concatMap (\((,) _ p) -> patternHooks p) rest);
+    SRecordPattern _ fields -> concatMap (\((,) _ p) -> patternHooks p) fields;
     _ -> []
   };
   sameHook :: TermRef -> TermRef -> Bool;
@@ -810,6 +828,8 @@ module Bootstrap.Std where {
     SLocalAsPattern b p -> SLocalAsPattern b (nested p);
     SLazyPattern p -> SLazyPattern (nested p);
     SNestedPattern n ps -> SNestedPattern n (map nested ps);
+    SInfixPatternChain first rest -> SInfixPatternChain (nested first) (map (\((,) op p) -> (,) op (nested p)) rest);
+    SRecordPattern con fields -> SRecordPattern con (map (\((,) f p) -> (,) f (nested p)) fields);
     _ -> pat
   };
   hookValue :: TermRef -> SExpr;
@@ -864,6 +884,10 @@ module Bootstrap.Std where {
     SLocalAsPattern binder inner -> (:) (binderSpelling binder) (scopePatternNames inner rest);
     SLazyPattern inner -> scopePatternNames inner rest;
     SNestedPattern tag fields -> (:) tag (foldr scopePatternNames rest fields);
+    SInfixPatternChain first tailItems ->
+      scopePatternNames first (foldr (\((,) op p) acc -> (:) op (scopePatternNames p acc)) rest tailItems);
+    SRecordPattern con fields ->
+      (:) con (foldr (\((,) f p) acc -> (:) f (scopePatternNames p acc)) rest fields);
     _ -> rest
   };
   scopeStatementNames :: SStatement -> [] String -> [] String;
@@ -904,6 +928,18 @@ module Bootstrap.Std where {
     SDeclScope _ e -> scopeExprNames e rest;
     SSourceDefinition e -> scopeExprNames e rest;
     SCallSite _ _ e -> scopeExprNames e rest;
+    SInfixChain first tailItems ->
+      scopeExprNames first (foldr (\((,) (SInfixItem op _ _) rhs) acc -> (:) op (scopeExprNames rhs acc)) rest tailItems);
+    SLeftSection e (SInfixItem op _ _) -> (:) op (scopeExprNames e rest);
+    SRightSection (SInfixItem op _ _) e -> (:) op (scopeExprNames e rest);
+    SUnaryNeg e -> scopeExprNames e rest;
+    SRecordConstruct con fields ->
+      (:) con (foldr (\((,) f e) acc -> (:) f (scopeExprNames e acc)) rest fields);
+    SRecordUpdate e fields ->
+      scopeExprNames e (foldr (\((,) f v) acc -> (:) f (scopeExprNames v acc)) rest fields);
+    SGuard cond body fallback -> scopeExprNames cond (scopeExprNames body (scopeExprNames fallback rest));
+    SGuardFail -> rest;
+    SFixityScope _ body -> scopeExprNames body rest;
     _ -> rest
   };
   hasDeclRef :: TermRef -> Bool;

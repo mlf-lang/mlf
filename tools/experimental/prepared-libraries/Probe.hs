@@ -81,7 +81,7 @@ module Main where {
   -- Qualification-only corruptions of compiler-owned data. This probe is not
   -- an external registry loader and the production adapter exposes no variant.
   staleWitness value = case value of {
-    SourceModule path name exports imports ds cs instances values body syntax -> do {
+    SourceModule path name exports imports ds cs instances values body syntax frontend -> do {
       -- Change a real builtin implementation while retaining its path, name,
       -- declaration shape, schema and all other source witnesses. Checking for
       -- one known original body keeps this negative control from becoming a
@@ -98,7 +98,7 @@ module Main where {
           then (,,) label annotation (SStringLit "stale-native-MLF")
           else binding
       }) values };
-      Right (SourceModule path name exports imports ds cs instances changed body syntax)
+      Right (SourceModule path name exports imports ds cs instances changed body syntax frontend)
     }
   };
   registry request = let { variant = J.getText "registry_variant" "current" request } in

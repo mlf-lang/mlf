@@ -83,7 +83,7 @@ module Bootstrap.Compiler
   compileProgramWithPrelude :: PreludeMode -> SProgram -> IO (Either CompileError Compilation);
   compileProgramWithPrelude mode program = let {
     source declarations classes instances body = SourceModule "<expression>" Nothing Nothing []
-      declarations classes instances [] (Just body) LegacyEmlfV1
+      declarations classes instances [] (Just body) LegacyEmlfV1 emptySourceFrontendDecls
   } in compileLinked mode [case program of {
     SProgram declarations body -> source declarations [] [] body;
     SClassProgram declarations classes instances body -> source declarations classes instances body

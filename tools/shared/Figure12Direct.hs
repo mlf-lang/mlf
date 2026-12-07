@@ -91,6 +91,20 @@ freeNames expression = case expression of
   T.SSharedBind pattern action continuation binding failure -> Set.unions
     [freeNames action, freeNames continuation Set.\\ bound pattern,
      freeNames binding, freeNames failure, references pattern]
+  T.SInfixChain headExpr items -> Set.unions
+    (freeNames headExpr :
+      [Set.union (if isCon then Set.empty else referenceFreeNames op) (freeNames rhs)
+      | (,) (T.SInfixItem op isCon _) rhs <- list items])
+  T.SLeftSection lhs (T.SInfixItem op isCon _) ->
+    Set.union (freeNames lhs) (if isCon then Set.empty else referenceFreeNames op)
+  T.SRightSection (T.SInfixItem op isCon _) rhs ->
+    Set.union (if isCon then Set.empty else referenceFreeNames op) (freeNames rhs)
+  T.SUnaryNeg inner -> freeNames inner
+  T.SRecordConstruct _ fields -> Set.unions [freeNames val | (,) _ val <- list fields]
+  T.SRecordUpdate base fields -> Set.unions (freeNames base : [freeNames val | (,) _ val <- list fields])
+  T.SGuard cond thn els -> Set.unions [freeNames cond, freeNames thn, freeNames els]
+  T.SGuardFail -> Set.empty
+  T.SFixityScope _ body -> freeNames body
   T.SLetRec ds b -> Set.unions (freeNames b:[freeNames a | (,,) _ _ a <- list ds])
     Set.\\ Set.fromList [H.unpack n | (,,) n _ _ <- list ds]
   T.SCase a bs -> Set.union (freeNames a) (Set.unions
@@ -111,6 +125,9 @@ freeNames expression = case expression of
     bound (T.SIndexedStringPattern _ _ _) = Set.empty
     bound (T.SAsPattern n p) = Set.insert (H.unpack n) (bound p)
     bound (T.SLazyPattern p) = bound p
+    bound (T.SInfixPatternChain headPat items) =
+      Set.unions (bound headPat : [bound p | (,) _ p <- list items])
+    bound (T.SRecordPattern _ fields) = Set.unions [bound p | (,) _ p <- list fields]
     references (T.SLocalConstructorPattern _ _) = error "Figure12 signature oracle received SLocalConstructorPattern"
     references (T.SLocalVariablePattern _) = error "Figure12 signature oracle received SLocalVariablePattern"
     references (T.SLocalAsPattern _ _) = error "Figure12 signature oracle received SLocalAsPattern"
@@ -122,6 +139,9 @@ freeNames expression = case expression of
     references (T.SNestedPattern _ ps) = Set.unions (map references (list ps))
     references (T.SAsPattern _ p) = references p
     references (T.SLazyPattern p) = references p
+    references (T.SInfixPatternChain headPat items) =
+      Set.unions (references headPat : [references p | (,) _ p <- list items])
+    references (T.SRecordPattern _ fields) = Set.unions [references p | (,) _ p <- list fields]
     references _ = Set.empty
 
 -- The direct visitor is independent of the maintained guest visitor. These

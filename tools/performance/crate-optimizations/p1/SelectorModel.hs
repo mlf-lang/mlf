@@ -19,6 +19,7 @@ module SelectorModel where {
       Class -> Types;
       BuiltinType -> Types;
       ManagedConstraint -> Types;
+      TypeSynonym -> Types;
       _ -> Terms
     };
   spaceCode :: ModuleSpace -> Int;
@@ -36,6 +37,8 @@ module SelectorModel where {
   roleCode (Primitive _) = 6;
   roleCode (Boolean _) = 7;
   roleCode ManagedConstraint = 8;
+  roleCode TypeSynonym = 9;
+  roleCode (FieldSelector _) = 10;
   compareRole a b =
     let {
       first = compareInt (roleCode a) (roleCode b)
@@ -63,6 +66,11 @@ module SelectorModel where {
                Boolean y -> compareInt (if x then 1 else 0) (if y then 1 else 0);
                _ -> 0
              };
+           FieldSelector name ->
+             case b of {
+               FieldSelector other -> compareString name other;
+               _ -> 0
+             };
            _ -> 0
          };
   compareEntity a b =
@@ -81,6 +89,7 @@ module SelectorModel where {
       Constructor name -> Just ((,) (owner entity) name);
       Method name -> Just ((,) (owner entity) name);
       Boolean _ -> Just ((,) "Prelude" "Bool");
+      FieldSelector name -> Just ((,) (owner entity) name);
       _ -> Nothing
     };
   emptyInterface = Interface M.empty;

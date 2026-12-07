@@ -451,6 +451,20 @@ module Bootstrap.Standalone where {
       failure' <- rewriteExpr scope bound failure;
       unchanged (SSharedBind pattern' action' continuation' binding' failure')
     };
+    SGuard cond body fallback -> do {
+      cond' <- rewriteExpr scope bound cond;
+      body' <- rewriteExpr scope bound body;
+      fallback' <- rewriteExpr scope bound fallback;
+      unchanged (SGuard cond' body' fallback')
+    };
+    SGuardFail -> unchanged SGuardFail;
+    SInfixChain _ _ -> reject "infix chains must be resolved before standalone compilation";
+    SLeftSection _ _ -> reject "operator sections must be resolved before standalone compilation";
+    SRightSection _ _ -> reject "operator sections must be resolved before standalone compilation";
+    SUnaryNeg _ -> reject "unary negation must be resolved before standalone compilation";
+    SRecordConstruct _ _ -> reject "record construction must be lowered before standalone compilation";
+    SRecordUpdate _ _ -> reject "record update must be lowered before standalone compilation";
+    SFixityScope _ _ -> reject "local fixity scopes must be resolved before standalone compilation";
     _ -> unchanged expression
   };
   rewriteRecursiveMode :: Scope -> RecursiveMode -> Rewrite RecursiveMode;
@@ -505,6 +519,8 @@ module Bootstrap.Standalone where {
       conversion' <- patternMethod scope bound conversion;
       unchanged (SOverloadedStringPattern text equality' conversion')
     };
+    SInfixPatternChain _ _ -> reject "infix pattern chains must be resolved before standalone compilation";
+    SRecordPattern _ _ -> reject "record patterns must be lowered before standalone compilation";
     _ -> unchanged pattern
   };
   patternMethod :: Scope -> Set String -> String -> Rewrite String;
@@ -569,6 +585,10 @@ module Bootstrap.Standalone where {
     SIndexedStringPattern _ eq from -> [termRefName eq,termRefName from];
     SAsPattern name inner -> (:) name (patternNames inner);
     SLazyPattern inner -> patternNames inner;
+    SInfixPatternChain first rest ->
+      append (patternNames first) (concatMap (\((,) op p) -> (:) op (patternNames p)) rest);
+    SRecordPattern con fields ->
+      (:) con (concatMap (\((,) f p) -> (:) f (patternNames p)) fields);
     _ -> []
   };
   expressionNames :: SExpr -> [] String;
@@ -601,6 +621,18 @@ module Bootstrap.Standalone where {
     SCallSite _ _ body -> expressionNames body;
     SSharedBind pattern action continuation binding failure -> append (patternNames pattern)
       (concatMap expressionNames ((:) action ((:) continuation ((:) binding ((:) failure [])))));
+    SInfixChain first items ->
+      append (expressionNames first) (concatMap (\((,) (SInfixItem op _ _) rhs) -> (:) op (expressionNames rhs)) items);
+    SLeftSection e (SInfixItem op _ _) -> (:) op (expressionNames e);
+    SRightSection (SInfixItem op _ _) e -> (:) op (expressionNames e);
+    SUnaryNeg e -> expressionNames e;
+    SRecordConstruct con fields ->
+      (:) con (concatMap (\((,) f e) -> (:) f (expressionNames e)) fields);
+    SRecordUpdate e fields ->
+      append (expressionNames e) (concatMap (\((,) f v) -> (:) f (expressionNames v)) fields);
+    SGuard cond body fallback -> append (expressionNames cond) (append (expressionNames body) (expressionNames fallback));
+    SGuardFail -> [];
+    SFixityScope _ body -> expressionNames body;
     _ -> []
   };
   recursiveModeNames :: RecursiveMode -> [] String;

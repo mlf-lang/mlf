@@ -24,6 +24,8 @@ module Bootstrap.Desugar where {
       SAsPattern _ inner -> patternUses inner rest;
       SLazyPattern inner -> patternUses inner rest;
       SNestedPattern _ fields -> foldr patternUses rest fields;
+      SInfixPatternChain first items -> patternUses first (foldr (\((,) _ p) -> patternUses p) rest items);
+      SRecordPattern _ fields -> foldr (\((,) _ p) -> patternUses p) rest fields;
       _ -> rest
     };
     useRef ref rest = case ref of {
@@ -40,6 +42,15 @@ module Bootstrap.Desugar where {
       SLetRec defs body -> foldr (\((,,) _ _ rhs) -> walk rhs) (walk body rest) defs;
       SSharedBind pattern action body method failure ->
         patternUses pattern (walk action (walk method (walk failure (if shadows [pattern] then rest else walk body rest))));
+      SInfixChain first items -> walk first (foldr (\((,) _ rhs) -> walk rhs) rest items);
+      SLeftSection e _ -> walk e rest;
+      SRightSection _ e -> walk e rest;
+      SUnaryNeg e -> walk e rest;
+      SRecordConstruct _ fields -> foldr (\((,) _ e) -> walk e) rest fields;
+      SRecordUpdate e fields -> walk e (foldr (\((,) _ v) -> walk v) rest fields);
+      SGuard cond body fallback -> walk cond (walk body (walk fallback rest));
+      SGuardFail -> rest;
+      SFixityScope _ body -> walk body rest;
       SLocalRec defs body -> if any (\((,,) (Binder i _) _ _) -> V.toInt i == slot) defs then rest
         else foldr (\((,,) _ _ rhs) -> walk rhs) (walk body rest) defs;
       SCase subject arms -> walk subject (foldr (\(SAlternative pattern body) more ->
@@ -81,6 +92,8 @@ module Bootstrap.Desugar where {
     SLocalVariablePattern binder -> [binder];
     SLocalAnnotatedPattern binder _ -> [binder];
     SNestedPattern _ fields -> concatMap equationBinders fields;
+    SInfixPatternChain first items -> append (equationBinders first) (concatMap (\((,) _ p) -> equationBinders p) items);
+    SRecordPattern _ fields -> concatMap (\((,) _ p) -> equationBinders p) fields;
     _ -> []
   };
   hasEquationBinders rows = any (\row -> any (\p -> not (null (equationBinders p))) (fst row)) rows;
@@ -92,6 +105,10 @@ module Bootstrap.Desugar where {
     SLocalVariablePattern binder -> SDefaultPattern (Just (name binder));
     SLocalAnnotatedPattern binder a -> SAnnotatedPattern (name binder) a;
     SNestedPattern tag fields -> SNestedPattern tag (map (projectEquationPattern name) fields);
+    SInfixPatternChain first items ->
+      SInfixPatternChain (projectEquationPattern name first) (map (\((,) op p) -> (,) op (projectEquationPattern name p)) items);
+    SRecordPattern con fields ->
+      SRecordPattern con (map (\((,) f p) -> (,) f (projectEquationPattern name p)) fields);
     _ -> pattern
   };
   hasPatternSlots pattern = case pattern of {
@@ -102,6 +119,8 @@ module Bootstrap.Desugar where {
       SLocalAnnotatedPattern _ _ -> True;
       SLazyPattern inner -> hasPatternSlots inner;
       SNestedPattern _ fields -> any hasPatternSlots fields;
+      SInfixPatternChain first items -> hasPatternSlots first || any (\((,) _ p) -> hasPatternSlots p) items;
+      SRecordPattern _ fields -> any (\((,) _ p) -> hasPatternSlots p) fields;
       _ -> False
   };
   hasLocalPattern arms = any (\(SAlternative pattern _) -> hasPatternSlots pattern) arms;
@@ -121,6 +140,8 @@ module Bootstrap.Desugar where {
     SAsPattern _ inner -> hasLocalSyntaxPattern inner;
     SLazyPattern inner -> hasLocalSyntaxPattern inner;
     SNestedPattern _ fields -> any hasLocalSyntaxPattern fields;
+    SInfixPatternChain first items -> hasLocalSyntaxPattern first || any (\((,) _ p) -> hasLocalSyntaxPattern p) items;
+    SRecordPattern _ fields -> any (\((,) _ p) -> hasLocalSyntaxPattern p) fields;
     _ -> False
   };
   hasLocalSyntax :: SExpr -> Bool;
@@ -153,6 +174,15 @@ module Bootstrap.Desugar where {
     SSourceDefinition body -> hasLocalSyntax body;
     SCallSite _ _ body -> hasLocalSyntax body;
     SSharedBind p a b c d -> hasLocalSyntaxPattern p || hasLocalSyntax a || hasLocalSyntax b || hasLocalSyntax c || hasLocalSyntax d;
+    SInfixChain first items -> hasLocalSyntax first || any (\((,) _ rhs) -> hasLocalSyntax rhs) items;
+    SLeftSection e _ -> hasLocalSyntax e;
+    SRightSection _ e -> hasLocalSyntax e;
+    SUnaryNeg e -> hasLocalSyntax e;
+    SRecordConstruct _ fields -> any (\((,) _ e) -> hasLocalSyntax e) fields;
+    SRecordUpdate e fields -> hasLocalSyntax e || any (\((,) _ v) -> hasLocalSyntax v) fields;
+    SGuard cond body fallback -> hasLocalSyntax cond || hasLocalSyntax body || hasLocalSyntax fallback;
+    SGuardFail -> False;
+    SFixityScope _ body -> hasLocalSyntax body;
     _ -> False
   };
   namedLocalFunction expression = namedLocalFunctionWith (evidenceExpression isStackType expression) expression;
@@ -179,6 +209,8 @@ module Bootstrap.Desugar where {
       SLocalAsPattern _ inner -> namedPatternVars inner rest;
       SLazyPattern inner -> namedPatternVars inner rest;
       SNestedPattern _ fields -> foldr namedPatternVars rest fields;
+      SInfixPatternChain first items -> namedPatternVars first (foldr (\((,) _ p) -> namedPatternVars p) rest items);
+      SRecordPattern _ fields -> foldr (\((,) _ p) -> namedPatternVars p) rest fields;
       _ -> rest
     };
     namedSymbols term rest = case term of {
@@ -212,6 +244,15 @@ module Bootstrap.Desugar where {
       SDeclScope _ body -> namedSymbols body rest;
       SSourceDefinition body -> namedSymbols body rest;
       SCallSite _ _ body -> namedSymbols body rest;
+      SInfixChain first items -> namedSymbols first (foldr (\((,) (SInfixItem op _ _) rhs) acc -> (:) op (namedSymbols rhs acc)) rest items);
+      SLeftSection e (SInfixItem op _ _) -> (:) op (namedSymbols e rest);
+      SRightSection (SInfixItem op _ _) e -> (:) op (namedSymbols e rest);
+      SUnaryNeg e -> namedSymbols e rest;
+      SRecordConstruct _ fields -> foldr (\((,) _ e) -> namedSymbols e) rest fields;
+      SRecordUpdate e fields -> namedSymbols e (foldr (\((,) _ v) -> namedSymbols v) rest fields);
+      SGuard cond body fallback -> namedSymbols cond (namedSymbols body (namedSymbols fallback rest));
+      SGuardFail -> rest;
+      SFixityScope _ body -> namedSymbols body rest;
       _ -> rest
     };
     namedStatement statement rest = case statement of {
@@ -241,6 +282,8 @@ module Bootstrap.Desugar where {
       SLocalAsPattern _ inner -> namedPatternBinders inner rest;
       SLazyPattern inner -> namedPatternBinders inner rest;
       SNestedPattern _ fields -> foldr namedPatternBinders rest fields;
+      SInfixPatternChain first items -> namedPatternBinders first (foldr (\((,) _ p) -> namedPatternBinders p) rest items);
+      SRecordPattern _ fields -> foldr (\((,) _ p) -> namedPatternBinders p) rest fields;
       _ -> rest
     };
     projectPattern outerScope boundScope pattern = let {
@@ -254,6 +297,11 @@ module Bootstrap.Desugar where {
       SLocalAnnotatedPattern binder a -> SAnnotatedPattern (name binder) a;
       SIndexedStringPattern text equal conv -> SIndexedStringPattern text (projectRef outerScope equal) (projectRef outerScope conv);
       SNestedPattern tag fields -> SNestedPattern tag (map (projectPattern outerScope boundScope) fields);
+      SInfixPatternChain first items ->
+        SInfixPatternChain (projectPattern outerScope boundScope first)
+          (map (\((,) op p) -> (,) op (projectPattern outerScope boundScope p)) items);
+      SRecordPattern con fields ->
+        SRecordPattern con (map (\((,) f p) -> (,) f (projectPattern outerScope boundScope p)) fields);
       _ -> pattern
     };
     enterPattern seen scope (Binder i hint) body make = let {
@@ -342,6 +390,19 @@ module Bootstrap.Desugar where {
       SApp f x -> SApp (walk observable scope f) (walk observable scope x);
       SAnn body annotation -> SAnn (walk observable scope body) annotation;
       SSignature body annotation -> SSignature (walk observable scope body) annotation;
+      SInfixChain first items ->
+        SInfixChain (walk observable scope first) (map (\((,) op rhs) -> (,) op (walk observable scope rhs)) items);
+      SLeftSection e op -> SLeftSection (walk observable scope e) op;
+      SRightSection op e -> SRightSection op (walk observable scope e);
+      SUnaryNeg e -> SUnaryNeg (walk observable scope e);
+      SRecordConstruct con fields ->
+        SRecordConstruct con (map (\((,) f e) -> (,) f (walk observable scope e)) fields);
+      SRecordUpdate e fields ->
+        SRecordUpdate (walk observable scope e) (map (\((,) f v) -> (,) f (walk observable scope v)) fields);
+      SGuard cond body fallback ->
+        SGuard (walk observable scope cond) (walk observable scope body) (walk observable scope fallback);
+      SGuardFail -> SGuardFail;
+      SFixityScope fixities body -> SFixityScope fixities (walk observable scope body);
       _ -> term
     }
   } in walk implicitSites [] expression;
@@ -365,6 +426,9 @@ module Bootstrap.Desugar where {
              })
           names;
       SNestedPattern _ patterns -> concatMap lexicalPatternVariables patterns;
+      SInfixPatternChain first items ->
+        append (lexicalPatternVariables first) (concatMap (\((,) _ p) -> lexicalPatternVariables p) items);
+      SRecordPattern _ fields -> concatMap (\((,) _ p) -> lexicalPatternVariables p) fields;
       SAnnotatedPattern n _ -> (:) n [];
       _ -> []
     };
@@ -394,6 +458,9 @@ module Bootstrap.Desugar where {
              })
           names;
       SNestedPattern _ patterns -> concatMap patternVariables patterns;
+      SInfixPatternChain first items ->
+        append (patternVariables first) (concatMap (\((,) _ p) -> patternVariables p) items);
+      SRecordPattern _ fields -> concatMap (\((,) _ p) -> patternVariables p) fields;
       SAnnotatedPattern n _ -> (:) n [];
       SLocalAnnotatedPattern binder _ -> [binderSpelling binder];
       _ -> []
@@ -432,6 +499,18 @@ module Bootstrap.Desugar where {
     SDo statements body -> foldr statementNamesBefore (namesBefore body rest) statements;
     SChecked _ body -> namesBefore body rest;
     SWanted n candidates -> (:) n (foldr (\candidate more -> (:) (snd candidate) more) rest candidates);
+    SInfixChain first items ->
+      namesBefore first (foldr (\((,) (SInfixItem op _ _) rhs) acc -> (:) op (namesBefore rhs acc)) rest items);
+    SLeftSection e (SInfixItem op _ _) -> (:) op (namesBefore e rest);
+    SRightSection (SInfixItem op _ _) e -> (:) op (namesBefore e rest);
+    SUnaryNeg e -> namesBefore e rest;
+    SRecordConstruct con fields ->
+      (:) con (foldr (\((,) f e) acc -> (:) f (namesBefore e acc)) rest fields);
+    SRecordUpdate e fields ->
+      namesBefore e (foldr (\((,) f v) acc -> (:) f (namesBefore v acc)) rest fields);
+    SGuard cond body fallback -> namesBefore cond (namesBefore body (namesBefore fallback rest));
+    SGuardFail -> rest;
+    SFixityScope _ body -> namesBefore body rest;
     _ -> rest
   };
   -- Class initialization needs a set of spellings. Consume application
@@ -555,6 +634,29 @@ module Bootstrap.Desugar where {
       b <- sharedGo env body; freshPure (SLetRec ds b)
     };
     SChecked ty body -> do { b <- sharedGo env body; freshPure (SChecked ty b) };
+    SInfixChain first items -> do {
+      a <- sharedGo env first;
+      bs <- mapM (\((,) op rhs) -> do { y <- sharedGo env rhs; freshPure ((,) op y) }) items;
+      freshPure (SInfixChain a bs)
+    };
+    SLeftSection e op -> fmap (\x -> SLeftSection x op) (sharedGo env e);
+    SRightSection op e -> fmap (SRightSection op) (sharedGo env e);
+    SUnaryNeg e -> fmap SUnaryNeg (sharedGo env e);
+    SRecordConstruct con fields -> do {
+      fs <- mapM (\((,) f e) -> do { y <- sharedGo env e; freshPure ((,) f y) }) fields;
+      freshPure (SRecordConstruct con fs)
+    };
+    SRecordUpdate e fields -> do {
+      x <- sharedGo env e;
+      fs <- mapM (\((,) f v) -> do { y <- sharedGo env v; freshPure ((,) f y) }) fields;
+      freshPure (SRecordUpdate x fs)
+    };
+    SGuard cond body fallback -> do {
+      c <- sharedGo env cond; b <- sharedGo env body; f <- sharedGo env fallback;
+      freshPure (SGuard c b f)
+    };
+    SGuardFail -> freshPure SGuardFail;
+    SFixityScope fixities body -> fmap (SFixityScope fixities) (sharedGo env body);
     SDo _ _ -> sharedGo env (desugarDo expression);
     _ -> freshPure expression
   };
@@ -661,6 +763,29 @@ module Bootstrap.Desugar where {
           value <- go a;
           freshPure (SChecked ty value)
         };
+      SInfixChain first items -> do {
+        a <- go first;
+        bs <- mapM (\((,) op rhs) -> do { y <- go rhs; freshPure ((,) op y) }) items;
+        freshPure (SInfixChain a bs)
+      };
+      SLeftSection e op -> fmap (\x -> SLeftSection x op) (go e);
+      SRightSection op e -> fmap (SRightSection op) (go e);
+      SUnaryNeg e -> fmap SUnaryNeg (go e);
+      SRecordConstruct con fields -> do {
+        fs <- mapM (\((,) f e) -> do { y <- go e; freshPure ((,) f y) }) fields;
+        freshPure (SRecordConstruct con fs)
+      };
+      SRecordUpdate e fields -> do {
+        x <- go e;
+        fs <- mapM (\((,) f v) -> do { y <- go v; freshPure ((,) f y) }) fields;
+        freshPure (SRecordUpdate x fs)
+      };
+      SGuard cond body fallback -> do {
+        c <- go cond; b <- go body; f <- go fallback;
+        freshPure (SGuard c b f)
+      };
+      SGuardFail -> freshPure SGuardFail;
+      SFixityScope fixities body -> fmap (SFixityScope fixities) (go body);
       _ -> freshPure expression
     };
   goDefinition :: (,,) String RecursiveMode SExpr -> Fresh ((,,) String RecursiveMode SExpr);

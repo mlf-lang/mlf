@@ -96,6 +96,12 @@ module Bootstrap.Dependency where {
       SConstructorPattern n _ -> Observation [] [] ((:) n []) [];
       SNestedPattern n ps ->
         merge (Observation [] [] ((:) n []) []) (mergeMany (map observePattern ps));
+      SInfixPatternChain first rest ->
+        merge (observePattern first)
+          (mergeMany (map (\((,) op p) -> merge (Observation [] [] ((:) op []) []) (observePattern p)) rest));
+      SRecordPattern con fields ->
+        merge (Observation [] [] ((:) con []) [])
+          (mergeMany (map (\((,) _ p) -> observePattern p) fields));
       SAnnotatedPattern _ a -> observeAnnotation a;
       SLocalAnnotatedPattern _ a -> observeAnnotation a;
       _ -> emptyObservation
@@ -248,6 +254,21 @@ module Bootstrap.Dependency where {
       SDo _ _ -> visit (Desugar.desugarDo term) rest;
       SSharedBind p action body binding failure ->
         row [p] body (visit action (visit binding (visit failure rest)));
+      SInfixChain first items ->
+        visit first (foldr (\((,) (SInfixItem op isCon _) rhs) acc ->
+          let { withOp = if not isCon && lexical then emit (LexicalRef (lexicalValueName op)) acc else acc } in
+          visit rhs withOp) rest items);
+      SLeftSection e (SInfixItem op isCon _) ->
+        visit e (if not isCon && lexical then emit (LexicalRef (lexicalValueName op)) rest else rest);
+      SRightSection (SInfixItem op isCon _) e ->
+        let { withE = visit e rest } in
+        if not isCon && lexical then emit (LexicalRef (lexicalValueName op)) withE else withE;
+      SUnaryNeg e -> visit e rest;
+      SRecordConstruct _ fields -> foldr (\((,) _ e) -> visit e) rest fields;
+      SRecordUpdate e fields -> visit e (foldr (\((,) _ v) -> visit v) rest fields);
+      SGuard cond body fallback -> visit cond (visit body (visit fallback rest));
+      SGuardFail -> rest;
+      SFixityScope _ body -> visit body rest;
       SGivenScope locals body -> walk locals names ids body rest;
       SWantedScope _ environment -> foldr (\name -> emit (LexicalRef name))
         (groupReads visible names ids environment rest) givens;
@@ -285,6 +306,21 @@ module Bootstrap.Dependency where {
         merge (observePattern pattern)
           (merge (bindObservation (S.fromList compareString (Desugar.lexicalPatternVariables pattern)) (child body))
             (mergeMany (map child ((:) action ((:) binding ((:) failure []))))));
+      SInfixChain first items ->
+        merge (child first) (mergeMany (map (\((,) (SInfixItem op isCon _) rhs) ->
+          merge (if isCon then Observation [] [] [op] [] else Observation [LexicalRef (lexicalValueName op)] [] [] []) (child rhs)) items));
+      SLeftSection e (SInfixItem op isCon _) ->
+        merge (child e) (if isCon then Observation [] [] [op] [] else Observation [LexicalRef (lexicalValueName op)] [] [] []);
+      SRightSection (SInfixItem op isCon _) e ->
+        merge (if isCon then Observation [] [] [op] [] else Observation [LexicalRef (lexicalValueName op)] [] [] []) (child e);
+      SUnaryNeg e -> child e;
+      SRecordConstruct con fields ->
+        merge (Observation [] [] [con] []) (mergeMany (map (\((,) _ e) -> child e) fields));
+      SRecordUpdate e fields ->
+        merge (child e) (mergeMany (map (\((,) _ v) -> child v) fields));
+      SGuard cond body fallback -> merge (child cond) (merge (child body) (child fallback));
+      SGuardFail -> emptyObservation;
+      SFixityScope _ body -> child body;
       SDeclScope ids group -> let {
         bound result = if inventory then result else bindDeclObservation ids result;
         owners names result = if inventory then merge (Observation (zipWith DeclRef ids names) [] [] []) result else result
@@ -524,6 +560,15 @@ module Bootstrap.Dependency where {
       SCase value arms -> visit value (foldr (branch bound) rest arms);
       SSharedBind p action body method failure ->
         visit action (branch bound (SAlternative p body) (visit method (visit failure rest)));
+      SInfixChain first items -> visit first (foldr (\((,) _ rhs) -> visit rhs) rest items);
+      SLeftSection e _ -> visit e rest;
+      SRightSection _ e -> visit e rest;
+      SUnaryNeg e -> visit e rest;
+      SRecordConstruct _ fields -> foldr (\((,) _ e) -> visit e) rest fields;
+      SRecordUpdate e fields -> visit e (foldr (\((,) _ v) -> visit v) rest fields);
+      SGuard cond body fallback -> visit cond (visit body (visit fallback rest));
+      SGuardFail -> rest;
+      SFixityScope _ body -> visit body rest;
       _ -> rest
     }
   } in walk IS.empty expression [];

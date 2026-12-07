@@ -39,7 +39,7 @@ def check_interfaces(run, work, compiler, reference=None):
             data = (work / (module + ".mlfci")).read_bytes()
             if previous.setdefault(module, data) != data:
                 raise AssertionError(f"{module}: public interface bytes changed")
-            fields = value_node(read_document(data, 3).values()[0], 242, 13)
+            fields = value_node(read_document(data, 3).values()[0], 242, 14)
             bindings = [text(value_node(row, 2, 2)[0]) for row in list_values(fields[9])]
             protected = [text(value_node(row, 2, 2)[0]) for row in list_values(fields[12])]
             entry = text(fields[10])

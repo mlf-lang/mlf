@@ -276,8 +276,8 @@ module Bootstrap.PreparedLibraries
   -- but their instances are not part of the actual imported program. Class
   -- lowering checks overlap globally before per-owner scope filtering, so
   -- retaining those absent instances would reject otherwise legal programs.
-  nativeNamespaceOnly (SourceModule path name exports imports declarations classes _ values body syntax) =
-    SourceModule path name exports imports declarations classes [] values body syntax;
+  nativeNamespaceOnly (SourceModule path name exports imports declarations classes _ values body syntax frontendDecls) =
+    SourceModule path name exports imports declarations classes [] values body syntax frontendDecls;
   completeNativeSources parseSource raw loaded = do {
     let { entries = Modules.loadedEntries loaded;
           selected = map sourceName (librarySources raw) };

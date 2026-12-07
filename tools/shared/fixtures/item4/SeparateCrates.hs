@@ -63,7 +63,7 @@ main = do
   A.writeObjectEither (B.literal (base ++ "/builtin")) builtin >>= expect "write builtin"
   let bp = B.literal (base ++ "/builtin.mlfci")
       pp = B.literal (base ++ "/Provider.mlfci")
-  let oldBuiltin (A.CrateInterface _ deps ms es reach ds cs instances lowered bindings entry objectHash protection) = A.CrateInterface "mlf:builtin-shared-haskell-v1:8" deps ms es reach ds cs instances lowered bindings entry objectHash protection
+  let oldBuiltin (A.CrateInterface _ deps ms es reach ds cs instances lowered bindings entry objectHash protection frontend) = A.CrateInterface "mlf:builtin-shared-haskell-v1:8" deps ms es reach ds cs instances lowered bindings entry objectHash protection frontend
       stalePath = B.literal (base ++ "/stale-builtin8.mlfci")
   writeFile (B.unpack stalePath) (B.unpack (A.encodeInterface (oldBuiltin (A.objectInterface builtin))))
   staleLoaded <- A.loadInterfaces [stalePath]

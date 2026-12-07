@@ -91,6 +91,10 @@ module Bootstrap.Surface where {
       SOverloadedStringPattern _ equality conversion -> (,) ((:) equality ((:) conversion [])) [];
       SIndexedStringPattern _ eq from -> combineFree (freeTermRefPair decls eq) (freeTermRefPair decls from);
       SNestedPattern _ patterns -> concatFree (map (patternReferencesPair decls) patterns);
+      SInfixPatternChain first items ->
+        combineFree (patternReferencesPair decls first)
+          (concatFree (map (\((,) _ p) -> patternReferencesPair decls p) items));
+      SRecordPattern _ fields -> concatFree (map (\((,) _ p) -> patternReferencesPair decls p) fields);
       _ -> (,) [] []
     };
   freeNames :: SExpr -> [] String;
@@ -145,6 +149,23 @@ module Bootstrap.Surface where {
           (map (\((,,) n _ _) -> n) definitions);
       SDo _ _ -> walk (Desugar.desugarDo e);
       SChecked _ a -> walk a;
+      SInfixChain first items ->
+        combineFree (walk first)
+          (concatFree (map (\((,) (SInfixItem op isCon _) rhs) ->
+            let { r = walk rhs } in
+            if isCon then r else combineFree ((,) [Dependency.lexicalValueName op] []) r) items));
+      SLeftSection a (SInfixItem op isCon _) ->
+        let { r = walk a } in
+        if isCon then r else combineFree r ((,) [Dependency.lexicalValueName op] []);
+      SRightSection (SInfixItem op isCon _) a ->
+        let { r = walk a } in
+        if isCon then r else combineFree ((,) [Dependency.lexicalValueName op] []) r;
+      SUnaryNeg a -> walk a;
+      SRecordConstruct _ fields -> concatFree (map (\((,) _ v) -> walk v) fields);
+      SRecordUpdate a fields -> combineFree (walk a) (concatFree (map (\((,) _ v) -> walk v) fields));
+      SGuard cond body fallback -> combineFree (walk cond) (combineFree (walk body) (walk fallback));
+      SGuardFail -> (,) [] [];
+      SFixityScope _ body -> walk body;
       _ -> (,) [] []
     };
   function :: [] ((,) ([] SPattern) SExpr) -> SExpr;
@@ -400,6 +421,15 @@ module Bootstrap.Surface where {
     SEquations _ -> False;
     SDo _ _ -> False;
     SSharedBind _ _ _ _ _ -> False;
+    SInfixChain _ _ -> False;
+    SLeftSection _ _ -> False;
+    SRightSection _ _ -> False;
+    SUnaryNeg _ -> False;
+    SRecordConstruct _ _ -> False;
+    SRecordUpdate _ _ -> False;
+    SGuard _ _ _ -> False;
+    SGuardFail -> False;
+    SFixityScope _ _ -> False;
     SLocalLambda _ _ body -> surfaceCore body; SLocalLet _ a b -> surfaceCore a && surfaceCore b; SLocalUse _ -> True;
     SGlobal _ _ -> True;
     SWantedScope _ _ -> True;
@@ -432,6 +462,15 @@ module Bootstrap.Surface where {
       SSourceDefinition body -> do { b <- lower env body; freshPure (SSourceDefinition b) };
       SCallSite name location body -> do { b <- lower env body; freshPure (SCallSite name location b) };
       SSharedBind _ _ _ _ _ -> freshFail "internal error: shared do escaped metadata lowering";
+      SInfixChain _ _ -> freshFail "infix chain escaped frontend lowering";
+      SLeftSection _ _ -> freshFail "left operator section escaped frontend lowering";
+      SRightSection _ _ -> freshFail "right operator section escaped frontend lowering";
+      SUnaryNeg _ -> freshFail "unary negation escaped frontend lowering";
+      SRecordConstruct _ _ -> freshFail "record construction escaped frontend lowering";
+      SRecordUpdate _ _ -> freshFail "record update escaped frontend lowering";
+      SGuard _ _ _ -> freshFail "guard expression escaped surface lowering";
+      SGuardFail -> freshFail "guard failure escaped surface lowering";
+      SFixityScope _ _ -> freshFail "local fixity scope escaped frontend lowering";
       SLocalLambda binder a body -> fmap (SLocalLambda binder a) (lower env body);
       SLocalLet binder rhs body -> do { value <- lower env rhs; fmap (SLocalLet binder value) (lower env body) };
       SLam n a b ->
@@ -816,6 +855,9 @@ module Bootstrap.Surface where {
     SAsPattern name inner -> (:) (Left name) (lazyVariables inner);
     SNestedPattern _ fields -> concatMap lazyVariables fields;
     SLazyPattern inner -> lazyVariables inner;
+    SInfixPatternChain first items ->
+      append (lazyVariables first) (concatMap (\((,) _ p) -> lazyVariables p) items);
+    SRecordPattern _ fields -> concatMap (\((,) _ p) -> lazyVariables p) fields;
     _ -> map Left (patternVariables pattern)
   };
   packPatternVariables :: [] String -> SExpr;

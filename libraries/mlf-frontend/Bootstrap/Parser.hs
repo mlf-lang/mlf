@@ -227,7 +227,7 @@ module Bootstrap.Parser where {
       when (isHaskellSurfaceSyntax syntax && eqString (moduleIdentity result) "Prelude")
         (Left "Prelude is reserved for the legacy guest builtin; Haskell source uses MLF.Primitive");
       when (isMlfHaskellSyntax syntax) (case result of {
-        SourceModule _ _ _ imports _ _ _ _ _ _ -> mapM_ (validateSurfaceImport syntax) imports
+        SourceModule _ _ _ imports _ _ _ _ _ _ _ -> mapM_ (validateSurfaceImport syntax) imports
       });
       if isSharedSyntax syntax
       then do {
@@ -244,7 +244,7 @@ module Bootstrap.Parser where {
       Left e -> Left e;
       Right m ->
         case m of {
-          SourceModule _ name _ imports _ _ _ _ _ _ ->
+          SourceModule _ name _ imports _ _ _ _ _ _ _ ->
             case name of {
               Just _ ->
                 Left
@@ -258,15 +258,17 @@ module Bootstrap.Parser where {
         }
     };
   moduleIdentity :: SourceModule -> String;
-  moduleIdentity (SourceModule _ name _ _ _ _ _ _ _ _) =
+  moduleIdentity (SourceModule _ name _ _ _ _ _ _ _ _ _) =
     case name of {
       Nothing -> "Main";
       Just n -> n
     };
   standaloneProgram :: SourceModule -> Either String SProgram;
   standaloneProgram = standaloneProgramWith (\expression -> expression);
-  standaloneProgramWith wrapEntry (SourceModule _ _ _ _ datatypes classes instances values body _) =
-    let {
+  standaloneProgramWith wrapEntry (SourceModule _ _ _ _ datatypes classes instances values body _ frontendDecls) =
+    if not (isEmptySourceFrontendDecls frontendDecls)
+    then Left "use parseModule and module-aware compilation for frontend metadata declarations"
+    else let {
       entry =
         case body of {
           Just e -> Right e;
@@ -373,7 +375,8 @@ module Bootstrap.Parser where {
                         declarations)
                      values
                      body
-                     syntax)
+                     syntax
+                     emptySourceFrontendDecls)
          })
     };
   separator :: Parser String;
@@ -2087,17 +2090,19 @@ module Bootstrap.Parser where {
     do {
       validateSharedModuleSyntax source;
       case source of {
-        SourceModule _ _ _ _ _ _ _ values _ _ -> do {
+        SourceModule _ _ _ _ _ _ _ values _ _ _ -> do {
           Surface.bindValues values (SConstructor "()");
           Right ()
         }
       }
     };
   validateSharedModuleSyntax :: SourceModule -> Either String ();
-  validateSharedModuleSyntax (SourceModule file name exports imports datatypes classes instances values body _) =
+  validateSharedModuleSyntax (SourceModule file name exports imports datatypes classes instances values body _ frontendDecls) =
     do {
       unless (isJust name && not (isJust body))
         (Left (file ++ ": shared source requires a named declaration-only module"));
+      unless (isEmptySourceFrontendDecls frontendDecls)
+        (Left (file ++ ": mlf-haskell-v1 frontend declarations are outside shared-haskell-v1"));
       mapM_ validateSharedImport imports;
       case exports of {
         Nothing -> Right ();
@@ -2157,6 +2162,8 @@ module Bootstrap.Parser where {
         SStringPattern _ -> Left "string patterns are outside shared-haskell-v1";
         SAnnotatedPattern _ _ -> Left "typed patterns are outside shared-haskell-v1";
         SNestedPattern _ patterns -> mapM_ validateSharedPattern patterns;
+        SInfixPatternChain _ _ -> Left "infix pattern chains are outside shared-haskell-v1";
+        SRecordPattern _ _ -> Left "record patterns are outside shared-haskell-v1";
         _ -> Right ()
       }
     };
@@ -2231,6 +2238,15 @@ module Bootstrap.Parser where {
           validateSharedExpression body
         };
       SDo _ _ -> Left "internal error: shared do was not normalized";
+      SInfixChain _ _ -> Left "infix chains are outside shared-haskell-v1";
+      SLeftSection _ _ -> Left "operator sections are outside shared-haskell-v1";
+      SRightSection _ _ -> Left "operator sections are outside shared-haskell-v1";
+      SUnaryNeg _ -> Left "unary negation nodes are outside shared-haskell-v1";
+      SRecordConstruct _ _ -> Left "record construction is outside shared-haskell-v1";
+      SRecordUpdate _ _ -> Left "record update is outside shared-haskell-v1";
+      SGuard _ _ _ -> Left "guard expressions are outside shared-haskell-v1";
+      SGuardFail -> Left "guard failure nodes are outside shared-haskell-v1";
+      SFixityScope _ _ -> Left "local fixity scopes are outside shared-haskell-v1";
       _ -> Right ()
     };
   validateSharedRecursiveMode :: RecursiveMode -> Either String ();
@@ -2405,7 +2421,6 @@ module Bootstrap.Parser where {
   });
   -- Prefix minus has the fixity of infixl 6. Keep the enclosing operator
   -- while reading its operand, so a sign after a tighter operator is rejected.
-  data Fixity = InfixLeft Int | InfixRight Int | InfixNone Int;
   precedence fixity = case fixity of {
     InfixLeft n -> n; InfixRight n -> n; InfixNone n -> n
   };

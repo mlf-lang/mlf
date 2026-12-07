@@ -619,6 +619,7 @@ module Bootstrap.Crate where {
                      (preparedEntry prepared)
                      "pending"
                      protection
+                     Modules.emptyFrontendMetadata
                };
                case Artifact.makeObjectWithPayload iface fragments of {
                  (,) object payload -> do {

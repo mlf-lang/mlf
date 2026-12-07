@@ -90,6 +90,15 @@ module Bootstrap.Classes where {
       SSharedBind pattern (eraseCallSites action) (eraseCallSites continuation)
         (eraseCallSites bindExpression) (eraseCallSites failure);
     SEquations rows -> SEquations (map (\((,) patterns body) -> (,) patterns (eraseCallSites body)) rows);
+    SInfixChain first items -> SInfixChain (eraseCallSites first) (map (\((,) op rhs) -> (,) op (eraseCallSites rhs)) items);
+    SLeftSection e op -> SLeftSection (eraseCallSites e) op;
+    SRightSection op e -> SRightSection op (eraseCallSites e);
+    SUnaryNeg e -> SUnaryNeg (eraseCallSites e);
+    SRecordConstruct con fields -> SRecordConstruct con (map (\((,) f e) -> (,) f (eraseCallSites e)) fields);
+    SRecordUpdate e fields -> SRecordUpdate (eraseCallSites e) (map (\((,) f v) -> (,) f (eraseCallSites v)) fields);
+    SGuard cond body fallback -> SGuard (eraseCallSites cond) (eraseCallSites body) (eraseCallSites fallback);
+    SGuardFail -> SGuardFail;
+    SFixityScope fixities body -> SFixityScope fixities (eraseCallSites body);
     _ -> expression
   };
   eraseStatementCallSites :: SStatement -> SStatement;
@@ -947,6 +956,15 @@ module Bootstrap.Classes where {
       SCase value arms -> append (nested value) (concatMap (\(SAlternative _ rhs) -> nested rhs) arms);
       SEquations rows -> concatMap (\((,) _ rhs) -> nested rhs) rows;
       SSharedBind _ action body method failure -> concatMap nested [action, body, method, failure];
+      SInfixChain first items -> append (nested first) (concatMap (\((,) _ rhs) -> nested rhs) items);
+      SLeftSection e _ -> nested e;
+      SRightSection _ e -> nested e;
+      SUnaryNeg e -> nested e;
+      SRecordConstruct _ fields -> concatMap (\((,) _ e) -> nested e) fields;
+      SRecordUpdate e fields -> append (nested e) (concatMap (\((,) _ v) -> nested v) fields);
+      SGuard cond body fallback -> concatMap nested [cond, body, fallback];
+      SGuardFail -> [];
+      SFixityScope _ body -> nested body;
       SDo _ _ -> nested (Desugar.desugarDo term);
       _ -> []
     }
@@ -2061,6 +2079,8 @@ module Bootstrap.Classes where {
       SAsPattern _ inner -> patternSeed inner;
       SLocalAsPattern _ inner -> patternSeed inner;
       SLazyPattern inner -> patternSeed inner;
+      SInfixPatternChain first items -> patternSeed first || any (\((,) _ p) -> patternSeed p) items;
+      SRecordPattern _ fields -> any (\((,) _ p) -> patternSeed p) fields;
       _ -> False
     };
     walk inLocal localQual expr = let {
@@ -2114,6 +2134,15 @@ module Bootstrap.Classes where {
       SSharedBind pat a b c d -> (inLocal && patternSeed pat) ||
         walk inLocal localQual a || walk inLocal localQual b ||
         walk inLocal localQual c || walk inLocal localQual d;
+      SInfixChain first items -> walk inLocal localQual first || any (\((,) _ rhs) -> walk inLocal localQual rhs) items;
+      SLeftSection e _ -> walk inLocal localQual e;
+      SRightSection _ e -> walk inLocal localQual e;
+      SUnaryNeg e -> walk inLocal localQual e;
+      SRecordConstruct _ fields -> any (\((,) _ e) -> walk inLocal localQual e) fields;
+      SRecordUpdate e fields -> walk inLocal localQual e || any (\((,) _ v) -> walk inLocal localQual v) fields;
+      SGuard cond body fallback -> walk inLocal localQual cond || walk inLocal localQual body || walk inLocal localQual fallback;
+      SGuardFail -> False;
+      SFixityScope _ body -> walk inLocal localQual body;
       _ -> False
     }
   } in walk False False expression;
@@ -2460,6 +2489,15 @@ module Bootstrap.Classes where {
       SLocalRec definitions body -> planQualifiedRecursiveUsing directLocal inLocal [] site valueScopes ds infos owner env candidates
         (map (\((,,) b mode rhs) -> (,,) (LocalRef b) mode rhs) definitions) body;
       SSharedBind _ _ _ _ _ -> freshFail "shared do bind escaped surface lowering";
+      SInfixChain _ _ -> freshFail "infix chain escaped frontend lowering";
+      SLeftSection _ _ -> freshFail "left operator section escaped frontend lowering";
+      SRightSection _ _ -> freshFail "right operator section escaped frontend lowering";
+      SUnaryNeg _ -> freshFail "unary negation escaped frontend lowering";
+      SRecordConstruct _ _ -> freshFail "record construction escaped frontend lowering";
+      SRecordUpdate _ _ -> freshFail "record update escaped frontend lowering";
+      SGuard _ _ _ -> freshFail "guard expression escaped surface lowering";
+      SGuardFail -> freshFail "guard failure escaped surface lowering";
+      SFixityScope _ _ -> freshFail "local fixity scope escaped frontend lowering";
       SEquations _ -> freshFail "surface equations escaped lowering";
       SWanted _ _ -> freshFail "dictionary holes are reserved for dictionary translation";
       SChecked _ _ -> freshFail "checked source forms are reserved for dictionary translation";
@@ -2720,6 +2758,8 @@ module Bootstrap.Classes where {
       SLocalAsPattern _ inner -> patternAllowed inner;
       SLazyPattern inner -> patternAllowed inner;
       SNestedPattern _ fields -> all patternAllowed fields;
+      SInfixPatternChain _ _ -> False;
+      SRecordPattern _ _ -> False;
       _ -> True
     };
     visit expression = case expression of {
@@ -2751,6 +2791,15 @@ module Bootstrap.Classes where {
       SEquations clauses -> all (\((,) pats body) -> all patternAllowed pats && visit body) clauses;
       SDo _ _ -> visit (Desugar.desugarDo expression);
       SSharedBind pat value success failure body -> patternAllowed pat && all visit [value,success,failure,body];
+      SInfixChain _ _ -> False;
+      SLeftSection _ _ -> False;
+      SRightSection _ _ -> False;
+      SUnaryNeg _ -> False;
+      SRecordConstruct _ _ -> False;
+      SRecordUpdate _ _ -> False;
+      SGuard _ _ _ -> False;
+      SGuardFail -> False;
+      SFixityScope _ _ -> False;
       _ -> True
     };
     unsigned ((,,) _ mode body) = case mode of {

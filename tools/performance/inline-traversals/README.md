@@ -80,7 +80,7 @@ existing serial guard enforces per-command 600-second, sampled RSS, disk, and
 available-memory limits. Every command is saved in the receipt, with `complete`
 remaining false on any failure. Source artifacts, checked references and
 the complete checked dependency closure are pinned. The source parser follows
-the exact `MLFCI-5` length framing solely to discover dependency paths; ordinary
+the exact `MLFCI-6` length framing solely to discover dependency paths; ordinary
 production code still validates checksums, object bindings, and checked terms.
 The ordinary producer's complete object inventory must exactly match its
 authenticated receipt before copying, with no unexpected files; C objects and

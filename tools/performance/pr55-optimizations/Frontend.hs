@@ -23,7 +23,7 @@ source n = H.literal $ unlines
 
 parseChecksum text = case Parser.parseModuleWithProfile T.SharedHaskellV1 "Bench.hs" text of
   T.Left message -> error (H.unpack message)
-  T.Right (T.SourceModule _ _ _ _ _ _ _ values _ _) -> foldl' add 0 values
+  T.Right (T.SourceModule _ _ _ _ _ _ _ values _ _ _) -> foldl' add 0 values
   where
     add total (_,_,T.SCallSite label (T.SourceSpan packageName owner file sl sc el ec) (T.SVar name)) =
       total + sl + sc + el + ec + fromIntegral (sum (map (length . H.unpack) [label,packageName,owner,file,name]))

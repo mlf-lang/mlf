@@ -320,8 +320,79 @@ module Bootstrap.SourceEquality where {
         case b of {
           SChecked y0 y1 -> (eqSType x0 y0 && same x1 y1);
           _ -> False
+        };
+      SInfixChain x0 x1 ->
+        case b of {
+          SInfixChain y0 y1 -> (same x0 y0 && L.eqList (L.eqPair eqSInfixItem same) x1 y1);
+          _ -> False
+        };
+      SLeftSection x0 x1 ->
+        case b of {
+          SLeftSection y0 y1 -> (same x0 y0 && eqSInfixItem x1 y1);
+          _ -> False
+        };
+      SRightSection x0 x1 ->
+        case b of {
+          SRightSection y0 y1 -> (eqSInfixItem x0 y0 && same x1 y1);
+          _ -> False
+        };
+      SUnaryNeg x0 ->
+        case b of {
+          SUnaryNeg y0 -> same x0 y0;
+          _ -> False
+        };
+      SRecordConstruct x0 x1 ->
+        case b of {
+          SRecordConstruct y0 y1 -> (eqString x0 y0 && L.eqList (L.eqPair eqString same) x1 y1);
+          _ -> False
+        };
+      SRecordUpdate x0 x1 ->
+        case b of {
+          SRecordUpdate y0 y1 -> (same x0 y0 && L.eqList (L.eqPair eqString same) x1 y1);
+          _ -> False
+        };
+      SGuard x0 x1 x2 ->
+        case b of {
+          SGuard y0 y1 y2 -> (same x0 y0 && (same x1 y1 && same x2 y2));
+          _ -> False
+        };
+      SGuardFail ->
+        case b of {
+          SGuardFail -> True;
+          _ -> False
+        };
+      SFixityScope x0 x1 ->
+        case b of {
+          SFixityScope y0 y1 -> (L.eqList eqFixityDecl x0 y0 && same x1 y1);
+          _ -> False
         }
     };
+  eqFixity :: Fixity -> Fixity -> Bool;
+  eqFixity a b = case a of {
+    InfixLeft x -> case b of { InfixLeft y -> eqInt x y; _ -> False };
+    InfixRight x -> case b of { InfixRight y -> eqInt x y; _ -> False };
+    InfixNone x -> case b of { InfixNone y -> eqInt x y; _ -> False }
+  };
+  eqTypeSynonymDecl :: TypeSynonymDecl -> TypeSynonymDecl -> Bool;
+  eqTypeSynonymDecl (TypeSynonymDecl n1 p1 t1) (TypeSynonymDecl n2 p2 t2) =
+    eqString n1 n2 && L.eqList (L.eqPair eqString L.eqKind) p1 p2 && eqSType t1 t2;
+  eqSInfixItem :: SInfixItem -> SInfixItem -> Bool;
+  eqSInfixItem (SInfixItem n1 c1 s1) (SInfixItem n2 c2 s2) =
+    eqString n1 n2 && eqBool c1 c2 && L.eqMaybe eqSourceSpan s1 s2;
+  eqFixityDecl :: FixityDecl -> FixityDecl -> Bool;
+  eqFixityDecl (FixityDecl f1 os1) (FixityDecl f2 os2) =
+    eqFixity f1 f2 && L.eqList eqString os1 os2;
+  eqRecordFieldDecl :: RecordFieldDecl -> RecordFieldDecl -> Bool;
+  eqRecordFieldDecl (RecordFieldDecl t1 c1 fs1) (RecordFieldDecl t2 c2 fs2) =
+    eqString t1 t2 && eqString c1 c2 && L.eqList eqString fs1 fs2;
+  eqSourceFrontendDeclsWith :: (SExpr -> SExpr -> Bool) -> SourceFrontendDecls -> SourceFrontendDecls -> Bool;
+  eqSourceFrontendDeclsWith exprEqual (SourceFrontendDecls a1 b1 c1 d1 e1 f1) (SourceFrontendDecls a2 b2 c2 d2 e2 f2) =
+    L.eqList eqFixityDecl a1 a2 &&
+    L.eqList eqTypeSynonymDecl b1 b2 &&
+    L.eqList (L.eqPair eqString eqString) c1 c2 &&
+    L.eqList (L.eqPair eqString (L.eqList eqBool)) d1 d2 &&
+    L.eqList eqRecordFieldDecl e1 e2 &&
+    L.eqList (eqTriple eqString eqString exprEqual) f1 f2;
   eqSPattern :: SPattern -> SPattern -> Bool;
   eqSPattern = eqSPatternBy eqTermRefExact;
   eqSPatternBy :: (TermRef -> TermRef -> Bool) -> SPattern -> SPattern -> Bool;
@@ -395,6 +466,16 @@ module Bootstrap.SourceEquality where {
       SBoolPattern x0 ->
         case b of {
           SBoolPattern y0 -> eqBool x0 y0;
+          _ -> False
+        };
+      SInfixPatternChain x0 x1 ->
+        case b of {
+          SInfixPatternChain y0 y1 -> (nested x0 y0 && L.eqList (L.eqPair eqString nested) x1 y1);
+          _ -> False
+        };
+      SRecordPattern x0 x1 ->
+        case b of {
+          SRecordPattern y0 y1 -> (eqString x0 y0 && L.eqList (L.eqPair eqString nested) x1 y1);
           _ -> False
         }
     };
@@ -519,9 +600,9 @@ module Bootstrap.SourceEquality where {
   eqSourceModuleWith :: (SExpr -> SExpr -> Bool) -> SourceModule -> SourceModule -> Bool;
   eqSourceModuleWith exprEqual a b =
     case a of {
-      SourceModule x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 ->
+      SourceModule x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 ->
         case b of {
-          SourceModule y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 ->
+          SourceModule y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 y10 ->
             (eqString x0 y0 &&
              (L.eqMaybe eqString x1 y1 &&
               (L.eqMaybe (L.eqList eqExport) x2 y2 &&
@@ -530,7 +611,8 @@ module Bootstrap.SourceEquality where {
                  (L.eqList eqSClassDecl x5 y5 &&
                   (L.eqList (eqSInstanceDeclWith exprEqual) x6 y6 &&
                    (L.eqList (eqTriple eqString (L.eqMaybe eqSAnnotation) exprEqual) x7 y7 &&
-                    (L.eqMaybe exprEqual x8 y8 && eqSourceSyntax x9 y9)))))))))
+                    (L.eqMaybe exprEqual x8 y8 &&
+                     (eqSourceSyntax x9 y9 && eqSourceFrontendDeclsWith exprEqual x10 y10))))))))))
         }
     };
   eqImport :: Import -> Import -> Bool;

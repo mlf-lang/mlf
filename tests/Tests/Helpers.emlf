@@ -325,7 +325,7 @@ layoutComparisonChecks = let
 -- Compare module layout through value bodies and instance methods, preserving
 -- the source module identity, exports, imports, declarations and syntax mode.
 layoutModule :: SourceModule -> SourceModule
-layoutModule (SourceModule file name exports imports datatypes classes instances values body syntax) =
+layoutModule (SourceModule file name exports imports datatypes classes instances values body syntax frontend) =
  SourceModule file name exports imports datatypes classes (S.map layoutInstance instances)
   (S.map (\((,,) n annotation value) -> (,,) n annotation (layoutExpr value)) values)
-  (S.maybe Nothing (\value -> Just (layoutExpr value)) body) syntax
+  (S.maybe Nothing (\value -> Just (layoutExpr value)) body) syntax frontend

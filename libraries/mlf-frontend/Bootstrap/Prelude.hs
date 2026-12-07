@@ -126,6 +126,22 @@ module Bootstrap.Prelude where {
           (Set.unions compareString ((:) (freeNames body) (L.map recursiveNames definitions)))
           (Set.fromList compareString (L.map recursiveName definitions));
       SChecked ty value -> freeNames value;
+      SInfixChain first items ->
+        Set.unions compareString
+          ((:) (freeNames first) (L.map (\((,) (SInfixItem op isCon _) rhs) ->
+            let { r = freeNames rhs } in if isCon then r else Set.insert compareString op r) items));
+      SLeftSection e (SInfixItem op isCon _) ->
+        let { r = freeNames e } in if isCon then r else Set.insert compareString op r;
+      SRightSection (SInfixItem op isCon _) e ->
+        let { r = freeNames e } in if isCon then r else Set.insert compareString op r;
+      SUnaryNeg e -> freeNames e;
+      SRecordConstruct _ fields -> Set.unions compareString (L.map (\((,) _ e) -> freeNames e) fields);
+      SRecordUpdate e fields ->
+        Set.union compareString (freeNames e) (Set.unions compareString (L.map (\((,) _ v) -> freeNames v) fields));
+      SGuard cond body fallback ->
+        Set.union compareString (freeNames cond) (Set.union compareString (freeNames body) (freeNames fallback));
+      SGuardFail -> Set.empty;
+      SFixityScope _ body -> freeNames body;
       _ -> Set.empty
     };
   alternativeNames :: SAlternative -> Set String;
@@ -202,6 +218,15 @@ module Bootstrap.Prelude where {
       SLetRec definitions body ->
         (L.any recursiveMentionsMonad definitions || exprMentionsMonad body);
       SChecked ty value -> (typeMentionsMonad ty || exprMentionsMonad value);
+      SInfixChain first items -> (exprMentionsMonad first || L.any (\((,) _ rhs) -> exprMentionsMonad rhs) items);
+      SLeftSection e _ -> exprMentionsMonad e;
+      SRightSection _ e -> exprMentionsMonad e;
+      SUnaryNeg e -> exprMentionsMonad e;
+      SRecordConstruct _ fields -> L.any (\((,) _ e) -> exprMentionsMonad e) fields;
+      SRecordUpdate e fields -> (exprMentionsMonad e || L.any (\((,) _ v) -> exprMentionsMonad v) fields);
+      SGuard cond body fallback -> (exprMentionsMonad cond || (exprMentionsMonad body || exprMentionsMonad fallback));
+      SGuardFail -> False;
+      SFixityScope _ body -> exprMentionsMonad body;
       _ -> False
     };
   annotationMentionsMonad :: SAnnotation -> Bool;
@@ -238,6 +263,8 @@ module Bootstrap.Prelude where {
       SAnnotatedPattern name annotation -> annotationMentionsMonad annotation;
       SLocalAnnotatedPattern _ annotation -> annotationMentionsMonad annotation;
       SNestedPattern name patterns -> L.any patternMentionsMonad patterns;
+      SInfixPatternChain first rest -> (patternMentionsMonad first || L.any (\((,) _ p) -> patternMentionsMonad p) rest);
+      SRecordPattern _ fields -> L.any (\((,) _ p) -> patternMentionsMonad p) fields;
       _ -> False
     };
 

@@ -687,8 +687,8 @@ releaseBuiltinBranches directory = do
       row identity = Json.Object [("identity",Json.str identity),("key",Json.str key)]
       builtin = CrateArtifact.objectInterface binary
       replaceIdentityModules identity modules iface = case iface of
-        CrateArtifact.CrateInterface _ dependencies _ exports imports datatypes classes instances layouts bindings entry fingerprint protection ->
-          CrateArtifact.CrateInterface identity dependencies modules exports imports datatypes classes instances layouts bindings entry fingerprint protection
+        CrateArtifact.CrateInterface _ dependencies _ exports imports datatypes classes instances layouts bindings entry fingerprint protection frontend ->
+          CrateArtifact.CrateInterface identity dependencies modules exports imports datatypes classes instances layouts bindings entry fingerprint protection frontend
       ownership label identity modules expected = case CrateArtifact.validateBuiltinOwnership (replaceIdentityModules identity modules builtin) of
         T.Left message -> need label (message == expected)
         T.Right _ -> error ("accepted ownership regression: " ++ label)

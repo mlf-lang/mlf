@@ -57,7 +57,7 @@ def checked_closure(roots):
     """Pin the complete graph that CrateArtifact.loadGraph/linkCheckedFile read.
 
     Production decodeInterface/decodeObject still check checksums and semantics.
-    This parser only discovers paths using their exact MLFCI-5 framing.
+    This parser only discovers paths using their exact MLFCI-6 framing.
     """
     pins, graph, visiting = {}, {}, set()
     def visit(requested):
@@ -69,7 +69,7 @@ def checked_closure(roots):
         visiting.add(path)
         raw = path.read_bytes()
         fields = unpack_fields(raw.decode('utf-8'))
-        require(len(fields) == 14 and fields[0] == 'MLFCI-5', 'unsupported checked interface framing')
+        require(len(fields) == 15 and fields[0] == 'MLFCI-6', 'unsupported checked interface framing')
         pins[str(path)] = instrument.sha(raw)
         object_path = path.with_suffix('.mlfco')
         require(object_path.is_file() and object_path.resolve() == object_path, 'regular checked object required')

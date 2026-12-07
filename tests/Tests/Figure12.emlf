@@ -51,6 +51,8 @@ freeNames e = let {
   bound (SIndexedStringPattern _ _ _) = [];
   bound (SAsPattern n p) = (:) n (bound p);
   bound (SLazyPattern p) = bound p;
+  bound (SInfixPatternChain headPat items) = S.append (bound headPat) (H.concatMap (\((,) _ p) -> bound p) items);
+  bound (SRecordPattern _ fields) = H.concatMap (\((,) _ p) -> bound p) fields;
   references :: SPattern -> Set String;
   references (SLocalConstructorPattern _ _) = panic "Figure12 signature oracle received SLocalConstructorPattern";
   references (SLocalVariablePattern _) = panic "Figure12 signature oracle received SLocalVariablePattern";
@@ -61,6 +63,8 @@ freeNames e = let {
   references (SNestedPattern _ ps) = Set.unions (S.map references ps);
   references (SAsPattern _ p) = references p;
   references (SLazyPattern p) = references p;
+  references (SInfixPatternChain headPat items) = Set.union (references headPat) (Set.unions (S.map (\((,) _ p) -> references p) items));
+  references (SRecordPattern _ fields) = Set.unions (S.map (\((,) _ p) -> references p) fields);
   references _ = Set.empty
 } in case e of {
   SSourceDefinition body -> freeNames body;
@@ -100,6 +104,19 @@ freeNames e = let {
     ((:) (freeNames action)
       ((:) (Set.difference (freeNames continuation) (Set.fromList (bound pattern)))
         ((:) (freeNames binding) ((:) (freeNames failure) ((:) (references pattern) [])))));
+  SInfixChain headExpr items -> Set.union (freeNames headExpr)
+    (Set.unions (S.map (\((,) (SInfixItem op isCon _) rhs) ->
+      Set.union (if isCon then Set.empty else reference op) (freeNames rhs)) items));
+  SLeftSection lhs (SInfixItem op isCon _) ->
+    Set.union (freeNames lhs) (if isCon then Set.empty else reference op);
+  SRightSection (SInfixItem op isCon _) rhs ->
+    Set.union (if isCon then Set.empty else reference op) (freeNames rhs);
+  SUnaryNeg inner -> freeNames inner;
+  SRecordConstruct _ fields -> Set.unions (S.map (\((,) _ val) -> freeNames val) fields);
+  SRecordUpdate base fields -> Set.union (freeNames base) (Set.unions (S.map (\((,) _ val) -> freeNames val) fields));
+  SGuard cond thn els -> Set.union (freeNames cond) (Set.union (freeNames thn) (freeNames els));
+  SGuardFail -> Set.empty;
+  SFixityScope _ body -> freeNames body;
   SLetRec ds b -> Set.difference
     (Set.unions ((:) (freeNames b) (S.map (\((,,) _ _ a) -> freeNames a) ds)))
     (Set.fromList (S.map (\((,,) n _ _) -> n) ds));

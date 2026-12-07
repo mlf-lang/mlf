@@ -33,6 +33,8 @@ roleImage role = case role of
   Candidate.Primitive value -> (6, show (Primitive.primitiveCode value))
   Candidate.Boolean value -> (7, show value)
   Candidate.ManagedConstraint -> (8, "")
+  Candidate.TypeSynonym -> (9, "")
+  Candidate.FieldSelector name -> (10, Host.unpack name)
 
 entityImage :: Candidate.Entity -> EntityImage
 entityImage (Candidate.Entity owner name role) =

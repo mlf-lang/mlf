@@ -83,7 +83,7 @@ main = do
  reject "malformed interface" "malformed module artifact framing" (A.decodeInterface "not-an-interface")
  reject "malformed object" "malformed crate object framing" (A.decodeObject iface "not-an-object")
  interfaceFields <- right "canonical interface fields" (U.unpack interfaceText)
- assert "expected full interface field inventory" (length interfaceFields == 14)
+ assert "expected full interface field inventory" (length interfaceFields == 15)
  reject "corrupt interface checksum" "crate metadata checksum mismatch"
    (A.decodeInterface (U.pack (init interfaceFields ++ ["wrong"])))
  fields <- right "canonical object fields" (A.canonicalFields objectText)
