@@ -1,11 +1,17 @@
-name: PR cache cleanup
+name: Cache cleanup
 on:
   pull_request:
     types: [closed]
   schedule:
-    # Daily at 17:30 UTC (01:30 CST) to sweep fork and historical closed PR caches.
-    - cron: '30 17 * * *'
+    # Twice daily at 05:30 and 17:30 UTC to sweep closed PR, expired merge-queue,
+    # and superseded main cache generations before hitting the 10 GB repo cap.
+    - cron: '30 5,17 * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview cache deletions without removing any caches
+        type: boolean
+        default: true
 permissions: {}
 concurrency:
   group: cache-cleanup-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'sweep' }}
@@ -14,7 +20,7 @@ jobs:
   cleanup-pr:
     name: Clean closed PR caches
     # GitHub restricts pull_request_target on public repos by default; clean
-    # same-repo PRs immediately on close and let the daily sweep handle forks.
+    # same-repo PRs immediately on close and let the scheduled sweep handle forks.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write
@@ -68,8 +74,8 @@ jobs:
             fi
           done
           printf 'Deleted %d cache(s) (%d already evicted) for %s\n' "$deleted" "$missing" "$pr_ref"
-  sweep-closed-pr-caches:
-    name: Sweep closed PR caches
+  sweep-caches:
+    name: Sweep stale caches
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       actions: write
@@ -77,12 +83,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Delete GitHub Actions caches for all closed PRs
+      - name: Delete closed PR, expired merge-queue, and superseded main caches
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           set -euo pipefail
+          case "${DRY_RUN:-false}" in
+            true|false) ;;
+            *) echo "Invalid DRY_RUN: ${DRY_RUN:-}" >&2; exit 2 ;;
+          esac
+          raw_file=$(mktemp)
+          caches_file=$(mktemp)
+          trap 'rm -f "$raw_file" "$caches_file"' EXIT
           gh_api_retry() {
             local attempt=1 rc=0 err="" out_file="" err_file=""
             out_file=$(mktemp)
@@ -106,12 +120,34 @@ jobs:
               return "$rc"
             done
           }
-          refs=$(gh_api_retry --paginate "repos/$REPO/actions/caches?per_page=100" \
-            --jq '.actions_caches[].ref | select(type == "string" and test("^refs/pull/[0-9]+/merge$"))' \
-            | sort -u)
-          deleted=0
+          delete_cache() {
+            local id="$1" err=""
+            if [ "${DRY_RUN:-false}" = "true" ]; then
+              return 0
+            fi
+            if err=$(gh_api_retry -X DELETE "repos/$REPO/actions/caches/$id" 2>&1); then
+              return 0
+            elif printf '%s' "$err" | grep -q 'HTTP 404'; then
+              return 2
+            else
+              printf '%s\n' "$err" >&2
+              return 1
+            fi
+          }
+          action_verb="Pruned"
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            action_verb="[dry-run] Would prune"
+          fi
+          gh_api_retry --paginate "repos/$REPO/actions/caches?per_page=100" >"$raw_file"
+          jq -s '[.[].actions_caches[]?] | unique_by(.id)' "$raw_file" >"$caches_file"
+          now=$(date -u +%s)
+          pr_deleted=0
+          mq_deleted=0
+          main_deleted=0
           missing=0
           checked=0
+          reclaimed_bytes=0
+          refs=$(jq -r '.[].ref | select(type == "string" and test("^refs/pull/[0-9]+/merge$"))' "$caches_file" | sort -u)
           for pr_ref in $refs; do
             pr_num=${pr_ref#refs/pull/}
             pr_num=${pr_num%/merge}
@@ -120,17 +156,108 @@ jobs:
             if [ "$state" != "closed" ]; then
               continue
             fi
-            ids=$(gh_api_retry --paginate "repos/$REPO/actions/caches?ref=$pr_ref&per_page=100" --jq '.actions_caches[].id')
-            for id in $ids; do
-              err=""
-              if err=$(gh_api_retry -X DELETE "repos/$REPO/actions/caches/$id" 2>&1); then
-                deleted=$((deleted + 1))
-              elif printf '%s' "$err" | grep -q 'HTTP 404'; then
+            while IFS=$'\t' read -r id size; do
+              [ -n "$id" ] || continue
+              rc=0
+              delete_cache "$id" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                pr_deleted=$((pr_deleted + 1))
+                reclaimed_bytes=$((reclaimed_bytes + size))
+              elif [ "$rc" -eq 2 ]; then
                 missing=$((missing + 1))
               else
-                printf '%s\n' "$err" >&2
                 exit 1
               fi
-            done
+            done < <(jq -r --arg ref "$pr_ref" \
+              '.[] | select(.ref == $ref) | [(.id | tostring), ((.size_in_bytes // 0) | tostring)] | @tsv' \
+              "$caches_file")
           done
-          printf 'Checked %d PR cache ref(s); deleted %d cache(s) (%d already evicted).\n' "$checked" "$deleted" "$missing"
+          while IFS=$'\t' read -r id size; do
+            [ -n "$id" ] || continue
+            rc=0
+            delete_cache "$id" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              mq_deleted=$((mq_deleted + 1))
+              reclaimed_bytes=$((reclaimed_bytes + size))
+            elif [ "$rc" -eq 2 ]; then
+              missing=$((missing + 1))
+            else
+              exit 1
+            fi
+          done < <(jq -r --argjson now "$now" --argjson mq_grace 7200 '
+            def parse_ts:
+              if (type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))
+              then (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)
+              else null
+              end;
+            .[]
+            | select((.ref | type == "string" and test("^refs/heads/gh-readonly-queue/")))
+            | (.created_at | parse_ts) as $ts
+            | select($ts != null and ($now - $ts) >= $mq_grace)
+            | [(.id | tostring), ((.size_in_bytes // 0) | tostring)]
+            | @tsv
+          ' "$caches_file")
+          while IFS=$'\t' read -r id size bucket key; do
+            [ -n "$id" ] || continue
+            rc=0
+            delete_cache "$id" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              main_deleted=$((main_deleted + 1))
+              reclaimed_bytes=$((reclaimed_bytes + size))
+              printf '%s main cache [%s] %s (%d bytes)\n' "$action_verb" "$bucket" "$key" "$size"
+            elif [ "$rc" -eq 2 ]; then
+              missing=$((missing + 1))
+            else
+              exit 1
+            fi
+          done < <(jq -r --argjson now "$now" --argjson main_grace 3600 --argjson retired_grace 86400 '
+            def parse_ts:
+              if (type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))
+              then (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)
+              else null
+              end;
+            # Explicit allowlist of versioned main cache families; ghc-bindist-v1-* and
+            # any unrecognized prefixes are intentionally never matched or pruned.
+            # Only mature caches (age >= grace) count toward the keep quota so young
+            # caches from in-progress main runs never evict an older verified entry.
+            def retention:
+              if (.key | startswith("mlf-ghc-v2-prefix-")) then
+                {bucket: "mlf-ghc-v2-prefix", keep: 2, grace: $main_grace}
+              elif (.key | startswith("mlf-ghc-v2-objects-O2-")) then
+                {bucket: "mlf-ghc-v2-objects-O2", keep: 3, grace: $main_grace}
+              elif (.key | startswith("mlf-backends-suite-v1-")) then
+                {bucket: "mlf-backends-suite-v1", keep: 5, grace: $main_grace}
+              elif (.key | test("^backend-drivers-v2-[^-]+-[^-]+-")) then
+                {bucket: (.key | capture("^(?<b>backend-drivers-v2-[^-]+-[^-]+)-").b), keep: 5, grace: $main_grace}
+              elif (.key | startswith("mlf-ghc-v2-objects-O0-")) then
+                {bucket: "retired:mlf-ghc-v2-objects-O0", keep: 0, grace: $retired_grace}
+              elif (.key | startswith("backend-drivers-v1-")) then
+                {bucket: "retired:backend-drivers-v1", keep: 0, grace: $retired_grace}
+              else
+                null
+              end;
+            [
+              .[]
+              | select(.ref == "refs/heads/main" and (.key | type == "string"))
+              | (.created_at | parse_ts) as $ts
+              | select($ts != null)
+              | retention as $r
+              | select($r != null and ($now - $ts) >= $r.grace)
+              | {id: .id, size: (.size_in_bytes // 0), key: .key, ts: $ts, bucket: $r.bucket, keep: $r.keep}
+            ]
+            | group_by(.bucket)[]
+            | (.[0].keep) as $keep
+            | sort_by([.ts, (.id // 0)])
+            | reverse
+            | .[$keep:][]
+            | [(.id | tostring), (.size | tostring), .bucket, .key]
+            | @tsv
+          ' "$caches_file")
+          reclaimed_mb=$((reclaimed_bytes / 1000000))
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            printf '[dry-run] Checked %d PR cache ref(s); would delete %d closed-PR, %d expired merge-queue, %d superseded main cache(s) (~%d MB reclaimable).\n' \
+              "$checked" "$pr_deleted" "$mq_deleted" "$main_deleted" "$reclaimed_mb"
+          else
+            printf 'Checked %d PR cache ref(s); deleted %d closed-PR, %d expired merge-queue, %d superseded main cache(s) (%d already evicted, ~%d MB reclaimed).\n' \
+              "$checked" "$pr_deleted" "$mq_deleted" "$main_deleted" "$missing" "$reclaimed_mb"
+          fi
