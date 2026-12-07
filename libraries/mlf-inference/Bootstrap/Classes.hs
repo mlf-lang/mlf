@@ -55,6 +55,14 @@ module Bootstrap.Classes where {
   -- Preserve the existing class-free MLF path unless managed evidence is used.
   managedType :: SType -> Bool;
   managedType = isStackType;
+  -- An explicit top-level signature without managed call-stack evidence fixes
+  -- the exported calling convention: callers cannot observe the body's call
+  -- sites, even while the body itself keeps protection for inner managed uses.
+  explicitUnmanagedSignature :: Maybe SAnnotation -> Bool;
+  explicitUnmanagedSignature annotation = case annotation of {
+    Just (SAnnotation [] ty) -> not (managedType ty);
+    _ -> False
+  };
   managedPattern :: SPattern -> Bool;
   managedPattern = evidencePattern managedType;
   managedExpression :: SExpr -> Bool;
@@ -1151,7 +1159,8 @@ module Bootstrap.Classes where {
               slots <- freshLift (Q.slotsAt plan (qualifiedNode value));
               freshLift (traverseEither (Q.slotClass plan) slots)
             } else freshPure explicit;
-            freshPure ((,,) name classes groupProtected)
+            freshPure ((,,) name classes
+              (if explicitUnmanagedSignature annotation then False else groupProtected))
           }) (zip owners members);
           let { eligible = case (,) declaredSlots members of {
             (,) (Just [slot]) [(,,) _ Nothing rhs] -> if groupProtected || copiedBinding rhs then Nothing else Just slot;
@@ -1266,9 +1275,10 @@ module Bootstrap.Classes where {
       sourceNodes <- traverseEither
         (\((,,) name annotation rhs) -> do {
           body <- Surface.lowerExpressionWithNewtypes newtypes ds rhs;
-          Right ((,,) name (case annotation of {
+          let { canPropagate = not (explicitUnmanagedSignature annotation) };
+          Right ((,,,) name (case annotation of {
             Nothing -> False; Just (SAnnotation _ ty) -> managedType ty
-          }) ((:) body []))
+          }) canPropagate ((:) body []))
         }) members;
       instanceNodes <- traverseEither
         (\((,) name instanceDecl) -> do {
@@ -1279,17 +1289,17 @@ module Bootstrap.Classes where {
             Info declaration _ _ _ _ -> any (\method -> managedType (snd method))
               (classMethods declaration)
           } };
-          Right ((,,) name direct bodies)
+          Right ((,,,) name direct True bodies)
         }) (filter (\instancePair -> elem eqString (fst instancePair) supportNames) instances);
       let { selectors = map
-        (\((,) target predicates) -> (,,) target
-          (any (\predicate -> eqString predicate callStackPredicate) predicates) []) (M.elems methods) };
+        (\((,) target predicates) -> (,,,) target
+          (any (\predicate -> eqString predicate callStackPredicate) predicates) True []) (M.elems methods) };
       let { supers = concatMap (\info -> case info of {
-        Info _ _ _ _ namesOfSupers -> map (\name -> (,,) name False []) namesOfSupers
+        Info _ _ _ _ namesOfSupers -> map (\name -> (,,,) name False True []) namesOfSupers
       }) (M.elems infos) };
-      let { supportNodes = filter (\((,,) name _ _) -> elem eqString name supportNames)
+      let { supportNodes = filter (\((,,,) name _ _ _) -> elem eqString name supportNames)
         (append selectors (append supers instanceNodes)) };
-      let { recorded = map (\((,,) name _ _) -> name) supportNodes };
+      let { recorded = map (\((,,,) name _ _ _) -> name) supportNodes };
       ensure (length recorded == length supportNames &&
         length recorded == S.size (S.fromList compareString recorded) &&
         all (\name -> elem eqString name recorded) supportNames)
@@ -1332,7 +1342,7 @@ module Bootstrap.Classes where {
         -- before the solver selects any of those implementations.
         supportBodies = M.fromList compareString (map (\((,,) name _ body) -> (,) name body) supports)
       };
-      rows <- traverseEither (\((,,) name direct bodies) -> do {
+      rows <- traverseEither (\((,,,) name direct canPropagate bodies) -> do {
         i <- required name;
         let { supportRefs = case M.lookup compareString name supportBodies of {
                 Nothing -> []; Just rhs -> filter (\ref -> elem eqString (termRefName ref) supportNames)
@@ -1344,8 +1354,8 @@ module Bootstrap.Classes where {
                 Nothing -> False; Just ((,) _ classes) -> elem eqString callStackPredicate classes
               }
         };
-        Right ((,,) i (direct || any managedExpression bodies || any hasProtectedMethod refs)
-          (concatMap redirected refs))
+        Right ((,,) i (direct || (canPropagate && (any managedExpression bodies || any hasProtectedMethod refs)))
+          (if canPropagate then concatMap redirected refs else []))
       }) nodes;
       imported <- traverseEither (\((,) name ty) -> case Dependency.generatedImportId generation name of {
         Nothing -> Left ("missing imported protection declaration: " ++ name);

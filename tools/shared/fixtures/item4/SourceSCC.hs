@@ -219,7 +219,7 @@ supportProtectionChecks cache=do
      goalInt=T.SInstanceDecl [] [] "Goal" [int] [("goal",T.SLam "x" T.Nothing(tag(T.SVar "x")))]
      box=T.DataDecl "ManagedBox" ["a"] [T.ConstructorDecl "ManagedBox" [T.Parameter "a"]]
      goalBox=T.SInstanceDecl [("a",T.Star)] [T.SPredicate "Tag" [T.STVar "a"]] "Goal" [T.SCon "ManagedBox" [T.STVar "a"]] [("goal",T.SLam "x" T.Nothing(T.SIntLit 21))]
-     members=[("signedSafe",T.Just(T.SAnnotation [] int),tag(T.SBoolLit True)),("signedSafeUse",T.Nothing,add(T.SVar "signedSafe")(tag(T.SBoolLit True))),("nested",T.Nothing,T.SApp(T.SVar "goal")(T.SIntLit 1)),("contextual",T.Nothing,T.SApp(T.SVar "goal")(T.SApp(T.SConstructor "ManagedBox")(T.SIntLit 1))),("guarded",T.Nothing,tag(T.SIntLit 21)),("guardedUse",T.Nothing,T.SVar "guarded"),("safeBool",T.Nothing,tag(T.SBoolLit True)),("rawKnown",T.Nothing,T.SLet "known" (T.SAnn(tag(T.SIntLit 21))(T.SAnnotation [] int))(T.SVar "known")),("sink",T.Just(T.SAnnotation [] int),T.SVar "guarded")]
+     members=[("signedSafe",T.Just(T.SAnnotation [] int),tag(T.SBoolLit True)),("signedSafeUse",T.Nothing,add(T.SVar "signedSafe")(tag(T.SBoolLit True))),("nested",T.Nothing,T.SApp(T.SVar "goal")(T.SIntLit 1)),("contextual",T.Nothing,T.SApp(T.SVar "goal")(T.SApp(T.SConstructor "ManagedBox")(T.SIntLit 1))),("guarded",T.Nothing,tag(T.SIntLit 21)),("guardedUse",T.Nothing,T.SVar "guarded"),("safeBool",T.Nothing,tag(T.SBoolLit True)),("rawKnown",T.Nothing,T.SLet "known" (T.SAnn(tag(T.SIntLit 21))(T.SAnnotation [] int))(T.SVar "known")),("sink",T.Just(T.SAnnotation [] int),T.SVar "guarded"),("sinkCaller",T.Nothing,T.SVar "sink")]
      scope=M.fromList Prim.compareString[(n,IS.fromList[0,1,2,3])|(n,_,_)<-members]
  pm<-expect "managed instance support plan"(SI.prepareSourcePlan M.empty [box] [cls,goalClass] [("tagInt",managedInt),("tagBool",instBool),("goalInt",goalInt),("goalBox",goalBox)] scope (replicate 4(IS.fromList[0,1,2,3])) members)
  plan<-case pm of T.Just p->pure p;_->error "managed instance fallback"
@@ -230,7 +230,8 @@ supportProtectionChecks cache=do
  assert "signed ordinary helper ignores unused protected candidate inventory"(not(SI.contractProtected(get "signedSafe")))
  assert "signed helper successor can contract"(not(SI.contractProtected(get "signedSafeUse"))&&null(SI.contractClasses(get "signedSafeUse")))
  assert "ordinary instance support not tainted"(not(SI.contractProtected(get "tagBool")))
- mapM_ (\n->assert "selected managed proof and transitive successor protected"(SI.contractProtected(get n))) ["guarded","guardedUse","rawKnown","sink","nested","contextual"]
+ mapM_ (\n->assert "selected managed proof and transitive unsigned successor protected"(SI.contractProtected(get n))) ["guarded","guardedUse","rawKnown","nested","contextual"]
+ mapM_ (\n->assert "explicit non-managed signature stops protection propagation"(not(SI.contractProtected(get n)))) ["sink","sinkCaller"]
  let predecessors=M.filterWithKey (\name _->name/="guarded") contracts
      plainCandidate=M.insert Prim.compareString "tagInt" (SI.SourceContract(SI.contractType(get "tagInt")) [] False) predecessors
  preparedGuarded<-expect "protected candidate key preparation"(SI.prepareGroup plan predecessors ["guarded"])

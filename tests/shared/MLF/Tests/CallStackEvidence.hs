@@ -197,6 +197,9 @@ module MLF.Tests.CallStackEvidence where {
       ((:) "leaf," ((:) "CallStackCase.hs:7:14" [])) ((:) "unsigned," ((:) "callStack," []));
     checkStack "explicit no-stack boundary" (leaf ++ "signed :: Int -> CallStack\nsigned x = leaf x\nmain = textFromChars (prettyCallStack (signed 0))\n")
       ((:) "leaf," []) ((:) "signed," []);
+    checkStack "explicit no-stack boundary preserves own frame for unsigned caller"
+      (leaf ++ "signed :: Int -> CallStack\nsigned x = leaf x\ncaller x = signed x\nmain = textFromChars (prettyCallStack (caller 0))\n")
+      ((:) "leaf," ((:) "CallStackCase.hs:8:12" [])) ((:) "signed," ((:) "caller," []));
     checkStack "explicit qualified forwarding" (leaf ++ "forward :: HasCallStack => Int -> CallStack\nforward x = leaf x\nmain = textFromChars (prettyCallStack (forward 0))\n")
       ((:) "leaf," ((:) "forward," [])) ((:) "callStack," []);
     ioReturn ()
