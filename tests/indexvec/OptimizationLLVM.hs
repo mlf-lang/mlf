@@ -10,8 +10,10 @@ import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
 import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as Codegen
+import qualified Bootstrap.LLVM.FunctionPolicy as Policy
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Optimize as O
+import qualified Bootstrap.LLVM.Result as R
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.Map as M
@@ -1090,8 +1092,280 @@ buildHelperChecks = do
       check "stringConstant emits exact UTF-8 hex array" True
         ("= private unnamed_addr constant [11 x i8] c\"\\41\\c3\\a9\\e4\\b8\\ad\\f0\\9f\\98\\80\\00\", align 1" `isInfixOf` ir)
 
+cprResultChecks :: IO ()
+cprResultChecks = do
+  let cs =
+        M.fromList
+          H.v_compareString
+          [ ("Nothing", (0, 0)),
+            ("Just", (1, 1)),
+            ("Left", (2, 1)),
+            ("Right", (3, 1)),
+            ("Pair", (4, 2)),
+            ("Triple", (5, 3))
+          ]
+      gen term = case Codegen.generate cs term of
+        T.Left why -> fail ("cprResultChecks codegen failed: " ++ H.unpack why)
+        T.Right (_, chunks) -> pure (unlines (map H.unpack chunks))
+      functionBlock headerPrefix ir =
+        case find (headerPrefix `isPrefixOf`) (lines ir) of
+          Nothing -> Nothing
+          Just hdr ->
+            let rest = drop 1 (dropWhile (/= hdr) (lines ir))
+             in Just (unlines (hdr : takeWhile (/= "}") rest))
+      -- 1. FunctionPolicy: @mlf.result.* always gets " noinline" and never "optnone" (both small and large).
+      smallFacts = Policy.instruction (Policy.empty "@mlf.result.42")
+      largeFacts = iterate Policy.instruction (Policy.empty "@mlf.result.42") !! 120
+  check "FunctionPolicy small @mlf.result.* gets noinline without optnone"
+    " noinline"
+    (H.unpack (Policy.attributes True False False "@mlf.result.42" smallFacts))
+  check "FunctionPolicy large @mlf.result.* gets noinline without optnone"
+    " noinline"
+    (H.unpack (Policy.attributes True False False "@mlf.result.42" largeFacts))
+  -- 2. 0+1 Maybe via XELet tmp (f x) (XECase (XEVar tmp) alts) with dead tmp.
+  let maybeWorker =
+        T.XEAbs (name 11)
+          (prim T.PIfThenElse
+            [ prim T.PEqInt [var 11, T.XEInt 0],
+              T.XEConstructor "Nothing",
+              T.XEApp (T.XEConstructor "Just") (prim T.PAddInt [var 11, T.XEInt 1])
+            ])
+      letDeadMaybe =
+        T.XELet (name 10) maybeWorker
+          (T.XEAbs (name 12)
+            (T.XELet (name 13) (T.XEApp (var 10) (var 12))
+              (T.XECase (var 13)
+                [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                  T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 14)]) (var 14)
+                ])))
+  irLetDeadMaybe <- gen letDeadMaybe
+  check "0+1 XELet+XECase dead tmp emits { i64, ptr } @mlf.result.10" True
+    ("define private { i64, ptr } @mlf.result.10(" `isInfixOf` irLetDeadMaybe)
+  check "0+1 XELet+XECase dead tmp invokes @mlf.result.10" True
+    ("call { i64, ptr } @mlf.result.10(" `isInfixOf` irLetDeadMaybe)
+  case functionBlock "define private { i64, ptr } @mlf.result.10(" irLetDeadMaybe of
+    Nothing -> fail "missing @mlf.result.10 definition"
+    Just body -> do
+      check "@mlf.result.10 carries noinline" True (" noinline {" `isInfixOf` body)
+      check "@mlf.result.10 omits optnone" False ("optnone" `isInfixOf` body)
+      check "@mlf.result.10 avoids boxed @mlf.construct.1" False ("@mlf.construct.1(" `isInfixOf` body)
+  -- 3. Live tmp in XELet+XECase rejects CPR; shadowed tmp in pattern accepts CPR.
+  let letLiveMaybe =
+        T.XELet (name 10) maybeWorker
+          (T.XEAbs (name 12)
+            (T.XELet (name 13) (T.XEApp (var 10) (var 12))
+              (T.XECase (var 13)
+                [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (var 13),
+                  T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 14)]) (var 14)
+                ])))
+      letShadowedMaybe =
+        T.XELet (name 10) maybeWorker
+          (T.XEAbs (name 12)
+            (T.XELet (name 13) (T.XEApp (var 10) (var 12))
+              (T.XECase (var 13)
+                [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                  T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 13)]) (var 13)
+                ])))
+  irLetLive <- gen letLiveMaybe
+  irLetShadowed <- gen letShadowedMaybe
+  check "XELet+XECase rejects live tmp binder" False ("@mlf.result.10(" `isInfixOf` irLetLive)
+  check "XELet+XECase accepts shadowed tmp binder" True ("call { i64, ptr } @mlf.result.10(" `isInfixOf` irLetShadowed)
+  -- 4. Single-branch non-strict XDefaultPattern never triggers CPR.
+  let singleDefaultDirect =
+        T.XELet (name 10) maybeWorker
+          (T.XEAbs (name 12)
+            (T.XECase (T.XEApp (var 10) (var 12))
+              [T.XErasedAlternative (T.XDefaultPattern T.Nothing) (T.XEInt 7)]))
+      singleDefaultLet =
+        T.XELet (name 10) maybeWorker
+          (T.XEAbs (name 12)
+            (T.XELet (name 13) (T.XEApp (var 10) (var 12))
+              (T.XECase (var 13)
+                [T.XErasedAlternative (T.XDefaultPattern (T.Just (name 14))) (T.XEInt 7)])))
+  irSingleDefDir <- gen singleDefaultDirect
+  irSingleDefLet <- gen singleDefaultLet
+  check "single-branch XDefaultPattern direct case rejects CPR" False ("@mlf.result.10(" `isInfixOf` irSingleDefDir)
+  check "single-branch XDefaultPattern XELet+XECase rejects CPR" False ("@mlf.result.10(" `isInfixOf` irSingleDefLet)
+  -- 5. 1+1 Either with 2-branch XDefaultPattern (Just v): dead v accepts, live v rejects.
+  let eitherWorker =
+        T.XEAbs (name 21)
+          (prim T.PIfThenElse
+            [ prim T.PEqInt [var 21, T.XEInt 0],
+              T.XEApp (T.XEConstructor "Left") (T.XEInt 9),
+              T.XEApp (T.XEConstructor "Right") (prim T.PAddInt [var 21, T.XEInt 1])
+            ])
+      eitherDeadDef =
+        T.XELet (name 20) eitherWorker
+          (T.XEAbs (name 22)
+            (T.XELet (name 23) (T.XEApp (var 20) (var 22))
+              (T.XECase (var 23)
+                [ T.XErasedAlternative (T.XConstructorPattern "Right" [T.Just (name 24)]) (var 24),
+                  T.XErasedAlternative (T.XDefaultPattern (T.Just (name 25))) (T.XEInt 0)
+                ])))
+      eitherLiveDef =
+        T.XELet (name 20) eitherWorker
+          (T.XEAbs (name 22)
+            (T.XELet (name 23) (T.XEApp (var 20) (var 22))
+              (T.XECase (var 23)
+                [ T.XErasedAlternative (T.XConstructorPattern "Right" [T.Just (name 24)]) (var 24),
+                  T.XErasedAlternative (T.XDefaultPattern (T.Just (name 25))) (var 25)
+                ])))
+  irEitherDeadDef <- gen eitherDeadDef
+  irEitherLiveDef <- gen eitherLiveDef
+  check "1+1 Either dead XDefaultPattern (Just v) triggers CPR" True
+    ("call { i64, ptr } @mlf.result.20(" `isInfixOf` irEitherDeadDef)
+  check "1+1 Either live XDefaultPattern (Just v) rejects CPR" False
+    ("@mlf.result.20(" `isInfixOf` irEitherLiveDef)
+  -- 6. Prod2 ({ ptr, ptr }) via XELet+XECase + lazy thunk packing (no eager force/construct.2).
+  let pairWorker =
+        T.XEAbs (name 31)
+          (T.XEApp
+            (T.XEApp (T.XEConstructor "Pair") (prim T.PAddInt [var 31, T.XEInt 1]))
+            (prim T.PAddInt [var 31, T.XEInt 2]))
+      letPair =
+        T.XELet (name 30) pairWorker
+          (T.XEAbs (name 32)
+            (T.XELet (name 33) (T.XEApp (var 30) (var 32))
+              (T.XECase (var 33)
+                [T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (name 34), T.Just (name 35)]) (var 35)])))
+  irPair <- gen letPair
+  check "Prod2 emits { ptr, ptr } @mlf.result.30" True
+    ("define private { ptr, ptr } @mlf.result.30(" `isInfixOf` irPair)
+  check "Prod2 invokes call { ptr, ptr } @mlf.result.30" True
+    ("call { ptr, ptr } @mlf.result.30(" `isInfixOf` irPair)
+  case functionBlock "define private { ptr, ptr } @mlf.result.30(" irPair of
+    Nothing -> fail "missing @mlf.result.30 definition"
+    Just body -> do
+      check "Prod2 @mlf.result.30 carries noinline" True (" noinline {" `isInfixOf` body)
+      check "Prod2 @mlf.result.30 omits optnone" False ("optnone" `isInfixOf` body)
+      check "Prod2 avoids @mlf.construct.2" False ("@mlf.construct.2(" `isInfixOf` body)
+      check "Prod2 packs fields lazily via thunk (never forces inside worker)" False ("@mlf.force" `isInfixOf` body)
+  -- 7. Strict ResultShape mutual exclusion (0+2, 1+2, prod3 all rejected by R.plan).
+  let mixed02 =
+        T.XELet (name 40)
+          (T.XEAbs (name 41)
+            (prim T.PIfThenElse
+              [ prim T.PEqInt [var 41, T.XEInt 0],
+                T.XEConstructor "Nothing",
+                T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 41)) (T.XEInt 1)
+              ]))
+          (T.XEAbs (name 42)
+            (T.XECase (T.XEApp (var 40) (var 42))
+              [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (name 43), T.Just (name 44)]) (var 43)
+              ]))
+      mixed12 =
+        T.XELet (name 45)
+          (T.XEAbs (name 46)
+            (prim T.PIfThenElse
+              [ prim T.PEqInt [var 46, T.XEInt 0],
+                T.XEApp (T.XEConstructor "Just") (var 46),
+                T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 46)) (T.XEInt 1)
+              ]))
+          (T.XEAbs (name 47)
+            (T.XECase (T.XEApp (var 45) (var 47))
+              [ T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 48)]) (var 48),
+                T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (name 49), T.Just (name 50)]) (var 49)
+              ]))
+      prod3 =
+        T.XELet (name 51)
+          (T.XEAbs (name 52)
+            (T.XEApp (T.XEApp (T.XEApp (T.XEConstructor "Triple") (var 52)) (T.XEInt 1)) (T.XEInt 2)))
+          (T.XEAbs (name 53)
+            (T.XECase (T.XEApp (var 51) (var 53))
+              [T.XErasedAlternative (T.XConstructorPattern "Triple" [T.Just (name 54), T.Nothing, T.Nothing]) (var 54)]))
+  check "ResultShape rejects 0+2 mixed sum/product" True (M.null (R.plan cs (A.analyze mixed02) S.empty mixed02))
+  check "ResultShape rejects 1+2 mixed sum/product" True (M.null (R.plan cs (A.analyze mixed12) S.empty mixed12))
+  check "ResultShape rejects prod3" True (M.null (R.plan cs (A.analyze prod3) S.empty prod3))
+  -- 8. Nested mixed { i64, ptr } inside { ptr, ptr } CPR chaining.
+  let nestedMixed =
+        T.XELet (name 60) maybeWorker
+          (T.XELet (name 61)
+            (T.XEAbs (name 62)
+              (T.XELet (name 63) (T.XEApp (var 60) (var 62))
+                (T.XECase (var 63)
+                  [ T.XErasedAlternative (T.XConstructorPattern "Nothing" [])
+                      (T.XEApp (T.XEApp (T.XEConstructor "Pair") (T.XEInt 0)) (T.XEInt 0)),
+                    T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 64)])
+                      (T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 64)) (T.XEInt 1))
+                  ])))
+            (T.XEAbs (name 65)
+              (T.XECase (T.XEApp (var 61) (var 65))
+                [T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (name 66), T.Just (name 67)]) (var 66)])))
+  irNested <- gen nestedMixed
+  case functionBlock "define private { ptr, ptr } @mlf.result.61(" irNested of
+    Nothing -> fail "missing nested { ptr, ptr } @mlf.result.61"
+    Just body ->
+      check "nested { ptr, ptr } worker directly calls { i64, ptr } @mlf.result.60" True
+        ("call { i64, ptr } @mlf.result.60(" `isInfixOf` body)
+  -- 9. Exact-signature musttail vs mismatched-arity tail call in finishResult.
+  let tailArityProgram =
+        T.XELetRec
+          [ ( name 70,
+              T.XEAbs (name 71)
+                (T.XEAbs (name 72)
+                  (prim T.PIfThenElse
+                    [ prim T.PEqInt [var 71, T.XEInt 0],
+                      T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 72)) (T.XEInt 0),
+                      T.XEApp (T.XEApp (var 70) (prim T.PSubInt [var 71, T.XEInt 1])) (prim T.PAddInt [var 72, T.XEInt 1])
+                    ]))
+            ),
+            ( name 73,
+              T.XEAbs (name 74)
+                (T.XEApp (T.XEApp (var 70) (var 74)) (T.XEInt 0))
+            )
+          ]
+          (T.XEAbs (name 75)
+            (T.XECase (T.XEApp (var 73) (var 75))
+              [T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (name 76), T.Just (name 77)]) (var 76)]))
+  irTailArity <- gen tailArityProgram
+  case functionBlock "define private { ptr, ptr } @mlf.result.70(" irTailArity of
+    Nothing -> fail "missing recursive { ptr, ptr } @mlf.result.70"
+    Just body ->
+      check "same-arity recursive CPR worker emits musttail call { ptr, ptr }" True
+        ("musttail call { ptr, ptr } @mlf.result.70(" `isInfixOf` body)
+  case functionBlock "define private { ptr, ptr } @mlf.result.73(" irTailArity of
+    Nothing -> fail "missing 1-arg wrapper { ptr, ptr } @mlf.result.73"
+    Just body -> do
+      check "mismatched-arity CPR tail call emits tail call (not musttail)" True
+        ("tail call { ptr, ptr } @mlf.result.70(" `isInfixOf` body)
+      check "mismatched-arity CPR tail call never emits illegal musttail" False
+        ("musttail call { ptr, ptr } @mlf.result.70(" `isInfixOf` body)
+  -- 10. canDirectMustTail preserved for direct crate exports in resultPlans + finishResultCase preserves musttail.
+  let directExportAndLoop =
+        T.XELet (name 80) maybeWorker
+          (T.XELetRec
+            [ ( name 81,
+                T.XEAbs (name 82)
+                  (T.XELet (name 83) (T.XEApp (var 80) (var 82))
+                    (T.XECase (var 83)
+                      [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                        T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 84)])
+                          (T.XEApp (var 81) (prim T.PSubInt [var 84, T.XEInt 2]))
+                      ]))
+              )
+            ]
+            (T.XEAbs (name 85) (T.XEApp (var 81) (var 85))))
+  case Codegen.generateWorkerProgramWithDirect B.NoStaticBindings "mlf_crate_cpr" [(0, name 80)] False (\_ -> M.empty) True S.empty cs M.empty directExportAndLoop of
+    T.Left why -> fail ("direct export CPR codegen failed: " ++ H.unpack why)
+    T.Right (_, chunks, _, _) ->
+      let ir = unlines (map H.unpack chunks)
+       in do
+            case functionBlock "define ptr @mlf_crate_cpr_w_0(" ir of
+              Nothing -> fail "missing direct crate export @mlf_crate_cpr_w_0"
+              Just body ->
+                check "canDirectMustTail preserved when exported worker is in resultPlans" True
+                  ("musttail call ptr @mlf.worker.80(" `isInfixOf` body)
+            case functionBlock "define private ptr @mlf.worker.81(" ir of
+              Nothing -> fail "missing ordinary recursive worker @mlf.worker.81"
+              Just body -> do
+                check "finishResultCase inside finishTransfer invokes @mlf.result.80" True
+                  ("call { i64, ptr } @mlf.result.80(" `isInfixOf` body)
+                check "finishResultCase inside finishTransfer preserves musttail to @mlf.worker.81" True
+                  ("musttail call ptr @mlf.worker.81(" `isInfixOf` body)
+
 run :: IO ()
-run = checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
