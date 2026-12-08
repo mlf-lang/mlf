@@ -68,13 +68,8 @@ module Bootstrap.LLVM.Result where {
       else Nothing;
     _ -> Nothing
   };
-  relevantSum :: ResultInfo -> Bool;
-  relevantSum info = case resultShape info of {
-    ResultSum1 -> True;
-    ResultProd2 -> False
-  };
   -- Scope-aware free-occurrence checks used by both call-site ranking and
-  -- Codegen's XELet+XECase dead-binder guard.
+  -- Codegen's wrapper-peeling / dead-binder guards.
   patternBinds :: XName -> XPattern -> Bool;
   patternBinds target pattern = case pattern of {
     XDefaultPattern optional -> case optional of {
@@ -255,8 +250,91 @@ module Bootstrap.LLVM.Result where {
             else Nothing
         }
     };
-  -- Strict single-pass counter of direct and dead-binder XELet+XECase
-  -- scrutinee call sites. Tail-recursive on XELet spines for O(1) stack.
+  -- Zero-duplication wrapper frames peeled around CPR scrutinees or walked
+  -- down consumer spines when sinking a dead-binder XELet into XECase.
+  data WrapperFrame
+    = WrapperLet XName XErased XErased
+    | WrapperLetRec ([] ((,) XName XErased)) XErased
+    | WrapperSeq XErased
+    | WrapperCase XErased String ([] (Maybe XName)) XErased;
+  patternNoCapture :: XPattern -> [] XErasedAlternative -> Bool;
+  patternNoCapture pat alts = case pat of {
+    XDefaultPattern optional -> case optional of {
+      Nothing -> True;
+      Just n -> L.not (occursFreeInAlternatives n alts)
+    };
+    XConstructorPattern _ fields ->
+      L.all (\optional -> case optional of {
+        Nothing -> True;
+        Just n -> L.not (occursFreeInAlternatives n alts)
+      }) fields
+  };
+  unwrapScrutinee :: [] XErasedAlternative -> XErased -> (,) ([] WrapperFrame) XErased;
+  unwrapScrutinee outerAlts expr = unwrapScrutineeFuel 32 outerAlts expr [];
+  unwrapScrutineeFuel :: Int -> [] XErasedAlternative -> XErased -> [] WrapperFrame ->
+                         (,) ([] WrapperFrame) XErased;
+  unwrapScrutineeFuel fuel outerAlts expr revFrames =
+    if fuel <= 0 then (,) (L.reverse revFrames) expr
+    else case expr of {
+      XELet n rhs body ->
+        if L.null outerAlts || L.not (occursFreeInAlternatives n outerAlts)
+        then unwrapScrutineeFuel (fuel - 1) outerAlts body ((:) (WrapperLet n rhs body) revFrames)
+        else (,) (L.reverse revFrames) expr;
+      XELetRec bindings body ->
+        if L.null outerAlts || L.all (\e -> L.not (occursFreeInAlternatives (L.fst e) outerAlts)) bindings
+        then unwrapScrutineeFuel (fuel - 1) outerAlts body ((:) (WrapperLetRec bindings body) revFrames)
+        else (,) (L.reverse revFrames) expr;
+      XEApp (XEApp (XEPrimitive PSeq) first) next ->
+        unwrapScrutineeFuel (fuel - 1) outerAlts next ((:) (WrapperSeq first) revFrames);
+      XECase inner [XErasedAlternative pat body] -> case pat of {
+        XConstructorPattern c fields ->
+          if L.null outerAlts || patternNoCapture pat outerAlts
+          then unwrapScrutineeFuel (fuel - 1) outerAlts body ((:) (WrapperCase inner c fields body) revFrames)
+          else (,) (L.reverse revFrames) expr;
+        _ -> (,) (L.reverse revFrames) expr
+      };
+      _ -> (,) (L.reverse revFrames) expr
+    };
+  -- Walk a linear, at-most-once consumer spine from `let tmp = rhs in body`
+  -- down to `case tmp of alts`. Rejects any free use or shadowing of `tmp`,
+  -- never crosses lambdas, multi-branch cases, or XELetRec RHSs, and requires
+  -- matchableAlternatives with `tmp` dead in `alts`.
+  unwrapConsumerCase :: XName -> XErased -> Maybe ((,) ([] WrapperFrame) ([] XErasedAlternative));
+  unwrapConsumerCase binder body = unwrapConsumerCaseFuel 32 binder body [];
+  unwrapConsumerCaseFuel :: Int -> XName -> XErased -> [] WrapperFrame ->
+                            Maybe ((,) ([] WrapperFrame) ([] XErasedAlternative));
+  unwrapConsumerCaseFuel fuel binder expr revFrames =
+    case expr of {
+      XECase (XEVar subject) alts ->
+        if O.eqName binder subject && matchableAlternatives alts &&
+           L.not (occursFreeInAlternatives binder alts)
+        then Just ((,) (L.reverse revFrames) alts)
+        else Nothing;
+      _ -> if fuel <= 0 then Nothing else case expr of {
+        XELet x rhs inner ->
+          if O.eqName binder x || occursFree binder rhs
+          then Nothing
+          else unwrapConsumerCaseFuel (fuel - 1) binder inner ((:) (WrapperLet x rhs inner) revFrames);
+        XELetRec bindings inner ->
+          if L.any (\e -> O.eqName binder (L.fst e) || occursFree binder (L.snd e)) bindings
+          then Nothing
+          else unwrapConsumerCaseFuel (fuel - 1) binder inner ((:) (WrapperLetRec bindings inner) revFrames);
+        XEApp (XEApp (XEPrimitive PSeq) first) inner ->
+          if occursFree binder first
+          then Nothing
+          else unwrapConsumerCaseFuel (fuel - 1) binder inner ((:) (WrapperSeq first) revFrames);
+        XECase innerScrut [XErasedAlternative pat inner] -> case pat of {
+          XConstructorPattern c fields ->
+            if occursFree binder innerScrut || patternBinds binder pat
+            then Nothing
+            else unwrapConsumerCaseFuel (fuel - 1) binder inner ((:) (WrapperCase innerScrut c fields inner) revFrames);
+          _ -> Nothing
+        };
+        _ -> Nothing
+      }
+    };
+  -- Strict single-pass counter of direct, wrapper-peeled, and sunk dead-let
+  -- case-scrutinee call sites. Tail-recursive on XELet spines for O(1) stack.
   bumpCount :: Int -> IntMap Int -> IntMap Int;
   bumpCount key counts =
     let { next = IM.findWithDefault 0 key counts + 1 } in
@@ -267,16 +345,20 @@ module Bootstrap.LLVM.Result where {
       arities = M.foldlWithKeyStrict
         (\acc name f -> IM.insert (O.nameId name) (L.length (A.parameters f)) acc)
         IM.empty functions;
+      callTarget expr = case O.applications expr of {
+        (,) (XEVar callee) args ->
+          let { cid = O.nameId callee } in
+          case IM.lookup cid arities of {
+            Just arity -> if L.length args == arity then Just cid else Nothing;
+            Nothing -> Nothing
+          };
+        _ -> Nothing
+      };
       recordScrutinee expr alts acc =
         if L.not (matchableAlternatives alts) then acc
-        else case O.applications expr of {
-          (,) (XEVar callee) args ->
-            let { cid = O.nameId callee } in
-            case IM.lookup cid arities of {
-              Just arity -> if L.length args == arity then bumpCount cid acc else acc;
-              Nothing -> acc
-            };
-          _ -> acc
+        else case callTarget (L.snd (unwrapScrutinee alts expr)) of {
+          Just cid -> bumpCount cid acc;
+          Nothing -> acc
         };
       walkAlts acc alts = L.foldlStrict (\a (XErasedAlternative _ b) -> walk a b) acc alts;
       walk acc expr = seq acc (case expr of {
@@ -284,25 +366,15 @@ module Bootstrap.LLVM.Result where {
         XEApp f a -> let { acc1 = walk acc f } in seq acc1 (walk acc1 a);
         XELet n rhs body ->
           let {
-            acc0 = case body of {
-              XECase (XEVar sc) alts ->
-                if O.eqName n sc && L.not (IM.member (O.nameId n) arities) &&
-                   matchableAlternatives alts
-                then case O.applications rhs of {
-                  (,) (XEVar callee) args ->
-                    let { cid = O.nameId callee } in
-                    case IM.lookup cid arities of {
-                      Just arity ->
-                        if L.length args == arity && L.not (occursFreeInAlternatives n alts)
-                        then bumpCount cid acc
-                        else acc;
-                      Nothing -> acc
-                    };
-                  _ -> acc
+            acc0 =
+              if IM.member (O.nameId n) arities then acc
+              else case callTarget (L.snd (unwrapScrutinee [] rhs)) of {
+                Nothing -> acc;
+                Just cid -> case unwrapConsumerCase n body of {
+                  Just _ -> bumpCount cid acc;
+                  Nothing -> acc
                 }
-                else acc;
-              _ -> acc
-            };
+              };
             acc1 = walk acc0 rhs
           } in seq acc1 (walk acc1 body);
         XELetRec bindings body ->
@@ -378,19 +450,24 @@ module Bootstrap.LLVM.Result where {
     else if costA > costB then 1
     else O.compareName nameA nameB;
   -- Immutable root plan, computed before any private clone is emitted.
-  -- Rank candidates strictly by immediate/dead-let case-scrutinee call count
+  -- Rank candidates strictly by immediate/peeled/sunk case-scrutinee call count
   -- (smaller AST tie-breaker) and enforce a bounded AST node budget.
   plan :: Map String ((,) Int Int) -> Map XName A.WorkerFunction -> Set XName ->
           XErased -> Map XName ResultInfo;
-  plan constructors functions excluded term =
+  plan = planWithRoots S.empty;
+  planWithRoots :: Set XName -> Map String ((,) Int Int) -> Map XName A.WorkerFunction -> Set XName ->
+                   XErased -> Map XName ResultInfo;
+  planWithRoots extraRoots constructors functions excluded term =
     let {
       counts = countCaseSites functions term;
       candidates = L.sortBy compareCandidate
         (L.foldlStrict
            (\acc entry -> case entry of {
              (,) name function ->
-               let { calls = IM.findWithDefault 0 (O.nameId name) counts } in
-               if calls <= 0 || S.member O.compareName name excluded then acc
+               let { calls = IM.findWithDefault 0 (O.nameId name) counts;
+                     extra = S.member O.compareName name extraRoots
+                   } in
+               if (calls <= 0 && L.not extra) || S.member O.compareName name excluded then acc
                else let { remaining = O.remainingSize 512 (A.functionBody function) } in
                  if remaining < 0 then acc
                  else (:) ((,,) calls (512 - remaining) entry) acc

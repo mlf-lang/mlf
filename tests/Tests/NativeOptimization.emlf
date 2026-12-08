@@ -102,14 +102,16 @@ observeRawFamilyShadow backends = do
 
 unboxedResultReturnSource :: String
 unboxedResultReturnSource =
-  H.append "data Opt = None | Some Int; data Res = Err Int | Ok Int; data Pair2 = Pair2 Int Int; "
+  H.append "data Opt = None | Some Int; data Res = Err Int | Ok Int; data Pair2 = Pair2 Int Int; data Box1 = Box1 Int; "
   (H.append "let rec stepOpt : Int -> Int -> Opt = \\n acc -> if ltInt n 0 then None else if eqInt n 0 then Some acc else let next = addInt acc 1 in seq next (stepOpt (subInt n 1) next) in "
   (H.append "let rec stepPair : Int -> Int -> Pair2 = \\n acc -> if eqInt n 0 then Pair2 (panic \"lazy-prod2-field\") acc else let next = addInt acc 1 in seq next (stepPair (subInt n 1) next) in "
   (H.append "let rec checkRes : Int -> Res = \\k -> if ltInt k 0 then Err 0 else let r = stepOpt k 10 in case r of { None -> Err 0; Some v -> Ok (addInt v 1) } in "
   (H.append "let rec nested : Int -> Pair2 = \\k -> if ltInt k 0 then Pair2 (panic \"neg\") 0 else let r = checkRes k in case r of { Err e -> Pair2 (panic \"err\") e; Ok v -> Pair2 (panic \"unused-nested\") (addInt v 2) } in "
+  (H.append "let rec boxLoop : Int -> Int -> Int = \\n acc -> if eqInt n 0 then acc else case (case Box1 n of { Box1 m -> seq m (stepOpt 1 (subInt m 2)) }) of { None -> acc; Some v -> let next = addInt acc 1 in seq next (boxLoop v next) } in "
+  (H.append "let sinkShadow : Int -> Int = \\x -> let tmp = stepOpt x 0 in let poison = panic \"lazy-consumer-let-poison\" in seq x (case Box1 99 of { Box1 x -> case tmp of { None -> x; Some v -> if ltInt v 0 then poison else addInt x v } }) in "
   (H.append "let liveDefault : Int -> Int = \\k -> let r = checkRes k in case r of { Err _ -> 0; other -> case other of { Err _ -> 0; Ok v -> v } } in "
   (H.append "let nonStrict = case (if eqInt 1 1 then panic \"non-strict-scrutinee\" else None) of { _ -> 77 } in "
-  "do { let p = stepPair 50000 5 in case p of { Pair2 _ a -> printInt a }; let q = nested 50000 in case q of { Pair2 _ b -> printInt b }; printInt (liveDefault 30); printInt nonStrict }"))))))
+  "do { let p = stepPair 50000 5 in case p of { Pair2 _ a -> printInt a }; let q = nested 50000 in case q of { Pair2 _ b -> printInt b }; printInt (liveDefault 30); printInt nonStrict; printInt (boxLoop 50000 0); printInt (sinkShadow 10); printInt (sinkShadow (subInt 0 1)) }"))))))))
 
 observeUnboxedResultReturns :: B.Backends -> IO ()
 observeUnboxedResultReturns backends = do
@@ -123,7 +125,7 @@ observeUnboxedResultReturns backends = do
     (B.failCase "unboxed result fixture did not emit expected { i64, ptr } / { ptr, ptr } musttail result workers")
   got <- B.executeGeneratedLLVM backends "unboxed-result-returns" llvm
   B.rightCase (B.outcome got)
-  B.assertCase (eqString (B.output got) "50005\n50013\n41\n77\n" && eqString (B.stderrOutput got) "" && eqString (B.remaining got) "")
+  B.assertCase (eqString (B.output got) "50005\n50013\n41\n77\n50000\n109\n99\n" && eqString (B.stderrOutput got) "" && eqString (B.remaining got) "")
     ("unboxed result fixture produced unexpected output: " ++ H.show got)
 
 constructorLayouts :: XTerm

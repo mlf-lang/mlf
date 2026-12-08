@@ -4,7 +4,7 @@ module OptimizationLLVM (run, main) where
 import Control.Monad (forM_, unless)
 import Control.Exception (ErrorCall, displayException, evaluate, try)
 import qualified Bootstrap.LLVM.StrictFields as Fields
-import Data.List (find, isInfixOf, isPrefixOf, tails)
+import Data.List (find, findIndex, isInfixOf, isPrefixOf, tails)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import qualified Data.Map.Lazy as Map
 import qualified Data.Set as Set
@@ -1102,7 +1102,8 @@ cprResultChecks = do
             ("Left", (2, 1)),
             ("Right", (3, 1)),
             ("Pair", (4, 2)),
-            ("Triple", (5, 3))
+            ("Triple", (5, 3)),
+            ("Box", (6, 1))
           ]
       gen term = case Codegen.generate cs term of
         T.Left why -> fail ("cprResultChecks codegen failed: " ++ H.unpack why)
@@ -1363,6 +1364,128 @@ cprResultChecks = do
                   ("call { i64, ptr } @mlf.result.80(" `isInfixOf` body)
                 check "finishResultCase inside finishTransfer preserves musttail to @mlf.worker.81" True
                   ("musttail call ptr @mlf.worker.81(" `isInfixOf` body)
+  -- 11. Scrutinee-side wrapper peeling (single-ctor Box + XELet + PSeq + XELetRec) in both tail and non-tail positions.
+  let scrutineeWrappedProgram =
+        T.XELet (name 90) maybeWorker
+          (T.XELet (name 91) (T.XEAbs (name 92) (prim T.PAddInt [var 92, T.XEInt 1]))
+            (T.XEAbs (name 93)
+              (prim T.PAddInt
+                [ T.XECase
+                    (T.XECase (T.XEApp (T.XEConstructor "Box") (var 93))
+                      [ T.XErasedAlternative (T.XConstructorPattern "Box" [T.Just (name 94)])
+                          (T.XELet (name 95) (T.XEApp (var 91) (var 94))
+                            (prim T.PSeq [var 95, T.XEApp (var 90) (var 95)]))
+                      ])
+                    [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                      T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 96)]) (var 96)
+                    ],
+                  T.XEInt 7
+                ])))
+  irScrutWrap <- gen scrutineeWrappedProgram
+  check "scrutinee-side Box+XELet+PSeq wrapper peeling emits @mlf.result.90" True
+    ("define private { i64, ptr } @mlf.result.90(" `isInfixOf` irScrutWrap)
+  check "scrutinee-side non-tail wrapper peeling invokes @mlf.result.90" True
+    ("call { i64, ptr } @mlf.result.90(" `isInfixOf` irScrutWrap)
+  -- 12. Scrutinee-side capture guard: XELet binder free in outerAlts must NOT be peeled.
+  let outerAltsUsingX =
+        [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (var 97),
+          T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 98)]) (var 98)
+        ]
+      capturingScrutinee = T.XELet (name 97) (T.XEInt 1) (T.XEApp (var 90) (var 97))
+      (peeledCaptureFrames, _) = R.unwrapScrutinee outerAltsUsingX capturingScrutinee
+  check "unwrapScrutinee refuses to peel binder free in outer alternatives" True
+    (null peeledCaptureFrames)
+  -- 13. Consumer-side sinking (Red Line #1): sink invokeResult down through PSeq + Box (with shadowing!) + lazy XELet; never hoist.
+  let sinkProgram =
+        T.XELet (name 100) maybeWorker
+          (T.XELet (name 101) (T.XEAbs (name 102) (prim T.PAddInt [var 102, T.XEInt 3]))
+            (T.XEAbs (name 103)
+              (T.XELet (name 104) (T.XEApp (var 100) (var 103))
+                (prim T.PSeq
+                  [ T.XEApp (var 101) (var 103),
+                    T.XECase (T.XEApp (T.XEConstructor "Box") (T.XEInt 99))
+                      [ T.XErasedAlternative (T.XConstructorPattern "Box" [T.Just (name 103)])
+                          (T.XELet (name 105) (prim T.PAddInt [var 103, T.XEInt 1])
+                            (T.XECase (var 104)
+                              [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (var 105),
+                                T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 106)])
+                                  (prim T.PAddInt [var 103, var 106])
+                              ]))
+                      ]
+                  ]))))
+  irSink <- gen sinkProgram
+  check "consumer-side sinking emits @mlf.result.100" True
+    ("define private { i64, ptr } @mlf.result.100(" `isInfixOf` irSink)
+  let sinkLines = lines irSink
+      idxOf needle = findIndex (needle `isInfixOf`) sinkLines
+      firstSideIdx = idxOf "call ptr @mlf.worker.101("
+      firstResIdx = idxOf "call { i64, ptr } @mlf.result.100("
+  check "consumer-side sinking evaluates PSeq side-step strictly BEFORE invokeResult (never hoisted)" True
+    (case (firstSideIdx, firstResIdx) of
+      (Just sIdx, Just rIdx) -> sIdx < rIdx
+      _ -> False)
+  -- 14. Consumer-side rejection guards: free use in spine, shadowing, lambda, and multi-branch case all reject.
+  let simpleAlts =
+        [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+          T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 110)]) (var 110)
+        ]
+      rejFreeInLet = T.XELet (name 111) (prim T.PAddInt [var 112, T.XEInt 1]) (T.XECase (var 112) simpleAlts)
+      rejFreeInSeq = prim T.PSeq [var 112, T.XECase (var 112) simpleAlts]
+      rejShadowed = T.XELet (name 112) (T.XEInt 5) (T.XECase (var 112) simpleAlts)
+      rejLambda = T.XEAbs (name 113) (T.XECase (var 112) simpleAlts)
+      rejMultiCase =
+        T.XECase (var 114)
+          [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XECase (var 112) simpleAlts),
+            T.XErasedAlternative (T.XConstructorPattern "Just" [T.Nothing]) (T.XEInt 0)
+          ]
+  check "unwrapConsumerCase rejects binder free in intermediate XELet RHS" True
+    (case R.unwrapConsumerCase (name 112) rejFreeInLet of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapConsumerCase rejects binder free in intermediate PSeq first" True
+    (case R.unwrapConsumerCase (name 112) rejFreeInSeq of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapConsumerCase rejects binder shadowed in intermediate XELet" True
+    (case R.unwrapConsumerCase (name 112) rejShadowed of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapConsumerCase rejects crossing XEAbs" True
+    (case R.unwrapConsumerCase (name 112) rejLambda of { T.Nothing -> True; T.Just _ -> False })
+  check "unwrapConsumerCase rejects crossing multi-branch XECase" True
+    (case R.unwrapConsumerCase (name 112) rejMultiCase of { T.Nothing -> True; T.Just _ -> False })
+  -- 15. Production-side XELetRec (non-worker value binding) + PSeq fidelity (Red Line #2).
+  let prodRecSeqWorker =
+        T.XEAbs (name 120)
+          (prim T.PIfThenElse
+            [ prim T.PEqInt [var 120, T.XEInt 0],
+              T.XEConstructor "Nothing",
+              prim T.PSeq
+                [ T.XEApp (var 121) (var 120),
+                  T.XELetRec
+                    [ (name 122, T.XEApp (T.XEConstructor "Box") (var 122)) ]
+                    (T.XEApp (T.XEConstructor "Just") (var 122))
+                ]
+            ])
+      prodRecSeqProg =
+        T.XELet (name 121) (T.XEAbs (name 123) (prim T.PAddInt [var 123, T.XEInt 1]))
+          (T.XELet (name 124) prodRecSeqWorker
+            (T.XEAbs (name 125)
+              (T.XECase (T.XEApp (var 124) (var 125))
+                [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                  T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 126)]) (var 126)
+                ])))
+  irProdRecSeq <- gen prodRecSeqProg
+  case functionBlock "define private { i64, ptr } @mlf.result.124(" irProdRecSeq of
+    Nothing -> fail "missing production-side PSeq+XELetRec @mlf.result.124"
+    Just body -> do
+      check "production-side PSeq evaluates first operand in @mlf.result.124" True
+        ("call ptr @mlf.worker.121(" `isInfixOf` body)
+      check "production-side XELetRec emits hole/fill for non-worker binding in @mlf.result.124" True
+        ("@mlf_hole" `isInfixOf` body && "@mlf_fill" `isInfixOf` body)
+  -- 16. planWithRoots hook (Red Line #3): zero-call worker excluded by plan, admitted only by planWithRoots.
+  let zeroCallProg = T.XELet (name 130) maybeWorker (T.XEInt 0)
+      zeroFs = A.analyze zeroCallProg
+      planDefault = R.plan cs zeroFs S.empty zeroCallProg
+      planExtra = R.planWithRoots (S.singleton (name 130)) cs zeroFs S.empty zeroCallProg
+  check "R.plan admits no zero-call workers (zero dead @mlf.result.*)" True
+    (M.null planDefault)
+  check "R.planWithRoots admits explicitly requested extraRoots" True
+    (M.member O.compareName (name 130) planExtra)
 
 run :: IO ()
 run = cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks

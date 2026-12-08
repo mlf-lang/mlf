@@ -13,6 +13,7 @@ module Bootstrap.LLVM.Codegen where {
   import qualified Bootstrap.Set as S;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.LLVM.Analysis as A;
+  import qualified Bootstrap.LLVM.FunctionPolicy as Policy;
   import qualified Bootstrap.LLVM.StrictFields as F;
   import qualified Bootstrap.LLVM.Kernel as K;
   import qualified Bootstrap.LLVM.Optimize as O;
@@ -1048,9 +1049,10 @@ module Bootstrap.LLVM.Codegen where {
     let {
       retTy = resultTypeFor shape;
       operands = L.map pointer (L.append (L.fst preparedArguments) (L.snd preparedArguments));
-      prefix = if L.length operands == callerArity && L.not (liveWorkerSlot scope)
-        then "musttail call " else "tail call "
+      sameArity = L.length operands == callerArity && L.not (liveWorkerSlot scope);
+      prefix = if sameArity then "musttail call " else "tail call "
     };
+    if sameArity then markInstruction Policy.markTail else cgPure ();
     value <- result (prefix ++ retTy ++ " " ++ symbol ++ "(" ++ L.intercalate ", " operands ++ ")");
     emit ("  ret " ++ retTy ++ " " ++ value)
   };
@@ -1074,8 +1076,8 @@ module Bootstrap.LLVM.Codegen where {
       let { fs = functions state };
       if M.member O.compareName n fs then finishResult shape callerArity scope body
       else case matchLetResultCase state n rhs body of {
-        Just ((,,,,) callee g info args alternatives) ->
-          finishResultCase (finishResult shape callerArity) scope callee g info args alternatives;
+        Just match ->
+          finishLetResultCase (finishResult shape callerArity) scope match;
         Nothing ->
           emitDemandedLet demands fs scope n rhs body (finishResultWithDemands shape callerArity)
       }
@@ -1087,8 +1089,8 @@ module Bootstrap.LLVM.Codegen where {
     XECase subject alternatives -> do {
       state <- get;
       case matchResultCase state subject alternatives of {
-        Just ((,,,) callee g info args) ->
-          finishResultCase (finishResult shape callerArity) scope callee g info args alternatives;
+        Just match ->
+          finishScrutineeResultCase (finishResult shape callerArity) scope match alternatives;
         Nothing -> finishCase (finishResult shape callerArity) scope subject alternatives
       }
     };
@@ -1170,9 +1172,22 @@ module Bootstrap.LLVM.Codegen where {
     Just ((,) _ arity) -> L.length fields == arity;
     Nothing -> False
   };
-  matchResultCase :: Output -> XErased -> [] XErasedAlternative ->
+  data ResultCaseMatch
+    = ResultCaseMatch ([] R.WrapperFrame) XName A.WorkerFunction R.ResultInfo ([] XErased);
+  data LetResultCaseMatch
+    = LetResultCaseMatch ([] R.WrapperFrame) ([] R.WrapperFrame) XName A.WorkerFunction R.ResultInfo ([] XErased) ([] XErasedAlternative);
+  wrapperFramesAllowed :: Output -> [] R.WrapperFrame -> Bool;
+  wrapperFramesAllowed state frames =
+    L.all (\frame -> case frame of {
+      R.WrapperLet n _ _ -> case recipePlan n (producerPlans state) of {
+        Just _ -> False;
+        Nothing -> True
+      };
+      _ -> True
+    }) frames;
+  matchResultCall :: Output -> XErased -> [] XErasedAlternative ->
                      Maybe ((,,,) XName A.WorkerFunction R.ResultInfo ([] XErased));
-  matchResultCase state scrutinee alternatives = case O.applications scrutinee of {
+  matchResultCall state expr alternatives = case O.applications expr of {
     (,) (XEVar name) args -> case M.lookup O.compareName name (resultPlans state) of {
       Just info -> case M.lookup O.compareName name (functions state) of {
         Just f ->
@@ -1185,23 +1200,105 @@ module Bootstrap.LLVM.Codegen where {
     };
     _ -> Nothing
   };
-  matchLetResultCase :: Output -> XName -> XErased -> XErased ->
-                        Maybe ((,,,,) XName A.WorkerFunction R.ResultInfo ([] XErased) ([] XErasedAlternative));
+  matchResultCase :: Output -> XErased -> [] XErasedAlternative -> Maybe ResultCaseMatch;
+  matchResultCase state scrutinee alternatives =
+    if L.not (R.matchableAlternatives alternatives) then Nothing
+    else case R.unwrapScrutinee alternatives scrutinee of {
+      (,) frames inner ->
+        if L.not (wrapperFramesAllowed state frames) then Nothing
+        else case matchResultCall state inner alternatives of {
+          Just ((,,,) name f info args) -> Just (ResultCaseMatch frames name f info args);
+          Nothing -> Nothing
+        }
+    };
+  matchLetResultCase :: Output -> XName -> XErased -> XErased -> Maybe LetResultCaseMatch;
   matchLetResultCase state binder rhs body =
     if M.member O.compareName binder (functions state) then Nothing
-    else case body of {
-      XECase (XEVar subject) alternatives ->
-        if O.eqName binder subject then
-          case matchResultCase state rhs alternatives of {
-            Just ((,,,) name f info args) ->
-              if L.not (R.occursFreeInAlternatives binder alternatives)
-              then Just ((,,,,) name f info args alternatives)
-              else Nothing;
+    else case R.unwrapScrutinee [] rhs of {
+      (,) rhsFrames innerRhs -> case O.applications innerRhs of {
+        (,) (XEVar name) args -> case M.lookup O.compareName name (resultPlans state) of {
+          Just info -> case M.lookup O.compareName name (functions state) of {
+            Just f ->
+              if L.length args /= L.length (A.parameters f) || L.not (wrapperFramesAllowed state rhsFrames)
+              then Nothing
+              else case R.unwrapConsumerCase binder body of {
+                Just ((,) consumerFrames alternatives) ->
+                  if resultAlternatives info alternatives && wrapperFramesAllowed state consumerFrames
+                  then Just (LetResultCaseMatch consumerFrames rhsFrames name f info args alternatives)
+                  else Nothing;
+                Nothing -> Nothing
+              };
             Nothing -> Nothing
-          }
-        else Nothing;
-      _ -> Nothing
+          };
+          Nothing -> Nothing
+        };
+        _ -> Nothing
+      }
     };
+  emitWrapperFrames :: forall a. Map XName CGBinding -> [] R.WrapperFrame ->
+                       (Map XName CGBinding -> Build a) -> Build a;
+  emitWrapperFrames scope frames cont = case frames of {
+    [] -> cont scope;
+    (:) frame rest -> case frame of {
+      R.WrapperLet n rhs body -> do {
+        fs <- gets functions;
+        if M.member O.compareName n fs
+        then emitWrapperFrames scope rest cont
+        else emitDemandedLet Nothing fs scope n rhs body
+               (\_ nextScope _ -> emitWrapperFrames nextScope rest cont)
+      };
+      R.WrapperLetRec bindings body -> do {
+        recursive <- recursiveBindings scope bindings body;
+        emitWrapperFrames recursive rest cont
+      };
+      R.WrapperSeq first -> do {
+        _ <- evaluate scope first;
+        emitWrapperFrames scope rest cont
+      };
+      R.WrapperCase innerScrut constructor fields body -> do {
+        val <- evaluate scope innerScrut;
+        entry <- fresh "case.";
+        missing <- fresh "case.missing.";
+        let {
+          pat = XConstructorPattern constructor fields;
+          alt = XErasedAlternative pat body
+        };
+        dispatchCase val missing [(,) entry alt];
+        saved <- get;
+        label missing;
+        emit "  call void @mlf_match_failure()";
+        emit "  unreachable";
+        modify (restoreBranchCaches saved);
+        label entry;
+        local <- caseScope scope val pat body;
+        emitWrapperFrames local rest cont
+      }
+    }
+  };
+  evaluateScrutineeResultCase :: String -> (Map XName CGBinding -> XErased -> Build String) ->
+                                 Map XName CGBinding -> ResultCaseMatch -> [] XErasedAlternative -> Build String;
+  evaluateScrutineeResultCase retTy finish scope (ResultCaseMatch frames name f info args) alternatives =
+    emitWrapperFrames scope frames (\callScope ->
+      evaluateResultCase retTy finish callScope scope name f info args alternatives);
+  evaluateLetResultCase :: String -> (Map XName CGBinding -> XErased -> Build String) ->
+                           Map XName CGBinding -> LetResultCaseMatch -> Build String;
+  evaluateLetResultCase retTy finish scopeAtLet (LetResultCaseMatch consumerFrames rhsFrames name f info args alternatives) =
+    -- Sink invokeResult (evaluated in scopeAtLet) down through consumerFrames
+    -- to the XECase site; never hoist it above consumerFrames.
+    emitWrapperFrames scopeAtLet consumerFrames (\scopeAtCase ->
+      emitWrapperFrames scopeAtLet rhsFrames (\callScope ->
+        evaluateResultCase retTy finish callScope scopeAtCase name f info args alternatives));
+  finishScrutineeResultCase :: (Map XName CGBinding -> XErased -> Build ()) ->
+                               Map XName CGBinding -> ResultCaseMatch -> [] XErasedAlternative -> Build ();
+  finishScrutineeResultCase finish scope (ResultCaseMatch frames name f info args) alternatives =
+    emitWrapperFrames scope frames (\callScope ->
+      finishResultCase finish callScope scope name f info args alternatives);
+  finishLetResultCase :: (Map XName CGBinding -> XErased -> Build ()) ->
+                         Map XName CGBinding -> LetResultCaseMatch -> Build ();
+  finishLetResultCase finish scopeAtLet (LetResultCaseMatch consumerFrames rhsFrames name f info args alternatives) =
+    emitWrapperFrames scopeAtLet consumerFrames (\scopeAtCase ->
+      emitWrapperFrames scopeAtLet rhsFrames (\callScope ->
+        finishResultCase finish callScope scopeAtCase name f info args alternatives));
   bindResultField :: Map XName A.WorkerFunction -> Map String ([] Bool) -> String -> Int ->
                      Maybe XName -> String -> XErased -> Map XName CGBinding -> Map XName CGBinding;
   bindResultField fs facts constructor index optional value body scope = case optional of {
@@ -1237,22 +1334,22 @@ module Bootstrap.LLVM.Codegen where {
     _ -> failure "LLVM invalid admitted product result pattern"
   };
   evaluateResultCase :: String -> (Map XName CGBinding -> XErased -> Build String) ->
-                        Map XName CGBinding -> XName -> A.WorkerFunction -> R.ResultInfo ->
+                        Map XName CGBinding -> Map XName CGBinding -> XName -> A.WorkerFunction -> R.ResultInfo ->
                         [] XErased -> [] XErasedAlternative -> Build String;
-  evaluateResultCase retTy finish scope name f info args alternatives = case R.resultShape info of {
+  evaluateResultCase retTy finish callScope altScope name f info args alternatives = case R.resultShape info of {
     R.ResultProd2 -> case alternatives of {
       (:) (XErasedAlternative pattern body) [] -> do {
-        aggregate <- invokeResult R.ResultProd2 scope name f args;
+        aggregate <- invokeResult R.ResultProd2 callScope name f args;
         -- Extract both ptr slots to ordinary SSA registers before any allocation.
         firstVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 0");
         secondVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 1");
-        local <- resultProd2CaseScope scope firstVal secondVal pattern body;
+        local <- resultProd2CaseScope altScope firstVal secondVal pattern body;
         finish local body
       };
       _ -> failure "LLVM invalid admitted product result alternatives"
     };
     R.ResultSum1 -> do {
-      aggregate <- invokeResult R.ResultSum1 scope name f args;
+      aggregate <- invokeResult R.ResultSum1 callScope name f args;
       tag <- result ("extractvalue { i64, ptr } " ++ aggregate ++ ", 0");
       -- Extract to an ordinary ptr SSA before any subsequent allocation. Null is
       -- legal here: the explicit tag distinguishes unary null from nullary.
@@ -1270,7 +1367,7 @@ module Bootstrap.LLVM.Codegen where {
         (,) target (XErasedAlternative pattern body) -> do {
           modify (restoreBranchCaches saved);
           label target;
-          local <- resultSumCaseScope scope payload pattern body;
+          local <- resultSumCaseScope altScope payload pattern body;
           value <- finish local body;
           from <- gets block;
           emit ("  br label %" ++ join);
@@ -1288,22 +1385,22 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
   finishResultCase :: (Map XName CGBinding -> XErased -> Build ()) ->
-                      Map XName CGBinding -> XName -> A.WorkerFunction -> R.ResultInfo ->
+                      Map XName CGBinding -> Map XName CGBinding -> XName -> A.WorkerFunction -> R.ResultInfo ->
                       [] XErased -> [] XErasedAlternative -> Build ();
-  finishResultCase finish scope name f info args alternatives = case R.resultShape info of {
+  finishResultCase finish callScope altScope name f info args alternatives = case R.resultShape info of {
     R.ResultProd2 -> case alternatives of {
       (:) (XErasedAlternative pattern body) [] -> do {
-        aggregate <- invokeResult R.ResultProd2 scope name f args;
+        aggregate <- invokeResult R.ResultProd2 callScope name f args;
         -- Extract both ptr slots to ordinary SSA registers before any allocation.
         firstVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 0");
         secondVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 1");
-        local <- resultProd2CaseScope scope firstVal secondVal pattern body;
+        local <- resultProd2CaseScope altScope firstVal secondVal pattern body;
         finish local body
       };
       _ -> failure "LLVM invalid admitted product result alternatives"
     };
     R.ResultSum1 -> do {
-      aggregate <- invokeResult R.ResultSum1 scope name f args;
+      aggregate <- invokeResult R.ResultSum1 callScope name f args;
       tag <- result ("extractvalue { i64, ptr } " ++ aggregate ++ ", 0");
       payload <- result ("extractvalue { i64, ptr } " ++ aggregate ++ ", 1");
       labelled <- L.mapM (\alternative -> do { target <- fresh "result.case."; cgPure ((,) target alternative) }) alternatives;
@@ -1318,7 +1415,7 @@ module Bootstrap.LLVM.Codegen where {
         (,) target (XErasedAlternative pattern body) -> do {
           modify (restoreBranchCaches saved);
           label target;
-          local <- resultSumCaseScope scope payload pattern body;
+          local <- resultSumCaseScope altScope payload pattern body;
           finish local body
         }
       }) labelled;
@@ -1822,8 +1919,8 @@ module Bootstrap.LLVM.Codegen where {
             emit ("  ret ptr " ++ value)
           };
           Nothing -> case matchLetResultCase state n rhs body of {
-            Just ((,,,,) callee g info args alternatives) ->
-              finishResultCase finish scope callee g info args alternatives;
+            Just match ->
+              finishLetResultCase finish scope match;
             Nothing ->
               emitDemandedLet demands fs scope n rhs body (finishTransfer deferred arity)
           }
@@ -1837,8 +1934,8 @@ module Bootstrap.LLVM.Codegen where {
     XECase scrutinee alternatives -> do {
       state <- get;
       case matchResultCase state scrutinee alternatives of {
-        Just ((,,,) callee g info args) ->
-          finishResultCase finish scope callee g info args alternatives;
+        Just match ->
+          finishScrutineeResultCase finish scope match alternatives;
         Nothing -> finishCase finish scope scrutinee alternatives
       }
     };
@@ -2570,8 +2667,8 @@ module Bootstrap.LLVM.Codegen where {
               Nothing -> do {
                 state <- get;
                 case matchLetResultCase state n rhs body of {
-                  Just ((,,,,) callee g info args alternatives) ->
-                    evaluateResultCase "ptr" evaluate scope callee g info args alternatives;
+                  Just match ->
+                    evaluateLetResultCase "ptr" evaluate scope match;
                   Nothing ->
                     emitDemandedLet demands fs scope n rhs body (evaluateWithDemands 0)
                 }
@@ -2789,8 +2886,8 @@ module Bootstrap.LLVM.Codegen where {
   evaluateCase finish scope scrutinee alternatives = do {
     state <- get;
     case matchResultCase state scrutinee alternatives of {
-      Just ((,,,) name f info args) ->
-        evaluateResultCase "ptr" finish scope name f info args alternatives;
+      Just match ->
+        evaluateScrutineeResultCase "ptr" finish scope match alternatives;
       Nothing -> evaluateCaseTyped "ptr" finish scope scrutinee alternatives
     }
   };

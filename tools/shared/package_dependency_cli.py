@@ -724,7 +724,8 @@ def verify_named_hotspot_workers(contract, llvm_text):
             raise ValueError(
                 f'named export {export_name!r} has no reachable self-musttail worker (reachable={sorted(workers)})')
         self_workers_by_export[export_name] = set(self_workers)
-    if len(set().union(*self_workers_by_export.values())) < len(required_self_tail):
+    distinct_worker_ids = {w.rsplit('.', 1)[-1] for ws in self_workers_by_export.values() for w in ws}
+    if len(distinct_worker_ids) < len(required_self_tail):
         raise ValueError(
             f'named self-tail exports did not resolve to distinct workers: {self_workers_by_export}')
 
@@ -733,7 +734,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
     for w in mut_workers:
         targets = set(re.findall(r'musttail call (?:ptr|\{ i64, ptr \}|\{ ptr, ptr \}) (@mlf\.(?:worker|result)\.\d+)\(', defs[w]))
         for t in targets:
-            if t != w and t in mut_workers and re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[t]):
+            if t.rsplit('.', 1)[-1] != w.rsplit('.', 1)[-1] and t in mut_workers and re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[t]):
                 mut_cycle.append((w, t))
     if not mut_cycle:
         raise ValueError(f'named export doMutLoop has no reachable mutual-musttail cycle (reachable={sorted(mut_workers)})')
