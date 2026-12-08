@@ -6,6 +6,8 @@
 #include <string.h>
 #include <gc/gc.h>
 
+extern void mlf_nursery_collect_for_test(void);
+
 enum { IO_RETURN = 0, IO_BIND = 1, ST_RETURN = 66, ST_BIND = 67, RUN_ST = 68,
        NEW_ST_ARRAY = 69, READ_ST_ARRAY = 70, WRITE_ST_ARRAY = 71, LENGTH_ST_ARRAY = 72,
        FREEZE_ST_ARRAY = 132, ST_TO_IO = 133 };
@@ -239,6 +241,47 @@ static int world_gc_case(void) {
     MlfValue *program = mlf_prim2(IO_BIND,action,closure(world_check,mlf_env_new(0)));
     return mlf_run(program,1);
 }
+static MlfValue *return_env_action(MlfEnv *env, MlfValue *argument) {
+    (void)argument;
+    return mlf_env_get(env, 0);
+}
+
+static MlfValue *compact_st_step(MlfEnv *env, MlfValue *argument) {
+    MlfValue *arr = mlf_env_get(env, 0);
+    MlfValue *next_val = mlf_add_int(argument, integer("1"));
+    MlfValue *boxed = mlf_constructor2(77, next_val, mlf_string("st-compact-live", 15));
+    MlfValue *w = write_at(arr, "0", boxed);
+    return bind(w, closure(ignore_argument, env1(next_val)));
+}
+
+static void compact_action_gc_cases(void) {
+    /* P2-1: Stress 32B ST_ACTION (1-2 args) and ST_WRITE_ACTION (3 args) across
+     * Minor GC promotion, Major GC precise marking, and deep ST_BIND chains. */
+    MlfValue *arr = run(mlf_prim2(NEW_ST_ARRAY, integer("2"), integer("0")));
+    MlfValue *nurs_val = mlf_constructor2(88, integer("99"), mlf_string("payload-99", 10));
+    MlfValue *w_act = write_at(arr, "1", nurs_val);
+    MlfValue *r_act = read_at(arr, "1");
+    MlfValue *b_act = bind(w_act, closure(return_env_action, env1(r_act)));
+    mlf_nursery_collect_for_test();
+    mlf_gc_collect();
+    MlfValue *got = run(b_act);
+    require(mlf_tag(got) == 88, "compact ST_WRITE_ACTION / ST_ACTION lost nursery payload across GC");
+    number(mlf_field(got, 0), "99");
+
+    MlfValue *chain = ret(integer("0"));
+    MlfValue *step_fn = closure(compact_st_step, env1(arr));
+    for (int i = 0; i < 400; ++i) {
+        chain = bind(chain, step_fn);
+        if ((i & 63) == 63) mlf_nursery_collect_for_test();
+    }
+    mlf_gc_collect();
+    MlfValue *final_n = run(chain);
+    number(final_n, "400");
+    MlfValue *stored = mlf_st_read_array(arr, integer("0"));
+    require(mlf_tag(stored) == 77, "compact ST_WRITE_ACTION final cell lost");
+    number(mlf_field(stored, 0), "400");
+}
+
 static int world_generic_case(void) {
     MlfValue *array = mlf_st_new_array(integer("1"), integer("71"));
     MlfValue *action = mlf_prim1(ST_TO_IO,read_at(array,"0"));
@@ -248,7 +291,7 @@ static int world_generic_case(void) {
 int main(int argc, char **argv) {
     const char *mode=argc>1?argv[1]:"success";
     if (!strcmp(mode,"success")) {
-        semantic_cases(); direct_cases(); require(gc_case()==0,"IO-root GC check failed");
+        semantic_cases(); direct_cases(); compact_action_gc_cases(); require(gc_case()==0,"IO-root GC check failed");
         puts("runtime ST: laziness, snapshots, repetition, nesting, WHNF, and GC passed"); return 0;
     }
     if (!strcmp(mode,"world-gc")) return world_gc_case();
@@ -270,6 +313,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode,"int-array-as-st")) run(read_at(mlf_new_array(27,integer("1"),integer("1")),"0"));
     else if (!strcmp(mode,"st-array-as-io")) return mlf_run(mlf_prim2(28,array,integer("0")),1);
     else if (!strcmp(mode,"null-return")) (void)ret(NULL);
+    else if (!strcmp(mode,"null-bind-second")) (void)bind(ret(unit()), NULL);
+    else if (!strcmp(mode,"null-write-a")) (void)mlf_prim3(WRITE_ST_ARRAY, NULL, integer("0"), unit());
+    else if (!strcmp(mode,"null-write-b")) (void)mlf_prim3(WRITE_ST_ARRAY, array, NULL, unit());
+    else if (!strcmp(mode,"null-write-c")) (void)mlf_prim3(WRITE_ST_ARRAY, array, integer("0"), NULL);
+    else if (!strcmp(mode,"st-write-as-io")) return mlf_run(write_at(array,"0",unit()),1);
     else if (!strcmp(mode,"wrong-arity")) (void)mlf_prim1(ST_BIND,unit());
     else if (!strcmp(mode,"demand-poison")) run(ret(bad()));
     else if (!strcmp(mode,"cycle")) { MlfValue *hole=mlf_hole(); mlf_fill(hole,hole); run(ret(hole)); }
