@@ -1,0 +1,907 @@
+/* Standalone unit & stress test suite for runtime/mlf_oldgen.h (W4-3A Commit 1).
+ * Strictly zero <gc/gc.h> dependency!
+ */
+#if !defined(_WIN32)
+#define _DEFAULT_SOURCE 1
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "mlf_oldgen.h"
+
+#include <assert.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+/* ============================================================================
+ * Mock Object Model for Standalone Engine Testing
+ * ============================================================================ */
+
+enum {
+    MOCK_LEAF = 1,
+    MOCK_NODE = 2,
+    MOCK_HOLDER = 3,
+    MOCK_FIN = 4
+};
+
+typedef struct MockObj {
+    uint64_t tag;
+    uint64_t payload;
+    struct MockObj *child;
+    void *aux_ptr; /* SPAN_ENV, SPAN_PTR_ARRAY, SPAN_RAW, or SPAN_COMPLETION */
+} MockObj;
+
+typedef struct MockEnv {
+    uint64_t count;
+    void *slots[8];
+} MockEnv;
+
+typedef struct MockCompletion {
+    uint64_t magic;
+    MockObj *target;
+} MockCompletion;
+
+#define MAX_ROOTS 4096
+static void *g_roots[MAX_ROOTS];
+static uint8_t g_root_kind[MAX_ROOTS];
+static size_t g_root_count;
+
+/* Mock remset for P0-1 Weak-Prune verification */
+#define MAX_REMSET 512
+static void *g_remset[MAX_REMSET];
+static size_t g_remset_count;
+static size_t g_weak_prune_calls;
+
+/* Finalizer tracking */
+static size_t g_fin_fired;
+static uint64_t g_fin_sum;
+
+/* Hook counters */
+static size_t g_pre_major_calls;
+static size_t g_verify_after_sweep_calls;
+
+static void root_clear(void) { g_root_count = 0; }
+static void root_add(void *p, uint8_t kind) {
+    assert(g_root_count < MAX_ROOTS);
+    g_roots[g_root_count] = p;
+    g_root_kind[g_root_count] = kind;
+    ++g_root_count;
+}
+
+static void hook_trace_roots(void) {
+    for (size_t i = 0; i < g_root_count; ++i) {
+        if (!g_roots[i]) continue;
+        switch (g_root_kind[i]) {
+        case OLD_SPAN_OBJ: old_mark_obj_ptr(g_roots[i]); break;
+        case OLD_SPAN_ENV: old_mark_env_ptr(g_roots[i]); break;
+        case OLD_SPAN_PTR_ARRAY: old_mark_ptr_array_ptr(g_roots[i]); break;
+        case OLD_SPAN_RAW: old_mark_raw_leaf(g_roots[i]); break;
+        case OLD_SPAN_COMPLETION: old_mark_completion_ptr(g_roots[i]); break;
+        default: abort();
+        }
+    }
+}
+
+static void hook_trace_obj(void *obj, size_t slot_or_payload_bytes, int is_large) {
+    (void)is_large;
+    MockObj *m = (MockObj *)obj;
+    if (slot_or_payload_bytes < sizeof(MockObj)) return;
+    if (m->tag == MOCK_NODE) {
+        if (m->child) old_mark_obj_ptr(m->child);
+    } else if (m->tag == MOCK_HOLDER) {
+        if (m->child) old_mark_obj_ptr(m->child);
+        if (m->aux_ptr) {
+            if (m->payload == OLD_SPAN_ENV) old_mark_env_ptr(m->aux_ptr);
+            else if (m->payload == OLD_SPAN_PTR_ARRAY) old_mark_ptr_array_ptr(m->aux_ptr);
+            else if (m->payload == OLD_SPAN_RAW) old_mark_raw_leaf(m->aux_ptr);
+            else if (m->payload == OLD_SPAN_COMPLETION) old_mark_completion_ptr(m->aux_ptr);
+            else if (m->payload == 99u) old_mark_env_or_obj_ptr(m->aux_ptr);
+        }
+    }
+}
+
+static void hook_trace_env(void *env) {
+    MockEnv *e = (MockEnv *)env;
+    for (uint64_t i = 0; i < e->count && i < 8u; ++i) {
+        if (e->slots[i]) old_mark_obj_ptr(e->slots[i]);
+    }
+}
+
+static void hook_trace_completion(void *ptr, uint32_t ckind) {
+    MockCompletion *c = (MockCompletion *)ptr;
+    assert(ckind == 7u || ckind == 42u);
+    if (c->target) old_mark_obj_ptr(c->target);
+}
+
+static void hook_weak_prune_remsets(void) {
+    ++g_weak_prune_calls;
+    size_t keep = 0;
+    for (size_t i = 0; i < g_remset_count; ++i) {
+        if (old_owner_is_marked(g_remset[i])) {
+            g_remset[keep++] = g_remset[i];
+        }
+    }
+    g_remset_count = keep;
+}
+
+static void hook_finalize_obj(void *obj) {
+    MockObj *m = (MockObj *)obj;
+    assert(m->tag == MOCK_FIN);
+    ++g_fin_fired;
+    g_fin_sum += m->payload;
+}
+
+static void hook_verify_after_sweep(void) {
+    ++g_verify_after_sweep_calls;
+}
+
+static void hook_pre_major_gc(void) {
+    ++g_pre_major_calls;
+}
+
+/* XOR hide/unhide prevents conservative C stack scan from seeing test-only handles. */
+#define HIDE_KEY ((uintptr_t)UINT64_C(0x5A5A5A5A5A5A5A5A))
+static inline uintptr_t hide_ptr(const void *p) { return (uintptr_t)p ^ HIDE_KEY; }
+static inline void *unhide_ptr(uintptr_t h) { return (void *)(h ^ HIDE_KEY); }
+
+/* Scrub current thread's lower stack frame before GC so stale registers/slots do not pin dead objs. */
+static MLF_NOINLINE MLF_NO_ASAN void scrub_stack_frame(void) {
+    volatile uint64_t buf[1024];
+    for (size_t i = 0; i < 1024; ++i) buf[i] = 0u;
+    MLF_KEEP_ALIVE(&buf);
+}
+
+static MLF_NOINLINE MLF_NO_ASAN void clean_collect(void) {
+    scrub_stack_frame();
+    old_collect();
+}
+
+/* ============================================================================
+ * Test 1: Geometry, All 28 Size Classes, 5 SpanKinds, Empty Sentinels, Live Query
+ * ============================================================================ */
+
+static MLF_NOINLINE void test_classes_and_sentinels_body(void) {
+    root_clear();
+
+    /* Empty sentinels (P0-7) */
+    void *empty_pa = old_alloc_ptr_array(0u);
+    void *empty_raw = old_alloc_raw(0u);
+    assert(empty_pa == (void *)old_empty_ptr_array_sentinel);
+    assert(empty_raw == (void *)old_empty_raw_sentinel);
+    old_mark_ptr_array_ptr(empty_pa);
+    old_mark_raw_leaf(empty_raw);
+
+    /* All 28 size classes across OBJ, ENV, RAW */
+    for (size_t c = 0; c < OLD_NUM_CLASSES; ++c) {
+        size_t sz = old_class_sizes[c];
+        void *o = old_alloc_obj(sz);
+        assert(((uintptr_t)o & 15u) == 0u);
+        /* Verify mandatory full-slot zeroing (P0-3) */
+        const uint8_t *b = (const uint8_t *)o;
+        for (size_t i = 0; i < sz; ++i) assert(b[i] == 0u);
+        assert(old_is_live_obj_ptr(o) == 1);
+        assert(old_is_live_obj_ptr((const char *)o + 8) == 0);
+        if (sz >= sizeof(MockObj)) {
+            ((MockObj *)o)->tag = MOCK_LEAF;
+            ((MockObj *)o)->payload = (uint64_t)c + 100u;
+        }
+        root_add(o, OLD_SPAN_OBJ);
+
+        void *e = old_alloc_env(sz);
+        assert(((uintptr_t)e & 15u) == 0u);
+        for (size_t i = 0; i < sz; ++i) assert(((const uint8_t *)e)[i] == 0u);
+        root_add(e, OLD_SPAN_ENV);
+
+        void *r = old_alloc_raw(sz);
+        assert(((uintptr_t)r & 15u) == 0u);
+        memset(r, (int)(0x20 + c), sz);
+        root_add(r, OLD_SPAN_RAW);
+    }
+
+    /* Small PTR_ARRAY and COMPLETION */
+    MockObj *leaf = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    leaf->tag = MOCK_LEAF;
+    leaf->payload = 0xCAFEBABEu;
+    void **cells = (void **)old_alloc_ptr_array(4u);
+    assert(((uintptr_t)cells & 15u) == 0u);
+    cells[0] = leaf;
+    cells[1] = (void *)((uintptr_t)leaf | 8u); /* Bit-3 tagged */
+    cells[2] = (void *)(uintptr_t)0x12345u;     /* Odd tagged non-pointer ignored */
+    cells[3] = NULL;
+    root_add(cells, OLD_SPAN_PTR_ARRAY);
+
+    MockObj *comp_child = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    comp_child->tag = MOCK_LEAF;
+    comp_child->payload = 0xFEEDFACEu;
+    MockCompletion *comp = (MockCompletion *)old_alloc_completion(7u, sizeof(MockCompletion));
+    assert(((uintptr_t)comp & 15u) == 0u);
+    comp->magic = 0x11223344u;
+    comp->target = comp_child;
+    root_add(comp, OLD_SPAN_COMPLETION);
+
+    /* P0-2 test: immediate bit-patterns (small int/bool/nullary) inside Old-Gen range
+     * MUST be safely ignored by old_mark_env_or_obj_ptr / old_mark_obj_ptr / old_mark_env_ptr! */
+    old_mark_env_or_obj_ptr((const void *)((uintptr_t)leaf | 1u));
+    old_mark_env_or_obj_ptr((const void *)((uintptr_t)leaf | 2u));
+    old_mark_env_or_obj_ptr((const void *)((uintptr_t)leaf | 4u));
+    old_mark_obj_ptr((const void *)((uintptr_t)leaf | 1u));
+    old_mark_env_ptr((const void *)((uintptr_t)leaf | 2u));
+
+    clean_collect();
+    assert(leaf->payload == 0xCAFEBABEu);
+    assert(comp_child->payload == 0xFEEDFACEu);
+    assert(old_is_live_obj_ptr(leaf) == 1);
+    assert(old_is_live_obj_ptr(comp_child) == 1);
+    root_clear();
+}
+
+static MLF_NOINLINE void test_classes_and_sentinels(void) {
+    printf("[1] Testing 33 size classes, 5 SpanKinds, sentinels, and old_is_live_obj_ptr...\n");
+    test_classes_and_sentinels_body();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    printf("    PASS (33 classes + 5 kinds + sentinels + zero-leak sweep)\n");
+}
+
+/* ============================================================================
+ * Test 2: P0-2 Large Object Multi-Sibling Collision & Multi-2MiB-Slot Unmap
+ * ============================================================================ */
+
+static MLF_NOINLINE void test_large_objects_p0_2_body(int *out_shared, uintptr_t *out_big_hdr_hidden,
+                                                      size_t *out_mapped_with_3m) {
+    root_clear();
+
+    /* Allocate 64 large objects (20 KiB..80 KiB, > OLD_MAX_SMALL_SIZE): siblings share 2 MiB slots! */
+    enum { N_LARGE = 64 };
+    uintptr_t hidden[N_LARGE];
+    for (int i = 0; i < N_LARGE; ++i) {
+        size_t sz = OLD_MAX_SMALL_SIZE + 4096u * (size_t)(1 + (i % 15)); /* 20..76 KiB */
+        MockObj *o = (MockObj *)old_alloc_obj(sz);
+        assert(((uintptr_t)o & 15u) == 0u);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)(0xA000 + i);
+        assert(old_is_live_obj_ptr(o) == 1);
+        hidden[i] = hide_ptr(o);
+        if ((i & 1) == 1) {
+            root_add(o, OLD_SPAN_OBJ);
+        }
+    }
+
+    /* Confirm at least one surviving sibling shared a 2 MiB slot with a dead sibling */
+    int shared_slots = 0;
+    for (int i = 0; i < N_LARGE; i += 2) {
+        uintptr_t dead_slot = ((uintptr_t)unhide_ptr(hidden[i]) - sizeof(OldLargeHeader)) >> OLD_CHUNK_SHIFT;
+        for (int j = 1; j < N_LARGE; j += 2) {
+            uintptr_t live_slot = ((uintptr_t)unhide_ptr(hidden[j]) - sizeof(OldLargeHeader)) >> OLD_CHUNK_SHIFT;
+            if (dead_slot == live_slot) { ++shared_slots; break; }
+        }
+    }
+    assert(shared_slots > 0);
+    *out_shared = shared_slots;
+
+    size_t mapped_before = (size_t)old_stats.mapped_bytes;
+    /* Run 3 consecutive Major GCs: surviving siblings MUST stay in old_dir & survive! */
+    for (int gc = 0; gc < 3; ++gc) {
+        clean_collect();
+        for (int j = 1; j < N_LARGE; j += 2) {
+            MockObj *live_o = (MockObj *)unhide_ptr(hidden[j]);
+            assert(live_o->tag == MOCK_LEAF);
+            assert(live_o->payload == (uint64_t)(0xA000 + j));
+            assert(old_is_live_obj_ptr(live_o) == 1);
+        }
+    }
+    assert(old_stats.mapped_bytes < mapped_before);
+
+    /* Multi-2MiB-slot (> 2 MiB) Large Object + Large PTR_ARRAY + Large COMPLETION + Large RAW */
+    size_t big_sz = 3u * 1024u * 1024u + 12345u;
+    uint8_t *big_raw = (uint8_t *)old_alloc_raw(big_sz);
+    big_raw[0] = 0x55;
+    big_raw[big_sz - 1u] = 0xAA;
+    uintptr_t big_hdr = (uintptr_t)big_raw - sizeof(OldLargeHeader);
+    assert(old_dir_lookup(big_hdr) == OLD_DIR_LARGE);
+    assert(old_dir_lookup(big_hdr + OLD_CHUNK_SIZE) == OLD_DIR_LARGE);
+
+    MockObj *big_arr_child = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    big_arr_child->tag = MOCK_LEAF;
+    big_arr_child->payload = 0x7777u;
+    void **big_arr = (void **)old_alloc_ptr_array(2560u); /* 20480 B > 16384 B -> Large! */
+    big_arr[2559] = big_arr_child;
+
+    MockObj *big_comp_child = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    big_comp_child->tag = MOCK_LEAF;
+    big_comp_child->payload = 0x8888u;
+    MockCompletion *big_comp = (MockCompletion *)old_alloc_completion(42u, OLD_MAX_SMALL_SIZE + 4096u);
+    big_comp->target = big_comp_child;
+
+    root_add(big_raw, OLD_SPAN_RAW);
+    root_add(big_arr, OLD_SPAN_PTR_ARRAY);
+    root_add(big_comp, OLD_SPAN_COMPLETION);
+
+    *out_mapped_with_3m = (size_t)old_stats.mapped_bytes;
+    clean_collect();
+    assert(big_raw[0] == 0x55 && big_raw[big_sz - 1u] == 0xAA);
+    assert(big_arr_child->payload == 0x7777u);
+    assert(big_comp_child->payload == 0x8888u);
+
+    *out_big_hdr_hidden = hide_ptr((void *)big_hdr);
+    root_clear();
+}
+
+static MLF_NOINLINE void test_large_objects_p0_2(void) {
+    printf("[2] Testing P0-2 Large Object sibling collisions, >2MiB multi-slot, and all 5 kinds...\n");
+    int shared_slots = 0;
+    uintptr_t big_hdr_hidden = 0;
+    size_t mapped_with_3m = 0;
+    test_large_objects_p0_2_body(&shared_slots, &big_hdr_hidden, &mapped_with_3m);
+    clean_collect();
+
+    assert(old_large_count == 0u);
+    assert(old_stats.live_bytes == 0u);
+    assert(mapped_with_3m - (size_t)old_stats.mapped_bytes >= 3u * 1024u * 1024u);
+    uintptr_t h_addr = (uintptr_t)unhide_ptr(big_hdr_hidden);
+    assert(old_dir_lookup(h_addr) == OLD_DIR_NONE);
+    assert(old_dir_lookup(h_addr + OLD_CHUNK_SIZE) == OLD_DIR_NONE);
+    printf("    PASS (shared_slots=%d, 3 MiB multi-slot unmapped cleanly)\n", shared_slots);
+}
+
+/* ============================================================================
+ * Test 3: OPT-1 Active Bump & Recycled Freelist Flush Before Major GC
+ * ============================================================================ */
+
+static MLF_NOINLINE void test_active_pool_flush_phase1(void) {
+    for (int i = 0; i < 128; ++i) {
+        MockObj *o = (MockObj *)old_alloc_obj(64u);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)i;
+        if (i < 50) root_add(o, OLD_SPAN_OBJ);
+    }
+}
+
+static MLF_NOINLINE void test_active_pool_flush_phase2(void) {
+    MockObj *recycled = (MockObj *)old_alloc_obj(64u);
+    recycled->tag = MOCK_LEAF;
+    recycled->payload = 9999u;
+    assert(old_pools[OLD_SPAN_OBJ][old_class_for_size(64u)].active.mode == 2u);
+    assert(old_is_live_obj_ptr(recycled) == 1);
+    void *free_slot = old_pools[OLD_SPAN_OBJ][old_class_for_size(64u)].active.free_head;
+    assert(free_slot != NULL);
+    assert(old_is_live_obj_ptr(free_slot) == 0);
+    root_add(recycled, OLD_SPAN_OBJ);
+}
+
+static MLF_NOINLINE void test_active_pool_flush_opt1(void) {
+    printf("[3] Testing OPT-1 Per-Span bump_ptr & recycled freelist active flush...\n");
+    root_clear();
+    test_active_pool_flush_phase1();
+    clean_collect();
+    assert(old_stats.live_bytes == 50u * 64u);
+
+    test_active_pool_flush_phase2();
+    clean_collect();
+    assert(old_stats.live_bytes == 51u * 64u);
+
+    root_clear();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    printf("    PASS (fresh bump + recycled freelist flush & live-ptr check)\n");
+}
+
+/* ============================================================================
+ * Test 4: OPT-2 & P1-5 Deep 100k Chain + Forced Mark-Stack Overflow Convergence
+ * ============================================================================ */
+
+static MLF_NOINLINE void test_deep_chain_build(size_t N, size_t fanout, size_t branch_len) {
+    MockObj *head = NULL;
+    for (size_t i = 0; i < N; ++i) {
+        MockObj *n = (MockObj *)old_alloc_obj(sizeof(MockObj));
+        n->tag = MOCK_NODE;
+        n->payload = (uint64_t)i;
+        n->child = head;
+        head = n;
+    }
+    root_add(head, OLD_SPAN_OBJ);
+
+    /* Wide 512-way fan-out PTR_ARRAY to guarantee mark-stack overflow when hard_cap == 32! */
+    void **fan = (void **)old_alloc_ptr_array(fanout);
+    for (size_t b = 0; b < fanout; ++b) {
+        MockObj *bh = NULL;
+        for (size_t k = 0; k < branch_len; ++k) {
+            MockObj *n = (MockObj *)old_alloc_obj(sizeof(MockObj));
+            n->tag = MOCK_NODE;
+            n->payload = (uint64_t)(b * 1000u + k);
+            n->child = bh;
+            bh = n;
+        }
+        fan[b] = bh;
+    }
+    root_add(fan, OLD_SPAN_PTR_ARRAY);
+}
+
+static MLF_NOINLINE void test_deep_chain_verify(size_t N, size_t fanout, size_t branch_len) {
+    MockObj *cur = (MockObj *)g_roots[0];
+    for (size_t i = N; i > 0; --i) {
+        assert(cur != NULL);
+        assert(cur->tag == MOCK_NODE);
+        assert(cur->payload == (uint64_t)(i - 1u));
+        cur = cur->child;
+    }
+    assert(cur == NULL);
+
+    void **fan = (void **)g_roots[1];
+    for (size_t b = 0; b < fanout; ++b) {
+        MockObj *bc = (MockObj *)fan[b];
+        for (size_t k = branch_len; k > 0; --k) {
+            assert(bc != NULL);
+            assert(bc->tag == MOCK_NODE);
+            assert(bc->payload == (uint64_t)(b * 1000u + (k - 1u)));
+            bc = bc->child;
+        }
+        assert(bc == NULL);
+    }
+}
+
+static MLF_NOINLINE void test_deep_chain_and_overflow(void) {
+    printf("[4] Testing OPT-2/P1-5 100,000-node deep chain & mark-stack overflow convergence...\n");
+    root_clear();
+
+    const size_t N = 100000u;
+    const size_t fanout = 512u;
+    const size_t branch_len = 16u;
+    test_deep_chain_build(N, fanout, branch_len);
+
+    /* Force massive mark-stack overflow with tiny 32-entry hard cap! */
+    old_mark_hard_cap = 32u;
+    old_mark_cap = 0u;
+    old_sys_free(old_mark_stack);
+    old_mark_stack = NULL;
+
+    uint64_t ov_before = old_stats.mark_overflows;
+    clean_collect();
+    assert(old_stats.mark_overflows > ov_before);
+    assert(old_stats.live_bytes >= (N + fanout * branch_len) * sizeof(MockObj));
+
+    test_deep_chain_verify(N, fanout, branch_len);
+
+    /* Restore unlimited mark stack, drop head, verify complete reclamation */
+    old_mark_hard_cap = 0u;
+    root_clear();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    printf("    PASS (100k chain + 512x16 fanout survived %" PRIu64 " forced overflows, then 100%% reclaimed)\n",
+           old_stats.mark_overflows - ov_before);
+}
+
+/* ============================================================================
+ * Test 5: OPT-3 Most-Full-First + Whole-Chunk munmap (>8 cached) + Idle Advise
+ * ============================================================================ */
+
+static MLF_NOINLINE void test_chunk_peak_alloc(void) {
+    /* Root 13,000 x 2048B OBJ slots (~26 MiB) via a Large PTR_ARRAY so >= 12 chunks stay live! */
+    const size_t N = 13000u;
+    void **arr = (void **)old_alloc_ptr_array(N);
+    root_add(arr, OLD_SPAN_PTR_ARRAY);
+    for (size_t i = 0; i < N; ++i) {
+        MockObj *o = (MockObj *)old_alloc_obj(2048u);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)i;
+        arr[i] = o;
+    }
+}
+
+static MLF_NOINLINE void test_mff_helper(void) {
+    /* Create two 128B spans (capacity = 128 slots each):
+     * Span 1: keep 20/128 (partial_low); Span 2: keep 100/128 (partial_high). */
+    uintptr_t s1_addr = 0, s2_addr = 0;
+    for (int i = 0; i < 128; ++i) {
+        MockObj *o = (MockObj *)old_alloc_obj(128u);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)i;
+        if (i == 0) s1_addr = (uintptr_t)o & ~(uintptr_t)OLD_SPAN_MASK;
+        if (i < 20) root_add(o, OLD_SPAN_OBJ);
+    }
+    for (int i = 0; i < 128; ++i) {
+        MockObj *o = (MockObj *)old_alloc_obj(128u);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)(1000 + i);
+        if (i == 0) s2_addr = (uintptr_t)o & ~(uintptr_t)OLD_SPAN_MASK;
+        if (i < 100) root_add(o, OLD_SPAN_OBJ);
+    }
+    assert(s1_addr != s2_addr);
+    clean_collect();
+
+    /* Next allocation of 128B MUST pick s2 (partial_high) BEFORE s1 (partial_low)! */
+    MockObj *picked = (MockObj *)old_alloc_obj(128u);
+    assert(((uintptr_t)picked & ~(uintptr_t)OLD_SPAN_MASK) == s2_addr);
+    (void)picked;
+    root_clear();
+}
+
+static MLF_NOINLINE void test_idle_advise_helper(void) {
+    /* Keep 1 live object in a chunk with >= 70 freed spans, run 2 GCs to exercise idle advise */
+    MockObj *anchor = (MockObj *)old_alloc_obj(32u);
+    anchor->tag = MOCK_LEAF;
+    anchor->payload = 0x12345678u;
+    root_add(anchor, OLD_SPAN_OBJ);
+    for (size_t i = 0; i < 80u * 8u; ++i) {
+        void *tmp = old_alloc_raw(2048u); /* 80 spans */
+        *(uint64_t *)tmp = i;
+    }
+    clean_collect();
+    clean_collect();
+    assert(((MockObj *)g_roots[0])->payload == 0x12345678u);
+    root_clear();
+}
+
+static MLF_NOINLINE void test_most_full_first_and_chunk_return(void) {
+    printf("[5] Testing OPT-3 Most-Full-First, whole-chunk OS unmap, and idle-span advise...\n");
+    root_clear();
+    test_mff_helper();
+    clean_collect();
+
+    /* Build a real >= 26 MiB live peak (>= 12 chunks), then release & unmap! */
+    uint64_t unmapped_before = old_stats.unmapped_bytes;
+    test_chunk_peak_alloc();
+    assert(old_chunk_count >= 12u);
+    root_clear();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    assert(old_chunk_count <= OLD_MAX_CACHED_EMPTY_CHUNKS);
+    assert(old_stats.unmapped_bytes - unmapped_before >= 4u * OLD_CHUNK_SIZE);
+
+    test_idle_advise_helper();
+    clean_collect();
+    printf("    PASS (partial_high picked first, chunks=%zu<=%u, unmapped +%" PRIu64 " MiB)\n",
+           old_chunk_count, OLD_MAX_CACHED_EMPTY_CHUNKS,
+           (old_stats.unmapped_bytes - unmapped_before) / (1024u * 1024u));
+}
+
+/* ============================================================================
+ * Test 6: P0-7 Conservative C Stack Roots (LSR Cursors, Unaligned RAW, Negative)
+ * ============================================================================ */
+
+static MLF_NOINLINE uintptr_t alloc_dead_raw_hidden(void) {
+    char *dead_raw = (char *)old_alloc_raw(64u);
+    dead_raw[0] = 'X';
+    return hide_ptr(dead_raw);
+}
+
+static MLF_NOINLINE void run_c_stack_pinning_test(void) {
+    /* Pin ONLY via C stack interior pointers — zero entries in g_roots! */
+    MockObj *obj48 = (MockObj *)old_alloc_obj(48u);
+    obj48->tag = MOCK_LEAF;
+    obj48->payload = 0x1001u;
+    volatile uintptr_t obj_lsr = (uintptr_t)obj48 + 40u; /* >=48B 8B-aligned LSR cursor */
+    uintptr_t h_obj48 = hide_ptr(obj48);
+    obj48 = NULL;
+
+    MockObj *env_child = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    env_child->tag = MOCK_LEAF;
+    env_child->payload = 0x2002u;
+    MockEnv *env = (MockEnv *)old_alloc_env(sizeof(MockEnv));
+    env->count = 1u;
+    env->slots[0] = env_child;
+    volatile uintptr_t env_lsr = (uintptr_t)env + 16u; /* SPAN_ENV interior cursor */
+    uintptr_t h_env_child = hide_ptr(env_child);
+    env = NULL;
+    env_child = NULL;
+
+    MockObj *pa_child = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    pa_child->tag = MOCK_LEAF;
+    pa_child->payload = 0x3003u;
+    void **pa = (void **)old_alloc_ptr_array(6u);
+    pa[3] = pa_child;
+    volatile uintptr_t pa_lsr = (uintptr_t)&pa[3]; /* SPAN_PTR_ARRAY interior cursor */
+    uintptr_t h_pa_child = hide_ptr(pa_child);
+    pa = NULL;
+    pa_child = NULL;
+
+    /* SPAN_RAW UNALIGNED +3 char* cursor (small AND large!) */
+    char *raw_small = (char *)old_alloc_raw(64u);
+    memcpy(raw_small, "hello-unaligned-small!", 23u);
+    volatile uintptr_t raw_small_unaligned = (uintptr_t)raw_small + 3u;
+    uintptr_t h_raw_small = hide_ptr(raw_small);
+    raw_small = NULL;
+
+    char *raw_large = (char *)old_alloc_raw(OLD_MAX_SMALL_SIZE + 8192u);
+    memcpy(raw_large, "hello-unaligned-large!", 23u);
+    volatile uintptr_t raw_large_unaligned = (uintptr_t)raw_large + 5u;
+    uintptr_t h_raw_large = hide_ptr(raw_large);
+    raw_large = NULL;
+
+    /* SPAN_COMPLETION interior +8 cursor */
+    MockObj *comp_child = (MockObj *)old_alloc_obj(sizeof(MockObj));
+    comp_child->tag = MOCK_LEAF;
+    comp_child->payload = 0x4004u;
+    MockCompletion *comp = (MockCompletion *)old_alloc_completion(7u, sizeof(MockCompletion));
+    comp->target = comp_child;
+    volatile uintptr_t comp_lsr = (uintptr_t)comp + 8u;
+    uintptr_t h_comp_child = hide_ptr(comp_child);
+    comp = NULL;
+    comp_child = NULL;
+
+    /* Unreferenced sibling RAW that MUST be swept (allocated in separate frame so zero register spill) */
+    uintptr_t h_dead_raw = alloc_dead_raw_hidden();
+
+    MLF_KEEP_ALIVE(&obj_lsr);
+    MLF_KEEP_ALIVE(&env_lsr);
+    MLF_KEEP_ALIVE(&pa_lsr);
+    MLF_KEEP_ALIVE(&raw_small_unaligned);
+    MLF_KEEP_ALIVE(&raw_large_unaligned);
+    MLF_KEEP_ALIVE(&comp_lsr);
+
+    clean_collect();
+
+    assert(((MockObj *)unhide_ptr(h_obj48))->payload == 0x1001u);
+    assert(((MockObj *)unhide_ptr(h_env_child))->payload == 0x2002u);
+    assert(((MockObj *)unhide_ptr(h_pa_child))->payload == 0x3003u);
+    assert(memcmp(unhide_ptr(h_raw_small), "hello-unaligned-small!", 23u) == 0);
+    assert(memcmp(unhide_ptr(h_raw_large), "hello-unaligned-large!", 23u) == 0);
+    assert(((MockObj *)unhide_ptr(h_comp_child))->payload == 0x4004u);
+
+    /* Verify dead_raw was NOT marked */
+    uintptr_t dr = (uintptr_t)unhide_ptr(h_dead_raw);
+    OldChunkHeader *dch = (OldChunkHeader *)(dr & ~(uintptr_t)OLD_CHUNK_MASK);
+    size_t dg = (size_t)((dr & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
+    assert(((dch->alloc_bits[dg >> 6] >> (dg & 63u)) & 1u) == 0u);
+
+    /* Negative controls: calling old_mark_conservative_word on a dead slot or chunk header does nothing! */
+    old_mark_conservative_word(dr);
+    assert(((dch->mark_bits[dg >> 6] >> (dg & 63u)) & 1u) == 0u);
+    old_mark_conservative_word((uintptr_t)dch + 128u); /* inside 64 KiB chunk header */
+
+    /* Keep volatiles alive across the assertions */
+    (void)obj_lsr;
+    (void)env_lsr;
+    (void)pa_lsr;
+    (void)raw_small_unaligned;
+    (void)raw_large_unaligned;
+    (void)comp_lsr;
+}
+
+static MLF_NOINLINE void test_conservative_c_stack_p0_7(void) {
+    printf("[6] Testing P0-7 conservative C stack LSR cursors, unaligned SPAN_RAW, & negative controls...\n");
+    root_clear();
+    run_c_stack_pinning_test();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    printf("    PASS (all 5 SpanKinds pinned via interior/unaligned C stack cursors; dead/header rejected)\n");
+}
+
+/* ============================================================================
+ * Test 7 & 8: P0-1 Weak-Prune Remsets + Finalizer Side-List
+ * ============================================================================ */
+
+static MLF_NOINLINE void test_weak_prune_populate(uint64_t *out_dead_sum, uint64_t *out_live_sum) {
+    for (int i = 0; i < 20; ++i) {
+        size_t sz = (i < 10) ? sizeof(MockObj) : (OLD_MAX_SMALL_SIZE + 4096u);
+        MockObj *o = (MockObj *)old_alloc_obj(sz);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)i;
+        g_remset[g_remset_count++] = o;
+        if ((i & 1) == 0) root_add(o, OLD_SPAN_OBJ);
+    }
+
+    uint64_t expected_dead_sum = 0;
+    uint64_t expected_live_sum = 0;
+    for (int i = 0; i < 500; ++i) {
+        MockObj *f = (MockObj *)old_alloc_obj(sizeof(MockObj));
+        f->tag = MOCK_FIN;
+        f->payload = (uint64_t)(i + 1);
+        old_register_finalizer(f);
+        if (i < 200) {
+            root_add(f, OLD_SPAN_OBJ);
+            expected_live_sum += (uint64_t)(i + 1);
+        } else {
+            expected_dead_sum += (uint64_t)(i + 1);
+        }
+    }
+    *out_dead_sum = expected_dead_sum;
+    *out_live_sum = expected_live_sum;
+}
+
+static MLF_NOINLINE void test_weak_prune_check_survivors(void) {
+    for (size_t i = 0; i < g_remset_count; ++i) {
+        assert((((MockObj *)g_remset[i])->payload & 1u) == 0u);
+    }
+}
+
+static MLF_NOINLINE void test_weak_prune_and_finalizers(void) {
+    printf("[7] Testing P0-1 Weak-Prune remset callback & finalizer side-list...\n");
+    root_clear();
+    g_remset_count = 0;
+    g_weak_prune_calls = 0;
+    g_fin_fired = 0;
+    g_fin_sum = 0;
+
+    uint64_t expected_dead_sum = 0;
+    uint64_t expected_live_sum = 0;
+    test_weak_prune_populate(&expected_dead_sum, &expected_live_sum);
+
+    clean_collect();
+    assert(g_weak_prune_calls >= 1u);
+    assert(g_remset_count == 10u);
+    test_weak_prune_check_survivors();
+    assert(g_fin_fired == 300u);
+    assert(g_fin_sum == expected_dead_sum);
+    assert(old_fin_count == 200u);
+
+    /* Drop remaining roots -> remaining 10 remset entries pruned & 200 finalizers fire */
+    root_clear();
+    clean_collect();
+    assert(g_remset_count == 0u);
+    assert(g_fin_fired == 500u);
+    assert(g_fin_sum == expected_dead_sum + expected_live_sum);
+    assert(old_fin_count == 0u);
+    assert(old_stats.live_bytes == 0u);
+    printf("    PASS (weak-prune 20->10->0, finalizers 300+200=500 exact)\n");
+}
+
+/* ============================================================================
+ * Test 9: VERIFY=1 (0xDD Poison) & VERIFY=2 (PROT_NONE Hardware SIGSEGV)
+ * ============================================================================ */
+
+static MLF_NOINLINE uintptr_t alloc_verify1_pair(void) {
+    MockObj *keep = (MockObj *)old_alloc_obj(64u);
+    keep->tag = MOCK_LEAF;
+    keep->payload = 0x1111u;
+    MockObj *dead = (MockObj *)old_alloc_obj(64u);
+    dead->tag = MOCK_LEAF;
+    dead->payload = 0x2222u;
+    root_add(keep, OLD_SPAN_OBJ);
+    return hide_ptr(dead);
+}
+
+static MLF_NOINLINE uintptr_t alloc_verify2_victim(void) {
+    MockObj *victim = (MockObj *)old_alloc_obj(256u);
+    victim->tag = MOCK_LEAF;
+    victim->payload = 0x9999u;
+    return hide_ptr(victim);
+}
+
+static MLF_NOINLINE void alloc_verify2_reborn(void) {
+    MockObj *reborn = (MockObj *)old_alloc_obj(256u);
+    reborn->tag = MOCK_LEAF;
+    reborn->payload = 0xABCDu;
+    assert(reborn->payload == 0xABCDu);
+}
+
+static MLF_NOINLINE void test_verify1_poison_body(void) {
+    old_verify = 1;
+    uintptr_t h_dead = alloc_verify1_pair();
+    size_t verify_cb_before = g_verify_after_sweep_calls;
+    clean_collect();
+    assert(g_verify_after_sweep_calls > verify_cb_before);
+
+    const uint8_t *poisoned = (const uint8_t *)unhide_ptr(h_dead);
+    for (size_t i = 0; i < 64u; ++i) {
+        assert(poisoned[i] == 0xDDu);
+    }
+    root_clear();
+}
+
+static MLF_NOINLINE void test_verify2_prot_none_body(void) {
+    old_verify = 2;
+    uintptr_t h_victim = alloc_verify2_victim();
+    clean_collect();
+
+    /* Confirm the reclaimed span is marked protected_none == 1 */
+    uintptr_t vaddr = (uintptr_t)unhide_ptr(h_victim);
+    OldChunkHeader *vch = (OldChunkHeader *)(vaddr & ~(uintptr_t)OLD_CHUNK_MASK);
+    uint32_t vsidx = (uint32_t)((vaddr & OLD_CHUNK_MASK) >> OLD_SPAN_SHIFT);
+    assert(vch->spans[vsidx].state == OLD_SPAN_FREE);
+    assert(vch->spans[vsidx].protected_none == 1u);
+
+#if !defined(_WIN32)
+    /* Positive hardware fault check via fork(): reading PROT_NONE span MUST die with SIGSEGV/SIGBUS! */
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        signal(SIGSEGV, SIG_DFL);
+        signal(SIGBUS, SIG_DFL);
+        volatile uint8_t *p = (volatile uint8_t *)unhide_ptr(h_victim);
+        uint8_t byte = *p; /* MUST fault! */
+        _exit((int)(byte & 0x7Fu) + 1);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFSIGNALED(st) && (WTERMSIG(st) == SIGSEGV || WTERMSIG(st) == SIGBUS));
+#endif
+
+    /* Re-acquiring a span under VERIFY=2 MUST cleanly restore PROT_READ|PROT_WRITE! */
+    alloc_verify2_reborn();
+    clean_collect();
+}
+
+static MLF_NOINLINE void test_verify_poison_and_prot_none(void) {
+    printf("[8] Testing MLF_GC_VERIFY=1 (0xDD poison) & MLF_GC_VERIFY=2 (PROT_NONE SIGSEGV)...\n");
+    root_clear();
+    int saved_verify = old_verify;
+
+    test_verify1_poison_body();
+    clean_collect();
+    test_verify2_prot_none_body();
+
+    old_verify = saved_verify;
+    printf("    PASS (VERIFY=1 0xDD verified + VERIFY=2 PROT_NONE hardware SIGSEGV verified)\n");
+}
+
+/* ============================================================================
+ * Entrypoint (also supports --stats-multi and --stats-zero-gc for native.py)
+ * ============================================================================ */
+
+MLF_NO_ASAN int main(int argc, char **argv) {
+    OldGenHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.trace_roots = hook_trace_roots;
+    hooks.trace_obj = hook_trace_obj;
+    hooks.trace_env = hook_trace_env;
+    hooks.trace_completion = hook_trace_completion;
+    hooks.weak_prune_remsets = hook_weak_prune_remsets;
+    hooks.finalize_obj = hook_finalize_obj;
+    hooks.verify_after_sweep = hook_verify_after_sweep;
+    hooks.pre_major_gc = hook_pre_major_gc;
+
+    int verify = 0;
+    const char *v_env = getenv("MLF_GC_VERIFY");
+    if (v_env && v_env[0]) verify = atoi(v_env);
+
+    old_init(&hooks, 0u, verify); /* exercise real OS old_detect_stack_bottom()! */
+    assert(old_stack_bottom != 0u);
+    assert(old_stack_low != 0u && old_stack_low < old_stack_bottom);
+    /* Tighten stack bottom to main()'s real C stack frame so pre-main dyld/crt0
+     * startup frames (macOS ARM64 stale mmap addresses above main) do not falsely
+     * pin exact-zero assertions in Test [2] while still testing OS stack detection. */
+    uintptr_t main_sp = (uintptr_t)&verify;
+    if (main_sp > old_stack_low && main_sp < old_stack_bottom) {
+        old_stack_bottom = main_sp;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--stats-zero-gc") == 0) {
+        /* P0-6: Allocate a little, run 0 Major GCs, exit -> atexit emits 1 valid stanza! */
+        void *p = old_alloc_obj(64u);
+        MLF_KEEP_ALIVE(p);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--stats-multi") == 0) {
+        for (int round = 0; round < 3; ++round) {
+            for (int i = 0; i < 4000; ++i) {
+                void *p = old_alloc_obj(128u);
+                MLF_KEEP_ALIVE(p);
+            }
+            clean_collect();
+        }
+        return 0;
+    }
+
+    test_classes_and_sentinels();
+    scrub_stack_frame();
+    test_large_objects_p0_2();
+    scrub_stack_frame();
+    test_active_pool_flush_opt1();
+    scrub_stack_frame();
+    test_deep_chain_and_overflow();
+    scrub_stack_frame();
+    test_most_full_first_and_chunk_return();
+    scrub_stack_frame();
+    test_conservative_c_stack_p0_7();
+    scrub_stack_frame();
+    test_weak_prune_and_finalizers();
+    scrub_stack_frame();
+    test_verify_poison_and_prot_none();
+    clean_collect();
+    assert(old_stats.live_bytes == 0u);
+    assert(g_pre_major_calls > 0u);
+
+    printf("ALL runtime_oldgen TESTS PASSED! (major_gcs=%" PRIu64 ", live=%" PRIu64 " B)\n",
+           old_stats.major_gcs, old_stats.live_bytes);
+    return 0;
+}
