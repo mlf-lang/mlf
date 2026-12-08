@@ -38,9 +38,19 @@ module Bootstrap.LLVM.Codegen where {
   generateWithConstructorPolicy closed names cs = generateProgram closed names cs M.empty;
   generateCheckedFamilies :: Map String ((,) Int Int) -> [] ([] String) -> XErased ->
                              Either String ((,) String ([] String));
-  -- The family proof covers constructor dispatch. Raw erased terms may
-  -- still shadow an outer binder identity.
-  generateCheckedFamilies cs groups = generateProgram True S.empty cs (familyPlans cs groups);
+  -- The family proof covers constructor dispatch and exhaustive case demand.
+  -- Raw erased terms may still shadow an outer binder identity.
+  generateCheckedFamilies cs groups =
+    generateWorkerProgramWithStaticFamilies NoStaticBindings (familyExhaustiveness groups)
+      False (\_ -> M.empty) True S.empty cs (familyPlans cs groups);
+  familyExhaustiveness :: [] ([] String) -> Map String ((,) Int Int);
+  familyExhaustiveness groups = let {
+    addGroup ((,) fid acc) group = let {
+      fsize = L.length group;
+      next = if fsize <= 0 then acc
+        else L.foldlStrict (\m ctor -> M.insert compareString ctor ((,) fid fsize) m) acc group
+    } in seq next ((,) (fid + 1) next)
+  } in L.snd (L.foldlStrict addGroup ((,) 0 M.empty) groups);
   familyPlans :: Map String ((,) Int Int) -> [] ([] String) -> Map Int ((,,) Int Int CaseDispatch);
   familyPlans cs groups = M.fromList L.compareInt (L.concatMap (familyDispatch cs) groups);
   -- All names in each group come from one complete, checked declaration.
@@ -79,28 +89,50 @@ module Bootstrap.LLVM.Codegen where {
   -- established erased-term lowering and their original worker symbol policy.
   generatePreparedProgram :: Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generatePreparedProgram = generateWorkerProgramWithStatic NoStaticBindings True recursiveWorkerAliases;
+  generatePreparedProgram = generatePreparedProgramWithFamilies M.empty;
+  generatePreparedProgramWithFamilies :: Map String ((,) Int Int) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+  generatePreparedProgramWithFamilies families =
+    generateWorkerProgramWithStaticFamilies NoStaticBindings families True recursiveWorkerAliases;
   generatePreparedProgramWithStatic :: StaticBindings -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generatePreparedProgramWithStatic static = generateWorkerProgramWithStatic static True recursiveWorkerAliases;
+  generatePreparedProgramWithStatic static = generatePreparedProgramWithStaticFamilies static M.empty;
+  generatePreparedProgramWithStaticFamilies :: StaticBindings -> Map String ((,) Int Int) -> Bool -> Set String ->
+    Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+  generatePreparedProgramWithStaticFamilies static families =
+    generateWorkerProgramWithStaticFamilies static families True recursiveWorkerAliases;
   generatePreparedProgramWithDirect :: StaticBindings -> String -> [] ((,) Int XName) ->
     Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
     XErased -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generatePreparedProgramWithDirect static prefix exportSlots =
-    generateWorkerProgramWithDirect static prefix exportSlots True recursiveWorkerAliases;
+    generatePreparedProgramWithDirectFamilies static M.empty prefix exportSlots;
+  generatePreparedProgramWithDirectFamilies :: StaticBindings -> Map String ((,) Int Int) -> String ->
+    [] ((,) Int XName) -> Bool -> Set String -> Map String ((,) Int Int) -> Map Int ((,,) Int Int CaseDispatch) ->
+    XErased -> Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+  generatePreparedProgramWithDirectFamilies static families prefix exportSlots =
+    generateWorkerProgramWithDirectFamilies static families prefix exportSlots True recursiveWorkerAliases;
   generateWorkerProgram :: Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
   generateWorkerProgram = generateWorkerProgramWithStatic NoStaticBindings;
   generateWorkerProgramWithStatic :: StaticBindings -> Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generateWorkerProgramWithStatic static chains aliases closed names cs plans term =
+  generateWorkerProgramWithStatic static = generateWorkerProgramWithStaticFamilies static M.empty;
+  generateWorkerProgramWithStaticFamilies :: StaticBindings -> Map String ((,) Int Int) -> Bool ->
+    (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+  generateWorkerProgramWithStaticFamilies static families chains aliases closed names cs plans term =
     L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
-      (generateWorkerProgramWithDirect static "" [] chains aliases closed names cs plans term);
+      (generateWorkerProgramWithDirectFamilies static families "" [] chains aliases closed names cs plans term);
   generateWorkerProgramWithDirect :: StaticBindings -> String -> [] ((,) Int XName) ->
     Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased ->
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
-  generateWorkerProgramWithDirect static directPrefix directExports chains aliases closed names cs plans term =
+  generateWorkerProgramWithDirect static = generateWorkerProgramWithDirectFamilies static M.empty;
+  generateWorkerProgramWithDirectFamilies :: StaticBindings -> Map String ((,) Int Int) -> String -> [] ((,) Int XName) ->
+    Bool -> (Output -> Map XName XName) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> XErased ->
+    Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
+  generateWorkerProgramWithDirectFamilies static families directPrefix directExports chains aliases closed names cs plans term =
     let {
       baseExcluded = staticExcludedSet static;
       staticStrings = topLevelStaticStrings baseExcluded term;
@@ -108,7 +140,7 @@ module Bootstrap.LLVM.Codegen where {
       excluded = staticExcludedSet static';
       whnf = staticWhnfSet static';
       directDemands = directWorkerDemandsFrom static';
-      fs = A.analyzeWithDirect excluded whnf directDemands term
+      fs = A.analyzeWithDirect excluded whnf families directDemands term
     } in
     let {
       ks = K.kernels fs
@@ -118,7 +150,8 @@ module Bootstrap.LLVM.Codegen where {
     } in
     let {
       baseScope = FunctionScope fs (A.lambdaFreeTable term) (Just (indexWorkerEscapes fs term));
-      scope = case static' of { NoStaticBindings -> baseScope; _ -> StaticScope static' baseScope };
+      withFamiliesScope = if M.null families then baseScope else FamilyScope families baseScope;
+      scope = case static' of { NoStaticBindings -> withFamiliesScope; _ -> StaticScope static' withFamiliesScope };
       output =
         Output 0 (emptyInstructions "") "entry" [] [] (ConstructorLayout cs plans)
           scope
@@ -2570,9 +2603,10 @@ module Bootstrap.LLVM.Codegen where {
     state <- get;
     let {
       whnf = staticWhnf state;
+      families = constructorFamilies state;
       demands = case pending of {
         Just saved -> saved;
-        Nothing -> A.letBodyDemandsWith whnf (directWorkerDemands state) fs body
+        Nothing -> A.letBodyDemandsWith whnf families (directWorkerDemands state) fs body
       };
       isFactory = case O.applications rhs of {
         (,) (XEVar n) args -> case lookupCrateFactory state n of {

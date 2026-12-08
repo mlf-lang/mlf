@@ -54,10 +54,27 @@ merge first@(names, complete) next
 barrier :: Prefix -> Prefix
 barrier (names, _) = (names, False)
 
--- Independent host interpreter of the entry-prefix contract. All expression
--- forms go through it, including unknown calls, recursive lets and branches.
+branchMerge :: Prefix -> [Prefix] -> Prefix
+branchMerge head@(hNames, hComplete) branches
+  | not hComplete = head
+  | null branches = barrier head
+  | otherwise =
+      let already = Set.fromList (map O.nameId hNames)
+          rems = map (\(ns, _) -> filter (\n -> not (Set.member (O.nameId n) already)) ns) branches
+          commonTwo (x:xr) (y:yr) | O.nameId x == O.nameId y = x : commonTwo xr yr
+          commonTwo _ _ = []
+          prefix = case rems of
+            [] -> []
+            r:rs -> foldl commonTwo r rs
+          sameIds xs ys = map O.nameId xs == map O.nameId ys
+          allComplete = all (\(r, (_, c)) -> sameIds r prefix && c) (zip rems branches)
+      in merge head (prefix, allComplete)
+
 reference :: Map.Map H.Int A.WorkerFunction -> Map.Map H.Int Prefix -> T.XErased -> Prefix
-reference fs local term = case term of
+reference = referenceWith M.empty
+
+referenceWith :: T.Map H.String (H.Int, H.Int) -> Map.Map H.Int A.WorkerFunction -> Map.Map H.Int Prefix -> T.XErased -> Prefix
+referenceWith families fs local term = case term of
   T.XEVar n | Map.member (O.nameId n) fs -> ([], True)
             | otherwise -> Map.findWithDefault ([n], True) (O.nameId n) local
   T.XEAbs _ _ -> ([], True)
@@ -68,18 +85,31 @@ reference fs local term = case term of
   T.XEPrimitive _ -> ([], True)
   T.XEConstructor _ -> ([], True)
   T.XEEvidenceHole _ -> ([], False)
-  T.XELet n rhs body -> reference fs (Map.insert (O.nameId n) (go rhs) local) body
-  T.XELetRec bindings body -> reference fs
+  T.XELet n rhs body -> referenceWith families fs (Map.insert (O.nameId n) (go rhs) local) body
+  T.XELetRec bindings body -> referenceWith families fs
     (foldr (\(n, _) -> Map.insert (O.nameId n) ([], False)) local bindings) body
+  T.XECase subject [] -> barrier (go subject)
   T.XECase subject [T.XErasedAlternative (T.XDefaultPattern binder) body] -> case binder of
     T.Nothing -> go body
-    T.Just n -> reference fs (Map.insert (O.nameId n) (go subject) local) body
-  T.XECase subject _ -> barrier (go subject)
+    T.Just n -> referenceWith families fs (Map.insert (O.nameId n) (go subject) local) body
+  T.XECase subject alts ->
+    let headP = go subject
+        armPrefix (T.XErasedAlternative pat body) =
+          let local' = case pat of
+                T.XConstructorPattern _ fields ->
+                  foldl (\m f -> case f of { T.Just n -> Map.insert (O.nameId n) ([], False) m; T.Nothing -> m }) local fields
+                T.XDefaultPattern (T.Just n) -> Map.insert (O.nameId n) ([], True) local
+                T.XDefaultPattern T.Nothing -> local
+          in referenceWith families fs local' body
+    in if A.isExhaustiveCase families alts
+       then branchMerge headP (map armPrefix alts)
+       else barrier headP
   T.XEApp _ _ -> application term []
   where
-    go = reference fs local
+    go = referenceWith families fs local
     application (T.XEApp f arg) args = application f (arg:args)
-    application (T.XEPrimitive T.PIfThenElse) [condition, _, _] = barrier (go condition)
+    application (T.XEPrimitive T.PIfThenElse) [condition, yes, no] =
+      branchMerge (go condition) [go yes, go no]
     application (T.XEPrimitive T.PSeq) [first, next] = merge (go first) (go next)
     application (T.XEPrimitive p) args
       | fromIntegral (length args) < P.primitiveArity p = ([], True)
@@ -293,7 +323,7 @@ demandFixedChecks = do
         [worker 1 [101] (T.XELet (name 801) unused (var 101)),
          worker 2 [] (call 3 [unused]), worker 3 [301] (T.XEInt 0),
          worker 4 [] (prim T.PSeq [T.XEEvidenceHole 1,unused]),
-         worker 5 [] (prim T.PIfThenElse [T.XEBool False,unused,unused]),
+         worker 5 [] (prim T.PIfThenElse [T.XEEvidenceHole 1,unused,unused]),
          worker 6 [] (T.XEApp (T.XEConstructor "Box") unused),
          worker 7 [] (prim T.PAddInt [unused]),
          worker 8 [] (T.XECase unused [T.XErasedAlternative (T.XDefaultPattern T.Nothing) (T.XEInt 0)]),
@@ -1529,8 +1559,106 @@ staticStringExportChecks = do
   check "topLevelStaticStrings excludes binder shadowed by XConstructorPattern" True
     (IM.null (Codegen.topLevelStaticStrings IS.empty shadowPat))
 
+branchDemandChecks :: IO ()
+branchDemandChecks = do
+  -- 0. Laziness short-circuit: incomplete head never touches branch list.
+  let a = T.XName 1 "a"
+  check "branchEntry never inspects branches when head is incomplete"
+    (observe ([a], False))
+    (observe (actual (A.branchEntry (A.EntryDemand [a] False) (error "unreachable branches"))))
+  let familiesEither = Codegen.familyExhaustiveness [["Left", "Right"], ["A", "B"], ["Nothing", "Just"]]
+      familiesMixed3 = Codegen.familyExhaustiveness [["IntMapNil", "IntMapTip", "IntMapBin"]]
+      x = name 910; y = name 911; p = name 912; q = name 913; b = name 914; n = name 915
+      f1 = name 920; f2 = name 921; f3 = name 922; f4 = name 923; f5 = name 924; f6 = name 925
+      g1 = name 926; h1 = name 927; outer = name 928; inner = name 929
+      orderIds fs fn = map O.nameId (A.entryOrder (M.get O.compareName fn fs))
+      isComp fs fn = A.demandComplete (A.entrySummary (M.get O.compareName fn fs))
+  -- 1. Negative 1: constructor pattern field y blocks lifting outer p (panic-order safety).
+  let neg1 = T.XELet f1 (T.XEAbs x (T.XEAbs p
+        (T.XECase (T.XEVar x)
+          [ T.XErasedAlternative (T.XConstructorPattern "A" [T.Just y]) (prim T.PSeq [T.XEVar y, T.XEVar p]),
+            T.XErasedAlternative (T.XConstructorPattern "B" []) (T.XEVar p)
+          ]))) (T.XEVar f1)
+      fs1 = A.analyzeWithDirect IS.empty IS.empty familiesEither IM.empty neg1
+  check "neg1: constructor field y blocks lifting p" [910] (orderIds fs1 f1)
+  check "neg1: complete is False" False (isComp fs1 f1)
+  -- 2. Negative 2: ordered common prefix rejects unordered {p, q} intersection.
+  let neg2 = T.XELet f2 (T.XEAbs b (T.XEAbs p (T.XEAbs q
+        (prim T.PIfThenElse [T.XEVar b, prim T.PSeq [T.XEVar p, T.XEVar q], prim T.PSeq [T.XEVar q, T.XEVar p]])))) (T.XEVar f2)
+      fs2 = A.analyzeWithDirect IS.empty IS.empty familiesEither IM.empty neg2
+  check "neg2: if b then seq p q else seq q p keeps only [b]" [914] (orderIds fs2 f2)
+  check "neg2: complete is False" False (isComp fs2 f2)
+  -- 3. Negative 3: non-exhaustive XECase does not lift p.
+  let neg3 = T.XELet f3 (T.XEAbs x (T.XEAbs p
+        (T.XECase (T.XEVar x)
+          [T.XErasedAlternative (T.XConstructorPattern "Just" [T.Nothing]) (T.XEVar p)]))) (T.XEVar f3)
+      fs3 = A.analyzeWithDirect IS.empty IS.empty familiesEither IM.empty neg3
+  check "neg3: non-exhaustive case keeps only [x]" [910] (orderIds fs3 f3)
+  check "neg3: complete is False" False (isComp fs3 f3)
+  -- 4. Negative 4: incomplete scrutinee (quotInt) does not penetrate into branches.
+  let neg4 = T.XELet f4 (T.XEAbs n (T.XEAbs p
+        (prim T.PIfThenElse [prim T.PEqInt [prim T.PQuotInt [T.XEInt 1, T.XEVar n], T.XEInt 0], T.XEVar p, T.XEVar p]))) (T.XEVar f4)
+      fs4 = A.analyzeWithDirect IS.empty IS.empty familiesEither IM.empty neg4
+  check "neg4: incomplete quotInt condition keeps only [n]" [915] (orderIds fs4 f4)
+  check "neg4: complete is False" False (isComp fs4 f4)
+  -- 5a. Positive 5a + Expert 2C: ordered common prefix + complete propagation across (if b then p+1 else p+2) + q.
+  let posIf = T.XELet f5 (T.XEAbs b (T.XEAbs p (T.XEAbs q
+        (prim T.PAddInt [prim T.PIfThenElse [T.XEVar b, prim T.PAddInt [T.XEVar p, T.XEInt 1], prim T.PAddInt [T.XEVar p, T.XEInt 2]], T.XEVar q])))) (T.XEVar f5)
+      fs5 = A.analyzeWithDirect IS.empty IS.empty familiesEither IM.empty posIf
+  check "pos5a: (if b then p+1 else p+2) + q lifts [b, p, q]" [914, 912, 913] (orderIds fs5 f5)
+  check "pos5a: complete is True (Expert 2C)" True (isComp fs5 f5)
+  -- 5b. Positive 5b: mixed >=3-constructor ADT (IntMapTree) where familyPlans is empty still gets exhaustive intersection (D5 P0-4).
+  let csMixed = M.fromList H.v_compareString [("IntMapNil",(0,0)), ("IntMapTip",(1,2)), ("IntMapBin",(2,4))]
+      posMixed = T.XELet f6 (T.XEAbs x (T.XEAbs p
+        (T.XECase (T.XEVar x)
+          [ T.XErasedAlternative (T.XConstructorPattern "IntMapNil" []) (prim T.PAddInt [T.XEVar p, T.XEInt 1]),
+            T.XErasedAlternative (T.XConstructorPattern "IntMapTip" [T.Nothing, T.Nothing]) (prim T.PAddInt [T.XEVar p, T.XEInt 2]),
+            T.XErasedAlternative (T.XConstructorPattern "IntMapBin" [T.Nothing, T.Nothing, T.Nothing, T.Nothing]) (prim T.PAddInt [T.XEVar p, T.XEInt 3])
+          ]))) (T.XEVar f6)
+      fs6 = A.analyzeWithDirect IS.empty IS.empty familiesMixed3 IM.empty posMixed
+  check "pos5b: familyPlans drops mixed >=3 ADT" True (M.null (Codegen.familyPlans csMixed [["IntMapNil", "IntMapTip", "IntMapBin"]]))
+  check "pos5b: familyExhaustiveness lifts [x, p] on mixed >=3 ADT" [910, 912] (orderIds fs6 f6)
+  check "pos5b: mixed >=3 ADT complete is True" True (isComp fs6 f6)
+  -- 5c. Positive 5c: ObservedDemand multi-round fixed-point convergence across branches (D5 P0-3).
+  let fixedProg =
+        T.XELet inner (T.XEAbs x (prim T.PAddInt [T.XEVar x, T.XEInt 1]))
+        (T.XELet g1 (T.XEAbs x (T.XEApp (T.XEVar inner) (T.XEVar x)))
+        (T.XELet h1 (T.XEAbs x (T.XEApp (T.XEVar inner) (T.XEVar x)))
+        (T.XELet outer (T.XEAbs b (T.XEAbs p
+          (prim T.PIfThenElse [T.XEVar b, T.XEApp (T.XEVar g1) (T.XEVar p), T.XEApp (T.XEVar h1) (T.XEVar p)])))
+          (T.XEVar outer))))
+      fsFixed = A.analyzeWithDirect IS.empty IS.empty familiesEither IM.empty fixedProg
+  check "pos5c: ObservedDemand re-wakes outer worker across multi-round branch convergence" [914, 912] (orderIds fsFixed outer)
+  -- 5d. Positive 5d: emitDemandedLet + generatePreparedProgramWithFamilies emits zero thunk for strict common branch arg.
+  let csEither = M.fromList H.v_compareString [("Left",(0,1)), ("Right",(1,1))]
+      callProg = T.XELet f5 (T.XEAbs b (T.XEAbs p
+        (T.XECase (T.XEVar b)
+          [ T.XErasedAlternative (T.XConstructorPattern "Left" [T.Nothing]) (prim T.PAddInt [T.XEVar p, T.XEInt 1]),
+            T.XErasedAlternative (T.XConstructorPattern "Right" [T.Nothing]) (prim T.PAddInt [T.XEVar p, T.XEInt 2])
+          ])))
+        (T.XEAbs y (T.XELet q (prim T.PAddInt [T.XEVar y, T.XEInt 1])
+          (T.XEApp (T.XEApp (T.XEVar f5) (T.XEApp (T.XEConstructor "Left") (T.XEInt 0))) (T.XEVar q))))
+      letCaseProg = T.XEAbs x (T.XEAbs y (prim T.PSeq [T.XEVar x,
+        T.XELet q (prim T.PAddInt [T.XEVar y, T.XEInt 1])
+          (T.XECase (T.XEVar x)
+            [ T.XErasedAlternative (T.XConstructorPattern "Left" [T.Nothing]) (prim T.PAddInt [T.XEVar q, T.XEInt 1]),
+              T.XErasedAlternative (T.XConstructorPattern "Right" [T.Nothing]) (prim T.PAddInt [T.XEVar q, T.XEInt 2])
+            ])]))
+  case Codegen.generatePreparedProgramWithFamilies familiesEither True S.empty csEither M.empty callProg of
+    T.Left err -> fail ("branchDemandChecks codegen failed: " ++ H.unpack err)
+    T.Right ((,) _ chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "pos5d: strict branch demand eliminates @mlf.thunk.inline for demanded worker call arg" False
+        ("call ptr @mlf.thunk.inline(" `isInfixOf` ir)
+  case Codegen.generatePreparedProgramWithFamilies familiesEither True S.empty csEither M.empty letCaseProg of
+    T.Left err -> fail ("branchDemandChecks letCaseProg codegen failed: " ++ H.unpack err)
+    T.Right ((,) _ chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "pos5d: emitDemandedLet + families eliminates @mlf.thunk.inline in let-before-exhaustive-case" False
+        ("call ptr @mlf.thunk.inline(" `isInfixOf` ir)
+
 run :: IO ()
-run = staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
