@@ -3,6 +3,10 @@
  * (remset, khash, ST_ARRAY, mlf_completion, MlfRoots, singleTransfer BUSY,
  * direct-slot THUNK, fresh-old >max_obj, active_stacks inline/overflow,
  * BLOCK_TENURED promotion, and v8 inline mlf_nursery_fast bump protocol). */
+#if !defined(_WIN32)
+#define _DEFAULT_SOURCE 1
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "mlf_runtime.h"
 #include "mlf_completion.h"
 #include <gc/gc.h>
@@ -12,6 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 extern void mlf_nursery_collect_for_test(void);
 
@@ -1579,10 +1587,94 @@ static NOINLINE void test22_oldgen_static_unicode_string_indices_verify2(void) {
     }
 }
 
+/* --- Test 23: Scheme B Nursery sizing guard (GC_INITIAL_HEAP_SIZE vs GC_MAXIMUM_HEAP_SIZE vs MLF_NURSERY_MB) --- */
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+#if defined(__SANITIZE_ADDRESS__)
+#define NURSERY_TEST_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define NURSERY_TEST_HAS_ASAN 1
+#else
+#define NURSERY_TEST_HAS_ASAN 0
+#endif
+#else
+#define NURSERY_TEST_HAS_ASAN 0
+#endif
+
+static void check_nursery_sizing_child(const char *init_heap,
+                                       const char *max_heap,
+                                       const char *nursery_mb,
+                                       size_t api_cap_bytes,
+                                       size_t expected_span_bytes,
+                                       const char *label) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed in nursery sizing guard test");
+    if (pid == 0) {
+        unsetenv("MLF_NURSERY");
+        unsetenv("MLF_NURSERY_MB");
+        unsetenv("MLF_NURSERY_BLOCK_KB");
+        unsetenv("MLF_GC_VERIFY");
+        unsetenv("MLF_GC_STATS");
+        unsetenv("GC_PRINT_STATS");
+        unsetenv("GC_INITIAL_HEAP_SIZE");
+        unsetenv("GC_MAXIMUM_HEAP_SIZE");
+        if (init_heap) setenv("GC_INITIAL_HEAP_SIZE", init_heap, 1);
+        if (max_heap) setenv("GC_MAXIMUM_HEAP_SIZE", max_heap, 1);
+        if (nursery_mb) setenv("MLF_NURSERY_MB", nursery_mb, 1);
+        if (api_cap_bytes > 0u) mlf_gc_set_max_heap_bytes(api_cap_bytes);
+        (void)mlf_env_new(1);
+        if (mlf_nursery_span != expected_span_bytes) {
+            fprintf(stderr,
+                    "runtime nursery: %s: expected mlf_nursery_span=%zu, got %zu\n",
+                    label, expected_span_bytes, (size_t)mlf_nursery_span);
+            _exit(91);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    require(waitpid(pid, &status, 0) == pid, "waitpid failed in nursery sizing guard test");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0, label);
+}
+
+static void test23_nursery_sizing_env_guard(void) {
+#if NURSERY_TEST_HAS_ASAN
+    const char *force_asan = getenv("MLF_NURSERY_FORCE_ASAN");
+    if (!force_asan || force_asan[0] != '1') return;
+#endif
+    /* 1. Startup hint GC_INITIAL_HEAP_SIZE alone MUST NOT collapse the default 64 MiB nursery. */
+    check_nursery_sizing_child("8388608", NULL, NULL, 0u,
+                               64u * 1024u * 1024u,
+                               "GC_INITIAL_HEAP_SIZE alone must keep 64 MiB nursery");
+    /* 2. Hard cap GC_MAXIMUM_HEAP_SIZE=8 MiB MUST still scale nursery down to 1 MiB. */
+    check_nursery_sizing_child(NULL, "8388608", NULL, 0u,
+                               1u * 1024u * 1024u,
+                               "GC_MAXIMUM_HEAP_SIZE=8MiB must scale nursery to 1 MiB");
+    /* 3. Hard cap GC_MAXIMUM_HEAP_SIZE=32 MiB MUST scale nursery proportionally to 4 MiB. */
+    check_nursery_sizing_child(NULL, "33554432", NULL, 0u,
+                               4u * 1024u * 1024u,
+                               "GC_MAXIMUM_HEAP_SIZE=32MiB must scale nursery to 4 MiB");
+    /* 4. Hard cap via mlf_gc_set_max_heap_bytes(8 MiB) MUST scale nursery down to 1 MiB. */
+    check_nursery_sizing_child(NULL, NULL, NULL, 8u * 1024u * 1024u,
+                               1u * 1024u * 1024u,
+                               "mlf_gc_set_max_heap_bytes(8MiB) must scale nursery to 1 MiB");
+    /* 5. Explicit MLF_NURSERY_MB MUST retain priority over GC_INITIAL/MAXIMUM_HEAP_SIZE. */
+    check_nursery_sizing_child("8388608", "8388608", "4", 0u,
+                               4u * 1024u * 1024u,
+                               "explicit MLF_NURSERY_MB=4 must take precedence");
+}
+#endif
+
 int main(void) {
     mlf_require_runtime_v9_abi();
-    mlf_register_roots(&g_roots[0], &g_roots[32]);
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
+#if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+    if (!leak_env || leak_env[0] != '1') {
+        test23_nursery_sizing_env_guard();
+    }
+#endif
+    mlf_register_roots(&g_roots[0], &g_roots[32]);
     if (leak_env && leak_env[0] == '1') {
         test21_oldgen_finalizers_bigint_and_khash_upgrade(1);
         puts("runtime oldgen leak stress: 100k BIG_INTEGER and 2k table upgrades finalized cleanly");

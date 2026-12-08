@@ -139,6 +139,7 @@ static inline void mlf_wb_slot(void *owner, MlfValue **slot, MlfValue *val) {
     }
 }
 static int oldgen_enabled;
+static size_t old_pending_max_heap_bytes;
 #define MLF_COMPLETION_WB_SLOT(owner, slot, val) mlf_wb_slot((owner), (slot), (val))
 #include "mlf_completion.h"
 static void gc_register_layout(void);
@@ -1348,12 +1349,23 @@ static void nursery_init(void) {
         long parsed = strtol(mb_env, NULL, 10);
         if (parsed >= 1 && parsed <= 128) mb = (size_t)parsed;
     } else {
-        /* Scale the default nursery proportionally (1/8 of the initial heap,
-         * matching 64 MiB / 512 MiB) when the caller explicitly constrains
-         * the initial or maximum heap budget. */
-        size_t heap_bytes = oldgen_enabled ? old_initial_heap_bytes : GC_get_heap_size();
-        if (heap_bytes > 0 && heap_bytes < 512u * 1024u * 1024u) {
-            size_t scaled_mb = heap_bytes / (8u * 1024u * 1024u);
+        /* Scale the default nursery proportionally (1/8 of the hard heap cap,
+         * matching 64 MiB / 512 MiB) only when the caller enforces an explicit
+         * maximum heap cap (GC_MAXIMUM_HEAP_SIZE or mlf_gc_set_max_heap_bytes).
+         * A startup size hint (GC_INITIAL_HEAP_SIZE alone) must not collapse
+         * the default 64 MiB nursery. */
+        size_t max_heap_bytes = oldgen_enabled ? old_max_heap_bytes : old_pending_max_heap_bytes;
+        if (!oldgen_enabled) {
+            const char *max_env = getenv("GC_MAXIMUM_HEAP_SIZE");
+            if (max_env && max_env[0]) {
+                size_t parsed = old_parse_size_env(max_env);
+                if (parsed > 0u && (max_heap_bytes == 0u || parsed < max_heap_bytes)) {
+                    max_heap_bytes = parsed;
+                }
+            }
+        }
+        if (max_heap_bytes > 0u && max_heap_bytes < 512u * 1024u * 1024u) {
+            size_t scaled_mb = max_heap_bytes / (8u * 1024u * 1024u);
             if (scaled_mb < 1u) scaled_mb = 1u;
             if (scaled_mb < mb) mb = scaled_mb;
         }
@@ -2700,8 +2712,6 @@ static void old_pre_major_gc_hook(void) {
 static void old_oom_hook(const char *msg) {
     fail(msg);
 }
-
-static size_t old_pending_max_heap_bytes;
 
 static void oldgen_setup_hooks(int verify_level) {
     OldGenHooks hooks;
