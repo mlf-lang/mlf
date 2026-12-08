@@ -14,7 +14,13 @@ module Bootstrap.X.Pretty where {
   name (XName i hint) = (hint ++ ("_" ++ showInt i));
   parenthesize condition s = if condition then ("(" ++ (s ++ ")")) else s;
   prettyType :: XType -> String;
-  prettyType t = typeAt 0 t;
+  prettyType t =
+    case t of {
+      XVar a -> variable a;
+      XBot -> "bot";
+      XCon c [] -> c;
+      _ -> concatStringList (typeChunks 0 t [])
+    };
   typeAt :: Int -> XType -> String;
   typeAt p t =
     case t of {
@@ -95,7 +101,7 @@ module Bootstrap.X.Pretty where {
   maybeName Nothing = "_";
   maybeName (Just n) = name n;
   -- Exact canonical chunks for consumers that compose text summaries.
-  -- The ordinary formatting functions above remain independent byte oracles.
+  -- typeAt and the ordinary formatting functions above remain independent byte oracles.
   nameChunks (XName identity hint) rest = (:) hint ((:) "_" ((:) (showInt identity) rest));
   maybeNameChunks Nothing rest = (:) "_" rest;
   maybeNameChunks (Just value) rest = nameChunks value rest;

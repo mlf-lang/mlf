@@ -4908,6 +4908,7 @@ main = do
   FingerprintPageChecks.run
   manualSurvivorDemand
   declarationMergeAndPrettyChecks
+  prettyTypeEquivalenceChecks
   identifierTailChecks
   reviewBoundaryChecks
   permissionMemoPages
@@ -5138,3 +5139,33 @@ bitstreamDirectReaderChecks = do
     T.Left message -> check "direct IO section padding check rejects nonzero padding"
       "nonzero binary section padding" (H.unpack message)
     T.Right _ -> fail "expected nonzero binary section padding error"
+
+prettyTypeEquivalenceChecks :: IO ()
+prettyTypeEquivalenceChecks = do
+  let v0 = T.XTyVar 0
+      vPos = T.XTyVar 42
+      vNeg = T.XTyVar (-7)
+      vMin = T.XTyVar (-9223372036854775808)
+      intT = T.XCon (H.literal "Int") []
+      eitherT a b = T.XCon (H.literal "Either") [a, b]
+      samples =
+        [ T.XVar v0
+        , T.XVar vPos
+        , T.XVar vNeg
+        , T.XVar vMin
+        , T.XBot
+        , T.XBotKind (T.KArrow T.Star (T.KArrow T.Star T.Star))
+        , intT
+        , eitherT (T.XVar vPos) (T.XArrow (T.XVar vNeg) intT)
+        , T.XApply (T.XApply (T.XVar v0) (T.XArrow intT intT)) (eitherT T.XBot intT)
+        , T.XArrow (T.XArrow (T.XVar v0) (T.XVar vPos)) (T.XArrow (T.XVar vNeg) T.XBot)
+        , T.XForall v0 T.XBot (T.XArrow (T.XVar v0) (T.XVar v0))
+        , T.XForall vPos (T.XArrow intT (T.XVar vNeg))
+            (T.XForall vMin T.XBot (eitherT (T.XVar vPos) (T.XVar vMin)))
+        , T.XArrow
+            (T.XForall v0 (T.XBotKind T.Star) (T.XApply (T.XVar v0) intT))
+            (T.XCon (H.literal "Tuple") [T.XArrow intT T.XBot, T.XApply (T.XVar vPos) (T.XVar vNeg)])
+        ]
+  forM_ samples $ \ty ->
+    check "prettyType matches independent typeAt 0 byte oracle across all 9 XType forms"
+      (H.unpack (Pretty.typeAt 0 ty)) (H.unpack (Pretty.prettyType ty))
