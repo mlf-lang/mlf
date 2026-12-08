@@ -1487,8 +1487,50 @@ cprResultChecks = do
   check "R.planWithRoots admits explicitly requested extraRoots" True
     (M.member O.compareName (name 130) planExtra)
 
+staticStringExportChecks :: IO ()
+staticStringExportChecks = do
+  let sName = name 900
+      fName = name 901
+      xName = name 902
+      -- Worker forces static string s BEFORE parameter x via PSeq (tests P0-1 NoStaticBindings upgrade + P0-2 staticWhnf non-truncation).
+      fBody = T.XEAbs xName (prim T.PSeq [T.XEVar sName, T.XEVar xName])
+      prog = T.XELet sName (T.XEString "abcdef") (T.XELet fName fBody (T.XEVar fName))
+      cs = M.empty
+      plans = M.empty
+  case Codegen.generatePreparedProgramWithDirect B.NoStaticBindings "mlf_crate_test" [(0, fName)] False S.empty cs plans prog of
+    T.Left err -> fail ("staticStringExportChecks failed: " ++ H.unpack err)
+    T.Right ((,,,) _ llvm exported _) -> do
+      let ir = unlines (map H.unpack llvm)
+      check "NoStaticBindings upgrades for top-level static strings and exports DirectWorkerExport with strict_order=[0]"
+        [(0, 1, [0])]
+        (map (\e -> (Codegen.directExportSlot e, Codegen.directExportArity e, Codegen.directExportStrictOrder e)) exported)
+      check "static string direct worker emits public wrapper without closure capture" True
+        ("define ptr @mlf_crate_test_w_0(" `isInfixOf` ir &&
+         not ("call ptr @mlf_closure(" `isInfixOf` ir) &&
+         not ("call ptr @mlf.closure.inline(" `isInfixOf` ir))
+  -- Top-level XELetRec static string skips mlf_hole / mlf_fill (P1-3).
+  let recProg = T.XELetRec [(sName, T.XEString "rec-lit"), (fName, fBody)] (T.XEVar fName)
+  case Codegen.generatePreparedProgramWithDirect B.NoStaticBindings "mlf_crate_rec" [(0, fName)] False S.empty cs plans recProg of
+    T.Left err -> fail ("staticStringExportChecks XELetRec failed: " ++ H.unpack err)
+    T.Right ((,,,) _ llvm exported _) -> do
+      let ir = unlines (map H.unpack llvm)
+      check "XELetRec top-level static string exports direct worker with strict_order=[0]"
+        [(0, 1, [0])]
+        (map (\e -> (Codegen.directExportSlot e, Codegen.directExportArity e, Codegen.directExportStrictOrder e)) exported)
+      check "XELetRec top-level static string skips mlf_hole and mlf_fill" False
+        ("call ptr @mlf_hole(" `isInfixOf` ir || "call void @mlf_fill(" `isInfixOf` ir)
+  -- Shadowed binder in XEAbs / XConstructorPattern must NOT be treated as unique top-level static string (P1-3).
+  let shadowAbs = T.XELet sName (T.XEString "outer") (T.XEApp (T.XEAbs sName (T.XEVar sName)) (T.XEString "inner"))
+      shadowPat = T.XELet sName (T.XEString "outer")
+        (T.XECase (T.XEApp (T.XEConstructor "Just") (T.XEString "inner"))
+          [T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just sName]) (T.XEVar sName)])
+  check "topLevelStaticStrings excludes binder shadowed by XEAbs" True
+    (IM.null (Codegen.topLevelStaticStrings IS.empty shadowAbs))
+  check "topLevelStaticStrings excludes binder shadowed by XConstructorPattern" True
+    (IM.null (Codegen.topLevelStaticStrings IS.empty shadowPat))
+
 run :: IO ()
-run = cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
