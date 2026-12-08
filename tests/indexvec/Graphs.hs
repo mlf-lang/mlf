@@ -4841,6 +4841,54 @@ manualSurvivorDemand = do
     check "manual graph checks the surviving name" (Left "surviving name demanded") =<< observe memo live
     check "manual graph leaves disconnected names lazy" (Right True) =<< observe memo unused
 
+declarationMergeAndPrettyChecks = do
+  let dBox = T.DataDecl "Box" ["a"] [T.ConstructorDecl "Box" [T.Parameter "a"]]
+      dBoxStar = T.DataDeclK "Box" [("a", T.Star)] [T.ConstructorDecl "Box" [T.Parameter "a"]]
+      dBoxArrow = T.DataDeclK "Box" [("a", T.KArrow T.Star T.Star)] [T.ConstructorDecl "Box" [T.Parameter "a"]]
+      dPair = T.DataDecl "Pair" ["a", "b"] [T.ConstructorDecl "Pair" [T.Parameter "a", T.Parameter "b"]]
+      dAlpha = T.DataDecl "Alpha" [] [T.ConstructorDecl "Alpha" []]
+  check "normalized DataDecl matches DataDeclK Star" True (Separate.sameDeclarationLayout dBox dBoxStar)
+  check "DataDecl rejects DataDeclK arrow kind" False (Separate.sameDeclarationLayout dBox dBoxArrow)
+  let initState = (Separate.declarationIndex [dPair], [dPair])
+  case Separate.mergeDeclarationIndexed initState dBox of
+    T.Left why -> fail (H.unpack why)
+    T.Right s1 -> case Separate.mergeDeclarationIndexed s1 dBoxStar of
+      T.Left why -> fail (H.unpack why)
+      T.Right s2 -> case Separate.mergeDeclarationIndexed s2 dAlpha of
+        T.Left why -> fail (H.unpack why)
+        T.Right (_, revDecls) ->
+          check "indexed merge preserves insertion order" ["Pair", "Box", "Alpha"]
+            (map (H.unpack . Data.datatypeName) (reverse revDecls))
+  case Separate.mergeDeclarationIndexed (Separate.declarationIndex [dBox], [dBox]) dBoxArrow of
+    T.Left msg -> check "indexed merge rejects conflicting layout" "conflicting module datatype: Box" (H.unpack msg)
+    T.Right _ -> fail "conflicting DataDeclK should fail"
+  case Separate.mergeDeclarationIndexed (Separate.declarationIndex [dBox, dBox], [dBox, dBox]) dBox of
+    T.Left msg -> check "indexed merge rejects pre-existing duplicate" "conflicting module datatype: Box" (H.unpack msg)
+    T.Right _ -> fail "pre-existing duplicate in starting list should fail"
+  let escapeRef s = concatMap (\c -> case c of
+        '"' -> "\\\""
+        '\\' -> "\\\\"
+        '\n' -> "\\n"
+        '\r' -> "\\r"
+        '\t' -> "\\t"
+        _ -> let code = fromEnum c in
+             if code < 32 || code == 127 then "\\" ++ show code ++ "\\&" else [c]) s
+      prettySamples =
+        [ "", "plainAscii_123", "\"", "\\", "\n\r\t\0\31\127"
+        , "a\"b\\c\nd\re\tf\0g\127h", "αβγ_λ_中文_end", "head\"mid\\tail\n"
+        , [toEnum code | code <- [0..256]]
+        ]
+  forM_ prettySamples $ \raw -> do
+    let text = H.literal raw
+    check ("prettyString matches reference on " ++ show (take 16 raw))
+      ("\"" ++ escapeRef raw ++ "\"") (H.unpack (Pretty.prettyString text))
+    check ("escapeFrom 0 matches reference on " ++ show (take 16 raw))
+      (escapeRef raw) (H.unpack (Pretty.escapeFrom text 0))
+    let mid = length raw `div` 2
+    check ("escapeFrom mid matches reference on " ++ show (take 16 raw))
+      (escapeRef (drop mid raw)) (H.unpack (Pretty.escapeFrom text (fromIntegral mid)))
+
+
 main = do
   extendedDeclarationRows
   OptimizationCrates.run
@@ -4852,6 +4900,7 @@ main = do
   OptimizationMetadata.run
   FingerprintPageChecks.run
   manualSurvivorDemand
+  declarationMergeAndPrettyChecks
   reviewBoundaryChecks
   permissionMemoPages
   recursiveArgumentChecks

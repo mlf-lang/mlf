@@ -1838,7 +1838,17 @@ module Bootstrap.CrateArtifact where {
   linkFragmentWithContexts contexts allowedLayouts allowedSymbols ownSchemes state fragment =
     mapEither fst (linkFragmentWithSpine contexts allowedLayouts allowedSymbols ownSchemes state
       (Left "ordinary fragment linking has no composition receipt") fragment);
-  linkFragmentWithSpine contexts allowedLayouts allowedSymbols ownSchemes (FragmentState serial available bodies allData groups) proof ((,) fragment encoded) =
+  linkFragmentWithSpine contexts allowedLayouts allowedSymbols ownSchemes state@(FragmentState _ _ _ allData _) proof fragment = do {
+    result <- linkFragmentWithSpineIndexed contexts allowedLayouts allowedSymbols ownSchemes
+      ((,,) M.empty (Separate.declarationIndex allData) (reverse allData)) state proof fragment;
+    case result of {
+      (,,) ((,,) _ _ revData) (FragmentState serial available bodies _ groups) nextProof ->
+        Right ((,) (FragmentState serial available bodies (reverse revData) groups) nextProof)
+    }
+  };
+  linkFragmentWithSpineIndexed contexts allowedLayouts allowedSymbols ownSchemes
+      ((,,) validatedLayouts dataIndex revData)
+      (FragmentState serial available bodies _ groups) proof ((,) fragment encoded) =
     do {
       let {
         recorded = Separate.objectInterface fragment
@@ -1871,19 +1881,34 @@ module Bootstrap.CrateArtifact where {
             };
             ensure (sameDeclarations ds (Separate.unitData recorded))
               "inference fragment datatype context mismatch";
-            traverseEither
-              (\declaration ->
-                 case M.lookup compareString (D.datatypeName declaration) allowedLayouts of {
-                   Nothing ->
-                     Left
-                       ("inference fragment has an undeclared datatype: " ++
-                        D.datatypeName declaration);
-                   Just actual ->
-                     ensure (eqString (D.prettyDeclaration declaration) (fst actual))
-                       ("inference fragment datatype layout mismatch: " ++
-                        D.datatypeName declaration)
-                 })
-              ds;
+            nextValidated <-
+              foldEither
+                (\seen declaration ->
+                   let { name = D.datatypeName declaration } in
+                   case M.lookup compareString name seen of {
+                     Just prev ->
+                       if Separate.sameDeclarationLayout prev declaration
+                       then Right seen
+                       else case M.lookup compareString name allowedLayouts of {
+                         Nothing -> Left ("inference fragment has an undeclared datatype: " ++ name);
+                         Just actual -> do {
+                           ensure (eqString (D.prettyDeclaration declaration) (fst actual))
+                             ("inference fragment datatype layout mismatch: " ++ name);
+                           Right seen
+                         }
+                       };
+                     Nothing ->
+                       case M.lookup compareString name allowedLayouts of {
+                         Nothing -> Left ("inference fragment has an undeclared datatype: " ++ name);
+                         Just actual -> do {
+                           ensure (eqString (D.prettyDeclaration declaration) (fst actual))
+                             ("inference fragment datatype layout mismatch: " ++ name);
+                           Right (M.insert compareString name declaration seen)
+                         }
+                       }
+                   })
+                validatedLayouts
+                ds;
             ensure
               (eqString
                  (case encoded of {
@@ -1951,16 +1976,17 @@ module Bootstrap.CrateArtifact where {
                       }
                     }
                   };
-                  combined <- foldEither Separate.mergeDeclaration allData ds;
+                  merged <- foldEither Separate.mergeDeclarationIndexed ((,) dataIndex revData) ds;
                   let {
                     newBindings =
                       M.fromList compareString
                         (map (\((,) n ty) -> (,) (X.nameHint n) ((,) n ty)) own)
                   };
-                  Right ((,)
+                  Right ((,,)
+                    ((,,) nextValidated (fst merged) (snd merged))
                     (FragmentState next (M.union compareString newBindings available)
                        ((:) linked bodies)
-                       combined
+                       []
                        (Set.insert compareString (Separate.unitName recorded) groups)) nextProof)
                 }
             }
@@ -2002,17 +2028,24 @@ module Bootstrap.CrateArtifact where {
         ownSchemes = M.fromList compareString (crateBindings iface)
       };
       let { contexts = Checked.contextPool (map Separate.objectContext fragments) };
-      linked <- foldEither (\((,) current proof) fragment ->
-        linkFragmentWithSpine contexts allowedLayouts allowedSymbols ownSchemes current proof fragment
-      ) ((,) state initialProof) (snd prepared);
-      let { after = fst linked };
+      let { initialData = fragmentData state };
+      linked <- foldEither (\((,,) cache current proof) fragment ->
+        linkFragmentWithSpineIndexed contexts allowedLayouts allowedSymbols ownSchemes cache current proof fragment
+      ) ((,,) ((,,) M.empty (Separate.declarationIndex initialData) (reverse initialData)) state initialProof) (snd prepared);
+      let {
+        after = case linked of {
+          (,,) ((,,) _ _ revData) (FragmentState serial available bodies _ groups) _ ->
+            FragmentState serial available bodies (reverse revData) groups
+        };
+        finalProof = case linked of { (,,) _ _ proof -> proof }
+      };
       let {
         own =
           filter (\n -> not (Set.member compareString n before)) (M.keys (fragmentBindings after))
       };
       ensure (eqList eqString (sortStrings own) (sortStrings (map fst (crateBindings iface))))
         "crate object declaration inventory mismatch";
-      Right ((,) after (snd linked))
+      Right ((,) after finalProof)
     };
   selectFragmentClosure selected present fragments = do {
     result <- foldEither (\((,) needed chosen) pair -> let {
@@ -2070,17 +2103,24 @@ module Bootstrap.CrateArtifact where {
       uniqueNames "crate fragment binding" (concatMap (compose (map fst) (compose Separate.unitBindings Separate.objectInterface)) fragments);
       ensure (sameSchemes (concatMap (compose Separate.unitBindings Separate.objectInterface) fragments) (crateBindings iface))
         "crate object declaration inventory mismatch";
-      linked <- foldEither (\((,) current proof) fragment ->
-        linkFragmentWithSpine contexts allowedLayouts allowedSymbols ownSchemes current proof fragment
-      ) ((,) state initialProof) chosen;
-      let { after = fst linked };
+      let { initialData = fragmentData state };
+      linked <- foldEither (\((,,) cache current proof) fragment ->
+        linkFragmentWithSpineIndexed contexts allowedLayouts allowedSymbols ownSchemes cache current proof fragment
+      ) ((,,) ((,,) M.empty (Separate.declarationIndex initialData) (reverse initialData)) state initialProof) chosen;
+      let {
+        after = case linked of {
+          (,,) ((,,) _ _ revData) (FragmentState serial available bodies _ groups) _ ->
+            FragmentState serial available bodies (reverse revData) groups
+        };
+        finalProof = case linked of { (,,) _ _ proof -> proof }
+      };
       let {
         own =
           filter (\n -> not (Set.member compareString n before)) (M.keys (fragmentBindings after))
       };
       ensure (eqList eqString (sortStrings own) (sortStrings (concatMap (compose (map fst) (compose Separate.unitBindings (compose Separate.objectInterface fst))) chosen)))
         "crate object declaration inventory mismatch";
-      Right ((,) after (snd linked))
+      Right ((,) after finalProof)
     };
   entrySignatures entry bindings =
     filter
@@ -4749,21 +4789,51 @@ module Bootstrap.CrateArtifact where {
     Right ((,) linked (Left "open fragment linking requires final program composition check"))
   };
   linkIndexedCrate (OpenIndex ids rows _ crates) chosen layouts
-      starting@(FragmentState _ available _ _ _) iface = do {
+      starting@(FragmentState _ available _ allData _) iface = do {
     let { units = M.findWithDefault compareString [] (crateId iface) crates;
           selected = case chosen of { Nothing -> units; Just wanted -> filter (\i -> IS.member (V.toInt i) wanted) units };
-          current = IM.fromList (mapMaybe (\((,) name binding) -> case M.lookup compareString name ids of { Nothing -> Nothing; Just d -> Just ((,) (V.toInt d) binding) }) (M.toList available)) };
-    result <- foldEither (\state i -> linkOpenFragment layouts state (V.at rows i)) ((,) current starting) selected;
-    Right (snd result)
+          current = IM.fromList (mapMaybe (\((,) name binding) -> case M.lookup compareString name ids of { Nothing -> Nothing; Just d -> Just ((,) (V.toInt d) binding) }) (M.toList available));
+          initialCache = (,,) M.empty (Separate.declarationIndex allData) (reverse allData) };
+    result <- foldEither (\state i -> linkOpenFragmentIndexed layouts state (V.at rows i)) ((,,) current initialCache starting) selected;
+    case result of {
+      (,,) _ ((,,) _ _ revData) (FragmentState serial finalAvailable bodies _ groups) ->
+        Right (FragmentState serial finalAvailable bodies (reverse revData) groups)
+    }
   };
-  linkOpenFragment allowedLayouts ((,) indexed (FragmentState serial available bodies allData groups))
+  linkOpenFragment allowedLayouts ((,) indexed state@(FragmentState _ _ _ allData _)) fragment = do {
+    result <- linkOpenFragmentIndexed allowedLayouts
+      ((,,) indexed ((,,) M.empty (Separate.declarationIndex allData) (reverse allData)) state) fragment;
+    case result of {
+      (,,) updated ((,,) _ _ revData) (FragmentState serial available bodies _ groups) ->
+        Right ((,) updated (FragmentState serial available bodies (reverse revData) groups))
+    }
+  };
+  linkOpenFragmentIndexed allowedLayouts
+      ((,,) indexed ((,,) validatedLayouts dataIndex revData) (FragmentState serial available bodies _ groups))
       (IndexedFragment group fragment parameters members) = do {
     ensure (not (Set.member compareString group groups)) "duplicate crate inference fragment";
     let { ds = Open.declarations (Open.context fragment) };
-    mapM_ (\d -> case M.lookup compareString (D.datatypeName d) allowedLayouts of {
-      Nothing -> Left ("open fragment has undeclared datatype: " ++ D.datatypeName d);
-      Just expected -> ensure (eqString (D.prettyDeclaration d) (fst expected)) "open fragment datatype layout mismatch"
-    }) ds;
+    nextValidated <- foldEither (\seen d ->
+      let { name = D.datatypeName d } in
+      case M.lookup compareString name seen of {
+        Just prev ->
+          if Separate.sameDeclarationLayout prev d
+          then Right seen
+          else case M.lookup compareString name allowedLayouts of {
+            Nothing -> Left ("open fragment has undeclared datatype: " ++ name);
+            Just expected -> do {
+              ensure (eqString (D.prettyDeclaration d) (fst expected)) "open fragment datatype layout mismatch";
+              Right seen
+            }
+          };
+        Nothing -> case M.lookup compareString name allowedLayouts of {
+          Nothing -> Left ("open fragment has undeclared datatype: " ++ name);
+          Just expected -> do {
+            ensure (eqString (D.prettyDeclaration d) (fst expected)) "open fragment datatype layout mismatch";
+            Right (M.insert compareString name d seen)
+          }
+        }
+      }) validatedLayouts ds;
     replacements <- traverseEither (\((,) d ((,) n ty)) -> case IM.lookup (V.toInt d) indexed of {
       Nothing -> Left ("unresolved crate symbol: " ++ X.nameHint n);
       Just ((,) actual expected) -> do {
@@ -4778,9 +4848,10 @@ module Bootstrap.CrateArtifact where {
         ensure (all (\entry -> not (IM.member (V.toInt (fst entry)) indexed)) provided) "duplicate crate symbol";
         let { updated = foldlStrict (\table ((,) d binding) -> IM.insert (V.toInt d) binding table) indexed provided;
           added = M.fromList compareString (map (\((,) n ty) -> (,) (X.nameHint n) ((,) n ty)) exports) };
-        combined <- foldEither Separate.mergeDeclaration allData ds;
-        Right ((,) updated (FragmentState next (M.union compareString added available) ((:) linked bodies)
-          combined (Set.insert compareString group groups)))
+        merged <- foldEither Separate.mergeDeclarationIndexed ((,) dataIndex revData) ds;
+        Right ((,,) updated ((,,) nextValidated (fst merged) (snd merged))
+          (FragmentState next (M.union compareString added available) ((:) linked bodies)
+            [] (Set.insert compareString group groups)))
       }
     }
   };
