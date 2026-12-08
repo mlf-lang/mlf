@@ -306,11 +306,11 @@ intBitwiseInline = H.withScratch (\directory -> do
       ]
  writeFile sourcePath program
  (,,) iCode iOut iErr <- capture directory [compiler, "--run", sourcePath] ""
- iDiag <- sourceDiagnostics directory iErr
- H.assert (iCode == 0 && eqString iDiag "" && S.length (O.lines iOut) == 264) ("bitwise interpreter probe failed: " ++ showInt iCode ++ iDiag)
+ iDiag <- sourceDiagnostics directory (directory ++ "/err")
+ H.assert (iCode == 0 && eqString iDiag "" && S.length (O.nonempty (O.lines iOut)) == 264) ("bitwise interpreter probe failed: " ++ showInt iCode ++ iErr)
  (,,) eCode llOut eErr <- capture directory [compiler, "--emit-llvm-gc", sourcePath] ""
- eDiag <- sourceDiagnostics directory eErr
- H.assert (eCode == 0 && eqString eDiag "") ("bitwise LLVM emit failed: " ++ eDiag)
+ eDiag <- sourceDiagnostics directory (directory ++ "/err")
+ H.assert (eCode == 0 && eqString eDiag "") ("bitwise LLVM emit failed: " ++ eErr)
  O.require (H.contains "icmp ult i64" llOut && H.contains "xor i64" llOut && H.contains "lshr i64" llOut && H.contains "@llvm.ctlz.i64" llOut && H.contains "@llvm.cttz.i64" llOut && H.contains "@llvm.ctpop.i64" llOut) "missing inlined bitwise/shift/unsignedLt/bitcount LLVM instructions"
  let llPath = directory ++ "/probe.ll"
  let binPath = directory ++ "/probe"
@@ -325,8 +325,8 @@ intBitwiseInline = H.withScratch (\directory -> do
   let errBin = directory ++ "/neg-" ++ op
   writeFile errSrc ("-- mlf:syntax mlf-haskell-v1\nmodule Main where\nimport MLF.Primitive\nmain :: IO ()\nmain = printInt (" ++ op ++ " (readInt \"1\") (readInt \"-1\"))\n")
   (,,) ec eo ee <- capture directory [compiler, "--emit-llvm-gc", errSrc] ""
-  ed <- sourceDiagnostics directory ee
-  H.assert (ec == 0 && eqString ed "") ("negative shift emit failed: " ++ op ++ ed)
+  ed <- sourceDiagnostics directory (directory ++ "/err")
+  H.assert (ec == 0 && eqString ed "") ("negative shift emit failed: " ++ op ++ ee)
   writeFile errLl eo
   O.run "" (S.append (O.words "clang -O2 -std=c11 -Wno-override-module -Iruntime") (S.append ["runtime/mlf_runtime.c", errLl] (S.append libraries ["-o", errBin])))
   (,,) rc ro re <- capture directory [errBin] ""

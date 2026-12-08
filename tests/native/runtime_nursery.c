@@ -1438,6 +1438,9 @@ int main(void) {
     test17_string_static_inline_promotion_and_io();
     test18_uninit_tail_zero_and_prefetch_ring();
     test19_abi_v9_bit3_displacement_and_compact_closures();
+#if defined(MLF_ALLOCATION_AUDIT)
+    require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
+#endif
     puts("runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed");
     return 0;
 }
