@@ -828,6 +828,7 @@
         "test_runtime_direct_prim_ctor_dispatch",
         "test_runtime_static_roots_and_null_env_closures",
         "test_runtime_nursery_poison_guard_and_inline_bump",
+        "test_runtime_oldgen_precise_mark_sweep_and_rollback",
         "test_inline_int_bitwise_shift_unsigned_lt_and_bit_counts",
         "test_abi_v9_bit3_whnf_compact_closure_and_inline_bump_parity",
         "test_runtime_state_actions_preserve_laziness_and_roots",

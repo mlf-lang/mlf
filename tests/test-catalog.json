@@ -3559,6 +3559,34 @@
       }
     },
     {
+      "id": "harness/runtime-oldgen-precise-mark-sweep-and-rollback",
+      "unit": "harness",
+      "name": "runtime oldgen precise mark-sweep and rollback",
+      "group": "code-generation",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_runtime_oldgen_precise_mark_sweep_and_rollback"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
       "id": "harness/inline-int-bitwise-shift-unsigned-lt-and-bit-counts",
       "unit": "harness",
       "name": "inline int bitwise shift unsigned-lt and bit-count parity",

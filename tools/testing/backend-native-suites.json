@@ -124,6 +124,7 @@
       "native-runtime/st",
       "native-runtime/allocation",
       "native-runtime/nursery",
+      "native-runtime/oldgen",
       "native-runtime/byte-array-equal",
       "native-runtime/utf8-length",
       "native-runtime/string-concat",
@@ -509,6 +510,7 @@
       "windows-runtime/reproducible-c-and-llvm",
       "windows-runtime/llvm-win64-musttail",
       "windows-runtime/nursery",
+      "windows-runtime/oldgen",
       "windows-runtime/path-guards",
       "windows-runtime/compact-gc"
     ],
