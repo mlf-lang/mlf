@@ -179,11 +179,62 @@ module Bootstrap.X.Pretty where {
     XConstructorPattern c ns -> (:) c (separatedTail " " (\n tail -> maybeNameChunks n tail) ns rest);
     XDefaultPattern n -> maybeNameChunks n rest
   };
+  prettyStringFirstEscape :: String -> Int -> Int -> Int;
+  prettyStringFirstEscape s limit i =
+    if (i >= limit)
+    then limit
+    else let { c = stringCodeAt s i } in
+      seq c
+        (if ((c < 32) || ((c == 34) || ((c == 92) || (c == 127))))
+         then i
+         else prettyStringFirstEscape s limit (i + 1));
+  escapeFromRevLoop :: String -> Int -> Int -> [] String -> [] String;
+  escapeFromRevLoop s limit start acc =
+    if (start >= limit)
+    then acc
+    else let { next = prettyStringFirstEscape s limit start } in
+      seq next
+        (let {
+           accWithPrefix =
+             if (next > start)
+             then (:) (stringSlice s start (next - start)) acc
+             else acc
+         } in
+         if (next >= limit)
+         then accWithPrefix
+         else let {
+                escaped = escapeScalar (stringCodeAt s next);
+                nextAcc = (:) escaped accWithPrefix
+              } in
+              seq nextAcc (escapeFromRevLoop s limit (next + 1) nextAcc));
   prettyString :: String -> String;
-  prettyString s = ("\"" ++ (escapeFrom s 0 ++ "\""));
+  prettyString s =
+    let {
+      limit = stringLength s;
+      first = prettyStringFirstEscape s limit 0
+    } in
+    if (first == limit)
+    then concatStringList ((:) "\"" ((:) s ((:) "\"" [])))
+    else let {
+           prefix = if (first > 0) then (:) (stringSlice s 0 first) ((:) "\"" []) else (:) "\"" [];
+           escaped = escapeScalar (stringCodeAt s first);
+           acc = (:) escaped prefix
+         } in
+         seq acc (concatStringList (L.reverse ((:) "\"" (escapeFromRevLoop s limit (first + 1) acc))));
   escapeFrom :: String -> Int -> String;
   escapeFrom s i =
-    if (i >= stringLength s) then "" else (escapeScalar (stringCodeAt s i) ++ escapeFrom s (i + 1));
+    let { limit = stringLength s } in
+    if (i >= limit)
+    then ""
+    else let { first = prettyStringFirstEscape s limit i } in
+      if (first == limit)
+      then if (i == 0) then s else stringSlice s i (limit - i)
+      else let {
+             prefix = if (first > i) then (:) (stringSlice s i (first - i)) [] else [];
+             escaped = escapeScalar (stringCodeAt s first);
+             acc = (:) escaped prefix
+           } in
+           seq acc (concatStringList (L.reverse (escapeFromRevLoop s limit (first + 1) acc)));
   escapeScalar :: Int -> String;
   escapeScalar c =
     if (c == 34)

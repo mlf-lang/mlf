@@ -1707,11 +1707,48 @@ module Bootstrap.Separate where {
         };
       _ -> (,) [] term
     };
+  sameDeclarationBinder :: (,) String Kind -> (,) String Kind -> Bool;
+  sameDeclarationBinder ((,) n1 k1) ((,) n2 k2) = eqString n1 n2 && eqKind k1 k2;
+  -- Normalized structural equality matching D.prettyDeclaration (which prints
+  -- normalized D.datatypeBinders so DataDecl and DataDeclK with Star kinds are
+  -- identical), falling back to D.prettyDeclaration on structural mismatch.
+  sameDeclarationLayout :: DataDecl -> DataDecl -> Bool;
+  sameDeclarationLayout a b =
+    (eqString (D.datatypeName a) (D.datatypeName b) &&
+     eqList sameDeclarationBinder (D.datatypeBinders a) (D.datatypeBinders b) &&
+     eqList SourceEquality.eqConstructorDecl (D.datatypeConstructors a) (D.datatypeConstructors b)) ||
+    eqString (D.prettyDeclaration a) (D.prettyDeclaration b);
+  -- Index existing declarations by name: Just d if unique, Nothing if duplicates
+  -- already existed (matching mergeDeclaration's conflict rule).
+  declarationIndex :: [] DataDecl -> Map String (Maybe DataDecl);
+  declarationIndex declarations =
+    foldlStrict
+      (\table d ->
+         let { name = D.datatypeName d } in
+         case M.lookup compareString name table of {
+           Nothing -> M.insert compareString name (Just d) table;
+           Just _ -> M.insert compareString name Nothing table
+         })
+      M.empty
+      declarations;
+  mergeDeclarationIndexed :: (,) (Map String (Maybe DataDecl)) ([] DataDecl) ->
+                             DataDecl -> Either String ((,) (Map String (Maybe DataDecl)) ([] DataDecl));
+  mergeDeclarationIndexed ((,) table revDeclarations) d =
+    let { name = D.datatypeName d } in
+    case M.lookup compareString name table of {
+      Nothing ->
+        Right ((,) (M.insert compareString name (Just d) table) ((:) d revDeclarations));
+      Just (Just other) ->
+        if sameDeclarationLayout other d
+        then Right ((,) table revDeclarations)
+        else Left ("conflicting module datatype: " ++ name);
+      Just Nothing -> Left ("conflicting module datatype: " ++ name)
+    };
   mergeDeclaration declarations d =
     case filter (\other -> eqString (D.datatypeName other) (D.datatypeName d)) declarations of {
       [] -> Right (snoc declarations d);
       (:) other [] ->
-        if eqString (D.prettyDeclaration other) (D.prettyDeclaration d)
+        if sameDeclarationLayout other d
         then Right declarations
         else Left ("conflicting module datatype: " ++ D.datatypeName d);
       _ -> Left ("conflicting module datatype: " ++ D.datatypeName d)
