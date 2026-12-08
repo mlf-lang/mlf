@@ -206,16 +206,30 @@ module Bootstrap.Data where {
                ("invalid type constructor arity: " ++
                 (n ++ (" expects " ++ (showInt arity ++ (", got " ++ showInt actual)))))
     };
-  identifierTail :: String -> Int -> Bool;
-  identifierTail name i =
-    if (i >= stringLength name)
+  identifierTailUnicode :: Int -> Bool;
+  identifierTailUnicode c = U.isAlphaNum c;
+  identifierTailLoop :: String -> Int -> Int -> Bool;
+  identifierTailLoop name len i =
+    if (i >= len)
     then True
-    else let {
-           c = stringCodeAt name i
-         } in
-         ((U.isAlphaNum c || ((c == 95) || (c == 39))) && identifierTail name (i + 1));
+    else let { c = stringCodeAt name i } in
+      seq c
+        (if (c < 128)
+         then if (unsignedLtInt (c - 48) 10 ||
+                  (unsignedLtInt (orInt c 32 - 97) 26 ||
+                   ((c == 95) || (c == 39))))
+              then identifierTailLoop name len (i + 1)
+              else False
+         else if identifierTailUnicode c
+              then identifierTailLoop name len (i + 1)
+              else False);
+  identifierTail :: String -> Int -> Bool;
+  identifierTail name i = identifierTailLoop name (stringLength name) i;
   identifier first name =
-    ((stringLength name > 0) && (first (stringCodeAt name 0) && identifierTail name 1));
+    let { len = stringLength name } in
+    ((len > 0) &&
+     (let { c0 = stringCodeAt name 0 } in
+      seq c0 (first c0 && identifierTailLoop name len 1)));
   upper what name =
     if identifier U.isUpper name
     then Right ()

@@ -4888,6 +4888,12 @@ declarationMergeAndPrettyChecks = do
     check ("escapeFrom mid matches reference on " ++ show (take 16 raw))
       (escapeRef (drop mid raw)) (H.unpack (Pretty.escapeFrom text (fromIntegral mid)))
 
+identifierTailChecks = do
+  forM_ [("", True), ("FooBar_0123456789'zA", True), ("a-b", False), ("a b", False),
+         ("a\0b", False), ("a\127b", False), ("αβγ_9'", True), ("α·β", False)] $ \(raw, expected) ->
+    check ("identifierTail " ++ show raw) expected (Data.identifierTail (H.literal raw) 0)
+  check "identifier accepts upper ASCII with tail" True (Data.identifier (const True) (H.literal "Type_1'"))
+  check "identifier rejects empty" False (Data.identifier (const True) (H.literal ""))
 
 main = do
   extendedDeclarationRows
@@ -4901,6 +4907,7 @@ main = do
   FingerprintPageChecks.run
   manualSurvivorDemand
   declarationMergeAndPrettyChecks
+  identifierTailChecks
   reviewBoundaryChecks
   permissionMemoPages
   recursiveArgumentChecks
