@@ -344,6 +344,14 @@ abiV9Parity = H.withScratch (\directory -> do
       , "import MLF.Primitive"
       , "data Wide = Wide Int Int Int Int Int String Double"
       , "data Bundle = Bundle Int (Int -> Int) (Int -> Int) (Int -> Int -> Int) Wide"
+      , "data Static1 = Static1 Int | Static1Empty"
+      , "data Static2 = Static2 Static1 String"
+      , "data Static4 = Static4 Static1 Static2 Double Double"
+      , "staticTree :: Static4"
+      , "staticTree ="
+      , "  let one = Static1 19"
+      , "      two = Static2 one \"v9-static\""
+      , "  in Static4 one two 1.5 (-0.0)"
       , "staticInc :: Int -> Int"
       , "staticInc x = x + 1"
       , "makeBundle :: Int -> Int -> Int -> Int -> Int -> Bundle"
@@ -375,6 +383,19 @@ abiV9Parity = H.withScratch (\directory -> do
       , "        putStrLn s"
       , "        putStrLn (formatDouble 2 dbl)"
       , "        printInt (sumLoop 40 c5 0)"
+      , "        st <- ioReturn staticTree"
+      , "        case st of"
+      , "          Static4 s1 s2 d1 d2 -> case s1 of"
+      , "            Static1Empty -> printInt 0"
+      , "            Static1 x1 -> case s2 of"
+      , "              Static2 s1b sTxt -> case s1b of"
+      , "                Static1Empty -> printInt 0"
+      , "                Static1 x2 -> do"
+      , "                  printInt (x1 + x2)"
+      , "                  putStrLn sTxt"
+      , "                  putStrLn (formatDouble 2 d1)"
+      , "                  printInt (doubleToBits d1)"
+      , "                  printInt (doubleToBits d2)"
       ]
  writeFile sourcePath program
  (,,) iCode iOut iErr <- capture directory [compiler, "--run", sourcePath] ""
@@ -394,6 +415,12 @@ abiV9Parity = H.withScratch (\directory -> do
    H.contains "private local_unnamed_addr constant" llOut &&
    H.contains "align 16" llOut &&
    H.contains "getelementptr inbounds (i8, ptr @mlf.closure.const." llOut &&
+   H.contains "getelementptr inbounds (i8, ptr @mlf.ctor.const." llOut &&
+   H.contains "getelementptr inbounds (i8, ptr @mlf.double.const." llOut &&
+   H.contains "{ i32 12, i32 0," llOut &&
+   H.contains "{ i32 13, i32 0," llOut &&
+   H.contains "{ i32 28, i32 0," llOut &&
+   H.contains "{ i32 14, i32 0," llOut &&
    H.contains "@mlf.closure.capture.5(" llOut &&
    H.contains "@mlf.closure.inline(" llOut &&
    H.contains "@mlf.closure.multi.inline(" llOut &&
