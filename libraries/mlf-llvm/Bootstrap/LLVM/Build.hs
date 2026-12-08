@@ -73,13 +73,15 @@ module Bootstrap.LLVM.Build where {
   data FunctionScope = FunctionScope (Map XName A.WorkerFunction)
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
     | PaddedWorkerScope (IntMap Int) FunctionScope
-    | StaticScope StaticBindings FunctionScope;
+    | StaticScope StaticBindings FunctionScope
+    | FamilyScope (Map String ((,) Int Int)) FunctionScope;
   workerPadding :: Output -> Int -> Int;
   workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
   scopePadding :: FunctionScope -> Int -> Int;
   scopePadding scope key = case scope of {
     PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
     StaticScope _ inner -> scopePadding inner key;
+    FamilyScope _ inner -> scopePadding inner key;
     _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
@@ -88,6 +90,7 @@ module Bootstrap.LLVM.Build where {
   addScopePadding :: IntMap Int -> FunctionScope -> FunctionScope;
   addScopePadding sizes scope = case scope of {
     StaticScope bindings inner -> StaticScope bindings (addScopePadding sizes inner);
+    FamilyScope families inner -> FamilyScope families (addScopePadding sizes inner);
     _ -> PaddedWorkerScope sizes scope
   };
   withStaticBindings :: StaticBindings -> Output -> Output;
@@ -104,7 +107,17 @@ module Bootstrap.LLVM.Build where {
   scopeStatic scope = case scope of {
     StaticScope bindings _ -> bindings;
     PaddedWorkerScope _ inner -> scopeStatic inner;
+    FamilyScope _ inner -> scopeStatic inner;
     _ -> NoStaticBindings
+  };
+  constructorFamilies :: Output -> Map String ((,) Int Int);
+  constructorFamilies (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = scopeFamilies scope;
+  scopeFamilies :: FunctionScope -> Map String ((,) Int Int);
+  scopeFamilies scope = case scope of {
+    FamilyScope families _ -> families;
+    StaticScope _ inner -> scopeFamilies inner;
+    PaddedWorkerScope _ inner -> scopeFamilies inner;
+    _ -> M.empty
   };
   staticExcluded :: Output -> IntSet;
   staticExcluded state = staticExcludedSet (staticBindings state);
@@ -337,6 +350,7 @@ module Bootstrap.LLVM.Build where {
   functionMap (FunctionScope fs _ _) = fs;
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
   functionMap (StaticScope _ scope) = functionMap scope;
+  functionMap (FamilyScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
@@ -345,12 +359,14 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap value (FunctionScope _ names _) = FunctionScope value names Nothing;
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
   replaceFunctionMap value (StaticScope bindings scope) = StaticScope bindings (replaceFunctionMap value scope);
+  replaceFunctionMap value (FamilyScope families scope) = FamilyScope families (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
   workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
   escapeIndex (FunctionScope _ _ index) = index;
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
   escapeIndex (StaticScope _ scope) = escapeIndex scope;
+  escapeIndex (FamilyScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
   callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
     scopeNames (scopeStatic scope) scope binder body;
@@ -361,6 +377,7 @@ module Bootstrap.LLVM.Build where {
   };
   scopeNames bindings (PaddedWorkerScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (StaticScope _ scope) binder body = scopeNames bindings scope binder body;
+  scopeNames bindings (FamilyScope _ scope) binder body = scopeNames bindings scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;

@@ -202,14 +202,16 @@ module Bootstrap.LLVM.Library
   libraryTypeNames :: ExportLayout -> Checked.LinkedSpine -> Either String ([] String);
   libraryTypeNames layout linked = mapEither (checkedTypeNames layout) (libraryTerm layout linked);
   crateFamilyPlans cs ds = Codegen.familyPlans cs (LLVM.entryFamilies ds);
+  crateExhaustiveness ds = Codegen.familyExhaustiveness (LLVM.entryFamilies ds);
   generateWithTags :: Map String ((,) Int Int) -> Checked.CheckedTerm -> Either String ((,) String ([] String));
   generateWithTags cs checked = let {
     -- Whole-program strict-wrapper erasure changes constructor representation.
     -- Independently compiled libraries and roots preserve one boxed ABI.
     ds = fst (checkedParts checked);
     plans = crateFamilyPlans cs ds;
+    families = crateExhaustiveness ds;
     optimized = Optimize.optimizeChecked (X.erase (Checked.term checked))
-  } in Codegen.generatePreparedProgram False S.empty cs plans optimized;
+  } in Codegen.generatePreparedProgramWithFamilies families False S.empty cs plans optimized;
   chunks :: [] String -> [] String;
   chunks = map (\line -> line ++ "\n");
   -- The generic object ABI assigns user constructor tags by their resolved,
@@ -478,9 +480,10 @@ module Bootstrap.LLVM.Library
               Just dw -> Just ((,) (Optimize.nameId name) dw)
             }) liveIndexed);
             static = Build.staticBindingsWithDirect staticMap IM.empty directMap IM.empty;
-            plans = crateFamilyPlans tags ds };
+            plans = crateFamilyPlans tags ds;
+            families = crateExhaustiveness ds };
       (,,,) entry llvm exportedDirect usedDirect <-
-        Codegen.generatePreparedProgramWithDirect static prefix exportSlots False S.empty tags plans body;
+        Codegen.generatePreparedProgramWithDirectFamilies static families prefix exportSlots False S.empty tags plans body;
       Right ((,,) (chunks (concat [crateHeader, llvm, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
         libraryAdapter prefix importCount exportCount (map fst liveIndexed) entry effectivePaths]))
         exportedDirect usedDirect)
@@ -539,9 +542,10 @@ module Bootstrap.LLVM.Library
     (,) imports result <- crateParameters plain body (Checked.typeOf checked);
     validate result;
     let { optimized = Optimize.optimizeChecked (X.erase (Checked.term checked));
-          plans = crateFamilyPlans tags ds };
+          plans = crateFamilyPlans tags ds;
+          families = crateExhaustiveness ds };
     if all (\arity -> arity == 0) arities then do {
-      generated <- Codegen.generatePreparedProgram False S.empty tags plans optimized;
+      generated <- Codegen.generatePreparedProgramWithFamilies families False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)]))
     } else do {
@@ -562,7 +566,7 @@ module Bootstrap.LLVM.Library
               }) factoryRows);
             finalTerm = foldr XEAbs stripped (map fst zeroRows);
             static = Build.staticBindingsWithDirect IM.empty factoryMap IM.empty fallbackMap };
-      generated <- Codegen.generatePreparedProgramWithStatic static False S.empty tags plans finalTerm;
+      generated <- Codegen.generatePreparedProgramWithStaticFamilies static families False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))
     }

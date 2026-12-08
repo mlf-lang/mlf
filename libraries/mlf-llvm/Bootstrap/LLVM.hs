@@ -148,8 +148,9 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) lowered);
   emitPreparedChunks :: PreparedEntry -> Either String ([] String);
   emitPreparedChunks (PreparedEntry executeIO constructors families lowered) =
-    let { plans = Codegen.familyPlans constructors families } in
-    case Codegen.generatePreparedProgram True Set.empty constructors plans lowered of {
+    let { plans = Codegen.familyPlans constructors families;
+          exhaustiveness = Codegen.familyExhaustiveness families } in
+    case Codegen.generatePreparedProgramWithFamilies exhaustiveness True Set.empty constructors plans lowered of {
       Left error -> Left error;
       Right ((,) entry code) ->
         let {

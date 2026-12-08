@@ -207,11 +207,11 @@ module Bootstrap.LLVM.Analysis where {
   -- summary. Later rounds can expose further calls in arguments and let
   -- bindings; add those edges before scheduling the next round.
   demandFixed :: Map XName WorkerFunction -> Map XName WorkerFunction;
-  demandFixed = demandFixedWith IS.empty IM.empty;
-  demandFixedWith :: IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName WorkerFunction;
-  demandFixedWith staticWhnf direct fs = let {
+  demandFixed = demandFixedWith IS.empty M.empty IM.empty;
+  demandFixedWith :: IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName WorkerFunction;
+  demandFixedWith staticWhnf families direct fs = let {
     observe previous old = let {
-      observation = entryDemandUsingWith staticWhnf direct previous M.empty (functionBody old);
+      observation = entryDemandUsingWith staticWhnf families direct previous M.empty (functionBody old);
       demand = restrictWorkerDemand old (observedValue observation);
       fresh = WorkerFunction (parameters old) (functionBody old) (captures old)
         (S.fromList O.compareName (demandNames demand)) demand;
@@ -252,13 +252,13 @@ module Bootstrap.LLVM.Analysis where {
   analyze :: XErased -> Map XName WorkerFunction;
   analyze expression = demandFixed (captureFixed (collect expression));
   analyzeExcluding :: IntSet -> XErased -> Map XName WorkerFunction;
-  analyzeExcluding excluded expression = analyzeWithDirect excluded IS.empty IM.empty expression;
-  analyzeWithDirect :: IntSet -> IntSet -> IntMap ((,) Int ([] Int)) -> XErased -> Map XName WorkerFunction;
-  analyzeWithDirect excluded staticWhnf direct expression =
+  analyzeExcluding excluded expression = analyzeWithDirect excluded IS.empty M.empty IM.empty expression;
+  analyzeWithDirect :: IntSet -> IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> XErased -> Map XName WorkerFunction;
+  analyzeWithDirect excluded staticWhnf families direct expression =
     let {
       collected = collect expression;
       captured = if IS.null excluded then captureFixed collected else captureFixedExcluding excluded collected
-    } in demandFixedWith staticWhnf direct captured;
+    } in demandFixedWith staticWhnf families direct captured;
   -- The prefix is an ordered sequence of variable forces, not an unordered
   -- eventual-strictness set. Complete means the expression reaches WHNF after
   -- these forces and certified total operations; otherwise the prefix stops
@@ -357,18 +357,68 @@ module Bootstrap.LLVM.Analysis where {
         })
         (demandComplete next)
     else first;
+  commonTwo :: [] XName -> [] XName -> [] XName;
+  commonTwo xs ys = case (,) xs ys of {
+    (,) ((:) x xr) ((:) y yr) -> if O.eqName x y then (:) x (commonTwo xr yr) else [];
+    _ -> []
+  };
+  commonOrderedPrefix :: [] ([] XName) -> [] XName;
+  commonOrderedPrefix lists = case lists of {
+    [] -> [];
+    (:) first rest -> L.foldlStrict commonTwo first rest
+  };
+  branchDemand :: EntryDemand -> [] EntryDemand -> EntryDemand;
+  branchDemand head branches =
+    if L.not (demandComplete head) then head
+    else case branches of {
+      [] -> barrierAfter head;
+      _ -> let {
+        already = IS.fromList (L.map O.nameId (demandNames head));
+        strip b = L.filter (\n -> L.not (IS.member (O.nameId n) already)) (demandNames b);
+        rems = L.map strip branches;
+        prefix = commonOrderedPrefix rems;
+        allComplete = L.all (\((,) rem b) -> sameNames rem prefix && demandComplete b) (L.zip rems branches)
+      } in appendDemand head (EntryDemand prefix allComplete)
+    };
+  isExhaustiveCase :: Map String ((,) Int Int) -> [] XErasedAlternative -> Bool;
+  isExhaustiveCase families alternatives = case alternatives of {
+    [] -> False;
+    _ -> if L.any (\(XErasedAlternative pat _) -> case pat of { XDefaultPattern _ -> True; _ -> False }) alternatives
+      then True
+      else if M.null families then False
+      else let {
+        checkArms expected seen alts = case alts of {
+          [] -> case expected of {
+            Just ((,) _ fsize) -> S.size seen == fsize;
+            Nothing -> False
+          };
+          (:) (XErasedAlternative pat _) rest -> case pat of {
+            XConstructorPattern ctor _ -> case M.lookup compareString ctor families of {
+              Nothing -> False;
+              Just ((,) fid fsize) -> case expected of {
+                Nothing -> checkArms (Just ((,) fid fsize)) (S.insert compareString ctor seen) rest;
+                Just ((,) efid _) ->
+                  if fid == efid then checkArms expected (S.insert compareString ctor seen) rest
+                  else False
+              }
+            };
+            XDefaultPattern _ -> True
+          }
+        }
+      } in checkArms Nothing S.empty alternatives
+  };
   -- Share summaries only along this lexical let spine. Each summary describes
   -- its body with open names, independent of the emitter's current WHNF facts.
   data LetDemands = LetDemands EntryDemand (Maybe LetDemands);
   letBodyDemands :: Map XName WorkerFunction -> XErased -> LetDemands;
-  letBodyDemands = letBodyDemandsWith IS.empty IM.empty;
-  letBodyDemandsWith :: IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> XErased -> LetDemands;
-  letBodyDemandsWith staticWhnf direct fs term = case term of {
+  letBodyDemands = letBodyDemandsWith IS.empty M.empty IM.empty;
+  letBodyDemandsWith :: IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> XErased -> LetDemands;
+  letBodyDemandsWith staticWhnf families direct fs term = case term of {
     XELet binder rhs body -> let {
-      rest = letBodyDemandsWith staticWhnf direct fs body;
+      rest = letBodyDemandsWith staticWhnf families direct fs body;
       entry = case rest of { LetDemands demand _ -> demand }
-    } in LetDemands (bindDemand binder (entryDemandWith staticWhnf direct fs M.empty rhs) entry) (Just rest);
-    _ -> LetDemands (entryDemandWith staticWhnf direct fs M.empty term) Nothing
+    } in LetDemands (bindDemand binder (entryDemandWith staticWhnf families direct fs M.empty rhs) entry) (Just rest);
+    _ -> LetDemands (entryDemandWith staticWhnf families direct fs M.empty term) Nothing
   };
   -- Substitute at the first force. A partial RHS cuts off later forces,
   -- and appendDemand removes repeated names shared with either neighbor.
@@ -386,6 +436,7 @@ module Bootstrap.LLVM.Analysis where {
     shareEntry :: d -> d;
     barrierEntry :: d -> d;
     appendEntry :: d -> d -> d;
+    branchEntry :: d -> [] d -> d;
     calledEntry :: XName -> d -> d
   };
   instance DemandOperations EntryDemand where {
@@ -393,6 +444,7 @@ module Bootstrap.LLVM.Analysis where {
     shareEntry = sharedDemand;
     barrierEntry = barrierAfter;
     appendEntry = appendDemand;
+    branchEntry = branchDemand;
     calledEntry _ demand = demand
   };
   data ObservedDemand = ObservedDemand EntryDemand (Set XName);
@@ -405,16 +457,20 @@ module Bootstrap.LLVM.Analysis where {
     appendEntry first next = let { demand = observedValue first } in
       if demandComplete demand then ObservedDemand (appendDemand demand (observedValue next))
         (S.union O.compareName (observedCalls first) (observedCalls next)) else first;
+    branchEntry head branches = let { h = observedValue head } in
+      if L.not (demandComplete h) then head
+      else ObservedDemand (branchDemand h (L.map observedValue branches))
+        (L.foldlStrict (\acc b -> S.union O.compareName acc (observedCalls b)) (observedCalls head) branches);
     calledEntry name value = ObservedDemand (observedValue value) (S.insert O.compareName name (observedCalls value))
   };
   entryDemand :: Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
-  entryDemand = entryDemandWith IS.empty IM.empty;
-  entryDemandWith :: IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
+  entryDemand = entryDemandWith IS.empty M.empty IM.empty;
+  entryDemandWith :: IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
   entryDemandWith = entryDemandUsingWith;
   entryDemandUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryDemandUsing = entryDemandUsingWith IS.empty IM.empty;
-  entryDemandUsingWith :: forall d. DemandOperations d => IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryDemandUsingWith staticWhnf direct fs local expression = case expression of {
+  entryDemandUsing = entryDemandUsingWith IS.empty M.empty IM.empty;
+  entryDemandUsingWith :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
+  entryDemandUsingWith staticWhnf families direct fs local expression = case expression of {
     XEVar name ->
       if M.member O.compareName name fs || IS.member (O.nameId name) staticWhnf then plainEntry [] True
       else case M.lookup O.compareName name local of {
@@ -431,46 +487,62 @@ module Bootstrap.LLVM.Analysis where {
     XELet name rhs body ->
       -- Lazy shared summaries preserve aliases without reanalyzing a closed
       -- RHS at each use or visiting an unused binding.
-      entryDemandUsingWith staticWhnf direct fs (M.insert O.compareName name (shareEntry (entryDemandUsingWith staticWhnf direct fs local rhs)) local) body;
+      entryDemandUsingWith staticWhnf families direct fs (M.insert O.compareName name (shareEntry (entryDemandUsingWith staticWhnf families direct fs local rhs)) local) body;
     XELetRec bindings body ->
-      entryDemandUsingWith staticWhnf direct fs
+      entryDemandUsingWith staticWhnf families direct fs
         (L.foldr (\binding rest -> case binding of {
           (,) name rhs -> M.insert O.compareName name (plainEntry [] False) rest
         }) local bindings) body;
+    XECase subject [] -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local subject);
     XECase subject ((:) (XErasedAlternative (XDefaultPattern optional) body) []) ->
       case optional of {
-        Nothing -> entryDemandUsingWith staticWhnf direct fs local body;
-        Just name -> entryDemandUsingWith staticWhnf direct fs
-          (M.insert O.compareName name (shareEntry (entryDemandUsingWith staticWhnf direct fs local subject)) local) body
+        Nothing -> entryDemandUsingWith staticWhnf families direct fs local body;
+        Just name -> entryDemandUsingWith staticWhnf families direct fs
+          (M.insert O.compareName name (shareEntry (entryDemandUsingWith staticWhnf families direct fs local subject)) local) body
       };
-    XECase subject alternatives -> barrierEntry (entryDemandUsingWith staticWhnf direct fs local subject);
-    XEApp _ _ -> entryApplicationUsingWith staticWhnf direct fs local expression;
+    XECase subject alternatives -> let {
+      headDemand = entryDemandUsingWith staticWhnf families direct fs local subject;
+      branchOf (XErasedAlternative pat body) = let {
+        branchLocal = case pat of {
+          XConstructorPattern _ fields ->
+            L.foldlStrict (\acc field -> case field of {
+              Just n -> M.insert O.compareName n (plainEntry [] False) acc;
+              Nothing -> acc
+            }) local fields;
+          XDefaultPattern (Just n) -> M.insert O.compareName n (plainEntry [] True) local;
+          XDefaultPattern Nothing -> local
+        }
+      } in entryDemandUsingWith staticWhnf families direct fs branchLocal body
+    } in if isExhaustiveCase families alternatives
+      then branchEntry headDemand (L.map branchOf alternatives)
+      else barrierEntry headDemand;
+    XEApp _ _ -> entryApplicationUsingWith staticWhnf families direct fs local expression;
     _ -> plainEntry [] False
   };
   entryArguments :: Map XName WorkerFunction -> Map XName EntryDemand -> [] XErased -> EntryDemand;
   entryArguments = entryArgumentsUsing;
   entryArgumentsUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> [] XErased -> d;
-  entryArgumentsUsing = entryArgumentsUsingWith IS.empty IM.empty;
-  entryArgumentsUsingWith :: forall d. DemandOperations d => IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> [] XErased -> d;
-  entryArgumentsUsingWith staticWhnf direct fs local arguments = case arguments of {
+  entryArgumentsUsing = entryArgumentsUsingWith IS.empty M.empty IM.empty;
+  entryArgumentsUsingWith :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> [] XErased -> d;
+  entryArgumentsUsingWith staticWhnf families direct fs local arguments = case arguments of {
     [] -> plainEntry [] True;
-    (:) first rest -> appendEntry (entryDemandUsingWith staticWhnf direct fs local first) (entryArgumentsUsingWith staticWhnf direct fs local rest)
+    (:) first rest -> appendEntry (entryDemandUsingWith staticWhnf families direct fs local first) (entryArgumentsUsingWith staticWhnf families direct fs local rest)
   };
   entryWorkerArgument :: Map XName WorkerFunction -> Map XName EntryDemand ->
                          WorkerFunction -> [] XErased -> XName -> EntryDemand;
   entryWorkerArgument = entryWorkerArgumentUsing;
   entryWorkerArgumentUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d ->
                          WorkerFunction -> [] XErased -> XName -> d;
-  entryWorkerArgumentUsing = entryWorkerArgumentUsingWith IS.empty IM.empty;
-  entryWorkerArgumentUsingWith :: forall d. DemandOperations d => IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d ->
+  entryWorkerArgumentUsing = entryWorkerArgumentUsingWith IS.empty M.empty IM.empty;
+  entryWorkerArgumentUsingWith :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d ->
                          WorkerFunction -> [] XErased -> XName -> d;
-  entryWorkerArgumentUsingWith staticWhnf direct fs local function arguments selected =
+  entryWorkerArgumentUsingWith staticWhnf families direct fs local function arguments selected =
     case L.find (\binding -> O.eqName selected (L.fst binding))
            (L.zip (parameters function) arguments) of {
-      Just ((,) name argument) -> entryDemandUsingWith staticWhnf direct fs local argument;
+      Just ((,) name argument) -> entryDemandUsingWith staticWhnf families direct fs local argument;
       Nothing ->
         if L.elem O.eqName selected (captures function)
-        then entryDemandUsingWith staticWhnf direct fs local (XEVar selected)
+        then entryDemandUsingWith staticWhnf families direct fs local (XEVar selected)
         else plainEntry [] False
     };
   entryWorkerArguments :: Map XName WorkerFunction -> Map XName EntryDemand ->
@@ -478,56 +550,58 @@ module Bootstrap.LLVM.Analysis where {
   entryWorkerArguments = entryWorkerArgumentsUsing;
   entryWorkerArgumentsUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d ->
                           WorkerFunction -> [] XErased -> [] XName -> d;
-  entryWorkerArgumentsUsing = entryWorkerArgumentsUsingWith IS.empty IM.empty;
-  entryWorkerArgumentsUsingWith :: forall d. DemandOperations d => IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d ->
+  entryWorkerArgumentsUsing = entryWorkerArgumentsUsingWith IS.empty M.empty IM.empty;
+  entryWorkerArgumentsUsingWith :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d ->
                           WorkerFunction -> [] XErased -> [] XName -> d;
-  entryWorkerArgumentsUsingWith staticWhnf direct fs local function arguments names = case names of {
+  entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments names = case names of {
     [] -> plainEntry [] (demandComplete (entrySummary function));
     (:) first rest -> appendEntry
-      (entryWorkerArgumentUsingWith staticWhnf direct fs local function arguments first)
-      (entryWorkerArgumentsUsingWith staticWhnf direct fs local function arguments rest)
+      (entryWorkerArgumentUsingWith staticWhnf families direct fs local function arguments first)
+      (entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments rest)
   };
-  entryDirectArguments :: forall d. DemandOperations d => IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction ->
+  entryDirectArguments :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction ->
                           Map XName d -> [] XErased -> [] Int -> d;
-  entryDirectArguments staticWhnf direct fs local arguments order = case order of {
+  entryDirectArguments staticWhnf families direct fs local arguments order = case order of {
     [] -> plainEntry [] False;
     (:) idx rest -> case L.at idx arguments of {
-      Just arg -> appendEntry (entryDemandUsingWith staticWhnf direct fs local arg)
-        (entryDirectArguments staticWhnf direct fs local arguments rest);
+      Just arg -> appendEntry (entryDemandUsingWith staticWhnf families direct fs local arg)
+        (entryDirectArguments staticWhnf families direct fs local arguments rest);
       Nothing -> plainEntry [] False
     }
   };
   entryApplication :: Map XName WorkerFunction -> Map XName EntryDemand -> XErased -> EntryDemand;
   entryApplication = entryApplicationUsing;
   entryApplicationUsing :: forall d. DemandOperations d => Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryApplicationUsing = entryApplicationUsingWith IS.empty IM.empty;
-  entryApplicationUsingWith :: forall d. DemandOperations d => IntSet -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
-  entryApplicationUsingWith staticWhnf direct fs local expression = case O.applications expression of {
+  entryApplicationUsing = entryApplicationUsingWith IS.empty M.empty IM.empty;
+  entryApplicationUsingWith :: forall d. DemandOperations d => IntSet -> Map String ((,) Int Int) -> IntMap ((,) Int ([] Int)) -> Map XName WorkerFunction -> Map XName d -> XErased -> d;
+  entryApplicationUsingWith staticWhnf families direct fs local expression = case O.applications expression of {
     (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) ->
-      barrierEntry (entryDemandUsingWith staticWhnf direct fs local condition);
+      branchEntry (entryDemandUsingWith staticWhnf families direct fs local condition)
+        [entryDemandUsingWith staticWhnf families direct fs local yes,
+         entryDemandUsingWith staticWhnf families direct fs local no];
     (,) (XEPrimitive PSeq) ((:) first ((:) rest [])) ->
-      appendEntry (entryDemandUsingWith staticWhnf direct fs local first) (entryDemandUsingWith staticWhnf direct fs local rest);
+      appendEntry (entryDemandUsingWith staticWhnf families direct fs local first) (entryDemandUsingWith staticWhnf families direct fs local rest);
     (,) (XEPrimitive p) arguments ->
       if L.length arguments < P.primitiveArity p then plainEntry [] True
       else if L.length arguments /= P.primitiveArity p then plainEntry [] False
       else if L.not (P.primitiveStrict p) then plainEntry [] False
-      else let { demand = entryArgumentsUsingWith staticWhnf direct fs local arguments } in
+      else let { demand = entryArgumentsUsingWith staticWhnf families direct fs local arguments } in
         if entryTotalPrimitive p then demand else barrierEntry demand;
     (,) (XEConstructor name) arguments -> plainEntry [] True;
     (,) (XEVar name) arguments -> case M.lookup O.compareName name fs of {
       Just function ->
         if L.length arguments < L.length (parameters function) then plainEntry [] True
         else if L.length arguments /= L.length (parameters function) then plainEntry [] False
-        else calledEntry name (entryWorkerArgumentsUsingWith staticWhnf direct fs local function arguments (entryOrder function));
-      Nothing -> if IM.null direct then barrierEntry (entryDemandUsingWith staticWhnf direct fs local (XEVar name))
+        else calledEntry name (entryWorkerArgumentsUsingWith staticWhnf families direct fs local function arguments (entryOrder function));
+      Nothing -> if IM.null direct then barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (XEVar name))
         else case IM.lookup (O.nameId name) direct of {
           Just ((,) arity order) ->
             if L.length arguments < arity then plainEntry [] True
             else if L.length arguments /= arity then plainEntry [] False
-            else entryDirectArguments staticWhnf direct fs local arguments order;
-          Nothing -> barrierEntry (entryDemandUsingWith staticWhnf direct fs local (XEVar name))
+            else entryDirectArguments staticWhnf families direct fs local arguments order;
+          Nothing -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local (XEVar name))
         }
     };
-    (,) function arguments -> barrierEntry (entryDemandUsingWith staticWhnf direct fs local function)
+    (,) function arguments -> barrierEntry (entryDemandUsingWith staticWhnf families direct fs local function)
   }
 }
