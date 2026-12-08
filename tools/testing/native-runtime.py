@@ -239,7 +239,11 @@ def sanitize_env(profile, overrides=None, strip_gc=False):
         env["ASAN_OPTIONS"] = "detect_leaks=0:detect_stack_use_after_return=0:allow_user_segv_handler=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     if overrides:
-        env.update(overrides)
+        for key, value in overrides.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
     return env
 
 
@@ -600,6 +604,25 @@ def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
             overrides={"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
         )
         checks += 1
+        if profile == "o0":
+            # Regression guard: exercise the default nursery under -O0 without
+            # MLF_NURSERY_MB/MLF_NURSERY_BLOCK_KB overrides (catches uninitialized
+            # jmp_buf tail words phantom-pinning nursery blocks on x86_64 glibc).
+            run_probe(
+                binary,
+                [],
+                profile,
+                expected_code=0,
+                expected_out=expected_out,
+                expected_err="",
+                overrides={
+                    "MLF_NURSERY": None,
+                    "MLF_NURSERY_MB": None,
+                    "MLF_NURSERY_BLOCK_KB": None,
+                    "MLF_GC_VERIFY": "1",
+                },
+            )
+            checks += 1
 
     asan_bin = link_test(clang, "tests/native/runtime_nursery.c", "asan-ubsan", runtime_objs["asan-ubsan"], out_dir, dep_cflags, dep_libs)
     # Default under ASan: nursery auto-disabled (safe fallback); forced mode tests MLF_NO_ASAN + UBSan + PROT_NONE.
