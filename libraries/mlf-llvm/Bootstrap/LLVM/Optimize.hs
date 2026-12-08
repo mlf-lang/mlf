@@ -1701,8 +1701,25 @@ module Bootstrap.LLVM.Optimize where {
         _ -> freshPure Nothing
       }
   };
-  rewriteOrdinaryLet :: UseTree -> XName -> UseTree -> UseTree -> Fresh UseTree;
-  rewriteOrdinaryLet tree name value body =
+  -- When checked = True, unwind a full contiguous UseLet prefix on the RHS
+  -- via strict tail-recursive frame accumulation + rebuildSpineFrames (O(1) stack)
+  -- so deep dictionary chains do not stall at one let per iteration.
+  unwindCheckedLetRhs :: XName -> UseTree -> UseTree -> UseTree;
+  unwindCheckedLetRhs name body value =
+    let {
+      peel revFrames val =
+        seq revFrames
+          (case useChildren val of {
+             UseLet n v rest ->
+               if L.not (usesName n body) && L.not (eqName n name)
+               then peel ((:) (FrameLet n v) revFrames) rest
+               else rebuildSpineFrames (useLet name val body) revFrames;
+             _ -> rebuildSpineFrames (useLet name val body) revFrames
+           })
+    } in
+    peel [] value;
+  rewriteOrdinaryLet :: Bool -> UseTree -> XName -> UseTree -> UseTree -> Fresh UseTree;
+  rewriteOrdinaryLet checked tree name value body =
         let {
           uses = useCount name body
         } in
@@ -1718,7 +1735,10 @@ module Bootstrap.LLVM.Optimize where {
                       if (uses == 1)
                       then substituteUsed name (useTerm value) body
                       else freshPure tree;
-                    UseLet inner a b -> freshPure (useLet inner a (useLet name b body));
+                    UseLet inner a b ->
+                      if checked
+                      then freshPure (unwindCheckedLetRhs name body value)
+                      else freshPure (useLet inner a (useLet name b body));
                     UseRec ((:) ((,) r rhs) []) result ->
                       case useTerm result of {
                         XEVar other ->
@@ -1759,6 +1779,38 @@ module Bootstrap.LLVM.Optimize where {
   };
   combineIntSummands :: XErased -> XErased -> Maybe XErased;
   combineIntSummands left right = addIntSummands affineIntTerm (intSummand left) (intSummand right);
+  -- Push an application past floated lets/letrecs via strict tail-recursive
+  -- frame accumulation + rebuildSpineFrames (O(1) C stack) and immediately
+  -- contract any exposed lambda (or PAddInt summand) in one pass.
+  applyCheckedApp :: UseTree -> UseTree -> UseTree;
+  applyCheckedApp function argument =
+    let {
+      peel revFrames fn =
+        seq revFrames
+          (case useChildren fn of {
+             UseLet name value body ->
+               if L.not (usesName name argument)
+               then peel ((:) (FrameLet name value) revFrames) body
+               else rebuildSpineFrames (useApp fn argument) revFrames;
+             UseRec bindings body ->
+               if L.all (\((,) name _) -> L.not (usesName name argument)) bindings
+               then peel ((:) (FrameRec bindings) revFrames) body
+               else rebuildSpineFrames (useApp fn argument) revFrames;
+             UseAbs name body ->
+               rebuildSpineFrames (useLet name argument body) revFrames;
+             UseApp operator left ->
+               case useTerm operator of {
+                 XEPrimitive PAddInt ->
+                   case combineIntSummands (useTerm left) (useTerm argument) of {
+                     Just reduced -> rebuildSpineFrames (indexUses reduced) revFrames;
+                     Nothing -> rebuildSpineFrames (useApp fn argument) revFrames
+                   };
+                 _ -> rebuildSpineFrames (useApp fn argument) revFrames
+               };
+             _ -> rebuildSpineFrames (useApp fn argument) revFrames
+           })
+    } in
+    peel [] function;
   rewriteUsed :: UseTree -> Fresh UseTree;
   rewriteUsed = rewriteUsedFor False;
   rewriteUsedFor checked tree =
@@ -1766,8 +1818,14 @@ module Bootstrap.LLVM.Optimize where {
       UseApp function argument ->
         case useChildren function of {
           UseAbs name body -> freshPure (useLet name argument body);
-          UseLet name value body -> freshPure (useLet name value (useApp body argument));
-          UseRec bindings body -> freshPure (useRec bindings (useApp body argument));
+          UseLet name value body ->
+            if checked
+            then freshPure (applyCheckedApp function argument)
+            else freshPure (useLet name value (useApp body argument));
+          UseRec bindings body ->
+            if checked
+            then freshPure (applyCheckedApp function argument)
+            else freshPure (useRec bindings (useApp body argument));
           UseApp operator left -> if checked then case useTerm operator of {
             XEPrimitive PAddInt -> case combineIntSummands (useTerm left) (useTerm argument) of {
               Just reduced -> freshPure (indexUses reduced);
@@ -1781,7 +1839,7 @@ module Bootstrap.LLVM.Optimize where {
         shared <- specializeSharedValue name value body;
         case shared of {
           Just result -> freshPure result;
-          Nothing -> rewriteOrdinaryLet tree name value body
+          Nothing -> rewriteOrdinaryLet checked tree name value body
         }
       };
       UseRec bindings body ->
@@ -2049,11 +2107,7 @@ module Bootstrap.LLVM.Optimize where {
     } in (,) ((:) ((,) key (L.fst first)) (L.fst next)) (L.snd next)
   };
   intMapDisjoint :: forall a b. IntMap a -> IntMap b -> Bool;
-  intMapDisjoint left right =
-    IM.null left || IM.null right ||
-    (if IM.size left <= IM.size right
-     then IM.allWithKey (\key _ -> IM.notMember key right) left
-     else IM.allWithKey (\key _ -> IM.notMember key left) right);
+  intMapDisjoint left right = IM.disjoint left right;
   materializeBodyInt :: IntMap ([] UseTree) -> UseTree -> (,) UseTree (IntMap ([] UseTree));
   materializeBodyInt replacements tree =
     seq replacements
@@ -2653,17 +2707,32 @@ module Bootstrap.LLVM.Optimize where {
         let { nextStats = updateStats nid 1 value curStats } in
         seq nextStats (CheckedSpine curBase ((:) (FrameLet name value) curFrames) curRep nextStats curLegacy);
       retainFrame = retainFrameOn base frames replacements stats legacy;
-      floatLetFrameOn curBase curFrames curRep curStats curLegacy inner a b =
+      -- Peel a full contiguous UseLet prefix out of a binding's RHS via strict
+      -- tail recursion and feed every floated binding straight through
+      -- foldSpineSteps (O(1) C stack, no non-tail recursion or thunk chain).
+      floatLetSpineOn curSpine@(CheckedSpine _ _ _ curStats _) val =
         let {
-          stats1 = updateStats nid 1 b curStats;
-          stats2 = updateStats (nameId inner) 1 a stats1
+          peel revSteps cur =
+            seq revSteps
+              (case useChildren cur of {
+                 UseLet inner a b ->
+                   if IS.notMember (nameId inner) (statsRemoved curStats) &&
+                      statsCount curStats inner == 0 && L.not (eqName inner name)
+                   then peel ((:) (FrameLet inner a) revSteps) b
+                   else (,) revSteps cur;
+                 _ -> (,) revSteps cur
+               })
         } in
-        seq stats2
-          (CheckedSpine curBase ((:) (FrameLet inner a) ((:) (FrameLet name b) curFrames)) curRep stats2 curLegacy);
-      floatLetFrame inner a b = floatLetFrameOn base frames replacements stats legacy inner a b;
+        case peel [] val of {
+          (,) revSteps leaf ->
+            Fresh (\seed ->
+              case runFresh (delayCheckedSpine name leaf curSpine) seed of {
+                (,) afterLeaf seed1 -> foldSpineSteps revSteps afterLeaf seed1
+              })
+        };
       fallbackOn curSpine = do {
         let { materialized = materializeSpine curSpine };
-        result <- rewriteUsed (useLet name value materialized);
+        result <- rewriteUsedFor True (useLet name value materialized);
         freshPure (beginSpine result)
       };
       fallback = fallbackOn spine;
@@ -2706,9 +2775,10 @@ module Bootstrap.LLVM.Optimize where {
           _ ->
             if curNoShadow && spineCannotSinkSingleUse name curSpine
             then case useChildren value of {
-              UseLet inner a b ->
-                if IS.notMember (nameId inner) (statsRemoved curStats)
-                then freshPure (floatLetFrameOn curBase curFrames curRep curStats curLegacy inner a b)
+              UseLet inner _ _ ->
+                if IS.notMember (nameId inner) (statsRemoved curStats) &&
+                   statsCount curStats inner == 0 && L.not (eqName inner name)
+                then floatLetSpineOn curSpine value
                 else fallbackOn curSpine;
               UseRec [_] _ -> fallbackOn curSpine;
               _ -> freshPure (retainFrameOn curBase curFrames curRep curStats curLegacy)
@@ -2761,9 +2831,10 @@ module Bootstrap.LLVM.Optimize where {
         _ ->
           if noShadow && spineCannotSinkSingleUse name spine
           then case useChildren value of {
-            UseLet inner a b ->
-              if IS.notMember (nameId inner) (statsRemoved stats)
-              then freshPure (floatLetFrame inner a b)
+            UseLet inner _ _ ->
+              if IS.notMember (nameId inner) (statsRemoved stats) &&
+                 statsCount stats inner == 0 && L.not (eqName inner name)
+              then floatLetSpineOn spine value
               else fallback;
             UseRec [_] _ -> fallback;
             _ -> freshPure retainFrame
@@ -2786,9 +2857,10 @@ module Bootstrap.LLVM.Optimize where {
               Nothing -> beginSpine (useLet name value materialized)
             })
           };
-        UseLet inner a b ->
-          if noShadow && IS.notMember (nameId inner) (statsRemoved stats)
-          then freshPure (floatLetFrame inner a b)
+        UseLet inner _ _ ->
+          if noShadow && IS.notMember (nameId inner) (statsRemoved stats) &&
+             statsCount stats inner == 0 && L.not (eqName inner name)
+          then floatLetSpineOn spine value
           else fallback;
         UseRec [_] _ -> fallback;
         _ ->

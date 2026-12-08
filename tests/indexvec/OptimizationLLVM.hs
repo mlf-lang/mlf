@@ -1003,6 +1003,45 @@ intMapProjectionChecks = do
        && IS.member 9001 deepCheckedMatFree
        && IS.member 9002 deepCheckedMatFree
        && IS.member 9003 deepCheckedMatFree)
+  let curriedN = 64
+      curriedLam = foldr (\i body -> T.XEAbs (name (1000 + i)) body)
+                         (prim T.PAddInt [var (1000 + 1), var (1000 + curriedN)])
+                         [1 .. curriedN]
+      curriedApp = foldl (\fn i -> T.XEApp fn (T.XEInt i)) curriedLam [1 .. curriedN]
+      ((curriedRes, _, curriedConv), _) =
+        O.runFresh (O.stableDeclarationIterationsCached M.empty 6 IM.empty curriedApp) 5000
+      nestedLetRhs = foldr (\i body ->
+                             T.XELet (name (2000 + i))
+                               (if i == 1 then prim T.PAddInt [var 2000, T.XEInt 1]
+                                else prim T.PAddInt [var (2000 + i - 1), T.XEInt 1])
+                               body)
+                           (prim T.PAddInt [var (2000 + curriedN), T.XEInt 1])
+                           [1 .. curriedN]
+      nestedLetProg = T.XELet (name 2999) nestedLetRhs (prim T.PAddInt [var 2999, var 2999])
+      ((nestedRes, _, nestedConv), _) =
+        O.runFresh (O.stableDeclarationIterationsCached M.empty 4 IM.empty nestedLetProg) 6000
+      topLetCount t = case t of { T.XELet _ _ rest -> 1 + topLetCount rest; _ -> 0 :: H.Int }
+      recAddApplied = O.useTerm (O.applyCheckedApp
+        (O.useRec [(name 3001, O.indexUses (T.XEInt 7))]
+          (O.indexUses (T.XEApp (T.XEPrimitive T.PAddInt) (prim T.PMulInt [var 3002, T.XEInt 2]))))
+        (O.indexUses (var 3002)))
+      captureBlocked = O.useTerm (O.applyCheckedApp
+        (O.useLet (name 4001) (O.indexUses (T.XEInt 1))
+          (O.indexUses (T.XEAbs (name 4002) (prim T.PAddInt [var 4001, var 4002]))))
+        (O.indexUses (var 4001)))
+  check "64-arg curried beta application converges within 6 iterations" True
+    (curriedConv && X.equalErased (prim T.PAddInt [T.XEInt 1, T.XEInt curriedN]) curriedRes)
+  check "64-deep nested UseLet RHS floats all bindings and converges within 4 iterations" True
+    (nestedConv && topLetCount nestedRes == curriedN + 1)
+  check "applyCheckedApp preserves combineIntSummands through UseRec" True
+    (case recAddApplied of
+       T.XELetRec [_] (T.XEApp (T.XEApp (T.XEPrimitive T.PMulInt) (T.XEVar v)) (T.XEInt 3)) ->
+         O.nameId v == 3002
+       _ -> False)
+  check "applyCheckedApp refuses capture when let binder is free in argument" True
+    (case captureBlocked of
+       T.XEApp (T.XELet _ _ _) (T.XEVar v) -> O.nameId v == 4001
+       _ -> False)
 
 buildHelperChecks :: IO ()
 buildHelperChecks = do
