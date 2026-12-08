@@ -706,10 +706,10 @@ def verify_named_hotspot_workers(contract, llvm_text):
             for nxt in fn_edges.get(fn, ()):
                 if nxt not in seen_fns:
                     fstack.append(nxt)
-        return {fn for fn in seen_fns if fn.startswith('@mlf.worker.')}
+        return {fn for fn in seen_fns if fn.startswith('@mlf.worker.') or fn.startswith('@mlf.result.')}
 
     def has_self_musttail(w):
-        return f'musttail call ptr {w}(' in defs[w]
+        return bool(re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
 
     required_self_tail = (
         'scanOr', 'scanAnd', 'sumDown',
@@ -731,9 +731,9 @@ def verify_named_hotspot_workers(contract, llvm_text):
     mut_workers = reachable_workers_for_export('doMutLoop')
     mut_cycle = []
     for w in mut_workers:
-        targets = set(re.findall(r'musttail call ptr (@mlf\.worker\.\d+)\(', defs[w]))
+        targets = set(re.findall(r'musttail call (?:ptr|\{ i64, ptr \}|\{ ptr, ptr \}) (@mlf\.(?:worker|result)\.\d+)\(', defs[w]))
         for t in targets:
-            if t != w and t in mut_workers and f'musttail call ptr {w}(' in defs[t]:
+            if t != w and t in mut_workers and re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[t]):
                 mut_cycle.append((w, t))
     if not mut_cycle:
         raise ValueError(f'named export doMutLoop has no reachable mutual-musttail cycle (reachable={sorted(mut_workers)})')

@@ -33,7 +33,7 @@ module Bootstrap.LLVM.FunctionPolicy where {
           then " alwaysinline"
           else if startsWith "@mlf.code." name || startsWith "@mlf.curry." name
                then " noinline optnone"
-          else if startsWith "@mlf.multi." name
+          else if startsWith "@mlf.multi." name || startsWith "@mlf.result." name
                then " noinline"
           else if startsWith "@mlf.worker." name then let {
             boundary = keepWorker || instructionCount facts >= 64

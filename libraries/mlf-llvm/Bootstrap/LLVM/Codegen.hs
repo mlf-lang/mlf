@@ -109,7 +109,7 @@ module Bootstrap.LLVM.Codegen where {
       ks = K.kernels fs
     } in
     let {
-      rs = R.plan cs fs ks
+      rs = R.plan cs fs ks term
     } in
     let {
       baseScope = FunctionScope fs (A.lambdaFreeTable term) (Just (indexWorkerEscapes fs term));
@@ -198,7 +198,6 @@ module Bootstrap.LLVM.Codegen where {
             allStrict = L.length order == L.length (A.entryOrder f);
             canDirectMustTail = allStrict &&
               L.not (S.member O.compareName name (numericKernels state)) &&
-              L.not (M.member O.compareName name (resultPlans state)) &&
               L.not (M.member O.compareName name (producerPlans state)) &&
               workerPadding state (O.nameId name) == 0;
             symbol = "@" ++ prefix ++ "_w_" ++ showInt slot;
@@ -1007,13 +1006,19 @@ module Bootstrap.LLVM.Codegen where {
          });
       cgPure name
     };
-  -- Internal aggregate domain: never a CGBinding or a value passed to force.
-  resultType :: String;
-  resultType = "{ i64, ptr }";
+  -- Internal 2-register aggregate return domains (16 bytes each): never a
+  -- CGBinding or a value passed to force. Every pointer slot holds a canonical
+  -- ABI v9 MlfValue* (lazy thunk or WHNF handle), extracted immediately before
+  -- any subsequent allocation.
+  resultTypeFor :: R.ResultShape -> String;
+  resultTypeFor shape = case shape of {
+    R.ResultSum1 -> "{ i64, ptr }";
+    R.ResultProd2 -> "{ ptr, ptr }"
+  };
   resultSymbol :: XName -> String;
   resultSymbol name = "@mlf.result." ++ showInt (O.nameId name);
-  resultWorker :: XName -> A.WorkerFunction -> Build String;
-  resultWorker name f = do {
+  resultWorker :: R.ResultShape -> XName -> A.WorkerFunction -> Build String;
+  resultWorker shape name f = do {
     let { symbol = resultSymbol name };
     seen <- gets (\state -> S.member compareString symbol (workers state));
     if seen then cgPure () else do {
@@ -1023,56 +1028,114 @@ module Bootstrap.LLVM.Codegen where {
       let { registers = L.map (\i -> "%a" ++ showInt i) (L.range 0 (L.length names - 1)) };
       let { scope = M.fromList O.compareName
               (L.zipWith (\n register -> (,) n (CGWorkerArgument register (S.member O.compareName n (A.strict f)))) names registers) };
-      definitionTyped resultType symbol (L.map pointer registers) (evaluateResult scope (A.functionBody f))
+      definitionBodyTyped (resultTypeFor shape) symbol (L.map pointer registers)
+        (finishResult shape (L.length registers) scope (A.functionBody f))
     };
     cgPure symbol
   };
-  invokeResult :: Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
-  invokeResult scope name f args = do {
-    symbol <- resultWorker name f;
+  invokeResult :: R.ResultShape -> Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build String;
+  invokeResult shape scope name f args = do {
+    symbol <- resultWorker shape name f;
     -- Exact original ordinary call schedule; no new input demand or wrappers.
     preparedArguments <- workerArguments scope f args;
     let { captured = L.fst preparedArguments; values = L.snd preparedArguments };
-    callTyped resultType symbol (L.map pointer (L.append captured values))
+    callTyped (resultTypeFor shape) symbol (L.map pointer (L.append captured values))
   };
-  packResult :: Int -> String -> Build String;
-  packResult tag payload = do {
-    first <- result ("insertvalue " ++ (resultType ++ (" zeroinitializer, i64 " ++ (showInt tag ++ ", 0"))));
-    result ("insertvalue " ++ (resultType ++ (" " ++ (first ++ (", ptr " ++ (payload ++ ", 1"))))))
+  invokeResultTail :: R.ResultShape -> Int -> Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased -> Build ();
+  invokeResultTail shape callerArity scope name f args = do {
+    symbol <- resultWorker shape name f;
+    preparedArguments <- workerArguments scope f args;
+    let {
+      retTy = resultTypeFor shape;
+      operands = L.map pointer (L.append (L.fst preparedArguments) (L.snd preparedArguments));
+      prefix = if L.length operands == callerArity && L.not (liveWorkerSlot scope)
+        then "musttail call " else "tail call "
+    };
+    value <- result (prefix ++ retTy ++ " " ++ symbol ++ "(" ++ L.intercalate ", " operands ++ ")");
+    emit ("  ret " ++ retTy ++ " " ++ value)
   };
-  evaluateResult :: Map XName CGBinding -> XErased -> Build String;
-  evaluateResult = evaluateResultWithDemands Nothing;
-  evaluateResultWithDemands demands scope expression = case expression of {
+  packResultSum :: Int -> String -> Build String;
+  packResultSum tag payload = do {
+    first <- result ("insertvalue { i64, ptr } zeroinitializer, i64 " ++ (showInt tag ++ ", 0"));
+    result ("insertvalue { i64, ptr } " ++ (first ++ (", ptr " ++ (payload ++ ", 1"))))
+  };
+  packResultProd2 :: String -> String -> Build String;
+  packResultProd2 firstField secondField = do {
+    first <- result ("insertvalue { ptr, ptr } zeroinitializer, ptr " ++ (firstField ++ ", 0"));
+    result ("insertvalue { ptr, ptr } " ++ (first ++ (", ptr " ++ (secondField ++ ", 1"))))
+  };
+  finishResult :: R.ResultShape -> Int -> Map XName CGBinding -> XErased -> Build ();
+  finishResult shape callerArity = finishResultWithDemands shape callerArity Nothing;
+  finishResultWithDemands :: R.ResultShape -> Int -> Maybe A.LetDemands ->
+                             Map XName CGBinding -> XErased -> Build ();
+  finishResultWithDemands shape callerArity demands scope expression = case expression of {
     XELet n rhs body -> do {
-      fs <- gets functions;
-      if M.member O.compareName n fs then evaluateResult scope body else do {
-        emitDemandedLet demands fs scope n rhs body evaluateResultWithDemands
+      state <- get;
+      let { fs = functions state };
+      if M.member O.compareName n fs then finishResult shape callerArity scope body
+      else case matchLetResultCase state n rhs body of {
+        Just ((,,,,) callee g info args alternatives) ->
+          finishResultCase (finishResult shape callerArity) scope callee g info args alternatives;
+        Nothing ->
+          emitDemandedLet demands fs scope n rhs body (finishResultWithDemands shape callerArity)
       }
     };
-    XECase subject alternatives -> evaluateCaseTyped resultType evaluateResult scope subject alternatives;
+    XELetRec bindings body -> do {
+      recursive <- recursiveBindings scope bindings body;
+      finishResult shape callerArity recursive body
+    };
+    XECase subject alternatives -> do {
+      state <- get;
+      case matchResultCase state subject alternatives of {
+        Just ((,,,) callee g info args) ->
+          finishResultCase (finishResult shape callerArity) scope callee g info args alternatives;
+        Nothing -> finishCase (finishResult shape callerArity) scope subject alternatives
+      }
+    };
     _ -> case O.applications expression of {
       (,) (XEConstructor c) args -> do {
         constructor <- lookupConstructor c;
-        case constructor of {
-          (,) tag arity ->
+        case (,) shape constructor of {
+          (,) R.ResultSum1 ((,) tag arity) ->
             if arity == 0 then
-              if L.null args then packResult tag "null" else failure "LLVM invalid admitted nullary result"
+              if L.null args then do {
+                packed <- packResultSum tag "null";
+                emit ("  ret { i64, ptr } " ++ packed)
+              } else failure "LLVM invalid admitted nullary result"
             else if arity == 1 then case args of {
-              (:) field [] -> do { payload <- thunk scope field; packResult tag payload };
+              (:) field [] -> do {
+                payload <- thunk scope field;
+                packed <- packResultSum tag payload;
+                emit ("  ret { i64, ptr } " ++ packed)
+              };
               _ -> failure "LLVM invalid admitted unary result"
-            } else failure "LLVM unsupported admitted result constructor"
+            } else failure "LLVM unsupported admitted sum result constructor";
+          (,) R.ResultProd2 ((,) _ arity) ->
+            if arity == 2 then case args of {
+              [firstArg, secondArg] -> do {
+                firstVal <- thunk scope firstArg;
+                secondVal <- thunk scope secondArg;
+                packed <- packResultProd2 firstVal secondVal;
+                emit ("  ret { ptr, ptr } " ++ packed)
+              };
+              _ -> failure "LLVM invalid admitted product result"
+            } else failure "LLVM unsupported admitted product result constructor"
         }
       };
       (,) (XEPrimitive PIfThenElse) ((:) condition ((:) yes ((:) no []))) -> do {
         value <- evaluate scope condition;
         test <- result ("icmp eq ptr " ++ (value ++ (", " ++ immediate 6)));
-        choose resultType test (evaluateResult scope yes) (evaluateResult scope no)
+        finishChoice test (finishResult shape callerArity scope yes) (finishResult shape callerArity scope no)
+      };
+      (,) (XEPrimitive PSeq) ((:) first ((:) next [])) -> do {
+        evaluate scope first;
+        finishResult shape callerArity scope next
       };
       (,) (XEVar name) args -> do {
         fs <- gets functions;
         case M.lookup O.compareName name fs of {
           Just f -> if L.length args == L.length (A.parameters f)
-                    then invokeResult scope name f args
+                    then invokeResultTail shape callerArity scope name f args
                     else failure "LLVM unsaturated admitted result call";
           Nothing -> failure "LLVM unknown admitted result call"
         }
@@ -1081,68 +1144,190 @@ module Bootstrap.LLVM.Codegen where {
     }
   };
   resultAlternatives :: R.ResultInfo -> [] XErasedAlternative -> Bool;
-  resultAlternatives info alternatives = case alternatives of {
-    (:) (XErasedAlternative (XConstructorPattern first firstFields) a)
-      ((:) (XErasedAlternative (XConstructorPattern second secondFields) b) []) ->
-      L.not (eqString first second) &&
-      resultPattern info first firstFields && resultPattern info second secondFields;
-    _ -> False
+  resultAlternatives info alternatives = case R.resultShape info of {
+    R.ResultProd2 -> case alternatives of {
+      (:) (XErasedAlternative (XConstructorPattern only fields) _) [] ->
+        resultPattern info only fields;
+      _ -> False
+    };
+    R.ResultSum1 -> case alternatives of {
+      (:) (XErasedAlternative (XConstructorPattern first firstFields) _)
+        ((:) (XErasedAlternative (XConstructorPattern second secondFields) _) []) ->
+        L.not (eqString first second) &&
+        resultPattern info first firstFields && resultPattern info second secondFields;
+      (:) (XErasedAlternative (XConstructorPattern first firstFields) _)
+        ((:) (XErasedAlternative (XDefaultPattern optional) defaultBody) []) ->
+        resultPattern info first firstFields &&
+        (case optional of {
+          Nothing -> True;
+          Just bound -> L.not (R.occursFree bound defaultBody)
+        });
+      _ -> False
+    }
   };
   resultPattern :: R.ResultInfo -> String -> [] (Maybe XName) -> Bool;
   resultPattern info constructor fields = case R.descriptor info constructor of {
-    Just ((,) tag arity) -> L.length fields == arity;
+    Just ((,) _ arity) -> L.length fields == arity;
     Nothing -> False
   };
-  evaluateResultCase :: (Map XName CGBinding -> XErased -> Build String) ->
-                        Map XName CGBinding -> XName -> A.WorkerFunction -> [] XErased ->
-                        [] XErasedAlternative -> Build String;
-  evaluateResultCase finish scope name f args alternatives = do {
-    aggregate <- invokeResult scope name f args;
-    tag <- result ("extractvalue " ++ (resultType ++ (" " ++ (aggregate ++ ", 0"))));
-    -- Extract to an ordinary ptr SSA before any subsequent allocation. Null is
-    -- legal here: the explicit tag distinguishes unary null from nullary.
-    payload <- result ("extractvalue " ++ (resultType ++ (" " ++ (aggregate ++ ", 1"))));
-    labelled <- L.mapM (\alternative -> do { label <- fresh "result.case."; cgPure ((,) label alternative) }) alternatives;
-    missing <- fresh "result.missing.";
-    join <- fresh "result.join.";
-    entries <- L.mapM caseSwitchEntry labelled;
-    emit ("  switch i64 " ++ (tag ++ (", label %" ++ (missing ++ " ["))));
-    L.mapM_ emit (L.concat entries);
-    emit "  ]";
-    forcedBefore <- gets forcedValues;
-    incoming <- L.mapM (\entry -> case entry of {
-      (,) target (XErasedAlternative pattern body) -> do {
-        modify (withForcedValues forcedBefore);
-        label target;
-        local <- resultCaseScope scope payload pattern body;
-        value <- finish local body;
-        from <- gets block;
-        emit ("  br label %" ++ join);
-        cgPure ((,) value from)
-      }
-    }) labelled;
-    label missing;
-    emit "  call void @mlf_match_failure()";
-    emit "  unreachable";
-    label join;
-    modify (withForcedValues forcedBefore);
-    phi "ptr" incoming
-  };
-  resultCaseScope :: Map XName CGBinding -> String -> XPattern -> XErased -> Build (Map XName CGBinding);
-  resultCaseScope scope payload pattern body = case pattern of {
-    XConstructorPattern constructor [] -> cgPure scope;
-    XConstructorPattern constructor ((:) optional []) -> case optional of {
-      Nothing -> cgPure scope;
-      Just name -> do {
-        fs <- gets functions;
-        if S.member O.compareName name (A.needed fs body) then do {
-          facts <- gets constructorFacts;
-          let { flags = M.findWithDefault compareString [] constructor facts };
-          cgPure (M.insert O.compareName name (CGBinding payload (L.fromMaybe False (L.at 0 flags))) scope)
-        } else cgPure scope
-      }
+  matchResultCase :: Output -> XErased -> [] XErasedAlternative ->
+                     Maybe ((,,,) XName A.WorkerFunction R.ResultInfo ([] XErased));
+  matchResultCase state scrutinee alternatives = case O.applications scrutinee of {
+    (,) (XEVar name) args -> case M.lookup O.compareName name (resultPlans state) of {
+      Just info -> case M.lookup O.compareName name (functions state) of {
+        Just f ->
+          if L.length args == L.length (A.parameters f) && resultAlternatives info alternatives
+          then Just ((,,,) name f info args)
+          else Nothing;
+        Nothing -> Nothing
+      };
+      Nothing -> Nothing
     };
-    _ -> failure "LLVM invalid admitted result pattern"
+    _ -> Nothing
+  };
+  matchLetResultCase :: Output -> XName -> XErased -> XErased ->
+                        Maybe ((,,,,) XName A.WorkerFunction R.ResultInfo ([] XErased) ([] XErasedAlternative));
+  matchLetResultCase state binder rhs body =
+    if M.member O.compareName binder (functions state) then Nothing
+    else case body of {
+      XECase (XEVar subject) alternatives ->
+        if O.eqName binder subject then
+          case matchResultCase state rhs alternatives of {
+            Just ((,,,) name f info args) ->
+              if L.not (R.occursFreeInAlternatives binder alternatives)
+              then Just ((,,,,) name f info args alternatives)
+              else Nothing;
+            Nothing -> Nothing
+          }
+        else Nothing;
+      _ -> Nothing
+    };
+  bindResultField :: Map XName A.WorkerFunction -> Map String ([] Bool) -> String -> Int ->
+                     Maybe XName -> String -> XErased -> Map XName CGBinding -> Map XName CGBinding;
+  bindResultField fs facts constructor index optional value body scope = case optional of {
+    Nothing -> scope;
+    Just name ->
+      if S.member O.compareName name (A.needed fs body) then
+        let { flags = M.findWithDefault compareString [] constructor facts } in
+        M.insert O.compareName name (CGBinding value (L.fromMaybe False (L.at index flags))) scope
+      else scope
+  };
+  resultSumCaseScope :: Map XName CGBinding -> String -> XPattern -> XErased -> Build (Map XName CGBinding);
+  resultSumCaseScope scope payload pattern body = case pattern of {
+    XDefaultPattern _ -> cgPure scope;
+    XConstructorPattern _ [] -> cgPure scope;
+    XConstructorPattern constructor ((:) optional []) -> do {
+      fs <- gets functions;
+      facts <- gets constructorFacts;
+      cgPure (bindResultField fs facts constructor 0 optional payload body scope)
+    };
+    _ -> failure "LLVM invalid admitted sum result pattern"
+  };
+  resultProd2CaseScope :: Map XName CGBinding -> String -> String -> XPattern -> XErased -> Build (Map XName CGBinding);
+  resultProd2CaseScope scope firstVal secondVal pattern body = case pattern of {
+    XConstructorPattern constructor [opt0, opt1] -> do {
+      fs <- gets functions;
+      facts <- gets constructorFacts;
+      let {
+        with0 = bindResultField fs facts constructor 0 opt0 firstVal body scope;
+        with1 = bindResultField fs facts constructor 1 opt1 secondVal body with0
+      };
+      cgPure with1
+    };
+    _ -> failure "LLVM invalid admitted product result pattern"
+  };
+  evaluateResultCase :: String -> (Map XName CGBinding -> XErased -> Build String) ->
+                        Map XName CGBinding -> XName -> A.WorkerFunction -> R.ResultInfo ->
+                        [] XErased -> [] XErasedAlternative -> Build String;
+  evaluateResultCase retTy finish scope name f info args alternatives = case R.resultShape info of {
+    R.ResultProd2 -> case alternatives of {
+      (:) (XErasedAlternative pattern body) [] -> do {
+        aggregate <- invokeResult R.ResultProd2 scope name f args;
+        -- Extract both ptr slots to ordinary SSA registers before any allocation.
+        firstVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 0");
+        secondVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 1");
+        local <- resultProd2CaseScope scope firstVal secondVal pattern body;
+        finish local body
+      };
+      _ -> failure "LLVM invalid admitted product result alternatives"
+    };
+    R.ResultSum1 -> do {
+      aggregate <- invokeResult R.ResultSum1 scope name f args;
+      tag <- result ("extractvalue { i64, ptr } " ++ aggregate ++ ", 0");
+      -- Extract to an ordinary ptr SSA before any subsequent allocation. Null is
+      -- legal here: the explicit tag distinguishes unary null from nullary.
+      payload <- result ("extractvalue { i64, ptr } " ++ aggregate ++ ", 1");
+      labelled <- L.mapM (\alternative -> do { target <- fresh "result.case."; cgPure ((,) target alternative) }) alternatives;
+      missing <- fresh "result.missing.";
+      join <- fresh "result.join.";
+      let { fallback = L.fromMaybe missing (caseFallback labelled) };
+      entries <- L.mapM caseSwitchEntry labelled;
+      emit ("  switch i64 " ++ (tag ++ (", label %" ++ (fallback ++ " ["))));
+      L.mapM_ emit (L.concat entries);
+      emit "  ]";
+      saved <- get;
+      incoming <- L.mapM (\entry -> case entry of {
+        (,) target (XErasedAlternative pattern body) -> do {
+          modify (restoreBranchCaches saved);
+          label target;
+          local <- resultSumCaseScope scope payload pattern body;
+          value <- finish local body;
+          from <- gets block;
+          emit ("  br label %" ++ join);
+          cgPure ((,) value from)
+        }
+      }) labelled;
+      if eqString fallback missing then do {
+        label missing;
+        emit "  call void @mlf_match_failure()";
+        emit "  unreachable"
+      } else cgPure ();
+      label join;
+      modify (restoreBranchCaches saved);
+      phi retTy incoming
+    }
+  };
+  finishResultCase :: (Map XName CGBinding -> XErased -> Build ()) ->
+                      Map XName CGBinding -> XName -> A.WorkerFunction -> R.ResultInfo ->
+                      [] XErased -> [] XErasedAlternative -> Build ();
+  finishResultCase finish scope name f info args alternatives = case R.resultShape info of {
+    R.ResultProd2 -> case alternatives of {
+      (:) (XErasedAlternative pattern body) [] -> do {
+        aggregate <- invokeResult R.ResultProd2 scope name f args;
+        -- Extract both ptr slots to ordinary SSA registers before any allocation.
+        firstVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 0");
+        secondVal <- result ("extractvalue { ptr, ptr } " ++ aggregate ++ ", 1");
+        local <- resultProd2CaseScope scope firstVal secondVal pattern body;
+        finish local body
+      };
+      _ -> failure "LLVM invalid admitted product result alternatives"
+    };
+    R.ResultSum1 -> do {
+      aggregate <- invokeResult R.ResultSum1 scope name f args;
+      tag <- result ("extractvalue { i64, ptr } " ++ aggregate ++ ", 0");
+      payload <- result ("extractvalue { i64, ptr } " ++ aggregate ++ ", 1");
+      labelled <- L.mapM (\alternative -> do { target <- fresh "result.case."; cgPure ((,) target alternative) }) alternatives;
+      missing <- fresh "result.missing.";
+      let { fallback = L.fromMaybe missing (caseFallback labelled) };
+      entries <- L.mapM caseSwitchEntry labelled;
+      emit ("  switch i64 " ++ (tag ++ (", label %" ++ (fallback ++ " ["))));
+      L.mapM_ emit (L.concat entries);
+      emit "  ]";
+      saved <- get;
+      L.mapM_ (\entry -> case entry of {
+        (,) target (XErasedAlternative pattern body) -> do {
+          modify (restoreBranchCaches saved);
+          label target;
+          local <- resultSumCaseScope scope payload pattern body;
+          finish local body
+        }
+      }) labelled;
+      if eqString fallback missing then do {
+        label missing;
+        emit "  call void @mlf_match_failure()";
+        emit "  unreachable"
+      } else cgPure ()
+    }
   };
   worker :: XName -> A.WorkerFunction -> Build String;
   worker name f = do {
@@ -1636,8 +1821,11 @@ module Bootstrap.LLVM.Codegen where {
             value <- evaluateDeferredProducer info scope;
             emit ("  ret ptr " ++ value)
           };
-          Nothing -> do {
-            emitDemandedLet demands fs scope n rhs body (finishTransfer deferred arity)
+          Nothing -> case matchLetResultCase state n rhs body of {
+            Just ((,,,,) callee g info args alternatives) ->
+              finishResultCase finish scope callee g info args alternatives;
+            Nothing ->
+              emitDemandedLet demands fs scope n rhs body (finishTransfer deferred arity)
           }
         }
       }
@@ -1647,22 +1835,12 @@ module Bootstrap.LLVM.Codegen where {
       finish recursive body
     };
     XECase scrutinee alternatives -> do {
-      -- Preserve admitted result-worker unboxing. Its existing result join is
-      -- intentional; ordinary constructor cases can return from each branch.
-      fs <- gets functions;
-      plans <- gets resultPlans;
-      let { specialized = case O.applications scrutinee of {
-        (,) (XEVar name) args -> case M.lookup O.compareName name plans of {
-          Just info -> case M.lookup O.compareName name fs of {
-            Just f -> L.length args == L.length (A.parameters f) && resultAlternatives info alternatives;
-            Nothing -> False
-          };
-          Nothing -> False
-        };
-        _ -> False
-      } };
-      if specialized then finishOrdinaryValue scope expression
-      else finishCase finish scope scrutinee alternatives
+      state <- get;
+      case matchResultCase state scrutinee alternatives of {
+        Just ((,,,) callee g info args) ->
+          finishResultCase finish scope callee g info args alternatives;
+        Nothing -> finishCase finish scope scrutinee alternatives
+      }
     };
     _ -> case O.applications expression of {
       (,) (XEPrimitive PIfThenElse) [condition,yes,no] ->
@@ -2390,7 +2568,13 @@ module Bootstrap.LLVM.Codegen where {
             case recipePlan n plans of {
               Just info -> evaluateDeferredProducer info scope;
               Nothing -> do {
-                emitDemandedLet demands fs scope n rhs body (evaluateWithDemands 0)
+                state <- get;
+                case matchLetResultCase state n rhs body of {
+                  Just ((,,,,) callee g info args alternatives) ->
+                    evaluateResultCase "ptr" evaluate scope callee g info args alternatives;
+                  Nothing ->
+                    emitDemandedLet demands fs scope n rhs body (evaluateWithDemands 0)
+                }
               }
             }
           }
@@ -2603,19 +2787,11 @@ module Bootstrap.LLVM.Codegen where {
   evaluateCase :: (Map XName CGBinding -> XErased -> Build String) ->
                   Map XName CGBinding -> XErased -> [] XErasedAlternative -> Build String;
   evaluateCase finish scope scrutinee alternatives = do {
-    fs <- gets functions;
-    plans <- gets resultPlans;
-    case O.applications scrutinee of {
-      (,) (XEVar name) args -> case M.lookup O.compareName name plans of {
-        Just info -> case M.lookup O.compareName name fs of {
-          Just f -> if (L.length args == L.length (A.parameters f)) && resultAlternatives info alternatives
-                    then evaluateResultCase finish scope name f args alternatives
-                    else evaluateCaseTyped "ptr" finish scope scrutinee alternatives;
-          Nothing -> evaluateCaseTyped "ptr" finish scope scrutinee alternatives
-        };
-        Nothing -> evaluateCaseTyped "ptr" finish scope scrutinee alternatives
-      };
-      _ -> evaluateCaseTyped "ptr" finish scope scrutinee alternatives
+    state <- get;
+    case matchResultCase state scrutinee alternatives of {
+      Just ((,,,) name f info args) ->
+        evaluateResultCase "ptr" finish scope name f info args alternatives;
+      Nothing -> evaluateCaseTyped "ptr" finish scope scrutinee alternatives
     }
   };
   evaluateCaseTyped :: String -> (Map XName CGBinding -> XErased -> Build String) ->
