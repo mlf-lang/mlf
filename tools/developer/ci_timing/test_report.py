@@ -266,6 +266,37 @@ class TimingTest(unittest.TestCase):
         second["gate"] = None
         self.assertEqual(len(self.summarize([first, second])["cohorts"]), 2)
 
+    def test_cohort_gate_distinguishes_skipped_and_active_namesakes(self):
+        self.jobs[4]["name"] = self.jobs[0]["name"]
+        first = self.invoke("--gate", "3", "--needs", "1")
+        second = self.invoke("--gate", "3", "--needs", "5")
+        second["run"]["id"] = 11
+        self.assertEqual(first["job_selection_sha256"], second["job_selection_sha256"])
+        cohorts = self.summarize([first, second])["cohorts"]
+        gaps = [c["metrics"]["last_predecessor_end_to_gate_start_seconds"]["p50"]
+                for c in cohorts]
+        self.assertEqual(sorted(gaps), [8, 12])
+
+    def test_cohort_durations_must_agree_with_source_clocks(self):
+        source = self.invoke("--gate", "3", "--needs", "1", "2", "5")
+        for field in ("run_start_to_last_job_end_seconds",
+                      "first_runner_start_to_last_runner_end_seconds",
+                      "last_predecessor_end_to_gate_start_seconds"):
+            with self.subTest(field=field):
+                broken = deepcopy(source)
+                target = broken if field in broken else broken["gate"]
+                target[field] = 99999
+                self.assertIn("invalid report", self.summarize([broken], error=True))
+        broken = deepcopy(source)
+        broken["jobs"][0]["active_seconds"] = 99
+        broken["observed_runner_seconds"] = broken["total_runner_seconds"] = 110
+        self.assertIn("invalid report", self.summarize([broken], error=True))
+        for bad in (True, "2026-12-07T00:00:01", None):
+            with self.subTest(start=bad):
+                broken = deepcopy(source)
+                broken["jobs"][0]["started_at"] = bad
+                self.assertIn("invalid report", self.summarize([broken], error=True))
+
     def test_cohort_matrix_multiplicity_and_ephemeral_runner_names(self):
         self.jobs[1]["name"] = self.jobs[0]["name"]
         first = self.invoke()

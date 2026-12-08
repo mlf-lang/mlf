@@ -115,12 +115,18 @@ of job instances rather than attempts. Actual runner names are retained for
 inspection but ephemeral hosted names do not split cohorts. Requested labels
 are not proof of identical hardware or runner images.
 
-Gate grouping uses the selected gate's name/labels and the multiset of its
-supplied direct predecessors' names/labels, not their changing job IDs. Missing
-gate selection stays separate. The aggregator does not infer dependencies or
-reinterpret the gap as pure queue time.
+Gate grouping uses the name, requested labels and skipped flag of the gate and
+each supplied direct predecessor. It preserves repeated entries and keeps a
+missing gate selection separate. Jobs with identical values for all three
+fields are indistinguishable across attempts. The aggregator does not infer
+dependencies or interpret this gap as pure queue time.
 
-Malformed reports, non-finite/negative/boolean durations, duplicate job IDs,
-selection-fingerprint drift and inconsistent runner totals are rejected with
-exit status 2 and no partial JSON. The existing regression command above covers
-both CLIs using small synthetic captures; no compiler is required.
+The aggregator checks measured job durations, attempt spans and reported gate
+gaps against the saved timestamps. Reports omit runner IDs, so missing job and
+gate measurements stay missing even if clock values are available. These checks
+establish internal consistency only. They cannot authenticate the original
+capture or verify the supplied dependency graph.
+
+Invalid timestamps, inconsistent durations or runner totals, duplicate job IDs
+and selection-fingerprint mismatches produce exit status 2 with no partial JSON.
+The regression command above covers both CLIs using small synthetic captures.
