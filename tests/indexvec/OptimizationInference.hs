@@ -5,12 +5,15 @@ import Control.Monad (filterM, forM_, unless)
 import Data.Bits (testBit)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import qualified Bootstrap.Data as Data
 import qualified Bootstrap.Elaborate as E
 import qualified Bootstrap.Graph as G
 import qualified Bootstrap.Graph.Solver as Solver
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.Map as M
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.X.Type as XT
 import qualified MLF.Host.Base as H
 
 check :: (Eq a, Show a) => String -> a -> a -> IO ()
@@ -240,6 +243,132 @@ localSolveChecks = forM_ [(0,1,1),(0,1,8),(-1701,1031,12)] $ \(offset,stride,dep
   actual <- right "inference/audit-deep-local-quotient" (Solver.finish local)
   check "inference/local-lca-preserves-complete-graph-links-binders-and-flags" True (same expected actual)
 
+intMapDisjointChecks :: IO ()
+intMapDisjointChecks = do
+  let sets :: [[H.Int]]
+      sets =
+        [ [],
+          [0],
+          [-1],
+          [minBound],
+          [maxBound],
+          [minBound, maxBound],
+          [-1, 0, 1],
+          [minBound, minBound + 1, -7, -1],
+          [0, 1, 2, 3, 7, 8, 63, 64, 65],
+          [-65, -64, -63, -2, 0, 64, maxBound - 1, maxBound],
+          [1024, 1025, 2048, 4096],
+          [1026, 2049, 4097, maxBound],
+          [minBound, -4096, -1024, 1024, 4096]
+        ]
+      toMap ks = IM.fromList [(k, error ("disjoint/member forced value for " ++ show k)) | k <- ks]
+  forM_ sets $ \xs -> do
+    let mx = toMap xs
+        sx = Set.fromList xs
+    forM_ [minBound, minBound + 1, -64, -1, 0, 1, 64, 1024, 1026, maxBound] $ \probe ->
+      check "intmap/member-direct-matches-set-without-forcing-value"
+        (Set.member probe sx) (IM.member probe mx)
+    forM_ sets $ \ys -> do
+      let my = toMap ys
+          expected = Set.disjoint sx (Set.fromList ys)
+      check "intmap/disjoint-matches-set-oracle" expected (IM.disjoint mx my)
+      check "intmap/disjoint-is-symmetric" (IM.disjoint mx my) (IM.disjoint my mx)
+
+denseValidationTreeChecks :: IO ()
+denseValidationTreeChecks = do
+  let gen child parent = T.Node (T.GGen child) parent T.Flexible
+      arr a b parent = T.Node (T.GArr a b) parent T.Flexible
+      bot parent = T.Node T.GBot parent T.Flexible
+      diagnostic result = case result of
+        T.Left msg -> Just (H.unpack msg)
+        T.Right _ -> Nothing
+      -- 0 roots + a missing binder: root count must still report first.
+      zeroRootMissing = G.mkGraph (IM.fromList
+        [(0, gen 1 (T.Just 99)), (1, bot (T.Just 0))]) IM.empty 2
+      -- 2 roots + a missing binder: root count must still report first.
+      twoRootMissing = G.mkGraph (IM.fromList
+        [(0, gen 1 T.Nothing), (1, gen 2 T.Nothing), (2, bot (T.Just 99))]) IM.empty 3
+      -- 1 root + a missing binder.
+      missingBinder = G.mkGraph (IM.fromList
+        [(0, gen 1 T.Nothing), (1, bot (T.Just 99))]) IM.empty 2
+      -- 1 root + a cycle in the binding tree (1 -> 2 -> 1).
+      cyclicBinding = G.mkGraph (IM.fromList
+        [(0, gen 1 T.Nothing), (1, arr 2 3 (T.Just 2)), (2, bot (T.Just 1)), (3, bot (T.Just 0))]) IM.empty 4
+      -- Valid dense graph crossing the sign boundary (-2..2).
+      signedDense = G.mkGraph (IM.fromList
+        [(-2, gen (-1) T.Nothing),
+         (-1, arr 0 1 (T.Just (-2))),
+         (0, bot (T.Just (-1))),
+         (1, arr 2 0 (T.Just (-1))),
+         (2, bot (T.Just 1))]) IM.empty 3
+  check "graph/dense-bounds-selected-for-signed-dense-graph" (Just (-2, 2))
+    (case G.denseBounds signedDense of { T.Just pair -> Just pair; T.Nothing -> Nothing })
+  check "graph/dense-zero-roots-precedes-missing-binder"
+    (Just "graph must have one binding root") (diagnostic (G.validateGraph zeroRootMissing))
+  check "graph/dense-two-roots-precedes-missing-binder"
+    (Just "graph must have one binding root") (diagnostic (G.validateGraph twoRootMissing))
+  check "graph/dense-missing-binder"
+    (Just "missing binder") (diagnostic (G.validateGraph missingBinder))
+  check "graph/dense-cyclic-binding-tree"
+    (Just "cyclic binding tree") (diagnostic (G.validateGraph cyclicBinding))
+  check "graph/dense-signed-valid-matches-sparse"
+    (diagnostic (G.validateSparse signedDense)) (diagnostic (G.validateGraph signedDense))
+  check "graph/dense-signed-valid-succeeds" Nothing (diagnostic (G.validateGraph signedDense))
+  check "graph/export-counter-valid-empty" True (G.exportCounterValid (G.mkGraph IM.empty IM.empty minBound))
+  check "graph/export-counter-valid-signed-boundary" True
+    (G.exportCounterValid (G.mkGraph (IM.fromList [(-10, bot T.Nothing), (4, bot T.Nothing)]) (IM.singleton (-1) 4) 5))
+  check "graph/export-counter-rejects-node-at-next-id" False
+    (G.exportCounterValid (G.mkGraph (IM.fromList [(-10, bot T.Nothing), (5, bot T.Nothing)]) IM.empty 5))
+  check "graph/export-counter-rejects-link-at-next-id" False
+    (G.exportCounterValid (G.mkGraph (IM.fromList [(-10, bot T.Nothing)]) (IM.singleton 5 (-10)) 5))
+
+xTypeAndDataChecks :: IO ()
+xTypeAndDataChecks = do
+  let scalar n = T.XCon n []
+      int = scalar "Int"
+      bool = scalar "Bool"
+      var i = T.XVar (T.XTyVar i)
+      kindDiag result = case result of
+        T.Left msg -> Left (H.unpack msg)
+        T.Right k -> Right (kindShape k)
+      higherDecl = T.DataDeclK "Higher" [("f", T.KArrow T.Star T.Star), ("a", T.Star)]
+        [T.ConstructorDecl "MkHigher" [T.Application (T.Parameter "f") (T.Parameter "a")]]
+      wrapDecl = T.DataDecl "Wrap" [] [T.ConstructorDecl "MkWrap" [T.Applied "Higher" [T.Applied "[]" [], T.Applied "Int" []]]]
+  ds <- right "data/validate-declarations-single-kind-map" (Data.validateDeclarations [wrapDecl, higherDecl])
+  let bombBounds = error "closed XType unexpectedly forced bounds environment"
+      closedMono = T.XArrow (T.XCon "[]" [T.XCon "[]" [T.XCon "[]" [int]]])
+        (T.XCon "(,)" [T.XApply (scalar "[]") bool, T.XCon "Higher" [scalar "[]", int]])
+      closedPoly = T.XForall (T.XTyVar 0) T.XBot
+        (T.XForall (T.XTyVar 1) (T.XBotKind (T.KArrow T.Star T.Star))
+          (T.XArrow (T.XApply (var 1) (var 0)) (T.XCon "[]" [var 0])))
+      closedProj = T.XForall (T.XTyVar 0) T.XBot
+        (T.XForall (T.XTyVar 1) (T.XArrow (var 0) int) (T.XArrow (var 0) (var 1)))
+  check "xtype/closed-mono-skips-bounds-and-freevars" (Right "*") (kindDiag (XT.kindOf ds bombBounds closedMono))
+  check "xtype/closed-poly-skips-bounds-and-freevars" (Right "*") (kindDiag (XT.kindOf ds bombBounds closedPoly))
+  check "xtype/closed-projection-nested-arrow-skips-bounds" (Right "*") (kindDiag (XT.kindOf ds bombBounds closedProj))
+  -- Open valid type with closed bound in bounds map exercises visitKind closed fast path.
+  let openEnv = M.fromList XT.compareTyVar [(T.XTyVar 1, T.XArrow int bool), (T.XTyVar 2, scalar "[]")]
+  check "xtype/open-valid-resolves-closed-bounds" (Right "*")
+    (kindDiag (XT.kindOf ds openEnv (T.XArrow (var 1) (T.XApply (var 2) int))))
+  -- Competing structural kind error (IO :: * -> * in arrow) + unbound free var 99:
+  -- free-variable resolution must still fire BEFORE structural kind error.
+  check "xtype/unbound-var-precedes-structural-kind-error" (Left "unbound type variable 99")
+    (kindDiag (XT.kindOf ds M.empty (T.XArrow (scalar "IO") (var 99))))
+  -- Cyclic var 2 precedes unbound var 9 in signed ascending order.
+  let cyclicEnv = M.singleton (T.XTyVar 2) (var 2)
+  check "xtype/cyclic-var-precedes-higher-unbound-var" (Left "cyclic type environment")
+    (kindDiag (XT.kindOf ds cyclicEnv (T.XApply (var 9) (T.XArrow (var 2) (var 5)))))
+  -- Capture-avoiding, shadowed, and non-free substitution using freeIn.
+  let captureCase = XT.substitute (T.XTyVar 0) (var 1) (T.XForall (T.XTyVar 1) T.XBot (T.XArrow (var 0) (var 1)))
+      shadowCase = XT.substitute (T.XTyVar 0) int (T.XForall (T.XTyVar 0) (var 0) (var 0))
+      unusedBody = XT.substitute (T.XTyVar 0) int (T.XForall (T.XTyVar 1) (var 0) (T.XArrow (var 1) bool))
+  check "xtype/substitute-avoids-capture" True
+    (XT.alphaEq captureCase (T.XForall (T.XTyVar 2) T.XBot (T.XArrow (var 1) (var 2))))
+  check "xtype/substitute-respects-shadowing-in-body-not-bound"
+    (typeShape (T.XForall (T.XTyVar 0) int (var 0))) (typeShape shadowCase)
+  check "xtype/substitute-skips-body-when-target-not-free"
+    (typeShape (T.XForall (T.XTyVar 1) int (T.XArrow (var 1) bool))) (typeShape unusedBody)
+
 run :: IO ()
 run = do
   orderingChecks
@@ -247,3 +376,6 @@ run = do
   dagTranslationChecks
   pathChecks
   localSolveChecks
+  intMapDisjointChecks
+  denseValidationTreeChecks
+  xTypeAndDataChecks

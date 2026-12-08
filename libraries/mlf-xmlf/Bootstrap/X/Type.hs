@@ -83,9 +83,9 @@ module Bootstrap.X.Type where {
       XCon c ts -> XCon c (L.map (substitute a replacement) ts);
       XApply f x -> apply (substitute a replacement f) (substitute a replacement x);
       XForall b bound body ->
-        if (equalTyVar a b || L.not (S.member compareTyVar a (freeVars body)))
+        if (equalTyVar a b || L.not (freeIn a body))
         then XForall b (substitute a replacement bound) body
-        else if S.member compareTyVar b (freeVars replacement)
+        else if freeIn b replacement
              then let {
                     used =
                       S.insert compareTyVar a
@@ -235,9 +235,89 @@ module Bootstrap.X.Type where {
       XCon name [] -> Right (D.constructorKind ds name 0);
       _ -> case projectionTypeLayout ty of {
         Just _ -> Right Star;
-        Nothing -> kindFromVariables ds bounds S.empty ty
+        Nothing -> case closedKindIn ds M.empty ty of {
+          Just k -> Right k;
+          Nothing -> kindFromVariables ds bounds S.empty ty
+        }
       }
     };
+  -- Fast path for well-kinded closed types without allocating freeVars or
+  -- error strings. Any unbound variable or kind error returns Nothing and
+  -- falls back to kindFromVariables, keeping exact free-variable error order.
+  closedKindIn :: DataEnv -> Map XTyVar Kind -> XType -> Maybe Kind;
+  closedKindIn ds env ty = case ty of {
+    XVar a -> M.lookup compareTyVar a env;
+    XBot -> Just Star;
+    XBotKind k -> Just k;
+    XArrow a b -> case closedKindIn ds env a of {
+      Just Star -> case closedKindIn ds env b of {
+        Just Star -> Just Star;
+        _ -> Nothing
+      };
+      _ -> Nothing
+    };
+    XCon c [] -> Just (D.constructorKind ds c 0);
+    XCon c ((:) arg []) -> closedUnaryKinds ds env ((:) c []) arg;
+    XCon c args -> closedConKinds ds env (D.constructorKind ds c (L.length args)) args;
+    XApply f a -> case closedKindIn ds env f of {
+      Just (KArrow domain result) -> case closedKindIn ds env a of {
+        Just ka -> if eqKind domain ka then Just result else Nothing;
+        Nothing -> Nothing
+      };
+      _ -> Nothing
+    };
+    XForall a bound body -> case closedKindIn ds env bound of {
+      Nothing -> Nothing;
+      Just k -> let { scope = M.insert compareTyVar a k env } in case body of {
+        XForall r tail inner -> case closedKindIn ds scope tail of {
+          Nothing -> Nothing;
+          Just result -> case inner of {
+            XArrow (XVar input) (XVar output) ->
+              if equalTyVar a input && equalTyVar r output then
+                if eqKind result Star && (equalTyVar a r || eqKind k Star)
+                then Just Star else Nothing
+              else closedKindIn ds (M.insert compareTyVar r result scope) inner;
+            _ -> closedKindIn ds (M.insert compareTyVar r result scope) inner
+          }
+        };
+        _ -> closedKindIn ds scope body
+      }
+    }
+  };
+  closedConKinds :: DataEnv -> Map XTyVar Kind -> Kind -> [] XType -> Maybe Kind;
+  closedConKinds ds env current args = case args of {
+    [] -> Just current;
+    (:) arg rest -> case current of {
+      Star -> Nothing;
+      KArrow domain result -> case closedKindIn ds env arg of {
+        Just ka -> if eqKind domain ka then closedConKinds ds env result rest else Nothing;
+        Nothing -> Nothing
+      }
+    }
+  };
+  closedUnaryKinds :: DataEnv -> Map XTyVar Kind -> [] String -> XType -> Maybe Kind;
+  closedUnaryKinds ds env names ty = case ty of {
+    XCon name ((:) arg []) -> closedUnaryKinds ds env ((:) name names) arg;
+    _ -> case closedKindIn ds env ty of {
+      Nothing -> Nothing;
+      Just base -> applyClosedUnaryKinds ds base names
+    }
+  };
+  applyClosedUnaryKinds :: DataEnv -> Kind -> [] String -> Maybe Kind;
+  applyClosedUnaryKinds ds base names = case names of {
+    [] -> Just base;
+    (:) name rest -> case D.constructorKind ds name 1 of {
+      KArrow domain result -> if eqKind domain base then case rest of {
+        (:) next more -> if eqString name next then
+          if eqKind domain result
+          then applyClosedUnaryKinds ds result (L.dropWhile (eqString name) more)
+          else Nothing
+        else applyClosedUnaryKinds ds result rest;
+        [] -> Just result
+      } else Nothing;
+      Star -> Nothing
+    }
+  };
   -- The free-variable set already has distinct ordered keys. Resolve them
   -- in ascending order so competing environment errors keep their priority.
   kindFromVariables ds bounds seen ty = let {
@@ -271,7 +351,10 @@ module Bootstrap.X.Type where {
              XBot -> Right Star;
              XBotKind k -> Right k;
              XCon name [] -> Right (D.constructorKind ds name 0);
-             _ -> kindFromVariables ds bounds (S.insert compareTyVar a seen) b
+             _ -> case closedKindIn ds M.empty b of {
+               Just k -> Right k;
+               Nothing -> kindFromVariables ds bounds (S.insert compareTyVar a seen) b
+             }
            }
          };
   kindIn :: DataEnv -> Map XTyVar Kind -> XType -> Either String Kind;
