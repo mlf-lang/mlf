@@ -30,7 +30,7 @@ module Bootstrap.Map where {
   bin k v l r = node ((1 + size l) + size r) k v l r;
   balance :: forall k v. k -> v -> Map k v -> Map k v -> Map k v;
   balance k v l r =
-    let {
+    seq l (seq r (let {
       leftSize = size l
     } in
     let {
@@ -45,7 +45,7 @@ module Bootstrap.Map where {
     -- shortcut assumed unbounded arithmetic, which Int64 no longer provides.
     else if (rightSize > (3 * leftSize))
          then rotateL k v l r
-         else if (leftSize > (3 * rightSize)) then rotateR k v l r else node (1 + total) k v l r;
+         else if (leftSize > (3 * rightSize)) then rotateR k v l r else node (1 + total) k v l r));
   rotateL :: forall k v. k -> v -> Map k v -> Map k v -> Map k v;
   rotateL k v l r =
     case r of {

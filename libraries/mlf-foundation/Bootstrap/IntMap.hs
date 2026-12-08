@@ -53,16 +53,16 @@ module Bootstrap.IntMap where {
   tip :: forall a. Int -> a -> IntMapTree a;
   tip key value = seq key (IntMapTip key value);
   node :: forall a. Int -> IntMapTree a -> IntMapTree a -> IntMapTree a;
-  node prefix left right = let { count = sizeTree left + sizeTree right } in
-    seq count (seq prefix (seq left (seq right (IntMapBin count prefix left right))));
+  node prefix left right = seq left (seq right (seq prefix (let { count = sizeTree left + sizeTree right } in
+    seq count (IntMapBin count prefix left right))));
   bin :: forall a. Int -> IntMapTree a -> IntMapTree a -> IntMapTree a;
-  bin prefix left right = case left of {
+  bin prefix left right = seq left (seq right (case left of {
     IntMapNil -> right;
     _ -> case right of { IntMapNil -> left; _ -> node prefix left right }
-  };
+  }));
   link :: forall a. Int -> IntMapTree a -> Int -> IntMapTree a -> IntMapTree a;
-  link a left b right = let { prefix = P.mask a (P.branchMask a b) } in
-    if P.left a prefix then node prefix left right else node prefix right left;
+  link a left b right = seq left (seq right (let { prefix = P.mask a (P.branchMask a b) } in
+    if P.left a prefix then node prefix left right else node prefix right left));
   wrap :: forall a. IntMapTree a -> IntMap a;
   wrap tree = seq tree (IntMap tree);
   empty :: forall a. IntMap a;
@@ -74,27 +74,37 @@ module Bootstrap.IntMap where {
   size :: forall a. IntMap a -> Int;
   size (IntMap tree) = sizeTree tree;
   lookupTree :: forall a. Int -> IntMapTree a -> Maybe a;
-  lookupTree key tree = case tree of {
+  lookupTree key tree = seq key (case tree of {
     IntMapNil -> Nothing;
     IntMapTip previous value -> if key == previous then Just value else Nothing;
     IntMapBin count prefix left right ->
       if P.left key prefix then lookupTree key left else lookupTree key right
-  };
+  });
   memberTree :: forall a. Int -> IntMapTree a -> Bool;
-  memberTree key tree = case tree of {
+  memberTree key tree = seq key (case tree of {
     IntMapNil -> False;
     IntMapTip previous _ -> key == previous;
     IntMapBin _ prefix left right ->
       if P.left key prefix then memberTree key left else memberTree key right
-  };
+  });
   lookup :: forall a. Int -> IntMap a -> Maybe a;
-  lookup key (IntMap tree) = lookupTree key tree;
+  lookup key (IntMap tree) = case tree of {
+    IntMapNil -> Nothing;
+    IntMapTip previous value -> if key == previous then Just value else Nothing;
+    IntMapBin _ prefix left right ->
+      if P.left key prefix then lookupTree key left else lookupTree key right
+  };
   get :: forall a. Int -> IntMap a -> a;
   get key tree = case lookup key tree of { Nothing -> panic "map key not found"; Just value -> value };
   findWithDefault :: forall a. a -> Int -> IntMap a -> a;
   findWithDefault fallback key tree = L.fromMaybe fallback (lookup key tree);
   member :: forall a. Int -> IntMap a -> Bool;
-  member key (IntMap tree) = memberTree key tree;
+  member key (IntMap tree) = case tree of {
+    IntMapNil -> False;
+    IntMapTip previous _ -> key == previous;
+    IntMapBin _ prefix left right ->
+      if P.left key prefix then memberTree key left else memberTree key right
+  };
   notMember :: forall a. Int -> IntMap a -> Bool;
   notMember key tree = L.not (member key tree);
   insertTree :: forall a. Int -> a -> IntMapTree a -> IntMapTree a;
