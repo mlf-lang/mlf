@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawnSync} from 'node:child_process';
 import {projectAdapterCommands} from './workflow-test-adapters.mjs';
 import {releaseTestEvent} from './test-events.mjs';
 import {parseWorkflow, readWorkflow, job, steps, actionSteps, actionStep, commandStep, list, paths,
@@ -484,6 +484,24 @@ check('native-and-publishing', () => {
     assert.deepEqual(probeDivisor('backends-shard-1', 7516192768), {gc: '4', matrix: '4'});
     assert.deepEqual(probeDivisor('port', 17179869184), {gc: '1', matrix: '1'});
     assert.deepEqual(probeDivisor('port-prepare-StateTypes', 17179869184), {gc: '1', matrix: '1'});
+    // Regression guard: a fail-fast failure in `native-ci.sh unit` must print
+    // verified-passed, failed/incomplete, and masked suites so downstream
+    // unexecuted suites are never silently mistaken for passes.
+    fs.writeFileSync(path.join(divTemp, '.mlf-build/bin/compiler-tests'),
+      '#!/bin/sh\nmkdir -p .mlf-build/compiler-tests/unit\n' +
+      'printf \'{"suites":{"regex":{"ok":true}}}\n\' > .mlf-build/compiler-tests/unit/verification.json\n' +
+      'printf "FAIL harness/sample\n" > .mlf-build/compiler-tests/unit/harness.log\nexit 1\n',
+      {mode: 0o755});
+    const unitEnv = {...process.env, PATH: fakeBin + path.delimiter + process.env.PATH,
+      FAKE_MEM_BYTES: '17179869184', MLF_CI_SHARED_CANDIDATE: '1',
+      MLF_COMPILER: '/fake/emlf', MLF_PACKAGE_MANAGER: '/fake/mlfpkg', GC_FREE_SPACE_DIVISOR: '1'};
+    const unitRes = spawnSync('bash', [path.join(divTemp, 'tools/release/native-ci.sh'), 'unit'],
+      {cwd: divTemp, env: unitEnv, encoding: 'utf8'});
+    assert.equal(unitRes.status, 1);
+    assert.match(unitRes.stderr, /=== unit fail-fast suite summary \(exit=1\) ===/);
+    assert.match(unitRes.stderr, /verified_passed: regex\b/);
+    assert.match(unitRes.stderr, /failed_or_incomplete: harness\b/);
+    assert.match(unitRes.stderr, /not_executed_masked: test-framework core-crates core-solver core-language core-modules core figure12/);
   } finally {
     fs.rmSync(divTemp, {recursive: true, force: true});
   }

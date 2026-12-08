@@ -137,6 +137,25 @@ else
     trap - EXIT
     kill "$log_pid" 2>/dev/null || true
     wait "$log_pid" 2>/dev/null || true
+    if [ "$status" -ne 0 ] && [ "$group" = unit ]; then
+      verif=".mlf-build/compiler-tests/$evidence_group/verification.json"
+      passed_suites=""
+      failed_suites=""
+      masked_suites=""
+      for s in regex harness test-framework core-crates core-solver core-language core-modules core figure12; do
+        if [ -f "$verif" ] && command -v jq >/dev/null 2>&1 && jq -e --arg s "$s" '.suites[$s] != null' "$verif" >/dev/null 2>&1; then
+          passed_suites="$passed_suites $s"
+        elif [ -s ".mlf-build/compiler-tests/$evidence_group/$s.log" ]; then
+          failed_suites="$failed_suites $s"
+        else
+          masked_suites="$masked_suites $s"
+        fi
+      done
+      printf '=== unit fail-fast suite summary (exit=%s) ===\n' "$status" >&2
+      printf '  verified_passed:%s\n' "${passed_suites:- (none)}" >&2
+      printf '  failed_or_incomplete:%s\n' "${failed_suites:- (none)}" >&2
+      printf '  not_executed_masked:%s\n' "${masked_suites:- (none)}" >&2
+    fi
     exit "$status"
   }
   trap finish_logs EXIT
