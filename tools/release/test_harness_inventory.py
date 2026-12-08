@@ -44,13 +44,21 @@ def extract_harness_sources(root: Path):
     native_suite_block = native_abi.split("suite ::", 1)[1]
     native_labels = re.findall(r'\(,\)\s+"(test_[a-zA-Z0-9_]+)"', native_suite_block)
 
-    # 2. Explicit family IDs registered in HarnessMain.registry
+    # 2. Explicit family IDs registered in HarnessMain.registry (preserving order around Bench.cases)
     if "registry ::" not in harness_main or "manifestFamilies =" not in harness_main:
         raise ValueError("tests/HarnessMain.emlf is missing registry section")
     registry_block = harness_main.split("registry ::", 1)[1].split("manifestFamilies =", 1)[0]
-    explicit_families = re.findall(r'(?:ioFamily|family)\s+"(harness/[a-zA-Z0-9_-]+)"', registry_block)
+    if registry_block.count("Bench.cases") != 1:
+        raise ValueError("tests/HarnessMain.emlf registry must reference Bench.cases exactly once")
+    pre_bench_block, post_bench_block = registry_block.split("Bench.cases", 1)
+    pre_explicit = re.findall(r'(?:ioFamily|family)\s+"(harness/[a-zA-Z0-9_-]+)"', pre_bench_block)
+    post_explicit = re.findall(r'(?:ioFamily|family)\s+"(harness/[a-zA-Z0-9_-]+)"', post_bench_block)
 
-    expected_families = list(explicit_families) + [case_identity(lbl) for lbl in bench_labels + native_labels]
+    expected_families = (
+        pre_explicit
+        + [case_identity(lbl) for lbl in bench_labels + native_labels]
+        + post_explicit
+    )
 
     # 3. Direct Coverage.passed "harness" "<label>" calls across HarnessMain & tests/Tests/
     direct_labels = []
@@ -89,6 +97,18 @@ def check_consistency(catalog: dict, inventory: dict, expected_harness_families,
         missing = sorted(src_fam_set - cat_fam_set)
         extra = sorted(cat_fam_set - src_fam_set)
         errors.append(f"Harness family drift vs test-catalog.json (missing={missing}, extra={extra})")
+    elif len(expected_harness_families) == len(cat_harness_families) and expected_harness_families != cat_harness_families:
+        first_diff = next(
+            i for i, (exp, got) in enumerate(zip(expected_harness_families, cat_harness_families))
+            if exp != got
+        )
+        errors.append(
+            "Harness family order drift vs test-catalog.json "
+            "(tests/Tests/Selection.hs requires exact registry order; "
+            f"first mismatch at index {first_diff}: "
+            f"expected={expected_harness_families[first_diff]!r}, "
+            f"catalog={cat_harness_families[first_diff]!r})"
+        )
 
     # 2. Harness executions vs unit-inventory.json
     inv_harness_list = inventory.get("suites", {}).get("harness", {}).get("executions", [])
@@ -220,6 +240,23 @@ class HarnessInventoryConsistencyTests(unittest.TestCase):
         self.assertIn("Duplicate executions in unit-inventory.json for suite 'core'", joined)
         self.assertIn("Duplicate executions across families in test-catalog.json for suite 'core'", joined)
         self.assertIn("Duplicate metric keys across families in test-catalog.json for suite 'core'", joined)
+
+    def test_reordered_harness_families_are_rejected(self):
+        broken_catalog = json.loads(json.dumps(self.catalog))
+        harness_indices = [
+            i for i, f in enumerate(broken_catalog["families"])
+            if f.get("unit") == "harness"
+        ]
+        self.assertGreaterEqual(len(harness_indices), 2)
+        i0, i1 = harness_indices[-2], harness_indices[-1]
+        broken_catalog["families"][i0], broken_catalog["families"][i1] = (
+            broken_catalog["families"][i1],
+            broken_catalog["families"][i0],
+        )
+        errors = check_consistency(broken_catalog, self.inventory, self.families, self.executions)
+        joined = "\n".join(errors)
+        self.assertIn("Harness family order drift vs test-catalog.json", joined)
+        self.assertIn(f"first mismatch at index {len(harness_indices) - 2}", joined)
 
 
 if __name__ == "__main__":
