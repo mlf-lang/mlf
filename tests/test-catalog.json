@@ -3531,62 +3531,6 @@
       }
     },
     {
-      "id": "harness/runtime-state-actions-preserve-laziness-and-roots",
-      "unit": "harness",
-      "name": "runtime state actions preserve laziness and roots",
-      "group": "runtime-library",
-      "level": "integration",
-      "inputs": [
-        "fixed",
-        "fault-injected"
-      ],
-      "oracles": [
-        "fixed-expected",
-        "contract"
-      ],
-      "purposes": [
-        "regression",
-        "conformance",
-        "robustness"
-      ],
-      "evidence": {
-        "kind": "coverage",
-        "executions": [
-          "test_runtime_state_actions_preserve_laziness_and_roots"
-        ],
-        "aliases": {},
-        "metrics": {}
-      }
-    },
-    {
-      "id": "harness/runtime-constructor-allocation-and-cleanup",
-      "unit": "harness",
-      "name": "runtime constructor allocation and cleanup",
-      "group": "runtime-library",
-      "level": "integration",
-      "inputs": [
-        "fixed",
-        "fault-injected"
-      ],
-      "oracles": [
-        "fixed-expected",
-        "contract"
-      ],
-      "purposes": [
-        "regression",
-        "conformance",
-        "robustness"
-      ],
-      "evidence": {
-        "kind": "coverage",
-        "executions": [
-          "test_runtime_constructor_allocation_and_cleanup"
-        ],
-        "aliases": {},
-        "metrics": {}
-      }
-    },
-    {
       "id": "harness/runtime-nursery-poison-guard-and-inline-bump",
       "unit": "harness",
       "name": "runtime nursery poison guard and inline bump",
@@ -3668,6 +3612,62 @@
         "kind": "coverage",
         "executions": [
           "test_abi_v9_bit3_whnf_compact_closure_and_inline_bump_parity"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
+      "id": "harness/runtime-state-actions-preserve-laziness-and-roots",
+      "unit": "harness",
+      "name": "runtime state actions preserve laziness and roots",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_runtime_state_actions_preserve_laziness_and_roots"
+        ],
+        "aliases": {},
+        "metrics": {}
+      }
+    },
+    {
+      "id": "harness/runtime-constructor-allocation-and-cleanup",
+      "unit": "harness",
+      "name": "runtime constructor allocation and cleanup",
+      "group": "runtime-library",
+      "level": "integration",
+      "inputs": [
+        "fixed",
+        "fault-injected"
+      ],
+      "oracles": [
+        "fixed-expected",
+        "contract"
+      ],
+      "purposes": [
+        "regression",
+        "conformance",
+        "robustness"
+      ],
+      "evidence": {
+        "kind": "coverage",
+        "executions": [
+          "test_runtime_constructor_allocation_and_cleanup"
         ],
         "aliases": {},
         "metrics": {}
