@@ -1544,6 +1544,12 @@ static NOINLINE void test21_alloc_finalizable_batch(size_t big_count, size_t tbl
 static NOINLINE void test21_oldgen_finalizers_bigint_and_khash_upgrade(int full_leak_stress) {
     size_t big_count = full_leak_stress ? 100000u : 4000u;
     size_t tbl_count = full_leak_stress ? 2000u : 400u;
+    size_t base_live = 0u;
+    if (mlf_gc_is_oldgen_active()) {
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        base_live = mlf_gc_live_bytes();
+    }
     test21_alloc_finalizable_batch(big_count, tbl_count);
     scrub_stack_16kb();
     mlf_gc_collect();
@@ -1551,7 +1557,8 @@ static NOINLINE void test21_oldgen_finalizers_bigint_and_khash_upgrade(int full_
     mlf_gc_collect();
     if (mlf_gc_is_oldgen_active()) {
         size_t live = mlf_gc_live_bytes();
-        require(live < 1024u * 1024u, "finalized BIG_INTEGER / INT_TABLE objects were not swept");
+        require(live <= base_live || (live - base_live) <= 256u * 1024u,
+                "finalized BIG_INTEGER / INT_TABLE objects were not swept");
     }
 }
 
