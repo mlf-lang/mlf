@@ -362,6 +362,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
     check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, runner_path)
     check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clang, gc, runner_path)
     check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path)
+    check_recursive_hof_specialization(runner, compiler, manager, root, clang, gc, runner_path)
 
 
 def check_pinned_link(runner, compiler, dep, package, linked, expected):
@@ -1812,6 +1813,214 @@ def check_direct_workers(runner, compiler, manager, root, clang, gc, runner_path
         raise ValueError(f'up-mismatch-reject wrongly demoted provider A/B: {mis_modes}')
     if mis_modes.get('up-c/0.1.0/library') != 'ir' or 'direct worker ABI mismatch' not in mis_reasons.get('up-c/0.1.0/library', ''):
         raise ValueError(f'up-mismatch-reject failed to reject mismatched consumer C_1 to ir: {mis_modes} {mis_reasons}')
+
+
+def check_recursive_hof_specialization(runner, compiler, manager, root, clang, gc, runner_path):
+    """Exercise Route 2b Mode A crate-level deduplicated cross-crate recursive HOF specialization."""
+    work = runner.root / 'recursive-hof-spec'
+    work.mkdir(parents=True, exist_ok=True)
+    shared_hdr = (
+        '-- mlf:syntax shared-haskell-v1\n'
+        '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n'
+        '             KindSignatures, FlexibleContexts, FlexibleInstances,\n'
+        '             MultiParamTypeClasses, OverloadedStrings #-}\n'
+    )
+
+    def make_pkg(name, **fields):
+        directory = work / name
+        directory.mkdir(parents=True, exist_ok=True)
+        data = dict(format=1, name=name, version='0.1.0', **fields)
+        data['source-syntax'] = 'shared-haskell-v1'
+        path = directory / 'mlf-package.json'
+        path.write_text(json.dumps(data, indent=2) + '\n')
+        return path
+
+    lib_m = make_pkg('hof-lib', library={'modules': {'HofLib': 'HofLib.hs'}})
+    (lib_m.parent / 'HofLib.hs').write_text(
+        shared_hdr +
+        'module HofLib (HMap(..), HMaybe(..), myLookup, myMember, myMap, myFst, myCmpInt) where {\n'
+        '  import MLF.Primitive;\n'
+        '  data HMaybe a = HNothing | HJust a;\n'
+        '  data HMap k v = HEmpty | HNode k v (HMap k v) (HMap k v);\n'
+        '  isHJust :: forall a. HMaybe a -> Bool;\n'
+        '  isHJust m = case m of { HNothing -> False; HJust _ -> True };\n'
+        '  myLookup :: forall k v. (k -> k -> Int) -> k -> HMap k v -> HMaybe v;\n'
+        '  myLookup cmp wanted tree = case tree of {\n'
+        '    HEmpty -> HNothing;\n'
+        '    HNode k v l r -> let { c = cmp wanted k } in\n'
+        '      if c < 0 then myLookup cmp wanted l else if c > 0 then myLookup cmp wanted r else HJust v\n'
+        '  };\n'
+        '  myMember :: forall k v. (k -> k -> Int) -> k -> HMap k v -> Bool;\n'
+        '  myMember cmp wanted tree = isHJust (myLookup cmp wanted tree);\n'
+        '  myMap :: forall a b. (a -> b) -> [] a -> [] b;\n'
+        '  myMap f xs = case xs of { [] -> []; (:) x rest -> (:) (f x) (myMap f rest) };\n'
+        '  myFst :: forall a b. (,) a b -> a;\n'
+        '  myFst p = case p of { (,) a _ -> a };\n'
+        '  myCmpInt :: Int -> Int -> Int;\n'
+        '  myCmpInt a b = if a < b then 0 - 1 else if a == b then 0 else 1\n'
+        '}\n')
+
+    cons_m = make_pkg('hof-cons', library={'modules': {'HofCons': 'HofCons.hs'}},
+                      dependencies={'hof-lib': {'path': '../hof-lib'}})
+    (cons_m.parent / 'HofCons.hs').write_text(
+        shared_hdr +
+        'module HofCons (lookupStrInt, lookupStrBool, memberStr, lookupIntVal,\n'
+        '                mapFstNested, mapHJustA, mapHJustB, mapDynamic, lookupLocalCmp) where {\n'
+        '  import MLF.Primitive;\n'
+        '  import HofLib;\n'
+        '  lookupStrInt :: String -> HMap String Int -> Int;\n'
+        '  lookupStrInt k m = case myLookup compareString k m of { HNothing -> 0 - 1; HJust v -> v };\n'
+        '  lookupStrBool :: String -> HMap String Bool -> Bool;\n'
+        '  lookupStrBool k m = case myLookup compareString k m of { HNothing -> False; HJust v -> v };\n'
+        '  memberStr :: String -> HMap String Int -> Bool;\n'
+        '  memberStr k m = myMember compareString k m;\n'
+        '  lookupIntVal :: Int -> HMap Int Int -> Int;\n'
+        '  lookupIntVal k m = case myLookup myCmpInt k m of { HNothing -> 0 - 1; HJust v -> v };\n'
+        '  mapFstNested :: [] ((,) ((,) Int Int) Int) -> [] Int;\n'
+        '  mapFstNested xs = myMap myFst (myMap myFst xs);\n'
+        '  mapHJustA :: [] Int -> [] (HMaybe Int);\n'
+        '  mapHJustA xs = myMap HJust xs;\n'
+        '  mapHJustB :: [] String -> [] (HMaybe String);\n'
+        '  mapHJustB xs = myMap HJust xs;\n'
+        '  mapDynamic :: (Int -> Int) -> [] Int -> [] Int;\n'
+        '  mapDynamic f xs = myMap f xs;\n'
+        '  localCmp :: Int -> Int -> Int;\n'
+        '  localCmp a b = if a < b then 0 - 1 else if a == b then 0 else 1;\n'
+        '  lookupLocalCmp :: Int -> HMap Int Int -> Int;\n'
+        '  lookupLocalCmp k m = case myLookup localCmp k m of { HNothing -> 0 - 1; HJust v -> v }\n'
+        '}\n')
+
+    app_m = make_pkg('hof-app', executables={'hof-probe': {'main': 'Main.hs'}},
+                     dependencies={
+                         'hof-lib': {'path': '../hof-lib'},
+                         'hof-cons': {'path': '../hof-cons'},
+                     })
+    (app_m.parent / 'Main.hs').write_text(
+        shared_hdr +
+        'module Main where {\n'
+        '  import MLF.Primitive;\n'
+        '  import HofLib;\n'
+        '  import HofCons;\n'
+        '  showBool :: Bool -> String;\n'
+        '  showBool b = if b then "True" else "False";\n'
+        '  sumList :: [] Int -> Int;\n'
+        '  sumList xs = case xs of { [] -> 0; (:) x rest -> x + sumList rest };\n'
+        '  countJust :: forall a. [] (HMaybe a) -> Int;\n'
+        '  countJust xs = case xs of { [] -> 0; (:) m rest -> (case m of { HNothing -> 0; HJust _ -> 1 }) + countJust rest };\n'
+        '  main :: IO ();\n'
+        '  main = let {\n'
+        '    si = HNode "m" 20 (HNode "a" 10 HEmpty HEmpty) (HNode "z" 30 HEmpty HEmpty);\n'
+        '    sb = HNode "m" True (HNode "a" False HEmpty HEmpty) (HNode "z" True HEmpty HEmpty);\n'
+        '    im = HNode 5 50 (HNode 2 20 HEmpty HEmpty) (HNode 8 80 HEmpty HEmpty);\n'
+        '    nested = [((,) ((,) 3 99) 77), ((,) ((,) 4 88) 66)]\n'
+        '  } in do {\n'
+        '    printInt (lookupStrInt "a" si);\n'
+        '    printInt (lookupStrInt "x" si);\n'
+        '    putStrLn (showBool (lookupStrBool "z" sb));\n'
+        '    putStrLn (showBool (lookupStrBool "a" sb));\n'
+        '    putStrLn (showBool (memberStr "m" si));\n'
+        '    putStrLn (showBool (memberStr "q" si));\n'
+        '    printInt (lookupIntVal 8 im);\n'
+        '    printInt (sumList (mapFstNested nested));\n'
+        '    printInt (countJust (mapHJustA [1, 2, 3]));\n'
+        '    printInt (countJust (mapHJustB ["x", "y"]));\n'
+        '    printInt (sumList (mapDynamic (\\n -> n + 1) [10, 20]));\n'
+        '    printInt (lookupLocalCmp 2 im)\n'
+        '  }\n'
+        '}\n')
+
+    bdir = work / 'build'
+    cdir = work / 'cache'
+    runner.run('hof-spec-build', [
+        manager, '--manifest', app_m, '--compiler', compiler, '--clang', clang,
+        '--gc-prefix', gc, '--runtime', root / 'runtime/mlf_runtime.c',
+        '--build-dir', bdir, '--cache-dir', cdir, '--jobs', '1', 'build',
+    ], overrides={'MLF_BUILD_RUNNER': str(runner_path)}, timeout=300)
+    report = json.loads((bdir / 'build-report.json').read_text())
+    folder = Path(report['codegen'][0]['query_report']).parent
+    deps = json.loads((folder / 'native-dependencies.json').read_text())
+    objs = verify_native_link_inventory(
+        'hof-spec-build', report, deps,
+        ('hof-lib/0.1.0/library', 'hof-cons/0.1.0/library'))
+
+    expected = b'10\n-1\nTrue\nFalse\nTrue\nFalse\n80\n7\n3\n2\n32\n20\n'
+    runner.run('hof-spec-execute', [bdir / 'bin/hof-probe'], expected=expected)
+
+    lib_contract = json.loads(Path(objs['hof-lib/0.1.0/library']['path']).with_name('contract.json').read_text())
+    lib_id = lib_contract['identity']
+    lib_slots = {e['key']: e['slot'] for e in lib_contract['exports']}
+    cons_ll = Path(objs['hof-cons/0.1.0/library']['path']).with_name('library.ll').read_text()
+
+    # Self-recursive workers (ordinary @mlf.worker.* or unboxed-result @mlf.result.*) inside hof-cons/library.ll.
+    cons_workers = re.findall(r'^define private (?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+)\([^\n]*\{\n(.*?)^\}',
+                              cons_ll, re.MULTILINE | re.DOTALL)
+    self_rec = [(w, body) for w, body in cons_workers if f'call ptr {w}(' in body or f'call {{ i64, ptr }} {w}(' in body]
+
+    # 1) myLookup compareString + myMember compareString specialize without @mlf_apply2, calling PCompareString (50).
+    cmp_str_workers = [w for w, body in self_rec
+                       if '@mlf_prim2(i64 50,' in body and '@mlf_apply2(' not in body]
+    if not cmp_str_workers:
+        raise ValueError(f'hof-cons missing compareString specialized lookup workers: {self_rec}')
+    if 'call ptr @mlf_apply1(' in cons_ll or 'call ptr @mlf_apply2(' in cons_ll:
+        raise ValueError('hof-cons still emits @mlf_apply1 or @mlf_apply2 after Mode A HOF specialization')
+
+    # 2) myLookup myCmpInt specialized into an apply2-free worker calling hof-lib myCmpInt direct worker.
+    cmp_int_key = next(k for k in lib_slots if 'myCmpInt' in k)
+    cmp_int_sym = f'@mlf_crate_{lib_id}_w_{lib_slots[cmp_int_key]}'
+    cmp_int_workers = [w for w, body in self_rec
+                       if f'call ptr {cmp_int_sym}(' in body and '@mlf_apply2(' not in body]
+    if not cmp_int_workers:
+        raise ValueError(f'hof-cons did not specialize myLookup myCmpInt using {cmp_int_sym}')
+
+    # 3) Verify per-crate Mode A sharing via each exported wrapper's inner callee:
+    #    - lookupStrInt and lookupStrBool share the exact same specialized myLookup compareString worker;
+    #    - mapHJustA and mapHJustB share the exact same specialized myMap HJust worker (P1 #1 regression guard);
+    #    - mapFstNested calls the same specialized myMap myFst worker twice (nested contractCommonCalls + alphaEqErased).
+    cons_contract = json.loads(Path(objs['hof-cons/0.1.0/library']['path']).with_name('contract.json').read_text())
+    cons_id = cons_contract['identity']
+    cons_slots = {e['key']: e['slot'] for e in cons_contract['exports']}
+    def export_inner_callees(token):
+        slot = cons_slots[next(k for k in cons_slots if token in k)]
+        m = re.search(rf'^define ptr @mlf_crate_{cons_id}_w_{slot}\([^\n]*\{{\n(.*?)^\}}',
+                      cons_ll, re.MULTILINE | re.DOTALL)
+        if not m:
+            raise ValueError(f'hof-cons missing direct export for {token}')
+        wrappers = re.findall(r'call ptr (@mlf\.worker\.\d+)\(', m.group(1))
+        if not wrappers:
+            raise ValueError(f'hof-cons direct export {token} did not call a worker: {m.group(1)}')
+        mw = re.search(rf'^define private ptr {re.escape(wrappers[0])}\([^\n]*\{{\n(.*?)^\}}',
+                       cons_ll, re.MULTILINE | re.DOTALL)
+        if not mw:
+            raise ValueError(f'hof-cons missing worker body for {wrappers[0]}')
+        return re.findall(r'call (?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+)\(', mw.group(1))
+    str_int_callees = export_inner_callees('lookupStrInt')
+    str_bool_callees = export_inner_callees('lookupStrBool')
+    if len(str_int_callees) != 1 or str_int_callees != str_bool_callees or str_int_callees[0] not in cmp_str_workers:
+        raise ValueError(f'hof-cons did not share myLookup compareString across Int/Bool: {str_int_callees} vs {str_bool_callees}')
+    just_a_callees = export_inner_callees('mapHJustA')
+    just_b_callees = export_inner_callees('mapHJustB')
+    if len(just_a_callees) != 1 or just_a_callees != just_b_callees:
+        raise ValueError(f'hof-cons duplicated myMap HJust instead of sharing one worker: {just_a_callees} vs {just_b_callees}')
+    fst_callees = export_inner_callees('mapFstNested')
+    if len(fst_callees) != 2 or fst_callees[0] != fst_callees[1]:
+        raise ValueError(f'hof-cons expected nested mapFstNested to call one shared worker twice, got {fst_callees}')
+
+    # 4) Negative controls: mapDynamic keeps 1 direct call to myMap; lookupLocalCmp keeps 1 direct call to myLookup;
+    #    myMember compareString leaves 0 direct calls to hof-lib myMember.
+    my_map_key = next(k for k in lib_slots if 'myMap' in k)
+    my_map_sym = f'@mlf_crate_{lib_id}_w_{lib_slots[my_map_key]}'
+    my_map_calls = cons_ll.count(f'call ptr {my_map_sym}(')
+    if my_map_calls != 1:
+        raise ValueError(f'hof-cons expected exactly 1 direct call to {my_map_sym} (mapDynamic only), got {my_map_calls}')
+    my_lookup_key = next(k for k in lib_slots if 'myLookup' in k)
+    my_lookup_sym = f'@mlf_crate_{lib_id}_w_{lib_slots[my_lookup_key]}'
+    my_lookup_calls = cons_ll.count(f'call ptr {my_lookup_sym}(')
+    if my_lookup_calls != 1:
+        raise ValueError(f'hof-cons expected exactly 1 direct call to {my_lookup_sym} (lookupLocalCmp only), got {my_lookup_calls}')
+    my_member_key = next(k for k in lib_slots if 'myMember' in k)
+    my_member_sym = f'@mlf_crate_{lib_id}_w_{lib_slots[my_member_key]}'
+    if f'call ptr {my_member_sym}(' in cons_ll:
+        raise ValueError(f'hof-cons did not specialize myMember compareString (still calls {my_member_sym})')
 
 
 def check_stage1b_mixed_laziness(runner, tools, root, clang, gc):

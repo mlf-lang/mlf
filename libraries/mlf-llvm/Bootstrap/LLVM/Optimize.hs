@@ -1506,12 +1506,192 @@ module Bootstrap.LLVM.Optimize where {
       _ -> freshPure value
     }
   };
+  -- Prefix and closed-atom common-call specialization reserved for SAT
+  -- recursive wrappers (`\staticArgs -> letrec r = ... in r`). Keeps legacy
+  -- CommonCalls, negativeCalls, and exact-arity non-SAT behavior untouched.
+  data CommonSatCalls = NoCommonSatCalls | CommonSatCalls ([] XErased) | DifferentSatCalls;
+  isSatRecursiveBody :: XErased -> Bool;
+  isSatRecursiveBody expr = case expr of {
+    XELetRec ((:) ((,) r _) []) (XEVar other) -> eqName r other;
+    _ -> False
+  };
+  isSatRecursiveValue :: XErased -> Bool;
+  isSatRecursiveValue expr = case lambdas expr of {
+    (,) [] _ -> False;
+    (,) _ inner -> isSatRecursiveBody inner
+  };
+  alphaEqAlts :: IntMap Int -> IntMap Int -> Int -> [] XErasedAlternative -> [] XErasedAlternative -> Bool;
+  alphaEqAlts leftEnv rightEnv depth left right = case (,) left right of {
+    (,) [] [] -> True;
+    (,) ((:) (XErasedAlternative p1 b1) r1) ((:) (XErasedAlternative p2 b2) r2) ->
+      case (,) p1 p2 of {
+        (,) (XConstructorPattern c1 ns1) (XConstructorPattern c2 ns2) ->
+          eqString c1 c2 &&
+          matchMaybeBinders leftEnv rightEnv depth ns1 ns2 b1 b2 &&
+          alphaEqAlts leftEnv rightEnv depth r1 r2;
+        (,) (XDefaultPattern m1) (XDefaultPattern m2) ->
+          matchMaybeBinders leftEnv rightEnv depth [m1] [m2] b1 b2 &&
+          alphaEqAlts leftEnv rightEnv depth r1 r2;
+        _ -> False
+      };
+    _ -> False
+  };
+  matchMaybeBinders :: IntMap Int -> IntMap Int -> Int -> [] (Maybe XName) -> [] (Maybe XName) -> XErased -> XErased -> Bool;
+  matchMaybeBinders leftEnv rightEnv depth left right b1 b2 = case (,) left right of {
+    (,) [] [] -> alphaEqErased leftEnv rightEnv depth b1 b2;
+    (,) ((:) Nothing r1) ((:) Nothing r2) -> matchMaybeBinders leftEnv rightEnv depth r1 r2 b1 b2;
+    (,) ((:) (Just a) r1) ((:) (Just b) r2) ->
+      matchMaybeBinders
+        (IM.insert (nameId a) depth leftEnv)
+        (IM.insert (nameId b) depth rightEnv)
+        (depth + 1) r1 r2 b1 b2;
+    _ -> False
+  };
+  alphaEqErased :: IntMap Int -> IntMap Int -> Int -> XErased -> XErased -> Bool;
+  alphaEqErased leftEnv rightEnv depth left right = case (,) left right of {
+    (,) (XEVar a) (XEVar b) -> case (,) (IM.lookup (nameId a) leftEnv) (IM.lookup (nameId b) rightEnv) of {
+      (,) (Just d1) (Just d2) -> d1 == d2;
+      (,) Nothing Nothing -> eqName a b;
+      _ -> False
+    };
+    (,) (XEAbs a ba) (XEAbs b bb) ->
+      alphaEqErased (IM.insert (nameId a) depth leftEnv) (IM.insert (nameId b) depth rightEnv) (depth + 1) ba bb;
+    (,) (XEApp f1 a1) (XEApp f2 a2) ->
+      alphaEqErased leftEnv rightEnv depth f1 f2 && alphaEqErased leftEnv rightEnv depth a1 a2;
+    (,) (XECase s1 alts1) (XECase s2 alts2) ->
+      alphaEqErased leftEnv rightEnv depth s1 s2 && alphaEqAlts leftEnv rightEnv depth alts1 alts2;
+    (,) (XEInt a) (XEInt b) -> a == b;
+    (,) (XEBool a) (XEBool b) -> a == b;
+    (,) (XEString a) (XEString b) -> eqString a b;
+    (,) (XEPrimitive p) (XEPrimitive q) -> P.primitiveCode p == P.primitiveCode q;
+    (,) (XEConstructor c) (XEConstructor d) -> eqString c d;
+    _ -> False
+  };
+  equalCommonAtom :: XErased -> XErased -> Bool;
+  equalCommonAtom left right = case (,) left right of {
+    (,) (XEVar a) (XEVar b) -> eqName a b;
+    (,) (XEPrimitive p) (XEPrimitive q) -> P.primitiveCode p == P.primitiveCode q;
+    (,) (XEConstructor c) (XEConstructor d) -> eqString c d;
+    (,) (XEAbs _ _) (XEAbs _ _) -> alphaEqErased IM.empty IM.empty 0 left right;
+    _ -> False
+  };
+  isCommonStaticAtom :: UseTree -> Bool;
+  isCommonStaticAtom argument = case useTerm argument of {
+    XEPrimitive _ -> True;
+    XEConstructor _ -> True;
+    fn@(XEAbs _ _) -> IM.null (countIndex argument) && remainingSize 16 fn >= 0;
+    _ -> False
+  };
+  sameCallTerms :: [] XErased -> [] XErased -> Bool;
+  sameCallTerms left right = case left of {
+    [] -> L.null right;
+    (:) a rest -> case right of {
+      [] -> False;
+      (:) b more -> equalCommonAtom a b && sameCallTerms rest more
+    }
+  };
+  mergeCommonSatCalls :: CommonSatCalls -> CommonSatCalls -> CommonSatCalls;
+  mergeCommonSatCalls left right = case left of {
+    DifferentSatCalls -> DifferentSatCalls;
+    NoCommonSatCalls -> right;
+    CommonSatCalls terms -> case right of {
+      DifferentSatCalls -> DifferentSatCalls;
+      NoCommonSatCalls -> left;
+      CommonSatCalls others -> if sameCallTerms terms others then left else DifferentSatCalls
+    }
+  };
+  outerSatCallAtoms :: XName -> (XName -> Bool) -> [] UseTree -> Maybe ([] XErased);
+  outerSatCallAtoms target outer arguments = case arguments of {
+    [] -> Just [];
+    (:) argument rest -> case useTerm argument of {
+      XEVar name ->
+        if L.not (eqName target name) && outer name
+        then case outerSatCallAtoms target outer rest of {
+          Nothing -> Nothing;
+          Just terms -> Just ((:) (XEVar name) terms)
+        }
+        else Nothing;
+      term ->
+        if isCommonStaticAtom argument
+        then case outerSatCallAtoms target outer rest of {
+          Nothing -> Nothing;
+          Just terms -> Just ((:) term terms)
+        }
+        else Nothing
+    }
+  };
+  commonSatCallsUsing :: XName -> Int -> (XName -> Bool) -> UseTree -> CommonSatCalls;
+  commonSatCallsUsing target arity outer tree =
+    if useCount target tree == 0
+    then NoCommonSatCalls
+    else case useApplications [] tree of {
+      (,) function arguments -> case useTerm function of {
+        XEVar name ->
+          if eqName target name
+          then if L.length arguments >= arity
+               then case outerSatCallAtoms target outer (L.take arity arguments) of {
+                 Just terms ->
+                   L.foldl mergeCommonSatCalls (CommonSatCalls terms)
+                     (L.map (commonSatCallsUsing target arity outer) (L.drop arity arguments));
+                 Nothing -> DifferentSatCalls
+               }
+               else DifferentSatCalls
+          else commonSatChildCallsUsing target arity outer tree;
+        _ -> commonSatChildCallsUsing target arity outer tree
+      }
+    };
+  commonSatChildCallsUsing :: XName -> Int -> (XName -> Bool) -> UseTree -> CommonSatCalls;
+  commonSatChildCallsUsing target arity outer tree =
+    let { collect = commonSatCallsUsing target arity outer;
+          combine values = L.foldl mergeCommonSatCalls NoCommonSatCalls (L.map collect values)
+    } in case useChildren tree of {
+      UseLeaf -> DifferentSatCalls;
+      UseAbs _ body -> collect body;
+      UseApp function argument -> combine ((:) function ((:) argument []));
+      UseLet _ value body -> combine ((:) value ((:) body []));
+      UseRec definitions body -> combine ((:) body (L.map L.snd definitions));
+      UseCase subject alternatives -> combine ((:) subject (L.map L.snd alternatives))
+    };
+  contractSatCommonCalls :: XName -> Int -> UseTree -> Fresh UseTree;
+  contractSatCommonCalls target arity tree =
+    if useCount target tree == 0
+    then freshPure tree
+    else case useApplications [] tree of {
+      (,) function arguments -> case useTerm function of {
+        XEVar name -> if eqName target name then do {
+                        rest <- L.mapM (contractSatCommonCalls target arity) (L.drop arity arguments);
+                        freshPure (L.foldl useApp function rest)
+                      }
+                      else mapUseChildren (contractSatCommonCalls target arity) tree;
+        _ -> mapUseChildren (contractSatCommonCalls target arity) tree
+      }
+    };
+  specializeSatParameters :: UseTree -> [] XErased -> Fresh UseTree;
+  specializeSatParameters value arguments = case arguments of {
+    [] -> freshPure value;
+    (:) argument rest -> case useChildren value of {
+      UseAbs parameter body -> do {
+        replaced <- substituteUsed parameter argument body;
+        specializeSatParameters replaced rest
+      };
+      _ -> freshPure value
+    }
+  };
   specializeSharedValue :: XName -> UseTree -> UseTree -> Fresh (Maybe UseTree);
   specializeSharedValue name value body = case lambdas (useTerm value) of {
     (,) [] _ -> freshPure Nothing;
-    (,) parameters _ ->
+    (,) parameters inner ->
       if useCount name body < 1
       then freshPure Nothing
+      else if isSatRecursiveBody inner
+      then case commonSatCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of {
+        CommonSatCalls arguments -> do {
+          result <- contractSatCommonCalls name (L.length parameters) body;
+          specialized <- specializeSatParameters value arguments;
+          freshPure (Just (useLet name specialized result))
+        };
+        _ -> freshPure Nothing
+      }
       else case commonCallsUsing name (L.length parameters) (\wanted -> usesName wanted body) body of {
         CommonCalls arguments -> do {
           result <- contractCommonCalls name body;
@@ -1969,6 +2149,8 @@ module Bootstrap.LLVM.Optimize where {
           -- The ordinary inliner copies a single-use lambda even when its
           -- body is large. A witnessed non-specializable call lets the
           -- checked pass defer that same copy with its other replacements.
+          -- SAT recursive wrappers can still specialize on closed static atoms.
+          L.not (isSatRecursiveValue (useTerm value)) &&
           (smallValue (useTerm value) || (checked && uses == 1)) &&
           (uses > 0 && uses < 4 &&
            witnessed name);
@@ -2486,6 +2668,7 @@ module Bootstrap.LLVM.Optimize where {
       };
       fallback = fallbackOn spine;
       isSmall = smallValue term;
+      isSat = isSatRecursiveValue term;
       constructorValue = case term of {
         XEApp _ _ -> isSmall;
         _ -> False
@@ -2498,7 +2681,7 @@ module Bootstrap.LLVM.Optimize where {
           if curNoShadow then
             case term of {
               XEAbs _ _ ->
-                if statsWitness curStats name
+                if L.not isSat && statsWitness curStats name
                 then do {
                   copied <- copyInt IM.empty term;
                   let { indexed = indexUses copied };
@@ -2512,7 +2695,7 @@ module Bootstrap.LLVM.Optimize where {
           else fallbackOn curSpine
         else case term of {
           XEAbs _ _ ->
-            if curNoShadow && statsWitness curStats name
+            if L.not isSat && curNoShadow && statsWitness curStats name
             then do {
               copied <- copyInt IM.empty term;
               let { indexed = indexUses copied };
@@ -2552,7 +2735,7 @@ module Bootstrap.LLVM.Optimize where {
       if noShadow then
         case term of {
           XEAbs _ _ ->
-            if statsWitness stats name
+            if L.not isSat && statsWitness stats name
             then do {
               let { exactUses = statsExactCount stats name };
               copies <- traverseFresh (\_ -> copyInt IM.empty term) (L.range 1 exactUses);
@@ -2568,7 +2751,7 @@ module Bootstrap.LLVM.Optimize where {
     else if uses == 1 then
       case term of {
         XEAbs _ _ ->
-          if noShadow && statsWitness stats name
+          if L.not isSat && noShadow && statsWitness stats name
           then do {
             copied <- copyInt IM.empty term;
             let { indexed = indexUses copied };
@@ -2591,7 +2774,7 @@ module Bootstrap.LLVM.Optimize where {
       -- uses >= 2 and not smallValue (or branchesToFreeValues)
       case useChildren value of {
         UseAbs _ _ ->
-          if statsWitness stats name
+          if L.not isSat && statsWitness stats name
           then if noShadow
                then freshPure retainFrame
                else freshPure (beginSpine (useLet name value (materializeSpine spine)))
@@ -2766,7 +2949,7 @@ module Bootstrap.LLVM.Optimize where {
                   (mergePendingUses (M.delete compareName name counts) (limitedUses value))
                   (S.union compareName (S.delete compareName name calls) (negativeCalls value)))
                nextStats)
-      } in if statsWitness stats name then freshPure retained else do {
+      } in if L.not (isSatRecursiveValue (useTerm value)) && statsWitness stats name then freshPure retained else do {
         shared <- specializeSharedValue name value (materializePendingWith True pending);
         freshPure (case shared of { Just result -> beginChecked result; Nothing -> retained })
       }
@@ -2808,7 +2991,7 @@ module Bootstrap.LLVM.Optimize where {
           (mergePendingUses (M.delete compareName name counts) (limitedUses value))
           (S.union compareName (S.delete compareName name calls) (negativeCalls value)))
           (afterCallBinding name value witnessed) (afterUseBinding name value 1 countOf)
-      } in if witnessed name then freshPure retained else do {
+      } in if L.not (isSatRecursiveValue (useTerm value)) && witnessed name then freshPure retained else do {
         -- All calls with the same outer arguments can still share a single
         -- specialized result. Inspect the effective body before deciding.
         shared <- specializeSharedValue name value (materializePendingWith True pending);
