@@ -9,6 +9,7 @@ module Bootstrap.LLVM.FunctionPolicy where {
   data Facts = Facts String Int Bool Bool Bool Int;
   empty name = Facts name 0 False False False 0;
   instructionCount (Facts _ n _ _ _ _) = n;
+  allocationCount (Facts _ _ _ _ _ allocations) = allocations;
   instruction (Facts name n loop tailCall recursive allocations) = let { next = n + 1 } in
     seq next (Facts name next loop tailCall recursive allocations);
   markLoop (Facts name n _ tailCall recursive allocations) =
@@ -41,8 +42,12 @@ module Bootstrap.LLVM.FunctionPolicy where {
             OptimizableWorker -> if boundary then " noinline" else "";
             LazyTailWorker -> " noinline optnone";
             -- Large link units can contain thousands of ordinary boxed helpers.
-            -- Keep their emitted bodies while leaving recursive bodies optimizable.
-            OrdinaryWorker -> if largeModule || boundary then " noinline optnone" else ""
+            -- Allow small low-allocation helpers to optimize under noinline while
+            -- keeping larger or allocating ordinary helpers out of the optimizer.
+            OrdinaryWorker ->
+              if instructionCount facts <= 128 && allocationCount facts <= 2
+              then if largeModule || boundary then " noinline" else ""
+              else if largeModule || boundary then " noinline optnone" else ""
           } else "";
   startsWith :: String -> String -> Bool;
   startsWith prefix value =
