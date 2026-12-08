@@ -14,12 +14,13 @@ static MlfValue *done(MlfEnv *e,MlfValue *x) {(void)e;assert(bounded_integer(x,1
 static MlfValue *rethrow(MlfEnv *e,MlfValue *x) {(void)e;return mlf_prim1(IO_ERROR,x);}
 static MlfValue *ignore(MlfEnv *e,MlfValue *x) {(void)e;(void)x;return ret(small(42));}
 static MlfValue *raise_after(MlfEnv *e,MlfValue *x) {(void)e;(void)x;return raise_message();}
-static MlfValue *gc_raise(MlfEnv *e,MlfValue *x) {(void)e;(void)x;GC_gcollect();return raise_message();}
+static MlfValue *gc_raise(MlfEnv *e,MlfValue *x) {(void)e;(void)x;mlf_gc_collect();return raise_message();}
 static MlfValue *bottom_handler(MlfEnv *e,MlfValue *x) {(void)x;return ret(mlf_env_get(e,0));}
 static MlfValue *busy_done(MlfEnv *e,MlfValue *x) {(void)e;assert(bounded_integer(x,100,"busy")==MLF_COMPLETION_BUSY);return ret(small(42));}
 static MlfValue *busy_handler(MlfEnv *e,MlfValue *x) {(void)x;return mlf_prim2(IO_BIND,mlf_prim1(ASYNC_STEP,mlf_env_get(e,0)),mlf_closure(busy_done,NULL));}
 static MlfValue *panic_thunk(MlfEnv *e,MlfValue *x) {(void)e;(void)x;return mlf_prim1(PANIC,mlf_string("pure panic",10));}
 int main(int argc,char **argv) {
+ mlf_register_roots(&message, &message + 1);
  message=mlf_prim1(TEXT_TO_CHARS,mlf_string("h\xc3\xa9\xf0\x9f\x98\x80",7));
  assert(mlf_tag(message)==3);
  assert(bounded_integer(mlf_prim1(CHAR_CODE,mlf_prim1(CHAR_FROM_CODE,small(0xd800))),0x10ffff,"test")==0xd800);

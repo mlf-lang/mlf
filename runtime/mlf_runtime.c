@@ -190,9 +190,10 @@ static void gc_start(void) {
 #if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT) || defined(MLF_ALLOCATION_AUDIT)
     oldgen_enabled = 0;
 #else
-    /* W4-3A Commit 2: opt-in via MLF_OLDGEN=1 (default OFF until Commit 3). */
+    /* W4-3A: Precise non-moving Mark-Sweep Old-Gen is ON by default.
+     * Set MLF_OLDGEN=0 to roll back to BDWGC at runtime with zero rebuild. */
     const char *og_env = getenv("MLF_OLDGEN");
-    oldgen_enabled = (og_env && og_env[0] == '1') ? 1 : 0;
+    oldgen_enabled = (og_env && og_env[0] == '0') ? 0 : 1;
 #endif
 
     if (oldgen_enabled) {
@@ -2700,6 +2701,8 @@ static void old_oom_hook(const char *msg) {
     fail(msg);
 }
 
+static size_t old_pending_max_heap_bytes;
+
 static void oldgen_setup_hooks(int verify_level) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
@@ -2713,6 +2716,10 @@ static void oldgen_setup_hooks(int verify_level) {
     hooks.pre_major_gc = old_pre_major_gc_hook;
     hooks.oom_fail = old_oom_hook;
     old_init(&hooks, 0u, verify_level);
+    if (old_pending_max_heap_bytes > 0u &&
+        (old_max_heap_bytes == 0u || old_pending_max_heap_bytes < old_max_heap_bytes)) {
+        old_set_max_heap_bytes(old_pending_max_heap_bytes);
+    }
 }
 
 void mlf_gc_collect(void) {
@@ -2740,6 +2747,41 @@ size_t mlf_gc_live_bytes(void) {
 size_t mlf_gc_mapped_bytes(void) {
     gc_start();
     return oldgen_enabled ? (size_t)old_stats.mapped_bytes : GC_get_heap_size();
+}
+
+int mlf_gc_is_oldgen_active(void) {
+    gc_start();
+    return oldgen_enabled;
+}
+
+size_t mlf_gc_total_alloc_bytes(void) {
+    gc_start();
+    return oldgen_enabled ? (size_t)old_stats.total_alloc_bytes : GC_get_total_bytes();
+}
+
+size_t mlf_gc_configured_heap_bytes(void) {
+    gc_start();
+    if (!oldgen_enabled) return GC_get_heap_size();
+    size_t effective = old_initial_heap_bytes;
+    if (old_max_heap_bytes > 0u && effective > old_max_heap_bytes) {
+        effective = old_max_heap_bytes;
+    }
+    return old_stats.mapped_bytes > effective ? (size_t)old_stats.mapped_bytes : effective;
+}
+
+size_t mlf_gc_free_space_divisor(void) {
+    gc_start();
+    return oldgen_enabled ? old_free_space_divisor : (size_t)GC_get_free_space_divisor();
+}
+
+void mlf_gc_set_max_heap_bytes(size_t bytes) {
+    old_pending_max_heap_bytes = bytes;
+    if (old_initialized) {
+        old_set_max_heap_bytes(bytes);
+    }
+    if (!oldgen_enabled) {
+        GC_set_max_heap_size(bytes);
+    }
 }
 
 static int nursery_acquire_block(size_t aligned) {
@@ -3739,6 +3781,9 @@ static size_t *string_indices(MlfObj *text) {
         indices[4] = indices[6] - 1;
         indices[5] = 0;
         text->as.string.indices = indices;
+        if (oldgen_enabled && !in_nursery(text) && !old_is_live_obj_ptr(text)) {
+            nursery_register_static_roots(&text->as.string.indices, &text->as.string.indices + 1);
+        }
         return indices;
     }
     size_t *indices = allocate_raw_uninit((count + 2) * sizeof(size_t));
@@ -3747,6 +3792,9 @@ static size_t *string_indices(MlfObj *text) {
     for (size_t i = 0; i < length; ++i) if ((bytes[i] & 0xc0) != 0x80) indices[next++] = i;
     indices[next] = length;
     text->as.string.indices = indices;
+    if (oldgen_enabled && !in_nursery(text) && !old_is_live_obj_ptr(text)) {
+        nursery_register_static_roots(&text->as.string.indices, &text->as.string.indices + 1);
+    }
     return indices;
 }
 

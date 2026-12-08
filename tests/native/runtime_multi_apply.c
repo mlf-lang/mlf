@@ -113,11 +113,11 @@ static MlfValue *sum4_step1(MlfEnv *env, MlfValue *a) {
 static MlfValue *sum4_multi(MlfEnv *env, MlfValue *a, MlfValue *b, MlfValue *c, MlfValue *d) {
     (void)env;
     ++multi_hits;
-    GC_gcollect();
+    mlf_gc_collect();
     MlfValue *s = mlf_string("payload", 7);
     (void)s;
     MlfValue *acc = mlf_add_int(mlf_add_int(a, b), mlf_add_int(c, d));
-    GC_gcollect();
+    mlf_gc_collect();
     return acc;
 }
 

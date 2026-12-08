@@ -1846,6 +1846,10 @@ static void old_collect_internal(void) {
         max_cached = non_empty_chunks / 3u;
         if (max_cached > 64u) max_cached = 64u;
     }
+    if (old_max_heap_bytes > 0u) {
+        size_t cap_chunks = old_max_heap_bytes / (4u * OLD_CHUNK_SIZE);
+        if (max_cached > cap_chunks) max_cached = cap_chunks;
+    }
 
     OldChunkHeader *ch = old_chunks_head;
     while (ch) {
@@ -2099,6 +2103,13 @@ static MLF_UNUSED_OK void old_init(const OldGenHooks *hooks, uintptr_t stack_bot
         cold = old_max_heap_bytes / 2u;
     if (cold < 256u * 1024u) cold = 256u * 1024u;
     old_next_gc_bytes = cold;
+}
+
+static MLF_UNUSED_OK void old_set_max_heap_bytes(size_t bytes) {
+    old_max_heap_bytes = bytes;
+    if (bytes > 0u && bytes >= 512u * 1024u && old_next_gc_bytes > bytes / 2u) {
+        old_next_gc_bytes = bytes / 2u;
+    }
 }
 
 static MLF_UNUSED_OK void old_collect(void) {

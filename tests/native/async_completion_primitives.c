@@ -24,12 +24,12 @@ static MlfValue *poison(MlfEnv *env,MlfValue *v) {
     (void)env;(void)v;require(0,"lazy poison forced");return unit();
 }
 static MlfValue *record_int(MlfEnv *env,MlfValue *v) {
-    GC_gcollect();
+    mlf_gc_collect();
     require(mlf_truth(mlf_eq_int(v,mlf_env_get(env,0))),"large integer capture lost");
     ++callbacks;return unit();
 }
 static MlfValue *record_string(MlfEnv *env,MlfValue *v) {
-    GC_gcollect();
+    mlf_gc_collect();
     require(mlf_truth(mlf_prim2(12,v,mlf_env_get(env,0))),"string capture lost");
     ++callbacks;return unit();
 }
@@ -63,7 +63,7 @@ static MlfValue *after(MlfEnv *env,MlfValue *v) {
     case 22: case 23: expect_int(v,"3");break;
     default: require(0,"unexpected continuation");
     }
-    ++stage;GC_gcollect();return next();
+    ++stage;mlf_gc_collect();return next();
 }
 static MlfValue *next(void) {
     MlfValue *op=NULL;
@@ -101,6 +101,11 @@ int main(void) {
     const char *id = "native-completion-primitives/ordered-io-driver";
     if (!mlf_case_selected(id)) return 64;
     mlf_case_start(id);
+    mlf_register_roots(&scope, &scope + 1);
+    mlf_register_roots(&integers, &integers + 1);
+    mlf_register_roots(&strings, &strings + 1);
+    mlf_register_roots(&ticket, &ticket + 1);
+    mlf_register_roots(&allocation, &allocation + 1);
     int status=mlf_run(next(),1);
     mlf_case_result(status ? "fail" : "pass", status);
     printf("Native completion primitives: %u checks, %u callbacks passed.\n",checks,callbacks);

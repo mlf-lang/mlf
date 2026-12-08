@@ -39,12 +39,12 @@ static MlfValue *poison(MlfEnv *env, MlfValue *argument) {
 static MlfValue *bad(void) { return mlf_thunk(poison,mlf_env_new(0)); }
 static MlfValue *counted(MlfEnv *env, MlfValue *argument) {
     (void)argument; ++calls;
-    GC_gcollect();
+    mlf_gc_collect();
     return mlf_env_get(env,0);
 }
 static MlfValue *return_argument(MlfEnv *env, MlfValue *argument) {
     (void)env; ++calls;
-    if (calls % 257 == 0) GC_gcollect();
+    if (calls % 257 == 0) mlf_gc_collect();
     return ret(argument);
 }
 static MlfValue *ignore_argument(MlfEnv *env, MlfValue *argument) {
@@ -66,7 +66,7 @@ static MlfValue *nested(MlfEnv *env, MlfValue *argument) {
     MlfValue *outer=mlf_env_get(env,0);
     MlfValue *inner=run(mlf_prim2(NEW_ST_ARRAY,integer("1"),integer("17")));
     run(write_at(inner,"0",integer("19")));
-    GC_gcollect();
+    mlf_gc_collect();
     number(run(read_at(outer,"0")),"7");
     return ret(mlf_add_int(run(read_at(inner,"0")),run(read_at(outer,"0"))));
 }
@@ -192,7 +192,7 @@ static void direct_cases(void) {
     mlf_st_write_array(source, integer("0"), integer("71"));
     MlfValue *frozen = run(mlf_prim1(FREEZE_ST_ARRAY, source));
     mlf_st_write_array(source, integer("0"), integer("72"));
-    GC_gcollect();
+    mlf_gc_collect();
     number(mlf_application(frozen, integer("0")), "71");
     number(mlf_st_length_array(zero),"0");
     MlfValue *array=mlf_st_new_array(integer("1"),lazy);
@@ -219,13 +219,13 @@ static void direct_cases(void) {
     require(mlf_execute_st_lazy(ret(io))==io,"executor changed an IO description result");
     mlf_st_write_array(fresh,integer("0"),bad());
     number(mlf_st_length_array(fresh),"1");
-    GC_gcollect();
+    mlf_gc_collect();
     number(mlf_st_read_array(array,integer("0")),"53");
 }
 
 static MlfValue *world_value(MlfEnv *env, MlfValue *argument) {
     (void)argument;
-    GC_gcollect();
+    mlf_gc_collect();
     return mlf_env_get(env,0);
 }
 static MlfValue *world_check(MlfEnv *env, MlfValue *argument) {

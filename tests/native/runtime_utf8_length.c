@@ -17,7 +17,7 @@ static int64_t number(MlfValue *value) {
     return (int64_t)((intptr_t)value >> 1);
 }
 static MlfValue *event(MlfEnv *env, MlfValue *ignored) {
-    (void)ignored; ++forced; GC_gcollect(); return mlf_env_get(env,0);
+    (void)ignored; ++forced; mlf_gc_collect(); return mlf_env_get(env,0);
 }
 static MlfValue *poison(MlfEnv *env, MlfValue *ignored) {
     (void)ignored; return mlf_prim1(55,mlf_env_get(env,0));
@@ -31,7 +31,7 @@ static void check(const unsigned char *bytes, size_t size, size_t scalars) {
     MlfValue *input=thunk(event,text);
     need(number(mlf_string_utf8_length(input))==(int64_t)size,"direct byte count");
     need(forced==1,"text thunk must be forced once");
-    GC_gcollect();
+    mlf_gc_collect();
     need(number(mlf_prim1(UTF8_LENGTH,input))==(int64_t)size,"saturated opcode");
     need(number(mlf_force(mlf_application(mlf_primitive(UTF8_LENGTH),input)))==(int64_t)size,"dynamic opcode/arity");
     need(number(mlf_string_length(input))==(int64_t)scalars,"scalar count preserved");
@@ -44,7 +44,7 @@ static struct StaticString {
 int main(int argc,char **argv) {
     need(argc==2,"expected mode"); const char *mode=argv[1];
     if (!strcmp(mode,"no-interior")) GC_set_all_interior_pointers(0);
-    GC_set_max_heap_size(8*1024*1024);
+    mlf_gc_set_max_heap_bytes(8*1024*1024);
     if (!strcmp(mode,"success") || !strcmp(mode,"no-interior")) {
         static const unsigned char mixed[]={65,0,0xce,0xbb,0xe4,0xb8,0xad,0xf0,0x9f,0x98,0x80};
         check((const unsigned char *)"",0,0); check((const unsigned char *)"A\0B",3,3); check(mixed,sizeof mixed,5);

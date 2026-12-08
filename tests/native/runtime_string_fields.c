@@ -48,7 +48,7 @@ static MlfValue *event_value(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
     require(event_count < 16, "too many event callbacks");
     events[event_count++] = (unsigned)small_number(mlf_env_get(env, 1));
-    GC_gcollect();
+    mlf_gc_collect();
     return mlf_env_get(env, 0);
 }
 
@@ -107,7 +107,7 @@ static MlfValue *stress_head(MlfEnv *env, MlfValue *ignored) {
     (void)ignored;
     size_t index = small_number(mlf_env_get(env, 0));
     ++stress_heads;
-    if (index % 64 == 0) GC_gcollect();
+    if (index % 64 == 0) mlf_gc_collect();
     const unsigned char bytes[] = {(unsigned char)('a' + index % 26), 0,
                                    0xce, 0xbb, 0xf0, 0x9f, 0x98, 0x80};
     return mlf_string((const char *)bytes, sizeof bytes);
@@ -122,18 +122,18 @@ static MlfValue *stress_tail(MlfEnv *env, MlfValue *ignored) {
     mlf_env_set(tail_env, 0, number(index + 1));
     MlfValue *head = mlf_thunk(stress_head, head_env);
     MlfValue *tail = mlf_thunk(stress_tail, tail_env);
-    if (index % 127 == 0) GC_gcollect();
+    if (index % 127 == 0) mlf_gc_collect();
     return cons(head, tail);
 }
 
 static void stress(void) {
     mlf_register_roots(&kept, &kept + 1);
-    size_t before = GC_get_gc_no();
+    uint64_t before = mlf_gc_major_count();
     MlfEnv *env = mlf_env_new(1);
     mlf_env_set(env, 0, number(0));
     kept = mlf_pack_string_fields(mlf_thunk(stress_tail, env));
     require(stress_heads == STRESS_PIECES, "lazy stress skipped or repeated a head");
-    require(GC_get_gc_no() > before + 30, "stress did not collect while forcing fragments");
+    require(mlf_gc_major_count() > before + 30, "stress did not collect while forcing fragments");
     for (size_t round = 0; round < 8; ++round) {
         for (size_t i = 0; i < 20000; ++i) {
             MlfEnv *temporary = mlf_env_new(i % 5);
@@ -141,7 +141,7 @@ static void stress(void) {
             GC_reachable_here(temporary);
         }
         (void)GC_clear_stack(NULL);
-        GC_gcollect();
+        mlf_gc_collect();
     }
     require(small_number(mlf_string_length(kept)) == STRESS_PIECES * 6,
             "retained scalar length changed");
@@ -170,7 +170,7 @@ static inline MlfValue *huge_val(void) { return (MlfValue *)((char *)&huge + 8);
 int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
     const char *mode = argv[1];
-    GC_set_max_heap_size(8 * 1024 * 1024);
+    mlf_gc_set_max_heap_bytes(8 * 1024 * 1024);
     if (!strcmp(mode, "no-interior")) GC_set_all_interior_pointers(0);
     if (!strcmp(mode, "success") || !strcmp(mode, "no-interior")) {
         ordinary();

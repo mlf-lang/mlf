@@ -17,7 +17,7 @@ static MlfValue *unit(void) { return mlf_constructor(1,0); }
 static MlfValue *event(MlfEnv *env,MlfValue *ignored) {
     (void)ignored;
     forced=forced*10+(unsigned)mlf_truth(mlf_env_get(env,1))+1;
-    GC_gcollect();
+    mlf_gc_collect();
     return mlf_env_get(env,0);
 }
 static MlfValue *poison(MlfEnv *env,MlfValue *ignored) {
@@ -52,7 +52,7 @@ static MlfValue *next(void) {
         :mlf_prim2(BYTE_ARRAY_EQUAL,left,right);
     (void)mlf_force(action);
     need(forced==0,"constructing saturated/dynamic IO must defer both operands");
-    GC_gcollect();
+    mlf_gc_collect();
     MlfEnv *env=mlf_env_new(1);
     mlf_env_set(env,0,mlf_boolean(variant==0 || (size==0 && variant==2)));
     return mlf_prim2(IO_BIND,action,mlf_closure(checked,env));
@@ -61,7 +61,7 @@ int main(int argc,char **argv) {
     need(argc==2,"expected mode");
     const char *mode=argv[1];
     if (!strcmp(mode,"no-interior")) GC_set_all_interior_pointers(0);
-    GC_set_max_heap_size(8*1024*1024);
+    mlf_gc_set_max_heap_bytes(8*1024*1024);
     mlf_require_runtime_v9_abi();
     if (!strcmp(mode,"success") || !strcmp(mode,"no-interior")) {
         int status=mlf_run(next(),1); need(status==0,"IO program failed");

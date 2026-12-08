@@ -32,18 +32,18 @@ static MlfValue *failure(const char *message) {
 int main(int argc, char **argv) {
     mlf_require_runtime_v9_abi();
     if (argc == 2 && !strcmp(argv[1],"--unsigned-allocation")) {
-        GC_INIT();
+        if (!mlf_gc_is_oldgen_active()) GC_INIT();
         MlfValue *zero = mlf_integer("0"), *negative = mlf_integer("-1");
         MlfValue *sign = mlf_integer("-9223372036854775808");
-        size_t before = GC_get_total_bytes();
+        size_t before = mlf_gc_total_alloc_bytes();
         unsigned direct_true = 0, xor_true = 0;
         for (int i = 0; i < 10000; ++i)
             direct_true += mlf_truth(mlf_prim2(128,zero,negative));
-        size_t direct_bytes = GC_get_total_bytes() - before;
-        before = GC_get_total_bytes();
+        size_t direct_bytes = mlf_gc_total_alloc_bytes() - before;
+        before = mlf_gc_total_alloc_bytes();
         for (int i = 0; i < 10000; ++i)
             xor_true += mlf_truth(mlf_lt_int(mlf_prim2(109,zero,sign),mlf_prim2(109,negative,sign)));
-        size_t xor_bytes = GC_get_total_bytes() - before;
+        size_t xor_bytes = mlf_gc_total_alloc_bytes() - before;
         printf("unsigned comparison: direct=%zu xor=%zu true=%u/%u\n",
                direct_bytes,xor_bytes,direct_true,xor_true);
         return direct_bytes == 0 && xor_bytes > 0 && direct_true == 10000 && xor_true == 10000 ? 0 : 3;
