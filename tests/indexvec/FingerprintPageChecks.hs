@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module FingerprintPageChecks (run) where
 
+import Control.Exception (SomeException, evaluate, try)
 import Control.Monad (forM_, unless)
 import qualified Bootstrap.OpenFragment as Open
 import qualified Bootstrap.Separate as Separate
@@ -46,10 +47,12 @@ run = do
       refGrouped seed rest = refState seed rest
       maxUnicode = replicate 17 '\x10FFFF'
       boundaryStrings =
-        [ "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh"
-        , "\NUL\NUL\NUL\NUL\NUL"
+        [ take n (cycle "abcdefghijklmnopqrstuvwxyz0123456789") | n <- [0..17] ] ++
+        [ "\NUL\NUL\NUL\NUL\NUL"
         , "\NUL\x7f\x01\x7e\x02"
         , "λ", "aλ", "abλ", "abcλ", "abcdλ", "abcdeλ", "abcdefλ", "abcdefgλ"
+        , "λbcd", "aλcd", "abλd", "abcλ"
+        , "wxyzλbcd", "wxyzaλcd", "wxyzabλd", "wxyzabcλ"
         , "abcd" ++ maxUnicode ++ "xyz"
         , maxUnicode
         , replicate 1023 'a', replicate 1024 'a', replicate 1025 'a'
@@ -97,3 +100,31 @@ run = do
         fail ("canonicalFingerprintBlock mismatch for non-canonical seed " ++ show (sa, sb) ++ " len=" ++ show (length raw))
       unless (actualIndexed == expectedSigned && actualSignedChars == expectedSigned) $
         fail ("signed fingerprint recurrence mismatch for seed " ++ show (sa, sb) ++ " len=" ++ show (length raw))
+  -- Entry bounds guard controls: valid sub-slices match refState/refGrouped,
+  -- and out-of-bounds index/size raise the exact same stringSlice error
+  -- (never a premature stringCodeAt error or silent divergence).
+  let subText = H.literal "abcdefghij"
+      validSlices = [(0, 0), (10, 10), (1, 9), (2, 6), (3, 7), (4, 10), (0, 3)]
+  forM_ validSlices $ \(idx, sz) -> do
+    let rawSlice = take (fromIntegral (sz - idx)) (drop (fromIntegral idx) "abcdefghij")
+    forM_ canonicalSeeds $ \(sa, sb) -> do
+      let expected = refState (sa, sb) rawSlice
+          actual = Separate.canonicalFingerprintBlock subText idx sz sa sb
+      unless (actual == expected) $
+        fail ("canonicalFingerprintBlock sub-slice mismatch for (" ++ show idx ++ "," ++ show sz ++ ") seed=" ++ show (sa, sb))
+    forM_ nonCanonicalSeeds $ \(sa, sb) -> do
+      let expected = refGrouped (sa, sb) rawSlice
+          actual = Separate.canonicalFingerprintBlock subText idx sz sa sb
+      unless (actual == expected) $
+        fail ("canonicalFingerprintBlock non-canonical sub-slice mismatch for (" ++ show idx ++ "," ++ show sz ++ ") seed=" ++ show (sa, sb))
+  let oobSlices = [(-2, 6), (-1, 10), (5, 2), (0, 15), (4, 15), (12, 20)]
+  forM_ oobSlices $ \(idx, sz) ->
+    forM_ (canonicalSeeds ++ nonCanonicalSeeds) $ \(sa, sb) -> do
+      expRes <- try (evaluate (length (H.v_textToChars (H.v_stringSlice subText idx (sz - idx))))) :: IO (Either SomeException Int)
+      actRes <- try (evaluate (case Separate.canonicalFingerprintBlock subText idx sz sa sb of (a, b) -> a `seq` b `seq` (a, b))) :: IO (Either SomeException (H.Int, H.Int))
+      case (expRes, actRes) of
+        (Left e1, Left e2) ->
+          unless (takeWhile (/= '\n') (show e1) == takeWhile (/= '\n') (show e2)) $
+            fail ("canonicalFingerprintBlock OOB error mismatch: expected " ++ show e1 ++ ", got " ++ show e2)
+        _ ->
+          fail ("canonicalFingerprintBlock OOB expected exception for (" ++ show idx ++ "," ++ show sz ++ ") seed=" ++ show (sa, sb))
