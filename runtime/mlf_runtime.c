@@ -1860,6 +1860,7 @@ static void trace_value_common(void *owner, MlfObj *v, int in_pinned_nursery) {
 
 static MLF_NOINLINE MLF_NO_ASAN void nursery_pin_stack(void) {
     jmp_buf regs;
+    memset(&regs, 0, sizeof regs);
     (void)setjmp(regs);
 #if defined(__GNUC__) || defined(__clang__)
     __asm__ volatile("" : : "r"(&regs) : "memory");
