@@ -1496,17 +1496,70 @@ module Bootstrap.Bitstream (
   });
   -- Tags, varint bytes and ordinary node IDs occupy at most three bytes.
   -- Keep the section check above and read exactly the same bytes in order,
-  -- avoiding a fresh recursive IO result/cursor for each partial byte.
-  getSmallBits bytes position end width = do {
-    let { index = position / 8; offset = position % 8;
-      available = 8 - offset; mask = shiftLInt 1 width - 1 };
+  -- branching on byte span so aligned/single-byte reads avoid extra IO binds.
+  readBits1IO :: ByteArray -> Int -> Int -> Int -> IO Int;
+  readBits1IO bytes index offset mask = do {
     first <- readByteArray bytes index;
-    second <- if width > available then readByteArray bytes (index + 1) else ioReturn 0;
-    third <- if width > available + 8 then readByteArray bytes (index + 2) else ioReturn 0;
-    let { bits = orInt (unsignedShiftRInt first offset)
-      (orInt (shiftLInt second available) (shiftLInt third (available + 8)));
-      result = andInt bits mask };
-    seq result (ioReturn (Right ((,) result (Cursor bytes (position + width) end))))
+    let { shifted = unsignedShiftRInt first offset };
+    seq shifted (let { result = andInt shifted mask } in seq result (ioReturn result))
+  };
+  readBits2IO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int;
+  readBits2IO bytes index offset available mask = do {
+    first <- readByteArray bytes index;
+    let { index1 = index + 1 };
+    seq index1 (do {
+      second <- readByteArray bytes index1;
+      let { s1 = unsignedShiftRInt first offset; s2 = shiftLInt second available };
+      seq s1 (seq s2 (let { bits = orInt s1 s2 } in
+        seq bits (let { result = andInt bits mask } in seq result (ioReturn result))))
+    })
+  };
+  readBits3IO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int;
+  readBits3IO bytes index offset available mask = do {
+    first <- readByteArray bytes index;
+    let { index1 = index + 1; index2 = index + 2; shift3 = available + 8 };
+    seq index1 (seq index2 (seq shift3 (do {
+      second <- readByteArray bytes index1;
+      third <- readByteArray bytes index2;
+      let { s1 = unsignedShiftRInt first offset; s2 = shiftLInt second available; s3 = shiftLInt third shift3 };
+      seq s1 (seq s2 (seq s3 (let { low = orInt s2 s3 } in
+        seq low (let { bits = orInt s1 low } in
+          seq bits (let { result = andInt bits mask } in seq result (ioReturn result))))))
+    })))
+  };
+  readSmallBitsIO :: ByteArray -> Int -> Int -> IO Int;
+  readSmallBitsIO bytes position width =
+    let { index = position / 8; offset = position % 8;
+      available = 8 - offset; mask = shiftLInt 1 width - 1 } in
+    seq index (seq offset (seq available (seq mask
+      (if width <= available then readBits1IO bytes index offset mask
+       else if width <= available + 8 then readBits2IO bytes index offset available mask
+       else readBits3IO bytes index offset available mask))));
+  readBitsAtRawIO :: ByteArray -> Int -> Int -> Int -> Int -> IO Int;
+  readBitsAtRawIO bytes position remaining consumed result =
+    if remaining == 0 then ioReturn result else do {
+      let { offset = position % 8; take = min remaining (8 - offset); mask = shiftLInt 1 take - 1;
+            byteIndex = position / 8 };
+      seq offset (seq take (seq mask (seq byteIndex (do {
+        byte <- readByteArray bytes byteIndex;
+        let { shifted = unsignedShiftRInt byte offset };
+        seq shifted (let { piece = andInt shifted mask } in
+          seq piece (let { placed = shiftLInt piece consumed } in
+            seq placed (let { next = orInt result placed; nextPos = position + take;
+                              nextRem = remaining - take; nextCons = consumed + take } in
+              seq next (seq nextPos (seq nextRem (seq nextCons
+                (readBitsAtRawIO bytes nextPos nextRem nextCons next)))))))
+      }))))
+    };
+  readBitsRawIO :: ByteArray -> Int -> Int -> IO Int;
+  readBitsRawIO bytes position width =
+    if width == 0 then ioReturn 0
+    else if position >= 0 && width <= 16 then readSmallBitsIO bytes position width
+    else readBitsAtRawIO bytes position width 0 0;
+  getSmallBits bytes position end width = do {
+    result <- readSmallBitsIO bytes position width;
+    let { nextPos = position + width };
+    seq nextPos (ioReturn (Right ((,) result (Cursor bytes nextPos end))))
   };
   getBitsAt :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Int Cursor));
   getBitsAt bytes position end remaining consumed result =
@@ -1633,7 +1686,9 @@ module Bootstrap.Bitstream (
   alignedAscii bytes index end chars =
     if index == end then ioReturn (Just (textFromChars (reverse chars))) else do {
       code <- readByteArray bytes index;
-      if code < 128 then alignedAscii bytes (index + 1) end ((:) (charFromCode code) chars)
+      if code < 128
+      then let { nextIndex = index + 1; nextChars = (:) (charFromCode code) chars } in
+        seq nextIndex (seq nextChars (alignedAscii bytes nextIndex end nextChars))
       else ioReturn Nothing
     };
   -- Both readers use the same scalar widths, leading-bit masks and canonical
@@ -2259,9 +2314,251 @@ module Bootstrap.Bitstream (
     graph <- decodeGraphTablesUsing decodeNodesAndRoots [] ordinary (maxExpandedWork ordinary) bytes geometry;
     ioReturn (bindEither graph (\value -> collectGraphRoots value (graphRoots value) []))
   };
+  -- Direct cursor-threading IO readers for dense graph decoding. Public Read
+  -- helpers and decodeTables keep their original wrappers unchanged while
+  -- sharing the exact bit extraction, error order and section-padding rules.
+  readVarIO :: ByteArray -> Int -> Int -> Int -> Int -> IO (Either String ((,) Int Int));
+  readVarIO bytes position end index result =
+    if 8 > end - position then ioReturn (Left "truncated binary bitstream") else do {
+      byte <- readSmallBitsIO bytes position 8;
+      let { nextPos = position + 8 };
+      seq nextPos (if index == 0 && byte < 128
+        then ioReturn (Right ((,) byte nextPos))
+        else let { payload = andInt byte 127; continuing = andInt byte 128 /= 0 } in
+          seq payload (if not (index < 9 || (not continuing && payload <= 1))
+            then ioReturn (Left "binary varint overflows 64 bits")
+            else if not (continuing || index == 0 || payload /= 0)
+              then ioReturn (Left "noncanonical binary varint")
+              else let { shiftAmt = index * 7 } in
+                seq shiftAmt (let { shifted = shiftLInt payload shiftAmt } in
+                  seq shifted (let { next = orInt result shifted; nextIndex = index + 1 } in
+                    seq next (seq nextIndex
+                      (if continuing then readVarIO bytes nextPos end nextIndex next
+                       else ioReturn (Right ((,) next nextPos))))))))
+    };
+  readNatIO :: ByteArray -> Int -> Int -> Int -> IO (Either String ((,) Int Int));
+  readNatIO bytes position end bound = do {
+    decoded <- readVarIO bytes position end 0 0;
+    case decoded of {
+      Left message -> ioReturn (Left message);
+      Right ((,) value nextPos) ->
+        if value >= 0 && value <= bound then ioReturn (Right ((,) value nextPos))
+        else ioReturn (Left "binary unsigned quantity exceeds its limit")
+    }
+  };
+  finishSectionIO :: ByteArray -> Int -> Int -> IO (Either String ());
+  finishSectionIO bytes position end =
+    let { remaining = end - position } in
+    seq remaining (if not (remaining < 8) then ioReturn (Left "binary section length/count mismatch")
+      else if remaining < 0 || remaining > 64 then ioReturn (Left "truncated binary bitstream")
+      else if remaining == 0 then ioReturn (Right ())
+      else do {
+        padding <- readBitsRawIO bytes position remaining;
+        if padding == 0 then ioReturn (Right ()) else ioReturn (Left "nonzero binary section padding")
+      });
+  runSectionIO :: forall a. ByteArray -> Int -> Int ->
+    (Int -> Int -> IO (Either String ((,) a Int))) -> IO (Either String a);
+  runSectionIO bytes offset size action =
+    let { start = offset * 8; end = (offset + size) * 8 } in
+    seq start (seq end (do {
+      parsed <- action start end;
+      case parsed of {
+        Left message -> ioReturn (Left message);
+        Right ((,) value afterPos) -> do {
+          done <- finishSectionIO bytes afterPos end;
+          case done of {
+            Left message -> ioReturn (Left message);
+            Right () -> ioReturn (Right value)
+          }
+        }
+      }
+    }));
+  readUtf8WithIO :: ByteArray -> Int -> Int -> [] String -> Int -> IO (Either String ((,) String Int));
+  readUtf8WithIO bytes position end hints size =
+    let { ordinary = \ignored -> case getUtf8At size [] of {
+            Read parse -> do {
+              res <- parse (Cursor bytes position end);
+              case res of {
+                Left message -> ioReturn (Left message);
+                Right ((,) value (Cursor _ afterPos _)) -> ioReturn (Right ((,) value afterPos))
+              }
+            }
+          } } in
+    if position < 0 || position % 8 /= 0 || size < 0 || size > (end - position) / 8
+    then ordinary () else do {
+      let { start = position / 8; stop = start + size };
+      seq start (seq stop (do {
+        text <- case find (\hint -> stringLength hint == size) hints of {
+          Just hint -> do {
+            matches <- sameAscii bytes start hint size 0;
+            if matches then ioReturn (Just hint) else alignedAscii bytes start stop []
+          };
+          Nothing -> alignedAscii bytes start stop []
+        };
+        case text of {
+          Nothing -> ordinary ();
+          Just value -> let { nextPos = position + size * 8 } in
+            seq nextPos (ioReturn (Right ((,) value nextPos)))
+        }
+      }))
+    };
+  getSymbolsIO :: [] String -> Limits -> ByteArray -> Int -> Int -> Int -> Int -> Int ->
+    Map String Int -> IntMap Symbol -> IO (Either String ((,) (IntMap Symbol) Int));
+  getSymbolsIO hints limits bytes position end count index total names symbols =
+    if index == count then ioReturn (Right ((,) symbols position)) else do {
+      sizeResult <- readNatIO bytes position end (maxSymbolBytes limits);
+      case sizeResult of {
+        Left message -> ioReturn (Left message);
+        Right ((,) size pos1) ->
+          let { remaining = end - pos1 } in
+          seq remaining (if not (size <= remaining / 8) then ioReturn (Left "truncated binary symbol")
+            else if not (size <= maxTotalSymbolBytes limits - total)
+              then ioReturn (Left "binary total symbol byte limit exceeded")
+              else do {
+                textResult <- readUtf8WithIO bytes pos1 end hints size;
+                case textResult of {
+                  Left message -> ioReturn (Left message);
+                  Right ((,) text pos2) -> case intern compareString text names of {
+                    Found _ -> ioReturn (Left "duplicate binary symbol");
+                    Inserted fill ->
+                      let { nextNames = fill index; nextTotal = total + size; nextIndex = index + 1;
+                            nextSymbols = IM.insert index (Symbol text size) symbols } in
+                      seq nextTotal (seq nextNames (seq nextSymbols (seq nextIndex
+                        (getSymbolsIO hints limits bytes pos2 end count nextIndex nextTotal nextNames nextSymbols))))
+                  }
+                }
+              })
+      }
+    };
+  readChildIdsIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> [] Int -> IO (Either String ((,) ([] Int) Int));
+  readChildIdsIO bytes position end width parent remaining acc =
+    if remaining == 0 then ioReturn (Right ((,) (reverse acc) position))
+    else if width < 0 || width > 64 || width > end - position
+      then ioReturn (Left "truncated binary bitstream")
+      else do {
+        index <- readBitsRawIO bytes position width;
+        if not (index < parent)
+        then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+        else let { nextPos = position + width; nextRem = remaining - 1; nextAcc = (:) index acc } in
+          seq nextPos (seq nextRem (seq nextAcc
+            (readChildIdsIO bytes nextPos end width parent nextRem nextAcc)))
+      };
+  readNodeChildren1IO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
+  readNodeChildren1IO bytes position end width parent tag =
+    if width < 0 || width > 64 || width > end - position
+    then ioReturn (Left "truncated binary bitstream")
+    else do {
+      a <- readBitsRawIO bytes position width;
+      if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+      else let { pos1 = position + width } in seq pos1 (ioReturn (Right ((,) (ENode tag [a]) pos1)))
+    };
+  readNodeChildren2IO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
+  readNodeChildren2IO bytes position end width parent tag =
+    if width < 0 || width > 64 || width > end - position
+    then ioReturn (Left "truncated binary bitstream")
+    else do {
+      a <- readBitsRawIO bytes position width;
+      if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+      else let { pos1 = position + width } in seq pos1 (if width > end - pos1
+        then ioReturn (Left "truncated binary bitstream")
+        else do {
+          b <- readBitsRawIO bytes pos1 width;
+          if not (b < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+          else let { pos2 = pos1 + width } in seq pos2 (ioReturn (Right ((,) (ENode tag [a, b]) pos2)))
+        })
+    };
+  readNodeChildren3IO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
+  readNodeChildren3IO bytes position end width parent tag =
+    if width < 0 || width > 64 || width > end - position
+    then ioReturn (Left "truncated binary bitstream")
+    else do {
+      a <- readBitsRawIO bytes position width;
+      if not (a < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+      else let { pos1 = position + width } in seq pos1 (if width > end - pos1
+        then ioReturn (Left "truncated binary bitstream")
+        else do {
+          b <- readBitsRawIO bytes pos1 width;
+          if not (b < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+          else let { pos2 = pos1 + width } in seq pos2 (if width > end - pos2
+            then ioReturn (Left "truncated binary bitstream")
+            else do {
+              c <- readBitsRawIO bytes pos2 width;
+              if not (c < parent) then ioReturn (Left "binary node has a forward, cyclic, or out-of-range reference")
+              else let { pos3 = pos2 + width } in seq pos3 (ioReturn (Right ((,) (ENode tag [a, b, c]) pos3)))
+            })
+        })
+    };
+  readNodeEntryIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
+  readNodeEntryIO bytes pos1 end nodeWidth parent remainingEdges = do {
+    tagResult <- readNatIO bytes pos1 end 2147483647;
+    case tagResult of {
+      Left message -> ioReturn (Left message);
+      Right ((,) tag pos2) -> do {
+        arityResult <- readNatIO bytes pos2 end remainingEdges;
+        case arityResult of {
+          Left message -> ioReturn (Left message);
+          Right ((,) arity pos3) ->
+            let { remaining = end - pos3 } in
+            seq remaining (if not (arity <= remaining / nodeWidth)
+              then ioReturn (Left "truncated binary child references")
+              else case arity of {
+                0 -> ioReturn (Right ((,) (ENode tag []) pos3));
+                1 -> readNodeChildren1IO bytes pos3 end nodeWidth parent tag;
+                2 -> readNodeChildren2IO bytes pos3 end nodeWidth parent tag;
+                3 -> readNodeChildren3IO bytes pos3 end nodeWidth parent tag;
+                _ -> do {
+                  childrenResult <- readChildIdsIO bytes pos3 end nodeWidth parent arity [];
+                  case childrenResult of {
+                    Left message -> ioReturn (Left message);
+                    Right ((,) children pos4) -> ioReturn (Right ((,) (ENode tag children) pos4))
+                  }
+                }
+              })
+        }
+      }
+    }
+  };
+  readEntryIO :: ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Either String ((,) Entry Int));
+  readEntryIO bytes position end nodeWidth symbolWidth parent symbols remainingEdges =
+    if 2 > end - position then ioReturn (Left "truncated binary bitstream") else do {
+      kind <- readSmallBitsIO bytes position 2;
+      let { pos1 = position + 2 };
+      seq pos1 (if kind == 0 then do {
+          varResult <- readVarIO bytes pos1 end 0 0;
+          case varResult of {
+            Left message -> ioReturn (Left message);
+            Right ((,) bits pos2) -> let { value = unzigzag bits } in
+              seq value (ioReturn (Right ((,) (EInt value) pos2)))
+          }
+        } else if kind == 1 then
+          if 64 > end - pos1 then ioReturn (Left "truncated binary bitstream")
+          else do {
+            bits <- readBitsAtRawIO bytes pos1 64 0 0;
+            let { pos2 = pos1 + 64 };
+            seq pos2 (ioReturn (Right ((,) (EBits bits) pos2)))
+          }
+        else if kind == 2 then
+          if symbolWidth < 0 || symbolWidth > 64 || symbolWidth > end - pos1
+          then ioReturn (Left "truncated binary bitstream")
+          else do {
+            symbol <- readBitsRawIO bytes pos1 symbolWidth;
+            if not (symbol < symbols) then ioReturn (Left "binary symbol reference out of range")
+            else let { pos2 = pos1 + symbolWidth } in
+              seq pos2 (ioReturn (Right ((,) (EText symbol) pos2)))
+          }
+        else readNodeEntryIO bytes pos1 end nodeWidth parent remainingEdges)
+    };
   decodeGraphTables :: [] String -> Limits -> Int -> ByteArray -> Layout -> IO (Either String Graph);
-  decodeGraphTables hints limits aggregate bytes geometry =
-    decodeGraphTablesUsing decodeDenseNodesAndRoots hints limits aggregate bytes geometry;
+  decodeGraphTables hints limits aggregate bytes geometry = case geometry of {
+    Layout _ symbolCount symbolLength _ _ _ _ _ _ _ _ _ -> do {
+      symbolResult <- runSectionIO bytes 80 symbolLength (\start end ->
+        getSymbolsIO (filter (\t -> stringLength t >= 256) (take 9 hints)) limits bytes start end symbolCount 0 0 M.empty IM.empty);
+      case symbolResult of {
+        Left message -> ioReturn (Left message);
+        Right symbols -> decodeDenseNodesAndRoots limits aggregate bytes geometry symbols
+      }
+    }
+  };
   decodeGraphTablesUsing :: (Limits -> Int -> ByteArray -> Layout -> IntMap Symbol -> IO (Either String Graph)) ->
     [] String -> Limits -> Int -> ByteArray -> Layout -> IO (Either String Graph);
   decodeGraphTablesUsing decodeNodes hints limits aggregate bytes geometry = case geometry of {
@@ -2419,17 +2716,79 @@ module Bootstrap.Bitstream (
       }
     }
   };
+  getDenseNodesIO :: Limits -> IntMap Symbol -> V.FixedBuilder IOWorld DecodeId DenseInput ->
+    ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> EntryIndex ->
+    IO (Either String ((,) () Int));
+  getDenseNodesIO limits symbols nodes bytes position end symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges keys =
+    if index == count then
+      if remainingEdges /= 0 then ioReturn (Left "binary edge count mismatch")
+      else if nextSymbol /= symbolCount then ioReturn (Left "unused binary symbol table entries")
+      else ioReturn (Right ((,) () position))
+    else do {
+      entryResult <- readEntryIO bytes position end nodeWidth symbolWidth index symbolCount remainingEdges;
+      case entryResult of {
+        Left message -> ioReturn (Left message);
+        Right ((,) entry nextPos) -> case internIndexed entry keys of {
+          ExistingEntry _ -> ioReturn (Left "duplicate binary structural node");
+          MissingEntry fill -> let { nextKeys = fill index } in
+            case entry of {
+              EText symbol ->
+                if symbol /= nextSymbol then ioReturn (Left "noncanonical binary symbol first-use order")
+                else let { followingSymbol = nextSymbol + 1 } in
+                  seq followingSymbol (finishDenseNodeIO limits symbols nodes bytes nextPos end
+                    symbolCount count nodeWidth symbolWidth index followingSymbol remainingEdges nextKeys entry);
+              _ -> finishDenseNodeIO limits symbols nodes bytes nextPos end
+                symbolCount count nodeWidth symbolWidth index nextSymbol remainingEdges nextKeys entry
+            }
+        }
+      }
+    };
+  finishDenseNodeIO :: Limits -> IntMap Symbol -> V.FixedBuilder IOWorld DecodeId DenseInput ->
+    ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> EntryIndex -> Entry ->
+    IO (Either String ((,) () Int));
+  finishDenseNodeIO limits symbols nodes bytes nextPos end symbolCount count nodeWidth symbolWidth index followingSymbol remainingEdges nextKeys entry = do {
+    stored <- stToIO (denseInsert limits symbols nodes index entry);
+    case stored of {
+      Left message -> ioReturn (Left message);
+      Right () ->
+        let { nextIndex = index + 1; nextEdges = remainingEdges - entryEdges entry } in
+        seq nextKeys (seq nextEdges (seq nextIndex (seq nextPos
+          (getDenseNodesIO limits symbols nodes bytes nextPos end symbolCount count
+            nodeWidth symbolWidth nextIndex followingSymbol nextEdges nextKeys))))
+    }
+  };
+  getDenseRootsIO :: Limits -> V.IndexVec DecodeId DenseInput -> ByteArray -> Int -> Int ->
+    Int -> Int -> Int -> [] Int -> IO (Either String ((,) ([] Int) Int));
+  getDenseRootsIO limits nodes bytes position end width remaining work roots =
+    if remaining == 0 then ioReturn (Right ((,) (reverse roots) position))
+    else if width < 0 || width > 64 || width > end - position
+      then ioReturn (Left "truncated binary bitstream")
+      else do {
+        index <- readBitsRawIO bytes position width;
+        let { nextPos = position + width };
+        case denseLookup nodes index of {
+          Nothing -> ioReturn (Left "binary root reference out of range");
+          Just (DenseInput _ _ rootWork _) ->
+            if not (rootWork <= maxExpandedWork limits - work)
+            then ioReturn (Left "binary expanded root-work limit exceeded")
+            else let { nextWork = work + rootWork; nextRem = remaining - 1; nextRoots = (:) index roots } in
+              seq nextWork (seq nextPos (seq nextRem (seq nextRoots
+                (getDenseRootsIO limits nodes bytes nextPos end width nextRem nextWork nextRoots))))
+        }
+      };
   decodeDenseNodesAndRoots :: Limits -> Int -> ByteArray -> Layout -> IntMap Symbol -> IO (Either String Graph);
   decodeDenseNodesAndRoots limits aggregate bytes geometry symbols = case geometry of {
-    Layout _ _ _ nodeCount nodeOffset nodeLength _ rootCount rootOffset rootLength nodeWidth _ -> do {
+    Layout _ symbolCount _ nodeCount nodeOffset nodeLength edges rootCount rootOffset rootLength nodeWidth symbolWidth -> do {
       builder <- stToIO (V.fixedFilled nodeCount (panic "uninitialized binary graph node"));
-      result <- runSection bytes nodeOffset nodeLength (getDenseNodes limits geometry symbols builder);
+      result <- runSectionIO bytes nodeOffset nodeLength (\start end ->
+        getDenseNodesIO limits symbols builder bytes start end symbolCount nodeCount nodeWidth symbolWidth 0 0 edges emptyEntryIndex);
       case result of {
         Left message -> ioReturn (Left message);
         Right _ -> do {
           inputs <- stToIO (V.fixedFreeze builder);
           let { nodes = denseMaterialize (V.toList inputs) };
-          rootResult <- runSection bytes rootOffset rootLength (getDenseRoots (withExpandedWork limits aggregate) inputs nodeWidth rootCount);
+          rootResult <- runSectionIO bytes rootOffset rootLength (\start end ->
+            getDenseRootsIO (withExpandedWork limits aggregate) inputs bytes start end nodeWidth rootCount 0 []);
           case rootResult of {
             Left message -> ioReturn (Left message);
             Right roots -> ioReturn (do {
