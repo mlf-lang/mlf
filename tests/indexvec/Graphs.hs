@@ -4903,6 +4903,7 @@ main = do
   OptimizationInference.run
   OptimizationLLVM.run
   encoderListChecks
+  bitstreamDirectReaderChecks
   OptimizationMetadata.run
   FingerprintPageChecks.run
   manualSurvivorDemand
@@ -5088,3 +5089,52 @@ encoderListChecks = do
         T.Right _ -> fail "expected binary planning to reject an over-budget value"
   failed "binary graph depth limit exceeded" (W.planGraph (limits 1 1000) [W.VNode 9 [trio,x,y]])
   failed "binary expanded-work limit exceeded" (W.planGraph (limits 100 2) [W.VNode 9 [W.VNode 8 [x]]])
+
+bitstreamDirectReaderChecks :: IO ()
+bitstreamDirectReaderChecks = do
+  let right (T.Right value) = pure value
+      right (T.Left message) = fail (H.unpack message)
+      leaves =
+        [ W.VInt 0, W.VInt 1, W.VInt (-1), W.VInt 63, W.VInt (-64)
+        , W.VInt 64, W.VInt 16384, W.VInt 9223372036854775807, W.VInt (-9223372036854775808)
+        , W.VBits 0, W.VBits (-1), W.VBits 81985529216486895
+        , W.VText (H.literal ""), W.VText (H.literal "ascii_symbol")
+        , W.VText (H.literal "λβ_utf8_🚀")
+        ]
+      -- Build >260 distinct nodes so nodeWidth >= 9 (forcing 2-byte & 3-byte spans)
+      extras = [W.VInt (fromIntegral i) | i <- [100 :: Int .. 380]]
+      n0 = W.VNode 0 []
+      n1 = W.VNode 1 [W.VInt 100]
+      n2 = W.VNode 2 [W.VInt 101, W.VInt 102]
+      n3 = W.VNode 3 [W.VInt 103, W.VInt 104, W.VInt 105]
+      n5 = W.VNode 5 [n0, n1, n2, n3, W.VText (H.literal "λβ_utf8_🚀")]
+      roots = leaves ++ extras ++ [n0, n1, n2, n3, n5]
+  blob <- right =<< W.encode W.defaultLimits 7 roots
+  decoded <- right =<< W.decode W.defaultLimits 7 blob
+  reencoded <- right =<< W.encode W.defaultLimits 7 decoded
+  d1 <- Prim.byteArrayDigest blob
+  d2 <- Prim.byteArrayDigest reencoded
+  check "direct IO bitstream decode round-trips byte-identically" (H.unpack d1) (H.unpack d2)
+  -- Check exact parity against legacy Read-monad decodeTables
+  blobLen <- Prim.lengthByteArray blob
+  T.Right (W.Header layout _) <- W.runSection blob 8 72 (W.getHeader W.defaultLimits 7 blobLen)
+  legacyDecoded <- right =<< W.decodeTables W.defaultLimits blob layout
+  reencodedLegacy <- right =<< W.encode W.defaultLimits 7 legacyDecoded
+  d3 <- Prim.byteArrayDigest reencodedLegacy
+  check "direct IO reader matches legacy Read decodeTables byte-identically" (H.unpack d1) (H.unpack d3)
+  -- Flip a padding bit at the end of a 1-node root section (1 bit used, 7 padding bits) and update CRC32
+  smallBlob <- right =<< W.encode W.defaultLimits 7 [W.VInt 1]
+  smallLen <- Prim.lengthByteArray smallBlob
+  let lastIdx = smallLen - 1
+  origLast <- Prim.readByteArray smallBlob lastIdx
+  Prim.writeByteArray smallBlob lastIdx (Prim.orInt origLast 128)
+  crc <- W.checksum smallBlob smallLen
+  Prim.writeByteArray smallBlob 76 (Prim.andInt crc 255)
+  Prim.writeByteArray smallBlob 77 (Prim.andInt (Prim.unsignedShiftRInt crc 8) 255)
+  Prim.writeByteArray smallBlob 78 (Prim.andInt (Prim.unsignedShiftRInt crc 16) 255)
+  Prim.writeByteArray smallBlob 79 (Prim.andInt (Prim.unsignedShiftRInt crc 24) 255)
+  padResult <- W.decodeGraph W.defaultLimits 7 smallBlob
+  case padResult of
+    T.Left message -> check "direct IO section padding check rejects nonzero padding"
+      "nonzero binary section padding" (H.unpack message)
+    T.Right _ -> fail "expected nonzero binary section padding error"
