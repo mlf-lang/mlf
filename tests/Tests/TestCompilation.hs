@@ -127,6 +127,29 @@ module Tests.TestCompilation where {
     Left ((,,) code out err) -> O.fatal ("test compilation failed (" ++ showInt code ++
       "): " ++ err ++ out)
   };
+  -- Matrix suites set GC_INITIAL_HEAP_SIZE=8388608 to exercise the small
+  -- initial-heap runtime layout for observed test executables. Keep that hint
+  -- out of MLF compiler and LLVM emitter subprocesses (whose bump nursery
+  -- scales down with small initial heaps), while preserving
+  -- GC_FREE_SPACE_DIVISOR for memory-constrained hosts and always restoring
+  -- the parent environment on exit or error.
+  withoutInitialHeapSize :: forall a. IO a -> IO a;
+  withoutInitialHeapSize action = do {
+    previous <- getEnv "GC_INITIAL_HEAP_SIZE";
+    if eqString previous ""
+      then action
+      else do {
+        unsetEnv "GC_INITIAL_HEAP_SIZE";
+        result <- catchIOError
+          (do { value <- action; return (Right value) })
+          (\error -> return (Left error));
+        setEnv "GC_INITIAL_HEAP_SIZE" previous;
+        case result of {
+          Left error -> ioError error;
+          Right value -> return value
+        }
+      }
+  };
   -- Retain diagnostics in this invocation's command report. Rejected processes
   -- throw only inside the checked store's exception-safe lock/staging scope.
   -- The outer recover converts them back to ordinary test failure data.
@@ -170,14 +193,14 @@ module Tests.TestCompilation where {
     attempt <- recover (B.cached b "test checked source" identity (\work -> do {
       verifyTool producer;
       verify;
-      errors <- command b (J.getText "cwd" "" inputs)
+      errors <- withoutInitialHeapSize (command b (J.getText "cwd" "" inputs)
         (S.append [(B.compiler b)] (S.append options
           (S.append (S.concatMap (\path -> ["-i", path]) includes) [source])))
-        (work ++ "/target.xmlf") 1800 False;
+        (work ++ "/target.xmlf") 1800 False);
       O.copy errors (work ++ "/source.stderr");
-      checked <- command b (J.getText "cwd" "" inputs)
+      checked <- withoutInitialHeapSize (command b (J.getText "cwd" "" inputs)
         [B.compiler b, "--check", work ++ "/target.xmlf"]
-        (work ++ "/checked.type") 1800 False;
+        (work ++ "/checked.type") 1800 False);
       verify;
       verifyTool producer
     }));
@@ -212,9 +235,9 @@ module Tests.TestCompilation where {
     result <- recover (B.cached b "test serialized LLVM" inputs (\work -> do {
       verifyTool identity;
       verify;
-      ignored <- command b (workingDirectory (Service b))
+      ignored <- withoutInitialHeapSize (command b (workingDirectory (Service b))
         (S.append [J.getText "path" "" identity, mode] (S.append options [target]))
-        (work ++ "/program.ll") seconds True;
+        (work ++ "/program.ll") seconds True);
       verify;
       verifyTool identity
     }));

@@ -74,9 +74,17 @@ probeSource = S.unlines
   "  const char *count = getenv(\"MLF_TEST_COMPILATION_PROBE_COUNT\");",
   "  const char *llvm = getenv(\"MLF_TEST_COMPILATION_PROBE_LLVM\");",
   "  const char *fail = getenv(\"MLF_TEST_COMPILATION_PROBE_FAIL\");",
+  "  const char *envPath = getenv(\"MLF_TEST_COMPILATION_PROBE_ENV\");",
   "  if (!count || !llvm) return 2;",
   "  FILE *calls = fopen(count, \"ab\"); if (!calls) return 2;",
   "  fputs(\"call\\n\", calls); if (fclose(calls)) return 2;",
+  "  if (envPath) {",
+  "    FILE *ef = fopen(envPath, \"wb\"); if (!ef) return 2;",
+  "    const char *init = getenv(\"GC_INITIAL_HEAP_SIZE\");",
+  "    const char *div = getenv(\"GC_FREE_SPACE_DIVISOR\");",
+  "    fprintf(ef, \"init=%s\\ndiv=%s\\n\", init ? init : \"<unset>\", div ? div : \"<unset>\");",
+  "    if (fclose(ef)) return 2;",
+  "  }",
   "  if (fail && !strcmp(fail, \"1\")) { fputs(\"probe rejected\\n\", stderr); return 1; }",
   "  if (fail && !strcmp(fail, \"warning\")) fputs(\"probe diagnostic\\n\", stderr);",
   "  FILE *input = fopen(llvm, \"rb\"); if (!input) return 2;",
@@ -153,6 +161,43 @@ emitterControls service directory llvm target = do
  count <- countCalls calls
  H.assert (count == 10) "emitter diagnostics were negatively cached"
  S.mapM_ unsetEnv ["MLF_TEST_COMPILATION_PROBE_COUNT", "MLF_TEST_COMPILATION_PROBE_LLVM", "MLF_TEST_COMPILATION_PROBE_FAIL"]
+
+ -- Compiler/emitter subprocesses must not inherit the matrix's small
+ -- GC_INITIAL_HEAP_SIZE=8388608, while preserving GC_FREE_SPACE_DIVISOR and
+ -- always restoring the parent environment on both success and failure.
+ let envLog = directory ++ "/emitter.env"
+ let envTarget = directory ++ "/gc-env.xmlf"
+ writeFile envTarget "gc environment isolation target"
+ oldInit <- getEnv "GC_INITIAL_HEAP_SIZE"
+ oldDiv <- getEnv "GC_FREE_SPACE_DIVISOR"
+ let restoreEnv = do
+       if eqString oldInit "" then unsetEnv "GC_INITIAL_HEAP_SIZE" else setEnv "GC_INITIAL_HEAP_SIZE" oldInit
+       if eqString oldDiv "" then unsetEnv "GC_FREE_SPACE_DIVISOR" else setEnv "GC_FREE_SPACE_DIVISOR" oldDiv
+ setEnv "MLF_TEST_COMPILATION_PROBE_COUNT" calls
+ setEnv "MLF_TEST_COMPILATION_PROBE_LLVM" llvm
+ setEnv "MLF_TEST_COMPILATION_PROBE_ENV" envLog
+ setEnv "GC_INITIAL_HEAP_SIZE" "8388608"
+ setEnv "GC_FREE_SPACE_DIVISOR" "2"
+ unsetEnv "MLF_TEST_COMPILATION_PROBE_FAIL"
+ ignored <- successful (TC.emittedLLVM service producer2 "--probe-gc-env" [] envTarget 60)
+ observedOk <- readFile envLog
+ parentInitOk <- getEnv "GC_INITIAL_HEAP_SIZE"
+ parentDivOk <- getEnv "GC_FREE_SPACE_DIVISOR"
+ H.assert (eqString observedOk "init=<unset>\ndiv=2\n" && eqString parentInitOk "8388608" && eqString parentDivOk "2")
+   ("emitter GC environment isolation failed on success: child=" ++ observedOk ++ " parent=" ++ parentInitOk ++ ":" ++ parentDivOk)
+ writeFile envLog ""
+ setEnv "MLF_TEST_COMPILATION_PROBE_FAIL" "1"
+ failedEnv <- TC.emittedLLVM service producer2 "--probe-gc-env-fail" [] envTarget 60
+ case failedEnv of
+   Left ((,,) code _ err) -> H.assert (code == 1 && eqString err "probe rejected\n") "emitter GC env failure status changed"
+   Right _ -> H.fail "rejected emitter GC env control unexpectedly succeeded"
+ observedFail <- readFile envLog
+ parentInitFail <- getEnv "GC_INITIAL_HEAP_SIZE"
+ parentDivFail <- getEnv "GC_FREE_SPACE_DIVISOR"
+ H.assert (eqString observedFail "init=<unset>\ndiv=2\n" && eqString parentInitFail "8388608" && eqString parentDivFail "2")
+   ("emitter GC environment isolation failed on error: child=" ++ observedFail ++ " parent=" ++ parentInitFail ++ ":" ++ parentDivFail)
+ restoreEnv
+ S.mapM_ unsetEnv ["MLF_TEST_COMPILATION_PROBE_COUNT", "MLF_TEST_COMPILATION_PROBE_LLVM", "MLF_TEST_COMPILATION_PROBE_FAIL", "MLF_TEST_COMPILATION_PROBE_ENV"]
 
 -- The registered fast path may avoid rehashing a large producer on a hit, but
 -- changing that producer must prevent the invocation from qualifying. Run this
@@ -271,6 +316,35 @@ backendControls service root directory compiler flags native target = do
  (,) secondEmission secondNative <- runGroup "backend-second" "21\n" "22\n" True
  H.assert (sameKey firstEmission secondEmission && sameKey firstNative secondNative)
    "backend artifact keys retained their invocation directory"
+ -- Observed native test executables must still receive GC_INITIAL_HEAP_SIZE
+ -- and GC_FREE_SPACE_DIVISOR unchanged after emitter isolation.
+ let envSource = directory ++ "/EnvCheck.emlf"
+ writeFile envSource "module Main where\nmain = do { a <- getEnv \"GC_INITIAL_HEAP_SIZE\"; b <- getEnv \"GC_FREE_SPACE_DIVISOR\"; putStrLn (a ++ \":\" ++ b) }\n"
+ envChecked <- TC.checkedSource service [] envSource
+ envSerialized <- readFile (envChecked ++ "/target.xmlf")
+ oldInit <- getEnv "GC_INITIAL_HEAP_SIZE"
+ oldDiv <- getEnv "GC_FREE_SPACE_DIVISOR"
+ setEnv "GC_INITIAL_HEAP_SIZE" "8388608"
+ setEnv "GC_FREE_SPACE_DIVISOR" "2"
+ let envWork = directory ++ "/backend-gc-env"
+ let envMatrix = envWork ++ "/matrix-compact-gc"
+ O.mkdir envMatrix
+ O.copy (runtime ++ "/object.o") (envMatrix ++ "/runtime.o")
+ O.copy (trace ++ "/object.o") (envWork ++ "/trace.o")
+ writeFile (envWork ++ "/flags.bin") (O.pack flags)
+ setEnv "MLF_TEST_WORK" envWork
+ setEnv "MLF_TEST_ROOT" envWork
+ setEnv "MLF_TEST_LINK_FLAGS_FILE" (envWork ++ "/flags.bin")
+ Backends.withBackends (\context -> do
+   Backends.inRegisteredCase context "compilation-cache/gc-env" "observed runtime preserves GC env" (do
+     observed <- Backends.executeNativeSerialized context Backends.IOEntry (Backends.Input "" False) envSerialized
+     case Backends.outcome observed of { Left _ -> H.fail "backend GC env probe failed"; Right _ -> return () }
+     H.assert (eqString (Backends.output observed) "8388608:2\n" && eqString (Backends.remaining observed) "")
+       ("observed test binary lost GC environment: " ++ Backends.output observed))
+   count <- Backends.auditNativeBackends context
+   H.assert (count == 1) "backend GC env probe lost a runtime coordinate")
+ if eqString oldInit "" then unsetEnv "GC_INITIAL_HEAP_SIZE" else setEnv "GC_INITIAL_HEAP_SIZE" oldInit
+ if eqString oldDiv "" then unsetEnv "GC_FREE_SPACE_DIVISOR" else setEnv "GC_FREE_SPACE_DIVISOR" oldDiv
 
 run :: String -> IO ()
 run compiler = do
