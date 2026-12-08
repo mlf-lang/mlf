@@ -30,7 +30,7 @@ module Bootstrap.LLVM.Build where {
   directWorkerStrictOrder (DirectWorker _ _ order) = order;
   data StaticBindings = NoStaticBindings
     | StaticBindings IntSet (IntMap String) (IntMap ((,) String Int))
-      (IntMap DirectWorker) (IntMap ([] ((,) Int Int)));
+      (IntMap DirectWorker) (IntMap ([] ((,) Int Int))) (IntMap String);
   staticBindingsFrom :: IntMap String -> IntMap ((,) String Int) -> StaticBindings;
   staticBindingsFrom globals factories = staticBindingsWithDirect globals factories IM.empty IM.empty;
   staticBindingsWithDirect :: IntMap String -> IntMap ((,) String Int) ->
@@ -43,16 +43,30 @@ module Bootstrap.LLVM.Build where {
       globals
       factories
       direct
-      fallbacks;
+      fallbacks
+      IM.empty;
+  addStaticStrings :: IntMap String -> StaticBindings -> StaticBindings;
+  addStaticStrings strings bindings =
+    if IM.null strings then bindings
+    else let { keys = IS.fromList (IM.keys strings) } in case bindings of {
+      NoStaticBindings -> StaticBindings keys IM.empty IM.empty IM.empty IM.empty strings;
+      StaticBindings excluded globals factories direct fallbacks existing ->
+        StaticBindings (IS.union excluded keys) globals factories direct fallbacks (IM.union strings existing)
+    };
   staticExcludedSet :: StaticBindings -> IntSet;
   staticExcludedSet bindings = case bindings of {
     NoStaticBindings -> IS.empty;
-    StaticBindings excluded _ _ _ _ -> excluded
+    StaticBindings excluded _ _ _ _ _ -> excluded
+  };
+  staticWhnfSet :: StaticBindings -> IntSet;
+  staticWhnfSet bindings = case bindings of {
+    NoStaticBindings -> IS.empty;
+    StaticBindings _ _ _ _ _ strings -> if IM.null strings then IS.empty else IS.fromList (IM.keys strings)
   };
   directWorkerDemandsFrom :: StaticBindings -> IntMap ((,) Int ([] Int));
   directWorkerDemandsFrom bindings = case bindings of {
     NoStaticBindings -> IM.empty;
-    StaticBindings _ _ _ direct _ ->
+    StaticBindings _ _ _ direct _ _ ->
       if IM.null direct then IM.empty
       else IM.map (\dw -> (,) (directWorkerArity dw) (directWorkerStrictOrder dw)) direct
   };
@@ -94,25 +108,32 @@ module Bootstrap.LLVM.Build where {
   };
   staticExcluded :: Output -> IntSet;
   staticExcluded state = staticExcludedSet (staticBindings state);
+  staticWhnf :: Output -> IntSet;
+  staticWhnf state = staticWhnfSet (staticBindings state);
   lookupStaticGlobal :: Output -> XName -> Maybe String;
   lookupStaticGlobal state name = case staticBindings state of {
     NoStaticBindings -> Nothing;
-    StaticBindings _ globals _ _ _ -> if IM.null globals then Nothing else IM.lookup (O.nameId name) globals
+    StaticBindings _ globals _ _ _ _ -> if IM.null globals then Nothing else IM.lookup (O.nameId name) globals
+  };
+  lookupStaticString :: Output -> XName -> Maybe String;
+  lookupStaticString state name = case staticBindings state of {
+    NoStaticBindings -> Nothing;
+    StaticBindings _ _ _ _ _ strings -> if IM.null strings then Nothing else IM.lookup (O.nameId name) strings
   };
   lookupCrateFactory :: Output -> XName -> Maybe ((,) String Int);
   lookupCrateFactory state name = case staticBindings state of {
     NoStaticBindings -> Nothing;
-    StaticBindings _ _ factories _ _ -> if IM.null factories then Nothing else IM.lookup (O.nameId name) factories
+    StaticBindings _ _ factories _ _ _ -> if IM.null factories then Nothing else IM.lookup (O.nameId name) factories
   };
   lookupDirectWorker :: Output -> XName -> Maybe DirectWorker;
   lookupDirectWorker state name = case staticBindings state of {
     NoStaticBindings -> Nothing;
-    StaticBindings _ _ _ direct _ -> if IM.null direct then Nothing else IM.lookup (O.nameId name) direct
+    StaticBindings _ _ _ direct _ _ -> if IM.null direct then Nothing else IM.lookup (O.nameId name) direct
   };
   lookupFactoryFallbacks :: Output -> XName -> [] ((,) Int Int);
   lookupFactoryFallbacks state name = case staticBindings state of {
     NoStaticBindings -> [];
-    StaticBindings _ _ _ _ fallbacks ->
+    StaticBindings _ _ _ _ fallbacks _ ->
       if IM.null fallbacks then [] else IM.findWithDefault [] (O.nameId name) fallbacks
   };
   directWorkerDemands :: Output -> IntMap ((,) Int ([] Int));
@@ -336,7 +357,7 @@ module Bootstrap.LLVM.Build where {
   scopeNames :: StaticBindings -> FunctionScope -> XName -> XErased -> [] XName;
   scopeNames bindings (FunctionScope fs names _) binder body = case bindings of {
     NoStaticBindings -> S.toList (A.lambdaNeeded fs names binder body);
-    StaticBindings excluded _ _ _ _ -> S.toList (A.lambdaNeededExcluding excluded fs names binder body)
+    StaticBindings excluded _ _ _ _ _ -> S.toList (A.lambdaNeededExcluding excluded fs names binder body)
   };
   scopeNames bindings (PaddedWorkerScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (StaticScope _ scope) binder body = scopeNames bindings scope binder body;

@@ -102,9 +102,13 @@ module Bootstrap.LLVM.Codegen where {
     Either String ((,,,) String ([] String) ([] DirectWorkerExport) (Set String));
   generateWorkerProgramWithDirect static directPrefix directExports chains aliases closed names cs plans term =
     let {
-      excluded = staticExcludedSet static;
-      directDemands = directWorkerDemandsFrom static;
-      fs = A.analyzeWithDirect excluded directDemands term
+      baseExcluded = staticExcludedSet static;
+      staticStrings = topLevelStaticStrings baseExcluded term;
+      static' = addStaticStrings staticStrings static;
+      excluded = staticExcludedSet static';
+      whnf = staticWhnfSet static';
+      directDemands = directWorkerDemandsFrom static';
+      fs = A.analyzeWithDirect excluded whnf directDemands term
     } in
     let {
       ks = K.kernels fs
@@ -114,7 +118,7 @@ module Bootstrap.LLVM.Codegen where {
     } in
     let {
       baseScope = FunctionScope fs (A.lambdaFreeTable term) (Just (indexWorkerEscapes fs term));
-      scope = case static of { NoStaticBindings -> baseScope; _ -> StaticScope static baseScope };
+      scope = case static' of { NoStaticBindings -> baseScope; _ -> StaticScope static' baseScope };
       output =
         Output 0 (emptyInstructions "") "entry" [] [] (ConstructorLayout cs plans)
           scope
@@ -242,29 +246,36 @@ module Bootstrap.LLVM.Codegen where {
               cgPure (CGBinding value False)
             };
             Nothing ->
-              case M.lookup O.compareName name (functions state) of {
-                Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
-                Just f ->
-                  do {
-                    code <- wrapper name f;
-                    current <- get;
-                    let { captures = A.captures f };
-                    value <-
-                      if L.null captures then
-                        if multiWorkerAvailable current name f
-                        then do {
-                          desc <- workerMultiDesc name f;
-                          staticClosureMultiConstant code desc
-                        }
-                        else staticClosureConstant code
-                      else if multiWorkerAvailable current name f
-                      then do {
-                        env <- closureEnvironment scope captures;
-                        desc <- workerMultiDesc name f;
-                        callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code) (pointer env) (pointer desc))
+              case lookupStaticString state name of {
+                Just text -> do {
+                  value <- staticStringValue text;
+                  cgPure (CGBinding value True)
+                };
+                Nothing ->
+                  case M.lookup O.compareName name (functions state) of {
+                    Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
+                    Just f ->
+                      do {
+                        code <- wrapper name f;
+                        current <- get;
+                        let { captures = A.captures f };
+                        value <-
+                          if L.null captures then
+                            if multiWorkerAvailable current name f
+                            then do {
+                              desc <- workerMultiDesc name f;
+                              staticClosureMultiConstant code desc
+                            }
+                            else staticClosureConstant code
+                          else if multiWorkerAvailable current name f
+                          then do {
+                            env <- closureEnvironment scope captures;
+                            desc <- workerMultiDesc name f;
+                            callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code) (pointer env) (pointer desc))
+                          }
+                          else emitClosure scope code captures;
+                        cgPure (CGBinding value True)
                       }
-                      else emitClosure scope code captures;
-                    cgPure (CGBinding value True)
                   }
               }
           }
@@ -339,6 +350,47 @@ module Bootstrap.LLVM.Codegen where {
     XEApp (XEPrimitive PTextFromChars) (XEApp (XEPrimitive PTextToChars) (XEString text)) -> Just text;
     _ -> Nothing
   };
+  addBinderCount :: IntMap Int -> XName -> IntMap Int;
+  addBinderCount counts name = let {
+    identity = O.nameId name;
+    next = IM.findWithDefault 0 identity counts + 1
+  } in seq next (IM.insert identity next counts);
+  collectBinderCounts :: IntMap Int -> XErased -> IntMap Int;
+  collectBinderCounts counts expression = seq counts (case expression of {
+    XEAbs name body -> collectBinderCounts (addBinderCount counts name) body;
+    XELet name rhs body -> collectBinderCounts (collectBinderCounts (addBinderCount counts name) rhs) body;
+    XELetRec bindings body -> let {
+      next = L.foldlStrict (\acc ((,) name rhs) -> collectBinderCounts (addBinderCount acc name) rhs) counts bindings
+    } in collectBinderCounts next body;
+    XECase subject alternatives -> let {
+      afterSubject = collectBinderCounts counts subject;
+      step acc (XErasedAlternative pattern body) = let {
+        withPat = case pattern of {
+          XConstructorPattern _ fields ->
+            L.foldlStrict (\m entry -> case entry of { Just n -> addBinderCount m n; Nothing -> m }) acc fields;
+          XDefaultPattern (Just n) -> addBinderCount acc n;
+          XDefaultPattern Nothing -> acc
+        }
+      } in collectBinderCounts withPat body
+    } in L.foldlStrict step afterSubject alternatives;
+    XEApp f a -> collectBinderCounts (collectBinderCounts counts f) a;
+    _ -> counts
+  });
+  topLevelStaticStrings :: IntSet -> XErased -> IntMap String;
+  topLevelStaticStrings excluded expression = let {
+    counts = collectBinderCounts IM.empty expression;
+    admit acc name rhs = let { identity = O.nameId name } in
+      if IS.member identity excluded || IM.findWithDefault 0 identity counts /= 1 then acc
+      else case staticStringLiteral rhs of {
+        Just text -> IM.insert identity text acc;
+        Nothing -> acc
+      };
+    walk acc term = seq acc (case term of {
+      XELet name rhs body -> walk (admit acc name rhs) body;
+      XELetRec bindings body -> walk (L.foldlStrict (\m ((,) n r) -> admit m n r) acc bindings) body;
+      _ -> acc
+    })
+  } in walk IM.empty expression;
   staticStringValue :: String -> Build String;
   staticStringValue text = do {
     state <- get;
@@ -2483,30 +2535,32 @@ module Bootstrap.LLVM.Codegen where {
     PIfThenElse -> True;
     _ -> False
   };
-  readyTotal :: Map XName CGBinding -> Map String String -> XErased -> Bool;
-  readyTotal scope known expression = case expression of {
-    XEVar name -> readyName scope known name;
+  readyTotal :: IntSet -> Map XName CGBinding -> Map String String -> XErased -> Bool;
+  readyTotal whnf scope known expression = case expression of {
+    XEVar name -> readyName whnf scope known name;
     XEInt _ -> True;
     XEBool _ -> True;
     _ -> case O.applications expression of {
       (,) (XEPrimitive primitive) args ->
         totalReadyPrimitive primitive && L.length args == P.primitiveArity primitive &&
-        L.all (readyTotal scope known) args;
+        L.all (readyTotal whnf scope known) args;
       _ -> False
     }
   };
-  readyName :: Map XName CGBinding -> Map String String -> XName -> Bool;
-  readyName scope known name = case M.lookup O.compareName name scope of {
-    Nothing -> False;
-    Just (CGSlot _ forced) -> forced;
-    Just binding -> evaluated binding || M.member compareString (operand binding) known
-  };
-  nextDemandIs :: Map XName CGBinding -> Map String String -> XName -> [] XName -> Bool;
-  nextDemandIs scope known binder names = case names of {
+  readyName :: IntSet -> Map XName CGBinding -> Map String String -> XName -> Bool;
+  readyName whnf scope known name =
+    if IS.member (O.nameId name) whnf then True
+    else case M.lookup O.compareName name scope of {
+      Nothing -> False;
+      Just (CGSlot _ forced) -> forced;
+      Just binding -> evaluated binding || M.member compareString (operand binding) known
+    };
+  nextDemandIs :: IntSet -> Map XName CGBinding -> Map String String -> XName -> [] XName -> Bool;
+  nextDemandIs whnf scope known binder names = case names of {
     [] -> False;
     (:) first rest ->
       if O.eqName binder first then True
-      else if readyName scope known first then nextDemandIs scope known binder rest
+      else if readyName whnf scope known first then nextDemandIs whnf scope known binder rest
       else False
   };
   emitDemandedLet :: forall a. Maybe A.LetDemands -> Map XName A.WorkerFunction ->
@@ -2515,9 +2569,10 @@ module Bootstrap.LLVM.Codegen where {
   emitDemandedLet pending fs scope binder rhs body continue = do {
     state <- get;
     let {
+      whnf = staticWhnf state;
       demands = case pending of {
         Just saved -> saved;
-        Nothing -> A.letBodyDemandsWith (directWorkerDemands state) fs body
+        Nothing -> A.letBodyDemandsWith whnf (directWorkerDemands state) fs body
       };
       isFactory = case O.applications rhs of {
         (,) (XEVar n) args -> case lookupCrateFactory state n of {
@@ -2532,7 +2587,7 @@ module Bootstrap.LLVM.Codegen where {
       -- Skip only earlier forces that succeeded on this dominating path.
       -- Crate factories only register roots and store unforced thunks; initializing
       -- them in dependency order ensures direct cross-crate workers see ready globals.
-      let { strict = isFactory || nextDemandIs scope known binder (A.demandNames entry) };
+      let { strict = isFactory || nextDemandIs whnf scope known binder (A.demandNames entry) };
       value <- if strict then evaluate scope rhs else thunk scope rhs;
       let { ready = strict || isStaticConstantOperand value };
       continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
@@ -2567,10 +2622,11 @@ module Bootstrap.LLVM.Codegen where {
                   else suspended scope expression
                 };
               _ -> do {
-                known <- gets forcedValues;
+                state <- get;
+                let { known = forcedValues state; whnf = staticWhnf state };
                 -- Facts are scoped to dominated uses by Build's branch/definition
                 -- boundaries. Reuse only those facts; never force another leaf.
-                if readyTotal scope known expression
+                if readyTotal whnf scope known expression
                 then evaluate scope expression
                 else suspended scope expression
               }
@@ -2779,16 +2835,20 @@ module Bootstrap.LLVM.Codegen where {
   -- Environments load their values and never capture addresses of these slots.
   recursiveBindings :: Map XName CGBinding -> [] ((,) XName XErased) -> XErased -> Build (Map XName CGBinding);
   recursiveBindings scope bindings body = do {
-    fs <- gets functions;
-    index <- gets workerEscapeIndex;
+    state <- get;
     let {
+      fs = functions state;
+      index = workerEscapeIndex state;
+      whnf = staticWhnf state;
       large = M.size scope + L.length bindings > 128 || O.remainingSize 16384 body < 0;
       escapes = L.foldlStrict (\seen binding -> escapingWorkers fs seen (L.snd binding))
         (escapingWorkers fs S.empty body) bindings;
-      needsHole entry = case M.lookup O.compareName (L.fst entry) fs of {
-        Nothing -> True;
-        Just f -> large && (L.not (L.null (A.captures f)) || indexedWorkerEscape index escapes (L.fst entry))
-      };
+      needsHole entry =
+        if IS.member (O.nameId (L.fst entry)) whnf then False
+        else case M.lookup O.compareName (L.fst entry) fs of {
+          Nothing -> True;
+          Just f -> large && (L.not (L.null (A.captures f)) || indexedWorkerEscape index escapes (L.fst entry))
+        };
       values = L.filter needsHole bindings
     };
     current <- gets block;
