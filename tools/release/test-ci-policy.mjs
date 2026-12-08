@@ -342,7 +342,7 @@ check('async-platforms', () => {
   for (const name of ['native-runtime','async-language']) {
     for (const event_name of ['pull_request','merge_group','push','workflow_dispatch']) {
       assert.deepEqual(expression(job(ci,name).strategy.matrix.os,{github:{event_name}}),
-        event_name === 'push' || event_name === 'workflow_dispatch' ? ['ubuntu-24.04','macos-26'] : ['ubuntu-24.04']);
+        event_name === 'push' || event_name === 'workflow_dispatch' ? ['ubuntu-24.04','macos-15'] : ['ubuntu-24.04']);
     }
   }
   commandStep(job(ci,'native-runtime'),'tools/testing/run.py native-build-tools');
