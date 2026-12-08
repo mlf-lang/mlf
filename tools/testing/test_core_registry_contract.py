@@ -3,6 +3,7 @@
 import copy
 import json
 from pathlib import Path
+import re
 import unittest
 
 from core_registry_contract import verify_contract
@@ -72,6 +73,31 @@ class CoreRegistryContract(unittest.TestCase):
         contract['cases'].append({'id': family['id'] + '/new-explicit-behavior-case',
                                   'name': label, 'family': family['id']})
         self.assertEqual(verify_contract(contract, catalog), contract['cases'])
+
+    def test_aggregate_core_derives_inventory_from_contract_without_hardcoded_count(self):
+        source = (ROOT / "tests/Tests/CompilerTests.hs").read_text()
+        match = re.search(
+            r"aggregateCore\s+c\s+full\s+entries\s+targets\s+inventory\s*=(.*?)pieces\s*<-",
+            source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "aggregateCore body not found in tests/Tests/CompilerTests.hs")
+        header = match.group(1)
+        self.assertIn("tests/golden/core-registry-contract.json", header)
+        self.assertIn("Coverage.registryProjection contract CorePartitions.familyNames", header)
+        self.assertIsNone(
+            re.search(r"S\.length\s+caseIds\s*==\s*\d+", header),
+            "aggregateCore must derive its full Core case count from core-registry-contract.json, not a hardcoded integer",
+        )
+
+    def test_core_partitions_cover_every_contract_family(self):
+        partitions_src = (ROOT / "tests/Tests/CorePartitions.hs").read_text()
+        match = re.search(r'familyNames\s*=\s*O\.words\s*"([^"]+)"', partitions_src)
+        self.assertIsNotNone(match, "CorePartitions.familyNames not found")
+        partition_families = match.group(1).split()
+        self.assertEqual(len(partition_families), len(set(partition_families)))
+        contract_families = {row['family'] for row in self.contract['cases']}
+        self.assertEqual(set(partition_families), contract_families)
 
 
 if __name__ == '__main__':
