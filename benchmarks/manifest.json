@@ -95,7 +95,7 @@
     "benchmarks/regex-redux/rust/main.rs": "57c4c99caa58a20008c7ce35d42497edd881e80ba7e51b523c14bc46db34393d",
     "benchmarks/regex-redux/rust/upstream.rs": "4c6b9ac11ef0f5044532388ae18c97e2ba70e19f904405d2fd974bfa5055c6a5",
     "benchmarks/regex-redux/haskell/cabal.project.freeze": "086a4595bc0130b4f19d49d25b686f94cfb7166365ba2ce233506ef4fdaad345",
-    "benchmarks/binary-trees/mlf/main.emlf": "58c8b0b73dc669a0131d89a1bf23966577710258a8e3a8e7971eb143eafa5ca0",
+    "benchmarks/binary-trees/mlf/main.emlf": "56ca4c064492b0ad3759943c25f03cefd4ecb0c9b8736eceb1b7343919a2d8b2",
     "benchmarks/pidigits/mlf/main.emlf": "da96d1e6a35e00de2d0088bdf2b01f2bf54ba1357e150f3f8649a69aa879c857",
     "benchmarks/n-body/mlf/main.emlf": "28856486cb867cc1610c22cdf063982ab51e7a0ac50947e2996617a36dd88dfc",
     "benchmarks/fannkuch-redux/mlf/main.emlf": "03aeb7f28fa3d7e6d3072b37379994ddb86627c9a7863e7ec0434b2be7e41a1b",

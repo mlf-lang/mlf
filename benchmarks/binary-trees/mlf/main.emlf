@@ -23,17 +23,19 @@ power2 n =
 
 -- Force both child roots before returning Node, recursively constructing
 -- every node. Keep the actual children; do not rebuild or share subtrees.
-make :: Int -> Tree
-make depth =
-  if depth == 0 then Node Nil Nil
+-- Passing a runtime-derived Nil prevents static .rodata leaf hoisting,
+-- matching the Benchmarks Game anti-sharing rule (like GHC -fno-full-laziness -fno-cse).
+make :: Int -> Tree -> Tree
+make depth empty =
+  if depth == 0 then Node empty empty
   else
     let
-      left = make (depth - 1)
+      left = make (depth - 1) empty
     in case left of
       Nil -> Nil
       Node _ _ ->
         let
-          right = make (depth - 1)
+          right = make (depth - 1) empty
         in case right of
           Nil -> Nil
           Node _ _ -> Node left right
@@ -47,27 +49,27 @@ line label depth count = putStrLn (label ++ " of depth " ++ showInt depth ++ "\t
 -- Force the accumulated check before the next IO action. Each iteration
 -- gives the collector a safe point, releasing that tree; lazy counts would
 -- otherwise retain every completed tree until output.
-sumTrees :: Int -> Int -> Int -> IO Int
-sumTrees depth remaining total =
+sumTrees :: Int -> Int -> Int -> Tree -> IO Int
+sumTrees depth remaining total empty =
   if remaining == 0 then return total
   else
     let
-      next = total + check (make depth)
+      next = total + check (make depth empty)
     in if next == next then do
       forced <- return next
-      sumTrees depth (remaining - 1) forced
+      sumTrees depth (remaining - 1) forced empty
     else return 0
 
-depths :: Int -> Int -> IO ()
-depths maximum depth =
+depths :: Int -> Int -> Tree -> IO ()
+depths maximum depth empty =
   if maximum < depth then return ()
   else
     let
       iterations = power2 (maximum - depth + 4)
     in do
-      total <- sumTrees depth iterations 0
+      total <- sumTrees depth iterations 0 empty
       line (showInt iterations ++ "\t trees") depth total
-      depths maximum (depth + 2)
+      depths maximum (depth + 2) empty
 
 main = do
   input <- getLine
@@ -75,11 +77,12 @@ main = do
     requested = readDepth input
     maximum = if requested < 6 then 6 else requested
     in do
-      line "stretch tree" (maximum + 1) (check (make (maximum + 1)))
+      empty <- return (if maximum < 0 then Node Nil Nil else Nil)
+      line "stretch tree" (maximum + 1) (check (make (maximum + 1) empty))
       let
-        long = make maximum
+        long = make maximum empty
         in case long of
           Nil -> putStrLn "invalid tree"
           Node _ _ -> do
-            depths maximum 4
+            depths maximum 4 empty
             line "long lived tree" maximum (check long)

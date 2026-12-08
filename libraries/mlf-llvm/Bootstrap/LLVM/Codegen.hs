@@ -310,6 +310,124 @@ module Bootstrap.LLVM.Codegen where {
       }
     }
   };
+  prefixOf :: String -> String -> Bool;
+  prefixOf prefix value =
+    stringLength prefix <= stringLength value &&
+    eqString prefix (stringSlice value 0 (stringLength prefix));
+  suffixOf :: String -> String -> Bool;
+  suffixOf suffix value = let {
+    n = stringLength suffix;
+    m = stringLength value
+  } in n <= m && eqString suffix (stringSlice value (m - n) n);
+  -- Pure link-time immutable WHNF/immediate closed set: only compact immediates
+  -- and Bit-3 (+8) handles to module-local align-16 static globals (never heap,
+  -- never nursery, never THUNK/APPLICATION/HOLE/BUSY/INDIRECT).
+  isStaticConstantOperand :: String -> Bool;
+  isStaticConstantOperand value =
+    (prefixOf "inttoptr (i64 " value && suffixOf " to ptr)" value) ||
+    (suffixOf ", i64 8)" value &&
+      (prefixOf "getelementptr inbounds (i8, ptr @mlf.ctor.const." value ||
+       prefixOf "getelementptr inbounds (i8, ptr @mlf.closure.const." value ||
+       prefixOf "getelementptr inbounds (i8, ptr @mlf.double.const." value ||
+       (prefixOf "getelementptr inbounds (i8, ptr @mlf.bytes." value && suffixOf ".value, i64 8)" value)));
+  staticStringLiteral :: XErased -> Maybe String;
+  staticStringLiteral expression = case expression of {
+    XEString text -> Just text;
+    -- OverloadedStrings lowers string literals to PTextFromChars (PTextToChars "...")
+    -- which is semantically identical to the literal UTF-8 String (invalid scalars
+    -- are already rejected by stringConstant/utf8).
+    XEApp (XEPrimitive PTextFromChars) (XEApp (XEPrimitive PTextToChars) (XEString text)) -> Just text;
+    _ -> Nothing
+  };
+  staticStringValue :: String -> Build String;
+  staticStringValue text = do {
+    state <- get;
+    let { key = ["static-string", text] };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        literal <- stringConstant text;
+        let {
+          name = L.fst literal ++ ".value";
+          value =
+            name ++
+            " = private global { i32, i32, i64, ptr, ptr } { i32 8, i32 0, i64 " ++
+            showInt (L.snd literal) ++
+            ", ptr " ++ L.fst literal ++ ", ptr null }, align 16";
+          tagged = "getelementptr inbounds (i8, ptr " ++ name ++ ", i64 8)"
+        };
+        modify (\current -> withConstants ((:) value (constants current))
+          (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current));
+        cgPure tagged
+      }
+    }
+  };
+  staticDoubleConstant :: Double -> Build String;
+  staticDoubleConstant value = do {
+    state <- get;
+    let {
+      lit = doubleLiteral value;
+      key = ["static-double", lit]
+    };
+    case M.lookup (L.compareList compareString) key (callbacks state) of {
+      Just found -> cgPure found;
+      Nothing -> do {
+        symbol <- fresh "@mlf.double.const.";
+        let {
+          row =
+            symbol ++ " = private local_unnamed_addr constant { i32, i32, double, i64, i64 } { i32 14, i32 0, double " ++
+            lit ++ ", i64 0, i64 0 }, align 16";
+          tagged = "getelementptr inbounds (i8, ptr " ++ symbol ++ ", i64 8)"
+        };
+        modify (\current -> withConstants ((:) row (constants current))
+          (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current));
+        cgPure tagged
+      }
+    }
+  };
+  staticConstructorConstant :: Int -> [] String -> Build String;
+  staticConstructorConstant tag fields = case fields of {
+    [] -> failure "LLVM empty static constructor";
+    _ -> do {
+      state <- get;
+      let { key = (:) "static-ctor" ((:) (showInt tag) fields) };
+      case M.lookup (L.compareList compareString) key (callbacks state) of {
+        Just found -> cgPure found;
+        Nothing -> do {
+          symbol <- fresh "@mlf.ctor.const.";
+          let {
+            row = case fields of {
+              [a] ->
+                concatStringList
+                  [symbol, " = private local_unnamed_addr constant { i32, i32, i64, ptr, i64 } { i32 12, i32 0, i64 ",
+                   showInt tag, ", ptr ", a, ", i64 0 }, align 16"];
+              [a, b] ->
+                concatStringList
+                  [symbol, " = private local_unnamed_addr constant { i32, i32, i64, ptr, ptr } { i32 13, i32 0, i64 ",
+                   showInt tag, ", ptr ", a, ", ptr ", b, " }, align 16"];
+              _ -> let {
+                count = L.length fields;
+                countText = showInt count;
+                elems = L.intercalate ", " (L.map (\field -> "ptr " ++ field) fields)
+              } in concatStringList
+                [symbol, " = private local_unnamed_addr constant { i32, i32, i64, i64, [",
+                 countText, " x ptr] } { i32 28, i32 0, i64 ", showInt tag,
+                 ", i64 ", countText, ", [", countText, " x ptr] [", elems, "] }, align 16"]
+            };
+            tagged = "getelementptr inbounds (i8, ptr " ++ symbol ++ ", i64 8)"
+          };
+          modify (\current -> withConstants ((:) row (constants current))
+            (withCallbacks (M.insert (L.compareList compareString) key tagged (callbacks current)) current));
+          cgPure tagged
+        }
+      }
+    }
+  };
+  staticOrDynamicConstructor :: Int -> [] String -> Build String;
+  staticOrDynamicConstructor tag fields =
+    if L.null fields then cgPure (immediate ((tag * 8) + 4))
+    else if L.all isStaticConstantOperand fields then staticConstructorConstant tag fields
+    else constructorValue tag fields;
   emitClosure :: Map XName CGBinding -> String -> [] XName -> Build String;
   emitClosure scope code captures = let { width = L.length captures } in
     if width >= 2 && width <= compactClosureWidth then do {
@@ -2141,7 +2259,8 @@ module Bootstrap.LLVM.Codegen where {
       -- them in dependency order ensures direct cross-crate workers see ready globals.
       let { strict = isFactory || nextDemandIs scope known binder (A.demandNames entry) };
       value <- if strict then evaluate scope rhs else thunk scope rhs;
-      continue rest (M.insert O.compareName binder (CGBinding value strict) scope) body
+      let { ready = strict || isStaticConstantOperand value };
+      continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
     } }
   };
   thunk :: Map XName CGBinding -> XErased -> Build String;
@@ -2161,22 +2280,26 @@ module Bootstrap.LLVM.Codegen where {
       XEAbs n b -> evaluate scope expression;
       XEEvidenceHole hole -> failure "LLVM unresolved dictionary evidence";
       _ ->
-        case O.applications expression of {
-          (,) (XEConstructor c) args ->
-            do {
-              constructor <- lookupConstructor c;
-              if (L.length args == L.snd constructor)
-              then evaluate scope expression
-              else suspended scope expression
-            };
-          _ -> do {
-            known <- gets forcedValues;
-            -- Facts are scoped to dominated uses by Build's branch/definition
-            -- boundaries. Reuse only those facts; never force another leaf.
-            if readyTotal scope known expression
-            then evaluate scope expression
-            else suspended scope expression
-          }
+        case staticStringLiteral expression of {
+          Just text -> staticStringValue text;
+          Nothing ->
+            case O.applications expression of {
+              (,) (XEConstructor c) args ->
+                do {
+                  constructor <- lookupConstructor c;
+                  if (L.length args == L.snd constructor)
+                  then evaluate scope expression
+                  else suspended scope expression
+                };
+              _ -> do {
+                known <- gets forcedValues;
+                -- Facts are scoped to dominated uses by Build's branch/definition
+                -- boundaries. Reuse only those facts; never force another leaf.
+                if readyTotal scope known expression
+                then evaluate scope expression
+                else suspended scope expression
+              }
+            }
         }
     };
   evaluate :: Map XName CGBinding -> XErased -> Build String;
@@ -2213,24 +2336,9 @@ module Bootstrap.LLVM.Codegen where {
           forceBinding value
         };
       XEInt n -> literalInteger n;
-      XEDouble n -> call "@mlf_double" (args1 ("double " ++ doubleLiteral n));
+      XEDouble n -> staticDoubleConstant n;
       XEBool b -> cgPure (immediate (if b then 6 else 2));
-      XEString text ->
-        do {
-          literal <- stringConstant text;
-          let {
-            name = (L.fst literal ++ ".value")
-          };
-          let {
-            value =
-              (name ++
-               (" = private global { i32, i32, i64, ptr, ptr } { i32 8, i32 0, i64 " ++
-                (showInt (L.snd literal) ++
-                 (", ptr " ++ (L.fst literal ++ ", ptr null }, align 16")))))
-          };
-          modify (\state -> withConstants ((:) value (constants state)) state);
-          cgPure ("getelementptr inbounds (i8, ptr " ++ (name ++ ", i64 8)"))
-        };
+      XEString text -> staticStringValue text;
       XEPrimitive p -> call "@mlf_primitive" (args1 (number (P.primitiveCode p)));
       XEConstructor c ->
         do {
@@ -2304,7 +2412,10 @@ module Bootstrap.LLVM.Codegen where {
         };
         Left remaining -> ordinary remaining
       };
-      XEApp f a -> application scope expression;
+      XEApp f a -> case staticStringLiteral expression of {
+        Just text -> staticStringValue text;
+        Nothing -> application scope expression
+      };
       XEEvidenceHole hole -> failure "LLVM unresolved dictionary evidence"
     };
   -- A saturated call to a known worker can bypass its boxed closure. Scan each
@@ -3496,7 +3607,7 @@ module Bootstrap.LLVM.Codegen where {
   };
   constructFields :: Map XName CGBinding -> String -> Int -> [] XErased -> Build String;
   constructFields scope name tag args = let {
-    ordinary = do { fields <- L.mapM (thunk scope) args; constructorValue tag fields }
+    ordinary = do { fields <- L.mapM (thunk scope) args; staticOrDynamicConstructor tag fields }
   } in case args of {
     [field, rest@(XEApp (XEApp (XEConstructor next) _) _)] ->
       if eqString name next then do {

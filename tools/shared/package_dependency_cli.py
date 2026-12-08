@@ -525,6 +525,42 @@ def verify_named_hotspot_workers(contract, llvm_text):
         m.group(1): m.group(2)
         for m in re.finditer(r'(@mlf\.closure\.const\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+)', llvm_text)
     }
+    const_pairs = {}
+    const_ctor_refs = {}
+    for m_cp in re.finditer(
+        r'^(@mlf\.ctor\.const\.\d+) = private local_unnamed_addr constant \{[^}\n]+\} (\{[^}\n]+\}), align 16$',
+        llvm_text, re.MULTILINE):
+        cname, cbody = m_cp.group(1), m_cp.group(2)
+        const_ctor_refs[cname] = set(re.findall(r'@mlf\.(?:closure|ctor)\.const\.\d+', cbody))
+        _op = r'(?:getelementptr inbounds \(i8, ptr [^)]+\)|inttoptr \([^)]+\)|@\S+|null)'
+        m_p2 = re.match(rf'^\{{ i32 13, i32 0, i64 4, ptr ({_op}), ptr ({_op}) \}}$', cbody)
+        if m_p2:
+            def _norm_c(tok):
+                mc = re.search(r'@mlf\.(?:closure|ctor)\.const\.\d+', tok)
+                return mc.group(0) if mc else tok
+            const_pairs[cname] = (_norm_c(m_p2.group(1)), _norm_c(m_p2.group(2)))
+
+    def expand_const_ctor_fns(root_sym):
+        out = set()
+        seen_c = set()
+        stk = [root_sym]
+        while stk:
+            sym = stk.pop()
+            if sym in seen_c:
+                continue
+            seen_c.add(sym)
+            if sym in const_closures:
+                out.add(const_closures[sym])
+            for nxt in const_ctor_refs.get(sym, ()):
+                if nxt not in seen_c:
+                    stk.append(nxt)
+        return out
+
+    def has_pair_builder(body_text):
+        if 'mlf.construct.2' in body_text or 'mlf_constructor_allocate' in body_text:
+            return True
+        return any(c in const_pairs for c in re.findall(r'@mlf\.ctor\.const\.\d+', body_text))
+
     init_entry = re.search(r'%root = call ptr (@mlf\.[a-z]+\.\d+)\(ptr null, ptr null\)', llvm_text)
     cur = init_entry.group(1) if init_entry else '@mlf.code.0'
     factory = None
@@ -537,15 +573,15 @@ def verify_named_hotspot_workers(contract, llvm_text):
             cur = layouts[layout_m.group(0)]
             continue
         closures = re.findall(r'call ptr @(?:mlf_closure(?:_multi)?|mlf\.closure\.(?:inline|multi\.inline|capture\.\d+))\(ptr (@mlf\.[a-z]+\.\d+)', body)
-        if len(closures) == 1 and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
+        if len(closures) == 1 and not has_pair_builder(body):
             cur = closures[0]
             continue
         ret_const = re.findall(r'ret ptr (?:getelementptr inbounds \(i8, ptr )?(@mlf\.closure\.const\.\d+)', body)
-        if len(ret_const) == 1 and ret_const[0] in const_closures and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
+        if len(ret_const) == 1 and ret_const[0] in const_closures and not has_pair_builder(body):
             cur = const_closures[ret_const[0]]
             continue
         tails = re.findall(r'tail call ptr (@mlf\.[a-z]+\.\d+)\(', body)
-        if len(tails) == 1 and 'mlf.construct.2' not in body and 'mlf_constructor_allocate' not in body:
+        if len(tails) == 1 and not has_pair_builder(body):
             cur = tails[0]
             continue
         factory = body
@@ -554,7 +590,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
         raise ValueError('failed to reach factory export product builder')
 
     # Parse SSA def-use and binary pair tree inside the factory body.
-    pairs = {}
+    pairs = dict(const_pairs)
     ssa_deps = {}
     ssa_funcs = {}
     env_stores = {}
@@ -562,11 +598,11 @@ def verify_named_hotspot_workers(contract, llvm_text):
     for line in factory.splitlines():
         s = line.strip()
         m_pair = re.match(
-            r'^(%\S+) = call ptr @mlf\.construct\.2\(i64 4, ptr (%\S+|@mlf\.closure\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.closure\.const\.\d+, i64 8\)|inttoptr \([^)]+\)), ptr (%\S+|@mlf\.closure\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.closure\.const\.\d+, i64 8\))\)$',
+            r'^(%\S+) = call ptr @mlf\.construct\.2\(i64 4, ptr (%\S+|@mlf\.(?:closure|ctor)\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\)|inttoptr \([^)]+\)), ptr (%\S+|@mlf\.(?:closure|ctor)\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\))\)$',
             s)
         if m_pair:
             def norm_const(tok):
-                mc = re.search(r'@mlf\.closure\.const\.\d+', tok)
+                mc = re.search(r'@mlf\.(?:closure|ctor)\.const\.\d+', tok)
                 return mc.group(0) if mc else tok
             pairs[m_pair.group(1)] = (norm_const(m_pair.group(2)), norm_const(m_pair.group(3)))
             continue
@@ -574,10 +610,10 @@ def verify_named_hotspot_workers(contract, llvm_text):
         if m_gep:
             ssa_deps[m_gep.group(1)] = {m_gep.group(2)}
             continue
-        m_store = re.match(r'^store ptr (%\S+|getelementptr inbounds \(i8, ptr @mlf\.closure\.const\.\d+, i64 8\)), ptr (%\S+),', s)
+        m_store = re.match(r'^store ptr (%\S+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\)), ptr (%\S+),', s)
         if m_store:
             val, ptr = m_store.group(1), m_store.group(2)
-            mc = re.search(r'@mlf\.closure\.const\.\d+', val)
+            mc = re.search(r'@mlf\.(?:closure|ctor)\.const\.\d+', val)
             if mc:
                 val = mc.group(0)
             base = next(iter(ssa_deps.get(ptr, (ptr,))))
@@ -593,11 +629,13 @@ def verify_named_hotspot_workers(contract, llvm_text):
             for cref in re.findall(r'@mlf\.closure\.const\.\d+', rhs):
                 if cref in const_closures:
                     ssa_funcs[lhs].add(const_closures[cref])
+            for kref in re.findall(r'@mlf\.ctor\.const\.\d+', rhs):
+                ssa_funcs[lhs].update(expand_const_ctor_fns(kref))
             ssa_deps[lhs] = set(re.findall(r'%[A-Za-z0-9_.]+', rhs))
             continue
-        m_ret = re.match(r'^ret ptr (%\S+)$', s)
+        m_ret = re.match(r'^ret ptr (?:getelementptr inbounds \(i8, ptr (@mlf\.ctor\.const\.\d+), i64 8\)|(%\S+))$', s)
         if m_ret:
-            ret_reg = m_ret.group(1)
+            ret_reg = m_ret.group(1) or m_ret.group(2)
 
     if ret_reg not in pairs:
         raise ValueError(f'factory return {ret_reg} is not an export product pair')
@@ -627,6 +665,8 @@ def verify_named_hotspot_workers(contract, llvm_text):
         for cref in re.findall(r'@mlf\.closure\.const\.\d+', body):
             if cref in const_closures:
                 refs.add(const_closures[cref])
+        for kref in re.findall(r'@mlf\.ctor\.const\.\d+', body):
+            refs.update(expand_const_ctor_fns(kref))
         refs.discard(fn)
         fn_edges[fn] = refs
 
@@ -646,6 +686,8 @@ def verify_named_hotspot_workers(contract, llvm_text):
             seen_ssa.add(reg)
             if reg in const_closures:
                 seed_fns.add(const_closures[reg])
+            if reg in const_ctor_refs:
+                seed_fns.update(expand_const_ctor_fns(reg))
             seed_fns.update(ssa_funcs.get(reg, ()))
             for dep in ssa_deps.get(reg, ()):
                 if dep not in seen_ssa:

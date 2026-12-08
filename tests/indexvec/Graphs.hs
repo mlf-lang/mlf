@@ -3003,16 +3003,74 @@ knownConstructorFoldChecks = do
          (False,make "Row" [v 17, T.XEInt 2])] $ \(expected,term) ->
     check "only closed compact constructor fields can be postponed" expected (permitted term)
   forM_ [0..4::Int] $ \arity -> do
-    let example = foldl T.XEApp (T.XEConstructor "Box") (replicate arity (T.XEInt 3))
+    let dynamicExample = T.XEAbs (n 1) (foldl T.XEApp (T.XEConstructor "Box") (replicate arity (v 1)))
+        staticExample = foldl T.XEApp (T.XEConstructor "Box") (replicate arity (T.XEInt 3))
         table = M.singleton "Box" (31,fromIntegral arity)
-    case Codegen.generate table example of
+    case Codegen.generate table dynamicExample of
       T.Left message -> fail (H.unpack message)
       T.Right (_,chunks) -> do
         let ir = unlines (map H.unpack chunks)
             defined symbol = ("define private ptr @" ++ symbol ++ "(") `isInfixOf` ir
         forM_ [("mlf.allocate.constructor",arity > 0),("mlf.construct.1",arity == 1),
                ("mlf.construct.2",arity == 2),("mlf.construct.wide",arity > 2)] $ \(symbol,needed) ->
-          check ("LLVM emits " ++ symbol ++ " for its constructor arity") needed (defined symbol)
+          check ("LLVM emits " ++ symbol ++ " for dynamic constructor arity") needed (defined symbol)
+    case Codegen.generate table staticExample of
+      T.Left message -> fail (H.unpack message)
+      T.Right (_,chunks) -> do
+        let ir = unlines (map H.unpack chunks)
+            defined symbol = ("define private ptr @" ++ symbol ++ "(") `isInfixOf` ir
+            expectedTag
+              | arity == 1 = "{ i32 12, i32 0, i64 31, ptr inttoptr (i64 7 to ptr), i64 0 }, align 16"
+              | arity == 2 = "{ i32 13, i32 0, i64 31, ptr inttoptr (i64 7 to ptr), ptr inttoptr (i64 7 to ptr) }, align 16"
+              | arity > 2  = "{ i32 28, i32 0, i64 31, i64 " ++ show arity ++ ", [" ++ show arity ++ " x ptr]"
+              | otherwise  = ""
+        check "closed constant constructors emit no dynamic allocator" False (defined "mlf.allocate.constructor")
+        check "closed non-nullary constructors emit static .rodata globals" (arity > 0)
+          ("= private local_unnamed_addr constant " `isInfixOf` ir && "@mlf.ctor.const." `isInfixOf` ir)
+        if arity > 0
+          then check "closed static constructor uses exact ABI v9 tag and align 16" True
+                 (expectedTag `isInfixOf` ir && "getelementptr inbounds (i8, ptr @mlf.ctor.const." `isInfixOf` ir)
+          else pure ()
+  let staticTable = M.fromList H.v_compareString [("Box",(31,1)),("Pair",(32,2))]
+      dedupTerm =
+        T.XELet (n 1) (make "Box" [T.XEInt 3]) $
+        T.XELet (n 2) (make "Box" [T.XEInt 3]) $
+        make "Pair" [v 1, v 2]
+  case Codegen.generate staticTable dedupTerm of
+    T.Left message -> fail (H.unpack message)
+    T.Right (_,chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          ctorDefs = length (filter (" = private local_unnamed_addr constant " `isInfixOf`) (lines ir))
+      check "acyclic static lets deduplicate identical constructors into .rodata" 2 ctorDefs
+      check "acyclic static lets emit no dynamic constructor or thunk" False
+        ("call ptr @mlf.construct." `isInfixOf` ir || "call ptr @mlf.thunk.inline(" `isInfixOf` ir)
+  let cyclicTerm = T.XELetRec [(n 1, make "Box" [v 1])] (v 1)
+  case Codegen.generate staticTable cyclicTerm of
+    T.Left message -> fail (H.unpack message)
+    T.Right (_,chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "cyclic letrec constructors never promote to .rodata" False ("@mlf.ctor.const." `isInfixOf` ir)
+      check "cyclic letrec constructors retain dynamic allocation" True ("call ptr @mlf.construct.1(" `isInfixOf` ir)
+  let doubleTerm = make "Pair"
+        [make "Pair" [T.XEDouble 0.0, T.XEDouble (-0.0)],
+         make "Pair" [T.XEDouble 1.5, T.XEDouble 1.5]]
+  case Codegen.generate staticTable doubleTerm of
+    T.Left message -> fail (H.unpack message)
+    T.Right (_,chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          doubleDefs = length (filter (\l -> take 18 l == "@mlf.double.const." && " = private local_unnamed_addr constant { i32, i32, double, i64, i64 } { i32 14, i32 0, double " `isInfixOf` l) (lines ir))
+      check "static doubles distinguish +0.0/-0.0 and deduplicate equal bits" 3 doubleDefs
+      check "static doubles avoid runtime @mlf_double calls" False ("call ptr @mlf_double(" `isInfixOf` ir)
+  let wrappedStr = T.XEApp (T.XEPrimitive T.PTextFromChars) (T.XEApp (T.XEPrimitive T.PTextToChars) (T.XEString "rodata"))
+      strTerm = make "Pair" [T.XEString "rodata", wrappedStr]
+  case Codegen.generate staticTable strTerm of
+    T.Left message -> fail (H.unpack message)
+    T.Right (_,chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          strVals = length (filter (".value = private global { i32, i32, i64, ptr, ptr } { i32 8," `isInfixOf`) (lines ir))
+      check "OverloadedStrings round-trip folds and deduplicates static strings" 1 strVals
+      check "static string constructors promote into .rodata without thunks" True
+        ("@mlf.ctor.const." `isInfixOf` ir && not ("call ptr @mlf.thunk.inline(" `isInfixOf` ir))
   let evidence x = T.XWithData (error "unused data") (T.XTypeApp x (error "unused computation"))
       tags h args = foldl (\f a -> evidence (T.XApp f a)) (evidence h) args
       select n at term = Optimize.typedConstructorFields
