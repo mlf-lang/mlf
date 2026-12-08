@@ -1,4 +1,4 @@
-# Inspect one GitHub Actions attempt offline
+# Inspect GitHub Actions attempts offline
 
 Use this read-only reporter to separate elapsed feedback time from runner work
 when investigating [CI scheduling (#162)](https://github.com/mlf-lang/mlf/issues/162).
@@ -66,3 +66,61 @@ boundaries. Neither measures queue wait alone. Do not reuse these IDs on
 another attempt.
 
 CLI regression tests: `python3 tools/developer/ci_timing/test_report.py`.
+
+## Aggregate previously captured reports
+
+Feed the JSON **outputs of `report.py`**, not raw REST responses, to the
+standard-library-only aggregator. It reads local files and prints JSON; it does
+not contact GitHub, start workflows, build tools, or change CI policy.
+
+```sh
+python3 tools/developer/ci_timing/aggregate.py timing-a.json timing-b.json > cohorts.json
+```
+
+Each cohort keeps workflow ID/path, trigger event, source revision, attempt
+number, run status/conclusion, job selection fingerprint, and supplied gate
+selection separate. Different run IDs with the same grouping fields can be
+combined. Repeated `(run ID, attempt)` inputs are rejected, even if their
+contents differ: passing a capture twice must not bias the statistics. Reruns
+remain separate from first attempts and retain their null first-attempt span.
+
+For an explicitly descriptive trend across revisions:
+
+```sh
+python3 tools/developer/ci_timing/aggregate.py --across-revisions timing-a.json timing-b.json
+```
+
+Only the source-revision grouping changes. Every contributing run/attempt and
+head SHA remains in the output. Success, failure, cancellation, workflow, event,
+attempt number and job selection boundaries still apply. Neither mode proves
+equivalent cases, compiler inputs, toolchains or cache conditions, nor establishes
+an A/B speedup. A revision pool can mix changes to those inputs.
+
+All duration statistics are in seconds. `p50` is the median (the mean of the two
+middle values for even sample counts); `p95` uses nearest rank, the sorted value
+at one-based position `ceil(0.95 * sample_count)`. With fewer than 20 measured
+samples it is the maximum, not a reliable population tail estimate. Every metric
+reports its own `sample_count` and `missing_count`; nulls are excluded rather
+than converted to zero, and genuine zero durations are retained. `observed_sum`
+sums only measured values and is null when none exist. Check missing counts
+before treating it as complete work.
+
+`metrics` summarizes elapsed spans, runner work and the supplied gate gap.
+`runner_seconds_by_outcome` accounts separately for measured successful, failed,
+cancelled and other job work **inside each run cohort**; failure/cancellation
+work is not silently discarded or described as saved time. `jobs` also groups
+by display name, requested runner labels, status and conclusion. Identical
+matrix display names retain all observations, so their sample count is a count
+of job instances rather than attempts. Actual runner names are retained for
+inspection but ephemeral hosted names do not split cohorts. Requested labels
+are not proof of identical hardware or runner images.
+
+Gate grouping uses the selected gate's name/labels and the multiset of its
+supplied direct predecessors' names/labels, not their changing job IDs. Missing
+gate selection stays separate. The aggregator does not infer dependencies or
+reinterpret the gap as pure queue time.
+
+Malformed reports, non-finite/negative/boolean durations, duplicate job IDs,
+selection-fingerprint drift and inconsistent runner totals are rejected with
+exit status 2 and no partial JSON. The existing regression command above covers
+both CLIs using small synthetic captures; no compiler is required.

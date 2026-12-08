@@ -24,6 +24,13 @@ def seconds(start, end):
     return None
 
 
+def selection_fingerprint(rows):
+    # Preserve matrix multiplicity, including identical skipped display names.
+    selection = sorted((r["name"], sorted(r["labels"]), r["conclusion"] == "skipped")
+                       for r in rows)
+    return hashlib.sha256(json.dumps(selection, separators=(",", ":")).encode()).hexdigest()
+
+
 def report(run, pages, gate, needs):
     jobs = [job for page in pages for job in page["jobs"]]
     if any(page["total_count"] != len(jobs) for page in pages):
@@ -56,9 +63,7 @@ def report(run, pages, gate, needs):
         })
         intervals[job_id] = (start, end if finished else None)
 
-    # Preserve the multiplicity of matrix entries, even identical skipped display names.
-    selection = sorted((r["name"], r["labels"], r["conclusion"] == "skipped") for r in rows)
-    fingerprint = hashlib.sha256(json.dumps(selection, separators=(",", ":")).encode()).hexdigest()
+    fingerprint = selection_fingerprint(rows)
     observed = [r["active_seconds"] for r in rows if r["active_seconds"] is not None]
     unmeasured = [r["id"] for r in rows if r["conclusion"] != "skipped" and r["active_seconds"] is None]
     ends = [end for _, end in intervals.values()]
