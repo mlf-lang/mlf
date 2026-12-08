@@ -81,7 +81,12 @@ module Bootstrap.IntMap where {
       if P.left key prefix then lookupTree key left else lookupTree key right
   };
   memberTree :: forall a. Int -> IntMapTree a -> Bool;
-  memberTree key tree = case lookupTree key tree of { Nothing -> False; Just value -> True };
+  memberTree key tree = case tree of {
+    IntMapNil -> False;
+    IntMapTip previous _ -> key == previous;
+    IntMapBin _ prefix left right ->
+      if P.left key prefix then memberTree key left else memberTree key right
+  };
   lookup :: forall a. Int -> IntMap a -> Maybe a;
   lookup key (IntMap tree) = lookupTree key tree;
   get :: forall a. Int -> IntMap a -> a;
@@ -335,6 +340,25 @@ module Bootstrap.IntMap where {
   intersectionWith combine (IntMap a) (IntMap b) = wrap (intersectionTree combine a b);
   intersection :: forall a b. IntMap a -> IntMap b -> IntMap a;
   intersection a b = intersectionWith (\left right -> left) a b;
+  disjointTree :: forall a b. IntMapTree a -> IntMapTree b -> Bool;
+  disjointTree a b = case a of {
+    IntMapNil -> True;
+    IntMapTip key _ -> L.not (memberTree key b);
+    IntMapBin _ prefix left right -> case b of {
+      IntMapNil -> True;
+      IntMapTip key _ -> L.not (memberTree key a);
+      IntMapBin _ second x y -> case P.relation prefix second of {
+        IntTreeABL -> disjointTree left b;
+        IntTreeABR -> disjointTree right b;
+        IntTreeBAL -> disjointTree a x;
+        IntTreeBAR -> disjointTree a y;
+        IntTreeEQL -> disjointTree left x && disjointTree right y;
+        IntTreeNOM -> True
+      }
+    }
+  };
+  disjoint :: forall a b. IntMap a -> IntMap b -> Bool;
+  disjoint (IntMap a) (IntMap b) = disjointTree a b;
   filterWithKey :: forall a. (Int -> a -> Bool) -> IntMap a -> IntMap a;
   filterWithKey predicate tree = mapMaybeWithKey (\key value -> if predicate key value then Just value else Nothing) tree;
   filter :: forall a. (a -> Bool) -> IntMap a -> IntMap a;

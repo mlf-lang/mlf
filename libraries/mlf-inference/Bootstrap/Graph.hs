@@ -757,23 +757,7 @@ module Bootstrap.Graph where {
   -- A bounded span keeps local scratch storage proportional to the graph even
   -- when public graph identities span the full signed 64-bit domain.
   denseDisjoint :: forall a b. IntMap a -> IntMap b -> Bool;
-  denseDisjoint left right =
-    case left of {
-      IntMap leftTree ->
-        case right of {
-          IntMap rightTree ->
-            if (IM.size left <= IM.size right)
-            then denseNoKeys leftTree rightTree
-            else denseNoKeys rightTree leftTree
-        }
-    };
-  denseNoKeys :: forall a b. IntMapTree a -> IntMapTree b -> Bool;
-  denseNoKeys smaller larger =
-    case smaller of {
-      IntMapNil -> True;
-      IntMapTip key value -> L.not (IM.memberTree key larger);
-      IntMapBin count prefix left right -> denseNoKeys left larger && denseNoKeys right larger
-    };
+  denseDisjoint left right = IM.disjoint left right;
   denseBounds :: Graph -> Maybe ((,) Int Int);
   denseBounds graph =
     case IM.lookupMin (nodes graph) of {
@@ -844,8 +828,8 @@ module Bootstrap.Graph where {
                                              visited
                                        } in
                                        case nodes graph of {
-                                         IntMap tree -> stBind (denseLoadValidation low table tree)
-                                           (\_ -> ST.bindE (denseValidateBindingTree state (IM.toList (nodes graph)))
+                                         IntMap tree -> stBind (denseLoadValidationTree low table DenseNoRoot tree)
+                                           (\roots -> ST.bindE (denseValidateBindingTreeOf state roots tree)
                                              (\_ -> denseKindTree state tree))
                                        })))))));
   denseGetNode :: forall s. DenseValidation s -> Int -> ST s (Maybe Node);
@@ -932,6 +916,24 @@ module Bootstrap.Graph where {
     [] ((,) Int Node) -> ST s (Either String ());
   denseValidateEntriesWith checkKinds state entries =
     ST.bindE (denseValidateBindingTree state entries) (\_ -> checkKinds);
+  data DenseRoots = DenseNoRoot | DenseOneRoot Int | DenseManyRoots;
+  denseRecordRoot :: DenseRoots -> Int -> Node -> DenseRoots;
+  denseRecordRoot roots n node = case binder node of {
+    Nothing -> case roots of {
+      DenseNoRoot -> seq n (DenseOneRoot n);
+      _ -> DenseManyRoots
+    };
+    Just _ -> roots
+  };
+  denseValidateBindingTreeOf :: forall s. DenseValidation s -> DenseRoots -> IntMapTree Node -> ST s (Either String ());
+  denseValidateBindingTreeOf state roots tree = case roots of {
+    DenseOneRoot root -> ST.bindE (denseValidateDescendantsTree state tree) (\_ ->
+      stBind (denseBindingVisit state root 0) (\count ->
+        if count == IM.sizeTree tree
+        then ST.pureE ()
+        else ST.failE "cyclic binding tree"));
+    _ -> ST.failE "graph must have one binding root"
+  };
   denseValidateBindingTree :: forall s. DenseValidation s -> [] ((,) Int Node) -> ST s (Either String ());
   denseValidateBindingTree state entries =
     case L.filter
@@ -2627,9 +2629,14 @@ module Bootstrap.Graph where {
     };
     _ -> ordinary
   };
+  maxKeyLess :: forall a. IntMap a -> Int -> Bool;
+  maxKeyLess values limit = case IM.lookupMax values of {
+    Nothing -> True;
+    Just ((,) high _) -> high < limit
+  };
   exportCounterValid graph =
-    L.all (\n -> n < nextId graph) (IM.keys (nodes graph)) &&
-    L.all (\n -> n < nextId graph) (IM.keys (links graph));
+    maxKeyLess (nodes graph) (nextId graph) &&
+    maxKeyLess (links graph) (nextId graph);
   materializeCheckedExportUsing = materializeCheckedExportWith (\_ item next -> (,) item next);
   materializeCheckedExportWith report audit generalization selected destination parent graph = do {
     groupNode <- require graph generalization;
@@ -2768,8 +2775,9 @@ module Bootstrap.Graph where {
     bindE (validateGraph graph)
       (\valid -> bindE
         (check
-          (L.all (\n -> n < nextId graph && IM.notMember n (links graph)) (IM.keys (nodes graph)) &&
-           L.all (\n -> n < nextId graph) (IM.keys (links graph)))
+          (maxKeyLess (nodes graph) (nextId graph) &&
+           IM.disjoint (nodes graph) (links graph) &&
+           maxKeyLess (links graph) (nextId graph))
           "pattern projection requires a valid fresh identity counter")
         (\freshChecked -> materializeFieldIn original destination graph));
   -- Trusted solver entry: prepare has checked graph/counter invariants, and
@@ -3136,14 +3144,40 @@ module Bootstrap.Graph where {
   -- They preserve the corresponding ST library traversal order and error stops.
   -- The immutable graph already owns one leaf for every live identity.
   -- An empty slot uses the shared nil constructor, including gaps in the range.
-  denseLoadValidation :: forall s. Int -> STArray s (IntMapTree Node) -> IntMapTree Node -> ST s ();
-  denseLoadValidation low table tree = case tree of {
-    IntMapNil -> stReturn ();
-    IntMapTip n _ -> writeDense low table n tree;
+  denseLoadValidationTree :: forall s. Int -> STArray s (IntMapTree Node) ->
+    DenseRoots -> IntMapTree Node -> ST s DenseRoots;
+  denseLoadValidationTree low table roots tree = seq roots (case tree of {
+    IntMapNil -> stReturn roots;
+    IntMapTip n node -> stBind (writeDense low table n tree) (\_ ->
+      stReturn (denseRecordRoot roots n node));
     IntMapBin _ prefix left right -> let {
-      visit first second = stBind (denseLoadValidation low table first)
-        (\_ -> denseLoadValidation low table second)
+      visit first second = stBind (denseLoadValidationTree low table roots first)
+        (\mid -> denseLoadValidationTree low table mid second)
     } in if IT.signBranch prefix then visit right left else visit left right
+  });
+  denseLoadValidation :: forall s. Int -> STArray s (IntMapTree Node) -> IntMapTree Node -> ST s ();
+  denseLoadValidation low table tree = stBind (denseLoadValidationTree low table DenseNoRoot tree) (\_ -> stReturn ());
+  -- Populate the local reverse index while checking binders in signed ascending
+  -- key order, matching denseValidateDescendants on IM.toList without allocating
+  -- an intermediate entry list.
+  denseValidateDescendantsTree :: forall s. DenseValidation s -> IntMapTree Node -> ST s (Either String ());
+  denseValidateDescendantsTree state tree = case state of {
+    DenseValidation _ low _ _ descendants _ _ _ _ _ -> let {
+      visit subtree = case subtree of {
+        IntMapNil -> ST.pureE ();
+        IntMapTip n node -> case binder node of {
+          Nothing -> ST.pureE ();
+          Just parent -> stBind (denseGetNode state parent) (\found -> case found of {
+            Nothing -> ST.failE "missing binder";
+            Just _ -> stBind (readDense low descendants parent) (\previous ->
+              stBind (writeDense low descendants parent ((:) n previous)) (\_ -> ST.pureE ()))
+          })
+        };
+        IntMapBin _ prefix left right -> let {
+          step first second = ST.bindE (visit first) (\_ -> visit second)
+        } in if IT.signBranch prefix then step right left else step left right
+      }
+    } in visit tree
   };
   denseCheckBinders :: forall s. DenseValidation s ->
                                  [] ((,) Int Node) -> ST s (Either String ());
