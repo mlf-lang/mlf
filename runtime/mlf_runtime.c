@@ -351,7 +351,7 @@ typedef enum {
     ASYNC_SCOPE, COMPLETION, ASYNC_SUBSCRIPTION, ASYNC_ACTION,
     IO_ERROR_VALUE, IO_CATCH_FRAME, IO_ASYNC_FINISH_FRAME,
     CALL_STACK, IO_HANDLER_FRAME, BIG_INTEGER, NATIVE_IO_VALUE, CRC32_ACTION,
-    CLOSURE_MULTI
+    CLOSURE_MULTI, ST_WRITE_ACTION
 } Tag;
 
 /* These numbers are shared with primitiveCode in MLF.LLVM. */
@@ -477,6 +477,14 @@ static inline MlfValue *mlf_tag_deferred(MlfObj *o) {
 /* A demanded closure application in generated code uses this ABI. */
 _Static_assert(CLOSURE == 5, "compact closure tag ABI");
 _Static_assert(CLOSURE_MULTI == 41, "compact multi-argument closure tag ABI");
+_Static_assert(ST_WRITE_ACTION == 42 && ST_WRITE_ACTION > CLOSURE, "private ST_WRITE_ACTION WHNF tag");
+_Static_assert(sizeof(MlfObj) == 32u, "ST_ACTION / ST_WRITE_ACTION 32B layout");
+_Static_assert(offsetof(MlfObj, as.action.operation) == 8u &&
+               offsetof(MlfObj, as.action.first) == 16u &&
+               offsetof(MlfObj, as.action.second) == 24u, "compact action 32B layout");
+_Static_assert(offsetof(MlfObj, as.array_write.array) == 8u &&
+               offsetof(MlfObj, as.array_write.index) == 16u &&
+               offsetof(MlfObj, as.array_write.entry) == 24u, "compact array_write 32B layout");
 _Static_assert(offsetof(MlfObj, as.closure.code) == 8, "compact closure code ABI");
 _Static_assert(offsetof(MlfObj, as.closure.env) == 16, "compact closure environment ABI");
 
@@ -1787,11 +1795,11 @@ static void trace_value_common(void *owner, MlfObj *v, int in_pinned_nursery) {
         trace_value_slot(owner, &v->as.application.argument);
         break;
     case PRIMITIVE:
-    case ST_ACTION:
     case ASYNC_ACTION:
         trace_env_slot(owner, &v->as.primitive.arguments);
         break;
     case ACTION:
+    case ST_ACTION:
         trace_value_slot(owner, &v->as.action.first);
         trace_value_slot(owner, &v->as.action.second);
         break;
@@ -1818,6 +1826,7 @@ static void trace_value_common(void *owner, MlfObj *v, int in_pinned_nursery) {
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
+    case ST_WRITE_ACTION:
         trace_value_slot(owner, &v->as.array_write.array);
         trace_value_slot(owner, &v->as.array_write.index);
         trace_value_slot(owner, &v->as.array_write.entry);
@@ -1996,7 +2005,7 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
                  * actively read the owner's tag so 0xDD poison (VERIFY=1) or PROT_NONE
                  * (VERIFY=2) immediately traps any unpruned dead Old-Gen owner. */
                 MlfObj *v = (MlfObj *)f.owner;
-                if ((unsigned)v->tag > (unsigned)CLOSURE_MULTI) {
+                if ((unsigned)v->tag > (unsigned)ST_WRITE_ACTION) {
                     fprintf(stderr, "MLF_GC_VERIFY FAIL: corrupted FRESH_OLD_VALUE owner %p (tag=%u)\n",
                             f.owner, (unsigned)v->tag);
                     abort();
@@ -2467,11 +2476,11 @@ static void old_trace_obj_hook(void *obj_ptr, size_t slot_or_payload_bytes, int 
         old_mark_env_ptr(v->as.constructor.fields);
         break;
     case PRIMITIVE:
-    case ST_ACTION:
     case ASYNC_ACTION:
         old_mark_env_ptr(v->as.primitive.arguments);
         break;
     case ACTION:
+    case ST_ACTION:
         old_mark_val(v->as.action.first);
         old_mark_val(v->as.action.second);
         break;
@@ -2505,6 +2514,7 @@ static void old_trace_obj_hook(void *obj_ptr, size_t slot_or_payload_bytes, int 
     case PUT_BYTES_ACTION:
     case WRITE_TABLE_ACTION:
     case CRC32_ACTION:
+    case ST_WRITE_ACTION:
         old_mark_val(v->as.array_write.array);
         old_mark_val(v->as.array_write.index);
         old_mark_val(v->as.array_write.entry);
@@ -4255,9 +4265,16 @@ static MlfValue *tagged_action(Tag tag, Primitive operation, size_t count,
     return mlf_tag_whnf(result);
 }
 
-static MlfValue *st_action(Primitive operation, size_t count,
-                           MlfValue *first, MlfValue *second, MlfValue *third) {
-    return tagged_action(ST_ACTION, operation, count, first, second, third);
+static MlfValue *st_action_inline(Primitive operation, size_t count,
+                                  MlfValue *first, MlfValue *second) {
+    if (MLF_UNLIKELY(!first || (count > 1u && !second)))
+        fail("invalid environment write");
+    MlfObj *result = value_uninit(ST_ACTION);
+    nursery_write_u64((char *)result + offsetof(MlfObj, as.action.operation),
+                      (uint64_t)(uint32_t)operation);
+    result->as.action.first = first;
+    result->as.action.second = (count > 1u) ? second : NULL;
+    return mlf_tag_whnf(result);
 }
 
 static MlfValue *async_action(Primitive operation, size_t count,
@@ -4274,9 +4291,11 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
     case ASYNC_SCOPE_NEW: case ASYNC_RESOLVE_COMPLETION: case ASYNC_SUBSCRIBE_COMPLETION:
     case ASYNC_ENQUEUE: case ASYNC_WAIT: return async_action(p,2,a,b,NULL);
     case ASYNC_NEW_COMPLETION: case ASYNC_READ_COMPLETION: case ASYNC_DELAY: return async_action(p,3,a,b,c);
-    case ST_RETURN: case LENGTH_ST_ARRAY: case FREEZE_ST_ARRAY: return st_action(p,1,a,NULL,NULL);
-    case ST_BIND: case NEW_ST_ARRAY: case READ_ST_ARRAY: return st_action(p,2,a,b,NULL);
-    case WRITE_ST_ARRAY: return st_action(p,3,a,b,c);
+    case ST_RETURN: case LENGTH_ST_ARRAY: case FREEZE_ST_ARRAY: return st_action_inline(p,1,a,NULL);
+    case ST_BIND: case NEW_ST_ARRAY: case READ_ST_ARRAY: return st_action_inline(p,2,a,b);
+    case WRITE_ST_ARRAY:
+        if (MLF_UNLIKELY(!a || !b || !c)) fail("invalid environment write");
+        return array_write_action(ST_WRITE_ACTION,a,b,c);
     /* Codegen.evaluate promises canonical WHNF for a saturated pure result.
      * The executor itself preserves the laziness of values passed to binds. */
     case RUN_ST: return force(run_st(a));
@@ -5211,37 +5230,48 @@ MlfValue *mlf_st_freeze_array(MlfValue *array) {
  * its continuation stack, while boxed arrays keep ordinary heap reachability.
  * Do not explicitly collect here. Pure generated frames do not register every
  * live root with the ordinary collector; BDWGC scans the native stack itself. */
+static inline MlfObj *expect_st_action(MlfValue *entry) {
+    MlfValue *val = force_fast(entry);
+    if (MLF_UNLIKELY(is_immediate(val))) fail("invalid value for runtime operation");
+    MlfObj *obj = mlf_untag(val);
+    if (MLF_UNLIKELY(obj->tag != ST_ACTION && obj->tag != ST_WRITE_ACTION))
+        fail("invalid value for runtime operation");
+    return obj;
+}
+
 static MlfValue *run_st(MlfValue *root) {
     Stack continuations = {0};
     MlfValue *current = root;
     for (;;) {
-        MlfObj *operation = expect(current,ST_ACTION);
-        MlfEnv *arguments = operation->as.primitive.arguments;
+        MlfObj *operation = expect_st_action(current);
         MlfValue *result;
-        switch (operation->as.primitive.identity) {
-        case ST_BIND:
-            push(&continuations, mlf_env_get(arguments,1));
-            current = mlf_env_get(arguments,0);
-            continue;
-        case ST_RETURN:
-            result = mlf_env_get(arguments,0);
-            break;
-        case NEW_ST_ARRAY:
-            result = mlf_st_new_array(mlf_env_get(arguments,0),mlf_env_get(arguments,1));
-            break;
-        case READ_ST_ARRAY:
-            result = mlf_st_read_array(mlf_env_get(arguments,0),mlf_env_get(arguments,1));
-            break;
-        case WRITE_ST_ARRAY:
-            result = mlf_st_write_array(mlf_env_get(arguments,0),mlf_env_get(arguments,1),mlf_env_get(arguments,2));
-            break;
-        case FREEZE_ST_ARRAY:
-            result = mlf_st_freeze_array(mlf_env_get(arguments,0));
-            break;
-        case LENGTH_ST_ARRAY:
-            result = mlf_st_length_array(mlf_env_get(arguments,0));
-            break;
-        default: fail("invalid ST action");
+        if (operation->tag == ST_WRITE_ACTION) {
+            result = mlf_st_write_array(operation->as.array_write.array,
+                                        operation->as.array_write.index,
+                                        operation->as.array_write.entry);
+        } else {
+            switch (operation->as.action.operation) {
+            case ST_BIND:
+                push(&continuations, operation->as.action.second);
+                current = operation->as.action.first;
+                continue;
+            case ST_RETURN:
+                result = operation->as.action.first;
+                break;
+            case NEW_ST_ARRAY:
+                result = mlf_st_new_array(operation->as.action.first, operation->as.action.second);
+                break;
+            case READ_ST_ARRAY:
+                result = mlf_st_read_array(operation->as.action.first, operation->as.action.second);
+                break;
+            case FREEZE_ST_ARRAY:
+                result = mlf_st_freeze_array(operation->as.action.first);
+                break;
+            case LENGTH_ST_ARRAY:
+                result = mlf_st_length_array(operation->as.action.first);
+                break;
+            default: fail("invalid ST action");
+            }
         }
         if (!continuations.count) {
             release_stack(&continuations);
@@ -5249,7 +5279,7 @@ static MlfValue *run_st(MlfValue *root) {
         }
         MlfValue *next = continuations.items[--continuations.count];
         continuations.items[continuations.count] = NULL;
-        current = mlf_application(next,result);
+        current = mlf_apply1(next, result);
     }
 }
 
@@ -5404,7 +5434,7 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
     Stack continuations = {0};
     MlfValue *current = root;
     for (;;) {
-        MlfValue *op_val = force(current);
+        MlfValue *op_val = force_fast(current);
         MlfObj *operation = is_immediate(op_val) ? NULL : mlf_untag(op_val);
         MlfValue *result;
         if (operation && operation->tag == ASYNC_ACTION) {
@@ -5680,7 +5710,7 @@ int32_t mlf_run(MlfValue *root, int64_t is_io) {
             break;
         }
         if (!next) break;
-        current = mlf_application(next, result);
+        current = mlf_apply1(next, result);
     }
     release_stack(&continuations);
     cleanup();
