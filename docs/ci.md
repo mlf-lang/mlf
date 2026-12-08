@@ -531,12 +531,12 @@ the direct CLI/package checks in `candidate-macos-arm64-diagnostics`. Local
 `pr-smoke` remains available and retains its original reports. The timings above
 are historical observations, not measurements of the new complete graph.
 
-The required Linux build-runner job has a ten-minute limit and retains its log,
-task plans and results in `build-runner-evidence-ubuntu-24.04`. Main/manual macOS
-runs retain the equivalent `build-runner-evidence-macos-26`, and the static
-lifecycle logs also remain in the full package campaign evidence. Async language
-receipts use `async-language-evidence-ubuntu-24.04` and, on main/manual macOS runs,
-`async-language-evidence-macos-26`. Windows retains its task plans and results
+The required Linux native-runtime job has a fifteen-minute limit and retains its
+log, task plans and results in `native-runtime-evidence-ubuntu-24.04`.
+Main/manual macOS runs retain the equivalent `native-runtime-evidence-macos-15`,
+and the static lifecycle logs also remain in the full package campaign evidence.
+Async language receipts use `async-language-evidence-ubuntu-24.04` and, on
+main/manual macOS runs, `async-language-evidence-macos-15`. Windows retains its task plans and results
 alongside the runtime verification report. Full qualification artifacts retain
 their original build reports, primary verification receipts, coverage and
 diagnostics. Bootstrap timing artifacts record the seed generation; benchmark
