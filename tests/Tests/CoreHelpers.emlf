@@ -5,8 +5,25 @@ import qualified Test.Assert as A
 import Bootstrap.Types
 import Bootstrap.Compiler
 import Bootstrap.Parser
-import qualified Bootstrap.SourceFrontend as Frontend
+import qualified Bootstrap.BuiltinPreludeContext as Context
+import qualified Bootstrap.Classes as Classes
 import qualified Bootstrap.Constraint as Constraint
+import qualified Bootstrap.CrateArtifact as Artifact
+import qualified Bootstrap.Data as Data
+import qualified Bootstrap.Dependency as Dependency
+import qualified Bootstrap.Graph as Graph
+import qualified Bootstrap.ImportParameters as Parameters
+import qualified Bootstrap.IntMap as IM
+import qualified Bootstrap.IntSet as IS
+import qualified Bootstrap.Kind as Kind
+import qualified Bootstrap.Lexer as Lexer
+import qualified Bootstrap.Map as M
+import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.Prelude as Prelude
+import qualified Bootstrap.Separate as Separate
+import qualified Bootstrap.Set as Set
+import qualified Bootstrap.Standalone as Standalone
+import qualified Bootstrap.Surface as Surface
 import Bootstrap.X.Pretty
 import qualified Bootstrap.Std as S
 import qualified Tests.Helpers as H
@@ -17,11 +34,248 @@ import qualified Bootstrap.X.Parser as XP
 
 -- Solver controls inspect the low-level frontend's constraints directly. The
 -- public compiler returns the checked crate root rather than an internal graph.
+-- Pure snippets without builtin class/value dependencies use direct lowering
+-- (no FRecursive wrapper), while scripts referencing builtin classes or values
+-- lower against the precompiled builtin Prelude and retain only referenced
+-- closed imports.
 sourceConstraints :: String -> String -> Either String Constraints
 sourceConstraints file source = do
- parsed <- parseProgram file source
- (,) _ ((,) lowered _) <- S.mapLeft prettyError (Frontend.lowerStandalone ImplicitPrelude parsed)
+ m <- parseModule file source
+ case m of
+  SourceModule _ name _ imports _ _ _ _ _ _ _ ->
+   case name of
+    Just _ -> Left "use parseModule and module-aware compilation for module declarations or imports"
+    Nothing ->
+     if S.not (S.null imports) then
+       Left "use parseModule and module-aware compilation for module declarations or imports"
+      else do
+       let syntax = Modules.sourceSyntax m
+       parsed <- standaloneProgram m
+       normalized <- Standalone.normalizeDemandedWithProfile syntax ImplicitPrelude parsed
+       case normalized of
+        Nothing ->
+         let pair = if Lexer.isMlfHaskellSyntax syntax then (,) Set.empty parsed else Prelude.withPrelude ImplicitPrelude parsed in
+         lowerDirectConstraints (S.fst pair) M.empty (S.snd pair)
+        Just ((,,) importedClasses program display) ->
+         if Set.null importedClasses && S.not (hasBuiltinBinding display (programBody program)) then
+           lowerDirectConstraints importedClasses display program
+          else
+           lowerPreparedConstraints syntax parsed importedClasses display program
+
+programBody :: SProgram -> SExpr
+programBody program = case Prelude.programParts program of
+ (,,,) _ _ _ body -> body
+
+hasBuiltinBinding :: Map String String -> SExpr -> Bool
+hasBuiltinBinding display expr = case expr of
+ SLet name _ _ -> M.member compareString name display
+ SLetRec defs _ -> S.any (\((,,) name _ _) -> M.member compareString name display) defs
+ _ -> False
+
+lowerDirectConstraints :: Set String -> Map String String -> SProgram -> Either String Constraints
+lowerDirectConstraints imports display program = do
+ canonical <- S.mapLeft (Modules.displayNames display) (Classes.canonicalSourceProgram imports program)
+ (,) lowered _ <- S.mapLeft (Modules.displayNames display) (Classes.lowerClassesWithImports imports canonical)
  Constraint.generateProgram lowered
+
+preparedBuiltin :: Either String Context.RawPrelude
+preparedBuiltin = Context.prepareFresh "core-helpers-builtin-v1"
+
+collidesProtected :: Set String -> SProgram -> Bool
+collidesProtected protected program = S.any (\name ->
+ Set.member compareString name protected &&
+  S.not (Data.sourceBuiltinType name || Data.sourceBuiltinConstructor name)) (Standalone.programNames program)
+
+ownSupportNames :: Standalone.RewrittenRoot -> [] String
+ownSupportNames root = case Prelude.programParts (Standalone.rewrittenProgram root) of
+ (,,,) _ classes _ _ -> S.concatMap (\klass -> S.append
+  ((:) ("Dict_" ++ Modules.className klass) ((:) ("Make_" ++ Modules.className klass) []))
+  (S.append (S.map (\method -> "select_" ++ S.fst method) (Modules.classMethods klass))
+   (S.map (\i -> "super_" ++ Modules.className klass ++ "_" ++ showInt i)
+    (S.range 0 (S.length (Modules.superclasses klass) - 1))))) classes
+
+ownSupportCollision :: Set String -> Standalone.RewrittenRoot -> Bool
+ownSupportCollision protected root =
+ let
+  support = ownSupportNames root
+  used = Set.union compareString protected (Set.fromList compareString
+   (S.append (Standalone.programNames (Standalone.rewrittenOriginal root))
+    (Standalone.programNames (Standalone.rewrittenProgram root))))
+  in S.length support /= S.length (S.nubBy eqString support) ||
+   S.any (\name -> Set.member compareString name used) support
+
+userInstanceNames :: Set String -> [] SInstanceDecl -> [] String
+userInstanceNames used instances = S.fst (S.foldl (\((,) names index) _ ->
+ case Modules.chooseName used "installedUserInstance" index of
+  (,) name next -> (,) (S.snoc names name) next) ((,) [] 0) instances)
+
+lowerPreparedConstraints :: SourceSyntax -> SProgram -> Set String -> Map String String -> SProgram -> Either String Constraints
+lowerPreparedConstraints syntax parsed fallbackImports fallbackDisplay fallbackProgram = do
+ raw <- preparedBuiltin
+ case raw of
+  Context.RawPrelude _ _ iface _ _ _ names env sourceValues protected _ _ ->
+   if collidesProtected protected parsed then
+     lowerDirectConstraints fallbackImports fallbackDisplay fallbackProgram
+    else do
+     prepared <- if Lexer.isMlfHaskellSyntax syntax || Standalone.programHasDeferredFixity parsed
+      then Standalone.resolveStandaloneFixity ImplicitPrelude env parsed
+      else Right parsed
+     root <- Standalone.rewriteRootForProfile syntax ImplicitPrelude (Modules.resolveNames names) env prepared
+     if ownSupportCollision protected root then
+       lowerDirectConstraints fallbackImports fallbackDisplay fallbackProgram
+      else do
+       let display = Standalone.rewrittenDisplay root
+       let parts = Prelude.programParts (Standalone.rewrittenProgram root)
+       let ds = case parts of { (,,,) value _ _ _ -> value }
+       let cs = case parts of { (,,,) _ value _ _ -> value }
+       let instances = case parts of { (,,,) _ _ value _ -> value }
+       let body = case parts of { (,,,) _ _ _ value -> value }
+       let builtinData = Artifact.crateData iface
+       let builtinClasses = Artifact.crateClasses iface
+       let builtinInstances = Artifact.crateInstances iface
+       let externals = Context.sourceExternals iface sourceValues
+       let used = Set.union compareString protected (Set.fromList compareString (Standalone.programNames parsed))
+       let instanceNames = S.append (S.map S.fst builtinInstances) (userInstanceNames used instances)
+       let signatures = M.fromList compareString (Artifact.crateBindings iface)
+       (,) ownData ownClasses <- S.mapLeft (Modules.displayNames display)
+        (Classes.canonicalSourceHeaders Set.empty builtinData builtinClasses ds cs)
+       lowered <- S.mapLeft (Modules.displayNames display)
+        (Classes.lowerSeparateClasses externals instanceNames
+         (SClassProgram (S.append builtinData ownData) (S.append builtinClasses ownClasses)
+          (S.append (S.map S.snd builtinInstances) instances) body))
+       (,) ((,) selectedProgram _) selected <- Parameters.selectNamed (Parameters.namedImports signatures) lowered
+       generateImportedConstraints (Parameters.namedEntries selected) selectedProgram
+
+importParameter :: (,,) String RecursiveMode SExpr -> Either String ((,,) String RecursiveMode Core)
+importParameter ((,,) name mode rhs) = case (,) mode rhs of
+ (,) (CheckRecursive (SAnnotation [] annotation))
+  (SChecked checked (SApp (SPrimitive PPanic) (SStringLit message))) -> do
+   S.ensure (Constraint.sameType annotation checked && eqString message "unlinked module parameter")
+    "direct import parameter is not an authenticated placeholder"
+   Right ((,,) name mode (Constraint.desugar rhs))
+ _ -> Left "direct import parameter is not an authenticated placeholder"
+
+evidenceTemplate :: DataEnv -> Int -> XType -> Maybe ((,) XType Int)
+evidenceTemplate datatypes first scheme =
+ let
+  nominalRoot body = case body of { XCon _ _ -> True; XArrow _ _ -> True; _ -> False }
+  canonicalOrder expected seen occurrences = case occurrences of
+   [] -> S.null expected
+   (:) v rest ->
+    if IS.member v seen then
+      canonicalOrder expected seen rest
+     else case expected of
+      [] -> False
+      (:) next remaining -> v == next && canonicalOrder remaining (IS.insert v seen) rest
+  kindOf name = case datatypes of { DataEnv _ _ kinds -> M.lookup compareString name kinds }
+  visit names body = case body of
+   XVar v -> do
+    w <- IM.lookup (T.tyVarId v) names
+    Just ((,,) (XVar w) 0 ((:) (T.tyVarId v) []))
+   XArrow a b -> do
+    (,,) left n u <- visit names a
+    (,,) right m v <- visit names b
+    Just ((,,) (XArrow left right) (1 + n + m) (S.append u v))
+   XApply f a -> do
+    (,,) x n u <- visit names f
+    (,,) y m v <- visit names a
+    case x of
+     XCon _ _ -> Nothing
+     _ -> Just ((,,) (XApply x y) (1 + n + m) (S.append u v))
+   XCon key xs -> do
+    _ <- kindOf key
+    rows <- S.mapM (visit names) xs
+    Just ((,,) (XCon key (S.map (\((,,) x _ _) -> x) rows))
+     (1 + S.length xs + S.sum (S.map (\((,,) _ n _) -> n) rows))
+     (S.concatMap (\((,,) _ _ vs) -> vs) rows))
+   _ -> Nothing
+  prefix ordinal names order bound t = case t of
+   XForall v b body ->
+    let
+     ident = T.tyVarId v
+     w = XTyVar (S.advanceIdentity first ordinal)
+     next = prefix (ordinal + 1) (IM.insert ident w names) ((:) ident order) ((:) ((,) w b) bound) body
+     in if IM.member ident names then
+       Nothing
+      else case b of
+       XBot -> next
+       XBotKind k -> if Kind.eqKind k Star then Nothing else next
+       _ -> Nothing
+   _ ->
+    if S.not (nominalRoot t) then
+      Nothing
+     else do
+      (,,) body n seen <- visit names t
+      if S.not (canonicalOrder (S.reverse order) IS.empty seen) then
+        Nothing
+       else
+        Just ((,) (S.foldl (\ty ((,) v b) -> XForall v b ty) body bound) (ordinal + n))
+  in prefix 0 IM.empty [] [] scheme
+
+evidenceOnlyImports :: [] ((,) String XType) -> SExpr -> Map String XType
+evidenceOnlyImports signatures inner =
+ let
+  valueNames = Set.fromList compareString (S.mapMaybe (\ref -> case ref of
+   LexicalRef name -> Just name
+   _ -> Nothing) (Dependency.valueOccurrences False False inner))
+  in M.fromList compareString (S.filter (\((,) key _) -> S.not (Set.member compareString key valueNames)) signatures)
+
+declareCompactImport :: Map String XType -> DataEnv -> Int -> (,,) String RecursiveMode Core -> Constraint.Generate ((,) String Binding)
+declareCompactImport admitted datatypes gen d = case d of
+ (,,) key mode _ ->
+  let
+   ordinary = do
+    (,,,) n binder source _ <- Constraint.declareRecursive datatypes gen d
+    return ((,) n (Poly binder source))
+   in case (,) (M.lookup compareString key admitted) mode of
+    (,) (Just checked) (CheckRecursive (SAnnotation [] written)) ->
+     if S.not (Constraint.sameType written (Separate.sourceSchemeIn M.empty False checked)) then
+       ordinary
+      else do
+       graph <- Constraint.getGraph
+       let first = S.advanceIdentity (Graph.nextId graph) 2
+       case evidenceTemplate datatypes first checked of
+        Nothing -> ordinary
+        Just ((,) rebuilt width) -> do
+         name <- Constraint.freshName key
+         Constraint.setGraph (Graph.mkGraph (Graph.nodes graph) (Graph.links graph) (S.advanceIdentity first width))
+         return ((,) key (DeclaredPoly name (0 - 1) rebuilt))
+    _ -> ordinary
+
+generateImportedConstraints :: [] ((,) String XType) -> SProgram -> Either String Constraints
+generateImportedConstraints signatures program = case program of
+ SClassProgram _ _ _ _ -> Left "class declarations must be translated before constraint generation"
+ SProgram declarations expression -> do
+  datatypes <- Data.validateDeclarations declarations
+  lowered <- Surface.lowerExpression expression
+  Constraint.validateAnnotations datatypes lowered
+  if S.null signatures then do
+    (,) typed (Constraint.Generation graph equalities steps) <-
+     Constraint.startGeneration Constraint.SeparateEnvironments
+      (Constraint.build datatypes M.empty Nothing M.empty (Constraint.desugar lowered))
+    Graph.validateGraph graph
+    Right (Constraints graph typed (S.reverse equalities) (S.reverse steps))
+   else case Parameters.prefix lowered of
+    Just ((,,) _ parameters inner) -> do
+     S.ensure (S.eqList eqString (S.map (\((,,) name _ _) -> name) parameters) (S.map S.fst signatures))
+      "direct import parameter inventory mismatch"
+     _ <- S.traverseEither (\((,) _ ty) -> S.ensure (Set.null (T.freeVars ty))
+      "direct import contract is not closed") signatures
+     definitions <- S.traverseEither importParameter parameters
+     let admitted = evidenceOnlyImports signatures inner
+     (,) typed (Constraint.Generation graph equalities steps) <-
+      Constraint.startGeneration Constraint.SeparateEnvironments (do
+       gen <- Constraint.newNode (GGen (0 - 1)) Nothing Flexible
+       root <- Constraint.newNode GBot (Just gen) Flexible
+       Constraint.setNode gen (Node (GGen root) Nothing Flexible)
+       imports <- S.mapM (declareCompactImport admitted datatypes gen) definitions
+       continuation <- Constraint.build datatypes M.empty (Just gen)
+        (M.fromList compareString imports) (Constraint.desugar inner)
+       proof <- Constraint.edge (Constraint.generalization continuation) root
+       return (Typed gen (FRecursive [] continuation proof)))
+     Graph.validateGraph graph
+     Right (Constraints graph typed (S.reverse equalities) (S.reverse steps))
+    _ -> Left "direct import parameters are missing from lowered root"
 
 v :: Int -> XType
 v = (S.compose XVar XTyVar)
