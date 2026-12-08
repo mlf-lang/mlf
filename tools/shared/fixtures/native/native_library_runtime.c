@@ -25,11 +25,19 @@ __attribute__((noinline)) static void initialize(void) {
 __attribute__((noinline)) static void pressure(void) {
     volatile uintptr_t scrub[32768];
     for (size_t i = 0; i < 32768; ++i) scrub[i] = i;
-    for (size_t i = 0; i < 4096; ++i) {
-        void *allocation = GC_malloc(1024);
-        memset(allocation, 0, 1024);
+    if (mlf_gc_is_oldgen_active()) {
+        char buf[1024];
+        memset(buf, 'p', sizeof buf);
+        for (size_t i = 0; i < 4096; ++i) {
+            (void)mlf_string(buf, sizeof buf);
+        }
+    } else {
+        for (size_t i = 0; i < 4096; ++i) {
+            void *allocation = GC_malloc(1024);
+            memset(allocation, 0, 1024);
+        }
     }
-    GC_gcollect();
+    mlf_gc_collect();
     if (scrub[32767] != 32767) _exit(21);
 }
 int main(int argc, char **argv) {

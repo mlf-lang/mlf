@@ -13,8 +13,9 @@ static MlfValue *c(MlfEnv *e,MlfValue *v){(void)e;(void)v;return raise_error("c"
 static MlfValue *nested(MlfEnv *e,MlfValue *v){(void)e;(void)v;return mlf_prim2(CATCH_IO_ERROR,raise_error("b"),mlf_closure(c,NULL));}
 static MlfValue *ignore(MlfEnv *e,MlfValue *v){(void)e;(void)v;return ret(small(42));}
 static MlfValue *bad(MlfEnv *e,MlfValue *v){(void)e;(void)v;return mlf_prim1(PANIC,str("bottom"));}
-static MlfValue *gc_raise(MlfEnv *e,MlfValue *v){(void)e;(void)v;GC_gcollect();return raise_error("gc");}
+static MlfValue *gc_raise(MlfEnv *e,MlfValue *v){(void)e;(void)v;mlf_gc_collect();return raise_error("gc");}
 int main(int argc,char **argv){
+ mlf_register_roots(&stack, &stack + 1);
  MlfValue *empty=mlf_primitive(EMPTY_CALL_STACK);
  assert(mlf_tag(mlf_prim1(PRETTY_CALL_STACK,empty))==2);
  MlfEnv *unicode=mlf_env_new(8);

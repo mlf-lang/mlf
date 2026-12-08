@@ -36,14 +36,14 @@ static MlfValue *counted(MlfEnv *env, MlfValue *argument) {
     (void)argument;
     ++calls;
     MlfValue *answer = mlf_env_get(env, 0);
-    if (calls == expected_calls) GC_gcollect();
+    if (calls == expected_calls) mlf_gc_collect();
     return answer;
 }
 
 static MlfValue *identity(MlfEnv *env, MlfValue *argument) {
     (void)env;
     ++calls;
-    if (calls == expected_calls) GC_gcollect();
+    if (calls == expected_calls) mlf_gc_collect();
     return argument;
 }
 
@@ -130,7 +130,7 @@ static void constructor(unsigned arity, int partial) {
         entry = mlf_constructor_fields(73, env);
     }
     mlf_fill(hole, entry);
-    GC_gcollect();
+    mlf_gc_collect();
     if (arity > 2) {
         general_fields(entry, fields, arity);
         if (prefix) general_fields(prefix, fields, 1);
@@ -187,7 +187,7 @@ static MlfValue *consume_captures(MlfEnv *env, MlfValue *argument) {
     /* Model the generated callback: retain loaded values, then clear slots
      * before allocating/collecting. Unused captures remain unevaluated. */
     memset((unsigned char *)env + 8, 0, private_count * sizeof(MlfValue *));
-    GC_gcollect();
+    mlf_gc_collect();
     return mlf_constructor2(73, first, last);
 }
 
@@ -202,7 +202,7 @@ static void private_thunks(void) {
         require(((uintptr_t)answer & 3u) == 0u && (uintptr_t)answer > 6u, "private capture payload is not boxed");
         for (unsigned i = 0; i < private_count; ++i)
             mlf_env_set(env, i, i == 0 || i + 1 == private_count ? answer : mlf_thunk(poison, NULL));
-        GC_gcollect();
+        mlf_gc_collect();
         MlfValue *result = mlf_force(entry);
         require(calls == 1 && mlf_force(entry) == result, "private thunk was reexecuted");
         if (private_count) {
@@ -274,7 +274,7 @@ static void sparse_strings(void) {
         }
         require(mlf_prim1(46, mlf_prim3(48, text, scalar_index(SPARSE_SCALARS), mlf_integer("0"))) == mlf_integer("0"), "sparse Unicode end slice changed");
         GC_clear_stack(NULL);
-        GC_gcollect();
+        mlf_gc_collect();
     }
 }
 
@@ -319,7 +319,7 @@ static void strings(void) {
         require(mlf_prim2(47, mlf_prim1(49, mlf_integer("127")), mlf_integer("0")) == mlf_integer("127") &&
                 mlf_prim2(47, mlf_prim1(49, mlf_integer("128512")), mlf_integer("0")) == mlf_integer("128512"), "scalar construction changed");
         GC_clear_stack(NULL);
-        GC_gcollect();
+        mlf_gc_collect();
     }
 }
 
@@ -414,7 +414,7 @@ static void static_strings(void) {
         require(ascii_literal.indices == nul_literal.indices && ascii_literal.indices == empty_literal.indices &&
                 ascii_literal.indices != unicode_literal.indices, "static ASCII/Unicode cache distinction changed");
         (void)GC_clear_stack(NULL);
-        GC_gcollect();
+        mlf_gc_collect();
     }
 }
 
@@ -467,7 +467,7 @@ static void inline_constructors(void) {
         for (size_t repeat = 0; repeat < 140; ++repeat) {
             MlfValue *root = generated_constructor(901, count);
             GC_clear_stack(NULL);
-            GC_gcollect();
+            mlf_gc_collect();
             require(mlf_tag(root) == 901, "inline constructor identity");
             for (size_t field = 0; field < count; ++field) {
                 MlfValue *child = mlf_field(root, field);
@@ -525,7 +525,7 @@ static void raw_lines(void) {
     MlfValue *b = mlf_get_byte_line();
     MlfValue *c = mlf_get_byte_line();
     MlfValue *d = mlf_get_byte_line();
-    GC_gcollect();
+    mlf_gc_collect();
     check_bytes(a, first, sizeof first);
     check_bytes(b, long_line, sizeof long_line);
     check_bytes(c, empty, sizeof empty);
@@ -536,7 +536,7 @@ static void raw_lines(void) {
     rewind(input);
     clearerr(stdin);
     check_bytes(mlf_get_byte_line(), first, sizeof first);
-    GC_gcollect();
+    mlf_gc_collect();
     check_bytes(a, first, sizeof first);
     check_bytes(b, long_line, sizeof long_line);
     check_bytes(d, final, sizeof final);
@@ -553,8 +553,10 @@ static void raw_lines(void) {
 int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
     const char *mode = argv[1];
-    GC_set_max_heap_size(8 * 1024 * 1024);
+    mlf_gc_set_max_heap_bytes(8 * 1024 * 1024);
     if (!strcmp(mode, "no-interior")) GC_set_all_interior_pointers(0);
+    mlf_register_roots(&saved_alias, &saved_alias + 1);
+    mlf_register_roots(&self, &self + 1);
     if (!strcmp(mode, "success") || !strcmp(mode, "no-interior")) {
         const unsigned lengths[] = {0, 1, 2, 3, 4, 5, 16, 17, 64, 65, 1025};
         for (unsigned mode = 0; mode < 3; ++mode)

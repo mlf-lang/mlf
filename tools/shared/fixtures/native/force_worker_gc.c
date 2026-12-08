@@ -9,7 +9,7 @@ static unsigned evaluations;
 static MlfValue *read_environment(MlfEnv *env, MlfValue *unused) {
     (void)unused;
     ++evaluations;
-    GC_gcollect();
+    mlf_gc_collect();
     return mlf_env_get(env, 0);
 }
 
@@ -31,8 +31,9 @@ static MlfValue *indirect(MlfValue *value) {
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
-    GC_set_all_interior_pointers(0);
-    GC_INIT();
+    if (!mlf_gc_is_oldgen_active()) {
+        GC_set_all_interior_pointers(0);
+    }
     const char *mode = argv[1];
     if (strcmp(mode, "null") == 0) { audit_force(NULL); return 2; }
     if (strcmp(mode, "hole") == 0) { audit_force(mlf_hole()); return 2; }
@@ -49,11 +50,11 @@ int main(int argc, char **argv) {
     MlfValue *thunk = mlf_thunk(read_environment, env);
     MlfValue *xs[] = { small, ready, indirect(small), indirect(ready), indirect(indirect(thunk)), thunk };
     MlfValue *ys[] = { small, ready, small, ready, ready, ready };
-    GC_word was = GC_get_gc_no();
+    uint64_t was = mlf_gc_major_count();
     for (unsigned i = 0; i < sizeof(xs) / sizeof(xs[0]); ++i) {
         if (audit_force(xs[i]) != ys[i] || audit_force(xs[i]) != ys[i]) return 3;
     }
-    if (evaluations != 1 || GC_get_gc_no() == was) return 4;
+    if (evaluations != 1 || mlf_gc_major_count() == was) return 4;
     if (audit_force(mlf_application(mlf_closure(identity, NULL), xs[2])) != small) return 5;
     if (strcmp(mode, "check") != 0) return 2;
     puts("ok");

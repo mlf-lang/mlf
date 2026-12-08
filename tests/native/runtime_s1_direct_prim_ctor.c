@@ -47,8 +47,8 @@ static MlfValue *gc_stress_thunk(MlfEnv *env, MlfValue *arg) {
     for (int i = 0; i < 64; ++i) {
         (void)mlf_string("garbage-pressure-payload", 24);
     }
-    GC_gcollect();
-    GC_gcollect();
+    mlf_gc_collect();
+    mlf_gc_collect();
     return mlf_integer("1");
 }
 
@@ -219,13 +219,13 @@ int main(int argc, char **argv) {
     MlfValue *i58 = mlf_integer("58");
     /* Warm up GC_INIT. */
     assert(mlf_apply2(sub_p, i100, i58) == mlf_integer("42"));
-    size_t b0 = GC_get_total_bytes();
+    size_t b0 = mlf_gc_total_alloc_bytes();
     for (int i = 0; i < 1000; ++i) {
         assert(mlf_apply2(sub_p, i100, i58) == mlf_integer("42"));
         assert(mlf_apply2(cmp_p, s_abc, s_abd) == mlf_integer("-1"));
         assert(mlf_apply3(ite_p, mlf_boolean(1), i100, poison) == i100);
     }
-    size_t b1 = GC_get_total_bytes();
+    size_t b1 = mlf_gc_total_alloc_bytes();
     assert(b1 == b0);
 #endif
 
@@ -261,7 +261,7 @@ int main(int argc, char **argv) {
     /* Arity-4 direct (0+4) with heap strings + GC stress. */
     MlfValue *c4_dir = mlf_apply4(mlf_constructor(24, 4),
         mlf_string("f0", 2), mlf_string("f1", 2), mlf_string("f2", 2), mlf_string("f3", 2));
-    GC_gcollect();
+    mlf_gc_collect();
     assert(mlf_tag(c4_dir) == 24 && str_eq(mlf_field(c4_dir, 0), "f0") &&
            str_eq(mlf_field(c4_dir, 1), "f1") && str_eq(mlf_field(c4_dir, 2), "f2") &&
            str_eq(mlf_field(c4_dir, 3), "f3"));

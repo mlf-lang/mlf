@@ -3,12 +3,14 @@
 #include <stdint.h>
 #include <stdio.h>
 extern int32_t tail_program_main(int32_t, char **);
+extern int mlf_gc_is_oldgen_active(void);
+extern uint64_t mlf_gc_major_count(void);
 int main(int argc, char **argv) {
-    GC_set_all_interior_pointers(0);
-    GC_set_free_space_divisor(64);
-    GC_INIT();
-    GC_word before = GC_get_gc_no();
+    if (!mlf_gc_is_oldgen_active()) {
+        GC_set_free_space_divisor(64);
+    }
+    uint64_t before = mlf_gc_major_count();
     int result = tail_program_main(argc, argv);
-    printf("collections=%" PRIuPTR "\n", (uintptr_t)(GC_get_gc_no() - before));
+    printf("collections=%" PRIu64 "\n", mlf_gc_major_count() - before);
     return result;
 }

@@ -38,12 +38,12 @@ static unsigned raw_calls;
 static MlfValue *read_raw(MlfEnv *capture, MlfValue *argument) {
     (void)argument;
     ++raw_calls;
-    GC_gcollect();
+    mlf_gc_collect();
     return mlf_string_length((MlfValue *)capture);
 }
 __attribute__((noinline)) static void make_raw(void) {
     MlfValue *value = mlf_string("captured", 8);
-    if (GC_base(value)) {
+    if (!mlf_gc_is_oldgen_active() && GC_base(value)) {
         raw_weak = GC_MALLOC_ATOMIC(sizeof(void *));
         *raw_weak = value;
         assert(GC_general_register_disappearing_link(raw_weak, GC_base(value)) == GC_SUCCESS);
@@ -53,7 +53,7 @@ __attribute__((noinline)) static void make_raw(void) {
     raw_thunk = mlf_thunk(read_raw, (MlfEnv *)value);
 }
 __attribute__((noinline)) static void enter_raw(void) {
-    GC_gcollect();
+    mlf_gc_collect();
     assert((!raw_weak || *raw_weak) && raw_calls == 0);
     assert(probe_force(raw_thunk) == mlf_integer("8") && raw_calls == 1);
     assert(probe_force(raw_thunk) == mlf_integer("8") && raw_calls == 1);
@@ -64,7 +64,7 @@ static void raw_capture(void) {
     enter_raw();
     for (unsigned i = 0; i < 12; ++i) {
         (void)GC_clear_stack(NULL);
-        GC_gcollect();
+        mlf_gc_collect();
     }
     assert((!raw_weak || !*raw_weak) && probe_force(raw_thunk) == mlf_integer("8") && raw_calls == 1);
     raw_thunk = NULL;
@@ -111,7 +111,7 @@ static void ready_values_and_applications(void) {
         mlf_fill(hole, chain);
         chain = hole;
     }
-    GC_gcollect();
+    mlf_gc_collect();
     assert(probe_force(chain) == leaf);
     assert(probe_force(thunk) == leaf && probe_force(application) == leaf);
     assert(probe_force(chain) == leaf && calls == before + 1 && applications == 1);

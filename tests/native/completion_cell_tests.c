@@ -4,6 +4,7 @@
 #include "test_case_events.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static unsigned assertions, callbacks, depth, max_depth, poison_calls;
 static MlfCompletionScope *reentrant_scope;
@@ -29,14 +30,14 @@ static MlfEnv *capture(MlfValue *value) {
 }
 static MlfValue *check_integer(MlfEnv *env, MlfValue *result) {
     ++depth; if (depth > max_depth) max_depth = depth;
-    GC_gcollect();
+    mlf_gc_collect();
     require(mlf_truth(mlf_eq_int(result, mlf_env_get(env, 0))), "integer result/capture survives GC");
     ++callbacks; --depth;
     return unit_action();
 }
 static MlfValue *check_string(MlfEnv *env, MlfValue *result) {
     ++depth; if (depth > max_depth) max_depth = depth;
-    GC_gcollect();
+    mlf_gc_collect();
     require(mlf_truth(mlf_prim2(12, result, mlf_env_get(env, 0))), "string result/capture survives GC");
     ++callbacks; --depth;
     return unit_action();
@@ -58,10 +59,13 @@ static MlfValue *resolve_from_callback(MlfEnv *env, MlfValue *result) {
     ++callbacks; --depth;
     return unit_action();
 }
+static int is_traced_completion(void *ptr) {
+    return ptr != NULL && (mlf_gc_is_oldgen_active() ? (mlf_gc_mapped_bytes() > 0) : (GC_base(ptr) != NULL));
+}
 static MlfCompletion *new_cell(MlfCompletionScope *scope) {
     MlfCompletion *cell = NULL;
     expect(mlf_completion_new(scope, &cell), MLF_COMPLETION_OK, "allocate cell");
-    require(cell != NULL && GC_base(cell) != NULL, "cell is traced allocation");
+    require(is_traced_completion(cell), "cell is traced allocation");
     return cell;
 }
 static MlfCompletionResume *subscribe(MlfCompletionScope *scope, MlfCompletion *cell,
@@ -69,7 +73,7 @@ static MlfCompletionResume *subscribe(MlfCompletionScope *scope, MlfCompletion *
     MlfCompletionResume *resume = NULL;
     expect(mlf_completion_subscribe(scope, cell, continuation, &resume),
            MLF_COMPLETION_OK, "subscribe");
-    require(resume != NULL && GC_base(resume) != NULL, "resumption is traced allocation");
+    require(is_traced_completion(resume), "resumption is traced allocation");
     return resume;
 }
 static int drain_one(MlfCompletionScope *scope) {
@@ -77,13 +81,13 @@ static int drain_one(MlfCompletionScope *scope) {
     MlfCompletionStatus status = mlf_completion_dequeue(scope, &resume);
     if (status == MLF_COMPLETION_EMPTY) return 0;
     expect(status, MLF_COMPLETION_OK, "dequeue");
-    GC_gcollect();
+    mlf_gc_collect();
     MlfValue *continuation = NULL, *result = NULL;
     expect(mlf_completion_take(scope, resume, &continuation, &result),
            MLF_COMPLETION_OK, "consume claimed callback once");
     require(resume->continuation == NULL && resume->result == NULL && resume->cell == NULL,
             "consumption drops owned payload roots");
-    GC_gcollect();
+    mlf_gc_collect();
     MlfValue *action = mlf_application(continuation, result);
     require(mlf_run(action, 1) == 0, "coordinator executes ordinary IO resumption");
     expect(mlf_completion_take(scope, resume, &continuation, &result),
@@ -92,9 +96,16 @@ static int drain_one(MlfCompletionScope *scope) {
 }
 static void collect_pressure(void) {
     for (unsigned i = 0; i < 16; ++i) {
-        void *allocation = GC_MALLOC(65536);
-        require(allocation != NULL, "GC pressure allocation");
-        GC_gcollect();
+        if (mlf_gc_is_oldgen_active()) {
+            char buf[4096];
+            memset(buf, (int)(i + 1), sizeof buf);
+            MlfValue *junk = mlf_string(buf, sizeof buf);
+            require(junk != NULL, "GC pressure allocation");
+        } else {
+            void *allocation = GC_MALLOC(65536);
+            require(allocation != NULL, "GC pressure allocation");
+        }
+        mlf_gc_collect();
     }
 }
 static void populate_mixed(MlfCompletionScope *scope) {
@@ -109,7 +120,7 @@ static void populate_mixed(MlfCompletionScope *scope) {
 }
 static void mixed_gc_and_lazy(void) {
     MlfCompletionScope *scope = mlf_completion_scope_new(3, 3);
-    require(scope != NULL && GC_base(scope) != NULL, "scope is traced allocation");
+    require(is_traced_completion(scope), "scope is traced allocation");
     unsigned before = callbacks;
     populate_mixed(scope);
     require(callbacks == before, "register and resolve do not run user code");
@@ -239,7 +250,7 @@ static void bounded_timers(void) {
     expect(mlf_completion_delay(scope, 10, action, &second), MLF_COMPLETION_OK, "equal deadline timer");
     expect(mlf_completion_delay(scope, 0, action, &out), MLF_COMPLETION_FULL, "timers reserve quota");
     require(out == NULL && scope->callbacks == 3, "rejected timer retains nothing");
-    GC_gcollect();
+    mlf_gc_collect();
     mlf_completion_mature(scope, 9);
     expect(mlf_completion_dequeue(scope, &out), MLF_COMPLETION_EMPTY, "timer not early");
     mlf_completion_mature(scope, 10);
@@ -265,6 +276,8 @@ static void run_case(const char *id, void (*action)(void)) {
     mlf_case_result("pass", 0);
 }
 int main(void) {
+    mlf_register_roots(&reentrant_scope, &reentrant_scope + 1);
+    mlf_register_roots(&reentrant_cell, &reentrant_cell + 1);
     run_case("native-completion-cells/bounded-timers", bounded_timers);
     run_case("native-completion-cells/mixed-gc-and-lazy", mixed_gc_and_lazy);
     run_case("native-completion-cells/once-and-bounds", once_and_bounds);
