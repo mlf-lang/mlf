@@ -36,6 +36,11 @@ typedef struct MlfRoots {
 void mlf_roots_enter(MlfRoots *frame, uint64_t count, MlfValue **values);
 void mlf_roots_leave(MlfRoots *frame);
 void mlf_gc_check(uint64_t count, MlfValue **values);
+void mlf_gc_collect(void);
+uint64_t mlf_gc_major_count(void);
+size_t mlf_gc_live_bytes(void);
+size_t mlf_gc_mapped_bytes(void);
+void *mlf_completion_alloc(uint32_t ckind, size_t size);
 MlfValue *mlf_get_byte_line(void);
 MlfValue *mlf_new_array(int64_t primitive, MlfValue *size, MlfValue *initial);
 MlfValue *mlf_bytes_from_string(MlfValue *text);

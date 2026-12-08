@@ -13,6 +13,12 @@
 #include <stddef.h>
 #include <string.h>
 
+enum {
+    MLF_CKIND_SCOPE = 1,
+    MLF_CKIND_CELL = 2,
+    MLF_CKIND_RESUME = 3
+};
+
 static inline void mlf_completion_wb_slot(void *owner, MlfValue **slot, MlfValue *val) {
     if ((((uintptr_t)val & 7u) == 0u) &&
         ((uintptr_t)val - mlf_nursery_base) < mlf_nursery_span &&
@@ -67,15 +73,16 @@ struct MlfCompletionResume {
     MlfCompletionResume *wait_prev, *wait_next;
 };
 
-static inline void *mlf_completion_allocate(size_t size) {
-    void *result = GC_MALLOC(size);
-    if (result) memset(result, 0, size);
-    return result;
+static inline void *mlf_completion_allocate(uint32_t ckind, size_t size) {
+#ifdef MLF_COMPLETION_ALLOC
+    return MLF_COMPLETION_ALLOC(ckind, size);
+#else
+    return mlf_completion_alloc(ckind, size);
+#endif
 }
 static inline MlfCompletionScope *mlf_completion_scope_new(size_t cells,
                                                           size_t callbacks) {
-    GC_INIT();
-    MlfCompletionScope *scope = mlf_completion_allocate(sizeof(*scope));
+    MlfCompletionScope *scope = mlf_completion_allocate(MLF_CKIND_SCOPE, sizeof(*scope));
     if (scope) { scope->cell_limit = cells; scope->callback_limit = callbacks; }
     return scope;
 }
@@ -90,7 +97,7 @@ static inline MlfCompletionStatus mlf_completion_new(MlfCompletionScope *scope,
     *out = NULL;
     if (!scope || scope->closed) return MLF_COMPLETION_CLOSED;
     if (scope->cells >= scope->cell_limit) return MLF_COMPLETION_FULL;
-    MlfCompletion *cell = mlf_completion_allocate(sizeof(*cell));
+    MlfCompletion *cell = mlf_completion_allocate(MLF_CKIND_CELL, sizeof(*cell));
     if (!cell) return MLF_COMPLETION_NO_MEMORY;
     cell->owner = scope;
     cell->next = scope->all_cells;
@@ -148,7 +155,7 @@ static inline MlfCompletionStatus mlf_completion_subscribe(MlfCompletionScope *s
     MlfCompletionStatus checked = mlf_completion_owner(scope, cell);
     if (checked != MLF_COMPLETION_OK) return checked;
     if (scope->callbacks >= scope->callback_limit) return MLF_COMPLETION_FULL;
-    MlfCompletionResume *resume = mlf_completion_allocate(sizeof(*resume));
+    MlfCompletionResume *resume = mlf_completion_allocate(MLF_CKIND_RESUME, sizeof(*resume));
     if (!resume) return MLF_COMPLETION_NO_MEMORY;
     resume->owner = scope;
     resume->cell = cell;
@@ -177,7 +184,7 @@ static inline MlfCompletionStatus mlf_completion_enqueue(MlfCompletionScope *sco
     *out = NULL;
     if (!scope || scope->closed) return MLF_COMPLETION_CLOSED;
     if (scope->callbacks >= scope->callback_limit) return MLF_COMPLETION_FULL;
-    MlfCompletionResume *resume = mlf_completion_allocate(sizeof(*resume));
+    MlfCompletionResume *resume = mlf_completion_allocate(MLF_CKIND_RESUME, sizeof(*resume));
     if (!resume) return MLF_COMPLETION_NO_MEMORY;
     resume->owner = scope;
     resume->is_action = 1;
