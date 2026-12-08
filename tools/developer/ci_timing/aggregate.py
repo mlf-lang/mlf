@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 from statistics import median
 
-from report import selection_fingerprint
+from report import attempt_metrics, gate_gap, job_interval, seconds, selection_fingerprint
 
 
 METRICS = (
@@ -44,6 +44,10 @@ def job_selection(job):
     return {"name": job["name"], "labels": sorted(job["labels"])}
 
 
+def gate_member(job):
+    return dict(job_selection(job), skipped=job["conclusion"] == "skipped")
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -59,7 +63,8 @@ def validate(data):
     require(run["conclusion"] is None or text(run["conclusion"]), "invalid run conclusion")
     require(run["status"] != "completed" or run["conclusion"] is not None,
             "completed run has no conclusion")
-    by_id = {}
+    require(run["run_started_at"] is None or text(run["run_started_at"]), "invalid run start")
+    by_id, intervals = {}, {}
     for job in jobs:
         require(isinstance(job, dict) and positive_id(job["id"]), "invalid job")
         require(job["id"] not in by_id, "duplicate job ID")
@@ -69,29 +74,23 @@ def validate(data):
         require(job["runner_name"] is None or isinstance(job["runner_name"], str),
                 "invalid runner name")
         require(job["conclusion"] is None or text(job["conclusion"]), "invalid job conclusion")
+        require(all(job[k] is None or text(job[k]) for k in ("started_at", "completed_at")),
+                "invalid job timestamp")
+        interval = intervals[job["id"]] = job_interval(job)
         active = duration(job["active_seconds"])
-        require(active is None or job["status"] == "completed" and job["conclusion"] != "skipped",
-                "unfinished or skipped job has an active duration")
+        # A saved report omits runner_id. Check measured times without inferring
+        # runner assignment from timestamps when a measurement is unavailable.
+        require(active is None or job["conclusion"] != "skipped" and active == seconds(*interval),
+                f"job {job['id']} active duration does not match its interval")
         by_id[job["id"]] = job
     require(data["job_selection_sha256"] == selection_fingerprint(jobs),
             "job selection fingerprint does not match jobs")
     require(data["job_outcomes"] == dict(Counter(j["conclusion"] or j["status"] for j in jobs)),
             "job outcomes do not match jobs")
-    missing = [j["id"] for j in jobs if j["conclusion"] != "skipped" and j["active_seconds"] is None]
-    require(data["unmeasured_non_skipped_job_ids"] == missing, "unmeasured job IDs do not match jobs")
-    observed = [j["active_seconds"] for j in jobs if j["active_seconds"] is not None]
-    complete = bool(jobs) and not missing and run["status"] == "completed"
-    for metric in METRICS:
-        duration(data[metric])
-    require(data["observed_runner_seconds"] == (sum(observed) if observed else None),
-            "observed runner subtotal does not match jobs")
-    require(data["total_runner_seconds"] == (sum(observed) if complete else None),
-            "total runner time does not match complete job coverage")
-    require(complete or data["first_runner_start_to_last_runner_end_seconds"] is None,
-            "incomplete attempt has a complete runner span")
-    require(run["run_attempt"] == 1 and run["status"] == "completed"
-            or data["run_start_to_last_job_end_seconds"] is None,
-            "rerun or unfinished attempt has a first-attempt span")
+    for field, expected in attempt_metrics(run, jobs, intervals).items():
+        if field in METRICS:
+            duration(data[field])
+        require(data[field] == expected, f"{field} does not match run and job records")
     gate = data["gate"]
     if gate is None:
         return None
@@ -102,10 +101,12 @@ def validate(data):
             "invalid gate predecessors")
     require(len(set(needs)) == len(needs) and gate["id"] not in needs
             and set(needs) <= by_id.keys(), "unknown or duplicate gate predecessor")
-    duration(gate[GATE_METRIC])
+    gap = duration(gate[GATE_METRIC])
+    require(gap is None or gap == gate_gap(by_id, intervals, gate["id"], needs),
+            "gate gap does not match predecessor and gate timestamps")
     # IDs vary between runs; preserve the supplied semantic selection and multiplicity.
-    return {"job": job_selection(by_id[gate["id"]]),
-            "direct_predecessors": sorted((job_selection(by_id[n]) for n in needs), key=canonical)}
+    return {"job": gate_member(by_id[gate["id"]]),
+            "direct_predecessors": sorted((gate_member(by_id[n]) for n in needs), key=canonical)}
 
 
 def statistics(values):
