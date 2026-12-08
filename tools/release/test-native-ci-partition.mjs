@@ -306,13 +306,15 @@ function verifyPartition(value) {
   const campaign=command(value,'runtime/mlf_build_runner.c');
   const parity=campaignStep(value,'parity');
   const lifecycle=command(value,'--locked test --target lifecycle');
+  const coreSolver=command(value,'build --target core-solver');
+  assert.ok(!coreSolver['continue-on-error']);
   const backends=command(value,'tools/testing/backend_shard.py');
   assert.ok(!backends['continue-on-error']);
   const receiveSuite=actionStep(entry,'./.github/actions/receive-backend-suite');
   assert.ok(receiveSuite.id && !receiveSuite['continue-on-error']);
   assert.ok(entry.steps.indexOf(receiveSuite)<entry.steps.indexOf(backends));
   const indexvec=command(value,'tests/indexvec/run.py');
-  assert.ok(campaign.id && parity.id && lifecycle.id && backends.id);
+  assert.ok(campaign.id && parity.id && lifecycle.id && coreSolver.id && backends.id);
   const drivers=actionStep(entry,'./.github/actions/prepare-backend-drivers');
   assert.ok(drivers.id && entry.steps.indexOf(drivers)<entry.steps.indexOf(receiveSuite));
   for (const owner of Object.keys(shardJobs)) {
@@ -332,13 +334,16 @@ function verifyPartition(value) {
     assert.equal(selected(campaign,ctx),enabled && !leg.optimizer_shard);
     assert.equal(selected(parity,ctx),enabled && leg.preparation==='parity');
     assert.equal(selected(lifecycle,ctx),enabled && leg.preparation==='lifecycle');
+    assert.equal(selected(coreSolver,ctx),enabled && leg.preparation==='lifecycle');
     assert.ok(!drivers['continue-on-error']);
     assert.equal(selected(drivers,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(receiveSuite,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(backends,ctx),enabled && !!leg.backend_shard);
     assert.equal(selected(indexvec,ctx),enabled && leg.optimizer_shard==='graphs');
     for (const [step,prerequisite] of [[campaign,producer],[drivers,campaign],[parity,campaign],
-                                      [lifecycle,campaign],[lifecycle,producer],[receiveSuite,campaign],[backends,receiveSuite],[backends,campaign]]) {
+                                      [lifecycle,campaign],[lifecycle,producer],
+                                      [coreSolver,campaign],[coreSolver,producer],
+                                      [receiveSuite,campaign],[backends,receiveSuite],[backends,campaign]]) {
       if (state==='success') continue;
       const outcomes=Object.fromEntries([producer,campaign,drivers,receiveSuite].map(s=>[s.id,'success']));
       outcomes[prerequisite.id]=state;
@@ -352,9 +357,16 @@ function verifyPartition(value) {
     assert.equal(selected(receiveSuite,afterDriver),true);
     assert.equal(selected(backends,afterDriver),true);
   }
+  // A failed lifecycle contract still leaves native core-solver observable.
+  for (const leg of legs.filter(leg=>leg.preparation==='lifecycle')) {
+    const outcomes={[producer.id]:'success',[campaign.id]:'success',[lifecycle.id]:'failure'};
+    const afterLifecycle={...context(leg,outcomes),success:()=>false,failure:()=>true};
+    assert.equal(selected(coreSolver,afterLifecycle),true);
+  }
   const receipt=command(value,'verified=passed');
   const fixtures=command(value,'tools/shared/test_figure12_direct.py');
-  const roleSteps={routine:fixtures,parity,lifecycle};
+  const roleSteps={routine:[fixtures],parity:[parity],lifecycle:[lifecycle,coreSolver]};
+  const allRoleSteps=Object.values(roleSteps).flat();
   for (const leg of legs) {
     const matrix={preparation:'',...leg};
     assert.equal(selected(receipt,{matrix}),!!leg.preparation);
@@ -363,9 +375,9 @@ function verifyPartition(value) {
     const worker=job(value,leg.preparation+'-checks');
     assert.deepEqual(Object.keys(worker.outputs),['verified']);
     assert.equal(expression(worker.outputs.verified,{steps:{[receipt.id]:{outputs:{verified:'actual-receipt'}}}}),'actual-receipt');
-    for (const state of states) {
-      const outcomes=Object.fromEntries(Object.values(roleSteps).map(step=>[step.id,'success']));
-      outcomes[roleSteps[leg.preparation].id]=state;
+    for (const requiredStep of roleSteps[leg.preparation]) for (const state of states) {
+      const outcomes=Object.fromEntries(allRoleSteps.map(step=>[step.id,'success']));
+      outcomes[requiredStep.id]=state;
       outcomes[drivers.id]='failure'; // The extra cache seed cannot veto completed routine checks.
       const verified=render(receipt.env.VERIFIED,context(leg,outcomes));
       inFixture(root=>{
@@ -376,7 +388,7 @@ function verifyPartition(value) {
       });
     }
   }
-  assert.ok(entry.steps.indexOf(campaign)<entry.steps.indexOf(parity) && entry.steps.indexOf(parity)<entry.steps.indexOf(lifecycle) && entry.steps.indexOf(lifecycle)<entry.steps.indexOf(backends));
+  assert.ok(entry.steps.indexOf(campaign)<entry.steps.indexOf(parity) && entry.steps.indexOf(parity)<entry.steps.indexOf(lifecycle) && entry.steps.indexOf(lifecycle)<entry.steps.indexOf(coreSolver) && entry.steps.indexOf(coreSolver)<entry.steps.indexOf(backends));
   assert.ok(entry.steps.indexOf(command(value,'tools/shared/test_figure12_direct.py'))<entry.steps.indexOf(lifecycle));
   for (const name of optimized) assert.ok(entry.steps.indexOf(command(value,name))<entry.steps.indexOf(indexvec));
   assert.ok(entry.steps.indexOf(command(value,'--suite controls'))<entry.steps.indexOf(indexvec));
@@ -395,7 +407,7 @@ function verifyPartition(value) {
   }
   assert.ok(entry.steps.indexOf(receipt)<entry.steps.indexOf(upload),
     'Publish the completed role before its diagnostic upload can fail');
-  for (const step of Object.values(roleSteps)) assert.ok(entry.steps.indexOf(step)<entry.steps.indexOf(receipt));
+  for (const step of allRoleSteps) assert.ok(entry.steps.indexOf(step)<entry.steps.indexOf(receipt));
   for (const step of [...routine.map(name=>command(value,name)),command(value,'--suite all')]) {
     assert.ok(entry.steps.indexOf(step)<entry.steps.indexOf(drivers),'Preserve the routine checks’ original cache state');
   }
@@ -904,7 +916,7 @@ const cases=[
     const direct=findAdapter(changed,'direct-candidate');
     direct.run='# python3 -B tools/shared/test_direct.py is retired\n'+direct.run;
     for (const step of native(changed).steps) {
-      for (const [before,after] of [['shared_build','host_compiler'],['hosted_campaign_tools','host_runner'],['native_lifecycle','lifecycle_checks']]) {
+      for (const [before,after] of [['shared_build','host_compiler'],['hosted_campaign_tools','host_runner'],['native_lifecycle','lifecycle_checks'],['native_core_solver','core_solver_checks']]) {
         if(step.id===before)step.id=after;
         if(typeof step.if==='string')step.if=step.if.replaceAll(before,after);
         for (const [key,expression] of Object.entries(step.env || {})) {

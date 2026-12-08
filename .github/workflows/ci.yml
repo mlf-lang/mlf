@@ -482,6 +482,21 @@ jobs:
           MLF_PACKAGE_MANAGER="$toolset/mlfpkg" MLF_BUILD_RUNNER="$toolset/mlf-build-runner" "$toolset/mlfpkg" \
             --manifest testing/tools/mlf-package.json --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
             --build-dir "$PWD/.mlf-build/compiler-tests/lifecycle" --cache-dir "$PWD/.mlf-build/cache" --locked test --target lifecycle
+      - name: Run native core-solver suite with hosted tools
+        id: native_core_solver
+        if: ${{ !cancelled() && steps.shared_build.outcome == 'success' && steps.hosted_campaign_tools.outcome == 'success' && matrix.preparation == 'lifecycle' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          . tools/release/native-environment.sh
+          toolset="$PWD/.mlf-build/shared-ghc/bin"
+          export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
+          export MLF_TEST_WORK="$PWD/.mlf-build/compiler-tests/core-solver/work"
+          "$toolset/mlfpkg" --manifest "$PWD/tests/mlf-package.json" --compiler "$toolset/emlf" --runtime "$PWD/runtime/mlf_runtime.c" \
+            --build-dir "$PWD/.mlf-build/compiler-tests/core-solver/build" --cache-dir "$PWD/.mlf-build/cache" \
+            --timeout 600 --jobs 2 build --target core-solver
+          "$PWD/.mlf-build/compiler-tests/core-solver/build/bin/core-solver" \
+            --timeout 180 --report "$PWD/.mlf-build/compiler-tests/core-solver/core-solver.cases.jsonl"
       # backends-suite warms the content-addressed driver cache before any shard
       # starts; each shard still verifies or builds drivers from its O2 tools.
       - name: Prepare and cache verified hosted backend drivers
@@ -612,7 +627,7 @@ jobs:
           VERIFIED: >-
             ${{ (matrix.preparation == 'routine' && steps.routine_fixtures.outcome == 'success') ||
             (matrix.preparation == 'parity' && steps.hosted_parity.outcome == 'success') ||
-            (matrix.preparation == 'lifecycle' && steps.native_lifecycle.outcome == 'success') }}
+            (matrix.preparation == 'lifecycle' && steps.native_lifecycle.outcome == 'success' && steps.native_core_solver.outcome == 'success') }}
         run: |
           test "$VERIFIED" = true
           echo 'verified=passed' >> "$GITHUB_OUTPUT"
