@@ -205,6 +205,31 @@ try {
         $activeCase = $null
         Write-Output 'Windows native nursery poison/guard-page tests passed'
     }
+    if (Test-CaseSelected 'windows-runtime/oldgen') {
+        $activeCase = 'windows-runtime/oldgen'
+        Write-TestEvent @{start=$activeCase}
+        $oldgenExe = "$Output/runtime-oldgen.exe"
+        $oldgenArgs = @(
+            '-O2','-std=c11','-Wall','-Wextra','-Werror',
+            '-mno-incremental-linker-compatible','-Wl,--no-insert-timestamp',
+            "-I$root/runtime",
+            "$root/tests/native/runtime_oldgen.c",
+            '-o',$oldgenExe
+        )
+        $null = Invoke-ReleaseCommand $Clang $oldgenArgs "$Output/oldgen-build.log" $root
+        $oldgenLog = "$Output/oldgen-unit.log"
+        $text = Invoke-ReleaseCommand $oldgenExe @() $oldgenLog $Output
+        Assert-Release ($text -match 'ALL runtime_oldgen TESTS PASSED!') 'Missing standalone oldgen success marker'
+        $report.oldgen = @{
+            passed=$true
+            source_sha256=(Get-ReleaseHash "$root/tests/native/runtime_oldgen.c")
+            binary_sha256=(Get-ReleaseHash $oldgenExe)
+            log_sha256=(Get-ReleaseHash $oldgenLog)
+        }
+        Write-TestEvent @{id=$activeCase;status='pass';binary_sha256=$report.oldgen.binary_sha256}
+        $activeCase = $null
+        Write-Output 'Windows standalone precise old-gen unit tests passed'
+    }
     if (Test-CaseSelected 'windows-runtime/path-guards') {
         $activeCase = 'windows-runtime/path-guards'
         Write-TestEvent @{start=$activeCase}

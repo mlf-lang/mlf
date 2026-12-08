@@ -3,6 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -289,9 +290,9 @@ def compile_runtime_objects(clang, out_dir, dep_cflags, needed_profiles):
     return objects
 
 
-def link_test(clang, source_rel, profile, runtime_obj, out_dir, dep_cflags, dep_libs):
+def link_test(clang, source_rel, profile, runtime_obj, out_dir, dep_cflags, dep_libs, *, prefix=""):
     name = Path(source_rel).stem
-    binary = out_dir / "bin" / f"{name}_{profile}"
+    binary = out_dir / "bin" / f"{prefix}{name}_{profile}"
     binary.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         clang,
@@ -446,6 +447,132 @@ def run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     return checks
 
 
+def link_standalone_test(clang, source_rel, profile, out_dir):
+    name = Path(source_rel).stem
+    binary = out_dir / "bin" / f"{name}_{profile}"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        clang,
+        *BASE_CFLAGS,
+        *PROFILES[profile],
+        str(ROOT / source_rel),
+        "-o",
+        str(binary),
+    ]
+    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+    if res.returncode != 0:
+        raise RuntimeError(f"failed to compile standalone {source_rel} ({profile}):\n{res.stderr}")
+    return binary
+
+
+def load_parse_gc_stats():
+    mod_path = ROOT / "tools/performance/frozen-build/native.py"
+    spec = importlib.util.spec_from_file_location("mlf_frozen_build_native", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod.parse_gc_stats
+
+
+def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
+    checks = 0
+    parse_gc_stats = load_parse_gc_stats()
+    # 1. Standalone <gc/gc.h>-free engine unit tests across compact, o0, and asan-ubsan
+    for profile in ("compact", "o0", "asan-ubsan"):
+        standalone = link_standalone_test(clang, "tests/native/runtime_oldgen.c", profile, out_dir)
+        res = subprocess.run(
+            [str(standalone)],
+            capture_output=True,
+            text=True,
+            env=sanitize_env(profile, strip_gc=True),
+            timeout=120,
+        )
+        if res.returncode != 0 or "ALL runtime_oldgen TESTS PASSED!" not in res.stdout:
+            raise AssertionError(
+                f"runtime_oldgen [{profile}] failed: rc={res.returncode}\n"
+                f"stdout={res.stdout!r}\nstderr={res.stderr!r}"
+            )
+        checks += 1
+        if profile == "compact":
+            vres = subprocess.run(
+                [str(standalone)],
+                capture_output=True,
+                text=True,
+                env=sanitize_env(profile, overrides={"MLF_GC_VERIFY": "2"}, strip_gc=True),
+                timeout=120,
+            )
+            if vres.returncode != 0 or "ALL runtime_oldgen TESTS PASSED!" not in vres.stdout:
+                raise AssertionError(
+                    f"runtime_oldgen [{profile} MLF_GC_VERIFY=2] failed: rc={vres.returncode}\n"
+                    f"stdout={vres.stdout!r}\nstderr={vres.stderr!r}"
+                )
+            checks += 1
+            for flag, min_count in (("--stats-multi", 2), ("--stats-zero-gc", 1)):
+                sres = subprocess.run(
+                    [str(standalone), flag],
+                    capture_output=True,
+                    text=True,
+                    env=sanitize_env(profile, overrides={"GC_PRINT_STATS": "1"}, strip_gc=True),
+                    timeout=120,
+                )
+                if sres.returncode != 0:
+                    raise AssertionError(f"runtime_oldgen {flag} failed: {sres.returncode} {sres.stderr!r}")
+                parsed = parse_gc_stats(sres.stderr)
+                if not parsed or parsed["collection_count"] < min_count:
+                    raise AssertionError(f"runtime_oldgen {flag} GC_PRINT_STATS parse failed: {parsed} {sres.stderr!r}")
+                checks += 1
+
+    # 2. Full runtime_nursery under MLF_OLDGEN=0 rollback & GC_PRINT_STATS=1 contract
+    nursery_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs, prefix="oldgen_")
+    expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
+    for overrides in (
+        {"MLF_OLDGEN": "0", "MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
+        {"MLF_OLDGEN": "0", "MLF_NURSERY": "0"},
+    ):
+        run_probe(nursery_bin, [], "compact", expected_code=0, expected_out=expected_out, expected_err="", overrides=overrides)
+        checks += 1
+
+    stats_res = subprocess.run(
+        [str(nursery_bin)],
+        capture_output=True,
+        text=True,
+        env=sanitize_env("compact", overrides={"MLF_OLDGEN": "1", "GC_PRINT_STATS": "1"}, strip_gc=True),
+        timeout=120,
+    )
+    if stats_res.returncode != 0 or stats_res.stdout != expected_out:
+        raise AssertionError(f"runtime_nursery GC_PRINT_STATS failed: {stats_res.returncode} {stats_res.stdout!r} {stats_res.stderr!r}")
+    parsed = parse_gc_stats(stats_res.stderr)
+    if not parsed or parsed["collection_count"] < 1:
+        raise AssertionError(f"runtime_nursery GC_PRINT_STATS parse failed: {parsed} {stats_res.stderr!r}")
+    if "Initiating full world-stop collection" in stats_res.stderr:
+        raise AssertionError(f"unexpected BDWGC output under MLF_OLDGEN=1: {stats_res.stderr!r}")
+    checks += 1
+
+    # 3. 100k BIG_INTEGER + 2k SMALL_INT_TABLE->INT_TABLE finalizer LSan 0-leak stress
+    asan_nursery = link_test(clang, "tests/native/runtime_nursery.c", "asan-ubsan", runtime_objs["asan-ubsan"], out_dir, dep_cflags, dep_libs, prefix="oldgen_")
+    leak_env = sanitize_env("asan-ubsan", overrides={
+        "MLF_OLDGEN": "1",
+        "MLF_NURSERY": "0",
+        "MLF_OLDGEN_LEAK_TEST": "1",
+    }, strip_gc=True)
+    if platform.system() == "Linux":
+        leak_env["ASAN_OPTIONS"] = "detect_leaks=1:detect_stack_use_after_return=0:allow_user_segv_handler=1"
+    leak_res = subprocess.run(
+        [str(asan_nursery)],
+        capture_output=True,
+        text=True,
+        env=leak_env,
+        timeout=120,
+    )
+    if leak_res.returncode != 0 or "runtime oldgen leak stress:" not in leak_res.stdout or leak_res.stderr:
+        raise AssertionError(
+            f"runtime_nursery oldgen LSan 0-leak stress failed: rc={leak_res.returncode}\n"
+            f"stdout={leak_res.stdout!r}\nstderr={leak_res.stderr!r}"
+        )
+    checks += 1
+    return checks
+
+
 def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     checks = 0
     expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
@@ -549,6 +676,14 @@ CASES = [
         None,
     ),
     (
+        "native-runtime/oldgen",
+        "tests/native/runtime_oldgen.c",
+        ("compact", "o0", "asan-ubsan"),
+        None,
+        None,
+        None,
+    ),
+    (
         "native-runtime/byte-array-equal",
         "tests/native/runtime_byte_array_equal.c",
         ("compact", "debug", "asan-ubsan"),
@@ -616,6 +751,8 @@ def main():
                 checks = run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs)
             elif case_id == "native-runtime/nursery":
                 checks = run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs)
+            elif case_id == "native-runtime/oldgen":
+                checks = run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs)
             else:
                 checks = run_standard_modes(
                     clang, out_dir, dep_cflags, dep_libs, runtime_objs,

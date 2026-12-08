@@ -645,6 +645,7 @@ static NOINLINE size_t pin_all_blocks_and_allocate(void) {
         }
         MlfValue *pinned_ref = stack_pins[(size_t)i % pinned_n];
         list = mlf_constructor2(141, pinned_ref, list);
+        if (i == 1000) mlf_gc_collect();
     }
     g_roots[18] = list;
 
@@ -1441,9 +1442,152 @@ static NOINLINE void test19_abi_v9_bit3_displacement_and_compact_closures(void) 
     g_roots[26] = g_roots[27] = g_roots[28] = NULL;
 }
 
+/* --- Test 20: W4-3A P0-1 Weak-Prune of all 4 Nursery remset* vectors under VERIFY=2 --- */
+static NOINLINE void test20_create_dead_remset_owners(void) {
+    /* 1. Promote Old-Gen containers via Minor GC, then mutate them to point into Nursery. */
+    MlfValue *arr = mlf_st_new_array(mk_small(4), mk_small(0));
+    MlfValue *tbl_small = mlf_new_int_table();
+    MlfValue *tbl_wide = mlf_new_int_table();
+    MlfValue *hole = mlf_hole();
+    g_roots[20] = arr;
+    g_roots[21] = tbl_small;
+    g_roots[22] = tbl_wide;
+    g_roots[23] = hole;
+    arr = tbl_small = tbl_wide = hole = NULL;
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+    churn_nursery(1024);
+    scrub_stack_16kb();
+    mlf_nursery_collect_for_test();
+
+    /* Attach fresh Nursery pointers to promoted Old-Gen owners (populates remset & remset_tables). */
+    MlfValue *n_val1 = mlf_constructor1(201, mk_small(11));
+    MlfValue *n_val2 = mlf_string("dead-remset-nursery-str", 23);
+    MlfValue *n_val3 = mlf_constructor2(202, n_val1, n_val2);
+    mlf_st_write_array(g_roots[20], mk_small(0), n_val1);
+    mlf_write_int_table(g_roots[21], mk_small(7), mlf_integer("9223372036854775806"));
+    mlf_write_int_table(g_roots[22], mlf_integer("9223372036854775807"), mlf_integer("9223372036854775805"));
+    mlf_fill(g_roots[23], n_val3);
+
+    /* 2. Fresh oversized Old-Gen containers holding Nursery pointers (remset_fresh_old). */
+    MlfValue *wide = mlf_constructor_new(203, 180);
+    for (size_t i = 0; i < 180; ++i) {
+        wr_ptr_at(untag_val(wide), 24u + i * 8u, n_val1);
+    }
+    MlfValue *big_cl = mlf_closure_new(v9_compact_closure_cb, 180);
+    MlfEnv *big_env = (MlfEnv *)rd_ptr_at(untag_val(big_cl), 16);
+    for (size_t i = 0; i < 180; ++i) {
+        wr_ptr_at(big_env, 8u + i * 8u, n_val2);
+    }
+    MlfEnv *standalone_env = mlf_env_new(180);
+    for (size_t i = 0; i < 180; ++i) {
+        mlf_env_set(standalone_env, i, n_val3);
+    }
+    (void)mlf_closure(v9_zero_cap_cb, standalone_env);
+
+    /* Drop all static roots to the Old-Gen owners before returning. */
+    g_roots[20] = g_roots[21] = g_roots[22] = g_roots[23] = NULL;
+}
+
+static NOINLINE void test20_oldgen_weak_prune_remset_uaf_verify2(void) {
+    for (int round = 0; round < 6; ++round) {
+        test20_create_dead_remset_owners();
+        scrub_stack_16kb();
+        /* Major GC must weak-prune all dead Old-Gen owners BEFORE PROT_NONE sweep! */
+        mlf_gc_collect();
+        mlf_gc_collect();
+        /* Subsequent Minor GC iterates remset/remset_env/remset_tables/remset_fresh_old:
+         * any unpruned dead Old-Gen owner triggers immediate PROT_NONE SIGSEGV under VERIFY=2. */
+        MlfValue *sentinel = mlf_constructor2(204, mk_small(round), mlf_string("alive", 5));
+        g_roots[24] = sentinel;
+        sentinel = NULL;
+        scrub_stack_16kb();
+        mlf_nursery_collect_for_test();
+        churn_nursery(4096);
+        mlf_nursery_collect_for_test();
+        require(mlf_tag(g_roots[24]) == 204 && rd_small(mlf_field(g_roots[24], 0)) == round,
+                "weak-prune survivor corrupted");
+        g_roots[24] = NULL;
+    }
+}
+
+/* --- Test 21: W4-3A P1-1 Sweep-Time Finalizers (BIG_INTEGER GMP + SMALL_INT_TABLE->INT_TABLE) --- */
+static NOINLINE void test21_alloc_finalizable_batch(size_t big_count, size_t tbl_count) {
+    MlfValue *s_a = mlf_string("12345678901234567890123456789012345678901234567890", 50);
+    MlfValue *s_b = mlf_string("98765432109876543210987654321098765432109876543210", 50);
+    MlfValue *big_a = mlf_prim1(126, s_a); /* READ_INTEGER -> real GMP BIG_INTEGER */
+    MlfValue *big_b = mlf_prim1(126, s_b);
+    for (size_t i = 0; i < big_count; ++i) {
+        MlfValue *v = (i & 1u)
+            ? mlf_prim2(120, big_a, big_b) /* MUL_INTEGER (multi-limb GMP allocation) */
+            : mlf_prim2(118, big_a, big_b); /* ADD_INTEGER (GMP allocation) */
+        if (i == 0) require(mlf_truth(mlf_prim2(123, v, v)), "EQ_INTEGER sanity"); /* EQ_INTEGER */
+    }
+    MlfValue *wide_key = mlf_integer("9223372036854775807");
+    for (size_t i = 0; i < tbl_count; ++i) {
+        MlfValue *tbl = mlf_new_int_table();
+        for (int k = 0; k < 16; ++k) {
+            mlf_write_int_table(tbl, mk_small(k), mk_small(k * 3));
+        }
+        if (i & 1u) {
+            /* Upgrade SMALL_INT_TABLE -> INT_TABLE in-place to verify sweep-time v->tag dispatch. */
+            mlf_write_int_table(tbl, wide_key, mk_small(999));
+            require(rd_small(mlf_read_int_table(tbl, wide_key)) == 999,
+                    "upgraded INT_TABLE read mismatch");
+        } else {
+            require(rd_small(mlf_read_int_table(tbl, mk_small(5))) == 15,
+                    "SMALL_INT_TABLE read mismatch");
+        }
+    }
+}
+
+static NOINLINE void test21_oldgen_finalizers_bigint_and_khash_upgrade(int full_leak_stress) {
+    size_t big_count = full_leak_stress ? 100000u : 4000u;
+    size_t tbl_count = full_leak_stress ? 2000u : 400u;
+    test21_alloc_finalizable_batch(big_count, tbl_count);
+    scrub_stack_16kb();
+    mlf_gc_collect();
+    scrub_stack_16kb();
+    mlf_gc_collect();
+    if (mlf_gc_is_oldgen_active()) {
+        size_t live = mlf_gc_live_bytes();
+        require(live < 1024u * 1024u, "finalized BIG_INTEGER / INT_TABLE objects were not swept");
+    }
+}
+
+/* --- Test 22: Static .data Non-ASCII STRING literal lazy indices across VERIFY=2 --- */
+static struct {
+    _Alignas(16) int32_t tag;
+    int32_t padding;
+    uint64_t length;
+    const unsigned char *bytes;
+    size_t *indices;
+} test22_dense_lit = { 8, 0, 6, (const unsigned char *)"\xce\xbb\xf0\x9f\x98\x80", NULL },
+  test22_sparse_lit = { 8, 0, 32, (const unsigned char *)"012345678901234567890123456789\xce\xbb", NULL };
+
+static NOINLINE void test22_oldgen_static_unicode_string_indices_verify2(void) {
+    MlfValue *dense = (MlfValue *)((char *)&test22_dense_lit + 8);
+    MlfValue *sparse = (MlfValue *)((char *)&test22_sparse_lit + 8);
+    for (int pass = 0; pass < 3; ++pass) {
+        require(rd_small(mlf_string_length(dense)) == 2, "static dense Unicode length");
+        require(rd_small(mlf_string_code_at(dense, mk_small(0))) == 955, "static dense scalar 0");
+        require(rd_small(mlf_string_code_at(dense, mk_small(1))) == 128512, "static dense scalar 1");
+        require(rd_small(mlf_string_length(sparse)) == 31, "static sparse Unicode length");
+        require(rd_small(mlf_string_code_at(sparse, mk_small(30))) == 955, "static sparse scalar 30");
+        scrub_stack_16kb();
+        mlf_gc_collect();
+    }
+}
+
 int main(void) {
     mlf_require_runtime_v9_abi();
     mlf_register_roots(&g_roots[0], &g_roots[32]);
+    const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
+    if (leak_env && leak_env[0] == '1') {
+        test21_oldgen_finalizers_bigint_and_khash_upgrade(1);
+        puts("runtime oldgen leak stress: 100k BIG_INTEGER and 2k table upgrades finalized cleanly");
+        return 0;
+    }
     test1_deep_list();
     test2_env_and_rodata();
     test3_st_array_and_freeze();
@@ -1463,6 +1607,9 @@ int main(void) {
     test17_string_static_inline_promotion_and_io();
     test18_uninit_tail_zero_and_prefetch_ring();
     test19_abi_v9_bit3_displacement_and_compact_closures();
+    test20_oldgen_weak_prune_remset_uaf_verify2();
+    test21_oldgen_finalizers_bigint_and_khash_upgrade(0);
+    test22_oldgen_static_unicode_string_indices_verify2();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
