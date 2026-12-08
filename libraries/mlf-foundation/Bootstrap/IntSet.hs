@@ -54,16 +54,16 @@ module Bootstrap.IntSet where {
     else let { count = popCountInt bits } in
       seq prefix (seq count (IntSetTip count prefix bits));
   node :: Int -> IntSetTree -> IntSetTree -> IntSetTree;
-  node prefix left right = let { count = sizeTree left + sizeTree right } in
-    seq count (seq prefix (seq left (seq right (IntSetBin count prefix left right))));
+  node prefix left right = seq left (seq right (seq prefix (let { count = sizeTree left + sizeTree right } in
+    seq count (IntSetBin count prefix left right))));
   bin :: Int -> IntSetTree -> IntSetTree -> IntSetTree;
-  bin prefix left right = case left of {
+  bin prefix left right = seq left (seq right (case left of {
     IntSetNil -> right;
     _ -> case right of { IntSetNil -> left; _ -> node prefix left right }
-  };
+  }));
   link :: Int -> IntSetTree -> Int -> IntSetTree -> IntSetTree;
-  link a left b right = let { prefix = P.mask a (P.branchMask a b) } in
-    if P.left a prefix then node prefix left right else node prefix right left;
+  link a left b right = seq left (seq right (let { prefix = P.mask a (P.branchMask a b) } in
+    if P.left a prefix then node prefix left right else node prefix right left));
   wrap :: IntSetTree -> IntSet;
   wrap tree = seq tree (IntSet tree);
   empty :: IntSet;
@@ -75,15 +75,21 @@ module Bootstrap.IntSet where {
   size :: IntSet -> Int;
   size (IntSet tree) = sizeTree tree;
   memberTree :: Int -> IntSetTree -> Bool;
-  memberTree key tree = case tree of {
+  memberTree key tree = seq key (case tree of {
     IntSetNil -> False;
     IntSetTip count prefix bits ->
       P.prefixOf key == prefix && andInt bits (P.bitmapOf key) /= 0;
     IntSetBin count prefix left right ->
       if P.left key prefix then memberTree key left else memberTree key right
-  };
+  });
   member :: Int -> IntSet -> Bool;
-  member key (IntSet tree) = memberTree key tree;
+  member key (IntSet tree) = case tree of {
+    IntSetNil -> False;
+    IntSetTip _ prefix bits ->
+      P.prefixOf key == prefix && andInt bits (P.bitmapOf key) /= 0;
+    IntSetBin _ prefix left right ->
+      if P.left key prefix then memberTree key left else memberTree key right
+  };
   notMember :: Int -> IntSet -> Bool;
   notMember key tree = L.not (member key tree);
   insertBM :: Int -> Int -> IntSetTree -> IntSetTree;
