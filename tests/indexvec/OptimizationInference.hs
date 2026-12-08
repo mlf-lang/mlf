@@ -301,6 +301,23 @@ denseValidationTreeChecks = do
          (0, bot (T.Just (-1))),
          (1, arr 2 0 (T.Just (-1))),
          (2, bot (T.Just 1))]) IM.empty 3
+      forgeCount count table = case table of
+        T.IntMap T.IntMapNil -> table
+        T.IntMap (T.IntMapTip key value) -> T.IntMap (T.IntMapBin count (key + 1) (T.IntMapTip key value) T.IntMapNil)
+        T.IntMap (T.IntMapBin _ prefix left right) -> T.IntMap (T.IntMapBin count prefix left right)
+      -- Valid 7-node graph whose IntMapBin root header count is forged to 70.
+      forgedValidNodes = forgeCount 70 (IM.fromList
+        [(0, gen 1 T.Nothing),
+         (1, arr 2 3 (T.Just 0)),
+         (2, bot (T.Just 1)),
+         (3, bot (T.Just 1)),
+         (4, bot (T.Just 0)),
+         (5, bot (T.Just 0)),
+         (6, bot (T.Just 0))])
+      forgedValid = G.mkGraph forgedValidNodes IM.empty 7
+      -- Cyclic 4-node graph (only 2 nodes reachable from root 0) whose IntMapBin
+      -- root header count is forged down to 2 to match the reachable count.
+      forgedCyclic = G.mkGraph (forgeCount 2 (G.nodes cyclicBinding)) IM.empty 4
   check "graph/dense-bounds-selected-for-signed-dense-graph" (Just (-2, 2))
     (case G.denseBounds signedDense of { T.Just pair -> Just pair; T.Nothing -> Nothing })
   check "graph/dense-zero-roots-precedes-missing-binder"
@@ -314,6 +331,9 @@ denseValidationTreeChecks = do
   check "graph/dense-signed-valid-matches-sparse"
     (diagnostic (G.validateSparse signedDense)) (diagnostic (G.validateGraph signedDense))
   check "graph/dense-signed-valid-succeeds" Nothing (diagnostic (G.validateGraph signedDense))
+  check "graph/dense-forged-count-valid-succeeds" Nothing (diagnostic (G.validateGraph forgedValid))
+  check "graph/dense-forged-count-cyclic-rejected"
+    (Just "cyclic binding tree") (diagnostic (G.validateGraph forgedCyclic))
   check "graph/export-counter-valid-empty" True (G.exportCounterValid (G.mkGraph IM.empty IM.empty minBound))
   check "graph/export-counter-valid-signed-boundary" True
     (G.exportCounterValid (G.mkGraph (IM.fromList [(-10, bot T.Nothing), (4, bot T.Nothing)]) (IM.singleton (-1) 4) 5))

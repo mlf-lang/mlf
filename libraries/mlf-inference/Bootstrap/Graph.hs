@@ -927,9 +927,9 @@ module Bootstrap.Graph where {
   };
   denseValidateBindingTreeOf :: forall s. DenseValidation s -> DenseRoots -> IntMapTree Node -> ST s (Either String ());
   denseValidateBindingTreeOf state roots tree = case roots of {
-    DenseOneRoot root -> ST.bindE (denseValidateDescendantsTree state tree) (\_ ->
+    DenseOneRoot root -> ST.bindE (denseValidateDescendantsTree state tree) (\size ->
       stBind (denseBindingVisit state root 0) (\count ->
-        if count == IM.sizeTree tree
+        if count == size
         then ST.pureE ()
         else ST.failE "cyclic binding tree"));
     _ -> ST.failE "graph must have one binding root"
@@ -3157,27 +3157,29 @@ module Bootstrap.Graph where {
   });
   denseLoadValidation :: forall s. Int -> STArray s (IntMapTree Node) -> IntMapTree Node -> ST s ();
   denseLoadValidation low table tree = stBind (denseLoadValidationTree low table DenseNoRoot tree) (\_ -> stReturn ());
-  -- Populate the local reverse index while checking binders in signed ascending
-  -- key order, matching denseValidateDescendants on IM.toList without allocating
-  -- an intermediate entry list.
-  denseValidateDescendantsTree :: forall s. DenseValidation s -> IntMapTree Node -> ST s (Either String ());
+  -- Populate the local reverse index and count actual leaves while checking
+  -- binders in signed ascending key order, matching denseValidateDescendants
+  -- on IM.toList without allocating an intermediate entry list or trusting
+  -- cached IntMapBin counts.
+  denseValidateDescendantsTree :: forall s. DenseValidation s -> IntMapTree Node -> ST s (Either String Int);
   denseValidateDescendantsTree state tree = case state of {
     DenseValidation _ low _ _ descendants _ _ _ _ _ -> let {
-      visit subtree = case subtree of {
-        IntMapNil -> ST.pureE ();
-        IntMapTip n node -> case binder node of {
-          Nothing -> ST.pureE ();
+      visit count subtree = seq count (case subtree of {
+        IntMapNil -> ST.pureE count;
+        IntMapTip n node -> let { next = count + 1 } in case binder node of {
+          Nothing -> seq next (ST.pureE next);
           Just parent -> stBind (denseGetNode state parent) (\found -> case found of {
             Nothing -> ST.failE "missing binder";
             Just _ -> stBind (readDense low descendants parent) (\previous ->
-              stBind (writeDense low descendants parent ((:) n previous)) (\_ -> ST.pureE ()))
+              stBind (writeDense low descendants parent ((:) n previous)) (\_ ->
+                seq next (ST.pureE next)))
           })
         };
         IntMapBin _ prefix left right -> let {
-          step first second = ST.bindE (visit first) (\_ -> visit second)
+          step first second = ST.bindE (visit count first) (\mid -> visit mid second)
         } in if IT.signBranch prefix then step right left else step left right
-      }
-    } in visit tree
+      })
+    } in visit 0 tree
   };
   denseCheckBinders :: forall s. DenseValidation s ->
                                  [] ((,) Int Node) -> ST s (Either String ());
