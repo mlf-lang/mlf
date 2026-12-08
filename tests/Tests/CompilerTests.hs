@@ -613,14 +613,26 @@ module Tests.CompilerTests where {
   aggregateCore c full entries targets inventory =
     do {
       saved <- J.read (report c);
+      contract <- J.read (root c ++ "/tests/golden/core-registry-contract.json");
+      expectedCases <-
+        case Coverage.registryProjection contract CorePartitions.familyNames of {
+          Left error -> O.fatal error;
+          Right rows -> return rows
+        };
       let {
         identities = S.map Catalog.identity entries;
+        contractCases = J.values (J.get "cases" contract);
+        expectedIds = S.map (J.getText "id" "") expectedCases;
         caseIds = S.concatMap
           (\target -> J.getStrings "framework_case_ids" (J.get target (J.get "suites" saved)))
-          targets
+          targets;
+        actualIdSet = Set.fromList compareString caseIds
       };
       O.require (S.not (S.null caseIds) && Catalog.unique caseIds &&
-                 (S.not full || S.length caseIds == 759))
+                 (S.not full ||
+                  (S.length expectedCases == S.length contractCases &&
+                   S.length caseIds == S.length expectedIds &&
+                   S.all (\expected -> Set.member compareString expected actualIdSet) expectedIds)))
         "Core physical registries did not form the reviewed case inventory";
       pieces <-
         S.mapM
