@@ -84,6 +84,21 @@ digests. Warm cache inventory hashing occurs outside the timed command.
 The [first Linux split baseline](evidence/split-baseline-1da49d32.json) records one
 frozen-103 pair and a separate cold/warm two-tool measurement.
 
+### Current compiler at `e2fff438`
+
+The December 9 [split measurements and checked-crate profiles](evidence/split-current-e2fff438.json)
+use the 108-module projection of `e2fff438` for both producers. The hosted
+compiler took 144.90 s versus 111.60 s for GHC (1.298×). The native compiler
+took 252.73 s versus 110.79 s for GHC (2.281×). These are geometric means
+of two MLF runs per lane and the GHC controls spanning each pair. All four
+MLF runs inferred 8,081 groups from empty target caches and linked identical
+executables. Maximum sampled process-tree RSS was 1.28 GiB for hosted MLF
+and 3.20 GiB for native MLF.
+
+The two-tool producer build and the separate 25-module `mlf-crates` profiles
+are excluded from these times. The profiles cover checked artifact production.
+They do not measure LLVM generation or linking.
+
 ## Historical endpoints
 
 Follow-up: the [2026-11-02 UTF-8 host fix](../llvm-memory/README.md) resolves the
