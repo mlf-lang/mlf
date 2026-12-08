@@ -59,6 +59,7 @@ module Bootstrap.Standalone where {
   normalizeWithProfile syntax = normalizeRoot syntax True;
   normalizeDemanded :: PreludeMode -> SProgram -> Either String (Maybe ((,,) (Set String) SProgram (Map String String)));
   normalizeDemanded = normalizeWithScope False;
+  normalizeDemandedWithProfile syntax = normalizeRoot syntax False;
   -- Additive opt-in seam: the ordinary path still supplies its original names
   -- and binds the original builtin values below. No checked result is invented.
   data RewrittenRoot = RewrittenRoot Scope SProgram Bool SProgram;
