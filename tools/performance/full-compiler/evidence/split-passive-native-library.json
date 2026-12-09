@@ -1,0 +1,339 @@
+{
+  "issue": 67,
+  "producer": "a6314b52a26606a23b276b3dd127822632b57773",
+  "target": "Unmodified native emlf and mlfpkg built from the Linux spawn producer sources; the two-tool setup is a separate workload from the final single-emlf comparison.",
+  "scope": "Externally sampled one 25-module mlf-crates library-llvm worker in the ordinary cold split. Use these instruction-pointer counts to locate work. They do not measure inclusive time or a before/after speedup.",
+  "procedure": [
+    "Reproduce the unsampled hosted two-tool cold split from split-native-source-profile.json. Use the resulting native compiler and native manager directly to rebuild both on the identical source manifest, runner and runtime. Run one CPU, Clang 18 -O2 and empty target caches.",
+    "Prefix the entire split_run.py invocation with perf record -F 399 -e cpu-clock:u -o cpu.data --. Independently watch /proc for the actual compiler PID running build --emit library-llvm on the mlf-crates native request. Require that its executable digest and affinity match the expected native producer.",
+    "Check the build report, both product and all retained-library IR digests, cache and inference decisions against the unsampled hosted setup before attributing samples. Decode only that PID with perf script --pid PID -F ip,sym,symoff,dso and the verified symbol ranges described in split-launch-controls.json.",
+    "For the six matching emitting units, associate only uniquely decoded source hints from split-native-source-profile.json with mlf.worker, mlf.result and mlf.st.worker. Other local and external instructions remain unattributed. Counts by source and runtime function use the same denominator."
+  ],
+  "inputs": {
+    "ordinary_setup_report": "45de1b9d56f70c35ba835c70b7c3df8f8581cd6de1d64f63d83f0c33132a88c8",
+    "sampled_report": "b947831a4e5262169dbfe842f62a4b7e0c388ec26874cff8ef5755ea2763b4c4",
+    "parsed_report_copy_sha256": "8e9494f29932171d0a641da3aa0402db3baac534f44c1036167a39c946c2250b",
+    "sample_trace": "b9220b69ce443408dab6e8b4e70699340635013d2004dfd07ea7e3cd38030eed",
+    "symbol_index": "2529e574d10311fb1c2aa373d5abf59681a5b5e51b5b97ae20b3a2178cfc8819",
+    "tools": {
+      "compiler": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+      "manager": "229bdb5d91c32a1d9de4cbd943e6a1f4aea5f063d1b4d3926621605e7fae7160",
+      "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+      "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+      "runtime": "1b01764e5b0c015be4ffc86f2e98230d35b107465c7d32824bec716ae6884001"
+    },
+    "products": {
+      "emlf": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+      "mlfpkg": "229bdb5d91c32a1d9de4cbd943e6a1f4aea5f063d1b4d3926621605e7fae7160"
+    },
+    "library_llvm": {
+      "mlf-interpreter": "17bb36ea5929e5b041906bd93b973ad37c0e73cfdbadcd5297f024e557a6643e",
+      "mlf-package-core": "4b878a5fdbd2fa188584e91dc56bab938144ce2443676be0936e3ca40bdb3619",
+      "mlf-crates": "8368babb69a20e789b45f23a2be1794e7ee7043492dfb7b0c0c0a905c5a62515",
+      "mlf-llvm": "6acf4f76c2cc3aa0a957383452574da9a9253716c2a52094140721937e34b56a",
+      "mlf-inference": "dbf117a66f65f0b289cadf5ab53effeb70f0a5fe3439f45b680bba6132db25fc",
+      "mlf-xmlf": "5619c0cf277d55d5cf4eff4202ff00c58f16a753ef800668f88218fbf65a9364",
+      "mlf-frontend": "d70627e9a32ce59e7babea70956d6e1ba40e82b73f7495941772b68d2d633c60",
+      "mlf-language-core": "dfb90b743bc4c096ad185f3a2cb7f4752cec64b030fa32aebb68d1e9076ac100",
+      "mlf-foundation": "e0355897bb331ddb73dd39b720805fe31b1c0953f4284c6b9502eaf8c9af9f31"
+    },
+    "selected_spec": "2523b717a0a8edc3d8dec57fec99bcffdfbba167f77be7b9a2ff619fcb67a751",
+    "selected_request": "3a28bdef124280b8545b646a34d0e7c6448540d2eb047be468d6a3f266bbed10"
+  },
+  "scheduler": {
+    "schedule": "split",
+    "link_mode": "native",
+    "decisions": [
+      {
+        "stage": "check",
+        "mode": "source",
+        "count": 9
+      },
+      {
+        "stage": "link",
+        "mode": "ir",
+        "count": 2
+      },
+      {
+        "stage": "link",
+        "mode": "native",
+        "count": 17
+      }
+    ],
+    "queries": {
+      "group_count": 8179,
+      "inferred_groups": 8179,
+      "reused_groups": 0
+    },
+    "cache_hits": 0,
+    "cache_lookups": 29
+  },
+  "samples": {
+    "total": 26919,
+    "external": 897,
+    "matched_symbol_anchors": 827,
+    "unresolved_before_mapping": 12714,
+    "recovered": 11810,
+    "qualified": 4668,
+    "runtime": [
+      [
+        "old_trace_obj_hook",
+        4348
+      ],
+      [
+        "evacuate_value_ptr",
+        1093
+      ],
+      [
+        "trace_value_slot",
+        802
+      ],
+      [
+        "force",
+        597
+      ],
+      [
+        "value_uninit",
+        469
+      ],
+      [
+        "nursery_minor_gc_impl",
+        452
+      ],
+      [
+        "mlf_apply1",
+        360
+      ],
+      [
+        "nursery_promote_obj",
+        329
+      ],
+      [
+        "trace_value_common",
+        314
+      ],
+      [
+        "old_trace_item",
+        308
+      ],
+      [
+        "primitive_result",
+        233
+      ],
+      [
+        "compare_string",
+        231
+      ],
+      [
+        "mlf_apply2",
+        217
+      ],
+      [
+        "apply_forced",
+        208
+      ],
+      [
+        "old_refill_pool",
+        173
+      ],
+      [
+        "old_collect_internal",
+        169
+      ],
+      [
+        "mlf_env_new",
+        159
+      ],
+      [
+        "mlf_run",
+        145
+      ],
+      [
+        "expect_value",
+        126
+      ],
+      [
+        "nursery_acquire_block",
+        120
+      ],
+      [
+        "run_st",
+        118
+      ],
+      [
+        "integer_binary",
+        114
+      ],
+      [
+        "pf_process_one",
+        110
+      ],
+      [
+        "string_indices",
+        108
+      ]
+    ],
+    "source": [
+      [
+        "Bootstrap.IntMap.lookupTree",
+        762
+      ],
+      [
+        "Bootstrap.Separate.canonicalFingerprintBlockLoop",
+        200
+      ],
+      [
+        "Bootstrap.Bitstream.keyLookup",
+        176
+      ],
+      [
+        "Bootstrap.IntMap.lookup",
+        151
+      ],
+      [
+        "Bootstrap.IntMap.node",
+        131
+      ],
+      [
+        "Bootstrap.Map.mapWithKey",
+        124
+      ],
+      [
+        "Bootstrap.IntMap.memberTree",
+        103
+      ],
+      [
+        "Bootstrap.IntMap.unionTree",
+        103
+      ],
+      [
+        "Bootstrap.IntMap.insertTree",
+        82
+      ],
+      [
+        "Bootstrap.Std.map",
+        81
+      ],
+      [
+        "Bootstrap.IntMap.insertWithTree",
+        79
+      ],
+      [
+        "Bootstrap.IntMap.alterTree",
+        79
+      ],
+      [
+        "Bootstrap.Map.balance",
+        72
+      ],
+      [
+        "Bootstrap.IntTree.nomatch",
+        72
+      ],
+      [
+        "Bootstrap.Map.lookup",
+        56
+      ],
+      [
+        "Bootstrap.Graph.children",
+        56
+      ],
+      [
+        "Bootstrap.Bitstream.planOne",
+        45
+      ],
+      [
+        "Bootstrap.Bitstream.planEntry",
+        44
+      ],
+      [
+        "Bootstrap.Map.insertWith",
+        42
+      ],
+      [
+        "Bootstrap.Bitstream.packedEntry",
+        42
+      ],
+      [
+        "Bootstrap.IntMap.member",
+        39
+      ],
+      [
+        "Bootstrap.Bitstream.advancePlan",
+        39
+      ],
+      [
+        "Bootstrap.X.Type.alphaIn",
+        39
+      ],
+      [
+        "Bootstrap.Data.identifierTailLoop",
+        38
+      ],
+      [
+        "Bootstrap.IntSet.insertBM",
+        33
+      ],
+      [
+        "Bootstrap.Graph.denseKindTree",
+        33
+      ],
+      [
+        "Bootstrap.Std.compareList",
+        32
+      ],
+      [
+        "Bootstrap.IntMap.deleteTree",
+        31
+      ],
+      [
+        "Bootstrap.Bitstream.planId",
+        30
+      ],
+      [
+        "Bootstrap.Bitstream.tryAtom",
+        30
+      ],
+      [
+        "Bootstrap.X.Type.closedKindIn",
+        30
+      ],
+      [
+        "Bootstrap.IntMap.disjointTree",
+        29
+      ]
+    ]
+  },
+  "emitting_units": {
+    "mlf-foundation": {
+      "log_sha256": "41e919bf8924facdf383deef461cc67740c7eba9d4f47d9f665bcf706dd3d6bc",
+      "llvm_sha256": "e0355897bb331ddb73dd39b720805fe31b1c0953f4284c6b9502eaf8c9af9f31",
+      "qualified_samples": 2583
+    },
+    "mlf-crates": {
+      "log_sha256": "7fbc837fd5bed19df2ea0c14db56b1055a2c90993919318ad5b83c4ec9d1c1c3",
+      "llvm_sha256": "8368babb69a20e789b45f23a2be1794e7ee7043492dfb7b0c0c0a905c5a62515",
+      "qualified_samples": 1134
+    },
+    "mlf-inference": {
+      "log_sha256": "3df23109897c051fcf1eb6a663e162e5e4e5fe2fe204361f7c1101c2e3f60735",
+      "llvm_sha256": "dbf117a66f65f0b289cadf5ab53effeb70f0a5fe3439f45b680bba6132db25fc",
+      "qualified_samples": 542
+    },
+    "mlf-xmlf": {
+      "log_sha256": "bb18022da34f5c2defdc478da2b52b9605a8b1e96f5d232782ff2751c79daaeb",
+      "llvm_sha256": "5619c0cf277d55d5cf4eff4202ff00c58f16a753ef800668f88218fbf65a9364",
+      "qualified_samples": 260
+    },
+    "mlf-language-core": {
+      "log_sha256": "ee3253350ac7dd7ab8da47c5b05ac4aead5a12be9b2b6e34bebfafbaa1a74918",
+      "llvm_sha256": "dfb90b743bc4c096ad185f3a2cb7f4752cec64b030fa32aebb68d1e9076ac100",
+      "qualified_samples": 82
+    },
+    "mlf-frontend": {
+      "log_sha256": "ee99c5dd28c0de2c14cd72243f0c9b8215ceb43da352318e2a5bde48c025e8dc",
+      "llvm_sha256": "d70627e9a32ce59e7babea70956d6e1ba40e82b73f7495941772b68d2d633c60",
+      "qualified_samples": 67
+    }
+  }
+}

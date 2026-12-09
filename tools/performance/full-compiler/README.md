@@ -169,6 +169,22 @@ executables as their paired parents. The integrated source also passed the
 registered checks, the cold and warm two-tool build, and all 17 language
 controls with each producer.
 
+### CPU samples during a production native library build
+
+The [native library profile](evidence/split-passive-native-library.json)
+records 26,919 user-mode CPU samples from the compiler process that built
+the 25-module `mlf-crates` library. Linux `perf` observed the split
+scheduler and its children from outside. Both native tools rebuilt to
+identical bytes, and all nine library LLVM digests matched the hosted
+setup. The scheduler used 17 native and two checked-IR link dependencies.
+
+The old-generation object tracer accounts for 4,348 direct samples.
+Of the 4,668 samples assigned to qualified generated source names,
+762 landed in `Bootstrap.IntMap.lookupTree`. The receipt records the
+unattributed portion and the procedure for matching symbols. These
+samples locate work within one process. They do not provide a cold-build
+time comparison.
+
 ### Clang phases on retained LLVM modules
 
 The [Clang phase receipt](evidence/split-clang-phases.json) covers the ten
