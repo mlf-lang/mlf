@@ -169,6 +169,24 @@ executables as their paired parents. The integrated source also passed the
 registered checks, the cold and warm two-tool build, and all 17 language
 controls with each producer.
 
+### Clang phases on retained LLVM modules
+
+The [Clang phase receipt](evidence/split-clang-phases.json) covers the ten
+LLVM objects linked into the native compiler. Both diagnostic replays
+reproduced every original object byte for byte. Each trace lists nested
+Clang pass totals, which cannot be added together. LLVM GlobalDCE removed
+zero of the 70,812 function definitions in these modules.
+
+To replay a completed Linux split build, keep its cache and build report.
+The tool accepts a relocated cache. Repeat `--job` to select individual
+jobs when the report includes more than one executable.
+
+```sh
+taskset -c "$CPU" python3 -B tools/performance/full-compiler/clang_split_phases.py \
+  --report "$BUILD/build-report.json" --cache "$CACHE" --clang "$CLANG" \
+  --opt "$LLVM_OPT" --output "$OUTPUT/clang-phases.json"
+```
+
 ### Allocation requests in the native compiler
 
 The [allocation counts](evidence/split-native-allocation-profile.json) cover
