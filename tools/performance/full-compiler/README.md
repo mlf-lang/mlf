@@ -225,6 +225,8 @@ These [matched measurements](evidence/split-resolved-graph-history.json) use [th
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 103 | 13751c08c8 | hosted | 84.97 | 103.72 | 1.2207 | 723.3 | 1330.9 |
 | 103 | 13751c08c8 | native | 84.49 | 179.62 | 2.1258 | 1757.9 | 2138.7 |
+| 108 | 67261eb15c | hosted | 99.71 | 122.63 | 1.2299 | 814.7 | 1036.5 |
+| 108 | 67261eb15c | native | 95.18 | 191.40 | 2.0110 | 1820.1 | 2262.5 |
 
 The current complete target at e2fff438 has its own comparison below. The [earlier historical data](evidence/split-published-history.json) retains the identity of its previous compiler.
 <!-- historical-resolved-graph-end -->
