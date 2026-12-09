@@ -1,0 +1,622 @@
+{
+  "issue": 67,
+  "scope": "Linux read syscall results in the root package manager and its threads. Untraced memory mappings, physical I/O, and child processes are excluded. No traced time is used in a speed or memory comparison.",
+  "producer_source": "95cd9f1eed198a19c9d6c63c24a5fbd318888dd5",
+  "private_producer": "b29b72678a80b4e54b40b87b128bfdec57ccddc9",
+  "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+  "syscalls": "open,openat,openat2,read,pread64,readv,preadv,preadv2,clone,clone3,fork,vfork,execve,execveat",
+  "analyzer_sha256": "7be8727f9f6097eb9281f2441a7a75851a0876e1217566addf55806fcca339f4",
+  "regressions_sha256": "c00b0990a2ef4f73d464ca06b89b6bd5db60de6464a6b09f1947f04b9560e044",
+  "lanes": {
+    "hosted": {
+      "manager_sha256": "e5ade85656dbbd42c49d86187b0f2f7e9c61e109bf979ee8ac93cd4aa54ecdde",
+      "compiler_sha256": "28a452c3ccf37b4efbe564703fc7c0d24970bdf19bbe490ba29c88c084237a5f",
+      "runner_sha256": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+      "strace_sha256": "28f957c227012de0b18d1bd7fff2d396cb693ea60ed8013be68de071e84b5001",
+      "product_sha256": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd",
+      "process_thread_control": {
+        "manager_threads": 2,
+        "traced_tasks": 3,
+        "window_bytes": 34,
+        "reopened_paths": 1
+      },
+      "phases": {
+        "cold": {
+          "all_read_opens": 6001,
+          "all_fd_reads": 31386,
+          "all_returned_bytes": 846331538,
+          "project_paths": 465,
+          "project_reopened_paths": 277,
+          "project_bytes": 757082990,
+          "groups": {
+            "cache / (no extension)": {
+              "paths": 28,
+              "opens": 28,
+              "reads": 1348,
+              "bytes": 87727104
+            },
+            "cache / .json": {
+              "paths": 135,
+              "opens": 230,
+              "reads": 1286,
+              "bytes": 54619190
+            },
+            "cache / .ll": {
+              "paths": 15,
+              "opens": 15,
+              "reads": 3163,
+              "bytes": 204892952
+            },
+            "cache / .mlfci": {
+              "paths": 23,
+              "opens": 162,
+              "reads": 787,
+              "bytes": 23701978
+            },
+            "cache / .mlfco": {
+              "paths": 23,
+              "opens": 93,
+              "reads": 1439,
+              "bytes": 90995823
+            },
+            "cache / .o": {
+              "paths": 22,
+              "opens": 40,
+              "reads": 1572,
+              "bytes": 96426976
+            },
+            "cache / .queries": {
+              "paths": 20,
+              "opens": 30,
+              "reads": 234,
+              "bytes": 10240452
+            },
+            "products / (no extension)": {
+              "paths": 2,
+              "opens": 2,
+              "reads": 337,
+              "bytes": 21931776
+            },
+            "products / .bin": {
+              "paths": 1,
+              "opens": 2,
+              "reads": 6,
+              "bytes": 27228
+            },
+            "products / .json": {
+              "paths": 27,
+              "opens": 29,
+              "reads": 90,
+              "bytes": 1213709
+            },
+            "products / .ll": {
+              "paths": 1,
+              "opens": 1,
+              "reads": 2,
+              "bytes": 563
+            },
+            "products / .out": {
+              "paths": 17,
+              "opens": 42,
+              "reads": 84,
+              "bytes": 6407
+            },
+            "products / .stdout": {
+              "paths": 12,
+              "opens": 12,
+              "reads": 12,
+              "bytes": 0
+            },
+            "runtime-source / .c": {
+              "paths": 4,
+              "opens": 8,
+              "reads": 30,
+              "bytes": 625890
+            },
+            "runtime-source / .h": {
+              "paths": 15,
+              "opens": 30,
+              "reads": 92,
+              "bytes": 396430
+            },
+            "target / .hs": {
+              "paths": 108,
+              "opens": 580,
+              "reads": 2432,
+              "bytes": 50469700
+            },
+            "target / .json": {
+              "paths": 10,
+              "opens": 40,
+              "reads": 110,
+              "bytes": 42012
+            },
+            "tools / (no extension)": {
+              "paths": 2,
+              "opens": 4,
+              "reads": 1746,
+              "bytes": 113764800
+            }
+          },
+          "trace_manifest_sha256": "b566c40e6725d5e2e6d6198036eb6b24f5cc5f18f05f58f3ab3b0b1b3971c60f",
+          "package_report_sha256": "4f166744ca7a23746a4fdc6bea3abed2ab702a80d6f284aa0b0ab88b02a7fd91",
+          "traced_tasks": 571,
+          "manager_threads": 2,
+          "archive_sha256": "888b344949e66e1ce7a023c89090c6e67bcb2979d344c38679166d86b91399ae",
+          "archive_bytes": 1003422,
+          "cache_lookups": 24,
+          "cache_hits": 0,
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        },
+        "warm": {
+          "all_read_opens": 5690,
+          "all_fd_reads": 26370,
+          "all_returned_bytes": 646484125,
+          "project_paths": 314,
+          "project_reopened_paths": 268,
+          "project_bytes": 557247745,
+          "groups": {
+            "cache / (no extension)": {
+              "paths": 17,
+              "opens": 19,
+              "reads": 1348,
+              "bytes": 87727104
+            },
+            "cache / .json": {
+              "paths": 84,
+              "opens": 213,
+              "reads": 905,
+              "bytes": 24643377
+            },
+            "cache / .ll": {
+              "paths": 3,
+              "opens": 6,
+              "reads": 1764,
+              "bytes": 114561654
+            },
+            "cache / .mlfci": {
+              "paths": 12,
+              "opens": 35,
+              "reads": 177,
+              "bytes": 6140307
+            },
+            "cache / .mlfco": {
+              "paths": 12,
+              "opens": 24,
+              "reads": 556,
+              "bytes": 32219696
+            },
+            "cache / .o": {
+              "paths": 11,
+              "opens": 22,
+              "reads": 862,
+              "bytes": 52868496
+            },
+            "cache / .queries": {
+              "paths": 10,
+              "opens": 20,
+              "reads": 154,
+              "bytes": 6826968
+            },
+            "products / (no extension)": {
+              "paths": 4,
+              "opens": 4,
+              "reads": 1011,
+              "bytes": 65795328
+            },
+            "products / .bin": {
+              "paths": 1,
+              "opens": 2,
+              "reads": 6,
+              "bytes": 27228
+            },
+            "products / .json": {
+              "paths": 18,
+              "opens": 20,
+              "reads": 62,
+              "bytes": 1136596
+            },
+            "products / .ll": {
+              "paths": 1,
+              "opens": 1,
+              "reads": 2,
+              "bytes": 563
+            },
+            "products / .out": {
+              "paths": 2,
+              "opens": 9,
+              "reads": 18,
+              "bytes": 1596
+            },
+            "runtime-source / .c": {
+              "paths": 4,
+              "opens": 8,
+              "reads": 30,
+              "bytes": 625890
+            },
+            "runtime-source / .h": {
+              "paths": 15,
+              "opens": 30,
+              "reads": 92,
+              "bytes": 396430
+            },
+            "target / .hs": {
+              "paths": 108,
+              "opens": 580,
+              "reads": 2432,
+              "bytes": 50469700
+            },
+            "target / .json": {
+              "paths": 10,
+              "opens": 40,
+              "reads": 110,
+              "bytes": 42012
+            },
+            "tools / (no extension)": {
+              "paths": 2,
+              "opens": 4,
+              "reads": 1746,
+              "bytes": 113764800
+            }
+          },
+          "trace_manifest_sha256": "9f99ebb6c34747a095b69337ca6f8d045e907c1e0275459fab2bf27b1b0f9db8",
+          "package_report_sha256": "0434cab187bce29338bbdd50778ae6a73c5313fdb8e2587aac5d817bdaa133eb",
+          "traced_tasks": 75,
+          "manager_threads": 2,
+          "archive_sha256": "6a938330b38c5b71dbb22a53097e9fa94a8565fa38d0037e286b4aae8d160b7e",
+          "archive_bytes": 233650,
+          "cache_lookups": 15,
+          "cache_hits": 15,
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 0,
+            "reused_groups": 8081
+          },
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "ir",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        }
+      }
+    },
+    "native": {
+      "manager_sha256": "0e42960d765155a6c64138c8fadf469afc616b7e8118ec968262e9afc46d4d4e",
+      "compiler_sha256": "529e4120a744ad65387b33ee1f9f87559cec7ac1c979973022d7ed2b3d5ba652",
+      "runner_sha256": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+      "strace_sha256": "28f957c227012de0b18d1bd7fff2d396cb693ea60ed8013be68de071e84b5001",
+      "product_sha256": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd",
+      "process_thread_control": {
+        "manager_threads": 2,
+        "traced_tasks": 3,
+        "window_bytes": 34,
+        "reopened_paths": 1
+      },
+      "phases": {
+        "cold": {
+          "all_read_opens": 6000,
+          "all_fd_reads": 29036,
+          "all_returned_bytes": 813922207,
+          "project_paths": 466,
+          "project_reopened_paths": 278,
+          "project_bytes": 724834182,
+          "groups": {
+            "cache / (no extension)": {
+              "paths": 28,
+              "opens": 28,
+              "reads": 1348,
+              "bytes": 87727104
+            },
+            "cache / .json": {
+              "paths": 135,
+              "opens": 230,
+              "reads": 1286,
+              "bytes": 54619276
+            },
+            "cache / .ll": {
+              "paths": 15,
+              "opens": 15,
+              "reads": 3163,
+              "bytes": 204892952
+            },
+            "cache / .mlfci": {
+              "paths": 23,
+              "opens": 162,
+              "reads": 787,
+              "bytes": 23701978
+            },
+            "cache / .mlfco": {
+              "paths": 23,
+              "opens": 93,
+              "reads": 1439,
+              "bytes": 90995823
+            },
+            "cache / .o": {
+              "paths": 22,
+              "opens": 40,
+              "reads": 1572,
+              "bytes": 96426976
+            },
+            "cache / .queries": {
+              "paths": 20,
+              "opens": 30,
+              "reads": 234,
+              "bytes": 10240452
+            },
+            "products / (no extension)": {
+              "paths": 2,
+              "opens": 2,
+              "reads": 337,
+              "bytes": 21931776
+            },
+            "products / .bin": {
+              "paths": 1,
+              "opens": 2,
+              "reads": 6,
+              "bytes": 27168
+            },
+            "products / .json": {
+              "paths": 27,
+              "opens": 29,
+              "reads": 90,
+              "bytes": 1213700
+            },
+            "products / .ll": {
+              "paths": 1,
+              "opens": 1,
+              "reads": 2,
+              "bytes": 563
+            },
+            "products / .out": {
+              "paths": 17,
+              "opens": 42,
+              "reads": 84,
+              "bytes": 6414
+            },
+            "products / .stdout": {
+              "paths": 12,
+              "opens": 12,
+              "reads": 12,
+              "bytes": 0
+            },
+            "runtime-source / .c": {
+              "paths": 4,
+              "opens": 8,
+              "reads": 30,
+              "bytes": 625890
+            },
+            "runtime-source / .h": {
+              "paths": 15,
+              "opens": 30,
+              "reads": 92,
+              "bytes": 396430
+            },
+            "target / .hs": {
+              "paths": 108,
+              "opens": 580,
+              "reads": 2432,
+              "bytes": 50469700
+            },
+            "target / .json": {
+              "paths": 10,
+              "opens": 40,
+              "reads": 110,
+              "bytes": 42012
+            },
+            "tools / (no extension)": {
+              "paths": 3,
+              "opens": 7,
+              "reads": 1261,
+              "bytes": 81515968
+            }
+          },
+          "trace_manifest_sha256": "7a9aaf820ab00d9955b04da09c5617f6b5453394ac8c63f3d4b22be0889e1965",
+          "package_report_sha256": "329a337efe64d272b4cb36271580cb5f42d72728e8efaaa05218d94d3ba56210",
+          "traced_tasks": 558,
+          "manager_threads": 1,
+          "archive_sha256": "c050f4511a5274b5e537ee553216ca0c4cd8e67ed0644cfb161598361ec129fb",
+          "archive_bytes": 992918,
+          "cache_lookups": 24,
+          "cache_hits": 0,
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        },
+        "warm": {
+          "all_read_opens": 5689,
+          "all_fd_reads": 25541,
+          "all_returned_bytes": 614087002,
+          "project_paths": 315,
+          "project_reopened_paths": 269,
+          "project_bytes": 524998977,
+          "groups": {
+            "cache / (no extension)": {
+              "paths": 17,
+              "opens": 19,
+              "reads": 1348,
+              "bytes": 87727104
+            },
+            "cache / .json": {
+              "paths": 84,
+              "opens": 213,
+              "reads": 905,
+              "bytes": 24643464
+            },
+            "cache / .ll": {
+              "paths": 3,
+              "opens": 6,
+              "reads": 1764,
+              "bytes": 114561654
+            },
+            "cache / .mlfci": {
+              "paths": 12,
+              "opens": 35,
+              "reads": 177,
+              "bytes": 6140307
+            },
+            "cache / .mlfco": {
+              "paths": 12,
+              "opens": 24,
+              "reads": 556,
+              "bytes": 32219696
+            },
+            "cache / .o": {
+              "paths": 11,
+              "opens": 22,
+              "reads": 862,
+              "bytes": 52868496
+            },
+            "cache / .queries": {
+              "paths": 10,
+              "opens": 20,
+              "reads": 154,
+              "bytes": 6826968
+            },
+            "products / (no extension)": {
+              "paths": 4,
+              "opens": 4,
+              "reads": 1011,
+              "bytes": 65795328
+            },
+            "products / .bin": {
+              "paths": 1,
+              "opens": 2,
+              "reads": 6,
+              "bytes": 27168
+            },
+            "products / .json": {
+              "paths": 18,
+              "opens": 20,
+              "reads": 62,
+              "bytes": 1136626
+            },
+            "products / .ll": {
+              "paths": 1,
+              "opens": 1,
+              "reads": 2,
+              "bytes": 563
+            },
+            "products / .out": {
+              "paths": 2,
+              "opens": 9,
+              "reads": 18,
+              "bytes": 1603
+            },
+            "runtime-source / .c": {
+              "paths": 4,
+              "opens": 8,
+              "reads": 30,
+              "bytes": 625890
+            },
+            "runtime-source / .h": {
+              "paths": 15,
+              "opens": 30,
+              "reads": 92,
+              "bytes": 396430
+            },
+            "target / .hs": {
+              "paths": 108,
+              "opens": 580,
+              "reads": 2432,
+              "bytes": 50469700
+            },
+            "target / .json": {
+              "paths": 10,
+              "opens": 40,
+              "reads": 110,
+              "bytes": 42012
+            },
+            "tools / (no extension)": {
+              "paths": 3,
+              "opens": 7,
+              "reads": 1261,
+              "bytes": 81515968
+            }
+          },
+          "trace_manifest_sha256": "644af3ad03406aebe9188ec48e27908ff4310614175f30843faf056ceb585f53",
+          "package_report_sha256": "a87dd465b8c8f75099441d31e6d803c513cfdcc6cc71ded1c326eaf13ef08f03",
+          "traced_tasks": 72,
+          "manager_threads": 1,
+          "archive_sha256": "1016e1ba92e09de42763701856a9b392c8c56b70d08aede61bfd6dc52ee015a4",
+          "archive_bytes": 231728,
+          "cache_lookups": 15,
+          "cache_hits": 15,
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 0,
+            "reused_groups": 8081
+          },
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "ir",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        }
+      }
+    }
+  }
+}

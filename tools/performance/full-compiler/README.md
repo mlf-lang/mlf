@@ -190,6 +190,32 @@ The 108-module current-main projection and both historical revisions
 have independent source identities and timings. No historical fused
 time is part of these comparisons.
 
+### Package-manager file reads
+
+The [Linux file-read receipts](evidence/split-package-read-attribution.json) follow one ordinary split build for each producer, first cold and then with its own cache warm. Each build used one CPU. Only the package manager and its threads contribute bytes. Child compiler and linker reads, memory mappings and physical storage traffic are outside this measurement. Traced time does not contribute to the cold-build speed comparison.
+
+| Manager | Cache | Project MiB returned | Distinct paths | Paths reopened | Query groups reused |
+| --- | --- | ---: | ---: | ---: | ---: |
+| hosted | cold | 722.0 | 465 | 277 | 0 |
+| hosted | warm | 531.4 | 314 | 268 | 8081 |
+| native | cold | 691.3 | 466 | 278 | 0 |
+| native | warm | 500.7 | 315 | 269 | 8081 |
+
+To reproduce attribution, run the existing single-job command directly under Linux strace. Use a fresh trace directory for each capture and an absolute executable path. Set CPU affinity outside strace. The deepest matching area receives a file when roots overlap. The analyzer emits relative area totals and a digest of the included raw traces. Discard timing from these diagnostic runs.
+
+~~~sh
+mkdir "$trace_dir"
+taskset -c "$cpu" strace -ff -qq -y -s 0 \
+  -e trace=open,openat,openat2,read,pread64,readv,preadv,preadv2,clone,clone3,fork,vfork,execve,execveat \
+  -o "$trace_dir/sys" -- "$manager" "$@"
+python3 tools/performance/full-compiler/manager_file_reads.py \
+  --prefix "$trace_dir/sys" --manager "$manager" \
+  --area "target=$target" --area "cache=$cache" --area "products=$products" \
+  --area "tools=$tool_dir" --area "source=$producer_source" --area "runtime-source=$runtime_source"
+~~~
+
+A successful zero-byte read is counted as a read. Failed calls and opens flagged O_DIRECTORY or O_PATH are excluded. A repeated open counts once per distinct path opened more than once. The root, its pthread and a separate child process were also checked with a small live control.
+
 ### Compiler-owned declaration use counts
 
 Only declaration rewrites from the compiler-owned analysis use the bounded use classification. Caller-supplied substitution states and cached RHS annotations keep their original signed values and occurrence counts. The compatibility tests exercise 112 supplied spines and 128 external cache cases.
