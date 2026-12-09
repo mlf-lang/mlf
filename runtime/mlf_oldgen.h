@@ -1558,12 +1558,18 @@ static void old_trace_item(uintptr_t item) {
 
 static void old_drain_mark_stack(void) {
     while (old_mark_top > 0u) {
-        uintptr_t item = old_mark_stack[--old_mark_top];
-        /* OPT-2: 8-slot pop-ahead prefetch to hide DRAM latency on deep graphs. */
-        if (old_mark_top >= 8u) {
-            MLF_PREFETCH_R((const void *)(old_mark_stack[old_mark_top - 8u] & OLD_MARK_PTR_MASK));
+        if (old_mark_top < 8u) {
+            old_trace_item(old_mark_stack[--old_mark_top]);
+            continue;
         }
-        old_trace_item(item);
+        /* Trace a short batch of already marked objects. Newly found children
+           may grow and relocate the work stack while this batch is scanned. */
+        uintptr_t batch[8];
+        for (unsigned i = 0; i < 8u; ++i) {
+            batch[i] = old_mark_stack[--old_mark_top];
+            MLF_PREFETCH_R((const void *)(batch[i] & OLD_MARK_PTR_MASK));
+        }
+        for (unsigned i = 0; i < 8u; ++i) old_trace_item(batch[i]);
     }
 }
 

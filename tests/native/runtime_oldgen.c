@@ -397,6 +397,42 @@ static MLF_NOINLINE void test_active_pool_flush_opt1(void) {
  * Test 4: OPT-2 & P1-5 Deep 100k Chain + Forced Mark-Stack Overflow Convergence
  * ============================================================================ */
 
+/* Newly traced children can grow the stack while other roots are pending. */
+static MLF_NOINLINE void build_root_chains(size_t width) {
+    for (size_t i = 0; i < width; ++i) {
+        MockObj *leaf = (MockObj *)old_alloc_obj(64u);
+        leaf->tag = MOCK_LEAF;
+        leaf->payload = (uint64_t)i;
+        MockObj *root = (MockObj *)old_alloc_obj(64u);
+        root->tag = MOCK_NODE;
+        root->child = leaf;
+        root_add(root, OLD_SPAN_OBJ);
+    }
+}
+
+static MLF_NOINLINE void check_root_chains(size_t width) {
+    for (size_t i = 0; i < width; ++i) {
+        const MockObj *root = (const MockObj *)g_roots[i];
+        assert(old_is_live_obj_ptr(root) && root->tag == MOCK_NODE);
+        assert(old_is_live_obj_ptr(root->child) && root->child->tag == MOCK_LEAF);
+        assert(root->child->payload == (uint64_t)i);
+    }
+}
+
+static MLF_NOINLINE void test_mark_frontiers(void) {
+    const size_t widths[] = {1u, 7u, 8u, 9u, 15u, 16u, 17u, 33u};
+    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        root_clear();
+        build_root_chains(widths[i]);
+        clean_collect();
+        assert(old_stats.live_bytes == widths[i] * 128u);
+        check_root_chains(widths[i]);
+        root_clear();
+        clean_collect();
+        assert(old_stats.live_bytes == 0u);
+    }
+}
+
 static MLF_NOINLINE void test_deep_chain_build(size_t N, size_t fanout, size_t branch_len) {
     MockObj *head = NULL;
     for (size_t i = 0; i < N; ++i) {
@@ -889,6 +925,8 @@ MLF_NO_ASAN int main(int argc, char **argv) {
     test_active_pool_flush_opt1();
     scrub_stack_frame();
     test_deep_chain_and_overflow();
+    scrub_stack_frame();
+    test_mark_frontiers();
     scrub_stack_frame();
     test_most_full_first_and_chunk_return();
     scrub_stack_frame();
