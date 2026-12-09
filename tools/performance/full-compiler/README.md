@@ -190,6 +190,21 @@ The 108-module current-main projection and both historical revisions
 have independent source identities and timings. No historical fused
 time is part of these comparisons.
 
+### Compiler-owned declaration use counts
+
+Only declaration rewrites from the compiler-owned analysis use the bounded use classification. Caller-supplied substitution states and cached RHS annotations keep their original signed values and occurrence counts. The compatibility tests exercise 112 supplied spines and 128 external cache cases.
+
+The [matched production runs](evidence/split-owned-declaration-counts.json) use the same frozen 108-module source closure, the ordinary split DAG and its native link. Each producer has two cold runs per arm and two GHC controls, all on one CPU. The per-run receipt includes cache decisions, elapsed and CPU time, sampled process and tree memory, and per-task wall time.
+
+| Producer | GHC s | Parent s | Change s | MLF/GHC | Peak process MiB, parent / change | Peak tree MiB, parent / change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hosted | 115.91 | 135.71 | 134.06 | 1.1566 | 976.8 / 977.0 | 1213.8 / 1214.1 |
+| native | 115.40 | 234.56 | 231.98 | 2.0102 | 2040.5 / 2144.0 | 2543.3 / 2661.3 |
+
+The cold runs inferred all 8,081 groups. Each edited build reused 8,080 and re-inferred one. Warm and restored builds reused all 8,081 groups. Ten generated programs per producer retained identical LLVM and linked executable bytes across the change.
+
+The native producer was faster in both pairs, with a peak-memory regression. Its largest process rose from 2040.5 to 2144.0 MiB and the largest sampled tree rose by 118.1 MiB. The two hosted pairs moved in opposite directions. These two-run measurements establish neither a hosted speed guarantee nor the final speed or memory goal.
+
 ### A structural decline for speculative local evidence
 
 An authenticated compact group can discover a non-ground type while trying
