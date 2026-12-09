@@ -143,6 +143,34 @@ still take longer than GHC. The native peak fell in this comparison, while the
 hosted tree sample rose by 7 MiB. Individual-process peaks, per-crate times
 and the separate two-tool bootstrap are in the receipt.
 
+### Allocation requests in the native compiler
+
+The [allocation counts](evidence/split-native-allocation-profile.json) cover
+one cold checked action on the 25-module `mlf-crates` library. In two separate
+replays, the control and instrumented compilers produced identical interfaces,
+objects and all 3,465 query files within each pair. All 654 constructor counts
+repeated. The compiler requested 40.12 GB of aligned constructor storage over
+the run. List cells accounted for 8.25 GB, IntMap branches for 6.49 GB and
+ordered map nodes for 3.82 GB. These totals measure cumulative allocation.
+Use an uninstrumented cold build to measure time and peak RSS.
+
+To reproduce the probe, first retain the generated LLVM, objects and commands
+from a native split build of both tools. Check that relinking the original
+objects reproduces the producer executable. For each generated LLVM input run
+
+```sh
+python3 -B tools/performance/full-compiler/native_allocation_profile.py original.ll measured.ll
+```
+
+Compile each copy with its original Clang arguments. Compile
+`native_allocation_counters.c` with `clang -O2 -std=c11 -c` and include its
+object in the recorded link with the instrumented objects and original runtime.
+Run an identical single-worker action with each producer. Set
+`MLF67_ALLOC_SHAPES` to a fresh output file for the instrumented process.
+The seven helper counters can include nested calls. Run
+`python3 -B test_native_allocation_profile.py` in this directory to check the
+LLVM rewriter, counter output, and fresh-file guard.
+
 ## Historical endpoints
 
 Follow-up: the [2026-11-02 UTF-8 host fix](../llvm-memory/README.md) resolves the
