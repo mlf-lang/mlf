@@ -186,6 +186,8 @@ The separate GHC controls peaked at 1,047.50 and 1,271.04 MiB. The
 receipt includes the bracketing order, per-job observations and the
 single-edit and cache restoration checks.
 
+The native producer averaged 236.93 seconds and its separate GHC controls averaged 112.96 seconds (ratio 2.0975). Its highest individual and process-tree peaks were 2105.22 and 2625.02 MiB.
+
 ### CPU samples during a production native library build
 
 The [native library profile](evidence/split-passive-native-library.json)
