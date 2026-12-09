@@ -183,6 +183,8 @@ reuse and executable hashes. The two-tool setup is outside the interval.
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 103 | 13751c08c8 | hosted | 83.34 | 104.96 | 1.2594 | 758.32 | 1537.07 |
 | 103 | 13751c08c8 | native | 84.65 | 180.21 | 2.1288 | 1775.60 | 2155.84 |
+| 108 | 67261eb15c | hosted | 92.24 | 113.20 | 1.2273 | 813.74 | 1037.02 |
+| 108 | 67261eb15c | native | 91.43 | 191.33 | 2.0926 | 1857.46 | 2288.85 |
 
 The 108-module current-main projection and both historical revisions
 have independent source identities and timings. No historical fused
