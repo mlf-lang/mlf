@@ -169,6 +169,25 @@ executables as their paired parents. The integrated source also passed the
 registered checks, the cold and warm two-tool build, and all 17 language
 controls with each producer.
 
+### Published compiler on the historical split targets
+
+The [historical split receipts](evidence/split-published-history.json) use the published
+local-evidence compiler at 3ca15bbc125b. Each row has two fresh target builds
+bracketed by two GHC controls on one CPU. Times are geometric means.
+The memory columns show the largest individual and process-tree RSS
+observed across the two MLF builds in that row. The receipt includes
+the GHC peaks, per-crate scheduler times, cold-cache decisions, warm
+reuse and executable hashes. The two-tool setup is outside the interval.
+
+| Modules | Frozen source | Producer | GHC s | MLF s | MLF/GHC | MLF process MiB | MLF tree MiB |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 103 | 13751c08c8 | hosted | 83.34 | 104.96 | 1.2594 | 758.32 | 1537.07 |
+| 103 | 13751c08c8 | native | 84.65 | 180.21 | 2.1288 | 1775.60 | 2155.84 |
+
+The 108-module current-main projection and both historical revisions
+have independent source identities and timings. No historical fused
+time is part of these comparisons.
+
 ### A structural decline for speculative local evidence
 
 An authenticated compact group can discover a non-ground type while trying
