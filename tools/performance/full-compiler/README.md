@@ -99,6 +99,26 @@ The two-tool producer build and the separate 25-module `mlf-crates` profiles
 are excluded from these times. The profiles cover checked artifact production.
 They do not measure LLVM generation or linking.
 
+### Linux child process launch
+
+On Linux with glibc 2.24 or later, the compiler and package manager can
+use posix_spawnp for inherited streams. An absolute executable
+can also use a child working directory on glibc 2.29 or later. Redirections,
+relative executables with a new working directory, and failed spawn attempts
+keep the existing fork/execvp behavior.
+
+The [matched Linux launch comparison](evidence/split-linux-spawn.json)
+holds the target runtime and projected source at `e2fff438`.
+Two hosted builds per side took 146.69 s before and 143.57 s after
+(geometric means). All four produced identical executables. The largest
+sampled process tree fell from 1,773 to 1,294 MiB. A fork can count
+shared pages twice in that metric. The largest individual process was
+about 889 MiB on both sides.
+
+Run `python3 -B -m unittest test_linux_spawn test_runtime_protocol` from
+`tools/performance/process-spawn` to check environment and process group
+inheritance, descriptors, signals, timeouts, and fallback behavior.
+
 ## Historical endpoints
 
 Follow-up: the [2026-11-02 UTF-8 host fix](../llvm-memory/README.md) resolves the
