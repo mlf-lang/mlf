@@ -604,3 +604,13 @@ candidate's immutable source/tool snapshot is in `rejected-bulk-patch-01/`.
 Its build initially aborted correctly when the mutable-size guard scanned the
 historical evidence root. A fresh, bounded candidate-only build scope solved
 that preparation error with unchanged limits; no timing sample was replaced.
+
+## Reading a production split measurement
+
+Pass one completed output directory from the split measurement to the phase summary.
+
+    python3 -B tools/performance/full-compiler/summarize_split_phases.py "$WORK/cold"
+
+The summary verifies the stored sampler result and the final package report against the split receipt. It assigns elapsed time to the processes visible in each Linux sample, placing the boundary between samples halfway between their timestamps. Clang or a linker takes precedence over the compiler, and the compiler takes precedence over the package manager. Unrecognised process combinations have their own total. Short subprocesses can fall between samples.
+
+The scheduler also records each job's elapsed time. Those jobs overlap the process categories above. Adding the two sets of figures would count the same time twice. The single-job in-process scheduler writes placeholders for task CPU and memory, shown as null in the summary. The external sampler still measures CPU and peak RSS for the whole build.
