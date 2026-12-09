@@ -5056,7 +5056,39 @@ ownedDeclarationUseChecks = do
   check "externally supplied cached declarations keep their original use information"
     (-1,1,387) (Optimize.useCount x hit,IntMap.size cache,seed)
 
+resolvedGraphTraversalChecks :: IO ()
+resolvedGraphTraversalChecks = forM_ [-37,0,41] $ \start -> do
+  let root = start
+      leaf = start+1
+      alias = start+2
+      relay = start+3
+      dangling = start+4
+      absent = start+17
+      graph = Graph.mkGraph (IntMap.fromList
+        [(root,T.Node (T.GArr leaf leaf) T.Nothing T.Flexible),
+         (leaf,T.Node T.GBot (T.Just root) T.Rigid)])
+        (IntMap.fromList [(alias,relay),(relay,leaf),(dangling,absent)]) (start+18)
+      missing key = "missing graph node " ++ show key
+  case Graph.require graph dangling of
+    T.Left msg -> unless (H.unpack msg == missing dangling) (fail "requested missing alias")
+    _ -> fail "missing alias admitted"
+  case Graph.kindVisit graph I.empty IntMap.empty dangling of
+    T.Left msg -> unless (H.unpack msg == missing absent) (fail "resolved missing kind identity")
+    _ -> fail "missing kind admitted"
+  case Graph.kindVisit graph (I.singleton leaf) (IntMap.singleton leaf T.Star) alias of
+    T.Right (T.Star,_) -> pure ()
+    _ -> fail "cached representative lost precedence"
+  let (seen,order) = Graph.orderedVisitReverse graph (I.empty,[start+100]) root
+  unless (I.toAscList seen == [root,leaf] && order == [root,leaf,start+100]) (fail "shared-child traversal order")
+  unless (Graph.underBinderStep graph root (T.Just alias) &&
+          Graph.underBinderStep graph absent (T.Just dangling)) (fail "resolved binder traversal")
+  broken <- try (evaluate (Graph.underBinderStep graph root (T.Just dangling))) :: IO (Either H.HostError Bool)
+  case broken of
+    Left (H.HostError msg) -> unless (msg == missing dangling) (fail "original missing binder identity")
+    Right _ -> fail "missing binder accepted"
+
 main = do
+  resolvedGraphTraversalChecks
   ownedDeclarationUseChecks
   graphRereadChecks
   savedModuleChecks

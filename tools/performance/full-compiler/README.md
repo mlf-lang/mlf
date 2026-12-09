@@ -216,6 +216,25 @@ python3 tools/performance/full-compiler/manager_file_reads.py \
 
 A successful zero-byte read is counted as a read. Failed calls and opens flagged O_DIRECTORY or O_PATH are excluded. A repeated open counts once per distinct path opened more than once. The root, its pthread and a separate child process were also checked with a small live control.
 
+### Reuse resolved identities during graph traversal
+
+A graph traversal that has just resolved an identity uses that representative when reading the same immutable graph. The external lookup still reports the original requested identity. A missing kind lookup keeps the previously resolved identity in its diagnostic. Ordered traversal and binder containment keep their original caches, visited sets and short-circuit order.
+
+The [matched production runs](evidence/split-resolved-graph-traversals.json) use the same frozen 108-module source closure, the ordinary split DAG and its native link. Each producer has two cold runs per arm and two GHC controls, all on one CPU. The per-run receipt includes cache decisions, elapsed and CPU time, sampled process and tree memory, and per-task wall time.
+
+| Producer | GHC s | Parent s | Change s | MLF/GHC | Peak process MiB, parent / change | Peak tree MiB, parent / change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hosted | 112.16 | 130.79 | 130.82 | 1.1664 | 977.0 / 960.0 | 1214.1 / 1197.3 |
+| native | 112.63 | 229.00 | 230.71 | 2.0483 | 2120.8 / 2026.3 | 2643.6 / 2523.7 |
+
+The cold runs inferred all 8,081 groups. Each edited build reused 8,080 and re-inferred one. Warm and restored builds reused all 8,081 groups. Ten generated programs per producer retained identical LLVM and linked executable bytes across the change.
+
+The differential fixture covered 384 cases. The native checked action reproduced 3,465 query payloads. The paired changes below use complete cold runs.
+
+The hosted paired wall-time changes were +0.42 s and -0.36 s. The maximum sampled process changed by -17.0 MiB and the maximum tree by -16.8 MiB.
+
+The native paired wall-time changes were +0.81 s and +2.62 s. The maximum sampled process changed by -94.5 MiB and the maximum tree by -120.0 MiB.
+
 ### Compiler-owned declaration use counts
 
 Only declaration rewrites from the compiler-owned analysis use the bounded use classification. Caller-supplied substitution states and cached RHS annotations keep their original signed values and occurrence counts. The compatibility tests exercise 112 supplied spines and 128 external cache cases.
