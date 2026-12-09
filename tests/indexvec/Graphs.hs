@@ -4611,6 +4611,40 @@ evidenceScopeChecks = do
         (pair 3 (frame [] $ site 4 101 70) (site 5 100 60))
   check "each solved wanted selects from its lexical terms and its own module"
     [(2,80),(4,70),(5,80)] (solved scopedTree)
+  -- A speculative decline has its own constructor. Ordinary proof errors
+  -- remain ordinary even when rendered with exactly the decline's message.
+  let asTerms terms = [(g,H.unpack (Pretty.prettyTerm term)) | (g,term) <- IntMap.toList terms]
+      observed result = case result of
+        T.Left why -> Left (Just (H.unpack why))
+        T.Right terms -> Right (asTerms terms)
+      withGoal goal = Elaborate.TypeContext graph (IntMap.singleton 0 goal)
+        (IntMap.fromList [(g,[]) | g <- [1..5]]) I.empty
+      attempt render goal expression ground =
+        case Elaborate.resolveWithinHandling render ImportedRoot.NonGroundLocalEvidence
+          ground (withGoal goal) ds M.empty expression of
+          T.Left ImportedRoot.NonGroundLocalEvidence -> Left Nothing
+          T.Left (ImportedRoot.FileImportFailure why) -> Left (Just (H.unpack why))
+          T.Right terms -> Right (asTerms terms)
+      v n = T.XVar (T.XTyVar n)
+      goals = [(score int,True),(score bool,True),(T.XArrow int bool,True),
+               (T.XApply (T.XCon "Score" []) int,True),(score T.XBot,False)] ++
+        [(g,False) | n <- [4,13,47],
+         g <- [score (v n),T.XArrow int (v n),T.XApply (T.XCon "Score" []) (v n),
+               T.XForall (T.XTyVar n) T.XBot (v n)]]
+      noCandidates = T.Typed 1 (T.FScopedEvidence (T.ResolvedCandidateEnvironment 100 []))
+      wantedSites = [site 2 100 60,noCandidates,scopedTree]
+  forM_ goals $ \(goal,isGround) -> forM_ wantedSites $ \expression ->
+    forM_ [False,True] $ \ground -> do
+      let ordinary = observed (Elaborate.resolveWithinIn (withGoal goal) ds M.empty expression)
+          expected = if ground && not isGround then Left Nothing else ordinary
+          legacy = if ground && not isGround then Left (Just (H.unpack Elaborate.nonGroundEvidenceMessage)) else ordinary
+      check "a proved non-ground wanted declines only in a ground-only trial" expected
+        (attempt ImportedRoot.FileImportFailure goal expression ground)
+      check "the public resolver keeps its original proof or exact diagnostic" legacy
+        (observed (Elaborate.resolveWithinUsing ground (withGoal goal) ds M.empty expression))
+  check "ordinary failures cannot be confused with a local trial decline"
+    (Left (Just (H.unpack Elaborate.nonGroundEvidenceMessage)))
+    (attempt (\_ -> ImportedRoot.FileImportFailure Elaborate.nonGroundEvidenceMessage) (score int) noCandidates True)
   check "a token from another resolution cannot reuse an earlier authority"
     [(2,90)] (solved (site 2 100 90))
   check "unselected ill-scoped candidate still fails independent proof verification" True

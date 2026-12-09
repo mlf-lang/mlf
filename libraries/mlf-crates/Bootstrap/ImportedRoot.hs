@@ -3,7 +3,7 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module Bootstrap.ImportedRoot
-  (Compilation, fromCheckedWrapper, finishCompilation, finishSelected, fileImports, finishFileImports, finishFileImportsIn, finishFileImportsWith, checkedWrapper, inferredType, sourceType,
+  (Compilation, fromCheckedWrapper, finishCompilation, finishSelected, fileImports, finishFileImports, finishFileImportsIn, finishFileImportsWith, finishLocalFileImportsAttempt, FileImportFailure (..), fileImportDiagnostic, checkedWrapper, inferredType, sourceType,
    remove, finishLinked, materializeImports, materializeLinked, usedImportSignatures) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -309,27 +309,27 @@ module Bootstrap.ImportedRoot
     finishUsingCachedSolver (\_ -> solveConstraints) check
       (\program -> mapEither (\((,,) c i k) -> (,,,) c i k C.NoFlushCache) (generateInputs program))
       signatures lowered;
-  finishUsingCachedSolver = finishUsingCachedSolverWith False;
-  finishUsingCachedSolverWith groundOnly solveConstraints check generateInputs signatures ((,) program names) = case program of {
-    SClassProgram _ _ _ _ -> Left (CompileError Inference "class translation did not produce a core program");
+  finishUsingCachedSolver = finishUsingCachedSolverHandling CompileError (CompileError Resolution E.nonGroundEvidenceMessage) False;
+  finishUsingCachedSolverHandling issue nonGround groundOnly solveConstraints check generateInputs signatures ((,) program names) = case program of {
+    SClassProgram _ _ _ _ -> Left (issue Inference "class translation did not produce a core program");
     SProgram declarations _ -> do {
-      generated <- Core.atPhase Inference (generateInputs program);
+      generated <- mapLeft (issue Inference) (generateInputs program);
       let { constraints = case generated of { (,,,) value _ _ _ -> value };
             imports = case generated of { (,,,) _ value _ _ -> value };
             kinds = case generated of { (,,,) _ _ value _ -> value };
             cache = case generated of { (,,,) _ _ _ value -> value } };
-      solved <- Core.atPhase Inference (solveConstraints cache constraints);
+      solved <- mapLeft (issue Inference) (solveConstraints cache constraints);
       let { graph = Solver.solverGraph solved; types = E.prepareValidatedSolvedTypes solved };
       -- Check each declaration, including unused parameters, against the exact
       -- authenticated target contract after solving. Poly is intentionally the
       -- same binding form as buildRecursive, not declared-field provenance.
-      parameters <- Core.atPhase Verification (do {
+      parameters <- mapLeft (issue Verification) (do {
         ensure (length imports == length signatures) "direct import contract disappeared";
         traverseEither (verifyImportedParameter types) (zip imports signatures)
       });
       let { datatypes = if null kinds then E.graphDatatypes graph else
         D.withKinds (append kinds (mapMaybe E.nodeConstructorKind (IM.elems (G.nodes graph)))) };
-      (,) checked userType <- Core.finishCheckedRootWith groundOnly types datatypes constraints solved declarations parameters check
+      (,) checked userType <- Core.finishCheckedRootHandling issue nonGround groundOnly types datatypes constraints solved declarations parameters check
         "direct import elaboration changed the inferred type" "direct import elaboration changed source erasure";
       Right (Compilation checked userType (Classes.prettyQualified names userType))
     }
@@ -358,27 +358,41 @@ module Bootstrap.ImportedRoot
   -- Graph allocation order can occur in a later type or evidence error. Replay
   -- the entire checked file wrapper on rejection, through its original order.
   finishFileImportsIn = finishFileImportsWith False;
-  finishFileImportsWith groundOnly known inputs lowered = let {
-    run compact memo = finishFileImportsUsingWith groundOnly compact known memo inputs lowered;
+  data FileImportFailure = FileImportFailure String | NonGroundLocalEvidence;
+  fileImportDiagnostic reason = case reason of {
+    FileImportFailure diagnostic -> diagnostic;
+    NonGroundLocalEvidence -> Core.prettyError (CompileError Resolution E.nonGroundEvidenceMessage)
+  };
+  finishFileImportsWith groundOnly known inputs lowered =
+    let { retry attempt next = case attempt of { Right result -> Right result; Left _ -> next } }
+    in mapLeft fileImportDiagnostic (selectFileImports retry groundOnly known inputs lowered);
+  -- Only a ground-only local trial can decline after its authenticated
+  -- imports have been checked. The caller replays the original source.
+  -- All other errors still retry in the original graph allocation order.
+  retryFileImport attempt next = case attempt of {
+    Right result -> Right result;
+    Left NonGroundLocalEvidence -> Left NonGroundLocalEvidence;
+    Left (FileImportFailure _) -> next
+  };
+  finishLocalFileImportsAttempt = selectFileImports retryFileImport True;
+  selectFileImports retry groundOnly known inputs lowered = let {
+    run compact memo = finishFileImportsUsing groundOnly compact known memo inputs lowered;
     batches = C.BatchedEnvironments emptyScopeOwnerTable;
-    original = case run False batches of {
-      Right result -> Right result; Left _ -> run False (C.SharedEnvironments emptyScopeOwnerTable)
-    }
+    original = retry (run False batches) (run False (C.SharedEnvironments emptyScopeOwnerTable))
   } in case known of {
     Nothing -> original;
-    Just _ -> case run True batches of { Right result -> Right result; Left _ -> original }
+    Just _ -> retry (run True batches) original
   };
-  finishFileImportsUsing = finishFileImportsUsingWith False;
-  finishFileImportsUsingWith groundOnly compact known memo ((,) slots signatures) lowered = do {
-    let { check = case known of { Nothing -> Checked.check; Just env -> Open.checkClosedIn env } };
-    result <- mapLeft Core.prettyError
-      (finishUsingCachedSolverWith groundOnly C.solveFileConstraintsWithCache check
-        (generateUsingWithCache compact known memo False slots signatures) signatures lowered);
+  finishFileImportsUsing groundOnly compact known memo ((,) slots signatures) lowered = do {
+    let { check = case known of { Nothing -> Checked.check; Just env -> Open.checkClosedIn env };
+          issue phase reason = FileImportFailure (Core.prettyError (CompileError phase reason)) };
+    result <- finishUsingCachedSolverHandling issue NonGroundLocalEvidence groundOnly C.solveFileConstraintsWithCache check
+      (generateUsingWithCache compact known memo False slots signatures) signatures lowered;
     let { parts = case Checked.term (checkedWrapper result) of {
       XWithData ds body -> (,) ds body; body -> (,) [] body
     } };
-    (,) parameters inner <- takeParameters signatures (snd parts);
-    implementation <- removeEmptyGroup inner;
+    (,) parameters inner <- mapLeft FileImportFailure (takeParameters signatures (snd parts));
+    implementation <- mapLeft FileImportFailure (removeEmptyGroup inner);
     Right ((,,) (fst parts) (map (\((,,) _ name ty) -> (,) name ty) parameters) implementation)
   };
 

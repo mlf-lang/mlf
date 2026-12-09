@@ -169,6 +169,39 @@ executables as their paired parents. The integrated source also passed the
 registered checks, the cold and warm two-tool build, and all 17 language
 controls with each producer.
 
+### A structural decline for speculative local evidence
+
+An authenticated compact group can discover a non-ground type while trying
+the unsigned local-evidence pass. Carry that outcome as a constructor so the
+crate runner can proceed to its canonical fallback. The ordinary compiler
+continues to reconstruct detailed errors. Other failures still take their
+original route. The retained 25-module action reached this outcome seven
+times. Each instance avoided three speculative rechecks. This is a measured
+increment toward [#42](https://github.com/mlf-lang/mlf/issues/42).
+
+The [combined compiler comparison](evidence/split-combined-local-evidence.json)
+covers the frozen 108-module compiler, single-edit restoration, 17 language
+checks per producer and ten generated programs per producer. Each time is
+the geometric mean of two independent cold runs. The memory columns give
+the largest sampled value in each arm. The hosted single-process peak rose.
+
+| Producer | GHC s | Parent s | Changed s | MLF/GHC | Peak process MiB, parent / changed | Peak tree MiB, parent / changed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hosted | 113.11 | 137.29 | 135.17 | 1.1951 | 888.91 / 977.05 | 1240.88 / 1229.42 |
+| native | 112.96 | 236.93 | 232.62 | 2.0594 | 2105.22 / 2093.27 | 2625.02 / 2600.93 |
+
+The [independent comparison](evidence/split-local-evidence-decline.json)
+isolates the same change on its earlier parent. The registered
+`inferred_dictionary_prefix` fixture used that parent, 18 compilations
+and 54 executable checks. The hosted candidate took 0.405 and 0.218
+seconds at sizes 4 and 12. The corresponding GHC times were 0.900 and
+0.360 seconds. These small fixtures do not establish a whole-build win.
+A separate
+[hosted heap experiment](evidence/split-hosted-heap-tradeoff.json) tested
+a smaller GHC heap growth factor on the integrated producer. It reduced
+the single-process peak while increasing total wall time and the sampled
+process-tree peak. The production build keeps its original heap settings.
+
 ### Cold results for the combined pull-request changes
 
 The [combined-source receipt](evidence/split-public-combined-current.json)
