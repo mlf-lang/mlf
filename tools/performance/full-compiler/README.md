@@ -216,6 +216,19 @@ python3 tools/performance/full-compiler/manager_file_reads.py \
 
 A successful zero-byte read is counted as a read. Failed calls and opens flagged O_DIRECTORY or O_PATH are excluded. A repeated open counts once per distinct path opened more than once. The root, its pthread and a separate child process were also checked with a small live control.
 
+<!-- historical-resolved-graph-start -->
+### Historical cold builds with resolved graph identities
+
+These [matched measurements](evidence/split-resolved-graph-history.json) use [the published producer](https://github.com/zxg0623/mlf/commit/4868cbe88b4553d00b022d5fe333ae800eb1bfed). Each frozen source and producer lane has its own two cold builds and two bracketing GHC controls. All compilers ran on one CPU, with empty target caches. Elapsed times are geometric means. Memory columns show the largest observed process and process-tree RSS in each MLF pair.
+
+| Modules | Frozen source | Lane | GHC s | MLF s | MLF/GHC | Peak process MiB | Peak tree MiB |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 103 | 13751c08c8 | hosted | 84.97 | 103.72 | 1.2207 | 723.3 | 1330.9 |
+| 103 | 13751c08c8 | native | 84.49 | 179.62 | 2.1258 | 1757.9 | 2138.7 |
+
+The current complete target at e2fff438 has its own comparison below. The [earlier historical data](evidence/split-published-history.json) retains the identity of its previous compiler.
+<!-- historical-resolved-graph-end -->
+
 ### Reuse resolved identities during graph traversal
 
 A graph traversal that has just resolved an identity uses that representative when reading the same immutable graph. The external lookup still reports the original requested identity. A missing kind lookup keeps the previously resolved identity in its diagnostic. Ordered traversal and binder containment keep their original caches, visited sets and short-circuit order.
