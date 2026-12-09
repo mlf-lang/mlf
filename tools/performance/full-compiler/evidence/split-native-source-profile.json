@@ -1,0 +1,281 @@
+{
+  "issue": 67,
+  "producer": "a6314b52a26606a23b276b3dd127822632b57773",
+  "experiment": "Recover source names for a checked-crate native CPU profile",
+  "scope": "Diagnostic replay of the public split-launch-controls.json profile. No new timing claim.",
+  "sample_count": 17700,
+  "profile_sha256": "919a029565f92e8527dc452c3a882e64e1232fa319d9530e83aea9541d55bcbf",
+  "sampled_executable_sha256": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+  "setup": {
+    "matched_products": {
+      "emlf": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+      "mlfpkg": "229bdb5d91c32a1d9de4cbd943e6a1f4aea5f063d1b4d3926621605e7fae7160"
+    },
+    "original_tools": {
+      "compiler": "3f3bcfb99d1550ff2c4cb5e5849c98a2eacc15449c4174c07a9187ff5edf31e2",
+      "manager": "f62183c84503373bda6ce89571bc7607a1d8a838a12b20ef151e1b6c42e6ac05",
+      "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+      "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+      "runtime": "1b01764e5b0c015be4ffc86f2e98230d35b107465c7d32824bec716ae6884001"
+    },
+    "diagnostic_tools": {
+      "compiler": "331b45641482bc7aeda0177004d074261c157b9905816515d6e0d928709b1b56",
+      "manager": "f62183c84503373bda6ce89571bc7607a1d8a838a12b20ef151e1b6c42e6ac05",
+      "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+      "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+      "runtime": "1b01764e5b0c015be4ffc86f2e98230d35b107465c7d32824bec716ae6884001"
+    },
+    "source_workload_sha256": null,
+    "dependencies": [
+      {
+        "stage": "check",
+        "mode": "source",
+        "count": 9
+      },
+      {
+        "stage": "link",
+        "mode": "ir",
+        "count": 2
+      },
+      {
+        "stage": "link",
+        "mode": "native",
+        "count": 17
+      }
+    ],
+    "cold_cache_hits": 0,
+    "cold_cache_lookups": 29,
+    "queries": {
+      "group_count": 8179,
+      "inferred_groups": 8179,
+      "reused_groups": 0
+    }
+  },
+  "method": [
+    "Build the normal hosted producer and runner with GHC 9.14.1 at optimization level 2. Use split_run.py on the producer source manifest with cold target caches, --cpu 5 --target emlf --target mlfpkg, the original runtime and Clang 18.1.3 -O2. Compare complete product hashes with the original producer setup.",
+    "Use native_worker_overlay.py --source SOURCE --output SCRATCH with a --crate option for every library below, in listed order. Copy the matching GHC object directory to scratch. Relink a separate emlf with SCRATCH/overlay first on the module import path, the normal optimization settings and its own object directory. Verify both overlay modules were compiled.",
+    "Repeat the same cold two-tool setup with the instrumented emlf passed directly as --compiler. It logs binder identities and source hints for the real retained-library emissions. It keeps copied binder hints while assigning the original fresh numeric identities. Use the resulting data only after matching the emitted LLVM for each unit, native link modes, query counts and both finished executable SHA-256 values.",
+    "For each emitting library, aggregate original perf samples for mlf.worker.N, mlf.result.N and mlf.st.worker.N including suffixed entries by numeric identity N. Associate only a unique logged hint for that identity. Decode escaped, length-prefixed source names and record their defining library separately. Unqualified compiler-generated hints can occur in many contexts and are excluded from the source-name totals.",
+    "These are direct samples at the instruction pointer. They omit elapsed time in callees and allocations that later trigger collection. The six units cover matched worker families; other samples remain in the original profile. A diagnostic experiment with an executable wrapper changed native dependency modes and was excluded."
+  ],
+  "labeled_crates": [
+    "mlf-foundation",
+    "mlf-crates",
+    "mlf-inference",
+    "mlf-xmlf",
+    "mlf-language-core",
+    "mlf-frontend"
+  ],
+  "units": {
+    "mlf-foundation": {
+      "llvm_sha256": "e0355897bb331ddb73dd39b720805fe31b1c0953f4284c6b9502eaf8c9af9f31",
+      "object_sha256": "b884ab363c54fecc350f92022b64a6251a89bca74c15281b4288f827fc1f8e1f",
+      "text_sha256": "9a465fe6b040df874aeb174895ff93ead0a2be03e7d59b8f59c70a1697b52431",
+      "worker_identities": 147,
+      "qualified_samples_by_defining_library": {
+        "mlf-foundation": 1828
+      },
+      "unique_hint_samples": 2276,
+      "qualified_samples": 1828,
+      "worker_samples": 2276
+    },
+    "mlf-crates": {
+      "llvm_sha256": "8368babb69a20e789b45f23a2be1794e7ee7043492dfb7b0c0c0a905c5a62515",
+      "object_sha256": "420670d7561ed0d97bc509d0249777ef25e7f124e3c9efcb5ae0722739afac51",
+      "text_sha256": "181e75c8a2f3c5dd1d7d3e818a20c1279e3ea88daada876843f75c0ab6db0212",
+      "worker_identities": 163,
+      "qualified_samples_by_defining_library": {
+        "mlf-crates": 1054,
+        "mlf-foundation": 19
+      },
+      "unique_hint_samples": 1237,
+      "qualified_samples": 1073,
+      "worker_samples": 1237
+    },
+    "mlf-inference": {
+      "llvm_sha256": "dbf117a66f65f0b289cadf5ab53effeb70f0a5fe3439f45b680bba6132db25fc",
+      "object_sha256": "9b00c7877a145483581848e7f8f32067a583bfba6da1f6504bb8c470eba194bc",
+      "text_sha256": "028032b2e398e6780631b392789a54d5273b3805cfcefed372e340efd4888a5e",
+      "worker_identities": 184,
+      "qualified_samples_by_defining_library": {
+        "mlf-inference": 565,
+        "mlf-foundation": 1
+      },
+      "unique_hint_samples": 698,
+      "worker_samples": 698,
+      "qualified_samples": 566
+    },
+    "mlf-xmlf": {
+      "llvm_sha256": "5619c0cf277d55d5cf4eff4202ff00c58f16a753ef800668f88218fbf65a9364",
+      "object_sha256": "cc383b7e1e2302e2ec584a957db7b10be15e97b5cac05f0c361b6916f4c7704f",
+      "text_sha256": "a11855103cef704d89737e7292613db2b3af6a1062c20056fd9c6b7ed362017b",
+      "worker_identities": 52,
+      "qualified_samples_by_defining_library": {
+        "mlf-xmlf": 199
+      },
+      "unique_hint_samples": 245,
+      "qualified_samples": 199,
+      "worker_samples": 245
+    },
+    "mlf-language-core": {
+      "llvm_sha256": "dfb90b743bc4c096ad185f3a2cb7f4752cec64b030fa32aebb68d1e9076ac100",
+      "object_sha256": "a8f7629df43c95a677798134c0faaa9db7eb3f1733c7d26a51b0257dd40de524",
+      "text_sha256": "19d2220d53683c47e90a3ee42055e7e62d45307cee7e3acec41223d13102e550",
+      "worker_identities": 17,
+      "qualified_samples_by_defining_library": {
+        "mlf-language-core": 49,
+        "mlf-foundation": 7
+      },
+      "unique_hint_samples": 71,
+      "qualified_samples": 56,
+      "worker_samples": 71
+    },
+    "mlf-frontend": {
+      "llvm_sha256": "d70627e9a32ce59e7babea70956d6e1ba40e82b73f7495941772b68d2d633c60",
+      "object_sha256": "c11d68ba9d6b51c49161d48318b2d3554a15f54702a85ae25a1258fa201a33e4",
+      "text_sha256": "4d8cbf00f93a2126ad6c3c2209c289107506cfdf3f05c4b027ca33e047c36acf",
+      "worker_identities": 55,
+      "qualified_samples_by_defining_library": {
+        "mlf-frontend": 81
+      },
+      "unique_hint_samples": 145,
+      "worker_samples": 145,
+      "qualified_samples": 81
+    }
+  },
+  "totals": {
+    "unique_hint_samples": 4672,
+    "qualified_samples": 3803,
+    "worker_samples": 4672
+  },
+  "top_source_names": [
+    {
+      "name": "Bootstrap.IntMap.lookupTree",
+      "samples": 567
+    },
+    {
+      "name": "Bootstrap.Separate.canonicalFingerprintBlockLoop",
+      "samples": 203
+    },
+    {
+      "name": "Bootstrap.Bitstream.keyLookup",
+      "samples": 185
+    },
+    {
+      "name": "Bootstrap.Map.mapWithKey",
+      "samples": 144
+    },
+    {
+      "name": "Bootstrap.IntMap.node",
+      "samples": 90
+    },
+    {
+      "name": "Bootstrap.IntMap.insertTree",
+      "samples": 78
+    },
+    {
+      "name": "Bootstrap.Std.map",
+      "samples": 70
+    },
+    {
+      "name": "Bootstrap.IntMap.memberTree",
+      "samples": 66
+    },
+    {
+      "name": "Bootstrap.IntTree.nomatch",
+      "samples": 63
+    },
+    {
+      "name": "Bootstrap.IntMap.alterTree",
+      "samples": 61
+    },
+    {
+      "name": "Bootstrap.IntMap.lookup",
+      "samples": 54
+    },
+    {
+      "name": "Bootstrap.Map.balance",
+      "samples": 50
+    },
+    {
+      "name": "Bootstrap.Bitstream.planOne",
+      "samples": 39
+    },
+    {
+      "name": "Bootstrap.Bitstream.planEntry",
+      "samples": 39
+    },
+    {
+      "name": "Bootstrap.Bitstream.packedEntry",
+      "samples": 38
+    },
+    {
+      "name": "Bootstrap.Map.node",
+      "samples": 36
+    },
+    {
+      "name": "Bootstrap.Map.insertWith",
+      "samples": 36
+    },
+    {
+      "name": "Bootstrap.Graph.children",
+      "samples": 36
+    },
+    {
+      "name": "Bootstrap.Graph.denseKindTree",
+      "samples": 35
+    },
+    {
+      "name": "Bootstrap.X.Type.closedKindIn",
+      "samples": 35
+    },
+    {
+      "name": "Bootstrap.Bitstream.advancePlan",
+      "samples": 33
+    },
+    {
+      "name": "Bootstrap.IntSet.member",
+      "samples": 30
+    },
+    {
+      "name": "Bootstrap.IntMap.insertWithTree",
+      "samples": 29
+    },
+    {
+      "name": "Bootstrap.IntSet.insertBM",
+      "samples": 28
+    },
+    {
+      "name": "Bootstrap.Bitstream.charge",
+      "samples": 28
+    },
+    {
+      "name": "Bootstrap.Bitstream.planId",
+      "samples": 28
+    },
+    {
+      "name": "Bootstrap.Bitstream.tryAtom",
+      "samples": 28
+    },
+    {
+      "name": "Bootstrap.Graph.denseLoadValidationTree",
+      "samples": 28
+    },
+    {
+      "name": "Bootstrap.Data.identifierTailLoop",
+      "samples": 28
+    },
+    {
+      "name": "Bootstrap.ArtifactStructure.toXTerm",
+      "samples": 26
+    },
+    {
+      "name": "Bootstrap.Bitstream.keyInsert",
+      "samples": 25
+    },
+    {
+      "name": "Bootstrap.Bitstream.planText",
+      "samples": 25
+    }
+  ]
+}
