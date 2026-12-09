@@ -113,7 +113,8 @@ module Package.Manifest where {
   readModule owner source = readModuleWithSyntax "" owner source;
   readModuleWithSyntax expected owner source = ioBind
     (readModuleUsing M.empty expected owner source) (\record -> ioReturn (parsedModule record));
-  readModuleUsing records expected owner source = do {
+  readModuleUsing records = readModuleLooking (\source -> M.lookup compareString source records);
+  readModuleLooking find expected owner source = do {
     text <- readSourceText expected source;
     let { parse = case P.parseModuleCheckingSyntax "main" (P.AssertSourceSyntax (matchSourceSyntax expected source)) source text of {
         Left error -> O.fatal error;
@@ -131,7 +132,7 @@ module Package.Manifest where {
                                })
                             imports)))))
           }
-      } } in case M.lookup compareString source records of {
+      } } in case find source of {
         Just saved@(ParsedModule previous syntax m) ->
           if eqString (moduleOwner m) owner && eqString previous text
           then case matchSourceSyntax expected source syntax of { Left e -> O.fatal e; Right () -> ioReturn saved }
@@ -184,7 +185,8 @@ module Package.Manifest where {
          })
       (J.items value);
   fields value allowed context = J.fields value (O.words allowed) context;
-  readPackage path =
+  readPackage = readPackageUsing readModulesWithSyntax;
+  readPackageUsing targetModules path =
     do {
       value <- J.read path;
       fields value "format name version dependencies library executables tests source-syntax" path;
@@ -234,8 +236,8 @@ module Package.Manifest where {
       let {
         p = Package path value ms
       };
-      S.mapM_ (validateTarget p False) (J.items (J.getObject "executables" value));
-      S.mapM_ (validateTarget p True) (J.items (J.getObject "tests" value));
+      S.mapM_ (validateTargetUsing targetModules p False) (J.items (J.getObject "executables" value));
+      S.mapM_ (validateTargetUsing targetModules p True) (J.items (J.getObject "tests" value));
       O.require
         (S.not (S.null ms) ||
          (S.not (S.null (keys (J.getObject "executables" value))) ||
@@ -295,7 +297,8 @@ module Package.Manifest where {
         Nothing -> ioReturn (S.snoc done p)
       }
     };
-  validateTarget p testing entry =
+  validateTarget = validateTargetUsing readModulesWithSyntax;
+  validateTargetUsing targetModules p testing entry =
     do {
       let {
         name = S.fst entry
@@ -337,7 +340,7 @@ module Package.Manifest where {
              };
              validateSourceSyntax syntax source;
              ms <-
-               readModulesWithSyntax syntax (packageRoot p) (packageName p)
+               targetModules syntax (packageRoot p) (packageName p)
                  (J.getObject "modules" target);
              O.require
                (S.elem eqString (J.getText "link" "separate" target) (O.words "separate source"))
@@ -361,7 +364,8 @@ module Package.Manifest where {
   visit :: String -> [] String -> [] Package -> IO ([] Package);
   visit path trail done = visitWith J.empty path trail done;
   visitWith :: J.Json -> String -> [] String -> [] Package -> IO ([] Package);
-  visitWith options path trail done =
+  visitWith = visitReading readPackage;
+  visitReading reader options path trail done =
     do {
       canonical <- canonicalPath path;
       O.require (S.not (S.elem eqString canonical trail))
@@ -370,11 +374,11 @@ module Package.Manifest where {
         Just _ -> ioReturn done;
         Nothing ->
           do {
-            p <- readPackage canonical;
+            p <- reader canonical;
             O.require (S.not (S.any (\q -> eqString (packageName p) (packageName q)) done))
               ("package " ++ (packageName p ++ " resolves to multiple local paths"));
             children <-
-              visitDependencies options p (S.snoc trail canonical) done
+              visitDependenciesReading reader options p (S.snoc trail canonical) done
                 (S.sortBy (\a b -> compareString (S.fst a) (S.fst b))
                    (J.items (J.getObject "dependencies" (packageData p))));
             O.require (S.not (S.any (\q -> eqString (packageName p) (packageName q)) children))
@@ -387,7 +391,8 @@ module Package.Manifest where {
                        Package ->
                        [] String ->
                        [] Package -> [] ((,) String J.Json) -> IO ([] Package);
-  visitDependencies options p trail done deps =
+  visitDependencies = visitDependenciesReading readPackage;
+  visitDependenciesReading reader options p trail done deps =
     case deps of {
       [] -> ioReturn done;
       (:) ((,) name dep) rest ->
@@ -410,7 +415,7 @@ module Package.Manifest where {
             if released
             then visitReleaseFrom path (J.getText "sha256" "" dep) (if remote then dep else J.Null)
                    done
-            else visitWith options path trail done;
+            else visitReading reader options path trail done;
           let {
             child =
               if released
@@ -426,7 +431,7 @@ module Package.Manifest where {
           };
           O.require (eqString name (packageName child))
             ("dependency " ++ (name ++ (" resolves to package " ++ packageName child)));
-          visitDependencies options p trail next rest
+          visitDependenciesReading reader options p trail next rest
         }
     };
   targetDependencyNames p target =
@@ -456,9 +461,9 @@ module Package.Manifest where {
       local;
   targetCrateModules graph p target = ioBind (targetModuleReads graph p target)
     (\((,) name records) -> ioReturn ((,) name (S.map parsedModule records)));
-  targetModuleReads graph p target =
+  targetModuleReads graph = targetModuleReadsUsing (readModuleUsing (parsedTargets graph) "") graph;
+  targetModuleReadsUsing reader graph p target =
     do {
-      let { reader = readModuleUsing (parsedTargets graph) "" };
       saved <- readModuleList parsedModule reader (packageRoot p) (packageName p) (J.getObject "modules" target);
       let { local = S.map parsedModule saved };
       source <- localFile (packageRoot p) (J.get "main" target);
@@ -503,7 +508,27 @@ module Package.Manifest where {
             (J.getOr "cache-dir" (J.str (O.parent path ++ "/.mlf-build/cache")) options)
             options
       };
-      ps <- visitWith selected path [] [];
+      -- Keep one bounded table for the sequential manifest walk. Dependency
+      -- traversal and later target admission still reopen every source.
+      slot <- stToIO (newSTArray 1 ((,) 4194304 M.empty));
+      let {
+        readTarget expected owner path = do {
+          saved@((,) _ records) <- stToIO (readSTArray slot 0);
+          row <- readModuleUsing records expected owner path;
+          let { next = rememberModule 128 saved row };
+          seq next (stToIO (writeSTArray slot 0 next));
+          ioReturn (parsedModule row)
+        };
+        targetModules expected = readModuleList (\m -> m) (readTarget expected)
+      };
+      ps <- visitReading (readPackageUsing targetModules) selected path [] [];
+      (,) _ checkedTargets <- stToIO (readSTArray slot 0);
+      admitPackages checkedTargets ps
+    };
+  -- Validation reads are transient. Publish only sources admitted by the
+  -- graph, using the usual order and budget even when a file has changed.
+  admitPackages checkedTargets ps =
+    do {
       let {
         p = S.last ps
       };
@@ -519,7 +544,13 @@ module Package.Manifest where {
       let {
         visitTarget q saved@((,) remaining records) target =
           if J.has "main" target then do {
-            parsed <- targetModuleReads (WithParsedTargets graph records) q target;
+            let {
+              find source = case M.lookup compareString source records of {
+                Just record -> Just record;
+                Nothing -> M.lookup compareString source checkedTargets
+              }
+            };
+            parsed <- targetModuleReadsUsing (readModuleLooking find "") graph q target;
             let { next = S.foldlStrict (rememberModule 512) saved (S.snd parsed) };
             seq next (ioReturn next)
           } else ioReturn saved;

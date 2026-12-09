@@ -4960,7 +4960,47 @@ savedModuleChecks = do
     changed <- readOne rows "pkg"
     check "changed contents read from the same path" ("Changed","pkg",["Other"]) (describe changed)
 
+-- Load two graphs in one process using the same path, owner and modification
+-- time. Each graph must retain only the source observed by its own read.
+graphRereadChecks :: IO ()
+graphRereadChecks = do
+  temp <- SavedFile.getTemporaryDirectory
+  bracket (do
+      (p,h) <- SavedIO.openTempFile temp "mlf-package-reread"
+      SavedIO.hClose h
+      pure p) SavedFile.removeFile $ \reserved -> do
+    let dir = reserved ++ ".d"
+        path f = dir ++ "/" ++ f
+        files = map path ["mlf-package.json","Main.emlf","Helper.emlf"]
+        cleanup _ = do
+          present <- filterM SavedFile.doesFileExist files
+          mapM_ SavedFile.removeFile present
+          SavedFile.removeDirectory dir
+    bracket (SavedFile.createDirectory dir) cleanup $ \_ -> do
+      let [manifest,entry,helper] = files
+          source n = "module Helper where { v = " ++ show (n :: Int) ++ " }\n"
+          observed graph =
+            [(H.unpack contents,H.unpack (P.moduleOwner m),map H.unpack (P.moduleImports m))
+            | (_,P.ParsedModule contents _ m) <- M.toList (P.parsedTargets graph),
+              H.unpack (P.moduleName m) == "Helper"]
+      writeFile manifest "{\"format\":1,\"name\":\"reread\",\"version\":\"0.3.0\",\"dependencies\":{},\"library\":{\"modules\":{}},\"executables\":{\"probe\":{\"main\":\"Main.emlf\",\"modules\":{\"Helper\":\"Helper.emlf\"}}}}"
+      writeFile entry "module Main where { import Helper; main = v }\n"
+      writeFile helper (source 1)
+      stamp <- SavedFile.getModificationTime helper
+      first <- P.load (H.literal manifest)
+      writeFile helper (source 2)
+      SavedFile.setModificationTime helper stamp
+      second <- P.load (H.literal manifest)
+      admitted <- P.admitPackages (P.parsedTargets first) (P.packages first)
+      check "changed validation inputs cannot enter the final records"
+        [(source 2,"reread",[])] (observed admitted)
+      check "a new graph observes a same-size same-time file change"
+        [(source 2,"reread",[])] (observed second)
+      check "an earlier graph retains its own exact source"
+        [(source 1,"reread",[])] (observed first)
+
 main = do
+  graphRereadChecks
   savedModuleChecks
   manifestSyntaxChecks
   extendedDeclarationRows

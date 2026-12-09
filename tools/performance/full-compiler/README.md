@@ -151,6 +151,24 @@ geometric mean elapsed-time ratio was 0.999 for programs emitted by the hosted
 producer and 0.976 for programs emitted by the native producer. Individual
 programs varied, and these short runs measure the generated programs only.
 
+### Reusing discovery reads during package admission
+
+[Package discovery measurements](evidence/split-package-discovery-reads.json)
+cover the 108-module plan. A temporary table retains up to 128 files and
+4 MiB of source text during discovery. Admission still reads each file and
+checks its owner, exact contents and requested syntax before reusing parsed
+metadata. Plan parsing fell from 115 calls to 108. Median time to produce the
+plan fell from 1.285 to 1.000 s hosted and from 3.53 to 2.82 s native.
+
+On the frozen current compiler, the two hosted cold builds averaged 134.44 s
+against 135.82 s for the paired parent and 109.59 s for GHC. Native builds
+averaged 238.27 s against 239.40 s for the parent and 110.12 s for GHC.
+The linked products, edited builds and restored cached results agreed between
+each pair. Both standalone producers emitted the same ten benchmark
+executables as their paired parents. The integrated source also passed the
+registered checks, the cold and warm two-tool build, and all 17 language
+controls with each producer.
+
 ### Allocation requests in the native compiler
 
 The [allocation counts](evidence/split-native-allocation-profile.json) cover
