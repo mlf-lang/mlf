@@ -1,0 +1,2097 @@
+{
+  "issue": 67,
+  "experiment": "Reuse package module metadata after a fresh source read and exact content and owner comparison",
+  "parent_source_commit": "8c9c13b638cd4996203ca2b681b26b409277d66b",
+  "candidate_source_tree": "65533f03308b11c9c921220fb51f2df62c30fcb4",
+  "changed_files_sha256": {
+    "libraries/mlf-package-core/Package/Manifest.hs": "3dd0f73baef8db8bc84ce802389621a10106dce677793a01bee12c50ae4da3d5",
+    "tests/indexvec/Graphs.hs": "c51977dfb036f52d38809a7309602fa90b1bbc47bc3cc5097d0e120f04532e09"
+  },
+  "platform": {
+    "machine": "Core i9-14900K",
+    "linux": "6.6.87.2-microsoft-standard-WSL2",
+    "glibc": "2.39",
+    "ghc": "9.14.1",
+    "clang": "18.1.3",
+    "jobs": 1,
+    "virtual_cpu": 5,
+    "stack_bytes": 8388608,
+    "storage": "tmpfs"
+  },
+  "target": {
+    "commit": "e2fff438a1b2ca8e93398a2d4955acfd3256503a",
+    "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+    "modules": 108,
+    "crates": 10
+  },
+  "tools": {},
+  "controls": {
+    "registered_stdout_sha256": "209100bcf856c021d218d42bb338319aba8ee8496b59fdf9f937f1a3b659026e",
+    "builtin": {
+      "identity_only": false,
+      "canonical_sha256": "61387f8ffdb3c76bbb468aed641a8b1ccfbea0ce426e206889b091abf9065264",
+      "generated_sha256": "61387f8ffdb3c76bbb468aed641a8b1ccfbea0ce426e206889b091abf9065264",
+      "canonical_bytes": 2426833,
+      "generated_bytes": 2426833,
+      "byte_identical": true
+    },
+    "formatter": {
+      "files": 112,
+      "controls": 5
+    },
+    "source_changes": [
+      {
+        "file": "helper",
+        "mutation": "none",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "plan",
+        "status": 0,
+        "stdout_sha256": "f496fdce139a218a41856483ecc9a44557f5cbc859a228706a4f4ebc19b53f71",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "none",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "e93a4042cd85905faf77cb223e15a2caba7d07112b5eb1696efc866d817cc456",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "none",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "plan",
+        "status": 0,
+        "stdout_sha256": "f496fdce139a218a41856483ecc9a44557f5cbc859a228706a4f4ebc19b53f71",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "e93a4042cd85905faf77cb223e15a2caba7d07112b5eb1696efc866d817cc456",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "preserve-time",
+        "contents": "4ce681d01779a2906004f46554d05d90ed835aeb5c2f9406f8cc08dfd4565b60",
+        "operation": "plan",
+        "status": 0,
+        "stdout_sha256": "f496fdce139a218a41856483ecc9a44557f5cbc859a228706a4f4ebc19b53f71",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "preserve-time",
+        "contents": "4ce681d01779a2906004f46554d05d90ed835aeb5c2f9406f8cc08dfd4565b60",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "c215e2ccb5ecd056e8b7594df7b3b5d08e8b98a4605301cfc4839cba75d5a107",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "preserve-time",
+        "contents": "4ce681d01779a2906004f46554d05d90ed835aeb5c2f9406f8cc08dfd4565b60",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "52890c47965f2b492732e062ff3ba32c0d75dd983f8f7f5c1bdecd6192d954b5",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "b94a8121055caf255b984b71fcfd9f17273051935345ec6506220f93e3d871f0"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "52890c47965f2b492732e062ff3ba32c0d75dd983f8f7f5c1bdecd6192d954b5",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "40c9608a86b1f5a9c8d287f493899de4f49e92db9c20923f546eccf7e2a87ee9",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "52890c47965f2b492732e062ff3ba32c0d75dd983f8f7f5c1bdecd6192d954b5",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "9b8c1958e359d68536fc91e6db902f2725691be2859820c6d5fdf7bdb5f155f1",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "c856ed59131bd9d390085a0e67c83f200d22f0d1ac0b5b77b7ef6b83d2e0f9be"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "9b8c1958e359d68536fc91e6db902f2725691be2859820c6d5fdf7bdb5f155f1",
+        "operation": "snapshot",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "c856ed59131bd9d390085a0e67c83f200d22f0d1ac0b5b77b7ef6b83d2e0f9be"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "9b8c1958e359d68536fc91e6db902f2725691be2859820c6d5fdf7bdb5f155f1",
+        "operation": "sources",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "c856ed59131bd9d390085a0e67c83f200d22f0d1ac0b5b77b7ef6b83d2e0f9be"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "891e97a733dc19d2dc035274a8f15f5073d2990095ff2110a8164530be90e011",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "2fcff36e7c764e0e62d8e1acfaa9bf038164e081e1f9d53c0cc53f909c230b2c"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "891e97a733dc19d2dc035274a8f15f5073d2990095ff2110a8164530be90e011",
+        "operation": "snapshot",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "2fcff36e7c764e0e62d8e1acfaa9bf038164e081e1f9d53c0cc53f909c230b2c"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "891e97a733dc19d2dc035274a8f15f5073d2990095ff2110a8164530be90e011",
+        "operation": "sources",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "2fcff36e7c764e0e62d8e1acfaa9bf038164e081e1f9d53c0cc53f909c230b2c"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "2d86f9f798575423248dad9e60113486bacb9b54cc3743345db7cef2f08f843c",
+        "operation": "plan",
+        "status": 0,
+        "stdout_sha256": "f496fdce139a218a41856483ecc9a44557f5cbc859a228706a4f4ebc19b53f71",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "2d86f9f798575423248dad9e60113486bacb9b54cc3743345db7cef2f08f843c",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "e19ba9902f5bd227969db9d93ef0b890e87935cbb674b79976215f40b23e789c",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "2d86f9f798575423248dad9e60113486bacb9b54cc3743345db7cef2f08f843c",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "3b28f5341dca92edc95f4d1018cf452f77c6170c07e8844178e1457868ba0add",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "b36daba695fdbfd624122e843a381bad600640d46a8245d473841dd954410993"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "3b28f5341dca92edc95f4d1018cf452f77c6170c07e8844178e1457868ba0add",
+        "operation": "snapshot",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "b36daba695fdbfd624122e843a381bad600640d46a8245d473841dd954410993"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "3b28f5341dca92edc95f4d1018cf452f77c6170c07e8844178e1457868ba0add",
+        "operation": "sources",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "b36daba695fdbfd624122e843a381bad600640d46a8245d473841dd954410993"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "4bb1878cff82b735d8eb7d075dc3b8e8085957d9a1cfc311088ef20310a24b3b",
+        "operation": "plan",
+        "status": 0,
+        "stdout_sha256": "f496fdce139a218a41856483ecc9a44557f5cbc859a228706a4f4ebc19b53f71",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "4bb1878cff82b735d8eb7d075dc3b8e8085957d9a1cfc311088ef20310a24b3b",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "21af0ba0fe6807731ab0b860ac748cc14c6a9c25b3564212126e61121e856c58",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "replace",
+        "contents": "4bb1878cff82b735d8eb7d075dc3b8e8085957d9a1cfc311088ef20310a24b3b",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "helper",
+        "mutation": "link",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "8cd24c6f3830c13871a174173970da0165cc2609798e3ae4e1865fe4c0257bea"
+      },
+      {
+        "file": "helper",
+        "mutation": "link",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "snapshot",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "8cd24c6f3830c13871a174173970da0165cc2609798e3ae4e1865fe4c0257bea"
+      },
+      {
+        "file": "helper",
+        "mutation": "link",
+        "contents": "3588d29dd0fbbf65dd8e4e74f64c7e4afddf5519ed7b796cb822205e7da0e009",
+        "operation": "sources",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "8cd24c6f3830c13871a174173970da0165cc2609798e3ae4e1865fe4c0257bea"
+      },
+      {
+        "file": "helper",
+        "mutation": "remove",
+        "contents": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "31f57a7e44e888095bb9cd2bf074e26e80a32a05129a5a256746ab2c56c963c4"
+      },
+      {
+        "file": "helper",
+        "mutation": "remove",
+        "contents": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "operation": "snapshot",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "31f57a7e44e888095bb9cd2bf074e26e80a32a05129a5a256746ab2c56c963c4"
+      },
+      {
+        "file": "helper",
+        "mutation": "remove",
+        "contents": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "operation": "sources",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "31f57a7e44e888095bb9cd2bf074e26e80a32a05129a5a256746ab2c56c963c4"
+      },
+      {
+        "file": "main",
+        "mutation": "remove",
+        "contents": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "97f3198cc6558ad837bcd9b74063fb4d31f5c92f996423b8e57fba1b6753e059"
+      },
+      {
+        "file": "main",
+        "mutation": "remove",
+        "contents": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "operation": "snapshot",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "97f3198cc6558ad837bcd9b74063fb4d31f5c92f996423b8e57fba1b6753e059"
+      },
+      {
+        "file": "main",
+        "mutation": "remove",
+        "contents": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "operation": "sources",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "97f3198cc6558ad837bcd9b74063fb4d31f5c92f996423b8e57fba1b6753e059"
+      },
+      {
+        "file": "main",
+        "mutation": "replace",
+        "contents": "f0a7e29d302f08720ad52084b4a4a9203acfff0e7b55a7d95f4901da95fcc1c3",
+        "operation": "plan",
+        "status": 1,
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_sha256": "f3fbbce533d5adb484ac8483827927759aa9fd3c8eb4387bee46565dbd92d0da"
+      },
+      {
+        "file": "main",
+        "mutation": "replace",
+        "contents": "f0a7e29d302f08720ad52084b4a4a9203acfff0e7b55a7d95f4901da95fcc1c3",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "3df485ad6f8d58a785e77a9c3b25ff3b481dbe2d4a8c15f8e53ceab098f3c7b4",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "main",
+        "mutation": "replace",
+        "contents": "f0a7e29d302f08720ad52084b4a4a9203acfff0e7b55a7d95f4901da95fcc1c3",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "main",
+        "mutation": "preserve-time",
+        "contents": "c4c000ea84933d20e4b43a94abdceef8fc2fa95216adff3253dfb3f3b35be941",
+        "operation": "plan",
+        "status": 0,
+        "stdout_sha256": "f496fdce139a218a41856483ecc9a44557f5cbc859a228706a4f4ebc19b53f71",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "main",
+        "mutation": "preserve-time",
+        "contents": "c4c000ea84933d20e4b43a94abdceef8fc2fa95216adff3253dfb3f3b35be941",
+        "operation": "snapshot",
+        "status": 0,
+        "stdout_sha256": "dc41863d9bd531b6bc12e394c9017220b747705e4f25dce3e29311ebae065cee",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "file": "main",
+        "mutation": "preserve-time",
+        "contents": "c4c000ea84933d20e4b43a94abdceef8fc2fa95216adff3253dfb3f3b35be941",
+        "operation": "sources",
+        "status": 0,
+        "stdout_sha256": "0183da83fcd27410da23291af09db829b202540a20b559388bc5588816414104",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "package_reads": {
+      "parse_counts": {
+        "Gtrace": {
+          "PARSE": 130
+        },
+        "Ptrace": {
+          "PARSE": 115,
+          "REUSE": 15
+        }
+      },
+      "per_module": {
+        "Gtrace": [
+          [
+            "PARSE",
+            "bootstrap/MLF/BuiltinPreludeData.hs",
+            4
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/CrateNativeCommand.hs",
+            4
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/Entry/Emlf.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/NativeBuild.hs",
+            4
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PlanBuild.hs",
+            4
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PreparedCompiler.hs",
+            4
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PreparedLibraryData.hs",
+            4
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PreparedNativeData.hs",
+            4
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ArtifactStorage.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ArtifactStructure.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Bitstream.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/BuiltinPreludeContext.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/BuiltinPreludeLiteral.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Compiler.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Crate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateArtifact.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateCodegen.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateGraph.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateQuery.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateSession.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/GroundProofEdit.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ImportParameters.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ImportedRoot.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/InferenceUnit.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/NativeCrate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/OpenFragment.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/PreparedLibraries.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/QueryGraph.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Separate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceCrate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceEquality.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceInference.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceUnit.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Fresh.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Host.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IndexVec.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntMap.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntRank.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntSet.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntTree.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Map.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/NameEncoding.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/ST.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Set.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Std.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Types.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Unicode.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Version.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Dependency.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Desugar.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Layout.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Lexer.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Module.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Parsec.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Parser.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Prelude.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Resolved.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Standalone.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Surface.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/ClassDemand.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Classes.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/CompilerCore.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Constraint.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Elaborate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Evidence.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/EvidenceBoundary.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph/IndexStore.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph/ScopeIndex.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph/Solver.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/SourceFrontend.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-interpreter/Bootstrap/ProcessHost.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-interpreter/Bootstrap/Runtime.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Data.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Kind.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Kinding.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Primitive.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Analysis.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Argument.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/FunctionPolicy.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/LazyProducer.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Library.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Native.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/RecursiveArguments.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Result.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/StrictFields.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/StrictWrappers.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Build.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/DependencyMode.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Distribution.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Json.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Manifest.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/NativeArtifact.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/OS.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Release.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Scheduler.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Check.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Checked.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Parser.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Pretty.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Syntax.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Traversal.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Type.hs",
+            1
+          ]
+        ],
+        "Ptrace": [
+          [
+            "PARSE",
+            "bootstrap/MLF/BuiltinPreludeData.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/CrateNativeCommand.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/Entry/Emlf.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/NativeBuild.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PlanBuild.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PreparedCompiler.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PreparedLibraryData.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "bootstrap/MLF/PreparedNativeData.hs",
+            2
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ArtifactStorage.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ArtifactStructure.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Bitstream.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/BuiltinPreludeContext.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/BuiltinPreludeLiteral.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Compiler.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Crate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateArtifact.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateCodegen.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateGraph.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateQuery.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/CrateSession.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/GroundProofEdit.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ImportParameters.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/ImportedRoot.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/InferenceUnit.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/NativeCrate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/OpenFragment.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/PreparedLibraries.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/QueryGraph.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/Separate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceCrate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceEquality.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceInference.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-crates/Bootstrap/SourceUnit.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Fresh.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Host.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IndexVec.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntMap.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntRank.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntSet.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/IntTree.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Map.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/NameEncoding.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/ST.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Set.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Std.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Types.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Unicode.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-foundation/Bootstrap/Version.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Dependency.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Desugar.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Layout.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Lexer.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Module.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Parsec.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Parser.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Prelude.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Resolved.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Standalone.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-frontend/Bootstrap/Surface.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/ClassDemand.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Classes.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/CompilerCore.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Constraint.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Elaborate.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Evidence.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/EvidenceBoundary.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph/IndexStore.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph/ScopeIndex.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/Graph/Solver.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-inference/Bootstrap/SourceFrontend.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-interpreter/Bootstrap/ProcessHost.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-interpreter/Bootstrap/Runtime.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Data.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Kind.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Kinding.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-language-core/Bootstrap/Primitive.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Analysis.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Argument.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/FunctionPolicy.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/LazyProducer.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Library.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Native.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/RecursiveArguments.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/Result.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/StrictFields.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-llvm/Bootstrap/LLVM/StrictWrappers.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Build.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/DependencyMode.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Distribution.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Json.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Manifest.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/NativeArtifact.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/OS.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Release.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-package-core/Package/Scheduler.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Check.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Checked.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Parser.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Pretty.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Syntax.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Traversal.hs",
+            1
+          ],
+          [
+            "PARSE",
+            "libraries/mlf-xmlf/Bootstrap/X/Type.hs",
+            1
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/BuiltinPreludeData.hs",
+            2
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/CrateNativeCommand.hs",
+            2
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/Entry/Emlf.hs",
+            1
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/NativeBuild.hs",
+            2
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/PlanBuild.hs",
+            2
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/PreparedCompiler.hs",
+            2
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/PreparedLibraryData.hs",
+            2
+          ],
+          [
+            "REUSE",
+            "bootstrap/MLF/PreparedNativeData.hs",
+            2
+          ]
+        ]
+      },
+      "plan_sha256": "570fb1ea10773f6d0c8d2b0af71cb14bd657ba8288ecb43ed7000b185d736a69",
+      "medians": {
+        "wall": {
+          "G": 1.73,
+          "P": 1.28
+        },
+        "cpu": {
+          "G": 1.7200000000000002,
+          "P": 1.275
+        },
+        "rss_kib": {
+          "G": 226298.0,
+          "P": 228620.0
+        }
+      },
+      "measurements": [
+        {
+          "arm": "G",
+          "wall": 1.72,
+          "cpu": 1.7100000000000002,
+          "rss_kib": 226296
+        },
+        {
+          "arm": "P",
+          "wall": 1.29,
+          "cpu": 1.28,
+          "rss_kib": 228620
+        },
+        {
+          "arm": "P",
+          "wall": 1.27,
+          "cpu": 1.26,
+          "rss_kib": 228616
+        },
+        {
+          "arm": "G",
+          "wall": 1.74,
+          "cpu": 1.7300000000000002,
+          "rss_kib": 226296
+        },
+        {
+          "arm": "P",
+          "wall": 1.3,
+          "cpu": 1.29,
+          "rss_kib": 228620
+        },
+        {
+          "arm": "G",
+          "wall": 1.74,
+          "cpu": 1.73,
+          "rss_kib": 226300
+        },
+        {
+          "arm": "G",
+          "wall": 1.74,
+          "cpu": 1.7300000000000002,
+          "rss_kib": 226300
+        },
+        {
+          "arm": "P",
+          "wall": 1.28,
+          "cpu": 1.28,
+          "rss_kib": 228620
+        },
+        {
+          "arm": "P",
+          "wall": 1.28,
+          "cpu": 1.27,
+          "rss_kib": 228624
+        },
+        {
+          "arm": "G",
+          "wall": 1.71,
+          "cpu": 1.7000000000000002,
+          "rss_kib": 226296
+        },
+        {
+          "arm": "P",
+          "wall": 1.27,
+          "cpu": 1.26,
+          "rss_kib": 228620
+        },
+        {
+          "arm": "G",
+          "wall": 1.74,
+          "cpu": 1.73,
+          "rss_kib": 226300
+        },
+        {
+          "arm": "G",
+          "wall": 1.72,
+          "cpu": 1.71,
+          "rss_kib": 226300
+        },
+        {
+          "arm": "P",
+          "wall": 1.26,
+          "cpu": 1.26,
+          "rss_kib": 228620
+        },
+        {
+          "arm": "P",
+          "wall": 1.28,
+          "cpu": 1.28,
+          "rss_kib": 228620
+        },
+        {
+          "arm": "G",
+          "wall": 1.69,
+          "cpu": 1.6800000000000002,
+          "rss_kib": 226296
+        }
+      ]
+    },
+    "native_producer": {
+      "source_commit": "b5c714e82d50a1169f612ad9f4272d7740d8c4e1",
+      "tool_sha256": {
+        "compiler": "f5da794198509296ae759ade1413599ef273c5f75146344b1e335601f4ce8d4e",
+        "manager": "68a6ad0f79ea6791406c16d11d0a5441d567c041f665d57fa34127223f44b807",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "1b01764e5b0c015be4ffc86f2e98230d35b107465c7d32824bec716ae6884001"
+      },
+      "schedule": "split",
+      "crate_layout": "multi",
+      "cache_hits": 0,
+      "cache_lookups": 29,
+      "queries": {
+        "group_count": 8189,
+        "inferred_groups": 8189,
+        "reused_groups": 0
+      },
+      "products": {
+        "emlf": "60604bbd8376b14741295370291b2e709d259a4473f1625e4a96b322ef02915c",
+        "mlfpkg": "423fcca5daf1b710905e34dad79dc1ae509c0ce98adfc36c6d81fb69227e7f4e"
+      },
+      "wall_seconds": 140.36474652299876,
+      "sampled_process_tree_peak_rss_bytes": 1299124224,
+      "warm_seconds": 4.05934593100028,
+      "warm_hits": 20
+    }
+  },
+  "procedure": [
+    "Both arms reopen and read the resolved target source. Compare owner and exact decoded contents before reusing parsed metadata. Recheck the requested syntax on a hit. Limit retained source to 8 MiB of UTF-8 and 512 entries per graph. Changed sources and capacity misses use the ordinary parser. This is separate from target artifact and query reuse.",
+    "Use the normal production split graph and the fixed 108-module input. Produce the package plan in alternating order, eight times per arm on each lane. Check exact diagnostics on 80 accepted and rejected manifest cases. The 42 file checks include changed source, preserved mtime, removal and link replacement; see the individual cases. The registered unit tests also change the owner and asserted syntax.",
+    "Build both compiler and manager using the candidate. Run the registered graph and package tests, source writer regeneration, mandatory language controls and ten executable benchmarks linked against the real runtime. Use both producer lanes and compare LLVM, executable bytes and observed output.",
+    "Package planning and executable controls are separate from a cold compiler build. The complete cold-build section, when present, brackets two runs per producer with two single-worker GHC 9.14.1 controls. The target has no cached artifacts, uses real Clang -O2 and native linking, and uses the fixed parent target runtime in each cold comparison.",
+    "Phase durations are estimates from process-tree sampling. The RSS sum can double count shared pages. The Windows launcher uses a performance-core affinity mask; the WSL benchmark is pinned to one guest CPU. Physical guest placement is managed by Hyper-V."
+  ],
+  "lanes": {
+    "hosted": {
+      "manager_plan": {
+        "plan_sha256": "dd493d7d0630f4657f67481e1129960f4a55b614d85286ba77da813d60327e4e",
+        "diagnostics": {
+          "success": 10,
+          "rejected": 70
+        },
+        "records": [
+          {
+            "arm": "L",
+            "seconds": 1.8,
+            "cpu": 1.77,
+            "rss_kib": 226300
+          },
+          {
+            "arm": "P",
+            "seconds": 1.3,
+            "cpu": 1.29,
+            "rss_kib": 227256
+          },
+          {
+            "arm": "P",
+            "seconds": 1.3,
+            "cpu": 1.29,
+            "rss_kib": 227256
+          },
+          {
+            "arm": "L",
+            "seconds": 1.77,
+            "cpu": 1.76,
+            "rss_kib": 226300
+          },
+          {
+            "arm": "P",
+            "seconds": 1.27,
+            "cpu": 1.27,
+            "rss_kib": 227256
+          },
+          {
+            "arm": "L",
+            "seconds": 1.77,
+            "cpu": 1.75,
+            "rss_kib": 226296
+          },
+          {
+            "arm": "L",
+            "seconds": 1.77,
+            "cpu": 1.7400000000000002,
+            "rss_kib": 226296
+          },
+          {
+            "arm": "P",
+            "seconds": 1.3,
+            "cpu": 1.29,
+            "rss_kib": 227268
+          },
+          {
+            "arm": "P",
+            "seconds": 1.29,
+            "cpu": 1.28,
+            "rss_kib": 227252
+          },
+          {
+            "arm": "L",
+            "seconds": 1.71,
+            "cpu": 1.7000000000000002,
+            "rss_kib": 226300
+          },
+          {
+            "arm": "L",
+            "seconds": 1.72,
+            "cpu": 1.7100000000000002,
+            "rss_kib": 226300
+          },
+          {
+            "arm": "P",
+            "seconds": 1.28,
+            "cpu": 1.27,
+            "rss_kib": 227268
+          },
+          {
+            "arm": "L",
+            "seconds": 1.73,
+            "cpu": 1.72,
+            "rss_kib": 226300
+          },
+          {
+            "arm": "P",
+            "seconds": 1.27,
+            "cpu": 1.27,
+            "rss_kib": 227252
+          },
+          {
+            "arm": "P",
+            "seconds": 1.28,
+            "cpu": 1.28,
+            "rss_kib": 227256
+          },
+          {
+            "arm": "L",
+            "seconds": 1.72,
+            "cpu": 1.71,
+            "rss_kib": 226296
+          }
+        ],
+        "medians": {
+          "seconds": {
+            "L": 1.75,
+            "P": 1.2850000000000001
+          },
+          "cpu": {
+            "L": 1.73,
+            "P": 1.28
+          },
+          "rss_kib": {
+            "L": 226300.0,
+            "P": 227256.0
+          }
+        }
+      },
+      "registered_language_controls": 17,
+      "linked_programs": {
+        "binary-trees": {
+          "input": 16,
+          "output_sha256": "3b9e63e2b3523d282d08c35b889a2343c0ee7a24a2540ce6a41bc58f782cd7ff",
+          "llvm_sha256": "11badd9d6ae450b0ed1cde32127d43860d0ccea7597f40975d2c68e16ccdd51f",
+          "executable_sha256": "bce2509ceae55ce556bf413ca80067a057653ee7f79e226f4f930f397e491e12",
+          "expected_fixture_sha256": "b7f92c56b5d8aeb0a4d698842d1d87a57b4909865c3c84e5e10313e16663c3cb"
+        },
+        "spectral-norm": {
+          "input": 1000,
+          "output_sha256": "ab9143969dccdc1ca1f49d5e60c4fc40b4299e9fd2841f8d358a0cde47f78427",
+          "llvm_sha256": "e01509c00988e319950fe905488c6cd43058fa4f66bb4c0e81586b30cb3474a6",
+          "executable_sha256": "add1772f7c00db834a6de9b777c36b177cb3621d19fb0ebe15206ca9c7a96884",
+          "expected_fixture_sha256": "a95e11fa07f7b196ef488e73f67afbbbc16cf6a2c6de5f8d54ea49821fe604e6"
+        },
+        "fannkuch-redux": {
+          "input": 9,
+          "output_sha256": "8240a83dc671a1906b1f4ce51a46866362bec862c62128f4429ec1f3e7bf1bb8",
+          "llvm_sha256": "2a3c5009060b9c26975d29f214fa08970323459d7415753fdb4fcfd6cf74b261",
+          "executable_sha256": "229e20337e82ad6a6334c40ef950dd795004974e485f4b47bdc20f304d864999",
+          "expected_fixture_sha256": "2dc0a3cd4a547ba69389f97f3b447bd4d487fe6216c3cacd2f9bf8c908dc127f"
+        },
+        "pidigits": {
+          "input": 1200,
+          "output_sha256": "282f8b2e64861491f0abec936f6fe7a3ca9b335ec567a5476b0ed018b36e6095",
+          "llvm_sha256": "3c58a867ad0f5a7299758c0fa6a57687efa94f0486bf8f23bab5f0c7961843a7",
+          "executable_sha256": "cd0585bae7266a8c19cc4530f7c3fda4c187918aa8beddd63d848cfb884d86ec",
+          "expected_fixture_sha256": "dbf95cc20ad23ff1a385d30436f0c63b5ae7f41bb1003cf204f5e4888b74a39c"
+        },
+        "n-body": {
+          "input": 200000,
+          "output_sha256": "9f7da97662c75f746058a652d3e961ae8d291b7aa2e4edcc236b3be40daa595b",
+          "llvm_sha256": "7c17e16b1aafb211ea0e1493fecbbfe47ee44d2f1248a930dd1c8ed8b468f8af",
+          "executable_sha256": "118d8cf22ad7989d73d0531f7bfca0922bdffb296e7d0852648c58a0703a424b",
+          "expected_fixture_sha256": "76de83d6d51a74f82828547423f516e7815cfe8cfea6290a2831aa173f806de7"
+        },
+        "fasta": {
+          "input": 60000,
+          "output_sha256": "28c2a6907df6964df59d78d861fa155b55fdfeecd4171d4b94ba591187439157",
+          "llvm_sha256": "7023d6c4d09cc9bf9fdb5046969d40d46f713ef51256bc2c7c2a47ecfcb66cc7",
+          "executable_sha256": "eaa02e9d029e04b0494c908fe630b63a5c140c46f95ab4f4eb393f87c4b23af9",
+          "expected_fixture_sha256": "62d1e8d0df7938d2aefda9a37887e0389231ea72c099c29a51afb6edca1bdc73"
+        },
+        "mandelbrot": {
+          "input": 500,
+          "output_sha256": "2b156dac6890921dc5e5a15ed56b2f5c522168bf87934ee92d0ae81e2c069237",
+          "llvm_sha256": "32d80c40d175dad729b353eb172a03a5698459e3fe141b95076a62bf675efa57",
+          "executable_sha256": "c38ce8cbb2cdbfb8ee8b837012bcc1582e634516c76280629d9484d71c043d9d",
+          "expected_fixture_sha256": "97610473750700638fc63d13cfa49d339b67c18e7f26b3f9c9acb61e746472d5"
+        },
+        "reverse-complement": {
+          "input": 60000,
+          "output_sha256": "95e6e16a27622f91099e203ccd24d8a23093c226e31b8bdf27f18c2cd6c8b2aa",
+          "llvm_sha256": "3290ea57482913b3bb9347e670eb3c9b77950f26df213dd2f4dd086123a26198",
+          "executable_sha256": "26863f027e40f05e48e944e1d59f017ece988330fbc016483d9ee6d41de46229",
+          "expected_fixture_sha256": "549dcdcc7df2685145e6cbdfd682469bd9c12ff1beec93c270f8ba447acd4855"
+        },
+        "k-nucleotide": {
+          "input": 60000,
+          "output_sha256": "1a99531a28d404f095dbb08fefc57a80797adbb89c29a5ab93a6779a374c805d",
+          "llvm_sha256": "dc7834a576c2c8e14bb672fc0869e975d8abcad4ea406ce8c344f6f01f236d76",
+          "executable_sha256": "8077ed2029b088e74eb65af3bcc1ea607267c3ad533b14038bf04ad3ec18ce24",
+          "expected_fixture_sha256": "baa63c46addb89c63e68ea0055952847fbccf450e89997b2b62234c90e66f500"
+        },
+        "regex-redux": {
+          "input": 6000,
+          "output_sha256": "fe7d437a8f0ed24ebd8a4f6ff2b4735d14fc6eb03dd3dbb286546346d439f107",
+          "llvm_sha256": "a3132ebaf7c4e26a8fbf37834c7ebb954cf7d813282afc0ae7477daac19d47ae",
+          "executable_sha256": "ca8735e7725cbd16bc6167a0573562f809b1210c73c91b1710d6986903f65f9c",
+          "expected_fixture_sha256": "9f417691b946e86f2a86df4340c17f8b5c7bd5f977df525072c66c89b8a656f1"
+        }
+      }
+    },
+    "native": {
+      "manager_plan": {
+        "plan_sha256": "9b05802315e362affb2b4d8a4fe2f2f1daefce921edc26aa1c5baf848e23890a",
+        "diagnostics": {
+          "success": 10,
+          "rejected": 70
+        },
+        "records": [
+          {
+            "arm": "L",
+            "seconds": 5.25,
+            "cpu": 5.239999999999999,
+            "rss_kib": 522572
+          },
+          {
+            "arm": "P",
+            "seconds": 3.53,
+            "cpu": 3.52,
+            "rss_kib": 373776
+          },
+          {
+            "arm": "P",
+            "seconds": 3.56,
+            "cpu": 3.53,
+            "rss_kib": 373524
+          },
+          {
+            "arm": "L",
+            "seconds": 5.22,
+            "cpu": 5.2,
+            "rss_kib": 522828
+          },
+          {
+            "arm": "P",
+            "seconds": 3.57,
+            "cpu": 3.5500000000000003,
+            "rss_kib": 373776
+          },
+          {
+            "arm": "L",
+            "seconds": 5.16,
+            "cpu": 5.12,
+            "rss_kib": 522828
+          },
+          {
+            "arm": "L",
+            "seconds": 5.06,
+            "cpu": 5.0600000000000005,
+            "rss_kib": 522828
+          },
+          {
+            "arm": "P",
+            "seconds": 3.57,
+            "cpu": 3.55,
+            "rss_kib": 373776
+          },
+          {
+            "arm": "P",
+            "seconds": 3.53,
+            "cpu": 3.52,
+            "rss_kib": 373776
+          },
+          {
+            "arm": "L",
+            "seconds": 5.24,
+            "cpu": 5.23,
+            "rss_kib": 522828
+          },
+          {
+            "arm": "L",
+            "seconds": 5.16,
+            "cpu": 5.15,
+            "rss_kib": 522572
+          },
+          {
+            "arm": "P",
+            "seconds": 3.52,
+            "cpu": 3.52,
+            "rss_kib": 373776
+          },
+          {
+            "arm": "L",
+            "seconds": 5.14,
+            "cpu": 5.140000000000001,
+            "rss_kib": 522828
+          },
+          {
+            "arm": "P",
+            "seconds": 3.49,
+            "cpu": 3.49,
+            "rss_kib": 373776
+          },
+          {
+            "arm": "P",
+            "seconds": 3.54,
+            "cpu": 3.53,
+            "rss_kib": 373772
+          },
+          {
+            "arm": "L",
+            "seconds": 5.14,
+            "cpu": 5.130000000000001,
+            "rss_kib": 522572
+          }
+        ],
+        "medians": {
+          "seconds": {
+            "L": 5.16,
+            "P": 3.535
+          },
+          "cpu": {
+            "L": 5.1450000000000005,
+            "P": 3.525
+          },
+          "rss_kib": {
+            "L": 522828.0,
+            "P": 373776.0
+          }
+        }
+      },
+      "registered_language_controls": 17,
+      "linked_programs": {
+        "binary-trees": {
+          "input": 16,
+          "output_sha256": "3b9e63e2b3523d282d08c35b889a2343c0ee7a24a2540ce6a41bc58f782cd7ff",
+          "llvm_sha256": "11badd9d6ae450b0ed1cde32127d43860d0ccea7597f40975d2c68e16ccdd51f",
+          "executable_sha256": "bce2509ceae55ce556bf413ca80067a057653ee7f79e226f4f930f397e491e12",
+          "expected_fixture_sha256": "b7f92c56b5d8aeb0a4d698842d1d87a57b4909865c3c84e5e10313e16663c3cb"
+        },
+        "spectral-norm": {
+          "input": 1000,
+          "output_sha256": "ab9143969dccdc1ca1f49d5e60c4fc40b4299e9fd2841f8d358a0cde47f78427",
+          "llvm_sha256": "e01509c00988e319950fe905488c6cd43058fa4f66bb4c0e81586b30cb3474a6",
+          "executable_sha256": "add1772f7c00db834a6de9b777c36b177cb3621d19fb0ebe15206ca9c7a96884",
+          "expected_fixture_sha256": "a95e11fa07f7b196ef488e73f67afbbbc16cf6a2c6de5f8d54ea49821fe604e6"
+        },
+        "fannkuch-redux": {
+          "input": 9,
+          "output_sha256": "8240a83dc671a1906b1f4ce51a46866362bec862c62128f4429ec1f3e7bf1bb8",
+          "llvm_sha256": "2a3c5009060b9c26975d29f214fa08970323459d7415753fdb4fcfd6cf74b261",
+          "executable_sha256": "229e20337e82ad6a6334c40ef950dd795004974e485f4b47bdc20f304d864999",
+          "expected_fixture_sha256": "2dc0a3cd4a547ba69389f97f3b447bd4d487fe6216c3cacd2f9bf8c908dc127f"
+        },
+        "pidigits": {
+          "input": 1200,
+          "output_sha256": "282f8b2e64861491f0abec936f6fe7a3ca9b335ec567a5476b0ed018b36e6095",
+          "llvm_sha256": "3c58a867ad0f5a7299758c0fa6a57687efa94f0486bf8f23bab5f0c7961843a7",
+          "executable_sha256": "cd0585bae7266a8c19cc4530f7c3fda4c187918aa8beddd63d848cfb884d86ec",
+          "expected_fixture_sha256": "dbf95cc20ad23ff1a385d30436f0c63b5ae7f41bb1003cf204f5e4888b74a39c"
+        },
+        "n-body": {
+          "input": 200000,
+          "output_sha256": "9f7da97662c75f746058a652d3e961ae8d291b7aa2e4edcc236b3be40daa595b",
+          "llvm_sha256": "7c17e16b1aafb211ea0e1493fecbbfe47ee44d2f1248a930dd1c8ed8b468f8af",
+          "executable_sha256": "118d8cf22ad7989d73d0531f7bfca0922bdffb296e7d0852648c58a0703a424b",
+          "expected_fixture_sha256": "76de83d6d51a74f82828547423f516e7815cfe8cfea6290a2831aa173f806de7"
+        },
+        "fasta": {
+          "input": 60000,
+          "output_sha256": "28c2a6907df6964df59d78d861fa155b55fdfeecd4171d4b94ba591187439157",
+          "llvm_sha256": "7023d6c4d09cc9bf9fdb5046969d40d46f713ef51256bc2c7c2a47ecfcb66cc7",
+          "executable_sha256": "eaa02e9d029e04b0494c908fe630b63a5c140c46f95ab4f4eb393f87c4b23af9",
+          "expected_fixture_sha256": "62d1e8d0df7938d2aefda9a37887e0389231ea72c099c29a51afb6edca1bdc73"
+        },
+        "mandelbrot": {
+          "input": 500,
+          "output_sha256": "2b156dac6890921dc5e5a15ed56b2f5c522168bf87934ee92d0ae81e2c069237",
+          "llvm_sha256": "32d80c40d175dad729b353eb172a03a5698459e3fe141b95076a62bf675efa57",
+          "executable_sha256": "c38ce8cbb2cdbfb8ee8b837012bcc1582e634516c76280629d9484d71c043d9d",
+          "expected_fixture_sha256": "97610473750700638fc63d13cfa49d339b67c18e7f26b3f9c9acb61e746472d5"
+        },
+        "reverse-complement": {
+          "input": 60000,
+          "output_sha256": "95e6e16a27622f91099e203ccd24d8a23093c226e31b8bdf27f18c2cd6c8b2aa",
+          "llvm_sha256": "3290ea57482913b3bb9347e670eb3c9b77950f26df213dd2f4dd086123a26198",
+          "executable_sha256": "26863f027e40f05e48e944e1d59f017ece988330fbc016483d9ee6d41de46229",
+          "expected_fixture_sha256": "549dcdcc7df2685145e6cbdfd682469bd9c12ff1beec93c270f8ba447acd4855"
+        },
+        "k-nucleotide": {
+          "input": 60000,
+          "output_sha256": "1a99531a28d404f095dbb08fefc57a80797adbb89c29a5ab93a6779a374c805d",
+          "llvm_sha256": "dc7834a576c2c8e14bb672fc0869e975d8abcad4ea406ce8c344f6f01f236d76",
+          "executable_sha256": "8077ed2029b088e74eb65af3bcc1ea607267c3ad533b14038bf04ad3ec18ce24",
+          "expected_fixture_sha256": "baa63c46addb89c63e68ea0055952847fbccf450e89997b2b62234c90e66f500"
+        },
+        "regex-redux": {
+          "input": 6000,
+          "output_sha256": "fe7d437a8f0ed24ebd8a4f6ff2b4735d14fc6eb03dd3dbb286546346d439f107",
+          "llvm_sha256": "a3132ebaf7c4e26a8fbf37834c7ebb954cf7d813282afc0ae7477daac19d47ae",
+          "executable_sha256": "ca8735e7725cbd16bc6167a0573562f809b1210c73c91b1710d6986903f65f9c",
+          "expected_fixture_sha256": "9f417691b946e86f2a86df4340c17f8b5c7bd5f977df525072c66c89b8a656f1"
+        }
+      }
+    }
+  }
+}

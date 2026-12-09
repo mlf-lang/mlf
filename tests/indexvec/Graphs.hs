@@ -1,7 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main where
 
-import Control.Exception (ErrorCall, displayException, evaluate, try)
+import Control.Exception (bracket, ErrorCall, displayException, evaluate, try)
+import qualified System.Directory as SavedFile
+import qualified System.IO as SavedIO
 import Control.Monad (filterM, forM_, unless)
 import Data.Bits (testBit)
 import Data.List (intercalate, isInfixOf, nub, sort)
@@ -4923,7 +4925,43 @@ manifestSyntaxChecks = do
           (T.Right a,T.Right b) -> check "manifest syntax tree" True (Equality.eqSourceModuleBits a b)
           _ -> fail ("manifest profile changed acceptance: " ++ H.unpack src)
 
+-- A source reread must still observe changes to the contents, owner and
+-- syntax declaration. The budget counts UTF-8 bytes across distinct paths.
+savedModuleChecks :: IO ()
+savedModuleChecks = do
+  let record path text = P.ParsedModule (H.literal text) T.LegacyEmlfV1
+        (P.Module "Example" "pkg" (H.literal path) [])
+      summarize (bytes,rows) = (bytes,M.size rows)
+      first = P.rememberModule 2 (4,M.empty) (record "one" "é")
+      duplicate = P.rememberModule 2 first (record "one" "x")
+      second = P.rememberModule 2 duplicate (record "two" "ab")
+  check "source input budget uses UTF-8" (2,1) (summarize first)
+  check "repeated path keeps its budget" (2,1) (summarize duplicate)
+  check "exact byte budget" (0,2) (summarize second)
+  check "input beyond the entry budget" (0,2) (summarize (P.rememberModule 2 second (record "three" "")))
+  check "input beyond the byte budget" (2,1) (summarize (P.rememberModule 5 first (record "three" "abc")))
+  temp <- SavedFile.getTemporaryDirectory
+  bracket (do
+      (path,h) <- SavedIO.openTempFile temp "mlf-module-reads.emlf"
+      SavedIO.hClose h
+      pure path) SavedFile.removeFile $ \path -> do
+    let file = H.literal path
+        describe row = let m = P.parsedModule row in
+          (H.unpack (P.moduleName m),H.unpack (P.moduleOwner m),map H.unpack (P.moduleImports m))
+        readOne rows owner = P.readModuleUsing rows "" (H.literal owner) file
+    writeFile path "module Example where { import First; x = 1 }\n"
+    saved <- readOne M.empty "pkg"
+    let (_,rows) = P.rememberModule 2 (1024,M.empty) saved
+    same <- readOne rows "pkg"
+    check "unchanged target metadata" ("Example","pkg",["First"]) (describe same)
+    owner <- readOne rows "other"
+    check "metadata for another owner" ("Example","other",["First"]) (describe owner)
+    writeFile path "module Changed where { import Other; x = 2 }\n"
+    changed <- readOne rows "pkg"
+    check "changed contents read from the same path" ("Changed","pkg",["Other"]) (describe changed)
+
 main = do
+  savedModuleChecks
   manifestSyntaxChecks
   extendedDeclarationRows
   OptimizationCrates.run
