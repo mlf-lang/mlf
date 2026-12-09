@@ -73,7 +73,8 @@ class Pins:
 class MemoryBuild:
     """Exercise production authentication without allocating source/log files."""
     def __init__(self):
-        self.root = Path('/__builtin_fixture__/source')
+        fixture = Path(Path(sys.executable).anchor) / '__builtin_fixture__'
+        self.root = fixture / 'source'
         self.build = self.root / '.mlf-build/test'
         self.path = self.build / 'receipt.json'
         self.files = {}
@@ -107,20 +108,20 @@ class MemoryBuild:
             'resolved_modules': {row['module']: self.v.identified(self.root / row['path']) for row in self.manifest['modules']},
             'resolved_host_modules': {name: self.v.identified(self.root / p) for name, p in g.HOST_MODULES.items()},
             'configuration_inputs': {p: self.v.identified(self.root / p) for p in config},
-            'host_inputs': {p: self.v.identified(self.root / p) for p in host},
+            'host_inputs': {str(Path(p)): self.v.identified(self.root / p) for p in host},
             'builtin_verification_helpers': {p: self.v.identified(self.root / p) for p in self.v.HELPERS},
             'prepared_verification_helper': add(self.root / 'tools/shared/verify_prepared_libraries.py'),
             'prepared_verification': {'kind': 'empty'},
-            'ghc': {**add(Path('/__builtin_fixture__/launcher/ghc')), 'version': '9.14.1'},
-            'cc': add(Path('/__builtin_fixture__/tools/cc')),
-            'ghc_settings': add(Path('/__builtin_fixture__/ghc/lib/settings')),
+            'ghc': {**add((fixture / 'launcher/ghc')), 'version': '9.14.1'},
+            'cc': add((fixture / 'tools/cc')),
+            'ghc_settings': add((fixture / 'ghc/lib/settings')),
             'outputs': {row['name']: add(self.build / 'bin' / row['name']) for row in self.manifest['executables']},
             'commands': [], 'inferred_shared_interfaces': {'synthetic': 'interfaces'}}
         for key in ('source_syntax', 'primitive_abi', 'builtin_interface', 'frontend_semantics'):
             r[key] = self.manifest[key]
-        actual = add(Path('/__builtin_fixture__/ghc/bin/ghc-9.14.1'))
+        actual = add((fixture / 'ghc/bin/ghc-9.14.1'))
         r['toolchain'] = {'actual_ghc': actual, 'files': {p['path']: p['sha256'] for p in [actual, r['ghc'], r['cc']]}}
-        dep = add(Path('/__builtin_fixture__/packages/base.hi'))
+        dep = add((fixture / 'packages/base.hi'))
         self.dependencies = {'packages': ['base'], 'files': {dep['path']: dep['sha256']}}
         r['installed_dependencies'] = copy.deepcopy(self.dependencies)
         for filename, key in [('packages.txt', 'package_database_sha256'), ('ghc-info.txt', 'ghc_info_sha256')]:
