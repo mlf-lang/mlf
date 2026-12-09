@@ -115,6 +115,11 @@ sampled process tree fell from 1,773 to 1,294 MiB. A fork can count
 shared pages twice in that metric. The largest individual process was
 about 889 MiB on both sides.
 
+The native producer took 260.55 s before and 255.64 s after in a
+separate four-build block. Its GHC controls averaged 114.34 s. The native
+candidate still took 2.236 times as long as GHC. The hosted and native
+blocks produced the same executable from the frozen target inputs.
+
 Run `python3 -B -m unittest test_linux_spawn test_runtime_protocol` from
 `tools/performance/process-spawn` to check environment and process group
 inheritance, descriptors, signals, timeouts, and fallback behavior.
