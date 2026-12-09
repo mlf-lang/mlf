@@ -143,6 +143,14 @@ still take longer than GHC. The native peak fell in this comparison, while the
 hosted tree sample rose by 7 MiB. Individual-process peaks, per-crate times
 and the separate two-tool bootstrap are in the receipt.
 
+The [generated-program checks](evidence/split-combined-programs.json) compare
+ten benchmarks emitted by each compiler in both lanes. Every pair produced
+identical LLVM and program output. Each executable used its own runtime, so
+the collector change affected the linked bytes. Across the ten benchmarks the
+geometric mean elapsed-time ratio was 0.999 for programs emitted by the hosted
+producer and 0.976 for programs emitted by the native producer. Individual
+programs varied, and these short runs measure the generated programs only.
+
 ### Allocation requests in the native compiler
 
 The [allocation counts](evidence/split-native-allocation-profile.json) cover
