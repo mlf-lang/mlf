@@ -231,6 +231,21 @@ These [matched measurements](evidence/split-resolved-graph-history.json) use [th
 The current complete target at e2fff438 has its own comparison below. The [earlier historical data](evidence/split-published-history.json) retains the identity of its previous compiler.
 <!-- historical-resolved-graph-end -->
 
+### Example-trained native producer setup
+
+This optional Linux x86-64 experiment trained both generated native tools. The default producer is unchanged. The measured complete compiler used ordinary split scheduling, cold checked caches, native linking and Clang -O2. [Per-run wall/CPU time, process and process-tree RSS, query decisions, compiler identities and phase timings](evidence/split-native-ir-feedback.json).
+
+| Native producer | Complete cold s | GHC s | MLF/GHC | Peak process MiB | Peak tree MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 233.89 | 117.03 | 1.9985 | 2030.0 | 2552.4 |
+| Example-trained | 229.13 | 117.03 | 1.9578 | 2070.0 | 2590.4 |
+
+Run the ordinary cold build of both tools and retain its populated cache, build report and receipt. The training command verifies these inputs and its no-feedback controls. Provide an unused output directory, the matching Clang profile runtime archive and an available Linux CPU. Training uses repository examples only. The earlier configuration that also applied feedback to the C runtime failed to build the full target. Its elapsed time is excluded.
+
+    python3 -B "$perf/train_native_producers.py" --source "$SOURCE" --report "$BUILD/build-report.json" --receipt "$COLD/split-receipt.json" --cache "$CACHE" --stock-bin "$BUILD/bin" --clang "$CLANG" --runner "$RUNNER" --llvm-profdata "$LLVM_PROFDATA" --profile-runtime "$PROFILE_RUNTIME" --cpu "$CPU" --output "$TRAINED"
+
+Repeat the held-out current target with split_run.py, using the trained emlf and mlfpkg. These figures describe the native lane only. Run `python3 -B -m unittest test_train_native_producers` in this directory for the input, ELF equivalence and runtime-selection controls.
+
 ### Reuse resolved identities during graph traversal
 
 A graph traversal that has just resolved an identity uses that representative when reading the same immutable graph. The external lookup still reports the original requested identity. A missing kind lookup keeps the previously resolved identity in its diagnostic. Ordered traversal and binder containment keep their original caches, visited sets and short-circuit order.
