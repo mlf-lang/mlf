@@ -124,6 +124,25 @@ Run `python3 -B -m unittest test_linux_spawn test_runtime_protocol` from
 `tools/performance/process-spawn` to check environment and process group
 inheritance, descriptors, signals, timeouts, and fallback behavior.
 
+### Combined split producer on the current workload
+
+The [combined producer comparison](evidence/split-integrated-current.json) measures
+the parser, package manager and collector changes together on the same frozen
+108-module target. Each lane has two runs per producer, bracketed by two fresh
+single-core GHC builds. Times below are geometric means.
+
+| Producer | Previous seconds | Combined seconds | GHC seconds | Combined / GHC | Highest process-tree RSS, previous / combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GHC-hosted MLF | 136.60 | 134.92 | 109.27 | 1.235 | 1,153 / 1,161 MiB |
+| MLF-generated native | 244.10 | 236.54 | 109.83 | 2.154 | 2,988 / 2,784 MiB |
+
+Every cold MLF run inferred all 8,081 groups with zero target cache hits and
+linked the same executable. Editing one group reinferred one and reused 8,080.
+Restoring the source reproduced the original binary. Both combined producers
+still take longer than GHC. The native peak fell in this comparison, while the
+hosted tree sample rose by 7 MiB. Individual-process peaks, per-crate times
+and the separate two-tool bootstrap are in the receipt.
+
 ## Historical endpoints
 
 Follow-up: the [2026-11-02 UTF-8 host fix](../llvm-memory/README.md) resolves the
