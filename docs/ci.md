@@ -158,11 +158,11 @@ repository branch protection.
 
 ## Required compiler source coverage
 
-CI runs the source harness from the authenticated direct GHC build. The
-parallel `ghc-o0` job keeps direct `-O0` compilation and builtin freshness
-coverage without blocking downstream jobs. After the shared `ghc-o2` producer
-finishes, three jobs run the routine, parity, and native lifecycle checks
-alongside the shared backend suite build and four balanced `optimizer` shards
+The [CI workflow](../.github/workflows/ci.yml) builds and authenticates the
+direct GHC `-O2` tools in `ghc-o2`. The shared source harness jobs receive the
+current run's producer by artifact ID and verify its payload SHA-256. After
+the producer finishes, three jobs run the routine, parity, and native lifecycle
+checks alongside the shared backend suite build and four `optimizer` shards
 (`optimizer-stdlib`, `optimizer-patricia`, `optimizer-graphs`,
 `optimizer-shapes`). The routine, parity and optimizer jobs install the GHC SDK
 they use and authenticate the transferred O2 producer against it. Each job
@@ -179,8 +179,8 @@ requires the successful parity receipt and shard 3 requires the lifecycle
 receipt. Each preparation records its result before uploading evidence.
 If that upload alone fails, the corresponding shard can still run for
 diagnostics, and the failed preparation job fails the PR gate. A failed
-campaign or a cancelled run blocks the corresponding shard. Shards 1,
-4, 5, 6, 7, and 8 start after `ghc-o2` and the shared suite finish.
+campaign or a cancelled run blocks the corresponding shard. Shards 1 and 4
+start after `ghc-o2` and the shared suite finish.
 That preserves backend diagnostics on shard 1 if an independent routine
 check fails. The four `optimizer` shards run their partitioned O2 checks in
 parallel after `ghc-o2` finishes. Each backend and optimizer shard publishes
@@ -219,11 +219,11 @@ The 53 backend families split `backends/primitive-runtime` into
 exact 541 distinct fixtures and 599 paired interpreter/LLVM rows.
 Family weights use elapsed wall time from completed GitHub-hosted GHC O2 run
 [47658640088](https://github.com/mlf-lang/mlf/actions/runs/47658640088)
-(PR #146). Because `lifecycle-checks` now finishes alongside `backends-suite`
-under GHC O2, shards 1 and 3–8 carry zero campaign offset, while shard 2
-carries a 900-second warm-suite start offset matching the gap between
-`parity-checks` and a warm `backends-suite` restore. Within each shard runner,
-`tools/testing/backend_shard.py` schedules up to four concurrent
+(PR #146). The partitioner starts with offsets of 0, 1200, 400, and 0 in
+sequential family-seconds to account for the parity and lifecycle prerequisites.
+These are partition weights, not measured workflow delays. Within each shard
+runner, [the backend shard driver](../tools/testing/backend_shard.py) schedules
+up to four concurrent
 `compiler-tests select` workers (in disjoint `--build-dir` directories sharing
 the file-locked `--cache-dir`) and verifies the disjoint union of all 541 cases
 and 599 paired observations before publishing its shard output. `backends-suite`
