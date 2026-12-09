@@ -169,6 +169,23 @@ executables as their paired parents. The integrated source also passed the
 registered checks, the cold and warm two-tool build, and all 17 language
 controls with each producer.
 
+### Cold results for the combined pull-request changes
+
+The [combined-source receipt](evidence/split-public-combined-current.json)
+matches the measured compiler to the pull request by tracked file modes
+and blob IDs. All differences are documentation, profiling tools or
+receipts. It also records identical LLVM, native executables and expected
+program output for ten generated workloads per producer after package
+discovery changed.
+
+On the frozen 108-module target, the hosted producer averaged 137.29
+seconds and GHC averaged 113.11 seconds (ratio 1.2138). These are
+geometric means of two cold runs each. The hosted producer peaked at
+888.91 MiB in one process and 1,240.88 MiB for the sampled process tree.
+The separate GHC controls peaked at 1,047.50 and 1,271.04 MiB. The
+receipt includes the bracketing order, per-job observations and the
+single-edit and cache restoration checks.
+
 ### CPU samples during a production native library build
 
 The [native library profile](evidence/split-passive-native-library.json)
