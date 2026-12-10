@@ -261,6 +261,8 @@ The example-trained setup accepts `--profile-runtime-frames` on Linux x86-64 wit
 
 Seconds saved per matched pair in run order were +2.41, +1.56, +2.02 and +0.72. All eight native cold builds inferred all 8,081 groups from an empty cache, admitted nine native library dependencies and produced identical target executables. Regenerating the example profile changed the producer binaries. Reusing each saved profile reproduced its measured candidate binaries byte for byte.
 
+In a [separate 128 MiB nursery comparison](evidence/split-native-runtime-frame-nursery.json), the same independently trained producer binaries took 224.72 s with LLVM-only feedback and 225.86 s with runtime feedback. The matched GHC control took 119.12 s. Paired seconds saved were +0.02 and -2.31. Peak tree RSS reached 2396.5 and 2444.8 MiB. Both arms used `MLF_NURSERY_MB=128`. Each configuration uses its own GHC controls. The measured effects of training and nursery size cannot be multiplied.
+
 Use the training command below with the extra flag to reproduce this configuration. The target retains the ordinary split scheduler and Clang -O2. The experiment used the default nursery in both arms. [Full cold, warm and single-edit receipts, tool hashes, frame sizes, phase timings and generated-program checks](evidence/split-native-runtime-frame-feedback.json).
 
 ### Example-trained native producer setup
