@@ -237,6 +237,8 @@ The current complete target at e2fff438 has its own comparison below. The [earli
 
 The [GHC-hosted comparison](evidence/split-upstream220-hosted.json) took 135.13 s on the branch and 132.17 s with the upstream sources, versus 115.57 s for GHC. The candidate-to-GHC ratio was 1.1436. Paired seconds saved were +5.31 and +0.62. Peak individual RSS changed from 960.0 to 939.1 MiB and peak tree RSS from 1182.8 to 1264.3 MiB. The four MLF builds produced the same executable.
 
+The [MLF-generated native comparison](evidence/split-upstream220-native.json) took 227.58 s on the branch and 220.23 s with the upstream sources, versus 113.16 s for GHC. The candidate-to-GHC ratio was 1.9461. Paired seconds saved were +6.25 and +8.46. Peak individual RSS changed from 2029.4 to 2152.9 MiB and peak tree RSS from 2551.9 to 2642.7 MiB. The four MLF builds produced the same executable.
+
 ### Direct helper calls in generated native workers
 
 The [allocation-site receipt](evidence/split-native-state-worker-sites.json) supplements the [constructor census](evidence/split-native-allocation-profile.json) with direct calls from specific LLVM functions. A single-threaded native compiler checked the same 25 modules under both binaries. The interface, checked object, query report and all 3,465 query products matched. All ten regenerated instrumented units matched the LLVM used for the measured executable.
