@@ -424,6 +424,8 @@ Use an unprofiled cold split receipt from the same projection, toolchain and CPU
 
     python3 -B "$perf/profile_hosted_split.py" record --reference "$REFERENCE/split-receipt.json" --perf "$PERF_BIN" --compiler "$TOOLBIN/emlf" --manager "$TOOLBIN/mlfpkg" --runner "$RUNNER" --clang "$CLANG" --runtime "$RUNTIME" --manifest "$PROJECTION/mlf-package.json" --cpu "$CPU" --scratch "$SCRATCH" --output "$PROFILE"
 
+A child can keep its PID when it replaces the package manager with a compiler or Clang. The sampler starts charging a recorded command at its own executable mapping and ends at the next exec or PID reuse. Replaying these captures removed 231 samples from the first hosted manager count and 1,237 Clang samples from the second native manager count. Both pairs retain the same direct executable and function counts. The native evidence also includes an independent cold recording with the corrected observer.
+
 The summarize subcommand can replay existing captures. Run `python3 -B -m unittest test_profile_hosted_split` in this directory for the parser, identity, routing and cache controls. [Both profiles, per-action counts and original receipt digests](evidence/split-hosted-cpu-samples.json).
 
 ### CPU samples in complete native self-builds

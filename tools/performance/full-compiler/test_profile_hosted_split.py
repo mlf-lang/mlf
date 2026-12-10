@@ -1,4 +1,5 @@
 import copy
+import io
 import unittest
 import profile_hosted_split as p
 
@@ -17,6 +18,80 @@ class HostedSplitProfile(unittest.TestCase):
         self.assertEqual(list(p.observations(data)),[(23,'leaf','/host/emlf'),(23,'[unknown]','/host/emlf'),(30,'fn (outer)','/host/mlfpkg')])
         for row in ['23','23 label (fake)','23  ff label']:
             with self.assertRaises(ValueError):list(p.observations([row]))
+    def lifetime_events(self, records):
+        text = ''.join(f'{pid}/{tid} {number}.000000000: {body}\n'
+                       for number, (pid, tid, body) in enumerate(records, 1))
+        return list(p.image_observations(io.StringIO(text), self.pids))
+
+    def test_fork_snapshot_does_not_charge_clang_to_manager(self):
+        records = [
+            (30, 30, 'PERF_RECORD_COMM exec: mlfpkg:30/30'),
+            (30, 30, 'PERF_RECORD_MMAP2 30/30: [0x2(0x1) @ 0 01:01 1 1]: r-xp /host/mlfpkg'),
+            (30, 30, 'ff allocator (/lib/c.so)'),
+            (30, 30, 'PERF_RECORD_FORK(23:23):(30:30)'),
+            (23, 23, 'fe forked (/host/mlfpkg)'),
+            (23, 23, 'PERF_RECORD_COMM exec: emlf:23/23'),
+            (23, 23, 'PERF_RECORD_MMAP2 23/23: [0x2(0x1) @ 0 01:01 1 1]: r-xp /host/emlf'),
+            (23, 23, 'ff worker (/host/emlf)'),
+            (23, 23, 'PERF_RECORD_FORK(23:78):(23:23)'),
+            (23, 78, 'ff threaded (/lib/c.so)'),
+            (30, 30, 'PERF_RECORD_COMM exec: clang:30/30'),
+            (30, 30, 'PERF_RECORD_MMAP2 30/30: [0x3(0x1) @ 0 01:01 1 1]: r-xp /usr/bin/clang'),
+            (30, 30, 'ff Optimizer (/lib/libLLVM.so)')]
+        self.assertEqual(self.lifetime_events(records), [
+            (30,'allocator','/lib/c.so'),(0,'forked','/host/mlfpkg'),(23,'worker','/host/emlf'),
+            (23,'threaded','/lib/c.so'),(0,'Optimizer','/lib/libLLVM.so')])
+
+    def test_mapping_identity_and_reused_pid(self):
+        start = 'PERF_RECORD_COMM exec: emlf:23/23'
+        mm = 'PERF_RECORD_MMAP2 23/23: [0x2(0x1) @ 0 01:01 1 1]: '
+        records = [(23,23,start),(23,23,mm+'r--p /other.so'),(23,23,mm+'r-xp /host/emlf'),
+                   (23,23,'ff first (/host/emlf)'),(23,23,start),
+                   (23,23,mm+'r-xp /another/emlf'),(23,23,'ff other (/lib/c.so)')]
+        self.assertEqual([v[0] for v in self.lifetime_events(records)],[23,0])
+        reused = records + [(77,77,'PERF_RECORD_FORK(23:23):(77:77)')]
+        self.assertEqual([v[0] for v in self.lifetime_events(reused)],[0,0])
+        records += [(23,23,start),(23,23,'PERF_RECORD_MMAP 23/23: [0x1(0x8) @ 0]: /host/emlf'),
+                    (23,23,'ff two (/host/emlf)')]
+        self.assertEqual([v[0] for v in self.lifetime_events(records)],[0,0,0])
+
+    def test_fork_only_and_lost_events(self):
+        records = [(30,30,'PERF_RECORD_FORK(23:23):(30:30)'),(23,23,'ff work (/host/emlf)')]
+        self.assertEqual(self.lifetime_events(records),[(0,'work','/host/emlf')])
+        for body in ('PERF_RECORD_LOST lost 17 events','PERF_RECORD_COMM exec: missing-pid',
+                     'PERF_RECORD_FORK(bad)'):
+            with self.assertRaises(ValueError):
+                self.lifetime_events([(23,23,body)])
+
+    def test_same_image_inherited_before_exec(self):
+        self.pids['31'] = copy.deepcopy(self.pids['23'])
+        records = [(23,23,'PERF_RECORD_COMM exec: emlf:23/23'),
+                   (23,23,'PERF_RECORD_MMAP 23/23: [0x1(0x8) @ 0]: /host/emlf'),
+                   (23,23,'ff parent (/host/emlf)'),(23,23,'PERF_RECORD_FORK(31:31):(23:23)'),
+                   (31,31,'PERF_RECORD_COMM exec: emlf:31/31'),
+                   (31,31,'PERF_RECORD_MMAP 31/31: [0x1(0x8) @ 0]: /host/emlf'),
+                   (31,31,'ff child (/host/emlf)')]
+        self.assertEqual([v[0] for v in self.lifetime_events(records)],[23,0])
+
+    def test_proc_snapshot_across_exec(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        directory = Path('proc/23')
+        emlf = Path('bin/emlf')
+        other = Path('bin/clang')
+        argv = str(emlf).encode() + b'\0build\0--emit\0llvm\0'
+        for last, args, accepted in [(other,argv,False),(emlf,b'clang\0',False),(emlf,argv,True)]:
+            with patch.object(Path,'readlink',side_effect=[emlf,last]), patch.object(Path,'read_bytes',return_value=args), patch.object(p.os,'sched_getaffinity',return_value={3},create=True):
+                seen = p.observe_process(directory,{emlf:'emlf'},3)
+            self.assertEqual(seen is not None,accepted)
+            if accepted:
+                self.assertEqual(seen['operation'],'llvm')
+        previous = {'exe':str(Path('bin/mlfpkg'))}
+        with patch.object(Path,'readlink',return_value=emlf), patch.object(Path,'read_bytes',return_value=argv), patch.object(p.os,'sched_getaffinity',return_value={3},create=True):
+            switched = p.observe_process(directory,{emlf:'emlf'},3,previous)
+            self.assertEqual(switched['operation'],'llvm')
+            self.assertIsNone(p.observe_process(directory,{emlf:'emlf'},3,switched))
+
     def test_charge_each_event_once(self):
         events=[(23,'leaf','/host/emlf'),(23,'leaf','/host/emlf'),(23,'[unknown]','/host/emlf'),(23,'malloc','/lib/c.so'),
                 (30,'pkg','/host/mlfpkg'),(30,'[unknown]','[unknown]'),(31,'pkg','/host/mlfpkg'),(50,'other','/other')]

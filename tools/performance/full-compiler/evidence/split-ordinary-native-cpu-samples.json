@@ -20,6 +20,26 @@
     }
   ],
   "frequency_hz": 199,
+  "fresh_recording_and_replay": {
+    "cold": "6cd135d3cc9c1869784f55b588c68e69bbce2cc476277f39aa805797ed2b6ab7",
+    "executable": {
+      "emlf": 29150,
+      "mlfpkg": 4883
+    },
+    "pids": "f10e9914dbef90f67faca779d7c0f12ede3cae814f079c87e9bd56d083340f87",
+    "product": {
+      "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+    },
+    "profile": "02fd849d18fe0fb6d9fda16ffdd206d511a77e7a38a31c46af3f5d3c80ef62e0",
+    "queries": {
+      "group_count": 8081,
+      "inferred_groups": 8081,
+      "reused_groups": 0
+    },
+    "raw": "21e470b47ae2068278578f470a78f11e392111f2ebc04a44f09058ddf563fb1e",
+    "reference": "0a63716c219b80c4676d335ed05e39e576ca61bebcc3e8db5218829b1b28c855",
+    "report": "a99032d4fe6b280a435fc3bd1fe738a5df17f7b3b79bd2b117665f9e13ed1bc5"
+  },
   "frozen_target": "e2fff438a1b2ca8e93398a2d4955acfd3256503a",
   "hosted_profile_replay_sha256": "32110e3365e292dcdae772586cb2f11095bad3103210144f1d69df192c9b4591",
   "inference": {
@@ -32,6 +52,7 @@
   "local_producer_source": "e1593e3611448a12c5629c8a92dcb79095e22106",
   "manifest_sha256": "e99285104c163aa0855a770b618d84a4f0256b5e8398112e184dc14258f89b3f",
   "perf_event": "cpu-clock:u",
+  "process_attribution": "The observer records each tool and command line. The perf task and executable mappings bound its lifetime. User-mode events after another exec remain in the other-process total. Direct executable and unresolved counts are conserved.",
   "producer": "MLF/shared-haskell-v1 native-MLF",
   "product_sha256": {
     "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
@@ -48,6 +69,7 @@
         "report": "c407c971018e5d2cf683fc099804ccd73645b9968e67cd73a5738586ba9fa15a"
       },
       "perf_sha256": "d5dcdbc7c08235061ad8686e60f91d2db7bc1ecd2eb025f96a1d0dd586c8e7db",
+      "previous_profile_sha256": "d622e6cbc344616cc52faec19aafe75dda0fae23394550a907abba279373adda",
       "samples": {
         "executable_events": {
           "emlf": 28091,
@@ -183,17 +205,22 @@
           "emlf": 14633,
           "mlfpkg": 2428
         }
+      },
+      "samples_removed_from_previous_pid_attribution": {
+        "emlf": 0,
+        "mlfpkg": 0
       }
     },
     {
       "files_sha256": {
         "data": "d639a399e6ad8202b0585226578ec1008e46fa23d91bd9718b22fdd4c4c363e2",
         "pids": "96495d8f1cc78306785e6df1fb091020c99c51dc4253c565e241ffe134e40768",
-        "profile": "b16aa71c425f1d650c04bdcc5b963e40db35024dd0601d495bec3378484f5693",
+        "profile": "6b18190996ce2c66522e9752af9bca0aa1e25be9de415d1dc6a54698bea03713",
         "receipt": "b0e0af15cf9c055997b3ad2677f5bec7bb6e6cace5705528465cedcf1cd6c328",
         "report": "8a9bc25a7eb2118eecac00ecc8dd0c45b4536b36350cebd19799e1824c0a5696"
       },
       "perf_sha256": "d5dcdbc7c08235061ad8686e60f91d2db7bc1ecd2eb025f96a1d0dd586c8e7db",
+      "previous_profile_sha256": "b16aa71c425f1d650c04bdcc5b963e40db35024dd0601d495bec3378484f5693",
       "samples": {
         "executable_events": {
           "emlf": 28005,
@@ -201,12 +228,12 @@
         },
         "external_image_events": {
           "emlf": 1220,
-          "mlfpkg": 1433
+          "mlfpkg": 196
         },
         "known_image_events_without_observed_pid": 0,
         "observed_process_events": {
           "emlf": 29225,
-          "mlfpkg": 6142
+          "mlfpkg": 4905
         },
         "operations": {
           "emlf/library-llvm/library-prelude-mlf-crates": 11792,
@@ -219,9 +246,9 @@
           "emlf/library-llvm/library-prelude-mlf-package-core": 1646,
           "emlf/library-llvm/library-prelude-mlf-xmlf": 868,
           "emlf/llvm": 3783,
-          "mlfpkg/package-build": 6142
+          "mlfpkg/package-build": 4905
         },
-        "other_process_events": 7088,
+        "other_process_events": 8325,
         "top_symbols": {
           "emlf": [
             [
@@ -329,18 +356,22 @@
           "emlf": 14690,
           "mlfpkg": 2406
         }
+      },
+      "samples_removed_from_previous_pid_attribution": {
+        "emlf": 0,
+        "mlfpkg": 1237
       }
     }
   ],
   "sampler_files_sha256": {
-    "profile_hosted_split.py": "d3e5553905116dee639965f27366cf6d356715a0a0cc755382d54d8188c71445",
-    "test_profile_hosted_split.py": "57ddf398b60bb051bf140f25d5b657c4199ace31c9346ee0b5461dc4bbef13ce"
+    "profile_hosted_split.py": "794bfc05aa945cf0f26290840de35a09a777b5602d7d643b0ed532d150727512",
+    "test_profile_hosted_split.py": "3c4c6d8b914dfaaca74a769bb4e6dd9e296b396f9e476a2801096d2095f59f81"
   },
   "sampler_test_logs_sha256": {
-    "linux-normal": "3828fa752623d9bd45fe558cdf181fb98a7006e28fe0cd98e5dd65b088b0933c",
-    "linux-optimized": "3828fa752623d9bd45fe558cdf181fb98a7006e28fe0cd98e5dd65b088b0933c",
-    "win32-normal": "7afe88267dbfc6164db11784b36dd73ff7278a5145099eda79ba0413e466555b",
-    "win32-optimized": "7afe88267dbfc6164db11784b36dd73ff7278a5145099eda79ba0413e466555b"
+    "linux-normal": "44df1a5c7a098eb279b7510a96072a8c0d5b230f5e15c16d6450224f4cbba337",
+    "linux-optimized": "d2199a61fbf43692e4ebbe73d7a3dc5a4392f0ebb4e7493f3e42c557d0f709d7",
+    "win32-normal": "48d85a2176ff033e15a46bc22363ff0642d539396c68ebf7750a0c7dcd39799f",
+    "win32-optimized": "d6931a0a79236abdca65dbdf62dde0638ca2acf2539bdcfdf007e565fd00af68"
   },
   "target_crates": 10,
   "target_modules": 108,

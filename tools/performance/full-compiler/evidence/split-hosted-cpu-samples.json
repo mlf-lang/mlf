@@ -11,14 +11,14 @@
   "frequency_hz": 199,
   "note": "Two ordinary GHC-hosted split cold builds sampled with perf cpu-clock:u. The compiler and package manager binaries were unchanged. Counts represent user-mode CPU samples attributed to individual instruction addresses. Unresolved symbols, samples in other mapped images and events without an observed producer PID are kept separate. Profiled runs do not enter benchmark speed ratios.",
   "tool_files": {
-    "profile_hosted_split.py": "87e312a2f654da46f4aebb916c91f5d41855cab5d4dc7d27b1eb9e33cb148b7c",
-    "test_profile_hosted_split.py": "5ed9e450584d0efdb6440ae39280d8afc1e3e7d66ffa7a35c6abde31d73e8a85"
+    "profile_hosted_split.py": "794bfc05aa945cf0f26290840de35a09a777b5602d7d643b0ed532d150727512",
+    "test_profile_hosted_split.py": "3c4c6d8b914dfaaca74a769bb4e6dd9e296b396f9e476a2801096d2095f59f81"
   },
   "tests": {
-    "linux-normal": "69dd6597fa46445e34aee7b5855b0dd541f54b7e49c60eb31d5bc5b470727412",
-    "linux-optimized": "69dd6597fa46445e34aee7b5855b0dd541f54b7e49c60eb31d5bc5b470727412",
-    "windows-normal": "36bd6e2205011fd34d2ec1ff09bbeef0f2c3019b830379614e7b2aa15f6cfc0f",
-    "windows-optimized": "bb3d4a27d52b93e3ef7d0ad277b7d35f177edfcdbbe1e066cddecec263e96a12"
+    "win32-normal": "48d85a2176ff033e15a46bc22363ff0642d539396c68ebf7750a0c7dcd39799f",
+    "win32-optimized": "d6931a0a79236abdca65dbdf62dde0638ca2acf2539bdcfdf007e565fd00af68",
+    "linux-normal": "44df1a5c7a098eb279b7510a96072a8c0d5b230f5e15c16d6450224f4cbba337",
+    "linux-optimized": "d2199a61fbf43692e4ebbe73d7a3dc5a4392f0ebb4e7493f3e42c557d0f709d7"
   },
   "independent_first": "d07cd0d771ce8e29e94876614cb6c9b4391c2c3b352fcbc3cbbb1098ae9ae6c1",
   "runs": [
@@ -62,7 +62,7 @@
         "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
         "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
       },
-      "portable_receipt": "b57f4a9b6caf97f29d92a0f8729012611930a9a4867abc4a797af9f6619af2f5",
+      "portable_receipt": "29824eb9aa9771ca268e089f193c87cb2437dc5cc02775c2e51f45aa8f945123",
       "samples": {
         "executable_events": {
           "emlf": 13885,
@@ -70,7 +70,7 @@
         },
         "observed_process_events": {
           "emlf": 14409,
-          "mlfpkg": 2053
+          "mlfpkg": 1822
         },
         "operations": {
           "emlf/library-llvm/library-prelude-mlf-crates": 5582,
@@ -82,9 +82,9 @@
           "emlf/library-llvm/library-prelude-mlf-package-core": 883,
           "emlf/library-llvm/library-prelude-mlf-xmlf": 466,
           "emlf/llvm": 1606,
-          "mlfpkg/package-build": 2053
+          "mlfpkg/package-build": 1822
         },
-        "other_process_events": 8455,
+        "other_process_events": 8686,
         "symbol_prefixes": {
           "emlf": [
             [
@@ -2350,9 +2350,14 @@
         },
         "outside_executable": {
           "emlf": 524,
-          "mlfpkg": 340
+          "mlfpkg": 109
         },
-        "known_executable_observed_without_pid": 0
+        "known_executable_observed_without_pid": 221
+      },
+      "previous_profile_sha256": "b57f4a9b6caf97f29d92a0f8729012611930a9a4867abc4a797af9f6619af2f5",
+      "samples_removed_from_previous_pid_attribution": {
+        "emlf": 0,
+        "mlfpkg": 231
       }
     },
     {
@@ -4861,7 +4866,13 @@
           "mlfpkg": 101
         },
         "known_executable_observed_without_pid": 0
+      },
+      "previous_profile_sha256": "32110e3365e292dcdae772586cb2f11095bad3103210144f1d69df192c9b4591",
+      "samples_removed_from_previous_pid_attribution": {
+        "emlf": 0,
+        "mlfpkg": 0
       }
     }
-  ]
+  ],
+  "process_attribution": "The observer records each tool and command line. The perf task and executable mappings bound its lifetime. User-mode events after another exec remain in the other-process total. Direct executable and unresolved counts are conserved."
 }
