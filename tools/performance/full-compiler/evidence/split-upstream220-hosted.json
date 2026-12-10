@@ -1,0 +1,842 @@
+{
+  "issue": 67,
+  "related_workstream": 226,
+  "upstream_pull": 220,
+  "upstream_head": "61afe4a0013bfd4e170ed859ade6e7cdd650bc4a",
+  "upstream_base": "bf6dba6c3602d5057285253630e47e798fe55cb1",
+  "upstream_source_blobs": {
+    "libraries/mlf-crates/Bootstrap/Bitstream.hs": "afe5c54ab9b5382285968d461ffd62df66f0bc68",
+    "libraries/mlf-xmlf/Bootstrap/X/Pretty.hs": "d24252dd5a623d865f1384e83560c2489a0fed4b"
+  },
+  "public_baseline": "4868cbe88b4553d00b022d5fe333ae800eb1bfed",
+  "local_baseline": "e1593e3611448a12c5629c8a92dcb79095e22106",
+  "local_candidate": "7dc399d73dbe2fd2fdd4375c1c0fd64cafd0b058",
+  "local_candidate_tree": "c3f032418bde47f92cecd9944ba5fc7d94bcc82b",
+  "producer_sources": {
+    "A": "e1593e3611448a12c5629c8a92dcb79095e22106",
+    "B": "7dc399d73dbe2fd2fdd4375c1c0fd64cafd0b058"
+  },
+  "producer_programs": {
+    "A": {
+      "emlf": "aed487d69cc8d2450ece1cca5aea85a04a757382d6c70d38ea9f70aeae151895",
+      "mlfpkg": "6c7afde638f64c3c9687d792896310c7fcb8cce8c3255232c5cbe5757e5e5ec8"
+    },
+    "B": {
+      "emlf": "91b05c71050ebeb11f2f908b8a60f1c91e7f8e9d77cfb1d7f494bdd38eb4b85f",
+      "mlfpkg": "f1d64fce6bf591921ff4aa9a831c1adb800f4f03dc9e1c94a79be031c60409c1"
+    }
+  },
+  "lane": "hosted",
+  "frozen_target": "e2fff438a1b2ca8e93398a2d4955acfd3256503a",
+  "frozen_workload": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+  "cpu": 5,
+  "jobs": 1,
+  "stack_bytes": 8388608,
+  "modules": 108,
+  "order": "GABBAG",
+  "scope": "Matched single-vCPU Linux current-source cold build and link of emlf using the ordinary split scheduler, nine native libraries and its normal one checked-IR import. A uses the published performance branch source. B integrates only the two upstream production module blobs, the upstream registered tests and matching builtin source identity. These measurements do not change the branch implementation, are independent of the upstream M1 series, and include no target-cache hits.",
+  "setup": "4cb2ddeb1b62b5eba04675e6a450409e0ff7e0aba04d68b0941361930c53e469",
+  "identity": {
+    "identity_only": true,
+    "canonical_sha256": "d922d36da82624bf1e2b39e8f5feee0bf08dc0b1df960dd766a1d0ce4209881e",
+    "generated_sha256": "b20153e85fd0d7689457a7d214302ed4d1b27d14bea3a40618a95db5d6f416a0",
+    "canonical_bytes": 2426833,
+    "generated_bytes": 2426833,
+    "offset": 829,
+    "length": 64,
+    "old_identity": "aa55e7884be7c12485e0eda733d54cba029ea42632ada20fa3ddb28f711ebe98",
+    "new_identity": "7fcd97e617c34e2ed0747270cc05c76d4b7e15db1c2fc2e4312f4f1611029dc1"
+  },
+  "registered_ghc": "209100bcf856c021d218d42bb338319aba8ee8496b59fdf9f937f1a3b659026e",
+  "native_setup": "e9246d844e0e6cbe3ab5d65fba6ef3df395b0b9748d9424293800d14d9a5be3e",
+  "language": {
+    "A": "c9cb764ed54df3e7d08b11ce697aa908e0536df192c51d1efb70b19caf1a5429",
+    "B": "708a931eb081ea89fe2bab6619d10118e8c87404dc366b7880527897cf90a888"
+  },
+  "summary": {
+    "G": {
+      "n": 2,
+      "wall_s": 115.57432240961501,
+      "cpu_s": 107.81908192323235,
+      "max_individual_MiB": 1025.6640625,
+      "max_tree_MiB": 1344.953125
+    },
+    "A": {
+      "n": 2,
+      "wall_s": 135.12684932335972,
+      "cpu_s": 134.04268937166546,
+      "max_individual_MiB": 960.046875,
+      "max_tree_MiB": 1182.83203125,
+      "ratio": 1.1691770845469225
+    },
+    "B": {
+      "n": 2,
+      "wall_s": 132.16555332742982,
+      "cpu_s": 130.99156697543555,
+      "max_individual_MiB": 939.06640625,
+      "max_tree_MiB": 1264.25390625,
+      "ratio": 1.1435546458062948
+    }
+  },
+  "paired_seconds_saved": [
+    5.306960505986353,
+    0.620352048004861
+  ],
+  "runs": [
+    {
+      "arm": "G",
+      "key": "439-ghc-A",
+      "receipt": "1408d9d4dc3dec0bc0466d4d9dc2c99d83e55812bd51ee478ef7432a5247dcf8",
+      "wall_s": 115.57853815799172,
+      "cpu_s": 107.67980200000001,
+      "single_peak_bytes": 1071034368,
+      "tree_peak_bytes": 1100918784,
+      "product": "11cc9db2d82e4105004e3bf20c6e65e17b6a94f0e77a9d2954cff7ed6b5eb5a8",
+      "ghc_sha256": "b3f944ddf8e939b9bed1eeeb97d4b6a132288808b15e01da4d4f16dcff822ee5"
+    },
+    {
+      "arm": "A",
+      "key": "440pw-hosted-VR",
+      "receipt": "cc35bb51c2b3099cbd265216fb221cebc4c0525cf55f39094c5dbdaca8721d94",
+      "wall_s": 136.44606636099343,
+      "cpu_s": 135.382035,
+      "single_peak_bytes": 1006678016,
+      "tree_peak_bytes": 1240289280,
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "tools": {
+        "compiler": "aed487d69cc8d2450ece1cca5aea85a04a757382d6c70d38ea9f70aeae151895",
+        "manager": "6c7afde638f64c3c9687d792896310c7fcb8cce8c3255232c5cbe5757e5e5ec8",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "phase": {
+        "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+        "cache_state": "cold",
+        "wall_seconds": 136.44606636099343,
+        "cpu_seconds": 135.382035,
+        "sampled_process_tree_peak_rss_bytes": 1240289280,
+        "sampled_wall_seconds_by_process": {
+          "emlf": 80.459751,
+          "clang_or_linker": 45.276022000000005,
+          "package_manager_only": 10.509489860993419,
+          "unclassified": 0.20080350000000013
+        },
+        "samples": 676,
+        "sample_interval_seconds": 0.2,
+        "samples_sha256": "4fa1cdac20720c6d8097fbb173f26647340231f5f68488fbdf34340d82ef5956",
+        "sampler_result_sha256": "dd86f46bc02a08db3e6d803cb324026b110960af4a37ec74825029ef201c45a2",
+        "package_report_sha256": "4ec7c7420fca092001301948043e55572fced5801ca40e73c0b4d237d80808e3",
+        "scheduler_tasks": [
+          {
+            "id": "library-prelude-mlf-foundation",
+            "wall_seconds": 3.213,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-language-core",
+            "wall_seconds": 1.009,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-frontend",
+            "wall_seconds": 14.529,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-xmlf",
+            "wall_seconds": 3.854,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-inference",
+            "wall_seconds": 18.644,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-llvm",
+            "wall_seconds": 18.442,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-crates",
+            "wall_seconds": 50.378,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-interpreter",
+            "wall_seconds": 2.184,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-package-core",
+            "wall_seconds": 8.301,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052",
+            "wall_seconds": 1.544,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "target-e-emlf",
+            "wall_seconds": 10.309,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "emit-e-emlf",
+            "wall_seconds": 0.175,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "object-e-emlf",
+            "wall_seconds": 2.152,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "link-e-emlf",
+            "wall_seconds": 0.185,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "assemble-e-emlf",
+            "wall_seconds": 0.045,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          }
+        ]
+      },
+      "semantic_sha256": "47481f6ac4cd27cafb16b3dbbccc12c2b38f0496adee5a73485707b65c066dd2",
+      "warm_receipt": "3838f6930eb443efa30b4a787fb90d4463acc2c5db9f118d552c304d814bb3c4",
+      "warm_s": 3.249087966993102,
+      "incremental_sha256": "ee4a0e55fb4cd989a14876e0a8c420f411e17ec6f6f9e49a7a8479b9c51747a3"
+    },
+    {
+      "arm": "B",
+      "key": "441pw-hosted-VR",
+      "receipt": "f676885a17f225e089fb90e4bd41ad96874406ce23941c95de22720608b9d3f2",
+      "wall_s": 131.13910585500707,
+      "cpu_s": 130.037419,
+      "single_peak_bytes": 984682496,
+      "tree_peak_bytes": 1322213376,
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "tools": {
+        "compiler": "91b05c71050ebeb11f2f908b8a60f1c91e7f8e9d77cfb1d7f494bdd38eb4b85f",
+        "manager": "f1d64fce6bf591921ff4aa9a831c1adb800f4f03dc9e1c94a79be031c60409c1",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "phase": {
+        "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+        "cache_state": "cold",
+        "wall_seconds": 131.13910585500707,
+        "cpu_seconds": 130.037419,
+        "sampled_process_tree_peak_rss_bytes": 1322213376,
+        "sampled_wall_seconds_by_process": {
+          "emlf": 76.59262600000004,
+          "clang_or_linker": 44.0334175,
+          "package_manager_only": 10.513062355007037,
+          "unclassified": 0
+        },
+        "samples": 650,
+        "sample_interval_seconds": 0.2,
+        "samples_sha256": "d19da13818a4a53f346229ca98eb1e13027945dde1acde51f8202f40e9f437c0",
+        "sampler_result_sha256": "c3ac9612a2a9c307903ef03454c4fd4da8aa65e9f1800a06fad88e77f7a696f0",
+        "package_report_sha256": "7cec1554175c5b762efe64294c09ff9be09103f1d452865e8820e86c4cd24ca6",
+        "scheduler_tasks": [
+          {
+            "id": "library-prelude-mlf-foundation",
+            "wall_seconds": 3.226,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-language-core",
+            "wall_seconds": 0.975,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-frontend",
+            "wall_seconds": 14.311,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-xmlf",
+            "wall_seconds": 3.645,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-inference",
+            "wall_seconds": 17.677,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-llvm",
+            "wall_seconds": 17.514,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-crates",
+            "wall_seconds": 48.511,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-interpreter",
+            "wall_seconds": 2.05,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-package-core",
+            "wall_seconds": 8.04,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052",
+            "wall_seconds": 1.505,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "target-e-emlf",
+            "wall_seconds": 9.617,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "emit-e-emlf",
+            "wall_seconds": 0.167,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "object-e-emlf",
+            "wall_seconds": 2.111,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "link-e-emlf",
+            "wall_seconds": 0.205,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "assemble-e-emlf",
+            "wall_seconds": 0.047,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          }
+        ]
+      },
+      "semantic_sha256": "4085e50fd524c9ec1bdf3e1a859b657b9db9fbc949c4f6b9447d9930bc931bcd",
+      "warm_receipt": "3fc536ce2d2efd754096a67c6c73897d242446f8c992a5af740bb4ba54ecd22b",
+      "warm_s": 3.249246892009978,
+      "incremental_sha256": "ed0e3d7eee463ed0967420c022c20a29c29f10c09cbe4760608e1a74170e57e4"
+    },
+    {
+      "arm": "B",
+      "key": "442p-hosted-VR",
+      "receipt": "82343aac232d8f68da6b5db143097160d07a4bbb1d49ee5d073dc5db48508b26",
+      "wall_s": 133.2000349739974,
+      "cpu_s": 131.95271599999998,
+      "single_peak_bytes": 984678400,
+      "tree_peak_bytes": 1325666304,
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "tools": {
+        "compiler": "91b05c71050ebeb11f2f908b8a60f1c91e7f8e9d77cfb1d7f494bdd38eb4b85f",
+        "manager": "f1d64fce6bf591921ff4aa9a831c1adb800f4f03dc9e1c94a79be031c60409c1",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "phase": {
+        "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+        "cache_state": "cold",
+        "wall_seconds": 133.2000349739974,
+        "cpu_seconds": 131.95271599999998,
+        "sampled_process_tree_peak_rss_bytes": 1325666304,
+        "sampled_wall_seconds_by_process": {
+          "emlf": 78.61486400000001,
+          "clang_or_linker": 45.08929099999998,
+          "package_manager_only": 8.886716473997383,
+          "unclassified": 0.6091635000000206
+        },
+        "samples": 660,
+        "sample_interval_seconds": 0.2,
+        "samples_sha256": "87eaa9ff10a6ed28ef4af78580e0f9c957179a45a2f4aea7f8fea7875efba122",
+        "sampler_result_sha256": "ac29a4055126708aeb75353afd224ae9638d5c769183662ce59634b1a434754f",
+        "package_report_sha256": "e895c1a4de8a10ee39f00098e59fefb296ab3e397a6c95c3ee59d1c8cfd08876",
+        "scheduler_tasks": [
+          {
+            "id": "library-prelude-mlf-foundation",
+            "wall_seconds": 3.165,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-language-core",
+            "wall_seconds": 0.981,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-frontend",
+            "wall_seconds": 14.311,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-xmlf",
+            "wall_seconds": 3.753,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-inference",
+            "wall_seconds": 17.767,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-llvm",
+            "wall_seconds": 18.045,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-crates",
+            "wall_seconds": 49.535,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-interpreter",
+            "wall_seconds": 2.062,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-package-core",
+            "wall_seconds": 8.117,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052",
+            "wall_seconds": 1.557,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "target-e-emlf",
+            "wall_seconds": 9.733,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "emit-e-emlf",
+            "wall_seconds": 0.174,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "object-e-emlf",
+            "wall_seconds": 2.058,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "link-e-emlf",
+            "wall_seconds": 0.25,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "assemble-e-emlf",
+            "wall_seconds": 0.047,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          }
+        ]
+      },
+      "semantic_sha256": "633af43d27465e9c4454e36ab20df9d444655d9f6a740a7d440610d29fe8eb25"
+    },
+    {
+      "arm": "A",
+      "key": "443p-hosted-VR",
+      "receipt": "a6d24710e08356dec2988d2c1ac24b422b1d86dc3af03f49b16e6c1cd094b66b",
+      "wall_s": 133.82038702200225,
+      "cpu_s": 132.71659400000001,
+      "single_peak_bytes": 1006682112,
+      "tree_peak_bytes": 1240289280,
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "tools": {
+        "compiler": "aed487d69cc8d2450ece1cca5aea85a04a757382d6c70d38ea9f70aeae151895",
+        "manager": "6c7afde638f64c3c9687d792896310c7fcb8cce8c3255232c5cbe5757e5e5ec8",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "phase": {
+        "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+        "cache_state": "cold",
+        "wall_seconds": 133.82038702200225,
+        "cpu_seconds": 132.71659400000001,
+        "sampled_process_tree_peak_rss_bytes": 1240289280,
+        "sampled_wall_seconds_by_process": {
+          "emlf": 78.85614249999998,
+          "clang_or_linker": 44.247514499999994,
+          "package_manager_only": 10.716730022002277,
+          "unclassified": 0
+        },
+        "samples": 663,
+        "sample_interval_seconds": 0.2,
+        "samples_sha256": "c8b2c70e0ea783af1a70f0fcd05b8192beda8e2b58b65cd7289c80529193b100",
+        "sampler_result_sha256": "9165769ab4d3cbdbc4d9b33e27db2dc566a7e21de66369515229cdf9ab17657a",
+        "package_report_sha256": "dc725f0755d95827f4802e36cc4703f6217dd278d53744787ef60f850930cfdb",
+        "scheduler_tasks": [
+          {
+            "id": "library-prelude-mlf-foundation",
+            "wall_seconds": 3.29,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-language-core",
+            "wall_seconds": 1.032,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-frontend",
+            "wall_seconds": 14.652,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-xmlf",
+            "wall_seconds": 3.945,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-inference",
+            "wall_seconds": 17.933,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-llvm",
+            "wall_seconds": 17.782,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-crates",
+            "wall_seconds": 49.727,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-interpreter",
+            "wall_seconds": 2.103,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "library-prelude-mlf-package-core",
+            "wall_seconds": 7.972,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052",
+            "wall_seconds": 1.492,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "target-e-emlf",
+            "wall_seconds": 9.889,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "emit-e-emlf",
+            "wall_seconds": 0.167,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "object-e-emlf",
+            "wall_seconds": 2.039,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "link-e-emlf",
+            "wall_seconds": 0.191,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          },
+          {
+            "id": "assemble-e-emlf",
+            "wall_seconds": 0.046,
+            "cpu_seconds": null,
+            "peak_rss_bytes": null,
+            "aggregate_peak_rss_bytes": null
+          }
+        ]
+      },
+      "semantic_sha256": "6112c609f5af8a2a8bd3744d09fa570c8415a32e9740c4c90ee5f87c2c455550"
+    },
+    {
+      "arm": "G",
+      "key": "444-ghc-A",
+      "receipt": "9272b7c7e904b3d801bba5013d98fe8bdcd97d94708d6158e5d058ed1e9ded83",
+      "wall_s": 115.57010681500833,
+      "cpu_s": 107.958542,
+      "single_peak_bytes": 1075486720,
+      "tree_peak_bytes": 1410285568,
+      "product": "11cc9db2d82e4105004e3bf20c6e65e17b6a94f0e77a9d2954cff7ed6b5eb5a8",
+      "ghc_sha256": "b3f944ddf8e939b9bed1eeeb97d4b6a132288808b15e01da4d4f16dcff822ee5"
+    }
+  ],
+  "verified_sources": {
+    "A": [
+      {
+        "context": "c71fb5ab9040a7eaa154b34239c234082ef59d607a27c2e1fc031cfdf1df1727",
+        "initial_caches": "e97b67d268c1cbec2734af431d41dde1e519d297a8c62413033f2e5a3d91c03c",
+        "key": "440pw-hosted-VR",
+        "package_report": "4ec7c7420fca092001301948043e55572fced5801ca40e73c0b4d237d80808e3",
+        "receipt": "fb5671e8da89f8f1a2ddf5bb60af2df19c78c6fd1b208e49c4b83d00355c0f83",
+        "sampler": "dd86f46bc02a08db3e6d803cb324026b110960af4a37ec74825029ef201c45a2",
+        "verified": "cc35bb51c2b3099cbd265216fb221cebc4c0525cf55f39094c5dbdaca8721d94"
+      },
+      {
+        "context": "72b7f8535428c05255564da80be2176e9d1769730764aa9438669d166baa7708",
+        "initial_caches": "ead67c180195289110ec8540695d9f88bb5f778d526c2810fefe97405e3e52d5",
+        "key": "443p-hosted-VR",
+        "package_report": "dc725f0755d95827f4802e36cc4703f6217dd278d53744787ef60f850930cfdb",
+        "receipt": "59d4b12be4af6946b5451f98e11908a36b596d98a3df1f3f1a4bfd76a698f53c",
+        "sampler": "9165769ab4d3cbdbc4d9b33e27db2dc566a7e21de66369515229cdf9ab17657a",
+        "verified": "a6d24710e08356dec2988d2c1ac24b422b1d86dc3af03f49b16e6c1cd094b66b"
+      }
+    ],
+    "B": [
+      {
+        "context": "5f82aa61f8d664232a66983a9e0de7e243cda23360182583adf96cf10331f067",
+        "initial_caches": "37f153939473f48be2ebff7c0b50431c6b8904e03126bd2e3da28a97f13724cd",
+        "key": "441pw-hosted-VR",
+        "package_report": "7cec1554175c5b762efe64294c09ff9be09103f1d452865e8820e86c4cd24ca6",
+        "receipt": "878ef942ed253e9c58a158b08c6221d19afc9b1e9468338a843e321f605984aa",
+        "sampler": "c3ac9612a2a9c307903ef03454c4fd4da8aa65e9f1800a06fad88e77f7a696f0",
+        "verified": "f676885a17f225e089fb90e4bd41ad96874406ce23941c95de22720608b9d3f2"
+      },
+      {
+        "context": "ff0bf0c903892dbff7d55db738f4fa5463b4a4bab4793839d5b7248772adfe45",
+        "initial_caches": "1f4eece1c90e9302bc438a50864fd0b2f20f1951f568e9d1e34e8054c8805150",
+        "key": "442p-hosted-VR",
+        "package_report": "e895c1a4de8a10ee39f00098e59fefb296ab3e397a6c95c3ee59d1c8cfd08876",
+        "receipt": "1488fe02b699b7695faf456e141563a5eb52d010401d9689442efbb6e45598dd",
+        "sampler": "ac29a4055126708aeb75353afd224ae9638d5c769183662ce59634b1a434754f",
+        "verified": "82343aac232d8f68da6b5db143097160d07a4bbb1d49ee5d073dc5db48508b26"
+      }
+    ],
+    "G": [
+      {
+        "key": "439-ghc-A",
+        "receipt": "652d4dc23b6e4477a259ceb774e2fbe955754b7aba3f97d73861df58cac63fdb",
+        "sampler": "1d35791dd9c9d8fbb13a1f91ae54cb09d0625b388ad9b04106e97202dc14713b",
+        "verified": "1408d9d4dc3dec0bc0466d4d9dc2c99d83e55812bd51ee478ef7432a5247dcf8"
+      },
+      {
+        "key": "444-ghc-A",
+        "receipt": "3b814607ae28ba4b961f657b6a7a8352fde53df1e26c0d93652255cef9c09aa3",
+        "sampler": "c5dd8e34188c7f5905ebd91ad072b206afede39a1d124e6e88ab8c357a3d1b7b",
+        "verified": "9272b7c7e904b3d801bba5013d98fe8bdcd97d94708d6158e5d058ed1e9ded83"
+      }
+    ]
+  },
+  "cold_target": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd",
+  "controls": {
+    "independent_sha256": "b733d38df7e40e9775e8a68b11a44b04ca1ec74329f2ae40537e792d0926df9d",
+    "rejected_mutations": 6,
+    "checked": "ca42e92f2c7d7b0d1c562518db332629d18b159d329aced67c5d769ceafbe11b",
+    "checked_action_medians": {
+      "wall": {
+        "A": 22.07,
+        "B": 22.415,
+        "ratio": 1.015632079746262
+      },
+      "cpu": {
+        "A": 22.035,
+        "B": 22.355,
+        "ratio": 1.0145223508055368
+      },
+      "rss_kib": {
+        "A": 840248.0,
+        "B": 857906.0,
+        "ratio": 1.0210152240767012
+      }
+    },
+    "identical_query_payloads": 3465,
+    "generated": "2a731f1183c3764f42c774d4e9055bb416277417186063e76b8a96415ca5e007",
+    "generated_programs": 10,
+    "generated_executions": 80,
+    "incremental": {
+      "edit": {
+        "products": {
+          "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+        },
+        "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3",
+        "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+        "queries": {
+          "group_count": 8081,
+          "inferred_groups": 1,
+          "reused_groups": 8080
+        },
+        "cache_hits": 10,
+        "cache_lookups": 15
+      },
+      "edit-warm": {
+        "products": {
+          "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+        },
+        "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3",
+        "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+        "queries": {
+          "group_count": 8081,
+          "inferred_groups": 0,
+          "reused_groups": 8081
+        },
+        "cache_hits": 15,
+        "cache_lookups": 15
+      },
+      "restore": {
+        "products": {
+          "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+        },
+        "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+        "help_sha256": "62c85a5180ecb743b9f4c1bcd2418b8d57fd369e7e55a0986ecb9a568060e9d4",
+        "queries": {
+          "group_count": 8081,
+          "inferred_groups": 0,
+          "reused_groups": 8081
+        },
+        "cache_hits": 15,
+        "cache_lookups": 15
+      }
+    }
+  }
+}

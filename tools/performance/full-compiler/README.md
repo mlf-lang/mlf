@@ -231,6 +231,12 @@ These [matched measurements](evidence/split-resolved-graph-history.json) use [th
 The current complete target at e2fff438 has its own comparison below. The [earlier historical data](evidence/split-published-history.json) retains the identity of its previous compiler.
 <!-- historical-resolved-graph-end -->
 
+### Local evaluation of the upstream bitstream reader and type printer
+
+[PR 220](https://github.com/mlf-lang/mlf/pull/220) changes the bitstream reader and type printer. These Linux runs used the same 108-module target as the performance branch and the exact files from upstream commit `61afe4a0013b`. Each producer has its own two GHC controls. The upstream M1 measurements use a different target and are reported separately in that PR.
+
+The [GHC-hosted comparison](evidence/split-upstream220-hosted.json) took 135.13 s on the branch and 132.17 s with the upstream sources, versus 115.57 s for GHC. The candidate-to-GHC ratio was 1.1436. Paired seconds saved were +5.31 and +0.62. Peak individual RSS changed from 960.0 to 939.1 MiB and peak tree RSS from 1182.8 to 1264.3 MiB. The four MLF builds produced the same executable.
+
 ### Direct helper calls in generated native workers
 
 The [allocation-site receipt](evidence/split-native-state-worker-sites.json) supplements the [constructor census](evidence/split-native-allocation-profile.json) with direct calls from specific LLVM functions. A single-threaded native compiler checked the same 25 modules under both binaries. The interface, checked object, query report and all 3,465 query products matched. All ten regenerated instrumented units matched the LLVM used for the measured executable.
