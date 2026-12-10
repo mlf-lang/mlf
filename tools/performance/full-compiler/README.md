@@ -246,6 +246,17 @@ Run the ordinary cold build of both tools and retain its populated cache, build 
 
 Repeat the held-out current target with split_run.py, using the trained emlf and mlfpkg. These figures describe the native lane only. Run `python3 -B -m unittest test_train_native_producers` in this directory for the input, ELF equivalence and runtime-selection controls.
 
+### Native producer nursery size
+
+The same example-trained native compiler and package manager built the complete frozen 108-module target twice per setting on one logical CPU. The target used empty caches, ordinary split scheduling, Clang -O2 and native linking. The runtime default remains unchanged. [Individual runs, phases, frozen sources, cache decisions and output checks](evidence/split-trained-native-nursery.json).
+
+| Native producer setting | Cold s | GHC s | MLF/GHC | Peak process MiB | Peak tree MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default (64 MiB) | 234.93 | 119.55 | 1.9651 | 2071.8 | 2593.7 |
+| 128 MiB | 225.73 | 119.55 | 1.8881 | 1980.5 | 2398.5 |
+
+Prepare the tools with the example-trained recipe above. Run the same cold `split_run.py` command once with `MLF_NURSERY_MB` unset and once with `MLF_NURSERY_MB=128` in its environment. Use fresh cache, output and build directories for every trial. Keep GHC 9.14.1 `-O2 -j1` unchanged. The two speed ratios are specific to this native producer and machine. RSS values are the largest observed across each pair of runs.
+
 ### Reuse resolved identities during graph traversal
 
 A graph traversal that has just resolved an identity uses that representative when reading the same immutable graph. The external lookup still reports the original requested identity. A missing kind lookup keeps the previously resolved identity in its diagnostic. Ordered traversal and binder containment keep their original caches, visited sets and short-circuit order.
