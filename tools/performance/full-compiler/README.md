@@ -268,6 +268,17 @@ The [individual runs and action timings](evidence/split-trained-native-nursery-h
 
 Default minus 128 MiB was +3.28 s in the first pair and +3.44 s in the reversed pair. Times in the table are geometric means. Memory values are the largest observations in the corresponding pair. The runtime default is unchanged.
 
+#### Historical 108 native nursery comparison
+
+The [individual runs and action timings](evidence/split-trained-native-nursery-historical-108.json) cover the 108-module source at [67261eb1](https://github.com/mlf-lang/mlf/commit/67261eb15c88d3f88dc1d0906e71467cb5f3a9b3). Each cold build inferred 7,007 groups with empty target caches. Both warm checks reused all groups. The GHC control and the two native settings ran on the same CPU in G, A, B, B, A, G order.
+
+| Native producer setting | Cold s | GHC s | MLF/GHC | Peak process MiB | Peak tree MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A, default (64 MiB) | 182.55 | 92.13 | 1.9815 | 1815.8 | 2254.5 |
+| B, 128 MiB | 181.01 | 92.13 | 1.9647 | 1694.0 | 2133.5 |
+
+Default minus 128 MiB was +2.98 s in the first pair and +0.11 s in the reversed pair. Times in the table are geometric means. Memory values are the largest observations in the corresponding pair. The runtime default is unchanged.
+
 ### Reuse resolved identities during graph traversal
 
 A graph traversal that has just resolved an identity uses that representative when reading the same immutable graph. The external lookup still reports the original requested identity. A missing kind lookup keeps the previously resolved identity in its diagnostic. Ordered traversal and binder containment keep their original caches, visited sets and short-circuit order.
