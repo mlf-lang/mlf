@@ -365,6 +365,25 @@ single-edit and cache restoration checks.
 
 The native producer averaged 236.93 seconds and its separate GHC controls averaged 112.96 seconds (ratio 2.0975). Its highest individual and process-tree peaks were 2105.22 and 2625.02 MiB.
 
+### CPU samples in complete GHC-hosted split builds
+
+The Linux sampler observes the original compiler and package manager processes while the ordinary scheduler builds the projected target. It checks the target, producer hashes, cache decisions, package admissions and link against an unprofiled reference. Each sample belongs to the instruction at its recorded address. The tables retain unresolved symbols. They do not estimate time spent in callers.
+
+| Hosted program and capture | Samples in executable | Unresolved | GHC evacuate | IntMap lookupTree worker |
+| --- | ---: | ---: | ---: | ---: |
+| emlf, 1 | 13,885 | 3,521 | 2,693 | 756 |
+| mlfpkg, 1 | 1,713 | 593 | 303 | 54 |
+| emlf, 2 | 14,136 | 3,643 | 2,674 | 744 |
+| mlfpkg, 2 | 1,698 | 577 | 333 | 38 |
+
+Each capture rebuilt all 8,081 groups from an empty cache, admitted nine native dependencies and produced the reference executable. The largest compiler action by sampled events in both captures was the mlf-crates library emission.
+
+Use an unprofiled cold split receipt from the same projection, toolchain and CPU as the reference. Run from the producer checkout and choose a new output directory. Linux perf needs access to user-space CPU events. The output folder retains the raw capture, observed PIDs, package report and summarized profile.
+
+    python3 -B "$perf/profile_hosted_split.py" record --reference "$REFERENCE/split-receipt.json" --perf "$PERF_BIN" --compiler "$TOOLBIN/emlf" --manager "$TOOLBIN/mlfpkg" --runner "$RUNNER" --clang "$CLANG" --runtime "$RUNTIME" --manifest "$PROJECTION/mlf-package.json" --cpu "$CPU" --scratch "$SCRATCH" --output "$PROFILE"
+
+The summarize subcommand can replay existing captures. Run `python3 -B -m unittest test_profile_hosted_split` in this directory for the parser, identity, routing and cache controls. [Both profiles, per-action counts and original receipt digests](evidence/split-hosted-cpu-samples.json).
+
 ### CPU samples during a production native library build
 
 The [native library profile](evidence/split-passive-native-library.json)
