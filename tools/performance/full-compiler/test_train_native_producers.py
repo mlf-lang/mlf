@@ -76,6 +76,46 @@ class NativeProducerInputs(unittest.TestCase):
                 with self.subTest(row=row),self.assertRaises(ValueError):
                     p.driver_flags(row,link)
 
+    def test_optional_runtime_feedback_is_confined_to_the_final_runtime(self):
+        profile=Path('examples.profdata')
+        h=Path('runtime')
+        self.assertEqual(p.feedback_flags('control','runtime',None,h),['-fstack-usage'])
+        self.assertEqual(p.feedback_flags('instrumented','runtime',None,h),['-fprofile-generate'])
+        self.assertEqual(p.feedback_flags('pgo','runtime',profile),[])
+        self.assertEqual(p.feedback_flags('pgo','runtime',profile,h),
+                         ['-fprofile-use=examples.profdata','-Werror=profile-instr-out-of-date','-iquote',str(h),'-fstack-usage'])
+        for kind, data in [('control',None),('instrumented',None),('pgo',profile)]:
+            self.assertEqual(p.feedback_flags(kind,'library-one',data,h),p.feedback_flags(kind,'library-one',data))
+        with self.assertRaises(ValueError):
+            p.feedback_flags('pgo','runtime',None,h)
+
+    def test_only_complete_evaluator_definitions_are_annotated(self):
+        force='static inline MlfValue *force_fast(MlfValue *entry) {'
+        apply='static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {'
+        raw='/* untouched */\n'+apply+'\nreturn argument;\n}\n'+force+'\nreturn entry;\n}\n'
+        annotated=p.frame_source(raw)
+        self.assertEqual(annotated,raw.replace('static MlfValue *apply_forced','static MLF_NOINLINE MlfValue *apply_forced').replace('static inline MlfValue *force_fast','static MLF_NOINLINE MlfValue *force_fast'))
+        for wrong in [raw.replace('force_fast','another_func'),raw+raw,raw.replace(apply,apply[:-1]+';'),annotated]:
+            with self.assertRaises(ValueError):
+                p.frame_source(wrong)
+
+    def test_stack_usage_parser_and_frame_comparison(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'runtime.su'
+            path.write_text('rt.c:10:force\t24\tstatic\nrt.c:15:mlf_apply2\t40\tstatic\n'
+                            'rt.c:8:apply_forced\t56\tstatic\nrt.c:12:force_fast\t0\tstatic\n')
+            parsed=p.observed_frames(path);self.assertEqual(parsed['force_fast'],0)
+            ordinary={'force':24,'mlf_apply2':40}
+            p.confirm_frames(ordinary,parsed)
+            for changed in [dict(parsed,force=152),dict(parsed,mlf_apply2=216),
+                            {k:v for k,v in parsed.items() if k!='force_fast'}]:
+                with self.assertRaises(ValueError):
+                    p.confirm_frames(ordinary,changed)
+            for suffix in ['rt.c:99:force\t24\tstatic\n','rt.c:15:force_fast\t8\tdynamic\n','invalid\n']:
+                path.write_text('rt.c:10:force\t24\tstatic\nrt.c:15:mlf_apply2\t40\tstatic\n'+suffix)
+                with self.assertRaises(ValueError):
+                    p.observed_frames(path)
+
     def test_recipe_authenticates_both_links_and_compiled_input_roots(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d).resolve();original=path/'capture';cache=path/'renamed-cache';cache.mkdir()

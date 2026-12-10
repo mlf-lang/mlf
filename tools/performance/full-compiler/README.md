@@ -231,6 +231,21 @@ These [matched measurements](evidence/split-resolved-graph-history.json) use [th
 The current complete target at e2fff438 has its own comparison below. The [earlier historical data](evidence/split-published-history.json) retains the identity of its previous compiler.
 <!-- historical-resolved-graph-end -->
 
+### Optional profile feedback for the native C runtime
+
+The example-trained setup accepts `--profile-runtime-frames` on Linux x86-64 with Clang. It applies the independent example profile to the producer runtime, keeps `apply_forced` and `force_fast` separate, and checks the reported stack sizes of `force` and `mlf_apply2`. The default continues to use the ordinary C runtime object. These checks cover individual frames. Both complete producers also ran with the ordinary 8 MiB stack limit.
+
+| Native producer setup | Complete cold s | GHC s | MLF/GHC | Peak process MiB | Peak tree MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First training, generated LLVM feedback | 222.64 | 112.29 | 1.9827 | 2088.5 | 2609.7 |
+| First training, with runtime feedback | 220.66 | 112.29 | 1.9650 | 2176.4 | 2670.0 |
+| Independent retraining, generated LLVM feedback | 222.78 | 112.52 | 1.9799 | 2087.9 | 2609.1 |
+| Independent retraining, with runtime feedback | 221.41 | 112.52 | 1.9677 | 2070.3 | 2555.0 |
+
+Seconds saved per matched pair in run order were +2.41, +1.56, +2.02 and +0.72. All eight native cold builds inferred all 8,081 groups from an empty cache, admitted nine native library dependencies and produced identical target executables. Regenerating the example profile changed the producer binaries. Reusing each saved profile reproduced its measured candidate binaries byte for byte.
+
+Use the training command below with the extra flag to reproduce this configuration. The target retains the ordinary split scheduler and Clang -O2. The experiment used the default nursery in both arms. [Full cold, warm and single-edit receipts, tool hashes, frame sizes, phase timings and generated-program checks](evidence/split-native-runtime-frame-feedback.json).
+
 ### Example-trained native producer setup
 
 This optional Linux x86-64 experiment trained both generated native tools. The default producer is unchanged. The measured complete compiler used ordinary split scheduling, cold checked caches, native linking and Clang -O2. [Per-run wall/CPU time, process and process-tree RSS, query decisions, compiler identities and phase timings](evidence/split-native-ir-feedback.json).

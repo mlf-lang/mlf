@@ -92,15 +92,56 @@ def driver_flags(args, link=False):
     return options
 
 
-def feedback_flags(variant, unit, profile):
+def frame_source(source):
+    """Place the existing noinline annotation on two evaluator function definitions."""
+    definitions = (
+        ('static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {',
+         'static MLF_NOINLINE MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {'),
+        ('static inline MlfValue *force_fast(MlfValue *entry) {',
+         'static MLF_NOINLINE MlfValue *force_fast(MlfValue *entry) {'),
+    )
+    result=source
+    for previous, annotated in definitions:
+        needle='\n'+previous+'\n'
+        require(result.count(needle)==1,'unrecognized evaluator definition '+previous)
+        result=result.replace(needle,'\n'+annotated+'\n')
+    return result
+
+
+def observed_frames(path):
+    frames={}
+    for line in path.read_text(encoding='utf-8').splitlines():
+        fields=line.rsplit('\t',2)
+        require(len(fields)==3,'invalid Clang stack-usage row')
+        name=fields[0].rsplit(':',1)[-1]
+        if name not in ('force','mlf_apply2','apply_forced','force_fast'):
+            continue
+        require(name not in frames and fields[1].isdecimal() and fields[2]=='static',
+                'missing unique static stack measurement for '+name)
+        frames[name]=int(fields[1])
+    require({'force','mlf_apply2'}<=frames.keys(),'missing evaluator stack measurements')
+    return frames
+
+
+def confirm_frames(ordinary, trained):
+    for name in ('force','mlf_apply2'):
+        require(name in ordinary and name in trained and trained[name]<=ordinary[name],
+                'profiled runtime increased the measured frame for '+name)
+    require({'apply_forced','force_fast'}<=trained.keys(),'missing separate evaluator functions')
+
+
+def feedback_flags(variant, unit, profile, runtime_include=None):
     if variant == 'control':
-        return []
+        return ['-fstack-usage'] if runtime_include is not None and unit=='runtime' else []
     if variant == 'instrumented':
         return ['-fprofile-generate']
     require(variant == 'pgo' and profile is not None, 'invalid producer setup phase')
-    # Keep the ordinary runtime's evaluator and stack frames in the final tools.
-    # Instrumentation of the temporary training executable is separate.
-    return [] if unit == 'runtime' else ['-fprofile-use='+str(profile), '-Werror=profile-instr-out-of-date']
+    if unit == 'runtime' and runtime_include is None:
+        return []
+    flags=['-fprofile-use='+str(profile),'-Werror=profile-instr-out-of-date']
+    if unit == 'runtime':
+        flags+=['-iquote',str(runtime_include),'-fstack-usage']
+    return flags
 
 
 def recipe(report, cache, clang, runtime, work):
@@ -224,18 +265,39 @@ def build(opt):
         info.update(units=pins,compile_flags=flags,link_inputs=links,feedback_units=sorted(k for k in units if k!='runtime'),
                     linked_archives={a:digest(Path(a)) for row in links.values() for a in row if a.endswith('.a') and Path(a).is_absolute()})
         info['no_feedback_control']={}
+        runtime_include=None
+        feedback_source=None
+        if getattr(opt,'profile_runtime_frames',False):
+            runtime_include=runtime.parent
+            private_runtime=work/'runtime'
+            private_runtime.mkdir()
+            feedback_source=private_runtime/runtime.name
+            with feedback_source.open('w',encoding='utf-8',newline='\n') as f:
+                f.write(frame_source(runtime.read_text(encoding='utf-8')))
+            info['feedback_units']=sorted(units)
+            info['runtime_feedback']={'source_sha256':digest(feedback_source),'observed_frames':{}}
         merged=None
         for variant in ('control','instrumented','pgo'):
             directory=work/variant
             directory.mkdir()
             for k,path in units.items():
                 obj=directory/(k+'.o')
-                extra=feedback_flags(variant,k,merged)
+                extra=feedback_flags(variant,k,merged,runtime_include)
+                if feedback_source is not None and variant=='pgo' and k=='runtime':
+                    path=feedback_source
                 run([clang,*flags[k],*extra,'-c',path,'-o',obj],work,env)
                 if variant=='instrumented':
                     require(b'__llvm_prf_cnts' in obj.read_bytes(),'missing IR counters for '+k)
+                if runtime_include is not None and k=='runtime' and variant in ('control','pgo'):
+                    data=info['runtime_feedback']['observed_frames']
+                    data[variant]=observed_frames(obj.with_suffix('.su'))
+                    if variant=='control':
+                        require(digest(obj)==pins[k]['stock_object'],'stock runtime rebuild differs')
+                    else:
+                        confirm_frames(data['control'],data['pgo'])
                 if variant=='pgo' and k=='runtime':
-                    require(digest(obj)==pins[k]['stock_object'], 'final native runtime object differs from the ordinary split input')
+                    if runtime_include is None:
+                        require(digest(obj)==pins[k]['stock_object'], 'final native runtime object differs from the ordinary split input')
                     info['final_runtime_object_sha256']=digest(obj)
             for k in TOOLS:
                 args=[directory/(a[1:]+'.o') if a.startswith('@') else a for a in links[k]]
@@ -271,6 +333,8 @@ def main():
         cli.add_argument('--'+name,type=Path,required=True)
     cli.add_argument('--cpu',type=int,required=True)
     cli.add_argument('--scratch',type=Path)
+    cli.add_argument('--profile-runtime-frames',action='store_true',
+                     help='apply example feedback to the native C runtime with separate force/apply boundaries and record Clang stack sizes')
     build(cli.parse_args())
 
 
