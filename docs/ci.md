@@ -108,12 +108,23 @@ and the published executable. A/B and C use different build routes, so their
 ratios describe complete workflows rather than isolating code-generation speed.
 
 C records wall time, CPU time, kernel `wait4` peak RSS, LLVM and executable
-sizes, and BDWGC collection statistics. Allocation observed by `GC_PRINT_STATS`
-is explicitly a lower bound: allocation after a process's last collection is
-not included. Raw GC logs, build reports, producer receipts, `summary.md`, and
-`report.json` are retained in the 90-day `frozen-build-trend-<run>-<attempt>`
-artifact. Sampled process-tree RSS is separate because shared pages after a
-`fork()` can be counted more than once.
+sizes, and statistics parsed from `GC_PRINT_STATS` logs. The reported
+`collector_version` comes from the BDWGC build dependency; it does not identify
+the collector that ran. The [runtime](../runtime/mlf_runtime.c) defaults to
+MLF's precise old generation in normal builds, with `MLF_OLDGEN=0` selecting
+BDWGC instead. MLF's old generation shares the log format and can emit a
+zero-time allocation record at exit even when no major collection ran
+([old-generation statistics](../runtime/mlf_oldgen.h)). The
+[benchmark parser](../tools/performance/frozen-build/native.py) counts that
+record. Compare collection counts or allocation across runs only when the
+active collector and the meaning of the records are confirmed. The allocation
+sum is observed, not total allocation, and is not comparable to GHC RTS
+allocation.
+
+Raw GC logs, build reports, producer receipts, `summary.md`, and `report.json`
+are retained in the 90-day `frozen-build-trend-<run>-<attempt>` artifact. Sampled
+process-tree RSS is separate because shared pages after a `fork()` can be
+counted more than once.
 
 Every push to `main`, including a merged PR, runs this workflow automatically;
 manual dispatch also includes C. Runs have distinct concurrency groups so a

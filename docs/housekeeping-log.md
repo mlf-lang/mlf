@@ -14,3 +14,4 @@ pauses. Sum recorded minutes to calculate the daily total. See the
 | 2026-12-05 | Document the frozen cold build gate | 08:05:51–08:06:19 MYT (UTC+08:00) | 1 | Passed 36 benchmark tests and checked the 15 gate jobs, thresholds, report paths, and rendered links. |
 | 2026-12-06 | Document package source syntax selection | 08:40:36–08:41:18 MYT (UTC+08:00) | 1 | Passed 46 source prologue and manifest snapshot tests; checked manifest expectations and rendered anchors. |
 | 2026-12-07 | Link package cache guidance to crate artifact compatibility | 08:50:35–08:50:49, 08:51:04–08:51:31 MYT (UTC+08:00) | 1 | Verified the rendered link and Artifacts anchor, and cross-checked the linker contract and existing visibility fixture. |
+| 2026-12-10 | Clarify collector attribution in frozen-build reports | 08:26:47–08:27:14 MYT (UTC+08:00) | 1 | Passed 61 frozen-build offline checks; verified collector selection, exit records, and three documentation links. |
