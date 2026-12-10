@@ -1,4 +1,4 @@
-"""Collect or summarize user-mode CPU samples from an ordinary, single-job hosted split build on Linux."""
+"""Collect or summarize user-mode CPU samples from an ordinary, single-job hosted or native split build on Linux."""
 import argparse
 from collections import Counter,defaultdict
 import hashlib
@@ -47,12 +47,22 @@ def action(argv):
         return argv[i+1]
     return 'package-build' if 'build' in argv[1:2] or '--manifest' in argv else ' '.join(argv[1:3])
 
-def check_runs(ref,cold,report,tool_hashes,cpu):
+PRODUCERS = {
+    'hosted': 'MLF/shared-haskell-v1 GHC',
+    'native': 'MLF/shared-haskell-v1 native-MLF',
+}
+
+def check_producer(receipt, lane):
+    require(lane in PRODUCERS and receipt.get('producer') == PRODUCERS[lane],
+            'reference or build does not match the selected producer')
+
+def check_runs(ref,cold,report,tool_hashes,cpu,lane='hosted'):
+    check_producer(ref, lane)
     for k in ('producer','crate_layout','source_commit','workload_sha256','tool_sha256','products','manifest_sha256','cache_hits','cache_lookups',
               'queries','dependency_modes','link_mode','schedule','targets'):
         require(k in ref and ref[k]==cold.get(k),'reference differs in '+k)
     require(ref['workload_sha256'] and ref['targets']==['emlf'] and ref['products'].get('emlf'),'expected a projected complete emlf target')
-    require(cold['producer']=='MLF/shared-haskell-v1 GHC' and cold['crate_layout']=='multi','expected a GHC-hosted multi-crate producer')
+    require(cold['crate_layout']=='multi','expected a multi-crate producer')
     require(cold['schedule']=='split' and cold['link_mode']=='native' and ref.get('cache_state')==cold.get('cache_state')=='cold','expected native split cold builds')
     q=cold['queries']
     require(cold['cache_hits']==0 and cold['cache_lookups']>0 and q['reused_groups']==0 and q['inferred_groups']==q['group_count']>0,'expected an empty target cache')
@@ -67,7 +77,7 @@ def check_runs(ref,cold,report,tool_hashes,cpu):
     require(any(c['job_id']=='link-e-emlf' and c['exit_code']==0 for c in report['commands']),'missing successful emlf link')
 
 def attribute(events,pids,paths,limit=40):
-    require(len(set(paths.values()))==2 and set(paths)=={'emlf','mlfpkg'},'two distinct hosted tools required')
+    require(len(set(paths.values()))==2 and set(paths)=={'emlf','mlfpkg'},'two distinct producer tools required')
     known={}
     for pid,seen in pids.items():
         key=int(pid);role=seen['tool']
@@ -108,15 +118,19 @@ def summarize(o):
     paths={'emlf':str(o.compiler.resolve(strict=True)),'mlfpkg':str(o.manager.resolve(strict=True))}
     hashes={k:digest(Path(p)) for k,p in paths.items()}
     require(digest(report_file)==cold['package_report_sha256'],'package report hash differs')
-    check_runs(ref,cold,read(report_file),hashes,o.cpu)
+    lane = getattr(o, 'producer', 'hosted')
+    check_runs(ref,cold,read(report_file),hashes,o.cpu,lane)
     with tempfile.TemporaryFile(mode='w+t',encoding='utf-8') as f:
         subprocess.run([o.perf,'script','--no-demangle','-i',data,'-F','pid,ip,sym,dso'],stdout=f,check=True)
         f.seek(0)
         counts=attribute(observations(f),read(pid_file),paths)
-    result={'scope':'Sampled instruction pointers in unchanged GHC-hosted emlf and mlfpkg executables. Unresolved symbols and samples in external images are retained separately. No inclusive caller time is inferred. Exclude the profiled run from timing comparisons.',
+    compiler_kind = 'GHC-hosted' if lane == 'hosted' else 'MLF-generated native'
+    result={'scope':f'Sampled instruction pointers in unchanged {compiler_kind} emlf and mlfpkg executables. Unresolved symbols and samples in external images are retained separately. No inclusive caller time is inferred. Exclude the profiled run from timing comparisons.',
         'workload':cold['workload_sha256'],'products':cold['products'],'queries':cold['queries'],'dependency_modes':cold['dependency_modes'],'cpu':o.cpu,'jobs':1,
         'reference':digest(o.reference),'profiled_receipt':digest(cold_file),'package_report':digest(report_file),'observed_pids':digest(pid_file),
         'perf_data':digest(data),'perf':digest(o.perf),'tools':cold['tool_sha256'],'samples':counts}
+    if lane == 'native':
+        result['producer'] = PRODUCERS[lane]
     save(o.output,result)
     return result
 
@@ -133,12 +147,13 @@ def descendants(root):
 def record(o):
     require(sys.platform.startswith('linux') and o.cpu in os.sched_getaffinity(0),'select an available Linux CPU')
     os.sched_setaffinity(0,{o.cpu})
+    check_producer(read(o.reference), getattr(o, 'producer', 'hosted'))
     dest=o.output.resolve();dest.mkdir(parents=True,exist_ok=False)
     tools={p.resolve(strict=True):k for p,k in [(o.compiler,'emlf'),(o.manager,'mlfpkg')]}
     require(len(tools)==2,'compiler and manager must be distinct')
     pid_file=dest/'pids.json';data=dest/'cpu.data';pids={}
     driver=Path(__file__).with_name('split_run.py')
-    with tempfile.TemporaryDirectory(prefix='mlf-hosted-samples-',dir=o.scratch) as folder:
+    with tempfile.TemporaryDirectory(prefix='mlf-'+getattr(o, 'producer', 'hosted')+'-samples-',dir=o.scratch) as folder:
         t=Path(folder);cache=t/'cache';products=t/'products';result=t/'result'
         command=[sys.executable,'-B',driver,'--manifest',o.manifest.resolve(strict=True),'--compiler',o.compiler.resolve(strict=True),'--manager',o.manager.resolve(strict=True),
             '--runner',o.runner.resolve(strict=True),'--clang',o.clang.resolve(strict=True),'--runtime',o.runtime.resolve(strict=True),'--cpu',str(o.cpu),'--cache',cache,'--build-dir',products,'--output',result,'--cache-state','cold','--target','emlf']
@@ -173,6 +188,8 @@ def main():
         for k in ('perf','compiler','manager','reference','output'):
             q.add_argument('--'+k,type=Path,required=True)
         q.add_argument('--cpu',type=int,required=True)
+        q.add_argument('--producer', choices=tuple(PRODUCERS), default='hosted',
+                       help='provenance of both compiler tools (default: hosted)')
         for k in (('manifest','runner','clang','runtime') if mode=='record' else ('data','pids','cold','report')):
             q.add_argument('--'+k,type=Path,required=True)
         if mode=='record':q.add_argument('--scratch',type=Path)

@@ -55,6 +55,31 @@ class HostedSplitProfile(unittest.TestCase):
         for k,v in [('complete',False),('dependency_modes',[{'stage':'link','mode':'ir'}]),('commands',[])]:
             b=copy.deepcopy(self.report);b[k]=v
             with self.assertRaises(ValueError):p.check_runs(self.data,self.data,b,{'emlf':'c','mlfpkg':'m'},0)
+    def test_explicit_native_producer_and_reference(self):
+        native = copy.deepcopy(self.data)
+        native['producer'] = 'MLF/shared-haskell-v1 native-MLF'
+        tools = {'emlf': 'c', 'mlfpkg': 'm'}
+        p.check_runs(native, copy.deepcopy(native), self.report, tools, 0, 'native')
+        with self.assertRaises(ValueError):
+            p.check_runs(self.data, native, self.report, tools, 0, 'native')
+        with self.assertRaises(ValueError):
+            p.check_runs(native, self.data, self.report, tools, 0, 'native')
+        with self.assertRaises(ValueError):
+            p.check_runs(native, native, self.report, tools, 0)
+        with self.assertRaises(ValueError):
+            p.check_runs(native, native, self.report, tools, 0, 'automatic')
+
+    def test_native_rejects_changed_binaries_and_cache(self):
+        native = copy.deepcopy(self.data)
+        native['producer'] = 'MLF/shared-haskell-v1 native-MLF'
+        for field, value in [('cache_state', 'warm'), ('cache_hits', 1),
+                             ('link_mode', 'ir'), ('schedule', 'fused'), ('cpu', 1)]:
+            changed = {**native, field: value}
+            with self.assertRaises(ValueError):
+                p.check_runs(changed, changed, self.report, {'emlf':'c','mlfpkg':'m'}, 0, 'native')
+        with self.assertRaises(ValueError):
+            p.check_runs(native, native, self.report, {'emlf':'other','mlfpkg':'m'}, 0, 'native')
+
     def test_rejects_unmatched_tool(self):
         with self.assertRaises(ValueError):p.check_runs(self.data,self.data,self.report,{'emlf':'other','mlfpkg':'m'},0)
 

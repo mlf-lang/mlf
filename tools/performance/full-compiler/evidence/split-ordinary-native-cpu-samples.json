@@ -1,0 +1,356 @@
+{
+  "cache_hits": 0,
+  "cache_lookups": 24,
+  "cpu": 5,
+  "dependency_modes": [
+    {
+      "count": 9,
+      "mode": "source",
+      "stage": "check"
+    },
+    {
+      "count": 1,
+      "mode": "ir",
+      "stage": "link"
+    },
+    {
+      "count": 9,
+      "mode": "native",
+      "stage": "link"
+    }
+  ],
+  "frequency_hz": 199,
+  "frozen_target": "e2fff438a1b2ca8e93398a2d4955acfd3256503a",
+  "hosted_profile_replay_sha256": "32110e3365e292dcdae772586cb2f11095bad3103210144f1d69df192c9b4591",
+  "inference": {
+    "group_count": 8081,
+    "inferred_groups": 8081,
+    "reused_groups": 0
+  },
+  "issue": 67,
+  "jobs": 1,
+  "local_producer_source": "e1593e3611448a12c5629c8a92dcb79095e22106",
+  "manifest_sha256": "e99285104c163aa0855a770b618d84a4f0256b5e8398112e184dc14258f89b3f",
+  "perf_event": "cpu-clock:u",
+  "producer": "MLF/shared-haskell-v1 native-MLF",
+  "product_sha256": {
+    "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+  },
+  "profiled_producer": "4868cbe88b4553d00b022d5fe333ae800eb1bfed",
+  "public_parent": "79ce4b1aff95472d426a85126c5a6985ab180749",
+  "runs": [
+    {
+      "files_sha256": {
+        "data": "546b0b4985963c46de409d747413a7b44e78b005878885825b6332f0b010cdc4",
+        "pids": "10362de35467daa92c44906304e6a4be1b19906574ee45d5ce023ebd8eb60bc6",
+        "profile": "d622e6cbc344616cc52faec19aafe75dda0fae23394550a907abba279373adda",
+        "receipt": "4164843249df7ed9c311b2014ddab203b35ae4e43900afafebe31eefd1e244c6",
+        "report": "c407c971018e5d2cf683fc099804ccd73645b9968e67cd73a5738586ba9fa15a"
+      },
+      "perf_sha256": "d5dcdbc7c08235061ad8686e60f91d2db7bc1ecd2eb025f96a1d0dd586c8e7db",
+      "samples": {
+        "executable_events": {
+          "emlf": 28091,
+          "mlfpkg": 4727
+        },
+        "external_image_events": {
+          "emlf": 1202,
+          "mlfpkg": 202
+        },
+        "known_image_events_without_observed_pid": 0,
+        "observed_process_events": {
+          "emlf": 29293,
+          "mlfpkg": 4929
+        },
+        "operations": {
+          "emlf/library-llvm/library-prelude-mlf-crates": 11862,
+          "emlf/library-llvm/library-prelude-mlf-foundation": 386,
+          "emlf/library-llvm/library-prelude-mlf-frontend": 2817,
+          "emlf/library-llvm/library-prelude-mlf-inference": 3858,
+          "emlf/library-llvm/library-prelude-mlf-interpreter": 440,
+          "emlf/library-llvm/library-prelude-mlf-language-core": 230,
+          "emlf/library-llvm/library-prelude-mlf-llvm": 3383,
+          "emlf/library-llvm/library-prelude-mlf-package-core": 1684,
+          "emlf/library-llvm/library-prelude-mlf-xmlf": 877,
+          "emlf/llvm": 3756,
+          "mlfpkg/package-build": 4929
+        },
+        "other_process_events": 8432,
+        "top_symbols": {
+          "emlf": [
+            [
+              "[unknown]",
+              14633
+            ],
+            [
+              "old_trace_obj_hook",
+              2402
+            ],
+            [
+              "evacuate_value_ptr",
+              1353
+            ],
+            [
+              "trace_value_slot",
+              778
+            ],
+            [
+              "force",
+              774
+            ],
+            [
+              "value_uninit",
+              625
+            ],
+            [
+              "nursery_minor_gc_impl",
+              544
+            ],
+            [
+              "mlf_apply1",
+              534
+            ],
+            [
+              "primitive_result",
+              369
+            ],
+            [
+              "trace_value_common",
+              363
+            ],
+            [
+              "old_trace_item",
+              319
+            ],
+            [
+              "nursery_promote_obj",
+              309
+            ]
+          ],
+          "mlfpkg": [
+            [
+              "[unknown]",
+              2428
+            ],
+            [
+              "value_uninit",
+              209
+            ],
+            [
+              "old_trace_obj_hook",
+              186
+            ],
+            [
+              "force",
+              157
+            ],
+            [
+              "evacuate_value_ptr",
+              129
+            ],
+            [
+              "mlf_apply1",
+              128
+            ],
+            [
+              "mlf_run",
+              123
+            ],
+            [
+              "primitive_result",
+              107
+            ],
+            [
+              "nursery_minor_gc_impl",
+              72
+            ],
+            [
+              "trace_value_slot",
+              71
+            ],
+            [
+              "apply_forced",
+              65
+            ],
+            [
+              "mlf_env_new",
+              63
+            ]
+          ]
+        },
+        "total_events": 42654,
+        "unknown_in_executable": {
+          "emlf": 14633,
+          "mlfpkg": 2428
+        }
+      }
+    },
+    {
+      "files_sha256": {
+        "data": "d639a399e6ad8202b0585226578ec1008e46fa23d91bd9718b22fdd4c4c363e2",
+        "pids": "96495d8f1cc78306785e6df1fb091020c99c51dc4253c565e241ffe134e40768",
+        "profile": "b16aa71c425f1d650c04bdcc5b963e40db35024dd0601d495bec3378484f5693",
+        "receipt": "b0e0af15cf9c055997b3ad2677f5bec7bb6e6cace5705528465cedcf1cd6c328",
+        "report": "8a9bc25a7eb2118eecac00ecc8dd0c45b4536b36350cebd19799e1824c0a5696"
+      },
+      "perf_sha256": "d5dcdbc7c08235061ad8686e60f91d2db7bc1ecd2eb025f96a1d0dd586c8e7db",
+      "samples": {
+        "executable_events": {
+          "emlf": 28005,
+          "mlfpkg": 4709
+        },
+        "external_image_events": {
+          "emlf": 1220,
+          "mlfpkg": 1433
+        },
+        "known_image_events_without_observed_pid": 0,
+        "observed_process_events": {
+          "emlf": 29225,
+          "mlfpkg": 6142
+        },
+        "operations": {
+          "emlf/library-llvm/library-prelude-mlf-crates": 11792,
+          "emlf/library-llvm/library-prelude-mlf-foundation": 386,
+          "emlf/library-llvm/library-prelude-mlf-frontend": 2895,
+          "emlf/library-llvm/library-prelude-mlf-inference": 3799,
+          "emlf/library-llvm/library-prelude-mlf-interpreter": 428,
+          "emlf/library-llvm/library-prelude-mlf-language-core": 225,
+          "emlf/library-llvm/library-prelude-mlf-llvm": 3403,
+          "emlf/library-llvm/library-prelude-mlf-package-core": 1646,
+          "emlf/library-llvm/library-prelude-mlf-xmlf": 868,
+          "emlf/llvm": 3783,
+          "mlfpkg/package-build": 6142
+        },
+        "other_process_events": 7088,
+        "top_symbols": {
+          "emlf": [
+            [
+              "[unknown]",
+              14690
+            ],
+            [
+              "old_trace_obj_hook",
+              2354
+            ],
+            [
+              "evacuate_value_ptr",
+              1314
+            ],
+            [
+              "trace_value_slot",
+              809
+            ],
+            [
+              "force",
+              762
+            ],
+            [
+              "value_uninit",
+              591
+            ],
+            [
+              "nursery_minor_gc_impl",
+              559
+            ],
+            [
+              "mlf_apply1",
+              472
+            ],
+            [
+              "trace_value_common",
+              384
+            ],
+            [
+              "primitive_result",
+              370
+            ],
+            [
+              "old_trace_item",
+              355
+            ],
+            [
+              "nursery_promote_obj",
+              324
+            ]
+          ],
+          "mlfpkg": [
+            [
+              "[unknown]",
+              2406
+            ],
+            [
+              "value_uninit",
+              220
+            ],
+            [
+              "old_trace_obj_hook",
+              178
+            ],
+            [
+              "force",
+              146
+            ],
+            [
+              "mlf_run",
+              125
+            ],
+            [
+              "mlf_apply1",
+              119
+            ],
+            [
+              "primitive_result",
+              116
+            ],
+            [
+              "evacuate_value_ptr",
+              111
+            ],
+            [
+              "nursery_minor_gc_impl",
+              79
+            ],
+            [
+              "mlf_env_new",
+              75
+            ],
+            [
+              "trace_value_slot",
+              66
+            ],
+            [
+              "string_indices",
+              61
+            ]
+          ]
+        },
+        "total_events": 42455,
+        "unknown_in_executable": {
+          "emlf": 14690,
+          "mlfpkg": 2406
+        }
+      }
+    }
+  ],
+  "sampler_files_sha256": {
+    "profile_hosted_split.py": "d3e5553905116dee639965f27366cf6d356715a0a0cc755382d54d8188c71445",
+    "test_profile_hosted_split.py": "57ddf398b60bb051bf140f25d5b657c4199ace31c9346ee0b5461dc4bbef13ce"
+  },
+  "sampler_test_logs_sha256": {
+    "linux-normal": "3828fa752623d9bd45fe558cdf181fb98a7006e28fe0cd98e5dd65b088b0933c",
+    "linux-optimized": "3828fa752623d9bd45fe558cdf181fb98a7006e28fe0cd98e5dd65b088b0933c",
+    "win32-normal": "7afe88267dbfc6164db11784b36dd73ff7278a5145099eda79ba0413e466555b",
+    "win32-optimized": "7afe88267dbfc6164db11784b36dd73ff7278a5145099eda79ba0413e466555b"
+  },
+  "target_crates": 10,
+  "target_modules": 108,
+  "tool_sha256": {
+    "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+    "compiler": "ea6117b29ba77c0d1d43fc7572eb2a2b7ee06f8a49c3a7e345fc7e601c989779",
+    "manager": "1ee8c3c5d9e10702314d34c16b6021635d9e72cba8e45ae8733102d0397228ae",
+    "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+    "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+  },
+  "unprofiled_reference_sha256": "0a63716c219b80c4676d335ed05e39e576ca61bebcc3e8db5218829b1b28c855",
+  "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d"
+}

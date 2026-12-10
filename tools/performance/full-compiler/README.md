@@ -426,6 +426,21 @@ Use an unprofiled cold split receipt from the same projection, toolchain and CPU
 
 The summarize subcommand can replay existing captures. Run `python3 -B -m unittest test_profile_hosted_split` in this directory for the parser, identity, routing and cache controls. [Both profiles, per-action counts and original receipt digests](evidence/split-hosted-cpu-samples.json).
 
+### CPU samples in complete native self-builds
+
+Pass `--producer native` to the record and summarize commands above when both tools come from the native bootstrap. Use a cold reference produced with that same compiler and package manager. The default producer remains GHC-hosted.
+
+| Native program and capture | Samples in executable | Unresolved | Old-generation trace hook | Evacuate value pointer |
+| --- | ---: | ---: | ---: | ---: |
+| emlf, 1 | 28,091 | 14,633 | 2,402 | 1,353 |
+| mlfpkg, 1 | 4,727 | 2,428 | 186 | 129 |
+| emlf, 2 | 28,005 | 14,690 | 2,354 | 1,314 |
+| mlfpkg, 2 | 4,709 | 2,406 | 178 | 111 |
+
+LLVM emission for mlf-crates accounted for 11,862 and 11,792 compiler-process samples across the two captures. That count includes samples in mapped libraries. Both builds linked the same executable as the unprofiled reference. Use unprofiled runs for wall-time comparisons.
+
+[Capture hashes, per-action sample counts and leading symbols](evidence/split-ordinary-native-cpu-samples.json).
+
 ### CPU samples during a production native library build
 
 The [native library profile](evidence/split-passive-native-library.json)
