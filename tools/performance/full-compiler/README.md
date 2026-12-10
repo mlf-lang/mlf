@@ -231,6 +231,23 @@ These [matched measurements](evidence/split-resolved-graph-history.json) use [th
 The current complete target at e2fff438 has its own comparison below. The [earlier historical data](evidence/split-published-history.json) retains the identity of its previous compiler.
 <!-- historical-resolved-graph-end -->
 
+### Direct helper calls in generated native workers
+
+The [allocation-site receipt](evidence/split-native-state-worker-sites.json) supplements the [constructor census](evidence/split-native-allocation-profile.json) with direct calls from specific LLVM functions. A single-threaded native compiler checked the same 25 modules under both binaries. The interface, checked object, query report and all 3,465 query products matched. All ten regenerated instrumented units matched the LLVM used for the measured executable.
+
+The ordinary source worker `Bootstrap.Bitstream.packedField` accounted for 9,480,617 calls to `closure.capture.5` and 9,480,617 to `allocate.thunk.fill.3` across four executed sites. The table in the receipt also covers the general writer, parser combinators and rendering helpers. The source-worker trace did not cover the LLVM or package-core crates. These counts describe this executable and workload. They cannot establish a speed improvement.
+
+Supply the original LLVM units in their original link order. For example, the following commands instrument two units and read back one diagnostic run.
+
+```sh
+python3 tools/performance/full-compiler/native_allocation_sites.py instrument new-probes crates=/path/to/crates.ll compiler=/path/to/compiler.ll
+# Compile both copies with the recorded Clang flags and link new-probes/site_counters.c with the original remaining objects.
+# Run the checked action once with MLF67_ALLOC_SHAPES pointing at a fresh, previously nonexistent counts.tsv.
+python3 tools/performance/full-compiler/native_allocation_sites.py summarize new-probes/sites.json counts.tsv sites-report.json
+```
+
+Keep each unit and its digest with the site map. Each counter ID identifies the unit, original LLVM line, generated function and helper. Use a source-name trace only when it reproduces the same LLVM for that unit. Validate the exit status and output of each compiler action before interpreting the counts.
+
 ### Optional profile feedback for the native C runtime
 
 The example-trained setup accepts `--profile-runtime-frames` on Linux x86-64 with Clang. It applies the independent example profile to the producer runtime, keeps `apply_forced` and `force_fast` separate, and checks the reported stack sizes of `force` and `mlf_apply2`. The default continues to use the ordinary C runtime object. These checks cover individual frames. Both complete producers also ran with the ordinary 8 MiB stack limit.
