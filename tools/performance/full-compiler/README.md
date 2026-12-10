@@ -257,6 +257,17 @@ The same example-trained native compiler and package manager built the complete 
 
 Prepare the tools with the example-trained recipe above. Run the same cold `split_run.py` command once with `MLF_NURSERY_MB` unset and once with `MLF_NURSERY_MB=128` in its environment. Use fresh cache, output and build directories for every trial. Keep GHC 9.14.1 `-O2 -j1` unchanged. The two speed ratios are specific to this native producer and machine. RSS values are the largest observed across each pair of runs.
 
+#### Frozen 103 native nursery comparison
+
+The [individual runs and action timings](evidence/split-trained-native-nursery-historical-103.json) cover the 103-module source at [13751c08](https://github.com/mlf-lang/mlf/commit/13751c08c807a64a5790381f4c14bb085f1da888). Each cold build inferred 6,585 groups with empty target caches. Both warm checks reused all groups. The GHC control and the two native settings ran on the same CPU in G, A, B, B, A, G order.
+
+| Native producer setting | Cold s | GHC s | MLF/GHC | Peak process MiB | Peak tree MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A, default (64 MiB) | 172.72 | 83.91 | 2.0584 | 1705.6 | 2110.9 |
+| B, 128 MiB | 169.36 | 83.91 | 2.0184 | 1718.3 | 2173.6 |
+
+Default minus 128 MiB was +3.28 s in the first pair and +3.44 s in the reversed pair. Times in the table are geometric means. Memory values are the largest observations in the corresponding pair. The runtime default is unchanged.
+
 ### Reuse resolved identities during graph traversal
 
 A graph traversal that has just resolved an identity uses that representative when reading the same immutable graph. The external lookup still reports the original requested identity. A missing kind lookup keeps the previously resolved identity in its diagnostic. Ordered traversal and binder containment keep their original caches, visited sets and short-circuit order.
