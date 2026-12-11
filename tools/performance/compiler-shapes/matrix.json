@@ -89,6 +89,7 @@
     "inferred_constructor_writers": {"label": "Inferred constructor writers", "default": false, "matched_zero": true, "work": "n unsigned declarations infer a closed type through constructor branches"},
     "mixed_recursive_decoder": {"label": "Mixed recursive decoder", "default": false, "matched_zero": true, "work": "n decoder branches in a recursive group with two signed workers and one inferred scheduler"},
     "signed_decoder_selectors": {"label": "Signed decoder selectors", "default": false, "matched_zero": true, "work": "n concrete decoder arms check two values through a higher-kinded Monad selector"},
+    "local_checked_predecessors": {"label": "Local bindings refer to checked predecessors", "default": false, "matched_zero": true, "work": "each signed declaration contains an inferred local binding that calls the preceding top-level declaration"},
     "class_declaration_reservations": {"label": "Class declaration name reservation", "default": false, "work": "n independent signed declarations with a shared name prefix, each using the same concrete class instance"},
     "forward_nominal_fields": {"label": "Forward nominal field references", "default": false, "work": "n distinct datatypes each have two fields of the final declared type; the program opens every constructor"},
     "datatype_validation_fanout": {"label": "Shared datatype validation", "default": false, "work": "n independent signed functions match distinct constructors of one shared datatype"},
