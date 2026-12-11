@@ -143,6 +143,16 @@ the writer, its registered tests and the generated builtin identity.
 Both candidate tools passed the language checks. Their Linux native binaries
 were also reproduced at the original source location.
 
+The matched native producer took 232.36 s with the direct writer and 232.47 s
+with the original writer. GHC took 118.04 s (candidate/GHC 1.969). Original
+and candidate peak process RSS were 2025.9 and 2048.0 MiB, respectively.
+Peak tree RSS was 2512.8 and 2567.6 MiB. The paired changes in wall time
+(original minus candidate) were +1.03 and -0.81 s. The hosted and native
+builds all linked the same target executable.
+
+The native timing pairs changed in opposite directions and both peak
+memory measures increased. The direct writer remains an experimental patch.
+
 ### Integer-map reads in the compiler
 
 A 25-module cold checked action evaluated 67,792,896 integer-map reads. Of
