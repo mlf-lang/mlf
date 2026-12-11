@@ -430,6 +430,17 @@ On the frozen 108 modules, geometric-mean cold time changed from 231.58 to 228.0
 
 For ten generated programs linked with their respective producer runtimes, candidate/control geometric-mean wall ratios were 1.0074 across the standard inputs and 0.9947 across the larger inputs. The [measurements](evidence/split-native-adaptive-nursery.json) include all program samples, source hashes, split phases, cold/warm/edit checks and the earlier collection counters. Reproduce the cold comparison with the production split commands above, using the runtime from each producer to bootstrap both tools and the same frozen runtime in every timed target build. Leave MLF_NURSERY_MB unset.
 
+#### Historical split builds with the adaptive nursery
+
+Each row compares the previous native producer with the adaptive nursery on the same frozen sources. Two fresh builds per producer are bracketed by two GHC builds on one CPU. The memory columns show the largest sampled RSS among the two builds for each producer.
+
+| Modules | Frozen source | Parent s | Adaptive s | GHC s | Adaptive/GHC | Process MiB, parent → adaptive | Tree MiB, parent → adaptive |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 103 | `13751c08` | 177.70 | 176.77 | 87.49 | 2.0206 | 1711.8 → 1661.2 | 2095.8 → 2041.8 |
+| 108 | `67261eb1` | 189.32 | 188.11 | 96.41 | 1.9512 | 1717.7 → 1740.6 | 2147.1 → 2169.8 |
+
+The parent-minus-adaptive elapsed differences were +2.01 and -0.15 s on 103 modules and +1.87 and +0.56 s on the historical 108 modules. Each cohort produced identical linked output in all four native builds. Both warm replays per cohort reused every target query group. The [individual receipts](evidence/split-adaptive-nursery-history.json) include the tool identities, source projection, action times, cache decisions and memory peaks.
+
 ### Native producer nursery size
 
 The same example-trained native compiler and package manager built the complete frozen 108-module target twice per setting on one logical CPU. The target used empty caches, ordinary split scheduling, Clang -O2 and native linking. The runtime default remains unchanged. [Individual runs, phases, frozen sources, cache decisions and output checks](evidence/split-trained-native-nursery.json).
