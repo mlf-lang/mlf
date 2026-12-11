@@ -393,14 +393,17 @@ check('native-and-publishing', () => {
   assert.equal(frozenBench.concurrency['cancel-in-progress'], false);
   const benchCi = job(ci, 'frozen-build-benchmark');
   const benchMain = job(frozenBench, 'benchmark');
-  commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
+  const gate = commandStep(benchCi, 'tools/performance/frozen-build/benchmark.py');
+  assert.ok(!gate.run.includes('--full-matrix'), 'Keep the matrix off the PR gate');
   const mainRun = commandStep(benchMain, 'tools/performance/frozen-build/benchmark.py');
   for (const mode of ['trend', 'compare']) {
     const calls = successfulCalls(mainRun.run, {
       env: {BENCH_MODE: mode, BASE_REF: '', GITHUB_STEP_SUMMARY: '/step-summary'},
     });
     assert.equal(calls.length, 1);
-    assert.ok(calls[0].argv.includes('--include-native'), 'Main and manual trends always measure Native MLF');
+    assert.ok(calls[0].argv.includes('--full-matrix'), 'Main and dispatch measure all four MLF lanes');
+    const repeat = calls[0].argv.indexOf('--repeats');
+    assert.equal(repeat >= 0 ? calls[0].argv[repeat + 1] : '1', mode === 'compare' ? '2' : '1');
     assert.equal(calls[0].argv[calls[0].argv.indexOf('--mode') + 1], mode);
   }
   const trendGroup = run_id => render(frozenBench.concurrency.group,
