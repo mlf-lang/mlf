@@ -127,6 +127,39 @@ warm and real-edit reuse, and the generated-program checks. The
 `git apply` to `4868cbe88b4553d00b022d5fe333ae800eb1bfed` and includes
 the registered regression and the generated prelude identity.
 
+### Integer-map reads in the compiler
+
+A 25-module cold checked action evaluated 67,792,896 integer-map reads. Of
+those, 25,424,582 came from following graph representatives and 9,651,938
+from fetching a representative's node. A separate library LLVM action made
+11,887,266 reads. It also evaluated the optimizer's `usesName` wrapper
+3,495,432 times. That wrapper calls map membership, which is already included
+in the read total. Wall time and peak memory are measured on ordinary producer
+binaries. The [source-site receipt](evidence/split-intmap-source-sites.json)
+contains every counter and the associated module and artifact digests.
+
+On Linux, run `python3 map_read_overlay.py prepare SOURCE SCRATCH` on a clean
+checkout of `4868cbe88b4553d00b022d5fe333ae800eb1bfed`. Use a new scratch
+directory. Run `clang -O2 -c SCRATCH/count.c -o SCRATCH/count.o`. For a separate diagnostic
+build of the GHC-hosted compiler, put `SCRATCH/overlay` first in the module
+search path, use a fresh GHC object directory, and link the counter object.
+Run one compiler process on one CPU with one GHC capability and set
+`MLF67_MAP_SITES` to a fresh output filename for each invocation. Run
+`python3 map_read_overlay.py report SCRATCH/sites.json COUNTS` to join the
+counter stream to the originating source lines.
+
+The ordinary and instrumented compilers produced the same checked object,
+interface and 3,465 query payloads at each fixed location. Moving the output
+prefix or query directory preserved every interface byte. Moving the physical
+copy of the dependencies changed seven path strings in the interface. Its
+encoded nodes and roots stayed byte-identical, and restoring the original
+directory reproduced the original interface. Both compilers also produced
+identical LLVM and interface contracts. A second build reproduced all 559
+counters on each action. The
+receipt includes the separately sampled native worker names from two complete
+cold builds. Their instruction samples and the hosted evaluation counts have
+different units.
+
 ### Fixed-count integer right shifts
 
 Both ordinary split lanes were measured with the same frozen target, fresh
