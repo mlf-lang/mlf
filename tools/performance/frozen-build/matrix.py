@@ -85,6 +85,13 @@ def failure_status(exc):
     return 'failed'
 
 
+def seed_failure(matrix, side, exc):
+    # Hosted split shares the native seed's scheduler and GC prefix.
+    for row in matrix['rounds']:
+        for key in ('native_split', 'native_fused', 'hosted_split'):
+            row[side][key].update(status=failure_status(exc), error=str(exc))
+
+
 def measure(bench, report, output, build, checkpoint):
     """Use the same leg runners and v1 aliases for the fast gate and full matrix."""
     matrix = report.get('matrix')
@@ -238,9 +245,10 @@ def summary(bench, matrix):
                          f"| {bench.fmt_mib(run.get('sampled_process_tree_peak_rss_bytes'))} "
                          f"| {bench._fmt_num(ratio, '.3f', 'x') if lane else '—'} |")
     lines.append('')
-    for group, metrics in matrix.get('median_wall_ratios', {}).items():
+    statistic = 'matched wall ratios' if count == 1 else 'median of matched wall ratios'
+    for group, metrics in sorted(matrix.get('median_wall_ratios', {}).items()):
         label = group.replace('_over_', ' / ')
         values = [f"{k.replace('_over_', ' / ').replace('_', ' ')} {v:.3f}x"
-                  for k, v in metrics.items() if not k.endswith('_over_ghc')]
-        lines.append(f"- **{label}** median of matched wall ratios, " + ', '.join(values))
+                  for k, v in sorted(metrics.items()) if not k.endswith('_over_ghc')]
+        lines.append(f"- **{label}** {statistic}, " + ', '.join(values))
     return lines + ['']
