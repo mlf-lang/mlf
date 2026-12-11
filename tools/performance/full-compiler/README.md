@@ -422,6 +422,14 @@ Run the ordinary cold build of both tools and retain its populated cache, build 
 
 Repeat the held-out current target with split_run.py, using the trained emlf and mlfpkg. These figures describe the native lane only. Run `python3 -B -m unittest test_train_native_producers` in this directory for the input, ELF equivalence and runtime-selection controls.
 
+### Growing the default native nursery with the old generation
+
+The ordinary native compiler starts with a 64 MiB nursery. On an uncapped default heap it can enable another 64 MiB at the same base once live old-generation data reaches 256 MiB. An explicit nursery size or a heap cap selects a fixed size. The registered nursery suite exercises a pinned object across this transition and allocates into the newly enabled blocks.
+
+On the frozen 108 modules, geometric-mean cold time changed from 231.58 to 228.09 s. GHC took 117.77 s. The native/GHC ratio was 1.9367. The two paired comparisons saved 3.56 and 3.43 s. The maximum individual RSS changed from 2098.9 to 1920.9 MiB and process-tree RSS from 2621.7 to 2441.2 MiB. All four linked frozen outputs were byte-identical. The 25-module checked action took 40.84 and 41.08 s. Both rebuilt GHC-hosted tools matched the preceding revision byte for byte.
+
+For ten generated programs linked with their respective producer runtimes, candidate/control geometric-mean wall ratios were 1.0074 across the standard inputs and 0.9947 across the larger inputs. The [measurements](evidence/split-native-adaptive-nursery.json) include all program samples, source hashes, split phases, cold/warm/edit checks and the earlier collection counters. Reproduce the cold comparison with the production split commands above, using the runtime from each producer to bootstrap both tools and the same frozen runtime in every timed target build. Leave MLF_NURSERY_MB unset.
+
 ### Native producer nursery size
 
 The same example-trained native compiler and package manager built the complete frozen 108-module target twice per setting on one logical CPU. The target used empty caches, ordinary split scheduling, Clang -O2 and native linking. The runtime default remains unchanged. [Individual runs, phases, frozen sources, cache decisions and output checks](evidence/split-trained-native-nursery.json).

@@ -884,6 +884,7 @@ typedef struct NurseryStats {
 static NurseryBlock *nursery_blocks;
 static uint8_t *nursery_block_state;
 static size_t nursery_block_count;
+static size_t nursery_reserved_span;
 static size_t nursery_block_size = 2048u;
 static unsigned nursery_block_shift = 11u;
 static size_t nursery_words_per_block = 2u;
@@ -1233,6 +1234,81 @@ static void nursery_print_stats(void) {
         nursery_stats.nursery_bypass_bytes);
 }
 
+/* The address of a pinned nursery object can be held by native code. Keep
+ * that address, the descriptor array and the start-bit pointers stable when
+ * enabling additional blocks. Untouched reserve pages are inaccessible. */
+static int nursery_enable_pages(void *address, size_t bytes) {
+#if defined(_WIN32)
+    return VirtualAlloc(address, bytes, MEM_COMMIT, PAGE_READWRITE) != NULL;
+#else
+    return mprotect(address, bytes, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+static uintptr_t nursery_prepare_storage(size_t initial, size_t capacity) {
+    size_t bytes = capacity + nursery_os_page_size;
+    void *raw;
+#if defined(_WIN32)
+    raw = VirtualAlloc(NULL, bytes, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    raw = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) raw = NULL;
+#endif
+    if (!raw) return 0;
+    uintptr_t aligned = ((uintptr_t)raw + (nursery_os_page_size - 1u)) &
+                        ~(uintptr_t)(nursery_os_page_size - 1u);
+    if (nursery_enable_pages((void *)aligned, initial)) {
+        size_t count = capacity >> nursery_block_shift;
+        nursery_blocks = (NurseryBlock *)raw_malloc(count * sizeof(NurseryBlock));
+        nursery_block_state = (uint8_t *)raw_malloc(count);
+        nursery_page_protected = (uint8_t *)raw_malloc(capacity / nursery_os_page_size);
+        if (nursery_blocks && nursery_block_state && nursery_page_protected) return aligned;
+        raw_free(nursery_blocks);
+        raw_free(nursery_block_state);
+        raw_free(nursery_page_protected);
+        nursery_blocks = NULL;
+        nursery_block_state = NULL;
+        nursery_page_protected = NULL;
+    }
+#if defined(_WIN32)
+    (void)VirtualFree(raw, 0, MEM_RELEASE);
+#else
+    (void)munmap(raw, bytes);
+#endif
+    return 0;
+}
+
+static void nursery_add_blocks(size_t new_span) {
+    size_t first = nursery_block_count;
+    size_t count = new_span >> nursery_block_shift;
+    size_t pages = new_span / nursery_os_page_size;
+    memset(nursery_blocks + first, 0, (count - first) * sizeof(NurseryBlock));
+    memset(nursery_block_state + first, BLOCK_FREE, count - first);
+    memset(nursery_page_protected + nursery_os_page_count, 0, pages - nursery_os_page_count);
+    for (size_t i = first; i < count; ++i) {
+        char *start = (char *)(mlf_nursery_base + (i << nursery_block_shift));
+        nursery_blocks[i].start = start;
+        nursery_blocks[i].bump = start;
+        if (nursery_verify >= 1) memset(start, 0xDE, nursery_block_size);
+    }
+    nursery_block_count = count;
+    nursery_os_page_count = pages;
+    mlf_nursery_span = new_span;
+    if (nursery_verify >= 2) nursery_try_protect_free_pages();
+}
+
+static void nursery_consider_growth(void) {
+    size_t span = mlf_nursery_span;
+    if (nursery_reserved_span <= span || old_max_heap_bytes ||
+        old_stats.live_bytes < 4u * span) return;
+    if (nursery_enable_pages((void *)(mlf_nursery_base + span), nursery_reserved_span - span)) {
+        nursery_add_blocks(nursery_reserved_span);
+    } else {
+        /* The existing nursery remains usable under address or commit pressure. */
+        nursery_reserved_span = span;
+    }
+}
+
 static void nursery_init(void) {
     if (nursery_initialized) return;
     nursery_initialized = 1;
@@ -1383,55 +1459,24 @@ static void nursery_init(void) {
         }
     }
     size_t span = mb * 1024u * 1024u;
-    size_t alloc_size = span + nursery_os_page_size;
-    void *raw_region = NULL;
-#if defined(_WIN32)
-    raw_region = VirtualAlloc(NULL, alloc_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    raw_region = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw_region == MAP_FAILED) raw_region = NULL;
-#endif
-    if (!raw_region) fail("out of memory");
-
-    uintptr_t aligned = ((uintptr_t)raw_region + (nursery_os_page_size - 1u)) &
-                        ~(uintptr_t)(nursery_os_page_size - 1u);
+    /* An explicitly sized nursery or a capped heap keeps its configured
+     * geometry. Only a growing uncapped precise heap can use the reserve. */
+    size_t capacity = oldgen_enabled && !old_max_heap_bytes && !(mb_env && mb_env[0])
+        ? 2u * span : span;
+    uintptr_t aligned = nursery_prepare_storage(span, capacity);
+    if (!aligned && capacity != span) {
+        capacity = span;
+        aligned = nursery_prepare_storage(span, capacity);
+    }
+    if (!aligned) fail("out of memory");
+    nursery_reserved_span = capacity;
     mlf_nursery_base = aligned;
-    mlf_nursery_span = span;
-    nursery_block_count = span >> nursery_block_shift;
-    nursery_os_page_count = span / nursery_os_page_size;
+    nursery_add_blocks(span);
     nursery_tenured_blocks = 0;
     nursery_tenured_cap = (tenure_max_mb * 1024u * 1024u) >> nursery_block_shift;
     if (nursery_tenured_cap > nursery_block_count / 4u)
         nursery_tenured_cap = nursery_block_count / 4u;
 
-    nursery_blocks = (NurseryBlock *)raw_malloc(nursery_block_count * sizeof(NurseryBlock));
-    nursery_block_state = (uint8_t *)raw_malloc(nursery_block_count);
-    nursery_page_protected = (uint8_t *)raw_malloc(nursery_os_page_count);
-    if (!nursery_blocks || !nursery_block_state || !nursery_page_protected) {
-        raw_free(nursery_blocks);
-        raw_free(nursery_block_state);
-        raw_free(nursery_page_protected);
-        nursery_blocks = NULL;
-        nursery_block_state = NULL;
-        nursery_page_protected = NULL;
-#if defined(_WIN32)
-        (void)VirtualFree(raw_region, 0, MEM_RELEASE);
-#else
-        (void)munmap(raw_region, alloc_size);
-#endif
-        fail("out of memory");
-    }
-    memset(nursery_blocks, 0, nursery_block_count * sizeof(NurseryBlock));
-    memset(nursery_block_state, BLOCK_FREE, nursery_block_count);
-    memset(nursery_page_protected, 0, nursery_os_page_count);
-    for (size_t i = 0; i < nursery_block_count; ++i) {
-        char *bstart = (char *)(aligned + (i << nursery_block_shift));
-        nursery_blocks[i].start = bstart;
-        nursery_blocks[i].bump = bstart;
-        nursery_blocks[i].pin_streak = 0;
-        if (nursery_verify >= 1) memset(bstart, 0xDE, nursery_block_size);
-    }
-    if (nursery_verify >= 2) nursery_try_protect_free_pages();
     nursery_active_idx = SIZE_MAX;
     mlf_nursery_fast = (MlfNurseryFast){0};
     nursery_next_free_scan = 0;
@@ -2380,6 +2425,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
                 nursery_stats.major_gc_ms += nursery_now_ms() - m0;
             }
         }
+        nursery_consider_growth();
         return;
     }
 
