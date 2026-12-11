@@ -210,12 +210,10 @@ def parse_gc_stats(text: str) -> dict[str, Any] | None:
     ids = [int(number) for number, _ in allocations]
     _require(ids == sorted(set(ids)),
              'duplicate or unordered GC collections; stderr may combine multiple processes')
-    # This lane clears collector overrides and uses the runtime's default
-    # non-incremental full collections. BDWGC prints one completed collection
-    # and world-stop timing for each marking record; partial final records must
-    # not silently produce apparently valid totals after an interrupted write.
+    # Both precise old-gen and BDWGC emit one completion and one world-stop
+    # timing per marking record. Reject partial streams after interruptions.
     _require(len(complete) == len(allocations) == len(stopped),
-             'incomplete BDWGC collection timing stream')
+             'incomplete GC collection timing stream')
     heaps = [int(value) * 1024 for value in re.findall(
         r'^GC #\d+ freed -?\d+ bytes, heap (\d+) KiB\b', text, re.M)]
     seconds = lambda rows: round(sum(int(ms) / 1000 + int(ns) / 1_000_000_000

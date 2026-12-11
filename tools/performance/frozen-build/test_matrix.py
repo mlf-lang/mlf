@@ -117,7 +117,11 @@ class FrozenMatrixTest(unittest.TestCase):
         self.assertEqual(len([p for p in self.root.rglob('cold-*') if p.is_dir()]), 18)
         self.assertEqual(report['matrix']['median_wall_ratios']['head_over_base'],
                          {lane: 1 for lane in matrix.LANES})
-        self.assertIn('interleaved repeats', benchmark.render_markdown_summary(report, CONFIG, report['evaluation']))
+        summary = benchmark.render_markdown_summary(report, CONFIG, report['evaluation'])
+        self.assertIn('interleaved repeats', summary)
+        replay = json.loads(json.dumps(report, sort_keys=True))
+        self.assertEqual(summary, benchmark.render_markdown_summary(
+            replay, CONFIG, benchmark.evaluate_gate(replay, CONFIG)))
         with self.assertRaises(ValueError):
             dispatch.payload(report, report['head_sha'], '321')
 
@@ -150,6 +154,16 @@ class FrozenMatrixTest(unittest.TestCase):
             self.assertNotIn('wall_seconds', row['head']['hosted_split'])
             self.assertNotIn('wall_ratios', row)
             self.assertIn(expected, '\n'.join(matrix.summary(benchmark, report['matrix'])))
+
+    def test_unsupported_base_seed_does_not_relabel_or_time_other_legs(self):
+        plan = matrix.plan(True, 2)
+        matrix.seed_failure(plan, 'base', NotImplementedError('no native bootstrap'))
+        for row in plan['rounds']:
+            self.assertEqual(row['base']['hosted_fused']['status'], 'missing')
+            self.assertEqual(row['head']['native_fused']['status'], 'missing')
+            for key in ('native_split', 'native_fused', 'hosted_split'):
+                self.assertEqual(row['base'][key]['status'], 'unsupported')
+                self.assertNotIn('wall_seconds', row['base'][key])
 
     def test_compact_dispatch_keeps_matched_history_without_paths(self):
         report = example(self.root)

@@ -1933,14 +1933,14 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
             'with `--schedule split --crate-layout multi --link-mode native --jobs 1`. '
             'Native producer preparation is excluded from C\'s time.',
             '',
-            '| Wall (s) | CPU (s) | Kernel peak RSS | BDWGC observed allocation | GC complete (s) | World-stop (s) | Ratio vs GHC |',
+            '| Wall (s) | CPU (s) | Kernel peak RSS | Native GC observed allocation | GC complete (s) | World-stop (s) | Ratio vs GHC |',
             '| ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
             f"| {_fmt_num(cold_native.get('wall_seconds'))} | {_fmt_num(cold_native.get('cpu_seconds'))} | {fmt_mib(cold_native.get('peak_rss_bytes'))} | {fmt_gib(gc.get('observed_allocated_bytes_at_collections'))} | {_fmt_num(gc.get('complete_collection_seconds'))} | {_fmt_num(gc.get('world_stopped_seconds'))} | {_fmt_num(ratios.get('head_native_mlf_over_ghc_wall'), '.3f', 'x')} |",
             '',
             f"- **Coldness**: {cold_native.get('crate_count', '?')} crates, {cold_native.get('fresh_groups', '?')} fresh groups, {cold_native.get('reused_groups', '?')} reused groups, {cold_native.get('cache_hits', '?')} cache hits.",
             f"- **Native producer setup** (excluded): {_fmt_num(native_setup.get('setup_wall_seconds'), '.2f', 's')}, source `{str(native_setup.get('source_commit', '?'))[:12]}`.",
             f"- **Unique LLVM**: {_fmt_int(native_ll.get('count'))} files / {_fmt_int(native_ll.get('bytes'))} bytes; **published emlf**: {_fmt_int(native_bin.get('bytes'))} bytes, SHA-256 `{native_bin.get('sha256', '')}`.",
-            '- **Allocation accounting**: BDWGC `GC_PRINT_STATS` sums observed allocation at collection boundaries; it is a lower bound that excludes allocation after each process\'s last collection. Raw per-process logs are retained. GHC RTS and BDWGC allocation are different metrics.',
+            '- **Allocation accounting** uses `GC_PRINT_STATS` at collection boundaries. The observed total is a lower bound that excludes allocation after the last collection in each process. Raw per-process logs are retained. GHC RTS and native GC allocation are different metrics.',
             '- **Memory accounting**: kernel `wait4` peak RSS is the headline metric. Sampled process-tree RSS is retained separately and can double-count shared pages after `fork()`.',
             '- **Comparability**: B uses the direct planned LLVM path; C includes the production split package scheduler. Ratios describe these complete build routes, not an isolated compiler backend speedup. Native timings do not change the PR allocation/RSS/wall regression thresholds.',
             '',
@@ -2096,18 +2096,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
 
         bench = sys.modules[__name__]
-        native_module = None
-        native_setup = None
-        if args.include_native:
-            native_module = load_module(HERE / 'native.py', 'mlf_frozen_native')
-            native_setup = native_module.prepare_native_producer(
-                benchmark=sys.modules[__name__], repo_root=repo_root,
-                producer=head_producer, setup_dir=setup_root / 'native', clang=clang,
-                config=config, pin_cpu=pin_cpu,
-            )
-            report['native_producer'] = native_setup
-            save_json_atomic(report_path, report)
-
         base_producer: Path | None = None
         base_receipt_before: str | None = None
         base_auth: dict[str, Any] | None = None
@@ -2154,28 +2142,42 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
         # 4. Prepare each revision once. The split and direct legs consume
         # byte-identical compilers, with separate target directories per run.
-        producers = {'head': (repo_root, head_producer, head_setup, native_setup)}
+        producers = {'head': (repo_root, head_producer, head_setup)}
         if base_info:
-            base_native = None
-            if args.full_matrix:
-                base_native = native_module.prepare_native_producer(
-                    bench, base_source, base_producer, setup_root / 'base-native', clang, config, pin_cpu)
-                report['base_native_producer'] = base_native
-            producers['base'] = (base_source, base_producer, base_setup, base_native)
+            producers['base'] = (base_source, base_producer, base_setup)
 
+        seeds = {}
         hosted_split = {}
+        if args.include_native:
+            native_module = load_module(HERE / 'native.py', 'mlf_frozen_native')
+            for side, (source, producer, setup) in producers.items():
+                if side == 'base' and not args.full_matrix:
+                    continue
+                seed_dir = setup_root / ('native' if side == 'head' else 'base-native')
+                try:
+                    if (pin_cpu is None or sys.platform != 'linux'
+                            or not (source / 'tools/shared/build_native_seed.py').is_file()):
+                        raise NotImplementedError(f'{side} needs Linux CPU affinity and native bootstrap support')
+                    seeds[side] = native_module.prepare_native_producer(
+                        bench, source, producer, seed_dir, clang, config, pin_cpu)
+                except Exception as exc:
+                    if args.full_matrix:
+                        matrix.seed_failure(report['matrix'], side, exc)
+                    raise
+                report['native_producer' if side == 'head' else 'base_native_producer'] = seeds[side]
+                save_json_atomic(report_path, report)
         if args.full_matrix:
             report['toolchain'] = {
                 'clang': str(clang), 'clang_sha256': sha256_file(clang),
                 'clang_version': subprocess.check_output([clang, '--version'], text=True).splitlines()[0],
                 'ghc': str(ghc), 'ghc_sha256': sha256_file(ghc),
             }
-            for side, (source, producer, setup, seed) in producers.items():
+            for side, (source, producer, setup) in producers.items():
                 report[side + '_producer'].update(
                     emlf_rts_sha256=setup['emlf_rts_sha256'],
                     runtime_object_sha256=sha256_file(Path(setup['runtime_obj'])))
                 hosted_split[side] = native_module.prepare_hosted_split(
-                    bench, source, producer, setup, seed, report[side + '_sha'])
+                    bench, source, producer, setup, seeds[side], report[side + '_sha'])
         save_json_atomic(report_path, report)
 
         def build(side, lane, label, cold_dir):
@@ -2183,13 +2185,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 return run_cold_build_a_ghc(
                     frozen_root=frozen_root, workload=workload, ghc=ghc, package_db=package_db,
                     cold_dir=cold_dir, gate_cfg=gate_cfg, pin_cpu=pin_cpu)
-            source, producer, setup, seed = producers[side]
+            source, producer, setup = producers[side]
             sha = report[side + '_sha']
             if lane.endswith('_split'):
                 return native_module.run_cold_build_split_mlf(
                     benchmark=bench, repo_root=repo_root, head_sha=sha, label=label,
                     frozen_root=frozen_root, workload=workload, crate_rows=crate_rows,
-                    split_setup=seed if lane == 'native_split' else hosted_split[side],
+                    split_setup=seeds[side] if lane == 'native_split' else hosted_split[side],
                     cold_dir=cold_dir, config=config, pin_cpu=pin_cpu)
             direct_cfg = gate_cfg
             if lane == 'native_fused':
@@ -2199,7 +2201,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 label=label, commit_sha=sha, workload=workload, crate_rows=crate_rows,
                 producer=producer, setup=setup, cold_dir=cold_dir, gate_cfg=direct_cfg,
                 pin_cpu=pin_cpu, fused_plan=fused_plan, crate_cli=crate_cli,
-                native_setup=seed if lane == 'native_fused' else None)
+                native_setup=seeds[side] if lane == 'native_fused' else None)
             run['runtime_sha256'] = sha256_file(source / 'runtime/mlf_runtime.c')
             return run
 
