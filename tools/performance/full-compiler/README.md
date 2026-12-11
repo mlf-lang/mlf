@@ -99,6 +99,34 @@ The two-tool producer build and the separate 25-module `mlf-crates` profiles
 are excluded from these times. The profiles cover checked artifact production.
 They do not measure LLVM generation or linking.
 
+### Canonical xMLF term rendering
+
+The public term printer was changed to use the existing chunk renderer. The
+retained library LLVM action evaluated the printer 156 times and allocated
+about 107 MB fewer GHC heap bytes. The separate 25-module checked action
+evaluated the public printer zero times. The canonical output matched the
+recursive reference on 1,463 terms, 8,778 precedence checks and eight error
+cases.
+
+| Producer | Ordinary | Chunk printer | Matched GHC | Candidate/GHC |
+| --- | ---: | ---: | ---: | ---: |
+| GHC-hosted MLF | 132.59 s | 132.39 s | 116.10 s | 1.140 |
+| Native MLF | 230.73 s | 229.05 s | 116.10 s | 1.973 |
+
+The native cold pairs saved 1.38 s and 1.99 s. Its peak individual RSS rose
+from 2,026 to 2,190 MiB and the process-tree maximum rose from 2,549 to
+2,790 MiB. The hosted pairs moved in opposite directions. At the largest
+hosted candidate tree sample (2,135 MiB), two emlf PIDs each reported
+1,003,536,384 bytes of RSS. The neighboring samples contained one of those
+PIDs. Summed RSS can count shared pages more than once.
+
+The [matched receipt](evidence/split-public-term-chunks.json) records both
+GHC control pairs, ordinary split timings, phase samples, peak observations,
+warm and real-edit reuse, and the generated-program checks. The
+[experimental patch](evidence/public-term-chunks.patch) applies with
+`git apply` to `4868cbe88b4553d00b022d5fe333ae800eb1bfed` and includes
+the registered regression and the generated prelude identity.
+
 ### Fixed-count integer right shifts
 
 Both ordinary split lanes were measured with the same frozen target, fresh
