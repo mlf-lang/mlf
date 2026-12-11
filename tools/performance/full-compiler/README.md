@@ -362,6 +362,17 @@ python3 tools/performance/full-compiler/compiler_file_reads.py \
 
 On the frozen 108-module target at `e2fff438`, ten compiler processes read 79.45 MiB from published dependency and built-in interface and object files in each cold build. For each file, keeping the reader with the most returned bytes leaves 53.21 MiB read by the other processes. Seven of the nine library interfaces and seven of the nine objects had multiple readers. The two warm builds recorded zero positive reads of these files in compiler processes. The hosted and native traces agreed down to the byte counts for each reader of each file. These figures measure bytes returned by system calls. Timing dependency decoding and physical I/O requires separate measurements. [Frozen workload, producer identities and per-crate reads](evidence/split-compiler-dependency-reads.json)
 
+### Query phases inside each source compiler
+
+Set `MLF_QUERY_PROFILE=1` for a separate run of the normal split command with a fresh target cache. Keep the package cache and build report until the query clocks have been read. The following command checks the report against the split receipt and prints each crate's group counts, fingerprints and six clock totals.
+
+~~~sh
+python3 tools/performance/full-compiler/compiler_query_phases.py \
+  "$output/split-receipt.json" "$build_dir/build-report.json"
+~~~
+
+If the cache has moved, pass `--cache NEW_LOCATION`. A package-level hit can retain clocks from a previous invocation. The reader reports each such job separately and adds zero to the current compilation. The clocks use milliseconds and measure work demanded in each region, including raw-query recording in the inference region. Compare the complete compile-and-link endpoints using the ordinary uninstrumented repetitions. [Both production compilers on the same frozen 108-module workload](evidence/split-compiler-query-phases.json)
+
 <!-- historical-resolved-graph-start -->
 ### Historical cold builds with resolved graph identities
 
