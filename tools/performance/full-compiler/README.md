@@ -350,6 +350,18 @@ python3 tools/performance/full-compiler/manager_file_reads.py \
 
 A successful zero-byte read is counted as a read. Failed calls and opens flagged O_DIRECTORY or O_PATH are excluded. A repeated open counts once per distinct path opened more than once. The root, its pthread and a separate child process were also checked with a small live control.
 
+### Checked dependency reads by compiler process
+
+Run the compiler reader on the same Linux syscall capture. Pass the absolute paths recorded by strace for the package manager, compiler, target and cache. A flat tar archive of the files from one trace prefix can also be read directly with `--archive`. The workload manifest identifies each crate by the complete set of module sources its compiler process read.
+
+~~~sh
+python3 tools/performance/full-compiler/compiler_file_reads.py \
+  --prefix "$trace_dir/sys" --manager "$manager" --compiler "$compiler" \
+  --cache "$cache" --target "$target" --workload "$target/workload.json"
+~~~
+
+On the frozen 108-module target at `e2fff438`, ten compiler processes read 79.45 MiB from published dependency and built-in interface and object files in each cold build. For each file, keeping the reader with the most returned bytes leaves 53.21 MiB read by the other processes. Seven of the nine library interfaces and seven of the nine objects had multiple readers. The two warm builds recorded zero positive reads of these files in compiler processes. The hosted and native traces agreed down to the byte counts for each reader of each file. These figures measure bytes returned by system calls. Timing dependency decoding and physical I/O requires separate measurements. [Frozen workload, producer identities and per-crate reads](evidence/split-compiler-dependency-reads.json)
+
 <!-- historical-resolved-graph-start -->
 ### Historical cold builds with resolved graph identities
 

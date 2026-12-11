@@ -29,20 +29,25 @@ def unescape(path):
     return raw.decode('utf-8', 'surrogateescape')
 
 
+def read_calls(trace, label):
+    for line in trace:
+        line = line.rstrip('\n')
+        if not line:
+            continue
+        match = LINE.match(line)
+        if match:
+            if int(match[3]) >= 0:
+                yield match[1], match[2], int(match[3]), match[4]
+        elif line.startswith(tuple(c+'(' for c in OPEN | READ | BIRTH | {'execve', 'execveat'})) or 'resumed>' in line:
+            # strace prints "= ?" when a syscall is interrupted by exit.
+            if not re.search(r'\)\s+=\s+\?(?:\s|$)', line):
+                raise ValueError(f"unsupported syscall record in {label}: {line[:140]}")
+
+
+
 def calls(path):
     with path.open(encoding='utf-8', errors='surrogateescape') as trace:
-        for line in trace:
-            line = line.rstrip('\n')
-            if not line:
-                continue
-            match = LINE.match(line)
-            if match:
-                if int(match[3]) >= 0:
-                    yield match[1], match[2], int(match[3]), match[4]
-            elif line.startswith(tuple(c+'(' for c in OPEN | READ | BIRTH | {'execve', 'execveat'})) or 'resumed>' in line:
-                # strace prints "= ?" when a syscall is interrupted by exit.
-                if not re.search(r'\)\s+=\s+\?(?:\s|$)', line):
-                    raise ValueError(f"unsupported syscall record in {path.name}: {line[:140]}")
+        yield from read_calls(trace, path.name)
 
 
 def summarize(prefix, manager, areas):
