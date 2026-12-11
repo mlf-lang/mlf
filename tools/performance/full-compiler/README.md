@@ -153,6 +153,17 @@ builds all linked the same target executable.
 The native timing pairs changed in opposite directions and both peak
 memory measures increased. The direct writer remains an experimental patch.
 
+### Single-shape artifact decoding
+
+The checked artifact reader asks which type shape has already been decoded for a wire node. On the retained 25-module action, 522,833 of 1,625,867 lookups found a single cached shape. The [experiment](evidence/single-shape-decode-memo.patch) stores that first shape and value directly, then creates a list when a second shape appears. On this action the hosted median fell from 11.255 to 11.055 seconds, while peak RSS rose from 504,456 to 559,502 KiB.
+
+| Producer | Baseline s | Candidate s | GHC s | Candidate/GHC | Process MiB, A / B | Tree MiB, A / B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GHC-hosted | 132.94 | 132.76 | 117.00 | 1.1347 | 959.8 / 957.8 | 1182.6 / 1183.9 |
+| Native stage 2 | 232.86 | 231.75 | 117.39 | 1.9741 | 2029.6 / 2128.0 | 2667.5 / 2619.1 |
+
+The two hosted pairs moved in opposite directions. The native candidate saved 0.22 and 2.00 seconds with a higher single-process peak. Both lanes produced the same linked compiler and preserved warm and edited query reuse. The [full receipt](evidence/split-single-shape-decode-memo.json) records the individual builds, generated programs, and sampled process trees. The source change remains experimental.
+
 ### Integer-map reads in the compiler
 
 A 25-module cold checked action evaluated 67,792,896 integer-map reads. Of
