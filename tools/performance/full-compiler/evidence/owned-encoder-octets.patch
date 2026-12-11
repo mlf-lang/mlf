@@ -1,0 +1,85 @@
+diff --git a/bootstrap/MLF/BuiltinPreludeData.hs b/bootstrap/MLF/BuiltinPreludeData.hs
+index 4f7c435c5e00b01f07896069138de1e986ff7815..41782e72bf391859f12275bed9b8e3f233d605e1 100644
+GIT binary patch
+delta 229
+zcmWm0xedZF7=TehxbOSEk3Nn9*aZ?puz*c|Z;^_El7>O(n1hY@D4z7b&sXM)_c^#|
+zv7*#b-;PmobJoTx^xF7Xtnu1QXirfhu^1I9F$e9GgxbYPVw5-^x#*q-k2J_2i~n=T
+wqktkxD5HWZYN(@uCR%8tgD!gLV}Kz>7-NDdW|(7vC01BtgDrNSG}vErKdV<l3;+NC
+
+delta 229
+zcmWm0xe<au06@_}@V@W+)*Kd)C2+<fY+zxRE{F^aO)SLBI_Su6@Md1|dRqlPSNo<^
+z7@A1RATd$ui9m+NHCjc!ufrfslq+JR0&($$(n`3Q^0iKc%p%V-iHYSSx1YIfp@jb(
+xlu<zyHPq2S6D_pSK^HyrF~ATbj4{C!Gt9BT5-Y5+!4^C0aljF$Z*HIO&JR)aL7V^p
+
+diff --git a/libraries/mlf-crates/Bootstrap/Bitstream.hs b/libraries/mlf-crates/Bootstrap/Bitstream.hs
+index 28c938880dfea729fb1838ac6d6d263c269059e1..f48306343238e2e5aafc6313142743becc1fcb38 100644
+--- a/libraries/mlf-crates/Bootstrap/Bitstream.hs
++++ b/libraries/mlf-crates/Bootstrap/Bitstream.hs
+@@ -1226,15 +1226,25 @@
+   packedField :: forall a. ByteArray -> Int -> Int -> Int ->
+     (Int -> Int -> Int -> IO a) -> IO a;
+   packedField bytes index width bits next =
+-    if width >= 16 then do {
++    if width < 8 then next index width bits else let {
++      count = width / 8;
++      amount = count * 8
++    } in do {
++      writePackedOctets bytes index count bits;
++      let { rest = unsignedShiftRInt bits amount };
++      seq rest (next (index + count) (width - amount) rest)
++    };
++  -- Each complete octet belongs exclusively to this writer. The first-order
++  -- loop writes in address order and needs no copy of the outer continuation.
++  -- The caller retains the remaining partial byte across subsequent fields.
++  writePackedOctets :: ByteArray -> Int -> Int -> Int -> IO ();
++  writePackedOctets bytes index count bits =
++    if count < 2 then if count == 0 then ioReturn ()
++      else writeByteArray bytes index (andInt bits 255)
++    else do {
+       writeByteArray bytes index (andInt bits 255);
+       writeByteArray bytes (index + 1) (andInt (unsignedShiftRInt bits 8) 255);
+-      let { rest = unsignedShiftRInt bits 16 };
+-      seq rest (packedField bytes (index + 2) (width - 16) rest next)
+-    } else if width < 8 then next index width bits else do {
+-      writeByteArray bytes index (andInt bits 255);
+-      let { rest = unsignedShiftRInt bits 8 };
+-      seq rest (packedField bytes (index + 1) (width - 8) rest next)
++      writePackedOctets bytes (index + 2) (count - 2) (unsignedShiftRInt bits 16)
+     };
+   -- A varint emits an already bounded byte. Across any pending-bit offset,
+   -- that byte flushes exactly one output byte and preserves the offset.
+diff --git a/tests/indexvec/Graphs.hs b/tests/indexvec/Graphs.hs
+index ecc398b4f7b6ef00fe748a07e344004ed0c7165d..782be59be2abd0d43c4de2fab54e595945ef9ff4 100644
+--- a/tests/indexvec/Graphs.hs
++++ b/tests/indexvec/Graphs.hs
+@@ -4003,6 +4003,30 @@
+     Right _ -> pure ()
+   -- Nullary fast path (tag 0/1/127 vs general tag 128), exact 80B CRC32 floor,
+   -- symbol varint/zeroChunks boundaries, prefix checksum isolation, and malformed
++  -- Compare the complete packed node/root region with the original field writer.
++  forM_ [2,9,17,128,257] $ \n -> do
++    let roots = [W.VNode (fromIntegral (mod i 129))
++                    [W.VInt (fromIntegral (i-63)), W.VBits (fromIntegral (i*259))]
++                | i <- [0..n :: Int]] ++ [W.VText "wire",W.VText "界"]
++    case W.plan W.defaultLimits roots of
++      T.Left reason -> fail (H.unpack reason)
++      T.Right tables@(W.Tables _ entries rootIds _ _ _ _) ->
++        case W.layout W.defaultLimits tables of
++          T.Left reason -> fail (H.unpack reason)
++          T.Right geometry@(W.Layout total _ _ _ nodeStart _ _ _ rootStart _ nw sw) -> do
++            raw <- Prim.newByteArray total 0
++            nodeEnd <- W.putEntries raw (nodeStart * 8) nw sw entries
++            rootEnd <- W.putReferences raw (rootStart * 8) nw rootIds
++            check "reference node and root field bounds" (rootStart,total)
++              (W.bytesForBits nodeEnd,W.bytesForBits rootEnd)
++            packed <- W.encodeTables 8 geometry tables
++            case packed of
++              T.Left reason -> fail (H.unpack reason)
++              T.Right bytes -> do
++                expected <- mapM (Prim.readByteArray raw) [nodeStart..total-1]
++                actual <- mapM (Prim.readByteArray bytes) [nodeStart..total-1]
++                check "complete octets and trailing bits match reference writer" expected actual
++
+   -- encodeTables layout/symbol guard controls.
+   let sameValue (W.VInt a) (W.VInt b) = a == b
+       sameValue (W.VBits a) (W.VBits b) = a == b

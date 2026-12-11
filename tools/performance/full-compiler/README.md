@@ -127,6 +127,22 @@ warm and real-edit reuse, and the generated-program checks. The
 `git apply` to `4868cbe88b4553d00b022d5fe333ae800eb1bfed` and includes
 the registered regression and the generated prelude identity.
 
+### Writing complete octets in the bitstream encoder
+
+On the frozen 108-module target, writing an entire octet directly took
+132.92 s with the GHC-hosted producer. The matched original took 133.83 s
+and GHC took 116.42 s. The two candidate builds saved 1.22 s and 0.62 s,
+with a candidate/GHC ratio of 1.142. Peak process RSS fell from 959.8 to
+899.8 MiB and peak tree RSS from 1,182.6 to 1,132.4 MiB. Each MLF build
+inferred all 8,081 target groups and linked the same executable.
+
+The [matched receipt](evidence/split-owned-encoder-octets.json) includes
+per-crate wall times, peak-RSS samples, cache decisions and generated-program
+checks. The [source patch](evidence/owned-encoder-octets.patch) reproduces
+the writer, its registered tests and the generated builtin identity.
+Both candidate tools passed the language checks. Their Linux native binaries
+were also reproduced at the original source location.
+
 ### Integer-map reads in the compiler
 
 A 25-module cold checked action evaluated 67,792,896 integer-map reads. Of
