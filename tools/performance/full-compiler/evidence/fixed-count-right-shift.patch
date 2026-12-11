@@ -1,0 +1,70 @@
+diff --git a/libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs b/libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs
+index 0e8ce9f5ec850619e3363fee058a148ae0dd783e..67c0b0dd2ae65f7f94a68d72254bd9e1001a01f4 100644
+--- a/libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs
++++ b/libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs
+@@ -53,6 +53,18 @@
+       (:) a ((:) (XEInt n) []) -> (n /= 0);
+       _ -> False
+     };
++  -- A fixed right shift cannot fail on its count. These bounds also
++  -- keep the signed 64-bit result in the tagged integer range for every
++  -- input, including a boxed negative operand in the logical-shift case.
++  fixedRightShift p args = case p of {
++    PShiftRInt -> fixedCount 1 args;
++    PUnsignedShiftRInt -> fixedCount 2 args;
++    _ -> False
++  };
++  fixedCount lower args = case args of {
++    [_, XEInt n] -> lower <= n && n < 64;
++    _ -> False
++  };
+   scalar :: Map XName A.WorkerFunction -> XErased -> Bool;
+   scalar fs expression = scalarSeen fs S.empty expression;
+   scalarSeen :: Map XName A.WorkerFunction -> Set XName -> XErased -> Bool;
+@@ -69,7 +81,7 @@
+         case O.applications expression of {
+           (,) (XEPrimitive p) args ->
+             ((L.length args == P.primitiveArity p) &&
+-             (L.all (scalarSeen fs seen) args && (safeScalarPrimitive p || safeQuotient p args)));
++             (L.all (scalarSeen fs seen) args && (safeScalarPrimitive p || safeQuotient p args || fixedRightShift p args)));
+           (,) (XEConstructor c) args -> L.all (scalarSeen fs seen) args;
+           (,) (XEVar n) args ->
+             case M.lookup O.compareName n fs of {
+diff --git a/tests/indexvec/OptimizationLLVM.hs b/tests/indexvec/OptimizationLLVM.hs
+index 7317f59ed5f01a5c76537bff7a996ba5290a4b36..dd35cc5fb2b519b215360a7389c56468919d6d3f 100644
+--- a/tests/indexvec/OptimizationLLVM.hs
++++ b/tests/indexvec/OptimizationLLVM.hs
+@@ -11,6 +11,7 @@
+ import qualified Bootstrap.LLVM.Build as B
+ import qualified Bootstrap.LLVM.Codegen as Codegen
+ import qualified Bootstrap.LLVM.FunctionPolicy as Policy
++import qualified Bootstrap.LLVM.Kernel as Kernel
+ import qualified Bootstrap.LLVM.Analysis as A
+ import qualified Bootstrap.LLVM.Optimize as O
+ import qualified Bootstrap.LLVM.Result as R
+@@ -1657,8 +1658,24 @@
+       check "pos5d: emitDemandedLet + families eliminates @mlf.thunk.inline in let-before-exhaustive-case" False
+         ("call ptr @mlf.thunk.inline(" `isInfixOf` ir)
+
++fixedRightShiftChecks :: IO ()
++fixedRightShiftChecks = do
++  let operand = var 7
++      scalar op args = case Kernel.scalar M.empty (prim op args) of
++        H.True -> True
++        H.False -> False
++      effectful = prim T.PReadByteArray [operand, T.XEInt 0]
++  forM_ [(T.PShiftRInt, 1), (T.PUnsignedShiftRInt, 2)] $ \(op, minimumCount) -> do
++    forM_ ([minBound, -1] ++ [0..65] ++ [maxBound]) $ \n ->
++      check ("fixed scalar shift at count " ++ show n)
++        (minimumCount <= n && n < 64) (scalar op [operand, T.XEInt n])
++    forM_ [[], [operand], [operand, operand], [operand, T.XEInt 8, operand],
++            [operand, prim T.PAddInt [T.XEInt 1, T.XEInt 7]], [effectful, T.XEInt 8]] $
++      \args -> check "scalar shift requires a scalar operand and literal count" False (scalar op args)
++  check "left shift can exceed the tagged integer range" False (scalar T.PShiftLInt [operand, T.XEInt 1])
++
+ run :: IO ()
+-run = branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
++run = fixedRightShiftChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+
+ main :: IO ()
+ main = run >> putStrLn "LLVM ordered demand and capture controls passed"

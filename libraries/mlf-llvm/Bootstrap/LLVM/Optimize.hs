@@ -2406,6 +2406,25 @@ module Bootstrap.LLVM.Optimize where {
       Nothing -> baseUses;
       Just entries -> addEntries baseUses entries
     };
+  -- This query only sees trees indexed by the checked pass from erased
+  -- syntax. Their counts are capped at two and queued substitutions have
+  -- nonnegative multiplicity. Public spine operations and imported RHS
+  -- caches may contain hand-built states and keep their original count.
+  indexedSpineUseClass :: CheckedStats -> XName -> Int;
+  indexedSpineUseClass (CheckedStats base removed added) target = let {
+    key = nameId target;
+    start = if IS.member key removed then 0 else useCount target base;
+    total count rows = if count >= 2 then 2 else case rows of {
+      [] -> count;
+      (:) ((,) weight tree) rest -> let {
+        uses = useCount target tree;
+        next = if weight == 0 || uses == 0 then count
+          else if weight >= 2 then 2 else L.min 2 (count + uses)
+      } in seq next (total next rest)
+    }
+  } in if start >= 2 then 2 else case IM.lookup key added of {
+    Nothing -> start; Just rows -> total start rows
+  };
   statsWitness :: CheckedStats -> XName -> Bool;
   statsWitness (CheckedStats base removed added) target =
     let {
@@ -2686,7 +2705,9 @@ module Bootstrap.LLVM.Optimize where {
     } in
     walk frames;
   delayCheckedSpine :: XName -> UseTree -> CheckedSpine -> Fresh CheckedSpine;
-  delayCheckedSpine name value spine@(CheckedSpine base frames replacements stats legacy) =
+  delayCheckedSpine = delayCheckedSpineWith statsCount;
+  delayCheckedSpineWith :: (CheckedStats -> XName -> Int) -> XName -> UseTree -> CheckedSpine -> Fresh CheckedSpine;
+  delayCheckedSpineWith classify name value spine@(CheckedSpine base frames replacements stats legacy) =
     let {
       term = useTerm value;
       nid = nameId name;
@@ -2694,7 +2715,7 @@ module Bootstrap.LLVM.Optimize where {
         IS.notMember nid (statsRemoved curStats) && L.not (usesName name value)
         && intMapDisjoint curRep (countIndex value);
       noShadow = noShadowFor replacements stats;
-      uses = if IM.null replacements && L.null frames then useCount name base else statsCount stats name;
+      uses = if IM.null replacements && L.null frames then useCount name base else classify stats name;
       queueEntryOn curBase curFrames curRep curStats entry count repTree nextLegacy =
         let {
           nextReplacements = IM.insert nid entry curRep;
@@ -2717,7 +2738,7 @@ module Bootstrap.LLVM.Optimize where {
               (case useChildren cur of {
                  UseLet inner a b ->
                    if IS.notMember (nameId inner) (statsRemoved curStats) &&
-                      statsCount curStats inner == 0 && L.not (eqName inner name)
+                      classify curStats inner == 0 && L.not (eqName inner name)
                    then peel ((:) (FrameLet inner a) revSteps) b
                    else (,) revSteps cur;
                  _ -> (,) revSteps cur
@@ -2726,8 +2747,8 @@ module Bootstrap.LLVM.Optimize where {
         case peel [] val of {
           (,) revSteps leaf ->
             Fresh (\seed ->
-              case runFresh (delayCheckedSpine name leaf curSpine) seed of {
-                (,) afterLeaf seed1 -> foldSpineSteps revSteps afterLeaf seed1
+              case runFresh (delayCheckedSpineWith classify name leaf curSpine) seed of {
+                (,) afterLeaf seed1 -> foldSpineStepsWith classify revSteps afterLeaf seed1
               })
         };
       fallbackOn curSpine = do {
@@ -2777,7 +2798,7 @@ module Bootstrap.LLVM.Optimize where {
             then case useChildren value of {
               UseLet inner _ _ ->
                 if IS.notMember (nameId inner) (statsRemoved curStats) &&
-                   statsCount curStats inner == 0 && L.not (eqName inner name)
+                   classify curStats inner == 0 && L.not (eqName inner name)
                 then floatLetSpineOn curSpine value
                 else fallbackOn curSpine;
               UseRec [_] _ -> fallbackOn curSpine;
@@ -2833,7 +2854,7 @@ module Bootstrap.LLVM.Optimize where {
           then case useChildren value of {
             UseLet inner _ _ ->
               if IS.notMember (nameId inner) (statsRemoved stats) &&
-                 statsCount stats inner == 0 && L.not (eqName inner name)
+                 classify stats inner == 0 && L.not (eqName inner name)
               then floatLetSpineOn spine value
               else fallback;
             UseRec [_] _ -> fallback;
@@ -2859,7 +2880,7 @@ module Bootstrap.LLVM.Optimize where {
           };
         UseLet inner _ _ ->
           if noShadow && IS.notMember (nameId inner) (statsRemoved stats) &&
-             statsCount stats inner == 0 && L.not (eqName inner name)
+             classify stats inner == 0 && L.not (eqName inner name)
           then floatLetSpineOn spine value
           else fallback;
         UseRec [_] _ -> fallback;
@@ -2905,7 +2926,9 @@ module Bootstrap.LLVM.Optimize where {
         }
     };
   delayCheckedRecSpine :: [] ((,) XName UseTree) -> CheckedSpine -> Fresh CheckedSpine;
-  delayCheckedRecSpine bindings spine@(CheckedSpine base frames replacements stats legacy) =
+  delayCheckedRecSpine = delayCheckedRecSpineWith statsCount;
+  delayCheckedRecSpineWith :: (CheckedStats -> XName -> Int) -> [] ((,) XName UseTree) -> CheckedSpine -> Fresh CheckedSpine;
+  delayCheckedRecSpineWith classify bindings spine@(CheckedSpine base frames replacements stats legacy) =
     if L.null bindings
     then freshPure spine
     else let {
@@ -2917,7 +2940,7 @@ module Bootstrap.LLVM.Optimize where {
       bindingUses name = L.foldlStrict (\acc ((,) _ v) -> acc + useCount name v) 0 bindings;
       isExpandable ((,) name value) =
         smallValue (useTerm value) &&
-        (L.not (branchesToFreeValues value) || (statsCount stats name + bindingUses name < 2)) &&
+        (L.not (branchesToFreeValues value) || (classify stats name + bindingUses name < 2)) &&
         freeOfGroup value;
       expandable = L.filter isExpandable bindings
     } in
@@ -3117,22 +3140,26 @@ module Bootstrap.LLVM.Optimize where {
     }
   };
   foldSpineSteps :: [] SpineFrame -> CheckedSpine -> Int -> (,) CheckedSpine Int;
-  foldSpineSteps steps spine seed =
+  foldSpineSteps = foldSpineStepsWith statsCount;
+  foldSpineStepsWith :: (CheckedStats -> XName -> Int) -> [] SpineFrame -> CheckedSpine -> Int -> (,) CheckedSpine Int;
+  foldSpineStepsWith classify steps spine seed =
     seq spine
       (seq seed
          (case steps of {
             [] -> (,) spine seed;
             (:) (FrameLet name normalized) rest ->
-              case runFresh (delayCheckedSpine name normalized spine) seed of {
-                (,) next after -> foldSpineSteps rest next after
+              case runFresh (delayCheckedSpineWith classify name normalized spine) seed of {
+                (,) next after -> foldSpineStepsWith classify rest next after
               };
             (:) (FrameRec values) rest ->
-              case runFresh (delayCheckedRecSpine values spine) seed of {
-                (,) next after -> foldSpineSteps rest next after
+              case runFresh (delayCheckedRecSpineWith classify values spine) seed of {
+                (,) next after -> foldSpineStepsWith classify rest next after
               }
           }));
   collectSpineChecked :: XErased -> [] SpineFrame -> Int -> (,) CheckedSpine Int;
-  collectSpineChecked expression revSteps seed =
+  collectSpineChecked = collectSpineCheckedWith statsCount;
+  collectSpineCheckedWith :: (CheckedStats -> XName -> Int) -> XErased -> [] SpineFrame -> Int -> (,) CheckedSpine Int;
+  collectSpineCheckedWith classify expression revSteps seed =
     seq seed
       (case expression of {
          XELet name value body ->
@@ -3142,10 +3169,10 @@ module Bootstrap.LLVM.Optimize where {
                  UseAbs _ _ ->
                    case runFresh (shareLocalConditional name body) seed1 of {
                      (,) following seed2 ->
-                       collectSpineChecked following ((:) (FrameLet name normalized) revSteps) seed2
+                       collectSpineCheckedWith classify following ((:) (FrameLet name normalized) revSteps) seed2
                    };
                  _ ->
-                   collectSpineChecked body ((:) (FrameLet name normalized) revSteps) seed1
+                   collectSpineCheckedWith classify body ((:) (FrameLet name normalized) revSteps) seed1
                }
            };
          XELetRec bindings body ->
@@ -3158,15 +3185,15 @@ module Bootstrap.LLVM.Optimize where {
                      bindings)
                   seed of {
              (,) values seed1 ->
-               collectSpineChecked body ((:) (FrameRec values) revSteps) seed1
+               collectSpineCheckedWith classify body ((:) (FrameRec values) revSteps) seed1
            };
          _ ->
            case runFresh (passOwnedFor True expression) seed of {
-             (,) result seed1 -> foldSpineSteps revSteps (beginSpine result) seed1
+             (,) result seed1 -> foldSpineStepsWith classify revSteps (beginSpine result) seed1
            }
        });
   passSpineChecked :: XErased -> Fresh CheckedSpine;
-  passSpineChecked expression = Fresh (\seed -> collectSpineChecked expression [] seed);
+  passSpineChecked expression = Fresh (\seed -> collectSpineCheckedWith indexedSpineUseClass expression [] seed);
   passOwnedRaw :: XErased -> Fresh UseTree;
   passOwnedRaw = passOwnedFor False;
   passOwnedFor checked expression = case expression of {
@@ -3515,17 +3542,21 @@ module Bootstrap.LLVM.Optimize where {
   } in case expression of { XEAbs _ body -> afterArguments body; _ -> False };
   -- Follow the normal postorder and rewrite of each lambda. The cache only
   -- records complete RHS results for which the fresh counter did not advance.
-  cachedFunctionBody previous current expression = case expression of {
+  cachedFunctionBody = cachedFunctionBodyWithUse statsCount;
+  cachedFunctionBodyWithUse classify previous current expression = case expression of {
     XEAbs name body -> do {
-      (,) normalized cache <- cachedFunctionBody previous current body;
+      (,) normalized cache <- cachedFunctionBodyWithUse classify previous current body;
       result <- rewriteUsedFor True (useAbs name normalized);
       freshPure ((,) result cache)
     };
-    _ -> cachedDeclarationPass previous current expression
+    _ -> cachedDeclarationPassWithUse classify previous current expression
   };
   normalizeStableRhs :: IntMap StableRhs -> IntMap StableRhs -> XName -> XErased ->
     Fresh ((,) UseTree (IntMap StableRhs));
-  normalizeStableRhs previous current name value = let {
+  normalizeStableRhs = normalizeStableRhsWithUse statsCount;
+  normalizeStableRhsWithUse :: (CheckedStats -> XName -> Int) -> IntMap StableRhs -> IntMap StableRhs -> XName -> XErased ->
+    Fresh ((,) UseTree (IntMap StableRhs));
+  normalizeStableRhsWithUse classify previous current name value = let {
     identity = nameId name;
     save normalized entry = let { indexed = IM.insert identity entry current } in
       seq indexed (freshPure ((,) normalized indexed));
@@ -3537,7 +3568,7 @@ module Bootstrap.LLVM.Optimize where {
       then save normalized (StableRhs value normalized)
       else freshPure ((,) normalized current)
     }
-  } in if longDeclarationFunction value then cachedFunctionBody previous current value
+  } in if longDeclarationFunction value then cachedFunctionBodyWithUse classify previous current value
     else case IM.lookup identity previous of {
     Just entry@(StableRhs input normalized) -> if sameStableInput input value
       then save normalized entry else normalize;
@@ -3545,31 +3576,37 @@ module Bootstrap.LLVM.Optimize where {
   };
   stableBindingGroup :: IntMap StableRhs -> IntMap StableRhs -> [] ((,) XName XErased) ->
     Fresh ((,) ([] ((,) XName UseTree)) (IntMap StableRhs));
-  stableBindingGroup previous current bindings = case bindings of {
+  stableBindingGroup = stableBindingGroupWithUse statsCount;
+  stableBindingGroupWithUse :: (CheckedStats -> XName -> Int) -> IntMap StableRhs -> IntMap StableRhs -> [] ((,) XName XErased) ->
+    Fresh ((,) ([] ((,) XName UseTree)) (IntMap StableRhs));
+  stableBindingGroupWithUse classify previous current bindings = case bindings of {
     [] -> freshPure ((,) [] current);
     (:) ((,) name value) rest -> do {
-      (,) normalized found <- normalizeStableRhs previous current name value;
-      (,) following cached <- stableBindingGroup previous found rest;
+      (,) normalized found <- normalizeStableRhsWithUse classify previous current name value;
+      (,) following cached <- stableBindingGroupWithUse classify previous found rest;
       freshPure ((,) ((:) ((,) name normalized) following) cached)
     }
   };
   cachedDeclarationPass :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     Fresh ((,) UseTree (IntMap StableRhs));
-  cachedDeclarationPass previous current expression = case expression of {
-    XEAbs _ _ -> if longDeclarationFunction expression then cachedFunctionBody previous current expression
+  cachedDeclarationPass = cachedDeclarationPassWithUse statsCount;
+  cachedDeclarationPassWithUse :: (CheckedStats -> XName -> Int) -> IntMap StableRhs -> IntMap StableRhs -> XErased ->
+    Fresh ((,) UseTree (IntMap StableRhs));
+  cachedDeclarationPassWithUse classify previous current expression = case expression of {
+    XEAbs _ _ -> if longDeclarationFunction expression then cachedFunctionBodyWithUse classify previous current expression
       else do { normalized <- passOwnedFor True expression; freshPure ((,) normalized current) };
     XEApp function argument -> if longDeclarationFunction argument then do {
       fn <- passOwnedFor True function;
-      (,) arg cache <- cachedFunctionBody previous current argument;
+      (,) arg cache <- cachedFunctionBodyWithUse classify previous current argument;
       result <- rewriteUsedFor True (useApp fn arg);
       freshPure ((,) result cache)
     } else do { normalized <- passOwnedFor True expression; freshPure ((,) normalized current) };
     XELet _ _ _ -> do {
-      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      (,) spine cached <- cachedDeclarationSpineWithUse classify previous current expression;
       freshPure ((,) (materializeSpine spine) cached)
     };
     XELetRec _ _ -> do {
-      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      (,) spine cached <- cachedDeclarationSpineWithUse classify previous current expression;
       freshPure ((,) (materializeSpine spine) cached)
     };
     _ -> do {
@@ -3579,59 +3616,68 @@ module Bootstrap.LLVM.Optimize where {
   };
   cachedDeclarationTerm :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     Fresh ((,) XErased (IntMap StableRhs));
-  cachedDeclarationTerm previous current expression = case expression of {
+  cachedDeclarationTerm = cachedDeclarationTermWithUse statsCount;
+  cachedDeclarationTermWithUse :: (CheckedStats -> XName -> Int) -> IntMap StableRhs -> IntMap StableRhs -> XErased ->
+    Fresh ((,) XErased (IntMap StableRhs));
+  cachedDeclarationTermWithUse classify previous current expression = case expression of {
     XELet _ _ _ -> do {
-      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      (,) spine cached <- cachedDeclarationSpineWithUse classify previous current expression;
       freshPure ((,) (materializeSpineTerm spine) cached)
     };
     XELetRec _ _ -> do {
-      (,) spine cached <- cachedDeclarationSpine previous current expression;
+      (,) spine cached <- cachedDeclarationSpineWithUse classify previous current expression;
       freshPure ((,) (materializeSpineTerm spine) cached)
     };
     _ -> do {
-      (,) normalized cached <- cachedDeclarationPass previous current expression;
+      (,) normalized cached <- cachedDeclarationPassWithUse classify previous current expression;
       freshPure ((,) (useTerm normalized) cached)
     }
   };
   collectCachedDeclarationSpine :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     [] SpineFrame -> Int -> (,) ((,) CheckedSpine (IntMap StableRhs)) Int;
-  collectCachedDeclarationSpine previous current expression revSteps seed =
+  collectCachedDeclarationSpine = collectCachedDeclarationSpineWithUse statsCount;
+  collectCachedDeclarationSpineWithUse :: (CheckedStats -> XName -> Int) -> IntMap StableRhs -> IntMap StableRhs -> XErased ->
+    [] SpineFrame -> Int -> (,) ((,) CheckedSpine (IntMap StableRhs)) Int;
+  collectCachedDeclarationSpineWithUse classify previous current expression revSteps seed =
     seq current
       (seq seed
          (case expression of {
             XELet name value body ->
-              case runFresh (normalizeStableRhs previous current name value) seed of {
+              case runFresh (normalizeStableRhsWithUse classify previous current name value) seed of {
                 (,) ((,) normalized found) seed1 ->
                   case useChildren normalized of {
                     UseAbs _ _ ->
                       case runFresh (shareLocalConditional name body) seed1 of {
                         (,) following seed2 ->
-                          collectCachedDeclarationSpine previous found following
+                          collectCachedDeclarationSpineWithUse classify previous found following
                             ((:) (FrameLet name normalized) revSteps) seed2
                       };
                     _ ->
-                      collectCachedDeclarationSpine previous found body
+                      collectCachedDeclarationSpineWithUse classify previous found body
                         ((:) (FrameLet name normalized) revSteps) seed1
                   }
               };
             XELetRec bindings body ->
-              case runFresh (stableBindingGroup previous current bindings) seed of {
+              case runFresh (stableBindingGroupWithUse classify previous current bindings) seed of {
                 (,) ((,) normalized found) seed1 ->
-                  collectCachedDeclarationSpine previous found body
+                  collectCachedDeclarationSpineWithUse classify previous found body
                     ((:) (FrameRec normalized) revSteps) seed1
               };
             _ ->
-              case runFresh (cachedDeclarationPass previous current expression) seed of {
+              case runFresh (cachedDeclarationPassWithUse classify previous current expression) seed of {
                 (,) ((,) result cached) seed1 ->
-                  case foldSpineSteps revSteps (beginSpine result) seed1 of {
+                  case foldSpineStepsWith classify revSteps (beginSpine result) seed1 of {
                     (,) finalSpine seed2 -> (,) ((,) finalSpine cached) seed2
                   }
               }
           }));
   cachedDeclarationSpine :: IntMap StableRhs -> IntMap StableRhs -> XErased ->
     Fresh ((,) CheckedSpine (IntMap StableRhs));
-  cachedDeclarationSpine previous current expression =
-    Fresh (\seed -> collectCachedDeclarationSpine previous current expression [] seed);
+  cachedDeclarationSpine = cachedDeclarationSpineWithUse statsCount;
+  cachedDeclarationSpineWithUse :: (CheckedStats -> XName -> Int) -> IntMap StableRhs -> IntMap StableRhs -> XErased ->
+    Fresh ((,) CheckedSpine (IntMap StableRhs));
+  cachedDeclarationSpineWithUse classify previous current expression =
+    Fresh (\seed -> collectCachedDeclarationSpineWithUse classify previous current expression [] seed);
   -- No projection can start in a subtree without a case whose original
   -- scrutinee names a known constructor. A later case can become eligible
   -- after a child rewrite, so any positive probe uses the full traversal.
@@ -3673,13 +3719,16 @@ module Bootstrap.LLVM.Optimize where {
   projectDeclarationSpine facts expression = projectDeclarationSpineInt (nameMapToIntMap facts) expression;
   stableDeclarationIterationsCached :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> XErased ->
     Fresh ((,,) XErased (IntMap StableRhs) Bool);
-  stableDeclarationIterationsCached arities count previous expression = if count == 0
+  stableDeclarationIterationsCached = stableDeclarationIterationsCachedWithUse statsCount;
+  stableDeclarationIterationsCachedWithUse :: (CheckedStats -> XName -> Int) -> Map String (Maybe Int) -> Int -> IntMap StableRhs -> XErased ->
+    Fresh ((,,) XErased (IntMap StableRhs) Bool);
+  stableDeclarationIterationsCachedWithUse classify arities count previous expression = if count == 0
     then freshPure ((,,) expression previous False) else do {
       let { facts = collectConstructorFactsInt True arities IM.empty expression };
       projected <- if IM.null facts then freshPure expression else projectDeclarationSpineInt facts expression;
-      (,) next cached <- cachedDeclarationTerm previous IM.empty projected;
+      (,) next cached <- cachedDeclarationTermWithUse classify previous IM.empty projected;
       if X.equalErased expression next then freshPure ((,,) expression cached True)
-      else stableDeclarationIterationsCached arities (count - 1) cached next
+      else stableDeclarationIterationsCachedWithUse classify arities (count - 1) cached next
     };
   stableDeclarationIterations :: Map String (Maybe Int) -> Int -> IntMap StableRhs -> XErased -> Fresh XErased;
   stableDeclarationIterations arities count previous expression = do {
@@ -3866,14 +3915,14 @@ module Bootstrap.LLVM.Optimize where {
       lifted <- liftConstructorFieldsFor checked arities recursive;
       result <- if checked
         then do {
-          (,,) simple cached converged <- stableDeclarationIterationsCached arities 16 IM.empty lifted;
+          (,,) simple cached converged <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 IM.empty lifted;
           beforeSpec <- freshSeed;
           specialized <- specializeHigherOrder simple;
           afterSpec <- freshSeed;
           if converged && beforeSpec == afterSpec
           then freshPure specialized
           else do {
-            (,,) final _ _ <- stableDeclarationIterationsCached arities 16 cached specialized;
+            (,,) final _ _ <- stableDeclarationIterationsCachedWithUse indexedSpineUseClass arities 16 cached specialized;
             freshPure final
           }
         }

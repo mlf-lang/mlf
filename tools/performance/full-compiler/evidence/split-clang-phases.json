@@ -1,0 +1,427 @@
+{
+  "issue": 67,
+  "scope": "Ten LLVM objects linked into the emlf producer. Two diagnostic Clang -O2 replays per original input; none are acceptance timings. Pass timings are nested.",
+  "producer": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+  "report_sha256": "45de1b9d56f70c35ba835c70b7c3df8f8581cd6de1d64f63d83f0c33132a88c8",
+  "clang_sha256": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+  "opt_sha256": "67ebe8635087b5ebe22d8f085d5e5857e431f86be9ed76576e59b86b9743c0fb",
+  "cpu_affinity": [
+    5
+  ],
+  "flags": [
+    "-O2",
+    "-Wno-override-module",
+    "-c"
+  ],
+  "totals": {
+    "input_bytes": 111755809,
+    "defined": 70812,
+    "removed": 0,
+    "removed_function_bytes": 0
+  },
+  "units": {
+    "library-prelude-mlf-foundation": {
+      "ir_sha256": "e0355897bb331ddb73dd39b720805fe31b1c0953f4284c6b9502eaf8c9af9f31",
+      "ir_bytes": 3740422,
+      "object_sha256": "b884ab363c54fecc350f92022b64a6251a89bca74c15281b4288f827fc1f8e1f",
+      "globaldce": {
+        "functions": 3541,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          2450654,
+          2384690
+        ],
+        "Backend": [
+          2396178,
+          2328996
+        ],
+        "CodeGenPasses": [
+          1509753,
+          1478599
+        ],
+        "Optimizer": [
+          881946,
+          846369
+        ],
+        "OptFunction": [
+          1457863,
+          1421657
+        ],
+        "ModuleInlinerWrapperPass": [
+          480853,
+          470053
+        ],
+        "GlobalDCEPass": [
+          6754,
+          6694
+        ]
+      }
+    },
+    "library-prelude-mlf-language-core": {
+      "ir_sha256": "dfb90b743bc4c096ad185f3a2cb7f4752cec64b030fa32aebb68d1e9076ac100",
+      "ir_bytes": 634125,
+      "object_sha256": "a8f7629df43c95a677798134c0faaa9db7eb3f1733c7d26a51b0257dd40de524",
+      "globaldce": {
+        "functions": 481,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          272787,
+          276656
+        ],
+        "Backend": [
+          264210,
+          268316
+        ],
+        "CodeGenPasses": [
+          179650,
+          176579
+        ],
+        "Optimizer": [
+          83498,
+          90706
+        ],
+        "OptFunction": [
+          173178,
+          170361
+        ],
+        "ModuleInlinerWrapperPass": [
+          50461,
+          51023
+        ],
+        "GlobalDCEPass": [
+          1088,
+          1141
+        ]
+      }
+    },
+    "library-prelude-mlf-frontend": {
+      "ir_sha256": "d70627e9a32ce59e7babea70956d6e1ba40e82b73f7495941772b68d2d633c60",
+      "ir_bytes": 12421783,
+      "object_sha256": "c11d68ba9d6b51c49161d48318b2d3554a15f54702a85ae25a1258fa201a33e4",
+      "globaldce": {
+        "functions": 10629,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          5594183,
+          5572906
+        ],
+        "Backend": [
+          5411855,
+          5387159
+        ],
+        "CodeGenPasses": [
+          3666615,
+          3742245
+        ],
+        "Optimizer": [
+          1730831,
+          1631399
+        ],
+        "OptFunction": [
+          3482026,
+          3550293
+        ],
+        "ModuleInlinerWrapperPass": [
+          766117,
+          712007
+        ],
+        "GlobalDCEPass": [
+          31120,
+          30921
+        ]
+      }
+    },
+    "library-prelude-mlf-xmlf": {
+      "ir_sha256": "5619c0cf277d55d5cf4eff4202ff00c58f16a753ef800668f88218fbf65a9364",
+      "ir_bytes": 2351235,
+      "object_sha256": "cc383b7e1e2302e2ec584a957db7b10be15e97b5cac05f0c361b6916f4c7704f",
+      "globaldce": {
+        "functions": 1953,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          1070609,
+          1110387
+        ],
+        "Backend": [
+          1037324,
+          1077700
+        ],
+        "CodeGenPasses": [
+          718165,
+          746962
+        ],
+        "Optimizer": [
+          317387,
+          328966
+        ],
+        "OptFunction": [
+          696236,
+          721642
+        ],
+        "ModuleInlinerWrapperPass": [
+          169339,
+          177783
+        ],
+        "GlobalDCEPass": [
+          2844,
+          2673
+        ]
+      }
+    },
+    "library-prelude-mlf-inference": {
+      "ir_sha256": "dbf117a66f65f0b289cadf5ab53effeb70f0a5fe3439f45b680bba6132db25fc",
+      "ir_bytes": 12843332,
+      "object_sha256": "9b00c7877a145483581848e7f8f32067a583bfba6da1f6504bb8c470eba194bc",
+      "globaldce": {
+        "functions": 10010,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          6608150,
+          6537750
+        ],
+        "Backend": [
+          6415212,
+          6347852
+        ],
+        "CodeGenPasses": [
+          4083814,
+          3989576
+        ],
+        "Optimizer": [
+          2316697,
+          2345388
+        ],
+        "OptFunction": [
+          3868474,
+          3776209
+        ],
+        "ModuleInlinerWrapperPass": [
+          917658,
+          919488
+        ],
+        "GlobalDCEPass": [
+          30613,
+          30062
+        ]
+      }
+    },
+    "library-prelude-mlf-llvm": {
+      "ir_sha256": "6acf4f76c2cc3aa0a957383452574da9a9253716c2a52094140721937e34b56a",
+      "ir_bytes": 16479166,
+      "object_sha256": "e3336b32daafd8af77bdabfb559421382dc234d1be11cd3044872ce6db0f069a",
+      "globaldce": {
+        "functions": 11152,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          7025831,
+          6857821
+        ],
+        "Backend": [
+          6767364,
+          6617022
+        ],
+        "CodeGenPasses": [
+          4581587,
+          4461139
+        ],
+        "Optimizer": [
+          2168454,
+          2137728
+        ],
+        "OptFunction": [
+          4364159,
+          4233737
+        ],
+        "ModuleInlinerWrapperPass": [
+          957520,
+          937038
+        ],
+        "GlobalDCEPass": [
+          36220,
+          32979
+        ]
+      }
+    },
+    "library-prelude-mlf-crates": {
+      "ir_sha256": "8368babb69a20e789b45f23a2be1794e7ee7043492dfb7b0c0c0a905c5a62515",
+      "ir_bytes": 36039238,
+      "object_sha256": "420670d7561ed0d97bc509d0249777ef25e7f124e3c9efcb5ae0722739afac51",
+      "globaldce": {
+        "functions": 23079,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          17597040,
+          17148303
+        ],
+        "Backend": [
+          17009614,
+          16614496
+        ],
+        "CodeGenPasses": [
+          11308920,
+          11079575
+        ],
+        "Optimizer": [
+          5646150,
+          5481069
+        ],
+        "OptFunction": [
+          10767972,
+          10526762
+        ],
+        "ModuleInlinerWrapperPass": [
+          1932827,
+          1874659
+        ],
+        "GlobalDCEPass": [
+          115810,
+          126044
+        ]
+      }
+    },
+    "library-prelude-mlf-package-core": {
+      "ir_sha256": "4b878a5fdbd2fa188584e91dc56bab938144ce2443676be0936e3ca40bdb3619",
+      "ir_bytes": 6859413,
+      "object_sha256": "074c86de93ecad40d8943334eedb87ff929e4421b6dcefe20e7fc0c473564ff3",
+      "globaldce": {
+        "functions": 6141,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          2736086,
+          2629078
+        ],
+        "Backend": [
+          2632697,
+          2530192
+        ],
+        "CodeGenPasses": [
+          1864110,
+          1779976
+        ],
+        "Optimizer": [
+          759238,
+          742457
+        ],
+        "OptFunction": [
+          1785515,
+          1699076
+        ],
+        "ModuleInlinerWrapperPass": [
+          314436,
+          319535
+        ],
+        "GlobalDCEPass": [
+          15152,
+          13627
+        ]
+      }
+    },
+    "library-prelude-mlf-interpreter": {
+      "ir_sha256": "17bb36ea5929e5b041906bd93b973ad37c0e73cfdbadcd5297f024e557a6643e",
+      "ir_bytes": 1296098,
+      "object_sha256": "08d578c0680e75aa49b214001477dbf779fd05a92e641f4172fbe8cec3d84b96",
+      "globaldce": {
+        "functions": 853,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          570506,
+          537173
+        ],
+        "Backend": [
+          551218,
+          519669
+        ],
+        "CodeGenPasses": [
+          389280,
+          362862
+        ],
+        "Optimizer": [
+          160630,
+          155570
+        ],
+        "OptFunction": [
+          378016,
+          350405
+        ],
+        "ModuleInlinerWrapperPass": [
+          89802,
+          87420
+        ],
+        "GlobalDCEPass": [
+          1155,
+          969
+        ]
+      }
+    },
+    "object-e-emlf": {
+      "ir_sha256": "9dd8aa0a80680d83a87241d114b581eb7e050ace4235b00c4cb3f160507a91d4",
+      "ir_bytes": 19090997,
+      "object_sha256": "95b3b41787d5db9b746f59478f95ce7b8c362cf2c48eb4df0fa9c0596e534873",
+      "globaldce": {
+        "functions": 2973,
+        "removed": 0,
+        "removed_original_bytes": 0
+      },
+      "time_trace_us": {
+        "ExecuteCompiler": [
+          2122033,
+          2098011
+        ],
+        "Backend": [
+          1929418,
+          1908200
+        ],
+        "CodeGenPasses": [
+          1311700,
+          1254421
+        ],
+        "Optimizer": [
+          610520,
+          646958
+        ],
+        "OptFunction": [
+          1195939,
+          1159519
+        ],
+        "ModuleInlinerWrapperPass": [
+          128971,
+          135399
+        ],
+        "GlobalDCEPass": [
+          43423,
+          46022
+        ]
+      }
+    }
+  },
+  "tests": 4,
+  "tool_sha256": "fb684bfe95fedc53363b2eef300c17e7bf0cad4be9771c7b930cfcb8e13eaef3",
+  "test_sha256": "9c8201204c108618ad8a00e15ab7019524f069cef7a1303c1b26db9eff4e1675"
+}

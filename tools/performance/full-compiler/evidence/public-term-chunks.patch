@@ -1,0 +1,59 @@
+diff --git a/bootstrap/MLF/BuiltinPreludeData.hs b/bootstrap/MLF/BuiltinPreludeData.hs
+index 4f7c435c5e00b01f07896069138de1e986ff7815..0eea2b64eccea6d3b01dbb72ed81dc3c02d11169 100644
+GIT binary patch
+delta 227
+zcmWm0w-LfH06@_LnVfUZ(A$>JNCk{RFIjjAmlTvV3_`~o-iS}}?q2?S7jk?q;_9rq
+zM`z=Fn<Sx1wUdc-N(HHMsflIcLKz#YWgG=MihXU3aYpOVD5tG_Wa62L0*d(GLkVS6
+tP(=-OG|)r~ZFJB@4}A<U#0X<dFvSdWEU?51YizK^4tpGM{AS{G^L`s{K`j6P
+
+delta 227
+zcmWm0ITC^}06@_}aNqZR*B$~fSm-hA0|}R)w6L`CAa<U^8~H8X%=<oH&KK{Cd(~P>
+ztKv9HtV#nB#nSrLXcdM=Mropbake@Vr%-64g`errm_)>x3Idzhd+t7R*FgdQdnlrW
+uGAgK|hB_K(qJ=g(=%R-{1{h+5F(#N|hB+2kVudv}*kXr04xijT-n<{i*g)R^
+
+diff --git a/libraries/mlf-xmlf/Bootstrap/X/Pretty.hs b/libraries/mlf-xmlf/Bootstrap/X/Pretty.hs
+index 3069101ff2e43f1ace615352279f7902c9296da2..c574ab4b32c55f9cad68409a3b3e6fa27c4a26d9 100644
+--- a/libraries/mlf-xmlf/Bootstrap/X/Pretty.hs
++++ b/libraries/mlf-xmlf/Bootstrap/X/Pretty.hs
+@@ -44,7 +44,7 @@
+       XThen a b -> (prettyComputation a ++ ("; " ++ prettyComputation b))
+     };
+   prettyTerm :: XTerm -> String;
+-  prettyTerm t = termAt 0 t;
++  prettyTerm t = concatStringList (termChunks 0 t []);
+   termAt :: Int -> XTerm -> String;
+   termAt p t =
+     case t of {
+diff --git a/tests/indexvec/Graphs.hs b/tests/indexvec/Graphs.hs
+index ecc398b4f7b6ef00fe748a07e344004ed0c7165d..28299cb1316ce9973bf8e68c7010f733b20715fe 100644
+--- a/tests/indexvec/Graphs.hs
++++ b/tests/indexvec/Graphs.hs
+@@ -5087,7 +5087,28 @@
+     Left (H.HostError msg) -> unless (msg == missing dangling) (fail "original missing binder identity")
+     Right _ -> fail "missing binder accepted"
+
++-- The recursive printer is an independent reference for the public term
++-- renderer. Mix term and type precedence and cover canonical chunk order.
++publicTermRenderingChecks :: IO ()
++publicTermRenderingChecks = do
++  let n = T.XName 1 "value"
++      a = T.XTyVar 2
++      x = T.XVarTerm n
++      y = T.XStringTerm "\955\n\""
++      ty = T.XArrow (T.XVar a) T.XBot
++      inst = T.XTypeApp (T.XApp x y) (T.XThen (T.XIntro a) T.XElim)
++      term = T.XLetRec [(n,ty,inst)] (T.XApp x inst)
++      project = T.XProjection [(n,a,T.Nothing)] n
++      cases = [x,y,inst,term,T.XApp term x,T.XAbs n ty term,project,
++               T.XInstantiationSpine n [("A",True,term),("B",False,x)],
++               T.XCase x ty [T.XAlternative (T.XDefaultPattern (T.Just n)) term],
++               T.XWithData [] term]
++  forM_ cases $ \example ->
++    check "public canonical term with nested precedence"
++      (H.unpack (Pretty.termAt 0 example)) (H.unpack (Pretty.prettyTerm example))
++
+ main = do
++  publicTermRenderingChecks
+   resolvedGraphTraversalChecks
+   ownedDeclarationUseChecks
+   graphRereadChecks

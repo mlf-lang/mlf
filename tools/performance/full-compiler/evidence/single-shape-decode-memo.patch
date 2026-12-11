@@ -1,0 +1,130 @@
+diff --git a/bootstrap/MLF/BuiltinPreludeData.hs b/bootstrap/MLF/BuiltinPreludeData.hs
+index 4f7c435c5e00b01f07896069138de1e986ff7815..b15eb2330330cf24b261964fb07b9500f95e414a 100644
+GIT binary patch
+delta 229
+zcmWm2w++HT06<Y0o1Amb&>!b>Dv%h01<pQu3s)4BGz>z=9Nvge@uaU`yxvxU&(*#K
+zsW0Uv43v_wHX@AOOa)$;dQy6!t74->?3yf5u8NE{GKqxGjXWI*VYGha_A|FFl<;o{
+xWmHf_4RtioL<?<n&_xe@3^2q9V@xo`409~7#0qO{u*D909B{<xo7?BR^8=Z9K(PP-
+
+delta 229
+zcmWm0xe<au06@_}@V@W+)*Kd)C2+<fY+zxRE{F^aO)SLBI_Su6@Md1|dRqlPSNo<^
+z7@A1RATd$ui9m+NHCjc!ufrfslq+JR0&($$(n`3Q^0iKc%p%V-iHYSSx1YIfp@jb(
+xlu<zyHPq2S6D_pSK^HyrF~ATbj4{C!Gt9BT5-Y5+!4^C0aljF$Z*HIO&JR)aL7V^p
+
+diff --git a/libraries/mlf-crates/Bootstrap/ArtifactStructure.hs b/libraries/mlf-crates/Bootstrap/ArtifactStructure.hs
+index c391c78828855dd4f0608bc2b3ac9cd99763bf42..cf070b1a5e9ef4360214d103dc3624d706d19302 100644
+--- a/libraries/mlf-crates/Bootstrap/ArtifactStructure.hs
++++ b/libraries/mlf-crates/Bootstrap/ArtifactStructure.hs
+@@ -1541,7 +1541,7 @@
+   };
+   decodeStoredManyWith plans graph indices = do {
+     inputs <- storedFields (W.maxExpandedWork W.defaultLimits) graph plans indices [];
+-    results <- decodeWork (W.maxExpandedWork W.defaultLimits) [DecodeRepeated ShapeXTerm inputs] [] (NodeMemo IM.empty);
++    results <- decodeWork (W.maxExpandedWork W.defaultLimits) [DecodeRepeated ShapeXTerm inputs] [] (ShapeNodeMemo IM.empty);
+     Right (S.reverse results)
+   };
+   storedTerm = storedTermFor False;
+@@ -1604,13 +1604,13 @@
+     inputs <- graphInputs (W.maxExpandedWork W.defaultLimits)
+       graph indices [];
+     results <- decodeWork (W.maxExpandedWork W.defaultLimits)
+-      [DecodeRepeated shape inputs] [] (NodeMemo IM.empty);
++      [DecodeRepeated shape inputs] [] (ShapeNodeMemo IM.empty);
+     Right (S.reverse results)
+   };
+   decodeInput :: DecodeShape -> DecodeInput -> Either String Decoded;
+   decodeInput shape input = do {
+     results <- decodeWork (W.maxExpandedWork W.defaultLimits)
+-      [DecodeOne shape input] [] (NodeMemo IM.empty);
++      [DecodeOne shape input] [] (ShapeNodeMemo IM.empty);
+     case results of {
+       [result] -> Right result;
+       _ -> Left "binary typed decoder result stack mismatch"
+@@ -1618,15 +1618,34 @@
+   };
+   -- Node IDs are local to this admitted graph. Reusing an ID also requires
+   -- the exact recursively described shape; an empty list can have many types.
++  -- A node normally has a single expected shape. Allocate a shape map
++  -- only when a second distinct shape reads the same shared wire node.
++  data ShapeBucket = SingleShape DecodeShape Decoded | ShapeMap (Map DecodeShape Decoded);
+   data DecodeMemo = NodeMemo (IntMap (Map DecodeShape Decoded))
++    | ShapeNodeMemo (IntMap ShapeBucket)
+     | OrderedMemo (Map ((,) DecodeShape Int) Decoded);
+   findDecoded shape index memo = case memo of {
++    ShapeNodeMemo nodes -> case IM.lookup index nodes of {
++      Nothing -> Nothing;
++      Just (SingleShape previous value) ->
++        if compareShape shape previous == 0 then Just value else Nothing;
++      Just (ShapeMap shapes) -> M.lookup compareShape shape shapes
++    };
+     OrderedMemo entries -> M.lookup compareDecodeKey ((,) shape index) entries;
+     NodeMemo nodes -> case IM.lookup index nodes of {
+       Nothing -> Nothing; Just shapes -> M.lookup compareShape shape shapes
+     }
+   };
+   rememberDecoded shape index value memo = case memo of {
++    ShapeNodeMemo nodes -> let {
++      entry = SingleShape shape value;
++      update fresh old = case old of {
++        SingleShape previous prior -> if compareShape shape previous == 0 then fresh
++          else ShapeMap (M.insert compareShape shape value (M.singleton previous prior));
++        ShapeMap shapes -> ShapeMap (M.insert compareShape shape value shapes)
++      };
++      next = IM.insertWith update index entry nodes
++    } in seq next (ShapeNodeMemo next);
+     OrderedMemo entries -> let { next = M.insert compareDecodeKey ((,) shape index) value entries }
+       in seq next (OrderedMemo next);
+     NodeMemo nodes -> let {
+diff --git a/tests/indexvec/Graphs.hs b/tests/indexvec/Graphs.hs
+index ecc398b4f7b6ef00fe748a07e344004ed0c7165d..67e711fd8eaeb8720b2c90e407299e2f7821d219 100644
+--- a/tests/indexvec/Graphs.hs
++++ b/tests/indexvec/Graphs.hs
+@@ -5087,7 +5087,48 @@
+     Left (H.HostError msg) -> unless (msg == missing dangling) (fail "original missing binder identity")
+     Right _ -> fail "missing binder accepted"
+
++-- A shared wire node may be requested with two recursive shapes. The
++-- ordered memo and the graph-local memo must report the same first error.
++typedShapeSharingChecks :: IO ()
++typedShapeSharingChecks = do
++  let ints = Structure.ShapeList Structure.ShapeInt
++      texts = Structure.ShapeList Structure.ShapeText
++      empty = W.VNode 1 []
++      values = W.VNode 1 [W.VInt 3]
++      pair a b = W.VNode 2 [a,b]
++      shape = Structure.ShapePair ints texts
++      render decoded = case decoded of
++        Structure.DecodedInt n -> show n
++        Structure.DecodedText t -> show (H.unpack t)
++        Structure.DecodedList xs -> show (map render xs)
++        Structure.DecodedPair a b -> show (render a,render b)
++        _ -> error "unexpected typed shape in test"
++      observed result = case result of
++        T.Left reason -> Left (H.unpack reason)
++        T.Right decoded -> Right (map render decoded)
++      budget = W.maxExpandedWork W.defaultLimits
++  case W.planGraph W.defaultLimits [pair empty empty,pair values values,pair values empty] of
++    T.Right graph -> case W.graphRoots graph of
++      [both,bad,good] -> do
++        let reference ids = case Structure.decodeWork budget
++                  [Structure.DecodeRepeated shape (map (Structure.GraphInput graph) ids)]
++                  [] (Structure.OrderedMemo M.empty) of
++              T.Left reason -> Left (H.unpack reason)
++              T.Right decoded -> Right (map render (reverse decoded))
++            actual ids = observed (Structure.decodeGraphMany shape graph ids)
++        forM_ [[both,good,both],[good,bad],[bad,both],[-1],[9999]] $ \ids ->
++          check "shared graph nodes retain the requested shape" (reference ids) (actual ids)
++        case actual [good,bad] of
++          Left _ -> return ()
++          Right _ -> fail "shared integer list read as a text list"
++        case actual [both,good,both] of
++          Right [first,_,lastValue] -> check "valid polymorphic empty list is shared" first lastValue
++          _ -> fail "valid shared empty lists rejected"
++      _ -> fail "expected three typed shape roots"
++    T.Left reason -> fail (H.unpack reason)
++
+ main = do
++  typedShapeSharingChecks
+   resolvedGraphTraversalChecks
+   ownedDeclarationUseChecks
+   graphRereadChecks

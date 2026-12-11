@@ -367,22 +367,26 @@ module Bootstrap.InferenceUnit where {
   compileFileGroupIndexedWith = compileIndexedUsing finishFileGroup;
   finishFileGroup = finishFileGroupIn Nothing;
   finishFileGroupIn = finishFileGroupWith False;
-  finishFileGroupWith groundOnly known parameters externalTypes members lowered = let {
+  finishFileGroupWith groundOnly = finishFileGroupUsing
+    (\known authenticated lowered -> mapLeft Imported.FileImportFailure
+      (Imported.finishFileImportsWith groundOnly known authenticated lowered)) groundOnly;
+  finishFileGroupUsing finishImports groundOnly known parameters externalTypes members lowered = let {
     ordinary = do {
       compiled <- compileGroupBodyWith (Compiler.finishFileCompilationWith groundOnly) externalTypes lowered;
       checkGroupBodyIn known members compiled
     };
     imported authenticated = do {
-      compiled <- Imported.finishFileImportsWith groundOnly known authenticated lowered;
-      checkGroupBodyIn known members compiled
+      compiled <- finishImports known authenticated lowered;
+      mapLeft Imported.FileImportFailure (checkGroupBodyIn known members compiled)
     }
   } in case Imported.fileImports parameters lowered of {
     Left _ -> ordinary;
     Right authenticated -> case imported authenticated of {
       Right checked -> Right checked;
+      Left Imported.NonGroundLocalEvidence -> Left (Imported.fileImportDiagnostic Imported.NonGroundLocalEvidence);
       -- Preserve the source diagnostic, including graph identities, if any
       -- declaration or target fails to check on the direct route.
-      Left _ -> ordinary
+      Left (Imported.FileImportFailure _) -> ordinary
     }
   };
   -- Route evidence is projected from the branch that actually returned a
@@ -394,6 +398,11 @@ module Bootstrap.InferenceUnit where {
   compileFileGroupIn = compileFileGroupWith False;
   compileFileGroupWith groundOnly = compileFileGroupWithNewtypes S.empty groundOnly;
   compileFileGroupWithNewtypes newtypes groundOnly = compileFileGroupRoutingWithNewtypes newtypes groundOnly (\_ fragment -> fragment);
+  -- Only the crate runner's speculative local-evidence transaction uses
+  -- this callback. Public file checking retains its full diagnostic replay.
+  compileLocalFileTrialWithNewtypes newtypes env =
+    compileIndexedRoutingInWithNewtypes newtypes (\_ fragment -> fragment) (Just env)
+      (finishFileGroupUsing Imported.finishLocalFileImportsAttempt True (Just env));
   compileFileGroupRoutingIn = compileFileGroupRoutingWith False;
   compileFileGroupRoutingWith groundOnly = compileFileGroupRoutingWithNewtypes S.empty groundOnly;
   compileFileGroupRoutingWithNewtypes newtypes groundOnly report env =

@@ -147,58 +147,68 @@ module Bootstrap.LLVM.Library
       "native library independent product check changed type";
     Right combined
   };
-  typeNames :: XType -> Set String;
-  typeNames ty = case ty of {
-    XCon name arguments -> S.insert compareString name (S.unions compareString (map typeNames arguments));
-    XArrow a b -> S.union compareString (typeNames a) (typeNames b);
-    XApply a b -> S.union compareString (typeNames a) (typeNames b);
-    XForall _ bound body -> S.union compareString (typeNames bound) (typeNames body);
-    _ -> S.empty
-  };
-  fieldNames :: Field -> Set String;
-  fieldNames field = case field of {
-    Parameter _ -> S.empty;
-    Function a b -> S.union compareString (fieldNames a) (fieldNames b);
-    Applied name arguments -> S.insert compareString name (S.unions compareString (map fieldNames arguments));
-    Application a b -> S.union compareString (fieldNames a) (fieldNames b);
-    Quantified _ _ body -> fieldNames body
-  };
-  declarationNames :: DataDecl -> Set String;
-  declarationNames declaration = S.insert compareString (D.datatypeName declaration)
-    (S.unions compareString (concatMap (\constructor -> map fieldNames (D.constructorFields constructor))
-      (D.datatypeConstructors declaration)));
-  proofNames :: XComputation -> Set String;
-  proofNames proof = case proof of {
-    XBottom ty -> typeNames ty;
-    XInner body -> proofNames body;
-    XOuter _ body -> proofNames body;
-    XThen a b -> S.union compareString (proofNames a) (proofNames b);
-    _ -> S.empty
-  };
-  termNames :: XTerm -> Set String;
-  termNames source = let { join = S.unions compareString } in case source of {
-    XAbs _ annotation body -> join [typeNames annotation, termNames body];
-    XApp a b -> join [termNames a, termNames b];
-    XTypeAbs _ bound body -> join [typeNames bound, termNames body];
-    XInstantiationSpine _ rows -> join (concatMap (\((,,) constructor _ value) ->
-      [S.singleton constructor,termNames value]) rows);
-    XTypeApp body proof -> join [termNames body, proofNames proof];
-    XLet _ rhs body -> join [termNames rhs, termNames body];
-    XLetRec definitions body -> join ((:) (termNames body)
-      (concatMap (\((,,) _ annotation rhs) -> [typeNames annotation, termNames rhs]) definitions));
-    XPrimitive _ arguments -> join (map typeNames arguments);
-    XConstructor _ arguments -> join (map typeNames arguments);
-    XCase subject result alternatives -> join ((:) (termNames subject) ((:) (typeNames result)
-      (map (\(XAlternative _ body) -> termNames body) alternatives)));
-    XWithData ds body -> join ((:) (termNames body) (map declarationNames ds));
-    _ -> S.empty
-  };
+  -- Collect the complete nominal census into one persistent set. A repeated
+  -- name leaves the incoming set intact. The checked term, proofs, datatype
+  -- fields, and export signatures all contribute to the same ABI check.
+  recordName :: Set String -> String -> Set String;
+  recordName names name = if S.member compareString name names then names
+    else S.insert compareString name names;
+  typeNamesInto :: Set String -> XType -> Set String;
+  typeNamesInto names ty = seq names (case ty of {
+    XCon name arguments -> foldlStrict typeNamesInto (recordName names name) arguments;
+    XArrow a b -> typeNamesInto (typeNamesInto names a) b;
+    XApply a b -> typeNamesInto (typeNamesInto names a) b;
+    XForall _ bound body -> typeNamesInto (typeNamesInto names bound) body;
+    _ -> names
+  });
+  fieldNamesInto :: Set String -> Field -> Set String;
+  fieldNamesInto names field = seq names (case field of {
+    Parameter _ -> names;
+    Function a b -> fieldNamesInto (fieldNamesInto names a) b;
+    Applied name arguments -> foldlStrict fieldNamesInto (recordName names name) arguments;
+    Application a b -> fieldNamesInto (fieldNamesInto names a) b;
+    Quantified _ _ body -> fieldNamesInto names body
+  });
+  declarationNamesInto :: Set String -> DataDecl -> Set String;
+  declarationNamesInto names declaration = foldlStrict
+    (\found constructor -> foldlStrict fieldNamesInto found (D.constructorFields constructor))
+    (recordName names (D.datatypeName declaration)) (D.datatypeConstructors declaration);
+  proofNamesInto :: Set String -> XComputation -> Set String;
+  proofNamesInto names proof = seq names (case proof of {
+    XBottom ty -> typeNamesInto names ty;
+    XInner body -> proofNamesInto names body;
+    XOuter _ body -> proofNamesInto names body;
+    XThen a b -> proofNamesInto (proofNamesInto names a) b;
+    _ -> names
+  });
+  termNamesInto :: Set String -> XTerm -> Set String;
+  termNamesInto names term = seq names (case term of {
+    XAbs _ ty body -> termNamesInto (typeNamesInto names ty) body;
+    XApp a b -> termNamesInto (termNamesInto names a) b;
+    XTypeAbs _ bound body -> termNamesInto (typeNamesInto names bound) body;
+    XInstantiationSpine _ rows -> foldlStrict
+      (\found ((,,) constructor _ value) -> termNamesInto (recordName found constructor) value) names rows;
+    XTypeApp body proof -> proofNamesInto (termNamesInto names body) proof;
+    XLet _ rhs body -> termNamesInto (termNamesInto names rhs) body;
+    XLetRec definitions body -> foldlStrict
+      (\found ((,,) _ ty rhs) -> termNamesInto (typeNamesInto found ty) rhs)
+      (termNamesInto names body) definitions;
+    XPrimitive _ arguments -> foldlStrict typeNamesInto names arguments;
+    XConstructor _ arguments -> foldlStrict typeNamesInto names arguments;
+    XCase subject result alternatives -> foldlStrict
+      (\found (XAlternative _ body) -> termNamesInto found body)
+      (typeNamesInto (termNamesInto names subject) result) alternatives;
+    XWithData ds body -> foldlStrict declarationNamesInto (termNamesInto names body) ds;
+    _ -> names
+  });
   checkedTypeNames :: ExportLayout -> Checked.CheckedTerm -> [] String;
-  checkedTypeNames layout checked = S.toList (S.unions compareString
-    [termNames (Checked.term checked), typeNames (Checked.typeOf checked),
-     S.unions compareString (map (\((,,) _ _ ty) -> typeNames ty) (exports layout)),
-     S.unions compareString (map declarationNames (append D.builtinDeclarations (declarations layout))),
-     S.fromList compareString (M.keys D.primitiveKinds)]);
+  checkedTypeNames layout checked = let {
+    primitives = S.fromList compareString (M.keys D.primitiveKinds);
+    declared = foldlStrict declarationNamesInto primitives (append D.builtinDeclarations (declarations layout));
+    exported = foldlStrict (\found ((,,) _ _ ty) -> typeNamesInto found ty) declared (exports layout);
+    withResult = typeNamesInto exported (Checked.typeOf checked)
+  } in S.toList (termNamesInto withResult (Checked.term checked));
+
   libraryTypeNames :: ExportLayout -> Checked.LinkedSpine -> Either String ([] String);
   libraryTypeNames layout linked = mapEither (checkedTypeNames layout) (libraryTerm layout linked);
   crateFamilyPlans cs ds = Codegen.familyPlans cs (LLVM.entryFamilies ds);

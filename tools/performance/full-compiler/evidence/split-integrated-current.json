@@ -1,0 +1,878 @@
+{
+  "issue": 67,
+  "experiment": "Measure the combined split producer against the launch change",
+  "control_commit": "a6314b52a26606a23b276b3dd127822632b57773",
+  "candidate_commit": "8589bbbc128ad34f623d611dd22182421fbc0e07",
+  "candidate_tree": "c782715eba0b67e9a13212b8fbfbd0a93eff9e50",
+  "source_sha256": {
+    "bootstrap/MLF/BuiltinPreludeData.hs": "61387f8ffdb3c76bbb468aed641a8b1ccfbea0ce426e206889b091abf9065264",
+    "libraries/mlf-frontend/Bootstrap/Parser.hs": "da9925767ac10effb0af375d8962516a36cada8a817a767708f6573f9eb9a80b",
+    "libraries/mlf-package-core/Package/Manifest.hs": "3dd0f73baef8db8bc84ce802389621a10106dce677793a01bee12c50ae4da3d5",
+    "tests/indexvec/Graphs.hs": "c51977dfb036f52d38809a7309602fa90b1bbc47bc3cc5097d0e120f04532e09",
+    "runtime/mlf_oldgen.h": "58126a9921c255abd3e9e25e1cfb0bee5c68a61a7fce47170c54a32d7ef29605",
+    "tests/native/runtime_oldgen.c": "e60964eb51e81c975ae6ab87d0538dc80a1718e8bcf802646636cd135bd6d40d"
+  },
+  "target": {
+    "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+    "base": "e2fff438a1b2ca8e93398a2d4955acfd3256503a",
+    "module_count": 108
+  },
+  "conditions": [
+    "One allowed Linux CPU, 8 MiB stack, GHC 9.14.1 -O2 -j1 and Clang 18 -O2.",
+    "The target sources and runtime are fixed on every cold build. Compiler setup and production of the two native bootstrap tools occur outside the measured single-target runs.",
+    "Each lane runs GHC, candidate, parent, parent, candidate, GHC with an empty target cache each time. Geometric mean wall time and the highest sampled process-tree and individual RSS are recorded for each arm.",
+    "After the first run of each MLF arm, rebuild warm, edit one query group, rebuild warm again, and restore. Every recompiled target is checked against the independent language oracle."
+  ],
+  "registered_stdout": "209100bcf856c021d218d42bb338319aba8ee8496b59fdf9f937f1a3b659026e",
+  "two_tools_setup": {
+    "products": {
+      "emlf": "80b31324c346bcca650814f9451fba967bd3a8fb504779aff535e9df031a1646",
+      "mlfpkg": "5838c0303ccb859ef70f406668b55d3c3a079e1264a88522a90e077f68bb2005"
+    },
+    "wall_seconds": 144.67730186100016,
+    "cpu_seconds": 140.901981,
+    "cache_hits": 0,
+    "cache_lookups": 29,
+    "queries": {
+      "group_count": 8189,
+      "inferred_groups": 8189,
+      "reused_groups": 0
+    },
+    "warm_hits": 20,
+    "warm_seconds": 4.053412925997691
+  },
+  "lanes": {
+    "hosted": {
+      "order": [
+        "83-ghc-A",
+        "84pw-hosted-T",
+        "85pw-hosted-G",
+        "86p-hosted-G",
+        "87p-hosted-T",
+        "88-ghc-A"
+      ],
+      "summary": {
+        "ghc": {
+          "n": 2,
+          "wall_s": 109.26690050780546,
+          "cpu_s": 106.31706010413507,
+          "tree_MiB": 2294.75,
+          "single_MiB": 1141.25
+        },
+        "G": {
+          "n": 2,
+          "wall_s": 136.60441644835473,
+          "cpu_s": 135.0872576395897,
+          "tree_MiB": 1153.48,
+          "single_MiB": 888.93,
+          "ratio": 1.2501902754951526
+        },
+        "T": {
+          "n": 2,
+          "wall_s": 134.91580247331126,
+          "cpu_s": 133.57884305820514,
+          "tree_MiB": 1160.84,
+          "single_MiB": 888.66,
+          "ratio": 1.2347362453433333
+        }
+      },
+      "runs": {
+        "83-ghc-A": {
+          "arm": "A",
+          "wall_seconds": 109.14216513700012,
+          "cpu_seconds": 106.26784599999999,
+          "individual_MiB": 1141.25,
+          "tree_MiB": 2294.75,
+          "measurement_sha256": "d5287aca2d9b2177defb3ea125e1cfe12a654bf77d4d0aa8de13e16213807eed",
+          "stages_sha256": "e0b2c5db8d558f639954c3f3df4fb23523397eaadf2086524dfb592869fab4c5",
+          "product_sha256": "11cc9db2d82e4105004e3bf20c6e65e17b6a94f0e77a9d2954cff7ed6b5eb5a8",
+          "wrapper_sha256": "72d926eedd4e5abc40b8f0bc925a39d20995397f0d4144b4abd932ef2aaa6d79"
+        },
+        "84pw-hosted-T": {
+          "arm": "T",
+          "wall_seconds": 136.1099277989997,
+          "cpu_seconds": 134.87963100000002,
+          "individual_MiB": 888.66,
+          "tree_MiB": 1159.83,
+          "measurement_sha256": "8f8a4d2239140f3ba95043ccccbb66ca3405882099252ebb146da2e7cfd34a3c",
+          "tool_sha256": {
+            "compiler": "53bddb4a17443b2a3558d464187ce2bc709ce6511e90da26704f093f8027ff37",
+            "manager": "8d0e91fc02222cac1dc2b4cf1a052d974e3ccb3e652b200e5f05ba46c7103bef",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 10.709,
+            "emlf": 80.947,
+            "toolchain": 44.454
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 3.334,
+            "library-prelude-mlf-language-core": 1.021,
+            "library-prelude-mlf-frontend": 15.115,
+            "library-prelude-mlf-xmlf": 3.737,
+            "library-prelude-mlf-inference": 18.156,
+            "library-prelude-mlf-llvm": 17.821,
+            "library-prelude-mlf-crates": 50.724,
+            "library-prelude-mlf-interpreter": 2.095,
+            "library-prelude-mlf-package-core": 8.109,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.497,
+            "target-e-emlf": 10.024,
+            "emit-e-emlf": 0.137,
+            "object-e-emlf": 2.115,
+            "link-e-emlf": 0.205,
+            "assemble-e-emlf": 0.047
+          },
+          "semantic_sha256": "7ba1fb69246748992db74c7692b9a5f069807af2de382e0d3e81492bd2fdccb0",
+          "build_report": "ee7f217b699fddb1da26197a4ed0f4c904d576d386b407e5f4b4e5d843e92465",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ],
+          "incremental": {
+            "edit": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 1,
+                "reused_groups": 8080
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 10,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "edit-warm": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "restore": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "62c85a5180ecb743b9f4c1bcd2418b8d57fd369e7e55a0986ecb9a568060e9d4",
+              "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d"
+            }
+          },
+          "warm_hits": 15,
+          "warm_seconds": 3.4588455880002584
+        },
+        "85pw-hosted-G": {
+          "arm": "G",
+          "wall_seconds": 135.82126013699963,
+          "cpu_seconds": 134.40387199999998,
+          "individual_MiB": 888.92,
+          "tree_MiB": 1153.48,
+          "measurement_sha256": "1345658f2f030ef2196b33d6bddebb243025886b4bf8c6cb5d3ad23af3d9f1f9",
+          "tool_sha256": {
+            "compiler": "3f3bcfb99d1550ff2c4cb5e5849c98a2eacc15449c4174c07a9187ff5edf31e2",
+            "manager": "f62183c84503373bda6ce89571bc7607a1d8a838a12b20ef151e1b6c42e6ac05",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 12.723,
+            "emlf": 79.724,
+            "toolchain": 43.374
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 3.223,
+            "library-prelude-mlf-language-core": 0.995,
+            "library-prelude-mlf-frontend": 14.753,
+            "library-prelude-mlf-xmlf": 3.777,
+            "library-prelude-mlf-inference": 18.189,
+            "library-prelude-mlf-llvm": 17.771,
+            "library-prelude-mlf-crates": 50.037,
+            "library-prelude-mlf-interpreter": 2.022,
+            "library-prelude-mlf-package-core": 7.901,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.448,
+            "target-e-emlf": 9.958,
+            "emit-e-emlf": 0.143,
+            "object-e-emlf": 2.042,
+            "link-e-emlf": 0.532,
+            "assemble-e-emlf": 0.044
+          },
+          "semantic_sha256": "3e31ff2dd3f27c25d8a93f3d42277aef6df98ded352c29613ac2c81c17980ff1",
+          "build_report": "a7de10615e8379b786d8945cdc0024b794b927c1b8a2a4eb34b98bf6c96f4367",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ],
+          "incremental": {
+            "edit": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 1,
+                "reused_groups": 8080
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 10,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "edit-warm": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "restore": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "62c85a5180ecb743b9f4c1bcd2418b8d57fd369e7e55a0986ecb9a568060e9d4",
+              "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d"
+            }
+          },
+          "warm_hits": 15,
+          "warm_seconds": 4.658900009999343
+        },
+        "86p-hosted-G": {
+          "arm": "G",
+          "wall_seconds": 137.39208850199793,
+          "cpu_seconds": 135.77411800000002,
+          "individual_MiB": 888.93,
+          "tree_MiB": 1153.48,
+          "measurement_sha256": "2fa954f7b0ccb45f4a74354897bbf27a24ab04b834c44bb9483eaff0dfc13e7d",
+          "tool_sha256": {
+            "compiler": "3f3bcfb99d1550ff2c4cb5e5849c98a2eacc15449c4174c07a9187ff5edf31e2",
+            "manager": "f62183c84503373bda6ce89571bc7607a1d8a838a12b20ef151e1b6c42e6ac05",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 11.534,
+            "emlf": 81.011,
+            "toolchain": 44.847
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 3.273,
+            "library-prelude-mlf-language-core": 0.997,
+            "library-prelude-mlf-frontend": 15.206,
+            "library-prelude-mlf-xmlf": 3.747,
+            "library-prelude-mlf-inference": 18.369,
+            "library-prelude-mlf-llvm": 18.013,
+            "library-prelude-mlf-crates": 50.41,
+            "library-prelude-mlf-interpreter": 2.049,
+            "library-prelude-mlf-package-core": 8.005,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.485,
+            "target-e-emlf": 9.961,
+            "emit-e-emlf": 0.142,
+            "object-e-emlf": 2.065,
+            "link-e-emlf": 0.516,
+            "assemble-e-emlf": 0.043
+          },
+          "semantic_sha256": "9162576d1a220777687f57e87d536d7a44f66edfda1144519019eed6e194a782",
+          "build_report": "3a53533559809be3d6953d302838e7ec45795fc0c4cb9ec9631c4f8350b73783",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        },
+        "87p-hosted-T": {
+          "arm": "T",
+          "wall_seconds": 133.73215349800012,
+          "cpu_seconds": 132.2906,
+          "individual_MiB": 888.66,
+          "tree_MiB": 1160.84,
+          "measurement_sha256": "7ca412347d9656e61432ca5b97de218231091282be7af89d08468219a43ccceb",
+          "tool_sha256": {
+            "compiler": "53bddb4a17443b2a3558d464187ce2bc709ce6511e90da26704f093f8027ff37",
+            "manager": "8d0e91fc02222cac1dc2b4cf1a052d974e3ccb3e652b200e5f05ba46c7103bef",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 10.098,
+            "emlf": 79.807,
+            "toolchain": 43.827
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 3.191,
+            "library-prelude-mlf-language-core": 0.982,
+            "library-prelude-mlf-frontend": 14.771,
+            "library-prelude-mlf-xmlf": 3.685,
+            "library-prelude-mlf-inference": 18.199,
+            "library-prelude-mlf-llvm": 17.478,
+            "library-prelude-mlf-crates": 49.529,
+            "library-prelude-mlf-interpreter": 2.075,
+            "library-prelude-mlf-package-core": 7.929,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.466,
+            "target-e-emlf": 9.904,
+            "emit-e-emlf": 0.142,
+            "object-e-emlf": 1.99,
+            "link-e-emlf": 0.616,
+            "assemble-e-emlf": 0.045
+          },
+          "semantic_sha256": "3b3fb7f0bee2c0855a8ec5ff472f08ba3c918f6f82621ad6dbd8ab6cb98747d3",
+          "build_report": "5cf1092fbd329e02511ed2d9ef29fe8c6034334265a2c8fc4432b22a26a3ff9d",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        },
+        "88-ghc-A": {
+          "arm": "A",
+          "wall_seconds": 109.39177843499783,
+          "cpu_seconds": 106.366297,
+          "individual_MiB": 1027.25,
+          "tree_MiB": 1318.04,
+          "measurement_sha256": "c1bf4ecf9dc932abe3a8d5fd085d2d517e92e43bcc1c6aa74ae90970f0be313f",
+          "stages_sha256": "82ca91ba3ddbc28a87fa4cc20e887828d284a530f821262aa2e25288055b3cf5",
+          "product_sha256": "11cc9db2d82e4105004e3bf20c6e65e17b6a94f0e77a9d2954cff7ed6b5eb5a8",
+          "wrapper_sha256": "72d926eedd4e5abc40b8f0bc925a39d20995397f0d4144b4abd932ef2aaa6d79"
+        }
+      },
+      "language_controls": "ce3b62c4e892af998e79b31a497a505a9d9aa1e9cd2d0e139585383aa8dea5ac"
+    },
+    "native": {
+      "order": [
+        "89-ghc-A",
+        "90pw-native-T",
+        "91pw-native-G",
+        "92p-native-G",
+        "93p-native-T",
+        "94-ghc-A"
+      ],
+      "summary": {
+        "ghc": {
+          "n": 2,
+          "wall_s": 109.83372827015685,
+          "cpu_s": 106.46699984315416,
+          "tree_MiB": 1219.71,
+          "single_MiB": 1020.67
+        },
+        "G": {
+          "n": 2,
+          "wall_s": 244.1035174695601,
+          "cpu_s": 241.71246746487833,
+          "tree_MiB": 2987.96,
+          "single_MiB": 2108.72,
+          "ratio": 2.2224823040618387
+        },
+        "T": {
+          "n": 2,
+          "wall_s": 236.53987970584294,
+          "cpu_s": 234.1620320977891,
+          "tree_MiB": 2783.55,
+          "single_MiB": 2128.11,
+          "ratio": 2.153617867946978
+        }
+      },
+      "runs": {
+        "89-ghc-A": {
+          "arm": "A",
+          "wall_seconds": 109.61245050999787,
+          "cpu_seconds": 105.977569,
+          "individual_MiB": 951.25,
+          "tree_MiB": 1014.95,
+          "measurement_sha256": "056a927068d3dd7eb6a2c31c153cb15ff404bbb0b7019a311b4abd0224f53bc5",
+          "stages_sha256": "2e0746ac8457fe35cee21da4f057884f1239c5add5e9017936e76334032f80dd",
+          "product_sha256": "11cc9db2d82e4105004e3bf20c6e65e17b6a94f0e77a9d2954cff7ed6b5eb5a8",
+          "wrapper_sha256": "72d926eedd4e5abc40b8f0bc925a39d20995397f0d4144b4abd932ef2aaa6d79"
+        },
+        "90pw-native-T": {
+          "arm": "T",
+          "wall_seconds": 236.44206990500243,
+          "cpu_seconds": 233.784148,
+          "individual_MiB": 2059.08,
+          "tree_MiB": 2714.5,
+          "measurement_sha256": "8c3c7bb45e7d7ac900972e5f95564b17a068988b46b35f6531004e0726fa606f",
+          "tool_sha256": {
+            "compiler": "80b31324c346bcca650814f9451fba967bd3a8fb504779aff535e9df031a1646",
+            "manager": "5838c0303ccb859ef70f406668b55d3c3a079e1264a88522a90e077f68bb2005",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 29.02,
+            "emlf": 162.793,
+            "toolchain": 44.629
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 4.965,
+            "library-prelude-mlf-language-core": 1.925,
+            "library-prelude-mlf-frontend": 23.796,
+            "library-prelude-mlf-xmlf": 6.494,
+            "library-prelude-mlf-inference": 29.696,
+            "library-prelude-mlf-llvm": 27.482,
+            "library-prelude-mlf-crates": 90.656,
+            "library-prelude-mlf-interpreter": 3.777,
+            "library-prelude-mlf-package-core": 14.224,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.547,
+            "target-e-emlf": 24.62,
+            "emit-e-emlf": 0.384,
+            "object-e-emlf": 1.982,
+            "link-e-emlf": 0.547,
+            "assemble-e-emlf": 0.048
+          },
+          "semantic_sha256": "ce8518bc5094ca807f4dc0ca45c18a1f02db54e2f18383a995ea8ebfeadfa70b",
+          "build_report": "327e4522848a2ed75c585ad57618f845e7b77b3065124c4847545518787190e2",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ],
+          "incremental": {
+            "edit": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 1,
+                "reused_groups": 8080
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 10,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "edit-warm": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "restore": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "62c85a5180ecb743b9f4c1bcd2418b8d57fd369e7e55a0986ecb9a568060e9d4",
+              "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d"
+            }
+          },
+          "warm_hits": 15,
+          "warm_seconds": 9.114152966998518
+        },
+        "91pw-native-G": {
+          "arm": "G",
+          "wall_seconds": 244.70194224199804,
+          "cpu_seconds": 242.215349,
+          "individual_MiB": 2108.72,
+          "tree_MiB": 2987.96,
+          "measurement_sha256": "962e9a9aed878798f6b812dd4e36823eab4051bb51b31047628baee7bcd5e914",
+          "tool_sha256": {
+            "compiler": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+            "manager": "229bdb5d91c32a1d9de4cbd943e6a1f4aea5f063d1b4d3926621605e7fae7160",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 33.83,
+            "emlf": 165.639,
+            "toolchain": 45.233
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 5.02,
+            "library-prelude-mlf-language-core": 1.937,
+            "library-prelude-mlf-frontend": 24.026,
+            "library-prelude-mlf-xmlf": 6.473,
+            "library-prelude-mlf-inference": 30.328,
+            "library-prelude-mlf-llvm": 27.86,
+            "library-prelude-mlf-crates": 92.805,
+            "library-prelude-mlf-interpreter": 4.077,
+            "library-prelude-mlf-package-core": 14.515,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.546,
+            "target-e-emlf": 25.059,
+            "emit-e-emlf": 0.457,
+            "object-e-emlf": 2.09,
+            "link-e-emlf": 0.504,
+            "assemble-e-emlf": 0.052
+          },
+          "semantic_sha256": "8dddad81e53052095b2dd32ca350f4cd4db1965b2c5b696c7f51ee7c03244d89",
+          "build_report": "c897443d28bae3505c5fb90ff2f88eb15894315dc82d8b946916d6521bb54632",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ],
+          "incremental": {
+            "edit": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 1,
+                "reused_groups": 8080
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 10,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "edit-warm": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "419af2780108dd09fee5bc74b6c70120720ba4064c0777792ef71bb8394a3152"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "8064db7a6ed26861ed32c6f314c3dd35422f3cd91e9c3e6ff16e64d7592da1e1",
+              "workload_sha256": "87167a6449082e730326c844c28e1bdf44e7c84cb162080036b1fded96c534f3"
+            },
+            "restore": {
+              "queries": {
+                "group_count": 8081,
+                "inferred_groups": 0,
+                "reused_groups": 8081
+              },
+              "products": {
+                "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+              },
+              "cache_hits": 15,
+              "cache_lookups": 15,
+              "help_sha256": "62c85a5180ecb743b9f4c1bcd2418b8d57fd369e7e55a0986ecb9a568060e9d4",
+              "workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d"
+            }
+          },
+          "warm_hits": 15,
+          "warm_seconds": 13.372526301998732
+        },
+        "92p-native-G": {
+          "arm": "G",
+          "wall_seconds": 243.50655615999858,
+          "cpu_seconds": 241.21063,
+          "individual_MiB": 2074.68,
+          "tree_MiB": 2963.47,
+          "measurement_sha256": "f7769ec4cacb8eec402c35859bb08165afed32fe6bbfc3a8d39a91c4a2aabc5b",
+          "tool_sha256": {
+            "compiler": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+            "manager": "229bdb5d91c32a1d9de4cbd943e6a1f4aea5f063d1b4d3926621605e7fae7160",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 34.076,
+            "emlf": 165.412,
+            "toolchain": 44.018
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 4.865,
+            "library-prelude-mlf-language-core": 1.926,
+            "library-prelude-mlf-frontend": 24.174,
+            "library-prelude-mlf-xmlf": 6.421,
+            "library-prelude-mlf-inference": 29.959,
+            "library-prelude-mlf-llvm": 27.783,
+            "library-prelude-mlf-crates": 91.999,
+            "library-prelude-mlf-interpreter": 3.991,
+            "library-prelude-mlf-package-core": 14.523,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.566,
+            "target-e-emlf": 25.547,
+            "emit-e-emlf": 0.456,
+            "object-e-emlf": 2.091,
+            "link-e-emlf": 0.206,
+            "assemble-e-emlf": 0.055
+          },
+          "semantic_sha256": "532baf8a64a1118a24d3a40da8373bd42121470b8f9dfd0a5eae7a8700af27d0",
+          "build_report": "2605594216ae9fd5dcce6cf13618a2c988f3309e91496fb1c50636f0fe052bcd",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        },
+        "93p-native-T": {
+          "arm": "T",
+          "wall_seconds": 236.6377299679989,
+          "cpu_seconds": 234.540527,
+          "individual_MiB": 2128.11,
+          "tree_MiB": 2783.55,
+          "measurement_sha256": "59a265d3840b6b64fa0b39ed92552a42cf610d7173242950098ab2686515a78e",
+          "tool_sha256": {
+            "compiler": "80b31324c346bcca650814f9451fba967bd3a8fb504779aff535e9df031a1646",
+            "manager": "5838c0303ccb859ef70f406668b55d3c3a079e1264a88522a90e077f68bb2005",
+            "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+            "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+            "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+          },
+          "products": {
+            "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+          },
+          "queries": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "cache_hits": 0,
+          "cache_lookups": 24,
+          "phase_samples": {
+            "mlfpkg": 29.607,
+            "emlf": 162.812,
+            "toolchain": 44.219
+          },
+          "actions": {
+            "library-prelude-mlf-foundation": 4.868,
+            "library-prelude-mlf-language-core": 1.879,
+            "library-prelude-mlf-frontend": 23.879,
+            "library-prelude-mlf-xmlf": 6.537,
+            "library-prelude-mlf-inference": 30.187,
+            "library-prelude-mlf-llvm": 27.594,
+            "library-prelude-mlf-crates": 90.222,
+            "library-prelude-mlf-interpreter": 3.875,
+            "library-prelude-mlf-package-core": 14.267,
+            "runtime-e660569506d33169cb88b0029e0ff54354d8779c621a92a1ed5db59f43d19052": 1.536,
+            "target-e-emlf": 24.864,
+            "emit-e-emlf": 0.398,
+            "object-e-emlf": 2.13,
+            "link-e-emlf": 0.193,
+            "assemble-e-emlf": 0.05
+          },
+          "semantic_sha256": "31173f85d4eb36623db8f998295e0a9f50db3478e37043033072d9f2ce1f5478",
+          "build_report": "f811df0d7d426126d5e33c135789a4b63f0952184fe5211b051207131a17ce43",
+          "dependency_modes": [
+            {
+              "stage": "check",
+              "mode": "source",
+              "count": 9
+            },
+            {
+              "stage": "link",
+              "mode": "ir",
+              "count": 1
+            },
+            {
+              "stage": "link",
+              "mode": "native",
+              "count": 9
+            }
+          ]
+        },
+        "94-ghc-A": {
+          "arm": "A",
+          "wall_seconds": 110.05545273000098,
+          "cpu_seconds": 106.95869099999999,
+          "individual_MiB": 1020.67,
+          "tree_MiB": 1219.71,
+          "measurement_sha256": "53ade0b4b3ef07fa128e204c0ab405bf2eda161cb61431579d2bd179e9206149",
+          "stages_sha256": "4a16d7fa542866b0fdbdfce3ed1034e19a61548be73be991472a7a4b5ee163d7",
+          "product_sha256": "11cc9db2d82e4105004e3bf20c6e65e17b6a94f0e77a9d2954cff7ed6b5eb5a8",
+          "wrapper_sha256": "72d926eedd4e5abc40b8f0bc925a39d20995397f0d4144b4abd932ef2aaa6d79"
+        }
+      },
+      "language_controls": "3262dd46ef1ba8251adbf453e17dff33a6a77f8904b0ab85c8ef3da453dc924d"
+    }
+  }
+}

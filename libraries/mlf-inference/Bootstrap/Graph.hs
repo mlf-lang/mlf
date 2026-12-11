@@ -320,8 +320,10 @@ module Bootstrap.Graph where {
       Just node -> node
     };
   require :: Graph -> Int -> Either String Node;
-  require graph identity =
-    case IM.lookup (resolve graph identity) (nodes graph) of {
+  require graph identity = requireRepresentative graph identity (resolve graph identity);
+  requireRepresentative :: Graph -> Int -> Int -> Either String Node;
+  requireRepresentative graph identity representative =
+    case IM.lookup representative (nodes graph) of {
       Nothing -> Left ("missing graph node " ++ showInt identity);
       Just node -> Right node
     };
@@ -394,7 +396,7 @@ module Bootstrap.Graph where {
       Nothing ->
         if IS.member identity path
         then Left "infinite type (occurs check)"
-        else bindE (require graph identity)
+        else bindE (requireRepresentative graph identity identity)
                (\node ->
                   bindE (kindTag graph (IS.insert identity path) known (tag node))
                     (\answer ->
@@ -510,10 +512,10 @@ module Bootstrap.Graph where {
   underBinderStep graph wanted current =
     case current of {
       Nothing -> False;
-      Just parent ->
-        if (resolve graph parent == wanted)
+      Just parent -> let { representative = resolve graph parent } in
+        if (representative == wanted)
         then True
-        else underBinderStep graph wanted (binder (nodeAt graph parent))
+        else underBinderStep graph wanted (binder (nodeAtRepresentative graph parent representative))
     };
   underBinder :: Graph -> Int -> Int -> Bool;
   underBinder graph identity ancestor =
@@ -3127,7 +3129,7 @@ module Bootstrap.Graph where {
     if IS.member identity seen
     then (,) seen order
     else case L.foldl (orderedVisitReverse graph) ((,) (IS.insert identity seen) order)
-                (children (tag (nodeAt graph identity))) of {
+                (children (tag (nodeAtRepresentative graph identity identity))) of {
            (,) visited result -> (,) visited ((:) identity result)
          };
   orderedVisit :: Graph -> (,) IntSet ([] Int) -> Int -> (,) IntSet ([] Int);

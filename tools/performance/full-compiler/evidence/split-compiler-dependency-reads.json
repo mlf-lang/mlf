@@ -1,0 +1,704 @@
+{
+  "capture": "Capture a complete package build using the strace syscall set documented for manager_file_reads.py. Run compiler_file_reads.py on the same prefix, passing the compiler and package manager images, cache, target and frozen workload.",
+  "frozen_revision": "e2fff438a1b2ca8e93398a2d4955acfd3256503a",
+  "frozen_workload_sha256": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+  "identical_cold_reads_by_crate": {
+    "builtin-prelude/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-foundation/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-frontend/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-language-core/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 62588,
+        "opens": 2,
+        "reads": 5
+      }
+    },
+    "builtin-prelude/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-foundation/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-frontend/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-language-core/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 364254,
+        "opens": 2,
+        "reads": 7
+      }
+    },
+    "mlf-crates/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 1402246,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 1402246,
+        "opens": 2,
+        "reads": 15
+      }
+    },
+    "mlf-crates/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 4923402,
+        "opens": 1,
+        "reads": 4
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 9846804,
+        "opens": 2,
+        "reads": 80
+      }
+    },
+    "mlf-foundation/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-frontend/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-language-core/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 372028,
+        "opens": 2,
+        "reads": 7
+      }
+    },
+    "mlf-foundation/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 468014,
+        "opens": 1,
+        "reads": 4
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      },
+      "mlf-frontend/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      },
+      "mlf-language-core/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 936028,
+        "opens": 2,
+        "reads": 12
+      }
+    },
+    "mlf-frontend/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 551520,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 551520,
+        "opens": 2,
+        "reads": 9
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 551520,
+        "opens": 2,
+        "reads": 9
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 551520,
+        "opens": 2,
+        "reads": 9
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 551520,
+        "opens": 2,
+        "reads": 9
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 551520,
+        "opens": 2,
+        "reads": 9
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 551520,
+        "opens": 2,
+        "reads": 9
+      }
+    },
+    "mlf-frontend/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 1806848,
+        "opens": 1,
+        "reads": 4
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 3613696,
+        "opens": 2,
+        "reads": 32
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 3613696,
+        "opens": 2,
+        "reads": 32
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 1806848,
+        "opens": 1,
+        "reads": 28
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 1806848,
+        "opens": 1,
+        "reads": 28
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 3613696,
+        "opens": 2,
+        "reads": 32
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 3613696,
+        "opens": 2,
+        "reads": 32
+      }
+    },
+    "mlf-inference/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 543728,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 543728,
+        "opens": 2,
+        "reads": 9
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 543728,
+        "opens": 2,
+        "reads": 9
+      }
+    },
+    "mlf-inference/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 1792491,
+        "opens": 1,
+        "reads": 4
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 3584982,
+        "opens": 2,
+        "reads": 32
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 1792491,
+        "opens": 1,
+        "reads": 28
+      }
+    },
+    "mlf-interpreter/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 63304,
+        "opens": 2,
+        "reads": 8
+      }
+    },
+    "mlf-interpreter/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 200111,
+        "opens": 1,
+        "reads": 4
+      }
+    },
+    "mlf-language-core/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-frontend/0.3.0/library": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 35144,
+        "opens": 2,
+        "reads": 5
+      }
+    },
+    "mlf-language-core/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 136706,
+        "opens": 1,
+        "reads": 4
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 273412,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-frontend/0.3.0/library": {
+        "bytes": 273412,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 273412,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 273412,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 273412,
+        "opens": 2,
+        "reads": 7
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 136706,
+        "opens": 1,
+        "reads": 3
+      },
+      "mlf-xmlf/0.3.0/library": {
+        "bytes": 273412,
+        "opens": 2,
+        "reads": 7
+      }
+    },
+    "mlf-llvm/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 544474,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 544474,
+        "opens": 2,
+        "reads": 9
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 544474,
+        "opens": 2,
+        "reads": 9
+      }
+    },
+    "mlf-llvm/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 1688431,
+        "opens": 1,
+        "reads": 4
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 3376862,
+        "opens": 2,
+        "reads": 30
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 3376862,
+        "opens": 2,
+        "reads": 30
+      }
+    },
+    "mlf-package-core/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 198936,
+        "opens": 2,
+        "reads": 8
+      }
+    },
+    "mlf-package-core/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 727800,
+        "opens": 1,
+        "reads": 4
+      }
+    },
+    "mlf-xmlf/0.3.0/library/mlfci": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 101750,
+        "opens": 2,
+        "reads": 8
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 101750,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 101750,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 101750,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 101750,
+        "opens": 2,
+        "reads": 5
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 101750,
+        "opens": 2,
+        "reads": 5
+      }
+    },
+    "mlf-xmlf/0.3.0/library/mlfco": {
+      "mlf-compiler/0.3.0/target-e-emlf": {
+        "bytes": 355194,
+        "opens": 1,
+        "reads": 4
+      },
+      "mlf-crates/0.3.0/library": {
+        "bytes": 710388,
+        "opens": 2,
+        "reads": 10
+      },
+      "mlf-inference/0.3.0/library": {
+        "bytes": 710388,
+        "opens": 2,
+        "reads": 10
+      },
+      "mlf-interpreter/0.3.0/library": {
+        "bytes": 710388,
+        "opens": 2,
+        "reads": 10
+      },
+      "mlf-llvm/0.3.0/library": {
+        "bytes": 710388,
+        "opens": 2,
+        "reads": 10
+      },
+      "mlf-package-core/0.3.0/library": {
+        "bytes": 355194,
+        "opens": 1,
+        "reads": 6
+      }
+    }
+  },
+  "phases": {
+    "hosted": {
+      "compiler_sha256": "28a452c3ccf37b4efbe564703fc7c0d24970bdf19bbe490ba29c88c084237a5f",
+      "manager_sha256": "e5ade85656dbbd42c49d86187b0f2f7e9c61e109bf979ee8ac93cd4aa54ecdde",
+      "phases": {
+        "cold": {
+          "archive_sha256": "888b344949e66e1ce7a023c89090c6e67bcb2979d344c38679166d86b91399ae",
+          "checked_crates": 10,
+          "compiler_processes": 12,
+          "compiler_tasks": 24,
+          "groups": {
+            "builtin-mlfci": {
+              "bytes": 625880,
+              "bytes_beyond_largest_reader": 563292,
+              "max_readers": 10,
+              "paths": 1,
+              "paths_with_multiple_readers": 1,
+              "positive_reads": 53,
+              "process_path_pairs": 10
+            },
+            "builtin-mlfco": {
+              "bytes": 3642540,
+              "bytes_beyond_largest_reader": 3278286,
+              "max_readers": 10,
+              "paths": 1,
+              "paths_with_multiple_readers": 1,
+              "positive_reads": 71,
+              "process_path_pairs": 10
+            },
+            "library-mlfci": {
+              "bytes": 14431882,
+              "bytes_beyond_largest_reader": 10618752,
+              "max_readers": 9,
+              "paths": 9,
+              "paths_with_multiple_readers": 7,
+              "positive_reads": 293,
+              "process_path_pairs": 40
+            },
+            "library-mlfco": {
+              "bytes": 64607626,
+              "bytes_beyond_largest_reader": 41337543,
+              "max_readers": 9,
+              "paths": 9,
+              "paths_with_multiple_readers": 7,
+              "positive_reads": 607,
+              "process_path_pairs": 40
+            }
+          },
+          "package_report_sha256": "4f166744ca7a23746a4fdc6bea3abed2ab702a80d6f284aa0b0ab88b02a7fd91",
+          "query_groups": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "tracked_tasks": 571
+        },
+        "warm": {
+          "archive_sha256": "6a938330b38c5b71dbb22a53097e9fa94a8565fa38d0037e286b4aae8d160b7e",
+          "checked_crates": 0,
+          "compiler_processes": 2,
+          "compiler_tasks": 4,
+          "groups": {},
+          "package_report_sha256": "0434cab187bce29338bbdd50778ae6a73c5313fdb8e2587aac5d817bdaa133eb",
+          "query_groups": {
+            "group_count": 8081,
+            "inferred_groups": 0,
+            "reused_groups": 8081
+          },
+          "tracked_tasks": 75
+        }
+      },
+      "producer_source": "b29b72678a80b4e54b40b87b128bfdec57ccddc9",
+      "product_sha256": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+    },
+    "native": {
+      "compiler_sha256": "529e4120a744ad65387b33ee1f9f87559cec7ac1c979973022d7ed2b3d5ba652",
+      "manager_sha256": "0e42960d765155a6c64138c8fadf469afc616b7e8118ec968262e9afc46d4d4e",
+      "phases": {
+        "cold": {
+          "archive_sha256": "c050f4511a5274b5e537ee553216ca0c4cd8e67ed0644cfb161598361ec129fb",
+          "checked_crates": 10,
+          "compiler_processes": 12,
+          "compiler_tasks": 12,
+          "groups": {
+            "builtin-mlfci": {
+              "bytes": 625880,
+              "bytes_beyond_largest_reader": 563292,
+              "max_readers": 10,
+              "paths": 1,
+              "paths_with_multiple_readers": 1,
+              "positive_reads": 53,
+              "process_path_pairs": 10
+            },
+            "builtin-mlfco": {
+              "bytes": 3642540,
+              "bytes_beyond_largest_reader": 3278286,
+              "max_readers": 10,
+              "paths": 1,
+              "paths_with_multiple_readers": 1,
+              "positive_reads": 71,
+              "process_path_pairs": 10
+            },
+            "library-mlfci": {
+              "bytes": 14431882,
+              "bytes_beyond_largest_reader": 10618752,
+              "max_readers": 9,
+              "paths": 9,
+              "paths_with_multiple_readers": 7,
+              "positive_reads": 293,
+              "process_path_pairs": 40
+            },
+            "library-mlfco": {
+              "bytes": 64607626,
+              "bytes_beyond_largest_reader": 41337543,
+              "max_readers": 9,
+              "paths": 9,
+              "paths_with_multiple_readers": 7,
+              "positive_reads": 607,
+              "process_path_pairs": 40
+            }
+          },
+          "package_report_sha256": "329a337efe64d272b4cb36271580cb5f42d72728e8efaaa05218d94d3ba56210",
+          "query_groups": {
+            "group_count": 8081,
+            "inferred_groups": 8081,
+            "reused_groups": 0
+          },
+          "tracked_tasks": 558
+        },
+        "warm": {
+          "archive_sha256": "1016e1ba92e09de42763701856a9b392c8c56b70d08aede61bfd6dc52ee015a4",
+          "checked_crates": 0,
+          "compiler_processes": 2,
+          "compiler_tasks": 2,
+          "groups": {},
+          "package_report_sha256": "a87dd465b8c8f75099441d31e6d803c513cfdcc6cc71ded1c326eaf13ef08f03",
+          "query_groups": {
+            "group_count": 8081,
+            "inferred_groups": 0,
+            "reused_groups": 8081
+          },
+          "tracked_tasks": 72
+        }
+      },
+      "producer_source": "b29b72678a80b4e54b40b87b128bfdec57ccddc9",
+      "product_sha256": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+    }
+  },
+  "scope": "Diagnostic Linux strace file-descriptor reads in independently executed GHC-hosted and MLF-generated compiler children. Byte counts are positive syscall returns. They do not measure device reads, decoding, retained memory, or speed.",
+  "source_bytes": 7534126,
+  "source_modules": 108,
+  "split": {
+    "cpu": 5,
+    "jobs": 1,
+    "link": "native",
+    "schedule": "split"
+  }
+}

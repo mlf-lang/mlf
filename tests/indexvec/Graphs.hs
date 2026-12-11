@@ -1,7 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main where
 
-import Control.Exception (ErrorCall, displayException, evaluate, try)
+import Control.Exception (bracket, ErrorCall, displayException, evaluate, try)
+import qualified System.Directory as SavedFile
+import qualified System.IO as SavedIO
 import Control.Monad (filterM, forM_, unless)
 import Data.Bits (testBit)
 import Data.List (intercalate, isInfixOf, nub, sort)
@@ -10,6 +12,8 @@ import Data.Maybe (listToMaybe)
 import qualified Data.Set as Set
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as Structure
+import qualified Bootstrap.LLVM.Library as NominalABI
+import qualified Bootstrap.X.Checked as NominalChecked
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.BuiltinPreludeLiteral as BuiltinLiteral
 import qualified Bootstrap.Constraint as C
@@ -4609,6 +4613,40 @@ evidenceScopeChecks = do
         (pair 3 (frame [] $ site 4 101 70) (site 5 100 60))
   check "each solved wanted selects from its lexical terms and its own module"
     [(2,80),(4,70),(5,80)] (solved scopedTree)
+  -- A speculative decline has its own constructor. Ordinary proof errors
+  -- remain ordinary even when rendered with exactly the decline's message.
+  let asTerms terms = [(g,H.unpack (Pretty.prettyTerm term)) | (g,term) <- IntMap.toList terms]
+      observed result = case result of
+        T.Left why -> Left (Just (H.unpack why))
+        T.Right terms -> Right (asTerms terms)
+      withGoal goal = Elaborate.TypeContext graph (IntMap.singleton 0 goal)
+        (IntMap.fromList [(g,[]) | g <- [1..5]]) I.empty
+      attempt render goal expression ground =
+        case Elaborate.resolveWithinHandling render ImportedRoot.NonGroundLocalEvidence
+          ground (withGoal goal) ds M.empty expression of
+          T.Left ImportedRoot.NonGroundLocalEvidence -> Left Nothing
+          T.Left (ImportedRoot.FileImportFailure why) -> Left (Just (H.unpack why))
+          T.Right terms -> Right (asTerms terms)
+      v n = T.XVar (T.XTyVar n)
+      goals = [(score int,True),(score bool,True),(T.XArrow int bool,True),
+               (T.XApply (T.XCon "Score" []) int,True),(score T.XBot,False)] ++
+        [(g,False) | n <- [4,13,47],
+         g <- [score (v n),T.XArrow int (v n),T.XApply (T.XCon "Score" []) (v n),
+               T.XForall (T.XTyVar n) T.XBot (v n)]]
+      noCandidates = T.Typed 1 (T.FScopedEvidence (T.ResolvedCandidateEnvironment 100 []))
+      wantedSites = [site 2 100 60,noCandidates,scopedTree]
+  forM_ goals $ \(goal,isGround) -> forM_ wantedSites $ \expression ->
+    forM_ [False,True] $ \ground -> do
+      let ordinary = observed (Elaborate.resolveWithinIn (withGoal goal) ds M.empty expression)
+          expected = if ground && not isGround then Left Nothing else ordinary
+          legacy = if ground && not isGround then Left (Just (H.unpack Elaborate.nonGroundEvidenceMessage)) else ordinary
+      check "a proved non-ground wanted declines only in a ground-only trial" expected
+        (attempt ImportedRoot.FileImportFailure goal expression ground)
+      check "the public resolver keeps its original proof or exact diagnostic" legacy
+        (observed (Elaborate.resolveWithinUsing ground (withGoal goal) ds M.empty expression))
+  check "ordinary failures cannot be confused with a local trial decline"
+    (Left (Just (H.unpack Elaborate.nonGroundEvidenceMessage)))
+    (attempt (\_ -> ImportedRoot.FileImportFailure Elaborate.nonGroundEvidenceMessage) (score int) noCandidates True)
   check "a token from another resolution cannot reuse an earlier authority"
     [(2,90)] (solved (site 2 100 90))
   check "unselected ill-scoped candidate still fails independent proof verification" True
@@ -4895,7 +4933,194 @@ identifierTailChecks = do
   check "identifier accepts upper ASCII with tail" True (Data.identifier (const True) (H.literal "Type_1'"))
   check "identifier rejects empty" False (Data.identifier (const True) (H.literal ""))
 
+-- Check the previous two-pass manifest route, including which error wins
+-- when an incorrect profile and a malformed body occur together.
+manifestSyntaxChecks = do
+  let shared = "-- mlf:syntax shared-haskell-v1\n"
+      extensions = "{-# LANGUAGE " ++ intercalate ", " (map H.unpack Lexer.sharedExtensions) ++ " #-}\n"
+      headers = ["","-- mlf:syntax legacy-emlf-v1\n","-- mlf:syntax mlf-haskell-v1\n",
+                 shared,shared ++ extensions,shared ++ shared ++ extensions,
+                 "-- mlf:syntax mlf-haskell-v1\n{-# LANGUAGE Unsupported #-}\n"]
+      bodies = ["module M where {}\n","module M where { x = 1 }\n","module M where { x = }\n",
+                "module M where { x = \"a\\\n  \\b\" }\n","module M where { x = \"\\x\" }\n",
+                "module M where {}\n-- mlf:syntax legacy-emlf-v1\n","module Prelude where {}\n",
+                "module MLF.Primitive where {}\n","module M where { import A; y = A.x }\n"]
+  forM_ ["M.hs","M.emlf"] $ \file ->
+    forM_ ["","legacy-emlf-v1","mlf-haskell-v1","shared-haskell-v1"] $ \expected ->
+      forM_ [H.literal (h ++ b) | h <- headers, b <- bodies] $ \src -> do
+        let before = case Lexer.sourceSyntax file src of
+              T.Left why -> T.Left why
+              T.Right syntax
+                | expected == "" || expected == Lexer.sourceSyntaxName syntax ->
+                    Parser.parseModuleSelectedInPackage "main" syntax file src
+                | otherwise -> T.Left (H.literal (H.unpack file ++ ": source-syntax does not match source marker"))
+            after = Parser.parseModuleCheckingSyntax "main"
+              (Parser.AssertSourceSyntax (P.matchSourceSyntax expected file)) file src
+        case (before,after) of
+          (T.Left e,T.Left f) -> check "manifest diagnostic precedence" (H.unpack e) (H.unpack f)
+          (T.Right a,T.Right b) -> check "manifest syntax tree" True (Equality.eqSourceModuleBits a b)
+          _ -> fail ("manifest profile changed acceptance: " ++ H.unpack src)
+
+-- A source reread must still observe changes to the contents, owner and
+-- syntax declaration. The budget counts UTF-8 bytes across distinct paths.
+savedModuleChecks :: IO ()
+savedModuleChecks = do
+  let record path text = P.ParsedModule (H.literal text) T.LegacyEmlfV1
+        (P.Module "Example" "pkg" (H.literal path) [])
+      summarize (bytes,rows) = (bytes,M.size rows)
+      first = P.rememberModule 2 (4,M.empty) (record "one" "é")
+      duplicate = P.rememberModule 2 first (record "one" "x")
+      second = P.rememberModule 2 duplicate (record "two" "ab")
+  check "source input budget uses UTF-8" (2,1) (summarize first)
+  check "repeated path keeps its budget" (2,1) (summarize duplicate)
+  check "exact byte budget" (0,2) (summarize second)
+  check "input beyond the entry budget" (0,2) (summarize (P.rememberModule 2 second (record "three" "")))
+  check "input beyond the byte budget" (2,1) (summarize (P.rememberModule 5 first (record "three" "abc")))
+  temp <- SavedFile.getTemporaryDirectory
+  bracket (do
+      (path,h) <- SavedIO.openTempFile temp "mlf-module-reads.emlf"
+      SavedIO.hClose h
+      pure path) SavedFile.removeFile $ \path -> do
+    let file = H.literal path
+        describe row = let m = P.parsedModule row in
+          (H.unpack (P.moduleName m),H.unpack (P.moduleOwner m),map H.unpack (P.moduleImports m))
+        readOne rows owner = P.readModuleUsing rows "" (H.literal owner) file
+    writeFile path "module Example where { import First; x = 1 }\n"
+    saved <- readOne M.empty "pkg"
+    let (_,rows) = P.rememberModule 2 (1024,M.empty) saved
+    same <- readOne rows "pkg"
+    check "unchanged target metadata" ("Example","pkg",["First"]) (describe same)
+    owner <- readOne rows "other"
+    check "metadata for another owner" ("Example","other",["First"]) (describe owner)
+    writeFile path "module Changed where { import Other; x = 2 }\n"
+    changed <- readOne rows "pkg"
+    check "changed contents read from the same path" ("Changed","pkg",["Other"]) (describe changed)
+
+-- Load two graphs in one process using the same path, owner and modification
+-- time. Each graph must retain only the source observed by its own read.
+graphRereadChecks :: IO ()
+graphRereadChecks = do
+  temp <- SavedFile.getTemporaryDirectory
+  bracket (do
+      (p,h) <- SavedIO.openTempFile temp "mlf-package-reread"
+      SavedIO.hClose h
+      pure p) SavedFile.removeFile $ \reserved -> do
+    let dir = reserved ++ ".d"
+        path f = dir ++ "/" ++ f
+        files = map path ["mlf-package.json","Main.emlf","Helper.emlf"]
+        cleanup _ = do
+          present <- filterM SavedFile.doesFileExist files
+          mapM_ SavedFile.removeFile present
+          SavedFile.removeDirectory dir
+    bracket (SavedFile.createDirectory dir) cleanup $ \_ -> do
+      let [manifest,entry,helper] = files
+          source n = "module Helper where { v = " ++ show (n :: Int) ++ " }\n"
+          observed graph =
+            [(H.unpack contents,H.unpack (P.moduleOwner m),map H.unpack (P.moduleImports m))
+            | (_,P.ParsedModule contents _ m) <- M.toList (P.parsedTargets graph),
+              H.unpack (P.moduleName m) == "Helper"]
+      writeFile manifest "{\"format\":1,\"name\":\"reread\",\"version\":\"0.3.0\",\"dependencies\":{},\"library\":{\"modules\":{}},\"executables\":{\"probe\":{\"main\":\"Main.emlf\",\"modules\":{\"Helper\":\"Helper.emlf\"}}}}"
+      writeFile entry "module Main where { import Helper; main = v }\n"
+      writeFile helper (source 1)
+      stamp <- SavedFile.getModificationTime helper
+      first <- P.load (H.literal manifest)
+      writeFile helper (source 2)
+      SavedFile.setModificationTime helper stamp
+      second <- P.load (H.literal manifest)
+      admitted <- P.admitPackages (P.parsedTargets first) (P.packages first)
+      check "changed validation inputs cannot enter the final records"
+        [(source 2,"reread",[])] (observed admitted)
+      check "a new graph observes a same-size same-time file change"
+        [(source 2,"reread",[])] (observed second)
+      check "an earlier graph retains its own exact source"
+        [(source 1,"reread",[])] (observed first)
+
+ownedDeclarationUseChecks :: IO ()
+ownedDeclarationUseChecks = do
+  let x = T.XName 3 "x"
+      y = T.XName 11 "bound"
+      var = T.XEVar x
+      unit = Optimize.indexUses var
+      base = Optimize.indexUses (T.XEApp var var)
+      zero = Optimize.indexUses (T.XEInt 0)
+      start = Optimize.beginStats base
+  forM_ [0,1,2,3] $ \weight ->
+    forM_ [zero,unit,base] $ \rhs ->
+      forM_ [x,y] $ \name -> do
+        let state = Optimize.updateStats 41 weight rhs start
+        check "compiler-owned use classification agrees at both rewrite thresholds"
+          (min 2 (Optimize.statsCount state name)) (Optimize.indexedSpineUseClass state name)
+  let raw = Optimize.updateStats 41 (-1) unit start
+      previous = IntMap.singleton 11 (Optimize.StableRhs var
+        (Optimize.IndexedUses var (IntMap.singleton 3 (Optimize.UseCount x (-1))) Optimize.UseLeaf))
+      ((hit,cache),seed) = Optimize.runFresh (Optimize.normalizeStableRhs previous IntMap.empty y var) 387
+  check "raw signed spine counts contribute to public queries" 1 (Optimize.statsCount raw x)
+  check "externally supplied cached declarations keep their original use information"
+    (-1,1,387) (Optimize.useCount x hit,IntMap.size cache,seed)
+
+resolvedGraphTraversalChecks :: IO ()
+resolvedGraphTraversalChecks = forM_ [-37,0,41] $ \start -> do
+  let root = start
+      leaf = start+1
+      alias = start+2
+      relay = start+3
+      dangling = start+4
+      absent = start+17
+      graph = Graph.mkGraph (IntMap.fromList
+        [(root,T.Node (T.GArr leaf leaf) T.Nothing T.Flexible),
+         (leaf,T.Node T.GBot (T.Just root) T.Rigid)])
+        (IntMap.fromList [(alias,relay),(relay,leaf),(dangling,absent)]) (start+18)
+      missing key = "missing graph node " ++ show key
+  case Graph.require graph dangling of
+    T.Left msg -> unless (H.unpack msg == missing dangling) (fail "requested missing alias")
+    _ -> fail "missing alias admitted"
+  case Graph.kindVisit graph I.empty IntMap.empty dangling of
+    T.Left msg -> unless (H.unpack msg == missing absent) (fail "resolved missing kind identity")
+    _ -> fail "missing kind admitted"
+  case Graph.kindVisit graph (I.singleton leaf) (IntMap.singleton leaf T.Star) alias of
+    T.Right (T.Star,_) -> pure ()
+    _ -> fail "cached representative lost precedence"
+  let (seen,order) = Graph.orderedVisitReverse graph (I.empty,[start+100]) root
+  unless (I.toAscList seen == [root,leaf] && order == [root,leaf,start+100]) (fail "shared-child traversal order")
+  unless (Graph.underBinderStep graph root (T.Just alias) &&
+          Graph.underBinderStep graph absent (T.Just dangling)) (fail "resolved binder traversal")
+  broken <- try (evaluate (Graph.underBinderStep graph root (T.Just dangling))) :: IO (Either H.HostError Bool)
+  case broken of
+    Left (H.HostError msg) -> unless (msg == missing dangling) (fail "original missing binder identity")
+    Right _ -> fail "missing binder accepted"
+
+-- The checked body and the declared layout can be valid independently
+-- while disagreeing on the set of nominal datatypes.
+checkedNominalAdmissionChecks :: IO ()
+checkedNominalAdmissionChecks = do
+  let alpha = T.DataDecl "AlphaCensus" [] [T.ConstructorDecl "MkAlphaCensus" []]
+      zeta = T.DataDecl "ZetaCensus" [] [T.ConstructorDecl "MkZetaCensus" [T.Applied "Int" []]]
+      declarations = [zeta,alpha]
+      identity = H.literal (replicate 64 'a')
+      admit specs checked = case NominalABI.prepareLayout identity [] specs of
+        T.Left reason -> fail (H.unpack reason)
+        T.Right layout -> return (case NominalABI.closedCrateTypes layout checked of
+          T.Left reason -> Left (H.unpack reason)
+          T.Right () -> Right ())
+  case NominalChecked.check (T.XWithData declarations (T.XIntTerm 7)) of
+    T.Left reason -> fail (H.unpack reason)
+    T.Right checked -> do
+      complete <- admit declarations checked
+      onlyAlpha <- admit [alpha] checked
+      neither <- admit [] checked
+      check "complete nominal layout admits a checked crate" (Right ()) complete
+      check "missing nominal declaration is identified"
+        (Left "native crate uses an undeclared nominal type: ZetaCensus") onlyAlpha
+      check "first missing nominal name is sorted"
+        (Left "native crate uses an undeclared nominal type: AlphaCensus") neither
+
 main = do
+  checkedNominalAdmissionChecks
+  resolvedGraphTraversalChecks
+  ownedDeclarationUseChecks
+  graphRereadChecks
+  savedModuleChecks
+  manifestSyntaxChecks
   extendedDeclarationRows
   OptimizationCrates.run
   IdentityBoundChecks.run

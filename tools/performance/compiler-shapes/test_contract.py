@@ -1453,6 +1453,22 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(positive['expected_stdout'], ['-99\n', '-11\n', '37\n', '85\n', '-99\n'])
         self.assertEqual(Path(positive['source']).read_text().count('a <- readPiece left'), 8)
 
+    def test_local_checked_predecessor_chain(self):
+        family = 'local_checked_predecessors'
+        zero, positive = self.matched_cases(family)
+        for case in (zero, positive):
+            n = case['size']
+            source = Path(case['source']).read_text()
+            self.assertIn('previous0 x = x;', source)
+            self.assertEqual(source.count(':: Int -> Int;\nprevious'), n + 1)
+            links = re.findall(r'previous(\d+) x = let \{ local y = previous(\d+) y \} in addInt \(local x\) 1;', source)
+            self.assertEqual([(int(i), int(j)) for i, j in links],
+                             [(i, i - 1) for i in range(1, n + 1)])
+            self.assertIn(f'entry x = previous{n} x;', source)
+            self.assertEqual(case['expected_stdout'], [f'{x+n}\n' for x in case['inputs']])
+        self.assertEqual(generate.expected(family, 1, 2**63 - 1), -(2**63))
+        self.assertEqual(generate.expected(family, 0, -(2**63)), -(2**63))
+
     def test_production_endpoint_keeps_ordinary_crate_stages(self):
         args = (Path('/bin/emlf'), Path('/spec'), Path('/out'))
         self.assertEqual(worker.mlf_commands('crate-bootstrap-production-v1', *args),

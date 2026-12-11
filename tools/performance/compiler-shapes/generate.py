@@ -315,6 +315,13 @@ walk depth value = if ltInt depth 1 then value else walk (subInt depth 1) (addIn
         declarations = ''.join(workers)
         expression = balanced([f'(left{i} 2 {actuals})' for i in range(n)],
                               lambda a, b: f'(addInt {a} {b})') if n else '0'
+    elif family == 'local_checked_predecessors':
+        rows = ['previous0 :: Int -> Int;', 'previous0 x = x;']
+        for i in range(1, n + 1):
+            rows += [f'previous{i} :: Int -> Int;',
+                     f'previous{i} x = let {{ local y = previous{i-1} y }} in addInt (local x) 1;']
+        declarations = '\n'.join(rows) + '\n'
+        expression = f'previous{n} x'
     elif family == 'class_declaration_reservations':
         declarations = '''data Token = Token Int;
 class Score a where { score :: a -> Int };
@@ -1354,6 +1361,8 @@ def expected(family, n, x):
     """Closed-form specifications; no compiled results or generated helpers used."""
     if family == 'shared_profile_comments':
         return x
+    if family == 'local_checked_predecessors':
+        return (x + n + 2**63) % 2**64 - 2**63
     if family == 'imported_closed_functions':
         return n * (x + 512 * (x - 2))
     if family == 'imported_primitive_functions':

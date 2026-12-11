@@ -224,13 +224,31 @@ module Bootstrap.Parser where {
   parseModuleWithProfileInPackage :: String -> SourceSyntax -> String -> String -> Either String SourceModule;
   parseModuleWithProfileInPackage sourcePackage syntax = parseSourceModule sourcePackage (Just syntax);
   parseModuleSelectedInPackage = parseModuleWithProfileInPackage;
-  parseSourceModule sourcePackage requested file source =
+  data ModuleSyntaxCheck =
+    RequestedSyntax (Maybe SourceSyntax) |
+    AssertSourceSyntax (SourceSyntax -> Either String ());
+  parseSourceModule sourcePackage requested =
+    parseModuleCheckingSyntax sourcePackage (RequestedSyntax requested);
+  parseModuleCheckingSyntax :: String -> ModuleSyntaxCheck -> String -> String -> Either String SourceModule;
+  parseModuleCheckingSyntax sourcePackage policy file source =
     do {
-      -- Layout scans the selected source and checks late directives here.
-      syntax <- selectSourcePrologue file source;
-      case requested of {
-        Nothing -> Right ();
-        Just expected -> checkSelectedProfile expected syntax file
+      syntax <- case policy of {
+        -- Ordinary parsing leaves late non-shared directives to layout.
+        RequestedSyntax requested -> do {
+          actual <- selectSourcePrologue file source;
+          case requested of {
+            Nothing -> Right ();
+            Just expected -> checkSelectedProfile expected actual file
+          };
+          Right actual
+        };
+        -- A manifest assertion must see all misplaced directives before a
+        -- mismatch. Keep the validated profile for layout and parsing.
+        AssertSourceSyntax check -> do {
+          actual <- sourceSyntax file source;
+          check actual;
+          Right actual
+        }
       };
       tokens <- layoutTokensWithProfile syntax True file source;
       result <- runParserWithProfileInPackage sourcePackage syntax

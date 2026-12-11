@@ -1,0 +1,4625 @@
+{
+  "source_commit": "4868cbe88b4553d00b022d5fe333ae800eb1bfed",
+  "source_tree_projection": "e1593e3611448a12c5629c8a92dcb79095e22106",
+  "issues": [
+    67,
+    226
+  ],
+  "cpu": 5,
+  "jobs": 1,
+  "scope": "GHC 9.14.1 hosted evaluated source-call wrappers on the 25-module checked mlf-crates action and the retained library LLVM action. Optimizer usesName wraps a nested IntMap operation. Compare ordinary map calls by excluding the usesName column.",
+  "producer": "aed487d69cc8d2450ece1cca5aea85a04a757382d6c70d38ea9f70aeae151895",
+  "diagnostic_producers": [
+    "b3bc70d15cb0168373d5d1c6eb0f9a6017d26f5143d9c9ef0b84a3ea13e6b845",
+    "000537cd26d4ee3b3284cd16d4d64a43e4588d967de377973cf243a284a0148d"
+  ],
+  "counter_sources": {
+    "c": "7427e83cd3d112450982cf73a504c45e0c56190273292c83c717cfb0f1c0820b",
+    "haskell": "0d0eb450a2517badf69aa55970de0e65f9167f74707701f669684a2d106d92c5",
+    "module_candidates": 33
+  },
+  "total_by_operation": {
+    "checked": {
+      "findWithDefault": 9439736,
+      "get": 4521252,
+      "lookup": 49037280,
+      "member": 3560040,
+      "notMember": 1234588,
+      "usesName": 0
+    },
+    "emit": {
+      "findWithDefault": 2102174,
+      "get": 187571,
+      "lookup": 5413689,
+      "member": 4183832,
+      "notMember": 0,
+      "usesName": 3495432
+    }
+  },
+  "site_columns": [
+    "id",
+    "line",
+    "operation",
+    "checked_evaluations",
+    "llvm_evaluations"
+  ],
+  "modules": {
+    "libraries/mlf-crates/Bootstrap/ArtifactStructure.hs": {
+      "git_blob": "c391c78828855dd4f0608bc2b3ac9cd99763bf42",
+      "compiled": true,
+      "source": "7b1fe48e4838da04c89fdfbcf3badb07c58b4003a0106e5f79ce6bb1d23b44d8",
+      "overlay": "ebf08c797ecee88d9af5318a5aa276436237bdd36cf5adf61fa54f27cd85133b",
+      "sites": [
+        [
+          0,
+          1351,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          1,
+          1351,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          2,
+          1361,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          3,
+          1361,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          4,
+          1429,
+          "get",
+          0,
+          0
+        ],
+        [
+          5,
+          1442,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          6,
+          1455,
+          "get",
+          0,
+          0
+        ],
+        [
+          7,
+          1491,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          8,
+          1500,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          9,
+          1561,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          10,
+          1625,
+          "lookup",
+          92723,
+          1625867
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/Bitstream.hs": {
+      "git_blob": "28c938880dfea729fb1838ac6d6d263c269059e1",
+      "compiled": true,
+      "source": "36085f6a975060d49d4a33ae39dabb4a4c2fe5fec67be568662f21378268f620",
+      "overlay": "d29629a525bce7492b0d7f8e3ecff486bf58aed40bcee63f981461bc2e9894fb",
+      "sites": [
+        [
+          11,
+          663,
+          "lookup",
+          379811,
+          0
+        ],
+        [
+          12,
+          1776,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          13,
+          1839,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          14,
+          1885,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          15,
+          1923,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          16,
+          1992,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          17,
+          2066,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          18,
+          2083,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          19,
+          2129,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          20,
+          2151,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          21,
+          2165,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          22,
+          2322,
+          "lookup",
+          74150,
+          49392
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/CrateArtifact.hs": {
+      "git_blob": "d288c53f475412de87be4f9f30e6ce3c30d43fbc",
+      "compiled": true,
+      "source": "0ceefac109e39312c592ef3c9122d9adcea75ec09d78224015a8cfb457d5b11f",
+      "overlay": "74030e402a32552ff49a4db7790a23dbdb009c87e4077c88f76b071b42b65caf",
+      "sites": [
+        [
+          23,
+          1476,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          24,
+          4740,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          25,
+          4837,
+          "lookup",
+          0,
+          58805
+        ],
+        [
+          26,
+          4848,
+          "member",
+          0,
+          2926
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/CrateGraph.hs": {
+      "git_blob": "b713e98137049954d00fb41e7aaedc44abc593cb",
+      "compiled": true,
+      "source": "62922a6da021018bf2247a57a8e74a403b35e742464973838a0581aa5ae9c4d4",
+      "overlay": "6ee2e34415e5ca2491d385f5d668be37a50d3467ee7b508ddc7b916848a1218c",
+      "sites": [
+        [
+          27,
+          51,
+          "lookup",
+          1618,
+          0
+        ],
+        [
+          28,
+          567,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          29,
+          586,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          30,
+          696,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          31,
+          723,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          32,
+          746,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          33,
+          815,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          34,
+          826,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/CrateQuery.hs": {
+      "git_blob": "579d287992346b15770a54b8c8b3df5b9f8801da",
+      "compiled": true,
+      "source": "034c95de814b09822798f742c8b08a2d17ff953a0338ba34c6c687f6822c759f",
+      "overlay": "0b94d5ef5a8110da51873df8b47bac37f0bccac8b6a77695e8c6e4a1facce024",
+      "sites": [
+        [
+          35,
+          691,
+          "lookup",
+          97,
+          0
+        ],
+        [
+          36,
+          700,
+          "lookup",
+          22251,
+          0
+        ],
+        [
+          37,
+          703,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          38,
+          881,
+          "lookup",
+          376,
+          0
+        ],
+        [
+          39,
+          932,
+          "lookup",
+          95660,
+          0
+        ],
+        [
+          40,
+          979,
+          "lookup",
+          47440,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/CrateSession.hs": {
+      "git_blob": "e5adcc79b5e024567565fcc126ab6f14c0813dd1",
+      "compiled": true,
+      "source": "2dbed57cfb8b29784c41bf6f2333342d2d8a06215439d8b1f4fcd6d3fd0cd510",
+      "overlay": "a0caac7da4558f9bebf6b6bbb4bdb685ee8dff057505971e82c25ba05b9b04f1",
+      "sites": [
+        [
+          41,
+          571,
+          "member",
+          0,
+          0
+        ],
+        [
+          42,
+          695,
+          "member",
+          0,
+          0
+        ],
+        [
+          43,
+          696,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          44,
+          723,
+          "member",
+          0,
+          0
+        ],
+        [
+          45,
+          723,
+          "get",
+          0,
+          0
+        ],
+        [
+          46,
+          750,
+          "member",
+          0,
+          0
+        ],
+        [
+          47,
+          879,
+          "member",
+          0,
+          0
+        ],
+        [
+          48,
+          900,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          49,
+          905,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          50,
+          954,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          51,
+          969,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          52,
+          979,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          53,
+          1033,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          54,
+          1050,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          55,
+          1081,
+          "get",
+          0,
+          0
+        ],
+        [
+          56,
+          1135,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          57,
+          1137,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          58,
+          1153,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          59,
+          1167,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          60,
+          1171,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          61,
+          1208,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          62,
+          1212,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          63,
+          1240,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          64,
+          1244,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          65,
+          1272,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          66,
+          1276,
+          "notMember",
+          0,
+          0
+        ],
+        [
+          67,
+          1308,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          68,
+          1312,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          69,
+          1328,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          70,
+          1331,
+          "member",
+          0,
+          0
+        ],
+        [
+          71,
+          1332,
+          "get",
+          0,
+          0
+        ],
+        [
+          72,
+          1373,
+          "member",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/ImportedRoot.hs": {
+      "git_blob": "124568aac7afce8a8c5486aa58f4942b2dfd10cd",
+      "compiled": true,
+      "source": "55777697f1c398ea133f2c1a1449e3b6c81498101453f6fe358c07a5cac999a6",
+      "overlay": "9d3160d0742e490801f43d0aadfc93011138794a4e831e922e17232ee9d3e0f0",
+      "sites": [
+        [
+          73,
+          154,
+          "lookup",
+          46137,
+          0
+        ],
+        [
+          74,
+          179,
+          "member",
+          25350,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/InferenceUnit.hs": {
+      "git_blob": "923f53fa2839b7afb931b5f642d6bd005c947232",
+      "compiled": true,
+      "source": "b554b3de6dec6e0d9ff298e33d84e14e92110db0773331c4285ab17d5f1f2358",
+      "overlay": "533c233f4cbb65e8cafbe801ae64ee4b5392ebeed4ce4c8e98280d31374da79e",
+      "sites": [
+        [
+          75,
+          514,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          76,
+          732,
+          "lookup",
+          226,
+          0
+        ],
+        [
+          77,
+          812,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          78,
+          816,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          79,
+          891,
+          "lookup",
+          401226,
+          0
+        ],
+        [
+          80,
+          932,
+          "findWithDefault",
+          8649,
+          0
+        ],
+        [
+          81,
+          933,
+          "findWithDefault",
+          8649,
+          0
+        ],
+        [
+          82,
+          1450,
+          "findWithDefault",
+          6303,
+          0
+        ],
+        [
+          83,
+          1593,
+          "lookup",
+          31000,
+          0
+        ],
+        [
+          84,
+          1665,
+          "lookup",
+          3,
+          0
+        ],
+        [
+          85,
+          2376,
+          "lookup",
+          5,
+          0
+        ],
+        [
+          86,
+          2396,
+          "lookup",
+          204,
+          0
+        ],
+        [
+          87,
+          2510,
+          "lookup",
+          217,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/NativeCrate.hs": {
+      "git_blob": "604fec99c324d9cfc63f8e515013c1e8bc0ac34a",
+      "compiled": true,
+      "source": "3dab9dc6f16d14ac9e7edc809b92c511758c0e33d09218eaf2f44b079c91e803",
+      "overlay": "e26e039a9bcd8bdb5ad4eb91e96255d1ba8e483c474e34d253364b350335f123",
+      "sites": [
+        [
+          88,
+          195,
+          "lookup",
+          0,
+          1111
+        ],
+        [
+          89,
+          278,
+          "lookup",
+          0,
+          32832
+        ],
+        [
+          90,
+          321,
+          "lookup",
+          0,
+          114902
+        ],
+        [
+          91,
+          330,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          92,
+          456,
+          "lookup",
+          0,
+          14961
+        ],
+        [
+          93,
+          463,
+          "lookup",
+          0,
+          16788
+        ],
+        [
+          94,
+          495,
+          "lookup",
+          0,
+          45044
+        ],
+        [
+          95,
+          504,
+          "lookup",
+          0,
+          2046
+        ],
+        [
+          96,
+          507,
+          "lookup",
+          0,
+          3956
+        ],
+        [
+          97,
+          623,
+          "lookup",
+          0,
+          2441
+        ],
+        [
+          98,
+          970,
+          "lookup",
+          0,
+          18622
+        ],
+        [
+          99,
+          1056,
+          "lookup",
+          0,
+          14
+        ],
+        [
+          100,
+          1063,
+          "lookup",
+          0,
+          11
+        ],
+        [
+          101,
+          1127,
+          "lookup",
+          0,
+          553
+        ],
+        [
+          102,
+          1273,
+          "findWithDefault",
+          0,
+          20307
+        ],
+        [
+          103,
+          1310,
+          "findWithDefault",
+          0,
+          2926
+        ],
+        [
+          104,
+          1395,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          105,
+          1399,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          106,
+          1525,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          107,
+          1682,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/OpenFragment.hs": {
+      "git_blob": "1c1ed67918aa4a421dab4bcfa313e0f400ac3c17",
+      "compiled": true,
+      "source": "d03d6415dc749c665ad0ab8efb45a13412cd477e37de6c0de0e229fc44933d1d",
+      "overlay": "6de460dd43c4465ff8c6900fc2de64630df1237e106564e407f95080c4a117c0",
+      "sites": [
+        [
+          108,
+          130,
+          "lookup",
+          1348,
+          0
+        ],
+        [
+          109,
+          136,
+          "lookup",
+          13524,
+          0
+        ],
+        [
+          110,
+          166,
+          "lookup",
+          1403,
+          0
+        ],
+        [
+          111,
+          428,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          112,
+          428,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          113,
+          503,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          114,
+          667,
+          "get",
+          0,
+          129843
+        ],
+        [
+          115,
+          668,
+          "get",
+          0,
+          57728
+        ],
+        [
+          116,
+          685,
+          "get",
+          0,
+          0
+        ],
+        [
+          117,
+          685,
+          "get",
+          0,
+          0
+        ],
+        [
+          118,
+          686,
+          "get",
+          0,
+          0
+        ],
+        [
+          119,
+          686,
+          "get",
+          0,
+          0
+        ],
+        [
+          120,
+          722,
+          "get",
+          0,
+          0
+        ],
+        [
+          121,
+          892,
+          "lookup",
+          0,
+          22927
+        ],
+        [
+          122,
+          1334,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/QueryGraph.hs": {
+      "git_blob": "d59e47bd3f9b7999c656d9619d015d383a2c0466",
+      "compiled": true,
+      "source": "0ac1abc9b1b579c5aaa49170123c88bc4511f377f0564d79e8867b71264b19d3",
+      "overlay": "bc7ec64aa497fd9787a04b56a582acf886a3c5301cc153f9425c0aa5d854b860",
+      "sites": [
+        [
+          123,
+          446,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/Separate.hs": {
+      "git_blob": "b12cc1d075d685ecc8304d7880a460f5cc4809f5",
+      "compiled": true,
+      "source": "863f4c8f402b4eca85e2d1555d2b871be85770698c08e0d0335d088d2205a697",
+      "overlay": "03e6d6782d0a9f7932d00c49a4adec1a6e112023cef42b153bb4ae0c76a4597d",
+      "sites": [
+        [
+          124,
+          595,
+          "findWithDefault",
+          168946,
+          0
+        ],
+        [
+          125,
+          1677,
+          "findWithDefault",
+          0,
+          9299
+        ],
+        [
+          126,
+          1694,
+          "findWithDefault",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-crates/Bootstrap/SourceInference.hs": {
+      "git_blob": "30332978a0f0c530335027b174f1e454280eaed1",
+      "compiled": true,
+      "source": "b8846217228174b44d489546ac0e322be18f3c02c09e21f3e55786b4ed90de6a",
+      "overlay": "190f27453411ca5fa39ab9c2b1c8a224a2d4caa756e3573b6868f05ca14ab2c9",
+      "sites": [
+        [
+          127,
+          629,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          128,
+          652,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          129,
+          652,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          130,
+          659,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          131,
+          659,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-foundation/Bootstrap/Regex.hs": {
+      "git_blob": "e0b2106a2dbd72ac9008b7108486ce7f52616275",
+      "compiled": false,
+      "source": "016cda4d5a9cd2ed0161976ab4150d74c1b2843cb6a5a046aef72eccc1945b0d",
+      "overlay": "0b7d9ea49f227bb1681d9571102b0e9ed5c7845cd2ef5c5e5b74d67f53e8ddc0",
+      "sites": [
+        [
+          132,
+          383,
+          "get",
+          0,
+          0
+        ],
+        [
+          133,
+          623,
+          "get",
+          0,
+          0
+        ],
+        [
+          134,
+          631,
+          "get",
+          0,
+          0
+        ],
+        [
+          135,
+          662,
+          "get",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-frontend/Bootstrap/Dependency.hs": {
+      "git_blob": "36eef258b5fb9ae8f1e924d47bf6fc8a74dff37c",
+      "compiled": true,
+      "source": "3ee0669e2ba76fcbe0ba128bc784c468423be2e196ab2bf052e34a01c6a65c6d",
+      "overlay": "ee7d1e144a842cbfb24449015983ebb1adef3f0b940fb6622c89cbd1b177dfa7",
+      "sites": [
+        [
+          136,
+          161,
+          "lookup",
+          37439,
+          0
+        ],
+        [
+          137,
+          162,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          138,
+          634,
+          "lookup",
+          10,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-frontend/Bootstrap/Lexer.hs": {
+      "git_blob": "82fe0622348b70d67a4b1b4082ab69e093b07678",
+      "compiled": true,
+      "source": "67dd8726f8a5d321668944d46e6abdcd07b7ff4984950996e3ba5ef84c2e405e",
+      "overlay": "c562c5e255e4cbac9d1900df867e9fada73d20f17c6fba545277e03a7484a98d",
+      "sites": [
+        [
+          139,
+          261,
+          "lookup",
+          149906,
+          42111
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/ClassDemand.hs": {
+      "git_blob": "447f8911b5d6867d5dea5ab8e3bd587fcfca0835",
+      "compiled": true,
+      "source": "264fc41db3c834e362ae1d846b8fb2078500df7877b57135d652e4a555c5c90d",
+      "overlay": "eb1d325fbcafe5e9b0837573b0dd5ee4edd96b02c23527ecbefa4d4ee6639dd1",
+      "sites": [
+        [
+          140,
+          93,
+          "lookup",
+          879743,
+          203
+        ],
+        [
+          141,
+          118,
+          "lookup",
+          153,
+          0
+        ],
+        [
+          142,
+          120,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          143,
+          213,
+          "get",
+          382143,
+          0
+        ],
+        [
+          144,
+          246,
+          "get",
+          0,
+          0
+        ],
+        [
+          145,
+          259,
+          "findWithDefault",
+          62092,
+          0
+        ],
+        [
+          146,
+          260,
+          "lookup",
+          62092,
+          0
+        ],
+        [
+          147,
+          270,
+          "get",
+          5814,
+          0
+        ],
+        [
+          148,
+          271,
+          "get",
+          5814,
+          0
+        ],
+        [
+          149,
+          296,
+          "get",
+          0,
+          0
+        ],
+        [
+          150,
+          297,
+          "get",
+          0,
+          0
+        ],
+        [
+          151,
+          321,
+          "get",
+          0,
+          0
+        ],
+        [
+          152,
+          333,
+          "get",
+          0,
+          0
+        ],
+        [
+          153,
+          347,
+          "get",
+          9173,
+          0
+        ],
+        [
+          154,
+          391,
+          "get",
+          768,
+          0
+        ],
+        [
+          155,
+          396,
+          "get",
+          9469,
+          0
+        ],
+        [
+          156,
+          397,
+          "member",
+          9561,
+          0
+        ],
+        [
+          157,
+          398,
+          "get",
+          2672,
+          0
+        ],
+        [
+          158,
+          399,
+          "get",
+          552,
+          0
+        ],
+        [
+          159,
+          404,
+          "get",
+          768,
+          0
+        ],
+        [
+          160,
+          426,
+          "lookup",
+          22333,
+          0
+        ],
+        [
+          161,
+          427,
+          "get",
+          6889,
+          0
+        ],
+        [
+          162,
+          471,
+          "get",
+          121496,
+          0
+        ],
+        [
+          163,
+          472,
+          "get",
+          9587,
+          0
+        ],
+        [
+          164,
+          475,
+          "get",
+          789,
+          0
+        ],
+        [
+          165,
+          488,
+          "get",
+          79112,
+          0
+        ],
+        [
+          166,
+          490,
+          "get",
+          79112,
+          0
+        ],
+        [
+          167,
+          497,
+          "get",
+          78912,
+          0
+        ],
+        [
+          168,
+          532,
+          "get",
+          17585,
+          0
+        ],
+        [
+          169,
+          557,
+          "get",
+          0,
+          0
+        ],
+        [
+          170,
+          576,
+          "get",
+          1269,
+          0
+        ],
+        [
+          171,
+          577,
+          "get",
+          17996,
+          0
+        ],
+        [
+          172,
+          578,
+          "get",
+          2179,
+          0
+        ],
+        [
+          173,
+          579,
+          "get",
+          775,
+          0
+        ],
+        [
+          174,
+          579,
+          "get",
+          775,
+          0
+        ],
+        [
+          175,
+          583,
+          "get",
+          13827,
+          0
+        ],
+        [
+          176,
+          584,
+          "get",
+          13827,
+          0
+        ],
+        [
+          177,
+          585,
+          "get",
+          13570,
+          0
+        ],
+        [
+          178,
+          591,
+          "get",
+          213,
+          0
+        ],
+        [
+          179,
+          592,
+          "get",
+          1780,
+          0
+        ],
+        [
+          180,
+          604,
+          "member",
+          3800,
+          0
+        ],
+        [
+          181,
+          605,
+          "get",
+          3602,
+          0
+        ],
+        [
+          182,
+          612,
+          "get",
+          19,
+          0
+        ],
+        [
+          183,
+          615,
+          "get",
+          19,
+          0
+        ],
+        [
+          184,
+          618,
+          "lookup",
+          329,
+          0
+        ],
+        [
+          185,
+          619,
+          "get",
+          220,
+          0
+        ],
+        [
+          186,
+          628,
+          "get",
+          153,
+          0
+        ],
+        [
+          187,
+          638,
+          "get",
+          20,
+          0
+        ],
+        [
+          188,
+          650,
+          "get",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/Classes.hs": {
+      "git_blob": "b1ab472ce01ebdf94d945580c0a2c85ba27979dc",
+      "compiled": true,
+      "source": "4a6b356077015b572bc3cfddb45e7813ca81711c587644cbea9906319114f1e9",
+      "overlay": "83706ceffc90bc1141544d2be23617980eb6f49d7a209fb9444ed57893b5a2b2",
+      "sites": [
+        [
+          189,
+          628,
+          "member",
+          3,
+          0
+        ],
+        [
+          190,
+          630,
+          "lookup",
+          3,
+          0
+        ],
+        [
+          191,
+          656,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          192,
+          690,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          193,
+          789,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          194,
+          802,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          195,
+          985,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          196,
+          997,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          197,
+          1004,
+          "member",
+          3,
+          0
+        ],
+        [
+          198,
+          2226,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          199,
+          2723,
+          "lookup",
+          23509,
+          0
+        ],
+        [
+          200,
+          2847,
+          "findWithDefault",
+          1,
+          0
+        ],
+        [
+          201,
+          2942,
+          "notMember",
+          30210,
+          0
+        ],
+        [
+          202,
+          2948,
+          "lookup",
+          898,
+          0
+        ],
+        [
+          203,
+          2950,
+          "lookup",
+          3307,
+          0
+        ],
+        [
+          204,
+          2955,
+          "findWithDefault",
+          889,
+          0
+        ],
+        [
+          205,
+          2968,
+          "lookup",
+          10285,
+          0
+        ],
+        [
+          206,
+          3113,
+          "lookup",
+          34812,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/Constraint.hs": {
+      "git_blob": "e03f4e67a0a867bb2e68585c643a7881b47d4dd2",
+      "compiled": true,
+      "source": "833934174d5ece90ec1667f174aa82a022230c8ab33ca45e83177fa3b1a3c4b7",
+      "overlay": "743c9ae926b33785a59923dcd45b9cd71c5f0bfe94a020d800d77e2586237509",
+      "sites": [
+        [
+          207,
+          457,
+          "lookup",
+          67,
+          0
+        ],
+        [
+          208,
+          477,
+          "lookup",
+          23669,
+          0
+        ],
+        [
+          209,
+          1604,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          210,
+          2326,
+          "lookup",
+          1035,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/Elaborate.hs": {
+      "git_blob": "c05032affb4e496f5eda7cab1173e57bc7fdb6e6",
+      "compiled": true,
+      "source": "5671d66d6fc72487bee341e67121822a87a74d21a37e5a5b2bb706b8bb7e44bd",
+      "overlay": "7510cd6f663aa9d0c15b5eb102a63f02fc517578252316447d8ddce7e06a8991",
+      "sites": [
+        [
+          211,
+          97,
+          "notMember",
+          10729,
+          0
+        ],
+        [
+          212,
+          100,
+          "notMember",
+          0,
+          0
+        ],
+        [
+          213,
+          108,
+          "get",
+          7055,
+          0
+        ],
+        [
+          214,
+          115,
+          "get",
+          6218,
+          0
+        ],
+        [
+          215,
+          120,
+          "get",
+          10729,
+          0
+        ],
+        [
+          216,
+          153,
+          "get",
+          8405,
+          0
+        ],
+        [
+          217,
+          202,
+          "findWithDefault",
+          57280,
+          0
+        ],
+        [
+          218,
+          202,
+          "findWithDefault",
+          47480,
+          0
+        ],
+        [
+          219,
+          203,
+          "notMember",
+          613642,
+          0
+        ],
+        [
+          220,
+          213,
+          "findWithDefault",
+          11430,
+          0
+        ],
+        [
+          221,
+          215,
+          "get",
+          3250,
+          0
+        ],
+        [
+          222,
+          230,
+          "get",
+          13716,
+          0
+        ],
+        [
+          223,
+          233,
+          "findWithDefault",
+          1157540,
+          0
+        ],
+        [
+          224,
+          321,
+          "member",
+          33647,
+          0
+        ],
+        [
+          225,
+          348,
+          "member",
+          0,
+          0
+        ],
+        [
+          226,
+          526,
+          "findWithDefault",
+          33647,
+          0
+        ],
+        [
+          227,
+          540,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          228,
+          603,
+          "lookup",
+          1079,
+          0
+        ],
+        [
+          229,
+          726,
+          "lookup",
+          1035,
+          0
+        ],
+        [
+          230,
+          923,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          231,
+          933,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          232,
+          960,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          233,
+          973,
+          "member",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/Graph.hs": {
+      "git_blob": "334d79dd79e2d9458b136e0aaece766c9df201de",
+      "compiled": true,
+      "source": "1a10e774bc0d660ecb2dce7435b2e02b1d63a7ab33cb5c819e4a03f37f3332a0",
+      "overlay": "d910fbf513af0f29bdaee769ca5917709823bd954f3ea56e8e863cba574ba62a",
+      "sites": [
+        [
+          385,
+          308,
+          "lookup",
+          25424582,
+          0
+        ],
+        [
+          386,
+          318,
+          "lookup",
+          9651938,
+          0
+        ],
+        [
+          387,
+          326,
+          "lookup",
+          1560420,
+          0
+        ],
+        [
+          388,
+          394,
+          "lookup",
+          968761,
+          0
+        ],
+        [
+          389,
+          534,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          390,
+          542,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          391,
+          547,
+          "lookup",
+          534,
+          0
+        ],
+        [
+          392,
+          604,
+          "lookup",
+          620,
+          0
+        ],
+        [
+          393,
+          641,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          394,
+          642,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          395,
+          678,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          396,
+          705,
+          "member",
+          0,
+          0
+        ],
+        [
+          397,
+          720,
+          "lookup",
+          203597,
+          0
+        ],
+        [
+          398,
+          723,
+          "lookup",
+          168150,
+          0
+        ],
+        [
+          399,
+          1142,
+          "lookup",
+          56235,
+          0
+        ],
+        [
+          400,
+          1145,
+          "lookup",
+          56235,
+          0
+        ],
+        [
+          401,
+          1345,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          402,
+          1379,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          403,
+          1384,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          404,
+          1417,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          405,
+          1420,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          406,
+          1430,
+          "get",
+          0,
+          0
+        ],
+        [
+          407,
+          1471,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          408,
+          1484,
+          "get",
+          235,
+          0
+        ],
+        [
+          409,
+          1487,
+          "get",
+          235,
+          0
+        ],
+        [
+          410,
+          1493,
+          "findWithDefault",
+          25,
+          0
+        ],
+        [
+          411,
+          1502,
+          "get",
+          25,
+          0
+        ],
+        [
+          412,
+          1513,
+          "findWithDefault",
+          121,
+          0
+        ],
+        [
+          413,
+          1514,
+          "findWithDefault",
+          141,
+          0
+        ],
+        [
+          414,
+          1515,
+          "get",
+          46,
+          0
+        ],
+        [
+          415,
+          1516,
+          "get",
+          66,
+          0
+        ],
+        [
+          416,
+          2183,
+          "findWithDefault",
+          14923,
+          0
+        ],
+        [
+          417,
+          2195,
+          "get",
+          1251,
+          0
+        ],
+        [
+          418,
+          2220,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          419,
+          2234,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          420,
+          2257,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          421,
+          2258,
+          "get",
+          0,
+          0
+        ],
+        [
+          422,
+          2266,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          423,
+          2274,
+          "lookup",
+          843220,
+          0
+        ],
+        [
+          424,
+          2289,
+          "lookup",
+          222852,
+          0
+        ],
+        [
+          425,
+          2307,
+          "lookup",
+          228,
+          0
+        ],
+        [
+          426,
+          2391,
+          "findWithDefault",
+          1451483,
+          0
+        ],
+        [
+          427,
+          2404,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          428,
+          2405,
+          "get",
+          0,
+          0
+        ],
+        [
+          429,
+          2457,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          430,
+          2482,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          431,
+          2492,
+          "get",
+          0,
+          0
+        ],
+        [
+          432,
+          2493,
+          "get",
+          0,
+          0
+        ],
+        [
+          433,
+          2504,
+          "lookup",
+          84586,
+          0
+        ],
+        [
+          434,
+          2511,
+          "lookup",
+          624097,
+          0
+        ],
+        [
+          435,
+          2520,
+          "member",
+          824263,
+          0
+        ],
+        [
+          436,
+          2548,
+          "get",
+          86297,
+          0
+        ],
+        [
+          437,
+          2550,
+          "get",
+          52181,
+          0
+        ],
+        [
+          438,
+          2558,
+          "get",
+          52181,
+          0
+        ],
+        [
+          439,
+          2613,
+          "member",
+          262,
+          0
+        ],
+        [
+          440,
+          2614,
+          "member",
+          262,
+          0
+        ],
+        [
+          441,
+          2615,
+          "notMember",
+          262,
+          0
+        ],
+        [
+          442,
+          2615,
+          "notMember",
+          262,
+          0
+        ],
+        [
+          443,
+          2655,
+          "notMember",
+          262,
+          0
+        ],
+        [
+          444,
+          2655,
+          "notMember",
+          262,
+          0
+        ],
+        [
+          445,
+          2674,
+          "findWithDefault",
+          39574,
+          0
+        ],
+        [
+          446,
+          2680,
+          "findWithDefault",
+          262,
+          0
+        ],
+        [
+          447,
+          2711,
+          "member",
+          262,
+          0
+        ],
+        [
+          448,
+          2718,
+          "get",
+          39490,
+          0
+        ],
+        [
+          449,
+          2721,
+          "notMember",
+          39490,
+          0
+        ],
+        [
+          450,
+          2721,
+          "notMember",
+          39490,
+          0
+        ],
+        [
+          451,
+          2732,
+          "member",
+          8616,
+          0
+        ],
+        [
+          452,
+          2806,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          453,
+          2823,
+          "get",
+          0,
+          0
+        ],
+        [
+          454,
+          2825,
+          "notMember",
+          0,
+          0
+        ],
+        [
+          455,
+          2825,
+          "notMember",
+          0,
+          0
+        ],
+        [
+          456,
+          2834,
+          "member",
+          0,
+          0
+        ],
+        [
+          457,
+          2890,
+          "get",
+          0,
+          0
+        ],
+        [
+          458,
+          2901,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          459,
+          3001,
+          "lookup",
+          191808,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/Graph/IndexStore.hs": {
+      "git_blob": "29bc685de0a6cbd210cb2b475c5fa5ebd694e743",
+      "compiled": true,
+      "source": "34bd191f60df38d6bd0229d360d6afbba5e32652f5a43de58b7ec912d5c3be41",
+      "overlay": "61e6744afed8a1f31bc750232a4f3879b94bd2a7d42256556236d091c2833d71",
+      "sites": [
+        [
+          234,
+          80,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          235,
+          107,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          236,
+          137,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          237,
+          156,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/Graph/ScopeIndex.hs": {
+      "git_blob": "d62a60f51eae702b5c0e7208d44abcefc4f4ac17",
+      "compiled": true,
+      "source": "bd8c51741aac1f1e97641deb0859370259acda5cfb20f40edfa600763d34ae90",
+      "overlay": "a1c777a3f7eb33fae7c9aeeee022625d0a3dc44c072d34654000e5db514ba9a7",
+      "sites": [
+        [
+          238,
+          16,
+          "findWithDefault",
+          223547,
+          0
+        ],
+        [
+          239,
+          27,
+          "get",
+          0,
+          0
+        ],
+        [
+          240,
+          35,
+          "get",
+          1093225,
+          0
+        ],
+        [
+          241,
+          61,
+          "findWithDefault",
+          222739,
+          0
+        ],
+        [
+          242,
+          121,
+          "lookup",
+          110209,
+          0
+        ],
+        [
+          243,
+          121,
+          "lookup",
+          110209,
+          0
+        ],
+        [
+          244,
+          130,
+          "lookup",
+          180097,
+          0
+        ],
+        [
+          245,
+          131,
+          "get",
+          36083,
+          0
+        ],
+        [
+          246,
+          136,
+          "get",
+          20490,
+          0
+        ],
+        [
+          247,
+          136,
+          "get",
+          144014,
+          0
+        ],
+        [
+          248,
+          147,
+          "get",
+          79910,
+          0
+        ],
+        [
+          249,
+          153,
+          "get",
+          55297,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-inference/Bootstrap/Graph/Solver.hs": {
+      "git_blob": "7b8891f29751f7f00fb1bb832e4ff2ba87bf01aa",
+      "compiled": true,
+      "source": "d63359fe463286be8fc9e58d0f8401e6be7d6409e862c63086615b53f462a4b8",
+      "overlay": "0e121c49caa98a77b955bc76fa06dc93c96a1b97880b735e37c85aa6dc12d419",
+      "sites": [
+        [
+          250,
+          144,
+          "member",
+          667939,
+          0
+        ],
+        [
+          251,
+          188,
+          "notMember",
+          165,
+          0
+        ],
+        [
+          252,
+          188,
+          "notMember",
+          165,
+          0
+        ],
+        [
+          253,
+          191,
+          "lookup",
+          165,
+          0
+        ],
+        [
+          254,
+          200,
+          "notMember",
+          30158,
+          0
+        ],
+        [
+          255,
+          220,
+          "lookup",
+          136067,
+          0
+        ],
+        [
+          256,
+          220,
+          "lookup",
+          4141,
+          0
+        ],
+        [
+          257,
+          232,
+          "lookup",
+          60316,
+          0
+        ],
+        [
+          258,
+          234,
+          "lookup",
+          59725,
+          0
+        ],
+        [
+          259,
+          271,
+          "lookup",
+          191308,
+          0
+        ],
+        [
+          260,
+          282,
+          "member",
+          6972,
+          0
+        ],
+        [
+          261,
+          287,
+          "lookup",
+          56312,
+          0
+        ],
+        [
+          262,
+          289,
+          "lookup",
+          55332,
+          0
+        ],
+        [
+          263,
+          291,
+          "get",
+          5985,
+          0
+        ],
+        [
+          264,
+          368,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          265,
+          388,
+          "findWithDefault",
+          1205827,
+          0
+        ],
+        [
+          266,
+          392,
+          "findWithDefault",
+          1192199,
+          0
+        ],
+        [
+          267,
+          490,
+          "get",
+          761371,
+          0
+        ],
+        [
+          268,
+          493,
+          "get",
+          0,
+          0
+        ],
+        [
+          269,
+          505,
+          "lookup",
+          126365,
+          0
+        ],
+        [
+          270,
+          511,
+          "findWithDefault",
+          126365,
+          0
+        ],
+        [
+          271,
+          564,
+          "member",
+          126365,
+          0
+        ],
+        [
+          272,
+          576,
+          "findWithDefault",
+          125776,
+          0
+        ],
+        [
+          273,
+          636,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          274,
+          650,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          275,
+          653,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          276,
+          678,
+          "member",
+          1279801,
+          0
+        ],
+        [
+          277,
+          680,
+          "lookup",
+          381806,
+          0
+        ],
+        [
+          278,
+          694,
+          "findWithDefault",
+          326509,
+          0
+        ],
+        [
+          279,
+          697,
+          "findWithDefault",
+          326509,
+          0
+        ],
+        [
+          280,
+          734,
+          "get",
+          0,
+          0
+        ],
+        [
+          281,
+          738,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          282,
+          763,
+          "lookup",
+          88954,
+          0
+        ],
+        [
+          283,
+          768,
+          "get",
+          29417,
+          0
+        ],
+        [
+          284,
+          782,
+          "lookup",
+          28244,
+          0
+        ],
+        [
+          285,
+          871,
+          "lookup",
+          29417,
+          0
+        ],
+        [
+          286,
+          877,
+          "get",
+          29417,
+          0
+        ],
+        [
+          287,
+          1049,
+          "member",
+          79910,
+          0
+        ],
+        [
+          288,
+          1049,
+          "get",
+          24613,
+          0
+        ],
+        [
+          289,
+          1082,
+          "member",
+          29417,
+          0
+        ],
+        [
+          290,
+          1155,
+          "member",
+          50493,
+          0
+        ],
+        [
+          291,
+          1159,
+          "findWithDefault",
+          50493,
+          0
+        ],
+        [
+          292,
+          1170,
+          "lookup",
+          50493,
+          0
+        ],
+        [
+          293,
+          1180,
+          "lookup",
+          273512,
+          0
+        ],
+        [
+          294,
+          1211,
+          "member",
+          64966,
+          0
+        ],
+        [
+          295,
+          1235,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          296,
+          1240,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          297,
+          1268,
+          "lookup",
+          242725,
+          0
+        ],
+        [
+          298,
+          1337,
+          "lookup",
+          9130,
+          0
+        ],
+        [
+          299,
+          1351,
+          "lookup",
+          5134,
+          0
+        ],
+        [
+          300,
+          1359,
+          "findWithDefault",
+          5134,
+          0
+        ],
+        [
+          301,
+          1361,
+          "lookup",
+          5134,
+          0
+        ],
+        [
+          302,
+          1417,
+          "member",
+          104390,
+          0
+        ],
+        [
+          303,
+          1420,
+          "member",
+          104125,
+          0
+        ],
+        [
+          304,
+          1423,
+          "member",
+          5435,
+          0
+        ],
+        [
+          305,
+          1424,
+          "member",
+          5435,
+          0
+        ],
+        [
+          306,
+          1427,
+          "get",
+          318075,
+          0
+        ],
+        [
+          307,
+          1471,
+          "lookup",
+          16080,
+          0
+        ],
+        [
+          308,
+          1475,
+          "lookup",
+          16080,
+          0
+        ],
+        [
+          309,
+          1481,
+          "findWithDefault",
+          13311,
+          0
+        ],
+        [
+          310,
+          1504,
+          "lookup",
+          13311,
+          0
+        ],
+        [
+          311,
+          1508,
+          "lookup",
+          7424,
+          0
+        ],
+        [
+          312,
+          1532,
+          "findWithDefault",
+          157047,
+          0
+        ],
+        [
+          313,
+          1536,
+          "notMember",
+          83259,
+          0
+        ],
+        [
+          314,
+          1540,
+          "findWithDefault",
+          6978,
+          0
+        ],
+        [
+          315,
+          1571,
+          "lookup",
+          18764,
+          0
+        ],
+        [
+          316,
+          1573,
+          "lookup",
+          18764,
+          0
+        ],
+        [
+          317,
+          1580,
+          "findWithDefault",
+          18764,
+          0
+        ],
+        [
+          318,
+          1582,
+          "findWithDefault",
+          18764,
+          0
+        ],
+        [
+          319,
+          1586,
+          "lookup",
+          18764,
+          0
+        ],
+        [
+          320,
+          1599,
+          "lookup",
+          381,
+          0
+        ],
+        [
+          321,
+          1601,
+          "lookup",
+          381,
+          0
+        ],
+        [
+          322,
+          1617,
+          "lookup",
+          301,
+          0
+        ],
+        [
+          323,
+          1621,
+          "lookup",
+          301,
+          0
+        ],
+        [
+          324,
+          1630,
+          "findWithDefault",
+          301,
+          0
+        ],
+        [
+          325,
+          1631,
+          "findWithDefault",
+          301,
+          0
+        ],
+        [
+          326,
+          1668,
+          "lookup",
+          41661,
+          0
+        ],
+        [
+          327,
+          1670,
+          "lookup",
+          34888,
+          0
+        ],
+        [
+          328,
+          1672,
+          "lookup",
+          34888,
+          0
+        ],
+        [
+          329,
+          1697,
+          "lookup",
+          7958,
+          0
+        ],
+        [
+          330,
+          1701,
+          "lookup",
+          7958,
+          0
+        ],
+        [
+          331,
+          1716,
+          "findWithDefault",
+          5402,
+          0
+        ],
+        [
+          332,
+          1719,
+          "member",
+          5183,
+          0
+        ],
+        [
+          333,
+          1720,
+          "get",
+          2732,
+          0
+        ],
+        [
+          334,
+          1730,
+          "get",
+          381,
+          0
+        ],
+        [
+          335,
+          1787,
+          "lookup",
+          550918,
+          0
+        ],
+        [
+          336,
+          1807,
+          "lookup",
+          136454,
+          0
+        ],
+        [
+          337,
+          1824,
+          "lookup",
+          45923,
+          0
+        ],
+        [
+          338,
+          1858,
+          "get",
+          321873,
+          0
+        ],
+        [
+          339,
+          1911,
+          "findWithDefault",
+          68894,
+          0
+        ],
+        [
+          340,
+          1913,
+          "findWithDefault",
+          76,
+          0
+        ],
+        [
+          341,
+          1971,
+          "lookup",
+          68672,
+          0
+        ],
+        [
+          342,
+          1974,
+          "lookup",
+          68672,
+          0
+        ],
+        [
+          343,
+          2005,
+          "lookup",
+          977,
+          0
+        ],
+        [
+          344,
+          2017,
+          "lookup",
+          109171,
+          0
+        ],
+        [
+          345,
+          2069,
+          "lookup",
+          86297,
+          0
+        ],
+        [
+          346,
+          2074,
+          "lookup",
+          86297,
+          0
+        ],
+        [
+          347,
+          2102,
+          "lookup",
+          86297,
+          0
+        ],
+        [
+          348,
+          2118,
+          "lookup",
+          139635,
+          0
+        ],
+        [
+          349,
+          2121,
+          "lookup",
+          116918,
+          0
+        ],
+        [
+          350,
+          2123,
+          "lookup",
+          116918,
+          0
+        ],
+        [
+          351,
+          2176,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          352,
+          2181,
+          "get",
+          0,
+          0
+        ],
+        [
+          353,
+          2206,
+          "member",
+          0,
+          0
+        ],
+        [
+          354,
+          2207,
+          "get",
+          0,
+          0
+        ],
+        [
+          355,
+          2216,
+          "member",
+          0,
+          0
+        ],
+        [
+          356,
+          2319,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          357,
+          2430,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          358,
+          2453,
+          "findWithDefault",
+          151843,
+          0
+        ],
+        [
+          359,
+          2455,
+          "findWithDefault",
+          1109502,
+          0
+        ],
+        [
+          360,
+          2467,
+          "findWithDefault",
+          862674,
+          0
+        ],
+        [
+          361,
+          2480,
+          "lookup",
+          1085469,
+          0
+        ],
+        [
+          362,
+          2539,
+          "member",
+          123580,
+          0
+        ],
+        [
+          363,
+          2539,
+          "get",
+          165852,
+          0
+        ],
+        [
+          364,
+          2544,
+          "findWithDefault",
+          352,
+          0
+        ],
+        [
+          365,
+          2545,
+          "findWithDefault",
+          352,
+          0
+        ],
+        [
+          366,
+          2552,
+          "notMember",
+          196809,
+          0
+        ],
+        [
+          367,
+          2568,
+          "lookup",
+          240420,
+          0
+        ],
+        [
+          368,
+          2580,
+          "lookup",
+          303686,
+          0
+        ],
+        [
+          369,
+          2589,
+          "notMember",
+          189423,
+          0
+        ],
+        [
+          370,
+          2594,
+          "get",
+          137898,
+          0
+        ],
+        [
+          371,
+          2603,
+          "lookup",
+          539080,
+          0
+        ],
+        [
+          372,
+          2605,
+          "lookup",
+          293791,
+          0
+        ],
+        [
+          373,
+          2676,
+          "findWithDefault",
+          150176,
+          0
+        ],
+        [
+          374,
+          2692,
+          "get",
+          29515,
+          0
+        ],
+        [
+          375,
+          2701,
+          "findWithDefault",
+          114,
+          0
+        ],
+        [
+          376,
+          2703,
+          "get",
+          114,
+          0
+        ],
+        [
+          377,
+          2719,
+          "findWithDefault",
+          176,
+          0
+        ],
+        [
+          378,
+          2720,
+          "findWithDefault",
+          176,
+          0
+        ],
+        [
+          379,
+          2766,
+          "member",
+          0,
+          0
+        ],
+        [
+          380,
+          2803,
+          "notMember",
+          0,
+          0
+        ],
+        [
+          381,
+          2805,
+          "member",
+          0,
+          0
+        ],
+        [
+          382,
+          2842,
+          "get",
+          34237,
+          0
+        ],
+        [
+          383,
+          2885,
+          "get",
+          34237,
+          0
+        ],
+        [
+          384,
+          2886,
+          "get",
+          34237,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-interpreter/Bootstrap/Runtime.hs": {
+      "git_blob": "99871f0156a0da0a3a919bfaa5044e977bc6dea1",
+      "compiled": true,
+      "source": "2be3cad77010050e6f7a58c3fe591d20490ee17d70e93bfd986503d634f2484e",
+      "overlay": "5878efccbd0f5afb0883f7f28c8d0e45ef68c8f627cadfeb651587e1fff28717",
+      "sites": [
+        [
+          460,
+          286,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          461,
+          809,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          462,
+          901,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          463,
+          1324,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          464,
+          1333,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          465,
+          1338,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-llvm/Bootstrap/LLVM/Analysis.hs": {
+      "git_blob": "78e2328cc60626ffbab784063dcfb53882075809",
+      "compiled": true,
+      "source": "ce9025c41526bff2baf10efaf66ac6c91a84cd04c3941e5c7a83fb214f7209d9",
+      "overlay": "1910572ea497831a0cebbcb491c2d6c3ba4fb317a7239b2690d4bd3985ebd113",
+      "sites": [
+        [
+          466,
+          597,
+          "lookup",
+          0,
+          2698
+        ]
+      ]
+    },
+    "libraries/mlf-llvm/Bootstrap/LLVM/Build.hs": {
+      "git_blob": "ad922157dfea34de6d9cef8bf83c76cc0008c00f",
+      "compiled": true,
+      "source": "d7070135ced517384d078df9bfa9694ece2d7234af8e26a547d3dc38463948a9",
+      "overlay": "bb565bb9d866b6bd25160f3fdb02edac0cfa3342daaff871af179ad9ade0b31e",
+      "sites": [
+        [
+          467,
+          82,
+          "findWithDefault",
+          0,
+          19164
+        ],
+        [
+          468,
+          129,
+          "lookup",
+          0,
+          5801
+        ],
+        [
+          469,
+          134,
+          "lookup",
+          0,
+          4039
+        ],
+        [
+          470,
+          139,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          471,
+          144,
+          "lookup",
+          0,
+          23580
+        ],
+        [
+          472,
+          150,
+          "findWithDefault",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-llvm/Bootstrap/LLVM/Codegen.hs": {
+      "git_blob": "833e3cd4a5f26592a01263b11907478a34aa101f",
+      "compiled": true,
+      "source": "7b359ff1a5c2aecfad7f9143b2f65b2f97680dbd23f4fddd180df6d7361e9288",
+      "overlay": "299e033be86e522d800646364d8be795afca09bae5ee5f0468b0976240f1737d",
+      "sites": [
+        [
+          473,
+          389,
+          "findWithDefault",
+          0,
+          81002
+        ],
+        [
+          474,
+          416,
+          "findWithDefault",
+          0,
+          3188
+        ],
+        [
+          475,
+          1586,
+          "findWithDefault",
+          0,
+          7004
+        ],
+        [
+          476,
+          1596,
+          "member",
+          0,
+          5421
+        ],
+        [
+          477,
+          1600,
+          "member",
+          0,
+          3502
+        ],
+        [
+          478,
+          1627,
+          "findWithDefault",
+          0,
+          707
+        ],
+        [
+          479,
+          1628,
+          "findWithDefault",
+          0,
+          532
+        ],
+        [
+          480,
+          1630,
+          "findWithDefault",
+          0,
+          1269
+        ],
+        [
+          481,
+          1631,
+          "findWithDefault",
+          0,
+          1016
+        ],
+        [
+          482,
+          1645,
+          "findWithDefault",
+          0,
+          385
+        ],
+        [
+          483,
+          1648,
+          "findWithDefault",
+          0,
+          385
+        ],
+        [
+          484,
+          1670,
+          "findWithDefault",
+          0,
+          3532
+        ],
+        [
+          485,
+          1670,
+          "findWithDefault",
+          0,
+          3484
+        ],
+        [
+          486,
+          2832,
+          "lookup",
+          0,
+          106578
+        ],
+        [
+          487,
+          3847,
+          "lookup",
+          0,
+          9173
+        ]
+      ]
+    },
+    "libraries/mlf-llvm/Bootstrap/LLVM/Library.hs": {
+      "git_blob": "f7c301c27207cdac5c441db4fe1299a5fd6bc4b0",
+      "compiled": true,
+      "source": "29e4291287b58ea24f678fde4af6bde2f1600acd01ad3874ac63c3841b628600",
+      "overlay": "3c3e59369db414336fc1324461953a7b648019e32c8367cab447969244a1d0cb",
+      "sites": [
+        [
+          488,
+          257,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          489,
+          478,
+          "lookup",
+          0,
+          662
+        ],
+        [
+          490,
+          497,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-llvm/Bootstrap/LLVM/Optimize.hs": {
+      "git_blob": "e17ce3d77e6f59b6d577483be4bcd8e8309320b7",
+      "compiled": true,
+      "source": "0150de46dad42d16b52400582193137cfec27f3cc8d7d604107fa8cd2e3ed613",
+      "overlay": "71ce3a5b40f1f32a3a8b821b417d18068a1063c62b84cbd5d7c6dca5d5ebb731",
+      "sites": [
+        [
+          491,
+          83,
+          "member",
+          0,
+          503524
+        ],
+        [
+          492,
+          240,
+          "findWithDefault",
+          0,
+          1579400
+        ],
+        [
+          493,
+          316,
+          "findWithDefault",
+          0,
+          363171
+        ],
+        [
+          494,
+          541,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          495,
+          559,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          496,
+          563,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          497,
+          656,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          498,
+          692,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          499,
+          702,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          500,
+          736,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          501,
+          739,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          502,
+          1007,
+          "lookup",
+          0,
+          77040
+        ],
+        [
+          503,
+          1087,
+          "lookup",
+          0,
+          2461440
+        ],
+        [
+          504,
+          1095,
+          "member",
+          0,
+          3495432
+        ],
+        [
+          505,
+          1243,
+          "usesName",
+          0,
+          1662113
+        ],
+        [
+          506,
+          1552,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          507,
+          1552,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          508,
+          1687,
+          "usesName",
+          0,
+          678
+        ],
+        [
+          509,
+          1695,
+          "usesName",
+          0,
+          6388
+        ],
+        [
+          510,
+          1714,
+          "usesName",
+          0,
+          209
+        ],
+        [
+          511,
+          1792,
+          "usesName",
+          0,
+          79397
+        ],
+        [
+          512,
+          1796,
+          "usesName",
+          0,
+          27
+        ],
+        [
+          513,
+          1855,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          514,
+          1998,
+          "usesName",
+          0,
+          384618
+        ],
+        [
+          515,
+          2019,
+          "usesName",
+          0,
+          1206043
+        ],
+        [
+          516,
+          2064,
+          "member",
+          0,
+          0
+        ],
+        [
+          517,
+          2121,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          518,
+          2233,
+          "usesName",
+          0,
+          16
+        ],
+        [
+          519,
+          2282,
+          "lookup",
+          0,
+          328546
+        ],
+        [
+          520,
+          2366,
+          "lookup",
+          0,
+          5476
+        ],
+        [
+          521,
+          2376,
+          "lookup",
+          0,
+          7304
+        ],
+        [
+          522,
+          2392,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          523,
+          2405,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          524,
+          2425,
+          "lookup",
+          0,
+          44898
+        ],
+        [
+          525,
+          2433,
+          "lookup",
+          0,
+          24775
+        ],
+        [
+          526,
+          2436,
+          "usesName",
+          0,
+          11425
+        ],
+        [
+          527,
+          2439,
+          "usesName",
+          0,
+          7021
+        ],
+        [
+          528,
+          2452,
+          "lookup",
+          0,
+          63756
+        ],
+        [
+          529,
+          2524,
+          "lookup",
+          0,
+          1
+        ],
+        [
+          530,
+          2701,
+          "usesName",
+          0,
+          20946
+        ],
+        [
+          531,
+          2715,
+          "usesName",
+          0,
+          116551
+        ],
+        [
+          532,
+          2998,
+          "usesName",
+          0,
+          0
+        ],
+        [
+          533,
+          3318,
+          "member",
+          0,
+          12851
+        ],
+        [
+          534,
+          3337,
+          "member",
+          0,
+          805
+        ],
+        [
+          535,
+          3360,
+          "lookup",
+          0,
+          3298
+        ],
+        [
+          536,
+          3390,
+          "lookup",
+          0,
+          2936
+        ],
+        [
+          537,
+          3426,
+          "lookup",
+          0,
+          46848
+        ],
+        [
+          538,
+          3572,
+          "lookup",
+          0,
+          27161
+        ],
+        [
+          539,
+          3692,
+          "member",
+          0,
+          145233
+        ],
+        [
+          540,
+          4026,
+          "lookup",
+          0,
+          5236
+        ],
+        [
+          541,
+          4175,
+          "lookup",
+          0,
+          16576
+        ],
+        [
+          542,
+          4429,
+          "lookup",
+          0,
+          17
+        ],
+        [
+          543,
+          4444,
+          "lookup",
+          0,
+          7858
+        ],
+        [
+          544,
+          4465,
+          "lookup",
+          0,
+          24992
+        ],
+        [
+          545,
+          4515,
+          "lookup",
+          0,
+          1
+        ],
+        [
+          546,
+          4516,
+          "lookup",
+          0,
+          0
+        ],
+        [
+          547,
+          4583,
+          "lookup",
+          0,
+          27
+        ],
+        [
+          548,
+          4645,
+          "lookup",
+          0,
+          6
+        ],
+        [
+          549,
+          4667,
+          "lookup",
+          0,
+          363
+        ],
+        [
+          550,
+          4684,
+          "lookup",
+          0,
+          8530
+        ],
+        [
+          551,
+          4701,
+          "lookup",
+          0,
+          37253
+        ]
+      ]
+    },
+    "libraries/mlf-llvm/Bootstrap/LLVM/RecursiveArguments.hs": {
+      "git_blob": "90caf3e5d7c3f00c5e9b8bfebfc663b26a5c2d81",
+      "compiled": true,
+      "source": "56a893dd03053f7295404e0b0907fc3aab5a13133a8bbeff1e8fb9fb81cdc63a",
+      "overlay": "5bd49e3dc6496d3aadc8d763aa67daaaf5ad12e5eb5e1ef14182e13733c8577d",
+      "sites": [
+        [
+          552,
+          50,
+          "findWithDefault",
+          0,
+          0
+        ],
+        [
+          553,
+          110,
+          "lookup",
+          0,
+          0
+        ]
+      ]
+    },
+    "libraries/mlf-llvm/Bootstrap/LLVM/Result.hs": {
+      "git_blob": "2c7c1d95ea5d28e22f21a965db4f0ae848dfdc87",
+      "compiled": true,
+      "source": "58b0960b6179868bd7558f1b7f299e1722211ec88594de71477091c63d5fd014",
+      "overlay": "a6347ef880f5a09f33984d2a80515b16778ee7267012337effa48eee4d22ff37",
+      "sites": [
+        [
+          554,
+          340,
+          "findWithDefault",
+          0,
+          1871
+        ],
+        [
+          555,
+          351,
+          "lookup",
+          0,
+          14234
+        ],
+        [
+          556,
+          370,
+          "member",
+          0,
+          14138
+        ],
+        [
+          557,
+          467,
+          "findWithDefault",
+          0,
+          3532
+        ]
+      ]
+    },
+    "libraries/mlf-xmlf/Bootstrap/X/Checked.hs": {
+      "git_blob": "28a6b8d2b320926dadb32a51e3a61a63c9e2f3fb",
+      "compiled": true,
+      "source": "3a22e65eed29f2b45b082e8dd98888e0beb937b3d4bbd6714887c6af7aef811f",
+      "overlay": "5571b6ff8015eae7e2ae925fd81da29f665fd2ac1f6a4abe39223be70c9bdf65",
+      "sites": [
+        [
+          558,
+          128,
+          "get",
+          0,
+          0
+        ]
+      ]
+    }
+  },
+  "checks": {
+    "checked_request": "23826cbffae9e1eca7eaaded880d5b95ecbdac03d3f50400626d841926179d21",
+    "checked_inputs": "d0d6edb305c679400204e1a5c8af292675fcc124df25e739d19736412a83d1dc",
+    "original": {
+      "checked": {
+        "mlfci": "bb4e511a98332d3e90332247601175942348514f0dd8c0426e2f40d0634f108c",
+        "mlfco": "fc671188d84b6f3884d1957f4117642256fe721d6edcabd00d0fcd85e692917e",
+        "queries": "cbc9a8f8fd5f7759227d2956009a9019d2734731f1f25eaa5279a6f02917150d"
+      },
+      "payloads": 3465,
+      "query_set_sha256": "b1f5aee2ec01b59cbbf1076c39c8024aab425d6477bc167f76a198ea5733e49d"
+    },
+    "repeated": {
+      "checked": {
+        "mlfci": "a3ee4175b7811484cf5cbc68aa550da793ae7a7d81eb9eab99e135c35400977c",
+        "mlfco": "fc671188d84b6f3884d1957f4117642256fe721d6edcabd00d0fcd85e692917e",
+        "queries": "cbc9a8f8fd5f7759227d2956009a9019d2734731f1f25eaa5279a6f02917150d"
+      },
+      "payloads": 3465,
+      "query_set_sha256": "b1f5aee2ec01b59cbbf1076c39c8024aab425d6477bc167f76a198ea5733e49d"
+    },
+    "location_round_trip": {
+      "origin": {
+        "interface": "a3ee4175b7811484cf5cbc68aa550da793ae7a7d81eb9eab99e135c35400977c",
+        "changes": [],
+        "identical_node_and_root_sections": true,
+        "changed_header_word_indices": []
+      },
+      "relocated": {
+        "interface": "a3ee4175b7811484cf5cbc68aa550da793ae7a7d81eb9eab99e135c35400977c",
+        "changes": [],
+        "identical_node_and_root_sections": true,
+        "changed_header_word_indices": []
+      },
+      "query": {
+        "interface": "a3ee4175b7811484cf5cbc68aa550da793ae7a7d81eb9eab99e135c35400977c",
+        "changes": [],
+        "identical_node_and_root_sections": true,
+        "changed_header_word_indices": []
+      },
+      "mirror": {
+        "interface": "4008c8ab3522219c3a0cf5fa56e721181a9eb88300e701b414d6898e57a710a5",
+        "changes": [
+          {
+            "index": 2,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/.queries/builtin-prelude/fe025670179c0d239fbbdcda28b115872f7afedc6b6673de6e0c5d5b48f5142e/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/other-imports/cache/.queries/builtin-prelude/fe025670179c0d239fbbdcda28b115872f7afedc6b6673de6e0c5d5b48f5142e/unit.mlfci"
+          },
+          {
+            "index": 5,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/d75d32ad7193cd0566da6839f349e06a932b33aec3e46c9ac3e729791bcb4a6c/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/other-imports/cache/d75d32ad7193cd0566da6839f349e06a932b33aec3e46c9ac3e729791bcb4a6c/unit.mlfci"
+          },
+          {
+            "index": 8,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/1a84e868a6ef6cd67d72869f90b9484d4968ae00037474822dd340ee8f46df73/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/other-imports/cache/1a84e868a6ef6cd67d72869f90b9484d4968ae00037474822dd340ee8f46df73/unit.mlfci"
+          },
+          {
+            "index": 11,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/bf5c41853bf97832277bb62c4ffb1bcd284cc751b0ac1acc335674311613dde9/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/other-imports/cache/bf5c41853bf97832277bb62c4ffb1bcd284cc751b0ac1acc335674311613dde9/unit.mlfci"
+          },
+          {
+            "index": 14,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/022cf6f09b89f672781e06483710714bb0d9f1a3c94cbe9518640f13f80d5917/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/other-imports/cache/022cf6f09b89f672781e06483710714bb0d9f1a3c94cbe9518640f13f80d5917/unit.mlfci"
+          },
+          {
+            "index": 17,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/583d8cee8e43a6dd73cf1a8fda27647e4c06a96acd89c624db10f51ced8a6cac/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/other-imports/cache/583d8cee8e43a6dd73cf1a8fda27647e4c06a96acd89c624db10f51ced8a6cac/unit.mlfci"
+          },
+          {
+            "index": 20,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/7a0a0d3f66cc1c9e2fab8966c72dbe7164c49a9c5b5245c0a8f56d21a5f8203e/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/other-imports/cache/7a0a0d3f66cc1c9e2fab8966c72dbe7164c49a9c5b5245c0a8f56d21a5f8203e/unit.mlfci"
+          }
+        ],
+        "identical_node_and_root_sections": true,
+        "changed_header_word_indices": [
+          4,
+          7,
+          9,
+          13,
+          17
+        ]
+      },
+      "different": {
+        "interface": "996723c4959d49da0505b78d040b2b4023569f114505eb3c440cb116b7382546",
+        "changes": [
+          {
+            "index": 2,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/.queries/builtin-prelude/fe025670179c0d239fbbdcda28b115872f7afedc6b6673de6e0c5d5b48f5142e/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/second-checked/imports/cache/.queries/builtin-prelude/fe025670179c0d239fbbdcda28b115872f7afedc6b6673de6e0c5d5b48f5142e/unit.mlfci"
+          },
+          {
+            "index": 5,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/d75d32ad7193cd0566da6839f349e06a932b33aec3e46c9ac3e729791bcb4a6c/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/second-checked/imports/cache/d75d32ad7193cd0566da6839f349e06a932b33aec3e46c9ac3e729791bcb4a6c/unit.mlfci"
+          },
+          {
+            "index": 8,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/1a84e868a6ef6cd67d72869f90b9484d4968ae00037474822dd340ee8f46df73/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/second-checked/imports/cache/1a84e868a6ef6cd67d72869f90b9484d4968ae00037474822dd340ee8f46df73/unit.mlfci"
+          },
+          {
+            "index": 11,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/bf5c41853bf97832277bb62c4ffb1bcd284cc751b0ac1acc335674311613dde9/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/second-checked/imports/cache/bf5c41853bf97832277bb62c4ffb1bcd284cc751b0ac1acc335674311613dde9/unit.mlfci"
+          },
+          {
+            "index": 14,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/022cf6f09b89f672781e06483710714bb0d9f1a3c94cbe9518640f13f80d5917/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/second-checked/imports/cache/022cf6f09b89f672781e06483710714bb0d9f1a3c94cbe9518640f13f80d5917/unit.mlfci"
+          },
+          {
+            "index": 17,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/583d8cee8e43a6dd73cf1a8fda27647e4c06a96acd89c624db10f51ced8a6cac/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/second-checked/imports/cache/583d8cee8e43a6dd73cf1a8fda27647e4c06a96acd89c624db10f51ced8a6cac/unit.mlfci"
+          },
+          {
+            "index": 20,
+            "before": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/checked/imports/cache/7a0a0d3f66cc1c9e2fab8966c72dbe7164c49a9c5b5245c0a8f56d21a5f8203e/unit.mlfci",
+            "after": "/dev/shm/mlf67-portable-read-sites-1unyx9ng/second-checked/imports/cache/7a0a0d3f66cc1c9e2fab8966c72dbe7164c49a9c5b5245c0a8f56d21a5f8203e/unit.mlfci"
+          }
+        ],
+        "identical_node_and_root_sections": true,
+        "changed_header_word_indices": [
+          4,
+          7,
+          9,
+          13,
+          17
+        ]
+      },
+      "returned": {
+        "interface": "a3ee4175b7811484cf5cbc68aa550da793ae7a7d81eb9eab99e135c35400977c",
+        "changes": [],
+        "identical_node_and_root_sections": true,
+        "changed_header_word_indices": []
+      }
+    },
+    "raw_counters": {
+      "checked": "0dc367921ff883d90aebd3655481296fb91470fdaa98f061061538950486b46e",
+      "llvm": "2f17802f69d11f9ca31b16a6ec3436bb1f431eedf9aec768a6424e6bdf195378"
+    },
+    "llvm": "8368babb69a20e789b45f23a2be1794e7ee7043492dfb7b0c0c0a905c5a62515",
+    "interface_contract": "fbaf88b3fb65c6c6b9c42fa3492e9c8b0351392f33fded4a98cee616b4fa700d",
+    "retained_request": "2523b717a0a8edc3d8dec57fec99bcffdfbba167f77be7b9a2ff619fcb67a751",
+    "checker_sha256": "f975f178809ba3175a7b7ee998defed1e565a343a411183ec848299085b93f45",
+    "replay_sha256": "4a18f9258a11928f2946ff0eaa50681f15500b707704f43de3b729e0cd823705",
+    "windows_source_sha256": "5ff4f0138a21f512a9f3aec12eb2036d4ae013abd51329108d17146afda24aae",
+    "overlay_tool": {
+      "published_sha256": "76162afbe591dec8a237208ffee5d8b4d9e336fb662a95c8c4a757331066fe55",
+      "test_sha256": "8f51535ec1616ef934b3f1a83f84d3c2b1ec93777f3409eb4948e26b2f631ee5",
+      "measured_sha256": "7b1b2395ac841c19892b7a0c1a5db53028c3a27f52f6b17c852efc73bdc3b948",
+      "windows_source": "5ff4f0138a21f512a9f3aec12eb2036d4ae013abd51329108d17146afda24aae",
+      "checks": {
+        "normal": "OK",
+        "optimized": "OK"
+      },
+      "sites": 559,
+      "modules": 33
+    }
+  },
+  "native_context": {
+    "scope": "Independent 199 Hz samples of complete native split builds. Unique emitted worker names are counted only within the top 70 recovered private function names per executable. Executable samples, recovered address ranges, and lexical-name matches have different denominators.",
+    "products": {
+      "emlf": "ea6117b29ba77c0d1d43fc7572eb2a2b7ee06f8a49c3a7e345fc7e601c989779",
+      "mlfpkg": "1ee8c3c5d9e10702314d34c16b6021635d9e72cba8e45ae8733102d0397228ae"
+    },
+    "matching_llvm": {
+      "library-prelude-mlf-foundation": "e0355897bb331ddb73dd39b720805fe31b1c0953f4284c6b9502eaf8c9af9f31",
+      "library-prelude-mlf-language-core": "dfb90b743bc4c096ad185f3a2cb7f4752cec64b030fa32aebb68d1e9076ac100",
+      "library-prelude-mlf-frontend": "2d3ae4b8c997e3be7d40868fbacbbeb2228f09761425639dc9fdaa8fe84ab7fe",
+      "library-prelude-mlf-xmlf": "5619c0cf277d55d5cf4eff4202ff00c58f16a753ef800668f88218fbf65a9364",
+      "library-prelude-mlf-inference": "38eba643c16e0e4fe6bb771b57671c4a94ed953397b5b04c945c3ddd65612a2c",
+      "library-prelude-mlf-llvm": "43122ac61488e950b0180a1b00b0743460a43d09be8e78cba48047e90b98a4d7",
+      "library-prelude-mlf-crates": "fb41f94743f06cc578431928879523b37f5b9a03084c20aed8ccfee2e101bffe",
+      "library-prelude-mlf-package-core": "19175f7747bd1bdbc952d72598578bbd171b014a10dc012352d1a8360abafcbd",
+      "library-prelude-mlf-interpreter": "17bb36ea5929e5b041906bd93b973ad37c0e73cfdbadcd5297f024e557a6643e",
+      "object-e-emlf": "ae141b51972b4723dbc8d78d46cd5c099fe2a1d6765cac405687a052f71d025d",
+      "object-e-mlfpkg": "25fd3faebadb287fd64fbdd6a13100d1c05cb3f3a761c77c2663ed3b6d127225"
+    },
+    "owners": {
+      "library-prelude-mlf-crates": {
+        "llvm": "fb41f94743f06cc578431928879523b37f5b9a03084c20aed8ccfee2e101bffe",
+        "object": "4ec6057962e6d26b7fea539d44e039ddfe06fc521cebe614a68d3923adee5045",
+        "log": "53b5f7fe92c1e47432d08720e44ca0bb02a614aec3904db97c3e8a2e453daeb4",
+        "raw": "7a6c4c519ec3455bdbb1c147eb80a77f7e1f91b292b009d3d7b035514cbaed47",
+        "unique_nonempty_ids": 3539
+      },
+      "library-prelude-mlf-foundation": {
+        "llvm": "e0355897bb331ddb73dd39b720805fe31b1c0953f4284c6b9502eaf8c9af9f31",
+        "object": "b884ab363c54fecc350f92022b64a6251a89bca74c15281b4288f827fc1f8e1f",
+        "log": "1fe7a68da128a8196bdc63988d0a057735c27a65c2ff40cd799b02504b77e7a4",
+        "raw": "41e919bf8924facdf383deef461cc67740c7eba9d4f47d9f665bcf706dd3d6bc",
+        "unique_nonempty_ids": 763
+      },
+      "library-prelude-mlf-frontend": {
+        "llvm": "2d3ae4b8c997e3be7d40868fbacbbeb2228f09761425639dc9fdaa8fe84ab7fe",
+        "object": "97b8bb560c52d7c7907430068a5ab9c57917676a50f0f5d4d44f57a86dc44213",
+        "log": "a277ba89d508d5dc3adb4591c244837281c04b0fa8810a568577cc6f72c52fbc",
+        "raw": "fbbaae84651987aa4625cd0114e872f43fa99ea5d9e7bba2d65410a47cbb711c",
+        "unique_nonempty_ids": 1315
+      },
+      "library-prelude-mlf-inference": {
+        "llvm": "38eba643c16e0e4fe6bb771b57671c4a94ed953397b5b04c945c3ddd65612a2c",
+        "object": "93ea4df9fb3ae998ee7f03fa931e5f79e03c616b414b905e5339c926622dcefe",
+        "log": "b262d46dcf1ad232b56e00b047bbf0e43610aa22f7dacfd186173345fec91ae8",
+        "raw": "f26898f10812df1334de08b77b603ffabfb487db045bf53fc873118655cfb3d0",
+        "unique_nonempty_ids": 1433
+      },
+      "library-prelude-mlf-interpreter": {
+        "llvm": "17bb36ea5929e5b041906bd93b973ad37c0e73cfdbadcd5297f024e557a6643e",
+        "object": "08d578c0680e75aa49b214001477dbf779fd05a92e641f4172fbe8cec3d84b96",
+        "log": "35ca1b2f3269474ca18c1041d5d435946271fa0661fe71514c7f13ee437259c2",
+        "raw": "fcc4906db13a86290335171b4f5688ef28c35bff7ae8d6c06fd88f557e7b51fe",
+        "unique_nonempty_ids": 122
+      },
+      "library-prelude-mlf-language-core": {
+        "llvm": "dfb90b743bc4c096ad185f3a2cb7f4752cec64b030fa32aebb68d1e9076ac100",
+        "object": "a8f7629df43c95a677798134c0faaa9db7eb3f1733c7d26a51b0257dd40de524",
+        "log": "31c97df35b9a0772bf085b711ec534e4e177053e4d43ae4957751d5f752e140a",
+        "raw": "ee3253350ac7dd7ab8da47c5b05ac4aead5a12be9b2b6e34bebfafbaa1a74918",
+        "unique_nonempty_ids": 81
+      },
+      "library-prelude-mlf-llvm": {
+        "llvm": "43122ac61488e950b0180a1b00b0743460a43d09be8e78cba48047e90b98a4d7",
+        "object": "7ae8b1614e5709d38b359fc4dfce3655d4844c47c2c72299f71d5884ab4866cd",
+        "log": "b219b615ca29136ab84aa26033e97026abc11e0b8fc0e19106b99c244f810bf3",
+        "raw": "a650f26a3414d30d060dfd5441d9f630cb8d270dd4e638feb49fabb839b940de",
+        "unique_nonempty_ids": 1465
+      },
+      "library-prelude-mlf-package-core": {
+        "llvm": "19175f7747bd1bdbc952d72598578bbd171b014a10dc012352d1a8360abafcbd",
+        "object": "cb91308661ae7453d520c42fcc03cc71427f40e40dd54da0c08dccacdffe433e",
+        "log": "35d39b04cb11e23b6888a3ee084448a5b3219d723749abf0a4dd21136289556b",
+        "raw": "db14c591e7fa019a3dce06db996c6b49ec0d9d69d821658d3bd1832a56772826",
+        "unique_nonempty_ids": 570
+      },
+      "library-prelude-mlf-xmlf": {
+        "llvm": "5619c0cf277d55d5cf4eff4202ff00c58f16a753ef800668f88218fbf65a9364",
+        "object": "cc383b7e1e2302e2ec584a957db7b10be15e97b5cac05f0c361b6916f4c7704f",
+        "log": "a79b3bc76df56c1a51e0f135024f1d8ba7ab8ffc8d00d87e0fc25467d20144c0",
+        "raw": "bb18022da34f5c2defdc478da2b52b9605a8b1e96f5d232782ff2751c79daaeb",
+        "unique_nonempty_ids": 273
+      }
+    },
+    "overlay_sha256": "75631d777d86287807dc7ce8cdee9c4329aeaa4052b8a970dc86e06b71f3fa46",
+    "captures": [
+      {
+        "raw_sha256": "546b0b4985963c46de409d747413a7b44e78b005878885825b6332f0b010cdc4",
+        "processes_sha256": "10362de35467daa92c44906304e6a4be1b19906574ee45d5ce023ebd8eb60bc6",
+        "process_lifetime_replay": "d622e6cbc344616cc52faec19aafe75dda0fae23394550a907abba279373adda",
+        "range_capture": "8dda12ec3ea0404d606957997f84ea9d752a77abc35b8e7b625970484e709b83",
+        "producers": {
+          "emlf": {
+            "executable": 28091,
+            "originally_without_symbol": 14633,
+            "recovered_function_range": 13719,
+            "reported_private_functions": 70,
+            "reported_function_samples": 6683,
+            "lexically_assigned": 2774,
+            "lexical_names": {
+              "Bootstrap.IntMap.lookupTree": 653,
+              "Bootstrap.Separate.canonicalFingerprintBlockLoop": 322,
+              "Bootstrap.Bitstream.keyLookup": 211,
+              "Bootstrap.IntMap.node": 138,
+              "Bootstrap.IntMap.insertWithTree": 101,
+              "Bootstrap.IntMap.insertTree": 99,
+              "Bootstrap.Std.map": 96,
+              "Bootstrap.Map.balance": 91,
+              "Bootstrap.Map.mapWithKey": 91,
+              "Bootstrap.IntTree.nomatch": 86,
+              "Bootstrap.IntMap.alterTree": 79,
+              "Bootstrap.IntMap.memberTree": 78,
+              "Bootstrap.IntMap.lookup": 71,
+              "Bootstrap.Data.identifierTailLoop": 62,
+              "Bootstrap.Map.insertWith": 57,
+              "Bootstrap.Bitstream.planEntry": 52,
+              "Bootstrap.Bitstream.keyInsert": 52,
+              "Bootstrap.Bitstream.packedEntry": 52,
+              "Bootstrap.IntMap.unionTree": 50,
+              "Bootstrap.Bitstream.planOne": 48,
+              "Bootstrap.IntSet.insertBM": 48,
+              "Bootstrap.Graph.children": 47,
+              "Bootstrap.X.Type.closedKindIn": 42,
+              "Bootstrap.Bitstream.advancePlan": 38,
+              "Bootstrap.Map.node": 38,
+              "Bootstrap.Bitstream.tryAtom": 36,
+              "Bootstrap.Map.lookup": 36
+            }
+          },
+          "mlfpkg": {
+            "executable": 4727,
+            "originally_without_symbol": 2428,
+            "recovered_function_range": 2371,
+            "reported_private_functions": 70,
+            "reported_function_samples": 1723,
+            "lexically_assigned": 572,
+            "lexical_names": {
+              "Bootstrap.Separate.canonicalFingerprintBlockLoop": 217,
+              "Bootstrap.Bitstream.keyLookup": 91,
+              "Bootstrap.IntMap.lookupTree": 38,
+              "Bootstrap.Bitstream.keyInsert": 37,
+              "Bootstrap.Data.identifierTailLoop": 32,
+              "Bootstrap.IntMap.insertWithTree": 17,
+              "Package.Json.quoteChunks": 17,
+              "Bootstrap.Bitstream.canonicalDenseTasks": 15,
+              "Bootstrap.NameEncoding.compactNameChunks": 14,
+              "Bootstrap.Bitstream.lookupGraphNode": 14,
+              "Bootstrap.IntTree.nomatch": 13,
+              "Bootstrap.ArtifactStructure.decodeTask": 12,
+              "Bootstrap.ArtifactStructure.decodeShapeUsing": 10,
+              "Bootstrap.Map.fromListMergeEntries": 8,
+              "Bootstrap.Separate.normalTypeIn": 8,
+              "Bootstrap.ArtifactStructure.graphInputs": 8,
+              "Bootstrap.Std.map": 7,
+              "Bootstrap.ArtifactStructure.shapeCode": 7,
+              "Bootstrap.Std.mapM": 7
+            }
+          }
+        }
+      },
+      {
+        "raw_sha256": "d639a399e6ad8202b0585226578ec1008e46fa23d91bd9718b22fdd4c4c363e2",
+        "processes_sha256": "96495d8f1cc78306785e6df1fb091020c99c51dc4253c565e241ffe134e40768",
+        "process_lifetime_replay": "6b18190996ce2c66522e9752af9bca0aa1e25be9de415d1dc6a54698bea03713",
+        "range_capture": "496aeb1bac96ba76723ed311e76bcb2f4bf079e8c40dfe5a8d5ce36f14ef1366",
+        "producers": {
+          "emlf": {
+            "executable": 28005,
+            "originally_without_symbol": 14690,
+            "recovered_function_range": 13716,
+            "reported_private_functions": 70,
+            "reported_function_samples": 6585,
+            "lexically_assigned": 2579,
+            "lexical_names": {
+              "Bootstrap.IntMap.lookupTree": 700,
+              "Bootstrap.Separate.canonicalFingerprintBlockLoop": 312,
+              "Bootstrap.Bitstream.keyLookup": 172,
+              "Bootstrap.IntMap.node": 134,
+              "Bootstrap.IntTree.nomatch": 97,
+              "Bootstrap.IntMap.memberTree": 84,
+              "Bootstrap.IntMap.lookup": 80,
+              "Bootstrap.Map.balance": 80,
+              "Bootstrap.Std.map": 79,
+              "Bootstrap.IntMap.insertTree": 78,
+              "Bootstrap.IntMap.insertWithTree": 66,
+              "Bootstrap.Data.identifierTailLoop": 65,
+              "Bootstrap.Map.mapWithKey": 64,
+              "Bootstrap.IntMap.alterTree": 61,
+              "Bootstrap.Bitstream.keyInsert": 59,
+              "Bootstrap.Bitstream.planOne": 52,
+              "Bootstrap.Bitstream.charge": 51,
+              "Bootstrap.Bitstream.planEntry": 51,
+              "Bootstrap.Map.insertWith": 49,
+              "Bootstrap.Map.node": 45,
+              "Bootstrap.IntMap.unionTree": 44,
+              "Bootstrap.Bitstream.tryAtom": 42,
+              "Bootstrap.X.Type.alphaIn": 42,
+              "Bootstrap.Bitstream.planId": 36,
+              "Bootstrap.Bitstream.packedEntry": 36
+            }
+          },
+          "mlfpkg": {
+            "executable": 4709,
+            "originally_without_symbol": 2406,
+            "recovered_function_range": 2348,
+            "reported_private_functions": 70,
+            "reported_function_samples": 1728,
+            "lexically_assigned": 584,
+            "lexical_names": {
+              "Bootstrap.Separate.canonicalFingerprintBlockLoop": 218,
+              "Bootstrap.Bitstream.keyLookup": 70,
+              "Bootstrap.IntMap.lookupTree": 44,
+              "Bootstrap.Bitstream.keyInsert": 42,
+              "Bootstrap.Data.identifierTailLoop": 34,
+              "Bootstrap.IntTree.nomatch": 20,
+              "Package.Json.quoteChunks": 17,
+              "Bootstrap.NameEncoding.compactNameChunks": 16,
+              "Bootstrap.IntMap.insertWithTree": 15,
+              "Bootstrap.Bitstream.lookupGraphNode": 14,
+              "Bootstrap.ArtifactStructure.decodeTask": 14,
+              "Bootstrap.Bitstream.canonicalDenseTasks": 12,
+              "Bootstrap.Std.map": 12,
+              "Bootstrap.ArtifactStructure.graphInputs": 11,
+              "Bootstrap.IntMap.node": 11,
+              "Bootstrap.ArtifactStructure.decodeShapeUsing": 10,
+              "Bootstrap.Std.mergeBy": 9,
+              "Bootstrap.Bitstream.planOne": 8,
+              "Bootstrap.Separate.fingerprintPower": 7
+            }
+          }
+        }
+      }
+    ]
+  }
+}

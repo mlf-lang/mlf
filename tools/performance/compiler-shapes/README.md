@@ -209,6 +209,26 @@ an empty job list. This keeps fixed dependency compilation present across the
 slope fit. Use this baseline when running only that family with the crate plan
 endpoint. The nine checks and paired resampling are the same.
 
+The optional `local_checked_predecessors` family exercises inferred local functions
+that call an already checked declaration. Its size counts the links in that
+chain. The matched zero uses the same entry point and the initial identity
+function. To build the zero and two positive cases in a prepared work directory,
+run the following command.
+
+```sh
+python3 -B tools/performance/compiler-shapes/bench.py run \
+  --workdir "$WORK" --cohort local-predecessors \
+  --family baseline,local_checked_predecessors --baseline-family local_checked_predecessors \
+  --size 16,64 --endpoint crate-fused-v1 --interleave-pairs --repeats 2
+```
+
+At compiler revision `e1593e36`, the checked-action observer recorded 0, 16
+and 64 evaluations of the overload-contract key view at sizes 0, 16 and 64.
+They visited 0, 1,384 and 7,072 entries respectively. GHC, the GHC-hosted MLF
+producer and the reference producer each built all three programs twice and
+passed all three runtime inputs per build. These are single-crate diagnostic
+measurements. The complete compiler benchmark uses the production split plan.
+
 Independently recorded runs keep their own checks. A sweep uses its verified
 per-cell pairs under the same setup. `bench.py run` and the direct `run.py`
 recorder write `growth.md` and `growth.json` next to the receipt.

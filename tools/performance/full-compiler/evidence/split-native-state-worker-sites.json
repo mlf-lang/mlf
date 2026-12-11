@@ -1,0 +1,1652 @@
+{
+  "issue": 67,
+  "coordinating_issue": 226,
+  "existing_evidence": "split-native-allocation-profile.json",
+  "description": "Direct generated helper call sites in one historical native 25-module checked action. Only uniquely linked source-worker names are attributed. This is neither a full cold build nor an end-to-end performance result.",
+  "public_producer": "a6314b52a26606a23b276b3dd127822632b57773",
+  "public_producer_tree": "4873da3ab523ec72a7a2ff2183a36586f9a44189",
+  "local_producer": "376fa21146dd47097721b160c98671170f466c7a",
+  "local_producer_tree": "6385091a7d43b6fbaf96323d96bc778ffb4ad699",
+  "actual_program": "5ef5715fbda2e85fd56680fb720cc422e004b75273cd25f4a4670d40c13737e8",
+  "instrumented_program": "2807db023f7ceb8ea1431fc8ddc55957bfc70302315bd8d94d1a797c18d2aa93",
+  "target_manifest": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+  "input_spec": "23826cbffae9e1eca7eaaded880d5b95ecbdac03d3f50400626d841926179d21",
+  "inputs": "d0d6edb305c679400204e1a5c8af292675fcc124df25e739d19736412a83d1dc",
+  "source_blob": {
+    "path": "libraries/mlf-crates/Bootstrap/Bitstream.hs",
+    "sha1": "28c938880dfea729fb1838ac6d6d263c269059e1",
+    "compared_public_revisions": [
+      "a6314b52a26606a23b276b3dd127822632b57773",
+      "e2fff438a1b2ca8e93398a2d4955acfd3256503a"
+    ]
+  },
+  "modules": 25,
+  "cpu": 5,
+  "jobs": 1,
+  "scope": [
+    "The counter runs immediately before selected calls to direct generated allocation helpers. Counts are cumulative helper calls. The same language operation may reach multiple helpers. Sizes, time in callers, retained bytes, and savings are outside the scope of the count.",
+    "The source-name trace covers six crates; the LLVM and package-core source names were not available in this trace. A worker absent from the table may have been inlined, unnamed or outside the checked action.",
+    "The Bitstream source blob is identical at the historical public producer and current main projection. The published counts only describe the identified historical executable."
+  ],
+  "checked": {
+    "checked": {
+      "mlfci": "c9536457bc1a301e7914cdcf25d82169faf717debb40c17abbab4bc4573bec89",
+      "mlfco": "fc671188d84b6f3884d1957f4117642256fe721d6edcabd00d0fcd85e692917e",
+      "queries": "cbc9a8f8fd5f7759227d2956009a9019d2734731f1f25eaa5279a6f02917150d"
+    },
+    "payloads": 3465,
+    "query_set_sha256": "b1f5aee2ec01b59cbbf1076c39c8024aab425d6477bc167f76a198ea5733e49d"
+  },
+  "checked_receipt": "154fa83d4f5f3910ba793adf7c6c46ecd343babaad5d636b3591c0ea661821b3",
+  "archive": "df90a98eae458d7db8432b9da14fa493bb1e40654a6528c6d3450e39498e6b44",
+  "ordinary_link_report": "45de1b9d56f70c35ba835c70b7c3df8f8581cd6de1d64f63d83f0c33132a88c8",
+  "counter_source_sha256": "8456a3f54a9c2e3f0f767aee3eb7432021a6cf67b0502a10e42edb7170ea645d",
+  "unit_map": {
+    "object-e-emlf": {
+      "first": 0,
+      "sites": 5063,
+      "original": "9dd8aa0a80680d83a87241d114b581eb7e050ace4235b00c4cb3f160507a91d4",
+      "instrumented": "ea10d25c85c159d9ee4e145f21d03f2dcb67142b8edbd88dce6b87871ac77764"
+    },
+    "library-prelude-mlf-crates": {
+      "first": 5063,
+      "sites": 49386,
+      "original": "8368babb69a20e789b45f23a2be1794e7ee7043492dfb7b0c0c0a905c5a62515",
+      "instrumented": "5bdea75a60eaa1e4b7f78d812299b261b1e18450f26151143bb2c30156ce83d6"
+    },
+    "library-prelude-mlf-foundation": {
+      "first": 54449,
+      "sites": 3579,
+      "original": "e0355897bb331ddb73dd39b720805fe31b1c0953f4284c6b9502eaf8c9af9f31",
+      "instrumented": "924ce99b31093fdf98334025a9c285381ae5e8a34aaed816c10f45c58cf1a06d"
+    },
+    "library-prelude-mlf-frontend": {
+      "first": 58028,
+      "sites": 19804,
+      "original": "d70627e9a32ce59e7babea70956d6e1ba40e82b73f7495941772b68d2d633c60",
+      "instrumented": "7e96e6721f1f306fe51efd326e0f80730f77c55e465e94c8f733a84d90dcb0dc"
+    },
+    "library-prelude-mlf-inference": {
+      "first": 77832,
+      "sites": 16900,
+      "original": "dbf117a66f65f0b289cadf5ab53effeb70f0a5fe3439f45b680bba6132db25fc",
+      "instrumented": "9f55ea2e9e36b76ad674abfa3248c77cd7b3ec1fc74edd9106a178f15916d606"
+    },
+    "library-prelude-mlf-interpreter": {
+      "first": 94732,
+      "sites": 1716,
+      "original": "17bb36ea5929e5b041906bd93b973ad37c0e73cfdbadcd5297f024e557a6643e",
+      "instrumented": "6384a77b1e06498cb58f926b9bd1a89ce4b4c4d2162bdce9ac2d757a44574182"
+    },
+    "library-prelude-mlf-language-core": {
+      "first": 96448,
+      "sites": 529,
+      "original": "dfb90b743bc4c096ad185f3a2cb7f4752cec64b030fa32aebb68d1e9076ac100",
+      "instrumented": "3d1e1a586567831cebd511328cb08a54c7dba45d0b76f9a401da34889a733369"
+    },
+    "library-prelude-mlf-llvm": {
+      "first": 96977,
+      "sites": 17937,
+      "original": "6acf4f76c2cc3aa0a957383452574da9a9253716c2a52094140721937e34b56a",
+      "instrumented": "b23a7a83548fa85ad3fa14fc46725f4b9e33ba90fe38783c7be75d753ebd806c"
+    },
+    "library-prelude-mlf-package-core": {
+      "first": 114914,
+      "sites": 9106,
+      "original": "4b878a5fdbd2fa188584e91dc56bab938144ce2443676be0936e3ca40bdb3619",
+      "instrumented": "218204940280adf353ea39330540d89ff715b35cfec23060874d2dab260b58a4"
+    },
+    "library-prelude-mlf-xmlf": {
+      "first": 124020,
+      "sites": 3197,
+      "original": "5619c0cf277d55d5cf4eff4202ff00c58f16a753ef800668f88218fbf65a9364",
+      "instrumented": "fc6c4ee35c070794d488a92af59e1dc23295ee364b65e467dd40b4524a7ebed9"
+    }
+  },
+  "site_map_sha256": "b372de0f859bf5ff10fbbe45c5ab9d1cef53434b28fcf3308e807340ef3884c8",
+  "raw_counts_sha256": "37fd033431bc1c7ebe8c4a620e236993c74ee7c758e5e1b27e4ae53fff0f8e09",
+  "independent_site_rows_sha256": "93f433806597304611a3575cdb7617144133b96c638483688823ab03815ec945",
+  "source_name_logs": {
+    "mlf-foundation": "41e919bf8924facdf383deef461cc67740c7eba9d4f47d9f665bcf706dd3d6bc",
+    "mlf-crates": "7fbc837fd5bed19df2ea0c14db56b1055a2c90993919318ad5b83c4ec9d1c1c3",
+    "mlf-inference": "3df23109897c051fcf1eb6a663e162e5e4e5fe2fe204361f7c1101c2e3f60735",
+    "mlf-xmlf": "bb18022da34f5c2defdc478da2b52b9605a8b1e96f5d232782ff2751c79daaeb",
+    "mlf-language-core": "ee3253350ac7dd7ab8da47c5b05ac4aead5a12be9b2b6e34bebfafbaa1a74918",
+    "mlf-frontend": "ee99c5dd28c0de2c14cd72243f0c9b8215ceb43da352318e2a5bde48c025e8dc"
+  },
+  "static_sites": 127217,
+  "executed_sites": 34429,
+  "observed_calls": 2345389289,
+  "executable_name_coverage": {
+    "library-prelude-mlf-crates": {
+      "observed": 728683203,
+      "resolved_value": 435640836
+    },
+    "library-prelude-mlf-foundation": {
+      "observed": 756572670,
+      "resolved_value": 547767425
+    },
+    "library-prelude-mlf-frontend": {
+      "observed": 119285079,
+      "resolved_value": 34098549
+    },
+    "library-prelude-mlf-inference": {
+      "observed": 640666407,
+      "resolved_value": 249494962
+    },
+    "library-prelude-mlf-interpreter": {
+      "observed": 67
+    },
+    "library-prelude-mlf-language-core": {
+      "observed": 18685722,
+      "resolved_value": 8674012
+    },
+    "library-prelude-mlf-llvm": {
+      "observed": 1322
+    },
+    "library-prelude-mlf-package-core": {
+      "observed": 689
+    },
+    "library-prelude-mlf-xmlf": {
+      "observed": 81492108,
+      "resolved_value": 36539652
+    },
+    "object-e-emlf": {
+      "observed": 2022
+    }
+  },
+  "selected_workers": {
+    "Bootstrap.Bitstream.packedBits": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 4978277
+      },
+      "generated_workers": [
+        "mlf.worker.24499"
+      ],
+      "sites": [
+        {
+          "index": 19443,
+          "calls": 4978277,
+          "function": "mlf.worker.24499",
+          "original_line": 244229,
+          "helper": "thunk.inline"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream10z3azpackedBits5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.packedEntries": {
+      "observed_calls_by_helper": {
+        "closure.capture.5": 3789348
+      },
+      "generated_workers": [
+        "mlf.worker.24642"
+      ],
+      "sites": [
+        {
+          "index": 19532,
+          "calls": 3789348,
+          "function": "mlf.worker.24642",
+          "original_line": 248383,
+          "helper": "closure.capture.5"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream13z3azpackedEntries5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.packedEntry": {
+      "observed_calls_by_helper": {
+        "allocate.thunk": 3789348,
+        "thunk.inline": 2997914,
+        "allocate.thunk.fill.4": 1541668,
+        "allocate.thunk.fill.2": 2030962
+      },
+      "generated_workers": [
+        "mlf.worker.24618"
+      ],
+      "sites": [
+        {
+          "index": 19522,
+          "calls": 3789348,
+          "function": "mlf.worker.24618",
+          "original_line": 247917,
+          "helper": "allocate.thunk"
+        },
+        {
+          "index": 19523,
+          "calls": 25944,
+          "function": "mlf.worker.24618",
+          "original_line": 247971,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19524,
+          "calls": 1541668,
+          "function": "mlf.worker.24618",
+          "original_line": 248031,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19525,
+          "calls": 1541668,
+          "function": "mlf.worker.24618",
+          "original_line": 248032,
+          "helper": "allocate.thunk.fill.4"
+        },
+        {
+          "index": 19526,
+          "calls": 1541668,
+          "function": "mlf.worker.24618",
+          "original_line": 248093,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 19527,
+          "calls": 489294,
+          "function": "mlf.worker.24618",
+          "original_line": 248156,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 19528,
+          "calls": 86748,
+          "function": "mlf.worker.24618",
+          "original_line": 248273,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19529,
+          "calls": 128643,
+          "function": "mlf.worker.24618",
+          "original_line": 248295,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19530,
+          "calls": 1214911,
+          "function": "mlf.worker.24618",
+          "original_line": 248331,
+          "helper": "thunk.inline"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream11z3azpackedEntry5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.packedField": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.3": 9480617,
+        "closure.capture.5": 9480617
+      },
+      "generated_workers": [
+        "mlf.worker.24488"
+      ],
+      "sites": [
+        {
+          "index": 19429,
+          "calls": 6640478,
+          "function": "mlf.worker.24488",
+          "original_line": 243808,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 19430,
+          "calls": 6640478,
+          "function": "mlf.worker.24488",
+          "original_line": 243809,
+          "helper": "closure.capture.5"
+        },
+        {
+          "index": 19431,
+          "calls": 2840139,
+          "function": "mlf.worker.24488",
+          "original_line": 243834,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 19432,
+          "calls": 2840139,
+          "function": "mlf.worker.24488",
+          "original_line": 243835,
+          "helper": "closure.capture.5"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream11z3azpackedField5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.packedRefs": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.2": 912577,
+        "allocate.thunk.fill.3": 912577,
+        "closure.capture.4": 912577
+      },
+      "generated_workers": [
+        "mlf.worker.24514"
+      ],
+      "sites": [
+        {
+          "index": 19459,
+          "calls": 912577,
+          "function": "mlf.worker.24514",
+          "original_line": 245078,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 19460,
+          "calls": 912577,
+          "function": "mlf.worker.24514",
+          "original_line": 245079,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 19461,
+          "calls": 912577,
+          "function": "mlf.worker.24514",
+          "original_line": 245114,
+          "helper": "closure.capture.4"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream10z3azpackedRefs5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.planId": {
+      "observed_calls_by_helper": {
+        "construct.2": 36225372,
+        "construct.wide": 11741279,
+        "construct.1": 17121420
+      },
+      "generated_workers": [
+        "mlf.worker.9071"
+      ],
+      "sites": [
+        {
+          "index": 7286,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 68966,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7287,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 68967,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7288,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 68968,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7289,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 68969,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7290,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 68970,
+          "helper": "construct.wide"
+        },
+        {
+          "index": 7291,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 68977,
+          "helper": "construct.1"
+        },
+        {
+          "index": 7292,
+          "calls": 30071,
+          "function": "mlf.worker.9071",
+          "original_line": 69065,
+          "helper": "construct.1"
+        },
+        {
+          "index": 7293,
+          "calls": 30071,
+          "function": "mlf.worker.9071",
+          "original_line": 69067,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7294,
+          "calls": 30071,
+          "function": "mlf.worker.9071",
+          "original_line": 69068,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7295,
+          "calls": 30071,
+          "function": "mlf.worker.9071",
+          "original_line": 69069,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7296,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 69086,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7297,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 69087,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7298,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 69088,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7299,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 69089,
+          "helper": "construct.1"
+        },
+        {
+          "index": 7300,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 69090,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7301,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 69091,
+          "helper": "construct.wide"
+        },
+        {
+          "index": 7302,
+          "calls": 3423435,
+          "function": "mlf.worker.9071",
+          "original_line": 69098,
+          "helper": "construct.1"
+        },
+        {
+          "index": 7303,
+          "calls": 1926635,
+          "function": "mlf.worker.9071",
+          "original_line": 69124,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7304,
+          "calls": 1926635,
+          "function": "mlf.worker.9071",
+          "original_line": 69125,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7305,
+          "calls": 1926635,
+          "function": "mlf.worker.9071",
+          "original_line": 69126,
+          "helper": "construct.1"
+        },
+        {
+          "index": 7306,
+          "calls": 1926635,
+          "function": "mlf.worker.9071",
+          "original_line": 69127,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7307,
+          "calls": 1926635,
+          "function": "mlf.worker.9071",
+          "original_line": 69128,
+          "helper": "construct.wide"
+        },
+        {
+          "index": 7308,
+          "calls": 1926635,
+          "function": "mlf.worker.9071",
+          "original_line": 69135,
+          "helper": "construct.1"
+        },
+        {
+          "index": 7312,
+          "calls": 2960795,
+          "function": "mlf.worker.9071",
+          "original_line": 69149,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7313,
+          "calls": 2960795,
+          "function": "mlf.worker.9071",
+          "original_line": 69150,
+          "helper": "construct.wide"
+        },
+        {
+          "index": 7314,
+          "calls": 2960795,
+          "function": "mlf.worker.9071",
+          "original_line": 69157,
+          "helper": "construct.1"
+        },
+        {
+          "index": 7315,
+          "calls": 6979,
+          "function": "mlf.worker.9071",
+          "original_line": 69160,
+          "helper": "construct.2"
+        },
+        {
+          "index": 7316,
+          "calls": 6979,
+          "function": "mlf.worker.9071",
+          "original_line": 69161,
+          "helper": "construct.wide"
+        },
+        {
+          "index": 7317,
+          "calls": 6979,
+          "function": "mlf.worker.9071",
+          "original_line": 69168,
+          "helper": "construct.1"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream6z3azplanId5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.putAlignedText": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 14775,
+        "allocate.thunk.fill.3": 118200,
+        "closure.capture.4": 118200
+      },
+      "generated_workers": [
+        "mlf.worker.24719"
+      ],
+      "sites": [
+        {
+          "index": 19635,
+          "calls": 14775,
+          "function": "mlf.worker.24719",
+          "original_line": 250231,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19636,
+          "calls": 118200,
+          "function": "mlf.worker.24719",
+          "original_line": 250278,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 19637,
+          "calls": 118200,
+          "function": "mlf.worker.24719",
+          "original_line": 250279,
+          "helper": "closure.capture.4"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream14z3azputAlignedText5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.putBits": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 4491600,
+        "allocate.thunk.fill.2": 1122900,
+        "allocate.thunk.fill.3": 1122900,
+        "allocate.thunk.fill.4": 1122900,
+        "closure.capture.5": 1122900
+      },
+      "generated_workers": [
+        "mlf.worker.24656"
+      ],
+      "sites": [
+        {
+          "index": 19544,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248699,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19545,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248700,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19546,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248701,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19547,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248702,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 19548,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248703,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 19549,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248704,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 19550,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248705,
+          "helper": "allocate.thunk.fill.4"
+        },
+        {
+          "index": 19551,
+          "calls": 1122900,
+          "function": "mlf.worker.24656",
+          "original_line": 248706,
+          "helper": "closure.capture.5"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream7z3azputBits5z3azvalue0z3az"
+    },
+    "Bootstrap.Bitstream.putWords": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.3": 265950,
+        "closure.capture.2": 265950
+      },
+      "generated_workers": [
+        "mlf.worker.24733"
+      ],
+      "sites": [
+        {
+          "index": 19651,
+          "calls": 265950,
+          "function": "mlf.worker.24733",
+          "original_line": 250649,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 19652,
+          "calls": 265950,
+          "function": "mlf.worker.24733",
+          "original_line": 250650,
+          "helper": "closure.capture.2"
+        }
+      ],
+      "unit": "library-prelude-mlf-crates",
+      "trace_name": "module_c1_mlfz2dzcratesz2fz0z2ez3z2ez0z2fzlibrary_19z3azBootstrapz2ezBitstream8z3azputWords5z3azvalue0z3az"
+    },
+    "Bootstrap.Data.prettyConstructor": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 515764,
+        "construct.2": 257882
+      },
+      "generated_workers": [
+        "mlf.worker.457"
+      ],
+      "sites": [
+        {
+          "index": 96681,
+          "calls": 257882,
+          "function": "mlf.worker.457",
+          "original_line": 6984,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 96682,
+          "calls": 257882,
+          "function": "mlf.worker.457",
+          "original_line": 6985,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 96683,
+          "calls": 257882,
+          "function": "mlf.worker.457",
+          "original_line": 6986,
+          "helper": "construct.2"
+        }
+      ],
+      "unit": "library-prelude-mlf-language-core",
+      "trace_name": "module_c1_mlfz2dzlanguagez2dzcorez2fz0z2ez3z2ez0z2fzlibrary_14z3azBootstrapz2ezData17z3azprettyConstructor5z3azvalue0z3az"
+    },
+    "Bootstrap.Data.prettyField": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.2": 174692,
+        "allocate.thunk.fill.3": 13815
+      },
+      "generated_workers": [
+        "mlf.worker.287"
+      ],
+      "sites": [
+        {
+          "index": 96547,
+          "calls": 128102,
+          "function": "mlf.worker.287",
+          "original_line": 3877,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 96548,
+          "calls": 29310,
+          "function": "mlf.worker.287",
+          "original_line": 3901,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 96549,
+          "calls": 17280,
+          "function": "mlf.worker.287",
+          "original_line": 3925,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 96550,
+          "calls": 13815,
+          "function": "mlf.worker.287",
+          "original_line": 3951,
+          "helper": "allocate.thunk.fill.3"
+        }
+      ],
+      "unit": "library-prelude-mlf-language-core",
+      "trace_name": "module_c1_mlfz2dzlanguagez2dzcorez2fz0z2ez3z2ez0z2fzlibrary_14z3azBootstrapz2ezData11z3azprettyField5z3azvalue0z3az"
+    },
+    "Bootstrap.Kind.applyKind": {
+      "observed_calls_by_helper": {
+        "construct.1": 614413
+      },
+      "generated_workers": [
+        "mlf.worker.363"
+      ],
+      "sites": [
+        {
+          "index": 96583,
+          "calls": 614413,
+          "function": "mlf.worker.363",
+          "original_line": 5080,
+          "helper": "construct.1"
+        }
+      ],
+      "unit": "library-prelude-mlf-language-core",
+      "trace_name": "module_c1_mlfz2dzlanguagez2dzcorez2fz0z2ez3z2ez0z2fzlibrary_14z3azBootstrapz2ezKind9z3azapplyKind5z3azvalue0z3az"
+    },
+    "Bootstrap.Lexer.advance": {
+      "observed_calls_by_helper": {
+        "construct.wide": 563302
+      },
+      "generated_workers": [
+        "mlf.worker.1038"
+      ],
+      "sites": [
+        {
+          "index": 58245,
+          "calls": 563302,
+          "function": "mlf.worker.1038",
+          "original_line": 8676,
+          "helper": "construct.wide"
+        }
+      ],
+      "unit": "library-prelude-mlf-frontend",
+      "trace_name": "module_c1_mlfz2dzfrontendz2fz0z2ez3z2ez0z2fzlibrary_15z3azBootstrapz2ezLexer7z3azadvance5z3azvalue0z3az"
+    },
+    "Bootstrap.Lexer.scanSourceQuoted": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.2": 7486,
+        "construct.1": 3743
+      },
+      "generated_workers": [
+        "mlf.result.1572",
+        "mlf.worker.1572"
+      ],
+      "sites": [
+        {
+          "index": 58516,
+          "calls": 3743,
+          "function": "mlf.worker.1572",
+          "original_line": 25595,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 58517,
+          "calls": 3743,
+          "function": "mlf.worker.1572",
+          "original_line": 25596,
+          "helper": "construct.1"
+        },
+        {
+          "index": 58571,
+          "calls": 3743,
+          "function": "mlf.result.1572",
+          "original_line": 27150,
+          "helper": "allocate.thunk.fill.2"
+        }
+      ],
+      "unit": "library-prelude-mlf-frontend",
+      "trace_name": "module_c1_mlfz2dzfrontendz2fz0z2ez3z2ez0z2fzlibrary_15z3azBootstrapz2ezLexer16z3azscanSourceQuoted5z3azvalue0z3az"
+    },
+    "Bootstrap.Lexer.sourceStringChunks": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 7525,
+        "construct.2": 202,
+        "application.inline": 7323
+      },
+      "generated_workers": [
+        "mlf.result.1588"
+      ],
+      "sites": [
+        {
+          "index": 58538,
+          "calls": 202,
+          "function": "mlf.result.1588",
+          "original_line": 26269,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 58539,
+          "calls": 202,
+          "function": "mlf.result.1588",
+          "original_line": 26270,
+          "helper": "construct.2"
+        },
+        {
+          "index": 58540,
+          "calls": 7323,
+          "function": "mlf.result.1588",
+          "original_line": 26324,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 58541,
+          "calls": 7323,
+          "function": "mlf.result.1588",
+          "original_line": 26337,
+          "helper": "application.inline"
+        }
+      ],
+      "unit": "library-prelude-mlf-frontend",
+      "trace_name": "module_c1_mlfz2dzfrontendz2fz0z2ez3z2ez0z2fzlibrary_15z3azBootstrapz2ezLexer18z3azsourceStringChunks5z3azvalue0z3az"
+    },
+    "Bootstrap.Parsec.pBind": {
+      "observed_calls_by_helper": {
+        "closure.capture.2": 1564555,
+        "construct.1": 1564555
+      },
+      "generated_workers": [
+        "mlf.worker.13026"
+      ],
+      "sites": [
+        {
+          "index": 64544,
+          "calls": 1564555,
+          "function": "mlf.worker.13026",
+          "original_line": 124130,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 64545,
+          "calls": 1564555,
+          "function": "mlf.worker.13026",
+          "original_line": 124131,
+          "helper": "construct.1"
+        }
+      ],
+      "unit": "library-prelude-mlf-frontend",
+      "trace_name": "module_c1_mlfz2dzfrontendz2fz0z2ez3z2ez0z2fzlibrary_16z3azBootstrapz2ezParsec5z3azpBind5z3azvalue0z3az"
+    },
+    "Bootstrap.Parsec.pMany": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 262256
+      },
+      "generated_workers": [
+        "mlf.worker.13127"
+      ],
+      "sites": [
+        {
+          "index": 64554,
+          "calls": 262256,
+          "function": "mlf.worker.13127",
+          "original_line": 124195,
+          "helper": "thunk.inline"
+        }
+      ],
+      "unit": "library-prelude-mlf-frontend",
+      "trace_name": "module_c1_mlfz2dzfrontendz2fz0z2ez3z2ez0z2fzlibrary_16z3azBootstrapz2ezParsec5z3azpMany5z3azvalue0z3az"
+    },
+    "Bootstrap.Parsec.pSepEndBy": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.2": 10982
+      },
+      "generated_workers": [
+        "mlf.worker.13185"
+      ],
+      "sites": [
+        {
+          "index": 64569,
+          "calls": 10982,
+          "function": "mlf.worker.13185",
+          "original_line": 124329,
+          "helper": "allocate.thunk.fill.2"
+        }
+      ],
+      "unit": "library-prelude-mlf-frontend",
+      "trace_name": "module_c1_mlfz2dzfrontendz2fz0z2ez3z2ez0z2fzlibrary_16z3azBootstrapz2ezParsec9z3azpSepEndBy5z3azvalue0z3az"
+    },
+    "Bootstrap.X.Pretty.computationChunks": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.2": 259894,
+        "construct.2": 358568,
+        "thunk.inline": 5068
+      },
+      "generated_workers": [
+        "mlf.worker.2601"
+      ],
+      "sites": [
+        {
+          "index": 125835,
+          "calls": 77859,
+          "function": "mlf.worker.2601",
+          "original_line": 41513,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125836,
+          "calls": 77859,
+          "function": "mlf.worker.2601",
+          "original_line": 41514,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125837,
+          "calls": 4954,
+          "function": "mlf.worker.2601",
+          "original_line": 41519,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125838,
+          "calls": 4954,
+          "function": "mlf.worker.2601",
+          "original_line": 41520,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125839,
+          "calls": 4954,
+          "function": "mlf.worker.2601",
+          "original_line": 41521,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125840,
+          "calls": 4954,
+          "function": "mlf.worker.2601",
+          "original_line": 41522,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125841,
+          "calls": 79894,
+          "function": "mlf.worker.2601",
+          "original_line": 41527,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125842,
+          "calls": 79894,
+          "function": "mlf.worker.2601",
+          "original_line": 41528,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125843,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41535,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125844,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41536,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125845,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41537,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125846,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41538,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125847,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41539,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125848,
+          "calls": 83527,
+          "function": "mlf.worker.2601",
+          "original_line": 41542,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125849,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41547,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125850,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41548,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125851,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41549,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125852,
+          "calls": 57,
+          "function": "mlf.worker.2601",
+          "original_line": 41550,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125860,
+          "calls": 102084,
+          "function": "mlf.worker.2601",
+          "original_line": 41571,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125861,
+          "calls": 102084,
+          "function": "mlf.worker.2601",
+          "original_line": 41572,
+          "helper": "construct.2"
+        }
+      ],
+      "unit": "library-prelude-mlf-xmlf",
+      "trace_name": "module_c1_mlfz2dzxmlfz2fz0z2ez3z2ez0z2fzlibrary_18z3azBootstrapz2ezXz2ezPretty17z3azcomputationChunks5z3azvalue0z3az"
+    },
+    "Bootstrap.X.Pretty.termChunks": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 233262,
+        "construct.2": 813677,
+        "closure.capture.3": 62669,
+        "closure.capture.2": 213960,
+        "allocate.thunk.fill.3": 31257,
+        "allocate.thunk.fill.2": 105935
+      },
+      "generated_workers": [
+        "mlf.worker.2614",
+        "mlf.worker.2614.application.resume"
+      ],
+      "sites": [
+        {
+          "index": 125919,
+          "calls": 148788,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42238,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125920,
+          "calls": 148788,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42239,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125921,
+          "calls": 148788,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42240,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125922,
+          "calls": 148788,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42241,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125923,
+          "calls": 34210,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42269,
+          "helper": "closure.capture.3"
+        },
+        {
+          "index": 125924,
+          "calls": 91294,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42293,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 125930,
+          "calls": 17136,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42406,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 125931,
+          "calls": 13937,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42415,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125932,
+          "calls": 13937,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42416,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125933,
+          "calls": 17007,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42442,
+          "helper": "closure.capture.3"
+        },
+        {
+          "index": 125934,
+          "calls": 170,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42466,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 125935,
+          "calls": 5964,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42472,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125936,
+          "calls": 5964,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42473,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125939,
+          "calls": 1378,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42484,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125940,
+          "calls": 1378,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42485,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125941,
+          "calls": 7104,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42490,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125942,
+          "calls": 7104,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42491,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125943,
+          "calls": 1992,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42498,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125944,
+          "calls": 1992,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42499,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125945,
+          "calls": 1992,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42500,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125946,
+          "calls": 1992,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42501,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125947,
+          "calls": 1992,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42502,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125948,
+          "calls": 10807,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42509,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125949,
+          "calls": 10807,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42510,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125950,
+          "calls": 10807,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42511,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125951,
+          "calls": 10807,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42512,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125952,
+          "calls": 9855,
+          "function": "mlf.worker.2614.application.resume",
+          "original_line": 42537,
+          "helper": "closure.capture.3"
+        },
+        {
+          "index": 125965,
+          "calls": 54544,
+          "function": "mlf.worker.2614",
+          "original_line": 42675,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125966,
+          "calls": 54544,
+          "function": "mlf.worker.2614",
+          "original_line": 42676,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125967,
+          "calls": 54544,
+          "function": "mlf.worker.2614",
+          "original_line": 42677,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125968,
+          "calls": 54544,
+          "function": "mlf.worker.2614",
+          "original_line": 42678,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125969,
+          "calls": 737,
+          "function": "mlf.worker.2614",
+          "original_line": 42706,
+          "helper": "closure.capture.3"
+        },
+        {
+          "index": 125970,
+          "calls": 122018,
+          "function": "mlf.worker.2614",
+          "original_line": 42730,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 125976,
+          "calls": 14121,
+          "function": "mlf.worker.2614",
+          "original_line": 42843,
+          "helper": "allocate.thunk.fill.3"
+        },
+        {
+          "index": 125977,
+          "calls": 50376,
+          "function": "mlf.worker.2614",
+          "original_line": 42852,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125978,
+          "calls": 50376,
+          "function": "mlf.worker.2614",
+          "original_line": 42853,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125980,
+          "calls": 478,
+          "function": "mlf.worker.2614",
+          "original_line": 42903,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 125981,
+          "calls": 33,
+          "function": "mlf.worker.2614",
+          "original_line": 42909,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125982,
+          "calls": 33,
+          "function": "mlf.worker.2614",
+          "original_line": 42910,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125987,
+          "calls": 23,
+          "function": "mlf.worker.2614",
+          "original_line": 42927,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125988,
+          "calls": 23,
+          "function": "mlf.worker.2614",
+          "original_line": 42928,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125989,
+          "calls": 13436,
+          "function": "mlf.worker.2614",
+          "original_line": 42935,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125990,
+          "calls": 13436,
+          "function": "mlf.worker.2614",
+          "original_line": 42936,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125991,
+          "calls": 13436,
+          "function": "mlf.worker.2614",
+          "original_line": 42937,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125992,
+          "calls": 13436,
+          "function": "mlf.worker.2614",
+          "original_line": 42938,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125993,
+          "calls": 13436,
+          "function": "mlf.worker.2614",
+          "original_line": 42939,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125994,
+          "calls": 15387,
+          "function": "mlf.worker.2614",
+          "original_line": 42946,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125995,
+          "calls": 15387,
+          "function": "mlf.worker.2614",
+          "original_line": 42947,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125996,
+          "calls": 15387,
+          "function": "mlf.worker.2614",
+          "original_line": 42948,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125997,
+          "calls": 15387,
+          "function": "mlf.worker.2614",
+          "original_line": 42949,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125998,
+          "calls": 860,
+          "function": "mlf.worker.2614",
+          "original_line": 42974,
+          "helper": "closure.capture.3"
+        }
+      ],
+      "unit": "library-prelude-mlf-xmlf",
+      "trace_name": "module_c1_mlfz2dzxmlfz2fz0z2ez3z2ez0z2fzlibrary_18z3azBootstrapz2ezXz2ezPretty10z3aztermChunks5z3azvalue0z3az"
+    },
+    "Bootstrap.X.Pretty.typeAt": {
+      "observed_calls_by_helper": {
+        "allocate.thunk.fill.2": 75521,
+        "allocate.thunk.fill.3": 1680
+      },
+      "generated_workers": [
+        "mlf.worker.2428"
+      ],
+      "sites": [
+        {
+          "index": 125729,
+          "calls": 35639,
+          "function": "mlf.worker.2428",
+          "original_line": 38829,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125730,
+          "calls": 34733,
+          "function": "mlf.worker.2428",
+          "original_line": 38873,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125731,
+          "calls": 177,
+          "function": "mlf.worker.2428",
+          "original_line": 38897,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125732,
+          "calls": 4972,
+          "function": "mlf.worker.2428",
+          "original_line": 38940,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125733,
+          "calls": 1680,
+          "function": "mlf.worker.2428",
+          "original_line": 38960,
+          "helper": "allocate.thunk.fill.3"
+        }
+      ],
+      "unit": "library-prelude-mlf-xmlf",
+      "trace_name": "module_c1_mlfz2dzxmlfz2fz0z2ez3z2ez0z2fzlibrary_18z3azBootstrapz2ezXz2ezPretty6z3aztypeAt5z3azvalue0z3az"
+    },
+    "Bootstrap.X.Pretty.typeChunks": {
+      "observed_calls_by_helper": {
+        "thunk.inline": 342415,
+        "construct.2": 756899,
+        "closure.capture.2": 675511,
+        "allocate.thunk.fill.2": 136333,
+        "allocate.thunk.fill.3": 43044
+      },
+      "generated_workers": [
+        "mlf.worker.2565"
+      ],
+      "sites": [
+        {
+          "index": 125785,
+          "calls": 338511,
+          "function": "mlf.worker.2565",
+          "original_line": 40904,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125786,
+          "calls": 338511,
+          "function": "mlf.worker.2565",
+          "original_line": 40905,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125787,
+          "calls": 26405,
+          "function": "mlf.worker.2565",
+          "original_line": 40908,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125788,
+          "calls": 3904,
+          "function": "mlf.worker.2565",
+          "original_line": 40913,
+          "helper": "thunk.inline"
+        },
+        {
+          "index": 125789,
+          "calls": 3904,
+          "function": "mlf.worker.2565",
+          "original_line": 40914,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125790,
+          "calls": 3904,
+          "function": "mlf.worker.2565",
+          "original_line": 40915,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125791,
+          "calls": 3904,
+          "function": "mlf.worker.2565",
+          "original_line": 40916,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125792,
+          "calls": 246068,
+          "function": "mlf.worker.2565",
+          "original_line": 40939,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 125793,
+          "calls": 380271,
+          "function": "mlf.worker.2565",
+          "original_line": 40964,
+          "helper": "construct.2"
+        },
+        {
+          "index": 125794,
+          "calls": 424421,
+          "function": "mlf.worker.2565",
+          "original_line": 40983,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 125795,
+          "calls": 5022,
+          "function": "mlf.worker.2565",
+          "original_line": 41007,
+          "helper": "closure.capture.2"
+        },
+        {
+          "index": 125796,
+          "calls": 136333,
+          "function": "mlf.worker.2565",
+          "original_line": 41050,
+          "helper": "allocate.thunk.fill.2"
+        },
+        {
+          "index": 125797,
+          "calls": 43044,
+          "function": "mlf.worker.2565",
+          "original_line": 41070,
+          "helper": "allocate.thunk.fill.3"
+        }
+      ],
+      "unit": "library-prelude-mlf-xmlf",
+      "trace_name": "module_c1_mlfz2dzxmlfz2fz0z2ez3z2ez0z2fzlibrary_18z3azBootstrapz2ezXz2ezPretty10z3aztypeChunks5z3azvalue0z3az"
+    }
+  },
+  "portable_tools": {
+    "native_allocation_sites.py": "5630e78192598a32f3ffbb146e4c04d9030a9805cc62d60711ea747887e9436a",
+    "test_native_allocation_sites.py": "a64b0e3677962b769c835c3997112f068fd860e22160d414bb305254b99c1de5"
+  },
+  "tests": {
+    "windows-normal": "bfcd90978618f2253892e2ad6d0621e04d1c9d120dd803870a44a7ebb0628c17",
+    "windows-optimized": "2088d1a88ff78dbabf1d935d87aa3e6aeba11fe72d8ecf56ff051e7fb7eed57b",
+    "linux-normal": "bd8a0d5ff02fc22b1db34668fea3198e959b81130586a98bf04b5f6b0a960c96",
+    "linux-optimized": "3c98db7eca6e5e21d5ae1c92ad4c71a54093bfdb20dc69d746e72682ca1d869a"
+  }
+}

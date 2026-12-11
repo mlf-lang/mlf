@@ -1,0 +1,190 @@
+{
+  "order": "ABBA",
+  "flags": {
+    "A": "-F2 -A32m",
+    "B": "-F1.5 -A32m"
+  },
+  "target": "580b032228107c96d467d36fc2f3d20d04a5c8fd8336e5969f3579de1546d51d",
+  "producer": "d79560fd598f0b212af39dd509f553a828ff3658",
+  "scope": "Hosted compiler only, same ordinary CLI and full production split. The reference GHC compiler and its controls are unchanged. Single-machine diagnostic cohort.",
+  "runs": [
+    {
+      "arm": "A",
+      "elapsed_s": 133.13340162399982,
+      "cpu_s": 131.64637000000002,
+      "process_tree_rss_bytes": 1257570304,
+      "single_process_rss_bytes": 1024241664,
+      "receipt": "5c1c371dcf8399eebad5ce941f0b99c87ebb743562644cb96706a4f61931b00a",
+      "semantic": "1d514ec3c1fde497d5b2bf186f946b332daf58628229a22fccc36aa0b4e7c68c",
+      "tools": {
+        "compiler": "4fc08cdc6068a6e9ffbe114cc8137d4a835c801e615f88d5c07cb8da337fc776",
+        "manager": "9321f30edfe86b0b02c2c8c4a4cd3bb76e30e6c3b081ed9d3b4ba8002322f9d9",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "admission": [
+        {
+          "stage": "check",
+          "mode": "source",
+          "count": 9
+        },
+        {
+          "stage": "link",
+          "mode": "ir",
+          "count": 1
+        },
+        {
+          "stage": "link",
+          "mode": "native",
+          "count": 9
+        }
+      ]
+    },
+    {
+      "arm": "B",
+      "elapsed_s": 137.40625497699875,
+      "cpu_s": 136.09716,
+      "process_tree_rss_bytes": 1859207168,
+      "single_process_rss_bytes": 867074048,
+      "receipt": "b83fd6924ab9e69a4a4a0007b0b90f904a3abfa725d62f58a786d1af43a472fc",
+      "semantic": "299cb50ff5103f15aa43b3a5c6a9cb457a1b130d84611f98014fde56df2a0ed6",
+      "tools": {
+        "compiler": "d77bc6f3e0bdb100825df2a9356c217c3523872797db3236d12d2b4f5cd2d493",
+        "manager": "9321f30edfe86b0b02c2c8c4a4cd3bb76e30e6c3b081ed9d3b4ba8002322f9d9",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "admission": [
+        {
+          "stage": "check",
+          "mode": "source",
+          "count": 9
+        },
+        {
+          "stage": "link",
+          "mode": "ir",
+          "count": 1
+        },
+        {
+          "stage": "link",
+          "mode": "native",
+          "count": 9
+        }
+      ]
+    },
+    {
+      "arm": "B",
+      "elapsed_s": 135.39932897200015,
+      "cpu_s": 134.008313,
+      "process_tree_rss_bytes": 1364148224,
+      "single_process_rss_bytes": 867074048,
+      "receipt": "ecc9ec3efce9e80864442377732305f9838cca4beaf0218b7436773576ff6a60",
+      "semantic": "db1956a65dd4c7cb4fa8022cc1c9f6bc28ec5135b542d27840957e91541bb157",
+      "tools": {
+        "compiler": "d77bc6f3e0bdb100825df2a9356c217c3523872797db3236d12d2b4f5cd2d493",
+        "manager": "9321f30edfe86b0b02c2c8c4a4cd3bb76e30e6c3b081ed9d3b4ba8002322f9d9",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "admission": [
+        {
+          "stage": "check",
+          "mode": "source",
+          "count": 9
+        },
+        {
+          "stage": "link",
+          "mode": "ir",
+          "count": 1
+        },
+        {
+          "stage": "link",
+          "mode": "native",
+          "count": 9
+        }
+      ]
+    },
+    {
+      "arm": "A",
+      "elapsed_s": 132.56118708600115,
+      "cpu_s": 131.290747,
+      "process_tree_rss_bytes": 1257574400,
+      "single_process_rss_bytes": 1024245760,
+      "receipt": "7c0e108aeb8cafcd5dcba7de3e19045707b188229ff1a228162b87780d13c4ae",
+      "semantic": "b4cbe4ac5756e261f28e6381c76dfe89c3308e35eeb56bf726aaa2f588b60573",
+      "tools": {
+        "compiler": "4fc08cdc6068a6e9ffbe114cc8137d4a835c801e615f88d5c07cb8da337fc776",
+        "manager": "9321f30edfe86b0b02c2c8c4a4cd3bb76e30e6c3b081ed9d3b4ba8002322f9d9",
+        "clang": "8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45",
+        "runner": "7d6b01d6102fbc6fb5150bd1f53e33874737dcec33ce54f35c8f92fd87fa0088",
+        "runtime": "867e8b1c4c81b2470abe66b377ae3d4730d21ef8629a933efe9d79a1c8f4a0a8"
+      },
+      "products": {
+        "emlf": "8c56ab516036416081f8b5a188afa04b1650ef2bdf2793979f52b716f631f4dd"
+      },
+      "queries": {
+        "group_count": 8081,
+        "inferred_groups": 8081,
+        "reused_groups": 0
+      },
+      "admission": [
+        {
+          "stage": "check",
+          "mode": "source",
+          "count": 9
+        },
+        {
+          "stage": "link",
+          "mode": "ir",
+          "count": 1
+        },
+        {
+          "stage": "link",
+          "mode": "native",
+          "count": 9
+        }
+      ]
+    }
+  ],
+  "medians": {
+    "A": {
+      "elapsed_s": 132.84729435500049,
+      "cpu_s": 131.46855850000003,
+      "process_tree_rss_bytes": 1257572352.0,
+      "single_process_rss_bytes": 1024243712.0
+    },
+    "B": {
+      "elapsed_s": 136.40279197449945,
+      "cpu_s": 135.05273649999998,
+      "process_tree_rss_bytes": 1611677696.0,
+      "single_process_rss_bytes": 867074048.0
+    }
+  }
+}
