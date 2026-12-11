@@ -99,6 +99,25 @@ The two-tool producer build and the separate 25-module `mlf-crates` profiles
 are excluded from these times. The profiles cover checked artifact production.
 They do not measure LLVM generation or linking.
 
+### Fixed-count integer right shifts
+
+Both ordinary split lanes were measured with the same frozen target, fresh
+target directories, one Linux CPU, and two GHC controls bracketing four MLF
+builds (A, B, B, A). The GHC-hosted compiler took 135.16 s before and 134.60 s
+after the change, against 116.05 s for GHC. The native compiler took 233.44 s
+before and 232.57 s after, against 117.10 s for GHC. The candidate/GHC ratios
+were 1.160 and 1.986. Maximum sampled process-tree RSS rose from 1,183 to
+1,237 MiB in the hosted lane and fell from 2,788 to 2,549 MiB in the native
+lane. A single high native control contributed to that latter difference.
+A brief read-only source search coincided with the hosted series.
+
+The [receipt](evidence/split-fixed-count-right-shift.json) records the two
+producer pairs, semantic checks, independently reproduced frozen outputs,
+per-run phase measurements, and generated-program checks. To reproduce the
+candidate, apply [the patch](evidence/fixed-count-right-shift.patch) to
+`4868cbe88b4553d00b022d5fe333ae800eb1bfed` using `git apply` and follow the
+ordinary split measurement procedure above. The compiler default is unchanged.
+
 ### Linux child process launch
 
 On Linux with glibc 2.24 or later, the compiler and package manager can
