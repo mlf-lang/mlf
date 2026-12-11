@@ -153,6 +153,12 @@ builds all linked the same target executable.
 The native timing pairs changed in opposite directions and both peak
 memory measures increased. The direct writer remains an experimental patch.
 
+### Collecting nominal names from checked crate bodies
+
+The checked crate ABI rejects undeclared nominal datatypes in sorted order. The [candidate implementation and regression](evidence/checked-nominal-census.patch) collect names from terms, types, declarations and computation evidence into one set. On the captured 25-module library, the original collector visited terms 458,095 times and types 1,023,247 times. Its retained LLVM and ABI bytes matched across eight uninstrumented runs. Median allocations decreased from 30.61 to 29.91 GB while the highest-residency metric for that isolated action rose by about 18 MiB. An independent differential covered 657 terms, deep left and right spines, 4,096 distinct names and repeated declarations.
+
+The hosted frozen-108 cold build took 134.50 s with the original compiler and 133.28 s with the candidate. GHC took 117.83 s, for a candidate/GHC ratio of 1.1311. The forward and reverse comparisons saved 0.59 and 1.84 s. The highest process RSS fell from 959.8 to 957.8 MiB. The process-tree peak fell from 1206.3 to 1180.6 MiB. All four linked compilers matched byte for byte. The [hosted receipt](evidence/split-checked-nominal-census.json) includes individual timings, per-crate actions, cold/warm/edit behavior and 80 generated-program executions. The native candidate also passed the 17-case language check. Its independent end-to-end comparison is pending.
+
 ### Checked scoped fields at the boxed crate boundary
 
 For #229, this [placement experiment](evidence/boxed-checked-scope-placement.patch) combines scoped constructor-field folding with erasure before running the existing erased optimizer. The retained 25-module action exercised the library entry. The separate ABI fixtures exercised the library and factory-root entries 7 and 8 times respectively, with zero visits to the generic root. Both routes produced the same trees as the original pass. All 12 emitted LLVM files matched byte for byte and assembled. A separate differential covered 1,899 scoped comparisons. The retained action median moved from 11.25 to 11.12 s.
