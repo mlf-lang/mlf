@@ -153,6 +153,17 @@ builds all linked the same target executable.
 The native timing pairs changed in opposite directions and both peak
 memory measures increased. The direct writer remains an experimental patch.
 
+### Checked scoped fields at the boxed crate boundary
+
+For #229, this [placement experiment](evidence/boxed-checked-scope-placement.patch) combines scoped constructor-field folding with erasure before running the existing erased optimizer. The retained 25-module action exercised the library entry. The separate ABI fixtures exercised the library and factory-root entries 7 and 8 times respectively, with zero visits to the generic root. Both routes produced the same trees as the original pass. All 12 emitted LLVM files matched byte for byte and assembled. A separate differential covered 1,899 scoped comparisons. The retained action median moved from 11.25 to 11.12 s.
+
+| Producer | Baseline s | Candidate s | GHC s | Candidate/GHC | Process MiB, A / B | Tree MiB, A / B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GHC-hosted | 134.87 | 134.58 | 117.69 | 1.1435 | 959.8 / 959.8 | 1950.3 / 1912.7 |
+| Native stage 2 | 233.48 | 233.18 | 119.03 | 1.9590 | 2051.7 / 2029.7 | 2570.9 / 2548.5 |
+
+The first hosted pair saved 0.83 s and the reverse pair took 0.24 s longer. The first native pair took 1.05 s longer and the reverse pair saved 1.67 s. All eight linked MLF executables matched. Each lane retained warm and edited query reuse. Both hosted maximum tree samples included two emlf processes with equal RSS, and the sampler counted both. The [full receipt](evidence/split-boxed-checked-scope-placement.json) includes individual timings, phase samples, memory, generated-code checks and an additional native-cohort GHC control of 120.19 s. The paired timings support keeping the placement as an experiment.
+
 ### Single-shape artifact decoding
 
 The checked artifact reader asks which type shape has already been decoded for a wire node. On the retained 25-module action, 522,833 of 1,625,867 lookups found a single cached shape. The [experiment](evidence/single-shape-decode-memo.patch) stores that first shape and value directly, then creates a list when a second shape appears. On this action the hosted median fell from 11.255 to 11.055 seconds, while peak RSS rose from 504,456 to 559,502 KiB.

@@ -1,0 +1,71 @@
+diff --git a/libraries/mlf-llvm/Bootstrap/LLVM/Library.hs b/libraries/mlf-llvm/Bootstrap/LLVM/Library.hs
+index f7c301c27207cdac5c441db4fe1299a5fd6bc4b0..9fa737eda2fbaae5edffd9d6eebe65d88b422c02 100644
+--- a/libraries/mlf-llvm/Bootstrap/LLVM/Library.hs
++++ b/libraries/mlf-llvm/Bootstrap/LLVM/Library.hs
+@@ -203,6 +203,10 @@
+   libraryTypeNames layout linked = mapEither (checkedTypeNames layout) (libraryTerm layout linked);
+   crateFamilyPlans cs ds = Codegen.familyPlans cs (LLVM.entryFamilies ds);
+   crateExhaustiveness ds = Codegen.familyExhaustiveness (LLVM.entryFamilies ds);
++  -- Use the same scoped field analysis before erasure in the boxed crate
++  -- entries. The remaining erased optimizer and independent object ABI are shared.
++  optimizeBoxedTerm :: XTerm -> XErased;
++  optimizeBoxedTerm term = Optimize.optimizeAfterFields (Optimize.eraseScopedFieldsInt IM.empty term);
+   generateWithTags :: Map String ((,) Int Int) -> Checked.CheckedTerm -> Either String ((,) String ([] String));
+   generateWithTags cs checked = let {
+     -- Whole-program strict-wrapper erasure changes constructor representation.
+@@ -210,7 +214,7 @@
+     ds = fst (checkedParts checked);
+     plans = crateFamilyPlans cs ds;
+     families = crateExhaustiveness ds;
+-    optimized = Optimize.optimizeChecked (X.erase (Checked.term checked))
++    optimized = optimizeBoxedTerm (Checked.term checked)
+   } in Codegen.generatePreparedProgramWithFamilies families False S.empty cs plans optimized;
+   chunks :: [] String -> [] String;
+   chunks = map (\line -> line ++ "\n");
+@@ -463,7 +467,7 @@
+       ensure (T.alphaEq ty (Checked.typeOf checked)) "native crate export product type mismatch";
+       let { prefix = crateSymbol layout;
+             exportCount = length paths;
+-            optimized = Optimize.optimizeChecked (X.erase (Checked.term checked)) };
++            optimized = optimizeBoxedTerm (Checked.term checked) };
+       unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
+       (,) importNames rawBody <- stripOuterAbs importCount unwrapped;
+       let { lifted = liftExportLeaves logicalExportCount hasOuterFactory rawBody;
+@@ -541,7 +545,7 @@
+     tags <- crateConstructorTags ds;
+     (,) imports result <- crateParameters plain body (Checked.typeOf checked);
+     validate result;
+-    let { optimized = Optimize.optimizeChecked (X.erase (Checked.term checked));
++    let { optimized = optimizeBoxedTerm (Checked.term checked);
+           plans = crateFamilyPlans tags ds;
+           families = crateExhaustiveness ds };
+     if all (\arity -> arity == 0) arities then do {
+diff --git a/tests/indexvec/Graphs.hs b/tests/indexvec/Graphs.hs
+index ecc398b4f7b6ef00fe748a07e344004ed0c7165d..68064673bf3620657490ae79a88a021e719f275d 100644
+--- a/tests/indexvec/Graphs.hs
++++ b/tests/indexvec/Graphs.hs
+@@ -5087,7 +5087,24 @@
+     Left (H.HostError msg) -> unless (msg == missing dangling) (fail "original missing binder identity")
+     Right _ -> fail "missing binder accepted"
+
++boxedScopePlacementChecks :: IO ()
++boxedScopePlacementChecks = do
++  let int = T.XCon "Int" []
++      name i = T.XName i "slot"
++      var i = T.XVarTerm (name i)
++      select = T.XAbs (name 2) int (T.XAbs (name 3) int (var 2))
++      delayed = T.XApp (T.XPrimitive T.PPanic [int]) (T.XStringTerm "unused")
++      wrapper = T.XWithData [] (T.XLet (name 1) select
++        (T.XApp (T.XApp (var 1) (T.XIntTerm 7)) delayed))
++      before = Optimize.foldScopedFieldsInt IntMap.empty (X.erase wrapper)
++      placed = Optimize.eraseScopedFieldsInt IntMap.empty wrapper
++  check "checked field projection preserves the boxed library representation" True (X.equalErased before placed)
++  case placed of
++    T.XELet _ _ body -> check "discarded library argument stays lazy" True (X.equalErased body (T.XEInt 7))
++    _ -> fail "expected original boxed library binding"
++
+ main = do
++  boxedScopePlacementChecks
+   resolvedGraphTraversalChecks
+   ownedDeclarationUseChecks
+   graphRereadChecks
