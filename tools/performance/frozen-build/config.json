@@ -23,6 +23,15 @@
     "disk_free_floor_mib": 3072,
     "gc_free_space_divisor": 1
   },
+  "matrix": {
+    "max_repeats": 4,
+    "endpoints": {
+      "hosted_fused": "crate-plan-v1",
+      "native_split": "production-split-native-v1",
+      "hosted_split": "production-split-hosted-v1",
+      "native_fused": "crate-plan-native-v1"
+    }
+  },
   "gate": {
     "max_rts_allocated_regression_pct": 2.0,
     "max_peak_rss_regression_pct": 8.0,
