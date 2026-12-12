@@ -903,6 +903,27 @@ const changeOption=(step,flag,replacement)=>{
 };
 const cases=[
   ['schedule',()=>verify(workflow)],
+  ['shared-ghc-host-libraries',()=>{
+    const source='/etc/apt/sources.list.d/ubuntu.sources';
+    const apt=['sudo','apt-get','-o','Dir::Etc::SourceList='+source,'-o','Dir::Etc::SourceParts=/dev/null'];
+    for(const name of ['shared-ghc-install','shared-ghc-receive']) {
+      const step=commandStep(composite(name),'apt-get');
+      assert.equal(step.shell,'bash');
+      assert.ok(!step['continue-on-error']);
+      for(const install of ['true','false']) {
+        assert.equal(selected(step,{inputs:{install}}),name==='shared-ghc-install'||install!=='true');
+      }
+      const options={commands:['test','sudo'],shell:step.shell};
+      const calls=argvCalls(step,{},options);
+      assert.deepEqual(calls.map(call=>call.argv),[
+        ['test','-s',source],
+        [...apt,'update','--error-on=any','--no-list-cleanup'],
+        [...apt,'install','-y','build-essential','clang','libgc-dev','libgmp-dev','libnuma-dev',
+          'libncurses-dev','pkg-config','xz-utils'],
+      ]);
+      requireFailurePropagation(step.run,options,calls);
+    }
+  }],
   ['qualification-evidence-transport',()=>verifyQualificationEvidence(qualificationAction())],
   ['mutation/qualification-discovery-deleted',()=>{
     const value=qualificationAction();
