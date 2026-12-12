@@ -148,6 +148,24 @@ Decisions use the unrounded ratio. Any failed limit exits nonzero. Reports retai
 every sample, medians, extrema, median absolute deviation, and hashes of each
 executable, LLVM module and object.
 
+### Identify failed performance limits
+
+For `performance limits exceeded; see results.json`, inspect the recorded
+checks rather than the last workload printed in the job log. In the
+`benchmark-game-macos-arm64` qualification artifact, use the `results.json`
+under `benchmark-game/results/` (the checkout path is
+`.mlf-build/benchmark-game/results/results.json`). From the report's directory:
+
+```sh
+jq -r '.performance_checks[] | select(.passed == false) |
+  [.benchmark, .dimension, .mlf_over_c, .maximum_ratio] | @tsv' results.json
+```
+
+The columns are workload, compilation or runtime, measured MLF/C ratio, and
+limit. Use the recorded `passed` field rather than comparing rounded values.
+An absent report or an empty check array is not evidence that the performance
+gate passed; correctness-only mode records no performance checks.
+
 The existing native C process and binary-file transports under `tests/native/` supply
 clocks, process isolation and raw bytes. Assertions and orchestration run in
 MLF. The measured orchestration does not invoke Python or Cabal; GHC is only
