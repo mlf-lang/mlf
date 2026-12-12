@@ -2771,6 +2771,29 @@ sharedFunctionDiamondChecks = do
         T.Right value -> check "shared function branch result" expected value
         T.Left why -> fail (H.unpack why)
 
+ownedDeclarationUseChecks :: IO ()
+ownedDeclarationUseChecks = do
+  let x = T.XName 3 "x"
+      y = T.XName 11 "bound"
+      var = T.XEVar x
+      unit = Optimize.indexUses var
+      base = Optimize.indexUses (T.XEApp var var)
+      zero = Optimize.indexUses (T.XEInt 0)
+      start = Optimize.beginStats base
+  forM_ [0,1,2,3] $ \weight ->
+    forM_ [zero,unit,base] $ \rhs ->
+      forM_ [x,y] $ \name -> do
+        let state = Optimize.updateStats 41 weight rhs start
+        check "compiler-owned use classification agrees at both rewrite thresholds"
+          (min 2 (Optimize.statsCount state name)) (Optimize.indexedSpineUseClass state name)
+  let raw = Optimize.updateStats 41 (-1) unit start
+      previous = IntMap.singleton 11 (Optimize.StableRhs var
+        (Optimize.IndexedUses var (IntMap.singleton 3 (Optimize.UseCount x (-1))) Optimize.UseLeaf))
+      ((hit,cache),seed) = Optimize.runFresh (Optimize.normalizeStableRhs previous IntMap.empty y var) 387
+  check "raw signed spine counts contribute to public queries" 1 (Optimize.statsCount raw x)
+  check "externally supplied cached declarations keep their original use information"
+    (-1,1,387) (Optimize.useCount x hit,IntMap.size cache,seed)
+
 deferredAliasSpineChecks :: IO ()
 deferredAliasSpineChecks = do
   let name i = T.XName i "binding"
@@ -5053,6 +5076,7 @@ main = do
   signedLocalChecks
   knownConstructorFoldChecks
   deferredAliasSpineChecks
+  ownedDeclarationUseChecks
   checkedFallthroughSharingChecks
   sharedFunctionDiamondChecks
   continuationPipelineChecks
