@@ -72,7 +72,7 @@ unchanged. Keep the whole package when using its `bin` directory directly.
 For complete native qualification and the ten-workload Benchmark Game before
 a release, select `full_validation` or `self_host` in a manual CI run and
 leave Windows-only mode off. That run sets `build_packages=false`.
-The [CI policy](ci.md#optional-complete-qualification-automatic-invocation-paused)
+The [CI policy](ci.md#complete-native-qualification)
 describes the platform coverage, benchmark inputs and performance gate.
 
 For a release on all three platforms, update `VERSION`,
