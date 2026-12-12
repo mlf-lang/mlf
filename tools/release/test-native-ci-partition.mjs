@@ -177,7 +177,19 @@ function verifyPartition(value) {
     assert.ok(!steps(owner).some(step => step.run?.includes('clang-19')));
     const consumerPilot=commandStep(entry,'--reuse-shared-o2');
     const installConsumer=commandStep(entry,'apt-get install -y clang-19');
-    const independent=commandStep(job(value,'async-language'),'tools/shared/prepare_async_ghc.py');
+    const control=job(value,'async-language');
+    const independent=commandStep(control,'tools/shared/prepare_async_ghc.py');
+    const oracleScripts=['tests/fixtures/async-completion/check.sh','tools/release/test-async-package.sh'];
+    const pilotSuites=oracleScripts.map(script=>commandStep(entry,script));
+    const join=commandStep(entry,'--slurpfile proof');
+    const localJoin=commandStep(control,'--slurpfile proof');
+    assert.equal(localJoin.run,join.run);
+    assert.equal(join.env.ASYNC_ROUTE,'shared-o2');
+    assert.equal(localJoin.env.ASYNC_ROUTE,'local-build');
+    assert.equal(localJoin.if,independent.if);
+    assert.ok(control.steps.indexOf(localJoin)>control.steps.indexOf(commandStep(control,oracleScripts[1])));
+    const pilotSteps=[installConsumer,receive,consumerPilot,...pilotSuites,join];
+    assert.deepEqual(pilotSteps,entry.steps.filter(s=>pilotSteps.includes(s)));
     assert.ok(entry.steps.indexOf(installConsumer)<entry.steps.indexOf(receive));
     assert.ok(entry.steps.indexOf(receive)<entry.steps.indexOf(consumerPilot));
     for (const event_name of ['pull_request','push','merge_group','workflow_dispatch']) {
@@ -187,7 +199,7 @@ function verifyPartition(value) {
         const active=event_name==='pull_request' && labels.length===2;
         assert.equal(pilot,String(active)); // ci:skip is enforced by the enclosing job.
         const env={ASYNC_O2_PILOT:pilot};
-        for (const matrix of allLegs(value)) for (const step of [consumerPilot,installConsumer]) {
+        for (const matrix of allLegs(value)) for (const step of [consumerPilot,installConsumer,...pilotSuites,join]) {
           assert.equal(selected(step,{env,matrix}),active && matrix.preparation==='parity');
         }
       }
@@ -212,7 +224,82 @@ function verifyPartition(value) {
         ...(os==='Linux' && pilot==='true'?['--producer-cc',pilotCC]:[])]}]);
       requireFailurePropagation(independent.run,options,calls);
     }
+    // Execute the registered fixture invocations and their receipt checks on both routes.
+    for (const [jobEntry,dir,out,binPath] of [
+      [entry,'.mlf-build/async-o2-pilot','.mlf-build/async-o2-pilot/oracles','/usr/lib/llvm-19/bin:/nonexistent'],
+      [control,'.mlf-build/async-ghc','.mlf-build','/nonexistent']]) {
+      const compiler=path.join(process.cwd(),dir,'bin/emlf'), manager=path.join(process.cwd(),dir,'bin/mlfpkg');
+      const [language,packages]=oracleScripts.map(script=>commandStep(jobEntry,script));
+      for (const [step,expected] of [[language,[
+        ['tests/fixtures/async-completion/check.sh','--language-only'],
+        ['tools/release/test-async-process.sh',compiler,out+'/async-process-parity'],
+        ['tools/release/test-async-task.sh',compiler,out+'/async-task-parity']]],
+        [packages,[['tools/release/test-async-package.sh',compiler,manager,out+'/async-package-parity']]]]) {
+        const options={env:step.env,commands:['bash','jq'],
+          variables:['EMLF','MLF_ASYNC_COMPLETION_BUILD_DIR','MLF_ASYNC_SOURCE_COMPILE_TIMEOUT','PATH']};
+        const calls=argvCalls(step,{},options), fixtures=calls.filter(c=>c.argv[0]==='bash');
+        assert.deepEqual(fixtures.map(c=>c.argv.slice(1)),expected);
+        assert.ok(fixtures.every(c=>c.PATH===binPath));
+        if (step===language) {
+          assert.equal(fixtures[0].EMLF,compiler);
+          assert.equal(fixtures[0].MLF_ASYNC_COMPLETION_BUILD_DIR,out+'/async-completion-gate');
+          assert.deepEqual(fixtures.slice(1).map(c=>c.MLF_ASYNC_SOURCE_COMPILE_TIMEOUT),['1800','2100']);
+        }
+        requireFailurePropagation(step.run,options,calls);
+      }
+    }
+    inFixture(root=>{
+      const dirs=['async-completion-gate','async-process-parity','async-task-parity','async-package-parity'];
+      const sha=letter=>letter.repeat(64), id=letter=>({sha256:sha(letter)});
+      const proof={complete:true,route:'shared-o2',archive_sha256:sha('a'),compiler:id('b'),
+        manager:id('c'),runner:id('d'),runner_clang:id('e')};
+      const results=step=>[
+        {source_native_fixtures:1,clang_sha256:sha('e')},
+        {panic_cleanup_cases:1,clang_sha256:sha('e')},
+        {whitebox_cases:1}, // Task records its compiler, not Clang.
+        {cache_replay:true,clang_sha256:sha('e'),manager_sha256:sha('c'),runner_sha256:sha('d')},
+      ].map((fields,i)=>({...fields,complete:true,compiler_sha256:sha('b'),observations:{stdout:sha('1')},
+        work:path.join(root,step.env.ASYNC_RESULTS,dirs[i],'run.example')}));
+      const receipts=results(join);
+      const write=(rel,data)=>{
+        const file=path.join(root,rel);
+        if (data===undefined) return fs.rmSync(file,{force:true});
+        fs.mkdirSync(path.dirname(file),{recursive:true});
+        fs.writeFileSync(file,[].concat(data).map(item=>JSON.stringify(item)).join('\n'));
+      };
+      const check=(p,rs,pass,step=join)=>{
+        write(step.env.ASYNC_TOOLS+'/async-tools.json',p);
+        dirs.forEach((dir,i)=>write(step.env.ASYNC_RESULTS+'/'+dir+'/result.json',rs[i]));
+        const env={PATH:process.env.PATH,GITHUB_WORKSPACE:root,...step.env};
+        if (step===join) env.SHARED_DIGEST=sha('a');
+        const result=spawnSync('/bin/bash',['-e','-c',step.run],{cwd:root,encoding:'utf8',env});
+        assert.equal(result.status===0,pass,result.stderr);
+      };
+      check(proof,receipts,true);
+      const local={...proof,route:'local-build'};
+      delete local.archive_sha256;
+      check(local,results(localJoin),true,localJoin);
+      check(proof,results(localJoin),false,localJoin);
+      check(local,receipts,false,localJoin); // Even identical tool hashes cannot mix routes.
+      check(undefined,receipts,false);
+      check([proof,proof],receipts,false);
+      for (const [i,r] of receipts.entries()) {
+        for (const replacement of [undefined,[],[r,r],{...r,observations:{}},receipts[(i+1)%dirs.length]]) {
+          check(proof,receipts.map((item,j)=>i===j?replacement:item),false);
+        }
+      }
+      // Both report interpreter + LLVM. Rewriting a Process path cannot make it a Task proof.
+      check(proof,receipts.map((r,i)=>i===2?{...receipts[1],work:r.work}:r),false);
+      check(proof,receipts.map((r,i)=>i===2?{...r,clang_sha256:sha('f')}:r),false);
+      check(proof,receipts.map((r,i)=>i===1?{...r,work:receipts[2].work}:r),false);
+      for (const wrong of [{route:'local-build'},{complete:false},{archive_sha256:sha('f')},{compiler:{}}])
+        check({...proof,...wrong},receipts,false);
+      for (const [i,fields] of receipts.entries()) for (const key of Object.keys(fields)) {
+        check(proof,receipts.map((r,j)=>j!==i?r:{...r,[key]:key==='complete'?false:sha('f')}),false);
+      }
+    });
     const pilotEvidence=actionStep(entry,'actions/upload-artifact');
+    assert.ok(paths(pilotEvidence).includes('.mlf-build/async-o2-pilot/oracles/**/*.json'));
     assert.ok(paths(pilotEvidence).includes('.mlf-build/async-o2-pilot/async-tools.json'));
     for(const hit of ['true','false','']) for(const pilot of ['true','false']) {
       const actual=render(built.env.VERIFIED_OBJECTS,{steps:{[restore.id]:{outputs:{hit}}}});

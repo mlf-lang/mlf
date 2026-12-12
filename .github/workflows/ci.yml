@@ -321,6 +321,68 @@ jobs:
         if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
         run: |
           python3 -B tools/shared/prepare_async_ghc.py --reuse-shared-o2 --optimization 2 --clang /usr/lib/llvm-19/bin/clang --producer-cc "$ASYNC_O2_PILOT_PRODUCER_CC" --build-dir .mlf-build/async-o2-pilot
+      - name: Run completion, process and task oracles with transferred tools
+        if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
+        env: &transferred_async_oracles
+          ASYNC_ROUTE: shared-o2
+          ASYNC_TOOLS: .mlf-build/async-o2-pilot
+          ASYNC_RESULTS: .mlf-build/async-o2-pilot/oracles
+          ASYNC_LLVM_BIN: /usr/lib/llvm-19/bin
+        run: &async_language_oracles |
+          set -euo pipefail
+          export PATH="${ASYNC_LLVM_BIN:+$ASYNC_LLVM_BIN:}$PATH"
+          compiler="$PWD/$ASYNC_TOOLS/bin/emlf"
+          MLF_ASYNC_COMPLETION_BUILD_DIR="$ASYNC_RESULTS/async-completion-gate" EMLF="$compiler" python3 -B tools/testing/run.py async-completion
+          # Local arm64 GHC O0 source times were 1452s for Process and 1842s for Task Processes.
+          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=1800 python3 -B tools/testing/run.py async-process -- "$compiler" "$ASYNC_RESULTS/async-process-parity"
+          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=2100 python3 -B tools/testing/run.py async-task -- "$compiler" "$ASYNC_RESULTS/async-task-parity"
+          jq -e '.complete == true and .backends == ["source-interpreter", "target-interpreter", "llvm"]' "$ASYNC_RESULTS/async-completion-gate/result.json"
+          for suite in async-process-parity async-task-parity; do
+            jq -e '.complete == true and .backends == ["interpreter", "llvm"]' "$ASYNC_RESULTS/$suite/result.json"
+          done
+      - name: Run checked-package oracles with transferred tools
+        if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
+        env: *transferred_async_oracles
+        run: &async_package_oracles |
+          set -euo pipefail
+          export PATH="${ASYNC_LLVM_BIN:+$ASYNC_LLVM_BIN:}$PATH"
+          compiler="$PWD/$ASYNC_TOOLS/bin/emlf"
+          manager="$PWD/$ASYNC_TOOLS/bin/mlfpkg"
+          python3 -B tools/testing/run.py async-package -- "$compiler" "$manager" "$ASYNC_RESULTS/async-package-parity"
+          jq -e '.complete == true and .backend == "llvm" and .cache_replay == true and .opaque_rejections == 6 and .type_rejections == 1' \
+            "$ASYNC_RESULTS/async-package-parity/result.json"
+      - name: Match the four suite results to the authenticated transfer
+        if: env.ASYNC_O2_PILOT == 'true' && matrix.preparation == 'parity'
+        env: *transferred_async_oracles
+        run: &async_receipt_check |
+          jq -e -n --arg route "$ASYNC_ROUTE" --arg digest "${SHARED_DIGEST:-}" \
+            --arg results "$GITHUB_WORKSPACE/$ASYNC_RESULTS" --slurpfile proof "$ASYNC_TOOLS/async-tools.json" \
+            --slurpfile completion "$ASYNC_RESULTS/async-completion-gate/result.json" \
+            --slurpfile process "$ASYNC_RESULTS/async-process-parity/result.json" \
+            --slurpfile task "$ASYNC_RESULTS/async-task-parity/result.json" \
+            --slurpfile package "$ASYNC_RESULTS/async-package-parity/result.json" '
+            def sha256: type == "string" and test("^[0-9a-f]{64}$");
+            def suite($name; $compiler):
+              length == 1 and (.[0] | .complete == true and .compiler_sha256 == $compiler and
+                (.observations | type == "object" and length > 0 and all(.[]; sha256)) and
+                (.work | split("/") | (.[0:-1] | join("/")) == ($results + "/" + $name) and
+                  (.[-1] | test("^run[.][a-zA-Z0-9]+$"))));
+            $proof[0] as $p |
+            ($proof | length) == 1 and $p.complete == true and $p.route == $route and
+            ($route == "local-build" or ($route == "shared-o2" and
+              ($digest | sha256) and $p.archive_sha256 == $digest)) and
+            ([$p.compiler.sha256,$p.manager.sha256,$p.runner.sha256,$p.runner_clang.sha256] |
+              all(.[]; sha256)) and
+            ($completion | suite("async-completion-gate"; $p.compiler.sha256)) and
+            ($process | suite("async-process-parity"; $p.compiler.sha256)) and
+            ($task | suite("async-task-parity"; $p.compiler.sha256)) and
+            ($package | suite("async-package-parity"; $p.compiler.sha256)) and
+            ($completion[0].source_native_fixtures | type == "number" and . > 0) and
+            $process[0].panic_cleanup_cases == 1 and
+            ($task[0].whitebox_cases | type == "number" and . > 0) and $package[0].cache_replay == true and
+            ([$completion,$process,$package] | all(.[]; .[0].clang_sha256 == $p.runner_clang.sha256)) and
+            ($task[0] | (has("clang_sha256") | not) or .clang_sha256 == $p.runner_clang.sha256) and
+            $package[0].manager_sha256 == $p.manager.sha256 and $package[0].runner_sha256 == $p.runner.sha256'
       # The CLI writes query graphs; retained legacy .mlfq API controls remain below.
       - name: Check query graph fingerprints and publication recovery
         if: matrix.optimizer_shard == 'shapes'
@@ -750,6 +812,11 @@ jobs:
             .mlf-build/async-o2-pilot/async-tools.json
             .mlf-build/async-o2-pilot/*.stdout
             .mlf-build/async-o2-pilot/*.stderr
+            .mlf-build/async-o2-pilot/oracles/**/*.json
+            .mlf-build/async-o2-pilot/oracles/**/*.stdout
+            .mlf-build/async-o2-pilot/oracles/**/*.stderr
+            .mlf-build/async-o2-pilot/oracles/**/*.status
+            .mlf-build/async-o2-pilot/oracles/**/*.timed-out
             .mlf-build/shared-host-contracts/receipt.json
             .mlf-build/shared-host-contracts/*.log
             .mlf-build/shared-host-contracts/*.stderr
@@ -1083,26 +1150,19 @@ jobs:
           python3 -B tools/shared/prepare_async_ghc.py --build-dir .mlf-build/async-ghc --clang clang --optimization 2 "${producer_cc[@]}"
       - name: Qualify typed completions and structured process tasks
         if: steps.scope.outputs.required != 'false'
-        run: |
-          set -euo pipefail
-          compiler="$PWD/.mlf-build/async-ghc/bin/emlf"
-          EMLF="$compiler" python3 -B tools/testing/run.py async-completion
-          # Local arm64 GHC O0 source times were 1452s for Process and 1842s for Task Processes.
-          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=1800 python3 -B tools/testing/run.py async-process -- "$compiler" .mlf-build/async-process-parity
-          MLF_ASYNC_SOURCE_COMPILE_TIMEOUT=2100 python3 -B tools/testing/run.py async-task -- "$compiler" .mlf-build/async-task-parity
-          jq -e '.complete == true and .backends == ["source-interpreter", "target-interpreter", "llvm"]' .mlf-build/async-completion-gate/result.json
-          for suite in async-process-parity async-task-parity; do
-            jq -e '.complete == true and .backends == ["interpreter", "llvm"]' ".mlf-build/$suite/result.json"
-          done
+        env: &local_async_oracles
+          ASYNC_ROUTE: local-build
+          ASYNC_TOOLS: .mlf-build/async-ghc
+          ASYNC_RESULTS: .mlf-build
+        run: *async_language_oracles
       - name: Qualify checked async package interfaces and cache replay
         if: steps.scope.outputs.required != 'false'
-        run: |
-          set -euo pipefail
-          compiler="$PWD/.mlf-build/async-ghc/bin/emlf"
-          manager="$PWD/.mlf-build/async-ghc/bin/mlfpkg"
-          python3 -B tools/testing/run.py async-package -- "$compiler" "$manager" .mlf-build/async-package-parity
-          jq -e '.complete == true and .backend == "llvm" and .cache_replay == true and .opaque_rejections == 6 and .type_rejections == 1' \
-            .mlf-build/async-package-parity/result.json
+        env: *local_async_oracles
+        run: *async_package_oracles
+      - name: Match the four suite results to the independent build
+        if: steps.scope.outputs.required != 'false'
+        env: *local_async_oracles
+        run: *async_receipt_check
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
