@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-source-of-truth dual/triple cold build benchmark and deterministic gate.
+"""Frozen cold build benchmark and deterministic gate.
 
 Runs true cold builds of the pinned frozen MLF compiler source closure on the
 same host with fixed single-core execution (--jobs 1, single pinned CPU), with
@@ -26,6 +26,9 @@ Modes:
        cold-compile the same frozen closure through the production split scheduler.
        Prepare the current checkout's native producer outside the timed window.
     Enforces build/coldness/contract checks and emits Markdown + JSON trends.
+
+  --full-matrix adds both production split and direct planned builds for each
+  producer on each requested revision. --repeats interleaves matched rounds.
 """
 from __future__ import annotations
 
@@ -106,6 +109,9 @@ def load_module(path: Path, name: str) -> types.ModuleType:
     mod.__file__ = str(path)
     exec(compile(path.read_bytes(), str(path), 'exec'), mod.__dict__)
     return mod
+
+
+matrix = load_module(HERE / 'matrix.py', 'mlf_frozen_matrix')
 
 
 def load_repo_modules() -> tuple[Any, Any, Any, Any, Any]:
@@ -711,15 +717,14 @@ def materialize_frozen_source(
 
 def build_base_producer(
     *,
-    repo_root: Path,
     base_sha: str,
     work_dir: Path,
     ghc: Path,
     cc: Path,
     helper: Any,
+    base_source: Path,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """Materialize base_sha and build its authenticated O2 GHC-hosted producer."""
-    base_source = extract_git_commit(repo_root, base_sha, work_dir / 'base-source')
+    """Build an authenticated O2 GHC-hosted producer from the selected base."""
     base_producer = work_dir / 'base-producer'
     log_path = work_dir / 'base-producer-build.log'
     cmd = [
@@ -1187,7 +1192,7 @@ def run_cold_build_a_ghc(
     }
 
 
-def run_cold_build_hosted_mlf(
+def run_cold_build_direct_mlf(
     *,
     label: str,
     commit_sha: str,
@@ -1200,10 +1205,11 @@ def run_cold_build_hosted_mlf(
     pin_cpu: int | None,
     fused_plan: Any,
     crate_cli: Any,
+    native_setup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Cold Build B (base or head): GHC-hosted MLF (-O2 emlf) cold-compiling frozen MLF."""
+    """Direct plan for either producer. The hosted tool also reads back both lanes' interfaces."""
     verify_cold_directory_clean(cold_dir, label)
-    crates, _specs = fused_plan.write_plan(cold_dir, crate_rows, workload['entry'], setup['builtin_prefix'])
+    crates, specs = fused_plan.write_plan(cold_dir, crate_rows, workload['entry'], setup['builtin_prefix'])
 
     wall_limit = int(gate_cfg['wall_limit_seconds_per_leg'])
     rss_limit = int(gate_cfg['process_tree_rss_limit_mib']) * 1024**2
@@ -1213,11 +1219,46 @@ def run_cold_build_hosted_mlf(
     program_ll = cold_dir / 'program.ll'
     program_o = cold_dir / 'program.o'
     emlf_bin = cold_dir / 'emlf'
-    rts_stats_path = cold_dir / 'emlf.rts.stats'
+
+    if native_setup is None:
+        compiler = setup['emlf_rts']
+        producer_sha = setup['emlf_rts_sha256']
+        protocol = setup['crate_cli']
+        rts_stats_path = cold_dir / 'emlf.rts.stats'
+        compiler_env = _ghcrts_stats_env(rts_stats_path, cold_dir)
+    else:
+        native = load_module(HERE / 'native.py', 'mlf_frozen_native')
+        benchmark = sys.modules[__name__]
+        tool = native_setup['tools']['emlf']
+        compiler, producer_sha = tool['path'], tool['sha256']
+        if (pin_cpu is None or native_setup['source_commit'] != commit_sha
+                or native_setup['cpu_pinned'] != pin_cpu
+                or native_setup['hosted_compiler'] != str((producer / 'bin/emlf').resolve())
+                or native_setup['identity'] != native.NATIVE_IDENTITY
+                or native_setup['input_sha256'].get(compiler) != producer_sha
+                or native_setup['clang'] != setup['clang']):
+            raise ContractError(f'{label} requires the pinned native producer for this commit')
+        native._verify_pins(benchmark, native_setup['input_sha256'])
+        compiler_env = native._native_env(benchmark, native_setup['gc_prefix'], stats=True,
+                                          divisor=int(gate_cfg['gc_free_space_divisor']))
+        identity = subprocess.run([compiler, '--implementation-identity'], cwd=cold_dir,
+                                  env=compiler_env, text=True, capture_output=True,
+                                  check=True, timeout=30).stdout
+        if identity.strip() != native.NATIVE_IDENTITY:
+            raise ContractError(f'{label} direct plan did not select native emlf')
+        protocol = crate_cli.detect(compiler)
+
+    # Both producers consume the same immutable runtime, builtin and plan protocol.
+    inputs = [*specs, Path(setup['runtime_obj']),
+              *(Path(setup['builtin_prefix'] + ext) for ext in ('.mlfci', '.mlfco'))]
+    pins = {str(path): sha256_file(path) for path in inputs}
+    if sha256_file(Path(compiler)) != producer_sha:
+        raise ContractError(f'{label} producer changed before measurement')
+    pins[compiler] = producer_sha
 
     emlf_argv = [
-        setup['emlf_rts'],
-        *crate_cli.stage(setup['crate_cli'], 'planned'),
+        compiler,
+        *crate_cli.stage(protocol, 'planned'),
         str(cold_dir / 'build.plan'),
         str(cold_dir / 'crate.spec'),
         '-o',
@@ -1230,7 +1271,7 @@ def run_cold_build_hosted_mlf(
         cwd=cold_dir,
         stdout_path=program_ll,
         stderr_path=cold_dir / 'source-to-llvm.stderr',
-        env=_ghcrts_stats_env(rts_stats_path, cold_dir),
+        env=compiler_env,
         wall_seconds=wall_limit,
         process_tree_rss_limit_bytes=rss_limit,
         address_space_limit_bytes=as_limit,
@@ -1257,6 +1298,8 @@ def run_cold_build_hosted_mlf(
     )
     if stage_obj['exit_code'] != 0:
         raise ContractError(f"{label} llvm-to-object failed with exit code {stage_obj['exit_code']}")
+    if not program_o.is_file() or program_o.stat().st_size == 0:
+        raise ContractError(f'{label} produced missing or empty program.o')
 
     stage_link = run_bounded_command(
         f'{label}:native-link',
@@ -1303,8 +1346,23 @@ def run_cold_build_hosted_mlf(
             'reused_groups': int(q_report['reused_groups']),
         })
 
+    module_count = sum(crate['modules'] for crate in crate_summaries)
+    if module_count != workload['module_count']:
+        raise ContractError(f'{label} did not cover the frozen module inventory')
     cli = check_cli_contract(emlf_bin, 'MLF/shared-haskell-v1 native-MLF', cold_dir)
-    rts = aggregate_rts_stats([parse_rts_machine_readable(rts_stats_path.read_text(encoding='utf-8'))])
+    for path, digest in pins.items():
+        if sha256_file(Path(path)) != digest:
+            raise ContractError(f'{label} direct plan input changed: {path}')
+    if native_setup is None:
+        rts = parse_rts_machine_readable(rts_stats_path.read_text(encoding='utf-8'))
+        stats = {'rts': aggregate_rts_stats([rts])}
+    else:
+        native._verify_pins(benchmark, native_setup['input_sha256'])
+        stats = {
+            'gc_environment': {k: v for k, v in compiler_env.items() if k.startswith('GC_')},
+            'gc': native.collect_gc_stats(benchmark, {'commands': [stage_llvm]}, cold_dir,
+                                          Path(stage_llvm['stderr']), Path(compiler)),
+        }
 
     stages = [stage_llvm, stage_obj, stage_link]
     total_wall = round(sum(s['wall_seconds'] for s in stages), 6)
@@ -1317,9 +1375,14 @@ def run_cold_build_hosted_mlf(
         'label': label,
         'commit_sha': commit_sha,
         'passed': True,
+        'endpoint': 'crate-plan-v1' if native_setup is None else 'crate-plan-native-v1',
+        'producer_sha256': producer_sha,
+        'runtime_object_sha256': pins[setup['runtime_obj']],
+        'input_sha256': pins,
         'cold_dir': str(cold_dir),
         'cpu_pinned': pin_cpu,
         'jobs': 1,
+        'module_count': module_count,
         'crate_count': len(crates),
         'crates': crate_summaries,
         'fresh_groups': fresh_groups,
@@ -1331,12 +1394,17 @@ def run_cold_build_hosted_mlf(
         'peak_rss_bytes': peak_rss,
         'emlf_peak_rss_bytes': stage_llvm['max_rss_bytes'],
         'sampled_process_tree_peak_rss_bytes': sampled_peak_rss,
-        'rts': rts,
+        **stats,
         'artifacts': {
             'program_ll': {
                 'path': str(program_ll),
                 'bytes': program_ll.stat().st_size,
                 'sha256': sha256_file(program_ll),
+            },
+            'program_o': {
+                'path': str(program_o),
+                'bytes': program_o.stat().st_size,
+                'sha256': sha256_file(program_o),
             },
             'emlf': {
                 'path': str(emlf_bin),
@@ -1572,6 +1640,16 @@ def evaluate_gate(report: dict[str, Any], config: dict[str, Any], *, mode: str |
         if not native_ok:
             failures.append({'code': 'cold_build_native_contract_failed', 'message': native_detail})
 
+    if report.get('matrix_requested') or 'matrix' in report:
+        try:
+            matrix.validate(sys.modules[__name__], report, config)
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError, ArithmeticError) as exc:
+            failures.append({'code': 'matrix_contract_failed', 'message': str(exc)})
+            checks.append({'name': 'matrix_contract', 'kind': 'hard_gate', 'status': 'fail', 'detail': str(exc)})
+        else:
+            checks.append({'name': 'matrix_contract', 'kind': 'hard_gate', 'status': 'pass',
+                           'detail': 'Matched cold builds, identical producers across routes and final links'})
+
     # Required ratio keys check (completeness guard; ratio magnitudes stay observational)
     required_ratio_keys = [
         'head_hosted_mlf_over_ghc_wall',
@@ -1804,6 +1882,9 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
         '',
     ]
 
+    if isinstance(report.get('matrix'), dict):
+        lines.extend(matrix.summary(sys.modules[__name__], report['matrix']))
+
     if mode == 'compare':
         rts_c = checks_by_name.get('hosted_mlf_rts_allocated_bytes', {})
         rss_c = checks_by_name.get('hosted_mlf_peak_rss_bytes', {})
@@ -1852,14 +1933,14 @@ def render_markdown_summary(report: dict[str, Any], config: dict[str, Any], eval
             'with `--schedule split --crate-layout multi --link-mode native --jobs 1`. '
             'Native producer preparation is excluded from C\'s time.',
             '',
-            '| Wall (s) | CPU (s) | Kernel peak RSS | BDWGC observed allocation | GC complete (s) | World-stop (s) | Ratio vs GHC |',
+            '| Wall (s) | CPU (s) | Kernel peak RSS | Native GC observed allocation | GC complete (s) | World-stop (s) | Ratio vs GHC |',
             '| ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
             f"| {_fmt_num(cold_native.get('wall_seconds'))} | {_fmt_num(cold_native.get('cpu_seconds'))} | {fmt_mib(cold_native.get('peak_rss_bytes'))} | {fmt_gib(gc.get('observed_allocated_bytes_at_collections'))} | {_fmt_num(gc.get('complete_collection_seconds'))} | {_fmt_num(gc.get('world_stopped_seconds'))} | {_fmt_num(ratios.get('head_native_mlf_over_ghc_wall'), '.3f', 'x')} |",
             '',
             f"- **Coldness**: {cold_native.get('crate_count', '?')} crates, {cold_native.get('fresh_groups', '?')} fresh groups, {cold_native.get('reused_groups', '?')} reused groups, {cold_native.get('cache_hits', '?')} cache hits.",
             f"- **Native producer setup** (excluded): {_fmt_num(native_setup.get('setup_wall_seconds'), '.2f', 's')}, source `{str(native_setup.get('source_commit', '?'))[:12]}`.",
             f"- **Unique LLVM**: {_fmt_int(native_ll.get('count'))} files / {_fmt_int(native_ll.get('bytes'))} bytes; **published emlf**: {_fmt_int(native_bin.get('bytes'))} bytes, SHA-256 `{native_bin.get('sha256', '')}`.",
-            '- **Allocation accounting**: BDWGC `GC_PRINT_STATS` sums observed allocation at collection boundaries; it is a lower bound that excludes allocation after each process\'s last collection. Raw per-process logs are retained. GHC RTS and BDWGC allocation are different metrics.',
+            '- **Allocation accounting** uses `GC_PRINT_STATS` at collection boundaries. The observed total is a lower bound that excludes allocation after the last collection in each process. Raw per-process logs are retained. GHC RTS and native GC allocation are different metrics.',
             '- **Memory accounting**: kernel `wait4` peak RSS is the headline metric. Sampled process-tree RSS is retained separately and can double-count shared pages after `fork()`.',
             '- **Comparability**: B uses the direct planned LLVM path; C includes the production split package scheduler. Ratios describe these complete build routes, not an isolated compiler backend speedup. Native timings do not change the PR allocation/RSS/wall regression thresholds.',
             '',
@@ -1907,6 +1988,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     if config.get('schema') != CONFIG_SCHEMA:
         raise ValueError(f'unsupported config schema: {config.get("schema")!r}')
 
+    if args.repeats != 1 and not args.full_matrix:
+        raise ValueError('--repeats requires --full-matrix')
+    if args.full_matrix:
+        if not 1 <= args.repeats <= config['matrix']['max_repeats']:
+            raise ValueError('matrix repeats outside the configured budget')
+        args.include_native = True
     repo_root = args.repo_root.resolve(strict=True)
     head_producer = args.producer.resolve(strict=True)
     output = ensure_cold_directory(args.output, 'benchmark-output')
@@ -1945,6 +2032,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         'complete': False,
         'error': None,
     }
+    if args.full_matrix:
+        report['matrix_requested'] = True
+        report['matrix'] = matrix.plan(args.mode == 'compare', args.repeats)
     report_path = output / 'report.json'
     summary_path = output / 'summary.md'
     save_json_atomic(report_path, report)
@@ -1961,6 +2051,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             'ghc_version': head_auth['ghc']['version'],
             'optimization': head_auth['optimization'],
             'emlf_sha256': sha256_file(head_producer / 'bin/emlf'),
+            'emlf_bytes': (head_producer / 'bin/emlf').stat().st_size,
         }
 
         # 2. Materialize & cryptographically verify pinned frozen MLF source.
@@ -2004,31 +2095,28 @@ def cmd_run(args: argparse.Namespace) -> int:
             prepare_shapes=prepare_shapes,
         )
 
-        native_module = None
-        native_setup = None
-        if args.include_native:
-            native_module = load_module(HERE / 'native.py', 'mlf_frozen_native')
-            native_setup = native_module.prepare_native_producer(
-                benchmark=sys.modules[__name__], repo_root=repo_root,
-                producer=head_producer, setup_dir=setup_root / 'native', clang=clang,
-                config=config, pin_cpu=pin_cpu,
-            )
-            report['native_producer'] = native_setup
-            save_json_atomic(report_path, report)
-
+        bench = sys.modules[__name__]
         base_producer: Path | None = None
         base_receipt_before: str | None = None
         base_auth: dict[str, Any] | None = None
         base_setup: dict[str, Any] | None = None
         if args.mode == 'compare':
             assert base_info is not None
+            base_sha = base_info['base_sha']
+            base_source = setup_root / 'base-source'
+            if args.full_matrix:
+                # build_native_seed authenticates git HEAD. An archive inside the
+                # candidate checkout would silently resolve to the candidate SHA.
+                git_output(repo_root, 'clone', '--local', '--no-checkout', str(repo_root), str(base_source))
+                git_output(base_source, 'checkout', '--detach', base_sha)
+            else:
+                extract_git_commit(repo_root, base_sha, base_source)
             if args.base_producer is not None:
-                base_source = extract_git_commit(repo_root, base_info['base_sha'], setup_root / 'base-source')
                 base_producer = args.base_producer.resolve(strict=True)
                 base_auth = helper.authenticate(base_producer, base_source)
             else:
                 base_source, base_producer, base_auth = build_base_producer(
-                    repo_root=repo_root,
+                    base_source=base_source,
                     base_sha=base_info['base_sha'],
                     work_dir=setup_root,
                     ghc=ghc,
@@ -2052,89 +2140,76 @@ def cmd_run(args: argparse.Namespace) -> int:
                 crate_cli=crate_cli,
                 prepare_shapes=prepare_shapes,
             )
-        save_json_atomic(report_path, report)
+        # 4. Prepare each revision once. The split and direct legs consume
+        # byte-identical compilers, with separate target directories per run.
+        producers = {'head': (repo_root, head_producer, head_setup)}
+        if base_info:
+            producers['base'] = (base_source, base_producer, base_setup)
 
-        # 4. Cold Build A: ghc -O2 compiling frozen MLF source.
-        cold_a_dir = ensure_cold_directory(output / 'cold-a-ghc', 'cold-a-ghc')
-        cold_a = run_cold_build_a_ghc(
-            frozen_root=frozen_root,
-            workload=workload,
-            ghc=ghc,
-            package_db=package_db,
-            cold_dir=cold_a_dir,
-            gate_cfg=gate_cfg,
-            pin_cpu=pin_cpu,
-        )
-        report['cold_build_a_ghc'] = cold_a
-        save_json_atomic(report_path, report)
-        print(
-            f"COLD-A ghc -O2: wall={cold_a['wall_seconds']:.2f}s cpu={cold_a['cpu_seconds']:.2f}s "
-            f"peak_rss={fmt_mib(cold_a['peak_rss_bytes'])} rts_alloc={fmt_gib(cold_a['rts']['bytes_allocated'])}",
-            flush=True,
-        )
-
-        # 5. Cold Build B-base (compare mode only): live base hosted MLF on frozen MLF.
-        cold_base: dict[str, Any] | None = None
-        if args.mode == 'compare':
-            assert base_info is not None and base_producer is not None and base_setup is not None
-            cold_base_dir = ensure_cold_directory(output / 'cold-b-base-hosted-mlf', 'cold-b-base-hosted-mlf')
-            cold_base = run_cold_build_hosted_mlf(
-                label='cold-b-base',
-                commit_sha=base_info['base_sha'],
-                workload=workload,
-                crate_rows=crate_rows,
-                producer=base_producer,
-                setup=base_setup,
-                cold_dir=cold_base_dir,
-                gate_cfg=gate_cfg,
-                pin_cpu=pin_cpu,
-                fused_plan=fused_plan,
-                crate_cli=crate_cli,
-            )
-            report['cold_build_base_hosted_mlf'] = cold_base
-            save_json_atomic(report_path, report)
-            print(
-                f"COLD-B-BASE hosted MLF ({base_info['base_sha'][:12]}): wall={cold_base['wall_seconds']:.2f}s "
-                f"cpu={cold_base['cpu_seconds']:.2f}s peak_rss={fmt_mib(cold_base['peak_rss_bytes'])} "
-                f"rts_alloc={cold_base['rts']['bytes_allocated']:,} B",
-                flush=True,
-            )
-
-        # 6. Cold Build B-head: HEAD hosted MLF on frozen MLF.
-        cold_head_dir = ensure_cold_directory(output / 'cold-b-head-hosted-mlf', 'cold-b-head-hosted-mlf')
-        cold_head = run_cold_build_hosted_mlf(
-            label='cold-b-head',
-            commit_sha=head_sha,
-            workload=workload,
-            crate_rows=crate_rows,
-            producer=head_producer,
-            setup=head_setup,
-            cold_dir=cold_head_dir,
-            gate_cfg=gate_cfg,
-            pin_cpu=pin_cpu,
-            fused_plan=fused_plan,
-            crate_cli=crate_cli,
-        )
-        report['cold_build_head_hosted_mlf'] = cold_head
-
-        cold_native = None
+        seeds = {}
+        hosted_split = {}
         if args.include_native:
-            assert native_module is not None and native_setup is not None
-            save_json_atomic(report_path, report)
-            cold_native = native_module.run_cold_build_native_mlf(
-                benchmark=sys.modules[__name__], repo_root=repo_root, head_sha=head_sha,
-                frozen_root=frozen_root, workload=workload, crate_rows=crate_rows,
-                native_setup=native_setup,
-                cold_dir=ensure_cold_directory(output / 'cold-c-head-native-mlf', 'cold-c-head-native-mlf'),
-                config=config, pin_cpu=pin_cpu,
-            )
-            report['cold_build_head_native_mlf'] = cold_native
-            save_json_atomic(report_path, report)
-            print(
-                f"COLD-C native MLF ({head_sha[:12]}, production split): "
-                f"wall={cold_native['wall_seconds']:.2f}s cpu={cold_native['cpu_seconds']:.2f}s "
-                f"peak_rss={fmt_mib(cold_native['peak_rss_bytes'])}", flush=True,
-            )
+            native_module = load_module(HERE / 'native.py', 'mlf_frozen_native')
+            for side, (source, producer, setup) in producers.items():
+                if side == 'base' and not args.full_matrix:
+                    continue
+                seed_dir = setup_root / ('native' if side == 'head' else 'base-native')
+                try:
+                    if (pin_cpu is None or sys.platform != 'linux'
+                            or not (source / 'tools/shared/build_native_seed.py').is_file()):
+                        raise NotImplementedError(f'{side} needs Linux CPU affinity and native bootstrap support')
+                    seeds[side] = native_module.prepare_native_producer(
+                        bench, source, producer, seed_dir, clang, config, pin_cpu)
+                except Exception as exc:
+                    if args.full_matrix:
+                        matrix.seed_failure(report['matrix'], side, exc)
+                    raise
+                report['native_producer' if side == 'head' else 'base_native_producer'] = seeds[side]
+                save_json_atomic(report_path, report)
+        if args.full_matrix:
+            report['toolchain'] = {
+                'clang': str(clang), 'clang_sha256': sha256_file(clang),
+                'clang_version': subprocess.check_output([clang, '--version'], text=True).splitlines()[0],
+                'ghc': str(ghc), 'ghc_sha256': sha256_file(ghc),
+            }
+            for side, (source, producer, setup) in producers.items():
+                report[side + '_producer'].update(
+                    emlf_rts_sha256=setup['emlf_rts_sha256'],
+                    runtime_object_sha256=sha256_file(Path(setup['runtime_obj'])))
+                hosted_split[side] = native_module.prepare_hosted_split(
+                    bench, source, producer, setup, seeds[side], report[side + '_sha'])
+        save_json_atomic(report_path, report)
+
+        def build(side, lane, label, cold_dir):
+            if not lane:
+                return run_cold_build_a_ghc(
+                    frozen_root=frozen_root, workload=workload, ghc=ghc, package_db=package_db,
+                    cold_dir=cold_dir, gate_cfg=gate_cfg, pin_cpu=pin_cpu)
+            source, producer, setup = producers[side]
+            sha = report[side + '_sha']
+            if lane.endswith('_split'):
+                return native_module.run_cold_build_split_mlf(
+                    benchmark=bench, repo_root=repo_root, head_sha=sha, label=label,
+                    frozen_root=frozen_root, workload=workload, crate_rows=crate_rows,
+                    split_setup=seeds[side] if lane == 'native_split' else hosted_split[side],
+                    cold_dir=cold_dir, config=config, pin_cpu=pin_cpu)
+            direct_cfg = gate_cfg
+            if lane == 'native_fused':
+                direct_cfg = {**config['native'],
+                              'wall_limit_seconds_per_leg': config['native']['wall_limit_seconds']}
+            run = run_cold_build_direct_mlf(
+                label=label, commit_sha=sha, workload=workload, crate_rows=crate_rows,
+                producer=producer, setup=setup, cold_dir=cold_dir, gate_cfg=direct_cfg,
+                pin_cpu=pin_cpu, fused_plan=fused_plan, crate_cli=crate_cli,
+                native_setup=seeds[side] if lane == 'native_fused' else None)
+            run['runtime_sha256'] = sha256_file(source / 'runtime/mlf_runtime.c')
+            return run
+
+        matrix.measure(bench, report, output, build, lambda: save_json_atomic(report_path, report))
+        cold_a = report['cold_build_a_ghc']
+        cold_base = report.get('cold_build_base_hosted_mlf')
+        cold_head = report['cold_build_head_hosted_mlf']
+        cold_native = report.get('cold_build_head_native_mlf')
 
         # 7. Verify frozen source and producers remained completely untouched.
         for path_str, expected_digest in frozen_pins.items():
@@ -2202,6 +2277,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"## Frozen Cold Build Benchmark — **FAIL**\n\n"
             f"- **Error**: `{report['error']}`\n"
         )
+        if args.full_matrix:
+            failure_md += '\n' + '\n'.join(matrix.summary(sys.modules[__name__], report['matrix']))
         summary_path.write_text(failure_md, encoding='utf-8')
         if args.step_summary:
             with Path(args.step_summary).open('a', encoding='utf-8') as stream:
@@ -2245,6 +2322,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument('--mode', choices=('compare', 'trend'), default='compare')
     run_p.add_argument('--include-native', action='store_true',
                        help='Also measure HEAD native emlf/mlfpkg on the production split path (main trend)')
+    run_p.add_argument('--full-matrix', action='store_true',
+                       help='Both producers and routes for HEAD and, in compare mode, the live base')
+    run_p.add_argument('--repeats', type=int, default=1,
+                       help='Fresh matched matrix rounds, reversing measurement order on alternate rounds')
     run_p.add_argument('--producer', type=Path, required=True, help='Authenticated HEAD GHC O2 producer directory')
     run_p.add_argument('--base-producer', type=Path, default=None, help='Optional pre-built authenticated base O2 producer')
     run_p.add_argument('--base-ref', default=None, help='Explicit base git ref/SHA (overrides CI event detection)')

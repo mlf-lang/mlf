@@ -1,0 +1,195 @@
+"""Offline checks for the cold-build round driver, gate and dispatch boundary."""
+from contextlib import redirect_stdout
+import copy
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import benchmark
+import dispatch
+import test_benchmark
+
+matrix = benchmark.matrix
+CONFIG = benchmark.load_json_unique(benchmark.DEFAULT_CONFIG)
+
+
+def example(root, *, compare=False, repeats=1, failure=None, full=True):
+    """Drive the real controller with tiny synthetic leg receipts."""
+    _, report = test_benchmark.NativeTrendIntegrationTest().sample()
+    report.update(timestamp_utc='2026-12-11T18:00:00Z', host={'cpu_pinned': 0},
+                  mode='compare' if compare else 'trend', frozen_source=CONFIG['frozen_source'])
+    if full:
+        report['matrix'] = matrix.plan(compare, repeats)
+    if not compare:
+        report['base_sha'] = None
+        del report['cold_build_base_hosted_mlf']
+    for side in ('head', 'base') if compare else ('head',):
+        report[side + '_producer'] = {
+            'emlf_rts_sha256': '1' * 64, 'optimization': '2', 'ghc_version': '9.14.1',
+            'runtime_object_sha256': '3' * 64, 'emlf_bytes': 123,
+        }
+        report['native_producer' if side == 'head' else 'base_native_producer'] = {
+            'tools': {'emlf': {'sha256': '2' * 64}}, 'source_commit': report[side + '_sha'],
+            'identity': 'MLF/shared-haskell-v1 native-MLF', 'setup_wall_seconds': 99,
+            'runtime': '/runtime', 'input_sha256': {'/runtime': '4' * 64},
+        }
+    ghc = report.pop('cold_build_a_ghc')
+    direct = report.pop('cold_build_head_hosted_mlf')
+    split = report.pop('cold_build_head_native_mlf')
+
+    def build(side, lane, label, cold_dir):
+        if failure and lane == 'hosted_split':
+            raise failure
+        if not lane:
+            run = copy.deepcopy(ghc)
+            run['stages'] = [{'name': 'ghc', 'wall_seconds': run['wall_seconds']}]
+        else:
+            fused = lane.endswith('_fused')
+            run = copy.deepcopy(direct if fused else split)
+            run.update(commit_sha=report[side + '_sha'], endpoint=CONFIG['matrix']['endpoints'][lane],
+                       producer_sha256=('1' if lane.startswith('hosted') else '2') * 64,
+                       runtime_sha256='4' * 64, module_count=108, crate_count=10,
+                       crates=[{'modules': 18 if i == 0 else 10, 'reused_groups': 0} for i in range(10)])
+            if fused:
+                run['runtime_object_sha256'] = '3' * 64
+                run['artifacts']['program_o'] = {'bytes': 123, 'sha256': '5' * 64}
+                run['stages'][0]['argv'] = ['emlf', 'build', '--emit', 'llvm', '--steps']
+                if lane == 'native_fused':
+                    run['gc'] = split['gc']
+                    run['stages'][0]['wall_seconds'] += 100
+                    run['wall_seconds'] += 100
+                    del run['rts']
+            else:
+                if lane == 'hosted_split':
+                    run['wall_seconds'] = 400
+                    del run['gc']
+                run['stages'] = [{'name': label, 'wall_seconds': run['wall_seconds']}]
+                run['package_evidence'] = {'scheduler_tasks': [{'id': 'link'}]}
+        for stage in run['stages']:
+            stage['exit_code'] = 0
+        run.update(cold_dir=str(cold_dir), jobs=1, cpu_pinned=0,
+                   sampled_process_tree_peak_rss_bytes=run['peak_rss_bytes'])
+        return run
+
+    with mock.patch.object(matrix, 'smoke', return_value='a -> a'), redirect_stdout(io.StringIO()):
+        try:
+            matrix.measure(benchmark, report, root, build, lambda: None)
+        except Exception as exc:
+            if failure is not exc:
+                raise
+            report.update(complete=False, error=str(exc))
+    report['evaluation'] = benchmark.evaluate_gate(report, CONFIG)
+    return report
+
+
+class FrozenMatrixTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_matched_ratios_and_original_first_round(self):
+        report = example(self.root)
+        self.assertTrue(report['evaluation']['passed'], report['evaluation']['failures'])
+        row, = report['matrix']['rounds']
+        self.assertEqual(row['order'], ['ghc', 'head.hosted_fused', 'head.native_split',
+                                       'head.hosted_split', 'head.native_fused'])
+        self.assertEqual(row['head']['native_split'], report['cold_build_head_native_mlf'])
+        self.assertEqual(row['head']['hosted_fused'], report['cold_build_head_hosted_mlf'])
+        ratios = row['wall_ratios']['head']
+        self.assertEqual(ratios['native_fused_over_ghc'], round(300 / 180, 6))
+        self.assertEqual(ratios['hosted_split_over_ghc'], round(400 / 180, 6))
+        self.assertEqual(ratios['native_split_over_fused'], 2)
+        self.assertEqual(ratios['hosted_split_over_fused'], 2)
+        self.assertEqual(ratios['split_native_over_hosted'], 1.5)
+        self.assertEqual(ratios['fused_native_over_hosted'], 1.5)
+        self.assertIn('single observation', benchmark.render_markdown_summary(report, CONFIG, report['evaluation']))
+
+    def test_two_round_compare_reverses_pairs_and_never_reuses_outputs(self):
+        report = example(self.root, compare=True, repeats=2)
+        self.assertTrue(report['evaluation']['passed'], report['evaluation']['failures'])
+        first, second = report['matrix']['rounds']
+        self.assertEqual(first['order'][1:3], ['base.hosted_fused', 'head.hosted_fused'])
+        self.assertEqual(second['order'][1:], first['order'][:0:-1])
+        self.assertEqual(len([p for p in self.root.rglob('cold-*') if p.is_dir()]), 18)
+        self.assertEqual(report['matrix']['median_wall_ratios']['head_over_base'],
+                         {lane: 1 for lane in matrix.LANES})
+        summary = benchmark.render_markdown_summary(report, CONFIG, report['evaluation'])
+        self.assertIn('interleaved repeats', summary)
+        replay = json.loads(json.dumps(report, sort_keys=True))
+        self.assertEqual(summary, benchmark.render_markdown_summary(
+            replay, CONFIG, benchmark.evaluate_gate(replay, CONFIG)))
+        with self.assertRaises(ValueError):
+            dispatch.payload(report, report['head_sha'], '321')
+
+    def test_reject_spliced_producer_route_workload_and_partial_link(self):
+        baseline = example(self.root, compare=True, repeats=2)
+        for field, value in [('producer_sha256', '1' * 64), ('endpoint', 'crate-plan-v1'),
+                             ('commit_sha', baseline['head_sha']), ('runtime_sha256', 'f' * 64),
+                             ('cpu_pinned', 1), ('reused_groups', 1), ('module_count', 107),
+                             ('cold_dir', baseline['cold_build_a_ghc']['cold_dir']),
+                             ('type_probe', 'b -> c'), ('wall_seconds', 299), ('stages', [])]:
+            with self.subTest(field=field):
+                report = copy.deepcopy(baseline)
+                report['matrix']['rounds'][1]['base']['native_fused'][field] = value
+                self.assertFalse(benchmark.evaluate_gate(report, CONFIG)['passed'])
+        for key in ('cache_hits', 'jobs'):
+            report = copy.deepcopy(baseline)
+            report['matrix']['rounds'][0]['head']['hosted_split'][key] = 2
+            self.assertFalse(benchmark.evaluate_gate(report, CONFIG)['passed'])
+        baseline['frozen_source'] = {**baseline['frozen_source'], 'commit': 'a' * 40}
+        self.assertFalse(benchmark.evaluate_gate(baseline, CONFIG)['passed'])
+
+    def test_unmeasured_and_failed_routes_have_no_timings_or_ratios(self):
+        for exc, expected in [(ValueError('bad link'), 'failed'), (NotImplementedError(), 'unsupported'),
+                              (benchmark.WatchdogError('wall-time limit exceeded'), 'timeout')]:
+            report = example(self.root / expected, failure=exc)
+            row = report['matrix']['rounds'][0]
+            self.assertFalse(report['evaluation']['passed'])
+            self.assertEqual(row['head']['hosted_split']['status'], expected)
+            self.assertEqual(row['head']['native_fused']['status'], 'missing')
+            self.assertNotIn('wall_seconds', row['head']['hosted_split'])
+            self.assertNotIn('wall_ratios', row)
+            self.assertIn(expected, '\n'.join(matrix.summary(benchmark, report['matrix'])))
+
+    def test_unsupported_base_seed_does_not_relabel_or_time_other_legs(self):
+        plan = matrix.plan(True, 2)
+        matrix.seed_failure(plan, 'base', NotImplementedError('no native bootstrap'))
+        for row in plan['rounds']:
+            self.assertEqual(row['base']['hosted_fused']['status'], 'missing')
+            self.assertEqual(row['head']['native_fused']['status'], 'missing')
+            for key in ('native_split', 'native_fused', 'hosted_split'):
+                self.assertEqual(row['base'][key]['status'], 'unsupported')
+                self.assertNotIn('wall_seconds', row['base'][key])
+
+    def test_compact_dispatch_keeps_matched_history_without_paths(self):
+        report = example(self.root)
+        data = dispatch.payload(report, report['head_sha'], '123')
+        self.assertLess(len(data.encode()), 65535)
+        self.assertNotIn(str(self.root), data)
+        self.assertNotIn('argv', data)
+        compact = json.loads(data)['client_payload']['report']
+        row, = compact['matrix']['rounds']
+        self.assertEqual(compact['cold_build_a_ghc'], row['ghc'])
+        self.assertEqual(row['head']['native_split'], compact['cold_build_head_native_mlf'])
+        self.assertEqual(row['head']['hosted_fused']['artifacts']['program_o']['bytes'], 123)
+        self.assertEqual(set(row['head']), set(matrix.LANES))
+        with self.assertRaises(ValueError):
+            dispatch.payload(report, '0' * 40, '123')
+
+    def test_legacy_compare_stays_on_original_endpoints(self):
+        report = example(self.root, compare=True, full=False)
+        self.assertTrue(report['evaluation']['passed'])
+        self.assertNotIn('matrix', report)
+        self.assertEqual(len(list(self.root.iterdir())), 4)
+        args = benchmark.build_parser().parse_args(
+            ['run', '--producer', 'hosted', '--output', 'cold', '--repeats', '2'])
+        with self.assertRaisesRegex(ValueError, 'requires --full-matrix'):
+            benchmark.cmd_run(args)
+
+
+if __name__ == '__main__':
+    unittest.main()

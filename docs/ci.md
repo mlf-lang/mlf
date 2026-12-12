@@ -77,61 +77,83 @@ is named **Manual CI summary**, so it cannot satisfy the required **PR gate**.
 
 ### Frozen cold build gate
 
-Ordinary PR and merge-queue runs compile the same frozen MLF compiler workload
-on one Ubuntu runner: direct GHC `-O2`, GHC-hosted MLF from the live base, and
-GHC-hosted MLF from the candidate. The hosted legs use the direct
-`emlf build --emit llvm --steps` path and Clang, not the package manager's
-production split scheduler or a native self-build.
+The hosted gate in [CI](../.github/workflows/ci.yml) compares a live base with
+the candidate on one Ubuntu runner. Both compile the pinned MLF closure with
+the direct plan and Clang. The [gate configuration](../tools/performance/frozen-build/config.json)
+allows up to 2% more GHC RTS allocation, 8% more kernel peak RSS and 20% more
+wall time. GHC ratios are observational. The PR and merge-queue gate retains
+its existing selection rules, workload and `frozen-build-gate-evidence-<attempt>`
+artifact.
 
-The [gate configuration](../tools/performance/frozen-build/config.json) allows
-the candidate at most 2% more GHC RTS allocation, 8% more peak RSS and 20%
-more wall time than the live base. All legs must be cold. The ratio to direct
-GHC is reported, not a pass/fail threshold. Look for `summary.md` and
-`report.json` in the run's `frozen-build-gate-evidence-<attempt>` artifact.
-On a push to `main`, the CI job delegates measurement to the separate
-[Frozen build benchmark workflow](../.github/workflows/frozen-build-benchmark.yml),
-which records three cold builds on the same runner and pinned CPU:
+### Frozen build trends and qualification
 
-| Leg | Compiler running the build | Build route |
-| --- | --- | --- |
-| A | GHC 9.14.1 `-O2` | Direct cold GHC build |
-| B | Current GHC-hosted MLF `-O2` | Direct planned LLVM emission and Clang `-O2` |
-| C | Current Native MLF `emlf` and `mlfpkg` | Production `split` / `multi` / `native`, `--jobs 1` |
+Every push to `main` runs the [dedicated workflow](../.github/workflows/frozen-build-benchmark.yml)
+with `--mode trend --full-matrix`. Each point covers the same frozen source
+(`12661950`, 108 modules, 10 crates) on one pinned logical CPU. All five times
+include the final link. A, B and C keep their historical report fields.
 
-All three use the same frozen 108-module, 10-crate source closure pinned in
-`config.json`. The workflow enables C with `--include-native`, builds its native
-producer from the checked-out main revision before measurement, and excludes
-that preparation from the timed cold build. It never uses B's frozen-source
-output as the current compiler. C starts with empty package and query caches;
-its report verifies the producer, strategy, all fresh groups, zero cache hits,
-and the published executable. A/B and C use different build routes, so their
-ratios describe complete workflows rather than isolating code-generation speed.
+| Leg | Compiler | Build route | Endpoint |
+| --- | --- | --- | --- |
+| A | GHC 9.14.1 | `-O2 -j1 -fforce-recomp` reference | GHC |
+| B | GHC-hosted MLF | Direct plan | `crate-plan-v1` |
+| C | Native MLF | Production split | `production-split-native-v1` |
+| D | GHC-hosted MLF | Production split | `production-split-hosted-v1` |
+| E | Native MLF | Direct plan | `crate-plan-native-v1` |
 
-C records wall time, CPU time, kernel `wait4` peak RSS, LLVM and executable
-sizes, and statistics parsed from `GC_PRINT_STATS` logs. The reported
-`collector_version` comes from the BDWGC build dependency; it does not identify
-the collector that ran. The [runtime](../runtime/mlf_runtime.c) defaults to
-MLF's precise old generation in normal builds, with `MLF_OLDGEN=0` selecting
-BDWGC instead. MLF's old generation shares the log format and can emit a
-zero-time allocation record at exit even when no major collection ran
-([old-generation statistics](../runtime/mlf_oldgen.h)). The
-[benchmark parser](../tools/performance/frozen-build/native.py) counts that
-record. Compare collection counts or allocation across runs only when the
-active collector and the meaning of the records are confirmed. The allocation
-sum is observed, not total allocation, and is not comparable to GHC RTS
-allocation.
+Each revision prepares one hosted compiler and one native seed outside the timer.
+B and D use the same RTS-enabled hosted `emlf`. C and E use the same authenticated
+native `emlf`. B and E use `emlf build --emit llvm --steps`, then Clang
+`-O2` object emission and linking with a prepared runtime object. C and D use
+`mlfpkg --jobs 1` with `--schedule split --crate-layout multi --link-mode native`,
+including package scheduling, runtime preparation and dependency selection.
+Route ratios therefore cover the entire build strategy. All target directories
+are fresh. The runner checks query reuse, crate inventories, tool identities,
+artifacts and the linked compiler's response to a type query outside the timer.
 
-Raw GC logs, build reports, producer receipts, `summary.md`, and `report.json`
-are retained in the 90-day `frozen-build-trend-<run>-<attempt>` artifact. Sampled
-process-tree RSS is separate because shared pages after a `fork()` can be
-counted more than once.
+Use manual dispatch on the candidate branch with mode `compare` and
+`base_ref=origin/main` (or an exact SHA) to run two interleaved rounds.
+Each round measures GHC and four base/candidate pairs. The second round reverses
+the pairs and their order. The original hosted thresholds use the first pair,
+and the report includes all samples and medians of matched wall ratios.
+A single trend point cannot establish a speedup. The same comparison runs
+locally on Linux with the workflow's GHC, Clang, GMP and GC dependencies.
 
-Every push to `main`, including a merged PR, runs this workflow automatically;
-manual dispatch also includes C. Runs have distinct concurrency groups so a
-later merge does not replace a pending measurement. Native setup and measurement
-have separate timeout and resource budgets, without changing the existing
-hosted PR regression thresholds. C's performance is observational; its build,
-coldness, provenance, and report contracts still must pass.
+```sh
+python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir .mlf-build/shared-ghc
+python3 -B tools/performance/frozen-build/benchmark.py run \
+  --mode compare --base-ref origin/main --full-matrix --repeats 2 \
+  --producer .mlf-build/shared-ghc --output .mlf-build/frozen-compare
+```
+
+Use a new output directory for each invocation. Omitting `--full-matrix`
+preserves the hosted gate and the older optional `--include-native` HEAD leg.
+The workflow budgets 240 minutes for a trend and 350 for a comparison. The
+CLI allows up to four rounds subject to the disk, memory and time limits.
+
+The 90-day `frozen-build-trend-<run>-<attempt>` artifact contains `summary.md`,
+`report.json`, producer receipts, command logs and query evidence. For each
+round, `matrix.rounds` records order, endpoints, absolute wall and CPU time,
+kernel peak RSS, sampled process-tree RSS, and matched ratios to GHC, by
+producer and by route. Direct plans report stage times and split reports
+contain `package_evidence.scheduler_tasks`. Sampled RSS can double-count shared
+pages. Failed legs retain a status and unmeasured legs remain missing.
+Incomplete matrices fail validation.
+
+For native `GC_PRINT_STATS` statistics, `collector_version` identifies the BDWGC
+build dependency, not the collector that ran. The
+[runtime](../runtime/mlf_runtime.c) defaults to MLF's precise old generation in
+normal builds; `MLF_OLDGEN=0` selects BDWGC. The old generation shares the log
+format and can emit a zero-time allocation record at exit without running a
+major collection ([old-generation statistics](../runtime/mlf_oldgen.h)).
+The [benchmark parser](../tools/performance/frozen-build/native.py) counts that
+record. Confirm the active collector and record semantics before comparing
+counts or allocation. The allocation sum covers only observed records, is not
+comparable to GHC RTS allocation, and excludes any unreported final tail.
+
+Successful main runs send a compact result to [mlf-perf](https://github.com/mlf-lang/mlf-perf)
+using the existing `PERF_REPO_DISPATCH_TOKEN`. The dashboard links back to the
+source run. The full report stays in the artifact. Manual comparisons never
+enter trend history.
 
 ### Explicit PR async parity
 

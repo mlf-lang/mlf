@@ -1,4 +1,4 @@
-"""Native producer preparation and the frozen production split cold-build lane.
+"""Native producer preparation and both frozen production split cold-build lanes.
 
 Producer construction is outside the measured target build. Collection logs
 report allocations observed at collection boundaries, a lower bound that omits
@@ -20,7 +20,9 @@ import sys
 from typing import Any
 
 NATIVE_IDENTITY = 'MLF/shared-haskell-v1 native-MLF'
+HOSTED_IDENTITY = 'MLF/shared-haskell-v1 GHC'
 ENDPOINT = 'production-split-native-v1'
+HOSTED_ENDPOINT = 'production-split-hosted-v1'
 ALLOCATION_NOTE = (
     'Sum of allocations observed at collection boundaries in distinct stderr '
     'streams; a lower bound excluding allocations after the last collection '
@@ -44,7 +46,9 @@ def _native_env(benchmark: Any, prefix: str, *, stats: bool,
     env = benchmark.benchmark_env()
     # A caller's collector/diagnostic tuning must not silently change this lane.
     for key in list(env):
-        if key.startswith('GC_') or key in ('MLF_QUERY_PROFILE', 'MLF_NATIVE_GC_DIR'):
+        if key.startswith(('GC_', 'MLF_NURSERY')) or key in (
+                'MLF_QUERY_PROFILE', 'MLF_NATIVE_GC_DIR', 'MLF_OLDGEN',
+                'MLF_OLD_GC_CAP_MB', 'MLF_GC_STATS', 'MLF_GC_VERIFY'):
             del env[key]
     env.update(MLF_GC_PREFIX=prefix, GC_FREE_SPACE_DIVISOR=str(divisor), GC_MARKERS='1')
     if stats:
@@ -98,7 +102,7 @@ def _prepare_gc_prefix(setup_dir: Path) -> Path:
 def _verify_pins(benchmark: Any, pins: dict[str, str]) -> None:
     for name, expected in pins.items():
         _require(benchmark.sha256_file(Path(name)) == expected,
-                 'Native benchmark input changed: ' + name)
+                 'Benchmark input changed: ' + name)
 
 
 def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
@@ -149,7 +153,7 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     pins[str(receipt_path)] = benchmark.sha256_file(receipt_path)
     pins[stage1['report']['path']] = stage1['report']['sha256']
     result = {
-        'source_commit': head, 'identity': NATIVE_IDENTITY, 'tools': tools,
+        'source_commit': head, 'identity': NATIVE_IDENTITY, 'tools': tools, 'endpoint': ENDPOINT,
         'bootstrap_receipt': _file(benchmark, receipt_path),
         'hosted_compiler': str((producer / 'bin/emlf').resolve()),
         'clang': str(clang), 'runtime': str((repo_root / 'runtime/mlf_runtime.c').resolve()),
@@ -166,6 +170,33 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     return result
 
 
+def prepare_hosted_split(benchmark: Any, repo_root: Path, producer: Path,
+                         setup: dict[str, Any], native_setup: dict[str, Any],
+                         head_sha: str) -> dict[str, Any]:
+    """Reuse the authenticated scheduler, runtime and GC prefix from this revision's seed."""
+    _require(native_setup['source_commit'] == head_sha and native_setup['identity'] == NATIVE_IDENTITY
+             and native_setup['hosted_compiler'] == str((producer / 'bin/emlf').resolve())
+             and native_setup['runtime'] == str((repo_root / 'runtime/mlf_runtime.c').resolve())
+             and native_setup['clang'] == setup['clang'],
+             'Hosted split setup does not match the selected producer revision')
+    # The direct plan uses this exact relink. Supplying GHCRTS to the package
+    # manager would cause all subprocesses to write the same RTS stats file.
+    compiler = _file(benchmark, Path(setup['emlf_rts']))
+    manager = _file(benchmark, producer / 'bin/mlfpkg')
+    pins = native_setup['input_sha256']
+    _require(compiler['sha256'] == setup['emlf_rts_sha256']
+             and manager['sha256'] == pins[manager['path']],
+             'Hosted split producer differs from the authenticated tools')
+    return {
+        'source_commit': head_sha, 'identity': HOSTED_IDENTITY, 'endpoint': HOSTED_ENDPOINT,
+        'cpu_pinned': native_setup['cpu_pinned'],
+        'tools': {'emlf': compiler, 'mlfpkg': manager, 'runner': native_setup['tools']['runner']},
+        'hosted_compiler': native_setup['hosted_compiler'], 'clang': native_setup['clang'],
+        'runtime': native_setup['runtime'], 'gc_prefix': native_setup['gc_prefix'],
+        'input_sha256': {**pins, compiler['path']: compiler['sha256']},
+    }
+
+
 def parse_gc_stats(text: str) -> dict[str, Any] | None:
     """Parse one process stream without treating incomplete allocation tails as total."""
     allocations = re.findall(r'^--> Marking for collection #(\d+) after (\d+) allocated bytes\s*$',
@@ -179,12 +210,10 @@ def parse_gc_stats(text: str) -> dict[str, Any] | None:
     ids = [int(number) for number, _ in allocations]
     _require(ids == sorted(set(ids)),
              'duplicate or unordered GC collections; stderr may combine multiple processes')
-    # This lane clears collector overrides and uses the runtime's default
-    # non-incremental full collections. BDWGC prints one completed collection
-    # and world-stop timing for each marking record; partial final records must
-    # not silently produce apparently valid totals after an interrupted write.
+    # Both precise old-gen and BDWGC emit one completion and one world-stop
+    # timing per marking record. Reject partial streams after interruptions.
     _require(len(complete) == len(allocations) == len(stopped),
-             'incomplete BDWGC collection timing stream')
+             'incomplete GC collection timing stream')
     heaps = [int(value) * 1024 for value in re.findall(
         r'^GC #\d+ freed -?\d+ bytes, heap (\d+) KiB\b', text, re.M)]
     seconds = lambda rows: round(sum(int(ms) / 1000 + int(ns) / 1_000_000_000
@@ -256,20 +285,51 @@ def _llvm_inventory(benchmark: Any, cache: Path, expected_count: int) -> dict[st
             'files': entries}
 
 
-def run_cold_build_native_mlf(benchmark: Any, repo_root: Path, head_sha: str,
+def _verify_split_tools(report: dict[str, Any], setup: dict[str, Any]) -> None:
+    """Bind reported compiler, manager, runtime and actual commands to the chosen lane."""
+    chain = report['toolchain']
+    tools = setup['tools']
+    pins = setup['input_sha256']
+    runtime = setup['runtime']
+    _require(chain['implementation-identity'] == setup['identity'],
+             'Split cold build used a different producer identity')
+    _require(chain['runtime-path'] == runtime and chain['runtime'][runtime] == pins[runtime],
+             'Split cold build used a different runtime')
+    compiler = tools['emlf']['path']
+    for name, path in (('compiler', compiler), ('manager', tools['mlfpkg']['path']),
+                       ('clang', setup['clang'])):
+        _require(chain[name]['path'] == path and chain[name]['sha256'] == pins[path],
+                 'Split cold build used a different ' + name)
+    commands = [row['argv'] for row in report['commands']]
+    compilers = {argv[0] for argv in commands if argv[1:3] == ['build', '--emit']}
+    _require(compilers == {compiler}, 'Split build command used a different or missing compiler')
+    links = [argv for argv in commands if argv and argv[0] == setup['clang']
+             and '-c' not in argv and '-o' in argv and '-O2' in argv]
+    _require(any(any(arg.endswith('/program.o') for arg in argv) and
+                 any(arg.endswith('/runtime.o') for arg in argv) for argv in links),
+             'Split cold build lacks the final Clang -O2 link')
+
+
+def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
                               frozen_root: Path, workload: dict[str, Any],
-                              crate_rows: list[dict[str, Any]], native_setup: dict[str, Any],
+                              crate_rows: list[dict[str, Any]], split_setup: dict[str, Any],
                               cold_dir: Path, config: dict[str, Any],
-                              pin_cpu: int | None) -> dict[str, Any]:
-    """Run current native tools on exactly the frozen source, with empty target caches."""
+                              pin_cpu: int | None, label: str | None = None) -> dict[str, Any]:
+    """Run the normal split DAG and native link using the selected producer."""
+    endpoint = split_setup.get('endpoint', ENDPOINT)
+    hosted = endpoint == HOSTED_ENDPOINT
+    _require(endpoint in (ENDPOINT, HOSTED_ENDPOINT) and config['native']['endpoint'] == ENDPOINT
+             and pin_cpu is not None and split_setup['cpu_pinned'] == pin_cpu,
+             'Split endpoint requires a supported route and the same pinned CPU')
+    _require(split_setup['source_commit'] == head_sha
+             and split_setup['identity'] == (HOSTED_IDENTITY if hosted else NATIVE_IDENTITY),
+             'Split producer has a different source/implementation identity')
     cfg = config['native']
-    _require(cfg['endpoint'] == ENDPOINT and pin_cpu is not None,
-             'Native split endpoint requires an explicit CPU')
-    _require(native_setup['source_commit'] == head_sha
-             and native_setup['identity'] == NATIVE_IDENTITY,
-             'Native producer has a different source/implementation identity')
-    _verify_pins(benchmark, native_setup['input_sha256'])
-    benchmark.verify_cold_directory_clean(cold_dir, 'cold-c-head-native-mlf')
+    if hosted:
+        cfg = {**config['gate'], 'wall_limit_seconds': config['gate']['wall_limit_seconds_per_leg']}
+    label = label or ('cold-d-head' if hosted else 'cold-c-head')
+    _verify_pins(benchmark, split_setup['input_sha256'])
+    benchmark.verify_cold_directory_clean(cold_dir, label)
     full_compiler = repo_root / 'tools/performance/full-compiler'
     if str(full_compiler) not in sys.path:
         sys.path.insert(0, str(full_compiler))
@@ -277,49 +337,47 @@ def run_cold_build_native_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     split_run = benchmark.load_module(full_compiler / 'split_run.py', 'frozen_native_split')
     fused_plan = benchmark.load_module(full_compiler / 'fused_plan.py', 'frozen_native_crates')
     rows, manifests = split_workload.partition(frozen_root, workload)
-    _require(rows == crate_rows, 'Native and hosted lanes selected different frozen crates')
+    _require(rows == crate_rows, 'Split and direct lanes selected different frozen crates')
     tree_hash = benchmark.compute_workload_tree_sha256(frozen_root, workload, manifests)
     _require(tree_hash == config['frozen_source']['workload_tree_sha256'],
-             'Native projection input differs from the pinned frozen source')
+             'Split projection input differs from the pinned frozen source')
     projection = cold_dir / 'source'
     identity = split_workload.project(frozen_root, projection, workload, rows, manifests)
     split_workload.source_roots(projection, identity['modules'])
     projection_pins = {str(p): benchmark.sha256_file(p) for p in projection.rglob('*') if p.is_file()}
-    cache = benchmark.ensure_cold_directory(cold_dir / 'cache', 'native-target-cache')
-    products = benchmark.ensure_cold_directory(cold_dir / 'products', 'native-target-products')
-    tools = native_setup['tools']
+    cache = benchmark.ensure_cold_directory(cold_dir / 'cache', label + '-cache')
+    products = benchmark.ensure_cold_directory(cold_dir / 'products', label + '-products')
+    tools = split_setup['tools']
     compiler, manager, runner = (Path(tools[name]['path']) for name in ('emlf', 'mlfpkg', 'runner'))
-    env = _native_env(benchmark, native_setup['gc_prefix'], stats=True,
-                      divisor=int(cfg['gc_free_space_divisor']), runner=str(runner))
+    env = _native_env(benchmark, split_setup['gc_prefix'], stats=not hosted,
+                      divisor=int(config['native']['gc_free_space_divisor']), runner=str(runner))
     command = [manager, '--manifest', projection / 'mlf-package.json', '--compiler', compiler,
-               '--runtime', native_setup['runtime'], '--clang', native_setup['clang'],
-               '--gc-prefix', native_setup['gc_prefix'], '--locked', '--jobs', '1',
+               '--runtime', split_setup['runtime'], '--clang', split_setup['clang'],
+               '--gc-prefix', split_setup['gc_prefix'], '--locked', '--jobs', '1',
                '--timeout', str(cfg['wall_limit_seconds']), '--cache-dir', cache,
                '--build-dir', products, 'build', '--target', 'emlf',
                '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native']
-    measured = _run(benchmark, 'native-cold-build', command, cwd=projection, log_dir=cold_dir,
+    name = 'hosted-cold-build' if hosted else 'native-cold-build'
+    measured = _run(benchmark, name, command, cwd=projection, log_dir=cold_dir,
                     env=env, cfg=cfg, pin_cpu=pin_cpu)
     report_path = products / 'build-report.json'
     report = benchmark.load_json_unique(report_path)
     _require(report.get('complete') is True and report.get('cache_directory') == str(cache),
-             'Native cold build lacks a complete report for the empty target cache')
-    chain = report['toolchain']
-    _require(chain['implementation-identity'] == NATIVE_IDENTITY,
-             'Native cold build used a hosted producer')
-    for name, path in (('compiler', compiler), ('manager', manager), ('clang', Path(native_setup['clang']))):
-        _require(chain[name]['path'] == str(path) and chain[name]['sha256'] == benchmark.sha256_file(path),
-                 'Native cold build used a different ' + name)
+             'Split cold build lacks a complete report for the empty target cache')
+    _verify_split_tools(report, split_setup)
     evidence = split_run.report_evidence(report, ['emlf'], 'cold', tools['runner']['sha256'], 'native')
+    _require(report['scheduler'] and evidence['scheduler_tasks'],
+             'Split cold build lacks scheduler provenance or action costs')
     # The package report contains compact query summaries. Read full immutable
     # query reports and independently inspect interfaces for exact module coverage.
     expected = {r['id'].replace('/target-e-emlf', '/target-emlf'): r for r in rows}
     actual = report['crates']
     _require(len(actual) == len(expected) and {r['crate'] for r in actual} == set(expected),
-             'Native cold build did not cover the exact frozen crate inventory')
+             'Split cold build did not cover the exact frozen crate inventory')
     summaries = []
     for row in actual:
         crate = {**expected[row['crate']], 'id': row['crate']}
-        inspect = subprocess.run([native_setup['hosted_compiler'], '--show-crate', row['metadata']],
+        inspect = subprocess.run([split_setup['hosted_compiler'], '--show-crate', row['metadata']],
                                  cwd=cold_dir, env=benchmark.benchmark_env(),
                                  capture_output=True, text=True, check=True, timeout=120)
         queries = benchmark.load_json_unique(Path(row['query_report']))
@@ -331,17 +389,22 @@ def run_cold_build_native_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     publications = report['pending-publications']
     _require(len(publications) == 1 and publications[0]['name'] == 'emlf'
              and publications[0]['files']['program'] == benchmark.sha256_file(binary),
-             'Native published emlf differs from the admitted artifact')
+             'Split published emlf differs from the admitted artifact')
     artifacts = {'emlf': _file(benchmark, binary), 'llvm': _llvm_inventory(benchmark, cache, len(rows))}
-    gc = collect_gc_stats(benchmark, report, products, Path(measured['stderr']), compiler)
+    gc = {} if hosted else {
+        'gc_environment': {k: env[k] for k in ('GC_PRINT_STATS', 'GC_FREE_SPACE_DIVISOR', 'GC_MARKERS')},
+        'gc': collect_gc_stats(benchmark, report, products, Path(measured['stderr']), compiler),
+    }
     cli = benchmark.check_cli_contract(binary, NATIVE_IDENTITY, cold_dir)
-    _verify_pins(benchmark, native_setup['input_sha256'])
+    _verify_pins(benchmark, split_setup['input_sha256'])
     _verify_pins(benchmark, projection_pins)
     _require(benchmark.compute_workload_tree_sha256(frozen_root, workload, manifests) == tree_hash,
-             'Frozen source changed during Native measurement')
+             'Frozen source changed during split measurement')
     return {
-        'label': 'cold-c-head', 'commit_sha': head_sha, 'passed': True,
-        'endpoint': ENDPOINT, 'schedule': 'split', 'crate_layout': 'multi', 'link_mode': 'native',
+        'label': label, 'commit_sha': head_sha, 'passed': True,
+        'endpoint': endpoint, 'schedule': 'split', 'crate_layout': 'multi', 'link_mode': 'native',
+        'producer_sha256': tools['emlf']['sha256'], 'manager_sha256': tools['mlfpkg']['sha256'],
+        'runtime_sha256': split_setup['input_sha256'][split_setup['runtime']],
         'cold_dir': str(cold_dir), 'cpu_pinned': pin_cpu, 'jobs': 1,
         'crate_count': len(rows), 'crates': summaries, 'module_count': workload['module_count'],
         'fresh_groups': evidence['queries']['inferred_groups'],
@@ -352,8 +415,7 @@ def run_cold_build_native_mlf(benchmark: Any, repo_root: Path, head_sha: str,
         'sampled_process_tree_peak_rss_bytes': measured['sampled_process_tree_peak_rss_bytes'],
         'sampled_rss_note': 'Diagnostic/watchdog only; sums can double-count fork-shared pages.',
         'stack_rlimit_bytes': list(resource.getrlimit(resource.RLIMIT_STACK)),
-        'gc_environment': {k: env[k] for k in ('GC_PRINT_STATS', 'GC_FREE_SPACE_DIVISOR', 'GC_MARKERS')},
-        'gc': gc, 'artifacts': artifacts, 'cli_checks': cli, 'stages': [measured],
+        **gc, 'artifacts': artifacts, 'cli_checks': cli, 'stages': [measured],
         'build_report': _file(benchmark, report_path),
         'workload': _file(benchmark, projection / 'workload.json'),
         'package_evidence': evidence,
