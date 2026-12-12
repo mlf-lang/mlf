@@ -64,6 +64,45 @@ before changing the default route. No new job, event trigger or Linux-to-macOS
 dependency is added. Either label alone, merge groups, main pushes and manual
 runs retain their existing paths.
 
+#### What the two successful routes prove
+
+In [#194's dual-label run 48916833600](https://github.com/mlf-lang/mlf/actions/runs/48916833600),
+both Ubuntu jobs checked out `4c9ef7ae` (PR head `0ffd0352`). The
+[transfer job](https://github.com/mlf-lang/mlf/actions/runs/48916833600/job/150452643067)
+did **not** invoke the GHC bootstrap builder. The
+[independent job](https://github.com/mlf-lang/mlf/actions/runs/48916833600/job/150452645827)
+invoked it once. Both jobs built and checked their local C runner.
+
+| Producer receipt | Shared transfer | Independent build |
+| --- | --- | --- |
+| GHC settings SHA-256 (prefix) | `a6be61b8d7cd` | `ea4d45064fb2` |
+| LLVM commands recorded by GHC (`llc`, `opt`, Clang) | 18 | 19 |
+| GHC module object cache | 157 candidates, 0 recompiled | no cache supplied |
+| `emlf` / `mlfpkg` SHA-256 (prefixes) | `304486bc` / `d4e797a6` | `97a92c43` / `ed0c7ad9` |
+
+The source checkout, primitive ABI, hashes of the installed dependencies,
+producer CC and runner Clang matched. These do not establish an identical GHC
+configuration. The completion/process/task suites had identical observation
+maps (222/54/96 entries). Both package suites passed, including replay and
+rejection checks; 27 of 36 raw observation hashes matched. The other nine are
+build output or diagnostic logs containing run-specific paths. Preserve each
+route's original files; a path-bearing log hash is not a semantic oracle on its own.
+
+To repeat the identity check, download `source-smoke-evidence-ghc-O2-checks-parity`
+and `async-language-evidence-ubuntu-24.04` from the **same run and attempt**
+into separate directories (here `transfer` and `local`):
+
+```sh
+diff -u transfer/shared-ghc/ghc-info.txt local/async-ghc/ghc-info.txt
+jq '{route, commands: [.commands[].argv[0:4]], compiler, manager}' \
+  transfer/async-o2-pilot/async-tools.json local/async-ghc/async-tools.json
+```
+
+Before proposing removal of another build, compare *independent* producers
+with the same recorded SDK settings, module-cache inputs, source, units and
+flags. Keep the independent bootstrap as a control. This run is not a timing
+A/B: report paired end-to-end CI wall time separately from total runner-seconds.
+
 For a **native** compiler at the established POSIX `stage2` path, run:
 
 ```sh
