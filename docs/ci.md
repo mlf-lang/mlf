@@ -20,8 +20,12 @@ integrating the split libraries and parallel-build changes are recorded in the
 `smoke`, `full`, `stress` and `release` remain
 execution-profile concepts; this workflow owns its actual CI selections.
 
-The `CI` workflow runs on every pull request, merge queue group and push to
-`main`. Its stable aggregate check is **PR gate**. Normal runs cover these areas.
+The `CI` workflow runs on pull requests, merge groups and pushes to `main`.
+Its stable aggregate check is **PR gate**. By default, PRs run fast metadata
+and policy checks, the GHC `-O2` build with CLI, package and language smoke
+tests, and native runtime and build-tool checks on Linux and Windows.
+The full suite covers the following areas as well as the hosted backend
+and optimizer shards described [below](#required-compiler-source-coverage).
 
 - **Release metadata**: version/manifest consistency, shell syntax, benchmark
   provenance, smoke-receipt failure regressions and checksum-pinned actionlint
@@ -43,32 +47,44 @@ The `CI` workflow runs on every pull request, merge queue group and push to
 
 ## Reading the PR gate
 
-The aggregate runs even when a prerequisite fails. On an ordinary run,
-all 16 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml)
-must report `success`. The gate requires three `verified: passed` receipts
-from `routine-checks`, `parity-checks` and `lifecycle-checks`, each of the
-eight `shard_N` outputs equal to its shard number as a string, and each of the
-four `optimizer_<shard>` outputs (`stdlib`, `patricia`, `graphs`, `shapes`)
-equal to its shard name.
+The aggregate runs even when a prerequisite fails. It checks the exact set
+of 14 direct `needs` entries in the [CI workflow](../.github/workflows/ci.yml).
+Each matrix contributes one entry regardless of how many jobs it expands to.
 
-Maintainers can apply `ci:skip` to a PR. The gate then requires the same set
-of jobs to report `skipped` and records the skip in the run summary. A green
-**PR gate** confirms only the skip. CI skips the entire `async-language`
-job, including its selector, even when `ci:async-parity` or `ci:full` is present.
+| Event or PR labels | Required results |
+| --- | --- |
+| PR with `ci:skip`, including any other CI labels | All 14 report `skipped`. A green gate confirms only the skip. |
+| PR without CI labels | `metadata`, `ghc-o2`, `native-runtime` and `windows-runtime` report `success`. The other ten report `skipped`. |
+| PR with only `ci:async-parity` among the CI labels | The four fast checks and `async-language` report `success`. The other nine report `skipped`. |
+| PR with `ci:full` and no `ci:skip`, merge group, or push to `main` | All 14 report `success` and the full set of outputs below must match. |
 
-Adding or removing any of these three CI labels cancels an in-progress run in the PR ref's
-`CI` group. Removing `ci:skip` starts normal checks with the remaining labels.
+The full gate requires an exact match for each of these output maps.
+
+- `routine-checks`, `parity-checks` and `lifecycle-checks` each return
+  `{"verified":"passed"}`.
+- `native` returns `{"shard_1":"1","shard_4":"4"}`, `native-parity` returns
+  `{"shard_2":"2"}` and `native-lifecycle` returns `{"shard_3":"3"}`.
+- `optimizer` returns four `optimizer_<shard>` outputs, each equal to its
+  shard name (`stdlib`, `patricia`, `graphs`, `shapes`).
+
+On PRs, `ci:skip` takes priority over both `ci:full` and `ci:async-parity`.
+It skips the entire `async-language` job, including its selector. The gate
+records the skip in the run summary. Adding or removing any of the three
+CI labels cancels an in-progress run in the PR ref's `CI` group.
+Removing `ci:skip` starts checks according to the remaining labels.
 Other label changes use a group per run and skip the aggregate as **Unrelated
-PR label**. The [formatter](../.github/workflows/formatter-compatibility.yml)
-and, on matching PR paths, the [macOS toolchain](../.github/workflows/macos-toolchain.yml)
+PR label**. On matching PR paths, the [macOS toolchain](../.github/workflows/macos-toolchain.yml)
 and [pinned dependency](../.github/workflows/macos-dependencies.yml) workflows
-honor `ci:skip` and treat all other label changes as unrelated.
+honor `ci:skip` and treat all other label changes as unrelated. The separate
+[formatter workflow](../.github/workflows/formatter-compatibility.yml) runs
+on pushes to `main`, on a daily schedule and by manual dispatch.
 
-Merge groups and pushes to `main` use the normal gate. Required PR and merge-queue jobs
-use Linux or Windows, so the smaller macOS runner pool cannot queue the merge
-gate. Main pushes and non-Windows-only manual runs additionally execute the
-runner, native async and complete async-language gates on macOS; every selected
-matrix entry must pass.
+Required PR and merge-queue jobs use Linux or Windows. Main pushes and
+non-Windows-only manual runs also run `native-runtime` and `async-language`
+on macOS. On a main push, `frozen-build-benchmark` records that the
+[dedicated workflow](#frozen-build-trends-and-qualification) measures the
+trend. **PR gate** checks this job without waiting for the trend result.
+
 There are no path filters on the required workflow or lightweight native
 checks. A manual `windows_runtime_only` run selects release metadata and the
 native Windows runtime job. Otherwise `full_validation` or `self_host` requests
@@ -77,50 +93,73 @@ is named **Manual CI summary**, so it cannot satisfy the required **PR gate**.
 
 ### Frozen cold build gate
 
-Ordinary PR and merge-queue runs compile the same frozen MLF compiler workload
-on one Ubuntu runner: direct GHC `-O2`, GHC-hosted MLF from the live base, and
-GHC-hosted MLF from the candidate. The hosted legs use the direct
-`emlf build --emit llvm --steps` path and Clang, not the package manager's
-production split scheduler or a native self-build.
+The hosted gate in [CI](../.github/workflows/ci.yml) compares a live base with
+the candidate on one Ubuntu runner. Both compile the pinned MLF closure with
+the direct plan and Clang. The [gate configuration](../tools/performance/frozen-build/config.json)
+allows up to 2% more GHC RTS allocation, 8% more kernel peak RSS and 20% more
+wall time. GHC ratios are observational. The PR and merge-queue gate retains
+its existing selection rules, workload and `frozen-build-gate-evidence-<attempt>`
+artifact.
 
-The [gate configuration](../tools/performance/frozen-build/config.json) allows
-the candidate at most 2% more GHC RTS allocation, 8% more peak RSS and 20%
-more wall time than the live base. All legs must be cold. The ratio to direct
-GHC is reported, not a pass/fail threshold. Look for `summary.md` and
-`report.json` in the run's `frozen-build-gate-evidence-<attempt>` artifact.
-On a push to `main`, the CI job delegates measurement to the separate
-[Frozen build benchmark workflow](../.github/workflows/frozen-build-benchmark.yml),
-which records three cold builds on the same runner and pinned CPU:
+### Frozen build trends and qualification
 
-| Leg | Compiler running the build | Build route |
-| --- | --- | --- |
-| A | GHC 9.14.1 `-O2` | Direct cold GHC build |
-| B | Current GHC-hosted MLF `-O2` | Direct planned LLVM emission and Clang `-O2` |
-| C | Current Native MLF `emlf` and `mlfpkg` | Production `split` / `multi` / `native`, `--jobs 1` |
+Every push to `main` runs the [dedicated workflow](../.github/workflows/frozen-build-benchmark.yml)
+with `--mode trend --full-matrix`. Each point covers the same frozen source
+(`12661950`, 108 modules, 10 crates) on one pinned logical CPU. All five times
+include the final link. A, B and C keep their historical report fields.
 
-All three use the same frozen 108-module, 10-crate source closure pinned in
-`config.json`. The workflow enables C with `--include-native`, builds its native
-producer from the checked-out main revision before measurement, and excludes
-that preparation from the timed cold build. It never uses B's frozen-source
-output as the current compiler. C starts with empty package and query caches;
-its report verifies the producer, strategy, all fresh groups, zero cache hits,
-and the published executable. A/B and C use different build routes, so their
-ratios describe complete workflows rather than isolating code-generation speed.
+| Leg | Compiler | Build route | Endpoint |
+| --- | --- | --- | --- |
+| A | GHC 9.14.1 | `-O2 -j1 -fforce-recomp` reference | GHC |
+| B | GHC-hosted MLF | Direct plan | `crate-plan-v1` |
+| C | Native MLF | Production split | `production-split-native-v1` |
+| D | GHC-hosted MLF | Production split | `production-split-hosted-v1` |
+| E | Native MLF | Direct plan | `crate-plan-native-v1` |
 
-C records wall time, CPU time, kernel `wait4` peak RSS, LLVM and executable
-sizes, and BDWGC collection statistics. Allocation observed by `GC_PRINT_STATS`
-is explicitly a lower bound: allocation after a process's last collection is
-not included. Raw GC logs, build reports, producer receipts, `summary.md`, and
-`report.json` are retained in the 90-day `frozen-build-trend-<run>-<attempt>`
-artifact. Sampled process-tree RSS is separate because shared pages after a
-`fork()` can be counted more than once.
+Each revision prepares one hosted compiler and one native seed outside the timer.
+B and D use the same RTS-enabled hosted `emlf`. C and E use the same authenticated
+native `emlf`. B and E use `emlf build --emit llvm --steps`, then Clang
+`-O2` object emission and linking with a prepared runtime object. C and D use
+`mlfpkg --jobs 1` with `--schedule split --crate-layout multi --link-mode native`,
+including package scheduling, runtime preparation and dependency selection.
+Route ratios therefore cover the entire build strategy. All target directories
+are fresh. The runner checks query reuse, crate inventories, tool identities,
+artifacts and the linked compiler's response to a type query outside the timer.
 
-Every push to `main`, including a merged PR, runs this workflow automatically;
-manual dispatch also includes C. Runs have distinct concurrency groups so a
-later merge does not replace a pending measurement. Native setup and measurement
-have separate timeout and resource budgets, without changing the existing
-hosted PR regression thresholds. C's performance is observational; its build,
-coldness, provenance, and report contracts still must pass.
+Use manual dispatch on the candidate branch with mode `compare` and
+`base_ref=origin/main` (or an exact SHA) to run two interleaved rounds.
+Each round measures GHC and four base/candidate pairs. The second round reverses
+the pairs and their order. The original hosted thresholds use the first pair,
+and the report includes all samples and medians of matched wall ratios.
+A single trend point cannot establish a speedup. The same comparison runs
+locally on Linux with the workflow's GHC, Clang, GMP and GC dependencies.
+
+```sh
+python3 tools/shared/build.py --bootstrap-only --optimization 2 --build-dir .mlf-build/shared-ghc
+python3 -B tools/performance/frozen-build/benchmark.py run \
+  --mode compare --base-ref origin/main --full-matrix --repeats 2 \
+  --producer .mlf-build/shared-ghc --output .mlf-build/frozen-compare
+```
+
+Use a new output directory for each invocation. Omitting `--full-matrix`
+preserves the hosted gate and the older optional `--include-native` HEAD leg.
+The workflow budgets 240 minutes for a trend and 350 for a comparison. The
+CLI allows up to four rounds subject to the disk, memory and time limits.
+
+The 90-day `frozen-build-trend-<run>-<attempt>` artifact contains `summary.md`,
+`report.json`, producer receipts, command logs and query evidence. For each
+round, `matrix.rounds` records order, endpoints, absolute wall and CPU time,
+kernel peak RSS, sampled process-tree RSS, and matched ratios to GHC, by
+producer and by route. Direct plans report stage times and split reports
+contain `package_evidence.scheduler_tasks`. Sampled RSS can double-count shared
+pages. Native `GC_PRINT_STATS` allocation excludes the final tail after the
+last collection. Failed legs retain a status and unmeasured legs remain missing.
+Incomplete matrices fail validation.
+
+Successful main runs send a compact result to [mlf-perf](https://github.com/mlf-lang/mlf-perf)
+using the existing `PERF_REPO_DISPATCH_TOKEN`. The dashboard links back to the
+source run. The full report stays in the artifact. Manual comparisons never
+enter trend history.
 
 ### Explicit PR async parity
 
@@ -128,8 +167,8 @@ Expensive async interpreter/native parity is off for ordinary PRs by default,
 including compiler, runtime and async changes. Add the `ci:async-parity` label to
 explicitly request it, or use `ci:full` to run it with the full suite. Opt-in runs the
 campaign even for documentation-only changes. Main pushes, merge queues and
-non-Windows-only manual runs retain async coverage. Fast runtime, build-runner,
-metadata and source-smoke checks are unchanged.
+non-Windows-only manual runs retain async coverage. Adding `ci:async-parity`
+alone keeps the fast checks and leaves `routine-checks` skipped.
 
 By default the workflow skips the entire `async-language` job on PRs.
 When the workflow schedules it, the job runs its selector. Malformed or missing
@@ -151,18 +190,18 @@ gate above). See the [bootstrap contract](shared-source/Bootstrap-and-CI.md).
 The active ruleset for `main` (`#25633210`) requires **PR gate** from GitHub
 Actions with strict up-to-date branch checks enabled alongside the GitHub Merge
 Queue (`REBASE`, `HEADGREEN`, 180-minute check response timeout). A green
-`ci:skip` **PR gate** on a pull request only satisfies the PR-level check and
-does not carry over to the merge queue SHA; once enqueued, the `merge_group`
-head must pass the normal **PR gate**. A workflow file cannot itself configure
+`ci:skip` **PR gate** on a pull request only satisfies the PR-level check.
+The merge queue runs the full **PR gate** on the new `merge_group` SHA
+regardless of PR labels. A workflow file cannot itself configure
 repository branch protection.
 
 ## Required compiler source coverage
 
-The [CI workflow](../.github/workflows/ci.yml) builds and authenticates the
-direct GHC `-O2` tools in `ghc-o2`. The shared source harness jobs receive the
-current run's producer by artifact ID and verify its payload SHA-256. After
-the producer finishes, three jobs run the routine, parity, and native lifecycle
-checks alongside the shared backend suite build and four `optimizer` shards
+On a fast PR, `ghc-o2` runs the CLI, package and language smoke tests itself.
+In the full suite, `routine-checks` runs the five-case `source-smoke` harness
+using the authenticated GHC `-O2` build. After the shared `ghc-o2` producer
+finishes, three jobs run the routine, parity and native lifecycle checks
+alongside the shared backend suite build and four `optimizer` shards
 (`optimizer-stdlib`, `optimizer-patricia`, `optimizer-graphs`,
 `optimizer-shapes`). The routine, parity and optimizer jobs install the GHC SDK
 they use and authenticate the transferred O2 producer against it. Each job
@@ -174,17 +213,15 @@ C runtime/headers, trace source, native environment, host toolchain and O2
 producer binaries) before any shard starts. This optional warm step can fail
 independently of the backend suite build.
 
-GHC O2 shards select disjoint backend families in catalog order. Shard 2
-requires the successful parity receipt and shard 3 requires the lifecycle
-receipt. Each preparation records its result before uploading evidence.
-If that upload alone fails, the corresponding shard can still run for
-diagnostics, and the failed preparation job fails the PR gate. A failed
-campaign or a cancelled run blocks the corresponding shard. Shards 1 and 4
-start after `ghc-o2` and the shared suite finish.
-That preserves backend diagnostics on shard 1 if an independent routine
-check fails. The four `optimizer` shards run their partitioned O2 checks in
-parallel after `ghc-o2` finishes. Each backend and optimizer shard publishes
-its output only after completing its verified selection.
+All four backend shards require `ghc-o2` and `backends-suite` to succeed.
+Shards 1 (`routine`) and 4 (`backends-4`) can then start independently of
+`routine-checks` (`checks-routine`). Shard 2 also needs the parity receipt.
+Shard 3 needs the lifecycle receipt, which covers both the native lifecycle
+and core-solver suites. Each preparation records its result before uploading
+evidence. If only the upload fails, the corresponding shard can still run
+for diagnostics, and the failed preparation job fails the PR gate. A missing
+receipt or a cancelled run blocks the dependent shard. Each backend and
+optimizer shard publishes its output only after verifying its selection.
 
 The backend suite producer receives the current run's GHC O2 tools and builds
 the native `backends` target once. Before the manager invocation it can import
@@ -207,32 +244,37 @@ suite artifact by ID, digest, and producer attempt, and invokes its usual
 a fresh invocation report before executing the selected families. Shards
 can rebuild their drivers on a cache miss. If driver preparation fails on a
 shard, the job fails and still attempts the suite import and backend tests
-for diagnostics. A failed suite import blocks selection. Compare workflow
-creation to gate completion and total runner-seconds, including the three jobs' setup
-and evidence uploads, the cache transfers, and each manager's actual hits.
+for diagnostics. A failed suite import blocks selection. Measure workflow
+start to gate completion separately from total runner-seconds. Account for
+setup, evidence uploads, cache transfers and each manager's actual hits.
 
-The partitioner assigns the longest estimated family to the least-loaded job.
-The 53 backend families split `backends/primitive-runtime` into
-`backends/primitive-runtime`, `backends/primitive-failures` and
-`backends/primitive-host-io`, and split `backends/numeric-runtime` into
-`backends/numeric-runtime` and `backends/numeric-failures`, preserving the
-exact 541 distinct fixtures and 599 paired interpreter/LLVM rows.
+The partitioner assigns the longest remaining family to the least-loaded shard.
+The catalog tracks `backends/primitive-runtime`, `backends/primitive-failures`
+and `backends/primitive-host-io` separately. It also splits
+`backends/numeric-failures` from `backends/numeric-runtime`.
 Family weights use elapsed wall time from completed GitHub-hosted GHC O2 run
 [47658640088](https://github.com/mlf-lang/mlf/actions/runs/47658640088)
-(PR #146). The partitioner starts with offsets of 0, 1200, 400, and 0 in
-sequential family-seconds to account for the parity and lifecycle prerequisites.
-These are partition weights, not measured workflow delays. Within each shard
-runner, [the backend shard driver](../tools/testing/backend_shard.py) schedules
-up to four concurrent
-`compiler-tests select` workers (in disjoint `--build-dir` directories sharing
-the file-locked `--cache-dir`) and verifies the disjoint union of all 541 cases
-and 599 paired observations before publishing its shard output. `backends-suite`
-builds the shared target with `--jobs 2`, and `async-language` prepares its
-GHC-origin async tools with `--optimization 2` (matching `macos-toolchain.yml`).
-Compare whole-job durations after changing the partition, including cold builds,
-warm suite cache reuse and shard start dependencies.
+(PR #146). The planner starts shards 1–4 with loads of 0, 1200, 400 and 0
+sequential family-seconds, respectively. These offsets estimate the extra
+parity and lifecycle prerequisites. Measure queue delays separately.
 
-Five fixed cases exercise:
+On each runner the [shard driver](../tools/testing/backend_shard.py) checks
+the full catalog counts, then runs only its assigned families. By default it
+uses up to four concurrent `compiler-tests select` workers, each with its own
+`--build-dir` and a shared, file-locked `--cache-dir`. Each worker's selection
+preserves catalog order. The driver verifies the paired observations and
+checks that the workers cover exactly that shard's cases without overlap
+before publishing its output. The four disjoint shards together cover all
+53 families, 541 cases and 599 paired interpreter/LLVM rows.
+
+`backends-suite` builds the shared target with `--jobs 2`. The `async-language`
+job prepares its GHC-origin async tools with `--optimization 2` (matching
+`macos-toolchain.yml`).
+See the [backend timing baseline and sampling procedure](ci-backend-timing.md)
+before changing the partition. Compare whole-job durations, including cold
+builds, warm suite cache reuse and shard start dependencies.
+
+The full suite's `routine-checks` job runs five fixed source-smoke cases.
 
 - Two accepted programs: polymorphic let and self-application, compiled to xMLF
   with literal expected types. Serialized targets must pass both checkers and
@@ -241,14 +283,14 @@ Five fixed cases exercise:
   diagnostic.
 - One malformed xMLF program rejected by both target checkers.
 
-The required job therefore tests current frontend and target-checking sources.
-It does not establish that the checkout builds native tools or that its current
+These five cases test current frontend and target-checking sources.
+They do not establish that the checkout builds native tools or that its current
 LLVM backend and POSIX runtime execute programs correctly. Those checks, fresh
 native package tests, the full Figure 12 corpus, framework/process contracts and
 complete backend/state matrices remain in the separate jobs and full campaigns
 below. The required Windows job still exercises the checkout's Windows runtime.
 
-The separate required build-runner job compiles the C scheduler and fixtures
+The Linux `native-runtime` job compiles the C scheduler and fixtures
 with strict warnings on Ubuntu 24.04. It checks bounded scheduling,
 protocol validation, deadlines, cancellation and descendant cleanup. These
 process checks do not require bootstrapping the compiler or package manager. The dynamic
@@ -265,9 +307,9 @@ the real checked library interfaces, replays its cache and rejects access to
 hidden constructors and mixed-type fibers through those same interfaces.
 Its GHC producer (`tools/shared/prepare_async_ghc.py`) supplies the matching
 GHC-hosted compiler and package manager, while the job separately compiles the
-C scheduler (`mlf-build-runner`); the existing compiler source-smoke check in
-`routine-checks` and its 900-second command watchdog are unchanged. A source-smoke timeout remains a failing prerequisite even when all
-async checks pass. The language job uploads immutable snapshot identities,
+C scheduler (`mlf-build-runner`). On the full path, a 900-second source-smoke
+timeout in `routine-checks` fails the gate even if all async checks pass.
+The language job uploads immutable snapshot identities,
 compiler hashes, build reports and per-suite command/observation receipts.
 It requires every suite's fail-closed `complete` field and backend inventory,
 plus the package gate's cache-replay and rejection inventory.

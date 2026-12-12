@@ -1,4 +1,4 @@
-"""Offline regression controls for the native frozen benchmark lane."""
+"""Offline regression controls for the production split frozen benchmark lanes."""
 from __future__ import annotations
 
 import importlib.util
@@ -109,14 +109,18 @@ class NativeCollectorStatistics(unittest.TestCase):
 
 class NativeProducerAndArtifacts(unittest.TestCase):
     def test_collector_settings_are_fixed_without_mutating_parent_environment(self):
+        overrides = {'MLF_NURSERY_MB': '2', 'MLF_NURSERY_DISABLE': '1', 'MLF_GC_VERIFY': '1',
+                     'MLF_GC_STATS': '1', 'MLF_OLD_GC_CAP_MB': '42', 'MLF_OLDGEN': '0'}
         with mock.patch.dict(os.environ, {'GC_PRINT_STATS': '0', 'GC_LOG_FILE': '/unrelated/log',
                                          'GC_INITIAL_HEAP_SIZE': '7', 'GC_FREE_SPACE_DIVISOR': '8',
-                                         'MLF_QUERY_PROFILE': '1', 'MLF_BUILD_RUNNER': '/wrong/runner'}):
+                                         'MLF_QUERY_PROFILE': '1', 'MLF_BUILD_RUNNER': '/wrong/runner',
+                                         **overrides}):
             env = native._native_env(benchmark, '/native/gc', stats=True, divisor=1, runner='/native/runner')
             self.assertEqual({k: v for k, v in env.items() if k.startswith('GC_')},
                              {'GC_PRINT_STATS': '1', 'GC_FREE_SPACE_DIVISOR': '1', 'GC_MARKERS': '1'})
             self.assertEqual(env['MLF_BUILD_RUNNER'], '/native/runner')
             self.assertNotIn('MLF_QUERY_PROFILE', env)
+            self.assertTrue(overrides.keys().isdisjoint(env))
             self.assertEqual(os.environ['GC_LOG_FILE'], '/unrelated/log')
             setup = native._native_env(benchmark, '/native/gc', stats=False, divisor=1)
             self.assertNotIn('GC_PRINT_STATS', setup)
@@ -188,6 +192,91 @@ class NativeProducerAndArtifacts(unittest.TestCase):
                 leaf.write_text('changed after freeze')
                 with self.assertRaisesRegex(ValueError, 'changed source'):
                     projector.project(source, root / 'changed', workload, rows, [root_manifest, lib_manifest])
+
+
+class SplitProducerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.producer = self.root / 'hosted'
+
+        def tool(name):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+            return native._file(benchmark, path)
+
+        self.rts = tool('emlf-rts')
+        self.manager = tool('hosted/bin/mlfpkg')
+        self.seed = {
+            'identity': native.NATIVE_IDENTITY, 'source_commit': 'revision', 'cpu_pinned': 0,
+            'tools': {name: tool('seed/' + name) for name in ('emlf', 'mlfpkg', 'runner')},
+            'hosted_compiler': tool('hosted/bin/emlf')['path'],
+            'runtime': tool('runtime/mlf_runtime.c')['path'], 'clang': tool('clang')['path'],
+            'gc_prefix': str(self.root / 'gc'),
+            'input_sha256': {str(p): benchmark.sha256_file(p) for p in self.root.rglob('*')
+                             if p.is_file() and p.name != 'emlf-rts'},
+        }
+        self.setup = {'emlf_rts': self.rts['path'], 'emlf_rts_sha256': self.rts['sha256'],
+                      'clang': self.seed['clang']}
+
+    def hosted(self):
+        return native.prepare_hosted_split(benchmark, self.root, self.producer,
+                                           self.setup, self.seed, 'revision')
+
+    def test_hosted_split_shares_direct_compiler_and_seed_runner_without_mutating_seed(self):
+        hosted = self.hosted()
+        self.assertEqual(hosted['identity'], native.HOSTED_IDENTITY)
+        self.assertEqual(hosted['endpoint'], 'production-split-hosted-v1')
+        self.assertEqual(hosted['tools']['emlf'], self.rts)
+        self.assertEqual(hosted['tools']['mlfpkg'], self.manager)
+        self.assertEqual(hosted['tools']['runner'], self.seed['tools']['runner'])
+        self.assertNotIn(self.rts['path'], self.seed['input_sha256'])
+        self.assertNotEqual(self.seed['tools']['emlf'], self.rts)
+        Path(self.rts['path']).write_text('replacement')
+        with self.assertRaisesRegex(ValueError, 'input changed'):
+            native._verify_pins(benchmark, hosted['input_sha256'])
+        with self.assertRaisesRegex(ValueError, 'authenticated tools'):
+            self.hosted()
+
+    def test_split_rejects_wrong_revision_and_warm_target(self):
+        cold = self.root / 'cold'
+        cold.mkdir()
+        (cold / 'unit.mlfci').touch()
+        config = benchmark.load_json_unique(HERE / 'config.json')
+        for setup in (self.hosted(), self.seed):
+            args = (benchmark, self.root, 'revision', self.root, {}, [], setup, cold, config)
+            with self.subTest(identity=setup['identity']), self.assertRaisesRegex(ValueError, 'CPU'):
+                native.run_cold_build_split_mlf(*args, pin_cpu=1)
+            with self.subTest(endpoint=setup.get('endpoint')), self.assertRaises(benchmark.ColdnessError):
+                native.run_cold_build_split_mlf(*args, pin_cpu=0)
+        self.seed['source_commit'] = 'different'
+        with self.assertRaisesRegex(ValueError, 'revision'):
+            self.hosted()
+
+    def test_split_requires_selected_tools_commands_and_final_link(self):
+        for setup in (self.seed, self.hosted()):
+            with self.subTest(identity=setup['identity']):
+                runtime, clang = setup['runtime'], setup['clang']
+                tools = setup['tools']
+                pins = setup['input_sha256']
+                chain = {'implementation-identity': setup['identity'],
+                         'compiler': tools['emlf'], 'manager': tools['mlfpkg'],
+                         'clang': {'path': clang, 'sha256': pins[clang]},
+                         'runtime-path': runtime, 'runtime': {runtime: pins[runtime]}}
+                build = {'argv': [tools['emlf']['path'], 'build', '--emit', 'llvm']}
+                link = {'argv': [clang, '-O2', '/out/program.o', '/out/runtime.o', '-o', '/out/program']}
+                report = {'toolchain': chain, 'commands': [build, link]}
+                native._verify_split_tools(report, setup)
+                with self.assertRaisesRegex(ValueError, 'final Clang'):
+                    native._verify_split_tools({**report, 'commands': [build]}, setup)
+                with self.assertRaisesRegex(ValueError, 'compiler'):
+                    native._verify_split_tools({**report, 'commands': [
+                        build, {'argv': [self.seed['hosted_compiler'], 'build', '--emit', 'llvm']}, link]}, setup)
+                chain['implementation-identity'] = 'other'
+                with self.assertRaisesRegex(ValueError, 'producer identity'):
+                    native._verify_split_tools(report, setup)
 
 
 if __name__ == '__main__':
