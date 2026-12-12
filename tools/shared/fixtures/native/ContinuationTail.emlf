@@ -1,3 +1,5 @@
+-- mlf:syntax mlf-haskell-v1
+import MLF.Primitive
 data Outcome a = Failed Int | Ready a
 
 bindFirst action k = case action of { Failed code -> Failed code; Ready value -> k value }
