@@ -451,7 +451,7 @@ def run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     return checks
 
 
-def link_standalone_test(clang, source_rel, profile, out_dir):
+def link_standalone_test(clang, source_rel, profile, out_dir, dep_cflags=(), dep_libs=()):
     name = Path(source_rel).stem
     binary = out_dir / "bin" / f"{name}_{profile}"
     binary.parent.mkdir(parents=True, exist_ok=True)
@@ -459,7 +459,9 @@ def link_standalone_test(clang, source_rel, profile, out_dir):
         clang,
         *BASE_CFLAGS,
         *PROFILES[profile],
+        *dep_cflags,
         str(ROOT / source_rel),
+        *dep_libs,
         "-o",
         str(binary),
     ]
@@ -579,6 +581,19 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
 
 def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     checks = 0
+    growth_bin = link_standalone_test(
+        clang, "tests/native/runtime_nursery_growth.c", "compact", out_dir, dep_cflags, dep_libs
+    )
+    for sizes, overrides in (
+        (["64", "128"], {}),
+        (["64", "128"], {"MLF_GC_VERIFY": "2"}),
+        (["4", "4"], {"MLF_NURSERY_MB": "4"}),
+        (["16", "16"], {"GC_MAXIMUM_HEAP_SIZE": "128M"}),
+        (["0", "0"], {"MLF_NURSERY": "0"}),
+    ):
+        run_probe(growth_bin, sizes, "compact",
+                  expected_out="adaptive nursery bounds and pinned roots passed\n", overrides=overrides)
+        checks += 1
     expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
     compact_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs)
     for overrides in (
