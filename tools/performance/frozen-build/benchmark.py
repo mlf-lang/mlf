@@ -112,6 +112,7 @@ def load_module(path: Path, name: str) -> types.ModuleType:
 
 
 matrix = load_module(HERE / 'matrix.py', 'mlf_frozen_matrix')
+split_run = load_module(HERE.parent / 'full-compiler' / 'split_run.py', 'frozen_native_split')
 
 
 def load_repo_modules() -> tuple[Any, Any, Any, Any, Any]:
