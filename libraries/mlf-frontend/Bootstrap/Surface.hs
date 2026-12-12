@@ -1041,12 +1041,24 @@ module Bootstrap.Surface where {
   lowerGuardRhsWithNewtypes newtypes env expression =
     let {
       go = lowerWithNewtypes newtypes env;
-      goGuard = lowerGuardRhsWithNewtypes newtypes env
+      goGuard = lowerGuardRhsWithNewtypes newtypes env;
+      -- Commas nest guards directly on the success edge. Combine their
+      -- tests before matrix compilation so the branch has one fallback.
+      -- Only a known True can be dropped. False must still typecheck its tail.
+      goBranch cond body = do {
+        c <- go cond;
+        case body of {
+          SGuard next rhs SGuardFail -> do {
+            (,) rest result <- goBranch next rhs;
+            freshPure ((,) (if isAlwaysTrueGuard c then rest else choose c rest (SBoolLit False)) result)
+          };
+          _ -> fmap ((,) c) (go body)
+        }
+      }
     } in
     case expression of {
       SGuard cond body fallback -> do {
-        c <- go cond;
-        b <- go body;
+        (,) c b <- goBranch cond body;
         f <- goGuard fallback;
         freshPure (SGuard c b f)
       };
