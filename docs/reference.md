@@ -325,8 +325,10 @@ reports xMLF emission, LLVM IR emission, and complete native builds separately.
 
 ## Source language
 
-The grammar below shows explicit separators; indentation can supply the
-braces and semicolons described under Layout.
+Unmarked `.emlf` files use `legacy-emlf-v1`. The grammar sketch below uses
+that profile and shows the separators that indentation can supply. To use
+`mlf-haskell-v1`, start the file with `-- mlf:syntax mlf-haskell-v1` before
+any code. See [Select a source syntax](package-manager.md#select-a-source-syntax).
 
 ```text
 program ::= (declaration ";")* e
@@ -382,7 +384,7 @@ The source includes lambda, application, nonrecursive let, expression and
 parameter annotations, integer/Double/Boolean/string literals, algebraic data types, and
 type classes with multiple and higher-kinded parameters, `do` blocks,
 function equations, nested patterns, typed recursive bindings, layout,
-conditionals, fixed-precedence infix operators, and named modules with imports.
+conditionals, infix operators, and named modules with imports.
 Module-free core programs also allow abstract constructor types in annotations;
 named modules resolve type names through their declarations and imports.
 Instance methods can be recursive through their dictionaries.
@@ -456,6 +458,9 @@ Instance bodies can use module-level helpers. Each signed value and instance
 is checked using the instances visible in its defining module; importing it
 alongside another instance does not retroactively change that scope.
 Overlapping instances remain an error.
+
+In `mlf-haskell-v1`, any explicit import of `MLF.Primitive`, including a
+qualified import, suppresses its default implicit import.
 
 Modules using `legacy-emlf-v1` implicitly import the built-in `Prelude`.
 Any explicit `import Prelude`, including `qualified` or `()`, suppresses that
@@ -532,8 +537,11 @@ share recursive inference assumptions. Unsigned ordinary recursion is inferred
 across modules within one crate; signed members remain fixed polymorphic
 interfaces. Acyclic values retain ordinary generalization and first-class
 polymorphism. Cyclic dependencies between separately compiled crates remain
-unsupported. User-defined operator
-imports remain unsupported.
+unsupported.
+
+In `mlf-haskell-v1`, imports and re-exports preserve the precedence and
+associativity declared with `infix`, `infixl` or `infixr`. For example,
+`import qualified Ops as Q` lets you use an exported `%%` as `x Q.%% y`.
 
 ### Function declarations and expressions
 
@@ -549,9 +557,12 @@ main = do
   if result == 42 then putStrLn "forty-two" else printInt result
 ```
 
-A separate signature must immediately precede its definition. You can also
-write an inline signature, such as `scale x y : Int -> Int -> Int = x * 4 + y`;
-it annotates the whole function. Parameters may have annotations, for example
+In `mlf-haskell-v1`, a signature such as `x, y :: Int` can cover several
+bindings in the same group.
+
+In `legacy-emlf-v1`, a separate signature immediately precedes its definition.
+An inline signature such as `scale x y : Int -> Int -> Int = x * 4 + y`
+annotates the whole function. Parameters may have annotations, for example
 `apply (f : forall a. a -> a) = f f`. Function parameters also work in local
 bindings (`let inc x = x + 1 in inc 41`), `do` declarations
 (`do { let inc x = x + 1; printInt (inc 41) }`), and instance methods.
@@ -807,11 +818,36 @@ kind for a higher-kinded parameter:
 data Wrap (f : * -> *) a = Wrap (f a);
 ```
 
-Declarations require at least one constructor. GADTs, existential fields,
-records, and deriving are not implemented.
+`data` requires at least one constructor. GADTs and existential fields
+remain unsupported.
 
-Cases use layout or explicit braces and semicolons. A constructor pattern must
-have exactly its fields; use `_` to ignore a field. Cases must cover every
+In `mlf-haskell-v1`, `type Pair a = (a, a)` names an existing type. Supply
+all parameters when using a synonym. Cyclic synonyms are rejected.
+A `newtype` defines a distinct type with exactly one constructor and one
+field, as in `newtype Age = Age { unAge :: Int } deriving Eq`. Only `data`
+fields can carry a strictness mark, as in `data P a b = P !a b`.
+
+Both `data` and `newtype` support records in this profile. This script
+updates one field and uses the selectors `mx` and `my` to compute `42`.
+
+```haskell
+-- mlf:syntax mlf-haskell-v1
+data Mix = Rec { mx :: Int, my :: Int } | Plain Int
+r1 = Rec { mx = 1, my = 2 }
+r2 = r1 { mx = 40 }
+mx r2 + my r2
+```
+
+A record pattern such as `Rec { mx = x }` can omit fields. Construction must
+supply every strict field. Reading an omitted lazy field raises a runtime
+error.
+
+For both `data` and `newtype`, the only supported derived class is `Eq`.
+Write `deriving Eq` or `deriving (Eq)`. Function and explicitly quantified
+fields prevent derivation. An empty `deriving ()` generates no instance.
+
+Cases use layout or explicit braces and semicolons. Positional patterns
+must supply every field. Use `_` to ignore a field. Cases must cover every
 constructor or provide a wildcard or variable fallback. A variable alternative
 binds the whole scrutinee. Constructor patterns may nest, for example
 `Pair (Just x) (Cons y rest)`. Different data types in the same pattern position,
@@ -927,8 +963,27 @@ user-defined instances; they are not trusted, unchecked runtime dictionaries.
 ## Type classes
 
 Classes have one or more parameters, each optionally with an explicit kind,
-and named method signatures. Instances implement every method. The following
-adds a `Maybe` instance to the prelude's `Monad` class:
+and named method signatures. In `mlf-haskell-v1`, a class can give a declared
+method a default equation. An instance must implement each method without a
+default and can override any default. Here the `Int` instance inherits both
+methods. The `Bool` instance overrides `greet`, so its inherited `greet2`
+returns `12`.
+
+```haskell
+-- mlf:syntax mlf-haskell-v1
+class Greet a where
+  greet :: a -> Int
+  greet _ = 40
+  greet2 :: a -> Int
+  greet2 x = greet x + 2
+instance Greet Int where {}
+instance Greet Bool where
+  greet _ = 10
+if greet2 (0 :: Int) == 42 && greet2 True == 12 then 42 else 0
+```
+
+The next example illustrates the two-method legacy fallback `Monad` class
+described under [Standard prelude](#standard-prelude).
 
 ```haskell
 data Maybe a = Nothing | Just a;
@@ -975,10 +1030,10 @@ predicates must be structurally smaller than the instance head and use only
 its variables, counting all arguments together. Single-parameter instance
 heads start with a named type constructor; multiparameter heads also allow
 variable arguments, including repeated variables such as `Convert a a`. Overlapping
-instances, cyclic superclass hierarchies, missing or extra methods, ill-kinded
-applications, and unresolved dictionaries are rejected. Declaration order
-does not affect instance selection. Class methods share a global namespace;
-ordinary local bindings may shadow them.
+instances, cyclic superclass hierarchies, missing required methods, extra
+methods, ill-kinded applications, and unresolved dictionaries are rejected.
+Declaration order does not affect instance selection. Class methods share a
+global namespace. Ordinary local bindings may shadow them.
 
 The implementation translates classes to nominal dictionary datatypes with
 polymorphic method fields, and translates constraints to explicit dictionary
@@ -1010,7 +1065,7 @@ parameter must appear in each method's type; ambiguous methods are rejected.
 [`multiparameter.emlf`](../examples/multiparameter.emlf) also demonstrates a
 recursive instance with a multiparameter constraint.
 
-Default methods, functional dependencies, associated types, bounded method
+Functional dependencies, associated types, bounded method
 quantifiers, and constraints nested inside method signatures are not implemented.
 
 ## Do notation
@@ -1252,17 +1307,19 @@ bind less tightly than constructor application. Parenthesize cons patterns in
 function or lambda parameters. Nested patterns and do-bind patterns use the
 same ordinary pattern compiler.
 
-The `shared-haskell-v1` profile supports list comprehensions such as
+Both `mlf-haskell-v1` and `shared-haskell-v1` support list comprehensions such as
 `[x * 2 | Just x <- values, x > 0]`. Generators run from left to right, skip
 elements that fail to match their pattern, and scope their bindings over later
 qualifiers and the result expression. Boolean guards and `let` qualifiers are
-supported. Shared sources also accept lazy open-ended `Int` ranges `[start ..]`
-and `[start, next ..]`. A range stops at the `Int` boundary in its direction of
-travel, and a zero step repeats the start. The `MLF.Primitive` operator `$`
+supported. Both profiles accept lazy open-ended `Int` ranges `[start ..]`
+and `[start, next ..]`. An open range stops at the `Int` boundary in its
+direction of travel, and a zero step repeats the start. Only `mlf-haskell-v1`
+also accepts bounded `Int` ranges such as `[1..3]` and `[1,3..6]`. The latter
+produces `[1,3,5]`. The `MLF.Primitive` operator `$`
 groups to the right with precedence 0. Legacy `.emlf` retains its existing
 collection and operator syntax.
 
-MLF already uses `:` for annotations. To preserve valid existing annotations,
+`legacy-emlf-v1` uses `:` for annotations. To preserve valid existing annotations,
 an expression's single colon retains that meaning when its complete right side
 is syntactically a closed type (including explicit existential variables), or
 contains type-only syntax such as an arrow, `forall`, a constraint or `bot`.

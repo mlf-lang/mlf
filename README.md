@@ -133,7 +133,7 @@ Run an individual native test target or all six verification groups (`unit`, `pa
 
 ## Documentation & Deep Dive
 
-- **[Language & Implementation Reference](docs/reference.md)** — Complete `mlf-haskell-v1` grammar, layout rules, standard prelude, `xMLF` checking rules, thesis correspondence table, and historical verification records.
+- **[Language & Implementation Reference](docs/reference.md)** — Source syntax profiles, layout rules, standard prelude, `xMLF` checking rules, thesis correspondence table, and historical verification records.
 - **[Installation & Releases](docs/releases.md)** — Platform archives (`macos-arm64`, `linux-x64`, `windows-x64`), runtime dependencies, checksums, and release qualification gates.
 - **[Package Manager (`mlfpkg`)](docs/package-manager.md)** & **[Crate Compilation](docs/crate-compilation.md)** — `mlf-package.json` manifest schema, `.mlfci` / `.mlfco` artifacts, SCC inference queries, and crate linking.
 - **[Native Windows Toolchain](docs/windows.md)** — Native `.exe` compiler and package manager setup, MinGW Clang linking, and SDK activation.
