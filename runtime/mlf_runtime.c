@@ -11,6 +11,10 @@
  * The IO driver and explicitly rooted native IO entries collect. Ordinary
  * lazy evaluation and scalar primitives never collect on the native stack.
  */
+/* Expose glibc's spawn file action for an explicit child directory. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
 #define _DEFAULT_SOURCE 1
 #define _DARWIN_C_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
