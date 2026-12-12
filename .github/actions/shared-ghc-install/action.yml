@@ -6,8 +6,12 @@ runs:
     - name: Install host libraries
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y build-essential clang libgc-dev libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
+        # Use Noble's Ubuntu sources without refreshing unrelated runner repositories.
+        sources=/etc/apt/sources.list.d/ubuntu.sources
+        test -s "$sources"
+        apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
+        sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
+        sudo apt-get "${apt_options[@]}" install -y build-essential clang libgc-dev libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
     - id: prefix
       uses: ./.github/actions/shared-ghc-cache
       with:

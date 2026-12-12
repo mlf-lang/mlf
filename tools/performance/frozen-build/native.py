@@ -334,7 +334,6 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     if str(full_compiler) not in sys.path:
         sys.path.insert(0, str(full_compiler))
     split_workload = benchmark.load_module(full_compiler / 'split_workload.py', 'frozen_native_projection')
-    split_run = benchmark.load_module(full_compiler / 'split_run.py', 'frozen_native_split')
     fused_plan = benchmark.load_module(full_compiler / 'fused_plan.py', 'frozen_native_crates')
     rows, manifests = split_workload.partition(frozen_root, workload)
     _require(rows == crate_rows, 'Split and direct lanes selected different frozen crates')
@@ -365,7 +364,9 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     _require(report.get('complete') is True and report.get('cache_directory') == str(cache),
              'Split cold build lacks a complete report for the empty target cache')
     _verify_split_tools(report, split_setup)
-    evidence = split_run.report_evidence(report, ['emlf'], 'cold', tools['runner']['sha256'], 'native')
+    evidence = benchmark.split_run.report_evidence(
+        report, ['emlf'], 'cold', tools['runner']['sha256'], 'native',
+        wall_seconds=measured['wall_seconds'], cpu_seconds=measured['cpu_seconds'])
     _require(report['scheduler'] and evidence['scheduler_tasks'],
              'Split cold build lacks scheduler provenance or action costs')
     # The package report contains compact query summaries. Read full immutable

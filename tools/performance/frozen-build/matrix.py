@@ -1,6 +1,7 @@
 """Matched cold-build rounds and report checks for the frozen benchmark."""
 from __future__ import annotations
 
+from collections import Counter
 import statistics
 import subprocess
 
@@ -141,6 +142,24 @@ def measure(bench, report, output, build, checkpoint):
         matrix['median_wall_ratios'] = medians(rounds)
 
 
+def split_costs(bench, run):
+    """Recompute even when replaying a serialized, pre-accounting v1 matrix."""
+    # The summary also runs on failed evaluations. Only task CPU is optional.
+    if not all(bench._is_pos_number(run.get(k)) for k in ('wall_seconds', 'cpu_seconds')):
+        raise ValueError('invalid split command totals')
+    evidence = run['package_evidence']
+    costs = bench.split_run.task_accounting(evidence, run['wall_seconds'], run['cpu_seconds'])
+    kinds = Counter(t['id'].partition('-')[0] for t in evidence['scheduler_tasks'])
+    if not kinds['library'] or kinds != Counter(
+            library=run['crate_count'] - 1, runtime=1, target=1, emit=1, object=1, link=1, assemble=1):
+        raise ValueError('incomplete frozen split task inventory')
+    if ('scheduler_wall_seconds' in evidence) != ('task_accounting' in evidence):
+        raise ValueError('partial split accounting evidence')
+    if 'task_accounting' in evidence and evidence['task_accounting'] != costs:
+        raise ValueError('split task accounting mismatch')
+    return costs
+
+
 def validate(bench, report, config):
     """Re-evaluate serialized evidence, including later rounds and both producers."""
     matrix = report['matrix']
@@ -214,8 +233,10 @@ def validate(bench, report, config):
             elif (run['schedule'] != 'split' or run['crate_layout'] != 'multi'
                   or run['link_mode'] != 'native' or run['cache_hits'] != 0
                   or not bench._artifact_ok(run['artifacts']['llvm'])
-                  or not run['package_evidence']['scheduler_tasks']):
+                  or len(run['stages']) != 1 or run['stages'][0]['cpu_seconds'] != run['cpu_seconds']):
                 raise ValueError(f'{key} lacks cold production DAG evidence')
+            else:
+                split_costs(bench, run)
             if lane == 'hosted_fused' and not bench._mlf_contract_ok(run, True)[0]:
                 raise ValueError('invalid hosted direct receipt')
             if lane == 'native_split' and not bench._native_contract_ok(
@@ -234,6 +255,8 @@ def summary(bench, matrix):
              'Each wall time includes final linking. Producer preparation is excluded.', '',
              '| Round | Revision | Producer / route | Status | Wall s | CPU s | Peak RSS | Tree RSS | vs GHC |',
              '| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |']
+    split_rows = []
+    task_rows = []
     for i, row in enumerate(matrix.get('rounds', []), 1):
         for key in order('base' in row, 0):
             side, _, lane = key.partition('.')
@@ -244,6 +267,25 @@ def summary(bench, matrix):
                          f"| {bench._fmt_num(run.get('cpu_seconds'))} | {bench.fmt_mib(run.get('peak_rss_bytes'))} "
                          f"| {bench.fmt_mib(run.get('sampled_process_tree_peak_rss_bytes'))} "
                          f"| {bench._fmt_num(ratio, '.3f', 'x') if lane else '—'} |")
+            if lane.endswith('_split') and run.get('status') == 'passed':
+                label = f'{i} / {side} / {lane.split("_")[0]}'
+                try:
+                    costs = split_costs(bench, run)
+                except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
+                    # An invalid receipt must still yield a readable gate failure.
+                    split_rows.append(f'| {label} | invalid evidence |')
+                    continue
+                wall = costs['wall_seconds_by_kind']
+                parts = ' | '.join(f'{wall[k]:.3f}' for k in (
+                    'library', 'target', 'emit', 'object', 'runtime', 'link', 'assemble'))
+                task_rows.append(f'| {label} | {parts} |')
+                cpu = costs['covered_cpu_seconds']
+                measured = 'unavailable' if cpu is None else f'{cpu:.6f}'
+                split_rows.append(
+                    f"| {label} | {costs['covered_wall_seconds']:.6f} "
+                    f"| {costs['unattributed_wall_seconds']:.6f} "
+                    f"| {costs['cpu_task_count']}/{costs['task_count']} | {measured} "
+                    f"| {costs['unattributed_cpu_seconds']:.6f} |")
     lines.append('')
     statistic = 'matched wall ratios' if count == 1 else 'median of matched wall ratios'
     for group, metrics in sorted(matrix.get('median_wall_ratios', {}).items()):
@@ -251,4 +293,17 @@ def summary(bench, matrix):
         values = [f"{k.replace('_over_', ' / ').replace('_', ' ')} {v:.3f}x"
                   for k, v in sorted(metrics.items()) if not k.endswith('_over_ghc')]
         lines.append(f"- **{label}** {statistic}, " + ', '.join(values))
+    if split_rows:
+        lines.extend(['', '#### Serial split task accounting (seconds)', '',
+                      'Unattributed time is the package command total less covered tasks. '
+                      'CPU coverage counts only positive, available scheduler task readings. '
+                      'Zero placeholders and missing values stay unattributed.', '',
+                      '| Round / revision / producer | Covered wall | Unattributed wall '
+                      '| CPU tasks | Covered CPU | Unattributed CPU |',
+                      '| --- |' + ' ---: |' * 5, *split_rows])
+    if task_rows:
+        lines.extend(['', 'The following wall times partition covered wall. '
+                      'Library tasks include both emlf and Clang.', '',
+                      '| Round / revision / producer | Library | Target | Emit | Object | Runtime | Link | Assemble |',
+                      '| --- |' + ' ---: |' * 7, *task_rows])
     return lines + ['']

@@ -454,6 +454,29 @@ checkedWitnessChecks = do
           (S.member O.compareName (name i) allWitnesses)
           (O.negativeMemberWith True isOuter (name i) tree)
 
+  -- Inspect the checked spine before materialization. Each use of y contributes
+  -- three free x occurrences, but the inlining decision counts only up to four.
+  let x = -17
+      y = 2^50 + 3
+      (u,v) = (1,2)
+      pair a b = T.XEApp (application 3 a) (var b)
+      triple = foldl T.XEApp (T.XEConstructor "K") (replicate 3 (var x))
+      queued = T.XELet (name y) triple (pair y y)
+      mutual = T.XELetRec [(name u,application v x),(name v,application u x)] (pair u v)
+      cases =
+        [ ("two queued triples", queued, [(x,(6,4,True))])
+        , ("replaced free variable", T.XELet (name x) leaf queued, [(x,(0,0,False))])
+        , ("outer argument", application x y, [(x,(1,1,False))])
+        , ("bound argument", T.XEAbs (name y) (application x y), [(x,(1,1,True))])
+        , ("recursive group", mutual, [(u,(0,0,False)),(v,(0,0,False)),(x,(2,2,True))])
+        ]
+  forM_ cases $ \(label,term,expected) -> do
+    let (O.CheckedSpine _ _ _ stats _,_) = O.runFresh (O.passSpineChecked term) 100
+    forM_ expected $ \(i,want) -> do
+      let query = T.XName i "different hint"
+      check (label ++ " at " ++ show i) want
+        (O.statsExactCount stats query, O.statsCount stats query, O.statsWitness stats query)
+
 freeNameChecks :: IO ()
 freeNameChecks = do
   let first = T.XEVar (T.XName 7 "first")
