@@ -77,6 +77,7 @@ python3 -B tools/testing/run.py --batch \
   python-performance-controls \
   python-patricia \
   python-shared-controls \
+  python-shared-stage-controls \
   release-tag-controls \
   release-shared-candidate \
   release-unit-evidence \

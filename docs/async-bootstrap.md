@@ -30,7 +30,7 @@ the expected identity for a transferred pair. It defaults to `--clang`, which
 still selects Clang for the local C runner. Once reuse is selected, invalid
 or missing evidence fails the job.
 
-### Linux CI admission pilot
+### Linux CI transferred-tool parity pilot
 
 On a non-skipped PR carrying **both** `ci:full` and `ci:async-parity`, two
 Linux jobs select `/usr/bin/cc` for the GHC host C inputs, matching the shared
@@ -44,11 +44,21 @@ C runner. In `async-o2-pilot/async-tools.json`, look for `complete: true`,
 identities, both binary hashes, the runner protocol and both capability probes.
 A missing or incompatible expected transfer fails; there is no build fallback.
 
+The receiver then runs the ordinary completion, process, task and checked-package
+suites on the admitted pair, using LLVM 19 for native legs. In the parity job's
+evidence, `async-o2-pilot/oracles/*/result.json` has one result per suite.
+On each route CI requires one JSON document per tool receipt and per suite,
+with a matching suite directory, suite-specific coverage and a nonempty map
+of observation hashes. It matches all four compiler hashes, the recorded Clang
+hashes and the package manager and scheduler hashes to that route's tools.
+Task can omit the Clang hash. The receiver runs every suite itself.
+
 The independent Linux async build uses the same producer CC when the pilot is
 enabled, but still uses LLVM 19 Clang for the local C runner and its native
 async tests. It runs **all** completion, process, task and checked-package
 checks. Its `async-ghc/async-tools.json` records `route: local-build`. The
-pilot tests admission, not replacement of those suites or a timing win.
+pilot deliberately runs the same suites twice. Both builds remain in place.
+The trial alone cannot establish a timing improvement.
 Compare exact-head steps, tool identities, cache state and both receipts
 before changing the default route. No new job, event trigger or Linux-to-macOS
 dependency is added. Either label alone, merge groups, main pushes and manual

@@ -1,13 +1,13 @@
 name: Frozen build benchmark
 # Track cold-build compilation cost of the pinned frozen MLF compiler closure on
-# main (ghc -O2, current GHC-hosted MLF, and current Native MLF) on one runner.
+# main (GHC -O2 plus both routes for both MLF producers) on one runner.
 on:
   push:
     branches: [main]
   workflow_dispatch:
     inputs:
       mode:
-        description: Hosted mode (trend = ghc vs HEAD; compare adds live base); both include Native HEAD
+        description: Full matrix (trend measures HEAD once, compare measures base and HEAD in both orders)
         type: choice
         default: trend
         options:
@@ -26,9 +26,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   benchmark:
-    name: Frozen cold build trend (GHC O2, hosted MLF, native MLF)
+    name: Frozen cold builds (GHC, hosted and native MLF × direct and split)
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: ${{ inputs.mode == 'compare' && 350 || 240 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -56,12 +56,15 @@ jobs:
           args=(
             run
             --mode "$BENCH_MODE"
-            --include-native
+            --full-matrix
             --producer .mlf-build/shared-ghc
             --config tools/performance/frozen-build/config.json
             --output .mlf-build/frozen-build-benchmark
             --step-summary "$GITHUB_STEP_SUMMARY"
           )
+          if [ "$BENCH_MODE" = compare ]; then
+            args+=(--repeats 2)
+          fi
           if [ -n "$BASE_REF" ]; then
             args+=(--base-ref "$BASE_REF")
           fi
@@ -77,18 +80,19 @@ jobs:
             .mlf-build/frozen-build-benchmark/summary.md
             .mlf-build/frozen-build-benchmark/**/*.rts.stats
             .mlf-build/frozen-build-benchmark/**/*.stderr
-            .mlf-build/frozen-build-benchmark/cold-a-ghc/ghc.stdout
+            .mlf-build/frozen-build-benchmark/**/ghc.stdout
             .mlf-build/frozen-build-benchmark/setup/base-producer-build.log
-            .mlf-build/frozen-build-benchmark/setup/native/native-producer.json
-            .mlf-build/frozen-build-benchmark/setup/native/native-producer-build.json
-            .mlf-build/frozen-build-benchmark/setup/native/native-producer-build.stdout
-            .mlf-build/frozen-build-benchmark/setup/native/seed/bootstrap.json
-            .mlf-build/frozen-build-benchmark/setup/native/seed/build-report.json
-            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/native-cold-build.json
-            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/native-cold-build.stdout
-            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/source/**/*.json
-            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/products/**/*.json
-            .mlf-build/frozen-build-benchmark/cold-c-head-native-mlf/cache/**/*.queries
+            .mlf-build/frozen-build-benchmark/setup/*native/native-producer*.json
+            .mlf-build/frozen-build-benchmark/setup/*native/native-producer-build.stdout
+            .mlf-build/frozen-build-benchmark/setup/*native/seed/bootstrap.json
+            .mlf-build/frozen-build-benchmark/setup/*native/seed/build-report.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/build.plan
+            .mlf-build/frozen-build-benchmark/**/cold-*/**/crate.spec
+            .mlf-build/frozen-build-benchmark/**/cold-*/*-cold-build.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/*-cold-build.stdout
+            .mlf-build/frozen-build-benchmark/**/cold-*/source/**/*.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/products/**/*.json
+            .mlf-build/frozen-build-benchmark/**/cold-*/**/*.queries
       - name: Trigger mlf-perf benchmark dispatch
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
@@ -98,7 +102,7 @@ jobs:
             echo "::notice::PERF_REPO_DISPATCH_TOKEN is not configured; skipping mlf-perf dispatch."
             exit 0
           fi
-          payload=$(printf '{"event_type":"mlf-main-push","client_payload":{"sha":"%s"}}' "$GITHUB_SHA")
+          payload=$(python3 -B tools/performance/frozen-build/dispatch.py)
           curl --fail-with-body --silent --show-error -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${PERF_REPO_DISPATCH_TOKEN}" \
