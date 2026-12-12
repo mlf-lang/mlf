@@ -322,19 +322,22 @@ in the complete `packages` campaign. All six full campaigns and the native
 macOS builds remain separate requirements; no skipped macOS job is used as a
 passing pre-merge prerequisite.
 
-## Optional complete qualification (automatic invocation paused)
+<a id="optional-complete-qualification-automatic-invocation-paused"></a>
 
-Automatic invocation of `native-qualification.yml` is paused at the user's
-request while DeclId integration precedes compiler-speed work. This pauses the
-whole optional qualification layer, not only its self-host A/B stage. Ordinary
-PR/push correctness checks, timed smoke and compatibility/bootstrap remain.
-Explicit manual `CI` dispatch with `full_validation=true` or `self_host=true`
-(and without `windows_runtime_only`) retains the complete graph with
-`build_packages=false`. No automatic restoration or A/B run is scheduled.
-It runs independently of the [PR gate](#reading-the-pr-gate), using read-only
-repository and Actions permissions.
-Manual `CI` with `full_validation=true` exercises this exact complete graph on a
-feature branch without creating SDK archives or publishing anything.
+## Complete native qualification
+
+The separate [Nightly native qualification workflow](../.github/workflows/nightly-qualification.yml)
+is scheduled daily at 18:00 UTC and also supports manual dispatch. It runs
+on the selected source revision (the default branch for scheduled runs).
+Ordinary PR, merge-queue and main-push runs of `CI` do not invoke this
+qualification graph.
+
+To qualify a feature branch from [CI](../.github/workflows/ci.yml), dispatch
+`CI` with either `full_validation=true` or `self_host=true` and leave
+`windows_runtime_only` off. Both the nightly workflow and this manual CI path
+call [the complete graph](../.github/workflows/native-qualification.yml) with
+`build_packages=false`, so they do not create or publish SDK archives. The
+qualification runs independently of the [PR gate](#reading-the-pr-gate).
 
 - Linux x64 and macOS ARM64 each execute all six full campaigns: `unit`,
   `packages`, `parity`, `backends` (executed as four disjoint shards `backends-shard-1` through `backends-shard-4` whose exact union over all 53 families / 541 cases / 599 rows is verified against `tests/test-catalog.json` before packaging), `port` and `self-host`.
