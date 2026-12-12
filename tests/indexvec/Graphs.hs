@@ -1,7 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main where
 
-import Control.Exception (ErrorCall, displayException, evaluate, try)
+import Control.Exception (bracket, ErrorCall, displayException, evaluate, try)
+import qualified System.Directory as SavedFile
+import qualified System.IO as SavedIO
 import Control.Monad (filterM, forM_, unless)
 import Data.Bits (testBit)
 import Data.List (intercalate, isInfixOf, nub, sort)
@@ -75,6 +77,7 @@ import qualified MLF.Host.Base as H
 import qualified MLF.Primitive as Prim
 import qualified Package.Json as J
 import qualified Package.Manifest as P
+import qualified Package.OS as PackageOS
 import qualified Package.Scheduler as Jobs
 import qualified OptimizationCrates
 import qualified IdentityBoundChecks
@@ -4895,7 +4898,51 @@ identifierTailChecks = do
   check "identifier accepts upper ASCII with tail" True (Data.identifier (const True) (H.literal "Type_1'"))
   check "identifier rejects empty" False (Data.identifier (const True) (H.literal ""))
 
+-- A source reread must still observe changes to the contents, owner and
+-- syntax declaration. The budget counts UTF-8 bytes across distinct paths.
+savedModuleChecks :: IO ()
+savedModuleChecks = do
+  let record path text = P.ParsedModule (H.literal text)
+        (P.Module "Example" "pkg" (H.literal path) [])
+      summarize (bytes,rows) = (bytes,M.size rows)
+      first = P.rememberModule 2 (4,M.empty) (record "one" "é")
+      duplicate = P.rememberModule 2 first (record "one" "x")
+      second = P.rememberModule 2 duplicate (record "two" "ab")
+  check "source input budget uses UTF-8" (2,1) (summarize first)
+  check "repeated path keeps its budget" (2,1) (summarize duplicate)
+  check "exact byte budget" (0,2) (summarize second)
+  check "input beyond the entry budget" (0,2) (summarize (P.rememberModule 2 second (record "three" "")))
+  check "input beyond the byte budget" (2,1) (summarize (P.rememberModule 5 first (record "three" "abc")))
+  temp <- SavedFile.getTemporaryDirectory
+  bracket (do
+      (path,h) <- SavedIO.openTempFile temp "mlf-module-reads.emlf"
+      SavedIO.hClose h
+      pure path) SavedFile.removeFile $ \path -> do
+    let file = H.literal path
+        describe row = let m = P.parsedModule row in
+          (H.unpack (P.moduleName m),H.unpack (P.moduleOwner m),map H.unpack (P.moduleImports m))
+        readOne rows owner = P.readModuleUsing rows "" (H.literal owner) file
+    writeFile path "module Example where { import First; x = 1 }\n"
+    saved <- readOne M.empty "pkg"
+    let (_,rows) = P.rememberModule 2 (1024,M.empty) saved
+    same <- readOne rows "pkg"
+    check "unchanged target metadata" ("Example","pkg",["First"]) (describe same)
+    rejected <- PackageOS.catchAnyFatal (P.readModuleUsing rows "mlf-haskell-v1" "pkg" file)
+    case rejected of
+      T.Left (PackageOS.FatalError reason) ->
+        check "syntax assertion on a cache hit"
+          (path ++ ": source-syntax does not match source marker") (H.unpack reason)
+      _ -> fail "a cached source bypassed the requested syntax"
+    owner <- readOne rows "other"
+    check "metadata for another owner" ("Example","other",["First"]) (describe owner)
+    stamp <- SavedFile.getModificationTime path
+    writeFile path "module Changed where { import Other; x = 2 }\n"
+    SavedFile.setModificationTime path stamp
+    changed <- readOne rows "pkg"
+    check "same-size same-time change at the same path" ("Changed","pkg",["Other"]) (describe changed)
+
 main = do
+  savedModuleChecks
   extendedDeclarationRows
   OptimizationCrates.run
   IdentityBoundChecks.run
