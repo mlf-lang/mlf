@@ -1,7 +1,8 @@
 """Offline checks for the cold-build round driver, gate and dispatch boundary."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import io
+from itertools import product
 import json
 from pathlib import Path
 import tempfile
@@ -14,6 +15,21 @@ import test_benchmark
 
 matrix = benchmark.matrix
 CONFIG = benchmark.load_json_unique(benchmark.DEFAULT_CONFIG)
+
+
+def split_tasks(lane):
+    # Legacy projected timings from run 48905265143, artifact 16586894684.
+    # Retain the C/D task inventory and millisecond durations, omit machine paths.
+    milliseconds = {
+        'native_split': [6169, 2520, 20748, 8157, 36933, 30658, 106512, 5009, 16791,
+                         2131, 31154, 600, 2764, 305, 290],
+        'hosted_split': [4137, 1389, 12975, 4891, 22439, 20001, 60679, 2962, 9838,
+                         2148, 12649, 287, 2742, 218, 142],
+    }
+    names = [f'library-{i}' for i in range(9)] + ['runtime-1'] + [
+        f'{kind}-e-emlf' for kind in ('target', 'emit', 'object', 'link', 'assemble')]
+    return [dict(id=name, wall_seconds=ms / 1000, cpu_seconds=0)
+            for name, ms in zip(names, milliseconds[lane], strict=True)]
 
 
 def example(root, *, compare=False, repeats=1, failure=None, full=True):
@@ -66,8 +82,9 @@ def example(root, *, compare=False, repeats=1, failure=None, full=True):
                 if lane == 'hosted_split':
                     run['wall_seconds'] = 400
                     del run['gc']
-                run['stages'] = [{'name': label, 'wall_seconds': run['wall_seconds']}]
-                run['package_evidence'] = {'scheduler_tasks': [{'id': 'link'}]}
+                run['stages'] = [{'name': label, 'wall_seconds': run['wall_seconds'],
+                                  'cpu_seconds': run['cpu_seconds']}]
+                run['package_evidence'] = {'scheduler_tasks': split_tasks(lane)}
         for stage in run['stages']:
             stage['exit_code'] = 0
         run.update(cold_dir=str(cold_dir), jobs=1, cpu_pinned=0,
@@ -90,6 +107,112 @@ class FrozenMatrixTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_replay_split_wall_without_manufacturing_cpu(self):
+        for lane, wall, cpu, covered, remainder, library in [
+                ('native_split', 281.050587, 280.876704, 270.741, 10.309587, 233.497),
+                ('hosted_split', 161.675398, 161.580144, 157.497, 4.178398, 139.311)]:
+            run = dict(wall_seconds=wall, cpu_seconds=cpu, crate_count=10,
+                       package_evidence={'scheduler_tasks': split_tasks(lane)})
+            costs = matrix.split_costs(benchmark, run)
+            self.assertEqual(costs['wall_seconds_by_kind']['library'], library)
+            self.assertEqual(costs['covered_wall_seconds'], covered)
+            self.assertEqual(costs['unattributed_wall_seconds'], remainder)
+            self.assertEqual(costs['cpu_task_count'], 0)
+            self.assertIsNone(costs['covered_cpu_seconds'])
+            self.assertEqual(costs['unattributed_cpu_seconds'], cpu)
+            self.assertNotIn('scheduler_gap_seconds', costs)
+        lines = matrix.summary(benchmark, example(self.root)['matrix'])
+        self.assertEqual('\n'.join(lines).count('0/15 | unavailable'), 2)
+
+    def test_reject_bad_split_tasks_in_later_rounds(self):
+        baseline = example(self.root, compare=True, repeats=2)
+        for lane in ('native_split', 'hosted_split'):
+            for change in [dict(id='library-1'), dict(id='other-job'), dict(wall_seconds=10000),
+                           dict(wall_seconds=-1), dict(cpu_seconds=True), dict(cpu_seconds=10000),
+                           dict(cpu_seconds=float('nan')), dict(cpu_seconds=-1)]:
+                with self.subTest(lane=lane, change=change):
+                    report = copy.deepcopy(baseline)
+                    run = report['matrix']['rounds'][1]['base'][lane]
+                    run['package_evidence']['scheduler_tasks'][0].update(change)
+                    evaluation = benchmark.evaluate_gate(report, CONFIG)
+                    self.assertIn('matrix_contract_failed', [f['code'] for f in evaluation['failures']])
+                    self.assertIn('invalid evidence', benchmark.render_markdown_summary(report, CONFIG, evaluation))
+
+    def test_bad_split_totals_still_write_both_failure_reports(self):
+        original = example(self.root, compare=True, repeats=2)
+        cases = product(((0, 'head'), (1, 'base')), ('hosted_split', 'native_split'),
+                        ('wall_seconds', 'cpu_seconds'), ('null', 'missing', 'failed'))
+        for (index, side), lane, field, case in cases:
+            with self.subTest(index=index, lane=lane, field=field, case=case):
+                report = copy.deepcopy(original)
+                run = report['matrix']['rounds'][index][side][lane]
+                if case == 'null':
+                    run[field] = None
+                elif case == 'missing':
+                    del run[field]
+                else:
+                    run.clear()
+                    run.update(status='failed', error='failed before measurement')
+                path = self.root / f'{index}-{lane}-{field}-{case}.json'
+                summary, gate = path.with_suffix('.md'), path.with_suffix('.gate.json')
+                benchmark.save_json_atomic(path, report)
+                with redirect_stderr(io.StringIO()):
+                    status = benchmark.main(['evaluate', '--report', str(path),
+                                             '--summary-out', str(summary), '--json-out', str(gate)])
+                self.assertEqual(status, 1)
+                text = summary.read_text()
+                if case == 'failed':
+                    self.assertIn(f"| {index + 1} | {side} | {lane.replace('_', ' / ')} | failed |", text)
+                    self.assertNotIn(f"| {index + 1} / {side} / {lane.split('_')[0]} |", text)
+                else:
+                    self.assertIn('invalid evidence', text)
+                failures = json.loads(gate.read_bytes())['failures']
+                self.assertIn('matrix_contract_failed', [f['code'] for f in failures])
+
+    def test_zero_task_wall_and_zero_residual_are_valid(self):
+        tasks = split_tasks('hosted_split')
+        tasks[-1]['wall_seconds'] = 0
+        tasks[0]['cpu_seconds'] = 2
+        run = dict(wall_seconds=157.355, cpu_seconds=2, crate_count=10,
+                   package_evidence={'scheduler_tasks': tasks})
+        costs = matrix.split_costs(benchmark, run)
+        self.assertEqual(costs['wall_seconds_by_kind']['assemble'], 0)
+        self.assertEqual(costs['unattributed_wall_seconds'], 0)
+        self.assertEqual(costs['unattributed_cpu_seconds'], 0)
+        self.assertEqual(costs['cpu_task_count'], 1)
+
+    def test_round_trip_and_recheck_scheduler_boundaries(self):
+        report = example(self.root)
+        run = report['matrix']['rounds'][0]['head']['hosted_split']
+        tasks = run['package_evidence']['scheduler_tasks']
+        elapsed = 0
+        for task in tasks:
+            end = round(elapsed + task['wall_seconds'], 3)
+            task.update(started_seconds=elapsed, finished_seconds=end, state='succeeded',
+                        pid=0, exit_code=0, peak_rss_bytes=0, aggregate_peak_rss_bytes=0)
+            elapsed = end
+        identity = dict(invocation_id='run', plan_digest='plan')
+        package = dict(
+            complete=True, commands=[], builds=[], dependency_modes=[],
+            crates=[{'queries': dict(group_count=1, inferred_groups=1, reused_groups=0)}],
+            build_strategies=[{'target': 'emlf', 'crate-layout': 'multi', 'schedule': 'split', 'link-mode': 'native'}],
+            scheduler=[dict(**identity, helper={'sha256': 'runner'},
+                            jobs=[dict(id=t['id'], kind=t['id'].split('-')[0]) for t in tasks])],
+            scheduler_results=[dict(**identity, jobs=1, maximum_parallel_jobs=1, tasks=tasks,
+                                    complete=True, exit_code=0, wall_seconds=157.708)])
+        run['package_evidence'] = benchmark.split_run.report_evidence(
+            package, ['emlf'], 'cold', 'runner', wall_seconds=run['wall_seconds'], cpu_seconds=run['cpu_seconds'])
+        replay = json.loads(json.dumps(report, sort_keys=True))
+        self.assertTrue(benchmark.evaluate_gate(replay, CONFIG)['passed'])
+        evidence = replay['matrix']['rounds'][0]['head']['hosted_split']['package_evidence']
+        self.assertEqual(evidence['task_accounting']['scheduler_gap_seconds'], 0.211)
+        evidence['task_accounting']['covered_cpu_seconds'] = 0
+        self.assertFalse(benchmark.evaluate_gate(replay, CONFIG)['passed'])
+        del evidence['task_accounting']
+        self.assertFalse(benchmark.evaluate_gate(replay, CONFIG)['passed'])
+        del evidence['scheduler_wall_seconds']
+        self.assertFalse(benchmark.evaluate_gate(replay, CONFIG)['passed'])
 
     def test_matched_ratios_and_original_first_round(self):
         report = example(self.root)
