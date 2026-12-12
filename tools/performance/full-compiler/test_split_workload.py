@@ -65,14 +65,23 @@ class FrozenWorkload(unittest.TestCase):
 
 
 class PackageReport(unittest.TestCase):
+    def sample(self):
+        jobs = [{'id': 'library-x', 'kind': 'library'}, {'id': 'target-x', 'kind': 'target'}]
+        tasks = [dict(id=job['id'], state='succeeded', exit_code=0, pid=0,
+                      started_seconds=i, finished_seconds=i + 1, wall_seconds=1,
+                      cpu_seconds=0, peak_rss_bytes=0, aggregate_peak_rss_bytes=0)
+                 for i, job in enumerate(jobs)]
+        identity = dict(invocation_id='abc', plan_digest='def')
+        return dict(complete=True, build_strategies=[{'target': 'emlf', 'crate-layout': 'multi',
+                                                      'schedule': 'split', 'link-mode': 'native'}],
+                    scheduler_results=[dict(**identity, jobs=1, maximum_parallel_jobs=1, complete=True,
+                                            exit_code=0, tasks=tasks, wall_seconds=2.25)],
+                    scheduler=[dict(**identity, helper={'sha256': 'runner'}, jobs=jobs)], commands=[],
+                    builds=[{'cached': False}], dependency_modes=[],
+                    crates=[{'queries': dict(group_count=3, inferred_groups=3, reused_groups=0)}])
+
     def test_cold_run_rejects_cache_hits_or_changed_strategy(self):
-        report = dict(build_strategies=[{'target': 'emlf', 'crate-layout': 'multi',
-                                         'schedule': 'split', 'link-mode': 'native'}],
-                      scheduler_results=[dict(jobs=1, maximum_parallel_jobs=1, complete=True,
-                                              exit_code=0, tasks=[])],
-                      scheduler=[{'helper': {'sha256': 'runner'}}], commands=[],
-                      builds=[{'cached': False}], dependency_modes=[],
-                      crates=[{'queries': dict(group_count=3, inferred_groups=3, reused_groups=0)}])
+        report = self.sample()
         self.assertEqual(report_evidence(report, ['emlf'], 'cold', 'runner')['queries']['inferred_groups'], 3)
         report['build_strategies'][0]['link-mode'] = 'ir'
         with self.assertRaisesRegex(ValueError, 'strategy'):
@@ -87,6 +96,45 @@ class PackageReport(unittest.TestCase):
         report['build_strategies'][0]['schedule'] = 'fused'
         with self.assertRaisesRegex(ValueError, 'strategy'):
             report_evidence(report, ['emlf'], 'cold', 'runner')
+
+    def test_cpu_coverage_excludes_placeholders_and_missing_readings(self):
+        for reading in ({}, {'cpu_seconds': None}, {'cpu_seconds': 0},
+                        {'cpu_seconds': 0.5, 'cpu_available': False}):
+            with self.subTest(reading=reading):
+                report = self.sample()
+                first, second = report['scheduler_results'][0]['tasks']
+                del first['cpu_seconds']
+                first.update(reading)
+                second.update(pid=42, cpu_seconds=0.75, cpu_available=True,
+                              cpu_source='wait4', cpu_scope='worker')
+                evidence = report_evidence(report, ['emlf'], 'cold', 'runner',
+                                           wall_seconds=3, cpu_seconds=2.5)
+                self.assertEqual(evidence['scheduler_tasks'][1]['cpu_scope'], 'worker')
+                self.assertEqual(evidence['scheduler_tasks'][1]['cpu_source'], 'wait4')
+                costs = evidence['task_accounting']
+                self.assertEqual(costs['cpu_task_count'], 1)
+                self.assertEqual(costs['covered_cpu_seconds'], 0.75)
+                self.assertEqual(costs['unattributed_cpu_seconds'], 1.75)
+                self.assertEqual(costs['covered_wall_seconds'], 2)
+                self.assertEqual(costs['unattributed_wall_seconds'], 1)
+                self.assertEqual(costs['scheduler_gap_seconds'], 0.25)
+                self.assertEqual(costs['outside_scheduler_seconds'], 0.75)
+
+    def test_reject_foreign_or_overlapping_tasks(self):
+        for change in [dict(id='library-x'), dict(state='failed'), dict(exit_code=1),
+                       dict(started_seconds=0.5, finished_seconds=1.5), dict(finished_seconds=1.5),
+                       dict(finished_seconds=2.5, wall_seconds=1.5), dict(cpu_seconds='unknown'),
+                       dict(wall_seconds=True), dict(wall_seconds=float('inf'))]:
+            with self.subTest(change=change):
+                report = self.sample()
+                report['scheduler_results'][0]['tasks'][1].update(change)
+                with self.assertRaises(ValueError):
+                    report_evidence(report, ['emlf'], 'cold', 'runner')
+        for key in ('invocation_id', 'plan_digest'):
+            report = self.sample()
+            report['scheduler'][0][key] = 'different'
+            with self.assertRaisesRegex(ValueError, 'scheduler plan'):
+                report_evidence(report, ['emlf'], 'cold', 'runner')
 
 
 if __name__ == '__main__':
