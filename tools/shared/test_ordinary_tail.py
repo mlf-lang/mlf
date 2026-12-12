@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 
 try:
     import resource
@@ -202,22 +203,26 @@ def check_multi_closure_ir(ir):
             'missing musttail multi entry for 1-capture anonymous CLOSURE_MULTI')
 
 
-def run_bounded_stack(runner, name, command, expected, limit_bytes=EIGHT_MIB):
-    def bound():
-        if resource is None or not hasattr(resource, 'RLIMIT_STACK'):
-            return
-        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-        target = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
-        if soft == resource.RLIM_INFINITY or soft > target:
-            resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
-
-    completed = subprocess.run([str(part) for part in command], cwd=runner.root,
-                               capture_output=True, timeout=120,
-                               preexec_fn=bound if resource is not None else None)
-    require(completed.returncode == 0 and completed.stdout == expected and completed.stderr == b'',
-            f'{name} failed under bounded 8 MiB stack: rc={completed.returncode} '
-            f'stdout={completed.stdout!r} stderr={completed.stderr!r}')
-    runner.receipt['multi_closure_cases'].append(name)
+def run_bounded_stack(runner, name, command, expected):
+    # This single-threaded driver launches one command at a time. Read back the
+    # soft limit inherited across exec, then restore it before the next tool.
+    restore = None
+    limit = None
+    try:
+        if resource is not None and hasattr(resource, 'RLIMIT_STACK'):
+            soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+            if soft == resource.RLIM_INFINITY or soft > EIGHT_MIB:
+                resource.setrlimit(resource.RLIMIT_STACK, (EIGHT_MIB, hard))
+                restore = (soft, hard)
+            limit, _ = resource.getrlimit(resource.RLIMIT_STACK)
+            require(0 < limit <= EIGHT_MIB, f'{name}: invalid stack limit {limit}')
+        else:
+            require(sys.platform != 'linux', 'Linux stack controls require RLIMIT_STACK')
+        runner.receipt['stack_limits_bytes'][name] = limit
+        runner.run(name, command, expected=expected, timeout=120)
+    finally:
+        if restore is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, restore)
 
 
 def main():
@@ -234,7 +239,7 @@ def main():
     record = {'complete': False, 'status': 'running', 'commands': [], 'inputs': {},
               'artifacts': {}, 'cases': [], 'gc_cases': [], 'nonreturning_cases': [], 'force_cases': [],
               'scope': 'ordinary boxed worker tail returns and retained heap graphs',
-              'continuation_cases': [], 'multi_closure_cases': [],
+              'continuation_cases': [], 'multi_closure_cases': [], 'stack_limits_bytes': {},
               'full_corpus_qualification': False, 'native_toolchain_closure_complete': False,
               'compiler_source_provenance_authenticated': False}
 
@@ -322,8 +327,8 @@ define ptr @audit_force(ptr %operand) {
             for mode in ('first', 'again'):
                 for count, stop, expected in [(0, 0, 701), (100000, 0, 701), (100000, 123, -123)]:
                     name = f'continuation-{mode}-{count}-{stop}-O{level}'
-                    runner.run(name, [continuation, mode, str(count), str(stop)],
-                               expected=f'{expected}\n'.encode(), timeout=120)
+                    run_bounded_stack(runner, name, [continuation, mode, str(count), str(stop)],
+                                      f'{expected}\n'.encode())
                     record['continuation_cases'].append(name)
             record['artifacts'][str(continuation)] = sha(continuation)
             multi_binary = output / ('multi-demand-O' + level)
@@ -336,6 +341,7 @@ define ptr @audit_force(ptr %operand) {
                     run_bounded_stack(runner, name,
                                       [multi_binary, kind, mode, '100000', str(cap)],
                                       f'{expected}\n'.encode())
+                    record['multi_closure_cases'].append(name)
             record['artifacts'][str(multi_binary)] = sha(multi_binary)
             gc_binary = output / ('gc-O' + level)
             runner.run('link-gc-O' + level, [clang, '-O' + level, '-Wno-override-module',
@@ -401,7 +407,8 @@ define ptr @audit_force(ptr %operand) {
             record['artifacts'][str(path)] = sha(path)
         require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
                 len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8 and
-                len(record['continuation_cases']) == 12 and len(record['multi_closure_cases']) == 8,
+                len(record['continuation_cases']) == 12 and len(record['multi_closure_cases']) == 8 and
+                len(record['stack_limits_bytes']) == 20,
                 'execution inventory differs')
         record.update(complete=True, status='passed')
     except BaseException as error:
