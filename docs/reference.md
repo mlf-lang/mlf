@@ -660,7 +660,35 @@ branch types. It evaluates only the selected branch, including when the
 branches are IO actions. An `else` belongs to the nearest unmatched `if`.
 Use parentheses to pass a conditional as a function argument.
 
-Guarded right-hand sides avoid repeating nested conditionals:
+In `mlf-haskell-v1`, a function equation or `case` alternative can test
+several Boolean expressions in one guard.
+
+```haskell
+-- mlf:syntax mlf-haskell-v1
+digit x | x > 0, x < 10 = 1
+digit _ = 0
+
+classify x = case x of
+  n | n > 0, n < 10 -> 1
+    | n == 0 -> 2
+  _ -> 0
+```
+
+Tests run from left to right. The first `False` skips the remaining tests
+and the result, then tries the next `|` on the same row. If no branch
+succeeds, matching continues with the next equation or alternative.
+All tests must typecheck as `Bool`, including skipped ones. Commas introduce
+no bindings and work independently of any local definition of `&&`.
+Pattern guards (`p <- e`) and `let` qualifiers are unsupported.
+
+An equation's `where` bindings scope over all its tests and results.
+`otherwise` follows ordinary name resolution. For static coverage, every
+test in a list must be a literal `True` or resolve to the primitive
+`otherwise` for the branch to count as unconditional. The compiler rejects
+incomplete matches and unreachable branches. Guarded `if` expressions still
+accept only one condition per branch.
+
+In `legacy-emlf-v1`, guarded right-hand sides use the following rules.
 
 ```haskell
 sign n

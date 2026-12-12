@@ -1386,18 +1386,18 @@ module Bootstrap.Parser where {
       (:) ((,) (Just condition) body) rest ->
         mapEither (conditional condition body) (guarded rest)
     };
-  -- In mlf-haskell-v1, equation and case-alternative guards parse every
-  -- condition (including otherwise) as an ordinary Boolean expression and emit
-  -- SGuard/SGuardFail so Module/Standalone resolution and Surface pattern
-  -- compilation handle shadowing, cross-clause fallthrough and exhaustiveness.
+  -- Each comma adds a guard on the success path, so Module and Standalone
+  -- resolve otherwise in every condition. Only the outer guard links to
+  -- the next branch. Surface combines the tests after name resolution.
   mlfGuardBranch :: String -> Parser ((,) SExpr SExpr);
   mlfGuardBranch delimiter =
     do {
       pToken "|";
       condition <- expr;
+      more <- pMany (pThen (pToken ",") expr);
       pSatisfy (eqString delimiter) (delimiter ++ " after guard condition");
       body <- expr;
-      pPure ((,) condition body)
+      pPure ((,) condition (foldr (\c rest -> SGuard c rest SGuardFail) body more))
     };
   mlfGuardedBranches :: String -> Parser SExpr;
   mlfGuardedBranches delimiter =

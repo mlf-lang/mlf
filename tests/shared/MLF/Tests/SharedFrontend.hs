@@ -3691,7 +3691,61 @@ module MLF.Tests.SharedFrontend where {
       (Artifact.linkObjects [Session.rootObject gClientRoot, gLibObj, gBuiltin] "guardclient");
     groundLocalInt "cross-crate fallthrough guards evaluation" gLinked 42;
 
-    -- 13. Shared & legacy syntax boundaries remain intact
+    -- Comma-separated Boolean guards. A failing qualifier skips its tail and
+    -- tries the next branch before the next equation or case alternative.
+    check "one guard keeps its original condition and failure edge"
+      (case mlfParse "f x | x = 1" of {
+        Right (SourceModule _ _ _ _ _ _ _ [((,,) _ _ (SLam _ Nothing
+          (SGuard (SCallSite _ _ (SVar _)) (SIntLit 1) SGuardFail)))] _ _ _) -> True;
+        _ -> False
+      });
+    mlfScriptInt "f x | x > 0, x < 10 = 1\nf _ = 0\nf 1 + f 9 + f 0 + f 10" 2;
+    mlfInt "f x | x > 0, x < 10, panic \"late\" = 0 | x > 9, x < 20 = 2\nf _ = 40\nf 10 + f 0" 42;
+    mlfScriptInt "case 0 of { n | False, panic \"late\" -> n | True, n > 0 -> 1; _ -> 42 }" 42;
+    mlfInt "case 1 of { n | True, n > 1 -> 0 | n > 0, n < 2 -> 42; _ -> 1 }" 42;
+    mlfInt "f x | x > 0, x < 3 = case x of { n | True, n > 1 -> 0; _ -> 42 }\nf _ = 1\nf 1" 42;
+    mlfInt "f :: String -> Int -> Int\nf \"a\" n | n > 0, n < 2 = 2\nf _ _ = 40\nf \"a\" 1 + f \"a\" 2" 42;
+    mlfInt "ok (x,(y,z)) = x + y == z\nf x | ok (x,(2,42)), (let { y = x } in y > 0) = x + 2\nf _ = 0\nf 40" 42;
+    mlfScriptInt "module Main where\nimport MLF.Primitive hiding ((&&))\na && b = False\nf x | x > 0, x < 10, x == 1 = 42\nf _ = 0\nmain = f 1" 42;
+    forced <- compileMlf "f x | x, False = 0\nf _ = 1\nf (panic \"first guard\")";
+    compiled <- recursiveRight "compile strict first guard" (mapLeft C.prettyError forced);
+    let { term = C.compiledTerm compiled };
+    state <- recursiveRight "prepare strict first guard" (Runtime.prepare False term);
+    check "a later False still demands the first guard"
+      (case Runtime.evaluate (fst state) (Runtime.REnv M.empty) (X.erase term) of {
+        Left message -> recursiveStartsWith "first guard" message;
+        Right _ -> False
+      });
+
+    -- Every qualifier resolves otherwise in its own row's lexical scope.
+    mlfScriptInt "f otherwise | True, otherwise = 1\nf _ = 42\nf False" 42;
+    mlfScriptInt "f x | otherwise, True = 1 where { otherwise = False }\nf x | True, otherwise = x\nf 42" 42;
+    mlfScriptInt "case 42 of { n | MLF.Primitive.otherwise, True, otherwise -> n }" 42;
+    mlfScriptInt "module Main where\nimport MLF.Primitive\nimport qualified MLF.Primitive as P\nf x | True, otherwise = 1 where { otherwise = False }\nf x | P.otherwise, True, P.otherwise = x\nmain = f 42" 42;
+    mlfTypeError "f x | False, (1 :: Int) = x\nf _ = 42\nf 0";
+    mlfTypeError "case 0 of { n | True, (otherwise :: Int) -> n; _ -> 42 }";
+    expectFail "an unbound later guard is still resolved"
+      NoImplicitPrelude "f x | x, otherwise = 1\nf _ = 0\nf 1" ModuleResolution "";
+    expectFail "a True prefix does not make a guard list exhaustive"
+      ImplicitPrelude "f x | True, False = x\nf 0" Inference "non-exhaustive patterns";
+    expectFail "a shadowed otherwise does not establish coverage"
+      ImplicitPrelude "case False of { otherwise | True, otherwise -> 1 }" Inference "non-exhaustive patterns";
+    expectFail "total guard list makes the next branch unreachable"
+      ImplicitPrelude "case 1 of { n | otherwise, True -> n | False -> 2 }" Inference "unreachable guard branch";
+    expectFail "total guard list makes the next equation unreachable"
+      ImplicitPrelude "f x | True, otherwise = x\nf _ = 0\nf 1" Inference "unreachable pattern or function equation";
+
+    check "commas require Boolean expressions in equation and case guards"
+      (all (\s -> isLeft (mlfParse s)) [
+        "f x | x, = 1", "case 0 of { n | True, -> n }", "f x | True, , x = 1",
+        "f x | True, y <- x = y", "case 1 of { n | True, let { x = n }, x > 0 -> x }",
+        "if { | True, False -> 0; | otherwise -> 1 }"]);
+    check "comma guards stay out of shared, legacy and unmarked source"
+      (reject "f x | x, True = 1 | otherwise = 0" &&
+       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nf x | x, true = 1 | otherwise = 0") &&
+       isLeft (P.parseModule "Default.emlf" "f x | x, true = 1 | otherwise = 0"));
+
+    -- Shared & legacy syntax boundaries remain intact
     check "shared syntax still rejects guarded equations and legacy keeps parse-time otherwise rule"
       (reject "f x | x > 0 = 1 | otherwise = 2\nmain = f 1" &&
        isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nchoose x | x > 0 = x\nmain = choose 1\n"))
