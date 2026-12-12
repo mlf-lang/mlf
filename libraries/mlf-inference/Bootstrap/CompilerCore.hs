@@ -90,9 +90,10 @@ module Bootstrap.CompilerCore where {
     [] DataDecl -> [] ((,) XName XType) ->
     (XTerm -> Either String Checked.CheckedTerm) -> String -> String ->
     Either CompileError ((,) Checked.CheckedTerm XType);
-  finishCheckedRootWith groundOnly types datatypes constraints solved declarations parameters check typeError erasureError = do {
-    evidence <- atPhase Resolution (E.resolveWithinUsing groundOnly types datatypes M.empty (C.skeleton constraints));
-    body <- atPhase Elaboration
+  finishCheckedRootWith = finishCheckedRootHandling CompileError (CompileError Resolution E.nonGroundEvidenceMessage);
+  finishCheckedRootHandling issue nonGround groundOnly types datatypes constraints solved declarations parameters check typeError erasureError = do {
+    evidence <- E.resolveWithinHandling (issue Resolution) nonGround groundOnly types datatypes M.empty (C.skeleton constraints);
+    body <- L.mapLeft (issue Elaboration)
       (E.elaborateWithinIn types datatypes evidence solved M.empty (C.skeleton constraints));
     let {
       userType = E.schemeTypeIn types (C.generalization (C.skeleton constraints));
@@ -102,11 +103,11 @@ module Bootstrap.CompilerCore where {
       erased = L.foldr (\((,) name _) rest -> XEAbs name rest)
         (C.eraseSourceWith evidence (C.skeleton constraints)) parameters
     };
-    checked <- atPhase Verification (check term);
+    checked <- L.mapLeft (issue Verification) (check term);
     if L.not (T.alphaEq (Checked.typeOf checked) expected)
-    then Left (CompileError Verification typeError)
+    then Left (issue Verification typeError)
     else if L.not (X.equalErased (X.erase term) erased)
-         then Left (CompileError Verification erasureError)
+         then Left (issue Verification erasureError)
          else Right ((,) checked userType)
   }
 }

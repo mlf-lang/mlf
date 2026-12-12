@@ -1381,7 +1381,9 @@ module Bootstrap.CrateGraph where {
                         inferStarted <- G.clock statistics;
                         let { hit = case cached of { Right _ -> True; Left _ -> False };
                           bind reads = Surface.bindIndexedMembersWith (Dependency.occurrenceGlobalIds reads);
-                          compiler = if owned then Inference.compileFileGroupWithNewtypes newtypes unsignedLocalTrial env (bind Dependency.fileLastDeclarationOccurrences)
+                          compileOwned = if unsignedLocalTrial then Inference.compileLocalFileTrialWithNewtypes newtypes
+                            else Inference.compileFileGroupWithNewtypes newtypes False;
+                          compiler = if owned then compileOwned env (bind Dependency.fileLastDeclarationOccurrences)
                             else Inference.compileOpenGroupIndexedWithNewtypes newtypes (bind declarationReads);
                           compile = compileIndexedMemoUsing compiler;
                           raw = case cached of {
