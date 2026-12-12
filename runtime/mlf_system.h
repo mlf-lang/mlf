@@ -22,6 +22,27 @@
 #if defined(__linux__)
 #include <poll.h>
 #include <sys/syscall.h>
+/* Modern glibc reports setup and exec failures to the caller. This lets
+ * us fall back to execvp for executable text and preserve 126 vs 127.
+ * Use __USE_MISC (_DEFAULT_SOURCE) rather than _GNU_SOURCE so glibc does not
+ * inject the __USE_GNU extern-inline getline() wrapper over test interposition. */
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 24)
+#include <spawn.h>
+extern char **environ;
+#define MLF_GLIBC_SPAWN 1
+#if __GLIBC_PREREQ(2, 29) && (defined(__USE_MISC) || defined(__USE_GNU))
+/* glibc 2.29-2.36 export the ABI symbol but guard its <spawn.h> prototype under
+ * __USE_GNU (2.37+ moved it to __USE_MISC). Provide the exact ABI prototype when
+ * __USE_GNU is absent so 2.29+ keeps cwd spawn without enabling _GNU_SOURCE. */
+#if !__GLIBC_PREREQ(2, 37) && !defined(__USE_GNU)
+extern int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *restrict,
+                                                const char *restrict);
+#endif
+#define MLF_GLIBC_SPAWN_CHDIR 1
+#endif
+#endif
+#endif
 #elif defined(__APPLE__)
 #include <sys/event.h>
 #include <crt_externs.h>
@@ -129,7 +150,7 @@ static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *speci
     long scope_id = scope && *scope ? strtol(scope,&scope_end,10) : 0;
     int supervised = scope_id > 0 && scope_end && !*scope_end && scope_id == (long)getpgrp();
     fflush(NULL);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(MLF_GLIBC_SPAWN)
     pid_t pid = -1;
     /* An explicit cwd is safe for an absolute executable with inherited
      * streams. Relative executables still use execvp after chdir for PATH
@@ -152,12 +173,26 @@ static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *speci
                     }
                 }
             }
+#elif defined(MLF_GLIBC_SPAWN_CHDIR)
+            posix_spawn_file_actions_t local;
+            if (*cwd && ready) {
+                ready = !posix_spawn_file_actions_init(&local);
+                if (ready) {
+                    actions = &local;
+                    ready = !posix_spawn_file_actions_addchdir_np(actions,cwd);
+                }
+            }
 #else
             if (*cwd) ready = 0;
 #endif
+#if defined(__APPLE__)
+            char **environment = *_NSGetEnviron();
+#else
+            char **environment = environ;
+#endif
             pid_t spawned;
             if (ready && !posix_spawnp(&spawned,parts[4],actions,&attributes,
-                                      parts+4,*_NSGetEnviron())) pid = spawned;
+                                      parts+4,environment)) pid = spawned;
             if (actions) posix_spawn_file_actions_destroy(actions);
             /* A failed spawn leaves its PID unspecified; never use it. */
             posix_spawnattr_destroy(&attributes);
