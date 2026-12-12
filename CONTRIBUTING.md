@@ -59,22 +59,18 @@ compilations and application runs.
 
 ## Hosted compiler checks
 
-CI builds one GHC O0 producer. The routine, parity, lifecycle and shared backend
-suite jobs receive its tools by artifact ID and SHA-256. The routine and parity
-jobs also verify the pinned GHC installation against the producer. Routine checks
-inspect the live compiler, and parity uses it to build its corpus exporter and
-target checker. Each backend shard verifies the shared tools and
-suite on its own runner and runs its assigned families. The O2 job builds and
-verifies its own optimizer configuration independently.
+The [hosted CI matrix](docs/ci.md#required-compiler-source-coverage) uses one
+authenticated GHC `-O2` producer for the routine, parity, lifecycle, optimizer,
+and backend checks. The backend shards also receive the separately built native
+backend suite.
 
-On a main push, the O0 prepare job can publish O0 modules, and the optimizer
-job can publish O2 modules and the pinned GHC installation. A cache can be
-restored once its own producer job succeeds, including when another platform
-fails. CI verifies the workflow, attempt, job and the uploaded digest receipt
-against GitHub before authenticating the cache bytes. The builder compares
-module contents, toolchain, configuration,
-flags and object hashes, then runs a fresh module resolution and inferred type
-audit. A missing or incompatible cross-run cache triggers a cold build. A missing
+On a main push, the producer can publish `-O2` module candidates and the
+pinned GHC installation. A cache can be restored once its own producer job
+succeeds, including when another platform fails. CI verifies the workflow,
+attempt, job and uploaded digest receipt before authenticating the cache bytes.
+The builder compares module contents, toolchain, configuration, flags and
+object hashes, then runs fresh module resolution and an inferred type audit.
+Missing or incompatible cross-run candidates trigger a cold build. A missing
 or invalid current-run producer fails the consuming job.
 
 ## Skipping pull request CI

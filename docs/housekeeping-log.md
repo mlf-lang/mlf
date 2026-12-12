@@ -15,3 +15,4 @@ pauses. Sum recorded minutes to calculate the daily total. See the
 | 2026-12-06 | Document package source syntax selection | 08:40:36–08:41:18 MYT (UTC+08:00) | 1 | Passed 46 source prologue and manifest snapshot tests; checked manifest expectations and rendered anchors. |
 | 2026-12-07 | Link package cache guidance to crate artifact compatibility | 08:50:35–08:50:49, 08:51:04–08:51:31 MYT (UTC+08:00) | 1 | Verified the rendered link and Artifacts anchor, and cross-checked the linker contract and existing visibility fixture. |
 | 2026-12-08 | Document nightly native qualification | 08:56:01–08:56:33 MYT (UTC+08:00) | 1 | Checked the nightly and manual workflow inputs and rendered links and anchors; no workflow changes. |
+| 2026-12-09 | Align hosted CI documentation with GHC O2 and four backend shards | 08:12:23–08:13:12 MYT (UTC+08:00) | 1 | Passed 21 shard and snapshot controls; verified workflow inputs, shard offsets and rendered links. |
