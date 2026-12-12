@@ -10,6 +10,8 @@ import Data.Maybe (listToMaybe)
 import qualified Data.Set as Set
 import qualified Bootstrap.ArtifactStorage as Storage
 import qualified Bootstrap.ArtifactStructure as Structure
+import qualified Bootstrap.LLVM.Library as NominalABI
+import qualified Bootstrap.X.Checked as NominalChecked
 import qualified Bootstrap.Bitstream as W
 import qualified Bootstrap.BuiltinPreludeLiteral as BuiltinLiteral
 import qualified Bootstrap.Constraint as C
@@ -3204,6 +3206,31 @@ factoredCallChecks = do
     T.Nothing -> pure ()
     _ -> fail "different counts were factored"
 
+-- The checked body and the declared layout can be valid independently
+-- while disagreeing on the set of nominal datatypes.
+checkedNominalAdmissionChecks :: IO ()
+checkedNominalAdmissionChecks = do
+  let alpha = T.DataDecl "AlphaCensus" [] [T.ConstructorDecl "MkAlphaCensus" []]
+      zeta = T.DataDecl "ZetaCensus" [] [T.ConstructorDecl "MkZetaCensus" [T.Applied "Int" []]]
+      declarations = [zeta,alpha]
+      identity = H.literal (replicate 64 'a')
+      admit specs checked = case NominalABI.prepareLayout identity [] specs of
+        T.Left reason -> fail (H.unpack reason)
+        T.Right layout -> return (case NominalABI.closedCrateTypes layout checked of
+          T.Left reason -> Left (H.unpack reason)
+          T.Right () -> Right ())
+  case NominalChecked.check (T.XWithData declarations (T.XIntTerm 7)) of
+    T.Left reason -> fail (H.unpack reason)
+    T.Right checked -> do
+      complete <- admit declarations checked
+      onlyAlpha <- admit [alpha] checked
+      neither <- admit [] checked
+      check "complete nominal layout admits a checked crate" (Right ()) complete
+      check "missing nominal declaration is identified"
+        (Left "native crate uses an undeclared nominal type: ZetaCensus") onlyAlpha
+      check "first missing nominal name is sorted"
+        (Left "native crate uses an undeclared nominal type: AlphaCensus") neither
+
 checkedOpenProofGeometryChecks :: IO ()
 checkedOpenProofGeometryChecks = do
   let checked (T.Left message) = fail (H.unpack message)
@@ -3248,6 +3275,7 @@ checkedOpenProofGeometryChecks = do
 -- original body up to the absolute wire depth and work limits.
 openGeometryChecks = do
   checkedOpenProofGeometryChecks
+  checkedNominalAdmissionChecks
   let depth = W.maxDepth W.defaultLimits
       wrap count t = foldr (\_ child -> W.VNode 8 [child]) t [1..count]
       normal = W.VInt 0
