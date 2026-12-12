@@ -344,6 +344,34 @@ scopeProjectionChecks = do
     check ("scope projection for " ++ show seeds) (reference seeds)
       [(n,hostMaybe parent) | (n,parent) <- IntMap.toList (Solver.projectScopes index (I.fromList seeds))]
 
+-- Check the previous two-pass manifest route, including which error wins
+-- when an incorrect profile and a malformed body occur together.
+manifestSyntaxChecks = do
+  let shared = "-- mlf:syntax shared-haskell-v1\n"
+      extensions = "{-# LANGUAGE " ++ intercalate ", " (map H.unpack Lexer.sharedExtensions) ++ " #-}\n"
+      headers = ["","-- mlf:syntax legacy-emlf-v1\n","-- mlf:syntax mlf-haskell-v1\n",
+                 shared,shared ++ extensions,shared ++ shared ++ extensions,
+                 "-- mlf:syntax mlf-haskell-v1\n{-# LANGUAGE Unsupported #-}\n"]
+      bodies = ["module M where {}\n","module M where { x = 1 }\n","module M where { x = }\n",
+                "module M where { x = \"a\\\n  \\b\" }\n","module M where { x = \"\\x\" }\n",
+                "module M where {}\n-- mlf:syntax legacy-emlf-v1\n","module Prelude where {}\n",
+                "module MLF.Primitive where {}\n","module M where { import A; y = A.x }\n"]
+  forM_ ["M.hs","M.emlf"] $ \file ->
+    forM_ ["","legacy-emlf-v1","mlf-haskell-v1","shared-haskell-v1"] $ \expected ->
+      forM_ [H.literal (h ++ b) | h <- headers, b <- bodies] $ \src -> do
+        let before = case Lexer.sourceSyntax file src of
+              T.Left why -> T.Left why
+              T.Right syntax
+                | expected == "" || expected == Lexer.sourceSyntaxName syntax ->
+                    Parser.parseModuleSelectedInPackage "main" syntax file src
+                | otherwise -> T.Left (H.literal (H.unpack file ++ ": source-syntax does not match source marker"))
+            after = Parser.parseModuleCheckingSyntax "main"
+              (Parser.AssertSourceSyntax (P.matchSourceSyntax expected file)) file src
+        case (before,after) of
+          (T.Left e,T.Left f) -> check "manifest diagnostic precedence" (H.unpack e) (H.unpack f)
+          (T.Right a,T.Right b) -> check "manifest syntax tree" True (Equality.eqSourceModuleBits a b)
+          _ -> fail ("manifest profile changed acceptance: " ++ H.unpack src)
+
 finalSyntaxLeafChecks :: IO ()
 finalSyntaxLeafChecks = do
   let right (T.Right x) = pure x
@@ -5000,6 +5028,7 @@ main = do
   scopeProjectionChecks
   localExpansionChecks
   finalSyntaxLeafChecks
+  manifestSyntaxChecks
   lastFileReadOrderChecks
   capturedGivenChecks
   inferredDictionaryPrefixChecks

@@ -93,8 +93,9 @@ module Package.Manifest where {
     };
   readModule owner source = readModuleWithSyntax "" owner source;
   readModuleWithSyntax expected owner source =
-    withSourceSyntax expected source
-      (\syntax text -> case P.parseModuleSelectedInPackage "main" syntax source text of {
+    do {
+      text <- readSourceText expected source;
+      case P.parseModuleCheckingSyntax "main" (P.AssertSourceSyntax (matchSourceSyntax expected source)) source text of {
         Left error -> O.fatal error;
         Right parsed ->
           case parsed of {
@@ -110,22 +111,30 @@ module Package.Manifest where {
                                })
                             imports))))
           }
-      });
+      }
+    };
   sourceSyntaxExpectation value fallback = J.getText "source-syntax" fallback value;
   validateSourceSyntax expected source =
     withSourceSyntax expected source (\_ _ -> ioReturn ());
-  withSourceSyntax :: forall a. String -> String -> (SourceSyntax -> String -> IO a) -> IO a;
-  withSourceSyntax expected source action =
+  readSourceText expected source =
     do {
       O.require (S.elem eqString expected ((:) "" (O.words "legacy-emlf-v1 shared-haskell-v1 mlf-haskell-v1")))
         "unsupported source-syntax; expected legacy-emlf-v1, shared-haskell-v1 or mlf-haskell-v1";
-      text <- readFile source;
+      readFile source
+    };
+  matchSourceSyntax expected source syntax =
+    if eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax)
+    then Right ()
+    else Left (source ++ ": source-syntax does not match source marker");
+  withSourceSyntax :: forall a. String -> String -> (SourceSyntax -> String -> IO a) -> IO a;
+  withSourceSyntax expected source action =
+    do {
+      text <- readSourceText expected source;
       case Lexer.sourceSyntax source text of {
         Left error -> O.fatal error;
-        Right syntax -> do {
-          O.require (eqString expected "" || eqString expected (Lexer.sourceSyntaxName syntax))
-            (source ++ ": source-syntax does not match source marker");
-          action syntax text
+        Right syntax -> case matchSourceSyntax expected source syntax of {
+          Left error -> O.fatal error;
+          Right () -> action syntax text
         }
       }
     };
