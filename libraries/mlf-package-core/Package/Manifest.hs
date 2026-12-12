@@ -10,16 +10,26 @@ module Package.Manifest where {
   import qualified Bootstrap.IndexVec as V;
   import qualified Bootstrap.Parser as P;
   import qualified Bootstrap.Lexer as Lexer;
+  import qualified Bootstrap.Map as M;
   import qualified Package.OS as O;
   import qualified Package.Json as J;
   import qualified Package.Release as R;
   import qualified Package.Distribution as Distribution;
   data Package = Package String J.Json ([] Module);
   data Module = Module String String String ([] String);
+  -- A package graph can reuse metadata only for an exact reread of the same
+  -- source. Recheck paths and source syntax on every request, including hits.
+  data ParsedModule = ParsedModule String Module;
+  parsedModule (ParsedModule _ m) = m;
   data PackageNode = PackageNode;
   data ModuleNode = ModuleNode;
   data PackageGraph = PackageGraph (V.Index PackageNode) (D.NamedGraph PackageNode Package)
-                        (D.NamedGraph ModuleNode Module) ([] (V.Index ModuleNode));
+                        (D.NamedGraph ModuleNode Module) ([] (V.Index ModuleNode)) |
+                        WithParsedTargets PackageGraph (Map String ParsedModule);
+  parsedTargets graph = case graph of {
+    WithParsedTargets _ records -> records;
+    _ -> M.empty
+  };
   packageRoot (Package path _ _) = O.parent path;
   packagePath (Package path _ _) = path;
   packageData (Package _ value _) = value;
@@ -44,10 +54,19 @@ module Package.Manifest where {
       roots = S.map (requireId "missing module " mods) (S.sortBy compareString (S.map moduleName ms));
       order = S.reverse (D.finishOrder (D.graphRows mods) roots)
     } in PackageGraph (requireId "missing package " pkgs root) pkgs mods order;
-  packageGraph (PackageGraph _ pkgs _ _) = pkgs;
-  rootPackage (PackageGraph root pkgs _ _) = V.at (D.graphNodes pkgs) root;
+  packageGraph graph = case graph of {
+    PackageGraph _ pkgs _ _ -> pkgs;
+    WithParsedTargets original _ -> packageGraph original
+  };
+  rootPackage graph = case graph of {
+    PackageGraph root pkgs _ _ -> V.at (D.graphNodes pkgs) root;
+    WithParsedTargets original _ -> rootPackage original
+  };
   packages graph = V.toList (D.graphNodes (packageGraph graph));
-  modules (PackageGraph _ _ mods order) = S.map (V.at (D.graphNodes mods)) order;
+  modules graph = case graph of {
+    PackageGraph _ _ mods order -> S.map (V.at (D.graphNodes mods)) order;
+    WithParsedTargets original _ -> modules original
+  };
   packageId graph = requireId "missing package " (packageGraph graph);
   packageAt graph = V.at (D.graphNodes (packageGraph graph));
   directPackages graph p =
@@ -92,25 +111,36 @@ module Package.Manifest where {
       ioReturn path
     };
   readModule owner source = readModuleWithSyntax "" owner source;
-  readModuleWithSyntax expected owner source =
+  readModuleWithSyntax expected owner source = ioBind
+    (readModuleUsing M.empty expected owner source) (\record -> ioReturn (parsedModule record));
+  readModuleUsing records expected owner source =
     withSourceSyntax expected source
-      (\syntax text -> case P.parseModuleSelectedInPackage "main" syntax source text of {
-        Left error -> O.fatal error;
-        Right parsed ->
-          case parsed of {
-            SourceModule _ _ _ imports _ _ _ _ _ _ _ ->
-              ioReturn
-                (Module (P.moduleIdentity parsed) owner source
-                   (S.nubBy eqString
-                      (S.filter (\n -> S.not (eqString n "Prelude" || eqString n "MLF.Primitive"))
-                         (S.map
-                            (\entry ->
-                               case entry of {
-                                 Import name _ _ _ -> name
-                               })
-                            imports))))
-          }
-      });
+      (\syntax text ->
+         case M.lookup compareString source records of {
+           Just saved@(ParsedModule previous m) ->
+             if eqString (moduleOwner m) owner && eqString previous text
+             then ioReturn saved
+             else parseModuleText owner source syntax text;
+           Nothing -> parseModuleText owner source syntax text
+         });
+  parseModuleText owner source syntax text =
+    case P.parseModuleSelectedInPackage "main" syntax source text of {
+      Left error -> O.fatal error;
+      Right parsed ->
+        case parsed of {
+          SourceModule _ _ _ imports _ _ _ _ _ _ _ ->
+            ioReturn
+              (ParsedModule text (Module (P.moduleIdentity parsed) owner source
+                 (S.nubBy eqString
+                    (S.filter (\n -> S.not (eqString n "Prelude" || eqString n "MLF.Primitive"))
+                       (S.map
+                          (\entry ->
+                             case entry of {
+                               Import name _ _ _ -> name
+                             })
+                          imports)))))
+        }
+    };
   sourceSyntaxExpectation value fallback = J.getText "source-syntax" fallback value;
   validateSourceSyntax expected source =
     withSourceSyntax expected source (\_ _ -> ioReturn ());
@@ -130,7 +160,9 @@ module Package.Manifest where {
       }
     };
   readModules root owner value = readModulesWithSyntax "" root owner value;
-  readModulesWithSyntax expected root owner value =
+  readModulesWithSyntax expected root owner value = readModuleList
+    (\m -> m) (readModuleWithSyntax expected) root owner value;
+  readModuleList project readOne root owner value =
     S.mapM
       (\entry ->
          do {
@@ -139,10 +171,11 @@ module Package.Manifest where {
            };
            O.require (validModule name) ("invalid or reserved module name: " ++ name);
            source <- localFile root (S.snd entry);
-           m <- readModuleWithSyntax expected owner source;
+           row <- readOne owner source;
+           let { m = project row };
            O.require (eqString name (moduleName m))
              ("manifest declares " ++ (name ++ (", source declares " ++ moduleName m)));
-           ioReturn m
+           ioReturn row
          })
       (J.items value);
   fields value allowed context = J.fields value (O.words allowed) context;
@@ -416,11 +449,16 @@ module Package.Manifest where {
                     (name ++ " is not declared in this package or a direct dependency"))))))
            (moduleImports m))
       local;
-  targetCrateModules graph p target =
+  targetCrateModules graph p target = ioBind (targetModuleReads graph p target)
+    (\((,) name records) -> ioReturn ((,) name (S.map parsedModule records)));
+  targetModuleReads graph p target =
     do {
-      local <- readModules (packageRoot p) (packageName p) (J.getObject "modules" target);
+      let { reader = readModuleUsing (parsedTargets graph) "" };
+      saved <- readModuleList parsedModule reader (packageRoot p) (packageName p) (J.getObject "modules" target);
+      let { local = S.map parsedModule saved };
       source <- localFile (packageRoot p) (J.get "main" target);
-      entry <- readModule (packageName p) source;
+      readEntry <- reader (packageName p) source;
+      let { entry = parsedModule readEntry };
       O.require (S.not (S.any (\m -> eqString (moduleName m) (moduleName entry)) local))
         "entry module also appears in target modules";
       let {
@@ -449,7 +487,7 @@ module Package.Manifest where {
                        " is not declared in this target or a selected direct dependency"))))))
              (moduleImports m))
         private;
-      ioReturn ((,) (moduleName entry) private)
+      ioReturn ((,) (moduleName entry) ((:) readEntry saved))
     };
   load path = loadWith path J.empty;
   loadWith path options =
@@ -473,22 +511,28 @@ module Package.Manifest where {
         graph = buildPackageGraph (packageName p) ps ms
       };
       S.mapM_ (\q -> checkImports graph q (packageModules q)) ps;
-      S.mapM_
-        (\q ->
-           S.mapM_
-             (\target ->
-                if J.has "main" target
-                then do {
-                       ignored <- targetCrateModules graph q target;
-                       ioReturn ()
-                     }
-                else ioReturn ())
-             (S.map S.snd
-                (S.append (J.items (J.getObject "executables" (packageData q)))
-                   (J.items (J.getObject "tests" (packageData q))))))
-        ps;
-      ioReturn graph
+      let {
+        visitTarget q saved@((,) remaining records) target =
+          if J.has "main" target then do {
+            parsed <- targetModuleReads (WithParsedTargets graph records) q target;
+            let { next = S.foldlStrict (rememberModule 512) saved (S.snd parsed) };
+            seq next (ioReturn next)
+          } else ioReturn saved;
+        visitPackage saved q = S.foldM (visitTarget q) saved
+          (S.map S.snd (S.append (J.items (J.getObject "executables" (packageData q)))
+            (J.items (J.getObject "tests" (packageData q)))))
+      };
+      -- Bound retained UTF-8 contents across the complete graph, including
+      -- packages that contribute many targets. Unstored modules parse as usual.
+      (,) remaining records <- S.foldM visitPackage ((,) 8388608 M.empty) ps;
+      ioReturn (WithParsedTargets graph records)
     };
+  rememberModule entries saved@((,) remaining records) row@(ParsedModule text m) =
+    if M.size records >= entries then saved else let {
+      path = moduleSource m; size = stringUtf8Length text
+    } in if size > remaining || M.member compareString path records then saved
+    else let { budget = remaining - size; next = M.insert compareString path row records } in
+      seq budget (seq next ((,) budget next));
   libraryDependencies graph p =
     S.map (\q -> crateIdentity q "library")
       (S.filter (\q -> S.not (S.null (packageModules q)))
@@ -551,7 +595,8 @@ module Package.Manifest where {
              (J.items (J.getObject "tests" (packageData p))));
       ioReturn (J.Array (S.append libraries (S.append executables tests)))
     };
-  sourceFiles p =
+  sourceFiles = sourceFilesUsing M.empty;
+  sourceFilesUsing records p =
     if isRelease p
     then ioReturn []
     else do {
@@ -568,9 +613,9 @@ module Package.Manifest where {
                          };
                          validateSourceSyntax syntax source;
                          ms <-
-                           readModulesWithSyntax syntax (packageRoot p) (packageName p)
+                           readModuleList parsedModule (readModuleUsing records syntax) (packageRoot p) (packageName p)
                              (J.getObject "modules" target);
-                         ioReturn ((:) source (S.map moduleSource ms))
+                         ioReturn ((:) source (S.map (\r -> moduleSource (parsedModule r)) ms))
                        }
                   else ioReturn [])
                (S.map S.snd
@@ -594,7 +639,7 @@ module Package.Manifest where {
                       ioReturn ()
                     }
                else ioReturn ();
-               paths <- sourceFiles p;
+               paths <- sourceFilesUsing (parsedTargets graph) p;
                hashes <-
                  S.mapM
                    (\path ->
