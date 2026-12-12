@@ -49,34 +49,61 @@ the prepared cache quiescent for the entire series. A cache copied after
 executing a shard is a different cohort. If setup is unavailable or
 authentication fails, do not substitute arbitrary binaries or count a pass.
 
-From the repo root, with the normal shard environment, save three **sequential**
-standalone samples. Every sample gets the same initial cache bytes at the same
-path; none writes back to the prepared cache. Allow room for the retained outputs.
+From the repo root on an **exclusive, disposable Linux runner**, before
+starting any shard, save three sequential samples. Use the prepared cache's
+**original absolute path**, not just identical bytes at a new path.
+`compiler-tests select` builds the backend suite with `mlfpkg`; its LLVM
+emission and executable publication keys include the checked `crate-path`.
+Moving the warm cache may therefore turn a hit into a rebuild. The artifact
+receiver ran *before* this command; the sampler does not reauthenticate a
+relocated copy.
+
+Allow space for a pristine seed, three working trees and their reports. The
+recipe parks the original on the same filesystem and gives each child a fresh
+copy at the original pathname. Do not run it against an active/shared cache.
 
 ```bash
+(
 set -euo pipefail
 . tools/release/native-environment.sh
 toolset="$PWD/.mlf-build/shared-ghc/bin"
 export MLF_BUILD_RUNNER="$toolset/mlf-build-runner"
-seed="$PWD/.mlf-build/cache"
-test -d "$seed"
+cache="$PWD/.mlf-build/cache"
+test -d "$cache" && test ! -L "$cache" || exit 1
 # Digest initial entry contents/modes/links, ignoring ownership and timestamps.
 seed_hash() { tar -C "$1" --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 -cf - . | sha256sum; }
 series=$(mktemp -d "$PWD/.mlf-build/family-series.XXXXXX")
+printf 'Series: %s\n' "$series"
+seed="$series/prepared-cache"
 git rev-parse HEAD > "$series/checkout"
-seed_hash "$seed" > "$series/seed.sha256"
+seed_hash "$cache" > "$series/seed.sha256"
 sha256sum tests/test-catalog.json .mlf-build/shared-ghc/receipt.json \
   "$toolset"/{emlf,mlfpkg,compiler-tests,mlf-build-runner} > "$series/inputs.sha256"
+restore_seed() {
+  test -d "$seed" || return 0
+  if test -e "$cache"; then mv -T -- "$cache" "$series/interrupted-cache" || return 1; fi
+  mv -T -- "$seed" "$cache"
+}
+trap 'rc=$?; restore_seed || rc=1; exit "$rc"' EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+mv -T -- "$cache" "$seed"
 for n in 1 2 3; do
-  cp -a --reflink=auto "$seed" "$series/cache"
-  seed_hash "$series/cache" | cmp - "$series/seed.sha256"
+  cp -a --reflink=auto -- "$seed" "$cache"
+  seed_hash "$cache" | cmp - "$series/seed.sha256"
   python3 -B tools/testing/time_backend_family.py backends/primitive-runtime \
-    "$toolset" "$series/sample-$n" "$series/cache"
-  mv "$series/cache" "$series/cache-after-$n"
+    "$toolset" "$series/sample-$n" "$cache"
+  mv -T -- "$cache" "$series/cache-after-$n"
 done
+restore_seed
 sha256sum --check "$series/inputs.sha256"
-seed_hash "$seed" | cmp - "$series/seed.sha256"
+seed_hash "$cache" | cmp - "$series/seed.sha256"
+)
 ```
+
+An unsuccessful command invalidates the series. Ordinary failures restore the
+original cache and retain any interrupted copy. After an untrappable stop,
+`prepared-cache` is the original if it still exists: first confirm the runner
+is idle, then move any working copy aside before restoring it.
 
 Retain the three `family-command-timing.json` files and their referenced
 verification/observation trees. Check their receipt hashes, exact family, case
