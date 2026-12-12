@@ -113,7 +113,13 @@ class StageControls(unittest.TestCase):
         sources = {}; self.source_values = {}; self.crates = []
         for target in b.TARGETS:
             name = 'Entry.' + target.capitalize()
-            source = self.file(target+'.hs', ('-- mlf:syntax shared-haskell-v1\nmodule '+name+' where {}\n').encode())
+            source = self.file(target + '.hs', (
+                '-- mlf:syntax shared-haskell-v1\n'
+                '{-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,\n'
+                '             KindSignatures, FlexibleContexts, FlexibleInstances,\n'
+                '             MultiParamTypeClasses, OverloadedStrings #-}\n'
+                f'module {name} where {{}}\n'
+            ).encode())
             sources[source.name] = b.sha(source)
             self.source_values[target] = {name: {'path': str(source), 'sha256': b.sha(source), 'syntax': 'shared-haskell-v1'}}
             self.crates.append({'crate': 'mlf-compiler/0.3.0/target-'+target, 'entry': name, 'modules': [name], 'dependencies': []})
@@ -230,6 +236,11 @@ class StageControls(unittest.TestCase):
     def test_valid_mock_stage_and_fixedpoint(self):
         result = self.verify()
         self.assertEqual(set(b.compare_stages(result, result)), set(b.TARGETS))
+
+    def test_missing_language_pragma_rejected(self):
+        source = self.file('Missing.hs', b'-- mlf:syntax shared-haskell-v1\nmodule Missing where {}\n')
+        with self.assertRaisesRegex(ValueError, 'approved LANGUAGE extension set'):
+            b.read_crate_source(source, b.sha(source), entry=True)
 
     def test_cached_executable_rejected(self):
         self.rows[-1]['cached'] = True

@@ -865,6 +865,17 @@
     "allow_skip": true,
     "exact": true
   },
+  "python-shared-stage-controls": {
+    "kind": "unittest",
+    "command": [
+      "python3",
+      "-B",
+      "tools/shared/test_bootstrap_ghc_native.py",
+      "StageControls"
+    ],
+    "prefix": "python-shared-stage-controls/",
+    "exact": true
+  },
   "python-testing-run-batch": {
     "kind": "unittest",
     "command": [
