@@ -1665,6 +1665,169 @@ static NOINLINE void test24_oldgen_gmp_external_pressure(void) {
     mlf_gc_collect();
 }
 
+static NOINLINE uintptr_t test25_create_swept_oldgen_addr(void) {
+    /* Allocate a batch of OldGen BIG_INTEGERs, capture one address, drop all
+     * references, and collect so the slot is swept (0xDD / PROT_NONE under VERIFY). */
+    uintptr_t captured = 0u;
+    for (int i = 0; i < 64; ++i) {
+        MlfValue *v = mlf_integer("4611686018427387904");
+        if (i == 32) captured = (uintptr_t)v;
+    }
+    return captured;
+}
+
+static NOINLINE void test25_seed_malloc_slabs(uintptr_t poison_word) {
+    /* Pre-fill and release malloc blocks across khash vals[] sizes so newly
+     * allocated khash value arrays are likely to hold a non-immediate word
+     * before kh_val(t, i) is explicitly initialized. */
+    static const size_t sizes[] = { 32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u };
+    void *ptrs[8 * 8];
+    size_t count = 0u;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (int r = 0; r < 8; ++r) {
+            uintptr_t *buf = (uintptr_t *)malloc(sizes[s]);
+            require(buf != NULL, "test25 malloc failed");
+            size_t words = sizes[s] / sizeof(uintptr_t);
+            for (size_t w = 0; w < words; ++w) buf[w] = poison_word;
+            ptrs[count++] = buf;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) free(ptrs[i]);
+}
+
+static NOINLINE void test25_add_int_table_uninit_slot_major_gc_verify2(void) {
+    /* Regression guard for mlf_add_int_table GC safety on BOTH SMALL_INT_TABLE
+     * and INT_TABLE branches: when kh_put inserts a new slot and
+     * add_evaluated_integers(old, delta) allocates an OldGen INTEGER (e.g.
+     * delta = 2^62) that triggers Major GC, kh_val(t, i) must already be
+     * initialized (small(0)) rather than uninitialized heap memory. */
+    uintptr_t stale_old = test25_create_swept_oldgen_addr();
+    scrub_stack_16kb();
+    mlf_gc_collect();
+    mlf_gc_collect();
+
+    MlfValue *delta_2p62 = mlf_integer("4611686018427387904");      /* 2^62 (boxed OldGen INTEGER) */
+    MlfValue *expect_2p62_p1 = mlf_integer("4611686018427387905");  /* 2^62 + 1 */
+    MlfValue *neg_2p62_m1 = mlf_integer("-4611686018427387905");    /* -2^62 - 1 (boxed OldGen INTEGER) */
+
+    g_roots[25] = delta_2p62;
+    g_roots[26] = expect_2p62_p1;
+    g_roots[27] = neg_2p62_m1;
+
+    /* 1. Exact 2^62 boundary miss + hit semantics on SMALL_INT_TABLE and INT_TABLE. */
+    {
+        MlfValue *tbl_s = mlf_new_int_table();
+        MlfValue *old0 = mlf_add_int_table(tbl_s, mk_small(7), g_roots[25]);
+        require(rd_small(old0) == 0, "SMALL_INT_TABLE 2^62 miss must return 0");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(tbl_s, mk_small(7)), g_roots[25])),
+                "SMALL_INT_TABLE 2^62 miss stored wrong value");
+        MlfValue *old1 = mlf_add_int_table(tbl_s, mk_small(7), mk_small(1));
+        require(mlf_truth(mlf_eq_int(old1, g_roots[25])),
+                "SMALL_INT_TABLE 2^62 hit must return previous 2^62");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(tbl_s, mk_small(7)), g_roots[26])),
+                "SMALL_INT_TABLE 2^62 hit stored wrong sum 2^62+1");
+
+        MlfValue *tbl_w = mlf_new_int_table();
+        MlfValue *wold0 = mlf_add_int_table(tbl_w, g_roots[25], g_roots[25]);
+        require(rd_small(wold0) == 0, "INT_TABLE 2^62 miss must return 0");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(tbl_w, g_roots[25]), g_roots[25])),
+                "INT_TABLE 2^62 miss stored wrong value");
+        MlfValue *wold1 = mlf_add_int_table(tbl_w, g_roots[25], mk_small(1));
+        require(mlf_truth(mlf_eq_int(wold1, g_roots[25])),
+                "INT_TABLE 2^62 hit must return previous 2^62");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(tbl_w, g_roots[25]), g_roots[26])),
+                "INT_TABLE 2^62 hit stored wrong sum 2^62+1");
+    }
+
+    /* 2. Calibrate how many 64 KiB OldGen chunks approach old_next_gc_bytes so
+     *    that automatic Major GC is guaranteed to fire STRICTLY INSIDE
+     *    mlf_add_int_table() regardless of default/overridden heap thresholds. */
+    size_t warmup_chunks = 0u;
+    if (mlf_gc_is_oldgen_active()) {
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        uint64_t m0 = mlf_gc_major_count();
+        while (mlf_gc_major_count() == m0 && warmup_chunks < 16384u) {
+            (void)mlf_constructor_new(205, 8192); /* ~64 KiB oversized OldGen */
+            ++warmup_chunks;
+        }
+        require(mlf_gc_major_count() > m0, "test25 failed to calibrate OldGen threshold");
+    }
+
+    /* 3. SMALL_INT_TABLE branch: pre-fill OldGen to within ~64 KiB of threshold,
+     *    seed malloc slabs with swept OldGen address, then insert fresh keys with
+     *    delta = 2^62 so add_evaluated_integers() triggers Major GC mid-insert. */
+    for (int trial = 0; trial < 4; ++trial) {
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        for (size_t c = 0; c + 1u < warmup_chunks; ++c) {
+            (void)mlf_constructor_new(205, 8192);
+        }
+        test25_seed_malloc_slabs(stale_old);
+        MlfValue *tbl = mlf_new_int_table();
+        g_roots[29] = tbl;
+        uint64_t majors_before_small = mlf_gc_major_count();
+        for (int k = 0; k < 8192; ++k) {
+            MlfValue *old = mlf_add_int_table(g_roots[29], mk_small(k), g_roots[25]);
+            require(rd_small(old) == 0, "SMALL_INT_TABLE 2^62 miss must return 0");
+            if (mlf_gc_is_oldgen_active() && mlf_gc_major_count() > majors_before_small) break;
+        }
+        if (mlf_gc_is_oldgen_active()) {
+            require(mlf_gc_major_count() > majors_before_small,
+                    "SMALL_INT_TABLE mlf_add_int_table did not trigger Major GC mid-insert");
+        }
+        MlfValue *hit_old = mlf_add_int_table(g_roots[29], mk_small(0), mk_small(1));
+        require(mlf_truth(mlf_eq_int(hit_old, g_roots[25])),
+                "SMALL_INT_TABLE 2^62 hit must return previous 2^62");
+        require(mlf_truth(mlf_eq_int(mlf_read_int_table(g_roots[29], mk_small(0)), g_roots[26])),
+                "SMALL_INT_TABLE 2^62 hit must store 2^62+1");
+        g_roots[29] = NULL;
+    }
+
+    /* 4. INT_TABLE branch: pre-build boxed INTEGER keys so mlf_add_int_table()
+     *    is the sole OldGen allocator inside the loop, guaranteeing Major GC
+     *    fires strictly inside mlf_add_int_table() on a freshly inserted slot. */
+    MlfValue *wide_keys = mlf_st_new_array(mk_small(8192), g_roots[25]);
+    g_roots[28] = wide_keys;
+    for (int k = 1; k < 8192; ++k) {
+        mlf_st_write_array(g_roots[28], mk_small(k), mlf_add_int(g_roots[25], mk_small(k)));
+    }
+    for (int trial = 0; trial < 4; ++trial) {
+        scrub_stack_16kb();
+        mlf_gc_collect();
+        for (size_t c = 0; c + 1u < warmup_chunks; ++c) {
+            (void)mlf_constructor_new(205, 8192);
+        }
+        test25_seed_malloc_slabs(stale_old);
+        MlfValue *tbl = mlf_new_int_table();
+        g_roots[29] = tbl;
+        /* Promote to INT_TABLE before entering the Major GC window. */
+        require(rd_small(mlf_add_int_table(g_roots[29], g_roots[25], g_roots[27])) == 0,
+                "INT_TABLE promote miss must return 0");
+        uint64_t majors_before_wide = mlf_gc_major_count();
+        for (int k = 1; k < 8192; ++k) {
+            MlfValue *wide_key = mlf_st_read_array(g_roots[28], mk_small(k));
+            MlfValue *old = mlf_add_int_table(g_roots[29], wide_key, g_roots[27]);
+            require(rd_small(old) == 0, "INT_TABLE -2^62 miss must return 0");
+            if (mlf_gc_is_oldgen_active() && mlf_gc_major_count() > majors_before_wide) break;
+        }
+        if (mlf_gc_is_oldgen_active()) {
+            require(mlf_gc_major_count() > majors_before_wide,
+                    "INT_TABLE mlf_add_int_table did not trigger Major GC mid-insert");
+        }
+        MlfValue *hit_old = mlf_add_int_table(g_roots[29], g_roots[25], g_roots[25]);
+        require(mlf_truth(mlf_eq_int(hit_old, g_roots[27])),
+                "INT_TABLE -2^62-1 hit must return previous -2^62-1");
+        require(rd_small(mlf_read_int_table(g_roots[29], g_roots[25])) == -1,
+                "INT_TABLE (-2^62-1) + 2^62 hit must store -1");
+        g_roots[29] = NULL;
+    }
+
+    g_roots[25] = g_roots[26] = g_roots[27] = g_roots[28] = g_roots[29] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+}
+
 int main(void) {
     mlf_require_runtime_v9_abi();
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
@@ -1703,6 +1866,7 @@ int main(void) {
     test21_oldgen_finalizers_bigint_and_khash_upgrade(0);
     test22_oldgen_static_unicode_string_indices_verify2();
     test24_oldgen_gmp_external_pressure();
+    test25_add_int_table_uninit_slot_major_gc_verify2();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif

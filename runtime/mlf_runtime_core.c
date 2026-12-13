@@ -4499,12 +4499,14 @@ MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
                 if (t->n_occupied >= t->upper_bound && t->n_buckets >= (1u << 31)) fail("integer table too large");
                 i = kh_put(mlf_tagged,t,key,&inserted);
                 if (inserted < 0) fail("out of memory");
+                if (inserted) kh_val(t,i) = small(0);
             }
-            MlfValue *old = inserted ? small(0) : kh_val(t,i);
+            MlfValue *old = kh_val(t,i);
             MlfValue *sum = add_evaluated_integers(old,delta);
             kh_val(t,i) = sum;
             mlf_verify_int_table_non_nursery(key, sum);
             TABLE_WRITTEN(table,inserted);
+            MLF_KEEP_ALIVE(tbl);
             return old;
         }
         promote_table(tbl);
@@ -4514,11 +4516,13 @@ MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
     int inserted;
     khiter_t i = kh_put(mlf_int,t,key,&inserted);
     if (inserted < 0) fail("out of memory");
-    MlfValue *old = inserted ? small(0) : kh_val(t,i);
+    if (inserted) kh_val(t,i) = small(0);
+    MlfValue *old = kh_val(t,i);
     MlfValue *sum = add_evaluated_integers(old,delta);
     kh_val(t,i) = sum;
     mlf_verify_int_table_non_nursery(key, sum);
     TABLE_WRITTEN(table,inserted);
+    MLF_KEEP_ALIVE(tbl);
     return old;
 }
 
