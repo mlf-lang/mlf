@@ -4,8 +4,11 @@ import argparse
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,8 +22,8 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def run(argv, directory, *, success=True, stdin=b''):
-    result = subprocess.run(list(map(str, argv)), cwd=directory, input=stdin,
+def run(argv, directory, *, success=True, stdin=b'', env=None):
+    result = subprocess.run(list(map(str, argv)), cwd=directory, input=stdin, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     if (result.returncode == 0) != success:
         raise AssertionError(f'{argv}: exit {result.returncode}\n'
@@ -88,7 +91,10 @@ def compile_case(compiler, plan, layout, schedule, link):
                 f'{case}: LLVM emission process does not match the selected schedule')
     if layout == 'multi':
         library = build / 'libraries/numbers-lib/unit.mlfci'
-        require(library.exists() == (schedule == 'fused'), f'{case}: dependency scheduling path')
+        require(not library.exists(), f'{case}: multi-crate fused must use the shared outer cache, not private build/libraries')
+        in_session_cmds = [row for row in observed.get('commands', []) if row.get('in_session')]
+        require(bool(in_session_cmds) == (schedule == 'fused'),
+                f'{case}: expected in-session unified DAG execution iff schedule == fused')
         require(any(case.rglob('native-plan.json')) == (link == 'native'),
                 f'{case}: native dependency plan disagrees with requested link mode')
         if link == 'native':
@@ -179,6 +185,334 @@ def check_offline_release(compiler, manager, plans, output):
     require(not (new_cache / '.downloads').exists(), 'compiler re-resolved the release in its output cache')
 
 
+def check_unified_dag_fused(compiler, manager, output):
+    """Verify multi-target shared-library dedup, warm cache reuse, split<->fused parity, and fail-closed controls."""
+    exe = '.exe' if sys.platform == 'win32' else ''
+    case = output / 'unified-dag-fused'
+    case.mkdir()
+    lib_dir = case / 'library'
+    pkg_dir = case / 'package'
+    manifest(lib_dir, 'shared-lib', library={'modules': {'Shared': 'Shared.emlf'}})
+    (lib_dir / 'Shared.emlf').write_text('module Shared (val) where\nval n = addInt n 40\n')
+    root = manifest(pkg_dir, 'multi-app',
+                    dependencies={'shared-lib': {'path': '../library'}},
+                    executables={'one': {'main': 'One.emlf'}, 'two': {'main': 'Two.emlf'}})
+    (pkg_dir / 'One.emlf').write_text('module Main where\nimport Shared (val)\nmain = printInt (val 1)\n')
+    (pkg_dir / 'Two.emlf').write_text('module Main where\nimport Shared (val)\nmain = printInt (val 2)\n')
+    common = [manager, '--manifest', root, '--compiler', compiler, '--offline', '--jobs', '1']
+    run([*common, 'lock'], case)
+
+    def build_key_map(report):
+        builds = report.get('builds', [])
+        require(bool(builds), 'build report recorded zero builds')
+        primary = {}
+        native_libs = {}
+        for row in builds:
+            target_map = native_libs if row.get('kind') == 'native crate library' else primary
+            job_id = row['job_id']
+            require(job_id not in target_map, f'duplicate build row for {job_id} ({row.get("kind")})')
+            target_map[job_id] = row['key']
+        return primary, native_libs
+
+    def sched_job_ids(report):
+        jobs = report['scheduler'][0]['jobs']
+        require(bool(jobs), 'scheduler recorded zero jobs')
+        return [j['id'] for j in jobs]
+
+    cache = case / 'shared-cache'
+    # 1. Cold 2-target --schedule fused --link-mode native builds shared-lib ONCE in-session
+    b_cold = case / 'build-fused-cold'
+    run([*common, '--locked', '--cache-dir', cache, '--build-dir', b_cold,
+         'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
+         '--target', 'one', '--target', 'two'], case)
+    require(run([b_cold / f'bin/one{exe}'], case).stdout == b'41\n', 'unified fused target one output')
+    require(run([b_cold / f'bin/two{exe}'], case).stdout == b'42\n', 'unified fused target two output')
+    one_bytes = (b_cold / f'bin/one{exe}').read_bytes()
+    two_bytes = (b_cold / f'bin/two{exe}').read_bytes()
+    rep_cold = json.loads((b_cold / 'build-report.json').read_bytes())
+    sched_jobs = rep_cold['scheduler'][0]['jobs']
+    lib_jobs = [j for j in sched_jobs if j['kind'] == 'library']
+    rt_jobs = [j for j in sched_jobs if j['kind'] == 'runtime']
+    require(len(lib_jobs) == 1, f'shared library must appear ONCE in unified DAG, got {len(lib_jobs)}')
+    require(len(rt_jobs) == 1, f'shared runtime must appear ONCE in unified DAG, got {len(rt_jobs)}')
+    shared_root_ids = [lib_jobs[0]['id'], rt_jobs[0]['id']]
+    require(any(c.get('in_session') for c in rep_cold.get('commands', [])),
+            'cold unified fused build must execute compile actions in-session')
+    cold_job_ids = sched_job_ids(rep_cold)
+    cold_primary, cold_native = build_key_map(rep_cold)
+    require(set(cold_primary) == set(cold_job_ids) and set(cold_native) == {lib_jobs[0]['id']},
+            f'cold builds keys {set(cold_primary)} != scheduler jobs {set(cold_job_ids)} or native_libs={cold_native}')
+    cold_inv_dir = Path(rep_cold['scheduler'][0]['plan']).parent
+    cold_dag_reports = json.loads((cold_inv_dir / 'dag-reports.json').read_bytes())
+    require(set(cold_dag_reports) == set(cold_job_ids),
+            f'dag-reports.json keys {set(cold_dag_reports)} != {set(cold_job_ids)}')
+    for jid in cold_job_ids:
+        bound = json.loads((cold_inv_dir / 'jobs' / jid / 'result.json').read_bytes())
+        require(bound.get('complete') and bound.get('id') == jid and
+                cold_dag_reports[jid] == bound.get('report'),
+                f'dag-reports.json diverged from bound result.json.report for {jid}')
+
+    # 2. Warm 2-target --schedule fused hits 100% outer cache (zero compile commands!)
+    b_warm = case / 'build-fused-warm'
+    run([*common, '--locked', '--cache-dir', cache, '--build-dir', b_warm,
+         'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
+         '--target', 'one', '--target', 'two'], case)
+    rep_warm = json.loads((b_warm / 'build-report.json').read_bytes())
+    warm_builds = rep_warm.get('builds', [])
+    require(bool(warm_builds) and all(b.get('cached') for b in warm_builds),
+            'warm unified fused build must reuse all cached artifacts')
+    warm_primary, warm_native = build_key_map(rep_warm)
+    require(sched_job_ids(rep_warm) == cold_job_ids and warm_primary == cold_primary and not warm_native,
+            f'warm unified fused job/key set diverged: {warm_primary} vs {cold_primary} (native={warm_native})')
+    require(not any(c.get('in_session') for c in rep_warm.get('commands', [])),
+            'warm unified fused build must run zero in-session compiler commands')
+    require((b_warm / f'bin/one{exe}').read_bytes() == one_bytes and
+            (b_warm / f'bin/two{exe}').read_bytes() == two_bytes,
+            'warm unified fused outputs must be byte-identical for both targets')
+
+    # 3. Cross-schedule reuse: --schedule split reuses the exact cache populated by --schedule fused!
+    b_split = case / 'build-split-from-fused-cache'
+    run([*common, '--locked', '--cache-dir', cache, '--build-dir', b_split,
+         'build', '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native',
+         '--target', 'one', '--target', 'two'], case)
+    rep_split = json.loads((b_split / 'build-report.json').read_bytes())
+    split_builds = rep_split.get('builds', [])
+    require(bool(split_builds) and all(b.get('cached') for b in split_builds),
+            'split build must reuse 100% of artifacts published by unified fused build')
+    split_primary, split_native = build_key_map(rep_split)
+    require(sched_job_ids(rep_split) == cold_job_ids and split_primary == cold_primary and not split_native,
+            'split job/key set diverged from unified fused build')
+    require((b_split / f'bin/one{exe}').read_bytes() == one_bytes and
+            (b_split / f'bin/two{exe}').read_bytes() == two_bytes,
+            'unified fused and split executables must be byte-identical for both targets')
+
+    # 4. Independent reverse cross-schedule: cold split -> warm fused on a fresh cache
+    cache_split = case / 'split-first-cache'
+    b_split_cold = case / 'build-split-cold'
+    run([*common, '--locked', '--cache-dir', cache_split, '--build-dir', b_split_cold,
+         'build', '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native',
+         '--target', 'one', '--target', 'two'], case)
+    rep_split_cold = json.loads((b_split_cold / 'build-report.json').read_bytes())
+    sc_primary, sc_native = build_key_map(rep_split_cold)
+    require(sched_job_ids(rep_split_cold) == cold_job_ids and
+            set(sc_primary) == set(cold_job_ids) and set(sc_native) == {lib_jobs[0]['id']} and
+            all(sc_primary[jid] == cold_primary[jid] for jid in shared_root_ids),
+            'independent cold split job/key set diverged from unified fused')
+    require((b_split_cold / f'bin/one{exe}').read_bytes() == one_bytes and
+            (b_split_cold / f'bin/two{exe}').read_bytes() == two_bytes,
+            'independent cold split outputs diverged from unified fused')
+    b_fused_from_split = case / 'build-fused-from-split-cache'
+    run([*common, '--locked', '--cache-dir', cache_split, '--build-dir', b_fused_from_split,
+         'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
+         '--target', 'one', '--target', 'two'], case)
+    rep_fused_from_split = json.loads((b_fused_from_split / 'build-report.json').read_bytes())
+    ffs_builds = rep_fused_from_split.get('builds', [])
+    require(bool(ffs_builds) and all(b.get('cached') for b in ffs_builds),
+            'warm fused build must reuse 100% of artifacts published by cold split build')
+    require(not any(c.get('in_session') for c in rep_fused_from_split.get('commands', [])),
+            'warm fused build from split cache must run zero in-session compiler commands')
+    ffs_primary, ffs_native = build_key_map(rep_fused_from_split)
+    require(sched_job_ids(rep_fused_from_split) == cold_job_ids and
+            ffs_primary == sc_primary and not ffs_native,
+            'warm fused from split cache keys diverged from cold split')
+    require((b_fused_from_split / f'bin/one{exe}').read_bytes() == one_bytes and
+            (b_fused_from_split / f'bin/two{exe}').read_bytes() == two_bytes,
+            'warm fused from split cache outputs diverged')
+
+    # 5. Independent COLD parallel -j 2 --schedule fused on a fresh cache
+    cache_j2 = case / 'j2-cold-cache'
+    b_j2 = case / 'build-fused-j2-cold'
+    run([manager, '--manifest', root, '--compiler', compiler, '--offline', '--jobs', '2',
+         '--locked', '--cache-dir', cache_j2, '--build-dir', b_j2,
+         'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
+         '--target', 'one', '--target', 'two'], case)
+    rep_j2 = json.loads((b_j2 / 'build-report.json').read_bytes())
+    j2_primary, j2_native = build_key_map(rep_j2)
+    require(sched_job_ids(rep_j2) == cold_job_ids and
+            set(j2_primary) == set(cold_job_ids) and set(j2_native) == {lib_jobs[0]['id']} and
+            all(j2_primary[jid] == cold_primary[jid] for jid in shared_root_ids),
+            'cold -j 2 fused job/key set diverged from -j 1 unified fused')
+    require((b_j2 / f'bin/one{exe}').read_bytes() == one_bytes and
+            (b_j2 / f'bin/two{exe}').read_bytes() == two_bytes,
+            'cold -j 2 fused executables must match -j 1 unified fused for both targets')
+
+    # 6. P1 #2: Direct emlf build --plan enforces explicit --link-mode native vs whole-program PGO
+    pgo_plan = case / 'pgo-plan.json'
+    pgo_plan.write_bytes(run([*common, '--locked', '--pgo-generate', 'one', 'plan'], case).stdout)
+    for sched in ('fused', 'split'):
+        pgo_rej = run([compiler, 'build', '--plan', pgo_plan, '--target', 'one',
+                       '--crate-layout', 'multi', '--schedule', sched, '--link-mode', 'native',
+                       '--build-dir', case / f'pgo-rej-{sched}', '--cache-dir', case / f'pgo-cache-{sched}',
+                       '-o', case / f'pgo-out-{sched}{exe}'], case, success=False)
+        require(b'native library linking is incompatible with whole-program PGO' in pgo_rej.stderr,
+                f'direct multi/{sched}/native must reject whole-program PGO: {pgo_rej.stderr}')
+
+    # 7. P1 #1 & P1 #3 (POSIX): transparent --compiler wrapper, different-compiler plan, and per-action --timeout 1
+    if sys.platform != 'win32':
+        stamp = case / 'wrapper.log'
+        wrapper = case / 'compiler-wrapper.sh'
+        wrapper.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(stamp))}\n'
+            f'exec {shlex.quote(str(compiler))} "$@"\n'
+        )
+        wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        # 7a. mlfpkg --compiler wrapper.sh --schedule fused cleanly falls back (no image digest crash)
+        b_wrap = case / 'build-fused-wrapper'
+        run([manager, '--manifest', root, '--compiler', wrapper, '--offline', '--jobs', '1',
+             '--locked', '--cache-dir', case / 'wrapper-cache', '--build-dir', b_wrap,
+             'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
+             '--target', 'one', '--target', 'two'], case)
+        require(run([b_wrap / f'bin/one{exe}'], case).stdout == b'41\n' and
+                run([b_wrap / f'bin/two{exe}'], case).stdout == b'42\n',
+                'transparent wrapper --schedule fused produced wrong output')
+        require('build --emit' in stamp.read_text(),
+                'transparent wrapper was not invoked externally for build actions')
+
+        # 7b. Direct emlf (B) consuming a plan configured for wrapper (A) must invoke A, not B in-session
+        plan_wrap = case / 'wrapper-plan.json'
+        plan_wrap.write_bytes(
+            run([manager, '--manifest', root, '--compiler', wrapper, '--offline', '--locked', 'plan'], case).stdout
+        )
+        stamp.write_text('')
+        prog_wrap = case / 'plan-wrap-one'
+        rep_wrap_path = case / 'plan-wrap-report.json'
+        run([compiler, 'build', '--plan', plan_wrap, '--target', 'one',
+             '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
+             '--build-dir', case / 'plan-wrap-work', '--cache-dir', case / 'plan-wrap-cache',
+             '--build-report', rep_wrap_path, '-o', prog_wrap], case)
+        require(run([prog_wrap], case).stdout == b'41\n', 'different-compiler plan output')
+        require('build --emit' in stamp.read_text(),
+                'different-compiler plan bypassed configured compiler A instead of invoking it externally')
+        rep_wrap = json.loads(rep_wrap_path.read_bytes())
+        require(not any(c.get('in_session') for c in rep_wrap.get('commands', [])),
+                'different-compiler plan must not execute B in-session under A identity')
+
+        # 7c. Per-action --timeout 1 negative control: kills slow action (124), blocks downstream, keeps old binary
+        b_timeout = case / 'build-fused-timeout'
+        run([*common, '--locked', '--cache-dir', case / 'timeout-init-cache', '--build-dir', b_timeout,
+             'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
+             '--target', 'one'], case)
+        prior_one = (b_timeout / f'bin/one{exe}').read_bytes()
+        require(run([b_timeout / f'bin/one{exe}'], case).stdout == b'41\n', 'initial timeout fixture output mismatch')
+        slow_wrapper = case / 'slow-compiler.sh'
+        slow_wrapper.write_text(
+            '#!/bin/sh\n'
+            'if [ "${1:-}" = "build" ]; then\n'
+            '  exec /bin/sleep 3\n'
+            'fi\n'
+            f'exec {shlex.quote(str(compiler))} "$@"\n'
+        )
+        slow_wrapper.chmod(slow_wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        timed = run([manager, '--manifest', root, '--compiler', slow_wrapper, '--offline',
+                     '--jobs', '1', '--timeout', '1', '--locked',
+                     '--cache-dir', case / 'timeout-cache', '--build-dir', b_timeout,
+                     'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'ir',
+                     '--target', 'one'], case, success=False)
+        require(timed.stderr, 'timed-out fused build produced empty stderr')
+        rep_to = json.loads((b_timeout / 'build-report.json').read_bytes())
+        require(not rep_to['complete'], 'timed-out fused build marked report complete')
+        sched_to = rep_to['scheduler_results'][-1]
+        tasks_to = {t['id']: t for t in sched_to['tasks']}
+        require(sched_to['exit_code'] == 124,
+                f'expected timeout scheduler exit_code 124, got {sched_to["exit_code"]}')
+        require(any(t['state'] == 'failed' and t['exit_code'] == 124 for t in tasks_to.values()),
+                f'expected a timed-out task with exit_code 124, got {tasks_to}')
+        require(tasks_to['assemble-e-one']['state'] == 'blocked',
+                f'downstream assemble-e-one must be blocked after timeout, got {tasks_to["assemble-e-one"]}')
+        inv_dir = Path(rep_to['scheduler'][-1]['plan']).parent
+        require(not (inv_dir / 'jobs/assemble-e-one/result.json').exists(),
+                'blocked downstream job produced a result after timeout')
+        require((b_timeout / f'bin/one{exe}').read_bytes() == prior_one,
+                'timed-out fused build modified previously published binary')
+
+        # 7d. P1 #4 runner-path negative controls: missing build-report, mismatched build-report,
+        # and missing bound result.json.report on both --jobs 1 --timeout N and --jobs 2 fused paths.
+        real_runner = Path(os.environ.get('MLF_BUILD_RUNNER') or str(manager.parent / f'mlf-build-runner{exe}'))
+        require(real_runner.is_file(), f'missing mlf-build-runner beside manager: {real_runner}')
+        for mode, jobs_arg, extra_args, expected_err in (
+            ('missing-report', '1', ['--timeout', '60'], b'missing worker build-report'),
+            ('mismatch-report', '2', [], b'worker build-report mismatch'),
+            ('missing-bound-report', '2', [], b'missing worker report'),
+        ):
+            tamper_runner = case / f'tamper-runner-{mode}.sh'
+            tamper_runner.write_text(
+                '#!/bin/sh\n'
+                f'REAL={shlex.quote(str(real_runner))}\n'
+                'case "${1:-}" in\n'
+                '  --protocol-version|--new-invocation-id)\n'
+                '    exec "$REAL" "$@"\n'
+                '    ;;\n'
+                'esac\n'
+                '"$REAL" "$@" || exit $?\n'
+                f'{shlex.quote(sys.executable)} - "$1" {shlex.quote(mode)} <<\'PY\'\n'
+                'import json, pathlib, sys\n'
+                'inv = pathlib.Path(sys.argv[1]).parent\n'
+                'mode = sys.argv[2]\n'
+                'target = next(p for p in sorted((inv / "jobs").iterdir()) if p.name.startswith("runtime-"))\n'
+                'if mode == "missing-report":\n'
+                '    (target / "build-report.json").unlink()\n'
+                'elif mode == "mismatch-report":\n'
+                '    (target / "build-report.json").write_text(\'{"complete":false,"commands":[],"builds":[]}\\n\')\n'
+                'elif mode == "missing-bound-report":\n'
+                '    rp = target / "result.json"\n'
+                '    data = json.loads(rp.read_text())\n'
+                '    data.pop("report", None)\n'
+                '    rp.write_text(json.dumps(data))\n'
+                'PY\n'
+            )
+            tamper_runner.chmod(tamper_runner.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            tamper_env = dict(os.environ, MLF_BUILD_RUNNER=str(tamper_runner))
+            rej = run([manager, '--manifest', root, '--compiler', compiler, '--offline',
+                       '--jobs', jobs_arg, *extra_args, '--locked',
+                       '--cache-dir', case / f'tamper-cache-{mode}', '--build-dir', b_timeout,
+                       'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
+                       '--target', 'one'], case, success=False, env=tamper_env)
+            require(expected_err in rej.stderr,
+                    f'runner tamper {mode} must fail with {expected_err!r}, got: {rej.stderr}')
+            require((b_timeout / f'bin/one{exe}').read_bytes() == prior_one,
+                    f'runner tamper {mode} modified previously published binary')
+
+    # 8. Fail-closed: forged invocation digest passed to --execute-dag is rejected
+    fake_ctx = case / 'fake-context.json'
+    fake_ctx.write_text('{"format": 1}\n')
+    forged = run([compiler, 'build', '--execute-dag', fake_ctx, '0' * 64,
+                  case / 'bad-res.json', case / 'bad-rep.json'], case, success=False)
+    require(b'worker context does not match invocation' in forged.stderr,
+            f'forged --execute-dag context must fail closed: {forged.stderr}')
+
+    # 9. Fail-closed: in-session compilation failure records failed task + durable stdout/stderr files
+    broken_dir = case / 'broken'
+    broken_root = manifest(broken_dir, 'broken-app',
+                           dependencies={'shared-lib': {'path': '../library'}},
+                           executables={'bad': {'main': 'Bad.emlf'}})
+    (broken_dir / 'Bad.emlf').write_text('module Main where\nimport Shared (val)\nmain = printInt (val "oops")\n')
+    broken_common = [manager, '--manifest', broken_root, '--compiler', compiler, '--offline', '--jobs', '1']
+    run([*broken_common, 'lock'], case)
+    b_fail = case / 'build-fused-fail'
+    failed = run([*broken_common, '--locked', '--cache-dir', cache, '--build-dir', b_fail,
+                  'build', '--crate-layout', 'multi', '--schedule', 'fused', '--link-mode', 'native',
+                  '--target', 'bad'], case, success=False)
+    require(failed.stderr and not (b_fail / f'bin/bad{exe}').exists(),
+            'failed in-session fused build must not produce an executable')
+    rep_fail = json.loads((b_fail / 'build-report.json').read_bytes())
+    sched_fail = rep_fail['scheduler_results'][0]
+    require(sched_fail['complete'] and sched_fail['exit_code'] != 0,
+            'failed in-session fused build must write a complete failed scheduler result')
+    fail_tasks = {t['id']: t for t in sched_fail['tasks']}
+    require(any(t['state'] == 'failed' for t in fail_tasks.values()) and
+            fail_tasks['assemble-e-bad']['state'] == 'blocked',
+            f'failed in-session fused build did not record failed/blocked tasks: {fail_tasks}')
+    failed_cmds = [c for c in rep_fail.get('commands', []) if c.get('in_session') and c.get('exit_code') != 0]
+    require(bool(failed_cmds), 'failed in-session fused build must record the failing in_session command')
+    for cmd in failed_cmds:
+        out_path, err_path = Path(cmd['stdout']), Path(cmd['stderr'])
+        require(out_path.is_file() and err_path.is_file(),
+                f'failed in_session command lost durable stdout/stderr files: {out_path} / {err_path}')
+        require(out_path.read_text() == '', f'failed in_session stdout should be empty: {out_path}')
+        require(err_path.read_text().strip() != '', f'failed in_session stderr should be non-empty: {err_path}')
+
+
 def check_case(identity, function, *args):
     events.start(identity)
     try:
@@ -200,6 +534,7 @@ def exercise(manager, compiler, output):
         plans[layout] = prepare(manager, work, layout == 'multi')
     for identity, (layout, schedule, link) in zip(ids, combinations):
         check_case(identity, compile_case, compiler, plans[layout], layout, schedule, link)
+    check_case('build-strategies/unified-dag-fused', check_unified_dag_fused, compiler, manager, output)
     check_case('build-strategies/offline-release-cache', check_offline_release, compiler, manager, plans, output)
     check_case('build-strategies/rejected-inputs', check_rejections, compiler, plans, output)
 

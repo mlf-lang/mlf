@@ -32,27 +32,35 @@ module Package.Build where {
   emptyScheduleCache :: ScheduleCache;
   emptyScheduleCache =
     ScheduleCache Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty;
+  -- Optional in-process retained-session compiler hook used by unified-DAG
+  -- --schedule fused execution inside emlf. Every build still computes
+  -- identical content-addressed cache keys and publishes identical artifacts.
+  data CompilerHook =
+    CompilerHook
+      (String -> [] String -> String -> IO (Either String ()))
+      (String -> IO ());
   data Builder =
     Builder M.PackageGraph J.Json String J.Json J.Json |
     ActiveBuilder M.PackageGraph J.Json String J.Json J.Json
-      (STArray IOWorld ReportBuffer) (STArray IOWorld (Maybe ScheduleCache));
+      (STArray IOWorld ReportBuffer) (STArray IOWorld (Maybe ScheduleCache))
+      (Maybe CompilerHook);
   config :: Builder -> J.Json;
   config b =
     case b of {
       Builder _ c _ _ _ -> c;
-      ActiveBuilder _ c _ _ _ _ _ -> c
+      ActiveBuilder _ c _ _ _ _ _ _ -> c
     };
   graph :: Builder -> M.PackageGraph;
   graph b =
     case b of {
       Builder g _ _ _ _ -> g;
-      ActiveBuilder g _ _ _ _ _ _ -> g
+      ActiveBuilder g _ _ _ _ _ _ _ -> g
     };
   directory :: Builder -> String;
   directory b =
     case b of {
       Builder _ _ d _ _ -> d;
-      ActiveBuilder _ _ d _ _ _ _ -> d
+      ActiveBuilder _ _ d _ _ _ _ _ -> d
     };
   cacheDirectory :: Builder -> String;
   cacheDirectory b = J.getText "cache-dir" (directory b ++ "/cache") (config b);
@@ -60,26 +68,59 @@ module Package.Build where {
   tools b =
     case b of {
       Builder _ _ _ t _ -> t;
-      ActiveBuilder _ _ _ t _ _ _ -> t
+      ActiveBuilder _ _ _ t _ _ _ _ -> t
     };
   initial :: Builder -> J.Json;
   initial b =
     case b of {
       Builder _ _ _ _ s -> s;
-      ActiveBuilder _ _ _ _ s _ _ -> s
+      ActiveBuilder _ _ _ _ s _ _ _ -> s
     };
   reportSlot :: Builder -> Maybe (STArray IOWorld ReportBuffer);
   reportSlot b =
     case b of {
       Builder _ _ _ _ _ -> Nothing;
-      ActiveBuilder _ _ _ _ _ slot _ -> Just slot
+      ActiveBuilder _ _ _ _ _ slot _ _ -> Just slot
     };
   cacheSlot :: Builder -> Maybe (STArray IOWorld (Maybe ScheduleCache));
   cacheSlot b =
     case b of {
       Builder _ _ _ _ _ -> Nothing;
-      ActiveBuilder _ _ _ _ _ _ slot -> Just slot
+      ActiveBuilder _ _ _ _ _ _ slot _ -> Just slot
     };
+  compilerHook :: Builder -> Maybe CompilerHook;
+  compilerHook b =
+    case b of {
+      Builder _ _ _ _ _ -> Nothing;
+      ActiveBuilder _ _ _ _ _ _ _ hook -> hook
+    };
+  withCompilerHook :: Builder -> CompilerHook -> IO Builder;
+  withCompilerHook b hook =
+    case b of {
+      ActiveBuilder g c d t s rSlot cSlot _ ->
+        ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook));
+      Builder g c d t s -> do {
+        rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing));
+        cSlot <- stToIO (newSTArray 1 Nothing);
+        ioReturn (ActiveBuilder g c d t s rSlot cSlot (Just hook))
+      }
+    };
+  supportsUnifiedDagSession :: Builder -> Bool;
+  supportsUnifiedDagSession b = J.getBool "compiler-unified-dag-session" False (tools b);
+  compilerMatchesExecutable :: Builder -> String -> IO Bool;
+  compilerMatchesExecutable b probeDir = do {
+    let {
+      outPath = (probeDir ++ "/compiler-image.stdout");
+      errPath = (probeDir ++ "/compiler-image.stderr")
+    };
+    code <- O.exec probeDir [compiler b, "--executable-sha256"] "" outPath errPath 30;
+    if (code /= 0)
+    then ioReturn False
+    else do {
+      reported <- readFile outPath;
+      ioReturn (eqString (O.trim reported) (J.getText "sha256" "" (J.get "compiler" (tools b))))
+    }
+  };
   root :: Builder -> String;
   root b = M.packageRoot (M.rootPackage (graph b));
   compiler :: Builder -> String;
@@ -907,6 +948,7 @@ module Package.Build where {
       let {
         identity =
           J.set "compiler-unified-build" (J.Boolean True) (J.set "implementation-identity" (J.str (O.trim implementation))
+            (J.set "compiler-unified-dag-session" (J.Boolean (supports "unified-dag-session-v1"))
             (J.set "compiler-retained-library" (J.Boolean (supports "retained-native-library-v1"))
             (J.set "compiler-fused-codegen" (J.Boolean fusedCodegen)
              (J.set "compiler-query-report" (J.Boolean True)
@@ -918,7 +960,7 @@ module Package.Build where {
                                 ((:) ((,) "prefix" (J.str prefix))
                                    ((:) ((,) "dlls" dlls) []))))
                           baseIdentity
-                   else baseIdentity))))))
+                   else baseIdentity)))))))
       };
       let {
         baseBuilder =
@@ -946,7 +988,7 @@ module Package.Build where {
             } };
       rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing));
       cSlot <- stToIO (newSTArray 1 Nothing);
-      let { b = ActiveBuilder g (config baseBuilder) buildDirectory toolchain snapshot rSlot cSlot };
+      let { b = ActiveBuilder g (config baseBuilder) buildDirectory toolchain snapshot rSlot cSlot Nothing };
       J.write (reportPath b)
         (J.set "cache_directory" (J.str cache)
            (info
@@ -975,7 +1017,7 @@ module Package.Build where {
       rSlot <- stToIO (newSTArray 1 (ReportBuffer False Nothing));
       cSlot <- stToIO (newSTArray 1 Nothing);
       let {
-        worker = ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot
+        worker = ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing
       };
       J.write (reportPath worker) initialWorkerReport;
       ioReturn worker
@@ -985,7 +1027,7 @@ module Package.Build where {
     do {
       rSlot <- stToIO (newSTArray 1 (ReportBuffer True (Just initialWorkerReport)));
       cSlot <- stToIO (newSTArray 1 (Just emptyScheduleCache));
-      ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot)
+      ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot Nothing)
     };
   isolateWithCache :: Builder -> String -> IO Builder;
   isolateWithCache b path =
@@ -996,7 +1038,7 @@ module Package.Build where {
           Just shared -> ioReturn shared;
           Nothing -> stToIO (newSTArray 1 (Just emptyScheduleCache))
         };
-      ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot)
+      ioReturn (ActiveBuilder (graph b) (config b) path (tools b) (initial b) rSlot cSlot (compilerHook b))
     };
   reportKeys :: [] String;
   reportKeys =
@@ -1064,6 +1106,60 @@ module Package.Build where {
                 (showInt code ++ ("): " ++ (S.intercalate " " argv ++ ("\n" ++ error)))))
            }
       else if eqString output "" then readFile result else ioReturn ""
+    };
+  runCompilerCommand :: Builder -> String -> [] String -> String -> IO ();
+  runCompilerCommand b cwd args output =
+    case compilerHook b of {
+      Nothing -> do {
+        _ <- capture b cwd ((:) (compiler b) args) "" output;
+        ioReturn ()
+      };
+      Just (CompilerHook run _) -> do {
+        let { argv = (:) (compiler b) args };
+        outcome <- run cwd args output;
+        case outcome of {
+          Right () -> do {
+            record b "commands"
+              (J.set "in_session" (J.Boolean True)
+                 (info
+                    ((:) ((,) "argv" (J.stringArray argv))
+                       ((:) ((,) "cwd" (J.str cwd))
+                          ((:) ((,) "exit_code" (J.num 0))
+                             ((:) ((,) "stdout" (J.str output))
+                                ((:) ((,) "stderr" (J.str "")) [])))))));
+            ioReturn ()
+          };
+          Left message -> do {
+            O.mkdir (directory b ++ "/commands");
+            report <- readReport b;
+            let {
+              stem =
+                (directory b ++
+                 ("/commands/" ++ showInt (S.length (J.values (J.get "commands" report)))));
+              savedStdout = (stem ++ ".stdout");
+              errors = (stem ++ ".stderr")
+            };
+            writeFile savedStdout "";
+            writeFile errors (message ++ "\n");
+            record b "commands"
+              (J.set "in_session" (J.Boolean True)
+                 (info
+                    ((:) ((,) "argv" (J.stringArray argv))
+                       ((:) ((,) "cwd" (J.str cwd))
+                          ((:) ((,) "exit_code" (J.num 1))
+                             ((:) ((,) "stdout" (J.str savedStdout))
+                                ((:) ((,) "stderr" (J.str errors)) [])))))));
+            flushReport b;
+            O.fatal ("command failed (1): " ++ (S.intercalate " " argv ++ ("\n" ++ message)))
+          }
+        }
+      }
+    };
+  notifyPublishedCrate :: Builder -> String -> IO ();
+  notifyPublishedCrate b metadataPath =
+    case compilerHook b of {
+      Nothing -> ioReturn ();
+      Just (CompilerHook _ register) -> register metadataPath
     };
   stackFlags :: Builder -> [] String;
   stackFlags b =
@@ -1755,39 +1851,36 @@ module Package.Build where {
                case codegenIdentity of {
                  Nothing -> do {
                    case retained of {
-                     Nothing -> do {
-                       ignored <- capture b work
-                         [compiler b, "build", "--emit", "checked", work ++ "/crate.spec", "-o", work ++ "/unit"] "" "";
-                       ioReturn ()
-                     };
+                     Nothing ->
+                       runCompilerCommand b work
+                         ["build", "--emit", "checked", work ++ "/crate.spec", "-o", work ++ "/unit"] "";
                      Just slot -> do {
                        scratch <- lazyScratch b slot;
                        symbol <- nativeSymbol b identity;
                        (,) providers unfoldingTables <- nativeProvidersForMetadata b (S.map (\path -> path ++ "/unit.mlfci") dependencies);
                        options <- libraryRequestOptions scratch symbol J.empty providers unfoldingTables;
-                       ignored <- capture b work (S.concat [
-                         [compiler b, "build", "--emit", "library-llvm", work ++ "/crate.spec", "-o", work ++ "/unit"],
-                         options, ["--closure-report", scratch ++ "/closure.json"]]) "" (scratch ++ "/library.ll");
-                       ioReturn ()
+                       runCompilerCommand b work (S.concat [
+                         ["build", "--emit", "library-llvm", work ++ "/crate.spec", "-o", work ++ "/unit"],
+                         options, ["--closure-report", scratch ++ "/closure.json"]]) (scratch ++ "/library.ll")
                      }
                    }
                  };
                  Just ((,) identity []) -> do {
                    codegen <- codegenDirectory b identity;
                    O.mkdir codegen;
-                   ignored <- capture b work
-                     [compiler b, "build", "--emit", "llvm", work ++ "/crate.spec", "-o", work ++ "/unit",
+                   runCompilerCommand b work
+                     ["build", "--emit", "llvm", work ++ "/crate.spec", "-o", work ++ "/unit",
                       "--codegen-cache", codegen, "--query-report", work ++ "/retained-codegen-query.json"]
-                     "" (work ++ "/retained.ll");
+                     (work ++ "/retained.ll");
                    present <- fileExists (work ++ "/retained-codegen-query.json");
                    O.require present "compiler did not report retained-root LLVM emission"
                  };
                  Just ((,) _ rows) -> do {
                    let { report = work ++ "/retained-native-report.json" };
                    nativeArgs <- nativeArguments b work rows report;
-                   ignored <- capture b work (S.append [compiler b, "build", "--emit", "llvm", work ++ "/crate.spec",
+                   runCompilerCommand b work (S.append ["build", "--emit", "llvm", work ++ "/crate.spec",
                      "-o", work ++ "/unit"] nativeArgs)
-                     "" (work ++ "/retained.ll");
+                     (work ++ "/retained.ll");
                    present <- fileExists report;
                    O.require present "compiler did not report native-root dependency selections"
                  }
@@ -1806,13 +1899,12 @@ module Package.Build where {
                O.remove (work ++ "/crate.spec")
              });
       let {
-        artifact = artifactPath result
-      };
-      saved <- cachedReadJson b (artifact ++ "/unit.query-summary.json");
-      validation <- cachedReadJson b (artifact ++ "/unit.validation.json");
-      let {
+        artifact = artifactPath result;
         reused = J.getBool "cached" False result
       };
+      if S.not reused then notifyPublishedCrate b (artifact ++ "/unit.mlfci") else ioReturn ();
+      saved <- cachedReadJson b (artifact ++ "/unit.query-summary.json");
+      validation <- cachedReadJson b (artifact ++ "/unit.validation.json");
       let {
         current =
           if reused
@@ -2422,8 +2514,7 @@ module Package.Build where {
             unfoldings = work ++ "/unfoldings.mlfu" };
       let { fromFile = do {
         options <- libraryRequestOptions work identity (J.get "checked_closure" inputs) providers unfoldingTables;
-        emitted <- capture b work (S.append [compiler b, "build", "--emit", "library-llvm", metadata] options) "" ir;
-        ioReturn ()
+        runCompilerCommand b work (S.append ["build", "--emit", "library-llvm", metadata] options) ir
       } };
       case retained of {
         Nothing -> fromFile;
@@ -2779,7 +2870,7 @@ module Package.Build where {
                };
                let {
                  arguments =
-                   [compiler b, "build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci",
+                   ["build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci",
                     "--cache", codegen, "--query-report", report]
                };
                if S.not (S.null native) then do {
@@ -2788,11 +2879,9 @@ module Package.Build where {
                  if retained then do {
                    O.copy (crate ++ "/retained.ll") (work ++ "/program.ll");
                    O.copy (crate ++ "/retained-native-report.json") output
-                 } else do {
-                   ignored <- capture b work (S.append [compiler b, "build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci"]
-                     nativeArgs) "" (work ++ "/program.ll");
-                   ioReturn ()
-                 };
+                 } else
+                   runCompilerCommand b work (S.append ["build", "--emit", "llvm", "--interface", crate ++ "/unit.mlfci"]
+                     nativeArgs) (work ++ "/program.ll");
                  modes <- J.read output;
                  inventory <- nativeLinkInventory rows modes;
                  J.write (work ++ "/native-dependencies.json") inventory;
@@ -2809,10 +2898,8 @@ module Package.Build where {
                  if retained then do {
                    O.copy (crate ++ "/retained.ll") (work ++ "/program.ll");
                    O.copy (crate ++ "/retained-codegen-query.json") report
-                 } else do {
-                   ignored <- capture b work arguments "" (work ++ "/program.ll");
-                   ioReturn ()
-                 }
+                 } else
+                   runCompilerCommand b work arguments (work ++ "/program.ll")
                };
                present <- fileExists report;
                O.require present "compiler did not report the LLVM cache query"

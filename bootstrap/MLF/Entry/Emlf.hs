@@ -215,6 +215,8 @@ module MLF.Entry.Emlf where {
   };
   buildCommand mode paths arguments = case arguments of {
     (:) "--emit" ((:) kind rest) -> emitStage kind rest;
+    ["--execute-dag", contextPath, invocation, resultFile, reportFile] ->
+      PlanBuild.runDag contextPath invocation resultFile reportFile;
     _ -> if L.elem eqString "--plan" arguments then PlanBuild.run emitExecutable arguments
       else NativeBuild.run mode paths arguments
   };
@@ -276,6 +278,7 @@ module MLF.Entry.Emlf where {
     ["--help", "tools"] -> putStr toolsUsage;
     ["--version"] -> putStrLn ("emlf " ++ Version.version);
     ["--implementation-identity"] -> putStrLn ("MLF/shared-haskell-v1 " ++ producerHost);
+    ["--executable-sha256"] -> ioBind CrateSession.compilerImageDigest putStrLn;
     ["--llvm-runtime"] -> do { path <- runtimePath; putStrLn path };
     (:) "--check-shared" files -> checkSharedFiles files;
     (:) "--type" rest -> source (PrintSource True) [] rest;
@@ -642,7 +645,7 @@ module MLF.Entry.Emlf where {
     "  emlf --xmlf-to-llvm [XMLF_FILE]            Write LLVM IR.\n\n" ++
     "Use emlf --version for the compiler version or emlf --help tools for stage and package commands.\n\n" ++
     -- Package managers and benchmark tools probe these exact words.
-    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1\n";
+    "Tool capabilities: --implementation-identity crate-build-v1 build --codegen-cache --query-report --native-target-flags --link-mode --native-request retained-native-library-v1 unified-dag-session-v1\n";
   toolsUsage :: String;
   toolsUsage =
     "Source and xMLF stages\n" ++
@@ -660,7 +663,7 @@ module MLF.Entry.Emlf where {
     "  emlf --native-target-flags TRIPLE\n" ++
     "Use the link inputs from --native-install-info with --emit-native-llvm.\n\n" ++
     "Executable compilation also accepts emlf --compile FILE -o OUTPUT.\n" ++
-    "Compiler identity\n  emlf --implementation-identity\n";
+    "Compiler identity\n  emlf --implementation-identity\n  emlf --executable-sha256\n";
   crateUsage :: String;
   crateUsage =
     "Crate compilation\n" ++

@@ -135,12 +135,12 @@ planPreludeChecks scratch = bracket (createDirectory scratch >> canonicalizePath
   _ <- succeed (compile "first")
   _ <- succeed (compile "second")
   snapshot <- P.stToIO (P.readSTArray slot 0)
-  case snapshot of
-    T.Just (cached, Artifact.PublishedMetadata observed (T.Right iface)) -> do
+  case M.lookup P.compareString file snapshot of
+    T.Just (Artifact.PublishedMetadata observed (T.Right iface)) -> do
       equal <- P.byteArrayEqual bytes observed
       need "plan did not capture the bytes of the admitted Prelude"
-        (equal && H.unpack cached == H.unpack file && H.unpack (Artifact.crateId iface) == H.unpack Artifact.builtinCrateIdentity)
-      P.stToIO (P.writeSTArray slot 0 (T.Just (cached, Artifact.PublishedMetadata observed (T.Left "retained plan Prelude"))))
+        (equal && H.unpack (Artifact.crateId iface) == H.unpack Artifact.builtinCrateIdentity)
+      P.stToIO (P.writeSTArray slot 0 (M.insert P.compareString file (Artifact.PublishedMetadata observed (T.Left "retained plan Prelude")) snapshot))
     _ -> fail "plan did not retain its first builtin admission"
   let sentinel = H.unpack file ++ ": retained plan Prelude"
   failure (compile "unchanged") >>= need "plan decoded the unchanged Prelude again" . (== sentinel)

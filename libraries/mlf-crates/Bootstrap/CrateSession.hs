@@ -5,7 +5,7 @@
 -- Shared source/file compilation owns its solver regions and checked groups.
 module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, compileSpecFileWithVerification, compileSpecFileUsingInstaller, compileSources,
     CompiledCrate, compiledObject, compiledInterfaces, compiledMetadata, compiledCompilerDigest, PlanInputs(..), compilerImageDigest,
-    CompilationSession, freshSession, loadPlan, compileInSession, sessionObjects,
+    CompilationSession, freshSession, newRetainedSession, recordCompiled, recordPublishedMetadata, loadPlan, compileInSession, sessionObjects,
     QueryStorage(..), SourceRoot, compileSourceRoot, compileExpressionRoot, rootObject, rootDisplayNames, rootDictionaryNames, rootNames,
     compileSpecFileRetainedUsingInstaller, compileSpecFileRetainedInPlan) where {
   import MLF.Primitive;
@@ -69,6 +69,47 @@ module Bootstrap.CrateSession (compileSpecFile, compileSpecFileWithPrelude, comp
   data CompilationSession = FreshSession |
     RetainedSession PlanInputs (Map String Artifact.CrateObject);
   freshSession = FreshSession;
+  newRetainedSession :: IO CompilationSession;
+  newRetainedSession = do {
+    compiler <- compilerImageDigest;
+    prelude <- Artifact.newPlanPrelude;
+    ioReturn (RetainedSession (PlanInputs compiler M.empty prelude) M.empty)
+  };
+  recordCompiled :: Bool -> CompilationSession -> String -> CompiledCrate -> IO CompilationSession;
+  recordCompiled retainObject session metadataPath compiled = case session of {
+    FreshSession -> ioReturn FreshSession;
+    RetainedSession (PlanInputs compiler headers prelude) objects -> do {
+      present <- fileExists metadataPath;
+      if not present then ioReturn session else do {
+        path <- canonicalPath metadataPath;
+        case compiled of {
+          CompiledCrate obj _ maybeMeta _ ->
+            let {
+              nextHeaders = case maybeMeta of {
+                Nothing -> headers;
+                Just header -> M.insert compareString path header headers
+              };
+              nextObjects = if retainObject
+                then M.insert compareString path obj objects
+                else objects
+            } in seq nextHeaders (seq nextObjects
+              (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) nextObjects)))
+        }
+      }
+    }
+  };
+  recordPublishedMetadata :: CompilationSession -> String -> Artifact.PublishedMetadata -> IO CompilationSession;
+  recordPublishedMetadata session metadataPath header = case session of {
+    FreshSession -> ioReturn FreshSession;
+    RetainedSession (PlanInputs compiler headers prelude) objects -> do {
+      present <- fileExists metadataPath;
+      if not present then ioReturn session else do {
+        path <- canonicalPath metadataPath;
+        let { nextHeaders = M.insert compareString path header headers };
+        seq nextHeaders (ioReturn (RetainedSession (PlanInputs compiler nextHeaders prelude) objects))
+      }
+    }
+  };
   sessionObjects FreshSession = M.empty;
   sessionObjects (RetainedSession _ objects) = objects;
   compileInSession :: CompilationSession -> Bool -> (String -> IO (Either String String)) ->

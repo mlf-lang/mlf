@@ -24,7 +24,12 @@ module MLF.CrateNativeCommand
   import qualified Package.OS as OS;
   import qualified Package.Json as J;
 
-  fatal message = ioBind (putErr (message ++ "\n")) (\_ -> exitWith 1);
+  fatal message = do {
+    catching <- getEnv "MLF_INTERNAL_CATCH_FATAL";
+    if eqString catching "1"
+      then ioError (userError (textToChars (OS.fatalPrefix ++ message)))
+      else ioBind (putErr (message ++ "\n")) (\_ -> exitWith 1)
+  };
   requireResult :: forall a. Either String a -> IO a;
   requireResult result = case result of { Left message -> fatal message; Right value -> ioReturn value };
   data Plan = Plan String String String J.Json J.Json;
