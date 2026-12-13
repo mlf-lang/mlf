@@ -566,9 +566,9 @@ module MLF.PreparedCompiler
       RootPlan (ModuleSources [source]) interfaces _ admission ->
         if not (Compiler.standalone source) then Right plan else do {
           program <- Core.atPhase Parsing (Parser.standaloneProgram source);
-          let { lexical = RootPlan (ModuleSources [source]) [] (CheckedObjects []) admission };
-          case (if Lexer.isMlfHaskellSyntax (Modules.sourceSyntax source) then Nothing
-                else preparedScriptRoot mode program) of {
+          let { syntax = Modules.sourceSyntax source;
+                lexical = RootPlan (ModuleSources [source]) [] (CheckedObjects []) admission };
+          case preparedScriptRoot syntax mode program of {
             Nothing -> Right lexical;
             Just _ -> case prepared of {
               Left _ -> Right lexical;
@@ -653,7 +653,7 @@ module MLF.PreparedCompiler
         compiled <- case input of {
           ModuleSources sources -> SourceCrate.compile storage mode sources interfaces;
           PreparedScript script witness -> SourceCrate.compileScriptWith storage script interfaces
-            (lowerPreparedScript mode witness)
+            (lowerPreparedScript (Modules.sourceSyntax script) mode witness)
         };
         case compiled of {
           Left err -> case (,) err remaining of {
@@ -698,17 +698,24 @@ module MLF.PreparedCompiler
         })
     }
   });
-  preparedScriptRoot mode program = case mode of {
+  rewritePreparedScript syntax mode program = do {
+    resolved <-
+      if Lexer.isMlfHaskellSyntax syntax || Standalone.programHasDeferredFixity program
+      then Standalone.resolveStandaloneFixity mode rawEnvironment program
+      else Right program;
+    Standalone.rewriteRootForProfile syntax mode (Modules.resolveNames rawNames) rawEnvironment resolved
+  };
+  preparedScriptRoot syntax mode program = case mode of {
     NoImplicitPrelude -> Nothing;
     ImplicitPrelude -> if collides rawProtected program then Nothing else
-      case Standalone.rewriteRootWithNames mode rawNames rawEnvironment program of {
+      case rewritePreparedScript syntax mode program of {
         Right root -> if Standalone.rewrittenNeeded root && not (ownSupportCollision rawProtected root)
           then Just root else Nothing;
         Left _ -> Nothing
       }
   };
-  lowerPreparedScript mode witness program = do {
-    root <- Core.atPhase ModuleResolution (Standalone.rewriteRootWithNames mode rawNames rawEnvironment program);
+  lowerPreparedScript syntax mode witness program = do {
+    root <- Core.atPhase ModuleResolution (rewritePreparedScript syntax mode program);
     (,) headers lowered <- lowerPrepared witness root program;
     Right ((,,) (Standalone.rewrittenDisplay root) (Just headers) lowered)
   };
