@@ -70,8 +70,8 @@ def main():
                   ROOT / 'tools/shared/test_direct.py', ROOT / 'tools/shared/default_stdlib.py',
                   build_receipt, Path(sys.executable).resolve(), Path(native['clang']),
                   Path(producer['cc']['path']), ROOT / 'host/ghc/cbits/host.c',
-                  ROOT / 'runtime/mlf_process_supervisor.c',
-                  Path(shutil.which('pkg-config')).resolve(), ROOT / 'runtime/mlf_runtime.c',
+                  Path(shutil.which('pkg-config')).resolve(),
+                  *sorted((ROOT / 'runtime').glob('*.c')),
                   *sorted((ROOT / 'runtime').glob('*.h'))]
         inputs += [Path(arg) for arg in native['link_args'] if Path(arg).is_absolute()]
         record['inputs'].update({str(path): sha(path) for path in inputs})

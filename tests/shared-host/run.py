@@ -236,7 +236,7 @@ except BaseException as error:
     receipt['error'] = type(error).__name__ + ': ' + str(error)
     raise
 finally:
-    sources=list((root/'host/ghc/MLF').rglob('*.hs'))+[root/'host/ghc/cbits/host.c',root/'tools/shared/fixtures/IntDemandControls.hs',root/'tools/shared/fixtures/HostByteArray.hs',root/'tools/shared/fixtures/HostLiteralRules.hs']+list(tests.glob('*.hs'))+list(tests.glob('*.c'))+[tests/'run.py',tests/'test-digest.py',root/'tools/testing/receipt_selection.py']+[root/'runtime'/x for x in ['mlf_runtime.c','mlf_system.h','mlf_build_runner_hash.h','mlf_process_binding.h','mlf_process_supervisor.c','mlf_completion.h']]
+    sources=list((root/'host/ghc/MLF').rglob('*.hs'))+[root/'host/ghc/cbits/host.c',root/'tools/shared/fixtures/IntDemandControls.hs',root/'tools/shared/fixtures/HostByteArray.hs',root/'tools/shared/fixtures/HostLiteralRules.hs']+list(tests.glob('*.hs'))+list(tests.glob('*.c'))+[tests/'run.py',tests/'test-digest.py',root/'tools/testing/receipt_selection.py']+[root/'runtime'/x for x in ['mlf_runtime.c','mlf_runtime_core.c','mlf_runtime_sys.c','mlf_runtime_sys_stub.c','mlf_runtime_internal.h','mlf_system.h','mlf_build_runner_hash.h','mlf_process_binding.h','mlf_process_supervisor.c','mlf_completion.h']]
     receipt['sources']={str(x.relative_to(root)):hashlib.sha256(x.read_bytes()).hexdigest() for x in sorted(sources)}
     receipt.setdefault('passed',False)
     (out/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
