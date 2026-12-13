@@ -33,9 +33,7 @@ flags directory = do
  return (O.words output)
 compile :: String -> String -> [] String -> IO String
 compile directory source macros = do
- gmpOnly <- flags directory
- gc <- collectorFlags directory
- let gmp = S.append gmpOnly gc
+ gmp <- flags directory
  let binary = directory ++ "/probe"
  O.run "" (S.append (O.words "clang -O2 -std=c11 -Wall -Wextra -Werror -Iruntime") (S.append ((:) source ((:) "runtime/mlf_runtime.c" [])) (S.append macros (S.append gmp ((:) "-lm" ((:) "-o" ((:) binary [])))))))
  return binary
@@ -52,7 +50,7 @@ st = H.withScratch (\directory -> do
 stErrors :: [] ((,) String String)
 stErrors = (:) ((,) "negative-size" "invalid array length") ((:) ((,) "huge-size" "invalid array length") ((:) ((,) "zero-read" "array index out of bounds") ((:) ((,) "negative-read" "array index out of bounds") ((:) ((,) "past-read" "array index out of bounds") ((:) ((,) "huge-read" "array index out of bounds") ((:) ((,) "negative-write" "array index out of bounds") ((:) ((,) "past-write" "array index out of bounds") ((:) ((,) "huge-write" "array index out of bounds") ((:) ((,) "ignored-invalid-read" "array index out of bounds") ((:) ((,) "io-as-st" "invalid value for runtime operation") ((:) ((,) "nested-io-as-st" "invalid value for runtime operation") ((:) ((,) "st-as-io" "invalid value for runtime operation") ((:) ((,) "int-array-as-st" "invalid value for runtime operation") ((:) ((,) "st-array-as-io" "invalid value for runtime operation") ((:) ((,) "null-return" "invalid environment write") ((:) ((,) "wrong-arity" "unary primitive arity mismatch") ((:) ((,) "demand-poison" "runtime ST: forced a lazy element") ((:) ((,) "cycle" "cyclic evaluation of a recursive binding") ((:) ((,) "direct-wrong-length" "invalid value for runtime operation") ((:) ((,) "direct-null-initial" "missing runtime value") ((:) ((,) "direct-null-stored" "missing runtime value") ((:) ((,) "direct-negative-size" "invalid array length") ((:) ((,) "direct-huge-size" "invalid array length") ((:) ((,) "direct-zero-read" "array index out of bounds") ((:) ((,) "direct-negative-read" "array index out of bounds") ((:) ((,) "direct-past-read" "array index out of bounds") ((:) ((,) "direct-huge-read" "array index out of bounds") ((:) ((,) "direct-negative-write" "array index out of bounds") ((:) ((,) "direct-past-write" "array index out of bounds") ((:) ((,) "direct-huge-write" "array index out of bounds") ((:) ((,) "direct-io-as-st" "invalid value for runtime operation") ((:) ((,) "direct-nested-io-as-st" "invalid value for runtime operation") ((:) ((,) "direct-int-array-as-st" "invalid value for runtime operation") ([]))))))))))))))))))))))))))))))))))
 -- Drop inherited collector options without discarding the dynamic library
--- search path needed by a custom GMP or BDWGC installation.
+-- search path needed by a custom GMP installation.
 gcCapture directory binary mode overrides =
  capture directory (S.append ["bash", "-c", "unset \"${!GC_@}\"; exec env \"$@\"", "gc-probe"]
   (S.append overrides [binary, mode])) ""
@@ -82,8 +80,6 @@ allocation = H.withScratch (\directory -> do
   value <- H.right (J.parse out)
   H.assert (code == 0 && eqString err "" && V.integer 0 (J.get "constructor_arities" value) == 7 && V.integer 0 (J.get "field_evaluations" value) == 8 && V.integer 0 (J.get "zero_environments" value) == 4100 && V.integer (-1) (J.get "retained_bytes" value) >= 0 && V.integer 4194304 (J.get "retained_bytes" value) < 4194304) "constructor allocation accounting mismatch") (O.words "success no-interior incremental")) ((:) [] ((:) ((:) "MLF_NURSERY=0" []) []))
  S.mapM_ (\mode -> check directory binary mode 1 "" ("Runtime: " ++ (if eqString mode "unset-slot" then "invalid environment read" else "invalid constructor descriptor") ++ "\n")) (O.words "negative-tag short overflow unset-slot"))
-collectorFlags :: String -> IO ([] String)
-collectorFlags _ = return []
 stringErrors = S.append
  (S.map (\mode -> (,) mode "string index out of bounds") (O.words "string-ascii-negative-index string-ascii-past-index string-ascii-huge-index string-empty-index string-mixed-negative-index string-mixed-past-index string-mixed-huge-index string-sparse-negative-index string-sparse-past-index string-sparse-huge-index"))
  (S.append (S.map (\mode -> (,) mode "string slice out of bounds") (O.words "string-ascii-negative-offset string-ascii-past-offset string-ascii-negative-count string-ascii-past-count string-ascii-huge-count string-empty-past-count string-mixed-negative-offset string-mixed-past-offset string-mixed-negative-count string-mixed-past-count string-mixed-huge-count string-sparse-past-offset string-sparse-past-count"))
@@ -104,9 +100,7 @@ llvmFrom action directory source runtime macros objects = do
  diagnostics <- sourceDiagnostics directory (directory ++ "/err")
  H.assert (code == 0 && eqString diagnostics "") ("selected compiler failed LLVM emission: " ++ err)
  writeFile (directory ++ "/program.ll") out
- gmpOnly <- flags directory
- gc <- collectorFlags directory
- let gmp = S.append gmpOnly gc
+ gmp <- flags directory
  let object = directory ++ "/runtime.o"
  O.run "" (S.append (O.words "clang -O2 -std=c11 -Iruntime") (S.append macros (S.append (S.filter (O.starts "-I") gmp) ((:) "-c" ((:) runtime ((:) "-o" ((:) object [])))))))
  let binary = directory ++ "/program"
@@ -172,7 +166,6 @@ allTreeNodes = H.withScratch (\directory -> do
 generatedForce :: IO ()
 generatedForce = H.withScratch (\directory -> do
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
- gc <- collectorFlags directory
  gmp <- flags directory
  let source = "tests/native/runtime_inline_force.c"
  code <- O.exec "" [compiler, "--emit-llvm-gc", "--expr", "ioReturn ()"] "" (directory ++ "/original.ll") (directory ++ "/emission.err") 30
@@ -187,8 +180,8 @@ generatedForce = H.withScratch (\directory -> do
   let options = S.append (O.words "-O2 -std=c11 -Wno-override-module -Iruntime") macros
   let inputs = (:) source ((:) "runtime/mlf_runtime.c" [])
   -- GNU ld resolves static archives against preceding object inputs.
-  -- Keep both native sources and generated LLVM before GC, GMP and libm.
-  let libraries = S.append gc (S.append gmp ((:) "-lm" []))
+  -- Keep both native sources and generated LLVM before GMP and libm.
+  let libraries = S.append gmp ((:) "-lm" [])
   O.run "" (S.append ((:) "clang" options) (S.append inputs ((:) (directory ++ "/probe.ll") (S.append libraries ((:) "-o" ((:) binary []))))))
   S.mapM_ (\mode -> do
    status <- O.exec "" ((:) binary ((:) mode [])) "" (directory ++ "/" ++ name ++ "-" ++ mode ++ ".out") (directory ++ "/" ++ name ++ "-" ++ mode ++ ".err") 30
@@ -250,7 +243,6 @@ oldgen = H.withScratch (\directory -> do
 intBitwiseInline :: IO ()
 intBitwiseInline = H.withScratch (\directory -> do
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
- gc <- collectorFlags directory
  gmp <- flags directory
  let sourcePath = directory ++ "/probe.emlf"
  let program = S.unlines
@@ -316,7 +308,7 @@ intBitwiseInline = H.withScratch (\directory -> do
  let llPath = directory ++ "/probe.ll"
  let binPath = directory ++ "/probe"
  writeFile llPath llOut
- let libraries = S.append gc (S.append gmp ((:) "-lm" []))
+ let libraries = S.append gmp ((:) "-lm" [])
  O.run "" (S.append (O.words "clang -O2 -std=c11 -Wno-override-module -Iruntime") (S.append ["runtime/mlf_runtime.c", llPath] (S.append libraries ["-o", binPath])))
  (,,) nCode nOut nErr <- capture directory [binPath] ""
  H.assert (nCode == 0 && eqString nErr "" && eqString nOut iOut) ("native inline bitwise/shift/unsignedLt/bitcount diverged from interpreter: code=" ++ showInt nCode ++ " err=" ++ nErr)
@@ -336,7 +328,6 @@ intBitwiseInline = H.withScratch (\directory -> do
 abiV9Parity :: IO ()
 abiV9Parity = H.withScratch (\directory -> do
  compiler <- getEnv "MLF_BOOTSTRAP_COMPILER"
- gc <- collectorFlags directory
  gmp <- flags directory
  let sourcePath = directory ++ "/v9.emlf"
  let program = S.unlines
@@ -430,7 +421,7 @@ abiV9Parity = H.withScratch (\directory -> do
   "missing ABI v9 Bit-3 WHNF / compact closure / inline bump LLVM contracts"
  let llPath = directory ++ "/v9.ll"
  writeFile llPath llOut
- let libraries = S.append gc (S.append gmp ((:) "-lm" []))
+ let libraries = S.append gmp ((:) "-lm" [])
  S.mapM_ (\((,) tag macros) -> do
   let binPath = directory ++ "/v9-" ++ tag
   O.run "" (S.append (O.words "clang -O2 -std=c11 -Wno-override-module -Iruntime") (S.append macros (S.append ["runtime/mlf_runtime.c", llPath] (S.append libraries ["-o", binPath]))))

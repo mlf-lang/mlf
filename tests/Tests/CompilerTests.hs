@@ -129,29 +129,9 @@ module Tests.CompilerTests where {
     do {
       windows <- O.isWindows;
       text <- query c ((:) "pkg-config" (O.words "--cflags --libs gmp"));
-      extra <-
-        do {
-          prefix <- getEnv "MLF_GC_PREFIX";
-          if eqString prefix ""
-          then do {
-                 flags <- query c ((:) "pkg-config" (O.words "--cflags --libs bdw-gc"));
-                 ioReturn (B.flags flags)
-               }
-          else do {
-                 actual <- canonicalPath prefix;
-                 system <- query c (O.words "uname -s");
-                 let {
-                   library = (actual ++ (if windows then "/lib/libgc.dll.a" else "/lib/libgc.a"))
-                 };
-                 ioReturn
-                   ((:) ("-I" ++ (actual ++ "/include"))
-                      ((:) library
-                         (if eqString (O.trim system) "Linux" then (:) "-ldl" [] else [])))
-               }
-        };
       ioReturn
         (S.append (B.flags text)
-           (S.append extra (if windows then O.words "-lshell32 -Wl,--stack,268435456" else [])))
+           (if windows then O.words "-lshell32 -Wl,--stack,268435456" else []))
     };
   stack :: TestContext -> IO ([] String);
   stack c =
@@ -891,8 +871,7 @@ module Tests.CompilerTests where {
                   ((:) ((,) "cache-dir" (J.str (sharedCache c)))
                      ((:) ((,) "timeout" (J.str "21600")) []))))
       };
-      configured <- C.configureGC (root c) options;
-      B.create graph configured (output c ++ ("/" ++ name))
+      B.create graph options (output c ++ ("/" ++ name))
     };
   driverIR :: B.Builder -> String -> String -> IO String;
   driverIR builder name targetName = do {
@@ -2560,17 +2539,7 @@ module Tests.CompilerTests where {
   fixtureNativeFlags c = do {
     cflags <- query c ["pkg-config", "--cflags", "gmp"];
     libraries <- query c ["pkg-config", "--libs", "gmp"];
-    prefix <- getEnv "MLF_GC_PREFIX";
-    gc <- if eqString prefix "" then do {
-      includes <- query c ["pkg-config", "--cflags", "bdw-gc"];
-      libs <- query c ["pkg-config", "--libs", "bdw-gc"];
-      return ((,) (B.flags includes) (B.flags libs))
-    } else do {
-      actual <- canonicalPath prefix;
-      return ((,) ["-I" ++ actual ++ "/include"] [actual ++ "/lib/libgc.a"])
-    };
-    return ((,) (S.append (B.flags cflags) (S.fst gc))
-      (S.append (B.flags libraries) (S.snd gc)))
+    return ((,) (B.flags cflags) (B.flags libraries))
   };
   prepareFixture :: [] String -> IO ();
   prepareFixture args = do {

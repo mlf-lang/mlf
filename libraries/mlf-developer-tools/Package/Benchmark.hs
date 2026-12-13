@@ -946,35 +946,6 @@ module Package.Benchmark where {
       (S.map S.fst
          (S.concatMap (\key -> J.items (J.get key identity))
             (O.words "headers libraries definition")));
-  collectorFlags :: String -> IO ([] String);
-  collectorFlags directory =
-    do {
-      prefix <- getEnv "MLF_GC_PREFIX";
-      if eqString prefix ""
-      then do {
-             code <-
-               O.exec "" (O.words "pkg-config --cflags --libs bdw-gc") "" (directory ++ "/gc.flags")
-                 (directory ++ "/gc.err")
-                 60;
-             O.require (code == 0) "BDWGC discovery failed";
-             text <- readFile (directory ++ "/gc.flags");
-             return (Build.flags text)
-           }
-      else do {
-             actual <- canonicalPath prefix;
-             windows <- O.isWindows;
-             code <-
-               O.exec "" (O.words "uname -s") "" (directory ++ "/gc.system")
-                 (directory ++ "/gc.system.err")
-                 60;
-             O.require (code == 0) "collector platform discovery failed";
-             system <- readFile (directory ++ "/gc.system");
-             return
-               ((:) ("-I" ++ (actual ++ "/include"))
-                  ((:) (actual ++ (if windows then "/lib/libgc.dll.a" else "/lib/libgc.a"))
-                     (if eqString (O.trim system) "Linux" then (:) "-ldl" [] else [])))
-           }
-    };
   buildNative :: String -> String -> String -> String -> String -> Int -> IO (Either String ());
   buildNative directory compiler clang source binary timeout =
     do {
@@ -1007,7 +978,6 @@ module Package.Benchmark where {
                     then return (Left "GMP discovery failed")
                     else do {
                            flags <- readFile (directory ++ "/gmp.flags");
-                           gc <- collectorFlags directory;
                            let {
                              pending = (directory ++ "/pending-executable")
                            };
@@ -1018,7 +988,7 @@ module Package.Benchmark where {
                                      ((:) "-O2"
                                         ((:) "-Wno-override-module"
                                            ((:) ir ((:) (O.trim runtime) [])))))
-                                  (S.append (S.append (Build.flags flags) gc)
+                                  (S.append (Build.flags flags)
                                      ((:) "-lm" ((:) "-o" ((:) pending [])))))
                                ""
                                (directory ++ "/link.out")

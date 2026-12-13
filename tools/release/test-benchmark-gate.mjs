@@ -146,8 +146,7 @@ function buildArchiveInputs(system = 'Darwin') {
    cflags:['-O2','-std=c11'],
    clang:{path:clangStandin,sha256:clangStandinSha},
    data_layout:'e-m:o-i64:64-i128:128-n32:64-S128',
-   format:'MLF-RUNTIME-LIBS-1',
-   gc:{flags:['-lgc'],headers:{},libraries:{}},
+   format:'MLF-RUNTIME-LIBS-2',
    gmp:{flags:['-lgmp'],headers:{},libraries:{}},
    machine:'arm64',
    native_environment:{CPATH:'',C_INCLUDE_PATH:'',LIBRARY_PATH:'',MACOSX_DEPLOYMENT_TARGET:'',SDKROOT:''},
@@ -162,7 +161,7 @@ const archiveInputs = buildArchiveInputs('Darwin');
 const archiveFp = createHash('sha256').update(canonicalJson(archiveInputs)).digest('hex');
 const hdrPath = path.join(directory, 'runtime', 'mlf_runtime.h');
 const archiveManifest = {
- format:'MLF-RUNTIME-LIBS-1',
+ format:'MLF-RUNTIME-LIBS-2',
  runtime_abi:'mlf_require_runtime_v9_abi',
  input_fingerprint:archiveFp,
  inputs:archiveInputs,
@@ -229,7 +228,7 @@ reject('fresh mode unexpected runtime_libs', r=>{r.runtime_mode='fresh-source-co
 reject('fresh mode unexpected archive link', r=>r.benchmarks[0].languages.mlf.compilation.samples[0].stages[4].command=['clang','/work/program.o','/work/runtime.o','/work/runtime-supervisor.o',coreArchive,sysArchive,'-o','/work/pending-executable'], /unexpected precompiled archive/, fixture);
 reject('archive missing runtime_libs', r=>delete r.runtime_libs, /missing runtime_libs/, archiveFixture);
 reject('archive non-empty fallback reason', r=>r.runtime_fallback_reason='stale', /unexpected fallback reason/, archiveFixture);
-reject('archive wrong format', r=>r.runtime_libs.format='MLF-RUNTIME-LIBS-0', /format mismatch/, archiveFixture);
+reject('archive wrong format', r=>r.runtime_libs.format='MLF-RUNTIME-LIBS-1', /format mismatch/, archiveFixture);
 reject('archive wrong abi', r=>r.runtime_libs.runtime_abi='mlf_require_runtime_v8_abi', /runtime_abi mismatch/, archiveFixture);
 reject('archive tampered fingerprint', r=>r.runtime_libs.input_fingerprint=digest, /input_fingerprint mismatch/, archiveFixture);
 reject('archive missing required input key', r=>{

@@ -10,7 +10,6 @@ module Tests.TestCompilation where {
   import qualified Package.Json as J;
   import qualified Package.Build as B;
   import qualified Package.Manifest as M;
-  import qualified Package.Command as C;
   import qualified Tests.TestSources as Sources;
 
   -- Only immutable compilation products live in Package.Build's checked store.
@@ -35,9 +34,7 @@ module Tests.TestCompilation where {
     actualRoot <- canonicalPath root;
     defaultClang <- O.envDefault "MLF_CLANG" "clang";
     environmentClang <- O.envDefault "CC" defaultClang;
-    environmentGC <- getEnv "MLF_GC_PREFIX";
-    let { selected = J.set "clang" (J.str (J.getText "clang" environmentClang settings))
-            (J.set "gc-prefix" (J.str (J.getText "gc-prefix" environmentGC settings)) settings) };
+    let { selected = J.set "clang" (J.str (J.getText "clang" environmentClang settings)) settings };
     producer <- O.which (J.getText "compiler" "emlf" settings);
     O.mkdir directory;
     actualDirectory <- canonicalPath directory;
@@ -49,19 +46,15 @@ module Tests.TestCompilation where {
       (B.info [(,) "format" (J.num 1), (,) "name" (J.str "mlf-test-compilation"),
         (,) "version" (J.str "0.1.0"), (,) "tests" (B.obj1 "producer" probe)]);
     graph <- M.load manifest;
-    options <- C.configureGC actualRoot
-      (J.set "compiler" (J.str producer)
-        (J.set "test-working-directory" (J.str actualRoot)
-          (J.set "runtime" (J.str (J.getText "runtime"
-            (actualRoot ++ "/runtime/mlf_runtime.c") settings))
-            (J.set "timeout" (J.str (J.getText "timeout" "1800" settings)) selected))));
+    let { options =
+            J.set "compiler" (J.str producer)
+              (J.set "test-working-directory" (J.str actualRoot)
+                (J.set "runtime" (J.str (J.getText "runtime"
+                  (actualRoot ++ "/runtime/mlf_runtime.c") settings))
+                  (J.set "timeout" (J.str (J.getText "timeout" "1800" settings)) selected))) };
     created <- B.create graph options actualDirectory;
     return (Service created)
   };
-  -- Keep pkg-config's relative search paths based on the real work directory,
-  -- independently of the small private package used for the Builder report.
-  gcFlags :: Service -> IO J.Json;
-  gcFlags service = B.gcFlagsIn (builder service) (workingDirectory service);
   finish :: Service -> IO ();
   finish (Service value) = do {
     report <- J.read (B.reportPath value);

@@ -651,7 +651,7 @@ module MLF.Entry.Emlf where {
     "  emlf --xmlf-to-llvm-io [XMLF_FILE]          Require an IO entry point.\n" ++
     "  emlf --llvm-runtime                        Print the path to the C runtime.\n" ++
     "The --emit-llvm and --xmlf-to-llvm commands, including --xmlf-to-llvm-io, accept a -gc suffix.\n" ++
-    "Link their LLVM output with the C runtime, GMP and BDWGC.\n\n" ++
+    "Link their LLVM output with the C runtime and GMP.\n\n" ++
     crateUsage ++ "\nInstalled native libraries\n" ++
     "  emlf --native-install-info\n" ++
     "  emlf [-i DIR ...] --emit-native-llvm [FILE | --expr SOURCE]\n" ++

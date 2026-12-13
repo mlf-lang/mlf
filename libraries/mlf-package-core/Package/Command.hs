@@ -47,7 +47,9 @@ module Package.Command where {
     (:) "--offline" rest -> options (J.set "offline" (J.Boolean True) config) rest;
     (:) "build" rest -> buildOptions config [] rest;
     (:) flag ((:) value rest) ->
-      if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --runtime-libs --gc-prefix --timeout --jobs --pgo-generate --pgo-target --pgo-use")
+      if eqString flag "--gc-prefix"
+      then options config rest
+      else if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --runtime-libs --timeout --jobs --pgo-generate --pgo-target --pgo-use")
       then options (J.set (O.drop 2 flag) (J.str value) config) rest
       else if Scheduler.strategyFlag flag then do {
         updated <- strategyOption config flag value;
@@ -78,7 +80,7 @@ module Package.Command where {
   -- relative input paths retain their meaning; bare tool names stay on PATH.
   planPaths cwd config = J.object (S.map (\row -> case row of {
     (,) key (J.String value) -> let {
-      path = S.elem eqString key ["build-dir", "cache-dir", "runtime", "runtime-libs", "gc-prefix", "pgo-use"];
+      path = S.elem eqString key ["build-dir", "cache-dir", "runtime", "runtime-libs", "pgo-use"];
       tool = S.elem eqString key ["clang", "pkg-config", "compiler"] &&
         S.length (O.split 47 (O.normalize value)) > 1
     } in if (path || tool) && S.not (eqString value "") then (,) key (J.str (O.join cwd value)) else row;
@@ -146,71 +148,6 @@ module Package.Command where {
                selected = S.fromMaybe "emlf" (S.listToMaybe (S.catMaybes available))
              };
              ioReturn (J.set "compiler" (J.str selected) config)
-           }
-    };
-  -- A source checkout can provide BDWGC without installing pkg-config metadata.
-  -- Explicit options and the environment take precedence over that installation.
-  configureGC :: String -> J.Json -> IO J.Json;
-  -- Compiler test commands and nested package builds inherit the selection.
-  configureGC packageRoot config =
-    do {
-      windows <- O.isWindows;
-      let {
-        requested = J.getText "gc-prefix" "" config
-      };
-      selected <-
-        if S.not (eqString requested "")
-        then canonicalPath requested
-        else do {
-               let {
-                 dependencies = (packageRoot ++ "/.mlf-build/deps")
-               };
-               present <- directoryExists dependencies;
-               candidates <-
-                 if present
-                 then do {
-                        names <- O.entries dependencies;
-                        found <-
-                          S.mapM
-                            (\name ->
-                               do {
-                                 let {
-                                   prefix = (dependencies ++ ("/" ++ name))
-                                 };
-                                 library <-
-                                   fileExists
-                                     (prefix ++
-                                      (if windows then "/lib/libgc.dll.a" else "/lib/libgc.a"));
-                                 directHeader <- fileExists (prefix ++ "/include/gc.h");
-                                 nestedHeader <- fileExists (prefix ++ "/include/gc/gc.h");
-                                 let {
-                                   header = (directHeader || nestedHeader)
-                                 };
-                                 if (library && header)
-                                 then do {
-                                        path <- canonicalPath prefix;
-                                        ioReturn (Just path)
-                                      }
-                                 else ioReturn Nothing
-                               })
-                            (S.filter (\name -> (O.starts "bdwgc-" name && O.ends "-install" name))
-                               names);
-                        ioReturn (S.nubBy eqString (S.catMaybes found))
-                      }
-                 else ioReturn [];
-               case candidates of {
-                 [] -> ioReturn "";
-                 (:) prefix [] -> ioReturn prefix;
-                 _ ->
-                   O.fatal
-                     "multiple local BDWGC installations; select one with --gc-prefix or MLF_GC_PREFIX"
-               }
-             };
-      if eqString selected ""
-      then ioReturn config
-      else do {
-             setEnv "MLF_GC_PREFIX" selected;
-             ioReturn (J.set "gc-prefix" (J.str selected) config)
            }
     };
   expand :: [] ((,) String String) -> String -> String;
@@ -409,7 +346,7 @@ module Package.Command where {
       } else ioReturn "";
     O.mkdir outputDir;
     resolvedOut <- canonicalPath outputDir;
-    (,) ((,,) runtimePath cflags gc) ((,,) gmp system machine) <-
+    (,) ((,) runtimePath cflags) ((,,) gmp system machine) <-
       RuntimeLibs.withExclusiveDir (resolvedOut ++ ".lock") (O.join resolvedOut ".mlf-runtime-libs-probe-")
         (\probeDir -> do {
           systemText <- B.raw probeDir ["/usr/bin/uname", "-s"];
@@ -417,22 +354,6 @@ module Package.Command where {
           let { system = O.trim systemText; machine = O.trim machineText };
           gmpText <- B.raw probeDir (S.append [pkgPath] (O.words "--cflags --libs gmp"));
           gmp <- B.flagIdentity (B.flags gmpText);
-          let { gcPrefix = J.getText "gc-prefix" "" config };
-          gcSelected <-
-            if eqString gcPrefix ""
-            then do {
-              gcText <- B.raw probeDir (S.append [pkgPath] (O.words "--cflags --libs bdw-gc"));
-              ioReturn (B.flags gcText)
-            } else do {
-              path <- canonicalPath gcPrefix;
-              let { library = path ++ (if eqString system "Windows" then "/lib/libgc.dll.a" else "/lib/libgc.a") };
-              present <- fileExists library;
-              O.require present ("missing BDWGC library: " ++ library);
-              ioReturn
-                ((:) ("-I" ++ (path ++ "/include"))
-                   ((:) library (if eqString system "Linux" then (:) "-ldl" [] else [])))
-            };
-          gc <- B.flagIdentity gcSelected;
           runtimePath <-
             if S.not (eqString explicitRuntime "")
             then ioReturn explicitRuntime
@@ -448,12 +369,11 @@ module Package.Command where {
                    canonicalPath "runtime/mlf_runtime.c"
                  };
           let {
-            allFlags = S.append (J.getStrings "flags" gmp) (J.getStrings "flags" gc);
-            cflags = RuntimeLibs.compileFlags system allFlags
+            cflags = RuntimeLibs.compileFlags system (J.getStrings "flags" gmp)
           };
-          ioReturn ((,) ((,,) runtimePath cflags gc) ((,,) gmp system machine))
+          ioReturn ((,) ((,) runtimePath cflags) ((,,) gmp system machine))
         });
-    _ <- RuntimeLibs.build resolvedOut clangPath runtimePath cflags gc gmp system machine;
+    _ <- RuntimeLibs.build resolvedOut clangPath runtimePath cflags gmp system machine;
     putStrLn (O.join resolvedOut RuntimeLibs.manifestName)
   };
   run :: [] String -> IO ();
@@ -463,13 +383,12 @@ module Package.Command where {
       compiler <- getEnv "MLF_COMPILER";
       defaultClang <- O.envDefault "MLF_CLANG" "clang";
       clang <- O.envDefault "CC" defaultClang;
-      gc <- getEnv "MLF_GC_PREFIX";
       runtimeLibsEnv <- getEnv "MLF_RUNTIME_LIBS_DIR";
       let {
         baseConfig =
           B.info
             ((:) ((,) "compiler" (J.str compiler))
-               ((:) ((,) "clang" (J.str clang)) ((:) ((,) "gc-prefix" (J.str gc)) [])));
+               ((:) ((,) "clang" (J.str clang)) []));
         initialConfig =
           if eqString runtimeLibsEnv ""
           then baseConfig
@@ -604,11 +523,7 @@ module Package.Command where {
                                                  then case rest of {
                                                         (:) destination [] ->
                                                           do {
-                                                            compilerSettings <-
-                                                              configureCompiler p dir config;
-                                                            settings <-
-                                                              configureGC (M.packageRoot p)
-                                                                compilerSettings;
+                                                            settings <- configureCompiler p dir config;
                                                             b <- B.create graph settings dir;
                                                             B.releasePackage b destination;
                                                             B.finish b;
@@ -651,11 +566,7 @@ module Package.Command where {
                                                            (eqString action "build" &&
                                                             S.not (S.null (M.packageModules p))))
                                                           "no targets selected";
-                                                        compilerSettings <-
-                                                          configureCompiler p dir config;
-                                                        settings <-
-                                                          configureGC (M.packageRoot p)
-                                                            compilerSettings;
+                                                        settings <- configureCompiler p dir config;
                                                         b <- B.create graph settings dir;
                                                         built <-
                                                           Scheduler.execute b (eqString action "build")
@@ -810,11 +721,7 @@ module Package.Command where {
                                              then case rest of {
                                                     (:) destination [] ->
                                                       do {
-                                                        compilerSettings <-
-                                                          configureCompiler p dir config;
-                                                        settings <-
-                                                          configureGC (M.packageRoot p)
-                                                            compilerSettings;
+                                                        settings <- configureCompiler p dir config;
                                                         b <- B.create graph settings dir;
                                                         B.releasePackage b destination;
                                                         B.finish b;
@@ -855,11 +762,7 @@ module Package.Command where {
                                                        (eqString action "build" &&
                                                         S.not (S.null (M.packageModules p))))
                                                       "no targets selected";
-                                                    compilerSettings <-
-                                                      configureCompiler p dir config;
-                                                    settings <-
-                                                      configureGC (M.packageRoot p)
-                                                        compilerSettings;
+                                                    settings <- configureCompiler p dir config;
                                                     b <- B.create graph settings dir;
                                                     built <-
                                                       Scheduler.execute b (eqString action "build")
@@ -1010,11 +913,7 @@ module Package.Command where {
                                          then case rest of {
                                                 (:) destination [] ->
                                                   do {
-                                                    compilerSettings <-
-                                                      configureCompiler p dir config;
-                                                    settings <-
-                                                      configureGC (M.packageRoot p)
-                                                        compilerSettings;
+                                                    settings <- configureCompiler p dir config;
                                                     b <- B.create graph settings dir;
                                                     B.releasePackage b destination;
                                                     B.finish b;
@@ -1054,9 +953,7 @@ module Package.Command where {
                                                    (eqString action "build" &&
                                                     S.not (S.null (M.packageModules p))))
                                                   "no targets selected";
-                                                compilerSettings <- configureCompiler p dir config;
-                                                settings <-
-                                                  configureGC (M.packageRoot p) compilerSettings;
+                                                settings <- configureCompiler p dir config;
                                                 b <- B.create graph settings dir;
                                                 built <-
                                                   Scheduler.execute b (eqString action "build")
@@ -1200,9 +1097,7 @@ module Package.Command where {
                                      then case rest of {
                                             (:) destination [] ->
                                               do {
-                                                compilerSettings <- configureCompiler p dir config;
-                                                settings <-
-                                                  configureGC (M.packageRoot p) compilerSettings;
+                                                settings <- configureCompiler p dir config;
                                                 b <- B.create graph settings dir;
                                                 B.releasePackage b destination;
                                                 B.finish b;
@@ -1239,9 +1134,7 @@ module Package.Command where {
                                                (eqString action "build" &&
                                                 S.not (S.null (M.packageModules p))))
                                               "no targets selected";
-                                            compilerSettings <- configureCompiler p dir config;
-                                            settings <-
-                                              configureGC (M.packageRoot p) compilerSettings;
+                                            settings <- configureCompiler p dir config;
                                             b <- B.create graph settings dir;
                                             built <-
                                               Scheduler.execute b (eqString action "build")
@@ -1392,11 +1285,7 @@ module Package.Command where {
                                           then case rest of {
                                                  (:) destination [] ->
                                                    do {
-                                                     compilerSettings <-
-                                                       configureCompiler p dir config;
-                                                     settings <-
-                                                       configureGC (M.packageRoot p)
-                                                         compilerSettings;
+                                                     settings <- configureCompiler p dir config;
                                                      b <- B.create graph settings dir;
                                                      B.releasePackage b destination;
                                                      B.finish b;
@@ -1436,9 +1325,7 @@ module Package.Command where {
                                                     (eqString action "build" &&
                                                      S.not (S.null (M.packageModules p))))
                                                    "no targets selected";
-                                                 compilerSettings <- configureCompiler p dir config;
-                                                 settings <-
-                                                   configureGC (M.packageRoot p) compilerSettings;
+                                                 settings <- configureCompiler p dir config;
                                                  b <- B.create graph settings dir;
                                                  built <-
                                                    Scheduler.execute b (eqString action "build")
@@ -1614,11 +1501,7 @@ module Package.Command where {
                                                        then case rest of {
                                                               (:) destination [] ->
                                                                 do {
-                                                                  compilerSettings <-
-                                                                    configureCompiler p dir config;
-                                                                  settings <-
-                                                                    configureGC (M.packageRoot p)
-                                                                      compilerSettings;
+                                                                  settings <- configureCompiler p dir config;
                                                                   b <- B.create graph settings dir;
                                                                   B.releasePackage b destination;
                                                                   B.finish b;
@@ -1664,11 +1547,7 @@ module Package.Command where {
                                                                   S.not
                                                                     (S.null (M.packageModules p))))
                                                                 "no targets selected";
-                                                              compilerSettings <-
-                                                                configureCompiler p dir config;
-                                                              settings <-
-                                                                configureGC (M.packageRoot p)
-                                                                  compilerSettings;
+                                                              settings <- configureCompiler p dir config;
                                                               b <- B.create graph settings dir;
                                                               built <-
                                                                 Scheduler.execute b (eqString action "build")
@@ -1834,11 +1713,7 @@ module Package.Command where {
                                                    then case rest of {
                                                           (:) destination [] ->
                                                             do {
-                                                              compilerSettings <-
-                                                                configureCompiler p dir config;
-                                                              settings <-
-                                                                configureGC (M.packageRoot p)
-                                                                  compilerSettings;
+                                                              settings <- configureCompiler p dir config;
                                                               b <- B.create graph settings dir;
                                                               B.releasePackage b destination;
                                                               B.finish b;
@@ -1881,11 +1756,7 @@ module Package.Command where {
                                                              (eqString action "build" &&
                                                               S.not (S.null (M.packageModules p))))
                                                             "no targets selected";
-                                                          compilerSettings <-
-                                                            configureCompiler p dir config;
-                                                          settings <-
-                                                            configureGC (M.packageRoot p)
-                                                              compilerSettings;
+                                                          settings <- configureCompiler p dir config;
                                                           b <- B.create graph settings dir;
                                                           built <-
                                                             Scheduler.execute b (eqString action "build")
@@ -2043,11 +1914,7 @@ module Package.Command where {
                                                then case rest of {
                                                       (:) destination [] ->
                                                         do {
-                                                          compilerSettings <-
-                                                            configureCompiler p dir config;
-                                                          settings <-
-                                                            configureGC (M.packageRoot p)
-                                                              compilerSettings;
+                                                          settings <- configureCompiler p dir config;
                                                           b <- B.create graph settings dir;
                                                           B.releasePackage b destination;
                                                           B.finish b;
@@ -2089,11 +1956,7 @@ module Package.Command where {
                                                          (eqString action "build" &&
                                                           S.not (S.null (M.packageModules p))))
                                                         "no targets selected";
-                                                      compilerSettings <-
-                                                        configureCompiler p dir config;
-                                                      settings <-
-                                                        configureGC (M.packageRoot p)
-                                                          compilerSettings;
+                                                      settings <- configureCompiler p dir config;
                                                       b <- B.create graph settings dir;
                                                       built <-
                                                         Scheduler.execute b (eqString action "build")
@@ -2245,11 +2108,7 @@ module Package.Command where {
                                            then case rest of {
                                                   (:) destination [] ->
                                                     do {
-                                                      compilerSettings <-
-                                                        configureCompiler p dir config;
-                                                      settings <-
-                                                        configureGC (M.packageRoot p)
-                                                          compilerSettings;
+                                                      settings <- configureCompiler p dir config;
                                                       b <- B.create graph settings dir;
                                                       B.releasePackage b destination;
                                                       B.finish b;
@@ -2289,10 +2148,7 @@ module Package.Command where {
                                                      (eqString action "build" &&
                                                       S.not (S.null (M.packageModules p))))
                                                     "no targets selected";
-                                                  compilerSettings <-
-                                                    configureCompiler p dir config;
-                                                  settings <-
-                                                    configureGC (M.packageRoot p) compilerSettings;
+                                                  settings <- configureCompiler p dir config;
                                                   b <- B.create graph settings dir;
                                                   built <-
                                                     Scheduler.execute b (eqString action "build")

@@ -13,7 +13,7 @@ module Package.RuntimeLibs where {
   import qualified Package.Json as J;
 
   manifestFormat :: String;
-  manifestFormat = "MLF-RUNTIME-LIBS-1";
+  manifestFormat = "MLF-RUNTIME-LIBS-2";
 
   coreArchiveName :: String;
   coreArchiveName = "libmlf_runtime_core.a";
@@ -591,11 +591,10 @@ module Package.RuntimeLibs where {
                    String ->
                    [] String ->
                    J.Json ->
-                   J.Json ->
                    String ->
                    String ->
                    IO ((,,,) String J.Json J.Json String);
-  computeInputs runtimeResolved clangPath archiverPath triple layout cflags gcIdentity gmpIdentity system machine =
+  computeInputs runtimeResolved clangPath archiverPath triple layout cflags gmpIdentity system machine =
     do {
       clangResolved <- canonicalPath clangPath;
       clangHash <- fileDigest clangResolved;
@@ -612,7 +611,6 @@ module Package.RuntimeLibs where {
               (,) "clang" (J.Object [(,) "path" (J.str clangResolved), (,) "sha256" (J.str clangHash)]),
               (,) "data_layout" (J.str layout),
               (,) "format" (J.str manifestFormat),
-              (,) "gc" gcIdentity,
               (,) "gmp" gmpIdentity,
               (,) "machine" (J.str machine),
               (,) "native_environment" env,
@@ -635,11 +633,10 @@ module Package.RuntimeLibs where {
            String ->
            [] String ->
            J.Json ->
-           J.Json ->
            String ->
            String ->
            IO J.Json;
-  build outputDir clangPath runtimePath cflags gcIdentity gmpIdentity system machine =
+  build outputDir clangPath runtimePath cflags gmpIdentity system machine =
     do {
       relSearch <- hasRelativeSearchPaths;
       O.require (S.not relSearch)
@@ -674,7 +671,7 @@ module Package.RuntimeLibs where {
                 (,) triple layout <- probeTarget work clangResolved;
                 (,,,) fp inputs sourcesBefore entryHashBefore <-
                   computeInputs runtimeResolved clangResolved archiverPath triple layout cflags
-                    gcIdentity gmpIdentity system machine;
+                    gmpIdentity system machine;
                 (,) preHeaderDeps preHeaderBindings <-
                   probeSplitDepBindings work clangResolved runtimeDir cflags;
                 let {
@@ -862,11 +859,10 @@ module Package.RuntimeLibs where {
             String ->
             [] String ->
             J.Json ->
-            J.Json ->
             String ->
             String ->
             IO (Either String VerifiedRuntimeLibs);
-  verify dir scratchDir clangPath runtimePath cflags gcIdentity gmpIdentity system machine =
+  verify dir scratchDir clangPath runtimePath cflags gmpIdentity system machine =
     do {
       caught <-
         O.catchAnyFatal
@@ -918,7 +914,7 @@ module Package.RuntimeLibs where {
                                                        (,) triple layout <- probeTarget probeDir clangResolved;
                                                        (,,,) expectedFp expectedInputs _ _ <-
                                                          computeInputs runtimeResolved clangResolved archiverPath
-                                                           triple layout cflags gcIdentity gmpIdentity system machine;
+                                                           triple layout cflags gmpIdentity system machine;
                                                        if S.not (eqString recordedFp expectedFp && J.equal recordedInputs expectedInputs)
                                                        then ioReturn (Left "runtime-libs.json input fingerprint mismatch")
                                                        else do {

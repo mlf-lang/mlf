@@ -624,25 +624,19 @@ crateCases parent = do
  passed "clean and incremental crate compilation equivalence"
 extraCases :: Context -> String -> IO ()
 extraCases c repository = do
- gc <- getEnv "MLF_GC_PREFIX"
- actual <- canonicalPath gc
+ priorGC <- getEnv "MLF_GC_PREFIX"
  let dir = work c
- let bundled = dir ++ "/app/.mlf-build/deps/bdwgc-test-install"
- O.mkdir (O.parent bundled)
- O.run "" ((:) "/bin/ln" ((:) "-s" ((:) actual ((:) bundled []))))
  edit c (\doc -> J.set "executables" (J.set "hello" (J.set "profile" (text "compiler") (J.get "hello" (J.get "executables" doc))) (J.get "executables" doc)) doc)
  parent <- getExecutablePath
- let test = obj ((:) (field "requires" (J.stringArray ((:) "hello" []))) ((:) (field "command" (J.stringArray ((:) parent ((:) "--package-gc-check" ((:) actual ((:) "{bin:hello}" [])))))) []))
+ let test = obj ((:) (field "requires" (J.stringArray ((:) "hello" []))) ((:) (field "command" (J.stringArray ((:) parent ((:) "--package-command-check" ((:) "{bin:hello}" []))))) []))
  edit c (J.set "tests" (obj ((:) (field "gc" test) [])))
  unsetEnv "MLF_GC_PREFIX"
  expect c ((:) "test" []) True ""
- saved <- report c
- H.assert (S.any (\row -> S.elem eqString (actual ++ (if windows c then "/lib/libgc.dll.a" else "/lib/libgc.a")) (J.getStrings "flags" row)) (J.values (J.get "native_inputs" saved))) "checkout collector not used"
- passed "checkout BDWGC discovery and command-test inheritance without an exported prefix"
+ passed "package build and command test succeed without collector environment"
  setEnv "MLF_GC_PREFIX" (dir ++ "/missing prefix")
- expect c ((:) "--gc-prefix" ((:) actual ((:) "test" []))) True ""
- passed "explicit BDWGC prefix overrides the environment and reaches test subprocesses"
- setEnv "MLF_GC_PREFIX" actual
+ expect c ((:) "--gc-prefix" ((:) (dir ++ "/missing prefix") ((:) "test" []))) True ""
+ passed "legacy --gc-prefix option is accepted as a no-op without probing BDWGC"
+ if eqString priorGC "" then unsetEnv "MLF_GC_PREFIX" else setEnv "MLF_GC_PREFIX" priorGC
  edit c (\doc -> J.set "name" (text "mlf-compiler") (J.set "executables" (J.set "emlf" (obj ((:) (field "main" (text "Main.emlf")) [])) (J.get "executables" doc)) doc))
  O.run "" ((:) "/bin/ln" ((:) "-s" ((:) (compiler c) ((:) (exe c (output c ++ "/bin/emlf")) []))))
  let oldBin = dir ++ "/old installation"
@@ -670,15 +664,12 @@ extraCases c repository = do
  unsetEnv "MLF_TEST_OLD_COMPILER_MARKER"
  setEnv "PATH" priorPath
  if eqString priorCompiler "" then unsetEnv "MLF_COMPILER" else setEnv "MLF_COMPILER" priorCompiler
-checkGC :: String -> String -> IO ()
-checkGC expected binary = do
- prefix <- getEnv "MLF_GC_PREFIX"
- actual <- canonicalPath prefix
- H.assert (eqString expected actual) "command test lost selected collector"
+checkPackageCommand :: String -> IO ()
+checkPackageCommand binary = do
  Sys.withScratch (\dir -> do
   code <- O.exec "" ((:) binary []) "" (dir ++ "/out") (dir ++ "/err") 60
   output <- readFile (dir ++ "/out")
-  H.assert (code == 0 && eqString output "Hello, local packages!\n") "collector command test program failed")
+  H.assert (code == 0 && eqString output "Hello, local packages!\n") "package command test program failed")
 
 -- Exercise actual Clang profiling, profile-content invalidation, and isolation
 -- from the other executable and the ordinary cache. No benchmark input is used.
