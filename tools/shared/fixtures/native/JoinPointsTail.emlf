@@ -60,10 +60,123 @@ mutualThree count salt =
       else let next = addInt acc extra in seq next (stepA (subInt n 1) next)
   } in stepA count 0
 
+tailJoinArg n =
+  if eqInt n 0 then 7
+  else tailJoinArg
+    (let {
+      j k =
+        if ltInt k 0 then panic "bad"
+        else if eqInt k 0 then subInt n 1
+        else j (subInt k 1)
+    } in j 1)
+
+p01LeftRight n =
+  subInt (panic "LEFT")
+    (let { loop i = if eqInt i 0 then panic "RIGHT" else loop (subInt i 1) } in loop n)
+
+p01RightLeft n =
+  subInt
+    (let { loop i = if eqInt i 0 then panic "LEFT" else loop (subInt i 1) } in loop n)
+    (panic "RIGHT")
+
+p01OkRight n =
+  subInt
+    (let { loop i = if eqInt i 0 then 5 else loop (subInt i 1) } in loop n)
+    (panic "RIGHT")
+
+p01Diverge n =
+  subInt (panic "LEFT")
+    (let { loop i = loop (addInt i 1) } in loop n)
+
+p02Force n =
+  seq (runST (let { loop i = if eqInt i 0 then stReturn (panic "ST") else loop (subInt i 1) } in loop n)) 7
+
+p02Lazy n =
+  runST (
+    let { loop i = if eqInt i 0 then stReturn (panic "UNUSED") else loop (subInt i 1) } in
+    stBind (loop n) (\_ -> stReturn 42))
+
+p03PureIOSeq n =
+  seq
+    (let {
+      loop i =
+        if eqInt i 0 then panic "IO"
+        else ioBind (newByteArray 1 0) (\_ -> loop (subInt i 1))
+    } in loop n)
+    7
+
+p04MakeST n =
+  let { loop i = if eqInt i 0 then stReturn i else loop (subInt i 1) } in
+  stBind (loop n) (\x -> stReturn (addInt x 1))
+
+p04Unrun n = seq (p04MakeST n) 9
+
+p04RunST n = runST (p04MakeST n)
+
+p05NewArr n =
+  ioBind (newByteArray 1 0) (\_ ->
+    let {
+      loop i =
+        if eqInt i 0 then ioReturn 7
+        else ioBind (newByteArray (subInt 0 1) (panic "INIT")) (\_ -> loop (subInt i 1))
+    } in loop n)
+
+p05PutBytes n =
+  ioBind (newByteArray 2 65) (\arr ->
+    let {
+      loop i =
+        if eqInt i 0 then ioReturn 7
+        else ioBind (putBytes arr 99 (panic "COUNT")) (\_ -> loop (subInt i 1))
+    } in loop n)
+
+p06Small n =
+  ioBind (newByteArray 1 0) (\_ ->
+    let {
+      loop i =
+        if eqInt i 0 then ioReturn 7
+        else
+          seq i
+            (ioBind
+              (if ltInt i 5 then
+                 if eqInt i 3 then newByteArray 1 0
+                 else newByteArray 1 (remInt (addInt i 1) 251)
+               else newByteArray 1 (remInt (addInt i 1) 251))
+              (\_ -> loop (subInt i 1)))
+    } in loop n)
+
+p06Big n =
+  ioBind (newByteArray 1 0) (\_ ->
+    let {
+      loop i =
+        if eqInt i 0 then ioReturn 7
+        else
+          seq i
+            (ioBind
+              (if ltInt i 5 then
+                 if eqInt i 3 then newByteArray 1 0
+                 else newByteArray 1 (remInt (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 i))))))))))))))) 251)
+               else newByteArray 1 (remInt (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 (addInt 1 i))))))))))))))) 251))
+              (\_ -> loop (subInt i 1)))
+    } in loop n)
+
 run mode count salt =
   if eqString mode "either-foldm" then ioReturn (eitherFoldM count salt)
   else if eqString mode "st-mapm" then ioReturn (stMapM count salt)
   else if eqString mode "io-mapm" then ioMapM count salt
+  else if eqString mode "tail-join-arg" then ioReturn (tailJoinArg count)
+  else if eqString mode "p0-1-lr" then ioReturn (p01LeftRight count)
+  else if eqString mode "p0-1-rl" then ioReturn (p01RightLeft count)
+  else if eqString mode "p0-1-ok-right" then ioReturn (p01OkRight count)
+  else if eqString mode "p0-1-diverge" then ioReturn (p01Diverge count)
+  else if eqString mode "p0-2-force" then ioReturn (p02Force count)
+  else if eqString mode "p0-2-lazy" then ioReturn (p02Lazy count)
+  else if eqString mode "p0-3-seq" then ioReturn (p03PureIOSeq count)
+  else if eqString mode "p0-4-unrun" then ioReturn (p04Unrun count)
+  else if eqString mode "p0-4-runst" then ioReturn (p04RunST count)
+  else if eqString mode "p0-5-newarr" then p05NewArr count
+  else if eqString mode "p0-5-putbytes" then p05PutBytes count
+  else if eqString mode "p0-6-small" then p06Small count
+  else if eqString mode "p0-6-big" then p06Big count
   else ioReturn (mutualThree count salt)
 
 main =

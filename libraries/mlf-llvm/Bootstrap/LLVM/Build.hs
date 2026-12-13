@@ -220,6 +220,10 @@ module Bootstrap.LLVM.Build where {
   lookupJoinTarget jid = gets (\state -> case joinStateOf state of {
     JoinState targets _ -> IM.lookup jid targets
   });
+  joinTargetIds :: Output -> IntSet;
+  joinTargetIds state = case joinStateOf state of {
+    JoinState targets _ -> IM.keysSet targets
+  };
   recordJoinIncoming :: Int -> String -> [] String -> Build ();
   recordJoinIncoming jid predBlock argVals =
     updateJoinState (\(JoinState targets incoming) ->

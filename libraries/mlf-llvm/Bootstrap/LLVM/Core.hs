@@ -218,6 +218,34 @@ module Bootstrap.LLVM.Core where {
       _ -> False
     };
 
+  -- True if expr contains a free CJump targeting any join id in targets (respecting shadowing).
+  hasJumpTo :: IntSet -> CoreExpr -> Bool;
+  hasJumpTo targets expr =
+    if IS.null targets then False
+    else let {
+      dropNames ns s = L.foldlStrict (\acc n -> IS.delete (X.nameId n) acc) s ns;
+      go s term =
+        if IS.null s then False
+        else case term of {
+          CJump j args -> IS.member (X.nameId j) s || L.any (go s) args;
+          CLam ps body -> go (dropNames ps s) body;
+          CApp fn args -> go s fn || L.any (go s) args;
+          CLet n rhs body -> go s rhs || go (IS.delete (X.nameId n) s) body;
+          CLetRec defs body ->
+            let { s' = dropNames (L.map L.fst defs) s } in
+            L.any (\((,) _ rhs) -> go s' rhs) defs || go s' body;
+          CJoin _ j ps rhs body ->
+            go (dropNames (L.map L.snd ps) s) rhs || go (IS.delete (X.nameId j) s) body;
+          CJoinRec _ defs body ->
+            let { sBase = dropNames (L.map (\((,,) j _ _) -> j) defs) s } in
+            L.any (\((,,) _ ps rhs) -> go (dropNames (L.map L.snd ps) sBase) rhs) defs || go sBase body;
+          CCase scrut mb alts ->
+            let { s1 = case mb of { Nothing -> s; Just n -> IS.delete (X.nameId n) s } } in
+            go s scrut || L.any (\(CoreAlt pat b) -> go (dropNames (X.patternNames pat) s1) b) alts;
+          _ -> False
+        }
+    } in go targets expr;
+
   remainingCoreSize :: Int -> CoreExpr -> Int;
   remainingCoreSize budget expr =
     if budget < 0 then budget
@@ -444,17 +472,16 @@ module Bootstrap.LLVM.Core where {
         };
       CJoin kind j params rhs body ->
         let {
-          canEnter = eqJoinKind kind ctx || (eqJoinKind kind JoinIO && eqJoinKind ctx JoinPure);
-          outerActive = if eqJoinKind kind ctx then activeJ else IM.empty;
+          canEnter = eqJoinKind kind ctx;
           reps = L.map L.fst params;
           pNames = L.map L.snd params;
           jid = X.nameId j;
           allWithJ = IS.insert jid allJ;
-          bodyActive = IM.insert jid ((,) kind reps) outerActive
+          bodyActive = IM.insert jid ((,) kind reps) activeJ
         } in
         if L.not canEnter
         then Left ("CoreLint: invalid join context for " ++ showInt jid)
-        else case dropJoinIds pNames allJ outerActive of {
+        else case dropJoinIds pNames allJ activeJ of {
           (,) rhsAll rhsActive ->
             case lintExpr rhsAll rhsActive kind rhs of {
               Left err -> Left err;
@@ -463,12 +490,11 @@ module Bootstrap.LLVM.Core where {
         };
       CJoinRec kind defs body ->
         let {
-          canEnter = eqJoinKind kind ctx || (eqJoinKind kind JoinIO && eqJoinKind ctx JoinPure);
-          outerActive = if eqJoinKind kind ctx then activeJ else IM.empty;
+          canEnter = eqJoinKind kind ctx;
           allWithJoins = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (X.nameId j) s) allJ defs;
           activeWithJoins = L.foldlStrict
             (\m ((,,) j ps _) -> IM.insert (X.nameId j) ((,) kind (L.map L.fst ps)) m)
-            outerActive defs;
+            activeJ defs;
           lintDef ((,,) _ ps rhs) =
             case dropJoinIds (L.map L.snd ps) allWithJoins activeWithJoins of {
               (,) rAll rAct -> lintExpr rAll rAct kind rhs
@@ -514,13 +540,17 @@ module Bootstrap.LLVM.Core where {
                 lintExpr (IS.delete k allJ) (IM.delete k activeJ) JoinST next
             } else lintAll (lintExpr allJ IM.empty JoinPure) ((:) fn args);
           (,) (CPrim PIOBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
-            if eqJoinKind ctx JoinIO
-            then case lintExpr allJ IM.empty JoinIO act of {
+            case lintExpr allJ IM.empty JoinPure act of {
               Left err -> Left err;
               Right () ->
-                let { k = X.nameId x } in
-                lintExpr (IS.delete k allJ) (IM.delete k activeJ) JoinIO next
-            } else lintAll (lintExpr allJ IM.empty JoinPure) ((:) fn args);
+                let {
+                  k = X.nameId x;
+                  nextActive =
+                    if eqJoinKind ctx JoinIO && isDirectIOAction act
+                    then IM.delete k activeJ
+                    else IM.empty
+                } in lintExpr (IS.delete k allJ) nextActive JoinIO next
+            };
           _ -> lintAll (lintExpr allJ IM.empty JoinPure) ((:) fn args)
         }
     };
@@ -715,7 +745,7 @@ module Bootstrap.LLVM.Core where {
                 then CApp (CPrim PSTBind) ((:) act ((:) (CLam ((:) x []) (go (IS.delete (X.nameId x) s) next)) []))
                 else term;
               (,) (CPrim PIOBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
-                if eqJoinKind ctx JoinIO
+                if eqJoinKind ctx JoinIO && isDirectIOAction act
                 then CApp (CPrim PIOBind) ((:) act ((:) (CLam ((:) x []) (go (IS.delete (X.nameId x) s) next)) []))
                 else term;
               _ -> term
@@ -805,11 +835,12 @@ module Bootstrap.LLVM.Core where {
               mergeSink (go m JoinPure shad cond)
                 (mergeSink (go m ctx shad y) (go m ctx shad n));
             (,) (CPrim PSTBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
-              mergeSink (go m JoinST shad act)
-                (go (IM.delete (X.nameId x) m) (if eqJoinKind ctx JoinST then JoinST else JoinPure) (IS.insert (X.nameId x) shad) next);
+              let { stCtx = if eqJoinKind ctx JoinST then JoinST else JoinPure } in
+              mergeSink (go m stCtx shad act)
+                (go (IM.delete (X.nameId x) m) stCtx (IS.insert (X.nameId x) shad) next);
             (,) (CPrim PIOBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
               mergeSink (go m JoinPure shad act)
-                (go (IM.delete (X.nameId x) m) (if eqJoinKind ctx JoinIO then JoinIO else JoinPure) (IS.insert (X.nameId x) shad) next);
+                (go (IM.delete (X.nameId x) m) JoinIO (IS.insert (X.nameId x) shad) next);
             _ ->
               L.foldlStrict (\acc a -> mergeSink acc (go m JoinPure shad a)) (go m JoinPure shad fn) args
           }
@@ -941,13 +972,7 @@ module Bootstrap.LLVM.Core where {
                           (,,) n (L.map (\p -> (,) RepPtr p) ps) (rewriteTailToJumps targetCtx tSet b)) pairs
                       } in Just (replaceUniqueCallSite tSet (\callee callArgs -> CJoinRec targetCtx jDefs (CJump callee callArgs)) body')
                     else Nothing
-                } in case tryAt siteCtx of {
-                  Just sunk -> Just sunk;
-                  Nothing ->
-                    if eqJoinKind siteCtx JoinPure && hasIO
-                    then tryAt JoinIO
-                    else Nothing
-                };
+                } in tryAt siteCtx;
               _ -> Nothing
             };
           tryPushUnderLam () =
@@ -964,7 +989,6 @@ module Bootstrap.LLVM.Core where {
                 else Nothing;
               _ -> Nothing
             };
-          hasIO = L.any (\((,) _ rhs) -> containsDirectIOBind rhs) defs;
           fallback () =
             CLetRec (L.map (\((,) n rhs) -> (,) n (visitNonTail rhs)) defs) body';
           trySinkOrPush () =
@@ -980,13 +1004,7 @@ module Bootstrap.LLVM.Core where {
         if insideFn && allLams then
           case tryContify ctx of {
             Just joined -> joined;
-            Nothing ->
-              if eqJoinKind ctx JoinPure && hasIO
-              then case tryContify JoinIO of {
-                Just joinedIO -> joinedIO;
-                Nothing -> trySinkOrPush ()
-              }
-              else trySinkOrPush ()
+            Nothing -> trySinkOrPush ()
           }
         else fallback ();
     CJoin kind j ps rhs body ->
@@ -1014,11 +1032,12 @@ module Bootstrap.LLVM.Core where {
               ((:) (CLam ((:) x []) (contifyCore True JoinST protected next)) []))
           else CApp fn (L.map visitNonTail args);
         (,) (CPrim PIOBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
-          if eqJoinKind ctx JoinIO
-          then CApp (CPrim PIOBind)
-            ((:) (contifyCore True JoinIO protected act)
-              ((:) (CLam ((:) x []) (contifyCore True JoinIO protected next)) []))
-          else CApp fn (L.map visitNonTail args);
+          let {
+            wasDirect = eqJoinKind ctx JoinIO && isDirectIOAction act;
+            act0 = contifyCore True JoinPure protected act;
+            act' = if wasDirect && L.not (isDirectIOAction act0) then act else act0;
+            next' = contifyCore True JoinIO protected next
+          } in CApp (CPrim PIOBind) ((:) act' ((:) (CLam ((:) x []) next') []));
         _ -> CApp (visitNonTail fn) (L.map visitNonTail args)
       };
     _ -> expr
@@ -1912,21 +1931,24 @@ module Bootstrap.LLVM.Core where {
         (,) s1 act' -> (,) s1 (CApp (CPrim PRunST) ((:) act' []))
       };
     CApp (CPrim PSTBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
-      case simplifyCore JoinST seed act of {
+      let { stKind = if eqJoinKind kind JoinST then JoinST else JoinPure } in
+      case simplifyCore stKind seed act of {
         (,) s1 act' ->
-          let { nextKind = if eqJoinKind kind JoinST then JoinST else JoinPure } in
-          case simplifyCore nextKind s1 next of {
+          case simplifyCore stKind s1 next of {
             (,) s2 next' ->
               (,) s2 (CApp (CPrim PSTBind) ((:) act' ((:) (CLam ((:) x []) next') [])))
           }
       };
     CApp (CPrim PIOBind) ((:) act ((:) (CLam ((:) x []) next) [])) ->
+      let { wasDirect = eqJoinKind kind JoinIO && isDirectIOAction act } in
       case simplifyCore JoinPure seed act of {
-        (,) s1 act' ->
-          let { nextKind = if eqJoinKind kind JoinIO then JoinIO else JoinPure } in
-          case simplifyCore nextKind s1 next of {
-            (,) s2 next' ->
-              (,) s2 (CApp (CPrim PIOBind) ((:) act' ((:) (CLam ((:) x []) next') [])))
+        (,) s1 act0 ->
+          case (if wasDirect && L.not (isDirectIOAction act0) then (,) seed act else (,) s1 act0) of {
+            (,) s1' act' ->
+              case simplifyCore JoinIO s1' next of {
+                (,) s2 next' ->
+                  (,) s2 (CApp (CPrim PIOBind) ((:) act' ((:) (CLam ((:) x []) next') [])))
+              }
           }
       };
     CApp fn args ->

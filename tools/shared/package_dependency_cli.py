@@ -711,7 +711,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
     for line in factory.splitlines():
         s = line.strip()
         m_pair = re.match(
-            r'^(%\S+) = call ptr @mlf\.construct\.2\(i64 4, ptr (%\S+|@mlf\.(?:closure|ctor)\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\)|inttoptr \([^)]+\)), ptr (%\S+|@mlf\.(?:closure|ctor)\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\))\)$',
+            r'^(%\S+) = call ptr @mlf\.construct\.2\(i64 4, ptr (%\S+|@mlf\.(?:closure|ctor)\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\)|inttoptr \([^)]+\)), ptr (%\S+|@mlf\.(?:closure|ctor)\.const\.\d+|getelementptr inbounds \(i8, ptr @mlf\.(?:closure|ctor)\.const\.\d+, i64 8\)|inttoptr \([^)]+\))\)$',
             s)
         if m_pair:
             def norm_const(tok):
@@ -825,6 +825,41 @@ def verify_named_hotspot_workers(contract, llvm_text):
     def has_self_musttail(w):
         return bool(re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
 
+    def has_self_joinrec_loop(w):
+        blocks = {}
+        succs = {}
+        cur_blk = None
+        for line in defs[w].splitlines():
+            m_lbl = re.match(r'^([A-Za-z0-9_.]+):', line)
+            if m_lbl:
+                cur_blk = m_lbl.group(1)
+                blocks[cur_blk] = []
+                succs[cur_blk] = set()
+            elif cur_blk is not None:
+                blocks[cur_blk].append(line)
+                for tgt in re.findall(r'label %([A-Za-z0-9_.]+)', line):
+                    succs[cur_blk].add(tgt)
+        for hdr, body_lines in blocks.items():
+            if not re.fullmatch(r'joinrec\.\d+', hdr):
+                continue
+            has_phi = any(
+                '= phi ptr ' in ln and len(re.findall(r'\[[^\]]+\]', ln)) >= 2
+                for ln in body_lines
+            )
+            if not has_phi:
+                continue
+            seen = set()
+            q = list(succs.get(hdr, ()))
+            while q:
+                b = q.pop()
+                if b == hdr:
+                    return True
+                if b in seen or b not in succs:
+                    continue
+                seen.add(b)
+                q.extend(succs[b])
+        return False
+
     required_self_tail = (
         'scanOr', 'scanAnd', 'sumDown',
         'bindLoop', 'doLoop', 'doLocalLoop',
@@ -833,10 +868,10 @@ def verify_named_hotspot_workers(contract, llvm_text):
     self_workers_by_export = {}
     for export_name in required_self_tail:
         workers = reachable_workers_for_export(export_name)
-        self_workers = [w for w in workers if has_self_musttail(w)]
+        self_workers = [w for w in workers if has_self_musttail(w) or has_self_joinrec_loop(w)]
         if not self_workers:
             raise ValueError(
-                f'named export {export_name!r} has no reachable self-musttail worker (reachable={sorted(workers)})')
+                f'named export {export_name!r} has no reachable self-musttail or joinrec loop worker (reachable={sorted(workers)})')
         self_workers_by_export[export_name] = set(self_workers)
     distinct_worker_ids = {w.rsplit('.', 1)[-1] for ws in self_workers_by_export.values() for w in ws}
     if len(distinct_worker_ids) < len(required_self_tail):
