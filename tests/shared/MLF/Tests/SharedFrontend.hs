@@ -2706,7 +2706,7 @@ module MLF.Tests.SharedFrontend where {
       "f n = do\n  ioReturn y\n  where\n    y = n"));
     check "where requires an indented nonempty block" (all (\s -> isLeft (mlfParse s))
       ["f x = x where {}", "f x = x\n  where\ng = 1"]);
-    check "shared equation where remains excluded" (reject "f x = y where { y = x }");
+    check "shared guarded equation with where remains excluded" (reject "f x | True = y where { y = x }\nmain = f 1");
     let { escapes s = do {
       result <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf" (mlfHeader ++ s);
       check ("where scope: " ++ s) (case result of { Left (CompileError ModuleResolution _) -> True; _ -> False })
@@ -2767,9 +2767,9 @@ module MLF.Tests.SharedFrontend where {
       ["let { (a,a) = (1,2) } in a","let { (a,b) = (1,2); a z = z } in b",
        "let { (a,b) = (1,2); (b,c) = (2,3) } in a","let { a :: Int; (b,c) = (1,2) } in b",
        "module M where { (x,y) = (1,2) }"]);
-    check "shared bindings remain named equations" (all reject
+    check "shared local pattern bindings accept let, do-let, and where" (all accept
       ["main = let { (a,b) = (1,2) } in a","main = do { let { (a,b) = (1,2) }; ioReturn a }",
-       "main = [a | let { (a,b) = (1,2) }]"])
+       "main = [a | let { (a,b) = (1,2) }]","main = a where { (a,b) = (1,2) }"])
   };
   mlfRangeChecks = do {
     let { exact elements pattern = mlfInt ("case " ++ elements ++ " of { " ++ pattern ++ " -> 1; _ -> 0 }") 1 };
@@ -5111,6 +5111,134 @@ module MLF.Tests.SharedFrontend where {
       "Main.emlf:2:24: unexpected =; expected )"
       "expression after <- in pattern guard"
   };
+  sharedWhereAndLetPatternChecks :: IO ();
+  sharedWhereAndLetPatternChecks = let {
+    sharedInt label body expected = checkIO label (evaluatesInt body expected);
+    sharedFail label body expected = checkIO label (failsWith body expected);
+    sharedRejected label phase body = do {
+      result <- C.compile "Example.hs" (source body);
+      check label (case result of {
+        Left (CompileError actual _) -> eqString (C.prettyPhase actual) phase;
+        Right _ -> False
+      })
+    };
+    countVarRefs target expression = case expression of {
+      SVar name -> if eqString name target then 1 else 0;
+      SCallSite _ _ inner -> countVarRefs target inner;
+      SLam _ _ inner -> countVarRefs target inner;
+      SApp f a -> countVarRefs target f + countVarRefs target a;
+      SLet _ rhs body -> countVarRefs target rhs + countVarRefs target body;
+      SLetRec defs body ->
+        foldr (\((,,) _ _ rhs) acc -> countVarRefs target rhs + acc) (countVarRefs target body) defs;
+      SCase scrut branches ->
+        foldr (\(SAlternative _ rhs) acc -> countVarRefs target rhs + acc) (countVarRefs target scrut) branches;
+      SAnn inner _ -> countVarRefs target inner;
+      SSignature inner _ -> countVarRefs target inner;
+      SEquations rows -> foldr (\((,) _ rhs) acc -> countVarRefs target rhs + acc) 0 rows;
+      SSharedBind _ a b c d ->
+        countVarRefs target a + countVarRefs target b + countVarRefs target c + countVarRefs target d;
+      _ -> 0
+    };
+    sharedModuleRefs target body = case parse body of {
+      Right (SourceModule _ _ _ _ _ _ _ values _ _ _) ->
+        Just (foldr (\((,,) _ _ rhs) acc -> countVarRefs target rhs + acc) 0 values);
+      Left _ -> Nothing
+    }
+  } in do {
+    -- 1. Function-level and instance-level where in shared-haskell-v1 (braced & layout).
+    sharedInt "shared where braced helpers"
+      "f x = y where { y = twice x; twice a = a + a }\nmain = f 21" 42;
+    sharedInt "shared where layout helpers and local signature"
+      "f x = y\n  where\n    y :: Int\n    y = twice x\n    twice a = a + a\nmain = f 21" 42;
+    sharedInt "shared where nested layout"
+      "f x = a\n  where\n    a = b\n      where\n        b = x + 1\nmain = f 41" 42;
+    sharedInt "shared where mutual recursion"
+      "f n = yes n\n  where\n    yes k = if k == 0 then 42 else no (k - 1)\n    no k = yes k\nmain = f 2" 42;
+    sharedInt "shared where per-equation scope"
+      "f True = y where { y = 2 }\nf False = y where { y = 40 }\nmain = f True + f False" 42;
+    sharedInt "shared where closes implicit case"
+      "y = 40\nf b = case b of\n  True -> y\n  False -> y\n  where\n    y = 2\nmain = f True + f False" 4;
+    sharedInt "shared where after explicit braced case"
+      "y = 40\nf b = case b of { True -> y; False -> y } where { y = 2 }\nmain = f True + f False" 4;
+    sharedInt "shared where closes implicit case inside do"
+      "y = 40\nf b = do\n  a <- [1]\n  case b of\n    True -> [a + y]\n    False -> [a + y]\n  where\n    y = 2\nmain = case f True of { [n] -> n; _ -> 0 }" 3;
+    sharedInt "shared where closes do inside case when aligned with case"
+      "y = 40\nf b = case b of\n  True -> [y]\n  False -> do\n    a <- [1]\n    [a + y]\n  where\n    y = 2\nmain = case f True of { [n] -> n; _ -> 0 }" 2;
+    sharedInt "shared where closes implicit do"
+      "f n = do\n  let k = 2\n  [y + k]\n  where\n    y = n\nmain = case f 40 of { [v] -> v; _ -> 0 }" 42;
+    sharedInt "shared instance method where"
+      "class Twice a where\n  twice :: a -> Int\ninstance Twice Int where\n  twice n = helper n\n    where\n      helper k = k + k\nmain = twice (21 :: Int)" 42;
+    sharedRejected "shared where does not escape sibling equation" "ModuleResolution"
+      "f True = y where { y = 1 }\nf False = y\nmain = f False";
+    sharedRejected "shared where does not escape instance method" "ModuleResolution"
+      "class Test a where { first :: a -> Int; second :: a -> Int }\ninstance Test Int where { first n = y where { y = n }; second n = y }\nmain = second (1 :: Int)";
+    check "shared where rejects empty, dedented, guarded, fixity, and case-branch blocks"
+      (all reject
+        ["f x = x where {}\nmain = f 1",
+         "f x = x\n  where\ng = 1\nmain = f 1",
+         "f x | True = y where { y = x }\nmain = f 1",
+         "f x = x where { infixl 6 <+>; a <+> b = a }\nmain = f 1",
+         "y = 40\nf b = case b of\n  True -> y\n  False -> y where { y = 2 }\nmain = f True",
+         "y = 40\nf b = case b of\n  True -> y\n  False -> y\n    where\n      y = 2\nmain = f True",
+         "y = 40\nf b = case b of { True -> y; False -> y where { y = 2 } }\nmain = f True",
+         "y = 40\nf b c = case b of\n  True -> y\n  False -> case c of\n    True -> y\n    False -> y\n    where\n      y = 2\nmain = f True True",
+         "y = 40\nf b = case b of\n  True -> [y]\n  False -> do\n    a <- [1]\n    [a + y] where { y = 2 }\nmain = case f True of { [n] -> n; _ -> 0 }",
+         "y = 40\nf b = case b of\n  True -> [y]\n  False -> do\n    a <- [1]\n    [a + y]\n    where\n      y = 2\nmain = case f True of { [n] -> n; _ -> 0 }"]);
+
+    -- 2. Lazy + shared let / do-let / where pattern destructuring in shared-haskell-v1.
+    sharedInt "shared let tuple and nested tuple patterns"
+      "main = let ((a, b), (c, d)) = ((10, 20), (10, 2)) in a + b + c + d" 42;
+    sharedInt "shared let single-constructor datatype and as-pattern"
+      "data Box a = Box a\nmain = let w@(Box (a, _)) = Box (40, panic \"unused field\" :: Int) in case w of { Box (x, _) -> if x == a then a + 2 else 0 }" 42;
+    sharedInt "shared let laziness never forces unused RHS"
+      "main = let (a, b) = (panic \"unused rhs\" :: (Int, Int)) in 42" 42;
+    sharedInt "shared let laziness never forces unused wildcard or refutable RHS"
+      "data Maybe2 a = Nothing2 | Just2 a\nmain = let { Just2 x = Nothing2; _ = (panic \"unused wild\" :: Int) } in 42" 42;
+    sharedFail "shared let forcing failed refutable pattern panics lazily"
+      "data Maybe2 a = Nothing2 | Just2 a\nmain = let { Just2 x = Nothing2 } in (x :: Int)"
+      "Irrefutable pattern failed";
+    let {
+      sharingSrc = "makePair n = (n, 2)\nmain = let (a, b) = makePair 40 in a + b"
+    };
+    check "shared let pattern binding references RHS exactly once (single-evaluation sharing)"
+      (case sharedModuleRefs "makePair" sharingSrc of { Just count -> count == 1; Nothing -> False });
+    sharedInt "shared let pattern binding evaluates shared pair correctly" sharingSrc 42;
+    sharedInt "shared let mutual recursion with pattern binding"
+      "main = let { (a, b) = (q, 2); q = 40 } in a + b" 42;
+    sharedInt "shared let self-recursive pair binding"
+      "main = let (x, y) = (42, x) in y" 42;
+    sharedInt "shared let pattern variable signature and polymorphic projection"
+      "main = let { a :: Int; (identity, k) = (\\x -> x, 2); (a, b) = (identity 40, identity True) } in if b then a + k else 0" 42;
+    sharedInt "shared mixed pattern block allows adjacent ordinary signature and pattern signature"
+      "main = let { v :: Int; v = 40; a :: Int; (a, _) = (2, True) } in v + a" 42;
+    sharedInt "shared where pattern binding (braced and layout)"
+      "f n = a + b\n  where\n    (a, b) = (n, 2)\nmain = f 40" 42;
+    sharedInt "shared do-let pattern binding braced, inline-semi, layout, and shadowing"
+      "main = case (do\n  let x = 1\n  let (a, b) = (q, 2)\n      q = 40\n  let (x, y) = (a, b)\n  [x + y]) of { [n] -> n; _ -> 0 }" 42;
+    sharedInt "shared do-let explicit-brace pattern binding"
+      "main = case (do { let { (a, b) = (40, 2) }; [a + b] }) of { [n] -> n; _ -> 0 }" 42;
+    sharedInt "shared do-let lazy refutable pattern unused"
+      "data Maybe2 a = Nothing2 | Just2 a\nmain = case (do { let { Just2 x = Nothing2 }; [42] }) of { [n] -> n; _ -> 0 }" 42;
+    sharedRejected "shared unused pattern binding still typechecked" "Inference"
+      "data Maybe2 a = Nothing2 | Just2 a\nmain = let Just2 _ = True in 7";
+    check "shared local patterns retain dialect boundaries and duplicate checks"
+      (all reject
+        ["(x, y) = (1, 2)\nmain = x",
+         "main = case (do { let (a, b) = (40, 2); [a + b] }) of { [n] -> n; _ -> 0 }",
+         "main = case (do { let x = 1; [x] }) of { [n] -> n; _ -> 0 }",
+         "main = let { (a, a) = (1, 2) } in a",
+         "main = let { (a, b) = (1, 2); a z = z } in b",
+         "main = let { (a, b) = (1, 2); (b, c) = (2, 3) } in a",
+         "main = let { a :: Int; (b, c) = (1, 2) } in b",
+         "main = let { v :: Int; z = 0; v = 42; _ = 1 } in v",
+         "main = let { v :: Int; _ = 1; v = 42 } in v",
+         "main = let { v = 42; _ = 1; v :: Int } in v",
+         "main = let { x :: Int; y :: Int; x = 1; (y, _) = (2, 3) } in x + y",
+         "main = let { (a :: Int) = 42 } in a",
+         "main = let { ~(a :: Int) = 42 } in a",
+         "main = let { w@(a :: Int) = 42 } in w",
+         "data R = R Int\nmain = let { R { f = x } = R 1 } in x"])
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -5118,6 +5246,7 @@ module MLF.Tests.SharedFrontend where {
       mlfMinusChecks;
       mlfWhereChecks;
       mlfPatternChecks;
+      sharedWhereAndLetPatternChecks;
       mlfRangeChecks;
       mlfOperatorChecks;
       mlfOperatorInterfaceChecks;
