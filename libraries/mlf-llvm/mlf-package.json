@@ -30,6 +30,9 @@
       "Bootstrap.LLVM.Result": "Bootstrap/LLVM/Result.hs",
       "Bootstrap.LLVM.Argument": "Bootstrap/LLVM/Argument.hs",
       "Bootstrap.LLVM.LazyProducer": "Bootstrap/LLVM/LazyProducer.hs",
+      "Bootstrap.LLVM.ConstructorFacts": "Bootstrap/LLVM/ConstructorFacts.hs",
+      "Bootstrap.LLVM.ScalarHint": "Bootstrap/LLVM/ScalarHint.hs",
+      "Bootstrap.LLVM.Demand": "Bootstrap/LLVM/Demand.hs",
       "Bootstrap.LLVM.Library": "Bootstrap/LLVM/Library.hs"
     }
   },

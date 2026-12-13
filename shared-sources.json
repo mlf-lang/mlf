@@ -279,8 +279,18 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.LLVM.ConstructorFacts",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/ConstructorFacts.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.LLVM.Core",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Core.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.LLVM.Demand",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Demand.hs",
       "role": "implementation"
     },
     {
@@ -316,6 +326,11 @@
     {
       "module": "Bootstrap.LLVM.Result",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Result.hs",
+      "role": "implementation"
+    },
+    {
+      "module": "Bootstrap.LLVM.ScalarHint",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/ScalarHint.hs",
       "role": "implementation"
     },
     {
