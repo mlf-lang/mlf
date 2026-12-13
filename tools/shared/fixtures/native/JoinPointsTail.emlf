@@ -159,6 +159,21 @@ p06Big n =
               (\_ -> loop (subInt i 1)))
     } in loop n)
 
+bindSinkST n =
+  runST (
+    stBind (stReturn n)
+      (let { loop i = if eqInt i 0 then stReturn 7 else loop (subInt i 1) } in \x -> loop (addInt x 1)))
+
+bindSinkIO n =
+  ioBind (ioReturn n)
+    (let { loop i = if eqInt i 0 then seq i (ioReturn 7) else loop (subInt i 1) } in \x -> loop (addInt x 1))
+
+bindIfST n =
+  runST (
+    stBind
+      (let { loop i = if eqInt i 0 then stReturn 7 else loop (subInt i 1) } in loop n)
+      (if True then (\x -> stReturn x) else (\y -> stReturn 9)))
+
 run mode count salt =
   if eqString mode "either-foldm" then ioReturn (eitherFoldM count salt)
   else if eqString mode "st-mapm" then ioReturn (stMapM count salt)
@@ -177,6 +192,9 @@ run mode count salt =
   else if eqString mode "p0-5-putbytes" then p05PutBytes count
   else if eqString mode "p0-6-small" then p06Small count
   else if eqString mode "p0-6-big" then p06Big count
+  else if eqString mode "bind-sink-st" then ioReturn (bindSinkST count)
+  else if eqString mode "bind-sink-io" then bindSinkIO count
+  else if eqString mode "bind-if-st" then ioReturn (bindIfST count)
   else ioReturn (mutualThree count salt)
 
 main =

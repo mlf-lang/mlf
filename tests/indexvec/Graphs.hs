@@ -2971,6 +2971,75 @@ checkedFallthroughSharingChecks = do
         let ir = unlines (map H.unpack chunks)
          in check ("P1-1 (" ++ tag ++ ") preserves musttail on recursive worker with local JoinRec arg") True
               ("musttail call ptr @mlf.worker.930(" `isInfixOf` ir)
+  -- Non-CLam bind continuations normalized to CLam via trySink or branch folding
+  -- (tested from XErased through CoreLint, linted chains=True, and actual generatePreparedProgram):
+  let genBindCases prog =
+        [ ( "linted-chains",
+            case Codegen.generateCoreLinted Build.NoStaticBindings M.empty "" [] True Codegen.recursiveWorkerAliases True S.empty M.empty M.empty prog of
+              T.Left err -> T.Left err
+              T.Right ((,,,) _ chunks _ _) -> T.Right (unlines (map H.unpack chunks))
+          ),
+          ( "prepared-chains",
+            case Codegen.generatePreparedProgram True S.empty M.empty M.empty prog of
+              T.Left err -> T.Left err
+              T.Right ((,) _ chunks) -> T.Right (unlines (map H.unpack chunks))
+          )
+        ]
+      bindSinkSTProg =
+        T.XEAbs (name 940)
+          (prim T.PRunST
+            [ prim T.PSTBind
+                [ prim T.PSTReturn [var 940],
+                  T.XELetRec
+                    [(name 941,
+                      T.XEAbs (name 942)
+                        (choose (prim T.PEqInt [var 942, T.XEInt 0])
+                          (prim T.PSTReturn [T.XEInt 7])
+                          (T.XEApp (var 941) (prim T.PSubInt [var 942, T.XEInt 1]))))]
+                    (T.XEAbs (name 943) (T.XEApp (var 941) (prim T.PAddInt [var 943, T.XEInt 1])))
+                ]
+            ])
+      bindSinkIOProg =
+        T.XEAbs (name 950)
+          (prim T.PIOBind
+            [ prim T.PIOReturn [var 950],
+              T.XELetRec
+                [(name 951,
+                  T.XEAbs (name 952)
+                    (choose (prim T.PEqInt [var 952, T.XEInt 0])
+                      (prim T.PSeq [var 952, prim T.PIOReturn [T.XEInt 7]])
+                      (T.XEApp (var 951) (prim T.PSubInt [var 952, T.XEInt 1]))))]
+                (T.XEAbs (name 953) (T.XEApp (var 951) (prim T.PAddInt [var 953, T.XEInt 1])))
+            ])
+      bindIfSTProg =
+        T.XEAbs (name 960)
+          (prim T.PRunST
+            [ prim T.PSTBind
+                [ T.XELetRec
+                    [(name 961,
+                      T.XEAbs (name 962)
+                        (choose (prim T.PEqInt [var 962, T.XEInt 0])
+                          (prim T.PSTReturn [T.XEInt 7])
+                          (T.XEApp (var 961) (prim T.PSubInt [var 962, T.XEInt 1]))))]
+                    (T.XEApp (var 961) (var 960)),
+                  choose (T.XEBool True)
+                    (T.XEAbs (name 963) (prim T.PSTReturn [var 963]))
+                    (T.XEAbs (name 964) (prim T.PSTReturn [T.XEInt 9]))
+                ]
+            ])
+  forM_
+    [ ("bind-sink-st", bindSinkSTProg, "joinrec.st."),
+      ("bind-sink-io", bindSinkIOProg, "joinrec.io."),
+      ("bind-if-st", bindIfSTProg, "joinrec.st.")
+    ]
+    $ \(label, prog, needle) -> do
+      let optCore = Core.optimizeCore IntSet.empty (Core.fromErased prog)
+      check (label ++ " passes CoreLint") True
+        (case Core.coreLint optCore of { T.Right () -> True; _ -> False })
+      forM_ (genBindCases prog) $ \(tag, res) ->
+        case res of
+          T.Left err -> fail (label ++ " codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
+          T.Right ir -> check (label ++ " (" ++ tag ++ ") emits " ++ needle) True (needle `isInfixOf` ir)
 
 knownConstructorFoldChecks = do
   let n i = T.XName i "same spelling"
