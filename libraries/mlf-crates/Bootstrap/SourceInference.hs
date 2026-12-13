@@ -585,309 +585,28 @@ module Bootstrap.SourceInference where {
   canonicalFinalSourceObject object = do { prepared <- prepareFinalSourceObject object; snd prepared };
   -- Keep the delayed canonical result attached to the exact admitted object.
   -- The graph is demanded only on the paths that normalize this object.
-  -- Only XThen chains with three or more atoms can change shape. On a
-  -- small unshared tree we can prove both identity and all wire bounds in
-  -- one bounded scan. Shared/deep inputs still use the exact DAG planner.
+  -- Geometry scanning and local proof balancing live in Bootstrap.GroundProofEdit
+  -- so pre-check balancing and canonicalCheckedOpen share one source of truth.
   smallFinalValue :: Wire.Value -> Maybe Bool;
-  smallFinalValue = smallFinalTree False;
-  smallFinalTree = finalTreeGeometry 256;
-  finalTreeGeometry = finalTreeGeometryUsing False;
-  finalTreeGeometryUsing spines depthLimit stored raw =
-    finalTreeBounds depthLimit (\chargeText maxDepth -> finalGeometryUsing spines stored
-      chargeText maxDepth [(,,) 1 False [raw]]);
-  finalCheckedTreeGeometry depthLimit term =
-    finalTreeBounds depthLimit (\chargeText maxDepth -> finalGeometryWalkUsing True True False
-      chargeText maxDepth (GeometryTerm 1 term (GeometryRoots [])));
-  finalTreeBounds depthLimit scan = let {
-    limits = Wire.defaultLimits;
-    -- Bound expanded nodes independently of text bytes. A symbol can occupy
-    -- many bytes while contributing only one node and one symbol.
-    nodes = min 1048576 (min (Wire.maxSymbols limits)
-      (min (Wire.maxNodes limits / 4) (Wire.maxEdges limits / 4)));
-    -- One unit per node and per UTF-8 byte covers at most 32 encoded bytes
-    -- including entry tags and references. Keep the header/padding reserve.
-    work = min (Wire.maxTotalSymbolBytes limits)
-      (min (Wire.maxExpandedWork limits / 4) ((Wire.maxBytes limits - 96) / 32));
-    -- A single large text still goes through the full planner.
-    scalars = min ((nodes - 1) / 4) (Wire.maxSymbolBytes limits / 4);
-    chargeText = \text available -> let { bytes = stringUtf8Length text } in
-        if stringLength text > scalars || bytes > available then Nothing else Just (available - bytes)
-  } in scan chargeText (min depthLimit (Wire.maxDepth limits)) nodes work False;
-  -- Preserve the scalar-weighted budget of the existing task-list entry point.
-  smallFinalTasks pending remaining maxDepth nested = let {
-    chargeText = \text available -> let { count = stringLength text } in
-      if count > available / 4 then Nothing else Just (available - 4 * count)
-  } in finalGeometryTasks chargeText maxDepth pending remaining remaining nested;
-  -- Ground instantiations have a single XThen with two atomic components.
-  -- No template row contains a nested XThen. Charge every logical occurrence
-  -- using the same depth, node, text and UTF-8 limits as the ordinary tree.
-  -- This view comes only from a Fragment's own checked term.
-  applicationGeometry = applicationGeometryUsing False;
-  applicationGeometryUsing spines fields chargeText nodeLimit workLimit = case fields of {
-    [Wire.VNode 1 rows,_,Wire.VInt root] -> let {
-      collect i seen pending = case pending of {
-        [] -> IM.lookup root seen;
-        (:) row rest -> let {
-          save d n w = if n > nodeLimit || w > workLimit then Nothing else
-            let { next = IM.insert i ((,,) d n w) seen } in seq d (seq n (seq w (seq next (collect (i + 1) next rest))))
-        } in case row of {
-          Wire.VNode 87 [] -> save 2 2 2;
-          Wire.VNode 70 [Wire.VNode 31 [Wire.VInt _,Wire.VText hint]] -> case chargeText hint (workLimit - 4) of {
-            Just remaining -> save 3 4 (workLimit - remaining); Nothing -> Nothing
-          };
-          Wire.VNode 81 [Wire.VNode 32 [Wire.VInt _],Wire.VNode 1 []] -> save 3 4 4;
-          Wire.VNode 85 [Wire.VInt _,Wire.VText hint,Wire.VText ty] -> case chargeText hint (workLimit - 12) of {
-            Nothing -> Nothing;
-            Just left -> case chargeText ty left of {
-              Nothing -> Nothing; Just remaining -> save 6 12 (workLimit - remaining)
-            }
-          };
-          Wire.VNode 82 [Wire.VText name,Wire.VNode 1 []] -> if not spines then Nothing else
-            case chargeText name (workLimit - 3) of {
-              Just remaining -> save 2 3 (workLimit - remaining); Nothing -> Nothing
-            };
-          -- A repeated head contributes one application, its complete syntax
-          -- and its UTF-8 names each time. Prove the products fit first.
-          Wire.VNode 88 [Wire.VInt l,Wire.VInt r,Wire.VInt count] -> if not spines || count < 2 then Nothing else
-            case (,) (IM.lookup l seen) (IM.lookup r seen) of {
-              (,) (Just ((,,) ld ln lw)) (Just ((,,) rd rn rw)) ->
-                if count > Wire.maxDepth Wire.defaultLimits - max ld rd ||
-                   count > (nodeLimit - rn) / (1 + ln) || count > (workLimit - rw) / (1 + lw)
-                then Nothing else save (count + max ld rd) (rn + count * (1 + ln)) (rw + count * (1 + lw));
-              _ -> Nothing
-            };
-          Wire.VNode 88 [Wire.VInt l,Wire.VInt r] -> case (,) (IM.lookup l seen) (IM.lookup r seen) of {
-            (,) (Just ((,,) ld ln lw)) (Just ((,,) rd rn rw)) -> save (1 + max ld rd) (1 + ln + rn) (1 + lw + rw);
-            _ -> Nothing
-          };
-          _ -> Nothing
-        }
-      }
-    } in collect 0 IM.empty rows;
-    _ -> Nothing
-  };
-  finalGeometryTasks :: (String -> Int -> Maybe Int) -> Int ->
-    [] ((,,) Int Bool ([] Wire.Value)) -> Int -> Int -> Bool -> Maybe Bool;
-  finalGeometryTasks = finalGeometryWith False;
-  finalGeometryWith = finalGeometryUsing False;
-  -- A cursor points directly into the current constructor's child list.
-  -- Only descending into a nonempty constructor saves its remaining siblings.
-  data GeometryFrame = GeometrySiblings Int Bool ([] Wire.Value) GeometryFrame |
-    GeometryRoots ([] ((,,) Int Bool ([] Wire.Value))) |
-    GeometryTerm Int XTerm GeometryFrame | GeometryProof Int Bool XComputation GeometryFrame |
-    GeometryAfterHead Int XTerm XTerm Int Int GeometryFrame;
-  finalGeometryUsing spines stored chargeText maxDepth roots =
-    finalGeometryWalk spines stored chargeText maxDepth (GeometryRoots roots);
-  -- A positive height also proves that this entire bounded, already-visited
-  -- head is in the comparison grammar. Variable IDs are scalar nodes with
-  -- no geometry cost or demand. Exact hints and constructor names determine
-  -- the UTF-8 and scalar charges. Preserve every Then boundary.
-  geometryHeadHeight term = let {
-    pair a b = if a <= 0 || b <= 0 then 0 else 1 + max a b;
-    proof value = case value of {
-      XThen a b -> pair (proof a) (proof b);
-      XInner (XBottom (XCon _ [])) -> 4;
-      XElim -> 1;
-      _ -> 0
-    };
-    visit value = case value of {
-      XApp a b -> pair (visit a) (visit b);
-      XTypeApp a p -> pair (visit a) (proof p);
-      XVarTerm _ -> 3;
-      _ -> 0
-    }
-  } in visit term;
-  sameGeometryHead first other = let {
-    proof a b = case a of {
-      XThen p q -> case b of { XThen x y -> proof p x && proof q y; _ -> False };
-      XInner (XBottom (XCon name _)) -> case b of {
-        XInner (XBottom (XCon label args)) -> eqString name label && null args;
-        _ -> False
-      };
-      XElim -> case b of { XElim -> True; _ -> False };
-      _ -> False
-    };
-    visit a b = case a of {
-      XApp f x -> case b of { XApp g y -> visit f g && visit x y; _ -> False };
-      XTypeApp f p -> case b of { XTypeApp g q -> visit f g && proof p q; _ -> False };
-      XVarTerm (XName _ hint) -> case b of {
-        XVarTerm (XName _ label) -> eqString hint label; _ -> False
-      };
-      _ -> False
-    }
-  } in visit first other;
-  -- Only the checked tree entry point supplies the additive UTF-8 charge
-  -- that can be replayed. Ordinary wire and diagnostic callbacks run on
-  -- each occurrence exactly as before.
-  finalGeometryWalk = finalGeometryWalkUsing False;
-  finalGeometryWalkUsing repeatHeads spines stored chargeText maxDepth = let {
-    resume pending nodes work nested = case pending of {
-      GeometrySiblings depth parentThen fields rest -> visit depth parentThen fields rest nodes work nested;
-      GeometryRoots roots -> start roots nodes work nested;
-      GeometryTerm depth term rest -> visitTerm depth term rest nodes work nested;
-      GeometryProof depth parentThen proof rest -> visitProof depth parentThen proof rest nodes work nested;
-      GeometryAfterHead depth head tail beforeNodes beforeWork rest -> let {
-        size = beforeNodes - nodes; cost = beforeWork - work;
-        -- Choose the repeat height before resuming. The ordinary walk is a
-        -- tail call even across a long spine of different application heads.
-        height = if size < 8 || size > 96 || cost > 8192 || nodes <= 0 || work <= 0 || depth > maxDepth
-          then 0 else case tail of { XApp _ _ -> geometryHeadHeight head; _ -> 0 };
-        matches height level value n w =
-          if size >= n || cost >= w || level < 1 || level > maxDepth || height > maxDepth - level
-          then visitTerm level value rest n w nested else case value of {
-            XApp next more -> if sameGeometryHead head next then let {
-              nextLevel = level + 1; left = n - 1 - size; available = w - 1 - cost
-            } in seq nextLevel (seq left (seq available (matches height nextLevel more left available)))
-              else visitTerm level value rest n w nested;
-            _ -> visitTerm level value rest n w nested
-          }
-      } in if height <= 0 then visitTerm depth tail rest nodes work nested
-        else matches height depth tail nodes work
-    };
-    start roots nodes work nested = case roots of {
-      [] -> Just nested;
-      (:) ((,,) depth parentThen fields) rest -> visit depth parentThen fields (GeometryRoots rest) nodes work nested
-    };
-    -- This cursor receives the immutable checked term. Off the supported
-    -- path, resume on its exact wire projection with the same remaining
-    -- budgets. Scalar payloads and binder IDs retain ordinary wire demand.
-    visitTerm depth term rest nodes work nested =
-      if nodes <= 0 || work <= 0 || depth > maxDepth then Nothing else let {
-        d = depth + 1; n = nodes - 1; w = work - 1
-      } in case term of {
-        XLet name a b -> seq nested (visit d False [Structure.toXName name]
-          (GeometryTerm d a (GeometryTerm d b rest)) n w nested);
-        XAbs name ty body -> seq nested (visit d False [Structure.toXName name,Structure.toXType ty]
-          (GeometryTerm d body rest) n w nested);
-        XApp a b -> seq nested (visitTerm d a
-          (if repeatHeads then GeometryAfterHead d a b n w rest else GeometryTerm d b rest) n w nested);
-        XTypeApp a proof -> seq nested (visitTerm d a (GeometryProof d False proof rest) n w nested);
-        XVarTerm name -> if nodes >= 4 && work >= 4 && depth >= 0 && maxDepth - depth >= 2
-          then seq stored (seq nested (case name of {
-            XName _ hint -> case chargeText hint (work - 4) of {
-              Nothing -> Nothing; Just available -> resume rest (nodes - 4) available nested
-            }
-          })) else visit depth False [Structure.toXTerm term] rest nodes work nested;
-        _ -> visit depth False [Structure.toXTerm term] rest nodes work nested
-      };
-    -- Then schedules its right proof after its left. Unary proof nodes have
-    -- no siblings. Neither path changes proof grouping or constructs a term.
-    visitProof depth parentThen proof rest nodes work nested =
-      if nodes <= 0 || work <= 0 || depth > maxDepth then Nothing else let {
-        d = depth + 1; n = nodes - 1; w = work - 1;
-        changed = nested || (parentThen && Edit.isComposition proof)
-      } in case proof of {
-        XThen a b -> seq changed (let {
-          ordinary = visitProof d True a (GeometryProof d True b rest) n w changed
-        } in if nodes < 6 || work < 6 || depth < 0 || maxDepth - depth < 4 then ordinary
-          else case a of {
-            -- The guards cover Then, Inner, Bottom, Con, text and list.
-            -- Text must be charged before looking at the list or right proof.
-            XInner (XBottom (XCon name arguments)) -> case chargeText name (work - 5) of {
-              Nothing -> Nothing;
-              Just available -> if available <= 0 then Nothing else case arguments of {
-                [] -> visitProof d True b rest (nodes - 6) (available - 1) changed;
-                _ -> visit (depth + 5) False (map Structure.toXType arguments)
-                  (GeometryProof d True b rest) (nodes - 6) (available - 1) changed
-              }
-            };
-            _ -> ordinary
-          });
-        XInner a -> seq changed (visitProof d False a rest n w changed);
-        XBottom ty -> seq changed (visitBottom d ty rest n w changed);
-        XElim -> seq changed (resume rest n w changed);
-        _ -> visit depth parentThen [Structure.toXComputation proof] rest nodes work nested
-      };
-    -- Con contains a text node and an argument-list node at the same
-    -- depth. Charge the text before examining even the spine of that list.
-    visitBottom depth ty rest nodes work nested =
-      if nodes <= 0 || work <= 0 || depth > maxDepth then Nothing else case ty of {
-        XCon name arguments -> if nodes < 2 || work < 2 || depth >= maxDepth then Nothing
-          else case chargeText name (work - 2) of {
-            Nothing -> Nothing;
-            Just available -> if nodes < 3 || available <= 0 then Nothing
-              else visit (depth + 2) False (map Structure.toXType arguments) rest
-                (nodes - 3) (available - 1) nested
-          };
-        _ -> visit depth False [Structure.toXType ty] rest nodes work nested
-      };
-    visit depth parentThen fields rest nodes work nested = case fields of {
-      [] -> resume rest nodes work nested;
-      (:) value more -> if nodes <= 0 || work <= 0 || depth > maxDepth then Nothing else let {
-        left = nodes - 1; next = work - 1
-      } in case value of {
-        Wire.VText text -> case chargeText text next of {
-          Nothing -> Nothing; Just available -> visit depth parentThen more rest left available nested
-        };
-        Wire.VNode tag children -> if stored && tag == 86 then case applicationGeometryUsing spines children chargeText nodes work of {
-          Just ((,,) height size cost) -> if height > maxDepth - depth + 1 then Nothing
-            else visit depth parentThen more rest (nodes - size) (work - cost) nested;
-          Nothing -> Nothing
-        } else if tag < 0 || tag > 2147483647 then Nothing else let {
-          changed = nested || (parentThen && tag == 58)
-        } in seq changed (case children of {
-          [] -> visit depth parentThen more rest left next changed;
-          _ -> visit (depth + 1) (tag == 58) children (GeometrySiblings depth parentThen more rest) left next changed
-        });
-        _ -> visit depth parentThen more rest left next nested
-      }
-    }
-  } in resume;
-  -- On the certified small domain the only rewriting operation is still the
-  -- same depth-aware XThen forest. Atom heights and child identities are local
-  -- to each computation; header, datatype and unrelated term nodes cannot
-  -- affect any join. Reuse the original tree wherever the forest was unchanged.
+  smallFinalValue = Edit.smallFinalValue;
+  smallFinalTree = Edit.smallFinalTree;
+  finalTreeGeometry = Edit.finalTreeGeometry;
+  finalTreeGeometryUsing = Edit.finalTreeGeometryUsing;
+  finalCheckedTreeGeometry = Edit.finalCheckedTreeGeometry;
+  finalTreeBounds = Edit.finalTreeBounds;
+  smallFinalTasks = Edit.smallFinalTasks;
+  applicationGeometry = Edit.applicationGeometry;
+  applicationGeometryUsing = Edit.applicationGeometryUsing;
+  finalGeometryTasks = Edit.finalGeometryTasks;
+  finalGeometryWith = Edit.finalGeometryWith;
+  finalGeometryUsing = Edit.finalGeometryUsing;
+  finalGeometryWalk = Edit.finalGeometryWalk;
+  finalGeometryWalkUsing = Edit.finalGeometryWalkUsing;
   data FinalSourcePlan = AlreadyNormal | LocalProofs | FullPlan Wire.GraphPlan;
   nestedComposition = Edit.nestedComposition;
-  rewriteProof computation =
-    if not (nestedComposition computation) then Right Nothing else do {
-      graph <- Wire.planGraph Wire.defaultLimits [Structure.toXComputation computation];
-      root <- case Wire.graphRoots graph of {
-        [identity] -> Right identity; _ -> Left "source finalization computation root mismatch"
-      };
-      result <- finalSyntaxRun graph [FinalVisit root (FinalComputation computation)] []
-        (FinalSyntaxState M.empty M.empty 0 0 0);
-      if finalSyntaxUnchanged root result then Right Nothing else mapEither Just (finalSyntaxComputation result)
-    };
+  rewriteProof = Edit.rewriteProof;
   combineEdits = Edit.combineEdits;
-  editItems edit values = editItemsFrom edit values [] False;
-  editItemsFrom edit values acc changed = case values of {
-    [] -> Right (if changed then Just (reverse acc) else Nothing);
-    (:) x xs -> do {
-      replacement <- edit x;
-      case replacement of {
-        Nothing -> editItemsFrom edit xs ((:) x acc) changed;
-        Just new -> editItemsFrom edit xs ((:) new acc) True
-      }
-    }
-  };
-  editBinding ((,,) n ty body) = mapEither (mapOptional (\t -> (,,) n ty t)) (editProofs body);
-  editAlternative (XAlternative pattern body) = mapEither (mapOptional (XAlternative pattern)) (editProofs body);
-  editProofs term = let {
-    pair = \build a b -> do {
-      x <- editProofs a; y <- editProofs b; Right (combineEdits build a b x y)
-    }; one = \build a -> mapEither (mapOptional build) (editProofs a)
-  } in case term of {
-    XAbs n ty b -> one (XAbs n ty) b; XApp a b -> pair XApp a b;
-    XTypeAbs n ty b -> one (XTypeAbs n ty) b;
-    XTypeApp a phi -> do {
-      x <- editProofs a; y <- rewriteProof phi; Right (combineEdits XTypeApp a phi x y)
-    };
-    XLet n a b -> pair (XLet n) a b;
-    XLetRec bs b -> do {
-      x <- editItems editBinding bs; y <- editProofs b; Right (combineEdits XLetRec bs b x y)
-    };
-    XCase a ty bs -> do {
-      x <- editProofs a; y <- editItems editAlternative bs;
-      Right (combineEdits (\t alts -> XCase t ty alts) a bs x y)
-    };
-    XWithData ds b -> one (XWithData ds) b;
-    XProjection _ _ -> Right Nothing;
-    XInstantiationSpine _ _ -> Right Nothing;
-    XVarTerm _ -> Right Nothing; XIntTerm _ -> Right Nothing; XDoubleTerm _ -> Right Nothing;
-    XBoolTerm _ -> Right Nothing; XStringTerm _ -> Right Nothing; XPrimitive _ _ -> Right Nothing;
-    XConstructor _ _ -> Right Nothing
-  };
+  editProofs = Edit.editProofs;
   prepareFinalSourceObject object = prepareSourceUnit (Unit.pending object);
   prepareSourceUnit input = do {
     let { object = Unit.object input; raw = Structure.toRawUnitObject object };
@@ -2374,7 +2093,7 @@ module Bootstrap.SourceInference where {
           then Right object else do {
             let { start = advanceIdentity (Separate.minimumTermIdentity rhs) (-1) };
             (,) scheme replacement <- restoreDictionaryArrows variable bound start labels arrows body;
-            checked <- Open.check (Open.context object) (Open.parameters object)
+            checked <- Inference.checkPrebalanced (Open.context object) (Open.parameters object)
               (XLet binder replacement (XConstructor "()" []));
             ensure (case Open.bindings checked of {
               [(,) n actual] -> X.equalName n binder && Type.alphaEq scheme actual; _ -> False
@@ -2730,7 +2449,7 @@ module Bootstrap.SourceInference where {
     } };
     case compact of {
       Nothing -> Right Nothing;
-      Just ((,,) result body retained) -> case Open.check (Open.context object) (Open.parameters object)
+      Just ((,,) result body retained) -> case Inference.checkPrebalanced (Open.context object) (Open.parameters object)
         (XLet binder body (XConstructor "()" [])) of {
           Left _ -> Right Nothing;
           Right checked -> case Open.bindings checked of {
@@ -2873,7 +2592,7 @@ module Bootstrap.SourceInference where {
           if any (compose contractProtected snd) bindings then Right unchanged else do {
             let { parameters = map (\((,) name c) -> (,) name (contractType c)) bindings };
             required <- Boundary.mergeTypes (append (Open.parameters object) parameters);
-            case Open.check (Open.context object) required (XLetRec definitions (XConstructor "()" [])) of {
+            case Inference.checkPrebalanced (Open.context object) required (XLetRec definitions (XConstructor "()" [])) of {
               Left _ -> Right unchanged;
               Right rewritten -> do {
                 let { types = M.fromList X.compareName (map (\((,,) name ty _) -> (,) name ty) definitions) };
@@ -2903,7 +2622,7 @@ module Bootstrap.SourceInference where {
             Just i -> mapEither contractProtected (checkedBinding checked i)
           }) supports;
           if any (\flag -> flag) flags then unchanged True else do {
-            final <- Open.check (Open.context object) required (XLet binder body (XConstructor "()" []));
+            final <- Inference.checkPrebalanced (Open.context object) required (XLet binder body (XConstructor "()" []));
             ensure (case Open.bindings final of {
               [(,) actual actualType] -> X.equalName actual binder && Type.alphaEq actualType result;
               _ -> False }) "checked evidence adapter type mismatch";

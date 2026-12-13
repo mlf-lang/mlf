@@ -30,6 +30,7 @@ module Bootstrap.InferenceUnit where {
   import qualified Bootstrap.Kinding as Kinding;
   import qualified Bootstrap.SourceEquality as SourceEquality;
   import qualified Bootstrap.OpenFragment as Open;
+  import qualified Bootstrap.GroundProofEdit as Edit;
   import qualified Bootstrap.ImportedRoot as Imported;
   import qualified Bootstrap.X.Pretty as Pretty;
   -- Class translation is a crate query, before the value dependency graph is
@@ -654,7 +655,7 @@ module Bootstrap.InferenceUnit where {
             identity (M.map scoped globals) M.empty serial expected expression
         };
       env <- Open.environmentUsing known declarations;
-      fragment <- Open.check env bindings (XLet (XName count exported) result (XConstructor "()" []));
+      fragment <- checkPrebalanced env bindings (XLet (XName count exported) result (XConstructor "()" []));
       ensure (case Open.bindings fragment of {
         [(,) actual ty] -> eqString (X.nameHint actual) exported && T.alphaEq ty expected; _ -> False
       }) "signed application result type mismatch";
@@ -1961,7 +1962,7 @@ module Bootstrap.InferenceUnit where {
       (,) template solved <- groundCheckBody (groundModuleContextWith localLets datatypes globals source) globals M.empty
         (GroundState 0 IM.empty IM.empty (length parameters + 1)) wanted source;
       implementation <- mapEither (groundAbstract prefix) (groundSealIn (M.fromList T.compareTyVar prefix) solved template);
-      fragment <- Open.check env ps (XLet (XName (length parameters) name) implementation (XConstructor "()" []));
+      fragment <- checkPrebalanced env ps (XLet (XName (length parameters) name) implementation (XConstructor "()" []));
       ensure (case Open.bindings fragment of {
         [(,) actual ty] -> eqString (X.nameHint actual) name && T.alphaEq expected ty; _ -> False
       }) "ground fragment export mismatch";
@@ -2091,7 +2092,7 @@ module Bootstrap.InferenceUnit where {
         Just proof -> Right proof;
         Nothing -> infer
       };
-      fragment <- Open.check env ps (XLet (XName count name) implementation (XConstructor "()" []));
+      fragment <- checkPrebalanced env ps (XLet (XName count name) implementation (XConstructor "()" []));
       ensure (case Open.bindings fragment of {
         [(,) actual ty] -> eqString (X.nameHint actual) name && T.alphaEq expected ty;
         _ -> False
@@ -2168,7 +2169,7 @@ module Bootstrap.InferenceUnit where {
         ensure (M.size globals == length bindings && M.size names == length bindings) "duplicate ground recursive binding";
         (,) reversed _ <- foldM (groundRecursiveBody datatypes globals M.empty)
           ((,) [] (advanceIdentity count (length rows))) rows;
-        fragment <- Open.check env ps (XLetRec (reverse reversed) (XConstructor "()" []));
+        fragment <- checkPrebalanced env ps (XLetRec (reverse reversed) (XConstructor "()" []));
         ensure (eqList (\((,) n ty) ((,) m other) -> X.equalName n m && T.alphaEq ty other)
           memberTypes (Open.bindings fragment)) "ground recursive export mismatch";
         Right fragment
@@ -2701,10 +2702,22 @@ module Bootstrap.InferenceUnit where {
     compiled <- compileGroupBodyWith finish externalTypes lowered;
     checkGroupBody members compiled
   };
+  -- Balance nested XThen proof chains before Open.check on the exact
+  -- geometry-certified domain used by canonicalCheckedOpen. Fall back to
+  -- the original term on any failure so diagnostics stay byte-identical.
+  checkPrebalanced :: Open.Environment -> [] ((,) XName XType) -> XTerm -> Either String Open.Fragment;
+  checkPrebalanced env parameters implementation =
+    case Edit.prebalanceCheckedTerm implementation of {
+      Nothing -> Open.check env parameters implementation;
+      Just balanced -> case Open.check env parameters balanced of {
+        Right checked -> Right checked;
+        Left _ -> Open.check env parameters implementation
+      }
+    };
   checkGroupBody = checkGroupBodyIn Nothing;
   checkGroupBodyIn known members ((,,) declarations parameters implementation) = do {
     env <- Open.environmentUsing known declarations;
-    checked <- Open.check env parameters implementation;
+    checked <- checkPrebalanced env parameters implementation;
     ensure
       (eqList eqString (sortBy compareString (map (\((,) n _) -> X.nameHint n) (Open.bindings checked)))
         (sortBy compareString (map (\((,,) n _ _) -> n) members)))

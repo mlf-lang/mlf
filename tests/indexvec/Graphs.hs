@@ -41,6 +41,7 @@ import qualified Bootstrap.Lexer as Lexer
 import qualified Bootstrap.Parsec as Parsec
 import qualified Bootstrap.Resolved as R
 import qualified Bootstrap.SourceEquality as Equality
+import qualified Bootstrap.GroundProofEdit as Edit
 import qualified Bootstrap.SourceInference as Source
 import qualified Bootstrap.Surface as Surface
 import qualified Bootstrap.QueryGraph as Q
@@ -3243,6 +3244,72 @@ checkedOpenProofGeometryChecks = do
     check "checked open proof keeps canonical bytes" (H.unpack expectedBytes) (H.unpack actualBytes)
     check "checked open proof keeps its logical fingerprint"
       (H.unpack (Open.fingerprint expected)) (H.unpack (Open.fingerprint actual))
+  -- Verify pre-check proof balancing matches canonicalCheckedOpen byte-for-byte
+  -- for ground proofs, mixed proofs under XLetRec/XCase, and preserves exact
+  -- original diagnostics when checking fails.
+  let applyArg label = T.XThen (T.XInner (T.XBottom (T.XCon label []))) T.XElim
+      mixedProof = T.XThen (applyArg "Int") (T.XThen (T.XInner (T.XBottom (T.XVar outer))) (T.XThen T.XElim (applyArg "Bool")))
+      groundRight = T.XThen (applyArg "Int") (T.XThen (applyArg "Bool") (applyArg "Int"))
+      groundScheme = foldr (\i -> T.XForall (T.XTyVar i) T.XBot) int [1,2,3]
+      mixedScheme = foldr (\i -> T.XForall (T.XTyVar i) T.XBot) int [1,2,3]
+      flagDecl = T.DataDecl "Flag" [] [T.ConstructorDecl "Yes" [], T.ConstructorDecl "No" []]
+      caseTerm proof = T.XLet (T.XName 6 "owner") (T.XTypeAbs outer T.XBot
+        (T.XCase (T.XConstructor "Yes" []) int
+          [T.XAlternative (T.XConstructorPattern "Yes" []) (T.XTypeApp (T.XVarTerm seed) proof),
+           T.XAlternative (T.XConstructorPattern "No" []) (T.XIntTerm 0)]))
+        (T.XConstructor "()" [])
+      letRecTerm proof = T.XLetRec [(T.XName 6 "owner", T.XForall outer T.XBot int,
+        T.XTypeAbs outer T.XBot (T.XTypeApp (T.XVarTerm seed) proof))]
+        (T.XConstructor "()" [])
+  flagEnv <- checked (Open.environment [flagDecl])
+  forM_ [("ground-case", groundScheme, caseTerm groundRight),
+         ("ground-letrec", groundScheme, letRecTerm groundRight),
+         ("mixed-case", mixedScheme, caseTerm mixedProof),
+         ("mixed-letrec", mixedScheme, letRecTerm mixedProof)] $ \(label, sc, raw) -> do
+    direct <- checked (Open.check flagEnv [(seed, sc)] raw)
+    expected <- checked (Source.canonicalCheckedOpen direct)
+    prebalanced <- checked (Inference.checkPrebalanced flagEnv [(seed, sc)] raw)
+    check ("prebalanced fragment is already canonical: " ++ label) True
+      (case Edit.prebalanceCheckedTerm (Open.body prebalanced) of T.Nothing -> True; T.Just _ -> False)
+    afterCanonical <- checked (Source.canonicalCheckedOpen prebalanced)
+    expectedBytes <- bytes expected
+    preBytes <- bytes prebalanced
+    afterBytes <- bytes afterCanonical
+    check ("prebalanced fragment matches canonicalCheckedOpen bytes: " ++ label)
+      (H.unpack expectedBytes) (H.unpack preBytes)
+    check ("canonicalCheckedOpen on prebalanced fragment is idempotent: " ++ label)
+      (H.unpack expectedBytes) (H.unpack afterBytes)
+    check ("prebalanced fragment preserves logical fingerprint: " ++ label)
+      (H.unpack (Open.fingerprint expected)) (H.unpack (Open.fingerprint prebalanced))
+  -- Failing check after prebalance must fall back to the original term's exact error.
+  let badRaw = T.XLet (T.XName 6 "owner")
+        (T.XApp (T.XTypeApp (T.XVarTerm seed) groundRight) (T.XIntTerm 1))
+        (T.XConstructor "()" [])
+  check "prebalance failure falls back to exact original Open.check diagnostic"
+    (case Open.check env [(seed, groundScheme)] badRaw of T.Left e -> H.unpack e; T.Right _ -> "unexpected-right")
+    (case Inference.checkPrebalanced env [(seed, groundScheme)] badRaw of T.Left e -> H.unpack e; T.Right _ -> "unexpected-right")
+  -- Cross-check Edit.rewriteProof against Source.finalSyntaxRun on mixed proofs.
+  let crossProofs =
+        [mixedProof,
+         T.XInner mixedProof,
+         T.XOuter (T.XTyVar 9) (T.XThen (T.XBottom (T.XArrow int int)) (T.XThen T.XRefl (T.XHyp (T.XTyVar 9)))),
+         T.XThen (T.XIntro (T.XTyVar 4)) (T.XThen (T.XIntroKind (T.XTyVar 5) T.Star) (T.XThen T.XElim T.XRefl))]
+  forM_ crossProofs $ \phi -> do
+    graph <- checked (W.planGraph W.defaultLimits [Structure.toXComputation phi])
+    root <- case W.graphRoots graph of [r] -> pure r; _ -> fail "expected single proof root"
+    fsRes <- checked (Source.finalSyntaxRun graph [Source.FinalVisit root (Source.FinalComputation phi)] []
+      (Source.FinalSyntaxState M.empty M.empty 0 0 0))
+    fsComp <- if Source.finalSyntaxUnchanged root fsRes then pure Nothing
+      else Just <$> checked (Source.finalSyntaxComputation fsRes)
+    edComp <- case Edit.rewriteProof phi of
+      T.Left e -> fail (H.unpack e)
+      T.Right T.Nothing -> pure Nothing
+      T.Right (T.Just c) -> pure (Just c)
+    let enc Nothing = pure Nothing
+        enc (Just c) = Just . H.unpack <$> (W.encode W.defaultLimits 8 [Structure.toXComputation c] >>= checked >>= Prim.byteArrayDigest)
+    e1 <- enc fsComp
+    e2 <- enc edComp
+    check "Edit.rewriteProof matches Source.finalSyntaxRun identically" e1 e2
 
 -- A checked open fragment with no composable proofs can retain its
 -- original body up to the absolute wire depth and work limits.
@@ -3275,7 +3342,7 @@ openGeometryChecks = do
       payment text rest = let size = Prim.stringUtf8Length text in
         if size > rest then T.Nothing else T.Just (rest - size)
       admission term depth nodes work = case Source.finalGeometryWalk True False payment depth
-        (Source.GeometryTerm 1 term (Source.GeometryRoots [])) nodes work False of
+        (Edit.GeometryTerm 1 term (Edit.GeometryRoots [])) nodes work False of
           T.Nothing -> Nothing
           T.Just changed -> Just changed
       leafProof = proofArgument "λ😀"
@@ -3292,8 +3359,8 @@ openGeometryChecks = do
       cursorPay expected _ available = if available==expected then T.Just available else T.Nothing
       cursorTerm frame budget work depth pay = case Source.finalGeometryWalk True False pay depth
           frame budget work False of { T.Just b -> Just b; T.Nothing -> Nothing }
-      done = Source.GeometryRoots []
-      varFrame = Source.GeometryTerm 1 cursorHint done
+      done = Edit.GeometryRoots []
+      varFrame = Edit.GeometryTerm 1 cursorHint done
       guardedProof = T.XThen (T.XInner (T.XBottom (T.XCon "other" [])))
           (error "cursor forced a proof after exhausting its work")
   check "checked variable charges its name at the original remaining work"
@@ -3303,7 +3370,7 @@ openGeometryChecks = do
      cursorTerm varFrame 3 13 3 (cursorPay 9),
      cursorTerm varFrame 4 13 2 (cursorPay 9)]
   check "ground proof consumes its empty type-list node before the right proof" Nothing
-    (cursorTerm (Source.GeometryProof 1 False guardedProof done) 20 20 5
+    (cursorTerm (Edit.GeometryProof 1 False guardedProof done) 20 20 5
       (\_ w -> if w==15 then T.Just 1 else error "wrong proof text charge"))
 
 protectionChecks = do
@@ -3315,7 +3382,7 @@ protectionChecks = do
       runCost text budget = let bytes = Prim.stringUtf8Length text
         in if bytes > budget then T.Nothing else T.Just (budget-bytes)
       runAdmits term depth nodes work = case Source.finalGeometryWalkUsing True True False
-          runCost depth (Source.GeometryTerm 1 term (Source.GeometryRoots [])) nodes work False of
+          runCost depth (Edit.GeometryTerm 1 term (Edit.GeometryRoots [])) nodes work False of
             T.Just b -> Just b
             T.Nothing -> Nothing
       fourHeads = runTree (replicate 4 runHead)
