@@ -748,12 +748,14 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, 
     rt_dir = work / 'runtime'
     shutil.copytree(root / 'runtime', rt_dir)
     rt_c = rt_dir / 'mlf_runtime.c'
-    rt_text = rt_c.read_text()
+    rt_core = rt_dir / 'mlf_runtime_core.c'
+    rt_target = rt_core if rt_core.exists() else rt_c
+    rt_text = rt_target.read_text()
     read_marker = 'static MlfValue *read_integer(MlfValue *entry) {'
     show_marker = 'int length = snprintf(text, sizeof(text), "%" PRId64, n);'
     ctor_marker = '#define CONSTRUCTED(tag) mlf_bench_constructed_node(tag)'
     if rt_text.count(read_marker) != 1 or rt_text.count(show_marker) != 1 or rt_text.count(ctor_marker) != 1:
-        raise ValueError('expected unique audit markers in mlf_runtime.c')
+        raise ValueError(f'expected unique audit markers in {rt_target.name}')
     rt_text = '#define MLF_ALLOCATION_AUDIT 1\n' + rt_text
     rt_text = rt_text.replace(
         ctor_marker,
@@ -765,7 +767,7 @@ def check_shared_caf_no_duplication(runner, compiler, manager, root, clang, gc, 
     rt_text = rt_text.replace(
         show_marker,
         show_marker + '\n    { const char *p = getenv("MLF_AUDIT_LOG"); if (p) { FILE *f = fopen(p, "a"); if (f) { fprintf(f, "AUDIT_SHOW_INT %s\\n", text); fclose(f); } } }')
-    rt_c.write_text(rt_text)
+    rt_target.write_text(rt_text)
 
     def make_pkg(parent, name, **fields):
         directory = parent / name

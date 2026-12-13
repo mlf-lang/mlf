@@ -15,7 +15,7 @@
 #include <wchar.h>
 #include "mlf_windows_path.h"
 
-static wchar_t *mlf_wide(const char *text) {
+static inline wchar_t *mlf_wide(const char *text) {
     int n = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text,-1,NULL,0);
     if (!n) { errno = EINVAL; return NULL; }
     wchar_t *wide = malloc((size_t)n * sizeof(wchar_t));
@@ -23,7 +23,7 @@ static wchar_t *mlf_wide(const char *text) {
     if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text,-1,wide,n)) { free(wide); return NULL; }
     return wide;
 }
-static char *mlf_utf8(const wchar_t *wide) {
+static inline char *mlf_utf8(const wchar_t *wide) {
     int n = WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,wide,-1,NULL,0,NULL,NULL);
     if (!n) { errno = EINVAL; return NULL; }
     char *text = malloc((size_t)n);
@@ -31,12 +31,12 @@ static char *mlf_utf8(const wchar_t *wide) {
     if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,wide,-1,text,n,NULL,NULL)) { free(text); return NULL; }
     return text;
 }
-static FILE *mlf_windows_fopen(const char *path, const char *mode) {
+static inline FILE *mlf_windows_fopen(const char *path, const char *mode) {
     wchar_t *wide = mlf_wide(path), *p = wide ? mlf_windows_path(wide) : NULL, *m = mlf_wide(mode);
     FILE *result = p && m ? _wfopen(p,m) : NULL;
     free(wide); free(p); free(m); return result;
 }
-static char *mlf_windows_realpath(const char *path, char *unused) {
+static inline char *mlf_windows_realpath(const char *path, char *unused) {
     (void)unused;
     wchar_t *p = mlf_wide(path);
     if (!p) return NULL;
@@ -57,7 +57,7 @@ static char *mlf_windows_realpath(const char *path, char *unused) {
     if (result) for (char *c=result; *c; ++c) if (*c=='\\') *c='/';
     return result;
 }
-static ssize_t mlf_windows_getline(char **line, size_t *capacity, FILE *stream) {
+static inline ssize_t mlf_windows_getline(char **line, size_t *capacity, FILE *stream) {
     size_t n = 0;
     int c;
     while ((c=fgetc(stream)) != EOF) {
@@ -75,7 +75,7 @@ static ssize_t mlf_windows_getline(char **line, size_t *capacity, FILE *stream) 
     (*line)[n]=0;
     return (ssize_t)n;
 }
-static DWORD mlf_windows_attributes(const char *path) {
+static inline DWORD mlf_windows_attributes(const char *path) {
     wchar_t *p=mlf_wide(path);
     DWORD result=p ? GetFileAttributesW(p) : INVALID_FILE_ATTRIBUTES;
     free(p); return result;

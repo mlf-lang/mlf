@@ -227,7 +227,8 @@ def main():
                    'runtime/mlf_process_supervisor.c', 'host/ghc/cbits/host.c'}
         closure.update(k for k in before if k.startswith('runtime/') and k.endswith('.h'))
         if args.suite in {'native', 'native-stack', 'native-unit'}:
-            closure.update(['runtime/mlf_runtime.c', 'tools/shared/fixtures/item4/' +
+            closure.update(['runtime/mlf_runtime.c', 'runtime/mlf_runtime_core.c', 'runtime/mlf_runtime_sys.c',
+                            'tools/shared/fixtures/item4/' +
                             {'native-stack': 'NativeStack.c', 'native-unit': 'NativeUnit.c', 'native': 'NativeIO.c'}[args.suite]])
         else:
             text = (out / 'compile.log').read_text() if (out / 'compile.log').exists() else ''

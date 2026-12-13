@@ -16,6 +16,13 @@ import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_C = ROOT / "runtime/mlf_runtime.c"
+RUNTIME_SPLIT_FILES = (
+    "runtime/mlf_runtime_internal.h",
+    "runtime/mlf_runtime_core.c",
+    "runtime/mlf_runtime_sys.c",
+    "runtime/mlf_runtime_sys_stub.c",
+    "runtime/mlf_process_supervisor.c",
+)
 
 PROFILES = {
     "compact": ["-O2"],
@@ -229,6 +236,8 @@ def resolve_native_flags():
 
 def sanitize_env(profile, overrides=None, strip_gc=False):
     env = os.environ.copy()
+    for key in ("MLF_TEST_EVENTS", "MLF_TEST_EXACT", "MLF_TEST_SUITE", "MLF_TEST_RUN_ID"):
+        env.pop(key, None)
     if strip_gc:
         for key in list(env):
             if key.startswith("GC_"):
@@ -641,6 +650,207 @@ def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     return checks
 
 
+def resolve_archiver(clang):
+    clang_dir = Path(clang).resolve().parent
+    for candidate in (clang_dir / "llvm-ar", shutil.which("llvm-ar"), shutil.which("ar")):
+        if candidate and Path(candidate).is_file():
+            return str(candidate)
+    raise RuntimeError("archiver (llvm-ar or ar) not found")
+
+
+def run_split_archives_case(clang, out_dir, dep_cflags, dep_libs):
+    checks = 0
+    archiver = resolve_archiver(clang)
+    split_dir = out_dir / "split-archives"
+    split_dir.mkdir(parents=True, exist_ok=True)
+    is_darwin = platform.system() == "Darwin"
+
+    def compile_obj(source_rel, obj_path, profile, extra_flags=()):
+        cmd = [
+            clang,
+            *BASE_CFLAGS,
+            *PROFILES[profile],
+            *dep_cflags,
+            *extra_flags,
+            "-c",
+            str(ROOT / source_rel),
+            "-o",
+            str(obj_path),
+        ]
+        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            raise RuntimeError(f"failed to compile {source_rel} ({profile}):\n{res.stderr}")
+        return obj_path
+
+    def make_archive(archive_path, members):
+        if archive_path.exists():
+            archive_path.unlink()
+        cmd = [archiver, "rcs", str(archive_path), *[str(m) for m in members]]
+        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise RuntimeError(f"failed to archive {archive_path.name}:\n{res.stderr}")
+        return archive_path
+
+    def link_with(source_rel, profile, inputs, bin_path):
+        cmd = [
+            clang,
+            *BASE_CFLAGS,
+            *PROFILES[profile],
+            *dep_cflags,
+            str(ROOT / source_rel),
+            *[str(p) for p in inputs],
+            *dep_libs,
+            "-o",
+            str(bin_path),
+        ]
+        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            raise RuntimeError(f"failed to link {bin_path.name} ({profile}):\n{res.stderr}")
+        return bin_path
+
+    for profile in ("compact", "debug", "asan-ubsan"):
+        pdir = split_dir / profile
+        pdir.mkdir(parents=True, exist_ok=True)
+        core_o = compile_obj("runtime/mlf_runtime_core.c", pdir / "core.o", profile)
+        sys_o = compile_obj(
+            "runtime/mlf_runtime_sys.c",
+            pdir / "sys.o",
+            profile,
+            extra_flags=("-DMLF_RUNTIME_EXTERNAL_PROCESS_SUPERVISOR=1",),
+        )
+        sup_o = compile_obj("runtime/mlf_process_supervisor.c", pdir / "supervisor.o", profile)
+        stub_o = compile_obj("runtime/mlf_runtime_sys_stub.c", pdir / "sys_stub.o", profile)
+
+        core_a = make_archive(pdir / "libmlf_runtime_core.a", [core_o])
+        sys_a = make_archive(pdir / "libmlf_runtime_sys.a", [sys_o, sup_o])
+        stub_a = make_archive(pdir / "libmlf_runtime_sys_stub.a", [stub_o])
+
+        full_libs = [core_a, sys_a] if is_darwin else [core_a, sys_a, core_a]
+        stub_libs = [core_a, stub_a] if is_darwin else [core_a, stub_a, core_a]
+
+        full_bin = link_with("tests/native/runtime_split_archives.c", profile, full_libs, pdir / "split_full")
+        work = pdir / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        run_probe(
+            full_bin,
+            ["full-sys", str(work)],
+            profile,
+            expected_code=0,
+            expected_out=(
+                "runtime split archives: core-only checks passed\n"
+                "runtime split archives: full-sys checks passed\n"
+            ),
+            expected_err="",
+        )
+        checks += 1
+
+        async_bin = link_with(
+            "tests/native/async_completion_primitives.c",
+            profile,
+            full_libs,
+            pdir / "async_split",
+        )
+        res = run_probe(
+            async_bin,
+            [],
+            profile,
+            expected_code=0,
+            expected_out="Native completion primitives: 20 checks, 5 callbacks passed.\n",
+            expected_err="",
+        )
+        assert res.returncode == 0
+        checks += 1
+
+        stub_bin = link_with("tests/native/runtime_split_archives.c", profile, stub_libs, pdir / "split_stub")
+        run_probe(
+            stub_bin,
+            ["core-only"],
+            profile,
+            expected_code=0,
+            expected_out="runtime split archives: core-only checks passed\n",
+            expected_err="",
+        )
+        checks += 1
+
+        for mode in ("stub-env", "stub-async", "stub-crc32", "stub-digest"):
+            run_probe(
+                stub_bin,
+                [mode],
+                profile,
+                expected_code=1,
+                expected_out="",
+                expected_err="Runtime: system runtime not linked\n",
+            )
+            checks += 1
+
+        run_probe(
+            stub_bin,
+            ["stub-invalid-action"],
+            profile,
+            expected_code=1,
+            expected_out="",
+            expected_err="Runtime: invalid IO action\n",
+        )
+        checks += 1
+
+        if profile == "compact":
+            ext_sys_o = compile_obj(
+                "runtime/mlf_runtime.c",
+                pdir / "umbrella_ext_sys.o",
+                profile,
+                extra_flags=("-DMLF_RUNTIME_EXTERNAL_SYS=1",),
+            )
+            ext_sys_bin = link_with(
+                "tests/native/runtime_split_archives.c",
+                profile,
+                [ext_sys_o, sys_a],
+                pdir / "umbrella_ext_sys",
+            )
+            work_ext = pdir / "work-ext-sys"
+            work_ext.mkdir(parents=True, exist_ok=True)
+            run_probe(
+                ext_sys_bin,
+                ["full-sys", str(work_ext)],
+                profile,
+                expected_code=0,
+                expected_out=(
+                    "runtime split archives: core-only checks passed\n"
+                    "runtime split archives: full-sys checks passed\n"
+                ),
+                expected_err="",
+            )
+            checks += 1
+
+            ext_sup_o = compile_obj(
+                "runtime/mlf_runtime.c",
+                pdir / "umbrella_ext_sup.o",
+                profile,
+                extra_flags=("-DMLF_RUNTIME_EXTERNAL_PROCESS_SUPERVISOR=1",),
+            )
+            ext_sup_bin = link_with(
+                "tests/native/runtime_split_archives.c",
+                profile,
+                [ext_sup_o, sup_o],
+                pdir / "umbrella_ext_sup",
+            )
+            work_sup = pdir / "work-ext-sup"
+            work_sup.mkdir(parents=True, exist_ok=True)
+            run_probe(
+                ext_sup_bin,
+                ["full-sys", str(work_sup)],
+                profile,
+                expected_code=0,
+                expected_out=(
+                    "runtime split archives: core-only checks passed\n"
+                    "runtime split archives: full-sys checks passed\n"
+                ),
+                expected_err="",
+            )
+            checks += 1
+
+    return checks
+
+
 CASES = [
     (
         "native-runtime/static-roots",
@@ -738,6 +948,14 @@ CASES = [
         "runtime fields: bytes, scalar indices, sharing, order, ABI, and GC passed\n",
         STRING_FIELDS_ERRORS,
     ),
+    (
+        "native-runtime/split-archives",
+        "tests/native/runtime_split_archives.c",
+        ("compact", "debug", "asan-ubsan"),
+        None,
+        None,
+        None,
+    ),
 ]
 
 
@@ -776,6 +994,8 @@ def main():
                 checks = run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs)
             elif case_id == "native-runtime/oldgen":
                 checks = run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs)
+            elif case_id == "native-runtime/split-archives":
+                checks = run_split_archives_case(clang, out_dir, dep_cflags, dep_libs)
             else:
                 checks = run_standard_modes(
                     clang, out_dir, dep_cflags, dep_libs, runtime_objs,
@@ -799,6 +1019,7 @@ def main():
         "clang": clang,
         "clang_sha256": sha256_file(clang),
         "runtime_c_sha256": sha256_file(RUNTIME_C),
+        "runtime_split_sha256": {rel: sha256_file(ROOT / rel) for rel in RUNTIME_SPLIT_FILES},
         "profiles": sorted(needed_profiles),
         "cases": results,
     }

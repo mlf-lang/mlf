@@ -15,6 +15,30 @@ VARIANTS = [('ordinary', []), ('ubsan', ['-fsanitize=undefined','-fno-sanitize-r
 MODES = ('direct', 'curried')
 NUMERIC = [f'{label}-{mode}' for label, _ in VARIANTS for mode in MODES]
 
+def check_host_runtime_equivalence(reference, current_runtime, out, clang, flags, run, require, sha, pins):
+    ref_files={p.name:p for p in sorted(reference.iterdir()) if p.is_file() and p.suffix in ('.c','.h')}
+    cur_files={p.name:p for p in sorted(current_runtime.iterdir()) if p.is_file() and p.suffix in ('.c','.h')}
+    require(set(ref_files)==set(cur_files),'same runtime source closure')
+    require('mlf_integer64.h' in ref_files and 'mlf_runtime.c' in ref_files,'complete runtime entry and integer header')
+    old=ref_files['mlf_integer64.h'].read_text();new=cur_files['mlf_integer64.h'].read_text()
+    require(old.replace('static int mlf_z_fits_u64','static inline int mlf_z_fits_u64')==new,'only compatibility-header linkage annotation changed')
+    for name,ref_path in ref_files.items():
+        pins[str(ref_path)]=sha(ref_path)
+        if name!='mlf_integer64.h':
+            require(ref_path.read_bytes()==cur_files[name].read_bytes(),'same runtime source body: '+name)
+    base_common=[clang,'-O2','-std=c11','-Wall','-Wextra','-Werror',*flags]
+    shadow=out/'equivalence'
+    for label,src_files in [('old',ref_files),('new',cur_files)]:
+        if shadow.exists(): shutil.rmtree(shadow)
+        shadow.mkdir()
+        for name,src_path in src_files.items(): shutil.copy2(src_path,shadow/name)
+        tu=shadow/'mlf_runtime.c'
+        side_common=[*base_common,'-I'+str(shadow)]
+        run(label+'-preprocess',[*side_common,'-E','-P',tu,'-o',out/(label+'.i')])
+        run(label+'-object',[*side_common,'-c',tu,'-o',out/(label+'.o')])
+    for suffix in ['.i','.o']:
+        require((out/('old'+suffix)).read_bytes()==(out/('new'+suffix)).read_bytes(),'host active runtime bytes unchanged '+suffix)
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     listing = '--framework-list' in sys.argv[1:]
@@ -50,9 +74,16 @@ def main():
     save()
     try:
         with H.SerialLock(ROOT/'.mlf-build'):
-            runtime=(ROOT/'runtime/mlf_runtime.c').read_text();needle='#include "mlf_integer64.h"'
+            core_path=ROOT/'runtime/mlf_runtime_core.c'
+            runtime=(core_path if core_path.exists() else ROOT/'runtime/mlf_runtime.c').read_text();needle='#include "mlf_integer64.h"'
             H.require(runtime.count(needle)==1,'one integer-width boundary')
-            forced=out/'llp64-runtime.c';forced.write_text(runtime.replace(needle,'#undef LONG_MAX\n#define LONG_MAX 2147483647L\n'+needle))
+            patched=runtime.replace(needle,'#undef LONG_MAX\n#define LONG_MAX 2147483647L\n'+needle)
+            forced=out/'llp64-runtime.c'
+            if core_path.exists():
+                (out/'llp64-runtime-core.c').write_text(patched)
+                forced.write_text('#define MLF_RUNTIME_SINGLE_TU 1\n#include "llp64-runtime-core.c"\nvoid mlf_require_runtime_v9_abi(void) {}\n#include "mlf_runtime_sys.c"\n')
+            else:
+                forced.write_text(patched)
             # Only the conditional adapter branch is forced; all production
             # runtime statements and the shared Windows numeric controls remain.
             probe=out/'width-probe.c'
@@ -85,18 +116,9 @@ def main():
                         H.require((out/name/'stdout').read_bytes()==expected and not (out/name/'stderr').read_bytes(),'LLP64 adapter raw numeric output '+name)
                         record['checks'].append(name);save()
             if EQUIVALENCE in planned:
-                reference=args.reference_runtime.resolve();old=(reference/'mlf_integer64.h').read_text();new=(ROOT/'runtime/mlf_integer64.h').read_text()
-                H.require(old.replace('static int mlf_z_fits_u64','static inline int mlf_z_fits_u64')==new,'only compatibility-header linkage annotation changed')
-                H.require((reference/'mlf_runtime.c').read_bytes()==(ROOT/'runtime/mlf_runtime.c').read_bytes(),'same runtime C body')
-                shadow=out/'equivalence';shadow.mkdir();(shadow/'runtime.c').write_text(runtime)
-                for label,header in [('old',old),('new',new)]:
-                    (shadow/'mlf_integer64.h').write_text(header)
-                    run(label+'-preprocess',[*common,'-E','-P',shadow/'runtime.c','-o',out/(label+'.i')])
-                    run(label+'-object',[*common,'-c',shadow/'runtime.c','-o',out/(label+'.o')])
-                for suffix in ['.i','.o']:H.require((out/('old'+suffix)).read_bytes()==(out/('new'+suffix)).read_bytes(),'host active runtime bytes unchanged '+suffix)
+                check_host_runtime_equivalence(args.reference_runtime.resolve(), ROOT/'runtime', out, clang, flags, run, H.require, H.sha, pins)
                 record['host_runtime_byte_equivalent']=True
                 record['checks'].append(EQUIVALENCE)
-                pins[str(reference/'mlf_integer64.h')]=H.sha(reference/'mlf_integer64.h')
             H.check_pins(pins);H.require(H.authenticate(producer,source)==auth,'producer unchanged');record['complete']=True
     except BaseException as error:record['error']=repr(error);raise
     finally:save()

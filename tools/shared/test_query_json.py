@@ -70,8 +70,9 @@ def main():
         record['native_configuration'] = native
         sources = [HOST, TEMPLATE, SOURCE, Path(__file__).resolve(), receipt,
                    ROOT / 'tools/shared/test_direct.py', ROOT / 'tools/shared/default_stdlib.py',
-                   ROOT / 'host/ghc/cbits/host.c', ROOT / 'runtime/mlf_process_supervisor.c',
-                   ROOT / 'runtime/mlf_runtime.c', *sorted((ROOT / 'runtime').glob('*.h')),
+                   ROOT / 'host/ghc/cbits/host.c',
+                   *sorted((ROOT / 'runtime').glob('*.c')),
+                   *sorted((ROOT / 'runtime').glob('*.h')),
                    Path(sys.executable).resolve(), Path(producer['ghc']['path']),
                    Path(producer['cc']['path']), Path(native['clang'])]
         sources += [Path(x) for x in native['link_args'] if Path(x).is_absolute()]

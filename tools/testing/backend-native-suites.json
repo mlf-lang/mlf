@@ -128,7 +128,8 @@
       "native-runtime/byte-array-equal",
       "native-runtime/utf8-length",
       "native-runtime/string-concat",
-      "native-runtime/string-fields"
+      "native-runtime/string-fields",
+      "native-runtime/split-archives"
     ],
     "exact": true
   },

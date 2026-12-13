@@ -227,6 +227,8 @@ class DriverCacheKeyTests(unittest.TestCase):
         }) + '\n')
         self.write_repo('libraries/mlf-leaf/Leaf.hs', 'module Leaf where\n')
         self.write_repo('runtime/mlf_runtime.c', 'int mlf_runtime(void) { return 0; }\n')
+        self.write_repo('runtime/mlf_runtime_core.c', 'int mlf_core(void) { return 0; }\n')
+        self.write_repo('runtime/mlf_runtime_sys.c', 'int mlf_sys(void) { return 0; }\n')
         self.write_repo('runtime/mlf_runtime.h', '#define MLF_RT 1\n')
         self.write_repo('tests/native/native_trace.c', 'int mlf_trace(void) { return 0; }\n')
         self.write_repo('tools/release/native-environment.sh', '#!/bin/sh\n')
@@ -303,6 +305,8 @@ class DriverCacheKeyTests(unittest.TestCase):
             ('manifest', lambda: self.write_repo('bootstrap/mlf-package.json',
                 (self.repo / 'bootstrap/mlf-package.json').read_text() + '\n')),
             ('runtime-c', lambda: self.write_repo('runtime/mlf_runtime.c', 'int mlf_runtime(void) { return 1; }\n')),
+            ('runtime-core-c', lambda: self.write_repo('runtime/mlf_runtime_core.c', 'int mlf_core(void) { return 1; }\n')),
+            ('runtime-sys-c', lambda: self.write_repo('runtime/mlf_runtime_sys.c', 'int mlf_sys(void) { return 1; }\n')),
             ('runtime-h', lambda: self.write_repo('runtime/mlf_runtime.h', '#define MLF_RT 2\n')),
             ('trace-c', lambda: self.write_repo('tests/native/native_trace.c', 'int mlf_trace(void) { return 1; }\n')),
             ('env-script', lambda: self.write_repo('tools/release/native-environment.sh', '#!/bin/sh\n# edit\n')),

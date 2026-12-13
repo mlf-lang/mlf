@@ -140,6 +140,10 @@ def driver_source_files(root):
         rel, h = repo_file(root, root / fixed)
         files[rel] = h
     runtime_dir = canonical(root / 'runtime')
+    runtime_sources = sorted(runtime_dir.glob('*.c'))
+    for source in runtime_sources:
+        rel, h = repo_file(root, source)
+        files[rel] = h
     headers = sorted(runtime_dir.glob('*.h'))
     require(headers, 'missing runtime C headers')
     for header in headers:

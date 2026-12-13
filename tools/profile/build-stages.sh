@@ -14,7 +14,8 @@ mkdir -p "$out/runtime"
 out=$(cd "$out" && pwd)
 # Include a frozen production runtime, and bind every included file in the
 # package build report. The diagnostic intercepts stderr phase markers only.
-cp "$root/runtime/mlf_runtime.c" "$out/runtime/base_runtime.c"
+cp "$root/runtime/"*.c "$out/runtime/"
+mv "$out/runtime/mlf_runtime.c" "$out/runtime/base_runtime.c"
 cp "$root/runtime/"*.h "$out/runtime/"
 sed 's/#include "mlf_runtime.c"/#include "base_runtime.c"/' "$root/tools/profile/runtime.c" > "$out/runtime/mlf_runtime.c"
 "$MLF_PACKAGE_MANAGER" --manifest "$root/tools/profile/mlf-package.json" \
