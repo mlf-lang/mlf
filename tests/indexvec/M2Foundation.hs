@@ -449,6 +449,17 @@ demandCounterexampleChecks = do
   check "ReturnCpr: non-productive sub-cycle rejected as CprTop"
     "CprTop" (showReturnCpr (D.wdReturn dCyc))
 
+  -- Size cap guard (mirrors legacy Result.hs:200, 471): >512-node function body
+  -- must be rejected as CprTop so huge functions never duplicate CPR bodies.
+  let buildBigSpine 0 leaf = leaf
+      buildBigSpine k leaf =
+        T.XELet (name (8000 + k) "t") (prim T.PAddInt [T.XEVar x, T.XEInt k]) (buildBigSpine (k - 1) leaf)
+      bigBody = buildBigSpine 150 (ctorApp "Pair" [T.XEVar x, T.XEVar x])
+      bigProg = T.XELet fn (T.XEAbs x bigBody) (T.XEVar fn)
+      dBig = lookupDemand fn bigProg D.PureValue CF.emptyFacts IM.empty
+  check "ReturnCpr: >512-node function body rejected as CprTop"
+    "CprTop" (showReturnCpr (D.wdReturn dBig))
+
   -- Iron Law 1: Locked worker (kernelIds U excluded) is excluded by planPrivateUnbox.
   let fsPair = A.analyzeWithDirect IS.empty IS.empty families IM.empty retPairProg
       fPair = M.get O.compareName fn fsPair
@@ -723,6 +734,56 @@ workerWrapperAndCoreDemandChecks = do
     (case WW.matchStrictWrapperErased wrappers (T.XEApp (T.XEApp (T.XEVar wStrict) (T.XEVar a)) (T.XEVar q)) of
        Just sc -> H.unpack (WW.sccConstructor sc) == "StrictPair"
        Nothing -> False)
+
+  -- 6. Bug A regression: D2 !Double !Double ProdUnpack with HintDouble lowers
+  -- FStrict fields to [Core.RepF64, Core.RepF64], while polymorphic/non-Double
+  -- fields stay Core.RepPtr.
+  let csD2 = M.fromList H.v_compareString [("D2", (80, 2))]
+      famD2 = Codegen.familyExhaustiveness [["D2"]]
+      fnD2 = name 700 "stepD2"
+      pD2 = name 701 "acc"
+      f0 = name 702 "d0"
+      f1 = name 703 "d1"
+      d2Facts = CF.fromFrontendMetadata csD2 [("D2", [True, True], "Mod:$strict$D2")] []
+      d2Body =
+        T.XECase (T.XEVar pD2)
+          [ T.XErasedAlternative (T.XConstructorPattern "D2" [Just f0, Just f1])
+              (T.XEApp (T.XEApp (T.XEConstructor "D2")
+                 (prim T.PAddDouble [T.XEVar f0, T.XEDouble 1.0]))
+                 (prim T.PAddDouble [T.XEVar f1, T.XEDouble 2.0]))
+          ]
+      d2Prog = T.XELet fnD2 (T.XEAbs pD2 d2Body) (T.XEVar fnD2)
+      fsD2 = A.analyzeWithDirect IS.empty IS.empty famD2 IM.empty d2Prog
+      hintsBothDouble = IM.fromList [(702, SH.HintDouble), (703, SH.HintDouble)]
+      d2PlanDouble =
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty hintsBothDouble)
+          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty IM.empty fsD2 d2Prog
+      d2PlanPoly =
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty)
+          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty IM.empty fsD2 d2Prog
+      d2ParamReps plan =
+        case WW.lookupWorkerSpec plan fnD2 of
+          Just spec ->
+            case WW.wsParams spec of
+              [WW.ParamUnboxedProd _ _ _ flds] -> map (\(_, _, r) -> H.unpack (Core.coreRepLlvmType r)) flds
+              _ -> []
+          Nothing -> []
+      d2PolyBody =
+        T.XECase (T.XEVar pD2)
+          [ T.XErasedAlternative (T.XConstructorPattern "D2" [Just f0, Just f1])
+              (T.XEApp (T.XEApp (T.XEConstructor "D2") (T.XEVar f1)) (T.XEVar f0))
+          ]
+      d2PolyProg = T.XELet fnD2 (T.XEAbs pD2 d2PolyBody) (T.XEVar fnD2)
+      fsD2Poly = A.analyzeWithDirect IS.empty IS.empty famD2 IM.empty d2PolyProg
+      d2PlanStrictPoly =
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty)
+          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty IM.empty fsD2Poly d2PolyProg
+  check "Bug A: D2 !Double !Double ProdUnpack unboxes both FStrict fields to RepF64"
+    ["double", "double"] (d2ParamReps d2PlanDouble)
+  check "Bug A: D2 with PAddDouble infers RepF64 even without pre-erasure hints"
+    ["double", "double"] (d2ParamReps d2PlanPoly)
+  check "Bug A: polymorphic D2 !a !b without HintDouble stays RepPtr"
+    ["ptr", "ptr"] (d2ParamReps d2PlanStrictPoly)
 
 run :: IO ()
 run = do

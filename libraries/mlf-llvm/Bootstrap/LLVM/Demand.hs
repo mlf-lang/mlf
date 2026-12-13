@@ -10,6 +10,7 @@ module Bootstrap.LLVM.Demand
    wdArgs, wdOrderedPrefix, wdComplete, wdReturn,
    orderedDemandIn, orderedDemandInWithWrappers, orderedDemandCore,
    analyzeWorkerDemands, analyzeWorkerDemandsWithCore,
+   prodCaseFieldBinders,
    callSiteEvalPlan, planPrivateUnbox, maxProdUnpackArity, maxUnboxedRegisters) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -754,6 +755,18 @@ module Bootstrap.LLVM.Demand
       _ -> Nothing
     };
 
+  -- Return the field binders of a dominating single-product case scrutinizing
+  -- parameter `target` so WorkerWrapper can assign unboxed Core.RepF64 to
+  -- proven FStrict Double fields without modifying FieldDemand or Codegen.hs.
+  prodCaseFieldBinders :: Map String ((,) Int Int) ->
+                          Map String ((,) Int Int) ->
+                          Int -> XErased -> Maybe ([] (Maybe XName));
+  prodCaseFieldBinders constructors families target expr =
+    case findDominatingProdCase constructors families target expr of {
+      Just (ProdCaseSite _ fields _) -> Just fields;
+      Nothing -> Nothing
+    };
+
   -- Leading contiguous prefix of `names` that belong exclusively to `fieldIds`.
   -- Stops immediately at any outer parameter, capture, or local variable so
   -- field strictness can never overtake an earlier force or panic barrier.
@@ -1361,7 +1374,9 @@ module Bootstrap.LLVM.Demand
                scanned =
                  case M.lookup O.compareName name baseMap of {
                    Just (Just (WorkerBase _ _ _ prefixIds)) ->
-                     case IM.lookup nid coreBodies of {
+                     if O.remainingSize 512 (A.functionBody f) < 0
+                     then Nothing
+                     else case IM.lookup nid coreBodies of {
                        Just coreBody ->
                          scanReturnCprCore constructors families hints ctorFacts wrappers fs IS.empty prefixIds coreBody;
                        Nothing ->

@@ -246,8 +246,10 @@ module Bootstrap.LLVM.WorkerWrapper
     then ParamBoxedStrict idx p
     else ParamBoxedLazy idx p;
 
-  lowerPrivateParam :: IntSet -> Int -> XName -> D.ArgDemand -> ParamLowering;
-  lowerPrivateParam doubleIdxSet idx p demand =
+  lowerPrivateParam :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+                       IntMap SH.ScalarHint -> XErased -> IntSet ->
+                       Int -> XName -> D.ArgDemand -> ParamLowering;
+  lowerPrivateParam constructors families hints body doubleIdxSet idx p demand =
     case demand of {
       D.Abs -> ParamAbsent idx p;
       D.Lazy -> ParamBoxedLazy idx p;
@@ -257,13 +259,26 @@ module Bootstrap.LLVM.WorkerWrapper
         else ParamBoxedStrict idx p;
       D.ProdUnpack ctor fieldDemands ->
         let {
+          fieldBinders =
+            case D.prodCaseFieldBinders constructors families (O.nameId p) body of {
+              Just bs -> bs;
+              Nothing -> []
+            };
+          isStrictDoubleField fidx =
+            case L.at fidx fieldBinders of {
+              Just (Just fn) -> SH.canUnboxDoubleParam hints True (O.nameId fn);
+              _ -> False
+            };
           activeFields =
             L.mapMaybe
               (\((,) fidx fd) ->
                  case fd of {
                    D.FAbs -> Nothing;
                    D.FLazy -> Just ((,,) fidx D.FLazy Core.RepPtr);
-                   D.FStrict -> Just ((,,) fidx D.FStrict Core.RepPtr)
+                   D.FStrict ->
+                     if isStrictDoubleField fidx
+                     then Just ((,,) fidx D.FStrict Core.RepF64)
+                     else Just ((,,) fidx D.FStrict Core.RepPtr)
                  })
               (L.zip (L.range 0 (L.length fieldDemands - 1)) fieldDemands)
         } in ParamUnboxedProd idx p ctor activeFields
@@ -360,7 +375,7 @@ module Bootstrap.LLVM.WorkerWrapper
                doubleSet = IS.fromList doubleIndices;
                loweredParams =
                  L.zipWith
-                   (\((,) idx p) ad -> lowerPrivateParam doubleSet idx p ad)
+                   (\((,) idx p) ad -> lowerPrivateParam constructors families hints body doubleSet idx p ad)
                    indexedParams
                    argDemands;
                reps = flattenParamReps loweredParams;
