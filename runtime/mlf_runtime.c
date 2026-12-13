@@ -153,15 +153,20 @@ static void raw_free(void *memory) { free(memory); }
 static void *old_gmp_malloc(size_t size) {
     void *memory = raw_malloc(size);
     if (!memory) abort();
+    old_external_add(size);
     return memory;
 }
 static void *old_gmp_realloc(void *memory, size_t old_size, size_t size) {
-    (void)old_size;
     void *result = raw_realloc(memory, size);
     if (!result) abort();
+    if (size > old_size) old_external_add(size - old_size);
+    else if (old_size > size) old_external_sub(old_size - size);
     return result;
 }
-static void old_gmp_free(void *memory, size_t size) { (void)size; raw_free(memory); }
+static void old_gmp_free(void *memory, size_t size) {
+    old_external_sub(size);
+    raw_free(memory);
+}
 static void *gc_integer_malloc(size_t size) {
     void *memory = GC_MALLOC_ATOMIC(size ? size : 1);
     if (!memory) abort();
@@ -2369,7 +2374,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     if (suppress_major) return;
 
     if (oldgen_enabled) {
-        if (old_major_gc_pending || old_bytes_since_gc >= old_next_gc_bytes) {
+        if (old_major_gc_pending || old_bytes_since_gc >= old_next_gc_bytes || old_external_due()) {
             double m0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
             old_collect_internal();
             if (nursery_stats_enabled) {
@@ -3153,6 +3158,20 @@ MlfValue *mlf_integer(const char *decimal) {
     return fixed_integer(integer_bits(negative ? UINT64_C(0) - bits : bits));
 }
 
+static void register_big_integer(MlfObj *result) {
+    if (!oldgen_enabled) return;
+    old_register_finalizer(result);
+    if (MLF_UNLIKELY(old_external_due())) {
+        if (!old_in_gc && !old_in_nursery_gc && !old_suppress_direct_gc) {
+            MLF_KEEP_ALIVE(result);
+            if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
+            old_collect_internal();
+        } else {
+            old_major_gc_pending = 1;
+        }
+    }
+}
+
 static MlfValue *big_integer(const char *decimal) {
     char *end;
     errno = 0;
@@ -3161,7 +3180,7 @@ static MlfValue *big_integer(const char *decimal) {
     MlfObj *result = value(BIG_INTEGER);
     mpz_init(result->as.integer);
     if (mpz_set_str(result->as.integer, decimal, 10)) fail("invalid integer literal");
-    if (oldgen_enabled) old_register_finalizer(result);
+    register_big_integer(result);
 
     return mlf_tag_whnf(result);
 }
@@ -3579,7 +3598,7 @@ static MlfValue *compact_big_integer(MlfObj *result) {
             return small(n);
         }
     }
-    if (oldgen_enabled) old_register_finalizer(result);
+    register_big_integer(result);
 
     return mlf_tag_whnf(result);
 }
@@ -3688,7 +3707,7 @@ static MlfValue *int_to_integer(MlfValue *entry) {
     if (small_integer(entry)) return entry;
     MlfObj *result = value(BIG_INTEGER);
     mpz_init_set_si(result->as.integer,mlf_untag(entry)->as.fixed_integer);
-    if (oldgen_enabled) old_register_finalizer(result);
+    register_big_integer(result);
     return mlf_tag_whnf(result);
 }
 static MlfValue *integer_to_int(MlfValue *entry) {

@@ -838,7 +838,53 @@ static MLF_NOINLINE void test_verify_poison_and_prot_none(void) {
  * Entrypoint (also supports --stats-multi and --stats-zero-gc for native.py)
  * ============================================================================ */
 
-MLF_NO_ASAN int main(int argc, char **argv) {
+MLF_NO_ASAN static MLF_NOINLINE void test_external_bytes_accounting(void) {
+    printf("[9] Testing exact external byte accounting, saturation, and adaptive watermark...\n");
+    size_t saved_floor = old_external_floor_bytes;
+    size_t saved_next = old_external_next_gc_bytes;
+
+    /* 1. Saturation overflow and underflow guards */
+    assert(old_external_live() == 0u);
+    old_external_add(SIZE_MAX);
+    assert(old_external_live() == SIZE_MAX);
+    old_external_add(4096u);
+    assert(old_external_live() == SIZE_MAX);
+    old_external_sub(SIZE_MAX);
+    assert(old_external_live() == 0u);
+    old_external_sub(1024u);
+    assert(old_external_live() == 0u);
+
+    /* 2. Adaptive watermark rises above surviving external bytes (no GC thrash!) */
+    old_external_floor_bytes = 1u * 1024u * 1024u;
+    old_update_external_watermark(1u);
+    assert(old_external_next_gc_bytes == 1u * 1024u * 1024u);
+
+    old_external_add(4u * 1024u * 1024u);
+    assert(old_external_due() == 1);
+    clean_collect();
+    /* 4 MiB survived -> next trigger must advance to >= 8 MiB (live + max(floor, live/div)) */
+    assert(old_external_live() == 4u * 1024u * 1024u);
+    assert(old_external_next_gc_bytes >= 8u * 1024u * 1024u);
+    assert(old_external_due() == 0);
+
+    uint64_t majors_before = old_stats.major_gcs;
+    for (int i = 0; i < 4096; ++i) {
+        MockObj *o = (MockObj *)old_alloc_obj(32u);
+        o->tag = MOCK_LEAF;
+        o->payload = (uint64_t)i;
+    }
+    assert(old_stats.major_gcs == majors_before);
+
+    /* 3. Releasing external bytes restores watermark to floor after GC */
+    old_external_sub(4u * 1024u * 1024u);
+    assert(old_external_live() == 0u);
+    old_external_floor_bytes = saved_floor;
+    clean_collect();
+    assert(old_external_next_gc_bytes == saved_next);
+    printf("    PASS (exact external accounting, saturation, and zero-thrash adaptive watermark)\n");
+}
+
+int main(int argc, char **argv) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
     hooks.trace_roots = hook_trace_roots;
@@ -897,6 +943,8 @@ MLF_NO_ASAN int main(int argc, char **argv) {
     test_weak_prune_and_finalizers();
     scrub_stack_frame();
     test_verify_poison_and_prot_none();
+    scrub_stack_frame();
+    test_external_bytes_accounting();
     clean_collect();
     assert(old_stats.live_bytes == 0u);
     assert(g_pre_major_calls > 0u);
