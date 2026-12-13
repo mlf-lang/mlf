@@ -838,10 +838,20 @@ static MLF_NOINLINE void test_verify_poison_and_prot_none(void) {
  * Entrypoint (also supports --stats-multi and --stats-zero-gc for native.py)
  * ============================================================================ */
 
-MLF_NO_ASAN static MLF_NOINLINE void test_external_bytes_accounting(void) {
+static MLF_NOINLINE void test_external_bytes_accounting(void) {
     printf("[9] Testing exact external byte accounting, saturation, and adaptive watermark...\n");
     size_t saved_floor = old_external_floor_bytes;
     size_t saved_next = old_external_next_gc_bytes;
+    size_t saved_after_gc = old_external_live_after_gc;
+    size_t saved_cap = old_gc_cap_bytes;
+    size_t saved_max = old_max_heap_bytes;
+    size_t saved_div = old_free_space_divisor;
+    size_t saved_old_next = old_next_gc_bytes;
+
+    /* Pin white-box knobs so ambient env (e.g. MLF_OLD_GC_CAP_MB) cannot skew checks. */
+    old_gc_cap_bytes = 0u;
+    old_max_heap_bytes = 0u;
+    old_free_space_divisor = 1u;
 
     /* 1. Saturation overflow and underflow guards */
     assert(old_external_live() == 0u);
@@ -862,9 +872,10 @@ MLF_NO_ASAN static MLF_NOINLINE void test_external_bytes_accounting(void) {
     old_external_add(4u * 1024u * 1024u);
     assert(old_external_due() == 1);
     clean_collect();
-    /* 4 MiB survived -> next trigger must advance to >= 8 MiB (live + max(floor, live/div)) */
+    /* 4 MiB survived -> next trigger must advance to 8 MiB (live + max(floor, live/div)) */
     assert(old_external_live() == 4u * 1024u * 1024u);
-    assert(old_external_next_gc_bytes >= 8u * 1024u * 1024u);
+    assert(old_external_live_after_gc == 4u * 1024u * 1024u);
+    assert(old_external_next_gc_bytes == 8u * 1024u * 1024u);
     assert(old_external_due() == 0);
 
     uint64_t majors_before = old_stats.major_gcs;
@@ -875,16 +886,53 @@ MLF_NO_ASAN static MLF_NOINLINE void test_external_bytes_accounting(void) {
     }
     assert(old_stats.major_gcs == majors_before);
 
-    /* 3. Releasing external bytes restores watermark to floor after GC */
+    /* 3. Explicit MLF_OLD_GC_CAP_MB cap clamps external growth to 1 MiB (4 + 1 = 5 MiB) */
+    old_gc_cap_bytes = 1u * 1024u * 1024u;
+    old_update_external_watermark(1u);
+    assert(old_external_next_gc_bytes == 5u * 1024u * 1024u);
+    old_gc_cap_bytes = 0u;
+
+    /* 4. Tightening max_heap_bytes must NEVER raise external watermark onto uncollected bytes:
+     *    post-GC surviving=0, uncollected live=7 MiB, next=8 MiB, set max=8 MiB -> floor=2, next=2 MiB. */
     old_external_sub(4u * 1024u * 1024u);
     assert(old_external_live() == 0u);
+    old_external_floor_bytes = 8u * 1024u * 1024u;
+    old_update_external_watermark(1u);
+    assert(old_external_next_gc_bytes == 8u * 1024u * 1024u);
+    old_external_add(7u * 1024u * 1024u);
+    assert(old_external_due() == 0);
+    old_set_max_heap_bytes(8u * 1024u * 1024u);
+    assert(old_external_floor_bytes == 2u * 1024u * 1024u);
+    assert(old_external_next_gc_bytes == 2u * 1024u * 1024u);
+    assert(old_external_due() == 1);
+    old_external_sub(7u * 1024u * 1024u);
+
+    /* 5. Tightening max_heap_bytes when floor is unchanged still clamps growth to max/2:
+     *    post-GC surviving=24 MiB, next=48 MiB, floor=8 MiB, set max=32 MiB -> next=24+16=40 MiB. */
+    old_max_heap_bytes = 0u;
+    old_external_floor_bytes = 8u * 1024u * 1024u;
+    old_external_add(24u * 1024u * 1024u);
+    old_update_external_watermark(1u);
+    assert(old_external_next_gc_bytes == 48u * 1024u * 1024u);
+    old_set_max_heap_bytes(32u * 1024u * 1024u);
+    assert(old_external_floor_bytes == 8u * 1024u * 1024u);
+    assert(old_external_next_gc_bytes == 40u * 1024u * 1024u);
+    old_external_sub(24u * 1024u * 1024u);
+
+    /* 6. Restore all white-box state cleanly */
+    assert(old_external_live() == 0u);
+    old_gc_cap_bytes = saved_cap;
+    old_max_heap_bytes = saved_max;
+    old_free_space_divisor = saved_div;
     old_external_floor_bytes = saved_floor;
+    old_next_gc_bytes = saved_old_next;
     clean_collect();
+    assert(old_external_live_after_gc == saved_after_gc);
     assert(old_external_next_gc_bytes == saved_next);
-    printf("    PASS (exact external accounting, saturation, and zero-thrash adaptive watermark)\n");
+    printf("    PASS (exact external accounting, saturation, cap, and monotonic max-heap tightening)\n");
 }
 
-int main(int argc, char **argv) {
+MLF_NO_ASAN int main(int argc, char **argv) {
     OldGenHooks hooks;
     memset(&hooks, 0, sizeof hooks);
     hooks.trace_roots = hook_trace_roots;

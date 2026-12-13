@@ -159,8 +159,9 @@ static void *old_gmp_malloc(size_t size) {
 static void *old_gmp_realloc(void *memory, size_t old_size, size_t size) {
     void *result = raw_realloc(memory, size);
     if (!result) abort();
-    if (size > old_size) old_external_add(size - old_size);
-    else if (old_size > size) old_external_sub(old_size - size);
+    size_t prev = memory ? old_size : 0u;
+    if (size > prev) old_external_add(size - prev);
+    else if (prev > size) old_external_sub(prev - size);
     return result;
 }
 static void old_gmp_free(void *memory, size_t size) {
@@ -3163,9 +3164,13 @@ static void register_big_integer(MlfObj *result) {
     old_register_finalizer(result);
     if (MLF_UNLIKELY(old_external_due())) {
         if (!old_in_gc && !old_in_nursery_gc && !old_suppress_direct_gc) {
-            MLF_KEEP_ALIVE(result);
+            MlfValue *root = mlf_tag_whnf(result);
+            MlfRoots frame;
+            mlf_roots_enter(&frame, 1u, &root);
             if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
             old_collect_internal();
+            mlf_roots_leave(&frame);
+            MLF_KEEP_ALIVE(result);
         } else {
             old_major_gc_pending = 1;
         }

@@ -1674,25 +1674,57 @@ static void test23_nursery_sizing_env_guard(void) {
 #endif
 
 static NOINLINE void test24_oldgen_gmp_external_pressure(void) {
-    /* Allocate > 16 MiB of transient 4000-digit BIG_INTEGER products so exact
-     * old_gmp_{malloc,realloc,free} accounting triggers automatic Major GC
-     * without waiting for 256 MiB of 24-byte MlfObj headers. */
+    /* Allocate ~20 MiB of transient 8000-digit BIG_INTEGER products (only ~144 KiB
+     * of 24-byte MlfObj headers) so exact old_gmp_{malloc,realloc,free} accounting
+     * MUST trigger automatic Major GC before any manual mlf_gc_collect().
+     * Independent mathematical oracle: (10^4000 - 1)^2 = 9*3999 + '8' + 0*3999 + '1'. */
     char digits[4001];
     memset(digits, '9', 4000);
     digits[4000] = '\0';
+    char expected_digits[8001];
+    memset(expected_digits, '9', 3999);
+    expected_digits[3999] = '8';
+    memset(expected_digits + 4000, '0', 3999);
+    expected_digits[7999] = '1';
+    expected_digits[8000] = '\0';
+
     MlfValue *s = mlf_string(digits, 4000);
+    MlfValue *es = mlf_string(expected_digits, 8000);
     MlfValue *a = mlf_prim1(126, s); /* READ_INTEGER */
     MlfValue *b = mlf_prim1(126, s);
+    MlfValue *expected = mlf_prim1(126, es);
     g_roots[25] = a;
     g_roots[26] = b;
+    g_roots[27] = expected;
+    g_roots[28] = NULL;
+
+    mlf_gc_collect();
+    uint64_t majors_before = mlf_gc_major_count();
+
     for (int i = 0; i < 6000; ++i) {
         MlfValue *p = mlf_prim2(120, g_roots[25], g_roots[26]); /* MUL_INTEGER */
-        if (i == 0 || i == 5999) {
-            require(mlf_truth(mlf_prim2(123, p, p)), "BIG_INTEGER equality under external GC pressure");
+        if (i == 0) {
+            g_roots[28] = p; /* Retain across all automatic GCs in this loop */
+            require(mlf_truth(mlf_prim2(123, p, g_roots[27])),
+                    "initial BIG_INTEGER product must match independent oracle");
+        } else if (i == 5999) {
+            require(mlf_truth(mlf_prim2(123, p, g_roots[27])),
+                    "final BIG_INTEGER product under external GC pressure must match oracle");
+            require(mlf_truth(mlf_prim2(123, g_roots[28], g_roots[27])),
+                    "rooted BIG_INTEGER surviving automatic external-pressure GC corrupted");
         }
     }
+
+    uint64_t majors_after_loop = mlf_gc_major_count();
+    if (mlf_gc_is_oldgen_active()) {
+        require(majors_after_loop > majors_before,
+                "BIG_INTEGER external GMP pressure did not trigger automatic Major GC");
+    }
+
     g_roots[25] = NULL;
     g_roots[26] = NULL;
+    g_roots[27] = NULL;
+    g_roots[28] = NULL;
     scrub_stack_16kb();
     mlf_gc_collect();
 }
@@ -1708,7 +1740,8 @@ int main(void) {
     mlf_register_roots(&g_roots[0], &g_roots[32]);
     if (leak_env && leak_env[0] == '1') {
         test21_oldgen_finalizers_bigint_and_khash_upgrade(1);
-        puts("runtime oldgen leak stress: 100k BIG_INTEGER and 2k table upgrades finalized cleanly");
+        test24_oldgen_gmp_external_pressure();
+        puts("runtime oldgen leak stress: 100k BIG_INTEGER, external pressure and 2k table upgrades finalized cleanly");
         return 0;
     }
     test1_deep_list();
