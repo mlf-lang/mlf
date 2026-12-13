@@ -20,7 +20,7 @@ the actual interpreter/native fixture. Run
 built toolset with `bash tools/release/test-tuple-list.sh /absolute/path/to/emlf`.
 The script uses the sibling `compiler-tests` executable, or the executable selected
 by `MLF_TEST_COMPILATION_SERVICE`; the package target builds both required tools. With
-Clang, GMP and BDWGC configured, it checks nine independently specified output
+Clang and GMP configured, it checks nine independently specified output
 lines on both paths, including recursion, tuple arities, do patterns and lazy
 fields. Its source and expected output are `fixtures/tuple-list-runtime.*`;
 logs and generated LLVM default to `.mlf-build/tuple-list-runtime/`.

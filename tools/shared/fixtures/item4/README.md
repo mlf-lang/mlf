@@ -16,7 +16,7 @@ python3 tools/shared/test_item4_contracts.py --suite interpreter \
 python3 tools/shared/test_item4_contracts.py --suite host \
   --ghc "$GHC" --build-dir "$OUT/host"
 python3 tools/shared/test_item4_contracts.py --suite native \
-  --gc-prefix "$MLF_GC_PREFIX" --build-dir "$OUT/native"
+  --build-dir "$OUT/native"
 ```
 
 Use `--suite canonical-syntax` or `legacy-atoms` for parser compatibility,
@@ -82,7 +82,7 @@ The LLVM runner is separate:
 ```sh
 python3 tools/shared/test_item4_llvm.py --suite stack \
   --ghc "$GHC" --clang "$CLANG" --cc "$CC" \
-  --gc-prefix "$MLF_GC_PREFIX" --build-dir "$OUT/llvm-stack"
+  --build-dir "$OUT/llvm-stack"
 ```
 
 It emits real LLVM for four stack/error modes, checks O0 and O2, and tests

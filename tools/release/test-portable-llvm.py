@@ -379,7 +379,7 @@ class PortableLlvmTests(unittest.TestCase):
               executable=True)
         write(fake_bin / 'pkg-config',
               '#!/bin/sh\n'
-              'case "${1:-}" in --cflags) echo -I/stub/include ;; --libs) echo -lgmp -lgc ;; esac\n',
+              'case "${1:-}" in --cflags) echo -I/stub/include ;; --libs) echo -lgmp ;; esac\n',
               executable=True)
         write(fake_bin / 'nproc', '#!/bin/sh\necho 2\n', executable=True)
         write(fake_bin / 'sha256sum',

@@ -44,7 +44,7 @@ can also select the historical checked command for an explicitly named arm.
 The default measured endpoint is `crate-fused-v1`:
 
 - `PRODUCER/bin/emlf build --emit llvm SPEC -o UNIT` (source to checked xMLF and LLVM in one invocation)
-- `clang -O2 -Wno-override-module UNIT.ll runtime.o -lgc -lgmp -lm -lpthread -ldl`
+- `clang -O2 -Wno-override-module UNIT.ll runtime.o -lgmp -lm -lpthread -ldl`
 
 This is the low-level crate route over a **bootstrap-only** producer
 (`tools/shared/build.py --bootstrap-only --optimization 2`). It is **not** the
@@ -571,7 +571,7 @@ its producer and endpoint). For the disk-entry phase diagnostic, see
 
 ### Boxed worker attributes on macOS
 
-Run from the repository root with Clang, GMP and BDWGC available through
+Run from the repository root with Clang and GMP available through
 `pkg-config`. The optional reference compiler checks the emitted IR byte for
 byte before the Clang comparison.
 

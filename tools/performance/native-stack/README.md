@@ -84,8 +84,8 @@ sum. Its independent answer is n for each nonnegative size.
 
 ```sh
 "$E" --no-prelude -i libraries/mlf-foundation --emit-llvm-gc tests/fixtures/native-stack/FoldM.hs > "$OUT/fold.ll"
-clang -O2 -std=c11 $(pkg-config --cflags bdw-gc gmp) -c runtime/mlf_runtime.c -o "$OUT/runtime.o"
-clang -O2 -Wno-override-module "$OUT/fold.ll" "$OUT/runtime.o" $(pkg-config --libs bdw-gc gmp) -lm -o "$OUT/fold"
+clang -O2 -std=c11 $(pkg-config --cflags gmp) -c runtime/mlf_runtime.c -o "$OUT/runtime.o"
+clang -O2 -Wno-override-module "$OUT/fold.ll" "$OUT/runtime.o" $(pkg-config --libs gmp) -lm -o "$OUT/fold"
 python3 tools/performance/native-stack/stack_pages.py "$OUT/fold-1m.json" "$OUT/fold" 1000000
 python3 tools/performance/compiler-shapes/bench.py list --family ordinary_monadic_fold --size 17
 ```
@@ -171,7 +171,7 @@ both arms. The M4 comparison used the following invocation from the frozen
 ```sh
 GC_FREE_SPACE_DIVISOR=4 "$MANAGER" --manifest "$SRC/mlf-package.json" \
   --compiler "$COMPILER" --runtime "$SRC/runtime/mlf_runtime.c" \
-  --clang "$CLANG" --pkg-config "$PKG_CONFIG" --gc-prefix "$GC_PREFIX" \
+  --clang "$CLANG" --pkg-config "$PKG_CONFIG" \
   --locked --jobs 1 --timeout 21600 --crate-layout multi --schedule fused \
   --link-mode native --build-dir "$OUT/build" --cache-dir "$OUT/cache" \
   build --target emlf --target mlfpkg

@@ -2,7 +2,7 @@
 
 Use the [native C/MLF benchmark runner](../tools/bench/README.md), built through
 the MLF package manager, for current measurements. With a prebuilt native MLF
-compiler and package-manager pair, it needs Clang, GMP, pkg-config, BDWGC, and
+compiler and package-manager pair, it needs Clang, GMP, pkg-config, and
 PCRE2 10.49 (`libpcre2-8`, exact version checked via `pkg-config`) for the
 regex-redux C baseline, without running GHC,
 Cabal, or Python (see `tools/bench/README.md` for building tools from source

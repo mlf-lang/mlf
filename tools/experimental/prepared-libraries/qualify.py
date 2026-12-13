@@ -54,7 +54,6 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--clang", type=Path)
     parser.add_argument("--runtime-object", type=Path)
-    parser.add_argument("--gc-prefix", type=Path)
     parser.add_argument("--gmp-prefix", type=Path)
     parser.add_argument("--engines", nargs="+", choices=["inspect", "interpreter", "native"],
                         default=["inspect", "interpreter", "native"],
@@ -71,18 +70,17 @@ def main() -> None:
         raise ValueError("case names must be simple file-safe identifiers")
     selected_engines = set(args.engines) | {"inspect"}
     native = "native" in selected_engines and any("native" in case.get("execute", []) for case in cases)
-    if native and not all([args.clang, args.runtime_object, args.gc_prefix, args.gmp_prefix]):
-        raise ValueError("native cases require explicit clang, runtime object, GC and GMP paths")
+    if native and not all([args.clang, args.runtime_object, args.gmp_prefix]):
+        raise ValueError("native cases require explicit clang, runtime object, and GMP paths")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     files = {probe, manifest_path, Path(__file__).resolve(), Path(__file__).with_name("compare.py").resolve(),
              Path(sys.executable).resolve(strict=True)}
     files.update(Path(path).resolve(strict=True) for path in manifest["inputs"])
     if native:
-        gc_archive = (args.gc_prefix / "lib/libgc.a").resolve(strict=True)
         gmp_archive = (args.gmp_prefix / "lib/libgmp.a").resolve(strict=True)
         files.update([args.clang.resolve(strict=True), args.runtime_object.resolve(strict=True),
-                      gc_archive, gmp_archive])
+                      gmp_archive])
     pins = {str(path): sha(path) for path in sorted(files)}
     for path, digest in manifest.get("input_sha256", {}).items():
         if pins.get(path) != digest:
@@ -181,7 +179,7 @@ def main() -> None:
                         for level in ["0", "2"]:
                             executable = output / (stem + "-O" + level)
                             linked = run(stem + "-link-O" + level, [args.clang, "-O" + level, llvm,
-                                args.runtime_object, gc_archive, gmp_archive, "-lm", "-lpthread", "-ldl",
+                                args.runtime_object, gmp_archive, "-lm", "-lpthread", "-ldl",
                                 "-o", executable])
                             if linked.returncode:
                                 raise AssertionError(stem + ": native link failed")

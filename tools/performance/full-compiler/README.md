@@ -235,7 +235,7 @@ sources. No test body, compiler or resource guard was changed for this issue.
 ### Paired native compiler builds
 
 Run one cohort in a fresh work directory on a machine with GHC 9.14.1, Clang,
-GMP, BDWGC and `pkg-config`. Set `SOURCE` to the checkout to measure and `WORK`
+GMP and `pkg-config`. Set `SOURCE` to the checkout to measure and `WORK`
 to an absolute path outside its tracked files. From the checkout containing
 this benchmark, prepare the ordinary GHC-hosted O2 producer and fixed inputs:
 

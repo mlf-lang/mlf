@@ -29,7 +29,7 @@ def require(value, message):
 
 def main(extra_fault_flags=(), extra_fault_sources=(), extra_pins=()):
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ['baseline-root', 'baseline-producer', 'producer', 'output', 'gc-prefix', 'gmp-prefix']:
+    for name in ['baseline-root', 'baseline-producer', 'producer', 'output', 'gmp-prefix']:
         p.add_argument('--' + name, type=Path, required=True)
     a = p.parse_args()
     require(sys.platform == 'darwin', 'Darwin required; no silent platform skips')
@@ -149,7 +149,7 @@ def main(extra_fault_flags=(), extra_fault_sources=(), extra_pins=()):
             for mode in ['supervised','unsupervised']:
                 label='tree-'+side+'-'+mode
                 require(run(label,[out/('tree-'+side),'parent',mode,out/(label+'-leader'),out/(label+'-child')])==('PASS '+mode+' timeout descendant cleanup\n').encode(),'descendant cleanup')
-            run('native-build-'+side,[cc,'-O2','-std=c11','-I'+str(source/'runtime'),'-I'+str(a.gc_prefix/'include'),'-I'+str(a.gmp_prefix/'include'),HERE/'NativeProbe.c','-L'+str(a.gc_prefix/'lib'),'-L'+str(a.gmp_prefix/'lib'),'-lgc','-lgmp','-o',out/('native-'+side)])
+            run('native-build-'+side,[cc,'-O2','-std=c11','-I'+str(source/'runtime'),'-I'+str(a.gmp_prefix/'include'),HERE/'NativeProbe.c','-L'+str(a.gmp_prefix/'lib'),'-lgmp','-o',out/('native-'+side)])
             for index,(command,code) in enumerate([('exit 0',0),('exit 7',7),('exit 124',124),('kill -TERM $$',143),('sleep 2',124)]):
                 require(run('native-'+side+'-'+str(index),[out/('native-'+side),command,str(code)])==f'PASS native process status {code}\n'.encode(),'native status')
         require(before==(H.authenticate(old,base),H.authenticate(new,ROOT)),'producer changed')

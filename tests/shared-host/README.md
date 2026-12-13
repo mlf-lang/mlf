@@ -12,11 +12,11 @@ Run on the qualified Linux x86_64 / GHC 9.14.1 environment:
 PATH=/workspace/shared/mlf-toolchain/bin:$PATH \
 python3 -B tools/testing/run.py shared-host-adapter -- \
   /workspace/shared/mlf-ghcup/.ghcup/ghc/9.14.1/bin/ghc \
-  --gc-root /workspace/shared/mlf-toolchain/gc --output .mlf-build/shared-host-adapter
+  --native-oracles --output .mlf-build/shared-host-adapter
 ```
 
-`--gc-root` is optional and must identify an existing BDWGC installation with
-`include/gc/gc.h` and `lib/libgc.a`. Without it the native filesystem oracle is
+`--native-oracles` is optional and compiles the native filesystem oracle using
+`pkg-config` GMP. Without it the native filesystem oracle is
 explicitly omitted. The remaining tests use only GHC's bundled packages and libc. GCC and Clang native
 environment probes run when each compiler is on PATH; the saved final receipt
 includes both.

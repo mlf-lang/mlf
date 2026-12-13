@@ -79,7 +79,7 @@ selected compiler and fresh native runtime at Clang O0 and O2 with:
 
 ```sh
 python3 tools/shared/test_native_regex.py --compiler /path/to/emlf \
-  --clang /path/to/clang --gc-prefix /path/to/bdw-gc \
+  --clang /path/to/clang \
   --output /path/to/new-native-audit-directory
 ```
 

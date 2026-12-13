@@ -18,7 +18,7 @@ function snapshot(dir){
 const sourceIdentities=Object.fromEntries(Object.entries(sources).map(([k,v])=>[k,snapshot(v)]));
 for(const [p,h] of Object.entries(sourceIdentities.baseline.sha256))if(/\.(emlf|c|h)$/.test(p)&&sourceIdentities.candidate.sha256[p]!==h)throw Error('Compiler/runtime source differs: '+p);
 const tools=Object.fromEntries([__filename,...['timed-bootstrap.sh','time-command.sh','summarize-bootstrap.sh'].map(p=>path.join(scripts,p)),...['emlf','mlfpkg'].map(p=>path.join(seed,'libexec',p))].map(p=>[p,hash(p)]));
-for(const p of [cp.execFileSync('/usr/bin/which',['clang'],{encoding:'utf8'}).trim(),path.join(process.env.MLF_GC_PREFIX,'lib/libgc.a')])tools[fs.realpathSync(p)]=hash(p);
+for(const p of [cp.execFileSync('/usr/bin/which',['clang'],{encoding:'utf8'}).trim()])tools[fs.realpathSync(p)]=hash(p);
 const context={complete:false,sources:sourceIdentities,sha256:tools,seed:read(path.join(seed,'release.json')),sample_order:[['baseline','candidate'],['candidate','baseline'],['baseline','candidate']],sampling_interval_ms:500,rss_units:'bytes',rss_accounting:'Sum of ps RSS for the helper and its live descendants, plus the sampler RSS. Shared pages can be counted more than once. Sampled peaks are complemented by per-command time high-water RSS.',candidate_budget_bytes:5500000000,compiler_flags:'unchanged native package compiler profile and Clang O2',gc_environment:{GC_FREE_SPACE_DIVISOR:'1',GC_INITIAL_HEAP_SIZE:'unset',GC_MAXIMUM_HEAP_SIZE:'unset'}};
 fs.writeFileSync(path.join(out,'context.json'),JSON.stringify(context,null,2)+'\n');
 async function run(variant,sample){

@@ -157,7 +157,7 @@ an explicit finite control manifest:
 ```
 
 The example illustrates the schema only; it is not a completed test. Native
-cases additionally require explicit `--clang`, `--runtime-object`, `--gc-prefix`,
+cases additionally require explicit `--clang`, `--runtime-object`,
 and `--gmp-prefix` and run at both `-O0` and `-O2`. Acceptance and reuse/fallback
 must match independent booleans. Executed cases must match literal exit status,
 stdout, and stderr oracles. Call-stack oracles retain package, module, lexical

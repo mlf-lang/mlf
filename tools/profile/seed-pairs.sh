@@ -39,8 +39,8 @@ const toolchain={};
 const gmp=cp.execFileSync('pkg-config',['--variable=libdir','gmp'],{encoding:'utf8'}).trim();
 const gmpLibrary=path.join(gmp,'libgmp.10.dylib');
 if(fs.existsSync(gmpLibrary))toolchain[fs.realpathSync(gmpLibrary)]=hash(gmpLibrary);
-for(const p of [cp.execFileSync('/usr/bin/which',['clang'],{encoding:'utf8'}).trim(),cp.execFileSync('/usr/bin/which',['pkg-config'],{encoding:'utf8'}).trim(),path.join(e.MLF_GC_PREFIX,'lib/libgc.a')]){const real=fs.realpathSync(p);toolchain[real]=hash(real);}
-const context={complete:false,source_commit:cp.execFileSync('git',['-C',src,'rev-parse','HEAD'],{encoding:'utf8'}).trim(),source_sha256,seeds,tools,toolchain,order:[['old','new'],['new','old'],['old','new']],boundary:'cold native package build of emlf and mlfpkg, including MLF emission, fresh runtime C, Clang O2 LLVM compilation and linking',environment:Object.fromEntries(['MLF_GC_PREFIX','GC_INITIAL_HEAP_SIZE','GC_FREE_SPACE_DIVISOR','GC_MAXIMUM_HEAP_SIZE','DYLD_LIBRARY_PATH','DYLD_INSERT_LIBRARIES'].map(k=>[k,e[k]||'']))};
+for(const p of [cp.execFileSync('/usr/bin/which',['clang'],{encoding:'utf8'}).trim(),cp.execFileSync('/usr/bin/which',['pkg-config'],{encoding:'utf8'}).trim()]){const real=fs.realpathSync(p);toolchain[real]=hash(real);}
+const context={complete:false,source_commit:cp.execFileSync('git',['-C',src,'rev-parse','HEAD'],{encoding:'utf8'}).trim(),source_sha256,seeds,tools,toolchain,order:[['old','new'],['new','old'],['old','new']],boundary:'cold native package build of emlf and mlfpkg, including MLF emission, fresh runtime C, Clang O2 LLVM compilation and linking',environment:Object.fromEntries(['GC_INITIAL_HEAP_SIZE','GC_FREE_SPACE_DIVISOR','GC_MAXIMUM_HEAP_SIZE','DYLD_LIBRARY_PATH','DYLD_INSERT_LIBRARIES'].map(k=>[k,e[k]||'']))};
 fs.writeFileSync(path.join(out,'context.json'),JSON.stringify(context,null,2)+'\n');
 JS
 for seed in "$old" "$new"; do "$seed/libexec/emlf" --type --expr 0; done > "$out/launch-smoke.txt"

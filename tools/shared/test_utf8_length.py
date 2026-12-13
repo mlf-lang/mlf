@@ -31,7 +31,7 @@ def main(argv=None, *, runner_factory=CommandRunner, authenticate=authenticate_b
     record = {'format': 1, 'complete': False, 'commands': [], 'inputs': {}, 'artifacts': {},
               'scope': 'UTF-8 byte length, scalar distinction, primitive ABI, validation, demand and GC controls',
               'performance_assertions': False, 'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected Clang, runtime/header closure and fixed GMP/BDWGC libraries; system dependencies are not fully pinned'}
+              'native_provenance_scope': 'selected Clang, runtime/header closure and fixed GMP libraries; system dependencies are not fully pinned'}
 
     def save():
         temporary = output / 'receipt.json.new'

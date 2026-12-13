@@ -86,12 +86,12 @@ python3 tools/shared/test_io_action_sharing.py \
 ```
 
 To additionally compile and execute every emitted program natively, provide
-Clang and a BDWGC prefix containing `include/` and `lib/libgc.a`:
+Clang and pass `--native`:
 
 ```
 python3 tools/shared/test_io_action_sharing.py \
   --build-receipt BUILD/receipt.json --output NEW_NATIVE_OUTPUT \
-  --clang /path/to/clang --gc-prefix /path/to/bdw-gc
+  --clang /path/to/clang --native
 ```
 
 Interpreter/LLVM checks without that option are not native-execution evidence.

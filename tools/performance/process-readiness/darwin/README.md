@@ -10,7 +10,6 @@ python3 -B tools/performance/process-readiness/darwin/run_controls.py \
   --baseline-producer /absolute/path/to/baseline/producer \
   --producer /absolute/path/to/candidate/producer \
   --output /absolute/path/to/new/control-output \
-  --gc-prefix /absolute/path/to/bdw-gc \
   --gmp-prefix /absolute/path/to/gmp
 ```
 

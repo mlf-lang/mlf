@@ -73,7 +73,7 @@ eMLF Source ──▶ Graph Inference ──▶ Explicit xMLF ──▶ xMLF Che
 
 - **Graphical Inference & Verifiable Core** — `Bootstrap.Graph` and `Bootstrap.Constraint` embed source terms and partial annotations (`forall`, `exists`) into a graphical constraint DAG, solve unification and instance edges in dependency order, and elaborate post-inference into explicit `xMLF`. Before any backend runs, a standalone checker (`Bootstrap.X.Check`) verifies all eight `xMLF` type-computation rules using only alpha-equivalence and confirms that erasing types and computations yields the exact resolved source term.
 - **Haskell 2010–Based Surface Language** — Algebraic data types, single- and multi-parameter type classes with contextual recursive instances, module namespaces with qualified and selective imports, layout-sensitive `do` notation, local mutable state, console/file `IO`, and cooperative scoped fibers (`Async.Task`).
-- **LLVM Native Backend & Dual Execution** — Checked `xMLF` lowers after type erasure to native closures and saturated workers compiled via Clang/LLVM (`-O2`), backed by a small C11 runtime supporting call-by-need thunks, tagged 64-bit `Int` and nullary constructors, GMP-backed unbounded `Integer`, and length-delimited UTF-8 strings (currently using BDWGC for heap allocation and collection). An `xMLF` interpreter executes the same checked target programs directly, and backend tests require identical outcomes and ordered `IO` traces across both backends.
+- **LLVM Native Backend & Dual Execution** — Checked `xMLF` lowers after type erasure to native closures and saturated workers compiled via Clang/LLVM (`-O2`), backed by a small C11 runtime supporting call-by-need thunks, tagged 64-bit `Int` and nullary constructors, GMP-backed unbounded `Integer`, length-delimited UTF-8 strings, and a built-in generational collector (nursery + mark-sweep old-gen). An `xMLF` interpreter executes the same checked target programs directly, and backend tests require identical outcomes and ordered `IO` traces across both backends.
 - **Self-Hosting Crate Toolchain (`mlfpkg`)** — Both `emlf` and `mlfpkg` are implemented in MLF across shared crates under [`libraries/mlf-*/`](libraries/) and verified to a fresh LLVM self-hosting fixed point on **macOS ARM64**, **Linux x64**, and **Windows x64** (native `.exe` executables without WSL or MSYS). `mlfpkg` compiles each library or executable as a crate: modules within a crate may import one another cyclically, value declarations are inferred in deterministic dependency SCCs, and builds emit versioned `.mlfci` interface metadata (enabling downstream inference without upstream source) alongside `.mlfco` checked SCC objects.
 
 ---
@@ -104,12 +104,11 @@ mlfpkg --manifest examples/packages/mlf-package.json run hello
 
 ## Build and run
 
-Native builds require **Clang/LLVM**, **GMP**, **`pkg-config`**, and **BDWGC**. Creating a fresh stage-0 bootstrap seed from source additionally uses **GHC 9.14.1** and **Python 3** (for native Windows `.exe` bootstrap via PowerShell and `mlfpkg.ps1` / `mlfpkg.cmd`, see [`docs/windows.md`](docs/windows.md); for unified developer entry points, see [`CONTRIBUTING.md`](CONTRIBUTING.md#developer-commands)).
+Native builds require **Clang/LLVM**, **GMP**, and **`pkg-config`**. Creating a fresh stage-0 bootstrap seed from source additionally uses **GHC 9.14.1** and **Python 3** (for native Windows `.exe` bootstrap via PowerShell and `mlfpkg.ps1` / `mlfpkg.cmd`, see [`docs/windows.md`](docs/windows.md); for unified developer entry points, see [`CONTRIBUTING.md`](CONTRIBUTING.md#developer-commands)).
 
 From the repository root, build the stage-1 native seed, compile the native `emlf` and `mlfpkg` tools, and verify sample programs:
 
 ```sh
-export MLF_GC_PREFIX=/absolute/path/to/bdwgc-install
 python3 -B tools/shared/build_native_seed.py .mlf-build/native-stage1
 export MLF_COMPILER="$PWD/.mlf-build/native-stage1/bin/emlf"
 export MLF_PACKAGE_MANAGER="$PWD/.mlf-build/native-stage1/bin/mlfpkg"

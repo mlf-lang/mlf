@@ -12,7 +12,7 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential clang libgc-dev libgmp-dev libnuma-dev libncurses-dev \
+        build-essential clang libgmp-dev libnuma-dev libncurses-dev \
         pkg-config curl xz-utils git python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 ARG GHC_VERSION=9.14.1

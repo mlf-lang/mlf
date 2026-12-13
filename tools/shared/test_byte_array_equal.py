@@ -36,7 +36,7 @@ def main():
     record = {'format': 1, 'complete': False, 'commands': [], 'inputs': {}, 'artifacts': {},
               'scope': 'exact bytes, mutation, lazy IO, host pinned-owner GC, interpreter and native saturated/dynamic ABI',
               'performance_assertions': False, 'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected Clang, runtime/header closure, fixed GMP/BDWGC libraries; system dependencies are not fully pinned'}
+              'native_provenance_scope': 'selected Clang, runtime/header closure, fixed GMP libraries; system dependencies are not fully pinned'}
 
     def save():
         temporary = output / 'receipt.json.new'

@@ -12,8 +12,7 @@ From the repository root, follow the [build instructions](../README.md#build-and
 GHC 9.14.1, then uses them to produce the native stage-1 tools.
 Subsequent builds and tests use `./mlfpkg` with that native pair. The manager
 uses locally installed tools and native libraries. Native builds require
-Clang/LLVM, GMP, `pkg-config`, and BDWGC for compact allocation.
-Set `MLF_GC_PREFIX` to your BDWGC installation or provide its `bdw-gc.pc` metadata.
+Clang/LLVM, GMP, and `pkg-config`.
 See [RUNTIME.txt](RUNTIME.txt) for the host primitives and allocator contract.
 
 Keep the input compiler and manager outside the candidate output directory:
@@ -21,7 +20,6 @@ Keep the input compiler and manager outside the candidate output directory:
 ```sh
 export MLF_COMPILER=/absolute/path/to/native-stage1/bin/emlf
 export MLF_PACKAGE_MANAGER=/absolute/path/to/native-stage1/bin/mlfpkg
-export MLF_GC_PREFIX=/absolute/path/to/bdwgc-install
 ./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 build
 ./mlfpkg --compiler "$MLF_COMPILER" --timeout 21600 test
 ```

@@ -10,9 +10,9 @@ Find programs in `examples/`, suites and fixtures in `tests/`, `mlf-test` in
 
 ## Build and Run
 
-Native builds require Clang/LLVM, GMP, `pkg-config`, and BDWGC. From the root,
-use matching stage-1 `MLF_COMPILER` and `MLF_PACKAGE_MANAGER` tools and set
-`MLF_GC_PREFIX` to BDWGC’s prefix. [Native bootstrap](README.md#build-and-run)
+Native builds require Clang/LLVM, GMP, and `pkg-config`. From the root,
+use matching stage-1 `MLF_COMPILER` and `MLF_PACKAGE_MANAGER` tools.
+[Native bootstrap](README.md#build-and-run)
 
 - `./mlfpkg --locked build` builds native tools. Run `./mlfpkg lock` after
   changes to remote dependency pins.
