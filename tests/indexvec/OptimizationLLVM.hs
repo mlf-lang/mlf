@@ -2049,6 +2049,224 @@ m2CodegenChecks = do
             ("musttail call double @mlf.result.1050(" `isInfixOf` body)
           check "exported ReturnDouble @mlf.result.1050 avoids @mlf_double inside loop" False
             ("@mlf_double(" `isInfixOf` body)
+  let substrPos needle hay = findIndex (needle `isPrefixOf`) (tails hay)
+      countSubstr needle hay = length (filter (needle `isPrefixOf`) (tails hay))
+      allBlocks prefix ir =
+        let ls = lines ir
+            go [] = []
+            go (l : rest)
+              | prefix `isPrefixOf` l =
+                  let body = unlines (l : takeWhile (/= "}") rest)
+                      after = drop 1 (dropWhile (/= "}") rest)
+                   in body : go after
+              | otherwise = go rest
+         in go ls
+  -- 6. P0 #1: ProdUnpack lazy field evaluation preserves consumer order (`case Pair a r -> r + a` evaluates `r` before `a`).
+  let prodOrderFn = name 1060
+      prodOrderP = name 1061
+      prodOrderA = name 1062
+      prodOrderR = name 1063
+      prodOrderBody =
+        T.XEAbs prodOrderP
+          (T.XECase (var 1061)
+            [ T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just prodOrderA, T.Just prodOrderR])
+                (prim T.PAddInt [var 1063, var 1062])
+            ])
+      prodOrderProg =
+        T.XELet prodOrderFn prodOrderBody
+          (T.XEApp (var 1060)
+            (T.XEApp (T.XEApp (T.XEConstructor "Pair") (prim T.PPanic [T.XEString "P01_A"]))
+              (prim T.PPanic [T.XEString "P01_R"])))
+      prodOrderFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1061 (SH.HintSingleProd "Pair" 2))
+      pairFamilies = M.fromList H.v_compareString [("Pair", (0, 1))]
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts prodOrderFacts B.NoStaticBindings pairFamilies True S.empty cs M.empty prodOrderProg of
+    T.Left err -> fail ("m2CodegenChecks P0 #1 prod field order failed: " ++ H.unpack err)
+    T.Right (entry, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "P0 #1 emits ProdUnpack worker @mlf.result.1060" True ("define private ptr @mlf.result.1060(" `isInfixOf` ir)
+      case functionBlock ("define private ptr " ++ H.unpack entry ++ "(") ir of
+        Nothing -> fail ("missing entry " ++ H.unpack entry ++ " in P0 #1 test")
+        Just body -> do
+          -- Find string global for P01_R vs P01_A in module header and verify P01_R panic precedes P01_A in entry.
+          let hexDigit :: Int -> Char
+              hexDigit d = ("0123456789abcdef" :: String) !! d
+              encodeHex :: String -> String
+              encodeHex = concatMap (\c -> let n = fromEnum c in ['\\', hexDigit (n `div` 16), hexDigit (n `mod` 16)])
+              findStrSym :: String -> Maybe String
+              findStrSym tag =
+                case find (\l -> ("c\"" ++ encodeHex tag) `isInfixOf` l) (lines ir) of
+                  Nothing -> Nothing
+                  Just l -> Just (takeWhile (/= ' ') l)
+          case (findStrSym "P01_R", findStrSym "P01_A") of
+            (Just symR, Just symA) ->
+              case (substrPos symR body, substrPos symA body) of
+                (Just posR, Just posA) ->
+                  check "P0 #1 ProdUnpack evaluates field r before field a" True (posR < posA)
+                _ -> fail ("P0 #1 missing panic string refs in " ++ H.unpack entry ++ ": " ++ show (symR, symA))
+            _ -> fail "P0 #1 missing P01_R / P01_A string constants"
+  -- 7. P0 #2: Capture forcing does not preempt earlier parameter forcing (`let y = panic "Y"; f x dead = x + y in 1 + f (panic "X") 0`).
+  let capOrdY = name 1070
+      capOrdF = name 1071
+      capOrdX = name 1072
+      capOrdDead = name 1073
+      capOrdProg =
+        T.XELet capOrdY (prim T.PPanic [T.XEString "P02_Y"])
+          (T.XELet capOrdF
+            (T.XEAbs capOrdX (T.XEAbs capOrdDead (prim T.PAddInt [var 1072, var 1070])))
+            (prim T.PAddInt [T.XEInt 1, T.XEApp (T.XEApp (var 1071) (prim T.PPanic [T.XEString "P02_X"])) (T.XEInt 0)]))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty capOrdProg of
+    T.Left err -> fail ("m2CodegenChecks P0 #2 capture order failed: " ++ H.unpack err)
+    T.Right (entry, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "P0 #2 emits WW worker @mlf.result.1071" True ("define private ptr @mlf.result.1071(" `isInfixOf` ir)
+      case functionBlock ("define private ptr " ++ H.unpack entry ++ "(") ir of
+        Nothing -> fail ("missing entry " ++ H.unpack entry ++ " in P0 #2 test")
+        Just body -> do
+          let hexDigit :: Int -> Char
+              hexDigit d = ("0123456789abcdef" :: String) !! d
+              encodeHex :: String -> String
+              encodeHex = concatMap (\c -> let n = fromEnum c in ['\\', hexDigit (n `div` 16), hexDigit (n `mod` 16)])
+              findStrSym :: String -> Maybe String
+              findStrSym tag =
+                case find (\l -> ("c\"" ++ encodeHex tag) `isInfixOf` l) (lines ir) of
+                  Nothing -> Nothing
+                  Just l -> Just (takeWhile (/= ' ') l)
+          case findStrSym "P02_X" of
+            Nothing -> fail "P0 #2 missing P02_X string constant"
+            Just symX ->
+              case (substrPos symX body, substrPos "call ptr @mlf.force(" body) of
+                (Just posX, Just posForceY) ->
+                  check "P0 #2 forces param X before forcing captured thunk Y" True (posX < posForceY)
+                (Just _, Nothing) -> pure ()
+                _ -> fail ("P0 #2 missing P02_X reference in " ++ H.unpack entry)
+  -- 8. P1 #3: Mixed tail-recursive SCC (`f n dead <-> g n`) demotes out of WW so both edges emit O(1)-stack musttail.
+  let mutF = name 1080
+      mutG = name 1081
+      mutN1 = name 1082
+      mutDead = name 1083
+      mutN2 = name 1084
+      mutProg =
+        T.XELetRec
+          [ ( mutF,
+              T.XEAbs mutN1
+                (T.XEAbs mutDead
+                  (prim T.PIfThenElse
+                    [ prim T.PEqInt [var 1082, T.XEInt 0],
+                      T.XEInt 1,
+                      T.XEApp (var 1081) (prim T.PSubInt [var 1082, T.XEInt 1])
+                    ]))
+            ),
+            ( mutG,
+              T.XEAbs mutN2
+                (prim T.PIfThenElse
+                  [ prim T.PEqInt [var 1084, T.XEInt 0],
+                    T.XEInt 2,
+                    T.XEApp (T.XEApp (var 1080) (prim T.PSubInt [var 1084, T.XEInt 1])) (T.XEInt 0)
+                  ])
+            )
+          ]
+          (T.XEApp (T.XEApp (var 1080) (T.XEInt 100)) (T.XEInt 0))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty cs M.empty mutProg of
+    T.Left err -> fail ("m2CodegenChecks P1 #3 mixed SCC failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "P1 #3 mixed SCC demotes f out of @mlf.result.1080" False ("define private ptr @mlf.result.1080(" `isInfixOf` ir)
+      case functionBlock "define private ptr @mlf.worker.1080(" ir of
+        Nothing -> fail "P1 #3 missing demoted boxed @mlf.worker.1080"
+        Just bodyF ->
+          check "P1 #3 f -> g emits musttail call ptr @mlf.worker.1081" True
+            ("musttail call ptr @mlf.worker.1081(" `isInfixOf` bodyF)
+      case functionBlock "define private ptr @mlf.worker.1081(" ir of
+        Nothing -> fail "P1 #3 missing padded boxed @mlf.worker.1081"
+        Just bodyG ->
+          check "P1 #3 g -> f emits musttail call ptr @mlf.worker.1080" True
+            ("musttail call ptr @mlf.worker.1080(" `isInfixOf` bodyG)
+  -- 9. P0 #7: `unboxedDoubles` cache resets across `evaluateCaseTyped` arms and join (zero non-dominating SSA refs).
+  let csAB = M.fromList H.v_compareString [("A", (0, 0)), ("B", (1, 0))]
+      dblCaseFn = name 1090
+      dblCaseS = name 1091
+      dblCaseX = name 1092
+      dblCaseProg =
+        T.XELet dblCaseFn
+          (T.XEAbs dblCaseS
+            (T.XELet dblCaseX (T.XEDouble 1.25)
+              (prim T.PEqDouble
+                [ T.XECase (var 1091)
+                    [ T.XErasedAlternative (T.XConstructorPattern "A" []) (prim T.PAddDouble [var 1092, T.XEDouble 1.0]),
+                      T.XErasedAlternative (T.XConstructorPattern "B" []) (prim T.PSubDouble [var 1092, T.XEDouble 1.0])
+                    ],
+                  var 1092
+                ])))
+          (T.XEApp (var 1090) (T.XEConstructor "A"))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty csAB M.empty dblCaseProg of
+    T.Left err -> fail ("m2CodegenChecks P0 #7 unboxedDoubles case failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define private ptr @mlf.worker.1090(" ir of
+        Nothing -> fail "P0 #7 missing @mlf.worker.1090"
+        Just body ->
+          check "P0 #7 emits independent load double in arm A, arm B, and post-join (>= 3 loads)" True
+            (countSubstr "load double, ptr " body >= 3)
+  -- 10. P0 #8: `callbackKey` and `recursiveWorkerKey` encode `ScalarHint` so HintInt WB-elided closures never alias unhinted closures (both emission orders).
+  let mkWriteClosure xId aId dId =
+        T.XEAbs (name xId)
+          (prim T.PRunST
+            [ prim T.PSTBind
+                [ prim T.PNewSTArray [T.XEInt 1, var dId],
+                  T.XEAbs (name aId)
+                    (prim T.PSeq [var xId, prim T.PWriteSTArray [var aId, T.XEInt 0, var xId]])
+                ]
+            ])
+      wbPairProg fwd =
+        let c1 = mkWriteClosure 1101 1102 1100
+            c2 = mkWriteClosure 1103 1104 1100
+         in T.XELet (name 1100) (T.XEInt 0)
+              (if fwd
+               then T.XEApp (T.XEApp (T.XEConstructor "Pair") c1) c2
+               else T.XEApp (T.XEApp (T.XEConstructor "Pair") c2) c1)
+      wbPairFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1101 SH.HintInt)
+  forM_ [("int-then-poly", True), ("poly-then-int", False)] $ \(tag, fwd) ->
+    case Codegen.generatePreparedProgramWithStaticFamiliesFacts wbPairFacts B.NoStaticBindings M.empty True S.empty cs M.empty (wbPairProg fwd) of
+      T.Left err -> fail ("m2CodegenChecks P0 #8 callback (" ++ tag ++ ") failed: " ++ H.unpack err)
+      T.Right (_, chunks) -> do
+        let ir = unlines (map H.unpack chunks)
+            writeCallbacks =
+              filter
+                (\b -> "store ptr " `isInfixOf` b && ", align 8, !tbaa !4" `isInfixOf` b)
+                (allBlocks "define private ptr @mlf.code." ir)
+            withoutWb = filter (not . ("@mlf.wb.slot(" `isInfixOf`)) writeCallbacks
+            withWb = filter ("@mlf.wb.slot(" `isInfixOf`) writeCallbacks
+        check ("P0 #8 callback (" ++ tag ++ ") emits distinct HintInt and unhinted closures") True
+          (length writeCallbacks >= 2 && not (null withoutWb) && not (null withWb))
+  let mkRecWriteWorker fnId xId aId dId =
+        ( name fnId,
+          T.XEAbs (name xId)
+            (prim T.PRunST
+              [ prim T.PSTBind
+                  [ prim T.PNewSTArray [T.XEInt 1, var dId],
+                    T.XEAbs (name aId)
+                      (prim T.PSeq
+                        [ var xId,
+                          prim T.PSeq
+                            [ prim T.PWriteSTArray [var aId, T.XEInt 0, var xId],
+                              T.XEApp (var fnId) (var xId)
+                            ]
+                        ])
+                  ]
+              ])
+        )
+      recWbProg =
+        T.XELet (name 1110) (T.XEInt 0)
+          (T.XELetRec [mkRecWriteWorker 1111 1112 1113 1110]
+            (T.XELetRec [mkRecWriteWorker 1114 1115 1116 1110]
+              (T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 1111)) (var 1114))))
+      recWbFacts = WW.CodegenFacts CF.emptyFacts IM.empty (IM.singleton 1112 SH.HintInt)
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts recWbFacts B.NoStaticBindings M.empty True S.empty cs M.empty recWbProg of
+    T.Left err -> fail ("m2CodegenChecks P0 #8 recursiveWorkerKey failed: " ++ H.unpack err)
+    T.Right (_, chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+      check "P0 #8 recursiveWorkerKey keeps @mlf.worker.1111 distinct from @mlf.worker.1114" True
+        ("define private ptr @mlf.worker.1111(" `isInfixOf` ir && "define private ptr @mlf.worker.1114(" `isInfixOf` ir)
 
 run :: IO ()
 run = m2CodegenChecks >> writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks

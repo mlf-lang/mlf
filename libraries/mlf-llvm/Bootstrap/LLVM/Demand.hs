@@ -11,7 +11,8 @@ module Bootstrap.LLVM.Demand
    orderedDemandIn, orderedDemandInWithWrappers, orderedDemandCore,
    analyzeWorkerDemands, analyzeWorkerDemandsWithCore,
    prodCaseFieldBinders,
-   callSiteEvalPlan, planPrivateUnbox, maxProdUnpackArity, maxUnboxedRegisters) where {
+   callSiteEvalPlan, callSiteEvalPlanWithCaptures,
+   planPrivateUnbox, maxProdUnpackArity, maxUnboxedRegisters) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
@@ -29,7 +30,7 @@ module Bootstrap.LLVM.Demand
 
   -- Depth <= 2 compact demand lattice (no nested ProdUnpack).
   data FieldDemand = FAbs | FLazy | FStrict;
-  data ArgDemand = Abs | Lazy | HeadStrict | ProdUnpack String ([] FieldDemand);
+  data ArgDemand = Abs | Lazy | HeadStrict | ProdUnpack String ([] FieldDemand) ([] Int);
   data FieldCpr = CprUnknown | CprWhnf | CprDouble;
   -- Cross-function $w return CPR is locked to 2-register shapes in M2:
   --   CprProd ctor arity fieldCprs  (arity in 1..2: {ptr,ptr}/{double,ptr}/{i64,i64})
@@ -58,7 +59,10 @@ module Bootstrap.LLVM.Demand
 
   data WorkerDemand = WorkerDemand ([] ArgDemand) ([] XName) Bool ReturnCpr;
 
-  data EvalStep = ForceParam Int | UnpackParam Int String ([] FieldDemand);
+  data EvalStep
+    = ForceParam Int
+    | UnpackParam Int String ([] FieldDemand) ([] Int)
+    | ForceCapture Int;
   data UnboxPlan = UnboxPlan ([] ArgDemand) ([] EvalStep) ([] Int) ReturnCpr;
 
   wdArgs :: WorkerDemand -> [] ArgDemand;
@@ -93,9 +97,10 @@ module Bootstrap.LLVM.Demand
       Abs -> case b of { Abs -> True; _ -> False };
       Lazy -> case b of { Lazy -> True; _ -> False };
       HeadStrict -> case b of { HeadStrict -> True; _ -> False };
-      ProdUnpack c1 fs1 ->
+      ProdUnpack c1 fs1 ord1 ->
         case b of {
-          ProdUnpack c2 fs2 -> eqString c1 c2 && L.eqList eqFieldDemand fs1 fs2;
+          ProdUnpack c2 fs2 ord2 ->
+            eqString c1 c2 && L.eqList eqFieldDemand fs1 fs2 && L.eqList (==) ord1 ord2;
           _ -> False
         }
     };
@@ -637,13 +642,20 @@ module Bootstrap.LLVM.Demand
                                (\acc p ->
                                   case IM.lookup (O.nameId p) argByParam of {
                                     Just arg -> A.appendDemand acc (pureEval local arg);
-                                    Nothing -> A.barrierAfter acc
+                                    Nothing ->
+                                      if L.elem O.eqName p (A.captures function)
+                                      then A.appendDemand acc (pureEval local (Core.CVar p))
+                                      else A.barrierAfter acc
                                   })
                                (A.EntryDemand [] True)
-                               (A.entryOrder function)
+                               (A.entryOrder function);
+                           completedCall =
+                             if A.demandComplete (A.entrySummary function)
+                             then callDemand
+                             else A.barrierAfter callDemand
                          } in case ctx of {
-                           PureValue -> callDemand;
-                           _ -> A.barrierAfter callDemand
+                           PureValue -> completedCall;
+                           _ -> A.barrierAfter completedCall
                          };
                   Nothing ->
                     case IM.lookup (O.nameId name) direct of {
@@ -652,14 +664,15 @@ module Bootstrap.LLVM.Demand
                         then A.EntryDemand [] True
                         else if L.length arguments /= arity
                              then A.EntryDemand [] False
-                             else L.foldlStrict
-                               (\acc idx ->
-                                  case L.at idx arguments of {
-                                    Just arg -> A.appendDemand acc (pureEval local arg);
-                                    Nothing -> A.barrierAfter acc
-                                  })
-                               (A.EntryDemand [] True)
-                               order;
+                             else A.barrierAfter
+                               (L.foldlStrict
+                                  (\acc idx ->
+                                     case L.at idx arguments of {
+                                       Just arg -> A.appendDemand acc (pureEval local arg);
+                                       Nothing -> A.barrierAfter acc
+                                     })
+                                  (A.EntryDemand [] True)
+                                  order);
                       Nothing -> A.barrierAfter (pureEval local fn)
                     }
                 }
@@ -767,43 +780,50 @@ module Bootstrap.LLVM.Demand
       Nothing -> Nothing
     };
 
-  -- Leading contiguous prefix of `names` that belong exclusively to `fieldIds`.
-  -- Stops immediately at any outer parameter, capture, or local variable so
-  -- field strictness can never overtake an earlier force or panic barrier.
-  leadingFieldPrefix :: IntSet -> [] XName -> IntSet;
-  leadingFieldPrefix fieldIds names =
+  -- Leading contiguous prefix of `names` that belong exclusively to pattern
+  -- field binders, preserving exact first-force field index order and stopping
+  -- immediately at any outer parameter, capture, or panic barrier.
+  leadingFieldOrder :: IntMap Int -> [] XName -> [] Int;
+  leadingFieldOrder fieldIdxById names =
     let {
-      go acc remaining =
-        seq acc
+      go seen rev remaining =
+        seq seen
           (case remaining of {
-             [] -> acc;
+             [] -> L.reverse rev;
              (:) n rest ->
                let { nid = O.nameId n } in
-               if IS.member nid fieldIds
-               then go (IS.insert nid acc) rest
-               else acc
+               case IM.lookup nid fieldIdxById of {
+                 Just idx ->
+                   if IS.member idx seen
+                   then go seen rev rest
+                   else go (IS.insert idx seen) ((:) idx rev) rest;
+                 Nothing -> L.reverse rev
+               }
            })
-    } in go IS.empty names;
+    } in go IS.empty [] names;
 
   inferProdFieldDemands :: EvalContext -> IntSet -> Map String ((,) Int Int) ->
                            IntMap ((,) Int ([] Int)) -> Map XName A.WorkerFunction ->
                            CF.ConstructorFieldFacts ->
-                           String -> [] (Maybe XName) -> XErased -> [] FieldDemand;
+                           String -> [] (Maybe XName) -> XErased -> (,) ([] FieldDemand) ([] Int);
   inferProdFieldDemands ctx staticWhnf families direct fs ctorFacts ctor fields body =
     let {
-      fieldIds =
+      indexedFields = L.zip (L.range 0 (L.length fields - 1)) fields;
+      fieldIdxById =
         L.foldlStrict
-          (\acc opt ->
+          (\acc ((,) idx opt) ->
              case opt of {
                Nothing -> acc;
-               Just n -> IS.insert (O.nameId n) acc
+               Just n ->
+                 let { next = IM.insert (O.nameId n) idx acc } in seq next next
              })
-          IS.empty
-          fields;
+          IM.empty
+          indexedFields;
       -- Analyze `body` with fields left unbound in `local` so each field force
       -- appears explicitly in `demandNames armDemand` at its true position.
       armDemand = orderedDemandIn ctx staticWhnf families direct fs M.empty body;
-      strictByOrder = leadingFieldPrefix fieldIds (A.demandNames armDemand);
+      rawOrder = leadingFieldOrder fieldIdxById (A.demandNames armDemand);
+      strictByOrder = IS.fromList rawOrder;
       classifyField ((,) idx opt) =
         case opt of {
           Nothing -> FAbs;
@@ -811,11 +831,20 @@ module Bootstrap.LLVM.Demand
             let { nid = O.nameId n } in
             if L.not (occursFreeId nid body)
             then FAbs
-            else if CF.isFieldStrict ctorFacts ctor idx || IS.member nid strictByOrder
+            else if CF.isFieldStrict ctorFacts ctor idx || IS.member idx strictByOrder
                  then FStrict
                  else FLazy
-        }
-    } in L.map classifyField (L.zip (L.range 0 (L.length fields - 1)) fields);
+        };
+      fieldDemands = L.map classifyField indexedFields;
+      fieldOrder =
+        L.filter
+          (\idx ->
+             case L.at idx fieldDemands of {
+               Just FStrict -> True;
+               _ -> False
+             })
+          rawOrder
+    } in (,) fieldDemands fieldOrder;
 
   argRegisterWidth :: ArgDemand -> Int;
   argRegisterWidth d =
@@ -823,7 +852,7 @@ module Bootstrap.LLVM.Demand
       Abs -> 0;
       Lazy -> 1;
       HeadStrict -> 1;
-      ProdUnpack _ fields ->
+      ProdUnpack _ fields _ ->
         L.foldlStrict
           (\acc fd -> case fd of { FAbs -> acc; _ -> acc + 1 })
           0
@@ -842,7 +871,7 @@ module Bootstrap.LLVM.Demand
           [] -> L.reverse rev;
           (:) d rest ->
             case d of {
-              ProdUnpack _ _ ->
+              ProdUnpack _ _ _ ->
                 let { w = argRegisterWidth d } in
                 if budget > maxUnboxedRegisters && w > 1
                 then demote ((:) HeadStrict rev) rest (budget - w + 1)
@@ -952,6 +981,15 @@ module Bootstrap.LLVM.Demand
       XELetRec _ body ->
         scanReturnCpr constructors families hints ctorFacts wrappers fs knownWhnf body;
       XECase _ [] -> Nothing;
+      XECase _ ((:) (XErasedAlternative (XDefaultPattern Nothing) body) _) ->
+        scanReturnCpr constructors families hints ctorFacts wrappers fs knownWhnf body;
+      XECase scrut ((:) (XErasedAlternative (XDefaultPattern (Just n)) body) _) ->
+        let {
+          nextKnown =
+            if fieldIsWhnfAtom knownWhnf fs scrut
+            then IS.insert (O.nameId n) knownWhnf
+            else knownWhnf
+        } in scanReturnCpr constructors families hints ctorFacts wrappers fs nextKnown body;
       XECase _ alts ->
         L.foldlStrict
           (\acc (XErasedAlternative pat body) ->
@@ -1334,8 +1372,9 @@ module Bootstrap.LLVM.Demand
              then Lazy
              else case findDominatingProdCase constructors families pid body of {
                Just (ProdCaseSite ctor fields armBody) ->
-                 ProdUnpack ctor
-                   (inferProdFieldDemands ctx staticWhnf families direct fs ctorFacts ctor fields armBody);
+                 case inferProdFieldDemands ctx staticWhnf families direct fs ctorFacts ctor fields armBody of {
+                   (,) fieldDemands fieldOrder -> ProdUnpack ctor fieldDemands fieldOrder
+                 };
                Nothing -> HeadStrict
              };
       rawArgs = L.map classifyParam (A.parameters f);
@@ -1398,28 +1437,42 @@ module Bootstrap.LLVM.Demand
          })
       fs;
 
-  -- Build the exact call-site argument evaluation schedule from wdOrderedPrefix.
-  -- Guarantees that if wdOrderedPrefix is [q, p], callers force q BEFORE
-  -- forcing/unpacking p (preserving panic order for #226 INDEX).
-  callSiteEvalPlan :: [] XName -> WorkerDemand -> [] EvalStep;
-  callSiteEvalPlan params demand =
+  -- Build the exact call-site evaluation schedule from wdOrderedPrefix,
+  -- interleaving parameters and strict captures in exact entry order
+  -- (preserving panic order for #226 INDEX and capture-vs-param order).
+  callSiteEvalPlanWithCaptures :: [] XName -> [] XName -> WorkerDemand -> [] EvalStep;
+  callSiteEvalPlanWithCaptures captures params demand =
     let {
       paramIndex =
         L.foldlStrict
           (\acc ((,) idx p) -> IM.insert (O.nameId p) idx acc)
           IM.empty
           (L.zip (L.range 0 (L.length params - 1)) params);
+      captureIndex =
+        L.foldlStrict
+          (\acc ((,) idx c) -> IM.insert (O.nameId c) idx acc)
+          IM.empty
+          (L.zip (L.range 0 (L.length captures - 1)) captures);
       args = wdArgs demand;
       stepFor p =
-        case IM.lookup (O.nameId p) paramIndex of {
-          Nothing -> Nothing;
+        let { pid = O.nameId p } in
+        case IM.lookup pid paramIndex of {
           Just idx ->
             case L.at idx args of {
-              Just (ProdUnpack ctor fieldDems) -> Just (UnpackParam idx ctor fieldDems);
+              Just (ProdUnpack ctor fieldDems fieldOrder) ->
+                Just (UnpackParam idx ctor fieldDems fieldOrder);
               _ -> Just (ForceParam idx)
+            };
+          Nothing ->
+            case IM.lookup pid captureIndex of {
+              Just capIdx -> Just (ForceCapture capIdx);
+              Nothing -> Nothing
             }
         }
     } in L.mapMaybe stepFor (wdOrderedPrefix demand);
+
+  callSiteEvalPlan :: [] XName -> WorkerDemand -> [] EvalStep;
+  callSiteEvalPlan = callSiteEvalPlanWithCaptures [];
 
   -- Iron Law 1: Locked workers (kernelIds U excluded) remain boxed; private $w
   -- worker plans are emitted for non-locked workers (including exported workers
@@ -1447,7 +1500,7 @@ module Bootstrap.LLVM.Demand
           (\d ->
              case d of {
                Abs -> True;
-               ProdUnpack _ _ -> True;
+               ProdUnpack _ _ _ -> True;
                Lazy -> False;
                HeadStrict -> False
              })
@@ -1460,6 +1513,6 @@ module Bootstrap.LLVM.Demand
         }
     } in
     if hasArgGain || hasReturnGain || L.not (L.null doubleParams)
-    then Just (UnboxPlan args (callSiteEvalPlan params demand) doubleParams (wdReturn demand))
+    then Just (UnboxPlan args (callSiteEvalPlanWithCaptures (A.captures f) params demand) doubleParams (wdReturn demand))
     else Nothing
 }
