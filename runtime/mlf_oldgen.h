@@ -416,6 +416,7 @@ static int old_suppress_direct_gc; /* set by caller when Nursery is active! */
  * Default 8 MiB floor keeps transient bignum churn cache-resident and bounds RSS
  * without triggering spurious Major GCs on long-lived retained bignums. */
 static size_t old_external_live_bytes;
+static size_t old_external_live_after_gc;
 static size_t old_external_floor_bytes = 8u * 1024u * 1024u;
 static size_t old_external_next_gc_bytes = 8u * 1024u * 1024u;
 
@@ -475,15 +476,20 @@ static inline int old_external_due(void) {
     return old_external_live() >= old_external_next_gc_bytes;
 }
 
-static inline void old_update_external_watermark(size_t div) {
-    size_t ext_live = old_external_live();
-    size_t ext_grow = ext_live / (div ? div : 1u);
+static inline size_t old_compute_external_next_gc(size_t base_live, size_t div) {
+    size_t ext_grow = base_live / (div ? div : 1u);
     if (ext_grow < old_external_floor_bytes) ext_grow = old_external_floor_bytes;
     if (old_gc_cap_bytes && ext_grow > old_gc_cap_bytes) ext_grow = old_gc_cap_bytes;
     if (old_max_heap_bytes && old_max_heap_bytes >= 512u * 1024u && ext_grow > old_max_heap_bytes / 2u) {
         ext_grow = old_max_heap_bytes / 2u;
     }
-    old_external_next_gc_bytes = (ext_grow > SIZE_MAX - ext_live) ? SIZE_MAX : (ext_live + ext_grow);
+    return (ext_grow > SIZE_MAX - base_live) ? SIZE_MAX : (base_live + ext_grow);
+}
+
+static inline void old_update_external_watermark(size_t div) {
+    size_t ext_live = old_external_live();
+    old_external_live_after_gc = ext_live;
+    old_external_next_gc_bytes = old_compute_external_next_gc(ext_live, div);
 }
 
 /* ============================================================================
@@ -2193,13 +2199,21 @@ static MLF_UNUSED_OK void old_init(const OldGenHooks *hooks, uintptr_t stack_bot
 
 static MLF_UNUSED_OK void old_set_max_heap_bytes(size_t bytes) {
     old_max_heap_bytes = bytes;
-    if (bytes > 0u && bytes >= 512u * 1024u && old_next_gc_bytes > bytes / 2u) {
-        old_next_gc_bytes = bytes / 2u;
-    }
-    if (bytes > 0u && bytes >= 512u * 1024u && old_external_floor_bytes > bytes / 4u) {
-        old_external_floor_bytes = bytes / 4u;
-        if (old_external_floor_bytes < 256u * 1024u) old_external_floor_bytes = 256u * 1024u;
-        old_update_external_watermark(old_free_space_divisor);
+    if (bytes > 0u && bytes >= 512u * 1024u) {
+        if (old_next_gc_bytes > bytes / 2u) {
+            old_next_gc_bytes = bytes / 2u;
+        }
+        if (old_external_floor_bytes > bytes / 4u) {
+            old_external_floor_bytes = bytes / 4u;
+            if (old_external_floor_bytes < 256u * 1024u) old_external_floor_bytes = 256u * 1024u;
+        }
+        /* Recompute external trigger against last post-GC surviving external bytes
+         * and clamp monotonically downward so tightening max_heap_bytes never
+         * postpones collection by rebasing onto uncollected transient bytes. */
+        size_t ext_cand = old_compute_external_next_gc(old_external_live_after_gc, old_free_space_divisor);
+        if (ext_cand < old_external_next_gc_bytes) {
+            old_external_next_gc_bytes = ext_cand;
+        }
     }
 }
 
