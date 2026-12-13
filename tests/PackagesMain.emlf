@@ -58,6 +58,8 @@ main = do
  case args of
   (:) "--fail-command" [] -> exitWith 17
   (:) "--package-gc-check" ((:) prefix ((:) binary [])) -> P.checkGC prefix binary
+  (:) "--manifest-drift-check" ((:) mode ((:) manifestPath ((:) mutatePath []))) -> P.checkManifestDrift mode manifestPath mutatePath
+  (:) "--manifest-symlink-drift" ((:) mode ((:) manifestPath ((:) targetName ((:) dir [])))) -> P.checkManifestSymlinkDrift mode manifestPath targetName dir
   (:) "--integration" rest -> runPackages (S.append (O.words "--tag mode:integration") rest)
   (:) "--releases" rest -> runPackages (S.append (O.words "--tag mode:distribution") rest)
   (:) "release" _ -> Releases.githubFixture args
