@@ -14,11 +14,12 @@ import qualified Bootstrap.LLVM.Codegen as C
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Kernel as K
 import qualified Bootstrap.LLVM.Optimize as O
+import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified MLF.Primitive as P
 n i = T.XName i "test"
 a = n 10; b = n 20; x = n 30; y = n 40; f = n 50; g = n 60
 state = B.Output 0 (B.emptyInstructions "") "entry" [] []
-  (B.ConstructorLayout M.empty M.empty) (B.FunctionScope M.empty M.empty T.Nothing) Set.empty M.empty Set.empty Set.empty Set.empty M.empty True M.empty M.empty M.empty M.empty M.empty Set.empty M.empty M.empty M.empty
+  (B.ConstructorLayout M.empty M.empty) (B.FunctionScope M.empty M.empty T.Nothing) Set.empty M.empty Set.empty Set.empty Set.empty M.empty True M.empty M.empty M.empty M.empty M.empty Set.empty WW.emptyPlan M.empty
 key st clear caps arg expr = C.callbackKey st clear caps arg expr
 same a b = case (a,b) of { (T.Just x,T.Just y) -> S.eqList P.eqString x y; _ -> False }
 assert label value = if value then putStrLn ("PASS "++label) else error label

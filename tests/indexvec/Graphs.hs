@@ -2944,6 +2944,64 @@ checkedFallthroughSharingChecks = do
         let ir = unlines (map H.unpack chunks)
          in check ("P1-1 (" ++ tag ++ ") preserves musttail on recursive worker with local JoinRec arg") True
               ("musttail call ptr @mlf.worker.930(" `isInfixOf` ir)
+  -- P1 #5: CoreTailWW (ParamAbsent ReturnBoxed) and ReturnDouble preserve self musttail when a tail-call arg contains JoinRec.
+  let p15BoxedProg =
+        T.XELetRec
+          [(name 935,
+            T.XEAbs (name 936)
+              (T.XEAbs (name 937)
+                (choose (prim T.PEqInt [var 936, T.XEInt 0])
+                  (T.XEInt 7)
+                  (T.XEApp
+                    (T.XEApp (var 935)
+                      (T.XELetRec
+                        [(name 938,
+                          T.XEAbs (name 939)
+                            (choose (prim T.PLtInt [var 939, T.XEInt 0])
+                              (prim T.PPanic [T.XEString "bad"])
+                              (choose (prim T.PEqInt [var 939, T.XEInt 0])
+                                (prim T.PSubInt [var 936, T.XEInt 1])
+                                (T.XEApp (var 938) (prim T.PSubInt [var 939, T.XEInt 1])))))]
+                        (T.XEApp (var 938) (T.XEInt 1))))
+                    (T.XEInt 0)))))]
+          (T.XEApp (T.XEApp (var 935) (T.XEInt 10)) (T.XEInt 0))
+  forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
+    case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p15BoxedProg of
+      T.Left err -> fail ("P1 #5 CoreTailWW codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
+      T.Right ((,,,) _ chunks _ _) ->
+        let ir = unlines (map H.unpack chunks)
+         in check ("P1 #5 CoreTailWW (" ++ tag ++ ") preserves musttail on @mlf.result.935 with JoinRec arg") True
+              ("musttail call ptr @mlf.result.935(" `isInfixOf` ir)
+  let p15DoubleProg =
+        T.XELetRec
+          [(name 990,
+            T.XEAbs (name 991)
+              (T.XEAbs (name 992)
+                (prim T.PSeq
+                  [ var 992,
+                    choose (prim T.PEqInt [var 991, T.XEInt 0])
+                      (var 992)
+                      (T.XEApp
+                        (T.XEApp (var 990)
+                          (T.XELetRec
+                            [(name 993,
+                              T.XEAbs (name 994)
+                                (choose (prim T.PLtInt [var 994, T.XEInt 0])
+                                  (prim T.PPanic [T.XEString "bad"])
+                                  (choose (prim T.PEqInt [var 994, T.XEInt 0])
+                                    (prim T.PSubInt [var 991, T.XEInt 1])
+                                    (T.XEApp (var 993) (prim T.PSubInt [var 994, T.XEInt 1])))))]
+                            (T.XEApp (var 993) (T.XEInt 1))))
+                        (prim T.PAddDouble [var 992, T.XEDouble 1.0]))
+                  ])))]
+          (T.XEApp (T.XEApp (var 990) (T.XEInt 10)) (T.XEDouble 0.0))
+  forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
+    case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p15DoubleProg of
+      T.Left err -> fail ("P1 #5 ReturnDouble codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
+      T.Right ((,,,) _ chunks _ _) ->
+        let ir = unlines (map H.unpack chunks)
+         in check ("P1 #5 ReturnDouble (" ++ tag ++ ") preserves musttail on @mlf.result.990 with JoinRec arg") True
+              ("musttail call double @mlf.result.990(" `isInfixOf` ir)
   -- Non-CLam bind continuations normalized to CLam via trySink or branch folding
   -- (tested from XErased through CoreLint, linted chains=True, and actual generatePreparedProgram):
   let genBindCases prog =

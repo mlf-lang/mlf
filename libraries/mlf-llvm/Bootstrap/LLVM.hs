@@ -9,6 +9,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
   import qualified Bootstrap.Host as Host;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IntMap as IM;
+  import qualified Bootstrap.IntSet as IS;
   import qualified Bootstrap.Set as Set;
   import qualified Bootstrap.Data as D;
   import qualified Bootstrap.Primitive as P;
@@ -302,25 +303,73 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          (\((,) name ((,) tag arity)) ->
             runtimePack ((:) name ((:) (showInt tag) ((:) (showInt arity) []))))
          (M.toList constructors));
+  erasedHasWriteSTArray :: XErased -> Bool;
+  erasedHasWriteSTArray root =
+    let {
+      go work =
+        case work of {
+          [] -> False;
+          (:) expr rest ->
+            case expr of {
+              XEPrimitive PWriteSTArray -> True;
+              XEAbs _ body -> go ((:) body rest);
+              XEApp f a -> go ((:) f ((:) a rest));
+              XELet _ rhs body -> go ((:) rhs ((:) body rest));
+              XELetRec defs body ->
+                go (L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              XECase scrut alts ->
+                go ((:) scrut (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
+              _ -> go rest
+            }
+        }
+    } in go ((:) root []);
+  hintsHaveDouble :: IntMap ScalarHint.ScalarHint -> Bool;
+  hintsHaveDouble hints =
+    IM.foldlWithKey
+      (\found _ h ->
+         if found
+         then True
+         else case h of {
+           ScalarHint.HintDouble -> True;
+           _ -> False
+         })
+      False
+      hints;
+  needsHintInputKey :: XErased -> IntMap ScalarHint.ScalarHint -> Bool;
+  needsHintInputKey erased hints =
+    erasedHasWriteSTArray erased || hintsHaveDouble hints;
   checkedInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
   checkedInputKey requireIO checked =
     if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else let {
+           term = Checked.term checked;
            declarations =
-             case Checked.term checked of {
+             case term of {
                XWithData ds _ -> ds;
                _ -> []
-             }
+             };
+           erased = X.erase term;
+           rawHints = ScalarHint.extractCheckedHints declarations term;
+           baseFields =
+             (:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
+               ((:) runtimeAbi
+                  ((:) (runtimeBool (ioType (Checked.typeOf checked)))
+                     ((:) (constructorKey (entryConstructors declarations))
+                        ((:) (runtimePack (L.map D.prettyDeclaration declarations)) []))))
          } in
-         Right
-           (runtimePack
-              ((:) "MLF-CODEGEN-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
-                 ((:) runtimeAbi
-                    ((:) (runtimeBool (ioType (Checked.typeOf checked)))
-                       ((:) (constructorKey (entryConstructors declarations))
-                          ((:) (runtimePack (L.map D.prettyDeclaration declarations))
-                             ((:) (canonicalErasedKey (X.erase (Checked.term checked))) [])))))));
+         if L.not (needsHintInputKey erased rawHints)
+         then Right (runtimePack (L.append baseFields ((:) (canonicalErasedKey erased) [])))
+         else case Optimize.copyIntTracked False (IM.keysSet rawHints) IM.empty 0 IM.empty erased of {
+           (,,) normalized _ canonOrigins ->
+             let {
+               canonHints = ScalarHint.remapHints canonOrigins rawHints
+             } in
+             Right
+               (runtimePack
+                  (L.append baseFields
+                     ((:) (runtimeErased normalized) ((:) (scalarHintsKey canonHints) []))))
+         };
   scalarHintTag :: ScalarHint.ScalarHint -> String;
   scalarHintTag hint =
     case hint of {
@@ -402,43 +451,66 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
         };
       EntryRec bindings -> XELetRec (L.map (entryMask live) bindings) body
     };
-  entryRuntimeKey :: XErased -> String;
+  entryRuntimeKeyWithHints :: IntMap ScalarHint.ScalarHint -> XErased -> (,) String (Maybe String);
   -- Freshen identities before constructing the dependency map, independently
   -- of their original allocation, then normalize again after masking so
   -- binder allocations inside an irrelevant body cannot move live identities.
-  entryRuntimeKey expression =
-    let {
-      unique = L.fst (Optimize.runFresh (Optimize.copy M.empty expression) 0)
-    } in
-    case entrySpine [] unique of {
-      (,) groups entry ->
+  entryRuntimeKeyWithHints rawHints expression =
+    case Optimize.copyIntTracked False (IM.keysSet rawHints) IM.empty 0 IM.empty expression of {
+      (,,) unique _ origins1 ->
         let {
-          definitions = M.fromList Optimize.compareName (L.concatMap entryBindings groups)
+          hints1 = ScalarHint.remapHints origins1 rawHints
         } in
-        let {
-          live = entryReach definitions Set.empty (Set.toList (Optimize.free entry))
-        } in
-        canonicalErasedKey (L.foldr (entryGroup live) entry groups)
+        case entrySpine [] unique of {
+          (,) groups entry ->
+            let {
+              definitions = M.fromList Optimize.compareName (L.concatMap entryBindings groups);
+              live = entryReach definitions Set.empty (Set.toList (Optimize.free entry));
+              deadIds =
+                IS.fromList
+                  (L.map (\((,) n _) -> Optimize.nameId n)
+                     (L.filter (\((,) n _) -> L.not (Set.member Optimize.compareName n live))
+                        (L.concatMap entryBindings groups)));
+              liveHints1 = IM.filterWithKey (\k _ -> L.not (IS.member k deadIds)) hints1;
+              masked = L.foldr (entryGroup live) entry groups
+            } in
+            case Optimize.copyIntTracked False (IM.keysSet liveHints1) IM.empty 0 IM.empty masked of {
+              (,,) normalized _ origins2 ->
+                let {
+                  canonHints = ScalarHint.remapHints origins2 liveHints1;
+                  erasedKey = runtimeErased normalized
+                } in
+                if needsHintInputKey normalized canonHints
+                then (,) erasedKey (Just (scalarHintsKey canonHints))
+                else (,) erasedKey Nothing
+            }
+        }
     };
   crateInputKey :: Bool -> Checked.CheckedTerm -> Either String String;
   crateInputKey requireIO checked =
     if (requireIO && L.not (ioType (Checked.typeOf checked)))
     then Left "program must have type IO a to run"
     else let {
+           term = Checked.term checked;
            declarations =
-             case Checked.term checked of {
+             case term of {
                XWithData ds _ -> ds;
                _ -> []
-             }
+             };
+           rawHints = ScalarHint.extractCheckedHints declarations term;
+           keyPair = entryRuntimeKeyWithHints rawHints (X.erase term);
+           baseFields =
+             (:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
+               ((:) runtimeAbi
+                  ((:) (runtimeBool (ioType (Checked.typeOf checked)))
+                     ((:) (constructorKey (entryConstructors declarations))
+                        ((:) (runtimePack (L.map D.prettyDeclaration declarations))
+                           ((:) (L.fst keyPair) [])))))
          } in
-         Right
-           (runtimePack
-              ((:) "MLF-CODEGEN-CRATE-INPUT-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"
-                 ((:) runtimeAbi
-                    ((:) (runtimeBool (ioType (Checked.typeOf checked)))
-                       ((:) (constructorKey (entryConstructors declarations))
-                          ((:) (runtimePack (L.map D.prettyDeclaration declarations))
-                             ((:) (entryRuntimeKey (X.erase (Checked.term checked))) [])))))));
+         case L.snd keyPair of {
+           Nothing -> Right (runtimePack baseFields);
+           Just hKey -> Right (runtimePack (L.append baseFields ((:) hKey [])))
+         };
   -- One link symbol covers the complete value layout and primitive contract.
   -- Replace it whenever the boundary changes so old producers cannot link
   -- merely by requiring a subset of the current runtime's capabilities.
