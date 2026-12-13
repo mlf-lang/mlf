@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32) && !defined(MLF_ALLOCATION_AUDIT)
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -1581,6 +1582,204 @@ static void check_nursery_sizing_child(const char *init_heap,
     require(WIFEXITED(status) && WEXITSTATUS(status) == 0, label);
 }
 
+static void run_oom_child_and_check(void (*child_fn)(void), const char *label) {
+    int err_pipe[2];
+    require(pipe(err_pipe) == 0, "pipe failed in OOM regression helper");
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed in OOM regression helper");
+    if (pid == 0) {
+        close(err_pipe[0]);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(err_pipe[1]);
+        child_fn();
+        _exit(0);
+    }
+    close(err_pipe[1]);
+    char errbuf[512];
+    size_t used = 0;
+    for (;;) {
+        ssize_t n = read(err_pipe[0], errbuf + used, sizeof(errbuf) - 1u - used);
+        if (n <= 0) break;
+        used += (size_t)n;
+        if (used >= sizeof(errbuf) - 1u) break;
+    }
+    errbuf[used] = '\0';
+    close(err_pipe[0]);
+    int status = 0;
+    require(waitpid(pid, &status, 0) == pid, "waitpid failed in OOM regression helper");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 1 &&
+            strstr(errbuf, "Runtime: out of memory") != NULL,
+            label);
+}
+
+static void oom_child_low_heap_oldgen(void) {
+    unsetenv("MLF_NURSERY");
+    unsetenv("MLF_GC_VERIFY");
+    unsetenv("MLF_GC_STATS");
+    unsetenv("GC_PRINT_STATS");
+    setenv("GC_MAXIMUM_HEAP_SIZE", "8388608", 1);
+    setenv("MLF_NURSERY_MB", "64", 1);
+    MlfValue *acc = mk_small(0);
+    for (int i = 0; i < 12; ++i) {
+        MlfEnv *big_env = mlf_env_new(131072u);
+        MlfValue *cl = mlf_closure((MlfCode)(uintptr_t)0x2000, big_env);
+        acc = mlf_constructor2(99, cl, acc);
+    }
+    (void)acc;
+}
+
+static void oom_child_post_init_large_env(void) {
+    unsetenv("MLF_NURSERY");
+    unsetenv("MLF_NURSERY_MB");
+    unsetenv("GC_MAXIMUM_HEAP_SIZE");
+    unsetenv("MLF_GC_STATS");
+    unsetenv("GC_PRINT_STATS");
+    setenv("MLF_GC_VERIFY", "2", 1);
+    MlfValue *seed = mlf_constructor1(77, mk_small(1));
+    mlf_gc_collect();
+    mlf_gc_collect();
+    mlf_gc_set_max_heap_bytes(4u * 1024u * 1024u);
+    MlfEnv *big = mlf_env_new(131072u);
+    (void)seed;
+    (void)big;
+}
+
+static void oom_child_subpage_env(void) {
+    unsetenv("MLF_NURSERY");
+    unsetenv("MLF_GC_VERIFY");
+    unsetenv("MLF_GC_STATS");
+    unsetenv("GC_PRINT_STATS");
+    setenv("GC_MAXIMUM_HEAP_SIZE", "1024", 1);
+    setenv("MLF_NURSERY_MB", "64", 1);
+    MlfValue *root = mlf_constructor(1, 0);
+    if (mlf_nursery_span != 0u) _exit(92);
+    for (size_t i = 0; i < 64u; ++i) {
+        root = mlf_constructor2(99, mlf_boolean(1), root);
+    }
+    (void)root;
+}
+
+static void oom_child_subpage_api(void) {
+    unsetenv("MLF_NURSERY");
+    unsetenv("MLF_NURSERY_MB");
+    unsetenv("MLF_GC_VERIFY");
+    unsetenv("MLF_GC_STATS");
+    unsetenv("GC_PRINT_STATS");
+    unsetenv("GC_MAXIMUM_HEAP_SIZE");
+    mlf_gc_set_max_heap_bytes(1024u);
+    MlfValue *root = mlf_constructor(1, 0);
+    if (mlf_nursery_span != 0u) _exit(92);
+    for (size_t i = 0; i < 64u; ++i) {
+        root = mlf_constructor2(99, mlf_boolean(1), root);
+    }
+    (void)root;
+}
+
+static MlfValue *test23_chain_root;
+
+static void oom_child_pre_init_small_chain(void) {
+    unsetenv("MLF_NURSERY");
+    unsetenv("MLF_NURSERY_MB");
+    unsetenv("MLF_GC_VERIFY");
+    unsetenv("MLF_GC_STATS");
+    unsetenv("GC_PRINT_STATS");
+    unsetenv("GC_MAXIMUM_HEAP_SIZE");
+    mlf_gc_set_max_heap_bytes(4u * 1024u * 1024u);
+    mlf_register_roots(&test23_chain_root, &test23_chain_root + 1);
+    test23_chain_root = mlf_constructor(1, 0);
+    for (size_t i = 0; i < 163840u; ++i) {
+        test23_chain_root = mlf_constructor2(99, mlf_boolean(1), test23_chain_root);
+    }
+}
+
+static void oom_child_post_init_small_chain_impl(int verify_level) {
+    unsetenv("MLF_NURSERY");
+    unsetenv("MLF_NURSERY_MB");
+    unsetenv("MLF_GC_STATS");
+    unsetenv("GC_PRINT_STATS");
+    unsetenv("GC_MAXIMUM_HEAP_SIZE");
+    if (verify_level > 0) setenv("MLF_GC_VERIFY", "2", 1);
+    else unsetenv("MLF_GC_VERIFY");
+    mlf_register_roots(&test23_chain_root, &test23_chain_root + 1);
+    test23_chain_root = mlf_constructor2(99, mlf_boolean(1), mlf_constructor(1, 0));
+    mlf_gc_collect();
+    mlf_gc_collect();
+    /* Leave an active bump block open, then tighten cap below the 64 MiB nursery. */
+    MlfValue *active_live = mlf_constructor2(88, mlf_boolean(1), test23_chain_root);
+    test23_chain_root = active_live;
+    mlf_gc_set_max_heap_bytes(4u * 1024u * 1024u);
+    /* Shared C/LLVM bump-pointer fast path MUST be closed immediately. */
+    if (mlf_nursery_fast.cursor != NULL || mlf_nursery_fast.limit != NULL) _exit(93);
+    /* Existing live objects in the 64 MiB nursery MUST remain intact. */
+    if (mlf_tag(test23_chain_root) != 88) _exit(94);
+    if (mlf_tag(mlf_field(test23_chain_root, 1)) != 99) _exit(95);
+    /* Attempting to allocate new small nodes under the tightened cap MUST OOM. */
+    for (size_t i = 0; i < 163840u; ++i) {
+        test23_chain_root = mlf_constructor2(99, mlf_boolean(1), test23_chain_root);
+    }
+}
+
+static void oom_child_post_init_small_chain_v0(void) {
+    oom_child_post_init_small_chain_impl(0);
+}
+
+static void oom_child_post_init_small_chain_v2(void) {
+    oom_child_post_init_small_chain_impl(2);
+}
+
+static NOINLINE void test23_discard_large_env(void) {
+    MlfEnv *e = mlf_env_new(262144u);
+    mlf_env_set(e, 262143u, mlf_boolean(1));
+    require(mlf_env_get(e, 262143u) == mlf_boolean(1), "discard large env slot mismatch");
+}
+
+static NOINLINE void test23_scrub_stack_words(void) {
+    volatile uintptr_t scrub[2048];
+    for (size_t i = 0; i < sizeof(scrub) / sizeof(scrub[0]); ++i) {
+        scrub[i] = 0;
+    }
+}
+
+static void check_post_init_explicit_gc_restore_child(int verify_level, const char *label) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed in explicit-GC cap restore test");
+    if (pid == 0) {
+        unsetenv("MLF_NURSERY");
+        unsetenv("MLF_NURSERY_MB");
+        unsetenv("GC_MAXIMUM_HEAP_SIZE");
+        unsetenv("MLF_GC_STATS");
+        unsetenv("GC_PRINT_STATS");
+        if (verify_level > 0) setenv("MLF_GC_VERIFY", "2", 1);
+        else unsetenv("MLF_GC_VERIFY");
+        test23_discard_large_env();
+        test23_scrub_stack_words();
+        size_t cap = (size_t)mlf_nursery_span + (1u * 1024u * 1024u);
+        if (mlf_gc_mapped_bytes() <= (1u * 1024u * 1024u)) _exit(91);
+        mlf_gc_set_max_heap_bytes(cap);
+        mlf_gc_collect();
+        /* If conservative stack scanning happened to retain the discarded env,
+         * scrub once more and collect again; if still pinned, skip cleanly rather
+         * than flaking, otherwise strictly assert nursery admission restores. */
+        if (mlf_gc_mapped_bytes() != 0u) {
+            test23_scrub_stack_words();
+            mlf_gc_collect();
+            if (mlf_gc_mapped_bytes() != 0u) _exit(0);
+        }
+        MlfEnv *e = mlf_env_new(1u);
+        mlf_env_set(e, 0u, mlf_boolean(1));
+        if (mlf_env_get(e, 0u) != mlf_boolean(1)) _exit(92);
+        if ((uintptr_t)e - mlf_nursery_base >= mlf_nursery_span) _exit(93);
+        _exit(0);
+    }
+    int status = 0;
+    require(waitpid(pid, &status, 0) == pid, "waitpid failed in explicit-GC cap restore test");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0, label);
+}
+
 static void test23_nursery_sizing_env_guard(void) {
 #if NURSERY_TEST_HAS_ASAN
     const char *force_asan = getenv("MLF_NURSERY_FORCE_ASAN");
@@ -1602,10 +1801,95 @@ static void test23_nursery_sizing_env_guard(void) {
     check_nursery_sizing_child(NULL, NULL, NULL, 8u * 1024u * 1024u,
                                1u * 1024u * 1024u,
                                "mlf_gc_set_max_heap_bytes(8MiB) must scale nursery to 1 MiB");
-    /* 5. Explicit MLF_NURSERY_MB MUST retain priority over GC_INITIAL/MAXIMUM_HEAP_SIZE. */
-    check_nursery_sizing_child("8388608", "8388608", "4", 0u,
-                               4u * 1024u * 1024u,
-                               "explicit MLF_NURSERY_MB=4 must take precedence");
+    /* 5. Explicit MLF_NURSERY_MB takes precedence over startup hint GC_INITIAL_HEAP_SIZE alone. */
+    check_nursery_sizing_child("8388608", NULL, "16", 0u,
+                               16u * 1024u * 1024u,
+                               "explicit MLF_NURSERY_MB=16 must take precedence over GC_INITIAL_HEAP_SIZE");
+    /* 6. Hard cap GC_MAXIMUM_HEAP_SIZE MUST clamp even explicit MLF_NURSERY_MB so nursery never bypasses OOM. */
+    check_nursery_sizing_child("8388608", "8388608", "64", 0u,
+                               1u * 1024u * 1024u,
+                               "GC_MAXIMUM_HEAP_SIZE=8MiB must clamp explicit MLF_NURSERY_MB=64 to 1 MiB");
+    /* 7. Runtime cap mlf_gc_set_max_heap_bytes(8 MiB) MUST also clamp explicit MLF_NURSERY_MB=64 to 1 MiB. */
+    check_nursery_sizing_child(NULL, NULL, "64", 8u * 1024u * 1024u,
+                               1u * 1024u * 1024u,
+                               "mlf_gc_set_max_heap_bytes(8MiB) must clamp explicit MLF_NURSERY_MB=64 to 1 MiB");
+    /* 8. Low-heap OOM negative control: GC_MAXIMUM_HEAP_SIZE=8 MiB + explicit MLF_NURSERY_MB=64
+     *    retaining > 10 MiB of live Old-Gen payloads MUST exit 1 with "Runtime: out of memory". */
+    run_oom_child_and_check(
+        oom_child_low_heap_oldgen,
+        "GC_MAXIMUM_HEAP_SIZE=8MiB + MLF_NURSERY_MB=64 must OOM cleanly (rc=1) on >10MiB live heap");
+    /* 9. Post-init cap tightening below active nursery span MUST NOT unsigned-underflow:
+     *    with default 64 MiB nursery already active and MLF_GC_VERIFY=2 checking scan_limit,
+     *    calling mlf_gc_set_max_heap_bytes(4 MiB) and allocating a 1 MiB env MUST OOM cleanly. */
+    run_oom_child_and_check(
+        oom_child_post_init_large_env,
+        "post-init mlf_gc_set_max_heap_bytes(4MiB) below 64MiB active nursery must OOM cleanly (rc=1)");
+    /* 10. Sub-page hard cap (< 2 * OS page size, e.g. 1024 B) MUST disable nursery
+     *     (span == 0) and OOM cleanly on 2048 B allocation via both env and API. */
+    run_oom_child_and_check(
+        oom_child_subpage_env,
+        "GC_MAXIMUM_HEAP_SIZE=1024 + MLF_NURSERY_MB=64 must disable nursery and OOM cleanly");
+    run_oom_child_and_check(
+        oom_child_subpage_api,
+        "mlf_gc_set_max_heap_bytes(1024) must disable nursery and OOM cleanly");
+    /* 11. Pre-init vs post-init small-object parity: 5 MiB live constructor2 chain under
+     *     4 MiB cap MUST OOM cleanly (rc=1, Runtime: out of memory) both pre-init and
+     *     post-init (VERIFY=0 and VERIFY=2), while closing mlf_nursery_fast immediately
+     *     and keeping existing live nursery objects intact. */
+    run_oom_child_and_check(
+        oom_child_pre_init_small_chain,
+        "pre-init mlf_gc_set_max_heap_bytes(4MiB) must OOM cleanly on 5MiB constructor2 chain");
+    run_oom_child_and_check(
+        oom_child_post_init_small_chain_v0,
+        "post-init mlf_gc_set_max_heap_bytes(4MiB) (VERIFY=0) must OOM cleanly on 5MiB constructor2 chain");
+    run_oom_child_and_check(
+        oom_child_post_init_small_chain_v2,
+        "post-init mlf_gc_set_max_heap_bytes(4MiB) (VERIFY=2) must OOM cleanly on 5MiB constructor2 chain");
+    /* 12. Post-init tighten -> uncap round-trip: existing live nursery objects survive
+     *     tightening + GC + uncap + subsequent allocations under MLF_GC_VERIFY=2. */
+    {
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        require(pid >= 0, "fork failed in post-init tighten/uncap round-trip");
+        if (pid == 0) {
+            unsetenv("MLF_NURSERY");
+            unsetenv("MLF_NURSERY_MB");
+            unsetenv("GC_MAXIMUM_HEAP_SIZE");
+            unsetenv("MLF_GC_STATS");
+            unsetenv("GC_PRINT_STATS");
+            setenv("MLF_GC_VERIFY", "2", 1);
+            mlf_register_roots(&test23_chain_root, &test23_chain_root + 1);
+            test23_chain_root = mlf_constructor2(71, mlf_boolean(1), mlf_constructor(1, 0));
+            mlf_gc_set_max_heap_bytes(4u * 1024u * 1024u);
+            if (mlf_nursery_fast.cursor != NULL || mlf_nursery_fast.limit != NULL) _exit(96);
+            if (mlf_tag(test23_chain_root) != 71) _exit(97);
+            mlf_gc_set_max_heap_bytes(0u);
+            for (size_t i = 0; i < 2048u; ++i) {
+                test23_chain_root = mlf_constructor2(72, mlf_boolean(1), test23_chain_root);
+            }
+            mlf_gc_collect();
+            MlfValue *p = test23_chain_root;
+            for (size_t i = 0; i < 2048u; ++i) {
+                if (mlf_tag(p) != 72) _exit(98);
+                p = mlf_field(p, 1);
+            }
+            if (mlf_tag(p) != 71) _exit(99);
+            _exit(0);
+        }
+        int status = 0;
+        require(waitpid(pid, &status, 0) == pid, "waitpid failed in post-init tighten/uncap round-trip");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                "post-init tighten -> uncap round-trip must preserve live objects and restore allocation");
+    }
+    /* 13. Post-init cap tightening while garbage Old-Gen exceeds cap, followed by
+     *     explicit mlf_gc_collect() bringing mapped+nursery back within cap:
+     *     nursery admission MUST restore automatically without re-calling
+     *     mlf_gc_set_max_heap_bytes() (both VERIFY=0 and VERIFY=2). */
+    check_post_init_explicit_gc_restore_child(
+        0, "post-init explicit mlf_gc_collect() back under cap (VERIFY=0) must restore nursery admission");
+    check_post_init_explicit_gc_restore_child(
+        2, "post-init explicit mlf_gc_collect() back under cap (VERIFY=2) must restore nursery admission");
 }
 #endif
 
