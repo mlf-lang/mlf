@@ -213,19 +213,62 @@ module Bootstrap.LLVM.Codegen where {
               (L.map L.fst (L.filter (\((,) n _) -> IM.member (O.nameId n) coreBodies) (M.toList fs)));
           ks = S.difference O.compareName (K.kernels fs) joinWorkers;
           kernelIdsAfter = IS.fromList (L.map O.nameId (S.toList ks));
+          rawWwPlan0 = WW.planWorkerWrapperWithFacts codegenFacts cs families directDemands
+            whnf excluded kernelIdsAfter exportIds coreBodies fs termView;
+          wwPlan0 = demoteMixedTailSccWW fs ks coreBodies rawWwPlan0;
+          wwGuaranteedStrict f spec =
+            let {
+              paramStrict =
+                L.mapMaybe
+                  (\pl -> case pl of {
+                    WW.ParamBoxedStrict _ p -> Just p;
+                    WW.ParamUnboxedDouble _ p -> Just p;
+                    WW.ParamUnboxedProd _ p _ _ -> Just p;
+                    WW.ParamBoxedLazy _ _ -> Nothing;
+                    WW.ParamAbsent _ _ -> Nothing
+                  })
+                  (WW.wsParams spec);
+              capStrict =
+                L.mapMaybe
+                  (\st -> case st of {
+                    D.ForceCapture idx -> L.at idx (A.captures f);
+                    _ -> Nothing
+                  })
+                  (WW.wsEvalOrder spec)
+            } in S.fromList O.compareName (L.append paramStrict capStrict);
+          tightenWorkerStrict name f =
+            let {
+              safeStrict =
+                case WW.lookupWorkerSpec wwPlan0 name of {
+                  Just spec ->
+                    if IS.member (O.nameId name) kernelIdsAfter || IS.member (O.nameId name) excluded
+                    then if IM.member (O.nameId name) coreBodies
+                         then S.intersection O.compareName (A.strict f)
+                                (S.fromList O.compareName (D.wdOrderedPrefix (WW.wsDemand spec)))
+                         else A.strict f
+                    else S.intersection O.compareName (A.strict f) (wwGuaranteedStrict f spec);
+                  Nothing ->
+                    if IM.member (O.nameId name) coreBodies then S.empty else A.strict f
+                }
+            } in A.WorkerFunction (A.parameters f) (A.functionBody f) (A.captures f) safeStrict (A.entrySummary f);
+          soundStrictFs = M.mapWithKey tightenWorkerStrict fs;
           inferredFacts =
-            if closed then F.infer (M.map L.snd cs) fs termView
+            if closed then F.infer (M.map L.snd cs) soundStrictFs termView
             else if S.null names then M.empty
             else M.filterWithKey (\name _ -> S.member compareString name names)
-              (F.infer (M.map L.snd cs) fs termView);
-          effectiveFacts =
-            WW.CodegenFacts
-              (CF.mergeFacts cs (WW.cgfConstructorFacts codegenFacts) inferredFacts)
-              (WW.cgfStrictWrappers codegenFacts)
-              (WW.cgfScalarHints codegenFacts);
-          rawWwPlan = WW.planWorkerWrapperWithFacts effectiveFacts cs families directDemands
-            whnf excluded kernelIdsAfter exportIds coreBodies fs termView;
-          wwPlan = demoteMixedTailSccWW fs ks coreBodies rawWwPlan;
+              (F.infer (M.map L.snd cs) soundStrictFs termView);
+          wwPlan =
+            if M.null inferredFacts
+            then wwPlan0
+            else let {
+              effectiveFacts =
+                WW.CodegenFacts
+                  (CF.mergeFacts cs (WW.cgfConstructorFacts codegenFacts) inferredFacts)
+                  (WW.cgfStrictWrappers codegenFacts)
+                  (WW.cgfScalarHints codegenFacts);
+              rawWwPlan = WW.planWorkerWrapperWithFacts effectiveFacts cs families directDemands
+                whnf excluded kernelIdsAfter exportIds coreBodies fs termView
+            } in demoteMixedTailSccWW fs ks coreBodies rawWwPlan;
           mergedFacts = M.unionWith compareString mergeStrictFlags
             (CF.factMap (WW.wwpFacts wwPlan)) inferredFacts;
           baseScope = FunctionScope fs (A.lambdaFreeTable termView) Nothing;
@@ -774,15 +817,36 @@ module Bootstrap.LLVM.Codegen where {
   -- flow facts; primitive inlining is the remaining variable emission mode.
   -- Bound workers/producer recipes and recursive groups are deliberately
   -- ineligible: their global analyses are indexed by original binder identity.
-  callbackHintTag :: Output -> XName -> String;
-  callbackHintTag state name =
+  erasedHasWriteSTArray :: XErased -> Bool;
+  erasedHasWriteSTArray root =
+    let {
+      go work =
+        case work of {
+          [] -> False;
+          (:) expr rest ->
+            case expr of {
+              XEPrimitive PWriteSTArray -> True;
+              XEAbs _ body -> go ((:) body rest);
+              XEApp f a -> go ((:) f ((:) a rest));
+              XELet _ rhs body -> go ((:) rhs ((:) body rest));
+              XELetRec defs body ->
+                go (L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+              XECase scrut alts ->
+                go ((:) scrut (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
+              _ -> go rest
+            }
+        }
+    } in go ((:) root []);
+  callbackHintTagFor :: Bool -> Output -> XName -> String;
+  callbackHintTagFor includeWbHints state name =
     case IM.lookup (O.nameId name) (scalarHints state) of {
       Nothing -> "_";
-      Just SH.HintInt -> "i";
-      Just SH.HintBool -> "b";
       Just SH.HintDouble -> "d";
-      Just SH.HintImmCtor -> "c";
-      Just (SH.HintSingleProd ctor arity) -> "p:" ++ ctor ++ ":" ++ showInt arity
+      Just SH.HintInt -> if includeWbHints then "i" else "_";
+      Just SH.HintBool -> if includeWbHints then "b" else "_";
+      Just SH.HintImmCtor -> if includeWbHints then "c" else "_";
+      Just (SH.HintSingleProd ctor arity) ->
+        if includeWbHints then "p:" ++ ctor ++ ":" ++ showInt arity else "_"
     };
   callbackKey :: Output -> Bool -> [] XName -> Maybe XName -> XErased -> Maybe ([] String);
   callbackKey state private captured argument body =
@@ -790,19 +854,22 @@ module Bootstrap.LLVM.Codegen where {
        L.any (\name -> M.member O.compareName name (functions state)) captured
     then Nothing
     else do {
-      let { scope = M.fromList O.compareName
-              (L.zip captured (L.range 0 (L.length captured - 1))) };
+      let {
+        includeWbHints = erasedHasWriteSTArray body;
+        scope = M.fromList O.compareName
+          (L.zip captured (L.range 0 (L.length captured - 1)))
+      };
       local <- case argument of {
         Nothing -> Just scope;
         Just name -> callbackBind state scope name
       };
-      fields <- callbackTerm state local body;
+      fields <- callbackTermWith includeWbHints state local body;
       Just (L.concat [
         [if private then "clear" else "keep",
          if inlinePrimitives state then "inline" else "calls",
          showInt (L.length captured),
-         case argument of { Nothing -> "thunk"; Just name -> "function:" ++ callbackHintTag state name }],
-        L.map (callbackHintTag state) captured,
+         case argument of { Nothing -> "thunk"; Just name -> "function:" ++ callbackHintTagFor includeWbHints state name }],
+        L.map (callbackHintTagFor includeWbHints state) captured,
         fields])
     };
   callbackBind :: Output -> Map XName Int -> XName -> Maybe (Map XName Int);
@@ -816,7 +883,10 @@ module Bootstrap.LLVM.Codegen where {
     Nothing -> ["global", showInt (O.nameId name)]
   };
   callbackTerm :: Output -> Map XName Int -> XErased -> Maybe ([] String);
-  callbackTerm state scope expression = case expression of {
+  callbackTerm state scope expression =
+    callbackTermWith (erasedHasWriteSTArray expression) state scope expression;
+  callbackTermWith :: Bool -> Output -> Map XName Int -> XErased -> Maybe ([] String);
+  callbackTermWith includeWbHints state scope expression = case expression of {
     XEVar name -> case M.lookup O.compareName name (functions state) of {
       Nothing -> Just (callbackVariable scope name);
       Just worker -> Just (L.append ["worker", showInt (O.nameId name), showInt (L.length (A.captures worker))]
@@ -824,19 +894,19 @@ module Bootstrap.LLVM.Codegen where {
     };
     XEAbs name body -> do {
       local <- callbackBind state scope name;
-      fields <- callbackTerm state local body;
-      Just (L.append ["lambda", callbackHintTag state name] fields)
+      fields <- callbackTermWith includeWbHints state local body;
+      Just (L.append ["lambda", callbackHintTagFor includeWbHints state name] fields)
     };
     XEApp function argument -> do {
-      first <- callbackTerm state scope function;
-      second <- callbackTerm state scope argument;
+      first <- callbackTermWith includeWbHints state scope function;
+      second <- callbackTermWith includeWbHints state scope argument;
       Just ((:) "apply" (L.append first second))
     };
     XELet name value body -> do {
       local <- callbackBind state scope name;
-      first <- callbackTerm state scope value;
-      second <- callbackTerm state local body;
-      Just (L.append ["let", callbackHintTag state name] (L.append first second))
+      first <- callbackTermWith includeWbHints state scope value;
+      second <- callbackTermWith includeWbHints state local body;
+      Just (L.append ["let", callbackHintTagFor includeWbHints state name] (L.append first second))
     };
     XELetRec _ _ -> Nothing;
     XEInt value -> Just ["integer", showInt value];
@@ -847,13 +917,13 @@ module Bootstrap.LLVM.Codegen where {
     XEConstructor name -> Just ["constructor", name];
     XEEvidenceHole _ -> Nothing;
     XECase subject alternatives -> do {
-      first <- callbackTerm state scope subject;
-      rest <- L.mapM (callbackAlternative state scope) alternatives;
+      first <- callbackTermWith includeWbHints state scope subject;
+      rest <- L.mapM (callbackAlternativeWith includeWbHints state scope) alternatives;
       Just (L.append ["case", showInt (L.length alternatives)] (L.append first (L.concat rest)))
     }
   };
-  callbackAlternative :: Output -> Map XName Int -> XErasedAlternative -> Maybe ([] String);
-  callbackAlternative state scope (XErasedAlternative pattern body) = do {
+  callbackAlternativeWith :: Bool -> Output -> Map XName Int -> XErasedAlternative -> Maybe ([] String);
+  callbackAlternativeWith includeWbHints state scope (XErasedAlternative pattern body) = do {
     let { names = case pattern of {
       XConstructorPattern _ fields -> fields;
       XDefaultPattern name -> [name]
@@ -862,13 +932,13 @@ module Bootstrap.LLVM.Codegen where {
       Nothing -> Just current;
       Just name -> callbackBind state current name
     }) scope names;
-    fields <- callbackTerm state local body;
+    fields <- callbackTermWith includeWbHints state local body;
     let { header = case pattern of {
       XConstructorPattern name _ -> ["constructor-pattern", name, showInt (L.length names)];
       XDefaultPattern _ -> ["default-pattern"]
     } };
     Just (L.append header (L.append
-      (L.map (\optional -> case optional of { Nothing -> "ignored"; Just name -> "bound:" ++ callbackHintTag state name }) names) fields))
+      (L.map (\optional -> case optional of { Nothing -> "ignored"; Just name -> "bound:" ++ callbackHintTagFor includeWbHints state name }) names) fields))
   };
   callbackFresh :: Bool -> [] XName -> Maybe XName -> XErased -> Build String;
   callbackFresh private captured argument body = case (,,) private argument body of {
@@ -2093,6 +2163,20 @@ module Bootstrap.LLVM.Codegen where {
       cgPure exitReg
     };
 
+  isErasedReturnAlias :: XName -> XErased -> Bool;
+  isErasedReturnAlias n body =
+    case body of {
+      XEVar r -> O.eqName n r;
+      _ -> False
+    };
+
+  isCoreReturnAlias :: XName -> Core.CoreExpr -> Bool;
+  isCoreReturnAlias n body =
+    case body of {
+      Core.CVar r -> O.eqName n r;
+      _ -> False
+    };
+
   finishDoubleErased :: (,) String ([] String) -> Map XName CGBinding -> XErased -> Build ();
   finishDoubleErased callerSig = finishDoubleErasedWithDemands callerSig Nothing;
 
@@ -2105,6 +2189,7 @@ module Bootstrap.LLVM.Codegen where {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then finish scope body
+        else if isErasedReturnAlias n body then finish scope rhs
         else case matchLetCprCase state n rhs body of {
           Just match -> finishLetCprCase finish scope match;
           Nothing -> emitDemandedLet demands fs scope n rhs body (finishDoubleErasedWithDemands callerSig)
@@ -2229,6 +2314,7 @@ module Bootstrap.LLVM.Codegen where {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then finishDoubleCore mSig cont scope body
+        else if isCoreReturnAlias n body then finishDoubleCore mSig cont scope rhs
         else case matchLetCprCoreCase state n rhs body of {
           Just ((,,,,) callee calleeF spec cArgs alts) ->
             finishCprCoreCase (finishDoubleCore mSig cont) scope callee calleeF spec cArgs alts;
@@ -2323,6 +2409,7 @@ module Bootstrap.LLVM.Codegen where {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then finish scope body
+        else if isErasedReturnAlias n body then finish scope rhs
         else case matchLetCprCase state n rhs body of {
           Just match -> finishLetCprCase finish scope match;
           Nothing -> emitDemandedLet demands fs scope n rhs body (finishWWBoxedWithDemands callerSig)
@@ -2554,6 +2641,7 @@ module Bootstrap.LLVM.Codegen where {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then finish scope body
+        else if isErasedReturnAlias n body then finish scope rhs
         else case matchLetCprCase state n rhs body of {
           Just match -> finishLetCprCase finish scope match;
           Nothing -> emitDemandedLet demands fs scope n rhs body (finishCprErasedWithDemands callerSig retShape)
@@ -2679,6 +2767,7 @@ module Bootstrap.LLVM.Codegen where {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs then finishCprCore callerSig retShape scope body
+        else if isCoreReturnAlias n body then finishCprCore callerSig retShape scope rhs
         else case matchLetCprCoreCase state n rhs body of {
           Just ((,,,,) callee calleeF spec cArgs alts) ->
             finishCprCoreCase (finishCprCore callerSig retShape) scope callee calleeF spec cArgs alts;
@@ -3311,13 +3400,14 @@ module Bootstrap.LLVM.Codegen where {
     L.not (O.uniformStaticRecursion name (L.map (\n -> (,) n Nothing) parameters) body) ||
     L.any (\n -> M.member O.compareName n (functions state)) (L.append captured parameters)
   then Nothing else do {
-    fields <- callbackTerm (withFunctions (M.delete O.compareName name (functions state)) state) scope body;
+    let { includeWbHints = erasedHasWriteSTArray body };
+    fields <- callbackTermWith includeWbHints (withFunctions (M.delete O.compareName name (functions state)) state) scope body;
     slots <- L.mapM (\n -> M.lookup O.compareName n scope) order;
     Just (L.concat [[showInt (L.length captured), showInt (L.length parameters),
       if A.demandComplete (A.entrySummary f) then "total" else "barrier", showInt (L.length slots)],
       L.map showInt slots,
-      L.map (callbackHintTag state) captured,
-      L.map (callbackHintTag state) parameters,
+      L.map (callbackHintTagFor includeWbHints state) captured,
+      L.map (callbackHintTagFor includeWbHints state) parameters,
       fields])
   };
   -- Demote any mutual tail-recursion SCC (size >= 2) whose members do not share
@@ -3339,7 +3429,10 @@ module Bootstrap.LLVM.Codegen where {
                              XErased -> [] Int;
   unprunedTailEdgesErased fs kernels strictW expression = let {
     visit term rest = case term of {
-      XELet _ _ body -> visit body rest;
+      XELet n rhs body ->
+        if L.not (M.member O.compareName n fs) && isErasedReturnAlias n body
+        then visit rhs rest
+        else visit body rest;
       XELetRec _ body -> visit body rest;
       XECase _ alternatives -> L.foldr (\(XErasedAlternative _ body) more -> visit body more) rest alternatives;
       _ -> case O.applications term of {
@@ -3360,7 +3453,10 @@ module Bootstrap.LLVM.Codegen where {
     visit term rest = case term of {
       Core.CJoin _ _ _ rhs body -> visit rhs (visit body rest);
       Core.CJoinRec _ defs body -> L.foldr (\((,,) _ _ rhs) more -> visit rhs more) (visit body rest) defs;
-      Core.CLet _ _ body -> visit body rest;
+      Core.CLet n rhs body ->
+        if L.not (M.member O.compareName n fs) && isCoreReturnAlias n body
+        then visit rhs rest
+        else visit body rest;
       Core.CLetRec _ body -> visit body rest;
       Core.CCase _ _ alts -> L.foldr (\(Core.CoreAlt _ body) more -> visit body more) rest alts;
       Core.CApp (Core.CPrim PIfThenElse) [_, yes, no] -> visit yes (visit no rest);
@@ -4208,6 +4304,8 @@ module Bootstrap.LLVM.Codegen where {
         let { fs = functions state };
         if M.member O.compareName n fs
         then finishCoreWith True (popPendingDemands pending) tailTarget cont scope body
+        else if isCoreReturnAlias n body
+        then finishCoreWith False Nothing tailTarget cont scope rhs
         else case matchLetCprCoreCase state n rhs body of {
           Just ((,,,,) callee calleeF spec cArgs alts) ->
             finishCprCoreCase (finishCoreWith False Nothing tailTarget cont) scope callee calleeF spec cArgs alts;
