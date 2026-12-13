@@ -13,6 +13,7 @@ module Bootstrap.LLVM.Build where {
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.LLVM.FunctionPolicy as Policy;
   import qualified Bootstrap.LLVM.Analysis as A;
+  import qualified Bootstrap.LLVM.Core as Core;
   import qualified Bootstrap.LLVM.Optimize as O;
   import qualified Bootstrap.LLVM.Result as R;
   import qualified Bootstrap.LLVM.LazyProducer as V;
@@ -74,7 +75,8 @@ module Bootstrap.LLVM.Build where {
     (Map XName (Maybe (Set XName))) (Maybe WorkerEscapes)
     | PaddedWorkerScope (IntMap Int) FunctionScope
     | StaticScope StaticBindings FunctionScope
-    | FamilyScope (Map String ((,) Int Int)) FunctionScope;
+    | FamilyScope (Map String ((,) Int Int)) FunctionScope
+    | CoreBodyScope (IntMap Core.CoreExpr) FunctionScope;
   workerPadding :: Output -> Int -> Int;
   workerPadding (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopePadding scope key;
   scopePadding :: FunctionScope -> Int -> Int;
@@ -82,6 +84,7 @@ module Bootstrap.LLVM.Build where {
     PaddedWorkerScope sizes _ -> IM.findWithDefault 0 key sizes;
     StaticScope _ inner -> scopePadding inner key;
     FamilyScope _ inner -> scopePadding inner key;
+    CoreBodyScope _ inner -> scopePadding inner key;
     _ -> 0
   };
   withWorkerPadding :: IntMap Int -> Output -> Output;
@@ -91,7 +94,25 @@ module Bootstrap.LLVM.Build where {
   addScopePadding sizes scope = case scope of {
     StaticScope bindings inner -> StaticScope bindings (addScopePadding sizes inner);
     FamilyScope families inner -> FamilyScope families (addScopePadding sizes inner);
+    CoreBodyScope bodies inner -> CoreBodyScope bodies (addScopePadding sizes inner);
     _ -> PaddedWorkerScope sizes scope
+  };
+  withCoreBodies :: IntMap Core.CoreExpr -> Output -> Output;
+  withCoreBodies bodies state =
+    if IM.null bodies then state
+    else case state of {
+      Output a b c d e f scope h i j k l m n o p q r s t u v w ->
+        Output a b c d e f (CoreBodyScope bodies scope) h i j k l m n o p q r s t u v w
+    };
+  lookupCoreBody :: Output -> Int -> Maybe Core.CoreExpr;
+  lookupCoreBody (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) key = scopeCoreBody scope key;
+  scopeCoreBody :: FunctionScope -> Int -> Maybe Core.CoreExpr;
+  scopeCoreBody scope key = case scope of {
+    CoreBodyScope bodies _ -> IM.lookup key bodies;
+    StaticScope _ inner -> scopeCoreBody inner key;
+    PaddedWorkerScope _ inner -> scopeCoreBody inner key;
+    FamilyScope _ inner -> scopeCoreBody inner key;
+    _ -> Nothing
   };
   withStaticBindings :: StaticBindings -> Output -> Output;
   withStaticBindings bindings state = case bindings of {
@@ -108,6 +129,7 @@ module Bootstrap.LLVM.Build where {
     StaticScope bindings _ -> bindings;
     PaddedWorkerScope _ inner -> scopeStatic inner;
     FamilyScope _ inner -> scopeStatic inner;
+    CoreBodyScope _ inner -> scopeStatic inner;
     _ -> NoStaticBindings
   };
   constructorFamilies :: Output -> Map String ((,) Int Int);
@@ -117,6 +139,7 @@ module Bootstrap.LLVM.Build where {
     FamilyScope families _ -> families;
     StaticScope _ inner -> scopeFamilies inner;
     PaddedWorkerScope _ inner -> scopeFamilies inner;
+    CoreBodyScope _ inner -> scopeFamilies inner;
     _ -> M.empty
   };
   staticExcluded :: Output -> IntSet;
@@ -164,18 +187,81 @@ module Bootstrap.LLVM.Build where {
   data ConstructorLayout = ConstructorLayout (Map String ((,) Int Int)) (Map Int ((,,) Int Int CaseDispatch));
   data CaptureSnapshots = CaptureSnapshots Int ([] ((,,) Int Int Int));
   data CaptureUses = CaptureUses Bool IntSet (Maybe Int) CaptureSnapshots;
-  data FunctionInstructions = FunctionInstructions Int ([] String) Policy.Facts CaptureUses;
-  emptyInstructions name = FunctionInstructions 0 [] (Policy.empty name) (CaptureUses False IS.empty Nothing (CaptureSnapshots 0 []));
-  instructionFacts state = case functionInstructions state of { FunctionInstructions _ _ facts _ -> facts };
+  data JoinTarget = JoinTarget String ([] String) ([] Int);
+  joinTargetLabel :: JoinTarget -> String;
+  joinTargetLabel (JoinTarget lbl _ _) = lbl;
+  joinTargetParams :: JoinTarget -> [] String;
+  joinTargetParams (JoinTarget _ ps _) = ps;
+  joinTargetStrictOrder :: JoinTarget -> [] Int;
+  joinTargetStrictOrder (JoinTarget _ _ order) = order;
+  data JoinState = JoinState (IntMap JoinTarget) (IntMap ([] ((,) String ([] String))));
+  emptyJoinState :: JoinState;
+  emptyJoinState = JoinState IM.empty IM.empty;
+  data FunctionInstructions = FunctionInstructions Int ([] String) Policy.Facts CaptureUses JoinState;
+  emptyInstructions name = FunctionInstructions 0 [] (Policy.empty name) (CaptureUses False IS.empty Nothing (CaptureSnapshots 0 [])) emptyJoinState;
+  instructionFacts state = case functionInstructions state of { FunctionInstructions _ _ facts _ _ -> facts };
   markInstruction update = modify (\state -> case functionInstructions state of {
-    FunctionInstructions slot lines facts forwarded -> let { next = update facts } in
-      seq next (withInstructions (FunctionInstructions slot lines next forwarded) state)
+    FunctionInstructions slot lines facts forwarded joins -> let { next = update facts } in
+      seq next (withInstructions (FunctionInstructions slot lines next forwarded joins) state)
   });
-  captureUses state = case functionInstructions state of { FunctionInstructions _ _ _ uses -> uses };
+  captureUses state = case functionInstructions state of { FunctionInstructions _ _ _ uses _ -> uses };
+  joinStateOf :: Output -> JoinState;
+  joinStateOf state = case functionInstructions state of { FunctionInstructions _ _ _ _ joins -> joins };
+  updateJoinState :: (JoinState -> JoinState) -> Build ();
+  updateJoinState update = modify (\state -> case functionInstructions state of {
+    FunctionInstructions slot lines facts forwarded joins -> let { next = update joins } in
+      seq next (withInstructions (FunctionInstructions slot lines facts forwarded next) state)
+  });
+  registerJoinTarget :: Int -> String -> [] String -> [] Int -> Build ();
+  registerJoinTarget jid lbl paramRegs strictOrder =
+    updateJoinState (\(JoinState targets incoming) ->
+      JoinState (IM.insert jid (JoinTarget lbl paramRegs strictOrder) targets) incoming);
+  lookupJoinTarget :: Int -> Build (Maybe JoinTarget);
+  lookupJoinTarget jid = gets (\state -> case joinStateOf state of {
+    JoinState targets _ -> IM.lookup jid targets
+  });
+  recordJoinIncoming :: Int -> String -> [] String -> Build ();
+  recordJoinIncoming jid predBlock argVals =
+    updateJoinState (\(JoinState targets incoming) ->
+      JoinState targets (IM.insertWith L.append jid ((:) ((,) predBlock argVals) []) incoming));
+  joinIncomingCount :: Int -> Build Int;
+  joinIncomingCount jid = gets (\state -> case joinStateOf state of {
+    JoinState _ incoming -> L.length (IM.findWithDefault [] jid incoming)
+  });
+  emitJoinPhiPlaceholder :: Int -> Build ();
+  emitJoinPhiPlaceholder jid = emit (";;JOIN_PHI:" ++ showInt jid);
+  patchJoinPhis :: JoinState -> [] String -> [] String;
+  patchJoinPhis (JoinState targets incoming) lines =
+    if IM.null targets then lines
+    else let {
+      prefix = ";;JOIN_PHI:";
+      prefixLen = stringLength prefix;
+      expandLine line =
+        if startsWith prefix line
+        then case parseIdentity (stringSlice line prefixLen (stringLength line - prefixLen)) of {
+          Nothing -> (:) line [];
+          Just jid ->
+            case IM.lookup jid targets of {
+              Nothing -> [];
+              Just (JoinTarget _ paramRegs _) ->
+                let {
+                  edges = L.reverse (IM.findWithDefault [] jid incoming);
+                  emitParam ((,) idx reg) =
+                    if L.null edges
+                    then "  " ++ reg ++ " = select i1 true, ptr null, ptr null"
+                    else "  " ++ reg ++ " = phi ptr " ++
+                      L.intercalate ", "
+                        (L.map (\((,) pred vals) ->
+                          "[ " ++ L.index vals idx ++ ", %" ++ pred ++ " ]") edges)
+                } in L.map emitParam (L.zip (L.range 0 (L.length paramRegs - 1)) paramRegs)
+            }
+        }
+        else (:) line []
+    } in L.concatMap expandLine lines;
   forwardedFrame state = case captureUses state of { CaptureUses forwarded _ _ _ -> forwarded };
   updateFrame action = modify (\state -> case functionInstructions state of {
-    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snapshots) ->
-      withInstructions (FunctionInstructions n lines facts (action forwarded slots clear snapshots)) state
+    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snapshots) joins ->
+      withInstructions (FunctionInstructions n lines facts (action forwarded slots clear snapshots) joins) state
   });
   useIncomingFrame :: Build String;
   useIncomingFrame = do {
@@ -185,10 +271,10 @@ module Bootstrap.LLVM.Build where {
   clearIncomingFrame width = updateFrame (\forwarded slots _ snaps -> CaptureUses forwarded slots (Just width) snaps);
   frameRegister slot = "%c." ++ showInt slot;
   readFrameSlot key = modify (\state -> case functionInstructions state of {
-    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snaps) ->
+    FunctionInstructions n lines facts (CaptureUses forwarded slots clear snaps) joins ->
       if IS.member key slots then state else let { next = Policy.instruction (Policy.instruction facts) } in
       seq next (withInstructions (FunctionInstructions n lines next
-        (CaptureUses forwarded (IS.insert key slots) clear snaps)) state)
+        (CaptureUses forwarded (IS.insert key slots) clear snaps) joins) state)
   });
   captureSnapshotName :: Int -> String;
   captureSnapshotName index = "%capture.stack." ++ showInt index;
@@ -314,7 +400,7 @@ module Bootstrap.LLVM.Build where {
   withSerial value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
     seq value (Output value f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22);
   instructions :: Output -> [] String;
-  instructions state = case functionInstructions state of { FunctionInstructions _ lines _ _ -> lines };
+  instructions state = case functionInstructions state of { FunctionInstructions _ lines _ _ _ -> lines };
   functionInstructions :: Output -> FunctionInstructions;
   functionInstructions (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f1;
   withInstructions :: FunctionInstructions -> Output -> Output;
@@ -351,6 +437,7 @@ module Bootstrap.LLVM.Build where {
   functionMap (PaddedWorkerScope _ scope) = functionMap scope;
   functionMap (StaticScope _ scope) = functionMap scope;
   functionMap (FamilyScope _ scope) = functionMap scope;
+  functionMap (CoreBodyScope _ scope) = functionMap scope;
   largeWorkerModule state = M.size (functions state) > 128;
   withFunctions :: Map XName A.WorkerFunction -> Output -> Output;
   withFunctions value (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) =
@@ -360,6 +447,7 @@ module Bootstrap.LLVM.Build where {
   replaceFunctionMap value (PaddedWorkerScope sizes scope) = PaddedWorkerScope sizes (replaceFunctionMap value scope);
   replaceFunctionMap value (StaticScope bindings scope) = StaticScope bindings (replaceFunctionMap value scope);
   replaceFunctionMap value (FamilyScope families scope) = FamilyScope families (replaceFunctionMap value scope);
+  replaceFunctionMap value (CoreBodyScope bodies scope) = CoreBodyScope bodies (replaceFunctionMap value scope);
   workerEscapeIndex :: Output -> Maybe WorkerEscapes;
   workerEscapeIndex (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = escapeIndex scope;
   escapeIndex :: FunctionScope -> Maybe WorkerEscapes;
@@ -367,6 +455,7 @@ module Bootstrap.LLVM.Build where {
   escapeIndex (PaddedWorkerScope _ scope) = escapeIndex scope;
   escapeIndex (StaticScope _ scope) = escapeIndex scope;
   escapeIndex (FamilyScope _ scope) = escapeIndex scope;
+  escapeIndex (CoreBodyScope _ scope) = escapeIndex scope;
   callbackNames :: Output -> XName -> XErased -> [] XName;
   callbackNames (Output _ _ _ _ _ _ scope _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) binder body =
     scopeNames (scopeStatic scope) scope binder body;
@@ -378,6 +467,7 @@ module Bootstrap.LLVM.Build where {
   scopeNames bindings (PaddedWorkerScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (StaticScope _ scope) binder body = scopeNames bindings scope binder body;
   scopeNames bindings (FamilyScope _ scope) binder body = scopeNames bindings scope binder body;
+  scopeNames bindings (CoreBodyScope _ scope) binder body = scopeNames bindings scope binder body;
 
   workers :: Output -> Set String;
   workers (Output f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22) = f7;
@@ -521,8 +611,8 @@ module Bootstrap.LLVM.Build where {
     };
   emit :: String -> Build ();
   emit line = modify (\state -> case functionInstructions state of {
-    FunctionInstructions next lines facts forwarded -> let { updated = Policy.instruction facts } in
-      seq updated (withInstructions (FunctionInstructions next ((:) line lines) updated forwarded) state)
+    FunctionInstructions next lines facts forwarded joins -> let { updated = Policy.instruction facts } in
+      seq updated (withInstructions (FunctionInstructions next ((:) line lines) updated forwarded joins) state)
   });
   label :: String -> Build ();
   label name =
@@ -538,14 +628,14 @@ module Bootstrap.LLVM.Build where {
   result :: String -> Build String;
   result expression =
     Build (\state -> case functionInstructions state of {
-      FunctionInstructions slot lines facts forwarded -> let {
+      FunctionInstructions slot lines facts forwarded joins -> let {
         updated = Policy.instruction facts;
         register = "%" ++ showInt slot;
         line = concatStringList ["  ", register, " = ", expression];
         next = L.advanceIdentity slot 1;
         -- Keep module symbols stable when an instruction switches to a local slot.
         after = withSerial (L.advanceIdentity (serial state) 1)
-          (withInstructions (FunctionInstructions next ((:) line lines) updated forwarded) state)
+          (withInstructions (FunctionInstructions next ((:) line lines) updated forwarded joins) state)
       } in seq updated (seq next (seq after (Right ((,) register after))))
     });
   appendCommaSeparated :: [] String -> [] String -> [] String;
@@ -690,7 +780,7 @@ module Bootstrap.LLVM.Build where {
                    (withArrayViews M.empty
                       (withUnboxedDoubles M.empty (withForcedValues M.empty state))))));
       body;
-      code <- gets (\state -> L.reverse (instructions state));
+      code <- gets (\state -> patchJoinPhis (joinStateOf state) (L.reverse (instructions state)));
       facts <- gets instructionFacts;
       captures <- gets captureUses;
       collectors <- gets collectingKernels;

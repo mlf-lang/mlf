@@ -1,0 +1,73 @@
+-- mlf:syntax mlf-haskell-v1
+import MLF.Primitive
+
+data Outcome a = Err Int | Ok a
+
+eitherFoldM count stop =
+  let bindE action k = case action of { Err code -> Err code; Ok value -> k value } in
+  let step n acc =
+        if eqInt n stop then Err n
+        else let next = addInt acc n in seq next (Ok next)
+  in
+  let {
+    loop n acc =
+      if eqInt n 0 then Ok acc
+      else bindE (step n acc) (\next -> loop (subInt n 1) next)
+  } in
+  case loop count 0 of { Err code -> subInt 0 code; Ok total -> total }
+
+stMapM count salt =
+  runST (
+    stBind (newSTArray 4 0) (\arr ->
+      let {
+        loop i =
+          if eqInt i 0 then
+            stBind (readSTArray arr 0) (\v0 ->
+            stBind (readSTArray arr 1) (\v1 ->
+              stReturn (addInt v0 v1)))
+          else
+            let slot = remInt i 2 in
+            stBind (readSTArray arr slot) (\cur ->
+              let next = addInt cur salt in
+              seq next (stBind (writeSTArray arr slot next) (\_ -> loop (subInt i 1))))
+      } in loop count))
+
+ioMapM count salt =
+  ioBind (newByteArray 4 0) (\arr ->
+    let {
+      loop i =
+        if eqInt i 0 then
+          ioBind (readByteArray arr 0) (\v0 ->
+          ioBind (readByteArray arr 1) (\v1 ->
+            ioReturn (addInt v0 v1)))
+        else
+          let slot = remInt i 2 in
+          ioBind (readByteArray arr slot) (\cur ->
+            let next = remInt (addInt cur salt) 251 in
+            seq next (ioBind (writeByteArray arr slot next) (\_ -> loop (subInt i 1))))
+    } in loop count)
+
+mutualThree count salt =
+  let {
+    stepA n acc =
+      if eqInt n 0 then acc
+      else let next = addInt acc 1 in seq next (stepB (subInt n 1) next salt);
+    stepB n acc bonus =
+      if eqInt n 0 then addInt acc bonus
+      else let next = addInt acc 2 in seq next (stepC (subInt n 1) next bonus 3);
+    stepC n acc bonus extra =
+      if eqInt n 0 then addInt acc (addInt bonus extra)
+      else let next = addInt acc extra in seq next (stepA (subInt n 1) next)
+  } in stepA count 0
+
+run mode count salt =
+  if eqString mode "either-foldm" then ioReturn (eitherFoldM count salt)
+  else if eqString mode "st-mapm" then ioReturn (stMapM count salt)
+  else if eqString mode "io-mapm" then ioMapM count salt
+  else ioReturn (mutualThree count salt)
+
+main =
+  ioBind (getArg 0) (\mode ->
+  ioBind (getArg 1) (\count ->
+  ioBind (getArg 2) (\salt ->
+  ioBind (run mode (readInt count) (readInt salt)) (\ans -> printInt ans))))

@@ -8,6 +8,8 @@ import qualified Bootstrap.Map as M
 import qualified Bootstrap.X.Syntax as X
 import qualified Bootstrap.Runtime as R
 import qualified Bootstrap.Data as D
+import qualified Bootstrap.IntSet as IntSet
+import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.Optimize as C
 
 need label ok = unless ok (fail label)
@@ -95,16 +97,21 @@ checkUnaryConstructors = do
  need "demanded field keeps its error" (agree demanded && result demanded==Left "field demanded")
  need "unselected field stays lazy" (agree unused && result unused==Right 42)
  need "shadowed selector with the same numeric id is handled after freshening" (agree shadowed && result shadowed==Right 8)
- let select condition = C.indexUses (prim T.PIfThenElse [condition,
-       T.XEApp (T.XEConstructor "A") (T.XEInt 9), T.XEApp (T.XEConstructor "B") poison])
-     wildcard = (T.XDefaultPattern T.Nothing,C.indexUses (T.XEInt 17))
-     matching = (T.XConstructorPattern "A" [T.Just (n 30)],C.indexUses (v 30))
+ let select condition = prim T.PIfThenElse [condition,
+       T.XEApp (T.XEConstructor "A") (T.XEInt 9), T.XEApp (T.XEConstructor "B") poison]
+     wildcard = T.XErasedAlternative (T.XDefaultPattern T.Nothing) (T.XEInt 17)
+     matching = T.XErasedAlternative (T.XConstructorPattern "A" [T.Just (n 30)]) (v 30)
+     reduceCase term = Core.optimizeCore IntSet.empty (Core.fromErased term)
  need "case distribution keeps a wildcard-only match lazy"
-   (case C.selectConditionalConstructors (select poison) [wildcard] of T.Nothing -> True; _ -> False)
- forM_ [(T.XEBool True,Right 9),(T.XEBool False,Right 17),(poison,Left "field demanded")] $ \(condition,wanted) ->
-   case C.selectConditionalConstructors (select condition) [matching,wildcard] of
+   (case Core.toErasedMaybe (reduceCase (T.XECase (select poison) [wildcard])) of
+     T.Just folded -> result folded == Right 17
+     _ -> False)
+ forM_ [(T.XEBool True,Right 9),(T.XEBool False,Right 17),(poison,Left "field demanded")] $ \(condition,wanted) -> do
+   let core = reduceCase (T.XECase (select condition) [matching,wildcard])
+   need "CoreLint accepts conditional constructor reduction" (case Core.coreLint core of T.Right () -> True; _ -> False)
+   case Core.toErasedMaybe core of
     T.Nothing -> fail "exhaustive conditional constructor match was not reduced"
-    T.Just chosen -> need "conditional constructor match preserves demand and selected fields" (result (C.useTerm chosen)==wanted)
+    T.Just chosen -> need "conditional constructor match preserves demand and selected fields" (result chosen==wanted)
  let identity term = T.XEApp (T.XEAbs (n 40) (v 40)) term
      aliased parameter alias body = identity (T.XEAbs (n parameter)
        (T.XELet (n alias) (identity (v parameter)) body))

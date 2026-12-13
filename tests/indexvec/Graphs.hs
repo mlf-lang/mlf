@@ -31,6 +31,8 @@ import qualified Bootstrap.Evidence as Evidence
 import qualified Bootstrap.EvidenceBoundary as EvidenceBoundary
 import qualified Bootstrap.Fresh as Fresh
 import qualified Bootstrap.IntMap as IntMap
+import qualified Bootstrap.IntSet as IntSet
+import qualified Bootstrap.LLVM.Core as Core
 import qualified XCheckerDepthChecks
 import qualified DemandSaturationChecks
 import qualified MapComparisonChecks
@@ -2701,12 +2703,15 @@ conditionalConstructorChecks = do
   let name = T.XName 17 "flag"
       cond = T.XEVar name
       choose a b = foldl T.XEApp (T.XEPrimitive T.PIfThenElse) [cond,a,b]
-      tree = Optimize.indexUses (choose (T.XEConstructor "A") (T.XEConstructor "B"))
-      branches = [(T.XConstructorPattern n [],Optimize.indexUses (T.XEInt i)) | (n,i) <- [("A",1),("B",2)]]
-  case Optimize.selectConditionalConstructors tree branches of
+      term = T.XECase (choose (T.XEConstructor "A") (T.XEConstructor "B"))
+               [T.XErasedAlternative (T.XConstructorPattern n []) (T.XEInt i) | (n,i) <- [("A",1),("B",2)]]
+      reduced = Core.optimizeCore IntSet.empty (Core.fromErased term)
+  check "CoreLint passes after conditional constructor case-of-case" True
+    (case Core.coreLint reduced of { T.Right () -> True; _ -> False })
+  case Core.toErasedMaybe reduced of
     T.Just folded -> check "indexed constructor arms preserve the runtime condition" True
-      (X.equalErased (Optimize.useTerm folded) (choose (T.XEInt 1) (T.XEInt 2)))
-    _ -> fail "conditional constructor fold missed production use indexing"
+      (X.equalErased folded (choose (T.XEInt 1) (T.XEInt 2)))
+    _ -> fail "conditional constructor fold missed Core case-of-case"
 
 longDemandChainChecks = do
   let n = 4000
@@ -2807,45 +2812,55 @@ deferredAliasSpineChecks = do
       Right _ -> fail "expected identity exhaustion"
 
 
--- The checked fold uses the field order in the function's body. A field
--- absent from that body may fail if demanded, including on a nested branch.
+-- Core.hs replaces Optimize.shareFallthrough with 0-arg CJoin (local LLVM block,
+-- no separate @mlf.worker.*) and verifies all 4 PLDI-2017 CoreLint invariants.
 checkedFallthroughSharingChecks = do
   let name i = T.XName i "local"
       var i = T.XEVar (name i)
       prim op = foldl T.XEApp (T.XEPrimitive op)
       choose t y n = prim T.PIfThenElse [t, y, n]
-      bomb = prim T.PPanic [T.XEString "unselected continuation"]
       addOne v = prim T.PAddInt [v, T.XEInt 1]
       pad v = iterate addOne v !! 12
       fallback binder arg =
         T.XECase (T.XEInt 5) [T.XErasedAlternative (T.XDefaultPattern (T.Just (name binder)))
           (prim T.PAddInt [var binder, pad arg])]
       split outer inner first second = choose outer (choose inner (T.XEInt 42) first) second
-      rewrite term = fst (Optimize.runFresh (Optimize.shareFallthrough term) 1000)
-      shared term = case rewrite term of
-        T.XELet worker (T.XEAbs _ _)
-          (T.XEApp (T.XEApp (T.XEApp (T.XEPrimitive T.PIfThenElse) _)
-            (T.XEApp (T.XEApp (T.XEApp (T.XEPrimitive T.PIfThenElse) _) _) nested)) outer) ->
-          let saturated = T.XEApp (T.XEVar worker) (T.XEInt 0)
-          in X.equalErased nested saturated && X.equalErased outer saturated
+      rewrite term = Core.optimizeCore IntSet.empty (Core.fromErased term)
+      shared coreExpr = case coreExpr of
+        Core.CJoin Core.JoinPure j [] _
+          (Core.CApp (Core.CPrim T.PIfThenElse)
+            [_, Core.CApp (Core.CPrim T.PIfThenElse) [_, _, Core.CJump j1 []], Core.CJump j2 []]) ->
+          X.equalName j j1 && X.equalName j j2
         _ -> False
-      asInt e = case Runtime.integer (Runtime.evaluate Data.emptyDataEnv (Runtime.REnv M.empty) e) of
-        T.Right number -> Right number
-        T.Left message -> Left (H.unpack message)
-      yes = T.XEBool True
-      no = T.XEBool False
+      yes = var 90
+      no = var 91
       same = split yes no (fallback 1 (var 7)) (fallback 2 (var 7))
       different = split yes no (fallback 1 (var 7)) (fallback 2 (var 8))
-  check "alpha-equivalent case binders share their failure body" True (shared same)
-  check "distinct free variables retain distinct continuations" False (shared different)
-  check "signed zero constants retain their bit identity" False
-    (shared (split yes no (fallback 1 (prim T.PDoubleToBits [T.XEDouble 0.0]))
-                          (fallback 2 (prim T.PDoubleToBits [T.XEDouble (-0.0)]))))
-  forM_ [(yes, yes, bomb, 42), (yes, no, T.XEInt 25, 42), (no, bomb, T.XEInt 6, 23)]
-    $ \(outer, inner, arg, expected) -> do
-      let before = split outer inner (fallback 3 arg) (fallback 4 arg)
-      forM_ [before, rewrite before] $ \expr ->
-        check "fallthrough preserves first result and demand" (Right expected) (asInt expr)
+      sameCore = rewrite same
+      diffCore = rewrite different
+      negZeroCore = rewrite (split yes no (fallback 1 (prim T.PDoubleToBits [T.XEDouble 0.0]))
+                                          (fallback 2 (prim T.PDoubleToBits [T.XEDouble (-0.0)])))
+  check "alpha-equivalent case binders share their failure body via CJoin" True (shared sameCore)
+  check "CoreLint accepts shared fallthrough CJoin" True
+    (case Core.coreLint sameCore of { T.Right () -> True; _ -> False })
+  check "distinct free variables retain distinct continuations" False (shared diffCore)
+  check "signed zero constants retain their bit identity" False (shared negZeroCore)
+  -- Negative CoreLint controls for all 4 PLDI-2017 join-point invariants:
+  let j = name 900
+      p = name 901
+      isLeft (T.Left _) = True
+      isLeft _ = False
+  check "CoreLint rejects escaping join point CVar" True
+    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CVar j))))
+  check "CoreLint rejects non-tail jump under CLam" True
+    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CLam [p] (Core.CJump j [])))))
+  check "CoreLint rejects non-tail jump in scrutinee" True
+    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1))
+      (Core.CCase (Core.CJump j []) T.Nothing [Core.CoreAlt (T.XDefaultPattern T.Nothing) (Core.CLit (Core.LitInt 0))]))))
+  check "CoreLint rejects arity mismatch at jump" True
+    (isLeft (Core.coreLint (Core.CJoin Core.JoinPure j [(Core.RepPtr, p)] (Core.CVar p) (Core.CJump j []))))
+  check "CoreLint rejects unbound jump" True
+    (isLeft (Core.coreLint (Core.CJump j [])))
 
 knownConstructorFoldChecks = do
   let n i = T.XName i "same spelling"

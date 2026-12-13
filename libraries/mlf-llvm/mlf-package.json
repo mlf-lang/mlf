@@ -18,6 +18,7 @@
       "Bootstrap.LLVM": "Bootstrap/LLVM.hs",
       "Bootstrap.LLVM.Analysis": "Bootstrap/LLVM/Analysis.hs",
       "Bootstrap.LLVM.Build": "Bootstrap/LLVM/Build.hs",
+      "Bootstrap.LLVM.Core": "Bootstrap/LLVM/Core.hs",
       "Bootstrap.LLVM.FunctionPolicy": "Bootstrap/LLVM/FunctionPolicy.hs",
       "Bootstrap.LLVM.Codegen": "Bootstrap/LLVM/Codegen.hs",
       "Bootstrap.LLVM.Kernel": "Bootstrap/LLVM/Kernel.hs",

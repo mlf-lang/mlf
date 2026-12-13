@@ -279,6 +279,11 @@
       "role": "implementation"
     },
     {
+      "module": "Bootstrap.LLVM.Core",
+      "path": "libraries/mlf-llvm/Bootstrap/LLVM/Core.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Bootstrap.LLVM.Kernel",
       "path": "libraries/mlf-llvm/Bootstrap/LLVM/Kernel.hs",
       "role": "implementation"
