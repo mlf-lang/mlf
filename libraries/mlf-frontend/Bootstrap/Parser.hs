@@ -577,7 +577,7 @@ module Bootstrap.Parser where {
         (byMlfHaskell (mlfGuardedBranches "=") (guardedBranches "=")));
     equationWhere body
   };
-  equationWhere body = byMlfHaskell (pOption body (do {
+  equationWhere body = bySurface (pOption body (do {
     pToken "where";
     locals <- localBlock;
     pEither (bindBlock locals body)
@@ -802,8 +802,9 @@ module Bootstrap.Parser where {
       pEither (groupValuesWith (isMlfHaskellSyntax syntax) values)
     };
   localBlock :: Parser LocalBlock;
-  localBlock = byMlfHaskell
+  localBlock = bySurface
     (do {
+      syntax <- pSourceSyntax;
       declarations <- pBraces (pSepEndBy1 localDeclaration (pToken ";"));
       let {
         fixities = mapMaybe (\d -> case d of { LocalFixity f -> Just f; _ -> Nothing }) declarations;
@@ -823,10 +824,53 @@ module Bootstrap.Parser where {
       when (not (null fixities))
         (pEither (validateFixityGroup "fixity declaration for undeclared local operator: " boundNames fixities));
       if length nonFixity == length named
-      then pMap (NamedBlock fixities) (pEither (groupValuesWith True named))
-      else pPure (PatternBlock fixities nonFixity)
+      then pMap (NamedBlock fixities) (pEither (groupValuesWith (isMlfHaskellSyntax syntax) named))
+      else do {
+        unless (isMlfHaskellSyntax syntax)
+          (pEither (validateSharedLocalSignatures
+            (Set.fromList compareString
+               (concatMap (\d -> case d of { LocalPattern p _ -> Surface.patternVariables p; _ -> [] }) nonFixity))
+            Nothing
+            nonFixity));
+        pPure (PatternBlock fixities nonFixity)
+      }
     })
     (pMap (NamedBlock []) valueBlock);
+  validateSharedLocalSignatures :: Set String -> Maybe String -> [] LocalDecl -> Either String ();
+  validateSharedLocalSignatures patternBound pending declarations =
+    case declarations of {
+      [] ->
+        case pending of {
+          Nothing -> Right ();
+          Just name -> Left ("unexpected end of declarations; signature without a definition: " ++ name)
+        };
+      (:) (LocalValue (Signature name _)) rest ->
+        case pending of {
+          Just signed ->
+            Left (if eqString signed name then "duplicate signature for " ++ name else "expected a definition of " ++ signed);
+          Nothing ->
+            validateSharedLocalSignatures patternBound
+              (if Set.member compareString name patternBound then Nothing else Just name)
+              rest
+        };
+      (:) (LocalValue (Signatures _ _)) _ ->
+        Left "multi-name signatures are outside shared-haskell-v1";
+      (:) (LocalValue (Equation name _ _ _)) rest ->
+        case pending of {
+          Nothing -> validateSharedLocalSignatures patternBound Nothing rest;
+          Just signed ->
+            if eqString signed name
+            then validateSharedLocalSignatures patternBound Nothing rest
+            else Left ("expected a definition of " ++ signed)
+        };
+      (:) (LocalPattern _ _) rest ->
+        case pending of {
+          Nothing -> validateSharedLocalSignatures patternBound Nothing rest;
+          Just signed -> Left ("expected a definition of " ++ signed)
+        };
+      (:) (LocalFixity _) rest ->
+        validateSharedLocalSignatures patternBound pending rest
+    };
   localDeclaration =
     pChoice
       (byMlfHaskell (pMap LocalFixity fixityDeclaration) (pFail "fixity declarations are outside shared-haskell-v1"))
@@ -2609,6 +2653,8 @@ module Bootstrap.Parser where {
       case pattern of {
         SStringPattern _ -> Left "string patterns are outside shared-haskell-v1";
         SAnnotatedPattern _ _ -> Left "typed patterns are outside shared-haskell-v1";
+        SAsPattern _ inner -> validateSharedPattern inner;
+        SLazyPattern inner -> validateSharedPattern inner;
         SNestedPattern _ patterns -> mapM_ validateSharedPattern patterns;
         SInfixPatternChain _ _ -> Left "infix pattern chains are outside shared-haskell-v1";
         SRecordPattern _ _ -> Left "record patterns are outside shared-haskell-v1";

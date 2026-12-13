@@ -210,12 +210,19 @@ module Bootstrap.Layout where {
   };
   normalLayout syntax stack previous token rest finish =
     let {
-      text = tokenText token
+      text = tokenText token;
+      -- An explicit semicolon supplies separation, but must not suppress
+      -- closing implicit frames on the following dedented line.
+      newLine =
+        case previous of {
+          Nothing -> False;
+          Just old -> ((tokenEndLine old < tokenLine token) && not (eqString (tokenText old) "{"))
+        }
     } in
     let {
       closing =
-        if isMlfHaskellSyntax syntax && eqString text "where"
-        then closeRhsBlocks stack
+        if isHaskellSurfaceSyntax syntax && eqString text "where"
+        then closeRhsBlocks (isMlfHaskellSyntax syntax) newLine (tokenColumn token) stack
         else if (isHaskellSurfaceSyntax syntax && eqString text "of")
         then closeMark CaseMark False stack
         else if eqString text "in"
@@ -238,15 +245,6 @@ module Bootstrap.Layout where {
     } in
     case closing of {
       (,) ending closed ->
-        let {
-          -- An explicit semicolon supplies separation, but must not suppress
-          -- closing implicit frames on the following dedented line.
-          newLine =
-            case previous of {
-              Nothing -> False;
-              Just old -> ((tokenEndLine old < tokenLine token) && not (eqString (tokenText old) "{"))
-            }
-        } in
         let {
           closingToken = (eqString text ")" || (eqString text "]" || eqString text "}"))
         } in
@@ -296,14 +294,26 @@ module Bootstrap.Layout where {
     _ -> frames
   };
   -- An equation's where can immediately follow the final statement or
-  -- alternative of an implicit RHS block, even on the same source line.
-  closeRhsBlocks frames = case dropFixity frames of {
-    (:) (Layout LayoutExpression _) rest -> closeRhsBlock rest;
-    (:) (Layout LayoutDo _) rest -> closeRhsBlock rest;
-    (:) (Layout LayoutGuards _) rest -> closeRhsBlock rest;
-    cleaned -> (,) "" cleaned
-  };
-  closeRhsBlock rest = case closeRhsBlocks rest of {
+  -- alternative of an implicit RHS block. In shared-haskell-v1, a where on the
+  -- same line or indented deeper than a case block belongs to that alternative
+  -- in Haskell 2010 rather than the enclosing equation, so only close an
+  -- implicit case layout once where appears on a new line at or left of its
+  -- alternative indent.
+  closeRhsBlocks :: Bool -> Bool -> Int -> [] Frame -> (,) String ([] Frame);
+  closeRhsBlocks mlf newLine column frames =
+    let {
+      cleaned = dropFixity frames
+    } in
+    case cleaned of {
+      (:) (Layout LayoutExpression indent) rest ->
+        if mlf || (newLine && column <= indent)
+        then closeRhsBlock mlf newLine column rest
+        else (,) "" cleaned;
+      (:) (Layout LayoutDo _) rest -> closeRhsBlock mlf newLine column rest;
+      (:) (Layout LayoutGuards _) rest -> closeRhsBlock mlf newLine column rest;
+      _ -> (,) "" cleaned
+    };
+  closeRhsBlock mlf newLine column rest = case closeRhsBlocks mlf newLine column rest of {
     (,) prefix outer -> (,) ("}" ++ prefix) outer
   };
   keyword :: SourceSyntax -> Token -> Maybe Pending;
@@ -311,8 +321,8 @@ module Bootstrap.Layout where {
     let {
       text = tokenText token
     } in
-    if isMlfHaskellSyntax syntax && eqString text "do" then Just (Open LayoutDo)
-    else if isMlfHaskellSyntax syntax && eqString text "of" then Just (Open LayoutExpression)
+    if isHaskellSurfaceSyntax syntax && eqString text "do" then Just (Open LayoutDo)
+    else if isHaskellSurfaceSyntax syntax && eqString text "of" then Just (Open LayoutExpression)
     else if (eqString text "do" || (eqString text "of" || eqString text "where"))
     then Just (Open LayoutBlock)
     else if eqString text "let" then Just (AfterLet (tokenEndLine token)) else Nothing;
