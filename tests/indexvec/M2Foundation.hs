@@ -58,8 +58,8 @@ showArgDemand :: D.ArgDemand -> String
 showArgDemand D.Abs = "Abs"
 showArgDemand D.Lazy = "Lazy"
 showArgDemand D.HeadStrict = "HeadStrict"
-showArgDemand (D.ProdUnpack c fs) =
-  "ProdUnpack " ++ H.unpack c ++ " " ++ show (map showFieldDemand fs)
+showArgDemand (D.ProdUnpack c fs ord) =
+  "ProdUnpack " ++ H.unpack c ++ " " ++ show (map showFieldDemand fs) ++ " " ++ show ord
 
 showFieldCpr :: D.FieldCpr -> String
 showFieldCpr D.CprUnknown = "CprUnknown"
@@ -75,8 +75,9 @@ showReturnCpr (D.CprSum1 rows) =
 
 showEvalStep :: D.EvalStep -> String
 showEvalStep (D.ForceParam idx) = "ForceParam " ++ show idx
-showEvalStep (D.UnpackParam idx c fs) =
-  "UnpackParam " ++ show idx ++ " " ++ H.unpack c ++ " " ++ show (map showFieldDemand fs)
+showEvalStep (D.UnpackParam idx c fs ord) =
+  "UnpackParam " ++ show idx ++ " " ++ H.unpack c ++ " " ++ show (map showFieldDemand fs) ++ " " ++ show ord
+showEvalStep (D.ForceCapture idx) = "ForceCapture " ++ show idx
 
 constructorFactsChecks :: IO ()
 constructorFactsChecks = do
@@ -343,7 +344,7 @@ demandCounterexampleChecks = do
           ]))) (T.XEVar fn)
       dUnpackBarrier = lookupDemand fn unpackIdxBarrier D.PureValue CF.emptyFacts IM.empty
   check "#226 INDEX ProdUnpack: Pair unpacks with [FLazy, FLazy] before idx barrier"
-    ["ProdUnpack Pair [\"FLazy\",\"FLazy\"]", "HeadStrict"] (argStrs dUnpackBarrier)
+    ["ProdUnpack Pair [\"FLazy\",\"FLazy\"] []", "HeadStrict"] (argStrs dUnpackBarrier)
 
   -- Partial field prefix: a forced before idx barrier, r stays FLazy!
   let unpackPartial = T.XELet fn (T.XEAbs p (T.XEAbs idx
@@ -353,7 +354,7 @@ demandCounterexampleChecks = do
           ]))) (T.XEVar fn)
       dUnpackPartial = lookupDemand fn unpackPartial D.PureValue CF.emptyFacts IM.empty
   check "#226 INDEX ProdUnpack partial: [FStrict, FLazy]"
-    ["ProdUnpack Pair [\"FStrict\",\"FLazy\"]", "Lazy"] (argStrs dUnpackPartial)
+    ["ProdUnpack Pair [\"FStrict\",\"FLazy\"] [0]", "Lazy"] (argStrs dUnpackPartial)
 
   -- Outer q before fields: without !T -> [FLazy, FLazy]; WITH ConstructorFieldFacts !T -> [FStrict, FStrict]!
   let unpackOuterQ = T.XELet fn (T.XEAbs p (T.XEAbs q
@@ -364,9 +365,9 @@ demandCounterexampleChecks = do
       dNoStrict = lookupDemand fn unpackOuterQ D.PureValue CF.emptyFacts IM.empty
       dWithStrict = lookupDemand fn unpackOuterQ D.PureValue strictPairFacts IM.empty
   check "ProdUnpack without !T: outer q keeps fields [FLazy, FLazy]"
-    ["ProdUnpack Pair [\"FLazy\",\"FLazy\"]", "HeadStrict"] (argStrs dNoStrict)
+    ["ProdUnpack Pair [\"FLazy\",\"FLazy\"] []", "HeadStrict"] (argStrs dNoStrict)
   check "ProdUnpack WITH .mlfci !T facts: upgrades safely to [FStrict, FStrict]"
-    ["ProdUnpack Pair [\"FStrict\",\"FStrict\"]", "HeadStrict"] (argStrs dWithStrict)
+    ["ProdUnpack Pair [\"FStrict\",\"FStrict\"] []", "HeadStrict"] (argStrs dWithStrict)
 
   -- Unused field -> FAbs, unused param -> Abs.
   let unpackAbs = T.XELet fn (T.XEAbs p (T.XEAbs y
@@ -376,7 +377,7 @@ demandCounterexampleChecks = do
           ]))) (T.XEVar fn)
       dAbs = lookupDemand fn unpackAbs D.PureValue CF.emptyFacts IM.empty
   check "Absence: unused field FAbs & unused param Abs"
-    ["ProdUnpack Pair [\"FStrict\",\"FAbs\"]", "Abs"] (argStrs dAbs)
+    ["ProdUnpack Pair [\"FStrict\",\"FAbs\"] [0]", "Abs"] (argStrs dAbs)
 
   -- #226 INDEX #3: Call-site eval schedule enforces wdOrderedPrefix [q, p] (force q BEFORE unpack p!).
   let unpackAfterQ = T.XELet fn (T.XEAbs p (T.XEAbs q
@@ -389,7 +390,7 @@ demandCounterexampleChecks = do
       evalPlan = D.callSiteEvalPlan [p, q] dAfterQ
   check "#226 INDEX callSiteEvalPlan: wdOrderedPrefix is [q, p]" [203, 202] (prefixIds dAfterQ)
   check "#226 INDEX callSiteEvalPlan: forces q (idx 1) BEFORE unpacking p (idx 0)"
-    ["ForceParam 1", "UnpackParam 0 Pair [\"FStrict\",\"FStrict\"]"]
+    ["ForceParam 1", "UnpackParam 0 Pair [\"FStrict\",\"FStrict\"] [0,1]"]
     (map showEvalStep evalPlan)
 
   -- Register budget cap <= 6: Quad (4 fields) + 3 extra params = 7 regs -> demotes Quad to HeadStrict (4 regs).
@@ -412,8 +413,112 @@ demandCounterexampleChecks = do
             ]]])))) (T.XEVar fn)
       dFit6 = lookupDemand fn fit6Prog D.PureValue CF.emptyFacts IM.empty
   check "Register cap <= 6: keeps 4-field ProdUnpack when total == 6 regs"
-    ["ProdUnpack Quad [\"FStrict\",\"FStrict\",\"FStrict\",\"FStrict\"]", "HeadStrict", "HeadStrict"]
+    ["ProdUnpack Quad [\"FStrict\",\"FStrict\",\"FStrict\",\"FStrict\"] [0,1,2,3]", "HeadStrict", "HeadStrict"]
     (argStrs dFit6)
+
+  -- Astra P0 #1a: ProdUnpack on two lazy fields evaluated in reverse order (r + a)
+  -- MUST preserve exact fieldForceOrder = [1, 0] so panic "R" fires before panic "A".
+  let revLazyProg = T.XELet fn (T.XEAbs p
+        (T.XECase (T.XEVar p)
+          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PAddInt [T.XEVar r, T.XEVar a])
+          ])) (T.XEVar fn)
+      dRevLazy = lookupDemand fn revLazyProg D.PureValue CF.emptyFacts IM.empty
+  check "Astra P0 #1a: Pair a r -> r + a keeps fieldOrder [1,0]"
+    ["ProdUnpack Pair [\"FStrict\",\"FStrict\"] [1,0]"] (argStrs dRevLazy)
+  check "Astra P0 #1a: UnpackParam carries exact fieldOrder [1,0]"
+    ["UnpackParam 0 Pair [\"FStrict\",\"FStrict\"] [1,0]"]
+    (map showEvalStep (D.callSiteEvalPlan [p] dRevLazy))
+
+  -- Astra P0 #1b: Mixed strict field (Mix a !b -> a + b) preserves consumer order [0,1]
+  -- (so Codegen runs decl-strict !b in Phase 1 and consumer a in Phase 2), while
+  -- barrier after r keeps a FLazy and excluded from fieldOrder.
+  let mixStrictFacts = CF.fromFrontendMetadata cs [("Pair", [False, True], "M:$strict$Mix")] []
+      mixProg = T.XELet fn (T.XEAbs p
+        (T.XECase (T.XEVar p)
+          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PAddInt [T.XEVar a, T.XEVar r])
+          ])) (T.XEVar fn)
+      dMix = lookupDemand fn mixProg D.PureValue mixStrictFacts IM.empty
+      revBarrierProg = T.XELet fn (T.XEAbs p (T.XEAbs q
+        (T.XECase (T.XEVar p)
+          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PSeq [T.XEVar r, prim T.PSeq [T.XEVar q, T.XEVar a]])
+          ]))) (T.XEVar fn)
+      dRevBarrier = lookupDemand fn revBarrierProg D.PureValue CF.emptyFacts IM.empty
+  check "Astra P0 #1b: Mix a !b -> a + b keeps fieldOrder [0,1]"
+    ["ProdUnpack Pair [\"FStrict\",\"FStrict\"] [0,1]"] (argStrs dMix)
+  check "Astra P0 #1b: barrier q after r keeps a FLazy and fieldOrder [1]"
+    ["ProdUnpack Pair [\"FLazy\",\"FStrict\"] [1]", "Lazy"] (argStrs dRevBarrier)
+
+  -- Astra P0 #2: Capture vs parameter interleaving in callSiteEvalPlanWithCaptures.
+  -- let y = ...; f x dead = x + y has entry order [x, y] -> ForceParam 0 BEFORE ForceCapture 0.
+  let capY = name 310 "capY"
+      deadP = name 311 "dead"
+      capProg =
+        T.XELet capY (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
+          (T.XELet fn (T.XEAbs x (T.XEAbs deadP (prim T.PAddInt [T.XEVar x, T.XEVar capY])))
+            (T.XEApp (T.XEApp (T.XEVar fn) (T.XEInt 1)) (T.XEInt 0)))
+      fsCap = A.analyzeWithDirect IS.empty IS.empty families IM.empty capProg
+      fCap = M.get O.compareName fn fsCap
+      dCap = M.get O.compareName fn (D.analyzeWorkerDemands D.PureValue IS.empty cs families IM.empty CF.emptyFacts IM.empty fsCap)
+      capPlan = D.callSiteEvalPlanWithCaptures (A.captures fCap) (A.parameters fCap) dCap
+  check "Astra P0 #2: wdOrderedPrefix interleaves [x, y]" [200, 310] (prefixIds dCap)
+  check "Astra P0 #2: callSiteEvalPlanWithCaptures emits ForceParam 0 BEFORE ForceCapture 0"
+    ["ForceParam 0", "ForceCapture 0"] (map showEvalStep capPlan)
+
+  -- Astra P0 #2b: Reverse capture-before-param (y + x) must NOT allow direct export to force x first!
+  let capFirstProg =
+        T.XELet capY (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
+          (T.XELet fn (T.XEAbs x (prim T.PAddInt [T.XEVar capY, T.XEVar x]))
+            (T.XEVar fn))
+      fsCapFirst = A.analyzeWithDirect IS.empty IS.empty families IM.empty capFirstProg
+      wwCapFirst =
+        WW.planWorkerWrapperWithFacts WW.emptyCodegenFacts cs families IM.empty
+          IS.empty IS.empty IS.empty (IS.singleton 300) IM.empty fsCapFirst capFirstProg
+  check "Astra P0 #2b: planDirectExportOrder stops at leading capture (returns [])"
+    [] (WW.planDirectExportOrder wwCapFirst fn (M.get O.compareName fn fsCapFirst))
+
+  -- Astra P1 #4: Single/leading default-arm case `case x of v -> Just v` is LAZY,
+  -- so `v` MUST NOT be marked CprWhnf in scanReturnCpr!
+  let lazyBoxVar = name 312 "v"
+      lazyBoxProg =
+        T.XELet fn (T.XEAbs x
+          (T.XECase (T.XEVar x)
+            [ T.XErasedAlternative (T.XDefaultPattern (Just lazyBoxVar))
+                (ctorApp "Just" [T.XEVar lazyBoxVar])
+            ])) (T.XEVar fn)
+      dLazyBox = lookupDemand fn lazyBoxProg D.PureValue CF.emptyFacts IM.empty
+  check "Astra P1 #4: single default-arm XDefaultPattern (Just v) keeps CprUnknown (not CprWhnf)"
+    "CprProd Just 1 [\"CprUnknown\"]" (showReturnCpr (D.wdReturn dLazyBox))
+
+  -- Astra P0 #6a & #6b: orderedDemandCore MUST place trailing barrier after fallible local
+  -- calls (demandComplete == False) AND after imported direct calls.
+  let fallibleK = name 313 "kDiv"
+      extDirect = name 314 "extDirect"
+      progLocalFallible =
+        T.XELet fallibleK (T.XEAbs x (prim T.PQuotInt [T.XEInt 1, T.XEVar x]))
+          (T.XELet fn (T.XEAbs x (T.XEAbs y (prim T.PSeq [T.XEApp (T.XEVar fallibleK) (T.XEVar x), T.XEVar y])))
+            (T.XEVar fn))
+      fsLocalFallible = A.analyzeWithDirect IS.empty IS.empty families IM.empty progLocalFallible
+      coreLocalFallible =
+        Core.CCase (Core.CApp (Core.CVar fallibleK) [Core.CVar x]) Nothing
+          [ Core.CoreAlt (T.XDefaultPattern Nothing) (Core.CVar y) ]
+      dCoreLocal =
+        D.orderedDemandCore IM.empty D.PureValue IS.empty families IM.empty fsLocalFallible M.empty coreLocalFallible
+      coreExtDirect =
+        Core.CCase (Core.CApp (Core.CVar extDirect) [Core.CVar x]) Nothing
+          [ Core.CoreAlt (T.XDefaultPattern Nothing) (Core.CVar y) ]
+      dCoreDirect =
+        D.orderedDemandCore IM.empty D.PureValue IS.empty families (IM.singleton 314 (1, [0])) M.empty M.empty coreExtDirect
+  check "Astra P0 #6a: orderedDemandCore stops after fallible local call k n = quotInt 1 n"
+    [200] (map O.nameId (A.demandNames dCoreLocal))
+  check "Astra P0 #6a: fallible local call marks demandComplete == False"
+    False (A.demandComplete dCoreLocal)
+  check "Astra P0 #6b: orderedDemandCore stops after imported direct call"
+    [200] (map O.nameId (A.demandNames dCoreDirect))
+  check "Astra P0 #6b: imported direct call marks demandComplete == False"
+    False (A.demandComplete dCoreDirect)
 
   -- Return CPR: 2-field Pair with WHNF Int + Double -> CprProd "Pair" 2 [CprWhnf, CprDouble];
   -- 3-field Triple -> CprTop (M2 2-reg lock!); Maybe -> CprSum1!

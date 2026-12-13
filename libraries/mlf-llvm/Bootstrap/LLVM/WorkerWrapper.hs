@@ -257,7 +257,7 @@ module Bootstrap.LLVM.WorkerWrapper
         if IS.member idx doubleIdxSet
         then ParamUnboxedDouble idx p
         else ParamBoxedStrict idx p;
-      D.ProdUnpack ctor fieldDemands ->
+      D.ProdUnpack ctor fieldDemands _ ->
         let {
           fieldBinders =
             case D.prodCaseFieldBinders constructors families (O.nameId p) body of {
@@ -354,7 +354,7 @@ module Bootstrap.LLVM.WorkerWrapper
       prefixIds = IS.fromList (L.map O.nameId (D.wdOrderedPrefix demand));
       indexedParams = L.zip (L.range 0 (L.length params - 1)) params;
       hasCore = IM.member nid coreBodies;
-      evalSteps = D.callSiteEvalPlan params demand;
+      evalSteps = D.callSiteEvalPlanWithCaptures (A.captures f) params demand;
       body = A.functionBody f;
       boxedParams = L.map (\((,) idx p) -> lowerBoxedParam prefixIds idx p) indexedParams;
       boxedReps = flattenParamReps boxedParams
@@ -514,6 +514,8 @@ module Bootstrap.LLVM.WorkerWrapper
     };
 
   -- Derive ABI v9 @_w_ direct-export strict argument order from wdOrderedPrefix.
+  -- Stops at the first non-parameter (e.g. a strict capture) so cross-crate
+  -- callers never force a later parameter ahead of an earlier capture.
   planDirectExportOrder :: WorkerWrapperPlan -> XName -> A.WorkerFunction -> [] Int;
   planDirectExportOrder plan name f =
     let {
@@ -527,8 +529,17 @@ module Bootstrap.LLVM.WorkerWrapper
         case lookupWorkerSpec plan name of {
           Nothing -> A.entryOrder f;
           Just spec -> D.wdOrderedPrefix (wsDemand spec)
+        };
+      takeLeadingParams names =
+        case names of {
+          [] -> [];
+          (:) p rest ->
+            case IM.lookup (O.nameId p) paramIndex of {
+              Just idx -> (:) idx (takeLeadingParams rest);
+              Nothing -> []
+            }
         }
-    } in L.mapMaybe (\p -> IM.lookup (O.nameId p) paramIndex) orderedNames;
+    } in takeLeadingParams orderedNames;
 
   -- Track 2B-2 helper: sound write-barrier omission check for PWriteSTArray.
   -- Requires BOTH proven canonical WHNF AND nursery-exempt ScalarHint.

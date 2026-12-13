@@ -1029,6 +1029,11 @@ module Bootstrap.LLVM.Build where {
   rangeIntersection ((,) lo hi) ((,) lo2 hi2) = (,) (L.max lo lo2) (L.min hi hi2);
   sameView :: (,) String String -> (,) String String -> Bool;
   sameView ((,) a b) ((,) x y) = (eqString a x && eqString b y);
+  restoreBranchCaches :: Output -> Output -> Output;
+  restoreBranchCaches saved state =
+    withScalarRanges (scalarRanges saved)
+      (withArrayViews (arrayViews saved)
+         (withUnboxedDoubles (unboxedDoubles saved) (withForcedValues (forcedValues saved) state)));
   choose :: String -> String -> Build String -> Build String -> Build String;
   choose ty condition yes no =
     do {
@@ -1042,12 +1047,7 @@ module Bootstrap.LLVM.Build where {
       afterYes <- get;
       emit ("  br label %" ++ join);
       label noLabel;
-      modify
-        (\state ->
-           withScalarRanges (scalarRanges before)
-             (withArrayViews (arrayViews before)
-                (withUnboxedDoubles (unboxedDoubles before)
-                   (withForcedValues (forcedValues before) state))));
+      modify (restoreBranchCaches before);
       b <- no;
       afterNo <- get;
       emit ("  br label %" ++ join);
