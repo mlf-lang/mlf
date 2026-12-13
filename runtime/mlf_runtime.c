@@ -157,9 +157,9 @@ static void *old_gmp_malloc(size_t size) {
     return memory;
 }
 static void *old_gmp_realloc(void *memory, size_t old_size, size_t size) {
+    size_t prev = memory ? old_size : 0u;
     void *result = raw_realloc(memory, size);
     if (!result) abort();
-    size_t prev = memory ? old_size : 0u;
     if (size > prev) old_external_add(size - prev);
     else if (prev > size) old_external_sub(prev - size);
     return result;
