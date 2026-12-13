@@ -1673,6 +1673,30 @@ static void test23_nursery_sizing_env_guard(void) {
 }
 #endif
 
+static NOINLINE void test24_oldgen_gmp_external_pressure(void) {
+    /* Allocate > 16 MiB of transient 4000-digit BIG_INTEGER products so exact
+     * old_gmp_{malloc,realloc,free} accounting triggers automatic Major GC
+     * without waiting for 256 MiB of 24-byte MlfObj headers. */
+    char digits[4001];
+    memset(digits, '9', 4000);
+    digits[4000] = '\0';
+    MlfValue *s = mlf_string(digits, 4000);
+    MlfValue *a = mlf_prim1(126, s); /* READ_INTEGER */
+    MlfValue *b = mlf_prim1(126, s);
+    g_roots[25] = a;
+    g_roots[26] = b;
+    for (int i = 0; i < 6000; ++i) {
+        MlfValue *p = mlf_prim2(120, g_roots[25], g_roots[26]); /* MUL_INTEGER */
+        if (i == 0 || i == 5999) {
+            require(mlf_truth(mlf_prim2(123, p, p)), "BIG_INTEGER equality under external GC pressure");
+        }
+    }
+    g_roots[25] = NULL;
+    g_roots[26] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+}
+
 int main(void) {
     mlf_require_runtime_v9_abi();
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
@@ -1709,6 +1733,7 @@ int main(void) {
     test20_oldgen_weak_prune_remset_uaf_verify2();
     test21_oldgen_finalizers_bigint_and_khash_upgrade(0);
     test22_oldgen_static_unicode_string_indices_verify2();
+    test24_oldgen_gmp_external_pressure();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif

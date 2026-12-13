@@ -412,7 +412,79 @@ static size_t old_max_heap_bytes = 0u; /* 0 = uncapped */
 static size_t old_free_space_divisor = 1u;
 static int old_suppress_direct_gc; /* set by caller when Nursery is active! */
 
+/* Exact live external (e.g. GMP limb) bytes tracked directly in allocator hooks.
+ * Default 8 MiB floor keeps transient bignum churn cache-resident and bounds RSS
+ * without triggering spurious Major GCs on long-lived retained bignums. */
+static size_t old_external_live_bytes;
+static size_t old_external_floor_bytes = 8u * 1024u * 1024u;
+static size_t old_external_next_gc_bytes = 8u * 1024u * 1024u;
+
 static OldGenStats old_stats;
+
+static inline size_t old_external_live(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return (size_t)_InterlockedCompareExchange64((volatile LONG64 *)&old_external_live_bytes, 0, 0);
+#else
+    return __atomic_load_n(&old_external_live_bytes, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline void old_external_add(size_t bytes) {
+    if (!bytes) return;
+#if defined(_MSC_VER) && !defined(__clang__)
+    for (;;) {
+        size_t cur = old_external_live();
+        size_t next = (bytes > SIZE_MAX - cur) ? SIZE_MAX : (cur + bytes);
+        if ((size_t)_InterlockedCompareExchange64((volatile LONG64 *)&old_external_live_bytes,
+                                                  (LONG64)next, (LONG64)cur) == cur)
+            break;
+    }
+#else
+    size_t cur = __atomic_load_n(&old_external_live_bytes, __ATOMIC_RELAXED);
+    for (;;) {
+        size_t next = (bytes > SIZE_MAX - cur) ? SIZE_MAX : (cur + bytes);
+        if (__atomic_compare_exchange_n(&old_external_live_bytes, &cur, next, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+#endif
+}
+
+static inline void old_external_sub(size_t bytes) {
+    if (!bytes) return;
+#if defined(_MSC_VER) && !defined(__clang__)
+    for (;;) {
+        size_t cur = old_external_live();
+        size_t next = (bytes >= cur) ? 0u : (cur - bytes);
+        if ((size_t)_InterlockedCompareExchange64((volatile LONG64 *)&old_external_live_bytes,
+                                                  (LONG64)next, (LONG64)cur) == cur)
+            break;
+    }
+#else
+    size_t cur = __atomic_load_n(&old_external_live_bytes, __ATOMIC_RELAXED);
+    for (;;) {
+        size_t next = (bytes >= cur) ? 0u : (cur - bytes);
+        if (__atomic_compare_exchange_n(&old_external_live_bytes, &cur, next, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+#endif
+}
+
+static inline int old_external_due(void) {
+    return old_external_live() >= old_external_next_gc_bytes;
+}
+
+static inline void old_update_external_watermark(size_t div) {
+    size_t ext_live = old_external_live();
+    size_t ext_grow = ext_live / (div ? div : 1u);
+    if (ext_grow < old_external_floor_bytes) ext_grow = old_external_floor_bytes;
+    if (old_gc_cap_bytes && ext_grow > old_gc_cap_bytes) ext_grow = old_gc_cap_bytes;
+    if (old_max_heap_bytes && old_max_heap_bytes >= 512u * 1024u && ext_grow > old_max_heap_bytes / 2u) {
+        ext_grow = old_max_heap_bytes / 2u;
+    }
+    old_external_next_gc_bytes = (ext_grow > SIZE_MAX - ext_live) ? SIZE_MAX : (ext_live + ext_grow);
+}
 
 /* ============================================================================
  * Internal Fatal & Helpers
@@ -890,7 +962,7 @@ static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
 
     /* Watermark trigger when allowed (P0-5: never re-enter inside GC or Nursery evacuation) */
     if (!old_in_gc && !old_in_nursery_gc && !old_suppress_direct_gc &&
-        old_bytes_since_gc >= old_next_gc_bytes) {
+        (old_bytes_since_gc >= old_next_gc_bytes || old_external_due())) {
         if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
         old_collect_internal();
     }
@@ -1025,7 +1097,7 @@ static void *old_alloc_large(OldSpanKind kind, size_t payload_bytes, size_t aux_
 
     /* Watermark / max-heap check before large OS mapping (P0-5 safe) */
     if (!old_in_gc && !old_in_nursery_gc &&
-        ((!old_suppress_direct_gc && old_bytes_since_gc + map_bytes >= old_next_gc_bytes) ||
+        ((!old_suppress_direct_gc && (old_bytes_since_gc + map_bytes >= old_next_gc_bytes || old_external_due())) ||
          (old_max_heap_bytes && old_stats.mapped_bytes + map_bytes > old_max_heap_bytes))) {
         if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
         old_collect_internal();
@@ -1989,6 +2061,7 @@ static void old_collect_internal(void) {
         thresh = old_max_heap_bytes / 2u;
     }
     old_next_gc_bytes = thresh;
+    old_update_external_watermark(div);
 
     if (old_print_stats) {
         (void)prev_live_bytes;
@@ -2103,12 +2176,30 @@ static MLF_UNUSED_OK void old_init(const OldGenHooks *hooks, uintptr_t stack_bot
         cold = old_max_heap_bytes / 2u;
     if (cold < 256u * 1024u) cold = 256u * 1024u;
     old_next_gc_bytes = cold;
+
+    size_t ext_floor = old_external_floor_bytes;
+    if (old_initial_heap_bytes > 0u && old_initial_heap_bytes / 4u < ext_floor)
+        ext_floor = old_initial_heap_bytes / 4u;
+    if (old_max_heap_bytes > 0u && old_max_heap_bytes / 4u < ext_floor)
+        ext_floor = old_max_heap_bytes / 4u;
+    if (old_free_space_divisor > 4u) {
+        size_t df = (4u * 1024u * 1024u) / old_free_space_divisor;
+        if (df < ext_floor) ext_floor = df;
+    }
+    if (ext_floor < 256u * 1024u) ext_floor = 256u * 1024u;
+    old_external_floor_bytes = ext_floor;
+    old_update_external_watermark(old_free_space_divisor);
 }
 
 static MLF_UNUSED_OK void old_set_max_heap_bytes(size_t bytes) {
     old_max_heap_bytes = bytes;
     if (bytes > 0u && bytes >= 512u * 1024u && old_next_gc_bytes > bytes / 2u) {
         old_next_gc_bytes = bytes / 2u;
+    }
+    if (bytes > 0u && bytes >= 512u * 1024u && old_external_floor_bytes > bytes / 4u) {
+        old_external_floor_bytes = bytes / 4u;
+        if (old_external_floor_bytes < 256u * 1024u) old_external_floor_bytes = 256u * 1024u;
+        old_update_external_watermark(old_free_space_divisor);
     }
 }
 
