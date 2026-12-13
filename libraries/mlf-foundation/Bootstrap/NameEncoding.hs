@@ -61,4 +61,72 @@ module Bootstrap.NameEncoding where {
     [] -> text;
     chunks -> concatStringList chunks
   };
+  compactHexDigit :: Int -> Maybe Int;
+  compactHexDigit code =
+    if code >= 48 && code <= 57 then Just (code - 48)
+    else if code >= 97 && code <= 102 then Just (code - 87)
+    else Nothing;
+  reverseStrings :: [] String -> [] String -> [] String;
+  reverseStrings xs acc = case xs of {
+    [] -> acc;
+    (:) x rest -> reverseStrings rest ((:) x acc)
+  };
+  decodeCompactHex :: String -> Int -> Int -> Int -> Int -> Maybe ((,) Int Int);
+  decodeCompactHex text limit index digits acc =
+    if index >= limit then Nothing
+    else let { code = stringCodeAt text index } in
+      if code == 122 then
+        if digits == 0 || acc > 1114111 || (acc >= 55296 && acc <= 57343) ||
+           compactNameCode acc || acc == 122
+        then Nothing
+        else Just ((,) acc (index + 1))
+      else case compactHexDigit code of {
+        Nothing -> Nothing;
+        Just d ->
+          if (digits > 0 && acc == 0) || digits >= 6 then Nothing
+          else let {
+            nextIndex = index + 1;
+            nextDigits = digits + 1;
+            nextAcc = acc * 16 + d
+          } in seq nextIndex (seq nextDigits (seq nextAcc
+            (decodeCompactHex text limit nextIndex nextDigits nextAcc)))
+      };
+  decodeCompactChunks :: String -> Int -> Int -> Int -> [] String -> Maybe ([] String);
+  decodeCompactChunks text limit start position revChunks =
+    if position >= limit then
+      Just (if start == position then revChunks
+        else (:) (stringSlice text start (position - start)) revChunks)
+    else let { code = stringCodeAt text position } in
+      if compactNameCode code then
+        let { nextPos = position + 1 } in
+        seq nextPos (decodeCompactChunks text limit start nextPos revChunks)
+      else if code == 122 then
+        if position + 1 >= limit then Nothing
+        else if stringCodeAt text (position + 1) == 122 then
+          let {
+            nextPos = position + 2;
+            nextChunks =
+              if position == start then (:) "z" revChunks
+              else (:) "z" ((:) (stringSlice text start (position - start)) revChunks)
+          } in seq nextPos (seq nextChunks
+            (decodeCompactChunks text limit nextPos nextPos nextChunks))
+        else case decodeCompactHex text limit (position + 1) 0 0 of {
+          Nothing -> Nothing;
+          Just ((,) scalar next) ->
+            let {
+              piece = stringFromCode scalar;
+              nextChunks =
+                if position == start then (:) piece revChunks
+                else (:) piece ((:) (stringSlice text start (position - start)) revChunks)
+            } in seq nextChunks (decodeCompactChunks text limit next next nextChunks)
+        }
+      else Nothing;
+  decodeCompactName :: String -> Maybe String;
+  decodeCompactName text =
+    case decodeCompactChunks text (stringLength text) 0 0 [] of {
+      Nothing -> Nothing;
+      Just [] -> Just "";
+      Just ((:) only []) -> Just only;
+      Just revChunks -> Just (concatStringList (reverseStrings revChunks []))
+    };
 }

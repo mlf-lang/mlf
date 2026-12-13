@@ -11,6 +11,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Separate as Separate;
   import qualified Bootstrap.CrateArtifact as Artifact;
+  import qualified Bootstrap.Crate as Crate;
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.CrateSession as Session;
   import qualified Bootstrap.CrateQuery as Query;
@@ -25,6 +26,7 @@ module MLF.Tests.SharedFrontend where {
   import qualified Bootstrap.IndexVec as Index;
   import qualified Bootstrap.Lexer as L;
   import qualified Bootstrap.Module as Modules;
+  import qualified Bootstrap.NameEncoding as NameEncoding;
   import qualified Bootstrap.Surface as Surface;
   import qualified Bootstrap.Dependency as Dependency;
   import qualified Bootstrap.SourceEquality as SourceEquality;
@@ -4919,6 +4921,196 @@ module MLF.Tests.SharedFrontend where {
         _ -> False
       })
   };
+  mlfCrossPackageAndGuardDiagnosticChecks :: IO ();
+  mlfCrossPackageAndGuardDiagnosticChecks = let {
+    parseMod name text = P.parseModule (name ++ ".emlf") (mlfHeader ++ text);
+    repeatText n chunk = let {
+      go k acc = if k <= 0 then acc else let { next = (:) chunk acc } in seq next (go (k - 1) next)
+    } in concatStringList (go n []);
+    containsText needle haystack = let {
+      nLen = stringLength needle;
+      hLen = stringLength haystack;
+      scan i =
+        if i + nLen > hLen then False
+        else if Lexer.textStartsAt haystack i needle then True
+        else scan (i + 1)
+    } in scan 0;
+    eqMaybeString a b = case (,) a b of {
+      (,) Nothing Nothing -> True;
+      (,) (Just x) (Just y) -> eqString x y;
+      _ -> False
+    };
+    roundTrips sample =
+      eqMaybeString (NameEncoding.decodeCompactName (NameEncoding.compactName sample)) (Just sample);
+    expectParseDiag label src want forbid =
+      case P.parseModule "Main.emlf" (mlfHeader ++ src) of {
+        Left msg ->
+          check (label ++ " (" ++ msg ++ ")")
+            (containsText want msg && (eqString forbid "" || not (containsText forbid msg)));
+        Right _ -> check (label ++ " unexpectedly parsed") False
+      };
+    longZ = repeatText 4000 "z";
+    longColon = repeatText 4000 ":";
+    localShapedName = "Module_c1_p_1z3azM1z3azT4z3azdata0z3az";
+    gateSrc = concatStrings [
+      "module Gate (Choice(Open), sample) where\n",
+      "data Choice = Open Int | Hidden Int\n",
+      "sample :: Choice\n",
+      "sample = Open 42\n"
+    ];
+    bridgeSrc = concatStrings [
+      "module Bridge (Choice(Open), bridgeSample) where\n",
+      "import Gate (Choice(Open), sample)\n",
+      "bridgeSample :: Choice\n",
+      "bridgeSample = sample\n"
+    ];
+    partialConsumerSrc = concatStrings [
+      "module Main (main) where\n",
+      "import Gate\n",
+      "main :: Int\n",
+      "main = case Gate.sample of\n",
+      "  Open n -> n\n"
+    ];
+    transitiveConsumerSrc = concatStrings [
+      "module Main (main) where\n",
+      "import Bridge\n",
+      "main :: Int\n",
+      "main = case Bridge.bridgeSample of\n",
+      "  Open n -> n\n"
+    ]
+  } in do {
+    -- 1. NameEncoding.decodeCompactName exact round-trips, canonical rejections,
+    --    and O(1)-stack tail-recursive decoding on long escaped inputs.
+    check "decodeCompactName round-trips ASCII, z, colons, symbols, Unicode and long escapes"
+      (all roundTrips
+        ["", "Gate", "zero", "zz", "4:Gate6:Hidden11:constructor6:Choice",
+         "a_b-c.d/0", "\0", "λ😀", longZ, longColon]);
+    check "decodeCompactName rejects malformed and non-canonical escapes"
+      (all (\bad -> case NameEncoding.decodeCompactName bad of { Nothing -> True; Just _ -> False })
+        ["z", "z00z", "z61z", "z7az", "zd800z", "z110000z", "foo_bar", "z3AZ", "z1234567z"]);
+
+    -- 2. Crate.unpackEntityQuad decodes exactly four canonical length-prefixed fields
+    --    without recursion over frame counts.
+    check "unpackEntityQuad decodes canonical four-field entity"
+      (case Crate.unpackEntityQuad "4:Gate6:Hidden11:constructor6:Choice" of {
+        Just ((,,,) o n t a) ->
+          eqString o "Gate" && eqString n "Hidden" && eqString t "constructor" && eqString a "Choice";
+        Nothing -> False
+      });
+    check "unpackEntityQuad rejects malformed, leading-zero, and excess-frame inputs"
+      (all (\bad -> case Crate.unpackEntityQuad bad of { Nothing -> True; Just _ -> False })
+        ["", "1:a", "1:a1:b1:c", "1:a1:b1:c0:0:", "01:a1:b1:c0:", "4:ab", repeatText 2000 "0:"]);
+
+    -- 3. Standalone local scripts and unmapped identifiers are never rewritten by text shape.
+    check "displayNames leaves mangled-shaped text unchanged when absent from display table"
+      (eqString (Modules.displayNames M.empty localShapedName) localShapedName);
+    localShaped <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "data " ++ localShapedName ++ " = K\nK");
+    case localShaped of {
+      Left err -> check ("local mangled-shaped datatype failed: " ++ C.prettyError err) False;
+      Right compiled ->
+        check ("local mangled-shaped datatype keeps exact source name (got " ++ C.sourceType compiled ++ ")")
+          (eqString localShapedName (C.sourceType compiled))
+    };
+    localPartial <- C.compileModulesWithPrelude ImplicitPrelude M.empty "script.emlf"
+      (mlfHeader ++ "data Local = A | B\ncase A of { A -> 1 }");
+    check "local non-exhaustive case reports bare local constructor name"
+      (case localPartial of {
+        Left (CompileError Inference message) ->
+          containsText "non-exhaustive case; missing: B" message &&
+          not (containsText "Module_c1_" message);
+        _ -> False
+      });
+
+    -- 4. End-to-end direct and transitive cross-package unexported constructor diagnostics,
+    --    backed strictly by admitted dependency interface metadata.
+    builtin <- recursiveRight "builtin dependency for cross-package diagnostic test" Artifact.builtinPrelude;
+    let { baseDeps = [(,) "/builtin/prelude.mlfci" (Artifact.objectInterface builtin)] };
+    gateMod <- recursiveRight "parse Gate producer" (parseMod "Gate" gateSrc);
+    gateBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-gate/0.1.0/library" "" [gateMod] baseDeps;
+    gateRoot <- recursiveRight "compile Gate producer" (mapLeft C.prettyError gateBuilt);
+    let { gateIface = Artifact.objectInterface (Session.rootObject gateRoot);
+          gateDeps = (,) "/diag-gate.mlfci" gateIface : baseDeps };
+    consumerMod <- recursiveRight "parse partial Gate consumer" (parseMod "Main" partialConsumerSrc);
+    consumerBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-consumer" "Main" [consumerMod] gateDeps;
+    check "cross-package non-exhaustive case displays Gate.Hidden without mangled Module_c1_ leakage"
+      (case consumerBuilt of {
+        Left (CompileError Inference message) ->
+          containsText "non-exhaustive case; missing: Gate.Hidden" message &&
+          not (containsText "Module_c1_" message);
+        _ -> False
+      });
+    bridgeMod <- recursiveRight "parse Bridge re-exporter" (parseMod "Bridge" bridgeSrc);
+    bridgeBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-bridge/0.1.0/library" "" [bridgeMod] gateDeps;
+    bridgeRoot <- recursiveRight "compile Bridge re-exporter" (mapLeft C.prettyError bridgeBuilt);
+    let { bridgeIface = Artifact.objectInterface (Session.rootObject bridgeRoot);
+          bridgeDeps = (,) "/diag-bridge.mlfci" bridgeIface : gateDeps };
+    transitiveMod <- recursiveRight "parse transitive Gate consumer" (parseMod "Main" transitiveConsumerSrc);
+    transitiveBuilt <- Session.compileSourceRoot Session.MemoryQueries ImplicitPrelude "diag-transitive" "Main" [transitiveMod] bridgeDeps;
+    check "transitive cross-package non-exhaustive case displays Gate.Hidden without mangled leakage"
+      (case transitiveBuilt of {
+        Left (CompileError Inference message) ->
+          containsText "non-exhaustive case; missing: Gate.Hidden" message &&
+          not (containsText "Module_c1_" message);
+        _ -> False
+      });
+    let {
+      gateId = "diag-gate/0.1.0/library";
+      validDtName = Artifact.definitionName gateId (Modules.Entity "Gate" "Valid" Modules.Datatype);
+      goodCtorName = Artifact.definitionName gateId (Modules.Entity "Gate" "Good" (Modules.Constructor "Valid"));
+      badParentCtorName = Artifact.definitionName gateId (Modules.Entity "Gate" "BadParent" (Modules.Constructor "Other"));
+      badOwnerCtorName = Artifact.definitionName gateId (Modules.Entity "OtherMod" "BadOwner" (Modules.Constructor "Valid"));
+      forgedValueDt = DataDecl
+        "Module_c1_diagz2dzgatez2fz0z2ez1z2ez0z2fzlibrary_4z3azGate4z3azFake5z3azvalue0z3az"
+        [] [ConstructorDecl
+          "Module_c1_diagz2dzgatez2fz0z2ez1z2ez0z2fzlibrary_4z3azGate4z3azFake11z3azconstructor5z3azOther"
+          []];
+      mixedDt = DataDecl validDtName []
+        [ConstructorDecl goodCtorName [],
+         ConstructorDecl badParentCtorName [],
+         ConstructorDecl badOwnerCtorName []];
+      forgedIface = case gateIface of {
+        Artifact.CrateInterface cid deps mods exps reach ds cs insts imps binds entry mode stricts fe ->
+          Artifact.CrateInterface cid deps mods exps reach ((:) forgedValueDt ((:) mixedDt ds)) cs insts imps binds entry mode stricts fe
+      };
+      forgedMap = Crate.hiddenInterfaceDisplayNames [(,) "/forged.mlfci" forgedIface]
+    };
+    check "hiddenInterfaceDisplayNames accepts matching declarations and rejects invalid role, parent, or owner"
+      (isNothing (M.lookup compareString (Data.datatypeName forgedValueDt) forgedMap) &&
+       all (\c -> isNothing (M.lookup compareString (Data.constructorName c) forgedMap))
+         (Data.datatypeConstructors forgedValueDt) &&
+       eqMaybeString (M.lookup compareString validDtName forgedMap) (Just "Gate.Valid") &&
+       eqMaybeString (M.lookup compareString goodCtorName forgedMap) (Just "Gate.Good") &&
+       isNothing (M.lookup compareString badParentCtorName forgedMap) &&
+       isNothing (M.lookup compareString badOwnerCtorName forgedMap));
+
+    -- 5. Clear mlf-haskell-v1 guard parse diagnostics (replacing 'expected False')
+    --    while preserving deeper parse errors and exact positions unchanged.
+    expectParseDiag "missing pattern guard source reports expected expression after <-"
+      "f x | Just y <- = 1"
+      "unexpected =; expected expression after <- in pattern guard"
+      "expected False";
+    expectParseDiag "trailing comma in guard reports expected guard qualifier after comma"
+      "f x | Just y <- x, = 1"
+      "unexpected =; expected guard qualifier after comma"
+      "expected False";
+    expectParseDiag "empty guard after bar reports expected guard qualifier after |"
+      "f x | = 1"
+      "unexpected =; expected guard qualifier after |"
+      "expected False";
+    expectParseDiag "missing guarded equation body reports expected expression after ="
+      "f x | True ="
+      "expected expression after = in guarded branch"
+      "expected False";
+    expectParseDiag "missing pattern guard source in case reports expected expression after <-"
+      "f x = case x of\n  Just y | Just z <- -> y\n"
+      "unexpected ->; expected expression after <- in pattern guard"
+      "expected False";
+    expectParseDiag "deeper syntax error inside pattern guard source preserves location and inner expectation"
+      "f x | Just y <- (1 + 2 = y"
+      "Main.emlf:2:24: unexpected =; expected )"
+      "expression after <- in pattern guard"
+  };
   frontendChecks :: IO ();
   frontendChecks =
     do {
@@ -4936,6 +5128,7 @@ module MLF.Tests.SharedFrontend where {
       mlfWaveF2Pr3Checks;
       mlfWaveF2Pr4Checks;
       mlfCrossCratePolymorphicBoxChecks;
+      mlfCrossPackageAndGuardDiagnosticChecks;
       mlfIdentityChecks;
       mlfScopeChecks;
       mlfAuditChecks;

@@ -15,6 +15,7 @@ module Bootstrap.Crate where {
   import qualified Bootstrap.Lexer as Lexer;
   import qualified Bootstrap.Classes as Classes;
   import qualified Bootstrap.Data as D;
+  import qualified Bootstrap.NameEncoding as NameEncoding;
   import qualified Bootstrap.Separate as Separate;
   import qualified Bootstrap.InferenceUnit as Inference;
   import qualified Bootstrap.CrateQuery as Query;
@@ -322,12 +323,113 @@ module Bootstrap.Crate where {
   compilationBindings = compose Modules.renamedBindings compilationContents;
   compilationNames (CompilationModules table rows _) = Modules.displayBindingNames table
     (concatMap (compose (map Dependency.boundId) compilationBindings) rows);
+  readFramedField :: String -> Int -> Int -> Maybe ((,) String Int);
+  readFramedField text limit start = let {
+    digits pos n =
+      if pos >= limit then Nothing
+      else let { c = stringCodeAt text pos } in
+        if c == 58 && pos > start then
+          if (pos - start > 1 && stringCodeAt text start == 48) || n > limit - pos - 1 then Nothing
+          else Just ((,) (stringSlice text (pos + 1) n) (pos + 1 + n))
+        else if c < 48 || c > 57 || pos - start >= 9 then Nothing
+        else let { nextPos = pos + 1; nextN = 10 * n + (c - 48) } in
+          seq nextPos (seq nextN (digits nextPos nextN))
+  } in digits start 0;
+  unpackEntityQuad :: String -> Maybe ((,,,) String String String String);
+  unpackEntityQuad text = let { limit = stringLength text } in
+    case readFramedField text limit 0 of {
+      Nothing -> Nothing;
+      Just ((,) owner pos1) ->
+        case readFramedField text limit pos1 of {
+          Nothing -> Nothing;
+          Just ((,) name pos2) ->
+            case readFramedField text limit pos2 of {
+              Nothing -> Nothing;
+              Just ((,) tag pos3) ->
+                case readFramedField text limit pos3 of {
+                  Nothing -> Nothing;
+                  Just ((,) arg pos4) ->
+                    if pos4 == limit then Just ((,,,) owner name tag arg) else Nothing
+                }
+            }
+        }
+    };
+  -- Recover display labels for unexported datatypes, constructors, and classes
+  -- solely from admitted dependency interfaces. Local and imported bindings
+  -- always take precedence so user identifiers are never rewritten by shape.
+  hiddenInterfaceDisplayNames :: [] ((,) String Artifact.CrateInterface) -> Map String String;
+  hiddenInterfaceDisplayNames interfaces = let {
+    interfaceEntries ((,) _ iface) = let {
+      encodedId = Separate.compactName (Artifact.crateId iface);
+      typePrefix = "Module_c1_" ++ encodedId ++ "_";
+      typePrefixLen = stringLength typePrefix;
+      modules = Set.fromList compareString (Artifact.crateModules iface);
+      decodeScoped mangled =
+        if stringLength mangled <= typePrefixLen ||
+           not (eqString typePrefix (stringSlice mangled 0 typePrefixLen))
+        then Nothing
+        else case NameEncoding.decodeCompactName
+               (stringSlice mangled typePrefixLen (stringLength mangled - typePrefixLen)) of {
+          Nothing -> Nothing;
+          Just packed -> unpackEntityQuad packed
+        };
+      datatypeEntries decl = let { dtName = D.datatypeName decl } in
+        case decodeScoped dtName of {
+          Just ((,,,) dtOwner dtSpelling tag arg) ->
+            if eqString tag "data" && eqString arg "" &&
+               stringLength dtOwner > 0 && stringLength dtSpelling > 0 &&
+               Set.member compareString dtOwner modules
+            then let { dtEntity = Modules.Entity dtOwner dtSpelling Modules.Datatype } in
+              if eqString (Artifact.definitionNameEncoded encodedId dtEntity) dtName
+              then
+                let {
+                  ctorEntries = concatMap (\ctor ->
+                    let { ctorName = D.constructorName ctor } in
+                    case decodeScoped ctorName of {
+                      Just ((,,,) cOwner cSpelling cTag cArg) ->
+                        if eqString cTag "constructor" &&
+                           eqString cOwner dtOwner &&
+                           eqString cArg dtSpelling &&
+                           stringLength cSpelling > 0
+                        then let { ctorEntity = Modules.Entity cOwner cSpelling (Modules.Constructor cArg) } in
+                          if eqString (Artifact.definitionNameEncoded encodedId ctorEntity) ctorName
+                          then [(,) ctorName (Modules.displayEntity ctorEntity)]
+                          else []
+                        else [];
+                      Nothing -> []
+                    }) (D.datatypeConstructors decl)
+                } in (:) ((,) dtName (Modules.displayEntity dtEntity)) ctorEntries
+              else []
+            else [];
+          Nothing -> []
+        };
+      classEntries klass = let { clsName = Classes.className klass } in
+        case decodeScoped clsName of {
+          Just ((,,,) clsOwner clsSpelling tag arg) ->
+            if eqString tag "class" && eqString arg "" &&
+               stringLength clsOwner > 0 && stringLength clsSpelling > 0 &&
+               Set.member compareString clsOwner modules
+            then let { clsEntity = Modules.Entity clsOwner clsSpelling Modules.Class } in
+              if eqString (Artifact.definitionNameEncoded encodedId clsEntity) clsName
+              then [(,) clsName (Modules.displayEntity clsEntity)]
+              else []
+            else [];
+          Nothing -> []
+        }
+    } in append
+      (concatMap datatypeEntries (Artifact.crateData iface))
+      (concatMap classEntries (Artifact.crateClasses iface))
+  } in M.fromList compareString (concatMap interfaceEntries interfaces);
   sourceCompilationNames entry sources modules@(CompilationModules table _ _) =
     let { display = compilationNames modules } in
     case find (\source -> eqString (Modules.moduleIdentity source) entry) sources of {
       Just root -> Modules.rootDisplayNames root (Modules.bindingNames table) display;
       Nothing -> display
     };
+  sourceCompilationNamesWithInterfaces entry interfaces sources modules =
+    M.union compareString
+      (sourceCompilationNames entry sources modules)
+      (hiddenInterfaceDisplayNames interfaces);
   prepareCrate = prepareCrateUsing (Source.resolvedPlanParts Source.indexedRoute) compatibilityPlan (\mode external externalFrontend externalData definition sources -> do {
     full <- Modules.resolveCrateDefinitionsWithFrontendData mode external externalFrontend externalData definition sources;
     let { row ((,) isFirst item) = CompilationModule (Modules.moduleIdentity (Modules.resolvedSource item))
@@ -406,7 +508,7 @@ module Bootstrap.Crate where {
       } };
       (,) entry bindings <- mapLeft (CompileError ModuleResolution) (entryBindingsFor spec ownBindings expression);
       let { edges = Dependency.checkedSourceEdges bindings; parts = partsFor edges };
-      let { sourceNames = sourceCompilationNames (specEntry spec) sources inputs };
+      let { sourceNames = sourceCompilationNamesWithInterfaces (specEntry spec) interfaces sources inputs };
       body <- mapLeft (\message -> CompileError ModuleResolution (Modules.displayNames sourceNames message)) (fst parts);
       mapLeft (CompileError Inference) (do {
             let {

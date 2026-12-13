@@ -157,6 +157,26 @@ module Bootstrap.Parsec where {
          };
   pToken :: String -> Parser String;
   pToken spelling = pSatisfy (eqString spelling) spelling;
+  -- Replace a zero-consumption failure at the parser's entry offset with a
+  -- clearer expected description, while preserving deeper errors unchanged.
+  pExpecting :: forall a. String -> Parser a -> Parser a;
+  pExpecting expected parser =
+    Parser
+      (\state ->
+         case pRun parser state of {
+           PFailure message end False ->
+             if stateOffset end == stateOffset state
+             then case state of {
+               ParseState _ tokens _ _ _ _ _ ->
+                 case tokens of {
+                   [] -> PFailure ("unexpected end of input; expected " ++ expected) state False;
+                   (:) t _ ->
+                     PFailure ("unexpected " ++ (tokenText t ++ ("; expected " ++ expected))) state False
+                 }
+             }
+             else PFailure message end False;
+           result -> result
+         });
   pEof :: Parser ();
   pEof =
     Parser

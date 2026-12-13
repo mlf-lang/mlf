@@ -1399,7 +1399,7 @@ module Bootstrap.Parser where {
   mlfGuardQualifier =
     pChoice (do {
       pat <- pTry mlfGuardPattern;
-      source <- expr;
+      source <- pExpecting "expression after <- in pattern guard" expr;
       pPure (\body -> SGuard (SBoolLit True) (Surface.guardMatch source pat body))
     }) (pMap SGuard expr);
   -- Commas extend only the success path. The first qualifier owns the
@@ -1408,10 +1408,10 @@ module Bootstrap.Parser where {
   mlfGuardBranch delimiter =
     do {
       pToken "|";
-      first <- mlfGuardQualifier;
-      more <- pMany (pThen (pToken ",") mlfGuardQualifier);
+      first <- pExpecting "guard qualifier after |" mlfGuardQualifier;
+      more <- pMany (pThen (pToken ",") (pExpecting "guard qualifier after comma" mlfGuardQualifier));
       pSatisfy (eqString delimiter) (delimiter ++ " after guard condition");
-      body <- expr;
+      body <- pExpecting ("expression after " ++ delimiter ++ " in guarded branch") expr;
       pPure (first (foldr (\qualifier rest -> qualifier rest SGuardFail) body more))
     };
   mlfGuardedBranches :: String -> Parser SExpr;
