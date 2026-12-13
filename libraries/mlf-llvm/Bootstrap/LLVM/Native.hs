@@ -1122,13 +1122,14 @@ module Bootstrap.LLVM.Native where {
           emit ("  store double " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
           cgPure (Boxed (immediate 12))
         };
+      -- PWriteIntArray: entry guard (@mlf.numeric.entry. -> @mlf_peek) and
+      -- scalarValue induction guarantee the stored value is a canonical WHNF
+      -- Int (63-bit tagged immediate or OldGen INTEGER; tag_nursery_eligible
+      -- == 0), never a Nursery pointer, so no write barrier is needed.
       _ ->
         do {
           value <- boxed (L.index values 2);
           emit ("  store ptr " ++ (value ++ (", ptr " ++ (address ++ ", align 8, !tbaa !4"))));
-          emit
-            ("  call void @mlf.wb.slot(ptr " ++
-             (cells ++ (", ptr " ++ (address ++ (", ptr " ++ (value ++ ")"))))));
           cgPure (Boxed (immediate 12))
         }
     };
