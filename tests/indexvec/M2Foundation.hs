@@ -1,20 +1,24 @@
 {-# LANGUAGE OverloadedStrings #-}
 module M2Foundation (run, main) where
 
-import Prelude hiding (Maybe(..))
+import Prelude hiding (Either(..), Maybe(..))
 import Control.Monad (unless)
 import Data.String (fromString)
-import Bootstrap.Types (Maybe(..))
+import Bootstrap.Types (Either(..), Maybe(..))
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM.Analysis as A
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
+import qualified Bootstrap.LLVM.Core as Core
 import qualified Bootstrap.LLVM.Demand as D
+import qualified Bootstrap.LLVM.Library as Library
 import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ScalarHint as SH
+import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
 
 check :: (Eq a, Show a) => String -> a -> a -> IO ()
@@ -466,12 +470,206 @@ stackSafety184Checks = do
   check "#184 deep XErased spine inferErasedHints size" depth (IM.size eHints)
   check "#184 deep XErased spine leaf hint" "Just HintInt" (showHint (IM.lookup 1 eHints))
 
+coreRepAndLintChecks :: IO ()
+coreRepAndLintChecks = do
+  let j = name 400 "joinLoop"
+      pI = name 401 "accI"
+      pF = name 402 "accF"
+      pP = name 403 "cur"
+      okJoin =
+        Core.CJoin Core.JoinPure j
+          [(Core.RepI64, pI), (Core.RepF64, pF), (Core.RepPtr, pP)]
+          (Core.CApp (Core.CPrim T.PAddInt) [Core.CVar pI, Core.CLit (Core.LitInt 1)])
+          (Core.CJump j [Core.CLit (Core.LitInt 0), Core.CLit (Core.LitDouble 1.5), Core.CVar pP])
+  check "CoreRep LLVM types" ["ptr", "i64", "double"]
+    (map (H.unpack . Core.coreRepLlvmType) [Core.RepPtr, Core.RepI64, Core.RepF64])
+  check "CoreLint accepts well-typed RepI64/RepF64/RepPtr join" True
+    (case Core.coreLint okJoin of { Right () -> True; Left _ -> False })
+
+  -- Negative controls: representation mismatch at CJump MUST be rejected by CoreLint.
+  let badDoubleToI64 =
+        Core.CJoin Core.JoinPure j [(Core.RepI64, pI)] (Core.CVar pI)
+          (Core.CJump j [Core.CLit (Core.LitDouble 2.5)])
+      badIntToF64 =
+        Core.CJoin Core.JoinPure j [(Core.RepF64, pF)] (Core.CVar pF)
+          (Core.CJump j [Core.CLit (Core.LitInt 7)])
+      badLamToI64 =
+        Core.CJoin Core.JoinPure j [(Core.RepI64, pI)] (Core.CVar pI)
+          (Core.CJump j [Core.CLam [pP] (Core.CVar pP)])
+      badVarRepSwap =
+        Core.CJoin Core.JoinPure j [(Core.RepI64, pI)] (Core.CVar pI)
+          (Core.CJump j [Core.CVar pF])
+  check "CoreLint rejects LitDouble -> RepI64" True
+    (case Core.coreLint badDoubleToI64 of { Left _ -> True; Right () -> False })
+  check "CoreLint rejects LitInt -> RepF64" True
+    (case Core.coreLint badIntToF64 of { Left _ -> True; Right () -> False })
+  check "CoreLint rejects CLam -> RepI64" True
+    (case Core.coreLint badLamToI64 of { Left _ -> True; Right () -> False })
+  check "CoreLintWithReps rejects RepF64 var -> RepI64 jump slot" True
+    (case Core.coreLintWithReps (IM.singleton 402 Core.RepF64) badVarRepSwap of { Left _ -> True; Right () -> False })
+
+wrapperIdsAndOptimizeRemapChecks :: IO ()
+wrapperIdsAndOptimizeRemapChecks = do
+  let cs = M.fromList H.v_compareString
+        [ ("StrictPair", (70, 2))
+        , ("NewInt", (71, 1))
+        , ("FakePair", (72, 2))
+        ]
+      facts = CF.fromFrontendMetadata cs
+        [ ("StrictPair", [True, False], "Mod:$strict$StrictPair") ]
+        [ ("NewIntTy", "NewInt", "Mod:$newtype$NewInt") ]
+  check "exact wrapper lookup matches .mlfci strict wrapper" True
+    (case CF.lookupWrapper facts "Mod:$strict$StrictPair" of
+       Just (c, [True, False]) -> H.unpack c == "StrictPair"
+       _ -> False)
+  check "exact wrapper lookup matches .mlfci newtype wrapper" True
+    (case CF.lookupWrapper facts "Mod:$newtype$NewInt" of
+       Just (c, [True]) -> H.unpack c == "NewInt"
+       _ -> False)
+  check "zero $strict$ string-prefix heuristic: unlisted $strict$ name rejected" True
+    (case CF.lookupWrapper facts "Mod:$strict$FakePair" of { Nothing -> True; Just _ -> False })
+
+  -- Optimize.optimizeCheckedWithOrigins bit-equivalence + copyInt remapping of BOTH ScalarHint & wrapperIds.
+  let wName = name 500 "wStrict"
+      fnName = name 501 "mkPair"
+      dParam = name 502 "dVal"
+      iParam = name 503 "iVal"
+      tyDbl = T.XCon "Double" []
+      tyInt = T.XCon "Int" []
+      tyPair = T.XCon "StrictPair" []
+      xTerm =
+        T.XLet wName
+          (T.XAbs dParam tyDbl (T.XAbs iParam tyInt
+             (T.XApp (T.XApp (T.XPrimitive T.PSeq []) (T.XVarTerm dParam))
+               (T.XApp (T.XApp (T.XConstructor "StrictPair" []) (T.XVarTerm dParam)) (T.XVarTerm iParam)))))
+          (T.XLet fnName
+            (T.XAbs (name 504 "x") tyDbl (T.XAbs (name 505 "y") tyInt
+               (T.XApp (T.XApp (T.XVarTerm wName) (T.XVarTerm (name 504 "x"))) (T.XVarTerm (name 505 "y")))))
+            (T.XVarTerm fnName))
+      erased = X.erase xTerm
+      optPlain = O.optimizeChecked erased
+      (optTracked, origins) = O.optimizeCheckedWithOrigins erased
+  check "optimizeCheckedWithOrigins produces bit-identical XErased to optimizeChecked" True
+    (X.equalErased optPlain optTracked)
+  let cgFacts =
+        Library.buildLibraryCodegenFacts cs [] xTerm
+          [ ("StrictPair", [True, False], "Mod:$strict$StrictPair") ]
+          []
+          IM.empty
+          []
+          [ ("Mod:$strict$StrictPair", 500) ]
+          origins
+      -- Verify remapped ScalarHint preserved HintDouble on the post-copyInt binder of x (504).
+      hasDoubleHint =
+        any (\(_, h) -> SH.eqScalarHint h SH.HintDouble) (IM.toList (WW.cgfScalarHints cgFacts))
+  check "buildLibraryCodegenFacts preserves remapped Double ScalarHint through copyInt" True hasDoubleHint
+  check "buildLibraryCodegenFacts preserves validated ConstructorFieldFacts" True
+    (CF.isFieldStrict (WW.cgfConstructorFacts cgFacts) "StrictPair" 0)
+
+workerWrapperAndCoreDemandChecks :: IO ()
+workerWrapperAndCoreDemandChecks = do
+  let cs = M.fromList H.v_compareString
+        [ ("StrictPair", (70, 2))
+        , ("Pair", (71, 2))
+        , ("Nothing", (72, 0))
+        , ("Just", (73, 1))
+        ]
+      families = Codegen.familyExhaustiveness [["StrictPair"], ["Pair"], ["Nothing", "Just"]]
+      fn = name 600 "worker"
+      idFn = name 601 "idFn"
+      wStrict = name 602 "wStrict"
+      p = name 603 "p"
+      a = name 604 "a"
+      b = name 605 "b"
+      q = name 606 "q"
+      j = name 607 "joinRet"
+      jx = name 608 "jx"
+      -- Strict wrapper map (exact binder ID 602 -> StrictPair [True, False]).
+      wrappers = IM.singleton 602 ("StrictPair", [True, False])
+      ctorFacts = CF.fromFrontendMetadata cs [("StrictPair", [True, False], "Mod:$strict$StrictPair")] []
+      -- Core body using CJoin + CJump + saturated wrapperIds call!
+      coreBody =
+        Core.CJoin Core.JoinPure j [(Core.RepPtr, jx)]
+          (Core.CApp (Core.CVar wStrict) [Core.CVar jx, Core.CVar q])
+          (Core.CCase (Core.CVar p) Nothing
+             [ Core.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just b])
+                 (Core.CJump j [Core.CVar a])
+             ])
+      erasedBody =
+        T.XECase (T.XEVar p)
+          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just b])
+              (T.XEApp (T.XEApp (T.XEVar wStrict) (T.XEVar a)) (T.XEVar q))
+          ]
+      prog =
+        T.XELet fn (T.XEAbs p (T.XEAbs q erasedBody))
+          (T.XELet idFn (T.XEAbs a (T.XEVar a)) (T.XEVar fn))
+      coreBodies = IM.singleton 600 coreBody
+      fs = A.analyzeWithDirect (IS.singleton 602) IS.empty families IM.empty prog
+      cgFacts = WW.CodegenFacts ctorFacts wrappers (IM.singleton 604 SH.HintDouble)
+      -- 1. Private worker gets ProdUnpack + ReturnProd2 via saturated wrapperIds + Core CJoin!
+      privPlan =
+        WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
+          IS.empty (IS.singleton 602) IS.empty IS.empty coreBodies fs prog
+  case WW.lookupWorkerSpec privPlan fn of
+    Nothing -> fail "expected WorkerSpec for private worker"
+    Just spec -> do
+      check "private worker isUnboxedWorker" True (WW.isUnboxedWorker spec)
+      check "private worker hasCprReturn across CJoin + wrapperIds" True (WW.hasCprReturn spec)
+      check "private worker wsHasCoreBody" True (WW.wsHasCoreBody spec)
+      check "private worker ReturnProd2 LLVM type" "{ ptr, ptr }" (H.unpack (WW.cprLlvmType (WW.wsReturn spec)))
+
+  -- 2. Iron Law 1: Public exported ABI v9 worker MUST stay boxed!
+  let pubPlan =
+        WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
+          IS.empty (IS.singleton 602) IS.empty (IS.singleton 600) coreBodies fs prog
+  case WW.lookupWorkerSpec pubPlan fn of
+    Nothing -> fail "expected WorkerSpec for public exported worker"
+    Just spec -> do
+      check "ABI v9 public export wsIsPublicExport" True (WW.wsIsPublicExport spec)
+      check "ABI v9 public export isUnboxedWorker == False" False (WW.isUnboxedWorker spec)
+      check "ABI v9 public export return stays ptr" "ptr" (H.unpack (WW.cprLlvmType (WW.wsReturn spec)))
+      check "ABI v9 direct export strict order preserves [0]" [0]
+        (WW.planDirectExportOrder pubPlan fn (M.get O.compareName fn fs))
+
+  -- 3. Kernel protection: worker in kernelIds stays untouched (boxed).
+  let kernPlan =
+        WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
+          IS.empty (IS.singleton 602) (IS.singleton 600) IS.empty coreBodies fs prog
+  case WW.lookupWorkerSpec kernPlan fn of
+    Nothing -> fail "expected WorkerSpec for kernel worker"
+    Just spec ->
+      check "kernel worker stays boxed" False (WW.isUnboxedWorker spec)
+
+  -- 4. Static data fast-skip MUST NOT misclassify \a -> a as Abs!
+  case WW.lookupWorkerSpec privPlan idFn of
+    Nothing -> fail "expected WorkerSpec for idFn"
+    Just spec ->
+      check "\\a -> a stays HeadStrict (not misclassified by isStaticDataErased)"
+        ["HeadStrict"] (map showArgDemand (D.wdArgs (WW.wsDemand spec)))
+
+  -- 5. Saturated wrapperIds matchers on both CoreExpr and XErased.
+  check "matchStrictWrapperCore matches saturated wrapperIds call" True
+    (case WW.matchStrictWrapperCore wrappers (Core.CApp (Core.CVar wStrict) [Core.CVar a, Core.CVar q]) of
+       Just sc -> H.unpack (WW.sccConstructor sc) == "StrictPair" && WW.sccStrictBits sc == [True, False]
+       Nothing -> False)
+  check "matchStrictWrapperCore rejects unsaturated wrapper call" True
+    (case WW.matchStrictWrapperCore wrappers (Core.CApp (Core.CVar wStrict) [Core.CVar a]) of
+       Nothing -> True
+       Just _ -> False)
+  check "matchStrictWrapperErased matches saturated wrapperIds call" True
+    (case WW.matchStrictWrapperErased wrappers (T.XEApp (T.XEApp (T.XEVar wStrict) (T.XEVar a)) (T.XEVar q)) of
+       Just sc -> H.unpack (WW.sccConstructor sc) == "StrictPair"
+       Nothing -> False)
+
 run :: IO ()
 run = do
   constructorFactsChecks
   scalarHintChecks
   demandCounterexampleChecks
   stackSafety184Checks
+  coreRepAndLintChecks
+  wrapperIdsAndOptimizeRemapChecks
+  workerWrapperAndCoreDemandChecks
 
 main :: IO ()
-main = run >> putStrLn "M2 foundation checks (ConstructorFacts, ScalarHint, Demand, W5-1B-1, #226, #184) passed"
+main = run >> putStrLn "M2 foundation + Track 2B-1 checks (ConstructorFacts/wrapperIds, ScalarHint, CoreRep/CoreLint, Optimize copyInt remap, Demand/Core, WorkerWrapper, W5-1B-1, #226, #184) passed"
