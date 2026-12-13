@@ -13,24 +13,24 @@ module Bootstrap.LLVM.WorkerWrapper
    wwpSpecs, wwpDemands, wwpFacts, wwpStrictWrappers, wwpHints,
    emptyPlan, planWorkerWrapper, planWorkerWrapperWithFacts,
    lookupWorkerSpec, isUnboxedWorker, hasCprReturn,
-   matchStrictWrapperCore, matchStrictWrapperErased,
+   matchStrictWrapper, matchStrictWrapperCore,
    cprLlvmType, workerParamReps, planDirectExportOrder,
    canSkipStArrayWriteBarrier) where {
   import MLF.Primitive;
-  import Bootstrap.Types;
+  import Bootstrap.Types hiding (Core(..));
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.IntSet as IS;
+  import qualified Bootstrap.RuntimeIR as IR;
   import qualified Bootstrap.LLVM.Analysis as A;
   import qualified Bootstrap.LLVM.Core as Core;
   import qualified Bootstrap.LLVM.ConstructorFacts as CF;
   import qualified Bootstrap.LLVM.Demand as D;
-  import qualified Bootstrap.LLVM.Optimize as O;
   import qualified Bootstrap.LLVM.ScalarHint as SH;
 
   -- Side-channel M2 facts passed from NativeCrate / Library / Optimize into Codegen
-  -- without modifying XErased, .mlfco, or existing Codegen.generate* signatures.
+  -- without modifying .mlfco or existing Codegen.generate* signatures.
   data CodegenFacts =
     CodegenFacts
       CF.ConstructorFieldFacts
@@ -55,7 +55,7 @@ module Bootstrap.LLVM.WorkerWrapper
     = ParamBoxedLazy Int XName
     | ParamBoxedStrict Int XName
     | ParamUnboxedDouble Int XName
-    | ParamUnboxedProd Int XName String ([] ((,,) Int D.FieldDemand Core.CoreRep))
+    | ParamUnboxedProd Int XName String ([] ((,,) Int D.FieldDemand IR.RuntimeRep))
     | ParamAbsent Int XName;
 
   -- Return convention for a private $w worker (M2 locks cross-function CPR to <= 2 regs).
@@ -63,7 +63,7 @@ module Bootstrap.LLVM.WorkerWrapper
   data ReturnLowering
     = ReturnBoxed
     | ReturnDouble
-    | ReturnProd2 String ([] ((,) D.FieldCpr Core.CoreRep))
+    | ReturnProd2 String ([] ((,) D.FieldCpr IR.RuntimeRep))
     | ReturnSum1 ([] ((,) String ((,) Int Int)));
 
   -- Complete lowering specification for a single worker function.
@@ -74,7 +74,7 @@ module Bootstrap.LLVM.WorkerWrapper
       D.WorkerDemand
       ([] ParamLowering)
       ([] D.EvalStep)
-      ([] Core.CoreRep)
+      ([] IR.RuntimeRep)
       ReturnLowering
       Bool;
 
@@ -93,7 +93,7 @@ module Bootstrap.LLVM.WorkerWrapper
   wsEvalOrder :: WorkerSpec -> [] D.EvalStep;
   wsEvalOrder (WorkerSpec _ _ _ _ steps _ _ _) = steps;
 
-  wsUnboxedReps :: WorkerSpec -> [] Core.CoreRep;
+  wsUnboxedReps :: WorkerSpec -> [] IR.RuntimeRep;
   wsUnboxedReps (WorkerSpec _ _ _ _ _ reps _ _) = reps;
 
   wsReturn :: WorkerSpec -> ReturnLowering;
@@ -143,61 +143,88 @@ module Bootstrap.LLVM.WorkerWrapper
   emptyPlan :: WorkerWrapperPlan;
   emptyPlan = WorkerWrapperPlan M.empty M.empty CF.emptyFacts IM.empty IM.empty;
 
-  fieldCprRep :: D.FieldCpr -> Core.CoreRep;
+  fieldCprRep :: D.FieldCpr -> IR.RuntimeRep;
   fieldCprRep fc =
     case fc of {
-      D.CprDouble -> Core.RepF64;
-      D.CprWhnf -> Core.RepPtr;
-      D.CprUnknown -> Core.RepPtr
+      D.CprDouble -> IR.RepDouble;
+      D.CprWhnf -> IR.RepPtr;
+      D.CprUnknown -> IR.RepPtr
     };
 
   canUnboxDoubleReturnFor :: XName -> Int -> Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                             IntMap SH.ScalarHint -> XErased -> Bool;
+                             IntMap SH.ScalarHint -> IR.CoreExpr -> Bool;
   canUnboxDoubleReturnFor selfName arity constructors families hints body =
     let {
+      combine a b =
+        case (,) a b of {
+          (,) (Just x) (Just y) -> Just (x || y);
+          _ -> Nothing
+        };
       -- Returns Just True if every return branch is a proven Double or self-tail-call
-      -- with at least one non-recursive Double base case; Just False if only self-calls;
-      -- Nothing if any branch is not proven Double.
-      check expr =
-        if SH.canUnboxDoubleReturn constructors families hints expr then Just True
-        else case expr of {
-          XELet _ _ inner -> check inner;
-          XELetRec _ inner -> check inner;
-          XECase _ alts ->
-            case alts of {
-              [] -> Nothing;
-              _ ->
-                L.foldlStrict
-                  (\acc (XErasedAlternative _ armBody) ->
-                    case (,) acc (check armBody) of {
-                      (,) (Just a) (Just b) -> Just (a || b);
-                      _ -> Nothing
-                    })
-                  (Just False)
-                  alts
-            };
-          _ ->
-            case O.applications expr of {
-              (,) (XEPrimitive PIfThenElse) [_, yes, no] ->
-                case (,) (check yes) (check no) of {
-                  (,) (Just a) (Just b) -> Just (a || b);
-                  _ -> Nothing
-                };
-              (,) (XEPrimitive PSeq) [_, next] -> check next;
-              (,) (XEVar callee) args ->
-                if O.eqName callee selfName && L.length args == arity
+      -- with at least one non-recursive Double base case; Just False if only self-calls
+      -- or local join jumps; Nothing if any branch is not proven Double.
+      check activeJoins expr =
+        if SH.canUnboxDoubleReturn constructors families hints expr
+        then Just True
+        else case IR.isSeqCore expr of {
+          Just ((,) _ next) -> check activeJoins next;
+          Nothing ->
+            case expr of {
+              IR.CLet _ _ _ inner -> check activeJoins inner;
+              IR.CLetRec _ inner -> check activeJoins inner;
+              IR.CJoin _ j _ rhs inner ->
+                combine (check activeJoins rhs) (check (IS.insert (IR.xNameId j) activeJoins) inner);
+              IR.CJoinRec _ defs inner ->
+                let {
+                  nextJoins = L.foldlStrict (\s ((,,) j _ _) -> IS.insert (IR.xNameId j) s) activeJoins defs;
+                  defsRes =
+                    L.foldlStrict
+                      (\acc ((,,) _ _ rhs) -> combine acc (check nextJoins rhs))
+                      (Just False)
+                      defs
+                } in combine defsRes (check nextJoins inner);
+              IR.CJump j _ ->
+                if IS.member (IR.xNameId j) activeJoins
                 then Just False
                 else Nothing;
-              _ -> Nothing
+              IR.CCase _ _ _ alts ->
+                case alts of {
+                  [] -> Nothing;
+                  _ ->
+                    L.foldlStrict
+                      (\acc (IR.CoreAlt _ armBody) -> combine acc (check activeJoins armBody))
+                      (Just False)
+                      alts
+                };
+              IR.CApp _ _ ->
+                case IR.applications expr of {
+                  (,) (IR.CPrim PIfThenElse) [_, yes, no] ->
+                    combine (check activeJoins yes) (check activeJoins no);
+                  (,) (IR.CPrim PSeq) [_, next] -> check activeJoins next;
+                  (,) (IR.CVar callee) args ->
+                    if IR.eqXName callee selfName && L.length args == arity
+                    then Just False
+                    else Nothing;
+                  _ -> Nothing
+                };
+              IR.CVar _ -> Nothing;
+              IR.CLam _ _ _ -> Nothing;
+              IR.CInt _ -> Nothing;
+              IR.CDouble _ -> Nothing;
+              IR.CBool _ -> Nothing;
+              IR.CString _ -> Nothing;
+              IR.CPrim _ -> Nothing;
+              IR.CCon _ -> Nothing;
+              IR.CHole _ -> Nothing
             }
         }
-    } in case check body of {
+    } in case check IS.empty body of {
       Just True -> True;
       _ -> False
     };
 
   lowerReturn :: XName -> Int -> Bool -> Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                 IntMap SH.ScalarHint -> XErased -> D.ReturnCpr -> ReturnLowering;
+                 IntMap SH.ScalarHint -> IR.CoreExpr -> D.ReturnCpr -> ReturnLowering;
   lowerReturn selfName arity allowDouble constructors families hints body retCpr =
     case retCpr of {
       D.CprProd cname _ fcprs ->
@@ -227,27 +254,27 @@ module Bootstrap.LLVM.WorkerWrapper
         }
     };
 
-  paramLoweringReps :: ParamLowering -> [] Core.CoreRep;
+  paramLoweringReps :: ParamLowering -> [] IR.RuntimeRep;
   paramLoweringReps pl =
     case pl of {
-      ParamBoxedLazy _ _ -> (:) Core.RepPtr [];
-      ParamBoxedStrict _ _ -> (:) Core.RepPtr [];
-      ParamUnboxedDouble _ _ -> (:) Core.RepF64 [];
+      ParamBoxedLazy _ _ -> (:) IR.RepPtr [];
+      ParamBoxedStrict _ _ -> (:) IR.RepPtr [];
+      ParamUnboxedDouble _ _ -> (:) IR.RepDouble [];
       ParamUnboxedProd _ _ _ fields -> L.map (\((,,) _ _ rep) -> rep) fields;
       ParamAbsent _ _ -> []
     };
 
-  flattenParamReps :: [] ParamLowering -> [] Core.CoreRep;
+  flattenParamReps :: [] ParamLowering -> [] IR.RuntimeRep;
   flattenParamReps = L.concatMap paramLoweringReps;
 
   lowerBoxedParam :: IntSet -> Int -> XName -> ParamLowering;
   lowerBoxedParam prefixIds idx p =
-    if IS.member (O.nameId p) prefixIds
+    if IS.member (IR.xNameId p) prefixIds
     then ParamBoxedStrict idx p
     else ParamBoxedLazy idx p;
 
   lowerPrivateParam :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                       IntMap SH.ScalarHint -> XErased -> IntSet ->
+                       IntMap SH.ScalarHint -> IR.CoreExpr -> IntSet ->
                        Int -> XName -> D.ArgDemand -> ParamLowering;
   lowerPrivateParam constructors families hints body doubleIdxSet idx p demand =
     case demand of {
@@ -260,13 +287,13 @@ module Bootstrap.LLVM.WorkerWrapper
       D.ProdUnpack ctor fieldDemands _ ->
         let {
           fieldBinders =
-            case D.prodCaseFieldBinders constructors families (O.nameId p) body of {
+            case D.prodCaseFieldBinders constructors families (IR.xNameId p) body of {
               Just bs -> bs;
               Nothing -> []
             };
           isStrictDoubleField fidx =
             case L.at fidx fieldBinders of {
-              Just (Just fn) -> SH.canUnboxDoubleParam hints True (O.nameId fn);
+              Just (Just fn) -> SH.canUnboxDoubleParam hints True (IR.xNameId fn);
               _ -> False
             };
           activeFields =
@@ -274,11 +301,11 @@ module Bootstrap.LLVM.WorkerWrapper
               (\((,) fidx fd) ->
                  case fd of {
                    D.FAbs -> Nothing;
-                   D.FLazy -> Just ((,,) fidx D.FLazy Core.RepPtr);
+                   D.FLazy -> Just ((,,) fidx D.FLazy IR.RepPtr);
                    D.FStrict ->
                      if isStrictDoubleField fidx
-                     then Just ((,,) fidx D.FStrict Core.RepF64)
-                     else Just ((,,) fidx D.FStrict Core.RepPtr)
+                     then Just ((,,) fidx D.FStrict IR.RepDouble)
+                     else Just ((,,) fidx D.FStrict IR.RepPtr)
                  })
               (L.zip (L.range 0 (L.length fieldDemands - 1)) fieldDemands)
         } in ParamUnboxedProd idx p ctor activeFields
@@ -286,15 +313,15 @@ module Bootstrap.LLVM.WorkerWrapper
 
   -- O(1)-stack linear traversal collecting worker IDs that have at least one
   -- saturated/direct call site inside the crate (including self-recursion).
-  collectInternalCalledIds :: Map XName A.WorkerFunction -> XErased -> IntSet;
+  collectInternalCalledIds :: Map XName A.WorkerFunction -> IR.CoreExpr -> IntSet;
   collectInternalCalledIds fs termView =
-    if M.null fs || Core.isStaticDataErased termView
+    if M.null fs || Core.isStaticDataCore termView
     then IS.empty
     else let {
       workerArities =
         L.foldlStrict
           (\acc ((,) name f) ->
-             let { next = IM.insert (O.nameId name) (L.length (A.parameters f)) acc } in
+             let { next = IM.insert (IR.xNameId name) (L.length (A.parameters f)) acc } in
              seq next next)
           IM.empty
           (M.toList fs);
@@ -305,25 +332,29 @@ module Bootstrap.LLVM.WorkerWrapper
              [] -> acc;
              (:) expr rest ->
                case expr of {
-                 XEAbs _ b -> go acc ((:) b rest);
-                 XELet _ rhs b -> go acc ((:) rhs ((:) b rest));
-                 XELetRec defs b ->
-                   go acc (L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) b rest) defs);
-                 XECase scrut alts ->
+                 IR.CLam _ _ b -> go acc ((:) b rest);
+                 IR.CLet _ _ rhs b -> go acc ((:) rhs ((:) b rest));
+                 IR.CLetRec defs b ->
+                   go acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) b rest) defs);
+                 IR.CJoin _ _ _ rhs b -> go acc ((:) rhs ((:) b rest));
+                 IR.CJoinRec _ defs b ->
+                   go acc (L.foldr (\((,,) _ _ rhs) w -> (:) rhs w) ((:) b rest) defs);
+                 IR.CJump _ args -> go acc (pushList args rest);
+                 IR.CCase scrut _ _ alts ->
                    go acc
                      ((:) scrut
-                        (L.foldr (\(XErasedAlternative _ armBody) w -> (:) armBody w) rest alts));
-                 XEApp _ _ ->
-                   case O.applications expr of {
+                        (L.foldr (\(IR.CoreAlt _ armBody) w -> (:) armBody w) rest alts));
+                 IR.CApp _ _ ->
+                   case IR.applications expr of {
                      (,) headExpr args ->
                        let {
                          nextAcc =
                            case headExpr of {
-                             XEVar callee ->
-                               case IM.lookup (O.nameId callee) workerArities of {
+                             IR.CVar callee ->
+                               case IM.lookup (IR.xNameId callee) workerArities of {
                                  Just arity ->
                                    if arity >= 1 && L.length args >= arity
-                                   then IS.insert (O.nameId callee) acc
+                                   then IS.insert (IR.xNameId callee) acc
                                    else acc;
                                  Nothing -> acc
                                };
@@ -331,29 +362,36 @@ module Bootstrap.LLVM.WorkerWrapper
                            };
                          nextWork =
                            case headExpr of {
-                             XEVar _ -> pushList args rest;
+                             IR.CVar _ -> pushList args rest;
                              _ -> (:) headExpr (pushList args rest)
                            }
                        } in go nextAcc nextWork
                    };
-                 _ -> go acc rest
+                 IR.CVar _ -> go acc rest;
+                 IR.CInt _ -> go acc rest;
+                 IR.CDouble _ -> go acc rest;
+                 IR.CBool _ -> go acc rest;
+                 IR.CString _ -> go acc rest;
+                 IR.CPrim _ -> go acc rest;
+                 IR.CCon _ -> go acc rest;
+                 IR.CHole _ -> go acc rest
                }
            })
     } in go IS.empty ((:) termView []);
 
   buildWorkerSpec :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                     IntSet -> IntSet -> IntSet -> IntMap SH.ScalarHint -> IntMap Core.CoreExpr ->
+                     IntSet -> IntSet -> IntSet -> IntMap SH.ScalarHint ->
                      XName -> A.WorkerFunction -> D.WorkerDemand -> WorkerSpec;
-  buildWorkerSpec constructors families lockedIds exportIds internalCalledIds hints coreBodies name f demand =
+  buildWorkerSpec constructors families lockedIds exportIds internalCalledIds hints name f demand =
     let {
-      nid = O.nameId name;
+      nid = IR.xNameId name;
       isPublic = IS.member nid exportIds;
       isLocked = IS.member nid lockedIds;
       allowUnbox = L.not isPublic || IS.member nid internalCalledIds;
       params = A.parameters f;
-      prefixIds = IS.fromList (L.map O.nameId (D.wdOrderedPrefix demand));
+      prefixIds = IS.fromList (L.map IR.xNameId (D.wdOrderedPrefix demand));
       indexedParams = L.zip (L.range 0 (L.length params - 1)) params;
-      hasCore = IM.member nid coreBodies;
+      hasCore = True;
       evalSteps = D.callSiteEvalPlanWithCaptures (A.captures f) params demand;
       body = A.functionBody f;
       boxedParams = L.map (\((,) idx p) -> lowerBoxedParam prefixIds idx p) indexedParams;
@@ -383,7 +421,7 @@ module Bootstrap.LLVM.WorkerWrapper
              } in WorkerSpec name isPublic demand loweredParams steps reps ret hasCore
          };
 
-  -- Build the unified whole-unit Worker/Wrapper plan.
+  -- Build the unified whole-unit Worker/Wrapper plan over CoreExpr.
   -- Public ABI v9 @_w_ exports are separate thin wrappers emitted by Codegen.hs,
   -- so private @mlf.result.<id> CPR stays enabled on demand for all non-locked
   -- workers, while parameter unboxing / ReturnDouble for exports activates when
@@ -398,21 +436,20 @@ module Bootstrap.LLVM.WorkerWrapper
                        IntSet ->
                        IntSet ->
                        IntSet ->
-                       IntMap Core.CoreExpr ->
                        Map XName A.WorkerFunction ->
-                       XErased ->
+                       IR.CoreExpr ->
                        WorkerWrapperPlan;
   planWorkerWrapper ctorFacts strictWrappers constructors families directDemands
-                    rawHints staticWhnf excluded kernelIds exportIds coreBodies fs termView =
+                    rawHints staticWhnf excluded kernelIds exportIds fs termView =
     let {
       refinedHints =
-        if Core.isStaticDataErased termView
+        if Core.isStaticDataCore termView
         then rawHints
         else SH.inferErasedHints constructors families rawHints termView;
       demands =
-        D.analyzeWorkerDemandsWithCore
+        D.analyzeWorkerDemandsWithWrappers
           D.PureValue staticWhnf constructors families directDemands
-          ctorFacts strictWrappers refinedHints coreBodies fs;
+          ctorFacts strictWrappers refinedHints fs;
       lockedIds = IS.union kernelIds excluded;
       internalCalledIds = collectInternalCalledIds fs termView;
       specs =
@@ -420,13 +457,13 @@ module Bootstrap.LLVM.WorkerWrapper
           (\name f ->
              let {
                demand =
-                 M.findWithDefault O.compareName
+                 M.findWithDefault IR.compareXName
                    (D.WorkerDemand (L.map (\_ -> D.Lazy) (A.parameters f)) [] False D.CprTop)
                    name
                    demands
              } in
              buildWorkerSpec constructors families lockedIds exportIds internalCalledIds
-               refinedHints coreBodies name f demand)
+               refinedHints name f demand)
           fs
     } in WorkerWrapperPlan specs demands ctorFacts strictWrappers refinedHints;
 
@@ -438,18 +475,17 @@ module Bootstrap.LLVM.WorkerWrapper
                                 IntSet ->
                                 IntSet ->
                                 IntSet ->
-                                IntMap Core.CoreExpr ->
                                 Map XName A.WorkerFunction ->
-                                XErased ->
+                                IR.CoreExpr ->
                                 WorkerWrapperPlan;
   planWorkerWrapperWithFacts (CodegenFacts ctorFacts strictWrappers rawHints)
                              constructors families directDemands
-                             staticWhnf excluded kernelIds exportIds coreBodies fs termView =
+                             staticWhnf excluded kernelIds exportIds fs termView =
     planWorkerWrapper ctorFacts strictWrappers constructors families directDemands
-      rawHints staticWhnf excluded kernelIds exportIds coreBodies fs termView;
+      rawHints staticWhnf excluded kernelIds exportIds fs termView;
 
   lookupWorkerSpec :: WorkerWrapperPlan -> XName -> Maybe WorkerSpec;
-  lookupWorkerSpec plan name = M.lookup O.compareName name (wwpSpecs plan);
+  lookupWorkerSpec plan name = M.lookup IR.compareXName name (wwpSpecs plan);
 
   isParamUnboxed :: ParamLowering -> Bool;
   isParamUnboxed pl =
@@ -474,44 +510,33 @@ module Bootstrap.LLVM.WorkerWrapper
   isUnboxedWorker spec =
     L.any isParamUnboxed (wsParams spec) || hasCprReturn spec;
 
-  workerParamReps :: WorkerSpec -> [] Core.CoreRep;
+  workerParamReps :: WorkerSpec -> [] IR.RuntimeRep;
   workerParamReps = wsUnboxedReps;
 
   -- Exact saturated strict-wrapper recognition on CoreExpr via .mlfci wrapperIds
   -- (zero "$strict$" string-prefix heuristics).
-  matchStrictWrapperCore :: IntMap ((,) String ([] Bool)) -> Core.CoreExpr -> Maybe (StrictCtorCall Core.CoreExpr);
-  matchStrictWrapperCore wrappers expr =
+  matchStrictWrapper :: IntMap ((,) String ([] Bool)) -> IR.CoreExpr -> Maybe (StrictCtorCall IR.CoreExpr);
+  matchStrictWrapper wrappers expr =
     if IM.null wrappers
     then Nothing
     else case expr of {
-      Core.CApp (Core.CVar n) args ->
-        case IM.lookup (O.nameId n) wrappers of {
-          Just ((,) ctor bits) ->
-            if L.length args == L.length bits
-            then Just (StrictCtorCall ctor bits args)
-            else Nothing;
-          Nothing -> Nothing
+      IR.CApp _ _ ->
+        case IR.applications expr of {
+          (,) (IR.CVar n) args ->
+            case IM.lookup (IR.xNameId n) wrappers of {
+              Just ((,) ctor bits) ->
+                if L.length args == L.length bits
+                then Just (StrictCtorCall ctor bits args)
+                else Nothing;
+              Nothing -> Nothing
+            };
+          _ -> Nothing
         };
       _ -> Nothing
     };
 
-  -- Exact saturated strict-wrapper recognition on XErased via .mlfci wrapperIds
-  -- (zero "$strict$" string-prefix heuristics).
-  matchStrictWrapperErased :: IntMap ((,) String ([] Bool)) -> XErased -> Maybe (StrictCtorCall XErased);
-  matchStrictWrapperErased wrappers expr =
-    if IM.null wrappers
-    then Nothing
-    else case O.applications expr of {
-      (,) (XEVar n) args ->
-        case IM.lookup (O.nameId n) wrappers of {
-          Just ((,) ctor bits) ->
-            if L.length args == L.length bits
-            then Just (StrictCtorCall ctor bits args)
-            else Nothing;
-          Nothing -> Nothing
-        };
-      _ -> Nothing
-    };
+  matchStrictWrapperCore :: IntMap ((,) String ([] Bool)) -> IR.CoreExpr -> Maybe (StrictCtorCall IR.CoreExpr);
+  matchStrictWrapperCore = matchStrictWrapper;
 
   -- Derive ABI v9 @_w_ direct-export strict argument order from wdOrderedPrefix.
   -- Stops at the first non-parameter (e.g. a strict capture) so cross-crate
@@ -522,7 +547,7 @@ module Bootstrap.LLVM.WorkerWrapper
       params = A.parameters f;
       paramIndex =
         L.foldlStrict
-          (\acc ((,) idx p) -> IM.insert (O.nameId p) idx acc)
+          (\acc ((,) idx p) -> IM.insert (IR.xNameId p) idx acc)
           IM.empty
           (L.zip (L.range 0 (L.length params - 1)) params);
       orderedNames =
@@ -534,7 +559,7 @@ module Bootstrap.LLVM.WorkerWrapper
         case names of {
           [] -> [];
           (:) p rest ->
-            case IM.lookup (O.nameId p) paramIndex of {
+            case IM.lookup (IR.xNameId p) paramIndex of {
               Just idx -> (:) idx (takeLeadingParams rest);
               Nothing -> []
             }
@@ -544,7 +569,7 @@ module Bootstrap.LLVM.WorkerWrapper
   -- Track 2B-2 helper: sound write-barrier omission check for PWriteSTArray.
   -- Requires BOTH proven canonical WHNF AND nursery-exempt ScalarHint.
   canSkipStArrayWriteBarrier :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
-                                WorkerWrapperPlan -> Bool -> XErased -> Bool;
+                                WorkerWrapperPlan -> Bool -> IR.CoreExpr -> Bool;
   canSkipStArrayWriteBarrier constructors families plan =
     SH.canSkipWriteBarrier constructors families (wwpHints plan)
 }

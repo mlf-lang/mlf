@@ -3,13 +3,22 @@ module OptimizationCrates (run) where
 
 import Control.Exception (evaluate, try)
 import Control.Monad (forM_, unless)
+import Data.List (isInfixOf)
+import qualified Bootstrap.CrateArtifact as Artifact
 import qualified Bootstrap.CrateQuery as Q
 import qualified Bootstrap.ImportedRoot as Imports
 import qualified Bootstrap.InferenceUnit as Inference
 import qualified Bootstrap.IndexVec as V
+import qualified Bootstrap.Map as M
+import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.NativeCrate as NativeCrate
 import qualified Bootstrap.OpenFragment as Open
+import qualified Bootstrap.RuntimeIR as IR
+import qualified Bootstrap.Set as S
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.UnfoldingArtifact as UT
 import qualified Bootstrap.X.Pretty as Pretty
+import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
 
 need :: String -> Bool -> IO ()
@@ -134,5 +143,127 @@ importChecks = forM_ [1, 2, 7, 24] $ \count -> do
     -- ordinary graph route. Its exact diagnostic is part of this comparison.
     if variant < 2 then checked ordinary >> pure () else pure ()
 
+-- M2.5a Astra P0 #2 + P1 #1: NativeCrate closure/recursion analysis and
+-- MLF-UNFOLDING-TABLE-1 (.mlfu) accounting must inspect raw un-normalized XTerm
+-- (preserving leading default-arm case scrutinees and saturated PSeq spines).
+unfoldingCompatibilityChecks :: IO ()
+unfoldingCompatibilityChecks = do
+  let intTy = T.XCon (H.literal "Int") []
+      fnTy = T.XArrow intTy intTy
+      digest64 = H.literal (replicate 64 'a')
+      crateId = H.literal "m25a-unf-test"
+      mkCrate bindings params body = do
+        env <- case Open.environment [] of
+          T.Left err -> fail ("Open.environment failed: " ++ H.unpack err)
+          T.Right e -> pure e
+        frag <- case Open.check env params body of
+          T.Left err -> fail ("Open.check failed: " ++ H.unpack err)
+          T.Right f -> pure f
+        pkgRes <- Open.makePackage (H.literal "test") (H.literal "") [(H.literal "M", frag)]
+        pkg <- case pkgRes of
+          T.Left err -> fail ("Open.makePackage failed: " ++ H.unpack err)
+          T.Right p -> pure p
+        let iface = Artifact.CrateInterface crateId [] [H.literal "M"] [] [] [] [] [] []
+              bindings digest64 digest64 [] Modules.emptyFrontendMetadata
+        pure (Artifact.OpenCrateObject iface pkg)
+      -- P0 #2a: XLetRec [(f, Int->Int, \x -> case f of _ -> x)]
+      fName = T.XName 10 "f"
+      xName = T.XName 11 "x"
+      selfCaseRhs =
+        T.XAbs xName intTy
+          (T.XCase (T.XVarTerm fName) intTy [T.XAlternative (T.XDefaultPattern T.Nothing) (T.XVarTerm xName)])
+      unitTerm = T.XConstructor (H.literal "()") []
+      selfCaseBody = T.XLetRec [(fName, fnTy, selfCaseRhs)] unitTerm
+      -- P0 #2b: \x -> case z of _ -> x where z is a free non-pool parameter
+      gName = T.XName 20 "g"
+      zName = T.XName 21 "z"
+      freeCaseRhs =
+        T.XAbs xName intTy
+          (T.XCase (T.XVarTerm zName) intTy [T.XAlternative (T.XDefaultPattern T.Nothing) (T.XVarTerm xName)])
+      freeCaseBody = T.XLet gName freeCaseRhs unitTerm
+      -- P0 #2c: XCase scrutinee containing XLetRec under leading default arm
+      hName = T.XName 30 "h"
+      recScrutRhs =
+        T.XAbs xName intTy
+          (T.XCase
+            (T.XLetRec [(hName, fnTy, T.XAbs xName intTy (T.XVarTerm xName))] (T.XVarTerm hName))
+            intTy
+            [T.XAlternative (T.XDefaultPattern T.Nothing) (T.XVarTerm xName)])
+      -- P1 #1: f (x::Int) = seq x 1 (exact 6 nodes under MLF-UNFOLDING-TABLE-1)
+      seqName = T.XName 40 "seqFn"
+      seqRhs =
+        T.XAbs xName intTy
+          (T.XApp (T.XApp (T.XPrimitive T.PSeq [intTy, intTy]) (T.XVarTerm xName)) (T.XIntTerm 1))
+      seqBody = T.XLet seqName seqRhs unitTerm
+  -- Verify rawTermFreeNames retains scrutinee f even when X.erase drops it
+  need "P0 #2a: X.erase drops leading default scrutinee f" (not (S.member X.compareName fName (IR.free (X.erase selfCaseRhs))))
+  need "P0 #2a: rawTermFreeNames retains scrutinee f" (S.member X.compareName fName (UT.rawTermFreeNames selfCaseRhs))
+  need "P0 #2b: rawTermFreeNames retains free outer z" (S.member X.compareName zName (UT.rawTermFreeNames freeCaseRhs))
+  need "P0 #2c: rawTermHasLetRec detects XLetRec inside leading default scrutinee" (UT.rawTermHasLetRec recScrutRhs)
+  -- P0 #2a: Both legacy collectUnfoldings and .mlfu extractUnfoldingTable must reject self-rec unclosed f
+  selfCrate <- mkCrate [(H.literal "f", fnTy)] [] selfCaseBody
+  let legacySelf = NativeCrate.collectUnfoldings (S.singleton (H.literal "f")) selfCrate M.empty
+  need "P0 #2a: legacy collectUnfoldings must not admit self-recursive case-scrutinee f"
+    (not (M.member H.v_compareString (H.literal "f") legacySelf))
+  case NativeCrate.extractUnfoldingTable UT.artifactBudget crateId digest64 selfCrate M.empty of
+    T.Left err -> fail ("P0 #2a extractUnfoldingTable failed: " ++ H.unpack err)
+    T.Right tbl ->
+      need "P0 #2a: .mlfu extractUnfoldingTable must not admit self-recursive case-scrutinee f"
+        (null (UT.utEntries tbl))
+  -- P0 #2b: Both legacy and .mlfu must reject g whose leading-default scrutinee references unpooled z
+  freeCrate <- mkCrate [(H.literal "g", fnTy)] [(zName, intTy)] freeCaseBody
+  let legacyFree = NativeCrate.collectUnfoldings (S.singleton (H.literal "g")) freeCrate M.empty
+  need "P0 #2b: legacy collectUnfoldings must not admit unclosed free-scrutinee g"
+    (not (M.member H.v_compareString (H.literal "g") legacyFree))
+  case NativeCrate.extractUnfoldingTable UT.artifactBudget crateId digest64 freeCrate M.empty of
+    T.Left err -> fail ("P0 #2b extractUnfoldingTable failed: " ++ H.unpack err)
+    T.Right tbl ->
+      need "P0 #2b: .mlfu extractUnfoldingTable must not admit unclosed free-scrutinee g"
+        (null (UT.utEntries tbl))
+  -- P0 #2c: admitTemplate must mark hasRec=True when XLetRec hides in leading-default scrutinee
+  case UT.admitTemplate UT.artifactBudget (H.literal "recScrut") (UT.UnfSmallPure 1) T.Nothing 0 recScrutRhs of
+    T.Left err -> fail ("P0 #2c admitTemplate failed: " ++ H.unpack err)
+    T.Right entry ->
+      need "P0 #2c: admitTemplate records ueHasRecursion == True" (UT.ueHasRecursion entry)
+  -- P1 #1: Bidirectional MLF-UNFOLDING-TABLE-1 wire compatibility for f (x::Int) = seq x 1 (nodes == 6)
+  need "P1 #1: rawTermNodeCount counts seq x 1 lambda as exactly 6 nodes"
+    (case UT.rawTermNodeCount 96 seqRhs of { T.Just 6 -> True; _ -> False })
+  seqCrate <- mkCrate [(H.literal "seqFn", fnTy)] [] seqBody
+  seqTable <- case NativeCrate.extractUnfoldingTable UT.artifactBudget crateId digest64 seqCrate M.empty of
+    T.Left err -> fail ("P1 #1 extractUnfoldingTable failed: " ++ H.unpack err)
+    T.Right tbl -> pure tbl
+  case UT.utEntries seqTable of
+    [entry] -> do
+      need "P1 #1: seqFn entry key" (H.unpack (UT.ueKey entry) == "seqFn")
+      need "P1 #1: seqFn ueErasedNodes == 6 (pre-M2.5a wire parity)" (UT.ueErasedNodes entry == 6)
+      need "P1 #1: seqFn ueHasRecursion == False" (not (UT.ueHasRecursion entry))
+    other -> fail ("P1 #1: expected 1 seqFn entry, got " ++ show (length other))
+  let wire = UT.encodeTable seqTable
+      wireStr = H.unpack wire
+  need "P1 #1: wire frame carries 1:6 (6 nodes) and 1:0 (hasRec=False)"
+    ("1:61:01:0" `isInfixOf` wireStr)
+  case UT.decodeTable UT.artifactBudget wire of
+    T.Left err -> fail ("P1 #1 decodeTable failed: " ++ H.unpack err)
+    T.Right decoded ->
+      case UT.utEntries decoded of
+        [e] -> need "P1 #1: decoded seqFn nodes == 6" (UT.ueErasedNodes e == 6)
+        _ -> fail "P1 #1: decoded entry count mismatch"
+  case UT.decodeTableSelective UT.artifactBudget (S.singleton (H.literal "seqFn")) (S.singleton (H.literal "seqFn")) crateId digest64 wire of
+    T.Left err -> fail ("P1 #1 decodeTableSelective failed: " ++ H.unpack err)
+    T.Right decoded ->
+      case UT.utEntries decoded of
+        [e] -> need "P1 #1: selective decoded seqFn nodes == 6" (UT.ueErasedNodes e == 6)
+        _ -> fail "P1 #1: selective decoded entry count mismatch"
+  -- Negative control: tampered claimed nodes=4 (post-M2.5a CCase count) must fail closed
+  let replaceFirst old new s = case s of
+        [] -> []
+        c : cs -> if take (length old) s == old then new ++ drop (length old) s else c : replaceFirst old new cs
+      tamperedWire = H.literal (replaceFirst "1:61:01:0" "1:41:01:0" wireStr)
+  case UT.decodeTable UT.artifactBudget tamperedWire of
+    T.Left err ->
+      need "P1 #1 negative control rejects tampered nodes=4"
+        ("unfolding entry metadata mismatch in .mlfu: seqFn" `isInfixOf` H.unpack err)
+    T.Right _ -> fail "P1 #1 negative control failed: accepted tampered nodes=4"
+
 run :: IO ()
-run = encodingChecks >> encodingFailureChecks >> importChecks
+run = encodingChecks >> encodingFailureChecks >> importChecks >> unfoldingCompatibilityChecks

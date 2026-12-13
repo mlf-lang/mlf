@@ -3,6 +3,7 @@ module Main where
 import Prelude
 import Control.Monad(unless)
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Set as S
 import qualified Bootstrap.Std as B
@@ -38,16 +39,16 @@ selected object keys=right(A.linkSelectedCrateWithSpine keys (by object) (layout
 finish=finishWith []
 finishWith declarations linked key ty=let checked=right(C.check(T.XWithData declarations(T.XAbs(name 900 key) ty (T.XLetRec [] (var 900 key)))))
                     in right(C.finishSpine(right(snd linked))[(key,key)]checked)
-data Value=N P.Int|Q Bool|F T.XName T.XErased [(T.XName,Value)]|Prim T.Primitive [Value]
+data Value=N P.Int|Q Bool|F T.XName IR.CoreExpr [(T.XName,Value)]|Prim T.Primitive [Value]
 eval env expr=case expr of
- T.XEVar n->case [v|(k,v)<-env,X.equalName k n] of v:_->v;[]->error "free variable"
- T.XEInt n->N n
- T.XEBool b->Q b
- T.XEPrimitive p->Prim p []
- T.XEAbs n b->F n b env
- T.XEApp f x->apply(eval env f)(eval env x)
- T.XELet n rhs b->eval((n,eval env rhs):env)b
- T.XELetRec ds b->let scope=[(n,eval scope rhs)|(n,rhs)<-ds]++env in eval scope b
+ IR.CVar n->case [v|(k,v)<-env,X.equalName k n] of v:_->v;[]->error "free variable"
+ IR.CInt n->N n
+ IR.CBool b->Q b
+ IR.CPrim p->Prim p []
+ IR.CLam n _ b->F n b env
+ IR.CApp f x->apply (eval env f) (eval env x)
+ IR.CLet n _ rhs b->eval((n,eval env rhs):env)b
+ IR.CLetRec ds b->let scope=[(n,eval scope rhs)|(n,_,rhs)<-ds]++env in eval scope b
  _->error "unsupported oracle expression"
 apply(F n b env)x=eval((n,x):env)b
 apply(Prim p args)x=case (p,args++[x]) of

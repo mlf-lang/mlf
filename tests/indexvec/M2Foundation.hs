@@ -17,6 +17,7 @@ import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
@@ -29,17 +30,26 @@ check label expected actual =
 name :: H.Int -> String -> T.XName
 name i hint = T.XName i (fromString hint)
 
-var :: H.Int -> T.XErased
-var i = T.XEVar (name i ("v" ++ show i))
+var :: H.Int -> IR.CoreExpr
+var i = IR.CVar (name i ("v" ++ show i))
 
-prim :: T.Primitive -> [T.XErased] -> T.XErased
-prim p = foldl T.XEApp (T.XEPrimitive p)
+lam :: T.XName -> IR.CoreExpr -> IR.CoreExpr
+lam n = IR.mkLam [(n, IR.RepPtr)]
+
+app :: IR.CoreExpr -> IR.CoreExpr -> IR.CoreExpr
+app = IR.mkErasedApp
+
+letPtr :: T.XName -> IR.CoreExpr -> IR.CoreExpr -> IR.CoreExpr
+letPtr n = IR.CLet n IR.RepPtr
+
+prim :: T.Primitive -> [IR.CoreExpr] -> IR.CoreExpr
+prim p = foldl IR.mkErasedApp (IR.CPrim p)
 
 xPrim :: T.Primitive -> [T.XTerm] -> T.XTerm
 xPrim p = foldl T.XApp (T.XPrimitive p [])
 
-ctorApp :: String -> [T.XErased] -> T.XErased
-ctorApp c = foldl T.XEApp (T.XEConstructor (fromString c))
+ctorApp :: String -> [IR.CoreExpr] -> IR.CoreExpr
+ctorApp c = foldl IR.mkErasedApp (IR.CCon (fromString c))
 
 showHint :: Maybe SH.ScalarHint -> String
 showHint Nothing = "Nothing"
@@ -205,12 +215,12 @@ scalarHintChecks = do
   check "SH prim: PReadSTArray polymorphic action yields Nothing" "Nothing" (showHint (SH.primitiveActionResultHint T.PReadSTArray))
   let ioBindProg =
         prim T.PIOBind
-          [ prim T.PReadIntArray [var 100, T.XEInt 0]
-          , T.XEAbs (name 101 "elem")
+          [ prim T.PReadIntArray [var 100, IR.CInt 0]
+          , lam (name 101 "elem")
               (prim T.PIOBind
-                [ prim T.PReadDoubleArray [var 102, T.XEInt 0]
-                , T.XEAbs (name 103 "dbl")
-                    (T.XELet (name 104 "sum") (prim T.PAddInt [var 101, T.XEInt 1]) (var 104))
+                [ prim T.PReadDoubleArray [var 102, IR.CInt 0]
+                , lam (name 103 "dbl")
+                    (letPtr (name 104 "sum") (prim T.PAddInt [var 101, IR.CInt 1]) (var 104))
                 ])
           ]
       erasedHints = SH.inferErasedHints cs families IM.empty ioBindProg
@@ -233,7 +243,7 @@ scalarHintChecks = do
   check "SH WB: WHNF HintSingleProd MUST KEEP write barrier" False
     (SH.canSkipWriteBarrier cs families hints True (var 14))
   check "SH WB: WHNF nullary ctor Red skips write barrier" True
-    (SH.canSkipWriteBarrier cs families hints True (T.XEConstructor "Red"))
+    (SH.canSkipWriteBarrier cs families hints True (IR.CCon "Red"))
 
   -- Double unboxing safety controls.
   check "SH Double: strict monomorphic Double param unboxes" True (SH.canUnboxDoubleParam hints True 11)
@@ -241,10 +251,10 @@ scalarHintChecks = do
   check "SH Double: strict polymorphic param NEVER unboxes" False (SH.canUnboxDoubleParam hints True 15)
   check "SH Double: strict Int param does NOT unbox as Double" False (SH.canUnboxDoubleParam hints True 10)
   check "SH Double return: addDouble returns Double" True
-    (SH.canUnboxDoubleReturn cs families hints (prim T.PAddDouble [var 11, T.XEDouble 1.0]))
+    (SH.canUnboxDoubleReturn cs families hints (prim T.PAddDouble [var 11, IR.CDouble 1.0]))
   check "SH Double return: mixed branch with polymorphic var rejects" False
     (SH.canUnboxDoubleReturn cs families hints
-      (prim T.PIfThenElse [var 12, prim T.PAddDouble [var 11, T.XEDouble 1.0], var 15]))
+      (prim T.PIfThenElse [var 12, prim T.PAddDouble [var 11, IR.CDouble 1.0], var 15]))
 
 demandCounterexampleChecks :: IO ()
 demandCounterexampleChecks = do
@@ -272,96 +282,96 @@ demandCounterexampleChecks = do
       fn = name 300 "fn"
 
   -- W5-1B-1 #1: Constructor pattern field y blocks lifting outer p.
-  let w5_1 = T.XELet fn (T.XEAbs x (T.XEAbs p
-        (T.XECase (T.XEVar x)
-          [ T.XErasedAlternative (T.XConstructorPattern "A" [Just y]) (prim T.PSeq [T.XEVar y, T.XEVar p])
-          , T.XErasedAlternative (T.XConstructorPattern "B" []) (T.XEVar p)
-          ]))) (T.XEVar fn)
+  let w5_1 = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "A" [Just y]) (prim T.PSeq [IR.CVar y, IR.CVar p])
+          , IR.CoreAlt (T.XConstructorPattern "B" []) (IR.CVar p)
+          ]))) (IR.CVar fn)
       d1 = lookupDemand fn w5_1 D.PureValue CF.emptyFacts IM.empty
   check "W5-1B-1 #1: prefix stops at [x]" [200] (prefixIds d1)
   check "W5-1B-1 #1: p stays Lazy" ["HeadStrict", "Lazy"] (argStrs d1)
   check "W5-1B-1 #1: complete is False" False (D.wdComplete d1)
 
   -- W5-1B-1 #2: Reversed force order across branches keeps only [b].
-  let w5_2 = T.XELet fn (T.XEAbs b (T.XEAbs p (T.XEAbs q
-        (prim T.PIfThenElse [T.XEVar b, prim T.PSeq [T.XEVar p, T.XEVar q], prim T.PSeq [T.XEVar q, T.XEVar p]])))) (T.XEVar fn)
+  let w5_2 = letPtr fn (lam b (lam p (lam q
+        (prim T.PIfThenElse [IR.CVar b, prim T.PSeq [IR.CVar p, IR.CVar q], prim T.PSeq [IR.CVar q, IR.CVar p]])))) (IR.CVar fn)
       d2 = lookupDemand fn w5_2 D.PureValue CF.emptyFacts IM.empty
   check "W5-1B-1 #2: prefix keeps only [b]" [204] (prefixIds d2)
   check "W5-1B-1 #2: p and q stay Lazy" ["HeadStrict", "Lazy", "Lazy"] (argStrs d2)
 
   -- W5-1B-1 #3: Non-exhaustive case blocks lifting p.
-  let w5_3 = T.XELet fn (T.XEAbs x (T.XEAbs p
-        (T.XECase (T.XEVar x)
-          [ T.XErasedAlternative (T.XConstructorPattern "Just" [Nothing]) (T.XEVar p)
-          ]))) (T.XEVar fn)
+  let w5_3 = letPtr fn (lam x (lam p
+        (IR.CCase (IR.CVar x) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Just" [Nothing]) (IR.CVar p)
+          ]))) (IR.CVar fn)
       d3 = lookupDemand fn w5_3 D.PureValue CF.emptyFacts IM.empty
   check "W5-1B-1 #3: non-exhaustive case stops at [x]" [200] (prefixIds d3)
   check "W5-1B-1 #3: p stays Lazy" ["HeadStrict", "Lazy"] (argStrs d3)
 
   -- W5-1B-1 #4: Incomplete quotInt barrier blocks lifting p.
-  let w5_4 = T.XELet fn (T.XEAbs n (T.XEAbs p
-        (prim T.PIfThenElse [prim T.PEqInt [prim T.PQuotInt [T.XEInt 1, T.XEVar n], T.XEInt 0], T.XEVar p, T.XEVar p]))) (T.XEVar fn)
+  let w5_4 = letPtr fn (lam n (lam p
+        (prim T.PIfThenElse [prim T.PEqInt [prim T.PQuotInt [IR.CInt 1, IR.CVar n], IR.CInt 0], IR.CVar p, IR.CVar p]))) (IR.CVar fn)
       d4 = lookupDemand fn w5_4 D.PureValue CF.emptyFacts IM.empty
   check "W5-1B-1 #4: quotInt barrier stops at [n]" [205] (prefixIds d4)
   check "W5-1B-1 #4: p stays Lazy" ["HeadStrict", "Lazy"] (argStrs d4)
 
   -- W5-1B-1 #5: let-binding panic order preserved (seq q a forces q before a's RHS p).
-  let w5_5 = T.XELet fn (T.XEAbs p (T.XEAbs q
-        (T.XELet a (prim T.PQuotInt [T.XEInt 1, T.XEVar p])
-          (prim T.PSeq [T.XEVar q, T.XEVar a])))) (T.XEVar fn)
+  let w5_5 = letPtr fn (lam p (lam q
+        (letPtr a (prim T.PQuotInt [IR.CInt 1, IR.CVar p])
+          (prim T.PSeq [IR.CVar q, IR.CVar a])))) (IR.CVar fn)
       d5 = lookupDemand fn w5_5 D.PureValue CF.emptyFacts IM.empty
   check "W5-1B-1 #5: q strictly precedes p in wdOrderedPrefix" [203, 202] (prefixIds d5)
   check "W5-1B-1 #5: complete is False after quotInt" False (D.wdComplete d5)
 
   -- #226 INDEX #1: Unexecuted ST action in PureValue MUST NOT force arr/idx/val!
-  let stActionPure = T.XELet fn (T.XEAbs arr (T.XEAbs idx (T.XEAbs val
-        (T.XELet a (prim T.PWriteSTArray [T.XEVar arr, T.XEVar idx, T.XEVar val])
-          (T.XEInt 42))))) (T.XEVar fn)
+  let stActionPure = letPtr fn (lam arr (lam idx (lam val
+        (letPtr a (prim T.PWriteSTArray [IR.CVar arr, IR.CVar idx, IR.CVar val])
+          (IR.CInt 42))))) (IR.CVar fn)
       dStPure = lookupDemand fn stActionPure D.PureValue CF.emptyFacts IM.empty
   check "#226 INDEX: unexecuted writeSTArray forces nothing" [] (prefixIds dStPure)
   check "#226 INDEX: unexecuted writeSTArray args stay Lazy" ["Lazy", "Lazy", "Lazy"] (argStrs dStPure)
 
   -- Iron Law 3: Inside ImmediateST (PRunST), writeSTArray forces [arr, idx] and keeps val Lazy!
-  let stActionExec = T.XELet fn (T.XEAbs arr (T.XEAbs idx (T.XEAbs val
-        (prim T.PRunST [prim T.PWriteSTArray [T.XEVar arr, T.XEVar idx, T.XEVar val]])))) (T.XEVar fn)
+  let stActionExec = letPtr fn (lam arr (lam idx (lam val
+        (prim T.PRunST [prim T.PWriteSTArray [IR.CVar arr, IR.CVar idx, IR.CVar val]])))) (IR.CVar fn)
       dStExec = lookupDemand fn stActionExec D.PureValue CF.emptyFacts IM.empty
   check "Iron Law 3 ST: runST (writeSTArray arr idx val) forces [arr, idx]" [208, 209] (prefixIds dStExec)
   check "Iron Law 3 ST: val stays Lazy" ["HeadStrict", "HeadStrict", "Lazy"] (argStrs dStExec)
 
   -- Iron Law 3: Inside ImmediateIO, writeIntArray forces [arr, idx, val]!
-  let ioActionExec = T.XELet fn (T.XEAbs arr (T.XEAbs idx (T.XEAbs val
-        (prim T.PWriteIntArray [T.XEVar arr, T.XEVar idx, T.XEVar val])))) (T.XEVar fn)
+  let ioActionExec = letPtr fn (lam arr (lam idx (lam val
+        (prim T.PWriteIntArray [IR.CVar arr, IR.CVar idx, IR.CVar val])))) (IR.CVar fn)
       dIoExec = lookupDemand fn ioActionExec D.ImmediateIO CF.emptyFacts IM.empty
   check "Iron Law 3 IO: ImmediateIO writeIntArray forces [arr, idx, val]" [208, 209, 210] (prefixIds dIoExec)
   check "Iron Law 3 IO: PureValue writeIntArray forces nothing" []
     (prefixIds (lookupDemand fn ioActionExec D.PureValue CF.emptyFacts IM.empty))
 
   -- #226 INDEX #2: ProdUnpack preserves field laziness before INDEX barrier.
-  let unpackIdxBarrier = T.XELet fn (T.XEAbs p (T.XEAbs idx
-        (T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-              (prim T.PSeq [prim T.PQuotInt [T.XEInt 1, T.XEVar idx], prim T.PAddInt [T.XEVar a, T.XEVar r]])
-          ]))) (T.XEVar fn)
+  let unpackIdxBarrier = letPtr fn (lam p (lam idx
+        (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PSeq [prim T.PQuotInt [IR.CInt 1, IR.CVar idx], prim T.PAddInt [IR.CVar a, IR.CVar r]])
+          ]))) (IR.CVar fn)
       dUnpackBarrier = lookupDemand fn unpackIdxBarrier D.PureValue CF.emptyFacts IM.empty
   check "#226 INDEX ProdUnpack: Pair unpacks with [FLazy, FLazy] before idx barrier"
     ["ProdUnpack Pair [\"FLazy\",\"FLazy\"] []", "HeadStrict"] (argStrs dUnpackBarrier)
 
   -- Partial field prefix: a forced before idx barrier, r stays FLazy!
-  let unpackPartial = T.XELet fn (T.XEAbs p (T.XEAbs idx
-        (T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-              (prim T.PSeq [T.XEVar a, prim T.PSeq [prim T.PQuotInt [T.XEInt 1, T.XEVar idx], T.XEVar r]])
-          ]))) (T.XEVar fn)
+  let unpackPartial = letPtr fn (lam p (lam idx
+        (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PSeq [IR.CVar a, prim T.PSeq [prim T.PQuotInt [IR.CInt 1, IR.CVar idx], IR.CVar r]])
+          ]))) (IR.CVar fn)
       dUnpackPartial = lookupDemand fn unpackPartial D.PureValue CF.emptyFacts IM.empty
   check "#226 INDEX ProdUnpack partial: [FStrict, FLazy]"
     ["ProdUnpack Pair [\"FStrict\",\"FLazy\"] [0]", "Lazy"] (argStrs dUnpackPartial)
 
   -- Outer q before fields: without !T -> [FLazy, FLazy]; WITH ConstructorFieldFacts !T -> [FStrict, FStrict]!
-  let unpackOuterQ = T.XELet fn (T.XEAbs p (T.XEAbs q
-        (T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-              (prim T.PSeq [T.XEVar q, prim T.PAddInt [T.XEVar a, T.XEVar r]])
-          ]))) (T.XEVar fn)
+  let unpackOuterQ = letPtr fn (lam p (lam q
+        (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PSeq [IR.CVar q, prim T.PAddInt [IR.CVar a, IR.CVar r]])
+          ]))) (IR.CVar fn)
       dNoStrict = lookupDemand fn unpackOuterQ D.PureValue CF.emptyFacts IM.empty
       dWithStrict = lookupDemand fn unpackOuterQ D.PureValue strictPairFacts IM.empty
   check "ProdUnpack without !T: outer q keeps fields [FLazy, FLazy]"
@@ -370,22 +380,22 @@ demandCounterexampleChecks = do
     ["ProdUnpack Pair [\"FStrict\",\"FStrict\"] []", "HeadStrict"] (argStrs dWithStrict)
 
   -- Unused field -> FAbs, unused param -> Abs.
-  let unpackAbs = T.XELet fn (T.XEAbs p (T.XEAbs y
-        (T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-              (prim T.PAddInt [T.XEVar a, T.XEInt 1])
-          ]))) (T.XEVar fn)
+  let unpackAbs = letPtr fn (lam p (lam y
+        (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PAddInt [IR.CVar a, IR.CInt 1])
+          ]))) (IR.CVar fn)
       dAbs = lookupDemand fn unpackAbs D.PureValue CF.emptyFacts IM.empty
   check "Absence: unused field FAbs & unused param Abs"
     ["ProdUnpack Pair [\"FStrict\",\"FAbs\"] [0]", "Abs"] (argStrs dAbs)
 
   -- #226 INDEX #3: Call-site eval schedule enforces wdOrderedPrefix [q, p] (force q BEFORE unpack p!).
-  let unpackAfterQ = T.XELet fn (T.XEAbs p (T.XEAbs q
-        (prim T.PSeq [T.XEVar q,
-          T.XECase (T.XEVar p)
-            [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-                (prim T.PAddInt [T.XEVar a, T.XEVar r])
-            ]]))) (T.XEVar fn)
+  let unpackAfterQ = letPtr fn (lam p (lam q
+        (prim T.PSeq [IR.CVar q,
+          IR.CCase (IR.CVar p) Nothing IR.RepPtr
+            [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+                (prim T.PAddInt [IR.CVar a, IR.CVar r])
+            ]]))) (IR.CVar fn)
       dAfterQ = lookupDemand fn unpackAfterQ D.PureValue CF.emptyFacts IM.empty
       evalPlan = D.callSiteEvalPlan [p, q] dAfterQ
   check "#226 INDEX callSiteEvalPlan: wdOrderedPrefix is [q, p]" [203, 202] (prefixIds dAfterQ)
@@ -394,23 +404,23 @@ demandCounterexampleChecks = do
     (map showEvalStep evalPlan)
 
   -- Register budget cap <= 6: Quad (4 fields) + 3 extra params = 7 regs -> demotes Quad to HeadStrict (4 regs).
-  let wideProg = T.XELet fn (T.XEAbs p (T.XEAbs q (T.XEAbs c (T.XEAbs d0
-        (prim T.PSeq [T.XEVar q, prim T.PSeq [T.XEVar c, prim T.PSeq [T.XEVar d0,
-          T.XECase (T.XEVar p)
-            [ T.XErasedAlternative (T.XConstructorPattern "Quad" [Just a, Just r, Just x, Just y])
-                (prim T.PAddInt [prim T.PAddInt [T.XEVar a, T.XEVar r], prim T.PAddInt [T.XEVar x, T.XEVar y]])
-            ]]]]))))) (T.XEVar fn)
+  let wideProg = letPtr fn (lam p (lam q (lam c (lam d0
+        (prim T.PSeq [IR.CVar q, prim T.PSeq [IR.CVar c, prim T.PSeq [IR.CVar d0,
+          IR.CCase (IR.CVar p) Nothing IR.RepPtr
+            [ IR.CoreAlt (T.XConstructorPattern "Quad" [Just a, Just r, Just x, Just y])
+                (prim T.PAddInt [prim T.PAddInt [IR.CVar a, IR.CVar r], prim T.PAddInt [IR.CVar x, IR.CVar y]])
+            ]]]]))))) (IR.CVar fn)
       dWide = lookupDemand fn wideProg D.PureValue CF.emptyFacts IM.empty
   check "Register cap <= 6: demotes 4-field ProdUnpack when total > 6 (7 regs -> 4 regs)"
     ["HeadStrict", "HeadStrict", "HeadStrict", "HeadStrict"] (argStrs dWide)
 
   -- Boundary control: Quad (4 fields) + 2 extra params = 6 regs <= 6 -> keeps ProdUnpack!
-  let fit6Prog = T.XELet fn (T.XEAbs p (T.XEAbs q (T.XEAbs c
-        (prim T.PSeq [T.XEVar q, prim T.PSeq [T.XEVar c,
-          T.XECase (T.XEVar p)
-            [ T.XErasedAlternative (T.XConstructorPattern "Quad" [Just a, Just r, Just x, Just y])
-                (prim T.PAddInt [prim T.PAddInt [T.XEVar a, T.XEVar r], prim T.PAddInt [T.XEVar x, T.XEVar y]])
-            ]]])))) (T.XEVar fn)
+  let fit6Prog = letPtr fn (lam p (lam q (lam c
+        (prim T.PSeq [IR.CVar q, prim T.PSeq [IR.CVar c,
+          IR.CCase (IR.CVar p) Nothing IR.RepPtr
+            [ IR.CoreAlt (T.XConstructorPattern "Quad" [Just a, Just r, Just x, Just y])
+                (prim T.PAddInt [prim T.PAddInt [IR.CVar a, IR.CVar r], prim T.PAddInt [IR.CVar x, IR.CVar y]])
+            ]]])))) (IR.CVar fn)
       dFit6 = lookupDemand fn fit6Prog D.PureValue CF.emptyFacts IM.empty
   check "Register cap <= 6: keeps 4-field ProdUnpack when total == 6 regs"
     ["ProdUnpack Quad [\"FStrict\",\"FStrict\",\"FStrict\",\"FStrict\"] [0,1,2,3]", "HeadStrict", "HeadStrict"]
@@ -418,11 +428,11 @@ demandCounterexampleChecks = do
 
   -- Astra P0 #1a: ProdUnpack on two lazy fields evaluated in reverse order (r + a)
   -- MUST preserve exact fieldForceOrder = [1, 0] so panic "R" fires before panic "A".
-  let revLazyProg = T.XELet fn (T.XEAbs p
-        (T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-              (prim T.PAddInt [T.XEVar r, T.XEVar a])
-          ])) (T.XEVar fn)
+  let revLazyProg = letPtr fn (lam p
+        (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PAddInt [IR.CVar r, IR.CVar a])
+          ])) (IR.CVar fn)
       dRevLazy = lookupDemand fn revLazyProg D.PureValue CF.emptyFacts IM.empty
   check "Astra P0 #1a: Pair a r -> r + a keeps fieldOrder [1,0]"
     ["ProdUnpack Pair [\"FStrict\",\"FStrict\"] [1,0]"] (argStrs dRevLazy)
@@ -434,17 +444,17 @@ demandCounterexampleChecks = do
   -- (so Codegen runs decl-strict !b in Phase 1 and consumer a in Phase 2), while
   -- barrier after r keeps a FLazy and excluded from fieldOrder.
   let mixStrictFacts = CF.fromFrontendMetadata cs [("Pair", [False, True], "M:$strict$Mix")] []
-      mixProg = T.XELet fn (T.XEAbs p
-        (T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-              (prim T.PAddInt [T.XEVar a, T.XEVar r])
-          ])) (T.XEVar fn)
+      mixProg = letPtr fn (lam p
+        (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PAddInt [IR.CVar a, IR.CVar r])
+          ])) (IR.CVar fn)
       dMix = lookupDemand fn mixProg D.PureValue mixStrictFacts IM.empty
-      revBarrierProg = T.XELet fn (T.XEAbs p (T.XEAbs q
-        (T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just r])
-              (prim T.PSeq [T.XEVar r, prim T.PSeq [T.XEVar q, T.XEVar a]])
-          ]))) (T.XEVar fn)
+      revBarrierProg = letPtr fn (lam p (lam q
+        (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just r])
+              (prim T.PSeq [IR.CVar r, prim T.PSeq [IR.CVar q, IR.CVar a]])
+          ]))) (IR.CVar fn)
       dRevBarrier = lookupDemand fn revBarrierProg D.PureValue CF.emptyFacts IM.empty
   check "Astra P0 #1b: Mix a !b -> a + b keeps fieldOrder [0,1]"
     ["ProdUnpack Pair [\"FStrict\",\"FStrict\"] [0,1]"] (argStrs dMix)
@@ -456,9 +466,9 @@ demandCounterexampleChecks = do
   let capY = name 310 "capY"
       deadP = name 311 "dead"
       capProg =
-        T.XELet capY (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
-          (T.XELet fn (T.XEAbs x (T.XEAbs deadP (prim T.PAddInt [T.XEVar x, T.XEVar capY])))
-            (T.XEApp (T.XEApp (T.XEVar fn) (T.XEInt 1)) (T.XEInt 0)))
+        letPtr capY (prim T.PQuotInt [IR.CInt 1, IR.CInt 0])
+          (letPtr fn (lam x (lam deadP (prim T.PAddInt [IR.CVar x, IR.CVar capY])))
+            (app (app (IR.CVar fn) (IR.CInt 1)) (IR.CInt 0)))
       fsCap = A.analyzeWithDirect IS.empty IS.empty families IM.empty capProg
       fCap = M.get O.compareName fn fsCap
       dCap = M.get O.compareName fn (D.analyzeWorkerDemands D.PureValue IS.empty cs families IM.empty CF.emptyFacts IM.empty fsCap)
@@ -469,25 +479,25 @@ demandCounterexampleChecks = do
 
   -- Astra P0 #2b: Reverse capture-before-param (y + x) must NOT allow direct export to force x first!
   let capFirstProg =
-        T.XELet capY (prim T.PQuotInt [T.XEInt 1, T.XEInt 0])
-          (T.XELet fn (T.XEAbs x (prim T.PAddInt [T.XEVar capY, T.XEVar x]))
-            (T.XEVar fn))
+        letPtr capY (prim T.PQuotInt [IR.CInt 1, IR.CInt 0])
+          (letPtr fn (lam x (prim T.PAddInt [IR.CVar capY, IR.CVar x]))
+            (IR.CVar fn))
       fsCapFirst = A.analyzeWithDirect IS.empty IS.empty families IM.empty capFirstProg
       wwCapFirst =
         WW.planWorkerWrapperWithFacts WW.emptyCodegenFacts cs families IM.empty
-          IS.empty IS.empty IS.empty (IS.singleton 300) IM.empty fsCapFirst capFirstProg
+          IS.empty IS.empty IS.empty (IS.singleton 300) fsCapFirst capFirstProg
   check "Astra P0 #2b: planDirectExportOrder stops at leading capture (returns [])"
     [] (WW.planDirectExportOrder wwCapFirst fn (M.get O.compareName fn fsCapFirst))
 
-  -- Astra P1 #4: Single/leading default-arm case `case x of v -> Just v` is LAZY,
-  -- so `v` MUST NOT be marked CprWhnf in scanReturnCpr!
+  -- Astra P1 #4: Single/leading default-arm case `case x of v -> Just v` is LAZY
+  -- (lowered via mkCaseFromAlts to CLet), so `v` MUST NOT be marked CprWhnf in scanReturnCpr!
   let lazyBoxVar = name 312 "v"
       lazyBoxProg =
-        T.XELet fn (T.XEAbs x
-          (T.XECase (T.XEVar x)
-            [ T.XErasedAlternative (T.XDefaultPattern (Just lazyBoxVar))
-                (ctorApp "Just" [T.XEVar lazyBoxVar])
-            ])) (T.XEVar fn)
+        letPtr fn (lam x
+          (IR.mkCaseFromAlts (IR.CVar x) IR.RepPtr
+            [ IR.CoreAlt (T.XDefaultPattern (Just lazyBoxVar))
+                (ctorApp "Just" [IR.CVar lazyBoxVar])
+            ])) (IR.CVar fn)
       dLazyBox = lookupDemand fn lazyBoxProg D.PureValue CF.emptyFacts IM.empty
   check "Astra P1 #4: single default-arm XDefaultPattern (Just v) keeps CprUnknown (not CprWhnf)"
     "CprProd Just 1 [\"CprUnknown\"]" (showReturnCpr (D.wdReturn dLazyBox))
@@ -497,18 +507,18 @@ demandCounterexampleChecks = do
   let fallibleK = name 313 "kDiv"
       extDirect = name 314 "extDirect"
       progLocalFallible =
-        T.XELet fallibleK (T.XEAbs x (prim T.PQuotInt [T.XEInt 1, T.XEVar x]))
-          (T.XELet fn (T.XEAbs x (T.XEAbs y (prim T.PSeq [T.XEApp (T.XEVar fallibleK) (T.XEVar x), T.XEVar y])))
-            (T.XEVar fn))
+        letPtr fallibleK (lam x (prim T.PQuotInt [IR.CInt 1, IR.CVar x]))
+          (letPtr fn (lam x (lam y (prim T.PSeq [app (IR.CVar fallibleK) (IR.CVar x), IR.CVar y])))
+            (IR.CVar fn))
       fsLocalFallible = A.analyzeWithDirect IS.empty IS.empty families IM.empty progLocalFallible
       coreLocalFallible =
-        Core.CCase (Core.CApp (Core.CVar fallibleK) [Core.CVar x]) Nothing
-          [ Core.CoreAlt (T.XDefaultPattern Nothing) (Core.CVar y) ]
+        IR.CCase (IR.CApp (IR.CVar fallibleK) (IR.CVar x)) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XDefaultPattern Nothing) (IR.CVar y) ]
       dCoreLocal =
         D.orderedDemandCore IM.empty D.PureValue IS.empty families IM.empty fsLocalFallible M.empty coreLocalFallible
       coreExtDirect =
-        Core.CCase (Core.CApp (Core.CVar extDirect) [Core.CVar x]) Nothing
-          [ Core.CoreAlt (T.XDefaultPattern Nothing) (Core.CVar y) ]
+        IR.CCase (IR.CApp (IR.CVar extDirect) (IR.CVar x)) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XDefaultPattern Nothing) (IR.CVar y) ]
       dCoreDirect =
         D.orderedDemandCore IM.empty D.PureValue IS.empty families (IM.singleton 314 (1, [0])) M.empty M.empty coreExtDirect
   check "Astra P0 #6a: orderedDemandCore stops after fallible local call k n = quotInt 1 n"
@@ -523,20 +533,20 @@ demandCounterexampleChecks = do
   -- Return CPR: 2-field Pair with WHNF Int + Double -> CprProd "Pair" 2 [CprWhnf, CprDouble];
   -- 3-field Triple -> CprTop (M2 2-reg lock!); Maybe -> CprSum1!
   let hintsDbl = IM.fromList [(200, SH.HintInt), (201, SH.HintDouble)]
-      retPairProg = T.XELet fn (T.XEAbs x (T.XEAbs y
-        (prim T.PSeq [T.XEVar x, prim T.PSeq [T.XEVar y, ctorApp "Pair" [T.XEVar x, T.XEVar y]]]))) (T.XEVar fn)
+      retPairProg = letPtr fn (lam x (lam y
+        (prim T.PSeq [IR.CVar x, prim T.PSeq [IR.CVar y, ctorApp "Pair" [IR.CVar x, IR.CVar y]]]))) (IR.CVar fn)
       dRetPair = lookupDemand fn retPairProg D.PureValue CF.emptyFacts hintsDbl
   check "ReturnCpr: 2-field Pair with WHNF Int + Double"
     "CprProd Pair 2 [\"CprWhnf\",\"CprDouble\"]" (showReturnCpr (D.wdReturn dRetPair))
 
-  let retTripleProg = T.XELet fn (T.XEAbs x (T.XEAbs y (T.XEAbs p
-        (ctorApp "Triple" [T.XEVar x, T.XEVar y, T.XEVar p])))) (T.XEVar fn)
+  let retTripleProg = letPtr fn (lam x (lam y (lam p
+        (ctorApp "Triple" [IR.CVar x, IR.CVar y, IR.CVar p])))) (IR.CVar fn)
       dRetTriple = lookupDemand fn retTripleProg D.PureValue CF.emptyFacts IM.empty
   check "ReturnCpr: 3-field Triple locked to CprTop in M2"
     "CprTop" (showReturnCpr (D.wdReturn dRetTriple))
 
-  let retSumProg = T.XELet fn (T.XEAbs b (T.XEAbs x
-        (prim T.PIfThenElse [T.XEVar b, ctorApp "Just" [T.XEVar x], T.XEConstructor "Nothing"]))) (T.XEVar fn)
+  let retSumProg = letPtr fn (lam b (lam x
+        (prim T.PIfThenElse [IR.CVar b, ctorApp "Just" [IR.CVar x], IR.CCon "Nothing"]))) (IR.CVar fn)
       dRetSum = lookupDemand fn retSumProg D.PureValue CF.emptyFacts IM.empty
   check "ReturnCpr: Maybe -> CprSum1"
     "CprSum1 [(\"Just\",73,1),(\"Nothing\",72,0)]" (showReturnCpr (D.wdReturn dRetSum))
@@ -544,12 +554,12 @@ demandCounterexampleChecks = do
   -- Non-productive cycle guard: a diverging sub-cycle without constructors must reject CPR (CprTop).
   let cycG = name 301 "cycG"
       cycProg =
-        T.XELetRec
-          [ (fn, T.XEAbs b (T.XEAbs x
-              (prim T.PIfThenElse [T.XEVar b, ctorApp "Pair" [T.XEVar x, T.XEVar x], T.XEApp (T.XEVar cycG) (T.XEVar x)])))
-          , (cycG, T.XEAbs x (T.XEApp (T.XEVar cycG) (T.XEVar x)))
+        IR.CLetRec
+          [ (fn, IR.RepPtr, lam b (lam x
+              (prim T.PIfThenElse [IR.CVar b, ctorApp "Pair" [IR.CVar x, IR.CVar x], app (IR.CVar cycG) (IR.CVar x)])))
+          , (cycG, IR.RepPtr, lam x (app (IR.CVar cycG) (IR.CVar x)))
           ]
-          (T.XEVar fn)
+          (IR.CVar fn)
       dCyc = lookupDemand fn cycProg D.PureValue CF.emptyFacts IM.empty
   check "ReturnCpr: non-productive sub-cycle rejected as CprTop"
     "CprTop" (showReturnCpr (D.wdReturn dCyc))
@@ -558,9 +568,9 @@ demandCounterexampleChecks = do
   -- must be rejected as CprTop so huge functions never duplicate CPR bodies.
   let buildBigSpine 0 leaf = leaf
       buildBigSpine k leaf =
-        T.XELet (name (8000 + k) "t") (prim T.PAddInt [T.XEVar x, T.XEInt k]) (buildBigSpine (k - 1) leaf)
-      bigBody = buildBigSpine 150 (ctorApp "Pair" [T.XEVar x, T.XEVar x])
-      bigProg = T.XELet fn (T.XEAbs x bigBody) (T.XEVar fn)
+        letPtr (name (8000 + k) "t") (prim T.PAddInt [IR.CVar x, IR.CInt k]) (buildBigSpine (k - 1) leaf)
+      bigBody = buildBigSpine 150 (ctorApp "Pair" [IR.CVar x, IR.CVar x])
+      bigProg = letPtr fn (lam x bigBody) (IR.CVar fn)
       dBig = lookupDemand fn bigProg D.PureValue CF.emptyFacts IM.empty
   check "ReturnCpr: >512-node function body rejected as CprTop"
     "CprTop" (showReturnCpr (D.wdReturn dBig))
@@ -578,7 +588,7 @@ demandCounterexampleChecks = do
 
 stackSafety184Checks :: IO ()
 stackSafety184Checks = do
-  -- Build a 12,000-deep XLet / XELet spine to verify O(1) stack & strict accumulators (#184).
+  -- Build a 12,000-deep XLet / CLet spine to verify O(1) stack & strict accumulators (#184).
   let depth = 12000 :: H.Int
       buildXTerm 0 body = body
       buildXTerm k body =
@@ -590,14 +600,14 @@ stackSafety184Checks = do
   check "#184 deep XTerm spine leaf hint" "Just HintInt" (showHint (IM.lookup 1 hints))
   check "#184 deep XTerm spine root hint" "Just HintInt" (showHint (IM.lookup depth hints))
 
-  let buildErased 0 body = body
-      buildErased k body =
-        buildErased (k - 1)
-          (T.XELet (name k "e") (prim T.PAddInt [T.XEInt k, T.XEInt 1]) body)
-      deepErased = buildErased depth (var 1)
-      eHints = SH.inferErasedHints M.empty M.empty IM.empty deepErased
-  check "#184 deep XErased spine inferErasedHints size" depth (IM.size eHints)
-  check "#184 deep XErased spine leaf hint" "Just HintInt" (showHint (IM.lookup 1 eHints))
+  let buildCore 0 body = body
+      buildCore k body =
+        buildCore (k - 1)
+          (letPtr (name k "e") (prim T.PAddInt [IR.CInt k, IR.CInt 1]) body)
+      deepCore = buildCore depth (var 1)
+      eHints = SH.inferErasedHints M.empty M.empty IM.empty deepCore
+  check "#184 deep CoreExpr spine inferErasedHints size" depth (IM.size eHints)
+  check "#184 deep CoreExpr spine leaf hint" "Just HintInt" (showHint (IM.lookup 1 eHints))
 
 coreRepAndLintChecks :: IO ()
 coreRepAndLintChecks = do
@@ -606,36 +616,36 @@ coreRepAndLintChecks = do
       pF = name 402 "accF"
       pP = name 403 "cur"
       okJoin =
-        Core.CJoin Core.JoinPure j
-          [(Core.RepI64, pI), (Core.RepF64, pF), (Core.RepPtr, pP)]
-          (Core.CApp (Core.CPrim T.PAddInt) [Core.CVar pI, Core.CLit (Core.LitInt 1)])
-          (Core.CJump j [Core.CLit (Core.LitInt 0), Core.CLit (Core.LitDouble 1.5), Core.CVar pP])
-  check "CoreRep LLVM types" ["ptr", "i64", "double"]
-    (map (H.unpack . Core.coreRepLlvmType) [Core.RepPtr, Core.RepI64, Core.RepF64])
-  check "CoreLint accepts well-typed RepI64/RepF64/RepPtr join" True
+        IR.CJoin IR.JoinPure j
+          [(IR.RepInt, pI), (IR.RepDouble, pF), (IR.RepPtr, pP)]
+          (IR.mkApp (IR.CPrim T.PAddInt) [IR.CVar pI, IR.CInt 1])
+          (IR.CJump j [IR.CInt 0, IR.CDouble 1.5, IR.CVar pP])
+  check "RuntimeRep LLVM types" ["ptr", "i64", "double"]
+    (map (H.unpack . Core.coreRepLlvmType) [IR.RepPtr, IR.RepInt, IR.RepDouble])
+  check "CoreLint accepts well-typed RepInt/RepDouble/RepPtr join" True
     (case Core.coreLint okJoin of { Right () -> True; Left _ -> False })
 
   -- Negative controls: representation mismatch at CJump MUST be rejected by CoreLint.
-  let badDoubleToI64 =
-        Core.CJoin Core.JoinPure j [(Core.RepI64, pI)] (Core.CVar pI)
-          (Core.CJump j [Core.CLit (Core.LitDouble 2.5)])
-      badIntToF64 =
-        Core.CJoin Core.JoinPure j [(Core.RepF64, pF)] (Core.CVar pF)
-          (Core.CJump j [Core.CLit (Core.LitInt 7)])
-      badLamToI64 =
-        Core.CJoin Core.JoinPure j [(Core.RepI64, pI)] (Core.CVar pI)
-          (Core.CJump j [Core.CLam [pP] (Core.CVar pP)])
+  let badDoubleToInt =
+        IR.CJoin IR.JoinPure j [(IR.RepInt, pI)] (IR.CVar pI)
+          (IR.CJump j [IR.CDouble 2.5])
+      badIntToDouble =
+        IR.CJoin IR.JoinPure j [(IR.RepDouble, pF)] (IR.CVar pF)
+          (IR.CJump j [IR.CInt 7])
+      badLamToInt =
+        IR.CJoin IR.JoinPure j [(IR.RepInt, pI)] (IR.CVar pI)
+          (IR.CJump j [IR.CLam pP IR.RepPtr (IR.CVar pP)])
       badVarRepSwap =
-        Core.CJoin Core.JoinPure j [(Core.RepI64, pI)] (Core.CVar pI)
-          (Core.CJump j [Core.CVar pF])
-  check "CoreLint rejects LitDouble -> RepI64" True
-    (case Core.coreLint badDoubleToI64 of { Left _ -> True; Right () -> False })
-  check "CoreLint rejects LitInt -> RepF64" True
-    (case Core.coreLint badIntToF64 of { Left _ -> True; Right () -> False })
-  check "CoreLint rejects CLam -> RepI64" True
-    (case Core.coreLint badLamToI64 of { Left _ -> True; Right () -> False })
-  check "CoreLintWithReps rejects RepF64 var -> RepI64 jump slot" True
-    (case Core.coreLintWithReps (IM.singleton 402 Core.RepF64) badVarRepSwap of { Left _ -> True; Right () -> False })
+        IR.CJoin IR.JoinPure j [(IR.RepInt, pI)] (IR.CVar pI)
+          (IR.CJump j [IR.CVar pF])
+  check "CoreLint rejects CDouble -> RepInt" True
+    (case Core.coreLint badDoubleToInt of { Left _ -> True; Right () -> False })
+  check "CoreLint rejects CInt -> RepDouble" True
+    (case Core.coreLint badIntToDouble of { Left _ -> True; Right () -> False })
+  check "CoreLint rejects CLam -> RepInt" True
+    (case Core.coreLint badLamToInt of { Left _ -> True; Right () -> False })
+  check "CoreLintWithReps rejects RepDouble var -> RepInt jump slot" True
+    (case Core.coreLintWithReps (IM.singleton 402 IR.RepDouble) badVarRepSwap of { Left _ -> True; Right () -> False })
 
 wrapperIdsAndOptimizeRemapChecks :: IO ()
 wrapperIdsAndOptimizeRemapChecks = do
@@ -680,9 +690,9 @@ wrapperIdsAndOptimizeRemapChecks = do
       (optTracked, origins) = O.optimizeCheckedWithOrigins erased
       trackedSubset = IS.fromList [500, 504]
       (optFiltered, filteredOrigins) = O.optimizeCheckedWithTrackedOrigins trackedSubset erased
-  check "optimizeCheckedWithOrigins produces bit-identical XErased to optimizeChecked" True
+  check "optimizeCheckedWithOrigins produces bit-identical CoreExpr to optimizeChecked" True
     (X.equalErased optPlain optTracked)
-  check "optimizeCheckedWithTrackedOrigins produces bit-identical XErased to optimizeChecked" True
+  check "optimizeCheckedWithTrackedOrigins produces bit-identical CoreExpr to optimizeChecked" True
     (X.equalErased optPlain optFiltered)
   check "optimizeCheckedWithTrackedOrigins tracks only requested IDs" True
     (IM.size filteredOrigins <= IS.size trackedSubset &&
@@ -736,27 +746,21 @@ workerWrapperAndCoreDemandChecks = do
       ctorFacts = CF.fromFrontendMetadata cs [("StrictPair", [True, False], "Mod:$strict$StrictPair")] []
       -- Core body using CJoin + CJump + saturated wrapperIds call!
       coreBody =
-        Core.CJoin Core.JoinPure j [(Core.RepPtr, jx)]
-          (Core.CApp (Core.CVar wStrict) [Core.CVar jx, Core.CVar q])
-          (Core.CCase (Core.CVar p) Nothing
-             [ Core.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just b])
-                 (Core.CJump j [Core.CVar a])
+        IR.CJoin IR.JoinPure j [(IR.RepPtr, jx)]
+          (IR.mkApp (IR.CVar wStrict) [IR.CVar jx, IR.CVar q])
+          (IR.CCase (IR.CVar p) Nothing IR.RepPtr
+             [ IR.CoreAlt (T.XConstructorPattern "Pair" [Just a, Just b])
+                 (IR.CJump j [IR.CVar a])
              ])
-      erasedBody =
-        T.XECase (T.XEVar p)
-          [ T.XErasedAlternative (T.XConstructorPattern "Pair" [Just a, Just b])
-              (T.XEApp (T.XEApp (T.XEVar wStrict) (T.XEVar a)) (T.XEVar q))
-          ]
       prog =
-        T.XELet fn (T.XEAbs p (T.XEAbs q erasedBody))
-          (T.XELet idFn (T.XEAbs a (T.XEVar a)) (T.XEVar fn))
-      coreBodies = IM.singleton 600 coreBody
+        letPtr fn (lam p (lam q coreBody))
+          (letPtr idFn (lam a (IR.CVar a)) (IR.CVar fn))
       fs = A.analyzeWithDirect (IS.singleton 602) IS.empty families IM.empty prog
       cgFacts = WW.CodegenFacts ctorFacts wrappers (IM.singleton 604 SH.HintDouble)
       -- 1. Private worker gets ProdUnpack + ReturnProd2 via saturated wrapperIds + Core CJoin!
       privPlan =
         WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
-          IS.empty (IS.singleton 602) IS.empty IS.empty coreBodies fs prog
+          IS.empty (IS.singleton 602) IS.empty IS.empty fs prog
   case WW.lookupWorkerSpec privPlan fn of
     Nothing -> fail "expected WorkerSpec for private worker"
     Just spec -> do
@@ -775,7 +779,7 @@ workerWrapperAndCoreDemandChecks = do
           _ -> False
       pubPlan =
         WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
-          IS.empty (IS.singleton 602) IS.empty (IS.singleton 600) coreBodies fs prog
+          IS.empty (IS.singleton 602) IS.empty (IS.singleton 600) fs prog
   case WW.lookupWorkerSpec pubPlan fn of
     Nothing -> fail "expected WorkerSpec for public exported worker"
     Just spec -> do
@@ -792,14 +796,14 @@ workerWrapperAndCoreDemandChecks = do
   -- $w param unboxing + CPR plan!
   let caller = name 609 "internalCaller"
       progWithInternalCall =
-        T.XELet fn (T.XEAbs p (T.XEAbs q erasedBody))
-          (T.XELet caller
-            (T.XEAbs a (T.XEApp (T.XEApp (T.XEVar fn) (T.XEVar a)) (T.XEInt 1)))
-            (T.XEVar fn))
+        letPtr fn (lam p (lam q coreBody))
+          (letPtr caller
+            (lam a (app (app (IR.CVar fn) (IR.CVar a)) (IR.CInt 1)))
+            (IR.CVar fn))
       fsInternal = A.analyzeWithDirect (IS.singleton 602) IS.empty families IM.empty progWithInternalCall
       pubInternalPlan =
         WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
-          IS.empty (IS.singleton 602) IS.empty (IS.singleton 600) coreBodies fsInternal progWithInternalCall
+          IS.empty (IS.singleton 602) IS.empty (IS.singleton 600) fsInternal progWithInternalCall
   case WW.lookupWorkerSpec pubInternalPlan fn of
     Nothing -> fail "expected WorkerSpec for internally-called public export"
     Just spec -> do
@@ -813,7 +817,7 @@ workerWrapperAndCoreDemandChecks = do
   -- 3. Kernel protection: worker in kernelIds stays untouched (boxed).
   let kernPlan =
         WW.planWorkerWrapperWithFacts cgFacts cs families IM.empty
-          IS.empty (IS.singleton 602) (IS.singleton 600) IS.empty coreBodies fs prog
+          IS.empty (IS.singleton 602) (IS.singleton 600) IS.empty fs prog
   case WW.lookupWorkerSpec kernPlan fn of
     Nothing -> fail "expected WorkerSpec for kernel worker"
     Just spec ->
@@ -823,26 +827,26 @@ workerWrapperAndCoreDemandChecks = do
   case WW.lookupWorkerSpec privPlan idFn of
     Nothing -> fail "expected WorkerSpec for idFn"
     Just spec ->
-      check "\\a -> a stays HeadStrict (not misclassified by isStaticDataErased)"
+      check "\\a -> a stays HeadStrict (not misclassified by isStaticDataCore)"
         ["HeadStrict"] (map showArgDemand (D.wdArgs (WW.wsDemand spec)))
 
-  -- 5. Saturated wrapperIds matchers on both CoreExpr and XErased.
+  -- 5. Saturated wrapperIds matchers on CoreExpr.
   check "matchStrictWrapperCore matches saturated wrapperIds call" True
-    (case WW.matchStrictWrapperCore wrappers (Core.CApp (Core.CVar wStrict) [Core.CVar a, Core.CVar q]) of
+    (case WW.matchStrictWrapperCore wrappers (IR.mkApp (IR.CVar wStrict) [IR.CVar a, IR.CVar q]) of
        Just sc -> H.unpack (WW.sccConstructor sc) == "StrictPair" && WW.sccStrictBits sc == [True, False]
        Nothing -> False)
   check "matchStrictWrapperCore rejects unsaturated wrapper call" True
-    (case WW.matchStrictWrapperCore wrappers (Core.CApp (Core.CVar wStrict) [Core.CVar a]) of
+    (case WW.matchStrictWrapperCore wrappers (IR.CApp (IR.CVar wStrict) (IR.CVar a)) of
        Nothing -> True
        Just _ -> False)
-  check "matchStrictWrapperErased matches saturated wrapperIds call" True
-    (case WW.matchStrictWrapperErased wrappers (T.XEApp (T.XEApp (T.XEVar wStrict) (T.XEVar a)) (T.XEVar q)) of
+  check "matchStrictWrapper matches saturated wrapperIds call" True
+    (case WW.matchStrictWrapper wrappers (app (app (IR.CVar wStrict) (IR.CVar a)) (IR.CVar q)) of
        Just sc -> H.unpack (WW.sccConstructor sc) == "StrictPair"
        Nothing -> False)
 
   -- 6. Bug A regression: D2 !Double !Double ProdUnpack with HintDouble lowers
-  -- FStrict fields to [Core.RepF64, Core.RepF64], while polymorphic/non-Double
-  -- fields stay Core.RepPtr.
+  -- FStrict fields to [IR.RepDouble, IR.RepDouble], while polymorphic/non-Double
+  -- fields stay IR.RepPtr.
   let csD2 = M.fromList H.v_compareString [("D2", (80, 2))]
       famD2 = Codegen.familyExhaustiveness [["D2"]]
       fnD2 = name 700 "stepD2"
@@ -851,21 +855,22 @@ workerWrapperAndCoreDemandChecks = do
       f1 = name 703 "d1"
       d2Facts = CF.fromFrontendMetadata csD2 [("D2", [True, True], "Mod:$strict$D2")] []
       d2Body =
-        T.XECase (T.XEVar pD2)
-          [ T.XErasedAlternative (T.XConstructorPattern "D2" [Just f0, Just f1])
-              (T.XEApp (T.XEApp (T.XEConstructor "D2")
-                 (prim T.PAddDouble [T.XEVar f0, T.XEDouble 1.0]))
-                 (prim T.PAddDouble [T.XEVar f1, T.XEDouble 2.0]))
+        IR.CCase (IR.CVar pD2) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "D2" [Just f0, Just f1])
+              (ctorApp "D2"
+                [ prim T.PAddDouble [IR.CVar f0, IR.CDouble 1.0]
+                , prim T.PAddDouble [IR.CVar f1, IR.CDouble 2.0]
+                ])
           ]
-      d2Prog = T.XELet fnD2 (T.XEAbs pD2 d2Body) (T.XEVar fnD2)
+      d2Prog = letPtr fnD2 (lam pD2 d2Body) (IR.CVar fnD2)
       fsD2 = A.analyzeWithDirect IS.empty IS.empty famD2 IM.empty d2Prog
       hintsBothDouble = IM.fromList [(702, SH.HintDouble), (703, SH.HintDouble)]
       d2PlanDouble =
         WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty hintsBothDouble)
-          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty IM.empty fsD2 d2Prog
+          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty fsD2 d2Prog
       d2PlanPoly =
         WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty)
-          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty IM.empty fsD2 d2Prog
+          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty fsD2 d2Prog
       d2ParamReps plan =
         case WW.lookupWorkerSpec plan fnD2 of
           Just spec ->
@@ -874,18 +879,18 @@ workerWrapperAndCoreDemandChecks = do
               _ -> []
           Nothing -> []
       d2PolyBody =
-        T.XECase (T.XEVar pD2)
-          [ T.XErasedAlternative (T.XConstructorPattern "D2" [Just f0, Just f1])
-              (T.XEApp (T.XEApp (T.XEConstructor "D2") (T.XEVar f1)) (T.XEVar f0))
+        IR.CCase (IR.CVar pD2) Nothing IR.RepPtr
+          [ IR.CoreAlt (T.XConstructorPattern "D2" [Just f0, Just f1])
+              (ctorApp "D2" [IR.CVar f1, IR.CVar f0])
           ]
-      d2PolyProg = T.XELet fnD2 (T.XEAbs pD2 d2PolyBody) (T.XEVar fnD2)
+      d2PolyProg = letPtr fnD2 (lam pD2 d2PolyBody) (IR.CVar fnD2)
       fsD2Poly = A.analyzeWithDirect IS.empty IS.empty famD2 IM.empty d2PolyProg
       d2PlanStrictPoly =
         WW.planWorkerWrapperWithFacts (WW.CodegenFacts d2Facts IM.empty IM.empty)
-          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty IM.empty fsD2Poly d2PolyProg
-  check "Bug A: D2 !Double !Double ProdUnpack unboxes both FStrict fields to RepF64"
+          csD2 famD2 IM.empty IS.empty IS.empty IS.empty IS.empty fsD2Poly d2PolyProg
+  check "Bug A: D2 !Double !Double ProdUnpack unboxes both FStrict fields to RepDouble"
     ["double", "double"] (d2ParamReps d2PlanDouble)
-  check "Bug A: D2 with PAddDouble infers RepF64 even without pre-erasure hints"
+  check "Bug A: D2 with PAddDouble infers RepDouble even without pre-erasure hints"
     ["double", "double"] (d2ParamReps d2PlanPoly)
   check "Bug A: polymorphic D2 !a !b without HintDouble stays RepPtr"
     ["ptr", "ptr"] (d2ParamReps d2PlanStrictPoly)
@@ -901,4 +906,4 @@ run = do
   workerWrapperAndCoreDemandChecks
 
 main :: IO ()
-main = run >> putStrLn "M2 foundation + Track 2B-1 checks (ConstructorFacts/wrapperIds, ScalarHint, CoreRep/CoreLint, Optimize copyInt remap, Demand/Core, WorkerWrapper, W5-1B-1, #226, #184) passed"
+main = run >> putStrLn "M2 foundation + Track 2B-1 checks (ConstructorFacts/wrapperIds, ScalarHint, RuntimeRep/CoreLint, Optimize copyInt remap, Demand/Core, WorkerWrapper, W5-1B-1, #226, #184) passed"

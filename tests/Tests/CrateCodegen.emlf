@@ -2,7 +2,8 @@
 module Tests.CrateCodegen where
 import MLF.Primitive
 
-import Bootstrap.Types
+import Bootstrap.Types hiding (Core(..))
+import Bootstrap.RuntimeIR
 import qualified Package.OS as O
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as BootstrapMap
@@ -58,18 +59,18 @@ agreement = System.withScratch (\directory -> do
 -- several decimal frame widths and a long declaration spine.
 keyCompatibility :: IO ()
 keyCompatibility = do
-  let fixtures = (:) ((,) (XEVar (XName 7 "free")) "8:variable1:7")
-        ((:) ((,) (XEAbs (XName 80 "x") (XEVar (XName 80 "x"))) "6:lambda1:013:8:variable1:0")
-        ((:) ((,) (XEApp (XEPrimitive PAddInt) (XEInt (-3))) "11:application19:9:primitive6:addInt13:7:integer2:-3")
-        ((:) ((,) (XELet (XName 91 "x") (XEString "λ😀\0:") (XEVar (XName 91 "x"))) "3:let1:014:6:string4:λ😀\0:13:8:variable1:0")
-        ((:) ((,) (XELetRec ((:) ((,) (XName 20 "rec") (XEAbs (XName 21 "x") (XEApp (XEVar (XName 20 "rec")) (XEVar (XName 21 "x"))))) []) (XEVar (XName 20 "rec"))) "9:recursive69:66:1:060:6:lambda1:146:11:application13:8:variable1:013:8:variable1:113:8:variable1:0")
-        ((:) ((,) (XEDouble (doubleFromBits 1)) "6:double1:1")
-        ((:) ((,) (XEBool True) "7:boolean4:true")
-        ((:) ((,) (XEConstructor "Box") "11:constructor3:Box")
-        ((:) ((,) (XEEvidenceHole 5) "4:hole1:5")
-        ((:) ((,) (XECase (XEConstructor "Box") ((:) (XErasedAlternative (XConstructorPattern "Box" ((:) Nothing ((:) (Just (XName 7 "field")) []))) (XEVar (XName 7 "field"))) ((:) (XErasedAlternative (XDefaultPattern (Just (XName 8 "other"))) (XEVar (XName 8 "other"))) []))) "4:case19:11:constructor3:Box103:58:39:11:constructor3:Box17:4:none9:4:some1:013:8:variable1:039:20:7:default9:4:some1:113:8:variable1:1") ([]))))))))))
+  let fixtures = (:) ((,) (CVar (XName 7 "free")) "8:variable1:7")
+        ((:) ((,) (CLam (XName 80 "x") RepPtr (CVar (XName 80 "x"))) "6:lambda1:013:8:variable1:0")
+        ((:) ((,) (CApp (CPrim PAddInt) (CInt (-3))) "11:application19:9:primitive6:addInt13:7:integer2:-3")
+        ((:) ((,) (CLet (XName 91 "x") RepPtr (CString "λ😀\0:") (CVar (XName 91 "x"))) "3:let1:014:6:string4:λ😀\0:13:8:variable1:0")
+        ((:) ((,) (CLetRec ((:) ((,,) (XName 20 "rec") RepPtr (CLam (XName 21 "x") RepPtr (CApp (CVar (XName 20 "rec")) (CVar (XName 21 "x"))))) []) (CVar (XName 20 "rec"))) "9:recursive69:66:1:060:6:lambda1:146:11:application13:8:variable1:013:8:variable1:113:8:variable1:0")
+        ((:) ((,) (CDouble (doubleFromBits 1)) "6:double1:1")
+        ((:) ((,) (CBool True) "7:boolean4:true")
+        ((:) ((,) (CCon "Box") "11:constructor3:Box")
+        ((:) ((,) (CHole 5) "4:hole1:5")
+        ((:) ((,) (CCase (CCon "Box") Nothing RepPtr ((:) (CoreAlt (XConstructorPattern "Box" ((:) Nothing ((:) (Just (XName 7 "field")) []))) (CVar (XName 7 "field"))) ((:) (CoreAlt (XDefaultPattern (Just (XName 8 "other"))) (CVar (XName 8 "other"))) []))) "4:case19:11:constructor3:Box103:58:39:11:constructor3:Box17:4:none9:4:some1:013:8:variable1:039:20:7:default9:4:some1:113:8:variable1:1") ([]))))))))))
   S.mapM_ (\((,) term expected) -> H.assert (eqString (LLVM.canonicalErasedKey term) expected) "code generation key framing changed") fixtures
-  let large = S.foldr (\i body -> XELet (XName i "value") (XEInt i) body) (XEInt 42) (S.range 0 1999)
+  let large = S.foldr (\i body -> CLet (XName i "value") RepPtr (CInt i) body) (CInt 42) (S.range 0 1999)
   let encoded = LLVM.canonicalErasedKey large
   H.assert (stringLength encoded == 67465 && eqString (Separate.fingerprint encoded) "339481977-767634940") "large code generation key differs from its frozen framing"
 

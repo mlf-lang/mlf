@@ -7,6 +7,7 @@ module Bootstrap.X.Syntax where {
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
   import qualified Bootstrap.Primitive as P;
+  import qualified Bootstrap.RuntimeIR as IR;
   import Bootstrap.Kind;
   nameId (XName i _) = i;
   nameHint (XName _ hint) = hint;
@@ -73,169 +74,53 @@ module Bootstrap.X.Syntax where {
     XPrimitive _ _ -> True; XConstructor _ _ -> True;
     _ -> False
   };
-  erase :: XTerm -> XErased;
+  erase :: XTerm -> IR.CoreExpr;
   erase term =
     case term of {
-      XVarTerm n -> XEVar n;
-      XAbs n _ b -> XEAbs n (erase b);
-      XApp f a -> XEApp (erase f) (erase a);
+      XVarTerm n -> IR.CVar n;
+      XAbs n _ b -> IR.CLam n IR.RepPtr (erase b);
+      XApp f a -> IR.mkErasedApp (erase f) (erase a);
       XTypeAbs _ _ b -> erase b;
       XProjection rows selected ->
-        L.foldr (\((,,) n _ _) body -> XEAbs n body) (XEVar selected) rows;
+        L.foldr (\((,,) n _ _) acc -> IR.CLam n IR.RepPtr acc) (IR.CVar selected) rows;
       XTypeApp a _ -> erase a;
-      XInstantiationSpine name rows -> L.foldl
-        (\head ((,,) _ _ operand) -> XEApp head (erase operand)) (XEVar name) rows;
-      XLet n a b -> XELet n (erase a) (erase b);
-      XLetRec ds b -> XELetRec (L.map eraseBinding ds) (erase b);
-      XIntTerm i -> XEInt i;
-      XDoubleTerm d -> XEDouble d;
-      XBoolTerm b -> XEBool b;
-      XStringTerm s -> XEString s;
-      XPrimitive p _ -> XEPrimitive p;
-      XConstructor c _ -> XEConstructor c;
-      XCase a _ alternatives -> XECase (erase a) (L.map eraseAlternative alternatives);
+      XInstantiationSpine name rows ->
+        L.foldl (\head ((,,) _ _ operand) -> IR.mkErasedApp head (erase operand)) (IR.CVar name) rows;
+      XLet n a b -> IR.CLet n IR.RepPtr (erase a) (erase b);
+      XLetRec ds b -> IR.mkLetRec (L.map eraseBinding ds) (erase b);
+      XIntTerm i -> IR.CInt i;
+      XDoubleTerm d -> IR.CDouble d;
+      XBoolTerm b -> IR.CBool b;
+      XStringTerm s -> IR.CString s;
+      XPrimitive p _ -> IR.CPrim p;
+      XConstructor c _ -> IR.CCon c;
+      XCase a _ alternatives ->
+        IR.mkCaseFromAlts (erase a) IR.RepPtr (L.map eraseAlternative alternatives);
       XWithData _ b -> erase b
     };
-  eraseBinding :: (,,) XName XType XTerm -> (,) XName XErased;
-  eraseBinding ((,,) n _ a) = (,) n (erase a);
-  eraseAlternative :: XAlternative -> XErasedAlternative;
-  eraseAlternative (XAlternative p b) = XErasedAlternative p (erase b);
-  equalMaybeName Nothing Nothing = True;
-  equalMaybeName (Just a) (Just b) = equalName a b;
-  equalMaybeName _ _ = False;
+  eraseBinding :: (,,) XName XType XTerm -> (,,) XName IR.RuntimeRep IR.CoreExpr;
+  eraseBinding ((,,) n _ a) = (,,) n IR.RepPtr (erase a);
+  eraseAlternative :: XAlternative -> IR.CoreAlt;
+  eraseAlternative (XAlternative p b) = IR.CoreAlt p (erase b);
+  equalMaybeName = IR.equalMaybeName;
   equalPattern :: XPattern -> XPattern -> Bool;
-  equalPattern (XConstructorPattern c ns) (XConstructorPattern d ms) =
-    (eqString c d && equalList equalMaybeName ns ms);
-  equalPattern (XDefaultPattern n) (XDefaultPattern m) = equalMaybeName n m;
-  equalPattern _ _ = False;
+  equalPattern = IR.equalPattern;
   equalList :: forall a. (a -> a -> Bool) -> [] a -> [] a -> Bool;
-  equalList eq [] [] = True;
-  equalList eq ((:) a as) ((:) b bs) = (eq a b && equalList eq as bs);
-  equalList eq _ _ = False;
-  equalErased :: XErased -> XErased -> Bool;
-  equalErased a b =
-    case a of {
-      XEVar n ->
-        case b of {
-          XEVar m -> equalName n m;
-          _ -> False
-        };
-      XEAbs n body ->
-        case b of {
-          XEAbs m body2 -> (equalName n m && equalErased body body2);
-          _ -> False
-        };
-      XEApp f x ->
-        case b of {
-          XEApp g y -> (equalErased f g && equalErased x y);
-          _ -> False
-        };
-      XELet n x y ->
-        case b of {
-          XELet m z w -> (equalName n m && (equalErased x z && equalErased y w));
-          _ -> False
-        };
-      XELetRec ds body ->
-        case b of {
-          XELetRec es body2 -> (equalList equalErasedBinding ds es && equalErased body body2);
-          _ -> False
-        };
-      XEInt n ->
-        case b of {
-          XEInt m -> (n == m);
-          _ -> False
-        };
-      XEDouble n ->
-        case b of {
-          XEDouble m -> eqDouble n m;
-          _ -> False
-        };
-      XEBool n ->
-        case b of {
-          XEBool m -> if n then m else if m then False else True;
-          _ -> False
-        };
-      XEString n ->
-        case b of {
-          XEString m -> eqString n m;
-          _ -> False
-        };
-      XEPrimitive p ->
-        case b of {
-          XEPrimitive q -> (P.primitiveCode p == P.primitiveCode q);
-          _ -> False
-        };
-      XEEvidenceHole i ->
-        case b of {
-          XEEvidenceHole j -> (i == j);
-          _ -> False
-        };
-      XEConstructor c ->
-        case b of {
-          XEConstructor d -> eqString c d;
-          _ -> False
-        };
-      XECase s as ->
-        case b of {
-          XECase t bs -> (equalErased s t && equalList equalErasedAlternative as bs);
-          _ -> False
-        }
-    };
-  equalErasedBinding :: (,) XName XErased -> (,) XName XErased -> Bool;
-  equalErasedBinding ((,) n a) ((,) m b) = (equalName n m && equalErased a b);
-  equalErasedAlternative :: XErasedAlternative -> XErasedAlternative -> Bool;
-  equalErasedAlternative (XErasedAlternative p a) (XErasedAlternative q b) =
-    (equalPattern p q && equalErased a b);
-  applications :: XErased -> (,) XErased ([] XErased);
-  applications expression = collectApplications [] expression;
-  collectApplications :: [] XErased -> XErased -> (,) XErased ([] XErased);
-  collectApplications args expression =
-    case expression of {
-      XEApp f a -> collectApplications ((:) a args) f;
-      _ -> (,) expression args
-    };
-  lambdas :: XErased -> (,) ([] XName) XErased;
-  lambdas expression =
-    case expression of {
-      XEAbs n b ->
-        case lambdas b of {
-          (,) ns body -> (,) ((:) n ns) body
-        };
-      _ -> (,) [] expression
-    };
-  subterms :: XErased -> [] XErased;
-  subterms expression =
-    case expression of {
-      XEAbs n b -> (:) b [];
-      XEApp f a -> (:) f ((:) a []);
-      XELet n a b -> (:) a ((:) b []);
-      XELetRec ds b ->
-        L.snoc
-          (L.map
-             (\entry ->
-                case entry of {
-                  (,) n a -> a
-                })
-             ds)
-          b;
-      XECase a branches ->
-        (:) a
-          (L.map
-             (\branch ->
-                case branch of {
-                  XErasedAlternative p b -> b
-                })
-             branches);
-      XEVar _ -> []; XEInt _ -> []; XEDouble _ -> []; XEBool _ -> [];
-      XEString _ -> []; XEPrimitive _ -> []; XEEvidenceHole _ -> []; XEConstructor _ -> []
-    };
-  mapErasedChildren f term = case term of {
-    XEAbs n body -> XEAbs n (f body);
-    XEApp a b -> XEApp (f a) (f b);
-    XELet n a b -> XELet n (f a) (f b);
-    XELetRec ds body -> XELetRec (L.map (\((,) n v) -> (,) n (f v)) ds) (f body);
-    XECase a bs -> XECase (f a) (L.map (\(XErasedAlternative pat b) -> XErasedAlternative pat (f b)) bs);
-    XEVar _ -> term; XEInt _ -> term; XEDouble _ -> term; XEBool _ -> term;
-    XEString _ -> term; XEPrimitive _ -> term; XEEvidenceHole _ -> term; XEConstructor _ -> term
-  };
+  equalList = IR.equalList;
+  equalPrimitive :: Primitive -> Primitive -> Bool;
+  equalPrimitive p q = P.primitiveCode p == P.primitiveCode q;
+  equalCore :: IR.CoreExpr -> IR.CoreExpr -> Bool;
+  equalCore = IR.equalCoreWith equalPrimitive True;
+  equalCoreIgnoringRep :: IR.CoreExpr -> IR.CoreExpr -> Bool;
+  equalCoreIgnoringRep = IR.equalCoreWith equalPrimitive False;
+  equalErased :: IR.CoreExpr -> IR.CoreExpr -> Bool;
+  equalErased = equalCoreIgnoringRep;
+  applications :: IR.CoreExpr -> (,) IR.CoreExpr ([] IR.CoreExpr);
+  applications = IR.applications;
+  lambdas :: IR.CoreExpr -> (,) ([] XName) IR.CoreExpr;
+  lambdas = IR.lambdas;
+  subterms :: IR.CoreExpr -> [] IR.CoreExpr;
+  subterms = IR.subterms;
+  mapErasedChildren :: (IR.CoreExpr -> IR.CoreExpr) -> IR.CoreExpr -> IR.CoreExpr;
+  mapErasedChildren = IR.mapCoreChildren;
 }

@@ -3,6 +3,7 @@ module Main where
 import Prelude
 import Control.Monad (unless)
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.ImportedRoot as I
@@ -32,18 +33,18 @@ parts b=b
 stripLets (T.XLet _ _ b)=stripLets b
 stripLets (T.XLetRec _ b)=stripLets b
 stripLets b=b
-data Value = Number P.Int | Closure T.XName T.XErased [(T.XName,Value)]
+data Value = Number P.Int | Closure T.XName IR.CoreExpr [(T.XName,Value)]
 eval env term=case term of
- T.XEInt n->Number n
- T.XEVar n->case [v|(k,v)<-env,X.equalName k n] of
+ IR.CInt n->Number n
+ IR.CVar n->case [v|(k,v)<-env,X.equalName k n] of
   v:_->v
   []->error "test evaluator found free name"
- T.XEAbs n body->Closure n body env
- T.XEApp f a->case eval env f of
+ IR.CLam n _ body->Closure n body env
+ IR.CApp f a->case eval env f of
   Closure n body scope->eval ((n,eval env a):scope) body
   _->error "test evaluator expected lambda"
- T.XELet n rhs body->eval ((n,eval env rhs):env) body
- T.XELetRec [] body->eval env body
+ IR.CLet n _ rhs body->eval ((n,eval env rhs):env) body
+ IR.CLetRec [] body->eval env body
  _->error "unexpected term in independent tiny evaluator"
 main=do
  let (sig,c)=make ["b"] (T.SLam "b" (T.Just(T.SAnnotation [] sint)) (T.SVar "b"))
@@ -53,7 +54,7 @@ main=do
  case stripLets(parts(C.term r)) of
   T.XAbs _ _ _->pure ()
   _->error "returned user lambda removed"
- case eval [] (T.XEApp (X.erase(C.term r)) (T.XEInt 99)) of
+ case eval [] (IR.CApp (X.erase(C.term r)) (IR.CInt 99)) of
   Number value->assert "same-hint distinct identity preserved" (value==99)
   _->error "returned lambda failed to return its argument"
  let (sig2,c2)=make ["b","n"] (T.SApp (T.SApp(T.SPrimitive T.PAddInt)(T.SVar "b"))(T.SVar "n"))

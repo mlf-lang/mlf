@@ -14,6 +14,7 @@ module Bootstrap.LLVM.Library
    crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
+  import qualified Bootstrap.RuntimeIR as IR;
   import Bootstrap.Std;
   import qualified Bootstrap.Map as M;
   import qualified Bootstrap.IndexVec as V;
@@ -302,20 +303,32 @@ module Bootstrap.LLVM.Library
     closed <- closeCrateTypes layout checked;
     emitClosedCrateLibrary closed
   };
-  unwrapFactoryWrapper :: XErased -> Either String XErased;
+  matchPair2 :: IR.CoreExpr -> Maybe ((,) IR.CoreExpr IR.CoreExpr);
+  matchPair2 term =
+    case term of {
+      IR.CApp (IR.CApp (IR.CCon "(,)") a) b -> Just ((,) a b);
+      _ -> Nothing
+    };
+  unwrapFactoryWrapper :: IR.CoreExpr -> Either String IR.CoreExpr;
   unwrapFactoryWrapper term = case term of {
-    XELet name rhs (XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) (XEVar used)) ->
-      if Optimize.eqName name used then Right rhs
-      else Left "native crate factory wrapper mismatch";
-    XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) rhs ->
-      Right rhs;
-    _ -> Left "native crate lost its factory product wrapper"
+    IR.CLet name _ rhs body ->
+      case matchPair2 body of {
+        Just ((,) (IR.CCon "()") (IR.CVar used)) ->
+          if Optimize.eqName name used then Right rhs
+          else Left "native crate factory wrapper mismatch";
+        _ -> Left "native crate lost its factory product wrapper"
+      };
+    _ ->
+      case matchPair2 term of {
+        Just ((,) (IR.CCon "()") rhs) -> Right rhs;
+        _ -> Left "native crate lost its factory product wrapper"
+      }
   };
-  stripOuterAbs :: Int -> XErased -> Either String ((,) ([] XName) XErased);
+  stripOuterAbs :: Int -> IR.CoreExpr -> Either String ((,) ([] XName) IR.CoreExpr);
   stripOuterAbs count term =
     if count <= 0 then Right ((,) [] term)
     else case term of {
-      XEAbs binder body -> do {
+      IR.CLam binder _ body -> do {
         (,) rest core <- stripOuterAbs (count - 1) body;
         Right ((,) ((:) binder rest) core)
       };
@@ -328,7 +341,7 @@ module Bootstrap.LLVM.Library
   importSlotExpr prefix importCount exportCount index =
     "getelementptr inbounds (" ++ globalsType importCount exportCount ++ ", ptr @" ++ prefix ++
     "_globals, i32 0, i32 1, i64 " ++ showInt index ++ ")";
-  maxErasedNameId :: XErased -> Int;
+  maxErasedNameId :: IR.CoreExpr -> Int;
   maxErasedNameId root = let {
     patMax acc pat = case pat of {
       XConstructorPattern _ fields -> foldlStrict (\m opt -> case opt of {
@@ -340,104 +353,116 @@ module Bootstrap.LLVM.Library
     go acc todo = case todo of {
       [] -> acc;
       (:) term rest -> case term of {
-        XEVar n -> let { next = max acc (Optimize.nameId n) } in seq next (go next rest);
-        XEAbs n body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) body rest));
-        XEApp f a -> go acc ((:) f ((:) a rest));
-        XELet n rhs body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) rhs ((:) body rest)));
-        XELetRec defs body -> let {
-          next = foldlStrict (\m ((,) n _) -> max m (Optimize.nameId n)) acc defs;
-          more = foldlStrict (\xs ((,) _ rhs) -> (:) rhs xs) ((:) body rest) defs
+        IR.CVar n -> let { next = max acc (Optimize.nameId n) } in seq next (go next rest);
+        IR.CLam n _ body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) body rest));
+        IR.CApp f arg -> go acc ((:) f ((:) arg rest));
+        IR.CLet n _ rhs body -> let { next = max acc (Optimize.nameId n) } in seq next (go next ((:) rhs ((:) body rest)));
+        IR.CLetRec defs body -> let {
+          next = foldlStrict (\m ((,,) n _ _) -> max m (Optimize.nameId n)) acc defs;
+          more = foldlStrict (\xs ((,,) _ _ rhs) -> (:) rhs xs) ((:) body rest) defs
         } in seq next (go next more);
-        XECase scrutinee arms -> let {
-          next = foldlStrict (\m (XErasedAlternative p _) -> patMax m p) acc arms;
-          more = foldlStrict (\xs (XErasedAlternative _ b) -> (:) b xs) ((:) scrutinee rest) arms
+        IR.CJoin _ j params rhs body -> let {
+          next = foldlStrict (\m ((,) _ p) -> max m (Optimize.nameId p)) (max acc (Optimize.nameId j)) params
+        } in seq next (go next ((:) rhs ((:) body rest)));
+        IR.CJoinRec _ defs body -> let {
+          next = foldlStrict (\m ((,,) j params _) ->
+            foldlStrict (\k ((,) _ p) -> max k (Optimize.nameId p)) (max m (Optimize.nameId j)) params) acc defs;
+          more = foldlStrict (\xs ((,,) _ _ rhs) -> (:) rhs xs) ((:) body rest) defs
+        } in seq next (go next more);
+        IR.CJump j args -> let { next = max acc (Optimize.nameId j) } in seq next (go next (append args rest));
+        IR.CCase scrutinee mb _ arms -> let {
+          a0 = case mb of { Nothing -> acc; Just n -> max acc (Optimize.nameId n) };
+          next = foldlStrict (\m (IR.CoreAlt p _) -> patMax m p) a0 arms;
+          more = foldlStrict (\xs (IR.CoreAlt _ b) -> (:) b xs) ((:) scrutinee rest) arms
         } in seq next (go next more);
         _ -> go acc rest
       }
     }
   } in go 0 [root];
-  data SpineFrame = FrameLet XName XErased | FrameLetRec ([] ((,) XName XErased));
-  unwindSpine :: [] SpineFrame -> XErased -> (,) ([] SpineFrame) XErased;
+  data SpineFrame
+    = FrameLet XName IR.RuntimeRep IR.CoreExpr
+    | FrameLetRec ([] ((,,) XName IR.RuntimeRep IR.CoreExpr));
+  unwindSpine :: [] SpineFrame -> IR.CoreExpr -> (,) ([] SpineFrame) IR.CoreExpr;
   unwindSpine frames term = case term of {
-    XELet n rhs body -> unwindSpine ((:) (FrameLet n rhs) frames) body;
-    XELetRec defs body -> unwindSpine ((:) (FrameLetRec defs) frames) body;
+    IR.CLet n rep rhs body -> unwindSpine ((:) (FrameLet n rep rhs) frames) body;
+    IR.CLetRec defs body -> unwindSpine ((:) (FrameLetRec defs) frames) body;
     _ -> (,) frames term
   };
-  rewrapSpine :: [] SpineFrame -> XErased -> XErased;
+  rewrapSpine :: [] SpineFrame -> IR.CoreExpr -> IR.CoreExpr;
   rewrapSpine frames core = foldlStrict (\body frame -> case frame of {
-    FrameLet n rhs -> XELet n rhs body;
-    FrameLetRec defs -> XELetRec defs body
+    FrameLet n rep rhs -> IR.CLet n rep rhs body;
+    FrameLetRec defs -> IR.CLetRec defs body
   }) core frames;
-  liftProductTree :: Int -> Int -> Int -> [] ((,) XName XErased) -> [] ((,) Int XName) -> XErased ->
-    Maybe ((,,,) Int ([] ((,) XName XErased)) ([] ((,) Int XName)) XErased);
+  liftProductTree :: Int -> Int -> Int -> [] ((,) XName IR.CoreExpr) -> [] ((,) Int XName) -> IR.CoreExpr ->
+    Maybe ((,,,) Int ([] ((,) XName IR.CoreExpr)) ([] ((,) Int XName)) IR.CoreExpr);
   liftProductTree next slotStart count lifted slots tree =
     if count <= 0 then Just ((,,,) next lifted slots tree)
     else if count == 1 then case tree of {
-      XEVar v -> Just ((,,,) next lifted ((:) ((,) slotStart v) slots) tree);
-      XEAbs _ _ -> let {
+      IR.CVar v -> Just ((,,,) next lifted ((:) ((,) slotStart v) slots) tree);
+      IR.CLam _ _ _ -> let {
         freshName = XName next ("direct_export_" ++ showInt slotStart);
         nextId = next + 1
       } in seq nextId (Just ((,,,) nextId ((:) ((,) freshName tree) lifted)
-        ((:) ((,) slotStart freshName) slots) (XEVar freshName)));
+        ((:) ((,) slotStart freshName) slots) (IR.CVar freshName)));
       _ -> Just ((,,,) next lifted slots tree)
-    } else case tree of {
-      XEApp (XEApp (XEConstructor "(,)") left) right -> let {
+    } else case matchPair2 tree of {
+      Just ((,) left right) -> let {
         middle = count / 2
       } in do {
         (,,,) next1 lifted1 slots1 left' <- liftProductTree next slotStart middle lifted slots left;
         (,,,) next2 lifted2 slots2 right' <- liftProductTree next1 (slotStart + middle) (count - middle) lifted1 slots1 right;
-        Just ((,,,) next2 lifted2 slots2 (XEApp (XEApp (XEConstructor "(,)") left') right'))
+        Just ((,,,) next2 lifted2 slots2 (IR.CApp (IR.CApp (IR.CCon "(,)") left') right'))
       };
-      _ -> Nothing
+      Nothing -> Nothing
     };
-  liftLogicalProduct :: Int -> Int -> XErased -> (,,,) Int ([] ((,) XName XErased)) XErased ([] ((,) Int XName));
+  liftLogicalProduct :: Int -> Int -> IR.CoreExpr -> (,,,) Int ([] ((,) XName IR.CoreExpr)) IR.CoreExpr ([] ((,) Int XName));
   liftLogicalProduct startId logicalCount expr = case unwindSpine [] expr of {
-    (,) frames core -> case core of {
-      XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) tree ->
+    (,) frames core -> case matchPair2 core of {
+      Just ((,) (IR.CCon "()") tree) ->
         case liftProductTree startId 0 logicalCount [] [] tree of {
           Nothing -> (,,,) startId [] expr [];
           Just ((,,,) nextOut liftedRev slotsRev tree') -> let {
-            pairCore = XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) tree'
+            pairCore = IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) tree'
           } in if null frames then (,,,) nextOut liftedRev pairCore (reverse slotsRev)
           else let {
-            withLifted = foldlStrict (\rest ((,) n rhs) -> XELet n rhs rest) pairCore liftedRev
+            withLifted = foldlStrict (\rest ((,) n rhs) -> IR.CLet n IR.RepPtr rhs rest) pairCore liftedRev
           } in (,,,) nextOut [] (rewrapSpine frames withLifted) (reverse slotsRev)
         };
       _ -> (,,,) startId [] expr []
     }
   };
-  replaceFrameLet :: XName -> (XErased -> (,) XErased ([] ((,) Int XName))) ->
+  replaceFrameLet :: XName -> (IR.CoreExpr -> (,) IR.CoreExpr ([] ((,) Int XName))) ->
     [] SpineFrame -> [] SpineFrame -> Maybe ((,) ([] SpineFrame) ([] ((,) Int XName)));
   replaceFrameLet target transform seen pending = case pending of {
     [] -> Nothing;
     (:) frame rest -> case frame of {
-      FrameLet n rhs -> if Optimize.eqName n target then
+      FrameLet n rep rhs -> if Optimize.eqName n target then
         case transform rhs of {
-          (,) rhs' slots -> Just ((,) (append (reverse seen) ((:) (FrameLet n rhs') rest)) slots)
+          (,) rhs' slots -> Just ((,) (append (reverse seen) ((:) (FrameLet n rep rhs') rest)) slots)
         }
         else replaceFrameLet target transform ((:) frame seen) rest;
       _ -> replaceFrameLet target transform ((:) frame seen) rest
     }
   };
-  liftExportLeaves :: Int -> Bool -> XErased -> (,) XErased ([] ((,) Int XName));
+  liftExportLeaves :: Int -> Bool -> IR.CoreExpr -> (,) IR.CoreExpr ([] ((,) Int XName));
   liftExportLeaves logicalCount hasOuterFactory body =
     if logicalCount <= 0 then (,) body [] else let {
       startId = maxErasedNameId body + 1;
       applyLogical expr = case liftLogicalProduct startId logicalCount expr of {
         (,,,) _ liftedRev expr' slots ->
-          (,) (foldlStrict (\rest ((,) n rhs) -> XELet n rhs rest) expr' liftedRev) slots
+          (,) (foldlStrict (\rest ((,) n rhs) -> IR.CLet n IR.RepPtr rhs rest) expr' liftedRev) slots
       }
     } in if not hasOuterFactory then applyLogical body else case unwindSpine [] body of {
-      (,) outerFrames outerCore -> case outerCore of {
-        XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) inner -> case inner of {
-          XEVar factoryName -> case replaceFrameLet factoryName applyLogical [] outerFrames of {
+      (,) outerFrames outerCore -> case matchPair2 outerCore of {
+        Just ((,) (IR.CCon "()") inner) -> case inner of {
+          IR.CVar factoryName -> case replaceFrameLet factoryName applyLogical [] outerFrames of {
             Nothing -> (,) body [];
             Just ((,) frames' slots) -> (,) (rewrapSpine frames' outerCore) slots
           };
           _ -> case liftLogicalProduct startId logicalCount inner of {
             (,,,) _ liftedRev inner' slots -> let {
-              wrappedOuter = XEApp (XEApp (XEConstructor "(,)") (XEConstructor "()")) inner';
-              withLifted = foldlStrict (\rest ((,) n rhs) -> XELet n rhs rest) wrappedOuter liftedRev
+              wrappedOuter = IR.CApp (IR.CApp (IR.CCon "(,)") (IR.CCon "()")) inner';
+              withLifted = foldlStrict (\rest ((,) n rhs) -> IR.CLet n IR.RepPtr rhs rest) wrappedOuter liftedRev
             } in (,) (rewrapSpine outerFrames withLifted) slots
           }
         };
@@ -675,7 +700,7 @@ module Bootstrap.LLVM.Library
                 Nothing -> Nothing;
                 Just pairs -> if null pairs then Nothing else Just ((,) (Optimize.nameId binder) pairs)
               }) factoryRows);
-            finalTerm = foldr XEAbs stripped (map fst zeroRows);
+            finalTerm = IR.mkLam (map (\n -> (,) n IR.RepPtr) (map fst zeroRows)) stripped;
             static = Build.staticBindingsWithDirect IM.empty factoryMap IM.empty fallbackMap };
       generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,

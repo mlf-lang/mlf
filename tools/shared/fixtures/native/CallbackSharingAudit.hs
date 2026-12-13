@@ -6,6 +6,7 @@ import System.Exit (exitSuccess)
 import Prelude
 import Data.List (isInfixOf)
 import qualified Bootstrap.Types as T
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Std as S
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Set as Set
@@ -40,20 +41,20 @@ main = do
  let check label condition = case selected of
       Nothing -> assert label condition
       Just target -> if target == label then assert label condition >> exitSuccess else pure ()
- let var = T.XEVar; app = T.XEApp; prim = T.XEPrimitive; add u v = app (app (prim T.PAddInt) u) v
+ let var = IR.CVar; app u v = IR.CApp u v; lam name = IR.CLam name IR.RepPtr; prim = IR.CPrim; add u v = app (app (prim T.PAddInt) u) v
      k = key state False [a] T.Nothing (var a)
      worker = A.WorkerFunction [] (var a) [a] Set.empty (A.EntryDemand [] False)
      fs = M.fromList O.compareName [(f,worker),(g,worker)]
      workers = B.withFunctions fs state
  let mk params body = A.WorkerFunction params body [] Set.empty (A.EntryDemand [] False)
      h = n 70
-     one = mk [x] (app (app (var g) (var x)) (T.XEInt 1))
+     one = mk [x] (app (app (var g) (var x)) (IR.CInt 1))
      two = mk [x,y] (app (var f) (var x))
      sameABI = mk [x] (app (var f) (var x))
      topology = B.withFunctions (M.fromList O.compareName [(f,one),(g,two),(h,sameABI)]) state
      planned = B.withWorkerPadding (C.workerTailPadding topology M.empty) topology
-     term = T.XELetRec [(f,T.XEAbs x (A.functionBody one)),(g,T.XEAbs x (T.XEAbs y (A.functionBody two)))]
-              (app (var f) (T.XEString "seed"))
+     term = IR.CLetRec [(f,IR.RepPtr,lam x (A.functionBody one)),(g,IR.RepPtr,lam x (lam y (A.functionBody two)))]
+              (app (var f) (IR.CString "seed"))
      raw = C.generateWithWorkerAliases (const (M.singleton f (n 808))) True Set.empty M.empty M.empty term
      onlyOneWay = B.withFunctions (M.fromList O.compareName [(f,one),(g,mk [x,y] (var x))]) state
  check "raw worker aliases retain logical widths" (case raw of
@@ -66,7 +67,7 @@ main = do
      widths = take (length ring) (cycle [1,2,3,4])
      ringRows = zip3 ring widths (drop 1 ring ++ take 1 ring)
      mkRing width next = mk (take width [x,y,a,b])
-       (foldl app (var next) (replicate (width `mod` 4 + 1) (T.XEInt 0)))
+       (foldl app (var next) (replicate (width `mod` 4 + 1) (IR.CInt 0)))
      isolated = n 1500
      ringState = B.withFunctions (M.fromList O.compareName
        ((isolated, mk [x] (var x)) : [(name,mkRing width next) | (name,width,next) <- ringRows])) state
@@ -89,17 +90,17 @@ main = do
  check "static worker differs" (not (same (key workers False [a] T.Nothing (var f)) (key workers False [a] T.Nothing (var g))))
  check "implicit worker capture slots differ" (not (same (key workers False [a,b] T.Nothing (var f)) (key workers False [b,a] T.Nothing (var f))))
  check "unused capture identity is irrelevant" (same (key workers False [a,b] T.Nothing (var f)) (key workers False [a,y] T.Nothing (var f)))
- check "case binders alpha equivalence" (same (key state False [a] T.Nothing (T.XECase (var a) [T.XErasedAlternative (T.XDefaultPattern (T.Just x)) (var x)])) (key state False [b] T.Nothing (T.XECase (var b) [T.XErasedAlternative (T.XDefaultPattern (T.Just y)) (var y)])))
- check "double signed zero distinct" (not (same (key state False [] T.Nothing (T.XEDouble 0.0)) (key state False [] T.Nothing (T.XEDouble (-0.0)))))
- check "string token boundary exact" (not (same (key state False [] T.Nothing (T.XEString "apply")) (key state False [] T.Nothing (T.XEString "applylocal"))))
+ check "case binders alpha equivalence" (same (key state False [a] T.Nothing (IR.CCase (var a) T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern (T.Just x)) (var x)])) (key state False [b] T.Nothing (IR.CCase (var b) T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern (T.Just y)) (var y)])))
+ check "double signed zero distinct" (not (same (key state False [] T.Nothing (IR.CDouble 0.0)) (key state False [] T.Nothing (IR.CDouble (-0.0)))))
+ check "string token boundary exact" (not (same (key state False [] T.Nothing (IR.CString "apply")) (key state False [] T.Nothing (IR.CString "applylocal"))))
  check "global identity same hint differs" (not (same (key state False [] T.Nothing (var a)) (key state False [] T.Nothing (var b))))
  check "primitive identities differ" (not (same (key state False [] T.Nothing (prim T.PAddInt)) (key state False [] T.Nothing (prim T.PSubInt))))
- check "local let alpha equivalence" (same (key state False [a] T.Nothing (T.XELet x (var a) (var x))) (key state False [b] T.Nothing (T.XELet y (var b) (var y))))
- check "bound worker refused" (case key workers False [a] T.Nothing (T.XELet f (var a) (var f)) of { T.Nothing -> True; _ -> False })
+ check "local let alpha equivalence" (same (key state False [a] T.Nothing (IR.CLet x IR.RepPtr (var a) (var x))) (key state False [b] T.Nothing (IR.CLet y IR.RepPtr (var b) (var y))))
+ check "bound worker refused" (case key workers False [a] T.Nothing (IR.CLet f IR.RepPtr (var a) (var f)) of { T.Nothing -> True; _ -> False })
  check "worker argument refused" (case key workers False [] (T.Just f) (var f) of { T.Nothing -> True; _ -> False })
- check "recursive group refused" (case key state False [] T.Nothing (T.XELetRec [(a,var a)] (var a)) of { T.Nothing -> True; _ -> False })
- check "ignored pattern field differs" (not (same (key state False [a] T.Nothing (T.XECase (var a) [T.XErasedAlternative (T.XDefaultPattern T.Nothing) (T.XEInt 1)])) (key state False [a] T.Nothing (T.XECase (var a) [T.XErasedAlternative (T.XDefaultPattern (T.Just x)) (T.XEInt 1)]))))
- check "branch order differs" (not (same (key state False [a] T.Nothing (T.XECase (var a) [T.XErasedAlternative (T.XConstructorPattern "A" []) (T.XEInt 1),T.XErasedAlternative (T.XConstructorPattern "B" []) (T.XEInt 2)])) (key state False [a] T.Nothing (T.XECase (var a) [T.XErasedAlternative (T.XConstructorPattern "B" []) (T.XEInt 2),T.XErasedAlternative (T.XConstructorPattern "A" []) (T.XEInt 1)]))))
+ check "recursive group refused" (case key state False [] T.Nothing (IR.CLetRec [(a,IR.RepPtr,var a)] (var a)) of { T.Nothing -> True; _ -> False })
+ check "ignored pattern field differs" (not (same (key state False [a] T.Nothing (IR.CCase (var a) T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern T.Nothing) (IR.CInt 1)])) (key state False [a] T.Nothing (IR.CCase (var a) T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern (T.Just x)) (IR.CInt 1)]))))
+ check "branch order differs" (not (same (key state False [a] T.Nothing (IR.CCase (var a) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "A" []) (IR.CInt 1),IR.CoreAlt (T.XConstructorPattern "B" []) (IR.CInt 2)])) (key state False [a] T.Nothing (IR.CCase (var a) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern "B" []) (IR.CInt 2),IR.CoreAlt (T.XConstructorPattern "A" []) (IR.CInt 1)]))))
  if maybe True (`elem` ["reuses completed callback", "one definition per distinct key"]) selected
   then do
    case B.runBuild (do { one <- C.callbackWithClear False [a] T.Nothing (var a); two <- C.callbackWithClear False [b] T.Nothing (var b); three <- C.callbackWithClear True [b] T.Nothing (var b); B.cgPure (one,two,three) }) state of
@@ -120,12 +121,12 @@ main = do
      graph = M.fromList O.compareName
        [(a,unary (use b)), (b,unary (branch (var x) (use a) action)),
         (f,unary (use g)), (g,unary (branch action (use f) (var x))),
-        (n 70,unary (T.XELet y action (use g))), (n 80,unary (prim T.PIOReturn))]
+        (n 70,unary (IR.CLet y IR.RepPtr action (use g))), (n 80,unary (prim T.PIOReturn))]
      namesEqual expected actual = S.eqList O.eqName (Set.toList (Set.fromList O.compareName expected)) (Set.toList actual)
      targets = M.fromList O.compareName [(f,unary (var x)),(g,binary (var x))]
      escaping = C.escapingWorkers targets Set.empty
      ordinary = B.withFunctions targets state
-     branches = branch (var x) (T.XEInt 42) (use f)
+     branches = branch (var x) (IR.CInt 42) (use f)
  check "kernel anchors reach whole cycle" (namesEqual [a,b] (K.anchoredWorkers graph))
  check "kernel anchors match per-root traversal"
    (all (\name -> Set.member O.compareName name (K.anchoredWorkers graph) == K.anchored graph Set.empty name) (M.keys graph))
@@ -133,7 +134,7 @@ main = do
    (namesEqual [] (escaping (app (var f) (app (app (var g) (var x)) (var y)))))
  check "partial nested workers retain closure" (namesEqual [g] (escaping (app (var f) (use g))))
  check "escaping and oversaturated workers retain closures"
-   (namesEqual [f,g] (escaping (T.XEAbs y (app (app (var f) (var g)) (var y)))))
+   (namesEqual [f,g] (escaping (lam y (app (app (var f) (var g)) (var y)))))
  check "branched peer tail transfer" (C.hasBranchTailTransfer ordinary g 1 branches)
  check "self or different ABI keeps inline choice"
    (not (C.hasBranchTailTransfer ordinary f 1 branches || C.hasBranchTailTransfer ordinary g 2 branches))

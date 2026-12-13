@@ -23,6 +23,7 @@ module Bootstrap.Constraint where {
   import qualified Bootstrap.Dependency as Dependency;
   import qualified Bootstrap.X.Syntax as X;
   import qualified Bootstrap.X.Type as T;
+  import qualified Bootstrap.RuntimeIR as IR;
   -- The writer keeps solver work in reverse dependency order. A case barrier
   -- carries a sealed descriptor list before any alternative body is generated.
   data Generation = Generation Graph ([] ((,) Int Int)) ([] SolveStep);
@@ -2324,59 +2325,64 @@ module Bootstrap.Constraint where {
       Solver.finishNormalized solved
     };
   eraseEvidence evidence typed = case IM.lookup (generalization typed) evidence of {
-    Nothing -> XEEvidenceHole (generalization typed); Just proof -> X.erase proof
+    Nothing -> IR.CHole (generalization typed); Just proof -> X.erase proof
   };
   eraseSource typed = eraseSourceWith IM.empty typed;
-  eraseSourceWith :: IntMap XTerm -> Typed -> XErased;
+  eraseSourceWith :: IntMap XTerm -> Typed -> IR.CoreExpr;
   eraseSourceWith evidence typed = let {
     erase current = case current of {
       FWithGivens _ body -> erase body;
-      FVariable name _ -> XEVar name;
-      FDeclaredVariable name _ _ -> XEVar name;
-      FLambda name _ body _ -> XEAbs name (eraseSourceWith evidence body);
-      FBindDictionaries args body _ -> foldr (\((,) n _) b -> XEAbs n b) (eraseSourceWith evidence body) args;
-      FApply a b _ _ -> XEApp (eraseSourceWith evidence a) (eraseSourceWith evidence b);
-      FApplyVariable f _ argument _ -> XEApp (XEVar f) (eraseSourceWith evidence argument);
-      FApplyDictionaries f _ arguments -> foldl (\value name -> XEApp value (XEVar name))
-        (XEVar f) arguments;
-      FApplyGroundDictionaries f _ arguments -> foldl (\function ((,) argument _) ->
-        XEApp function (eraseSourceWith evidence argument)) (XEVar f) arguments;
-      FApplyPrimitive primitive _ arguments -> foldl (\function operand -> XEApp function (case operand of {
+      FVariable name _ -> IR.CVar name;
+      FDeclaredVariable name _ _ -> IR.CVar name;
+      FLambda name _ body _ -> IR.CLam name IR.RepPtr (eraseSourceWith evidence body);
+      FBindDictionaries args body _ ->
+        foldr (\((,) n _) acc -> IR.CLam n IR.RepPtr acc) (eraseSourceWith evidence body) args;
+      FApply a b _ _ -> IR.mkErasedApp (eraseSourceWith evidence a) (eraseSourceWith evidence b);
+      FApplyVariable f _ argument _ -> IR.mkErasedApp (IR.CVar f) (eraseSourceWith evidence argument);
+      FApplyDictionaries f _ arguments -> IR.mkApp (IR.CVar f) (map IR.CVar arguments);
+      FApplyGroundDictionaries f _ arguments ->
+        IR.mkApp (IR.CVar f) (map (\((,) argument _) -> eraseSourceWith evidence argument) arguments);
+      FApplyPrimitive primitive _ arguments -> foldl (\function operand -> IR.mkErasedApp function (case operand of {
         PrimitiveUse argument _ -> eraseSourceWith evidence argument;
         ClosedPrimitiveForm current -> erase current
-      })) (XEPrimitive primitive) arguments;
+      })) (IR.CPrim primitive) arguments;
       FPrimitiveStringConversion primitive selector _ dictionary _ text ->
-        XEApp (XEPrimitive primitive) (XEApp (XEApp (XEVar selector) (eraseSourceWith evidence dictionary))
-          (XEApp (XEPrimitive PTextToChars) (XEString text)));
+        IR.mkErasedApp (IR.CPrim primitive)
+          (IR.CApp (IR.CApp (IR.CVar selector) (eraseSourceWith evidence dictionary))
+             (IR.CApp (IR.CPrim PTextToChars) (IR.CString text)));
       FIntStringCalls operator worker value _ _ arms fallback _ -> let {
         use = eraseSourceWith evidence value;
-        arm (StringCallArm key text argument _ _) rest = XEApp (XEApp (XEApp (XEPrimitive PIfThenElse)
-          (XEApp (XEApp (XEPrimitive PEqInt) use) (XEInt key)))
-          (XEApp (XEApp (XEVar operator) (eraseSourceWith evidence argument)) (XEString text))) rest
-      } in XELet operator (eraseSourceWith evidence worker) (foldr arm (eraseSourceWith evidence fallback) arms);
-      FBinding name a b _ -> XELet name (eraseSourceWith evidence a) (eraseSourceWith evidence b);
-      FCoercion name _ _ -> XEAbs name (XEVar name);
-      FIntegerLiteral n -> XEInt n;
-      FDoubleLiteral n -> XEDouble n;
-      FBooleanLiteral b -> XEBool b;
-      FStringLiteral text -> XEString text;
-      FPrimitive p _ -> XEPrimitive p;
-      FConstructor constructor _ -> XEConstructor constructor;
+        arm (StringCallArm key text argument _ _) rest =
+          IR.CApp
+            (IR.CApp
+               (IR.CApp (IR.CPrim PIfThenElse)
+                  (IR.CApp (IR.CApp (IR.CPrim PEqInt) use) (IR.CInt key)))
+               (IR.CApp (IR.CApp (IR.CVar operator) (eraseSourceWith evidence argument)) (IR.CString text)))
+            rest
+      } in IR.CLet operator IR.RepPtr (eraseSourceWith evidence worker) (foldr arm (eraseSourceWith evidence fallback) arms);
+      FBinding name a b _ -> IR.CLet name IR.RepPtr (eraseSourceWith evidence a) (eraseSourceWith evidence b);
+      FCoercion name _ _ -> IR.CLam name IR.RepPtr (IR.CVar name);
+      FIntegerLiteral n -> IR.CInt n;
+      FDoubleLiteral n -> IR.CDouble n;
+      FBooleanLiteral b -> IR.CBool b;
+      FStringLiteral text -> IR.CString text;
+      FPrimitive p _ -> IR.CPrim p;
+      FConstructor constructor _ -> IR.CCon constructor;
       FMatch scrutinee _ branches ->
-        XECase (eraseSourceWith evidence scrutinee)
+        IR.mkCaseFromAlts (eraseSourceWith evidence scrutinee) IR.RepPtr
           (map
              (\branch ->
                 case branch of {
                   Branch pattern body _ ->
-                    XErasedAlternative pattern (eraseSourceWith evidence body)
+                    IR.CoreAlt pattern (eraseSourceWith evidence body)
                 })
              branches);
       FRecursive definitions body _ ->
-        XELetRec
+        IR.mkLetRec
           (map
              (\definition ->
                 case definition of {
-                  RecursiveDefinition name _ rhs _ _ -> (,) name (eraseSourceWith evidence rhs)
+                  RecursiveDefinition name _ rhs _ _ -> (,,) name IR.RepPtr (eraseSourceWith evidence rhs)
                 })
              definitions)
           (eraseSourceWith evidence body);

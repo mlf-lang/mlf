@@ -72,6 +72,7 @@ import qualified Bootstrap.Primitive as Primitives
 import qualified Bootstrap.Std as Std
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Module as Modules
+import qualified Bootstrap.RuntimeIR as IR
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.Set as S
 import qualified MLF.Host.Base as H
@@ -933,11 +934,13 @@ integerReductionChecks = do
       callback = T.XName 2 "callback"
       worker = T.XName 3 "worker"
       supplied = T.XName 4 "supplied"
-      add a b = T.XEApp (T.XEApp (T.XEPrimitive T.PAddInt) a) b
+      lam n = IR.mkLam [(n, IR.RepPtr)]
+      app = IR.mkErasedApp
+      add a b = app (app (IR.CPrim T.PAddInt) a) b
       leaf i n = let arg = T.XName i "arg" in
-        T.XELet arg (add (T.XEVar base) (T.XEInt n)) (T.XEApp (T.XEVar callback) (T.XEVar arg))
-      term values = T.XELet worker (T.XEAbs base (T.XEAbs callback (foldr1 add (zipWith leaf [10..] values))))
-        (T.XEAbs supplied (T.XEApp (T.XEApp (T.XEVar worker) (T.XEInt 91)) (T.XEVar supplied)))
+        IR.CLet arg IR.RepPtr (add (IR.CVar base) (IR.CInt n)) (app (IR.CVar callback) (IR.CVar arg))
+      term values = IR.CLet worker IR.RepPtr (lam base (lam callback (foldr1 add (zipWith leaf [10..] values))))
+        (lam supplied (app (app (IR.CVar worker) (IR.CInt 91)) (IR.CVar supplied)))
   forM_ [(True,[8,6..(-6)]), (False,[0..6]), (False,[0,1,2,3,4,5,6,9]),
          (False,[4611686018427387897..4611686018427387904])] $ \(loop,values) ->
     case Codegen.generate M.empty (term values) of
@@ -950,13 +953,13 @@ integerReductionChecks = do
           ("call ptr @mlf_force(ptr %" `isInfixOf` ir)
   let boxedLeaf i (tag,n) =
         let field = T.XName i "field"
-        in T.XECase (T.XEVar base) [T.XErasedAlternative (T.XConstructorPattern tag [T.Just field])
-             (T.XEApp (T.XEVar callback) (add (T.XEVar field) (T.XEInt n)))]
-      boxedTerm tags = T.XELet worker
-        (T.XEAbs base (T.XEAbs callback (foldr1 add (zipWith boxedLeaf [10..] (zip tags [0..])))))
-        (T.XEAbs supplied (T.XEApp
-          (T.XEApp (T.XEVar worker) (T.XEApp (T.XEConstructor "Box") (T.XEInt 91)))
-          (T.XEVar supplied)))
+        in IR.CCase (IR.CVar base) T.Nothing IR.RepPtr [IR.CoreAlt (T.XConstructorPattern tag [T.Just field])
+             (app (IR.CVar callback) (add (IR.CVar field) (IR.CInt n)))]
+      boxedTerm tags = IR.CLet worker IR.RepPtr
+        (lam base (lam callback (foldr1 add (zipWith boxedLeaf [10..] (zip tags [0..])))))
+        (lam supplied (app
+          (app (IR.CVar worker) (app (IR.CCon "Box") (IR.CInt 91)))
+          (IR.CVar supplied)))
       constructors = M.fromList H.v_compareString [("Box",(0,1)),("Other",(1,1))]
   forM_ [(True,replicate 8 "Box"),(False,"Other":replicate 7 "Box")] $ \(loop,tags) ->
     case Codegen.generate constructors (boxedTerm tags) of
@@ -2458,11 +2461,11 @@ liveDeclarationSpineChecks = do
   let dependency = T.XName 1 "dependency"
       first = T.XName 2 "first"
       second = T.XName 3 "second"
-      definitions = [(first, T.XEVar second), (second, T.XEVar dependency)]
-      linked entry = T.XELet dependency (T.XEInt 42) (T.XELetRec definitions entry)
+      definitions = [(first, IR.RepPtr, IR.CVar second), (second, IR.RepPtr, IR.CVar dependency)]
+      linked entry = IR.CLet dependency IR.RepPtr (IR.CInt 42) (IR.CLetRec definitions entry)
       trim = fst . Optimize.liveDeclarationSpine
-      unit = T.XEConstructor "()"
-      entry = linked (T.XEVar first)
+      unit = IR.CCon "()"
+      entry = linked (IR.CVar first)
   check "dead recursive groups release their outer dependencies" True
     (X.equalErased unit (trim (linked unit)))
   check "a reachable recursive group retains its outer dependencies" True
@@ -2473,16 +2476,16 @@ liveDeclarationSpineChecks = do
 -- callbacks should queue each substitution and materialize the spine once.
 continuationPipelineChecks = do
   let n i = T.XName i "callback"
-      v i = T.XEVar (n i)
-      app = T.XEApp
-      prim op = foldl app (T.XEPrimitive op)
-      lambda i = T.XEAbs (n i)
-      int = T.XEInt
+      v i = IR.CVar (n i)
+      app = IR.mkErasedApp
+      prim op = foldl app (IR.CPrim op)
+      lambda i = IR.mkLam [(n i, IR.RepPtr)]
+      int = IR.CInt
       depth = 12
       field = 100
       finish = 0
       step i = lambda (20+i) (foldl app (v field) [int i,v (i-1),v (20+i)])
-      pipeline input = foldr (\i -> T.XELet (n i) (step i)) (app (v depth) (int input)) [1..depth]
+      pipeline input = foldr (\i -> IR.CLet (n i) IR.RepPtr (step i)) (app (v depth) (int input)) [1..depth]
       (pending,batchedSeed) = Optimize.runFresh (Optimize.passPendingFor True (pipeline 0)) 200
       Optimize.PendingBody _ replacements _ _ = pending
       (ordinary,ordinarySeed) = Optimize.runFresh (Optimize.passRaw (pipeline 0)) 200
@@ -2495,7 +2498,7 @@ continuationPipelineChecks = do
   let reader = lambda 101 (lambda 102 (lambda 103 (prim T.PIfThenElse
                  [prim T.PLtInt [v 103,v 101],prim T.PSubInt [int 0,v 101],
                   app (v 102) (prim T.PSubInt [v 103,v 101])])))
-      closed input = T.XELet (n field) reader (T.XELet (n finish) (lambda 104 (v 104)) (pipeline input))
+      closed input = IR.CLet (n field) IR.RepPtr reader (IR.CLet (n finish) IR.RepPtr (lambda 104 (v 104)) (pipeline input))
   forM_ [(-1,-depth),(depth,1-depth),(depth*(depth+1) `div` 2 + 5,5)] $ \(input,expected) ->
     forM_ [closed input,Optimize.optimizeChecked (closed input)] $ \term ->
       case Runtime.integer (Runtime.evaluate env (Runtime.REnv M.empty) term) of
@@ -2507,10 +2510,11 @@ continuationPipelineChecks = do
 -- all substitutions to a single walk of the caller.
 constructorSubstitutionChecks = do
   let name i = T.XName i "same hint"
-      var i = T.XEVar (name i)
-      ctor i = T.XEApp (T.XEConstructor "Record") (var (100+i))
-      pair x y = T.XEApp (T.XEApp (T.XEConstructor "Pair") x) y
-      spine size = foldr (\i -> T.XELet (name i) (ctor i))
+      var i = IR.CVar (name i)
+      app = IR.mkErasedApp
+      ctor i = app (IR.CCon "Record") (var (100+i))
+      pair x y = app (app (IR.CCon "Pair") x) y
+      spine size = foldr (\i -> IR.CLet (name i) IR.RepPtr (ctor i))
         (foldr1 pair [var i | i <- [1..size]]) [1..size]
       test term =
         let (pending,seed) = Optimize.runFresh (Optimize.passPendingFor True term) 300
@@ -2523,43 +2527,43 @@ constructorSubstitutionChecks = do
              counts materialized == counts ordinary)
   forM_ [1,4,32] $ \size ->
     check "deferred constructors preserve ordinary substitution" (size,True) (test (spine size))
-  let linked = foldr (\i -> T.XELet (name i) (T.XEApp (T.XEConstructor "Wrap") (var (i-1))))
+  let linked = foldr (\i -> IR.CLet (name i) IR.RepPtr (app (IR.CCon "Wrap") (var (i-1))))
                  (var 32) [1..32]
   check "deferred RHSs expand earlier constructor values" (32,True) (test linked)
   let value = ctor 1
-      unused = T.XELet (name 1) value (T.XEInt 0)
-      repeated = T.XELet (name 1) value (pair (var 1) (var 1))
-      nonAtom = T.XELet (name 1) (T.XEApp (T.XEConstructor "Record") (T.XEApp (var 100) (var 101))) (var 1)
+      unused = IR.CLet (name 1) IR.RepPtr value (IR.CInt 0)
+      repeated = IR.CLet (name 1) IR.RepPtr value (pair (var 1) (var 1))
+      nonAtom = IR.CLet (name 1) IR.RepPtr (app (IR.CCon "Record") (app (var 100) (var 101))) (var 1)
   forM_ [unused,repeated,nonAtom] $ \term ->
     check "constructor fallback retains ordinary multiplicity and effects" (0,True) (test term)
 
   -- Dead declarations between queued substitutions still normalize their RHS.
   -- Inlining the RHS callback consumes a fresh identity before the dead let drops.
-  let callback = T.XEAbs (name 220) (var 220)
-      deadRhs = T.XELet (name 221) callback (T.XEApp (var 222) (var 221))
-      interrupted = T.XELet (name 5) (ctor 5)
-        (T.XELet (name 210) deadRhs (T.XELet (name 6) (ctor 6) (pair (var 5) (var 6))))
+  let callback = IR.CLam (name 220) IR.RepPtr (var 220)
+      deadRhs = IR.CLet (name 221) IR.RepPtr callback (app (var 222) (var 221))
+      interrupted = IR.CLet (name 5) IR.RepPtr (ctor 5)
+        (IR.CLet (name 210) IR.RepPtr deadRhs (IR.CLet (name 6) IR.RepPtr (ctor 6) (pair (var 5) (var 6))))
   check "unused declarations preserve queued substitutions and fresh order"
     (2,True) (test interrupted)
   -- Losing a pending queue is harmless for an isolated dead let, so verify
   -- both preservation above and the binding's removal when the tail is one variable.
   check "unused normalized RHS leaves a variable continuation"
-    (0,True) (test (T.XELet (name 210) deadRhs (var 211)))
+    (0,True) (test (IR.CLet (name 210) IR.RepPtr deadRhs (var 211)))
 
 -- A bound IO action used by a single continuation keeps its unique binders.
 -- Other bind shapes, aliases which could be captured, and multiple uses take
 -- the ordinary path.
 singleActionChecks = do
   let name i = T.XName i "same hint"
-      var = T.XEVar . name
-      prim p = foldl T.XEApp (T.XEPrimitive p)
-      bind p action i body = prim p [action,T.XEAbs (name i) body]
-      readCell i = prim T.PReadIntArray [var i,T.XEInt 0]
-      writeCell i x = prim T.PWriteIntArray [var i,T.XEInt 0,x]
+      var = IR.CVar . name
+      prim p = foldl IR.mkErasedApp (IR.CPrim p)
+      bind p action i body = prim p [action,IR.CLam (name i) IR.RepPtr body]
+      readCell i = prim T.PReadIntArray [var i,IR.CInt 0]
+      writeCell i x = prim T.PWriteIntArray [var i,IR.CInt 0,x]
       value = bind T.PIOBind (readCell 90) 10 (writeCell 91 (var 10))
-      first = writeCell 90 (T.XEInt 3)
+      first = writeCell 90 (IR.CInt 3)
       body = bind T.PIOBind first 20 (var 1)
-      term = T.XELet (name 1) value body
+      term = IR.CLet (name 1) IR.RepPtr value body
       normalize input = let (tree,seed) = Optimize.runFresh (Optimize.passPendingFor True input) 300
                         in (Optimize.useTerm (Optimize.materializePending tree),seed)
       (moved,seed) = normalize term
@@ -2571,8 +2575,8 @@ singleActionChecks = do
     (X.equalErased moved (bind T.PIOBind first 20 value))
   check "moving the action consumes no fresh identity" 300 seed
   let shared = bind T.PIOBind (var 1) 20 (var 1)
-      (same,actualSeed) = normalize (T.XELet (name 1) value shared)
-      (ordinary,wantSeed) = Optimize.runFresh (Optimize.passRaw (T.XELet (name 1) value shared)) 300
+      (same,actualSeed) = normalize (IR.CLet (name 1) IR.RepPtr value shared)
+      (ordinary,wantSeed) = Optimize.runFresh (Optimize.passRaw (IR.CLet (name 1) IR.RepPtr value shared)) 300
   check "repeated execution keeps the ordinary action sharing decision" True
     (X.equalErased same (Optimize.useTerm ordinary) && actualSeed == wantSeed)
   forM_ [(value,bind T.PSTBind first 20 (var 1)),
@@ -2587,21 +2591,21 @@ singleActionChecks = do
 -- repeated open-term identities and transitive captures through static workers.
 lambdaCaptureChecks = do
   let name i = T.XName i "same hint"
-      var = T.XEVar . name
-      app = T.XEApp
-      lam i = T.XEAbs (name i)
+      var = IR.CVar . name
+      app = IR.mkErasedApp
+      lam i = IR.mkLam [(name i, IR.RepPtr)]
       ids = map Optimize.nameId . S.toList
       fields = T.XConstructorPattern "Pair" [T.Just (name 12),T.Nothing]
-      arm = T.XErasedAlternative fields
-      recursion = T.XELetRec [(name 7,lam 8 (app (var 7) (var 90)))] (var 7)
-      shadowed = T.XELet (name 9) (var 93)
-        (T.XECase (var 9) [arm (app (var 12) (lam 2 (app (var 9) (var 91))))])
+      arm = IR.CoreAlt fields
+      recursion = IR.CLetRec [(name 7, IR.RepPtr, lam 8 (app (var 7) (var 90)))] (var 7)
+      shadowed = IR.CLet (name 9) IR.RepPtr (var 93)
+        (IR.CCase (var 9) T.Nothing IR.RepPtr [arm (app (var 12) (lam 2 (app (var 9) (var 91))))])
       tree = lam 1 (app (app recursion shadowed) (lam 2 (app (var 2) (var 94))))
       worker = Analysis.WorkerFunction [name 200] (var 90) [name 1,name 95] S.empty (Analysis.EntryDemand [] False)
       workers = M.singleton (name 90) worker
       summaries = Analysis.lambdaFreeTable tree
       bodies term = case term of
-        T.XEAbs n b -> (n,b) : bodies b
+        IR.CLam n _ b -> (n, b) : bodies b
         _ -> concatMap bodies (Analysis.children term)
   forM_ (bodies tree) $ \(binder,body) ->
     check "indexed lexical captures agree with worker expansion and lexical scope"
@@ -2614,31 +2618,32 @@ lambdaCaptureChecks = do
       table = Analysis.lambdaFreeTable chain
   check "all deep callback bodies retain a lexical summary" depth (M.size table)
   check "deep lambda captures only the external name" [99999]
-    (case chain of T.XEAbs n b -> ids (Analysis.lambdaNeeded M.empty table n b); _ -> [])
+    (case chain of IR.CLam n _ b -> ids (Analysis.lambdaNeeded M.empty table n b); _ -> [])
 
 letEntryChecks = do
   let name i = T.XName i "same"
-      var = T.XEVar . name
-      prim p args = foldl T.XEApp (T.XEPrimitive p) args
-      bind i = T.XELet (name i)
+      var = IR.CVar . name
+      app = IR.mkErasedApp
+      prim p args = foldl app (IR.CPrim p) args
+      bind i = IR.CLet (name i) IR.RepPtr
       pair a b = prim T.PAddInt [a,b]
       divide a b = prim T.PQuotInt [a,b]
       worker = Analysis.WorkerFunction [name 7] (var 7) [name 2] S.empty
         (Analysis.EntryDemand [name 2,name 7] False)
       workers = M.singleton (name 99) worker
       rhs = [var 1,var 2,pair (var 4) (var 1),divide (var 1) (var 3),
-             T.XEApp (var 99) (var 1),T.XEAbs (name 1) (var 1)]
+             app (var 99) (var 1),IR.CLam (name 1) IR.RepPtr (var 1)]
       ends = [pair (var 1) (pair (var 2) (var 4)),pair (var 2) (var 1),
-              T.XEApp (var 99) (var 1),T.XEApp (var 11) (var 2),
-              T.XECase (var 1) [T.XErasedAlternative (T.XDefaultPattern (T.Just (name 2))) (var 2)],
-              T.XECase (var 2) [],T.XELetRec [(name 1,var 1)] (var 1)]
+              app (var 99) (var 1),app (var 11) (var 2),
+              IR.CCase (var 1) T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern (T.Just (name 2))) (var 2)],
+              IR.CCase (var 2) T.Nothing IR.RepPtr [],IR.CLetRec [(name 1, IR.RepPtr, var 1)] (var 1)]
       prefix d = (map Optimize.nameId (Analysis.demandNames d), Analysis.demandComplete d)
       verify term (Analysis.LetDemands entry rest) = do
         check "lexical let summary preserves first-force order and barriers"
           (prefix (Analysis.entryDemand workers M.empty term)) (prefix entry)
         case (term,rest) of
-          (T.XELet _ _ body,T.Just next) -> verify body next
-          (T.XELet _ _ _,_) -> fail "missing lexical let suffix"
+          (IR.CLet _ _ _ body,T.Just next) -> verify body next
+          (IR.CLet _ _ _ _,_) -> fail "missing lexical let suffix"
           (_,T.Nothing) -> pure ()
           _ -> fail "unexpected lexical let suffix"
   forM_ [bind 1 a (bind inner b end) | a <- rhs, b <- rhs, inner <- [1,2,99], end <- ends] $
@@ -2652,19 +2657,19 @@ recursiveArgumentChecks = do
     T.Right ok -> pure ok
     T.Left why -> fail (H.unpack why)
   let name i = T.XName i "same"
-      var = T.XEVar . name
-      call = foldl T.XEApp
-      choose a b = call (T.XEPrimitive T.PIfThenElse) [T.XEBool True,a,b]
+      var = IR.CVar . name
+      call = foldl IR.mkErasedApp
+      choose a b = call (IR.CPrim T.PIfThenElse) [IR.CBool True,a,b]
       first = [10..25]
       second = [30..45]
-      binding f args body = (name f,foldr (T.XEAbs . name) body args)
+      binding f args body = (name f, IR.RepPtr, IR.mkLam [(name a, IR.RepPtr) | a <- args] body)
       group passed enter =
-        T.XELetRec [binding 1 first (call (var 2) passed),
-                    binding 2 second (choose (call (T.XEPrimitive T.PSubInt) [var 45,var 30])
+        IR.CLetRec [binding 1 first (call (var 2) passed),
+                    binding 2 second (choose (call (IR.CPrim T.PSubInt) [var 45,var 30])
                                              (call (var 1) (map var second)))] enter
       external = call (var 1) (replicate 16 (var 3))
       run t = Runtime.integer (Runtime.evaluate env (Runtime.REnv M.empty)
-                    (T.XELet (name 3) (T.XEInt 7) (T.XELet (name 4) (T.XEInt 11) t)))
+                    (IR.CLet (name 3) IR.RepPtr (IR.CInt 7) (IR.CLet (name 4) IR.RepPtr (IR.CInt 11) t)))
   forM_ [(map var first,external,0),
          (map var (init first) ++ [var 4],external,4)] $
     \(passed,entry,expected) -> do
@@ -2675,17 +2680,15 @@ recursiveArgumentChecks = do
 
 conditionalConstructorChecks = do
   let name = T.XName 17 "flag"
-      cond = T.XEVar name
-      choose a b = foldl T.XEApp (T.XEPrimitive T.PIfThenElse) [cond,a,b]
-      term = T.XECase (choose (T.XEConstructor "A") (T.XEConstructor "B"))
-               [T.XErasedAlternative (T.XConstructorPattern n []) (T.XEInt i) | (n,i) <- [("A",1),("B",2)]]
-      reduced = Core.optimizeCore IntSet.empty (Core.fromErased term)
+      cond = IR.CVar name
+      choose a b = foldl IR.mkErasedApp (IR.CPrim T.PIfThenElse) [cond,a,b]
+      term = IR.CCase (choose (IR.CCon "A") (IR.CCon "B")) T.Nothing IR.RepPtr
+               [IR.CoreAlt (T.XConstructorPattern n []) (IR.CInt i) | (n,i) <- [("A",1),("B",2)]]
+      reduced = Core.optimizeCore IntSet.empty term
   check "CoreLint passes after conditional constructor case-of-case" True
     (case Core.coreLint reduced of { T.Right () -> True; _ -> False })
-  case Core.toErasedMaybe reduced of
-    T.Just folded -> check "indexed constructor arms preserve the runtime condition" True
-      (X.equalErased folded (choose (T.XEInt 1) (T.XEInt 2)))
-    _ -> fail "conditional constructor fold missed Core case-of-case"
+  check "indexed constructor arms preserve the runtime condition" True
+    (X.equalErased reduced (choose (IR.CInt 1) (IR.CInt 2)))
 
 longDemandChainChecks = do
   let n = 4000
@@ -2722,15 +2725,15 @@ longDemandChainChecks = do
 -- a binary tree even when the program takes only one path at run time.
 sharedFunctionDiamondChecks = do
   let n i = T.XName i "same"
-      v i = T.XEVar (n i)
-      app = T.XEApp
+      v i = IR.CVar (n i)
+      app = IR.mkErasedApp
       call f a b = app (app f a) b
-      fun i body = T.XEAbs (n i) (T.XEAbs (n (i+1)) (body (v i) (v (i+1))))
+      fun i body = IR.mkLam [(n i, IR.RepPtr), (n (i+1), IR.RepPtr)] (body (v i) (v (i+1)))
       root = fun 1 (\_ x -> x)
       layer i = let left = 10*i; right = left+3; join = left+6
                     previous = if i == 1 then 0 else join-10
-                    branch op flag x = call (T.XEPrimitive op) (call (v previous) flag x) (T.XEInt i)
-                    choose flag x = app (call (T.XEPrimitive T.PIfThenElse) flag (call (v left) flag x))
+                    branch op flag x = call (IR.CPrim op) (call (v previous) flag x) (IR.CInt i)
+                    choose flag x = app (call (IR.CPrim T.PIfThenElse) flag (call (v left) flag x))
                                         (call (v right) flag x)
                 in [(n left,fun (left+1) (branch T.PAddInt)),
                     (n right,fun (right+1) (branch T.PSubInt)),(n join,fun (join+1) choose)]
@@ -2739,13 +2742,13 @@ sharedFunctionDiamondChecks = do
   env <- case Data.validateDeclarations [] of
     T.Right ok -> pure ok
     T.Left why -> fail (H.unpack why)
-  forM_ [uncurry T.XELet, \binding -> T.XELetRec [binding]] $ \bind -> do
+  forM_ [\(nm, rhs) -> IR.CLet nm IR.RepPtr rhs, \(nm, rhs) -> IR.CLetRec [(nm, IR.RepPtr, rhs)]] $ \bind -> do
     let original = source bind
         optimized = Optimize.optimizeChecked original
     check "shared functions retain bounded code size" True (Optimize.remainingSize (depth*100) optimized >= 0)
     forM_ [(True,62),(False,-48)] $ \(flag,expected) -> do
       let run term = Runtime.integer (Runtime.evaluate env (Runtime.REnv M.empty)
-                       (call term (T.XEBool flag) (T.XEInt 7)))
+                       (call term (IR.CBool flag) (IR.CInt 7)))
       forM_ [original,optimized] $ \term -> case run term of
         T.Right value -> check "shared function branch result" expected value
         T.Left why -> fail (H.unpack why)
@@ -2754,16 +2757,17 @@ deferredAliasSpineChecks :: IO ()
 deferredAliasSpineChecks = do
   let name i = T.XName i "binding"
       other i = T.XName i "shadowed"
-      var = T.XEVar . name
+      var = IR.CVar . name
+      app = IR.mkErasedApp
       roles = M.singleton (name 3) (Optimize.TranslatesBy 1)
-      leaf = T.XECase (var 4)
-        [T.XErasedAlternative (T.XConstructorPattern "Pair" [T.Just (other 3),T.Nothing])
-           (T.XEApp (var 3) (var 4))]
+      leaf = IR.CCase (var 4) T.Nothing IR.RepPtr
+        [IR.CoreAlt (T.XConstructorPattern "Pair" [T.Just (other 3),T.Nothing])
+           (app (var 3) (var 4))]
       wrap i rest = case i `mod` 4 of
-        0 -> T.XELet (name 4) (var 3) rest
-        1 -> T.XELetRec [(name 3,leaf),(other 3,var 4)] rest
-        2 -> T.XELet (other 3) (T.XEAbs (name 4) (T.XEApp (var 3) (var 4))) rest
-        _ -> T.XELet (name 4) (var 5) rest
+        0 -> IR.CLet (name 4) IR.RepPtr (var 3) rest
+        1 -> IR.CLetRec [(name 3, IR.RepPtr, leaf),(other 3, IR.RepPtr, var 4)] rest
+        2 -> IR.CLet (other 3) IR.RepPtr (IR.CLam (name 4) IR.RepPtr (app (var 3) (var 4))) rest
+        _ -> IR.CLet (name 4) IR.RepPtr (var 5) rest
       source width end = foldr wrap end [1..width]
       run old = Optimize.runFresh . (if old then Optimize.constructorApplications
                                        else Optimize.ownedConstructorApplications) roles
@@ -2790,21 +2794,28 @@ deferredAliasSpineChecks = do
 -- no separate @mlf.worker.*) and verifies all 4 PLDI-2017 CoreLint invariants.
 checkedFallthroughSharingChecks = do
   let name i = T.XName i "local"
-      var i = T.XEVar (name i)
-      prim op = foldl T.XEApp (T.XEPrimitive op)
+      var i = IR.CVar (name i)
+      app = IR.mkErasedApp
+      lam i = IR.mkLam [(name i, IR.RepPtr)]
+      prim op = foldl app (IR.CPrim op)
       choose t y n = prim T.PIfThenElse [t, y, n]
-      addOne v = prim T.PAddInt [v, T.XEInt 1]
+      addOne v = prim T.PAddInt [v, IR.CInt 1]
       pad v = iterate addOne v !! 12
       fallback binder arg =
-        T.XECase (T.XEInt 5) [T.XErasedAlternative (T.XDefaultPattern (T.Just (name binder)))
-          (prim T.PAddInt [var binder, pad arg])]
-      split outer inner first second = choose outer (choose inner (T.XEInt 42) first) second
-      rewrite term = Core.optimizeCore IntSet.empty (Core.fromErased term)
+        IR.CCase (IR.CInt 5) T.Nothing IR.RepPtr
+          [IR.CoreAlt (T.XDefaultPattern (T.Just (name binder)))
+            (prim T.PAddInt [var binder, pad arg])]
+      split outer inner first second = choose outer (choose inner (IR.CInt 42) first) second
+      rewrite term = Core.optimizeCore IntSet.empty term
       shared coreExpr = case coreExpr of
-        Core.CJoin Core.JoinPure j [] _
-          (Core.CApp (Core.CPrim T.PIfThenElse)
-            [_, Core.CApp (Core.CPrim T.PIfThenElse) [_, _, Core.CJump j1 []], Core.CJump j2 []]) ->
-          X.equalName j j1 && X.equalName j j2
+        IR.CJoin IR.JoinPure j [] _ body ->
+          case IR.applications body of
+            (IR.CPrim T.PIfThenElse, [_, yes, IR.CJump j2 []]) ->
+              case IR.applications yes of
+                (IR.CPrim T.PIfThenElse, [_, _, IR.CJump j1 []]) ->
+                  X.equalName j j1 && X.equalName j j2
+                _ -> False
+            _ -> False
         _ -> False
       yes = var 90
       no = var 91
@@ -2812,8 +2823,8 @@ checkedFallthroughSharingChecks = do
       different = split yes no (fallback 1 (var 7)) (fallback 2 (var 8))
       sameCore = rewrite same
       diffCore = rewrite different
-      negZeroCore = rewrite (split yes no (fallback 1 (prim T.PDoubleToBits [T.XEDouble 0.0]))
-                                          (fallback 2 (prim T.PDoubleToBits [T.XEDouble (-0.0)])))
+      negZeroCore = rewrite (split yes no (fallback 1 (prim T.PDoubleToBits [IR.CDouble 0.0]))
+                                          (fallback 2 (prim T.PDoubleToBits [IR.CDouble (-0.0)])))
   check "alpha-equivalent case binders share their failure body via CJoin" True (shared sameCore)
   check "CoreLint accepts shared fallthrough CJoin" True
     (case Core.coreLint sameCore of { T.Right () -> True; _ -> False })
@@ -2830,55 +2841,55 @@ checkedFallthroughSharingChecks = do
              in check (label ++ " (" ++ msg ++ ")") True (needle `isInfixOf` msg)
           T.Right () -> fail ("expected CoreLint failure for " ++ label)
   expectLintErr "CoreLint rejects escaping join point CVar" "CoreLint: escaping join point 900"
-    (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CVar j)))
+    (Core.coreLint (IR.CJoin IR.JoinPure j [] (IR.CInt 1) (IR.CVar j)))
   expectLintErr "CoreLint rejects non-tail jump under CLam" "CoreLint: non-tail jump to join point 900"
-    (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1)) (Core.CLam [p] (Core.CJump j []))))
+    (Core.coreLint (IR.CJoin IR.JoinPure j [] (IR.CInt 1) (IR.CLam p IR.RepPtr (IR.CJump j []))))
   expectLintErr "CoreLint rejects non-tail jump in scrutinee" "CoreLint: non-tail jump to join point 900"
-    (Core.coreLint (Core.CJoin Core.JoinPure j [] (Core.CLit (Core.LitInt 1))
-      (Core.CCase (Core.CJump j []) T.Nothing [Core.CoreAlt (T.XDefaultPattern T.Nothing) (Core.CLit (Core.LitInt 0))])))
+    (Core.coreLint (IR.CJoin IR.JoinPure j [] (IR.CInt 1)
+      (IR.CCase (IR.CJump j []) T.Nothing IR.RepPtr [IR.CoreAlt (T.XDefaultPattern T.Nothing) (IR.CInt 0)])))
   expectLintErr "CoreLint rejects arity mismatch at jump" "CoreLint: unsaturated or oversaturated jump 900"
-    (Core.coreLint (Core.CJoin Core.JoinPure j [(Core.RepPtr, p)] (Core.CVar p) (Core.CJump j [])))
+    (Core.coreLint (IR.CJoin IR.JoinPure j [(IR.RepPtr, p)] (IR.CVar p) (IR.CJump j [])))
   expectLintErr "CoreLint rejects unbound jump" "CoreLint: unbound join point 900"
-    (Core.coreLint (Core.CJump j []))
+    (Core.coreLint (IR.CJump j []))
   expectLintErr "CoreLint rejects JoinST in Pure context (P0-4)" "CoreLint: invalid joinrec context"
-    (Core.coreLint (Core.CJoinRec Core.JoinST [(j, [(Core.RepPtr, p)], Core.CJump j [Core.CVar p])] (Core.CJump j [Core.CLit (Core.LitInt 0)])))
+    (Core.coreLint (IR.CJoinRec IR.JoinST [(j, [(IR.RepPtr, p)], IR.CJump j [IR.CVar p])] (IR.CJump j [IR.CInt 0])))
   expectLintErr "CoreLint rejects JoinST inside unrun PSTBind in Pure context (P0-4)" "CoreLint: invalid joinrec context"
     (Core.coreLint
-      (Core.CApp (Core.CPrim T.PSTBind)
-        [ Core.CJoinRec Core.JoinST [(j, [(Core.RepPtr, p)], Core.CJump j [Core.CVar p])] (Core.CJump j [Core.CLit (Core.LitInt 0)]),
-          Core.CLam [x] (Core.CApp (Core.CPrim T.PSTReturn) [Core.CVar x])
+      (IR.mkApp (IR.CPrim T.PSTBind)
+        [ IR.CJoinRec IR.JoinST [(j, [(IR.RepPtr, p)], IR.CJump j [IR.CVar p])] (IR.CJump j [IR.CInt 0]),
+          IR.CLam x IR.RepPtr (IR.CApp (IR.CPrim T.PSTReturn) (IR.CVar x))
         ]))
   expectLintErr "CoreLint rejects JoinIO directly in Pure context (P0-3)" "CoreLint: invalid joinrec context"
-    (Core.coreLint (Core.CJoinRec Core.JoinIO [(j, [(Core.RepPtr, p)], Core.CJump j [Core.CVar p])] (Core.CJump j [Core.CLit (Core.LitInt 0)])))
+    (Core.coreLint (IR.CJoinRec IR.JoinIO [(j, [(IR.RepPtr, p)], IR.CJump j [IR.CVar p])] (IR.CJump j [IR.CInt 0])))
   expectLintErr "CoreLint rejects non-direct PIOBind continuation jumping to outer JoinIO (P0-6)" "CoreLint: non-tail jump to join point 900"
     (Core.coreLint
-      (Core.CApp (Core.CPrim T.PIOBind)
-        [ Core.CApp (Core.CPrim T.PNewByteArray) [Core.CLit (Core.LitInt 1), Core.CLit (Core.LitInt 0)],
-          Core.CLam [x]
-            (Core.CJoinRec Core.JoinIO
-              [(j, [(Core.RepPtr, p)],
-                Core.CApp (Core.CPrim T.PIOBind)
-                  [ Core.CJoin Core.JoinPure (name 903) []
-                      (Core.CApp (Core.CPrim T.PNewByteArray) [Core.CLit (Core.LitInt 1), Core.CLit (Core.LitInt 0)])
-                      (Core.CJump (name 903) []),
-                    Core.CLam [name 904] (Core.CJump j [Core.CVar p])
+      (IR.mkApp (IR.CPrim T.PIOBind)
+        [ IR.mkApp (IR.CPrim T.PNewByteArray) [IR.CInt 1, IR.CInt 0],
+          IR.CLam x IR.RepPtr
+            (IR.CJoinRec IR.JoinIO
+              [(j, [(IR.RepPtr, p)],
+                IR.mkApp (IR.CPrim T.PIOBind)
+                  [ IR.CJoin IR.JoinPure (name 903) []
+                      (IR.mkApp (IR.CPrim T.PNewByteArray) [IR.CInt 1, IR.CInt 0])
+                      (IR.CJump (name 903) []),
+                    IR.CLam (name 904) IR.RepPtr (IR.CJump j [IR.CVar p])
                   ])]
-              (Core.CJump j [Core.CLit (Core.LitInt 0)]))
+              (IR.CJump j [IR.CInt 0]))
         ]))
   -- Positive P0-4 / P0-6 / P1-1 CoreLint + Codegen (lint ON and production lint OFF) controls:
   let p04Prog =
-        T.XEAbs (name 910)
-          (T.XELetRec
-            [(name 911,
-              T.XEAbs (name 912)
-                (choose (prim T.PEqInt [var 912, T.XEInt 0])
+        lam 910
+          (IR.CLetRec
+            [(name 911, IR.RepPtr,
+              lam 912
+                (choose (prim T.PEqInt [var 912, IR.CInt 0])
                   (prim T.PSTReturn [var 912])
-                  (T.XEApp (var 911) (prim T.PSubInt [var 912, T.XEInt 1]))))]
+                  (app (var 911) (prim T.PSubInt [var 912, IR.CInt 1]))))]
             (prim T.PSTBind
-              [ T.XEApp (var 911) (var 910),
-                T.XEAbs (name 913) (prim T.PSTReturn [prim T.PAddInt [var 913, T.XEInt 1]])
+              [ app (var 911) (var 910),
+                lam 913 (prim T.PSTReturn [prim T.PAddInt [var 913, IR.CInt 1]])
               ]))
-      p04Core = Core.optimizeCore IntSet.empty (Core.fromErased p04Prog)
+      p04Core = Core.optimizeCore IntSet.empty p04Prog
   check "P0-4 unrun ST binder passes CoreLint without JoinST leak" True
     (case Core.coreLint p04Core of { T.Right () -> True; _ -> False })
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
@@ -2887,31 +2898,31 @@ checkedFallthroughSharingChecks = do
       T.Right ((,,,) _ chunks _ _) ->
         let ir = unlines (map H.unpack chunks)
          in check ("P0-4 (" ++ tag ++ ") emits no joinrec.st. outside runST") False ("joinrec.st." `isInfixOf` ir)
-  let mkBigByteArr v = prim T.PNewByteArray [T.XEInt 1, iterate addOne v !! 28]
+  let mkBigByteArr v = prim T.PNewByteArray [IR.CInt 1, iterate addOne v !! 28]
       p06Prog =
-        T.XEAbs (name 920)
+        lam 920
           (prim T.PIOBind
-            [ prim T.PNewByteArray [T.XEInt 1, T.XEInt 0],
-              T.XEAbs (name 921)
-                (T.XELetRec
-                  [(name 922,
-                    T.XEAbs (name 923)
-                      (choose (prim T.PEqInt [var 923, T.XEInt 0])
-                        (prim T.PIOReturn [T.XEInt 7])
+            [ prim T.PNewByteArray [IR.CInt 1, IR.CInt 0],
+              lam 921
+                (IR.CLetRec
+                  [(name 922, IR.RepPtr,
+                    lam 923
+                      (choose (prim T.PEqInt [var 923, IR.CInt 0])
+                        (prim T.PIOReturn [IR.CInt 7])
                         (prim T.PSeq
                           [ var 923,
                             prim T.PIOBind
-                              [ choose (prim T.PLtInt [var 923, T.XEInt 5])
-                                  (choose (prim T.PEqInt [var 923, T.XEInt 3])
-                                    (prim T.PNewByteArray [T.XEInt 1, T.XEInt 0])
+                              [ choose (prim T.PLtInt [var 923, IR.CInt 5])
+                                  (choose (prim T.PEqInt [var 923, IR.CInt 3])
+                                    (prim T.PNewByteArray [IR.CInt 1, IR.CInt 0])
                                     (mkBigByteArr (var 923)))
                                   (mkBigByteArr (var 923)),
-                                T.XEAbs (name 924) (T.XEApp (var 922) (prim T.PSubInt [var 923, T.XEInt 1]))
+                                lam 924 (app (var 922) (prim T.PSubInt [var 923, IR.CInt 1]))
                               ]
                           ])))]
-                  (T.XEApp (var 922) (var 920)))
+                  (app (var 922) (var 920)))
             ])
-      p06Core = Core.optimizeCore IntSet.empty (Core.fromErased p06Prog)
+      p06Core = Core.optimizeCore IntSet.empty p06Prog
   check "P0-6 >24-node branching direct IO preserves CoreLint" True
     (case Core.coreLint p06Core of { T.Right () -> True; _ -> False })
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
@@ -2921,22 +2932,22 @@ checkedFallthroughSharingChecks = do
         let ir = unlines (map H.unpack chunks)
          in check ("P0-6 (" ++ tag ++ ") retains joinrec.io. loop") True ("joinrec.io." `isInfixOf` ir)
   let p11Prog =
-        T.XELetRec
-          [(name 930,
-            T.XEAbs (name 931)
-              (choose (prim T.PEqInt [var 931, T.XEInt 0])
-                (T.XEInt 7)
-                (T.XEApp (var 930)
-                  (T.XELetRec
-                    [(name 932,
-                      T.XEAbs (name 933)
-                        (choose (prim T.PLtInt [var 933, T.XEInt 0])
-                          (prim T.PPanic [T.XEString "bad"])
-                          (choose (prim T.PEqInt [var 933, T.XEInt 0])
-                            (prim T.PSubInt [var 931, T.XEInt 1])
-                            (T.XEApp (var 932) (prim T.PSubInt [var 933, T.XEInt 1])))))]
-                    (T.XEApp (var 932) (T.XEInt 1))))))]
-          (T.XEApp (var 930) (T.XEInt 10))
+        IR.CLetRec
+          [(name 930, IR.RepPtr,
+            lam 931
+              (choose (prim T.PEqInt [var 931, IR.CInt 0])
+                (IR.CInt 7)
+                (app (var 930)
+                  (IR.CLetRec
+                    [(name 932, IR.RepPtr,
+                      lam 933
+                        (choose (prim T.PLtInt [var 933, IR.CInt 0])
+                          (prim T.PPanic [IR.CString "bad"])
+                          (choose (prim T.PEqInt [var 933, IR.CInt 0])
+                            (prim T.PSubInt [var 931, IR.CInt 1])
+                            (app (var 932) (prim T.PSubInt [var 933, IR.CInt 1])))))]
+                    (app (var 932) (IR.CInt 1))))))]
+          (app (var 930) (IR.CInt 10))
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p11Prog of
       T.Left err -> fail ("P1-1 codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
@@ -2946,25 +2957,25 @@ checkedFallthroughSharingChecks = do
               ("musttail call ptr @mlf.worker.930(" `isInfixOf` ir)
   -- P1 #5: CoreTailWW (ParamAbsent ReturnBoxed) and ReturnDouble preserve self musttail when a tail-call arg contains JoinRec.
   let p15BoxedProg =
-        T.XELetRec
-          [(name 935,
-            T.XEAbs (name 936)
-              (T.XEAbs (name 937)
-                (choose (prim T.PEqInt [var 936, T.XEInt 0])
-                  (T.XEInt 7)
-                  (T.XEApp
-                    (T.XEApp (var 935)
-                      (T.XELetRec
-                        [(name 938,
-                          T.XEAbs (name 939)
-                            (choose (prim T.PLtInt [var 939, T.XEInt 0])
-                              (prim T.PPanic [T.XEString "bad"])
-                              (choose (prim T.PEqInt [var 939, T.XEInt 0])
-                                (prim T.PSubInt [var 936, T.XEInt 1])
-                                (T.XEApp (var 938) (prim T.PSubInt [var 939, T.XEInt 1])))))]
-                        (T.XEApp (var 938) (T.XEInt 1))))
-                    (T.XEInt 0)))))]
-          (T.XEApp (T.XEApp (var 935) (T.XEInt 10)) (T.XEInt 0))
+        IR.CLetRec
+          [(name 935, IR.RepPtr,
+            lam 936
+              (lam 937
+                (choose (prim T.PEqInt [var 936, IR.CInt 0])
+                  (IR.CInt 7)
+                  (app
+                    (app (var 935)
+                      (IR.CLetRec
+                        [(name 938, IR.RepPtr,
+                          lam 939
+                            (choose (prim T.PLtInt [var 939, IR.CInt 0])
+                              (prim T.PPanic [IR.CString "bad"])
+                              (choose (prim T.PEqInt [var 939, IR.CInt 0])
+                                (prim T.PSubInt [var 936, IR.CInt 1])
+                                (app (var 938) (prim T.PSubInt [var 939, IR.CInt 1])))))]
+                        (app (var 938) (IR.CInt 1))))
+                    (IR.CInt 0)))))]
+          (app (app (var 935) (IR.CInt 10)) (IR.CInt 0))
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p15BoxedProg of
       T.Left err -> fail ("P1 #5 CoreTailWW codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
@@ -2973,28 +2984,28 @@ checkedFallthroughSharingChecks = do
          in check ("P1 #5 CoreTailWW (" ++ tag ++ ") preserves musttail on @mlf.result.935 with JoinRec arg") True
               ("musttail call ptr @mlf.result.935(" `isInfixOf` ir)
   let p15DoubleProg =
-        T.XELetRec
-          [(name 990,
-            T.XEAbs (name 991)
-              (T.XEAbs (name 992)
+        IR.CLetRec
+          [(name 990, IR.RepPtr,
+            lam 991
+              (lam 992
                 (prim T.PSeq
                   [ var 992,
-                    choose (prim T.PEqInt [var 991, T.XEInt 0])
+                    choose (prim T.PEqInt [var 991, IR.CInt 0])
                       (var 992)
-                      (T.XEApp
-                        (T.XEApp (var 990)
-                          (T.XELetRec
-                            [(name 993,
-                              T.XEAbs (name 994)
-                                (choose (prim T.PLtInt [var 994, T.XEInt 0])
-                                  (prim T.PPanic [T.XEString "bad"])
-                                  (choose (prim T.PEqInt [var 994, T.XEInt 0])
-                                    (prim T.PSubInt [var 991, T.XEInt 1])
-                                    (T.XEApp (var 993) (prim T.PSubInt [var 994, T.XEInt 1])))))]
-                            (T.XEApp (var 993) (T.XEInt 1))))
-                        (prim T.PAddDouble [var 992, T.XEDouble 1.0]))
+                      (app
+                        (app (var 990)
+                          (IR.CLetRec
+                            [(name 993, IR.RepPtr,
+                              lam 994
+                                (choose (prim T.PLtInt [var 994, IR.CInt 0])
+                                  (prim T.PPanic [IR.CString "bad"])
+                                  (choose (prim T.PEqInt [var 994, IR.CInt 0])
+                                    (prim T.PSubInt [var 991, IR.CInt 1])
+                                    (app (var 993) (prim T.PSubInt [var 994, IR.CInt 1])))))]
+                            (app (var 993) (IR.CInt 1))))
+                        (prim T.PAddDouble [var 992, IR.CDouble 1.0]))
                   ])))]
-          (T.XEApp (T.XEApp (var 990) (T.XEInt 10)) (T.XEDouble 0.0))
+          (app (app (var 990) (IR.CInt 10)) (IR.CDouble 0.0))
   forM_ [("linted", Codegen.generateCoreLinted), ("prepared", Codegen.generateWorkerProgramWithLint False)] $ \(tag, genFn) ->
     case genFn Build.NoStaticBindings M.empty "" [] False (\_ -> M.empty) True S.empty M.empty M.empty p15DoubleProg of
       T.Left err -> fail ("P1 #5 ReturnDouble codegen (" ++ tag ++ ") failed: " ++ H.unpack err)
@@ -3003,7 +3014,7 @@ checkedFallthroughSharingChecks = do
          in check ("P1 #5 ReturnDouble (" ++ tag ++ ") preserves musttail on @mlf.result.990 with JoinRec arg") True
               ("musttail call double @mlf.result.990(" `isInfixOf` ir)
   -- Non-CLam bind continuations normalized to CLam via trySink or branch folding
-  -- (tested from XErased through CoreLint, linted chains=True, and actual generatePreparedProgram):
+  -- (tested from CoreExpr through CoreLint, linted chains=True, and actual generatePreparedProgram):
   let genBindCases prog =
         [ ( "linted-chains",
             case Codegen.generateCoreLinted Build.NoStaticBindings M.empty "" [] True Codegen.recursiveWorkerAliases True S.empty M.empty M.empty prog of
@@ -3017,45 +3028,45 @@ checkedFallthroughSharingChecks = do
           )
         ]
       bindSinkSTProg =
-        T.XEAbs (name 940)
+        lam 940
           (prim T.PRunST
             [ prim T.PSTBind
                 [ prim T.PSTReturn [var 940],
-                  T.XELetRec
-                    [(name 941,
-                      T.XEAbs (name 942)
-                        (choose (prim T.PEqInt [var 942, T.XEInt 0])
-                          (prim T.PSTReturn [T.XEInt 7])
-                          (T.XEApp (var 941) (prim T.PSubInt [var 942, T.XEInt 1]))))]
-                    (T.XEAbs (name 943) (T.XEApp (var 941) (prim T.PAddInt [var 943, T.XEInt 1])))
+                  IR.CLetRec
+                    [(name 941, IR.RepPtr,
+                      lam 942
+                        (choose (prim T.PEqInt [var 942, IR.CInt 0])
+                          (prim T.PSTReturn [IR.CInt 7])
+                          (app (var 941) (prim T.PSubInt [var 942, IR.CInt 1]))))]
+                    (lam 943 (app (var 941) (prim T.PAddInt [var 943, IR.CInt 1])))
                 ]
             ])
       bindSinkIOProg =
-        T.XEAbs (name 950)
+        lam 950
           (prim T.PIOBind
             [ prim T.PIOReturn [var 950],
-              T.XELetRec
-                [(name 951,
-                  T.XEAbs (name 952)
-                    (choose (prim T.PEqInt [var 952, T.XEInt 0])
-                      (prim T.PSeq [var 952, prim T.PIOReturn [T.XEInt 7]])
-                      (T.XEApp (var 951) (prim T.PSubInt [var 952, T.XEInt 1]))))]
-                (T.XEAbs (name 953) (T.XEApp (var 951) (prim T.PAddInt [var 953, T.XEInt 1])))
+              IR.CLetRec
+                [(name 951, IR.RepPtr,
+                  lam 952
+                    (choose (prim T.PEqInt [var 952, IR.CInt 0])
+                      (prim T.PSeq [var 952, prim T.PIOReturn [IR.CInt 7]])
+                      (app (var 951) (prim T.PSubInt [var 952, IR.CInt 1]))))]
+                (lam 953 (app (var 951) (prim T.PAddInt [var 953, IR.CInt 1])))
             ])
       bindIfSTProg =
-        T.XEAbs (name 960)
+        lam 960
           (prim T.PRunST
             [ prim T.PSTBind
-                [ T.XELetRec
-                    [(name 961,
-                      T.XEAbs (name 962)
-                        (choose (prim T.PEqInt [var 962, T.XEInt 0])
-                          (prim T.PSTReturn [T.XEInt 7])
-                          (T.XEApp (var 961) (prim T.PSubInt [var 962, T.XEInt 1]))))]
-                    (T.XEApp (var 961) (var 960)),
-                  choose (T.XEBool True)
-                    (T.XEAbs (name 963) (prim T.PSTReturn [var 963]))
-                    (T.XEAbs (name 964) (prim T.PSTReturn [T.XEInt 9]))
+                [ IR.CLetRec
+                    [(name 961, IR.RepPtr,
+                      lam 962
+                        (choose (prim T.PEqInt [var 962, IR.CInt 0])
+                          (prim T.PSTReturn [IR.CInt 7])
+                          (app (var 961) (prim T.PSubInt [var 962, IR.CInt 1]))))]
+                    (app (var 961) (var 960)),
+                  choose (IR.CBool True)
+                    (lam 963 (prim T.PSTReturn [var 963]))
+                    (lam 964 (prim T.PSTReturn [IR.CInt 9]))
                 ]
             ])
   forM_
@@ -3064,7 +3075,7 @@ checkedFallthroughSharingChecks = do
       ("bind-if-st", bindIfSTProg, "joinrec.st.")
     ]
     $ \(label, prog, needle) -> do
-      let optCore = Core.optimizeCore IntSet.empty (Core.fromErased prog)
+      let optCore = Core.optimizeCore IntSet.empty prog
       check (label ++ " passes CoreLint") True
         (case Core.coreLint optCore of { T.Right () -> True; _ -> False })
       forM_ (genBindCases prog) $ \(tag, res) ->
@@ -3074,21 +3085,22 @@ checkedFallthroughSharingChecks = do
 
 knownConstructorFoldChecks = do
   let n i = T.XName i "same spelling"
-      v i = T.XEVar (n i)
-      app = T.XEApp
-      prim op = foldl app (T.XEPrimitive op)
-      con tag = foldl app (T.XEConstructor tag)
-      poison message = prim T.PPanic [T.XEString message]
+      v i = IR.CVar (n i)
+      app = IR.mkErasedApp
+      lam i = IR.mkLam [(n i, IR.RepPtr)]
+      prim op = foldl app (IR.CPrim op)
+      con tag = foldl app (IR.CCon tag)
+      poison message = prim T.PPanic [IR.CString message]
       leaf x = con "Tip" [poison "ignored", x]
       pair a b = con "Fork" [a, b]
       present = T.Just . n
-      arm tag fields = T.XErasedAlternative (T.XConstructorPattern tag fields)
+      arm tag fields = IR.CoreAlt (T.XConstructorPattern tag fields)
       base = arm "Tip" [T.Nothing, present 4] (v 4)
       step left right = arm "Fork" [present 5, present 6]
         (prim T.PSubInt [app (v 1) (v left), app (v 1) (v right)])
-      rule branches = T.XEAbs (n 2) (T.XECase (v 2) branches)
+      rule branches = lam 2 (IR.CCase (v 2) T.Nothing IR.RepPtr branches)
       function = rule [base, step 6 5]
-      use tree = T.XELetRec [(n 1, function)] (app (v 1) tree)
+      use tree = IR.CLetRec [(n 1, IR.RepPtr, function)] (app (v 1) tree)
       int = T.Applied "Int" []
       tree = T.Applied "Tree" []
       ds = [T.DataDecl "Tree" [] [T.ConstructorDecl "Tip" [int, int], T.ConstructorDecl "Fork" [tree, tree]]]
@@ -3098,20 +3110,20 @@ knownConstructorFoldChecks = do
   let run expr = case Runtime.integer (Runtime.evaluate env (Runtime.REnv M.empty) expr) of
         T.Left why -> Left (H.unpack why)
         T.Right value -> Right value
-  forM_ [(pair (leaf (T.XEInt minBound)) (leaf (T.XEInt 9)), Right (9 - minBound)),
+  forM_ [(pair (leaf (IR.CInt minBound)) (leaf (IR.CInt 9)), Right (9 - minBound)),
          (pair (leaf (poison "left")) (leaf (poison "right")), Left "right")] $ \(subject, expected) ->
     forM_ [use subject, Optimize.optimizeChecked (use subject)] $ \term -> check "constructor fold demand" expected (run term)
-  let identity i = app (T.XEAbs (n i) (v i))
-      consumer alias = identity 30 (T.XEAbs (n 2)
-        (T.XELet (n alias) (identity 31 (v 2)) (T.XECase (v alias) [base, step 6 5])))
+  let identity i = app (lam i (v i))
+      consumer alias = identity 30 (lam 2
+        (IR.CLet (n alias) IR.RepPtr (identity 31 (v 2)) (IR.CCase (v alias) T.Nothing IR.RepPtr [base, step 6 5])))
       subject = pair (leaf (v 18)) (leaf (v 19))
-      bind f body = T.XELetRec [(n 1, f)] body
+      bind f body = IR.CLetRec [(n 1, IR.RepPtr, f)] body
       normalized = Optimize.foldScopedFields M.empty
       apply = app (v 1) subject
   check "fold the checked tree before copying its declaration"
     True (X.equalErased (normalized (bind (consumer 3) apply))
       (bind (consumer 3) (prim T.PSubInt [v 19, v 18])))
-  let shadowed = bind (consumer 3) (T.XEAbs (n 1) apply)
+  let shadowed = bind (consumer 3) (lam 1 apply)
   check "early fold respects a rebound function" True (X.equalErased shadowed (normalized shadowed))
   case Optimize.constructorFold (n 1) (consumer 1) of
     T.Nothing -> pure ()
@@ -3128,24 +3140,24 @@ knownConstructorFoldChecks = do
     _ -> fail "missing recursive constructor fold"
   do
     let fn i=T.XName i "operator"
-        ref i=T.XEVar (fn i)
-        pair h t=T.XEApp (T.XEApp (ref 22) (ref h)) t
+        ref i=IR.CVar (fn i)
+        pair h t=app (app (ref 22) (ref h)) t
         table=M.fromList Optimize.compareName [(fn 22,Optimize.ComposesFunctions),
           (fn 30,Optimize.TranslatesBy maxBound),(fn 31,Optimize.TranslatesBy 1)]
         chain=pair 30 (pair 31 (ref 31))
-        result=T.XEApp (T.XEApp (T.XEPrimitive T.PAddInt) (ref 45)) (T.XEInt (minBound+1))
-        (optimized,seed)=Optimize.runFresh (Optimize.constructorApplications table (T.XEApp chain (ref 45))) 78
+        result=app (app (IR.CPrim T.PAddInt) (ref 45)) (IR.CInt (minBound+1))
+        (optimized,seed)=Optimize.runFresh (Optimize.constructorApplications table (app chain (ref 45))) 78
     check "verified composition chain preserves its binder and wrapping offset"
       (True,78) (X.equalErased result optimized,seed)
     check "unknown callback keeps ordinary composition semantics" True
       (case Optimize.translationChain table (pair 99 (ref 31)) of T.Just T.Nothing->True;_->False)
   let select count index values = Optimize.foldKnownConstructor
         (M.singleton "Box" (count,Optimize.ReturnField index))
-        (foldl T.XEApp (T.XEConstructor "Box") values)
+        (foldl app (IR.CCon "Box") values)
   forM_ [0..4] $ \size -> do
-    let values = take size (map T.XEInt [10..])
+    let values = take size (map IR.CInt [10..])
     forM_ [-1..size] $ \index -> case select (fromIntegral size) (fromIntegral index) values of
-      T.Just (T.XEInt value) -> check "constructor field index follows source order"
+      T.Just (IR.CInt value) -> check "constructor field index follows source order"
         True (index >= 0 && index < size && value == fromIntegral (index+10))
       T.Nothing -> check "out-of-range constructor field" True (index < 0 || index >= size)
       _ -> fail "unexpected constructor field"
@@ -3163,14 +3175,14 @@ knownConstructorFoldChecks = do
       original = Optimize.foldKnownConstructor foldFields (X.erase tree)
   case (original,typedResult) of
     (T.Just old,T.Just new) -> check "typed constructor fold keeps selected fields and skips type evidence"
-      True (X.equalErased old new && X.equalErased new (prim T.PSubInt [T.XEInt 39,T.XEInt 17]))
+      True (X.equalErased old new && X.equalErased new (prim T.PSubInt [IR.CInt 39,IR.CInt 17]))
     _ -> fail "typed constructor field was lost"
   let literalTags = M.fromList H.v_compareString [("End",(40,0)),("Cell",(41,2)),("Row",(42,2))]
-      make name fields = foldl T.XEApp (T.XEConstructor name) fields
-      row i = make "Row" [T.XEInt i, T.XEInt (i*i+3)]
+      make name fields = foldl app (IR.CCon name) fields
+      row i = make "Row" [IR.CInt i, IR.CInt (i*i+3)]
       cell i rest = make "Cell" [row i, rest]
   forM_ [2,127,128,129,257] $ \size -> do
-    let term = foldr cell (T.XEConstructor "End") [1..size]
+    let term = foldr cell (IR.CCon "End") [1..size]
     case Codegen.generate literalTags term of
       T.Left err -> fail (H.unpack err)
       T.Right (_,chunks) -> do
@@ -3178,7 +3190,7 @@ knownConstructorFoldChecks = do
             prefixes = filter (isInfixOf "define private ptr @mlf.constructor.prefix.") bodies
         check "closed constructor chunks are bounded and pass their tail explicitly"
           (fromIntegral size `div` 128) (length prefixes)
-  let columns size = foldr cell (T.XEConstructor "End") [1..size]
+  let columns size = foldr cell (IR.CCon "End") [1..size]
       expectedWords size = concat [[2*i+1, 2*(i*i+3)+1] | i <- reverse [1..size]]
   forM_ [7,8,31] $ \size -> case Codegen.generate literalTags (columns size) of
     T.Left err -> fail (H.unpack err)
@@ -3191,9 +3203,9 @@ knownConstructorFoldChecks = do
         (if size < 8 then 0 else 1) (length (filter (isInfixOf wordsIR) tables))
       check "the binary row loop is emitted only when used" (size >= 8)
         (any (isInfixOf "define private ptr @mlf.construct.rows.2(") linesIR)
-  let arithmetic i rest = make "Cell" [make "Row" [T.XEInt i,T.XEInt (3*i+1)],rest]
+  let arithmetic i rest = make "Cell" [make "Row" [IR.CInt i,IR.CInt (3*i+1)],rest]
   forM_ [7,8,31,129,513] $ \size -> do
-    let term = foldr arithmetic (T.XEConstructor "End") [1..size]
+    let term = foldr arithmetic (IR.CCon "End") [1..size]
     case Codegen.generate literalTags term of
       T.Left err -> fail (H.unpack err)
       T.Right (_,chunks) -> do
@@ -3207,10 +3219,10 @@ knownConstructorFoldChecks = do
   let hi = 4611686018427387903
       lo = -4611686018427387904
       first = Codegen.LiteralRow 42 [2*(hi-1)+1, 1]
-      more = foldr (\n rest -> make "Cell" [make "Row" [T.XEInt n,T.XEInt 0],rest])
-        (T.XEConstructor "End") ([hi] ++ [lo..lo+5])
+      more = foldr (\n rest -> make "Cell" [make "Row" [IR.CInt n,IR.CInt 0],rest])
+        (IR.CCon "End") ([hi] ++ [lo..lo+5])
   case Codegen.rowProgression literalTags "Cell" first more of
-    T.Just (Codegen.RowProgression count last steps (T.XEConstructor end)) ->
+    T.Just (Codegen.RowProgression count last steps (IR.CCon end)) ->
       check "tagged progressions wrap between the signed compact Int boundaries"
         (8, [2*(lo+5)+1,1], [-2,0], "End") (count,last,steps,H.unpack end)
     _ -> fail "wrapping constructor progression"
@@ -3218,18 +3230,18 @@ knownConstructorFoldChecks = do
         T.Just (Codegen.LiteralRow tag fields) -> Just (tag, fields)
         T.Nothing -> Nothing
   check "mixed compact tags keep their immediate pointer bits" (Just (42,[6,324]))
-    (wordView (make "Row" [T.XEBool True,T.XEConstructor "End"]))
+    (wordView (make "Row" [IR.CBool True,IR.CCon "End"]))
   check "signed compact boundaries encode exactly" (Just (42,[minBound+1,maxBound]))
-    (wordView (make "Row" [T.XEInt (-4611686018427387904),T.XEInt 4611686018427387903]))
+    (wordView (make "Row" [IR.CInt (-4611686018427387904),IR.CInt 4611686018427387903]))
   let permitted = Codegen.literalConstructorField literalTags
-  forM_ [(True,row 1),(True,make "Row" [T.XEConstructor "End",T.XEBool False]),
-         (False,make "Row" [T.XEInt maxBound,T.XEInt 0]),(False,make "Row" [T.XEInt 1]),
-         (False,make "Unknown" [T.XEInt 1,T.XEInt 2]),
-         (False,make "Row" [v 17, T.XEInt 2])] $ \(expected,term) ->
+  forM_ [(True,row 1),(True,make "Row" [IR.CCon "End",IR.CBool False]),
+         (False,make "Row" [IR.CInt maxBound,IR.CInt 0]),(False,make "Row" [IR.CInt 1]),
+         (False,make "Unknown" [IR.CInt 1,IR.CInt 2]),
+         (False,make "Row" [v 17, IR.CInt 2])] $ \(expected,term) ->
     check "only closed compact constructor fields can be postponed" expected (permitted term)
   forM_ [0..4::Int] $ \arity -> do
-    let dynamicExample = T.XEAbs (n 1) (foldl T.XEApp (T.XEConstructor "Box") (replicate arity (v 1)))
-        staticExample = foldl T.XEApp (T.XEConstructor "Box") (replicate arity (T.XEInt 3))
+    let dynamicExample = lam 1 (foldl app (IR.CCon "Box") (replicate arity (v 1)))
+        staticExample = foldl app (IR.CCon "Box") (replicate arity (IR.CInt 3))
         table = M.singleton "Box" (31,fromIntegral arity)
     case Codegen.generate table dynamicExample of
       T.Left message -> fail (H.unpack message)
@@ -3258,8 +3270,8 @@ knownConstructorFoldChecks = do
           else pure ()
   let staticTable = M.fromList H.v_compareString [("Box",(31,1)),("Pair",(32,2))]
       dedupTerm =
-        T.XELet (n 1) (make "Box" [T.XEInt 3]) $
-        T.XELet (n 2) (make "Box" [T.XEInt 3]) $
+        IR.CLet (n 1) IR.RepPtr (make "Box" [IR.CInt 3]) $
+        IR.CLet (n 2) IR.RepPtr (make "Box" [IR.CInt 3]) $
         make "Pair" [v 1, v 2]
   case Codegen.generate staticTable dedupTerm of
     T.Left message -> fail (H.unpack message)
@@ -3269,7 +3281,7 @@ knownConstructorFoldChecks = do
       check "acyclic static lets deduplicate identical constructors into .rodata" 2 ctorDefs
       check "acyclic static lets emit no dynamic constructor or thunk" False
         ("call ptr @mlf.construct." `isInfixOf` ir || "call ptr @mlf.thunk.inline(" `isInfixOf` ir)
-  let cyclicTerm = T.XELetRec [(n 1, make "Box" [v 1])] (v 1)
+  let cyclicTerm = IR.CLetRec [(n 1, IR.RepPtr, make "Box" [v 1])] (v 1)
   case Codegen.generate staticTable cyclicTerm of
     T.Left message -> fail (H.unpack message)
     T.Right (_,chunks) -> do
@@ -3277,8 +3289,8 @@ knownConstructorFoldChecks = do
       check "cyclic letrec constructors never promote to .rodata" False ("@mlf.ctor.const." `isInfixOf` ir)
       check "cyclic letrec constructors retain dynamic allocation" True ("call ptr @mlf.construct.1(" `isInfixOf` ir)
   let doubleTerm = make "Pair"
-        [make "Pair" [T.XEDouble 0.0, T.XEDouble (-0.0)],
-         make "Pair" [T.XEDouble 1.5, T.XEDouble 1.5]]
+        [make "Pair" [IR.CDouble 0.0, IR.CDouble (-0.0)],
+         make "Pair" [IR.CDouble 1.5, IR.CDouble 1.5]]
   case Codegen.generate staticTable doubleTerm of
     T.Left message -> fail (H.unpack message)
     T.Right (_,chunks) -> do
@@ -3286,8 +3298,8 @@ knownConstructorFoldChecks = do
           doubleDefs = length (filter (\l -> take 18 l == "@mlf.double.const." && " = private local_unnamed_addr constant { i32, i32, double, i64, i64 } { i32 14, i32 0, double " `isInfixOf` l) (lines ir))
       check "static doubles distinguish +0.0/-0.0 and deduplicate equal bits" 3 doubleDefs
       check "static doubles avoid runtime @mlf_double calls" False ("call ptr @mlf_double(" `isInfixOf` ir)
-  let wrappedStr = T.XEApp (T.XEPrimitive T.PTextFromChars) (T.XEApp (T.XEPrimitive T.PTextToChars) (T.XEString "rodata"))
-      strTerm = make "Pair" [T.XEString "rodata", wrappedStr]
+  let wrappedStr = app (IR.CPrim T.PTextFromChars) (app (IR.CPrim T.PTextToChars) (IR.CString "rodata"))
+      strTerm = make "Pair" [IR.CString "rodata", wrappedStr]
   case Codegen.generate staticTable strTerm of
     T.Left message -> fail (H.unpack message)
     T.Right (_,chunks) -> do
@@ -3314,14 +3326,14 @@ knownConstructorFoldChecks = do
     _ -> fail "missing second typed field"
   let sumRules = M.fromList H.v_compareString
         [("Tip",(2,Optimize.ReturnField 1)),("Fork",(2,Optimize.CombineFields T.PAddInt 0 1))]
-      affine coefficient amount = prim T.PAddInt [prim T.PMulInt [v 19,T.XEInt coefficient],T.XEInt amount]
+      affine coefficient amount = prim T.PAddInt [prim T.PMulInt [v 19,IR.CInt coefficient],IR.CInt amount]
       subjectAt a b = pair (leaf (affine a 13)) (pair (leaf (affine b (-7))) (leaf (v 19)))
   forM_ [(0,0),(2,-3),(maxBound,1),(minBound,-1)] $ \(a,b) -> do
     let scale = a+b+1
-        scaled = if scale == 1 then v 19 else prim T.PMulInt [v 19,T.XEInt scale]
+        scaled = if scale == 1 then v 19 else prim T.PMulInt [v 19,IR.CInt scale]
     case Optimize.foldKnownConstructor sumRules (subjectAt a b) of
       T.Just value -> check "wrapped affine constructor fold retains the input binder and exact offset"
-        True (X.equalErased value (prim T.PAddInt [scaled,T.XEInt 6]))
+        True (X.equalErased value (prim T.PAddInt [scaled,IR.CInt 6]))
       _ -> fail "known constructor fold was missed"
   case Optimize.constructorFold (n 1) (rule [base, step 6 6]) of
     T.Nothing -> pure ()
@@ -3397,16 +3409,16 @@ factoredCallChecks = do
       apply (TraceFunction f) a = f a
       apply _ _ = error "trace applied a scalar"
       interpret env term = case term of
-        T.XEVar x -> env Map.! X.nameId x
-        T.XEAbs x b -> TraceFunction (\v -> interpret (Map.insert (X.nameId x) v env) b)
-        T.XEApp f a -> apply (interpret env f) (interpret env a)
-        T.XELet x v b -> interpret (Map.insert (X.nameId x) (interpret env v) env) b
+        IR.CVar x -> env Map.! X.nameId x
+        IR.CLam x _ b -> TraceFunction (\v -> interpret (Map.insert (X.nameId x) v env) b)
+        IR.CApp f a -> apply (interpret env f) (interpret env a)
+        IR.CLet x _ v b -> interpret (Map.insert (X.nameId x) (interpret env v) env) b
         _ -> error "unexpected form in factored call trace"
       marker label = TraceFunction (\v -> case v of
         Calls rest -> Calls (label:rest)
         _ -> error "trace operator received a function")
       order t = case X.erase t of
-        T.XELet _ rhs _ -> case apply (interpret (Map.fromList
+        IR.CLet _ _ rhs _ -> case apply (interpret (Map.fromList
           [(X.nameId wrap,marker 'h'),(X.nameId peel,marker 'u')]) rhs) (Calls "") of
             Calls result -> result
             _ -> error "trace returned a function"

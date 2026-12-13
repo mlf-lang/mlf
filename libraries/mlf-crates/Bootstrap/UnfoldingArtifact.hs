@@ -11,6 +11,7 @@ module Bootstrap.UnfoldingArtifact
    ueKey, ueKind, ueParamKind, ueErasedNodes, ueHasRecursion, ueDepth, ueTerm,
    utCrateId, utInterfaceDigest, utEntries,
    validDigest, erasedNodeCount, hasLetRecErased,
+   rawTermRemainingSize, rawTermNodeCount, rawTermHasLetRec, rawTermFreeNames,
    admitTemplate, buildTable, assembleTable, validateNoTemplateCycle,
    encodeTable, decodeTable, decodeTableSelective, tableDigest, tableByteSize,
    decodeTableVerified, decodeTableBytesVerified, decodeTableBytesSelective) where {
@@ -25,7 +26,7 @@ module Bootstrap.UnfoldingArtifact
   import qualified Bootstrap.ArtifactStorage as Storage;
   import qualified Bootstrap.Bitstream as Bytes;
   import qualified Bootstrap.X.Syntax as X;
-  import qualified Bootstrap.LLVM.Optimize as O;
+  import qualified Bootstrap.RuntimeIR as IR;
 
   -- Compact companion unfolding side-table (.mlfu) for Pillar 3 M3.
   -- Wire-identical to Bootstrap.LLVM.UnfoldingTable (MLF-UNFOLDING-TABLE-1),
@@ -127,12 +128,12 @@ module Bootstrap.UnfoldingArtifact
   validDigest :: String -> Bool;
   validDigest value = stringLength value == 64 && validDigestFrom value 0;
 
-  erasedNodeCount :: Int -> XErased -> Maybe Int;
+  erasedNodeCount :: Int -> IR.CoreExpr -> Maybe Int;
   erasedNodeCount limit expr =
-    let { remNodes = O.remainingSize limit expr } in
+    let { remNodes = IR.remainingSize limit expr } in
     if remNodes < 0 then Nothing else Just (limit - remNodes);
 
-  hasLetRecErased :: XErased -> Bool;
+  hasLetRecErased :: IR.CoreExpr -> Bool;
   hasLetRecErased root =
     let {
       go work =
@@ -140,23 +141,152 @@ module Bootstrap.UnfoldingArtifact
           [] -> False;
           (:) term rest ->
             case term of {
-              XELetRec _ _ -> True;
-              XEAbs _ b -> go ((:) b rest);
-              XEApp f a -> go ((:) f ((:) a rest));
-              XELet _ r b -> go ((:) r ((:) b rest));
-              XECase s alts ->
-                go ((:) s (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
-              XEVar _ -> go rest;
-              XEInt _ -> go rest;
-              XEDouble _ -> go rest;
-              XEBool _ -> go rest;
-              XEString _ -> go rest;
-              XEPrimitive _ -> go rest;
-              XEEvidenceHole _ -> go rest;
-              XEConstructor _ -> go rest
+              IR.CLetRec _ _ -> True;
+              IR.CLam _ _ b -> go ((:) b rest);
+              IR.CApp f a -> go ((:) f ((:) a rest));
+              IR.CLet _ _ r b -> go ((:) r ((:) b rest));
+              IR.CJoin _ _ _ r b -> go ((:) r ((:) b rest));
+              IR.CJoinRec _ defs b ->
+                go ((:) b (L.foldr (\((,,) _ _ r) w -> (:) r w) rest defs));
+              IR.CJump _ args -> go (L.append args rest);
+              IR.CCase s _ _ alts ->
+                go ((:) s (L.foldr (\(IR.CoreAlt _ b) w -> (:) b w) rest alts));
+              IR.CVar _ -> go rest;
+              IR.CInt _ -> go rest;
+              IR.CDouble _ -> go rest;
+              IR.CBool _ -> go rest;
+              IR.CString _ -> go rest;
+              IR.CPrim _ -> go rest;
+              IR.CCon _ -> go rest;
+              IR.CHole _ -> go rest
             }
         }
     } in go ((:) root []);
+
+  -- Un-normalized XTerm accounting matching MLF-UNFOLDING-TABLE-1's pre-M2.5a
+  -- erased AST semantics: preserves saturated PSeq application spines (6 nodes
+  -- for `\x -> seq x 1`) and leading default-arm case scrutinees so stored
+  -- XTerm templates remain bidirectionally wire-compatible and never drop free
+  -- or recursive scrutinee references.
+  rawTermRemainingSize :: Int -> XTerm -> Int;
+  rawTermRemainingSize budget term =
+    if budget <= 0
+    then 0 - 1
+    else let {
+      rest = budget - 1;
+      goList rem xs =
+        case xs of {
+          [] -> rem;
+          (:) item more ->
+            if rem < 0 then rem
+            else goList (rawTermRemainingSize rem item) more
+        }
+    } in case term of {
+      XVarTerm _ -> rest;
+      XAbs _ _ b -> rawTermRemainingSize rest b;
+      XApp f a -> rawTermRemainingSize (rawTermRemainingSize rest f) a;
+      XTypeAbs _ _ b -> rawTermRemainingSize budget b;
+      XProjection rows _ ->
+        let { rem = budget - L.length rows - 1 } in
+        if rem < 0 then 0 - 1 else rem;
+      XTypeApp a _ -> rawTermRemainingSize budget a;
+      XInstantiationSpine _ rows ->
+        let {
+          step rem ((,,) _ _ op) =
+            if rem <= 0 then 0 - 1
+            else rawTermRemainingSize (rem - 1) op
+        } in L.foldlStrict step rest rows;
+      XLet _ a b -> rawTermRemainingSize (rawTermRemainingSize rest a) b;
+      XLetRec ds b ->
+        goList (rawTermRemainingSize rest b) (L.map (\((,,) _ _ rhs) -> rhs) ds);
+      XIntTerm _ -> rest;
+      XDoubleTerm _ -> rest;
+      XBoolTerm _ -> rest;
+      XStringTerm _ -> rest;
+      XPrimitive _ _ -> rest;
+      XConstructor _ _ -> rest;
+      XCase a _ alts ->
+        goList (rawTermRemainingSize rest a) (L.map (\(XAlternative _ b) -> b) alts);
+      XWithData _ b -> rawTermRemainingSize budget b
+    };
+
+  rawTermNodeCount :: Int -> XTerm -> Maybe Int;
+  rawTermNodeCount limit term =
+    let { remNodes = rawTermRemainingSize limit term } in
+    if remNodes < 0 then Nothing else Just (limit - remNodes);
+
+  rawTermHasLetRec :: XTerm -> Bool;
+  rawTermHasLetRec root =
+    let {
+      go work =
+        case work of {
+          [] -> False;
+          (:) term rest ->
+            case term of {
+              XLetRec _ _ -> True;
+              XAbs _ _ b -> go ((:) b rest);
+              XApp f a -> go ((:) f ((:) a rest));
+              XTypeAbs _ _ b -> go ((:) b rest);
+              XTypeApp a _ -> go ((:) a rest);
+              XWithData _ b -> go ((:) b rest);
+              XInstantiationSpine _ rows ->
+                go (L.foldr (\((,,) _ _ op) w -> (:) op w) rest rows);
+              XLet _ r b -> go ((:) r ((:) b rest));
+              XCase s _ alts ->
+                go ((:) s (L.foldr (\(XAlternative _ b) w -> (:) b w) rest alts));
+              XProjection _ _ -> go rest;
+              XVarTerm _ -> go rest;
+              XIntTerm _ -> go rest;
+              XDoubleTerm _ -> go rest;
+              XBoolTerm _ -> go rest;
+              XStringTerm _ -> go rest;
+              XPrimitive _ _ -> go rest;
+              XConstructor _ _ -> go rest
+            }
+        }
+    } in go ((:) root []);
+
+  rawTermFreeNames :: XTerm -> Set XName;
+  rawTermFreeNames root =
+    let {
+      bindName bnd n = IS.insert (X.nameId n) bnd;
+      bindNames bnd ns = L.foldlStrict bindName bnd ns;
+      go bnd acc term =
+        case term of {
+          XVarTerm n ->
+            if IS.member (X.nameId n) bnd then acc else S.insert X.compareName n acc;
+          XAbs n _ b -> go (bindName bnd n) acc b;
+          XApp f a -> go bnd (go bnd acc f) a;
+          XTypeAbs _ _ b -> go bnd acc b;
+          XTypeApp a _ -> go bnd acc a;
+          XWithData _ b -> go bnd acc b;
+          XProjection rows selected ->
+            let { bnd' = bindNames bnd (L.map (\((,,) n _ _) -> n) rows) } in
+            if IS.member (X.nameId selected) bnd' then acc else S.insert X.compareName selected acc;
+          XInstantiationSpine n rows ->
+            let {
+              acc0 = if IS.member (X.nameId n) bnd then acc else S.insert X.compareName n acc
+            } in L.foldlStrict (\a ((,,) _ _ op) -> go bnd a op) acc0 rows;
+          XLet n rhs b -> go (bindName bnd n) (go bnd acc rhs) b;
+          XLetRec defs b ->
+            let {
+              bnd' = bindNames bnd (L.map (\((,,) n _ _) -> n) defs);
+              acc' = L.foldlStrict (\a ((,,) _ _ rhs) -> go bnd' a rhs) acc defs
+            } in go bnd' acc' b;
+          XCase s _ alts ->
+            let {
+              acc0 = go bnd acc s;
+              step a (XAlternative pat body) =
+                go (bindNames bnd (X.patternNames pat)) a body
+            } in L.foldlStrict step acc0 alts;
+          XIntTerm _ -> acc;
+          XDoubleTerm _ -> acc;
+          XBoolTerm _ -> acc;
+          XStringTerm _ -> acc;
+          XPrimitive _ _ -> acc;
+          XConstructor _ _ -> acc
+        }
+    } in go IS.empty S.empty root;
 
   validUnfKind :: UnfKind -> Either String ();
   validUnfKind kind =
@@ -283,8 +413,7 @@ module Bootstrap.UnfoldingArtifact
               else do {
                 validUnfKind kind;
                 let {
-                  erased = X.erase term;
-                  hasRec = hasLetRecErased erased;
+                  hasRec = rawTermHasLetRec term;
                   nodeLimit =
                     case kind of {
                       UnfSmallPure _ ->
@@ -294,7 +423,7 @@ module Bootstrap.UnfoldingArtifact
                       _ -> bcMaxTemplateNodes budget
                     }
                 };
-                case erasedNodeCount nodeLimit erased of {
+                case rawTermNodeCount nodeLimit term of {
                   Nothing -> Left ("unfolding template exceeds AST node budget (" ++ showInt nodeLimit ++ "): " ++ key);
                   Just nodes ->
                     Right (UnfoldingEntry key kind paramKind nodes hasRec depth term)

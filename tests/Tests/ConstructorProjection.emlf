@@ -1,6 +1,7 @@
 -- mlf:syntax mlf-haskell-v1
 module Tests.ConstructorProjection where
-import Bootstrap.Types
+import Bootstrap.Types hiding (Core(..))
+import Bootstrap.RuntimeIR
 import qualified Bootstrap.Std as S
 import qualified Package.OS as OS
 import qualified Tests.Helpers as H
@@ -15,17 +16,17 @@ import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.Primitive as P
 import qualified Bootstrap.X.Syntax as X
 
-children :: XErased -> ([] ( XErased ))
-children expression = (case expression of { (XEAbs _ b) -> ((:) b []); (XEApp f a) -> ((:) f ((:) a [])); (XELet _ a b) -> ((:) a ((:) b [])); (XELetRec ds b) -> (H.append (S.map S.snd ds) ((:) b [])); (XECase a branches) -> ((:) a (S.concatMap (\comprehension1 -> case comprehension1 of { (XErasedAlternative _ b) -> ((:) b []); _ -> [] }) branches)); _ -> [] })
+children :: CoreExpr -> ([] ( CoreExpr ))
+children expression = subterms expression
 
-countPrimitive :: Primitive -> XErased -> Int
-countPrimitive wanted expression = ((let guardSubject2 = expression in (let guardNext4 = \ignored -> (let guardNext3 = \ignored -> (panic "non-exhaustive test case") in (case guardSubject2 of { _ -> 0 })) in (case guardSubject2 of { (XEPrimitive primitive) -> (if (H.eq primitive wanted) then 1 else (guardNext4 ())); _ -> (guardNext4 ()) }))) + (S.sum (S.map (countPrimitive wanted) (children expression))))
+countPrimitive :: Primitive -> CoreExpr -> Int
+countPrimitive wanted expression = ((let guardSubject2 = expression in (let guardNext4 = \ignored -> (let guardNext3 = \ignored -> (panic "non-exhaustive test case") in (case guardSubject2 of { _ -> 0 })) in (case guardSubject2 of { (CPrim primitive) -> (if (H.eq primitive wanted) then 1 else (guardNext4 ())); _ -> (guardNext4 ()) }))) + (S.sum (S.map (countPrimitive wanted) (children expression))))
 
-countCase :: String -> XErased -> Int
-countCase constructor expression = (let { matches (XErasedAlternative (XConstructorPattern c _) _) = (H.eq c constructor); matches _ = False } in ((let guardSubject5 = expression in (let guardNext7 = \ignored -> (let guardNext6 = \ignored -> (panic "non-exhaustive test case") in (case guardSubject5 of { _ -> 0 })) in (case guardSubject5 of { (XECase _ branches) -> (if (S.any matches branches) then 1 else (guardNext7 ())); _ -> (guardNext7 ()) }))) + (S.sum (S.map (countCase constructor) (children expression)))))
+countCase :: String -> CoreExpr -> Int
+countCase constructor expression = (let { matches (CoreAlt (XConstructorPattern c _) _) = (H.eq c constructor); matches _ = False } in ((let guardSubject5 = expression in (let guardNext7 = \ignored -> (let guardNext6 = \ignored -> (panic "non-exhaustive test case") in (case guardSubject5 of { _ -> 0 })) in (case guardSubject5 of { (CCase _ _ _ branches) -> (if (S.any matches branches) then 1 else (guardNext7 ())); _ -> (guardNext7 ()) }))) + (S.sum (S.map (countCase constructor) (children expression)))))
 
-binders :: XErased -> ([] ( XName ))
-binders expression = (H.append (case expression of { (XEAbs n _) -> ((:) n []); (XELet n _ _) -> ((:) n []); (XELetRec ds _) -> (S.map S.fst ds); (XECase _ branches) -> (H.concat (S.concatMap (\comprehension8 -> case comprehension8 of { (XErasedAlternative p _) -> ((:) (X.patternNames p) []); _ -> [] }) branches)); _ -> [] }) (H.concatMap binders (children expression)))
+binders :: CoreExpr -> ([] ( XName ))
+binders expression = (H.append (case expression of { (CLam n _ _) -> ((:) n []); (CLet n _ _ _) -> ((:) n []); (CLetRec ds _) -> (S.map (\((,,) n _ _) -> n) ds); (CCase _ mb _ branches) -> (H.append (S.maybeToList mb) (H.concat (S.concatMap (\comprehension8 -> case comprehension8 of { (CoreAlt p _) -> ((:) (X.patternNames p) []); _ -> [] }) branches))); _ -> [] }) (H.concatMap binders (children expression)))
 
 -- A primitive field can be projected even when a sibling expression is
 -- too large to copy. The fact comes from the constructor and binder IDs.
@@ -35,27 +36,27 @@ checkPrimitiveFields = do
  let first = XName 11 "field"
  let second = XName 12 "field"
  let hidden = XName 13 "field"
- let poison = XEApp (XEPrimitive PPanic) (XEString "untouched sibling")
- let fields primitive = XEApp (XEApp (XEConstructor "Ops") poison) (XEPrimitive primitive)
+ let poison = CApp (CPrim PPanic) (CString "untouched sibling")
+ let fields primitive = CApp (CApp (CCon "Ops") poison) (CPrim primitive)
  let arm = XConstructorPattern "Ops" ((:) (Just first) ((:) (Just second) []))
- let select alternatives = XECase (XEVar owner) alternatives
- let branch pat result = XErasedAlternative pat (XEVar result)
+ let select alternatives = CCase (CVar owner) Nothing RepPtr alternatives
+ let branch pat result = CoreAlt pat (CVar result)
  let selected = select ((:) (branch arm second) [])
- let project rhs body = let expression = XELet owner rhs body in
-       let arities = O.constructorArities (XEApp selected expression) in
+ let project rhs body = let expression = CLet owner RepPtr rhs body in
+       let arities = O.constructorArities (CApp selected expression) in
        let facts = O.collectConstructorFacts True arities Map.empty expression in
        S.fst (O.runFresh (O.projectConstructors facts body) 100)
  let preserve rhs body = X.equalErased (project rhs body) body
- B.assertCase (X.equalErased (project (fields PAddInt) selected) (XEPrimitive PAddInt))
+ B.assertCase (X.equalErased (project (fields PAddInt) selected) (CPrim PAddInt))
    "primitive field behind a non-copyable sibling was not projected"
  B.assertCase (preserve (fields PAddInt) (select ((:) (branch arm first) [])) &&
    preserve (fields PAddInt) (select ((:) (branch arm hidden) [])) &&
    preserve (fields PGetLine) selected) "field identity, demand or primitive arity changed"
- let defaultFirst = select ((:) (XErasedAlternative (XDefaultPattern Nothing) poison) ((:) (branch arm second) []))
+ let defaultFirst = select ((:) (CoreAlt (XDefaultPattern Nothing) poison) ((:) (branch arm second) []))
  let other = select ((:) (branch (XConstructorPattern "Other" ((:) (Just first) ((:) (Just second) []))) second) [])
- let conflict = XEApp selected (select ((:) (branch (XConstructorPattern "Ops" ((:) (Just first) [])) first) []))
+ let conflict = CApp selected (select ((:) (branch (XConstructorPattern "Ops" ((:) (Just first) [])) first) []))
  B.assertCase (preserve (fields PAddInt) defaultFirst && preserve (fields PAddInt) other &&
-   preserve (fields PAddInt) conflict && preserve (XEApp (XEConstructor "Ops") poison) selected)
+   preserve (fields PAddInt) conflict && preserve (CApp (CCon "Ops") poison) selected)
    "projection skipped an earlier branch or assumed a constructor tag or arity"
 
 constructorProjectionTests :: B.Backends -> ([] ( ((,) (String) (IO ())) ))

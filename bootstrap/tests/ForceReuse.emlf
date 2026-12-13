@@ -2,7 +2,8 @@
 module Main where
 
 import MLF.Primitive
-import Bootstrap.Types
+import Bootstrap.Types hiding (Core(..))
+import Bootstrap.RuntimeIR
 import qualified Bootstrap.Std as L
 import qualified Bootstrap.Map as M
 import qualified Bootstrap.Set as S
@@ -62,10 +63,10 @@ alternatives = do
   let scope = M.fromList O.compareName (B.args3 ((,) side (B.CGBinding "%side" True))
         ((,) flag (B.CGBinding "%flag" True)) ((,) value (B.CGBinding "%value" False)))
   B.modify (B.withConstructors (M.fromList compareString (B.args2 ((,) "LeftSide" ((,) 0 0)) ((,) "RightSide" ((,) 1 0)))))
-  let conditional = XEApp (XEApp (XEApp (XEPrimitive PIfThenElse) (XEVar flag)) (XEVar value)) (XEInt 0)
-  let cases = B.args2 (XErasedAlternative (XConstructorPattern "LeftSide" []) (XEVar value))
-        (XErasedAlternative (XConstructorPattern "RightSide" []) conditional)
-  C.evaluate scope (XECase (XEVar side) cases)
+  let conditional = mkApp (CPrim PIfThenElse) (B.args3 (CVar flag) (CVar value) (CInt 0))
+  let cases = B.args2 (CoreAlt (XConstructorPattern "LeftSide" []) (CVar value))
+        (CoreAlt (XConstructorPattern "RightSide" []) conditional)
+  C.evaluate scope (CCase (CVar side) Nothing RepPtr cases)
   B.forceBinding (B.CGBinding "%value" False)
   state <- B.get
   B.cgPure (forceCount (B.instructions state) == 3)

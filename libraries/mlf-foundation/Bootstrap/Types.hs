@@ -370,21 +370,6 @@ module Bootstrap.Types where {
     XWithData ([] DataDecl) XTerm;
   data XPattern = XConstructorPattern String ([] (Maybe XName)) | XDefaultPattern (Maybe XName);
   data XAlternative = XAlternative XPattern XTerm;
-  data XErased =
-    XEVar XName |
-    XEAbs XName XErased |
-    XEApp XErased XErased |
-    XELet XName XErased XErased |
-    XEInt Int |
-    XEDouble Double |
-    XEBool Bool |
-    XEString String |
-    XEPrimitive Primitive |
-    XELetRec ([] ((,) XName XErased)) XErased |
-    XEEvidenceHole Int |
-    XEConstructor String |
-    XECase XErased ([] XErasedAlternative);
-  data XErasedAlternative = XErasedAlternative XPattern XErased;
   data XEnv = XEnv (Map XTyVar XType) (Map XName XType);
   data GTag =
     GBot |
