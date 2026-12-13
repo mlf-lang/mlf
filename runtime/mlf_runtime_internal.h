@@ -27,6 +27,16 @@
 #endif
 #endif
 
+#ifndef MLF_HOT
+#if defined(__GNUC__) || defined(__clang__)
+#define MLF_HOT __attribute__((hot))
+#define MLF_COLD __attribute__((cold))
+#else
+#define MLF_HOT
+#define MLF_COLD
+#endif
+#endif
+
 #include "mlf_runtime.h"
 #include <gmp.h>
 #include <stddef.h>
@@ -182,6 +192,8 @@ struct MlfObj {
  * (base + 8, bits & 15 == 8) satisfies (bits & 15) != 0, while NULL and deferred
  * objects (HOLE/BUSY/INDIRECT/THUNK/APPLICATION) have (bits & 15) == 0. */
 extern int mlf_nursery_verify;
+MLF_NOINLINE void mlf_rt_verify_tag_whnf(const MlfObj *o, const char *who);
+MLF_NOINLINE void mlf_rt_verify_tag_deferred(const MlfObj *o);
 static inline int is_immediate(const MlfValue *v) { return ((uintptr_t)v & 7u) != 0u; }
 static inline int is_whnf_fast(const MlfValue *v) { return ((uintptr_t)v & 15u) != 0u; }
 static inline MlfObj *mlf_untag(MlfValue *v) {
@@ -191,26 +203,20 @@ static inline const MlfObj *mlf_untag_const(const MlfValue *v) {
     return (const MlfObj *)((const char *)v - ((uintptr_t)v & 8u));
 }
 static inline MlfValue *mlf_tag_whnf(MlfObj *o) {
-    if (MLF_UNLIKELY(mlf_nursery_verify >= 1 && (((uintptr_t)o & 15u) != 0u || o->tag < CLOSURE))) {
-        fprintf(stderr, "MLF_GC_VERIFY FAIL: mlf_tag_whnf invalid obj %p (tag=%u)\n",
-                (const void *)o, (unsigned)o->tag);
-        abort();
+    if (MLF_UNLIKELY(mlf_nursery_verify >= 1)) {
+        mlf_rt_verify_tag_whnf(o, "mlf_tag_whnf");
     }
     return (MlfValue *)((char *)o + 8);
 }
 static inline MlfValue *mlf_tag_whnf_const(const MlfObj *o) {
-    if (MLF_UNLIKELY(mlf_nursery_verify >= 1 && (((uintptr_t)o & 15u) != 0u || o->tag < CLOSURE))) {
-        fprintf(stderr, "MLF_GC_VERIFY FAIL: mlf_tag_whnf_const invalid obj %p (tag=%u)\n",
-                (const void *)o, (unsigned)o->tag);
-        abort();
+    if (MLF_UNLIKELY(mlf_nursery_verify >= 1)) {
+        mlf_rt_verify_tag_whnf(o, "mlf_tag_whnf_const");
     }
     return (MlfValue *)(uintptr_t)((const char *)o + 8);
 }
 static inline MlfValue *mlf_tag_deferred(MlfObj *o) {
-    if (MLF_UNLIKELY(mlf_nursery_verify >= 1 && (((uintptr_t)o & 15u) != 0u || o->tag >= CLOSURE))) {
-        fprintf(stderr, "MLF_GC_VERIFY FAIL: mlf_tag_deferred invalid obj %p (tag=%u)\n",
-                (const void *)o, (unsigned)o->tag);
-        abort();
+    if (MLF_UNLIKELY(mlf_nursery_verify >= 1)) {
+        mlf_rt_verify_tag_deferred(o);
     }
     return (MlfValue *)o;
 }

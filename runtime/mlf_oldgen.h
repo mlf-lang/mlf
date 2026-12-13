@@ -73,6 +73,16 @@
 #endif
 #endif
 
+#ifndef MLF_HOT
+#if defined(__GNUC__) || defined(__clang__)
+#define MLF_HOT __attribute__((hot))
+#define MLF_COLD __attribute__((cold))
+#else
+#define MLF_HOT
+#define MLF_COLD
+#endif
+#endif
+
 #ifndef MLF_LIKELY
 #if defined(__GNUC__) || defined(__clang__)
 #define MLF_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -376,8 +386,11 @@ static uintptr_t old_min_addr = UINTPTR_MAX;
 static uintptr_t old_max_addr = 0u;
 static uintptr_t old_addr_span = 0u;
 static uint8_t *old_dir_l1[OLD_DIR_L1_SIZE];
+static size_t old_dir_cache_l1 = SIZE_MAX;
+static const uint8_t *old_dir_cache_l2;
 
 static OldChunkHeader *old_chunks_head;
+static OldChunkHeader *old_free_chunk_hint;
 static size_t old_chunk_count;
 static size_t old_cached_empty_chunks;
 
@@ -569,11 +582,11 @@ static inline uintptr_t old_slot_base_in_span(const OldChunkHeader *ch,
 
 static inline uint8_t old_dir_lookup_inbounds(uintptr_t addr) {
 #if UINTPTR_MAX > 0xFFFFFFFFu
-    if (MLF_UNLIKELY((addr >> 48) != 0u)) return OLD_DIR_NONE;
+    if ((addr >> 48) != 0u) return OLD_DIR_NONE;
 #endif
     size_t l1 = (size_t)((addr >> (OLD_CHUNK_SHIFT + OLD_DIR_L2_BITS)) & (OLD_DIR_L1_SIZE - 1u));
-    const uint8_t *l2 = old_dir_l1[l1];
-    if (MLF_UNLIKELY(!l2)) return OLD_DIR_NONE;
+    const uint8_t *l2 = (l1 == old_dir_cache_l1) ? old_dir_cache_l2 : old_dir_l1[l1];
+    if (!l2) return OLD_DIR_NONE;
     size_t l2i = (size_t)((addr >> OLD_CHUNK_SHIFT) & OLD_DIR_L2_MASK);
     return l2[l2i];
 }
@@ -594,7 +607,12 @@ static void old_dir_set_slot(uintptr_t slot_addr, uint8_t val) {
         l2 = (uint8_t *)old_sys_calloc(OLD_DIR_L2_SIZE, 1u);
         if (!l2) old_oom("out of memory");
         old_dir_l1[l1] = l2;
+        old_dir_cache_l1 = l1;
+        old_dir_cache_l2 = l2;
         old_stats.meta_bytes += OLD_DIR_L2_SIZE;
+    } else if (val != OLD_DIR_NONE && old_dir_cache_l2 == NULL) {
+        old_dir_cache_l1 = l1;
+        old_dir_cache_l2 = l2;
     }
     size_t l2i = (size_t)((slot_addr >> OLD_CHUNK_SHIFT) & OLD_DIR_L2_MASK);
     l2[l2i] = val;
@@ -925,10 +943,14 @@ static OldChunkHeader *old_create_chunk(void) {
 
 static OldSpanMeta *old_acquire_free_span(OldSpanKind kind, uint8_t size_class) {
     OldChunkHeader *target = NULL;
-    for (OldChunkHeader *ch = old_chunks_head; ch; ch = ch->next) {
-        if (ch->free_span_count > 0u) {
-            target = ch;
-            break;
+    if (old_free_chunk_hint && old_free_chunk_hint->free_span_count > 0u) {
+        target = old_free_chunk_hint;
+    } else {
+        for (OldChunkHeader *ch = old_chunks_head; ch; ch = ch->next) {
+            if (ch->free_span_count > 0u) {
+                target = ch;
+                break;
+            }
         }
     }
     if (!target) {
@@ -938,6 +960,7 @@ static OldSpanMeta *old_acquire_free_span(OldSpanKind kind, uint8_t size_class) 
         target = old_create_chunk();
         if (!target) return NULL;
     }
+    old_free_chunk_hint = target;
 
     if (target->is_cached_empty) {
         target->is_cached_empty = 0u;
@@ -1067,6 +1090,24 @@ static int old_refill_pool(OldSpanKind kind, uint8_t size_class) {
     return 1;
 }
 
+static MLF_NOINLINE void *old_alloc_small_refill_uninit(OldSpanKind kind, uint8_t cls) {
+    OldSizePool *pool = &old_pools[kind][cls];
+    if (!old_refill_pool(kind, cls)) old_oom("out of memory");
+    OldPoolCursor *cur = &pool->active;
+    uint16_t slot_sz = old_class_sizes[cls];
+    void *p;
+    if (cur->mode == 1u) {
+        p = cur->bump_ptr;
+        cur->bump_ptr += slot_sz;
+    } else {
+        p = cur->free_head;
+        void *next = NULL;
+        memcpy(&next, p, sizeof next);
+        cur->free_head = next;
+    }
+    return p;
+}
+
 static inline void *old_alloc_small_uninit(OldSpanKind kind, size_t size, size_t *out_slot_size) {
     uint8_t cls = old_class_for_size(size);
     OldSizePool *pool = &old_pools[kind][cls];
@@ -1083,17 +1124,7 @@ static inline void *old_alloc_small_uninit(OldSpanKind kind, size_t size, size_t
         memcpy(&next, p, sizeof next);
         cur->free_head = next;
     } else {
-        if (!old_refill_pool(kind, cls)) old_oom("out of memory");
-        cur = &pool->active;
-        if (cur->mode == 1u) {
-            p = cur->bump_ptr;
-            cur->bump_ptr += slot_sz;
-        } else {
-            p = cur->free_head;
-            void *next = NULL;
-            memcpy(&next, p, sizeof next);
-            cur->free_head = next;
-        }
+        p = old_alloc_small_refill_uninit(kind, cls);
     }
 
     old_bytes_since_gc += slot_sz;
@@ -1101,6 +1132,27 @@ static inline void *old_alloc_small_uninit(OldSpanKind kind, size_t size, size_t
     if (old_bytes_since_gc >= old_next_gc_bytes) old_major_gc_pending = 1;
     if (out_slot_size) *out_slot_size = slot_sz;
     return p;
+}
+
+/* Fast 32-byte OLD_SPAN_OBJ class-1 allocator for Minor GC promotion:
+ * skips size-class LUT, *72 pool indexing, and per-object watermark checks
+ * (caller batch-accounts old_bytes_since_gc & old_stats.total_alloc_bytes
+ * before Minor GC exits and checks Major GC watermark). */
+static inline void *old_promote_obj32_uninit(void) {
+    OldPoolCursor *cur = &old_pools[OLD_SPAN_OBJ][1].active;
+    if (MLF_LIKELY(cur->mode == 1u && cur->bump_ptr < cur->bump_end)) {
+        void *p = cur->bump_ptr;
+        cur->bump_ptr += 32u;
+        return p;
+    }
+    if (MLF_LIKELY(cur->mode == 2u && cur->free_head != NULL)) {
+        void *p = cur->free_head;
+        void *next = NULL;
+        memcpy(&next, p, sizeof next);
+        cur->free_head = next;
+        return p;
+    }
+    return old_alloc_small_refill_uninit(OLD_SPAN_OBJ, 1u);
 }
 
 /* ============================================================================
@@ -1319,7 +1371,7 @@ static MLF_NOINLINE void old_mark_push_grow(uintptr_t item) {
 }
 
 static inline void old_mark_push(uintptr_t item) {
-    if (MLF_UNLIKELY(old_mark_top == old_mark_cap)) {
+    if (old_mark_top == old_mark_cap) {
         old_mark_push_grow(item);
         return;
     }
@@ -1336,7 +1388,7 @@ static inline void old_mark_large_hdr(OldLargeHeader *hdr) {
     }
 }
 
-static inline void old_mark_large_payload(uintptr_t payload_ptr, int allow_interior_raw) {
+static MLF_NOINLINE void old_mark_large_payload(uintptr_t payload_ptr, int allow_interior_raw) {
     OldLargeHeader *hdr = old_large_find_enclosing(payload_ptr);
     if (!hdr) return;
     uintptr_t base = (uintptr_t)hdr + sizeof(OldLargeHeader);
@@ -1349,13 +1401,27 @@ static inline void old_mark_large_payload(uintptr_t payload_ptr, int allow_inter
     }
 }
 
-/* Precise mark for known MlfObj* (stripped of Bit-3 tag) — OPT-2 zero raw->tag load on push! */
+static inline size_t old_obj_slot_size(const void *ptr, int is_large) {
+    uintptr_t addr = (uintptr_t)ptr;
+    if (MLF_UNLIKELY(is_large)) {
+        const OldLargeHeader *hdr = (const OldLargeHeader *)(addr - sizeof(OldLargeHeader));
+        return hdr->payload_bytes;
+    }
+    const OldChunkHeader *ch = (const OldChunkHeader *)(addr & ~(uintptr_t)OLD_CHUNK_MASK);
+    const OldSpanMeta *sp = &ch->spans[(addr & OLD_CHUNK_MASK) >> OLD_SPAN_SHIFT];
+    return sp->slot_size;
+}
+
+/* Precise mark for known MlfObj* (stripped of Bit-3 tag) — OPT-2 zero raw->tag load on push!
+ * Intentionally avoids chained __builtin_expect (MLF_LIKELY/MLF_UNLIKELY) here:
+ * Apple Clang 21's SimplifyCFG+BFI saturates chained 2000:1 branch weights and
+ * tricks HotColdSplitting into moving this hot body into cold/minsize outlined stubs. */
 static inline void old_mark_obj_ptr(const void *raw_ptr) {
     uintptr_t raw = (uintptr_t)raw_ptr;
-    if (MLF_UNLIKELY(!raw || (raw & 15u) != 0u)) return;
-    if (MLF_UNLIKELY(raw - old_min_addr >= old_addr_span)) return;
+    if (!raw || (raw & 15u) != 0u) return;
+    if (raw - old_min_addr >= old_addr_span) return;
     uint8_t d = old_dir_lookup_inbounds(raw);
-    if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
+    if (d == OLD_DIR_CHUNK) {
         OldChunkHeader *ch = (OldChunkHeader *)(raw & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t g = (size_t)((raw & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
         uint64_t mask = UINT64_C(1) << (g & 63u);
@@ -1371,10 +1437,10 @@ static inline void old_mark_obj_ptr(const void *raw_ptr) {
 
 static inline void old_mark_env_ptr(const void *env_ptr) {
     uintptr_t raw = (uintptr_t)env_ptr;
-    if (MLF_UNLIKELY(!raw || (raw & 15u) != 0u)) return;
-    if (MLF_UNLIKELY(raw - old_min_addr >= old_addr_span)) return;
+    if (!raw || (raw & 15u) != 0u) return;
+    if (raw - old_min_addr >= old_addr_span) return;
     uint8_t d = old_dir_lookup_inbounds(raw);
-    if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
+    if (d == OLD_DIR_CHUNK) {
         OldChunkHeader *ch = (OldChunkHeader *)(raw & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t g = (size_t)((raw & OLD_CHUNK_MASK) >> OLD_GRANULE_SHIFT);
         uint64_t mask = UINT64_C(1) << (g & 63u);
@@ -1391,14 +1457,14 @@ static inline void old_mark_env_ptr(const void *env_ptr) {
 /* Closure env slot that may hold either SPAN_ENV (MlfEnv*), SPAN_OBJ (single capture),
  * or an immediate tagged value (small int / bool / nullary — bit 0..2 != 0). */
 static inline void old_mark_env_or_obj_ptr(const void *ptr) {
-    if (MLF_UNLIKELY(!ptr || (((uintptr_t)ptr & 7u) != 0u))) return;
+    if (!ptr || (((uintptr_t)ptr & 7u) != 0u)) return;
     uintptr_t raw = (uintptr_t)ptr & ~(uintptr_t)8u;
-    if (MLF_UNLIKELY(!raw || raw - old_min_addr >= old_addr_span)) return;
+    if (!raw || raw - old_min_addr >= old_addr_span) return;
     uint8_t d = old_dir_lookup_inbounds(raw);
-    if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
+    if (d == OLD_DIR_CHUNK) {
         OldChunkHeader *ch = (OldChunkHeader *)(raw & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t off = (size_t)(raw & OLD_CHUNK_MASK);
-        if (MLF_UNLIKELY(off < OLD_CHUNK_HEADER_SIZE)) return;
+        if (off < OLD_CHUNK_HEADER_SIZE) return;
         const OldSpanMeta *sp = &ch->spans[off >> OLD_SPAN_SHIFT];
         size_t g = off >> OLD_GRANULE_SHIFT;
         uint64_t mask = UINT64_C(1) << (g & 63u);
@@ -1436,7 +1502,7 @@ static inline void old_mark_raw_leaf(const void *ptr) {
     uintptr_t p = (uintptr_t)ptr;
     if (!p || p == (uintptr_t)old_empty_raw_sentinel) return;
     if (MLF_UNLIKELY(p - old_min_addr >= old_addr_span)) return;
-    uint8_t d = old_dir_lookup(p);
+    uint8_t d = old_dir_lookup_inbounds(p);
     if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
         OldChunkHeader *ch = (OldChunkHeader *)(p & ~(uintptr_t)OLD_CHUNK_MASK);
         size_t off = (size_t)(p & OLD_CHUNK_MASK);
@@ -1464,7 +1530,7 @@ static inline void old_mark_raw_leaf(const void *ptr) {
 static inline void old_mark_completion_ptr(const void *ptr) {
     uintptr_t p = (uintptr_t)ptr;
     if (MLF_UNLIKELY(!p || (p & 15u) != 0u || p - old_min_addr >= old_addr_span)) return;
-    uint8_t d = old_dir_lookup(p);
+    uint8_t d = old_dir_lookup_inbounds(p);
     if (MLF_LIKELY(d == OLD_DIR_CHUNK)) {
         uintptr_t base = p - sizeof(OldAuxPrefix);
         OldChunkHeader *ch = (OldChunkHeader *)(base & ~(uintptr_t)OLD_CHUNK_MASK);
@@ -1486,7 +1552,7 @@ static inline void old_mark_completion_ptr(const void *ptr) {
 static void old_mark_conservative_word(uintptr_t w) {
     /* P0-7: Bounds check FIRST — do NOT pre-reject (w & 7) != 0 before checking SPAN_RAW! */
     if (MLF_LIKELY(w - old_min_addr >= old_addr_span)) return;
-    uint8_t d = old_dir_lookup(w);
+    uint8_t d = old_dir_lookup_inbounds(w);
     if (d == OLD_DIR_NONE) return;
 
     if (d == OLD_DIR_CHUNK) {
@@ -1585,19 +1651,10 @@ static void old_trace_item(uintptr_t item) {
 
     switch (kind) {
     case OLD_SPAN_OBJ: {
-        size_t sz;
-        if (is_large) {
-            const OldLargeHeader *hdr = (const OldLargeHeader *)(addr - sizeof(OldLargeHeader));
-            sz = hdr->payload_bytes;
-        } else {
-            const OldChunkHeader *ch = (const OldChunkHeader *)(addr & ~(uintptr_t)OLD_CHUNK_MASK);
-            const OldSpanMeta *sp = &ch->spans[(addr & OLD_CHUNK_MASK) >> OLD_SPAN_SHIFT];
-            sz = sp->slot_size;
-        }
 #ifdef MLF_OLDGEN_TRACE_OBJ_FN
-        MLF_OLDGEN_TRACE_OBJ_FN((void *)addr, sz, is_large);
+        MLF_OLDGEN_TRACE_OBJ_FN((void *)addr, 0u, is_large);
 #else
-        if (old_hooks.trace_obj) old_hooks.trace_obj((void *)addr, sz, is_large);
+        if (old_hooks.trace_obj) old_hooks.trace_obj((void *)addr, old_obj_slot_size((const void *)addr, is_large), is_large);
 #endif
         break;
     }
@@ -1652,7 +1709,7 @@ static void old_trace_item(uintptr_t item) {
     }
 }
 
-static void old_drain_mark_stack(void) {
+static MLF_HOT void old_drain_mark_stack(void) {
     while (old_mark_top > 0u) {
         uintptr_t item = old_mark_stack[--old_mark_top];
         /* OPT-2: 8-slot pop-ahead prefetch to hide DRAM latency on deep graphs. */
@@ -1862,7 +1919,7 @@ static void old_collect_internal(void) {
             had_active = 1;
 
             size_t live = 0u;
-            size_t prev_alloc = 0u;
+            uint64_t diff_or = 0u;
             for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
                 uint64_t mw = ch->mark_bits[base_w + w];
                 uint64_t aw = ch->alloc_bits[base_w + w];
@@ -1872,10 +1929,15 @@ static void old_collect_internal(void) {
                     abort();
                 }
                 live += old_popcnt64(mw);
-                prev_alloc += old_popcnt64(aw);
+                diff_or |= (aw ^ mw);
             }
-            size_t dead_slots = (prev_alloc > live) ? (prev_alloc - live) : 0u;
-            freed_bytes += dead_slots * (size_t)sp->slot_size;
+            size_t dead_slots = 0u;
+            if (diff_or != 0u) {
+                for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
+                    dead_slots += old_popcnt64(ch->alloc_bits[base_w + w] & ~ch->mark_bits[base_w + w]);
+                }
+                freed_bytes += dead_slots * (size_t)sp->slot_size;
+            }
 
             sp->prev = NULL;
             sp->next = NULL;
@@ -1899,23 +1961,28 @@ static void old_collect_internal(void) {
                 live_bytes += live * (size_t)sp->slot_size;
                 sp->live_count = (uint16_t)live;
                 sp->idle_cycles = 0u;
-                if (old_verify >= 1 && dead_slots > 0u) {
-                    /* Deterministic 0xDD poisoning of swept dead slots under VERIFY>=1. */
-                    char *sstart = old_span_start(ch, s);
-                    for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
-                        uint64_t dead_w = ch->alloc_bits[base_w + w] & ~ch->mark_bits[base_w + w];
-                        while (dead_w) {
-                            unsigned bit = old_ctz64(dead_w);
-                            dead_w &= dead_w - 1u;
-                            void *slot = sstart + (((w << 6) + bit) << OLD_GRANULE_SHIFT);
-                            memset(slot, 0xDD, sp->slot_size);
+                if (diff_or == 0u) {
+                    /* 100% live span: alloc_bits already matches mark_bits; only clear mark_bits. */
+                    memset(&ch->mark_bits[base_w], 0, OLD_SPAN_BITMAP_WORDS * sizeof(uint64_t));
+                } else {
+                    if (old_verify >= 1 && dead_slots > 0u) {
+                        /* Deterministic 0xDD poisoning of swept dead slots under VERIFY>=1. */
+                        char *sstart = old_span_start(ch, s);
+                        for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
+                            uint64_t dead_w = ch->alloc_bits[base_w + w] & ~ch->mark_bits[base_w + w];
+                            while (dead_w) {
+                                unsigned bit = old_ctz64(dead_w);
+                                dead_w &= dead_w - 1u;
+                                void *slot = sstart + (((w << 6) + bit) << OLD_GRANULE_SHIFT);
+                                memset(slot, 0xDD, sp->slot_size);
+                            }
                         }
                     }
-                }
-                /* Copy mark_bits -> alloc_bits and zero mark_bits while hot in L1! */
-                for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
-                    ch->alloc_bits[base_w + w] = ch->mark_bits[base_w + w];
-                    ch->mark_bits[base_w + w] = 0u;
+                    /* Copy mark_bits -> alloc_bits and zero mark_bits while hot in L1! */
+                    for (size_t w = 0; w < OLD_SPAN_BITMAP_WORDS; ++w) {
+                        ch->alloc_bits[base_w + w] = ch->mark_bits[base_w + w];
+                        ch->mark_bits[base_w + w] = 0u;
+                    }
                 }
 
                 OldSizePool *pool = &old_pools[sp->kind][sp->size_class];
@@ -1956,6 +2023,7 @@ static void old_collect_internal(void) {
                 ++old_cached_empty_chunks;
             } else if (!ch->is_cached_empty || old_cached_empty_chunks > max_cached) {
                 /* Unlink and munmap/VirtualFree back to OS! */
+                if (old_free_chunk_hint == ch) old_free_chunk_hint = NULL;
                 if (ch->is_cached_empty && old_cached_empty_chunks > 0u) --old_cached_empty_chunks;
                 if (ch->prev) ch->prev->next = ch->next;
                 else old_chunks_head = ch->next;

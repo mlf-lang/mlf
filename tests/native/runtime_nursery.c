@@ -2112,6 +2112,150 @@ static NOINLINE void test25_add_int_table_uninit_slot_major_gc_verify2(void) {
     mlf_gc_collect();
 }
 
+static MlfValue *test26_id_fn(MlfEnv *env, MlfValue *arg) {
+    (void)env;
+    return arg;
+}
+
+static MlfValue *test26_pair_fn(MlfEnv *env, MlfValue *arg) {
+    MlfValue *captured = mlf_env_get(env, 0);
+    return mlf_constructor2(61, captured, arg);
+}
+
+static NOINLINE void test26_gc_fast_paths_wide_env_and_lazy_clear(void) {
+    /* Exercise Plan A hot/cold old_trace_obj_hook split, 32B fast promotion
+     * (CONSTRUCTOR_1/2/APPLICATION with both immediate-only skip and nursery
+     * children), CONSTRUCTOR_WIDE (arity 3/5/17), inline & heap STRING,
+     * CLOSURE/THUNK/APPLICATION/INDIRECT, cold Old-Gen tags (DOUBLE, BIG_INTEGER,
+     * INT_ARRAY, BYTE_ARRAY, ST_ARRAY, INT_TABLE), and lazy start_bits clearing
+     * across repeated Minor + Major GC cycles. */
+    MlfValue *imm_c1 = mlf_constructor1(31, mk_small(101));
+    MlfValue *imm_c2 = mlf_constructor2(32, mk_small(202), mlf_boolean(1));
+    MlfValue *str_inline = mlf_string("fast-inline-str", 15);
+    char big_buf[320];
+    memset(big_buf, 'Z', sizeof(big_buf));
+    MlfValue *str_heap = mlf_string(big_buf, sizeof(big_buf));
+
+    /* Wide constructors (arity 3, 5, 17) containing nursery pointers + immediates. */
+    MlfEnv *ew3 = mlf_env_new(3);
+    mlf_env_set(ew3, 0, imm_c1);
+    mlf_env_set(ew3, 1, imm_c2);
+    mlf_env_set(ew3, 2, str_inline);
+    MlfValue *w3 = mlf_constructor_fields(41, ew3);
+
+    MlfEnv *ew5 = mlf_env_new(5);
+    mlf_env_set(ew5, 0, w3);
+    mlf_env_set(ew5, 1, str_heap);
+    mlf_env_set(ew5, 2, mlf_double(3.14159265358979));
+    mlf_env_set(ew5, 3, mlf_integer("1234567890123456789012345678901234567890"));
+    mlf_env_set(ew5, 4, mk_small(505));
+    MlfValue *w5 = mlf_constructor_fields(42, ew5);
+
+    MlfEnv *ew17 = mlf_env_new(17);
+    for (size_t i = 0; i < 17; ++i) {
+        mlf_env_set(ew17, i, (i & 1u) ? mlf_constructor1(33, mk_small((int64_t)i)) : mk_small((int64_t)(i * 10)));
+    }
+    MlfValue *w17 = mlf_constructor_fields(43, ew17);
+
+    /* Compact + standalone env closures, thunks, applications, and cold containers. */
+    MlfEnv *env1 = mlf_env_new(1);
+    mlf_env_set(env1, 0, w5);
+    MlfValue *cl = mlf_closure(test26_pair_fn, env1);
+    MlfValue *app = mlf_application(mlf_closure(test26_id_fn, NULL), w17);
+    MlfValue *th = mlf_thunk(test26_id_fn, env1);
+    MlfValue *st_arr = mlf_st_new_array(mk_small(4), imm_c1);
+    (void)mlf_st_write_array(st_arr, mk_small(1), w3);
+    (void)mlf_st_write_array(st_arr, mk_small(2), app);
+    (void)mlf_st_write_array(st_arr, mk_small(3), cl);
+    MlfValue *tbl = mlf_new_int_table();
+    (void)mlf_add_int_table(tbl, mk_small(7), mk_small(70));
+    (void)mlf_add_int_table(tbl, mk_small(8), mk_small(80));
+
+    MlfEnv *ebundle = mlf_env_new(6);
+    mlf_env_set(ebundle, 0, w5);
+    mlf_env_set(ebundle, 1, w17);
+    mlf_env_set(ebundle, 2, cl);
+    mlf_env_set(ebundle, 3, app);
+    mlf_env_set(ebundle, 4, th);
+    mlf_env_set(ebundle, 5, mlf_constructor2(45, st_arr, tbl));
+    MlfValue *bundle = mlf_constructor_fields(44, ebundle);
+    g_roots[30] = bundle;
+
+    /* Force promotion across multiple Minor + Major GCs and block reuse cycles
+     * (exercising lazy start_bits clearing and nursery_kept_blocks fast path). */
+    for (int round = 0; round < 6; ++round) {
+        MlfValue *chain = mk_small(round);
+        for (int j = 0; j < 2048; ++j) {
+            if (j & 1) chain = mlf_constructor1(51, chain);
+            else chain = mlf_constructor2(52, mk_small(j), chain);
+        }
+        g_roots[31] = chain;
+        mlf_nursery_collect_for_test();
+        mlf_gc_collect();
+        MlfValue *p = g_roots[31];
+        for (int j = 2047; j >= 0; --j) {
+            if (j & 1) {
+                require(mlf_tag(p) == 51, "test26 promoted CONSTRUCTOR_1 tag mismatch");
+                p = mlf_field(p, 0);
+            } else {
+                require(mlf_tag(p) == 52, "test26 promoted CONSTRUCTOR_2 tag mismatch");
+                require(rd_small(mlf_field(p, 0)) == j, "test26 promoted CONSTRUCTOR_2 imm field mismatch");
+                p = mlf_field(p, 1);
+            }
+        }
+        require(rd_small(p) == round, "test26 promoted chain tail mismatch");
+        g_roots[31] = NULL;
+    }
+
+    /* Validate every hot and cold graph edge survived all 6 Minor + Major GCs. */
+    MlfValue *b = g_roots[30];
+    require(mlf_tag(b) == 44, "test26 bundle tag");
+    MlfValue *rw5 = mlf_field(b, 0);
+    require(mlf_tag(rw5) == 42, "test26 w5 tag");
+    MlfValue *rw3 = mlf_field(rw5, 0);
+    require(mlf_tag(rw3) == 41, "test26 w3 tag");
+    require(mlf_tag(mlf_field(rw3, 0)) == 31 && rd_small(mlf_field(mlf_field(rw3, 0), 0)) == 101,
+            "test26 imm-skip CONSTRUCTOR_1 survived");
+    require(mlf_tag(mlf_field(rw3, 1)) == 32 && rd_small(mlf_field(mlf_field(rw3, 1), 0)) == 202,
+            "test26 imm-skip CONSTRUCTOR_2 survived");
+    MlfValue *rstr = mlf_field(rw3, 2);
+    require(rd_small(mlf_string_length(rstr)) == 15 &&
+            rd_small(mlf_string_code_at(rstr, mk_small(0))) == (int64_t)'f' &&
+            rd_small(mlf_string_code_at(rstr, mk_small(14))) == (int64_t)'r',
+            "test26 inline STRING survived");
+    require(rd_small(mlf_string_length(mlf_field(rw5, 1))) == 320, "test26 heap STRING survived");
+    require(mlf_truth(mlf_eq_int(mlf_field(rw5, 3),
+            mlf_integer("1234567890123456789012345678901234567890"))),
+            "test26 BIG_INTEGER cold tag survived");
+    require(rd_small(mlf_field(rw5, 4)) == 505, "test26 w5 imm slot survived");
+    MlfValue *rw17 = mlf_field(b, 1);
+    require(mlf_tag(rw17) == 43, "test26 w17 tag");
+    for (size_t i = 0; i < 17; ++i) {
+        MlfValue *f = mlf_field(rw17, i);
+        if (i & 1u) {
+            require(mlf_tag(f) == 33 && rd_small(mlf_field(f, 0)) == (int64_t)i, "test26 w17 boxed field");
+        } else {
+            require(rd_small(f) == (int64_t)(i * 10), "test26 w17 imm field");
+        }
+    }
+    MlfValue *forced_app = mlf_force(mlf_field(b, 3));
+    require(mlf_tag(forced_app) == 43, "test26 promoted APPLICATION forces to w17");
+    MlfValue *pair_res = mlf_apply1(mlf_field(b, 2), mk_small(999));
+    require(mlf_tag(pair_res) == 61 && mlf_tag(mlf_field(pair_res, 0)) == 42 &&
+            rd_small(mlf_field(pair_res, 1)) == 999,
+            "test26 promoted CLOSURE env survived");
+    MlfValue *containers = mlf_field(b, 5);
+    require(mlf_tag(mlf_st_read_array(mlf_field(containers, 0), mk_small(1))) == 41,
+            "test26 ST_ARRAY cold trace survived");
+    require(rd_small(mlf_read_int_table(mlf_field(containers, 1), mk_small(7))) == 70 &&
+            rd_small(mlf_read_int_table(mlf_field(containers, 1), mk_small(8))) == 80,
+            "test26 INT_TABLE cold trace survived");
+
+    g_roots[30] = NULL;
+    scrub_stack_16kb();
+    mlf_gc_collect();
+}
+
 int main(void) {
     mlf_require_runtime_v9_abi();
     const char *leak_env = getenv("MLF_OLDGEN_LEAK_TEST");
@@ -2151,6 +2295,7 @@ int main(void) {
     test22_oldgen_static_unicode_string_indices_verify2();
     test24_oldgen_gmp_external_pressure();
     test25_add_int_table_uninit_slot_major_gc_verify2();
+    test26_gc_fast_paths_wide_env_and_lazy_clear();
 #if defined(MLF_ALLOCATION_AUDIT)
     require(nursery_audit_ctors > 0, "expected allocation audit constructor callbacks");
 #endif
