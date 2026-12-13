@@ -389,9 +389,105 @@ xTypeAndDataChecks = do
   check "xtype/substitute-skips-body-when-target-not-free"
     (typeShape (T.XForall (T.XTyVar 1) int (T.XArrow (var 1) bool))) (typeShape unusedBody)
 
+localOrderingChecks :: IO ()
+localOrderingChecks = do
+  let node tag parent flag = T.Node tag parent flag
+      flex tag = node tag T.Nothing T.Flexible
+      smallGraph = G.mkGraph (IM.fromList
+        [(1, flex (T.GArr 2 3)), (2, flex T.GBot), (3, flex T.GBot)]) IM.empty 4
+      smallCtx = E.prepareTypes smallGraph
+  -- Small subtrees (<= 64 nodes) must resolve via bounded local DFS without forcing LocalBoundOrder.
+  check "inference/local-small-subtree-does-not-force-index" [2,3]
+    (E.orderBoundCandidates (error "small root forced local bound order") smallCtx smallGraph 1 (IS.fromList [2,3]))
+  -- Large dense reachable tree + large unreachable imported junk component (including shared/cyclic junk).
+  let depth = 80
+      chain = quantifiedGraph 0 1 depth
+      junkBase = 500
+      junkNodes = IM.fromList
+        ([(junkBase + i, flex (T.GArr (junkBase + ((i + 1) `mod` 200)) (junkBase + ((i + 7) `mod` 200))))
+         | i <- [0..199 :: H.Int]])
+      combined = G.mkGraph (IM.union (G.nodes chain) junkNodes) (G.links chain) 800
+  initial <- right "inference/prepare-dense-with-junk" (Solver.prepare chain)
+  solved <- right "inference/normalize-dense-with-junk" (Solver.finishNormalized initial)
+  let solvedGraph = Solver.solverGraph solved
+      solvedBindings = Solver.bindingChildren solved
+      solvedCtx = E.prepareValidatedSolvedTypes solved
+      denseLocal = E.localBoundOrder solvedCtx (T.Just solvedBindings) solvedGraph
+  check "inference/large-dense-reachable-subgraph-selects-dense-order" True
+    (case denseLocal of E.DenseBoundOrder {} -> True; _ -> False)
+  let withJunkGraph = G.mkGraph (IM.union (G.nodes solvedGraph) junkNodes) (G.links solvedGraph) 900
+      withJunkCtx = E.prepareTypesWith (T.Just solvedBindings) withJunkGraph
+      junkLocal = E.localBoundOrder withJunkCtx (T.Just solvedBindings) withJunkGraph
+      fullRef = E.boundOrder solvedGraph
+  forM_ (IM.keys (G.nodes solvedGraph)) $ \n -> do
+    let root = E.boundRoot n (G.nodeAt solvedGraph n)
+        cands = IM.findWithDefault IS.empty n solvedBindings
+        eligible identity = let v = G.nodeAt solvedGraph identity in E.isFlexible (G.flag v) && not (G.isGen (G.tag v))
+        wanted = IS.filter eligible cands
+    check "inference/local-dense-order-matches-boundOrder"
+      (E.orderedBoundCandidates fullRef solvedGraph root wanted)
+      (E.orderBoundCandidates denseLocal solvedCtx solvedGraph root wanted)
+    check "inference/local-order-ignores-unreachable-junk-components"
+      (E.orderedBoundCandidates fullRef solvedGraph root wanted)
+      (E.orderBoundCandidates junkLocal withJunkCtx withJunkGraph root wanted)
+  -- Signed extreme IDs must not overflow high - low in dense check and must match exact postorder.
+  let lo = minBound + 11
+      hi = maxBound - 11
+      extremeBindings = IM.singleton hi (IS.fromList [lo, 42, 77])
+      extremeGraph = G.mkGraph (IM.fromList
+        [(77, flex (T.GArr 100 42)), (lo, flex T.GBot), (42, flex T.GBot), (hi, flex (T.GGen 77))])
+        (IM.fromList [(100, 101), (101, lo)]) 200
+      extremeCtx = E.prepareTypesWith (T.Just extremeBindings) extremeGraph
+      extremeOrder = E.localBoundOrder extremeCtx (T.Just extremeBindings) extremeGraph
+  check "inference/extreme-signed-ids-select-sparse-local-order" True
+    (case extremeOrder of E.SparseBoundOrder {} -> True; _ -> False)
+  check "inference/extreme-signed-ids-match-postorder" [lo, 42, 77]
+    (E.orderBoundCandidates extremeOrder extremeCtx extremeGraph 77 (IS.fromList [77, 42, lo]))
+  -- Deterministic pseudo-random DAGs across small, medium, and large (>64, >=128) sizes,
+  -- mixing trees, shared diamonds, repeated edges, and aliases.
+  let lcg s = (s * 6364136223846793005 + 1442695040888963407) `mod` 2147483647
+      takeRand 0 _ = []
+      takeRand k s = let s' = lcg s in s' : takeRand (k - 1) s'
+  forM_ ([1..24 :: Int]) $ \seed -> do
+    let size = case seed `mod` 3 of { 0 -> 150; 1 -> 80; _ -> 18 }
+        stride = if seed `mod` 4 == 0 then 997 else 1
+        offset = if seed `mod` 5 == 0 then (-50000) else 0
+        nid i = offset + stride * fromIntegral i
+        rands = takeRand (size * 4) (seed * 7919 + 17)
+        mkNode i =
+          let r1 = rands !! (i * 3)
+              r2 = rands !! (i * 3 + 1)
+              r3 = rands !! (i * 3 + 2)
+              remN = size - 1 - i
+              tag
+                | remN <= 0 = T.GBot
+                | seed `mod` 6 == 0 && i + 2 < size =
+                    -- tree-like deep chain with occasional shared edge
+                    T.GArr (nid (i + 1)) (nid (if r1 `mod` 13 == 0 then size - 1 else i + 2))
+                | r1 `mod` 5 == 0 = T.GBot
+                | r1 `mod` 5 == 1 = T.GCon "P" [nid (i + 1 + (r2 `mod` remN)), nid (i + 1 + (r3 `mod` remN)), nid (i + 1 + (r2 `mod` remN))]
+                | otherwise = T.GArr (nid (i + 1 + (r2 `mod` remN))) (nid (i + 1 + (r3 `mod` remN)))
+          in (nid i, flex tag)
+        graph = G.mkGraph (IM.fromList (map mkNode [0..size - 1])) IM.empty (nid size + 10)
+        refOrder = E.boundOrder graph
+        roots = [nid 0, nid (size `div` 4), nid (size `div` 2)]
+        bindings = IM.fromList [(r, IS.fromList (filter (\x -> x `mod` 2 == 0) (G.orderedBelow graph r))) | r <- roots]
+        ctx = E.prepareTypesWith (T.Just bindings) graph
+        locOrder = E.localBoundOrder ctx (T.Just bindings) graph
+    forM_ roots $ \r -> do
+      let cands = IM.findWithDefault IS.empty r bindings
+          expected = filter (\x -> IS.member x cands) (G.orderedBelow graph r)
+      check ("inference/random-dag-local-order-seed-" ++ show seed)
+        expected
+        (E.orderBoundCandidates locOrder ctx graph r cands)
+      check ("inference/random-dag-boundOrder-seed-" ++ show seed)
+        expected
+        (E.orderedBoundCandidates refOrder graph r cands)
+
 run :: IO ()
 run = do
   orderingChecks
+  localOrderingChecks
   translationChecks
   dagTranslationChecks
   pathChecks

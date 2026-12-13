@@ -49,26 +49,28 @@ module Bootstrap.Elaborate where {
     nodes = G.nodes graph;
     count = IM.size nodes;
     bindings = Solver.bindingChildren solved;
-    order = boundOrder graph;
-    sparse = prepareTypesUsing (Just bindings) order graph;
+    sparse = prepareTypesLocalWith (Just bindings) graph;
     dense low high = let {
+      order = localBoundOrder result (Just bindings) graph;
+      fallback = prepareTypesLocal (Just bindings) order graph;
       result = DenseTypeContext graph low high
         (runST (stBind (newSTArray (high - low + 1) Nothing)
           (\table -> stBind (fillTypeCells low result order bindings (IM.toList nodes) table)
-            (\_ -> freezeSTArray table)))) sparse
+            (\_ -> freezeSTArray table)))) fallback
     } in result
   } in if count < 128 then sparse else case (,) (IM.lookupMin nodes) (IM.lookupMax nodes) of {
     (,) (Just ((,) low _)) (Just ((,) high _)) ->
       let { space = high - low } in
-      if space >= 0 && space <= 262144 && space <= 3 * count then dense low high else sparse;
+      if (low >= 0 || high <= low + 262144) && space >= 0 && space <= 262144 && space <= 3 * count
+      then dense low high else sparse;
     _ -> sparse
   };
-  fillTypeCells :: forall s. Int -> TypeContext -> BoundOrder -> IntMap IntSet -> [] ((,) Int Node)
+  fillTypeCells :: forall s. Int -> TypeContext -> LocalBoundOrder -> IntMap IntSet -> [] ((,) Int Node)
     -> STArray s (Maybe TypeCell) -> ST s ();
   fillTypeCells low context order bindings entries table = case entries of {
     [] -> stReturn ();
     (:) ((,) n node) rest -> let {
-      cell = TypeCell node (typeAtNode context n node) (boundsAtIndexedUsing order context bindings n node)
+      cell = TypeCell node (typeAtNode context n node) (boundsAtIndexedLocal order context bindings n node)
     } in stBind (writeSTArray table (n - low) (Just cell)) (\_ -> fillTypeCells low context order bindings rest table)
   };
   readTypeCell context n = case context of {
@@ -81,9 +83,17 @@ module Bootstrap.Elaborate where {
     Nothing -> let { live = G.resolve graph n } in mapOptional ((,) live) (readTypeCell context live)
   };
   prepareTypesWith :: Maybe (IntMap IntSet) -> Graph -> TypeContext;
-  prepareTypesWith bindings graph = prepareTypesUsing bindings (boundOrder graph) graph;
+  prepareTypesWith = prepareTypesLocalWith;
+  prepareTypesLocalWith :: Maybe (IntMap IntSet) -> Graph -> TypeContext;
+  prepareTypesLocalWith bindings graph = let {
+    order = localBoundOrder context bindings graph;
+    context = prepareTypesLocal bindings order graph
+  } in context;
   prepareTypesUsing :: Maybe (IntMap IntSet) -> BoundOrder -> Graph -> TypeContext;
-  prepareTypesUsing bindings order graph =
+  prepareTypesUsing bindings (BoundOrder trees ranks) graph =
+    prepareTypesLocal bindings (SparseBoundOrder trees ranks) graph;
+  prepareTypesLocal :: Maybe (IntMap IntSet) -> LocalBoundOrder -> Graph -> TypeContext;
+  prepareTypesLocal bindings order graph =
     let {
       context :: TypeContext;
       context =
@@ -99,7 +109,7 @@ module Bootstrap.Elaborate where {
       renderBounds n node = case bindings of {
         Nothing -> if IM.notMember n (G.links graph)
           then boundsAtNode context n node else boundsAtRaw context n;
-        Just children -> boundsAtIndexedUsing order context children n node
+        Just children -> boundsAtIndexedLocal order context children n node
       }
     } in
     context;
@@ -190,6 +200,10 @@ module Bootstrap.Elaborate where {
   -- overlapping subtree checks; neither it nor the ranks is needed for an
   -- empty or singleton bound query.
   data BoundOrder = BoundOrder (IntMap Bool) (IntMap Int);
+  data LocalBoundOrder =
+    SparseBoundOrder (IntMap Bool) (IntMap Int) |
+    DenseBoundOrder Int Int (Int -> Bool) (Int -> Int);
+  data OrderTask = OrderVisit Int | OrderFinish Int ([] Int);
   boundOrder :: Graph -> BoundOrder;
   boundOrder graph = let {
     nodes = IM.filter (\node -> not (G.isGen (G.tag node))) (G.nodes graph);
@@ -216,12 +230,276 @@ module Bootstrap.Elaborate where {
       else filter (\identity -> IS.member identity candidates) (G.orderedBelow graph root)
     }
   };
+  resolveNodeIn :: TypeContext -> Graph -> Int -> (,) Int Node;
+  resolveNodeIn context graph original = case lookupTypeCell context graph original of {
+    Just ((,) live (TypeCell value _ _)) -> (,) live value;
+    Nothing -> let { live = G.resolve graph original } in (,) live (G.nodeAtRepresentative graph original live)
+  };
+  pushOrderChildren :: [] Int -> [] OrderTask -> [] OrderTask;
+  pushOrderChildren children tail = case children of {
+    [] -> tail;
+    (:) a [] -> (:) (OrderVisit a) tail;
+    (:) a ((:) b []) -> (:) (OrderVisit a) ((:) (OrderVisit b) tail);
+    (:) a rest -> (:) (OrderVisit a) (pushOrderChildren rest tail)
+  };
+  pushIntChildren :: [] Int -> [] Int -> [] Int;
+  pushIntChildren children tail = case children of {
+    [] -> tail;
+    (:) a [] -> (:) a tail;
+    (:) a ((:) b []) -> (:) a ((:) b tail);
+    (:) a rest -> (:) a (pushIntChildren rest tail)
+  };
+  -- Small subtrees (the common case for polymorphic schemes) finish in one
+  -- bounded root-local DFS without building any graph-wide rank table.
+  orderedBelowBounded :: Int -> TypeContext -> Graph -> Int -> IntSet -> Maybe ([] Int);
+  orderedBelowBounded limit context graph root candidates = let {
+    loop remaining seen revOrder tasks = seq remaining (seq seen (seq revOrder (case tasks of {
+      [] -> Just (reverse revOrder);
+      (:) (OrderFinish identity _) rest ->
+        let { nextOrder = if IS.member identity candidates then (:) identity revOrder else revOrder } in
+        loop remaining seen nextOrder rest;
+      (:) (OrderVisit original) rest -> case resolveNodeIn context graph original of {
+        (,) identity node ->
+          if IS.member identity seen then loop remaining seen revOrder rest
+          else if remaining <= 0 then Nothing
+          else let {
+            nextSeen = IS.insert identity seen;
+            nextRem = remaining - 1;
+            cs = G.children (G.tag node);
+            nextTasks = pushOrderChildren cs ((:) (OrderFinish identity cs) rest)
+          } in loop nextRem nextSeen revOrder nextTasks
+      }
+    })))
+  } in loop limit IS.empty [] [OrderVisit root];
+  -- Restrict rank indexing to the subgraph reachable from multi-bound roots.
+  -- Large dense reachable subgraphs use flat STArray tables; small or sparse
+  -- subgraphs use compact local IntMaps over the discovered nodes only.
+  localBoundOrder :: TypeContext -> Maybe (IntMap IntSet) -> Graph -> LocalBoundOrder;
+  localBoundOrder context bindings graph = let {
+    nodes = G.nodes graph;
+    eligible identity = let {
+      child = case readTypeCell context identity of {
+        Just (TypeCell value _ _) -> value; Nothing -> IM.get identity nodes
+      }
+    } in isFlexible (G.flag child) && not (G.isGen (G.tag child));
+    hasTwoEligible count items = case items of {
+      [] -> False;
+      (:) identity rest -> if eligible identity
+        then (if count >= 1 then True else hasTwoEligible 1 rest)
+        else hasTwoEligible count rest
+    };
+    collectRoots entries acc = case entries of {
+      [] -> acc;
+      (:) ((,) parent set) rest ->
+        if hasTwoEligible 0 (IS.toList set) then
+          case (case readTypeCell context parent of {
+            Just (TypeCell value _ _) -> Just value;
+            Nothing -> IM.lookup parent nodes
+          }) of {
+            Just parentNode -> collectRoots rest ((:) (boundRoot parent parentNode) acc);
+            Nothing -> collectRoots rest acc
+          }
+        else collectRoots rest acc
+    };
+    demandedRoots = case bindings of {
+      Just children -> collectRoots (IM.toList children) [];
+      Nothing -> IM.keys (IM.filter (\node -> not (G.isGen (G.tag node))) nodes)
+    };
+    discover seen acc count low high stack = seq seen (seq count (seq low (seq high (case stack of {
+      [] -> (,,,) acc count low high;
+      (:) original rest -> case resolveNodeIn context graph original of {
+        (,) identity node ->
+          if IS.member identity seen || G.isGen (G.tag node) then discover seen acc count low high rest
+          else let {
+            nextSeen = IS.insert identity seen;
+            nextCount = count + 1;
+            nextLow = if count == 0 then identity else min low identity;
+            nextHigh = if count == 0 then identity else max high identity;
+            nextStack = pushIntChildren (G.children (G.tag node)) rest
+          } in discover nextSeen ((:) ((,) identity node) acc) nextCount nextLow nextHigh nextStack
+      }
+    }))))
+  } in case discover IS.empty [] 0 0 0 demandedRoots of {
+    (,,,) discovered count low high ->
+      if count == 0 then SparseBoundOrder IM.empty IM.empty
+      else if count >= 128 && (low >= 0 || high <= low + 262144) &&
+        let { space = high - low } in space >= 0 && space <= 262144 && space <= 3 * count
+      then buildDenseBoundOrder context graph low high discovered
+      else buildSparseBoundOrder context graph discovered
+  };
+  buildSparseBoundOrder :: TypeContext -> Graph -> [] ((,) Int Node) -> LocalBoundOrder;
+  buildSparseBoundOrder context graph discovered = let {
+    incoming = foldlStrict
+      (\table ((,) _ node) -> foldlStrict
+        (\next child -> IM.insertWith (\_ _ -> False) (fst (resolveNodeIn context graph child)) True next)
+        table (G.children (G.tag node))) IM.empty discovered;
+    initialTasks = foldlStrict
+      (\acc ((,) identity _) -> if IM.notMember identity incoming then (:) (OrderVisit identity) acc else acc)
+      [] discovered;
+    allUnshared trees children = case children of {
+      [] -> True;
+      (:) child rest -> let { live = fst (resolveNodeIn context graph child) } in
+        IM.findWithDefault False live incoming && IM.findWithDefault False live trees && allUnshared trees rest
+    };
+    loop seen nextRank ranks trees tasks = seq seen (seq nextRank (seq ranks (seq trees (case tasks of {
+      [] -> SparseBoundOrder trees ranks;
+      (:) (OrderFinish identity cs) rest -> let {
+        nextRanks = IM.insert identity nextRank ranks;
+        isTree = allUnshared trees cs;
+        nextTrees = IM.insert identity isTree trees;
+        followingRank = nextRank + 1
+      } in loop seen followingRank nextRanks nextTrees rest;
+      (:) (OrderVisit original) rest -> case resolveNodeIn context graph original of {
+        (,) identity node ->
+          if IS.member identity seen || G.isGen (G.tag node) then loop seen nextRank ranks trees rest
+          else let {
+            nextSeen = IS.insert identity seen;
+            cs = G.children (G.tag node);
+            nextTasks = pushOrderChildren cs ((:) (OrderFinish identity cs) rest)
+          } in loop nextSeen nextRank ranks trees nextTasks
+      }
+    }))))
+  } in loop IS.empty 0 IM.empty IM.empty initialTasks;
+  buildDenseBoundOrder :: TypeContext -> Graph -> Int -> Int -> [] ((,) Int Node) -> LocalBoundOrder;
+  buildDenseBoundOrder context graph low high discovered = let {
+    size = high - low + 1;
+    inRange identity = low <= identity && identity <= high;
+    result = runST (stBind (newSTArray size (-1)) (\inDeg ->
+      stBind (newSTArray size False) (\treeArr ->
+      stBind (newSTArray size (-1)) (\rankArr ->
+      stBind (newSTArray size Nothing) (\nodeArr ->
+      stBind (denseMarkNodes low inDeg nodeArr discovered) (\_ ->
+      stBind (denseCountIncoming context graph low high inDeg nodeArr discovered) (\_ ->
+      stBind (denseCollectRoots low inDeg discovered []) (\roots ->
+      stBind (denseWalkOrder context graph low high inDeg treeArr rankArr nodeArr 0 roots) (\_ ->
+      stBind (freezeSTArray treeArr) (\frozenTrees ->
+      stBind (freezeSTArray rankArr) (\frozenRanks ->
+        stReturn ((,) frozenTrees frozenRanks))))))))))))
+  } in case result of { (,) trees ranks -> DenseBoundOrder low high trees ranks };
+  denseMarkNodes :: forall s. Int -> STArray s Int -> STArray s (Maybe Node) -> [] ((,) Int Node) -> ST s ();
+  denseMarkNodes low inDeg nodeArr entries = case entries of {
+    [] -> stReturn ();
+    (:) ((,) identity node) rest -> let { slot = identity - low } in
+      stBind (writeSTArray inDeg slot 0) (\_ ->
+      stBind (writeSTArray nodeArr slot (Just node)) (\_ -> denseMarkNodes low inDeg nodeArr rest))
+  };
+  denseResolve :: forall s. TypeContext -> Graph -> Int -> Int -> STArray s (Maybe Node) -> Int -> ST s (Maybe ((,) Int Node));
+  denseResolve context graph low high nodeArr original =
+    if low <= original && original <= high then
+      stBind (readSTArray nodeArr (original - low)) (\cached -> case cached of {
+        Just node -> stReturn (Just ((,) original node));
+        Nothing -> case resolveNodeIn context graph original of {
+          (,) live node -> if low <= live && live <= high then stReturn (Just ((,) live node)) else stReturn Nothing
+        }
+      })
+    else case resolveNodeIn context graph original of {
+      (,) live node -> if low <= live && live <= high then stReturn (Just ((,) live node)) else stReturn Nothing
+    };
+  denseCountChildren :: forall s. TypeContext -> Graph -> Int -> Int -> STArray s Int -> STArray s (Maybe Node) -> [] Int -> ST s ();
+  denseCountChildren context graph low high inDeg nodeArr children = case children of {
+    [] -> stReturn ();
+    (:) child rest -> stBind (denseResolve context graph low high nodeArr child) (\resolved -> case resolved of {
+      Nothing -> denseCountChildren context graph low high inDeg nodeArr rest;
+      Just ((,) live _) -> let { slot = live - low } in
+        stBind (readSTArray inDeg slot) (\degree ->
+          let { step = denseCountChildren context graph low high inDeg nodeArr rest } in
+          if degree == 0 then stBind (writeSTArray inDeg slot 1) (\_ -> step)
+          else if degree == 1 then stBind (writeSTArray inDeg slot 2) (\_ -> step)
+          else step)
+    })
+  };
+  denseCountIncoming :: forall s. TypeContext -> Graph -> Int -> Int -> STArray s Int -> STArray s (Maybe Node) -> [] ((,) Int Node) -> ST s ();
+  denseCountIncoming context graph low high inDeg nodeArr entries = case entries of {
+    [] -> stReturn ();
+    (:) ((,) _ node) rest ->
+      stBind (denseCountChildren context graph low high inDeg nodeArr (G.children (G.tag node)))
+        (\_ -> denseCountIncoming context graph low high inDeg nodeArr rest)
+  };
+  denseCollectRoots :: forall s. Int -> STArray s Int -> [] ((,) Int Node) -> [] OrderTask -> ST s ([] OrderTask);
+  denseCollectRoots low inDeg entries acc = case entries of {
+    [] -> stReturn acc;
+    (:) ((,) identity _) rest ->
+      stBind (readSTArray inDeg (identity - low)) (\degree ->
+        denseCollectRoots low inDeg rest (if degree == 0 then (:) (OrderVisit identity) acc else acc))
+  };
+  denseAllUnshared :: forall s. TypeContext -> Graph -> Int -> Int -> STArray s Int -> STArray s Bool -> STArray s (Maybe Node) -> [] Int -> ST s Bool;
+  denseAllUnshared context graph low high inDeg treeArr nodeArr children = case children of {
+    [] -> stReturn True;
+    (:) child rest -> stBind (denseResolve context graph low high nodeArr child) (\resolved -> case resolved of {
+      Nothing -> stReturn False;
+      Just ((,) live _) -> let { slot = live - low } in
+        stBind (readSTArray inDeg slot) (\degree ->
+          if degree /= 1 then stReturn False
+          else stBind (readSTArray treeArr slot) (\ok ->
+            if ok then denseAllUnshared context graph low high inDeg treeArr nodeArr rest else stReturn False))
+    })
+  };
+  denseWalkOrder :: forall s. TypeContext -> Graph -> Int -> Int -> STArray s Int -> STArray s Bool -> STArray s Int -> STArray s (Maybe Node) -> Int -> [] OrderTask -> ST s ();
+  denseWalkOrder context graph low high inDeg treeArr rankArr nodeArr nextRank tasks = seq nextRank (case tasks of {
+    [] -> stReturn ();
+    (:) (OrderFinish identity cs) rest -> let { slot = identity - low; following = nextRank + 1 } in
+      stBind (writeSTArray rankArr slot nextRank) (\_ ->
+      stBind (denseAllUnshared context graph low high inDeg treeArr nodeArr cs) (\isTree ->
+      stBind (writeSTArray treeArr slot isTree) (\_ ->
+        denseWalkOrder context graph low high inDeg treeArr rankArr nodeArr following rest)));
+    (:) (OrderVisit original) rest -> stBind (denseResolve context graph low high nodeArr original) (\resolved -> case resolved of {
+      Nothing -> denseWalkOrder context graph low high inDeg treeArr rankArr nodeArr nextRank rest;
+      Just ((,) identity node) ->
+        if G.isGen (G.tag node) then denseWalkOrder context graph low high inDeg treeArr rankArr nodeArr nextRank rest
+        else let { slot = identity - low } in
+          stBind (readSTArray rankArr slot) (\state ->
+            if state /= (-1) then denseWalkOrder context graph low high inDeg treeArr rankArr nodeArr nextRank rest
+            else stBind (writeSTArray rankArr slot (-2)) (\_ ->
+              let { cs = G.children (G.tag node); nextTasks = pushOrderChildren cs ((:) (OrderFinish identity cs) rest) } in
+              denseWalkOrder context graph low high inDeg treeArr rankArr nodeArr nextRank nextTasks))
+    })
+  });
+  orderBoundCandidates :: LocalBoundOrder -> TypeContext -> Graph -> Int -> IntSet -> [] Int;
+  orderBoundCandidates order context graph root candidates = case IS.toList candidates of {
+    [] -> [];
+    (:) one [] -> (:) one [];
+    several -> case orderedBelowBounded 64 context graph root candidates of {
+      Just ordered -> ordered;
+      Nothing -> let {
+        fallback = filter (\identity -> IS.member identity candidates) (G.orderedBelow graph root);
+        liveRoot = fst (resolveNodeIn context graph root)
+      } in case order of {
+        SparseBoundOrder trees ranks ->
+          if IM.findWithDefault False liveRoot trees then
+            case traverseMaybe (\n -> mapOptional (\r -> (,) r n) (IM.lookup n ranks)) several of {
+              Just ranked -> map snd (sortBy (\a b -> compareInt (fst a) (fst b)) ranked);
+              Nothing -> fallback
+            }
+          else fallback;
+        DenseBoundOrder low high trees ranks ->
+          if low <= liveRoot && liveRoot <= high && trees (liveRoot - low) then
+            case traverseMaybe (\n ->
+              if low <= n && n <= high then
+                let { r = ranks (n - low) } in if r >= 0 then Just ((,) r n) else Nothing
+              else Nothing) several of {
+              Just ranked -> map snd (sortBy (\a b -> compareInt (fst a) (fst b)) ranked);
+              Nothing -> fallback
+            }
+          else fallback
+      }
+    }
+  };
+  traverseMaybe :: forall a b. (a -> Maybe b) -> [] a -> Maybe ([] b);
+  traverseMaybe f items = let {
+    loop acc pending = case pending of {
+      [] -> Just (reverse acc);
+      (:) x xs -> case f x of {
+        Nothing -> Nothing;
+        Just y -> loop ((:) y acc) xs
+      }
+    }
+  } in loop [] items;
   -- A solved, normalized graph certifies that a type binder reaches its
   -- children, and normalization makes unreachable Gen children rigid. Use
   -- the checked reverse index to answer empty and singleton bounds directly.
   -- Several bounds still follow the structural postorder used by elaboration.
   boundsAtIndexed :: TypeContext -> IntMap IntSet -> Int -> Node -> [] ((,) XTyVar XType);
-  boundsAtIndexed context = boundsAtIndexedUsing (boundOrder (contextGraph context)) context;
+  boundsAtIndexed context children = boundsAtIndexedLocal (localBoundOrder context (Just children) (contextGraph context)) context children;
   boundsAtIndexedUsing :: BoundOrder -> TypeContext -> IntMap IntSet -> Int -> Node -> [] ((,) XTyVar XType);
   boundsAtIndexedUsing order context children parent node = let {
     graph = contextGraph context;
@@ -232,6 +510,17 @@ module Bootstrap.Elaborate where {
     } in isFlexible (G.flag child) && not (G.isGen (G.tag child));
     candidates = IS.filter eligible (IM.findWithDefault IS.empty parent children);
     ordered = orderedBoundCandidates order graph (boundRoot parent node) candidates
+  } in map (\identity -> (,) (XTyVar identity) (typeAtIn context identity)) ordered;
+  boundsAtIndexedLocal :: LocalBoundOrder -> TypeContext -> IntMap IntSet -> Int -> Node -> [] ((,) XTyVar XType);
+  boundsAtIndexedLocal order context children parent node = let {
+    graph = contextGraph context;
+    eligible identity = let {
+      child = case readTypeCell context identity of {
+        Just (TypeCell value _ _) -> value; Nothing -> IM.get identity (G.nodes graph)
+      }
+    } in isFlexible (G.flag child) && not (G.isGen (G.tag child));
+    candidates = IS.filter eligible (IM.findWithDefault IS.empty parent children);
+    ordered = orderBoundCandidates order context graph (boundRoot parent node) candidates
   } in map (\identity -> (,) (XTyVar identity) (typeAtIn context identity)) ordered;
   boundsAtNode :: TypeContext -> Int -> Node -> [] ((,) XTyVar XType);
   boundsAtNode context parent node =
