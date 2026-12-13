@@ -249,14 +249,24 @@ module Bootstrap.LLVM.Codegen where {
                     else S.intersection O.compareName (A.strict f) (wwGuaranteedStrict f spec);
                   Nothing ->
                     if IM.member (O.nameId name) coreBodies then S.empty else A.strict f
+                };
+              safeBody =
+                case IM.lookup (O.nameId name) coreBodies of {
+                  Just coreBody -> Core.eraseJoinsConservative coreBody;
+                  Nothing -> A.functionBody f
                 }
-            } in A.WorkerFunction (A.parameters f) (A.functionBody f) (A.captures f) safeStrict (A.entrySummary f);
+            } in A.WorkerFunction (A.parameters f) safeBody (A.captures f) safeStrict (A.entrySummary f);
           soundStrictFs = M.mapWithKey tightenWorkerStrict fs;
+          strictFieldsView =
+            case prepared of {
+              Core.ProgramErasedFast tv _ -> tv;
+              Core.ProgramCoreFull coreTerm -> Core.eraseJoinsConservative coreTerm
+            };
           inferredFacts =
-            if closed then F.infer (M.map L.snd cs) soundStrictFs termView
+            if closed then F.infer (M.map L.snd cs) soundStrictFs strictFieldsView
             else if S.null names then M.empty
             else M.filterWithKey (\name _ -> S.member compareString name names)
-              (F.infer (M.map L.snd cs) soundStrictFs termView);
+              (F.infer (M.map L.snd cs) soundStrictFs strictFieldsView);
           wwPlan =
             if M.null inferredFacts
             then wwPlan0
@@ -3597,8 +3607,12 @@ module Bootstrap.LLVM.Codegen where {
   -- separate entry protocols and their own tail-call checks.
   workerTailEdges :: Output -> (XName -> Int) -> XErased -> [] Int;
   workerTailEdges state canonical expression = let {
+    fs = functions state;
     visit term rest = case term of {
-      XELet _ _ body -> visit body rest;
+      XELet n rhs body ->
+        if L.not (M.member O.compareName n fs) && isErasedReturnAlias n body
+        then visit rhs rest
+        else visit body rest;
       XELetRec _ body -> visit body rest;
       XECase _ alternatives -> L.foldr (\(XErasedAlternative _ body) more -> visit body more) rest alternatives;
       _ -> case O.applications term of {
@@ -3609,6 +3623,26 @@ module Bootstrap.LLVM.Codegen where {
         };
         _ -> rest
       }
+    }
+  } in visit expression [];
+  workerTailEdgesCore :: Output -> (XName -> Int) -> Core.CoreExpr -> [] Int;
+  workerTailEdgesCore state canonical expression = let {
+    fs = functions state;
+    visit term rest = case term of {
+      Core.CJoin _ _ _ rhs body -> visit rhs (visit body rest);
+      Core.CJoinRec _ defs body -> L.foldr (\((,,) _ _ rhs) more -> visit rhs more) (visit body rest) defs;
+      Core.CLet n rhs body ->
+        if L.not (M.member O.compareName n fs) && isCoreReturnAlias n body
+        then visit rhs rest
+        else visit body rest;
+      Core.CLetRec _ body -> visit body rest;
+      Core.CCase _ _ alts -> L.foldr (\(Core.CoreAlt _ body) more -> visit body more) rest alts;
+      Core.CApp (Core.CPrim PIfThenElse) [_, yes, no] -> visit yes (visit no rest);
+      Core.CApp (Core.CPrim PSeq) [_, next] -> visit next rest;
+      Core.CApp (Core.CVar name) args -> case boxedTailTarget state name (L.map (\_ -> XEInt 0) args) of {
+        Just _ -> (:) (canonical name) rest; Nothing -> rest
+      };
+      _ -> rest
     }
   } in visit expression [];
   -- Iterative DFS keeps the compiler stack bounded on large worker graphs.
@@ -3641,7 +3675,12 @@ module Bootstrap.LLVM.Codegen where {
     widths = M.foldlWithKeyStrict (\m name f -> IM.insert (canonical name) (logical f) m) IM.empty functionsHere;
     add m name f = let { key = canonical name } in
       if isDirectWWEntry state name then IM.insertWith L.append key [] m
-      else IM.insertWith L.append key (workerTailEdges state canonical (A.functionBody f)) m;
+      else let {
+        targets = case lookupCoreBody state (O.nameId name) of {
+          Just coreBody -> workerTailEdgesCore state canonical coreBody;
+          Nothing -> workerTailEdges state canonical (A.functionBody f)
+        }
+      } in IM.insertWith L.append key targets m;
     edges = M.foldlWithKeyStrict add IM.empty functionsHere;
     point m from to = IM.insertWith L.append from [to] m;
     transpose = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> point rest to from) m targets)
@@ -5350,7 +5389,10 @@ module Bootstrap.LLVM.Codegen where {
   -- Keep specialized entry selection, operand demand order and outlining rules.
   hasOrdinaryTailTransfer :: Output -> Int -> XErased -> Bool;
   hasOrdinaryTailTransfer state arity expression = case expression of {
-    XELet _ _ body -> hasOrdinaryTailTransfer state arity body;
+    XELet n rhs body ->
+      if L.not (M.member O.compareName n (functions state)) && isErasedReturnAlias n body
+      then hasOrdinaryTailTransfer state arity rhs
+      else hasOrdinaryTailTransfer state arity body;
     XELetRec _ body -> hasOrdinaryTailTransfer state arity body;
     XECase _ alternatives ->
       L.any (\(XErasedAlternative _ branch) -> hasOrdinaryTailTransfer state arity branch) alternatives;
