@@ -39,11 +39,14 @@ module Package.NativeArtifact where {
     interfaces = S.sortBy (\a b -> compareString (J.getText "crate_id" "" a) (J.getText "crate_id" "" b))
       (S.mapMaybe member graphRows);
     object = J.getText "path" "" native;
-    body = Artifact.objectPath metadata
-  } in J.object [(,) "crate_id" (J.get "crate_id" native), (,) "identity" (J.get "identity" native),
-    (,) "interfaces" (J.array interfaces),
-    (,) "contract" (file (O.parent object ++ "/contract.json") (J.get "contract_sha256" native)),
-    (,) "object" (file object (J.get "sha256" native)), (,) "checked" (file body (J.get body checked))];
+    body = Artifact.objectPath metadata;
+    base = J.object [(,) "crate_id" (J.get "crate_id" native), (,) "identity" (J.get "identity" native),
+      (,) "interfaces" (J.array interfaces),
+      (,) "contract" (file (O.parent object ++ "/contract.json") (J.get "contract_sha256" native)),
+      (,) "object" (file object (J.get "sha256" native)), (,) "checked" (file body (J.get body checked))]
+  } in if J.has "unfoldings_sha256" native
+    then J.set "unfoldings" (file (O.parent object ++ "/unfoldings.mlfu") (J.get "unfoldings_sha256" native)) base
+    else base;
 
   -- Clang supplies both values for the actual code generation flags. An
   -- absent/ambiguous target header makes this target ineligible for reuse.
@@ -274,6 +277,7 @@ module Package.NativeArtifact where {
     String -> J.Json -> String -> IO (Either String ((,) J.Json J.Json));
   artifactReceiptWith digest readManifest directory inputs symbol = do {
     let { manifest = directory ++ "/contract.json"; object = directory ++ "/unit.o";
+          unfoldings = directory ++ "/unfoldings.mlfu";
           identity = J.getText "crate_id" "" inputs;
           runtime = J.getText "runtime_abi" "" (J.get "target" inputs) };
     parsed <- readManifest manifest;
@@ -283,14 +287,24 @@ module Package.NativeArtifact where {
         contractHash <- digest manifest;
         let { eligible = J.equal (J.get "status" contract) (J.str "eligible") };
         objectHash <- if eligible then digest object else ioReturn (Right "");
+        unfoldingsHash <- if eligible then digest unfoldings else ioReturn (Right "");
+        strayUnfoldings <- if eligible then ioReturn False else fileExists unfoldings;
         ioReturn (do {
           digestValue <- contractHash;
           machine <- objectHash;
-          S.ensure (S.not eligible || S.not (eqString machine "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+          unfoldingsDigest <- unfoldingsHash;
+          let { emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" };
+          S.ensure (S.not strayUnfoldings)
+            "unsupported native cache directory contains unexpected unfoldings.mlfu";
+          S.ensure (S.not eligible || S.not (eqString machine emptySha))
             "native library object is empty";
+          S.ensure (S.not eligible || S.not (eqString unfoldingsDigest emptySha))
+            "native library unfolding table is empty";
           let { common = [(,) "status" (J.get "status" contract), (,) "crate_id" (J.str identity),
                            (,) "identity" (J.str symbol), (,) "contract_sha256" (J.str digestValue)];
-                evidence = if eligible then [(,) "sha256" (J.str machine)] else [(,) "reason" (J.get "reason" contract)];
+                evidence = if eligible
+                  then [(,) "sha256" (J.str machine), (,) "unfoldings_sha256" (J.str unfoldingsDigest)]
+                  else [(,) "reason" (J.get "reason" contract)];
                 fields = S.append common evidence;
                 receipt = J.Object (S.append [(,) "format" (J.str "MLF-NATIVE-ARTIFACT-1"), (,) "inputs" inputs] fields);
                 selection = J.set "contract" contract (J.Object (if eligible then (:) ((,) "path" (J.str object)) fields else fields)) };
@@ -336,17 +350,40 @@ module Package.NativeArtifact where {
   admit :: String -> J.Json -> String -> IO (Either String J.Json);
   admit directory inputs symbol = admitWith digestFile readJson directory inputs symbol;
 
-  data Pinned = Pinned String String (Maybe ((,) String String)) (Either String ((,) J.Json ((,) String String)));
+  data Pinned
+    = Pinned String String (Maybe ((,) String String)) (Either String ((,) J.Json ((,) String String)))
+    | PinnedWithUnfoldings String String (Maybe ((,) String String)) (Maybe ((,,) String String String))
+        (Either String ((,) J.Json ((,) String String)));
   pinnedCrate :: Pinned -> String;
-  pinnedCrate (Pinned owner _ _ _) = owner;
+  pinnedCrate pin = case pin of {
+    Pinned owner _ _ _ -> owner;
+    PinnedWithUnfoldings owner _ _ _ _ -> owner
+  };
   pinnedIdentity :: Pinned -> String;
-  pinnedIdentity (Pinned _ symbol _ _) = symbol;
+  pinnedIdentity pin = case pin of {
+    Pinned _ symbol _ _ -> symbol;
+    PinnedWithUnfoldings _ symbol _ _ _ -> symbol
+  };
   pinnedChecked :: Pinned -> Maybe ((,) String String);
-  pinnedChecked (Pinned _ _ checked _) = checked;
+  pinnedChecked pin = case pin of {
+    Pinned _ _ checked _ -> checked;
+    PinnedWithUnfoldings _ _ checked _ _ -> checked
+  };
+  pinnedUnfoldings :: Pinned -> Maybe ((,,) String String String);
+  pinnedUnfoldings pin = case pin of {
+    Pinned _ _ _ _ -> Nothing;
+    PinnedWithUnfoldings _ _ _ unfoldings _ -> unfoldings
+  };
   pinnedContract :: Pinned -> Either String J.Json;
-  pinnedContract (Pinned _ _ _ result) = S.mapEither S.fst result;
+  pinnedContract pin = case pin of {
+    Pinned _ _ _ result -> S.mapEither S.fst result;
+    PinnedWithUnfoldings _ _ _ _ result -> S.mapEither S.fst result
+  };
   pinnedObject :: Pinned -> ((,) String String);
-  pinnedObject (Pinned _ _ _ result) = S.either (\_ -> panic "unselected native object") S.snd result;
+  pinnedObject pin = case pin of {
+    Pinned _ _ _ result -> S.either (\_ -> panic "unselected native object") S.snd result;
+    PinnedWithUnfoldings _ _ _ _ result -> S.either (\_ -> panic "unselected native object") S.snd result
+  };
 
   -- Hash and decode the same snapshot. Caller-supplied expected hashes are
   -- independent of these files, including the initial hash of the plan itself.
@@ -470,16 +507,27 @@ module Package.NativeArtifact where {
   readProvider target graph hashes ((,) owner row) = do {
     let { symbol = S.either (\_ -> "") S.id (pinText "identity" row);
           checked = if J.has "checked" row then S.either (\_ -> Nothing) Just (filePin (J.get "checked" row)) else Nothing;
+          ownerInterfaceDigest = case S.find (\entry -> eqString (J.getText "crate_id" "" entry) owner)
+            (J.values (J.get "interfaces" row)) of {
+            Nothing -> Left ("missing owner interface digest in pinned plan: " ++ owner);
+            Just entry -> pinHash entry
+          };
           prepare = do {
             target;
             checkInterfaces graph hashes owner row;
             contract <- filePin (J.get "contract" row);
             object <- filePin (J.get "object" row);
-            Right ((,) contract object)
-          } };
+            unfoldings <- if J.has "unfoldings" row then do {
+              (,) uPath uSha <- filePin (J.get "unfoldings" row);
+              ifaceSha <- ownerInterfaceDigest;
+              Right (Just ((,,) uPath uSha ifaceSha))
+            } else Right Nothing;
+            Right ((,,) contract object unfoldings)
+          };
+          unfoldingsPin = S.either (\_ -> Nothing) (\((,,) _ _ u) -> u) prepare };
     result <- case prepare of {
       Left message -> ioReturn (Left message);
-      Right ((,) ((,) path hash) object) -> do {
+      Right ((,,) ((,) path hash) object _) -> do {
         saved <- pinnedJson path hash;
         case S.bindEither saved (validateContract LLVM.runtimeAbi owner symbol) of {
           Left message -> ioReturn (Left message);
@@ -491,7 +539,7 @@ module Package.NativeArtifact where {
         }
       }
     };
-    ioReturn (Pinned owner symbol checked result)
+    ioReturn (PinnedWithUnfoldings owner symbol checked unfoldingsPin result)
   };
 
   readPinnedPlan :: String -> String -> String -> [] ((,) String Artifact.CrateInterface) ->

@@ -3,7 +3,7 @@
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
 module MLF.CrateNativeCommand
-  (Plan, programRequest, libraryRequest, emitLibrary, emitLibraryUsing, recordedLibraryProof, emitFile, emitRetained, nativeContract, nativeContractHeader,
+  (Plan, LibraryRequest(..), programRequest, libraryRequest, emitLibrary, emitLibraryUsing, recordedLibraryProof, emitFile, emitRetained, nativeContract, nativeContractHeader,
    Program, programChunks, programObjects, programDecisions, emitDependencies) where {
   import MLF.Primitive;
   import Bootstrap.Types;
@@ -15,17 +15,20 @@ module MLF.CrateNativeCommand
   import qualified Bootstrap.CrateArtifact as Artifact;
   import qualified Bootstrap.CrateCodegen as CrateCodegen;
   import qualified Bootstrap.NativeCrate as NativeCrate;
+  import qualified Bootstrap.UnfoldingArtifact as UT;
   import qualified Bootstrap.LLVM as LLVM;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
   import qualified Bootstrap.X.Pretty as Pretty;
   import qualified Package.DependencyMode as DependencyMode;
   import qualified Package.NativeArtifact as NativeArtifact;
+  import qualified Package.OS as OS;
   import qualified Package.Json as J;
 
   fatal message = ioBind (putErr (message ++ "\n")) (\_ -> exitWith 1);
   requireResult :: forall a. Either String a -> IO a;
   requireResult result = case result of { Left message -> fatal message; Right value -> ioReturn value };
-  data Plan = Plan String String String J.Json;
+  data Plan = Plan String String String J.Json J.Json;
+  data LibraryRequest = LibraryRequest String String J.Json J.Json (Maybe String) J.Json;
   readRequest kind path = do {
     value <- ioBind (NativeArtifact.readJson path) requireResult;
     requireResult (do {
@@ -35,6 +38,30 @@ module MLF.CrateNativeCommand
       Right value
     })
   };
+  parseUnfoldingTables :: J.Json -> Either String J.Json;
+  parseUnfoldingTables value = case value of {
+    J.Null -> Right J.empty;
+    J.Object entries -> do {
+      _ <- L.traverseEither (\((,) crate entry) -> do {
+        L.ensure (stringLength crate > 0) "empty crate id in unfolding_tables";
+        _ <- NativeArtifact.filePin entry;
+        iface <- NativeArtifact.pinText "interface_sha256" entry;
+        L.ensure (UT.validDigest iface) ("invalid interface_sha256 in unfolding_tables: " ++ crate);
+        Right ()
+      }) entries;
+      Right (J.Object entries)
+    };
+    _ -> Left "invalid unfolding_tables object"
+  };
+  parseOptionalUnfoldingsOut :: J.Json -> Either String (Maybe String);
+  parseOptionalUnfoldingsOut value = case value of {
+    J.Null -> Right Nothing;
+    J.String path -> do {
+      L.ensure (stringLength path > 0 && L.not (Storage.hasNul path 0)) "invalid unfoldings output path";
+      Right (Just path)
+    };
+    _ -> Left "invalid unfoldings output path"
+  };
   programRequest path = do {
     request <- readRequest "program" path;
     requireResult (do {
@@ -42,7 +69,8 @@ module MLF.CrateNativeCommand
       digest <- NativeArtifact.pinHash request;
       target <- NativeArtifact.pinText "target" request;
       report <- NativeArtifact.pinText "report" request;
-      Right ((,) (Plan dependencies digest target (J.getObject "checked_unfoldings" request)) report)
+      tables <- parseUnfoldingTables (J.get "unfolding_tables" request);
+      Right ((,) (Plan dependencies digest target (J.getObject "checked_unfoldings" request) tables) report)
     })
   };
   libraryRequest path = do {
@@ -50,7 +78,10 @@ module MLF.CrateNativeCommand
     requireResult (do {
       identity <- NativeArtifact.pinText "identity" request;
       contract <- NativeArtifact.pinText "contract" request;
-      Right ((,,,) identity contract (J.getObject "checked_closure" request) (J.get "direct_providers" request))
+      unfoldingsOut <- parseOptionalUnfoldingsOut (J.get "unfoldings" request);
+      tables <- parseUnfoldingTables (J.get "unfolding_tables" request);
+      Right (LibraryRequest identity contract (J.getObject "checked_closure" request)
+        (J.get "direct_providers" request) unfoldingsOut tables)
     })
   };
   nativeContractHeader owner identity = J.object [
@@ -207,25 +238,85 @@ module MLF.CrateNativeCommand
         } in scan symbolCount symbolOffset
       }
     };
-  loadUnfoldings proof retained rows root = let {
+  verifyAdmittedInterfaceDigest metadata iface expected proof = do {
+    _ <- if J.has metadata proof then do {
+      proofDigest <- requireResult (NativeArtifact.pinText metadata proof);
+      requireResult (L.ensure (eqString expected proofDigest)
+        ("unfolding table interface SHA-256 differs from checked closure: " ++ Artifact.crateId iface))
+    } else ioReturn ();
+    rawIface <- Storage.readRaw metadata;
+    ifaceBytes <- requireResult rawIface;
+    actualIface <- byteArrayDigest ifaceBytes;
+    decodedIface <- ioBind (Artifact.decodeInterfaceBytes ifaceBytes) requireResult;
+    _ <- requireResult (L.ensure (Artifact.sameAdmittedInterface iface decodedIface)
+      ("checked interface changed during unfolding admission: " ++ metadata));
+    requireResult (L.ensure (eqString actualIface expected)
+      ("unfolding table interface SHA-256 mismatch: " ++ Artifact.crateId iface))
+  };
+  canonicalTargetPath :: String -> IO String;
+  canonicalTargetPath path = do {
+    exists <- fileExists path;
+    if exists then canonicalPath path else let {
+      norm = OS.normalize path;
+      dir = OS.parent norm;
+      name = OS.base norm
+    } in do {
+      dirExists <- directoryExists dir;
+      if dirExists then do {
+        canonDir <- canonicalPath dir;
+        ioReturn (canonDir ++ ("/" ++ name))
+      } else ioReturn norm
+    }
+  };
+  loadUnfoldings proof unfoldingTables retained rows root = let {
     wanted = NativeCrate.unfoldingRequests root;
     tailWanted = NativeCrate.tailUnfoldingRequests root;
+    selectKeys = Set.union compareString wanted (NativeCrate.crateForeignKeys root);
     headers = L.map L.snd rows;
     owner = Artifact.crateId (Artifact.objectInterface root);
     hasAny keys iface = L.any (\b -> Set.member compareString (L.fst b) keys) (Artifact.crateBindings iface);
     decodeVerified bytes iface = ioBind (Artifact.decodeObjectWithOpenReader Nothing
       (\input expected -> Artifact.decodeOpenObject input expected
         (Artifact.openInterfaceDependencies headers expected)) iface bytes) requireResult;
-    load known row@((,) metadata iface) = let {
+    collectLegacy isBuiltin iface object known poolKnown = let {
+      ownExports = Set.fromList compareString (L.map L.fst (Artifact.crateBindings iface));
+      poolWanted = Set.union compareString wanted ownExports
+    } in if isBuiltin then let {
+      builtinKnown = SourceMap.map (\((,) _ u) -> (,) (0 - 1) u)
+        (NativeCrate.collectUnfoldingsWithDepth wanted object SourceMap.empty);
+      builtinPool = SourceMap.map (\((,) _ u) -> (,) (0 - 1) u)
+        (NativeCrate.collectUnfoldingsWithDepth poolWanted object SourceMap.empty)
+    } in (,) (SourceMap.union compareString known builtinKnown)
+             (SourceMap.union compareString poolKnown builtinPool)
+    else (,) (NativeCrate.collectUnfoldingsWithDepth wanted object known)
+             (NativeCrate.collectUnfoldingsWithDepth poolWanted object poolKnown);
+    load ((,) known poolKnown) row@((,) metadata iface) = let {
+      cid = Artifact.crateId iface;
       path = Artifact.objectPath metadata;
-      isBuiltin = eqString (Artifact.crateId iface) Artifact.builtinCrateIdentity;
+      isBuiltin = eqString cid Artifact.builtinCrateIdentity;
+      hasTablePin = J.has cid unfoldingTables;
       pinned = J.has path proof;
       needsTail = hasAny tailWanted iface;
       needsAny = hasAny wanted iface
     } in
-      if eqString owner (Artifact.crateId iface) || Set.null wanted ||
-        (L.not isBuiltin && (L.not pinned || L.not needsAny))
-      then ioReturn known else if pinned then do {
+      if eqString owner cid
+      then ioReturn ((,) known poolKnown)
+      else if hasTablePin then do {
+        let { pinEntry = J.get cid unfoldingTables;
+              ifaceExports = Set.fromList compareString (L.map L.fst (Artifact.crateBindings iface)) };
+        (,) mlfuPath mlfuSha <- requireResult (NativeArtifact.filePin pinEntry);
+        pinIfaceSha <- requireResult (NativeArtifact.pinText "interface_sha256" pinEntry);
+        verifyAdmittedInterfaceDigest metadata iface pinIfaceSha proof;
+        rawMlfu <- Storage.readRaw mlfuPath;
+        mlfuBytes <- requireResult (L.mapLeft (\err -> mlfuPath ++ ": " ++ err) rawMlfu);
+        table <- ioBind (UT.decodeTableBytesSelective UT.artifactBudget ifaceExports selectKeys cid pinIfaceSha mlfuSha mlfuBytes) requireResult;
+        let { nextKnown = NativeCrate.unfoldingsFromTable wanted table known;
+              nextPool = NativeCrate.allUnfoldingsFromTable table poolKnown };
+        seq (SourceMap.size nextKnown) (seq (SourceMap.size nextPool) (ioReturn ((,) nextKnown nextPool)))
+      }
+      else if Set.null wanted || (L.not isBuiltin && (L.not pinned || L.not needsAny))
+      then ioReturn ((,) known poolKnown)
+      else if pinned then do {
         digest <- requireResult (NativeArtifact.pinText path proof);
         raw <- Storage.readRaw path;
         bytes <- requireResult raw;
@@ -236,10 +327,12 @@ module MLF.CrateNativeCommand
           if size > maxNonTailUnfoldingBytes then ioReturn False
           else symbolsWithinLimit maxNonTailSymbolBytes bytes size
         };
-        if L.not allow then ioReturn known else do {
+        if L.not allow then ioReturn ((,) known poolKnown) else do {
           object <- decodeVerified bytes iface;
-          let { next = NativeCrate.collectUnfoldings wanted object known };
-          seq (SourceMap.size next) (ioReturn next)
+          case collectLegacy isBuiltin iface object known poolKnown of {
+            (,) nextKnown nextPool ->
+              seq (SourceMap.size nextKnown) (seq (SourceMap.size nextPool) (ioReturn ((,) nextKnown nextPool)))
+          }
         }
       } else do {
         -- Unpinned builtin in emitPinned (IR-linked or unused): optional for
@@ -248,19 +341,28 @@ module MLF.CrateNativeCommand
         -- emitDependenciesUsing still requires and authenticates it.
         loaded <- Artifact.readClosureObject Nothing retained headers row;
         case loaded of {
-          Left _ -> ioReturn known;
-          Right object -> let { next = NativeCrate.collectUnfoldings wanted object known } in
-            seq (SourceMap.size next) (ioReturn next)
+          Left _ -> ioReturn ((,) known poolKnown);
+          Right object -> case collectLegacy isBuiltin iface object known poolKnown of {
+            (,) nextKnown nextPool ->
+              seq (SourceMap.size nextKnown) (seq (SourceMap.size nextPool) (ioReturn ((,) nextKnown nextPool)))
+          }
         }
       }
-  } in case proof of {
-    J.Object [] -> ioReturn SourceMap.empty;
-    J.Object _ -> L.foldM load SourceMap.empty rows;
+  } in case (,) proof unfoldingTables of {
+    (,) (J.Object []) (J.Object []) -> ioReturn ((,) SourceMap.empty SourceMap.empty);
+    (,) (J.Object _) (J.Object tablePins) -> do {
+      let { depCrates = Set.fromList compareString (L.map (\((,) _ iface) -> Artifact.crateId iface) rows) };
+      _ <- requireResult (L.traverseEither (\((,) cid _) ->
+        L.ensure (L.not (eqString owner cid) && Set.member compareString cid depCrates)
+          ("unfolding_tables references unknown dependency crate: " ++ cid)) tablePins);
+      (,) known poolKnown <- L.foldM load ((,) SourceMap.empty SourceMap.empty) rows;
+      ioReturn ((,) (SourceMap.map L.snd known) poolKnown)
+    };
     _ -> fatal "invalid checked unfolding pins"
   };
   -- Bind a one-use retained emission to the very same checked files used by
   -- native admission. Only the newly produced root is relocated on publication.
-  recordedLibraryProof report metadata rows supplied providers = do {
+  recordedLibraryProof report metadata rows supplied providers unfoldingTables = do {
     inputs <- ioBind (NativeArtifact.producerInputsFor J.empty rows) requireResult;
     case L.lookup eqString metadata inputs of {
       Nothing -> fatal "missing retained library root";
@@ -274,11 +376,19 @@ module MLF.CrateNativeCommand
           _ -> fatal "invalid retained library pin map"
         };
         let { base = J.object [(,) "root" (J.str metadata), (,) "checked_closure" closure] };
-        saved <- case providers of {
+        withProviders <- case providers of {
           J.Null -> ioReturn base;
           _ -> do {
             digest <- ioBind (byteArrayFromString (J.render providers)) byteArrayDigest;
             ioReturn (J.set "direct_providers_sha256" (J.str digest) base)
+          }
+        };
+        saved <- case unfoldingTables of {
+          J.Object [] -> ioReturn withProviders;
+          J.Null -> ioReturn withProviders;
+          _ -> do {
+            digest <- ioBind (byteArrayFromString (J.render unfoldingTables)) byteArrayDigest;
+            ioReturn (J.set "unfolding_tables_sha256" (J.str digest) withProviders)
           }
         };
         J.write report saved;
@@ -287,12 +397,12 @@ module MLF.CrateNativeCommand
     }
   };
   emitLibrary file = emitLibraryUsing (CrateCodegen.loadNativeFile file);
-  emitLibraryUsing load identity report proof providersJson = do {
+  emitLibraryUsing load identity report proof providersJson unfoldingsOut unfoldingTablesJson = do {
     if CrateCodegen.validDigest identity then ioReturn () else fatal "invalid native crate identity";
     providers <- requireResult (parseDirectProviders providersJson);
     (,) rows root <- ioBind load requireResult;
     let { owner = Artifact.crateId (Artifact.objectInterface root) };
-    templates <- loadUnfoldings proof SourceMap.empty rows root;
+    (,) templates poolKnown <- loadUnfoldings proof unfoldingTablesJson SourceMap.empty rows root;
     result <- requireResult (NativeCrate.emitLibraryWithDirect templates providers identity (L.map L.snd rows) root);
     case result of {
       Left reason -> do {
@@ -301,6 +411,44 @@ module MLF.CrateNativeCommand
         ioReturn []
       };
       Right ((,) chunks contract) -> do {
+        case unfoldingsOut of {
+          Nothing -> ioReturn ();
+          Just outPath -> do {
+            rootMetadata <- case L.find (\((,) _ iface) -> eqString (Artifact.crateId iface) owner) rows of {
+              Nothing -> fatal ("missing root interface path for unfolding table: " ++ owner);
+              Just ((,) path _) -> ioReturn path
+            };
+            outTarget <- canonicalTargetPath outPath;
+            outTempTarget <- canonicalTargetPath (outPath ++ ".new");
+            rootTarget <- canonicalTargetPath rootMetadata;
+            rootObjTarget <- canonicalTargetPath (Artifact.objectPath rootMetadata);
+            reportTarget <- canonicalTargetPath report;
+            reportTempTarget <- canonicalTargetPath (report ++ ".new");
+            let {
+              protectedTargets = [rootTarget, rootObjTarget, reportTarget, reportTempTarget];
+              collides target = L.any (eqString target) protectedTargets
+            };
+            _ <- requireResult (L.ensure (L.not (eqString outPath rootMetadata ||
+              eqString outPath (Artifact.objectPath rootMetadata) || eqString outPath report ||
+              eqString outPath (report ++ ".new") || collides outTarget || collides outTempTarget))
+              ("unfoldings output path collides with interface, object or contract path: " ++ outPath));
+            rawIface <- Storage.readRaw rootMetadata;
+            ifaceBytes <- requireResult rawIface;
+            rootIfaceSha <- byteArrayDigest ifaceBytes;
+            decodedRootIface <- ioBind (Artifact.decodeInterfaceBytes ifaceBytes) requireResult;
+            _ <- requireResult (L.ensure (Artifact.sameAdmittedInterface (Artifact.objectInterface root) decodedRootIface)
+              ("root checked interface changed while emitting unfolding table: " ++ rootMetadata));
+            _ <- if J.has rootMetadata proof then do {
+              expected <- requireResult (NativeArtifact.pinText rootMetadata proof);
+              requireResult (L.ensure (eqString rootIfaceSha expected)
+                ("root interface SHA-256 mismatch while emitting unfolding table: " ++ rootMetadata))
+            } else ioReturn ();
+            table <- requireResult (NativeCrate.extractUnfoldingTable UT.artifactBudget owner rootIfaceSha root poolKnown);
+            encodedBytes <- byteArrayFromString (UT.encodeTable table);
+            _ <- ioBind (Storage.writeRawAtomic outPath encodedBytes) requireResult;
+            ioReturn ()
+          }
+        };
         J.write report (nativeContract contract);
         ioReturn chunks
       }
@@ -333,7 +481,7 @@ module MLF.CrateNativeCommand
   -- Checking a root initially needs only its own checked object. The linker
   -- identifies reachable implementors from declaration references and native
   -- factory arguments, and requests checked bodies only when it needs them.
-  emitPinned (Plan path digest target proof) report retained rows initial = do {
+  emitPinned (Plan path digest target proof unfoldingTables) report retained rows initial = do {
     pins <- ioBind (NativeArtifact.readPinnedPlan path digest target rows) requireResult;
     let { byCrate = SourceMap.fromList compareString (L.map (\pin -> (,) (NativeArtifact.pinnedCrate pin) pin) pins);
           findPin crate = SourceMap.lookup compareString crate byCrate;
@@ -353,7 +501,24 @@ module MLF.CrateNativeCommand
             }
           }
     };
-    templates <- loadUnfoldings proof retained rows initial;
+    _ <- case unfoldingTables of {
+      J.Object entries ->
+        requireResult (L.traverseEither (\((,) cid entry) -> case findPin cid of {
+          Nothing -> Left ("unfolding_tables references crate absent from pinned native plan: " ++ cid);
+          Just pin -> do {
+            (,,) planPath planSha planIfaceSha <- case NativeArtifact.pinnedUnfoldings pin of {
+              Nothing -> Left ("pinned native plan has no unfolding table for crate: " ++ cid);
+              Just pinned -> Right pinned
+            };
+            (,) reqPath reqSha <- NativeArtifact.filePin entry;
+            reqIfaceSha <- NativeArtifact.pinText "interface_sha256" entry;
+            L.ensure (eqString reqPath planPath && eqString reqSha planSha && eqString reqIfaceSha planIfaceSha)
+              ("unfolding_tables pin differs from verified native plan: " ++ cid)
+          }
+        }) entries);
+      _ -> ioReturn []
+    };
+    (,) templates _ <- loadUnfoldings proof unfoldingTables retained rows initial;
     result <- ioBind (emitDependenciesUsing templates pins headers load initial) requireResult;
     saveProgram report result
   };
