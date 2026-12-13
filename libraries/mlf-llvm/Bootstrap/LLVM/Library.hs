@@ -6,9 +6,12 @@ module Bootstrap.LLVM.Library
   (ExportLayout, prepareLayout, prepareLayoutWithTypeNames, prepareLayoutIds, withTypeNames, identity, exports, declarations,
    reservedTypeNames, libraryTypeNames, libraryTerm,
    exportProduct, exportProductType, projectExport, ClosedCrate, closeCrateTypes, closedCrateTypes,
+   buildLibraryCodegenFacts,
    emitClosedCrateLibrary, emitClosedCrateLibraryWithImports, emitClosedCrateLibraryWithDirect,
+   emitClosedCrateLibraryWithDirectAndFacts,
    emitCrateLibrary, emitCrateProgram, emitCrateExecutable, emitCrateExecutableWithFactories,
-   emitCrateExecutableWithDirectFallbacks, crateConstructorTags) where {
+   emitCrateExecutableWithDirectFallbacks, emitCrateExecutableWithDirectFallbacksAndFacts,
+   crateConstructorTags) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import Bootstrap.Std;
@@ -24,7 +27,10 @@ module Bootstrap.LLVM.Library
   import qualified Bootstrap.LLVM as LLVM;
   import qualified Bootstrap.LLVM.Build as Build;
   import qualified Bootstrap.LLVM.Codegen as Codegen;
+  import qualified Bootstrap.LLVM.ConstructorFacts as CF;
   import qualified Bootstrap.LLVM.Optimize as Optimize;
+  import qualified Bootstrap.LLVM.ScalarHint as SH;
+  import qualified Bootstrap.LLVM.WorkerWrapper as WW;
 
   -- Layout validity is not native-object authentication. The consumer must
   -- bind these compiler-owned fields to its independently verified installed
@@ -445,9 +451,69 @@ module Bootstrap.LLVM.Library
   emitClosedCrateLibraryWithImports importCount closed =
     mapEither (\((,,) output _ _) -> output)
       (emitClosedCrateLibraryWithDirect importCount 0 False IM.empty closed);
+  -- Build validated M2 CodegenFacts (frontend ConstructorFieldFacts SSOT,
+  -- post-Optimize exact strict wrapperIds, and remapped ScalarHint side-table)
+  -- with zero "$strict$" string-prefix heuristics.
+  finishLibraryCodegenFacts :: CF.ConstructorFieldFacts ->
+                               IntMap ((,) String ([] Bool)) ->
+                               IntMap SH.ScalarHint ->
+                               IntMap String ->
+                               [] ((,) Int XName) ->
+                               IntMap Int ->
+                               WW.CodegenFacts;
+  finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints importKeys liveIndexed origins =
+    let {
+      importWrappers =
+        foldlStrict
+          (\acc ((,) impSlot name) ->
+             case IM.lookup impSlot importKeys of {
+               Nothing -> acc;
+               Just key ->
+                 case CF.lookupWrapper ctorFacts key of {
+                   Nothing -> acc;
+                   Just entry ->
+                     let { next = IM.insert (Optimize.nameId name) entry acc } in seq next next
+                 }
+             })
+          IM.empty
+          liveIndexed;
+      localWrappers = CF.remapWrapperIds origins rawLocalWrappers;
+      allWrappers = IM.union importWrappers localWrappers;
+      remappedHints = SH.remapHints origins rawHints
+    } in seq ctorFacts (seq allWrappers (seq remappedHints (WW.CodegenFacts ctorFacts allWrappers remappedHints)));
+
+  buildLibraryCodegenFacts :: Map String ((,) Int Int) ->
+                              [] DataDecl ->
+                              XTerm ->
+                              [] ((,,) String ([] Bool) String) ->
+                              [] ((,,) String String String) ->
+                              IntMap String ->
+                              [] ((,) Int XName) ->
+                              [] ((,) String Int) ->
+                              IntMap Int ->
+                              WW.CodegenFacts;
+  buildLibraryCodegenFacts tags ds checkedTerm strictRows newtypeRows importKeys liveIndexed localKeyIds origins =
+    let {
+      ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+      rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
+      rawHints = SH.extractCheckedHints ds checkedTerm
+    } in finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints importKeys liveIndexed origins;
+
   emitClosedCrateLibraryWithDirect :: Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
     Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
-  emitClosedCrateLibraryWithDirect importCount logicalExportCount hasOuterFactory directByImport (ClosedCrate layout checked names) = do {
+  emitClosedCrateLibraryWithDirect importCount logicalExportCount hasOuterFactory directByImport closed =
+    emitClosedCrateLibraryWithDirectAndFacts [] [] IM.empty []
+      importCount logicalExportCount hasOuterFactory directByImport closed;
+
+  emitClosedCrateLibraryWithDirectAndFacts ::
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    IntMap String ->
+    [] ((,) String Int) ->
+    Int -> Int -> Bool -> IntMap Build.DirectWorker -> ClosedCrate ->
+    Either String ((,,) ([] String) ([] Codegen.DirectWorkerExport) (Set String));
+  emitClosedCrateLibraryWithDirectAndFacts strictRows newtypeRows importKeys localKeyIds
+    importCount logicalExportCount hasOuterFactory directByImport (ClosedCrate layout checked names) = do {
     case layout of {
       ExportLayout _ _ _ Nothing -> Right ();
       ExportLayout _ _ _ (Just known) -> ensure
@@ -463,7 +529,19 @@ module Bootstrap.LLVM.Library
       ensure (T.alphaEq ty (Checked.typeOf checked)) "native crate export product type mismatch";
       let { prefix = crateSymbol layout;
             exportCount = length paths;
-            optimized = Optimize.optimizeChecked (X.erase (Checked.term checked)) };
+            checkedTerm = Checked.term checked;
+            ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+            rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
+            rawHints = SH.extractCheckedHints ds checkedTerm;
+            trackedIds = IS.union (IM.keysSet rawHints) (IM.keysSet rawLocalWrappers);
+            optPair =
+              seq ctorFacts
+                (seq rawLocalWrappers
+                   (seq rawHints
+                      (seq trackedIds
+                         (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm)))));
+            optimized = fst optPair;
+            origins = snd optPair };
       unwrapped <- if importCount <= 0 then Right optimized else unwrapFactoryWrapper optimized;
       (,) importNames rawBody <- stripOuterAbs importCount unwrapped;
       let { lifted = liftExportLeaves logicalExportCount hasOuterFactory rawBody;
@@ -481,9 +559,12 @@ module Bootstrap.LLVM.Library
             }) liveIndexed);
             static = Build.staticBindingsWithDirect staticMap IM.empty directMap IM.empty;
             plans = crateFamilyPlans tags ds;
-            families = crateExhaustiveness ds };
+            families = crateExhaustiveness ds;
+            codegenFacts =
+              finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints
+                importKeys liveIndexed origins };
       (,,,) entry llvm exportedDirect usedDirect <-
-        Codegen.generatePreparedProgramWithDirectFamilies static families prefix exportSlots False S.empty tags plans body;
+        Codegen.generatePreparedProgramWithDirectFamiliesFacts codegenFacts static families prefix exportSlots False S.empty tags plans body;
       Right ((,,) (chunks (concat [crateHeader, llvm, [LLVM.abiDeclaration, LLVM.rootsDeclaration],
         libraryAdapter prefix importCount exportCount (map fst liveIndexed) entry effectivePaths]))
         exportedDirect usedDirect)
@@ -519,13 +600,28 @@ module Bootstrap.LLVM.Library
   emitCrateExecutableWithDirectFallbacks :: [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateExecutableWithDirectFallbacks = emitCrateRootWithDirectFallbacks T.checkExecutableType;
+  emitCrateExecutableWithDirectFallbacksAndFacts ::
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    [] ((,) String Int) ->
+    [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateExecutableWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds =
+    emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds T.checkExecutableType;
   emitCrateRoot :: (XType -> Either String ()) -> [] ((,) ExportLayout String) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateRoot validate selected = emitCrateRootWithFactories validate (map (\((,) layout key) -> (,,) layout key 0) selected);
   emitCrateRootWithFactories :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) -> Checked.CheckedTerm -> Either String ([] String);
   emitCrateRootWithFactories validate selected = emitCrateRootWithDirectFallbacks validate selected [] M.empty;
   emitCrateRootWithDirectFallbacks :: (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
     [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
-  emitCrateRootWithDirectFallbacks validate selected fallbackStubs factoryFallbacks checked = do {
+  emitCrateRootWithDirectFallbacks = emitCrateRootWithDirectFallbacksAndFacts [] [] [];
+  emitCrateRootWithDirectFallbacksAndFacts ::
+    [] ((,,) String ([] Bool) String) ->
+    [] ((,,) String String String) ->
+    [] ((,) String Int) ->
+    (XType -> Either String ()) -> [] ((,,) ExportLayout String Int) ->
+    [] ((,) String Int) -> Map String ([] ((,) Int Int)) -> Checked.CheckedTerm -> Either String ([] String);
+  emitCrateRootWithDirectFallbacksAndFacts strictRows newtypeRows localKeyIds validate selected fallbackStubs factoryFallbacks checked = do {
     let { plain = map (\((,,) layout key _) -> (,) layout key) selected;
           arities = map (\((,,) _ _ arity) -> arity) selected;
           parts = checkedParts checked; ds = fst parts; body = snd parts;
@@ -541,11 +637,26 @@ module Bootstrap.LLVM.Library
     tags <- crateConstructorTags ds;
     (,) imports result <- crateParameters plain body (Checked.typeOf checked);
     validate result;
-    let { optimized = Optimize.optimizeChecked (X.erase (Checked.term checked));
+    let { checkedTerm = Checked.term checked;
+          ctorFacts = CF.fromFrontendMetadata tags strictRows newtypeRows;
+          rawLocalWrappers = CF.resolveWrapperIds ctorFacts localKeyIds;
+          rawHints = SH.extractCheckedHints ds checkedTerm;
+          trackedIds = IS.union (IM.keysSet rawHints) (IM.keysSet rawLocalWrappers);
+          optPair =
+            seq ctorFacts
+              (seq rawLocalWrappers
+                 (seq rawHints
+                    (seq trackedIds
+                       (Optimize.optimizeCheckedWithTrackedOrigins trackedIds (X.erase checkedTerm)))));
+          optimized = fst optPair;
+          origins = snd optPair;
           plans = crateFamilyPlans tags ds;
-          families = crateExhaustiveness ds };
+          families = crateExhaustiveness ds;
+          codegenFacts =
+            finishLibraryCodegenFacts ctorFacts rawLocalWrappers rawHints
+              IM.empty [] origins };
     if all (\arity -> arity == 0) arities then do {
-      generated <- Codegen.generatePreparedProgramWithFamilies families False S.empty tags plans optimized;
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts Build.NoStaticBindings families False S.empty tags plans optimized;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter (map crateSymbol (M.elems layouts)) [] [] (fst generated) imports (LLVM.ioType result)]))
     } else do {
@@ -566,7 +677,7 @@ module Bootstrap.LLVM.Library
               }) factoryRows);
             finalTerm = foldr XEAbs stripped (map fst zeroRows);
             static = Build.staticBindingsWithDirect IM.empty factoryMap IM.empty fallbackMap };
-      generated <- Codegen.generatePreparedProgramWithStaticFamilies static families False S.empty tags plans finalTerm;
+      generated <- Codegen.generatePreparedProgramWithStaticFamiliesFacts codegenFacts static families False S.empty tags plans finalTerm;
       Right (chunks (concat [crateHeader, snd generated,
         rootAdapter getSymbols initSymbols fallbackStubs (fst generated) zeroImports (LLVM.ioType result)]))
     }
