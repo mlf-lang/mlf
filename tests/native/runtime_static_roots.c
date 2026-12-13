@@ -1,6 +1,5 @@
 #include "mlf_runtime.h"
 #include <assert.h>
-#include <gc/gc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,16 +73,8 @@ __attribute__((noinline)) static void scrub_and_gc_pressure(void) {
     char pad[512];
     memset(pad, 0xA5, sizeof pad);
     for (int round = 0; round < 6; ++round) {
-        if (mlf_gc_is_oldgen_active()) {
-            for (int i = 0; i < 2048; ++i) {
-                (void)mlf_string(pad, sizeof pad);
-            }
-        } else {
-            for (int i = 0; i < 2048; ++i) {
-                void *p = GC_MALLOC(512);
-                if (!p) abort();
-                memset(p, 0xA5, 512);
-            }
+        for (int i = 0; i < 2048; ++i) {
+            (void)mlf_string(pad, sizeof pad);
         }
         mlf_gc_collect();
     }

@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Compact 64-bit BDWGC ABI. Low bits encode immediate integers, booleans
+/* Compact 64-bit native runtime ABI. Low bits encode immediate integers, booleans
  * and nullary constructors. Heap value tags start at byte 0; payloads at
  * byte 8, packed fields at byte 16, wide fields at byte 24 and environment
  * slots at byte 8. The boundary includes signed Int64, GMP Integer, unit

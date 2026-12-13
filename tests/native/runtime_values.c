@@ -6,8 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <gc/gc.h>
-#include <gc/gc_mark.h>
+__attribute__((noinline)) static void clear_stack(void) {
+    volatile unsigned char buf[4096];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0;
+}
 #if defined(_WIN32)
 #include <io.h>
 #include <fcntl.h>
@@ -273,7 +275,7 @@ static void sparse_strings(void) {
             require(mlf_prim2(47, text, scalar_index(i)) == scalar_index(sparse_scalar(i)), "sparse Unicode random index changed");
         }
         require(mlf_prim1(46, mlf_prim3(48, text, scalar_index(SPARSE_SCALARS), mlf_integer("0"))) == mlf_integer("0"), "sparse Unicode end slice changed");
-        GC_clear_stack(NULL);
+        clear_stack();
         mlf_gc_collect();
     }
 }
@@ -318,7 +320,7 @@ static void strings(void) {
                 mlf_prim2(47, joined, mlf_integer("5")) == mlf_integer("955"), "concatenation cached incorrect scalar offsets");
         require(mlf_prim2(47, mlf_prim1(49, mlf_integer("127")), mlf_integer("0")) == mlf_integer("127") &&
                 mlf_prim2(47, mlf_prim1(49, mlf_integer("128512")), mlf_integer("0")) == mlf_integer("128512"), "scalar construction changed");
-        GC_clear_stack(NULL);
+        clear_stack();
         mlf_gc_collect();
     }
 }
@@ -413,7 +415,7 @@ static void static_strings(void) {
         require(mlf_prim1(46, empty) == mlf_integer("0"), "static empty string changed");
         require(ascii_literal.indices == nul_literal.indices && ascii_literal.indices == empty_literal.indices &&
                 ascii_literal.indices != unicode_literal.indices, "static ASCII/Unicode cache distinction changed");
-        (void)GC_clear_stack(NULL);
+        clear_stack();
         mlf_gc_collect();
     }
 }
@@ -466,7 +468,7 @@ static void inline_constructors(void) {
 #endif
         for (size_t repeat = 0; repeat < 140; ++repeat) {
             MlfValue *root = generated_constructor(901, count);
-            GC_clear_stack(NULL);
+            clear_stack();
             mlf_gc_collect();
             require(mlf_tag(root) == 901, "inline constructor identity");
             for (size_t field = 0; field < count; ++field) {
@@ -554,7 +556,6 @@ int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
     const char *mode = argv[1];
     mlf_gc_set_max_heap_bytes(8 * 1024 * 1024);
-    if (!strcmp(mode, "no-interior")) GC_set_all_interior_pointers(0);
     mlf_register_roots(&saved_alias, &saved_alias + 1);
     mlf_register_roots(&self, &self + 1);
     if (!strcmp(mode, "success") || !strcmp(mode, "no-interior")) {

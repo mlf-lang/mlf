@@ -83,23 +83,14 @@ allocation = H.withScratch (\directory -> do
   H.assert (code == 0 && eqString err "" && V.integer 0 (J.get "constructor_arities" value) == 7 && V.integer 0 (J.get "field_evaluations" value) == 8 && V.integer 0 (J.get "zero_environments" value) == 4100 && V.integer (-1) (J.get "retained_bytes" value) >= 0 && V.integer 4194304 (J.get "retained_bytes" value) < 4194304) "constructor allocation accounting mismatch") (O.words "success no-interior incremental")) ((:) [] ((:) ((:) "MLF_NURSERY=0" []) []))
  S.mapM_ (\mode -> check directory binary mode 1 "" ("Runtime: " ++ (if eqString mode "unset-slot" then "invalid environment read" else "invalid constructor descriptor") ++ "\n")) (O.words "negative-tag short overflow unset-slot"))
 collectorFlags :: String -> IO ([] String)
-collectorFlags directory = do
- prefix <- getEnv "MLF_GC_PREFIX"
- if eqString prefix "" then do
-   (,,) code out err <- capture directory (O.words "pkg-config --cflags --libs bdw-gc") ""
-   H.assert (code == 0) "BDWGC flags unavailable"
-   return (O.words out)
-  else do
-   (,,) code system err <- capture directory (O.words "uname -s") ""
-   H.assert (code == 0) "platform query failed"
-   return ((:) ("-I" ++ prefix ++ "/include") ((:) (prefix ++ "/lib/libgc.a") (if eqString (O.trim system) "Linux" then (:) "-ldl" [] else [])))
+collectorFlags _ = return []
 stringErrors = S.append
  (S.map (\mode -> (,) mode "string index out of bounds") (O.words "string-ascii-negative-index string-ascii-past-index string-ascii-huge-index string-empty-index string-mixed-negative-index string-mixed-past-index string-mixed-huge-index string-sparse-negative-index string-sparse-past-index string-sparse-huge-index"))
  (S.append (S.map (\mode -> (,) mode "string slice out of bounds") (O.words "string-ascii-negative-offset string-ascii-past-offset string-ascii-negative-count string-ascii-past-count string-ascii-huge-count string-empty-past-count string-mixed-negative-offset string-mixed-past-offset string-mixed-negative-count string-mixed-past-count string-mixed-huge-count string-sparse-past-offset string-sparse-past-count"))
  (S.map (\mode -> (,) mode "invalid Unicode scalar") (O.words "string-invalid-prefix string-invalid-surrogate-index string-invalid-surrogate-slice string-invalid-overlong string-invalid-truncated string-invalid-stray string-invalid-range string-invalid-after-nul")))
 values :: IO ()
 values = H.withScratch (\directory -> do
- let profiles = (:) [] ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) []))
+ let profiles = (:) [] ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) [])
  S.mapM_ (\macros -> do
   binary <- compile directory "tests/native/runtime_values.c" macros
   S.mapM_ (\mode -> check directory binary mode 0 "runtime values: sharing, lazy fields, recursive data, and spill boundaries passed\n" "") (O.words "success no-interior")
@@ -205,13 +196,13 @@ generatedForce = H.withScratch (\directory -> do
    err <- readFile (directory ++ "/" ++ name ++ "-" ++ mode ++ ".err")
    let success = eqString mode "success"
    let reason = if eqString mode "null" || eqString mode "failure-order" then "missing runtime value" else "cyclic evaluation of a recursive binding"
-   O.require (status == (if success then 0 else 1) && eqString out (if success then "generated force: sharing, canonical values, long spines and no-interior GC passed\n" else if eqString mode "failure-order" then "before generated force failure\n" else "") && eqString err (if success then "" else "Runtime: " ++ reason ++ "\n")) ("generated force ABI mismatch: " ++ name ++ " " ++ mode)) (O.words "success null hole cycle-indirection cycle-enter cycle-return failure-order")) ((:) ((,) "compact-O0" (O.words "-O0")) ((:) ((,) "debug-O0" (O.words "-O0 -DGC_DEBUG")) ((:) ((,) "audit-O0" (O.words "-O0 -DMLF_ALLOCATION_AUDIT")) ((:) ((,) "compact" []) ((:) ((,) "debug" ((:) "-DGC_DEBUG" [])) ((:) ((,) "audit" ((:) "-DMLF_ALLOCATION_AUDIT" [])) []))))))
+   O.require (status == (if success then 0 else 1) && eqString out (if success then "generated force: sharing, canonical values, long spines and no-interior GC passed\n" else if eqString mode "failure-order" then "before generated force failure\n" else "") && eqString err (if success then "" else "Runtime: " ++ reason ++ "\n")) ("generated force ABI mismatch: " ++ name ++ " " ++ mode)) (O.words "success null hole cycle-indirection cycle-enter cycle-return failure-order")) ((:) ((,) "compact-O0" (O.words "-O0")) ((:) ((,) "audit-O0" (O.words "-O0 -DMLF_ALLOCATION_AUDIT")) ((:) ((,) "compact" []) ((:) ((,) "audit" ((:) "-DMLF_ALLOCATION_AUDIT" [])) []))))
  if eqString old "" then unsetEnv "GC_INITIAL_HEAP_SIZE" else setEnv "GC_INITIAL_HEAP_SIZE" old
  )
 
 multiApply :: IO ()
 multiApply = H.withScratch (\directory -> do
- let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) ((:) (O.words "-O0 -DGC_DEBUG") []))))
+ let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) []))
  S.mapM_ (\macros -> do
   binary <- compile directory "tests/native/runtime_multi_apply.c" macros
   check directory binary "success" 0 "runtime multi-apply: CLOSURE_MULTI and register mlf_apply1..4 passed\n" ""
@@ -219,7 +210,7 @@ multiApply = H.withScratch (\directory -> do
 
 directPrimCtor :: IO ()
 directPrimCtor = H.withScratch (\directory -> do
- let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) ((:) (O.words "-O0 -DGC_DEBUG") []))))
+ let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) []))
  S.mapM_ (\macros -> do
   binary <- compile directory "tests/native/runtime_s1_direct_prim_ctor.c" macros
   check directory binary "success" 0 "runtime s1 direct prim/ctor: all checks passed\n" ""
@@ -227,7 +218,7 @@ directPrimCtor = H.withScratch (\directory -> do
 
 staticRoots :: IO ()
 staticRoots = H.withScratch (\directory -> do
- let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DGC_DEBUG_REPLACEMENT" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) []))))
+ let profiles = (:) [] ((:) ((:) "-O0" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) []))
  S.mapM_ (\macros -> do
   binary <- compile directory "tests/native/runtime_static_roots.c" macros
   check directory binary "" 0 "runtime static roots: mlf_register_roots and env==NULL closures passed\n" "") profiles)
@@ -241,7 +232,7 @@ nursery :: IO ()
 nursery = H.withScratch (\directory -> do
  binary <- compile directory "tests/native/runtime_nursery.c" []
  S.mapM_ (\overrides -> runNursery directory binary overrides) ((:) (O.words "MLF_GC_VERIFY=2 MLF_NURSERY_BLOCK_KB=2") ((:) (O.words "MLF_GC_VERIFY=2 MLF_NURSERY_BLOCK_KB=1") ((:) (O.words "MLF_GC_VERIFY=2 MLF_NURSERY_BLOCK_KB=4") ((:) (O.words "MLF_NURSERY=0") []))))
- let profiles = (:) ((:) "-O0" []) ((:) ((:) "-DGC_DEBUG" []) ((:) ((:) "-DGC_DEBUG_REPLACEMENT" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) [])))
+ let profiles = (:) ((:) "-O0" []) ((:) ((:) "-DMLF_ALLOCATION_AUDIT" []) [])
  S.mapM_ (\macros -> do
   profileBinary <- compile directory "tests/native/runtime_nursery.c" macros
   runNursery directory profileBinary (O.words "MLF_GC_VERIFY=1")) profiles)
@@ -253,8 +244,8 @@ oldgen = H.withScratch (\directory -> do
  (,,) code out err <- capture directory [standalone] ""
  H.assert (code == 0 && H.contains "ALL runtime_oldgen TESTS PASSED!" out) ("standalone oldgen failed: " ++ showInt code ++ out ++ err)
  binary <- compile directory "tests/native/runtime_nursery.c" []
- runNursery directory binary (O.words "MLF_OLDGEN=1 MLF_GC_VERIFY=2")
- runNursery directory binary (O.words "MLF_OLDGEN=0 MLF_GC_VERIFY=2"))
+ runNursery directory binary (O.words "MLF_GC_VERIFY=2")
+ runNursery directory binary (O.words "MLF_NURSERY=0 MLF_GC_VERIFY=2"))
 
 intBitwiseInline :: IO ()
 intBitwiseInline = H.withScratch (\directory -> do
@@ -447,7 +438,7 @@ abiV9Parity = H.withScratch (\directory -> do
    (,,) nCode nOut nErr <- capture directory (S.append ((:) "env" overrides) [binPath]) ""
    H.assert (nCode == 0 && eqString nErr "" && eqString nOut iOut) ("ABI v9 native parity mismatch (" ++ tag ++ " " ++ S.unwords overrides ++ "): code=" ++ showInt nCode ++ " err=" ++ nErr))
    [O.words "MLF_GC_VERIFY=2", O.words "MLF_NURSERY=0"])
-  [(,) "compact" [], (,) "debug" ["-DGC_DEBUG"]])
+  [(,) "compact" [], (,) "o0" ["-O0"]])
 
 suite :: [] ((,) String (IO ()))
 suite = (:) ((,) "test_generated_force_preserves_memoization_and_errors" generatedForce) ((:) ((,) "test_runtime_multi_apply_preserves_dispatch_and_fallbacks" multiApply) ((:) ((,) "test_runtime_direct_prim_ctor_dispatch" directPrimCtor) ((:) ((,) "test_runtime_static_roots_and_null_env_closures" staticRoots) ((:) ((,) "test_runtime_nursery_poison_guard_and_inline_bump" nursery) ((:) ((,) "test_runtime_oldgen_precise_mark_sweep_and_rollback" oldgen) ((:) ((,) "test_inline_int_bitwise_shift_unsigned_lt_and_bit_counts" intBitwiseInline) ((:) ((,) "test_abi_v9_bit3_whnf_compact_closure_and_inline_bump_parity" abiV9Parity) ((:) ((,) "test_runtime_state_actions_preserve_laziness_and_roots" st)

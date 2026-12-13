@@ -15,7 +15,6 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
-#include <gc/gc.h>
 
 /* Define MLF_RUNTIME_EXTERNAL_PROCESS_SUPERVISOR when linking a separately
  * compiled mlf_process_supervisor.c. The default embeds the same implementation. */

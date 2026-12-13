@@ -9,8 +9,6 @@
 #endif
 #include "mlf_runtime.h"
 #include "mlf_completion.h"
-#include <gc/gc.h>
-#include <gc/gc_mark.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -728,41 +726,17 @@ static NOINLINE void test15_old_gc_hard_cap_under_fsd1(void) {
     long cap_mb = strtol(cap_env, NULL, 10);
     if (cap_mb != 16) return;
     size_t cap_bytes = (size_t)cap_mb * 1024u * 1024u;
-    if (mlf_gc_is_oldgen_active()) {
-        mlf_gc_collect();
-        uint64_t gc_before = mlf_gc_major_count();
-        size_t batches = (cap_bytes * 3u) / (2u * 20000u * 32u) + 4u;
-        for (size_t b = 0; b < batches; ++b) {
-            promote_one_batch_to_old(20000u);
-        }
-        uint64_t gc_after = mlf_gc_major_count();
-        require(gc_after > gc_before,
-                "MLF_OLD_GC_CAP_MB hard cap did not trigger Major GC under GC_FREE_SPACE_DIVISOR=1");
-        require(mlf_gc_live_bytes() < cap_bytes,
-                "live heap grew unexpectedly despite MLF_OLD_GC_CAP_MB hard cap");
-        return;
-    }
-    if (GC_get_heap_size() < cap_bytes * 4u) {
-        (void)GC_expand_hp(cap_bytes * 4u);
-    }
-    size_t heap = GC_get_heap_size();
-    require(heap >= cap_bytes * 4u, "failed to expand BDWGC heap for FSD=1 hard-cap test");
-
-    GC_set_free_space_divisor(1);
     mlf_gc_collect();
-    unsigned long gc_before = (unsigned long)GC_get_gc_no();
-    /* Promote ~1.5x cap_bytes (24 MiB, well below >=64 MiB heap) in ~640 KiB
-     * batches via minor GC evacuation so BDWGC cannot defer collection until
-     * bytes_since_gc >= heap under GC_FREE_SPACE_DIVISOR=1. */
+    uint64_t gc_before = mlf_gc_major_count();
     size_t batches = (cap_bytes * 3u) / (2u * 20000u * 32u) + 4u;
     for (size_t b = 0; b < batches; ++b) {
         promote_one_batch_to_old(20000u);
     }
-    unsigned long gc_after = (unsigned long)GC_get_gc_no();
+    uint64_t gc_after = mlf_gc_major_count();
     require(gc_after > gc_before,
             "MLF_OLD_GC_CAP_MB hard cap did not trigger Major GC under GC_FREE_SPACE_DIVISOR=1");
-    require(GC_get_heap_size() <= heap + cap_bytes,
-            "heap grew unexpectedly despite MLF_OLD_GC_CAP_MB hard cap");
+    require(mlf_gc_live_bytes() < cap_bytes,
+            "live heap grew unexpectedly despite MLF_OLD_GC_CAP_MB hard cap");
 }
 
 static NOINLINE void test16_static_primitive_table_align16_and_verify2(void) {
@@ -899,7 +873,7 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
     MlfValue *e0_null = mlf_string(NULL, 0);
     require(e0 == e0_null, "empty string must return canonical .rodata singleton");
     require(((uintptr_t)e0 & 15u) == 8u, "empty static string must carry canonical Bit-3 WHNF tag");
-    require(!test_in_nursery(e0) && (mlf_gc_is_oldgen_active() || GC_base(untag_val(e0)) == NULL), "empty static string must not heap-allocate");
+    require(!test_in_nursery(e0), "empty static string must not allocate in nursery");
     require(rd_ptr_at(untag_val(e0), 24) == &mlf_ascii_string_indices, "empty static string must pre-bind ASCII indices");
     require(rd_small(mlf_string_length(e0)) == 0 && rd_small(mlf_string_utf8_length(e0)) == 0,
             "empty static string length");
@@ -910,7 +884,7 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
         MlfValue *s2 = mlf_string(&ch, 1);
         require(s1 == s2, "1B string must return canonical .rodata singleton");
         require(((uintptr_t)s1 & 15u) == 8u, "1B static string must carry canonical Bit-3 WHNF tag");
-        require(!test_in_nursery(s1) && (mlf_gc_is_oldgen_active() || GC_base(untag_val(s1)) == NULL), "1B static string must not heap-allocate");
+        require(!test_in_nursery(s1), "1B static string must not allocate in nursery");
         const char *bp = (const char *)rd_ptr_at(untag_val(s1), 16);
         require((unsigned char)bp[0] == b && bp[1] == 0, "1B static string bytes/NUL");
         if (b < 0x80u) {
@@ -962,34 +936,14 @@ static NOINLINE void test17_string_static_inline_promotion_and_io(void) {
     require(b256[0] == 'S' && b256[255] == 'E' && b256[256] == 0, "promoted 256B string bytes");
     require(b257[0] == 'B' && b257[256] == 'Z' && b257[257] == 0, "promoted 257B string bytes");
 
-#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT) && !defined(MLF_ALLOCATION_AUDIT) && !defined(__SANITIZE_ADDRESS__)
-    if (mlf_nursery_span != 0 && !mlf_gc_is_oldgen_active()) {
-        int atomic_kind = GC_get_kind_and_size(GC_MALLOC_ATOMIC(32), NULL);
-        int traced_kind = GC_get_kind_and_size(GC_MALLOC(32), NULL);
-        require(GC_get_kind_and_size(untag_val(p_pre), NULL) == traced_kind,
-                "promoted STRING header MUST be traced (not atomic) to retain indices");
-        require(GC_get_kind_and_size((void *)pre_bytes, NULL) == atomic_kind,
-                "promoted STRING bytes MUST be in atomic heap");
-        require(GC_get_kind_and_size(untag_val(p_post), NULL) == traced_kind,
-                "promoted lazy STRING header MUST be traced");
-        require(GC_get_kind_and_size((void *)post_bytes, NULL) == atomic_kind,
-                "promoted lazy STRING bytes MUST be in atomic heap");
-    }
-#endif
-
     /* Materialize indices on p_post AFTER promotion, then aggressively churn
-     * atomic heap + Major GC to prove Old-Gen traces indices on both headers. */
+     * raw heap + Major GC to prove Old-Gen traces indices on both headers. */
     require(rd_small(mlf_string_length(p_post)) == 16, "post-promotion UTF-8 scalar length");
-    if (mlf_gc_is_oldgen_active()) {
+    {
         char junk_buf[32768];
         memset(junk_buf, 'Z', sizeof junk_buf);
         for (int r = 0; r < 64; ++r) {
             (void)mlf_string(junk_buf, sizeof junk_buf);
-        }
-    } else {
-        for (int r = 0; r < 64; ++r) {
-            void *junk = GC_MALLOC_ATOMIC(131072);
-            memset(junk, 0x5A, 131072);
         }
     }
     mlf_gc_collect();
@@ -1182,8 +1136,7 @@ static NOINLINE void test18_uninit_tail_zero_and_prefetch_ring(void) {
     g_roots[24] = NULL;
 }
 
-/* --- Test 19: W4-1 ABI v9 Bit-3 WHNF tagging, GC_REGISTER_DISPLACEMENT(8)
- * (normal + GC_DEBUG + GC_DEBUG_REPLACEMENT), CLOSURE_COMPACT (w=2..7 + w=200),
+/* --- Test 19: W4-1 ABI v9 Bit-3 WHNF tagging, CLOSURE_COMPACT (w=2..7 + w=200),
  * w=1 direct WHNF capture with ENV_EMBEDDED_TAG-shaped +8 payload, and mixed
  * pinned/remset/INDIRECT-folding/STRING_INLINE promotion under VERIFY=2 --- */
 static MlfValue *v9_direct_ctor_cb(MlfEnv *env, MlfValue *arg) {
@@ -1235,7 +1188,7 @@ static NOINLINE void alloc_v9_displacement8_in_root(void) {
     g_roots[25] = mlf_constructor2(191, mlf_string("disp8-retained", 14), mk_small(1919));
 }
 
-static NOINLINE void **setup_v9_displacement8_target(void) {
+static NOINLINE void setup_v9_displacement8_target(void) {
     alloc_v9_displacement8_in_root();
     if (mlf_nursery_span != 0) {
         scrub_stack_16kb();
@@ -1247,17 +1200,6 @@ static NOINLINE void **setup_v9_displacement8_target(void) {
     MlfValue *old_v = g_roots[25];
     require(!test_in_nursery(old_v), "displacement-8 target should be in old-gen");
     require(((uintptr_t)old_v & 15u) == 8u, "promoted displacement-8 target must retain Bit-3 tag");
-    if (mlf_gc_is_oldgen_active()) return NULL;
-    void *base_from_tagged = GC_base(old_v);
-    void *base_from_raw = GC_base(untag_val(old_v));
-    require(base_from_tagged != NULL && base_from_tagged == base_from_raw,
-            "GC_REGISTER_DISPLACEMENT(8) must resolve tagged Bit-3 WHNF pointer to exact BDWGC base");
-    void **weak = (void **)GC_MALLOC_ATOMIC(sizeof(void *));
-    require(weak != NULL, "displacement-8 weak link alloc failed");
-    *weak = old_v;
-    require(GC_GENERAL_REGISTER_DISAPPEARING_LINK(weak, base_from_tagged) == GC_SUCCESS,
-            "displacement-8 disappearing link registration failed");
-    return weak;
 }
 
 static NOINLINE void test19_v9_pinned_and_evac_helper(MlfValue *pinned_c2) {
@@ -1347,13 +1289,10 @@ static NOINLINE void test19_v9_pinned_and_evac_helper(MlfValue *pinned_c2) {
             "pinned child corrupted across Minor GC");
 }
 
-static NOINLINE void verify_v9_disp8_alive(void **weak_disp8) {
-    if (weak_disp8) {
-        require(*weak_disp8 != NULL, "GC_REGISTER_DISPLACEMENT(8) failed to retain Bit-3 tagged WHNF root");
-    }
+static NOINLINE void verify_v9_disp8_alive(void) {
     require(mlf_tag(g_roots[25]) == 191 && rd_small(mlf_field(g_roots[25], 1)) == 1919 &&
             rd_small(mlf_string_length(mlf_field(g_roots[25], 0))) == 14,
-            "displacement-8 retained object payload corrupted");
+            "Bit-3 tagged WHNF retained object payload corrupted");
 }
 
 static NOINLINE void test19_check_bit3_tags(void) {
@@ -1397,22 +1336,19 @@ static NOINLINE void test19_abi_v9_bit3_displacement_and_compact_closures(void) 
     test19_check_bit3_tags();
     scrub_stack_16kb();
 
-    /* 2. GC_REGISTER_DISPLACEMENT(8) retention + negative control across 3x GC_gcollect */
-    void **weak_disp8 = setup_v9_displacement8_target();
+    /* 2. Bit-3 WHNF retention across 3x Major GC */
+    setup_v9_displacement8_target();
     for (int r = 0; r < 3; ++r) {
         scrub_stack_16kb();
         churn_nursery(20000);
-        (void)GC_clear_stack(NULL);
         mlf_gc_collect();
     }
-    verify_v9_disp8_alive(weak_disp8);
+    verify_v9_disp8_alive();
     g_roots[25] = NULL;
     for (int r = 0; r < 3; ++r) {
         scrub_stack_16kb();
-        (void)GC_clear_stack(NULL);
         mlf_gc_collect();
     }
-    require(!weak_disp8 || *weak_disp8 == NULL, "displacement-8 target stayed alive after root release");
 
     /* 3. CLOSURE_COMPACT (w=2..7 + w=200) + w=1 magic payload + mixed pinned/INDIRECT/THUNK_COMPACT */
     MlfValue *pinned_c2 = mlf_constructor2(195, mk_small(20), mk_small(21));

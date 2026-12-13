@@ -4,7 +4,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <gc/gc.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TEST_KEEP_ALIVE(x) __asm__ volatile("" : : "g"(x) : "memory")
+#else
+#define TEST_KEEP_ALIVE(x) do { volatile uintptr_t _ka = (uintptr_t)(x); (void)_ka; } while (0)
+#endif
 
 enum { UTF8_LENGTH = 136 };
 static unsigned forced;
@@ -36,14 +41,13 @@ static void check(const unsigned char *bytes, size_t size, size_t scalars) {
     need(number(mlf_force(mlf_application(mlf_primitive(UTF8_LENGTH),input)))==(int64_t)size,"dynamic opcode/arity");
     need(number(mlf_string_length(input))==(int64_t)scalars,"scalar count preserved");
     need(forced==1,"cached thunk forced twice");
-    GC_reachable_here(text);
+    TEST_KEEP_ALIVE(text);
 }
 static struct StaticString {
     _Alignas(16) uint32_t tag; uint32_t padding; size_t length; const char *bytes; size_t *indices;
 } huge={8,0,(size_t)INT64_MAX+1,"",NULL};
 int main(int argc,char **argv) {
     need(argc==2,"expected mode"); const char *mode=argv[1];
-    if (!strcmp(mode,"no-interior")) GC_set_all_interior_pointers(0);
     mlf_gc_set_max_heap_bytes(8*1024*1024);
     if (!strcmp(mode,"success") || !strcmp(mode,"no-interior")) {
         static const unsigned char mixed[]={65,0,0xce,0xbb,0xe4,0xb8,0xad,0xf0,0x9f,0x98,0x80};

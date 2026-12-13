@@ -25,8 +25,8 @@ static MlfValue *os_setEnv(MlfValue *name, MlfValue *contents) {
     if (memchr(contents_obj->as.string.bytes,0,contents_obj->as.string.length)) fail("file path contains NUL");
     wchar_t *wide=mlf_wide(name_obj->as.string.bytes), *value=mlf_wide(contents_obj->as.string.bytes);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(name_obj);
-    GC_reachable_here(contents_obj);
+    MLF_KEEP_ALIVE(name_obj);
+    MLF_KEEP_ALIVE(contents_obj);
 #endif
     int failed=!wide || !value || _wputenv_s(wide,value);
     /* The CRT treats an empty value as deletion. Win32 preserves emptiness. */
@@ -188,8 +188,8 @@ cleanup:
     for (int i=0;i<3;++i) if (streams[i]!=INVALID_HANDLE_VALUE && (i!=2 || streams[2]!=streams[1])) CloseHandle(streams[i]);
     free(line); free(working); free(parts);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(dir_obj);
-    GC_reachable_here(spec_obj);
+    MLF_KEEP_ALIVE(dir_obj);
+    MLF_KEEP_ALIVE(spec_obj);
 #endif
     return small(code);
 }

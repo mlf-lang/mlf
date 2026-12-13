@@ -60,7 +60,7 @@ static MlfValue *resolve_from_callback(MlfEnv *env, MlfValue *result) {
     return unit_action();
 }
 static int is_traced_completion(void *ptr) {
-    return ptr != NULL && (mlf_gc_is_oldgen_active() ? (mlf_gc_mapped_bytes() > 0) : (GC_base(ptr) != NULL));
+    return ptr != NULL && mlf_gc_is_oldgen_active() && mlf_gc_mapped_bytes() > 0;
 }
 static MlfCompletion *new_cell(MlfCompletionScope *scope) {
     MlfCompletion *cell = NULL;
@@ -96,15 +96,10 @@ static int drain_one(MlfCompletionScope *scope) {
 }
 static void collect_pressure(void) {
     for (unsigned i = 0; i < 16; ++i) {
-        if (mlf_gc_is_oldgen_active()) {
-            char buf[4096];
-            memset(buf, (int)(i + 1), sizeof buf);
-            MlfValue *junk = mlf_string(buf, sizeof buf);
-            require(junk != NULL, "GC pressure allocation");
-        } else {
-            void *allocation = GC_MALLOC(65536);
-            require(allocation != NULL, "GC pressure allocation");
-        }
+        char buf[4096];
+        memset(buf, (int)(i + 1), sizeof buf);
+        MlfValue *junk = mlf_string(buf, sizeof buf);
+        require(junk != NULL, "GC pressure allocation");
         mlf_gc_collect();
     }
 }

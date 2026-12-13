@@ -5,8 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <gc/gc.h>
-#include <gc/gc_mark.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TEST_KEEP_ALIVE(x) __asm__ volatile("" : : "g"(x) : "memory")
+#else
+#define TEST_KEEP_ALIVE(x) do { volatile uintptr_t _ka = (uintptr_t)(x); (void)_ka; } while (0)
+#endif
+__attribute__((noinline)) static void clear_stack(void) {
+    volatile unsigned char buf[4096];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0;
+}
 
 enum { NIL = 2, CONS = 3, PACK_STRING_FIELDS = 135, STRESS_PIECES = 2048 };
 static unsigned events[16], event_count, stress_heads;
@@ -138,9 +146,9 @@ static void stress(void) {
         for (size_t i = 0; i < 20000; ++i) {
             MlfEnv *temporary = mlf_env_new(i % 5);
             if (i % 5) mlf_env_set(temporary, 0, number(i));
-            GC_reachable_here(temporary);
+            TEST_KEEP_ALIVE(temporary);
         }
-        (void)GC_clear_stack(NULL);
+        clear_stack();
         mlf_gc_collect();
     }
     require(small_number(mlf_string_length(kept)) == STRESS_PIECES * 6,
@@ -171,7 +179,6 @@ int main(int argc, char **argv) {
     require(argc == 2, "expected one probe mode");
     const char *mode = argv[1];
     mlf_gc_set_max_heap_bytes(8 * 1024 * 1024);
-    if (!strcmp(mode, "no-interior")) GC_set_all_interior_pointers(0);
     if (!strcmp(mode, "success") || !strcmp(mode, "no-interior")) {
         ordinary();
         stress();

@@ -1,6 +1,5 @@
 #include "mlf_runtime.h"
 #include <assert.h>
-#include <gc/gc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>

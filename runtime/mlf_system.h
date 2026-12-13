@@ -47,8 +47,8 @@ static MlfValue *os_setEnv(MlfValue *name, MlfValue *contents) {
     if (memchr(contents_obj->as.string.bytes, 0, contents_obj->as.string.length)) fail("file path contains NUL");
     int rc = setenv(name_obj->as.string.bytes, contents_obj->as.string.bytes, 1);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(name_obj);
-    GC_reachable_here(contents_obj);
+    MLF_KEEP_ALIVE(name_obj);
+    MLF_KEEP_ALIVE(contents_obj);
 #endif
     if (rc) fail("IO error: setEnv failed");
     return mlf_constructor(1,0);
@@ -186,8 +186,8 @@ static MLF_NOINLINE MlfValue *os_runProcess(MlfValue *directory, MlfValue *speci
     }
     free(parts);
 #if defined(MLF_RUNTIME_H)
-    GC_reachable_here(dir_obj);
-    GC_reachable_here(spec_obj);
+    MLF_KEEP_ALIVE(dir_obj);
+    MLF_KEEP_ALIVE(spec_obj);
 #endif
     struct timespec start,now,pause = {0,10000000};
     if (clock_gettime(CLOCK_MONOTONIC,&start)) { kill(-pid,SIGKILL); kill(pid,SIGKILL); waitpid(pid,NULL,0); fail("IO error: runProcess failed"); }

@@ -3,13 +3,12 @@
 
 /* Private representation for the opaque typed completion primitives.
  * One coordinator thread owns every operation, including draining resumptions.
- * All objects containing MlfValue pointers use scanned BDWGC allocations.
+ * All objects containing MlfValue pointers use managed Old-Gen allocations.
  * Cells and claimed callbacks retain their owner; no reachable object is freed.
  * Bounds cover retained cells and outstanding callbacks, including callbacks
  * waiting on unresolved cells and callbacks claimed but not yet consumed.
  */
 #include "mlf_runtime.h"
-#include <gc/gc.h>
 #include <stddef.h>
 #include <string.h>
 
