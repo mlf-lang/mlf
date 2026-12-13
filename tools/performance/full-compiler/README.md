@@ -1,5 +1,11 @@
 # Complete compiler endpoints and private projection views
 
+Use the [frozen-build CI matrix](../../../docs/ci.md#frozen-build-trends-and-qualification)
+for repository-wide comparisons of hosted/native and direct/split cold builds.
+Use its same-runner `compare` mode to assess a candidate against an exact base;
+independent `trend` points do not qualify a speedup. The commands below are
+for local endpoint research, including warm builds and phase diagnostics.
+
 ## Production split measurements for issue #67
 
 On Linux, use matching optimized producer binaries and a single CPU in the
