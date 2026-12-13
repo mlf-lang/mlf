@@ -213,9 +213,10 @@ module Bootstrap.CrateCodegen where {
                         Right chunks ->
                           do {
                             let {
-                              output = (directory ++ ("/objects/" ++ (optimizedId ++ ".ll")))
+                              output = (directory ++ ("/objects/" ++ (optimizedId ++ ".ll")));
+                              text = concatStrings chunks
                             };
-                            written <- Query.writeCache output (concatStrings chunks);
+                            written <- Query.writeCache output text;
                             case written of {
                               Left error -> ioReturn (Left error);
                               Right _ ->
@@ -224,7 +225,7 @@ module Bootstrap.CrateCodegen where {
                                   saved <-
                                     Query.writeCache optimizedPath
                                       (encodeCached optimized hash optimizedId);
-                                  ioReturn (mapEither (\_ -> (,,) False chunks hash) saved)
+                                  ioReturn (mapEither (\_ -> (,,) False ((:) text []) hash) saved)
                                 }
                             }
                           }

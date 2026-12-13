@@ -673,8 +673,13 @@ module Bootstrap.LLVM.Build where {
   definitionBodyTyped = definitionBodyWithPolicy False;
   definitionBodyWithPolicy :: Bool -> String -> String -> [] String -> Build () -> Build ();
   definitionBodyWithPolicy = definitionBodyWithLinkage "define private ";
+  definitionBodyForWorker :: String -> Bool -> String -> String -> [] String -> Build () -> Build ();
+  definitionBodyForWorker linkage = definitionBodyWithWorkerLinkage linkage True;
   definitionBodyWithLinkage :: String -> Bool -> String -> String -> [] String -> Build () -> Build ();
   definitionBodyWithLinkage linkage keepWorker ty name args body =
+    definitionBodyWithWorkerLinkage linkage (startsWith "@mlf.worker." name) keepWorker ty name args body;
+  definitionBodyWithWorkerLinkage :: String -> Bool -> Bool -> String -> String -> [] String -> Build () -> Build ();
+  definitionBodyWithWorkerLinkage linkage isWorker keepWorker ty name args body =
     do {
       saved <- get;
       modify
@@ -693,11 +698,13 @@ module Bootstrap.LLVM.Build where {
         collectingWorker = isCollectingWorker collectors name
       };
       let {
-        attributes = Policy.attributes (largeWorkerModule saved) keepWorker collectingWorker name facts;
+        attributes = if isWorker
+          then Policy.workerAttributes (largeWorkerModule saved) keepWorker facts
+          else Policy.attributes (largeWorkerModule saved) keepWorker collectingWorker name facts;
         -- An optnone closure must execute even a pure worker that never returns.
         -- LLVM lowers sideeffect without a runtime call, while retaining the
         -- observable transfer during interprocedural optimization and codegen.
-        workerCode = if startsWith "@mlf.worker." name
+        workerCode = if isWorker
           then (:) "  call void @llvm.sideeffect()" code else code
       };
       let {
