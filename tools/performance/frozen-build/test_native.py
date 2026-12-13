@@ -114,17 +114,44 @@ class NativeProducerAndArtifacts(unittest.TestCase):
         with mock.patch.dict(os.environ, {'GC_PRINT_STATS': '0', 'GC_LOG_FILE': '/unrelated/log',
                                          'GC_INITIAL_HEAP_SIZE': '7', 'GC_FREE_SPACE_DIVISOR': '8',
                                          'MLF_QUERY_PROFILE': '1', 'MLF_BUILD_RUNNER': '/wrong/runner',
+                                         'MLF_GC_PREFIX': '/stale/gc',
                                          **overrides}):
-            env = native._native_env(benchmark, '/native/gc', stats=True, divisor=1, runner='/native/runner')
+            env = native._native_env(benchmark, stats=True, divisor=1, runner='/native/runner')
             self.assertEqual({k: v for k, v in env.items() if k.startswith('GC_')},
                              {'GC_PRINT_STATS': '1', 'GC_FREE_SPACE_DIVISOR': '1', 'GC_MARKERS': '1'})
             self.assertEqual(env['MLF_BUILD_RUNNER'], '/native/runner')
             self.assertNotIn('MLF_QUERY_PROFILE', env)
+            self.assertNotIn('MLF_GC_PREFIX', env)
             self.assertTrue(overrides.keys().isdisjoint(env))
             self.assertEqual(os.environ['GC_LOG_FILE'], '/unrelated/log')
-            setup = native._native_env(benchmark, '/native/gc', stats=False, divisor=1)
+            setup = native._native_env(benchmark, stats=False, divisor=1)
             self.assertNotIn('GC_PRINT_STATS', setup)
             self.assertNotIn('MLF_BUILD_RUNNER', setup)
+
+    def test_runtime_tree_sha256_covers_split_files_and_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rt = Path(directory)
+            (rt / 'mlf_runtime.c').write_text('#include "mlf_runtime_core.c"\n')
+            (rt / 'mlf_runtime_core.c').write_text('int core = 1;\n')
+            (rt / 'mlf_runtime_sys.c').write_text('int sys = 1;\n')
+            (rt / 'mlf_runtime_internal.h').write_text('#define MLF_X 1\n')
+            (rt / 'README.txt').write_text('ignored\n')
+            before = benchmark.runtime_tree_sha256(rt)
+            (rt / 'README.txt').write_text('still ignored\n')
+            self.assertEqual(benchmark.runtime_tree_sha256(rt), before)
+            (rt / 'mlf_runtime_core.c').write_text('int core = 2;\n')
+            after_core = benchmark.runtime_tree_sha256(rt)
+            self.assertNotEqual(after_core, before)
+            (rt / 'mlf_runtime_internal.h').write_text('#define MLF_X 2\n')
+            after_hdr = benchmark.runtime_tree_sha256(rt)
+            self.assertNotEqual(after_hdr, after_core)
+            pins = {str((rt / p.name).resolve()): benchmark.sha256_file(p)
+                    for p in rt.iterdir() if p.is_file() and p.suffix in ('.c', '.h')}
+            pins[str((rt.parent / 'other.c').resolve())] = '0' * 64
+            entry = str((rt / 'mlf_runtime.c').resolve())
+            self.assertEqual(benchmark.runtime_tree_sha256_from_inputs(entry, pins), after_hdr)
+            pins[str((rt / 'mlf_runtime_core.c').resolve())] = 'f' * 64
+            self.assertNotEqual(benchmark.runtime_tree_sha256_from_inputs(entry, pins), after_hdr)
 
     def test_llvm_census_deduplicates_pipeline_copies_and_requires_all_crates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -213,8 +240,9 @@ class SplitProducerTests(unittest.TestCase):
             'identity': native.NATIVE_IDENTITY, 'source_commit': 'revision', 'cpu_pinned': 0,
             'tools': {name: tool('seed/' + name) for name in ('emlf', 'mlfpkg', 'runner')},
             'hosted_compiler': tool('hosted/bin/emlf')['path'],
-            'runtime': tool('runtime/mlf_runtime.c')['path'], 'clang': tool('clang')['path'],
-            'gc_prefix': str(self.root / 'gc'),
+            'runtime': tool('runtime/mlf_runtime.c')['path'],
+            'runtime_sha256': benchmark.runtime_tree_sha256(self.root / 'runtime'),
+            'clang': tool('clang')['path'],
             'input_sha256': {str(p): benchmark.sha256_file(p) for p in self.root.rglob('*')
                              if p.is_file() and p.name != 'emlf-rts'},
         }

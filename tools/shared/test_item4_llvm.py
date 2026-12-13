@@ -91,7 +91,6 @@ def main():
     parser.add_argument('--ghc', default='ghc')
     parser.add_argument('--clang', default='clang')
     parser.add_argument('--cc', default='cc')
-    parser.add_argument('--gc-prefix', type=Path, default=os.environ.get('MLF_GC_PREFIX'))
     parser.add_argument('--timeout', type=int, default=300, help='per-command seconds')
     args = parser.parse_args()
     out = args.build_dir.resolve()
@@ -99,15 +98,15 @@ def main():
         parser.error('build directory must not contain the checkout')
     if out.exists() and any(out.iterdir()):
         parser.error('use a new or empty build directory; previous evidence is never overwritten')
-    if args.gc_prefix is None or args.timeout <= 0:
-        parser.error('--gc-prefix and a positive --timeout are required')
+    if args.timeout <= 0:
+        parser.error('a positive --timeout is required')
     out.mkdir(parents=True, exist_ok=True)
     before = sources()
     fixture = fixture_for_suite(args.suite)
     receipt = {'scope': ('focused-item4-source-compiler-llvm-native-' if args.suite == 'source-unit' else 'focused-item4-checked-llvm-native-') + args.suite, 'status': 'running',
                'synthetic_control': 'new runtime with ONLY new ABI guard renamed; not historical runtime',
                'inputs': before, 'tools': {}, 'commands': [], 'outputs': {},
-               'environment': {k: os.environ.get(k) for k in ['PATH', 'LD_LIBRARY_PATH', 'MLF_GC_PREFIX']}}
+               'environment': {k: os.environ.get(k) for k in ['PATH', 'LD_LIBRARY_PATH']}}
 
     def save():
         (out / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
@@ -158,10 +157,7 @@ def main():
 
     try:
         ghc, clang, cc = tool(args.ghc), tool(args.clang), tool(args.cc)
-        gc = args.gc_prefix.resolve(strict=True)
-        archive = gc / 'lib/libgc.a'
-        receipt['external_inputs'] = {str(archive): sha(archive)}
-        receipt['external_inputs'].update({str(p): sha(p) for p in sorted((gc / 'include').rglob('*.h'))})
+        receipt['external_inputs'] = {}
         for name, executable in [('ghc', ghc), ('clang', clang), ('cc', cc)]:
             run([executable, '--version'], name + '-version')
         version = run([ghc, '--numeric-version'], 'ghc-numeric-version').strip()
@@ -196,8 +192,8 @@ def main():
                 ('uncaught', out / 'uncaught.ll', True, 'Runtime: user error (message)\n' + stack),
                 ('nested', out / 'nested.ll', True, 'Runtime: user error (c)\nWhile handling user error (b)\n'),
                 ('active', out / 'active.ll', True, 'Runtime: user error (c)\nWhile handling user error (a)\nWhile handling user error (b)\n')]
-        libraries = [archive, '-lgmp', '-lm', '-lpthread', '-ldl']
-        common = ['-std=c11', '-I' + str(ROOT / 'runtime'), '-I' + str(gc / 'include')]
+        libraries = ['-lgmp', '-lm', '-lpthread', '-ldl']
+        common = ['-std=c11', '-I' + str(ROOT / 'runtime')]
         for mode, llvm, rejects, expected in programs:
             if GUARD not in llvm.read_text():
                 raise RuntimeError('emitted LLVM lacks new ABI guard: ' + mode)

@@ -634,8 +634,8 @@ extraCases c repository = do
  expect c ((:) "test" []) True ""
  passed "package build and command test succeed without collector environment"
  setEnv "MLF_GC_PREFIX" (dir ++ "/missing prefix")
- expect c ((:) "--gc-prefix" ((:) (dir ++ "/missing prefix") ((:) "test" []))) True ""
- passed "legacy --gc-prefix option is accepted as a no-op without probing BDWGC"
+ expect c ((:) "--gc-prefix" ((:) (dir ++ "/missing prefix") ((:) "test" []))) False "Usage: mlfpkg"
+ passed "retired --gc-prefix option is rejected by mlfpkg"
  if eqString priorGC "" then unsetEnv "MLF_GC_PREFIX" else setEnv "MLF_GC_PREFIX" priorGC
  edit c (\doc -> J.set "name" (text "mlf-compiler") (J.set "executables" (J.set "emlf" (obj ((:) (field "main" (text "Main.emlf")) [])) (J.get "executables" doc)) doc))
  O.run "" ((:) "/bin/ln" ((:) "-s" ((:) (compiler c) ((:) (exe c (output c ++ "/bin/emlf")) []))))

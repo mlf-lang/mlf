@@ -15,12 +15,12 @@ import tempfile
 
 
 FORMAT = 'mlf-test-driver-cache-v1'
-KEY_FORMAT = 'mlf-test-driver-cache-key-v2'
+KEY_FORMAT = 'mlf-test-driver-cache-key-v3'
 OUTPUTS = {'llvm': 'program.ll', 'object': 'program.o', 'linked': 'program',
            'runtime': 'object.o', 'trace': 'object.o'}
 TOOLSET_BINARIES = ('emlf', 'mlfpkg', 'compiler-tests')
 NATIVE_ENV_VARS = ('CPATH', 'C_INCLUDE_PATH', 'LIBRARY_PATH',
-                   'MACOSX_DEPLOYMENT_TARGET', 'SDKROOT', 'MLF_GC_PREFIX')
+                   'MACOSX_DEPLOYMENT_TARGET', 'SDKROOT')
 NATIVE_LIBRARIES = ('libgmp.a', 'libgmp.so', 'libm.a', 'libm.so', 'libdl.a')
 DRIVER_SCRIPT_FILES = (
     'tools/release/native-environment.sh',
@@ -152,30 +152,6 @@ def driver_source_files(root):
     return files
 
 
-def bdw_gc_inputs(prefix):
-    require(bool(prefix), 'MLF_GC_PREFIX must be set before computing driver cache key')
-    try:
-        resolved_prefix = Path(prefix).resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f'missing MLF_GC_PREFIX directory: {prefix}') from exc
-    require(resolved_prefix.is_dir(), f'MLF_GC_PREFIX is not a directory: {resolved_prefix}')
-    include_dir = resolved_prefix / 'include'
-    require(include_dir.is_dir(), f'missing bdw-gc include directory: {include_dir}')
-    headers = {}
-    gc_h = resolved_regular(include_dir / 'gc.h')
-    headers['include/gc.h'] = sha(gc_h)
-    gc_subdir = include_dir / 'gc'
-    require(gc_subdir.is_dir(), f'missing bdw-gc header directory: {gc_subdir}')
-    sub_headers = sorted(gc_subdir.rglob('*.h'))
-    require(sub_headers, f'missing bdw-gc headers under: {gc_subdir}')
-    for header in sub_headers:
-        checked = resolved_regular(header)
-        headers[header.relative_to(resolved_prefix).as_posix()] = sha(checked)
-    lib_gc = resolved_regular(resolved_prefix / 'lib/libgc.a')
-    return {'prefix': str(Path(prefix).absolute()), 'headers': headers,
-            'libgc': {'path': str(lib_gc), 'sha256': sha(lib_gc)}}
-
-
 def probe_native_libraries(clang_path, env):
     found = {}
     for name in NATIVE_LIBRARIES:
@@ -212,7 +188,6 @@ def compute_key(root, toolset, *, clang='clang', pkg_config='pkg-config', env=No
     tools['pkg-config'] = tool_identity(pkg_config, path_env)
 
     native_env = {name: env.get(name, '') for name in NATIVE_ENV_VARS}
-    gc = bdw_gc_inputs(native_env['MLF_GC_PREFIX'])
     native_libs = probe_native_libraries(tools['clang']['path'], env)
     sources = driver_source_files(root)
 
@@ -230,7 +205,6 @@ def compute_key(root, toolset, *, clang='clang', pkg_config='pkg-config', env=No
         'machine': platform.machine(),
         'workspace': str(root),
         'native_environment': native_env,
-        'bdw_gc': gc,
         'native_libraries': native_libs,
         'tools': tools,
         'sources': sources,
@@ -241,7 +215,6 @@ def compute_key(root, toolset, *, clang='clang', pkg_config='pkg-config', env=No
         'key': key,
         'digest': key_digest,
         'source_files': len(sources),
-        'gc_headers': len(gc['headers']) if gc else 0,
         'native_libraries': len(native_libs),
     }
 

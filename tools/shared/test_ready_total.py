@@ -317,7 +317,6 @@ def main():
     parser.add_argument('--reference')
     parser.add_argument('--context-reference', help='compiler before context-aware let scheduling')
     parser.add_argument('--clang', default='clang')
-    parser.add_argument('--gc-prefix', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()
@@ -327,7 +326,7 @@ def main():
               'scope': 'ready-total-and-first-demand-native-controls', 'performance_assertions': False,
               'full_corpus_qualification': False, 'compiler_source_provenance_authenticated': False,
               'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected compiler/Clang, source/header closure, static BDWGC and GMP pkg-config flags; system libraries are not fully pinned',
+              'native_provenance_scope': 'selected compiler/Clang, source/header closure and GMP pkg-config flags; system libraries are not fully pinned',
               'commands': [], 'inputs': {}, 'artifacts': {},
               'interpreted_cases': [], 'cases': []}
 
@@ -340,10 +339,8 @@ def main():
         compiler, clang, pkg = resolve_tool(args.compiler), resolve_tool(args.clang), resolve_tool('pkg-config')
         reference = resolve_tool(args.reference) if args.reference else None
         context_reference = resolve_tool(args.context_reference) if args.context_reference else None
-        gc = args.gc_prefix.resolve(strict=True)
-        archive = gc / 'lib/libgc.a'
         sources = local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
-        inputs = [compiler, clang, pkg, archive, *sources, *sorted((gc / 'include').rglob('*.h')),
+        inputs = [compiler, clang, pkg, *sources,
                   Path(__file__).resolve(), ROOT / 'tools/shared/test_direct.py',
                   ROOT / 'tools/shared/test_native_string_index.py',
                   ROOT / 'tools/shared/fixtures/native/WorkerPrefix.emlf', Path(sys.executable).resolve()]
@@ -428,12 +425,12 @@ def main():
         for optimization in ['0', '2']:
             runtime = output / ('runtime-O' + optimization + '.o')
             runner.run('runtime-O' + optimization, [clang, '-O' + optimization, '-std=c11',
-                       '-I' + str(gc / 'include'), *cflags, '-c', source_dir / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
+                       *cflags, '-c', source_dir / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
             record['artifacts'][str(runtime)] = sha(runtime)
             for label, (_, cases) in FIXTURES.items():
                 binary = output / (label + '-O' + optimization)
                 runner.run('link-' + label + '-O' + optimization, [clang, '-O' + optimization,
-                           '-Wno-override-module', programs[label], runtime, archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                           '-Wno-override-module', programs[label], runtime, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                 record['artifacts'][str(binary)] = sha(binary)
                 for name, arguments, expected, diagnostic in cases:
                     result = runner.run('run-' + name + '-O' + optimization, [binary, *arguments],

@@ -15,7 +15,7 @@ module Package.Command where {
   import qualified Package.Scheduler as Scheduler;
   usage :: String;
   usage =
-    "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--gc-prefix DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n";
+    "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n";
   -- Plans and build caches keep the full snapshot. Only fetched packages
   -- have a resolution identity independent of the working tree.
   remoteLock :: J.Json -> J.Json;
@@ -47,9 +47,7 @@ module Package.Command where {
     (:) "--offline" rest -> options (J.set "offline" (J.Boolean True) config) rest;
     (:) "build" rest -> buildOptions config [] rest;
     (:) flag ((:) value rest) ->
-      if eqString flag "--gc-prefix"
-      then options config rest
-      else if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --runtime-libs --timeout --jobs --pgo-generate --pgo-target --pgo-use")
+      if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --runtime-libs --timeout --jobs --pgo-generate --pgo-target --pgo-use")
       then options (J.set (O.drop 2 flag) (J.str value) config) rest
       else if Scheduler.strategyFlag flag then do {
         updated <- strategyOption config flag value;

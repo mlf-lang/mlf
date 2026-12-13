@@ -169,7 +169,7 @@ def main():
                     entry=out/('Bad.hs' if failure else 'Main.hs');binary=out/('ghc-'+name)
                     run('ghc-'+name+'-build',[auth['ghc']['path'],'--make','-j1',*flags,'-rtsopts=ignoreAll',entry,producer/'host.o',producer/'supervisor.o','-o',binary]);check('ghc-'+name+'-run',binary,failure)
             if needs_standalone:
-                cflags=shlex.split(subprocess.check_output(['pkg-config','--cflags','bdw-gc','gmp'],text=True));libs=shlex.split(subprocess.check_output(['pkg-config','--libs','bdw-gc','gmp'],text=True));runtime=out/'runtime.o'
+                cflags=shlex.split(subprocess.check_output(['pkg-config','--cflags','gmp'],text=True));libs=shlex.split(subprocess.check_output(['pkg-config','--libs','gmp'],text=True));runtime=out/'runtime.o'
                 run('runtime-build',runtime_build_command(a.clang,source,runtime,cflags,runtime_source))
             for mode in modes(a.mode):
                 outputs=[]

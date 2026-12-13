@@ -259,6 +259,41 @@ def compute_workload_tree_sha256(frozen_root: Path, workload: dict[str, Any], ma
     return hashlib.sha256(payload).hexdigest()
 
 
+def runtime_tree_sha256(runtime_dir: Path) -> str:
+    """Compute a canonical SHA-256 across all split C runtime .c and .h files."""
+    resolved_dir = Path(runtime_dir).resolve(strict=True)
+    entries = sorted(
+        [path.name, sha256_file(path)]
+        for path in resolved_dir.iterdir()
+        if path.is_file() and path.suffix in ('.c', '.h')
+    )
+    if not entries:
+        raise ContractError(f'no runtime C/H files found under {resolved_dir}')
+    payload = json.dumps(entries, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def runtime_tree_sha256_from_inputs(runtime_entry: str, input_sha256: dict[str, Any]) -> str | None:
+    """Recompute runtime_tree_sha256 offline from pinned input_sha256 siblings."""
+    if not isinstance(runtime_entry, str) or not runtime_entry or not isinstance(input_sha256, dict):
+        return None
+    runtime_dir = Path(runtime_entry).parent
+    entries = []
+    for raw_path, digest in input_sha256.items():
+        if not isinstance(raw_path, str):
+            continue
+        candidate = Path(raw_path)
+        if candidate.parent == runtime_dir and candidate.suffix in ('.c', '.h'):
+            if not _is_sha256(digest):
+                return None
+            entries.append([candidate.name, digest])
+    if not entries:
+        return None
+    entries.sort()
+    payload = json.dumps(entries, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
 def ensure_cold_directory(path: Path, label: str) -> Path:
     """Create a brand-new empty directory and reject any pre-existing content."""
     target = Path(path)
@@ -990,7 +1025,7 @@ def prepare_mlf_producer_setup(
             raise ContractError(f'setup step {name} failed (rc={res.returncode}):\n{tail}')
 
     cflags = prepare_shapes.runtime_cflags()
-    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'bdw-gc', 'gmp'], text=True))
+    libs = shlex.split(subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True))
     runtime_obj = setup_dir / 'runtime.o'
     run_prep('runtime', prepare_shapes.runtime_command(clang, source_root, cflags, runtime_obj))
 
@@ -1240,7 +1275,7 @@ def run_cold_build_direct_mlf(
                 or native_setup['clang'] != setup['clang']):
             raise ContractError(f'{label} requires the pinned native producer for this commit')
         native._verify_pins(benchmark, native_setup['input_sha256'])
-        compiler_env = native._native_env(benchmark, native_setup['gc_prefix'], stats=True,
+        compiler_env = native._native_env(benchmark, stats=True,
                                           divisor=int(gate_cfg['gc_free_space_divisor']))
         identity = subprocess.run([compiler, '--implementation-identity'], cwd=cold_dir,
                                   env=compiler_env, text=True, capture_output=True,
@@ -2203,7 +2238,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 producer=producer, setup=setup, cold_dir=cold_dir, gate_cfg=direct_cfg,
                 pin_cpu=pin_cpu, fused_plan=fused_plan, crate_cli=crate_cli,
                 native_setup=seeds[side] if lane == 'native_fused' else None)
-            run['runtime_sha256'] = sha256_file(source / 'runtime/mlf_runtime.c')
+            run['runtime_sha256'] = runtime_tree_sha256(source / 'runtime')
             return run
 
         matrix.measure(bench, report, output, build, lambda: save_json_atomic(report_path, report))

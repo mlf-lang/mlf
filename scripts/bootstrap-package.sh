@@ -17,13 +17,6 @@ if [ -f "$root/shared-sources.json" ]; then
   entry=package/MLF/Entry/Mlfpkg.hs
 fi
 cc=${CC:-clang}
-if [ -n "${MLF_GC_PREFIX:-}" ]; then
-  gc_cflags="-I$MLF_GC_PREFIX/include"
-  gc_libs="$MLF_GC_PREFIX/lib/libgc.a"
-else
-  gc_cflags=$(pkg-config --cflags bdw-gc)
-  gc_libs=$(pkg-config --libs bdw-gc)
-fi
 "$cc" -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$build/mlf-build-runner.new"
 test "$("$build/mlf-build-runner.new" --protocol-version)" = 1
 mv "$build/mlf-build-runner.new" "$build/mlf-build-runner"
@@ -33,14 +26,13 @@ for library in "$root"/libraries/*; do set -- "$@" -i "$library"; done
 mv "$build/mlfpkg.ll.new" "$build/mlfpkg.ll"
 # pkg-config supplies compiler flags; the ordinary manifest-driven build uses
 # the MLF argv parser and supports spaces in all explicit tool/source paths.
-# This seed-only launcher requires a GC prefix without whitespace.
 # shellcheck disable=SC2046,SC2086
 "$cc" -O2 -std=c11 \
-  $(pkg-config --cflags gmp) $gc_cflags -c runtime/mlf_runtime.c -o "$build/runtime.o"
+  $(pkg-config --cflags gmp) -c runtime/mlf_runtime.c -o "$build/runtime.o"
 stack=""
 if [ "$(uname -s)" = Darwin ]; then stack="-Wl,-stack_size,0x10000000"; fi
 # shellcheck disable=SC2046,SC2086
 "$cc" -O2 -Wno-override-module "$build/mlfpkg.ll" "$build/runtime.o" \
-  $(pkg-config --libs gmp) $gc_libs -lm $stack -o "$build/mlfpkg.new"
+  $(pkg-config --libs gmp) -lm $stack -o "$build/mlfpkg.new"
 mv "$build/mlfpkg.new" "$build/mlfpkg"
 printf '%s\n' "$build/mlfpkg"

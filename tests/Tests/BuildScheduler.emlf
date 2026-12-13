@@ -125,10 +125,9 @@ edgeCases parent = do
  let manifest = J.set "tests" (J.set "command-only" command J.empty) (J.set "library" (J.set "modules" (J.set "Unused" (J.str "Unused.emlf") J.empty) J.empty) (J.set "format" (J.num 1) (J.set "name" (J.str "empty-graph") (J.set "version" (J.str "0.1.0") J.empty))))
  J.write (directory ++ "/app/mlf-package.json") manifest
  writeFile (directory ++ "/app/Unused.emlf") "module Unused where\nbroken : Int\nbroken = true\n"
- O.mkdir (directory ++ "/missing collector")
- P.expect empty ((:) "--gc-prefix" ((:) (directory ++ "/missing collector") (O.words "--jobs 4 test"))) True ""
+ P.expect empty (O.words "--jobs 4 test") True ""
  saved <- P.report empty
- H.assert (J.getBool "complete" False saved && S.null (rows "builds" saved) && S.null (rows "jobs" (S.head (rows "scheduler" saved))) && S.null (rows "tasks" (S.head (rows "scheduler_results" saved)))) "command-only test compiled unused code or required the collector"
+ H.assert (J.getBool "complete" False saved && S.null (rows "builds" saved) && S.null (rows "jobs" (S.head (rows "scheduler" saved))) && S.null (rows "tasks" (S.head (rows "scheduler_results" saved)))) "command-only test compiled unused code"
  let collision = P.Context directory (P.manager parent) (P.compiler parent) (directory ++ "/collision") (P.windows parent)
  let executable = J.set "main" (J.str "Main.emlf") J.empty
  let native = J.set "main" (J.str "Other.emlf") (J.set "stdout" (J.str "43\n") J.empty)

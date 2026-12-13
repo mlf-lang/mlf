@@ -166,7 +166,7 @@ def main():
     observe("link-diamond", check_diamond, run, out / "link-diamond", emlf)
     observe("diagnostics", check_diagnostics, out / "diagnostics", emlf, args.reference_compiler)
     flags = shlex.split(
-        subprocess.check_output(["pkg-config", "--cflags", "--libs", "gmp", "bdw-gc"], text=True)
+        subprocess.check_output(["pkg-config", "--cflags", "--libs", "gmp"], text=True)
     )
     host = []
     for source in [ROOT / "host/ghc/cbits/host.c", ROOT / "runtime/mlf_process_supervisor.c"]:

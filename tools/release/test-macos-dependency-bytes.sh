@@ -33,9 +33,8 @@ case "${1:?specify record or verify}" in
     native=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/mlf-pinned-smoke.XXXXXX")
     trap 'rm -rf -- "$native"' EXIT
     gmp=$(brew --prefix gmp)
-    gc=$(brew --prefix bdw-gc)
-    clang tools/release/macos-dependency-smoke.c -I"$gmp/include" -I"$gc/include" \
-      "$gmp/lib/libgmp.a" "$gc/lib/libgc.a" -o "$native/pinned-smoke"
+    clang tools/release/macos-dependency-smoke.c -I"$gmp/include" \
+      "$gmp/lib/libgmp.a" -o "$native/pinned-smoke"
     test "$("$native/pinned-smoke")" = 42
     release_pass
     ;;

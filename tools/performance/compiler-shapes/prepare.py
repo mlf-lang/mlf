@@ -52,7 +52,7 @@ def prepare_host_package(ghc, source, producer, deps, run, *, expose_host_io=Fal
 
 
 def runtime_cflags():
-    return shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'bdw-gc', 'gmp'], text=True))
+    return shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'gmp'], text=True))
 
 
 def runtime_command(clang, source, cflags, output):
@@ -93,7 +93,7 @@ def main():
         deps=out/'dependencies'
         db=prepare_host_package(ghc,source,producer,deps,run,expose_host_io=a.expose_host_io)
         cflags=runtime_cflags()
-        libs=shlex.split(subprocess.check_output(['pkg-config','--libs','bdw-gc','gmp'],text=True))
+        libs=shlex.split(subprocess.check_output(['pkg-config','--libs','gmp'],text=True))
         clang=Path(a.clang).resolve();runtime=deps/'runtime.o'
         run('runtime',runtime_command(clang,source,cflags,runtime))
         if a.build_builtin:

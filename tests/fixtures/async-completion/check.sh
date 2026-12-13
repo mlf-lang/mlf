@@ -96,13 +96,6 @@ test "$(cat "$work/capability.stdout")" = 49 || fail 'real host bridge required'
 mlf_case_result pass 0
 read -r -a cflags <<< "$(pkg-config --cflags gmp)"
 read -r -a libs <<< "$(pkg-config --libs gmp)"
-if [ -n "${MLF_GC_PREFIX:-}" ]; then
-  cflags+=("-I$MLF_GC_PREFIX/include"); libs+=("$MLF_GC_PREFIX/lib/libgc.a")
-else
-  read -r -a gc_cflags <<< "$(pkg-config --cflags bdw-gc)"
-  read -r -a gc_libs <<< "$(pkg-config --libs bdw-gc)"
-  cflags+=("${gc_cflags[@]}"); libs+=("${gc_libs[@]}")
-fi
 libs+=(-lm -lpthread)
 if [ "$(uname -s)" = Linux ]; then libs+=(-ldl); fi
 success runtime "$cc" -O2 -std=c11 -Wall -Wextra -Werror "${cflags[@]}" -c "$root/runtime/mlf_runtime.c" -o "$work/runtime.o"

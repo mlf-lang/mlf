@@ -383,7 +383,6 @@ def main():
     parser.add_argument('--query-fixture', type=Path)
     parser.add_argument('--controls', type=Path)
     parser.add_argument('--clang', required=True)
-    parser.add_argument('--gc-prefix', required=True, type=Path)
     parser.add_argument('--pkg-config', default='pkg-config')
     parser.add_argument('--partial-write-sink', required=True, help='Only literal Linux /dev/full; no substitute path.')
     parser.add_argument('--output', required=True, type=Path)
@@ -402,11 +401,6 @@ def main():
     build_path = regular(source / 'tools/shared/build.py')
     direct_path = regular(source / 'tools/shared/test_direct.py')
     clang, pkg_config = executable(args.clang), executable(args.pkg_config)
-    gc = args.gc_prefix.absolute()
-    require(gc.resolve(strict=True) == gc and gc.is_dir(), 'real selected GC prefix required')
-    gc_archive = regular(gc / 'lib/libgc.a')
-    gc_headers = [regular(p) for p in sorted((gc / 'include').rglob('*.h'))]
-    require(gc_headers and gc / 'include/gc.h' in gc_headers, 'selected GC headers missing')
     output = args.output.absolute()
     require(not output.exists() and output.parent.resolve(strict=True) == output.parent,
             'fresh output under existing real parent required')
@@ -430,7 +424,7 @@ def main():
     inputs = [regular(__file__), regular(ROOT / 'tools/testing/receipt_selection.py'),
               fixture, shared, query_fixture, controls, *helpers, build_path,
               direct_path, source_manifest, *native_manifests, runtime, *transport_sources, *headers,
-              python, clang, pkg_config, gc_archive, *gc_headers]
+              python, clang, pkg_config]
     require(all(not p.is_relative_to(output) for p in inputs), 'input inside output')
     inputs = {str(p): sha(p) for p in inputs}
     build = load_actual('artifact_binary_actual_build', build_path, source)
@@ -577,12 +571,12 @@ def main():
                 'probe_dependencies': {'path': str(probe_dependencies), 'bytes': len(discovered.stdout),
                                        'sha256': artifacts[str(probe_dependencies)]}}
             record['native_dependencies'] = {str(p): inputs[str(p)] for p in
-                (clang, pkg_config, gc_archive, *gc_headers, gmp_archive, gmp_header, gmp_pc)}
+                (clang, pkg_config, gmp_archive, gmp_header, gmp_pc)}
             save(); check_objects()
             native_runtime = output / 'native-runtime.o'
             runtime_dependencies = output / 'native-runtime.d'
             common = ['-O2', '-std=c11', '-I' + str(gmp_header.parent), *cflags,
-                      '-I' + str(gmp_incdir), '-I' + str(source / 'runtime'), '-I' + str(gc / 'include')]
+                      '-I' + str(gmp_incdir), '-I' + str(source / 'runtime')]
             require(sha(gmp_header) == inputs[str(gmp_header)], 'GMP header changed before native compilation')
             runner.run('native-runtime', [clang, *common, '-MD', '-MF', runtime_dependencies,
                 '-MT', 'artifact-native-runtime', '-c', runtime, '-o', native_runtime], timeout=120)
@@ -661,7 +655,7 @@ def main():
             require(ir.stat().st_size > 0, 'empty native LLVM')
             native = output / 'shared-native'
             runner.run('native-link', [clang, '-O2', '-Wno-override-module', '-x', 'ir', ir,
-                       '-x', 'none', native_runtime, gc_archive, gmp_archive,
+                       '-x', 'none', native_runtime, gmp_archive,
                        '-lm', '-lpthread', '-ldl', '-o', native], timeout=120)
             binaries['shared-native'] = native
             artifacts.update({str(p): sha(p) for p in [native_runtime, ir, native]})

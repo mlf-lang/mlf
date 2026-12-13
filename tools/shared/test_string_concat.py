@@ -111,12 +111,11 @@ def main():
     parser.add_argument('--ghc', default='ghc')
     parser.add_argument('--compiler')
     parser.add_argument('--clang', default='clang')
-    parser.add_argument('--gc-prefix', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     host_enabled, native_enabled = args.mode != 'native', args.mode != 'ghc'
-    require(not native_enabled or (args.compiler and args.gc_prefix),
-            'native/all mode requires --compiler and --gc-prefix')
+    require(not native_enabled or args.compiler,
+            'native/all mode requires --compiler')
     output = args.output.resolve()
     require(output != ROOT and not ROOT.is_relative_to(output), 'output cannot contain the checkout')
     output.mkdir(parents=True, exist_ok=False)
@@ -125,7 +124,7 @@ def main():
               'performance_assertions': False, 'full_corpus_qualification': False,
               'compiler_source_provenance_authenticated': False,
               'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected compiler/Clang, source/header closure, static BDWGC and GMP pkg-config flags; system libraries are not fully pinned',
+              'native_provenance_scope': 'selected compiler/Clang, source/header closure and GMP pkg-config flags; system libraries are not fully pinned',
               'reference_revision': REFERENCE_REVISION,
               'reference_body_sha256': REFERENCE_BODY_SHA256,
               'commands': [], 'inputs': {}, 'snapshot_inputs': {}, 'artifacts': {},
@@ -163,10 +162,7 @@ def main():
             source_paths += shared_haskell_closure(ROOT / 'libraries/mlf-interpreter/Bootstrap/Runtime.hs')
         if native_enabled:
             compiler, pkg_config = tool(args.compiler), tool('pkg-config')
-            gc = args.gc_prefix.resolve(strict=True)
-            gc_archive = gc / 'lib/libgc.a'
-            require(gc_archive.is_file(), 'BDWGC prefix must contain lib/libgc.a')
-            inputs += [compiler, pkg_config, gc_archive, *sorted((gc / 'include').rglob('*.h'))]
+            inputs += [compiler, pkg_config]
             source_paths += local_c_closure((ROOT / 'runtime/mlf_runtime.c').resolve())
             source_paths.append(ROOT / 'tests/native/runtime_string_concat.c')
         source_paths = sorted(set(path.resolve() for path in source_paths if path.is_file()))
@@ -234,14 +230,14 @@ def main():
                 runtime = output / ('runtime-O' + optimization + '.o')
                 runner.run('runtime-O' + optimization,
                            [clang, '-O' + optimization, '-std=c11', *cflags,
-                            '-I' + str(gc / 'include'), '-I' + str(snapshots / 'runtime'),
+                            '-I' + str(snapshots / 'runtime'),
                             '-c', snapshots / 'runtime/mlf_runtime.c', '-o', runtime], timeout=120)
                 artifact(runtime)
                 runtime_probe = output / ('runtime-concat-O' + optimization)
                 runner.run('link-runtime-probe-O' + optimization,
                            [clang, '-O' + optimization, '-std=c11', '-Wall', '-Wextra', '-Werror', *cflags,
-                            '-I' + str(gc / 'include'), '-I' + str(snapshots / 'runtime'),
-                            snapshots / 'tests/native/runtime_string_concat.c', runtime, gc_archive,
+                            '-I' + str(snapshots / 'runtime'),
+                            snapshots / 'tests/native/runtime_string_concat.c', runtime,
                             *libraries, '-lm', '-lpthread', '-ldl', '-o', runtime_probe], timeout=120)
                 artifact(runtime_probe)
                 for label, expected, diagnostic in RUNTIME_CASES:
@@ -253,13 +249,13 @@ def main():
                                                           'stdout': expected.decode(), 'stderr': diagnostic.decode()})
                 probe = output / ('gc-probe-O' + optimization + '.o')
                 runner.run('probe-O' + optimization,
-                           [clang, '-O' + optimization, '-std=c11', '-I' + str(gc / 'include'),
+                           [clang, '-O' + optimization, '-std=c11',
                             '-c', fixture_dir / 'gc_probe.c', '-o', probe], timeout=60)
                 artifact(probe)
                 binary = output / ('concat-native-O' + optimization)
                 runner.run('link-native-O' + optimization,
                            [clang, '-O' + optimization, '-Wno-override-module', llvm, runtime, probe,
-                            gc_archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                            *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                 artifact(binary)
                 for engine in ['stdlib', 'primitive', 'reference']:
                     for label, expected, diagnostic in NATIVE_CASES:

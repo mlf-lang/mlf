@@ -425,9 +425,7 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
             if row['kind'] == 'LLVM object':
                 flags = ['-O2', '-Wno-override-module', '-c']
             else:
-                gc_input = native.get('gc')
-                require(gc_input in report.get('native_inputs', []), 'missing authenticated GC identity')
-                all_flags = tools['gmp']['flags'] + gc_input['flags']
+                all_flags = tools['gmp']['flags']
                 flags = (['-O2', '-std=c11'] + [x for x in all_flags if x.startswith(('-I', '-D'))]
                          if row['kind'] == 'runtime object' else ['-O2', '-Wno-override-module'] + all_flags + ['-lm'])
             require(native.get('flags') == flags and not any('pgo' in key or 'profile' in key for key in native),
@@ -504,7 +502,6 @@ def verify_stage(stage, cache, pair, helper, clang, runtime_inputs, expected_pac
     evidence[str(published_helper)] = sha(published_helper)
     native_identity = {key: tools[key] for key in ('clang', 'pkg-config', 'system', 'machine',
                        'native_environment', 'runtime', 'runtime-path', 'gmp')}
-    native_identity['gc'] = sorted({json.dumps(value, sort_keys=True) for value in report.get('native_inputs', [])})
     native_identity['action_flags'] = sorted({json.dumps([row['kind'], value['inputs']['flags']])
         for row, _, value in artifacts if row['kind'] in ('LLVM object', 'runtime object', 'native link')})
     return {'report_sha256': sha(report_file), 'outputs': outputs, 'evidence': evidence,
@@ -525,10 +522,10 @@ def compare_stages(a, b):
     return comparisons
 
 
-def stage_command(root, pair, stage, cache, clang, gc, seconds, pkg):
+def stage_command(root, pair, stage, cache, clang, seconds, pkg):
     return [str(pair / 'mlfpkg'), '--manifest', str(root / 'mlf-package.json'),
             '--compiler', str(pair / 'emlf'), '--runtime', str(root / 'runtime/mlf_runtime.c'),
-            '--clang', str(clang), '--pkg-config', str(pkg), '--gc-prefix', str(gc), '--timeout', str(seconds), '--jobs', '1',
+            '--clang', str(clang), '--pkg-config', str(pkg), '--timeout', str(seconds), '--jobs', '1',
             '--build-dir', str(stage), '--cache-dir', str(cache), '--offline', '--locked',
             'build', '--target', 'emlf', '--target', 'mlfpkg']
 
@@ -665,7 +662,7 @@ def publish_pointers(output, compiler, manager):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ('producer-receipt', 'frontend-receipt', 'plans-dir', 'output', 'clang', 'gc-prefix'):
+    for arg in ('producer-receipt', 'frontend-receipt', 'plans-dir', 'output', 'clang'):
         parser.add_argument('--' + arg, required=True, type=Path)
     parser.add_argument('--producer-sha256', required=True)
     parser.add_argument('--frontend-sha256', required=True)
@@ -713,12 +710,11 @@ def main():
                           if p.suffix in ('.c', '.h') and p.is_file()}
         inputs.update(runtime_inputs)
         clang = args.clang.resolve(strict=True)
-        gc = args.gc_prefix.resolve(strict=True)
         pkg = Path(shutil.which('pkg-config')).resolve(strict=True)
         bindings = {}
         for p in [producer_path, args.frontend_receipt.resolve(), Path(__file__).resolve(),
                   ROOT / 'tools/shared/test_direct.py', ROOT / 'tools/shared/resource_watchdog.py',
-                  clang, pkg, git, Path(sys.executable).resolve(), Path(shutil.which('nice')).resolve(), gc / 'lib/libgc.a', *sorted((gc / 'include').rglob('*.h'))]:
+                  clang, pkg, git, Path(sys.executable).resolve(), Path(shutil.which('nice')).resolve()]:
             resolved = p.resolve(strict=True)
             inputs[str(regular(resolved))] = sha(resolved)
             bindings[str(p)] = str(resolved)
@@ -730,7 +726,7 @@ def main():
         # No ambient build overrides or loader injection. Pin tool resolution explicitly.
         env = {'PATH': str(clang.parent) + ':' + str(pkg.parent) + ':/usr/bin:/bin',
                'HOME': os.environ.get('HOME', '/tmp'), 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
-               'CC': str(clang), 'MLF_CLANG': str(clang), 'MLF_GC_PREFIX': str(gc),
+               'CC': str(clang), 'MLF_CLANG': str(clang),
                'GHC_ENVIRONMENT': '-', 'GC_INITIAL_HEAP_SIZE': '16777216', 'GC_FREE_SPACE_DIVISOR': '8'}
         receipt['environment'] = env.copy()
         def check_inputs():
@@ -743,7 +739,7 @@ def main():
         helper = out / 'tools/mlf-build-runner'
         commands = []
         for name, selected in [('A', pair), ('B', out / 'stage-A/bin')]:
-            commands.append(stage_command(ROOT, selected, out / ('stage-' + name), out / ('cache-' + name), clang, gc, args.seconds, pkg))
+            commands.append(stage_command(ROOT, selected, out / ('stage-' + name), out / ('cache-' + name), clang, args.seconds, pkg))
         receipt['planned_stage_commands'] = commands
         if not args.execute and not args.prepare_runner:
             check_inputs()
@@ -791,7 +787,7 @@ def main():
             inputs[str(regular(resolved))] = sha(resolved)
             bindings[str(path)] = str(resolved)
         trace = run([clang, '-###', '-O2', ROOT / 'runtime/mlf_build_runner.c',
-                     gc / 'lib/libgc.a', *gmp_flags, '-lm', '-lpthread', '-ldl',
+                     *gmp_flags, '-lm', '-lpthread', '-ldl',
                      '-o', out / 'tools/not-built-link-probe'], 'clang-link-selection', 30)
         subtools = pin_clang_trace(trace, pin_native)
         receipt['clang_selected_tools'] = [str(p.resolve()) for p in subtools]
@@ -816,7 +812,7 @@ def main():
             inputs[str(dependency)] = sha(dependency)
         header_dependencies(ROOT / 'runtime/mlf_build_runner.c', 'runner', [])
         header_dependencies(ROOT / 'runtime/mlf_runtime.c', 'runtime',
-                            ['-I' + str(gc / 'include')] + [x for x in gmp_flags if x.startswith(('-I', '-D'))])
+                            [x for x in gmp_flags if x.startswith(('-I', '-D'))])
         receipt['phase'] = 'runner-preflight'; save()
         run([clang, '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
              ROOT / 'runtime/mlf_build_runner.c', '-o', helper], 'build-runner', 120)

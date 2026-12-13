@@ -30,7 +30,7 @@ cc=${CC:-clang}
 # handled by the native package manager once the initial seed exists.
 # shellcheck disable=SC2046
 "$cc" -O2 -std=c11 \
-  $(pkg-config --cflags gmp bdw-gc) -c runtime/mlf_runtime.c -o "$build/seed/runtime.o"
+  $(pkg-config --cflags gmp) -c runtime/mlf_runtime.c -o "$build/seed/runtime.o"
 "$cc" -O2 -std=c11 -Wall -Wextra -Werror runtime/mlf_build_runner.c -o "$build/seed/mlf-build-runner"
 test "$("$build/seed/mlf-build-runner" --protocol-version)" = 1
 seed_jobs=${MLF_SEED_JOBS:-$(nproc 2>/dev/null || echo 1)}
@@ -71,7 +71,7 @@ for tool in emlf mlfpkg; do
   done < "$build/seed/plan/$tool.libs"
   # shellcheck disable=SC2046
   "$cc" -O2 -Wno-override-module "${tool_objects[@]}" "$build/seed/runtime.o" \
-    $(pkg-config --libs gmp bdw-gc) -lm -o "$build/seed/$tool"
+    $(pkg-config --libs gmp) -lm -o "$build/seed/$tool"
 done
 cp "$seed_input/SHA256SUMS" "$build/seed/LLVM-SHA256SUMS"
 cp "$seed_input/manifest.json" "$build/seed/LLVM-MANIFEST.json"

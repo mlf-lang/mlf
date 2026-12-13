@@ -208,6 +208,11 @@ def validate(bench, report, config):
             sha = report[side + '_sha']
             digest = (native['tools']['emlf']['sha256'] if lane.startswith('native')
                       else hosted['emlf_rts_sha256'])
+            expected_runtime_sha = (
+                bench.runtime_tree_sha256_from_inputs(native['runtime'], native['input_sha256'])
+                if 'runtime_sha256' in native
+                else native['input_sha256'].get(native['runtime'])
+            )
             if (native['source_commit'] != sha or run['commit_sha'] != sha
                     or native['identity'] != 'MLF/shared-haskell-v1 native-MLF'
                     or hosted['ghc_version'] != config['environment']['ghc_version']
@@ -215,7 +220,9 @@ def validate(bench, report, config):
                     or not bench._is_sha256(digest) or run['producer_sha256'] != digest
                     or hosted['emlf_rts_sha256'] == native['tools']['emlf']['sha256']
                     or not bench._is_sha256(run['runtime_sha256'])
-                    or run['runtime_sha256'] != native['input_sha256'][native['runtime']]
+                    or not bench._is_sha256(expected_runtime_sha)
+                    or ('runtime_sha256' in native and native['runtime_sha256'] != expected_runtime_sha)
+                    or run['runtime_sha256'] != expected_runtime_sha
                     or run['module_count'] != frozen['module_count']
                     or run['crate_count'] != len(run['crates']) or len(run['crates']) != frozen['crate_count']
                     or sum(c['modules'] for c in run['crates']) != frozen['module_count']

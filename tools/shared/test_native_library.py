@@ -116,7 +116,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-receipt', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--gc-prefix', type=Path, required=True)
     parser.add_argument('--clang', default='clang')
     parser.add_argument('--frontend-source-root', type=Path,
                         help='Require installed-registry frontend controls using this fixed library source root.')
@@ -175,8 +174,6 @@ def main():
         if not objects:
             raise ValueError('producer omitted object/interface inventory')
         clang, pkg_config = resolve_tool(args.clang), resolve_tool('pkg-config')
-        gc = args.gc_prefix.resolve(strict=True)
-        archive = gc / 'lib/libgc.a'
         runtime_sources = local_c_closure(ROOT / 'runtime/mlf_runtime.c')
         paths = [Path(__file__), ROOT / 'tools/shared/test_direct.py',
                  ROOT / 'tools/shared/test_native_string_index.py', ROOT / 'tools/shared/build.py',
@@ -187,9 +184,8 @@ def main():
                  *header_validation_inputs(ROOT).values(), ROOT / 'tools/shared/header_validation_adapter.py',
                  FIXTURES / 'SplitBuiltinControls.hs',
                  FIXTURES / 'native_library_runtime.c', ROOT / 'host/ghc/cbits/host.c',
-                 ROOT / 'runtime/mlf_process_supervisor.c', clang, pkg_config, archive,
-                 *runtime_sources, *sorted((ROOT / 'runtime').glob('*.h')),
-                 *sorted((gc / 'include').rglob('*.h'))]
+                 ROOT / 'runtime/mlf_process_supervisor.c', clang, pkg_config,
+                 *runtime_sources, *sorted((ROOT / 'runtime').glob('*.h'))]
         paths.append(ROOT / 'tools/testing/receipt_selection.py')
         paths.extend(ROOT / 'tools/shared' / name for name in (
             'source_root_cli.py', 'package_dependency_cli.py', 'query_generation.py', 'artifact_binary_reference.py',
@@ -296,11 +292,11 @@ def main():
             cli_root = output / PACKAGE_CLI
             cli_root.mkdir()
             check_package_dependencies(CommandRunner(cli_root, output, record, save),
-                                       producer_dir / 'bin', ROOT, clang, gc)
+                                       producer_dir / 'bin', ROOT, clang)
             mixed_root = output / (PACKAGE_CLI + '-stage1b-mixed')
             mixed_root.mkdir()
             check_stage1b_mixed_laziness(CommandRunner(mixed_root, output, record, save),
-                                         producer_dir / 'bin', ROOT, clang, gc)
+                                         producer_dir / 'bin', ROOT, clang)
             passed(PACKAGE_CLI, native=True)
         if wants('checked-boundary-controls'):
             runner.run('checked-boundary-controls', [executables['NativeBoundaryTests']],
@@ -379,7 +375,7 @@ def main():
                 artifacts.update({str(p): sha(p) for p in private_work.iterdir()})
             cflags = shlex.split(runner.run('gmp-cflags', [pkg_config, '--cflags', 'gmp'], timeout=30).stdout.decode())
             libraries = shlex.split(runner.run('gmp-libs', [pkg_config, '--libs', 'gmp'], timeout=30).stdout.decode())
-            common = ['-std=c11', *cflags, '-I' + str(ROOT / 'runtime'), '-I' + str(gc / 'include')]
+            common = ['-std=c11', *cflags, '-I' + str(ROOT / 'runtime')]
             for opt in ([selected_opt] if selected_opt else ['0', '2']):
                 runtime = output / ('runtime-O' + opt + '.o')
                 runner.run('runtime-O' + opt, [clang, '-O' + opt, *common, '-c',
@@ -393,7 +389,7 @@ def main():
                     runner.run('link-' + case, [clang, '-O' + opt, '-Wno-override-module', *common,
                                '-DEXPORT_COUNT=' + str(count), '-DIO_EXPORT=' + str(int(is_io)),
                                FIXTURES / 'native_library_runtime.c', work / (label + '.ll'),
-                               runtime, archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                               runtime, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                     artifacts[str(binary)] = sha(binary)
                     if selected(label, opt, 'lazy-shared-gc-bounds'):
                         runner.run('run-' + case, [binary], expected=(b'native-action\nnative-action\n' if is_io else b'')
@@ -411,7 +407,7 @@ def main():
                     binary = output / case
                     runner.run('link-' + case, [clang, '-O' + opt, '-Wno-override-module',
                                work / (label + '.ll'), work / 'extension-library.ll', runtime,
-                               archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                               *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                     artifacts[str(binary)] = sha(binary)
                     runner.run('run-' + case, [binary], expected=b'42\n', timeout=30)
                     passed(case + ':installed-value-with-user-datatype', native=True)
@@ -422,7 +418,7 @@ def main():
                     binary = output / case
                     runner.run('link-' + case, [clang, '-O' + opt, '-Wno-override-module',
                                work / (label + '.ll'), work / 'open-fields-library.ll', runtime,
-                               archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                               *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                     artifacts[str(binary)] = sha(binary)
                     fails = label == 'open-fields-demanded'
                     observed = runner.run('run-' + case, [binary], status=1 if fails else 0,
@@ -437,7 +433,7 @@ def main():
                     binary = output / case
                     runner.run('link-' + case, [clang, '-O' + opt, '-Wno-override-module',
                                private_work / (label + '.ll'), private_work / 'private-library.ll', runtime,
-                               archive, *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
+                               *libraries, '-lm', '-lpthread', '-ldl', '-o', binary], timeout=120)
                     artifacts[str(binary)] = sha(binary)
                     fails = label == 'private-escape-demand'
                     observed = runner.run('run-' + case, [binary], status=1 if fails else 0,

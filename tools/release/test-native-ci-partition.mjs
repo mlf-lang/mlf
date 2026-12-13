@@ -549,7 +549,7 @@ function verifyGuarded(value) {
       }
       if (script==='tools/shared/test_artifact_binary.py') {
         for (const [flag,expected] of [['--source-root',process.cwd()],['--build-receipt','.mlf-build/shared-ghc/receipt.json'],
-          ['--gc-prefix',process.cwd()+'/.mlf-build/io-action-gc'],['--partial-write-sink','/dev/full']]) assert.equal(option(matches[0].argv,flag),expected);
+          ['--partial-write-sink','/dev/full']]) assert.equal(option(matches[0].argv,flag),expected);
       }
     }
     requireFailurePropagation(step.run,options,calls);
@@ -572,7 +572,7 @@ function verifyHeader(value) {
   assert.deepEqual(sorted(calls.slice(0,2)),sorted(pure));
   assert.deepEqual(calls[2],{argv:['python3','tools/shared/test_native_library.py',
     '--build-receipt','.mlf-build/shared-ghc/receipt.json',
-    '--output','.mlf-build/native-library','--clang','clang','--gc-prefix','.mlf-build/io-action-gc']});
+    '--output','.mlf-build/native-library','--clang','clang']});
   requireFailurePropagation(step.run,{},calls);
 }
 function verifyInstall(value) {
@@ -612,27 +612,14 @@ function verifyInstall(value) {
 }
 function verifyIo(value) {
   inFixture(root=>{
-    fs.writeFileSync(path.join(root,'libgc.a'),'static-gc');
     const step=command(value,'tools/shared/test_io_action_sharing.py');
     enclosingSeconds(value,step);
-    const options={cwd:root,commands:['sudo','cp','python3'],stubs:String.raw`
-mkdir() { /bin/mkdir "$@"; }
-cc() { record cc "$@" || return; printf '%s/libgc.a\n' "$PWD"; }
-dpkg-query() { record dpkg-query "$@" || return; printf 'libgc-dev pinned-fixture\n'; }
-`};
+    const options={cwd:root,commands:['python3']};
     const calls=argvCalls(step,{},options);
-    const prefix=root+'/.mlf-build/io-action-gc';
     assert.deepEqual(calls.map(call=>call.argv),[
-      ['sudo','apt-get','install','-y','libgc-dev'],
-      ['cp','/usr/include/gc.h',prefix+'/include/gc.h'],
-      ['cp','-R','/usr/include/gc',prefix+'/include/gc'],
-      ['cc','-print-file-name=libgc.a'],
-      ['cp',root+'/libgc.a',prefix+'/lib/libgc.a'],
-      ['dpkg-query','-W','libgc-dev'],
       ['python3','-B','tools/shared/test_io_action_sharing.py','--build-receipt','.mlf-build/shared-ghc/receipt.json',
-        '--output','.mlf-build/io-action-sharing','--clang','clang','--gc-prefix',prefix],
+        '--output','.mlf-build/io-action-sharing','--clang','clang','--native'],
     ]);
-    assert.equal(fs.readFileSync(path.join(prefix,'dependency-version.txt'),'utf8'),'libgc-dev pinned-fixture\n');
     requireFailurePropagation(step.run,options,calls);
   });
 }
@@ -1005,7 +992,7 @@ const cases=[
       assert.deepEqual(calls.map(call=>call.argv),[
         ['test','-s',source],
         [...apt,'update','--error-on=any','--no-list-cleanup'],
-        [...apt,'install','-y','build-essential','clang','libgc-dev','libgmp-dev','libnuma-dev',
+        [...apt,'install','-y','build-essential','clang','libgmp-dev','libnuma-dev',
           'libncurses-dev','pkg-config','xz-utils'],
       ]);
       requireFailurePropagation(step.run,options,calls);

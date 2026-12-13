@@ -41,16 +41,16 @@ def _file(benchmark: Any, path: Path) -> dict[str, Any]:
             'sha256': benchmark.sha256_file(path)}
 
 
-def _native_env(benchmark: Any, prefix: str, *, stats: bool,
+def _native_env(benchmark: Any, *, stats: bool,
                 divisor: int, runner: str | None = None) -> dict[str, str]:
     env = benchmark.benchmark_env()
     # A caller's collector/diagnostic tuning must not silently change this lane.
     for key in list(env):
         if key.startswith(('GC_', 'MLF_NURSERY')) or key in (
                 'MLF_QUERY_PROFILE', 'MLF_NATIVE_GC_DIR', 'MLF_OLDGEN',
-                'MLF_OLD_GC_CAP_MB', 'MLF_GC_STATS', 'MLF_GC_VERIFY'):
+                'MLF_OLD_GC_CAP_MB', 'MLF_GC_STATS', 'MLF_GC_VERIFY', 'MLF_GC_PREFIX'):
             del env[key]
-    env.update(MLF_GC_PREFIX=prefix, GC_FREE_SPACE_DIVISOR=str(divisor), GC_MARKERS='1')
+    env.update(GC_FREE_SPACE_DIVISOR=str(divisor), GC_MARKERS='1')
     if stats:
         env['GC_PRINT_STATS'] = '1'
     if runner:
@@ -78,27 +78,6 @@ def _run(benchmark: Any, name: str, argv: list[Any], *, cwd: Path,
     return record
 
 
-def _prepare_gc_prefix(setup_dir: Path) -> Path:
-    """Expose the installed static collector with a stable, small include tree."""
-    def variable(name: str) -> Path:
-        value = subprocess.check_output(
-            ['pkg-config', '--variable=' + name, 'bdw-gc'], text=True, timeout=30).strip()
-        _require(bool(value), 'pkg-config returned an empty BDWGC ' + name)
-        return Path(value).resolve(strict=True)
-
-    include = variable('includedir')
-    archive = variable('libdir') / 'libgc.a'
-    _require((include / 'gc').is_dir() and (include / 'gc.h').is_file()
-             and archive.is_file(), 'static BDWGC headers/archive are required')
-    prefix = setup_dir / 'gc-prefix'
-    (prefix / 'include').mkdir(parents=True)
-    (prefix / 'lib').mkdir()
-    shutil.copytree(include / 'gc', prefix / 'include/gc')
-    shutil.copyfile(include / 'gc.h', prefix / 'include/gc.h')
-    (prefix / 'lib/libgc.a').symlink_to(archive.resolve())
-    return prefix
-
-
 def _verify_pins(benchmark: Any, pins: dict[str, str]) -> None:
     for name, expected in pins.items():
         _require(benchmark.sha256_file(Path(name)) == expected,
@@ -114,17 +93,15 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
     _require(sys.platform == 'linux' and pin_cpu is not None,
              'Native production split benchmark requires Linux CPU affinity')
     setup_dir = benchmark.ensure_cold_directory(setup_dir, 'native-producer-setup')
-    prefix = _prepare_gc_prefix(setup_dir)
     head = benchmark.git_output(repo_root, 'rev-parse', 'HEAD^{commit}')
     runtime_inputs = [p for p in (repo_root / 'runtime').iterdir()
                       if p.is_file() and p.suffix in ('.c', '.h')]
+    runtime_sha = benchmark.runtime_tree_sha256(repo_root / 'runtime')
     inputs = [producer / 'receipt.json', producer / 'bin/emlf', producer / 'bin/mlfpkg',
-              clang, repo_root / 'tools/shared/build_native_seed.py', *runtime_inputs,
-              *[p for p in (prefix / 'include').rglob('*') if p.is_file()],
-              prefix / 'lib/libgc.a']
+              clang, repo_root / 'tools/shared/build_native_seed.py', *runtime_inputs]
     pins = {str(p.resolve()): benchmark.sha256_file(p) for p in inputs}
     seed = setup_dir / 'seed'
-    env = _native_env(benchmark, str(prefix), stats=False,
+    env = _native_env(benchmark, stats=False,
                       divisor=int(cfg['gc_free_space_divisor']))
     env['CC'] = str(clang)
     record = _run(
@@ -157,9 +134,7 @@ def prepare_native_producer(benchmark: Any, repo_root: Path, producer: Path,
         'bootstrap_receipt': _file(benchmark, receipt_path),
         'hosted_compiler': str((producer / 'bin/emlf').resolve()),
         'clang': str(clang), 'runtime': str((repo_root / 'runtime/mlf_runtime.c').resolve()),
-        'gc_prefix': str(prefix), 'collector_archive': _file(benchmark, prefix / 'lib/libgc.a'),
-        'collector_version': subprocess.check_output(
-            ['pkg-config', '--modversion', 'bdw-gc'], text=True, timeout=30).strip(),
+        'runtime_sha256': runtime_sha,
         'setup_wall_seconds': record['wall_seconds'], 'setup_measurement': record,
         'cpu_pinned': pin_cpu, 'stack_rlimit_bytes': list(resource.getrlimit(resource.RLIMIT_STACK)),
         'gc_environment': {'GC_FREE_SPACE_DIVISOR': env['GC_FREE_SPACE_DIVISOR'],
@@ -192,7 +167,8 @@ def prepare_hosted_split(benchmark: Any, repo_root: Path, producer: Path,
         'cpu_pinned': native_setup['cpu_pinned'],
         'tools': {'emlf': compiler, 'mlfpkg': manager, 'runner': native_setup['tools']['runner']},
         'hosted_compiler': native_setup['hosted_compiler'], 'clang': native_setup['clang'],
-        'runtime': native_setup['runtime'], 'gc_prefix': native_setup['gc_prefix'],
+        'runtime': native_setup['runtime'],
+        'runtime_sha256': native_setup['runtime_sha256'],
         'input_sha256': {**pins, compiler['path']: compiler['sha256']},
     }
 
@@ -348,11 +324,11 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
     products = benchmark.ensure_cold_directory(cold_dir / 'products', label + '-products')
     tools = split_setup['tools']
     compiler, manager, runner = (Path(tools[name]['path']) for name in ('emlf', 'mlfpkg', 'runner'))
-    env = _native_env(benchmark, split_setup['gc_prefix'], stats=not hosted,
+    env = _native_env(benchmark, stats=not hosted,
                       divisor=int(config['native']['gc_free_space_divisor']), runner=str(runner))
     command = [manager, '--manifest', projection / 'mlf-package.json', '--compiler', compiler,
                '--runtime', split_setup['runtime'], '--clang', split_setup['clang'],
-               '--gc-prefix', split_setup['gc_prefix'], '--locked', '--jobs', '1',
+               '--locked', '--jobs', '1',
                '--timeout', str(cfg['wall_limit_seconds']), '--cache-dir', cache,
                '--build-dir', products, 'build', '--target', 'emlf',
                '--crate-layout', 'multi', '--schedule', 'split', '--link-mode', 'native']
@@ -405,7 +381,7 @@ def run_cold_build_split_mlf(benchmark: Any, repo_root: Path, head_sha: str,
         'label': label, 'commit_sha': head_sha, 'passed': True,
         'endpoint': endpoint, 'schedule': 'split', 'crate_layout': 'multi', 'link_mode': 'native',
         'producer_sha256': tools['emlf']['sha256'], 'manager_sha256': tools['mlfpkg']['sha256'],
-        'runtime_sha256': split_setup['input_sha256'][split_setup['runtime']],
+        'runtime_sha256': split_setup['runtime_sha256'],
         'cold_dir': str(cold_dir), 'cpu_pinned': pin_cpu, 'jobs': 1,
         'crate_count': len(rows), 'crates': summaries, 'module_count': workload['module_count'],
         'fresh_groups': evidence['queries']['inferred_groups'],

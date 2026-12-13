@@ -47,16 +47,14 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime-object', type=Path, required=True)
     parser.add_argument('--clang', type=Path, required=True)
-    parser.add_argument('--gc-prefix', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     compiler, runtime, clang = [p.resolve(strict=True) for p in
                                 (args.compiler, args.runtime_object, args.clang)]
-    archive = (args.gc_prefix / 'lib/libgc.a').resolve(strict=True)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     record = {'complete': False, 'scope': 'large-initialization-regression',
-              'inputs': {str(p): sha(p) for p in (compiler, runtime, clang, archive)},
+              'inputs': {str(p): sha(p) for p in (compiler, runtime, clang)},
               'commands': [], 'cases': []}
 
     def run(command, expected=None, status=0):
@@ -82,7 +80,7 @@ def main():
         record['largest_function_lines'] = largest
         libraries = subprocess.check_output(['pkg-config', '--libs', 'gmp'], text=True).split()
         binary = output / 'large'
-        run([clang, '-O2', '-Wno-override-module', llvm, runtime, archive,
+        run([clang, '-O2', '-Wno-override-module', llvm, runtime,
              *libraries, '-lm', '-o', binary])
         for argument, expected in [('take', b'29263\n'), ('odd', b'29264\n'), ('skip', b'7\n')]:
             run([binary, argument], expected)

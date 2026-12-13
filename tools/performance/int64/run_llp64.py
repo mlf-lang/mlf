@@ -63,8 +63,8 @@ def main():
                 host_available_floor_bytes=3*1024**3,disk_free_floor_bytes=5*1024**3,max_work_bytes=2*1024**3,wall_seconds=600)
     files=[Path(__file__),hp,HERE/'NativeOracle.hs',HERE/'NativeControls.c',ROOT/'tests/native/numeric_width_contract.h',ROOT/'tests/native/windows_runtime.c',producer/'receipt.json',producer/'bin/emlf',ROOT/'tools/testing/receipt_selection.py']
     pins={str(p):H.sha(p) for p in files};pins.update(H.file_pins(ROOT/'runtime'))
-    flags=shlex.split(subprocess.check_output(['pkg-config','--cflags','bdw-gc','gmp'],text=True))
-    libs=shlex.split(subprocess.check_output(['pkg-config','--libs','bdw-gc','gmp'],text=True))
+    flags=shlex.split(subprocess.check_output(['pkg-config','--cflags','gmp'],text=True))
+    libs=shlex.split(subprocess.check_output(['pkg-config','--libs','gmp'],text=True))
     clang=shutil.which(args.clang);H.require(clang is not None,'Clang exists')
     record={'complete':False,'inputs':pins,'limits':limits,'checks':[],'planned_checks':planned,
             'scope':'force the existing GMP LLP64 adapter on the host; neither Windows OS execution nor a full LLP64 ABI emulator',

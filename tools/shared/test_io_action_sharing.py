@@ -3,7 +3,7 @@
 
 Only a test Main and isolated C transports are compiled. Maintained Haskell
 objects are read-only; changed compiler modules require a fresh producer. With
---gc-prefix, emitted LLVM also runs natively. No performance-time assertion,
+--native, emitted LLVM also runs natively. No performance-time assertion,
 producer qualification, full-corpus claim, or workflow/lock mutation is made.
 Native provenance authenticates selected inputs, not the complete system
 linker/GMP/libc closure; exact native behavior remains independently checked.
@@ -112,8 +112,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--build-timeout', type=int, default=120)
     parser.add_argument('--run-timeout', type=int, default=600)
-    parser.add_argument('--gc-prefix', type=Path,
-                        help='Also compile and run all emitted LLVM with this BDWGC prefix.')
+    parser.add_argument('--native', action='store_true',
+                        help='Also compile and run all emitted LLVM natively.')
     parser.add_argument('--clang', default='clang')
     args = parser.parse_args()
     for option, maximum in [('build_timeout', 300), ('run_timeout', 1200)]:
@@ -127,11 +127,11 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     record = {'format': 1, 'complete': False, 'status': 'running',
               'scope': 'focused-io-action-sharing', 'compiler_modules_rebuilt': False,
-              'native_execution_requested': args.gc_prefix is not None and bool(cases),
+              'native_execution_requested': args.native and bool(cases),
               'framework_selection': selection, 'framework_plan': [selection] if selection else list(FRAMEWORK_CASES),
               'framework_cases_passed': [], 'native_cases_passed': [],
               'native_toolchain_closure_complete': False,
-              'native_provenance_scope': 'selected Clang, runtime source and BDWGC inputs; system libraries not pinned',
+              'native_provenance_scope': 'selected Clang and runtime source; system libraries not pinned',
               'full_corpus_qualification': False, 'performance_assertions': False,
               'commands': []}
     objects, inputs, artifacts, external = {}, {}, {}, {}
@@ -222,12 +222,10 @@ def main():
                       serialized_target_check=bool(cases), serialized_llvm_identical=bool(cases),
                       restored_array_loop_kernels=sum(case[-1] for case in cases))
         save()
-        if args.gc_prefix is not None and cases:
+        if args.native and cases:
             clang = Path(shutil.which(args.clang) or args.clang).resolve(strict=True)
-            gc = args.gc_prefix.resolve(strict=True)
-            archive = gc / 'lib/libgc.a'
-            external = {str(p): sha(p) for p in [clang, archive, *sorted((gc / 'include').rglob('*.h'))]}
-            common = ['-O2', '-std=c11', '-I' + str(ROOT / 'runtime'), '-I' + str(gc / 'include')]
+            external = {str(clang): sha(clang)}
+            common = ['-O2', '-std=c11', '-I' + str(ROOT / 'runtime')]
             runtime = output / 'runtime.o'
             runner.run('compile-native-runtime', [clang, *common, '-c',
                        ROOT / 'runtime/mlf_runtime.c', '-o', runtime], timeout=args.build_timeout)
@@ -235,7 +233,7 @@ def main():
             for label, expected, error, _ in cases:
                 binary = output / ('native-' + label)
                 runner.run('link-' + label, [clang, '-O2', '-Wno-override-module',
-                           work / (label + '.ll'), runtime, archive, '-lgmp', '-lm',
+                           work / (label + '.ll'), runtime, '-lgmp', '-lm',
                            '-lpthread', '-ldl', '-o', binary], timeout=args.build_timeout)
                 observed = runner.run('run-' + label, [binary], status=0 if error is None else 1,
                                       expected=expected.encode(), timeout=30)

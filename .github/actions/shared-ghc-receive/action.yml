@@ -26,7 +26,7 @@ runs:
         test -s "$sources"
         apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
         sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
-        sudo apt-get "${apt_options[@]}" install -y build-essential clang libgc-dev libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
+        sudo apt-get "${apt_options[@]}" install -y build-essential clang libgmp-dev libnuma-dev libncurses-dev pkg-config xz-utils
     - name: Require the producer artifact ID
       shell: bash
       env:

@@ -140,16 +140,16 @@ def pkg_config_flags(flag):
     env = dict(os.environ)
     if sys.platform == "darwin":
         extra = []
-        for formula in ("bdw-gc", "gmp"):
+        for formula in ("gmp",):
             res = subprocess.run(["brew", "--prefix", formula], capture_output=True, text=True)
             if res.returncode == 0 and res.stdout.strip():
                 extra.append(os.path.join(res.stdout.strip(), "lib", "pkgconfig"))
         if extra:
             existing = env.get("PKG_CONFIG_PATH", "")
             env["PKG_CONFIG_PATH"] = ":".join(extra + ([existing] if existing else []))
-    res = subprocess.run(["pkg-config", flag, "gmp", "bdw-gc"], capture_output=True, text=True, env=env)
+    res = subprocess.run(["pkg-config", flag, "gmp"], capture_output=True, text=True, env=env)
     if res.returncode != 0:
-        raise RuntimeError(f"pkg-config {flag} gmp bdw-gc failed: {res.stderr.strip()}")
+        raise RuntimeError(f"pkg-config {flag} gmp failed: {res.stderr.strip()}")
     return res.stdout.split()
 
 

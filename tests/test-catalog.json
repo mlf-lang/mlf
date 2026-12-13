@@ -3938,7 +3938,7 @@
           "identical emitted LLVM reuses native code generation and linking",
           "clean and incremental crate compilation equivalence",
           "package build and command test succeed without collector environment",
-          "legacy --gc-prefix option is accepted as a no-op without probing BDWGC",
+          "retired --gc-prefix option is rejected by mlfpkg",
           "checkout compiler selection takes precedence over an older compiler on PATH",
           "explicit compiler selection overrides a locally built compiler",
           "native PGO generation, content-addressed reuse, invalidation, failure, and target isolation"

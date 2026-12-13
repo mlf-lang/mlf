@@ -199,10 +199,8 @@ class DriverCacheKeyTests(unittest.TestCase):
         self.repo = self.root / 'repo'
         self.toolset = self.root / 'toolset'
         self.host_bin = self.root / 'host-bin'
-        self.gc_prefix = self.root / 'bdw-gc'
         self.sys_lib = self.root / 'sys-lib'
-        for d in (self.repo, self.toolset, self.host_bin, self.gc_prefix / 'include/gc',
-                  self.gc_prefix / 'lib', self.sys_lib):
+        for d in (self.repo, self.toolset, self.host_bin, self.sys_lib):
             d.mkdir(parents=True)
 
         self.write_repo('bootstrap/RuntimeDriver.emlf', 'module RuntimeDriver where\nmain = return ()\n')
@@ -241,10 +239,6 @@ class DriverCacheKeyTests(unittest.TestCase):
             p.write_text(f'#!/bin/sh\necho {name}\n')
             p.chmod(0o755)
         (self.sys_lib / 'libgmp.a').write_bytes(b'gmp-archive-v1')
-        (self.sys_lib / 'libgc-real.a').write_bytes(b'gc-archive-v1')
-        (self.gc_prefix / 'include/gc.h').write_text('#define GC_H 1\n')
-        (self.gc_prefix / 'include/gc/gc_version.h').write_text('#define GC_VER 1\n')
-        (self.gc_prefix / 'lib/libgc.a').symlink_to(self.sys_lib / 'libgc-real.a')
 
         clang = self.host_bin / 'clang'
         clang.write_text(
@@ -261,7 +255,6 @@ class DriverCacheKeyTests(unittest.TestCase):
             'PATH': str(self.host_bin) + os.pathsep + os.environ.get('PATH', ''),
             'RUNNER_OS': 'Linux',
             'RUNNER_ARCH': 'X64',
-            'MLF_GC_PREFIX': str(self.gc_prefix),
             'GITHUB_SHA': 'a' * 40,
         }
 
@@ -278,7 +271,6 @@ class DriverCacheKeyTests(unittest.TestCase):
     def test_key_reuses_across_different_commits_and_unrelated_edits(self):
         base = self.key()
         self.assertRegex(base['key'], r'^backend-drivers-v2-Linux-X64-[0-9a-f]{64}$')
-        self.assertEqual(base['gc_headers'], 2)
         self.assertEqual(base['native_libraries'], 1)
         # Different GITHUB_SHA and unrelated repository edits keep the exact key.
         self.write_repo('docs/unrelated.md', 'edited docs only\n')
@@ -316,8 +308,6 @@ class DriverCacheKeyTests(unittest.TestCase):
             ('compiler-tests', lambda: (self.toolset / 'compiler-tests').write_text('#!/bin/sh\necho ct-v2\n')),
             ('runner', lambda: (self.toolset / 'mlf-build-runner').write_text('#!/bin/sh\necho runner-v2\n')),
             ('clang', lambda: (self.host_bin / 'clang').write_text((self.host_bin / 'clang').read_text() + '# v2\n')),
-            ('gc-header', lambda: (self.gc_prefix / 'include/gc/gc_version.h').write_text('#define GC_VER 2\n')),
-            ('gc-archive', lambda: (self.sys_lib / 'libgc-real.a').write_bytes(b'gc-archive-v2')),
             ('libgmp', lambda: (self.sys_lib / 'libgmp.a').write_bytes(b'gmp-archive-v2')),
         ]
         for label, mutate in mutations:
@@ -333,8 +323,6 @@ class DriverCacheKeyTests(unittest.TestCase):
         self.assertNotEqual(self.key({'RUNNER_ARCH': 'ARM64'})['key'], before)
 
     def test_missing_or_escaped_inputs_fail_closed(self):
-        with self.assertRaisesRegex(ValueError, 'MLF_GC_PREFIX'):
-            self.key({'MLF_GC_PREFIX': ''})
         (self.toolset / 'compiler-tests').unlink()
         with self.assertRaisesRegex(ValueError, 'missing regular file'):
             self.key()

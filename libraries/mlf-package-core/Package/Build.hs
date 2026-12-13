@@ -856,7 +856,7 @@ module Package.Build where {
         if windows
         then hashFiles
                (S.map (\name -> (prefix ++ ("/bin/" ++ name)))
-                  (O.words "libgmp-10.dll libgc-1.dll libwinpthread-1.dll libpkgconf-8.dll"))
+                  (O.words "libgmp-10.dll libwinpthread-1.dll libpkgconf-8.dll"))
         else ioReturn J.empty;
       gmpText <-
         raw buildDirectory ((:) (J.getText "path" "" pkg) (O.words "--cflags --libs gmp"));
@@ -1081,7 +1081,7 @@ module Package.Build where {
     if eqString (J.getText "system" "" (tools b)) "Windows" then (path ++ ".exe") else path;
   windowsFiles b =
     if J.has "windows" (tools b)
-    then O.words "libgmp-10.dll libgc-1.dll libwinpthread-1.dll mlf-host.exe"
+    then O.words "libgmp-10.dll libwinpthread-1.dll mlf-host.exe"
     else [];
   copyWindowsFiles b destination =
     do {

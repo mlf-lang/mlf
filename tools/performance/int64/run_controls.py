@@ -56,9 +56,7 @@ def main():
     parser.add_argument('--output', type=Path, required=not listing)
     parser.add_argument('--source', type=Path, default=ROOT)
     parser.add_argument('--clang', default='/usr/bin/clang')
-    parser.add_argument('--gc-prefix', type=Path, required=not listing)
     parser.add_argument('--gmp-prefix', type=Path, required=not listing)
-    parser.add_argument('--gc-library',type=Path,help='static GC archive when its libdir is a multiarch directory')
     parser.add_argument('--suite', choices=['all', 'host', 'native', 'compiler', 'existing', 'program', 'legacy'], default='all')
     args = parser.parse_args()
     labels = control_labels(args.suite)
@@ -75,7 +73,6 @@ def main():
     producer = args.producer.resolve()
     source_root=args.source.resolve()
     auth = H.authenticate(producer, source_root)
-    gc_library=args.gc_library or args.gc_prefix/'lib/libgc.a'
     ghc = auth['ghc']['path']
     limits = dict(address_space_per_process_bytes=6*1024**3, disk_free_floor_bytes=5*1024**3,
                   host_available_floor_bytes=3*1024**3, process_tree_rss_bytes=5*1024**3,
@@ -137,8 +134,8 @@ def main():
                         continue
                     binary=out/('native-'+label)
                     run('native-'+label+'-build',[args.clang,'-O2','-std=c11',*flags,
-                        '-I'+str(source_root/'runtime'),'-I'+str(args.gc_prefix/'include'),'-I'+str(args.gmp_prefix/'include'),
-                        HERE/'NativeControls.c',source_root/'runtime/mlf_runtime.c',gc_library,
+                        '-I'+str(source_root/'runtime'),'-I'+str(args.gmp_prefix/'include'),
+                        HERE/'NativeControls.c',source_root/'runtime/mlf_runtime.c',
                         '-L'+str(args.gmp_prefix/'lib'),'-lgmp','-lm','-lpthread','-o',binary])
                     for mode in MODES:
                         name='native-'+label+'-'+mode
@@ -179,7 +176,7 @@ def main():
                     record['independent_native_region_outputs']=217
                 rows=legacy.cases(ROOT)+[region]+list(legacy.minimum_regions(ROOT))
                 runtime=out/'legacy-runtime.o'
-                run('legacy-runtime-build',[args.clang,'-O2','-std=c11','-I'+str(source_root/'runtime'),'-I'+str(args.gc_prefix/'include'),'-I'+str(args.gmp_prefix/'include'),'-c',source_root/'runtime/mlf_runtime.c','-o',runtime])
+                run('legacy-runtime-build',[args.clang,'-O2','-std=c11','-I'+str(source_root/'runtime'),'-I'+str(args.gmp_prefix/'include'),'-c',source_root/'runtime/mlf_runtime.c','-o',runtime])
                 for index,case in enumerate(rows):
                     if case['label'] not in enabled:
                         continue
@@ -190,7 +187,7 @@ def main():
                     llvm=out/(label+'.ll');llvm.write_bytes((out/(label+'-emit/stdout')).read_bytes())
                     if case.get('region'):H.require('define private ptr @mlf.numeric.' in llvm.read_text(),'actual native numeric region emitted')
                     binary=out/(label+'-native')
-                    run(label+'-build',[args.clang,'-O2','-Wno-override-module',llvm,runtime,gc_library,'-L'+str(args.gmp_prefix/'lib'),'-lgmp','-lm','-lpthread','-o',binary])
+                    run(label+'-build',[args.clang,'-O2','-Wno-override-module',llvm,runtime,'-L'+str(args.gmp_prefix/'lib'),'-lgmp','-lm','-lpthread','-o',binary])
                     run(label+'-execute',[binary],expected_exit=expected_exit)
                     for mode in ['interpret','execute']:
                         logs=out/(label+'-'+mode)
@@ -212,8 +209,8 @@ def main():
                     llvm=out/'program.ll';llvm.write_bytes((out/'program-emit/stdout').read_bytes())
                     binary=out/'program-native'
                     run('program-build',[args.clang,'-O2','-I'+str(source_root/'runtime'),
-                        '-I'+str(args.gc_prefix/'include'),'-I'+str(args.gmp_prefix/'include'),llvm,
-                        source_root/'runtime/mlf_runtime.c',gc_library,
+                        '-I'+str(args.gmp_prefix/'include'),llvm,
+                        source_root/'runtime/mlf_runtime.c',
                         '-L'+str(args.gmp_prefix/'lib'),'-lgmp','-lm','-lpthread','-o',binary])
                     run('program-native-run',[binary])
                     H.require((out/'program-native-run/stdout').read_bytes()==expected,'native numeric fixture')
@@ -225,7 +222,7 @@ def main():
                     if name not in enabled:
                         continue
                     run(name+'-command',[sys.executable,'-B',ROOT/'tools/shared'/script,
-                        '--compiler',producer/'bin/emlf','--clang',args.clang,'--gc-prefix',args.gc_prefix,
+                        '--compiler',producer/'bin/emlf','--clang',args.clang,
                         '--output',out/name])
                     H.require(H.load(out/name/'receipt.json')['complete'],name+' complete')
                     record['checks'].append(name);save()

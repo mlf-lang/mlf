@@ -26,10 +26,9 @@ runs:
         if [ "$PLATFORM" = macos-arm64 ]; then
           tools/release/setup-macos.sh
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
         else
           sudo apt-get update
-          sudo apt-get install -y clang llvm libgmp-dev libgc-dev pkg-config jq
+          sudo apt-get install -y clang llvm libgmp-dev pkg-config jq
           llvm_bin=$(llvm-config --bindir)
           test -x "$llvm_bin/clang"
           test -x "$llvm_bin/llvm-profdata"

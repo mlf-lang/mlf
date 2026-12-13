@@ -235,6 +235,14 @@ reject('archive missing required input key', r=>{
  delete r.runtime_libs.inputs.clang;
  r.runtime_libs.input_fingerprint=createHash('sha256').update(canonicalJson(r.runtime_libs.inputs)).digest('hex');
 }, /missing runtime_libs\.inputs\.clang/, archiveFixture);
+reject('archive legacy gc input key', r=>{
+ r.runtime_libs.inputs.gc={flags:['-lgc'],headers:{},libraries:{}};
+ r.runtime_libs.input_fingerprint=createHash('sha256').update(canonicalJson(r.runtime_libs.inputs)).digest('hex');
+}, /unexpected runtime_libs\.inputs\.gc/, archiveFixture);
+reject('archive empty gmp object', r=>{
+ r.runtime_libs.inputs.gmp={};
+ r.runtime_libs.input_fingerprint=createHash('sha256').update(canonicalJson(r.runtime_libs.inputs)).digest('hex');
+}, /invalid runtime_libs\.inputs\.gmp\.flags/, archiveFixture);
 reject('archive missing manifest fingerprint', r=>delete r.fingerprints[archiveManifestPath], /missing artifact digest/, archiveFixture);
 reject('archive stale runtime source', r=>{
  r.runtime_libs.inputs.runtime_sources[runtimes.mlf]=digest;

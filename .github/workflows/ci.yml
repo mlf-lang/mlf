@@ -444,7 +444,7 @@ jobs:
           python3 -B tools/shared/resource_watchdog.py --seconds 5400 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 5120 .mlf-build/patricia-controls-guard python3 -B tools/testing/run.py --inherit-process-group patricia-controls -- --producer .mlf-build/shared-ghc --source "$PWD" --mode standalone --output .mlf-build/patricia-controls
           python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 .mlf-build/llp64-guard python3 -B tools/testing/run.py --inherit-process-group llp64-controls -- --producer .mlf-build/shared-ghc --output .mlf-build/llp64-controls
           for suite in host native legacy; do
-            python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 ".mlf-build/int64-$suite-guard" python3 -B tools/testing/run.py --inherit-process-group int64-controls -- --suite "$suite" --producer .mlf-build/shared-ghc --output ".mlf-build/int64-$suite" --gc-prefix /usr --gmp-prefix /usr --gc-library "$(pkg-config --variable=libdir bdw-gc)/libgc.a"
+            python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --disk-free-mib 4096 ".mlf-build/int64-$suite-guard" python3 -B tools/testing/run.py --inherit-process-group int64-controls -- --suite "$suite" --producer .mlf-build/shared-ghc --output ".mlf-build/int64-$suite" --gmp-prefix /usr
           done
       - name: Check complete datatype context reuse against the named query model
         if: matrix.optimizer_shard == 'graphs'
@@ -470,7 +470,7 @@ jobs:
         run: |
           source tools/release/native-environment.sh
           python3 -B tools/testing/run.py shared-host-adapter -- "$(command -v ghc)" \
-            --gc-root "$MLF_GC_PREFIX" --output .mlf-build/shared-host-contracts
+            --native-oracles --output .mlf-build/shared-host-contracts
       - name: Execute source-bound shared smoke runner
         if: matrix.preparation == 'routine'
         env:
@@ -621,46 +621,27 @@ jobs:
         if: matrix.optimizer_shard == 'graphs'
         run: |
           set -euo pipefail
-          sudo apt-get install -y libgc-dev
-          prefix="$PWD/.mlf-build/io-action-gc"
-          mkdir -p "$prefix/include" "$prefix/lib"
-          cp /usr/include/gc.h "$prefix/include/gc.h"
-          cp -R /usr/include/gc "$prefix/include/gc"
-          archive="$(cc -print-file-name=libgc.a)"
-          test -f "$archive"
-          cp "$archive" "$prefix/lib/libgc.a"
-          dpkg-query -W libgc-dev > "$prefix/dependency-version.txt"
-          python3 -B tools/testing/run.py io-action-sharing -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/io-action-sharing --clang clang --gc-prefix "$prefix"
+          python3 -B tools/testing/run.py io-action-sharing -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/io-action-sharing --clang clang --native
       - name: Check binary artifact codecs and real native storage
         if: matrix.optimizer_shard == 'graphs'
         run: |
           set -euo pipefail
-          test -f "$PWD/.mlf-build/io-action-gc/lib/libgc.a"
-          python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 640 --disk-free-mib 4096 .mlf-build/artifact-binary-guard python3 -B tools/testing/run.py --inherit-process-group artifact-binary-native -- --source-root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --clang clang --gc-prefix "$PWD/.mlf-build/io-action-gc" --partial-write-sink /dev/full --output .mlf-build/artifact-binary-guard/results
+          python3 -B tools/shared/resource_watchdog.py --seconds 1800 --address-space-mib 6144 --rss-mib 5120 --max-output-mib 640 --disk-free-mib 4096 .mlf-build/artifact-binary-guard python3 -B tools/testing/run.py --inherit-process-group artifact-binary-native -- --source-root "$PWD" --build-receipt .mlf-build/shared-ghc/receipt.json --clang clang --partial-write-sink /dev/full --output .mlf-build/artifact-binary-guard/results
       - name: Check fixed native library boundaries and lazy exports
         if: matrix.optimizer_shard == 'graphs'
         run: |
           set -euo pipefail
           python3 -B tools/testing/run.py python-shared-header-validation-adapter
           python3 -B tools/testing/run.py python-shared-header-validation-adapter --python-optimization
-          python3 -B tools/testing/run.py native-library -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/native-library --clang clang --gc-prefix .mlf-build/io-action-gc
+          python3 -B tools/testing/run.py native-library -- --build-receipt .mlf-build/shared-ghc/receipt.json --output .mlf-build/native-library --clang clang
       - name: Build and check the default installed standard library
         if: matrix.optimizer_shard == 'stdlib'
         run: |
           set -euo pipefail
-          sudo apt-get install -y libgc-dev pkg-config
-          prefix="$PWD/.mlf-build/io-action-gc"
-          mkdir -p "$prefix/include" "$prefix/lib"
-          cp /usr/include/gc.h "$prefix/include/gc.h"
-          cp -R /usr/include/gc "$prefix/include/gc"
-          archive="$(cc -print-file-name=libgc.a)"
-          test -f "$archive"
-          cp "$archive" "$prefix/lib/libgc.a"
-          dpkg-query -W libgc-dev > "$prefix/dependency-version.txt"
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/shared/build.py --optimization 2 --build-dir .mlf-build/stdlib-default
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/testing/run.py installed-native-library -- \
             --build-receipt .mlf-build/stdlib-default/receipt.json \
-            --output .mlf-build/stdlib-default-controls --clang clang --gc-prefix "$prefix" \
+            --output .mlf-build/stdlib-default-controls --clang clang \
             --frontend-source-root .mlf-build/stdlib-default/sources/libraries/mlf-foundation
           # The prior suite has exited before this owned installation is mutated.
           PYTHONDONTWRITEBYTECODE=1 python3 -B tools/testing/run.py native-install-verification
@@ -883,7 +864,6 @@ jobs:
             .mlf-build/common-calls/**/*.json
             .mlf-build/common-calls/**/*.stdout
             .mlf-build/common-calls/**/*.stderr
-            .mlf-build/io-action-gc/dependency-version.txt
             .mlf-build/io-action-sharing/**/*.json
             .mlf-build/io-action-sharing/**/*.stdout
             .mlf-build/io-action-sharing/**/*.stderr
@@ -1058,9 +1038,9 @@ jobs:
             test -s "$sources"
             apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
             sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
-            sudo apt-get "${apt_options[@]}" install -y libgc-dev libgmp-dev pkg-config
+            sudo apt-get "${apt_options[@]}" install -y libgmp-dev pkg-config
           else
-            brew install bdw-gc gmp pkg-config
+            brew install gmp pkg-config
           fi
       - name: Exercise traced completions, primitive dispatch, and timers
         shell: bash
@@ -1110,12 +1090,11 @@ jobs:
             test -s "$sources"
             apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
             sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
-            sudo apt-get "${apt_options[@]}" install -y build-essential clang-19 llvm-19 libgmp-dev libgc-dev libnuma-dev libncurses-dev pkg-config jq xz-utils
+            sudo apt-get "${apt_options[@]}" install -y build-essential clang-19 llvm-19 libgmp-dev libnuma-dev libncurses-dev pkg-config jq xz-utils
             echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
           else
-            brew install llvm@19 gmp pkg-config bdw-gc jq
+            brew install llvm@19 gmp pkg-config jq
             echo "$(brew --prefix llvm@19)/bin" >> "$GITHUB_PATH"
-            echo "MLF_GC_PREFIX=$(brew --prefix bdw-gc)" >> "$GITHUB_ENV"
             # LLVM 19 defaults to an older deployment target than the runner's Homebrew libraries.
             macos_version=$(sw_vers -productVersion)
             echo "MACOSX_DEPLOYMENT_TARGET=${macos_version%%.*}.0" >> "$GITHUB_ENV"

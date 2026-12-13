@@ -24,19 +24,16 @@ if (Test-Path -LiteralPath "$root/shared-sources.json") {
 $NativePrefix = (Resolve-Path -LiteralPath $NativePrefix).Path
 $Output = [IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Force "$Output/bin","$Output/lib/pkgconfig","$Output/include","$Output/runtime","$Output/evidence" | Out-Null
-$required = @('libgmp-10.dll','libgc-1.dll','libwinpthread-1.dll','pkg-config.exe','libpkgconf-8.dll')
+$required = @('libgmp-10.dll','libwinpthread-1.dll','pkg-config.exe','libpkgconf-8.dll')
 foreach ($file in $required) { Copy-Item -LiteralPath (Join-Path "$NativePrefix/bin" $file) -Destination "$Output/bin/$file" -Force }
 Copy-Item -LiteralPath $Compiler -Destination "$Output/bin/emlf.exe" -Force
 Copy-Item -LiteralPath "$NativePrefix/include/gmp.h" -Destination "$Output/include/gmp.h" -Force
-Copy-Item -LiteralPath "$NativePrefix/include/gc" -Destination "$Output/include" -Recurse -Force
-Copy-Item -LiteralPath "$NativePrefix/lib/libgmp.dll.a","$NativePrefix/lib/libgc.dll.a" -Destination "$Output/lib" -Force
+Copy-Item -LiteralPath "$NativePrefix/lib/libgmp.dll.a" -Destination "$Output/lib" -Force
 Copy-Item -Path "$root/runtime/*.c","$root/runtime/*.h" -Destination "$Output/runtime" -Force
-foreach ($entry in @(@('gmp','6.3.0','gmp'),@('bdw-gc','8.2.12','gc'))) {
-    $pc = 'prefix=${pcfiledir}/../..' + "`n" + 'libdir=${prefix}/lib' + "`n" + 'includedir=${prefix}/include' + "`n"
-    $pc += "Name: $($entry[0])`nDescription: MLF native Windows dependency`nVersion: $($entry[1])`n"
-    $pc += 'Libs: -L${libdir} -l' + $entry[2] + "`n" + 'Cflags: -I${includedir}' + "`n"
-    [IO.File]::WriteAllText("$Output/lib/pkgconfig/$($entry[0]).pc",$pc)
-}
+$gmpPc = 'prefix=${pcfiledir}/../..' + "`n" + 'libdir=${prefix}/lib' + "`n" + 'includedir=${prefix}/include' + "`n"
+$gmpPc += "Name: gmp`nDescription: MLF native Windows dependency`nVersion: 6.3.0`n"
+$gmpPc += 'Libs: -L${libdir} -lgmp' + "`n" + 'Cflags: -I${includedir}' + "`n"
+[IO.File]::WriteAllText("$Output/lib/pkgconfig/gmp.pc",$gmpPc)
 & $Clang -O2 -std=c11 -Wall -Wextra -Werror -municode "$root/runtime/mlf_windows_host.c" -o "$Output/bin/mlf-host.exe"
 if ($LASTEXITCODE) { throw 'Windows filesystem helper build failed' }
 & $Clang -O2 -std=c11 -Wall -Wextra -Werror -municode "$root/runtime/mlf_build_runner.c" -lpsapi -o "$Output/bin/mlf-build-runner.exe"
@@ -70,7 +67,7 @@ try { $process.StandardOutput.BaseStream.CopyTo($stream) } finally { $stream.Dis
 $process.WaitForExit()
 $errors.GetAwaiter().GetResult() | Set-Content -Encoding utf8NoBOM "$Output/evidence/emission.stderr"
 if ($process.ExitCode) { throw 'MLF package-manager emission failed' }
-& $Clang -O2 -Wno-override-module @irFlags "$Output/evidence/mlfpkg.ll" "$Output/evidence/runtime.o" "$Output/lib/libgc.dll.a" "$Output/lib/libgmp.dll.a" -lshell32 -lm '-Wl,--stack,268435456' -o "$Output/bin/mlfpkg.exe"
+& $Clang -O2 -Wno-override-module @irFlags "$Output/evidence/mlfpkg.ll" "$Output/evidence/runtime.o" "$Output/lib/libgmp.dll.a" -lshell32 -lm '-Wl,--stack,268435456' -o "$Output/bin/mlfpkg.exe"
 if ($LASTEXITCODE) { throw 'MLF package-manager link failed' }
 foreach ($entry in $identity.sources.GetEnumerator()) {
     if ((Get-FileHash -LiteralPath (Join-Path $root $entry.Key)).Hash.ToLower() -ne $entry.Value) { throw "Manager source changed during bootstrap: $($entry.Key)" }

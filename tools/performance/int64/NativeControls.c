@@ -1,7 +1,6 @@
 /* Exercises the public runtime ABI; expected answers come from GHC Int64. */
 #define _POSIX_C_SOURCE 200809L
 #include "mlf_runtime.h"
-#include <gc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +31,6 @@ static MlfValue *failure(const char *message) {
 int main(int argc, char **argv) {
     mlf_require_runtime_v9_abi();
     if (argc == 2 && !strcmp(argv[1],"--unsigned-allocation")) {
-        if (!mlf_gc_is_oldgen_active()) GC_INIT();
         MlfValue *zero = mlf_integer("0"), *negative = mlf_integer("-1");
         MlfValue *sign = mlf_integer("-9223372036854775808");
         size_t before = mlf_gc_total_alloc_bytes();
