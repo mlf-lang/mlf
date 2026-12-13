@@ -2267,9 +2267,11 @@ module Bootstrap.LLVM.Core where {
   -- - Join-free expressions round-trip identically via toErasedMaybe.
   -- - CJoin/CJoinRec are NOT emitted as XEAbs bindings, so Analysis.collect never lifts them
   --   into separate @mlf.worker.* functions, while preserving exact free variables and
-  --   ordered strict entry demand (via PSeq on joinStrictOrder arguments of CJump).
-  eraseJoinsForAnalysis :: CoreExpr -> XErased;
-  eraseJoinsForAnalysis expr = let {
+  --   (when insertJumpSeq is True) ordered strict entry demand via PSeq on CJump args.
+  -- - eraseJoinsConservative passes insertJumpSeq=False so StrictFields.infer never trusts
+  --   synthetic CJump PSeq wrappers that Core codegen does not emit at let-binding sites.
+  eraseJoinsWith :: Bool -> CoreExpr -> XErased;
+  eraseJoinsWith insertJumpSeq expr = let {
     go strictMap term =
       case term of {
         CVar n -> XEVar n;
@@ -2290,17 +2292,21 @@ module Bootstrap.LLVM.Core where {
         CJoin kind j ps rhs body ->
           let {
             pNames = L.map L.snd ps;
-            order = if eqJoinKind kind JoinPure then joinStrictOrder pNames rhs else [];
-            sBody = IM.insert (X.nameId j) order strictMap;
+            sBody =
+              if insertJumpSeq && eqJoinKind kind JoinPure
+              then IM.insert (X.nameId j) (joinStrictOrder pNames rhs) strictMap
+              else IM.delete (X.nameId j) strictMap;
             rhsErased = go IM.empty rhs;
             bodyErased = go sBody body
           } in XECase bodyErased
             ((:) (XErasedAlternative (XConstructorPattern "$join" (L.map Just pNames)) rhsErased) []);
         CJoinRec kind defs body ->
           let {
-            sNext = L.foldlStrict (\m ((,,) j ps rhs) ->
-              let { order = if eqJoinKind kind JoinPure then joinStrictOrder (L.map L.snd ps) rhs else [] } in
-              IM.insert (X.nameId j) order m) strictMap defs;
+            sNext =
+              if insertJumpSeq && eqJoinKind kind JoinPure
+              then L.foldlStrict (\m ((,,) j ps rhs) ->
+                     IM.insert (X.nameId j) (joinStrictOrder (L.map L.snd ps) rhs) m) strictMap defs
+              else L.foldlStrict (\m ((,,) j _ _) -> IM.delete (X.nameId j) m) strictMap defs;
             bodyErased = go sNext body;
             alts = L.map (\((,,) _ ps rhs) ->
               XErasedAlternative (XConstructorPattern "$join" (L.map (L.compose Just L.snd) ps)) (go sNext rhs)) defs
@@ -2337,6 +2343,12 @@ module Bootstrap.LLVM.Core where {
           }
       }
   } in go IM.empty expr;
+
+  eraseJoinsForAnalysis :: CoreExpr -> XErased;
+  eraseJoinsForAnalysis = eraseJoinsWith True;
+
+  eraseJoinsConservative :: CoreExpr -> XErased;
+  eraseJoinsConservative = eraseJoinsWith False;
 
   data ProgramCoreResult = ProgramErasedFast XErased (IntMap CoreExpr) | ProgramCoreFull CoreExpr;
 
