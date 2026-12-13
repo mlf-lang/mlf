@@ -246,6 +246,39 @@ module Bootstrap.LLVM.Core where {
         }
     } in go targets expr;
 
+  -- Erase local self-contained CJoin / CJoinRec / CJump back to ordinary CLet / CLetRec / CApp
+  -- when a previously Pure sub-expression (activeJ == IM.empty) is newly exposed under a
+  -- JoinST / JoinIO context (e.g. a non-CLam bind continuation becoming CLam after sinking or
+  -- branch folding).
+  eraseJoinsCore :: CoreExpr -> CoreExpr;
+  eraseJoinsCore expr =
+    if L.not (hasJoin expr) then expr
+    else case expr of {
+      CLam ps body -> CLam ps (eraseJoinsCore body);
+      CApp fn args -> mkAppCore (eraseJoinsCore fn) (L.map eraseJoinsCore args);
+      CLet n rhs body -> CLet n (eraseJoinsCore rhs) (eraseJoinsCore body);
+      CLetRec defs body ->
+        CLetRec (L.map (\((,) n rhs) -> (,) n (eraseJoinsCore rhs)) defs) (eraseJoinsCore body);
+      CJoin _ j ps rhs body ->
+        let {
+          rhs' = eraseJoinsCore rhs;
+          body' = eraseJoinsCore body;
+          bound = if L.null ps then rhs' else CLam (L.map L.snd ps) rhs'
+        } in CLet j bound body';
+      CJoinRec _ defs body ->
+        let {
+          defs' = L.map (\((,,) j ps rhs) ->
+            let { rhs' = eraseJoinsCore rhs } in
+            (,) j (if L.null ps then rhs' else CLam (L.map L.snd ps) rhs')) defs
+        } in CLetRec defs' (eraseJoinsCore body);
+      CJump j args ->
+        if L.null args then CVar j else CApp (CVar j) (L.map eraseJoinsCore args);
+      CCase scrut mb alts ->
+        CCase (eraseJoinsCore scrut) mb
+          (L.map (\(CoreAlt pat b) -> CoreAlt pat (eraseJoinsCore b)) alts);
+      _ -> expr
+    };
+
   remainingCoreSize :: Int -> CoreExpr -> Int;
   remainingCoreSize budget expr =
     if budget < 0 then budget
@@ -1038,7 +1071,30 @@ module Bootstrap.LLVM.Core where {
             act' = if wasDirect && L.not (isDirectIOAction act0) then act else act0;
             next' = contifyCore True JoinIO protected next
           } in CApp (CPrim PIOBind) ((:) act' ((:) (CLam ((:) x []) next') []));
-        _ -> CApp (visitNonTail fn) (L.map visitNonTail args)
+        _ ->
+          let {
+            rebuilt = mkAppCore (visitNonTail fn) (L.map visitNonTail args)
+          } in case rebuilt of {
+            CApp (CPrim PRunST) ((:) act' []) ->
+              CApp (CPrim PRunST) ((:) (contifyCore True JoinST protected (eraseJoinsCore act')) []);
+            CApp (CPrim PSTBind) ((:) act' ((:) (CLam ((:) x []) next') [])) ->
+              if eqJoinKind ctx JoinST
+              then CApp (CPrim PSTBind)
+                ((:) (contifyCore True JoinST protected (eraseJoinsCore act'))
+                  ((:) (CLam ((:) x []) (contifyCore True JoinST protected (eraseJoinsCore next'))) []))
+              else rebuilt;
+            CApp (CPrim PIOBind) ((:) act' ((:) (CLam ((:) x []) next') [])) ->
+              CApp (CPrim PIOBind)
+                ((:) act'
+                  ((:) (CLam ((:) x []) (contifyCore True JoinIO protected (eraseJoinsCore next'))) []));
+            CApp (CPrim PIfThenElse) ((:) cond' ((:) yes' ((:) no' []))) ->
+              if eqJoinKind ctx JoinPure then rebuilt
+              else CApp (CPrim PIfThenElse)
+                ((:) cond'
+                  ((:) (contifyCore True ctx protected (eraseJoinsCore yes'))
+                    ((:) (contifyCore True ctx protected (eraseJoinsCore no')) [])));
+            _ -> rebuilt
+          }
       };
     _ -> expr
   };
@@ -1959,7 +2015,37 @@ module Bootstrap.LLVM.Core where {
               case fn' of {
                 -- Rule 1: Abortive jump absorbs enclosing application
                 CJump j jargs -> (,) (L.advanceIdentity s2 1) (CJump j jargs);
-                _ -> (,) s2 (mkAppCore fn' args')
+                _ ->
+                  let { rebuilt = mkAppCore fn' args' } in
+                  case rebuilt of {
+                    CApp (CPrim PRunST) ((:) act' []) ->
+                      if hasJoin act'
+                      then (,) (L.advanceIdentity s2 1) (CApp (CPrim PRunST) ((:) (eraseJoinsCore act') []))
+                      else (,) s2 rebuilt;
+                    CApp (CPrim PSTBind) ((:) act' ((:) (CLam ((:) x []) next') [])) ->
+                      if eqJoinKind kind JoinST && (hasJoin act' || hasJoin next')
+                      then (,) (L.advanceIdentity s2 1)
+                        (CApp (CPrim PSTBind)
+                          ((:) (eraseJoinsCore act')
+                            ((:) (CLam ((:) x []) (eraseJoinsCore next')) [])))
+                      else (,) s2 rebuilt;
+                    CApp (CPrim PIOBind) ((:) act' ((:) (CLam ((:) x []) next') [])) ->
+                      if hasJoin next'
+                      then (,) (L.advanceIdentity s2 1)
+                        (CApp (CPrim PIOBind)
+                          ((:) act'
+                            ((:) (CLam ((:) x []) (eraseJoinsCore next')) [])))
+                      else (,) s2 rebuilt;
+                    CApp (CPrim PIfThenElse) ((:) cond' ((:) yes' ((:) no' []))) ->
+                      if L.not (eqJoinKind kind JoinPure) && (hasJoin yes' || hasJoin no')
+                      then (,) (L.advanceIdentity s2 1)
+                        (CApp (CPrim PIfThenElse)
+                          ((:) cond'
+                            ((:) (eraseJoinsCore yes')
+                              ((:) (eraseJoinsCore no') []))))
+                      else (,) s2 rebuilt;
+                    _ -> (,) s2 rebuilt
+                  }
               }
           }
       };

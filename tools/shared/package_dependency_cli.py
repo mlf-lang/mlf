@@ -50,11 +50,34 @@ def check_worker_regex_controls():
     promoted = lambda n: f'@mlf_crate_{ident}_w_{n}'
     worker = lambda n: f'@mlf.worker.{n}'
 
-    def mk_fn(name, dst, private, must=True):
+    def mk_fn(name, dst, private, must=True, inner_joinrec=False, local_joinrec=False):
         linkage = 'private ' if private else ''
+        if local_joinrec:
+            body = (
+                'entry:\n'
+                '  br label %joinrec.42\n'
+                'joinrec.42:\n'
+                '  %acc = phi ptr [ %p, %entry ], [ %acc, %joinrec.42 ]\n'
+                '  call void @llvm.sideeffect()\n'
+                '  %c = icmp eq ptr %acc, null\n'
+                '  br i1 %c, label %done, label %joinrec.42\n'
+                'done:\n'
+                '  ret ptr %acc\n'
+            )
+            return f'define {linkage}ptr {name}(ptr %p) {{\n{body}}}\n'
+        prefix = ''
+        if inner_joinrec:
+            prefix = (
+                '  br label %joinrec.510\n'
+                'joinrec.510:\n'
+                '  %k = phi ptr [ %p, %entry ], [ %k, %joinrec.510 ]\n'
+                '  %kc = icmp eq ptr %k, null\n'
+                '  br i1 %kc, label %after_inner, label %joinrec.510\n'
+                'after_inner:\n'
+            )
         transfer = (f'  %v = {"musttail " if must else ""}call ptr {dst}(ptr %p)\n  ret ptr %v\n'
                     if dst else '  ret ptr %p\n')
-        return f'define {linkage}ptr {name}(ptr %p) {{\nentry:\n  call void @llvm.sideeffect()\n{transfer}}}\n'
+        return f'define {linkage}ptr {name}(ptr %p) {{\nentry:\n  call void @llvm.sideeffect()\n{prefix}{transfer}}}\n'
 
     # 1) Paired linkage for walk/b1-consumer worker matching.
     for desc, ir, expected_count in (
@@ -84,7 +107,8 @@ def check_worker_regex_controls():
     names = 'scanOr scanAnd sumDown bindLoop doLoop doLocalLoop doExportedLoop doAliasLoop doMutLoop'.split()
     contract = {'identity': ident, 'exports': [{'slot': i, 'key': f'{len(s)}z3az{s}5z3azvalue'} for i, s in enumerate(names)]}
 
-    def mk_graph(suffix='', lost=False, mut=True, hide_promoted=False):
+    def mk_graph(suffix='', lost=False, mut=True, hide_promoted=False,
+                 inner_joinrec_idx=None, lost_non_musttail_idx=None, local_joinrec_idx=None):
         ir = ('declare ptr @mlf.construct.2(i64,ptr,ptr)\n'
               'declare ptr @mlf_closure(ptr,ptr)\n'
               'declare void @llvm.sideeffect()\n'
@@ -100,15 +124,22 @@ def check_worker_regex_controls():
             s = promoted(i)
             target = s + (suffix if i == 0 else '')
             ir += f'define private ptr @mlf.curry.{i}(ptr %env, ptr %x) {{\nentry:\n  %v = call ptr {target}(ptr %x)\n  ret ptr %v\n}}\n'
-            ir += mk_fn(s, None if lost and i == 0 else (worker(9) if i == 8 else s), hide_promoted and i == 0)
+            dst = None if lost and i == 0 else (worker(9) if i == 8 else s)
+            must = i != lost_non_musttail_idx
+            ir += mk_fn(s, dst, hide_promoted and i == 0, must=must,
+                        inner_joinrec=(i == inner_joinrec_idx),
+                        local_joinrec=(i == local_joinrec_idx))
             if target != s:
                 ir += mk_fn(target, None, True)
         ir += mk_fn(worker(9), promoted(8) if mut else None, True)
         return ir
 
     verify_named_hotspot_workers(contract, mk_graph())
+    verify_named_hotspot_workers(contract, mk_graph(local_joinrec_idx=3))
     for desc, kwargs in (
         ('lost self tail', {'lost': True}),
+        ('lost self tail with unrelated inner joinrec on top-level worker', {'lost': True, 'inner_joinrec_idx': 0}),
+        ('non-musttail self call with unrelated inner joinrec on local-loop worker', {'lost_non_musttail_idx': 3, 'inner_joinrec_idx': 3}),
         ('lost mutual cycle', {'mut': False}),
         ('hidden private promoted export', {'hide_promoted': True}),
         ('suffix .other must not alias _w_0', {'suffix': '.other'}),
@@ -826,52 +857,85 @@ def verify_named_hotspot_workers(contract, llvm_text):
         return bool(re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
 
     def has_self_joinrec_loop(w):
+        body = defs[w]
+        # A recursive worker that makes a non-musttail self call has lost its own tail call
+        # and must not be excused by an unrelated inner joinrec countdown loop.
+        if re.search(rf'(?<!musttail )call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', body):
+            return False
         blocks = {}
         succs = {}
+        preds = {}
         cur_blk = None
-        for line in defs[w].splitlines():
+        for raw_line in body.splitlines():
+            line = raw_line.split(';', 1)[0]
             m_lbl = re.match(r'^([A-Za-z0-9_.]+):', line)
             if m_lbl:
                 cur_blk = m_lbl.group(1)
                 blocks[cur_blk] = []
-                succs[cur_blk] = set()
+                succs.setdefault(cur_blk, set())
+                preds.setdefault(cur_blk, set())
             elif cur_blk is not None:
                 blocks[cur_blk].append(line)
-                for tgt in re.findall(r'label %([A-Za-z0-9_.]+)', line):
+                for tgt in re.findall(r'\blabel %([A-Za-z0-9_.]+)', line):
                     succs[cur_blk].add(tgt)
+                    preds.setdefault(tgt, set()).add(cur_blk)
+        if not blocks:
+            return False
+        entry_lbl = next(iter(blocks))
+        reachable = set()
+        rq = [entry_lbl]
+        while rq:
+            b = rq.pop()
+            if b in reachable:
+                continue
+            reachable.add(b)
+            rq.extend(succs.get(b, ()))
         for hdr, body_lines in blocks.items():
-            if not re.fullmatch(r'joinrec\.\d+', hdr):
+            if hdr not in reachable or not re.fullmatch(r'joinrec\.\d+', hdr):
                 continue
-            has_phi = any(
-                '= phi ptr ' in ln and len(re.findall(r'\[[^\]]+\]', ln)) >= 2
-                for ln in body_lines
-            )
-            if not has_phi:
-                continue
-            seen = set()
+            # Collect all blocks reachable from hdr (non-empty path) and verify hdr is on a cycle.
+            from_hdr = set()
             q = list(succs.get(hdr, ()))
             while q:
                 b = q.pop()
-                if b == hdr:
-                    return True
-                if b in seen or b not in succs:
+                if b in from_hdr or b not in succs:
                     continue
-                seen.add(b)
+                from_hdr.add(b)
                 q.extend(succs[b])
+            if hdr not in from_hdr:
+                continue
+            real_preds = preds.get(hdr, set())
+            phi_preds = [
+                re.findall(r'\[\s*[^,\]]+,\s*%([A-Za-z0-9_.]+)\s*\]', ln)
+                for ln in body_lines
+                if '= phi ptr ' in ln
+            ]
+            if phi_preds and all(
+                len(in_preds) >= 2 and all(p in real_preds for p in in_preds) and any(p in from_hdr for p in in_preds)
+                for in_preds in phi_preds
+            ):
+                return True
         return False
 
-    required_self_tail = (
+    required_musttail = (
         'scanOr', 'scanAnd', 'sumDown',
-        'bindLoop', 'doLoop', 'doLocalLoop',
-        'doExportedLoop', 'doAliasLoop',
+        'doLoop', 'doExportedLoop', 'doAliasLoop',
     )
+    required_local_loop = (
+        'bindLoop', 'doLocalLoop',
+    )
+    required_self_tail = required_musttail + required_local_loop
     self_workers_by_export = {}
     for export_name in required_self_tail:
         workers = reachable_workers_for_export(export_name)
-        self_workers = [w for w in workers if has_self_musttail(w) or has_self_joinrec_loop(w)]
+        if export_name in required_local_loop:
+            self_workers = [w for w in workers if has_self_musttail(w) or has_self_joinrec_loop(w)]
+        else:
+            self_workers = [w for w in workers if has_self_musttail(w)]
         if not self_workers:
+            kind = 'self-musttail or main joinrec loop' if export_name in required_local_loop else 'self-musttail'
             raise ValueError(
-                f'named export {export_name!r} has no reachable self-musttail or joinrec loop worker (reachable={sorted(workers)})')
+                f'named export {export_name!r} has no reachable {kind} worker (reachable={sorted(workers)})')
         self_workers_by_export[export_name] = set(self_workers)
     distinct_worker_ids = {w.rsplit('.', 1)[-1] for ws in self_workers_by_export.values() for w in ws}
     if len(distinct_worker_ids) < len(required_self_tail):

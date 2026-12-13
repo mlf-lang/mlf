@@ -208,96 +208,332 @@ def _parse_llvm_functions(ir):
     return re.findall(r'^define [^\n]*@([^\s(]+)\([^)]*\)[^\n]*\{\n(.*?)^\}', ir, re.M | re.S)
 
 
-def _find_joinrec_cycles(body, label_re):
-    """Return matching joinrec labels that form a real CFG cycle and carry a >=2-edge phi ptr."""
+def _parse_cfg(body):
+    """Parse basic blocks, successors, predecessors, and entry-reachable set from an LLVM function body."""
     blocks = {}
-    cur = 'entry'
-    blocks[cur] = []
-    for line in body.splitlines():
-        m = re.match(r'^([A-Za-z0-9._-]+):\s*(?:;.*)?$', line)
+    order = []
+    cur = None
+    for raw_line in body.splitlines():
+        line = raw_line.split(';', 1)[0]
+        m = re.match(r'^([A-Za-z0-9._-]+):\s*$', line)
         if m:
             cur = m.group(1)
-            blocks.setdefault(cur, [])
+            if cur not in blocks:
+                blocks[cur] = []
+                order.append(cur)
         else:
-            blocks.setdefault(cur, []).append(line)
+            if cur is None:
+                cur = 'entry'
+                blocks[cur] = []
+                order.append(cur)
+            blocks[cur].append(line)
     succs = {}
+    preds = {lbl: set() for lbl in blocks}
     for lbl, lines in blocks.items():
         targets = []
         for line in lines:
             targets.extend(re.findall(r'\blabel %([A-Za-z0-9._-]+)', line))
         succs[lbl] = targets
-    verified = []
-    for lbl, lines in blocks.items():
-        if not label_re.fullmatch(lbl):
-            continue
-        # Verify real cycle: lbl is reachable from at least one successor of lbl.
-        seen = set()
-        stack = list(succs.get(lbl, []))
-        has_cycle = False
+        for tgt in targets:
+            preds.setdefault(tgt, set()).add(lbl)
+    reachable = set()
+    if order:
+        stack = [order[0]]
         while stack:
             node = stack.pop()
-            if node == lbl:
-                has_cycle = True
-                break
+            if node not in reachable:
+                reachable.add(node)
+                stack.extend(succs.get(node, ()))
+    return blocks, succs, preds, reachable
+
+
+def _find_joinrec_cycles(body, label_re):
+    """Return (multi_edge_headers, cycle_headers, reach_from) for matching joinrec labels.
+    Every cycle_header is entry-reachable, on a real CFG cycle, and carries a phi ptr
+    whose every incoming pred is a real CFG predecessor (with at least one incoming pred
+    on the cycle). multi_edge_headers additionally require >=2 incoming phi edges."""
+    blocks, succs, preds, reachable = _parse_cfg(body)
+    multi_hdrs = []
+    cycle_hdrs = []
+    reach_from = {}
+    for lbl, lines in blocks.items():
+        if lbl not in reachable or not label_re.fullmatch(lbl):
+            continue
+        seen = set()
+        stack = list(succs.get(lbl, ()))
+        while stack:
+            node = stack.pop()
             if node not in seen:
                 seen.add(node)
-                stack.extend(succs.get(node, []))
-        if not has_cycle:
+                stack.extend(succs.get(node, ()))
+        if lbl not in seen:
             continue
-        # Verify SSA phi ptr in this loop header with >= 2 incoming edges.
-        has_phi = any(
-            ' = phi ptr ' in line and len(re.findall(r'\[\s*[^,\]]+,\s*%[A-Za-z0-9._-]+\s*\]', line)) >= 2
+        real_preds = preds.get(lbl, set())
+        phi_preds = [
+            re.findall(r'\[\s*[^,\]]+,\s*%([A-Za-z0-9._-]+)\s*\]', line)
             for line in lines
-        )
-        if has_phi:
-            verified.append(lbl)
-    return verified
+            if ' = phi ptr ' in line
+        ]
+        if not phi_preds:
+            continue
+        if all(
+            bool(in_preds) and all(p in real_preds for p in in_preds) and any(p in seen for p in in_preds)
+            for in_preds in phi_preds
+        ):
+            cycle_hdrs.append(lbl)
+            reach_from[lbl] = seen
+            if all(len(in_preds) >= 2 for in_preds in phi_preds):
+                multi_hdrs.append(lbl)
+    return multi_hdrs, cycle_hdrs, reach_from
 
 
-def check_join_points_ir(ir):
-    funcs = _parse_llvm_functions(ir)
+def _decode_mlf_string_globals(ir):
+    """Decode @mlf.bytes.<N> private constant hex strings back to UTF-8 text."""
+    out = {}
+    for m in re.finditer(r'^(@mlf\.bytes\.\d+)\s*=\s*private unnamed_addr constant \[\d+ x i8\] c"([^"]*)"', ir, re.M):
+        sym, raw = m.group(1), m.group(2)
+        buf = bytearray()
+        i = 0
+        while i < len(raw):
+            if raw[i] == '\\' and i + 2 < len(raw):
+                buf.append(int(raw[i + 1:i + 3], 16))
+                i += 3
+            else:
+                buf.append(ord(raw[i]))
+                i += 1
+        out[sym] = bytes(buf).rstrip(b'\x00').decode('utf-8', errors='replace')
+    return out
+
+
+def _map_join_point_modes(ir):
+    """Map each JoinPointsTail.emlf dispatch mode to its reachable defined LLVM functions."""
+    funcs = dict(_parse_llvm_functions(ir))
+    str_by_sym = _decode_mlf_string_globals(ir)
+    sym_by_str = {text: sym for sym, text in str_by_sym.items()}
+    required_modes = (
+        'either-foldm', 'st-mapm', 'io-mapm', 'tail-join-arg',
+        'p0-6-small', 'p0-6-big', 'bind-sink-st', 'bind-sink-io', 'bind-if-st',
+    )
+    for mode in required_modes:
+        require(mode in sym_by_str, f'missing @mlf.bytes.* global for mode {mode!r}')
+
+    # Locate the dispatch function `run` referencing all required mode string constants.
+    sym_pats = {m: re.compile(rf'{re.escape(sym_by_str[m])}(?:\.value)?(?![0-9])') for m in required_modes}
+    dispatch_fn = None
+    for fn, body in funcs.items():
+        if all(sym_pats[m].search(body) for m in required_modes):
+            dispatch_fn = fn
+            break
+    require(dispatch_fn is not None, 'could not locate JoinPointsTail run dispatch function in IR')
+
+    blocks, succs, _, _ = _parse_cfg(funcs[dispatch_fn])
+
+    # Precompute inter-function + static-closure global reference edges.
+    global_refs = {}
+    for m in re.finditer(r'^@([A-Za-z0-9._-]+)\s*=\s*([^\n]+)$', ir, re.M):
+        gsym, rhs = m.group(1), m.group(2)
+        gtargets = {ref for ref in re.findall(r'@([A-Za-z0-9._-]+)', rhs) if ref in funcs}
+        if gtargets:
+            global_refs[gsym] = gtargets
+
+    fn_refs = {}
+    for fn, body in funcs.items():
+        refs = set()
+        for ref in re.findall(r'@([A-Za-z0-9._-]+)', body):
+            if ref in funcs and ref != fn:
+                refs.add(ref)
+            elif ref in global_refs:
+                refs.update(global_refs[ref])
+        fn_refs[fn] = refs
+
+    def collect_branch_fns(start_lbl, stop_lbl=None):
+        seen_blks = set()
+        bstack = [start_lbl]
+        direct = set()
+        while bstack:
+            b = bstack.pop()
+            if b in seen_blks or b == stop_lbl or b not in blocks:
+                continue
+            seen_blks.add(b)
+            for line in blocks[b]:
+                for ref in re.findall(r'@([A-Za-z0-9._-]+)', line):
+                    if ref in funcs:
+                        direct.add(ref)
+                    elif ref in global_refs:
+                        direct.update(global_refs[ref])
+            for nxt in succs.get(b, ()):
+                if nxt != stop_lbl and nxt not in seen_blks:
+                    bstack.append(nxt)
+        reach = set()
+        fstack = list(direct)
+        while fstack:
+            f = fstack.pop()
+            if f in reach:
+                continue
+            reach.add(f)
+            fstack.extend(fn_refs.get(f, ()))
+        return reach
+
+    mode_fns = {}
+    last_else_lbl = None
+    for mode in required_modes:
+        pat = sym_pats[mode]
+        hit_lbl = None
+        for lbl, lines in blocks.items():
+            if any(pat.search(ln) for ln in lines):
+                hit_lbl = lbl
+                break
+        require(hit_lbl is not None, f'could not locate dispatch block for mode {mode!r}')
+        branch_match = None
+        for ln in reversed(blocks[hit_lbl]):
+            m = re.search(r'\bbr i1 [^,]+,\s*label %([A-Za-z0-9._-]+),\s*label %([A-Za-z0-9._-]+)', ln)
+            if m:
+                branch_match = (m.group(1), m.group(2))
+                break
+        require(branch_match is not None, f'dispatch block {hit_lbl} for mode {mode!r} has no conditional branch')
+        yes_lbl, no_lbl = branch_match
+        mode_fns[mode] = collect_branch_fns(yes_lbl, stop_lbl=no_lbl)
+        if mode == 'bind-if-st':
+            last_else_lbl = no_lbl
+    require(last_else_lbl is not None, 'could not locate final else branch for mutual3')
+    mode_fns['mutual3'] = collect_branch_fns(last_else_lbl)
+    return funcs, mode_fns
+
+
+def _verify_join_points_targets(ir):
+    """Verify every JoinPointsTail target mode individually and return verified target map."""
+    funcs, mode_fns = _map_join_point_modes(ir)
     pure_re = re.compile(r'joinrec\.\d+')
     st_re = re.compile(r'joinrec\.st\.\d+')
     io_re = re.compile(r'joinrec\.io\.\d+')
-    pure_hits, st_hits, io_hits, tail_join_musttail = [], [], [], []
-    for fn, body in funcs:
-        p = _find_joinrec_cycles(body, pure_re)
-        s = _find_joinrec_cycles(body, st_re)
-        io = _find_joinrec_cycles(body, io_re)
-        if p:
-            pure_hits.append((fn, p))
+    targets = {}
+
+    def verify_single_kind(mode, label_re, require_io_fn=False, min_scc=1):
+        hits = []
+        for fn in sorted(mode_fns[mode]):
+            if require_io_fn and not fn.startswith('mlf.io.'):
+                continue
+            body = funcs[fn]
+            multi_hdrs, cycle_hdrs, reach_from = _find_joinrec_cycles(body, label_re)
+            if not multi_hdrs:
+                continue
             require('@mlf.application.inline(' not in body,
-                    f'pure joinrec function @{fn} must not allocate @mlf.application.inline')
-            if 'musttail call ptr @mlf.worker.' in body:
-                tail_join_musttail.append(fn)
-        if s:
-            st_hits.append((fn, s))
+                    f'mode {mode!r} joinrec function @{fn} must not allocate @mlf.application.inline')
+            if min_scc > 1:
+                # Require a mutually reachable SCC of >= min_scc distinct joinrec headers
+                # containing at least one >=2-edge entry header.
+                multi_set = set(multi_hdrs)
+                best_scc = []
+                for h in cycle_hdrs:
+                    scc = [
+                        other for other in cycle_hdrs
+                        if other == h or (other in reach_from[h] and h in reach_from[other])
+                    ]
+                    if len(scc) >= min_scc and any(x in multi_set for x in scc):
+                        best_scc = scc
+                        break
+                if len(best_scc) < min_scc:
+                    continue
+                hdrs = best_scc
+            else:
+                hdrs = multi_hdrs
+            hits.append((fn, hdrs))
+        require(bool(hits), f'mode {mode!r} has no verified target function matching {label_re.pattern} (min_scc={min_scc})')
+        targets[mode] = hits[0]
+
+    verify_single_kind('either-foldm', pure_re)
+    verify_single_kind('st-mapm', st_re)
+    verify_single_kind('io-mapm', io_re, require_io_fn=True)
+    verify_single_kind('mutual3', pure_re, min_scc=3)
+    verify_single_kind('p0-6-small', io_re, require_io_fn=True)
+    verify_single_kind('p0-6-big', io_re, require_io_fn=True)
+    verify_single_kind('bind-sink-st', st_re)
+    verify_single_kind('bind-sink-io', io_re, require_io_fn=True)
+    verify_single_kind('bind-if-st', st_re)
+
+    # Verify P1-1 specifically on tail-join-arg's own self-musttail worker carrying a local pure joinrec.
+    tail_hits = []
+    for fn in sorted(mode_fns['tail-join-arg']):
+        if not fn.startswith('mlf.worker.'):
+            continue
+        body = funcs[fn]
+        hdrs, _, _ = _find_joinrec_cycles(body, pure_re)
+        if hdrs and re.search(rf'\bmusttail call ptr @{re.escape(fn)}\(', body):
             require('@mlf.application.inline(' not in body,
-                    f'ST joinrec function @{fn} must not allocate @mlf.application.inline')
-        if io:
+                    f'tail-join-arg worker @{fn} must not allocate @mlf.application.inline')
+            tail_hits.append((fn, hdrs))
+    require(bool(tail_hits),
+            'mode tail-join-arg missing self-musttail @mlf.worker.* with verified local pure joinrec.<N> (P1-1)')
+    targets['tail-join-arg'] = tail_hits[0]
+
+    # Check global invariants on IO joinrec placement and no %pad in mutual3.
+    for fn, body in funcs.items():
+        _, io_hdrs, _ = _find_joinrec_cycles(body, io_re)
+        if io_hdrs:
             require(fn.startswith('mlf.io.'),
                     f'IO joinrec must be inside @mlf.io.* continuation, found in @{fn}')
-            io_hits.append((fn, io))
-            require('@mlf.application.inline(' not in body,
-                    f'IO joinrec function @{fn} must not allocate @mlf.application.inline')
-    require(len(pure_hits) >= 2, 'missing pure/Either/mutual3 joinrec.<N> cycle + 2-edge phi ptr')
-    require(len(st_hits) >= 1, 'missing JoinST joinrec.st.<N> cycle + 2-edge phi ptr')
-    require(len(io_hits) >= 1, 'missing JoinIO joinrec.io.<N> cycle + 2-edge phi ptr inside @mlf.io.*')
-    require(len(tail_join_musttail) >= 1,
-            'missing musttail call ptr @mlf.worker.* for recursive worker with local JoinRec arg (P1-1)')
-    require('%pad' not in ir,
-            'local 3-way mutual joinrec must compile via br+phi without worker %pad')
+    mutual_fn, _ = targets['mutual3']
+    require('%pad' not in funcs[mutual_fn],
+            f'local 3-way mutual joinrec in @{mutual_fn} must compile via br+phi without worker %pad')
+    return targets
+
+
+def check_join_points_ir(ir):
+    _verify_join_points_targets(ir)
 
 
 def check_join_points_ir_negative_control(ir):
-    """Negative self-control: removing pure joinrec.<N> while keeping ST/IO must fail check_join_points_ir."""
-    stripped = re.sub(r'(?m)^joinrec\.(\d+):', r'stripped.pure.\1:', ir)
-    stripped = re.sub(r'%joinrec\.(\d+)\b', r'%stripped.pure.\1', stripped)
-    try:
-        check_join_points_ir(stripped)
-    except ValueError:
-        return
-    raise ValueError('negative control failed: check_join_points_ir accepted IR with no pure joinrec.<N>')
+    """Per-target negative self-controls: breaking ANY single target mode (one header,
+    one self-musttail, or one phi predecessor) while leaving all other targets intact
+    must fail check_join_points_ir."""
+    targets = _verify_join_points_targets(ir)
+
+    def patch_fn(src_ir, fn_name, transform):
+        pat = re.compile(rf'(^define [^\n]*@{re.escape(fn_name)}\([^)]*\)[^\n]*\{{\n)(.*?)(^\}})', re.M | re.S)
+        m = pat.search(src_ir)
+        require(m is not None, f'negative control could not locate @{fn_name}')
+        new_body = transform(m.group(2))
+        require(new_body != m.group(2), f'negative control transform was a no-op on @{fn_name}')
+        return src_ir[:m.start(2)] + new_body + src_ir[m.end(2):]
+
+    def must_reject(label, bad_ir):
+        try:
+            check_join_points_ir(bad_ir)
+        except ValueError:
+            return
+        raise ValueError(f'negative control failed: check_join_points_ir accepted {label}')
+
+    # 1) Strip a SINGLE joinrec header in each mode individually (for mutual3, test each of its 3 headers).
+    for mode, (fn_name, hdrs) in targets.items():
+        probe_hdrs = hdrs if mode == 'mutual3' else hdrs[:1]
+        for one_hdr in probe_hdrs:
+            bad_ir = patch_fn(
+                ir,
+                fn_name,
+                lambda b, h=one_hdr: re.sub(
+                    rf'(?m)^{re.escape(h)}:', 'stripped.hdr:',
+                    re.sub(rf'%{re.escape(h)}\b', '%stripped.hdr', b),
+                ),
+            )
+            must_reject(f'single-target header removal on {mode} (@{fn_name} {one_hdr})', bad_ir)
+
+    # 2) Drop ONLY self-musttail on tail-join-arg while keeping its joinrec intact.
+    tail_fn, _ = targets['tail-join-arg']
+    bad_tail = patch_fn(
+        ir,
+        tail_fn,
+        lambda b, f=tail_fn: re.sub(rf'\bmusttail call ptr @{re.escape(f)}\(', f'call ptr @{f}(', b),
+    )
+    must_reject(f'dropped self-musttail on tail-join-arg (@{tail_fn})', bad_tail)
+
+    # 3) Forge a non-predecessor label in a phi ptr on either-foldm while keeping header + cycle intact.
+    ef_fn, ef_hdrs = targets['either-foldm']
+    bad_phi = patch_fn(
+        ir,
+        ef_fn,
+        lambda b: re.sub(r'( = phi ptr [^\n]*,\s*%)[A-Za-z0-9._-]+(\s*\])', r'\1fake.nonpred\2', b, count=1),
+    )
+    must_reject(f'non-predecessor phi edge on either-foldm (@{ef_fn} {ef_hdrs[0]})', bad_phi)
 
 
 def run_bounded_stack(runner, name, command, expected):
@@ -459,6 +695,9 @@ define ptr @audit_force(ptr %operand) {
                 ('p0-4-runst', 10, 0, '1\n'),
                 ('p0-6-small', 6, 0, '7\n'),
                 ('p0-6-big', 6, 0, '7\n'),
+                ('bind-sink-st', 2, 0, '7\n'),
+                ('bind-sink-io', 2, 0, '7\n'),
+                ('bind-if-st', 2, 0, '7\n'),
             ]
             for mode, count, salt, expected in p0_ok_checks:
                 name = f'join-{mode}-{count}-O{level}'
@@ -559,7 +798,7 @@ define ptr @audit_force(ptr %operand) {
             record['artifacts'][str(path)] = sha(path)
         require(len(record['cases']) == 66 and len(record['gc_cases']) == 2 and
                 len(record['nonreturning_cases']) == 2 and len(record['force_cases']) == 8 and
-                len(record['continuation_cases']) == 12 and len(record['join_point_cases']) == 40 and
+                len(record['continuation_cases']) == 12 and len(record['join_point_cases']) == 46 and
                 len(record['multi_closure_cases']) == 8 and
                 len(record['stack_limits_bytes']) == 32,
                 'execution inventory differs')
@@ -571,7 +810,7 @@ define ptr @audit_force(ptr %operand) {
         for path, digest in {**record['inputs'], **record['artifacts']}.items():
             require(sha(path) == digest, 'input/artifact changed: ' + path)
         save()
-    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force, 12 continuation, 40 join-point and 8 multi-closure controls)')
+    print(str(output / 'receipt.json') + ': passed (66 native results, 2 GC, 2 nonreturning, 8 force, 12 continuation, 46 join-point and 8 multi-closure controls)')
 
 
 if __name__ == '__main__':
