@@ -767,15 +767,135 @@ module Bootstrap.LLVM.ScalarHint
       XEEvidenceHole _ -> Nothing
     };
 
+  -- Monomorphic operand scalar hints for checked primitives.
+  -- Polymorphic operand positions (e.g. PSeq, PIfThenElse branches, PWriteSTArray value,
+  -- PIOReturn/PSTReturn) ALWAYS map to Nothing so polymorphic variables never receive a hint.
+  primitiveArgHints :: Primitive -> [] (Maybe ScalarHint);
+  primitiveArgHints p =
+    case p of {
+      PAddDouble -> [Just HintDouble, Just HintDouble];
+      PSubDouble -> [Just HintDouble, Just HintDouble];
+      PMulDouble -> [Just HintDouble, Just HintDouble];
+      PDivDouble -> [Just HintDouble, Just HintDouble];
+      PEqDouble -> [Just HintDouble, Just HintDouble];
+      PLtDouble -> [Just HintDouble, Just HintDouble];
+      PSqrtDouble -> [Just HintDouble];
+      PDoubleToBits -> [Just HintDouble];
+      PFormatDouble -> [Just HintInt, Just HintDouble];
+      PNewDoubleArray -> [Just HintInt, Just HintDouble];
+      PReadDoubleArray -> [Nothing, Just HintInt];
+      PWriteDoubleArray -> [Nothing, Just HintInt, Just HintDouble];
+      PAddInt -> [Just HintInt, Just HintInt];
+      PSubInt -> [Just HintInt, Just HintInt];
+      PMulInt -> [Just HintInt, Just HintInt];
+      PQuotInt -> [Just HintInt, Just HintInt];
+      PRemInt -> [Just HintInt, Just HintInt];
+      PAndInt -> [Just HintInt, Just HintInt];
+      POrInt -> [Just HintInt, Just HintInt];
+      PXorInt -> [Just HintInt, Just HintInt];
+      PShiftLInt -> [Just HintInt, Just HintInt];
+      PShiftRInt -> [Just HintInt, Just HintInt];
+      PUnsignedShiftRInt -> [Just HintInt, Just HintInt];
+      PEqInt -> [Just HintInt, Just HintInt];
+      PLtInt -> [Just HintInt, Just HintInt];
+      PUnsignedLtInt -> [Just HintInt, Just HintInt];
+      PCountLeadingZerosInt -> [Just HintInt];
+      PCountTrailingZerosInt -> [Just HintInt];
+      PPopCountInt -> [Just HintInt];
+      PIntToDouble -> [Just HintInt];
+      PIntToInteger -> [Just HintInt];
+      PShowInt -> [Just HintInt];
+      PPrintInt -> [Just HintInt];
+      PCharFromCode -> [Just HintInt];
+      PStringFromCode -> [Just HintInt];
+      PDoubleFromBits -> [Just HintInt];
+      PExitWith -> [Just HintInt];
+      PNewIntArray -> [Just HintInt, Just HintInt];
+      PReadIntArray -> [Nothing, Just HintInt];
+      PWriteIntArray -> [Nothing, Just HintInt, Just HintInt];
+      PNewByteArray -> [Just HintInt, Just HintInt];
+      PReadByteArray -> [Nothing, Just HintInt];
+      PWriteByteArray -> [Nothing, Just HintInt, Just HintInt];
+      PNewSTArray -> [Just HintInt, Nothing];
+      PReadSTArray -> [Nothing, Just HintInt];
+      PWriteSTArray -> [Nothing, Just HintInt, Nothing];
+      PReadIntTable -> [Nothing, Just HintInt];
+      PWriteIntTable -> [Nothing, Just HintInt, Just HintInt];
+      PIfThenElse -> [Just HintBool, Nothing, Nothing];
+      _ -> []
+    };
+
+  -- O(1)-stack pass recovering monomorphic Double/Int/Bool hints for binders
+  -- cloned by Optimize.hs when they flow into monomorphic primitive operands.
+  collectPrimArgHints :: IntMap ScalarHint -> XErased -> IntMap ScalarHint;
+  collectPrimArgHints seedHints root =
+    let {
+      seedAcc = HintAcc seedHints (IS.fromList (IM.keys seedHints));
+      recordOperands acc primHints args =
+        L.foldlStrict
+          (\st ((,) mh arg) ->
+             case (,) mh arg of {
+               (,) (Just h) (XEVar n) -> recordHint (X.nameId n) (Just h) st;
+               _ -> st
+             })
+          acc
+          (L.zip primHints args);
+      go acc work =
+        seq acc
+          (case work of {
+             [] ->
+               case acc of {
+                 HintAcc hints _ -> hints
+               };
+             (:) term rest ->
+               case term of {
+                 XELet _ rhs body -> go acc ((:) rhs ((:) body rest));
+                 XELetRec defs body ->
+                   go acc (L.foldr (\((,) _ rhs) w -> (:) rhs w) ((:) body rest) defs);
+                 XEAbs _ body -> go acc ((:) body rest);
+                 XECase scrut alts ->
+                   go acc ((:) scrut (L.foldr (\(XErasedAlternative _ b) w -> (:) b w) rest alts));
+                 XEApp _ _ ->
+                   case X.applications term of {
+                     (,) (XEPrimitive p) args ->
+                       let {
+                         pHints = primitiveArgHints p;
+                         acc1 =
+                           if L.not (L.null pHints) && L.length args == P.primitiveArity p
+                           then recordOperands acc pHints args
+                           else acc
+                       } in go acc1 (L.append args rest);
+                     (,) head args ->
+                       let {
+                         nextWork =
+                           case head of {
+                             XEApp _ _ -> L.append args rest;
+                             _ -> (:) head (L.append args rest)
+                           }
+                       } in go acc nextWork
+                   };
+                 XEVar _ -> go acc rest;
+                 XEInt _ -> go acc rest;
+                 XEDouble _ -> go acc rest;
+                 XEBool _ -> go acc rest;
+                 XEString _ -> go acc rest;
+                 XEPrimitive _ -> go acc rest;
+                 XEEvidenceHole _ -> go acc rest;
+                 XEConstructor _ -> go acc rest
+               }
+           })
+    } in go seedAcc ((:) root []);
+
   -- Post-optimization forward refinement over XErased (strict worklist, O(1) stack).
-  -- Never invents hints for polymorphic lambda parameters; only refines lets
-  -- and monadic bind continuations whose RHS/action yields a proven scalar.
+  -- Never invents hints for polymorphic lambda parameters; only refines lets,
+  -- monadic bind continuations, and monomorphic primitive operands.
   inferErasedHints :: Map String ((,) Int Int) ->
                       Map String ((,) Int Int) ->
                       IntMap ScalarHint ->
                       XErased -> IntMap ScalarHint;
   inferErasedHints constructors families seedHints root =
     let {
+      seededHints = collectPrimArgHints seedHints root;
       addHint ident mh hints =
         case mh of {
           Nothing -> hints;
@@ -848,7 +968,7 @@ module Bootstrap.LLVM.ScalarHint
                  XEConstructor _ -> go hints rest
                }
            })
-    } in go seedHints ((:) root []);
+    } in go seededHints ((:) root []);
 
   -- Pure Codegen safety queries (zero-conflict seams for Phase 2B).
   canSkipWriteBarrier :: Map String ((,) Int Int) ->

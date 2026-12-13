@@ -94,9 +94,12 @@ module Bootstrap.LLVM.Codegen where {
   generatePreparedProgram = generatePreparedProgramWithFamilies M.empty;
   generatePreparedProgramWithFamilies :: Map String ((,) Int Int) -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
-  generatePreparedProgramWithFamilies families closed names cs plans term =
+  generatePreparedProgramWithFamilies = generatePreparedProgramWithFamiliesFacts WW.emptyCodegenFacts;
+  generatePreparedProgramWithFamiliesFacts :: WW.CodegenFacts -> Map String ((,) Int Int) -> Bool -> Set String -> Map String ((,) Int Int) ->
+    Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
+  generatePreparedProgramWithFamiliesFacts facts families closed names cs plans term =
     L.mapEither (\((,,,) entry code _ _) -> (,) entry code)
-      (generateWorkerProgramWithLint False NoStaticBindings families "" [] True recursiveWorkerAliases closed names cs plans term);
+      (generateWorkerProgramWithLintFacts facts False NoStaticBindings families "" [] True recursiveWorkerAliases closed names cs plans term);
   generatePreparedProgramWithStatic :: StaticBindings -> Bool -> Set String -> Map String ((,) Int Int) ->
     Map Int ((,,) Int Int CaseDispatch) -> XErased -> Either String ((,) String ([] String));
   generatePreparedProgramWithStatic static = generatePreparedProgramWithStaticFamilies static M.empty;
@@ -209,13 +212,18 @@ module Bootstrap.LLVM.Codegen where {
               (L.map L.fst (L.filter (\((,) n _) -> IM.member (O.nameId n) coreBodies) (M.toList fs)));
           ks = S.difference O.compareName (K.kernels fs) joinWorkers;
           kernelIdsAfter = IS.fromList (L.map O.nameId (S.toList ks));
-          wwPlan = WW.planWorkerWrapperWithFacts codegenFacts cs families directDemands
-            whnf excluded kernelIdsAfter exportIds coreBodies fs termView;
           inferredFacts =
             if closed then F.infer (M.map L.snd cs) fs termView
             else if S.null names then M.empty
             else M.filterWithKey (\name _ -> S.member compareString name names)
               (F.infer (M.map L.snd cs) fs termView);
+          effectiveFacts =
+            WW.CodegenFacts
+              (CF.mergeFacts cs (WW.cgfConstructorFacts codegenFacts) inferredFacts)
+              (WW.cgfStrictWrappers codegenFacts)
+              (WW.cgfScalarHints codegenFacts);
+          wwPlan = WW.planWorkerWrapperWithFacts effectiveFacts cs families directDemands
+            whnf excluded kernelIdsAfter exportIds coreBodies fs termView;
           mergedFacts = M.unionWith compareString mergeStrictFlags
             (CF.factMap (WW.wwpFacts wwPlan)) inferredFacts;
           baseScope = FunctionScope fs (A.lambdaFreeTable termView) Nothing;
