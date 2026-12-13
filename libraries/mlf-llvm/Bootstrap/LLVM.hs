@@ -95,13 +95,25 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
       (demandList (\(XErasedAlternative pattern body) ->
         seq (demandPattern pattern) (demandErased body)) alternatives)
   };
+  demandScalarHint :: ScalarHint.ScalarHint -> ();
+  demandScalarHint hint =
+    case hint of {
+      ScalarHint.HintInt -> ();
+      ScalarHint.HintBool -> ();
+      ScalarHint.HintDouble -> ();
+      ScalarHint.HintImmCtor -> ();
+      ScalarHint.HintSingleProd ctor arity -> seq (stringLength ctor) (seq arity ())
+    };
+  demandHintMap :: IntMap ScalarHint.ScalarHint -> ();
+  demandHintMap hints =
+    IM.foldlWithKey (\acc k v -> seq acc (seq k (demandScalarHint v))) () hints;
   demandPrepared (PreparedEntry execute constructors families facts term) = seq execute
     (seq (demandList (\((,) name ((,) tag arity)) ->
       seq (stringLength name) (seq tag (seq arity ()))) (M.toList constructors))
       (seq (demandList (demandList stringLength) families)
         (seq (WW.cgfConstructorFacts facts)
           (seq (WW.cgfStrictWrappers facts)
-            (seq (WW.cgfScalarHints facts) (demandErased term))))));
+            (seq (demandHintMap (WW.cgfScalarHints facts)) (demandErased term))))));
   prepareCheckedProfiled profile requireIO checked =
     Host.phaseValue profile "optimize_ms" (Host.phaseEither demandPrepared)
       (prepareChecked requireIO checked);
@@ -145,20 +157,23 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
              }
          } in
          let {
-           constructors = entryConstructors declarations
-         } in
-         let {
-           optPair = Optimize.optimizeCheckedWithOrigins (X.erase term);
-           optimized = L.fst optPair;
-           origins = L.snd optPair;
+           constructors = entryConstructors declarations;
            rawHints = ScalarHint.extractCheckedHints declarations term;
-           remappedHints = ScalarHint.remapHints origins rawHints;
-           codegenFacts = WW.CodegenFacts CF.emptyFacts IM.empty remappedHints
+           erased = X.erase term
          } in
-         let {
-           lowered = Optimize.compactStaticRecursion (Wrappers.optimize declarations constructors optimized)
-         } in
-         Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered);
+         seq declarations
+           (seq (demandHintMap rawHints)
+              (seq (demandErased erased)
+                 (let {
+                    optPair = Optimize.optimizeCheckedWithOrigins erased;
+                    optimized = L.fst optPair;
+                    origins = L.snd optPair;
+                    remappedHints = ScalarHint.remapHints origins rawHints;
+                    codegenFacts = WW.CodegenFacts CF.emptyFacts IM.empty remappedHints;
+                    lowered = Optimize.compactStaticRecursion (Wrappers.optimize declarations constructors optimized)
+                  } in
+                  seq (demandHintMap remappedHints)
+                    (Right (PreparedEntry (ioType ty) constructors (entryFamilies declarations) codegenFacts lowered)))));
   emitPreparedChunks :: PreparedEntry -> Either String ([] String);
   emitPreparedChunks (PreparedEntry executeIO constructors families codegenFacts lowered) =
     let { plans = Codegen.familyPlans constructors families;

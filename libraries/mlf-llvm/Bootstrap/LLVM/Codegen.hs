@@ -2146,7 +2146,7 @@ module Bootstrap.LLVM.Codegen where {
         Just xe -> finishWWBoxed callerSig scope xe;
         Nothing -> do { v <- evaluateCore scope expr; emit ("  ret ptr " ++ v) }
       }
-    else finishCoreWith False Nothing Nothing (\v -> emit ("  ret ptr " ++ v)) scope expr;
+    else finishCoreWith False Nothing (CoreTailWW callerSig) (\v -> emit ("  ret ptr " ++ v)) scope expr;
 
   -- CPR packing helpers (ReturnProd2 with arbitrary CoreRep fields + ReturnSum1).
   packCprProd2FieldErased :: Map XName CGBinding -> Bool -> (,) D.FieldCpr Core.CoreRep -> XErased -> Build String;
@@ -3103,8 +3103,9 @@ module Bootstrap.LLVM.Codegen where {
     canonical name = O.nameId (M.findWithDefault O.compareName name name aliases);
     logical f = L.length (A.captures f) + L.length (A.parameters f);
     widths = M.foldlWithKeyStrict (\m name f -> IM.insert (canonical name) (logical f) m) IM.empty functionsHere;
-    add m name f = let { key = canonical name } in IM.insertWith L.append key
-      (workerTailEdges state canonical (A.functionBody f)) m;
+    add m name f = let { key = canonical name } in
+      if isDirectWWEntry state name then IM.insertWith L.append key [] m
+      else IM.insertWith L.append key (workerTailEdges state canonical (A.functionBody f)) m;
     edges = M.foldlWithKeyStrict add IM.empty functionsHere;
     point m from to = IM.insertWith L.append from [to] m;
     transpose = IM.foldlWithKey (\m from targets -> L.foldlStrict (\rest to -> point rest to from) m targets)
@@ -3661,14 +3662,34 @@ module Bootstrap.LLVM.Codegen where {
         (directWorkerDemands state) fs (Core.eraseJoinsForAnalysis body)
     };
 
+  data CoreTailTarget
+    = CoreTailNone
+    | CoreTailBoxed ((,) Int Int)
+    | CoreTailWW ((,) String ([] String));
+
+  finishCoreErased :: CoreTailTarget -> (String -> Build ()) ->
+    Map XName CGBinding -> XErased -> Build ();
+  finishCoreErased tailTarget cont scope xe =
+    case tailTarget of {
+      CoreTailNone -> do { v <- evaluate scope xe; cont v };
+      CoreTailBoxed arity -> finishOrdinarySized arity scope xe;
+      CoreTailWW callerSig -> finishWWBoxed callerSig scope xe
+    };
+
   finishCoreReturn :: (,) Int Int -> Map XName CGBinding -> Core.CoreExpr -> Build ();
   finishCoreReturn arity scope expr =
-    finishCoreWith False Nothing (Just arity) (\v -> emit ("  ret ptr " ++ v)) scope expr;
+    finishCoreWith False Nothing (CoreTailBoxed arity) (\v -> emit ("  ret ptr " ++ v)) scope expr;
 
   finishCore :: Maybe ((,) Int Int) -> (String -> Build ()) ->
     Map XName CGBinding -> Core.CoreExpr -> Build ();
   finishCore mArity cont scope expr =
-    finishCoreWith False Nothing mArity cont scope expr;
+    let {
+      tailTarget =
+        case mArity of {
+          Just arity -> CoreTailBoxed arity;
+          Nothing -> CoreTailNone
+        }
+    } in finishCoreWith False Nothing tailTarget cont scope expr;
 
   isCrateFactoryCore :: Output -> Core.CoreExpr -> Bool;
   isCrateFactoryCore state expr =
@@ -3681,16 +3702,12 @@ module Bootstrap.LLVM.Codegen where {
       _ -> False
     };
 
-  finishCoreWith :: Bool -> Maybe A.LetDemands -> Maybe ((,) Int Int) -> (String -> Build ()) ->
+  finishCoreWith :: Bool -> Maybe A.LetDemands -> CoreTailTarget -> (String -> Build ()) ->
     Map XName CGBinding -> Core.CoreExpr -> Build ();
-  finishCoreWith inChain pending mArity cont scope expr =
+  finishCoreWith inChain pending tailTarget cont scope expr =
     if L.not inChain && L.not (Core.hasJoin expr) then
       case Core.toErasedMaybe expr of {
-        Just xe ->
-          case mArity of {
-            Just arity -> finishOrdinarySized arity scope xe;
-            Nothing -> do { v <- evaluate scope xe; cont v }
-          };
+        Just xe -> finishCoreErased tailTarget cont scope xe;
         Nothing -> do { v <- evaluateCore scope expr; cont v }
       }
     else case expr of {
@@ -3705,14 +3722,14 @@ module Bootstrap.LLVM.Codegen where {
           strictSet = IS.fromList sOrder
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
-        finishCoreWith False Nothing mArity cont scope body;
+        finishCoreWith False Nothing tailTarget cont scope body;
         cnt <- joinIncomingCount (O.nameId j);
         if cnt > 0 then do {
           modify (restoreBranchCaches saved);
           label jLbl;
           if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
           let { rhsScope = bindJoinParamsTyped scope params pRegs strictSet };
-          finishCoreWith False Nothing mArity cont rhsScope rhs
+          finishCoreWith False Nothing tailTarget cont rhsScope rhs
         } else cgPure ()
       };
       Core.CJoinRec Core.JoinPure defs body -> do {
@@ -3728,13 +3745,13 @@ module Bootstrap.LLVM.Codegen where {
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
         }) defs;
-        finishCoreWith False Nothing mArity cont scope body;
+        finishCoreWith False Nothing tailTarget cont scope body;
         L.mapM_ (\((,,,,) j params rhs jLbl ((,) pRegs sOrder)) -> do {
           modify (restoreBranchCaches saved);
           loopLabel jLbl;
           if L.not (L.null pRegs) then emitJoinPhiPlaceholder (O.nameId j) else cgPure ();
           let { rhsScope = bindJoinParamsTyped scope params pRegs (IS.fromList sOrder) };
-          finishCoreWith False Nothing mArity cont rhsScope rhs
+          finishCoreWith False Nothing tailTarget cont rhsScope rhs
         }) plans
       };
       Core.CJoin Core.JoinST _ _ _ _ ->
@@ -3750,10 +3767,10 @@ module Bootstrap.LLVM.Codegen where {
         state <- get;
         let { fs = functions state };
         if M.member O.compareName n fs
-        then finishCoreWith True (popPendingDemands pending) mArity cont scope body
+        then finishCoreWith True (popPendingDemands pending) tailTarget cont scope body
         else case matchLetCprCoreCase state n rhs body of {
           Just ((,,,,) callee calleeF spec cArgs alts) ->
-            finishCprCoreCase (finishCoreWith False Nothing mArity cont) scope callee calleeF spec cArgs alts;
+            finishCprCoreCase (finishCoreWith False Nothing tailTarget cont) scope callee calleeF spec cArgs alts;
           Nothing ->
             if Core.hasJoin rhs then do {
               let {
@@ -3766,7 +3783,7 @@ module Bootstrap.LLVM.Codegen where {
                   let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
                   val <- if strict then evaluateCore scope rhs else thunkCore scope rhs;
                   let { ready = strict || isStaticConstantOperand val };
-                  finishCoreWith True rest mArity cont (M.insert O.compareName n (CGBinding val ready) scope) body
+                  finishCoreWith True rest tailTarget cont (M.insert O.compareName n (CGBinding val ready) scope) body
                 }
               }
             }
@@ -3787,62 +3804,54 @@ module Bootstrap.LLVM.Codegen where {
                     let { strict = isFactory || nextDemandIs (staticWhnf state) scope known n (A.demandNames entry) };
                     val <- if strict then evaluate scope xeRhs else thunk scope xeRhs;
                     let { ready = strict || isStaticConstantOperand val };
-                    finishCoreWith True rest mArity cont (M.insert O.compareName n (CGBinding val ready) scope) body
+                    finishCoreWith True rest tailTarget cont (M.insert O.compareName n (CGBinding val ready) scope) body
                   }
                 };
               Nothing -> do {
                 val <- thunkCore scope rhs;
-                finishCoreWith True (popPendingDemands pending) mArity cont (M.insert O.compareName n (CGBinding val False) scope) body
+                finishCoreWith True (popPendingDemands pending) tailTarget cont (M.insert O.compareName n (CGBinding val False) scope) body
               }
             }
         }
       };
       Core.CLetRec defs body -> do {
         recursive <- recursiveBindingsCore scope defs body;
-        finishCoreWith False Nothing mArity cont recursive body
+        finishCoreWith False Nothing tailTarget cont recursive body
       };
       Core.CCase scrut mb alts ->
         if inChain && L.not (Core.hasJoin expr) then
           case Core.toErasedMaybe expr of {
-            Just xe ->
-              case mArity of {
-                Just arity -> finishOrdinarySized arity scope xe;
-                Nothing -> do { v <- evaluate scope xe; cont v }
-              };
+            Just xe -> finishCoreErased tailTarget cont scope xe;
             Nothing -> do { v <- evaluateCore scope expr; cont v }
           }
         else case Core.isSeqCase expr of {
           Just ((,) first second) ->
             case first of {
               Core.CVar x ->
-                if isUnboxedVarBinding scope x then finishCoreWith False Nothing mArity cont scope second
+                if isUnboxedVarBinding scope x then finishCoreWith False Nothing tailTarget cont scope second
                 else do {
                   v <- evaluateCore scope first;
                   scope' <- markForcedCoreExpr first v scope;
-                  finishCoreWith False Nothing mArity cont scope' second
+                  finishCoreWith False Nothing tailTarget cont scope' second
                 };
               _ -> do {
                 v <- evaluateCore scope first;
                 scope' <- markForcedCoreExpr first v scope;
-                finishCoreWith False Nothing mArity cont scope' second
+                finishCoreWith False Nothing tailTarget cont scope' second
               }
             };
-          Nothing -> finishCoreCase (finishCoreWith False Nothing mArity cont) scope scrut mb alts
+          Nothing -> finishCoreCase (finishCoreWith False Nothing tailTarget cont) scope scrut mb alts
         };
       Core.CApp (Core.CPrim PIfThenElse) ((:) cond ((:) yes ((:) no []))) ->
         if inChain && L.not (Core.hasJoin expr) then
           case Core.toErasedMaybe expr of {
-            Just xe ->
-              case mArity of {
-                Just arity -> finishOrdinarySized arity scope xe;
-                Nothing -> do { v <- evaluate scope xe; cont v }
-              };
+            Just xe -> finishCoreErased tailTarget cont scope xe;
             Nothing -> do { v <- evaluateCore scope expr; cont v }
           }
         else do {
           v <- evaluateCore scope cond;
           test <- result ("icmp eq ptr " ++ v ++ ", " ++ immediate 6);
-          finishChoice test (finishCoreWith False Nothing mArity cont scope yes) (finishCoreWith False Nothing mArity cont scope no)
+          finishChoice test (finishCoreWith False Nothing tailTarget cont scope yes) (finishCoreWith False Nothing tailTarget cont scope no)
         };
       Core.CApp (Core.CPrim PRunST) ((:) act []) -> do {
         raw <- executeSTCoreVal scope act;
@@ -3856,15 +3865,11 @@ module Bootstrap.LLVM.Codegen where {
       Core.CApp (Core.CVar callee) args ->
         if L.not (Core.hasJoin expr) then
           case Core.toErasedMaybe expr of {
-            Just xe ->
-              case mArity of {
-                Just arity -> finishOrdinarySized arity scope xe;
-                Nothing -> do { v <- evaluate scope xe; cont v }
-              };
+            Just xe -> finishCoreErased tailTarget cont scope xe;
             Nothing -> do { v <- evaluateCore scope expr; cont v }
           }
-        else case mArity of {
-          Just arity -> do {
+        else case tailTarget of {
+          CoreTailBoxed arity -> do {
             state <- get;
             case ordinaryTailTarget state (L.snd arity) callee (L.map (\_ -> XEInt 0) args) of {
               Just f ->
@@ -3911,7 +3916,7 @@ module Bootstrap.LLVM.Codegen where {
               }
             }
           };
-          Nothing -> do {
+          _ -> do {
             v <- evaluateCore scope expr;
             cont v
           }
@@ -3919,11 +3924,7 @@ module Bootstrap.LLVM.Codegen where {
       _ ->
         if inChain && L.not (Core.hasJoin expr) then
           case Core.toErasedMaybe expr of {
-            Just xe ->
-              case mArity of {
-                Just arity -> finishOrdinarySized arity scope xe;
-                Nothing -> do { v <- evaluate scope xe; cont v }
-              };
+            Just xe -> finishCoreErased tailTarget cont scope xe;
             Nothing -> do { v <- evaluateCore scope expr; cont v }
           }
         else do {
