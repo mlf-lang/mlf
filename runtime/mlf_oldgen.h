@@ -405,10 +405,11 @@ static int old_mark_overflow;
 
 /* Watermark & environment policy */
 static size_t old_bytes_since_gc;
-static size_t old_next_gc_bytes = 256u * 1024u * 1024u;
-static size_t old_gc_cap_bytes = 256u * 1024u * 1024u;
+static size_t old_next_gc_bytes = 512u * 1024u * 1024u;
+static size_t old_gc_cap_bytes = 512u * 1024u * 1024u;
 static size_t old_initial_heap_bytes = 512u * 1024u * 1024u;
 static size_t old_max_heap_bytes = 0u; /* 0 = uncapped */
+static size_t old_nursery_reserved_bytes = 0u;
 static size_t old_free_space_divisor = 1u;
 static int old_suppress_direct_gc; /* set by caller when Nursery is active! */
 
@@ -421,6 +422,18 @@ static size_t old_external_floor_bytes = 8u * 1024u * 1024u;
 static size_t old_external_next_gc_bytes = 8u * 1024u * 1024u;
 
 static OldGenStats old_stats;
+
+/* Overflow- and underflow-safe check that (old_stats.mapped_bytes +
+ * old_nursery_reserved_bytes + add_bytes) does not exceed old_max_heap_bytes,
+ * even if mlf_gc_set_max_heap_bytes() lowers the cap below an active nursery. */
+static inline int old_would_exceed_max_heap(size_t add_bytes) {
+    if (!old_max_heap_bytes) return 0;
+    size_t mapped = (size_t)old_stats.mapped_bytes;
+    if (add_bytes > old_max_heap_bytes) return 1;
+    size_t budget = old_max_heap_bytes - add_bytes;
+    if (old_nursery_reserved_bytes > budget) return 1;
+    return mapped > budget - old_nursery_reserved_bytes;
+}
 
 static inline size_t old_external_live(void) {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -919,8 +932,7 @@ static OldSpanMeta *old_acquire_free_span(OldSpanKind kind, uint8_t size_class) 
         }
     }
     if (!target) {
-        if (old_max_heap_bytes &&
-            old_stats.mapped_bytes + OLD_CHUNK_SIZE > old_max_heap_bytes) {
+        if (old_would_exceed_max_heap(OLD_CHUNK_SIZE)) {
             return NULL;
         }
         target = old_create_chunk();
@@ -1103,12 +1115,15 @@ static void *old_alloc_large(OldSpanKind kind, size_t payload_bytes, size_t aux_
 
     /* Watermark / max-heap check before large OS mapping (P0-5 safe) */
     if (!old_in_gc && !old_in_nursery_gc &&
-        ((!old_suppress_direct_gc && (old_bytes_since_gc + map_bytes >= old_next_gc_bytes || old_external_due())) ||
-         (old_max_heap_bytes && old_stats.mapped_bytes + map_bytes > old_max_heap_bytes))) {
+        ((!old_suppress_direct_gc &&
+          (map_bytes >= old_next_gc_bytes ||
+           old_bytes_since_gc >= old_next_gc_bytes - map_bytes ||
+           old_external_due())) ||
+         old_would_exceed_max_heap(map_bytes))) {
         if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
         old_collect_internal();
     }
-    if (old_max_heap_bytes && old_stats.mapped_bytes + map_bytes > old_max_heap_bytes) {
+    if (old_would_exceed_max_heap(map_bytes)) {
         old_oom("out of memory");
     }
 
@@ -1117,6 +1132,9 @@ static void *old_alloc_large(OldSpanKind kind, size_t payload_bytes, size_t aux_
         if (!old_in_gc && !old_in_nursery_gc) {
             if (old_hooks.pre_major_gc) old_hooks.pre_major_gc();
             old_collect_internal();
+            if (old_would_exceed_max_heap(map_bytes)) {
+                old_oom("out of memory");
+            }
             hdr = (OldLargeHeader *)old_os_alloc_large_raw(map_bytes);
         }
         if (!hdr) old_oom("out of memory");

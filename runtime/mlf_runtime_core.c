@@ -523,17 +523,24 @@ typedef struct NurseryStats {
 static NurseryBlock *nursery_blocks;
 static uint8_t *nursery_block_state;
 static size_t nursery_block_count;
+static size_t nursery_alloc_block_limit;
+static size_t nursery_max_blocks;
+static size_t nursery_reserved_max_blocks;
 static size_t nursery_block_size = 2048u;
 static unsigned nursery_block_shift = 11u;
 static size_t nursery_words_per_block = 2u;
 static size_t nursery_max_obj = 1024u;
 static size_t nursery_os_page_size = 4096u;
 static size_t nursery_os_page_count;
+static size_t nursery_max_os_pages;
 static size_t nursery_blocks_per_page = 2u;
 static uint8_t *nursery_page_protected;
 static unsigned nursery_tenure_streak = 16u;
 static size_t nursery_tenured_blocks;
 static size_t nursery_tenured_cap;
+static size_t nursery_tenure_max_blocks;
+static size_t nursery_max_nonfree_block;
+static int nursery_dynamic;
 static size_t nursery_old_bytes_since_minor;
 static size_t nursery_bypass_remaining;
 static int nursery_in_gc;
@@ -841,6 +848,19 @@ static void nursery_print_stats(void) {
         nursery_stats.nursery_bypass_bytes);
 }
 
+static size_t nursery_cap_blocks_for_max_heap(size_t max_heap_bytes) {
+    if (max_heap_bytes == 0u) return SIZE_MAX;
+    size_t cap_bytes = max_heap_bytes / 8u;
+    if (cap_bytes < 1024u * 1024u) cap_bytes = 1024u * 1024u;
+    if (max_heap_bytes < 2u * 1024u * 1024u) {
+        cap_bytes = (max_heap_bytes / 2u) & ~(nursery_os_page_size - 1u);
+    }
+    if (cap_bytes < nursery_os_page_size) return 0u;
+    size_t blocks = cap_bytes >> nursery_block_shift;
+    blocks = (blocks / nursery_blocks_per_page) * nursery_blocks_per_page;
+    return blocks;
+}
+
 static void nursery_init(void) {
     if (nursery_initialized) return;
     nursery_initialized = 1;
@@ -938,49 +958,85 @@ static void nursery_init(void) {
         if (parsed >= 0 && parsed <= 32) tenure_max_mb = (size_t)parsed;
     }
 
-    size_t mb = 64u;
+    size_t max_mb = 128u;
+    size_t init_mb = 64u;
+    nursery_dynamic = 1;
     const char *mb_env = getenv("MLF_NURSERY_MB");
     if (mb_env && mb_env[0]) {
         long parsed = strtol(mb_env, NULL, 10);
-        if (parsed >= 1 && parsed <= 128) mb = (size_t)parsed;
-    } else {
-        /* Scale the default nursery proportionally (1/8 of the hard heap cap,
-         * matching 64 MiB / 512 MiB) only when the caller enforces an explicit
-         * maximum heap cap (GC_MAXIMUM_HEAP_SIZE or mlf_gc_set_max_heap_bytes).
-         * A startup size hint (GC_INITIAL_HEAP_SIZE alone) must not collapse
-         * the default 64 MiB nursery. */
-        size_t max_heap_bytes = old_max_heap_bytes;
-        if (max_heap_bytes > 0u && max_heap_bytes < 512u * 1024u * 1024u) {
-            size_t scaled_mb = max_heap_bytes / (8u * 1024u * 1024u);
-            if (scaled_mb < 1u) scaled_mb = 1u;
-            if (scaled_mb < mb) mb = scaled_mb;
+        if (parsed >= 1 && parsed <= 128) {
+            max_mb = (size_t)parsed;
+            init_mb = (size_t)parsed;
+            nursery_dynamic = 0;
         }
     }
-    size_t span = mb * 1024u * 1024u;
-    size_t alloc_size = span + nursery_os_page_size;
+    size_t max_blocks = (max_mb * 1024u * 1024u) >> nursery_block_shift;
+    size_t init_blocks = (init_mb * 1024u * 1024u) >> nursery_block_shift;
+    /* Unconditionally clamp BOTH default and explicit MLF_NURSERY_MB when a hard
+     * maximum heap cap (GC_MAXIMUM_HEAP_SIZE / mlf_gc_set_max_heap_bytes) is active,
+     * so nursery memory can never bypass the process heap ceiling. If the cap is
+     * too small for even a single OS page (< 2 * os_page_size), disable the nursery
+     * so allocations enforce the hard cap directly in Old-Gen. */
+    if (old_max_heap_bytes > 0u) {
+        size_t cap_blocks = nursery_cap_blocks_for_max_heap(old_max_heap_bytes);
+        if (cap_blocks == 0u) {
+            nursery_enabled = 0;
+            mlf_nursery_base = 0;
+            mlf_nursery_span = 0;
+            mlf_nursery_fast = (MlfNurseryFast){0};
+            nursery_alloc_block_limit = 0;
+            nursery_reserved_max_blocks = 0;
+            old_nursery_reserved_bytes = 0u;
+            return;
+        }
+        if (max_blocks > cap_blocks) max_blocks = cap_blocks;
+        if (init_blocks > max_blocks) init_blocks = max_blocks;
+    }
+    size_t max_span = max_blocks << nursery_block_shift;
+    size_t init_span = init_blocks << nursery_block_shift;
+    size_t alloc_size = max_span + nursery_os_page_size;
     void *raw_region = NULL;
 #if defined(_WIN32)
-    raw_region = VirtualAlloc(NULL, alloc_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    /* Reserve the full virtual range with zero commit charge; commit only [0..init_span)
+     * now and commit additional segments on demand in nursery_grow_to(). */
+    raw_region = VirtualAlloc(NULL, alloc_size, MEM_RESERVE, PAGE_NOACCESS);
 #else
-    raw_region = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(MAP_NORESERVE)
+    mmap_flags |= MAP_NORESERVE;
+#endif
+    raw_region = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
     if (raw_region == MAP_FAILED) raw_region = NULL;
 #endif
     if (!raw_region) fail("out of memory");
 
     uintptr_t aligned = ((uintptr_t)raw_region + (nursery_os_page_size - 1u)) &
                         ~(uintptr_t)(nursery_os_page_size - 1u);
+#if defined(_WIN32)
+    if (!VirtualAlloc((void *)aligned, init_span, MEM_COMMIT, PAGE_READWRITE)) {
+        (void)VirtualFree(raw_region, 0, MEM_RELEASE);
+        fail("out of memory");
+    }
+#endif
     mlf_nursery_base = aligned;
-    mlf_nursery_span = span;
-    nursery_block_count = span >> nursery_block_shift;
-    nursery_os_page_count = span / nursery_os_page_size;
+    mlf_nursery_span = init_span;
+    nursery_max_blocks = max_blocks;
+    nursery_reserved_max_blocks = max_blocks;
+    nursery_max_os_pages = max_span / nursery_os_page_size;
+    nursery_block_count = init_blocks;
+    nursery_alloc_block_limit = init_blocks;
+    nursery_os_page_count = init_span / nursery_os_page_size;
     nursery_tenured_blocks = 0;
-    nursery_tenured_cap = (tenure_max_mb * 1024u * 1024u) >> nursery_block_shift;
+    nursery_tenure_max_blocks = (tenure_max_mb * 1024u * 1024u) >> nursery_block_shift;
+    nursery_tenured_cap = nursery_tenure_max_blocks;
     if (nursery_tenured_cap > nursery_block_count / 4u)
         nursery_tenured_cap = nursery_block_count / 4u;
+    nursery_max_nonfree_block = 0;
+    old_nursery_reserved_bytes = init_span;
 
-    nursery_blocks = (NurseryBlock *)raw_malloc(nursery_block_count * sizeof(NurseryBlock));
-    nursery_block_state = (uint8_t *)raw_malloc(nursery_block_count);
-    nursery_page_protected = (uint8_t *)raw_malloc(nursery_os_page_count);
+    nursery_blocks = (NurseryBlock *)raw_malloc(nursery_max_blocks * sizeof(NurseryBlock));
+    nursery_block_state = (uint8_t *)raw_malloc(nursery_max_blocks);
+    nursery_page_protected = (uint8_t *)raw_malloc(nursery_max_os_pages);
     if (!nursery_blocks || !nursery_block_state || !nursery_page_protected) {
         raw_free(nursery_blocks);
         raw_free(nursery_block_state);
@@ -988,6 +1044,7 @@ static void nursery_init(void) {
         nursery_blocks = NULL;
         nursery_block_state = NULL;
         nursery_page_protected = NULL;
+        old_nursery_reserved_bytes = 0u;
 #if defined(_WIN32)
         (void)VirtualFree(raw_region, 0, MEM_RELEASE);
 #else
@@ -995,6 +1052,7 @@ static void nursery_init(void) {
 #endif
         fail("out of memory");
     }
+    /* Touch ONLY [0..init_blocks) so untouched virtual reserve stays unfaulted. */
     memset(nursery_blocks, 0, nursery_block_count * sizeof(NurseryBlock));
     memset(nursery_block_state, BLOCK_FREE, nursery_block_count);
     memset(nursery_page_protected, 0, nursery_os_page_count);
@@ -1011,6 +1069,86 @@ static void nursery_init(void) {
     nursery_next_free_scan = 0;
     nursery_bypass_remaining = 0;
     nursery_enabled = 1;
+}
+
+/* Monotonically expand the active nursery high-water mark from [0..nursery_block_count)
+ * up to target_blocks (<= nursery_max_blocks). Active blocks NEVER shrink so tenured/pinned
+ * block indices are always strictly < nursery_block_count. */
+static void nursery_grow_to(size_t target_blocks) {
+    if (target_blocks > nursery_max_blocks) target_blocks = nursery_max_blocks;
+    target_blocks = (target_blocks / nursery_blocks_per_page) * nursery_blocks_per_page;
+    if (old_max_heap_bytes > 0u) {
+        size_t cap_blocks = nursery_cap_blocks_for_max_heap(old_max_heap_bytes);
+        if (target_blocks > cap_blocks) target_blocks = cap_blocks;
+        size_t old_mapped = (size_t)old_stats.mapped_bytes;
+        if (old_mapped >= old_max_heap_bytes) return;
+        size_t rem_blocks = (old_max_heap_bytes - old_mapped) >> nursery_block_shift;
+        rem_blocks = (rem_blocks / nursery_blocks_per_page) * nursery_blocks_per_page;
+        if (target_blocks > rem_blocks) target_blocks = rem_blocks;
+    }
+    if (target_blocks <= nursery_block_count) return;
+    size_t old_blocks = nursery_block_count;
+    size_t new_span = target_blocks << nursery_block_shift;
+    size_t old_pages = nursery_os_page_count;
+    size_t new_pages = new_span / nursery_os_page_size;
+#if defined(_WIN32)
+    size_t old_span = mlf_nursery_span;
+    if (!VirtualAlloc((void *)(mlf_nursery_base + old_span), new_span - old_span,
+                      MEM_COMMIT, PAGE_READWRITE)) {
+        return;
+    }
+#endif
+    memset(&nursery_blocks[old_blocks], 0, (target_blocks - old_blocks) * sizeof(NurseryBlock));
+    memset(&nursery_block_state[old_blocks], BLOCK_FREE, target_blocks - old_blocks);
+    memset(&nursery_page_protected[old_pages], 0, new_pages - old_pages);
+    for (size_t i = old_blocks; i < target_blocks; ++i) {
+        char *bstart = (char *)(mlf_nursery_base + (i << nursery_block_shift));
+        nursery_blocks[i].start = bstart;
+        nursery_blocks[i].bump = bstart;
+        nursery_blocks[i].pin_streak = 0;
+        if (nursery_verify >= 1) memset(bstart, 0xDE, nursery_block_size);
+    }
+    nursery_block_count = target_blocks;
+    nursery_alloc_block_limit = target_blocks;
+    mlf_nursery_span = new_span;
+    nursery_os_page_count = new_pages;
+    old_nursery_reserved_bytes = new_span;
+    nursery_tenured_cap = nursery_tenure_max_blocks;
+    if (nursery_tenured_cap > nursery_block_count / 4u)
+        nursery_tenured_cap = nursery_block_count / 4u;
+    if (nursery_verify >= 2) {
+        for (size_t p = old_pages; p < new_pages; ++p) {
+            nursery_protect_os_page(p, 0);
+        }
+    }
+}
+
+static size_t nursery_maybe_grow(size_t free_blocks) {
+    if (!nursery_dynamic || nursery_block_count >= nursery_max_blocks) return free_blocks;
+    size_t cur_span = mlf_nursery_span;
+    size_t desired_span = cur_span;
+    size_t by_heap = (size_t)old_stats.mapped_bytes / 4u;
+    if (by_heap > desired_span) desired_span = by_heap;
+    size_t by_prom = (size_t)(nursery_stats.promoted_bytes / 2u);
+    if (by_prom > desired_span) desired_span = by_prom;
+    if (free_blocks < nursery_block_count / 2u && desired_span <= cur_span &&
+        cur_span <= SIZE_MAX / 2u) {
+        desired_span = cur_span * 2u;
+    }
+    if (desired_span <= cur_span) return free_blocks;
+    size_t next_blocks = nursery_block_count;
+    while (next_blocks < nursery_max_blocks &&
+           (next_blocks << nursery_block_shift) < desired_span) {
+        if (next_blocks > nursery_max_blocks / 2u) {
+            next_blocks = nursery_max_blocks;
+            break;
+        }
+        next_blocks *= 2u;
+    }
+    if (next_blocks > nursery_max_blocks) next_blocks = nursery_max_blocks;
+    size_t before = nursery_block_count;
+    nursery_grow_to(next_blocks);
+    return free_blocks + (nursery_block_count - before);
 }
 
 static inline void *nursery_promote_obj(size_t sz) {
@@ -1605,6 +1743,11 @@ static void nursery_verify_invariants(int allow_fresh_old_value) {
     }
     for (size_t b = 0; b < nursery_block_count; ++b) {
         uint8_t st = nursery_block_state[b];
+        if (!allow_fresh_old_value && b >= nursery_max_nonfree_block && st != BLOCK_FREE) {
+            fprintf(stderr, "MLF_GC_VERIFY FAIL: non-free block %zu >= max_nonfree %zu (state=%u)\n",
+                    b, nursery_max_nonfree_block, (unsigned)st);
+            abort();
+        }
         if (st != BLOCK_PINNED && st != BLOCK_TENURED) continue;
         NurseryBlock *blk = &nursery_blocks[b];
         for (size_t w = 0; w < nursery_words_per_block; ++w) {
@@ -1648,10 +1791,17 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     nursery_old_bytes_since_minor = 0;
     nursery_close_active_block();
 
+    /* Only blocks in [0..scan_limit) can be non-FREE: every block >= max(next_free_scan,
+     * max_nonfree_block) is guaranteed BLOCK_FREE. Eliminates O(nursery_block_count) empty
+     * scans on frequent BigInt/old-alloc flushes (e.g. pidigits). */
+    size_t scan_limit = (nursery_next_free_scan > nursery_max_nonfree_block)
+        ? nursery_next_free_scan : nursery_max_nonfree_block;
+    if (scan_limit > nursery_block_count) scan_limit = nursery_block_count;
+
     /* Transition transient PINNED blocks back to ACTIVE so stack scan re-evaluates pin status.
      * BLOCK_TENURED blocks are permanent and NEVER transitioned or moved. */
     size_t occupied_blocks = 0;
-    for (size_t i = 0; i < nursery_block_count; ++i) {
+    for (size_t i = 0; i < scan_limit; ++i) {
         if (nursery_block_state[i] == BLOCK_PINNED) nursery_block_state[i] = BLOCK_ACTIVE;
         if (nursery_block_state[i] == BLOCK_ACTIVE) ++occupied_blocks;
     }
@@ -1660,7 +1810,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     nursery_pin_stack();
 
     size_t pinned_blocks = 0;
-    for (size_t i = 0; i < nursery_block_count; ++i) {
+    for (size_t i = 0; i < scan_limit; ++i) {
         uint8_t st = nursery_block_state[i];
         if (st == BLOCK_PINNED) {
             NurseryBlock *b = &nursery_blocks[i];
@@ -1850,7 +2000,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     }
 
     /* 7. Pinned & Tenured Nursery blocks: exact object walk via start_bits */
-    for (size_t b = 0; b < nursery_block_count; ++b) {
+    for (size_t b = 0; b < scan_limit; ++b) {
         uint8_t st = nursery_block_state[b];
         if (st != BLOCK_PINNED && st != BLOCK_TENURED) continue;
         NurseryBlock *blk = &nursery_blocks[b];
@@ -1900,8 +2050,13 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     { FreshOldVec tmp = remset_fresh_old; remset_fresh_old = remset_fresh_old_next; remset_fresh_old_next = tmp; remset_fresh_old_next.count = 0; }
 
     /* 10. Reclaim all non-pinned EVACUATED blocks (+ 0xDE logical poison + OS-page PROT_NONE) */
-    size_t free_blocks = 0;
-    for (size_t i = 0; i < nursery_block_count; ++i) {
+    size_t alloc_limit = (nursery_alloc_block_limit < nursery_block_count)
+        ? nursery_alloc_block_limit : nursery_block_count;
+    size_t usable_scan = (scan_limit < alloc_limit) ? scan_limit : alloc_limit;
+    size_t free_in_scan = 0;
+    size_t free_in_usable = 0;
+    size_t new_max_nonfree = 0;
+    for (size_t i = 0; i < scan_limit; ++i) {
         if (nursery_block_state[i] == BLOCK_EVACUATED) {
             NurseryBlock *b = &nursery_blocks[i];
             b->bump = b->start;
@@ -1910,17 +2065,37 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
             memset(b->start_bits, 0, sizeof(b->start_bits));
             if (nursery_verify >= 1) memset(b->start, 0xDE, nursery_block_size);
         }
-        if (nursery_block_state[i] == BLOCK_FREE) ++free_blocks;
+        if (nursery_block_state[i] == BLOCK_FREE) {
+            ++free_in_scan;
+            if (i < usable_scan) ++free_in_usable;
+        } else {
+            new_max_nonfree = i + 1;
+        }
     }
+    nursery_max_nonfree_block = new_max_nonfree;
+    size_t free_blocks = (nursery_block_count - scan_limit) + free_in_scan;
+    size_t usable_free_blocks = (alloc_limit - usable_scan) + free_in_usable;
     if (nursery_verify >= 2) nursery_try_protect_free_pages();
     nursery_next_free_scan = 0;
 
-    /* If a deep non-tail C call stack pins >75% of nursery blocks (including
-     * 100% saturation where free_blocks == 0), amortize the O(pinned_blocks)
+    /* Dynamically grow the active nursery watermark before deciding on bypass
+     * (never grow when a post-init hard cap has tightened alloc_limit). */
+    if (alloc_limit == nursery_block_count) {
+        size_t before_grow = nursery_block_count;
+        free_blocks = nursery_maybe_grow(free_blocks);
+        if (nursery_block_count > before_grow) {
+            alloc_limit = nursery_block_count;
+            usable_free_blocks = free_blocks;
+        }
+    }
+
+    /* If a deep non-tail C call stack pins >75% of usable nursery blocks (including
+     * 100% saturation where usable_free_blocks == 0), amortize the O(pinned_blocks)
      * minor GC scan by temporarily routing allocations to Old-Gen for
-     * clamp(mlf_nursery_span / 4, 256 KiB, 16 MiB) bytes before retrying. */
-    if (free_blocks < nursery_block_count / 4u) {
-        size_t bypass = mlf_nursery_span / 4u;
+     * clamp(usable_span / 4, 256 KiB, 16 MiB) bytes before retrying. */
+    if (alloc_limit > 0u && usable_free_blocks < alloc_limit / 4u) {
+        size_t usable_span = alloc_limit << nursery_block_shift;
+        size_t bypass = usable_span / 4u;
         if (bypass < 256u * 1024u) bypass = 256u * 1024u;
         if (bypass > 16u * 1024u * 1024u) bypass = 16u * 1024u * 1024u;
         nursery_bypass_remaining = bypass;
@@ -2142,7 +2317,10 @@ static void old_trace_roots_hook(void) {
         if (nursery_active_idx != SIZE_MAX) {
             nursery_blocks[nursery_active_idx].bump = mlf_nursery_fast.cursor;
         }
-        for (size_t b = 0; b < nursery_block_count; ++b) {
+        size_t trace_limit = (nursery_next_free_scan > nursery_max_nonfree_block)
+            ? nursery_next_free_scan : nursery_max_nonfree_block;
+        if (trace_limit > nursery_block_count) trace_limit = nursery_block_count;
+        for (size_t b = 0; b < trace_limit; ++b) {
             uint8_t st = nursery_block_state[b];
             if (st != BLOCK_ACTIVE && st != BLOCK_PINNED && st != BLOCK_TENURED) continue;
             NurseryBlock *blk = &nursery_blocks[b];
@@ -2234,7 +2412,8 @@ static void old_verify_after_sweep_hook(void) {
 }
 
 static void old_pre_major_gc_hook(void) {
-    if (nursery_enabled && !nursery_in_gc && nursery_active_idx != SIZE_MAX) {
+    if (nursery_enabled && !nursery_in_gc &&
+        (nursery_active_idx != SIZE_MAX || nursery_next_free_scan > 0u)) {
         nursery_minor_gc_impl(1);
     }
 }
@@ -2311,10 +2490,54 @@ void mlf_gc_set_max_heap_bytes(size_t bytes) {
     if (old_initialized) {
         old_set_max_heap_bytes(bytes);
     }
+    if (nursery_initialized && nursery_enabled) {
+        if (bytes > 0u) {
+            size_t cap_blocks = nursery_cap_blocks_for_max_heap(bytes);
+            size_t old_mapped = (size_t)old_stats.mapped_bytes;
+            size_t new_limit = nursery_block_count;
+            /* If the tightened hard ceiling is already below the currently
+             * mapped/reserved heap (Old-Gen + active nursery), sync and close
+             * the active bump block (stopping both C and LLVM fast paths) and
+             * block acquiring new nursery blocks, while keeping
+             * nursery_block_count intact so existing live objects stay valid
+             * and fully scanned by GC / VERIFY=2. */
+            if (old_mapped >= bytes || old_nursery_reserved_bytes > bytes - old_mapped) {
+                new_limit = 0u;
+            }
+            if (new_limit < nursery_alloc_block_limit) {
+                nursery_close_active_block();
+                if (new_limit == 0u) nursery_bypass_remaining = 0u;
+            }
+            nursery_alloc_block_limit = new_limit;
+            size_t new_max = (cap_blocks < nursery_block_count) ? nursery_block_count : cap_blocks;
+            if (new_max > nursery_reserved_max_blocks) new_max = nursery_reserved_max_blocks;
+            nursery_max_blocks = new_max;
+        } else {
+            nursery_alloc_block_limit = nursery_block_count;
+            nursery_max_blocks = nursery_reserved_max_blocks;
+        }
+    }
 }
 
 static int nursery_acquire_block(size_t aligned) {
     nursery_close_active_block();
+    size_t alloc_limit = (nursery_alloc_block_limit < nursery_block_count)
+        ? nursery_alloc_block_limit : nursery_block_count;
+    if (MLF_UNLIKELY(alloc_limit == 0u)) {
+        if (old_would_exceed_max_heap(0u)) {
+            if (!old_in_gc && !old_in_nursery_gc) {
+                old_collect();
+            }
+            if (old_would_exceed_max_heap(0u)) {
+                old_oom("out of memory");
+            }
+        }
+        /* Total mapped+reserved heap is now within old_max_heap_bytes (either
+         * after an earlier explicit mlf_gc_collect() or the emergency GC above):
+         * restore nursery block admission. */
+        nursery_alloc_block_limit = nursery_block_count;
+        alloc_limit = nursery_block_count;
+    }
     if (MLF_UNLIKELY(nursery_bypass_remaining > 0)) {
         nursery_bypass_remaining = (nursery_bypass_remaining > aligned)
             ? (nursery_bypass_remaining - aligned) : 0;
@@ -2322,7 +2545,9 @@ static int nursery_acquire_block(size_t aligned) {
         return 0;
     }
     for (size_t pass = 0; pass < 2; ++pass) {
-        for (size_t i = nursery_next_free_scan; i < nursery_block_count; ++i) {
+        alloc_limit = (nursery_alloc_block_limit < nursery_block_count)
+            ? nursery_alloc_block_limit : nursery_block_count;
+        for (size_t i = nursery_next_free_scan; i < alloc_limit; ++i) {
             if (nursery_block_state[i] == BLOCK_FREE) {
                 NurseryBlock *b = &nursery_blocks[i];
                 nursery_ensure_block_writable(i);
@@ -2349,7 +2574,8 @@ static int nursery_acquire_block(size_t aligned) {
         }
     }
     {
-        size_t bypass = mlf_nursery_span / 4u;
+        size_t usable_span = alloc_limit << nursery_block_shift;
+        size_t bypass = usable_span / 4u;
         if (bypass < 256u * 1024u) bypass = 256u * 1024u;
         if (bypass > 16u * 1024u * 1024u) bypass = 16u * 1024u * 1024u;
         nursery_bypass_remaining = (bypass > aligned) ? (bypass - aligned) : 0;
