@@ -1003,6 +1003,22 @@ module Bootstrap.Surface where {
     SBoolLit True -> True;
     _ -> False
   };
+  -- A bare failure in the default arm cannot be a user-written case.
+  -- Keep this scoped match on a guard's success edge through resolution.
+  -- Its miss and every failed qualifier in the arm share the same exit.
+  guardMatch :: SExpr -> SPattern -> SExpr -> SExpr;
+  guardMatch source pat body =
+    SCase source [SAlternative pat body, SAlternative wild SGuardFail];
+  guardMatchParts :: SExpr -> Maybe ((,,) SExpr SPattern SExpr);
+  guardMatchParts expression = case expression of {
+    SCase source [SAlternative pat body, SAlternative (SDefaultPattern Nothing) SGuardFail] ->
+      case pat of {
+        SConstructorPattern _ [Just _] -> Just ((,,) source pat body);
+        SLocalConstructorPattern _ [Just _] -> Just ((,,) source pat body);
+        _ -> Nothing
+      };
+    _ -> Nothing
+  };
   hasGuardedRhs :: SExpr -> Bool;
   hasGuardedRhs expression = case expression of {
     SGuard _ _ _ -> True;
@@ -1022,7 +1038,9 @@ module Bootstrap.Surface where {
   };
   guardCanFail :: SExpr -> Bool;
   guardCanFail expression = case expression of {
-    SGuard cond _ fallback -> if isAlwaysTrueGuard cond then False else guardCanFail fallback;
+    SGuard cond body fallback ->
+      if isJust (guardMatchParts body) || not (isAlwaysTrueGuard cond)
+      then guardCanFail fallback else False;
     SGuardFail -> True;
     SLet _ _ body -> guardCanFail body;
     SLocalLet _ _ body -> guardCanFail body;
@@ -1042,8 +1060,8 @@ module Bootstrap.Surface where {
     let {
       go = lowerWithNewtypes newtypes env;
       goGuard = lowerGuardRhsWithNewtypes newtypes env;
-      -- Commas nest guards directly on the success edge. Combine their
-      -- tests before matrix compilation so the branch has one fallback.
+      -- Fold adjacent Boolean tests up to the next match. A match starts
+      -- a new scope for the remaining qualifiers and the result.
       -- Only a known True can be dropped. False must still typecheck its tail.
       goBranch cond body = do {
         c <- go cond;
@@ -1052,7 +1070,25 @@ module Bootstrap.Surface where {
             (,) rest result <- goBranch next rhs;
             freshPure ((,) (if isAlwaysTrueGuard c then rest else choose c rest (SBoolLit False)) result)
           };
-          _ -> fmap ((,) c) (go body)
+          _ -> case guardMatchParts body of {
+            Nothing -> fmap ((,) c) (go body);
+            Just ((,,) source pat success) -> do {
+              -- This subset requires a refutable one-field constructor.
+              -- Consult the resolved declaration before creating a strict case.
+              case constructor pat of {
+                Just ((,) name _) -> do {
+                  owners <- freshLift (D.alternativeOwners env [(,) (Just name) 1]);
+                  when (isNewtypePattern newtypes pat ||
+                        any (\d -> length (D.datatypeConstructors d) < 2) owners)
+                    (freshFail ("pattern guard requires a refutable data constructor: " ++ name))
+                };
+                Nothing -> freshFail "invalid constructor in pattern guard"
+              };
+              value <- go source;
+              k <- goGuard success;
+              freshPure ((,) c (guardMatch value pat k))
+            }
+          }
         }
       }
     } in
@@ -1102,16 +1138,28 @@ module Bootstrap.Surface where {
     };
   resolveGuardRhs :: Maybe SExpr -> SExpr -> Fresh SExpr;
   resolveGuardRhs fallbackExpr expression = case expression of {
-    SGuard cond body next ->
-      if isAlwaysTrueGuard cond
-      then case next of {
-             SGuardFail -> freshPure body;
-             _ -> freshFail "unreachable guard branch"
-           }
-      else do {
-             rest <- resolveGuardRhs fallbackExpr next;
-             freshPure (choose cond body rest)
-           };
+    SGuard cond body next -> case guardMatchParts body of {
+      Just ((,,) source pat success) -> do {
+        -- Bind the next branch once outside the pattern. Even a True
+        -- prefix cannot make the match exhaustive.
+        rest <- resolveGuardRhs fallbackExpr next;
+        name <- freshName "guardNext";
+        let { miss = SVar name };
+        hit <- resolveGuardRhs (Just miss) success;
+        let { matched = SCase source [SAlternative pat hit, SAlternative wild miss] };
+        freshPure (SLet name rest (if isAlwaysTrueGuard cond then matched else choose cond matched miss))
+      };
+      Nothing ->
+        if isAlwaysTrueGuard cond
+        then case next of {
+               SGuardFail -> freshPure body;
+               _ -> freshFail "unreachable guard branch"
+             }
+        else do {
+               rest <- resolveGuardRhs fallbackExpr next;
+               freshPure (choose cond body rest)
+             }
+    };
     SGuardFail ->
       case fallbackExpr of {
         Just failRef -> freshPure failRef;
@@ -1138,7 +1186,12 @@ module Bootstrap.Surface where {
   };
   mapGuardLeaves :: (SExpr -> SExpr) -> SExpr -> SExpr;
   mapGuardLeaves f expression = case expression of {
-    SGuard cond body fallback -> SGuard cond (f body) (mapGuardLeaves f fallback);
+    SGuard cond body fallback -> let {
+      hit = case guardMatchParts body of {
+        Just ((,,) source pat success) -> guardMatch source pat (mapGuardLeaves f success);
+        Nothing -> f body
+      }
+    } in SGuard cond hit (mapGuardLeaves f fallback);
     SGuardFail -> SGuardFail;
     SLet n rhs body -> SLet n rhs (mapGuardLeaves f body);
     SLocalLet binder rhs body -> SLocalLet binder rhs (mapGuardLeaves f body);

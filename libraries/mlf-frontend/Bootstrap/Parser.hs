@@ -1386,22 +1386,37 @@ module Bootstrap.Parser where {
       (:) ((,) (Just condition) body) rest ->
         mapEither (conditional condition body) (guarded rest)
     };
-  -- Each comma adds a guard on the success path, so Module and Standalone
-  -- resolve otherwise in every condition. Only the outer guard links to
-  -- the next branch. Surface combines the tests after name resolution.
-  mlfGuardBranch :: String -> Parser ((,) SExpr SExpr);
+  -- Match the surface tokens before pattern normalization. In particular,
+  -- C x without an arrow is still an expression, and (C x) is not a head.
+  mlfGuardPattern :: Parser SPattern;
+  mlfGuardPattern = do {
+    con <- upperIdentifier;
+    name <- lowerIdentifier;
+    pToken "<-";
+    pPure (constructorPattern (sharedSourceName con) [SDefaultPattern (Just name)])
+  };
+  mlfGuardQualifier :: Parser (SExpr -> SExpr -> SExpr);
+  mlfGuardQualifier =
+    pChoice (do {
+      pat <- pTry mlfGuardPattern;
+      source <- expr;
+      pPure (\body -> SGuard (SBoolLit True) (Surface.guardMatch source pat body))
+    }) (pMap SGuard expr);
+  -- Commas extend only the success path. The first qualifier owns the
+  -- next branch, outside all the bindings introduced by this branch.
+  mlfGuardBranch :: String -> Parser (SExpr -> SExpr);
   mlfGuardBranch delimiter =
     do {
       pToken "|";
-      condition <- expr;
-      more <- pMany (pThen (pToken ",") expr);
+      first <- mlfGuardQualifier;
+      more <- pMany (pThen (pToken ",") mlfGuardQualifier);
       pSatisfy (eqString delimiter) (delimiter ++ " after guard condition");
       body <- expr;
-      pPure ((,) condition (foldr (\c rest -> SGuard c rest SGuardFail) body more))
+      pPure (first (foldr (\qualifier rest -> qualifier rest SGuardFail) body more))
     };
   mlfGuardedBranches :: String -> Parser SExpr;
   mlfGuardedBranches delimiter =
-    pMap (foldr (\((,) condition body) rest -> SGuard condition body rest) SGuardFail)
+    pMap (foldr (\branch rest -> branch rest) SGuardFail)
       (pSome (mlfGuardBranch delimiter));
   letExpr :: Parser SExpr;
   letExpr =

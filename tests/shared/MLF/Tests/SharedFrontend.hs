@@ -3745,6 +3745,83 @@ module MLF.Tests.SharedFrontend where {
        isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nf x | x, true = 1 | otherwise = 0") &&
        isLeft (P.parseModule "Default.emlf" "f x | x, true = 1 | otherwise = 0"));
 
+    -- Refutable unary constructor pattern guards in mlf-haskell-v1 (A06).
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "extract x\n",
+        "  | Just y <- x, y > 10 = y\n",
+        "  | Just y <- x = y + 30\n",
+        "  | otherwise = 0\n",
+        "extract (Just 12) + extract (Just 0) + extract Nothing"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "pick x = case x of\n",
+        "  v | v > 0, Just y <- Just (v + 1), y > 40 -> y\n",
+        "    | otherwise -> 0\n",
+        "pick 41 + pick 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "data Either a b = Left a | Right b\n",
+        "chain x\n",
+        "  | Left e <- x, Just y <- e = y\n",
+        "  | Right n <- x = n\n",
+        "  | otherwise = 99\n",
+        "chain (Left (Just 40)) + chain (Right 2) + (chain (Left Nothing) - 99)"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "skip x\n",
+        "  | False, Just y <- panic \"skipped pattern guard\" = y\n",
+        "  | otherwise = 42\n",
+        "skip 0"
+      ])
+      42;
+    mlfScriptInt
+      (concatStrings [
+        "data Maybe a = Nothing | Just a\n",
+        "scoped x\n",
+        "  | Just y <- x, y == 0 = 1\n",
+        "  | otherwise = 42\n",
+        "scoped (Just 5)"
+      ])
+      42;
+    expectFail "True prefix before refutable pattern guard is not exhaustive"
+      ImplicitPrelude
+      "data Maybe a = Nothing | Just a\nf x | True, Just y <- x = y\nf (Just 1)"
+      Inference "non-exhaustive patterns";
+    expectFail "irrefutable single-constructor data rejected in pattern guard"
+      ImplicitPrelude
+      "data Box a = Box a\nf x | Box y <- x = y\nf _ = 0\nf (Box 1)"
+      Inference "pattern guard requires a refutable data constructor: Box";
+    expectFail "newtype constructor rejected in pattern guard"
+      ImplicitPrelude
+      "newtype Wrap a = Wrap a\nf x | Wrap y <- x = y\nf _ = 0\nf (Wrap 1)"
+      Inference "pattern guard requires a refutable data constructor: Wrap";
+    expectFail "pattern guard binder does not leak to subsequent guard branch"
+      ImplicitPrelude
+      "data Maybe a = Nothing | Just a\nf x | Just y <- x, False = y | otherwise = y\nf (Just 1)"
+      ModuleResolution "";
+    check "non-unary or wrapped constructor patterns remain rejected in pattern guards"
+      (all (\s -> isLeft (mlfParse s)) [
+        "f x | (Just y) <- x = y",
+        "f x | Nothing <- x = 0",
+        "f x | Pair a b <- x = a",
+        "f x | Just (Just y) <- x = y",
+        "f x | Just _ <- x = 1"]);
+    check "pattern guards stay out of shared, legacy and unmarked source"
+      (reject "f x | Just y <- x = y | otherwise = 0" &&
+       isLeft (P.parseModule "Legacy.emlf" "-- mlf:syntax legacy-emlf-v1\nf x | Just y <- x = y | otherwise = 0") &&
+       isLeft (P.parseModule "Default.emlf" "f x | Just y <- x = y | otherwise = 0"));
+
     -- Shared & legacy syntax boundaries remain intact
     check "shared syntax still rejects guarded equations and legacy keeps parse-time otherwise rule"
       (reject "f x | x > 0 = 1 | otherwise = 2\nmain = f 1" &&
