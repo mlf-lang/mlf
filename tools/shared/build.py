@@ -45,7 +45,7 @@ def executable_link_flags(name, optimization):
     # Keep cold crate plans within the process memory budget during inference.
     if name == 'emlf':
         # The Darwin RTS joins its sleeping ticker at process exit.
-        settings = '-F2 -A32m'
+        settings = '-F2 -A8m'
         if sys.platform == 'darwin':
             settings += ' -V0.002'
         flags = [*LINK_FLAGS, '-with-rtsopts=' + settings]
