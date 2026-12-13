@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and run standalone C runtime ABI, GC_DEBUG, and ASan/UBSan suites."""
+"""Compile and run standalone C runtime ABI, MLF_GC_VERIFY=2, and ASan/UBSan suites."""
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -27,8 +27,7 @@ RUNTIME_SPLIT_FILES = (
 PROFILES = {
     "compact": ["-O2"],
     "o0": ["-O0"],
-    "debug": ["-O2", "-DGC_DEBUG"],
-    "debug-replacement": ["-O2", "-DGC_DEBUG_REPLACEMENT"],
+    "verify": ["-O2"],
     "audit": ["-O2", "-DMLF_ALLOCATION_AUDIT"],
     "asan-ubsan": [
         "-O1",
@@ -200,9 +199,7 @@ def sha256_file(path):
 def resolve_native_flags():
     cflags = []
     libs = []
-    gc_prefix = os.environ.get("MLF_GC_PREFIX", "").strip()
     pkg_config = shutil.which("pkg-config")
-    pkgs = ["gmp"] if gc_prefix else ["bdw-gc", "gmp"]
 
     def pkg_query(flag, names):
         if not pkg_config:
@@ -212,24 +209,18 @@ def resolve_native_flags():
             return shlex.split(res.stdout)
         return None
 
-    pc_cflags = pkg_query("--cflags", pkgs)
-    pc_libs = pkg_query("--libs", pkgs)
+    pc_cflags = pkg_query("--cflags", ["gmp"])
+    pc_libs = pkg_query("--libs", ["gmp"])
     if pc_cflags is not None and pc_libs is not None:
         cflags.extend(pc_cflags)
         libs.extend(pc_libs)
     elif platform.system() == "Darwin":
-        for formula, libname in ([("gmp", "gmp")] if gc_prefix else [("bdw-gc", "gc"), ("gmp", "gmp")]):
-            prefix = subprocess.check_output(["brew", "--prefix", formula], text=True).strip()
-            cflags.append(f"-I{prefix}/include")
-            libs.extend([f"-L{prefix}/lib", f"-l{libname}"])
+        prefix = subprocess.check_output(["brew", "--prefix", "gmp"], text=True).strip()
+        cflags.append(f"-I{prefix}/include")
+        libs.extend([f"-L{prefix}/lib", "-lgmp"])
     else:
-        raise RuntimeError("pkg-config could not resolve bdw-gc and gmp flags")
+        raise RuntimeError("pkg-config could not resolve gmp flags")
 
-    if gc_prefix:
-        cflags.append(f"-I{gc_prefix}/include")
-        libs.append(f"{gc_prefix}/lib/libgc.a")
-        if platform.system() == "Linux":
-            libs.append("-ldl")
     libs.append("-lm")
     return cflags, libs
 
@@ -242,9 +233,11 @@ def sanitize_env(profile, overrides=None, strip_gc=False):
         for key in list(env):
             if key.startswith("GC_"):
                 env.pop(key, None)
+    if profile == "verify":
+        env["MLF_GC_VERIFY"] = "2"
     if profile == "asan-ubsan":
-        # Conservative BDWGC stack scanning is incompatible with ASan fake stacks
-        # and LSan; keep ASan heap/stack/global bounds + full UBSan active.
+        # Keep ASan heap/stack/global bounds + full UBSan active; LSan is
+        # exercised explicitly in run_oldgen_case.
         env["ASAN_OPTIONS"] = "detect_leaks=0:detect_stack_use_after_return=0:allow_user_segv_handler=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     if overrides:
@@ -371,7 +364,7 @@ def run_allocation_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
             raise AssertionError(f"runtime_allocation {mode} {overrides} bounds mismatch: {data}")
         checks += 1
 
-    for profile, retention_modes in [("compact", ("success", "no-interior", "incremental")), ("debug", ("success", "no-interior"))]:
+    for profile, retention_modes in [("compact", ("success", "no-interior", "incremental")), ("verify", ("success", "no-interior"))]:
         binary = compact_bin if profile == "compact" else link_test(
             clang, "tests/native/runtime_allocation.c", profile, runtime_objs[profile], out_dir, dep_cflags, dep_libs
         )
@@ -535,12 +528,12 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
                     raise AssertionError(f"runtime_oldgen {flag} GC_PRINT_STATS parse failed: {parsed} {sres.stderr!r}")
                 checks += 1
 
-    # 2. Full runtime_nursery under MLF_OLDGEN=0 rollback & GC_PRINT_STATS=1 contract
+    # 2. Full runtime_nursery under self-hosted oldgen & GC_PRINT_STATS=1 contract
     nursery_bin = link_test(clang, "tests/native/runtime_nursery.c", "compact", runtime_objs["compact"], out_dir, dep_cflags, dep_libs, prefix="oldgen_")
     expected_out = "runtime nursery: evacuation, write barriers, tenured blocks and inline bump passed\n"
     for overrides in (
-        {"MLF_OLDGEN": "0", "MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
-        {"MLF_OLDGEN": "0", "MLF_NURSERY": "0"},
+        {"MLF_NURSERY_MB": "1", "MLF_NURSERY_BLOCK_KB": "2", "MLF_GC_VERIFY": "2"},
+        {"MLF_NURSERY": "0", "MLF_GC_VERIFY": "2"},
     ):
         run_probe(nursery_bin, [], "compact", expected_code=0, expected_out=expected_out, expected_err="", overrides=overrides)
         checks += 1
@@ -549,7 +542,7 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
         [str(nursery_bin)],
         capture_output=True,
         text=True,
-        env=sanitize_env("compact", overrides={"MLF_OLDGEN": "1", "GC_PRINT_STATS": "1"}, strip_gc=True),
+        env=sanitize_env("compact", overrides={"GC_PRINT_STATS": "1"}, strip_gc=True),
         timeout=120,
     )
     if stats_res.returncode != 0 or stats_res.stdout != expected_out:
@@ -558,13 +551,12 @@ def run_oldgen_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
     if not parsed or parsed["collection_count"] < 1:
         raise AssertionError(f"runtime_nursery GC_PRINT_STATS parse failed: {parsed} {stats_res.stderr!r}")
     if "Initiating full world-stop collection" in stats_res.stderr:
-        raise AssertionError(f"unexpected BDWGC output under MLF_OLDGEN=1: {stats_res.stderr!r}")
+        raise AssertionError(f"unexpected BDWGC output: {stats_res.stderr!r}")
     checks += 1
 
     # 3. 100k BIG_INTEGER + 2k SMALL_INT_TABLE->INT_TABLE finalizer LSan 0-leak stress
     asan_nursery = link_test(clang, "tests/native/runtime_nursery.c", "asan-ubsan", runtime_objs["asan-ubsan"], out_dir, dep_cflags, dep_libs, prefix="oldgen_")
     leak_env = sanitize_env("asan-ubsan", overrides={
-        "MLF_OLDGEN": "1",
         "MLF_NURSERY": "0",
         "MLF_OLDGEN_LEAK_TEST": "1",
     }, strip_gc=True)
@@ -601,7 +593,7 @@ def run_nursery_case(clang, out_dir, dep_cflags, dep_libs, runtime_objs):
         run_probe(compact_bin, [], "compact", expected_code=0, expected_out=expected_out, expected_err="", overrides=overrides)
         checks += 1
 
-    for profile in ("o0", "debug", "debug-replacement", "audit"):
+    for profile in ("o0", "verify", "audit"):
         binary = link_test(clang, "tests/native/runtime_nursery.c", profile, runtime_objs[profile], out_dir, dep_cflags, dep_libs)
         run_probe(
             binary,
@@ -708,7 +700,26 @@ def run_split_archives_case(clang, out_dir, dep_cflags, dep_libs):
             raise RuntimeError(f"failed to link {bin_path.name} ({profile}):\n{res.stderr}")
         return bin_path
 
-    for profile in ("compact", "debug", "asan-ubsan"):
+    nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
+
+    def assert_no_bdwgc_symbols(obj_path):
+        if not nm_bin:
+            return
+        res = subprocess.run([nm_bin, "-u", str(obj_path)], capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise RuntimeError(f"nm -u failed on {obj_path}: {res.stderr}")
+        bad = []
+        for raw_line in res.stdout.splitlines():
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            sym = parts[-1]
+            if sym.startswith(("GC_", "_GC_")):
+                bad.append(sym)
+        if bad:
+            raise AssertionError(f"unexpected BDWGC symbol(s) in {obj_path.name}: {bad}")
+
+    for profile in ("compact", "verify", "asan-ubsan"):
         pdir = split_dir / profile
         pdir.mkdir(parents=True, exist_ok=True)
         core_o = compile_obj("runtime/mlf_runtime_core.c", pdir / "core.o", profile)
@@ -720,6 +731,10 @@ def run_split_archives_case(clang, out_dir, dep_cflags, dep_libs):
         )
         sup_o = compile_obj("runtime/mlf_process_supervisor.c", pdir / "supervisor.o", profile)
         stub_o = compile_obj("runtime/mlf_runtime_sys_stub.c", pdir / "sys_stub.o", profile)
+        if profile == "compact":
+            for obj in (core_o, sys_o, sup_o, stub_o):
+                assert_no_bdwgc_symbols(obj)
+            checks += 1
 
         core_a = make_archive(pdir / "libmlf_runtime_core.a", [core_o])
         sys_a = make_archive(pdir / "libmlf_runtime_sys.a", [sys_o, sup_o])
@@ -855,7 +870,7 @@ CASES = [
     (
         "native-runtime/static-roots",
         "tests/native/runtime_static_roots.c",
-        ("compact", "o0", "debug", "debug-replacement", "audit", "asan-ubsan"),
+        ("compact", "o0", "verify", "audit", "asan-ubsan"),
         ("",),
         "runtime static roots: mlf_register_roots and env==NULL closures passed\n",
         [],
@@ -863,7 +878,7 @@ CASES = [
     (
         "native-runtime/multi-apply",
         "tests/native/runtime_multi_apply.c",
-        ("compact", "o0", "debug", "audit", "asan-ubsan"),
+        ("compact", "o0", "verify", "audit", "asan-ubsan"),
         ("success",),
         "runtime multi-apply: CLOSURE_MULTI and register mlf_apply1..4 passed\n",
         MULTI_APPLY_ERRORS,
@@ -871,7 +886,7 @@ CASES = [
     (
         "native-runtime/direct-prim-ctor",
         "tests/native/runtime_s1_direct_prim_ctor.c",
-        ("compact", "o0", "debug", "audit", "asan-ubsan"),
+        ("compact", "o0", "verify", "audit", "asan-ubsan"),
         ("success",),
         "runtime s1 direct prim/ctor: all checks passed\n",
         DIRECT_PRIM_CTOR_ERRORS,
@@ -879,7 +894,7 @@ CASES = [
     (
         "native-runtime/values",
         "tests/native/runtime_values.c",
-        ("compact", "debug", "audit", "asan-ubsan"),
+        ("compact", "verify", "audit", "asan-ubsan"),
         ("success", "no-interior"),
         "runtime values: sharing, lazy fields, recursive data, and spill boundaries passed\n",
         VALUE_ERRORS,
@@ -887,7 +902,7 @@ CASES = [
     (
         "native-runtime/st",
         "tests/native/runtime_st.c",
-        ("compact", "debug", "asan-ubsan"),
+        ("compact", "verify", "asan-ubsan"),
         ("success",),
         "runtime ST: laziness, snapshots, repetition, nesting, WHNF, and GC passed\n",
         ST_ERRORS,
@@ -895,7 +910,7 @@ CASES = [
     (
         "native-runtime/allocation",
         "tests/native/runtime_allocation.c",
-        ("compact", "debug", "asan-ubsan"),
+        ("compact", "verify", "asan-ubsan"),
         None,
         None,
         None,
@@ -903,7 +918,7 @@ CASES = [
     (
         "native-runtime/nursery",
         "tests/native/runtime_nursery.c",
-        ("compact", "o0", "debug", "debug-replacement", "audit", "asan-ubsan"),
+        ("compact", "o0", "verify", "audit", "asan-ubsan"),
         None,
         None,
         None,
@@ -919,7 +934,7 @@ CASES = [
     (
         "native-runtime/byte-array-equal",
         "tests/native/runtime_byte_array_equal.c",
-        ("compact", "debug", "asan-ubsan"),
+        ("compact", "verify", "asan-ubsan"),
         ("success", "no-interior"),
         "runtime byte-array equality: 36 dynamic/saturated ABI, IO demand, exact-byte and GC cases passed\n",
         BYTE_ARRAY_EQUAL_ERRORS,
@@ -927,7 +942,7 @@ CASES = [
     (
         "native-runtime/utf8-length",
         "tests/native/runtime_utf8_length.c",
-        ("compact", "debug", "asan-ubsan"),
+        ("compact", "verify", "asan-ubsan"),
         ("success", "no-interior"),
         "runtime UTF-8 length: values, validation cache, ABI, demand and GC passed\n",
         UTF8_LENGTH_ERRORS,
@@ -935,7 +950,7 @@ CASES = [
     (
         "native-runtime/string-concat",
         "tests/native/runtime_string_concat.c",
-        ("compact", "debug", "asan-ubsan"),
+        ("compact", "verify", "asan-ubsan"),
         ("success", "no-interior"),
         "runtime concat: bytes, scalar indices, sharing, order, ABI, and GC passed\n",
         STRING_CONCAT_ERRORS,
@@ -943,7 +958,7 @@ CASES = [
     (
         "native-runtime/string-fields",
         "tests/native/runtime_string_fields.c",
-        ("compact", "debug", "asan-ubsan"),
+        ("compact", "verify", "asan-ubsan"),
         ("success", "no-interior"),
         "runtime fields: bytes, scalar indices, sharing, order, ABI, and GC passed\n",
         STRING_FIELDS_ERRORS,
@@ -951,7 +966,7 @@ CASES = [
     (
         "native-runtime/split-archives",
         "tests/native/runtime_split_archives.c",
-        ("compact", "debug", "asan-ubsan"),
+        ("compact", "verify", "asan-ubsan"),
         None,
         None,
         None,

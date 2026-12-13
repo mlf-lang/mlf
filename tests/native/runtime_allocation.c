@@ -4,8 +4,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <gc/gc.h>
-#include <gc/gc_mark.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TEST_KEEP_ALIVE(x) __asm__ volatile("" : : "g"(x) : "memory")
+#else
+#define TEST_KEEP_ALIVE(x) do { volatile uintptr_t _ka = (uintptr_t)(x); (void)_ka; } while (0)
+#endif
 
 static unsigned calls;
 enum { ZERO_ENVIRONMENT_ROUNDS = 100 };
@@ -112,12 +116,12 @@ __attribute__((noinline)) static void churn(void) {
         check_empty_slots(env, count);
         if (count) mlf_env_set(env, count - 1, mlf_integer("91"));
     }
-    GC_reachable_here(scratch);
+    TEST_KEEP_ALIVE(scratch);
 }
 
 static size_t check_retention(void) {
     if (mlf_nursery_span != 0) mlf_register_roots(&escaped_owner, &escaped_owner + 1);
-    else if (mlf_gc_is_oldgen_active()) mlf_register_roots(&escaped_fields, &escaped_fields + 1);
+    else mlf_register_roots(&escaped_fields, &escaped_fields + 1);
     escaped_fields = escape_environment();
     uint64_t collections = mlf_gc_major_count();
     churn();
@@ -134,8 +138,8 @@ static size_t check_retention(void) {
     escaped_fields = NULL;
     mlf_gc_collect();
     mlf_gc_collect();
-    size_t retained = mlf_gc_is_oldgen_active() ? mlf_gc_live_bytes() : (GC_get_heap_size() - GC_get_free_bytes());
-    size_t heap_bytes = mlf_gc_is_oldgen_active() ? mlf_gc_mapped_bytes() : GC_get_heap_size();
+    size_t retained = mlf_gc_live_bytes();
+    size_t heap_bytes = mlf_gc_mapped_bytes();
     require(retained < 4 * 1024 * 1024, "allocator retains discarded allocation history");
     require(heap_bytes <= 8 * 1024 * 1024, "allocator bypassed the heap limit");
     return retained;
@@ -144,31 +148,6 @@ static size_t check_retention(void) {
 static MlfValue *volatile ctor2_root;
 static void *volatile disp24_root;
 static void *volatile disp32_root;
-
-static void **alloc_weak(void *obj) {
-    void **slot = GC_MALLOC_ATOMIC(sizeof(void *));
-    require(slot != NULL, "weak link allocation failed");
-    *slot = obj;
-    require(GC_GENERAL_REGISTER_DISAPPEARING_LINK(slot, GC_base(obj)) == GC_SUCCESS,
-            "register disappearing link failed");
-    return slot;
-}
-
-__attribute__((noinline)) static void **install_ctor2_last_word(void) {
-    MlfValue *leaf = mlf_string("last-word-survivor", 18);
-    void **weak = alloc_weak(leaf);
-    ctor2_root = mlf_constructor2(13, mlf_integer("1"), leaf);
-    return weak;
-}
-
-__attribute__((noinline)) static void install_displaced_roots(void ***w24, void ***w32) {
-    MlfValue *a = mlf_constructor_new(17, 4);
-    MlfValue *b = mlf_constructor_new(18, 4);
-    *w24 = alloc_weak(a);
-    *w32 = alloc_weak(b);
-    disp24_root = (unsigned char *)base_of(a) + 24;
-    disp32_root = (unsigned char *)base_of(b) + 32;
-}
 
 __attribute__((noinline)) static void clobber_stack(void) {
     volatile unsigned char buf[2048];
@@ -184,22 +163,8 @@ static MlfValue *capture_arg_cb(MlfEnv *env, MlfValue *arg) {
 }
 
 __attribute__((noinline)) static void install_gc_args(void) {
-    if (mlf_gc_is_oldgen_active()) {
-        char **vec = (char **)malloc(2 * sizeof(char *));
-        char *buf = (char *)malloc(32);
-        require(vec != NULL && buf != NULL, "gc argv allocation failed");
-        memcpy(buf, "xxxxxhello-arg", 15);
-        vec[0] = "prog";
-        vec[1] = buf + 5;
-        mlf_set_args(2, vec);
-        memset(buf, 'Z', 15);
-        vec[1] = "clobbered";
-        free(buf);
-        free(vec);
-        return;
-    }
-    char **vec = GC_MALLOC(2 * sizeof(char *));
-    char *buf = GC_MALLOC_ATOMIC(32);
+    char **vec = (char **)malloc(2 * sizeof(char *));
+    char *buf = (char *)malloc(32);
     require(vec != NULL && buf != NULL, "gc argv allocation failed");
     memcpy(buf, "xxxxxhello-arg", 15);
     vec[0] = "prog";
@@ -207,129 +172,59 @@ __attribute__((noinline)) static void install_gc_args(void) {
     mlf_set_args(2, vec);
     memset(buf, 'Z', 15);
     vec[1] = "clobbered";
+    free(buf);
+    free(vec);
 }
 #endif
 
 static void check_granules_and_atomic(int expect_no_interior) {
     if (expect_no_interior && !getenv("GC_ALL_INTERIOR_POINTERS")) {
-        if (!mlf_gc_is_oldgen_active()) {
-            require(GC_get_all_interior_pointers() == 0,
-                    "runtime should disable arbitrary interior pointers by default");
-#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT) && !defined(MLF_ALLOCATION_AUDIT)
-            MlfValue *s = mlf_string("short", 5);
-            MlfValue *d = mlf_double(3.5);
-            MlfValue *bi = mlf_integer("9223372036854775807");
-            MlfValue *c2 = mlf_constructor2(11, s, d);
-            void *ca2 = mlf_constructor_allocate(11, 2);
-            void *ca3 = mlf_constructor_allocate(12, 3);
-            MlfEnv *e0 = mlf_env_new(0);
-            MlfEnv *e1 = mlf_env_new(1);
-            MlfEnv *e3 = mlf_env_new(3);
-            int atomic_kind = GC_get_kind_and_size(GC_MALLOC_ATOMIC(32), NULL);
-            int traced_kind = GC_get_kind_and_size(GC_MALLOC(32), NULL);
-            require(atomic_kind != traced_kind, "collector atomic and traced kinds should differ");
-            require(GC_size(base_of(d)) == 32, "DOUBLE should fit in a 32-byte atomic granule");
-            require(GC_get_kind_and_size(base_of(d), NULL) == atomic_kind, "DOUBLE should use atomic heap");
-            require(GC_size(base_of(bi)) == 32, "boxed Int should fit in a 32-byte atomic granule");
-            require(GC_get_kind_and_size(base_of(bi), NULL) == atomic_kind, "boxed Int should use atomic heap");
-            require(GC_base(e0) == NULL, "empty environment should not heap-allocate");
-            if (mlf_nursery_span == 0) {
-                require(GC_size(base_of(s)) == 32, "STRING header should fit in a 32-byte granule");
-                require(GC_get_kind_and_size(base_of(s), NULL) == traced_kind, "STRING header should stay traced");
-                require(GC_size(base_of(c2)) == 32, "CONSTRUCTOR_2 should fit in a 32-byte granule");
-                require(GC_get_kind_and_size(base_of(c2), NULL) == traced_kind, "CONSTRUCTOR_2 should stay traced");
-                require(GC_size(ca2) == 32, "compact 2-field constructor should fit in 32 bytes");
-                require(GC_size(ca3) == 48, "compact 3-field constructor should fit in 48 bytes");
-                require(GC_size(e1) == 16, "1-slot environment should fit in a 16-byte granule");
-                require(GC_get_kind_and_size(e1, NULL) == traced_kind, "MlfEnv should stay traced");
-                require(GC_size(e3) == 32, "3-slot environment should fit in a 32-byte granule");
-            } else {
-                require(((uintptr_t)base_of(s) - mlf_nursery_base) < mlf_nursery_span, "STRING header should allocate in nursery");
-                require(((uintptr_t)base_of(c2) - mlf_nursery_base) < mlf_nursery_span, "CONSTRUCTOR_2 should allocate in nursery");
-                require(((uintptr_t)ca2 - mlf_nursery_base) < mlf_nursery_span, "compact 2-field constructor should allocate in nursery");
-                require(((uintptr_t)ca3 - mlf_nursery_base) < mlf_nursery_span, "compact 3-field constructor should allocate in nursery");
-                require(((uintptr_t)e1 - mlf_nursery_base) < mlf_nursery_span, "1-slot environment should allocate in nursery");
-                require(((uintptr_t)e3 - mlf_nursery_base) < mlf_nursery_span, "3-slot environment should allocate in nursery");
-            }
-#endif
-            if (mlf_nursery_span == 0) {
-                /* Verify the final word of a 32-byte CONSTRUCTOR_2 is still traced,
-                 * and that releasing the root allows collection (negative control). */
-                void **weak_leaf = install_ctor2_last_word();
-                clobber_stack();
-                mlf_gc_collect();
-                mlf_gc_collect();
-                require(*weak_leaf != NULL, "32-byte constructor last word was collected while live");
-                require(mlf_field(ctor2_root, 1) != NULL, "32-byte constructor last word lost");
-                ctor2_root = NULL;
-                clobber_stack();
-                mlf_gc_collect();
-                mlf_gc_collect();
-                require(*weak_leaf == NULL, "32-byte constructor last word stayed alive after root release");
-
-                /* Verify registered +24 and +32 displacements retain wide constructors
-                 * under normal, GC_DEBUG, and GC_DEBUG_REPLACEMENT builds. */
-                void **w24 = NULL, **w32 = NULL;
-                install_displaced_roots(&w24, &w32);
-                clobber_stack();
-                mlf_gc_collect();
-                mlf_gc_collect();
-                require(*w24 != NULL && *w32 != NULL, "registered +24/+32 displacement failed to retain object");
-                disp24_root = NULL;
-                disp32_root = NULL;
-                clobber_stack();
-                mlf_gc_collect();
-                mlf_gc_collect();
-                require(*w24 == NULL && *w32 == NULL, "displaced constructor stayed alive after root release");
-            }
+        MlfValue *s = mlf_string("short", 5);
+        MlfValue *d = mlf_double(3.5);
+        MlfValue *c2 = mlf_constructor2(11, s, d);
+        void *ca2 = mlf_constructor_allocate(11, 2);
+        void *ca3 = mlf_constructor_allocate(12, 3);
+        MlfEnv *e0 = mlf_env_new(0);
+        MlfEnv *e1 = mlf_env_new(1);
+        MlfEnv *e3 = mlf_env_new(3);
+        require(e0 == mlf_env_new(0), "empty environment should return canonical sentinel");
+        if (mlf_nursery_span != 0) {
+            require(((uintptr_t)base_of(s) - mlf_nursery_base) < mlf_nursery_span, "STRING header should allocate in nursery");
+            require(((uintptr_t)base_of(c2) - mlf_nursery_base) < mlf_nursery_span, "CONSTRUCTOR_2 should allocate in nursery");
+            require(((uintptr_t)ca2 - mlf_nursery_base) < mlf_nursery_span, "compact 2-field constructor should allocate in nursery");
+            require(((uintptr_t)ca3 - mlf_nursery_base) < mlf_nursery_span, "compact 3-field constructor should allocate in nursery");
+            require(((uintptr_t)e1 - mlf_nursery_base) < mlf_nursery_span, "1-slot environment should allocate in nursery");
+            require(((uintptr_t)e3 - mlf_nursery_base) < mlf_nursery_span, "3-slot environment should allocate in nursery");
         } else {
-            MlfValue *s = mlf_string("short", 5);
-            MlfValue *d = mlf_double(3.5);
-            MlfValue *c2 = mlf_constructor2(11, s, d);
-            void *ca2 = mlf_constructor_allocate(11, 2);
-            void *ca3 = mlf_constructor_allocate(12, 3);
-            MlfEnv *e0 = mlf_env_new(0);
-            MlfEnv *e1 = mlf_env_new(1);
-            MlfEnv *e3 = mlf_env_new(3);
-            require(e0 == mlf_env_new(0), "empty environment should return canonical sentinel");
-            if (mlf_nursery_span != 0) {
-                require(((uintptr_t)base_of(s) - mlf_nursery_base) < mlf_nursery_span, "STRING header should allocate in nursery");
-                require(((uintptr_t)base_of(c2) - mlf_nursery_base) < mlf_nursery_span, "CONSTRUCTOR_2 should allocate in nursery");
-                require(((uintptr_t)ca2 - mlf_nursery_base) < mlf_nursery_span, "compact 2-field constructor should allocate in nursery");
-                require(((uintptr_t)ca3 - mlf_nursery_base) < mlf_nursery_span, "compact 3-field constructor should allocate in nursery");
-                require(((uintptr_t)e1 - mlf_nursery_base) < mlf_nursery_span, "1-slot environment should allocate in nursery");
-                require(((uintptr_t)e3 - mlf_nursery_base) < mlf_nursery_span, "3-slot environment should allocate in nursery");
-            } else {
-                /* Verify registered static roots trace CONSTRUCTOR_2 last word AND
-                 * displaced +24/+32 interior pointers in precise old-gen. */
-                mlf_register_roots((void *)&ctor2_root, (char *)&ctor2_root + sizeof ctor2_root);
-                mlf_register_roots((void *)&disp24_root, (char *)&disp24_root + sizeof disp24_root);
-                mlf_register_roots((void *)&disp32_root, (char *)&disp32_root + sizeof disp32_root);
-                MlfValue *leaf = mlf_string("last-word-survivor", 18);
-                ctor2_root = mlf_constructor2(13, mlf_integer("1"), leaf);
-                MlfValue *a = mlf_constructor_new(17, 4);
-                MlfValue *b = mlf_constructor_new(18, 4);
-                put_field(fields_of(a), 0, mlf_integer("24"));
-                put_field(fields_of(b), 1, mlf_integer("32"));
-                disp24_root = (unsigned char *)base_of(a) + 24;
-                disp32_root = (unsigned char *)base_of(b) + 32;
-                a = NULL; b = NULL; leaf = NULL;
-                clobber_stack();
-                mlf_gc_collect();
-                mlf_gc_collect();
-                require(mlf_truth(mlf_prim2(12, mlf_field(ctor2_root, 1), mlf_string("last-word-survivor", 18))),
-                        "32-byte constructor last word lost in precise old-gen");
-                require(mlf_truth(mlf_eq_int(field_at((unsigned char *)disp24_root, 0), mlf_integer("24"))),
-                        "registered +24 displacement failed to retain object in precise old-gen");
-                require(mlf_truth(mlf_eq_int(field_at((unsigned char *)disp32_root, 0), mlf_integer("32"))),
-                        "registered +32 displacement failed to retain object in precise old-gen");
-                ctor2_root = NULL;
-                disp24_root = NULL;
-                disp32_root = NULL;
-                clobber_stack();
-                mlf_gc_collect();
-                mlf_gc_collect();
-            }
+            /* Verify registered static roots trace CONSTRUCTOR_2 last word AND
+             * displaced +24/+32 interior pointers in precise old-gen. */
+            mlf_register_roots((void *)&ctor2_root, (char *)&ctor2_root + sizeof ctor2_root);
+            mlf_register_roots((void *)&disp24_root, (char *)&disp24_root + sizeof disp24_root);
+            mlf_register_roots((void *)&disp32_root, (char *)&disp32_root + sizeof disp32_root);
+            MlfValue *leaf = mlf_string("last-word-survivor", 18);
+            ctor2_root = mlf_constructor2(13, mlf_integer("1"), leaf);
+            MlfValue *a = mlf_constructor_new(17, 4);
+            MlfValue *b = mlf_constructor_new(18, 4);
+            put_field(fields_of(a), 0, mlf_integer("24"));
+            put_field(fields_of(b), 1, mlf_integer("32"));
+            disp24_root = (unsigned char *)base_of(a) + 24;
+            disp32_root = (unsigned char *)base_of(b) + 32;
+            a = NULL; b = NULL; leaf = NULL;
+            clobber_stack();
+            mlf_gc_collect();
+            mlf_gc_collect();
+            require(mlf_truth(mlf_prim2(12, mlf_field(ctor2_root, 1), mlf_string("last-word-survivor", 18))),
+                    "32-byte constructor last word lost in precise old-gen");
+            require(mlf_truth(mlf_eq_int(field_at((unsigned char *)disp24_root, 0), mlf_integer("24"))),
+                    "registered +24 displacement failed to retain object in precise old-gen");
+            require(mlf_truth(mlf_eq_int(field_at((unsigned char *)disp32_root, 0), mlf_integer("32"))),
+                    "registered +32 displacement failed to retain object in precise old-gen");
+            ctor2_root = NULL;
+            disp24_root = NULL;
+            disp32_root = NULL;
+            clobber_stack();
+            mlf_gc_collect();
+            mlf_gc_collect();
         }
     }
     /* Stress interior string_slice and khash PTRFREE flags under repeated GC. */
@@ -395,7 +290,7 @@ static MlfValue *spine_step(MlfEnv *env, MlfValue *ignored) {
         return new_step();
     }
     mlf_gc_collect();
-    size_t retained = mlf_gc_is_oldgen_active() ? mlf_gc_live_bytes() : (GC_get_heap_size() - GC_get_free_bytes());
+    size_t retained = mlf_gc_live_bytes();
     require(retained <= 4 * 1024 * 1024, "spine retained obsolete captures");
     return mlf_integer("42");
 }
@@ -449,8 +344,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "gc-api-cap")) return gc_defaults(1);
     if (!strcmp(mode, "gc-spine")) return gc_spine();
     mlf_gc_set_max_heap_bytes(8 * 1024 * 1024);
-    if (!strcmp(mode, "no-interior")) GC_set_all_interior_pointers(0);
-    if (!strcmp(mode, "incremental")) GC_enable_incremental();
     if (!strcmp(mode, "negative-tag")) (void)mlf_constructor_new(-1, 3);
     else if (!strcmp(mode, "short")) (void)mlf_constructor_new(1, 2);
     else if (!strcmp(mode, "overflow")) (void)mlf_constructor_new(1, UINT64_MAX);

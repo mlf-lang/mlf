@@ -21,10 +21,8 @@
 #include "mlf_windows.h"
 #endif
 
-/* Compact BDWGC is the only native ABI. Every pointer-bearing allocation
- * uses the collector; GMP limbs use atomic allocations. */
-#include <gc/gc.h>
-#include <gc/gc_mark.h>
+/* Self-hosted generational GC (Bartlett nursery + precise non-moving Mark-Sweep
+ * Old-Gen in mlf_oldgen.h) is the sole native collector. */
 
 int mlf_nursery_verify;
 #define nursery_verify mlf_nursery_verify
@@ -79,9 +77,7 @@ static inline void mlf_wb_slot(void *owner, MlfValue **slot, MlfValue *val) {
         mlf_wb_slot_slow(owner, slot, val);
     }
 }
-static int oldgen_enabled;
 static size_t old_pending_max_heap_bytes;
-static void gc_register_layout(void);
 static void gc_verify_static_alignment(void);
 static void nursery_init(void);
 static void oldgen_setup_hooks(int verify_level);
@@ -107,21 +103,6 @@ static void old_gmp_free(void *memory, size_t size) {
     old_external_sub(size);
     raw_free(memory);
 }
-static void *gc_integer_malloc(size_t size) {
-    void *memory = GC_MALLOC_ATOMIC(size ? size : 1);
-    if (!memory) abort();
-    return memory;
-}
-static void *gc_integer_realloc(void *memory, size_t old_size, size_t size) {
-    (void)old_size;
-    void *result = GC_REALLOC(memory,size ? size : 1);
-    if (!result) abort();
-    return result;
-}
-static void gc_integer_free(void *memory, size_t size) { (void)size; GC_FREE(memory); }
-#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
-static size_t gc_interior_pad;
-#endif
 static void gc_start(void) {
     static int initialized;
     if (initialized) return;
@@ -133,145 +114,17 @@ static void gc_start(void) {
         verify_level = verify_env[0] - '0';
     }
 
-#if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT) || defined(MLF_ALLOCATION_AUDIT)
-    oldgen_enabled = 0;
-#else
-    /* W4-3A: Precise non-moving Mark-Sweep Old-Gen is ON by default.
-     * Set MLF_OLDGEN=0 to roll back to BDWGC at runtime with zero rebuild. */
-    const char *og_env = getenv("MLF_OLDGEN");
-    oldgen_enabled = (og_env && og_env[0] == '0') ? 0 : 1;
-#endif
-
-    if (oldgen_enabled) {
-        oldgen_setup_hooks(verify_level);
-        mp_set_memory_functions(old_gmp_malloc, old_gmp_realloc, old_gmp_free);
-        gc_verify_static_alignment();
-        nursery_init();
-        return;
-    }
-
-    /* Disable arbitrary interior pointers by default so exact 16n-byte
-     * objects do not pay an extra 16-byte granule; any set
-     * GC_ALL_INTERIOR_POINTERS environment variable preserves upstream
-     * BDWGC's interior-pointer mode. */
-    if (!GC_is_init_called() && !getenv("GC_ALL_INTERIOR_POINTERS"))
-        GC_set_all_interior_pointers(0);
-    gc_register_layout();
-    GC_INIT();
-#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
-    gc_interior_pad = GC_get_all_interior_pointers() ? 1 : 0;
-#endif
-#if !defined(GC_FREE_SPACE_DIVISOR)
-    if (!getenv("GC_FREE_SPACE_DIVISOR")) GC_set_free_space_divisor(1);
-#endif
-#if !defined(GC_INITIAL_HEAP_SIZE)
-    if (!getenv("GC_INITIAL_HEAP_SIZE")) {
-        const size_t preferred = 512 * 1024 * 1024;
-        size_t current = GC_get_heap_size();
-        /* GC_INIT has already read any maximum-heap setting. Expansion is
-         * only a preference: GC_expand_hp also honors a cap set through the
-         * collector API, and may reject the request without failing startup. */
-        if (current < preferred) (void)GC_expand_hp(preferred - current);
-    }
-#endif
-    mp_set_memory_functions(gc_integer_malloc,gc_integer_realloc,gc_integer_free);
+    oldgen_setup_hooks(verify_level);
+    mp_set_memory_functions(old_gmp_malloc, old_gmp_realloc, old_gmp_free);
     gc_verify_static_alignment();
     nursery_init();
 }
-#if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
-/* The batch API has no debugging allocator counterpart. */
-static void *gc_malloc(size_t size) { gc_start(); return GC_MALLOC(size ? size : 1); }
-static void *gc_malloc_atomic(size_t size) { gc_start(); return GC_MALLOC_ATOMIC(size ? size : 1); }
-#else
-/* The runtime is single-threaded. Cache one traced batch per exact 16-byte
- * size class (1..256 bytes); GC_malloc_many rounds according to the active
- * interior-pointer setting, avoiding extra 16-byte padding when disabled.
- * Batches are cleared except for first-word links. */
-static void *gc_small_pending[17];
-static void *gc_malloc(size_t size) {
-    if (size > 256) { gc_start(); return GC_MALLOC(size); }
-    if (gc_interior_pad) {
-        size_t index = size / 16;
-        void *result = gc_small_pending[index];
-        if (!result) {
-            gc_start();
-            result = GC_malloc_many((index + 1) * 16 - 1);
-            if (!result) return GC_MALLOC(size ? size : 1);
-        }
-        void *next = GC_NEXT(result);
-        gc_small_pending[index] = next;
-        GC_NEXT(result) = NULL;
-        GC_reachable_here(next);
-        return result;
-    }
-    size_t index = size ? (size - 1) / 16 : 0;
-    void *result = gc_small_pending[index];
-    if (!result) {
-        gc_start();
-        if (gc_interior_pad) return gc_malloc(size);
-        result = GC_malloc_many((index + 1) * 16);
-        if (!result) return GC_MALLOC(size ? size : 1);
-    }
-    void *next = GC_NEXT(result);
-    gc_small_pending[index] = next;
-    GC_NEXT(result) = NULL;
-    GC_reachable_here(next);
-    return result;
-}
-static void *gc_malloc_atomic(size_t size) {
-    gc_start();
-    return GC_MALLOC_ATOMIC(size ? size : 1);
-}
-#endif
-static void *gc_calloc(size_t count, size_t size) {
-    if (size && count > SIZE_MAX / size) return NULL;
-    return gc_malloc(count * size);
-}
-static void *gc_realloc(void *memory, size_t size) {
-    if (MLF_UNLIKELY(memory && in_nursery(memory))) {
-        fprintf(stderr, "Runtime: FATAL gc_realloc called on nursery pointer %p\n", memory);
-        abort();
-    }
-    gc_start();
-    return !memory || GC_base(memory) ? GC_REALLOC(memory,size ? size : 1) : realloc(memory,size);
-}
-static void gc_free(void *memory) {
-    if (!memory) return;
-    if (MLF_UNLIKELY(in_nursery(memory))) {
-        fprintf(stderr, "Runtime: FATAL gc_free called on nursery pointer %p\n", memory);
-        abort();
-    }
-    if (GC_base(memory)) {
-#if defined(GC_DEBUG_REPLACEMENT) && !defined(GC_DEBUG)
-        /* Under GC_DEBUG_REPLACEMENT without GC_DEBUG, GC_MALLOC produces debug
-         * objects while GC_MALLOC_ATOMIC produces plain objects and GC_FREE
-         * expands to plain GC_free; let the collector reclaim both safely. */
-        return;
-#else
-        GC_FREE(memory);
-#endif
-    } else free(memory);
-}
-/* P0-8 & P1-1: No global #define malloc/calloc/realloc/free trap!
- * khash uses runtime dual-mode allocators: libc raw_* under MLF_OLDGEN=1
- * (finalized on sweep via old_fin_list), BDWGC gc_* under MLF_OLDGEN=0. */
-static void *mlf_kh_calloc(size_t count, size_t size) {
-    return oldgen_enabled ? raw_calloc(count, size) : gc_calloc(count, size);
-}
-static void *mlf_kh_malloc(size_t size) {
-    return oldgen_enabled ? raw_malloc(size) : gc_malloc_atomic(size);
-}
-static void *mlf_kh_realloc(void *memory, size_t size) {
-    return oldgen_enabled ? raw_realloc(memory, size) : gc_realloc(memory, size);
-}
-static void mlf_kh_free(void *memory) {
-    if (oldgen_enabled) raw_free(memory);
-    else gc_free(memory);
-}
-#define kcalloc(N, Z)  mlf_kh_calloc((N), (Z))
-#define kmalloc(Z)     mlf_kh_malloc((Z))
-#define krealloc(P, Z) mlf_kh_realloc((P), (Z))
-#define kfree(P)       mlf_kh_free((P))
+/* khash uses libc raw_* allocators; tables are finalized on Old-Gen sweep via
+ * old_fin_list (old_finalize_obj_hook). */
+#define kcalloc(N, Z)  raw_calloc((N), (Z))
+#define kmalloc(Z)     raw_malloc((Z))
+#define krealloc(P, Z) raw_realloc((P), (Z))
+#define kfree(P)       raw_free((P))
 #include "khash.h"
 
 /* Export one epoch for the entire native layout and primitive contract. */
@@ -284,7 +137,6 @@ static void nursery_register_static_roots(void *low, void *high);
 void mlf_register_roots(void *low, void *high) {
     if (!low || !high || (uintptr_t)low >= (uintptr_t)high) return;
     gc_start();
-    if (!oldgen_enabled) GC_add_roots(low, high);
     nursery_register_static_roots(low, high);
 }
 
@@ -327,25 +179,6 @@ _Static_assert(offsetof(WideConstructor, remaining_fields) == 32, "compact wide 
 static MlfValue *wide_field(const MlfObj *value, uint64_t index) {
     return index ? ((const WideConstructor *)value)->remaining_fields[index - 1]
                  : value->as.constructor.wide_first;
-}
-
-static void gc_register_layout(void) {
-    /* A general constructor may share an allocation with its environment.
-     * Retain that allocation even when only an environment reference remains
-     * and the embedding caller has disabled arbitrary interior pointers.
-     * Register before initialization/allocation; when GC_DEBUG or
-     * GC_DEBUG_REPLACEMENT is enabled, account for collector debug headers. */
-#if defined(GC_DEBUG) || defined(GC_DEBUG_REPLACEMENT)
-    GC_debug_register_displacement(8);
-    GC_debug_register_displacement(sizeof(MlfObj));
-    /* Generated field views can outlive the value pointer itself. */
-    GC_debug_register_displacement(offsetof(MlfObj, as.constructor.fields));
-#else
-    GC_REGISTER_DISPLACEMENT(8);
-    GC_REGISTER_DISPLACEMENT(sizeof(MlfObj));
-    /* Generated field views can outlive the value pointer itself. */
-    GC_REGISTER_DISPLACEMENT(offsetof(MlfObj, as.constructor.fields));
-#endif
 }
 
 /* Register auxiliary stacks so fatal IO/black-hole errors also release them. */
@@ -517,7 +350,7 @@ static void *allocate(size_t size) {
 static void *allocate_obj(size_t size) {
     gc_start();
     nursery_maybe_flush_for_old_alloc(size);
-    void *memory = oldgen_enabled ? old_alloc_obj(size) : gc_calloc(1u, size);
+    void *memory = old_alloc_obj(size);
     if (!memory) fail("out of memory");
     if (MLF_UNLIKELY(nursery_verify >= 1 && size >= sizeof(MlfObj) && ((uintptr_t)memory & 15u) != 0u)) {
         fprintf(stderr, "MLF_GC_VERIFY FAIL: allocate_obj(%zu) returned unaligned %p\n", size, memory);
@@ -529,7 +362,7 @@ static void *allocate_obj(size_t size) {
 static void *allocate_env(size_t size) {
     gc_start();
     nursery_maybe_flush_for_old_alloc(size);
-    void *memory = oldgen_enabled ? old_alloc_env(size) : gc_calloc(1u, size);
+    void *memory = old_alloc_env(size);
     if (!memory) fail("out of memory");
     if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)memory & 15u) != 0u)) {
         fprintf(stderr, "MLF_GC_VERIFY FAIL: allocate_env(%zu) returned unaligned %p\n", size, memory);
@@ -542,7 +375,7 @@ static MlfValue **allocate_ptr_array(size_t count) {
     gc_start();
     size_t bytes = count ? count * sizeof(MlfValue *) : 1u;
     nursery_maybe_flush_for_old_alloc(bytes);
-    void *memory = oldgen_enabled ? old_alloc_ptr_array(count) : gc_calloc(1u, bytes);
+    void *memory = old_alloc_ptr_array(count);
     if (!memory) fail("out of memory");
     return (MlfValue **)memory;
 }
@@ -550,24 +383,24 @@ static MlfValue **allocate_ptr_array(size_t count) {
 void *mlf_completion_alloc(uint32_t ckind, size_t size) {
     gc_start();
     nursery_maybe_flush_for_old_alloc(size);
-    void *memory = oldgen_enabled ? old_alloc_completion(ckind, size) : gc_calloc(1u, size);
+    void *memory = old_alloc_completion(ckind, size);
     if (!memory) fail("out of memory");
     return memory;
 }
 
 /* Raw storage cannot contain language pointers. Always allocate pointer-free
- * SPAN_RAW (or BDWGC atomic) memory so short strings, byte arrays and index
- * tables are never scanned during mark phases. */
+ * SPAN_RAW memory so short strings, byte arrays and index tables are never
+ * scanned during mark phases. */
 static void *allocate_raw_uninit(size_t size) {
     gc_start();
     nursery_maybe_flush_for_old_alloc(size);
-    void *memory = oldgen_enabled ? old_alloc_raw(size) : gc_malloc_atomic(size);
+    void *memory = old_alloc_raw(size);
     if (!memory) fail("out of memory");
     return memory;
 }
 
 /* ============================================================================
- * Bartlett Mostly-Copying Block-Structured Nursery with BDWGC Old-Gen
+ * Bartlett Mostly-Copying Block-Structured Nursery with Precise Mark-Sweep Old-Gen
  * ============================================================================ */
 
 #define MLF_NURSERY_GRANULE_SHIFT 4u
@@ -701,7 +534,6 @@ static uint8_t *nursery_page_protected;
 static unsigned nursery_tenure_streak = 16u;
 static size_t nursery_tenured_blocks;
 static size_t nursery_tenured_cap;
-static size_t nursery_old_gc_cap_bytes = 256u * 1024u * 1024u;
 static size_t nursery_old_bytes_since_minor;
 static size_t nursery_bypass_remaining;
 static int nursery_in_gc;
@@ -712,7 +544,6 @@ static size_t nursery_active_idx = SIZE_MAX;
 MLF_ALIGNAS(64) MlfNurseryFast mlf_nursery_fast;
 static size_t nursery_next_free_scan;
 static void *nursery_stack_bottom;
-static GC_push_other_roots_proc prev_push_other_roots;
 
 static RemSlotVec remset, remset_next;
 static RemEnvVec remset_env, remset_env_next;
@@ -733,7 +564,7 @@ static MLF_NOINLINE void nursery_minor_gc(void);
 static void nursery_maybe_flush_for_old_alloc(size_t size) {
     if (!nursery_enabled || nursery_in_gc || nursery_bypass_remaining > 0) return;
     nursery_old_bytes_since_minor += size;
-    size_t heap = oldgen_enabled ? (size_t)old_stats.mapped_bytes : GC_get_heap_size();
+    size_t heap = (size_t)old_stats.mapped_bytes;
     size_t limit = heap / 4u;
     if (limit < 1024u * 1024u) limit = 1024u * 1024u;
     if (limit > 16u * 1024u * 1024u) limit = 16u * 1024u * 1024u;
@@ -928,42 +759,6 @@ static void nursery_register_static_roots(void *low, void *high) {
     static_root_ranges[static_root_count++] = (StaticRootRange){low, high};
 }
 
-/* Chained BDWGC root-push hook (P0-3, P0-8, Addendum B).
- * Runs ONLY during BDWGC Major GC (never during Minor GC, which holds GC_disable). */
-static void GC_CALLBACK mlf_push_nursery_roots(void) {
-    if (prev_push_other_roots) prev_push_other_roots();
-    if (nursery_enabled) {
-        if (nursery_active_idx != SIZE_MAX) {
-            nursery_blocks[nursery_active_idx].bump = mlf_nursery_fast.cursor;
-        }
-        for (size_t i = 0; i < nursery_block_count; ++i) {
-            NurseryBlock *b = &nursery_blocks[i];
-            uint8_t st = nursery_block_state[i];
-            if ((st == BLOCK_ACTIVE || st == BLOCK_PINNED ||
-                 st == BLOCK_TENURED) && b->bump > b->start) {
-                GC_push_all_eager(b->start, b->bump);
-            }
-        }
-        if (remset.count) {
-            GC_push_all_eager(remset.data, remset.data + remset.count);
-        }
-        if (remset_env.count) {
-            GC_push_all_eager(remset_env.data, remset_env.data + remset_env.count);
-        }
-        if (remset_tables.count) {
-            GC_push_all_eager(remset_tables.data, remset_tables.data + remset_tables.count);
-        }
-        if (remset_fresh_old.count) {
-            GC_push_all_eager(remset_fresh_old.data, remset_fresh_old.data + remset_fresh_old.count);
-        }
-    }
-    for (Stack *s = active_stacks; s; s = s->next) {
-        if (s->count && s->items) {
-            GC_push_all_eager(s->items, s->items + s->count);
-        }
-    }
-}
-
 static void nursery_print_stats(void) {
     uint64_t total_alloc = nursery_stats.nursery_alloc_bytes;
     if (nursery_active_idx != SIZE_MAX &&
@@ -1026,7 +821,7 @@ static void nursery_print_stats(void) {
         tenured_pct,
         total_nonfree_pct,
         nursery_stats.minor_gc_ms,
-        oldgen_enabled ? (unsigned long)old_stats.major_gcs : (unsigned long)GC_get_gc_no(),
+        (unsigned long)old_stats.major_gcs,
         nursery_stats.major_gc_ms,
         nursery_stats.remset_peak,
         nursery_stats.fresh_old_peak,
@@ -1041,11 +836,6 @@ static void nursery_print_stats(void) {
 static void nursery_init(void) {
     if (nursery_initialized) return;
     nursery_initialized = 1;
-
-    if (!oldgen_enabled) {
-        prev_push_other_roots = GC_get_push_other_roots();
-        GC_set_push_other_roots(mlf_push_nursery_roots);
-    }
 
     const char *stats_env = getenv("MLF_GC_STATS");
     if (stats_env && stats_env[0] == '1') {
@@ -1087,18 +877,7 @@ static void nursery_init(void) {
 #endif
 #endif
 
-    if (oldgen_enabled) {
-        nursery_stack_bottom = (void *)old_stack_bottom;
-    } else {
-        struct GC_stack_base sb;
-        sb.mem_base = NULL;
-        if (GC_get_stack_base(&sb) == GC_SUCCESS && sb.mem_base) {
-            nursery_stack_bottom = sb.mem_base;
-        } else {
-            GC_get_my_stackbottom(&sb);
-            nursery_stack_bottom = sb.mem_base;
-        }
-    }
+    nursery_stack_bottom = (void *)old_stack_bottom;
     if (!nursery_stack_bottom) {
         nursery_enabled = 0;
         mlf_nursery_base = 0;
@@ -1150,15 +929,6 @@ static void nursery_init(void) {
         long parsed = strtol(tenure_mb_env, NULL, 10);
         if (parsed >= 0 && parsed <= 32) tenure_max_mb = (size_t)parsed;
     }
-    const char *old_cap_env = getenv("MLF_OLD_GC_CAP_MB");
-    if (old_cap_env && old_cap_env[0]) {
-        long parsed = strtol(old_cap_env, NULL, 10);
-        if (parsed == 0) {
-            nursery_old_gc_cap_bytes = 0u;
-        } else if (parsed >= 16 && parsed <= 2048) {
-            nursery_old_gc_cap_bytes = (size_t)parsed * 1024u * 1024u;
-        }
-    }
 
     size_t mb = 64u;
     const char *mb_env = getenv("MLF_NURSERY_MB");
@@ -1171,16 +941,7 @@ static void nursery_init(void) {
          * maximum heap cap (GC_MAXIMUM_HEAP_SIZE or mlf_gc_set_max_heap_bytes).
          * A startup size hint (GC_INITIAL_HEAP_SIZE alone) must not collapse
          * the default 64 MiB nursery. */
-        size_t max_heap_bytes = oldgen_enabled ? old_max_heap_bytes : old_pending_max_heap_bytes;
-        if (!oldgen_enabled) {
-            const char *max_env = getenv("GC_MAXIMUM_HEAP_SIZE");
-            if (max_env && max_env[0]) {
-                size_t parsed = old_parse_size_env(max_env);
-                if (parsed > 0u && (max_heap_bytes == 0u || parsed < max_heap_bytes)) {
-                    max_heap_bytes = parsed;
-                }
-            }
-        }
+        size_t max_heap_bytes = old_max_heap_bytes;
         if (max_heap_bytes > 0u && max_heap_bytes < 512u * 1024u * 1024u) {
             size_t scaled_mb = max_heap_bytes / (8u * 1024u * 1024u);
             if (scaled_mb < 1u) scaled_mb = 1u;
@@ -1245,7 +1006,7 @@ static void nursery_init(void) {
 }
 
 static inline void *nursery_promote_obj(size_t sz) {
-    void *dst = oldgen_enabled ? old_promote_obj_uninit(sz) : gc_malloc(sz);
+    void *dst = old_promote_obj_uninit(sz);
     if (!dst) fail("out of memory");
     if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)dst & 15u) != 0u)) {
         fprintf(stderr, "MLF_GC_VERIFY FAIL: nursery_promote_obj(%zu) returned unaligned %p\n", sz, dst);
@@ -1256,7 +1017,7 @@ static inline void *nursery_promote_obj(size_t sz) {
 }
 
 static inline void *nursery_promote_env(size_t sz) {
-    void *dst = oldgen_enabled ? old_promote_env_uninit(sz) : gc_malloc(sz);
+    void *dst = old_promote_env_uninit(sz);
     if (!dst) fail("out of memory");
     if (MLF_UNLIKELY(nursery_verify >= 1 && ((uintptr_t)dst & 15u) != 0u)) {
         fprintf(stderr, "MLF_GC_VERIFY FAIL: nursery_promote_env(%zu) returned unaligned %p\n", sz, dst);
@@ -1267,7 +1028,7 @@ static inline void *nursery_promote_env(size_t sz) {
 }
 
 static inline void *nursery_promote_raw(size_t sz) {
-    void *dst = oldgen_enabled ? old_alloc_raw(sz) : gc_malloc_atomic(sz);
+    void *dst = old_alloc_raw(sz);
     if (!dst) fail("out of memory");
     nursery_stats.promoted_bytes += sz;
     return dst;
@@ -1721,8 +1482,7 @@ static void verify_value_not_evacuated(const MlfValue *p, const char *where) {
                     where, (const void *)p, (const void *)raw, (unsigned)raw->tag, has_bit3);
             abort();
         }
-    } else if (oldgen_enabled ? old_is_live_obj_ptr(mlf_untag_const(p))
-                              : (GC_base((void *)mlf_untag_const(p)) != NULL)) {
+    } else if (old_is_live_obj_ptr(mlf_untag_const(p))) {
         const MlfObj *raw = mlf_untag_const(p);
         int has_bit3 = (((uintptr_t)p & 8u) != 0u);
         int is_whnf = (raw->tag >= CLOSURE);
@@ -1876,8 +1636,7 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     double t0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
 
     nursery_in_gc = 1;
-    if (oldgen_enabled) old_in_nursery_gc = 1;
-    else GC_disable();
+    old_in_nursery_gc = 1;
     nursery_old_bytes_since_minor = 0;
     nursery_close_active_block();
 
@@ -2172,47 +1931,15 @@ static MLF_NOINLINE void nursery_minor_gc_impl(int suppress_major) {
     if (nursery_stats_enabled) nursery_stats.minor_gc_ms += nursery_now_ms() - t0;
 
     nursery_in_gc = 0;
-    if (oldgen_enabled) old_in_nursery_gc = 0;
-    else GC_enable();
+    old_in_nursery_gc = 0;
 
     if (suppress_major) return;
 
-    if (oldgen_enabled) {
-        if (old_major_gc_pending || old_bytes_since_gc >= old_next_gc_bytes || old_external_due()) {
-            double m0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
-            old_collect_internal();
-            if (nursery_stats_enabled) {
-                nursery_stats.major_gc_ms += nursery_now_ms() - m0;
-            }
-        }
-        return;
-    }
-
-    /* Trigger BDWGC old-gen collection at a capped watermark
-     * min(heap / 3, MLF_OLD_GC_CAP_MB) (default 256 MiB) so large promoted
-     * heaps do not overshoot peak RSS even when GC_FREE_SPACE_DIVISOR=1 makes
-     * GC_collect_a_little() defer until bytes_since_gc >= heap, while cold
-     * startup heaps (heap <= cap) avoid spurious early Major GCs. Setting
-     * MLF_OLD_GC_CAP_MB=0 restores uncapped heap / 2 -> heap. */
-    {
-        size_t heap = GC_get_heap_size();
-        size_t cap = nursery_old_gc_cap_bytes ? (heap / 3u) : (heap / 2u);
-        if (nursery_old_gc_cap_bytes && cap > nursery_old_gc_cap_bytes) {
-            cap = nursery_old_gc_cap_bytes;
-        }
-        if (GC_get_bytes_since_gc() >= cap) {
-            unsigned long gc_before = (unsigned long)GC_get_gc_no();
-            double m0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
-            (void)GC_collect_a_little();
-            size_t hard_cap = (nursery_old_gc_cap_bytes && nursery_old_gc_cap_bytes < heap)
-                ? nursery_old_gc_cap_bytes : heap;
-            if ((unsigned long)GC_get_gc_no() == gc_before &&
-                GC_get_bytes_since_gc() >= hard_cap) {
-                GC_gcollect();
-            }
-            if (nursery_stats_enabled && (unsigned long)GC_get_gc_no() != gc_before) {
-                nursery_stats.major_gc_ms += nursery_now_ms() - m0;
-            }
+    if (old_major_gc_pending || old_bytes_since_gc >= old_next_gc_bytes || old_external_due()) {
+        double m0 = nursery_stats_enabled ? nursery_now_ms() : 0.0;
+        old_collect_internal();
+        if (nursery_stats_enabled) {
+            nursery_stats.major_gc_ms += nursery_now_ms() - m0;
         }
     }
 }
@@ -2529,44 +2256,36 @@ static void oldgen_setup_hooks(int verify_level) {
 
 void mlf_gc_collect(void) {
     gc_start();
-    if (oldgen_enabled) {
-        old_collect();
-    } else {
-        if (nursery_enabled && !nursery_in_gc && nursery_active_idx != SIZE_MAX) {
-            nursery_minor_gc_impl(1);
-        }
-        GC_gcollect();
-    }
+    old_collect();
 }
 
 uint64_t mlf_gc_major_count(void) {
     gc_start();
-    return oldgen_enabled ? old_stats.major_gcs : (uint64_t)GC_get_gc_no();
+    return old_stats.major_gcs;
 }
 
 size_t mlf_gc_live_bytes(void) {
     gc_start();
-    return oldgen_enabled ? (size_t)old_stats.live_bytes : GC_get_heap_size();
+    return (size_t)old_stats.live_bytes;
 }
 
 size_t mlf_gc_mapped_bytes(void) {
     gc_start();
-    return oldgen_enabled ? (size_t)old_stats.mapped_bytes : GC_get_heap_size();
+    return (size_t)old_stats.mapped_bytes;
 }
 
 int mlf_gc_is_oldgen_active(void) {
     gc_start();
-    return oldgen_enabled;
+    return 1;
 }
 
 size_t mlf_gc_total_alloc_bytes(void) {
     gc_start();
-    return oldgen_enabled ? (size_t)old_stats.total_alloc_bytes : GC_get_total_bytes();
+    return (size_t)old_stats.total_alloc_bytes;
 }
 
 size_t mlf_gc_configured_heap_bytes(void) {
     gc_start();
-    if (!oldgen_enabled) return GC_get_heap_size();
     size_t effective = old_initial_heap_bytes;
     if (old_max_heap_bytes > 0u && effective > old_max_heap_bytes) {
         effective = old_max_heap_bytes;
@@ -2576,16 +2295,13 @@ size_t mlf_gc_configured_heap_bytes(void) {
 
 size_t mlf_gc_free_space_divisor(void) {
     gc_start();
-    return oldgen_enabled ? old_free_space_divisor : (size_t)GC_get_free_space_divisor();
+    return old_free_space_divisor;
 }
 
 void mlf_gc_set_max_heap_bytes(size_t bytes) {
     old_pending_max_heap_bytes = bytes;
     if (old_initialized) {
         old_set_max_heap_bytes(bytes);
-    }
-    if (!oldgen_enabled) {
-        GC_set_max_heap_size(bytes);
     }
 }
 
@@ -2915,10 +2631,7 @@ MlfValue *mlf_application(MlfValue *function, MlfValue *argument) {
 static MlfValue *fixed_integer(int64_t n) {
     if (n >= SMALL_MIN && n <= SMALL_MAX) return small(n);
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
-    MlfObj *result = oldgen_enabled
-        ? (MlfObj *)allocate_obj(sizeof(*result))
-        : (MlfObj *)allocate_raw_uninit(sizeof(*result));
-    if (!oldgen_enabled) memset(result, 0, sizeof(*result));
+    MlfObj *result = (MlfObj *)allocate_obj(sizeof(*result));
     result->tag = INTEGER;
     result->as.fixed_integer = n;
     return mlf_tag_whnf(result);
@@ -2938,7 +2651,6 @@ MlfValue *mlf_integer(const char *decimal) {
 }
 
 static void register_big_integer(MlfObj *result) {
-    if (!oldgen_enabled) return;
     old_register_finalizer(result);
     if (MLF_UNLIKELY(old_external_due())) {
         if (!old_in_gc && !old_in_nursery_gc && !old_suppress_direct_gc) {
@@ -2974,10 +2686,7 @@ MlfValue *mlf_boolean(int64_t boolean) {
 
 MlfValue *mlf_double(double n) {
     if (MLF_UNLIKELY(!nursery_initialized)) gc_start();
-    MlfObj *result = oldgen_enabled
-        ? (MlfObj *)allocate_obj(sizeof(*result))
-        : (MlfObj *)allocate_raw_uninit(sizeof(*result));
-    if (!oldgen_enabled) memset(result, 0, sizeof(*result));
+    MlfObj *result = (MlfObj *)allocate_obj(sizeof(*result));
     result->tag = DOUBLE;
     result->as.floating = n;
     return mlf_tag_whnf(result);
@@ -3376,7 +3085,6 @@ static MlfValue *compact_big_integer(MlfObj *result) {
         int64_t n = mpz_get_si(result->as.integer);
         if (n >= SMALL_MIN && n <= SMALL_MAX) {
             mpz_clear(result->as.integer);
-            if (!oldgen_enabled) gc_free(result);
 
             return small(n);
         }
@@ -3604,7 +3312,7 @@ static size_t *string_indices(MlfObj *text) {
         indices[4] = indices[6] - 1;
         indices[5] = 0;
         text->as.string.indices = indices;
-        if (oldgen_enabled && !in_nursery(text) && !old_is_live_obj_ptr(text)) {
+        if (!in_nursery(text) && !old_is_live_obj_ptr(text)) {
             nursery_register_static_roots(&text->as.string.indices, &text->as.string.indices + 1);
         }
         return indices;
@@ -3615,7 +3323,7 @@ static size_t *string_indices(MlfObj *text) {
     for (size_t i = 0; i < length; ++i) if ((bytes[i] & 0xc0) != 0x80) indices[next++] = i;
     indices[next] = length;
     text->as.string.indices = indices;
-    if (oldgen_enabled && !in_nursery(text) && !old_is_live_obj_ptr(text)) {
+    if (!in_nursery(text) && !old_is_live_obj_ptr(text)) {
         nursery_register_static_roots(&text->as.string.indices, &text->as.string.indices + 1);
     }
     return indices;
@@ -3691,7 +3399,7 @@ static MlfValue *string_slice(MlfValue *text, MlfValue *offset, MlfValue *count)
     size_t length = (size_t)bounded_integer(count,scalars-start,"string slice out of bounds");
     if (indices == &ascii_string_indices) {
         MlfValue *result = mlf_string(t->as.string.bytes + start,length);
-        GC_reachable_here(t);
+        MLF_KEEP_ALIVE(t);
         MlfObj *res_obj = mlf_untag(result);
         if (res_obj->as.string.indices != &ascii_string_indices) {
             res_obj->as.string.indices = &ascii_string_indices;
@@ -3701,7 +3409,7 @@ static MlfValue *string_slice(MlfValue *text, MlfValue *offset, MlfValue *count)
     size_t first = string_byte_offset(indices,start);
     size_t last = string_byte_offset(indices,start+length);
     MlfValue *result = mlf_string(t->as.string.bytes + first,last-first);
-    GC_reachable_here(t);
+    MLF_KEEP_ALIVE(t);
     return result;
 }
 
@@ -3790,7 +3498,7 @@ MlfValue *mlf_concat_string_list(MlfValue *pieces) {
         roots[2] = mlf_field(roots[2], 1);
     }
     mlf_untag(roots[3])->as.string.bytes[length] = 0;
-    GC_reachable_here(roots[0]);
+    MLF_KEEP_ALIVE(roots[0]);
     MlfValue *result = roots[3];
     mlf_roots_leave(&frame);
     return result;
@@ -3848,7 +3556,7 @@ MlfValue *mlf_pack_string_fields(MlfValue *fields) {
         roots[1] = mlf_field(roots[1], 1);
     }
     mlf_untag(roots[2])->as.string.bytes[length] = 0;
-    GC_reachable_here(roots[0]);
+    MLF_KEEP_ALIVE(roots[0]);
     MlfValue *result = roots[2];
     mlf_roots_leave(&frame);
     return result;
@@ -4147,8 +3855,8 @@ static MlfValue *primitive_result(Primitive p, MlfValue *a, MlfValue *b, MlfValu
         memcpy(result->as.string.bytes, oa->as.string.bytes, left);
         memcpy(result->as.string.bytes + left, ob->as.string.bytes, right);
         result->as.string.bytes[left + right] = 0;
-        GC_reachable_here(oa);
-        GC_reachable_here(ob);
+        MLF_KEEP_ALIVE(oa);
+        MLF_KEEP_ALIVE(ob);
         return mlf_tag_whnf(result);
     }
     case ADD_INT: return mlf_add_int(a,b);
@@ -4574,12 +4282,11 @@ void mlf_roots_enter(MlfRoots *frame, uint64_t count, MlfValue **values) {
 
 void mlf_roots_leave(MlfRoots *frame) { native_roots = frame->previous; }
 
-/* BDWGC schedules collection at allocation sites. Keep the root array live
- * through this safepoint without running a second collector. */
+/* Collection runs at allocation sites. Keep the root array live through this
+ * safepoint without running a second collector. */
 void mlf_gc_check(uint64_t count, MlfValue **values) {
     (void)count;
     MLF_KEEP_ALIVE(values);
-    if (!oldgen_enabled) GC_reachable_here(values);
 }
 
 static void write_string(MlfValue *entry, int newline) {
@@ -5004,7 +4711,7 @@ MlfValue *mlf_new_int_table(void) {
     MlfObj *result = value(SMALL_INT_TABLE);
     result->as.small_table = kh_init(mlf_tagged);
     if (!result->as.small_table) fail("out of memory");
-    if (oldgen_enabled) old_register_finalizer(result);
+    old_register_finalizer(result);
     MlfValue *val = mlf_tag_whnf(result);
     TABLE_CREATED(val);
     return val;

@@ -1,6 +1,5 @@
 #include "mlf_runtime.h"
 #include <assert.h>
-#include <gc/gc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,7 +200,7 @@ int main(int argc, char **argv) {
     assert(mlf_apply3(seq_p, seq_a, plus7, mlf_integer("5")) == mlf_integer("12"));
     assert(thunk_evals == 1 && fn_calls == 1);
 
-    /* 5. GC liveness negative control across over-applied PRIMITIVE (apply4 with GC_gcollect). */
+    /* 5. GC liveness negative control across over-applied PRIMITIVE (apply4 with mlf_gc_collect). */
     fn_calls = 0;
     gc_thunk_evals = 0;
     MlfValue *gc_t = mlf_thunk(gc_stress_thunk, NULL);
@@ -212,12 +211,11 @@ int main(int argc, char **argv) {
     assert(gc_thunk_evals == 1 && fn_calls == 1);
     assert(str_eq(joined, "live-left-live-right"));
 
-    /* 6. Zero-allocation check on steady-state saturated PRIMITIVE calls (non-debug). */
-#if !defined(GC_DEBUG) && !defined(GC_DEBUG_REPLACEMENT)
+    /* 6. Zero-allocation check on steady-state saturated PRIMITIVE calls. */
     MlfValue *sub_p = mlf_primitive(PRIM_SUB_INT);
     MlfValue *i100 = mlf_integer("100");
     MlfValue *i58 = mlf_integer("58");
-    /* Warm up GC_INIT. */
+    /* Warm up GC initialization. */
     assert(mlf_apply2(sub_p, i100, i58) == mlf_integer("42"));
     size_t b0 = mlf_gc_total_alloc_bytes();
     for (int i = 0; i < 1000; ++i) {
@@ -227,7 +225,6 @@ int main(int argc, char **argv) {
     }
     size_t b1 = mlf_gc_total_alloc_bytes();
     assert(b1 == b0);
-#endif
 
     /* 7. CONSTRUCTOR arity 1, 2, 3, 4, 5: under-saturated, exact-saturated, reusable PAPs, GC liveness. */
     MlfValue *c1 = mlf_apply1(mlf_constructor(21, 1), mlf_integer("11"));

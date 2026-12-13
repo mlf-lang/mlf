@@ -4,7 +4,6 @@
 #include "../../runtime/mlf_runtime.h"
 #include "test_case_events.h"
 #include "../../runtime/mlf_process_supervisor.h"
-#include <gc/gc.h>
 #include <stdio.h>
 #include <stdlib.h>
 static unsigned stage, checks, callbacks;
