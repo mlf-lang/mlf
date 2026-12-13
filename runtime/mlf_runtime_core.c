@@ -874,13 +874,21 @@ static void remset_tables_push_vec(RemTableVec *vec, MlfObj *table) {
     vec->data[vec->count++] = table;
 }
 
-static inline void mlf_wb_table(MlfObj *table, MlfValue *key, MlfValue *val) {
-    if (MLF_UNLIKELY(nursery_enabled &&
-                     (is_movable_or_pinned_nursery_ptr(key) ||
-                      is_movable_or_pinned_nursery_ptr(val)))) {
-        remset_tables_push_vec(&remset_tables, table);
-        if (remset_tables.count > nursery_stats.tables_peak)
-            nursery_stats.tables_peak = remset_tables.count;
+/* IntTable keys and values are strictly evaluated INTEGER values (63-bit
+ * tagged immediates or OldGen INTEGER objects; tag_nursery_eligible == 0).
+ * Neither can ever point into the Nursery, so the hot path needs no write
+ * barrier; under MLF_GC_VERIFY=2, assert the invariant out-of-line. */
+static MLF_NOINLINE void mlf_verify_int_table_non_nursery_slow(MlfValue *key, MlfValue *val) {
+    if (is_movable_or_pinned_nursery_ptr(key) || is_movable_or_pinned_nursery_ptr(val)) {
+        fprintf(stderr, "Runtime: FATAL nursery pointer written to IntTable key=%p val=%p\n",
+                (void *)key, (void *)val);
+        abort();
+    }
+}
+
+static inline void mlf_verify_int_table_non_nursery(MlfValue *key, MlfValue *val) {
+    if (MLF_UNLIKELY(nursery_verify >= 2)) {
+        mlf_verify_int_table_non_nursery_slow(key, val);
     }
 }
 
@@ -4743,7 +4751,7 @@ MlfValue *mlf_write_int_table(MlfValue *table, MlfValue *key, MlfValue *entry) {
             khiter_t i = kh_put(mlf_tagged,t,key,&inserted);
             if (inserted < 0) fail("out of memory");
             kh_val(t,i) = entry;
-            mlf_wb_table(tbl, key, entry);
+            mlf_verify_int_table_non_nursery(key, entry);
             TABLE_WRITTEN(tbl_val,inserted);
             return mlf_constructor(1,0);
         }
@@ -4755,7 +4763,7 @@ MlfValue *mlf_write_int_table(MlfValue *table, MlfValue *key, MlfValue *entry) {
     khiter_t i = kh_put(mlf_int,t,key,&inserted);
     if (inserted < 0) fail("out of memory");
     kh_val(t,i) = entry;
-    mlf_wb_table(tbl, key, entry);
+    mlf_verify_int_table_non_nursery(key, entry);
     TABLE_WRITTEN(tbl_val,inserted);
     return mlf_constructor(1,0);
 }
@@ -4788,7 +4796,7 @@ MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
             MlfValue *old = inserted ? small(0) : kh_val(t,i);
             MlfValue *sum = add_evaluated_integers(old,delta);
             kh_val(t,i) = sum;
-            mlf_wb_table(tbl, key, sum);
+            mlf_verify_int_table_non_nursery(key, sum);
             TABLE_WRITTEN(table,inserted);
             return old;
         }
@@ -4802,7 +4810,7 @@ MlfValue *mlf_add_int_table(MlfValue *table, MlfValue *key, MlfValue *delta) {
     MlfValue *old = inserted ? small(0) : kh_val(t,i);
     MlfValue *sum = add_evaluated_integers(old,delta);
     kh_val(t,i) = sum;
-    mlf_wb_table(tbl, key, sum);
+    mlf_verify_int_table_non_nursery(key, sum);
     TABLE_WRITTEN(table,inserted);
     return old;
 }
