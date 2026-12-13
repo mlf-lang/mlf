@@ -18,6 +18,7 @@ module Package.Build where {
   import qualified Package.DependencyMode as Mode;
   import qualified Package.NativeArtifact as Native;
   import qualified Package.Release as R;
+  import qualified Package.RuntimeLibs as RuntimeLibs;
   data ReportBuffer = ReportBuffer Bool (Maybe J.Json);
   data CachedNative = CachedNative String J.Json J.Json;
   data ScheduleCache =
@@ -999,7 +1000,7 @@ module Package.Build where {
     };
   reportKeys :: [] String;
   reportKeys =
-    O.words "commands builds crates releases codegen native_inputs dependency_modes tests pending-publications";
+    O.words "commands builds crates releases codegen native_inputs runtime_header_bindings dependency_modes tests pending-publications";
   mergeReport :: Builder -> J.Json -> IO ();
   mergeReport b saved =
     S.mapM_ (\key -> S.mapM_ (record b key) (J.values (J.getOr key (J.Array []) saved)))
@@ -2109,20 +2110,174 @@ module Package.Build where {
                  (J.set "flags" (J.stringArray options) (pgoInputs profile inputs))
           else inputs
       };
-      cachedResult b "runtime object" nativeInputs
-        (\work ->
-           do {
-             ignored <-
-               capture b (if profiled then O.parent runtime else work)
-                 (S.append ((:) (clang b) options)
-                    ((:) "-c"
-                       ((:) (if profiled then O.base runtime else runtime)
-                          ((:) "-o" ((:) (work ++ "/runtime.o") [])))))
-                 ""
-                 "";
-             present <- fileExists (work ++ "/runtime.o");
-             O.require present "C compiler did not produce runtime object"
-           })
+      let {
+        compileFresh =
+          cachedResult b "runtime object" nativeInputs
+            (\work ->
+               do {
+                 ignored <-
+                   capture b (if profiled then O.parent runtime else work)
+                     (S.append ((:) (clang b) options)
+                        ((:) "-c"
+                           ((:) (if profiled then O.base runtime else runtime)
+                              ((:) "-o" ((:) (work ++ "/runtime.o") [])))))
+                     ""
+                     "";
+                 present <- fileExists (work ++ "/runtime.o");
+                 O.require present "C compiler did not produce runtime object"
+               });
+        requestedLibs = J.getText "runtime-libs" "" (config b)
+      };
+      if profiled || eqString requestedLibs ""
+      then compileFresh
+      else do {
+             let {
+               system = J.getText "system" "" (tools b);
+               machine = J.getText "machine" "" (tools b);
+               archiveCflags = RuntimeLibs.compileFlags system allFlags;
+               probeDir = directory b ++ "/runtime-libs-probe"
+             };
+             verified <-
+               RuntimeLibs.verify requestedLibs probeDir (clang b) runtime archiveCflags
+                 gc (J.get "gmp" (tools b)) system machine;
+             case verified of {
+               Right verifiedLibs ->
+                 let {
+                   coreArchive = RuntimeLibs.verifiedCorePath verifiedLibs;
+                   sysArchive = RuntimeLibs.verifiedSysPath verifiedLibs;
+                   coreSha = RuntimeLibs.verifiedCoreSha verifiedLibs;
+                   sysSha = RuntimeLibs.verifiedSysSha verifiedLibs;
+                   fp = RuntimeLibs.verifiedFingerprint verifiedLibs;
+                   headerBindings = RuntimeLibs.verifiedHeaderBindings verifiedLibs;
+                   manifest = RuntimeLibs.verifiedManifest verifiedLibs;
+                   manifestText = J.render manifest ++ "\n";
+                   archiveInputs =
+                     J.set "runtime-libs-core-sha256" (J.str coreSha)
+                       (J.set "runtime-libs-sys-sha256" (J.str sysSha)
+                          (J.set "runtime-libs-header-bindings" headerBindings
+                             (J.set "runtime-libs-fingerprint" (J.str fp)
+                                (J.set "runtime-libs-format" (J.str RuntimeLibs.manifestFormat) inputs))));
+                   expectedArchiveFiles =
+                     S.sortBy compareString
+                       [RuntimeLibs.coreArchiveName, RuntimeLibs.sysArchiveName, RuntimeLibs.manifestName];
+                   validateCached dest =
+                     do {
+                       let {
+                         cPath = dest ++ ("/" ++ RuntimeLibs.coreArchiveName);
+                         sPath = dest ++ ("/" ++ RuntimeLibs.sysArchiveName);
+                         mPath = dest ++ ("/" ++ RuntimeLibs.manifestName);
+                         objPath = dest ++ "/runtime.o"
+                       };
+                       objPresent <- fileExists objPath;
+                       cOk <- fileExists cPath;
+                       sOk <- fileExists sPath;
+                       mOk <- fileExists mPath;
+                       stampParsed <- readProofJson (dest ++ "/artifact.json");
+                       let {
+                         stampExact =
+                           case stampParsed of {
+                             Just stamp ->
+                               case J.get "files" stamp of {
+                                 J.Object rows ->
+                                   S.eqList eqString
+                                     (S.sortBy compareString (S.map S.fst rows))
+                                     expectedArchiveFiles;
+                                 _ -> False
+                               };
+                             Nothing -> False
+                           }
+                       };
+                       if objPresent || S.not (cOk && (sOk && (mOk && stampExact)))
+                       then ioReturn False
+                       else do {
+                              cHash <- fileDigest cPath;
+                              sHash <- fileDigest sPath;
+                              mWant <- RuntimeLibs.digestString manifestText;
+                              mHash <- fileDigest mPath;
+                              ioReturn
+                                (eqString cHash coreSha &&
+                                 (eqString sHash sysSha && eqString mHash mWant))
+                            }
+                     }
+                 } in
+                 do {
+                   record b "runtime_header_bindings" (J.Object [(,) "bindings" headerBindings]);
+                   cachedCheckedResult b "runtime archives" archiveInputs validateCached
+                     (\work ->
+                        do {
+                          let {
+                            destCore = work ++ ("/" ++ RuntimeLibs.coreArchiveName);
+                            destSys = work ++ ("/" ++ RuntimeLibs.sysArchiveName)
+                          };
+                          O.copy coreArchive destCore;
+                          O.copy sysArchive destSys;
+                          copiedCore <- fileDigest destCore;
+                          copiedSys <- fileDigest destSys;
+                          O.require (eqString copiedCore coreSha && eqString copiedSys sysSha)
+                            "verified runtime archive changed during staging";
+                          writeFile (work ++ ("/" ++ RuntimeLibs.manifestName)) manifestText
+                        })
+                 };
+               Left reason ->
+                 do {
+                   putErr
+                     ("mlfpkg: runtime-libs verification failed (" ++
+                      (reason ++ "); falling back to source compile\n"));
+                   O.mkdir probeDir;
+                   resolvedProbe <- canonicalPath probeDir;
+                   preDeps <-
+                     RuntimeLibs.withExclusiveDir (resolvedProbe ++ ".lock")
+                       (O.join resolvedProbe ".mlf-runtime-fallback-")
+                       (\workDir ->
+                          RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options);
+                   record b "runtime_header_bindings" (J.Object [(,) "bindings" preDeps]);
+                   let {
+                     fallbackInputs = J.set "runtime-header-bindings" preDeps nativeInputs;
+                     validateFallback dest =
+                       do {
+                         objOk <- fileExists (dest ++ "/runtime.o");
+                         corePresent <- fileExists (dest ++ ("/" ++ RuntimeLibs.coreArchiveName));
+                         sysPresent <- fileExists (dest ++ ("/" ++ RuntimeLibs.sysArchiveName));
+                         stampParsed <- readProofJson (dest ++ "/artifact.json");
+                         let {
+                           stampExact =
+                             case stampParsed of {
+                               Just stamp ->
+                                 case J.get "files" stamp of {
+                                   J.Object rows -> S.eqList eqString (S.map S.fst rows) ["runtime.o"];
+                                   _ -> False
+                                 };
+                               Nothing -> False
+                             }
+                         };
+                         ioReturn (objOk && (S.not corePresent && (S.not sysPresent && stampExact)))
+                       }
+                   };
+                   cachedCheckedResult b "runtime object" fallbackInputs validateFallback
+                     (\work ->
+                        do {
+                          let { depFile = work ++ "/runtime.d" };
+                          ignored <-
+                            capture b work
+                              (S.append ((:) (clang b) options)
+                                 (S.append ["-MD", "-MT", "runtime.o", "-MF", depFile, "-c", runtime, "-o", work ++ "/runtime.o"] []))
+                              ""
+                              "";
+                          present <- fileExists (work ++ "/runtime.o");
+                          O.require present "C compiler did not produce runtime object";
+                          actualDeps <- RuntimeLibs.depBindingsFromFile work depFile;
+                          O.remove depFile;
+                          postDeps <-
+                            RuntimeLibs.withExclusiveDir (resolvedProbe ++ ".lock")
+                              (O.join resolvedProbe ".mlf-runtime-fallback-post-")
+                              (\workDir ->
+                                 RuntimeLibs.probeSingleDepBindings workDir (clang b) runtime options);
+                          O.require (J.equal preDeps actualDeps && J.equal preDeps postDeps)
+                            "runtime headers changed during fallback compile"
+                        })
+                 }
+             }
+           }
     };
   emitCrate :: Builder -> String -> String -> String -> IO String;
   emitCrate b crate metadataHash objectHash =
@@ -2768,10 +2923,61 @@ module Package.Build where {
     else verifyNativeLink b objects;
     ioReturn result
   };
+  verifyRuntimeArchives :: String -> String -> String -> IO ();
+  verifyRuntimeArchives runtime expectedCore expectedSys = do {
+    actualCore <- fileDigest (runtime ++ ("/" ++ RuntimeLibs.coreArchiveName));
+    actualSys <- fileDigest (runtime ++ ("/" ++ RuntimeLibs.sysArchiveName));
+    O.require (eqString actualCore expectedCore && eqString actualSys expectedSys)
+      "runtime archives changed before or during native link"
+  };
   linkNativeObjects b llvm runtime gc profile objects =
     do {
       llvmHash <- cachedFileDigest b (llvm ++ "/program.o");
-      runtimeHash <- cachedFileDigest b (runtime ++ "/runtime.o");
+      runtimeStamp <- cachedReadJson b (runtime ++ "/artifact.json");
+      let {
+        stampInputs = J.get "inputs" runtimeStamp;
+        stampFiles = J.get "files" runtimeStamp;
+        coreArchive = runtime ++ ("/" ++ RuntimeLibs.coreArchiveName);
+        sysArchive = runtime ++ ("/" ++ RuntimeLibs.sysArchiveName);
+        system = J.getText "system" "" (tools b);
+        isArchiveArtifact = J.has "runtime-libs-format" stampInputs
+      };
+      (,,) runtimeInputField runtimeLinkItems archiveCheck <-
+        if isArchiveArtifact
+        then do {
+               strayObj <- fileExists (runtime ++ "/runtime.o");
+               O.require
+                 (S.not strayObj &&
+                  (S.not (J.has "runtime.o" stampFiles) &&
+                   (J.has RuntimeLibs.coreArchiveName stampFiles &&
+                    (J.has RuntimeLibs.sysArchiveName stampFiles &&
+                     J.has RuntimeLibs.manifestName stampFiles))))
+                 "corrupt or mixed runtime archives cache artifact";
+               let {
+                 expectedCore = J.getText RuntimeLibs.coreArchiveName "" stampFiles;
+                 expectedSys = J.getText RuntimeLibs.sysArchiveName "" stampFiles;
+                 inputCore = J.getText "runtime-libs-core-sha256" "" stampInputs;
+                 inputSys = J.getText "runtime-libs-sys-sha256" "" stampInputs
+               };
+               O.require (eqString expectedCore inputCore && eqString expectedSys inputSys)
+                 "runtime archive stamp does not match verified digests";
+               verifyRuntimeArchives runtime expectedCore expectedSys;
+               ioReturn
+                 ((,,)
+                    ((,) "runtime-archives" (obj2 "core" (J.str expectedCore) "sys" (J.str expectedSys)))
+                    (RuntimeLibs.archiveLinkArgs system coreArchive sysArchive)
+                    (Just ((,) expectedCore expectedSys)))
+             }
+        else do {
+               O.require
+                 (J.has "runtime.o" stampFiles &&
+                  (S.not (J.has RuntimeLibs.coreArchiveName stampFiles) &&
+                   S.not (J.has RuntimeLibs.sysArchiveName stampFiles)))
+                 "corrupt or mixed runtime object cache artifact";
+               runtimeHash <- cachedFileDigest b (runtime ++ "/runtime.o");
+               ioReturn
+                 ((,,) ((,) "runtime-object" (J.str runtimeHash)) ((:) (runtime ++ "/runtime.o") []) Nothing)
+             };
       let {
         libraries =
           S.append (J.getStrings "flags" (J.get "gmp" (tools b))) (J.getStrings "flags" gc)
@@ -2800,7 +3006,7 @@ module Package.Build where {
                   (O.words "clang system machine native_environment gmp"))
                ((:) ((,) "gc" gc)
                   ((:) ((,) "llvm-object" (J.str llvmHash))
-                     ((:) ((,) "runtime-object" (J.str runtimeHash))
+                     ((:) runtimeInputField
                         ((:) ((,) "flags" (J.stringArray (S.append options trailing))) [])))))
       };
       let { withLibraries = if S.null objects then inputs else J.set "native-crates" (J.Array objects) inputs };
@@ -2811,14 +3017,22 @@ module Package.Build where {
             else withLibraries))
         (\work ->
            do {
+             case archiveCheck of {
+               Just ((,) expectedCore expectedSys) -> verifyRuntimeArchives runtime expectedCore expectedSys;
+               Nothing -> ioReturn ()
+             };
              ignored <-
                capture b work
                  (S.append ((:) (clang b) options)
                     (S.append ((:) (llvm ++ "/program.o") (S.map (J.getText "path" "") objects))
-                       ((:) (runtime ++ "/runtime.o") (S.append trailing
-                          ["-o", executable b (work ++ "/program")]))))
+                       (S.append runtimeLinkItems
+                          (S.append trailing ["-o", executable b (work ++ "/program")]))))
                  ""
                  "";
+             case archiveCheck of {
+               Just ((,) expectedCore expectedSys) -> verifyRuntimeArchives runtime expectedCore expectedSys;
+               Nothing -> ioReturn ()
+             };
              present <- fileExists (executable b (work ++ "/program"));
              O.require present "linker did not produce executable";
              copyWindowsFiles b work
@@ -3432,6 +3646,36 @@ module Package.Build where {
       report <- readReport b;
       completeWithReport b report
     };
+  verifyDepBindingsWith :: Builder -> J.Json -> IO ();
+  verifyDepBindingsWith b entry =
+    case entry of {
+      J.Object _ ->
+        case J.get "bindings" entry of {
+          J.Array rows ->
+            do {
+              O.require (S.not (S.null rows)) "empty runtime header dependency binding record";
+              S.mapM_
+                (\row ->
+                   case row of {
+                     J.Array [J.String origPath, J.String expectedReal, J.String expectedSha] ->
+                       do {
+                         present <- fileExists origPath;
+                         O.require present ("runtime header dependency missing: " ++ origPath);
+                         actualReal <- canonicalPath origPath;
+                         O.require (eqString actualReal expectedReal)
+                           ("runtime header dependency target changed: " ++ origPath);
+                         actualSha <- cachedFileDigest b actualReal;
+                         O.require (eqString actualSha expectedSha)
+                           ("runtime header dependency changed: " ++ origPath)
+                       };
+                     _ -> O.fatal "invalid runtime header dependency binding row"
+                   })
+                rows
+            };
+          _ -> O.fatal "missing bindings array in runtime_header_bindings record"
+        };
+      _ -> O.fatal "invalid runtime_header_bindings record"
+    };
   verifyInputs :: Builder -> IO ();
   verifyInputs b = validate b;
   validate :: Builder -> IO ();
@@ -3486,6 +3730,7 @@ module Package.Build where {
              verifyHashesWith b (J.get "headers" value)
            })
         (J.values (J.getOr "native_inputs" (J.Array []) report));
+      S.mapM_ (verifyDepBindingsWith b) (J.values (J.getOr "runtime_header_bindings" (J.Array []) report));
       S.mapM_
         (\row ->
            do {

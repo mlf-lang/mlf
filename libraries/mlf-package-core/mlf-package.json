@@ -27,6 +27,7 @@
       "Package.NativeArtifact": "Package/NativeArtifact.hs",
       "Package.OS": "Package/OS.hs",
       "Package.Release": "Package/Release.hs",
+      "Package.RuntimeLibs": "Package/RuntimeLibs.hs",
       "Package.Scheduler": "Package/Scheduler.hs"
     }
   },

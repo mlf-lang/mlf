@@ -674,6 +674,11 @@
       "role": "implementation"
     },
     {
+      "module": "Package.RuntimeLibs",
+      "path": "libraries/mlf-package-core/Package/RuntimeLibs.hs",
+      "role": "implementation"
+    },
+    {
       "module": "Package.Scheduler",
       "path": "libraries/mlf-package-core/Package/Scheduler.hs",
       "role": "implementation"

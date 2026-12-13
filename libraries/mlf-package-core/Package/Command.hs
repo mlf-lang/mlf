@@ -10,11 +10,12 @@ module Package.Command where {
   import qualified Package.Json as J;
   import qualified Package.Manifest as M;
   import qualified Package.Build as B;
+  import qualified Package.RuntimeLibs as RuntimeLibs;
   import qualified Package.Distribution as Distribution;
   import qualified Package.Scheduler as Scheduler;
   usage :: String;
   usage =
-    "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--gc-prefix DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n";
+    "Usage: mlfpkg [--manifest FILE] [--build-dir DIR] [--cache-dir DIR] [--compiler TOOL] [--clang TOOL]\n              [--pkg-config TOOL] [--runtime FILE] [--runtime-libs DIR] [--gc-prefix DIR] [--timeout SECONDS] [--jobs N] [--locked] [--offline]\n              [--pgo-generate TARGET | --pgo-target TARGET --pgo-use FILE]\n              plan | lock | build [--target NAME ...] [--crate-layout single|multi] [--schedule split|fused] [--link-mode ir|native] | test [--target NAME ...] | run NAME [-- ARGS...]\n              release DIRECTORY | pack RELEASE_DIRECTORY ASSET_FILE | runtime-libs OUTPUT_DIR\nPackage manifests: mlf-package.json. Dependencies select local source, checked directories, or pinned GitHub release assets.\n";
   -- Plans and build caches keep the full snapshot. Only fetched packages
   -- have a resolution identity independent of the working tree.
   remoteLock :: J.Json -> J.Json;
@@ -46,7 +47,7 @@ module Package.Command where {
     (:) "--offline" rest -> options (J.set "offline" (J.Boolean True) config) rest;
     (:) "build" rest -> buildOptions config [] rest;
     (:) flag ((:) value rest) ->
-      if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --gc-prefix --timeout --jobs --pgo-generate --pgo-target --pgo-use")
+      if S.elem eqString flag (O.words "--manifest --build-dir --cache-dir --compiler --clang --pkg-config --runtime --runtime-libs --gc-prefix --timeout --jobs --pgo-generate --pgo-target --pgo-use")
       then options (J.set (O.drop 2 flag) (J.str value) config) rest
       else if Scheduler.strategyFlag flag then do {
         updated <- strategyOption config flag value;
@@ -77,7 +78,7 @@ module Package.Command where {
   -- relative input paths retain their meaning; bare tool names stay on PATH.
   planPaths cwd config = J.object (S.map (\row -> case row of {
     (,) key (J.String value) -> let {
-      path = S.elem eqString key ["build-dir", "cache-dir", "runtime", "gc-prefix", "pgo-use"];
+      path = S.elem eqString key ["build-dir", "cache-dir", "runtime", "runtime-libs", "gc-prefix", "pgo-use"];
       tool = S.elem eqString key ["clang", "pkg-config", "compiler"] &&
         S.length (O.split 47 (O.normalize value)) > 1
     } in if (path || tool) && S.not (eqString value "") then (,) key (J.str (O.join cwd value)) else row;
@@ -391,6 +392,70 @@ module Package.Command where {
          S.append (S.map (\name -> Scheduler.request name (J.get name executables) True) required)
            (S.map (\name -> Scheduler.request ("test-" ++ name) (J.get name tests) False)
               (S.filter (\name -> J.has "main" (J.get name tests)) names));
+  buildRuntimeLibs :: J.Json -> String -> IO ();
+  buildRuntimeLibs config outputDir = do {
+    outputIsFile <- fileExists outputDir;
+    O.require (S.not outputIsFile) ("runtime-libs output path is a file: " ++ outputDir);
+    clangPath <- O.which (J.getText "clang" "clang" config);
+    pkgPath <- O.which (J.getText "pkg-config" "pkg-config" config);
+    let { requestedRuntime = J.getText "runtime" "" config };
+    explicitRuntime <-
+      if S.not (eqString requestedRuntime "")
+      then do {
+        rtPresent <- fileExists requestedRuntime;
+        O.require rtPresent ("runtime file missing: " ++ requestedRuntime);
+        resolved <- canonicalPath requestedRuntime;
+        ioReturn resolved
+      } else ioReturn "";
+    O.mkdir outputDir;
+    resolvedOut <- canonicalPath outputDir;
+    (,) ((,,) runtimePath cflags gc) ((,,) gmp system machine) <-
+      RuntimeLibs.withExclusiveDir (resolvedOut ++ ".lock") (O.join resolvedOut ".mlf-runtime-libs-probe-")
+        (\probeDir -> do {
+          systemText <- B.raw probeDir ["/usr/bin/uname", "-s"];
+          machineText <- B.raw probeDir ["/usr/bin/uname", "-m"];
+          let { system = O.trim systemText; machine = O.trim machineText };
+          gmpText <- B.raw probeDir (S.append [pkgPath] (O.words "--cflags --libs gmp"));
+          gmp <- B.flagIdentity (B.flags gmpText);
+          let { gcPrefix = J.getText "gc-prefix" "" config };
+          gcSelected <-
+            if eqString gcPrefix ""
+            then do {
+              gcText <- B.raw probeDir (S.append [pkgPath] (O.words "--cflags --libs bdw-gc"));
+              ioReturn (B.flags gcText)
+            } else do {
+              path <- canonicalPath gcPrefix;
+              let { library = path ++ (if eqString system "Windows" then "/lib/libgc.dll.a" else "/lib/libgc.a") };
+              present <- fileExists library;
+              O.require present ("missing BDWGC library: " ++ library);
+              ioReturn
+                ((:) ("-I" ++ (path ++ "/include"))
+                   ((:) library (if eqString system "Linux" then (:) "-ldl" [] else [])))
+            };
+          gc <- B.flagIdentity gcSelected;
+          runtimePath <-
+            if S.not (eqString explicitRuntime "")
+            then ioReturn explicitRuntime
+            else let { comp = J.getText "compiler" "" config } in
+                 if S.not (eqString comp "")
+                 then do {
+                   compPath <- O.which comp;
+                   rtText <- B.raw probeDir [compPath, "--llvm-runtime"];
+                   canonicalPath (O.trim rtText)
+                 } else do {
+                   present <- fileExists "runtime/mlf_runtime.c";
+                   O.require present "missing --runtime PATH for runtime-libs";
+                   canonicalPath "runtime/mlf_runtime.c"
+                 };
+          let {
+            allFlags = S.append (J.getStrings "flags" gmp) (J.getStrings "flags" gc);
+            cflags = RuntimeLibs.compileFlags system allFlags
+          };
+          ioReturn ((,) ((,,) runtimePath cflags gc) ((,,) gmp system machine))
+        });
+    _ <- RuntimeLibs.build resolvedOut clangPath runtimePath cflags gc gmp system machine;
+    putStrLn (O.join resolvedOut RuntimeLibs.manifestName)
+  };
   run :: [] String -> IO ();
   run args =
     do {
@@ -399,12 +464,18 @@ module Package.Command where {
       defaultClang <- O.envDefault "MLF_CLANG" "clang";
       clang <- O.envDefault "CC" defaultClang;
       gc <- getEnv "MLF_GC_PREFIX";
-      boundValueShared27 <-
-        options
-          (B.info
-             ((:) ((,) "compiler" (J.str compiler))
-                ((:) ((,) "clang" (J.str clang)) ((:) ((,) "gc-prefix" (J.str gc)) []))))
-          args;
+      runtimeLibsEnv <- getEnv "MLF_RUNTIME_LIBS_DIR";
+      let {
+        baseConfig =
+          B.info
+            ((:) ((,) "compiler" (J.str compiler))
+               ((:) ((,) "clang" (J.str clang)) ((:) ((,) "gc-prefix" (J.str gc)) [])));
+        initialConfig =
+          if eqString runtimeLibsEnv ""
+          then baseConfig
+          else J.set "runtime-libs" (J.str runtimeLibsEnv) baseConfig
+      };
+      boundValueShared27 <- options initialConfig args;
       case boundValueShared27 of {
         (,) parsed command ->
           do {
@@ -414,6 +485,10 @@ module Package.Command where {
             O.require (S.not (Scheduler.hasStrategy config) || case command of {
               (:) action _ -> S.elem eqString action ["build", "plan"]; [] -> False
             }) "crate strategies apply to build and plan";
+            case command of {
+              ["runtime-libs", outputDir] -> buildRuntimeLibs config outputDir;
+              (:) "runtime-libs" _ -> O.fatal usage;
+              _ ->
             let {
               matchValueShared14 = command
             } in
@@ -2282,6 +2357,7 @@ module Package.Command where {
                                                 }
                                };
               [] -> O.fatal usage
+            }
             }
           }
       }

@@ -7,11 +7,14 @@ module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateD
   import Bootstrap.Types;
   import qualified Bootstrap.Std as S;
   import qualified Bootstrap.CompilerCore as Core;
+  import qualified Bootstrap.LLVM as LLVM;
   import qualified MLF.PreparedCompiler as Prepared;
   import qualified MLF.PreparedNativeData as Native;
+  import qualified Package.Build as Build;
   import qualified Package.Json as J;
   import qualified Package.DependencyMode as Mode;
   import qualified Package.OS as O;
+  import qualified Package.RuntimeLibs as RuntimeLibs;
 
   fatal :: forall a. String -> IO a;
   fatal message = do { putErr ("emlf: " ++ message ++ "\n"); exitWith 1; panic "exitWith returned" };
@@ -62,12 +65,44 @@ module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateD
         then O.parent resolved else O.join resolved name)
     }
   };
+  stripTrailingSlashes :: String -> String;
+  stripTrailingSlashes path =
+    let { clean = O.normalize path } in
+    if stringLength clean > 1 && O.ends "/" clean &&
+       S.not (O.drivePath clean && stringLength clean == 3)
+    then stripTrailingSlashes (stringSlice clean 0 (stringLength clean - 1))
+    else clean;
+  freshDirectory :: String -> IO ();
   freshDirectory path = do {
-    present <- exists path;
-    require (S.not present) ("build directory must be fresh: " ++ path);
-    ensureDirectory (O.parent path);
-    code <- O.exec "" ["/bin/mkdir", "-m", "700", path] "" "" "" 1800;
-    require (code == 0) ("cannot create fresh build directory: " ++ path)
+    let { clean = stripTrailingSlashes path };
+    present0 <- exists clean;
+    require (S.not present0) ("build directory must be fresh: " ++ path);
+    target <- destinationPath clean;
+    let {
+      normalizedTarget = stripTrailingSlashes target;
+      parent = O.parent normalizedTarget;
+      name = O.base normalizedTarget
+    };
+    require (S.not (eqString parent normalizedTarget || eqString name ""))
+      ("invalid build directory: " ++ path);
+    ensureDirectory parent;
+    canonicalParent <- canonicalPath parent;
+    let {
+      resolvedTarget = O.join canonicalParent name;
+      lockPath = O.join canonicalParent ".emlf-build.lock"
+    };
+    require (S.not (eqString resolvedTarget lockPath))
+      ("build directory conflicts with lock file: " ++ path);
+    created <-
+      RuntimeLibs.withFileLock lockPath
+        (do {
+           present <- exists resolvedTarget;
+           if present then ioReturn False else do {
+             O.mkdir resolvedTarget;
+             ioReturn True
+           }
+         });
+    require created ("build directory must be fresh: " ++ path)
   };
   allocateDirectory :: String -> Int -> IO String;
   allocateDirectory prefix serial = do {
@@ -118,10 +153,336 @@ module MLF.NativeBuild (run, protect, destinationPath, freshDirectory, allocateD
     protected <- S.mapM destinationPath paths;
     require (S.not (S.elem eqString resolved protected)) "output would replace a compilation input"
   };
+  ancestors :: String -> [] String;
+  ancestors path =
+    (:) path (if eqString (O.parent path) path then [] else ancestors (O.parent path));
+  chooseRuntime :: [] String -> IO String;
+  chooseRuntime paths =
+    case paths of {
+      [] -> fatal "cannot find runtime/mlf_runtime.c beside the compiler or current directory";
+      (:) path rest -> do {
+        c <- fileExists (path ++ "/runtime/mlf_runtime.c");
+        h <- fileExists (path ++ "/runtime/mlf_runtime.h");
+        if c && h then canonicalPath (path ++ "/runtime/mlf_runtime.c") else chooseRuntime rest
+      }
+    };
+  findStandaloneRuntime :: String -> String -> IO String;
+  findStandaloneRuntime compiler cwd = do {
+    override <- getEnv "MLF_RUNTIME";
+    if S.not (eqString override "")
+    then canonicalPath override
+    else chooseRuntime (S.append (ancestors (O.parent compiler)) (ancestors cwd))
+  };
+  resolveStandaloneLibs :: String -> IO String;
+  resolveStandaloneLibs compiler = do {
+    override <- getEnv "MLF_RUNTIME_LIBS_DIR";
+    if S.not (eqString override "")
+    then ioReturn override
+    else let {
+      candidate = O.join (O.parent (O.parent compiler)) "lib/mlf-runtime"
+    } in do {
+      present <- directoryExists candidate;
+      ioReturn (if present then candidate else "")
+    }
+  };
+  standaloneStackFlags :: String -> [] String;
+  standaloneStackFlags system =
+    if eqString system "Darwin"
+    then ["-Wl,-stack_size,0x10000000"]
+    else if eqString system "Windows"
+         then ["-Wl,--stack,268435456", "-lshell32", "-Wl,--no-insert-timestamp"]
+         else [];
+  runStandalone :: PreludeMode -> [] String -> String -> String -> String -> IO ();
+  runStandalone selected roots sourceText outputText requestedBuild = do {
+    source <- canonicalPath sourceText;
+    present <- fileExists source;
+    require present ("source file missing: " ++ source);
+    cwd <- canonicalPath ".";
+    let { output = O.join cwd outputText };
+    compiler <- getExecutablePath;
+    protect output [source, compiler];
+    isDirectory <- directoryExists output;
+    require (S.not isDirectory) "output is a directory";
+    sourceHash <- fileDigest source;
+    compiled <- Prepared.compileSourceWithDecisions Mode.emit selected roots (Prepared.SourceFile source);
+    case compiled of {
+      Left err -> fatal (Core.prettyError err);
+      Right value -> do {
+        let { sourceInputs = Prepared.compiledInputs value };
+        protect output (S.map S.fst sourceInputs);
+        _ <- validateSources sourceInputs;
+        case LLVM.emitCheckedChunks True (Prepared.checkedTerm value) of {
+          Left msg -> fatal msg;
+          Right chunks -> do {
+              let {
+                selectedBuild =
+                  if eqString requestedBuild ""
+                  then O.join (O.parent output) (".emlf-" ++ O.base output ++ "-")
+                  else stripTrailingSlashes (O.join cwd requestedBuild)
+              };
+              ensureDirectory (O.parent output);
+              build <-
+                if eqString requestedBuild ""
+                then do {
+                  canonicalOutParent <- canonicalPath (O.parent output);
+                  let {
+                    lockPath = O.join canonicalOutParent ".emlf-build.lock";
+                    canonicalPrefix = O.join canonicalOutParent (".emlf-" ++ O.base output ++ "-")
+                  };
+                  protect output [lockPath];
+                  RuntimeLibs.allocateExclusiveDir lockPath canonicalPrefix
+                } else do {
+                  targetBuild <- destinationPath selectedBuild;
+                  let {
+                    cleanTarget = stripTrailingSlashes targetBuild;
+                    buildLockPath = O.join (O.parent cleanTarget) ".emlf-build.lock"
+                  };
+                  protect output [cleanTarget, buildLockPath];
+                  freshDirectory selectedBuild;
+                  ioReturn selectedBuild
+                };
+              protect output (S.map (\name -> build ++ "/" ++ name)
+                ["receipt.json", "program.ll", "program.o", "program",
+                 "mlf_runtime_core.o", "mlf_runtime_sys.o", "mlf_process_supervisor.o",
+                 "llvm.stdout", "llvm.stderr", "link.stdout", "link.stderr"]);
+              canonicalOutput <- destinationPath output;
+              canonicalBuild <- canonicalPath build;
+              protect output [O.join (O.parent canonicalBuild) ".emlf-build.lock"];
+              require
+                (S.not (eqString canonicalOutput canonicalBuild ||
+                        O.starts (canonicalBuild ++ "/") canonicalOutput))
+                "output overlaps build directory";
+              defaultClang <- O.envDefault "MLF_CLANG" "clang";
+              clangName <- O.envDefault "CC" defaultClang;
+              clang <- O.which clangName;
+              pkg <- O.which "pkg-config";
+              let { probeDir = build ++ "/probe" };
+              O.mkdir probeDir;
+              systemText <- Build.raw probeDir ["/usr/bin/uname", "-s"];
+              machineText <- Build.raw probeDir ["/usr/bin/uname", "-m"];
+              let { system = O.trim systemText; machine = O.trim machineText };
+              gmpText <- Build.raw probeDir (S.append [pkg] (O.words "--cflags --libs gmp"));
+              let { gmpFlags = Build.flags gmpText };
+              gmp <- Build.flagIdentity gmpFlags;
+              gcPrefix <- getEnv "MLF_GC_PREFIX";
+              gcFlags <-
+                if eqString gcPrefix ""
+                then do {
+                  gcText <- Build.raw probeDir (S.append [pkg] (O.words "--cflags --libs bdw-gc"));
+                  ioReturn (Build.flags gcText)
+                } else do {
+                  path <- canonicalPath gcPrefix;
+                  let { library = path ++ (if eqString system "Windows" then "/lib/libgc.dll.a" else "/lib/libgc.a") };
+                  libPresent <- fileExists library;
+                  require libPresent ("missing BDWGC library: " ++ library);
+                  ioReturn ((:) ("-I" ++ (path ++ "/include"))
+                    ((:) library (if eqString system "Linux" then (:) "-ldl" [] else [])))
+                };
+              gc <- Build.flagIdentity gcFlags;
+              runtime <- findStandaloneRuntime compiler cwd;
+              let {
+                libraries = S.append gmpFlags gcFlags;
+                cflags = RuntimeLibs.compileFlags system libraries;
+                runtimeDir = O.parent runtime
+              };
+              runtimeEntries <- O.entries runtimeDir;
+              let {
+                runtimeFiles =
+                  (:) runtime
+                    (S.map (O.join runtimeDir)
+                       (S.filter (\n -> (O.ends ".c" n || O.ends ".h" n)) runtimeEntries))
+              };
+              protect output
+                (S.concat
+                   [ [source, compiler, clang, pkg],
+                     runtimeFiles,
+                     S.map S.fst (J.items (J.get "libraries" gmp)),
+                     S.map S.fst (J.items (J.get "headers" gmp)),
+                     S.map S.fst (J.items (J.get "libraries" gc)),
+                     S.map S.fst (J.items (J.get "headers" gc))
+                   ]);
+              let {
+                initial = J.object [
+                  (,) "format" (J.str "MLF-STANDALONE-PROGRAM-BUILD-1"),
+                  (,) "complete" (J.Boolean False),
+                  (,) "source" (J.str source),
+                  (,) "source_sha256" (J.str sourceHash),
+                  (,) "output" (J.str output),
+                  (,) "compiler" (J.str compiler),
+                  (,) "runtime" (J.str runtime),
+                  (,) "fresh_user_compilation" (J.Boolean True),
+                  (,) "llvm_jobs" (J.num 1),
+                  (,) "commands" (J.array [])]
+              };
+              save build initial;
+              writeFile (build ++ "/program.ll") (S.concatStrings chunks);
+              afterLLVM <- runPhase build initial "llvm"
+                [clang, "-O2", "-Wno-override-module", "-c", build ++ "/program.ll", "-o", build ++ "/program.o"];
+              libsDir <- resolveStandaloneLibs compiler;
+              if S.not (eqString libsDir "")
+              then do {
+                let {
+                  rawSlots =
+                    [ O.join libsDir RuntimeLibs.coreArchiveName,
+                      O.join libsDir RuntimeLibs.sysArchiveName,
+                      O.join libsDir RuntimeLibs.manifestName
+                    ]
+                };
+                libsExists <- directoryExists libsDir;
+                resolvedSlots <-
+                  if libsExists
+                  then do {
+                    resolvedLibs <- canonicalPath libsDir;
+                    ioReturn
+                      [ O.join resolvedLibs RuntimeLibs.coreArchiveName,
+                        O.join resolvedLibs RuntimeLibs.sysArchiveName,
+                        O.join resolvedLibs RuntimeLibs.manifestName
+                      ]
+                  } else ioReturn [];
+                protect output (S.append rawSlots resolvedSlots)
+              } else ioReturn ();
+              verified <-
+                if eqString libsDir ""
+                then ioReturn (Left "")
+                else RuntimeLibs.verify libsDir (build ++ "/runtime-libs-probe") clang runtime
+                       cflags gc gmp system machine;
+              (,,) afterRuntime linkItems archivePairs <-
+                case verified of {
+                  Right verifiedLibs -> do {
+                    let {
+                      coreA = RuntimeLibs.verifiedCorePath verifiedLibs;
+                      sysA = RuntimeLibs.verifiedSysPath verifiedLibs;
+                      coreSha = RuntimeLibs.verifiedCoreSha verifiedLibs;
+                      sysSha = RuntimeLibs.verifiedSysSha verifiedLibs;
+                      fp = RuntimeLibs.verifiedFingerprint verifiedLibs;
+                      manifestFile = O.join (O.parent coreA) RuntimeLibs.manifestName;
+                      headerPaths =
+                        case RuntimeLibs.verifiedHeaderBindings verifiedLibs of {
+                          J.Array rows ->
+                            S.concatMap
+                              (\row ->
+                                 case row of {
+                                   J.Array [J.String origP, J.String realP, _] -> [origP, realP];
+                                   _ -> []
+                                 })
+                              rows;
+                          _ -> []
+                        };
+                      archives = J.array [
+                        J.object [(,) "path" (J.str coreA), (,) "sha256" (J.str coreSha)],
+                        J.object [(,) "path" (J.str sysA), (,) "sha256" (J.str sysSha)]
+                      ];
+                      updated =
+                        J.set "runtime_mode" (J.str "precompiled-archive")
+                          (J.set "runtime_reused" (J.Boolean True)
+                            (J.set "runtime_libs_fingerprint" (J.str fp)
+                              (J.set "runtime_archives" archives
+                                (J.set "fallback_reason" (J.str "") afterLLVM))))
+                    };
+                    protect output (S.append [coreA, sysA, manifestFile] headerPaths);
+                    _ <- validateFiles [(,) coreA coreSha, (,) sysA sysSha];
+                    save build updated;
+                    ioReturn ((,,) updated (RuntimeLibs.archiveLinkArgs system coreA sysA)
+                      [(,) coreA coreSha, (,) sysA sysSha])
+                  };
+                  Left reason -> do {
+                    if S.not (eqString reason "")
+                    then putErr ("emlf: runtime-libs verification failed (" ++ reason ++ "); falling back to source compile\n")
+                    else ioReturn ();
+                    stdEntry <- RuntimeLibs.isStandardSplitEntry runtime;
+                    let {
+                      commonFlags = S.append cflags ["-I" ++ runtimeDir]
+                    };
+                    (,,) afterCompile freshObjects depFiles <-
+                      if stdEntry
+                      then do {
+                        let {
+                          coreO = build ++ "/mlf_runtime_core.o";
+                          sysO = build ++ "/mlf_runtime_sys.o";
+                          supO = build ++ "/mlf_process_supervisor.o";
+                          coreD = build ++ "/mlf_runtime_core.d";
+                          sysD = build ++ "/mlf_runtime_sys.d";
+                          supD = build ++ "/mlf_process_supervisor.d"
+                        };
+                        r1 <- runPhase build afterLLVM "runtime-core"
+                          (S.append [clang] (S.append commonFlags ["-MD", "-MT", "core.o", "-MF", coreD, "-c", O.join runtimeDir "mlf_runtime_core.c", "-o", coreO]));
+                        r2 <- runPhase build r1 "runtime-sys"
+                          (S.append [clang] (S.append commonFlags ["-DMLF_RUNTIME_EXTERNAL_PROCESS_SUPERVISOR=1", "-MD", "-MT", "sys.o", "-MF", sysD, "-c", O.join runtimeDir "mlf_runtime_sys.c", "-o", sysO]));
+                        r3 <- runPhase build r2 "runtime-supervisor"
+                          (S.append [clang] (S.append commonFlags ["-MD", "-MT", "sup.o", "-MF", supD, "-c", O.join runtimeDir "mlf_process_supervisor.c", "-o", supO]));
+                        ioReturn ((,,) r3 [coreO, sysO, supO] [coreD, sysD, supD])
+                      } else do {
+                        let {
+                          runtimeO = build ++ "/runtime.o";
+                          runtimeD = build ++ "/runtime.d"
+                        };
+                        r1 <- runPhase build afterLLVM "runtime"
+                          (S.append [clang] (S.append commonFlags ["-MD", "-MT", "runtime.o", "-MF", runtimeD, "-c", runtime, "-o", runtimeO]));
+                        ioReturn ((,,) r1 [runtimeO] [runtimeD])
+                      };
+                    depTexts <- S.mapM readFile depFiles;
+                    let {
+                      freshDepPaths = S.nubBy eqString (S.concatMap (RuntimeLibs.parseDepfile cwd) depTexts)
+                    };
+                    protect output freshDepPaths;
+                    let {
+                      updated =
+                        J.set "runtime_mode" (J.str "fresh-source-compile")
+                          (J.set "runtime_reused" (J.Boolean False)
+                            (J.set "runtime_libs_fingerprint" (J.str "")
+                              (J.set "runtime_archives" (J.array [])
+                                (J.set "fallback_reason" (J.str reason) afterCompile))))
+                    };
+                    save build updated;
+                    ioReturn ((,,) updated freshObjects [])
+                  }
+                };
+              afterLink <- runPhase build afterRuntime "link"
+                (S.append [clang, "-O2", "-Wno-override-module", build ++ "/program.o"]
+                  (S.append linkItems
+                    (S.append libraries (S.append ["-lm"] (S.append (standaloneStackFlags system) ["-o", build ++ "/program"])))));
+              _ <- validateFiles archivePairs;
+              sourceRows <- validateSources sourceInputs;
+              sourceAfter <- fileDigest source;
+              require (eqString sourceHash sourceAfter) "source changed during compilation";
+              outIsDirNow <- directoryExists output;
+              require (S.not outIsDirNow) "output is a directory";
+              builtHash <- fileDigest (build ++ "/program");
+              let {
+                rawPublishPrefix = O.join (O.parent output) ".emlf-publish-";
+                publishPrefix =
+                  if O.starts rawPublishPrefix output
+                  then O.join (O.parent output) ".emlf-publish-alt-"
+                  else rawPublishPrefix
+              };
+              RuntimeLibs.withExclusiveDir (O.join (O.parent output) ".emlf-publish.lock") publishPrefix
+                (\publish -> do {
+                  let { staged = O.join publish "program" };
+                  O.copy (build ++ "/program") staged;
+                  stagedHash <- fileDigest staged;
+                  require (eqString builtHash stagedHash) "staged binary changed during publication";
+                  O.move staged output
+                });
+              outputHash <- fileDigest output;
+              llvmHash <- fileDigest (build ++ "/program.ll");
+              objectHash <- fileDigest (build ++ "/program.o");
+              save build (J.set "source_inputs" (J.array sourceRows) (J.set "complete" (J.Boolean True)
+                (J.set "output_sha256" (J.str outputHash)
+                (J.set "llvm_sha256" (J.str llvmHash)
+                (J.set "user_object_sha256" (J.str objectHash) afterLink)))));
+              putStrLn (build ++ "/receipt.json")
+            }
+          }
+        }
+      }
+  };
   run :: PreludeMode -> [] String -> [] String -> IO ();
   run mode paths arguments = case parse (Options mode paths "" "" "") arguments of {
     Left message -> fatal message;
-    Right (Options selected roots sourceText outputText requestedBuild) -> do {
+    Right (Options selected roots sourceText outputText requestedBuild) ->
+      if S.not Native.enabled
+      then runStandalone selected roots sourceText outputText requestedBuild
+      else do {
       source <- canonicalPath sourceText;
       present <- fileExists source;
       require present ("source file missing: " ++ source);

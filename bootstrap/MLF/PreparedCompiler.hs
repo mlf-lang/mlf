@@ -4,7 +4,7 @@
              MultiParamTypeClasses, OverloadedStrings #-}
 module MLF.PreparedCompiler
   (Source(..), readSource, Compilation, compileSource, compileSourceWithDecisions, compileSourceAndDecisions, compileFileWithPrelude, compileSourceWithImports,
-   checkedTerm, compiledTerm, sourceType, reused, dictionaryIdentities, verifyBuiltin, verifyBuiltinImages, installCompilerPrelude, cratePrelude, linkCrateFile, linkCrateFileProfiled, linkCompiledCrate, linkCompiledCrateRetaining,
+   checkedTerm, compiledTerm, compiledInputs, sourceType, reused, dictionaryIdentities, verifyBuiltin, verifyBuiltinImages, installCompilerPrelude, cratePrelude, linkCrateFile, linkCrateFileProfiled, linkCompiledCrate, linkCompiledCrateRetaining,
    emitNativeFileChunks, emitNativeSourceChunks, nativeInstallInfo,
    NativeCompilation, compileNative, compileNativeWithDecisions, compileNativeFile, compileNativeSource,
    NativeLink(..), nativeLink, nativeChunks, nativeManifest, nativeInstallation, nativeProviders, nativeFallback, nativeInputs, nativeDecisions,
@@ -341,12 +341,13 @@ module MLF.PreparedCompiler
 
   -- A prepared root has no ordinary presolution graph for the linked library.
   -- Keep the checked result/source rendering in a distinct result wrapper.
-  data Compilation = Compilation Checked.CheckedTerm String Bool (Map String String);
-  checkedTerm (Compilation checked _ _ _) = checked;
+  data Compilation = Compilation Checked.CheckedTerm String Bool (Map String String) ([] ((,) String String));
+  checkedTerm (Compilation checked _ _ _ _) = checked;
   compiledTerm value = Checked.term (checkedTerm value);
-  sourceType (Compilation _ rendered _ _) = rendered;
-  reused (Compilation _ _ value _) = value;
-  dictionaryIdentities (Compilation _ _ _ values) = values;
+  sourceType (Compilation _ rendered _ _ _) = rendered;
+  reused (Compilation _ _ value _ _) = value;
+  dictionaryIdentities (Compilation _ _ _ values _) = values;
+  compiledInputs (Compilation _ _ _ _ inputs) = inputs;
   prepared = Context.checkCompilerPrelude Builtin.builtin;
   cratePrelude = case prepared of { Right witness -> Just ((,) witness Builtin.builtinObject); Left _ -> Nothing };
   verifyBuiltinImages = case Artifact.builtinPrelude of {
@@ -690,8 +691,10 @@ module MLF.PreparedCompiler
             closed <- linked;
             let { usesDependencies = not (null (Artifact.crateDependencies
                     (Artifact.objectInterface (Session.rootObject root)))) };
-            let { value = Compilation (SourceCrate.checkedTerm closed) (SourceCrate.sourceType closed)
-                    usesDependencies (SourceCrate.dictionaryIdentities closed);
+            let { sourceInputs = map (\entry -> (,) (Modules.sourcePath (Modules.loadedSource entry))
+                    (Modules.loadedText entry)) (Modules.loadedEntries graph);
+                  value = Compilation (SourceCrate.checkedTerm closed) (SourceCrate.sourceType closed)
+                    usesDependencies (SourceCrate.dictionaryIdentities closed) sourceInputs;
                   decisions = dependencyModes graph compiled M.empty "" };
             Right ((,) (result value decisions) decisions)
           })
