@@ -52,15 +52,27 @@ tools/release/time-command.sh "$output/timing" prepare \
   "$manager" --manifest tools/bench/mlf-package.json --compiler "$candidate" \
   --runtime "$PWD/runtime/mlf_runtime.c" --build-dir "$output/driver" \
   --timeout 21600 build --target bench --target build-backend --target build-linker
+# Build fingerprinted precompiled runtime static libraries (MLF-RUNTIME-LIBS-1)
+# and independently time full-runtime cold compilation from source.
+tools/release/time-command.sh "$output/timing" runtime-libs \
+  "$manager" --clang "$clang" --runtime "$PWD/runtime/mlf_runtime.c" \
+  runtime-libs "$output/runtime-libs"
 "$output/driver/bin/build-backend" "$clang" "$llvm" "$PWD/tools/bench/llvm-backend.c" "$output/llvm-backend"
 "$output/driver/bin/build-linker" "$clang" "$llvm" "$lld" "$PWD/tools/bench/link-backend.cpp" "$output/linker-helper"
 node tools/bench/configure-backend.cjs "$clang" "$llvm/bin/opt" "$lld/bin/ld64.lld" "$output/backend" \
   --single-process "$output/llvm-backend/mlf-llvm" --prestart-link "$output/linker-helper/mlf-link"
 # No workload arguments: the native runner executes every pinned workload, all
 # independent correctness sizes and the unchanged measured default inputs.
+# Default uses verified MLF-RUNTIME-LIBS-1 precompiled runtime archives; set
+# MLF_BENCH_FRESH_RUNTIME=1 for an explicit fresh-source-compile comparison.
 # Save failure status only to permit verification/evidence collection, then fail.
 status=0
+runtime_libs_arg="$output/runtime-libs"
+if [ "${MLF_BENCH_FRESH_RUNTIME:-}" = "1" ]; then
+  runtime_libs_arg=""
+fi
 MLF_BENCH_MLF_CLANG="$output/backend/clang-mlf" MLF_BENCH_STREAM_LLVM=1 MLF_BENCH_STREAM_LINK=1 \
+  MLF_BENCH_RUNTIME_LIBS="$runtime_libs_arg" \
   tools/release/time-command.sh "$output/timing" measurements \
   "$output/driver/bin/bench" "$candidate" "$output/results" 7 "$clang" 3 2 \
   > "$output/benchmark.log" 2>&1 || status=$?
@@ -71,5 +83,6 @@ shasum -a 256 -c "$output/candidate-runtime.sha256"
 node tools/release/verify-benchmarks.mjs "$output/results/results.json" benchmarks/manifest.json \
   "$candidate" "$clang" "$output/backend" "$output/llvm-backend" "$output/linker-helper"
 test "$status" -eq 0
-jq -n --arg source "$(git rev-parse HEAD)" --arg run "${GITHUB_RUN_ID:-}" \
-  '{complete:true,status:"passed",source:$source,run:$run,workloads:10,runs:7,limits:{compilation:3,runtime:2}}' > "$output/gate.json"
+runtime_mode=$(jq -r '.runtime_mode // "fresh-source-compile"' "$output/results/results.json")
+jq -n --arg source "$(git rev-parse HEAD)" --arg run "${GITHUB_RUN_ID:-}" --arg runtime_mode "$runtime_mode" \
+  '{complete:true,status:"passed",source:$source,run:$run,runtime_mode:$runtime_mode,workloads:10,runs:7,limits:{compilation:3,runtime:2}}' > "$output/gate.json"

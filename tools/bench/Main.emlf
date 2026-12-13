@@ -8,9 +8,12 @@ import qualified Package.OS as O
 import qualified Package.Json as J
 import qualified Package.Benchmark as B
 import qualified Package.Build as Build
+import qualified Package.RuntimeLibs as RuntimeLibs
 import qualified Package.Verification as V
 
-data BenchCompiler = BenchCompiler String String String String
+data BenchRuntime = FreshRuntime String String | ArchiveRuntime String String String ([] String) J.Json
+data RuntimeSelection = RuntimeSelection BenchRuntime String String ([] String) J.Json
+data BenchCompiler = BenchCompiler String String BenchRuntime
 data Context = Context String BenchCompiler String ([] String) ([] String) J.Json Int
 out (Context d _ _ _ _ _ _) = d
 compilerFor (Context _ current _ _ _ _ _) _ = current
@@ -41,10 +44,14 @@ finishCase path selected identity passed details =
  if eqString selected "" || eqString selected identity then
   event path ((:) (pair "id" (J.str identity)) ((:) (pair "status" (J.str (if passed then "pass" else "fail"))) details))
  else return ()
-buildArtifacts (BenchCompiler _ _ _ split) =
+buildArtifacts (BenchCompiler _ _ (FreshRuntime _ split)) =
  S.append (O.words "program.ll runtime.o program.o") (if eqString split "1" then one "runtime-supervisor.o" else [])
-buildMlf (BenchCompiler compiler tool runtime split) directory source libraries includes =
+buildArtifacts (BenchCompiler _ _ (ArchiveRuntime _ _ _ _ _)) =
+ O.words "program.ll program.o"
+buildMlf (BenchCompiler compiler tool (FreshRuntime runtime split)) directory source libraries includes =
  B.buildParallelWithRuntime split directory compiler tool source runtime libraries includes 1800.0
+buildMlf (BenchCompiler compiler tool (ArchiveRuntime _ _ _ archiveArgs _)) directory source libraries includes =
+ B.buildParallelWithArchives directory compiler tool source archiveArgs libraries includes 1800.0
 runtimeFiles runtime = do
  let directory = O.parent runtime
  entries <- O.entries directory
@@ -250,7 +257,9 @@ main = do
    runtime <- canonicalPath "runtime/mlf_runtime.c"
    split <- getEnv "MLF_BENCH_SPLIT_RUNTIME"
    O.require (eqString split "" || eqString split "1") "invalid split runtime setting"
-   let current = BenchCompiler candidate backend runtime split
+   freshSetting <- getEnv "MLF_BENCH_FRESH_RUNTIME"
+   O.require (eqString freshSetting "" || eqString freshSetting "1") "invalid fresh runtime setting"
+   runtimeLibsDir <- getEnv "MLF_BENCH_RUNTIME_LIBS"
    let n = readInt count
    O.require (n >= 3 && remInt n 2 == 1) "use an odd number of samples, at least three"
    let report = directory ++ "/results.json"
@@ -276,25 +285,51 @@ main = do
    code <- O.exec "" (O.words "pkg-config --cflags --libs gmp") "" (directory ++ "/gmp.flags") (directory ++ "/gmp.err") 60
    O.require (code == 0) "GMP flags missing"
    gmp <- readFile (directory ++ "/gmp.flags")
+   let gmpFlags = Build.flags gmp
+   gmpIdentity <- Build.flagIdentity gmpFlags
    gc <- B.collectorFlags directory
    gcIdentity <- Build.flagIdentity gc
    J.write (directory ++ "/collector.json") gcIdentity
+   sysText <- Build.raw directory (two "/usr/bin/uname" "-s")
+   machText <- Build.raw directory (two "/usr/bin/uname" "-m")
+   let system = O.trim sysText
+   let machine = O.trim machText
+   let archiveCflags = RuntimeLibs.compileFlags system (S.append gmpFlags gc)
+   runtimeChoice <-
+    if eqString freshSetting "1"
+     then return (Left "MLF_BENCH_FRESH_RUNTIME=1")
+     else if eqString runtimeLibsDir ""
+      then return (Left "")
+      else RuntimeLibs.verify runtimeLibsDir (directory ++ "/runtime-libs-probe") clang runtime archiveCflags gcIdentity gmpIdentity system machine
+   RuntimeSelection benchRuntime runtimeMode fallbackReason extraArchiveFiles runtimeLibsDoc <- case runtimeChoice of
+    Right verifiedLibs ->
+     let coreA = RuntimeLibs.verifiedCorePath verifiedLibs
+         sysA = RuntimeLibs.verifiedSysPath verifiedLibs
+         rtManifest = RuntimeLibs.verifiedManifest verifiedLibs
+     in return (RuntimeSelection (ArchiveRuntime runtime coreA sysA (RuntimeLibs.archiveLinkArgs system coreA sysA) rtManifest)
+      "precompiled-archive" "" (S.snoc (two coreA sysA) (O.join (O.parent coreA) RuntimeLibs.manifestName)) rtManifest)
+    Left reason -> do
+     if S.not (eqString reason "") && S.not (eqString freshSetting "1")
+      then putErr ("bench: runtime-libs verification failed (" ++ reason ++ "); falling back to fresh source compile\n")
+      else return ()
+     return (RuntimeSelection (FreshRuntime runtime split) "fresh-source-compile" reason [] J.empty)
+   let current = BenchCompiler candidate backend benchRuntime
    packageEntries <- S.mapM (\((,,) name version headers) -> do
     identity <- B.benchmarkPackage (directory ++ "/native-dependencies/" ++ name) name version headers
     return ((,) name identity)) requirements
    let nativePackages = row packageEntries
    J.write (directory ++ "/native-dependencies.json") nativePackages
-   let c = Context directory current clang (Build.flags gmp) gc nativePackages n
+   let c = Context directory current clang gmpFlags gc nativePackages n
    if S.any usesFasta workloads
      then O.run "" ((:) clang (S.append (O.words "-O3 benchmarks/fasta/c/upstream.c -lm -o") (one (directory ++ "/fasta-generator"))))
      else return ()
    let files = S.append ((:) candidate ((:) clang (O.words "benchmarks/manifest.json tools/bench/Main.emlf"))) (S.concatMap (\w -> S.map (\l -> V.text l (J.get "sources" w)) (O.words "c mlf")) (V.array "workloads" manifest))
    runner <- getExecutablePath
-   let dependencies = S.append (S.append (two runner backend) (S.map S.fst (S.append (J.items (J.get "headers" gcIdentity)) (J.items (J.get "libraries" gcIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf-package.json")
+   let dependencies = S.append (S.append (two runner backend) (S.map S.fst (S.append (J.items (J.get "headers" gcIdentity)) (J.items (J.get "libraries" gcIdentity))))) (O.words "tests/native/host_support.c tests/native/binary_files.c libraries/mlf-developer-tools/Package/Benchmark.hs libraries/mlf-package-core/Package/Build.hs libraries/mlf-package-core/Package/RuntimeLibs.hs libraries/mlf-developer-tools/Package/Verification.hs libraries/mlf-package-core/Package/Json.hs libraries/mlf-package-core/Package/OS.hs tools/bench/mlf-package.json")
    runtimeInputs <- runtimeFiles runtime
-   let extraFiles = S.append runtimeInputs (S.append (S.concatMap (\entry -> B.benchmarkPackageFiles (S.snd entry)) packageEntries) (S.concatMap (J.getStrings "mlf_dependencies") workloads))
+   let extraFiles = S.append extraArchiveFiles (S.append runtimeInputs (S.append (S.concatMap (\entry -> B.benchmarkPackageFiles (S.snd entry)) packageEntries) (S.concatMap (J.getStrings "mlf_dependencies") workloads)))
    fingerprints <- S.mapM (\path -> do { hash <- fileDigest path; return ((,) path hash) }) (S.nubBy eqString (S.append extraFiles (S.append files dependencies)))
-   buildEnvironment <- S.mapM (\name -> do { value <- getEnv name; return ((,) name (J.str value)) }) (O.words "MLF_BENCH_SPLIT_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_STREAM_LINK MLF_BENCH_MLF_CLANG")
+   buildEnvironment <- S.mapM (\name -> do { value <- getEnv name; return ((,) name (J.str value)) }) (O.words "MLF_BENCH_SPLIT_RUNTIME MLF_BENCH_STREAM_LLVM MLF_BENCH_STREAM_LINK MLF_BENCH_MLF_CLANG MLF_BENCH_RUNTIME_LIBS MLF_BENCH_FRESH_RUNTIME")
    observed <- S.mapM (runWorkload c checkOnly limits eventPath exact) workloads
    let rows = S.map S.fst observed
    integrity <- B.checkIntegrity fingerprints
@@ -303,7 +338,7 @@ main = do
    let passed = S.all (J.getBool "passed" False) checks
    summary <- right (B.runnerReport checkOnly n rows checks)
    let result = J.set "native_dependencies" nativePackages (J.set "limits" limits (J.set "workload_selection" (J.stringArray (S.map (V.text "name") workloads)) (J.set "fingerprints" (row (S.map (\((,) path hash) -> (,) path (J.str hash)) fingerprints)) summary)))
-   let recorded = J.set "build_environment" (row buildEnvironment) result
+   let recorded = J.set "build_environment" (row buildEnvironment) (J.set "runtime_mode" (J.str runtimeMode) (J.set "runtime_fallback_reason" (J.str fallbackReason) (if eqString runtimeMode "precompiled-archive" then J.set "runtime_libs" runtimeLibsDoc result else result)))
    let runtimes = row (one (pair "mlf" (J.str runtime)))
    J.write report (J.set "runtimes" runtimes recorded)
    O.require passed "performance limits exceeded; see results.json"

@@ -58,7 +58,7 @@ module Package.Scheduler where {
     (,) "format" (J.str "mlf-build-plan-v1"), (,) "resolver-cache" sourceCache, (,) "graph" (graphJson graph),
     (,) "snapshot" snapshot, (,) "options" (J.object
       (S.filter (\row -> S.not (eqString (S.fst row) "compiler" && J.equal (S.snd row) (J.str "")) &&
-        S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang pkg-config runtime gc-prefix timeout pgo-generate pgo-target pgo-use offline locked")))
+        S.elem eqString (S.fst row) (S.append strategyKeys (O.words "cache-dir compiler clang pkg-config runtime runtime-libs gc-prefix timeout pgo-generate pgo-target pgo-use offline locked")))
         (J.items config)))];
   strategyArguments config = S.concatMap (\key ->
     if J.has key config then ["--" ++ key, J.getText key "" config] else []) strategyKeys;
@@ -521,7 +521,7 @@ module Package.Scheduler where {
   mergeReportWith emitModes b identity report =
     S.mapM_
       (\((,) key value) ->
-         if S.elem eqString key (O.words "commands builds crates releases codegen native_inputs dependency_modes")
+         if S.elem eqString key (O.words "commands builds crates releases codegen native_inputs runtime_header_bindings dependency_modes")
          then S.mapM_ (\row -> do {
                 if emitModes && eqString key "dependency_modes"
                 then Mode.emit (B.savedDecision row)

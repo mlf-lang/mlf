@@ -1496,6 +1496,136 @@ module Package.Benchmark where {
              }
            }
     };
+  -- Verified precompiled runtime archives eliminate per-sample runtime C
+  -- compilation while preserving the exact single-clock pipeline transport.
+  buildParallelWithArchives :: String -> String -> String -> String -> [] String ->
+    [] String -> [] String -> Double -> IO (Either String ((,) String J.Json));
+  buildParallelWithArchives directory compiler clang source archiveArgs flags includes timeout =
+    do {
+      present <- directoryExists directory;
+      files <- if present then O.entries directory else return [];
+      if S.not (S.null files)
+      then return (Left "build directory must be fresh")
+      else do {
+             O.mkdir directory;
+             let {
+               ir = (directory ++ "/program.ll");
+               code = (directory ++ "/program.o");
+               binary = (directory ++ "/pending-executable");
+               mode =
+                 if O.ends ".mlfci" source
+                 then ["build", "--emit", "llvm", "--interface"]
+                 else ["--emit-llvm-gc"]
+             };
+             streaming <- getEnv "MLF_BENCH_STREAM_LLVM";
+             O.require (eqString streaming "" || eqString streaming "1")
+               "invalid streaming compiler setting";
+             let {
+               stream = eqString streaming "1"
+             };
+             linking <- getEnv "MLF_BENCH_STREAM_LINK";
+             O.require (eqString linking "" || (eqString linking "1" && stream))
+               "streaming link requires streaming LLVM";
+             let {
+               streamLink = eqString linking "1";
+               emit =
+                 (:) compiler
+                   (S.append (S.concatMap (\path -> (:) "-i" ((:) path [])) includes)
+                      (S.snoc mode source));
+               frontend =
+                 if stream
+                 then (:) "/bin/bash"
+                        ((:) "-o"
+                           ((:) "pipefail"
+                              ((:) "-c"
+                                 ((:) "fifo=$1; shift; \"$@\" | /bin/cat > \"$fifo\""
+                                    ((:) "mlf-stream" ((:) (ir ++ ".pipe") emit))))))
+                 else emit;
+               llvmCommand =
+                 S.append
+                   ((:) clang
+                      (S.append (if stream then (:) "--mlf-stream-ir" [] else [])
+                         (O.words "-O2 -Wno-override-module -c")))
+                   ((:) ir ((:) "-o" ((:) code [])));
+               linkCommand =
+                 S.append
+                   ((:) clang
+                      (S.append (if streamLink then (:) "--mlf-wait-objects" [] else [])
+                         ((:) code (S.append archiveArgs flags))))
+                   ((:) "-lm" ((:) "-o" ((:) binary [])));
+               setup = (:) "/usr/bin/mkfifo" ((:) (ir ++ ".pipe") []);
+               readyCommand = (:) "/usr/bin/touch" ((:) (code ++ ".ready") []);
+               commands =
+                 if streamLink
+                 then [setup, frontend, llvmCommand, readyCommand, linkCommand]
+                 else if stream
+                      then [setup, frontend, llvmCommand, linkCommand]
+                      else [frontend, llvmCommand, linkCommand];
+               dependencies =
+                 if streamLink
+                 then [[], [0], [0], [0, 2], [0]]
+                 else if stream
+                      then [[], [0], [0], [1, 2]]
+                      else [[], [0], [1]];
+               outputs =
+                 if streamLink
+                 then [directory ++ "/setup.stdout", directory ++ "/frontend.stdout",
+                       directory ++ "/llvm.stdout", directory ++ "/llvm-ready.stdout",
+                       directory ++ "/link.stdout"]
+                 else if stream
+                      then [directory ++ "/setup.stdout", directory ++ "/frontend.stdout",
+                            directory ++ "/llvm.stdout", directory ++ "/link.stdout"]
+                      else [ir, directory ++ "/llvm.stdout", directory ++ "/link.stdout"];
+               phases =
+                 if streamLink
+                 then O.words "setup frontend llvm llvm-ready link"
+                 else if stream
+                      then O.words "setup frontend llvm link"
+                      else O.words "frontend llvm link";
+               annotate group =
+                 let {
+                   stages =
+                     S.zipWith (\name entry -> J.set "phase" (J.str name) entry) phases
+                       (S.zipWith (\argv entry -> J.set "command" (J.stringArray argv) entry)
+                          commands
+                          (V.array "stages" group));
+                   cpu =
+                     S.foldl addDouble 0.0
+                       (S.map (\row -> V.double 0.0 (J.get "cpu_seconds" row)) stages)
+                 } in
+                 J.set "cpu_seconds" (J.Number (formatDouble 9 cpu))
+                   (J.set "stages" (J.Array stages) group)
+             };
+             result <-
+               runPipeline directory timeout
+                 (S.zipWith (\deps command -> (,) deps command) dependencies
+                    (S.zipWith (\output argv -> (,,,) directory "" output argv) outputs commands));
+             case result of {
+               Left error ->
+                 do {
+                   presentPipe <- fileExists (directory ++ "/pipeline.json");
+                   if presentPipe
+                   then do {
+                          raw <- readFile (directory ++ "/pipeline.json");
+                          case J.parse raw of {
+                            Left _ -> return ();
+                            Right group -> J.write (directory ++ "/pipeline.json") (annotate group)
+                          }
+                        }
+                   else return ();
+                   return (Left error)
+                 };
+               Right group ->
+                 do {
+                   let {
+                     sample = annotate group
+                   };
+                   J.write (directory ++ "/pipeline.json") sample;
+                   return (Right ((,) binary sample))
+                 }
+             }
+           }
+    };
   validateSelection :: J.Json -> J.Json -> Either String ();
   validateSelection configuration manifest =
     do {
