@@ -1767,8 +1767,55 @@ directExportWorkerPromotionChecks = do
       check "promoted LazyTailWorker preserves noinline optnone policy" True
         ("define ptr @mlf_crate_lazy_w_0(ptr %a0) noinline optnone {" `isInfixOf` ir)
 
+writeIntArrayZeroWbChecks :: IO ()
+writeIntArrayZeroWbChecks = do
+  let loopFn = name 980
+      arr = name 981
+      n = name 982
+      i = name 983
+      ignored = name 984
+      cs = M.fromList H.v_compareString [("()", (1, 0))]
+      -- Numeric IO loop writing Int elements into IntArray (same shape as fannkuch-redux).
+      loopBody =
+        T.XEAbs arr
+          (T.XEAbs n
+            (T.XEAbs i
+              (prim T.PIfThenElse
+                [ prim T.PEqInt [var 983, var 982],
+                  prim T.PIOReturn [T.XEConstructor "()"],
+                  prim T.PIOBind
+                    [ prim T.PWriteIntArray [var 981, var 983, prim T.PAddInt [var 983, T.XEInt 1]],
+                      T.XEAbs ignored
+                        (T.XEApp (T.XEApp (T.XEApp (var 980) (var 981)) (var 982))
+                          (prim T.PAddInt [var 983, T.XEInt 1]))
+                    ]
+                ])))
+      prog =
+        T.XELetRec [(loopFn, loopBody)]
+          (prim T.PIOBind
+            [ prim T.PNewIntArray [T.XEInt 8, T.XEInt 0],
+              T.XEAbs arr (T.XEApp (T.XEApp (T.XEApp (var 980) (var 981)) (T.XEInt 8)) (T.XEInt 0))
+            ])
+  case Codegen.generate cs prog of
+    T.Left err -> fail ("writeIntArrayZeroWbChecks failed: " ++ H.unpack err)
+    T.Right ((,) _ chunks) -> do
+      let ir = unlines (map H.unpack chunks)
+          numericBlocks =
+            let go [] = []
+                go (l : ls)
+                  | "define private ptr @mlf.numeric." `isPrefixOf` l && not ("@mlf.numeric.entry." `isInfixOf` l) =
+                      let body = unlines (l : takeWhile (/= "}") ls)
+                      in body : go (dropWhile (/= "}") ls)
+                  | otherwise = go ls
+            in go (lines ir)
+      check "PWriteIntArray numeric kernel emitted" True (not (null numericBlocks))
+      check "PWriteIntArray numeric kernel stores ptr cell" True
+        (any ("store ptr " `isInfixOf`) numericBlocks)
+      check "PWriteIntArray numeric kernel emits zero @mlf.wb.slot calls" False
+        (any ("@mlf.wb.slot" `isInfixOf`) numericBlocks)
+
 run :: IO ()
-run = directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
+run = writeIntArrayZeroWbChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
 
 main :: IO ()
 main = run >> putStrLn "LLVM ordered demand and capture controls passed"
