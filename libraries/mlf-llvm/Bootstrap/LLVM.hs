@@ -165,7 +165,7 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
            (seq (demandHintMap rawHints)
               (seq (demandErased erased)
                  (let {
-                    optPair = Optimize.optimizeCheckedWithOrigins erased;
+                    optPair = Optimize.optimizeCheckedWithTrackedOrigins (IM.keysSet rawHints) erased;
                     optimized = L.fst optPair;
                     origins = L.snd optPair;
                     remappedHints = ScalarHint.remapHints origins rawHints;
@@ -337,10 +337,13 @@ module Bootstrap.LLVM (emitLLVM, emitLLVMIO, emitLLVMChunks, emitLLVMIOChunks, i
          (\((,) nid hint) -> runtimePack ((:) (showInt nid) ((:) (scalarHintTag hint) [])))
          (IM.toList hints));
   preparedKey (PreparedEntry executeIO constructors families facts lowered) =
-    case Optimize.copyIntTracked IM.empty 0 IM.empty lowered of {
+    let {
+      hints = WW.cgfScalarHints facts
+    } in
+    case Optimize.copyIntTracked False (IM.keysSet hints) IM.empty 0 IM.empty lowered of {
       (,,) normalized _ canonOrigins ->
         let {
-          canonHints = ScalarHint.remapHints canonOrigins (WW.cgfScalarHints facts)
+          canonHints = ScalarHint.remapHints canonOrigins hints
         } in
         runtimePack
           ((:) "MLF-CODEGEN-PREPARED-COMPACT-4-RESULT-SUM-1-LAZY-PRODUCER-1-STRING-INDEX-1-READY-TOTAL-3-SEQ-DEMAND-1-CONCAT-LIST-1-ORDERED-DEMAND-1-READY-LET-1-BYTE-FILE-2-EXHAUSTIVE-CASE-1-MULTI-APPLY-3"

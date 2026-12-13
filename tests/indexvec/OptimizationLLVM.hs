@@ -1910,6 +1910,98 @@ m2CodegenChecks = do
         Just body ->
           check "unforced lazy thunk PWriteSTArray retains @mlf.wb.slot even with HintInt" True
             ("@mlf.wb.slot(" `isInfixOf` body)
+  -- 5. Exported functions keep public ABI v9 boxed @_w_0 while emitting private @mlf.result.<id>
+  --    for intra-crate CPR consumers and direct $w / ReturnDouble internal callers.
+  let expCprFn = name 1040
+      expCprArg = name 1049
+      expCprBody =
+        T.XEAbs expCprArg
+          (prim T.PIfThenElse
+            [ prim T.PEqInt [var 1049, T.XEInt 0],
+              T.XEConstructor "Nothing",
+              T.XEApp (T.XEConstructor "Just") (prim T.PAddInt [var 1049, T.XEInt 1])
+            ])
+      expCprProg =
+        T.XELet expCprFn expCprBody
+          (T.XELetRec
+            [ ( name 1041,
+                T.XEAbs (name 1042)
+                  (T.XELet (name 1043) (T.XEApp (var 1040) (var 1042))
+                    (T.XECase (var 1043)
+                      [ T.XErasedAlternative (T.XConstructorPattern "Nothing" []) (T.XEInt 0),
+                        T.XErasedAlternative (T.XConstructorPattern "Just" [T.Just (name 1044)])
+                          (T.XEApp (var 1041) (prim T.PSubInt [var 1044, T.XEInt 2]))
+                      ]))
+              )
+            ]
+            (T.XEApp (T.XEApp (T.XEConstructor "Pair") (var 1040)) (var 1041)))
+  case Codegen.generatePreparedProgramWithDirectFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty "mlf_crate_m2_cpr" [(0, expCprFn)] True S.empty cs M.empty expCprProg of
+    T.Left err -> fail ("m2CodegenChecks exported CPR failed: " ++ H.unpack err)
+    T.Right (_, chunks, _, _) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define ptr @mlf_crate_m2_cpr_w_0(" ir of
+        Nothing -> fail "missing public boxed export @mlf_crate_m2_cpr_w_0"
+        Just body -> do
+          check "exported CPR keeps public @_w_0 with sideeffect" True
+            ("call void @llvm.sideeffect()" `isInfixOf` body)
+          check "exported CPR public @_w_0 never musttails into @mlf.result.1040" False
+            ("musttail call { i64, ptr } @mlf.result.1040(" `isInfixOf` body)
+      case functionBlock "define private { i64, ptr } @mlf.result.1040(" ir of
+        Nothing -> fail "missing private CPR worker @mlf.result.1040 for exported function"
+        Just body -> do
+          check "exported CPR private @mlf.result.1040 carries noinline" True (" noinline {" `isInfixOf` body)
+          check "exported CPR private @mlf.result.1040 omits optnone" False ("optnone" `isInfixOf` body)
+          check "exported CPR private @mlf.result.1040 avoids boxed @mlf.construct.1" False
+            ("@mlf.construct.1(" `isInfixOf` body)
+      case functionBlock "define private ptr @mlf.worker.1041(" ir of
+        Nothing -> fail "missing intra-crate CPR consumer @mlf.worker.1041"
+        Just body -> do
+          check "intra-crate CPR consumer calls exported function's private @mlf.result.1040" True
+            ("call { i64, ptr } @mlf.result.1040(" `isInfixOf` body)
+          check "intra-crate CPR consumer preserves self musttail" True
+            ("musttail call ptr @mlf.worker.1041(" `isInfixOf` body)
+  let expDblFn = name 1050
+      expDblN = name 1051
+      expDblAcc = name 1052
+      expDblBody =
+        T.XEAbs expDblN
+          (T.XEAbs expDblAcc
+            (prim T.PSeq
+              [ var 1052,
+                prim T.PIfThenElse
+                  [ prim T.PEqInt [var 1051, T.XEInt 0],
+                    var 1052,
+                    T.XEApp (T.XEApp (var 1050) (prim T.PSubInt [var 1051, T.XEInt 1]))
+                      (prim T.PAddDouble [var 1052, T.XEDouble 1.0])
+                  ]
+              ]))
+      expDblProg = T.XELetRec [(expDblFn, expDblBody)] (var 1050)
+      expDblHints = IM.fromList [(1051, SH.HintInt), (1052, SH.HintDouble)]
+      expDblFacts = WW.CodegenFacts CF.emptyFacts IM.empty expDblHints
+  case Codegen.generatePreparedProgramWithDirectFamiliesFacts expDblFacts B.NoStaticBindings M.empty "mlf_crate_m2_ww" [(0, expDblFn)] True S.empty cs M.empty expDblProg of
+    T.Left err -> fail ("m2CodegenChecks exported ReturnDouble failed: " ++ H.unpack err)
+    T.Right (_, chunks, _, _) -> do
+      let ir = unlines (map H.unpack chunks)
+      case functionBlock "define ptr @mlf_crate_m2_ww_w_0(" ir of
+        Nothing -> fail "missing public boxed export @mlf_crate_m2_ww_w_0"
+        Just body -> do
+          check "exported ReturnDouble keeps public @_w_0 with sideeffect" True
+            ("call void @llvm.sideeffect()" `isInfixOf` body)
+          check "exported ReturnDouble @_w_0 calls private @mlf.result.1050 via non-musttail call" True
+            ("call double @mlf.result.1050(" `isInfixOf` body)
+          check "exported ReturnDouble @_w_0 never musttails into @mlf.result.1050" False
+            ("musttail call double @mlf.result.1050(" `isInfixOf` body)
+          check "exported ReturnDouble @_w_0 boxes double return for ABI v9" True
+            ("@mlf_double(" `isInfixOf` body)
+      case functionBlock "define private double @mlf.result.1050(" ir of
+        Nothing -> fail "missing private ReturnDouble worker @mlf.result.1050 for exported function"
+        Just body -> do
+          check "exported ReturnDouble @mlf.result.1050 takes unboxed double parameter" True
+            ("double %d1" `isInfixOf` body)
+          check "exported ReturnDouble @mlf.result.1050 emits self musttail call double" True
+            ("musttail call double @mlf.result.1050(" `isInfixOf` body)
+          check "exported ReturnDouble @mlf.result.1050 avoids @mlf_double inside loop" False
+            ("@mlf_double(" `isInfixOf` body)
 
 run :: IO ()
 run = m2CodegenChecks >> directExportWorkerPromotionChecks >> branchDemandChecks >> staticStringExportChecks >> cprResultChecks >> checkedSpineChecks >> intMapProjectionChecks >> buildHelperChecks >> demandedApplicationChecks >> multiApplyChecks >> factoryCacheChecks >> freeNameChecks >> checkedWitnessChecks >> fieldListChecks >> fieldRecordChecks >> privateCaptureChecks >> mergeChecks >> entryChecks >> captureChecks >> demandFixedChecks
