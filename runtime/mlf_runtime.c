@@ -643,6 +643,11 @@ _Static_assert(sizeof(MlfMultiDesc) == 16 &&
                offsetof(MlfMultiDesc, arity) == 0 &&
                offsetof(MlfMultiDesc, enter) == 8,
                "multi-argument descriptor ABI");
+_Static_assert(sizeof(MlfPapDesc) == 24 &&
+               offsetof(MlfPapDesc, header) == 0 &&
+               offsetof(MlfPapDesc, worker) == 8 &&
+               offsetof(MlfPapDesc, strict_order_packed) == 16,
+               "generic PAP descriptor ABI");
 _Static_assert(STRING == 8 && offsetof(MlfObj, as.string.length) == 8 &&
                offsetof(MlfObj, as.string.bytes) == 16 &&
                offsetof(MlfObj, as.string.indices) == 24, "compact static string ABI");
@@ -3093,8 +3098,35 @@ MlfValue *mlf_closure_new(MlfCode code, uint64_t count) {
 
 MlfValue *mlf_thunk(MlfCode code, MlfEnv *env) { return code_value(THUNK, code, env); }
 MlfValue *mlf_closure(MlfCode code, MlfEnv *env) { return code_value(CLOSURE, code, env); }
+static void validate_pap_desc(const MlfPapDesc *pap, const MlfEnv *env) {
+    if (!pap || !pap->worker) fail("missing native generic PAP descriptor");
+    uint64_t total = pap->header & 0xFFu;
+    uint64_t strict_len = (pap->header >> 8u) & 0xFFu;
+    if ((pap->header >> 16u) != 0u || total < 1u || total > MLF_PAP_MAX_ARGS || strict_len > MLF_PAP_MAX_ARGS)
+        fail("invalid generic PAP descriptor");
+    uint64_t order = pap->strict_order_packed;
+    for (uint64_t i = 0u; i < strict_len; ++i) {
+        uint64_t idx = (order >> (unsigned)(i * 4u)) & 0xFu;
+        if (idx >= total) fail("invalid generic PAP strict order");
+    }
+    if (env) {
+        if (is_immediate((const MlfValue *)env) || (((uintptr_t)env & 15u) == 8u))
+            fail("invalid generic PAP environment");
+        nursery_verify_env_not_embedded(env);
+        if (env_count(env) >= total) fail("invalid generic PAP environment");
+    }
+}
+
 MlfValue *mlf_closure_multi(MlfCode code, MlfEnv *env, const MlfMultiDesc *desc) {
-    if (!code || !desc) fail("missing native multi-argument code");
+    if (!desc) fail("missing native multi-argument code");
+    if (!code) {
+        validate_pap_desc((const MlfPapDesc *)desc, env);
+        MlfObj *result = value_uninit(CLOSURE_MULTI);
+        result->as.closure_multi.code = NULL;
+        result->as.closure_multi.env = env;
+        result->as.closure_multi.desc = desc;
+        return mlf_tag_whnf(result);
+    }
     nursery_verify_env_not_embedded(env);
     switch (desc->arity) {
     case 2: if (!desc->enter.enter2) fail("missing native multi-argument code"); break;
@@ -3470,7 +3502,7 @@ static MlfEnv *append(MlfEnv *env, MlfValue *entry) {
 }
 
 static MlfEnv *append_many(MlfEnv *env, MlfValue *const *args, size_t count) {
-    size_t n = env_count(env);
+    size_t n = env ? env_count(env) : 0u;
     if (count > SIZE_MAX - n) fail("too many arguments");
     MlfEnv *result = mlf_env_new(n + count);
     if (n) memcpy(result->slots, env->slots, n * sizeof(MlfValue *));
@@ -4437,12 +4469,17 @@ static MlfValue *primitive(Primitive p, MlfEnv *arguments) {
         n > 2 ? arguments->slots[2] : NULL);
 }
 
+static MlfValue *apply_pap_many(MlfObj *fn, MlfValue *const *args, size_t incoming, int force_result);
+
 static MlfValue *apply_forced(MlfValue *function, MlfValue *argument) {
     if (is_immediate(function)) fail("application of a non-function");
     MlfObj *fn = mlf_untag(function);
     switch (fn->tag) {
     case CLOSURE: return fn->as.closure.code(fn->as.closure.env, argument);
-    case CLOSURE_MULTI: return fn->as.closure_multi.code(fn->as.closure_multi.env, argument);
+    case CLOSURE_MULTI:
+        if (!fn->as.closure_multi.code)
+            return apply_pap_many(fn, &argument, 1u, 0);
+        return fn->as.closure_multi.code(fn->as.closure_multi.env, argument);
     case PRIMITIVE: {
         Primitive p = fn->as.primitive.identity;
         MlfEnv *args = fn->as.primitive.arguments;
@@ -4608,14 +4645,102 @@ static MlfValue *apply_constructor_many(MlfObj *function, MlfValue *const *args,
     return built;
 }
 
+static MlfValue *dispatch_pap_worker(void *worker, size_t total, MlfValue *const *a) {
+    typedef MlfValue *(*W1)(MlfValue *);
+    typedef MlfValue *(*W2)(MlfValue *, MlfValue *);
+    typedef MlfValue *(*W3)(MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W4)(MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W5)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W6)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W7)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W8)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W9)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W10)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W11)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W12)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W13)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W14)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W15)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    typedef MlfValue *(*W16)(MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *, MlfValue *);
+    union {
+        void *raw;
+        W1 w1; W2 w2; W3 w3; W4 w4; W5 w5; W6 w6; W7 w7; W8 w8;
+        W9 w9; W10 w10; W11 w11; W12 w12; W13 w13; W14 w14; W15 w15; W16 w16;
+    } fn;
+    fn.raw = worker;
+    switch (total) {
+    case 1u:  return fn.w1(a[0]);
+    case 2u:  return fn.w2(a[0], a[1]);
+    case 3u:  return fn.w3(a[0], a[1], a[2]);
+    case 4u:  return fn.w4(a[0], a[1], a[2], a[3]);
+    case 5u:  return fn.w5(a[0], a[1], a[2], a[3], a[4]);
+    case 6u:  return fn.w6(a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 7u:  return fn.w7(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    case 8u:  return fn.w8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    case 9u:  return fn.w9(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+    case 10u: return fn.w10(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+    case 11u: return fn.w11(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
+    case 12u: return fn.w12(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+    case 13u: return fn.w13(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12]);
+    case 14u: return fn.w14(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    case 15u: return fn.w15(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]);
+    case 16u: return fn.w16(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    default: fail("invalid generic PAP descriptor");
+    }
+}
+
+static MlfValue *apply_pap_many(MlfObj *fn, MlfValue *const *args, size_t incoming, int force_result) {
+    const MlfPapDesc *pap = (const MlfPapDesc *)fn->as.closure_multi.desc;
+    MlfEnv *existing = fn->as.closure_multi.env;
+    if (!pap || !pap->worker) fail("missing native generic PAP descriptor");
+    size_t total = (size_t)(pap->header & 0xFFu);
+    size_t strict_len = (size_t)((pap->header >> 8u) & 0xFFu);
+    if ((pap->header >> 16u) != 0u || total < 1u || total > MLF_PAP_MAX_ARGS || strict_len > MLF_PAP_MAX_ARGS)
+        fail("invalid generic PAP descriptor");
+    if (existing && (is_immediate((const MlfValue *)existing) || (((uintptr_t)existing & 15u) == 8u)))
+        fail("invalid generic PAP environment");
+    size_t have = existing ? env_count(existing) : 0u;
+    if (have >= total) fail("invalid generic PAP environment");
+    size_t need = total - have;
+    if (incoming < need) {
+        MlfEnv *next_env = append_many(existing, args, incoming);
+        MlfObj *result = value_uninit(CLOSURE_MULTI);
+        result->as.closure_multi.code = NULL;
+        result->as.closure_multi.env = next_env;
+        result->as.closure_multi.desc = fn->as.closure_multi.desc;
+        return mlf_tag_whnf(result);
+    }
+    MlfValue *all[MLF_PAP_MAX_ARGS];
+    for (size_t i = 0u; i < have; ++i) all[i] = existing->slots[i];
+    for (size_t i = 0u; i < need; ++i) all[have + i] = args[i];
+    uint64_t order = pap->strict_order_packed;
+    for (size_t i = 0u; i < strict_len; ++i) {
+        uint64_t idx = (order >> (unsigned)(i * 4u)) & 0xFu;
+        if (idx >= total) fail("invalid generic PAP strict order");
+        all[idx] = force_fast(all[idx]);
+    }
+    MlfValue *res = dispatch_pap_worker(pap->worker, total, all);
+    size_t rem = incoming - need;
+    if (rem == 0u) return force_result ? force_fast(res) : res;
+    if (rem == 1u) return mlf_apply1(res, args[need]);
+    if (rem == 2u) return mlf_apply2(res, args[need], args[need + 1]);
+    if (rem == 3u) return mlf_apply3(res, args[need], args[need + 1], args[need + 2]);
+    MlfValue *cur = mlf_apply3(res, args[need], args[need + 1], args[need + 2]);
+    for (size_t i = 3u; i < rem; ++i) cur = mlf_apply1(cur, args[need + i]);
+    return cur;
+}
+
 MlfValue *mlf_apply1(MlfValue *function, MlfValue *a0) {
     MlfValue *current = force_fast(function);
     if (!is_immediate(current)) {
         MlfObj *fn = mlf_untag(current);
         if (fn->tag == CLOSURE)
             return force_fast(fn->as.closure.code(fn->as.closure.env, a0));
-        if (fn->tag == CLOSURE_MULTI)
+        if (fn->tag == CLOSURE_MULTI) {
+            if (!fn->as.closure_multi.code)
+                return apply_pap_many(fn, &a0, 1u, 1);
             return force_fast(fn->as.closure_multi.code(fn->as.closure_multi.env, a0));
+        }
     }
     return force_fast(apply_forced(current, a0));
 }
@@ -4625,6 +4750,10 @@ MlfValue *mlf_apply2(MlfValue *function, MlfValue *a0, MlfValue *a1) {
     if (!is_immediate(current)) {
         MlfObj *fn = mlf_untag(current);
         if (fn->tag == CLOSURE_MULTI) {
+            if (!fn->as.closure_multi.code) {
+                MlfValue *args[2] = { a0, a1 };
+                return apply_pap_many(fn, args, 2u, 1);
+            }
             const MlfMultiDesc *desc = fn->as.closure_multi.desc;
             if (desc->arity == 2)
                 return force_fast(desc->enter.enter2(fn->as.closure_multi.env, a0, a1));
@@ -4649,6 +4778,10 @@ MlfValue *mlf_apply3(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
     if (!is_immediate(current)) {
         MlfObj *fn = mlf_untag(current);
         if (fn->tag == CLOSURE_MULTI) {
+            if (!fn->as.closure_multi.code) {
+                MlfValue *args[3] = { a0, a1, a2 };
+                return apply_pap_many(fn, args, 3u, 1);
+            }
             const MlfMultiDesc *desc = fn->as.closure_multi.desc;
             if (desc->arity == 3)
                 return force_fast(desc->enter.enter3(fn->as.closure_multi.env, a0, a1, a2));
@@ -4677,6 +4810,10 @@ MlfValue *mlf_apply4(MlfValue *function, MlfValue *a0, MlfValue *a1, MlfValue *a
     if (!is_immediate(current)) {
         MlfObj *fn = mlf_untag(current);
         if (fn->tag == CLOSURE_MULTI) {
+            if (!fn->as.closure_multi.code) {
+                MlfValue *args[4] = { a0, a1, a2, a3 };
+                return apply_pap_many(fn, args, 4u, 1);
+            }
             const MlfMultiDesc *desc = fn->as.closure_multi.desc;
             if (desc->arity == 4)
                 return force_fast(desc->enter.enter4(fn->as.closure_multi.env, a0, a1, a2, a3));

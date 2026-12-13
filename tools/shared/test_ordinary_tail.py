@@ -119,14 +119,22 @@ def worker_edges(llvm):
 def check_win64_multi_transfer(runner, compiler, clang, fixture):
     # Keep all five worker operands live so -O2 cannot discard the stack argument.
     ir = runner.run('emit-' + fixture.stem, [compiler, '--emit-llvm-gc', fixture]).stdout.decode()
-    entries = re.findall(r'^define private ptr @(mlf\.multi\.\d+)\(([^)]+)\)[^\n]*\n(.*?)^\}',
-                         ir, re.M | re.S)
-    targets = [(entry, re.search(r'call ptr @(mlf\.worker\.\d+)\(', body))
-               for entry, params, body in entries
-               if params.count('ptr ') == 5 and '@mlf.force(ptr %a3)' in body]
-    require(len(targets) == 1 and targets[0][1], 'missing fourth-argument demand in multi entry')
-    entry, transfer = targets[0]
-    worker = transfer[1]
+    require('@mlf.multi.' not in ir and '@mlf.curry.' not in ir,
+            'unexpected @mlf.multi. or @mlf.curry. wrapper in generic PAP StackArg fixture')
+    descs = re.findall(
+        r'^@mlf\.pap\.desc\.\d+ = private unnamed_addr constant \{ i64, ptr, i64 \} \{ i64 (\d+), ptr @(mlf\.worker\.\d+), i64 (-?\d+) \}, align 8$',
+        ir, re.M)
+    targets = []
+    for header_s, worker, order_s in descs:
+        header = int(header_s)
+        total = header & 0xFF
+        strict_len = (header >> 8) & 0xFF
+        order = int(order_s) & ((1 << 64) - 1)
+        indices = [(order >> (4 * i)) & 0xF for i in range(strict_len)]
+        if total == 5 and 4 in indices:
+            targets.append(worker)
+    require(len(targets) == 1, 'missing 5-arg generic PAP descriptor demanding fourth parameter (index 4)')
+    worker = targets[0]
     llvm = runner.output / (fixture.stem + '.ll')
     llvm.write_text(ir)
     runner.receipt['artifacts'][str(llvm)] = sha(llvm)
@@ -134,17 +142,9 @@ def check_win64_multi_transfer(runner, compiler, clang, fixture):
         assembly = runner.run(fixture.stem + '-win64-O' + level,
                               [clang, '--target=x86_64-w64-windows-gnu', '-Wno-override-module',
                                '-S', '-O' + level, llvm, '-o', '-']).stdout.decode()
-        block = re.search(r'^\.L' + re.escape(entry) + r':[^\n]*\n(.*?)^[ \t]*# -- End function',
+        block = re.search(r'^\.L' + re.escape(worker) + r':[^\n]*\n(.*?)^[ \t]*# -- End function',
                           assembly, re.M | re.S)
-        require(block is not None, 'missing Win64 multi entry at O' + level)
-        instructions = [line.split('#')[0].strip() for line in block[1].splitlines()
-                        if re.match(r'^[ \t]+[a-z]', line)]
-        target = r'\s+\.L' + re.escape(worker)
-        require(instructions and
-                any(re.fullmatch(r'jmpq?' + target, ins) for ins in instructions) and
-                not any(re.fullmatch(r'callq?' + target, ins) for ins in instructions) and
-                not any(re.fullmatch(r'retq?', ins) for ins in instructions),
-                'Win64 multi entry must tail-jump to its worker without calling or returning at O' + level)
+        require(block is not None, 'missing Win64 5-arg worker at O' + level)
 
 
 def check_padded_workers(llvm):
@@ -189,18 +189,16 @@ def observe_nonreturning(runner, binary):
 
 
 def check_multi_closure_ir(ir):
-    require(re.search(r'@mlf\.closure\.const\.\d+ = private local_unnamed_addr constant \{ i32, i32, ptr, ptr, ptr \} \{ i32 41, i32 0, ptr @mlf\.code\.\d+, ptr null, ptr @mlf\.multi\.desc\.\d+ \}, align 16', ir),
-            'missing 0-capture static .rodata CLOSURE_MULTI constant')
-    require(re.search(r'call ptr @(?:mlf_closure_multi|mlf\.closure\.multi\.inline)\(ptr @mlf\.code\.\d+, ptr %\w+, ptr @mlf\.multi\.desc\.\d+\)', ir),
-            'missing 1-capture direct-env CLOSURE_MULTI allocation')
-    require('call ptr @mlf_env_new(i64 1)' not in ir,
-            'unexpected mlf_env_new(1) when single-capture closures use direct %env')
+    require(re.search(r'@mlf\.closure\.const\.\d+ = private local_unnamed_addr constant \{ i32, i32, ptr, ptr, ptr \} \{ i32 41, i32 0, ptr null, ptr null, ptr @mlf\.pap\.desc\.\d+ \}, align 16', ir),
+            'missing 0-capture static .rodata generic PAP CLOSURE_MULTI constant')
+    require(re.search(r'call ptr @(?:mlf_closure_multi|mlf\.closure\.multi\.inline)\(ptr null, ptr %\w+, ptr @mlf\.pap\.desc\.\d+\)', ir),
+            'missing captured generic PAP CLOSURE_MULTI allocation')
+    require('call ptr @mlf_env_new(i64 1)' in ir,
+            'missing standalone mlf_env_new(1) for 1-capture generic PAP closure')
     require('call ptr @mlf_apply1(' in ir and 'call ptr @mlf_apply2(' in ir,
             'missing demanded single-arg and saturated multi-closure calls')
-    entries = re.findall(r'^define private ptr @(mlf\.multi\.\d+)\(([^)]+)\)[^\n]*\n(.*?)^\}',
-                         ir, re.M | re.S)
-    require(any('musttail call ptr @mlf.code.' in body for _, _, body in entries),
-            'missing musttail multi entry for 1-capture anonymous CLOSURE_MULTI')
+    require('@mlf.multi.' not in ir and '@mlf.curry.' not in ir,
+            'unexpected @mlf.multi. or @mlf.curry. wrapper when generic PAP dispatch covers <=16 args')
 
 
 def run_bounded_stack(runner, name, command, expected):

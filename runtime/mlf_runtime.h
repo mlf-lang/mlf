@@ -27,6 +27,17 @@ typedef struct MlfMultiDesc {
         MlfMultiCode4 enter4;
     } enter;
 } MlfMultiDesc;
+/* Generic PAP descriptor used when CLOSURE_MULTI.code == NULL (ABI v9 compatible).
+ * header encodes total_args (1..16) in bits 0..7 and strict_len (0..16) in bits 8..15.
+ * strict_order_packed stores up to 16 4-bit indices into combined [captures..., params...]. */
+#define MLF_PAP_MAX_ARGS 16u
+#define MLF_PAP_HEADER(total, strict_len) \
+    (((uint64_t)(uint8_t)(total)) | (((uint64_t)(uint8_t)(strict_len)) << 8u))
+typedef struct MlfPapDesc {
+    uint64_t header;
+    void *worker;
+    uint64_t strict_order_packed;
+} MlfPapDesc;
 typedef struct MlfRoots {
     struct MlfRoots *previous;
     uint64_t count;

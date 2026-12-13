@@ -289,25 +289,27 @@ module Bootstrap.LLVM.Codegen where {
                     Nothing -> failure ("LLVM unbound identity: " ++ showInt (O.nameId name));
                     Just f ->
                       do {
-                        code <- wrapper name f;
-                        current <- get;
-                        let { captures = A.captures f };
-                        value <-
-                          if L.null captures then
-                            if multiWorkerAvailable current name f
-                            then do {
-                              desc <- workerMultiDesc name f;
-                              staticClosureMultiConstant code desc
-                            }
-                            else staticClosureConstant code
-                          else if multiWorkerAvailable current name f
-                          then do {
-                            env <- closureEnvironment scope captures;
-                            desc <- workerMultiDesc name f;
-                            callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer code) (pointer env) (pointer desc))
-                          }
-                          else emitClosure scope code captures;
-                        cgPure (CGBinding value True)
+                        if workerPapEligible state name f then do {
+                          desc <- workerPapDesc name f;
+                          let { captures = A.captures f };
+                          value <-
+                            if L.null captures
+                            then staticClosureMultiConstant "null" desc
+                            else do {
+                              env <- environment scope captures;
+                              callPrivateHelper "@mlf.closure.multi.inline"
+                                (args3 "ptr null" (pointer env) (pointer desc))
+                            };
+                          cgPure (CGBinding value True)
+                        } else do {
+                          code <- wrapper name f;
+                          let { captures = A.captures f };
+                          value <-
+                            if L.null captures
+                            then staticClosureConstant code
+                            else emitClosure scope code captures;
+                          cgPure (CGBinding value True)
+                        }
                       }
                   }
               }
@@ -831,67 +833,67 @@ module Bootstrap.LLVM.Codegen where {
     "  %partial = tail call ptr @mlf.closure.inline(ptr @mlf.closure.chain.next, ptr %next)",
     "  ret ptr %partial",
     "}"] else [];
-  multiDescriptorNamed :: String -> Int -> String -> Build String;
-  multiDescriptorNamed name arity enter = do {
+  -- Generic PAP descriptor (24 bytes in .rodata, ABI v9 compatible via
+  -- CLOSURE_MULTI with code == NULL). Eliminates per-worker @mlf.curry. and
+  -- @mlf.multi. wrapper functions for all total_args <= 16.
+  papDescriptorNamed :: String -> Int -> Int -> String -> Int -> Build String;
+  papDescriptorNamed name total strictLen target packedOrder = do {
     let {
+      header = orInt total (shiftLInt strictLen 8);
       constant =
-        name ++ " = private unnamed_addr constant { i64, ptr } { i64 " ++ showInt arity ++
-        ", ptr " ++ enter ++ " }, align 8"
+        name ++ " = private unnamed_addr constant { i64, ptr, i64 } { i64 " ++ showInt header ++
+        ", ptr " ++ target ++ ", i64 " ++ showInt packedOrder ++ " }, align 8"
     };
     modify (\state -> withConstants ((:) constant (constants state)) state);
     cgPure name
   };
-  -- A descriptor may enter only the ordinary boxed worker already selected by
-  -- its unary wrapper. Win64 tail-jumps hold whenever outgoing == incoming
-  -- (width == 1 via musttail) or outgoing <= 4 register arguments (width == 0
-  -- or width == 2, arity == 2 via tail call).
-  multiWorkerAvailable :: Output -> XName -> A.WorkerFunction -> Bool;
-  multiWorkerAvailable state name f = let {
+  packPapStrictOrder :: [] Int -> Int;
+  packPapStrictOrder indices =
+    L.fst (L.foldl (\acc idx -> (,) (orInt (L.fst acc) (shiftLInt idx (L.snd acc))) (L.snd acc + 4))
+      ((,) 0 0) indices);
+  workerPapStrictIndices :: A.WorkerFunction -> Maybe ([] Int);
+  workerPapStrictIndices f = let {
+    allNames = L.append (A.captures f) (A.parameters f);
+    total = L.length allNames;
+    nameIdx = M.fromList O.compareName (L.zip allNames (L.range 0 (total - 1)))
+  } in if L.not (distinctNames allNames) then Nothing
+    else case L.mapM (\n -> M.lookup O.compareName n nameIdx) (A.entryOrder f) of {
+      Nothing -> Nothing;
+      Just indices ->
+        if L.length indices <= 16 && L.length indices == IS.size (IS.fromList indices)
+        then Just indices else Nothing
+    };
+  -- Keep captured 1-arg workers on single-object compact/direct-env CLOSURE
+  -- (tag == 5) to avoid extra MlfEnv allocations on hot unary closures.
+  workerPapEligible :: Output -> XName -> A.WorkerFunction -> Bool;
+  workerPapEligible state name f = let {
     arity = L.length (A.parameters f);
-    captures = A.captures f;
-    width = L.length captures
-  } in closureChainsEnabled state && arity >= 2 && arity <= 4 &&
-    (width <= 1 || width + arity <= 4) &&
-    2 * width + L.length (A.entryOrder f) <= 6 &&
+    width = L.length (A.captures f);
+    total = width + arity
+  } in closureChainsEnabled state &&
+    arity >= 1 &&
+    (arity >= 2 || width == 0) &&
+    total >= 1 && total <= 16 &&
+    L.not (S.member O.compareName name (numericKernels state)) &&
+    L.not (M.member O.compareName name (producerPlans state)) &&
     workerPadding state (O.nameId name) == 0 &&
-    L.isJust (boxedTailTarget state name (L.map XEVar (A.parameters f))) &&
-    S.member compareString (canonicalWorkerSymbol state name) (workers state);
-  workerMultiDesc :: XName -> A.WorkerFunction -> Build String;
-  workerMultiDesc name f = do {
+    L.isJust (workerPapStrictIndices f);
+  workerPapDesc :: XName -> A.WorkerFunction -> Build String;
+  workerPapDesc name f = do {
     state <- get;
-    let { key = ["multi-worker", showInt (O.nameId name)] };
+    let { key = ["pap-worker", showInt (O.nameId name)] };
     case M.lookup (L.compareList compareString) key (callbacks state) of {
       Just found -> cgPure found;
       Nothing -> do {
-        descName <- fresh "@mlf.multi.desc.";
+        descName <- fresh "@mlf.pap.desc.";
         modify (\current -> withCallbacks
           (M.insert (L.compareList compareString) key descName (callbacks current)) current);
-        enter <- fresh "@mlf.multi.";
+        target <- worker name f;
         let {
-          params = A.parameters f;
-          arity = L.length params;
-          paramRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (arity - 1));
-          formals = (:) "ptr %env" (L.map pointer paramRegs)
+          total = L.length (A.captures f) + L.length (A.parameters f);
+          indices = case workerPapStrictIndices f of { Just xs -> xs; Nothing -> [] }
         };
-        definition enter formals (do {
-          saved <- readClosureEnvironment False (A.captures f);
-          let {
-            scope = L.foldl
-              (\acc entry -> case entry of {
-                (,) p reg -> M.insert O.compareName p (CGBinding reg False) acc
-              })
-              saved (L.zip params paramRegs)
-          };
-          prepared <- workerArguments scope f (L.map XEVar params);
-          let { operands = L.map pointer (L.append (L.fst prepared) (L.snd prepared));
-                target = canonicalWorkerSymbol state name };
-          -- One capture replaces %env in the worker's all-pointer signature.
-          -- Zero captures or (width=2, arity=2) pass at most 4 register args on Win64.
-          if L.length (A.captures f) == 1
-          then mustTailPointer target operands
-          else result ("tail call ptr " ++ target ++ "(" ++ L.intercalate ", " operands ++ ")")
-        });
-        multiDescriptorNamed descName arity enter
+        papDescriptorNamed descName total (L.length indices) target (packPapStrictOrder indices)
       }
     }
   };
@@ -902,122 +904,38 @@ module Bootstrap.LLVM.Codegen where {
   };
   distinctNames :: [] XName -> Bool;
   distinctNames names = S.size (S.fromList O.compareName names) == L.length names;
-  packRegisters :: [] String -> Build String;
-  packRegisters regs = do {
-    env <- call "@mlf_env_new" (args1 (number (L.length regs)));
-    L.mapM_ (\entry -> case entry of { (,) index value -> storeEnvironment env index value })
-      (L.zip (L.range 0 (L.length regs - 1)) regs);
-    cgPure env
-  };
-  packClosureRegisters :: [] String -> Build String;
-  packClosureRegisters regs = case regs of {
-    [only] -> cgPure only;
-    _ -> packRegisters regs
-  };
-  loadClosureRegisters :: Int -> Build ([] String);
-  loadClosureRegisters count = case count of {
-    0 -> cgPure [];
-    1 -> cgPure ["%env"];
-    _ -> L.mapM (loadEnvironment "%env") (L.range 0 (count - 1))
-  };
-  multiLambdaEntry :: String -> Int -> Int -> Build String;
-  multiLambdaEntry bodySym capCount remArity = do {
-    enter <- fresh "@mlf.multi.";
-    let {
-      argRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (remArity - 1));
-      formals = (:) "ptr %env" (L.map pointer argRegs)
-    };
-    definition enter formals (do {
-      capRegs <- loadClosureRegisters capCount;
-      let { operands = L.map pointer (L.append capRegs argRegs) };
-      if capCount == 1
-      then mustTailPointer bodySym operands
-      else result ("tail call ptr " ++ bodySym ++ "(" ++ L.intercalate ", " operands ++ ")")
-    });
-    descName <- fresh "@mlf.multi.desc.";
-    multiDescriptorNamed descName remArity enter
-  };
-  multiLambdaStep :: Bool -> String -> Int -> Int -> Build String;
-  multiLambdaStep passNullEnv bodySym capCount remArity =
-    if remArity == 1 then do {
-      sym <- fresh "@mlf.code.";
-      definition sym (args2 "ptr %env" "ptr %arg") (do {
-        capRegs <- loadClosureRegisters capCount;
-        let {
-          argOperands = L.map pointer (L.snoc capRegs "%arg");
-          operands = if passNullEnv then (:) "ptr null" argOperands else argOperands
-        };
-        result ("tail call ptr " ++ bodySym ++ "(" ++ L.intercalate ", " operands ++ ")")
-      });
-      cgPure sym
-    } else do {
-      nextCode <- multiLambdaStep passNullEnv bodySym (capCount + 1) (remArity - 1);
-      sym <- fresh "@mlf.code.";
-      definition sym (args2 "ptr %env" "ptr %arg") (do {
-        capRegs <- loadClosureRegisters capCount;
-        let { nextRegs = L.snoc capRegs "%arg"; nextWidth = L.length nextRegs };
-        if nextWidth >= 2 && nextWidth <= compactClosureWidth
-        then callCompactAllocation (closureCaptureHelper nextWidth) ((:) (pointer nextCode) (L.map pointer nextRegs))
-        else do {
-          env <- packClosureRegisters nextRegs;
-          callPrivateHelper "@mlf.closure.inline" (args2 (pointer nextCode) (pointer env))
-        }
-      });
-      cgPure sym
-    };
-  multiLambdaPair :: [] XName -> [] XName -> XName -> XErased -> XErased -> Build ((,) String String);
-  multiLambdaPair captures params firstParam firstBody inner = do {
+  multiLambdaPapDesc :: [] XName -> [] XName -> XName -> XErased -> XErased -> Build String;
+  multiLambdaPapDesc captures params firstParam firstBody inner = do {
     state <- get;
     let {
       key = callbackKey state False captures (Just firstParam) firstBody;
-      buildPair = do {
+      buildDesc = do {
         bodySym <- fresh "@mlf.code.";
+        descName <- fresh "@mlf.pap.desc.";
         let {
-          width = L.length captures;
-          arity = L.length params
+          allNames = L.append captures params;
+          total = L.length allNames;
+          allRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (total - 1));
+          bodyScope = M.fromList O.compareName
+            (L.zipWith (\v reg -> (,) v (CGBinding reg False)) allNames allRegs)
         };
-        if width == 0 then do {
-          let {
-            argRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (arity - 1));
-            bodyScope = M.fromList O.compareName
-              (L.zipWith (\v reg -> (,) v (CGBinding reg False)) params argRegs)
-          };
-          definition bodySym ((:) "ptr %env" (L.map pointer argRegs)) (continuationClosure bodyScope inner);
-          code0 <- multiLambdaStep True bodySym 0 arity;
-          descName <- fresh "@mlf.multi.desc.";
-          desc0 <- multiDescriptorNamed descName arity bodySym;
-          cgPure ((,) code0 desc0)
-        } else do {
-          let {
-            allNames = L.append captures params;
-            allRegs = L.map (\i -> "%a" ++ showInt i) (L.range 0 (L.length allNames - 1));
-            bodyScope = M.fromList O.compareName
-              (L.zipWith (\v reg -> (,) v (CGBinding reg False)) allNames allRegs)
-          };
-          definition bodySym (L.map pointer allRegs) (continuationClosure bodyScope inner);
-          code0 <- multiLambdaStep False bodySym width arity;
-          desc0 <- multiLambdaEntry bodySym width arity;
-          cgPure ((,) code0 desc0)
-        }
+        definition bodySym (L.map pointer allRegs) (continuationClosure bodyScope inner);
+        papDescriptorNamed descName total 0 bodySym 0
       }
     };
     case key of {
       Just fields -> let {
-        codeKey = (:) "multi-abs-code" fields;
-        descKey = (:) "multi-abs-desc" fields
-      } in case (,) (M.lookup (L.compareList compareString) codeKey (callbacks state))
-                    (M.lookup (L.compareList compareString) descKey (callbacks state)) of {
-        (,) (Just code0) (Just desc0) -> cgPure ((,) code0 desc0);
-        _ -> do {
-          pair <- buildPair;
+        descKey = (:) "pap-abs-desc" fields
+      } in case M.lookup (L.compareList compareString) descKey (callbacks state) of {
+        Just desc0 -> cgPure desc0;
+        Nothing -> do {
+          desc0 <- buildDesc;
           modify (\current -> withCallbacks
-            (M.insert (L.compareList compareString) codeKey (L.fst pair)
-              (M.insert (L.compareList compareString) descKey (L.snd pair) (callbacks current)))
-            current);
-          cgPure pair
+            (M.insert (L.compareList compareString) descKey desc0 (callbacks current)) current);
+          cgPure desc0
         }
       };
-      Nothing -> buildPair
+      Nothing -> buildDesc
     }
   };
   clearSlotsIntrinsic :: String;
@@ -2726,17 +2644,17 @@ module Bootstrap.LLVM.Codegen where {
             arity = L.length params;
             width = L.length captures;
             useMulti = closureChainsEnabled state &&
-              arity >= 2 && arity <= 4 &&
-              width <= 1 &&
+              arity >= 2 && width + arity <= 16 &&
               distinctNames (L.append captures params)
           };
           if useMulti then do {
-            pair <- multiLambdaPair captures params n body inner;
+            desc <- multiLambdaPapDesc captures params n body inner;
             if L.null captures
-            then staticClosureMultiConstant (L.fst pair) (L.snd pair)
+            then staticClosureMultiConstant "null" desc
             else do {
-              env <- closureEnvironment scope captures;
-              callPrivateHelper "@mlf.closure.multi.inline" (args3 (pointer (L.fst pair)) (pointer env) (pointer (L.snd pair)))
+              env <- environment scope captures;
+              callPrivateHelper "@mlf.closure.multi.inline"
+                (args3 "ptr null" (pointer env) (pointer desc))
             }
           } else do {
             code <- callback captures (Just n) body;
@@ -4232,9 +4150,17 @@ module Bootstrap.LLVM.Codegen where {
      "  %tag.slot = getelementptr inbounds i8, ptr %ready, i64 -8",
      "  %tag = load i32, ptr %tag.slot, align 4",
      "  %closure = icmp eq i32 %tag, 5",
+     "  br i1 %closure, label %enter, label %check.multi",
+     "check.multi:",
      "  %multi = icmp eq i32 %tag, 41",
-     "  %callable = or i1 %closure, %multi",
-     "  br i1 %callable, label %enter, label %ordinary",
+     "  br i1 %multi, label %multi.enter, label %ordinary",
+     "multi.enter:",
+     "  %mcode = load ptr, ptr %ready, align 8",
+     "  %is.pap = icmp eq ptr %mcode, null",
+     "  br i1 %is.pap, label %pap, label %enter",
+     "pap:",
+     "  %pap.result = tail call ptr @mlf_apply1(ptr %ready, ptr %argument)",
+     "  ret ptr %pap.result",
      "enter:",
      "  %code = load ptr, ptr %ready, align 8",
      "  %env.slot = getelementptr inbounds i8, ptr %ready, i64 8",

@@ -108,6 +108,15 @@ MULTI_APPLY_ERRORS = [
     ("null-enter", "missing native multi-argument code"),
     ("non-function", "application of a non-function"),
     ("null-fn", "missing runtime value"),
+    ("pap-null-worker", "missing native generic PAP descriptor"),
+    ("pap-bad-total-0", "invalid generic PAP descriptor"),
+    ("pap-bad-total-17", "invalid generic PAP descriptor"),
+    ("pap-bad-reserved", "invalid generic PAP descriptor"),
+    ("pap-bad-strict-len", "invalid generic PAP descriptor"),
+    ("pap-bad-strict-idx", "invalid generic PAP strict order"),
+    ("pap-bad-env-immediate", "invalid generic PAP environment"),
+    ("pap-bad-env-full", "invalid generic PAP environment"),
+    ("pap-static-bad-strict-idx", "invalid generic PAP strict order"),
 ]
 
 DIRECT_PRIM_CTOR_ERRORS = [

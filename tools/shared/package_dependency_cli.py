@@ -522,10 +522,20 @@ def verify_named_hotspot_workers(contract, llvm_text):
         m.group(1): m.group(2)
         for m in re.finditer(r'(@mlf\.curry\.layout\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+)', llvm_text)
     }
-    const_closures = {
+    pap_descs = {
         m.group(1): m.group(2)
-        for m in re.finditer(r'(@mlf\.closure\.const\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+)', llvm_text)
+        for m in re.finditer(r'(@mlf\.pap\.desc\.\d+) = [^\n]*ptr (@mlf\.[a-z]+\.\d+|@mlf_crate_[^\s,]+_w_\d+)', llvm_text)
     }
+    const_closures = {}
+    for m in re.finditer(r'(@mlf\.closure\.const\.\d+) = [^\n]*\{[^}\n]*\}', llvm_text):
+        cname, row = m.group(1), m.group(0)
+        mpap = re.search(r'@mlf\.pap\.desc\.\d+', row)
+        if mpap and mpap.group(0) in pap_descs:
+            const_closures[cname] = pap_descs[mpap.group(0)]
+        else:
+            mfn = re.search(r'ptr (@mlf\.[a-z]+\.\d+)', row)
+            if mfn:
+                const_closures[cname] = mfn.group(1)
     const_pairs = {}
     const_ctor_refs = {}
     for m_cp in re.finditer(
@@ -574,6 +584,9 @@ def verify_named_hotspot_workers(contract, llvm_text):
             cur = layouts[layout_m.group(0)]
             continue
         closures = re.findall(r'call ptr @(?:mlf_closure(?:_multi)?|mlf\.closure\.(?:inline|multi\.inline|capture\.\d+))\(ptr (@mlf\.[a-z]+\.\d+)', body)
+        for pref in re.findall(r'@mlf\.pap\.desc\.\d+', body):
+            if pref in pap_descs:
+                closures.append(pap_descs[pref])
         if len(closures) == 1 and not has_pair_builder(body):
             cur = closures[0]
             continue
@@ -627,6 +640,9 @@ def verify_named_hotspot_workers(contract, llvm_text):
             for lref in re.findall(r'@mlf\.curry\.layout\.\d+', rhs):
                 if lref in layouts:
                     ssa_funcs[lhs].add(layouts[lref])
+            for pref in re.findall(r'@mlf\.pap\.desc\.\d+', rhs):
+                if pref in pap_descs:
+                    ssa_funcs[lhs].add(pap_descs[pref])
             for cref in re.findall(r'@mlf\.closure\.const\.\d+', rhs):
                 if cref in const_closures:
                     ssa_funcs[lhs].add(const_closures[cref])
@@ -663,6 +679,9 @@ def verify_named_hotspot_workers(contract, llvm_text):
         for lref in re.findall(r'@mlf\.curry\.layout\.\d+', body):
             if lref in layouts:
                 refs.add(layouts[lref])
+        for pref in re.findall(r'@mlf\.pap\.desc\.\d+', body):
+            if pref in pap_descs:
+                refs.add(pap_descs[pref])
         for cref in re.findall(r'@mlf\.closure\.const\.\d+', body):
             if cref in const_closures:
                 refs.add(const_closures[cref])
