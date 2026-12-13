@@ -150,7 +150,7 @@ def check_package_dependencies(runner, tools, root, clang, gc):
     provider = next(dep for dep in json.loads(inventory.read_text())['dependencies']
                     if dep['crate_id'] == 'walk/0.1.0/library')
     llvm = Path(provider['object']['path']).with_name('library.ll').read_text()
-    workers = re.findall(r'^define private ptr (@mlf\.worker\.\d+)\([^\n]*\{\n(.*?)^\}',
+    workers = re.findall(r'^define (?:private )?ptr (@mlf\.worker\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
                          llvm, re.MULTILINE | re.DOTALL)
     check(sum('musttail call ptr ' + name + '(' in body for name, body in workers) >= 2,
           'a cross-crate branch wrapper hid a recursive worker tail call')
@@ -515,7 +515,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
     assert the required self- or mutual-musttail edges on those reachable workers."""
     defs = {
         m.group(1): m.group(2)
-        for m in re.finditer(r'^define [^\n]*(@mlf\.[a-z]+\.\d+)\([^\n]*\{\n(.*?)^\}',
+        for m in re.finditer(r'^define [^\n]*(@mlf\.[a-z]+\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
                              llvm_text, re.MULTILINE | re.DOTALL)
     }
     layouts = {
@@ -623,7 +623,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
         m_def = re.match(r'^(%\S+) = (.+)$', s)
         if m_def:
             lhs, rhs = m_def.group(1), m_def.group(2)
-            ssa_funcs[lhs] = set(re.findall(r'@mlf\.[a-z]+\.\d+', rhs))
+            ssa_funcs[lhs] = set(re.findall(r'@mlf\.[a-z]+\.\d+|@mlf_crate_[0-9a-f]+_w_\d+', rhs))
             for lref in re.findall(r'@mlf\.curry\.layout\.\d+', rhs):
                 if lref in layouts:
                     ssa_funcs[lhs].add(layouts[lref])
@@ -659,7 +659,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
     # Build static call/closure/thunk reference graph across all LLVM functions.
     fn_edges = {}
     for fn, body in defs.items():
-        refs = set(re.findall(r'@mlf\.[a-z]+\.\d+', body))
+        refs = set(re.findall(r'@mlf\.[a-z]+\.\d+|@mlf_crate_[0-9a-f]+_w_\d+', body))
         for lref in re.findall(r'@mlf\.curry\.layout\.\d+', body):
             if lref in layouts:
                 refs.add(layouts[lref])
@@ -706,7 +706,8 @@ def verify_named_hotspot_workers(contract, llvm_text):
             for nxt in fn_edges.get(fn, ()):
                 if nxt not in seen_fns:
                     fstack.append(nxt)
-        return {fn for fn in seen_fns if fn.startswith('@mlf.worker.') or fn.startswith('@mlf.result.')}
+        return {fn for fn in seen_fns
+                if fn.startswith('@mlf.worker.') or fn.startswith('@mlf.result.') or fn.startswith('@mlf_crate_')}
 
     def has_self_musttail(w):
         return bool(re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[w]))
@@ -732,7 +733,7 @@ def verify_named_hotspot_workers(contract, llvm_text):
     mut_workers = reachable_workers_for_export('doMutLoop')
     mut_cycle = []
     for w in mut_workers:
-        targets = set(re.findall(r'musttail call (?:ptr|\{ i64, ptr \}|\{ ptr, ptr \}) (@mlf\.(?:worker|result)\.\d+)\(', defs[w]))
+        targets = set(re.findall(r'musttail call (?:ptr|\{ i64, ptr \}|\{ ptr, ptr \}) (@mlf\.(?:worker|result)\.\d+|@mlf_crate_[^\s(]+_w_\d+)\(', defs[w]))
         for t in targets:
             if t.rsplit('.', 1)[-1] != w.rsplit('.', 1)[-1] and t in mut_workers and re.search(rf'musttail call (?:ptr|\{{ i64, ptr \}}|\{{ ptr, ptr \}}) {re.escape(w)}\(', defs[t]):
                 mut_cycle.append((w, t))
@@ -1069,7 +1070,7 @@ def check_nontail_unfolding_and_small_pure(runner, compiler, manager, root, clan
     cons_ll = Path(objs['b1-consumer/0.1.0/library']['path']).with_name('library.ll').read_text()
     if 'icmp eq i64' not in cons_ll or 'icmp slt i64' not in cons_ll:
         raise ValueError('b1-consumer did not unfold non-tail Eq / isLeq into raw icmp')
-    cons_workers = re.findall(r'^define private ptr (@mlf\.worker\.\d+)\([^\n]*\{\n(.*?)^\}',
+    cons_workers = re.findall(r'^define (?:private )?ptr (@mlf\.worker\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
                               cons_ll, re.MULTILINE | re.DOTALL)
     loop_workers = [w for w, body in cons_workers
                     if f'musttail call ptr {w}(' in body
@@ -1954,8 +1955,8 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, g
     lib_slots = {e['key']: e['slot'] for e in lib_contract['exports']}
     cons_ll = Path(objs['hof-cons/0.1.0/library']['path']).with_name('library.ll').read_text()
 
-    # Self-recursive workers (ordinary @mlf.worker.* or unboxed-result @mlf.result.*) inside hof-cons/library.ll.
-    cons_workers = re.findall(r'^define private (?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+)\([^\n]*\{\n(.*?)^\}',
+    # Self-recursive workers (ordinary @mlf.worker.*, promoted @_w_*, or unboxed-result @mlf.result.*) inside hof-cons/library.ll.
+    cons_workers = re.findall(r'^define (?:private )?(?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+|@mlf_crate_[^\s(]+_w_\d+)\([^\n]*\{\n(.*?)^\}',
                               cons_ll, re.MULTILINE | re.DOTALL)
     self_rec = [(w, body) for w, body in cons_workers if f'call ptr {w}(' in body or f'call {{ i64, ptr }} {w}(' in body]
 
@@ -1988,14 +1989,15 @@ def check_recursive_hof_specialization(runner, compiler, manager, root, clang, g
                       cons_ll, re.MULTILINE | re.DOTALL)
         if not m:
             raise ValueError(f'hof-cons missing direct export for {token}')
-        wrappers = re.findall(r'call ptr (@mlf\.worker\.\d+)\(', m.group(1))
-        if not wrappers:
-            raise ValueError(f'hof-cons direct export {token} did not call a worker: {m.group(1)}')
-        mw = re.search(rf'^define private ptr {re.escape(wrappers[0])}\([^\n]*\{{\n(.*?)^\}}',
-                       cons_ll, re.MULTILINE | re.DOTALL)
-        if not mw:
-            raise ValueError(f'hof-cons missing worker body for {wrappers[0]}')
-        return re.findall(r'call (?:ptr|\{ i64, ptr \}) (@mlf\.(?:worker|result)\.\d+)\(', mw.group(1))
+        body = m.group(1)
+        tramp = re.search(r'musttail call ptr (@mlf\.worker\.\d+|@mlf_crate_[^\s(]+_w_\d+)\(', body)
+        if tramp and 'call void @llvm.sideeffect()' not in body:
+            mw = re.search(rf'^define (?:private )?ptr {re.escape(tramp.group(1))}\([^\n]*\{{\n(.*?)^\}}',
+                           cons_ll, re.MULTILINE | re.DOTALL)
+            if not mw:
+                raise ValueError(f'hof-cons missing worker body for {tramp.group(1)}')
+            body = mw.group(1)
+        return re.findall(rf'call (?:ptr|\{{ i64, ptr \}}) (@mlf\.(?:worker|result)\.\d+|@mlf_crate_{cons_id}_w_\d+)\(', body)
     str_int_callees = export_inner_callees('lookupStrInt')
     str_bool_callees = export_inner_callees('lookupStrBool')
     if len(str_int_callees) != 1 or str_int_callees != str_bool_callees or str_int_callees[0] not in cmp_str_workers:
