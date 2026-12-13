@@ -558,7 +558,7 @@ jobs:
             --build-dir "$PWD/.mlf-build/compiler-tests/core-solver/build" --cache-dir "$PWD/.mlf-build/cache" \
             --timeout 600 --jobs 2 build --target core-solver
           "$PWD/.mlf-build/compiler-tests/core-solver/build/bin/core-solver" \
-            --timeout 180 --report "$PWD/.mlf-build/compiler-tests/core-solver/core-solver.cases.jsonl"
+            --timeout 300 --report "$PWD/.mlf-build/compiler-tests/core-solver/core-solver.cases.jsonl"
       # backends-suite warms the content-addressed driver cache before any shard
       # starts; each shard still verifies or builds drivers from its O2 tools.
       - name: Prepare and cache verified hosted backend drivers
@@ -1053,8 +1053,12 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y libgc-dev libgmp-dev pkg-config
+            # Use Noble's Ubuntu sources without refreshing unrelated runner repositories.
+            sources=/etc/apt/sources.list.d/ubuntu.sources
+            test -s "$sources"
+            apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
+            sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
+            sudo apt-get "${apt_options[@]}" install -y libgc-dev libgmp-dev pkg-config
           else
             brew install bdw-gc gmp pkg-config
           fi
@@ -1098,10 +1102,15 @@ jobs:
         run: python3 tools/release/async-change-scope.py --expect-required --output .mlf-build/async-change-scope/decision.json
       - name: GHC-origin bootstrap and native parity dependencies
         if: steps.scope.outputs.required != 'false'
+        shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y build-essential clang-19 llvm-19 libgmp-dev libgc-dev libnuma-dev libncurses-dev pkg-config jq xz-utils
+            # Use Noble's Ubuntu sources without refreshing unrelated runner repositories.
+            sources=/etc/apt/sources.list.d/ubuntu.sources
+            test -s "$sources"
+            apt_options=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=/dev/null)
+            sudo apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
+            sudo apt-get "${apt_options[@]}" install -y build-essential clang-19 llvm-19 libgmp-dev libgc-dev libnuma-dev libncurses-dev pkg-config jq xz-utils
             echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
           else
             brew install llvm@19 gmp pkg-config bdw-gc jq

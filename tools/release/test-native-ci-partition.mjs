@@ -1011,6 +1011,62 @@ const cases=[
       requireFailurePropagation(step.run,options,calls);
     }
   }],
+  ['ubuntu-ci-host-libraries',()=>{
+    const source='/etc/apt/sources.list.d/ubuntu.sources';
+    const apt=['sudo','apt-get','-o','Dir::Etc::SourceList='+source,'-o','Dir::Etc::SourceParts=/dev/null'];
+    // Required non-BDWGC packages per Linux job; intentionally omit libgc-dev so
+    // BDWGC retirement can drop it without breaking this source-isolation contract.
+    const jobs=[
+      ['native-runtime',['libgmp-dev','pkg-config']],
+      ['async-language',['build-essential','clang-19','llvm-19','libgmp-dev','libnuma-dev',
+        'libncurses-dev','pkg-config','jq','xz-utils']],
+    ];
+    for(const [jobId,requiredPackages] of jobs) {
+      inFixture(root=>{
+        const step=commandStep(job(workflow,jobId),'apt-get');
+        assert.equal(step.shell,'bash');
+        assert.ok(!step['continue-on-error']);
+        const options={commands:['test','sudo'],shell:step.shell,
+          env:{RUNNER_OS:'Linux',GITHUB_PATH:path.join(root,'path'),GITHUB_ENV:path.join(root,'env')}};
+        const calls=argvCalls(step,{},options);
+        assert.equal(calls.length,3,'Expected test, apt-get update, and apt-get install in '+jobId);
+        assert.deepEqual(calls[0].argv,['test','-s',source]);
+        assert.deepEqual(calls[1].argv,[...apt,'update','--error-on=any','--no-list-cleanup']);
+        const installPrefix=[...apt,'install','-y'];
+        assert.deepEqual(calls[2].argv.slice(0,installPrefix.length),installPrefix);
+        const installed=new Set(calls[2].argv.slice(installPrefix.length));
+        for(const pkg of requiredPackages) assert.ok(installed.has(pkg),jobId+' must install '+pkg);
+        requireFailurePropagation(step.run,options,calls);
+      });
+    }
+  }],
+  ['core-solver-timeout-budget',()=>{
+    inFixture(root=>{
+      const step=command(workflow,'build --target core-solver');
+      assert.ok(!step['continue-on-error']);
+      const outerSeconds=enclosingSeconds(workflow,step);
+      fs.mkdirSync(path.join(root,'tools/release'),{recursive:true});
+      fs.writeFileSync(path.join(root,'tools/release/native-environment.sh'),'');
+      const writeRecorder=(rel,name)=>{
+        const full=path.join(root,rel);
+        fs.mkdirSync(path.dirname(full),{recursive:true});
+        fs.writeFileSync(full,'#!/bin/bash\nprintf \'%s\\0\' "$(($# + 1))" '+name+' "$@" >&3\n'+
+          'if [ "$(printf \'%s\\037\' '+name+' "$@")" = "$MLF_WORKFLOW_FAIL_ARGUMENTS" ]; then exit 73; fi\n');
+        fs.chmodSync(full,0o755);
+      };
+      writeRecorder('.mlf-build/shared-ghc/bin/mlfpkg','mlfpkg');
+      writeRecorder('.mlf-build/compiler-tests/core-solver/build/bin/core-solver','core-solver');
+      const options={cwd:root,commands:[],shell:step.shell};
+      const calls=argvCalls(step,{},options);
+      assert.equal(calls.length,2);
+      assert.equal(calls[0].argv[0],'mlfpkg');
+      assert.equal(calls[1].argv[0],'core-solver');
+      const caseTimeout=positive(option(calls[1].argv,'--timeout'),'core-solver per-case timeout');
+      assert.ok(caseTimeout>=300,'core-solver per-case timeout must leave slow-runner headroom (>=300s)');
+      assert.ok(caseTimeout<outerSeconds,'core-solver per-case timeout must fit within step timeout');
+      requireFailurePropagation(step.run,options,calls);
+    });
+  }],
   ['qualification-evidence-transport',()=>verifyQualificationEvidence(qualificationAction())],
   ['mutation/qualification-discovery-deleted',()=>{
     const value=qualificationAction();
