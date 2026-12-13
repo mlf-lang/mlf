@@ -1491,7 +1491,14 @@ module Bootstrap.NativeCrate
           case ABI.closeCrateTypes (physical c) checked of {
             Left reason -> Right (Left reason);
             Right closed -> do {
-              (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithDirect
+              let {
+                strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered;
+                newtypeRows = concatMap (\i -> Modules.frontendNewtypes (A.crateFrontend i)) ordered;
+                importKeys = IM.fromList (map (\((,) impSlot ((,) key _)) -> (,) impSlot key) (indexed (contractImports c)));
+                localKeyIds = map (\((,) key ((,) n _)) -> (,) key (X.nameId n)) (M.toList (A.fragmentBindings state))
+              };
+              (,,) chunks exportedDirect usedDecls <- ABI.emitClosedCrateLibraryWithDirectAndFacts
+                strictRows newtypeRows importKeys localKeyIds
                 (length imports) (length (contractExports c)) (null imports) directByImport closed;
               let { usedImports = mapMaybe (\((,,) _ dw use) ->
                       if S.member compareString
@@ -1680,7 +1687,13 @@ module Bootstrap.NativeCrate
       (,,,) _ _ stubsRev byFactory <- foldEither
         (\acc c -> foldEither (\st use -> addFallback st c use) acc (contractDirectImports c))
         ((,,,) 0 M.empty [] M.empty) selected;
-      ABI.emitCrateExecutableWithDirectFallbacks
+      let {
+        strictRows = concatMap (\i -> Modules.frontendStrictFields (A.crateFrontend i)) ordered;
+        newtypeRows = concatMap (\i -> Modules.frontendNewtypes (A.crateFrontend i)) ordered;
+        localKeyIds = map (\((,) key ((,) n _)) -> (,) key (X.nameId n)) linkedBindings
+      };
+      ABI.emitCrateExecutableWithDirectFallbacksAndFacts
+        strictRows newtypeRows localKeyIds
         (map (\c -> (,,) (physical c) (factoryKey c) (length (contractImports c))) selected)
         (reverse stubsRev) (M.map reverse byFactory) checked
     }

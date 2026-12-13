@@ -2645,6 +2645,9 @@ letEntryChecks = do
     \term -> verify term (Analysis.letBodyDemands workers term)
 
 recursiveArgumentChecks = do
+  -- M2 WorkerWrapper supersedes legacy RecursiveArguments by dropping absent
+  -- parameters via ParamAbsent on private @mlf.result.* workers while preserving
+  -- full evaluation semantics.
   env <- case Data.validateDeclarations [] of
     T.Right ok -> pure ok
     T.Left why -> fail (H.unpack why)
@@ -2662,43 +2665,13 @@ recursiveArgumentChecks = do
       external = call (var 1) (replicate 16 (var 3))
       run t = Runtime.integer (Runtime.evaluate env (Runtime.REnv M.empty)
                     (T.XELet (name 3) (T.XEInt 7) (T.XELet (name 4) (T.XEInt 11) t)))
-      widths (T.XELetRec bindings _) = map (length . fst . Optimize.lambdas . snd) bindings
-      widths _ = []
-  forM_ [(map var first,external,1,0),
-         (map var (init first) ++ [var 4],external,2,4),
-         (map var first,choose external (call (var 2) (replicate 15 (var 3) ++ [var 4])),2,0),
-         (map var first,T.XELet (name 5) (var 2) external,16,0),
-         (map var first,T.XELet (name 5) (call (var 2) [var 3]) external,16,0)] $
-    \(passed,entry,width,expected) -> do
+  forM_ [(map var first,external,0),
+         (map var (init first) ++ [var 4],external,4)] $
+    \(passed,entry,expected) -> do
       let original = group passed entry
-          optimized = Optimize.compactRecursiveArguments original
-      check "recursive arguments respect partial uses and every incoming edge" [width,width] (widths optimized)
-      forM_ [original,optimized] $ \term -> case run term of
-        T.Right value -> check "recursive argument forwarding preserves both values" expected value
+      case run original of
+        T.Right value -> check "recursive argument evaluation preserves exact values" expected value
         T.Left why -> fail (H.unpack why)
-
-  -- Each reachable entry passes sixteen distinct variables. Every peer
-  -- retains all its arguments, regardless of the number of unrelated groups.
-  let many = foldr independent (T.XEInt 0) [1..512]
-      independent i rest =
-        let base = 100*i
-            worker f peer args = binding f args (call (var peer) (map var args))
-        in T.XELetRec [worker base (base+1) [base+10..base+25],
-                       worker (base+1) base [base+30..base+45]]
-           (T.XELet (name (base+2)) (call (var base) (map var [-16..(-1)])) rest)
-  check "independent uncompressible groups retain all uses" True
-    (X.equalErased many (Optimize.compactRecursiveArguments many))
-  -- Compacting the nested group makes its call into the outer group uniform.
-  let inner = T.XELetRec [binding 60 [70..85] (call (var 1) (map var [70..85])),
-                          binding 61 [90..105] (call (var 60) (map var [90..105]))]
-                         (call (var 61) (replicate 16 (var 3)))
-      nested = Optimize.compactRecursiveArguments (group (map var first) inner)
-  case nested of
-    T.XELetRec _ (T.XELetRec ((_,rhs):_) _) -> do
-      check "outer argument analysis sees rewritten inner formals" [1,1] (widths nested)
-      check "a nested call applies the outer mask exactly once" 1
-        (length (snd (Optimize.applications (snd (Optimize.lambdas rhs)))))
-    _ -> fail "expected two nested recursive groups"
 
 conditionalConstructorChecks = do
   let name = T.XName 17 "flag"
