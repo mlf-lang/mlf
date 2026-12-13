@@ -2,12 +2,14 @@
 {-# LANGUAGE NoImplicitPrelude, NoMonomorphismRestriction, RankNTypes,
              KindSignatures, FlexibleContexts, FlexibleInstances,
              MultiParamTypeClasses, OverloadedStrings #-}
-module MLF.PlanBuild (run) where {
+module MLF.PlanBuild (run, runDag) where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.X.Checked as Checked;
+  import qualified Bootstrap.X.Type as TargetType;
   import qualified Bootstrap.Std as S;
   import qualified Bootstrap.CrateSession as Session;
+  import qualified Bootstrap.CrateCodegen as CrateCodegen;
   import qualified Bootstrap.Host as Host;
   import qualified Bootstrap.CrateArtifact as Artifact;
   import qualified MLF.PreparedCompiler as Prepared;
@@ -110,9 +112,232 @@ module MLF.PlanBuild (run) where {
       else B.emitCrateResultUsing b identity crate metaHash objHash (Just []);
     ioReturn ((,) crate (B.artifactPath emission))
   };
+  data PendingPublication = PendingMeta Artifact.PublishedMetadata | PendingCompiled Session.CompiledCrate;
+  writeOutputChunks :: String -> [] String -> IO ();
+  writeOutputChunks path chunks =
+    if eqString path "" then ioReturn () else writeFile path (S.concatStrings chunks);
+  savePendingCrate :: Bool -> STArray IOWorld (Maybe PendingPublication) -> Session.CompiledCrate -> IO ();
+  savePendingCrate retainObjects pendingSlot compiled =
+    if retainObjects
+    then stToIO (writeSTArray pendingSlot 0 (Just (PendingCompiled compiled)))
+    else case Session.compiledMetadata compiled of {
+      Nothing -> ioReturn ();
+      Just meta -> stToIO (writeSTArray pendingSlot 0 (Just (PendingMeta meta)))
+    };
+  emitCachedOutput :: (String -> Bool -> Checked.CheckedTerm -> IO (Either String CrateCodegen.CodegenResult)) ->
+    String -> String -> Checked.CheckedTerm -> String -> IO (Either String ());
+  emitCachedOutput generate cache report checked output =
+    case TargetType.checkExecutableType (Checked.typeOf checked) of {
+      Left message -> ioReturn (Left message);
+      Right () -> do {
+        generated <- generate cache False checked;
+        case generated of {
+          Left message -> ioReturn (Left message);
+          Right value -> do {
+            saved <- CrateCodegen.saveReport report value;
+            case saved of {
+              Left message -> ioReturn (Left message);
+              Right ok -> do {
+                writeOutputChunks output (CrateCodegen.codeChunks ok);
+                ioReturn (Right ())
+              }
+            }
+          }
+        }
+      }
+    };
+  runEmitLibraryCompiled :: Bool -> STArray IOWorld (Maybe PendingPublication) -> Session.CompilationSession ->
+    String -> String -> String -> Maybe String -> String -> IO (Either String ());
+  runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request report output = do {
+    Native.LibraryRequest identity contract supplied providers unfoldingsOut unfoldingTables <-
+      Native.libraryRequest request;
+    compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix;
+    case compiledRes of {
+      Left message -> ioReturn (Left message);
+      Right compiled -> do {
+        metadata <- canonicalPath (prefix ++ ".mlfci");
+        let {
+          root = Session.compiledObject compiled;
+          rows = S.snoc (Session.compiledInterfaces compiled) ((,) metadata (Artifact.objectInterface root))
+        };
+        proof <- case report of {
+          Nothing -> ioReturn supplied;
+          Just path -> Native.recordedLibraryProof path metadata rows supplied providers unfoldingTables
+        };
+        chunks <- Native.emitLibraryUsing (ioReturn (Right ((,) rows root))) identity contract proof providers unfoldingsOut unfoldingTables;
+        writeOutputChunks output chunks;
+        savePendingCrate retainObjects pendingSlot compiled;
+        ioReturn (Right ())
+      }
+    }
+  };
+  unsupportedCommand :: [] String -> IO (Either String ());
+  unsupportedCommand args =
+    ioReturn (Left ("unsupported in-session compiler command: " ++ S.intercalate " " args));
+  runEmitChecked :: Bool -> STArray IOWorld (Maybe PendingPublication) -> Session.CompilationSession ->
+    [] String -> [] String -> IO (Either String ());
+  runEmitChecked retainObjects pendingSlot session fullArgs rest = case rest of {
+    [spec, "-o", prefix] -> do {
+      compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix;
+      case compiledRes of {
+        Left message -> ioReturn (Left message);
+        Right compiled -> do {
+          savePendingCrate retainObjects pendingSlot compiled;
+          ioReturn (Right ())
+        }
+      }
+    };
+    _ -> unsupportedCommand fullArgs
+  };
+  runEmitLibrary :: Bool -> STArray IOWorld (Maybe PendingPublication) -> Session.CompilationSession ->
+    [] String -> [] String -> String -> IO (Either String ());
+  runEmitLibrary retainObjects pendingSlot session fullArgs rest output = case rest of {
+    [metadataFile, "--native-request", request] -> do {
+      Native.LibraryRequest identity contract proof providers unfoldingsOut unfoldingTables <-
+        Native.libraryRequest request;
+      chunks <- Native.emitLibrary metadataFile identity contract proof providers unfoldingsOut unfoldingTables;
+      writeOutputChunks output chunks;
+      ioReturn (Right ())
+    };
+    (:) spec ((:) "-o" ((:) prefix opts)) -> case opts of {
+      ["--native-request", request] ->
+        runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request Nothing output;
+      ["--native-request", request, "--closure-report", report] ->
+        runEmitLibraryCompiled retainObjects pendingSlot session spec prefix request (Just report) output;
+      _ -> unsupportedCommand fullArgs
+    };
+    _ -> unsupportedCommand fullArgs
+  };
+  runEmitLLVMInterface :: [] String -> [] String -> String -> IO (Either String ());
+  runEmitLLVMInterface fullArgs rest output = case rest of {
+    [metadataFile, "--native-request", request] -> do {
+      (,) plan report <- Native.programRequest request;
+      chunks <- Native.emitFile plan report metadataFile;
+      writeOutputChunks output chunks;
+      ioReturn (Right ())
+    };
+    [metadataFile, "--cache", cache, "--query-report", report] -> do {
+      linked <- Prepared.linkCrateFile metadataFile;
+      case linked of {
+        Left message -> ioReturn (Left message);
+        Right checked -> emitCachedOutput CrateCodegen.emitCrateChecked cache report checked output
+      }
+    };
+    _ -> unsupportedCommand fullArgs
+  };
+  runEmitLLVMSpec :: Session.CompilationSession -> [] String -> String -> String -> [] String -> String -> IO (Either String ());
+  runEmitLLVMSpec session fullArgs spec prefix opts output = case opts of {
+    ["--native-request", request] -> do {
+      compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix;
+      case compiledRes of {
+        Left message -> ioReturn (Left message);
+        Right compiled -> do {
+          (,) plan report <- Native.programRequest request;
+          chunks <- Native.emitRetained plan report prefix (Session.sessionObjects session)
+            (Session.compiledInterfaces compiled) (Session.compiledObject compiled);
+          writeOutputChunks output chunks;
+          ioReturn (Right ())
+        }
+      }
+    };
+    ["--codegen-cache", cache, "--query-report", report] -> do {
+      compiledRes <- Session.compileInSession session False Prepared.installCompilerPrelude spec prefix;
+      case compiledRes of {
+        Left message -> ioReturn (Left message);
+        Right compiled -> do {
+          linked <- Prepared.linkCompiledCrateRetaining (Session.sessionObjects session) compiled;
+          case linked of {
+            Left message -> ioReturn (Left message);
+            Right checked -> emitCachedOutput
+              (CrateCodegen.emitCrateCheckedUsing (ioReturn (Session.compiledCompilerDigest compiled)))
+              cache report checked output
+          }
+        }
+      }
+    };
+    _ -> unsupportedCommand fullArgs
+  };
+  runEmitLLVM :: Session.CompilationSession -> [] String -> [] String -> String -> IO (Either String ());
+  runEmitLLVM session fullArgs rest output = case rest of {
+    (:) "--interface" tailArgs -> runEmitLLVMInterface fullArgs tailArgs output;
+    (:) spec ((:) "-o" ((:) prefix opts)) -> runEmitLLVMSpec session fullArgs spec prefix opts output;
+    _ -> unsupportedCommand fullArgs
+  };
+  dispatchCompilerCommand :: Bool -> STArray IOWorld (Maybe PendingPublication) -> Session.CompilationSession ->
+    [] String -> String -> IO (Either String ());
+  dispatchCompilerCommand retainObjects pendingSlot session args output = case args of {
+    (:) "build" ((:) "--emit" ((:) kind rest)) -> case kind of {
+      "checked" -> runEmitChecked retainObjects pendingSlot session args rest;
+      "library-llvm" -> runEmitLibrary retainObjects pendingSlot session args rest output;
+      "llvm" -> runEmitLLVM session args rest output;
+      _ -> unsupportedCommand args
+    };
+    _ -> unsupportedCommand args
+  };
+  makeCompilerHook :: Bool -> IO B.CompilerHook;
+  makeCompilerHook retainObjects = do {
+    initial <- Session.newRetainedSession;
+    sessionSlot <- stToIO (newSTArray 1 initial);
+    pendingSlot <- stToIO (newSTArray 1 Nothing);
+    let {
+      runCommand _ args output = do {
+        caught <- O.catchAnyFatal (do {
+          stToIO (writeSTArray pendingSlot 0 Nothing);
+          session <- stToIO (readSTArray sessionSlot 0);
+          dispatchCompilerCommand retainObjects pendingSlot session args output
+        });
+        case caught of {
+          Right res -> ioReturn res;
+          Left (O.FatalError message) -> ioReturn (Left message);
+          Left (O.RawIOError err) -> ioReturn (Left (textFromChars (ioeGetErrorString err)))
+        }
+      };
+      registerPublished publishedMetadata = do {
+        pending <- stToIO (readSTArray pendingSlot 0);
+        stToIO (writeSTArray pendingSlot 0 Nothing);
+        case pending of {
+          Nothing -> ioReturn ();
+          Just (PendingMeta meta) -> do {
+            session <- stToIO (readSTArray sessionSlot 0);
+            next <- Session.recordPublishedMetadata session publishedMetadata meta;
+            stToIO (writeSTArray sessionSlot 0 next)
+          };
+          Just (PendingCompiled compiled) -> do {
+            session <- stToIO (readSTArray sessionSlot 0);
+            next <- Session.recordCompiled retainObjects session publishedMetadata compiled;
+            stToIO (writeSTArray sessionSlot 0 next)
+          }
+        }
+      }
+    };
+    ioReturn (B.CompilerHook runCommand registerPublished)
+  };
+  runDag :: String -> String -> String -> String -> IO ();
+  runDag contextPath invocation resultFile reportFile =
+    Scheduler.executeDagWithHook makeCompilerHook contextPath invocation resultFile reportFile;
   compileTarget emit b pkg name target strategy =
-    if eqString (J.getText "crate-layout" "" strategy) "multi" && eqString (J.getText "schedule" "" strategy) "split"
-    then timed b "split-build" (Scheduler.executeSplitTarget b name target (eqString (J.getText "link-mode" "" strategy) "native"))
+    if eqString (J.getText "crate-layout" "" strategy) "multi"
+    then do {
+      let {
+        native = eqString (J.getText "link-mode" "" strategy) "native";
+        fused = eqString (J.getText "schedule" "" strategy) "fused";
+        profile = B.pgoForTarget b pkg name
+      };
+      O.require (S.not native || B.supportsNativeCrates b) "native crate target unavailable";
+      O.require (S.not native || S.null (J.items profile)) "native library linking is incompatible with whole-program PGO";
+      if fused && (B.supportsUnifiedDagSession b && S.not (J.has "timeout" (B.config b)))
+      then do {
+        selfDigest <- Session.compilerImageDigest;
+        let { configuredDigest = J.getText "sha256" "" (J.get "compiler" (B.tools b)) };
+        if eqString selfDigest configuredDigest
+        then timed b "fused-dag-build" (do {
+          hook <- makeCompilerHook (S.not native);
+          Scheduler.executeSplitTargetWithHook b hook name target native
+        })
+        else timed b "split-build" (Scheduler.executeSplitTarget b name target native)
+      }
+      else timed b "split-build" (Scheduler.executeSplitTarget b name target native)
+    }
     else compileInPlan emit b pkg name target strategy;
   compileInPlan :: (Checked.CheckedTerm -> Either String ([] String)) -> B.Builder -> M.Package ->
     String -> J.Json -> J.Json -> IO J.Json;

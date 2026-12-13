@@ -2365,11 +2365,12 @@ module Bootstrap.CrateArtifact where {
     _ -> Left "malformed binary crate object roots"
   };
   data PublishedMetadata = PublishedMetadata ByteArray (Either String CrateInterface);
-  -- A plan's sequential jobs may import the same installed Prelude. Keep one
-  -- immutable read and its own admission; paths remain replaceable between jobs.
-  data PlanPrelude = PlanPrelude (STArray IOWorld (Maybe ((,) String PublishedMetadata)));
+  -- A plan's sequential jobs may import the same installed Prelude or cached
+  -- dependency interfaces. Keep immutable reads and admissions by canonical
+  -- path; every reuse still verifies exact bytes on disk via sameBytes.
+  data PlanPrelude = PlanPrelude (STArray IOWorld (Map String PublishedMetadata));
   newPlanPrelude :: IO PlanPrelude;
-  newPlanPrelude = do { slot <- stToIO (newSTArray 1 Nothing); ioReturn (PlanPrelude slot) };
+  newPlanPrelude = do { slot <- stToIO (newSTArray 1 M.empty); ioReturn (PlanPrelude slot) };
   decodeInterfaceBytes bytes = do {
     input <- Storage.decode 3 bytes;
     ioReturn (bindEither input (\decoded -> case decoded of {
@@ -2391,19 +2392,18 @@ module Bootstrap.CrateArtifact where {
             Nothing -> ioReturn Nothing;
             Just (PlanPrelude slot) -> do {
               saved <- stToIO (readSTArray slot 0);
-              ioReturn (case saved of {
-                Just ((,) cached snapshot) -> if eqString cached path then Just snapshot else Nothing;
-                Nothing -> Nothing
-              })
+              ioReturn (M.lookup compareString path saved)
             }
           }
         };
         let { decode = do {
           admitted <- Host.phaseIO profile "decode_ms" (decodeInterfaceBytes bytes);
           case (,) prelude admitted of {
-            (,) (Just (PlanPrelude slot)) (Right iface) -> if eqString (crateId iface) builtinCrateIdentity
-              then stToIO (writeSTArray slot 0 (Just ((,) path (PublishedMetadata bytes admitted))))
-              else ioReturn ();
+            (,) (Just (PlanPrelude slot)) (Right _) -> do {
+              saved <- stToIO (readSTArray slot 0);
+              let { next = M.insert compareString path (PublishedMetadata bytes admitted) saved };
+              seq next (stToIO (writeSTArray slot 0 next))
+            };
             _ -> ioReturn ()
           };
           ioReturn admitted
