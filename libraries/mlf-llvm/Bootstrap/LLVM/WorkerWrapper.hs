@@ -273,10 +273,11 @@ module Bootstrap.LLVM.WorkerWrapper
     then ParamBoxedStrict idx p
     else ParamBoxedLazy idx p;
 
-  lowerPrivateParam :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+  lowerPrivateParam :: CF.ConstructorFieldFacts ->
+                       Map String ((,) Int Int) -> Map String ((,) Int Int) ->
                        IntMap SH.ScalarHint -> IR.CoreExpr -> IntSet ->
                        Int -> XName -> D.ArgDemand -> ParamLowering;
-  lowerPrivateParam constructors families hints body doubleIdxSet idx p demand =
+  lowerPrivateParam ctorFacts constructors families hints body doubleIdxSet idx p demand =
     case demand of {
       D.Abs -> ParamAbsent idx p;
       D.Lazy -> ParamBoxedLazy idx p;
@@ -291,7 +292,8 @@ module Bootstrap.LLVM.WorkerWrapper
               Just bs -> bs;
               Nothing -> []
             };
-          isStrictDoubleField fidx =
+          isDoubleField fidx =
+            IR.eqRuntimeRep (CF.fieldRep ctorFacts ctor fidx) IR.RepDouble ||
             case L.at fidx fieldBinders of {
               Just (Just fn) -> SH.canUnboxDoubleParam hints True (IR.xNameId fn);
               _ -> False
@@ -301,9 +303,12 @@ module Bootstrap.LLVM.WorkerWrapper
               (\((,) fidx fd) ->
                  case fd of {
                    D.FAbs -> Nothing;
-                   D.FLazy -> Just ((,,) fidx D.FLazy IR.RepPtr);
+                   D.FLazy ->
+                     if CF.isFieldStrict ctorFacts ctor fidx && isDoubleField fidx
+                     then Just ((,,) fidx D.FStrict IR.RepDouble)
+                     else Just ((,,) fidx D.FLazy IR.RepPtr);
                    D.FStrict ->
-                     if isStrictDoubleField fidx
+                     if isDoubleField fidx
                      then Just ((,,) fidx D.FStrict IR.RepDouble)
                      else Just ((,,) fidx D.FStrict IR.RepPtr)
                  })
@@ -379,10 +384,11 @@ module Bootstrap.LLVM.WorkerWrapper
            })
     } in go IS.empty ((:) termView []);
 
-  buildWorkerSpec :: Map String ((,) Int Int) -> Map String ((,) Int Int) ->
+  buildWorkerSpec :: CF.ConstructorFieldFacts ->
+                     Map String ((,) Int Int) -> Map String ((,) Int Int) ->
                      IntSet -> IntSet -> IntSet -> IntMap SH.ScalarHint ->
                      XName -> A.WorkerFunction -> D.WorkerDemand -> WorkerSpec;
-  buildWorkerSpec constructors families lockedIds exportIds internalCalledIds hints name f demand =
+  buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds hints name f demand =
     let {
       nid = IR.xNameId name;
       isPublic = IS.member nid exportIds;
@@ -413,7 +419,7 @@ module Bootstrap.LLVM.WorkerWrapper
                doubleSet = IS.fromList doubleIndices;
                loweredParams =
                  L.zipWith
-                   (\((,) idx p) ad -> lowerPrivateParam constructors families hints body doubleSet idx p ad)
+                   (\((,) idx p) ad -> lowerPrivateParam ctorFacts constructors families hints body doubleSet idx p ad)
                    indexedParams
                    argDemands;
                reps = flattenParamReps loweredParams;
@@ -445,7 +451,7 @@ module Bootstrap.LLVM.WorkerWrapper
       refinedHints =
         if Core.isStaticDataCore termView
         then rawHints
-        else SH.inferErasedHints constructors families rawHints termView;
+        else SH.inferErasedHintsWithConTable (CF.conTable ctorFacts) constructors families rawHints termView;
       demands =
         D.analyzeWorkerDemandsWithWrappers
           D.PureValue staticWhnf constructors families directDemands
@@ -462,7 +468,7 @@ module Bootstrap.LLVM.WorkerWrapper
                    name
                    demands
              } in
-             buildWorkerSpec constructors families lockedIds exportIds internalCalledIds
+             buildWorkerSpec ctorFacts constructors families lockedIds exportIds internalCalledIds
                refinedHints name f demand)
           fs
     } in WorkerWrapperPlan specs demands ctorFacts strictWrappers refinedHints;

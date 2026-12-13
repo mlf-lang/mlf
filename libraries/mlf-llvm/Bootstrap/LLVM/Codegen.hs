@@ -246,20 +246,25 @@ module Bootstrap.LLVM.Codegen where {
             else if S.null names then M.empty
             else M.filterWithKey (\name _ -> S.member compareString name names)
               (F.infer (M.map L.snd cs) soundStrictFs coreTerm);
+          inferredEvalFacts =
+            if closed then F.inferEvaluated (M.map L.snd cs) soundStrictFs coreTerm
+            else if S.null names then M.empty
+            else M.filterWithKey (\name _ -> S.member compareString name names)
+              (F.inferEvaluated (M.map L.snd cs) soundStrictFs coreTerm);
           wwPlan =
-            if M.null inferredFacts
+            if M.null inferredEvalFacts
             then wwPlan0
             else let {
               effectiveFacts =
                 WW.CodegenFacts
-                  (CF.mergeFacts cs (WW.cgfConstructorFacts codegenFacts) inferredFacts)
+                  (CF.mergeFacts cs (WW.cgfConstructorFacts codegenFacts) inferredEvalFacts)
                   (WW.cgfStrictWrappers codegenFacts)
                   (WW.cgfScalarHints codegenFacts);
               rawWwPlan = WW.planWorkerWrapperWithFacts effectiveFacts cs families directDemands
                 whnf excluded kernelIdsAfter exportIds fs coreTerm
             } in demoteMixedTailSccWW fs ks rawWwPlan;
           mergedFacts = M.unionWith compareString mergeStrictFlags
-            (CF.factMap (WW.wwpFacts wwPlan)) inferredFacts;
+            (CF.factMap (WW.cgfConstructorFacts codegenFacts)) inferredFacts;
           baseScope = FunctionScope fs (A.lambdaFreeTable coreTerm) Nothing;
           withFamiliesScope = if M.null families then baseScope else FamilyScope families baseScope;
           scope = case static' of { NoStaticBindings -> withFamiliesScope; _ -> StaticScope static' withFamiliesScope };
@@ -1597,6 +1602,31 @@ module Bootstrap.LLVM.Codegen where {
             } else fromHeap;
           _ -> fromHeap
         };
+      IR.CLet n _ rhs body ->
+        let { fs = functions state } in
+        if M.member O.compareName n fs
+        then unpackProdArg scope ctor fields fieldOrder body
+        else emitDemandedLet Nothing fs scope n rhs body (\_ s b -> unpackProdArg s ctor fields fieldOrder b);
+      IR.CCase _ _ _ _ ->
+        case IR.isSeqCore arg of {
+          Just ((,) first next) ->
+            case first of {
+              IR.CVar x ->
+                if isUnboxedVarBinding scope x
+                then unpackProdArg scope ctor fields fieldOrder next
+                else do {
+                  v <- evaluate scope first;
+                  scope' <- markForcedExpr first v scope;
+                  unpackProdArg scope' ctor fields fieldOrder next
+                };
+              _ -> do {
+                v <- evaluate scope first;
+                scope' <- markForcedExpr first v scope;
+                unpackProdArg scope' ctor fields fieldOrder next
+              }
+            };
+          Nothing -> fromHeap
+        };
       _ ->
         case WW.matchStrictWrapper (strictWrappers state) arg of {
           Just (WW.StrictCtorCall ctor' strictBits cArgs) ->
@@ -1605,6 +1635,22 @@ module Bootstrap.LLVM.Codegen where {
             else fromHeap;
           Nothing ->
             case O.applications arg of {
+              (,) (IR.CPrim PSeq) [first, next] ->
+                case first of {
+                  IR.CVar x ->
+                    if isUnboxedVarBinding scope x
+                    then unpackProdArg scope ctor fields fieldOrder next
+                    else do {
+                      v <- evaluate scope first;
+                      scope' <- markForcedExpr first v scope;
+                      unpackProdArg scope' ctor fields fieldOrder next
+                    };
+                  _ -> do {
+                    v <- evaluate scope first;
+                    scope' <- markForcedExpr first v scope;
+                    unpackProdArg scope' ctor fields fieldOrder next
+                  }
+                };
               (,) (IR.CCon ctor') cArgs ->
                 if eqString ctor ctor' then do {
                   (,) _ arity <- lookupConstructor ctor';
@@ -2012,9 +2058,9 @@ module Bootstrap.LLVM.Codegen where {
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
         let {
           pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
           sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder
+          strictSet = IS.fromList sOrder;
+          typedParams = joinTypedParams strictSet params pRegs
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
         finish scope body;
@@ -2034,8 +2080,8 @@ module Bootstrap.LLVM.Codegen where {
           pRegs <- L.mapM (\_ -> fresh "%jp.") params;
           let {
             pNames = L.map L.snd params;
-            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-            sOrder = Core.joinStrictOrder pNames rhs
+            sOrder = Core.joinStrictOrder pNames rhs;
+            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
           };
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
@@ -2159,9 +2205,9 @@ module Bootstrap.LLVM.Codegen where {
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
         let {
           pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
           sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder
+          strictSet = IS.fromList sOrder;
+          typedParams = joinTypedParams strictSet params pRegs
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
         finish scope body;
@@ -2181,8 +2227,8 @@ module Bootstrap.LLVM.Codegen where {
           pRegs <- L.mapM (\_ -> fresh "%jp.") params;
           let {
             pNames = L.map L.snd params;
-            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-            sOrder = Core.joinStrictOrder pNames rhs
+            sOrder = Core.joinStrictOrder pNames rhs;
+            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
           };
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
@@ -2399,9 +2445,9 @@ module Bootstrap.LLVM.Codegen where {
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
         let {
           pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
           sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder
+          strictSet = IS.fromList sOrder;
+          typedParams = joinTypedParams strictSet params pRegs
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
         finish scope body;
@@ -2421,8 +2467,8 @@ module Bootstrap.LLVM.Codegen where {
           pRegs <- L.mapM (\_ -> fresh "%jp.") params;
           let {
             pNames = L.map L.snd params;
-            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-            sOrder = Core.joinStrictOrder pNames rhs
+            sOrder = Core.joinStrictOrder pNames rhs;
+            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
           };
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
@@ -3518,6 +3564,27 @@ module Bootstrap.LLVM.Codegen where {
       _ -> cgPure scope
     };
 
+  -- Physical LLVM PHI representation for a join parameter.
+  -- Type-level RuntimeRep on CJoin/CJoinRec preserves RepInt/RepBool/RepDouble
+  -- for CoreLint and ScalarHint, while Codegen only unboxes join parameters
+  -- that are BOTH strictly demanded in joinStrictOrder AND RepDouble.
+  -- Lazy parameters and RepBool/RepInt stay boxed ptr (preserving laziness and
+  -- avoiding invalid `phi i1` on tagged-pointer Bool values).
+  joinPhysicalRep :: IntSet -> Int -> IR.RuntimeRep -> IR.RuntimeRep;
+  joinPhysicalRep strictSet idx rep =
+    case rep of {
+      IR.RepDouble -> if IS.member idx strictSet then IR.RepDouble else IR.RepPtr;
+      _ -> IR.RepPtr
+    };
+
+  joinTypedParams :: IntSet -> [] ((,) IR.RuntimeRep XName) -> [] String -> [] ((,) String String);
+  joinTypedParams strictSet params pRegs =
+    L.zipWith
+      (\((,) idx ((,) rep _)) reg ->
+        (,) (Core.coreRepLlvmType (joinPhysicalRep strictSet idx rep)) reg)
+      (L.zip (L.range 0 (L.length params - 1)) params)
+      pRegs;
+
   bindJoinParams :: Map XName CGBinding -> [] XName -> [] String -> IntSet -> Map XName CGBinding;
   bindJoinParams scope pNames pRegs strictSet =
     bindJoinParamsTyped scope (L.map (\p -> (,) IR.RepPtr p) pNames) pRegs strictSet;
@@ -3528,7 +3595,7 @@ module Bootstrap.LLVM.Codegen where {
       (\acc ((,) idx ((,) ((,) rep p) reg)) ->
         let {
           binding =
-            case rep of {
+            case joinPhysicalRep strictSet idx rep of {
               IR.RepDouble -> CGUnboxedDouble reg;
               IR.RepInt -> CGUnboxedInt reg;
               _ -> CGBinding reg (IS.member idx strictSet)
@@ -3647,9 +3714,9 @@ module Bootstrap.LLVM.Codegen where {
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
         let {
           pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
           sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder
+          strictSet = IS.fromList sOrder;
+          typedParams = joinTypedParams strictSet params pRegs
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
         finish scope body;
@@ -3669,8 +3736,8 @@ module Bootstrap.LLVM.Codegen where {
           pRegs <- L.mapM (\_ -> fresh "%jp.") params;
           let {
             pNames = L.map L.snd params;
-            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-            sOrder = Core.joinStrictOrder pNames rhs
+            sOrder = Core.joinStrictOrder pNames rhs;
+            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
           };
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
@@ -3807,9 +3874,9 @@ module Bootstrap.LLVM.Codegen where {
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
         let {
           pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
           sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder
+          strictSet = IS.fromList sOrder;
+          typedParams = joinTypedParams strictSet params pRegs
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
         executeSTCoreWith False Nothing cont scope body;
@@ -3829,8 +3896,8 @@ module Bootstrap.LLVM.Codegen where {
           pRegs <- L.mapM (\_ -> fresh "%jp.") params;
           let {
             pNames = L.map L.snd params;
-            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-            sOrder = Core.joinStrictOrder pNames rhs
+            sOrder = Core.joinStrictOrder pNames rhs;
+            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
           };
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
@@ -3948,9 +4015,9 @@ module Bootstrap.LLVM.Codegen where {
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
         let {
           pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
           sOrder = Core.joinStrictOrder pNames rhs;
-          strictSet = IS.fromList sOrder
+          strictSet = IS.fromList sOrder;
+          typedParams = joinTypedParams strictSet params pRegs
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
         executeIOActionCoreWith Nothing scope body;
@@ -3970,8 +4037,8 @@ module Bootstrap.LLVM.Codegen where {
           pRegs <- L.mapM (\_ -> fresh "%jp.") params;
           let {
             pNames = L.map L.snd params;
-            typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-            sOrder = Core.joinStrictOrder pNames rhs
+            sOrder = Core.joinStrictOrder pNames rhs;
+            typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
           };
           registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
           cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
@@ -4510,9 +4577,9 @@ module Bootstrap.LLVM.Codegen where {
       pRegs <- L.mapM (\_ -> fresh "%jp.") params;
       let {
         pNames = L.map L.snd params;
-        typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
         sOrder = Core.joinStrictOrder pNames rhs;
-        strictSet = IS.fromList sOrder
+        strictSet = IS.fromList sOrder;
+        typedParams = joinTypedParams strictSet params pRegs
       };
       registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
       finish scope body;
@@ -4532,8 +4599,8 @@ module Bootstrap.LLVM.Codegen where {
         pRegs <- L.mapM (\_ -> fresh "%jp.") params;
         let {
           pNames = L.map L.snd params;
-          typedParams = L.zipWith (\((,) rep _) reg -> (,) (Core.coreRepLlvmType rep) reg) params pRegs;
-          sOrder = Core.joinStrictOrder pNames rhs
+          sOrder = Core.joinStrictOrder pNames rhs;
+          typedParams = joinTypedParams (IS.fromList sOrder) params pRegs
         };
         registerJoinTargetTyped (O.nameId j) jLbl typedParams sOrder;
         cgPure ((,,,,) j params rhs jLbl ((,) pRegs sOrder))
@@ -5128,9 +5195,15 @@ module Bootstrap.LLVM.Codegen where {
       -- Crate factories only register roots and store unforced thunks; initializing
       -- them in dependency order ensures direct cross-crate workers see ready globals.
       let { strict = isFactory || nextDemandIs whnf scope known binder (A.demandNames entry) };
-      value <- if strict then evaluate scope rhs else thunk scope rhs;
-      let { ready = strict || isStaticConstantOperand value };
-      continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
+      if strict && L.not isFactory && SH.canUnboxDoubleParam (scalarHints state) True (O.nameId binder)
+      then do {
+        d <- evaluateDouble scope rhs;
+        continue rest (M.insert O.compareName binder (CGUnboxedDouble d) scope) body
+      } else do {
+        value <- if strict then evaluate scope rhs else thunk scope rhs;
+        let { ready = strict || isStaticConstantOperand value };
+        continue rest (M.insert O.compareName binder (CGBinding value ready) scope) body
+      }
     } }
   };
   thunk :: Map XName CGBinding -> IR.CoreExpr -> Build String;

@@ -291,6 +291,7 @@ module Bootstrap.LLVM.Core (
       RepInt ->
         case arg of {
           CDouble _ -> Left "CoreLint: RepInt jump argument cannot be CDouble";
+          CBool _ -> Left "CoreLint: RepInt jump argument cannot be CBool";
           CString _ -> Left "CoreLint: RepInt jump argument cannot be CString";
           CLam _ _ _ -> Left "CoreLint: RepInt jump argument cannot be CLam";
           CCon _ -> Left "CoreLint: RepInt jump argument cannot be CCon";

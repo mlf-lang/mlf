@@ -6,6 +6,8 @@ module Bootstrap.X.Syntax where {
   import MLF.Primitive;
   import Bootstrap.Types;
   import qualified Bootstrap.Std as L;
+  import qualified Bootstrap.Map as M;
+  import qualified Bootstrap.IntMap as IM;
   import qualified Bootstrap.Primitive as P;
   import qualified Bootstrap.RuntimeIR as IR;
   import Bootstrap.Kind;
@@ -74,34 +76,193 @@ module Bootstrap.X.Syntax where {
     XPrimitive _ _ -> True; XConstructor _ _ -> True;
     _ -> False
   };
-  erase :: XTerm -> IR.CoreExpr;
-  erase term =
-    case term of {
-      XVarTerm n -> IR.CVar n;
-      XAbs n _ b -> IR.CLam n IR.RepPtr (erase b);
-      XApp f a -> IR.mkErasedApp (erase f) (erase a);
-      XTypeAbs _ _ b -> erase b;
-      XProjection rows selected ->
-        L.foldr (\((,,) n _ _) acc -> IR.CLam n IR.RepPtr acc) (IR.CVar selected) rows;
-      XTypeApp a _ -> erase a;
-      XInstantiationSpine name rows ->
-        L.foldl (\head ((,,) _ _ operand) -> IR.mkErasedApp head (erase operand)) (IR.CVar name) rows;
-      XLet n a b -> IR.CLet n IR.RepPtr (erase a) (erase b);
-      XLetRec ds b -> IR.mkLetRec (L.map eraseBinding ds) (erase b);
-      XIntTerm i -> IR.CInt i;
-      XDoubleTerm d -> IR.CDouble d;
-      XBoolTerm b -> IR.CBool b;
-      XStringTerm s -> IR.CString s;
-      XPrimitive p _ -> IR.CPrim p;
-      XConstructor c _ -> IR.CCon c;
-      XCase a _ alternatives ->
-        IR.mkCaseFromAlts (erase a) IR.RepPtr (L.map eraseAlternative alternatives);
-      XWithData _ b -> erase b
+  -- Polymorphic boundary guard (RFC Pillar 3 M2.5b): ONLY monomorphic nullary
+  -- Int/Double/Bool map to scalar RuntimeRep. Every XVar, XForall (including
+  -- bounded forall a >= Int), XBot, XBotKind, XArrow, XApply, parameterized
+  -- XCon, or ADT conservatively stays IR.RepPtr.
+  typeToRep :: XType -> IR.RuntimeRep;
+  typeToRep ty =
+    case ty of {
+      XCon name [] ->
+        if eqString name "Int"
+        then IR.RepInt
+        else if eqString name "Double"
+             then IR.RepDouble
+             else if eqString name "Bool"
+                  then IR.RepBool
+                  else IR.RepPtr;
+      _ -> IR.RepPtr
     };
-  eraseBinding :: (,,) XName XType XTerm -> (,,) XName IR.RuntimeRep IR.CoreExpr;
-  eraseBinding ((,,) n _ a) = (,,) n IR.RepPtr (erase a);
-  eraseAlternative :: XAlternative -> IR.CoreAlt;
-  eraseAlternative (XAlternative p b) = IR.CoreAlt p (erase b);
+
+  -- Pure value-producing monomorphic scalar primitives only. Monadic IO/ST
+  -- primitives return action values and therefore stay IR.RepPtr.
+  primitiveReturnRep :: Primitive -> IR.RuntimeRep;
+  primitiveReturnRep p =
+    case p of {
+      PAddInt -> IR.RepInt;
+      PSubInt -> IR.RepInt;
+      PMulInt -> IR.RepInt;
+      PQuotInt -> IR.RepInt;
+      PRemInt -> IR.RepInt;
+      PAndInt -> IR.RepInt;
+      POrInt -> IR.RepInt;
+      PXorInt -> IR.RepInt;
+      PShiftLInt -> IR.RepInt;
+      PShiftRInt -> IR.RepInt;
+      PUnsignedShiftRInt -> IR.RepInt;
+      PCountLeadingZerosInt -> IR.RepInt;
+      PCountTrailingZerosInt -> IR.RepInt;
+      PPopCountInt -> IR.RepInt;
+      PReadInt -> IR.RepInt;
+      PStringLength -> IR.RepInt;
+      PStringUtf8Length -> IR.RepInt;
+      PStringCodeAt -> IR.RepInt;
+      PCharCode -> IR.RepInt;
+      PDoubleToBits -> IR.RepInt;
+      PIntegerToInt -> IR.RepInt;
+      PEqInt -> IR.RepBool;
+      PLtInt -> IR.RepBool;
+      PUnsignedLtInt -> IR.RepBool;
+      PEqString -> IR.RepBool;
+      PEqDouble -> IR.RepBool;
+      PLtDouble -> IR.RepBool;
+      PEqInteger -> IR.RepBool;
+      PLtInteger -> IR.RepBool;
+      PAddDouble -> IR.RepDouble;
+      PSubDouble -> IR.RepDouble;
+      PMulDouble -> IR.RepDouble;
+      PDivDouble -> IR.RepDouble;
+      PSqrtDouble -> IR.RepDouble;
+      PIntToDouble -> IR.RepDouble;
+      PReadDouble -> IR.RepDouble;
+      PDoubleFromBits -> IR.RepDouble;
+      PIntegerToDouble -> IR.RepDouble;
+      _ -> IR.RepPtr
+    };
+
+  -- O(1) shallow rep inference for unannotated XLet bindings and PSeq results
+  -- (never walks nested CLet spines so #184 deep spines stay linear).
+  inferAtomRep :: IntMap IR.RuntimeRep -> IR.CoreExpr -> IR.RuntimeRep;
+  inferAtomRep env expr =
+    case expr of {
+      IR.CVar n -> IM.findWithDefault IR.RepPtr (nameId n) env;
+      IR.CInt _ -> IR.RepInt;
+      IR.CDouble _ -> IR.RepDouble;
+      IR.CBool _ -> IR.RepBool;
+      IR.CCase _ _ resRep _ -> resRep;
+      _ -> IR.RepPtr
+    };
+
+  inferLetRep :: IntMap IR.RuntimeRep -> IR.CoreExpr -> IR.RuntimeRep;
+  inferLetRep env expr =
+    case expr of {
+      IR.CApp _ _ ->
+        case IR.applications expr of {
+          (,) (IR.CPrim PIfThenElse) ((:) _ ((:) yes ((:) no []))) ->
+            let { rYes = inferAtomRep env yes; rNo = inferAtomRep env no } in
+            if IR.eqRuntimeRep rYes rNo then rYes else IR.RepPtr;
+          (,) (IR.CPrim PSeq) ((:) _ ((:) next [])) -> inferAtomRep env next;
+          (,) (IR.CPrim p) args ->
+            if L.length args == P.primitiveArity p
+            then primitiveReturnRep p
+            else IR.RepPtr;
+          _ -> IR.RepPtr
+        };
+      _ -> inferAtomRep env expr
+    };
+
+  eraseWithRep :: Map XName IR.RuntimeRep -> XTerm -> IR.CoreExpr;
+  eraseWithRep initialEnv root =
+    let {
+      env0 =
+        L.foldlStrict
+          (\m ((,) n rep) -> IM.insert (nameId n) rep m)
+          IM.empty
+          (M.toList initialEnv);
+      bindRep n rep env = IM.insert (nameId n) rep env;
+      go env term =
+        case term of {
+          XVarTerm n -> IR.CVar n;
+          XAbs n ty b ->
+            let { r = typeToRep ty } in
+            IR.CLam n r (go (bindRep n r env) b);
+          XApp f a ->
+            let { f' = go env f; a' = go env a } in
+            case f' of {
+              IR.CApp (IR.CPrim PSeq) first ->
+                IR.mkSeqCore (inferLetRep env a') first a';
+              _ -> IR.CApp f' a'
+            };
+          -- Never specialize XVar a from bound (a >= Int may instantiate to XBot).
+          XTypeAbs _ _ b -> go env b;
+          -- Projection parameters are polymorphic XVar variables -> always RepPtr.
+          XProjection rows selected ->
+            L.foldr (\((,,) n _ _) acc -> IR.CLam n IR.RepPtr acc) (IR.CVar selected) rows;
+          XTypeApp a _ -> go env a;
+          XInstantiationSpine name rows ->
+            L.foldl
+              (\head ((,,) _ _ operand) ->
+                 let { a' = go env operand } in
+                 case head of {
+                   IR.CApp (IR.CPrim PSeq) first ->
+                     IR.mkSeqCore (inferLetRep env a') first a';
+                   _ -> IR.CApp head a'
+                 })
+              (IR.CVar name)
+              rows;
+          XLet n a b ->
+            let { a' = go env a; r = inferLetRep env a' } in
+            IR.CLet n r a' (go (bindRep n r env) b);
+          XLetRec ds b ->
+            let {
+              env' =
+                L.foldlStrict
+                  (\m ((,,) n ty _) -> bindRep n (typeToRep ty) m)
+                  env
+                  ds;
+              defs' =
+                L.map (\((,,) n ty a) -> (,,) n (typeToRep ty) (go env' a)) ds
+            } in IR.mkLetRec defs' (go env' b);
+          XIntTerm i -> IR.CInt i;
+          XDoubleTerm d -> IR.CDouble d;
+          XBoolTerm b -> IR.CBool b;
+          XStringTerm s -> IR.CString s;
+          XPrimitive p _ -> IR.CPrim p;
+          XConstructor c _ -> IR.CCon c;
+          XCase a resTy alternatives ->
+            let {
+              a' = go env a;
+              scrutRep = inferLetRep env a';
+              resRep = typeToRep resTy;
+              eraseAlt (XAlternative pat body) =
+                let {
+                  altEnv =
+                    case pat of {
+                      XDefaultPattern Nothing -> env;
+                      XDefaultPattern (Just n) -> bindRep n scrutRep env;
+                      XConstructorPattern _ fields ->
+                        L.foldlStrict
+                          (\m opt ->
+                             case opt of {
+                               Nothing -> m;
+                               Just n -> bindRep n IR.RepPtr m
+                             })
+                          env
+                          fields
+                    }
+                } in IR.CoreAlt pat (go altEnv body)
+            } in IR.mkCaseFromAltsWithScrutRep a' scrutRep resRep (L.map eraseAlt alternatives);
+          XWithData _ b -> go env b
+        }
+    } in go env0 root;
+
+  erase :: XTerm -> IR.CoreExpr;
+  erase = eraseWithRep M.empty;
+
+  -- Frozen M3 Phase 3B interface (RFC §4.3): erase cross-crate .mlfu templates
+  -- with caller-supplied monomorphic global RuntimeRep environment.
+  eraseImportedTemplate :: Map XName IR.RuntimeRep -> XTerm -> IR.CoreExpr;
+  eraseImportedTemplate = eraseWithRep;
   equalMaybeName = IR.equalMaybeName;
   equalPattern :: XPattern -> XPattern -> Bool;
   equalPattern = IR.equalPattern;

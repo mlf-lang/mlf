@@ -5,9 +5,11 @@ import Prelude hiding (Either(..), Maybe(..))
 import Control.Monad (unless)
 import Data.String (fromString)
 import Bootstrap.Types (Either(..), Maybe(..))
+import qualified Bootstrap.Data as Data
 import qualified Bootstrap.IntMap as IM
 import qualified Bootstrap.IntSet as IS
 import qualified Bootstrap.LLVM.Analysis as A
+import qualified Bootstrap.LLVM.Build as B
 import qualified Bootstrap.LLVM.Codegen as Codegen
 import qualified Bootstrap.LLVM.ConstructorFacts as CF
 import qualified Bootstrap.LLVM.Core as Core
@@ -17,7 +19,9 @@ import qualified Bootstrap.LLVM.Optimize as O
 import qualified Bootstrap.LLVM.ScalarHint as SH
 import qualified Bootstrap.LLVM.WorkerWrapper as WW
 import qualified Bootstrap.Map as M
+import qualified Bootstrap.Runtime as Runtime
 import qualified Bootstrap.RuntimeIR as IR
+import qualified Bootstrap.Set as S
 import qualified Bootstrap.Types as T
 import qualified Bootstrap.X.Syntax as X
 import qualified MLF.Host.Base as H
@@ -184,10 +188,10 @@ scalarHintChecks = do
   check "SH: monomorphic Int param" "Just HintInt" (showHint (IM.lookup 10 hints))
   check "SH: monomorphic Double param" "Just HintDouble" (showHint (IM.lookup 11 hints))
   check "SH: monomorphic Bool param" "Just HintBool" (showHint (IM.lookup 12 hints))
-  check "SH: nullary-only enum param -> HintImmCtor" "Just HintImmCtor" (showHint (IM.lookup 13 hints))
-  check "SH: single-prod param -> HintSingleProd" "Just (HintSingleProd MonoPair 2)" (showHint (IM.lookup 14 hints))
+  check "SH M2.5b: ADT Color param stays RepPtr (Nothing)" "Nothing" (showHint (IM.lookup 13 hints))
+  check "SH M2.5b: ADT MonoPair param stays RepPtr (Nothing)" "Nothing" (showHint (IM.lookup 14 hints))
   check "SH: polymorphic XVar param gets NO hint" "Nothing" (showHint (IM.lookup 15 hints))
-  check "SH: polymorphic PolyBox outer gets HintSingleProd" "Just (HintSingleProd PolyBox 1)" (showHint (IM.lookup 16 hints))
+  check "SH M2.5b: polymorphic PolyBox param stays RepPtr (Nothing)" "Nothing" (showHint (IM.lookup 16 hints))
   check "SH: monomorphic case field 0 -> HintInt" "Just HintInt" (showHint (IM.lookup 17 hints))
   check "SH: monomorphic case field 1 -> HintDouble" "Just HintDouble" (showHint (IM.lookup 18 hints))
   check "SH: polymorphic case field gets NO hint" "Nothing" (showHint (IM.lookup 19 hints))
@@ -895,6 +899,179 @@ workerWrapperAndCoreDemandChecks = do
   check "Bug A: polymorphic D2 !a !b without HintDouble stays RepPtr"
     ["ptr", "ptr"] (d2ParamReps d2PlanStrictPoly)
 
+m25bTypedRepAndPolymorphicSoundnessChecks :: IO ()
+m25bTypedRepAndPolymorphicSoundnessChecks = do
+  let showRep r = H.unpack (Core.coreRepLlvmType r)
+      tyInt = T.XCon "Int" []
+      tyDbl = T.XCon "Double" []
+      tyBool = T.XCon "Bool" []
+      tvA = T.XTyVar 1
+      tyA = T.XVar tvA
+      tyBoundedPoly = T.XForall tvA tyInt (T.XArrow tyA tyA)
+      tyHigherOrder = T.XArrow (T.XArrow tyA tyA) tyInt
+      tyParamInt = T.XCon "Int" [tyInt]
+      tyMaybeInt = T.XCon "Maybe" [tyInt]
+
+  -- 1. Polymorphic boundary guard on X.typeToRep (RFC §3.1 & §4.2).
+  check "M2.5b typeToRep: Int -> i64" "i64" (showRep (X.typeToRep tyInt))
+  check "M2.5b typeToRep: Double -> double" "double" (showRep (X.typeToRep tyDbl))
+  check "M2.5b typeToRep: Bool -> i1" "i1" (showRep (X.typeToRep tyBool))
+  check "M2.5b typeToRep: XVar -> ptr" "ptr" (showRep (X.typeToRep tyA))
+  check "M2.5b typeToRep: bounded forall (a >= Int). a -> a -> ptr" "ptr" (showRep (X.typeToRep tyBoundedPoly))
+  check "M2.5b typeToRep: higher-order (a -> a) -> Int -> ptr" "ptr" (showRep (X.typeToRep tyHigherOrder))
+  check "M2.5b typeToRep: XBot -> ptr" "ptr" (showRep (X.typeToRep T.XBot))
+  check "M2.5b typeToRep: XBotKind -> ptr" "ptr" (showRep (X.typeToRep (T.XBotKind T.Star)))
+  check "M2.5b typeToRep: XApply -> ptr" "ptr" (showRep (X.typeToRep (T.XApply tyA tyInt)))
+  check "M2.5b typeToRep: parameterized XCon Int [Int] -> ptr" "ptr" (showRep (X.typeToRep tyParamInt))
+  check "M2.5b typeToRep: XCon Maybe [Int] -> ptr" "ptr" (showRep (X.typeToRep tyMaybeInt))
+
+  -- 2. Bounded polymorphism XTypeAbs a Int (\x :: a -> x) MUST NOT specialize x to RepInt.
+  let pBound = name 900 "xBound"
+      pHo = name 901 "fHo"
+      pMono = name 902 "nMono"
+      boundedTerm = T.XTypeAbs tvA tyInt (T.XAbs pBound tyA (T.XVarTerm pBound))
+      hoTerm = T.XAbs pHo (T.XArrow tyA tyA) (T.XAbs pMono tyInt (T.XVarTerm pMono))
+      projTerm = T.XProjection [(name 903 "p0", tvA, Nothing)] (name 903 "p0")
+      lamReps expr = map (\(_, r) -> showRep r) (fst (IR.lambdasWithRep expr))
+  check "M2.5b eraseWithRep: bounded forall param stays ptr" ["ptr"] (lamReps (X.erase boundedTerm))
+  check "M2.5b eraseWithRep: higher-order param ptr, mono Int param i64" ["ptr", "i64"] (lamReps (X.erase hoTerm))
+  check "M2.5b eraseWithRep: XProjection params stay ptr" ["ptr"] (lamReps (X.erase projTerm))
+
+  -- 3. eraseImportedTemplate propagates caller-supplied global RuntimeRep env.
+  let gDbl = name 904 "globalDbl"
+      locY = name 905 "localY"
+      tplTerm = T.XLet locY (T.XVarTerm gDbl) (T.XVarTerm locY)
+      erasedTpl = X.eraseImportedTemplate (M.singleton gDbl IR.RepDouble) tplTerm
+      erasedNoEnv = X.erase tplTerm
+      letRep expr = case expr of { IR.CLet _ r _ _ -> showRep r; _ -> "none" }
+  check "M2.5b eraseImportedTemplate inherits RepDouble from env" "double" (letRep erasedTpl)
+  check "M2.5b erase without env keeps unmapped global as ptr" "ptr" (letRep erasedNoEnv)
+
+  -- 4. Lazy leading XDefaultPattern (panic) vs strict PSeq (panic) 1 equivalence.
+  let panicTerm = T.XApp (T.XPrimitive T.PPanic [tyInt]) (T.XStringTerm "boom")
+      lazyDefTerm = T.XCase panicTerm tyInt [T.XAlternative (T.XDefaultPattern Nothing) (T.XIntTerm 42)]
+      lazyBindTerm = T.XCase panicTerm tyInt [T.XAlternative (T.XDefaultPattern (Just (name 906 "u"))) (T.XIntTerm 42)]
+      strictSeqTerm = T.XApp (T.XApp (T.XPrimitive T.PSeq [tyInt, tyInt]) panicTerm) (T.XIntTerm 1)
+      lazyDefCore = X.erase lazyDefTerm
+      lazyBindCore = X.erase lazyBindTerm
+      strictSeqCore = X.erase strictSeqTerm
+      dataEnv = case Data.validateDeclarations [] of { Right e -> e; Left err -> error (H.unpack err) }
+      evalInt expr =
+        case Runtime.evaluate dataEnv (Runtime.REnv M.empty) expr of
+          Right (Runtime.RInteger n) -> "Right " ++ show n
+          Right _ -> "Left non-int"
+          Left err -> "Left " ++ H.unpack err
+  check "M2.5b lazy leading XDefaultPattern Nothing returns 42 without forcing panic"
+    "Right 42" (evalInt lazyDefCore)
+  check "M2.5b lazy leading XDefaultPattern (Just u) returns 42 without forcing panic"
+    "Right 42" (evalInt lazyBindCore)
+  check "M2.5b PSeq (panic) 1 lowers to isSeqCore" True (case IR.isSeqCore strictSeqCore of { Just _ -> True; Nothing -> False })
+  check "M2.5b PSeq (panic) 1 forces panic in interpreter" True (isInfixOf "Left " (evalInt strictSeqCore))
+  check "M2.5b CoreLint rejects CBool -> RepInt" True
+    (case Core.coreLint (IR.CJoin IR.JoinPure (name 907 "jb") [(IR.RepInt, name 908 "xi")] (IR.CVar (name 908 "xi")) (IR.CJump (name 907 "jb") [IR.CBool True])) of
+       Left _ -> True
+       Right () -> False)
+
+  -- 5. ConTable + D2 !Double !Double unboxing purely from ConTable (even without PAddDouble),
+  --    AND negative control: lazy Double field stays boxed ptr!
+  let declD2 = T.DataDecl "D2" [] [T.ConstructorDecl "D2" [T.Applied "Double" [], T.Applied "Double" []]]
+      declLazyD2 = T.DataDecl "LazyD2" [] [T.ConstructorDecl "LazyD2" [T.Applied "Double" [], T.Applied "Double" []]]
+      declPolyD2 = T.DataDecl "PolyD2" ["a", "b"] [T.ConstructorDecl "PolyD2" [T.Parameter "a", T.Parameter "b"]]
+      csCon = M.fromList H.v_compareString [("D2", (80, 2)), ("LazyD2", (81, 2)), ("PolyD2", (82, 2))]
+      famCon = Codegen.familyExhaustiveness [["D2"], ["LazyD2"], ["PolyD2"]]
+      factsCon = CF.fromDeclarations [declD2, declLazyD2, declPolyD2] csCon [("D2", [True, True], "Mod:$strict$D2")] []
+  check "M2.5b ConTable: D2 field 0 rep is double" "double" (showRep (CF.fieldRep factsCon "D2" 0))
+  check "M2.5b ConTable: D2 field 1 rep is double" "double" (showRep (CF.fieldRep factsCon "D2" 1))
+  check "M2.5b ConTable: PolyD2 field 0 rep is ptr" "ptr" (showRep (CF.fieldRep factsCon "PolyD2" 0))
+
+  -- Swap-only D2 !Double !Double body (NO PAddDouble!) -> unboxes both fields purely via ConTable!
+  let fnSwap = name 910 "swapD2"
+      pAcc = name 911 "acc"
+      fa = name 912 "a"
+      fb = name 913 "b"
+      swapD2Prog =
+        letPtr fnSwap
+          (lam pAcc
+            (IR.CCase (IR.CVar pAcc) Nothing IR.RepPtr
+              [IR.CoreAlt (T.XConstructorPattern "D2" [Just fa, Just fb]) (ctorApp "D2" [IR.CVar fb, IR.CVar fa])]))
+          (IR.CVar fnSwap)
+      fsSwap = A.analyzeWithDirect IS.empty IS.empty famCon IM.empty swapD2Prog
+      planSwapD2 =
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts factsCon IM.empty IM.empty)
+          csCon famCon IM.empty IS.empty IS.empty IS.empty IS.empty fsSwap swapD2Prog
+      swapLazyProg =
+        letPtr fnSwap
+          (lam pAcc
+            (IR.CCase (IR.CVar pAcc) Nothing IR.RepPtr
+              [IR.CoreAlt (T.XConstructorPattern "LazyD2" [Just fa, Just fb]) (ctorApp "LazyD2" [IR.CVar fb, IR.CVar fa])]))
+          (IR.CVar fnSwap)
+      fsSwapLazy = A.analyzeWithDirect IS.empty IS.empty famCon IM.empty swapLazyProg
+      planSwapLazy =
+        WW.planWorkerWrapperWithFacts (WW.CodegenFacts factsCon IM.empty IM.empty)
+          csCon famCon IM.empty IS.empty IS.empty IS.empty IS.empty fsSwapLazy swapLazyProg
+      paramRepsOf plan =
+        case WW.lookupWorkerSpec plan fnSwap of
+          Just spec ->
+            case WW.wsParams spec of
+              [WW.ParamUnboxedProd _ _ _ flds] -> map (\(_, _, r) -> showRep r) flds
+              _ -> []
+          Nothing -> []
+  check "M2.5b ConTable: D2 !Double !Double unboxes both fields purely from ConTable (zero PAddDouble)"
+    ["double", "double"] (paramRepsOf planSwapD2)
+  check "M2.5b negative control: lazy LazyD2 Double Double stays boxed ptr (preserves laziness)"
+    ["ptr", "ptr"] (paramRepsOf planSwapLazy)
+
+  -- 6. Codegen CJoin physical rep guard: RepBool join param MUST NOT emit broken `phi i1`,
+  --    and lazy RepDouble join param stays `phi ptr` (preserving laziness).
+  --    Use two jump sites so simplifyCore keeps the join block and emits real PHI nodes.
+  let jBool = name 920 "jBool"
+      pb = name 921 "flag"
+      pdLazy = name 922 "lazyD"
+      pCond = name 925 "cond"
+      joinBoolLazyProg =
+        lam pCond
+          (IR.CJoin IR.JoinPure jBool [(IR.RepBool, pb), (IR.RepDouble, pdLazy)]
+            (prim T.PIfThenElse [IR.CVar pb, IR.CVar pdLazy, IR.CDouble 1.0])
+            (prim T.PIfThenElse
+              [ IR.CVar pCond
+              , IR.CJump jBool [IR.CBool False, prim T.PPanic [IR.CString "lazy1"]]
+              , IR.CJump jBool [IR.CBool False, prim T.PPanic [IR.CString "lazy2"]]
+              ]))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty M.empty M.empty joinBoolLazyProg of
+    Left err -> error ("M2.5b CJoin RepBool/lazy RepDouble codegen failed: " ++ H.unpack err)
+    Right (_, irLines) -> do
+      let irText = concatMap (\l -> H.unpack l ++ "\n") irLines
+      check "M2.5b CJoin RepBool/lazy emits phi ptr (join not simplified away)" True (isInfixOf "phi ptr " irText)
+      check "M2.5b CJoin RepBool never emits invalid phi i1" False (isInfixOf "phi i1 " irText)
+      check "M2.5b CJoin lazy RepDouble never forces via phi double" False (isInfixOf "phi double " irText)
+
+  -- Positive control: strict RepDouble join param with 2 jump sites DOES emit unboxed `phi double`.
+  let jDbl = name 923 "jDbl"
+      pdStrict = name 924 "strictD"
+      joinStrictDblProg =
+        lam pCond
+          (IR.CJoin IR.JoinPure jDbl [(IR.RepDouble, pdStrict)]
+            (prim T.PAddDouble [IR.CVar pdStrict, IR.CDouble 1.0])
+            (prim T.PIfThenElse
+              [ IR.CVar pCond
+              , IR.CJump jDbl [IR.CDouble 2.5]
+              , IR.CJump jDbl [IR.CDouble 3.5]
+              ]))
+  case Codegen.generatePreparedProgramWithStaticFamiliesFacts WW.emptyCodegenFacts B.NoStaticBindings M.empty True S.empty M.empty M.empty joinStrictDblProg of
+    Left err -> error ("M2.5b CJoin strict RepDouble codegen failed: " ++ H.unpack err)
+    Right (_, irLines) -> do
+      let irText = concatMap (\l -> H.unpack l ++ "\n") irLines
+      check "M2.5b CJoin strict RepDouble emits unboxed phi double" True (isInfixOf "phi double " irText)
+
+isInfixOf :: String -> String -> Bool
+isInfixOf needle haystack
+  | null needle = True
+  | otherwise = go haystack
+  where
+    nLen = length needle
+    go [] = False
+    go s@(_ : xs) = take nLen s == needle || go xs
+
 run :: IO ()
 run = do
   constructorFactsChecks
@@ -904,6 +1081,7 @@ run = do
   coreRepAndLintChecks
   wrapperIdsAndOptimizeRemapChecks
   workerWrapperAndCoreDemandChecks
+  m25bTypedRepAndPolymorphicSoundnessChecks
 
 main :: IO ()
-main = run >> putStrLn "M2 foundation + Track 2B-1 checks (ConstructorFacts/wrapperIds, ScalarHint, RuntimeRep/CoreLint, Optimize copyInt remap, Demand/Core, WorkerWrapper, W5-1B-1, #226, #184) passed"
+main = run >> putStrLn "M2 + M2.5b checks (ConTable, eraseWithRep polymorphic guard, slim ScalarHint, CJoin rep guard, D2 unboxing, CoreLint, W5-1B-1, #226, #184) passed"

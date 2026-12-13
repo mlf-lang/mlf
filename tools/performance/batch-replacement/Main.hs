@@ -70,6 +70,12 @@ names term = case term of
        maybeOne (T.Just m) = [one m]
 exact :: IR.CoreExpr -> IR.CoreExpr -> Bool
 exact a b = X.equalCore a b && names a == names b
+-- The frozen untyped oracle (oracles/Optimize.hs) runs on XErased without
+-- RuntimeRep annotations, while CandidateOptimize runs on M2.5b typed-rep
+-- CoreExpr from X.erase. Compare authored IO cases modulo RuntimeRep while
+-- keeping strict exact (including RuntimeRep) for all other checks.
+exactIgnoringRep :: IR.CoreExpr -> IR.CoreExpr -> Bool
+exactIgnoringRep a b = X.equalCoreIgnoringRep a b && names a == names b
 auditTree :: C.UseTree -> IO ()
 auditTree tree = do
  ensure "independently recomputed node counts" (mapCounts (C.useCounts tree) == counts (C.useTerm tree))
@@ -103,7 +109,9 @@ authoredStages _ _ = errorWithoutStackTrace "authored IO exact check needs the r
 checkTerm :: String -> IR.CoreExpr -> (B.Int -> Stages) -> IO ()
 checkTerm = checkTermParts True True
 checkTermParts :: Bool -> Bool -> String -> IR.CoreExpr -> (B.Int -> Stages) -> IO ()
-checkTermParts checkExact checkCounts label term expected = do
+checkTermParts = checkTermPartsWith exact
+checkTermPartsWith :: (IR.CoreExpr -> IR.CoreExpr -> Bool) -> Bool -> Bool -> String -> IR.CoreExpr -> (B.Int -> Stages) -> IO ()
+checkTermPartsWith eq checkExact checkCounts label term expected = do
  let seed = startSeed term
      (owned,ownedSeed) = C.runFresh (C.passOwnedRaw term) seed
  when checkCounts (auditTree owned)
@@ -111,10 +119,10 @@ checkTermParts checkExact checkCounts label term expected = do
   let Stages (passTree,passSeed) (workTree,workSeed) finalTree = expected seed
       (public,publicSeed) = C.runFresh (C.passRaw term) seed
       (work,next) = C.runFresh (C.optimizeOwnedWork term) seed
-  ensure (label ++ ": owned pass tree/hints/seed") (exact passTree (C.useTerm owned) && passSeed == ownedSeed)
-  ensure (label ++ ": public pass tree/hints/seed") (exact passTree (C.useTerm public) && passSeed == publicSeed)
-  ensure (label ++ ": optimizeWork tree/hints/seed") (exact workTree work && workSeed == next)
-  ensure (label ++ ": optimize tree/hints") (exact finalTree (C.optimizeOwned term))
+  ensure (label ++ ": owned pass tree/hints/seed") (eq passTree (C.useTerm owned) && passSeed == ownedSeed)
+  ensure (label ++ ": public pass tree/hints/seed") (eq passTree (C.useTerm public) && passSeed == publicSeed)
+  ensure (label ++ ": optimizeWork tree/hints/seed") (eq workTree work && workSeed == next)
+  ensure (label ++ ": optimize tree/hints") (eq finalTree (C.optimizeOwned term))
 
 -- All generated binders are globally distinct. Leaves deliberately reuse one
 -- spelling with several identities; structural equality cannot hide capture.
@@ -357,6 +365,7 @@ main = do
      implication = "witness-implication"
      nonvacuity = "witness-nonvacuity"
      term = checkTermParts (wanted exactLabel) (wanted countsLabel)
+     authoredTerm = checkTermPartsWith exactIgnoringRep (wanted exactLabel) (wanted countsLabel)
  check "checked-iteration-algebra-and-scopes" iterationChecks
  when (wanted exactLabel || wanted countsLabel) $ do
   let expected = [\seed -> generatedStages k seed !! shape | k <- [0..39], shape <- [0..9]]
@@ -368,7 +377,7 @@ main = do
    case outcome of
     T.Left err -> fail (B.unpack (Compiler.prettyError err))
     T.Right result -> let t = X.erase (Compiler.compiledTerm result)
-                      in term ("authored IO " ++ label) t (authoredStages t)
+                      in authoredTerm ("authored IO " ++ label) t (authoredStages t)
   announce exactLabel
   announce countsLabel
  when (wanted implication || wanted nonvacuity) $ do
